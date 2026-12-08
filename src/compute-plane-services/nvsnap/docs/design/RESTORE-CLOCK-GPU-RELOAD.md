@@ -134,30 +134,33 @@ read fails the group restore before any member restores, and a GPU rank whose re
 refuses to restore: a budget of its own could resume it apart from the others. Companions keep their own
 budget, which covers CRIU only.
 
-**Thawed while locked.** One budget makes the ranks' thaws line up; a rank that overruns the budget, or
-starts CRIU later, still resumes after the others. Two things bound what that costs:
+**Thawed while locked.** One budget makes the ranks' thaws line up, which is the fix. A rank that
+overruns the budget, or starts CRIU later, still resumes after the others and runs with its network
+locked until the unlock. The agent bounds what that costs:
 
-- A GPU rank's other restored tasks (`timens-resume-pids`, without the GPU processes) stay stopped
-  through the hold and are let go once the network is unlocked. One of them that keeps a lease (an
-  engine's front process that holds no GPU, say) cannot renew it with its network locked; stopped, it
-  does not try, and its timers see the hold only once it runs. The GPU processes thaw at the budget, with their GPU launches
-  held until every pod has resumed. The restore's span is still measured to the GPU resume, so the hold
-  does not grow the next budget.
 - While it holds, the rank's agent checks the restored tree's root at every poll. A tree that exits fails
   the rank's restore at once, naming the exit; the driver then aborts the other pods instead of waiting
   for an unlock that would find the tree gone. A verdict already written wins, and the exit is reported
   beside it.
+- A GPU rank whose restore fails after CRIU (an abort, no unlock in time, the agent's context ending, the
+  tree exiting, the network unlock or the connector resume failing) has its restored tree killed: the root
+  and every descendant. Left alone, it would sit locked with its GPU launches held until the driver
+  deleted the pod.
 
-Keeping the GPU processes stopped until the barrier as well would need `nvsnap-gpu-suspend resume` to load
-and remap without thawing, and a second verdict to thaw on: the rank reports restored only once its
-resume has returned, and the handle exchange happens inside that resume. That is a change to the tool's
-protocol, not made here.
+The other restored tasks (`timens-resume-pids`, without the GPU processes) still run right after the GPU
+resume. Keeping them stopped through the hold was tried and dropped: a GPU process writing to a pipe
+whose reader is stopped (an MPI launcher's output forwarding, a `tee`) blocks once the pipe fills, and
+can hold the gpushare library's state lock that `open` needs. Nor does it help an engine whose lease is
+kept by a GPU process (TensorRT-LLM's rank 0). Keeping the GPU processes stopped until the barrier would
+need `nvsnap-gpu-suspend resume` to load and remap without thawing, and a second verdict to thaw on: the
+rank reports restored only once its resume has returned, and the handle exchange happens inside that
+resume. That is a change to the tool's protocol, not made here.
 
 | Part | Change | Owner |
 |---|---|---|
 | CRIU (our fork) | a restore option that applies `--timens-budget` without waiting; used with `--leave-stopped` | nvsnap |
 | `nvsnap-gpu-suspend resume` | `--clock-at <ns>`: wait until the restored clock reaches `<ns>` before the thaw | gpushare |
-| agent | record and use the whole span as the budget; read `<ns>` from the `timens` image; resume CRIU's listed tasks after `resume` (a group rank's, after the unlock) | nvsnap |
+| agent | record and use the whole span as the budget; read `<ns>` from the `timens` image; resume CRIU's listed tasks after `resume` | nvsnap |
 
 ## 4. Agreed with gpushare
 
@@ -177,8 +180,7 @@ protocol, not made here.
   already does for `pstree.img`). The image holds the dumped namespace's CLOCK_MONOTONIC and
   CLOCK_BOOTTIME at the moment the tasks were seized (`timens_note_seized`), not at the end of the dump.
   The wait uses CLOCK_MONOTONIC; BOOTTIME moves with it.
-- **After `resume` returns,** the agent resumes the other tasks (a group rank's once its network is
-  unlocked; see "Thawed while locked"). CRIU writes the pids of the tasks that
+- **After `resume` returns,** the agent resumes the other tasks . CRIU writes the pids of the tasks that
   ran at the dump to `timens-resume-pids` in its work directory (`-W`, the placeholder's writable work volume) before it stops them all, so a task
   that was stopped at the dump stays stopped. The agent finds the listed pids in CRIU's pid namespace
   and sends each SIGCONT, leaving out the GPU processes, which `resume` thawed. No task then runs
@@ -208,9 +210,15 @@ protocol, not made here.
   restore (`TestGroupClockBudget_OneBudgetForRanksOfDifferentSizes`, `TestRankClockInputBudget`,
   `TestRankClockBudget`, `TestRestoreClockInputEndpoint`, `TestGroupRestore_OneClockBudgetForTheRanks`,
   `TestGroupRestore_RanksOfDifferentSizesGetOneBudget`, `TestGroupRestore_UnknownRankBudgetFailsClosed`).
-- **Agent, hold:** a group rank's other tasks run after the network unlock; a tree that exits during the
-  hold fails the rank then and aborts the group (`TestRestoreTail_Order`,
-  `TestRestoreSession_WatchDuringTheHold`, `TestGroupRestore_ExitDuringTheHoldAbortsTheGroup`).
+- **Agent, hold:** a tree that exits during the hold fails the rank then and aborts the group; a GPU
+  rank whose tail fails, or whose wait is cancelled, kills its restored tree, and only that tree
+  (`TestRestoreSession_WatchDuringTheHold`, `TestAwaitOpenRestored_WatchesTheTree`,
+  `TestGroupRestore_ExitDuringTheHoldAbortsTheGroup`, `TestRestoreTail_Order`,
+  `TestRestoreTail_CancelledWaitKillsTheTree`, `TestKillRestoredTree`).
+- **Agent, inputs:** a span or estimate past 15 minutes is 15 minutes, never a wrapped duration; an
+  invalid rank input fails the group; the driver waits at most 30 s for a rank's input
+  (`TestRankClockInput_NoOverflow`, `TestFetchRestoreClockInput_Timeout`,
+  `TestRestoreClockInputHandler_BadID`, `TestRestoreV2GroupOf`).
 - **Agent, learned span:** recorded per shape (GPU product and group size), newest 8 kept, conflicts
   retried; the largest scaled up, never down, with its margin, and never past the estimate; none from
   another shape; a group's ranks get it from the largest rank and never below a rank's own span

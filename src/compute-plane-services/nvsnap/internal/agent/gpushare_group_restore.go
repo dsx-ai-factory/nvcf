@@ -312,7 +312,10 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	res.InetAddrMap = addrMap
 	res.Session = newFabricSession()
 	log = log.WithFields(logrus.Fields{"fabricSession": res.Session, "inetAddrMap": addrMap})
-	budget := a.groupRestoreClockBudget(ctx, entries, clockIn, metas, log)
+	budget, err := a.groupRestoreClockBudget(ctx, entries, clockIn, metas, log)
+	if err != nil {
+		return nil, fmt.Errorf("group restore: %w", err)
+	}
 
 	// c-e. Restore every pod and unlock them together. The GPU ranks go
 	// first: each reloads its GPU memory (exchanging handle lists with the
@@ -630,6 +633,8 @@ func fetchCheckpointMetadata(ctx context.Context, client *http.Client, base, id 
 // fetchRestoreClockInput reads, from the agent at base, what its node knows
 // of the clock budget of a restore of checkpoint id (rankClockInput).
 func fetchRestoreClockInput(ctx context.Context, client *http.Client, base, id string) (rankClockInput, error) {
+	ctx, cancel := context.WithTimeout(ctx, restoreClockFetchTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/checkpoints/"+url.PathEscape(id)+"/restore-clock", http.NoBody)
 	if err != nil {
 		return rankClockInput{}, err
@@ -661,7 +666,7 @@ func fetchRestoreClockInput(ctx context.Context, client *http.Client, base, id s
 // members that are not companions) and, when a rank has no span of its own
 // on its node, the cluster's learned span for the ranks' shape. 0 without
 // a GPU rank.
-func (a *Agent) groupRestoreClockBudget(ctx context.Context, entries []groupRestoreEntry, clockIn []rankClockInput, metas []*CheckpointMetadata, log *logrus.Entry) time.Duration {
+func (a *Agent) groupRestoreClockBudget(ctx context.Context, entries []groupRestoreEntry, clockIn []rankClockInput, metas []*CheckpointMetadata, log *logrus.Entry) (time.Duration, error) {
 	var ranks []rankClockInput
 	var rankMetas []*CheckpointMetadata
 	allKnown := true
@@ -673,7 +678,7 @@ func (a *Agent) groupRestoreClockBudget(ctx context.Context, entries []groupRest
 		allKnown = allKnown && clockIn[i].SpanKnown
 	}
 	if len(ranks) == 0 {
-		return 0
+		return 0, nil
 	}
 	learned := noLearnedSpan
 	if !allKnown {
@@ -681,15 +686,23 @@ func (a *Agent) groupRestoreClockBudget(ctx context.Context, entries []groupRest
 			learned = ms
 		}
 	}
-	budget := groupClockBudget(ranks, learned)
+	budget, err := groupClockBudget(ranks, learned)
+	if err != nil {
+		return 0, err
+	}
 	own := make([]string, len(ranks))
 	for k, in := range ranks {
 		own[k] = in.budget(learned).Round(time.Second).String()
 	}
 	log.WithFields(logrus.Fields{"rankBudgets": strings.Join(own, ","), "learnedSpanMs": learned, "groupBudget": budget.Round(time.Second).String()}).
 		Info("group restore: every GPU rank budgets its clocks with the group's one budget, the largest of the ranks' own")
-	return budget
+	return budget, nil
 }
+
+// restoreClockFetchTimeout bounds the driver's read of one rank's clock
+// input: the shared fabric client has no timeout of its own, and the
+// group's restore waits on every rank's answer.
+var restoreClockFetchTimeout = 30 * time.Second
 
 // rankClockBudgetMS is the clock budget a member's restore is handed: the
 // group's for a GPU rank, none (its own budget) for a companion.

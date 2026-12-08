@@ -527,15 +527,21 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	// applies. The shared placeholder prep above (pod-IP alias, unix-sk
 	// dirs, rootfs-diff + mount replay) has already run.
 	if metadata.CapturePath == CapturePathCRIUV2 {
-		return a.restoreV2(ctx, &metadata, checkpointDir, placeholderInfo, startTime, restoreV2Group{
-			Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap,
-			Namespace: req.PlaceholderNamespace, Pod: req.PlaceholderPodName,
-			ClockBudget: time.Duration(req.GroupRestoreClockBudgetMS) * time.Millisecond,
-		}, log)
+		return a.restoreV2(ctx, &metadata, checkpointDir, placeholderInfo, startTime, restoreV2GroupOf(req), log)
 	}
 
 	// Every checkpoint this agent writes is criu-v2 (Checkpoint stamps
 	// metadata.CapturePath). Images from the retired go-criu engine are not
 	// restorable by this build.
 	return nil, fmt.Errorf("checkpoint %s has capturePath %q; only %q is supported", req.CheckpointID, metadata.CapturePath, CapturePathCRIUV2)
+}
+
+// restoreV2GroupOf is a restore request's part in a group restore, as
+// restoreV2 takes it.
+func restoreV2GroupOf(req RestoreRequest) restoreV2Group {
+	return restoreV2Group{
+		Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap,
+		Namespace: req.PlaceholderNamespace, Pod: req.PlaceholderPodName,
+		ClockBudget: time.Duration(req.GroupRestoreClockBudgetMS) * time.Millisecond,
+	}
 }

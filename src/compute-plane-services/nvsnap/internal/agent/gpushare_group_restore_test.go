@@ -143,8 +143,7 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = work.Close() }()
-	sess, err := h.a.openRestoreSession(restoreV2Group{Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap,
-		Namespace: req.PlaceholderNamespace, Pod: req.PlaceholderPodName}, work, true)
+	sess, err := h.a.openRestoreSession(restoreV2GroupOf(req), work, true)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -184,8 +183,11 @@ func (h *groupRestoreHarness) restore(w http.ResponseWriter, r *http.Request) {
 			return errors.New("criu-v2: the restored tree exited after resume: its root exited with status 1")
 		}
 	}
-	v, err := sess.awaitUnlock(r.Context(), watch, quietFabricLog())
-	if err := openHeldGPUOnUnlock(req.GPUShareFabricSession, v, err, func() error { return nil }); err != nil {
+	if watch == nil {
+		watch = func() error { return nil }
+	}
+	// The rank's real wait (restoreV2's awaitOpen).
+	if err := sess.awaitOpenRestored(r.Context(), watch, func() error { return nil }, quietFabricLog()); err != nil {
 		http.Error(w, "restore failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}

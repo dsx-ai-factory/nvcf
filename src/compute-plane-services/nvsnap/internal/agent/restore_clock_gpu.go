@@ -76,7 +76,14 @@ func restoreSpanBudget(dir string) time.Duration {
 
 // spanBudget is the budget for a restore whose last one took ms.
 func spanBudget(ms int64) time.Duration {
-	return min(time.Duration(ms)*time.Millisecond*11/10+restoreClockSlack, restoreClockMax)
+	return min(clampMS(ms)*11/10+restoreClockSlack, restoreClockMax)
+}
+
+// clampMS is ms as a duration, within [0, restoreClockMax]: a value read
+// from a file or another node can be anything, and a larger one would wrap
+// the budget's arithmetic.
+func clampMS(ms int64) time.Duration {
+	return time.Duration(min(max(ms, 0), restoreClockMax.Milliseconds())) * time.Millisecond
 }
 
 // restoreSpanEstimate is the budget of a checkpoint not restored yet: from
@@ -124,7 +131,7 @@ func (in rankClockInput) valid() bool {
 // checkpoint's), which only shortens the wait, so never past the
 // estimate; else the estimate.
 func (in rankClockInput) budget(learnedMS int64) time.Duration {
-	est := min(time.Duration(in.EstimateMS)*time.Millisecond, restoreClockMax)
+	est := clampMS(in.EstimateMS)
 	switch {
 	case in.SpanKnown:
 		return spanBudget(in.SpanMS)
@@ -137,7 +144,9 @@ func (in rankClockInput) budget(learnedMS int64) time.Duration {
 
 // groupClockBudget is the one budget every GPU rank of a group restore
 // takes: the largest of the ranks' own budgets (rankClockInput.budget),
-// never past restoreClockMax.
+// never past restoreClockMax. An input that is not valid (no estimate, a
+// negative span) fails it: left out, the budget could be too short for
+// that rank.
 //
 // The ranks resume when their clocks reach the dump, a budget after CRIU
 // started, and they start together; with budgets of their own they would
@@ -151,12 +160,15 @@ func (in rankClockInput) budget(learnedMS int64) time.Duration {
 // (learned 175 s), past the 60 s lease of the engines' etcd, and exited.
 // So the driver works the budget out once, from every rank's input, and
 // the ranks take it as given.
-func groupClockBudget(ranks []rankClockInput, learnedMS int64) time.Duration {
+func groupClockBudget(ranks []rankClockInput, learnedMS int64) (time.Duration, error) {
 	var b time.Duration
-	for _, in := range ranks {
+	for k, in := range ranks {
+		if !in.valid() {
+			return 0, fmt.Errorf("GPU rank %d has an invalid clock input %+v", k, in)
+		}
 		b = max(b, in.budget(learnedMS))
 	}
-	return min(b, restoreClockMax)
+	return min(b, restoreClockMax), nil
 }
 
 // restoreClockArgs is what CRIU is told about the restored clocks, and

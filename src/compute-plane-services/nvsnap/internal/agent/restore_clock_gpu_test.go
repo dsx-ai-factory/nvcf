@@ -325,8 +325,8 @@ func TestGroupClockBudget_OneBudgetForRanksOfDifferentSizes(t *testing.T) {
 		// The prefill's estimate.
 		{"no learned span", noLearnedSpan, pre.budget(noLearnedSpan)},
 	} {
-		got := groupClockBudget(ranks, c.learned)
-		if got != c.want {
+		got, err := groupClockBudget(ranks, c.learned)
+		if err != nil || got != c.want {
 			t.Errorf("%s: group budget %s, want %s", c.name, got, c.want)
 		}
 		for k, in := range ranks {
@@ -338,13 +338,13 @@ func TestGroupClockBudget_OneBudgetForRanksOfDifferentSizes(t *testing.T) {
 	// A rank with its own span longer than the learned one, or the
 	// estimates, sets the budget; the bound caps it.
 	known := rankClockInput{SpanMS: 400_000, SpanKnown: true, EstimateMS: 60_000}
-	if got, want := groupClockBudget([]rankClockInput{dec, known, pre}, 154292), spanBudget(400_000); got != want {
-		t.Errorf("a rank's own long span: %s, want %s", got, want)
+	if got, _ := groupClockBudget([]rankClockInput{dec, known, pre}, 154292); got != spanBudget(400_000) {
+		t.Errorf("a rank's own long span: %s, want %s", got, spanBudget(400_000))
 	}
-	if got := groupClockBudget([]rankClockInput{{SpanMS: int64(time.Hour / time.Millisecond), SpanKnown: true, EstimateMS: 1}}, noLearnedSpan); got != restoreClockMax {
+	if got, _ := groupClockBudget([]rankClockInput{{SpanMS: int64(time.Hour / time.Millisecond), SpanKnown: true, EstimateMS: 1}}, noLearnedSpan); got != restoreClockMax {
 		t.Errorf("past the bound: %s", got)
 	}
-	if got := groupClockBudget(nil, noLearnedSpan); got != 0 {
+	if got, err := groupClockBudget(nil, noLearnedSpan); got != 0 || err != nil {
 		t.Errorf("no rank: %s", got)
 	}
 }
@@ -375,8 +375,9 @@ func TestRankClockBudget(t *testing.T) {
 }
 
 // The node's answer to the driver: its span and estimate of a checkpoint
-// it holds; not found for one it does not, refused for a bad id; and the
-// driver refuses an answer it cannot budget with.
+// it holds; not found for one it does not (a bad id:
+// TestRestoreClockInputHandler_BadID); and the driver refuses an answer it
+// cannot budget with.
 func TestRestoreClockInputEndpoint(t *testing.T) {
 	root := t.TempDir()
 	a := &Agent{config: Config{CheckpointDir: root}}
@@ -397,9 +398,6 @@ func TestRestoreClockInputEndpoint(t *testing.T) {
 	}
 	if _, err := fetchRestoreClockInput(t.Context(), srv.Client(), srv.URL, "missing"); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Errorf("missing checkpoint: %v", err)
-	}
-	if _, err := fetchRestoreClockInput(t.Context(), srv.Client(), srv.URL, ".."); err == nil {
-		t.Errorf("bad id accepted")
 	}
 	if _, err := fetchRestoreClockInput(t.Context(), srv.Client(), srv.URL+"/bad", "c0"); err == nil {
 		t.Errorf("an input without an estimate accepted")

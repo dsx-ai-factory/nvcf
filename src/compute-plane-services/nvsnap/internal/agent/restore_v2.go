@@ -396,12 +396,8 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			return nil, fmt.Errorf("criu-v2: read the dumped clock the restored tasks resume at: %w", err)
 		}
 	}
-	// resumedAt is when the GPU resume returned: the restore's span ends
-	// there, wherever the other tasks are let go.
-	var resumedAt time.Time
-	// continueTasks resumes the restored tasks the GPU resume did not, once
-	// it has: CRIU left them all stopped for the clocks (clockThroughGPU).
-	// A group rank's run only at the unlock (restoreTail.run).
+	// continueTasks resumes the restored tasks the GPU resume did not, right
+	// after it: CRIU left them all stopped for the clocks (clockThroughGPU).
 	continueTasks := func() error {
 		if !clockThroughGPU {
 			return nil
@@ -418,7 +414,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		if err != nil {
 			return fmt.Errorf("criu-v2: resume the restored tasks: %w", err)
 		}
-		spent := resumedAt.Sub(criuStart) - clockWait
+		spent := time.Since(criuStart) - clockWait
 		if err := recordRestoreSpan(checkpointDir, spent); err != nil {
 			log.WithError(err).Warn("criu-v2: cannot record the restore's length; the next one estimates its clock budget")
 		}
@@ -482,7 +478,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		// Run to its end under its own deadline: cut off by the agent
 		// stopping, it would leave the tree stopped without its GPU memory.
 		waited, err := gpushareResumeWithGPUsOf(context.WithoutCancel(ctx), resumePID, hostPID, gs.PIDs, gpuMap, fabricDir, holdGate, 0, clockAt, log)
-		clockWait, resumedAt = waited, time.Now()
+		clockWait = waited
 		if clockThroughGPU {
 			times.add("clock_wait", waited)
 		}
@@ -499,30 +495,17 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	tail := restoreTail{
 		group: sess != nil, gpu: gs != nil, netUnlock: group.InetAddrMap != "", placeholder: placeholderInfo,
 		resumeGPU: resumeGPU, continueTasks: continueTasks,
-		awaitOpen: func() error {
-			// Every pod of the instance must be restored before any of them
-			// sends: hold the lock until the driver says so, then release it
-			// in this pod's network namespace.
-			exited := func() error {
-				if gs == nil || toolPID == 0 {
-					return nil
-				}
-				return restoredTreeExited(procBase, toolPID, toolStart)
-			}
-			verdict, err := sess.awaitUnlock(ctx, exited, log)
-			return openRestoredOnUnlock(group.Session, verdict, err, exited, func() error {
-				if gs == nil {
-					return nil
-				}
-				return gpushareOpen(context.WithoutCancel(ctx), toolPID, gs.PIDs, log)
-			})
-		},
+		// Every pod of the instance must be restored before any of them
+		// sends: hold the lock until the driver says so, then release it in
+		// this pod's network namespace.
+		awaitOpen:  groupAwaitOpen(ctx, sess, procBase, gs, &toolPID, &toolStart, log),
 		unlockNet:  func() error { return netUnlock(ctx, hostPID, checkpointDir, log) },
 		resumeNIXL: resumeNIXL,
 		resumeMX: func() {
 			goResumeRestoredModelExpress(ctx, gs, tools.gpuToolText(), toolPID, a.restoredMXHostFor(ctx, gs, metadata.SourcePodIP, group, tools.gpuToolText()), log)
 		},
 	}
+	tail.killTree = func() { killFailedGroupRank(procBase, hostPID, pidnsCapture, log) }
 	tail.releaseMarker = clearMarker
 	err = tail.run()
 	markerKept = tail.markerKept
@@ -810,6 +793,9 @@ type restoreTail struct {
 	unlockNet     func() error
 	resumeNIXL    func() error
 	resumeMX      func()
+	// killTree kills the restored tree of a GPU rank of a group whose
+	// tail failed.
+	killTree func()
 	// releaseMarker removes the placeholder's restore marker
 	// (capture_marker.go). run hands it to a restoredNotServing failure,
 	// and sets markerKept: the marker stays until the placeholder is
@@ -827,46 +813,59 @@ type restoreTail struct {
 // of the instance has resumed (gpushareOpen): the unlock is that point, as
 // a pod reports restored only after its resume and the unlock comes once
 // every pod has; on any other outcome they stay held
-// (openHeldGPUOnUnlock). Its other restored tasks (continueTasks) stay
-// stopped through that hold and run once the network is unlocked: one that
-// keeps a lease (an engine's front process that holds no GPU, say) cannot
-// renew it with its network locked, and the hold lasts until the slowest
-// pod has restored (docs/design/RESTORE-CLOCK-GPU-RELOAD.md, "Thawed while
-// locked"). After the network unlock, the NIXL KV connector
+// (openHeldGPUOnUnlock). After the network unlock, the NIXL KV connector
 // listens and ModelExpress republishes over it. The engine takes no
 // requests until its connector is back, so a failed resume fails the
 // restore; outside a group, it is marked restoredNotServing, for the
 // placeholder to be disposed of (a group's leader disposes of its
 // members).
+//
+// A GPU rank of a group whose tail fails kills its restored tree
+// (killTree): left as it is, it would sit with its network locked and its
+// GPU launches held until the driver's cleanup deleted the pod; killed, the
+// pod fails at once.
 func (t *restoreTail) run() error {
 	if t.group {
-		if t.gpu {
-			if err := t.resumeGPU(true); err != nil {
-				return err
-			}
+		err := t.runGroup()
+		if err != nil && t.gpu {
+			t.killTree()
 		}
-		if err := t.awaitOpen(); err != nil {
-			return err
-		}
-		if t.netUnlock {
-			if err := t.unlockNet(); err != nil {
-				return err
-			}
-		}
-		if t.gpu {
-			if err := t.continueTasks(); err != nil {
-				return err
-			}
-		}
-		if err := t.resumeNIXL(); err != nil {
-			return err
-		}
-		t.resumeMX()
-		return nil
+		return err
 	}
 	if !t.gpu {
 		return nil
 	}
+	return t.runAlone()
+}
+
+// runGroup is run's part for a member of a group restore.
+func (t *restoreTail) runGroup() error {
+	if t.gpu {
+		if err := t.resumeGPU(true); err != nil {
+			return err
+		}
+		if err := t.continueTasks(); err != nil {
+			return err
+		}
+	}
+	if err := t.awaitOpen(); err != nil {
+		return err
+	}
+	if t.netUnlock {
+		if err := t.unlockNet(); err != nil {
+			return err
+		}
+	}
+	if err := t.resumeNIXL(); err != nil {
+		return err
+	}
+	t.resumeMX()
+	return nil
+}
+
+// runAlone is run's part for a restore on its own, of a tree under the
+// gpushare library.
+func (t *restoreTail) runAlone() error {
 	if err := t.resumeGPU(false); err != nil {
 		return err
 	}
@@ -880,4 +879,42 @@ func (t *restoreTail) run() error {
 	}
 	t.resumeMX()
 	return nil
+}
+
+// killFailedGroupRank kills the restored tree of a GPU rank of a group
+// whose restore failed after CRIU (restoreTail.run): the pod then fails at
+// once rather than sit locked with its GPU launches held until the driver
+// deletes it.
+func killFailedGroupRank(procBase string, hostPID int, c pidNSCapture, log *logrus.Entry) {
+	root, err := restoredRootHostPID(procBase, hostPID, c)
+	if err != nil {
+		log.WithError(err).Warn("criu-v2: the group restore failed; cannot find the restored tree to kill, it stays until the pod is deleted")
+		return
+	}
+	start, err := procStartTime(procBase, root)
+	if err != nil {
+		log.WithError(err).Warn("criu-v2: the group restore failed; cannot read the restored root, it stays until the pod is deleted")
+		return
+	}
+	n, err := killRestoredTree(procBase, root, start, killPID)
+	if err != nil {
+		log.WithError(err).WithField("killed", n).Warn("criu-v2: the group restore failed; could not kill all of the restored tree")
+		return
+	}
+	log.WithFields(logrus.Fields{"root": root, "killed": n}).Warn("criu-v2: the group restore failed after CRIU; killed the restored tree")
+}
+
+// groupAwaitOpen is a group member's wait for the instance
+// (restoreTail.awaitOpen): it watches the restored tree, whose root the
+// GPU resume sets in *toolPID and *toolStart, and opens the held GPU
+// launches of gs's processes on "unlock" (awaitOpenRestored).
+func groupAwaitOpen(ctx context.Context, sess *restoreSession, procBase string, gs *GPUShareInfo, toolPID *int, toolStart *uint64, log *logrus.Entry) func() error {
+	return func() error {
+		return sess.awaitOpenRestored(ctx, restoredTreeWatch(procBase, gs != nil, toolPID, toolStart), func() error {
+			if gs == nil {
+				return nil
+			}
+			return gpushareOpen(context.WithoutCancel(ctx), *toolPID, gs.PIDs, log)
+		}, log)
+	}
 }

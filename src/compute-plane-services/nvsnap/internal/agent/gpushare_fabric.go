@@ -282,7 +282,9 @@ type restoreV2Group struct {
 
 // restoreSession is one pod's directory in a group restore.
 type restoreSession struct {
-	dir *fabricSessionDir
+	// session is the group restore's fabric session.
+	session string
+	dir     *fabricSessionDir
 	// containerDir is where the gpushare tool sees it ("" without gpushare).
 	containerDir string
 	close        func()
@@ -306,7 +308,7 @@ func (a *Agent) openRestoreSession(g restoreV2Group, work *confinedDir, gpushare
 		return nil, err
 	}
 	var once sync.Once
-	return &restoreSession{dir: dir, containerDir: cdir, close: func() { once.Do(closeFn) }}, nil
+	return &restoreSession{session: g.Session, dir: dir, containerDir: cdir, close: func() { once.Do(closeFn) }}, nil
 }
 
 // fabricUnlockWait bounds the hold: TCP gives up on a connection held
@@ -330,6 +332,16 @@ func (s *restoreSession) awaitUnlock(ctx context.Context, watch func() error, lo
 	log.WithFields(logrus.Fields{"verdict": v, "held": time.Since(t0).Round(time.Millisecond).String()}).
 		Info("group restore: the network lock's hold for the other pods ended")
 	return v, err
+}
+
+// awaitOpenRestored is a group rank's wait for the instance: it reports the
+// pod restored, waits for the driver's verdict while watching the restored
+// tree (watch, restoredTreeWatch), and lets the held GPU launches through
+// (open) only on "unlock" with the tree still there
+// (openRestoredOnUnlock).
+func (s *restoreSession) awaitOpenRestored(ctx context.Context, watch, open func() error, log *logrus.Entry) error {
+	verdict, err := s.awaitUnlock(ctx, watch, log)
+	return openRestoredOnUnlock(s.session, verdict, err, watch, open)
 }
 
 // waitFabricVerdictFile polls name in the session for "unlock" or "abort",

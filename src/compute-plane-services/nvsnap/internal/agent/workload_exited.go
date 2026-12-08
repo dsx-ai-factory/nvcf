@@ -49,6 +49,7 @@ func errNoGPUProcess(session string) error {
 // procStat is what the agent reads of a process's /proc/<pid>/stat.
 type procStat struct {
 	state   byte   // field 3: R, S, D, Z (zombie), X (dead), ...
+	ppid    int    // field 4
 	threads uint64 // field 20
 	start   uint64 // field 22: clock ticks since boot
 	// exitCode is field 52, a zombie's wait status (Linux 3.5+);
@@ -78,6 +79,9 @@ func readProcStat(procBase string, pid int) (procStat, error) {
 	}
 	var st procStat
 	st.state = f[stateField][0]
+	if st.ppid, err = strconv.Atoi(f[1]); err != nil {
+		return procStat{}, err
+	}
 	if st.threads, err = strconv.ParseUint(f[threadsField], 10, 64); err != nil {
 		return procStat{}, err
 	}
@@ -273,4 +277,67 @@ func dumpFailure(err error, dumped bool, procBase string, pid int, start uint64,
 		awaitEnded(procBase, pid, start, workloadExitGrace)
 	}
 	return workloadExitedErr(err, procBase, pid, start)
+}
+
+// restoredTreeWatch is a group rank's check, during its hold, that its
+// restored tree is still there (restoredTreeExited): *pid and *start are
+// the root's, once the GPU resume set them. Nil until then, and for a tree
+// not under the gpushare library.
+func restoredTreeWatch(procBase string, gpu bool, pid *int, start *uint64) func() error {
+	return func() error {
+		if !gpu || *pid == 0 {
+			return nil
+		}
+		return restoredTreeExited(procBase, *pid, *start)
+	}
+}
+
+// killRestoredTree SIGKILLs (kill) the restored tree whose root is host pid
+// root, started at start: the root and every descendant, found by their
+// parents. A root whose start time is not start (its pid now another
+// process's) is not touched. It returns how many it killed.
+func killRestoredTree(procBase string, root int, start uint64, kill func(int) error) (int, error) {
+	if root <= 0 {
+		return 0, errors.New("no restored root to kill")
+	}
+	st, err := readProcStat(procBase, root)
+	if err != nil {
+		return 0, fmt.Errorf("the restored root, host pid %d: %w", root, err)
+	}
+	if st.start != start {
+		return 0, fmt.Errorf("host pid %d is no longer the restored root", root)
+	}
+	ents, err := os.ReadDir(procBase)
+	if err != nil {
+		return 0, err
+	}
+	children := map[int][]int{}
+	for _, e := range ents {
+		pid, aerr := strconv.Atoi(e.Name())
+		if aerr != nil {
+			continue
+		}
+		if s, serr := readProcStat(procBase, pid); serr == nil {
+			children[s.ppid] = append(children[s.ppid], pid)
+		}
+	}
+	tree, seen := []int{root}, map[int]bool{root: true}
+	for i := 0; i < len(tree); i++ {
+		for _, c := range children[tree[i]] {
+			if !seen[c] {
+				seen[c] = true
+				tree = append(tree, c)
+			}
+		}
+	}
+	n := 0
+	var errs []error
+	for _, pid := range tree {
+		if kerr := kill(pid); kerr != nil && !errors.Is(kerr, syscall.ESRCH) {
+			errs = append(errs, fmt.Errorf("kill %d: %w", pid, kerr))
+			continue
+		}
+		n++
+	}
+	return n, errors.Join(errs...)
 }
