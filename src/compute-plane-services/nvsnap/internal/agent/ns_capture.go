@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -595,7 +596,7 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 // nsKeptKeys are the record keys a commit keeps from the claim: the
 // attempts (captures, and those abandoned, which do not spend one) among
 // them.
-var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", "source", groupAgentBundleKey, recordDriverKey, "previousReason"}
+var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", "source", groupAgentBundleKey, recordDriverKey, "previousReason", nscapture.RuleRecaptureKey}
 
 func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec nscapture.Record, failure *nscapture.Refusal) (bool, error) {
 	written := false
@@ -1063,9 +1064,11 @@ func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *
 	}
 	failed := false
 	var captures, state string
+	var after map[string]string
 	if err := n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		failed = coldVerifyFailed(d, key, sess)
 		captures, state = d["captures"], d["state"]
+		after = maps.Clone(d)
 		return failed
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -1075,6 +1078,7 @@ func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *
 	}
 	switch {
 	case failed && state == criuGroupStateAbandoned:
+		n.c.observeAbandoned(ctx, key, ns, after, time.Now())
 		log.WithFields(logrus.Fields{"reason": sess.Reason, "captures": captures, "fingerprintRule": nscapture.FingerprintRule}).
 			Warn("namespace restore: the verify restore of a capture recorded under an older slot fingerprint rule ended cold; the capture is abandoned, its attempt given back, and a later warm instance captures again")
 	case failed:
@@ -1102,16 +1106,18 @@ func coldVerifyFailed(d map[string]string, key string, sess *nscapture.Session) 
 	if err != nil || sess.CreatedAt.Before(started) {
 		return false
 	}
-	if nscapture.OlderRuleSlots(d) {
+	if nscapture.OlderRuleSlots(d) && strings.Contains(sess.Reason, nscapture.OlderRuleMismatch) {
 		// Its members were stamped under an older fingerprint rule (an
 		// agent of another build admitted them), which no pod admitted
-		// now matches: its verify restore could not fill a slot, and says
-		// nothing of the capture. Abandoned, as a verification whose
-		// namespace ended is: the attempt is given back, and the
-		// configuration is captured again.
-		abandonData(d, d["sourceNamespace"], time.Now())
-		d["reason"] = fmt.Sprintf("abandoned: its slots carry fingerprints of an older rule (now %s), which its verify restore could not match (%s); %s",
-			nscapture.FingerprintRule, sess.Reason, abandonNext(d))
+		// now matches: its verify restore ended cold because a pod could
+		// not match a slot (Admit's reason says so), which says nothing
+		// of the capture. Abandoned, as a verification whose namespace
+		// ended is: the attempt is given back, and the configuration is
+		// captured again. Any other cold end of such a capture fails it.
+		abandonData(d, d["sourceNamespace"], time.Now(), func(d map[string]string) string {
+			return fmt.Sprintf("abandoned: its slots carry fingerprints of an older rule (now %s), which its verify restore could not match (%s); %s",
+				nscapture.FingerprintRule, sess.Reason, abandonNext(d))
+		})
 		return true
 	}
 	return recordFailure(d, d["checkpoint.0"], true, fmt.Errorf("its verify restore ended cold: %s", sess.Reason))

@@ -110,15 +110,16 @@ func abandoned(d map[string]string) map[string]string {
 	for k, x := range d {
 		v[k] = x
 	}
-	abandonData(v, d["sourceNamespace"], time.Now())
+	abandonData(v, d["sourceNamespace"], time.Now(), nil)
 	return v
 }
 
 // abandonData makes record data d, a capture being verified in namespace
-// ns, abandoned at now. It reports whether this is the capture's first
-// abandonment: an earlier agent may have stamped groupAbandonedKey and
-// kept the state, and its outcome is counted already.
-func abandonData(d map[string]string, ns string, now time.Time) bool {
+// ns, abandoned at now, with reason (nil: abandonReason, its namespace
+// ended), told d as abandoned. It reports whether this is the capture's
+// first abandonment: an earlier agent may have stamped groupAbandonedKey
+// and kept the state, and its outcome is counted already.
+func abandonData(d map[string]string, ns string, now time.Time, reason func(d map[string]string) string) bool {
 	first := d[groupAbandonedKey] == ""
 	if first {
 		d[groupAbandonedKey] = now.UTC().Format(time.RFC3339)
@@ -126,7 +127,11 @@ func abandonData(d map[string]string, ns string, now time.Time) bool {
 	n, _ := strconv.Atoi(d[groupAbandonedCapturesKey])
 	d[groupAbandonedCapturesKey] = strconv.Itoa(n + 1)
 	d["state"] = criuGroupStateAbandoned
-	d["reason"] = abandonReason(ns, d)
+	if reason == nil {
+		d["reason"] = abandonReason(ns, d)
+	} else {
+		d["reason"] = reason(d)
+	}
 	return first
 }
 
@@ -171,7 +176,7 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns, started s
 		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] != ns || d["startedAt"] != started {
 			return false // verified, failed, captured again, or ended by another agent
 		}
-		first = abandonData(d, ns, now)
+		first = abandonData(d, ns, now, nil)
 		data = make(map[string]string, len(d))
 		for k, v := range d {
 			data[k] = v

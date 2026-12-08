@@ -88,9 +88,9 @@ func TestNamespaceRestoreWritesRegistrationsInTheNewNamespace(t *testing.T) {
 
 // A2: a complete namespace capture recorded before captures kept their
 // members' namespace dependence restores nowhere; its configuration is
-// captured again, once even when its attempts are spent (MINOR 6), and
-// not after that one. A v1 record, or a v2 record that knows its
-// namespace, is not.
+// captured again, also when its attempts are spent (MINOR 6), once for the
+// current rule (its claim records ruleRecapture), and not after that one.
+// A v1 record, or a v2 record that knows its namespace, is not.
 func TestOlderRuleNamespaceRecordIsCapturedAgain(t *testing.T) {
 	older := func(captures int, extra map[string]string) map[string]string {
 		d := map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateComplete,
@@ -107,8 +107,8 @@ func TestOlderRuleNamespaceRecordIsCapturedAgain(t *testing.T) {
 	if !criuGroupRecaptures(older(criuGroupMaxCaptures, nil), now, "b") {
 		t.Fatal("an older-rule record whose attempts are spent is stuck: it restores nowhere and is never captured again")
 	}
-	if criuGroupRecaptures(older(criuGroupMaxCaptures+1, nil), now, "b") {
-		t.Fatal("captured again past its one recapture outside the attempts")
+	if criuGroupRecaptures(older(criuGroupMaxCaptures+1, map[string]string{nscapture.RuleRecaptureKey: nscapture.RecordRule}), now, "b") {
+		t.Fatal("captured again past its one recapture for this rule")
 	}
 	if criuGroupRecaptures(older(1, map[string]string{"namespace": "sr-a"}), now, "b") {
 		t.Fatal("a record that knows its namespace is captured again")

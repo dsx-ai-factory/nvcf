@@ -244,7 +244,10 @@ func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 	if _, ok, err := adm.Record(ctx, "sr-rec", labels); ok || err != nil {
 		t.Fatalf("an older-rule record with its attempts spent was found, so never captured again: %v %v", ok, err)
 	}
+	// Its one recapture for the current rule made (the claim records the
+	// rule), it is found, whatever its attempts.
 	cm.Data["captures"] = strconv.Itoa(criuGroupMaxCaptures + 1)
+	cm.Data[nscapture.RuleRecaptureKey] = nscapture.RecordRule
 	if _, err := kc.CoreV1().ConfigMaps(b.criuFailedNamespace()).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -732,9 +735,11 @@ func TestNamespaceCaptureOlderRuleFingerprintsAreCapturedAgain(t *testing.T) {
 	if _, ok, err := adm.Record(ctx, "sr-new", labels); ok || err != nil {
 		t.Fatalf("admission found the older-rule capture (its pods would start cold, never captured again): %v %v", ok, err)
 	}
-	// The recapture spends the one attempt past the budget; a record
-	// still of the older rule after it is found, and not captured again.
+	// Its one recapture for the current rule made (the claim records the
+	// rule): a record still of the older rule after it is not captured
+	// again.
 	d["captures"] = strconv.Itoa(criuGroupMaxCaptures + 1)
+	d[nscapture.RuleRecaptureKey] = nscapture.RecordRule
 	if criuGroupRecaptures(d, time.Now(), b.currentBundle()) {
 		t.Fatal("captured again past its one recapture")
 	}
@@ -770,7 +775,7 @@ func TestColdVerifyOfOlderRuleSlotsGivesTheAttemptBack(t *testing.T) {
 			"checkpoint.0": "ck-0", "node.0": "n0"}
 	}
 	sess := &nscapture.Session{Namespace: "sr-a", Record: "k", State: nscapture.SessionCold, CreatedAt: time.Now(),
-		Reason: "pod w-0: no slot of the capture matches apps/StatefulSet/w/n1-0a/0"}
+		Reason: "pod w-0: no slot of the capture matches apps/StatefulSet/w/n1-0a/0: " + nscapture.OlderRuleMismatch + " (now n1), which no pod admitted now matches"}
 
 	d := verifying("01b2b0956e538ebe")
 	if !coldVerifyFailed(d, "k", sess) {
@@ -781,6 +786,15 @@ func TestColdVerifyOfOlderRuleSlotsGivesTheAttemptBack(t *testing.T) {
 	}
 	if !captureBudgetLeft(d, false) || !criuGroupRecaptures(d, time.Now(), "any") {
 		t.Fatalf("its last attempt was spent: %v", d)
+	}
+
+	// An older-rule capture whose verify restore ended cold for another
+	// reason failed: its attempt is spent.
+	real := *sess
+	real.Reason = "the restore failed: member 0: criu restore failed"
+	d = verifying("01b2b0956e538ebe")
+	if !coldVerifyFailed(d, "k", &real) || d["state"] != criuGroupStateRestoreFailed || d[groupAbandonedCapturesKey] != "" {
+		t.Fatalf("an older-rule capture's real failure: %v", d)
 	}
 
 	d = verifying(nscapture.FingerprintRule + "-0a")

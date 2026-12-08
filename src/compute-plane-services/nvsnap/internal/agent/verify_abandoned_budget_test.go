@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strconv"
 	"testing"
 	"time"
@@ -530,5 +531,99 @@ func TestBoundCaptureOfAnEndedNamespace_AdmissionHolds(t *testing.T) {
 	}
 	if why, _, _ := b.e.RecordBlocks(ctx, key, "sticky"); why == "" {
 		t.Error("a capture this build bound is captured again: it would bind again")
+	}
+}
+
+// A complete capture recorded under an older rule whose attempts are all
+// spent (captures=4: its last recapture was for an earlier rule) is
+// captured again once for the current rule: a rule change says nothing
+// bad about the capture. Admission holds the namespace for it. The
+// recapture records the rule, so the same record is not captured again
+// for it, and a recapture that fails falls back to the attempt budget,
+// which is spent: no loop.
+func TestOlderRuleRecapture_OncePerRuleWhateverTheBudget(t *testing.T) {
+	b := newAbandonBed(t, "GB300-rule")
+	ctx := context.Background()
+	key := b.key()
+	b.c.a.nsCapture = b.n
+	b.c.a.nsCaptureOnce.Do(func() {})
+	labels := map[string]string{"function-version-id": b.fv}
+	b.namespace(t, "sr-new", time.Now())
+	older := func(extra map[string]string) {
+		d := map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+			"startedAt": rfc(time.Now().Add(-48 * time.Hour))}
+		maps.Copy(d, extra)
+		b.record(t, key, true, d)
+		cm, _ := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+		cm.Data["slot.0"] = "apps/StatefulSet/engine/01b2b0956e538ebe/0" // before the fingerprint rule
+		if _, err := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace()).Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	older(nil)
+	d := b.get(t, key)
+	if !nscapture.RecordedUnderOlderRule(d) || captureBudgetLeft(d, true) {
+		t.Fatalf("the bed is not an older-rule record with its budget spent: %v", d)
+	}
+	if !criuGroupRecaptures(d, time.Now(), b.c.a.currentBundle()) {
+		t.Fatal("an older-rule record with its attempts spent is not captured again for the new rule")
+	}
+	if _, found, err := b.n.record(ctx, "sr-new", labels); found || err != nil {
+		t.Fatalf("admission served the older-rule record (found %v, err %v): every namespace would start cold", found, err)
+	}
+	plan := &nscapture.Plan{Namespace: "sr-new", Scope: "function-version/" + b.fv,
+		Members: []nscapture.Member{{Pod: leaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
+	ok, started, err := b.e.ClaimRecord(ctx, key, plan)
+	if err != nil || !ok {
+		t.Fatalf("claim = %v, %v", ok, err)
+	}
+	if got := b.get(t, key)[nscapture.RuleRecaptureKey]; got != nscapture.RecordRule {
+		t.Fatalf("the claim did not record its rule: %q", got)
+	}
+
+	// It fails: the attempt budget decides, and it is spent.
+	b.e.EndCapture(ctx, key, started, "the capture failed")
+	if d := b.get(t, key); criuGroupRecaptures(d, time.Now(), b.c.a.currentBundle()) || d[nscapture.RuleRecaptureKey] != nscapture.RecordRule {
+		t.Fatalf("a failed rule recapture is captured again, or forgot its rule: %v", d)
+	}
+
+	// It succeeds: the record is of the current rule, its rule kept.
+	ok, started, err = b.e.ClaimRecord(ctx, key, plan)
+	if ok || err != nil {
+		t.Fatalf("a failed rule recapture with its budget spent was claimed again: %v %v", ok, err)
+	}
+	older(nil)
+	if ok, started, err = b.e.ClaimRecord(ctx, key, plan); err != nil || !ok {
+		t.Fatalf("claim = %v, %v", ok, err)
+	}
+	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: plan.Scope, Slots: plan.Slots(),
+		Checkpoints: []string{"ck-new"}, Namespace: "sr-new"}
+	if written, err := b.e.CommitRecord(ctx, key, started, rec, nil); err != nil || !written {
+		t.Fatalf("commit = %v, %v", written, err)
+	}
+	d = b.get(t, key)
+	if nscapture.RecordedUnderOlderRule(d) || d[nscapture.RuleRecaptureKey] != nscapture.RecordRule || criuGroupRecaptures(d, time.Now(), b.c.a.currentBundle()) {
+		t.Fatalf("after its rule recapture: %v", d)
+	}
+
+	// A record still of an older rule after its recapture for this rule
+	// is not captured again for it.
+	older(map[string]string{nscapture.RuleRecaptureKey: nscapture.RecordRule})
+	if criuGroupRecaptures(b.get(t, key), time.Now(), b.c.a.currentBundle()) {
+		t.Fatal("captured again for a rule it was already captured again for")
+	}
+	if _, found, _ := b.n.record(ctx, "sr-new", labels); !found {
+		t.Fatal("admission holds for a recapture that will not come")
+	}
+	// One recorded for an earlier rule is due again.
+	older(map[string]string{nscapture.RuleRecaptureKey: "namespace"})
+	if !criuGroupRecaptures(b.get(t, key), time.Now(), b.c.a.currentBundle()) {
+		t.Fatal("a recapture for an earlier rule stops the current rule's")
+	}
+	// The abandoned-capture limit still holds.
+	older(map[string]string{groupAbandonedCapturesKey: strconv.Itoa(criuGroupMaxAbandoned)})
+	if criuGroupRecaptures(b.get(t, key), time.Now(), b.c.a.currentBundle()) {
+		t.Fatal("captured again past the abandoned-capture limit")
 	}
 }

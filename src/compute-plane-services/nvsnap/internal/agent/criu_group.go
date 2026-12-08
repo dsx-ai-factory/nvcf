@@ -1330,13 +1330,17 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 		started, err := time.Parse(time.RFC3339, data["startedAt"])
 		return left && (err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute)
 	case criuGroupStateComplete:
-		// A namespace capture recorded before captures kept their
-		// members' namespace dependence restores nowhere: its
-		// configuration is captured again, once even when its attempts
-		// are spent, or it would start cold for good. The recapture
-		// counts past criuGroupMaxCaptures and records its namespace
-		// dependence, so it is never captured again on this ground.
-		return captureBudgetLeft(data, true) && nscapture.RecordedUnderOlderRule(data)
+		// A namespace capture recorded under an older rule (without its
+		// members' namespace dependence, or with slot fingerprints no pod
+		// admitted now matches) restores nowhere: its configuration is
+		// captured again, or it would start cold for good. The rule
+		// change says nothing bad about the capture, so its spent
+		// attempts do not stop it: once per rule (RuleRecaptureDue; the
+		// claim records the rule), within the abandoned-capture limit,
+		// which stops a configuration whose captures never get to be
+		// verified from being frozen again and again.
+		abandonedN, _ := strconv.Atoi(data[groupAbandonedCapturesKey])
+		return nscapture.RuleRecaptureDue(data) && abandonedN < criuGroupMaxAbandoned
 	}
 	return false
 }
@@ -1453,6 +1457,13 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	data["captures"] = strconv.Itoa(n + 1)
 	if a := prev.Data[groupAbandonedCapturesKey]; a != "" && !replace {
 		data[groupAbandonedCapturesKey] = a
+	}
+	// A capture of an older rule's record is that rule's one recapture.
+	if r := prev.Data[nscapture.RuleRecaptureKey]; r != "" && !replace {
+		data[nscapture.RuleRecaptureKey] = r
+	}
+	if nscapture.RuleRecaptureDue(prev.Data) {
+		data[nscapture.RuleRecaptureKey] = nscapture.RecordRule
 	}
 	if prev.Data["reason"] != "" {
 		data["previousReason"] = truncate(prev.Data["reason"], groupReasonMax)

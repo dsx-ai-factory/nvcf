@@ -537,8 +537,8 @@ func TestRestoringSessionBound(t *testing.T) {
 // again: the cold reason says so, not only that no slot matches.
 func TestAdmitSaysWhenTheCaptureIsOfAnOlderFingerprintRule(t *testing.T) {
 	for _, tc := range []struct{ state, want string }{
-		{StateComplete, "its recapture budget is spent"},
-		{StateVerifying, "its verification ends here"},
+		{StateComplete, "not captured again under this rule"},
+		{StateVerifying, "captured again while attempts remain"},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
 			b := newSessionBed(t, shapes[0])

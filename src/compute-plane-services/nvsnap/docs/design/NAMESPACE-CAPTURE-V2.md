@@ -458,13 +458,20 @@ cannot serve again.
     A stamp of an older rule is no fingerprint (`no-fingerprint`,
     transient). A complete record with an older-rule fingerprint is
     `RecordedUnderOlderRule`: admission reads it as no capture and holds
-    the namespace, and its next warm instance captures it again, once,
-    also with its attempts spent. Nothing is counted against the capture
-    meanwhile. A capture being verified whose slots are of an older rule
-    (its pods stamped by another build) cannot fill a slot: its cold
-    verify is abandoned, its attempt given back, not failed. A complete
-    one served to admission (its recapture budget spent) ends each new
-    namespace cold with a reason that names the older rule;
+    the namespace, and its next warm instance captures it again. A rule
+    change says nothing bad about the capture, so this recapture ignores
+    the attempt budget: once per rule version (`RecordRule`, the
+    namespace-dependence and fingerprint rules; the claim writes it as
+    `ruleRecapture`), within the abandoned-capture limit. A recapture
+    that fails falls back to the attempt budget, and the record keeps
+    `ruleRecapture`, so it cannot loop. Nothing is counted against the
+    capture meanwhile. A capture being verified whose slots are of an
+    older rule (its pods stamped by another build) cannot fill a slot:
+    when its verify ends cold for that reason, it is abandoned and its
+    attempt given back; any other cold end fails it. A complete one
+    served to admission (its rule recapture made, or its abandoned
+    captures spent) ends each new namespace cold with a reason that
+    names the older rule;
   - the index from the first configured label the pod carries
     (`apps.kubernetes.io/pod-index`, `statefulset.kubernetes.io/pod-name`,
     `grove.io/podclique-pod-index`,

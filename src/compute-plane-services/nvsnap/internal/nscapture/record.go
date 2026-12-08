@@ -192,6 +192,25 @@ func RecordedUnderOlderRule(d map[string]string) bool {
 	return d["namespace"] == "" || OlderRuleSlots(d)
 }
 
+// RecordRule names the rules that can make a complete record one of an
+// older rule (RecordedUnderOlderRule): the members' namespace dependence
+// ("namespace") and the slot fingerprint rule. Change it with either.
+const RecordRule = "namespace+" + FingerprintRule
+
+// RuleRecaptureKey records, on a record a capture claimed because it was of
+// an older rule, the RecordRule that capture was for: one recapture per
+// rule (RuleRecaptureDue).
+const RuleRecaptureKey = "ruleRecapture"
+
+// RuleRecaptureDue reports v2 record data d of an older rule
+// (RecordedUnderOlderRule) not yet captured again for the current rule
+// (RuleRecaptureKey). A rule change says nothing bad about the capture, so
+// its recapture does not depend on the capture's attempts; once per rule,
+// and rules change only with builds, so it cannot loop.
+func RuleRecaptureDue(d map[string]string) bool {
+	return RecordedUnderOlderRule(d) && d[RuleRecaptureKey] != RecordRule
+}
+
 // OlderRuleSlots reports v2 record data d with a slot whose fingerprint is
 // of an older rule (FingerprintRule): no pod admitted now matches it, so
 // nothing restores into that slot, whatever the record's state.

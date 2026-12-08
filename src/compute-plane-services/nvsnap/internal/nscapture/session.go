@@ -435,6 +435,11 @@ func truncate(s string, n int) string {
 	return s[:n]
 }
 
+// OlderRuleMismatch names, in a cold session's reason, a pod that matched
+// no slot because the capture's slots carry fingerprints of an older rule
+// (Admit): a cold restore that says nothing of the capture itself.
+const OlderRuleMismatch = "the capture was recorded under an older slot fingerprint rule"
+
 // Admission is the session's answer for one pod.
 type Admission struct {
 	// Restore: the pod is admitted as the placeholder of Slot (an index
@@ -505,12 +510,13 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 		if rec.HasOlderRuleSlot() {
 			// Admission reads such a capture as none while it may be
 			// captured again (the agent's record lookup): one served here
-			// is out of recapture attempts, or is being verified.
-			next := "its recapture budget is spent, so it is not captured again until the record is retired"
+			// had its one recapture for this rule, or is out of abandoned
+			// captures, or is being verified.
+			next := "it is not captured again under this rule (one recapture per rule, within the abandoned-capture limit) until the record is retired"
 			if rec.State == StateVerifying {
-				next = "its verification ends here, and it is captured again"
+				next = "its verification ends here, without counting against the capture, which is captured again while attempts remain"
 			}
-			why += fmt.Sprintf(": the capture was recorded under an older slot fingerprint rule (now %s), which no pod admitted now matches; %s", FingerprintRule, next)
+			why += fmt.Sprintf(": %s (now %s), which no pod admitted now matches; %s", OlderRuleMismatch, FingerprintRule, next)
 		}
 		return flip(why)
 	}
