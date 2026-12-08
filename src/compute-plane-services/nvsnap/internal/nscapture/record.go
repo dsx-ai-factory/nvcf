@@ -123,6 +123,11 @@ type Record struct {
 	// recapture (RuleRecaptureDue): the RecordRule the held pods are
 	// stamped with (HeldForRuleAnnotation). Not stored.
 	HeldForRule string
+	// Refused is set, with ok true, when the record is a structural
+	// refusal that still holds for this agent (its sticky key matches):
+	// why. Admission neither holds the namespace for a capture nor
+	// restores into it; its pods start cold (Restorable). Not stored.
+	Refused string
 }
 
 // LeftOutMember is a member a capture left out: its pod, its controller
@@ -399,6 +404,8 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 // every member has a checkpoint.
 func (r Record) Restorable(ns string) (bool, string) {
 	switch {
+	case r.Refused != "":
+		return false, "the configuration is refused for capture: " + r.Refused
 	case r.State == StateComplete && r.Namespace == "":
 		return false, "the capture was recorded under an older rule, without its members' namespace dependence; its configuration is captured again"
 	case r.BoundNamespace != "" && r.BoundNamespace != ns:

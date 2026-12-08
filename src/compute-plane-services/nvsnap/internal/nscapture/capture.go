@@ -512,7 +512,20 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		err = fmt.Errorf("%d checkpoints for %d members", len(results), len(plan.Members))
 	}
 	var f *Refusal
+	var q *Refusal
 	switch {
+	case err != nil && !stopped && errors.As(err, &q) && q.Class() == Structural:
+		// Refused at the quiesce by name for what the workload's code
+		// holds (ReasonQuiesceRefused): every process resumed, nothing
+		// frozen past the vote. A refusal for the configuration, not a
+		// failed capture: committed over the claim with the refusal
+		// (the engine keys it sticky and gives the attempt back), so the
+		// configuration's later instances are neither held nor frozen.
+		_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, q)
+		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
+		c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", q.Error())
+		res.Outcome, res.Refusal, res.Detail = CaptureRefused, q, q.Error()
+		return res
 	case err != nil:
 		f = refuse(ReasonCaptureFailed, "%v", err)
 	default:

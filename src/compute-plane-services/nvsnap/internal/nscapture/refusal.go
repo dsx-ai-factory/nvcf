@@ -62,6 +62,14 @@ const (
 	// expired. Not an attempt's: the agent releasing the hold counts it
 	// toward a due rule recapture (SpendRuleRecapture).
 	ReasonHoldExpired = "hold-expired"
+	// ReasonQuiesceRefused: the shim refused a GPU member's quiesce by
+	// name for what the workload's code holds (UCX used by a library it
+	// cannot release, NCCL GIN, net-plugin RDMA, CUDA IPC of memory it did
+	// not allocate): the same image and configuration refuse again on
+	// every instance. Decided at the quiesce vote, every process resumed,
+	// nothing frozen; the engine's Checkpoint returns it, and only for a
+	// checkpoint that did not stop the members.
+	ReasonQuiesceRefused = "quiesce-refused"
 )
 
 var reasonClass = map[string]Class{
@@ -82,6 +90,7 @@ var reasonClass = map[string]Class{
 	ReasonMemberSettling:  Transient,
 	ReasonNoRegistration:  Structural,
 	ReasonHoldExpired:     Transient,
+	ReasonQuiesceRefused:  Structural,
 }
 
 // waits are the transient reasons that clear on their own while the

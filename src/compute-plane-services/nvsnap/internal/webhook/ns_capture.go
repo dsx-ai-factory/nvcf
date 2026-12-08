@@ -154,7 +154,8 @@ func (m *Mutator) nsWorkerHold(pod *corev1.Pod, mp *metaPatcher) []PatchOp {
 
 // nsRecord returns the capture of pod's function version, ok false when
 // there is none in a usable state (a failed or running capture: the
-// namespace may be captured again).
+// namespace may be captured again). A structural refusal that still holds
+// (Record.Refused) is found: the namespace is not captured again.
 func (m *Mutator) nsRecord(ctx context.Context, pod *corev1.Pod, labels map[string]string) (nscapture.Record, bool, error) {
 	n := m.NamespaceCapture
 	if n.Record == nil {
@@ -168,8 +169,13 @@ func (m *Mutator) nsRecord(ctx context.Context, pod *corev1.Pod, labels map[stri
 		// Why it is held, when for the record's rule recapture.
 		return nscapture.Record{HeldForRule: rec.HeldForRule}, false, nil
 	}
-	switch rec.State {
-	case nscapture.StateComplete, nscapture.StateVerifying:
+	switch {
+	case rec.Refused != "":
+		// A structural refusal that holds for the configuration: found,
+		// so nothing is held for a capture that would be skipped, and its
+		// pods start cold (nscapture.Record.Restorable).
+		return rec, true, nil
+	case rec.State == nscapture.StateComplete, rec.State == nscapture.StateVerifying:
 		return rec, true, nil
 	}
 	return nscapture.Record{}, false, nil

@@ -51,6 +51,7 @@ go_test(
         "namespace_dependence_test.go",
         "nscapture_test.go",
         "ordered_start_test.go",
+        "quiesce_refusal_test.go",
         "release_test.go",
         "restore_test.go",
         "scale_test.go",

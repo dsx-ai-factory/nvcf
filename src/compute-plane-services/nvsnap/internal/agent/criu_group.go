@@ -1442,7 +1442,7 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 		}
 	}
 	replace := false
-	if !c.groupRecaptures(ctx, prev.Data) {
+	if !c.groupRecaptures(ctx, prev.Data) && !c.a.structuralRefusalLifted(key, prev.Data) {
 		for _, f := range replaceIf {
 			replace = replace || (replaceableRecord(prev.Data, time.Now()) && f(prev.Data))
 		}

@@ -480,12 +480,35 @@ func recordBlocks(d map[string]string, sticky string, recaptures func(map[string
 // and this agent's build, whose preflight read them (an unversioned
 // bundle's id is a hash of its files, which an agent fix does not change).
 // A change of any of them tries the configuration again.
-func (e *nsEngine) Sticky(key string) string {
-	return nscapture.StickyKey(key, e.n.a.currentBundle(), map[string]string{
-		"gpushareIBV": strconv.FormatBool(e.n.a.config.Webhook.GPUShareIBV),
-		"nixlPause":   strconv.FormatBool(e.n.a.config.Webhook.NIXLPause),
+func (e *nsEngine) Sticky(key string) string { return e.n.a.nsSticky(key) }
+
+// nsSticky is nsEngine.Sticky: what a structural refusal of record key
+// is keyed on.
+func (a *Agent) nsSticky(key string) string {
+	return nscapture.StickyKey(key, a.currentBundle(), map[string]string{
+		"gpushareIBV": strconv.FormatBool(a.config.Webhook.GPUShareIBV),
+		"nixlPause":   strconv.FormatBool(a.config.Webhook.NIXLPause),
 		"agent":       agentBuildID(),
 	})
+}
+
+// structuralRefusalHolds reports v2 record data d of a structural refusal
+// of record key that still holds for this agent: found under its bundle,
+// shim flags and build (nsSticky). It returns why.
+func (a *Agent) structuralRefusalHolds(key string, d map[string]string) (string, bool) {
+	if d[nsRefusalClassKey] != string(nscapture.Structural) || d[nsRefusedStickyKey] != a.nsSticky(key) {
+		return "", false
+	}
+	return d["reason"], true
+}
+
+// structuralRefusalLifted reports v2 record data d of a structural
+// refusal of record key found under another bundle, shim flag or agent
+// build than this agent's: what decided it changed, so a capture may take
+// the record over (claimGroupRecord), even under the same node bundle,
+// which criuGroupRecaptures alone would refuse.
+func (a *Agent) structuralRefusalLifted(key string, d map[string]string) bool {
+	return d[nsRefusalClassKey] == string(nscapture.Structural) && d[nsRefusedStickyKey] != a.nsSticky(key)
 }
 
 // agentBuildID identifies this agent's build: a hash of its executable,
@@ -664,6 +687,15 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	res, err := a.groupCheckpoint(cctx, GroupCheckpointRequest{Members: reqs, minMembers: 1}, e.log)
 	stopped := res != nil && res.Fabric.Went
 	if err != nil {
+		// A quiesce the shim refused by name, before anything stopped:
+		// a structural refusal of the configuration, not a failed
+		// capture (ns_quiesce_refusal.go).
+		if res != nil && !stopped {
+			if r := quiesceRefusal(res.Members); r != nil {
+				e.log.WithError(err).WithField("reason", r.Error()).Warn("namespace capture: a member's quiesce was refused by name for what its code holds; the configuration is refused until nvsnap or the function version changes")
+				return nil, false, r
+			}
+		}
 		return nil, stopped, err
 	}
 	if len(res.Members) != len(plan.Members) {
@@ -726,6 +758,16 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec ns
 		rec.Encode(d)
 		if failure != nil {
 			d["state"], d["reason"] = criuGroupStateFailed, truncate(failure.Error(), groupReasonMax)
+		}
+		if failure != nil && failure.Class() == nscapture.Structural {
+			// A refusal for the configuration found after the claim (a
+			// quiesce refused by name): sticky as one found before it
+			// (RecordRefusal), and the attempt the claim counted is
+			// given back, since nothing was frozen past the vote.
+			d[nsRefusalClassKey], d[nsRefusedStickyKey] = string(failure.Class()), e.Sticky(key)
+			if n, _ := strconv.Atoi(d["captures"]); n > 0 {
+				d["captures"] = strconv.Itoa(n - 1)
+			}
 		}
 		written = true
 		return true
@@ -1618,6 +1660,12 @@ func (n *nsCapture) record(ctx context.Context, ns string, nsLabels map[string]s
 	}
 	if err != nil {
 		return nscapture.Record{}, false, err
+	}
+	if why, ok := n.a.structuralRefusalHolds(key, cm.Data); ok {
+		// Refused for the configuration under this agent: found, so its
+		// next instance is neither held for a capture that would be
+		// skipped nor restored (Record.Refused); its pods start cold.
+		return nscapture.Record{Key: key, Scope: scope, State: nscapture.StateFailed, Refused: why}, true, nil
 	}
 	if n.c.verifyEnded(ctx, cm.Data) {
 		// Its verification ended with its namespace (verify_abandoned.go):
