@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -230,6 +231,51 @@ func TestPrometheusMiddleware_ProbePaths_CountedExceptHealthz(t *testing.T) {
 			router.engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, tt.path, nil))
 			if counted := testutil.ToFloat64(counter) > before; counted != tt.wantCounted {
 				t.Errorf("GET %s counted = %v, want %v", tt.path, counted, tt.wantCounted)
+			}
+		})
+	}
+}
+
+func TestPrometheusMiddleware_NormalizesLabels(t *testing.T) {
+	router := New(zap.NewNop(), &Config{ServiceName: "test-service", Metrics: &MetricsConfig{Enabled: true}})
+	tests := []struct {
+		name       string
+		requests   [][2]string
+		wantPath   string
+		wantMethod string
+		wantStatus int
+		wantCount  int
+	}{
+		{"matched template", [][2]string{{"GET", "/swagger/first.html"}, {"GET", "/swagger/second.html"}}, "/swagger/*any", "GET", http.StatusNotFound, 2},
+		{"unmatched paths", [][2]string{{"GET", "/missing"}, {"GET", "/metrics/extra"}}, "unmatched", "GET", http.StatusNotFound, 2},
+		{"extension methods", [][2]string{{"CUSTOM", "/v1/ping"}, {"get", "/v1/ping"}}, "unmatched", "OTHER", http.StatusNotFound, 2},
+		{"standard method", [][2]string{{"OPTIONS", "/info"}}, "/info", "OPTIONS", http.StatusMethodNotAllowed, 1},
+		{"excluded metrics path", [][2]string{{"GET", "/metrics"}}, "unmatched", "GET", http.StatusNotFound, 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status := strconv.Itoa(tt.wantStatus)
+			counter := RequestCounter.WithLabelValues(tt.wantPath, tt.wantMethod, status)
+			DurationHistogram.WithLabelValues(tt.wantPath, tt.wantMethod, status)
+			before := testutil.ToFloat64(counter)
+			counterSeries := testutil.CollectAndCount(RequestCounter)
+			histogramSeries := testutil.CollectAndCount(DurationHistogram)
+			for _, request := range tt.requests {
+				response := httptest.NewRecorder()
+				router.engine.ServeHTTP(response, httptest.NewRequest(request[0], request[1], nil))
+				if response.Code != tt.wantStatus {
+					t.Errorf("%s %s status = %d, want %d", request[0], request[1], response.Code, tt.wantStatus)
+				}
+			}
+			if got := testutil.ToFloat64(counter) - before; got != float64(tt.wantCount) {
+				t.Errorf("request count increased by %v, want %d", got, tt.wantCount)
+			}
+			if got := testutil.CollectAndCount(RequestCounter); got != counterSeries {
+				t.Errorf("request counter series = %d, want %d", got, counterSeries)
+			}
+			if got := testutil.CollectAndCount(DurationHistogram); got != histogramSeries {
+				t.Errorf("duration histogram series = %d, want %d", got, histogramSeries)
 			}
 		})
 	}
