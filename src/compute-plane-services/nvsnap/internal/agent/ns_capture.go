@@ -607,8 +607,10 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	return out, stopped, nil
 }
 
-// nsKeptKeys are the record keys a commit keeps from the claim.
-var nsKeptKeys = []string{"captures", "startedAt", "source", groupAgentBundleKey, recordDriverKey, "previousReason"}
+// nsKeptKeys are the record keys a commit keeps from the claim: the
+// attempts (captures, and those abandoned, which do not spend one) among
+// them.
+var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", "source", groupAgentBundleKey, recordDriverKey, "previousReason"}
 
 func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec nscapture.Record, failure *nscapture.Refusal) (bool, error) {
 	written := false

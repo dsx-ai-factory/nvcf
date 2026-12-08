@@ -725,7 +725,9 @@ that add one label or annotation with different values are a bug:
   while fewer than 3 (`criuGroupMaxCaptures`) are spent (failed, or
   `captures` less `abandonedCaptures`) and fewer than 3
   (`criuGroupMaxAbandoned`) were abandoned: at most five captures, each a
-  freeze of a serving instance, until the record retires.
+  freeze of a serving instance, until the record retires. A claim and a
+  commit keep both counts (`nsKeptKeys`); only retirement, or a record
+  replaced for another process configuration, starts them over.
 - **Abandoned.** A `verifying` capture whose namespace ends before any
   outcome (deleted, being deleted, or created again under the same name
   after the capture's `startedAt`) is `abandoned`: neither a failure nor a

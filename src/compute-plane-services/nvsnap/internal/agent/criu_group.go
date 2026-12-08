@@ -1388,7 +1388,7 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	if c.verifyEnded(ctx, prev.Data) {
 		// Its verification ended with its namespace: abandoned first, so
 		// the outcome is counted and the attempt is not spent.
-		c.abandonVerify(ctx, key, prev.Data["sourceNamespace"], time.Now())
+		c.abandonVerify(ctx, key, prev.Data["sourceNamespace"], prev.Data["startedAt"], time.Now())
 		if prev, err = cms.Get(ctx, record.Name, metav1.GetOptions{}); err != nil {
 			return nil, err
 		}

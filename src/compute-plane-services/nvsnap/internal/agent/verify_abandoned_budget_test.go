@@ -12,6 +12,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
@@ -299,5 +302,155 @@ func TestAbandonedVerify_StuckRecordsResolveInOneSweep(t *testing.T) {
 	tally := tallyCaptureRecords(cms, time.Now())
 	if n := tally.records[[2]string{captureRecordAbandoned, "unknown"}]; n != 2 {
 		t.Errorf("inventory counts %d abandoned records, want 2: %v", n, tally.records)
+	}
+}
+
+// slotOf is a v2 slot of the bed's engine.
+func slotOf(t *testing.T) nscapture.Slot {
+	t.Helper()
+	s, err := nscapture.ParseSlot("apps/StatefulSet/engine/fp/0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// The real v2 path, capture after capture: claim, commit (CommitRecord
+// rewrites the record), the namespace goes, the sweep. The abandoned
+// count survives every commit, so after two abandoned captures and a
+// verify restore that ends cold (a real failure) the configuration has
+// spent one attempt and is captured again.
+func TestAbandonedVerify_V2CommitKeepsTheAbandonedCount(t *testing.T) {
+	b := newAbandonBed(t, "GB300-v2-commit")
+	ctx := context.Background()
+	key := b.key()
+	b.c.a.nsCapture = b.n
+	b.c.a.nsCaptureOnce.Do(func() {})
+	capture := func(ns string) {
+		t.Helper()
+		b.namespace(t, ns, time.Now().Add(-time.Hour))
+		plan := &nscapture.Plan{Namespace: ns, Scope: "function-version/" + b.fv,
+			Members: []nscapture.Member{{Pod: leaderIn(ns), Slot: slotOf(t), GPU: true}}}
+		ok, started, err := b.e.ClaimRecord(ctx, key, plan)
+		if err != nil || !ok {
+			t.Fatalf("%s: claim = %v, %v; want the record", ns, ok, err)
+		}
+		claimed := b.get(t, key)[groupAbandonedCapturesKey]
+		rec := nscapture.Record{Key: key, State: nscapture.StateVerifying, Scope: plan.Scope, Slots: plan.Slots(),
+			Checkpoints: []string{"ck-" + ns}, SourceNamespace: ns, Namespace: ns}
+		if written, err := b.e.CommitRecord(ctx, key, started, rec, nil); err != nil || !written {
+			t.Fatalf("%s: commit = %v, %v", ns, written, err)
+		}
+		if got := b.get(t, key)[groupAbandonedCapturesKey]; got != claimed {
+			t.Fatalf("%s: the commit changed abandonedCaptures from %q to %q", ns, claimed, got)
+		}
+	}
+	for i, ns := range []string{"sr-a0", "sr-a1"} {
+		capture(ns)
+		if err := b.c.a.kubeClient.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		b.c.resolveAbandonedVerifies(ctx, time.Now())
+		if d := b.get(t, key); d["state"] != criuGroupStateAbandoned || d[groupAbandonedCapturesKey] != strconv.Itoa(i+1) {
+			t.Fatalf("after abandoned capture %d: %v", i+1, d)
+		}
+	}
+	// The third capture's verify restore ends cold: a real failure.
+	capture("sr-f")
+	if err := b.n.sessions.Reset(ctx, "sr-f", key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.n.sessions.FlipCold(ctx, "sr-f", "the restored engine never served"); err != nil {
+		t.Fatal(err)
+	}
+	why, _, err := b.e.RecordBlocks(ctx, key, "sticky")
+	if d := b.get(t, key); d["state"] != criuGroupStateRestoreFailed || d["captures"] != "3" || d[groupAbandonedCapturesKey] != "2" {
+		t.Fatalf("after the failed verify: %v", d)
+	}
+	if why != "" || err != nil {
+		t.Fatalf("one attempt spent, and the configuration is refused: %q, %v", why, err)
+	}
+	b.namespace(t, "sr-next", time.Now().Add(-time.Hour))
+	if claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-next"), 1); err != nil || claimed == nil {
+		t.Fatalf("claim = %v, %v; want the configuration captured again", claimed, err)
+	}
+}
+
+// The same through the v1 path: claim, commitCapture, the namespace goes,
+// the sweep; then a restore failure (recordFailure).
+func TestAbandonedVerify_V1CommitKeepsTheAbandonedCount(t *testing.T) {
+	b := newAbandonBed(t, "GB300-v1-commit")
+	ctx := context.Background()
+	const key = "k-v1-commit"
+	capture := func(ns string) {
+		t.Helper()
+		b.namespace(t, ns, time.Now().Add(-time.Hour))
+		claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn(ns), 1)
+		if err != nil || claimed == nil {
+			t.Fatalf("%s: claim = %v, %v; want the record", ns, claimed, err)
+		}
+		data := make(map[string]string, len(claimed.Data)+4)
+		for k, v := range claimed.Data {
+			data[k] = v
+		}
+		data["state"], data["sourceNamespace"], data["checkpoint.0"], data["node.0"] = criuGroupStateVerifying, ns, "ck-"+ns, "n0"
+		b.c.commitCapture(ctx, key, claimed.Data["startedAt"], data, nil, false, func() {}, quietEntry())
+		if got := b.get(t, key)[groupAbandonedCapturesKey]; got != claimed.Data[groupAbandonedCapturesKey] {
+			t.Fatalf("%s: the commit changed abandonedCaptures from %q to %q", ns, claimed.Data[groupAbandonedCapturesKey], got)
+		}
+	}
+	for i, ns := range []string{"v1-a0", "v1-a1"} {
+		capture(ns)
+		if err := b.c.a.kubeClient.CoreV1().Namespaces().Delete(ctx, ns, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		b.c.resolveAbandonedVerifies(ctx, time.Now())
+		if d := b.get(t, key); d["state"] != criuGroupStateAbandoned || d[groupAbandonedCapturesKey] != strconv.Itoa(i+1) {
+			t.Fatalf("after abandoned capture %d: %v", i+1, d)
+		}
+	}
+	capture("v1-f")
+	if err := b.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		return recordFailure(d, "ck-v1-f", true, fmt.Errorf("criu restore: exit status 1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if d := b.get(t, key); d["state"] != criuGroupStateRestoreFailed || d["captures"] != "3" || d[groupAbandonedCapturesKey] != "2" {
+		t.Fatalf("after the failed restore: %v", d)
+	}
+	b.namespace(t, "v1-next", time.Now().Add(-time.Hour))
+	if claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("v1-next"), 1); err != nil || claimed == nil {
+		t.Fatalf("claim = %v, %v; want the configuration captured again", claimed, err)
+	}
+}
+
+// A sweep that read a record before a newer capture took it over must not
+// abandon the newer one: a capture of a namespace created again under the
+// same name, now verifying there. The stale read (the old capture's
+// startedAt, before the namespace's creation) says ended; the record as
+// written says live.
+func TestAbandonedVerify_StaleReadKeepsANewerVerify(t *testing.T) {
+	b := newAbandonBed(t, "GB300-stale")
+	ctx := context.Background()
+	const key = "k-stale"
+	created := time.Now().Add(-10 * time.Minute)
+	b.namespace(t, "sr-r", created)
+	newer := rfc(created.Add(5 * time.Minute))
+	b.record(t, key, false, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-r",
+		"captures": "2", "startedAt": newer})
+	stale := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-r", "captures": "1",
+		"startedAt": rfc(created.Add(-time.Hour))}
+	kc := b.c.a.kubeClient.(*fake.Clientset)
+	kc.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, &corev1.ConfigMapList{Items: []corev1.ConfigMap{{ObjectMeta: metav1.ObjectMeta{
+			Name: criuGroupConfigMapName(key), Namespace: b.c.a.criuFailedNamespace(),
+			Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}, Data: stale}}}, nil
+	})
+	if !b.c.verifyEnded(ctx, stale) {
+		t.Fatal("the stale read does not say ended: the test proves nothing")
+	}
+	b.c.resolveAbandonedVerifies(ctx, time.Now())
+	if d := b.get(t, key); d["state"] != criuGroupStateVerifying || d[groupAbandonedKey] != "" || d["startedAt"] != newer {
+		t.Fatalf("a stale read abandoned the newer verification: %v", d)
 	}
 }

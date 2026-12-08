@@ -153,21 +153,22 @@ func (c *criuAutoRestorer) resolveAbandonedVerifies(ctx context.Context, now tim
 				continue
 			}
 		}
-		c.abandonVerify(ctx, key, ns, now)
+		c.abandonVerify(ctx, key, ns, r.Data["startedAt"], now)
 	}
 }
 
-// abandonVerify abandons the capture of record key, being verified in
-// namespace ns, and records the outcome when this agent is the first to
-// mark it.
-func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns string, now time.Time) {
+// abandonVerify abandons the capture of record key started at started,
+// being verified in namespace ns, and records the outcome when this agent
+// is the first to mark it. A record that has moved on since it was read
+// (another capture, even of a namespace of the same name) is left alone.
+func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns, started string, now time.Time) {
 	var (
 		first bool
 		data  map[string]string
 	)
 	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		first, data = false, nil
-		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] != ns {
+		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] != ns || d["startedAt"] != started {
 			return false // verified, failed, captured again, or ended by another agent
 		}
 		first = abandonData(d, ns, now)

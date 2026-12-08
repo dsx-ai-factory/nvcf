@@ -56,7 +56,7 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 	c.resolveAbandonedVerifies(ctx, now.Add(10*time.Minute)) // the next sweep
 	other := &criuAutoRestorer{a: c.a}                       // another agent's
 	other.resolveAbandonedVerifies(ctx, now.Add(20*time.Minute))
-	other.abandonVerify(ctx, "gone", "deleted", now.Add(20*time.Minute))
+	other.abandonVerify(ctx, "gone", "deleted", started, now.Add(20*time.Minute))
 	if got := metricValue(t, metrics.CaptureOutcomes, labels) - before; got != 2 {
 		t.Fatalf("abandoned captures counted %v times, want 2 (once each)", got)
 	}
