@@ -49,11 +49,6 @@ var errVolumeStillAttached = errors.New("model cache init writer volume still at
 // writer volume still attached.
 const volumeDetachRequeueInterval = 2 * time.Second
 
-// volumeDetachTimeout bounds how long, after the writer Job completes, the
-// primary PV publish waits for the writer volume to detach. A healthy detach
-// takes seconds; a longer wait means the CSI driver or node cannot detach it.
-const volumeDetachTimeout = 10 * time.Minute
-
 var primaryPVSel labels.Selector
 
 func init() {

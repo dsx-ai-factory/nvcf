@@ -46,10 +46,6 @@ const (
 	// ReasonSambaInfraTimeout is the per-handle Samba server staying unavailable
 	// past its readiness threshold, usually an unbindable backing PVC.
 	ReasonSambaInfraTimeout = "samba_infra_timeout"
-	// ReasonVolumeDetachTimeout is the completed NVMesh writer's volume staying
-	// attached read-write past the detach deadline, so the primary PV was never
-	// published.
-	ReasonVolumeDetachTimeout = "volume_detach_timeout"
 )
 
 // AllFailureReasons is the complete set of known failure reasons.
@@ -70,7 +66,6 @@ var AllFailureReasons = []string{
 	ReasonInitJobFailed,
 	ReasonSambaInfraFailed,
 	ReasonSambaInfraTimeout,
-	ReasonVolumeDetachTimeout,
 }
 
 // Backend label values come from the HelmCacheBackend constants in pkg/types
