@@ -29,6 +29,7 @@ use crate::{
 use anyhow::{anyhow, Context as _};
 use async_nats::{
     connection::State,
+    header::NATS_MESSAGE_ID,
     jetstream::{
         self, consumer,
         context::{
@@ -95,7 +96,9 @@ pub struct NatsRetryStrategy {
     pub backoff_factor: f64,
     /// Total time for one request's publish, including every retry. When JetStream cannot
     /// ack in time, for example after losing quorum, the request fails with 503 instead of
-    /// retrying past the client's own timeout.
+    /// retrying past the client's own timeout. Keep it within the request stream's 5 s
+    /// duplicate window, so a retry of a request that is already stored is acked as a
+    /// duplicate.
     pub publish_timeout_ms: u64,
     /// How long one publish attempt waits for its ack.
     pub attempt_timeout_ms: u64,
@@ -133,7 +136,6 @@ pub enum Error {
 
 #[derive(Debug)]
 enum PublishErrorClassification {
-    TreatAsSuccess,
     Terminal,
     Retryable,
 }
@@ -631,30 +633,28 @@ impl NatsService {
         format!("nvcf.cancel.{}", function_version_id)
     }
 
-    // Helper function to classify errors for retry behaviour
+    /// A full stream is terminal (429). Everything else is retried until the publish deadline.
+    ///
+    /// A retry of a request that is already stored gets a duplicate ack through
+    /// `Nats-Msg-Id`, so it never reaches this function. "maximum messages per subject
+    /// exceeded" therefore means an earlier attempt is still in flight: a stream leader
+    /// without quorum counts uncommitted proposals against the per-subject limit. It is
+    /// retried like any other store failure, and is not proof that the request was stored.
     fn classify_publish_error(
         err: &PublishError,
         request_id: RequestId,
     ) -> PublishErrorClassification {
-        // Check if this is a jetstream error with the specific error code
         if let Some(source) = std::error::Error::source(err) {
             if let Some(js_err) = source.downcast_ref::<jetstream::Error>() {
-                if js_err.error_code() == ErrorCode::STREAM_STORE_FAILED {
-                    // We need to differentiate between stream full vs duplicate subject
-                    // Both use the same error code, so check the description after matching the code
-                    let error_message = js_err.to_string();
-                    if is_queue_full(js_err) {
-                        // we *could* retry, but since the stream is full we don't want to spam it.
-                        tracing::trace!("Maximum messages exceeded on stream, terminal error");
-                        return PublishErrorClassification::Terminal;
-                    }
-                    if error_message.contains("maximum messages per subject exceeded") {
-                        tracing::debug!("Maximum messages per subject exceeded for request_id {}, treating as success (message with the same subject is already present)", request_id);
-                        return PublishErrorClassification::TreatAsSuccess;
-                    }
-                    tracing::trace!("Stream store failed for different reason for request_id {}, retryable error", request_id);
-                    return PublishErrorClassification::Retryable;
+                if is_queue_full(js_err) {
+                    // we *could* retry, but since the stream is full we don't want to spam it.
+                    tracing::trace!("Maximum messages exceeded on stream, terminal error");
+                    return PublishErrorClassification::Terminal;
                 }
+                tracing::debug!(
+                    request_id = %request_id,
+                    "JetStream did not store request, retrying: {js_err}"
+                );
             }
         }
         PublishErrorClassification::Retryable
@@ -695,7 +695,7 @@ impl NatsService {
             .await;
 
         if let Err(err) = ack {
-            // If the publish failed, see if it was "stream not found", "max messages per subject exceeded", "maximum messages exceeded", or something else
+            // If the publish failed, see if it was "stream not found", "maximum messages exceeded", or something else
             match err.kind() {
                 PublishErrorKind::StreamNotFound => {
                     tracing::warn!("Stream not found, creating stream: {version}");
@@ -709,10 +709,6 @@ impl NatsService {
                 }
                 PublishErrorKind::Other => {
                     match Self::classify_publish_error(&err, request_id) {
-                        PublishErrorClassification::TreatAsSuccess => {
-                            // handle duplicate publishes in case nats got the message but did not ack on a previous retry.
-                            return Ok(());
-                        }
                         PublishErrorClassification::Terminal => {
                             // Terminal error - don't retry
                             return Err(Error::from(err));
@@ -742,7 +738,6 @@ impl NatsService {
                     {
                         Ok(()) => Ok(()),
                         Err(e) => match Self::classify_publish_error(&e, request_id) {
-                            PublishErrorClassification::TreatAsSuccess => Ok(()),
                             PublishErrorClassification::Terminal => {
                                 Err(retry::ClassifiedError::Terminal(e))
                             }
@@ -797,8 +792,10 @@ impl NatsService {
         let config = Config {
             name: self.request_stream_name(version),
             subjects: vec![format!("rq.{}.{}.>", self.nats_properties.region, version)],
-            max_messages_per_subject: 1, // nats may have gotten the message but not acked. set to 1 to avoid duplicate requests when we retry publishing.
-            discard_new_per_subject: true, // duplicates are rejected but treated as success in publish_request
+            // Retries are deduplicated by Nats-Msg-Id within duplicate_window. One message per
+            // subject also keeps a late retry from storing the same request twice.
+            max_messages_per_subject: 1,
+            discard_new_per_subject: true,
             max_messages: self.nats_properties.max_messages,
             storage: StorageType::Memory,
             retention: RetentionPolicy::WorkQueue,
@@ -944,10 +941,14 @@ impl NatsService {
         let stream_name = self.request_stream_name(version);
         let subject = self.request_subject(request_id, version);
         tracing::debug!("sending request to subject {}", subject);
+        // Retries reuse the message id, so JetStream acks a request that is already stored
+        // as a duplicate and answers 10158 while an earlier attempt is still in flight.
+        let mut headers = otel_context();
+        headers.insert(NATS_MESSAGE_ID, request_id.to_string().as_str());
 
         match self
             .jetstream
-            .publish_with_headers(subject, otel_context(), payload)
+            .publish_with_headers(subject, headers, payload)
             .await
         {
             Ok(ack) => match self.await_ack(ack).await {
