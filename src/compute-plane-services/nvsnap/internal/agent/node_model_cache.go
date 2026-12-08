@@ -112,6 +112,7 @@ type nodeModelCache struct {
 	failed    map[string]time.Time // key -> last fill that found no usable peer
 	harvested map[types.UID]bool   // pods whose volume was looked at
 	counted   map[types.UID]bool   // pods whose init outcome was counted
+	restamped map[string]bool      // generations from before the completeness rule already judged
 	reserved  int64                // bytes promised to attempts in flight
 	inUse     map[string]bool      // keys a pending or running pod on the node uses
 
@@ -139,7 +140,7 @@ func newNodeModelCache(cfg NodeModelCacheConfig, kube kubernetes.Interface, node
 		store: &modelcache.Store{Root: cfg.Root}, kube: kube, node: node, ns: ns,
 		podsRoot: cachedirPodsRoot, tenants: tenants, main: main, peerURL: peerURL,
 		client: peerHTTPClient, maxPercent: pct, fetchTimeout: to, log: log, statfs: statfsBytes,
-		busy: map[string]int{}, evicting: map[string]bool{}, failed: map[string]time.Time{}, harvested: map[types.UID]bool{}, counted: map[types.UID]bool{}, inUse: map[string]bool{},
+		busy: map[string]int{}, evicting: map[string]bool{}, failed: map[string]time.Time{}, harvested: map[types.UID]bool{}, counted: map[types.UID]bool{}, inUse: map[string]bool{}, restamped: map[string]bool{},
 		singleFlight: cfg.SingleFlight, podsWrite: cfg.PodsRoot, followMax: 5 * time.Hour,
 		timing: defaultStreamTiming, leaseDuration: 30 * time.Second,
 		flights: map[types.UID]*flight{}, liveSources: map[string]*liveSource{}, leaseSeen: map[string]leaseObs{},
@@ -279,6 +280,9 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 		}
 	}
 	_, _, have := c.store.Latest(d.Key)
+	if !have {
+		have = c.restampLegacy(d)
+	}
 	if st != nil && st.State.Terminated != nil {
 		c.countInit(pod.UID, st.State.Terminated)
 	}
@@ -327,6 +331,38 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 			c.harvest(ctx, pod, d, finished, tree)
 		}()
 	}
+}
+
+// restampLegacy judges, once per agent run, each generation of d's key
+// built before the completeness rule, and records the verdict on those it
+// lets be shared (modelcache.Store.Restamp). It reports whether the key
+// then has a servable generation.
+func (c *nodeModelCache) restampLegacy(d webhook.ModelCacheDownload) bool {
+	if !c.begin(d.Key, false) {
+		return false
+	}
+	defer c.end(d.Key)
+	ok := false
+	for _, gen := range c.store.Generations(d.Key) {
+		c.mu.Lock()
+		done := c.restamped[gen]
+		c.restamped[gen] = true
+		c.mu.Unlock()
+		if done {
+			continue
+		}
+		servable, err := c.store.Restamp(gen, d.VariesByPod)
+		if err != nil {
+			c.log.WithError(err).WithFields(logrus.Fields{"key": d.Key, "gen": filepath.Base(gen)}).
+				Info("model cache: a copy from before the completeness rule is not used")
+			continue
+		}
+		ok = ok || servable
+	}
+	if ok {
+		_, _, ok = c.store.Latest(d.Key)
+	}
+	return ok
 }
 
 // countInit counts a wrapped init's outcome once per pod.
@@ -652,6 +688,14 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 		return
 	}
 	if len(ents) <= 1 { // the root alone
+		return
+	}
+	// Judged on the pod's volume first, so a tree that will not be kept
+	// evicts nothing and is not copied. The copy is judged again: the
+	// volume is the pod's to write.
+	if _, err := modelcache.Shareable(ents[1:], modelcache.ReadUnder(src), d.VariesByPod); err != nil {
+		log.WithError(err).Info("model cache: not keeping the download; it is not a complete tree")
+		metrics.CountModelCacheOp("harvest", "skipped")
 		return
 	}
 	var size int64

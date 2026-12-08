@@ -28,6 +28,9 @@ func TestJudgeAppliesTheCompletenessRule(t *testing.T) {
 		{"an index that is not JSON", map[string]string{"m/i.safetensors.index.json": "{", "m/s-1.safetensors": "1"}, nil, Incomplete},
 		{"an index that names no shard", map[string]string{"m/i.safetensors.index.json": `{"weight_map":{}}`, "m/s-1.safetensors": "1"}, nil, Incomplete},
 		{"an index naming a path out of the tree", map[string]string{"i.safetensors.index.json": `{"weight_map":{"a":"../s.safetensors"}}`}, nil, Incomplete},
+		{"a .bin index with a shard missing", map[string]string{"pytorch_model.bin.index.json": `{"weight_map":{"a":"p-1.bin","b":"p-2.bin"}}`, "p-1.bin": "1"}, nil, Incomplete},
+		{"a .bin index with every shard", map[string]string{"pytorch_model.bin.index.json": `{"weight_map":{"a":"p-1.bin","b":"p-2.bin"}}`, "p-1.bin": "1", "p-2.bin": "2"}, nil, Complete},
+		{"another index.json without a weight map", map[string]string{"search.index.json": `{"x":1}`, "w.bin": "w"}, nil, Unjudged},
 		{"a draft index over symlinked shards", map[string]string{"m/i.safetensors.index.json": index, "m/s-1.safetensors": "1", "m/s-2.safetensors": "2",
 			"m/d/i.safetensors.index.json": `{"weight_map":{"a":"s-1.safetensors"}}`}, map[string]string{"m/d/s-1.safetensors": "../s-1.safetensors"}, Complete},
 		{"a draft index whose shard link dangles", map[string]string{"m/d/i.safetensors.index.json": `{"weight_map":{"a":"s-1.safetensors"}}`, "m/x.safetensors": "x"},
@@ -120,5 +123,41 @@ func TestSeedRefusesAGenerationWithoutAVerdict(t *testing.T) {
 	m.Complete, m.Unjudged = false, false
 	if err := Seed(gen, m, t.TempDir()); !errors.Is(err, ErrIncomplete) {
 		t.Fatalf("seed: %v", err)
+	}
+}
+
+// A generation built before the rule is judged in place: a complete one
+// gets its verdict and is served again; a metadata-only one stays unused.
+func TestRestampJudgesAGenerationFromBeforeTheRule(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	for _, tc := range []struct {
+		key   string
+		files map[string]string
+		want  bool
+	}{
+		{"kfull", map[string]string{"i.safetensors.index.json": `{"weight_map":{"a":"s.safetensors"}}`, "s.safetensors": "w"}, true},
+		{"kmeta", map[string]string{"i.safetensors.index.json": `{"weight_map":{"a":"s.safetensors"}}`, "config.json": "{}"}, false},
+	} {
+		src := t.TempDir()
+		for p, b := range tc.files {
+			must(t, os.WriteFile(filepath.Join(src, p), []byte(b), 0o644))
+		}
+		// Built as before the rule: copied, no verdict.
+		a, err := s.newAttempt(tc.key)
+		must(t, err)
+		m, err := copyIn(src, filepath.Join(a.dir, TreeDir), Limits{})
+		must(t, err)
+		gen, err := a.publish(m)
+		must(t, err)
+		if _, _, ok := s.Latest(tc.key); ok {
+			t.Fatalf("%s: served before it was judged", tc.key)
+		}
+		ok, err := s.Restamp(gen, false)
+		if ok != tc.want || (tc.want && err != nil) {
+			t.Fatalf("%s: restamp = %v, %v", tc.key, ok, err)
+		}
+		if _, _, ok := s.Latest(tc.key); ok != tc.want {
+			t.Fatalf("%s: servable after restamp = %v", tc.key, ok)
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -351,5 +352,55 @@ func TestModelCacheDoesNotFetchAnUnjudgedTreeForAKeyThatVariesByPod(t *testing.T
 	})
 	if b.has(key) {
 		t.Fatal("b keeps an unjudged tree for a download that varies by pod")
+	}
+}
+
+// A copy from before the completeness rule that is complete is judged in
+// place and used: an upgrade does not make every node download again.
+func TestModelCacheKeepsUsingACompleteCopyFromBeforeTheRule(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	pod := cachePod(t, "decode-0", "a", "u1") // init not run yet
+	key := keyOf(pod)
+	src := t.TempDir()
+	for p, b := range fullTree() {
+		write(t, src, p, b)
+	}
+	gen, err := a.c.store.Harvest(key, src, modelcache.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripVerdict(t, gen)
+	addPod(t, kube, pod)
+	a.c.tick(context.Background())
+	if !a.has(key) {
+		t.Fatal("a complete copy from before the rule is not used")
+	}
+}
+
+// A tree that will not be kept is judged before the harvest reserves
+// room: it evicts nothing.
+func TestModelCacheAHarvestItWillNotKeepEvictsNothing(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	other := "ffffffffffffffffffffffffffffffff"
+	src := t.TempDir()
+	write(t, src, "w.bin", strings.Repeat("w", 1<<20)) // larger than the new tree, so evicting it would make room
+	if _, err := a.c.store.Harvest(other, src, modelcache.Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	used, err := a.c.store.Usage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The budget (50%) is the cache as it is: any new copy needs an eviction.
+	a.c.statfs = func(string) (int64, int64, error) { return 2 * used, 90 << 30, nil }
+	meta := initDone(cachePod(t, "decode-1", "a", "u1"), 0)
+	addPod(t, kube, meta)
+	a.downloaded(t, meta, metadataOnlyTree())
+	a.c.tick(context.Background())
+	harvestEnded(t, a, meta)
+	if !a.has(other) {
+		t.Fatal("a harvest that kept nothing evicted another key")
 	}
 }

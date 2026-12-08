@@ -118,11 +118,16 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	if wait <= 0 {
 		wait = 600
 	}
+	// No single flight for a download that varies by pod: its streaming
+	// pods would copy the holder's tree only to find it may not be theirs
+	// (an unjudged tree, or a metadata-only holder), then download anyway.
+	// Each such pod downloads, or seeds from a complete copy.
+	single := c.PlanWait > 0 && !d.VariesByPod
 	argv := []string{HelperBin, "model-cache", "--cache", ModelCacheMount, "--to", to, "--wait", strconv.Itoa(wait)}
 	for _, w := range d.Watch {
 		argv = append(argv, "--watch", w)
 	}
-	if c.PlanWait > 0 {
+	if single {
 		for _, e := range init.Env {
 			if e.Name == PodUIDEnv {
 				log.WithField("init", init.Name).Info("node model cache: not wrapping; the init sets " + PodUIDEnv + " itself")
@@ -137,12 +142,12 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	if init.Args != nil {
 		patches = append(patches, PatchOp{Op: "remove", Path: base + "/args"})
 	}
-	mounts, ok := cacheMounts(pod, init, c.PlanWait > 0)
+	mounts, ok := cacheMounts(pod, init, single)
 	if !ok {
 		log.WithField("init", init.Name).Info("node model cache: not wrapping; the init already uses a path or volume name the cache needs")
 		return nil
 	}
-	if c.PlanWait > 0 {
+	if single {
 		uid := corev1.EnvVar{Name: PodUIDEnv, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}}
 		if init.Env == nil {
 			patches = append(patches, PatchOp{Op: "add", Path: base + "/env", Value: []corev1.EnvVar{uid}})
@@ -160,7 +165,7 @@ func (m *Mutator) nodeModelCachePatches(ctx context.Context, pod *corev1.Pod, bu
 	dir := corev1.HostPathDirectoryOrCreate
 	vols := []corev1.Volume{{Name: ModelCacheVolume, VolumeSource: corev1.VolumeSource{
 		HostPath: &corev1.HostPathVolumeSource{Path: path.Join(c.Root, key), Type: &dir}}}}
-	if c.PlanWait > 0 {
+	if single {
 		limit := resource.MustParse("1Mi")
 		vols = append(vols, corev1.Volume{Name: ModelCacheSignalVolume, VolumeSource: corev1.VolumeSource{
 			EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory, SizeLimit: &limit}}})

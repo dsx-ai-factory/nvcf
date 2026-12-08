@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -81,19 +83,39 @@ func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
 		}
 		return Entry{}, false
 	}
-	var indexes []Entry
+	var indexes, others []Entry
 	shards := 0
 	for _, e := range entries {
 		name := strings.ToLower(path.Base(e.Path))
 		switch {
 		case strings.HasSuffix(name, IndexSuffix):
 			indexes = append(indexes, e)
+		case strings.HasSuffix(name, ".index.json"):
+			// Another sharded format's index (pytorch_model.bin.index.json):
+			// judged by its weight_map when it has one.
+			others = append(others, e)
 		case strings.HasSuffix(name, ShardSuffix):
 			f, ok := resolve(e.Path)
 			if !ok || f.Type != TypeFile || f.Size <= 0 {
 				return Incomplete, fmt.Errorf("%w: %s is missing or empty", ErrIncomplete, e.Path)
 			}
 			shards++
+		}
+	}
+	for _, ix := range others {
+		f, ok := resolve(ix.Path)
+		if !ok || f.Type != TypeFile {
+			continue
+		}
+		b, err := read(f)
+		if err != nil {
+			return Incomplete, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
+		}
+		var doc struct {
+			WeightMap map[string]string `json:"weight_map"`
+		}
+		if json.Unmarshal(b, &doc) == nil && len(doc.WeightMap) > 0 {
+			indexes = append(indexes, ix)
 		}
 	}
 	if len(indexes) == 0 && shards == 0 {
@@ -191,4 +213,40 @@ func stamp(m *Manifest, root string, variesByPod bool) error {
 	}
 	m.Complete, m.Unjudged = v == Complete, v == Unjudged
 	return nil
+}
+
+// Restamp judges a generation of key built before the completeness rule
+// (its manifest records no verdict) and, when the rule lets its tree be
+// shared, records the verdict, so a node's copies from an earlier version
+// are not all downloaded again at once. The manifest is replaced whole (a
+// temporary file renamed over it); the tree is not touched. It reports
+// whether the generation is servable afterwards.
+func (s *Store) Restamp(gen string, variesByPod bool) (bool, error) {
+	m, err := ReadManifest(gen)
+	if err != nil {
+		return false, err
+	}
+	if m.Servable() {
+		return true, nil
+	}
+	if m.Complete || m.Unjudged {
+		return false, nil
+	}
+	if err := stamp(&m, filepath.Join(gen, TreeDir), variesByPod); err != nil {
+		return false, err
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return false, err
+	}
+	tmp := filepath.Join(gen, ManifestFile+".restamp")
+	if err := writeSynced(tmp, b); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	if err := os.Rename(tmp, filepath.Join(gen, ManifestFile)); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	return true, syncDir(gen)
 }

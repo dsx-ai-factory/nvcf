@@ -90,14 +90,17 @@ without its weights while its init reports success. The rule (`modelcache.Judge`
 
 | Tree | Verdict | Shared across pods of the key |
 |---|---|---|
-| Every shard named in each `*.safetensors.index.json` `weight_map` is present with a nonzero size (symlinks inside the tree followed); with no index, every `*.safetensors` file is nonzero | complete | yes |
+| Every shard named in each `*.safetensors.index.json` `weight_map`, and in any other `*.index.json` that has a `weight_map` (`pytorch_model.bin.index.json`), is present with a nonzero size (file symlinks inside the tree followed; a shard behind a directory symlink counts as missing); with no index, every `*.safetensors` file is nonzero | complete | yes |
 | An index names a shard that is missing or empty, an index cannot be read, or a `*.safetensors` file is empty | incomplete | never |
-| No `*.safetensors` file and no index (a `.bin` or TensorRT engine tree) | unjudged | only if the download does not vary by pod |
+| No `*.safetensors` file and no index with a `weight_map` (a TensorRT engine tree, a single unindexed `.bin`) | unjudged | only if the download does not vary by pod |
 
 The verdict is recorded in the generation's `MANIFEST` (`complete` or `unjudged`) when a harvest or a peer fetch builds
 it, from the files just written (an index's bytes are checked against their sha256). A fetch judges the fetched tree
-again and ignores the peer's verdict. Only a generation with a verdict is seeded or served (`Latest`, `LatestIn`,
-`Seed`): one built before the rule has none, so it is never used and a pod downloads; it is evicted as usual. A
+again and ignores the peer's verdict. A harvest judges the pod's volume before it reserves room, so a tree it will not
+keep evicts nothing and is not copied, and judges its copy again. Only a generation with a verdict is seeded or
+served (`Latest`, `LatestIn`, `Seed`). A generation built before the rule has none: when a pod of its key is on the
+node, the agent judges it once in place (`Restamp`) and records the verdict if the rule lets it be shared, so an
+upgrade does not make every node download again; one the rule refuses stays unused until its key is evicted. A
 streamed copy (single flight) is judged when its stream ends, before the done marker: if it fails, the stream ends
 without it and the pod downloads on its own.
 
@@ -105,20 +108,25 @@ A download **varies by pod** (`variesByPod`) when, by its spec, its init can rea
 `HOSTNAME` or `GROVE_*` or `DGD_*`, from any source; an env field reference to anything but `metadata.namespace`,
 except the platform's per-instance variables (`NVCF_*`, `KUBERNETES_*`, `OTEL_*`); a mounted downward-API volume with
 such a field; or a command that names the host name (`$HOSTNAME`, `hostname`, `/etc/hostname`). Such a download is
-still wrapped. Its complete trees are shared like any other; its unjudged trees are not kept.
+still wrapped, without single flight: its streaming pods would copy a tree that may not be theirs and then download
+anyway. Its complete trees are shared like any other; its unjudged trees are not kept. A download whose own variable
+reads a label or an annotation (the DGD form, `DGD_POD_INDEX` from a pod label) is not wrapped at all, as above.
 
 Trade-offs:
 
 - Folding the identity value into the key was not chosen: labels can be added after admission, a generated pod name
   is not known at admission, and a ModelExpress seed's choice also depends on whether a donor answers at run time.
   Judging the tree covers all of these for safetensors checkpoints.
-- The spec check cannot see a script that reads the identity from a file it ships. For safetensors trees the rule
-  still holds; an unjudged tree from such a download can be kept and shared. None is known in the Dynamo charts checked.
+- The spec check cannot see a script that reads the identity some other way (a file it ships, `uname -n`). For
+  sharded safetensors or `.bin` trees the rule still holds; an unjudged tree from such a download (a single unindexed
+  weight file dropped by a metadata-only download) can be kept and shared. None is known in the Dynamo charts checked.
+- `GROVE_*` counts whole, including per-deployment names such as `GROVE_HEADLESS_SERVICE`: a Grove pod also carries
+  its per-pod index, so narrowing the prefix would change nothing for it.
 - A replica that would have downloaded only metadata is seeded with a complete tree when its node has one: the copy
   takes longer than its metadata download, and fills its volume with the whole checkpoint. This was already so before
   the rule.
-- Under single flight, a metadata-only holder's streaming pods each fall back to their own download, after its stream
-  ends (section 5).
+- Under single flight, for a download not detected as varying by pod, a metadata-only holder's streaming pods each fall
+  back to their own download after its stream ends (section 5).
 
 **Layout on the node.** One directory per key under `agent.nodeModelCache.root`:
 

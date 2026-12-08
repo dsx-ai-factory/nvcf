@@ -743,7 +743,7 @@ func TestModelCacheMarksADownloadThatReadsItsPodsIdentity(t *testing.T) {
 	}{
 		{"StatefulSet POD_NAME", func(_ *corev1.Pod, c *corev1.Container) { c.Env = append(c.Env, ref("POD_NAME", "metadata.name")) }, true},
 		{"node name", func(_ *corev1.Pod, c *corev1.Container) { c.Env = append(c.Env, ref("MY_NODE", "spec.nodeName")) }, true},
-		{"DGD index label", func(_ *corev1.Pod, c *corev1.Container) {
+		{"DGD index variable", func(_ *corev1.Pod, c *corev1.Container) {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "DGD_POD_INDEX", Value: "1"})
 		}, true},
 		{"Grove index", func(_ *corev1.Pod, c *corev1.Container) {
@@ -788,4 +788,43 @@ func TestModelCacheMarksADownloadThatReadsItsPodsIdentity(t *testing.T) {
 	if grove.Key != other.Key {
 		t.Fatal("the Grove index's value split the key")
 	}
+}
+
+// A download that varies by pod gets no single flight: its streaming pods
+// would copy a tree that may not be theirs, then download anyway.
+func TestNodeModelCacheGivesNoSingleFlightToADownloadThatVariesByPod(t *testing.T) {
+	m := nodeCacheMutator(t)
+	m.NodeModelCache.PlanWait = 60
+	pod := ngcFunctionPod()
+	c := initByName(pod, "download-ngc-model")
+	c.Env = append(c.Env, corev1.EnvVar{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
+	out := applyPatches(t, pod, m.nodeModelCachePatches(context.Background(), pod, true))
+	init := initByName(out, "download-ngc-model")
+	if !wrappedByCache(init) {
+		t.Fatal("not wrapped")
+	}
+	for _, a := range init.Command {
+		if a == "--plan-wait" {
+			t.Fatalf("single flight for a download that varies by pod: %q", init.Command)
+		}
+	}
+	for _, v := range out.Spec.Volumes {
+		if v.Name == ModelCacheSignalVolume {
+			t.Fatal("a signal volume without single flight")
+		}
+	}
+	plain := ngcFunctionPod()
+	out = applyPatches(t, plain, m.nodeModelCachePatches(context.Background(), plain, true))
+	if !hasArgWebhook(initByName(out, "download-ngc-model").Command, "--plan-wait") {
+		t.Fatal("the plain download lost single flight")
+	}
+}
+
+func hasArgWebhook(ss []string, s string) bool {
+	for _, x := range ss {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }
