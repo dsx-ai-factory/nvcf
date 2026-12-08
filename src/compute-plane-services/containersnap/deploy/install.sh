@@ -167,8 +167,12 @@ python3 "$CONFIG_SCRIPT" "$CONTAINERD_CONFIG" \
 # Check containerd's own merge of config.toml and its imports.
 if ! containerd --config "$CONTAINERD_CONFIG" config dump \
         | python3 "$CONFIG_SCRIPT" --check-dump -; then
-    python3 "$CONFIG_SCRIPT" "$CONTAINERD_CONFIG" --revert || true
-    echo "ERROR: containerd's merged configuration does not use containersnap; edits undone"
+    if python3 "$CONFIG_SCRIPT" "$CONTAINERD_CONFIG" --revert; then
+        echo "ERROR: containerd's merged configuration does not use containersnap; edits undone"
+    else
+        echo "ERROR: containerd's merged configuration does not use containersnap, and undoing"
+        echo "       the edits failed: check /etc/containerd by hand before containerd restarts"
+    fi
     exit 1
 fi
 

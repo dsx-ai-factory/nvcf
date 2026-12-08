@@ -33,6 +33,18 @@ CONTAINERD_META="/var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db"
 
 echo "=== containersnapd uninstall ==="
 
+# Revert the containerd configuration first, and check nothing in it still
+# names containersnap: containersnapd keeps serving until this succeeds, so
+# a failure here leaves containerd working.
+echo "Reverting the containerd configuration..."
+EDITOR="$(dirname "$0")/update_containerd_config.py"
+python3 "$EDITOR" "$CONTAINERD_CONFIG" --revert
+if ! containerd --config "$CONTAINERD_CONFIG" config dump \
+        | python3 "$EDITOR" --check-dump - --want absent; then
+    echo "ERROR: containerd's configuration still names containersnap; fix it, then run this again" >&2
+    exit 1
+fi
+
 # Stop containersnapd.
 if systemctl is-active containersnapd >/dev/null 2>&1; then
     echo "Stopping containersnapd..."
@@ -53,10 +65,6 @@ rm -f "$BINARY"
 rm -f "$SERVICE"
 rm -f "$SOCKET"
 rm -rf "$DATA_ROOT"
-
-# Revert containerd config: undo the edits update_containerd_config.py recorded.
-echo "Reverting the containerd configuration..."
-python3 "$(dirname "$0")/update_containerd_config.py" "$CONTAINERD_CONFIG" --revert
 
 # Wipe containerd meta.db — required for clean snapshotter switch back.
 echo "Wiping containerd metadata..."
