@@ -8,12 +8,18 @@ a P2P container image distribution layer for GPU clusters.
 Installs a privileged DaemonSet on every node. The initContainer:
 
 1. Copies the `containersnapd` binary to `/usr/local/bin/` on the host.
-2. Writes `/etc/systemd/system/containersnapd.service`.
-3. Sets the containerd configuration (`[proxy_plugins.containersnap]`, the
+2. Writes `/etc/systemd/system/containersnapd.service`, and a
+   `containerd.service` drop-in that runs `containersnap-activate` each time
+   containerd starts.
+3. Starts `containersnapd` as a systemd service.
+4. Sets the containerd configuration (`[proxy_plugins.containersnap]`, the
    CRI snapshotter, `unpack_config` for containerd 2.x) in the file whose
    section containerd uses, and checks containerd's merged configuration.
-4. Restarts containerd via `nsenter` into host PID 1.
-5. Starts `containersnapd` as a systemd service.
+
+It never restarts or reloads containerd. containersnap takes effect on a
+node when its containerd next starts (node reboot, containerd upgrade, new
+node); see
+[docs/operate/containerd.md](../../../docs/operate/containerd.md#when-it-takes-effect).
 
 This chart is for containerd. For CRI-O, see
 [docs/operate/crio.md](../../../docs/operate/crio.md).
@@ -152,7 +158,10 @@ helm uninstall containersnap -n containersnap
 ```
 
 In revert mode the installer undoes the recorded containerd configuration
-edits, restarts containerd, stops containersnapd, and removes the binary. It
+edits; containerd is not restarted. Where the running containerd does not
+use containersnap, containersnapd and its files are removed at once; where
+it does, they stay until containerd next starts, when a containerd.service
+hook removes them. It
 keeps `/var/lib/containersnap`: containerd still has records of the
 snapshots in it. Images pulled through containersnap are pulled again under
 overlayfs. See

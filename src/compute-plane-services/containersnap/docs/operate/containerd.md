@@ -13,6 +13,7 @@ take it off again. What it changes in containerd and why:
 
 - [Before you install](#before-you-install)
 - [Install with Helm](#install-with-helm)
+  - [When it takes effect](#when-it-takes-effect)
 - [Check it](#check-it)
 - [Upgrade](#upgrade)
 - [Remove with Helm](#remove-with-helm)
@@ -28,10 +29,12 @@ take it off again. What it changes in containerd and why:
   nodes pulling the same image at once.
 - Open port 9880 (HTTP), and 9881 (mesh) or `btPort` if used, between nodes
   only ([SECURITY.md](../../SECURITY.md)).
-- Install runs `systemctl reload containerd` on each node and restarts
-  containerd only if the plugin has not registered 5 s later
-  (`restartContainerd: false` skips both). During a restart running
-  containers keep running, and the node cannot start new pods.
+- Neither install nor revert restarts or reloads containerd. containerd has
+  no configuration reload (it handles no SIGHUP; the stock
+  `containerd.service` has no `ExecReload`), and loads proxy snapshotters
+  only when it starts. So containersnap takes effect on a node when its
+  containerd next starts on its own: a node reboot, a containerd upgrade,
+  or a new node. See [When it takes effect](#when-it-takes-effect).
 
 ## Install with Helm
 
@@ -39,8 +42,10 @@ The chart in [deploy/helm/containersnap](../../deploy/helm/containersnap/README.
 runs a privileged DaemonSet whose init container installs containersnapd
 on the host as a systemd service, sets the containerd configuration
 ([ARCHITECTURE.md §9](../ARCHITECTURE.md#9-what-containersnap-needs-from-containerd)),
-checks containerd's merged configuration, and reloads containerd. containersnapd
-itself is not a pod, so it does not depend on the snapshotter it provides.
+checks containerd's merged configuration, and adds a `containerd.service`
+drop-in (`50-containersnap.conf`) that runs `containersnap-activate` each
+time containerd starts. containersnapd itself is not a pod, so it does not
+depend on the snapshotter it provides.
 
 ```bash
 helm install containersnap deploy/helm/containersnap \
@@ -49,21 +54,35 @@ helm install containersnap deploy/helm/containersnap \
   --set 'discovery.mesh.seedPeers=<node-ip>:9881\,<node-ip>:9881'
 ```
 
-Install removes every image reference in containerd's `k8s.io` namespace
-once containersnapd serves, so each image is pulled again, through
-containersnap, the next time a pod needs it; running containers keep
-their snapshots. An installer pod that restarts on a node already
-installed at the same version leaves images alone, with two exceptions
-that finish a run that stopped early: if the running containerd has not
-loaded containersnap, the install is applied again (reload, then the
-drop); if `/etc/containerd/containersnap-drop-pending` is present, an
-earlier run switched the snapshotter and stopped before its drop, so the
-drop runs now.
+### When it takes effect
+
+The running containerd keeps the snapshotter it started with. When it next
+starts, it loads containersnap, and `containersnap-activate` (its
+`ExecStartPost`) drops every image reference in containerd's `k8s.io`
+namespace: images unpacked under overlayfs cannot be unpacked again under
+containersnap when their layers were discarded, and the kubelet would not
+pull them again on its own. The kubelet starts after containerd's start
+finishes, so it pulls those images again, through containersnap, as pods
+need them; running containers keep their snapshots.
+
+The installer logs which it found: `containerd runs with containersnap`,
+or `install staged: containerd uses containersnap from its next start`.
+On a node:
+
+```bash
+ctr plugins ls | grep containersnap        # listed, "ok": in effect
+ls /etc/containerd/containersnap-drop-pending   # present: staged
+```
+
+An installer pod that restarts on a node installed at the same version
+changes nothing.
 
 The chart's values (discovery, allow-list, erofs cap, BitTorrent port) are
 listed in its [README](../../deploy/helm/containersnap/README.md).
 
 ## Check it
+
+Once containerd runs containersnap:
 
 ```bash
 kubectl -n containersnap rollout status daemonset/containersnap
@@ -80,9 +99,9 @@ After the second node pulls an image the first node has,
 ## Upgrade
 
 A new installer image (`helm upgrade` with the new `image.tag`) replaces the
-binary and restarts containersnapd, then reloads containerd as at install.
-It clears no state; redb records a schema version, so the snapshot tree is
-kept.
+binary and restarts containersnapd; containerd is not restarted. New
+snapshots fail during the few seconds containersnapd is down. It clears no
+state; redb records a schema version, so the snapshot tree is kept.
 
 ## Remove with Helm
 
@@ -96,18 +115,20 @@ kubectl -n containersnap rollout status daemonset/containersnap --timeout=5m
 helm uninstall containersnap -n containersnap
 ```
 
-On each node, `deploy/installer/uninstall-on-host.sh`:
+On each node, `deploy/installer/uninstall-on-host.sh` undoes the recorded
+containerd configuration edits and checks that containerd's merged
+configuration no longer names containersnap; if it does, it stops there
+with the node as it was. Then, without restarting containerd:
 
-1. Undoes the recorded containerd configuration edits and checks that
-   containerd's merged configuration no longer names containersnap; if it
-   does, stops here with containersnapd still running.
-2. Restarts containerd if it still has the containersnap plugin, and waits
-   for it to answer. A revert that runs again does not restart it again.
-3. Stops and disables containersnapd. This comes after the restart, so a
-   revert stopped at any step leaves containerd with a snapshotter that
-   runs, and the revert pod can start again to finish.
-4. Removes the binary, the unit, the contents of `/run/containersnap`, and
-   the cached installer images.
+- If the running containerd does not use containersnap (it never started
+  with it), it stops containersnapd and removes its binary, unit and hook
+  at once; cached images are kept.
+- If it does, the revert is staged: containersnapd keeps serving the
+  running containerd. When containerd next starts, without containersnap,
+  `containersnap-activate` drops the cached images (unpacked under
+  containersnap, so they are pulled again with overlayfs), stops
+  containersnapd and removes its files.
+  `/etc/containerd/containersnap-revert-pending` marks a staged revert.
 
 Revert keeps `/var/lib/containersnap`. Containers started while containersnap
 was the snapshotter, the revert pod among them, have root filesystems built
@@ -117,9 +138,6 @@ those containers' filesystems, and a later install would fail to unpack any
 image whose layers containerd still believes are there (`parent does not
 exist`). A later install uses the directory as it is. To remove it, do a
 [coupled wipe](troubleshoot.md#coupled-wipe) on a drained node.
-
-Images pulled through containersnap are pulled again, with overlayfs, the
-next time a pod needs them.
 
 ## One test node without Kubernetes
 

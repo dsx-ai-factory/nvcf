@@ -49,9 +49,12 @@ Uninstall (the proper way — runs revert on each node before tearing down):
   helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
 
 The revert init container is idempotent. It undoes the containerd
-configuration edits the install recorded, checks containerd no longer uses
-containersnap (and stops there if it does), stops + disables containersnapd,
-and restarts containerd.
+configuration edits the install recorded and checks containerd's merged
+configuration no longer names containersnap (and stops there if it does).
+It never restarts containerd: where the running containerd does not use
+containersnap, it removes containersnapd at once; where it does,
+containersnapd keeps serving until containerd next starts (node reboot,
+upgrade), when a containerd.service hook removes it.
 
 Reinstalling on a node where a previous install was abandoned mid-way
 is now detected and refused with a clear diagnostic. See

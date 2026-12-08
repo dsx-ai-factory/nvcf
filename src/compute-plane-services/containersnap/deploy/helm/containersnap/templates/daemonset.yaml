@@ -27,8 +27,8 @@ spec:
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
-      # Default to 1 — containersnap's installer briefly restarts containerd,
-      # so rolling one node at a time keeps the cluster healthy.
+      # One node at a time. The installer does not restart containerd, but
+      # an upgrade restarts containersnapd on the node.
       maxUnavailable: 1
   template:
     metadata:
@@ -36,7 +36,7 @@ spec:
         {{- include "containersnap.selectorLabels" . | nindent 8 }}
     spec:
       # nsenter into PID 1 + privileged is required to write systemd
-      # units and restart containerd from inside the pod.
+      # units and run systemctl and ctr on the host from inside the pod.
       hostPID: true
       # The pod's address is the node's, so the metrics Service's endpoints
       # reach containersnapd, which runs on the host (templates/service.yaml).
@@ -117,8 +117,6 @@ spec:
               # get YAML-parsed as float and would render as scientific notation
               # otherwise, which containersnapd's u64 parser rejects.
               value: {{ printf "%d" (int64 .Values.erofsCacheCapBytes) | quote }}
-            - name: CONTAINERSNAP_RESTART_CONTAINERD
-              value: {{ .Values.restartContainerd | quote }}
             # Pass the operator-chosen state path through to install-on-host.sh
             # so containersnapd's --data-root + --overlay-root args land on the same
             # filesystem the chart's hostPath mounts. Critical when the boot

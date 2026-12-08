@@ -16,9 +16,12 @@
 
 # install.sh — Install containersnapd on a node (safe for running clusters).
 #
-# Idempotent. Does NOT wipe containerd meta.db (would kill running pods).
-# Configures containerd to use containersnap as the default snapshotter for new pulls.
-# Existing snapshots keep their current snapshotter (overlayfs).
+# Idempotent. Does NOT wipe containerd meta.db (would kill running pods), and
+# does not restart containerd: containerd has no configuration reload, so
+# containersnap becomes its snapshotter when containerd next starts (run this
+# before containerd's first start, at node bootstrap, for no wait). At that
+# start containersnap-activate (a containerd.service ExecStartPost) drops the
+# images cached under the previous snapshotter.
 #
 # Usage:
 #   sudo bash install.sh --binary <path> [--peer <ip>] [--allow-refs <prefixes>]
@@ -46,6 +49,10 @@ OVERLAY_ROOT="/var/lib/containersnap/overlay"
 DATA_ROOT="/var/lib/containersnap"
 CONTAINERD_CONFIG="/etc/containerd/config.toml"
 CONFIG_SCRIPT="${SCRIPT_DIR}/update_containerd_config.py"
+# containersnap-activate: beside this script in the installer image, under
+# installer/ in the repository.
+ACTIVATE_SRC="${SCRIPT_DIR}/containersnap-activate.sh"
+[ -f "$ACTIVATE_SRC" ] || ACTIVATE_SRC="${SCRIPT_DIR}/installer/containersnap-activate.sh"
 PEER=""
 REGISTRY=""
 DB_URL=""
@@ -156,11 +163,23 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
+install -m 0755 "$ACTIVATE_SRC" /usr/local/bin/containersnap-activate
+mkdir -p /etc/systemd/system/containerd.service.d
+printf '%s\n' '# Written by containersnap; removed by its revert.' '[Service]' \
+    'ExecStartPost=-/usr/local/bin/containersnap-activate' \
+    > /etc/systemd/system/containerd.service.d/50-containersnap.conf
 systemctl daemon-reload
 systemctl enable containersnapd >/dev/null 2>&1
 
 # --- Configure containerd via Python TOML editor ---
 echo "[4/6] Configuring containerd..."
+# Markers for containersnap-activate. A containerd already running
+# containersnap needs no image drop.
+rm -f /etc/containerd/containersnap-revert-pending
+plugins=$(ctr plugins ls 2>/dev/null || true)
+if ! grep -E "snapshotter.v1.+containersnap.+ok" >/dev/null <<<"$plugins"; then
+    : > /etc/containerd/containersnap-drop-pending
+fi
 python3 "$CONFIG_SCRIPT" "$CONTAINERD_CONFIG" \
     --socket "$SOCKET" \
     --platforms "$PLATFORMS"
@@ -168,6 +187,7 @@ python3 "$CONFIG_SCRIPT" "$CONTAINERD_CONFIG" \
 if ! containerd --config "$CONTAINERD_CONFIG" config dump \
         | python3 "$CONFIG_SCRIPT" --check-dump -; then
     if python3 "$CONFIG_SCRIPT" "$CONTAINERD_CONFIG" --revert; then
+        rm -f /etc/containerd/containersnap-drop-pending
         echo "ERROR: containerd's merged configuration does not use containersnap; edits undone"
     else
         echo "ERROR: containerd's merged configuration does not use containersnap, and undoing"
@@ -191,52 +211,16 @@ if [ ! -S "$SOCKET" ]; then
     exit 1
 fi
 
-# --- Restart containerd ---
-# containersnapd has Requires=containerd.service → it restarts too. Wait for the
-# full stack to settle before verifying.
-echo "[6/6] Restarting containerd (existing pods will briefly disconnect)..."
-systemctl restart containerd
-
-# Wait for containerd to be ready
-for i in $(seq 1 30); do
-    if crictl info >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
-
-# Wait for containersnapd to come back up (dependency restart) and socket to reappear.
-# 60s upper bound: containerd restart can be slow on a busy node, and containersnapd
-# only re-binds its socket after containerd is fully up (Requires=containerd).
-for i in $(seq 1 60); do
-    if systemctl is-active containersnapd >/dev/null 2>&1 && [ -S "$SOCKET" ]; then
-        break
-    fi
-    sleep 1
-done
-
-# --- Verify ---
-if ! systemctl is-active containersnapd >/dev/null 2>&1; then
-    echo "ERROR: containersnapd not active after containerd restart"
-    journalctl -u containersnapd -n 20 --no-pager
-    exit 1
-fi
-if ! systemctl is-active containerd >/dev/null 2>&1; then
-    echo "ERROR: containerd not active"
-    journalctl -u containerd -n 20 --no-pager
-    exit 1
-fi
-if [ ! -S "$SOCKET" ]; then
-    echo "ERROR: containersnapd socket missing after containerd restart"
-    exit 1
-fi
-
-# Verify containerd loaded the containersnap proxy plugin.
-# `ctr plugins ls` is authoritative; `crictl info` in containerd 2.2 does not
-# expose the default snapshotter directly.
-if ! ctr plugins ls 2>/dev/null | grep -E "snapshotter.v1.+containersnap.+ok" >/dev/null; then
-    echo "WARNING: containersnap proxy plugin not loaded by containerd — check config"
-    ctr plugins ls 2>/dev/null | grep -iE "containersnap|snapshotter" || true
+# --- containerd is not restarted ---
+# The running containerd keeps its snapshotter until it next starts. The
+# hook finishes the switch now if containerd already runs containersnap.
+echo "[6/6] Checking containerd (it is not restarted)..."
+/usr/local/bin/containersnap-activate || true
+plugins=$(ctr plugins ls 2>/dev/null || true)
+if grep -E "snapshotter.v1.+containersnap.+ok" >/dev/null <<<"$plugins"; then
+    echo "  containerd runs with containersnap"
+else
+    echo "  containerd uses containersnap from its next start (reboot or upgrade)"
 fi
 
 echo ""

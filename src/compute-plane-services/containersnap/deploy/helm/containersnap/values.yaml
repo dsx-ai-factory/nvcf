@@ -103,17 +103,19 @@ btPort: 0
 # modest node disks during sustained benchmarks).
 erofsCacheCapBytes: 107374182400
 
-# When true (default), the installer restarts containerd after editing
-# its config. Set to false on clusters where you want to roll containerd
-# restarts manually (e.g. via a maintenance window).
-restartContainerd: true
-
 # --- Mode -----------------------------------------------------------
-# `install` (default) — installer DS does the install on each scheduled node
-# `revert`             — installer DS undoes the install (undoes the recorded
-#                        containerd configuration edits, stops containersnapd,
-#                        restarts containerd, removes the binaries; keeps
-#                        /var/lib/containersnap)
+# Neither mode restarts or reloads containerd (it has no configuration
+# reload): a change of snapshotter takes effect when containerd next starts
+# on its own (node reboot, upgrade). See docs/operate/containerd.md.
+#
+# `install` (default) — installer DS does the install on each scheduled node:
+#                        starts containersnapd and stages the containerd
+#                        configuration
+# `revert`             — installer DS undoes the install: undoes the recorded
+#                        containerd configuration edits, then removes
+#                        containersnapd at once if containerd does not use it,
+#                        or when containerd next starts if it does; keeps
+#                        /var/lib/containersnap
 #
 # Recovery / uninstall flow:
 #   helm upgrade containersnap chart --reuse-values --set mode=revert

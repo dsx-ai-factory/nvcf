@@ -26,7 +26,9 @@ refers to is described in [ARCHITECTURE.md §7](../ARCHITECTURE.md#7-state).
 1. `crictl info | grep '"snapshotter"'` (or, without crictl,
    `ctr plugins ls | grep containersnap`) shows what the running containerd
    uses. `containerd config dump` shows what its files say; if the two
-   differ, containerd was not reloaded since the files changed. If the
+   differ, containerd has not started since the files changed, and
+   containersnap takes effect when it next does
+   ([When it takes effect](containerd.md#when-it-takes-effect)). If the
    files no longer name containersnap, a file in containerd's `imports`
    changed after install: restart the installer pod on that node, which
    sets the configuration again.
@@ -43,8 +45,8 @@ refers to is described in [ARCHITECTURE.md §7](../ARCHITECTURE.md#7-state).
 ## Every pull fails: no unpack platforms defined
 
 containerd 2.x without the `unpack_config` entry. Run
-`deploy/update_containerd_config.py` again (it is idempotent) and reload
-containerd, or reinstall with the chart.
+`deploy/update_containerd_config.py` again (it is idempotent), or
+reinstall with the chart; containerd reads it when it next starts.
 
 ## Pod creation fails: target snapshot already exists
 

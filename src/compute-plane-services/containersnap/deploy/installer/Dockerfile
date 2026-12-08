@@ -16,7 +16,9 @@
 # Installer image for containersnap. Runs as a privileged DaemonSet on every
 # node. The initContainer's job is one-shot: copy the containersnapd binary
 # to /usr/local/bin on the host, write the systemd unit, edit
-# containerd's config, and restart containerd via nsenter.
+# containerd's config, and install the containerd.service hook that
+# finishes the switch when containerd next starts. It never restarts
+# containerd.
 #
 # The actual containersnapd process then runs as a host systemd service
 # (clean lifecycle, survives DaemonSet pod restarts, doesn't have the
@@ -99,6 +101,7 @@ COPY deploy/install.sh                       /opt/containersnap/install.sh
 COPY deploy/update_containerd_config.py      /opt/containersnap/update_containerd_config.py
 COPY deploy/installer/install-on-host.sh     /opt/containersnap/install-on-host.sh
 COPY deploy/installer/uninstall-on-host.sh   /opt/containersnap/uninstall-on-host.sh
+COPY deploy/installer/containersnap-activate.sh /opt/containersnap/containersnap-activate.sh
 COPY deploy/installer/entrypoint.sh          /opt/containersnap/entrypoint.sh
 # CRI-O mode install kit (run by hand on a CRI-O node; see docs/operate/crio.md).
 # crio-install.sh finds containersnapd and mkfs.erofs in ../bin.

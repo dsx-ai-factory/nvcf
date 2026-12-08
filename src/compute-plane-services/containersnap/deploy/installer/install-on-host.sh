@@ -15,9 +15,13 @@
 # limitations under the License.
 
 # install-on-host.sh — runs INSIDE the installer DaemonSet's init
-# container. Mutates the host (binary, systemd unit, containerd config)
-# via hostPath mounts and triggers a host-side containerd restart via
-# nsenter into PID 1.
+# container. Mutates the host (binary, systemd units, containerd config)
+# via hostPath mounts, and runs systemctl on the host via nsenter into
+# PID 1. It never restarts or reloads containerd: containerd has no
+# configuration reload, so the snapshotter switch takes effect when
+# containerd next starts on its own, where containersnap-activate (a
+# containerd.service ExecStartPost) finishes it. See
+# docs/operate/containerd.md.
 #
 # Inputs come from environment variables (set by the DaemonSet template):
 #   CONTAINERSNAP_PEER          — optional --peer arg
@@ -33,11 +37,10 @@
 #   CONTAINERSNAP_BT_PORT       — BitTorrent peer-wire port for erofs swarming,
 #                           0 = disabled (default 0)
 #   CONTAINERSNAP_EROFS_CACHE_CAP_BYTES — disk cap, 0 = unlimited (default 0)
-#   CONTAINERSNAP_RESTART_CONTAINERD — "true" to restart containerd after install (default true)
 #
 # Required hostPath mounts (configured by the DaemonSet manifest):
 #   /host/usr/local/bin              ← bin install dir
-#   /host/etc/systemd/system         ← service unit
+#   /host/etc/systemd/system         ← service unit, containerd.service drop-in
 #   /host/etc/containerd             ← containerd config dir (config.toml, conf.d/)
 #   /host/var/lib/containersnap            ← state dir (created if missing)
 #   /host/run/containersnap                ← socket dir (created if missing)
@@ -51,80 +54,13 @@ log()  { echo "[containersnap-installer] $*"; }
 warn() { echo "[containersnap-installer] WARN: $*" >&2; }
 die()  { echo "[containersnap-installer] FATAL: $*" >&2; exit 1; }
 
-# Defined globally early so drop_all_cached_images() and the per-section
-# install steps can both use it.
+# nsenter into PID 1 lets systemctl and ctr talk to the host.
 HOST_NS_FLAGS="--target 1 --mount --uts --ipc --net --pid"
 
 # True when the running containerd has loaded the containersnap plugin.
 plugin_registered() {
     nsenter $HOST_NS_FLAGS -- ctr plugins ls 2>/dev/null \
         | grep -E 'containersnap[[:space:]].*[[:space:]]ok([[:space:]]|$)' >/dev/null
-}
-
-# --- Snapshotter-switch race mitigation (generalized) ----------
-#
-# When installation changes the default snapshotter from overlayfs to
-# containersnap, ANY image that was already cached on the host becomes a
-# landmine: containerd applied those layers under overlayfs and computed
-# uncompressed-tar SHAs on the fly without persisting them to the
-# content store. The next time something triggers re-extraction (pod
-# replacement, kubelet restart, garbage collection retry under containersnap),
-# containerd looks up the uncompressed-tar digest, misses, and fails
-# with `failed to extract layer ...: content digest sha256:...: not
-# found`. This breaks not just containersnap's own installer image (the
-# original case) but ANY pre-existing cached image — gpu-operator,
-# konnectivity-agent, system DaemonSets, anything kubelet brought up
-# before containersnap became default.
-#
-# Mitigation: at install end, after containersnap is registered as the default
-# snapshotter, drop EVERY cached image reference via `ctr -n k8s.io
-# images rm`. containerd ref-counts blob content via container
-# references, so currently-running pods stay alive (their snapshots
-# remain mounted). Future pod creates re-pull from registry and extract
-# cleanly under containersnap — typically a few seconds extra per fresh
-# extract, paid once at first scheduling after install.
-#
-# Why ctr not crictl: GKE COS doesn't ship crictl. ctr is bundled with
-# containerd itself and is always present where containerd runs. The
-# original mitigation used crictl and silently failed on GKE, where
-# gpu-operator nfd and konnectivity-agent pods then broke on a
-# populated install.
-drop_all_cached_images() {
-    log "[snapshotter-switch race] dropping ALL cached image refs so future"
-    log "                          pod creates re-extract cleanly under containersnap."
-    log "                          Running containers unaffected (containerd"
-    log "                          ref-counts blobs via container references)."
-
-    # Bail loudly if ctr isn't on the host — every supported containerd
-    # install ships it, so its absence indicates a deeper environmental
-    # problem the operator needs to fix before we proceed.
-    if ! nsenter $HOST_NS_FLAGS -- /usr/bin/ctr --version >/dev/null 2>&1; then
-        warn "ctr not found on host; cannot drop cached image refs."
-        warn "Future pod creates may hit the snapshotter-switch race. Operator"
-        warn "must manually 'ctr -n k8s.io images rm' affected images after"
-        warn "scheduling failures with 'content digest ... not found'."
-        return 0
-    fi
-
-    local images dropped=0 skipped=0
-    images=$(nsenter $HOST_NS_FLAGS -- /usr/bin/ctr -n k8s.io images ls -q 2>/dev/null || true)
-    if [ -z "$images" ]; then
-        log "  no cached images to drop"
-        return 0
-    fi
-
-    while IFS= read -r img; do
-        [ -z "$img" ] && continue
-        if nsenter $HOST_NS_FLAGS -- /usr/bin/ctr -n k8s.io images rm "$img" >/dev/null 2>&1; then
-            dropped=$((dropped + 1))
-        else
-            skipped=$((skipped + 1))
-        fi
-    done <<< "$images"
-
-    log "  dropped=$dropped skipped=$skipped (running containers' snapshots stay"
-    log "  alive via containerd's blob refcount; first new pod create per image"
-    log "  re-pulls from registry and extracts under containersnap)"
 }
 
 # --- Mount-point pre-flight ------------------------------------------
@@ -169,11 +105,11 @@ bin_image=/opt/containersnap/bin/containersnapd
 unit_host=/host/etc/systemd/system/containersnapd.service
 edits_host=/host/etc/containerd/containersnap-edits.json
 config_host=/host/etc/containerd/config.toml
-# Present from just before the containerd edits until cached images are
-# dropped after the switch, so a run that dies in between (pod evicted,
-# node rebooted) still drops them on retry, when it finds the node
-# installed at the same version.
+# Markers read by containersnap-activate (see its header).
 drop_pending_host=/host/etc/containerd/containersnap-drop-pending
+revert_pending_host=/host/etc/containerd/containersnap-revert-pending
+activate_host=/host/usr/local/bin/containersnap-activate
+dropin_host=/host/etc/systemd/system/containerd.service.d/50-containersnap.conf
 
 binary_present=false
 unit_present=false
@@ -289,27 +225,21 @@ if [ "$state" = INSTALLED_SAME_VERSION ] && ! nsenter $HOST_NS_FLAGS -- containe
     log "containerd's merged configuration no longer uses containersnap; re-applying"
     state=INSTALLED_DIFFERENT_VERSION
 fi
-# An install whose run stopped after the edits but before containerd was
-# reloaded: the files are in place, the running containerd does not use them.
-if [ "$state" = INSTALLED_SAME_VERSION ] && [ "${CONTAINERSNAP_RESTART_CONTAINERD:-true}" = true ] \
-        && ! plugin_registered; then
-    log "the running containerd has not loaded containersnap; re-applying"
+# An install whose run stopped before its activation hook was in place, or
+# a revert that was staged since: apply again.
+if [ "$state" = INSTALLED_SAME_VERSION ] && { [ ! -f "$dropin_host" ] || [ ! -f "$activate_host" ] \
+        || [ -e "$revert_pending_host" ]; }; then
+    log "the activation hook is missing or a revert is pending; re-applying"
     state=INSTALLED_DIFFERENT_VERSION
 fi
 log "classified state: $state"
 
 case "$state" in
 INSTALLED_SAME_VERSION)
-    # No snapshotter switch happens here, so cached images are left alone:
-    # they were pulled under containersnap. (A node whose containerd went
-    # back to overlayfs is classified for re-apply above, and drops them.)
-    # The exception is an earlier run that switched and died before its drop.
+    # Nothing to change. containersnap-activate finishes anything an earlier
+    # run or containerd start left pending (it does nothing otherwise).
     finish_pending_drop() {
-        if [ -e "$drop_pending_host" ]; then
-            log "an earlier run switched the snapshotter but did not drop cached images"
-            drop_all_cached_images
-            rm -f "$drop_pending_host"
-        fi
+        nsenter $HOST_NS_FLAGS -- /usr/local/bin/containersnap-activate || true
     }
     log "host already installed at the same version — verifying containersnapd is healthy"
     if nsenter $HOST_NS_FLAGS -- systemctl is-active containersnapd >/dev/null 2>&1 \
@@ -366,7 +296,6 @@ esac
 : "${CONTAINERSNAP_HTTP_PORT:=9880}"
 : "${CONTAINERSNAP_BT_PORT:=0}"
 : "${CONTAINERSNAP_EROFS_CACHE_CAP_BYTES:=0}"
-: "${CONTAINERSNAP_RESTART_CONTAINERD:=true}"
 
 # --- 1. Copy binaries -----------------------------------------------
 # containersnapd shells out to mkfs.erofs at runtime to pack snapshots into
@@ -377,6 +306,9 @@ install -m 0755 /opt/containersnap/bin/containersnapd /host/usr/local/bin/contai
 
 log "installing mkfs.erofs binary to host"
 install -m 0755 /opt/containersnap/bin/mkfs.erofs /host/usr/local/bin/mkfs.erofs
+
+log "installing containersnap-activate to host"
+install -m 0755 /opt/containersnap/containersnap-activate.sh "$activate_host"
 
 # --- 2. Ensure host directories exist --------------------------------
 mkdir -p /host/var/lib/containersnap/overlay /host/run/containersnap
@@ -441,9 +373,17 @@ RestartSec=3
 WantedBy=multi-user.target
 UNIT
 
-# nsenter into PID 1 lets systemctl etc. talk to the HOST systemd
-# instead of the pod's nonexistent one. HOST_NS_FLAGS is defined near
-# the top of the script so the drop_all_cached_images helper can use it.
+# containerd runs containersnap-activate each time it starts, before the
+# units ordered after it (the kubelet) start. The leading "-": the hook
+# never fails containerd's start.
+log "writing the containerd.service drop-in for containersnap-activate"
+mkdir -p "$(dirname "$dropin_host")"
+cat > "$dropin_host" <<DROPIN
+# Written by the containersnap installer; removed by its revert.
+[Service]
+ExecStartPost=-/usr/local/bin/containersnap-activate
+DROPIN
+
 
 # --- 5. Daemon-reload + start containersnapd FIRST ------------------------
 # We must NOT touch containerd's config until containersnapd is verified
@@ -495,7 +435,10 @@ case "$(uname -m)" in
     *) die "unsupported architecture $(uname -m)" ;;
 esac
 log "editing the containerd configuration"
-: > "$drop_pending_host"
+# The marker goes first, so a run stopped after the edits still leaves it.
+# A containerd already running containersnap needs no drop.
+rm -f "$revert_pending_host"
+plugin_registered || : > "$drop_pending_host"
 python3 /opt/containersnap/update_containerd_config.py --root /host \
     --socket /run/containersnap/snapshotter.sock \
     --platforms "linux/$arch"
@@ -508,53 +451,16 @@ if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
     die "containerd's merged configuration does not use containersnap, and undoing the edits failed: check /etc/containerd by hand before containerd restarts (see docs/operate/troubleshoot.md)"
 fi
 
-# Try a graceful reload first (SIGHUP). Recent containerd builds
-# re-register proxy_plugins on reload, which avoids tearing down all
-# the running pod shims. If the containersnap plugin doesn't show up after
-# reload, fall back to a full restart.
-
-if [ "$CONTAINERSNAP_RESTART_CONTAINERD" = "true" ]; then
-    log "host: reloading containerd (SIGHUP) to pick up proxy plugin"
-    nsenter $HOST_NS_FLAGS -- systemctl reload containerd || true
-
-    registered=false
-    for _ in $(seq 1 5); do
-        if plugin_registered; then
-            registered=true
-            break
-        fi
-        sleep 1
-    done
-
-    if [ "$registered" = "true" ]; then
-        log "containersnap snapshotter registered via reload (no restart needed)"
-    else
-        log "reload didn't register containersnap plugin; falling back to full restart"
-        nsenter $HOST_NS_FLAGS -- systemctl restart containerd
-    fi
+# --- 7. Finish: containerd is not restarted or reloaded -------------------
+# containersnapd serves; the running containerd keeps the snapshotter it
+# started with until it next starts, when containersnap-activate drops the
+# images cached under it. Run the hook now too: it finishes the switch at
+# once when containerd already runs containersnap.
+nsenter $HOST_NS_FLAGS -- /usr/local/bin/containersnap-activate || true
+if plugin_registered; then
+    log "containerd runs with containersnap: install complete"
 else
-    log "host: skipping containerd reload/restart (CONTAINERSNAP_RESTART_CONTAINERD=$CONTAINERSNAP_RESTART_CONTAINERD)"
+    log "install staged: containerd uses containersnap from its next start"
+    log "  (node reboot or containerd upgrade); containerd was not restarted"
 fi
-
-# --- 7. Final verification — containersnapd socket present and snapshotter
-# plugin is registered with containerd. After reload, containersnapd was not
-# restarted so the socket is unchanged; after restart, containersnapd has
-# Requires=containerd.service so it may have been bounced. Wait for
-# both conditions either way.
-log "verifying containersnapd socket + containerd plugin"
-for _ in $(seq 1 60); do
-    if nsenter $HOST_NS_FLAGS -- systemctl is-active containersnapd >/dev/null 2>&1 \
-       && [ -S /host/run/containersnap/snapshotter.sock ] \
-       && plugin_registered; then
-        log "containersnapd active, socket present, snapshotter registered"
-        drop_all_cached_images
-        rm -f "$drop_pending_host"
-        exit 0
-    fi
-    sleep 1
-done
-
-echo "ERROR: containersnapd socket missing or plugin not registered after install" >&2
-nsenter $HOST_NS_FLAGS -- journalctl -u containersnapd -n 30 --no-pager >&2 || true
-nsenter $HOST_NS_FLAGS -- ctr plugins ls 2>&1 | grep -i containersnap >&2 || true
-exit 1
+exit 0

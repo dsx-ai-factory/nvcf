@@ -63,6 +63,10 @@ done
 echo "Removing containersnapd files..."
 rm -f "$BINARY"
 rm -f "$SERVICE"
+rm -f /usr/local/bin/containersnap-activate \
+      /etc/systemd/system/containerd.service.d/50-containersnap.conf \
+      /etc/containerd/containersnap-drop-pending /etc/containerd/containersnap-revert-pending
+rmdir /etc/systemd/system/containerd.service.d 2>/dev/null || true
 rm -f "$SOCKET"
 rm -rf "$DATA_ROOT"
 

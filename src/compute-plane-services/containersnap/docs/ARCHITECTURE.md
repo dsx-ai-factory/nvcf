@@ -50,8 +50,8 @@ either runtime:
 
 | Runtime | How containersnapd plugs in | Install restarts the runtime |
 |---|---|---|
-| containerd | A proxy snapshotter (§2) | Only when `systemctl reload containerd` does not register the plugin within 5 s |
-| CRI-O | A read-only containers/storage store plus a registry mirror used as a pull trigger (§3) | No |
+| containerd | A proxy snapshotter (§2) | No: takes effect when containerd next starts |
+| CRI-O | A read-only containers/storage store plus a registry mirror used as a pull trigger (§3) | No: takes effect when CRI-O next starts |
 
 ![containersnap with containerd](figures/containersnap-containerd.svg)
 
@@ -396,8 +396,15 @@ have imports of their own.
 
 The installer then runs `containerd config dump` on the host and
 `update_containerd_config.py --check-dump`; if the merged configuration does
-not use containersnap, it tries to undo the edits and fails before it
-reloads containerd, saying whether the undo worked. Revert (`--revert`)
+not use containersnap, it tries to undo the edits and fails, saying
+whether the undo worked. It never restarts or reloads containerd: containerd
+handles no SIGHUP (v1.7.28 and v2.1.4 handle SIGTERM, SIGINT, SIGUSR1 and
+SIGPIPE, `cmd/containerd/command/main_unix.go`), the stock unit has no
+`ExecReload`, and proxy snapshotters load only at start. A
+`containerd.service` drop-in runs `containersnap-activate` each time
+containerd starts; it drops the images cached under the previous
+snapshotter once the running containerd has switched, and finishes a staged
+revert (docs/operate/containerd.md#when-it-takes-effect). Revert (`--revert`)
 restores each recorded key whose value is still the one the editor set, and
 leaves a key someone changed since, except that it always removes its own
 `unpack_config` entries. Both uninstallers then check that the merged
@@ -441,14 +448,15 @@ but not the erofs content against the DiffID.
 - It does not copy erofs images to other nodes ahead of a pull; a layer
   spreads as nodes pull it.
 - It does not convert images already on a node at install. In containerd
-  mode, the install that switches the snapshotter drops the cached image
-  references in containerd's `k8s.io` namespace (the one the kubelet
-  uses), so each image is pulled again through containersnap on next use.
-  The drop is best effort: an image it cannot remove is logged and left. A
-  re-run on a node already installed at the same version drops nothing,
-  unless an earlier run switched and stopped before its drop
-  (`/etc/containerd/containersnap-drop-pending`). After a revert, images
-  pulled through containersnap are pulled again with overlayfs.
+  mode, when containerd first starts with containersnap,
+  `containersnap-activate` drops the cached image references in
+  containerd's `k8s.io` namespace (the one the kubelet uses), once, so each
+  image is pulled again through containersnap on next use. The drop is best
+  effort: an image it cannot remove is logged and left. After a revert,
+  when containerd starts without containersnap, images pulled through it
+  are dropped the same way and pulled again with overlayfs.
+- It does not switch a running containerd: install and revert take effect
+  when containerd next starts.
 - With etcd or a static peer, it does not coordinate a stampede (§2).
 
 ## 13. Where other documents disagree with the code

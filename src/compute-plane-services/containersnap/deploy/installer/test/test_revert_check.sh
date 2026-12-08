@@ -14,22 +14,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Tests containerd_needs_restart in uninstall-on-host.sh, the check that
-# decides whether revert restarts containerd, and that revert restarts
-# containerd before it stops containersnapd. A revert on a node once
-# skipped the restart while containerd still had the containersnap plugin,
-# so new containers failed to start.
+# Tests containerd_runs_containersnap in uninstall-on-host.sh: the check that
+# decides whether a revert finishes now or is staged until containerd next
+# starts. A wrong "no" would stop containersnapd while containerd still sends
+# it every new snapshot, so that no pod could start on the node.
 #
 # The function is read from uninstall-on-host.sh itself, not copied.
 #
 # Run from the containersnap directory:
-#   bash deploy/installer/test/test_containerd_restart_check.sh
+#   bash deploy/installer/test/test_revert_check.sh
 
 set -euo pipefail
 
 here=$(dirname "$0")
-eval "$(sed -n '/^containerd_needs_restart() {/,/^}/p' "$here/../uninstall-on-host.sh")"
-declare -F containerd_needs_restart >/dev/null || { echo "FAIL: function not found"; exit 1; }
+eval "$(sed -n '/^containerd_runs_containersnap() {/,/^}/p' "$here/../uninstall-on-host.sh")"
+declare -F containerd_runs_containersnap >/dev/null || { echo "FAIL: function not found"; exit 1; }
 
 HEADER='TYPE                                   ID                       PLATFORMS      STATUS'
 LINE='io.containerd.snapshotter.v1           containersnap            linux/amd64    ok'
@@ -45,23 +44,20 @@ named_alike()    { echo "$HEADER"; echo "io.containerd.snapshotter.v1           
 fail=0
 expect() {
     local want=$1; shift
-    if containerd_needs_restart "$@"; then got=restart; else got=skip; fi
+    if containerd_runs_containersnap "$@"; then got=stage; else got=finish; fi
     if [ "$got" = "$want" ]; then echo "ok   $*: $got"; else echo "FAIL $*: got $got, want $want"; fail=1; fi
 }
 
-# containerd must be restarted before containersnapd stops (see the
-# uninstall-on-host.sh header): compare where each command first appears.
-restart_at=$(grep -n 'systemctl restart containerd' "$here/../uninstall-on-host.sh" | head -1 | cut -d: -f1)
-stop_at=$(grep -n 'systemctl stop containersnapd' "$here/../uninstall-on-host.sh" | head -1 | cut -d: -f1)
-if [ -n "$restart_at" ] && [ -n "$stop_at" ] && [ "$restart_at" -lt "$stop_at" ]; then
-    echo "ok   containerd restarted (line $restart_at) before containersnapd stops (line $stop_at)"
+# Revert never restarts containerd.
+if grep -nE 'systemctl (restart|reload|try-restart|reload-or-restart) containerd' "$here/../uninstall-on-host.sh" "$here/../install-on-host.sh"; then
+    echo "FAIL install or revert restarts or reloads containerd"; fail=1
 else
-    echo "FAIL containerd restart (line ${restart_at:-none}) must come before containersnapd stop (line ${stop_at:-none})"; fail=1
+    echo "ok   neither install nor revert restarts or reloads containerd"
 fi
 
-expect restart with_plugin
-expect restart slow_writer
-expect restart ctr_fails
-expect skip    without_plugin
-expect skip    named_alike
+expect stage  with_plugin
+expect stage  slow_writer
+expect stage  ctr_fails
+expect finish without_plugin
+expect finish named_alike
 exit $fail
