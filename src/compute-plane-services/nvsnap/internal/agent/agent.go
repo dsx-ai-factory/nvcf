@@ -714,6 +714,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	router.HandleFunc("/v1/checkpoints/{id}", a.deleteCheckpointHandler).Methods("DELETE")
 	router.HandleFunc("/v1/checkpoints/{id}/files", a.listCheckpointFilesHandler).Methods("GET")
 	router.HandleFunc("/v1/checkpoints/{id}/file", a.readCheckpointFileHandler).Methods("GET")
+	// A group restore's driver reads each GPU rank's clock budget input
+	// here (groupClockBudget).
+	router.HandleFunc("/v1/checkpoints/{id}/restore-clock", a.restoreClockInputHandler).Methods("GET")
 	// Phase 5d.1: peer-fanout manifest endpoint. Returns a flat,
 	// recursive list of every file in the checkpoint dir with size +
 	// modtime. Receivers iterate this list to drive parallel

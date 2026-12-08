@@ -253,6 +253,7 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/v1/checkpoints/{id}` | DELETE | `deleteCheckpointHandler` |
 | `/v1/checkpoints/{id}/files` | GET | `listCheckpointFilesHandler` |
 | `/v1/checkpoints/{id}/file` | GET | `readCheckpointFileHandler` |
+| `/v1/checkpoints/{id}/restore-clock` | GET | `restoreClockInputHandler`: A group restore's driver reads each GPU rank's clock budget input here (groupClockBudget). |
 | `/v1/checkpoints/{id}/manifest` | GET | `checkpointManifestHandler`: Phase 5d.1: peer-fanout manifest endpoint. |
 | `/v1/checkpoints/{id}/ensure-local` | POST | `ensureLocalHandler`: Phase 5d.1: cascading fetch entrypoint. |
 | `/debug/pprof/` | any | `pprof.Index`: Pprof — for diagnosing cascade throughput on the actual cluster. |

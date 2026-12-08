@@ -24,7 +24,6 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -242,11 +241,9 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	// (which fetch the checkpoints there first).
 	res := &GroupRestoreResult{Members: make([]GroupRestoreMemberResult, len(req.Members))}
 	entries := make([]groupRestoreEntry, len(req.Members))
-	// spans[i] is rank i's last restore of its checkpoint on its node
-	// (spanKnown[i]): the ranks budget their clocks with the largest
-	// (groupSpanBudget).
-	spans := make([]int64, len(req.Members))
-	spanKnown := make([]bool, len(req.Members))
+	// clockIn[i] is what GPU rank i's node knows of its restore's clock
+	// budget, for the group's one budget (groupClockBudget).
+	clockIn := make([]rankClockInput, len(req.Members))
 	// metas[i] is rank i's checkpoint metadata, for the learned span when
 	// a rank has no span of its own (learnedGroupSpan).
 	metas := make([]*CheckpointMetadata, len(req.Members))
@@ -280,7 +277,15 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				return
 			}
 			if md.GPUShareGroup != nil && !md.GPUShareGroup.Companion {
-				spans[i], spanKnown[i] = fetchRestoreSpan(ctx, fabricHTTPClient, base, m.CheckpointID)
+				in, err := fetchRestoreClockInput(ctx, fabricHTTPClient, base, m.CheckpointID)
+				if err != nil {
+					// Without a rank's budget the group's cannot be
+					// known: a budget too short for it would resume the
+					// others ahead of it.
+					fetchErrs[i] = fmt.Errorf("%s: checkpoint %s: the clock budget of its restore: %w", name, m.CheckpointID, err)
+					return
+				}
+				clockIn[i] = in
 				metas[i] = md
 			}
 			entries[i] = groupRestoreEntry{Name: name, OldIP: md.SourcePodIP, NewIP: newIPs[i], Group: md.GPUShareGroup, HostNames: md.SourceHostNames}
@@ -307,34 +312,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	res.InetAddrMap = addrMap
 	res.Session = newFabricSession()
 	log = log.WithFields(logrus.Fields{"fabricSession": res.Session, "inetAddrMap": addrMap})
-	var rankSpans []int64
-	var rankKnown []bool
-	var rankMetas []*CheckpointMetadata
-	for i := range req.Members {
-		if !entries[i].Group.Companion {
-			rankSpans, rankKnown = append(rankSpans, spans[i]), append(rankKnown, spanKnown[i])
-			rankMetas = append(rankMetas, metas[i])
-		}
-	}
-	groupSpan := groupRestoreSpan(rankSpans, rankKnown)
-	// spanLearned: the ranks' span is the cluster's learned one, which each
-	// rank's estimate bounds.
-	spanLearned := false
-	if groupSpan == groupSpanUnknown && len(rankMetas) > 0 {
-		// A rank new to its node: the cluster's learned span, but never
-		// less than a rank's own last span (which is then the span, not
-		// bounded by an estimate).
-		if ms := a.learnedGroupSpan(ctx, rankMetas, log); ms != groupSpanUnknown {
-			spanLearned = true
-			for i, known := range rankKnown {
-				if known && rankSpans[i] >= ms {
-					ms, spanLearned = rankSpans[i], false
-				}
-			}
-			groupSpan = ms
-		}
-	}
-	log.WithField("rankSpanMs", groupSpan).Info("group restore: starting every member's restore")
+	budget := a.groupRestoreClockBudget(ctx, entries, clockIn, metas, log)
 
 	// c-e. Restore every pod and unlock them together. The GPU ranks go
 	// first: each reloads its GPU memory (exchanging handle lists with the
@@ -368,13 +346,12 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				// Bound to the pod the restore was set up for: one
 				// replaced under the same name since awaitTargetPods
 				// saw it is refused before anything is restored.
-				PlaceholderPodUID:       m.PlaceholderUID,
-				ReservePIDs:             m.ReservePIDs,
-				GPUShareFabricSession:   res.Session,
-				InetAddrMap:             addrMap,
-				HostAliases:             aliases,
-				GroupRestoreSpanMS:      rankSpan(entries[i].Group, groupSpan),
-				GroupRestoreSpanLearned: spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
+				PlaceholderPodUID:         m.PlaceholderUID,
+				ReservePIDs:               m.ReservePIDs,
+				GPUShareFabricSession:     res.Session,
+				InetAddrMap:               addrMap,
+				HostAliases:               aliases,
+				GroupRestoreClockBudgetMS: rankClockBudgetMS(entries[i].Group, budget),
 			})
 			mu.Lock()
 			defer mu.Unlock()
@@ -650,37 +627,77 @@ func fetchCheckpointMetadata(ctx context.Context, client *http.Client, base, id 
 	return &md, nil
 }
 
-// fetchRestoreSpan reads what the last restore of checkpoint id took on
-// the agent at base (restoreSpanFile); false when it has none or it cannot
-// be read, which leaves the group on the estimate.
-func fetchRestoreSpan(ctx context.Context, client *http.Client, base, id string) (int64, bool) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/checkpoints/"+url.PathEscape(id)+"/file?path="+restoreSpanFile, http.NoBody)
+// fetchRestoreClockInput reads, from the agent at base, what its node knows
+// of the clock budget of a restore of checkpoint id (rankClockInput).
+func fetchRestoreClockInput(ctx context.Context, client *http.Client, base, id string) (rankClockInput, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/checkpoints/"+url.PathEscape(id)+"/restore-clock", http.NoBody)
 	if err != nil {
-		return 0, false
+		return rankClockInput{}, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, false
+		return rankClockInput{}, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 64))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return 0, false
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return rankClockInput{}, err
 	}
-	ms, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-	if err != nil || ms < 0 {
-		return 0, false
+	if resp.StatusCode != http.StatusOK {
+		return rankClockInput{}, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b[:min(len(b), 512)])))
 	}
-	return ms, true
+	var in rankClockInput
+	if err := json.Unmarshal(b, &in); err != nil {
+		return rankClockInput{}, fmt.Errorf("decode: %w", err)
+	}
+	if !in.valid() {
+		return rankClockInput{}, fmt.Errorf("invalid clock input %s", strings.TrimSpace(string(b)))
+	}
+	return in, nil
 }
 
-// rankSpan is the span a member's restore budgets its clocks with: the
+// groupRestoreClockBudget is the one clock budget of a group restore's GPU
+// ranks (groupClockBudget), from each rank's input (clockIn[i] for the
+// members that are not companions) and, when a rank has no span of its own
+// on its node, the cluster's learned span for the ranks' shape. 0 without
+// a GPU rank.
+func (a *Agent) groupRestoreClockBudget(ctx context.Context, entries []groupRestoreEntry, clockIn []rankClockInput, metas []*CheckpointMetadata, log *logrus.Entry) time.Duration {
+	var ranks []rankClockInput
+	var rankMetas []*CheckpointMetadata
+	allKnown := true
+	for i, e := range entries {
+		if e.Group == nil || e.Group.Companion {
+			continue
+		}
+		ranks, rankMetas = append(ranks, clockIn[i]), append(rankMetas, metas[i])
+		allKnown = allKnown && clockIn[i].SpanKnown
+	}
+	if len(ranks) == 0 {
+		return 0
+	}
+	learned := noLearnedSpan
+	if !allKnown {
+		if ms := a.learnedGroupSpan(ctx, rankMetas, log); ms > 0 {
+			learned = ms
+		}
+	}
+	budget := groupClockBudget(ranks, learned)
+	own := make([]string, len(ranks))
+	for k, in := range ranks {
+		own[k] = in.budget(learned).Round(time.Second).String()
+	}
+	log.WithFields(logrus.Fields{"rankBudgets": strings.Join(own, ","), "learnedSpanMs": learned, "groupBudget": budget.Round(time.Second).String()}).
+		Info("group restore: every GPU rank budgets its clocks with the group's one budget, the largest of the ranks' own")
+	return budget
+}
+
+// rankClockBudgetMS is the clock budget a member's restore is handed: the
 // group's for a GPU rank, none (its own budget) for a companion.
-func rankSpan(g *GPUShareGroupInfo, groupSpan int64) int64 {
+func rankClockBudgetMS(g *GPUShareGroupInfo, budget time.Duration) int64 {
 	if g == nil || g.Companion {
 		return 0
 	}
-	return groupSpan
+	return budget.Milliseconds()
 }
 
 // postRestore runs one member's restore on its node's agent.

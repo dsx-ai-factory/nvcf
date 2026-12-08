@@ -274,12 +274,10 @@ func gpushareGroupInfo(req CheckpointRequest) *GPUShareGroupInfo {
 type restoreV2Group struct {
 	Session, InetAddrMap string
 	Namespace, Pod       string
-	// SpanMS is the restore span every GPU rank of the group budgets its
-	// clocks with (groupSpanBudget); 0 outside a group restore.
-	SpanMS int64
-	// SpanLearned is whether SpanMS is the cluster's learned span, another
-	// checkpoint's, which the rank's estimate bounds (groupSpanBudget).
-	SpanLearned bool
+	// ClockBudget is the clock budget every GPU rank of the group takes as
+	// given (groupClockBudget); 0 for a companion and outside a group
+	// restore.
+	ClockBudget time.Duration
 }
 
 // restoreSession is one pod's directory in a group restore.
@@ -316,25 +314,51 @@ func (a *Agent) openRestoreSession(g restoreV2Group, work *confinedDir, gpushare
 const fabricUnlockWait = 10 * time.Minute
 
 // awaitUnlock reports this pod restored and waits for the driver's
-// verdict, "unlock" or "abort".
-func (s *restoreSession) awaitUnlock(ctx context.Context, log *logrus.Entry) (string, error) {
+// verdict, "unlock" or "abort". watch, when set, is asked at every poll
+// whether the restored tree is still there (restoredTreeExited): a tree
+// that exits during the hold fails the restore then, which ends the
+// group's wait (the driver aborts the other pods), rather than at the
+// unlock. A verdict already written wins over the exit, which
+// openRestoredOnUnlock then reports beside it.
+func (s *restoreSession) awaitUnlock(ctx context.Context, watch func() error, log *logrus.Entry) (string, error) {
 	if err := s.dir.write("restored", []byte("1\n")); err != nil {
 		return "", fmt.Errorf("group restore: report restored: %w", err)
 	}
 	log.Info("group restore: CRIU restore done, holding the network lock until every pod is restored")
-	return waitFabricVerdictFile(ctx, s.dir, "u", fabricUnlockWait)
+	t0 := time.Now()
+	v, err := waitFabricVerdictFile(ctx, s.dir, "u", fabricUnlockWait, watch)
+	log.WithFields(logrus.Fields{"verdict": v, "held": time.Since(t0).Round(time.Millisecond).String()}).
+		Info("group restore: the network lock's hold for the other pods ended")
+	return v, err
 }
 
-// waitFabricVerdictFile polls name in the session for "unlock" or "abort".
-func waitFabricVerdictFile(ctx context.Context, s *fabricSessionDir, name string, limit time.Duration) (string, error) {
+// waitFabricVerdictFile polls name in the session for "unlock" or "abort",
+// and fails as soon as watch (when set) does, unless a verdict is there by
+// then.
+func waitFabricVerdictFile(ctx context.Context, s *fabricSessionDir, name string, limit time.Duration, watch func() error) (string, error) {
 	t0 := time.Now()
+	read := func() (string, bool, error) {
+		b, err := s.read(name, fabricSmallLimit)
+		if err != nil {
+			return "", false, nil
+		}
+		v := strings.TrimSpace(string(b))
+		if v == fabricVerdictUnlock || v == fabricVerdictAbort {
+			return v, true, nil
+		}
+		return "", true, fmt.Errorf("group restore: unexpected verdict %q", v)
+	}
 	for {
-		if b, err := s.read(name, fabricSmallLimit); err == nil {
-			v := strings.TrimSpace(string(b))
-			if v == fabricVerdictUnlock || v == fabricVerdictAbort {
-				return v, nil
+		if v, ok, err := read(); ok {
+			return v, err
+		}
+		if watch != nil {
+			if werr := watch(); werr != nil {
+				if v, ok, err := read(); ok {
+					return v, err
+				}
+				return "", fmt.Errorf("%w (during the hold for the other pods, after %s)", werr, time.Since(t0).Round(time.Second))
 			}
-			return "", fmt.Errorf("group restore: unexpected verdict %q", v)
 		}
 		if time.Since(t0) > limit {
 			return "", fmt.Errorf("group restore: no unlock after %s; the other pods did not finish restoring", limit)

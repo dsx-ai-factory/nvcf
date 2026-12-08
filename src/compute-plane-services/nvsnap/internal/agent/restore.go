@@ -166,14 +166,10 @@ type RestoreRequest struct {
 	// addresses, written into the placeholder's /etc/hosts before the
 	// processes resume (restore_hostnames.go).
 	HostAliases []hostAlias `json:"hostAliases,omitempty"`
-	// GroupRestoreSpanMS is the restore span the driver hands every GPU
-	// rank of a group restore, for one clock budget (groupSpanBudget):
-	// the slowest rank's last restore, or -1 when a rank has none.
-	GroupRestoreSpanMS int64 `json:"groupRestoreSpanMs,omitempty"`
-	// GroupRestoreSpanLearned is whether GroupRestoreSpanMS is the
-	// cluster's learned span (restore_span_learned.go), which each rank's
-	// estimate bounds.
-	GroupRestoreSpanLearned bool `json:"groupRestoreSpanLearned,omitempty"`
+	// GroupRestoreClockBudgetMS is the clock budget the driver hands every
+	// GPU rank of a group restore, the same for all of them
+	// (groupClockBudget); 0 for a companion. A GPU rank takes it as given.
+	GroupRestoreClockBudgetMS int64 `json:"groupRestoreClockBudgetMs,omitempty"`
 
 	// PlaceholderContainerName picks the container in a multi-container
 	// placeholder pod; empty takes the first one.
@@ -534,7 +530,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		return a.restoreV2(ctx, &metadata, checkpointDir, placeholderInfo, startTime, restoreV2Group{
 			Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap,
 			Namespace: req.PlaceholderNamespace, Pod: req.PlaceholderPodName,
-			SpanMS: req.GroupRestoreSpanMS, SpanLearned: req.GroupRestoreSpanLearned,
+			ClockBudget: time.Duration(req.GroupRestoreClockBudgetMS) * time.Millisecond,
 		}, log)
 	}
 

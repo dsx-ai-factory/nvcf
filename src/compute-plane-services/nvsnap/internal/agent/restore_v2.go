@@ -264,18 +264,15 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 	// span is then a sample of the cluster's learned spans
 	// (restore_span_learned.go), which are for exactly such restores.
 	firstOnNode := !hasRestoreSpan(checkpointDir)
-	spanMS, spanLearned := group.SpanMS, group.SpanLearned
-	if clockThroughGPU && spanMS == 0 && firstOnNode {
-		// A restore of its own, the first of this checkpoint on this node:
-		// the cluster's learned span, bounded by the estimate.
-		if gpu, members, size := checkpointShape(metadata); gpu != "" {
-			if ms, ok := a.learnedRestoreSpan(ctx, gpu, members, size); ok {
-				spanMS, spanLearned = ms, true
-				log.WithField("learnedSpanMs", ms).Info("criu-v2: no restore of this checkpoint on this node yet; budgeting the clocks with the cluster's learned span")
-			}
+	var gpuBudget time.Duration
+	if clockThroughGPU {
+		b, berr := a.rankClockBudget(ctx, checkpointDir, metadata, group, firstOnNode, log)
+		if berr != nil {
+			return nil, berr
 		}
+		gpuBudget = b
 	}
-	if clockArgs, budget := restoreClockArgs(checkpointDir, criuSupportsTimensBudget(a.agentCRIUHelp()), clockThroughGPU, spanMS, spanLearned); clockArgs != nil {
+	if clockArgs, budget := restoreClockArgs(checkpointDir, criuSupportsTimensBudget(a.agentCRIUHelp()), clockThroughGPU, gpuBudget); clockArgs != nil {
 		args = append(args, clockArgs...)
 		msg := "criu-v2: the restored clocks continue from the dump once the restore has taken its budget"
 		if clockThroughGPU {
@@ -399,8 +396,12 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			return nil, fmt.Errorf("criu-v2: read the dumped clock the restored tasks resume at: %w", err)
 		}
 	}
+	// resumedAt is when the GPU resume returned: the restore's span ends
+	// there, wherever the other tasks are let go.
+	var resumedAt time.Time
 	// continueTasks resumes the restored tasks the GPU resume did not, once
 	// it has: CRIU left them all stopped for the clocks (clockThroughGPU).
+	// A group rank's run only at the unlock (restoreTail.run).
 	continueTasks := func() error {
 		if !clockThroughGPU {
 			return nil
@@ -417,7 +418,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		if err != nil {
 			return fmt.Errorf("criu-v2: resume the restored tasks: %w", err)
 		}
-		spent := time.Since(criuStart) - clockWait
+		spent := resumedAt.Sub(criuStart) - clockWait
 		if err := recordRestoreSpan(checkpointDir, spent); err != nil {
 			log.WithError(err).Warn("criu-v2: cannot record the restore's length; the next one estimates its clock budget")
 		}
@@ -481,7 +482,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		// Run to its end under its own deadline: cut off by the agent
 		// stopping, it would leave the tree stopped without its GPU memory.
 		waited, err := gpushareResumeWithGPUsOf(context.WithoutCancel(ctx), resumePID, hostPID, gs.PIDs, gpuMap, fabricDir, holdGate, 0, clockAt, log)
-		clockWait = waited
+		clockWait, resumedAt = waited, time.Now()
 		if clockThroughGPU {
 			times.add("clock_wait", waited)
 		}
@@ -502,13 +503,13 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			// Every pod of the instance must be restored before any of them
 			// sends: hold the lock until the driver says so, then release it
 			// in this pod's network namespace.
-			verdict, err := sess.awaitUnlock(ctx, log)
 			exited := func() error {
 				if gs == nil || toolPID == 0 {
 					return nil
 				}
 				return restoredTreeExited(procBase, toolPID, toolStart)
 			}
+			verdict, err := sess.awaitUnlock(ctx, exited, log)
 			return openRestoredOnUnlock(group.Session, verdict, err, exited, func() error {
 				if gs == nil {
 					return nil
@@ -826,7 +827,12 @@ type restoreTail struct {
 // of the instance has resumed (gpushareOpen): the unlock is that point, as
 // a pod reports restored only after its resume and the unlock comes once
 // every pod has; on any other outcome they stay held
-// (openHeldGPUOnUnlock). After the network unlock, the NIXL KV connector
+// (openHeldGPUOnUnlock). Its other restored tasks (continueTasks) stay
+// stopped through that hold and run once the network is unlocked: one that
+// keeps a lease (an engine's front process that holds no GPU, say) cannot
+// renew it with its network locked, and the hold lasts until the slowest
+// pod has restored (docs/design/RESTORE-CLOCK-GPU-RELOAD.md, "Thawed while
+// locked"). After the network unlock, the NIXL KV connector
 // listens and ModelExpress republishes over it. The engine takes no
 // requests until its connector is back, so a failed resume fails the
 // restore; outside a group, it is marked restoredNotServing, for the
@@ -838,15 +844,17 @@ func (t *restoreTail) run() error {
 			if err := t.resumeGPU(true); err != nil {
 				return err
 			}
-			if err := t.continueTasks(); err != nil {
-				return err
-			}
 		}
 		if err := t.awaitOpen(); err != nil {
 			return err
 		}
 		if t.netUnlock {
 			if err := t.unlockNet(); err != nil {
+				return err
+			}
+		}
+		if t.gpu {
+			if err := t.continueTasks(); err != nil {
 				return err
 			}
 		}

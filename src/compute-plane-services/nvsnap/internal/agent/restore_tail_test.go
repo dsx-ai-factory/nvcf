@@ -42,7 +42,8 @@ func recordingTail(group, gpu, netUnlock bool, fail map[string]bool) (*restoreTa
 
 // The restore's tail, in order: the NIXL KV connector comes back only
 // once the restored processes run (after the GPU resume, and for a group
-// after open and the network unlock), and before ModelExpress. A failed
+// after open, the network unlock and the other tasks' resume), and before
+// ModelExpress. A failed
 // connector resume fails the restore; outside a group it is marked for
 // the placeholder's disposal.
 func TestRestoreTail_Order(t *testing.T) {
@@ -60,12 +61,17 @@ func TestRestoreTail_Order(t *testing.T) {
 		{name: "single pod, GPU resume fails", gpu: true, fail: "gpu-resume", wantErr: true,
 			want: []string{"gpu-resume"}},
 		{name: "single pod without the library", want: nil},
+		// A group rank's other tasks stay stopped through the hold and run
+		// once the network is unlocked: one that ran locked could not renew
+		// its lease while the slowest pod restores.
 		{name: "group member", group: true, gpu: true, netUnlock: true,
-			want: []string{"gpu-resume-held", "continue", "open", "net-unlock", "nixl-resume", "mx-resume"}},
+			want: []string{"gpu-resume-held", "open", "net-unlock", "continue", "nixl-resume", "mx-resume"}},
 		{name: "group member, connector does not resume", group: true, gpu: true, netUnlock: true, fail: "nixl-resume", wantErr: true,
-			want: []string{"gpu-resume-held", "continue", "open", "net-unlock", "nixl-resume"}},
+			want: []string{"gpu-resume-held", "open", "net-unlock", "continue", "nixl-resume"}},
 		{name: "group member, open fails", group: true, gpu: true, fail: "open", wantErr: true,
-			want: []string{"gpu-resume-held", "continue", "open"}},
+			want: []string{"gpu-resume-held", "open"}},
+		{name: "group member, tasks do not resume", group: true, gpu: true, netUnlock: true, fail: "continue", wantErr: true,
+			want: []string{"gpu-resume-held", "open", "net-unlock", "continue"}},
 		{name: "group companion", group: true, netUnlock: true,
 			want: []string{"open", "net-unlock", "nixl-resume", "mx-resume"}},
 	} {
