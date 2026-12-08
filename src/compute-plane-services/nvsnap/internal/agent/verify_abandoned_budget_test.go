@@ -13,9 +13,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
@@ -452,6 +454,46 @@ func TestAbandonedVerify_StaleReadKeepsANewerVerify(t *testing.T) {
 	b.c.resolveAbandonedVerifies(ctx, time.Now())
 	if d := b.get(t, key); d["state"] != criuGroupStateVerifying || d[groupAbandonedKey] != "" || d["startedAt"] != newer {
 		t.Fatalf("a stale read abandoned the newer verification: %v", d)
+	}
+}
+
+// The capture checks admission's hold instead of trusting it: an edge pod
+// admitted without the capture-hold gate (an agent of another build in a
+// rollout, a namespace admitted while its record still read as a capture)
+// that is Ready serves, and MarkCapturing names it, so the capturer
+// refuses the edge hold (ReasonEdgeNotHeld) instead of freezing it. A
+// gated edge pod is marked as before; an ungated one not Ready serves
+// nothing.
+func TestMarkCapturingNamesAnUngatedServingEdge(t *testing.T) {
+	b := newAbandonBed(t, "GB300-ungated")
+	ctx := context.Background()
+	kc := b.c.a.kubeClient
+	mk := func(name string, gated, ready bool) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "sr-new", UID: "u-" + types.UID(name)}}
+		if gated {
+			p.Spec.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: capturehold.Condition}}
+			p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: capturehold.Condition, Status: corev1.ConditionFalse, Reason: capturehold.AwaitingReason})
+		}
+		st := corev1.ConditionFalse
+		if ready {
+			st = corev1.ConditionTrue
+		}
+		p.Status.Conditions = append(p.Status.Conditions, corev1.PodCondition{Type: corev1.PodReady, Status: st})
+		if _, err := kc.CoreV1().Pods("sr-new").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	gated, idle, serving := mk("fe-gated", true, false), mk("fe-idle", false, false), mk("fe-serving", false, true)
+	if s, err := b.e.MarkCapturing(ctx, []*corev1.Pod{gated, idle}); s != "" || err != nil {
+		t.Fatalf("a gated edge and an ungated one not Ready: serving %q, %v; want none", s, err)
+	}
+	if s, err := b.e.MarkCapturing(ctx, []*corev1.Pod{gated, idle, serving}); s != "fe-serving" || err != nil {
+		t.Fatalf("an ungated Ready edge pod: serving %q, %v; want fe-serving (it serves unheld)", s, err)
+	}
+	gone := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fe-gone", Namespace: "sr-new"}}
+	if s, _ := b.e.MarkCapturing(ctx, []*corev1.Pod{gone}); s != "fe-gone" {
+		t.Fatalf("an ungated edge pod that cannot be read: serving %q; want it counted as serving", s)
 	}
 }
 

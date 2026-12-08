@@ -725,7 +725,36 @@ func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, 
 // MarkCapturing marks the held edge pods as being captured
 // (holdForCapture): their hold then lasts the capture's timeout from now.
 func (e *nsEngine) MarkCapturing(ctx context.Context, edge []*corev1.Pod) (string, error) {
-	return e.n.c.holdForCapture(ctx, edge, e.log)
+	if serving, err := e.n.c.holdForCapture(ctx, edge, e.log); serving != "" || err != nil {
+		return serving, err
+	}
+	return e.ungatedServing(ctx, edge)
+}
+
+// ungatedServing names an edge pod that admission did not gate (no
+// capture-hold readiness gate) and that is Ready: it serves, and nothing
+// holds it. Admission decides the gate, possibly on another agent (an
+// agent of another build during a rollout, or one that read the record
+// as a capture); the capture does not trust that decision but checks it.
+// The capturer refuses an edge hold over a serving edge pod
+// (ReasonEdgeNotHeld), so a namespace that serves is never frozen. A pod
+// that cannot be read counts as serving.
+func (e *nsEngine) ungatedServing(ctx context.Context, edge []*corev1.Pod) (string, error) {
+	for _, m := range edge {
+		if capturehold.HasGate(m) {
+			continue
+		}
+		cur, err := e.n.a.kubeClient.CoreV1().Pods(m.Namespace).Get(ctx, m.Name, metav1.GetOptions{})
+		if err != nil {
+			return m.Name, nil
+		}
+		for _, c := range cur.Status.Conditions {
+			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+				return m.Name, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // UnmarkCapturing removes the mark of a capture that did not start.
