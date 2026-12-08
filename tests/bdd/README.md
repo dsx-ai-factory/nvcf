@@ -133,6 +133,32 @@ export SAMPLE_LLM_DECISIONS_IMAGE=nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/n
 Or push a tag and set `SAMPLE_LLM_DECISIONS_IMAGE` to it. The Vanity scenario
 needs two free 1x GPU instances.
 
+The LLM undeploy-under-load scenario (`@llm-undeploy-under-load`) deploys an
+LLM function with two instances, streams chat completions through the LLM
+gateway with `scripts/llm-stream-load.py`, and scales the deployment to one
+instance while the load runs. Every response must be HTTP 200 with a complete
+stream. It is opt-in. `TestSingleClusterHelmfile` skips it unless
+`BDD_LLM_UNDEPLOY_UNDER_LOAD` is set, because it needs:
+
+- Two free 1x GPU instances when the scenario starts.
+- A Pylon image that closes its registration before it stops serving and
+  drains in-flight requests until its shutdown deadline. Against an older
+  Pylon the scenario fails with 502s or cut streams. If the stack-pinned
+  Pylon predates that behavior, set
+  `api.remoteConfig.configData.nvcf.sidecars.llm-router-client-image` to a
+  Pylon image that includes it in
+  `tests/bdd/fixtures/self-managed-local-bdd.yaml`. Do not edit
+  `deploy/stacks/self-managed/environments/local-bdd.yaml`: the feature
+  Background recreates it from that fixture on every run. The install
+  scenario asserts the image starts with
+  `nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/pylon:`, so push or mirror
+  the candidate under that repository and change only the tag. Keep the
+  fixture change local and do not commit it.
+- `python3` on `PATH` for the load script.
+
+The load phase lasts 15s before the removal, through the removed pod's drain
+and grace period, and 10s after the pod is gone.
+
 Each `-run` argument is anchored with `^...$` so the live entry point
 runs without also matching its `...FeatureFileWiresToSteps` wiring
 sibling. Without the anchors the wiring test also fires; it passes in
@@ -160,6 +186,7 @@ NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
   SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
   SAMPLE_LLM_ECHO_IMAGE=<optional-image-reference> \
   SAMPLE_LLM_DECISIONS_IMAGE=<optional-image-reference-enables-decision-routes> \
+  BDD_LLM_UNDEPLOY_UNDER_LOAD=<optional-set-to-run-llm-undeploy-under-load> \
   go test -run '^TestSingleClusterHelmfile$' -timeout 90m -v
 
 # Full local installation, upgrade to an explicit candidate agent, and saturated
@@ -510,6 +537,10 @@ If a new step is genuinely needed:
   `BDD_GRPC_ACQUISITION_WAIT=1` to opt in, and install a gRPC proxy that reads
   `nvcf-poll-seconds`. The scenario needs `grpcurl` and `python3` on `PATH` and
   holds a worker with `scripts/grpc-echo-delay-call.sh`.
+- For the single-cluster LLM undeploy-under-load scenario: set
+  `BDD_LLM_UNDEPLOY_UNDER_LOAD=1` to opt in, leave two 1x GPU instances free,
+  and run a Pylon that drains its registration before it stops. See the
+  scenario notes above.
 - For the upstream-image feature: outbound cluster access to
   `docker.io/natsio` and `docker.io/alpine`.
 
