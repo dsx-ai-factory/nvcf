@@ -55,6 +55,11 @@ pub const REPLICATION_K: usize = 3;
 /// `ADVERTISE_INTERVAL` (15 s): three rounds per TTL.
 pub const ADVERTISEMENT_TTL: Duration = Duration::from_secs(45);
 
+/// Chains `register_chains` advertises at once. A refresh of N chains then
+/// takes at most about ceil(N / 64) x 2 x RPC_TIMEOUT (connect, then the
+/// call), even with a tracker that never answers.
+pub const REGISTER_CONCURRENCY: usize = 64;
+
 /// Per-RPC deadline. Generous enough for a healthy LAN RTT (1ms)
 /// plus tracker-side mutex contention, short enough that a dead
 /// tracker doesn't block `find_peers` from taking the others'
@@ -334,15 +339,25 @@ impl Discovery for MeshDiscovery {
     }
 
     async fn register_chains(&self, chain_ids: &[String]) -> Result<()> {
-        // Same shape as etcd: sequential calls, each one
-        // RTT, no batching. At ~100 chains per node × 1ms RTT
-        // that's well under a second. The trackers do the heavy
-        // lifting (TTL bookkeeping per advertisement).
-        for c in chain_ids {
-            if let Err(e) = self.register_chain(c).await {
-                warn!("mesh register_chain {}: {}", c, e);
-            }
-        }
+        // Up to REGISTER_CONCURRENCY chains at once. One at a time, a slow
+        // or unreachable tracker cost up to RPC_TIMEOUT per chain, and a
+        // node with a few dozen chains took longer than ADVERTISEMENT_TTL
+        // to refresh them all: they expired on the healthy trackers too.
+        use futures::stream::StreamExt;
+        // The futures are built first: a closure in .map() over borrowed
+        // chain ids does not satisfy the Send bound async_trait requires.
+        let each: Vec<_> = chain_ids
+            .iter()
+            .map(|c| async move {
+                if let Err(e) = self.register_chain(c).await {
+                    warn!("mesh register_chain {}: {}", c, e);
+                }
+            })
+            .collect();
+        futures::stream::iter(each)
+            .buffer_unordered(REGISTER_CONCURRENCY)
+            .collect::<()>()
+            .await;
         Ok(())
     }
 

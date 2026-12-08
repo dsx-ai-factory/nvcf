@@ -186,6 +186,15 @@ class Editor(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertEqual(node.snapshot()["config.toml"], text)
 
+    def test_revert_without_a_record_or_config_is_a_no_op(self):
+        # A node whose config.toml is gone (containerd running on defaults):
+        # revert must succeed, since uninstall runs it on every node.
+        node = Node(self)
+        os.remove(node.config)
+        p = run(node.config, "--revert")
+        self.assertIn("nothing to revert", p.stdout)
+        self.assertEqual(node.snapshot(), {})
+
     def test_nested_imports_are_refused(self):
         node = Node(self, imports=["/etc/containerd/conf.d/*.toml"])
         node.write("conf.d/10-a.toml", 'version = 2\nimports = ["/etc/x.toml"]\n')

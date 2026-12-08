@@ -293,12 +293,18 @@ next advertisement refill both tables.
 | Pending advertisement TTL | 300 s | `PENDING_ADVERTISEMENT_TTL` |
 | RPC deadline | 2 s | `RPC_TIMEOUT` |
 | Re-advertisement | every 15 s, and when the served set changes | `ADVERTISE_INTERVAL` (`src/discovery.rs` `Advertiser`) |
+| Chains advertised at once | 64 | `REGISTER_CONCURRENCY` |
 | Panicked gossip loop | restarted with backoff from 1 s to 30 s | `src/mesh/gossip.rs` |
 
 A Live advertisement lives 45 s. A task of its own re-sends the node's
 advertisements every 15 s, so a background pass that spends minutes
 building erofs images does not let them lapse; each pass hands the task
-the chains it can now serve, which are advertised at once.
+the chains it can now serve, which are advertised at once. Chains are
+advertised 64 at a time, so a slow or unreachable tracker costs a refresh
+about 2 x `RPC_TIMEOUT` (connect, then the call) per 64 chains, not per
+chain; up to about 640 chains, a refresh finishes within the TTL even when
+one tracker never answers. A node serving more chains than that can still
+let some lapse while a tracker hangs.
 
 Gossip does not move erofs images: a chain's trackers hold only who has it.
 
@@ -434,10 +440,15 @@ but not the erofs content against the DiffID.
   reference is known), or one no peer has.
 - It does not copy erofs images to other nodes ahead of a pull; a layer
   spreads as nodes pull it.
-- It does not convert images already on a node at install: in containerd
-  mode install drops every cached image reference, so each image is pulled
-  again through containersnap on next use; after a revert, images pulled
-  through containersnap are pulled again with overlayfs.
+- It does not convert images already on a node at install. In containerd
+  mode, the install that switches the snapshotter drops the cached image
+  references in containerd's `k8s.io` namespace (the one the kubelet
+  uses), so each image is pulled again through containersnap on next use.
+  The drop is best effort: an image it cannot remove is logged and left. A
+  re-run on a node already installed at the same version drops nothing,
+  unless an earlier run switched and stopped before its drop
+  (`/etc/containerd/containersnap-drop-pending`). After a revert, images
+  pulled through containersnap are pulled again with overlayfs.
 - With etcd or a static peer, it does not coordinate a stampede (§2).
 
 ## 13. Where other documents disagree with the code

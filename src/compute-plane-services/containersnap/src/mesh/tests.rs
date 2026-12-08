@@ -1097,3 +1097,45 @@ async fn three_node_mesh_pending_advertisement_visible_to_waiter() {
         pending.iter().map(|p| p.addr).collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn register_chains_is_not_serialised_behind_a_slow_tracker() {
+    // A tracker that accepts connections and never answers: every RPC to
+    // it runs to RPC_TIMEOUT. Registered one chain at a time, 40 chains
+    // took at least 80 s, longer than ADVERTISEMENT_TTL, so a node's
+    // advertisements expired between refreshes.
+    use super::discovery::MeshDiscovery;
+    use super::state::{MeshState, SelfIdentity};
+    use crate::discovery::Discovery;
+
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = silent.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let me = ip("127.0.0.1");
+    let state = MeshState::new(SelfIdentity::new(me, port, 19990));
+    {
+        let mut g = state.members.write().unwrap();
+        g.upsert(NodeId::from_addr(me), MemberInfo::alive(me, port, 1));
+        let other = ip("127.0.0.2");
+        g.upsert(
+            NodeId::from_addr(other),
+            MemberInfo::alive(ip("127.0.0.1"), port, 1),
+        );
+    }
+    let disc = MeshDiscovery::new(state);
+    let chains: Vec<String> = (0..40).map(|i| format!("sha256:{i:064}")).collect();
+
+    let start = std::time::Instant::now();
+    disc.register_chains(&chains).await.unwrap();
+    let took = start.elapsed();
+    assert!(
+        took < Duration::from_secs(15),
+        "40 chains took {took:?} against one silent tracker"
+    );
+}

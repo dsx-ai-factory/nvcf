@@ -62,6 +62,7 @@ unit_host=/host/etc/systemd/system/containersnapd.service
 unit_link=/host/etc/systemd/system/multi-user.target.wants/containersnapd.service
 config_host=/host/etc/containerd/config.toml
 edits_host=/host/etc/containerd/containersnap-edits.json
+drop_pending_host=/host/etc/containerd/containersnap-drop-pending
 state_host=/host/var/lib/containersnap
 run_host=/host/run/containersnap
 
@@ -134,7 +135,7 @@ fi
 
 # 4. Remove binaries + systemd unit
 log "[4/6] removing containersnapd binaries + systemd unit"
-rm -f "$bin_host" "$mkfs_host" "$unit_host" "$unit_link"
+rm -f "$bin_host" "$mkfs_host" "$unit_host" "$unit_link" "$drop_pending_host"
 
 # 5. Empty /run/containersnap; keep /var/lib/containersnap. Containers
 # started while containersnap was the snapshotter have root filesystems

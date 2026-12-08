@@ -299,6 +299,9 @@ def revert(root, config_path):
         # No record of edits. A config.toml.bak is used only to rebuild an
         # earlier editor's edits key by key (legacy_edits); it is never
         # copied over config.toml, since other tools make one too.
+        if not os.path.exists(host(root, config_path)):
+            print(f"no {config_path} and no recorded edits; nothing to revert")
+            return
         with open(host(root, config_path)) as fh:
             text = fh.read()
         state = {"edits": legacy_edits(root, config_path, text)}

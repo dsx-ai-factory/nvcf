@@ -163,6 +163,11 @@ bin_image=/opt/containersnap/bin/containersnapd
 unit_host=/host/etc/systemd/system/containersnapd.service
 edits_host=/host/etc/containerd/containersnap-edits.json
 config_host=/host/etc/containerd/config.toml
+# Present from just before the containerd edits until cached images are
+# dropped after the switch, so a run that dies in between (pod evicted,
+# node rebooted) still drops them on retry, when it finds the node
+# installed at the same version.
+drop_pending_host=/host/etc/containerd/containersnap-drop-pending
 
 binary_present=false
 unit_present=false
@@ -285,10 +290,19 @@ INSTALLED_SAME_VERSION)
     # No snapshotter switch happens here, so cached images are left alone:
     # they were pulled under containersnap. (A node whose containerd went
     # back to overlayfs is classified for re-apply above, and drops them.)
+    # The exception is an earlier run that switched and died before its drop.
+    finish_pending_drop() {
+        if [ -e "$drop_pending_host" ]; then
+            log "an earlier run switched the snapshotter but did not drop cached images"
+            drop_all_cached_images
+            rm -f "$drop_pending_host"
+        fi
+    }
     log "host already installed at the same version — verifying containersnapd is healthy"
     if nsenter $HOST_NS_FLAGS -- systemctl is-active containersnapd >/dev/null 2>&1 \
        && [ -S /host/run/containersnap/snapshotter.sock ]; then
         log "containersnapd active + socket present — install is a no-op"
+        finish_pending_drop
         exit 0
     fi
     log "containersnapd not active or socket missing — restarting to recover"
@@ -297,6 +311,7 @@ INSTALLED_SAME_VERSION)
     sleep 2
     if nsenter $HOST_NS_FLAGS -- systemctl is-active containersnapd >/dev/null 2>&1; then
         log "containersnapd restarted successfully — install no-op complete"
+        finish_pending_drop
         exit 0
     fi
     die "containersnapd still not active after restart; check journalctl -u containersnapd"
@@ -467,12 +482,14 @@ case "$(uname -m)" in
     *) die "unsupported architecture $(uname -m)" ;;
 esac
 log "editing the containerd configuration"
+: > "$drop_pending_host"
 python3 /opt/containersnap/update_containerd_config.py --root /host \
     --socket /run/containersnap/snapshotter.sock \
     --platforms "linux/$arch"
 if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
         | python3 /opt/containersnap/update_containerd_config.py --check-dump -; then
     if python3 /opt/containersnap/update_containerd_config.py --root /host --revert; then
+        rm -f "$drop_pending_host"
         die "containerd's merged configuration does not use containersnap; edits undone (see docs/operate/troubleshoot.md)"
     fi
     die "containerd's merged configuration does not use containersnap, and undoing the edits failed: check /etc/containerd by hand before containerd restarts (see docs/operate/troubleshoot.md)"
@@ -522,6 +539,7 @@ for _ in $(seq 1 60); do
        && plugin_registered; then
         log "containersnapd active, socket present, snapshotter registered"
         drop_all_cached_images
+        rm -f "$drop_pending_host"
         exit 0
     fi
     sleep 1
