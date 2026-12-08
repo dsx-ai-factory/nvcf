@@ -1080,11 +1080,23 @@ func (c *Capturer) refuseOrWait(ctx context.Context, key string, edge []*corev1.
 	return c.refuse(ctx, key, edge, r)
 }
 
+// RuleRecaptureRefusals is a CaptureEngine that is told of every refusal
+// before the claim, of either class: a capture whose record is due its
+// rule recapture (RuleRecaptureDue) holds its namespace at admission, and
+// a refusal must spend that recapture, or bring it nearer to spent, so
+// the holds end (the agent's nsEngine).
+type RuleRecaptureRefusals interface {
+	RefusedBeforeClaim(ctx context.Context, key string, r *Refusal) error
+}
+
 // refuse ends an attempt before anything stopped: the edge serves, and a
 // structural refusal is recorded for the configuration.
 func (c *Capturer) refuse(ctx context.Context, key string, edge []*corev1.Pod, r *Refusal) CaptureResult {
 	if r.Class() == Structural && key != "" {
 		_ = c.Engine.RecordRefusal(ctx, key, c.Engine.Sticky(key), r)
+	}
+	if rr, ok := c.Engine.(RuleRecaptureRefusals); ok && key != "" {
+		_ = rr.RefusedBeforeClaim(ctx, key, r)
 	}
 	c.Engine.ReleaseEdge(ctx, edge, "NotCaptured", r.Error())
 	return CaptureResult{Outcome: CaptureRefused, Key: key, Refusal: r, Detail: r.Error()}

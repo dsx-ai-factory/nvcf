@@ -6,6 +6,7 @@ package nscapture
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -498,5 +499,68 @@ func TestUnaccountedController(t *testing.T) {
 	b.Replicas = 0
 	if _, bad := unaccountedController([]Controller{b}, pods); bad {
 		t.Error("a controller at zero needs no pod")
+	}
+}
+
+// ruleEngine is the fake engine told of every refusal before the claim
+// (RuleRecaptureRefusals), as the agent's is.
+type ruleEngine struct {
+	*fakeEngine
+	refused []*Refusal
+}
+
+func (e *ruleEngine) RefusedBeforeClaim(_ context.Context, _ string, r *Refusal) error {
+	e.refused = append(e.refused, r)
+	return nil
+}
+
+// Every refusal before the claim, structural or transient, reaches the
+// engine that spends a due rule recapture: else a configuration whose
+// recapture is refused holds every new namespace for nothing.
+func TestCaptureRefusalsReachTheRuleRecapture(t *testing.T) {
+	for _, r := range []*Refusal{refuse(ReasonTransport, "process 7 holds RDMA devices"), refuse(ReasonPreflight, "an agent is not settled")} {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		eng := &ruleEngine{fakeEngine: b.eng}
+		b.cap.Engine = eng
+		b.eng.preflight = r
+		if res := b.cap.Attempt(context.Background(), "sr-a"); res.Outcome != CaptureRefused || len(eng.refused) != 1 || eng.refused[0] != r {
+			t.Fatalf("%s: %+v told %v", r.Reason, res, eng.refused)
+		}
+	}
+}
+
+// A structural refusal spends a due rule recapture at once; transient ones
+// count, and the MaxRuleRecaptureRefusals-th spends it. A count of an
+// earlier rule starts over; a record not due is left as it is.
+func TestSpendRuleRecapture(t *testing.T) {
+	due := func(extra ...string) map[string]string {
+		d := map[string]string{SchemaVersionKey: SchemaVersion, "state": StateComplete, "namespace": "sr-a", "size": "1",
+			"slot.0": "apps/StatefulSet/w/01b2b0956e538ebe/0"}
+		for i := 0; i+1 < len(extra); i += 2 {
+			d[extra[i]] = extra[i+1]
+		}
+		return d
+	}
+	structural, transient := refuse(ReasonTransport, "rdma"), refuse(ReasonPreflight, "not settled")
+	d := due()
+	if !SpendRuleRecapture(d, structural) || RuleRecaptureDue(d) || !strings.Contains(d[RuleRecaptureRefusedKey], "rdma") {
+		t.Fatalf("structural: %v", d)
+	}
+	d = due()
+	for i := 1; i < MaxRuleRecaptureRefusals; i++ {
+		if !SpendRuleRecapture(d, transient) || !RuleRecaptureDue(d) {
+			t.Fatalf("transient %d spent it: %v", i, d)
+		}
+	}
+	if !SpendRuleRecapture(d, transient) || RuleRecaptureDue(d) {
+		t.Fatalf("transient %d did not spend it: %v", MaxRuleRecaptureRefusals, d)
+	}
+	d = due(RuleRecaptureRefusalsKey, "namespace="+strconv.Itoa(MaxRuleRecaptureRefusals))
+	if !SpendRuleRecapture(d, transient) || !RuleRecaptureDue(d) {
+		t.Fatalf("an earlier rule's count spent this rule's recapture: %v", d)
+	}
+	d = due(RuleRecaptureKey, RecordRule)
+	if SpendRuleRecapture(d, structural) {
+		t.Fatalf("a record not due changed: %v", d)
 	}
 }

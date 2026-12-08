@@ -202,6 +202,43 @@ const RecordRule = "namespace+" + FingerprintRule
 // rule (RuleRecaptureDue).
 const RuleRecaptureKey = "ruleRecapture"
 
+// RuleRecaptureRefusalsKey counts, as "<RecordRule>=<n>", the transient
+// refusals before the claim of a capture whose record was due its rule
+// recapture (SpendRuleRecapture).
+const RuleRecaptureRefusalsKey = "ruleRecaptureRefusals"
+
+// RuleRecaptureRefusedKey is why the rule recapture was last refused.
+const RuleRecaptureRefusedKey = "ruleRecaptureRefused"
+
+// MaxRuleRecaptureRefusals bounds the transient refusals of a rule
+// recapture: each one held a namespace at admission (a scale-up made to
+// wait) and captured nothing.
+const MaxRuleRecaptureRefusals = 3
+
+// SpendRuleRecapture records on v2 record data d, due its rule recapture
+// (RuleRecaptureDue), a capture refused before its claim (r, structural
+// or not): a structural refusal spends the recapture at once (the next
+// attempt would be refused the same way); a transient one counts, and the
+// MaxRuleRecaptureRefusals-th spends it. Spent, the record is served to
+// admission (and restores nowhere, saying so), and no namespace is held
+// for it again under this rule. It reports whether d changed.
+func SpendRuleRecapture(d map[string]string, r *Refusal) bool {
+	if !RuleRecaptureDue(d) {
+		return false
+	}
+	d[RuleRecaptureRefusedKey] = truncate(r.Error(), 2048)
+	n := 0
+	if rule, v, ok := strings.Cut(d[RuleRecaptureRefusalsKey], "="); ok && rule == RecordRule {
+		n, _ = strconv.Atoi(v)
+	}
+	n++
+	d[RuleRecaptureRefusalsKey] = RecordRule + "=" + strconv.Itoa(n)
+	if r.Class() == Structural || n >= MaxRuleRecaptureRefusals {
+		d[RuleRecaptureKey] = RecordRule
+	}
+	return true
+}
+
 // RuleRecaptureDue reports v2 record data d of an older rule
 // (RecordedUnderOlderRule) not yet captured again for the current rule
 // (RuleRecaptureKey). A rule change says nothing bad about the capture, so

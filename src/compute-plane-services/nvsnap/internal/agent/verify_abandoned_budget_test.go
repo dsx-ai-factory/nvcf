@@ -627,3 +627,49 @@ func TestOlderRuleRecapture_OncePerRuleWhateverTheBudget(t *testing.T) {
 		t.Fatal("captured again past the abandoned-capture limit")
 	}
 }
+
+// A capture of a configuration whose older-rule record is due its rule
+// recapture is refused before the claim: a structural refusal spends the
+// recapture, so the next namespace is served the record (it restores
+// nowhere and says so) instead of held; transient refusals spend it after
+// nscapture.MaxRuleRecaptureRefusals, so the holds are bounded.
+func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		r    *nscapture.Refusal
+		n    int
+	}{
+		{"structural", &nscapture.Refusal{Reason: nscapture.ReasonTransport, Detail: "process 7 holds RDMA devices"}, 1},
+		{"transient", &nscapture.Refusal{Reason: nscapture.ReasonPreflight, Detail: "an agent is not settled"}, nscapture.MaxRuleRecaptureRefusals},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-refused-"+tc.name)
+			ctx := context.Background()
+			key := b.key()
+			labels := map[string]string{"function-version-id": b.fv}
+			b.namespace(t, "sr-new", time.Now())
+			b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+				"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
+			cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
+			cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+			cm.Data["slot.0"] = "apps/StatefulSet/engine/01b2b0956e538ebe/0"
+			if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			for i := 1; i <= tc.n; i++ {
+				if _, found, _ := b.n.record(ctx, "sr-new", labels); found {
+					t.Fatalf("refusal %d: not held while its rule recapture is due", i)
+				}
+				if err := b.e.RefusedBeforeClaim(ctx, key, tc.r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, found, err := b.n.record(ctx, "sr-new", labels); !found || err != nil {
+				t.Fatalf("after %d refusals the next namespace is still held: %v %v", tc.n, found, err)
+			}
+			if d := b.get(t, key); criuGroupRecaptures(d, time.Now(), b.c.a.currentBundle()) || d["state"] != criuGroupStateComplete {
+				t.Fatalf("record %v", d)
+			}
+		})
+	}
+}

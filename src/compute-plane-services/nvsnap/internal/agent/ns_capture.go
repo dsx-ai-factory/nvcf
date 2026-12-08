@@ -673,6 +673,27 @@ func (e *nsEngine) RecordRefusal(ctx context.Context, key, sticky string, r *nsc
 	})
 }
 
+// RefusedBeforeClaim spends, or counts toward spending, the rule
+// recapture of record key when it is due (nscapture.SpendRuleRecapture):
+// otherwise every new namespace of the configuration is held at admission
+// for a capture that is refused each time.
+func (e *nsEngine) RefusedBeforeClaim(ctx context.Context, key string, r *nscapture.Refusal) error {
+	spent := false
+	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		changed := nscapture.SpendRuleRecapture(d, r)
+		spent = changed && d[nscapture.RuleRecaptureKey] == nscapture.RecordRule
+		return changed
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err == nil && spent {
+		e.log.WithFields(logrus.Fields{"record": key, "rule": nscapture.RecordRule, "reason": r.Error()}).
+			Warn("namespace capture: the recapture for the current rule was refused; it is spent, and the configuration's older-rule capture is served (it restores nowhere) instead of holding new namespaces")
+	}
+	return err
+}
+
 func (e *nsEngine) ServiceAddrs(ctx context.Context, plan *nscapture.Plan) string {
 	return e.n.a.instanceServiceAliases(ctx, plan.Pods())
 }

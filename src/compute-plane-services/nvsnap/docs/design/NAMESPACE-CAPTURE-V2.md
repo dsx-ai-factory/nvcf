@@ -464,7 +464,18 @@ cannot serve again.
     namespace-dependence and fingerprint rules; the claim writes it as
     `ruleRecapture`), within the abandoned-capture limit. A recapture
     that fails falls back to the attempt budget, and the record keeps
-    `ruleRecapture`, so it cannot loop. Nothing is counted against the
+    `ruleRecapture`, so it cannot loop. While it is due, every new
+    namespace is held for it; a capture refused before its claim spends
+    it, so the holds end: a structural refusal at once (the next attempt
+    would be refused the same way), transient ones after
+    `MaxRuleRecaptureRefusals` (3), counted per rule
+    (`ruleRecaptureRefusals`). Spent, the record is served and restores
+    nowhere, saying why. Two limits: a rule recapture that stops while
+    capturing, past the attempt budget, is never taken over (that needs
+    attempts left), so the configuration starts cold until its record is
+    retired; and during a rollout an agent of an older build, which
+    knows no `ruleRecapture`, can take such a record over and drop the
+    key, so it is due once more on the new build (once per rollout). Nothing is counted against the
     capture meanwhile. A capture being verified whose slots are of an
     older rule (its pods stamped by another build) cannot fill a slot:
     when its verify ends cold for that reason, it is abandoned and its
