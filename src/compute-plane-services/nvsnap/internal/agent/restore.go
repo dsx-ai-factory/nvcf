@@ -162,6 +162,10 @@ type RestoreRequest struct {
 	// driver reports every pod restored.
 	GPUShareFabricSession string `json:"gpushareFabricSession,omitempty"`
 	InetAddrMap           string `json:"inetAddrMap,omitempty"`
+	// HostAliases are the captured instance's DNS names with the new pods'
+	// addresses, written into the placeholder's /etc/hosts before the
+	// processes resume (restore_hostnames.go).
+	HostAliases []hostAlias `json:"hostAliases,omitempty"`
 	// GroupRestoreSpanMS is the restore span the driver hands every GPU
 	// rank of a group restore, for one clock budget (groupSpanBudget):
 	// the slowest rank's last restore, or -1 when a rank has none.
@@ -450,6 +454,16 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		// to the dump-time pod address (restore_address.go).
 		req.InetAddrMap = a.restoreSourceAddress(ctx, placeholderMntnsPID, req.PlaceholderNamespace, req.PlaceholderPodName,
 			metadata.SourcePodIP, req.InetAddrMap, log)
+
+		// The captured instance's names lead to the new pods. A restore
+		// that cannot write them would leave the processes reaching the
+		// captured instance by name, so it fails instead.
+		if err := writeRestoredHostNames(hostProcBase(), placeholderMntnsPID, req.HostAliases); err != nil {
+			return nil, fmt.Errorf("restore: point the captured instance's names at the new pods: %w", err)
+		}
+		if len(req.HostAliases) > 0 {
+			log.WithField("hostAliases", req.HostAliases).Info("restore: captured instance's names point at the new pods")
+		}
 
 		// Pre-create parent dirs of every path-bound unix socket the dump
 		// captured. Their tmpfs (/var/run, /tmp) is inside the container's

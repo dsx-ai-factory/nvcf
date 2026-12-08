@@ -104,6 +104,8 @@ type groupRestoreEntry struct {
 	Name         string
 	OldIP, NewIP string
 	Group        *GPUShareGroupInfo
+	// HostNames are the member's DNS names at capture.
+	HostNames []string
 }
 
 // groupPart is the group checkpoint a restore of part of it is from: its
@@ -281,7 +283,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				spans[i], spanKnown[i] = fetchRestoreSpan(ctx, fabricHTTPClient, base, m.CheckpointID)
 				metas[i] = md
 			}
-			entries[i] = groupRestoreEntry{Name: name, OldIP: md.SourcePodIP, NewIP: newIPs[i], Group: md.GPUShareGroup}
+			entries[i] = groupRestoreEntry{Name: name, OldIP: md.SourcePodIP, NewIP: newIPs[i], Group: md.GPUShareGroup, HostNames: md.SourceHostNames}
 			res.Members[i] = GroupRestoreMemberResult{CheckpointID: m.CheckpointID, Pod: name, OldIP: md.SourcePodIP, NewIP: newIPs[i]}
 		}(i, m)
 	}
@@ -294,6 +296,14 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 		return nil, err
 	}
 	addrMap = aliasAddrMap(addrMap, req.ServiceAddrs)
+	names := make([][]string, len(entries))
+	for i, e := range entries {
+		names[i] = e.HostNames
+	}
+	aliases, err := groupHostAliases(names, newIPs)
+	if err != nil {
+		return nil, fmt.Errorf("group restore: %w", err)
+	}
 	res.InetAddrMap = addrMap
 	res.Session = newFabricSession()
 	log = log.WithFields(logrus.Fields{"fabricSession": res.Session, "inetAddrMap": addrMap})
@@ -362,6 +372,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				ReservePIDs:             m.ReservePIDs,
 				GPUShareFabricSession:   res.Session,
 				InetAddrMap:             addrMap,
+				HostAliases:             aliases,
 				GroupRestoreSpanMS:      rankSpan(entries[i].Group, groupSpan),
 				GroupRestoreSpanLearned: spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
 			})

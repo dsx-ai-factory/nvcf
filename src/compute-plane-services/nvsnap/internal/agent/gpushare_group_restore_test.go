@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -612,5 +613,71 @@ func TestGroupRestore_ForwardsPlaceholderUID(t *testing.T) {
 	}
 	if got["new-1"] != "uid-new-1" || got["new-0"] != "" {
 		t.Fatalf("restore requests bound to %v; want new-1 to its UID, new-0 to none", got)
+	}
+}
+
+// Names follow the new pods: every member restores with each captured pod's
+// DNS names pointed at the pod that now holds its rank.
+func TestGroupRestore_CapturedNamesPointAtTheNewPods(t *testing.T) {
+	ckpts := groupCkpts()
+	ckpts["c0"].SourceHostNames = []string{"ldr-0.g-0.old.svc.cluster.local", "ldr-0"}
+	ckpts["c1"].SourceHostNames = []string{"wkr-0.g-0.old.svc.cluster.local", "wkr-0"}
+	h := newGroupRestoreHarness(t, ckpts)
+	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := h.a.groupRestore(ctx, groupRestoreReq(), quietFabricLog()); err != nil {
+		t.Fatalf("group restore: %v", err)
+	}
+	want := []hostAlias{
+		{IP: "10.1.0.10", Names: []string{"ldr-0.g-0.old.svc.cluster.local", "ldr-0"}},
+		{IP: "10.1.0.11", Names: []string{"wkr-0.g-0.old.svc.cluster.local", "wkr-0"}},
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 2 {
+		t.Fatalf("%d restores started, want 2", len(h.requests))
+	}
+	for _, r := range h.requests {
+		if !reflect.DeepEqual(r.HostAliases, want) {
+			t.Errorf("member %s: aliases %v, want %v (every pod needs every name)", r.PlaceholderPodName, r.HostAliases, want)
+		}
+	}
+}
+
+// A member captured without its names (its leader's line missing from the
+// captured /etc/hosts) beside members with theirs: its name would still
+// resolve to the captured pod, so the group restore refuses before any
+// member restores.
+func TestGroupRestore_MemberWithoutCapturedNamesRefused(t *testing.T) {
+	ckpts := groupCkpts()
+	ckpts["c1"].SourceHostNames = []string{"wkr-0.g-0.old.svc.cluster.local", "wkr-0"}
+	h := newGroupRestoreHarness(t, ckpts)
+	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	if _, err := h.a.groupRestore(context.Background(), groupRestoreReq(), quietFabricLog()); err == nil {
+		t.Fatal("group restore without the leader's names succeeded")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 0 {
+		t.Errorf("%d members restored; none may start", len(h.requests))
+	}
+}
+
+// A name two captured pods claim cannot be pointed at one new pod: the group
+// restore refuses before any member restores.
+func TestGroupRestore_AmbiguousCapturedNameRefused(t *testing.T) {
+	ckpts := groupCkpts()
+	ckpts["c0"].SourceHostNames = []string{"same"}
+	ckpts["c1"].SourceHostNames = []string{"same"}
+	h := newGroupRestoreHarness(t, ckpts)
+	groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	if _, err := h.a.groupRestore(context.Background(), groupRestoreReq(), quietFabricLog()); err == nil {
+		t.Fatal("group restore with an ambiguous name succeeded")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 0 {
+		t.Errorf("%d members restored; none may start", len(h.requests))
 	}
 }
