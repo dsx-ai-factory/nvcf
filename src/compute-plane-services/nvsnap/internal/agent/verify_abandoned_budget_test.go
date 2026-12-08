@@ -96,7 +96,7 @@ func rfc(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 func TestAbandonedVerify_NewInstanceCapturesAtLastAttempt(t *testing.T) {
 	for _, v2 := range []bool{true, false} {
 		t.Run(fmt.Sprintf("v2=%v", v2), func(t *testing.T) {
-			b := newAbandonBed(t, fmt.Sprintf("GB300-ct4-%v", v2))
+			b := newAbandonBed(t, fmt.Sprintf("GB300-%v", v2))
 			ctx := context.Background()
 			key := b.key()
 			b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
