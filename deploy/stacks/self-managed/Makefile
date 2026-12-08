@@ -8,27 +8,31 @@ HELMFILE_VERSION := 1.1.9
 TOOLCHAIN_OS := $(shell uname -s | tr '[:upper:]' '[:lower:]')
 TOOLCHAIN_ARCH := $(shell uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
 # Keep binaries outside the stack directory: most tests copy the whole stack.
+# Tests change directory, so the PATH entries must be absolute.
 TOOLCHAIN_DIR ?= $(HOME)/.cache/nvcf/self-managed-toolchain
-HELM_DIR := $(TOOLCHAIN_DIR)/helm-v$(HELM_VERSION)
-HELMFILE_DIR := $(TOOLCHAIN_DIR)/helmfile-v$(HELMFILE_VERSION)
+HELM_DIR := $(abspath $(TOOLCHAIN_DIR))/helm-v$(HELM_VERSION)
+HELMFILE_DIR := $(abspath $(TOOLCHAIN_DIR))/helmfile-v$(HELMFILE_VERSION)
 
-# Extract to a temp file so an interrupted download never leaves a binary
-# that make would treat as up to date.
+# Each run downloads into its own staging directory and moves only the
+# finished binary into place. An interrupted download never leaves a binary
+# that make would treat as up to date, and concurrent runs share no files.
 $(HELM_DIR)/helm:
 	@echo ">>> Downloading helm v$(HELM_VERSION) to $(HELM_DIR)"
 	@mkdir -p "$(HELM_DIR)"
-	@cd "$(HELM_DIR)" && \
-		curl -fsSL --retry 3 -o helm.tar.gz "https://get.helm.sh/helm-v$(HELM_VERSION)-$(TOOLCHAIN_OS)-$(TOOLCHAIN_ARCH).tar.gz" && \
-		tar -xzOf helm.tar.gz "$(TOOLCHAIN_OS)-$(TOOLCHAIN_ARCH)/helm" >helm.tmp && \
-		chmod +x helm.tmp && mv helm.tmp helm && rm helm.tar.gz
+	@stage="$$(mktemp -d "$(HELM_DIR)/.download.XXXXXX")" && \
+		trap 'rm -rf "$$stage"' EXIT && \
+		curl -fsSL --retry 3 -o "$$stage/helm.tar.gz" "https://get.helm.sh/helm-v$(HELM_VERSION)-$(TOOLCHAIN_OS)-$(TOOLCHAIN_ARCH).tar.gz" && \
+		tar -xzOf "$$stage/helm.tar.gz" "$(TOOLCHAIN_OS)-$(TOOLCHAIN_ARCH)/helm" >"$$stage/helm" && \
+		chmod +x "$$stage/helm" && mv -f "$$stage/helm" "$@"
 
 $(HELMFILE_DIR)/helmfile:
 	@echo ">>> Downloading helmfile v$(HELMFILE_VERSION) to $(HELMFILE_DIR)"
 	@mkdir -p "$(HELMFILE_DIR)"
-	@cd "$(HELMFILE_DIR)" && \
-		curl -fsSL --retry 3 -o helmfile.tar.gz "https://github.com/helmfile/helmfile/releases/download/v$(HELMFILE_VERSION)/helmfile_$(HELMFILE_VERSION)_$(TOOLCHAIN_OS)_$(TOOLCHAIN_ARCH).tar.gz" && \
-		tar -xzOf helmfile.tar.gz helmfile >helmfile.tmp && \
-		chmod +x helmfile.tmp && mv helmfile.tmp helmfile && rm helmfile.tar.gz
+	@stage="$$(mktemp -d "$(HELMFILE_DIR)/.download.XXXXXX")" && \
+		trap 'rm -rf "$$stage"' EXIT && \
+		curl -fsSL --retry 3 -o "$$stage/helmfile.tar.gz" "https://github.com/helmfile/helmfile/releases/download/v$(HELMFILE_VERSION)/helmfile_$(HELMFILE_VERSION)_$(TOOLCHAIN_OS)_$(TOOLCHAIN_ARCH).tar.gz" && \
+		tar -xzOf "$$stage/helmfile.tar.gz" helmfile >"$$stage/helmfile" && \
+		chmod +x "$$stage/helmfile" && mv -f "$$stage/helmfile" "$@"
 
 .PHONY: test test-published-charts test-state-metrics-published-network-policy
 
