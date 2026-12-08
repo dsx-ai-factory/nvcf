@@ -20,7 +20,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use mocks::{nats, nats_properties};
 use nvcf_invocation_service::{
-    nats::{Error, NatsService, PollingRequestOwner},
+    nats::{Error, NatsRetryStrategy, NatsService, PollingRequestOwner},
     nvcf_api::nvcf::{WorkerInvokeFunctionRequest, WorkerResultTracking},
     request_id::RequestId,
 };
@@ -383,15 +383,23 @@ async fn test_cancel_request_gives_up_when_jetstream_does_not_answer() {
     );
 }
 
-/// Stands in for a stream leader that lost quorum: it never acks the first publish, and
-/// answers each retry with `error`. Returns the Nats-Msg-Id of every publish it saw.
+const SUBJECT_LIMIT: &str = r#"{"error":{"code":503,"err_code":10077,"description":"maximum messages per subject exceeded"}}"#;
+const MSG_ID_IN_PROCESS: &str =
+    r#"{"error":{"code":409,"err_code":10158,"description":"duplicate message id is in process"}}"#;
+const DUPLICATE_ACK: &str = r#"{"stream":"rq","seq":1,"duplicate":true}"#;
+
+/// Stands in for a stream leader that lost quorum: it never acks the first publish, then
+/// answers retry n with `retry_replies[n]`, repeating the last reply. With no replies it never
+/// answers. Returns the Nats-Msg-Id of every publish it saw.
 async fn publish_to_leader_without_quorum(
-    error: &'static str,
+    retry_replies: &'static [&'static str],
+    configure: impl FnOnce(&mut NatsRetryStrategy),
 ) -> (Result<(), Error>, Duration, RequestId, Vec<Option<String>>) {
     let nats_container = nats().await;
     let mut nats_properties = nats_properties(&nats_container, None).await.unwrap();
     nats_properties.retry_strategy.publish_timeout_ms = 1000;
     nats_properties.retry_strategy.attempt_timeout_ms = 200;
+    configure(&mut nats_properties.retry_strategy);
 
     let nats_service = NatsService::new(
         &nats_properties,
@@ -424,6 +432,8 @@ async fn publish_to_leader_without_quorum(
     let leader_client = client.clone();
     let leader = tokio::spawn(async move {
         let client = leader_client;
+        let mut retry_reply = None;
+        let mut retry_replies = retry_replies.iter();
         let mut first = true;
         while let Some(publish) = publishes.next().await {
             if publish.subject.ends_with(".probe") {
@@ -441,9 +451,10 @@ async fn publish_to_leader_without_quorum(
             if std::mem::take(&mut first) {
                 continue;
             }
-            if let Some(reply) = publish.reply {
+            retry_reply = retry_replies.next().copied().or(retry_reply);
+            if let (Some(reply), Some(body)) = (publish.reply, retry_reply) {
                 client
-                    .publish(reply, Bytes::from_static(error.as_bytes()))
+                    .publish(reply, Bytes::from_static(body.as_bytes()))
                     .await
                     .expect("Should answer the retry");
             }
@@ -483,6 +494,19 @@ async fn publish_to_leader_without_quorum(
     (result, elapsed, request_id, msg_ids)
 }
 
+fn assert_msg_ids(request_id: RequestId, msg_ids: &[Option<String>], min_attempts: usize) {
+    assert!(
+        msg_ids.len() >= min_attempts,
+        "expected at least {min_attempts} attempts, saw {msg_ids:?}"
+    );
+    assert!(
+        msg_ids
+            .iter()
+            .all(|msg_id| msg_id.as_deref() == Some(request_id.to_string().as_str())),
+        "every attempt should carry the request id as Nats-Msg-Id: {msg_ids:?}"
+    );
+}
+
 fn assert_unavailable_with_msg_id(
     result: Result<(), Error>,
     elapsed: Duration,
@@ -494,13 +518,7 @@ fn assert_unavailable_with_msg_id(
         elapsed < Duration::from_secs(3),
         "publish should stop at the 1 s deadline, took {elapsed:?}"
     );
-    assert!(msg_ids.len() >= 2, "expected a retry, saw {msg_ids:?}");
-    assert!(
-        msg_ids
-            .iter()
-            .all(|msg_id| msg_id.as_deref() == Some(request_id.to_string().as_str())),
-        "every attempt should carry the request id as Nats-Msg-Id: {msg_ids:?}"
-    );
+    assert_msg_ids(request_id, &msg_ids, 2);
 }
 
 /// A stream leader without quorum counts the unacked first attempt against the per-subject
@@ -508,19 +526,54 @@ fn assert_unavailable_with_msg_id(
 /// caller would wait for a result the worker never receives.
 #[tokio::test]
 async fn test_request_unavailable_when_retry_hits_in_flight_subject_limit() {
-    let (result, elapsed, request_id, msg_ids) = publish_to_leader_without_quorum(
-        r#"{"error":{"code":503,"err_code":10077,"description":"maximum messages per subject exceeded"}}"#,
-    )
-    .await;
+    let (result, elapsed, request_id, msg_ids) =
+        publish_to_leader_without_quorum(&[SUBJECT_LIMIT], |_| {}).await;
     assert_unavailable_with_msg_id(result, elapsed, request_id, msg_ids);
 }
 
 /// With Nats-Msg-Id, the same leader answers the retry with 10158 instead.
 #[tokio::test]
 async fn test_request_unavailable_when_retry_hits_in_flight_msg_id() {
-    let (result, elapsed, request_id, msg_ids) = publish_to_leader_without_quorum(
-        r#"{"error":{"code":409,"err_code":10158,"description":"duplicate message id is in process"}}"#,
-    )
-    .await;
+    let (result, elapsed, request_id, msg_ids) =
+        publish_to_leader_without_quorum(&[MSG_ID_IN_PROCESS], |_| {}).await;
     assert_unavailable_with_msg_id(result, elapsed, request_id, msg_ids);
+}
+
+/// 10077 is retried: once the leader stores the first attempt, the next retry is acked as
+/// its duplicate and the request is published.
+#[tokio::test]
+async fn test_request_published_when_retry_after_subject_limit_is_acked() {
+    let (result, _, request_id, msg_ids) =
+        publish_to_leader_without_quorum(&[SUBJECT_LIMIT, DUPLICATE_ACK], |_| {}).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_msg_ids(request_id, &msg_ids, 3);
+}
+
+/// 10158 is retried the same way.
+#[tokio::test]
+async fn test_request_published_when_retry_after_in_flight_msg_id_is_acked() {
+    let (result, _, request_id, msg_ids) =
+        publish_to_leader_without_quorum(&[MSG_ID_IN_PROCESS, DUPLICATE_ACK], |_| {}).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_msg_ids(request_id, &msg_ids, 3);
+}
+
+/// A retry after the 5 s duplicate window could store a request twice or report a stored one
+/// as unavailable, so a longer configured deadline is capped at the window.
+#[tokio::test]
+async fn test_publish_deadline_capped_at_duplicate_window() {
+    let (result, elapsed, request_id, msg_ids) = publish_to_leader_without_quorum(&[], |retry| {
+        retry.publish_timeout_ms = 8000;
+        retry.retries = 100;
+    })
+    .await;
+    assert!(
+        matches!(&result, Err(Error::Unavailable(msg)) if msg.contains("5000 ms")),
+        "{result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(6500),
+        "publish should stop at the 5 s duplicate window, took {elapsed:?}"
+    );
+    assert_msg_ids(request_id, &msg_ids, 2);
 }

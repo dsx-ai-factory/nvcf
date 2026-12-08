@@ -96,9 +96,8 @@ pub struct NatsRetryStrategy {
     pub backoff_factor: f64,
     /// Total time for one request's publish, including every retry. When JetStream cannot
     /// ack in time, for example after losing quorum, the request fails with 503 instead of
-    /// retrying past the client's own timeout. Keep it within the request stream's 5 s
-    /// duplicate window, so a retry of a request that is already stored is acked as a
-    /// duplicate.
+    /// retrying past the client's own timeout. Capped at the request stream's 5 s duplicate
+    /// window, so a retry of a request that is already stored is always acked as a duplicate.
     pub publish_timeout_ms: u64,
     /// How long one publish attempt waits for its ack.
     pub attempt_timeout_ms: u64,
@@ -245,6 +244,10 @@ pub struct ExistingInvocationDetails {
 
 const POLLING_OWNER_HEADER: &str = "Nvcf-Http-Invocation-Owner";
 
+/// How long a request stream remembers a Nats-Msg-Id. Existing streams keep the window they
+/// were created with, which has always been this value.
+const REQUEST_DUPLICATE_WINDOW: Duration = Duration::from_secs(5);
+
 /// Distinguish legacy records from malformed metadata during the staged rollout.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PollingRequestOwnership {
@@ -331,6 +334,16 @@ impl NatsService {
         grpc_config: &crate::settings::GrpcClientConfig,
     ) -> anyhow::Result<Self> {
         let invocation_region_headers = Self::invocation_region_headers(nats_properties)?;
+        let configured_publish_timeout =
+            Duration::from_millis(nats_properties.retry_strategy.publish_timeout_ms);
+        if configured_publish_timeout > REQUEST_DUPLICATE_WINDOW {
+            tracing::warn!(
+                "publish_timeout_ms {} exceeds the request stream's {} ms duplicate window, using {} ms",
+                configured_publish_timeout.as_millis(),
+                REQUEST_DUPLICATE_WINDOW.as_millis(),
+                REQUEST_DUPLICATE_WINDOW.as_millis()
+            );
+        }
         tracing::info!("connecting to nats {}", nats_properties.nats_address);
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
@@ -667,8 +680,11 @@ impl NatsService {
         version: Uuid,
         payload: Bytes,
     ) -> Result<(), Error> {
+        // A retry after the duplicate window could store the request again or report a stored
+        // request as unavailable.
         let publish_timeout =
-            Duration::from_millis(self.nats_properties.retry_strategy.publish_timeout_ms);
+            Duration::from_millis(self.nats_properties.retry_strategy.publish_timeout_ms)
+                .min(REQUEST_DUPLICATE_WINDOW);
         tokio::time::timeout(
             publish_timeout,
             self.publish_with_retries(request_id, version, payload),
@@ -802,7 +818,7 @@ impl NatsService {
             placement: Some(self.own_region_placement()),
             discard: DiscardPolicy::New,
             allow_direct: true,
-            duplicate_window: Duration::from_secs(5),
+            duplicate_window: REQUEST_DUPLICATE_WINDOW,
             num_replicas: self.nats_properties.replicas,
             consumer_limits: Some(ConsumerLimits {
                 max_ack_pending: self.nats_properties.max_messages,
