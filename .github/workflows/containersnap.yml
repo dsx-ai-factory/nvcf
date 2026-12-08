@@ -97,6 +97,17 @@ jobs:
           done < <(find deploy scripts -name '*.sh' -print0)
           exit $fail
 
+      - name: No piped grep -q
+        # Under pipefail, `cmd | grep -q` fails when cmd dies of SIGPIPE after
+        # grep exits at its first match, so the test reads "no match" when
+        # there was one. Write `grep ... >/dev/null` instead.
+        run: |
+          if grep -rnE '^[^#]*[|][[:space:]]*grep[[:space:]]+(-[a-zA-Z]*q|--quiet)' \
+              --include='*.sh' deploy scripts; then
+            echo "piped grep -q found; use grep ... >/dev/null" >&2
+            exit 1
+          fi
+
       - name: Installer script unit tests
         run: |
           bash deploy/installer/test/test_data_root_migration.sh

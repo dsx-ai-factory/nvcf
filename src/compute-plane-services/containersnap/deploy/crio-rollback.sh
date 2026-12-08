@@ -62,7 +62,7 @@ STORE=$DATA_ROOT/crio/store
 WORK=$DATA_ROOT/crio
 
 say() { echo "crio-rollback: $*"; }
-crio_has_store() { crio status config 2>/dev/null | grep -qF "imagestore=$STORE\""; }
+crio_has_store() { crio status config 2>/dev/null | grep -F "imagestore=$STORE\"" >/dev/null; }
 
 EDITOR_PY=$DATA_ROOT/update_crio_config.py
 [ -f "$EDITOR_PY" ] || EDITOR_PY="$(dirname "$0")/update_crio_config.py"
@@ -89,7 +89,7 @@ if [ -f "$STORE/overlay-layers/layers.json" ]; then
             crictl rmi "$id" >/dev/null 2>&1
             # containers/storage removes the record but may report "layer
             # not known" for our read-only layer; check the record instead.
-            if python3 "$EDITOR_PY" images-on-store --graphroot "$GRAPHROOT" --store "$STORE" | grep -q "^image $id\$"; then
+            if python3 "$EDITOR_PY" images-on-store --graphroot "$GRAPHROOT" --store "$STORE" | grep "^image $id\$" >/dev/null; then
                 say "image $id is still in use"
                 blocked=1
             else
@@ -148,7 +148,7 @@ losetup -n -O NAME,BACK-FILE -l 2>/dev/null | awk -v w="$WORK/" 'index($2, w) ==
 done
 if [ "$KEEP_DATA" = 1 ]; then
     say "kept $WORK (--keep-data)"
-elif findmnt -rn -o TARGET | grep -q "^$WORK/"; then
+elif findmnt -rn -o TARGET | grep "^$WORK/" >/dev/null; then
     say "WARNING: mounts remain under $WORK; not deleting it"
 elif crio_has_store; then
     find "$WORK" -mindepth 1 -maxdepth 1 ! -name store -exec rm -rf {} +

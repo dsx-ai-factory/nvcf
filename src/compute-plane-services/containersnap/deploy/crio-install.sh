@@ -91,7 +91,7 @@ command -v mkfs.erofs >/dev/null || [ -f "$BIN_SRC/mkfs.erofs" ] \
 python3 -c 'import tomllib' 2>/dev/null || die "python3 >= 3.11 required"
 modprobe erofs 2>/dev/null || true
 grep -qw erofs /proc/filesystems || die "kernel has no erofs support"
-ss -ltn "sport = :$PORT" | grep -q LISTEN && die "port $PORT on this host is taken"
+ss -ltn "sport = :$PORT" | grep LISTEN >/dev/null && die "port $PORT on this host is taken"
 GRAPHROOT=$(python3 "$SRC/update_crio_config.py" graphroot --conf "$CONF")
 say "graphroot $GRAPHROOT, store $STORE, trigger 127.0.0.1:$PORT"
 
@@ -169,7 +169,7 @@ python3 "$DATA_ROOT/update_crio_config.py" add --conf "$CONF" --store "$STORE"
 systemctl start "$REG_UNIT.service"
 systemctl enable --no-reload --now "$REG_UNIT.path"
 
-if crio status config 2>/dev/null | grep -qF "imagestore=$STORE\""; then
+if crio status config 2>/dev/null | grep -F "imagestore=$STORE\"" >/dev/null; then
     say "done. CRI-O has loaded $STORE: pulls use it now"
 else
     say "done. CRI-O reads storage.conf only when it starts: $STORE takes effect"

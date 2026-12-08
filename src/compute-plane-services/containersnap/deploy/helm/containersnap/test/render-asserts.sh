@@ -196,7 +196,7 @@ fi
 # this, the DS won't schedule on GPU nodes — a surprise
 # on GPU clusters.
 if grep -A2 'tolerations:' "$TMPDIR_R/default-mesh.yaml" \
-   | grep -q "nvidia.com/gpu" \
+   | grep "nvidia.com/gpu" >/dev/null \
    || grep -B0 -A6 "nvidia.com/gpu" "$TMPDIR_R/default-mesh.yaml" >/dev/null; then
   green "  PASS: default tolerations include nvidia.com/gpu"
   PASS=$((PASS + 1))

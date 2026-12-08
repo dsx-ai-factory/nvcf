@@ -106,7 +106,7 @@ SANITY_SCRIPT='
 set +e
 echo "containersnapd: $(systemctl is-active containersnapd) | containerd: $(systemctl is-active containerd)"
 # Warn (do not fail) if image is already cached on either node
-if ctr -n k8s.io images list 2>/dev/null | grep -qF "'"$IMAGE"'"; then
+if ctr -n k8s.io images list 2>/dev/null | grep -F "'"$IMAGE"'" >/dev/null; then
     echo "WARNING: $(hostname) already has '"$IMAGE"' cached. Baseline number will be warm-cache."
 fi
 '
