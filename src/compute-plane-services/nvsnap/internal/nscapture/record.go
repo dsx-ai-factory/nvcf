@@ -214,9 +214,10 @@ const RuleRecaptureRefusalsKey = "ruleRecaptureRefusals"
 // last refused, of those counted.
 const RuleRecaptureRefusedKey = "ruleRecaptureRefused"
 
-// RuleRecaptureSinceKey is, as "<RecordRule>@<RFC3339>", when the first
-// refusal found the record due its rule recapture: a namespace admitted
-// before it was not held for that recapture (SpendRuleRecapture).
+// RuleRecaptureSinceKey is, as "<RecordRule>@<RFC3339>" on the API
+// server's clock, when the record was found due its rule recapture: a
+// namespace admitted before it was not held for that recapture
+// (SpendRuleRecapture).
 const RuleRecaptureSinceKey = "ruleRecaptureSince"
 
 // MaxRuleRecaptureRefusals bounds the held namespaces whose transient
@@ -235,14 +236,17 @@ var ruleRecaptureUncounted = map[string]bool{ReasonAgentsUnsettled: true, Reason
 // SpendRuleRecapture records on v2 record data d, due its rule recapture
 // (RuleRecaptureDue), refusal r before the claim of namespace a at now.
 // Only a namespace admission held for the recapture counts: one admitted
-// with a hold (a.Held), its first pod created no earlier than the first
-// refusal found the record due (RuleRecaptureSinceKey, written by that
-// refusal, which so never counts itself). A namespace that serves without
-// a hold, or was held before the recapture was due (for the capture the
-// record is of), never counts, whatever it is refused for and however
-// often. Of those, a structural refusal spends the recapture at once (the
-// next attempt would be refused the same way); a transient one counts its
-// namespace once, however often it is refused (member restarts, an agent
+// with a hold (a.Held), its first pod created no earlier than
+// RuleRecaptureSinceKey. The first refusal that finds the record due
+// writes it: the earlier of now and its namespace's newest pod (the API
+// server's clock, which the pods' creations are on); and a namespace
+// serving without a hold, admitted while the record was usable, raises it
+// to its first pod. A namespace that serves without a hold, or was held
+// before the recapture was due (for the capture the record is of), never
+// counts, whatever it is refused for and however often. Of those, a
+// structural refusal spends the recapture at once (the next attempt
+// would be refused the same way); a transient one counts its namespace
+// once, however often it is refused (member restarts, an agent
 // restart forgetting a decision), and the MaxRuleRecaptureRefusals-th
 // namespace spends it; ruleRecaptureUncounted never count. Spent, the
 // record is served to admission (and restores nowhere, saying so), and no
@@ -253,11 +257,26 @@ func SpendRuleRecapture(d map[string]string, a NamespaceAdmission, r *Refusal, n
 		return false
 	}
 	changed := false
+	// since is the API server's clock, as the pods' creations it is
+	// compared with: the agent's (now) only bounds it, so an agent clock
+	// ahead never makes the held namespaces look admitted before it (and
+	// held without bound), and one behind only counts them sooner.
 	since, ok := ruleRecaptureSince(d)
 	if !ok {
 		since = now.UTC().Truncate(time.Second)
-		d[RuleRecaptureSinceKey] = RecordRule + "@" + since.Format(time.RFC3339)
-		changed = true
+		if !a.Latest.IsZero() && a.Latest.Before(since) {
+			since = a.Latest.UTC().Truncate(time.Second)
+		}
+	}
+	// A namespace that serves without a hold was admitted while the
+	// record was usable, so before the recapture was due and after the
+	// capture the record is of: its first pod raises since past every
+	// namespace held for that capture.
+	if !a.Held && a.Since.After(since) {
+		since = a.Since.UTC().Truncate(time.Second)
+	}
+	if v := RecordRule + "@" + since.Format(time.RFC3339); d[RuleRecaptureSinceKey] != v {
+		d[RuleRecaptureSinceKey], changed = v, true
 	}
 	if !a.Held || a.Since.IsZero() || a.Since.Before(since) || ruleRecaptureUncounted[r.Reason] {
 		return changed

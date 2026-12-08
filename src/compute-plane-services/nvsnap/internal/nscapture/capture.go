@@ -1122,6 +1122,9 @@ type NamespaceAdmission struct {
 	// Since is the creation of the namespace's first live pod: when
 	// admission first let the namespace in; zero when no pod is live.
 	Since time.Time
+	// Latest is the creation of the namespace's newest live pod; zero
+	// when none is live. Both are the API server's clock.
+	Latest time.Time
 	// Pod is a held pod: where an event about the namespace goes.
 	Pod *corev1.Pod
 }
@@ -1136,6 +1139,9 @@ func AdmissionOf(ns string, pods []corev1.Pod) NamespaceAdmission {
 		}
 		if t := p.CreationTimestamp.Time; !t.IsZero() && (a.Since.IsZero() || t.Before(a.Since)) {
 			a.Since = t
+		}
+		if t := p.CreationTimestamp.Time; t.After(a.Latest) {
+			a.Latest = t
 		}
 		if admissionHeld(p) {
 			a.Held = true

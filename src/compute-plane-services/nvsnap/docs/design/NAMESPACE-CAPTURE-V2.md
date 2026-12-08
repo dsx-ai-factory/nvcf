@@ -470,9 +470,14 @@ cannot serve again.
     (`SpendRuleRecapture`). Only a namespace admission held for the
     recapture counts: a live pod with the capture readiness gate or a
     worker hold (its annotation, or its volume, kept after the release),
-    its first pod created no earlier than the first refusal that found the
-    record due (`ruleRecaptureSince`, which that refusal writes and is
-    not counted for). The namespaces already serving when the rollout
+    its first pod created no earlier than `ruleRecaptureSince`. The
+    first refusal that finds the record due writes it on the API
+    server's clock, which the pods' creations are on: the earlier of the
+    agent's time and its namespace's newest pod, so a skewed agent clock
+    never holds scale-ups beyond the bound. A namespace serving without
+    a hold was admitted while the record was usable, after the capture
+    it is of, so its first pod raises `ruleRecaptureSince` past every
+    namespace held for that capture. The namespaces already serving when the rollout
     makes the record due carry no hold, or were held for the capture the
     record is of, and are refused (`edge-not-held`, a member restarted)
     each time an agent decides them again; they never count. Of the held
@@ -484,8 +489,10 @@ cannot serve again.
     `agents-unsettled` (an agent rollout, already bounded per namespace
     by the transient wait) and `record-busy` (another capture holds the
     record: the recapture itself, whose claim ends its being due) never
-    count. A namespace held in the second before the first refusal can
-    go uncounted: at most one more held scale-up. Spent, the record is
+    count. A held namespace admitted before the first refusal, or before a
+    namespace serving without a hold that an older-build webhook let in
+    during a rollout, can go uncounted: more held scale-ups, still
+    bounded by 3 counted ones. Spent, the record is
     served and restores nowhere, saying why: the configuration is cold
     until its record is retired, said by a warning, a
     `NvsnapRuleRecaptureSpent` event on the held pod and

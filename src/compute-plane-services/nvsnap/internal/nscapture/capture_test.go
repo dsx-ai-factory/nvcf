@@ -546,7 +546,7 @@ func TestCaptureRefusalsReachTheRuleRecapture(t *testing.T) {
 				t.Fatalf("%+v told %v", res, eng.refused)
 			}
 			a := eng.admissions[0]
-			if a.Namespace != "sr-a" || a.Held != tc.held || !a.Since.Equal(t0) || (a.Pod != nil) != tc.held {
+			if a.Namespace != "sr-a" || a.Held != tc.held || !a.Since.Equal(t0) || !a.Latest.Equal(t0) || (a.Pod != nil) != tc.held {
 				t.Fatalf("admission %+v, want held %v since %v", a, tc.held, t0)
 			}
 		})
@@ -591,7 +591,7 @@ func TestSpendRuleRecapture(t *testing.T) {
 	d = stamped()
 	for i := 0; i < MaxRuleRecaptureRefusals; i++ {
 		for _, r := range []*Refusal{refuse(ReasonEdgeNotHeld, "edge pod e already serves"), refuse(ReasonNotWarm, "member m restarted"), structural} {
-			if SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-s" + strconv.Itoa(i), Since: at.Add(time.Minute)}, r, later) {
+			if SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-s" + strconv.Itoa(i), Since: at.Add(-time.Hour)}, r, later) {
 				t.Fatalf("an unheld namespace changed the record: %v", d)
 			}
 		}
@@ -642,6 +642,37 @@ func TestSpendRuleRecapture(t *testing.T) {
 	SpendRuleRecapture(d, held("sr-h"), transient, later)
 	if !RuleRecaptureDue(d) || d[RuleRecaptureRefusalsKey] != RecordRule+"=sr-h" {
 		t.Fatalf("an earlier rule's list spent this rule's recapture: %v", d)
+	}
+
+	// since is the API server's clock, read from the pods: an agent clock
+	// two hours ahead (now) still counts the held namespaces created after
+	// the first refusal, and the third spends the recapture.
+	skew := 2 * time.Hour
+	d = due()
+	SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-serving", Since: at.Add(-24 * time.Hour), Latest: at.Add(-time.Hour)}, refuse(ReasonEdgeNotHeld, "edge pod e already serves"), at.Add(skew))
+	for i := 0; i < MaxRuleRecaptureRefusals; i++ {
+		SpendRuleRecapture(d, held("sr-skew"+strconv.Itoa(i)), transient, at.Add(time.Duration(i+2)*time.Minute+skew))
+	}
+	if RuleRecaptureDue(d) {
+		t.Fatalf("an agent clock %s ahead: %d held namespaces did not spend it: %v", skew, MaxRuleRecaptureRefusals, d)
+	}
+	// One behind is bounded by the pods too: it never moves since past
+	// a namespace already admitted.
+	d = due()
+	SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-serving", Since: at.Add(-24 * time.Hour), Latest: at.Add(-time.Hour)}, refuse(ReasonEdgeNotHeld, "edge pod e already serves"), at.Add(-skew))
+	if d[RuleRecaptureSinceKey] != RecordRule+"@"+at.Add(-skew).UTC().Format(time.RFC3339) {
+		t.Fatalf("an agent clock behind: %v", d)
+	}
+
+	// The first refusal of a namespace held for the capture the record is
+	// of (its gate stays on its pods) stamps from its newest pod; the next
+	// refusal of a namespace serving without a hold, admitted after that
+	// capture, raises since past every namespace held for it.
+	d = due()
+	SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-pre0", Held: true, Since: t0, Latest: t0}, refuse(ReasonEdgeNotHeld, "e"), later)
+	SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-serving", Since: at, Latest: at}, refuse(ReasonEdgeNotHeld, "e"), later)
+	if SpendRuleRecapture(d, NamespaceAdmission{Namespace: "sr-pre1", Held: true, Since: t0.Add(time.Minute), Latest: t0.Add(time.Minute)}, structural, later) || !RuleRecaptureDue(d) {
+		t.Fatalf("a namespace held for the capture the record is of counted: %v", d)
 	}
 
 	d = due(RuleRecaptureKey, RecordRule)

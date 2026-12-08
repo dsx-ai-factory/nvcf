@@ -694,6 +694,18 @@ func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
 			return out
 		}, true},
 		{"held namespace, structural", func() []refusal { return []refusal{{held("sr-h"), structural}} }, true},
+		// The API server's clock 2h behind the agent's: the pods are
+		// created on it, and the first refusal's namespace was admitted an
+		// hour before it.
+		{"agent clock 2h ahead", func() []refusal {
+			out := []refusal{{nscapture.NamespaceAdmission{Namespace: "sr-first", Since: time.Now().Add(-26 * time.Hour), Latest: time.Now().Add(-3 * time.Hour)}, edgeServes}}
+			for i := 0; i < nscapture.MaxRuleRecaptureRefusals; i++ {
+				a := held("sr-h" + strconv.Itoa(i))
+				a.Since = time.Now().Add(-2*time.Hour + time.Duration(i+1)*time.Minute)
+				out = append(out, refusal{a, transient})
+			}
+			return out
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newAbandonBed(t, "GB300-refused-"+strconv.Itoa(len(tc.name)))
@@ -711,10 +723,14 @@ func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
 			}
 			// The rollout: an agent of this rule decides a namespace that
 			// already serves, and finds the record due.
-			if err := b.e.RefusedBeforeClaim(ctx, key, serving("sr-first"), edgeServes); err != nil {
+			rs := tc.refusals()
+			if rs[0].a.Namespace != "sr-first" {
+				rs = append([]refusal{{serving("sr-first"), edgeServes}}, rs...)
+			}
+			if err := b.e.RefusedBeforeClaim(ctx, key, rs[0].a, rs[0].r); err != nil {
 				t.Fatal(err)
 			}
-			for i, r := range tc.refusals() {
+			for i, r := range rs[1:] {
 				if _, found, _ := b.n.record(ctx, "sr-new", labels); found {
 					t.Fatalf("refusal %d: not held while its rule recapture is due", i)
 				}
