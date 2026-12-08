@@ -53,6 +53,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 const TICK: Duration = Duration::from_secs(30);
+/// After a pull's download times out, its layers go to the registry: later
+/// requests for the same image (by any reference) skip the wait this long.
+const GIVE_UP_FOR: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -106,6 +109,24 @@ struct Ctx {
     /// Registries whose hosts.toml had our entry at the last check.
     registered: Mutex<HashSet<String>>,
     build_stop: Mutex<Option<BuildStop>>,
+    /// Images (by top chain ID) whose download timed out, and when.
+    gave_up: Mutex<HashMap<String, Instant>>,
+}
+
+impl Ctx {
+    fn give_up(&self, top: String) {
+        let mut g = self.gave_up.lock().unwrap();
+        g.retain(|_, at| at.elapsed() < GIVE_UP_FOR);
+        g.insert(top, Instant::now());
+    }
+
+    fn gave_up(&self, top: &str) -> bool {
+        self.gave_up
+            .lock()
+            .unwrap()
+            .get(top)
+            .is_some_and(|at| at.elapsed() < GIVE_UP_FOR)
+    }
 }
 
 /// Records file of the layers we injected.
@@ -123,8 +144,34 @@ pub struct Booted {
 /// tell systemd we are ready. Runs first, before discovery or anything
 /// else that can wait on the network: the unit is `Type=notify` and
 /// ordered before containerd, so containerd's start waits on this.
+/// Remove downloads and builds a previous run left unfinished (it stopped
+/// or crashed mid-way): nothing writes them while we start. Returns how
+/// many.
+fn sweep_partial(erofs_dir: &Path) -> usize {
+    const PARTIAL: [&str; 3] = [".erofs.dl", ".erofs.bt", ".erofs.tmp"];
+    let Ok(entries) = std::fs::read_dir(erofs_dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            PARTIAL.iter().any(|x| name.ends_with(x))
+        })
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
 pub fn boot(cfg: &Config) -> Result<Booted> {
     std::fs::create_dir_all(cfg.work.join("erofs"))?;
+    let swept = sweep_partial(&cfg.work.join("erofs"));
+    if swept > 0 {
+        info!(
+            "containerd: removed {} unfinished download(s) or build(s)",
+            swept
+        );
+    }
     let records = Records::load(records_path(&cfg.work))?;
     let missing = inject::restore(&records, &HostMounter);
     if !missing.is_empty() {
@@ -171,6 +218,7 @@ pub async fn run(
         missing: Mutex::new(missing.into_iter().collect()),
         registered: Mutex::new(HashSet::new()),
         build_stop: Mutex::new(None),
+        gave_up: Mutex::new(HashMap::new()),
         cfg,
     });
     publish_state(&ctx);
@@ -237,12 +285,41 @@ async fn on_pull(ctx: &Arc<Ctx>, reference: String) {
     if let Err(e) = ctx.wanted.add(&key) {
         warn!("containerd: record pull of {}: {:#}", reference, e);
     }
-    let result = match tokio::time::timeout(ctx.cfg.fetch_timeout, provide(ctx, &key)).await {
-        Ok(r) => r,
-        Err(_) => Err(Outcome::Error(anyhow::anyhow!(
+    let deadline = tokio::time::Instant::now() + ctx.cfg.fetch_timeout;
+    let timed_out = || {
+        Outcome::Error(anyhow::anyhow!(
             "timed out after {:?}",
             ctx.cfg.fetch_timeout
-        ))),
+        ))
+    };
+    let result = match tokio::time::timeout_at(deadline, resolve(ctx, &key)).await {
+        Err(_) => Err(timed_out()),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(info)) => {
+            let top = info
+                .layers
+                .last()
+                .map(|l| l.chain_id.clone())
+                .unwrap_or_default();
+            if ctx.gave_up(&top) {
+                Err(Outcome::Miss(anyhow::anyhow!(
+                    "gave up on its layers less than {:?} ago",
+                    GIVE_UP_FOR
+                )))
+            } else {
+                match tokio::time::timeout_at(deadline, provide(ctx, &info)).await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        // containerd asks again for the same image (the
+                        // platform manifest after the index); waiting the
+                        // whole timeout again could outlast its own pull
+                        // timeout with no bytes moving.
+                        ctx.give_up(top);
+                        Err(timed_out())
+                    }
+                }
+            }
+        }
     };
     publish_state(ctx);
     match result {
@@ -283,9 +360,10 @@ impl From<anyhow::Error> for Outcome {
 
 /// Get the image's layer list and erofs images, then inject its layers.
 /// Returns how, and how many of how many layers are ready.
-async fn provide(ctx: &Arc<Ctx>, key: &str) -> Result<(CtrdLookup, usize, usize), Outcome> {
+/// The layers of the image `key` names, from this node or a peer.
+async fn resolve(ctx: &Arc<Ctx>, key: &str) -> Result<ImageInfo, Outcome> {
     let local = ctx.local_images.lock().unwrap().get(key).cloned();
-    let info = match local {
+    Ok(match local {
         Some(info) => info,
         None => {
             let peers = ctx.discovery.find_peers(key).await.map_err(Outcome::Miss)?;
@@ -295,7 +373,11 @@ async fn provide(ctx: &Arc<Ctx>, key: &str) -> Result<(CtrdLookup, usize, usize)
                 .clone();
             crate::crio::fetch_imageinfo(&peer, key).await?
         }
-    };
+    })
+}
+
+/// Download what `info` lacks and inject it.
+async fn provide(ctx: &Arc<Ctx>, info: &ImageInfo) -> Result<(CtrdLookup, usize, usize), Outcome> {
     let mut how = CtrdLookup::Local;
 
     // Download every missing erofs image at once; a layer is injected only
@@ -344,7 +426,7 @@ async fn provide(ctx: &Arc<Ctx>, key: &str) -> Result<(CtrdLookup, usize, usize)
         &ctx.records,
         &ctx.mounter,
         &ctx.cfg.mnt_root,
-        &info,
+        info,
         |c| {
             let p = erofs_path(&erofs_dir, c);
             p.exists().then_some(p)
@@ -703,6 +785,35 @@ pub fn revert(cfg: &Config) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_partial_removes_only_unfinished_files() {
+        let d = tempfile::tempdir().unwrap();
+        for f in [
+            "sha256_a.erofs",
+            "sha256_a.erofs.sha256",
+            "sha256_b.erofs.dl",
+            "sha256_c.erofs.bt",
+            "sha256_d.erofs.tmp",
+            "sha256_e.imageinfo.json",
+        ] {
+            std::fs::write(d.path().join(f), b"x").unwrap();
+        }
+        assert_eq!(sweep_partial(d.path()), 3);
+        let mut left: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "sha256_a.erofs",
+                "sha256_a.erofs.sha256",
+                "sha256_e.imageinfo.json"
+            ]
+        );
+    }
 
     #[test]
     fn allow_refs_prefixes_match_the_reference_the_trigger_sees() {

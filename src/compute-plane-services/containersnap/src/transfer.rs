@@ -645,6 +645,40 @@ fn sha256_header(file_path: &std::path::Path) -> String {
 /// worker shouldn't fail the whole download; the cost is bounded.
 const HTTP_RETRY_ATTEMPTS: u32 = 3;
 
+/// A download in progress: its worker tasks and temporary file. Dropped
+/// before `done` (the caller gave up and dropped the future, or a worker
+/// failed), it aborts the workers and deletes the file, so no download
+/// keeps running or keeps its partial file after its caller has gone.
+struct InFlight<T> {
+    workers: Vec<tokio::task::JoinHandle<T>>,
+    tmp: Option<std::path::PathBuf>,
+}
+
+impl<T> InFlight<T> {
+    fn new(tmp: &std::path::Path) -> Self {
+        Self {
+            workers: Vec::new(),
+            tmp: Some(tmp.to_path_buf()),
+        }
+    }
+
+    /// The temporary file has been renamed into place: keep it.
+    fn done(mut self) {
+        self.tmp = None;
+    }
+}
+
+impl<T> Drop for InFlight<T> {
+    fn drop(&mut self) {
+        for w in &self.workers {
+            w.abort();
+        }
+        if let Some(tmp) = self.tmp.take() {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
 /// Download a file using parallel HTTP range requests.
 pub async fn parallel_download(
     url: &str,
@@ -697,7 +731,12 @@ pub async fn parallel_download(
             );
         }
         let mut resp = resp;
-        let mut file = tokio::fs::File::create(dst).await?;
+        // Into a temporary file, renamed when complete: a short or
+        // cancelled read must not leave a truncated image under the
+        // final name, where it would pass for a downloaded one.
+        let tmp_path = dst.with_extension("erofs.dl");
+        let inflight = InFlight::<()>::new(&tmp_path);
+        let mut file = tokio::fs::File::create(&tmp_path).await?;
         let mut written: u64 = 0;
         while let Some(chunk) = resp.chunk().await? {
             file.write_all(&chunk).await?;
@@ -715,6 +754,8 @@ pub async fn parallel_download(
                 total_size
             );
         }
+        tokio::fs::rename(&tmp_path, dst).await?;
+        inflight.done();
         return Ok(DownloadResult {
             size: total_size,
             source_sha256,
@@ -726,13 +767,13 @@ pub async fn parallel_download(
     let tmp_path = dst.with_extension("erofs.dl");
 
     // Pre-allocate file.
+    let mut inflight = InFlight::new(&tmp_path);
     {
         let file = tokio::fs::File::create(&tmp_path).await?;
         file.set_len(total_size).await?;
     }
 
     let start_time = std::time::Instant::now();
-    let mut handles = Vec::new();
     for i in 0..workers {
         let start = i as u64 * chunk_size;
         let end = std::cmp::min(start + chunk_size - 1, total_size - 1);
@@ -745,7 +786,7 @@ pub async fn parallel_download(
         let url = url.to_string();
         let tmp_path = tmp_path.clone();
 
-        handles.push(tokio::spawn(async move {
+        inflight.workers.push(tokio::spawn(async move {
             // Check the response status and the byte count. A server that
             // ignored Range and returned 200 with the full body would
             // have every worker overwriting the file at conflicting
@@ -831,12 +872,13 @@ pub async fn parallel_download(
         }));
     }
 
-    for handle in handles {
-        handle.await??;
+    for worker in inflight.workers.iter_mut() {
+        worker.await??;
     }
 
     // Atomic rename.
     tokio::fs::rename(&tmp_path, dst).await?;
+    inflight.done();
 
     let elapsed = start_time.elapsed();
     let speed = if elapsed.as_millis() > 0 {
@@ -1269,6 +1311,7 @@ pub async fn bt_download(
     }
 
     let tmp = dst.with_extension("erofs.bt");
+    let mut inflight = InFlight::new(&tmp);
     {
         let f = tokio::fs::File::create(&tmp).await?;
         f.set_len(piece_info.file_size).await?;
@@ -1282,7 +1325,6 @@ pub async fn bt_download(
     let (piece_tx, mut piece_rx) =
         tokio::sync::mpsc::channel::<(u32, Vec<u8>)>(n_peers * BT_PIPELINE * 2);
 
-    let mut handles = Vec::new();
     for (i, peer) in peers[..n_peers].iter().enumerate() {
         let start = (i * pieces_per_peer) as u32;
         let end = ((i + 1) * pieces_per_peer).min(piece_info.piece_count as usize) as u32;
@@ -1292,7 +1334,7 @@ pub async fn bt_download(
         let peer_addr = std::net::SocketAddr::new(peer.addr, bt_port);
         let pi2 = pi.clone();
         let tx = piece_tx.clone();
-        handles.push(tokio::spawn(async move {
+        inflight.workers.push(tokio::spawn(async move {
             if let Err(e) = bt_peer_download_range(peer_addr, pi2, start..end, tx, my_addr).await {
                 warn!("bt peer {}: {}", peer_addr, e);
             }
@@ -1318,12 +1360,12 @@ pub async fn bt_download(
         }
     }
 
-    for h in handles {
-        let _ = h.await;
+    for w in inflight.workers.iter_mut() {
+        let _ = w.await;
     }
 
     if completed < pi.piece_count {
-        let _ = tokio::fs::remove_file(&*tmp_arc).await;
+        // `inflight` deletes the partial file.
         anyhow::bail!(
             "bt download incomplete: {}/{} pieces",
             completed,
@@ -1333,6 +1375,7 @@ pub async fn bt_download(
 
     let dst = dst.to_path_buf();
     tokio::fs::rename(&*tmp_arc, &dst).await?;
+    inflight.done();
     info!(
         "bt download complete: {} pieces ({} MB)",
         pi.piece_count,
@@ -1463,6 +1506,129 @@ pub async fn fetch_bt_piece_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An HTTP server for one file of `size` bytes that sends `send` bytes
+    /// of each GET and then trickles a byte every 20 ms. Returns its
+    /// address and the number of connections still open.
+    async fn trickle_server(
+        size: u64,
+        send: u64,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let o = open.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = listener.accept().await.unwrap();
+                let o = o.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = c.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let sha = "a".repeat(64);
+                    if req.starts_with("HEAD") {
+                        let h = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n{SHA_HEADER_NAME}: {sha}\r\nConnection: close\r\n\r\n");
+                        let _ = c.write_all(h.as_bytes()).await;
+                        return;
+                    }
+                    let (status, len) = match req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range: bytes="))
+                    {
+                        Some(l) => {
+                            let r = &l["range: bytes=".len()..];
+                            let (a, b) = r.trim().split_once('-').unwrap();
+                            let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+                            ("206 Partial Content", b - a + 1)
+                        }
+                        None => ("200 OK", size),
+                    };
+                    let h = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if c.write_all(h.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    o.fetch_add(1, Ordering::SeqCst);
+                    let mut sent = 0u64;
+                    while sent < len {
+                        let n = if sent < send {
+                            (send - sent).min(len - sent)
+                        } else {
+                            1
+                        };
+                        if c.write_all(&vec![7u8; n as usize]).await.is_err()
+                            || c.flush().await.is_err()
+                        {
+                            break;
+                        }
+                        sent += n;
+                        if sent >= send {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    }
+                    o.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (addr, open)
+    }
+
+    /// Wait until `open` reaches 0, up to 5 s.
+    async fn all_closed(open: &std::sync::atomic::AtomicUsize) -> bool {
+        for _ in 0..250 {
+            if open.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_dropped_parallel_download_stops_and_leaves_no_file() {
+        // Found in an end-to-end test: a pull that timed out dropped the
+        // download, but its spawned workers kept fetching 2 GB into a
+        // partial file nothing removed.
+        let (addr, open) = trickle_server(8 << 20, 64 << 10).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("x.erofs");
+        let url = format!("http://{addr}/erofs/x.erofs");
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            parallel_download(&url, &dst, 4),
+        )
+        .await;
+        assert!(r.is_err(), "the download should still be running");
+        assert!(all_closed(&open).await, "workers still downloading");
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_small_download_leaves_no_file() {
+        // Under 1 MB the download is one request; it wrote straight to the
+        // final name, so a cancelled one passed for a complete image.
+        let (addr, open) = trickle_server(500_000, 10_000).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("x.erofs");
+        let url = format!("http://{addr}/erofs/x.erofs");
+        let r = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            parallel_download(&url, &dst, 4),
+        )
+        .await;
+        assert!(r.is_err());
+        assert!(all_closed(&open).await);
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+    }
 
     fn dir() -> std::path::PathBuf {
         std::path::PathBuf::from("/var/lib/containersnap/overlay/erofs")
