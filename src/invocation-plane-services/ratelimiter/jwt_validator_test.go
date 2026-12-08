@@ -142,12 +142,14 @@ func jwkJSON(t *testing.T, raw any, fields map[string]any) map[string]any {
 	return out
 }
 
-// jwksServer serves a JWKS and lets tests count, fail, or hold requests.
+// jwksServer serves a JWKS and lets tests count, fail, or hold requests and
+// rotate the served keys.
 type jwksServer struct {
 	*httptest.Server
 	hits   atomic.Int32
 	status atomic.Int32
 	mu     sync.Mutex
+	body   []byte
 	hold   chan struct{}
 }
 
@@ -155,13 +157,15 @@ func newJWKSServer(t *testing.T, keys ...map[string]any) *jwksServer {
 	t.Helper()
 	s := &jwksServer{}
 	s.status.Store(http.StatusOK)
-	body, err := json.Marshal(map[string]any{"keys": keys})
-	require.NoError(t, err)
+	s.setKeys(t, keys...)
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		s.hits.Add(1)
 		code := int(s.status.Load())
+		// Take the response body when the request arrives, so a held
+		// request answers with the keys that were current at that time.
 		s.mu.Lock()
-		hold := s.hold
+		body, hold := s.body, s.hold
+		s.hold = nil
 		s.mu.Unlock()
 		if hold != nil {
 			<-hold
@@ -177,22 +181,38 @@ func newJWKSServer(t *testing.T, keys ...map[string]any) *jwksServer {
 	return s
 }
 
-func (s *jwksServer) holdRequests() func() {
+func (s *jwksServer) setKeys(t *testing.T, keys ...map[string]any) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"keys": keys})
+	require.NoError(t, err)
+	s.mu.Lock()
+	s.body = body
+	s.mu.Unlock()
+}
+
+// holdNextRequest makes the next request block until release is called.
+// Later requests are not held. release is safe to call more than once and
+// also runs at cleanup, before the server closes, so a failed assertion
+// cannot leave the handler blocked and hang the test.
+func (s *jwksServer) holdNextRequest(t *testing.T) (release func()) {
+	t.Helper()
 	ch := make(chan struct{})
 	s.mu.Lock()
 	s.hold = ch
 	s.mu.Unlock()
-	return func() {
-		s.mu.Lock()
-		s.hold = nil
-		s.mu.Unlock()
-		close(ch)
-	}
+	var once sync.Once
+	release = func() { once.Do(func() { close(ch) }) }
+	t.Cleanup(release)
+	return release
 }
 
 func ecJWKS(t *testing.T, key *ecdsa.PrivateKey) map[string]any {
+	return ecJWKSWithKID(t, key, testKeyID)
+}
+
+func ecJWKSWithKID(t *testing.T, key *ecdsa.PrivateKey, kid string) map[string]any {
 	return jwkJSON(t, &key.PublicKey, map[string]any{
-		jwk.KeyIDKey: testKeyID, jwk.AlgorithmKey: "ES256", jwk.KeyUsageKey: "sig",
+		jwk.KeyIDKey: kid, jwk.AlgorithmKey: "ES256", jwk.KeyUsageKey: "sig",
 	})
 }
 
@@ -464,14 +484,13 @@ func TestJWKSRefresh(t *testing.T) {
 	// Inside the refresh window, a held refresh request must not block
 	// validation.
 	time.Sleep(ttl * 9 / 10)
-	release := srv.holdRequests()
+	release := srv.holdNextRequest(t)
 	done := make(chan error, 1)
 	go func() { done <- validate() }()
 	select {
 	case err := <-done:
 		require.NoError(t, err)
 	case <-time.After(time.Second):
-		release()
 		t.Fatal("validation blocked on the background JWKS refresh")
 	}
 	require.Eventually(t, func() bool { return srv.hits.Load() == 2 }, time.Second, 10*time.Millisecond)
@@ -490,6 +509,75 @@ func TestJWKSRefresh(t *testing.T) {
 
 	srv.status.Store(http.StatusOK)
 	require.NoError(t, validate())
+}
+
+// fakeClock is a manually advanced clock for the JWKS cache.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// TestJWKSLateBackgroundRefreshKeepsNewerKeys covers a background refresh
+// that is still in flight when the signing key rotates and the cache expires.
+// The synchronous fetch that follows installs the rotated key. When the
+// background refresh then returns the old key set, it must not replace the
+// newer one.
+func TestJWKSLateBackgroundRefreshKeepsNewerKeys(t *testing.T) {
+	oldKey, newKey := newECKey(t), newECKey(t)
+	srv := newJWKSServer(t, ecJWKSWithKID(t, oldKey, "old-key"))
+	jwksURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	issuer, err := url.Parse(testIssuer)
+	require.NoError(t, err)
+	clock := &fakeClock{now: time.Now()}
+	cache := newJWKSCache(jwksURL, jwksCacheTTL)
+	cache.now = clock.Now
+	v, err := newJWTValidatorWithKeys(issuer, testAudience, cache)
+	require.NoError(t, err)
+
+	oldToken := signJWS(t, oldKey, esHeader("old-key"), validClaims())
+	newToken := signJWS(t, newKey, esHeader("new-key"), validClaims())
+	validate := func(token string) error {
+		_, err := v.ValidateToken(context.Background(), token)
+		return err
+	}
+
+	require.NoError(t, validate(oldToken))
+	require.Equal(t, int32(1), srv.hits.Load())
+
+	// Enter the refresh window and hold the background refresh, which
+	// receives the old key set.
+	clock.Advance(jwksCacheTTL * 9 / 10)
+	release := srv.holdNextRequest(t)
+	require.NoError(t, validate(oldToken))
+	require.Eventually(t, func() bool { return srv.hits.Load() == 2 }, 5*time.Second, time.Millisecond)
+
+	// Rotate the signing key and let the cache expire. The synchronous fetch
+	// installs the new key set.
+	srv.setKeys(t, ecJWKSWithKID(t, newKey, "new-key"))
+	clock.Advance(jwksCacheTTL)
+	require.NoError(t, validate(newToken))
+	require.Equal(t, int32(3), srv.hits.Load())
+
+	// Let the background refresh deliver the old key set and finish.
+	release()
+	require.Eventually(t, func() bool { return !cache.refreshing.Load() }, 5*time.Second, time.Millisecond)
+
+	require.NoError(t, validate(newToken), "the late background refresh replaced the newer key set")
+	requireCode(t, validate(oldToken), core.ErrorCodeJWKSKeyNotFound)
+	assert.Equal(t, int32(3), srv.hits.Load(), "the newer key set must stay cached")
 }
 
 func TestJWKSRejectsBadResponses(t *testing.T) {
