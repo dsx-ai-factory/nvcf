@@ -301,6 +301,7 @@ must exist. Unrecognized feature flag keys are ignored.
 | Flag | Effect |
 | --- | --- |
 | `StatusByWorkerReadiness` | Use only the inference worker's readiness endpoint to determine instance health, instead of every Helm chart object's status. See [Use worker readiness for function health](#use-worker-readiness-for-function-health). |
+| `RetainFailedInstances` | Keep an instance whose worker has been ready at least once instead of killing and re-creating it when the worker later becomes unhealthy. Only takes effect together with `StatusByWorkerReadiness`. See [Retain instances after the worker becomes unhealthy](#retain-instances-after-the-worker-becomes-unhealthy). |
 | `DisableNVLinkComputeDomain` | Skip NVLink `ComputeDomain` and IMEX channel resource claim allocation for this function on an NVLink-optimized cluster, for functions that do not need cross-node NVLink memory sharing. See [Multi-node NVLink scheduling](#multi-node-nvlink-scheduling). |
 
 ## Instance health
@@ -420,6 +421,41 @@ indicating readiness. With this flag enabled:
   with a 2 hour timeout remains the same as default instance health behavior)
 
 Without the ConfigMap, or with the flag set to `false`, Cloud Functions uses standard health behavior.
+
+#### Retain instances after the worker becomes unhealthy
+
+Re-creating an instance can take hours for large models, for example to download
+weights again. If you would rather recover the worker yourself, for example
+through your own inference health check, also set `RetainFailedInstances`:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nvcf-workload-config
+data:
+  config.yaml: |
+    featureFlags:
+      StatusByWorkerReadiness: true
+      RetainFailedInstances: true
+```
+
+Once the worker has been ready at least once, NVCA no longer kills and re-creates
+the instance when the worker becomes degraded (past the Worker Degradation Period),
+keeps restarting, gets stuck pulling an image, or stays not ready past the pending
+timeout. Instead:
+
+- The instance reports `Starting` (not `Running`), so it receives no traffic until
+  the worker is ready again.
+- The `WorkersHealthy` condition is `False` with reason `WorkerUnhealthyRetained`,
+  and a Warning event is recorded with the cause.
+- When the worker becomes ready again, the instance returns to `Running`.
+
+`RetainFailedInstances` has no effect without `StatusByWorkerReadiness`, and does
+not change startup: a worker that never becomes ready still fails as described
+above. NVCA still terminates the instance when the utils Pod is missing, when
+shared or internal persistent storage fails, and when the control plane asks it to
+(for example on undeploy or scale down).
 
 See also the optional `statusByWorkerReadiness` value in
 [examples/function-samples/helmchart-samples/inference-test-sample](https://github.com/NVIDIA/nvcf/tree/main/examples/function-samples/helmchart-samples/inference-test-sample).
