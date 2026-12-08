@@ -537,16 +537,16 @@ type listedAPIKey struct {
 }
 
 // deleteAllKeys deletes every key in the list through the given client and
-// returns the number successfully deleted.
-func deleteAllKeys(ctx context.Context, c *apikeys.Client, keys []apikeys.APIKey, service string) int {
-	deleted := 0
+// returns the IDs it deleted.
+func deleteAllKeys(ctx context.Context, c *apikeys.Client, keys []apikeys.APIKey, service string) map[string]bool {
+	deleted := map[string]bool{}
 	for _, key := range keys {
 		logging.Info("Deleting %s key: %s (%s)", service, key.ID, key.Description)
 		if err := c.DeleteAPIKey(ctx, key.ID); err != nil {
 			logging.Error("Failed to delete key %s: %v", key.ID, err)
 		} else {
 			logging.Success("Deleted key: %s", key.ID)
-			deleted++
+			deleted[key.ID] = true
 		}
 	}
 	return deleted
@@ -1065,6 +1065,17 @@ func clearSavedAPIKeys(s *state.State) {
 	clearSavedAPIKeysFor(s, map[string]bool{"function": true, "task": true, "event-ledger": true, "icms": true})
 }
 
+// savedICMSKeyDeleted reports whether clear-all deleted the saved ICMS key.
+// State is reloaded after the deletions, so a key saved with its ID counts only
+// if that ID was deleted: another command may have saved a new key meanwhile.
+// A key saved without an ID counts when every listed ICMS key was deleted.
+func savedICMSKeyDeleted(s *state.State, issuerEmptied bool, deletedIDs map[string]bool) bool {
+	if s.ICMSAPIKeyID != "" {
+		return deletedIDs[s.ICMSAPIKeyID]
+	}
+	return issuerEmptied
+}
+
 // clearSavedAPIKeysFor drops the saved key of each service set in services and
 // keeps the admin token and every other saved key.
 func clearSavedAPIKeysFor(s *state.State, services map[string]bool) {
@@ -1231,6 +1242,7 @@ func runClearAllAPIKeys(cmd *cobra.Command, args []string) error {
 	// nothing, so its saved key is kept.
 	deletedCount := 0
 	allDeleted := map[string]bool{}
+	var deletedICMSKeys map[string]bool
 	for _, issuer := range []struct {
 		service string
 		client  *apikeys.Client
@@ -1242,9 +1254,12 @@ func runClearAllAPIKeys(cmd *cobra.Command, args []string) error {
 		{"event-ledger", eventLedgerClient, eventLedgerKeys, false},
 		{"icms", icmsClient, icmsKeys, icmsSkipped},
 	} {
-		n := deleteAllKeys(ctx, issuer.client, issuer.keys, issuer.service)
-		deletedCount += n
-		allDeleted[issuer.service] = !issuer.skipped && n == len(issuer.keys)
+		deleted := deleteAllKeys(ctx, issuer.client, issuer.keys, issuer.service)
+		deletedCount += len(deleted)
+		allDeleted[issuer.service] = !issuer.skipped && len(deleted) == len(issuer.keys)
+		if issuer.service == "icms" {
+			deletedICMSKeys = deleted
+		}
 	}
 
 	// Clear saved keys only when clearing the current actor's keys (no explicit
@@ -1255,6 +1270,7 @@ func runClearAllAPIKeys(cmd *cobra.Command, args []string) error {
 		if err := LoadStateForCurrentCommand(); err == nil {
 			currentState := GetCurrentState()
 			if hasSavedAPIKeys(currentState) {
+				allDeleted["icms"] = savedICMSKeyDeleted(currentState, allDeleted["icms"], deletedICMSKeys)
 				clearSavedAPIKeysFor(currentState, allDeleted)
 				if err := SaveStateForCurrentCommand(); err != nil {
 					logging.Warning("Failed to clear local API key from state: %v", err)

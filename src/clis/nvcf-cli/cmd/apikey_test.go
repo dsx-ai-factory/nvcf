@@ -924,7 +924,7 @@ func TestApikeyClear_ClearsAllSavedKeys(t *testing.T) {
 
 func TestApikeyClearAll_ClearsAllSavedKeys(t *testing.T) {
 	resetApikeyFlags(t)
-	srv, _ := fakeAPIKeysListServer(t, []string{"fn-1"}, []string{"task-1"}, nil)
+	srv, _ := fakeAPIKeysListServerWithICMS(t, []string{"fn-1"}, []string{"task-1"}, nil, []string{"icms-1"})
 	configureApikeyTest(t, srv.URL)
 	seedSavedAPIKeys(t)
 
@@ -937,7 +937,7 @@ func TestApikeyClearAll_ClearsAllSavedKeys(t *testing.T) {
 
 func TestApikeyClearAll_JSONClearsAllSavedKeys(t *testing.T) {
 	resetApikeyFlags(t)
-	srv, _ := fakeAPIKeysListServer(t, []string{"fn-1"}, []string{"task-1"}, nil)
+	srv, _ := fakeAPIKeysListServerWithICMS(t, []string{"fn-1"}, []string{"task-1"}, nil, []string{"icms-1"})
 	configureApikeyTest(t, srv.URL)
 	seedSavedAPIKeys(t)
 
@@ -963,7 +963,7 @@ func TestApikeyClearAll_JSONClearsAllSavedKeys(t *testing.T) {
 	start := bytes.Index(buf.Bytes(), []byte("\n{"))
 	require.GreaterOrEqual(t, start, 0, "no JSON object in output: %q", buf.String())
 	require.NoError(t, json.Unmarshal(buf.Bytes()[start:], &out))
-	assert.Equal(t, 2, out.Deleted)
+	assert.Equal(t, 3, out.Deleted)
 	assertSavedAPIKeysCleared(t)
 }
 
@@ -1386,4 +1386,62 @@ func TestApikeyClearAll_KeepsSavedKeyWhoseDeletionFailed(t *testing.T) {
 	assert.Empty(t, st.APIKey, "the function key was deleted, so its saved copy is cleared")
 	assert.Empty(t, st.NVCTAPIKey)
 	assert.Equal(t, "nvapi-icms", st.ICMSAPIKey, "the ICMS key deletion failed, so its saved copy is kept")
+}
+
+// clear-all reloads state after deleting. A new ICMS key that another command
+// saved after the listing was never deleted, so it must be kept.
+func TestApikeyClearAll_KeepsICMSKeySavedAfterTheListing(t *testing.T) {
+	resetApikeyFlags(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuerID := r.Header.Get("Key-Issuer-Id")
+		switch r.Method {
+		case http.MethodGet:
+			keys := []map[string]string{}
+			switch issuerID {
+			case "nvcf-test-service-id":
+				keys = append(keys, map[string]string{"id": "fn-1", "status": "active"})
+			case "icms-test-service-id":
+				keys = append(keys, map[string]string{"id": "icms-1", "status": "active"})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": keys})
+		case http.MethodDelete:
+			if issuerID == "icms-test-service-id" {
+				// Another command saves a new ICMS key while clear-all runs.
+				GetStateManagerForCurrentCommand().SetICMSAPIKey("nvapi-icms-new", "icms-2", time.Now().Add(time.Hour))
+				assert.NoError(t, SaveStateForCurrentCommand())
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	st := GetCurrentState()
+	assert.Empty(t, st.APIKey, "the function key was deleted, so its saved copy is cleared")
+	assert.Equal(t, "nvapi-icms-new", st.ICMSAPIKey, "a key saved after the listing was not deleted")
+	assert.Equal(t, "icms-2", st.ICMSAPIKeyID)
+}
+
+// A saved ICMS key from before key IDs were saved has no ID, so clear-all
+// clears it when every listed ICMS key was deleted.
+func TestApikeyClearAll_ClearsSavedICMSKeyWithoutID(t *testing.T) {
+	resetApikeyFlags(t)
+	srv, _ := fakeAPIKeysListServerWithICMS(t, []string{"fn-1"}, nil, nil, []string{"icms-1"})
+	configureApikeyTest(t, srv.URL)
+	seedSavedAPIKeys(t)
+	sm := GetStateManagerForCurrentCommand()
+	sm.SetICMSAPIKey("nvapi-icms", "", time.Now().Add(time.Hour))
+	require.NoError(t, SaveStateForCurrentCommand())
+	clearForce = true
+	t.Cleanup(func() { clearForce = false })
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+
+	assert.Empty(t, GetCurrentState().ICMSAPIKey)
 }
