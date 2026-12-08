@@ -62,8 +62,6 @@ type Record struct {
 	// Controllers is each controller's member count, which its /scale
 	// must match at restore.
 	Controllers map[string]int
-	// OrderedStart: captured, but no restore is offered.
-	OrderedStart bool
 	// Edge is "held" when the edge Services were found, else
 	// "edge-unknown".
 	Edge string
@@ -147,9 +145,6 @@ func (r Record) Encode(d map[string]string) {
 	}
 	sort.Strings(ctrl)
 	put(d, "controllers", strings.Join(ctrl, ","))
-	if r.OrderedStart {
-		d["orderedStart"] = "true"
-	}
 	put(d, "edge", r.Edge)
 	put(d, "holdMode", r.HoldMode)
 	put(d, "sourceNamespace", r.SourceNamespace)
@@ -218,7 +213,7 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 	if err != nil || n < 1 {
 		return Record{}, true, fmt.Errorf("record %s: size %q", key, d["size"])
 	}
-	r := Record{Key: key, State: d["state"], Scope: d["scope"], OrderedStart: d["orderedStart"] == "true",
+	r := Record{Key: key, State: d["state"], Scope: d["scope"],
 		Edge: d["edge"], SourceNamespace: d["sourceNamespace"], ServiceAddrs: d["serviceAddrs"], GPUShare: d["gpushare"] == "true",
 		Namespace: d["namespace"], BoundNamespace: d["boundNamespace"], BoundBy: d["boundBy"], HoldMode: d["holdMode"],
 		Controllers: map[string]int{}}
@@ -271,12 +266,10 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 }
 
 // Restorable reports whether a pod of namespace ns may restore from r:
-// the capture is complete, or being verified by its own namespace, every
-// member has a checkpoint, and its namespace did not start in order.
+// the capture is complete, or being verified by its own namespace, and
+// every member has a checkpoint.
 func (r Record) Restorable(ns string) (bool, string) {
 	switch {
-	case r.OrderedStart:
-		return false, "ordered-start: the namespace's pods start in order; captured, not restored"
 	case r.State == StateComplete && r.Namespace == "":
 		return false, "the capture was recorded under an older rule, without its members' namespace dependence; its configuration is captured again"
 	case r.BoundNamespace != "" && r.BoundNamespace != ns:

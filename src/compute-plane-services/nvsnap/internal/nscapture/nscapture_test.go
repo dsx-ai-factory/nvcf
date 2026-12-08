@@ -226,38 +226,6 @@ func TestWarm(t *testing.T) {
 	}
 }
 
-func TestOrderedStart(t *testing.T) {
-	// OrderedReady StatefulSet: worker-1 is created once worker-0 is Ready.
-	w0 := newPod("ns", "worker-0", created(t0), warmSince(t0.Add(3*time.Minute), true))
-	w1 := newPod("ns", "worker-1", created(t0.Add(3*time.Minute)), warmSince(t0.Add(6*time.Minute), true))
-	if ok, d := OrderedStart([]*corev1.Pod{w0, w1}); !ok || !strings.Contains(d, "worker-1") {
-		t.Fatalf("OrderedReady: %v %s", ok, d)
-	}
-	// Parallel: every pod created before any was Ready.
-	p0 := newPod("ns", "worker-0", created(t0), warmSince(t0.Add(3*time.Minute), true))
-	p1 := newPod("ns", "worker-1", created(t0.Add(time.Second)), warmSince(t0.Add(4*time.Minute), true))
-	e := newPod("ns", "etcd-0", created(t0), warmSince(t0.Add(5*time.Second), true))
-	if ok, d := OrderedStart([]*corev1.Pod{p0, p1, e}); !ok {
-		_ = d
-	} else {
-		t.Fatalf("parallel start read as ordered: %s", d)
-	}
-	// LWS LeaderReady: the workers' StatefulSet appears once the leader
-	// is Ready, a different controller.
-	leader := newPod("ns", "lws-0", created(t0), warmSince(t0.Add(2*time.Minute), true))
-	worker := newPod("ns", "lws-0-1", created(t0.Add(2*time.Minute+time.Second)), warmSince(t0.Add(4*time.Minute), true))
-	if ok, _ := OrderedStart([]*corev1.Pod{leader, worker}); !ok {
-		t.Fatal("LeaderReady")
-	}
-	// A held edge is not Ready: what starts after its containers are
-	// ready does not wait on it.
-	edge := newPod("ns", "frontend", created(t0), warmSince(t0.Add(time.Minute), false))
-	late := newPod("ns", "w", created(t0.Add(2*time.Minute)), warmSince(t0.Add(4*time.Minute), true))
-	if ok, d := OrderedStart([]*corev1.Pod{edge, late}); ok {
-		t.Fatalf("held edge: %s", d)
-	}
-}
-
 // helmUtils is a Helm function's utils pod: the NVCF worker, naming the
 // Service it health-checks in env key.
 func helmUtils(ns, key, svc string) corev1.Pod {
@@ -496,97 +464,11 @@ func TestRecordRoundTripAndRestorable(t *testing.T) {
 	if ok, _ := got.Restorable("sr-a"); !ok {
 		t.Fatal("its own namespace verifies it")
 	}
-	got.State, got.OrderedStart = StateComplete, true
-	if ok, why := got.Restorable("sr-b"); ok || !strings.Contains(why, "ordered-start") {
-		t.Fatal("ordered start is never restored")
-	}
 	if _, ok, _ := DecodeRecord("abc", map[string]string{"state": "complete", "size": "2"}); ok {
 		t.Fatal("a v1 record is not read")
 	}
 	if !strings.HasPrefix(r.Key, RecordKeyPrefix) || RecordKey(p.Scope, 580) == RecordKey(p.Scope, 590) {
 		t.Fatal("key")
-	}
-}
-
-// A member created late to replace a pod of its slot that the namespace
-// still shows (failed or evicted, a ReplicaSet's or Grove's pod under a
-// new name) is no ordered start. Without that evidence (the predecessor
-// deleted, or a StatefulSet's replacement under the same name) it stays
-// one: captured, not restored.
-func TestOrderedStartExcusesReplacements(t *testing.T) {
-	c := DefaultConfig()
-	late := t0.Add(10 * time.Minute)
-	pods := shapes[2].pods("sr-a", "1") // Deployment: frontends Ready at +3m
-	eng := &pods[2]
-	old := *eng.DeepCopy()
-	old.Name, old.UID = "engine-77aa1-old", "old"
-	old.Status.Phase = corev1.PodFailed
-	old.Status.Reason = "Evicted"
-	eng.CreationTimestamp = metav1.NewTime(late)
-	warmSince(late.Add(time.Minute), true)(eng)
-
-	p, err := c.Plan("sr-a", fnLabels, pods, nil)
-	if err != nil || !p.OrderedStart {
-		t.Fatalf("no predecessor: ordered %v (%v)", p != nil && p.OrderedStart, err)
-	}
-	p, err = c.Plan("sr-a", fnLabels, append(pods, old), nil)
-	if err != nil || p.OrderedStart {
-		t.Fatalf("replacement of an evicted pod: ordered %v %s (%v)", p.OrderedStart, p.OrderedStartDetail, err)
-	}
-	// A predecessor of another slot explains nothing.
-	other := *pods[0].DeepCopy()
-	other.Name, other.UID, other.Status.Phase = "frontend-old", "fold", corev1.PodFailed
-	if p, _ = c.Plan("sr-a", fnLabels, append(pods, other), nil); !p.OrderedStart {
-		t.Fatal("a predecessor of another slot excused the late member")
-	}
-	// A live pod of the slot is a sibling, not a predecessor.
-	sib := *old.DeepCopy()
-	sib.Name, sib.UID = "engine-77aa1-sib", "sib"
-	warmSince(t0.Add(6*time.Minute), true)(&sib)
-	if p, _ = c.Plan("sr-a", fnLabels, append(pods, sib), nil); !p.OrderedStart {
-		t.Fatal("a live sibling excused the late member")
-	}
-	// One predecessor explains one replacement.
-	eng2 := *eng.DeepCopy()
-	eng2.Name, eng2.UID = "engine-77aa1-k2", "e2"
-	if p, _ = c.Plan("sr-a", fnLabels, append(pods, old, eng2), nil); !p.OrderedStart {
-		t.Fatal("one predecessor excused two late members")
-	}
-}
-
-// A member created at or after nvsnap last deleted members of the
-// namespace replaces a deleted pod: a StatefulSet recreates it only once
-// the old pod is gone, after the rest are Ready. One created before that
-// deletion, or with none recorded, still counts.
-func TestOrderedStartExcusesMembersAfterDeletion(t *testing.T) {
-	c := DefaultConfig()
-	pods := shapes[0].pods("sr-a", "1") // etcd Ready at +10s
-	for i := range pods {
-		if pods[i].Name != "etcd-0" {
-			created(t0.Add(20 * time.Second))(&pods[i])
-		}
-	}
-	p, err := c.PlanAfter("sr-a", fnLabels, pods, nil, t0.Add(5*time.Second))
-	if err != nil || p.OrderedStart {
-		t.Fatalf("created after the deletion: ordered %v %s (%v)", p != nil && p.OrderedStart, p.OrderedStartDetail, err)
-	}
-	if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, time.Time{}); !p.OrderedStart {
-		t.Fatal("no deletion recorded excused the late members")
-	}
-	if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, t0.Add(30*time.Second)); !p.OrderedStart {
-		t.Fatal("a deletion after the late members were created excused them")
-	}
-	// The API server keeps whole seconds, and its clock may trail the
-	// agent's: a member created 700ms after the mark, in the same second,
-	// reads as created before it; one the agent's clock put 1s ahead too.
-	for _, mark := range []time.Time{t0.Add(20*time.Second + 300*time.Millisecond), t0.Add(21 * time.Second)} {
-		if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, mark); p.OrderedStart {
-			t.Fatalf("mark %s: %s", mark.Format(time.RFC3339Nano), p.OrderedStartDetail)
-		}
-	}
-	// Negative: beyond the skew allowance it is not a replacement.
-	if p, _ = c.PlanAfter("sr-a", fnLabels, pods, nil, t0.Add(20*time.Second+DeletionClockSkew+time.Second)); !p.OrderedStart {
-		t.Fatal("a member created well before the deletion was excused")
 	}
 }
 

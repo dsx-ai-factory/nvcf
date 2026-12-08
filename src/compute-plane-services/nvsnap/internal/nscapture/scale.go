@@ -56,6 +56,12 @@ type Controller struct {
 	// through another one (a Deployment through its ReplicaSet).
 	Owners   []metav1.OwnerReference
 	Replicas int32
+	// InOrder says why the controller creates a pod only once another of
+	// its pods is Ready (StartsInOrder); "" when it creates them together.
+	InOrder string
+	// groupKind is the "<group>/<Kind>" it was listed as
+	// (Capturer.listControllers).
+	groupKind string
 }
 
 // ControllerLister lists a namespace's controllers of one kind, so that a
@@ -101,9 +107,83 @@ func (d DynamicScale) Controllers(ctx context.Context, ns, groupKind, resource s
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Controller{APIVersion: gv.String(), Kind: kind, Name: u.GetName(), UID: u.GetUID(), Owners: u.GetOwnerReferences(), Replicas: n})
+		out = append(out, Controller{APIVersion: gv.String(), Kind: kind, Name: u.GetName(), UID: u.GetUID(), Owners: u.GetOwnerReferences(), Replicas: n,
+			InOrder: StartsInOrder(groupKind, u.Object, n)})
 	}
 	return out, nil
+}
+
+// StartsInOrder says why controller obj, of groupKind ("<group>/<Kind>")
+// with replicas from its /scale, creates a pod only once another of its
+// pods is Ready; "" when it creates them together. A restore waits for
+// every member's placeholder, and a placeholder is Ready only once it is
+// restored: such a controller would never create the rest. Read from the
+// controller's spec, so a pod replaced late (evicted, its node lost,
+// deleted by an operator) is not mistaken for one:
+//
+//   - a StatefulSet of more than one pod whose podManagementPolicy is not
+//     Parallel (OrderedReady, the default): pod n+1 waits for pod n;
+//   - a LeaderWorkerSet whose startupPolicy is LeaderReady, with workers
+//     (leaderWorkerTemplate.size not 1): a group's workers wait for its
+//     leader.
+//
+// Other kinds create their pods together. A Grove clique that starts
+// after another (startsAfter) has its pods created at once and waits in
+// an init container, which a placeholder skips.
+func StartsInOrder(groupKind string, obj map[string]any, replicas int32) string {
+	name, _, _ := unstructured.NestedString(obj, "metadata", "name")
+	switch groupKind {
+	case "apps/StatefulSet":
+		policy, _, _ := unstructured.NestedString(obj, "spec", "podManagementPolicy")
+		if policy == "Parallel" || replicas <= 1 {
+			return ""
+		}
+		if policy == "" {
+			policy = "OrderedReady"
+		}
+		return fmt.Sprintf("StatefulSet %s creates its %d pods one at a time, each once the one before is Ready (podManagementPolicy %s)", name, replicas, policy)
+	case "leaderworkerset.x-k8s.io/LeaderWorkerSet":
+		startup, _, _ := unstructured.NestedString(obj, "spec", "startupPolicy")
+		size, found, _ := unstructured.NestedInt64(obj, "spec", "leaderWorkerTemplate", "size")
+		if startup != "LeaderReady" || (found && size <= 1) {
+			return ""
+		}
+		return fmt.Sprintf("LeaderWorkerSet %s creates a group's workers once its leader is Ready (startupPolicy LeaderReady)", name)
+	}
+	return ""
+}
+
+// orderedStart says why the namespace's controllers start the members in
+// order: the first controller that does (Controller.InOrder) and owns a
+// member, directly or through the controllers it runs them by; "" when
+// none does. A controller whose pods are all left out of the capture
+// starts them cold, without a restore, and does not count.
+func orderedStart(ctrls []Controller, members []*corev1.Pod) string {
+	owns := map[types.UID]bool{}
+	for _, p := range members {
+		for _, o := range p.OwnerReferences {
+			owns[o.UID] = true
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, c := range ctrls {
+			if !owns[c.UID] {
+				continue
+			}
+			for _, o := range c.Owners {
+				if !owns[o.UID] {
+					owns[o.UID], changed = true, true
+				}
+			}
+		}
+	}
+	for _, c := range ctrls {
+		if c.InOrder != "" && owns[c.UID] {
+			return c.InOrder
+		}
+	}
+	return ""
 }
 
 // unaccountedController returns a controller that wants pods while none of

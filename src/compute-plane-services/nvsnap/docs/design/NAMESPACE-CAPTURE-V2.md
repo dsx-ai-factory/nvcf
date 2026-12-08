@@ -33,6 +33,8 @@ resource name of each controller kind's `/scale`.
 - [Worker hold](#worker-hold)
 - [Edge hold](#edge-hold)
 - [Sequence](#sequence)
+  - [Ordered start](#ordered-start)
+  - [No harm after the dump](#no-harm-after-the-dump)
 - [Slots and the restore session](#slots-and-the-restore-session)
   - [Admission parity](#admission-parity)
 - [Records](#records)
@@ -350,7 +352,8 @@ member:
 
 | Step | What | Reused code |
 |---|---|---|
-| Plan | members, slots, edge, member addresses, ordered start | `internal/nscapture` |
+| Plan | members, slots, edge, member addresses | `internal/nscapture` |
+| Ordered start | refuse, before anything stops, a namespace whose controllers start its members in order ([Ordered start](#ordered-start)) | `nscapture.StartsInOrder` |
 | Preflight | the v1 capture preflight on every member | `capture_preflight.go` |
 | Hold mode | every worker reports itself held, or fall back to the edge hold | `Capturer.holdMode`, `/v1/pods/{ns}/{pod}/worker-state` |
 | Edge check | edge mode only: sample each edge pod's inbound TCP twice; abort on data from a non-member, a kubelet probe aside ([Edge hold](#edge-hold)) | `/v1/pods/{ns}/{pod}/inbound` |
@@ -359,13 +362,66 @@ member:
 | Close | after the hold, before the dump: every TCP connection whose peer is not a member address is destroyed (`SOCK_DESTROY`) | `destroyTCPInNS` |
 | Dump | all members; post-dump barrier keeps every member stopped until all are dumped | `group_freeze.go` |
 | Session | the restore session of the captured namespace is written | `internal/nscapture/session.go` |
-| Delete | every member, bound to its UID | `deletePodRetrying` |
+| Delete | every member, bound to its UID, only when the record says the namespace restores from it and its session is open ([No harm after the dump](#no-harm-after-the-dump)) | `deletePodRetrying` |
 | Verify | the namespace restores from its own capture; `verifying` becomes `complete` once the restored pods have served 6 minutes | `restored_verify.go` |
 
 Member addresses are every member's pod IPs plus the cluster IPs of every
 Service whose selected pods are all members, so a worker's connection to
 its etcd through the etcd Service is kept. The v1 single-backend Service
 aliases (`serviceAddrs`) are kept for the restore.
+
+### Ordered start
+
+A controller that creates a pod only once another of its pods is Ready
+can never be restored: a restore waits for every member's placeholder, and
+a placeholder is Ready only once it is restored. Such a namespace is
+refused (`ordered-start`, structural) before the hold mode, the warm wait
+or any freeze, and serves on as it is. The capture reads it from the
+controllers' spec (`nscapture.StartsInOrder`), for every controller that
+owns a member, directly or through the controllers it runs them by:
+
+| Controller | Ordered when |
+|---|---|
+| StatefulSet | more than one replica and `podManagementPolicy` is not `Parallel` (`OrderedReady`, the default) |
+| LeaderWorkerSet | `startupPolicy: LeaderReady` and `leaderWorkerTemplate.size` is not 1 |
+| any other kind | never |
+
+It is never read from pod creation times. A pod replaced while the rest
+run (evicted, its node lost, deleted by an operator, crashed and
+recreated) is created after the others are Ready without any controller
+waiting on them; on a test cluster (2026-12-08) such a replacement made a timing rule
+dump a 19-member instance it then would not restore, and nvsnap deleted
+every member.
+
+Known misses:
+
+- An operator that creates a controller, or a pod, only once another pod
+  is Ready, by any other means (a custom operator, a Helm hook, a Job). At
+  the verify restore its controllers already exist and create their pods
+  at once. A restore into a new namespace waits for a placeholder that
+  never comes and ends cold after `restoreWait` (10 min).
+- A Grove clique that starts after another (`startsAfter`) is not
+  ordered: Grove creates its pods together and holds them in an init
+  container that waits, and a placeholder skips an init that writes
+  nothing read.
+- An `OrderedReady` StatefulSet whose application would start fine in any
+  order is refused all the same: it serves cold, never wrongly restored.
+
+### No harm after the dump
+
+Every decision that a capture will not be restored is made before the
+freeze (ordered start above; every refusal under [Refusals](#refusals)).
+A dump ends the members' processes (no `--leave-running`), so after it
+the members are deleted only for a restore: the record is committed
+`verifying`, the namespace may restore from it (`Record.Restorable`), and
+its restore session is open. Otherwise (the record cannot be written,
+another capture took it over, the record is not restorable by its own
+namespace, or the session cannot be opened) no member is deleted: the
+edge is unmarked and released, and each kubelet restarts the dumped
+containers in place, cold, on the nodes they ran on
+(`Capturer.captureNotRestored`). A checkpoint that fails after it stopped
+the members still deletes them: some may be frozen, never resumed, and
+cannot serve again.
 
 ## Slots and the restore session
 
@@ -450,18 +506,6 @@ aliases (`serviceAddrs`) are kept for the restore.
      `/etc/hosts` aliases (addresses are rewritten at the IP layer), so a
      sidecar restart that rewrites `/etc/hosts` changes nothing it relies
      on.
-- **Ordered start.** A namespace where a member was created only after
-  another member became Ready (an OrderedReady StatefulSet, a
-  LeaderWorkerSet that starts workers once the leader is Ready, a clique
-  that starts after another) is captured, but its record says
-  `orderedStart` and no restore is offered: its placeholders would never
-  all exist. This is read from pod timestamps, the same for every
-  controller. A member created late to replace a pod of its slot that the
-  namespace still shows (failed, evicted or being deleted, created
-  earlier) is not counted. A predecessor already gone leaves no evidence:
-  a StatefulSet deletes it before creating the replacement under the same
-  name, so such a replacement still counts, and the capture is
-  capture-only.
 - **Namespace dependence, per member.** A redeploy of a function always
   gets a new namespace, so most restores are into a namespace other than
   the captured one. A restored process keeps what it read of its
@@ -710,7 +754,7 @@ that add one label or annotation with different values are a bug:
 - Key `ns2-<hash(scope, driver major)>`, one per function version and
   driver. Data carries `schemaVersion: 2`, the slots, checkpoints, nodes,
   containers and bundles by slot, each controller's member count, the edge
-  outcome, `orderedStart`, the captured `namespace`, `boundNamespace` and
+  outcome, the captured `namespace`, `boundNamespace` and
   `boundBy`, the left-out members (`leftOut.<i>.pod`, `.controller`,
   `.why`), the controllers that start cold in another namespace
   (`coldElsewhere.<i>.pod`, `.controller`, `.why`), and by member its
@@ -747,6 +791,7 @@ unused; v1 records are untouched by v2.
 |---|---|---|
 | `no-controller` | structural | a member has no controller |
 | `no-scale` | structural | a member's controller kind has no configured `/scale` |
+| `ordered-start` | structural | a controller of the members creates a pod only once another is Ready ([Ordered start](#ordered-start)) |
 | `transport` | structural | a process holds RDMA device files nothing releases (the v1 preflight's `rdma` finding): not NCCL's through `libnvsnap_ibv.so`, and not UCX's in a GPU process whose shim releases UCX at the quiesce (the shim exports `ucp_*` and the bundle's tool has the `ucx` verb). Whether that release succeeds is decided at the quiesce, which refuses with the workload running on |
 | `no-fingerprint` | transient | a member was admitted before v2 was on |
 | `member-changed` | transient | a member added, removed or restarted during the attempt |

@@ -684,21 +684,13 @@ func (e *nsEngine) DeleteMembers(ctx context.Context, d nscapture.Deletion, pods
 	}
 }
 
-func (e *nsEngine) ReplacementsSince(ctx context.Context, ns string) (time.Time, error) {
-	sess, err := e.n.sessions.Get(ctx, ns)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return sess.ReplacementsSince(), nil
-}
-
 // membersDeleted records on namespace ns's session that nvsnap deletes
-// members of it next (Sessions.MembersDeleted): their replacements, created
-// late by a controller that waits for the old pod to be gone, are then no
-// ordered start. A failure is logged: the deletion goes on.
+// members of it next (Sessions.MembersDeleted): a namespace with no
+// session gets a cold one, so the replacements start cold. A failure is
+// logged: the deletion goes on.
 func (n *nsCapture) membersDeleted(ctx context.Context, ns string, d nscapture.Deletion, log *logrus.Entry) {
 	if err := n.sessions.MembersDeleted(context.WithoutCancel(ctx), ns, d); err != nil {
-		log.WithError(err).WithField("namespace", ns).Warn("namespace capture: cannot record the members' deletion on the namespace's session; a capture of their replacements may read a late one as an ordered start")
+		log.WithError(err).WithField("namespace", ns).Warn("namespace capture: cannot record the members' deletion on the namespace's session")
 	}
 }
 
@@ -737,9 +729,8 @@ func (e *nsEngine) UnmarkCapturing(ctx context.Context, edge []*corev1.Pod) {
 
 // placeholderDeleted records, before pod is deleted, the deletion of a
 // namespace restore session's placeholder (nscapture.SessionAnnotation)
-// on its namespace's session, whatever path deletes it: its replacement,
-// created late by a controller that waits for it to be gone, is no
-// ordered start. Any other pod is left as it is.
+// on its namespace's session, whatever path deletes it
+// (Sessions.MembersDeleted). Any other pod is left as it is.
 func (a *Agent) placeholderDeleted(ctx context.Context, pod *corev1.Pod, why string, log *logrus.Entry) {
 	key := pod.Annotations[nscapture.SessionAnnotation]
 	if key == "" {

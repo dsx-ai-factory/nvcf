@@ -446,7 +446,6 @@ func TestNSCaptureColdCases(t *testing.T) {
 	for name, set := range map[string]func(b *nsBed, rec *nscapture.Record){
 		"a blocked checkpoint": func(b *nsBed, rec *nscapture.Record) { b.blocked = rec.Checkpoints[1] },
 		"scale mismatch":       func(b *nsBed, rec *nscapture.Record) { b.scale["worker"] = 3 },
-		"ordered start":        func(b *nsBed, rec *nscapture.Record) { rec.OrderedStart = true },
 		"bound to its namespace": func(b *nsBed, rec *nscapture.Record) {
 			rec.BoundNamespace = "sr-src"
 		},

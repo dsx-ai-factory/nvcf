@@ -149,6 +149,9 @@ func TestEndToEndCaptureAborts(t *testing.T) {
 				}
 			}
 		}, ReasonMemberChanged},
+		{"ordered start", func(b *captureBed) {
+			b.cap.Scale = dynScale(ctrlObj("apps/v1", "StatefulSet", "worker", 2, nil), ctrlObj("apps/v1", "StatefulSet", "etcd", 1, nil))
+		}, ReasonOrderedStart},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newCaptureBed(t, shapes[0], "sr-a")
@@ -164,20 +167,5 @@ func TestEndToEndCaptureAborts(t *testing.T) {
 				t.Fatalf("a session after an abort: %+v", s)
 			}
 		})
-	}
-}
-
-// Ordered start, end to end: captured, but the replacements start cold.
-func TestEndToEndOrderedStartIsCaptureOnly(t *testing.T) {
-	b := newCaptureBed(t, shapes[0], "sr-a")
-	late := t0.Add(6 * time.Minute)
-	b.eng.pods[1].CreationTimestamp.Time = late
-	warmSince(late.Add(time.Minute), true)(&b.eng.pods[1])
-	res := b.cap.Attempt(context.Background(), "sr-a")
-	if res.Outcome != CaptureCaptured {
-		t.Fatalf("%+v", res)
-	}
-	if ok, why := b.eng.records[res.Key].Restorable("sr-a"); ok || !strings.Contains(why, "ordered-start") {
-		t.Fatalf("restorable %v %s", ok, why)
 	}
 }

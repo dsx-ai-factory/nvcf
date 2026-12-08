@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
@@ -54,7 +55,17 @@ type fakeEngine struct {
 	registrations map[string]string
 	dumped        map[string]string
 
-	notClaimed  bool
+	notClaimed bool
+	// commitErr fails CommitRecord; notWritten has it find the record
+	// taken over; resetErr fails ResetSession; noCheckpoint: pod names
+	// whose dump returns no checkpoint ID.
+	commitErr    error
+	notWritten   bool
+	resetErr     error
+	noCheckpoint map[string]bool
+	// kc, when set, is the API server DeleteMembers deletes pods through:
+	// a test asserts on its actions that no pod was deleted.
+	kc          kubernetes.Interface
 	ckErr       error
 	ckStopped   bool
 	checkpoints [][]string
@@ -205,7 +216,11 @@ func (e *fakeEngine) Checkpoint(_ context.Context, plan *Plan) ([]MemberResult, 
 		if !ok {
 			ctr = m.Pod.Spec.Containers[0].Name
 		}
-		out[i] = MemberResult{CheckpointID: "ck-" + m.Pod.Name, Container: ctr, Bundle: "b1", Registrations: e.registrations[m.Pod.Name]}
+		id := "ck-" + m.Pod.Name
+		if e.noCheckpoint[m.Pod.Name] {
+			id = ""
+		}
+		out[i] = MemberResult{CheckpointID: id, Container: ctr, Bundle: "b1", Registrations: e.registrations[m.Pod.Name]}
 	}
 	return out, false, nil
 }
@@ -213,6 +228,12 @@ func (e *fakeEngine) Checkpoint(_ context.Context, plan *Plan) ([]MemberResult, 
 func (e *fakeEngine) CommitRecord(_ context.Context, key, started string, rec Record, failure *Refusal) (bool, error) {
 	if started != "started-1" {
 		return false, errors.New("not the claim")
+	}
+	if e.commitErr != nil {
+		return false, e.commitErr
+	}
+	if e.notWritten {
+		return false, nil
 	}
 	if failure != nil {
 		e.failures = append(e.failures, failure)
@@ -230,6 +251,9 @@ func (e *fakeEngine) ServiceAddrs(context.Context, *Plan) string { return "" }
 
 func (e *fakeEngine) ResetSession(ctx context.Context, ns, key string) error {
 	e.resets = append(e.resets, ns)
+	if e.resetErr != nil {
+		return e.resetErr
+	}
 	if e.sessions == nil {
 		return nil
 	}
@@ -241,6 +265,11 @@ func (e *fakeEngine) ResetSession(ctx context.Context, ns, key string) error {
 func (e *fakeEngine) DeleteMembers(ctx context.Context, d Deletion, pods []*corev1.Pod) {
 	if e.sessions != nil && len(pods) > 0 {
 		_ = e.sessions.MembersDeleted(ctx, pods[0].Namespace, d)
+	}
+	if e.kc != nil {
+		for _, p := range pods {
+			_ = e.kc.CoreV1().Pods(p.Namespace).Delete(ctx, p.Name, metav1.DeleteOptions{})
+		}
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -256,17 +285,6 @@ func (e *fakeEngine) DeleteMembers(ctx context.Context, d Deletion, pods []*core
 		}
 	}
 	e.pods = keep
-}
-
-func (e *fakeEngine) ReplacementsSince(ctx context.Context, ns string) (time.Time, error) {
-	if e.sessions == nil {
-		return time.Time{}, nil
-	}
-	sess, err := e.sessions.Get(ctx, ns)
-	if err != nil || sess == nil {
-		return time.Time{}, err
-	}
-	return sess.ReplacementsSince(), nil
 }
 
 func (e *fakeEngine) ReleaseEdge(_ context.Context, edge []*corev1.Pod, _, message string) {
@@ -327,6 +345,7 @@ func newCaptureBed(t *testing.T, sh shape, ns string) *captureBed {
 	clock := func() time.Time { return b.now }
 	b.sessions = &Sessions{Client: b.kc, Namespace: "nvsnap-system", Config: DefaultConfig(), Scale: b.scale, Now: clock}
 	b.eng = newFakeEngine(pods, b.sessions)
+	b.eng.kc = b.kc
 	seen := map[string]time.Time{}
 	b.cap = &Capturer{Config: DefaultConfig(), Engine: b.eng, Scale: b.scale, Node: "node-a", Now: clock,
 		Seen: func(key string) time.Time {

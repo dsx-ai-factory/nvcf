@@ -429,11 +429,11 @@ func TestSessionMembersDeleted(t *testing.T) {
 	if err := b.s.MembersDeleted(ctx, "sr-a", Deletion{Record: b.rec.Key}); err != nil {
 		t.Fatal(err)
 	}
-	if s, _ := b.s.Get(ctx, "sr-a"); s.State != SessionPending || !s.ReplacementsSince().Equal(first) {
+	if s, _ := b.s.Get(ctx, "sr-a"); s.State != SessionPending || !s.MembersDeletedAt.Equal(first) {
 		t.Fatalf("open session: %+v", s)
 	}
 	// A later deletion (the next placeholder of a cold restore) keeps the
-	// first time: the earlier replacements stay excused.
+	// first time.
 	b.advance(time.Minute)
 	if err := b.s.MembersDeleted(ctx, "sr-a", Deletion{Record: b.rec.Key}); err != nil {
 		t.Fatal(err)
@@ -451,19 +451,11 @@ func TestSessionMembersDeleted(t *testing.T) {
 	if a, _ := b.s.Admit(ctx, submitted(shapes[0].pods("sr-b", "1")[0], "sr-b"), b.rec, nil); a.Restore {
 		t.Fatal("a replacement of members deleted with no session open was admitted to restore")
 	}
-	// An ordered start read in the namespace is kept: its replacements
-	// are never excused.
-	if err := b.s.MembersDeleted(ctx, "sr-a", Deletion{Record: b.rec.Key, OrderedStart: true}); err != nil {
-		t.Fatal(err)
-	}
-	if s, _ := b.s.Get(ctx, "sr-a"); !s.OrderedStartSeen || !s.ReplacementsSince().IsZero() {
-		t.Fatalf("ordered start: %+v", s)
-	}
 	// A reset (the next capture) starts the session afresh.
 	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
 		t.Fatal(err)
 	}
-	if s, _ := b.s.Get(ctx, "sr-a"); !s.MembersDeletedAt.IsZero() || s.OrderedStartSeen {
+	if s, _ := b.s.Get(ctx, "sr-a"); !s.MembersDeletedAt.IsZero() {
 		t.Fatalf("reset kept the deletion: %+v", s)
 	}
 }

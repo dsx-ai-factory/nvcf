@@ -4,14 +4,16 @@
 package nscapture
 
 // The capture of a namespace, the same steps for every namespace
-// (docs/design/NAMESPACE-CAPTURE-V2.md, Sequence): plan, warm, record
-// check, preflight, edge check, members unchanged, mark the namespace,
-// claim the record, checkpoint every member as one group (vote, holds,
-// close non-member connections, dump, post-dump barrier), write the
+// (docs/design/NAMESPACE-CAPTURE-V2.md, Sequence): plan, record check,
+// ordered start, warm, preflight, edge check, members unchanged, mark the
+// namespace, claim the record, checkpoint every member as one group (vote,
+// holds, close non-member connections, dump, post-dump barrier), write the
 // record, open the namespace's restore session, delete every member. Any
 // step before the dump that fails releases the edge and leaves the
 // namespace serving; a checkpoint that stopped the namespace and failed
-// replaces its pods cold.
+// replaces its pods cold. Members are deleted after a dump only for a
+// restore: a capture its namespace will not restore from leaves them to
+// their kubelet (captureNotRestored).
 
 import (
 	"context"
@@ -84,9 +86,6 @@ type CaptureEngine interface {
 	// first recording the deletion d on their namespace's session
 	// (Sessions.MembersDeleted).
 	DeleteMembers(ctx context.Context, d Deletion, pods []*corev1.Pod)
-	// ReplacementsSince is Session.ReplacementsSince of namespace ns's
-	// session; zero when it has none.
-	ReplacementsSince(ctx context.Context, ns string) (time.Time, error)
 	// ReleaseEdge lets the edge pods serve; never one marked as being
 	// captured (MarkCapturing), read fresh: its capture unmarks it first.
 	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
@@ -246,11 +245,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	if err != nil {
 		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace: " + err.Error()}
 	}
-	deleted, err := c.Engine.ReplacementsSince(ctx, ns)
-	if err != nil {
-		return CaptureResult{Outcome: CaptureWait, Detail: "cannot read the namespace's restore session: " + err.Error()}
-	}
-	plan, err := c.Config.PlanAfter(ns, nsLabels, pods, svcs, deleted)
+	plan, err := c.Config.Plan(ns, nsLabels, pods, svcs)
 	_, function := c.Config.Scope(nsLabels)
 	if function && (err == nil || errors.Is(err, ErrNotQualified)) {
 		// Nothing is decided while the namespace comes up: a GPU pod not
@@ -287,7 +282,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 	// not the edge, crash-looping, reached by no kept member) is left out
 	// from here: the rest is decided, held, checked and captured without
 	// it (LeaveOut).
-	plan, notLeftOut, undecided := c.Config.LeaveOut(plan, pods, svcs, deleted, c.reaches(ctx))
+	plan, notLeftOut, undecided := c.Config.LeaveOut(plan, pods, svcs, c.reaches(ctx))
 	res := CaptureResult{Key: key, Members: len(plan.Members)}
 	for _, l := range plan.LeftOut {
 		res.LeftOut = append(res.LeftOut, l.Why)
@@ -311,6 +306,21 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		return res
 	}
 	recordBusy := why
+	// A namespace whose controllers start its members in order is never
+	// restored (StartsInOrder): decided now, before anything stops, from
+	// the controllers' spec, never from when pods were created (a pod
+	// replaced late is no ordered start), and before the warm wait, so
+	// the edge is not held for a capture that will not happen.
+	if lister, ok := c.Scale.(ControllerLister); ok {
+		ctrls, err := c.listControllers(ctx, lister, ns)
+		if err != nil {
+			res.Outcome, res.Detail = CaptureWait, "cannot list the namespace's controllers: "+err.Error()
+			return res
+		}
+		if why := orderedStart(ctrls, plan.Pods()); why != "" {
+			return c.with(res, c.refuse(ctx, key, plan.Edge, refuse(ReasonOrderedStart, "%s; not captured", why)))
+		}
+	}
 	mode, held, why, wait := c.holdMode(ctx, plan, pods)
 	res.HoldMode = mode
 	if mode == HoldModeEdge && why != "" {
@@ -457,17 +467,7 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		return res
 	}
 	rec := Record{Key: key, State: StateVerifying, Scope: plan.Scope, Slots: plan.Slots(), Controllers: plan.Controllers,
-		OrderedStart: plan.OrderedStart, SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode, LeftOut: plan.LeftOut}
-	var ordered *Refusal
-	if plan.OrderedStart {
-		// Never restored, so never verified: committed failed, a terminal
-		// state, not verifying, which only a verify restore (or its
-		// namespace's removal) ends, and which would block the
-		// configuration's every later capture. A failed capture is tried
-		// again only under another node bundle (and within its attempts).
-		rec.State, rec.SourceNamespace = StateFailed, ""
-		ordered = refuse(ReasonOrderedStart, "captured, no restore offered: %s", plan.OrderedStartDetail)
-	}
+		SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode, LeftOut: plan.LeftOut}
 	if !plan.EdgeKnown {
 		rec.Edge = "edge-unknown"
 	}
@@ -491,37 +491,52 @@ func (c *Capturer) attempt(ctx context.Context, ns string) CaptureResult {
 		}
 		rec.Identity = append(rec.Identity, id)
 	}
-	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, ordered)
-	del := Deletion{Record: key, OrderedStart: plan.OrderedStart}
+	// The verify restore is from the namespace's own capture: one its
+	// namespace may not restore from is committed failed, never
+	// verifying.
+	var failure *Refusal
+	if ok, why := rec.Restorable(ns); !ok {
+		failure = refuse(ReasonCaptureFailed, "captured, no restore offered: %s", why)
+		rec.State, rec.SourceNamespace = StateFailed, ""
+	}
+	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, failure)
+	var notRestored string
 	switch {
 	case err != nil:
-		del.Why = "the capture could not be recorded: " + err.Error()
+		notRestored = "the capture could not be recorded: " + err.Error()
 	case !written:
-		del.Why = "another capture took the record over"
-	case plan.OrderedStart:
-		del.Why = "ordered-start: captured, no restore offered"
+		notRestored = "another capture took the record over"
+	case failure != nil:
+		notRestored = failure.Error()
 	default:
 		// Before the delete: the replacements are admitted against it.
-		if err = c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key); err != nil {
-			del.Why = "the capture could not open the restore session: " + err.Error()
+		if err := c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key); err != nil {
+			notRestored = "the capture could not open the restore session: " + err.Error()
 		}
+	}
+	if notRestored != "" {
+		return c.captureNotRestored(ctx, res, plan, notRestored)
 	}
 	// Dumped without leave-running, the members are stopped for good:
-	// deleted, their replacements restore from the capture (or, with no
-	// session or an ordered start, start cold).
-	c.Engine.DeleteMembers(context.WithoutCancel(ctx), del, plan.Pods())
+	// deleted, their replacements restore from the capture.
+	c.Engine.DeleteMembers(context.WithoutCancel(ctx), Deletion{Record: key}, plan.Pods())
 	res.stopped = true
-	switch {
-	case err != nil:
-		res.Outcome, res.Detail = CaptureFailed, "captured, but not recorded: "+err.Error()
-	case !written:
-		res.Outcome, res.Detail = CaptureFailed, "captured, but another capture took the record over"
-	default:
-		res.Outcome = CaptureCaptured
-		if plan.OrderedStart {
-			res.Detail = "ordered-start: captured, no restore offered (" + plan.OrderedStartDetail + ")"
-		}
-	}
+	res.Outcome = CaptureCaptured
+	return res
+}
+
+// captureNotRestored ends an attempt that dumped the members but whose
+// namespace will not restore from it (why): no record to verify, or no
+// restore session. The members are not deleted: nothing would restore
+// their replacements, and a deleted pod is rescheduled, pulled and
+// initialised again. The dump ended their processes, and each kubelet
+// restarts its containers in place, cold; the edge, unmarked, is released
+// into service, so they serve again once ready.
+func (c *Capturer) captureNotRestored(ctx context.Context, res CaptureResult, plan *Plan, why string) CaptureResult {
+	ctx = context.WithoutCancel(ctx)
+	c.Engine.UnmarkCapturing(ctx, plan.Edge)
+	c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", why)
+	res.Outcome, res.Detail = CaptureFailed, "captured, but not restored: "+why
 	return res
 }
 
@@ -901,6 +916,22 @@ func (c *Capturer) readScale(ctx context.Context, plan *Plan, pods []corev1.Pod)
 	if !ok {
 		return nil, refuse(ReasonNoScale, "cannot list the namespace's controllers")
 	}
+	all, err := c.listControllers(ctx, lister, plan.Namespace)
+	if err != nil {
+		return nil, refuse(ReasonMemberChanged, "%v", err)
+	}
+	for _, ct := range all {
+		out[ct.groupKind+"/"+ct.Name] = ct.Replicas
+	}
+	if ct, bad := unaccountedController(all, pods); bad {
+		return nil, refuse(ReasonMemberChanged, "%s %s wants %d pods and none runs yet", ct.Kind, ct.Name, ct.Replicas)
+	}
+	return out, nil
+}
+
+// listControllers lists namespace ns's controllers of every configured
+// kind (Config.ScaleResources), in kind order.
+func (c *Capturer) listControllers(ctx context.Context, lister ControllerLister, ns string) ([]Controller, error) {
 	kinds := make([]string, 0, len(c.Config.ScaleResources))
 	for gk := range c.Config.ScaleResources {
 		kinds = append(kinds, gk)
@@ -908,19 +939,16 @@ func (c *Capturer) readScale(ctx context.Context, plan *Plan, pods []corev1.Pod)
 	sort.Strings(kinds)
 	var all []Controller
 	for _, gk := range kinds {
-		cs, err := lister.Controllers(ctx, plan.Namespace, gk, c.Config.ScaleResources[gk])
+		cs, err := lister.Controllers(ctx, ns, gk, c.Config.ScaleResources[gk])
 		if err != nil {
-			return nil, refuse(ReasonMemberChanged, "list %s: %v", gk, err)
+			return nil, fmt.Errorf("list %s: %w", gk, err)
 		}
-		for _, ct := range cs {
-			out[gk+"/"+ct.Name] = ct.Replicas
+		for i := range cs {
+			cs[i].groupKind = gk
 		}
 		all = append(all, cs...)
 	}
-	if ct, bad := unaccountedController(all, pods); bad {
-		return nil, refuse(ReasonMemberChanged, "%s %s wants %d pods and none runs yet", ct.Kind, ct.Name, ct.Replicas)
-	}
-	return out, nil
+	return all, nil
 }
 
 // edgeHeld samples every edge pod's inbound connections twice, a window
@@ -1093,18 +1121,9 @@ func (c *Capturer) comingUp(ctx context.Context, ns string, pods []corev1.Pod) s
 	if !ok {
 		return ""
 	}
-	kinds := make([]string, 0, len(c.Config.ScaleResources))
-	for gk := range c.Config.ScaleResources {
-		kinds = append(kinds, gk)
-	}
-	sort.Strings(kinds)
-	var all []Controller
-	for _, gk := range kinds {
-		cs, err := lister.Controllers(ctx, ns, gk, c.Config.ScaleResources[gk])
-		if err != nil {
-			return fmt.Sprintf("cannot list %s: %v", gk, err)
-		}
-		all = append(all, cs...)
+	all, err := c.listControllers(ctx, lister, ns)
+	if err != nil {
+		return "cannot " + err.Error()
 	}
 	if ct, missing := missingPods(all, pods); missing {
 		return fmt.Sprintf("coming up: %s %s wants %d pods", ct.Kind, ct.Name, ct.Replicas)
