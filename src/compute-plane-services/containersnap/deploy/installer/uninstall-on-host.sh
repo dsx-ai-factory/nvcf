@@ -22,9 +22,15 @@
 # Sequence:
 #   1. Undo the recorded containerd configuration edits
 #      (update_containerd_config.py --revert) and check the merged result
-#   2. Stop + disable containersnapd systemd unit
-#   3. Restart containerd to pick up the reverted config, if it still has
+#   2. Restart containerd to pick up the reverted config, if it still has
 #      the containersnap plugin
+#   3. Stop + disable containersnapd systemd unit
+#
+# containerd is restarted before containersnapd stops. The other way round,
+# a revert interrupted between the two (its pod deleted, as happened on a
+# test node) left containerd using a snapshotter that was gone: no pod could
+# start on the node, the revert pod included. In this order every
+# interruption leaves a working node, and a re-run finishes the revert.
 #   4. Remove containersnapd binary, mkfs.erofs binary, systemd unit
 #   5. Empty /run/containersnap (/var/lib/containersnap is kept; see step 5)
 #   6. Remove cached containersnap-installer image (so a fresh install pulls
@@ -75,9 +81,8 @@ log "  containerd edits record: $([ -f $edits_host ] && echo present || echo abs
 log "  /var/lib/containersnap:     $([ -d $state_host ] && echo present || echo absent)"
 
 # 1. Undo the containerd configuration edits, and check containerd's merged
-# configuration no longer names containersnap. This runs before containersnapd
-# stops, so a failed check leaves the node as it was: still served by
-# containersnapd, and containerd not restarted.
+# configuration no longer names containersnap. A failed check leaves the node
+# as it was: still served by containersnapd, and containerd not restarted.
 log "[1/6] reverting the containerd configuration"
 python3 /opt/containersnap/update_containerd_config.py --root /host --revert
 if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
@@ -87,19 +92,7 @@ if ! nsenter $HOST_NS_FLAGS -- containerd config dump \
     exit 1
 fi
 
-# 2. Stop + disable containersnapd
-if nsenter $HOST_NS_FLAGS -- systemctl list-unit-files containersnapd.service >/dev/null 2>&1; then
-    log "[2/6] stopping containersnapd"
-    nsenter $HOST_NS_FLAGS -- systemctl stop containersnapd 2>&1 || \
-        warn "systemctl stop containersnapd returned non-zero (already stopped?)"
-    log "[2/6] disabling containersnapd"
-    nsenter $HOST_NS_FLAGS -- systemctl disable containersnapd 2>&1 || \
-        warn "systemctl disable containersnapd returned non-zero (already disabled?)"
-else
-    log "[2/6] no containersnapd unit found, skipping stop/disable"
-fi
-
-# 3. Restart containerd to load the reverted configuration, only while the
+# 2. Restart containerd to load the reverted configuration, only while the
 # running containerd still has the containersnap plugin: a revert that runs
 # again (an init container retry) must not restart containerd each time.
 #
@@ -114,7 +107,7 @@ containerd_needs_restart() {
     grep -qE '[[:space:]]containersnap[[:space:]]' <<<"$plugins"
 }
 if containerd_needs_restart nsenter $HOST_NS_FLAGS -- ctr plugins ls; then
-    log "[3/6] restarting containerd"
+    log "[2/6] restarting containerd"
     nsenter $HOST_NS_FLAGS -- systemctl restart containerd
     ready=false
     for _ in $(seq 1 30); do
@@ -125,12 +118,24 @@ if containerd_needs_restart nsenter $HOST_NS_FLAGS -- ctr plugins ls; then
         sleep 1
     done
     if $ready; then
-        log "[3/6] containerd responsive"
+        log "[2/6] containerd responsive"
     else
-        warn "[3/6] containerd did not respond within 30s — continuing anyway"
+        warn "[2/6] containerd did not respond within 30s — continuing anyway"
     fi
 else
-    log "[3/6] containerd no longer has the containersnap plugin; not restarting it"
+    log "[2/6] containerd no longer has the containersnap plugin; not restarting it"
+fi
+
+# 3. Stop + disable containersnapd
+if nsenter $HOST_NS_FLAGS -- systemctl list-unit-files containersnapd.service >/dev/null 2>&1; then
+    log "[3/6] stopping containersnapd"
+    nsenter $HOST_NS_FLAGS -- systemctl stop containersnapd 2>&1 || \
+        warn "systemctl stop containersnapd returned non-zero (already stopped?)"
+    log "[3/6] disabling containersnapd"
+    nsenter $HOST_NS_FLAGS -- systemctl disable containersnapd 2>&1 || \
+        warn "systemctl disable containersnapd returned non-zero (already disabled?)"
+else
+    log "[3/6] no containersnapd unit found, skipping stop/disable"
 fi
 
 # 4. Remove binaries + systemd unit

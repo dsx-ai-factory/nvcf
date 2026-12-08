@@ -14,8 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Tests containerd_needs_restart in uninstall-on-host.sh: the check that
-# decides whether revert restarts containerd. A revert on a node once
+# Tests containerd_needs_restart in uninstall-on-host.sh, the check that
+# decides whether revert restarts containerd, and that revert restarts
+# containerd before it stops containersnapd. A revert on a node once
 # skipped the restart while containerd still had the containersnap plugin,
 # so new containers failed to start.
 #
@@ -47,6 +48,16 @@ expect() {
     if containerd_needs_restart "$@"; then got=restart; else got=skip; fi
     if [ "$got" = "$want" ]; then echo "ok   $*: $got"; else echo "FAIL $*: got $got, want $want"; fail=1; fi
 }
+
+# containerd must be restarted before containersnapd stops (see the
+# uninstall-on-host.sh header): compare where each command first appears.
+restart_at=$(grep -n 'systemctl restart containerd' "$here/../uninstall-on-host.sh" | head -1 | cut -d: -f1)
+stop_at=$(grep -n 'systemctl stop containersnapd' "$here/../uninstall-on-host.sh" | head -1 | cut -d: -f1)
+if [ -n "$restart_at" ] && [ -n "$stop_at" ] && [ "$restart_at" -lt "$stop_at" ]; then
+    echo "ok   containerd restarted (line $restart_at) before containersnapd stops (line $stop_at)"
+else
+    echo "FAIL containerd restart (line ${restart_at:-none}) must come before containersnapd stop (line ${stop_at:-none})"; fail=1
+fi
 
 expect restart with_plugin
 expect restart slow_writer

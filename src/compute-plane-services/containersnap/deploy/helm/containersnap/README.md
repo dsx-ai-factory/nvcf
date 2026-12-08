@@ -143,7 +143,7 @@ helm uninstall containersnap -n containersnap
 ```
 
 In revert mode the installer undoes the recorded containerd configuration
-edits, stops containersnapd, restarts containerd, and removes the binary. It
+edits, restarts containerd, stops containersnapd, and removes the binary. It
 keeps `/var/lib/containersnap`: containerd still has records of the
 snapshots in it. Images pulled through containersnap are pulled again under
 overlayfs. See

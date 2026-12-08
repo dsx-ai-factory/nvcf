@@ -55,6 +55,12 @@ die()  { echo "[containersnap-installer] FATAL: $*" >&2; exit 1; }
 # install steps can both use it.
 HOST_NS_FLAGS="--target 1 --mount --uts --ipc --net --pid"
 
+# True when the running containerd has loaded the containersnap plugin.
+plugin_registered() {
+    nsenter $HOST_NS_FLAGS -- ctr plugins ls 2>/dev/null \
+        | grep -E 'containersnap[[:space:]].*[[:space:]]ok([[:space:]]|$)' >/dev/null
+}
+
 # --- Snapshotter-switch race mitigation (generalized) ----------
 #
 # When installation changes the default snapshotter from overlayfs to
@@ -283,6 +289,13 @@ if [ "$state" = INSTALLED_SAME_VERSION ] && ! nsenter $HOST_NS_FLAGS -- containe
     log "containerd's merged configuration no longer uses containersnap; re-applying"
     state=INSTALLED_DIFFERENT_VERSION
 fi
+# An install whose run stopped after the edits but before containerd was
+# reloaded: the files are in place, the running containerd does not use them.
+if [ "$state" = INSTALLED_SAME_VERSION ] && [ "${CONTAINERSNAP_RESTART_CONTAINERD:-true}" = true ] \
+        && ! plugin_registered; then
+    log "the running containerd has not loaded containersnap; re-applying"
+    state=INSTALLED_DIFFERENT_VERSION
+fi
 log "classified state: $state"
 
 case "$state" in
@@ -499,10 +512,6 @@ fi
 # re-register proxy_plugins on reload, which avoids tearing down all
 # the running pod shims. If the containersnap plugin doesn't show up after
 # reload, fall back to a full restart.
-plugin_registered() {
-    nsenter $HOST_NS_FLAGS -- ctr plugins ls 2>/dev/null \
-        | grep -E 'containersnap[[:space:]].*[[:space:]]ok([[:space:]]|$)' >/dev/null
-}
 
 if [ "$CONTAINERSNAP_RESTART_CONTAINERD" = "true" ]; then
     log "host: reloading containerd (SIGHUP) to pick up proxy plugin"

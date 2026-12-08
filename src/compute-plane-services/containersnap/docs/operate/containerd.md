@@ -53,7 +53,12 @@ Install removes every image reference in containerd's `k8s.io` namespace
 once containersnapd serves, so each image is pulled again, through
 containersnap, the next time a pod needs it; running containers keep
 their snapshots. An installer pod that restarts on a node already
-installed at the same version leaves images alone.
+installed at the same version leaves images alone, with two exceptions
+that finish a run that stopped early: if the running containerd has not
+loaded containersnap, the install is applied again (reload, then the
+drop); if `/etc/containerd/containersnap-drop-pending` is present, an
+earlier run switched the snapshotter and stopped before its drop, so the
+drop runs now.
 
 The chart's values (discovery, allow-list, erofs cap, BitTorrent port) are
 listed in its [README](../../deploy/helm/containersnap/README.md).
@@ -96,9 +101,11 @@ On each node, `deploy/installer/uninstall-on-host.sh`:
 1. Undoes the recorded containerd configuration edits and checks that
    containerd's merged configuration no longer names containersnap; if it
    does, stops here with containersnapd still running.
-2. Stops and disables containersnapd.
-3. Restarts containerd if it still has the containersnap plugin, and waits
+2. Restarts containerd if it still has the containersnap plugin, and waits
    for it to answer. A revert that runs again does not restart it again.
+3. Stops and disables containersnapd. This comes after the restart, so a
+   revert stopped at any step leaves containerd with a snapshotter that
+   runs, and the revert pod can start again to finish.
 4. Removes the binary, the unit, the contents of `/run/containersnap`, and
    the cached installer images.
 
