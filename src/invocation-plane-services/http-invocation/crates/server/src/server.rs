@@ -19,7 +19,7 @@ use futures::FutureExt as _;
 use nvcf_invocation_service::profiling::pprof_server;
 use nvcf_invocation_service::telemetry;
 use nvcf_invocation_service::{
-    app::app, metrics, secrets::secret_provider::SecretFileWatcher, settings,
+    app::app_with_worker_streams, metrics, secrets::secret_provider::SecretFileWatcher, settings,
     worker_tls::TlsListener,
 };
 use std::{collections::HashMap, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
@@ -92,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Starting {}...", &project_name);
     tracing::warn!("App settings are: {:?}", config);
 
-    let app = app(config, secrets).await?;
+    let (app, worker_streams) = app_with_worker_streams(config, secrets).await?;
 
     // Start pprof server on a separate port when jemalloc and profiling features are enabled
     #[cfg(all(feature = "jemalloc", feature = "profiling"))]
@@ -106,9 +106,23 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("Started pprof server on port {}", pprof_port);
     }
 
-    let quit_sig = async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::warn!("Caught Ctrl+C! Initiating graceful shutdown.");
+    // Kubernetes stops a pod with SIGTERM. Graceful shutdown stops accepting
+    // connections, but workers call back on new connections, so first keep
+    // serving until no call here waits for a worker. The pod's termination
+    // grace period caps the wait.
+    let quit_sig = async move {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install the SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => tracing::info!("Caught Ctrl+C."),
+            _ = sigterm.recv() => tracing::info!("Caught SIGTERM."),
+        }
+        tracing::info!(
+            pending_callbacks = worker_streams.pending_callbacks(),
+            "Waiting for pending worker callbacks before graceful shutdown."
+        );
+        worker_streams.wait_for_pending_callbacks().await;
+        tracing::info!("No worker callbacks pending. Initiating graceful shutdown.");
     }
     .shared();
 

@@ -22,6 +22,7 @@ use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -236,6 +237,19 @@ impl WorkerStreamService {
     pub fn proxy_address(&self) -> Option<&str> {
         self.properties.proxy_address.as_deref()
     }
+
+    /// Calls on this server still waiting for their worker callback. A
+    /// response token leaves the map when the worker attaches or the call ends.
+    pub fn pending_callbacks(&self) -> usize {
+        self.response_tokens.len()
+    }
+
+    /// Resolves once no call on this server is waiting for a worker callback.
+    pub async fn wait_for_pending_callbacks(&self) {
+        while self.pending_callbacks() > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -398,5 +412,40 @@ mod tests {
             service.self_address(),
             "http://192-168-1-1.service.namespace.svc.cluster.local"
         );
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_pending_callbacks() {
+        let properties = WorkerStreamProperties {
+            self_address: Some("http://example.com".to_string()),
+            ..Default::default()
+        };
+        let service =
+            Arc::new(WorkerStreamService::new(&properties).expect("Should create service"));
+
+        let (waiting_tx, _waiting_rx) = oneshot::channel();
+        let waiting = service.generate_response_token(RequestId::new(), waiting_tx);
+        let (attached_tx, _attached_rx) = oneshot::channel();
+        let attached = service.generate_response_token(RequestId::new(), attached_tx);
+        assert_eq!(service.pending_callbacks(), 2);
+
+        // A call whose worker has attached no longer waits for a callback.
+        service
+            .validate_response_token(attached.token())
+            .expect("token should be valid");
+        assert_eq!(service.pending_callbacks(), 1);
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            service.wait_for_pending_callbacks()
+        )
+        .await
+        .is_err());
+
+        // Dropping the token, as a finished or abandoned call does, ends the wait.
+        drop(waiting);
+        assert_eq!(service.pending_callbacks(), 0);
+        tokio::time::timeout(Duration::from_secs(5), service.wait_for_pending_callbacks())
+            .await
+            .expect("wait should end once no callback is pending");
     }
 }

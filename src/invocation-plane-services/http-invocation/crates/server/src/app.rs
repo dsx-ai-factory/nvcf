@@ -61,6 +61,15 @@ pub async fn app(
     config: AppConfig,
     secrets: Option<Arc<SecretFileWatcher>>,
 ) -> anyhow::Result<Router> {
+    Ok(app_with_worker_streams(config, secrets).await?.0)
+}
+
+/// Same as [`app`], and also returns the worker stream service, so the server
+/// can wait for pending worker callbacks before it shuts down.
+pub async fn app_with_worker_streams(
+    config: AppConfig,
+    secrets: Option<Arc<SecretFileWatcher>>,
+) -> anyhow::Result<(Router, Arc<WorkerStreamService>)> {
     let cors_layer = legacy_cors_layer(&config.cors_allowed_origins)?;
     let baggage_attribute_allowlist = config.server.tracing.baggage_attribute_allowlist.clone();
     let app_state = AppState {
@@ -94,6 +103,7 @@ pub async fn app(
         worker_stream_service: WorkerStreamService::new(&config.worker_stream_properties)?.into(),
         app_config: config.into(),
     };
+    let worker_stream_service = app_state.worker_stream_service.clone();
 
     let trace_layer = TraceLayer::new_for_http()
         .make_span_with(NVCFMakeSpan::new(baggage_attribute_allowlist))
@@ -215,7 +225,7 @@ pub async fn app(
             },
         );
 
-    Ok(host_router)
+    Ok((host_router, worker_stream_service))
 }
 
 async fn handler_404() -> impl IntoResponse {
