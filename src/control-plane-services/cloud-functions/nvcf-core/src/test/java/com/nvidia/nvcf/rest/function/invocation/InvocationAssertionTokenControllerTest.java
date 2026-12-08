@@ -18,6 +18,7 @@ package com.nvidia.nvcf.rest.function.invocation;
 
 import static com.nvidia.nvcf.IntegrationTestConfiguration.MOCK_OAUTH2_TOKEN_SERVER;
 import static com.nvidia.nvcf.configuration.notary.NotaryAuthManagerConfiguration.VALIDITY;
+import static com.nvidia.nvcf.service.azp.AuthorizedPartiesService.AUTHORIZED_WILDCARD_ACCOUNT;
 import static com.nvidia.nvcf.util.TestConstants.SCOPE_INVOKE_FUNCTION;
 import static com.nvidia.nvcf.util.TestConstants.TEST_CLIENT_SUBJECT;
 import static com.nvidia.nvcf.util.TestConstants.TEST_CLIENT_SUBJECT_2;
@@ -415,6 +416,21 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         assertThat(intendedFunctions(response))
                 .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
+    }
+
+    @Test
+    void versionScopedApiKeyKeepsPrivateVersionWhenAnotherVersionIsPublic() {
+        createFunctionVersion(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, OTHER_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        shareFunctionVersion(TEST_FUNCTION_ID, OTHER_VERSION_ID, AUTHORIZED_WILDCARD_ACCOUNT);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response)).contains(
+                new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1));
     }
 
     @Test

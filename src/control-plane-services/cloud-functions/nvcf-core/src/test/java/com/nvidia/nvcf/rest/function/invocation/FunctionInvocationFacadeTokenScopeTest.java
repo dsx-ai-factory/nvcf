@@ -136,6 +136,22 @@ class FunctionInvocationFacadeTokenScopeTest {
     }
 
     @Test
+    void versionScopedKeyKeepsItsVersionsWhenLookupReturnsOtherVersions() {
+        var request = request(new BasicFunctionDto(FUNCTION_A, null));
+        var auth = apiKey(Map.of(FUNCTION_A, VERSION_A1.toString()), false, false);
+        var publicVersion = UUID.randomUUID();
+        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
+                                                       isNull()))
+                .thenReturn(List.of(context(FUNCTION_A, publicVersion)));
+
+        facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
+
+        assertThat(signedFunctions()).containsExactlyInAnyOrder(
+                new BasicFunctionDto(FUNCTION_A, VERSION_A1),
+                new BasicFunctionDto(FUNCTION_A, publicVersion));
+    }
+
+    @Test
     void functionAllowedByWildcardIsSignedAsRequested() {
         var request = request(new BasicFunctionDto(FUNCTION_B, null));
         var auth = apiKey(Map.of(FUNCTION_A, "*"), true, false);

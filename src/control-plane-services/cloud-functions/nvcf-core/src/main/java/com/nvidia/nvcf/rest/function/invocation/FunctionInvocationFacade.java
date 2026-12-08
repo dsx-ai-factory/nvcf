@@ -41,6 +41,7 @@ import com.nvidia.nvcf.service.function.invocation.FunctionInvocationValidationS
 import com.nvidia.nvcf.service.token.client.NotaryClient;
 import jakarta.annotation.Nullable;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -177,9 +178,12 @@ public class FunctionInvocationFacade {
                 scoped.add(function);
                 continue;
             }
-            contexts.forEach(context -> scoped.add(function.toBuilder()
-                    .functionVersionId(context.targetFunction().getFunctionVersionId())
-                    .build()));
+            var versions = new LinkedHashSet<>(
+                    access.allowedVersions().get(functionId).getAllowedVersions());
+            contexts.forEach(context -> versions.add(
+                    context.targetFunction().getFunctionVersionId()));
+            versions.forEach(version -> scoped.add(
+                    function.toBuilder().functionVersionId(version).build()));
         }
         return scoped;
     }
