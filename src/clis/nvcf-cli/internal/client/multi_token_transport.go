@@ -50,7 +50,6 @@ func (m *multiTokenTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	// A caller that sets the credential itself, such as ICMS cluster-group
 	// listing, keeps it: this transport's selection is NVCF API specific.
 	if req.Header.Get("Authorization") != "" {
-		log.Printf("DEBUG: Using caller-provided credential for %s %s", req.Method, req.URL.Path)
 		return m.base.RoundTrip(req)
 	}
 
