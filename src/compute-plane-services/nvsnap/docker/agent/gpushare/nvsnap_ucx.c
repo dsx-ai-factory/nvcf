@@ -264,9 +264,9 @@ struct ux_obj {
 };
 
 static pthread_mutex_t ux_mu = PTHREAD_MUTEX_INITIALIZER;
-static int ux_own[64], ux_n_own;  /* RDMA files UCX opened (see nvsnap_ucx_fds) */
-static int ux_rdma_list(int *out, int max);
-static void ux_own_after(const int *before, int nb);
+static int *ux_own, ux_n_own;  /* RDMA files UCX opened, ascending (see nvsnap_ucx_fds) */
+static int ux_rdma_list(int **out);
+static void ux_own_after(int *before, int nb);
 static struct ux_obj **ux_objs;
 static int ux_n_objs, ux_cap_objs;
 
@@ -861,7 +861,7 @@ API ucs_status_t ucp_init_version(unsigned api_major_version, unsigned api_minor
     char *maker = ux_maker(__builtin_return_address(0));
     start_ctl(); /* "quiesce" must reach a process that uses UCX */
     ux_enter(1);
-    int before[64], nb = ux_rdma_list(before, 64);
+    int *before, nb = ux_rdma_list(&before);
     ucs_status_t s = l->init_version(api_major_version, api_minor_version, params, config, context_p);
     pthread_mutex_lock(&ux_mu);
     ux_own_after(before, nb);
@@ -961,7 +961,7 @@ API ucs_status_t ucp_worker_create(ucp_context_h context, const ucp_worker_param
         ux_leave();
         return UCS_ERR_NO_ELEM;
     }
-    int before[64], nb = ux_rdma_list(before, 64);
+    int *before, nb = ux_rdma_list(&before);
     ucs_status_t s = l->worker_create(UREAL(c, context), params, worker_p);
     pthread_mutex_lock(&ux_mu);
     ux_own_after(before, nb);
@@ -2325,7 +2325,7 @@ int nvsnap_ucx_rebuild(char *reply, size_t n, int hold)
     ucs_status_t s = UCS_OK;
     int nc = 0, nw = 0, nm = 0;
     const char *what = "";
-    int before[64], nb = ux_rdma_list(before, 64);
+    int *before, nb = ux_rdma_list(&before);
     for (int k = 0; s == UCS_OK && k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_CTX && (s = ux_rebuild_ctx(ux_objs[k])) == UCS_OK) nc++;
         else if (s != UCS_OK) what = "context";
@@ -2425,45 +2425,83 @@ int nvsnap_ucx_rebind_line(const char *line)
 
 /* ---- RDMA files UCX opened (left out of "quiesce"'s RDMA check: they go
  * at "release"). Files that appear during a call that opens devices are
- * UCX's; one another thread opens meanwhile is taken for UCX's too, and
- * then fails the dump instead, which rolls the capture back. */
+ * UCX's: the exact difference between the process's RDMA files before and
+ * after it, however many either side holds (tens of NICs: NCCL's alone may
+ * be more than any fixed window). One another thread opens meanwhile is
+ * taken for UCX's too, and then fails the dump instead, which rolls the
+ * capture back; a number another thread closes and UCX gets meanwhile is
+ * not UCX's, and "quiesce" refuses on it. */
 
-static int ux_rdma_list(int *out, int max)
+static int ux_cmp_int(const void *a, const void *b)
+{
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+static int ux_has(const int *v, int n, int x)
+{
+    return n > 0 && bsearch(&x, v, n, sizeof(int), ux_cmp_int) != NULL;
+}
+
+/* The process's RDMA files, ascending, in *out (malloc'd; NULL when none).
+ * -1 (*out NULL) when the file table could not be read through: what was
+ * there is then not known. */
+static int ux_rdma_list(int **out)
 {
     static const size_t dl = sizeof(GPUSHARE_RDMA_DIR) - 1;
     DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
-    int n = 0;
+    int n = 0, cap = 0, *v = NULL, bad = !d;
     char p[300], l[256];
-    for (struct dirent *e; d && (e = readdir(d));) {
+    *out = NULL;
+    errno = 0;
+    for (struct dirent *e; !bad && (e = readdir(d)); errno = 0) {
         if (e->d_name[0] == '.') continue;
         snprintf(p, sizeof(p), GPUSHARE_PROC_SELF "/fd/%s", e->d_name);
-        ssize_t k = readlink(p, l, sizeof(l) - 1);
-        if (k <= 0) continue;
+        ssize_t k;
+        while ((k = readlink(p, l, sizeof(l) - 1)) < 0 && errno == EINTR) {}
+        if (k < 0 && errno == ENOENT) continue;  /* closed since it was listed */
+        if (k <= 0) { bad = 1; break; }
         l[k] = 0;
-        if ((strncmp(l, GPUSHARE_RDMA_DIR, dl) && strcmp(l, GPUSHARE_RDMA_EVENT)) || n >= max) continue;
-        out[n++] = atoi(e->d_name);
+        if (strncmp(l, GPUSHARE_RDMA_DIR, dl) && strcmp(l, GPUSHARE_RDMA_EVENT)) continue;
+        if (n == cap) {
+            int *w = realloc(v, (cap = cap ? 2 * cap : 64) * sizeof(int));
+            if (!w) { bad = 1; break; }
+            v = w;
+        }
+        v[n++] = atoi(e->d_name);
     }
+    if (errno) bad = 1;  /* readdir failed */
     if (d) closedir(d);
+    if (bad) { free(v); return -1; }
+    qsort(v, n, sizeof(int), ux_cmp_int);
+    *out = v;
     return n;
 }
 
-/* ux_mu held, around a call that may open devices. */
-static void ux_own_after(const int *before, int nb)
+/* ux_mu held, after a call that may open devices; before (nb files, from
+ * ux_rdma_list before the call) is freed. UCX's files are then the files
+ * open now that were UCX's or are new: before's are someone else's. A file
+ * that is not open now is not UCX's any more. When now cannot be listed,
+ * none is kept (left in, "quiesce" refuses); when before could not be,
+ * none is added. */
+static void ux_own_after(int *before, int nb)
 {
-    int now[64], nn = ux_rdma_list(now, 64);
-    for (int i = 0; i < nn; i++) {
-        int seen = 0;
-        for (int j = 0; !seen && j < nb; j++) seen = before[j] == now[i];
-        for (int j = 0; !seen && j < ux_n_own; j++) seen = ux_own[j] == now[i];
-        if (!seen && ux_n_own < 64) ux_own[ux_n_own++] = now[i];
-    }
+    int *now, nn = ux_rdma_list(&now), k = 0;
+    for (int i = 0; i < nn; i++)
+        if (ux_has(ux_own, ux_n_own, now[i]) || (nb >= 0 && !ux_has(before, nb, now[i]))) now[k++] = now[i];
+    free(before);
+    free(ux_own);
+    ux_own = now;
+    ux_n_own = k;
 }
 
+/* As nvsnap_ibv_fds: the count of UCX's files, of which the first max are
+ * copied to own. A count above max asks for a larger own. */
 int nvsnap_ucx_fds(int *own, int max)
 {
     pthread_mutex_lock(&ux_mu);
-    int n = ux_n_own < max ? ux_n_own : max;
-    memcpy(own, ux_own, n * sizeof(int));
+    int n = ux_n_own;
+    if (max > 0) memcpy(own, ux_own, (n < max ? n : max) * sizeof(int));
     pthread_mutex_unlock(&ux_mu);
     return n;
 }

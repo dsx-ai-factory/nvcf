@@ -41,6 +41,7 @@ NVSNAP_UCX_HIDDEN int nvsnap_ucx_rebind_line(const char *line);
  * addresses, and their rkeys, under the values the app holds. -1 with
  * "err ..." when one whose peer sent a map cannot be made again. */
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_revive(char *reply, size_t n);
-/* RDMA files UCX opened, which "release" closes. */
+/* RDMA files UCX opened, which "release" closes: their count, of which the
+ * first max are copied to own (as nvsnap_ibv_fds). */
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_fds(int *own, int max);
 #endif

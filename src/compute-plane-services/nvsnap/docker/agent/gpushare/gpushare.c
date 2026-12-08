@@ -1436,18 +1436,43 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
     return bad ? (errno = EIO, -1) : 0;
 }
 
+/* UCX's files (nvsnap_ucx_fds) in *fds (malloc'd; the caller frees it),
+ * however many; their count. -1 (errno set) when no list could be made. */
+static int ucx_rdma_fds(int **fds)
+{
+    *fds = NULL;
+    for (int cap = 64, tries = 0; tries < 8; tries++) {
+        int *a = malloc(cap * sizeof(int));
+        if (!a) return errno = ENOMEM, -1;
+        int n = nvsnap_ucx_fds(a, cap);
+        if (n <= cap) { *fds = a; return n; }
+        free(a);
+        cap = n + 64;  /* UCX may open more meanwhile */
+    }
+    return errno = EAGAIN, -1;
+}
+
 /* -1 (errno set) when the scan could not finish: see rdma_scan. */
 static int rdma_files(int *open, int *mapped, int nccl)
 {
-    int own[RDMA_MAX_OWN], again[RDMA_MAX_OWN];
+    int own[RDMA_MAX_OWN], again[RDMA_MAX_OWN], *all = own, *ucx = NULL, nu = 0;
     int n = nccl ? nccl_rdma_fds(own) : 0;
-    int nu = nccl ? nvsnap_ucx_fds(own + n, RDMA_MAX_OWN - n) : 0;  /* UCX's: "release" closes them */
-    if (rdma_scan(open, mapped, own, n + nu) < 0) return -1;
+    if (nccl) {  /* UCX's, after NCCL's: "release" closes them */
+        if ((nu = ucx_rdma_fds(&ucx)) < 0) return -1;
+        if (nu && !(all = malloc((n + nu) * sizeof(int)))) { free(ucx); errno = ENOMEM; return -1; }
+        if (nu) {
+            memcpy(all, own, n * sizeof(int));
+            memcpy(all + n, ucx, nu * sizeof(int));
+        }
+        free(ucx);
+    }
+    int r = rdma_scan(open, mapped, all, n + nu);
     /* NCCL opened or closed a device meanwhile: a number in the list may
      * have gone to another user. Count them all. */
-    if (n && (nccl_rdma_fds(again) != n || memcmp(own, again, n * sizeof(int))))
-        return rdma_scan(open, mapped, own, 0);
-    return 0;
+    if (!r && n && (nccl_rdma_fds(again) != n || memcmp(own, again, n * sizeof(int))))
+        r = rdma_scan(open, mapped, all, 0);
+    if (all != own) free(all);
+    return r;
 }
 
 /* Hold launches, drain GPU work, and check that "release" can drop every
