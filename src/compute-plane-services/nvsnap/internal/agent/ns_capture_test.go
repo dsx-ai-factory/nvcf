@@ -5,8 +5,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -285,11 +289,13 @@ func TestNamespaceRestoreRefusalIsAFailure(t *testing.T) {
 	}
 }
 
-// Namespace restore keeps no /etc/hosts aliases (addresses are remapped at
-// the IP layer), so a container restart cannot silently strip one. A
-// restart of the restored container after the restore is read as the
+// A restart of the restored container after the restore is read as the
 // engine gone, at once, and ends the whole session: every pod it admitted
-// is deleted so the controllers recreate them cold.
+// is deleted so the controllers recreate them cold. (A namespace restore
+// goes through the group restore, which writes the captured members' names
+// into each placeholder's /etc/hosts, restore_hostnames.go; a restarted
+// container starts cold, from the new namespace's spec, so nothing it
+// needs is lost with it.)
 func TestNamespaceRestoreEndsOnAContainerRestart(t *testing.T) {
 	key := nscapture.RecordKeyPrefix + "abc"
 	restored := time.Now().Add(-time.Minute)
@@ -500,6 +506,41 @@ func TestNSReleaseEdgeSkipsAPodBeingCaptured(t *testing.T) {
 		if capturehold.Settled(p) != want {
 			t.Errorf("%s released=%v, want %v", name, capturehold.Settled(p), want)
 		}
+	}
+}
+
+// The namespace capture judges a restore elsewhere from the host names
+// each member's capture recorded (nscapture.DecideNamespace): the agent's
+// checkpoint result carries them to it.
+func TestNamespaceCheckpointCarriesTheMembersHostNames(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/checkpoint" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req CheckpointRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(CheckpointResult{CheckpointID: "ck-" + req.PodName, ContainerName: "main",
+			HostNames: []string{req.PodName + "-0.svc0.ns.svc.cluster.local", req.PodName + "-0"}})
+	}))
+	defer srv.Close()
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: "InternalIP", Address: u.Hostname()}}}}
+	p := memberPod("a", true, 0)
+	p.Spec.NodeName = "n1"
+	a := &Agent{kubeClient: fake.NewClientset(node, p), config: Config{ListenAddr: ":" + u.Port()}, log: quietLog()}
+	e := &nsEngine{n: &nsCapture{a: a}, log: quietEntry(), containers: map[string]string{}}
+	out, _, err := e.Checkpoint(context.Background(), &nscapture.Plan{Members: []nscapture.Member{{Pod: p}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 || strings.Join(out[0].HostNames, " ") != "a-0.svc0.ns.svc.cluster.local a-0" {
+		t.Fatalf("results %+v", out)
 	}
 }
 

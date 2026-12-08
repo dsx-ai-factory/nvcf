@@ -581,11 +581,39 @@ cannot serve again.
   Only the restored container counts. Init containers, native sidecars and
   other containers start again in the placeholder from the new
   namespace's spec. `nscapture.RestoreNeutral` env never counts:
-  `DYN_PARENT_DGD_K8S_NAMESPACE`, and `GROVE_HEADLESS_SERVICE` outside a
-  multi-pod Grove scaling group. A scaling-group size read from a
-  reference (`valueFrom`) cannot be told to be one pod, so the headless
-  service then counts. v1 judges the same env with the same function
-  (`webhook.kubeDiscoveryExempt`), so v1 also fails closed on such a pod.
+  `DYN_PARENT_DGD_K8S_NAMESPACE` and `GROVE_HEADLESS_SERVICE`. A
+  scaling-group size read from a reference (`valueFrom`) cannot be told,
+  so the headless service then counts. v1 judges the same env with the
+  same function (`webhook.kubeDiscoveryExempt`).
+
+  Names follow the pods. The pods of a multi-pod Grove scaling group
+  reach each other by name under the headless service: a decode gang's
+  `DYNAMO_LEADER_ADDRESS` is
+  `$(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-decode-ldr-0.$(GROVE_HEADLESS_SERVICE)`,
+  passed to vLLM as `--data-parallel-address` and `--master-addr`. Each
+  member's capture records its own names from kubelet's `/etc/hosts`
+  (`<hostname>.<subdomain>.<namespace>.svc.<domain>` and `<hostname>`),
+  and the group restore writes every restored member's captured names,
+  with its new address, into each placeholder's `/etc/hosts` before the
+  processes resume (`agent/restore_hostnames.go`). The namespace restore
+  goes through the same group restore. So a pod name under the headless
+  service (`<label>.<headless service>`, with the kubelet's `$(VAR)`
+  expansion of the pod's labels and name) does not count as naming the
+  namespace (`Dependence.Follows`). At capture, `DecideNamespace` counts
+  it by name unless:
+
+  - each name followed is a captured name of a GPU member, which every
+    restore restores; and
+  - each pod of a multi-pod scaling group (a literal
+    `GROVE_PCSG_TEMPLATE_NUM_PODS` above 1) was captured with its names
+    (`Dependence.Gang`): its peers reach it by them.
+
+  Otherwise a GPU member binds the capture. The headless service on its
+  own, an SRV name under it, or a name built from a reference the kubelet
+  leaves unexpanded still counts by name: those would resolve through
+  DNS in the captured namespace. Members that start cold elsewhere
+  (frontends) are not reached by these names; a restored member that
+  names one binds the capture.
 
   A restore into the captured namespace (the verify restore) restores
   every member. A restore into another namespace treats each member as

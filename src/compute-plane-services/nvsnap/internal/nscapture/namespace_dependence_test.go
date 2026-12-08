@@ -79,6 +79,10 @@ func serviceAccountVolume() corev1.Volume {
 	}}}}
 }
 
+func labelRef(name, label string) corev1.EnvVar {
+	return corev1.EnvVar{Name: name, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.labels['" + label + "']"}}}
+}
+
 func nsFieldRef(name string) corev1.EnvVar {
 	return corev1.EnvVar{Name: name, ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}}
 }
@@ -96,6 +100,8 @@ func TestNamespaceDependence(t *testing.T) {
 		container string // default "main"
 		why       string // "" for none; else a substring
 		byName    bool
+		follows   string // Follows, joined by ","
+		gang      bool
 	}{
 		{name: "nothing", why: ""},
 		{name: "env fieldRef reads it", pod: func(p *corev1.Pod) {
@@ -132,11 +138,54 @@ func TestNamespaceDependence(t *testing.T) {
 			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("NS"))
 			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--etcd=http://etcd.$(NS).svc:2379")
 		}, why: "main: args", byName: true},
-		{name: "env expands a neutral env into a name", pod: func(p *corev1.Pod) {
+		// A pod name under the neutral headless service is a name a
+		// restore can follow: DecideNamespace judges it against the
+		// captured names.
+		{name: "env expands a neutral env into a pod name", pod: func(p *corev1.Pod) {
 			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
 				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
 				corev1.EnvVar{Name: "LEADER", Value: "worker-0.$(GROVE_HEADLESS_SERVICE)"})
+		}, why: "", follows: "worker-0.dsv-0.sr-a.svc.cluster.local"},
+		// The Grove leader's name, made of the pod's labels as the kubelet
+		// expands them, in env and args, with a port.
+		{name: "Grove leader name from labels", pod: func(p *corev1.Pod) {
+			p.Labels = map[string]string{"grove.io/podcliquescalinggroup": "dsv-0-decode", "grove.io/podcliquescalinggroup-replica-index": "0"}
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				labelRef("GROVE_PCSG_NAME", "grove.io/podcliquescalinggroup"), labelRef("GROVE_PCSG_INDEX", "grove.io/podcliquescalinggroup-replica-index"),
+				corev1.EnvVar{Name: GroveScalingGroupSizeEnv, Value: "4"},
+				corev1.EnvVar{Name: "DYNAMO_LEADER_ADDRESS", Value: "$(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-decode-ldr-0.$(GROVE_HEADLESS_SERVICE)"})
+			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--data-parallel-address", "$(DYNAMO_LEADER_ADDRESS)", "--x=tcp://$(DYNAMO_LEADER_ADDRESS):29501")
+		}, why: "", follows: "dsv-0-decode-0-decode-ldr-0.dsv-0.sr-a.svc.cluster.local", gang: true},
+		// Not a pod name: the headless service itself resolves to the
+		// captured namespace's pods.
+		{name: "the headless service itself", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: GroveScalingGroupSizeEnv, Value: "4"})
+			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--peers=$(GROVE_HEADLESS_SERVICE)")
+		}, why: "main: args", byName: true},
+		{name: "an SRV name under the headless service", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: "SRV", Value: "_rpc._tcp.$(GROVE_HEADLESS_SERVICE)"})
+		}, why: "main: SRV", byName: true},
+		{name: "a name the kubelet leaves unexpanded", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: "LEADER", Value: "$(LATER)-0.$(GROVE_HEADLESS_SERVICE)"})
 		}, why: "main: LEADER", byName: true},
+		{name: "a pod name beside another name of the namespace", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: "PEERS", Value: "w-0.$(GROVE_HEADLESS_SERVICE),etcd.sr-a.svc"})
+		}, why: "main: PEERS", byName: true},
+		{name: "a referenced group size: no name follows", pod: func(p *corev1.Pod) {
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: GroveScalingGroupSizeEnv, ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "n"}}},
+				corev1.EnvVar{Name: "LEADER", Value: "w-0.$(GROVE_HEADLESS_SERVICE)"})
+		}, why: "main: GROVE_HEADLESS_SERVICE", byName: true},
 		{name: "an escaped reference is not expanded", pod: func(p *corev1.Pod) {
 			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, nsFieldRef("NS"))
 			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--x=etcd.$$(NS).svc")
@@ -279,6 +328,9 @@ func TestNamespaceDependence(t *testing.T) {
 			if (tc.why == "") != (d.Why == "") || !strings.Contains(d.Why, tc.why) || d.ByName != tc.byName {
 				t.Fatalf("got %+v, want why ~%q byName %v", d, tc.why, tc.byName)
 			}
+			if !d.ByName && (strings.Join(d.Follows, ",") != tc.follows || d.Gang != tc.gang) {
+				t.Fatalf("got %+v, want follows %q gang %v", d, tc.follows, tc.gang)
+			}
 			if NamespaceDependence(p, "", ctr, testRefs).Why != "" {
 				t.Fatalf("no namespace: nothing depends")
 			}
@@ -355,6 +407,38 @@ func groveDecide(t *testing.T, set func(b *captureBed)) Record {
 	return back
 }
 
+// gangNames are the host names of the decode pods of groveGang, as
+// kubelet's /etc/hosts gave them (<hostname>.<subdomain>.<ns>.svc.<domain>
+// and the short hostname).
+func gangNames(b *captureBed) map[string][]string {
+	return map[string][]string{
+		podNamed(b, "dsv-0-decode-q2w8").Name: {"ldr-0.dsv-0.sr-a.svc.cluster.local", "ldr-0"},
+		podNamed(b, "dsv-0-decode-z5c1").Name: {"wkr-0.dsv-0.sr-a.svc.cluster.local", "wkr-0"},
+	}
+}
+
+// groveGang makes the two decode pods a 2-pod Grove scaling group whose
+// leader is ldr-0 (or leader, when set) under the headless service,
+// captured with names (none when nil).
+func groveGang(names func(b *captureBed) map[string][]string, leader string) func(b *captureBed) {
+	if leader == "" {
+		leader = "ldr-0"
+	}
+	return func(b *captureBed) {
+		for _, n := range []string{"dsv-0-decode-q2w8", "dsv-0-decode-z5c1"} {
+			p := podNamed(b, n)
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
+				corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
+				corev1.EnvVar{Name: GroveScalingGroupSizeEnv, Value: "2"},
+				corev1.EnvVar{Name: "DYNAMO_LEADER_ADDRESS", Value: leader + ".$(GROVE_HEADLESS_SERVICE)"})
+			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--data-parallel-address", "$(DYNAMO_LEADER_ADDRESS)")
+		}
+		if names != nil {
+			b.eng.hostNames = names(b)
+		}
+	}
+}
+
 func slotOf(t *testing.T, rec Record, prefix string) int {
 	t.Helper()
 	for i, s := range rec.Slots {
@@ -428,14 +512,27 @@ func TestCaptureDecidesEachMemberForAnotherNamespace(t *testing.T) {
 			p := podNamed(b, "dsv-0-prefill")
 			p.Spec.Containers[0].Args = append(p.Spec.Containers[0].Args, "--etcd=etcd.sr-a.svc:2379")
 		}, registered), bound: "main: args", reg: true},
-		{name: "multi-pod Grove gang stays bound", set: func(b *captureBed) {
-			for _, n := range []string{"dsv-0-decode-q2w8", "dsv-0-decode-z5c1"} {
-				p := podNamed(b, n)
-				p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
-					corev1.EnvVar{Name: "GROVE_HEADLESS_SERVICE", Value: "dsv-0.sr-a.svc.cluster.local"},
-					corev1.EnvVar{Name: GroveScalingGroupSizeEnv, Value: "2"})
-			}
-		}, bound: "GROVE_HEADLESS_SERVICE"},
+		// A multi-pod Grove gang reaches its leader by name under the
+		// headless service: a restore elsewhere follows the names it
+		// can point at the new pods, and only those.
+		{name: "multi-pod Grove gang without captured host names binds", set: groveGang(nil, ""), bound: "captured without its host names"},
+		{name: "multi-pod Grove gang with captured names restores", set: groveGang(gangNames, ""), bound: ""},
+		{name: "a gang member without captured names binds", set: groveGang(func(b *captureBed) map[string][]string {
+			m := gangNames(b)
+			delete(m, podNamed(b, "dsv-0-decode-z5c1").Name)
+			return m
+		}, ""), bound: "captured without its host names"},
+		{name: "a leader name no member was captured with binds", set: groveGang(func(b *captureBed) map[string][]string {
+			m := gangNames(b)
+			delete(m, podNamed(b, "dsv-0-decode-q2w8").Name)
+			m[podNamed(b, "dsv-0-decode-q2w8").Name] = []string{"other-0.dsv-0.sr-a.svc.cluster.local"}
+			return m
+		}, ""), bound: "which no GPU member was captured with"},
+		{name: "a name only a member without GPU state has binds", set: groveGang(func(b *captureBed) map[string][]string {
+			m := gangNames(b)
+			m[podNamed(b, "dsv-0-frontend").Name] = []string{"fe-0.dsv-0.sr-a.svc.cluster.local"}
+			return m
+		}, "fe-0"), bound: "fe-0.dsv-0.sr-a.svc.cluster.local, which no GPU member"},
 		{name: "one-pod Grove scaling group restores", set: func(b *captureBed) {
 			p := podNamed(b, "dsv-0-prefill")
 			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,

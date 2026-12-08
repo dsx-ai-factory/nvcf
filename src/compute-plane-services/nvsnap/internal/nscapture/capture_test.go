@@ -281,8 +281,10 @@ func TestCapturePreflightRefusals(t *testing.T) {
 // worker carries its namespace in GROVE_HEADLESS_SERVICE and
 // DYN_PARENT_DGD_K8S_NAMESPACE, and binding on them kept every such
 // capture from restoring into the function's next deployment. A pod of a
-// multi-pod Grove scaling group still binds: its headless service names
-// the leader it joins.
+// multi-pod Grove scaling group whose host names were not captured still
+// binds: its peers reach it by name, which a restore elsewhere could not
+// point at its new pod (TestCaptureDecidesEachMemberForAnotherNamespace
+// has it restore with them).
 func TestCaptureNamingItsNamespaceRestoresOnlyThere(t *testing.T) {
 	always := corev1.ContainerRestartPolicyAlways
 	for _, tc := range []struct {

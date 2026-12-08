@@ -127,6 +127,8 @@ func TestV1ReferencedGroupSizeNamesTheNamespace(t *testing.T) {
 // (Record.For).
 func TestRealPodsDecidedPerMemberForAnotherNamespace(t *testing.T) {
 	cfg := nscapture.DefaultConfig()
+	// hostNames: pod name -> the host names its capture recorded.
+	var hostNames map[string][]string
 	capture := func(t *testing.T, names []string, set func(map[string]*corev1.Pod), regs map[string]string) nscapture.Record {
 		t.Helper()
 		byName := map[string]*corev1.Pod{}
@@ -155,7 +157,7 @@ func TestRealPodsDecidedPerMemberForAnotherNamespace(t *testing.T) {
 			if p.Name == "alloy" {
 				ctr = "grafana-alloy"
 			}
-			results = append(results, nscapture.MemberResult{CheckpointID: "ck-" + p.Name, Container: ctr, Registrations: regs[p.Name]})
+			results = append(results, nscapture.MemberResult{CheckpointID: "ck-" + p.Name, Container: ctr, Registrations: regs[p.Name], HostNames: hostNames[p.Name]})
 			rec.Slots, rec.Checkpoints = append(rec.Slots, s), append(rec.Checkpoints, "ck-"+p.Name)
 			rec.GPU = append(rec.GPU, nscapture.IsGPUPod(p))
 			rec.Controllers[s.ControllerKey()]++
@@ -179,8 +181,69 @@ func TestRealPodsDecidedPerMemberForAnotherNamespace(t *testing.T) {
 
 	// The platform's utils and storage pods are not members: the
 	// platform recreates them, cold, in every namespace.
-	t.Run("as deployed: the multi-pod decode gang binds", func(t *testing.T) {
-		rec := capture(t, realPods, nil, nil)
+	// The decode gang's leader address as deployed (redacted in the
+	// fixtures): the leader's name under the headless service, made of the
+	// pods' labels.
+	leaderAddress := func(ps map[string]*corev1.Pod) {
+		for _, n := range []string{"decode-leader", "decode-worker"} {
+			for i := range ps[n].Spec.Containers {
+				for j := range ps[n].Spec.Containers[i].Env {
+					if e := &ps[n].Spec.Containers[i].Env[j]; e.Name == "DYNAMO_LEADER_ADDRESS" {
+						e.Value = "$(GROVE_PCSG_NAME)-$(GROVE_PCSG_INDEX)-decode-ldr-0.$(GROVE_HEADLESS_SERVICE)"
+					}
+				}
+			}
+		}
+	}
+	// The names kubelet's /etc/hosts gave each GPU pod (hostname
+	// <clique>-<index>, subdomain the headless service).
+	deployedNames := func() map[string][]string {
+		return map[string][]string{
+			"decode-leader": {"dsv-pd-0-decode-0-decode-ldr-0.dsv-pd-0.sr-a.svc.cluster.local", "dsv-pd-0-decode-0-decode-ldr-0"},
+			"decode-worker": {"dsv-pd-0-decode-0-decode-wkr-0.dsv-pd-0.sr-a.svc.cluster.local", "dsv-pd-0-decode-0-decode-wkr-0"},
+			"prefill":       {"dsv-pd-0-prefill-0.dsv-pd-0.sr-a.svc.cluster.local", "dsv-pd-0-prefill-0"},
+		}
+	}
+	// The gang reaches its leader by name; the group restore points the
+	// captured names at the new pods (agent restore_hostnames.go), so a
+	// restore into the function's next namespace follows them.
+	t.Run("as deployed: the multi-pod decode gang restores elsewhere, its names following its pods", func(t *testing.T) {
+		hostNames = deployedNames()
+		defer func() { hostNames = nil }()
+		rec := capture(t, realPods, leaderAddress, nil)
+		if rec.BoundNamespace != "" {
+			t.Fatalf("bound %q by %q", rec.BoundNamespace, rec.BoundBy)
+		}
+		for _, n := range []string{"decode-leader", "decode-worker", "prefill"} {
+			if d := rec.DependsOn[index(t, rec, n)]; d != "" {
+				t.Fatalf("%s depends %q", n, d)
+			}
+		}
+		if len(rec.ColdElsewhere) != 1 || !strings.Contains(rec.ColdElsewhere[0].Pod, "frontend") {
+			t.Fatalf("cold elsewhere %+v", rec.ColdElsewhere)
+		}
+		v, ok, why := rec.For("sr-b")
+		if !ok || len(v.Slots) != 3 || len(v.LeftOut) != 1 {
+			t.Fatalf("%v %s %s left out %+v", ok, why, nscapture.DescribeSlots(v.Slots), v.LeftOut)
+		}
+	})
+	// Fail closed: a gang member whose names were not captured would keep
+	// its name resolving to the captured namespace.
+	t.Run("the decode leader captured without its host names binds", func(t *testing.T) {
+		hostNames = deployedNames()
+		delete(hostNames, "decode-leader")
+		defer func() { hostNames = nil }()
+		rec := capture(t, realPods, leaderAddress, nil)
+		if rec.BoundNamespace != "sr-a" || !strings.Contains(rec.BoundBy, "decode-leader/main: GROVE_HEADLESS_SERVICE") ||
+			!strings.Contains(rec.BoundBy, "without its host names") {
+			t.Fatalf("bound %q by %q", rec.BoundNamespace, rec.BoundBy)
+		}
+		if _, ok, _ := rec.For("sr-b"); ok {
+			t.Fatal("restorable elsewhere")
+		}
+	})
+	t.Run("no host names captured: the multi-pod decode gang binds", func(t *testing.T) {
+		rec := capture(t, realPods, leaderAddress, nil)
 		if len(rec.Slots) != 4 {
 			t.Fatalf("members %s", nscapture.DescribeSlots(rec.Slots))
 		}

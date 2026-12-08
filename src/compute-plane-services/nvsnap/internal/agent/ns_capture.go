@@ -582,8 +582,11 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 		if dumped == "" {
 			dumped = reqs[i].ContainerName
 		}
+		// HostNames: what a restore elsewhere points at the new pods
+		// (nscapture.DecideNamespace); an agent that does not report them
+		// leaves a multi-pod Grove gang bound to its namespace.
 		out[i] = nscapture.MemberResult{CheckpointID: m.Result.CheckpointID, Container: dumped,
-			Bundle: webhook.PodBundleID(plan.Members[i].Pod)}
+			Bundle: webhook.PodBundleID(plan.Members[i].Pod), HostNames: m.Result.HostNames}
 	}
 	return out, stopped, nil
 }

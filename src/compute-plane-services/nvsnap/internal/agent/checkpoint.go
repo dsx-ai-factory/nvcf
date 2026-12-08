@@ -444,6 +444,12 @@ type CheckpointResult struct {
 	// copy into the checkpoint (captureReplayMounts), whose contents a
 	// restore does not bring back.
 	LargeEmptyDirs []string `json:"largeEmptyDirs,omitempty"`
+	// HostNames are the pod's own names at the capture
+	// (CheckpointMetadata.SourceHostNames): a namespace capture judges
+	// from them whether a restore elsewhere can point the names its
+	// members reach each other by at the new pods
+	// (nscapture.DecideNamespace).
+	HostNames []string `json:"hostNames,omitempty"`
 }
 
 // SkippedResources tracks resources that were intentionally skipped during dump.
@@ -1182,6 +1188,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		CatalogInfo:     &catalog,
 		LargeEmptyDirs:  largeEmptyDirs,
 		IdentityChecked: identityChecked,
+		HostNames:       hostNames,
 		// The reset of the source's outside connections was asked and
 		// done (beginPeerReset): an agent too old to know the request
 		// leaves this false, and the capture's driver fails the capture.

@@ -41,6 +41,10 @@ type MemberResult struct {
 	// placeholder (Record.Registrations); "" when it has none or it could
 	// not be read.
 	Registrations string
+	// HostNames are the pod's own names its /etc/hosts gave it at the
+	// capture, which a group restore points at the new pod; none when
+	// they were not captured.
+	HostNames []string
 }
 
 // CaptureEngine is what the capture needs from the agent.
@@ -632,6 +636,12 @@ func (c *Capturer) captureNotRestored(ctx context.Context, res CaptureResult, pl
 //     Its own watches of the old namespace are refused there, as a v1
 //     restore's are.
 //   - any other GPU member that depends on it binds the capture to ns.
+//   - a member that names pods under its Grove headless service
+//     (Dependence.Follows) depends on ns by name unless each is a captured
+//     name of a GPU member, which a restore points at that member's new
+//     pod; so does a pod of a multi-pod Grove scaling group
+//     (Dependence.Gang) whose own names were not captured, since its peers
+//     reach it by them (namesFollow).
 //   - a member that holds no GPU state starts cold (ColdElsewhere), with
 //     every member of its controller, unless one of them holds GPU state
 //     or another member was a client of one (clients): the restored
@@ -650,8 +660,19 @@ func DecideNamespace(rec *Record, members []Member, ns string, results []MemberR
 	}
 	var cold []string
 	first := map[string]int{}
+	captured := map[string]bool{}
+	for i, m := range members {
+		if m.GPU {
+			for _, n := range results[i].HostNames {
+				captured[n] = true
+			}
+		}
+	}
 	for i, m := range members {
 		deps[i] = NamespaceDependence(m.Pod, ns, results[i].Container, refs)
+		if why := namesFollow(deps[i], results[i], captured); why != "" && !deps[i].ByName {
+			deps[i] = Dependence{Why: why, ByName: true}
+		}
 		d := deps[i]
 		// A kept registration is written again by every restore, the
 		// verify restore into ns included: the restored worker keeps its
@@ -700,6 +721,23 @@ func DecideNamespace(rec *Record, members []Member, ns string, results []MemberR
 	}
 }
 
+// namesFollow says why the names d follows would not reach the restored
+// pods in another namespace: a name that is no GPU member's captured name
+// (captured), or a multi-pod Grove scaling group's pod whose own names r
+// lacks. "" when they would.
+func namesFollow(d Dependence, r MemberResult, captured map[string]bool) string {
+	if d.Gang && len(r.HostNames) == 0 {
+		return r.Container + ": GROVE_HEADLESS_SERVICE: a pod of a multi-pod Grove scaling group captured without its host names, " +
+			"which its peers reach it by: a restore elsewhere could not point them at its new pod"
+	}
+	for _, n := range d.Follows {
+		if !captured[n] {
+			return r.Container + ": names " + n + ", which no GPU member was captured with: a restore elsewhere could not point it at a new pod"
+		}
+	}
+	return ""
+}
+
 // clientsOfDependent says, for each member that holds no GPU state, of a
 // controller with a member that depends on namespace ns in any container
 // (a candidate to start cold in another namespace, DecideNamespace),
@@ -721,7 +759,9 @@ func (c *Capturer) clientsOfDependent(ctx context.Context, plan *Plan, ns string
 		}
 		for _, cs := range [][]corev1.Container{m.Pod.Spec.InitContainers, m.Pod.Spec.Containers} {
 			for _, ct := range cs {
-				if NamespaceDependence(m.Pod, ns, ct.Name, refs).Why != "" {
+				// One that follows names may depend on ns, as
+				// DecideNamespace judges them.
+				if d := NamespaceDependence(m.Pod, ns, ct.Name, refs); d.Why != "" || len(d.Follows) > 0 || d.Gang {
 					dependent[m.Slot.ControllerKey()] = true
 				}
 			}

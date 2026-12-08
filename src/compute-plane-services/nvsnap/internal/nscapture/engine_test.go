@@ -63,6 +63,8 @@ type fakeEngine struct {
 	// (default: its first container).
 	registrations map[string]string
 	dumped        map[string]string
+	// hostNames: pod name -> the host names its Checkpoint result carries.
+	hostNames map[string][]string
 
 	notClaimed bool
 	// commitErr fails CommitRecord; notWritten has it find the record
@@ -253,7 +255,7 @@ func (e *fakeEngine) Checkpoint(_ context.Context, plan *Plan) ([]MemberResult, 
 		if e.noCheckpoint[m.Pod.Name] {
 			id = ""
 		}
-		out[i] = MemberResult{CheckpointID: id, Container: ctr, Bundle: "b1", Registrations: e.registrations[m.Pod.Name]}
+		out[i] = MemberResult{CheckpointID: id, Container: ctr, Bundle: "b1", Registrations: e.registrations[m.Pod.Name], HostNames: e.hostNames[m.Pod.Name]}
 	}
 	return out, e.ckStoppedOK, nil
 }

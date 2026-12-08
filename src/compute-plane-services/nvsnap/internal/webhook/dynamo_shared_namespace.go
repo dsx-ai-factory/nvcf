@@ -179,30 +179,13 @@ func (m *Mutator) asAdmitted(ctx context.Context, pod *corev1.Pod) *corev1.Pod {
 
 // kubeDiscoveryExempt reports env a component that registers through
 // Kubernetes names its namespace in, but that a restored process does not
-// act on: DYN_PARENT_DGD_K8S_NAMESPACE (read by neither Dynamo 1.5.1's
-// runtime nor its vLLM worker), and GROVE_HEADLESS_SERVICE. Such a pod's
-// restore into another instance still registers correctly
-// (kube_discovery.go writes its registration). nscapture.RestoreNeutral
-// judges both, but holds GROVE_HEADLESS_SERVICE against a pod of a
-// multi-pod Grove scaling group, which reaches its leader under a name in
-// that headless service (vLLM's --data-parallel-address). The v1 group
-// restore points the captured instance's names at the new pods (agent
-// restore_hostnames.go), so a reconnect reaches the new leader, not the
-// captured one: here the headless service is exempt at any group size the
-// pod states. A size it reads from a reference (valueFrom) cannot be told,
-// so the pod may not be restored as the group it is: not exempt, and the
-// pod names its namespace (fails closed), as RestoreNeutral has it.
+// act on: nscapture.RestoreNeutral's (DYN_PARENT_DGD_K8S_NAMESPACE, and
+// GROVE_HEADLESS_SERVICE unless the scaling-group size is read from a
+// reference). Such a pod's restore into another instance still registers
+// correctly (kube_discovery.go writes its registration), and the group
+// restore points the captured instance's names, the leader's under the
+// headless service among them, at the new pods (agent
+// restore_hostnames.go).
 func kubeDiscoveryExempt(pod *corev1.Pod, c *corev1.Container, name string) bool {
-	if !kubeDiscoveryComponent(pod) {
-		return false
-	}
-	if name == "GROVE_HEADLESS_SERVICE" {
-		for _, e := range c.Env {
-			if e.Name == nscapture.GroveScalingGroupSizeEnv && e.ValueFrom != nil {
-				return false
-			}
-		}
-		return true
-	}
-	return nscapture.RestoreNeutral(c, name)
+	return kubeDiscoveryComponent(pod) && nscapture.RestoreNeutral(c, name)
 }

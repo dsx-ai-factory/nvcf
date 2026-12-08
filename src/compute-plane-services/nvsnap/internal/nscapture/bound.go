@@ -16,24 +16,117 @@ import (
 // RestoreNeutral reports env of container c that carries its pod's
 // namespace but that a restored process does not act on in a way the
 // namespace changes: DYN_PARENT_DGD_K8S_NAMESPACE (read by neither
-// Dynamo's runtime nor its engine workers), and GROVE_HEADLESS_SERVICE in
-// a pod that is not one of several pods of a Grove scaling group (it names
-// the leader a multi-pod engine joins, which only a restore that points
-// the captured names at the new pods can follow). The v1 webhook judges
-// the same env with this function (webhook kubeDiscoveryExempt).
+// Dynamo's runtime nor its engine workers), and GROVE_HEADLESS_SERVICE. The
+// headless service is the domain of the names the pods of a Grove scaling
+// group reach each other by (a multi-pod engine's leader,
+// <leader>.<headless service>); a group restore points every captured
+// member's names at the new pods (agent restore_hostnames.go), so those
+// names follow the pods. A name under it that the container uses is judged
+// by NamespaceDependence (Dependence.Follows) and DecideNamespace. A
+// scaling-group size read from a reference (valueFrom) cannot be told:
+// the headless service then counts. The v1 webhook judges the same env
+// with this function (webhook kubeDiscoveryExempt).
 func RestoreNeutral(c *corev1.Container, name string) bool {
 	switch name {
 	case "DYN_PARENT_DGD_K8S_NAMESPACE":
 		return true
 	case "GROVE_HEADLESS_SERVICE":
 		for _, e := range c.Env {
-			if e.Name == GroveScalingGroupSizeEnv {
-				return e.ValueFrom == nil && (e.Value == "" || e.Value == "1")
+			if e.Name == GroveScalingGroupSizeEnv && e.ValueFrom != nil {
+				return false
 			}
 		}
 		return true
 	}
 	return false
+}
+
+// groveHeadlessService is c's literal GROVE_HEADLESS_SERVICE when it is
+// RestoreNeutral, "" otherwise, and whether c is a pod of a Grove scaling
+// group of more than one pod (a literal GroveScalingGroupSizeEnv other
+// than "" or "1"): the pods of such a group reach each other by name.
+func groveHeadlessService(c *corev1.Container) (hs string, gang bool) {
+	if !RestoreNeutral(c, "GROVE_HEADLESS_SERVICE") {
+		return "", false
+	}
+	for _, e := range c.Env {
+		switch e.Name {
+		case "GROVE_HEADLESS_SERVICE":
+			if e.ValueFrom == nil {
+				hs = e.Value
+			}
+		case GroveScalingGroupSizeEnv:
+			gang = e.Value != "" && e.Value != "1"
+		}
+	}
+	return hs, gang && hs != ""
+}
+
+// podNameLabel is a DNS label, as a pod's hostname is.
+var podNameLabel = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// nameChar: a byte that may be part of a host name, or of an unexpanded
+// variable reference beside one.
+func nameChar(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' ||
+		strings.IndexByte("-._$(){}", b) >= 0
+}
+
+// followedNames returns s with each pod name under headless service hs
+// (<label>.<hs>, standing alone: not part of a longer name, nor after an
+// unexpanded reference) cut out, and those names. The headless service
+// on its own, or a name under it of another shape (an SRV name, a name
+// with a trailing dot), stays in s.
+func followedNames(s, hs string) (string, []string) {
+	if hs == "" || !strings.Contains(s, hs) {
+		return s, nil
+	}
+	var b strings.Builder
+	var names []string
+	for {
+		i := strings.Index(s, "."+hs)
+		if i < 0 {
+			b.WriteString(s)
+			return b.String(), names
+		}
+		end := i + 1 + len(hs)
+		j := i
+		for j > 0 && (s[j-1] >= 'a' && s[j-1] <= 'z' || s[j-1] >= '0' && s[j-1] <= '9' || s[j-1] == '-') {
+			j--
+		}
+		if podNameLabel.MatchString(s[j:i]) && (j == 0 || !nameChar(s[j-1])) && (end == len(s) || !nameChar(s[end])) {
+			b.WriteString(s[:j])
+			names = append(names, s[j:end])
+		} else {
+			b.WriteString(s[:end])
+		}
+		s = s[end:]
+	}
+}
+
+// fieldRefValue is the value the kubelet gives an env fieldRef of pod
+// (metadata.namespace aside), and whether it is one it gives.
+func fieldRefValue(pod *corev1.Pod, path string) (string, bool) {
+	switch path {
+	case "metadata.name":
+		return pod.Name, true
+	case "metadata.uid":
+		return string(pod.UID), true
+	case "spec.nodeName":
+		return pod.Spec.NodeName, true
+	case "spec.serviceAccountName":
+		return pod.Spec.ServiceAccountName, true
+	case "status.podIP":
+		return pod.Status.PodIP, true
+	case "status.hostIP":
+		return pod.Status.HostIP, true
+	}
+	for prefix, m := range map[string]map[string]string{"metadata.labels": pod.Labels, "metadata.annotations": pod.Annotations} {
+		if strings.HasPrefix(path, prefix+"['") && strings.HasSuffix(path, "']") {
+			return m[path[len(prefix)+2:len(path)-2]], true
+		}
+	}
+	return "", false
 }
 
 // GroveScalingGroupSizeEnv is the env Grove sets to the number of pods of
@@ -54,6 +147,16 @@ type Dependence struct {
 	// (an env fieldRef or a downward-API volume file), as a Dynamo
 	// component reads the namespace it registers in.
 	ByName bool
+	// Follows are the pod names under the container's Grove headless
+	// service (<pod>.<headless service>) through which, and only through
+	// which, it names the namespace where it does not otherwise depend on
+	// it, sorted. A restore elsewhere follows them only when each is the
+	// captured name of a member it restores (DecideNamespace).
+	Follows []string
+	// Gang: the container is a pod of a multi-pod Grove scaling group,
+	// whose peers reach it by its name: a restore elsewhere needs its
+	// captured names to point them at its new pod (DecideNamespace).
+	Gang bool
 }
 
 // Ref is a ConfigMap or Secret as a capture read it.
@@ -99,7 +202,10 @@ type Refs func(kind, name string) (Ref, error)
 // namespace file is the default namespace of the API client it
 // authenticates. Every other container of the pod (init containers, native
 // sidecars, other containers) starts again in the placeholder from the
-// new namespace's spec. RestoreNeutral env never counts.
+// new namespace's spec. RestoreNeutral env never counts, and neither does
+// a pod name under the container's neutral Grove headless service
+// (Dependence.Follows): the kubelet's $(VAR) expansion of the pod's own
+// fields (labels, name) is what makes a Grove leader's name.
 func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Dependence {
 	if ns == "" {
 		return Dependence{}
@@ -112,8 +218,27 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Depen
 	// short namespace may match an unrelated word; the member is then
 	// taken as depending on it.
 	token := regexp.MustCompile(`(^|[^a-z0-9])` + regexp.QuoteMeta(ns) + `([^a-z0-9]|$)`)
-	names := func(s string) bool { return strings.Contains(s, ns) && token.MatchString(s) }
-	byName := func(why string) Dependence { return Dependence{Why: c.Name + ": " + why, ByName: true} }
+	// A pod name under a neutral headless service that names ns does not
+	// count here: it is a name a restore can follow (Follows).
+	hs, gang := groveHeadlessService(c)
+	if !strings.Contains(hs, ns) || !token.MatchString(hs) {
+		hs = ""
+	}
+	follows := map[string]bool{}
+	names := func(s string) bool {
+		if !strings.Contains(s, ns) {
+			return false
+		}
+		rest, fs := followedNames(s, hs)
+		if token.MatchString(rest) {
+			return true
+		}
+		for _, f := range fs {
+			follows[f] = true
+		}
+		return false
+	}
+	byName := func(why string) Dependence { return Dependence{Why: c.Name + ": " + why, ByName: true, Gang: gang} }
 	read := func(kind, name string) (map[string]string, bool, string) {
 		if refs == nil {
 			return nil, false, kind + " " + name + " is not read"
@@ -181,8 +306,15 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Depen
 		case e.ValueFrom.SecretKeyRef != nil:
 			r := e.ValueFrom.SecretKeyRef
 			kind, name, key, optional = "Secret", r.Name, r.Key, r.Optional != nil && *r.Optional
+		case e.ValueFrom.FieldRef != nil:
+			// The pod's own fields: not its namespace, but expanded into
+			// later env and args (a Grove leader's name is made of labels).
+			if v, ok := fieldRefValue(pod, e.ValueFrom.FieldRef.FieldPath); ok {
+				env[e.Name] = v
+			}
+			continue
 		default:
-			continue // the pod's own fields and resources: not its namespace
+			continue // the container's resources: not its namespace
 		}
 		d, _, why := read(kind, name)
 		v, has := d[key]
@@ -207,7 +339,12 @@ func NamespaceDependence(pod *corev1.Pod, ns, container string, refs Refs) Depen
 	} else if why != "" && reads == "" {
 		reads = c.Name + ": " + why
 	}
-	return Dependence{Why: reads}
+	d := Dependence{Why: reads, Gang: gang}
+	for f := range follows {
+		d.Follows = append(d.Follows, f)
+	}
+	sort.Strings(d.Follows)
+	return d
 }
 
 // containerStarted is when container name of pod last started running,
