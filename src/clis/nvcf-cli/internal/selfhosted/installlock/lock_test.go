@@ -30,6 +30,7 @@ import (
 	coordv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8svalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
 
@@ -97,7 +98,7 @@ func TestLockReleasePreservesAPIError(t *testing.T) {
 
 func TestLockAcquireEncodesLeaseNameBoundaries(t *testing.T) {
 	for _, tc := range []struct{ name, key, want string }{
-		{name: "mixed characters", key: "Team_12.--", want: "nvcf-cli-up-team-12---"},
+		{name: "mixed characters", key: "Team_12.--Worker", want: "nvcf-cli-up-team-12---worker"},
 		{name: "length limit", key: strings.Repeat("A", 300), want: "nvcf-cli-up-" + strings.Repeat("a", 241)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,6 +110,7 @@ func TestLockAcquireEncodesLeaseNameBoundaries(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, leases.Items, 1)
 			assert.Equal(t, tc.want, leases.Items[0].Name)
+			assert.Empty(t, k8svalidation.IsDNS1123Subdomain(leases.Items[0].Name))
 		})
 	}
 }

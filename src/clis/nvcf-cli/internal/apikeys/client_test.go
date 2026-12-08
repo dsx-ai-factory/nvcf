@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,6 +32,67 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type failingAPIKeyResponseBody struct{ closed bool }
+
+func (b *failingAPIKeyResponseBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (b *failingAPIKeyResponseBody) Close() error             { b.closed = true; return nil }
+
+type apiKeyFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f apiKeyFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAPIKeyOperationsRejectMalformedRequestURL(t *testing.T) {
+	for name, call := range map[string]func(*Client) error{
+		"list":     func(c *Client) error { _, err := c.ListAPIKeys(context.Background()); return err },
+		"delete":   func(c *Client) error { return c.DeleteAPIKey(context.Background(), "fixture") },
+		"validate": func(c *Client) error { _, err := c.ValidateAPIKey(context.Background(), "fixture"); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := NewClient(&Config{ServiceURL: "://invalid"})
+			require.ErrorContains(t, call(c), "failed to create request")
+		})
+	}
+}
+
+func TestAPIKeyOperationsPreserveTransportAndResponseReadErrors(t *testing.T) {
+	for name, call := range map[string]func(*Client) error{
+		"generate": func(c *Client) error {
+			_, err := c.GenerateAPIKey(context.Background(), "fixture", time.Now().Add(time.Hour), nil)
+			return err
+		},
+		"delete": func(c *Client) error { return c.DeleteAPIKey(context.Background(), "fixture") },
+	} {
+		for _, readFailure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read=%t", name, readFailure), func(t *testing.T) {
+				cause := errors.New("fixture transport failure")
+				body := &failingAPIKeyResponseBody{}
+				calls := 0
+				c := NewClient(&Config{ServiceURL: "http://api.example.invalid", Debug: true, JWTToken: "fixture-token", OwnerID: "fixture-owner"})
+				c.httpClient.Transport = apiKeyFixtureTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if name == "generate" {
+						assert.Equal(t, "Bearer fixture-token", r.Header.Get("Authorization"))
+					} else {
+						assert.Equal(t, "fixture-owner", r.Header.Get("Key-Owner-Id"))
+					}
+					if !readFailure {
+						return nil, cause
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, Request: r}, nil
+				})
+				err := call(c)
+				if readFailure {
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					assert.True(t, body.closed)
+				} else {
+					require.ErrorIs(t, err, cause)
+				}
+				assert.Equal(t, 1, calls)
+			})
+		}
+	}
+}
 
 // captureRequest spins up a test server, calls GenerateAPIKey with the given
 // config and scopes, and returns the parsed request body and the headers the

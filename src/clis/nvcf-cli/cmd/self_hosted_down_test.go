@@ -22,23 +22,116 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/selfhosted"
+	"nvcf-cli/internal/selfhosted/progress"
 	"nvcf-cli/internal/selfhosted/teardown"
 )
+
+func TestDownPhasesEmitFailedFinalForRuntimeAndStackFailures(t *testing.T) {
+	for _, runtimeFailure := range []bool{false, true} {
+		t.Run(fmt.Sprint(runtimeFailure), func(t *testing.T) {
+			oldName, oldAll, oldEnv, oldStack, oldResolver := downClusterName, downAll, selfHostedEnv, selfHostedComputePlaneStack, resolveSelfHostedHelmRuntimeMode
+			t.Cleanup(func() {
+				downClusterName, downAll, selfHostedEnv, selfHostedComputePlaneStack, resolveSelfHostedHelmRuntimeMode = oldName, oldAll, oldEnv, oldStack, oldResolver
+			})
+			downClusterName, downAll, selfHostedEnv, selfHostedComputePlaneStack = "fixture", false, "staging", filepath.Join(t.TempDir(), "absent")
+			cause := errors.New("fixture runtime selection failed")
+			resolveSelfHostedHelmRuntimeMode = func(context.Context) (selfhosted.HelmRuntimeMode, error) {
+				if runtimeFailure {
+					return "", cause
+				}
+				return selfhosted.HelmRuntimeHelm3Legacy, nil
+			}
+			command := &cobra.Command{}
+			command.SetContext(context.Background())
+			sink := &recordingSink{}
+			err := runDownPhases(command, context.Background(), sink, time.Now())
+			if runtimeFailure {
+				require.ErrorIs(t, err, cause)
+			} else {
+				require.ErrorContains(t, err, "resolve stack")
+			}
+			finals := 0
+			for _, event := range sink.events {
+				if final, ok := event.(progress.Final); ok {
+					finals++
+					assert.False(t, final.Success)
+				}
+			}
+			assert.Equal(t, 1, finals)
+		})
+	}
+}
+
+func TestNamedClusterDownPreservesLocalControlPlaneCheckFailure(t *testing.T) {
+	previous, previousEnv := downControlPlaneInstalled, selfHostedEnv
+	t.Cleanup(func() { downControlPlaneInstalled, selfHostedEnv = previous, previousEnv })
+	selfHostedEnv = "local"
+	cause := errors.New("fixture release listing denied")
+	downControlPlaneInstalled = func(context.Context, string) (bool, error) { return false, cause }
+	err := runDownNamedClusterPhases(&cobra.Command{}, context.Background(), &recordingSink{}, selfhosted.HelmRuntimeHelm3Legacy)
+	require.ErrorIs(t, err, cause)
+}
+
+func TestDownAllPlanAndUninstallSinkRemainReadOnly(t *testing.T) {
+	previous := downAll
+	downAll = true
+	t.Cleanup(func() { downAll = previous })
+	sink := &recordingSink{}
+	require.NoError(t, runDownPlanOnly(context.Background(), sink, time.Now()))
+	require.Len(t, sink.events, 2)
+	final, ok := sink.events[1].(progress.Final)
+	require.True(t, ok)
+	assert.True(t, final.PlanOnly)
+	assert.True(t, final.Success)
+	noop := uninstallNoopSink{}
+	require.NoError(t, noop.Emit(context.Background(), final))
+	require.NoError(t, noop.Close())
+}
+
+func TestControlPlaneDownPreservesHelmfileProcessFailure(t *testing.T) {
+	previousStack := selfHostedControlPlaneStack
+	t.Cleanup(func() { selfHostedControlPlaneStack = previousStack })
+	selfHostedControlPlaneStack = writeComputePlaneStack(t)
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "helmfile"), []byte("#!/bin/sh\nexit 9\n"), 0o700))
+	t.Setenv("PATH", bin)
+	command := &cobra.Command{}
+	command.SetOut(&bytes.Buffer{})
+	command.SetErr(&bytes.Buffer{})
+	err := runDownControlPlane(command, context.Background(), &recordingSink{}, selfhosted.HelmRuntimeHelm3Legacy)
+	require.ErrorContains(t, err, "helmfile destroy control-plane")
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 9, exit.ExitCode())
+}
+
+func TestRegisterValuesReadTopLevelAccount(t *testing.T) {
+	stack := t.TempDir()
+	file := legacyRegisterValuesPath(stack, "fixture")
+	require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o700))
+	require.NoError(t, os.WriteFile(file, []byte("ncaID: fixture-account\n"), 0o600))
+	got, err := readRegisterValuesYAML(stack, "fixture")
+	require.NoError(t, err)
+	assert.Equal(t, "fixture-account", got.NCAID)
+}
 
 // resetDownFlags restores down command flag vars to their zero values between
 // tests that share rootCmd.

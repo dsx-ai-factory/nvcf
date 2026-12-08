@@ -31,6 +31,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStackResolversPreserveUnavailableCacheDirectory(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	_, err := resolveGit(context.Background(), "file:///fixture", "")
+	require.ErrorContains(t, err, "resolving cache dir")
+	_, err = ResolveStack(context.Background(), StackOptions{Source: "oci://registry.example.invalid/stack:v1"})
+	require.ErrorContains(t, err, "resolving cache dir")
+	assert.Empty(t, ExtractedOCIStack("oci://registry.example.invalid/stack:v1"))
+}
+
+func TestGitStackResolverPreservesBlockedParentCache(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "blocked-cache")
+	require.NoError(t, os.WriteFile(cache, []byte("fixture"), 0o600))
+	_, err := resolveGit(context.Background(), "file:///fixture", cache)
+	require.Error(t, err)
+	var pathErr *os.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "mkdir", pathErr.Op)
+}
+
 func TestResolveStack_LocalPath_HappyPath(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "helmfile.d"), 0o755))

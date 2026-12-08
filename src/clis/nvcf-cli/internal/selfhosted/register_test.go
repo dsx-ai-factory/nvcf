@@ -35,9 +35,47 @@ import (
 
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/selfhosted/controlplaneprofile"
+	"nvcf-cli/internal/state"
 
 	"k8s.io/client-go/rest"
 )
+
+func TestClusterClientWrappersAndMalformedGRPCTarget(t *testing.T) {
+	previous := viper.GetViper()
+	previousState := state.DefaultStateManager
+	viper.Reset()
+	t.Setenv("HOME", t.TempDir())
+	state.DefaultStateManager = state.NewStateManager()
+	t.Cleanup(func() { *viper.GetViper() = *previous; state.DefaultStateManager = previousState })
+	for _, key := range []string{"NVCF_TOKEN", "NVCF_API_KEY", "NVCF_OAUTH2_CLIENT_ID", "NVCF_OAUTH2_CLIENT_SECRET", "NVCF_OAUTH2_TOKEN_ENDPOINT", "NVCF_GRPC_URL", "NVCF_BASE_GRPC_URL"} {
+		t.Setenv(key, "")
+	}
+	viper.Set("token", "fixture-configured")
+	viper.Set("base_http_url", "http://api.example.invalid")
+	viper.Set("grpc_url", "127.0.0.1:1")
+	for _, override := range []string{"", "fixture-override"} {
+		var c ClusterClient
+		var err error
+		if override == "" {
+			c, err = NewClusterClient("")
+		} else {
+			c, err = NewClusterClientWithToken("http://sis.example.invalid", override)
+		}
+		require.NoError(t, err)
+		adapter := c.(*clusterClientAdapter)
+		if override == "" {
+			assert.Equal(t, "http://api.example.invalid", adapter.sisURL)
+		} else {
+			assert.Equal(t, override, adapter.cfg.Token)
+		}
+		require.NoError(t, adapter.Close())
+	}
+	viper.Set("grpc_url", "%")
+	c, err := NewClusterClient("")
+	require.Nil(t, c)
+	require.ErrorContains(t, err, "failed to create client")
+	assert.ErrorContains(t, err, "invalid URL escape")
+}
 
 type fakeClusterClient struct {
 	registerCalls int
@@ -496,4 +534,58 @@ func TestClusterClientConstructorsUseConfiguredLocalEndpoint(t *testing.T) {
 	viper.Set("api_key", "")
 	_, err = NewClusterClientWithTokenAndTrust(server.URL, "fixture-override", nil)
 	require.Error(t, err, "configuration errors must be returned")
+}
+
+func TestRegistrationFallbackAccountAndExistingClusterFailures(t *testing.T) {
+	for _, mode := range []string{"register error", "list error", "JWKS error"} {
+		t.Run(mode, func(t *testing.T) {
+			calls := []string{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls = append(calls, req.Method)
+				switch req.Method {
+				case http.MethodPost:
+					assert.Equal(t, "/v1/accounts/fixture-nca/clusters", req.URL.Path)
+					if mode == "register error" {
+						http.Error(w, "fixture registration unavailable", 503)
+					} else {
+						http.Error(w, "already exists", 409)
+					}
+				case http.MethodGet:
+					if mode == "list error" {
+						http.Error(w, "fixture list unavailable", 503)
+					} else {
+						_, _ = w.Write([]byte(`[{"clusterName":"fixture-cluster","clusterId":"existing","clusterGroupId":"group"}]`))
+					}
+				case http.MethodPut:
+					http.Error(w, "fixture JWKS unavailable", 503)
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+					w.WriteHeader(500)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			cfg := &client.Config{AuthType: client.AuthTypeBearer, Token: "fixture-token", ClientID: "fixture-nca", BaseHTTPURL: srv.URL, BaseGRPCURL: "127.0.0.1:1", DefaultTimeout: time.Second}
+			inner, err := client.NewClient(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, inner.Close()) })
+			adapter := &clusterClientAdapter{inner: inner, sisURL: srv.URL, cfg: cfg}
+			got, err := adapter.RegisterCluster(context.Background(), RegisterRequest{ClusterName: "fixture-cluster", JWKS: `{"keys":[]}`})
+			require.Nil(t, got)
+			require.ErrorContains(t, err, "503")
+			want := []string{"POST"}
+			if mode == "list error" {
+				want = append(want, "GET")
+			}
+			if mode == "JWKS error" {
+				want = append(want, "GET", "PUT")
+			}
+			assert.Equal(t, want, calls)
+		})
+	}
+}
+func TestCurrentKubeContextRejectsMalformedConfiguration(t *testing.T) {
+	path := t.TempDir() + "/config"
+	require.NoError(t, os.WriteFile(path, []byte("not: [yaml"), 0600))
+	t.Setenv("KUBECONFIG", path)
+	assert.Empty(t, currentKubeContextName())
 }

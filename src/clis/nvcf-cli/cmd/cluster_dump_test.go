@@ -20,6 +20,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,6 +39,49 @@ import (
 
 	"nvcf-cli/internal/clusterdump"
 )
+
+func TestDumpCollectorRejectsInvalidOptionsAndCertificateAuthority(t *testing.T) {
+	oldControl, oldCompute, oldOnly, oldInclude, oldRedact := dumpControlPlaneCtx, dumpComputePlaneCtx, dumpComputeOnly, dumpInclude, dumpRedact
+	t.Cleanup(func() {
+		dumpControlPlaneCtx, dumpComputePlaneCtx, dumpComputeOnly, dumpInclude, dumpRedact = oldControl, oldCompute, oldOnly, oldInclude, oldRedact
+	})
+	dumpInclude = []string{"invalid-section"}
+	_, err := newDumpCollector()
+	require.Error(t, err)
+	dumpInclude = []string{" ", "logs"}
+	dumpRedact = clusterdump.RedactSecrets
+	options, err := dumpOptionsFromFlags()
+	require.NoError(t, err)
+	assert.True(t, options.Has(clusterdump.SectionLogs))
+	file := filepath.Join(t.TempDir(), "kubeconfig")
+	body := "apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: https://127.0.0.1:1\n    certificate-authority-data: " + base64.StdEncoding.EncodeToString([]byte("invalid PEM")) + "\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n"
+	require.NoError(t, os.WriteFile(file, []byte(body), 0o600))
+	t.Setenv("KUBECONFIG", file)
+	for _, compute := range []bool{false, true} {
+		dumpComputeOnly = compute
+		dumpControlPlaneCtx, dumpComputePlaneCtx = "fixture", "fixture"
+		_, err = loadDumpCollector()
+		want := "build control-plane kube client"
+		if compute {
+			want = "build compute-plane kube client"
+		}
+		require.ErrorContains(t, err, want)
+	}
+	dumpComputeOnly, dumpComputePlaneCtx = true, "missing"
+	_, err = loadDumpCollector()
+	require.ErrorContains(t, err, "build compute-plane rest config")
+}
+
+func TestDumpBundleReportsArchiveEncodingFailure(t *testing.T) {
+	previous := dumpBundle
+	t.Cleanup(func() { dumpBundle = previous })
+	dumpBundle = filepath.Join(t.TempDir(), "bundle.tar.gz")
+	command := &cobra.Command{}
+	command.SetOut(&bytes.Buffer{})
+	err := writeDump(command, clusterdump.Dump{CollectedAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)})
+	require.ErrorContains(t, err, "write bundle archive")
+	assert.ErrorContains(t, err, "year outside of range")
+}
 
 // fakeDumpCollector is a test double for dumpCollector.
 type fakeDumpCollector struct {

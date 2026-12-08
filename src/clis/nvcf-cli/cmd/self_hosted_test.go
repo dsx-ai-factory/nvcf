@@ -30,6 +30,31 @@ import (
 	"nvcf-cli/internal/selfhosted/progress"
 )
 
+func TestLocalEndpointDerivationRejectsMalformedAddresses(t *testing.T) {
+	for _, value := range []string{"http://[", "relative-path"} {
+		assert.Equal(t, value, deriveSiblingHTTPServiceURL(value, "sis"))
+		assert.Equal(t, value, deriveNATSURL(value))
+		_, ok := localEndpointDefaultsFromICMSURL(value)
+		assert.False(t, ok)
+	}
+}
+
+func TestLocalEndpointDefaultsHonorExplicitNATSOverride(t *testing.T) {
+	t.Setenv("NVCF_NATS_URL", "nats://fixture.example.invalid:4222")
+	assert.Equal(t, "nats://fixture.example.invalid:4222", resolveNATSURL("", "http://sis.example.invalid"))
+	endpoints := resolveNVCAEndpointValues("local", "", "", "http://sis.example.invalid", "")
+	assert.Equal(t, "nats://fixture.example.invalid:4222", endpoints.NATSURL)
+	original := selfHostedEnv
+	t.Cleanup(func() { selfHostedEnv = original })
+	selfHostedEnv = "staging"
+	t.Setenv("API_KEYS_SERVICE_URL", "keep-fixture")
+	applyLocalEndpointDefaults("http://sis.localhost")
+	assert.Equal(t, "keep-fixture", os.Getenv("API_KEYS_SERVICE_URL"))
+	t.Setenv("CLI_FIXTURE_EMPTY_DEFAULT", "original")
+	setEnvDefault("CLI_FIXTURE_EMPTY_DEFAULT", "")
+	assert.Equal(t, "original", os.Getenv("CLI_FIXTURE_EMPTY_DEFAULT"))
+}
+
 func TestSelfHosted_RegisteredOnRoot(t *testing.T) {
 	cmd, _, err := rootCmd.Find([]string{"self-hosted"})
 	assert.NoError(t, err)

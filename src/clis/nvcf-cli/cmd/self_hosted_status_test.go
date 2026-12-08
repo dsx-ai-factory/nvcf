@@ -26,16 +26,54 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"nvcf-cli/internal/selfhosted/progress"
 )
+
+type failingStatusCollector struct {
+	cause error
+	calls int
+}
+
+func (c *failingStatusCollector) Collect(context.Context, progress.EventSink) error {
+	c.calls++
+	return c.cause
+}
+
+type lifecycleStatusSink struct {
+	recordingSink
+	starts, closes int
+}
+
+func (s *lifecycleStatusSink) Start()       { s.starts++ }
+func (s *lifecycleStatusSink) Close() error { s.closes++; return nil }
+
+func TestStatusLoopStartsAndClosesRendererWhenCollectionFails(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		name := "once"
+		if watch {
+			name = "watch"
+		}
+		t.Run(name, func(t *testing.T) {
+			cause := errors.New("fixture status collection failed")
+			collector := &failingStatusCollector{cause: cause}
+			sink := &lifecycleStatusSink{}
+			require.ErrorIs(t, runStatusLoop(context.Background(), collector, sink, watch, time.Second), cause)
+			assert.Equal(t, 1, collector.calls)
+			assert.Equal(t, 1, sink.starts)
+			assert.Equal(t, 1, sink.closes)
+		})
+	}
+}
 
 // resetStatusFlags restores status command flag vars between tests.
 func resetStatusFlags(t *testing.T) {
@@ -269,4 +307,35 @@ func TestDefaultStatusCollectorFactoryLocalConfiguration(t *testing.T) {
 	selfHostedControlPlaneContext = "missing"
 	_, err = newStatusCollector("cluster", "account", "")
 	require.ErrorContains(t, err, "control-plane")
+}
+
+func TestDefaultStatusCollectorRejectsSISConfigurationBeforeRequests(t *testing.T) {
+	for _, mode := range []string{"missing authentication", "malformed gRPC target"} {
+		t.Run(mode, func(t *testing.T) {
+			isolateViperConfig(t)
+			configureAdminTest(t, "http://127.0.0.1:1")
+			previousControl, previousCompute := selfHostedControlPlaneContext, selfHostedComputePlaneContext
+			t.Cleanup(func() {
+				selfHostedControlPlaneContext, selfHostedComputePlaneContext = previousControl, previousCompute
+			})
+			config := filepath.Join(t.TempDir(), "kubeconfig")
+			require.NoError(t, os.WriteFile(config, []byte("apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: http://127.0.0.1:1\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n"), 0o600))
+			t.Setenv("KUBECONFIG", config)
+			selfHostedControlPlaneContext, selfHostedComputePlaneContext = "fixture", ""
+			want := "load client config:"
+			if mode == "missing authentication" {
+				for _, key := range []string{"token", "api_key", "oauth2_client_id", "oauth2_client_secret", "oauth2_token_endpoint"} {
+					viper.Set(key, "")
+					t.Setenv("NVCF_"+strings.ToUpper(key), "")
+				}
+			} else {
+				viper.Set("grpc_url", "%")
+				t.Setenv("NVCF_GRPC_URL", "%")
+				want = "build SIS client:"
+			}
+			collector, err := newStatusCollector("cluster", "account", "")
+			require.ErrorContains(t, err, want)
+			assert.Nil(t, collector)
+		})
+	}
 }

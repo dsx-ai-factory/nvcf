@@ -20,12 +20,7 @@ package cmd
 import (
 	"encoding/json"
 	"errors"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/protobuf/types/known/structpb"
 	"net"
-	"nvcf-cli/internal/client"
-	"nvcf-cli/internal/state"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -35,7 +30,72 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	"nvcf-cli/internal/client"
+	"nvcf-cli/internal/state"
 )
+
+func TestInvokeCommandRunsNativeGRPCAgainstLocalFixture(t *testing.T) {
+	isolateViperConfig(t)
+	configureAdminTest(t, "http://api.example.invalid")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	received := make(chan metadata.MD, 1)
+	response, err := structpb.NewStruct(map[string]any{"result": "fixture"})
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		request := &structpb.Struct{}
+		if err := stream.RecvMsg(request); err != nil {
+			return err
+		}
+		md, _ := metadata.FromIncomingContext(stream.Context())
+		received <- md
+		return stream.SendMsg(response)
+	}))
+	t.Cleanup(func() { server.Stop(); _ = listener.Close() })
+	go func() { _ = server.Serve(listener) }()
+	viper.Set("grpc_url", listener.Addr().String())
+	t.Setenv("NVCF_GRPC_URL", listener.Addr().String())
+	GetStateManagerForCurrentCommand().SetTokens("fixture-admin", "fixture-api-key", time.Time{}, time.Time{})
+	require.NoError(t, SaveStateForCurrentCommand())
+	previous := invokeFlags
+	t.Cleanup(func() { invokeFlags = previous })
+	invokeFlags.useGRPC = true
+	invokeFlags.inputFile = filepath.Join(t.TempDir(), "invoke.json")
+	require.NoError(t, os.WriteFile(invokeFlags.inputFile, []byte(`{"functionId":"function","versionId":"version","grpcPlaintext":true,"timeout":2,"requestBody":{"message":"fixture"}}`), 0o600))
+	var runErr error
+	output := captureStdout(t, func() { runErr = runInvoke(&cobra.Command{}, nil) })
+	require.NoError(t, runErr)
+	require.Contains(t, output, "fixture")
+	select {
+	case md := <-received:
+		require.Equal(t, []string{"Bearer fixture-api-key"}, md.Get("authorization"))
+		require.Equal(t, []string{"function"}, md.Get("function-id"))
+		require.Equal(t, []string{"version"}, md.Get("function-version-id"))
+	case <-time.After(2 * time.Second):
+		t.Fatal("local gRPC fixture received no request")
+	}
+}
+
+func TestInvocationOptionsAreAbsentWithoutOverrides(t *testing.T) {
+	require.Nil(t, invokeOptionsFromConfig(&InvokeConfig{}))
+}
+
+func TestInvocationHumanOutputPrefersResponseBody(t *testing.T) {
+	oldJSON := jsonOutput
+	jsonOutput = false
+	t.Cleanup(func() { jsonOutput = oldJSON })
+	response := &client.InvokeFunctionResponse{Status: "fulfilled", ResponseBody: map[string]interface{}{"selected": "body"}, Response: map[string]interface{}{"selected": "fallback"}}
+	var err error
+	output := captureStdout(t, func() { err = outputInvokeResponse(response) })
+	require.NoError(t, err)
+	require.Contains(t, output, `"selected": "body"`)
+	require.NotContains(t, output, "fallback")
+}
 
 func TestInvokeConfigParsesVanityGatewayFromJSON(t *testing.T) {
 	t.Parallel()

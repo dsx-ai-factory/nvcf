@@ -37,6 +37,51 @@ import (
 
 const openBaoTestCertPEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 
+func TestRootTokenRejectsEmptyAndMalformedSecretPayloads(t *testing.T) {
+	for _, tc := range []struct{ name, payload, want string }{
+		{"empty", "", "empty root token retrieved"},
+		{"invalid base64", "!", "failed to decode root token"},
+		{"empty decoded token", "IA==", "empty root token after decoding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\nprintf '%s' '"+tc.payload+"'\n"), 0o700))
+			client := NewClient(&Config{OpenBaoSecretName: "fixture", OpenBaoNamespace: "fixture"}, nil)
+			got, err := client.getOpenBaoRootToken()
+			require.ErrorContains(t, err, tc.want)
+			assert.Empty(t, got)
+		})
+	}
+}
+
+func TestPKIReaderDefaultsNilContextAndRejectsMalformedStatus(t *testing.T) {
+	calls := 0
+	got, err := readPKICertificatePEM(nil, 1, 0, func(ctx context.Context) (pkiCertificateHTTPResponse, error) {
+		calls++
+		require.NotNil(t, ctx)
+		return pkiCertificateHTTPResponse{StatusCode: 200, Body: openBaoTestCertPEM}, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, openBaoTestCertPEM, got)
+	assert.Equal(t, 1, calls)
+	_, err = pkiCertificateHTTPResponseFromOutput(curlHTTPStatusMarker + "invalid")
+	require.ErrorContains(t, err, "parse OpenBao PKI HTTP status")
+}
+
+func TestKubectlOutputRetainsBodyBeforeDeletionAndMetadataOnly(t *testing.T) {
+	client := NewClient(&Config{}, nil)
+	assert.Equal(t, `{"fixture":true}`, client.filterKubectlOutput(`{"fixture":true}pod "fixture" deleted`))
+	marker := curlHTTPStatusMarker + "200"
+	assert.Equal(t, marker, client.filterKubectlOutput("pod \"fixture\" deleted\n"+marker))
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\nprintf '%s' '{\"fixture\":true}'\n"), 0o700))
+	got, err := client.executeKubectlRun(nil, "fixture", []string{"echo", "fixture"})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"fixture":true}`, got)
+}
+
 func TestRootCAPEMFromOpenBaoResponseAcceptsJSONCertificate(t *testing.T) {
 	body, err := json.Marshal(map[string]any{
 		"data": map[string]string{"certificate": openBaoTestCertPEM},

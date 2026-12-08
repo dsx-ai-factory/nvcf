@@ -40,6 +40,48 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestICMSEnrichmentDistinguishesConfigurationAndTokenFailures(t *testing.T) {
+	for _, mode := range []string{"no credentials", "API key only", "invalid gRPC"} {
+		t.Run(mode, func(t *testing.T) {
+			isolateViperConfig(t)
+			configureAdminTest(t, "http://api.example.invalid")
+			want := "invalid URL escape"
+			if mode == "invalid gRPC" {
+				viper.Set("grpc_url", "%")
+				t.Setenv("NVCF_GRPC_URL", "%")
+			} else {
+				for _, key := range []string{"token", "api_key", "oauth2_client_id", "oauth2_client_secret", "oauth2_token_endpoint"} {
+					viper.Set(key, "")
+					t.Setenv("NVCF_"+strings.ToUpper(key), "")
+				}
+				want = "missing authentication credentials"
+				if mode == "API key only" {
+					viper.Set("api_key", "fixture-key")
+					want = "requires NVCF_TOKEN"
+				}
+			}
+			got := enrichStatusFromICMS(&cobra.Command{}, context.Background(), "account", &clusteragent.AgentStatus{ClusterID: "fixture"})
+			require.NotNil(t, got)
+			assert.False(t, got.Available)
+			assert.Contains(t, got.Note, want)
+		})
+	}
+}
+
+func TestAgentStatusRendersAvailableControlPlaneAndRejectsInvalidPhase(t *testing.T) {
+	output := captureStdout(t, func() {
+		printAgentStatus(&clusteragent.AgentStatus{ClusterName: "edge", ControlPlane: &clusteragent.ICMSInfo{Available: true, ClusterStatus: "Ready", NVCAVersion: "1.2.3", NVCALastConnected: "2026-12-08T00:00:00Z"}})
+	})
+	for _, want := range []string{"edge", "Ready", "1.2.3", "2026-12-08T00:00:00Z"} {
+		assert.Contains(t, output, want)
+	}
+	assert.Nil(t, matchICMSCluster([]client.ICMSCluster{{ClusterName: "other"}}, "", "missing"))
+	previous := clusterAgentFlags
+	t.Cleanup(func() { clusterAgentFlags = previous })
+	clusterAgentFlags.phase = "invalid"
+	require.ErrorContains(t, runClusterAgentListFunctions(&cobra.Command{}, nil), "invalid --phase")
+}
+
 func TestMatchICMSCluster(t *testing.T) {
 	clusters := []client.ICMSCluster{
 		{ClusterID: "id-1", ClusterName: "alpha"},

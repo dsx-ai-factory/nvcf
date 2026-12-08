@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,6 +43,67 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
+
+func TestResourceCaptureWarnsOnUnencodableNumericValue(t *testing.T) {
+	object := unstructuredObj("v1", "ConfigMap", "fixture", "invalid-number", map[string]interface{}{"invalid": math.NaN()})
+	dc := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), allCoreListKinds(), object)
+	pc := &PlaneCollector{Dynamic: dc}
+	resources, warnings := pc.collectResourcesIn(context.Background(), []string{"fixture"}, []schema.GroupVersionResource{{Version: "v1", Resource: "configmaps"}})
+	assert.Empty(t, resources)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "marshal configmaps/invalid-number")
+	assert.Contains(t, warnings[0], "NaN")
+}
+
+func TestICMSHelmCapturesOnlyRequestNamespace(t *testing.T) {
+	object := unstructuredObj("v1", "ConfigMap", "helm-request", "settings", map[string]interface{}{"data": map[string]interface{}{"value": "fixture"}})
+	dc := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), allCoreListKinds(), object)
+	pc := &PlaneCollector{Role: RoleControlPlane, Dynamic: dc, Kube: k8sfake.NewSimpleClientset()}
+	resources, logs, warnings := pc.collectICMSHelmCaptures(context.Background(), []ICMSRequestSummary{{Name: "ignored", Type: "container"}, {Name: "helm-request", Type: "helm"}})
+	assert.Empty(t, warnings)
+	assert.Empty(t, logs)
+	require.Len(t, resources, 1)
+	assert.Equal(t, "helm-request", resources[0].Namespace)
+	assert.Equal(t, "settings", resources[0].Name)
+}
+
+func TestRedactAllMasksConfigMapDataAndBinaryData(t *testing.T) {
+	object := unstructuredObj("v1", "ConfigMap", "fixture", "settings", map[string]interface{}{
+		"data": map[string]interface{}{"key": "fixture-secret"}, "binaryData": map[string]interface{}{"binary": "fixture-binary"},
+	})
+	redactObject(object, DumpOptions{Redact: RedactAll})
+	data, _, err := unstructured.NestedStringMap(object.Object, "data")
+	require.NoError(t, err)
+	binary, _, err := unstructured.NestedStringMap(object.Object, "binaryData")
+	require.NoError(t, err)
+	assert.Equal(t, maskValue("fixture-secret"), data["key"])
+	assert.Equal(t, maskValue("fixture-binary"), binary["binary"])
+}
+
+func TestResourceCaptureRequiresDynamicClient(t *testing.T) {
+	pc := &PlaneCollector{Role: RoleControlPlane}
+	resources, warnings, err := pc.collectStackResources(context.Background())
+	require.ErrorContains(t, err, "dynamic client unavailable")
+	assert.Empty(t, resources)
+	assert.Empty(t, warnings)
+}
+
+func TestResourceCaptureSortsNamespacesAndObjectNames(t *testing.T) {
+	var objects []runtime.Object
+	for _, pair := range [][2]string{{"z-namespace", "first"}, {"a-namespace", "z-object"}, {"a-namespace", "a-object"}} {
+		objects = append(objects, &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]interface{}{"namespace": pair[0], "name": pair[1]},
+		}})
+	}
+	dc := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), objects...)
+	pc := &PlaneCollector{Dynamic: dc}
+	rows, warnings := pc.collectResourcesIn(context.Background(), []string{"z-namespace", "a-namespace"}, []schema.GroupVersionResource{{Version: "v1", Resource: "configmaps"}})
+	assert.Empty(t, warnings)
+	require.Len(t, rows, 3)
+	assert.Equal(t, "a-namespace/a-object", rows[0].Namespace+"/"+rows[0].Name)
+	assert.Equal(t, "a-namespace/z-object", rows[1].Namespace+"/"+rows[1].Name)
+	assert.Equal(t, "z-namespace/first", rows[2].Namespace+"/"+rows[2].Name)
+}
 
 func TestDumpOptions(t *testing.T) {
 	assert.False(t, DumpOptions{}.Deep())
@@ -509,4 +571,18 @@ func TestArchiveWriterFailureAndZeroCollectionTime(t *testing.T) {
 	}
 	d := Dump{ControlPlane: &PlaneSnapshot{Context: body.String()}}
 	require.Error(t, RenderArchive(archiveFailureWriter{}, d))
+}
+
+func TestGPUReconciliationSkipsCPUNodesAndSortsDistinctCliques(t *testing.T) {
+	first, second := readyNode("first", 2), readyNode("second", 3)
+	first.Labels = map[string]string{gpuCliqueLabel: "z"}
+	second.Labels = map[string]string{gpuCliqueLabel: "a"}
+	cpu := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "cpu-only"}}
+	pc := &PlaneCollector{Kube: k8sfake.NewSimpleClientset(first, second, cpu), Dynamic: newDynamicFake()}
+	result, warnings := pc.collectGPUReconciliation(context.Background())
+	require.Empty(t, warnings)
+	require.Equal(t, int64(5), result.NodeCapacity)
+	require.Len(t, result.Cliques, 2)
+	assert.Equal(t, "a", result.Cliques[0].Clique)
+	assert.Equal(t, "z", result.Cliques[1].Clique)
 }

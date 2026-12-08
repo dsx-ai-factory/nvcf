@@ -45,6 +45,74 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
+func TestDeploymentValidationPreservesBackendAndRequestListErrors(t *testing.T) {
+	for _, resource := range []string{"nvcfbackends", "icmsrequests"} {
+		t.Run(resource, func(t *testing.T) {
+			v := newFakeValidator(nil, []runtime.Object{validatorBackend("system", "Healthy", 0, 0)}, nil)
+			cause := errors.New("fixture list failure")
+			calls := 0
+			v.dc.(*dynamicfake.FakeDynamicClient).PrependReactor("list", resource, func(k8stesting.Action) (bool, runtime.Object, error) { calls++; return true, nil, cause })
+			got, err := v.ValidateDeployment(context.Background(), "function", "version", ValidateOptions{BackendNS: testBackendNS})
+			if got != nil || !errors.Is(err, cause) {
+				t.Fatalf("validation = %v, error = %v, want wrapped list failure", got, err)
+			}
+			if calls != 1 {
+				t.Fatalf("injected list calls = %d, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestNVCAReadyReplicasDoNotHideFailedVersionProbe(t *testing.T) {
+	v := newFakeValidator(http.DefaultClient, nil, []runtime.Object{validatorNVCADeploy("system", 1, 1)})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got := v.checkNVCAReachable(ctx, &clusterContext{systemNS: "system"}, ValidateOptions{NVCAURL: "http://probe.example.invalid"})
+	if got.Status != CheckFailed || !strings.Contains(got.Message, "GET /version failed") || !strings.Contains(got.Message, "context canceled") {
+		t.Fatalf("check = %+v, want cancelled version probe failure", got)
+	}
+}
+
+func TestPodReadinessFailsWhenNoFunctionInstancesExist(t *testing.T) {
+	got := checkPodReadiness(context.Background(), k8sfake.NewSimpleClientset(), nil, "fixture", nil)
+	if got.Status != CheckFailed || got.Message != "no instances running for this function version" {
+		t.Fatalf("check = %+v", got)
+	}
+}
+
+func TestPodSeverityRejectsImagePullAndRepeatedWaiting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status corev1.ContainerStatus
+		init   bool
+		want   string
+	}{
+		{name: "init pull failure", init: true, status: corev1.ContainerStatus{Name: "init", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull", Message: "fixture denied"}}}, want: "ErrImagePull"},
+		{name: "container pull backoff", status: corev1.ContainerStatus{Name: "worker", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}, want: "ImagePullBackOff"},
+		{name: "last waiting state", status: corev1.ContainerStatus{Name: "worker", RestartCount: podReadinessRestartThreshold, LastTerminationState: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}, want: "last state: CrashLoopBackOff"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{}
+			if tc.init {
+				pod.Status.InitContainerStatuses = []corev1.ContainerStatus{tc.status}
+			} else {
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{tc.status}
+			}
+			message, severity := podReadinessSeverity(pod)
+			if severity != podSeverityFailed || !strings.Contains(message, tc.want) {
+				t.Fatalf("severity = %v, message = %q, want failed containing %q", severity, message, tc.want)
+			}
+		})
+	}
+}
+
+func TestCleanContainerExitWithoutReadyConditionIsNotExempt(t *testing.T) {
+	container := corev1.ContainerStatus{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{StartedAt: metav1.NewTime(time.Now().Add(-time.Minute)), ExitCode: 0}}}
+	if exitedCleanlyAfterPodReady(corev1.PodStatus{}, container) {
+		t.Fatal("missing Ready condition must not qualify as a clean post-readiness exit")
+	}
+}
+
 func newFakeValidator(httpCli *http.Client, dynObjs, k8sObjs []runtime.Object) *k8sValidator {
 	scheme := runtime.NewScheme()
 	gvrToListKind := map[schema.GroupVersionResource]string{
@@ -1018,5 +1086,16 @@ func TestGPUUtilizationWarningThreshold(t *testing.T) {
 				t.Errorf("capacity=%d allocated=%d status=%s want=%s", row.capacity, row.allocated, result.Status, row.want)
 			}
 		})
+	}
+}
+
+func TestDeploymentValidationIgnoresUnrelatedFunctionRequests(t *testing.T) {
+	validator := newFakeValidator(nil, []runtime.Object{validatorBackend(testSystemNS, agentStatusHealthy, 8, 5), icmsWithInstances(testRequestsNS, "unrelated", "other-function", "v1", statusCompleted, nil)}, nil)
+	result, err := validator.ValidateDeployment(context.Background(), "requested-function", "v1", ValidateOptions{BackendNS: testBackendNS})
+	if err == nil || !strings.Contains(err.Error(), "no scheduled function found for function requested-function version v1") {
+		t.Fatalf("error=%v, want missing requested deployment", err)
+	}
+	if result != nil {
+		t.Fatal("unrelated deployment must not satisfy the requested function")
 	}
 }

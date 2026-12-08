@@ -30,6 +30,21 @@ import (
 	"testing"
 )
 
+func TestNewClientRejectsInvalidCertificateAuthorityBeforeConnecting(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "kubeconfig")
+	data := strings.Replace(localCoverageKubeconfig("https://127.0.0.1:1"), "insecure-skip-tls-verify: true", "certificate-authority-data: "+base64.StdEncoding.EncodeToString([]byte("not a PEM certificate")), 1)
+	if err := os.WriteFile(file, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewClient(&ClientConfig{KubeconfigPath: file})
+	if err == nil || !strings.Contains(err.Error(), "failed to create Kubernetes client") || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("client=%v,error=%v;want invalid CA error", c, err)
+	}
+	if c != nil {
+		t.Fatal("invalid CA returned a client")
+	}
+}
+
 func localCoverageKubeconfig(server string) string {
 	return fmt.Sprintf("apiVersion: v1\nkind: Config\nclusters:\n- name: local\n  cluster:\n    server: %s\n    insecure-skip-tls-verify: true\ncontexts:\n- name: fixture\n  context:\n    cluster: local\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user:\n    token: unit-kube-token\n", server)
 }

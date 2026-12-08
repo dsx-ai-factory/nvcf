@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"github.com/spf13/cobra"
 	"os"
 	"path/filepath"
@@ -36,6 +37,49 @@ import (
 	"nvcf-cli/internal/selfhosted/controlplaneprofile"
 	"nvcf-cli/internal/state"
 )
+
+func TestInstallRejectsAmbiguousOrIncompletePlaneSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		control, compute bool
+		want             string
+	}{
+		{name: "neither plane", want: "exactly one"},
+		{name: "both planes", control: true, compute: true, want: "mutually exclusive"},
+		{name: "compute without name", compute: true, want: "requires --cluster-name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetInstallFlags(t)
+			installControlPlane, installComputePlane, installClusterName = tc.control, tc.compute, ""
+			require.ErrorContains(t, runSelfHostedInstall(&cobra.Command{}, nil), tc.want)
+		})
+	}
+}
+
+func TestStackDescriptorPrefersOCIReference(t *testing.T) {
+	assert.Equal(t, "oci://registry.example.invalid/stack:1.0.0", stackDescriptor(&selfhosted.ResolvedStack{OCIRef: "oci://registry.example.invalid/stack:1.0.0", Path: "/fixture/extracted"}))
+	assert.Equal(t, "/fixture/local", stackDescriptor(&selfhosted.ResolvedStack{Path: "/fixture/local"}))
+	require.NoError(t, (discardProgressSink{}).Close())
+}
+
+func TestComputeInstallUsesEnvironmentOverridesAndDefaultIdentity(t *testing.T) {
+	r := newIsolatedUpRun(t)
+	resetInstallFlags(t)
+	installControlPlane, installComputePlane, installClusterName = false, true, "fixture"
+	selfHostedNoApply = true
+	t.Setenv("NCA_ID", "fixture-environment-account")
+	t.Setenv("CLUSTER_REGION", "fixture-environment-region")
+	cc := &fakeClusterClient{resp: &selfhosted.RegisterResponse{ClusterID: "fixture-id", ClusterGroupID: "fixture-group"}}
+	newClusterClientForSelfHosted = func(string) (selfhosted.ClusterClient, error) { return cc, nil }
+	fetchClusterIdentity = func(context.Context, string) (string, string, string, error) {
+		return "https://issuer.example.invalid", `{"keys":[]}`, "", nil
+	}
+	require.NoError(t, runSelfHostedInstall(r.c, nil))
+	assert.Equal(t, 1, cc.registerCalls)
+	assert.Equal(t, "fixture-environment-account", cc.lastRegisterRequest.NCAID)
+	assert.Equal(t, "fixture-environment-region", cc.lastRegisterRequest.Region)
+	assert.Equal(t, "psat", cc.lastRegisterRequest.IdentitySource)
+}
 
 // resetInstallFlags restores the install command flag vars to their zero
 // values between tests that share rootCmd. Cobra parses flags into package-
@@ -491,4 +535,15 @@ func TestInstallCommandPhaseFailuresUseLocalFixtures(t *testing.T) {
 			require.Error(t, runSelfHostedInstall(command, nil), row.mode)
 		})
 	}
+}
+
+func TestClusterIdentityConfigWrapsLoaderFailure(t *testing.T) {
+	previous := loadClusterIdentityConfig
+	t.Cleanup(func() { loadClusterIdentityConfig = previous })
+	cause := fmt.Errorf("fixture identity configuration unavailable")
+	loadClusterIdentityConfig = func() (*client.Config, error) { return nil, cause }
+	got, err := clusterIdentityConfig("fixture-context")
+	require.ErrorIs(t, err, cause)
+	require.ErrorContains(t, err, "loading config for JWKS fetch")
+	assert.Nil(t, got)
 }

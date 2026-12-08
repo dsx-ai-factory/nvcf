@@ -18,6 +18,10 @@ limitations under the License.
 package progress
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
 	"testing"
 	"time"
 
@@ -25,6 +29,68 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRenderersPreserveLogLinesAndPlanOnlyFinal(t *testing.T) {
+	var plain, encoded bytes.Buffer
+	p := NewPlainRenderer(&plain)
+	j := NewJSONLRenderer(&encoded)
+	log := LogLine{Source: "helmfile", Stream: "stderr", Line: "fixture output"}
+	require.Equal(t, eventKind("log_line"), log.kind())
+	require.Equal(t, eventKind("planned"), (Planned{}).kind())
+	for _, event := range []Event{log, Final{PlanOnly: true, Success: true, ClusterGroupID: "group-1"}, nil} {
+		require.NoError(t, p.Emit(context.Background(), event))
+		require.NoError(t, j.Emit(context.Background(), event))
+	}
+	require.Contains(t, plain.String(), "[helmfile] fixture output")
+	require.Contains(t, plain.String(), "plan-only=true success=true")
+	dec := json.NewDecoder(&encoded)
+	var header, entry, final map[string]any
+	require.NoError(t, dec.Decode(&header))
+	require.NoError(t, dec.Decode(&entry))
+	require.NoError(t, dec.Decode(&final))
+	require.Equal(t, "log_line", entry["event"])
+	require.Equal(t, "helmfile", entry["source"])
+	require.Equal(t, "fixture output", entry["line"])
+	require.Equal(t, "group-1", final["clusterGroupId"])
+	require.Equal(t, 0, encoded.Len(), "unknown events must not add JSON records")
+	require.Equal(t, "2h", humanizeSec(7200))
+}
+
+func TestStatusFooterAndNonTerminalSizeFallback(t *testing.T) {
+	require.Equal(t, "header\n", stripPressQFooter("header\n  press q to quit\n"))
+	require.Equal(t, -1, indexOfMarker("short", ""))
+	require.Equal(t, -1, indexOfMarker("short", "longer needle"))
+	file, err := os.CreateTemp(t.TempDir(), "not-a-terminal")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, file.Close()) })
+	require.False(t, isWriterTTY(file))
+	require.Nil(t, detectTerminalSize(file))
+	r := NewStatusOneShotRenderer(file, ModelOpts{})
+	require.NoError(t, r.Close())
+	opts := ttyModelOpts(file, RenderOpts{})
+	require.WithinDuration(t, time.Now().UTC(), opts.NowFunc(), time.Second)
+	t.Setenv("TERM", "dumb")
+	_, kind, err := SelectRenderer(file, RenderOpts{TerminalSize: &Size{Cols: 200, Rows: 60}})
+	require.NoError(t, err)
+	require.Equal(t, RendererPlain, kind)
+}
+
+func TestTTYRendererRepeatedStartAndRunningEmit(t *testing.T) {
+	program := tea.NewProgram(NewModel(ModelOpts{Mode: ModeCheck}), tea.WithInput(nil), tea.WithOutput(&bytes.Buffer{}), tea.WithoutSignalHandler())
+	r := newTTYRendererFor(program)
+	r.Start()
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	r.Start()
+	require.NoError(t, r.Emit(context.Background(), LogLine{Line: "fixture"}))
+	done := make(chan tea.Msg, 1)
+	go func() { done <- tickEvery()() }()
+	select {
+	case msg := <-done:
+		require.IsType(t, tickMsg(time.Time{}), msg)
+	case <-time.After(2 * time.Second):
+		t.Fatal("clock tick did not arrive")
+	}
+}
 
 func TestTTYCancelledUnknownAndClockBoundaryEvents(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

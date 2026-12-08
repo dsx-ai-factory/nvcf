@@ -66,6 +66,7 @@ go_test(
         "render_tty_test.go",
         "select_test.go",
         "sink_test.go",
+        "terminal_linux_test.go",
     ],
     data = glob(["testdata/**"]),
     embed = [":progress"],
@@ -83,6 +84,15 @@ go_test(
         "@io_k8s_apiextensions_apiserver//pkg/client/clientset/clientset/fake",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
         "@io_k8s_apimachinery//pkg/runtime",
+        "@io_k8s_client_go//informers",
         "@io_k8s_client_go//kubernetes/fake",
-    ],
+    ] + select({
+        "@rules_go//go/platform:android": [
+            "@org_golang_x_sys//unix",
+        ],
+        "@rules_go//go/platform:linux": [
+            "@org_golang_x_sys//unix",
+        ],
+        "//conditions:default": [],
+    }),
 )

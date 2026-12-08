@@ -20,7 +20,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -39,7 +42,366 @@ import (
 	"nvcf-cli/internal/clusteragent"
 	"nvcf-cli/internal/selfhosted"
 	"nvcf-cli/internal/selfhosted/controlplaneprofile"
+	"nvcf-cli/internal/state"
 )
+
+func TestFunctionUpdateAndInvokeRejectInvalidInputs(t *testing.T) {
+	isolateViperConfig(t)
+	configureAdminTest(t, "http://api.example.invalid")
+	previousUpdate, previousInvoke := updateFlags, invokeFlags
+	t.Cleanup(func() { updateFlags, invokeFlags = previousUpdate, previousInvoke })
+	input := filepath.Join(t.TempDir(), "empty.json")
+	require.NoError(t, os.WriteFile(input, []byte("{}"), 0o600))
+	updateFlags.inputFile, invokeFlags.inputFile = input, input
+	require.ErrorContains(t, runUpdate(&cobra.Command{}, nil), "function ID is required")
+	require.ErrorContains(t, runInvoke(&cobra.Command{}, nil), "function ID is required")
+	updateFlags.inputFile = ""
+	command := &cobra.Command{}
+	command.Flags().String(llmDefaultPriorityFlag, "", "")
+	require.NoError(t, command.Flags().Set(llmDefaultPriorityFlag, "7"))
+	_, err := loadUpdateConfig(command)
+	require.ErrorContains(t, err, "uint32")
+}
+
+func TestDirectGRPCInvocationRejectsMalformedTarget(t *testing.T) {
+	err := invokeViaGRPCDirect(&client.Config{BaseGRPCURL: "%"}, &state.State{APIKey: "fixture-key"}, &InvokeConfig{})
+	require.ErrorContains(t, err, "failed to connect to gRPC endpoint")
+	assert.ErrorContains(t, err, "invalid URL escape")
+}
+
+func TestVanityRESTInvocationUsesExplicitHostAndPath(t *testing.T) {
+	var host, path string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, path = r.Host, r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"result":"fixture"}`)
+	}))
+	t.Cleanup(server.Close)
+	c, err := client.NewClient(&client.Config{AuthType: client.AuthTypeBearer, Token: "fixture-token", BaseHTTPURL: server.URL, BaseInvokeURL: server.URL, BaseGRPCURL: "127.0.0.1:1"})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+	require.NoError(t, invokeViaREST(context.Background(), c, &InvokeConfig{VanityHost: "gateway.example.invalid", Path: "/infer", RequestBody: map[string]interface{}{"fixture": true}}))
+	assert.Equal(t, "gateway.example.invalid", host)
+	assert.Equal(t, "/infer", path)
+}
+
+// Keep production constructors available after TestMain installs its safe defaults.
+var originalInotifyFactoryForUT = newInotifyProberForSelfHosted
+var originalValidatorFactoryForUT = newClusterValidatorForSelfHosted
+var originalStaleNamespaceFactoryForUT = newStaleNamespaceProberForSelfHosted
+var originalRegistryFactoryForUT = newRegistryCredentialCheckerForSelfHosted
+var originalUpPreflightForUT = runUpPreflight
+
+func TestAdminCommandsRejectMissingTokenAndSecretFile(t *testing.T) {
+	isolateViperConfig(t)
+	configureAdminTest(t, "http://api.example.invalid")
+	previousAccounts, previousSecret := accountUpdateFlags, secretUpdateFlags
+	t.Cleanup(func() { accountUpdateFlags, secretUpdateFlags = previousAccounts, previousSecret })
+	command := newAccountsUpdateTestCmd(t)
+	require.NoError(t, command.Flags().Set("name", "fixture"))
+	viper.Set("token", "")
+	viper.Set("api_key", "fixture-key")
+	require.ErrorContains(t, runAccountsUpdate(command, nil), "admin commands require NVCF_TOKEN")
+	viper.Set("token", "fixture-token")
+	secretUpdateFlags.inputFile = filepath.Join(t.TempDir(), "absent.json")
+	secretUpdateFlags.secretsJSON = ""
+	for _, run := range []func(*cobra.Command, []string) error{runSecretsUpdateFunction, runSecretsUpdateTelemetry} {
+		require.ErrorIs(t, run(&cobra.Command{}, nil), os.ErrNotExist)
+	}
+}
+
+func TestOIDCParsingAndICMSDerivationRejectInvalidURLs(t *testing.T) {
+	require.False(t, supportsDirectOIDCDiscovery("%"))
+	require.False(t, supportsDirectOIDCDiscovery("https:///fixture"))
+	_, err := resolveOIDCJWKSURL("%", "/keys")
+	require.ErrorContains(t, err, "invalid URL escape")
+	_, _, _, err = fetchClusterJWKS(&client.Config{}, "%")
+	require.ErrorContains(t, err, "manual OIDC issuer fetch failed")
+	base := "https://api.fixture.invalid"
+	want, ok := deriveICMSFromAPI(base)
+	require.True(t, ok)
+	require.Equal(t, want, getICMSURL(&cobra.Command{}, &client.Config{BaseHTTPURL: base}))
+}
+
+type adminTokenReadFailure struct{ closed bool }
+
+func (*adminTokenReadFailure) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (b *adminTokenReadFailure) Close() error           { b.closed = true; return nil }
+
+func TestAdminTokenGenerationPreservesTransportAndReadFailures(t *testing.T) {
+	for _, readFailure := range []bool{false, true} {
+		t.Run(fmt.Sprint(readFailure), func(t *testing.T) {
+			isolateViperConfig(t)
+			configureAdminTest(t, "http://api.example.invalid")
+			t.Setenv("api_keys_admin_service_url", "http://keys.example.invalid")
+			viper.Set("api_keys_admin_service_url", "http://keys.example.invalid")
+			previous := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = previous })
+			cause := errors.New("fixture admin-token transport failure")
+			bodies := []*adminTokenReadFailure{}
+			calls := 0
+			http.DefaultTransport = getHTTPStringRoundTripper(func(r *http.Request) (*http.Response, error) {
+				calls++
+				assert.Equal(t, "/v1/admin/keys", r.URL.Path)
+				if !readFailure {
+					return nil, cause
+				}
+				body := &adminTokenReadFailure{}
+				bodies = append(bodies, body)
+				return &http.Response{StatusCode: http.StatusCreated, Header: make(http.Header), Body: body, Request: r}, nil
+			})
+			_, _, err := generateAdminTokenViaAPI(&client.Config{})
+			if readFailure {
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			} else {
+				require.ErrorIs(t, err, cause)
+			}
+			err = runInit(&cobra.Command{}, nil)
+			require.ErrorContains(t, err, "failed to generate admin token")
+			assert.Equal(t, 2, calls)
+			for _, body := range bodies {
+				assert.True(t, body.closed)
+			}
+		})
+	}
+}
+
+func TestInitRetainsAdminTokenExpiration(t *testing.T) {
+	isolateViperConfig(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, `{"value":"fixture-token","expires_at":"2030-01-02T03:04:05Z"}`)
+	}))
+	t.Cleanup(server.Close)
+	configureAdminTest(t, server.URL)
+	t.Setenv("api_keys_admin_service_url", server.URL)
+	viper.Set("api_keys_admin_service_url", server.URL)
+	require.NoError(t, runInit(&cobra.Command{}, nil))
+	require.Equal(t, "fixture-token", GetCurrentState().Token)
+	require.Equal(t, time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC), GetCurrentState().TokenExpiration)
+}
+
+func TestInitConfigReportsFixtureReadResults(t *testing.T) {
+	for _, valid := range []bool{false, true} {
+		t.Run(fmt.Sprint(valid), func(t *testing.T) {
+			isolateViperConfig(t)
+			previousConfig, previousStderr := cfgFile, os.Stderr
+			output, err := os.CreateTemp(t.TempDir(), "stderr")
+			require.NoError(t, err)
+			t.Cleanup(func() { cfgFile, os.Stderr = previousConfig, previousStderr; require.NoError(t, output.Close()) })
+			os.Stderr = output
+			cfgFile = filepath.Join(t.TempDir(), "config.yaml")
+			body := "["
+			if valid {
+				body = "debug: true\n"
+			}
+			require.NoError(t, os.WriteFile(cfgFile, []byte(body), 0o600))
+			initConfig()
+			_, err = output.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+			text, err := io.ReadAll(output)
+			require.NoError(t, err)
+			if valid {
+				assert.Contains(t, string(text), "Using config file:")
+			} else {
+				assert.Contains(t, string(text), "Error reading config file:")
+			}
+		})
+	}
+}
+
+func TestCommandsRejectMissingAuthenticationBeforeOtherInputs(t *testing.T) {
+	for name, run := range map[string]func(*cobra.Command, []string) error{
+		"cluster groups": runClusterList, "cluster register": runClusterRegister, "cluster rotate": runClusterRotate, "cluster delete": runClusterDelete,
+		"deployment get": runDeployGet, "deployment remove": runDeployRemove, "registry list": runListRegistryCredentials, "registry add": runAddRegistryCredential,
+		"registry get": runGetRegistryCredential, "recognized registries": runListRecognizedRegistries, "API key generation": runAPIKeyGenerate,
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateViperConfig(t)
+			configureAdminTest(t, "http://api.example.invalid")
+			for _, key := range []string{"token", "api_key", "oauth2_client_id", "oauth2_client_secret", "oauth2_token_endpoint"} {
+				viper.Set(key, "")
+				t.Setenv("NVCF_"+strings.ToUpper(key), "")
+			}
+			require.ErrorContains(t, run(&cobra.Command{}, []string{"fixture"}), "missing authentication credentials")
+		})
+	}
+}
+
+func TestSelfHostedFactoriesReportInvalidLocalTrust(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "kubeconfig")
+	body := "apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: https://127.0.0.1:1\n    certificate-authority-data: " + base64.StdEncoding.EncodeToString([]byte("invalid PEM")) + "\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n"
+	require.NoError(t, os.WriteFile(file, []byte(body), 0o600))
+	t.Setenv("KUBECONFIG", file)
+	_, err := originalInotifyFactoryForUT("fixture-image")(context.Background(), "fixture")
+	require.ErrorContains(t, err, "building kubernetes client")
+	result := originalValidatorFactoryForUT()(context.Background(), selfhosted.ClusterValidatorParams{KubeContext: "fixture"})
+	require.ErrorContains(t, result.Err, "building kubernetes client")
+	_, err = originalStaleNamespaceFactoryForUT()(context.Background(), "fixture", []string{"fixture"})
+	require.ErrorContains(t, err, "client")
+	checker := originalRegistryFactoryForUT()
+	require.NotNil(t, checker)
+	err = checker(context.Background(), "123456789012.dkr.ecr.us-west-2.amazonaws.com", "fixture", false, false)
+	require.ErrorContains(t, err, "ECR")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Empty(t, originalUpPreflightForUT(ctx, selfhosted.PreflightConfig{LocalOnly: true}))
+}
+
+func TestSelfHostedCommandsRejectConflictingOutputFlags(t *testing.T) {
+	oldJSON, oldPlain := selfHostedJSON, selfHostedPlain
+	t.Cleanup(func() { selfHostedJSON, selfHostedPlain = oldJSON, oldPlain })
+	selfHostedJSON, selfHostedPlain = true, true
+	command := &cobra.Command{}
+	command.SetContext(context.Background())
+	require.ErrorContains(t, runSelfHostedUp(command, nil), "mutually exclusive")
+	command.SetContext(nil)
+	require.ErrorContains(t, runDown(command), "mutually exclusive")
+}
+
+func TestSelfHostedPathAndConfigurationFallbacks(t *testing.T) {
+	isolateViperConfig(t)
+	previousEnv, previousStack := selfHostedEnv, selfHostedComputePlaneStack
+	t.Cleanup(func() { selfHostedEnv, selfHostedComputePlaneStack = previousEnv, previousStack })
+	t.Setenv("NVCF_STACK_ENV", "")
+	t.Setenv("stack_env", "")
+	selfHostedEnv = ""
+	require.Equal(t, "local", resolveStackEnv())
+	require.Empty(t, localStackDir(filepath.Join(t.TempDir(), "absent")))
+	root := filepath.Join(t.TempDir(), "fixture-stack")
+	require.NoError(t, os.Mkdir(root, 0o700))
+	t.Chdir(root)
+	require.Contains(t, checkoutStackDirs("fixture-stack"), root)
+	t.Setenv("cluster_validator_tolerations", "")
+	viper.Set("cluster_validator_tolerations", []string{" ", ",fixture:NoSchedule,"})
+	tolerations, err := configuredValidatorTolerations()
+	require.NoError(t, err)
+	require.Len(t, tolerations, 1)
+	require.Equal(t, "fixture", tolerations[0].Key)
+	viper.Set("fixture_key", " value ")
+	require.Equal(t, "value", configValue("fixture_key"))
+	require.False(t, onNVIDIAHostedNVCF("%"))
+	var output bytes.Buffer
+	printInterruptCleanup(&output, nil)
+	require.Empty(t, output.String())
+}
+
+func TestFunctionAndDeploymentCommandsRejectClientConfigurationBeforeHTTP(t *testing.T) {
+	for name, run := range map[string]func(*cobra.Command, []string) error{
+		"function create": runCreate, "function delete": runDelete, "function invoke": runInvoke, "function update": runUpdate,
+		"deployment create": runDeployCreate, "deployment update": runDeployUpdate,
+	} {
+		for _, badGRPC := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/bad-grpc=%t", name, badGRPC), func(t *testing.T) {
+				isolateViperConfig(t)
+				calls := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(http.StatusInternalServerError) }))
+				t.Cleanup(server.Close)
+				configureAdminTest(t, server.URL)
+				oldCreate, oldDelete, oldInvoke, oldUpdate, oldDeploy, oldDeployUpdate := createFlags, deleteFlags, invokeFlags, updateFlags, deployFlags, deployUpdateFlags
+				t.Cleanup(func() {
+					createFlags, deleteFlags, invokeFlags, updateFlags, deployFlags, deployUpdateFlags = oldCreate, oldDelete, oldInvoke, oldUpdate, oldDeploy, oldDeployUpdate
+				})
+				input := filepath.Join(t.TempDir(), "request.json")
+				require.NoError(t, os.WriteFile(input, []byte(`{"name":"fixture","inferenceUrl":"/infer","inferencePort":8080,"functionId":"function","versionId":"version","requestBody":{},"tags":["fixture"],"gpu":"H100","instanceType":"fixture","minInstances":1,"deploymentSpecifications":[{"gpu":"H100","instanceType":"fixture","minInstances":1,"maxInstances":1}]}`), 0o600))
+				createFlags.inputFile, deleteFlags.inputFile, invokeFlags.inputFile, updateFlags.inputFile, deployFlags.inputFile, deployUpdateFlags.inputFile = input, input, input, input, input, input
+				invokeFlags.useGRPC = false
+				want := "missing authentication credentials"
+				if badGRPC {
+					viper.Set("grpc_url", "%")
+					t.Setenv("NVCF_GRPC_URL", "%")
+					want = "invalid URL escape"
+				} else {
+					for _, key := range []string{"token", "api_key", "oauth2_client_id", "oauth2_client_secret", "oauth2_token_endpoint"} {
+						viper.Set(key, "")
+						t.Setenv("NVCF_"+strings.ToUpper(key), "")
+					}
+				}
+				err := run(&cobra.Command{}, nil)
+				require.ErrorContains(t, err, want)
+				assert.Zero(t, calls)
+			})
+		}
+	}
+}
+
+func TestCommandsRejectMalformedGRPCTargetBeforeHTTP(t *testing.T) {
+	for name, run := range map[string]func(*cobra.Command, []string) error{
+		"function secrets":      runSecretsUpdateFunction,
+		"telemetry secrets":     runSecretsUpdateTelemetry,
+		"function queues":       runQueuesFunction,
+		"version queues":        runQueuesVersion,
+		"cluster groups":        runClusterList,
+		"registry list":         runListRegistryCredentials,
+		"registry add":          runAddRegistryCredential,
+		"recognized registries": runListRecognizedRegistries,
+		"deployment get":        runDeployGet,
+		"deployment remove":     runDeployRemove,
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolateViperConfig(t)
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.WriteHeader(http.StatusInternalServerError) }))
+			t.Cleanup(server.Close)
+			configureAdminTest(t, server.URL)
+			t.Setenv("NVCF_GRPC_URL", "%")
+			viper.Set("grpc_url", "%")
+			oldGet, oldFunction, oldVersion := deployGetFlags, deployRemoveFunctionID, deployRemoveVersionID
+			t.Cleanup(func() {
+				deployGetFlags, deployRemoveFunctionID, deployRemoveVersionID = oldGet, oldFunction, oldVersion
+			})
+			deployGetFlags.functionID, deployGetFlags.versionID = "function", "version"
+			deployRemoveFunctionID, deployRemoveVersionID = "function", "version"
+			err := run(&cobra.Command{}, nil)
+			require.ErrorContains(t, err, "failed to create")
+			assert.ErrorContains(t, err, "invalid URL escape")
+			assert.Zero(t, calls, "invalid gRPC configuration must fail before HTTP")
+		})
+	}
+}
+
+func TestQueueCommandsPreserveHTTPFailuresAndJSONResponse(t *testing.T) {
+	for _, version := range []bool{false, true} {
+		for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+			t.Run(fmt.Sprintf("version=%t/status=%d", version, status), func(t *testing.T) {
+				isolateViperConfig(t)
+				oldFlags, oldJSON := queueFlags, jsonOutput
+				t.Cleanup(func() { queueFlags, jsonOutput = oldFlags, oldJSON })
+				queueFlags.ncaId, queueFlags.functionId, queueFlags.versionId = "account", "function", "version"
+				jsonOutput = true
+				calls := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls++
+					assert.Equal(t, http.MethodGet, r.Method)
+					assert.Contains(t, r.URL.Path, "function")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, `{"functionId":"function","queues":[]}`)
+				}))
+				t.Cleanup(server.Close)
+				configureAdminTest(t, server.URL)
+				var runErr error
+				output := captureStdout(t, func() {
+					if version {
+						runErr = runQueuesVersion(&cobra.Command{}, nil)
+					} else {
+						runErr = runQueuesFunction(&cobra.Command{}, nil)
+					}
+				})
+				if status == http.StatusOK {
+					require.NoError(t, runErr)
+					assert.True(t, json.Valid([]byte(output)), output)
+					assert.Contains(t, output, `"functionId": "function"`)
+				} else {
+					require.ErrorContains(t, runErr, "failed to get queue details")
+					assert.ErrorContains(t, runErr, "503")
+				}
+				assert.Equal(t, 1, calls)
+			})
+		}
+	}
+}
 
 // isolateViperConfig preserves defaults and environment bindings as well as values.
 // These tests mutate the package singleton and must not run in parallel.
@@ -48,6 +410,63 @@ func isolateViperConfig(t *testing.T) {
 	original := viper.GetViper()
 	viper.Reset()
 	t.Cleanup(func() { *viper.GetViper() = *original })
+}
+
+func TestControlPlaneProfileCommandRejectsInvalidModeAndMissingFile(t *testing.T) {
+	oldRequire, oldFile := controlPlaneProfileValidateRequire, controlPlaneProfileValidateFile
+	t.Cleanup(func() { controlPlaneProfileValidateRequire, controlPlaneProfileValidateFile = oldRequire, oldFile })
+	controlPlaneProfileValidateRequire = "unsupported"
+	cmd := &cobra.Command{}
+	cmd.SetOut(io.Discard)
+	require.ErrorContains(t, runControlPlaneProfileValidate(cmd, nil), "--require must be")
+	controlPlaneProfileValidateRequire = ""
+	controlPlaneProfileValidateFile = filepath.Join(t.TempDir(), "missing.yaml")
+	err := runControlPlaneProfileValidate(cmd, nil)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	assert.ErrorContains(t, err, "read control-plane profile")
+	got, err := parseControlPlaneProfileRequireMode("")
+	require.NoError(t, err)
+	assert.Equal(t, controlplaneprofile.RequireAny, got)
+}
+
+func TestControlPlaneProfileExportReportsStackAndWriteFailures(t *testing.T) {
+	for _, mode := range []string{"stack missing", "values malformed"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newIsolatedUpRun(t)
+			if mode == "stack missing" {
+				selfHostedControlPlaneStack = filepath.Join(t.TempDir(), "missing")
+			} else {
+				require.NoError(t, os.WriteFile(filepath.Join(selfHostedControlPlaneStack, "environments", "base.yaml"), []byte("["), 0o600))
+			}
+			err := runControlPlaneProfileExport(r.c, nil)
+			require.Error(t, err)
+			if mode == "stack missing" {
+				assert.ErrorContains(t, err, "missing helmfile.d")
+			} else {
+				assert.ErrorContains(t, err, "writing control-plane profile")
+			}
+		})
+	}
+}
+
+func TestDeleteClientRequiresCredentialsOutsideClusterMode(t *testing.T) {
+	isolateViperConfig(t)
+	configureAdminTest(t, "http://api.example.invalid")
+	viper.Set("token", "")
+	viper.Set("api_key", "")
+	viper.Set("oauth2_client_id", "fixture-client")
+	viper.Set("oauth2_client_secret", "fixture-secret")
+	viper.Set("oauth2_token_endpoint", "https://oauth.example.invalid/token")
+	got, err := loadDeleteClientConfig()
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "NVCF_TOKEN or NVCF_API_KEY")
+}
+
+func TestJSONOutputPreservesEncodingFailure(t *testing.T) {
+	err := OutputJSON(make(chan int))
+	var unsupported *json.UnsupportedTypeError
+	require.ErrorAs(t, err, &unsupported)
+	assert.ErrorContains(t, err, "failed to marshal JSON output")
 }
 
 func TestClusterUtilityDecodingAndNamespaceErrors(t *testing.T) {

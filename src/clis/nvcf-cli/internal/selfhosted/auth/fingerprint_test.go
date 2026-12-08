@@ -31,6 +31,24 @@ import (
 	"nvcf-cli/internal/selfhosted/auth"
 )
 
+func TestProbeRejectsMalformedIssuerAfterFetchingJWKS(t *testing.T) {
+	paths := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": "%", "jwks_uri": "/keys"})
+		} else {
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kid": "fixture"}}})
+		}
+	}))
+	t.Cleanup(server.Close)
+	got, err := auth.ProbeWithClient(context.Background(), server.URL, server.Client())
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "invalid URL escape")
+	assert.Equal(t, []string{"/.well-known/openid-configuration", "/keys"}, paths)
+}
+
 // TestProbe_Success verifies that ProbeWithClient correctly fetches OIDC +
 // JWKS metadata and constructs a Fingerprint with the expected fields.
 func TestProbe_Success(t *testing.T) {

@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"slices"
 	"strings"
 	"testing"
@@ -45,6 +47,86 @@ const (
 	testClusterID  = "cluster-uuid-1"
 	testCluster    = "edge-1"
 )
+
+func TestMaintenanceChecksPreserveBackendReadFailures(t *testing.T) {
+	m, dc, _ := newFakeMaintainer([]runtime.Object{backendObj(testBackendNS, testClusterID, testCluster, testSystemNS, testRequestsNS)}, nil)
+	cause := errors.New("fixture backend read denied")
+	calls := 0
+	dc.PrependReactor("list", "nvcfbackends", func(k8stesting.Action) (bool, runtime.Object, error) {
+		calls++
+		if calls == 3 {
+			return true, nil, cause
+		}
+		return false, nil, nil
+	})
+	_, err := m.Drain(context.Background(), DrainOptions{BackendNS: testBackendNS, DryRun: true})
+	require.ErrorIs(t, err, cause)
+	assert.Equal(t, 3, calls)
+	dc.PrependReactor("list", "nvcfbackends", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	require.ErrorIs(t, m.checkMaintenanceConflict(context.Background(), testBackendNS, true), cause)
+}
+
+func TestKillFunctionRejectsNegativeTimeoutAndMissingVersion(t *testing.T) {
+	m, _, _ := newFakeMaintainer([]runtime.Object{backendObj(testBackendNS, testClusterID, testCluster, testSystemNS, testRequestsNS)}, nil)
+	_, err := m.KillFunction(context.Background(), "function", "version", KillOptions{BackendNS: testBackendNS, Timeout: -time.Second})
+	require.ErrorContains(t, err, "--timeout must not be negative")
+	_, err = m.KillFunction(context.Background(), "function", "version", KillOptions{BackendNS: testBackendNS, DryRun: true})
+	require.ErrorContains(t, err, "no scheduled function found for function function version version")
+}
+
+func TestRequestDeletionHandlesConcurrentAbsenceAndFinalizerReadFailure(t *testing.T) {
+	m, dc, _ := newFakeMaintainer(nil, nil)
+	timedOut, err := m.deleteICMSRequest(context.Background(), testRequestsNS, "missing", false, time.Second)
+	require.NoError(t, err)
+	assert.False(t, timedOut)
+	cause := errors.New("fixture finalizer read denied")
+	dc.PrependReactor("get", "icmsrequests", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	_, err = m.deleteICMSRequest(context.Background(), testRequestsNS, "missing", true, time.Second)
+	require.ErrorIs(t, err, cause)
+	assert.Len(t, dc.Actions(), 2, "failed finalizer read must not issue a delete")
+}
+
+func TestWaitForRequestDeletionDistinguishesCancellationAndLocalDeadline(t *testing.T) {
+	for _, mode := range []string{"cancel during get", "deadline during get", "cancel before polling"} {
+		t.Run(mode, func(t *testing.T) {
+			m, dc, _ := newFakeMaintainer(nil, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			timeout := time.Hour
+			if mode == "deadline during get" {
+				timeout = -time.Second
+			}
+			dc.PrependReactor("get", "icmsrequests", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if mode == "deadline during get" {
+					return true, nil, context.DeadlineExceeded
+				}
+				cancel()
+				if mode == "cancel during get" {
+					return true, nil, context.Canceled
+				}
+				return true, icmsRequestWithFinalizers(testRequestsNS, "fixture", "function", "version"), nil
+			})
+			timedOut, err := m.waitForICMSRequestGone(ctx, testRequestsNS, "fixture", timeout)
+			if mode == "deadline during get" {
+				require.NoError(t, err)
+				assert.True(t, timedOut)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+				assert.False(t, timedOut)
+			}
+			assert.Len(t, dc.Actions(), 1)
+		})
+	}
+}
+
+func TestMaintenanceFlagDoesNotMatchOtherYAMLSections(t *testing.T) {
+	input := "featureFlags:\n  - OtherFlag\nnextSection:\n  - CordonAndDrain\n"
+	assert.False(t, configHasFeatureFlag(input, "CordonAndDrain"))
+	got := addFeatureFlagToConfig(input, "CordonAndDrain")
+	assert.Contains(t, got, "featureFlags:\n  - CordonAndDrain\n  - OtherFlag")
+	assert.True(t, configHasFeatureFlag(got, "CordonAndDrain"))
+	assert.Contains(t, got, "nextSection:\n  - CordonAndDrain")
+}
 
 func newFakeMaintainer(dynObjs, k8sObjs []runtime.Object) (*k8sMaintainer, *dynamicfake.FakeDynamicClient, *k8sfake.Clientset) {
 	scheme := runtime.NewScheme()
@@ -1490,5 +1572,15 @@ func TestInstanceEvictionAndFinalizerMissingObjects(t *testing.T) {
 	})
 	if err := m.stripFinalizers(ctx, testRequestsNS, "gone"); err == nil {
 		t.Fatal("expected get error")
+	}
+}
+
+func TestMaintenanceRolloutCancellationInterruptsPolling(t *testing.T) {
+	maintainer, _, _ := newFakeMaintainer([]runtime.Object{defaultBackend()}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := maintainer.waitForMaintenanceRollout(ctx, testBackendNS, "fixture-system", time.Hour, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error=%v, want context cancellation", err)
 	}
 }

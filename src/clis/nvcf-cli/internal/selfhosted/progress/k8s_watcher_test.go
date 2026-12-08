@@ -34,6 +34,7 @@ import (
 	apiextfake "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/fake"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -301,4 +302,20 @@ func TestWatchResourcesUpdateDeleteAndAllResourceDebouncers(t *testing.T) {
 	require.Eventually(t, func() bool { return sink.lastByResource()["namespaces"].Total == 0 }, 3*time.Second, 20*time.Millisecond)
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
+}
+
+func TestWatcherIgnoresStatefulSetsAndJobsOutsideRequestedNamespace(t *testing.T) {
+	factory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+	require.NoError(t, factory.Apps().V1().StatefulSets().Informer().GetIndexer().Add(&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "outside", Namespace: "other"}}))
+	require.NoError(t, factory.Batch().V1().Jobs().Informer().GetIndexer().Add(&batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "outside", Namespace: "other"}}))
+	sink := &recordingSink{}
+	scope := map[string]bool{"fixture": true}
+	emitStatefulSetProgress(context.Background(), sink, 4, "fixture", factory, scope)
+	emitJobProgress(context.Background(), sink, 4, "fixture", factory, scope)
+	for _, event := range sink.snapshot() {
+		if progress, ok := event.(PhaseProgress); ok {
+			assert.Zero(t, progress.Total)
+			assert.Zero(t, progress.Done)
+		}
+	}
 }

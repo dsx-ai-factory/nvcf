@@ -20,7 +20,9 @@ package cmd
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -29,12 +31,103 @@ import (
 	"testing"
 
 	"nvcf-cli/internal/client"
+	"nvcf-cli/internal/logging"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRegistryCommandsPreserveHTTPFailureAndJSONResults(t *testing.T) {
+	for _, operation := range []string{"list", "add", "get", "recognized"} {
+		for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
+			t.Run(fmt.Sprintf("%s/%d", operation, status), func(t *testing.T) {
+				isolateViperConfig(t)
+				oldJSON, oldLogger, oldLogWriter := jsonOutput, *logging.DefaultLogger, log.Writer()
+				t.Cleanup(func() {
+					jsonOutput = oldJSON
+					logging.SetJSONOutput(oldJSON)
+					*logging.DefaultLogger = oldLogger
+					log.SetOutput(oldLogWriter)
+				})
+				jsonOutput = true
+				logging.SetJSONOutput(true)
+				calls := 0
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls++
+					method := http.MethodGet
+					if operation == "add" {
+						method = http.MethodPost
+					}
+					assert.Equal(t, method, r.Method)
+					assert.Contains(t, r.URL.Path, "registr")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_, _ = io.WriteString(w, `{"registryCredentials":[],"registryCredential":{"registryCredentialId":"fixture"},"registries":[]}`)
+				}))
+				t.Cleanup(server.Close)
+				configureAdminTest(t, server.URL)
+				command := &cobra.Command{}
+				for _, name := range []string{"hostname", "username", "password", "secret", "secret-file", "description"} {
+					command.Flags().String(name, "", "")
+				}
+				for _, name := range []string{"artifact-type", "tag", "provisioned-by"} {
+					command.Flags().StringSlice(name, nil, "")
+				}
+				require.NoError(t, command.Flags().Set("hostname", "registry.example.test"))
+				require.NoError(t, command.Flags().Set("username", "fixture"))
+				require.NoError(t, command.Flags().Set("password", "fixture"))
+				require.NoError(t, command.Flags().Set("artifact-type", "CONTAINER"))
+				var err error
+				output := captureStdout(t, func() {
+					switch operation {
+					case "list":
+						err = runListRegistryCredentials(command, nil)
+					case "add":
+						err = runAddRegistryCredential(command, nil)
+					case "get":
+						err = runGetRegistryCredential(command, []string{"fixture"})
+					case "recognized":
+						err = runListRecognizedRegistries(command, nil)
+					}
+				})
+				if status == http.StatusOK {
+					require.NoError(t, err)
+					require.True(t, json.Valid([]byte(output)), output)
+				} else {
+					require.ErrorContains(t, err, "502")
+				}
+				assert.Equal(t, 1, calls)
+			})
+		}
+	}
+}
+
+type failedRegistryInput struct{}
+
+func (failedRegistryInput) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestRegistrySecretReaderFailureAndUnpaddedBase64(t *testing.T) {
+	require.NoError(t, validateBase64Secret(base64.RawStdEncoding.EncodeToString([]byte("user:fixture!"))))
+	got, err := resolveAndValidateCredentials("", "-", "", "", failedRegistryInput{})
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Empty(t, got)
+	input, err := os.CreateTemp(t.TempDir(), "secret-stdin")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, input.Close()) })
+	secret := base64.StdEncoding.EncodeToString([]byte("user:fixture"))
+	_, err = input.WriteString(secret)
+	require.NoError(t, err)
+	_, err = input.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	previous := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() { os.Stdin = previous })
+	got, err = resolveAndValidateCredentials("", "-", "", "", nil)
+	require.NoError(t, err)
+	require.Equal(t, secret, got)
+}
 
 // --- Command Structure ---
 // Guards against accidental rename/regression of the `registry-credential`

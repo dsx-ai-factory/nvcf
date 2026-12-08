@@ -18,11 +18,43 @@ limitations under the License.
 package main
 
 import (
+	"context"
+	"errors"
+	"flag"
 	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestMainUnknownCommandReturnsFailure(t *testing.T) {
+	if os.Getenv("NVCF_CLI_UT_MAIN_ERROR") == "1" {
+		os.Args = []string{os.Args[0], "unknown-unit-test-command"}
+		main()
+		return
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "-test.run=^TestMainUnknownCommandReturnsFailure$")
+	command.Env = append(os.Environ(), "NVCF_CLI_UT_MAIN_ERROR=1")
+	if dir := flag.Lookup("test.gocoverdir"); dir != nil && dir.Value.String() != "" {
+		command.Env = append(command.Env, "GOCOVERDIR="+dir.Value.String())
+	}
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("CLI did not terminate: %v", ctx.Err())
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(output), "unknown command") {
+		t.Fatalf("exit = %v, output = %s", err, output)
+	}
+}
 
 func TestMainVersionCommandUsesBuildMetadata(t *testing.T) {
 	previousArgs, previousOutput := os.Args, os.Stdout

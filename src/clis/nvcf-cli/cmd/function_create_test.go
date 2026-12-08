@@ -18,6 +18,7 @@ limitations under the License.
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +35,121 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFunctionCreatePreservesPayloadHTTPAndStateFailures(t *testing.T) {
+	for _, mode := range []string{"invalid secret", "HTTP failure", "corrupt state", "blocked state save"} {
+		t.Run(mode, func(t *testing.T) {
+			isolateViperConfig(t)
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/v2/nvcf/functions", r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				if mode == "HTTP failure" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(`{"function":{"id":"function","versionId":"version","name":"fixture"}}`))
+			}))
+			t.Cleanup(server.Close)
+			configureAdminTest(t, server.URL)
+			previous := createFlags
+			t.Cleanup(func() { createFlags = previous })
+			createFlags.inputFile = filepath.Join(t.TempDir(), "create.json")
+			createFlags.secrets = nil
+			require.NoError(t, os.WriteFile(createFlags.inputFile, []byte(`{"name":"fixture","inferenceUrl":"/infer","inferencePort":8080}`), 0o600))
+			statePath := filepath.Join(os.Getenv("HOME"), ".nvcf-cli.admin-test.state")
+			switch mode {
+			case "invalid secret":
+				createFlags.secrets = []string{"invalid-secret"}
+			case "corrupt state":
+				require.NoError(t, os.WriteFile(statePath, []byte("{"), 0o600))
+			case "blocked state save":
+				require.NoError(t, os.Mkdir(statePath, 0o700))
+			}
+			err := runCreate(&cobra.Command{}, nil)
+			switch mode {
+			case "invalid secret":
+				require.ErrorContains(t, err, "must be name=value")
+				assert.Zero(t, calls)
+			case "HTTP failure":
+				require.ErrorContains(t, err, "failed to create function")
+				assert.ErrorContains(t, err, "503")
+				assert.Equal(t, 1, calls)
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, 1, calls)
+			}
+		})
+	}
+}
+
+func TestRequestPriorityPrintsDefaultWithoutAccountOverrides(t *testing.T) {
+	priority := uint32(7)
+	var output bytes.Buffer
+	printRequestPriority(&output, &client.LLMInvocationConfigDto{Priority: &client.PriorityDto{DefaultPriority: &priority}})
+	assert.Contains(t, output.String(), "Default Priority: 7")
+	assert.NotContains(t, output.String(), "Per-account")
+}
+
+func TestPriorityFlagOverridesRejectMismatchedFlagTypes(t *testing.T) {
+	for _, tc := range []struct{ flag, want string }{
+		{flag: llmDefaultPriorityFlag, want: "uint32"},
+		{flag: llmPerAccountPriorityFlag, want: "stringArray"},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			cmd.Flags().String(tc.flag, "", "fixture with mismatched type")
+			require.NoError(t, cmd.Flags().Set(tc.flag, "fixture"))
+			got, err := mergeRequestPriorityFlagOverrides(cmd, nil)
+			require.Nil(t, got)
+			require.ErrorContains(t, err, tc.want)
+			err = applyCreateFlagOverrides(cmd, &CreateConfig{})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestPriorityFlagOverridesRejectInvalidMergedAccountConfiguration(t *testing.T) {
+	defaultPriority := uint32(1)
+	current := &LLMInvocationConfigInput{Priority: &PriorityInput{DefaultPriority: &defaultPriority, PerAccountPriority: map[string]uint32{" ": 2}}}
+	cmd := &cobra.Command{}
+	cmd.Flags().Uint32(llmDefaultPriorityFlag, 0, "fixture")
+	require.NoError(t, cmd.Flags().Set(llmDefaultPriorityFlag, "3"))
+	got, err := mergeRequestPriorityFlagOverrides(cmd, current)
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "NCA ID must not be empty")
+	assert.Equal(t, uint32(1), *current.Priority.DefaultPriority, "a rejected override must leave the input untouched")
+}
+
+func TestFunctionCreateRejectsInvalidConfigBeforeConnecting(t *testing.T) {
+	oldFlags := createFlags
+	t.Cleanup(func() { createFlags = oldFlags })
+	createFlags.inputFile = filepath.Join(t.TempDir(), "function.json")
+	require.NoError(t, os.WriteFile(createFlags.inputFile, []byte(`{"name":"missing-image"}`), 0o600))
+	err := runCreate(&cobra.Command{}, nil)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "required")
+}
+
+func TestFunctionCreateReportsHumanResultWhenDemoDirectoryIsBlocked(t *testing.T) {
+	t.Chdir(t.TempDir())
+	oldJSON := jsonOutput
+	jsonOutput = false
+	t.Cleanup(func() { jsonOutput = oldJSON })
+	require.NoError(t, os.WriteFile("fixture-version_demo", []byte("keep"), 0o600))
+	response := &client.CreateFunctionResponse{}
+	require.NoError(t, json.Unmarshal([]byte(`{"function":{"id":"fixture-function","versionId":"fixture-version","name":"fixture-name","status":"ACTIVE"}}`), response))
+	var err error
+	output := captureStdout(t, func() { err = outputCreateResult(response, &CreateConfig{Name: "fixture-name"}, nil, true) })
+	require.NoError(t, err)
+	assert.Contains(t, output, "fixture-function")
+	assert.Contains(t, output, "fixture-version")
+	data, err := os.ReadFile("fixture-version_demo")
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(data))
+}
 
 func runFunctionCreateWithResponse(t *testing.T, response string, demo bool) (string, error, string) {
 	t.Helper()

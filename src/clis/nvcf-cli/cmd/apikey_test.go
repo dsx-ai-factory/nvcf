@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +43,123 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAPIKeyValidationPropagatesIssuerTransportFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		validate func(*client.Config, string) error
+	}{
+		{name: "function", validate: validateAPIKey},
+		{name: "task", validate: validateNVCTAPIKey},
+		{name: "event ledger", validate: validateEventLedgerAPIKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/v1/introspect", r.URL.Path)
+				connection, _, err := w.(http.Hijacker).Hijack()
+				if !assert.NoError(t, err) {
+					return
+				}
+				_ = connection.Close()
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("api_keys_service_url", server.URL)
+			t.Setenv("api_keys_host", "")
+			err := tc.validate(&client.Config{}, "nvapi-fixture")
+			require.ErrorContains(t, err, "API key validation failed")
+			assert.ErrorIs(t, err, io.EOF)
+			assert.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
+func TestEventLedgerAPIKeyValidationRejectsForbiddenAudience(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, "/v1/introspect", r.URL.Path)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("api_keys_service_url", server.URL)
+	t.Setenv("api_keys_host", "")
+	require.ErrorContains(t, validateEventLedgerAPIKey(&client.Config{}, "nvapi-fixture"), "not allowed")
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestDeleteAllAPIKeysContinuesAfterIndividualFailure(t *testing.T) {
+	var paths []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/first") {
+			http.Error(w, "fixture delete denied", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	c := apikeys.NewClient(&apikeys.Config{ServiceURL: server.URL, JWTToken: "fixture-admin-token"})
+	count := deleteAllKeys(context.Background(), c, []apikeys.APIKey{{ID: "first"}, {ID: "second"}}, "fixture")
+	assert.Equal(t, 1, count)
+	mu.Lock()
+	actual := append([]string(nil), paths...)
+	mu.Unlock()
+	assert.Equal(t, []string{"DELETE /v1/keys/first", "DELETE /v1/keys/second"}, actual)
+}
+
+func TestGeneratedScopedKeysSurviveStatePersistenceProblems(t *testing.T) {
+	for _, service := range []string{"task", "event-ledger"} {
+		for _, mode := range []string{"corrupt existing state", "blocked save"} {
+			t.Run(service+"/"+mode, func(t *testing.T) {
+				var calls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "/v1/keys", r.URL.Path)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, `{"value":"nvapi-fixture-generated"}`)
+				}))
+				t.Cleanup(server.Close)
+				isolateViperConfig(t)
+				configureAdminTest(t, "http://control.example.invalid")
+				resetApikeyFlags(t)
+				oldJSON := jsonOutput
+				jsonOutput = false
+				t.Cleanup(func() { jsonOutput = oldJSON })
+				t.Setenv("api_keys_service_url", server.URL)
+				t.Setenv("api_keys_host", "")
+				t.Setenv("API_KEYS_OWNER_ID", "fixture-owner")
+				apikeyFor, apikeyExpiresIn, apikeyValidate, apikeyScopes = service, "1h", false, nil
+				require.NoError(t, SaveStateForCurrentCommand())
+				files, err := filepath.Glob(filepath.Join(os.Getenv("HOME"), ".nvcf-cli*.state"))
+				require.NoError(t, err)
+				require.Len(t, files, 1)
+				if mode == "blocked save" {
+					require.NoError(t, os.Mkdir(files[0]+".tmp", 0o700))
+				} else {
+					require.NoError(t, os.WriteFile(files[0], []byte("{"), 0o600))
+				}
+				var runErr error
+				output := captureStdout(t, func() { runErr = runAPIKeyGenerate(nil, nil) })
+				require.NoError(t, runErr)
+				assert.Contains(t, output, "nvapi-fixture-generated")
+				if service == "task" {
+					assert.Equal(t, "nvapi-fixture-generated", GetCurrentState().NVCTAPIKey)
+				} else {
+					assert.Equal(t, "nvapi-fixture-generated", GetCurrentState().EventLedgerAPIKey)
+				}
+				assert.Equal(t, int32(1), calls.Load())
+			})
+		}
+	}
+}
 
 // --- parseExtendedDuration ---------------------------------------------------
 

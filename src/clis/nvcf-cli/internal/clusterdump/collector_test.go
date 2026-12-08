@@ -40,6 +40,72 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
+func TestGPUPodAccountingSkipsTerminalPodsAndReportsAPIErrors(t *testing.T) {
+	request := corev1.ResourceRequirements{Requests: corev1.ResourceList{gpuResourceName: resource.MustParse("2")}}
+	var objects []runtime.Object
+	for _, phase := range []corev1.PodPhase{corev1.PodSucceeded, corev1.PodFailed, corev1.PodRunning} {
+		objects = append(objects, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: string(phase), Namespace: "fixture"}, Spec: corev1.PodSpec{NodeName: "fixture-node", Containers: []corev1.Container{{Name: "worker", Resources: request}}}, Status: corev1.PodStatus{Phase: phase}})
+	}
+	kube := k8sfake.NewSimpleClientset(objects...)
+	pc := &PlaneCollector{Kube: kube}
+	var warnings []string
+	byNode, unscheduled := pc.gpuRequestsByNode(context.Background(), &warnings)
+	assert.Equal(t, map[string]int64{"fixture-node": 2}, byNode)
+	assert.Zero(t, unscheduled)
+	assert.Empty(t, warnings)
+	cause := errors.New("fixture pod listing denied")
+	kube.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	byNode, unscheduled = pc.gpuRequestsByNode(context.Background(), &warnings)
+	assert.Empty(t, byNode)
+	assert.Zero(t, unscheduled)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], cause.Error())
+}
+
+func TestGPUBackendTotalsIgnoreMalformedEntriesAndDecodeJSONNumbers(t *testing.T) {
+	obj := map[string]interface{}{"status": map[string]interface{}{"gpuUsage": map[string]interface{}{
+		"fixture":   map[string]interface{}{"capacity": float64(8), "allocated": float64(2), "available": float64(6)},
+		"malformed": "not-an-object",
+	}}}
+	capacity, allocated, available := backendGPUTotals(obj)
+	assert.Equal(t, int64(8), capacity)
+	assert.Equal(t, int64(2), allocated)
+	assert.Equal(t, int64(6), available)
+	assert.Equal(t, int64(8), backendGPUCapacity(obj))
+	capacity, allocated, available = backendGPUTotals(map[string]interface{}{})
+	assert.Zero(t, capacity)
+	assert.Zero(t, allocated)
+	assert.Zero(t, available)
+}
+
+func TestNodeDiagnosticsReportDiskPressureWithoutInventingReadiness(t *testing.T) {
+	node := &corev1.Node{Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+		{Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue},
+		{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse},
+	}}}
+	assert.Equal(t, []string{"DiskPressure"}, nodePressures(node))
+	assert.False(t, nodeReady(node))
+}
+
+func TestCollectorDefaultClockUsesUTC(t *testing.T) {
+	got := (&PlaneCollector{}).now()
+	assert.False(t, got.IsZero())
+	assert.Equal(t, time.UTC, got.Location())
+}
+
+func TestCollectedPodsSortByNamespaceBeforeName(t *testing.T) {
+	kube := k8sfake.NewSimpleClientset(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "z-namespace", Name: "a-pod"}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a-namespace", Name: "z-pod"}},
+	)
+	pc := &PlaneCollector{Kube: kube, Namespaces: []string{"z-namespace", "a-namespace"}, NowFunc: nowFunc}
+	rows, err := pc.collectPods(context.Background())
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "a-namespace", rows[0].Namespace)
+	assert.Equal(t, "z-namespace", rows[1].Namespace)
+}
+
 var fixedNow = time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
 func nowFunc() time.Time { return fixedNow }

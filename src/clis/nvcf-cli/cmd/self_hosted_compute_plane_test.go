@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -29,14 +30,99 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
 	"nvcf-cli/internal/selfhosted"
 	"nvcf-cli/internal/selfhosted/controlplaneprofile"
+	"nvcf-cli/internal/selfhosted/nvca"
 	"nvcf-cli/internal/selfhosted/reachability"
 )
+
+func TestComputeRegistrationPreservesFailuresBeforeWritingValues(t *testing.T) {
+	for _, mode := range []string{"missing stack", "missing chart", "invalid trust", "client failure", "registration failure", "write failure"} {
+		t.Run(mode, func(t *testing.T) {
+			resetComputePlaneFlags(t)
+			computePlaneRegisterClusterName = "fixture"
+			selfHostedComputePlaneStack = writeComputePlaneStack(t)
+			cause := errors.New("fixture registration failure")
+			cc := &sequencedClusterClient{registerResults: []sequencedRegisterResult{{resp: &selfhosted.RegisterResponse{ClusterID: "cluster", ClusterGroupID: "group"}}}}
+			original := newClusterClientForSelfHostedWithTrust
+			t.Cleanup(func() { newClusterClientForSelfHostedWithTrust = original })
+			factoryCalls := 0
+			newClusterClientForSelfHostedWithTrust = func(string, *tls.Config) (selfhosted.ClusterClient, error) {
+				factoryCalls++
+				if mode == "client failure" {
+					return nil, cause
+				}
+				return cc, nil
+			}
+			var trust controlplaneprofile.ManagementTLS
+			want := ""
+			switch mode {
+			case "missing stack":
+				selfHostedComputePlaneStack = filepath.Join(t.TempDir(), "absent")
+				want = "missing helmfile.d"
+			case "missing chart":
+				require.NoError(t, os.Remove(filepath.Join(selfHostedComputePlaneStack, "helmfile.d", "02-nvca.yaml.gotmpl")))
+				want = "compute-plane chart reference not found"
+			case "invalid trust":
+				trust = controlplaneprofile.ManagementTLS{TrustMode: "bundle", CABundlePEM: "invalid PEM"}
+				want = "building management-API trust"
+			case "client failure":
+				want = "constructing cluster client"
+			case "registration failure":
+				cc.registerResults = []sequencedRegisterResult{{err: cause}}
+				want = "cluster register"
+			case "write failure":
+				computePlaneRegisterOutput = t.TempDir()
+				want = "write"
+			}
+			command := &cobra.Command{}
+			command.SetContext(context.Background())
+			registration, handoff, err := registerComputePlaneCluster(command, "http://sis.example.invalid", controlplaneprofile.ControlPlane{}, controlplaneprofile.EndpointScope{}, computePlaneClusterIdentity{}, trust, controlplaneprofile.TransportTLS{}, "")
+			require.ErrorContains(t, err, want)
+			assert.Nil(t, registration)
+			assert.Nil(t, handoff)
+			if mode == "client failure" || mode == "registration failure" {
+				require.ErrorIs(t, err, cause)
+			}
+			if mode == "registration failure" || mode == "write failure" {
+				assert.Equal(t, 1, cc.registerCalls)
+			} else {
+				assert.Zero(t, cc.registerCalls)
+			}
+			if mode == "missing stack" || mode == "missing chart" || mode == "invalid trust" {
+				assert.Zero(t, factoryCalls)
+			}
+		})
+	}
+}
+
+func TestRegistrationValuesStagingCleansUpAfterFilenameFailure(t *testing.T) {
+	input := filepath.Join(t.TempDir(), "values.yaml")
+	require.NoError(t, os.WriteFile(input, []byte("clusterName: fixture\n"), 0o600))
+	scratch := t.TempDir()
+	t.Setenv("TMPDIR", scratch)
+	dir, cleanup, err := registrationValuesDir(input, strings.Repeat("a", 300))
+	require.ErrorContains(t, err, "staging values file")
+	assert.Empty(t, dir)
+	assert.Nil(t, cleanup)
+	entries, err := os.ReadDir(scratch)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "failed staging must remove its temporary directory")
+}
+
+func TestComputeChartReadAndAgentConfigParseFailures(t *testing.T) {
+	stack := writeComputePlaneStack(t)
+	require.NoError(t, os.Symlink(filepath.Join(t.TempDir(), "absent"), filepath.Join(stack, "helmfile.d", "00-unreadable.yaml.gotmpl")))
+	_, _, err := computePlaneChartFromStack(stack)
+	require.ErrorContains(t, err, "reading compute-plane nvca helmfile")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ErrorContains(t, validateNVCAAgentConfig(&nvca.AgentConfigValues{MergeConfig: "["}), "parsing agentConfig.mergeConfig")
+}
 
 func resetComputePlaneFlags(t *testing.T) {
 	t.Helper()

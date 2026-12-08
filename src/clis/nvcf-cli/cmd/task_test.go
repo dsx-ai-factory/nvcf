@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +38,107 @@ import (
 	"github.com/stretchr/testify/require"
 	"nvcf-cli/internal/client"
 )
+
+func configureTaskCreateFixture(t *testing.T, endpoint, input string) *cobra.Command {
+	t.Helper()
+	isolateViperConfig(t)
+	configureAdminTest(t, "http://control.example.invalid")
+	oldFlags, oldJSON := taskCreateFlags, jsonOutput
+	t.Cleanup(func() { taskCreateFlags, jsonOutput = oldFlags, oldJSON })
+	viper.Set("base_nvct_url", endpoint)
+	viper.Set("nvct_api_key", "fixture-task-key")
+	jsonOutput = false
+	taskCreateFlags.secrets = nil
+	taskCreateFlags.inputFile = filepath.Join(t.TempDir(), "task.json")
+	require.NoError(t, os.WriteFile(taskCreateFlags.inputFile, []byte(input), 0o600))
+	return &cobra.Command{}
+}
+
+func TestTaskCreateRejectsMalformedArtifactsBeforeRequest(t *testing.T) {
+	for _, tc := range []struct{ field, value, want string }{
+		{field: "models", value: `{"invalid":true}`, want: "cannot unmarshal"},
+		{field: "resources", value: `{"invalid":true}`, want: "cannot unmarshal"},
+		{field: "secrets", value: `["missing-equals"]`, want: "must be name=value"},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+			t.Cleanup(server.Close)
+			input := `{"name":"fixture","gpuSpecification":{"gpu":"H100","instanceType":"GPU.H100_1x"},"` + tc.field + `":` + tc.value + `}`
+			cmd := configureTaskCreateFixture(t, server.URL, input)
+			err := runTaskCreate(cmd, nil)
+			require.ErrorContains(t, err, tc.want)
+			assert.Zero(t, calls.Load(), "invalid configuration must not reach task creation")
+		})
+	}
+}
+
+func TestTaskTelemetryFlagsCreateMissingTelemetryConfig(t *testing.T) {
+	oldFlags := taskCreateFlags
+	t.Cleanup(func() { taskCreateFlags = oldFlags })
+	taskCreateFlags.inputFile = ""
+	taskCreateFlags.logsTelemetryId, taskCreateFlags.metricsTelemetryId, taskCreateFlags.tracesTelemetryId = "fixture-logs", "fixture-metrics", "fixture-traces"
+	cmd := &cobra.Command{}
+	for _, name := range []string{"logs-telemetry-id", "metrics-telemetry-id", "traces-telemetry-id"} {
+		cmd.Flags().String(name, "", "fixture")
+		require.NoError(t, cmd.Flags().Set(name, "override"))
+	}
+	got, err := loadTaskCreateConfig(cmd)
+	require.NoError(t, err)
+	require.NotNil(t, got.Telemetries)
+	assert.Equal(t, "fixture-logs", got.Telemetries.LogsTelemetryId)
+	assert.Equal(t, "fixture-metrics", got.Telemetries.MetricsTelemetryId)
+	assert.Equal(t, "fixture-traces", got.Telemetries.TracesTelemetryId)
+}
+
+func TestTaskCreateHTTPFailureAndNonfatalStateSave(t *testing.T) {
+	for _, mode := range []string{"server error", "human output", "blocked state save", "corrupt command state"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/v1/nvct/tasks", r.URL.Path)
+				var request client.CreateTaskRequest
+				if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&request)) {
+					http.Error(w, "bad fixture input", 400)
+					return
+				}
+				assert.Equal(t, "fixture-task", request.Name)
+				if mode == "server error" {
+					http.Error(w, "fixture unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = io.WriteString(w, `{"task":{"id":"fixture-task-id","name":"fixture-task","status":"QUEUED"}}`)
+			}))
+			t.Cleanup(server.Close)
+			cmd := configureTaskCreateFixture(t, server.URL, `{"name":"fixture-task","gpuSpecification":{"gpu":"H100","instanceType":"GPU.H100_1x"}}`)
+			if mode == "blocked state save" || mode == "corrupt command state" {
+				require.NoError(t, SaveStateForCurrentCommand())
+				files, err := filepath.Glob(filepath.Join(os.Getenv("HOME"), ".nvcf-cli*.state"))
+				require.NoError(t, err)
+				require.Len(t, files, 1)
+				if mode == "corrupt command state" {
+					require.NoError(t, os.WriteFile(files[0], []byte("{"), 0o600))
+				} else {
+					require.NoError(t, os.Mkdir(files[0]+".tmp", 0o700))
+				}
+			}
+			var runErr error
+			output := captureStdout(t, func() { runErr = runTaskCreate(cmd, nil) })
+			if mode == "server error" {
+				require.ErrorContains(t, runErr, "failed to create task")
+				assert.ErrorContains(t, runErr, "503")
+			} else {
+				require.NoError(t, runErr)
+				assert.Contains(t, output, "fixture-task-id")
+				assert.Contains(t, output, "fixture-task")
+				assert.Equal(t, "fixture-task-id", GetCurrentState().TaskID)
+			}
+			assert.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
 
 // --- Command Structure ------------------------------------------------------
 
@@ -1305,4 +1407,35 @@ func TestTaskEmptyPagesAndDeleteClearsState(t *testing.T) {
 		"GET /v1/nvct/tasks/task-empty/results",
 		"DELETE /v1/nvct/tasks/task-empty",
 	}, gotRequests)
+}
+
+func TestTaskBulkPropagatesFixtureServiceFailure(t *testing.T) {
+	isolateViperConfig(t)
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1/nvct/tasks/bulk", r.URL.Path)
+		var body struct {
+			TaskIDs []string `json:"taskIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		assert.Equal(t, []string{"fixture-task"}, body.TaskIDs)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"message":"fixture bulk service unavailable"}`)
+	}))
+	t.Cleanup(server.Close)
+	configureAdminTest(t, server.URL)
+	viper.Set("base_nvct_url", server.URL)
+	viper.Set("nvct_api_key", "fixture-nvct-key")
+	previous := taskBulkFlags
+	t.Cleanup(func() { taskBulkFlags = previous })
+	taskBulkFlags.taskIDs = []string{"fixture-task"}
+	taskBulkFlags.inputFile = ""
+	err := runTaskBulk(&cobra.Command{}, nil)
+	require.ErrorContains(t, err, "failed to fetch bulk task details")
+	require.ErrorContains(t, err, "503")
+	assert.Equal(t, int32(1), calls.Load())
 }

@@ -18,12 +18,78 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"flag"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+func runAdminMockProcess(t *testing.T, name, port string) ([]byte, error) {
+	t.Helper()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "-test.run=^"+name+"$")
+	command.Env = append(os.Environ(), "NVCF_ADMIN_MOCK_UT_ENTRY="+name, "NVCF_ADMIN_MOCK_UT_PORT="+port)
+	// Go's coverage exit hooks also collect counters from nonzero subprocess exits.
+	if dir := flag.Lookup("test.gocoverdir"); dir != nil && dir.Value.String() != "" {
+		command.Env = append(command.Env, "GOCOVERDIR="+dir.Value.String())
+	}
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("mock process did not exit: %v", ctx.Err())
+	}
+	return output, err
+}
+
+func TestAdminMockRejectsInvalidPortInMain(t *testing.T) {
+	if os.Getenv("NVCF_ADMIN_MOCK_UT_ENTRY") == "TestAdminMockRejectsInvalidPortInMain" {
+		os.Args = []string{os.Args[0], os.Getenv("NVCF_ADMIN_MOCK_UT_PORT")}
+		main()
+		return
+	}
+	for _, port := range []string{"not-a-number", "0", "65536"} {
+		t.Run(port, func(t *testing.T) {
+			output, err := runAdminMockProcess(t, "TestAdminMockRejectsInvalidPortInMain", port)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(string(output), "invalid port") {
+				t.Fatalf("exit = %v, output = %s", err, output)
+			}
+		})
+	}
+}
+
+func TestAdminMockReportsOccupiedPortInMain(t *testing.T) {
+	if os.Getenv("NVCF_ADMIN_MOCK_UT_ENTRY") == "TestAdminMockReportsOccupiedPortInMain" {
+		os.Args = []string{os.Args[0], os.Getenv("NVCF_ADMIN_MOCK_UT_PORT")}
+		main()
+		return
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	// Keep the listener reserved through child exit: this exercises a bind failure without a port handoff race.
+	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	output, err := runAdminMockProcess(t, "TestAdminMockReportsOccupiedPortInMain", port)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !strings.Contains(string(output), "server error:") || !strings.Contains(string(output), "address already in use") {
+		t.Fatalf("exit = %v, output = %s", err, output)
+	}
+}
 
 func TestAdminMockHandlerRoutes(t *testing.T) {
 	for _, row := range []struct {

@@ -20,12 +20,93 @@ package agentskill
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
+
+type secondManifestOpenFailure struct {
+	fs.FS
+	opens int
+	cause error
+}
+
+func (f *secondManifestOpenFailure) Open(name string) (fs.File, error) {
+	if name == "data/manifest.json" {
+		f.opens++
+		if f.opens == 2 {
+			return nil, f.cause
+		}
+	}
+	return f.FS.Open(name)
+}
+
+func TestInstallRejectsMissingTargets(t *testing.T) {
+	if err := Install(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "no target directories") {
+		t.Fatalf("install error = %v", err)
+	}
+}
+
+func TestInstallAndUninstallPropagateEmbeddedDataFailure(t *testing.T) {
+	replaceEmbeddedSkillFS(t, FS())
+	cause := errors.New("fixture embedded data unavailable")
+	skillDataErr = cause
+	if _, err := FS().Open("data/manifest.json"); !errors.Is(err, cause) {
+		t.Fatalf("embedded FS error = %v", err)
+	}
+	for _, run := range []func(context.Context, []string) error{Install, Uninstall} {
+		if err := run(context.Background(), []string{t.TempDir()}); !errors.Is(err, cause) {
+			t.Fatalf("operation error = %v", err)
+		}
+	}
+}
+
+func TestInstallPreservesManifestFailureAfterSuccessfulVerification(t *testing.T) {
+	cause := errors.New("fixture manifest changed after verification")
+	fsys := &secondManifestOpenFailure{FS: FS(), cause: cause}
+	replaceEmbeddedSkillFS(t, fsys)
+	if err := Install(context.Background(), []string{t.TempDir()}); !errors.Is(err, cause) {
+		t.Fatalf("install error = %v", err)
+	}
+	if fsys.opens != 2 {
+		t.Fatalf("manifest opens = %d, want 2", fsys.opens)
+	}
+}
+
+func TestUninstallReportsRemovalFailures(t *testing.T) {
+	t.Run("invalid target", func(t *testing.T) {
+		if err := Uninstall(context.Background(), []string{"invalid\x00target"}); err == nil || !strings.Contains(err.Error(), "uninstall") {
+			t.Fatalf("uninstall error = %v", err)
+		}
+	})
+	t.Run("nonempty marker directory", func(t *testing.T) {
+		target := t.TempDir()
+		marker := filepath.Join(target, manifestMarker)
+		if err := os.Mkdir(marker, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(marker, "keep"), []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Uninstall(context.Background(), []string{target}); err == nil || !strings.Contains(err.Error(), "remove") {
+			t.Fatalf("uninstall error = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(marker, "keep")); err != nil {
+			t.Fatalf("marker contents changed: %v", err)
+		}
+	})
+}
+
+func TestSkillNamesIgnoreEntriesWithoutDirectory(t *testing.T) {
+	got := SkillNames(&Manifest{Files: []ManifestFile{{Path: "SKILL.md"}, {Path: "/missing-name"}, {Path: "z-skill/SKILL.md"}, {Path: "a-skill/SKILL.md"}}})
+	if len(got) != 2 || got[0] != "a-skill" || got[1] != "z-skill" {
+		t.Fatalf("skill names = %v", got)
+	}
+}
 
 func TestInstall_WritesPublicUserSkills(t *testing.T) {
 	tmpDir := t.TempDir()

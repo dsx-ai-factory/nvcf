@@ -48,6 +48,90 @@ import (
 	ktesting "k8s.io/client-go/testing"
 )
 
+type failingLogStreamBody struct{ closed *bool }
+
+func (b failingLogStreamBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (b failingLogStreamBody) Close() error             { *b.closed = true; return nil }
+
+func TestPodLogReadersPreserveOpenAndReadFailures(t *testing.T) {
+	for _, operation := range []struct {
+		name, namespace string
+		run             func(context.Context, kubernetes.Interface, string) (string, error)
+		wantCalls       int
+	}{
+		{name: "probe", namespace: inotifyProbeNamespace, run: fetchPodLogs, wantCalls: 1},
+		{name: "validator", namespace: clusterValidatorNamespace, run: fetchClusterValidatorLogs, wantCalls: 2},
+	} {
+		for _, failOpen := range []bool{false, true} {
+			t.Run(operation.name+fmt.Sprint(failOpen), func(t *testing.T) {
+				calls, closed := 0, false
+				transport := roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+					calls++
+					response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: request}
+					if strings.HasSuffix(request.URL.Path, "/pods") {
+						response.Header.Set("Content-Type", "application/json")
+						response.Body = io.NopCloser(strings.NewReader(`{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"fixture"}}]}`))
+						return response, nil
+					}
+					assert.Equal(t, "/api/v1/namespaces/"+operation.namespace+"/pods/fixture/log", request.URL.Path)
+					if failOpen {
+						response.StatusCode = http.StatusForbidden
+						response.Header.Set("Content-Type", "application/json")
+						response.Body = io.NopCloser(strings.NewReader(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","message":"fixture denied","code":403}`))
+					} else {
+						response.Body = failingLogStreamBody{closed: &closed}
+					}
+					return response, nil
+				})
+				client, err := kubernetes.NewForConfigAndClient(&rest.Config{Host: "http://api.example.invalid"}, &http.Client{Transport: transport})
+				require.NoError(t, err)
+				_, err = operation.run(context.Background(), client, "fixture")
+				if failOpen {
+					require.True(t, apierrors.IsForbidden(err), "%v", err)
+					assert.ErrorContains(t, err, "open log stream")
+				} else {
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					assert.True(t, closed)
+				}
+				assert.Equal(t, operation.wantCalls, calls)
+			})
+		}
+	}
+}
+
+func TestProbeWaitReportsGetFailureAndFailedPod(t *testing.T) {
+	for _, failGet := range []bool{false, true} {
+		t.Run(fmt.Sprint(failGet), func(t *testing.T) {
+			client := fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fixture", Namespace: inotifyProbeNamespace}, Status: corev1.PodStatus{Phase: corev1.PodFailed, Message: "fixture failed"}})
+			cause := errors.New("fixture pod read denied")
+			if failGet {
+				client.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+			}
+			err := waitForPodTerminal(context.Background(), client, "fixture")
+			if failGet {
+				require.ErrorIs(t, err, cause)
+			} else {
+				require.ErrorContains(t, err, "probe pod fixture failed")
+			}
+		})
+	}
+}
+
+func TestProbePodDeletionRemainsBestEffort(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	calls := 0
+	client.PrependReactor("delete", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		calls++
+		options := action.(ktesting.DeleteAction).GetDeleteOptions()
+		if assert.NotNil(t, options.Preconditions) {
+			assert.Equal(t, types.UID("fixture-uid"), *options.Preconditions.UID)
+		}
+		return true, nil, errors.New("fixture deletion denied")
+	})
+	deleteProbePod(context.Background(), client, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fixture", Namespace: inotifyProbeNamespace, UID: types.UID("fixture-uid")}})
+	assert.Equal(t, 1, calls)
+}
+
 // fakeNode is a minimal corev1.Node for the fake clientset's tracker.
 func fakeNode(name string) *corev1.Node {
 	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}}

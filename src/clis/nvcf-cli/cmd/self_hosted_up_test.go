@@ -44,6 +44,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apiextclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -55,6 +56,327 @@ import (
 	"nvcf-cli/internal/selfhosted/progress"
 	"nvcf-cli/internal/state"
 )
+
+func newIsolatedUpRun(t *testing.T) *selfHostedUpRun {
+	t.Helper()
+	oldStack, oldCompute, oldToken := selfHostedControlPlaneStack, selfHostedComputePlaneStack, selfHostedToken
+	oldName, oldAccount, oldRegion := upClusterName, upNCAID, upRegion
+	oldPreflight, oldFactory, oldIdentity := runUpPreflight, newClusterClientForSelfHosted, fetchClusterIdentity
+	oldRootCA, oldHealth := fetchControlPlaneRootCAPEM, waitForComputePlaneHealth
+	t.Cleanup(func() {
+		selfHostedControlPlaneStack, selfHostedComputePlaneStack, selfHostedToken = oldStack, oldCompute, oldToken
+		upClusterName, upNCAID, upRegion = oldName, oldAccount, oldRegion
+		runUpPreflight, newClusterClientForSelfHosted, fetchClusterIdentity = oldPreflight, oldFactory, oldIdentity
+		fetchControlPlaneRootCAPEM, waitForComputePlaneHealth = oldRootCA, oldHealth
+	})
+	isolateViperConfig(t)
+	configureAdminTest(t, "http://api.example.invalid")
+	resetUpFlags(t)
+	disableUpWatchers(t)
+	for _, key := range []string{"NGC_IMAGE_PULL_API_KEY", "NVCF_NGCR_API_KEY", "NVCF_NGC_API_KEY", "NGC_API_KEY", "NCA_ID", "CLUSTER_REGION"} {
+		t.Setenv(key, "")
+	}
+	runUpPreflight = func(context.Context, selfhosted.PreflightConfig) []selfhosted.CheckResult { return nil }
+	selfHostedUpCurrentKubeContext = func() (string, error) { return "k3d-fixture", nil }
+	fetchControlPlaneRootCAPEM = func(context.Context, string) (string, error) { return "", nil }
+	fetchClusterIdentity = func(context.Context, string) (string, string, string, error) {
+		return "https://issuer.example.invalid", `{"keys":[]}`, "psat", nil
+	}
+	newClusterClientForSelfHosted = func(string) (selfhosted.ClusterClient, error) {
+		return &fakeClusterClient{resp: &selfhosted.RegisterResponse{ClusterID: "fixture-id", ClusterGroupID: "fixture-group"}}, nil
+	}
+	waitForComputePlaneHealth = func(context.Context, computePlaneHealthRequest) (computePlaneHealthResult, error) {
+		return computePlaneHealthResult{}, nil
+	}
+	stack := stackWithEnvs(t, "local")
+	require.NoError(t, os.MkdirAll(filepath.Join(stack, "helmfile.d"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(stack, "global.yaml.gotmpl"), []byte("# fixture\n"), 0o600))
+	selfHostedControlPlaneStack, selfHostedComputePlaneStack = stack, stack
+	upClusterName, upNCAID, selfHostedToken = "fixture", "fixture-account", "fixture-token"
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "helmfile"), []byte("#!/bin/sh\nexit 0\n"), 0o700))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	c := &cobra.Command{}
+	c.SetContext(context.Background())
+	c.SetOut(io.Discard)
+	c.SetErr(io.Discard)
+	return &selfHostedUpRun{c: c, ctx: c.Context(), sink: &recordingSink{}, started: time.Now(), helmfileStdout: io.Discard, helmfileStderr: io.Discard}
+}
+
+func TestUpRunStopsAtStackAndControlPlaneFailures(t *testing.T) {
+	for _, mode := range []string{"control stack", "compute stack", "apply", "profile", "identity", "compute apply"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newIsolatedUpRun(t)
+			want := ""
+			switch mode {
+			case "control stack":
+				selfHostedControlPlaneStack = filepath.Join(t.TempDir(), "missing")
+				want = "missing helmfile.d"
+			case "compute stack":
+				selfHostedComputePlaneStack = filepath.Join(t.TempDir(), "missing")
+				want = "resolve compute-plane stack"
+			case "apply":
+				require.NoError(t, os.WriteFile(filepath.Join(strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0], "helmfile"), []byte("#!/bin/sh\nexit 23\n"), 0o700))
+				want = "control-plane install"
+			case "profile":
+				require.NoError(t, os.WriteFile(filepath.Join(selfHostedControlPlaneStack, "environments", "base.yaml"), []byte("["), 0o600))
+				want = "writing control-plane profile"
+			case "identity":
+				fetchClusterIdentity = func(context.Context, string) (string, string, string, error) {
+					return "", "", "", errors.New("fixture identity failure")
+				}
+				want = "fixture identity failure"
+			case "compute apply":
+				// The first helmfile invocation applies the control plane; fail the second.
+				counter := filepath.Join(t.TempDir(), "helmfile-called")
+				script := fmt.Sprintf("#!/bin/sh\nif [ -e '%s' ]; then exit 24; fi\n: > '%s'\n", counter, counter)
+				require.NoError(t, os.WriteFile(filepath.Join(strings.Split(os.Getenv("PATH"), string(os.PathListSeparator))[0], "helmfile"), []byte(script), 0o700))
+				want = "compute-plane install"
+			}
+			err := r.run()
+			require.ErrorContains(t, err, want)
+		})
+	}
+}
+
+func TestUpLockAcquisitionAndReleaseUseFixtureClient(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			r := newIsolatedUpRun(t)
+			kube := fake.NewSimpleClientset()
+			buildKubeClientsForWatcher = func() (kubernetes.Interface, apiextclientset.Interface, error) { return kube, nil, nil }
+			if fail {
+				kube.PrependReactor("create", "leases", func(ktesting.Action) (bool, k8sruntime.Object, error) {
+					return true, nil, errors.New("fixture denied lease")
+				})
+			}
+			release, err := r.acquireInstallLock(time.Now())
+			require.NoError(t, err)
+			t.Cleanup(release)
+			leases, err := kube.CoordinationV1().Leases(installlock.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
+			require.NoError(t, err)
+			if fail {
+				assert.Empty(t, leases.Items)
+				assert.Contains(t, strings.Join(r.sink.(*recordingSink).details(), " "), "fixture denied lease")
+			} else {
+				require.Len(t, leases.Items, 1)
+				assert.Contains(t, leases.Items[0].Name, "fixture-account--fixture")
+				release()
+				leases, err = kube.CoordinationV1().Leases(installlock.DefaultNamespace).List(context.Background(), metav1.ListOptions{})
+				require.NoError(t, err)
+				assert.Empty(t, leases.Items)
+			}
+		})
+	}
+}
+
+func TestUpRejectsUnreadableCurrentContextBeforePreflight(t *testing.T) {
+	r := newIsolatedUpRun(t)
+	cause := errors.New("fixture kube context unreadable")
+	selfHostedUpCurrentKubeContext = func() (string, error) { return "", cause }
+	preflightCalls := 0
+	runUpPreflight = func(context.Context, selfhosted.PreflightConfig) []selfhosted.CheckResult {
+		preflightCalls++
+		return nil
+	}
+	err := r.run()
+	require.ErrorIs(t, err, cause)
+	assert.ErrorContains(t, err, "read current kube context")
+	assert.Zero(t, preflightCalls)
+}
+
+func TestUpEnvironmentOverridesAndOptionalFingerprints(t *testing.T) {
+	newIsolatedUpRun(t)
+	t.Setenv(phaseControlPlaneNamespacesEnv, " one, ,two, one ")
+	t.Setenv(phaseComputePlaneNamespacesEnv, " compute-a,compute-b ")
+	assert.Equal(t, []string{"one", "two", "one"}, controlPlaneNamespaces())
+	assert.Equal(t, []string{"compute-a", "compute-b"}, computePlaneNamespaces())
+	t.Setenv("NCA_ID", "fixture-override")
+	assert.Equal(t, "fixture-override", getenvDefault("NCA_ID", "fallback"))
+	assert.Equal(t, "account--cluster", lockKey("account", "cluster"))
+	assert.Nil(t, fingerprintFromRef(nil))
+	assert.Nil(t, fingerprintRefFromAuth(nil))
+	assert.Zero(t, httpStatusFromErr(nil))
+	assert.Zero(t, parseLeadingInt("not-a-status"))
+}
+
+func TestUpPodReadinessRejectsUnreadyAndTerminalOnlyPods(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status corev1.PodStatus
+		want   string
+	}{
+		{name: "running without readiness", status: corev1.PodStatus{Phase: corev1.PodRunning}, want: "containers not ready"},
+		{name: "completed", status: corev1.PodStatus{Phase: corev1.PodSucceeded}, want: "no active pods"},
+		{name: "failed", status: corev1.PodStatus{Phase: corev1.PodFailed}, want: "no active pods"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fixture", Namespace: "fixture"}, Status: tc.status})
+			ready, detail, err := namespacePodsReady(context.Background(), kube, "fixture")
+			require.NoError(t, err)
+			assert.False(t, ready)
+			assert.Contains(t, detail, tc.want)
+		})
+	}
+}
+
+func TestUpNamespaceCreationReportsFailureAndHandlesConcurrentCreate(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			kube := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fixture"}})
+			reads := 0
+			kube.PrependReactor("get", "namespaces", func(ktesting.Action) (bool, k8sruntime.Object, error) {
+				reads++
+				if reads == 1 {
+					return true, nil, apierrors.NewNotFound(corev1.Resource("namespaces"), "fixture")
+				}
+				return false, nil, nil
+			})
+			cause := errors.New("fixture create denied")
+			if fail {
+				kube.PrependReactor("create", "namespaces", func(ktesting.Action) (bool, k8sruntime.Object, error) { return true, nil, cause })
+			}
+			err := ensureNamespace(context.Background(), kube, "fixture")
+			if fail {
+				require.ErrorIs(t, err, cause)
+				assert.ErrorContains(t, err, "create namespace fixture")
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, 2, reads)
+			}
+		})
+	}
+	kube := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "active"}})
+	require.NoError(t, waitForNamespaceDeletion(context.Background(), kube, "active"))
+}
+
+func TestUpCachedAuthRejectsCorruptStateAndReportsPersistenceFailure(t *testing.T) {
+	for _, mode := range []string{"corrupt state", "blocked save"} {
+		t.Run(mode, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			path := filepath.Join(home, ".nvcf-cli.state")
+			body := `{"token":"fixture-admin-token"}`
+			if mode == "corrupt state" {
+				body = "{"
+			} else {
+				require.NoError(t, os.Mkdir(path+".tmp", 0o700))
+			}
+			require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+			sink := &recordingSink{}
+			fp := &auth.Fingerprint{IssuerURL: "https://issuer.example.invalid"}
+			assert.False(t, tryUseCachedAdminToken(context.Background(), sink, fp))
+			persistAdminAuthAfterInit(context.Background(), sink, fp)
+			assert.Contains(t, strings.Join(sink.details(), " "), "failed")
+			unchanged, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, body, string(unchanged))
+		})
+	}
+}
+
+func TestUpRegistrationWriteFailurePreservesPathAndCause(t *testing.T) {
+	r := newIsolatedUpRun(t)
+	stack := t.TempDir()
+	path := legacyRegisterValuesPath(stack, upClusterName)
+	require.NoError(t, os.MkdirAll(path, 0o700))
+	err := r.writeRegistrationValues(stack, "https://api.example.invalid", upClusterRegistration{ClusterID: "fixture-id"}, time.Now())
+	var pathError *os.PathError
+	require.ErrorAs(t, err, &pathError)
+	assert.ErrorContains(t, err, "writing register-values")
+	assert.Equal(t, path, pathError.Path)
+}
+
+func TestUpFinalHealthFailureEmitsFailedResult(t *testing.T) {
+	r := newIsolatedUpRun(t)
+	cause := errors.New("fixture health failure")
+	waitForComputePlaneHealth = func(context.Context, computePlaneHealthRequest) (computePlaneHealthResult, error) {
+		return computePlaneHealthResult{}, cause
+	}
+	err := r.emitFinalHealth(upClusterRegistration{ClusterID: "fixture-id"})
+	var exit *ExitCodeError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 2, exit.Code)
+	assert.ErrorContains(t, err, cause.Error())
+	assert.NotEmpty(t, r.sink.(*recordingSink).events)
+}
+
+func TestSelfHostedInitSubprocessPreservesExitErrorAndStderr(t *testing.T) {
+	for _, stderr := range []string{"", "fixture init rejected"} {
+		t.Run(fmt.Sprint(len(stderr)), func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "fixture-init")
+			require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s' '"+stderr+"' >&2\nexit 7\n"), 0o700))
+			oldArgs := os.Args
+			t.Cleanup(func() { os.Args = oldArgs })
+			os.Args = []string{bin}
+			err := runSelfHostedInit(context.Background())
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			assert.Equal(t, 7, exit.ExitCode())
+			if stderr != "" {
+				assert.ErrorContains(t, err, stderr)
+			}
+		})
+	}
+}
+
+type cancelAfterUpPhase struct {
+	*recordingSink
+	phase  int
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterUpPhase) Emit(ctx context.Context, event progress.Event) error {
+	_ = s.recordingSink.Emit(ctx, event)
+	if done, ok := event.(progress.PhaseCompleted); ok && done.Num == s.phase {
+		s.cancel()
+	}
+	return nil
+}
+
+func TestUpRunCancellationStopsAtCompletedPhaseBoundaries(t *testing.T) {
+	for _, phase := range []int{2, 4, 6, 7} {
+		t.Run(fmt.Sprint(phase), func(t *testing.T) {
+			r := newIsolatedUpRun(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			r.ctx = ctx
+			r.c.SetContext(ctx)
+			sink := &cancelAfterUpPhase{recordingSink: &recordingSink{}, phase: phase, cancel: cancel}
+			r.sink = sink
+			err := r.run()
+			var exit *ExitCodeError
+			require.ErrorAs(t, err, &exit)
+			assert.Equal(t, 130, exit.Code)
+			var cancelled []int
+			for _, event := range sink.events {
+				if event, ok := event.(progress.PhaseCancelled); ok {
+					cancelled = append(cancelled, event.Num)
+				}
+			}
+			assert.Equal(t, []int{phase + 1}, cancelled)
+		})
+	}
+}
+
+func TestUpRunRegistrationFailurePreservesCauseAndDoesNotRetry(t *testing.T) {
+	r := newIsolatedUpRun(t)
+	cause := errors.New("fixture registration unavailable")
+	cc := &sequencedClusterClient{registerResults: []sequencedRegisterResult{{err: cause}}}
+	newClusterClientForSelfHosted = func(string) (selfhosted.ClusterClient, error) { return cc, nil }
+	err := r.run()
+	require.ErrorIs(t, err, cause)
+	assert.ErrorContains(t, err, "cluster register")
+	assert.Equal(t, 1, cc.registerCalls)
+}
+
+func TestComputeHealthRejectsMalformedKubeconfigBeforeAPIRequests(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(path, []byte("["), 0o600))
+	t.Setenv("KUBECONFIG", path)
+	_, err := waitForComputePlaneHealthDefault(context.Background(), computePlaneHealthRequest{ClusterName: "fixture", KubeContext: "fixture"})
+	require.ErrorContains(t, err, "build kube client")
+}
 
 // resetUpFlags restores the up command flag vars to their zero values between
 // tests that share rootCmd. Cobra parses flags into package-level vars which

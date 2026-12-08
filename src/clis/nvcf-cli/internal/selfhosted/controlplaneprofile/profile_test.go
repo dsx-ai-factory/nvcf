@@ -318,3 +318,12 @@ func TestTransportTrustConfigurationValidationBranches(t *testing.T) {
 	assert.Contains(t, strings.Join(v.problems, "\n"), "apiVersion")
 	assert.Contains(t, strings.Join(v.problems, "\n"), "kind")
 }
+
+func TestGatewayHostValidationIgnoresInvalidURLsAndEmptyHost(t *testing.T) {
+	require.False(t, isNoDNSGatewayHost(""))
+	for _, raw := range []string{"%", "relative-path"} {
+		called := false
+		requireHostForGatewayURL(func(string, string) { called = true }, "url", raw, "http://gateway", "host", "")
+		require.False(t, called)
+	}
+}

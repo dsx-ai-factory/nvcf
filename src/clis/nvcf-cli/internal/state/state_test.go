@@ -31,6 +31,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStateManagerUsesRelativePathWhenHomeIsUnavailable(t *testing.T) {
+	for _, key := range []string{"HOME", "USERPROFILE", "home"} {
+		t.Setenv(key, "")
+	}
+	sm := NewStateManagerForConfig("fixture.yaml")
+	require.Equal(t, ".nvcf-cli.fixture.state", sm.statePath)
+	require.NotNil(t, sm.state)
+	require.NotNil(t, sm.logger)
+}
+
 // newTestStateManager creates a StateManager backed by a file in a temp dir.
 func newTestStateManager(t *testing.T) *StateManager {
 	t.Helper()
