@@ -1252,6 +1252,7 @@ func TestTaskEmptyPagesAndDeleteClearsState(t *testing.T) {
 	viper.Set("base_nvct_url", server.URL)
 	viper.Set("base_grpc_url", "localhost:50051")
 	viper.Set("nvct_api_key", "test-task-api-key")
+	viper.Set("token", "fixture-admin-token")
 	cfgFile = filepath.Join(t.TempDir(), "workflow.yaml")
 	configStateManager, configStateManagerKey = nil, ""
 	jsonOutput = false

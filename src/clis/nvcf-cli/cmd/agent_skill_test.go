@@ -155,3 +155,32 @@ func TestAgentSkill_TargetFlagTildeExpansion(t *testing.T) {
 	_, err = os.ReadFile(filepath.Join(fakeHome, "skills", "nvcf-self-managed-cli", "SKILL.md"))
 	require.NoError(t, err)
 }
+
+func TestAgentSkillTargetExpansionPreservesUnsupportedPaths(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{path: "~", want: home},
+		{path: "~/nested/skills", want: filepath.Join(home, "nested", "skills")},
+		{path: "~another-user/skills", want: "~another-user/skills"},
+		{path: "relative/skills", want: "relative/skills"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			assert.Equal(t, tc.want, expandHome(tc.path))
+		})
+	}
+
+	t.Run("home unavailable", func(t *testing.T) {
+		t.Setenv("HOME", "")
+		originalTarget := agentSkillTarget
+		t.Cleanup(func() { agentSkillTarget = originalTarget })
+		agentSkillTarget = ""
+		_, err := resolveAgentSkillTargets()
+		require.ErrorContains(t, err, "locate user home")
+		assert.Equal(t, "~/skills", expandHome("~/skills"))
+		assert.Equal(t, "~", expandHome("~"))
+	})
+}

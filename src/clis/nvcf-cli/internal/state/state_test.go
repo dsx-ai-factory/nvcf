@@ -43,6 +43,121 @@ func newTestStateManager(t *testing.T) *StateManager {
 	return sm
 }
 
+func TestDefaultStateContextPersistsAcrossReload(t *testing.T) {
+	original := DefaultStateManager
+	t.Cleanup(func() { DefaultStateManager = original })
+	DefaultStateManager = newTestStateManager(t)
+	require.Same(t, DefaultStateManager, GetStateManagerForCurrentConfig())
+
+	SetConfig("team.yaml", "team-kubeconfig", true)
+	SetEndpoints("https://api.example.invalid", "https://invoke.example.invalid", "team-account")
+	SetFunction("function-id", "version-id", "function-name")
+	SetTask("task-id", "task-name")
+	require.True(t, HasFunction())
+	require.True(t, HasTask())
+	require.NoError(t, Save())
+	want := *GetState()
+	want.LastModified = want.LastModified.UTC()
+
+	DefaultStateManager.state = &State{}
+	require.NoError(t, Load())
+	assert.Equal(t, want, *GetState())
+	ClearFunction()
+	ClearTask()
+	assert.False(t, HasFunction())
+	assert.False(t, HasTask())
+	assert.Empty(t, GetState().FunctionID)
+	assert.Empty(t, GetState().VersionID)
+	assert.Empty(t, GetState().FunctionName)
+	assert.Empty(t, GetState().TaskID)
+	assert.Empty(t, GetState().TaskName)
+	assert.Equal(t, "team.yaml", GetState().ConfigFile)
+	require.NoError(t, Save())
+	DefaultStateManager.state = &State{}
+	require.NoError(t, Load())
+	assert.False(t, HasFunction())
+	assert.False(t, HasTask())
+}
+
+func TestDefaultStateCredentialsRespectExpiryAndRevocation(t *testing.T) {
+	original := DefaultStateManager
+	t.Cleanup(func() { DefaultStateManager = original })
+	DefaultStateManager = newTestStateManager(t)
+	expires := time.Now().Add(time.Hour).UTC().Round(time.Second)
+	for _, tc := range []struct {
+		name  string
+		exp   time.Time
+		valid bool
+	}{
+		{name: "unexpired", exp: expires, valid: true},
+		{name: "legacy without expiry", valid: true},
+		{name: "expired", exp: time.Now().Add(-time.Hour).UTC()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetTokens("fixture-admin-token", "fixture-function-key", tc.exp, tc.exp)
+			assert.Equal(t, tc.valid, IsTokenValid())
+			assert.Equal(t, tc.valid, IsAPIKeyValid())
+		})
+	}
+	SetTokens("fixture-admin-token", "fixture-function-key", expires, expires)
+	SetNVCTAPIKey("fixture-task-key", expires)
+	SetEventLedgerAPIKey("fixture-event-key", expires)
+	require.True(t, HasNVCTAPIKey())
+	DefaultStateManager.SetAPIKeyBindings("function-route", "task-route", "event-route")
+	require.NoError(t, Save())
+	want := *GetState()
+	want.LastModified = want.LastModified.UTC()
+	DefaultStateManager.state = &State{}
+	require.NoError(t, Load())
+	assert.Equal(t, want, *GetState())
+
+	ClearNVCTAPIKey()
+	assert.False(t, HasNVCTAPIKey())
+	assert.Empty(t, GetState().NVCTAPIKey)
+	assert.Empty(t, GetState().NVCTAPIKeyBinding)
+	assert.True(t, GetState().NVCTAPIKeyExpiration.IsZero())
+	assert.Equal(t, "fixture-function-key", GetState().APIKey)
+	assert.Equal(t, "fixture-event-key", GetState().EventLedgerAPIKey)
+	ClearTokens()
+	assert.False(t, IsTokenValid())
+	assert.False(t, IsAPIKeyValid())
+	require.NoError(t, Save())
+	DefaultStateManager.state = &State{}
+	require.NoError(t, Load())
+	assert.Equal(t, State{LastModified: GetState().LastModified}, *GetState())
+}
+
+func TestDefaultStatePrintStatusMasksCredentials(t *testing.T) {
+	original := DefaultStateManager
+	t.Cleanup(func() { DefaultStateManager = original })
+	DefaultStateManager = newTestStateManager(t)
+	DefaultStateManager.logger = logging.NewLogger()
+	SetTokens("fixture-admin-token", "fixture-function-key", time.Time{}, time.Time{})
+	SetFunction("function-id", "version-id", "function-name")
+	SetTask("task-id", "task-name")
+
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	oldStdout := os.Stdout
+	t.Cleanup(func() {
+		os.Stdout = oldStdout
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	os.Stdout = writer
+	PrintStatus()
+	os.Stdout = oldStdout
+	require.NoError(t, writer.Close())
+	output, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Contains(t, string(output), "Admin Token: fixt...oken")
+	assert.Contains(t, string(output), "API Key: fixt...-key")
+	assert.NotContains(t, string(output), "fixture-admin-token")
+	assert.NotContains(t, string(output), "fixture-function-key")
+	assert.Contains(t, string(output), "Function ID: function-id")
+	assert.Contains(t, string(output), "Task ID: task-id")
+}
+
 // TestState_SelfHostedAuth_RoundTrip verifies that a State containing a
 // non-nil SelfHostedAuth (with token, expiry, and fingerprint) survives a
 // Save+Load round-trip with all fields intact.
