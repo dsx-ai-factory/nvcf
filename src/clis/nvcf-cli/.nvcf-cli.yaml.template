@@ -90,7 +90,7 @@ client_id: nvcf-default
 # Config key: api_keys_service_id
 # Environment variable: API_KEYS_SERVICE_ID (no NVCF_ prefix)
 # Default: nvcf-api
-api_keys_service_id: nvidia-cloud-functions-ncp-service-id-aketm
+api_keys_service_id: cloud-functions
 
 # Issuer service for API key operations
 # Config key: api_keys_issuer_service

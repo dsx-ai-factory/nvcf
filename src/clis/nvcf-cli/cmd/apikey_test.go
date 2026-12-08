@@ -1088,3 +1088,14 @@ func TestApikeyShowAndClearBranches(t *testing.T) {
 		t.Run(tc.name, tc.run)
 	}
 }
+
+func TestAPIKeysConfigsDefaultToCanonicalServiceIDs(t *testing.T) {
+	t.Setenv("API_KEYS_SERVICE_ID", "")
+	t.Setenv("api_keys_nvct_service_id", "")
+	t.Setenv("api_keys_event_ledger_service_id", "")
+	cfg := &client.Config{}
+
+	assert.Equal(t, "cloud-functions", nvcfAPIKeysConfig(cfg, "").ServiceID)
+	assert.Equal(t, "cloud-tasks", nvctAPIKeysConfig(cfg, "").ServiceID)
+	assert.Equal(t, "event-ledger", eventLedgerAPIKeysConfig(cfg, "").ServiceID)
+}

@@ -241,15 +241,15 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/admin/keys \
   "status": "ACTIVE",
   "owner_type": "SYSTEM",
   "owner_id": "admin-issuer-proxy",
-  "issuer_service_id": "nvidia-cloud-functions-ncp-service-id-aketm",
-  "audience_service_ids": ["nvidia-cloud-functions-ncp-service-id-aketm"],
+  "issuer_service_id": "cloud-functions",
+  "audience_service_ids": ["cloud-functions"],
   "description": "Admin token",
   "created_at": "2025-11-18T18:59:51Z",
   "expires_at": "2025-11-19T06:59:51Z",
   "authorizations": {
     "policies": [{
-      "aud": "nvidia-cloud-functions-ncp-service-id-aketm",
-      "auds": ["nvidia-cloud-functions-ncp-service-id-aketm"],
+      "aud": "cloud-functions",
+      "auds": ["cloud-functions"],
       "product": "nv-cloud-functions",
       "resources": [
         {"id": "*", "type": "account-functions"},
@@ -306,14 +306,14 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/keys \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <JWT_TOKEN>" \
   -H "Key-Issuer-Service: nvcf-api" \
-  -H "Key-Issuer-Id: nvidia-cloud-functions-ncp-service-id-aketm" \
+  -H "Key-Issuer-Id: cloud-functions" \
   -H "Key-Owner-Id: svc@nvcf-api.local" \
   -d '{
-    "audience_service_ids": ["nvidia-cloud-functions-ncp-service-id-aketm"],
+    "audience_service_ids": ["cloud-functions"],
     "authorizations": {
       "policies": [{
-        "aud": "nvidia-cloud-functions-ncp-service-id-aketm",
-        "auds": ["nvidia-cloud-functions-ncp-service-id-aketm"],
+        "aud": "cloud-functions",
+        "auds": ["cloud-functions"],
         "product": "nv-cloud-functions",
         "resources": [
           {"id": "*", "type": "account-functions"},
@@ -341,15 +341,15 @@ curl -X POST https://api-keys.shqa.stg.nvcf.nvidia.com/v1/keys \
   "status": "ACTIVE",
   "owner_type": "USER",
   "owner_id": "svc@nvcf-api.local",
-  "issuer_service_id": "nvidia-cloud-functions-ncp-service-id-aketm",
-  "audience_service_ids": ["nvidia-cloud-functions-ncp-service-id-aketm"],
+  "issuer_service_id": "cloud-functions",
+  "audience_service_ids": ["cloud-functions"],
   "description": "API key for function invocation",
   "created_at": "2025-11-19T22:15:29.533Z",
   "expires_at": "2025-11-20T22:15:29.237Z",
   "authorizations": {
     "policies": [{
-      "aud": "nvidia-cloud-functions-ncp-service-id-aketm",
-      "auds": ["nvidia-cloud-functions-ncp-service-id-aketm"],
+      "aud": "cloud-functions",
+      "auds": ["cloud-functions"],
       "product": "nv-cloud-functions",
       "resources": [
         {"id": "*", "type": "account-functions"},

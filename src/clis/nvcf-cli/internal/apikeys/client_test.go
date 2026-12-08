@@ -125,7 +125,7 @@ func TestGenerateAPIKey_FallsBackToNVCFBuiltins(t *testing.T) {
 // --- Product and resources ---
 
 func TestGenerateAPIKey_NVCFProductAndResources(t *testing.T) {
-	payload, _ := captureRequest(t, &Config{ServiceID: "nvidia-cloud-functions-ncp-service-id-aketm"}, nil)
+	payload, _ := captureRequest(t, &Config{ServiceID: "cloud-functions"}, nil)
 
 	policy := policyFrom(t, payload)
 	assert.Equal(t, "nv-cloud-functions", policy["product"])
@@ -137,7 +137,7 @@ func TestGenerateAPIKey_NVCFProductAndResources(t *testing.T) {
 
 func TestGenerateAPIKey_NVCTProductAndResources(t *testing.T) {
 	payload, _ := captureRequest(t, &Config{
-		ServiceID:       "nvidia-cloud-tasks-ncp-service-id-nvcttasks",
+		ServiceID:       "cloud-tasks",
 		Product:         "nv-cloud-tasks",
 		PolicyResources: []map[string]string{{"id": "*", "type": "account-tasks"}},
 		DefaultScopes:   []string{"launch_task", "list_tasks"},
@@ -145,7 +145,7 @@ func TestGenerateAPIKey_NVCTProductAndResources(t *testing.T) {
 
 	policy := policyFrom(t, payload)
 	assert.Equal(t, "nv-cloud-tasks", policy["product"])
-	assert.Equal(t, "nvidia-cloud-tasks-ncp-service-id-nvcttasks", policy["aud"])
+	assert.Equal(t, "cloud-tasks", policy["aud"])
 
 	types := resourceTypesFrom(policy)
 	assert.Equal(t, []string{"account-tasks"}, types)
