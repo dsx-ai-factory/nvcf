@@ -2311,7 +2311,10 @@ func TestComputePlaneHealthWithLocalAPIAndKubectl(t *testing.T) {
 			}
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte(script), 0o755))
 			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			req := computePlaneHealthRequest{ClusterName: "fixture", KubeContext: "fixture", Timeout: 25 * time.Millisecond}
+			// All three probes run before the deadline check. Keep persistent failures
+			// to one round; the cause and request-count assertions below prove which
+			// fixtures were reached without waiting for the five-second polling interval.
+			req := computePlaneHealthRequest{ClusterName: "fixture", KubeContext: "fixture", Timeout: time.Nanosecond}
 			ctx := context.Background()
 			if mode == "cancelled" {
 				var cancel context.CancelFunc
