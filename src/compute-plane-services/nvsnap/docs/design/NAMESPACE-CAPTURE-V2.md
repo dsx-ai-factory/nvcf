@@ -41,6 +41,7 @@ resource name of each controller kind's `/scale`.
 - [Configuration](#configuration)
 - [Refusals](#refusals)
   - [Waiting out a refusal](#waiting-out-a-refusal)
+  - [Refusals at the quiesce](#refusals-at-the-quiesce)
 - [Open questions](#open-questions)
 <!-- /toc -->
 
@@ -1015,6 +1016,7 @@ unused; v1 records are untouched by v2.
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
 | `no-registration` | structural | a Kubernetes-discovery GPU worker's registration can never be kept for a restore to write again: container discovery mode without a readiness probe, or the registrations exceed the record's budget |
+| `quiesce-refused` | structural | the shim refused a GPU member's quiesce by name for what the workload's code holds (UCX used by a library the shim cannot release, NCCL GIN or GDAKI, NCCL RMA, RDMA of a net plugin or another library, CUDA IPC of memory it did not allocate); decided at the quiesce vote, with every process resumed ([Refusals at the quiesce](#refusals-at-the-quiesce)) |
 | `hold-expired` | transient | not an attempt's: a namespace admission held for a due rule recapture was never decided and its hold ended (edge mode: the gate expired; worker mode: the worker hold lapsed); counted toward spending its rule recapture ([Slots and the restore session](#slots-and-the-restore-session)) |
 
 ### Waiting out a refusal
@@ -1062,6 +1064,88 @@ Structural refusals are keyed on the record key, the node bundle version,
 the shim flags (`gpushareIBV`, `nixlPause`) and the agent's build, so a
 change of any of them retries: turning a flag on, or an agent whose
 preflight changed, tries the configuration again.
+
+### Refusals at the quiesce
+
+Some refusals are decided only at the quiesce, inside the GPU process,
+where the shim sees what the process holds: a reply `err <why>`, printed by
+`nvsnap-gpu-suspend` as `pid=<n> quiesce: err <why>`. The tool resumes
+every process and the group checkpoint aborts the other members at the
+freeze point: nothing was dumped and every member serves on. Until now
+the attempt was recorded as the generic `capture-failed`: an attempt
+counted, and every later instance of the function version held at
+admission for a capture.
+
+The agent classes each GPU member's reply by its text
+(`internal/agent/ns_quiesce_refusal.go`). One reply in the structural
+list makes the attempt `quiesce-refused` (structural), but only when the
+checkpoint did not stop the members and no member was left needing
+replacement. Any other failure stays `capture-failed`.
+
+- **Structural** (a property of the workload's code or libraries: the
+  same image and configuration refuse again on every instance): UCX held
+  in a way the shim cannot release (`UCX cannot be released: <object>
+  calls <symbol>, which this library does not handle`, such as Open MPI's
+  UCX PML from HPC-X calling `ucp_worker_flush_nb`; a UCX context, worker
+  or memory mapping made with options the shim does not handle); UCX's
+  GPU-device API in use; NCCL GIN or GDAKI (`NCCL GIN is in use`, `NCCL
+  GIN plugin ... not counted`, `DEVX objects made through dlsym are not
+  all counted`, `NIC doorbell page(s) registered for GPU access`); NCCL
+  RMA; RDMA held by an NCCL net plugin, by DEVX objects of another
+  library, or by device files outside NCCL's verbs library; CUDA IPC
+  imports of memory not allocated through the shim.
+- **Transient** (everything else): `busy (...)` (GPU work or UCX calls
+  that did not drain, the state lock), `synchronize: ...`, a `/proc` read
+  that failed (`UCX cannot be released: this process's epoll sets cannot
+  be read` included), the memory guard, timeouts, and any reply this
+  agent does not know. These stay `capture-failed` as before: the record
+  `failed`, the attempt counted, captured again under the existing rule
+  (`criuGroupRecaptures`: another node bundle, attempts left). A reply
+  reworded in the shim therefore falls back to transient: it costs at
+  most the attempt budget, never a configuration refused for good.
+  `TestStructuralQuiesceRepliesAreTheShims` checks that every structural
+  pattern still matches an `err` reply in the shim's sources.
+
+Recorded:
+
+- The claimed record is committed `failed` with reason
+  `quiesce-refused: <reply> (pod <ns>/<name>)`, `refusalClass:
+  structural` and `refusedSticky`: the keys of a structural refusal made
+  before the claim. The holder comes first, so the 300-byte function
+  status keeps it.
+- The attempt is given back (`captures` less one): nothing was frozen
+  longer than the quiesce vote, and it does not count against
+  `criuGroupMaxCaptures`.
+- While `refusedSticky` matches this agent, later instances are not
+  touched. Admission reads the record as refused (`Record.Refused`), so
+  their pods are neither held nor placeholders and start cold. Their
+  attempt is skipped (`RecordBlocks`), so nothing is frozen.
+
+Released:
+
+- by a new function version: another record key, captured as new;
+- by a new nvsnap build: the sticky key holds the node bundle (the shim
+  and its tool) and the agent's build, so a build that can release the
+  holder is tried without any manual step. Every build is tried: one
+  quiesce vote per configuration per nvsnap release, never more. Once
+  the key no longer matches, admission holds the next instance again and
+  the claim takes the refusal over (`structuralRefusalLifted`), even
+  under the same bundle, which `criuGroupRecaptures` alone would refuse;
+- by a change of `gpushareIBV` or `nixlPause`, as for any structural
+  refusal.
+
+How this squares with #3988. #3988 made v1 preflight refusals non-sticky
+because what they read was the pod set's own: a companion admitted before
+a webhook fix held MPTCP sockets, and later deployments did not. A
+refusal by name at the quiesce reads which libraries the image loads and
+which calls they import. Those are the function version's (the record
+key). What nvsnap adds at admission is the agent build's, which is in the
+sticky key. Two cases remain, and each costs cold starts until the next
+build, never a freeze. One is an instance whose pods build A admitted and
+build B captured (an agent rollout during its first warm): it is refused
+under B. The other is the same function version scheduled on another node
+class, where NCCL chooses another transport. v1 preflight refusals are
+unchanged.
 
 ## Open questions
 
