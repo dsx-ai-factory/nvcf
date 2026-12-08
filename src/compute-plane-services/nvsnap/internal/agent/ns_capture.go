@@ -414,6 +414,10 @@ type nsEngine struct {
 	// containers: member pod name -> the container its checkpoint is
 	// taken from, chosen at the preflight.
 	containers map[string]string
+	// failedUnder, set by a Checkpoint that failed with its GPU members
+	// on another bundle than this agent's (sameBundle false), is the
+	// bundle the failure is recorded under (CommitRecord): the members'.
+	failedUnder *string
 }
 
 func (e *nsEngine) Read(ctx context.Context, ns string) (map[string]string, []corev1.Pod, []corev1.Service, error) {
@@ -736,6 +740,9 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 		// A quiesce the shim refused by name, before anything stopped:
 		// a structural refusal of the configuration, not a failed
 		// capture (ns_quiesce_refusal.go).
+		if b, ok := membersBundle(plan, a.currentBundle()); !ok {
+			e.failedUnder = &b
+		}
 		if res != nil && !stopped && sameBundle(plan, a.currentBundle()) {
 			if r := quiesceRefusal(res.Members); r != nil {
 				e.log.WithError(err).WithField("reason", r.Error()).Warn("namespace capture: a member's quiesce was refused by name for what its code holds; the configuration is refused until nvsnap or the function version changes")
@@ -791,6 +798,24 @@ func sameBundle(plan *nscapture.Plan, bundle string) bool {
 	return true
 }
 
+// membersBundle is the bundle a failure of plan's GPU members is the
+// shim's of: bundle, ok true, when every one mounts this agent's bundle
+// (sameBundle); else the first other bundle a GPU member mounts ("" for
+// none, or for an agent with no bundle), ok false. A failure recorded
+// under it lets this agent's bundle be tried (criuGroupRecaptures
+// recaptures a failure of another bundle while attempts remain).
+func membersBundle(plan *nscapture.Plan, bundle string) (string, bool) {
+	if sameBundle(plan, bundle) {
+		return bundle, true
+	}
+	for _, m := range plan.Members {
+		if b := webhook.PodBundleID(m.Pod); m.GPU && (b != bundle || bundle == "") {
+			return b, false
+		}
+	}
+	return "", false
+}
+
 // nsKeptKeys are the record keys a commit keeps from the claim: the
 // attempts (captures, and those abandoned, which do not spend one) among
 // them.
@@ -823,6 +848,12 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec ns
 		rec.Encode(d)
 		if failure != nil {
 			d["state"], d["reason"] = criuGroupStateFailed, truncate(failure.Error(), groupReasonMax)
+		}
+		if failure != nil && failure.Class() != nscapture.Structural && e.failedUnder != nil {
+			// The members' shim failed, not this agent bundle's: recorded
+			// under theirs, so the next instance, admitted under this
+			// bundle, tries it (membersBundle).
+			d[groupAgentBundleKey] = *e.failedUnder
 		}
 		if failure != nil && failure.Class() == nscapture.Structural {
 			// A refusal for the configuration found after the claim (a

@@ -440,3 +440,76 @@ func TestNSQuiesceRefusalOfAnotherBundleIsTransient(t *testing.T) {
 		t.Fatalf("a refusal from the agent's own bundle is not structural: %v", err)
 	}
 }
+
+// A quiesce refusal from members of another bundle than the agent's (an
+// instance admitted before the agents rolled to b2) is a failed capture
+// (sameBundle) whose failure is the members' bundle's, not the agent's: a
+// later instance admitted under b2 is tried with b2's shim, not blocked
+// until a third bundle as "the record is failed". The same failure from
+// members of the agent's own bundle is counted under it, as before.
+// (Ported from the re-review's TestReviewOtherBundleFailureUnderAgentBundle.)
+func TestNSOtherBundleFailureIsNotTheAgentBundles(t *testing.T) {
+	for _, tc := range []struct {
+		podBundle string
+		blocked   bool
+	}{{"b1", false}, {"b2", true}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/checkpoint" {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			http.Error(w, ucxMemberError, http.StatusInternalServerError)
+		}))
+		u, err := url.Parse(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "versions", "b2"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "current-bundle"), []byte("b2"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		labels := map[string]string{"function-version-id": "fv-q"}
+		p := memberPod("decode-0", true, 0)
+		p.Namespace, p.Spec.NodeName = "sr-a", "n1"
+		p.Spec.Volumes = []corev1.Volume{{Name: "nvsnap-gpushare-lib",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: root + "/versions/" + tc.podBundle}}}}
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
+			Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: "InternalIP", Address: u.Hostname()}}}}
+		kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-a", Labels: labels}}, node, p)
+		a := newTestAgent(t, t.TempDir())
+		a.kubeClient = kc
+		a.config.ListenAddr = ":" + u.Port()
+		a.config.Webhook.HostBundleRoot = root
+		n := a.namespaceCapture()
+		e := &nsEngine{n: n, log: quietEntry(), containers: map[string]string{}}
+		scope, _ := n.cfg.Scope(labels)
+		key := nscapture.RecordKey(scope, a.keyDriver(ctx))
+		slot := nscapture.Slot{Group: "apps", Kind: "StatefulSet", Name: "decode", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}
+		plan := &nscapture.Plan{Namespace: "sr-a", Scope: scope, Members: []nscapture.Member{{Pod: p, GPU: true, Slot: slot}}}
+		claimed, started, err := e.ClaimRecord(ctx, key, plan)
+		if err != nil || !claimed {
+			t.Fatal(claimed, err)
+		}
+		_, _, cerr := e.Checkpoint(ctx, plan)
+		srv.Close()
+		var r *nscapture.Refusal
+		if cerr == nil || (errors.As(cerr, &r) && tc.podBundle != "b2") {
+			t.Fatalf("pods of %s: checkpoint %v", tc.podBundle, cerr)
+		}
+		f := &nscapture.Refusal{Reason: nscapture.ReasonCaptureFailed, Detail: cerr.Error()}
+		if r != nil {
+			f = r
+		}
+		if _, err := e.CommitRecord(ctx, key, started, nscapture.Record{Key: key, State: nscapture.StateFailed, Scope: scope, Slots: []nscapture.Slot{slot}}, f); err != nil {
+			t.Fatal(err)
+		}
+		why, _, _ := e.RecordBlocks(ctx, key, e.Sticky(key))
+		if blocked := why != ""; blocked != tc.blocked {
+			t.Errorf("pods of %s, agent of b2: the next instance blocked %v (%q), want %v", tc.podBundle, blocked, why, tc.blocked)
+		}
+	}
+}

@@ -1086,7 +1086,10 @@ mounted at admission, and the sticky key below is the agent's bundle).
 Any other failure stays `capture-failed`. An instance admitted under
 bundle B1 and captured after the agents rolled to B2 is therefore a
 counted, transient failure, never a refusal keyed on B2 that B2's shim
-never made.
+never made. Its failure is recorded under the members' bundle B1
+(record key `agentBundle`, `membersBundle`), not the agent's: the next instance,
+admitted under B2, is captured with B2's shim while attempts remain,
+rather than blocked as "the record is failed" until a third bundle.
 
 - **Structural** (a property of the workload's code or libraries: the
   same image and configuration refuse again on every instance): UCX held
