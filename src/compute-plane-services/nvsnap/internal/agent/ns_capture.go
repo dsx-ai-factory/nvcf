@@ -433,11 +433,55 @@ func (e *nsEngine) Read(ctx context.Context, ns string) (map[string]string, []co
 	return labels, pods.Items, svcs.Items, nil
 }
 
-// Record data keys of a structural refusal.
+// Record data keys of a structural refusal. refusedStickies lists every
+// sticky key (nsSticky) the configuration was refused under, kept across
+// the claims that took a refusal over: each agent configuration (bundle,
+// shim flags, build) tries a refused configuration once, so two agents of
+// different keys cannot take a refusal from each other again and again
+// (each refusal gives its capture attempt back, so the attempts would
+// never end it).
 const (
-	nsRefusedStickyKey = "refusedSticky"
-	nsRefusalClassKey  = "refusalClass"
+	nsRefusedStickyKey   = "refusedSticky"
+	nsRefusedStickiesKey = "refusedStickies"
+	nsRefusalClassKey    = "refusalClass"
 )
+
+// nsRefusedStickiesMax bounds refusedStickies: the oldest go first.
+const nsRefusedStickiesMax = 16
+
+// refusedStickies are the sticky keys record data d was refused under:
+// refusedStickies and refusedSticky.
+func refusedStickies(d map[string]string) []string {
+	l := nscapture.SplitList(d[nsRefusedStickiesKey])
+	if s := d[nsRefusedStickyKey]; s != "" && !slices.Contains(l, s) {
+		l = append(l, s)
+	}
+	return l
+}
+
+// refusedUnder reports record data d refused under sticky key sticky.
+func refusedUnder(d map[string]string, sticky string) bool {
+	return sticky != "" && slices.Contains(refusedStickies(d), sticky)
+}
+
+// keepRefusedStickies sets refusedStickies of record data d to stickies
+// (deduplicated, the newest nsRefusedStickiesMax).
+func keepRefusedStickies(d map[string]string, stickies []string) {
+	var l []string
+	for _, s := range stickies {
+		if s != "" && !slices.Contains(l, s) {
+			l = append(l, s)
+		}
+	}
+	if len(l) > nsRefusedStickiesMax {
+		l = l[len(l)-nsRefusedStickiesMax:]
+	}
+	if len(l) == 0 {
+		delete(d, nsRefusedStickiesKey)
+		return
+	}
+	d[nsRefusedStickiesKey] = strings.Join(l, ",")
+}
 
 func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string, bool, error) {
 	cms := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace())
@@ -464,7 +508,7 @@ func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string
 // it may not be taken over), which ends.
 func recordBlocks(d map[string]string, sticky string, recaptures func(map[string]string) bool) (string, bool, error) {
 	if d[nsRefusalClassKey] == string(nscapture.Structural) {
-		if d[nsRefusedStickyKey] == sticky {
+		if refusedUnder(d, sticky) {
 			return "refused for this configuration, bundle, shim flags and agent build: " + d["reason"], false, nil
 		}
 		return "", false, nil // the bundle, a shim flag or the agent changed: tried again
@@ -493,10 +537,11 @@ func (a *Agent) nsSticky(key string) string {
 }
 
 // structuralRefusalHolds reports v2 record data d of a structural refusal
-// of record key that still holds for this agent: found under its bundle,
-// shim flags and build (nsSticky). It returns why.
+// of record key that holds for this agent: found under its bundle, shim
+// flags and build (nsSticky), now or at an earlier refusal of the
+// configuration (refusedStickies). It returns why.
 func (a *Agent) structuralRefusalHolds(key string, d map[string]string) (string, bool) {
-	if d[nsRefusalClassKey] != string(nscapture.Structural) || d[nsRefusedStickyKey] != a.nsSticky(key) {
+	if d[nsRefusalClassKey] != string(nscapture.Structural) || !refusedUnder(d, a.nsSticky(key)) {
 		return "", false
 	}
 	return d["reason"], true
@@ -508,7 +553,8 @@ func (a *Agent) structuralRefusalHolds(key string, d map[string]string) (string,
 // the record over (claimGroupRecord), even under the same node bundle,
 // which criuGroupRecaptures alone would refuse.
 func (a *Agent) structuralRefusalLifted(key string, d map[string]string) bool {
-	return d[nsRefusalClassKey] == string(nscapture.Structural) && d[nsRefusedStickyKey] != a.nsSticky(key)
+	_, holds := a.structuralRefusalHolds(key, d)
+	return d[nsRefusalClassKey] == string(nscapture.Structural) && !holds
 }
 
 // agentBuildID identifies this agent's build: a hash of its executable,
@@ -690,7 +736,7 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 		// A quiesce the shim refused by name, before anything stopped:
 		// a structural refusal of the configuration, not a failed
 		// capture (ns_quiesce_refusal.go).
-		if res != nil && !stopped {
+		if res != nil && !stopped && sameBundle(plan, a.currentBundle()) {
 			if r := quiesceRefusal(res.Members); r != nil {
 				e.log.WithError(err).WithField("reason", r.Error()).Warn("namespace capture: a member's quiesce was refused by name for what its code holds; the configuration is refused until nvsnap or the function version changes")
 				return nil, false, r
@@ -726,10 +772,29 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 	return out, stopped, nil
 }
 
+// sameBundle reports every GPU member of plan mounting bundle, the node
+// bundle the capturing agent runs ("" for none: never). A quiesce refusal
+// is the shim's in the bundle a pod mounted at admission, and a
+// structural refusal is keyed on the agent's (nsSticky): one from a
+// member of another bundle (admitted before an agent rollout) would be
+// keyed on a bundle whose shim never answered, which a fix in it would
+// then never be tried under. Such a refusal stays a failed capture.
+func sameBundle(plan *nscapture.Plan, bundle string) bool {
+	if bundle == "" {
+		return false
+	}
+	for _, m := range plan.Members {
+		if m.GPU && webhook.PodBundleID(m.Pod) != bundle {
+			return false
+		}
+	}
+	return true
+}
+
 // nsKeptKeys are the record keys a commit keeps from the claim: the
 // attempts (captures, and those abandoned, which do not spend one) among
 // them.
-var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", "source", groupAgentBundleKey, recordDriverKey, "previousReason", nscapture.RuleRecaptureKey}
+var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", "source", groupAgentBundleKey, recordDriverKey, "previousReason", nscapture.RuleRecaptureKey, nsRefusedStickiesKey}
 
 func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec nscapture.Record, failure *nscapture.Refusal) (bool, error) {
 	written := false
@@ -764,7 +829,9 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec ns
 			// quiesce refused by name): sticky as one found before it
 			// (RecordRefusal), and the attempt the claim counted is
 			// given back, since nothing was frozen past the vote.
-			d[nsRefusalClassKey], d[nsRefusedStickyKey] = string(failure.Class()), e.Sticky(key)
+			sticky := e.Sticky(key)
+			d[nsRefusalClassKey], d[nsRefusedStickyKey] = string(failure.Class()), sticky
+			keepRefusedStickies(d, append(refusedStickies(d), sticky))
 			if n, _ := strconv.Atoi(d["captures"]); n > 0 {
 				d["captures"] = strconv.Itoa(n - 1)
 			}
@@ -799,7 +866,7 @@ func (e *nsEngine) RecordRefusal(ctx context.Context, key, sticky string, r *nsc
 	cms := e.n.a.kubeClient.CoreV1().ConfigMaps(e.n.a.criuFailedNamespace())
 	data := map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateFailed,
 		"reason": truncate(r.Error(), groupReasonMax), nsRefusalClassKey: string(r.Class()), nsRefusedStickyKey: sticky,
-		"startedAt": time.Now().UTC().Format(time.RFC3339)}
+		nsRefusedStickiesKey: sticky, "startedAt": time.Now().UTC().Format(time.RFC3339)}
 	_, err := cms.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key),
 		Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}, Data: data}, metav1.CreateOptions{})
 	if !apierrors.IsAlreadyExists(err) {
@@ -809,9 +876,11 @@ func (e *nsEngine) RecordRefusal(ctx context.Context, key, sticky string, r *nsc
 		if d["state"] != criuGroupStateFailed {
 			return false // a capture or a usable record: not a refusal's to overwrite
 		}
+		was := refusedStickies(d)
 		for k, v := range data {
 			d[k] = v
 		}
+		keepRefusedStickies(d, append(was, sticky))
 		return true
 	})
 }

@@ -1458,6 +1458,11 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	if a := prev.Data[groupAbandonedCapturesKey]; a != "" && !replace {
 		data[groupAbandonedCapturesKey] = a
 	}
+	// The agent configurations a structural refusal was found under: each
+	// tries the configuration once (refusedStickies).
+	if !replace {
+		keepRefusedStickies(data, refusedStickies(prev.Data))
+	}
 	// A capture of an older rule's record is that rule's one recapture.
 	if r := prev.Data[nscapture.RuleRecaptureKey]; r != "" && !replace {
 		data[nscapture.RuleRecaptureKey] = r

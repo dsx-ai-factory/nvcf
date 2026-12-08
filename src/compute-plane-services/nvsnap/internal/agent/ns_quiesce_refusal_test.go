@@ -31,8 +31,17 @@ const ucxMemberError = "gpushare suspend: nvsnap-gpu-suspend suspend: exit statu
 	"pid=1 quiesce: err UCX cannot be released: /opt/hpcx/ompi/lib/./libopen-pal.so.80 calls ucp_worker_flush_nb, which this library does not handle\npid=1 resume: ok resumed)"
 
 // checkpointFailing runs nsEngine.Checkpoint for one GPU member whose
-// agent answers the checkpoint with HTTP 500 and body.
+// agent answers the checkpoint with HTTP 500 and body; the member mounts
+// the agent's current bundle.
 func checkpointFailing(t *testing.T, body string) error {
+	t.Helper()
+	return checkpointFailingBundles(t, body, "b2", "b2")
+}
+
+// checkpointFailingBundles is checkpointFailing with the member's pod
+// mounting bundle podBundle and the agent's current bundle current (""
+// for none).
+func checkpointFailingBundles(t *testing.T, body, podBundle, current string) error {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/checkpoint" {
@@ -48,9 +57,22 @@ func checkpointFailing(t *testing.T, body string) error {
 	}
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"},
 		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: "InternalIP", Address: u.Hostname()}}}}
+	root := t.TempDir()
+	if current != "" {
+		if err := os.MkdirAll(filepath.Join(root, "versions", current), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "current-bundle"), []byte(current), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	p := memberPod("decode-0", true, 0)
 	p.Spec.NodeName = "n1"
-	a := &Agent{kubeClient: fake.NewClientset(node, p), config: Config{ListenAddr: ":" + u.Port()}, log: quietLog()}
+	if podBundle != "" {
+		p.Spec.Volumes = []corev1.Volume{{Name: "nvsnap-gpushare-lib",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: root + "/versions/" + podBundle}}}}
+	}
+	a := &Agent{kubeClient: fake.NewClientset(node, p), config: Config{ListenAddr: ":" + u.Port(), Webhook: WebhookConfig{HostBundleRoot: root}}, log: quietLog()}
 	e := &nsEngine{n: &nsCapture{a: a}, log: quietEntry(), containers: map[string]string{}}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -307,5 +329,89 @@ func TestStructuralQuiesceRepliesAreTheShims(t *testing.T) {
 	// pattern's alternatives counted with it).
 	if len(structuralQuiesceReplies) != 10 {
 		t.Fatalf("%d structural patterns: pin each new one to the shim's reply above", len(structuralQuiesceReplies))
+	}
+}
+
+// Two agents whose sticky keys differ (agents of two builds during a
+// stalled rollout, or a node whose bundle is not staged) on a
+// configuration the shim refuses every time: each agent quiesces it once,
+// never again, though each refusal gives its capture attempt back. A third
+// agent build is tried once more. (Ported from the adversarial review's
+// repro: before, 20 alternating rounds quiesced 20 times.)
+func TestNSStructuralRefusalDoesNotBounceBetweenAgents(t *testing.T) {
+	old := agentBuildID
+	t.Cleanup(func() { agentBuildID = old })
+	build := "agent-1"
+	agentBuildID = func() string { return build }
+	ctx := context.Background()
+	labels := map[string]string{"function-version-id": "fv-q"}
+	kc := fake.NewSimpleClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "sr-a", Labels: labels}})
+	a := newTestAgent(t, t.TempDir())
+	a.kubeClient = kc
+	n := a.namespaceCapture()
+	e := &nsEngine{n: n, log: quietEntry(), containers: map[string]string{}}
+	scope, _ := n.cfg.Scope(labels)
+	key := nscapture.RecordKey(scope, a.keyDriver(ctx))
+	slot := nscapture.Slot{Group: "apps", Kind: "StatefulSet", Name: "decode", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}
+	p := memberPod("decode-0", true, 0)
+	p.Namespace = "sr-a"
+	plan := &nscapture.Plan{Namespace: "sr-a", Scope: scope, Members: []nscapture.Member{{Pod: p, GPU: true, Slot: slot}}}
+	refusal := &nscapture.Refusal{Reason: nscapture.ReasonQuiesceRefused, Detail: "NCCL GIN is in use"}
+	// round is one scale-up under build b: whether it quiesced, and
+	// whether admission found the refusal (the instance not held).
+	round := func(b string) (quiesced, notHeld bool) {
+		t.Helper()
+		build = b
+		_, found, err := n.record(ctx, "sr-a", labels)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if why, _, _ := e.RecordBlocks(ctx, key, e.Sticky(key)); why != "" {
+			if !found {
+				t.Fatalf("build %s: the capture is skipped, yet admission holds the instance for it", b)
+			}
+			return false, found
+		}
+		claimed, started, err := e.ClaimRecord(ctx, key, plan)
+		if err != nil || !claimed {
+			t.Fatalf("build %s: not blocked, yet not claimed (the instance would wait as record-busy): %v %v", b, claimed, err)
+		}
+		if _, err := e.CommitRecord(ctx, key, started, nscapture.Record{Key: key, State: nscapture.StateFailed, Scope: scope, Slots: []nscapture.Slot{slot}}, refusal); err != nil {
+			t.Fatal(err)
+		}
+		return true, found
+	}
+	quiesces := 0
+	for i := 0; i < 20; i++ {
+		if q, _ := round([]string{"agent-1", "agent-2"}[i%2]); q {
+			quiesces++
+		}
+	}
+	if quiesces != 2 {
+		t.Fatalf("two alternating agent builds quiesced a configuration refused every time %d times, want once each", quiesces)
+	}
+	if q, _ := round("agent-3"); !q {
+		t.Fatal("a new agent build is not tried")
+	}
+	if q, notHeld := round("agent-3"); q || !notHeld {
+		t.Fatalf("a build that was refused is tried again (%v) or its instance held (%v)", q, !notHeld)
+	}
+}
+
+// The refusal came from the shim the members' pods mounted at admission,
+// not from the capturing agent's current bundle: an instance admitted
+// under another bundle than the agent's (an agent rollout since) is a
+// failed capture, counted, not a refusal sticky under the new bundle,
+// which would never try the new bundle's shim.
+func TestNSQuiesceRefusalOfAnotherBundleIsTransient(t *testing.T) {
+	if err := checkpointFailingBundles(t, ucxMemberError, "b1", "b2"); func() bool { var r *nscapture.Refusal; return errors.As(err, &r) }() {
+		t.Fatalf("a refusal from a member of bundle b1, captured under b2, was classed structural: %v", err)
+	}
+	if err := checkpointFailingBundles(t, ucxMemberError, "", ""); func() bool { var r *nscapture.Refusal; return errors.As(err, &r) }() {
+		t.Fatalf("a refusal on a node with no bundle staged was classed structural: %v", err)
+	}
+	var r *nscapture.Refusal
+	if err := checkpointFailingBundles(t, ucxMemberError, "b2", "b2"); !errors.As(err, &r) || r.Class() != nscapture.Structural {
+		t.Fatalf("a refusal from the agent's own bundle is not structural: %v", err)
 	}
 }

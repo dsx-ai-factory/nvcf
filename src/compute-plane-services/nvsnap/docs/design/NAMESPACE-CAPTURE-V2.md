@@ -1079,8 +1079,14 @@ admission for a capture.
 The agent classes each GPU member's reply by its text
 (`internal/agent/ns_quiesce_refusal.go`). One reply in the structural
 list makes the attempt `quiesce-refused` (structural), but only when the
-checkpoint did not stop the members and no member was left needing
-replacement. Any other failure stays `capture-failed`.
+checkpoint did not stop the members, no member was left needing
+replacement, and every GPU member mounts the capturing agent's node
+bundle (`sameBundle`: the refusal is the shim's in the bundle the pod
+mounted at admission, and the sticky key below is the agent's bundle).
+Any other failure stays `capture-failed`. An instance admitted under
+bundle B1 and captured after the agents rolled to B2 is therefore a
+counted, transient failure, never a refusal keyed on B2 that B2's shim
+never made.
 
 - **Structural** (a property of the workload's code or libraries: the
   same image and configuration refuse again on every instance): UCX held
@@ -1116,8 +1122,10 @@ Recorded:
 - The attempt is given back (`captures` less one): nothing was frozen
   longer than the quiesce vote, and it does not count against
   `criuGroupMaxCaptures`.
-- While `refusedSticky` matches this agent, later instances are not
-  touched. Admission reads the record as refused (`Record.Refused`), so
+- The sticky key is also added to `refusedStickies`, which every later
+  claim and commit of the record keeps (the newest 16).
+- While this agent's sticky key is in `refusedStickies`, later instances
+  are not touched. Admission reads the record as refused (`Record.Refused`), so
   their pods are neither held nor placeholders and start cold. Their
   attempt is skipped (`RecordBlocks`), so nothing is frozen.
 
@@ -1126,11 +1134,17 @@ Released:
 - by a new function version: another record key, captured as new;
 - by a new nvsnap build: the sticky key holds the node bundle (the shim
   and its tool) and the agent's build, so a build that can release the
-  holder is tried without any manual step. Every build is tried: one
-  quiesce vote per configuration per nvsnap release, never more. Once
-  the key no longer matches, admission holds the next instance again and
+  holder is tried without any manual step. Each agent configuration
+  (bundle, shim flags, build) is tried once: one quiesce vote per
+  configuration per nvsnap release, never more. When this agent's key is
+  not in `refusedStickies`, admission holds the next instance again and
   the claim takes the refusal over (`structuralRefusalLifted`), even
-  under the same bundle, which `criuGroupRecaptures` alone would refuse;
+  under the same bundle, which `criuGroupRecaptures` alone would refuse.
+  Agents of two keys at once (a stalled rollout, a node with no bundle
+  staged) each quiesce it once and then both skip it; without the list
+  they took the refusal from each other on every scale-up, and the
+  attempt each refusal gives back never ended it
+  (`TestNSStructuralRefusalDoesNotBounceBetweenAgents`);
 - by a change of `gpushareIBV` or `nixlPause`, as for any structural
   refusal.
 
@@ -1140,11 +1154,14 @@ a webhook fix held MPTCP sockets, and later deployments did not. A
 refusal by name at the quiesce reads which libraries the image loads and
 which calls they import. Those are the function version's (the record
 key). What nvsnap adds at admission is the agent build's, which is in the
-sticky key. Two cases remain, and each costs cold starts until the next
-build, never a freeze. One is an instance whose pods build A admitted and
-build B captured (an agent rollout during its first warm): it is refused
-under B. The other is the same function version scheduled on another node
-class, where NCCL chooses another transport. v1 preflight refusals are
+sticky key. An instance whose pods mount another bundle than the
+capturing agent's is never recorded structural (`sameBundle`). One case
+remains: the same function version scheduled on another node class,
+where NCCL chooses another transport, inherits the refusal until the next
+build. It costs cold starts, never a freeze. An instance admitted by an
+older agent build under the same bundle is refused under the new build;
+the webhook change that could matter there ships in the agent build, so
+that case needs the next build too. v1 preflight refusals are
 unchanged.
 
 ## Open questions
