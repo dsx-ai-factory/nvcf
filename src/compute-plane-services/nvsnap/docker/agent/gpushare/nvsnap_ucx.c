@@ -267,6 +267,7 @@ static pthread_mutex_t ux_mu = PTHREAD_MUTEX_INITIALIZER;
 static int *ux_own, ux_n_own;  /* RDMA files UCX opened, ascending (see nvsnap_ucx_fds) */
 static int ux_rdma_list(int **out);
 static void ux_own_after(int *before, int nb);
+static void ux_own_prune(void);
 static struct ux_obj **ux_objs;
 static int ux_n_objs, ux_cap_objs;
 
@@ -932,7 +933,7 @@ API void ucp_cleanup(ucp_context_h context)
     if (l) l->cleanup(UREAL(o, context));
     if (o) ux_free_obj(o);
     pthread_mutex_lock(&ux_mu);
-    ux_own_after(NULL, -1);  /* the files it closed are not UCX's any more */
+    ux_own_prune();  /* the files it closed are not UCX's any more */
     pthread_mutex_unlock(&ux_mu);
     ux_leave();
 }
@@ -1003,7 +1004,7 @@ API void ucp_worker_destroy(ucp_worker_h worker)
     if (l) l->worker_destroy(UREAL(o, worker));
     if (o) ux_free_obj(o);
     pthread_mutex_lock(&ux_mu);
-    ux_own_after(NULL, -1);
+    ux_own_prune();
     pthread_mutex_unlock(&ux_mu);
     ux_leave();
 }
@@ -2436,7 +2437,7 @@ int nvsnap_ucx_rebind_line(const char *line)
  * be more than any fixed window). One another thread opens meanwhile is
  * taken for UCX's too, and then fails the dump instead, which rolls the
  * capture back; a number another thread closes and UCX gets meanwhile is
- * not UCX's, and "quiesce" refuses on it. */
+ * not UCX's, and every later "quiesce" refuses on it. */
 
 static int ux_cmp_int(const void *a, const void *b)
 {
@@ -2484,14 +2485,12 @@ static int ux_rdma_list(int **out)
     return n;
 }
 
-/* ux_mu held, after a call that may open or close devices; before (nb
- * files, from ux_rdma_list before the call) is freed. UCX's files are then
- * the files open now that were UCX's or are new: before's are someone
- * else's. A file that is not open now (UCX closed it: ucp_cleanup,
- * ucp_worker_destroy) is not UCX's any more, so a number another user
- * gets later counts. When now cannot be listed, none is kept (left in,
- * "quiesce" refuses); when before could not be (or, NULL and -1, after a
- * call that only closes), none is added. */
+/* ux_mu held, after a call that may open devices; before (nb files, from
+ * ux_rdma_list before the call) is freed. UCX's files are then the files
+ * open now that were UCX's or are new: before's are someone else's. A file
+ * that is not open now is not UCX's any more. When now cannot be listed,
+ * none is kept (left in, "quiesce" refuses); when before could not be,
+ * none is added. */
 static void ux_own_after(int *before, int nb)
 {
     int *now, nn = ux_rdma_list(&now), k = 0;
@@ -2501,6 +2500,21 @@ static void ux_own_after(int *before, int nb)
     free(ux_own);
     ux_own = now;
     ux_n_own = k;
+}
+
+/* ux_mu held, after a call that only closes devices (ucp_cleanup,
+ * ucp_worker_destroy): a file of UCX's that is not open now is not UCX's
+ * any more, so a number another user gets later counts. It only removes:
+ * when the file table cannot be listed (no file number left, no memory),
+ * UCX's files stay as they were. */
+static void ux_own_prune(void)
+{
+    int *now, nn = ux_rdma_list(&now), k = 0;
+    if (nn < 0) return;
+    for (int i = 0; i < ux_n_own; i++)
+        if (ux_has(now, nn, ux_own[i])) ux_own[k++] = ux_own[i];
+    ux_n_own = k;
+    free(now);
 }
 
 /* As nvsnap_ibv_fds: the count of UCX's files, of which the first max are

@@ -24,7 +24,9 @@ that
     file another user opened before (above the old 64-file window) UCX's:
     that file counts, and UCX's do not;
   * after ucp_cleanup closed UCX's files, files another user opens under
-    the same numbers count.
+    the same numbers count;
+  * a ucp_cleanup after which the file table cannot be listed (no file
+    number left) removes nothing from UCX's files: a prune only removes.
 
 Run: python3 -I tests/gpushare/host/test_ucx_fds.py
 (CUDA_INC names the directory with cuda.h, default /usr/local/cuda/include;
@@ -82,7 +84,9 @@ int nvsnap_ibv_fds(int *out, int max)
 
 # A stub libucp: ucp_init opens UCX_N files on IBDIR/uverbs0 (and, SHIFT
 # set, then has NCCL close its lowest file, as another thread may meanwhile);
-# ucp_cleanup closes them. stub_fds lists the files it holds.
+# ucp_cleanup closes them, then (FILL set) takes every file number left, so
+# the library cannot list the file table; stub_unfill gives them back.
+# stub_fds lists the files it holds.
 UCP = r"""
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -91,6 +95,11 @@ UCP = r"""
 #include <stdlib.h>
 #include <unistd.h>
 int stub_fds[512], stub_n;
+static int fill[4096], n_fill;
+void stub_unfill(void)
+{
+    while (n_fill) close(fill[--n_fill]);
+}
 int8_t ucp_init_version(unsigned a, unsigned b, const void *params, const void *config, void **ctx)
 {
     char p[512];
@@ -112,15 +121,21 @@ void ucp_cleanup(void *ctx)
     for (int i = 0; i < stub_n; i++) close(stub_fds[i]);
     stub_n = 0;
     free(ctx);
+    if (getenv("FILL"))
+        while (n_fill < 4096 && (fill[n_fill] = dup(0)) >= 0) n_fill++;
 }
 """
 
 # argv: the shim. FOREIGN: files another user opens before ucp_init;
-# CLEANUP set: ucp_cleanup, then REOPEN files another user opens after it.
+# CLEANUP set: ucp_cleanup (FILL set: with the file limit lowered to 64, so
+# the stub can take every number left), then REOPEN files another user
+# opens after it. ucx_own_before: UCX's files as the library had them
+# before the cleanup.
 # Prints UCX's files as the library has them and as the stub does, the
 # RDMA check's count, and whether "quiesce" passed.
 PROBE = r"""
 #include "gpushare.c"
+#include <sys/resource.h>
 
 static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
 static void print_list(const char *k, int *v, int n)
@@ -150,12 +165,25 @@ int main(int argc, char **argv)
     ucp_context_h ctx;
     ucs_status_t s = ucp_init_version(1, 0, &params, NULL, &ctx);
     if (s != UCS_OK) { printf("init=%d\n", (int)s); return 6; }
+    static int own[4096];
+    int n;
     if (getenv("CLEANUP")) {
+        n = nvsnap_ucx_fds(own, 4096);
+        print_list("ucx_own_before", own, n < 4096 ? n : 4096);
+        struct rlimit was, low;
+        getrlimit(RLIMIT_NOFILE, &was);
+        low = was;
+        low.rlim_cur = 64;
+        if (getenv("FILL") && setrlimit(RLIMIT_NOFILE, &low)) return 8;
         ucp_cleanup(ctx);
+        if (getenv("FILL")) {
+            void (*unfill)(void) = (void (*)(void))dlsym(u, "stub_unfill");
+            unfill();
+            setrlimit(RLIMIT_NOFILE, &was);
+        }
         if (open_foreign(getenv("REOPEN") ? atoi(getenv("REOPEN")) : 0) < 0) return 7;
     }
-    static int own[4096];
-    int n = nvsnap_ucx_fds(own, 4096);
+    n = nvsnap_ucx_fds(own, 4096);
     print_list("ucx_own", own, n < 4096 ? n : 4096);
     int *sf = dlsym(u, "stub_fds"), *sn = dlsym(u, "stub_n");
     print_list("ucx_stub", sf, *sn);
@@ -234,6 +262,14 @@ class UcxFds(unittest.TestCase):
         self.assertEqual((out["ucx_own"], out["ucx_stub"]), ("-", "-"), "UCX's closed files are still UCX's: %s" % out)
         self.assertEqual((out["pause_open"], out["quiesce_ok"]), ("2", "0"),
                          "another user's files under UCX's old numbers were left out: %s" % out)
+
+    def test_a_cleanup_whose_listing_fails_removes_nothing(self):
+        # The file table cannot be listed after ucp_cleanup: what UCX
+        # closed is not known, so UCX's files stay as they were.
+        out = self.probe(NFDS=2, UCX_N=2, CLEANUP=1, FILL=1)
+        self.assertNotEqual(out["ucx_own_before"], "-", out)
+        self.assertEqual(out["ucx_own"], out["ucx_own_before"],
+                         "a prune that could not list the file table changed UCX's files: %s" % out)
 
 
 if __name__ == "__main__":

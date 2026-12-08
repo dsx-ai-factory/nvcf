@@ -582,11 +582,12 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   after the drain, as such a callback may make what cannot be released
   (memory UCX allocates), and `release` checks once more before it
   destroys anything. A worker is progressed only once no other thread is
-  inside UCX, so none can be destroying it. Nothing is destroyed: the RDMA check leaves UCX's own device files
-  out (those opened while UCX made a context or worker, and not closed
-  since by `ucp_cleanup` or `ucp_worker_destroy`), as it does NCCL's, and a quiesce that goes no further (refused later, given up,
-  `resume`, or the launch lease running out) lets UCX work run on as it
-  was.
+  inside UCX, so none can be destroying it. Nothing is destroyed: the RDMA
+  check leaves UCX's own device files out (those opened while UCX made a
+  context or worker, and not closed since by `ucp_cleanup` or
+  `ucp_worker_destroy`), as it does NCCL's, and a quiesce that goes no
+  further (refused later, given up, `resume`, or the launch lease running
+  out) lets UCX work run on as it was.
 - **`release`**: every rkey, endpoint, memory registration and worker,
   then the context, is destroyed, before any GPU memory goes. Endpoints are
   force-closed as the drain progresses: without the record lock, with the
