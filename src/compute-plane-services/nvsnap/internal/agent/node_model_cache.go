@@ -333,10 +333,22 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 	}
 }
 
-// restampLegacy judges, once per agent run, each generation of d's key
-// built before the completeness rule, and records the verdict on those it
-// lets be shared (modelcache.Store.Restamp). It reports whether the key
-// then has a servable generation.
+// restampLegacy judges each generation of d's key built before the
+// completeness rule, and records the verdict on those it lets be shared
+// (modelcache.Store.Restamp). A generation is judged once per agent run,
+// except that one whose judging hit an I/O error (a full or failing
+// disk) is judged again on a later tick: otherwise the pod downloads,
+// and its harvest publishes a second copy of a tree the node has. A
+// generation the rule refuses can never be served and is removed. It
+// reports whether the key then has a servable generation.
+//
+// Removing under a shared hold on the key is safe: the hold keeps the
+// key from being evicted; harvests and fills only add generations; a
+// generation without a verdict is never seeded (LatestIn), offered to a
+// peer (Latest) or listed in a peer manifest, so no transfer or helper
+// of this version reads it; and the removal renames it out of view
+// before deleting it. A helper from before the rule that is seeding from
+// it when it goes finds the copy unusable and downloads.
 func (c *nodeModelCache) restampLegacy(d webhook.ModelCacheDownload) bool {
 	if !c.begin(d.Key, false) {
 		return false
@@ -346,17 +358,31 @@ func (c *nodeModelCache) restampLegacy(d webhook.ModelCacheDownload) bool {
 	for _, gen := range c.store.Generations(d.Key) {
 		c.mu.Lock()
 		done := c.restamped[gen]
-		c.restamped[gen] = true
 		c.mu.Unlock()
 		if done {
 			continue
 		}
+		log := c.log.WithFields(logrus.Fields{"key": d.Key, "gen": filepath.Base(gen)})
 		servable, err := c.store.Restamp(gen, d.VariesByPod)
-		if err != nil {
-			c.log.WithError(err).WithFields(logrus.Fields{"key": d.Key, "gen": filepath.Base(gen)}).
-				Info("model cache: a copy from before the completeness rule is not used")
+		if err != nil && modelcache.Transient(err) {
+			log.WithError(err).Warn("model cache: judging a copy from before the completeness rule failed; trying again")
 			continue
 		}
+		if err != nil {
+			if rerr := c.store.RemoveGeneration(d.Key, gen); rerr != nil {
+				log.WithError(err).WithField("remove_error", rerr.Error()).
+					Warn("model cache: a copy from before the completeness rule is not used, and removing it failed")
+				c.mu.Lock()
+				c.restamped[gen] = true
+				c.mu.Unlock()
+			} else {
+				log.WithError(err).Info("model cache: removed a copy from before the completeness rule; it is not used")
+			}
+			continue
+		}
+		c.mu.Lock()
+		c.restamped[gen] = true
+		c.mu.Unlock()
 		ok = ok || servable
 	}
 	if ok {

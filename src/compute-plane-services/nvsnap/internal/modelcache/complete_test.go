@@ -5,8 +5,12 @@ package modelcache
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -238,5 +242,55 @@ func TestHarvestAndRestampRefuseAModelConfigWithoutWeights(t *testing.T) {
 	}
 	if _, m, ok := s.Latest("kr"); ok {
 		t.Fatalf("served %+v", m)
+	}
+}
+
+// An I/O error is not a verdict: a restamp that hit one may pass later.
+// A file the manifest names that is gone is a verdict.
+func TestTransientTellsIOErrorsFromVerdicts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"an index read fails", fmt.Errorf("%w: index i.json: %w", ErrIncomplete, syscall.EIO), true},
+		{"the disk is full", &fs.PathError{Op: "write", Path: "MANIFEST.restamp", Err: syscall.ENOSPC}, true},
+		{"permission denied", &os.LinkError{Op: "rename", Old: "a", New: "b", Err: syscall.EACCES}, true},
+		{"a shard is missing", fmt.Errorf("%w: s is missing or empty", ErrIncomplete), false},
+		{"an index is gone", fmt.Errorf("%w: index i.json: %w", ErrIncomplete, syscall.ENOENT), false},
+		{"the download varies by pod", ErrVariesByPod, false},
+		{"an index does not match its checksum", fmt.Errorf("%w: index i.json: %w", ErrIncomplete, ErrCorrupt), false},
+	} {
+		if got := Transient(tc.err); got != tc.want {
+			t.Errorf("%s: transient = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// RemoveGeneration takes a generation out of view and deletes it; it
+// touches nothing outside the key's generations.
+func TestRemoveGeneration(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	gen := harvest(t, s, "k", modelTree(t))
+	other := harvest(t, s, "k2", modelTree(t))
+	if err := s.RemoveGeneration("k", other); err == nil {
+		t.Fatal("removed a generation of another key")
+	}
+	if err := s.RemoveGeneration("k", s.KeyDir("k")); err == nil {
+		t.Fatal("removed the key directory")
+	}
+	must(t, s.RemoveGeneration("k", gen))
+	if _, err := os.Stat(gen); !os.IsNotExist(err) {
+		t.Fatalf("generation still there: %v", err)
+	}
+	ents, err := os.ReadDir(s.KeyDir("k"))
+	must(t, err)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), AttemptPrefix) || strings.HasPrefix(e.Name(), GenPrefix) {
+			t.Fatalf("left %s", e.Name())
+		}
+	}
+	if gens := s.Generations("k2"); len(gens) != 1 {
+		t.Fatalf("k2 generations %v", gens)
 	}
 }

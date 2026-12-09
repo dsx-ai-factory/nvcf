@@ -436,19 +436,27 @@ func TestModelCacheDoesNotKeepAMetadataOnlyUnshardedTree(t *testing.T) {
 // completeness rule: copied whole, with no verdict in its manifest.
 func legacyGeneration(t *testing.T, s *modelcache.Store, key string, files map[string]string) string {
 	t.Helper()
-	src := t.TempDir()
+	// Harvested with the files of a full tree and a weight file added,
+	// so the rule accepts it; those are then taken out of the tree and
+	// the manifest, and the verdict stripped: the tree is exactly files.
+	all := fullTree()
+	all["legacy-filler.bin"] = "w"
 	for p, b := range files {
+		all[p] = b
+	}
+	src := t.TempDir()
+	for p, b := range all {
 		write(t, src, p, b)
 	}
-	// Harvested with a weight file the rule accepts unjudged, which is
-	// then taken out of the tree and the manifest, and the verdict
-	// stripped: the tree is exactly files.
-	write(t, src, "legacy-filler.bin", "w")
 	gen, err := s.Harvest(key, src, modelcache.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dropFromGeneration(t, gen, "legacy-filler.bin")
+	for p := range all {
+		if _, keep := files[p]; !keep {
+			dropFromGeneration(t, gen, p)
+		}
+	}
 	stripVerdict(t, gen)
 	return gen
 }
@@ -557,4 +565,64 @@ func readOnly(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+}
+
+// A copy from before the rule whose verdict could not be written (the
+// disk full or failing) is judged again on a later tick, once the write
+// can succeed: the node does not download a second copy of a tree it
+// has.
+func TestModelCacheRetriesRestampingACopyAfterAnIOError(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	pod := cachePod(t, "decode-0", "a", "u1") // init not run yet
+	key := keyOf(pod)
+	gen := legacyGeneration(t, a.c.store, key, fullTree())
+	readOnly(t, gen)
+	addPod(t, kube, pod)
+	a.c.tick(context.Background())
+	if a.has(key) {
+		t.Fatal("served while its verdict could not be written")
+	}
+	if err := os.Chmod(gen, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.c.tick(context.Background())
+	if !a.has(key) {
+		t.Fatal("a complete copy is not judged again after an I/O error")
+	}
+	if gens := a.c.store.Generations(key); len(gens) != 1 || gens[0] != gen {
+		t.Fatalf("generations %v, want only %s", gens, gen)
+	}
+}
+
+// A copy from before the rule that the rule refuses can never be served:
+// it is removed, not left to take room until its key is evicted.
+func TestModelCacheRemovesACopyFromBeforeTheRuleItRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*corev1.Pod)
+		files  map[string]string
+	}{
+		{"metadata only", nil, metadataOnlyTree()},
+		{"unjudged, varies by pod", podNameEnv, map[string]string{"m/config.json": "{}", "m/w.bin": "weights"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset()
+			a := newMCNode(t, kube, "a", map[string]string{})
+			pod := cachePodWith(t, "decode-0", "a", "u1", tc.mutate) // init not run yet
+			key := keyOf(pod)
+			gen := legacyGeneration(t, a.c.store, key, tc.files)
+			addPod(t, kube, pod)
+			a.c.tick(context.Background())
+			if a.has(key) {
+				t.Fatal("a refused copy is served")
+			}
+			if _, err := os.Stat(gen); !os.IsNotExist(err) {
+				t.Fatalf("the refused copy is still there: %v", err)
+			}
+			if gens := a.c.store.Generations(key); len(gens) != 0 {
+				t.Fatalf("generations left %v", gens)
+			}
+		})
+	}
 }

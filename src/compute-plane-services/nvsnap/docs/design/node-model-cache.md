@@ -101,7 +101,8 @@ again and ignores the peer's verdict. A harvest judges the pod's volume before i
 keep evicts nothing and is not copied, and judges its copy again. Only a generation with a verdict is seeded or
 served (`Latest`, `LatestIn`, `Seed`). A generation built before the rule has none: when a pod of its key is on the
 node, the agent judges it once in place (`Restamp`) and records the verdict if the rule lets it be shared, so an
-upgrade does not make every node download again; one the rule refuses stays unused until its key is evicted. A
+upgrade does not make every node download again. Judging that hits an I/O error (a full or failing disk) is tried
+again on a later tick; one the rule refuses is removed (renamed out of view, then deleted). A
 streamed copy (single flight) is judged when its stream ends, before the done marker: if it fails, the stream ends
 without it and the pod downloads on its own.
 

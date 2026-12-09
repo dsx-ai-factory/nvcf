@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // The completeness rule (docs/design/node-model-cache.md, "Complete trees
@@ -285,4 +286,39 @@ func (s *Store) Restamp(gen string, variesByPod bool) (bool, error) {
 		return false, err
 	}
 	return true, syncDir(gen)
+}
+
+// Transient reports whether err, from Restamp, may pass on a retry: an
+// operating-system error reading or writing the generation (EIO,
+// ENOSPC, EACCES), not a verdict on its tree. A file the manifest names
+// that is not there (ENOENT, ENOTDIR, ELOOP) is a verdict: the tree is
+// damaged and stays so.
+func Transient(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	switch errno {
+	case syscall.ENOENT, syscall.ENOTDIR, syscall.ELOOP:
+		return false
+	}
+	return true
+}
+
+// RemoveGeneration deletes gen, a generation of key. It is first renamed
+// to an attempt, out of view at once: nothing lists, serves or seeds
+// from an attempt, and the agent's start removes one left behind. The
+// caller holds the key, so it is not evicted meanwhile.
+func (s *Store) RemoveGeneration(key, gen string) error {
+	keyDir := s.KeyDir(key)
+	if filepath.Dir(gen) != keyDir || !strings.HasPrefix(filepath.Base(gen), GenPrefix) {
+		return fmt.Errorf("model cache: %s is not a generation of %s", gen, key)
+	}
+	dead := filepath.Join(keyDir, AttemptPrefix+newID())
+	if err := os.Rename(gen, dead); err != nil {
+		return err
+	}
+	// Not synced: after a crash the generation is back, still without a
+	// verdict, and is refused and removed again.
+	return os.RemoveAll(dead)
 }
