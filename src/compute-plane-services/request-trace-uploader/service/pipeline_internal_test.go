@@ -38,12 +38,72 @@ func newInternalUploader(t *testing.T, spool *uploadertest.Spool, client backend
 	faults := retry.DefaultConfig()
 	faults.Transient = retry.Backoff{Base: 10 * time.Millisecond, Max: 50 * time.Millisecond}
 	faults.ResumeJitter = 0
+	// These fixtures test pipeline state, not the production create budget.
+	faults.CreatesPerMinute = 60000
+	faults.CreateBurst = 1000
 	u, err := NewUploader(cfg, client, Options{Faults: &faults})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = u.Close() })
 	return u
+}
+
+func TestDrainTakesClosedWorkBeyondThePrepareAheadBound(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	for range 21 {
+		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("backlog", 1)).Bytes())
+	}
+	fake := backendtest.NewFake()
+	fake.SetCapabilities(backend.Capabilities{AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}, Exports: true, MaxBatchFiles: 16})
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.DrainQuiet = 0
+	u.cfg.StatusInterval = 100 * time.Millisecond
+	if err := u.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	u.draining.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := u.drain(ctx, time.Now(), nil, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	files := 0
+	for _, job := range fake.Jobs() {
+		files += len(job.Files)
+	}
+	if files != 20 {
+		t.Fatalf("exported files = %d, want all 20 closed segments", files)
+	}
+}
+
+func TestDrainWaitsForAPreparedLaneHold(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("held", 1)).Bytes())
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+	fake := backendtest.NewFake()
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.DrainQuiet = 0
+	u.cfg.StatusInterval = 100 * time.Millisecond
+	if err := u.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	u.policy.IsolateLanes([]string{defaultLane, "other"})
+	for _, key := range []string{"one", "two", "three"} {
+		u.policy.Failed(time.Now(), u.caps, retry.Failure{Key: key, Lane: defaultLane, Stage: retry.StageSubmit, Fault: backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonUnavailable, RetryAfter: 300 * time.Millisecond}})
+	}
+	if !u.laneHeld(time.Now(), defaultLane) || u.laneHeld(time.Now(), "other") {
+		t.Fatal("fixture did not hold only the default lane")
+	}
+	u.draining.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	if err := u.drain(ctx, time.Now(), nil, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(fake.Jobs()); got != 1 {
+		t.Fatalf("jobs = %d, want the held destination", got)
+	}
 }
 
 // A batch that was recorded but never sent, and whose release the journal
@@ -307,56 +367,189 @@ func TestOnlyADestinationFailureCountsTowardQuarantineNotAStoppedCreate(t *testi
 	}
 }
 
-// Once the wait for quiet reaches its cutoff, no round scans the spool
-// again: a scan there spends the final pass's reserved time. A scan drops
-// the fingerprint of a file that is not on the spool, so a fingerprint
-// planted after the last scan before the cutoff shows whether one ran.
-func TestTheWaitForQuietDoesNotScanTheSpoolAfterItsCutoff(t *testing.T) {
+// A drain whose context has ended must not start another intake.
+func TestDrainDoesNotScanAfterItsDeadline(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	u := newInternalUploader(t, spool, backendtest.NewFake())
+	if err := u.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	gone := fileIdentity{name: "not-on-the-spool"}
-	plant := func(u *Uploader) {
-		u.intakeMu.Lock()
-		defer u.intakeMu.Unlock()
-		u.fingerprints[gone] = "planted"
+	u.fingerprints[gone] = "planted"
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := u.drain(ctx, time.Now(), nil, func() {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("drain error = %v", err)
 	}
-	cases := []struct {
-		name string
-		// began is how long before awaitQuiet starts SIGTERM arrived.
-		began time.Duration
-		// plantAfter is when, after awaitQuiet starts, to plant the
-		// fingerprint; negative plants it before.
-		plantAfter time.Duration
+	if _, ok := u.fingerprints[gone]; !ok {
+		t.Fatal("drain scanned after cancellation")
+	}
+}
+
+func TestDrainRecognizesATerminalFileWithAReloadedTimestamp(t *testing.T) {
+	f := newEvictionFixture(t)
+	size, mtime := f.fileIdentity(t)
+	reloaded := mtime.In(time.FixedZone("journal", 3600))
+	if mtime == reloaded || !mtime.Equal(reloaded) {
+		t.Fatal("fixture must represent the same instant with a different location")
+	}
+	seg := f.discover(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", size, reloaded)
+	if err := f.u.store.BeginPrepare(seg.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.u.store.MarkEmpty(seg.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.u.store.FinishNotExported(seg.ID); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := f.u.drainPending(time.Now().Add(time.Second))
+	if err != nil || pending {
+		t.Fatalf("pending = %v, error = %v; terminal file is already known", pending, err)
+	}
+}
+
+func TestDrainPollsAtTheStatusIntervalAndBeforeTheDeadline(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+	fake := backendtest.NewFake()
+	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.DrainQuiet = 0
+	u.cfg.DrainTimeout = 1200 * time.Millisecond
+	u.cfg.StatusInterval = 700 * time.Millisecond
+	if err := u.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), u.cfg.DrainTimeout)
+	defer cancel()
+	_ = u.drain(ctx, time.Now(), nil, func() {})
+	if got := fake.Jobs()[0].StatusCalls; got != 3 {
+		t.Fatalf("status calls = %d, want initial, interval and final polls", got)
+	}
+}
+
+func TestDrainIgnoresReceiptsForAnotherBackend(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+	fake := backendtest.NewFake()
+	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.DrainQuiet = 0
+	ctx := context.Background()
+	if err := u.start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.takeClosed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	if pending, err := u.drainPending(deadline); err != nil || !pending {
+		t.Fatalf("current backend pending = %v, error = %v", pending, err)
+	}
+	u.name = "replacement"
+	if err := u.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.Jobs()[0].StatusCalls; got != 0 {
+		t.Fatalf("status calls for another backend = %d, want 0", got)
+	}
+	if pending, err := u.drainPending(deadline); err != nil || pending {
+		t.Errorf("foreign backend pending = %v, error = %v, want false", pending, err)
+	}
+	began := time.Now()
+	drainCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := u.drain(drainCtx, began, nil, func() {}); err != nil {
+		t.Errorf("drain: %v", err)
+	}
+	if elapsed := time.Since(began); elapsed > time.Second {
+		t.Errorf("drain took %v, want prompt exit for a foreign receipt", elapsed)
+	}
+}
+
+func TestDrainCountsBlockedIntakeOnlyWhenItCanProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		resumeAfter time.Duration
+		diskFull    bool
+		inFlight    bool
+		wantPending bool
 	}{
-		// The cutoff is 1 s after SIGTERM; the rounds run at 0 s and at
-		// the cutoff, so 500 ms falls between them.
-		{name: "the cutoff passes while the wait sleeps", began: 0, plantAfter: 500 * time.Millisecond},
-		// A scan in flight at the cutoff returns after it, then the wait
-		// starts.
-		{name: "the cutoff passed before the wait started", began: 2 * time.Second, plantAfter: -1},
-	}
-	for _, tc := range cases {
+		{name: "breaker beyond deadline", resumeAfter: time.Hour},
+		{name: "breaker before deadline", resumeAfter: time.Second, wantPending: true},
+		{name: "disk pause", diskFull: true},
+		{name: "disk pause with delivery pending", diskFull: true, inFlight: true, wantPending: true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
-			u := newInternalUploader(t, spool, backendtest.NewFake())
-			if err := u.start(context.Background()); err != nil {
+			for range 3 {
+				spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("record", 1)).Bytes())
+			}
+			fake := backendtest.NewFake()
+			fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
+			u := newInternalUploader(t, spool, fake)
+			u.cfg.DrainQuiet = 0
+			u.cfg.Spool.Eviction = "none"
+			volume := &fullVolume{dir: spool.Dir, total: 1 << 40}
+			u.volume = volume
+			ctx := context.Background()
+			if err := u.start(ctx); err != nil {
 				t.Fatal(err)
 			}
-			u.cfg.DrainQuiet = 4 * time.Second
-			u.cfg.DrainTimeout = 5 * time.Second
-			// The wait does not end on quiet.
-			u.cfg.DrainMinWait = time.Hour
-			if tc.plantAfter < 0 {
-				plant(u)
-			} else {
-				timer := time.AfterFunc(tc.plantAfter, func() { plant(u) })
-				t.Cleanup(func() { timer.Stop() })
+			if tc.inFlight {
+				if err := u.takeClosed(ctx); err != nil {
+					t.Fatal(err)
+				}
+				spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("later", 2)).Bytes())
 			}
-
-			u.awaitQuiet(context.Background(), time.Now().Add(-tc.began))
-
-			u.intakeMu.Lock()
-			defer u.intakeMu.Unlock()
-			if _, ok := u.fingerprints[gone]; !ok {
-				t.Fatal("the wait scanned the spool after its cutoff, spending the final pass's time")
+			if tc.diskFull {
+				volume.extra = volume.total
+			} else {
+				tripAt := time.Now().Add(-u.faults.QuarantineResume + tc.resumeAfter)
+				for range u.faults.QuarantineTrip {
+					u.policy.Breaker().QuarantinedAt(tripAt)
+				}
+			}
+			if pending, err := u.drainPending(time.Now().Add(3 * time.Second)); err != nil || pending != tc.wantPending {
+				t.Errorf("before intake pending = %v, error = %v, want %v", pending, err, tc.wantPending)
+			}
+			if err := u.intake(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.inFlight {
+				wantRecorded := 0
+				if tc.diskFull {
+					wantRecorded = 1 // take discovers the first file before checking space.
+				}
+				if got := len(u.store.Segments()); got != wantRecorded {
+					t.Fatalf("recorded segments = %d, want %d with an unrecorded file left", got, wantRecorded)
+				}
+			}
+			pending, err := u.drainPending(time.Now().Add(3 * time.Second))
+			if err != nil || pending != tc.wantPending {
+				t.Errorf("pending = %v, error = %v, want %v", pending, err, tc.wantPending)
+			}
+			if !tc.diskFull && !u.policy.Breaker().TrippedAt(time.Now()) {
+				t.Fatal("checking future progress resumed the breaker early")
+			}
+			if !tc.wantPending {
+				began := time.Now()
+				drainCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				if err := u.drain(drainCtx, began, nil, func() {}); err != nil {
+					t.Errorf("drain: %v", err)
+				}
+				if elapsed := time.Since(began); elapsed > time.Second {
+					t.Errorf("blocked drain took %v, want prompt exit", elapsed)
+				}
+			}
+			volume.extra = 0
+			u.policy.Breaker().Reset()
+			if pending, err := u.drainPending(time.Now().Add(3 * time.Second)); err != nil || !pending {
+				t.Fatalf("resumed intake pending = %v, error = %v, want true", pending, err)
 			}
 		})
 	}

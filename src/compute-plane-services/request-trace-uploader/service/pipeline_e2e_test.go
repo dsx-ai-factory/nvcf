@@ -50,12 +50,18 @@ func spoolWith(t *testing.T, segments ...[]string) (*uploadertest.Spool, []strin
 	return spool, closed
 }
 
-func newUploader(t *testing.T, spool *uploadertest.Spool, client backend.Client, opts service.Options, env map[string]string) *service.Uploader {
+func newUploader(t *testing.T, spool *uploadertest.Spool, client backend.Client, opts service.Options, env map[string]string, tune ...func(*config.Config)) *service.Uploader {
 	t.Helper()
 	if opts.Faults == nil {
 		opts.Faults = fastFaults()
 	}
-	uploader, err := service.NewUploader(loadEnv(t, spoolEnv(t, spool.Dir, env)), client, opts)
+	cfg := loadEnv(t, spoolEnv(t, spool.Dir, env))
+	// Tests may shorten runtime intervals below the environment's operator
+	// minimums; assertions about configuration still use LoadStrict.
+	for _, apply := range tune {
+		apply(&cfg)
+	}
+	uploader, err := service.NewUploader(cfg, client, opts)
 	if err != nil {
 		t.Fatalf("NewUploader() error = %v", err)
 	}
@@ -397,6 +403,7 @@ func TestRunPollsOnTheStatusIntervalNotOnEveryScan(t *testing.T) {
 	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{
 		config.EnvScanInterval:   "1s",
 		config.EnvStatusInterval: "1h",
+		config.EnvDrainTimeout:   "250ms",
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

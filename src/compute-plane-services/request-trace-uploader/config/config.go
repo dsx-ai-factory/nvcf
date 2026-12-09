@@ -115,7 +115,8 @@ type Config struct {
 	// DrainTimeout bounds the shutdown drain after SIGTERM.
 	DrainTimeout time.Duration
 	// DrainQuiet is how long the spool must stay still during the drain
-	// before the final pass. Zero runs the final pass at once.
+	// before it may finish. Zero skips waiting for quiet; pending delivery
+	// still uses the remaining drain budget.
 	DrainQuiet time.Duration
 	// DrainMinWait is how long after SIGTERM the drain keeps taking
 	// segments before a quiet spool may end it.
