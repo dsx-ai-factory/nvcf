@@ -38,42 +38,40 @@ import org.junit.jupiter.api.extension.ExtendWith;
 @ExtendWith(TestCleanerExtension.class)
 class ApiKeysSchemaMigrationIntegrationTest {
 
-    private static final String M1_MIGRATION = "05_add_multi_tenant_schema.up.sql";
+    private static final String ACCOUNT_SCHEMA_MIGRATION = "04_add_nca_id_and_keys_by_account.up.sql";
     private static final String MANAGEMENT_TABLE = "keys_by_owner_and_account_and_service";
 
     @Test
-    void upgradeIndexesExistingM0RowsAndPreservesTheirDataWhenReapplied() throws IOException {
+    void upgradeAddsAccountSchemaAndPreservesLegacyRowsWhenReapplied() throws IOException {
         Session session = IntegrationTestConfiguration.CQL_SESSION;
         var keyspace = "api_keys_test_" + UUID.randomUUID().toString().replace("-", "");
         session.execute("CREATE KEYSPACE " + keyspace + " WITH replication = "
                 + "{'class': 'SimpleStrategy', 'replication_factor': 1}");
         try {
-            applyMigration(session, keyspace, "m0_init_tables.cql");
-            applyMigration(session, keyspace, "04_add_nca_id_and_keys_by_account.up.sql");
-            session.execute("INSERT INTO " + keyspace + ".keys (api_key_hash, nca_id, status, key_details)"
-                    + " VALUES ('existing-hash', 'account-a', 'ACTIVE', 'existing-details')");
+            applyMigration(session, keyspace, "pre_multi_tenant_init_tables.cql");
+            session.execute("INSERT INTO " + keyspace + ".keys (api_key_hash, status, key_details)"
+                    + " VALUES ('existing-hash', 'ACTIVE', 'existing-details')");
             session.execute("INSERT INTO " + keyspace + ".keys_by_owner_and_service"
-                    + " (owner_type, owner_id, issuer_service_id, key_id, nca_id, key_status)"
-                    + " VALUES ('USER', 'alice', 'service-a', 'key-a', 'account-a', 'ACTIVE')");
-            insertManagementKeys(session, keyspace);
+                    + " (owner_type, owner_id, issuer_service_id, key_id, key_status)"
+                    + " VALUES ('USER', 'alice', 'service-a', 'key-a', 'ACTIVE')");
 
-            applyMigration(session, keyspace, M1_MIGRATION);
+            applyMigration(session, keyspace, ACCOUNT_SCHEMA_MIGRATION);
+            insertManagementKeys(session, keyspace);
             awaitIndexedQueries(() -> assertManagementQueries(session, keyspace));
             assertOwnerStatusesDiscoverable(session, keyspace);
-            assertBulkOperationCanBeStored(session, keyspace);
 
-            applyMigration(session, keyspace, M1_MIGRATION);
+            applyMigration(session, keyspace, ACCOUNT_SCHEMA_MIGRATION);
             assertManagementQueries(session, keyspace);
             assertThat(session.execute("SELECT nca_id, status, key_details FROM " + keyspace
                     + ".keys WHERE api_key_hash = 'existing-hash'").all())
                     .extracting(row -> row.getString("nca_id"), row -> row.getString("status"),
                             row -> row.getString("key_details"))
-                    .containsExactly(tuple("account-a", "ACTIVE", "existing-details"));
+                    .containsExactly(tuple(null, "ACTIVE", "existing-details"));
             assertThat(session.execute("SELECT nca_id, key_status FROM " + keyspace
                     + ".keys_by_owner_and_service WHERE owner_type = 'USER' AND owner_id = 'alice'"
                     + " AND issuer_service_id = 'service-a' AND key_id = 'key-a'").all())
                     .extracting(row -> row.getString("nca_id"), row -> row.getString("key_status"))
-                    .containsExactly(tuple("account-a", "ACTIVE"));
+                    .containsExactly(tuple(null, "ACTIVE"));
         } finally {
             session.execute("DROP KEYSPACE " + keyspace);
         }
@@ -90,10 +88,8 @@ class ApiKeysSchemaMigrationIntegrationTest {
             insertManagementKeys(session, keyspace);
             awaitIndexedQueries(() -> assertManagementQueries(session, keyspace));
             assertOwnerStatusesDiscoverable(session, keyspace);
-            assertBulkOperationCanBeStored(session, keyspace);
 
-            applyMigration(session, keyspace, "04_add_nca_id_and_keys_by_account.up.sql");
-            applyMigration(session, keyspace, M1_MIGRATION);
+            applyMigration(session, keyspace, ACCOUNT_SCHEMA_MIGRATION);
             assertManagementQueries(session, keyspace);
         } finally {
             session.execute("DROP KEYSPACE " + keyspace);
@@ -112,7 +108,6 @@ class ApiKeysSchemaMigrationIntegrationTest {
                 + " WHERE nca_id = 'account-b' AND owner_type = 'USER' AND owner_id = 'alice'"
                 + " AND issuer_service_id = 'service-b' AND key_id = 'key-b'");
         assertOwnerStatusesDiscoverable(session, KEY_SPACE);
-        assertBulkOperationCanBeStored(session, KEY_SPACE);
     }
 
     private static void insertManagementKeys(Session session, String keyspace) {
@@ -173,23 +168,6 @@ class ApiKeysSchemaMigrationIntegrationTest {
                             tuple("account-a", "service-b", "SUSPENDED"),
                             tuple("account-b", "service-a", "SUSPENDED"));
         });
-    }
-
-    private static void assertBulkOperationCanBeStored(Session session, String keyspace) {
-        var operationId = UUID.randomUUID();
-        var table = keyspace + ".key_operations_by_id";
-        session.execute("INSERT INTO " + table
-                + " (operation_id, nca_ids, issuer_service_ids, user_ids, paging_state, operation_status)"
-                + " VALUES (?, {'account-a'}, {'service-a', 'service-b'}, {'alice'}, 'cursor', 'RUNNING')",
-                operationId);
-        assertThat(session.execute("SELECT nca_ids, issuer_service_ids, user_ids, paging_state,"
-                + " operation_status FROM " + table + " WHERE operation_id = ?", operationId).all())
-                .extracting(row -> row.getSet("nca_ids", String.class),
-                        row -> row.getSet("issuer_service_ids", String.class),
-                        row -> row.getSet("user_ids", String.class),
-                        row -> row.getString("paging_state"), row -> row.getString("operation_status"))
-                .containsExactly(tuple(Set.of("account-a"), Set.of("service-a", "service-b"),
-                        Set.of("alice"), "cursor", "RUNNING"));
     }
 
     private static void awaitIndexedQueries(Runnable assertions) {

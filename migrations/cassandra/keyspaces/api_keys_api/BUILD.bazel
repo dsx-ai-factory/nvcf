@@ -7,7 +7,6 @@ filegroup(
     srcs = [
         "03_init_tables.up.sql",
         "04_add_nca_id_and_keys_by_account.up.sql",
-        "05_add_multi_tenant_schema.up.sql",
     ],
     visibility = ["//src/control-plane-services/api-keys:__pkg__"],
 )

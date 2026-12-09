@@ -49,9 +49,9 @@ version recorded for the keyspace.
 
 ### API Keys
 
-The API Keys baseline includes the M1 management indexes, owner-status tables,
-and bulk-operation table for fresh installations. Migration
-[`05_add_multi_tenant_schema.up.sql`](api_keys_api/05_add_multi_tenant_schema.up.sql)
+The API Keys baseline includes the account-aware key table, management indexes,
+and owner-status tables for fresh installations. Migration
+[`04_add_nca_id_and_keys_by_account.up.sql`](api_keys_api/04_add_nca_id_and_keys_by_account.up.sql)
 adds the same schema to existing clusters. Existing key rows stay in their
 current tables.
 
