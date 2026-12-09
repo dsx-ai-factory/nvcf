@@ -1853,6 +1853,11 @@ func Test_otelCollectorExporter(t *testing.T) {
 			secrets: map[string]string{"token": "fake-token", "clientKey": "fake-key"},
 			wantErr: "missing or empty: clientCert",
 		},
+		{
+			name:    "caFile only",
+			secrets: map[string]string{"caFile": "fake-ca"},
+			wantErr: "has caFile but needs token or clientCert and clientKey",
+		},
 	}
 
 	signals := []struct {

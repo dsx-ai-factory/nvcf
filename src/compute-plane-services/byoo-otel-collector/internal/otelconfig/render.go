@@ -534,6 +534,10 @@ func otelCollectorExporter(credentialPath, signal string, telemetry *Telemetry) 
 
 	exporter := map[string]interface{}{"endpoint": telemetry.Endpoint}
 	if !present["token"] && !present["clientCert"] && !present["clientKey"] {
+		if present["caFile"] {
+			return nil, fmt.Errorf("%s telemetry %q: OTEL_COLLECTOR secret has caFile but needs token or clientCert and clientKey",
+				signal, telemetry.Name)
+		}
 		exporter["headers"] = map[string]interface{}{
 			"Authorization": fmt.Sprintf("Bearer ${file:%s}", filepath.Join(credentialPath, telemetry.Name)),
 		}
