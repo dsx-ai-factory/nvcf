@@ -554,3 +554,139 @@ func TestDrainCountsBlockedIntakeOnlyWhenItCanProgress(t *testing.T) {
 		})
 	}
 }
+
+func TestDrainResubmitsWorkReleasedByTheFinalPoll(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("retry", 1)).Bytes())
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+	fake := backendtest.NewFake()
+	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{
+		{Status: backend.StatusPending},
+		{Status: backend.StatusFailed, Err: &backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeSegment, Reason: backend.ReasonRejected}},
+	}})
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.DrainQuiet = 0
+	u.cfg.DrainTimeout = time.Second
+	u.cfg.StatusInterval = time.Hour
+	if err := u.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), u.cfg.DrainTimeout)
+	defer cancel()
+	_ = u.drain(ctx, time.Now(), nil, func() {})
+	if got := fake.SubmitCalls(); got != 2 {
+		t.Fatalf("submits = %d, want initial submit and immediate resend after final poll", got)
+	}
+	jobs := fake.Jobs()
+	if jobs[0].StatusCalls != 2 || jobs[1].StatusCalls != 0 {
+		t.Fatalf("status calls = %d, %d; want 2, 0 without accelerating the status interval", jobs[0].StatusCalls, jobs[1].StatusCalls)
+	}
+	if _, err := os.Stat(closed); err != nil {
+		t.Fatalf("unconfirmed source must remain: %v", err)
+	}
+}
+
+func TestDrainWakesForBreakerResume(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	u := newInternalUploader(t, spool, backendtest.NewFake())
+	if err := u.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The policy clock need not share the wall clock's epoch.
+	policyNow := time.Unix(1000, 0)
+	u.now = func() time.Time { return policyNow }
+	for _, tc := range []struct {
+		name   string
+		resume time.Duration
+		budget time.Duration
+		want   time.Duration
+	}{
+		{name: "closed", want: drainTick},
+		{name: "resumes between rounds", resume: 250 * time.Millisecond, want: 250 * time.Millisecond},
+		{name: "resumes beyond deadline", resume: 250 * time.Millisecond, budget: 100 * time.Millisecond, want: drainTick},
+		{name: "already resumed", resume: -time.Millisecond, want: drainTick},
+		{name: "resumes after next round", resume: time.Hour, want: drainTick},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u.policy.Breaker().Reset()
+			if tc.resume != 0 {
+				tripAt := policyNow.Add(-u.faults.QuarantineResume + tc.resume)
+				for range u.faults.QuarantineTrip {
+					u.policy.Breaker().QuarantinedAt(tripAt)
+				}
+			}
+			budget := tc.budget
+			if budget == 0 {
+				budget = 2 * time.Second
+			}
+			if got := u.drainDelay(time.Now().Add(budget), false); got != tc.want {
+				t.Fatalf("drain delay = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDrainIgnoresStaleWorkBlockedByAnUnfinishedBatch(t *testing.T) {
+	for _, state := range []string{"stranded", "future retry", "foreign receipt", "pending receipt", "confirmed", "released", "due retry", "current policy"} {
+		t.Run(state, func(t *testing.T) {
+			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("stale", 1)).Bytes())
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+			u := newInternalUploader(t, spool, backendtest.NewFake())
+			ctx := context.Background()
+			if err := u.start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.intake(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			seg := u.store.Segments()[0]
+			transport := seg.Destinations[defaultLane].Transport
+			if err := u.store.Reprepare(seg.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.store.BeginPrepare(seg.ID); err != nil {
+				t.Fatal(err)
+			}
+			sibling := transport
+			if state != "current policy" {
+				sibling.Policy = "previous-policy"
+			}
+			if err := u.store.MarkPrepared(seg.ID, u.name, map[string]journal.Transport{defaultLane: transport, "sibling": sibling}); err != nil {
+				t.Fatal(err)
+			}
+			b := journal.Batch{ID: "blocking-batch", Backend: u.name, Destination: defaultLane, Members: []journal.Member{{SegmentID: seg.ID, Path: transport.Path}}}
+			if err := u.store.CreateBatch(b); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(time.Second)
+			var err error
+			switch state {
+			case "future retry":
+				err = u.store.RetryBatch(b.ID, deadline.Add(time.Hour), "retryable")
+			case "due retry":
+				err = u.store.RetryBatch(b.ID, deadline.Add(-time.Millisecond), "retryable")
+			case "released":
+				err = u.store.ReleaseBatch(b.ID)
+			default:
+				err = u.store.SetReceipt(b.ID, journal.Receipt{Backend: u.name, ID: "job", Exported: true})
+				if err == nil && (state == "stranded" || state == "current policy") {
+					err = u.store.MarkBatchStranded(b.ID)
+				}
+				if err == nil && state == "confirmed" {
+					err = u.store.ConfirmBatch(b.ID)
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state == "foreign receipt" {
+				u.name = "replacement"
+			}
+			want := state == "pending receipt" || state == "confirmed" || state == "released" || state == "due retry" || state == "current policy"
+			if pending, err := u.drainPending(deadline); err != nil || pending != want {
+				t.Fatalf("pending = %v, error = %v; want %v for stale work with %s sibling", pending, err, want, state)
+			}
+		})
+	}
+}
