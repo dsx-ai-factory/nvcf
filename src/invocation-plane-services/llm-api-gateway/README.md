@@ -309,6 +309,10 @@ Useful overrides:
   may stall on a client that stopped reading (default `60s`, `0s` disables).
   It applies only while a write is in progress, so long streams, long
   generations, and upstream pauses are not cut off.
+- `NVCF_GATEWAY_IDLE_TIMEOUT` for how long an idle keep-alive connection stays
+  open (default `75s`, must be above zero). Keep it longer than the idle
+  timeout of any load balancer in front of the gateway; the AWS ALB default is
+  60 s.
 - `NVCF_GRPC_ADDR` to enable NVCF gRPC auth
 - `SECRETS_PATH` for the gateway-to-NVCF secrets file. Use `nvcfApiToken` for
   fixed bearer-token auth, or `id` and `secret` with `OAUTH2_PROVIDER_HOST` for

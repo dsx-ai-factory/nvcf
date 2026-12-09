@@ -104,6 +104,41 @@ func TestLoadFromEnvReadsInferenceWriteTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnvDefaultsIdleTimeoutAboveALBDefault(t *testing.T) {
+	t.Setenv("NVCF_GATEWAY_IDLE_TIMEOUT", "")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if cfg.Server.IdleTimeout != 75*time.Second {
+		t.Fatalf("idle timeout = %s, want 75s", cfg.Server.IdleTimeout)
+	}
+}
+
+func TestLoadFromEnvReadsIdleTimeout(t *testing.T) {
+	t.Setenv("NVCF_GATEWAY_IDLE_TIMEOUT", "2m")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("LoadFromEnv() error = %v", err)
+	}
+	if cfg.Server.IdleTimeout != 2*time.Minute {
+		t.Fatalf("idle timeout = %s, want 2m0s", cfg.Server.IdleTimeout)
+	}
+}
+
+func TestLoadFromEnvRejectsInvalidIdleTimeout(t *testing.T) {
+	for _, value := range []string{"0s", "-5s", "soon"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("NVCF_GATEWAY_IDLE_TIMEOUT", value)
+			if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "NVCF_GATEWAY_IDLE_TIMEOUT") {
+				t.Fatalf("LoadFromEnv() error = %v, want one naming NVCF_GATEWAY_IDLE_TIMEOUT", err)
+			}
+		})
+	}
+}
+
 func TestLoadFromEnvReadsMetricsPort(t *testing.T) {
 	t.Setenv("METRICS_PORT", "0")
 

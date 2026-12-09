@@ -218,6 +218,9 @@ const defaultDecisionImageTokens = 1024
 // documents for image inputs.
 const defaultMaxRequestBodyBytes int64 = 50 << 20
 
+// defaultIdleTimeout is above the 60 s default ALB idle timeout, so the ALB never reuses a connection the gateway closed.
+const defaultIdleTimeout = 75 * time.Second
+
 func Default() *Config {
 	return &Config{
 		Telemetry: TelemetryConfig{
@@ -230,7 +233,7 @@ func Default() *Config {
 			ReadTimeout:           15 * time.Second,
 			WriteTimeout:          60 * time.Second,
 			InferenceWriteTimeout: 60 * time.Second,
-			IdleTimeout:           60 * time.Second,
+			IdleTimeout:           defaultIdleTimeout,
 			Region:                "global",
 			MaxRequestBodyBytes:   defaultMaxRequestBodyBytes,
 		},
@@ -345,6 +348,14 @@ func applyServerTelemetryEnv(cfg *Config, errs *envErrs) {
 			errs.add("NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES", strconv.FormatInt(limit, 10), errors.New("must be >= 0"))
 		} else {
 			cfg.Server.MaxRequestBodyBytes = limit
+		}
+	}
+
+	if timeout, ok := errs.duration("NVCF_GATEWAY_IDLE_TIMEOUT"); ok {
+		if timeout <= 0 {
+			errs.add("NVCF_GATEWAY_IDLE_TIMEOUT", timeout.String(), errors.New("must be > 0"))
+		} else {
+			cfg.Server.IdleTimeout = timeout
 		}
 	}
 

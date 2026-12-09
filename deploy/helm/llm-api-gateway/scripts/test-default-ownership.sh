@@ -40,6 +40,8 @@ test "$(read_config "$default_manifest" NVCF_DECISION_IMAGE_TOKENS)" = 1024 ||
   fail "NVCF_DECISION_IMAGE_TOKENS default must be 1024"
 test "$(read_config "$default_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" = 52428800 ||
   fail "NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES default must be 52428800"
+test "$(read_config "$default_manifest" NVCF_GATEWAY_IDLE_TIMEOUT)" = null ||
+  fail "NVCF_GATEWAY_IDLE_TIMEOUT must be unset by default so the gateway default applies"
 
 helm template llm-api-gateway "$chart_dir" \
   --namespace nvcf \
@@ -47,6 +49,7 @@ helm template llm-api-gateway "$chart_dir" \
   --set llmApiGateway.config.nvcfGrpcInsecure=true \
   --set llmApiGateway.config.decisionImageTokens=2048 \
   --set llmApiGateway.config.maxRequestBodyBytes=0 \
+  --set llmApiGateway.config.idleTimeout=2m \
   --set llmApiGateway.metrics.enabled=true \
   --set llmApiGateway.metrics.serviceMonitor.enabled=true \
   --set llmApiGateway.config.lastCluster.enabled=true \
@@ -59,6 +62,8 @@ test "$(read_config "$override_manifest" NVCF_DECISION_IMAGE_TOKENS)" = 2048 ||
   fail "decisionImageTokens override must render as NVCF_DECISION_IMAGE_TOKENS"
 test "$(read_config "$override_manifest" NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES)" = 0 ||
   fail "maxRequestBodyBytes=0 must render as NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES 0"
+test "$(read_config "$override_manifest" NVCF_GATEWAY_IDLE_TIMEOUT)" = 2m ||
+  fail "idleTimeout override must render as NVCF_GATEWAY_IDLE_TIMEOUT"
 # 1000000 checks that a large cap renders as a plain integer.
 for kv in ENABLED=true LOCAL_MAX_ENTRIES=1000000; do
   test "$(read_config "$override_manifest" "STARGATE_LAST_CLUSTER_${kv%%=*}")" = "${kv#*=}" ||

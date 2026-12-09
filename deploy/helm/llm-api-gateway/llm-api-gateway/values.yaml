@@ -70,6 +70,10 @@ llmApiGateway:
     # reading. Applies only while a write is in progress, so it does not cap
     # total response time or upstream pauses. 0s disables the bound.
     inferenceWriteTimeout: 60s
+    # How long an idle keep-alive connection stays open. Unset uses the gateway
+    # default (75s). Keep it longer than the idle timeout of any load balancer
+    # in front of the gateway; the AWS ALB default is 60s.
+    # idleTimeout: 75s
     # Flat input token estimate for each image on /v1/decisions and
     # /v1/systemone. The image payload is never counted by size. Must be 0 or
     # more; 0 counts images as free.
