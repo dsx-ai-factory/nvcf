@@ -359,6 +359,15 @@ type ContainerStuckInitializing struct {
 // Ready is not counted: the app ended on purpose (for example a streaming app that quits when its session ends) and
 // the kubelet restarted it in place.
 func IsContainerInRestartLoop(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTimeConfig *TimeConfig) bool {
+	deadline, ok := ContainerRestartLoopDeadline(pod, cs, k8sTimeConfig)
+	return ok && !deadline.After(time.Now())
+}
+
+// ContainerRestartLoopDeadline returns when IsContainerInRestartLoop starts reporting cs as in a restart loop: the
+// Pod's launch time plus PodLaunchThresholdSecondsOnFailedRestarts. It returns false when cs does not qualify at any
+// Pod age: its restart count or score is below the threshold, its latest run exited cleanly after the Pod was Ready,
+// or the Pod has no launch time. The returned deadline can already have passed.
+func ContainerRestartLoopDeadline(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTimeConfig *TimeConfig) (time.Time, bool) {
 	threshold := RestartCountToFailInstance
 	restartScore := float64(cs.RestartCount)
 	if isWorkerContainer(pod, cs.Name) {
@@ -367,11 +376,44 @@ func IsContainerInRestartLoop(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTim
 			restartScore = workerRestartScore(pod, cs.RestartCount, time.Now(), k8sTimeConfig.workerRestartScoreDecayPeriod())
 		}
 	}
-	if restartScore < float64(threshold) ||
-		!IsTimeSincePodLaunchedLaterThan(pod, k8sTimeConfig.PodLaunchThresholdSecondsOnFailedRestarts) {
-		return false
+	if restartScore < float64(threshold) || exitedCleanlyAfterPodReady(pod.Status, cs) {
+		return time.Time{}, false
 	}
-	return !exitedCleanlyAfterPodReady(pod.Status, cs)
+	launched, ok := PodLaunchTime(pod)
+	if !ok {
+		return time.Time{}, false
+	}
+	return launched.Add(k8sTimeConfig.PodLaunchThresholdSecondsOnFailedRestarts), true
+}
+
+// RestartLoopDeadline is the moment IsPodStuckInitializing reports the containers in Containers as in a restart loop.
+type RestartLoopDeadline struct {
+	At         time.Time
+	Containers []string
+}
+
+// PodRestartLoopDeadline returns when IsPodStuckInitializing starts reporting pod as stuck in a restart loop, and the
+// containers that qualify, from ContainerRestartLoopDeadline. It checks the containers IsPodStuckInitializing checks:
+// the app containers once the Pod is initialized, otherwise the init containers. It returns false when no container
+// qualifies. The returned deadline can already have passed.
+func PodRestartLoopDeadline(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (RestartLoopDeadline, bool) {
+	statuses := pod.Status.InitContainerStatuses
+	if slices.ContainsFunc(pod.Status.Conditions, func(cond corev1.PodCondition) bool {
+		return cond.Type == corev1.PodInitialized && cond.Status == corev1.ConditionTrue
+	}) {
+		statuses = pod.Status.ContainerStatuses
+	}
+	var deadline RestartLoopDeadline
+	for _, cs := range statuses {
+		at, ok := ContainerRestartLoopDeadline(pod, cs, k8sTimeConfig)
+		if !ok {
+			continue
+		}
+		// The deadline depends only on the Pod's launch time, so it is the same for every qualifying container.
+		deadline.At = at
+		deadline.Containers = append(deadline.Containers, cs.Name)
+	}
+	return deadline, len(deadline.Containers) > 0
 }
 
 // WorkerRestartScoreToRecord returns the WorkerRestartScoreAnnotationKey value to record on the Pod, and false when

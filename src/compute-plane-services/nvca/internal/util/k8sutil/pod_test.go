@@ -2167,6 +2167,140 @@ func TestIsContainerInRestartLoopWorkerRestartScore(t *testing.T) {
 	})
 }
 
+// TestPodRestartLoopDeadline checks that the restart loop deadline applies the rule of IsContainerInRestartLoop at
+// any Pod age, that it is returned even after it has passed, and that IsContainerInRestartLoop reports a loop
+// exactly when the deadline has passed.
+func TestPodRestartLoopDeadline(t *testing.T) {
+	now := time.Now()
+	utils := common.UtilsContainerName
+	cleanExit := crashLoopingContainer("inference", 4)
+	cleanExit.LastTerminationState.Terminated.ExitCode = 0
+
+	tests := []struct {
+		name           string
+		startedAgo     time.Duration
+		notStarted     bool
+		notInitialized bool
+		ready          bool
+		score          *WorkerRestartScore
+		statuses       []corev1.ContainerStatus
+		initStatuses   []corev1.ContainerStatus
+		timeConfig     TimeConfig
+		wantContainers []string
+		wantAfterStart time.Duration
+	}{
+		{
+			name:           "young pod with enough restarts",
+			startedAgo:     9 * time.Minute,
+			statuses:       []corev1.ContainerStatus{crashLoopingContainer("inference", 4)},
+			wantContainers: []string{"inference"},
+			wantAfterStart: 10 * time.Minute,
+		},
+		{
+			name:           "deadline that has passed is still returned",
+			startedAgo:     11 * time.Minute,
+			statuses:       []corev1.ContainerStatus{crashLoopingContainer("inference", 4)},
+			wantContainers: []string{"inference"},
+			wantAfterStart: 10 * time.Minute,
+		},
+		{
+			name:       "restart count below the threshold",
+			startedAgo: 9 * time.Minute,
+			statuses:   []corev1.ContainerStatus{crashLoopingContainer("inference", 2)},
+		},
+		{
+			name:       "worker score decayed below the threshold",
+			startedAgo: 9 * time.Minute,
+			score:      &WorkerRestartScore{Score: 4, RestartCount: 4, RecordedAt: now.Add(-2 * time.Hour)},
+			statuses:   []corev1.ContainerStatus{crashLoopingContainer(utils, 4)},
+		},
+		{
+			name:           "count all worker restarts ignores the decayed score",
+			startedAgo:     9 * time.Minute,
+			score:          &WorkerRestartScore{Score: 4, RestartCount: 4, RecordedAt: now.Add(-2 * time.Hour)},
+			statuses:       []corev1.ContainerStatus{crashLoopingContainer(utils, 4)},
+			timeConfig:     TimeConfig{CountAllWorkerRestarts: true},
+			wantContainers: []string{utils},
+			wantAfterStart: 10 * time.Minute,
+		},
+		{
+			name:       "clean exit after the pod was ready",
+			startedAgo: 9 * time.Minute,
+			ready:      true,
+			statuses:   []corev1.ContainerStatus{cleanExit},
+		},
+		{
+			name:           "configured grace",
+			startedAgo:     9 * time.Minute,
+			statuses:       []corev1.ContainerStatus{crashLoopingContainer("inference", 4)},
+			timeConfig:     TimeConfig{PodLaunchThresholdSecondsOnFailedRestarts: 25 * time.Minute},
+			wantContainers: []string{"inference"},
+			wantAfterStart: 25 * time.Minute,
+		},
+		{
+			name:       "no launch time",
+			notStarted: true,
+			statuses:   []corev1.ContainerStatus{crashLoopingContainer("inference", 4)},
+		},
+		{
+			name:           "init containers before the pod is initialized",
+			startedAgo:     9 * time.Minute,
+			notInitialized: true,
+			statuses:       []corev1.ContainerStatus{crashLoopingContainer("inference", 4)},
+			initStatuses:   []corev1.ContainerStatus{crashLoopingContainer("init", 4)},
+			wantContainers: []string{"init"},
+			wantAfterStart: 10 * time.Minute,
+		},
+		{
+			name:       "only qualifying containers are listed",
+			startedAgo: 9 * time.Minute,
+			statuses: []corev1.ContainerStatus{
+				crashLoopingContainer("inference", 4),
+				crashLoopingContainer(utils, 1),
+			},
+			wantContainers: []string{"inference"},
+			wantAfterStart: 10 * time.Minute,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			timeConfig := tt.timeConfig.Complete()
+			pod := newWorkerRestartScorePod(t, tt.score, tt.statuses...)
+			pod.Status.InitContainerStatuses = tt.initStatuses
+			started := now.Add(-tt.startedAgo)
+			pod.Status.StartTime = &metav1.Time{Time: started}
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+			if tt.notStarted {
+				pod.Status.StartTime = nil
+			}
+			if !tt.notInitialized {
+				pod.Status.Conditions = append(pod.Status.Conditions,
+					corev1.PodCondition{Type: corev1.PodInitialized, Status: corev1.ConditionTrue})
+			}
+			if tt.ready {
+				pod.Status.Conditions = append(pod.Status.Conditions,
+					corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue})
+			}
+
+			deadline, ok := PodRestartLoopDeadline(pod, timeConfig)
+			assert.Equal(t, tt.wantContainers != nil, ok)
+			assert.Equal(t, tt.wantContainers, deadline.Containers)
+			if ok {
+				assert.True(t, started.Add(tt.wantAfterStart).Equal(deadline.At), "deadline %s", deadline.At)
+			}
+
+			statuses := pod.Status.ContainerStatuses
+			if tt.notInitialized {
+				statuses = pod.Status.InitContainerStatuses
+			}
+			for _, cs := range statuses {
+				wantInLoop := slices.Contains(deadline.Containers, cs.Name) && !deadline.At.After(time.Now())
+				assert.Equal(t, wantInLoop, IsContainerInRestartLoop(pod, cs, timeConfig), cs.Name)
+			}
+		})
+	}
+}
+
 // The worker restarts at a steady interval and NVCA records its score after each restart.
 func TestWorkerRestartScoreOverRestarts(t *testing.T) {
 	tests := []struct {

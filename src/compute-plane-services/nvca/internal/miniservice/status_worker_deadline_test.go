@@ -38,6 +38,7 @@ import (
 	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/common"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/function"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/icms-translate/translate/task"
 )
 
@@ -127,6 +128,34 @@ func pendingPod(name, container string, scheduled bool, launched time.Time) *cor
 	return pod
 }
 
+// restartingUtilsPod returns the utils pod built by notReadyUtilsPod after container restarted restarts times, each
+// run exiting with code 1. When worker is set, the utils container carries the instance ID, so the restart loop
+// check scores its restarts as the NVCA worker's.
+func restartingUtilsPod(started, notReadySince time.Time, container string, restarts int32, worker bool) *corev1.Pod {
+	pod := notReadyUtilsPod(corev1.RestartPolicyAlways, started, notReadySince)
+	if worker {
+		pod.Spec.Containers[0].Env = []corev1.EnvVar{{Name: nvcak8sutil.InstanceIDEnvKey, Value: "instance-1"}}
+	}
+	lastRun := corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+		ExitCode:   1,
+		StartedAt:  metav1.NewTime(notReadySince.Add(-time.Minute)),
+		FinishedAt: metav1.NewTime(notReadySince.Add(-30 * time.Second)),
+	}}
+	if container == common.UtilsContainerName {
+		pod.Status.ContainerStatuses[0].RestartCount = restarts
+		pod.Status.ContainerStatuses[0].LastTerminationState = lastRun
+		return pod
+	}
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: container})
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+		Name:                 container,
+		RestartCount:         restarts,
+		State:                corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(notReadySince)}},
+		LastTerminationState: lastRun,
+	})
+	return pod
+}
+
 // statusCheck describes one status check of a MiniService in the deadline test namespace.
 type statusCheck struct {
 	// workerReadiness selects doStatusByWorkerReadiness instead of doStatusAggressive.
@@ -139,6 +168,8 @@ type statusCheck struct {
 	renderedPods []*corev1.Pod
 	// conditions are the MiniService conditions before the check.
 	conditions []metav1.Condition
+	// timeConfig changes the reconciler's default time config when set.
+	timeConfig func(*nvcak8sutil.TimeConfig)
 	now        time.Time
 }
 
@@ -202,6 +233,9 @@ func (sc statusCheck) run(t *testing.T) (*v1alpha1.MiniService, reconcile.Result
 	}
 
 	r := newDeadlineTestReconciler(t, sc.now, sc.pods...)
+	if sc.timeConfig != nil {
+		sc.timeConfig(r.K8sTimeConfig)
+	}
 	rendered := make([]json.RawMessage, 0, len(sc.renderedPods))
 	for _, pod := range sc.renderedPods {
 		raw, err := json.Marshal(pod)
@@ -598,6 +632,253 @@ func TestDoStatus_FailsWorkerAtDeadline(t *testing.T) {
 	}
 }
 
+// TestDoStatusByWorkerReadiness_RequeuesAtWorkerHealthDeadline checks that a scheduled worker that is not ready
+// requeues for the earliest worker-health deadline the worker readiness path enforces: its degradation deadline,
+// the pending timeout measured from when WorkersHealthy became False, and a worker container's restart loop
+// deadline. A worker without a degradation deadline to requeue for keeps the scheduling requeue.
+func TestDoStatusByWorkerReadiness_RequeuesAtWorkerHealthDeadline(t *testing.T) {
+	wdp := (&nvcak8sutil.TimeConfig{}).Complete().WorkerDegradationTimeout
+	now := time.Now()
+	utils := common.UtilsContainerName
+	maxRunning := func(c *nvcak8sutil.TimeConfig) { c.MaxRunningTimeout = 15 * time.Minute }
+	workersHealthy := func(status metav1.ConditionStatus, since time.Time) []metav1.Condition {
+		return []metav1.Condition{{
+			Type:               v1alpha1.MiniServiceConditionWorkersHealthy,
+			Status:             status,
+			Reason:             v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness,
+			LastTransitionTime: metav1.NewTime(since),
+		}}
+	}
+	neverReady := []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, now.Add(-time.Minute), now.Add(-time.Minute))}
+	// Started 9 minutes ago and not ready for 1 minute: the degradation deadline is in wdp minus 1 minute, and the
+	// default 10 minute restart loop grace ends in 1 minute.
+	started, notReadySince := now.Add(-9*time.Minute), now.Add(-time.Minute)
+	decayedScore := restartingUtilsPod(now.Add(-11*time.Minute), notReadySince, utils, 4, true)
+	score, err := json.Marshal(nvcak8sutil.WorkerRestartScore{Score: 4, RestartCount: 4, RecordedAt: now.Add(-2 * time.Hour)})
+	require.NoError(t, err)
+	decayedScore.Annotations = map[string]string{nvcak8sutil.WorkerRestartScoreAnnotationKey: string(score)}
+
+	tests := []struct {
+		name        string
+		check       statusCheck
+		wantRequeue time.Duration
+	}{
+		{
+			name:        "pending timeout before the startup deadline, condition set by this check",
+			check:       statusCheck{pods: neverReady, timeConfig: maxRunning},
+			wantRequeue: 15 * time.Minute,
+		},
+		{
+			name: "pending timeout keeps the start of a False condition",
+			check: statusCheck{
+				pods:       neverReady,
+				conditions: workersHealthy(metav1.ConditionFalse, now.Add(-5*time.Minute)),
+				timeConfig: maxRunning,
+			},
+			wantRequeue: 10 * time.Minute,
+		},
+		{
+			name: "pending timeout starts now after a True condition",
+			check: statusCheck{
+				pods:       neverReady,
+				conditions: workersHealthy(metav1.ConditionTrue, now.Add(-time.Hour)),
+				timeConfig: maxRunning,
+			},
+			wantRequeue: 15 * time.Minute,
+		},
+		{
+			name: "pending timeout starts now after an Unknown condition",
+			check: statusCheck{
+				pods:       neverReady,
+				conditions: workersHealthy(metav1.ConditionUnknown, now.Add(-5*time.Minute)),
+				timeConfig: maxRunning,
+			},
+			wantRequeue: 15 * time.Minute,
+		},
+		{
+			name: "degradation deadline before the pending timeout",
+			check: statusCheck{
+				pods:       []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, now.Add(-time.Hour), now.Add(-wdp+5*time.Minute))},
+				timeConfig: maxRunning,
+			},
+			wantRequeue: 5 * time.Minute,
+		},
+		{
+			name:        "restart loop grace before the degradation and pending deadlines",
+			check:       statusCheck{pods: []*corev1.Pod{restartingUtilsPod(started, notReadySince, utils, 4, false)}},
+			wantRequeue: time.Minute,
+		},
+		{
+			name:        "restart count below the threshold sets no restart deadline",
+			check:       statusCheck{pods: []*corev1.Pod{restartingUtilsPod(started, notReadySince, utils, 2, false)}},
+			wantRequeue: wdp - time.Minute,
+		},
+		{
+			name: "configured restart loop grace",
+			check: statusCheck{
+				pods: []*corev1.Pod{restartingUtilsPod(started, notReadySince, utils, 4, false)},
+				timeConfig: func(c *nvcak8sutil.TimeConfig) {
+					c.PodLaunchThresholdSecondsOnFailedRestarts = 25 * time.Minute
+				},
+			},
+			wantRequeue: 16 * time.Minute,
+		},
+		{
+			name:        "worker restart score decayed below the threshold after the grace",
+			check:       statusCheck{pods: []*corev1.Pod{decayedScore}},
+			wantRequeue: wdp - time.Minute,
+		},
+		{
+			name:        "restart loop of a container other than the worker",
+			check:       statusCheck{pods: []*corev1.Pod{restartingUtilsPod(started, notReadySince, "sidecar", 4, false)}},
+			wantRequeue: wdp - time.Minute,
+		},
+		{
+			name: "task worker without a deadline keeps the scheduling requeue",
+			check: statusCheck{
+				maxQueuedDuration: "PT24H",
+				pods:              []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyNever, now.Add(-time.Minute), now.Add(-time.Minute))},
+				timeConfig:        maxRunning,
+			},
+			wantRequeue: 24 * time.Hour,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.check.workerReadiness = true
+			tt.check.now = now
+			ms, res, err := tt.check.run(t)
+			require.NoError(t, err)
+
+			assert.Equal(t, v1alpha1.MiniServiceStarting, ms.Status.Phase)
+			cond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assertRequeueNear(t, tt.wantRequeue, res)
+		})
+	}
+}
+
+// TestDoStatusByWorkerReadiness_FailsAtWorkerHealthDeadline checks the status check that a pending timeout or restart
+// loop requeue runs: the worker fails by the rule whose deadline passed, not later through the degradation check.
+func TestDoStatusByWorkerReadiness_FailsAtWorkerHealthDeadline(t *testing.T) {
+	now := time.Now()
+	tests := []struct {
+		name        string
+		check       statusCheck
+		wantReason  string
+		wantMessage string
+	}{
+		{
+			name: "restart loop grace passed",
+			check: statusCheck{pods: []*corev1.Pod{
+				restartingUtilsPod(now.Add(-11*time.Minute), now.Add(-time.Minute), common.UtilsContainerName, 4, false),
+			}},
+			wantReason:  "WorkerTerminalBadState",
+			wantMessage: "ContainersInRestartLoop",
+		},
+		{
+			name: "pending timeout passed",
+			check: statusCheck{
+				pods: []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, now.Add(-time.Minute), now.Add(-time.Minute))},
+				conditions: []metav1.Condition{{
+					Type:               v1alpha1.MiniServiceConditionWorkersHealthy,
+					Status:             metav1.ConditionFalse,
+					Reason:             v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness,
+					LastTransitionTime: metav1.NewTime(now.Add(-16 * time.Minute)),
+				}},
+				timeConfig: func(c *nvcak8sutil.TimeConfig) { c.MaxRunningTimeout = 15 * time.Minute },
+			},
+			wantReason: v1alpha1.MiniServiceStatusReasonPendingTimeout,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.check.workerReadiness = true
+			tt.check.now = now
+			ms, _, err := tt.check.run(t)
+			require.Error(t, err)
+
+			cond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
+			require.NotNil(t, cond)
+			assert.Equal(t, tt.wantReason, cond.Reason)
+			assert.Contains(t, cond.Message, tt.wantMessage)
+			assert.NotContains(t, cond.Message, "ContainersNotReady", "failed through the degradation check")
+		})
+	}
+}
+
+// TestScheduledWorkerRequeueAfter checks how the worker readiness path chooses the next status check of a scheduled
+// worker from its worker-health deadlines, including deadlines that passed after the pod status was evaluated.
+func TestScheduledWorkerRequeueAfter(t *testing.T) {
+	maxRunning := (&nvcak8sutil.TimeConfig{}).Complete().MaxRunningTimeout
+	// Stored pod times are truncated to whole seconds, so start from a whole second to compare exact delays.
+	now := time.Now().Truncate(time.Second)
+	utilsPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: common.UtilsPodName, Namespace: deadlineTestNamespace}}
+	worker := func(restartIn time.Duration, containers ...string) ObjectStatus {
+		s := ObjectStatus{
+			Object:  utilsPod,
+			Status:  statusStarting,
+			Pending: true,
+			DegradationDeadline: &nvcak8sutil.DegradationDeadline{
+				At:   now.Add(20 * time.Minute),
+				Kind: nvcak8sutil.DegradationDeadlineDegradation,
+			},
+		}
+		if len(containers) > 0 {
+			s.RestartLoopDeadline = &nvcak8sutil.RestartLoopDeadline{At: now.Add(restartIn), Containers: containers}
+		}
+		return s
+	}
+
+	tests := []struct {
+		name         string
+		worker       ObjectStatus
+		pendingSince time.Time
+		want         time.Duration
+	}{
+		{name: "degradation deadline", worker: worker(0), pendingSince: now, want: 20*time.Minute + podDeadlineRequeueSlack},
+		{
+			name:         "pending timeout that passed after the status was evaluated",
+			worker:       worker(0),
+			pendingSince: now.Add(-maxRunning - time.Minute),
+			want:         podDeadlineRequeueSlack,
+		},
+		{
+			name:         "restart loop deadline that passed after the status was evaluated",
+			worker:       worker(-5*time.Second, common.UtilsContainerName),
+			pendingSince: now,
+			want:         podDeadlineRequeueSlack,
+		},
+		{
+			name:         "restart loop deadline of the LLM worker container",
+			worker:       worker(3*time.Minute, "sidecar", function.LLMWorkerContainerName),
+			pendingSince: now,
+			want:         3*time.Minute + podDeadlineRequeueSlack,
+		},
+		{
+			name:         "restart loop deadline of another container is ignored",
+			worker:       worker(-5*time.Second, "sidecar"),
+			pendingSince: now,
+			want:         20*time.Minute + podDeadlineRequeueSlack,
+		},
+		{
+			name:         "restart loop deadline after the degradation deadline",
+			worker:       worker(30*time.Minute, common.UtilsContainerName),
+			pendingSince: now,
+			want:         20*time.Minute + podDeadlineRequeueSlack,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newDeadlineTestReconciler(t, now)
+			got := r.scheduledWorkerRequeueAfter(newTestContext(), deadlineTestNamespace, statusCheck{}.icmsRequest(),
+				tt.worker, tt.pendingSince)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 // TestWaitingStatusRequeueAfter checks how the aggressive status path chooses the next status check from the
 // scheduling requeue and the degradation deadlines of the pods it judges.
 func TestWaitingStatusRequeueAfter(t *testing.T) {
@@ -640,7 +921,7 @@ func TestWaitingStatusRequeueAfter(t *testing.T) {
 		{
 			name:       "deadline before the scheduling requeue",
 			candidates: ObjectStatuses{withDeadline(utilsPod, 3*time.Minute, degradationKind)},
-			want:       3*time.Minute + podDegradationRequeueSlack,
+			want:       3*time.Minute + podDeadlineRequeueSlack,
 		},
 		{
 			name: "earliest deadline wins",
@@ -648,7 +929,7 @@ func TestWaitingStatusRequeueAfter(t *testing.T) {
 				withDeadline(utilsPod, 7*time.Minute, startupKind),
 				withDeadline(chartPod, 2*time.Minute, degradationKind),
 			},
-			want: 2*time.Minute + podDegradationRequeueSlack,
+			want: 2*time.Minute + podDeadlineRequeueSlack,
 		},
 		{
 			name:       "deadline after the scheduling requeue",
@@ -657,18 +938,18 @@ func TestWaitingStatusRequeueAfter(t *testing.T) {
 		},
 		{
 			name:       "deadline at the scheduling requeue",
-			candidates: ObjectStatuses{withDeadline(utilsPod, schedulingTimeout-podDegradationRequeueSlack, degradationKind)},
+			candidates: ObjectStatuses{withDeadline(utilsPod, schedulingTimeout-podDeadlineRequeueSlack, degradationKind)},
 			want:       schedulingTimeout,
 		},
 		{
 			name:       "deadline already passed requeues after the slack",
 			candidates: ObjectStatuses{withDeadline(utilsPod, -time.Minute, degradationKind)},
-			want:       podDegradationRequeueSlack,
+			want:       podDeadlineRequeueSlack,
 		},
 		{
 			name:       "deadline now requeues after the slack",
 			candidates: ObjectStatuses{withDeadline(utilsPod, 0, degradationKind)},
-			want:       podDegradationRequeueSlack,
+			want:       podDeadlineRequeueSlack,
 		},
 		{
 			name: "earlier unscheduled pod deadline wins",
@@ -697,7 +978,7 @@ func TestWaitingStatusRequeueAfter(t *testing.T) {
 			name:       "task utils degradation deadline",
 			task:       true,
 			candidates: ObjectStatuses{withDeadline(utilsPod, 3*time.Minute, degradationKind)},
-			want:       3*time.Minute + podDegradationRequeueSlack,
+			want:       3*time.Minute + podDeadlineRequeueSlack,
 		},
 		{
 			name:       "task utils startup deadline is ignored",
@@ -766,5 +1047,30 @@ func TestGetPodStatus_RecordsDegradationDeadline(t *testing.T) {
 		status := getPodStatus(pod, timeConfig, time.Hour)
 		assert.True(t, status.Pending)
 		assert.Nil(t, status.DegradationDeadline)
+	})
+}
+
+// TestGetPodStatus_RecordsRestartLoopDeadline checks that a running pod that is not ready, not degraded, and not
+// stuck yet carries the restart loop deadline of the containers that qualify for the restart loop check.
+func TestGetPodStatus_RecordsRestartLoopDeadline(t *testing.T) {
+	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
+	now := time.Now()
+	started, notReadySince := now.Add(-9*time.Minute), now.Add(-time.Minute)
+
+	t.Run("qualifying container", func(t *testing.T) {
+		status := getPodStatus(restartingUtilsPod(started, notReadySince, "sidecar", 4, false), timeConfig, time.Hour)
+		require.NotNil(t, status.RestartLoopDeadline)
+		assert.True(t, started.Add(timeConfig.PodLaunchThresholdSecondsOnFailedRestarts).Equal(status.RestartLoopDeadline.At))
+		assert.Equal(t, []string{"sidecar"}, status.RestartLoopDeadline.Containers)
+		assert.NotNil(t, status.DegradationDeadline)
+	})
+	t.Run("restart count below the threshold", func(t *testing.T) {
+		status := getPodStatus(restartingUtilsPod(started, notReadySince, "sidecar", 2, false), timeConfig, time.Hour)
+		assert.Nil(t, status.RestartLoopDeadline)
+	})
+	t.Run("past the grace the pod is stuck instead", func(t *testing.T) {
+		status := getPodStatus(restartingUtilsPod(now.Add(-11*time.Minute), notReadySince, "sidecar", 4, false), timeConfig, time.Hour)
+		assert.True(t, status.TerminalBad)
+		assert.Nil(t, status.RestartLoopDeadline)
 	})
 }
