@@ -238,19 +238,11 @@ pub async fn pexec(
             HeaderValue::from_static("true"),
         );
     };
-    let headers =
-        to_nvcf_request_headers(headers).context("failed to parse http request headers")?;
+    let headers = to_nvcf_request_headers(headers)?;
 
     tracing::trace!("headers: {:?}", headers);
 
-    let poll_duration = poll_duration(&parts.headers, is_tlb)
-        .context("failed to parse poll duration")
-        .map_err(|err| {
-            AppError(
-                ProblemDetails::from_status_code(StatusCode::BAD_REQUEST)
-                    .with_detail(err.to_string()),
-            )
-        })?;
+    let poll_duration = parse_poll_duration(&parts.headers, is_tlb)?;
 
     let (first_body_chunk, remaining_body) =
         maybe_buffered_request_body(&app_config, &parts.headers, request_body).await?;
@@ -650,13 +642,30 @@ pub fn poll_duration(headers: &HeaderMap, is_tlb: bool) -> anyhow::Result<Durati
     Ok(poll_duration)
 }
 
-pub fn to_nvcf_request_headers(map: &HeaderMap) -> anyhow::Result<Vec<StringKv>> {
+pub fn parse_poll_duration(headers: &HeaderMap, is_tlb: bool) -> Result<Duration, AppError> {
+    poll_duration(headers, is_tlb)
+        .context("failed to parse poll duration")
+        .map_err(|err| {
+            AppError(
+                ProblemDetails::from_status_code(StatusCode::BAD_REQUEST)
+                    .with_detail(format!("{err:#}")),
+            )
+        })
+}
+
+pub fn to_nvcf_request_headers(map: &HeaderMap) -> Result<Vec<StringKv>, AppError> {
     map.iter()
         .map(|(key, value)| {
-            let key = key.as_str().to_owned();
-            let value = String::from_utf8(value.as_bytes().to_vec())
-                .context("failed to convert header value to utf8")?;
-            Ok(StringKv { key, value })
+            let value = std::str::from_utf8(value.as_bytes()).map_err(|_| {
+                AppError(
+                    ProblemDetails::from_status_code(StatusCode::BAD_REQUEST)
+                        .with_detail("request header values must be valid UTF-8"),
+                )
+            })?;
+            Ok(StringKv {
+                key: key.as_str().to_owned(),
+                value: value.to_owned(),
+            })
         })
         .collect()
 }
@@ -953,5 +962,56 @@ mod tests {
             !found_disconnect,
             "server-side error must not record a client early disconnect"
         );
+    }
+
+    #[test]
+    fn non_utf8_request_header_is_a_bad_request() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            HeaderValue::from_bytes(&[0xE9, 0xFF]).unwrap(),
+        );
+        let Err(AppError(problem)) = to_nvcf_request_headers(&headers) else {
+            panic!("non-UTF-8 header value must be rejected");
+        };
+        assert_eq!(problem.status, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            problem.detail.as_deref(),
+            Some("request header values must be valid UTF-8")
+        );
+    }
+
+    #[test]
+    fn utf8_request_headers_are_converted() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("abc"));
+        let Ok(kvs) = to_nvcf_request_headers(&headers) else {
+            panic!("UTF-8 header values must be accepted");
+        };
+        assert_eq!(kvs.len(), 1);
+        assert_eq!(kvs[0].key, "x-request-id");
+        assert_eq!(kvs[0].value, "abc");
+    }
+
+    #[test]
+    fn poll_duration_errors_name_the_cause() {
+        for (value, detail) in [
+            (
+                "999999999",
+                "failed to parse poll duration: NVCF-POLL-SECONDS must be <= 3600",
+            ),
+            (
+                "abc",
+                "failed to parse poll duration: failed to parse NVCF-POLL-SECONDS: invalid digit found in string",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(NVCF_POLL_SECONDS, HeaderValue::from_static(value));
+            let Err(AppError(problem)) = parse_poll_duration(&headers, false) else {
+                panic!("NVCF-POLL-SECONDS {value} must be rejected");
+            };
+            assert_eq!(problem.status, Some(StatusCode::BAD_REQUEST));
+            assert_eq!(problem.detail.as_deref(), Some(detail));
+        }
     }
 }
