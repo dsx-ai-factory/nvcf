@@ -19,13 +19,71 @@ package clusteragent
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
+
+func TestFunctionInspectionSortsIdenticalVersionsByNamespace(t *testing.T) {
+	insp := newFakeInspector(
+		icmsRequest("z-namespace", "request-z", "function", "version", "Create", "RUNNING", false),
+		icmsRequest("a-namespace", "request-a", "function", "version", "Create", "RUNNING", false),
+		icmsTerminationRequest("a-namespace", "no-identity", "PENDING"),
+	)
+	got, err := insp.ListFunctions(context.Background(), ListOptions{})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("functions = %+v, error = %v", got, err)
+	}
+	if got[0].Namespace != "a-namespace" || got[1].Namespace != "z-namespace" {
+		t.Fatalf("namespace order = %+v", got)
+	}
+	detail, err := insp.GetFunction(context.Background(), "function", "version")
+	if err != nil || detail == nil || detail.Namespace != "a-namespace" {
+		t.Fatalf("selected function = %+v, error = %v", detail, err)
+	}
+	missing, err := insp.GetFunction(context.Background(), "function", "missing-version")
+	if missing != nil || err == nil || !strings.Contains(err.Error(), "version missing-version") {
+		t.Fatalf("missing version = %+v, error = %v", missing, err)
+	}
+}
+
+func TestInstanceExtractionSkipsMalformedEntriesAndSorts(t *testing.T) {
+	obj := map[string]interface{}{"status": map[string]interface{}{"instances": map[string]interface{}{
+		"z-instance": map[string]interface{}{"type": "Pod"},
+		"a-instance": map[string]interface{}{"type": "Pod"},
+		"malformed":  "not-an-object",
+	}}}
+	got := extractInstances(obj)
+	if len(got) != 2 || got[0].ID != "a-instance" || got[1].ID != "z-instance" {
+		t.Fatalf("instances = %+v", got)
+	}
+}
+
+func TestGPUExtractionSkipsMalformedEntriesAndAcceptsJSONNumbers(t *testing.T) {
+	obj := map[string]interface{}{"status": map[string]interface{}{"gpuUsage": map[string]interface{}{
+		"z-gpu":     map[string]interface{}{"capacity": int64(8)},
+		"a-gpu":     map[string]interface{}{"capacity": float64(4), "allocated": float64(1)},
+		"malformed": "not-an-object",
+	}}}
+	got := extractGPUUsage(obj)
+	if len(got) != 2 || got[0].Name != "a-gpu" || got[1].Name != "z-gpu" || got[0].Capacity != 4 || got[0].Allocated != 1 {
+		t.Fatalf("GPU usage = %+v", got)
+	}
+}
+
+func TestMissingCRDErrorKeepsItsCause(t *testing.T) {
+	cause := apierrors.NewNotFound(schema.GroupResource{Group: "fixture.example", Resource: "widgets"}, "fixture")
+	err := wrapCRDError(cause, "Widget", "fixture")
+	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "CRD is not installed") {
+		t.Fatalf("error = %v, want wrapped missing CRD", err)
+	}
+}
 
 func newFakeInspector(objs ...runtime.Object) AgentInspector {
 	scheme := runtime.NewScheme()
