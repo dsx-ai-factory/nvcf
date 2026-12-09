@@ -28,9 +28,10 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
-	"github.com/lestrrat-go/jwx/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwa"
+	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v3/jwt"
 	"google.golang.org/grpc"
 )
 
@@ -44,37 +45,44 @@ func generateECDSAKey() (*ecdsa.PrivateKey, error) {
 
 // CreateMockOAuth2Token builds test gRPC per-RPC credentials and a JWKS-backed key id for local tests.
 func CreateMockOAuth2Token(iss string, aud []string, scopes []string) (grpc.DialOption, *ecdsa.PublicKey, *uuid.UUID, error) {
-	claims := jwt.MapClaims{
-		"sub":    "sub",                            // invoking service subject in real deployments
-		"iss":    iss,                              // OAuth2 issuer
-		"exp":    time.Now().Add(time.Hour).Unix(), // Expiration time (1 hour from now)
-		"iat":    time.Now().Unix(),                // Issued at time
-		"aud":    aud,
-		"scopes": scopes,
+	now := time.Now()
+	token, err := jwt.NewBuilder().
+		Subject("sub"). // invoking service subject in real deployments
+		Issuer(iss).    // OAuth2 issuer
+		Expiration(now.Add(time.Hour)).
+		IssuedAt(now).
+		Audience(aud).
+		Claim("scopes", scopes).
+		Build()
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
-	// Create a new token object with claims
-	token := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
 	kid, _ := uuid.NewRandom()
-	token.Header["kid"] = kid
-
-	// Sign the token with a private privateKey
 	privateKey, err := generateECDSAKey()
 	if err != nil {
 		return nil, nil, nil, err
 	}
-
-	tokenString, err := token.SignedString(privateKey)
+	signingKey, err := jwk.Import(privateKey)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if err := signingKey.Set(jwk.KeyIDKey, kid.String()); err != nil {
+		return nil, nil, nil, err
+	}
+
+	signed, err := jwt.Sign(token, jwt.WithKey(jwa.ES256(), signingKey))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tokenString := string(signed)
 	creds := grpc.WithPerRPCCredentials(newTokenCredentials(tokenString))
 
 	return creds, &privateKey.PublicKey, &kid, nil
 }
 
 func StartPublicKeyServer(publicKey ecdsa.PublicKey, kid uuid.UUID) error {
-	jwkKey, err := jwk.New(publicKey)
+	jwkKey, err := jwk.Import(&publicKey)
 	if err != nil {
 		log.Fatal(err)
 		return err
@@ -84,7 +92,7 @@ func StartPublicKeyServer(publicKey ecdsa.PublicKey, kid uuid.UUID) error {
 		log.Fatal(err)
 		return err
 	}
-	err = jwkKey.Set(jwk.AlgorithmKey, "ES256")
+	err = jwkKey.Set(jwk.AlgorithmKey, jwa.ES256())
 	if err != nil {
 		log.Fatal(err)
 		return err

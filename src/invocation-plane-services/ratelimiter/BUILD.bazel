@@ -28,6 +28,7 @@ gazelle(name = "gazelle")
 go_library(
     name = "ratelimiter",
     srcs = [
+        "jwt_validator.go",
         "nvcf_client.go",
         "olric_k8s.go",
         "olric_stats.go",
@@ -50,8 +51,7 @@ go_library(
         "//src/invocation-plane-services/ratelimiter/credentials",
         "//src/invocation-plane-services/ratelimiter/nvcf/pb",
         "//src/invocation-plane-services/ratelimiter/pb",
-        "@com_github_auth0_go_jwt_middleware_v2//jwks",
-        "@com_github_auth0_go_jwt_middleware_v2//validator",
+        "@com_github_auth0_go_jwt_middleware_v3//validator",
         "@com_github_carlmjohnson_versioninfo//:versioninfo",
         "@com_github_grpc_ecosystem_go_grpc_middleware_providers_prometheus//:prometheus",
         "@com_github_grpc_ecosystem_go_grpc_middleware_v2//interceptors",
@@ -60,6 +60,7 @@ go_library(
         "@com_github_grpc_ecosystem_go_grpc_middleware_v2//interceptors/recovery",
         "@com_github_grpc_ecosystem_go_grpc_middleware_v2//interceptors/selector",
         "@com_github_jellydator_ttlcache_v3//:ttlcache",
+        "@com_github_lestrrat_go_jwx_v3//jwk",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/nvkit/auth",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/nvkit/clients",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/nvkit/tracing",
@@ -98,6 +99,7 @@ alias(
 go_test(
     name = "ratelimiter_test",
     srcs = [
+        "jwt_validator_test.go",
         "nvcf_client_test.go",
         "olric_stats_test.go",
         "rate_limiter_test.go",
@@ -106,7 +108,10 @@ go_test(
     embed = [":ratelimiter"],
     deps = [
         "//src/invocation-plane-services/ratelimiter/nvcf/pb",
+        "@com_github_auth0_go_jwt_middleware_v3//core",
+        "@com_github_auth0_go_jwt_middleware_v3//validator",
         "@com_github_carlmjohnson_versioninfo//:versioninfo",
+        "@com_github_lestrrat_go_jwx_v3//jwk",
         "@com_github_olric_data_olric//:olric",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
