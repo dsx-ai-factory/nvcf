@@ -121,6 +121,7 @@ impl Drop for Process {
 
 /// Most bytes kept from each of a captured command's stdout and stderr. The
 /// command is stopped and the capture fails if either stream exceeds it.
+/// While reading, each buffer can grow to about twice this size.
 const MAX_CAPTURED_BYTES: u64 = 64 * 1024 * 1024;
 
 pub async fn capture(command: Command, timeout: Duration) -> Result<Output> {
