@@ -33,16 +33,17 @@ was not re-checked against the code.
 | You are | Read, in order |
 |---|---|
 | New to nvsnap | [START-HERE](START-HERE.md), [glossary](GLOSSARY.md), [architecture](ARCHITECTURE.md), [gpushare](design/GPUSHARE.md) |
-| Installing or operating it | [Install](operate/INSTALL.md), [pull secrets](operate/PULL-SECRETS.md), [metrics and history](operate/METRICS.md), [runbook: alerts and following a restore](operate/RUNBOOK.md), the chart's [values](../deploy/helm/nvsnap/values.yaml), [reference](REFERENCE.md) |
+| Installing or operating it | [Install](operate/INSTALL.md), [pull secrets](operate/PULL-SECRETS.md), [metrics and history](operate/METRICS.md), [runbook: alerts and following a restore](operate/RUNBOOK.md), [what is supported](SUPPORT.md), the chart's [values](../deploy/helm/nvsnap/values.yaml), [reference](REFERENCE.md) |
 | Changing the code | [Developing](operate/DEVELOPING.md), [architecture](ARCHITECTURE.md), the design note for the area you touch, [CONTRIBUTING](../CONTRIBUTING.md) |
-| Reviewing a claim or a number | [RESULTS](RESULTS.md), then [ARCHITECTURE §0](ARCHITECTURE.md#0-evidence-levels) for what each capability's evidence is |
+| Reviewing a claim or a number | [BENCHMARKS](BENCHMARKS.md) and [SUPPORT](SUPPORT.md), then [ARCHITECTURE §0](ARCHITECTURE.md#0-evidence-levels) for what each capability's evidence is |
 
 ## Reference
 
 | Page | Answers | Status |
 |---|---|---|
-| [START-HERE.md](START-HERE.md) | What nvsnap is, in five minutes, with three measured numbers | Current, 2026-10-21 |
-| [RESULTS.md](RESULTS.md) | Every measured number, with date, hardware, build and source | Current, 2026-11-07 |
+| [START-HERE.md](START-HERE.md) | What nvsnap is, in five minutes, with links to the measured numbers | Current, 2026-11-25 |
+| [SUPPORT.md](SUPPORT.md) | Will nvsnap work for my workload: every shape, runtime, GPU and storage choice, with its status and evidence | Current, 2026-11-25 |
+| [BENCHMARKS.md](BENCHMARKS.md) | Every measured number, with model, engine, GPUs, storage, nvsnap version, date and raw data | Current, 2026-11-25 |
 | [GLOSSARY.md](GLOSSARY.md) | What each nvsnap word means, including the storage tiers L1–L4, and which words are retired | Current, 2026-10-21 |
 | [REFERENCE.md](REFERENCE.md) | Every `nvsnap.io/*` annotation and label, environment variable and agent route | Generated from the code; CI fails when it is stale |
 | [figures/README.md](figures/README.md) | Every architecture figure, the script that draws it, the style it follows, and how to regenerate it | Current, 2026-10-21 |
@@ -75,7 +76,9 @@ the column below is that status, corrected where the code disagrees.
 | [STOP-THE-WORLD-CAPTURE.md](design/STOP-THE-WORLD-CAPTURE.md) | Why an instance is frozen as a whole for a capture, and how | Built (`internal/agent/group_freeze.go`) |
 | [CRIU-CAPTURE-FALLBACK.md](design/CRIU-CAPTURE-FALLBACK.md) | What happens when a CRIU capture fails: one attempt per agent release, every member's error kept, MPTCP refused before the freeze | Partly built (§3 of the note) |
 | [RAILS-FETCH-CONCURRENCY.md](design/RAILS-FETCH-CONCURRENCY.md) | How rails transfers run concurrently: one rails pod per node that serves and fetches, source ranking, small checkpoints over HTTP | Built (`internal/agent/rails_fetch.go`, `rails_serve.go`, `rails_jobs.go`) |
+| [NIXL-PAUSE.md](design/NIXL-PAUSE.md) | How a disaggregated vLLM pod with NIXL KV over RDMA is captured: the opt-in, nixl-pause before the suspend, nixl-resume after the restore | Built, behind `webhook.nixlPause.enabled` (`internal/agent/gpushare_nixl.go`) |
 | [RESTORE-POD-ADDRESS.md](design/RESTORE-POD-ADDRESS.md) | How a restored pod keeps its captured address, and the guards against an address another pod holds | Built, behind `agent.restoreCapturedAddress` (`internal/agent/restore_address.go`) |
+| [IDENTITY-RESTORE.md](design/IDENTITY-RESTORE.md) | How a Dynamo worker that shares its etcd with other workers is captured alone and restored as its own etcd identity | Built, behind `agent.identityRestore.enabled`; not yet run on hardware (`internal/agent/identity_etcd.go`) |
 | [RESTORE-CLOCK-GPU-RELOAD.md](design/RESTORE-CLOCK-GPU-RELOAD.md) | How a restored process's clocks are kept consistent across the GPU reload | In use |
 | [GROUP-TEARDOWN.md](design/GROUP-TEARDOWN.md) | Why a restored multi-node group's pods are held until every rank has exited, and how | Built, not yet measured on a cluster (`internal/agent/teardown_barrier.go`, `cmd/nvsnap-idle`) |
 | [FAILURE-VISIBILITY.md](design/FAILURE-VISIBILITY.md) | How a failed capture or restore, or a cold start nvsnap chose, becomes visible: scraping, per-function failure history, alerts, test-run reports | Proposed; §1 built |
@@ -83,7 +86,9 @@ the column below is that status, corrected where the code disagrees.
 | [GPU-FAULT-PROBE.md](design/GPU-FAULT-PROBE.md) | Why a pod's failure on a faulty GPU is not counted against nvsnap: the probe, what it decides, what it cannot tell | Built (`internal/agent/gpu_probe.go`) |
 | [TOOLS-OUTSIDE-THE-WORKLOAD.md](design/TOOLS-OUTSIDE-THE-WORKLOAD.md) | Why CRIU, the replays and namespace entry run from the agent's filesystem, not the workload's | Built, except running the GPU tool as the workload's user |
 | [VERSIONED-NODE-BUNDLE.md](design/VERSIONED-NODE-BUNDLE.md) | How the node bundle (CRIU, gpushare, helper) is versioned so upgrades do not break running pods | Built (`internal/webhook/bundle_mount.go` `BundleVersionsDir`) |
-| [helm-shared-model-volume.md](design/helm-shared-model-volume.md) | One model volume per model per cluster, and the cache set | Built and verified (as the doc states) |
+| [node-model-cache.md](design/node-model-cache.md) | A cold pod's model download seeded from a copy on its node or a peer node, with no shared volume | Built, behind `agent.nodeModelCache` (`internal/modelcache`, `internal/agent/node_model_cache.go`) |
+| [model-cache-single-flight.md](design/model-cache-single-flight.md) | One registry download per model; the other pods stream it from the downloading node as files land | Built, behind `agent.nodeModelCache.singleFlight` (`internal/agent/model_cache_flight.go`, `internal/agent/model_cache_stream.go`) |
+| [helm-shared-model-volume.md](design/helm-shared-model-volume.md) | One model volume per model artifact and tenant, and the cache set | Built and verified (as the doc states) |
 | [cross-cluster-replication.md](design/cross-cluster-replication.md) | Replicating checkpoints across clusters | Partly built, cachedir captures and GCS only (as the doc states) |
 | [STORAGE-AGNOSTIC-L2-PROMOTION.md](design/STORAGE-AGNOSTIC-L2-PROMOTION.md) | Promoting the L2 volume on any storage | Built (as the doc states) |
 | [THIRD-PARTY-FORKS.md](design/THIRD-PARTY-FORKS.md) | What the CRIU fork carries and why | Current, 2026-10-21 (pin and check in `scripts/versions.sh`, `scripts/build-agent.sh`) |
@@ -92,10 +97,14 @@ the column below is that status, corrected where the code disagrees.
 
 | Page | Answers | Status |
 |---|---|---|
-| [BENCHMARK.md](results/BENCHMARK.md) | Measured restore times with phase breakdowns: single-GPU CRIU (July 2026), cachedir (June 2026), page-cache prewarm (September 2026) | Record |
+| [KIMI-K3-GB300-2026-11.md](results/KIMI-K3-GB300-2026-11.md) | Kimi K3.1 Pro on GB300: cold starts, verification restores, scale-from-zero cycles (November 2026) | Record |
+| [DISAGG-NIXL-GB300-2026-11-25.md](results/DISAGG-NIXL-GB300-2026-11-25.md) | Capture and restore of a disaggregated vLLM prefill pod with NIXL over RDMA | Record |
+| [CONFORMANCE-GB300-2026-11-02.md](results/CONFORMANCE-GB300-2026-11-02.md) | Pass/fail of 13 workload shapes on two GB300 clusters | Record |
+| [PREWARM-2026-09.md](results/PREWARM-2026-09.md) | Page-cache prewarm A/B (September 2026) and the prewarm's file selection | Record |
 | [PDF-BENCH-RESULTS.md](results/PDF-BENCH-RESULTS.md) | Where `scripts/test-bench.sh` appends its cold / warm / restore rows | Empty until the next run |
 | [KIMI-K3-RESTORE-2026-10-24.md](results/KIMI-K3-RESTORE-2026-10-24.md) | How long a Kimi-K3 group restore over 2 GB300 nodes took, step by step: fetch over rails, CRIU, GPU load, clock wait | Record |
 | [HELM-CHART-CACHE-2026-09.md](results/HELM-CHART-CACHE-2026-09.md) | The election (one downloader per hash) on H100 with NVMesh, and the cache-set refresh's one run on GB300 | Record |
+| [NODE-MODEL-CACHE-2026-11.md](results/NODE-MODEL-CACHE-2026-11.md) | How long a 1.56 TB model took to download, harvest into the node model cache and load, on GB300 | Record |
 
 ## Using the API
 

@@ -30,8 +30,8 @@ func TestCatalogNamesAreUniqueAndLabelsBounded(t *testing.T) {
 			if !allowedLabelKeys[key] {
 				t.Fatalf("instrument %q uses label %q outside the bounded set", instrument.Name, key)
 			}
-			if key == BackendLabel {
-				t.Fatalf("instrument %q lists %q; every series carries it already", instrument.Name, BackendLabel)
+			if key == BackendLabel || key == PodLabel {
+				t.Fatalf("instrument %q lists %q; every series carries it already", instrument.Name, key)
 			}
 		}
 		for key := range instrument.Values {
@@ -264,4 +264,32 @@ func TestChangingAReturnedInstrumentDoesNotChangeValidation(t *testing.T) {
 	if err := Validate(Counter, Uploads, 1, Labels{"request_id": "a"}); err == nil {
 		t.Fatal("Validate accepted a request_id label after a returned copy was changed")
 	}
+}
+
+func TestOpenFileAgeIsPresetWithoutExtraLabels(t *testing.T) {
+	m := newMemory(t)
+	instrument, ok := Lookup("open_file_age")
+	if !ok || instrument.Kind != Gauge || instrument.Unit != "s" || len(instrument.Labels) != 0 {
+		t.Fatalf("open_file_age = %+v, %v; want a gauge in seconds without labels", instrument, ok)
+	}
+	if value, ok := m.Value("open_file_age", nil); !ok || value != 0 {
+		t.Fatalf("initial open_file_age = %v, %v; want 0, true", value, ok)
+	}
+}
+
+func TestRecordsUploadedCatalogAndPreset(t *testing.T) {
+	t.Run("catalog", func(t *testing.T) {
+		instrument, ok := Lookup("records_uploaded")
+		if !ok {
+			t.Fatal("records_uploaded is missing from the catalog")
+		}
+		if instrument.Name != "records_uploaded" || instrument.Kind != Counter || instrument.Unit != "1" || len(instrument.Labels) != 0 {
+			t.Errorf("instrument = %+v, want records_uploaded counter with unit 1 and no labels", instrument)
+		}
+	})
+	t.Run("preset", func(t *testing.T) {
+		if got, ok := newMemory(t).Value("records_uploaded", nil); !ok || got != 0 {
+			t.Errorf("records_uploaded = %v, present %v; want 0, true", got, ok)
+		}
+	})
 }

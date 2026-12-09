@@ -18,6 +18,8 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 )
 
 // Kind is the instrument type.
@@ -46,6 +48,10 @@ const (
 	// BackendLabel is added by the recorder to every series. Callers never
 	// set it.
 	BackendLabel = "backend"
+	// PodLabel is added by the OTLP exporter to every series when the pod
+	// the process runs in is known, so series from pods of one function stay
+	// apart. Callers never set it.
+	PodLabel = "pod"
 	// MaxSeriesPerInstrument bounds label cardinality. Observations that would
 	// add a series past it are dropped.
 	MaxSeriesPerInstrument = 64
@@ -67,12 +73,18 @@ const (
 	LastSuccessTimestamp = "last_success_timestamp"
 	Uptime               = "uptime"
 
+	// RecordsUploaded counts rows once per segment after all destinations confirm.
+	RecordsUploaded   = "records_uploaded"
 	RecordsReceived   = "records_received"
 	RecordsUnreadable = "records_unreadable"
 	SubmitsAmbiguous  = "submits_ambiguous"
 	AuthFailures      = "auth_failures"
 	JobsStranded      = "jobs_stranded"
 	SegmentsEvicted   = "segments_evicted"
+	// SegmentsGivenUp counts segments one destination gave up to free the
+	// spool while it was held and every other destination had confirmed
+	// them, by destination. Those segments never reach that destination.
+	SegmentsGivenUp   = "segments_given_up"
 	QuarantineTripped = "quarantine_tripped"
 	// QuarantineResumed counts quarantine breaker trips that ended on their
 	// own after the resume time, so intake read new segments again.
@@ -81,9 +93,16 @@ const (
 	SpoolFreeBytes    = "spool_free_bytes"
 	PendingBytes      = "pending_bytes"
 	OldestPendingAge  = "oldest_pending_age"
-	BatchSegments     = "batch_segments"
-	BatchBytes        = "batch_bytes"
-	BatchSplits       = "batch_splits"
+	// OldestJobAge is the age, from its submit, of the oldest job with an
+	// id by status: "submitted" for a job still waiting for an outcome, and
+	// "stranded" for one kept for an operator. Zero when there is none.
+	OldestJobAge = "oldest_job_age"
+	// OpenFileAge estimates the oldest wait in nonempty active files from
+	// their first observed modification time, retained across appends.
+	OpenFileAge   = "open_file_age"
+	BatchSegments = "batch_segments"
+	BatchBytes    = "batch_bytes"
+	BatchSplits   = "batch_splits"
 	// RecordsEvaluated counts records checked against suppression rules,
 	// RecordsSuppressed the records a rule acted on, and
 	// SuppressionHeaderPresent the evaluated records that carried a rule's
@@ -118,6 +137,23 @@ const (
 	// PrepareMemoryWaits counts prepares that waited for room in the memory
 	// that concurrent prepares share for long lines.
 	PrepareMemoryWaits = "prepare_memory_waits"
+	// SegmentsHeld counts prepares stopped because a record's media decision
+	// was not ready; the segment is read again on a later pass.
+	SegmentsHeld = "segments_held"
+	// ExtraListenerFailures counts a linked module's listener that could
+	// not serve; the uploader runs without it.
+	ExtraListenerFailures = "extra_listener_failures"
+	// ExtraListenerRequests and ExtraListenerRequestDuration count and time
+	// each request on a linked module's listener by status class (1xx to
+	// 5xx, or error when the handler panicked, or returned without writing
+	// anything once the listener's part of the drain timeout ran out and it
+	// began closing its connections), including the 503 a request gets
+	// until the uploader holds the spool, while it cannot start, and after
+	// the stop request until the listener closes: the rate, errors and
+	// duration of that path. A request whose handler takes over the connection before
+	// sending a status, and then returns without a panic, is not counted.
+	ExtraListenerRequests        = "extra_listener_requests"
+	ExtraListenerRequestDuration = "extra_listener_request.duration"
 	// StartupFailures counts startup attempts that failed, by reason. The
 	// process stays up and retries, so this is how a stuck uploader shows.
 	StartupFailures = "startup_failures"
@@ -167,13 +203,21 @@ var allowedLabelKeys = map[string]bool{
 	"kind":        true,
 	"rule":        true,
 	"action":      true,
+	// destination is one of the destinations a backend declares, a bounded
+	// configured set.
+	"destination": true,
+	"modality":    true,
+	"outcome":     true,
+	"cause":       true,
+	"result":      true,
 }
 
 var labelValuePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
 var outcome = map[string][]string{"status": {"success", "failure"}}
 
-// HTTPStatusClasses are the status label values of BackendCalls.
+// HTTPStatusClasses are the status label values of BackendCalls and
+// ExtraListenerRequests.
 var HTTPStatusClasses = []string{"1xx", "2xx", "3xx", "4xx", "5xx", "error"}
 
 // RecordTypes are the record_type label values of RecordsReceived: the
@@ -206,11 +250,15 @@ var QuarantineReasons = []string{
 
 // The catalog keeps its own copies, so an exported value list changed later
 // cannot change it either.
+// JobAgeStatuses are the status values of OldestJobAge.
+var JobAgeStatuses = []string{"submitted", "stranded"}
+
 var catalog = cloneAll([]Instrument{
 	{Name: Uploads, Kind: Counter, Unit: "1", Labels: []string{"status"}, Values: outcome},
 	{Name: UploadDuration, Kind: Histogram, Unit: "s", Labels: []string{"status"}, Values: outcome, Buckets: secondsBuckets},
 	{Name: SourceBytes, Kind: Counter, Unit: "By"},
 	{Name: TransportBytes, Kind: Counter, Unit: "By"},
+	{Name: RecordsUploaded, Kind: Counter, Unit: "1"},
 	{Name: ConfirmLatency, Kind: Histogram, Unit: "s", Buckets: secondsBuckets},
 	{Name: RecordsDropped, Kind: Counter, Unit: "1", Labels: []string{"record_type", "reason"}},
 	{Name: Deletions, Kind: Counter, Unit: "1", Labels: []string{"status"}, Values: outcome},
@@ -227,12 +275,16 @@ var catalog = cloneAll([]Instrument{
 	{Name: AuthFailures, Kind: Counter, Unit: "1", Labels: []string{"stage"}, Values: map[string][]string{"stage": {"token", "api"}}},
 	{Name: JobsStranded, Kind: Counter, Unit: "1"},
 	{Name: SegmentsEvicted, Kind: Counter, Unit: "1"},
+	{Name: SegmentsGivenUp, Kind: Counter, Unit: "1", Labels: []string{"destination"}},
 	{Name: QuarantineTripped, Kind: Counter, Unit: "1"},
 	{Name: QuarantineResumed, Kind: Counter, Unit: "1"},
 	{Name: SpoolUsedBytes, Kind: Gauge, Unit: "By"},
 	{Name: SpoolFreeBytes, Kind: Gauge, Unit: "By"},
 	{Name: PendingBytes, Kind: Gauge, Unit: "By"},
 	{Name: OldestPendingAge, Kind: Gauge, Unit: "s"},
+	{Name: OldestJobAge, Kind: Gauge, Unit: "s", Labels: []string{"status"},
+		Values: map[string][]string{"status": JobAgeStatuses}},
+	{Name: OpenFileAge, Kind: Gauge, Unit: "s"},
 	{Name: BatchSegments, Kind: Histogram, Unit: "1", Buckets: countBuckets},
 	{Name: BatchBytes, Kind: Histogram, Unit: "By", Buckets: bytesBuckets},
 	{Name: BatchSplits, Kind: Counter, Unit: "1"},
@@ -252,6 +304,12 @@ var catalog = cloneAll([]Instrument{
 	{Name: PrepareDuration, Kind: Histogram, Unit: "s", Buckets: stepBuckets},
 	{Name: ExportLatency, Kind: Histogram, Unit: "s", Buckets: secondsBuckets},
 	{Name: PrepareMemoryWaits, Kind: Counter, Unit: "1"},
+	{Name: SegmentsHeld, Kind: Counter, Unit: "1"},
+	{Name: ExtraListenerFailures, Kind: Counter, Unit: "1"},
+	{Name: ExtraListenerRequests, Kind: Counter, Unit: "1", Labels: []string{"status"},
+		Values: map[string][]string{"status": HTTPStatusClasses}},
+	{Name: ExtraListenerRequestDuration, Kind: Histogram, Unit: "s", Labels: []string{"status"},
+		Values: map[string][]string{"status": HTTPStatusClasses}, Buckets: stepBuckets},
 	{Name: StartupFailures, Kind: Counter, Unit: "1", Labels: []string{"reason"},
 		Values: map[string][]string{"reason": StartupFailureReasons}},
 })
@@ -264,13 +322,107 @@ var byName = func() map[string]Instrument {
 	return index
 }()
 
+// Register adds instruments that a linked module records, such as a
+// backend's own. Call it from an init function: once the catalog has been
+// read, Register panics, as it does for an instrument outside the catalog's
+// bounds. Every label of a registered instrument must enumerate its values.
+func Register(instruments ...Instrument) {
+	registerMu.Lock()
+	defer registerMu.Unlock()
+	if catalogRead.Load() {
+		panic("telemetry: Register called after the instrument catalog was read")
+	}
+	for _, instrument := range instruments {
+		if err := checkInstrument(instrument); err != nil {
+			panic("telemetry: " + err.Error())
+		}
+		instrument = instrument.clone()
+		catalog = append(catalog, instrument)
+		byName[instrument.Name] = instrument
+	}
+}
+
+// catalogRead is set once anything reads the catalog, after which Register
+// would change it under a recorder. registerMu orders the first read after
+// any Register in progress, so a goroutine started from an init function
+// never reads a catalog being written.
+var (
+	catalogRead atomic.Bool
+	registerMu  sync.Mutex
+)
+
+func markCatalogRead() {
+	if catalogRead.Load() {
+		return
+	}
+	registerMu.Lock()
+	catalogRead.Store(true)
+	registerMu.Unlock()
+}
+
+var instrumentNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
+// checkInstrument reports why instrument cannot join the catalog.
+func checkInstrument(instrument Instrument) error {
+	name := instrument.Name
+	switch {
+	case !instrumentNamePattern.MatchString(name):
+		return fmt.Errorf("instrument name %q must match %s", name, instrumentNamePattern)
+	case byName[name].Name != "":
+		return fmt.Errorf("instrument %q is already in the catalog", name)
+	case instrument.Kind != Counter && instrument.Kind != Gauge && instrument.Kind != Histogram:
+		return fmt.Errorf("instrument %q has kind %v", name, instrument.Kind)
+	case instrument.Unit != "1" && instrument.Unit != "s" && instrument.Unit != "By":
+		return fmt.Errorf("instrument %q unit %q must be 1, s or By", name, instrument.Unit)
+	case (instrument.Kind == Histogram) != (len(instrument.Buckets) > 0):
+		return fmt.Errorf("instrument %q must have buckets exactly when it is a histogram", name)
+	}
+	for i, bound := range instrument.Buckets {
+		if math.IsNaN(bound) || math.IsInf(bound, 0) || (i > 0 && bound <= instrument.Buckets[i-1]) {
+			return fmt.Errorf("instrument %q buckets must be finite and ascending", name)
+		}
+	}
+	seen := map[string]bool{}
+	for _, key := range instrument.Labels {
+		if !allowedLabelKeys[key] || key == BackendLabel || key == PodLabel || seen[key] {
+			return fmt.Errorf("instrument %q label %q is not an allowed, unique label", name, key)
+		}
+		seen[key] = true
+		if len(instrument.Values[key]) == 0 {
+			return fmt.Errorf("instrument %q label %q must enumerate its values", name, key)
+		}
+		for _, value := range instrument.Values[key] {
+			if err := ValidLabelValue(value); err != nil {
+				return fmt.Errorf("instrument %q: %w", name, err)
+			}
+		}
+	}
+	for key := range instrument.Values {
+		if !seen[key] {
+			return fmt.Errorf("instrument %q enumerates values for unlisted label %q", name, key)
+		}
+	}
+	// Every combination is a series, and a recorder drops series past the
+	// cap, so an instrument whose combinations exceed it would lose counts.
+	series := 1
+	for _, key := range instrument.Labels {
+		series *= len(instrument.Values[key])
+		if series > MaxSeriesPerInstrument {
+			return fmt.Errorf("instrument %q has more label combinations than the %d series an instrument may have", name, MaxSeriesPerInstrument)
+		}
+	}
+	return nil
+}
+
 // Instruments returns copies of the catalog in a stable order.
 func Instruments() []Instrument {
+	markCatalogRead()
 	return cloneAll(catalog)
 }
 
 // Lookup returns a copy of the instrument named name.
 func Lookup(name string) (Instrument, bool) {
+	markCatalogRead()
 	instrument, ok := byName[name]
 	return instrument.clone(), ok
 }
@@ -321,6 +473,7 @@ func ValidLabelValue(value string) error {
 // Validate checks one observation against the catalog. Every recorder calls
 // it, so the bounds hold for any exporter.
 func Validate(kind Kind, name string, value float64, labels Labels) error {
+	markCatalogRead()
 	instrument, ok := byName[name]
 	if !ok {
 		return fmt.Errorf("unknown instrument %q", name)
@@ -379,8 +532,11 @@ func presetLabels(instrument Instrument) []Labels {
 }
 
 // Preset records zero for every counter series known before any traffic, so
-// the first export already shows them.
+// the first export already shows them. OpenFileAge starts at zero until
+// the first successful metadata scan.
 func Preset(m Metrics) {
+	markCatalogRead()
+	m.Set(OpenFileAge, 0, nil)
 	for _, instrument := range catalog {
 		if instrument.Kind != Counter {
 			continue

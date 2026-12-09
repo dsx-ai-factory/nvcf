@@ -135,6 +135,118 @@ pub(crate) async fn run_calibration(
     unreachable!("calibration ramp is unbounded and exits only on timeout or error")
 }
 
+/// Rounds of unobserved warm-up requests a model gets at most, so a batch that
+/// round-robin routing sends to the same few workers does not repeat forever.
+const WARMUP_MAX_ROUNDS: usize = 4;
+
+/// Sends rounds of `calibration_max_concurrency` unobserved requests at once
+/// until one round is warm, so a slow first request on each worker does not end
+/// the first measured step. Only slow rounds repeat. Returns whether a round was warm.
+pub(crate) async fn warm_up_for_calibration(
+    http_client: &reqwest::Client,
+    upstream_http_base_url: &str,
+    generation: &ModelGeneration,
+    config: &CalibrationConfig,
+) -> bool {
+    let model_id = generation.model_id();
+    let count = config.calibration_max_concurrency.max(1);
+    // The first step sends its requests one after another within the step limit,
+    // so a round is warm only when it fits in one request's share of that limit.
+    let warm_round_time = config.calibration_timeout
+        / u32::try_from(config.calibration_requests.max(1)).unwrap_or(u32::MAX);
+    let started_at = Instant::now();
+    let deadline = started_at + config.warmup_timeout;
+    let mut rounds = 0;
+    let mut last_error = None;
+    while rounds < WARMUP_MAX_ROUNDS {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        rounds += 1;
+        let round_started_at = Instant::now();
+        let requests = (0..count)
+            .map(|_| calibration_request(generation, CALIBRATION_PROMPT_UNITS_FLOOR))
+            .collect::<Vec<_>>();
+        let mut replies = requests
+            .iter()
+            .map(|request| {
+                send_completion_request(
+                    http_client,
+                    upstream_http_base_url,
+                    Some(remaining),
+                    request,
+                    GeneratedRequestKind::Calibration,
+                    generation,
+                    None,
+                    false,
+                )
+            })
+            .collect::<stream::FuturesUnordered<_>>();
+        let mut timeout_error = None;
+        let mut reply_error = None;
+        while let Some(reply) = replies.next().await {
+            match reply {
+                Ok(_) => {}
+                Err(error) if error.is_timeout() => {
+                    timeout_error.get_or_insert(error);
+                }
+                // Another round does not change an error reply, only a cold worker. The
+                // requests still in flight get up to the first step's limit to finish, so
+                // the ramp does not start on an engine still busy with them.
+                Err(error) => {
+                    reply_error = Some(error);
+                    let drain = config
+                        .calibration_timeout
+                        .min(deadline.saturating_duration_since(Instant::now()));
+                    // At the limit, the requests still in flight are dropped.
+                    let _ = tokio::time::timeout(drain, async {
+                        while replies.next().await.is_some() {}
+                    })
+                    .await;
+                    break;
+                }
+            }
+        }
+        if reply_error.is_some() {
+            last_error = reply_error;
+            break;
+        }
+        if timeout_error.is_none() && round_started_at.elapsed() <= warm_round_time {
+            tracing::info!(
+                model_id,
+                requests = count,
+                rounds,
+                duration_ms = started_at.elapsed().as_secs_f64() * 1_000.0,
+                "calibration warm-up completed"
+            );
+            return true;
+        }
+        last_error = timeout_error;
+    }
+    tracing::warn!(
+        model_id,
+        requests = count,
+        rounds,
+        duration_ms = started_at.elapsed().as_secs_f64() * 1_000.0,
+        timeout_ms = config.warmup_timeout.as_millis() as u64,
+        timed_out = last_error.as_ref().is_some_and(BringupError::is_timeout),
+        error = last_error.as_ref().map(tracing::field::display),
+        "calibration warm-up found no warm round; starting the ramp"
+    );
+    false
+}
+
+fn calibration_request(generation: &ModelGeneration, prompt_units: usize) -> serde_json::Value {
+    serde_json::json!({
+        "model": generation.model_id(),
+        "messages": [{"role": "user", "content": calibration_prompt(prompt_units)}],
+        "max_tokens": 1,
+        "seed": 33,
+        "stream": false,
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CalibrationBatch {
     pub(super) prompt_units: usize,
@@ -213,13 +325,7 @@ pub(super) async fn send_calibration_batch(
     } = batch;
     let input_tokens_from_usage = prompt_tokens_missing.is_some();
     let step = stream::iter((0..request_count).map(|_| {
-        let request = serde_json::json!({
-            "model": generation.model_id(),
-            "messages": [{"role": "user", "content": calibration_prompt(prompt_units)}],
-            "max_tokens": 1,
-            "seed": 33,
-            "stream": false,
-        });
+        let request = calibration_request(generation, prompt_units);
         async move {
             send_completion_request(
                 http_client,

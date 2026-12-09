@@ -49,6 +49,11 @@ type restoreRecord struct {
 	Namespace  string    `json:"namespace"`
 	Pod        string    `json:"pod"`
 	At         time.Time `json:"at"`
+	// Failed: the restored engine died and the failure was recorded (the
+	// checkpoint blocked, or the failure counted), but the placeholder
+	// could not be disposed of yet (failRestored). A later event, or the
+	// next agent, retries only the disposal.
+	Failed bool `json:"failed,omitempty"`
 }
 
 func (c *criuAutoRestorer) restoreRecordPath(uid types.UID) string {
@@ -213,7 +218,7 @@ func (c *criuAutoRestorer) checkpointHash(ctx context.Context, id string) (strin
 // own configuration's record names (an instance whose ranks differ in
 // configuration).
 func (c *criuAutoRestorer) groupKeyRefusal(ctx context.Context, pod *corev1.Pod, key string) (string, error) {
-	uri := pod.Annotations[cacheURIAnnotation]
+	uri := criuURI(pod)
 	if uri == "" {
 		return "the pod carries no configuration", nil
 	}
@@ -236,8 +241,8 @@ func (c *criuAutoRestorer) groupKeyRefusal(ctx context.Context, pod *corev1.Pod,
 	}
 	for _, drv := range drivers {
 		own := criuGroupKeyDriver(uri, scope, drv)
-		if own == key {
-			return "", nil
+		if _, ok := poolSlotOf(own, key); ok {
+			return "", nil // its configuration's record, or a slot of its identity pool
 		}
 		alias, err := cms.Get(ctx, criuGroupConfigMapName(own), metav1.GetOptions{})
 		if err != nil {
@@ -364,6 +369,7 @@ func (c *criuAutoRestorer) forgetPod(pod *corev1.Pod) {
 	c.companionFailures.Delete(pod.UID)
 	c.bundleWaitSince.Delete(pod.UID)
 	c.agentWaitSince.Delete(pod.UID)
+	c.forgetBundleWaits(pod.UID)
 	c.attempted.Delete("capture/" + string(pod.UID))
 	c.attempted.Delete("teardown-hold/" + string(pod.UID))
 	c.attempted.Delete("teardown/" + string(pod.UID))

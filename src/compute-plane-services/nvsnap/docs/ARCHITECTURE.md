@@ -55,12 +55,12 @@ built. Anything not listed here is not claimed.
 
 | Capability | Level | Proof |
 |---|---|---|
-| cachedir capture and restore, 1 to 8 GPUs | Measured | [results/BENCHMARK.md](results/BENCHMARK.md#warm-cache-restore-cachedir-june-2026) (H100, June 2026) |
-| Single-GPU CRIU capture and restore | Measured | [results/BENCHMARK.md](results/BENCHMARK.md#faster-criu-v2-restore-levers-a--b-july-2026) (H100, July 2026) |
+| cachedir capture and restore, 1 to 8 GPUs | Measured | [BENCHMARKS.md](BENCHMARKS.md#cachedir) (H100, 2026-09-25) |
+| Single-GPU CRIU capture and restore | Measured | [BENCHMARKS.md](BENCHMARKS.md#disaggregated-vllm-with-nixl-over-rdma-gb300) (GB300, 2026-11-25) |
 | Multi-GPU CRIU capture and restore on one node, under gpushare | Measured | [design/GPUSHARE.md](design/GPUSHARE.md#validation) (4x GB300 TP=4, restored on another node; 4x H100 TP=4) |
 | In-place suspend and resume of a two-node instance under gpushare | Measured | [design/GPUSHARE.md](design/GPUSHARE.md#validation) (2 nodes x 4 GB300) |
-| Group capture and restore of a multi-pod instance, with companions | Exercised | `internal/agent/criu_group_test.go`, `gpushare_group_restore_test.go`, `group_freeze_test.go`; no recorded end-to-end run on hardware |
-| Model volume, one download per model per cluster | Measured | [design/helm-shared-model-volume.md](design/helm-shared-model-volume.md) results (H100, NVMesh, 2026-09-26) |
+| Group capture and restore of a multi-pod instance, with companions | Measured | [BENCHMARKS.md](BENCHMARKS.md#gpu-checkpointrestore) (Kimi K3.1 Pro, 4 pods × 4 GB300, November 2026); `internal/agent/criu_group_test.go`, `gpushare_group_restore_test.go`, `group_freeze_test.go` |
+| Model volume, one download per model artifact and tenant | Measured | [design/helm-shared-model-volume.md](design/helm-shared-model-volume.md) results (H100, NVMesh, 2026-09-26) |
 | Election, one downloader per hash | Measured | [results/HELM-CHART-CACHE-2026-09.md](results/HELM-CHART-CACHE-2026-09.md) (H100, NVMesh, 2026-09-25) |
 | Cache-set refresh | Measured once | [results/HELM-CHART-CACHE-2026-09.md](results/HELM-CHART-CACHE-2026-09.md) (GB300, 2026-10-01; off by default) |
 | L2 volume pair and promotion | Exercised | `internal/checkpointstore/*_test.go` (`TestPerCapturePVCBackend_*`) |
@@ -128,9 +128,9 @@ restored the same way, through an overlay.
 
 | Path | When | What the pod gets | Enforcing code |
 |---|---|---|---|
-| L2 cachedir | The capture's `rox-<hash>` volume is bound | The volume mounted read-only at the cachedir root, the same cache environment as at capture, and `nvsnap-rootfs-restore` as the entrypoint: it reads the tree into the page cache, then runs the recorded entrypoint | `internal/webhook/cachedir.go` `tryL2CacheDir`; `cmd/nvsnap-rootfs-restore` |
+| L2 cachedir | The capture's `rox-<hash>` volume is bound | The volume mounted read-only at the cachedir root, the same cache environment as at capture, a writable copy of the cache subtree made by the `nvsnap-seed-cache` init container, and, when prewarm is on (the storage profile's default, or the pod's `NVSNAP_PREWARM`), an `nvsnap-prewarm` init container that reads the tree into the page cache; the pod's own command is left unchanged | `internal/webhook/cachedir.go` `tryL2CacheDir`, `cacheDirRestorePatches` |
 | L2 overlay (`rootfs` captures) | The `rox-<hash>` volume is bound | One OverlayFS per pod, the volume as the read-only lower and a scratch upper, built by `nvsnap-rootfs-restore`, which then switches the workload's root into it; the Pod object carries one mount however many paths the capture holds | `internal/webhook/rootfs_l2_overlay.go` `tryL2RootfsOverlay`; `cmd/nvsnap-rootfs-restore` |
-| L1 host overlay | No bound `rox-<hash>` volume | The pod is pinned to a node that holds the capture; the agent there builds the overlay mounts in the background while the `nvsnap-mount-prep` init container waits for them, because mount work inside the admission webhook timed out on captures with hundreds of paths | `internal/webhook/mutate.go` `buildPatches`, `nodeAffinityPatches`; `internal/webhook/mount_prep_init.go`; `internal/agent/restore_prep.go` |
+| L1 host overlay | No bound `rox-<hash>` volume | The pod is pinned to a node that holds the capture, and the agent there builds the overlay mounts. By default (`webhook.restorePrepStrategy: inline`) the webhook builds them during admission; with `init-container` the agent builds them in the background while the `nvsnap-mount-prep` init container waits, because mount work inside admission timed out on captures with hundreds of paths | `internal/webhook/mutate.go` `buildPatches`, `nodeAffinityPatches`; `internal/webhook/mount_prep_init.go`; `internal/agent/restore_prep.go` |
 
 Election followers that restore from a capture still being promoted wait in
 the `nvsnap-l2-wait` init container until the server reports the volume
@@ -218,6 +218,35 @@ handles through the agents (`internal/agent/gpushare_fabric.go`).
 
 ![gpushare in nvsnap: admission, capture, the checkpoint, and the restore of a placeholder](figures/nvsnap-gpushare-integration.svg)
 
+RDMA devices block a capture (the preflight's `rdma` check), with one
+exception: a process that maps `libnvsnap_ibv.so`, the verbs library the
+webhook gives NCCL (`webhook.gpushareIBV` or `nvsnap.io/gpushare-ibv`),
+only warns. That library releases NCCL's RDMA state at `release` and
+creates it again at `load`. At `remap`, `nvsnap_ibv_connect` reconnects
+NCCL's queue pairs with their peers' new numbers. When it has queue pairs
+to reconnect, it requires NCCL's verbs calls to be held, and it checks this
+restore's verbs exchange for every one of them before it changes any. It
+fails on any of these:
+
+- a row is missing or does not parse;
+- a key count is missing;
+- two rows conflict;
+- a retry gives other peer numbers.
+
+A refused `remap` keeps the last validated peer table. `nvsnap_ibv_open`,
+and any other release of NCCL's calls, keeps them held until those queue
+pairs are connected. A `remap` that reconnects queue pairs fails when any process in
+the restore that holds queue pairs runs an older library: its `ibvq` rows carry no
+sender token, so `nvsnap_ibv_connect` rejects them as malformed. An older process with
+no queue pairs writes no such rows and does not trigger it; a `remap` with nothing to
+reconnect reads no exchange. RDMA anything else holds (UCX, NIXL) cannot
+be told apart from the host, so the process's own `quiesce` refuses its
+open RDMA files (device files and verbs event files) and its mappings of
+other devices before anything stops, and the workload runs on
+uncaptured. A mapping of a device NCCL also has open, left without a file
+of its own, cannot be told from NCCL's and is not refused: the dump fails
+on it, and the capture rolls back.
+
 The full description, limits and validation are in
 [design/GPUSHARE.md](design/GPUSHARE.md); the sources are under
 `docker/agent/gpushare/`.
@@ -226,7 +255,23 @@ The full description, limits and validation are in
 
 An instance (a StatefulSet, LeaderWorkerSet or Grove group) is captured and
 restored as one group, because its pods hold connections to each other and
-must stop and start together.
+must stop and start together. A StatefulSet's replicas are its ranks unless
+each pod is a whole engine of its own: a Dynamo worker (`-m
+dynamo.<engine>`) with no multi-node flag (the webhook's
+`statefulSetRanks`). Such a StatefulSet gives each pod an instance of its
+own, rank 0 of 1. A chart may start one engine across its pods from a
+script the webhook cannot read, so replicas stay ranks by default.
+
+A one-pod instance with companions is not captured or restored while other
+GPU pods use, or will use, them (`replicasShareCompanions`): its
+StatefulSet or ReplicaSet wants more than one replica (siblings run, or
+are created during the capture), or another GPU pod of the namespace has
+not ended (another workload, or a Deployment's other revision during a
+rollout). A capture counts a terminating pod too, since its engine may
+still run; a restore does not, so replacements are admitted in any order.
+Holding or restoring the companions (an etcd, a NATS, a frontend) for one
+instance would stop or replace what the others use. A controller that
+cannot be read stops the capture or restore.
 
 ![An instance captured and restored as one group: the leader drives every node's agent, a group record names each checkpoint, new members become placeholders](figures/nvsnap-instance-capture-restore.svg)
 
@@ -253,9 +298,13 @@ the capture before anything is frozen, each finding naming the process:
   (checkpoint-restore/criu#267), and their state would be useless after a restore (`rdmaDevices`). A ModelExpress
   worker whose GPU tool has `mx-pause` is not blocked: the capture has ModelExpress release them right before the
   suspend, and fails there, before anything is stopped, if any are still held (design/GPUSHARE.md, "ModelExpress").
+  A disaggregated vLLM pod that opts in to `nvsnap.io/nixl-pause`, on a cluster that enables it, is handled the same
+  way for its NIXL KV connector (design/NIXL-PAUSE.md).
 - MPTCP sockets (`IPPROTO_MPTCP`, 262): CRIU cannot dump them (`inet: Unsupported proto 262`). Go 1.24 and later
-  open MPTCP listeners by default, so a recent Go service such as a NATS server holds them without asking.
-  Setting `GODEBUG=multipathtcp=0` on that service makes it capturable. Support is tracked in
+  open MPTCP listeners by default, so a recent Go service such as a NATS server or a function's grafana-alloy collector holds them
+  without asking. The webhook sets `GODEBUG=multipathtcp=0` on every pod a capture may freeze, unless the pod sets
+  `multipathtcp` itself (`internal/webhook/mptcp.go`); a program that opens MPTCP explicitly is still refused, and
+  its instance falls back to the cachedir. Support is tracked in
   [#2926](https://github.com/dsx-ai-factory/nvcf/issues/2926) (`socketScan`).
 
 A refused instance keeps running and later instances of it start cold.
@@ -331,7 +380,7 @@ A restore takes the first copy of a checkpoint it finds, in this order
 | Tier | Where | Code |
 |---|---|---|
 | L1 | The node's own disk | `localCheckpointComplete` |
-| Rails | Another node that holds it, over the nodes' RDMA NICs (opt-in, `agent.rails`): each node has one rails pod, `nvsnap-rails-serve-<node>`, that claims its NICs through DRA, serves the node's checkpoints and runs the node's own fetches beside that; it stays while a fetch has claimed it (`nvsnap.io/rails-wanted-until`) | `internal/agent/rails_fetch.go` `fetchOverRails`, `rails_serve.go`, `rails_jobs.go`; the node registers as a peer after the copy |
+| Rails | Another node that holds it, over the nodes' RDMA NICs (opt-in, `agent.rails`): each node has one rails pod, `nvsnap-rails-serve-<node>`, that serves the node's checkpoints and runs the node's own fetches beside that; it stays while a fetch has claimed it (`nvsnap.io/rails-wanted-until`). How it gets NICs is `agent.rails.nicMode`: `claim` (default) claims them through DRA; `host` uses the host's NICs; `resource` requests the device-plugin resource as a worker does, only NICs free on the node. With `resource` (and `agent.hostPID`), a copy always first runs over NICs pods already hold: nvstor-peer in the restoring pod's network namespace, fetching from a server the source node's agent starts in a pod of the checkpoint's tenant scope (`rails_netns.go`); without a source served that way, the rails pods are used | `internal/agent/rails_fetch.go` `fetchOverRails`, `rails_serve.go`, `rails_jobs.go`, `rails_netns.go`; the node registers as a peer after the copy; [RAILS-FETCH-CONCURRENCY.md](design/RAILS-FETCH-CONCURRENCY.md) 2.1 to 2.3 |
 | L2 | A shared filesystem, when configured; then the checkpoint's `rox-<hash>` read-only volume | `EnsureLocal` (FSStore), `fetchFromL2`; `internal/checkpointstore` |
 | L3 | Another agent that holds it, over HTTP; the agent tries first the peers it has the fewest fetches in flight from, and spreads large files over every peer that holds them | `sortPeersByLoad`, `fetchFromPeer`; every node that fetches registers as a peer (`registerAsPeer`) |
 | L4 | An object-store bucket shared between clusters (opt-in) | `internal/objectstore`, `internal/agent/replication*.go` |
@@ -344,6 +393,14 @@ by a shared read-only attach, depending on the storage
 A node bundle version that a node lacks is fetched from a peer agent and
 installed only when its digest matches the one its staging agents recorded
 (`internal/agent/bundle_digest.go` `verifyBundle`).
+A restore placeholder whose version no agent can supply is given up rather
+than left in FailedMount for good: the restore is recorded as not run, the
+placeholder is deleted, and its checkpoint is blocked (so the replacement
+starts cold) when no node has the version. When the version exists but
+could not be installed on the node, or the capture record no longer names
+it, only the placeholder is deleted
+(`internal/agent/bundle_versions.go` `restoreWithoutBundle`;
+[VERSIONED-NODE-BUNDLE.md](design/VERSIONED-NODE-BUNDLE.md)).
 
 ## 7. Model volumes and the election
 
@@ -458,6 +515,7 @@ keys and request data.
 | No usable capture for a pod's hash | The pod is admitted without a restore and starts cold (under CRIU it is still prepared for a later capture) | `internal/webhook/mutate.go` |
 | A CRIU restore fails, or the restored engine dies | The pod is deleted. Its checkpoint is blocked, and the replacement starts cold, unless the capture is verified and has failures to spare (section 3); then the replacement restores from it again. A failure on a faulty GPU never blocks it ([GPU fault probe](design/GPU-FAULT-PROBE.md)). A pod no controller recreates (a bare pod, or one whose owner does not replace its pods) is kept and starts its workload cold in place instead (below) | `internal/agent/criu_auto_restore.go` `markFailed`, `disposeFailedPlaceholder`; `criu_group.go` `failedRestoreBlocks`, `recordGPUFault`; `restored_watch.go` `failRestored` |
 | The checkpoint could not be fetched | The placeholder is deleted so its replacement tries again; not blocked. A pod nothing recreates starts cold in place | `criu_auto_restore.go` (`errCheckpointUnavailable`) |
+| The node bundle version a placeholder mounts cannot be fetched | When no node has it (every peer says so, or has been down for ten minutes and does not serve it, confirmed two minutes later): the checkpoint is blocked, the restore recorded as not run, and the placeholder (an instance's placeholders) deleted; the replacement starts cold. When the fetch has no final answer for 30 minutes: the same, but the checkpoint is blocked only if no peer served the version and the capture record names it | `internal/agent/bundle_versions.go` `fetchBundle`, `bundleFetchFailed`, `restoreWithoutBundle` |
 | A group restore fails | The group's members are deleted. A restore that failed blocks the group's checkpoints and lets the next Ready instance capture anew, unless the capture is verified and has failures to spare (section 3); a restore that never ran keeps them | `criu_group.go` `failGroup`, `endGroup` (`TestFailGroup_RestoreFailureBlocksAndAllowsRecapture`, `TestFailGroup_StallKeepsCheckpointsAndDeletesEveryRank`) |
 | A capture's namespace is removed while it is being verified | Nothing can verify it. The agents' node sweep (every 10 minutes) finds a `verifying` record whose source namespace is gone or terminating and marks it `abandonedAt` with the reason; the record stays `verifying`, and the function status reports it `abandoned`. The one agent that marks it counts the `abandoned` capture outcome. Not done: the sweep runs only on an agent whose default method is CRIU (`criuIsDefault`), and is skipped in a round where the agent cannot list its node's pods; with no such agent, or until a round succeeds, the record stays `verifying` unmarked | `internal/agent/verify_abandoned.go` `resolveAbandonedVerifies`, `abandonVerify` (run by `gpushare_store_reaper.go` `reapNode`); `internal/fnstatus` `StateAbandoned` |
 | A member ends before the freeze, or a release is not taken | Every member's capture is aborted. Before gpushare's quiesce vote has passed, the instance runs on; after it, the instance's pods are deleted and their replacements start cold | `group_freeze.go` `driveGroupFreeze`; `criu_group.go` `checkpointInstance` (`stopped`), `captureGroup` |
@@ -500,19 +558,24 @@ capture-once state machine and its hooks are NVCA's code
 
 | Workload | Hardware | Cold | Restore | Source |
 |---|---|---:|---:|---|
-| DeepSeek-V4-Flash, SGLang TP=8, cachedir | H100, June 2026 | 1162 s | 289 s | [results/BENCHMARK.md](results/BENCHMARK.md#warm-cache-restore-cachedir-june-2026) |
-| Llama-3.1-8B, vLLM, single-GPU CRIU (agent restore time) | H100, July 2026, app v0.2.22 | | 32.4 s | [results/BENCHMARK.md](results/BENCHMARK.md#faster-criu-v2-restore-levers-a--b-july-2026) |
+| Qwen2.5-32B-Instruct, vLLM v0.20.0 TP=4, cachedir | 4x H100, 2026-09-25, agent v0.2.75-election6 | 325 s | 170 s | [BENCHMARKS.md](BENCHMARKS.md#vllm-on-h100-september-2026) |
+| TinyLlama 1.1B, vLLM v0.31.0, disaggregated prefill pod, CRIU with gpushare (cold: scheduled to `/health` 200, as nvsnap holds the cold pod out of Ready until its capture; restore: scheduled to Ready) | 1x GB300, 2026-11-25, agent v0.2.91-rc22w | 131 s | 28 s | [BENCHMARKS.md](BENCHMARKS.md#disaggregated-vllm-with-nixl-over-rdma-gb300) |
 | Qwen2.5-72B-Instruct, vLLM 0.20.0 TP=4, CRIU with gpushare, restored on another node (new pod to first token) | 4x GB300, driver 610.57.04 | 363 s (242 s without the download) | 87.8 s from the store, 66.7 s from the node's copy | [design/GPUSHARE.md](design/GPUSHARE.md#validation) |
 
-These are headline rows; every number is in [RESULTS.md](RESULTS.md), and
-each source holds the full record with its method.
+These are headline rows. Every number whose nvsnap version is recorded is in
+[BENCHMARKS.md](BENCHMARKS.md) (the GPUSHARE.md row's is not), and each source
+holds the full record with its method.
 
 ## 13. Known gaps
 
 In the order they matter for multi-node instances:
 
-1. **End-to-end group restore on hardware has no recorded result.** The
-   mechanism is covered by unit tests only (section 0).
+1. **End-to-end group restore on hardware is recorded for one instance shape
+   only**: Dynamo + vLLM serving Kimi K3.1 Pro on 4 pods × 4 GB300, with its
+   etcd, NATS and frontend (section 0;
+   [results/KIMI-K3-GB300-2026-11.md](results/KIMI-K3-GB300-2026-11.md)).
+   Two scale-from-zero restores on one cluster did not run, cause not
+   verified (section 3 there).
 2. **Checkpoint transfer is bound by cluster storage unless the rails tier is
    on.** L2 and L3 move bytes over the storage network and HTTP; only the
    opt-in rails tier (`agent.rails`) uses the RDMA NICs.

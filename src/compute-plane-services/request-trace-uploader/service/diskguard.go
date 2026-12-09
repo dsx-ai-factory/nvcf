@@ -11,10 +11,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/diskguard"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/journalfs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
@@ -26,6 +29,9 @@ import (
 const (
 	evictSegment = "segment:"
 	evictFile    = "file:"
+	// evictGiveUp gives up the held destinations of a segment every other
+	// destination confirmed, then cleans it up.
+	evictGiveUp = "give-up:"
 )
 
 // errPreparePaused stops intake for this pass: the spool has no room to
@@ -38,9 +44,13 @@ var errPreparePaused = errors.New("preparing paused to protect the spool")
 // counted as loss. Nothing in a batch that may have been sent is ever
 // deleted. It runs at the start of every pass and, when the spool check asks,
 // at intake's next segment boundary; the caller holds the intake and submit
-// locks, so no segment is being prepared or batched.
+// locks, so no segment is being prepared or batched. The segments it gives
+// up share one cleanup round, as a cleanup pass does, so the spool is read
+// once for its highest index while intake and submits wait.
 func (u *Uploader) enforceDiskBounds() {
 	u.evictDue.Store(false)
+	u.guardRound = u.cleaner.Round()
+	defer func() { u.guardRound = nil }()
 	if _, err := u.guard.Enforce(u.now()); err != nil {
 		slog.Warn("enforce spool bounds", "error", safeError(err))
 	}
@@ -93,9 +103,55 @@ func (u *Uploader) allowPrepare(size int64) (diskguard.Decision, error) {
 
 // updateSpoolGauges reports spool use and the pending segments.
 func (u *Uploader) updateSpoolGauges(pending []diskguard.Candidate) {
+	if err := u.updateOpenFileAge(); err != nil {
+		slog.Warn("read open file metadata", "error", safeError(err))
+	}
 	if err := u.guard.UpdateGauges(u.now(), pending); err != nil {
 		slog.Warn("read spool usage", "error", safeError(err))
 	}
+}
+
+type openFileObservation struct {
+	info  os.FileInfo
+	since time.Time
+}
+
+// updateOpenFileAge only stats active files. A latched mtime cannot move
+// forward on appends, unlike the file's current mtime. After restart it is
+// only a lower estimate of record age because earlier writes are unknown.
+func (u *Uploader) updateOpenFileAge() error {
+	u.openFilesMu.Lock()
+	defer u.openFilesMu.Unlock()
+	paths, err := segment.ActivePaths(u.cfg.SourceDir, u.cfg.Prefixes())
+	if err != nil {
+		return err
+	}
+	next := make(map[string]openFileObservation, len(paths))
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			continue
+		}
+		since := info.ModTime()
+		if previous, ok := u.openFiles[path]; ok && os.SameFile(previous.info, info) && info.Size() >= previous.info.Size() && !info.ModTime().Before(previous.info.ModTime()) {
+			since = previous.since
+		}
+		next[path] = openFileObservation{info: info, since: since}
+	}
+	now := u.now()
+	age := 0.0
+	for _, observation := range next {
+		age = max(age, now.Sub(observation.since).Seconds())
+	}
+	u.openFiles = next
+	u.metrics.Set(telemetry.OpenFileAge, age, nil)
+	return nil
 }
 
 // spoolGuardConfig is the disk guard configuration for the spool settings. A
@@ -124,13 +180,13 @@ func unbatched(seg journal.Segment) bool {
 	return true
 }
 
-// spoolSegments is what the disk guard may evict: closed segments that are
-// not in any batch, oldest first by the guard. The active (highest index)
-// segment of each prefix is never listed.
+// spoolSegments is what the disk guard may evict: closed segments and side
+// files that are not in any batch, oldest first by the guard. The active
+// (highest index) segment of each segment prefix is never listed.
 type spoolSegments struct{ u *Uploader }
 
 func (s spoolSegments) Evictable() ([]diskguard.Candidate, error) {
-	scan, err := segment.ScanDir(s.u.cfg.SourceDir, s.u.cfg.Prefixes())
+	scan, err := segment.ScanFamilies(s.u.cfg.SourceDir, s.u.families())
 	if err != nil {
 		return nil, fmt.Errorf("scan the spool: %w", err)
 	}
@@ -139,8 +195,20 @@ func (s spoolSegments) Evictable() ([]diskguard.Candidate, error) {
 		byName[seg.Name] = append(byName[seg.Name], seg)
 	}
 	var out []diskguard.Candidate
+	// Lane holds run on the wall clock, as submits read them.
+	now := time.Now()
 	for _, item := range scan.Closed {
 		name := filepath.Base(item.Path)
+		if seg, ok := s.u.givingUp(byName[name], item, now); ok {
+			bytes := diskguard.DiskBytes(item.Path, item.Size)
+			for _, dest := range seg.Destinations {
+				if dest.Transport.Path != "" {
+					bytes += diskguard.DiskBytes(dest.Transport.Path, dest.Transport.Bytes)
+				}
+			}
+			out = append(out, diskguard.Candidate{Key: evictGiveUp + seg.ID, Bytes: bytes, ModTime: item.ModTime, Partial: true})
+			continue
+		}
 		key, ok := evictionKey(byName[name], item)
 		if !ok {
 			continue
@@ -205,6 +273,9 @@ func evictionKey(entries []journal.Segment, item segment.Segment) (string, bool)
 func (s spoolSegments) Evict(key string) error {
 	if name, ok := strings.CutPrefix(key, evictFile); ok {
 		return removeDurably(filepath.Join(s.u.cfg.SourceDir, name))
+	}
+	if id, ok := strings.CutPrefix(key, evictGiveUp); ok {
+		return s.u.giveUp(id)
 	}
 	id, ok := strings.CutPrefix(key, evictSegment)
 	if !ok {
@@ -281,4 +352,111 @@ func pendingCandidates(segments []journal.Segment) []diskguard.Candidate {
 		out = append(out, diskguard.Candidate{Key: seg.ID, Bytes: seg.Size, ModTime: seg.ModTime})
 	}
 	return out
+}
+
+// givingUp returns the journal entry of the spool file item when its held
+// destinations can be given up to free the spool: every destination is
+// either confirmed or down, at least one is confirmed, and no down one can
+// still land.
+func (u *Uploader) givingUp(entries []journal.Segment, item segment.Segment, now time.Time) (journal.Segment, bool) {
+	for _, seg := range entries {
+		if seg.Size != item.Size || !seg.ModTime.Equal(item.ModTime) {
+			continue
+		}
+		if _, _, ok := u.giveUpPlan(seg, now); ok {
+			return seg, true
+		}
+	}
+	return journal.Segment{}, false
+}
+
+// giveUpPlan names the down destinations of seg to give up and the batches
+// to release first: a waiting batch with no job id that no submit recorded
+// as possibly landed. A destination is down while it is held and after its
+// hold ends until a job in it is confirmed, so a guard pass that runs
+// between the end of a hold and the probe still gives up the segments the
+// other destinations have instead of evicting newer ones none has. It
+// reports false when seg cannot be given up.
+func (u *Uploader) giveUpPlan(seg journal.Segment, now time.Time) (lanes, release []string, ok bool) {
+	// A segment with one destination has nothing that already got it.
+	if len(seg.Destinations) < 2 || (seg.State != journal.StatePrepared && seg.State != journal.StateSubmitting) {
+		return nil, nil, false
+	}
+	confirmed := 0
+	for lane, dest := range seg.Destinations {
+		switch {
+		case dest.State == journal.StateConfirmed:
+			confirmed++
+			continue
+		case !u.policy.LaneDown(now, lane):
+			return nil, nil, false
+		case dest.State == journal.StatePrepared && dest.BatchID == "":
+		case dest.State == journal.StateSubmitting && u.neverLanded(dest.BatchID):
+			release = append(release, dest.BatchID)
+		default:
+			return nil, nil, false
+		}
+		lanes = append(lanes, lane)
+	}
+	if confirmed == 0 || len(lanes) == 0 {
+		return nil, nil, false
+	}
+	slices.Sort(lanes)
+	return lanes, release, true
+}
+
+// neverLanded reports whether batch id waits to be sent again and no call
+// of it is in flight: it has no job id and no submit of it was recorded as
+// one that may have landed. On a backend that is resubmit safe an
+// uncertain submit is not recorded that way, so such a batch may in fact
+// have landed; giving it up then only stops sending it again.
+func (u *Uploader) neverLanded(id string) bool {
+	b, ok := u.store.Batch(id)
+	return ok && b.State == journal.StateRetryWait && b.Receipt == nil && !b.MayHaveLanded
+}
+
+// giveUp gives up the down destinations of segment id to free the spool and
+// deletes its files, in the guard pass's cleanup round. Each destination's loss is counted and logged. The
+// journal records it first, so a crash before the files are gone leaves a
+// confirmed segment that cleanup finishes. It holds the cleanup lock
+// throughout, so a cleanup round never finishes the segment in between.
+func (u *Uploader) giveUp(id string) error {
+	return u.locked(&u.cleanupMu, func() error {
+		seg, ok := u.store.Segment(id)
+		if !ok {
+			return nil
+		}
+		lanes, release, ok := u.giveUpPlan(seg, time.Now())
+		if !ok {
+			return errors.New("segment can no longer be given up")
+		}
+		for _, batchID := range release {
+			if err := u.store.ReleaseBatch(batchID); err != nil {
+				return err
+			}
+		}
+		// A record in place whose directory sync failed is made, as the
+		// journal defines it: it is counted and cleaned up like any other.
+		syncErr := u.store.GiveUpDestinations(id, lanes)
+		if syncErr != nil && !errors.Is(syncErr, journalfs.ErrNotSynced) {
+			return syncErr
+		}
+		for _, lane := range lanes {
+			u.metrics.Add(telemetry.SegmentsGivenUp, 1, telemetry.Labels{"destination": lane})
+			slog.Warn("held destination gave up a segment to free the spool", "segment", seg.Index, "destination", lane)
+		}
+		u.point(PointGivenUp)
+		seg, _ = u.store.Segment(id)
+		round := u.guardRound
+		if round == nil {
+			round = u.cleaner.Round()
+		}
+		if err := u.clean(context.Background(), round, seg); err != nil {
+			return errors.Join(syncErr, err)
+		}
+		if syncErr != nil {
+			return fmt.Errorf("%w: %w", diskguard.ErrDeletedNotSynced, syncErr)
+		}
+		return nil
+	})
 }

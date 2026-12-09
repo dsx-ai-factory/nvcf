@@ -87,6 +87,10 @@ tsc_bin.tsc_test(
 
 # Vitest suite. no-sandbox for the same Vite 8/Rolldown reason as //ui;
 # BAZEL_VITEST enables the runfiles overrides in vite.config.ts.
+# patch_node_fs is off because Vite 8.1+ resolves some package imports to
+# their bazel-bin paths, outside the rules_js fs patch. With the patch on,
+# React then loads once from runfiles and once from bazel-bin, and hooks fail
+# with "Invalid hook call".
 vitest_bin.vitest_test(
     name = "test",
     args = ["run"],
@@ -96,5 +100,6 @@ vitest_bin.vitest_test(
         ":node_modules",
     ],
     env = {"BAZEL_VITEST": "1"},
+    patch_node_fs = False,
     tags = ["no-sandbox"],
 )

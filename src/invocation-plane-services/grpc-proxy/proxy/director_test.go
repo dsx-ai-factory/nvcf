@@ -42,7 +42,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/gorilla/websocket"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -706,12 +707,7 @@ func TestStreamDirectorWebSocket(t *testing.T) {
 	defer serveProxy(t, http2Server, proxyListener)()
 
 	// Create a WebSocket server as the inference backend
-	upgrader := websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool {
-			return true // Allow connections from any origin for testing
-		},
-	}
-
+	echo := webSocketEchoServer("Echo: ")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		// Check request ID header
@@ -720,26 +716,7 @@ func TestStreamDirectorWebSocket(t *testing.T) {
 			http.Error(w, "Invalid request ID", http.StatusBadRequest)
 			return
 		}
-
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			t.Log("upgrade failed:", err)
-			return
-		}
-		defer conn.Close()
-
-		// Echo messages back to client
-		for {
-			messageType, p, err := conn.ReadMessage()
-			if err != nil {
-				break
-			}
-			echoMessage := "Echo: " + string(p)
-			err = conn.WriteMessage(messageType, []byte(echoMessage))
-			if err != nil {
-				break
-			}
-		}
+		echo.ServeHTTP(w, r)
 	})
 
 	wsListener, wsAddr := bindEphemeral(t)
@@ -756,39 +733,33 @@ func TestStreamDirectorWebSocket(t *testing.T) {
 	}
 	t.Logf("registered connection to inference server with director")
 
-	// Test actual WebSocket connection
+	// Test actual WebSocket connection. The worker registered above serves one
+	// upgraded connection, so every check shares it.
 	t.Run("websocket_connection_with_protocol_headers", func(t *testing.T) {
-		// Create WebSocket client with protocol headers
-		header := http.Header{}
-		header.Add("Sec-WebSocket-Protocol", "authorization.asdf")
-		header.Add("Sec-WebSocket-Protocol", fmt.Sprintf("function-id.%s", testFunctionId))
-
-		dialer := websocket.Dialer{}
-		conn, resp, err := dialer.Dial("ws://"+proxyAddr+"/ws", header)
+		// Like a browser, send the protocols in one comma-separated header.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		conn, err := dialWebSocket(ctx, proxyAddr, "/ws", false, "authorization.asdf", fmt.Sprintf("function-id.%s", testFunctionId))
 		if err != nil {
 			t.Fatal("failed to create WebSocket client:", err)
 		}
-		defer conn.Close()
-		if resp.Header.Get(consts.RequestIdHeaderName) != proxyResponse.RequestId.String() {
+		defer func() { _ = conn.Close() }()
+		if conn.header.Get(consts.RequestIdHeaderName) != proxyResponse.RequestId.String() {
 			t.Fatal("mismatched request id")
 		}
-		// Send a test message
-		testMessage := "Hello WebSocket!"
-		err = conn.WriteMessage(websocket.TextMessage, []byte(testMessage))
-		if err != nil {
-			t.Fatal("failed to write WebSocket message:", err)
-		}
 
-		// Read the response
-		_, responseBytes, err := conn.ReadMessage()
-		if err != nil {
-			t.Fatal("failed to read WebSocket message:", err)
-		}
-
-		response := string(responseBytes)
-		expectedResponse := "Echo: " + testMessage
-		if response != expectedResponse {
-			t.Fatalf("unexpected response: got %s, expected %s", response, expectedResponse)
+		// After the upgrade the proxy copies raw bytes, so several messages
+		// and one larger than any single read must pass through intact.
+		messages := []string{"Hello WebSocket!", "second message", strings.Repeat("0123456789abcdef", 256<<10)}
+		for _, testMessage := range messages {
+			response, err := conn.roundTrip(testMessage)
+			if err != nil {
+				t.Fatal("WebSocket round trip failed:", err)
+			}
+			if expectedResponse := "Echo: " + testMessage; response != expectedResponse {
+				t.Fatalf("unexpected response: got %d bytes %.40q, expected %d bytes %.40q",
+					len(response), response, len(expectedResponse), expectedResponse)
+			}
 		}
 	})
 
@@ -1408,6 +1379,7 @@ func TestStreamDirector_ErrorHandling(t *testing.T) {
 			"test-function",
 			"v1.0",
 			&requestId,
+			acquisitionWindow{},
 		)
 
 		if err == nil {
@@ -1459,6 +1431,7 @@ func TestStreamDirector_ErrorHandling(t *testing.T) {
 			"test-function",
 			"v1.0",
 			&requestId,
+			acquisitionWindow{},
 		)
 
 		if err != nil {
@@ -1633,7 +1606,7 @@ func TestStreamDirector_ErrorHandling(t *testing.T) {
 
 		// First call to get a worker connection
 		workerConn1, err1 := director.getAndInitWorkerConnection(
-			ctx, trackingConn, "Bearer test-auth", "test-function", "v1.0", &requestId)
+			ctx, trackingConn, "Bearer test-auth", "test-function", "v1.0", &requestId, acquisitionWindow{})
 
 		if err1 != nil {
 			t.Errorf("first call: expected no error, got %v", err1)
@@ -1649,7 +1622,7 @@ func TestStreamDirector_ErrorHandling(t *testing.T) {
 
 		// Second call with same parameters should detect closed connection and retry
 		workerConn2, err2 := director.getAndInitWorkerConnection(
-			ctx, trackingConn, "Bearer test-auth", "test-function", "v1.0", &requestId)
+			ctx, trackingConn, "Bearer test-auth", "test-function", "v1.0", &requestId, acquisitionWindow{})
 
 		if err2 != nil {
 			t.Errorf("second call: expected no error, got %v", err2)
@@ -1942,5 +1915,32 @@ func TestHijackHandlerCountsShutdownRejection(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(counter) - before; got != 1 {
 		t.Fatalf("expected one %s CONNECT, got %v", metrics.ConnectRegisterFailed, got)
+	}
+}
+
+// A new session has no incoming request ID, so a dispatch failure logs the
+// minted request ID and the caller's NCA ID.
+func TestDispatchFailureLogsTheMintedRequest(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
+	minted := invocation.WorkerAuth{Token: "token", RequestId: uuid.New(), FunctionId: testFunctionId, FunctionVersionId: testFunctionVersionId, CallerNcaId: "caller-nca"}
+	director := NewStreamDirector(FunctionInvokerFunc(func(_ context.Context, _ net.Conn, _, _, _ string, _ *uuid.UUID, onWorkerAuth func(invocation.WorkerAuth)) (invocation.Result, context.CancelFunc, error) {
+		onWorkerAuth(minted)
+		return invocation.Result{}, nil, errors.New("publish failed")
+	}))
+	defer director.Close()
+
+	_, err := director.getAndInitWorkerConnection(context.Background(), worker.NewConnectionTrackingConn(&net.TCPConn{}), "Bearer test-auth", testFunctionId, testFunctionVersionId, nil, acquisitionWindow{})
+
+	if err == nil {
+		t.Fatal("expected the dispatch failure to be returned")
+	}
+	entries := logs.FilterMessage("failed to open stateful work request").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected one failure log, got %d", len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if fields["dispatched request id"] != minted.RequestId.String() || fields["caller_nca_id"] != "caller-nca" {
+		t.Errorf("failure log fields = %v", fields)
 	}
 }

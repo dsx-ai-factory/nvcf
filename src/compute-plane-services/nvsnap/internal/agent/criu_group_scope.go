@@ -71,7 +71,8 @@ func (a *Agent) namespaceLabels(ctx context.Context, ns string) (map[string]stri
 }
 
 // criuGroupScope returns the tenant scope of namespace ns: its function
-// version when the platform labelled it, else the namespace itself.
+// version when the platform labelled it, else the namespace itself. Only
+// this, the group-admission path, fills criuScopeCache, and only on a miss.
 func (a *Agent) criuGroupScope(ctx context.Context, ns string) (string, error) {
 	if a.kubeClient == nil {
 		return criuScopeOf(ns, nil), nil
@@ -79,11 +80,10 @@ func (a *Agent) criuGroupScope(ctx context.Context, ns string) (string, error) {
 	if e, ok := criuScopeCache.Load(ns); ok && time.Since(e.(criuScopeEntry).at) < criuScopeTTL {
 		return e.(criuScopeEntry).scope, nil
 	}
-	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	scope, err := a.criuGroupScopeFresh(ctx, ns)
 	if err != nil {
 		return "", err
 	}
-	scope := criuScopeOf(ns, n.Labels)
 	if strings.HasPrefix(scope, "function-version/") {
 		// Only the label is cached: it may be put on after the namespace
 		// is created, and a capture filed under the namespace would never
@@ -91,6 +91,25 @@ func (a *Agent) criuGroupScope(ctx context.Context, ns string) (string, error) {
 		criuScopeCache.Store(ns, criuScopeEntry{scope: scope, at: time.Now()})
 	}
 	return scope, nil
+}
+
+// criuGroupScopeFresh is criuGroupScope read from the API server, neither
+// from the cache nor into it: for a decision that exposes a checkpoint, a
+// namespace recreated for another function version within criuScopeTTL
+// must not pass on its old scope; and a read for such a decision must not
+// put a scope into the group-admission cache that group admission would
+// not have read itself (it would serve it for criuScopeTTL after the
+// label changed). Without a Kubernetes client there is no scope to read:
+// an error.
+func (a *Agent) criuGroupScopeFresh(ctx context.Context, ns string) (string, error) {
+	if a.kubeClient == nil {
+		return "", fmt.Errorf("namespace %s: no Kubernetes client to read its scope", ns)
+	}
+	n, err := a.kubeClient.CoreV1().Namespaces().Get(ctx, ns, metav1.GetOptions{})
+	if err != nil {
+		return "", err
+	}
+	return criuScopeOf(ns, n.Labels), nil
 }
 
 func criuScopeOf(ns string, labels map[string]string) string {
@@ -111,7 +130,7 @@ func criuGroupKey(cacheURI, scope string) string {
 
 // lookupCRIUGroupFor is the webhook's view of the group records: the
 // complete capture of uri in namespace ns's scope.
-func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri string) (webhook.CRIUGroup, bool) {
+func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri, processConfig string) (webhook.CRIUGroup, bool) {
 	scope, err := a.criuGroupScope(ctx, ns)
 	if err != nil {
 		a.log.WithError(err).WithField("namespace", ns).Warn("CRIU group restore: cannot read the namespace's scope; cold start")
@@ -123,6 +142,11 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri string) (webhook
 		return webhook.CRIUGroup{}, false
 	}
 	key := criuGroupKeyDriver(uri, scope, a.keyDriver(ctx))
+	// A configuration with an identity pool restores from a slot no pod of
+	// the namespace holds (identity_pool.go); with every slot held, cold.
+	if key = a.poolSlotForRestore(ctx, ns, key, processConfig); key == "" {
+		return webhook.CRIUGroup{}, false
+	}
 	g, ok := a.lookupCRIUGroup(ctx, key)
 	if ok {
 		a.nameRecordLater(key, ns)
@@ -144,8 +168,12 @@ func (a *Agent) lookupCRIUGroupFor(ctx context.Context, ns, uri string) (webhook
 //     Ready before it creates rank 1, and rank 0's placeholder is not
 //     Ready until the instance is restored.
 //
+// A pod of the instance that g, the record pod would restore from, lists
+// as leaving (deleteInstance) is not running, whether or not its delete is
+// visible yet: admission does not depend on the order of the deletes.
+//
 // A pod that cannot restore as a group starts cold.
-func (a *Agent) criuGroupAdmits(ctx context.Context, pod *corev1.Pod) (bool, string) {
+func (a *Agent) criuGroupAdmits(ctx context.Context, pod *corev1.Pod, g webhook.CRIUGroup) (bool, string) {
 	if c := metav1.GetControllerOf(pod); c != nil && c.Kind == "StatefulSet" && groveInstance(pod) == "" && pod.Labels[lwsGroupKeyLabel] == "" {
 		sts, err := a.kubeClient.AppsV1().StatefulSets(pod.Namespace).Get(ctx, c.Name, metav1.GetOptions{})
 		if err != nil {
@@ -162,14 +190,30 @@ func (a *Agent) criuGroupAdmits(ctx context.Context, pod *corev1.Pod) (bool, str
 	}
 	// Admission is decided once, so an unreadable count fails closed: the
 	// pod starts cold (grove_replicas.go).
-	if why, err := a.sharedCompanionsReason(ctx, pod, pods.Items); err != nil {
+	// A worker captured alone with its identity shares nothing it
+	// restores (identity_etcd.go); the pod carries no record yet.
+	if alone, err := a.identityRecordAlone(ctx, g.Key); err != nil {
+		return false, err.Error()
+	} else if !alone {
+		if why, err := a.sharedCompanionsReason(ctx, pod, pods.Items); err != nil {
+			return false, err.Error()
+		} else if why != "" {
+			return false, why
+		}
+	}
+	companions := false
+	for _, c := range g.Companion {
+		companions = companions || c
+	}
+	if why, err := a.kubeSharedCompanions(ctx, pod, pods.Items, companions); err != nil {
 		return false, err.Error()
 	} else if why != "" {
 		return false, why
 	}
+	now := time.Now()
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.Name == pod.Name || p.DeletionTimestamp != nil || !sameInstance(pod, p) {
+		if p.Name == pod.Name || p.DeletionTimestamp != nil || !sameInstance(pod, p) || a.leavingPod(g, p, now) {
 			continue
 		}
 		if p.Annotations[webhook.CRIUGroupAnnotation] != "" && p.Annotations[webhook.CRIURestoredAnnotation] == "" {

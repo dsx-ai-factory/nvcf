@@ -84,6 +84,7 @@ func TestDecide_HappyPathProducesPatch(t *testing.T) {
 	hash := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	src := srcWith(t, "volumes/v")
 	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: src}}, checkpointstore.Manifest{
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "default"},
 		Volumes: []checkpointstore.VolumeMeta{
 			{Name: "v", MountPath: "/cache", Type: "emptyDir", FileCount: 1, SizeBytes: 1},
 		},

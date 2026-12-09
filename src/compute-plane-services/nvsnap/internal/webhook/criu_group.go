@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
@@ -23,6 +24,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 )
 
 const (
@@ -69,15 +71,33 @@ type CRIUGroup struct {
 	// configuration as its pod was admitted (ProcessConfig). Empty for
 	// none recorded: a capture from before it was.
 	ProcessConfigs []string
+	// UnusedVolumes are the emptyDir volumes no restored process of any
+	// member uses, whose setup every placeholder skips
+	// (GroupUnusedVolumes); empty for none, or a capture that did not
+	// decide it.
+	UnusedVolumes []string
 	// VerifyNamespace, when set, is the only namespace that may restore
 	// from the capture: the instance stopped for it, whose restore
 	// verifies it. Empty once a restore has succeeded.
 	VerifyNamespace string
+	// IdentityNamespace is the namespace a capture holding an etcd
+	// identity was taken in (the agent's identity restore, on: a record
+	// with an identity is not looked up with it off). A placeholder that
+	// names its own instance in its configuration may restore from it
+	// only in that namespace.
+	IdentityNamespace string
 	// Slots are the members a companion's own configuration names, when
 	// the record was found through a companion's alias: one, or several
 	// for identical companions (replicas of one template), any of which a
 	// pod of that configuration can restore. Empty otherwise.
 	Slots []int
+	// Leaving holds the UIDs of the captured pods the agent deletes so
+	// their replacements restore from the capture, written to the record
+	// at LeavingAt, before the first delete. A replacement may be admitted
+	// before the API server has accepted a sibling's delete; such a
+	// sibling is leaving, not running. Empty for none.
+	Leaving   []string
+	LeavingAt time.Time
 }
 
 // Ranks is the number of GPU ranks of the group.
@@ -137,7 +157,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if !ok {
 		return nil
 	}
-	g, ok := m.CRIUGroups(ctx, pod.Namespace, uri)
+	g, ok := m.CRIUGroups(ctx, pod.Namespace, CRIUURI(uri, pod), ProcessConfig(pod))
 	if !ok {
 		return nil
 	}
@@ -159,7 +179,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	var ordinal int
 	if companion {
 		if m.CRIUCompanionAdmits != nil {
-			if ok, why := m.CRIUCompanionAdmits(ctx, pod); !ok {
+			if ok, why := m.CRIUCompanionAdmits(ctx, pod, g); !ok {
 				log.WithField("reason", why).Info("CRIU group restore: the companion cannot restore with its instance; cold start")
 				return nil
 			}
@@ -175,7 +195,12 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 			return nil
 		}
 	} else {
-		if name := NamesOwnInstance(pod); name != "" && !m.dynamoRestorable(pod) {
+		// A capture holding the worker's etcd identity, taken in this very
+		// namespace, restores the worker as itself (the agent's identity
+		// restore): the namespace in its configuration is its own. The
+		// configuration hash leaves that wiring out and a tenant's
+		// namespaces share captures, so any other namespace is refused.
+		if name := NamesOwnInstance(m.asAdmitted(ctx, pod)); name != "" && !m.dynamoRestorable(pod) && g.IdentityNamespace != pod.Namespace {
 			log.WithField("env", name).Info("CRIU group restore: the pod names its own instance in its configuration; it starts from the caches")
 			admit(metrics.AdmitCold, "own-instance")
 			return nil
@@ -199,9 +224,10 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 			}
 		}
 		// Only an instance of several ranks waits for all of them; one
-		// pod restores alone whatever its controller.
-		if ranks > 1 && m.CRIUGroupAdmits != nil {
-			if ok, why := m.CRIUGroupAdmits(ctx, pod); !ok {
+		// pod restores alone whatever its controller, unless it restores
+		// companions too, which the namespace's other workers may share.
+		if (ranks > 1 || hasCompanion(g)) && m.CRIUGroupAdmits != nil {
+			if ok, why := m.CRIUGroupAdmits(ctx, pod, g); !ok {
 				log.WithField("reason", why).Info("CRIU group restore: the instance cannot restore as a group; cold start")
 				admit(metrics.AdmitCold, "not-restorable-as-group")
 				return nil
@@ -241,6 +267,9 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	if ordinal < len(g.ColdEntrypoints) && g.ColdEntrypoints[ordinal] != "" {
 		man.SourcePodMeta[ColdEntrypointMeta] = g.ColdEntrypoints[ordinal]
 	}
+	if len(g.UnusedVolumes) > 0 {
+		man.SourcePodMeta[unusedVolumesMeta] = strings.Join(g.UnusedVolumes, ",")
+	}
 	id := g.Checkpoints[ordinal]
 	// A capture of one pod with no companions restores alone: nothing it
 	// waits on is a placeholder, so it runs its init containers like a
@@ -274,6 +303,7 @@ func (m *Mutator) criuGroupRestorePatches(ctx context.Context, pod *corev1.Pod) 
 	}
 	cp = append(cp, newMetaPatcher(pod).annotation(CacheURIAnnotation, uri)...)
 	cp = append(cp, m.processConfigPatches(pod)...)
+	cp = append(cp, m.placeholderModelCachePatches(ctx, pod, cp)...)
 	log.WithFields(logrus.Fields{"checkpoint": id, "ordinal": ordinal, "size": size}).Info("CRIU group restore: pod admitted as its rank's restore placeholder")
 	admit(metrics.AdmitRestore, "")
 	return mergePatchPlan(withPIDReserve(pod, append(cp, vp...)))
@@ -290,4 +320,27 @@ func (m *Mutator) companionSlot(ctx context.Context, pod *corev1.Pod, g CRIUGrou
 		return 0, fmt.Errorf("%d identical companions and no slot claims", len(slots))
 	}
 	return m.CRIUCompanionSlot(ctx, pod, g, slots)
+}
+
+// CRIUURI is the configuration a pod's CRIU records are keyed by: its cache
+// URI, and the role of a disaggregated worker (rootfsonly.PodRole). The
+// cache URI leaves the role out so that prefill and decode share one model
+// download, but a checkpoint is of a process: a decode worker restored from
+// a prefill worker's would serve as prefill. Unchanged for a pod of no role.
+func CRIUURI(uri string, pod *corev1.Pod) string {
+	if r := rootfsonly.PodRole(pod); uri != "" && r != "" {
+		return uri + "/role=" + r
+	}
+	return uri
+}
+
+// hasCompanion reports a group record that restores companions (members
+// without GPUs) with its ranks.
+func hasCompanion(g CRIUGroup) bool {
+	for _, c := range g.Companion {
+		if c {
+			return true
+		}
+	}
+	return false
 }

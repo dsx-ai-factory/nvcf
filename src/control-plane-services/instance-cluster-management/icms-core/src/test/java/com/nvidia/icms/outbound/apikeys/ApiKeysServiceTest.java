@@ -27,6 +27,7 @@ import com.github.benmanes.caffeine.cache.Ticker;
 import com.nvidia.icms.errors.IcmsAuthenticationException;
 import com.nvidia.icms.outbound.exception.ApiKeysException;
 import com.nvidia.icms.outbound.apikeys.model.ApiKeyValidationResult;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -144,6 +145,19 @@ class ApiKeysServiceTest {
         now.addAndGet(TimeUnit.MINUTES.toNanos(60));
 
         assertThrows(ApiKeysException.class, () -> apiKeysService.fetchValidationResult("dummy_api_key"));
+    }
+
+    @Test
+    void backupExpiresAfterTheConfiguredFallbackAge() {
+        var service = new ApiKeysService(apiKeysClient, ticker, Duration.ofMinutes(10));
+        when(apiKeysClient.fetchApiKeyValidationResult("dummy_api_key"))
+                .thenReturn(getPolicyResult())
+                .thenThrow(new ApiKeysException("API Keys unavailable", true));
+
+        service.fetchValidationResult("dummy_api_key");
+        now.addAndGet(TimeUnit.MINUTES.toNanos(11));
+
+        assertThrows(ApiKeysException.class, () -> service.fetchValidationResult("dummy_api_key"));
     }
 
     @Test

@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -35,6 +36,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -153,8 +155,37 @@ func (a *Agent) groveInstanceCount(ctx context.Context, ns string, pods []corev1
 // share their companions. "" for a pod of no scaling group, or the only
 // instance of its namespace. err when that cannot be read yet: callers
 // that can try again later do; admission fails closed.
+//
+// A Dynamo rank of no scaling group (a single-node prefill or decode
+// worker, say) fails closed too: any other Dynamo GPU worker of another
+// controller in pods shares the namespace's etcd, NATS and frontend with
+// it, whatever labels Grove gave them. With no pods given (a check again
+// just before a hold, or before a restore) the namespace's pods are listed
+// now, so a worker that started since an earlier list is seen.
 func (a *Agent) sharedCompanionsReason(ctx context.Context, pod *corev1.Pod, pods []corev1.Pod) (string, error) {
+	// A placeholder of a worker captured alone with its identity restores
+	// nothing its namespace shares (identity_etcd.go).
+	if alone, err := a.identityPlaceholder(ctx, pod); err != nil {
+		return "", err
+	} else if alone {
+		return "", nil
+	}
 	if groveInstance(pod) == "" {
+		// A rank that registers through Kubernetes shares no etcd or NATS:
+		// its group is checked by the companions it captured
+		// (kubeSharedCompanions).
+		if webhook.DynamoComponent(pod) && !kubeDiscoveryRank(pod) {
+			if pods == nil {
+				list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+				if err != nil {
+					return "", fmt.Errorf("list the namespace's pods: %w", err)
+				}
+				pods = list.Items
+			}
+			if other := otherDynamoWorker(pod, pods); other != "" {
+				return fmt.Sprintf("the namespace also runs Dynamo worker %s of another instance, which shares the companions (etcd, NATS, frontend); a group capture or restore of one would stop or restore what the other uses", other), nil
+			}
+		}
 		return "", nil
 	}
 	n, err := a.groveInstanceCount(ctx, pod.Namespace, pods, pod)
@@ -165,6 +196,125 @@ func (a *Agent) sharedCompanionsReason(ctx context.Context, pod *corev1.Pod, pod
 		return fmt.Sprintf("the namespace runs %d Grove scaling group replicas, which share their companions (etcd, NATS, frontend); a group capture or restore of one would stop or restore what the others use", n), nil
 	}
 	return "", nil
+}
+
+// kubeSharedCompanions says why the group of pod, a rank that registers
+// through Kubernetes and is of no scaling group, may not be captured or
+// restored: it has companions (pods without GPUs it connects to) and the
+// namespace runs a Dynamo GPU worker of another instance, which may use
+// them. "" when the group has no companion: each worker of a
+// disaggregated deployment (prefill, decode) registers through its own
+// DynamoWorkerMetadata, so it is captured and restored apart from the
+// others. With no pods given the namespace's pods are listed now.
+func (a *Agent) kubeSharedCompanions(ctx context.Context, pod *corev1.Pod, pods []corev1.Pod, companions bool) (string, error) {
+	if !companions || groveInstance(pod) != "" || !kubeDiscoveryRank(pod) {
+		return "", nil
+	}
+	if pods == nil {
+		list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return "", fmt.Errorf("list the namespace's pods: %w", err)
+		}
+		pods = list.Items
+	}
+	if other := otherDynamoWorker(pod, pods); other != "" {
+		return fmt.Sprintf("the namespace also runs Dynamo worker %s of another instance, which may use this instance's companions; a group capture or restore of one would stop or restore what the other uses", other), nil
+	}
+	return "", nil
+}
+
+// replicasShareCompanions says why the instance of pod, one GPU pod (lone:
+// rank 0 of 1) with companions, may not be captured or restored: other GPU
+// pods use, or will use, the namespace's companions (an etcd, a NATS, a
+// frontend), and holding or restoring them for one instance would stop or
+// replace what the others use. It does not depend on recognizing the
+// workload (a Dynamo worker that names no DYN_NAMESPACE is not seen by the
+// Dynamo guards):
+//   - its controller (a StatefulSet, a ReplicaSet) wants more than one
+//     replica: siblings run, or will be created during the capture;
+//   - another GPU pod of the namespace that has not ended runs (another
+//     revision of a Deployment, another workload). For a capture
+//     (restore false) a terminating one counts too: its engine may still
+//     run (preStop) and use the companions. A restore does not count it:
+//     replacements are admitted whatever order the old pods go in.
+//
+// "" for an instance of several ranks or without companions. A controller
+// that cannot be read is an error, so the caller does not go ahead. With no
+// pods given the namespace's pods are listed now.
+func (a *Agent) replicasShareCompanions(ctx context.Context, pod *corev1.Pod, pods []corev1.Pod, lone, companions, restore bool) (string, error) {
+	if !lone || !companions {
+		return "", nil
+	}
+	if ctrl := metav1.GetControllerOf(pod); ctrl != nil {
+		var want *int32
+		switch ctrl.Kind {
+		case "StatefulSet":
+			sts, err := a.kubeClient.AppsV1().StatefulSets(pod.Namespace).Get(ctx, ctrl.Name, metav1.GetOptions{})
+			if err != nil {
+				return "", fmt.Errorf("read StatefulSet %s: %w", ctrl.Name, err)
+			}
+			want = sts.Spec.Replicas
+		case "ReplicaSet":
+			rs, err := a.kubeClient.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, ctrl.Name, metav1.GetOptions{})
+			if err != nil {
+				return "", fmt.Errorf("read ReplicaSet %s: %w", ctrl.Name, err)
+			}
+			want = rs.Spec.Replicas
+		}
+		if want != nil && *want > 1 {
+			return fmt.Sprintf("its %s %s runs %d replicas, which use the same companions; a capture or restore of one with its companions would stop or replace what the others use", ctrl.Kind, ctrl.Name, *want), nil
+		}
+	}
+	if pods == nil {
+		list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return "", fmt.Errorf("list the namespace's pods: %w", err)
+		}
+		pods = list.Items
+	}
+	for i := range pods {
+		p := &pods[i]
+		if p.UID == pod.UID || p.Status.Phase == corev1.PodFailed || p.Status.Phase == corev1.PodSucceeded || !requestsGPU(p) {
+			continue
+		}
+		if restore && p.DeletionTimestamp != nil {
+			continue
+		}
+		return fmt.Sprintf("GPU pod %s of the namespace runs and may use the same companions; a capture or restore of this instance with its companions would stop or replace what it uses", p.Name), nil
+	}
+	return "", nil
+}
+
+// lonePod reports whether pod is an instance of one pod, as the webhook
+// stamped it (rank 0 of 1).
+func lonePod(pod *corev1.Pod) bool {
+	_, size, ranked := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+	return ranked && size == 1
+}
+
+// recordGPURanks returns how many GPU ranks group record d holds: its size
+// counts every member, companions included (companion.<i> "true").
+func recordGPURanks(d map[string]string) int {
+	n, err := strconv.Atoi(d["size"])
+	if err != nil {
+		return 0
+	}
+	for k, v := range d {
+		if strings.HasPrefix(k, "companion.") && v == "true" {
+			n--
+		}
+	}
+	return n
+}
+
+// recordHasCompanions reports a group record that captured companions.
+func recordHasCompanions(d map[string]string) bool {
+	for k, v := range d {
+		if strings.HasPrefix(k, "companion.") && v == "true" {
+			return true
+		}
+	}
+	return false
 }
 
 // namespaceSharesCompanions says why a companion in ns may not restore
@@ -322,4 +472,35 @@ func deleteCompanionUnlessClaimed(ctx context.Context, kc kubernetes.Interface, 
 		rv = cur.ResourceVersion
 	}
 	return err
+}
+
+// otherDynamoWorker names a Dynamo GPU worker in pods, not being deleted,
+// of another instance than pod's (sameInstance): it shares the
+// namespace's companions. "" when there is none.
+func otherDynamoWorker(pod *corev1.Pod, pods []corev1.Pod) string {
+	// An instance of one pod (a replica of a Deployment, whose replicas
+	// share their controller) has no other ranks.
+	_, size, ranked := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation)
+	alone := ranked && size == 1
+	for i := range pods {
+		p := &pods[i]
+		if p.UID == pod.UID || p.DeletionTimestamp != nil || !webhook.DynamoComponent(p) || !requestsGPU(p) {
+			continue
+		}
+		if !alone && sameInstance(pod, p) {
+			continue // a rank of its own instance (LeaderWorkerSet group, controller)
+		}
+		return p.Name
+	}
+	return ""
+}
+
+// requestsGPU reports whether any of p's containers asks for a GPU.
+func requestsGPU(p *corev1.Pod) bool {
+	for i := range p.Spec.Containers {
+		if gpuRequestCount(&p.Spec.Containers[i]) > 0 {
+			return true
+		}
+	}
+	return false
 }

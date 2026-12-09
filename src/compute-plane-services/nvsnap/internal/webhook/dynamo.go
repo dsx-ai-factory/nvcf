@@ -103,20 +103,46 @@ func localHost(endpoint string) bool {
 // own Dynamo namespace would otherwise register under one name and route
 // to each other's workers. A cluster that does not capture with CRIU
 // (CaptureCandidate nil) never sees the rewrite.
+//
+// A component that registers through Kubernetes is left to the shared
+// Dynamo namespace (dynamo_shared_namespace.go), the one decision for its
+// instance: where that keeps the original name (a running pod still has
+// it, or the namespace cannot be read), the fixed name here would split
+// the instance. It keeps no etcd lease either.
 func (m *Mutator) dynamoNamespacePatches(ctx context.Context, pod *corev1.Pod) []PatchOp {
-	if m.DynamoNamespace == "" || m.CaptureCandidate == nil || !dynamoComponent(pod) || !instanceLocalEndpoints(pod) {
+	if m.DynamoNamespace == "" || m.CaptureCandidate == nil || !dynamoComponent(pod) || !instanceLocalEndpoints(pod) || kubeDiscoveryComponent(pod) {
 		return nil
 	}
 	if gpuRequest(pod) == 0 && !m.CaptureCandidate(ctx, pod) {
 		return nil
 	}
+	// With the identity restore on, a worker is restored as itself, under
+	// its own Dynamo namespace, which it shares with its frontend and
+	// peers: every component of that etcd keeps it, by one rule that does
+	// not depend on the pod's GPUs, host network or capture, so a worker
+	// and its frontend never resolve to different namespaces.
+	keepNamespace := m.KeepsDynamoNamespace != nil && m.KeepsDynamoNamespace(pod)
+	// Its lease TTL is its own only when the identity restore captures it
+	// alone with its identity: a longer one only lengthens the wait for
+	// its dead source's lease before its restore. A component that keeps
+	// its namespace but is captured without its identity (a host-network
+	// worker, say) takes the ordinary group capture, which freezes it, and
+	// keeps the longer TTL below.
+	keepTTL := keepNamespace && m.KeepsDynamoIdentity != nil && m.KeepsDynamoIdentity(pod)
+	if keepTTL {
+		return nil
+	}
 	var patches []PatchOp
+	renamed := false
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
 		var vars []corev1.EnvVar
-		for _, name := range []string{dynNamespaceEnv, dynNamespacePrefixEnv} {
-			if v, set := envValue(c, name); set && v != m.DynamoNamespace {
-				vars = append(vars, corev1.EnvVar{Name: name, Value: m.DynamoNamespace})
+		if !keepNamespace {
+			for _, name := range []string{dynNamespaceEnv, dynNamespacePrefixEnv} {
+				if v, set := envValue(c, name); set && v != m.DynamoNamespace {
+					vars = append(vars, corev1.EnvVar{Name: name, Value: m.DynamoNamespace})
+					renamed = true
+				}
 			}
 		}
 		// A lease that outlasts a capture: capturing a running instance
@@ -132,7 +158,7 @@ func (m *Mutator) dynamoNamespacePatches(ctx context.Context, pod *corev1.Pod) [
 		}
 		patches = append(patches, setContainerEnv(i, c, vars)...)
 	}
-	if len(patches) > 0 {
+	if renamed {
 		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).WithField("dynamoNamespace", m.DynamoNamespace).
 			Info("dynamo: fixed Dynamo namespace set, so a restored component and a fresh one agree")
 	}

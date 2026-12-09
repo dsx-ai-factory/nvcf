@@ -29,11 +29,18 @@ The plugin is built from source in this repository, at
 hand, and no binaries are committed.
 
 The bridge also copies the exact legacy plugin from a digest-pinned published
-image matching the chart's published pre-bridge baseline.
-`jwt-plugin-versions.env` records its explicit old and target catalog
-versions. Do not rebuild the legacy source or overwrite an existing target
-version with a different binary. Bump the target version for changes to source,
-dependencies, toolchain, or build flags.
+image matching the chart's published pre-bridge baseline. It copies the exact
+previous target plugin from the digest-pinned `JWT_PREVIOUS_IMAGE`, the last
+published image. The build fails unless that image's manifest declares the
+previous version as its target. `jwt-plugin-versions.env` records the explicit
+old, previous, and target catalog versions. Do not rebuild the legacy or
+previous source or overwrite an existing version with a different binary.
+
+Bump the target version for changes to source, dependencies, toolchain, or
+build flags. Once the release that publishes a target is out, the next target
+bump sets `JWT_PLUGIN_PREVIOUS_VERSION` to that target and `JWT_PREVIOUS_IMAGE`
+to that release's digest. Existing mounts then keep a binary they can run, and
+rollback can return to it.
 
 The image writes `/openbao/plugin-config/jwt.hcl` from the packaged binaries,
 including their architecture-specific SHA-256 values. The image entrypoint
@@ -44,13 +51,17 @@ catalog digests are cluster-wide.
 
 Use [the JWT plugin upgrade procedure](../../docs/self-managed/runbooks/openbao-jwt-plugin-upgrade.md)
 for bridge rollout, version pinning, rollback, and later cleanup. The bridge
-keeps old binaries by default. A later qualified release can build with
-`--build-arg JWT_INCLUDE_LEGACY=false` after the metadata gate passes. Keep
-the target source and build inputs unchanged so its digest remains identical.
-The bridge still includes the old Go 1.27.0 plugin for existing catalogs.
-Do not treat that bridge image as complete removal of vulnerable binaries.
+keeps old and previous binaries by default. A later qualified release can
+build with `--build-arg JWT_INCLUDE_LEGACY=false` after the metadata gate
+passes; that omits both. Keep the target source and build inputs unchanged so
+its digest remains identical. The bridge still includes the old Go 1.27.0
+plugin and the previous target with its older dependencies for existing
+catalogs. Do not treat that bridge image as complete removal of vulnerable
+binaries.
 After all mounts use the target version, verify a target-only image with
 `EXPECT_TARGET_ONLY=true RUNTIME_IMAGE=<image> sh scripts/test-runtime-packages.sh`.
+Set `PREVIOUS_IMAGE` to the `JWT_PREVIOUS_IMAGE` reference to require identical
+previous plugin bytes in a bridge image.
 
 The image build compiles it in a Dockerfile build stage, so `docker build .`
 here produces the same image as the release pipeline:
@@ -155,6 +166,6 @@ At runtime the image provides:
 - The OpenBao server at `/usr/bin/bao`, built from the upstream 2.6.3 source
 - Alpine packages `curl`, `jq`, and `bash` (used by entrypoint scripts in consumers such as the migrations Job)
 - `/openbao/plugins/vault-plugin-secrets-jwt` - the exact legacy plugin retained through the rollback window
-- `/openbao/plugins/vault-plugin-secrets-jwt-v<version>` - explicit old and target commands from the version manifest
+- `/openbao/plugins/vault-plugin-secrets-jwt-v<version>` - explicit old, previous, and target commands from the version manifest
 - `/openbao/plugin-config/jwt.hcl` - declarative version registration with binary hashes
 - `/usr/local/bin/jwt-plugin-lifecycle` - state checks, explicit mount tuning, and gated catalog cleanup

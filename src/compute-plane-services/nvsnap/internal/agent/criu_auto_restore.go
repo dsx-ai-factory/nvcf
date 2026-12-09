@@ -87,6 +87,14 @@ type criuAutoRestorer struct {
 	// agentWaitSince: leader pod UID -> when its capture first found a
 	// node of the instance whose agent is not running yet.
 	agentWaitSince sync.Map
+	// bundleMissSince: placeholder pod UID/version -> when a fetch first
+	// found that version on no peer, unbroken since; bundleFailingSince:
+	// -> when its fetch first failed, for any reason (bundle_versions.go).
+	bundleMissSince    sync.Map
+	bundleFailingSince sync.Map
+	// bundleServed: placeholder pod UID/version -> struct{}: a peer served
+	// the version while its fetch was failing, so it exists.
+	bundleServed sync.Map
 	// fetchBundle fetches a bundle version from a peer; nil: the agent's
 	// own (tests stub it).
 	fetchBundle func(ctx context.Context, id string) error
@@ -175,9 +183,13 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	c.considerRestored(ctx, pod)
 	c.considerRestoredCondition(ctx, pod)
 	c.considerColdStart(ctx, pod)
+	c.considerRestoredIdentity(ctx, pod)
 	c.considerRestoredStacks(ctx, pod)
 	c.considerTeardown(ctx, pod)
 	c.observePodReady(ctx, pod)
+	if c.considerRefusing(ctx, pod) {
+		return
+	}
 	if !c.admitted(ctx, pod) {
 		return
 	}
@@ -193,7 +205,7 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 	if _, done := c.attempted.LoadOrStore(pod.UID, struct{}{}); done {
 		return
 	}
-	go c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, container, pod.Annotations[webhook.CRIUGroupAnnotation])
+	go c.restore(ctx, pod.Namespace, pod.Name, pod.UID, id, container, pod.Annotations[webhook.CRIUGroupAnnotation], kubeDiscoveryRank(pod))
 }
 
 // admitted reports whether the restorer may act on pod's restore
@@ -243,6 +255,9 @@ func (c *criuAutoRestorer) prefetch(ctx context.Context, pod *corev1.Pod) {
 		defer c.attempted.Delete("fetch/" + id)
 		fctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 		defer cancel()
+		// The pod was admitted for this checkpoint (admitted): the rails
+		// may copy it over the pod's own NICs (rails_netns.go).
+		fctx = withRailsPod(fctx, pod.DeepCopy())
 		log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "checkpoint": id})
 		t0 := time.Now()
 		if err := c.a.EnsureLocal(fctx, id); err != nil {
@@ -253,7 +268,7 @@ func (c *criuAutoRestorer) prefetch(ctx context.Context, pod *corev1.Pod) {
 	}()
 }
 
-func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid types.UID, id, container, groupKey string) {
+func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid types.UID, id, container, groupKey string, kube bool) {
 	defer metrics.Active("restore")()
 	a := c.a
 	log := a.log.WithFields(logrus.Fields{"pod": ns + "/" + pod, "checkpoint": id, "container": container})
@@ -261,19 +276,62 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	defer cancel()
 	t0 := time.Now()
 	ref := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid}}
+	var refusedPod *corev1.Pod
 	err := func() error {
 		if why := c.driverMismatch(rctx, groupKey); why != "" {
 			// Not run, and not held against the capture: the replacement is
 			// admitted under the cluster's drivers as they are now.
 			return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
 		}
-		_, err := a.restoreProbed(rctx, RestoreRequest{
+		// Before the restore, as a group's (kube_discovery.go): a worker
+		// that registers through Kubernetes is routed to only once its
+		// registration names this pod.
+		if kube {
+			if groupKey == "" {
+				return fmt.Errorf("%w: a worker that registers through Kubernetes restores only from a group record, which keeps its registration", errCheckpointUnavailable)
+			}
+			p, gerr := a.kubeClient.CoreV1().Pods(ns).Get(rctx, pod, metav1.GetOptions{})
+			if gerr == nil && p.UID != uid {
+				gerr = fmt.Errorf("pod %s/%s was replaced", ns, pod)
+			}
+			if gerr != nil {
+				return fmt.Errorf("%w: placeholder: %w", errCheckpointUnavailable, gerr)
+			}
+			if werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p}); werr != nil {
+				return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
+			}
+		}
+		keeper, target, ierr := c.loneIdentityBeforeRestore(rctx, ctx, groupKey, ns, pod, uid, id, log)
+		if ierr != nil {
+			refusedPod = target
+			return ierr
+		}
+		req := RestoreRequest{
 			CheckpointID:             id,
 			PlaceholderNamespace:     ns,
 			PlaceholderPodName:       pod,
 			PlaceholderContainerName: container,
 			ReservePIDs:              true,
-		})
+		}
+		if keeper != nil {
+			// The identity is set up for pod uid, which the wait for the
+			// captured lease may have outlived: the pod is read again, and
+			// the restore takes only that pod's container.
+			if _, serr := c.samePlaceholder(rctx, ns, pod, uid, id); serr != nil {
+				keeper.restored(serr)
+				refusedPod = target
+				return serr
+			}
+			req.PlaceholderPodUID = string(uid)
+		}
+		_, err := restoreForRequest(a, rctx, req)
+		keeper.restored(err)
+		if errors.Is(err, errPlaceholderReplaced) {
+			// Nothing restored: refused, so the replacement is left to its
+			// own restore and nothing is counted.
+			refusedPod = target
+			return refuseIdentity(identityRefusedError, err)
+		}
 		return err
 	}()
 	record := func(change func(map[string]string) bool) {
@@ -298,6 +356,15 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	if ctx.Err() != nil {
 		return // the agent stops; the next one restores the pod
 	}
+	if errors.Is(err, errIdentityRefused) {
+		// Nothing restored, nothing held against the capture.
+		if refusedPod == nil || refusedPod.UID == "" {
+			refusedPod = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid,
+				Annotations: map[string]string{webhook.CRIURestoreAnnotation: id, webhook.CRIURestoreContainerAnnotation: container}}}
+		}
+		c.identityRefused(context.WithoutCancel(ctx), groupKey, id, []*corev1.Pod{refusedPod}, err, func() { c.attempted.Delete(uid) }, log)
+		return
+	}
 	if errors.Is(err, errNotPlaceholder) {
 		// Restored already (by this agent before a restart, which kept its
 		// record), or a pod that runs its own workload: leave it be.
@@ -314,7 +381,15 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		outcome = metrics.RestoreGPUFault
 	}
 	c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, outcome, err, 0, log)
+	inPlace := false
 	switch {
+	case errors.Is(err, errNIXLResumeUnavailable):
+		// The node's, not the checkpoint's nor the configuration's: not a
+		// stall (recordFailure). The pod starts cold in place, where a
+		// replacement could land on this node again.
+		log.WithError(err).Warn("CRIU auto-restore refused: this node cannot resume the pod's NIXL KV connector; the pod starts cold in place")
+		record(func(d map[string]string) bool { return recordFailure(d, id, false, err) })
+		inPlace = a.coldInPlaceAllowed(context.WithoutCancel(ctx), ns, uid, kube, log)
 	case fault != nil:
 		log.WithError(err).Warn("CRIU auto-restore failed on a faulty GPU; it is not counted against the checkpoint, and the pod is deleted so its replacement restores again")
 		record(func(d map[string]string) bool { return recordGPUFault(d, id, fault) })
@@ -329,7 +404,9 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	default:
 		log.WithError(err).Error("CRIU auto-restore failed; its capture was verified, so it is kept and the replacement restores from it again")
 	}
-	a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+	if a.disposeFailedPlaceholderIn(context.WithoutCancel(ctx), ns, pod, uid, container, inPlace, log) {
+		releaseNotServing(err)
+	}
 }
 
 func (a *Agent) criuFailedNamespace() string {

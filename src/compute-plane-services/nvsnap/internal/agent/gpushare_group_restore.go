@@ -41,6 +41,10 @@ type GroupRestoreMember struct {
 	CheckpointID         string `json:"checkpointId"`
 	PlaceholderNamespace string `json:"placeholderNamespace"`
 	PlaceholderPodName   string `json:"placeholderPodName"`
+	// PlaceholderUID, when set, is the placeholder the restore was set up
+	// for (its identity's lease registered at its address): a pod
+	// recreated under the name since is not restored into.
+	PlaceholderUID string `json:"placeholderUid,omitempty"`
 	// PlaceholderContainerName and ReservePIDs as in RestoreRequest.
 	PlaceholderContainerName string `json:"placeholderContainerName,omitempty"`
 	ReservePIDs              bool   `json:"reservePids,omitempty"`
@@ -298,11 +302,15 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				PlaceholderNamespace:     m.PlaceholderNamespace,
 				PlaceholderPodName:       m.PlaceholderPodName,
 				PlaceholderContainerName: m.PlaceholderContainerName,
-				ReservePIDs:              m.ReservePIDs,
-				GPUShareFabricSession:    res.Session,
-				InetAddrMap:              addrMap,
-				GroupRestoreSpanMS:       rankSpan(entries[i].Group, groupSpan),
-				GroupRestoreSpanLearned:  spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
+				// Bound to the pod the restore was set up for: one
+				// replaced under the same name since awaitTargetPods
+				// saw it is refused before anything is restored.
+				PlaceholderPodUID:       m.PlaceholderUID,
+				ReservePIDs:             m.ReservePIDs,
+				GPUShareFabricSession:   res.Session,
+				InetAddrMap:             addrMap,
+				GroupRestoreSpanMS:      rankSpan(entries[i].Group, groupSpan),
+				GroupRestoreSpanLearned: spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
 			})
 			mu.Lock()
 			defer mu.Unlock()
@@ -332,7 +340,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 		if !awaitRestored(ctx, members, ranks, done) {
 			mu.Lock()
 			for _, i := range companions {
-				res.Members[i].Error = "not restored: a GPU rank of the instance did not restore"
+				res.Members[i].Error = companionNotRestored
 				finished[i] = true
 			}
 			mu.Unlock()
@@ -384,6 +392,14 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 			res.DeletedPods = append(res.DeletedPods, name)
 		}
 	}
+	if nixlResumeUnavailable(res.Members) {
+		// A member's node cannot bring its paused NIXL KV connector back:
+		// it refused before CRIU ran, and the others failed with it. The
+		// checkpoint is not at fault. The members' errors are strings, so
+		// the sentinel is wrapped here, for recordFailure to count a node
+		// refusal rather than a stall.
+		return res, fmt.Errorf("%w: %w: %w", errCheckpointUnavailable, errNIXLResumeUnavailable, membersFailed("group restore", res.Session, len(res.Members), failed))
+	}
 	failure := &groupRestoreFailure{err: membersFailed("group restore", res.Session, len(res.Members), failed)}
 	var faults []gpuFault
 	for _, m := range res.Members {
@@ -428,6 +444,39 @@ func (e *groupRestoreFailure) Unwrap() []error {
 	return []error{e.err}
 }
 
+// nixlResumeUnavailable reports whether the group's restore did not run,
+// as far as its capture goes: a member refused it before CRIU because its
+// node cannot resume the NIXL KV connector (errNIXLResumeUnavailable, as
+// text from its agent), and every other member that failed was aborted
+// for it (openHeldGPUOnUnlock, or no unlock in time). Another member that
+// failed on its own makes the failure that member's.
+func nixlResumeUnavailable(members []GroupRestoreMemberResult) bool {
+	refused := false
+	for _, m := range members {
+		switch {
+		case m.Error == "":
+		case strings.Contains(m.Error, errNIXLResumeUnavailable.Error()):
+			refused = true
+		case !abortedByAPeer(m.Error):
+			return false
+		}
+	}
+	return refused
+}
+
+// companionNotRestored is the error of a companion (a member without GPU
+// state) not restored because a GPU rank of its instance did not.
+const companionNotRestored = "not restored: a GPU rank of the instance did not restore"
+
+// abortedByAPeer reports whether a member's restore error (text from its
+// agent) says it failed because another member did; a companion that was
+// never launched for a rank's failure counts.
+func abortedByAPeer(e string) bool {
+	return strings.Contains(e, "aborted: another pod of the instance failed to restore") ||
+		strings.Contains(e, "the other pods did not finish restoring") ||
+		e == companionNotRestored
+}
+
 // allRefusedAsRestored reports whether every member refused the restore
 // because its pod already runs a GPU workload.
 func allRefusedAsRestored(members []GroupRestoreMemberResult) bool {
@@ -453,6 +502,10 @@ func (a *Agent) awaitTargetPods(ctx context.Context, members []GroupRestoreMembe
 			pod, err := a.kubeClient.CoreV1().Pods(m.PlaceholderNamespace).Get(ctx, m.PlaceholderPodName, metav1.GetOptions{})
 			if err != nil {
 				return nil, nil, fmt.Errorf("target pod %s/%s: %w", m.PlaceholderNamespace, m.PlaceholderPodName, err)
+			}
+			if m.PlaceholderUID != "" && string(pod.UID) != m.PlaceholderUID {
+				return nil, nil, fmt.Errorf("target pod %s/%s was replaced since the restore was set up for it (uid %s, not %s)",
+					m.PlaceholderNamespace, m.PlaceholderPodName, pod.UID, m.PlaceholderUID)
 			}
 			if pod.Status.PodIP == "" || pod.Spec.NodeName == "" {
 				missing = m.PlaceholderNamespace + "/" + m.PlaceholderPodName

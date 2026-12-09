@@ -21,7 +21,7 @@ the group record), `internal/webhook/mutate.go`, `cachedir.go` and `gpushare.go`
   - [2.4 A failed dump resumes the workload](#24-a-failed-dump-resumes-the-workload)
   - [2.5 What the preflight can find, it finds before the freeze](#25-what-the-preflight-can-find-it-finds-before-the-freeze)
   - [2.6 A workload that fails under the gpushare library](#26-a-workload-that-fails-under-the-gpushare-library)
-  - [2.7 The cachedir capture over the bedrock peer](#27-the-cachedir-capture-over-the-bedrock-peer)
+  - [2.7 The cachedir capture over the nvstor peer](#27-the-cachedir-capture-over-the-nvstor-peer)
   - [2.8 GPU drivers CRIU cannot serve on](#28-gpu-drivers-criu-cannot-serve-on)
 - [3. Status](#3-status)
 - [4. Tests](#4-tests)
@@ -55,6 +55,26 @@ for the current `agentBundle`, `state=failed` (capture failed), `state=restore-f
 (`criuGroupRecaptures`): a failed capture of another bundle version is captured again, and a failed restore under
 any bundle, until `criuGroupMaxCaptures` is spent; once it is, the record falls back whatever its bundle. A fallback pod is never taken for a CRIU capture, since its restore
 placeholder would lack its cachedir. A usable record, or none, changes nothing.
+
+A record of another process configuration is replaced, whatever its state, unless it is `capturing` or `verifying`.
+The key leaves out per-deployment settings such as `DYN_NAMESPACE_WORKER_SUFFIX`, and admission refuses to restore a
+pod whose process configuration differs from its checkpoint's, so after a redeploy that changes one, the record could
+otherwise never be restored from or captured again. The capture compares each member with the record's slots as
+admission does (`processConfigChanged`, `internal/agent/criu_group.go`): a rank against its own slot, a companion
+against every companion slot. It replaces the record (`claimGroupRecord`), and that configuration's attempts start
+over. A record is kept for `recordReplaceCooldown` (30 minutes) after it was verified or started, so a value that
+differs per instance rather than per deploy, or two configurations alternating during a rollout, costs at most one
+capture per cooldown. The members' configurations are written at the claim, so a capture that then fails still says
+which configuration failed. The replaced capture's checkpoints are retired by the checkpoint reaper, which removes an
+instance capture no complete record names.
+
+A failed record does not send a pod of another process configuration to the fallback: the pod's rank slot differs
+(`otherConfiguration`, `internal/agent/criu_fallback.go`), and its instance's capture replaces the record. That pod's
+admission also marks the record `reconfiguredAt` (`markReconfigured`), after which no pod falls back on it, so a leader
+whose own slot still matches, when a redeploy changed only the workers, does not keep its instance from capturing. A
+failure under the library marks the record with the failing pod's process configuration (`markFailedConfiguration`):
+unless the pod's slot already holds it, every slot is dropped and the pod's written, and the `reconfiguredAt` mark
+goes, so the configuration's next pods fall back without the library instead of failing under it again.
 
 For a GPU pod of a configuration that falls back, the webhook, in place of the CRIU-only decoration:
 
@@ -117,7 +137,7 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
 - The mark is per bundle version: a new agent version gives the library one more try.
 - `criuGroupRecaptures` treats `gpushare-failed` like `failed`: no CRIU capture under the same bundle.
 
-### 2.7 The cachedir capture over the bedrock peer
+### 2.7 The cachedir capture over the nvstor peer
 
 Capture, per rank, by the agent on the rank's node (`considerFallbackCapture`): a pod annotated
 `nvsnap.io/fallback-reason`, and not `nvsnap.io/fallback-capture`, that has been Ready for
@@ -130,7 +150,7 @@ the capture, and a pod there waits for it before starting without it (`captureFa
 its cachedir during the copy, so the agent reads it through an `os.Root`; links live only in the manifest, never in
 the directory the peers serve.
 
-The capture is served and fetched like any CRIU checkpoint: the node's bedrock-peer serve pods serve it, and
+The capture is served and fetched like any CRIU checkpoint: the node's nvstor-peer serve pods serve it, and
 `EnsureLocal` fetches it (rails for a large one, HTTP peers for a small one), taking the manifest as completion as it
 takes CRIU's `inventory.img`.
 
@@ -210,7 +230,7 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
 - Conformance gate: a CRIU capture made to fail (a post-dump action that exits 1) leaves the workload serving without
   replacement, the record `failed` with every member's error, and the next pod admitted with the cachedir capture; a
   workload that exits at start under the library is marked, readmitted without it, captured with cachedir, and its
-  next pod on another node restored from the cache over the bedrock peer; `mptcp1`, whose CRIU capture is refused,
+  next pod on another node restored from the cache over the nvstor peer; `mptcp1`, whose CRIU capture is refused,
   falls back to the cachedir capture.
 
 ## 5. Not in this design

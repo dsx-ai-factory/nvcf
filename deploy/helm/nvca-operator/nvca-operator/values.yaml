@@ -273,7 +273,8 @@ resources:
 ## @param agent.cacheMountOptionsEnabled Enable or disable CSI volume mount options for NVCA caches
 ## @param agent.cacheMountOptions Comma-separated string of CSI volume mount options (e.g., "ro,noatime,nouuid") used when cacheMountOptionsEnabled is true
 ## @param agent.workerDegradationPeriod Duration for determining if a worker is degraded (e.g., "90m", "1h30m")
-## @param agent.workerContainerRestartCountToFailInstance NVCA worker (utils) container restart count at which NVCA marks a function instance failed and replaces it. Other containers always use 3. 0 uses the NVCA default of 3
+## @param agent.workerContainerRestartCountToFailInstance NVCA worker container (utils, or llm-worker in LLM functions) restart count at which NVCA marks a function instance failed and replaces it. Other containers always use 3. 0 uses the NVCA default of 3
+## @param agent.workerContainerRestartScoreDecayPeriod How long it takes the NVCA worker container (utils, or llm-worker in LLM functions) restart score to drop by 1. Each worker restart adds 1, and NVCA replaces the instance when the score reaches workerContainerRestartCountToFailInstance (e.g., "30m", "2h"). Empty uses the NVCA default of 1h. To count every worker restart instead, add the CountAllWorkerRestarts feature flag to worker.featureFlags
 ## @param agent.secretMirrorNamespace Default namespace to mirror custom secrets for nvcf workloads
 ## @param agent.secretMirrorLabelSelector Label selector on the secrets in the sourceNamespace
 ## @param agent.customAnnotations Map of custom annotations to add to the agent pod
@@ -281,8 +282,8 @@ resources:
 ## @param agent.gpuProfiling.labelKey Pod label key NVCA applies to profiled function pods (the label the Nsight Operator watches for). Empty uses the built-in default "nvidia-nsight-profile".
 ## @param agent.gpuProfiling.labelValue Pod label value NVCA applies to profiled function pods. Empty uses the built-in default "enabled".
 ## @param agent.workload.tolerations K8s tolerations for NVCA-created workload pods
-## @param agent.functionEnvOverrides Map of environment variable overrides for function workloads (e.g., {"INIT_CONTAINER": "nvcr.io/custom/init:v1.0", "UTILS_CONTAINER": "nvcr.io/custom/utils:v1.0"})
-## @param agent.taskEnvOverrides Map of environment variable overrides for task workloads (e.g., {"INIT_CONTAINER": "nvcr.io/custom/init:v1.0", "ESS_AGENT_CONTAINER": "nvcr.io/custom/ess:v1.0"})
+## @param agent.functionEnvOverrides Map of environment variable overrides for function workloads (e.g., {"INIT_CONTAINER": "nvcr.io/custom/init:v1.0", "UTILS_CONTAINER": "nvcr.io/custom/utils:v1.0"}). Values must be strings
+## @param agent.taskEnvOverrides Map of environment variable overrides for task workloads (e.g., {"INIT_CONTAINER": "nvcr.io/custom/init:v1.0", "ESS_AGENT_CONTAINER": "nvcr.io/custom/ess:v1.0"}). Values must be strings
 ## @param agent.overrideEnvironmentVariables Map of environment variables to override on the NVCA agent container. These take precedence over default values. Example: {"LOG_LEVEL": "debug", "CUSTOM_FLAG": "enabled"}
 ## @param agent.tolerations K8s tolerations for the NVCA agent pod
 ## @param agent.llm.requestRouterAddress Operator default LLM request-router address. Workers read LLM_REQUEST_ROUTER_ADDRESS from the launch environment; not a runtime fallback
@@ -292,6 +293,7 @@ agent:
   cacheMountOptions: "ro,norecovery,nouuid"
   workerDegradationPeriod: ""
   workerContainerRestartCountToFailInstance: 0
+  workerContainerRestartScoreDecayPeriod: ""
   secretMirrorNamespace: nvca-operator
   secretMirrorLabelSelector: ""
   customAnnotations: {}

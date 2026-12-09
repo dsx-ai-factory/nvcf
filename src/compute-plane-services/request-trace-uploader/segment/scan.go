@@ -22,12 +22,14 @@ var readDir = os.ReadDir
 
 // Scan is one listing of the spool.
 type Scan struct {
-	// Closed holds every segment a writer has rolled past. Within a prefix
+	// Closed holds every segment a writer has rolled past, and every file of
+	// an all-closed family. Within a prefix
 	// the order is numeric index ascending, which is write order; across
 	// prefixes the queues are merged oldest first, so one family's backlog
 	// does not hold back the other.
 	Closed []Segment
-	// Active holds the highest indexed segment of each prefix, or every
+	// Active holds the highest indexed segment of each prefix that is not
+	// all-closed, or every
 	// file at that index when names share it. The writer may still append
 	// to it, so it is never handed off or deleted.
 	Active []Segment
@@ -74,17 +76,43 @@ func ValidatePrefixes(prefixes []string) error {
 	return nil
 }
 
+// Family is one family of segment names on the spool, <Prefix>.<index>.jsonl.gz.
+type Family struct {
+	Prefix string
+	// AllClosed marks a family whose files are complete when they appear,
+	// such as side files a writer publishes whole. Every one is closed and
+	// none is active, so the highest index is handed off like the rest.
+	AllClosed bool
+}
+
+// Ordinary returns a family for each prefix, with the highest index active.
+func Ordinary(prefixes []string) []Family {
+	out := make([]Family, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		out = append(out, Family{Prefix: prefix})
+	}
+	return out
+}
+
+func prefixesOf(families []Family) []string {
+	out := make([]string, 0, len(families))
+	for _, f := range families {
+		out = append(out, f.Prefix)
+	}
+	return out
+}
+
 type family struct {
-	prefix  string
+	Family
 	pattern *regexp.Regexp
 }
 
-func families(prefixes []string) []family {
-	out := make([]family, 0, len(prefixes))
-	for _, prefix := range prefixes {
+func compile(fams []Family) []family {
+	out := make([]family, 0, len(fams))
+	for _, f := range fams {
 		out = append(out, family{
-			prefix:  prefix,
-			pattern: regexp.MustCompile("^" + regexp.QuoteMeta(prefix) + `\.(\d{6,})\.jsonl\.gz$`),
+			Family:  f,
+			pattern: regexp.MustCompile("^" + regexp.QuoteMeta(f.Prefix) + `\.(\d{6,})\.jsonl\.gz$`),
 		})
 	}
 	return out
@@ -93,20 +121,47 @@ func families(prefixes []string) []family {
 // ScanDir lists the top level of directory once and classifies segments for
 // every prefix. Subdirectories are never entered.
 func ScanDir(directory string, prefixes []string) (Scan, error) {
-	if err := ValidatePrefixes(prefixes); err != nil {
+	return scanDir(directory, Ordinary(prefixes), false)
+}
+
+// ScanFamilies is ScanDir for families, where an all-closed family has no
+// active segment. The prefixes of all families together must pass
+// ValidatePrefixes.
+func ScanFamilies(directory string, families []Family) (Scan, error) {
+	return scanDir(directory, families, false)
+}
+
+// ActivePaths returns the highest indexed regular-file paths for each
+// prefix, including ties. It uses directory entry types without statting
+// files or sorting and merging the closed backlog. Callers must recheck
+// file types when reading metadata because the listing can become stale.
+func ActivePaths(directory string, prefixes []string) ([]string, error) {
+	scan, err := scanDir(directory, Ordinary(prefixes), true)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(scan.Active))
+	for _, item := range scan.Active {
+		paths = append(paths, item.Path)
+	}
+	return paths, nil
+}
+
+func scanDir(directory string, families []Family, activeOnly bool) (Scan, error) {
+	if err := ValidatePrefixes(prefixesOf(families)); err != nil {
 		return Scan{}, err
 	}
 	entries, err := readDir(directory)
 	if err != nil {
 		return Scan{}, fmt.Errorf("read request trace directory: %w", err)
 	}
-	fams := families(prefixes)
+	fams := compile(families)
 	byPrefix := make([][]Segment, len(fams))
 	var skipped Skipped
 	for _, entry := range entries {
 		name := entry.Name()
 		for f, fam := range fams {
-			if !strings.HasPrefix(name, fam.prefix+".") {
+			if !strings.HasPrefix(name, fam.Prefix+".") {
 				continue
 			}
 			matches := fam.pattern.FindStringSubmatch(name)
@@ -123,9 +178,22 @@ func ScanDir(directory string, prefixes []string) (Scan, error) {
 				skipped.NonRegular++
 				continue
 			}
+			if activeOnly {
+				active := byPrefix[f]
+				if len(active) > 0 && index < active[0].Index {
+					continue
+				}
+				if len(active) > 0 && index > active[0].Index {
+					active = active[:0]
+				}
+				byPrefix[f] = append(active, Segment{
+					Path: filepath.Join(directory, name), Prefix: fam.Prefix, Index: index,
+				})
+				continue
+			}
 			info, err := entry.Info()
 			if errors.Is(err, fs.ErrNotExist) {
-				slog.Debug("request trace segment vanished during scan", "prefix", fam.prefix, "segment", index)
+				slog.Debug("request trace segment vanished during scan", "prefix", fam.Prefix, "segment", index)
 				continue
 			}
 			if err != nil {
@@ -139,7 +207,7 @@ func ScanDir(directory string, prefixes []string) (Scan, error) {
 			}
 			byPrefix[f] = append(byPrefix[f], Segment{
 				Path:    filepath.Join(directory, name),
-				Prefix:  fam.prefix,
+				Prefix:  fam.Prefix,
 				Index:   index,
 				Size:    info.Size(),
 				ModTime: info.ModTime(),
@@ -149,8 +217,19 @@ func ScanDir(directory string, prefixes []string) (Scan, error) {
 
 	scan := Scan{Skipped: skipped}
 	queues := make([][]Segment, 0, len(byPrefix))
-	for _, segments := range byPrefix {
+	for f, segments := range byPrefix {
 		if len(segments) == 0 {
+			continue
+		}
+		if fams[f].AllClosed {
+			if !activeOnly {
+				sort.SliceStable(segments, func(i, j int) bool { return segments[i].Index < segments[j].Index })
+				queues = append(queues, segments)
+			}
+			continue
+		}
+		if activeOnly {
+			scan.Active = append(scan.Active, segments...)
 			continue
 		}
 		sort.SliceStable(segments, func(i, j int) bool { return segments[i].Index < segments[j].Index })
@@ -166,7 +245,9 @@ func ScanDir(directory string, prefixes []string) (Scan, error) {
 			queues = append(queues, segments[:first])
 		}
 	}
-	scan.Closed = mergeOldestFirst(queues)
+	if !activeOnly {
+		scan.Closed = mergeOldestFirst(queues)
+	}
 	return scan, nil
 }
 

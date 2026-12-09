@@ -54,6 +54,7 @@ Configuration is passed through environment variables.
 | `POD_IP` | No | Empty | Added to trace attributes as `host.ip`. |
 | `AWS_REGION` | No | Empty | Added to trace attributes as `host.dc`. |
 | `MAX_REQUEST_SIZE_BYTES` | No | `26214400` (25 MiB) | Maximum model API request body size in bytes. Explicit values must be positive integers. Invalid values stop startup. |
+| `MAX_STREAMED_REQUEST_SIZE_BYTES` | No | `MAX_REQUEST_SIZE_BYTES` | Maximum body size in bytes for model API requests on the streamed path. Explicit values must be positive integers, at least `MAX_REQUEST_SIZE_BYTES`, and above it only when `MAX_REQUEST_SIZE_BYTES` is at least 65536. Invalid values stop startup. |
 | `SHADOW_MAX_CONCURRENT` | No | `256` | Maximum concurrent shadow requests. Non-positive values use the default. |
 
 `PRIVATE_MODEL_NAME_REGEX_PATTERN` defaults to the value compiled into the
@@ -92,6 +93,24 @@ pass-through routes and private-model lookup response limits are unchanged.
 Existing logs, spans, and request metrics still record rejected requests.
 Changing the environment setting requires a process restart; mapping reloads
 retain the configured limit.
+
+`MAX_STREAMED_REQUEST_SIZE_BYTES` raises the limit only for requests on the
+streamed path, which holds a 64 KiB prefix whatever the body size. Unset, it
+equals `MAX_REQUEST_SIZE_BYTES` and nothing changes. Every request the gateway
+reads in full, including multipart, LLM Gateway, shadowed and late-field
+requests, keeps `MAX_REQUEST_SIZE_BYTES`. For example, keep the buffered limit
+at 25 MiB and allow 64 MiB streamed:
+
+```yaml
+vanityGateway:
+  config:
+    maxStreamedRequestSizeBytes: 67108864
+```
+
+The chart leaves this key unset. Set it only with a chart version that has
+it, and remove it before rolling the chart back to an older version. A larger
+streamed limit does not raise gateway memory per request, but it lets clients
+hold an upstream connection and backend for longer uploads.
 
 ## Configuration Sources
 
@@ -242,8 +261,10 @@ v2config:
 | `eol` | No | RFC3339 timestamp. Future dates add a `Deprecation` header; past dates return `410 Gone` and hide the model from `/v1/models`. |
 | `offlineMessage` | No | Non-empty value returns `503 Service Unavailable` with this message. |
 | `tooManyRequestsMessage` | No | Message appended to upstream `429 Too Many Requests` responses for this model. Recognizes an OpenAI error object, an RFC 7807 problem document, and a bare `{"message": "..."}`. Any other body is returned unchanged. Rejected on the decision routes. |
+| `overrideName` | No | LLM models only. Responses show this name in place of `functionID/modelName` and any other function ID. See [LLM Function Models](#llm-function-models). |
+| `overloadAs429` | No | `functionType: LLM` chat completions only. When the LLM Gateway returns `529`, return `429` with `Retry-After` (the upstream value, else `1`) and the same body, so callers retry elsewhere. Every `529` is rewritten, because the upstream does not say why it sent it, so set it only for callers that treat `429` as "try another provider". Other statuses are unchanged. `tooManyRequestsMessage` is not added to it. `true` is rejected on any other route. A gateway image without this setting ignores the key and keeps the `529`, while the chart still accepts it, so check the image version (the chart default is its `appVersion`). |
 | `shadows` | No | List of per-target shadow configs. It must be a list; `null` is rejected, and so is `null` for any field inside an entry. It cannot be combined with any legacy top-level shadow field. Not supported for multipart image edit or variation endpoints. |
-| `shadows[].modelName` | Yes | Target model name in the same mapping section. It cannot match the primary model or another shadow target. |
+| `shadows[].modelName` | Yes | Target model name in the same mapping section. It cannot match the primary model or another shadow target. Every caller of the primary model must be able to invoke the target function with the credential header it sent, because a copy carries the caller's credentials. See Shadow Traffic Support. |
 | `shadows[].percentage` | No | Percentage of primary requests sent to this target, from `1` to `100`. Defaults to `100`. |
 | `shadows[].samplingMethod` | No | Admission method or ordered method list for this target. All endpoints support `random` and `perBearerKey`. Chat Completions, Responses, and Messages also support `promptCacheKey` and `firstMessageHash`. Defaults to `random`. |
 | `shadows[].cancelOnClientDisconnect` | No | When `true`, cancels this target if the primary request context is canceled. Defaults to `false`. |
@@ -263,6 +284,45 @@ support `random` and `perBearerKey` sampling only. Shadow targets must be model 
 section as the primary model. The gateway rewrites the request `model` field to
 the shadow target and marks the replay with `NVCF-Shadow: true` so shadow
 requests do not recursively shadow.
+
+A shadow copy carries the caller's credential headers. Every caller of the
+primary model must be able to invoke the target function with the credential
+header it sent.
+
+Target types accept different credential headers. A target invoked through the
+invocation service reads only `Authorization`, and the gateway removes
+`X-Api-Key` before forwarding, see [Mapping Config](#mapping-config). An LLM
+Gateway target (`functionType: LLM`) also accepts `X-Api-Key` on Messages. A
+Messages request that authenticates only with `x-api-key` can therefore succeed
+on an LLM Gateway primary while its copy to an invocation service target
+returns `401`, even when the account can invoke both functions.
+
+A public function can be invoked directly by any caller, not only through
+shadow copies. Before making a shadow target public, check that direct access
+is acceptable for that function.
+
+If a caller cannot invoke the target, the upstream refuses that copy. The
+refusal happens after dispatch, so it does not increment
+`nvcf_ai_api_gateway_shadow_requests_dropped_total`, and a `4xx` status does
+not appear in 5xx views. The shadow replay server metric records every copy:
+series with `nvcf_shadow="true"` carry the target in `openai_model_name`, the
+target function in `function_id`, and the replay handler's final status in
+`http_response_status_code`. That status is the upstream status or a local
+one: `504` when the shadow timeout expires, `503` or `410` when the target is
+offline or past end of life, `502` when the proxy fails, and `499` when
+`cancelOnClientDisconnect` cancels the copy before the upstream response
+headers arrive. A target model missing from the
+mapping section gives a local `404` without the target labels.
+
+Investigate `401`, `403`, and `404`: they usually mean that callers cannot
+invoke the target with the credential they sent. This query lists them by
+target:
+
+```promql
+sum by (openai_model_name, function_id, http_response_status_code) (
+  rate(http_server_request_duration_seconds_count{nvcf_shadow="true", http_response_status_code=~"401|403|404"}[15m])
+)
+```
 
 Each `shadows` entry has its own `percentage`, `samplingMethod`, and
 `cancelOnClientDisconnect` policy. The gateway evaluates each target against
@@ -429,6 +489,46 @@ the model it was given, so the `model` field of the response, and of every
 streamed chunk, carries `functionID/modelName` back to the caller.
 `/v1/responses` and `/v1/embeddings` return the public model name instead.
 
+To keep the function ID out of a model's responses, set `overrideName` on it:
+
+```yaml
+v2config:
+  openai:
+    host: api.example.com
+    chatCompletions:
+      meta_llama-3_3-70b:
+        modelName: meta/llama-3.3-70b
+        functionID: 00000000-0000-0000-0000-000000000001
+        functionType: LLM
+        overrideName: meta/llama-3.3-70b
+```
+
+The request does not change: it still reaches the LLM Gateway as
+`functionID/modelName`. Every response body for the model, streamed or not, is
+filtered on its way to the caller:
+
+- `functionID/modelName`, also with every `/` sent as `\/`, becomes `overrideName`.
+- Any other `functionID`, for example in a relayed upstream error message, also
+  becomes `overrideName`. A path like `functions/<id>/versions/<vid>` reads
+  `functions/<overrideName>/versions/<vid>`; version IDs are not hidden.
+- `overrideName` goes in escaped for a JSON string. Matching ignores ASCII case.
+- Only LLM models in `openai` sections accept the field, and their `functionID`
+  must be a UUID, since it is replaced anywhere in the body, model output included.
+- `tooManyRequestsMessage`, appended to a 429, is filtered too.
+- Matching is on the raw bytes: `\uXXXX` escapes are not decoded. Common JSON
+  encoders do not escape UUID characters. In a model name, `&`, `<` and `>`
+  match only as `\u0026`, `\u003c` and `\u003e`, the form Go's encoder
+  writes, so `modelName: a&b` sent back as `<id>/a&b` reads `overrideName/a&b`.
+- Streamed events are not delayed. The response has no `Content-Length`,
+  `Content-Digest` or `Repr-Digest`, since the body changes.
+- The gateway asks the LLM Gateway for `Accept-Encoding: identity`, so the
+  response reaches the caller uncompressed. An encoded upstream response that
+  cannot be filtered gets 502 instead of passing through.
+- Response headers are not filtered. Models without `functionType: LLM` go to
+  NVCF directly and cannot be filtered.
+- A gateway image without the field ignores it, so the ID shows until the image
+  is updated.
+
 `function-id`, `function-version-id`, and `nvcf-function-id` are stripped from
 these requests. The LLM Gateway resolves the function from the model, so the
 gateway sets none of them, and a caller-supplied value is removed rather than
@@ -466,16 +566,20 @@ reads at most 64 KiB of a JSON body before it decides how to read the rest.
 
 ```mermaid
 flowchart TD
-  request[Model API request] --> limit{Content-Length over the route limit?}
-  limit -- yes --> rejected[Reject before reading the body]
-  limit -- no --> multipart{Multipart?}
-  multipart -- yes --> buffered[Buffered path: read the whole body, validate, route, forward]
-  multipart -- no --> prefix[Read up to 64 KiB]
+  request[Model API request] --> multipart{Multipart?}
+  multipart -- yes --> mplimit{Content-Length over the buffered limit?}
+  mplimit -- yes --> rejected[Reject before reading the body]
+  mplimit -- no --> buffered[Buffered path: read the whole body within the buffered limit, validate, route, forward]
+  multipart -- no --> limit{Content-Length over the streamed limit?}
+  limit -- yes --> rejected
+  limit -- no --> prefix[Read up to 64 KiB]
   prefix --> ended{Body ended?}
   ended -- yes --> buffered
   ended -- no --> fields{Routing fields in the prefix, and the route forwards the body unchanged?}
-  fields -- no --> buffered
-  fields -- yes --> streamed[Streamed path: route, forward the prefix, then the rest of the upload as it arrives]
+  fields -- no --> between{Content-Length over the buffered limit?}
+  between -- yes --> rejectedprefix[Reject after the prefix]
+  between -- no --> buffered
+  fields -- yes --> streamed[Streamed path: route, forward the prefix, then the rest of the upload as it arrives, within the streamed limit]
 ```
 
 - Buffered path: the gateway reads the complete body, decodes and validates it,
@@ -524,8 +628,45 @@ The buffered path is also used when:
 | The model has shadow targets | `shadow` |
 
 The buffered cases keep their existing error responses and error precedence.
-A request whose `Content-Length` exceeds the route limit gets the same
-too-large error as before, without the gateway reading its body first.
+
+Two limits apply. The buffered limit, `MAX_REQUEST_SIZE_BYTES`, bounds every
+read until the gateway chooses the streamed path. Only then is the rest of the
+upload allowed up to the streamed limit, `MAX_STREAMED_REQUEST_SIZE_BYTES`,
+with the prefix counted once. Any other read keeps the buffered limit. The
+too-large error names the limit that applied: `400` with `Please make sure
+your payload is below <limit> bytes in size.` on OpenAI routes, and `413` with
+`request body is too large (limit <limit> bytes)` on native routes. When the
+streamed limit is above the buffered limit and the request used the buffered
+path because of `late_fields` or `fields_absent`, the message ends with a hint,
+for example `Bodies up to 134217728 bytes can be accepted when the model and
+stream fields are in the first 65536 bytes of the JSON body.` On
+`/v1/decisions` and `/v1/systemone` it names only the model field. Other
+reasons, and equal limits, get no hint. The gateway rejects as early as the
+outcome is known:
+
+- A `Content-Length` over the streamed limit, or a multipart `Content-Length`
+  over the buffered limit, is rejected without reading the body.
+- A `Content-Length` between the two limits on a request that falls back to
+  the buffered path is rejected right after the prefix, with the buffered
+  limit, and nothing is forwarded.
+- These two rejections answer without reading the rest of the upload. On
+  HTTP/1.1 the response carries `Connection: close` and the gateway closes the
+  connection after it, so the client gets the error even if it waits for a
+  response before sending more.
+- A body of unknown length on the buffered path stops at the buffered limit.
+
+With the streamed limit unset, both limits are equal and requests are handled
+as before.
+
+The gateway accepts cleartext HTTP/2 with prior knowledge and through an
+HTTP/1.1 `Upgrade: h2c` request. An HTTP/1.1 request on any route that asks
+for `Upgrade: h2c` and has a body, a `Content-Length` above 0 or a chunked
+body, is served over HTTP/1.1 instead. The gateway removes `h2c` from
+`Upgrade`, the `HTTP2-Settings` header and the `Connection` tokens that name
+them before routing, so the body is read under the limits above, can take the
+streamed path, and the upgrade headers are not forwarded. A request without a
+body still upgrades to HTTP/2.
+
 For `functionType: LLM`, the LLM Gateway also buffers the rewritten body, so
 those requests are not expected to use less memory.
 
@@ -536,7 +677,7 @@ The buffered path rejects malformed JSON with `400` before dispatch.
 
 Failures after a streamed request is dispatched:
 
-- If an upload of unknown length passes the route body limit before the
+- If an upload of unknown length passes the streamed limit before the
   upstream responds, the gateway stops the upstream body and returns the same
   error as a limit reached before dispatch: `400` on OpenAI routes and `413` on
   native routes. The upstream receives an incomplete body, never a complete
@@ -550,6 +691,18 @@ Failures after a streamed request is dispatched:
 - If the upstream answers before reading the whole body, the client receives
   that response. The rest of the upload is not forwarded. A client that has
   stopped sending receives it when the 60-second limit ends its upload.
+
+Each primary request rejected for its body size is counted in
+`nvcf_ai_api_gateway_request_body_large_total` (see [Health and
+Metrics](#health-and-metrics)) and logged once at info level with the message
+`request body over the size limit rejected`. The log line has the request ID,
+the trace and span IDs when traced, the outcome, the size range, the limit, the
+declared `Content-Length` when the client sent one, the buffered reason when
+known, the model and function ID when the prefix named a routed model, and the
+client's User-Agent cut to its product and version, at most 64 characters. It
+has no body bytes and no other headers. The gateway reads no body bytes for
+this telemetry: it uses the declared length and what routing already knows at
+the rejection point, and the client's response is unchanged.
 
 ## Invoking OpenAI-compatible Endpoints
 
@@ -670,6 +823,37 @@ Config reloads refresh metadata. Invalid configuration keeps the last accepted
 snapshot. Metadata advertises configured values only; it adds no upstream
 lookup or limit enforcement. Anthropic-shaped discovery keeps its existing
 schema, including for aliases shared with OpenAI sections.
+
+Some catalogs that poll `/v1/models` validate each entry against a strict
+schema and reject the OpenAI-specific keys. For such a host, set
+`modelDiscoveryFormat: minimal` under `openai`:
+
+```yaml
+v2config:
+  openai:
+    host: api.example.com
+    modelDiscoveryFormat: minimal
+```
+
+| `modelDiscoveryFormat` | `/v1/models` and `/v1/models/{model}` |
+| --- | --- |
+| `openai` (default) | OpenAI shape: `object`, `owned_by` and, for native-protocol aliases, `supported_endpoints`, plus `modelInfoFields`. The list has `"object": "list"`. |
+| `minimal` | Each entry has only `id`, `created` and its `modelInfoFields`. The list has only `data`. |
+
+Anthropic-shaped discovery is the same in both formats.
+
+The `minimal` format applies to every client of `openai.host`, and OpenAI
+client libraries that require `object` and `owned_by` can fail to read the
+model list. A mapping config has one `openai.host`, so serve catalog feeds from
+a separate gateway deployment. Without `supported_endpoints`, a model served
+only on a native protocol (Messages, decisions or System One) looks like a chat
+model, so that deployment should list only models that accept chat
+completions. `created` keeps its fixed value and stays reserved.
+
+A gateway image without this setting ignores the key and keeps the OpenAI
+shape, while the chart still accepts it. The chart's default image is its
+`appVersion`. If that version predates the setting, set
+`vanityGateway.image.tag` to a gateway version that has it.
 
 ### Private Models
 
@@ -869,7 +1053,8 @@ Requests must use `Content-Type: application/json`. A request without
 a `Content-Type` header is read as JSON, as on `/v1/chat/completions`; any
 other media type returns `415`. Vendor headers such as
 `TypeSafe-Danger-Zone-Images: true` reach the backend unchanged. Request bodies
-may be up to `MAX_REQUEST_SIZE_BYTES` (25 MiB by default).
+may be up to `MAX_REQUEST_SIZE_BYTES` (25 MiB by default), or up to
+`MAX_STREAMED_REQUEST_SIZE_BYTES` when they take the streamed path.
 
 ```shell
 source .env
@@ -989,6 +1174,14 @@ apigw
 
 ## Health and Metrics
 
+`nvcf_vanity_gateway_caller_request_ids_replaced_total` counts caller request
+IDs replaced by this gateway, with `reason="too_long"` or
+`reason="invalid_character"`. Both series start at zero. Missing and empty IDs
+generate UUIDs without incrementing the counter. Valid IDs are retained and do
+not increment it. When Vanity replaces an ID, LLM accepts the generated UUID;
+only Vanity counts that replacement. Direct requests to LLM are counted there.
+Only the first `X-Request-Id` header value is checked.
+
 ```shell
 curl -v localhost:10081/health
 curl -v -H 'Host: api.example.com' localhost:10081/health
@@ -1035,6 +1228,21 @@ one of the buffered reasons in [Request Body Handling](#request-body-handling).
 All label combinations are emitted at zero on startup. The request span records
 `request.body.mode` and `request.body.reason`. Shadow replays are not counted.
 
+`nvcf_ai_api_gateway_request_body_large_total` counts primary model API
+requests rejected because the body is over its limit, and streamed requests
+whose body ended above the buffered limit. The `outcome` label is
+`rejected_unread` when the declared `Content-Length` is over the limit and no
+body byte is read, `rejected_buffered` when the body passes the buffered limit
+while the gateway reads it in full or a declared length between the limits
+falls back to the buffered path, `rejected_streamed` when it passes the
+streamed limit after a streamed request was dispatched, and
+`streamed_complete` when a streamed request body reached its end above the
+buffered limit, counted once per request. The `size` label is the declared
+`Content-Length` range: `le_32MiB`, `le_64MiB`, `le_128MiB`, `gt_128MiB`, or
+`unknown` when the client sent no `Content-Length`. Ranges do not overlap, so a
+40 MiB body counts only as `le_64MiB`. All label combinations are emitted at
+zero on startup. Shadow replays are not counted.
+
 `nvcf_ai_api_gateway_private_model_lookups_total` counts private model access
 lookups. The `result` label is `authorized`, `unauthenticated`, `forbidden`,
 `unavailable`, or `limited`. The `cached` label is `true` for cache hits. A
@@ -1067,6 +1275,10 @@ Gateway server metric (`http_server_request_duration_seconds`) and as the
 - `gateway_proxy_error`: another ReverseProxy ErrorHandler failure (`502`).
 - `upstream_status`: a non-2xx status passed through from the upstream,
   including `429` responses whose body the gateway rewrites.
+- `upstream_overloaded`: an upstream `529` returned as `429` on an
+  `overloadAs429` route. Every `529` is rewritten, because the upstream does
+  not say why it sent it, so error monitors on these routes must count this
+  outcome, not only 5xx or `upstream_status`.
 
 Responses with a labeled outcome also carry an `NVCF-Error-Source` header with
 the same value. Some non-2xx responses are not labeled and have no header (router
@@ -1074,7 +1286,8 @@ the same value. Some non-2xx responses are not labeled and have no header (route
 mean the response was successful or came from the upstream. Any
 `NVCF-Error-Source` header sent by the upstream is removed first. Shadow replays
 never set this error-origin label. Their telemetry context and metric labeler
-are isolated from the primary request. Status codes and bodies are unchanged.
+are isolated from the primary request. The label itself does not change status
+codes or bodies.
 Because the metric label set depends on the response status, the label values
 cannot be pre-initialized on the first scrape.
 

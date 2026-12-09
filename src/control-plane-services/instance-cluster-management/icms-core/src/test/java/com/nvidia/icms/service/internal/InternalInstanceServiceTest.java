@@ -51,6 +51,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -96,6 +97,9 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -464,13 +468,14 @@ class InternalInstanceServiceTest {
 
         doReturn(Optional.of(instanceRequestEntity1)).when(instanceRequestV2Repository)
                 .findRequestById(DUMMY_REQUEST_ID);
-        doNothing().when(instanceRequestV2Repository).update(instanceRequestEntity1);
+        doReturn(true).when(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(Mockito.any());
         doNothing().when(auditService)
                 .sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(), Mockito.any());
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         doNothing().when(telemetryEventClient).triggerEvent(List.of(genericMetric1));
         doNothing().when(telemetryEventClient).triggerEvent(List.of(genericMetric2));
-        doNothing().when(sqsMessageRepository).update(Mockito.argThat(
+        doNothing().when(sqsMessageRepository).insert(Mockito.argThat(
                 entity -> validateSqsMessageEntityMock(entity, sqsMessageEntity)));
         doReturn(getDummyInstancePlacementValidationResponse(placement, CloudProvider.OCI,
                                                              ResourceProvider.OCI)).when(
@@ -485,14 +490,16 @@ class InternalInstanceServiceTest {
                                                     statusUpdateRequest, auditProps);
 
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
-        verify(instanceRequestV2Repository).update(instanceRequestEntity1);
+        verify(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(instanceRequestEntity1);
+        verify(instanceRequestV2Repository, Mockito.never()).update(Mockito.any());
         assertThat(instanceRequestEntity1.getState()).isEqualTo(SpotInstanceRequestState.OPEN);
 
         verify(telemetryEventClient).triggerEvent(List.of(genericMetric1));
         verify(telemetryEventClient).triggerEvent(List.of(genericMetric2));
         verify(auditService).sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(),
                                                           Mockito.any());
-        verify(sqsMessageRepository).update(Mockito.argThat(
+        verify(sqsMessageRepository).insert(Mockito.argThat(
                 entity -> validateSqsMessageEntityMock(entity, sqsMessageEntity)));
         verify(internalInstanceServiceHelper).validateInstancePlacement(placement, DUMMY_CLUSTER_ID,
                                                                     DUMMY_REQUEST_ID);
@@ -550,14 +557,15 @@ class InternalInstanceServiceTest {
 
         doReturn(Optional.of(instanceRequestEntity1)).when(instanceRequestV2Repository)
                 .findRequestById(DUMMY_REQUEST_ID);
-        doNothing().when(instanceRequestV2Repository).update(instanceRequestEntity1);
+        doReturn(true).when(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(Mockito.any());
         doNothing().when(auditService)
                 .sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(), Mockito.any());
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         doNothing().when(telemetryEventClient).triggerEvent(List.of(genericMetric1));
         doNothing().when(telemetryEventClient).triggerEvent(List.of(genericMetric2));
 
-        doNothing().when(sqsMessageRepository).update(Mockito.argThat(
+        doNothing().when(sqsMessageRepository).insert(Mockito.argThat(
                 entity -> validateSqsMessageEntityMock(entity, sqsMessageEntity)));
         doReturn(getDummyInstancePlacementValidationResponse(statusUpdateRequest1.getPlacement(),
                                                              CloudProvider.AZURE,
@@ -572,14 +580,16 @@ class InternalInstanceServiceTest {
                                                     statusUpdateRequest, auditProps);
 
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
-        verify(instanceRequestV2Repository).update(instanceRequestEntity1);
+        verify(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(instanceRequestEntity1);
+        verify(instanceRequestV2Repository, Mockito.never()).update(Mockito.any());
         assertThat(instanceRequestEntity1.getState()).isEqualTo(SpotInstanceRequestState.OPEN);
 
         verify(telemetryEventClient).triggerEvent(List.of(genericMetric1));
         verify(telemetryEventClient).triggerEvent(List.of(genericMetric2));
         verify(auditService).sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(),
                                                           Mockito.any());
-        verify(sqsMessageRepository).update(Mockito.argThat(
+        verify(sqsMessageRepository).insert(Mockito.argThat(
                 entity -> validateSqsMessageEntityMock(entity, sqsMessageEntity)));
         verify(internalInstanceServiceHelper).validateInstancePlacement(instancePlacement,
                                                                     DUMMY_CLUSTER_ID,
@@ -693,7 +703,7 @@ class InternalInstanceServiceTest {
                         internalInstanceServiceHelper)
                 .validateInstancePlacement(placement, DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID);
 
-        doNothing().when(sqsMessageRepository).update(Mockito.argThat(
+        doNothing().when(sqsMessageRepository).insert(Mockito.argThat(
                 entity -> validateSqsMessageEntityMock(entity, sqsMessageEntity)));
         doNothing().when(telemetryEventClient).triggerEvent(Mockito.anyList());
         when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
@@ -707,7 +717,7 @@ class InternalInstanceServiceTest {
         // Assert
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
         verifyNoMoreInteractions(instanceRequestV2Repository);
-        verify(sqsMessageRepository).update(
+        verify(sqsMessageRepository).insert(
                 Mockito.argThat(entity -> validateSqsMessageEntityMock(entity, sqsMessageEntity)));
         verify(telemetryEventClient).triggerEvent(Mockito.anyList());
         verify(internalInstanceServiceHelper).validateInstancePlacement(placement, DUMMY_CLUSTER_ID,
@@ -728,6 +738,7 @@ class InternalInstanceServiceTest {
         InstanceRequestV2Entity instanceRequestEntity1 =
                 getInstanceRequestEntity(
                         SpotInstanceRequestState.OPEN, PENDING_FULFILLMENT, ResourceProvider.OCI);
+        instanceRequestEntity1.setCheckBatchwiseInfo(true);
         instanceRequestEntity1.setCheckBatchwiseInfo(true);
 
         SpotInstanceRequestStatusUpdateRequest statusUpdateRequest =
@@ -806,7 +817,7 @@ class InternalInstanceServiceTest {
                 .findRequestById(DUMMY_REQUEST_ID);
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         doThrow(new IcmsInternalServerException("dummy_exception")).when(sqsMessageRepository)
-                .update(Mockito.argThat(
+                .insert(Mockito.argThat(
                         entity -> validateSqsMessageEntityMock(entity, sqsMessageEntity)));
         doReturn(getDummyInstancePlacementValidationResponse(placement, CloudProvider.OCI,
                                                              ResourceProvider.OCI)).when(
@@ -829,7 +840,7 @@ class InternalInstanceServiceTest {
         // Assert
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
         verifyNoMoreInteractions(instanceRequestV2Repository);
-        verify(sqsMessageRepository).update(Mockito.argThat(
+        verify(sqsMessageRepository).insert(Mockito.argThat(
                 entity -> validateSqsMessageEntityMock(entity, sqsMessageEntity)));
         verifyNoInteractions(telemetryEventClient);
         verify(internalInstanceServiceHelper).validateInstancePlacement(placement, DUMMY_CLUSTER_ID,
@@ -843,12 +854,17 @@ class InternalInstanceServiceTest {
         assertThat(instanceRequestEntity1.getStatusUpdateTime()).isNotNull();
     }
 
-    @Test
-    void updateInstanceRequestStatus_withSecondPendingFulfillmentStateWithMessageIdAndBatchWiseCheckNotEnabled_returnsSuccess() {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(booleans = {false})
+    void updateInstanceRequestStatus_withSecondPendingFulfillment_enablesBatchWiseCheck(
+            Boolean initialFlag) {
         // Prepare
         InstanceRequestV2Entity instanceRequestEntity1 =
                 getInstanceRequestEntity(
                         SpotInstanceRequestState.OPEN, PENDING_FULFILLMENT, ResourceProvider.OCI);
+        instanceRequestEntity1.setCheckBatchwiseInfo(initialFlag);
+        Instant originalStatusUpdateTime = instanceRequestEntity1.getStatusUpdateTime();
 
         SpotInstanceRequestStatusUpdateRequest statusUpdateRequest =
                 new SpotInstanceRequestStatusUpdateRequest(
@@ -863,6 +879,8 @@ class InternalInstanceServiceTest {
 
         doReturn(Optional.of(instanceRequestEntity1)).when(instanceRequestV2Repository)
                 .findRequestById(DUMMY_REQUEST_ID);
+        when(instanceRequestV2Repository.enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID))
+                .thenReturn(true);
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
                 getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID,
@@ -874,10 +892,18 @@ class InternalInstanceServiceTest {
 
         // Assert
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        verify(instanceRequestV2Repository)
+                .enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
         verifyNoMoreInteractions(instanceRequestV2Repository);
-        verifyNoInteractions(telemetryEventClient);
+        verify(telemetryEventClient).triggerEvent(Mockito.anyList());
         verify(sqsMessageRepository).findByRequestId(DUMMY_REQUEST_ID);
+        verify(sqsMessageRepository).insert(Mockito.any());
         verifyNoMoreInteractions(sqsMessageRepository);
+        var order = Mockito.inOrder(instanceRequestV2Repository, sqsMessageRepository);
+        order.verify(instanceRequestV2Repository)
+                .enableBatchwiseInfoIfOpenOrActive(DUMMY_REQUEST_ID);
+        order.verify(sqsMessageRepository).insert(Mockito.any());
+        verifyNoInteractions(auditService);
         verify(internalInstanceServiceHelper).validateInstancePlacement(
                 statusUpdateRequest.getPlacement(), DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID);
 
@@ -885,7 +911,8 @@ class InternalInstanceServiceTest {
         assertThat(instanceRequestEntity1.getStatusCode()).isEqualTo(
                 PENDING_FULFILLMENT.toString());
         assertThat(instanceRequestEntity1.getStatusMessage()).isEqualTo("dummy_message");
-        assertThat(instanceRequestEntity1.getStatusUpdateTime()).isNotNull();
+        assertThat(instanceRequestEntity1.getCheckBatchwiseInfo()).isTrue();
+        assertThat(instanceRequestEntity1.getStatusUpdateTime()).isEqualTo(originalStatusUpdateTime);
     }
 
     // cannot-fulfill
@@ -1000,6 +1027,131 @@ class InternalInstanceServiceTest {
         verify(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
         assertThat(instanceRequestEntity1.getState()).isEqualTo(SpotInstanceRequestState.OPEN);
         assertThat(instanceRequestEntity1.getStatusCode()).isEqualTo(PENDING_EVALUATION.toString());
+    }
+
+    @Test
+    void updateInstanceRequestStatus_withNegativeInstanceCount_returnsBadRequestException() {
+        SpotInstanceRequestStatusUpdateRequest statusUpdateRequest =
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID, Integer.MIN_VALUE,
+                        getDummyInstancePlacement(), null, null);
+
+        IcmsBadRequestException exception = assertThrows(IcmsBadRequestException.class, () ->
+                internalInstanceService.updateInstanceRequestStatus(
+                        DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, statusUpdateRequest, auditProps));
+
+        assertThat(exception.getBody().getDetail())
+                .isEqualTo("'instanceCount' must not be negative");
+        verifyNoInteractions(instanceRequestV2Repository, sqsMessageRepository);
+    }
+
+    @Test
+    void updateInstanceRequestStatus_withOverflowingInstanceCount_isTreatedAsAlreadyFulfilled() {
+        ClientRequestDataModel clientRequestModel =
+                ClientRequestDataModel.builder().sub(DUMMY_CUSTOMER_ID).instanceCount(2)
+                        .requestId(DUMMY_CANCELED_REQUEST_ID)
+                        .spotInstanceRequestAction(SpotInstanceRequestAction.REQUEST_SPOT_INSTANCES)
+                        .launchSpecification(new ClientRequestDataModel.LaunchSpecification(
+                                DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_CONTAINER_IMAGE, DUMMY_GPU,
+                                null, DUMMY_NON_BYOC_NCA_ID, null,
+                                DUMMY_FUNCTION_ID, DUMMY_FUNCTION_VERSION_ID,
+                                null, null, null, null, null, null, DUMMY_FUNCTION_NAME, null,
+                                DUMMY_NCA_ID_ACCOUNT_NAME)).build();
+        InstanceRequestV2Entity instanceRequestEntity =
+                getInstanceRequestEntity(
+                        SpotInstanceRequestState.OPEN, PENDING_FULFILLMENT, ResourceProvider.OCI);
+        instanceRequestEntity.setRequest(GsonCompatMapper.toJson(clientRequestModel));
+
+        SpotInstanceRequestStatusUpdateRequest statusUpdateRequest =
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID, Integer.MAX_VALUE,
+                        getDummyInstancePlacement(), null, null);
+        SpotInstanceRequestStatusUpdateRequest earlierBatch =
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID + "_1", 1,
+                        getDummyInstancePlacement(), null, null);
+
+        doReturn(getDummyInstancePlacementValidationResponse(
+                    statusUpdateRequest.getPlacement(), CloudProvider.OCI, ResourceProvider.OCI))
+                .when(internalInstanceServiceHelper)
+                .validateInstancePlacement(
+                        statusUpdateRequest.getPlacement(), DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID);
+        doReturn(Optional.of(instanceRequestEntity)).when(instanceRequestV2Repository)
+                .findRequestById(DUMMY_REQUEST_ID);
+        doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
+        SqsMessageEntity earlierBatchEntity = getDummySqsMessageEntity(earlierBatch);
+        earlierBatchEntity.setAcknowledgedInstances(100);
+        doReturn(List.of(earlierBatchEntity)).when(sqsMessageRepository)
+                .findByRequestId(DUMMY_REQUEST_ID);
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
+                getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID,
+                        DUMMY_REQUEST_ID, CloudProvider.OCI.toString()).getLaunchSpecification());
+
+        PreConditionFailedException exception = assertThrows(PreConditionFailedException.class,
+                () -> internalInstanceService.updateInstanceRequestStatus(
+                        DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, statusUpdateRequest, auditProps));
+
+        assertEquals("The request is dummy_request_id is already fulfilled.",
+                     exception.getBody().getDetail());
+        verify(instanceRequestV2Repository, never()).update(Mockito.any());
+    }
+
+    @Test
+    void updateInstanceRequestStatus_withStoredNegativeAck_doesNotLowerAllocatedTotal() {
+        ClientRequestDataModel clientRequestModel =
+                ClientRequestDataModel.builder().sub(DUMMY_CUSTOMER_ID).instanceCount(2)
+                        .requestId(DUMMY_CANCELED_REQUEST_ID)
+                        .spotInstanceRequestAction(SpotInstanceRequestAction.REQUEST_SPOT_INSTANCES)
+                        .launchSpecification(new ClientRequestDataModel.LaunchSpecification(
+                                DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_CONTAINER_IMAGE, DUMMY_GPU,
+                                null, DUMMY_NON_BYOC_NCA_ID, null,
+                                DUMMY_FUNCTION_ID, DUMMY_FUNCTION_VERSION_ID,
+                                null, null, null, null, null, null, DUMMY_FUNCTION_NAME, null,
+                                DUMMY_NCA_ID_ACCOUNT_NAME)).build();
+        InstanceRequestV2Entity instanceRequestEntity =
+                getInstanceRequestEntity(
+                        SpotInstanceRequestState.OPEN, PENDING_FULFILLMENT, ResourceProvider.OCI);
+        instanceRequestEntity.setRequest(GsonCompatMapper.toJson(clientRequestModel));
+        instanceRequestEntity.setInstanceCount(2);
+
+        SpotInstanceRequestStatusUpdateRequest statusUpdateRequest =
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID, 1,
+                        getDummyInstancePlacement(), null, null);
+        SpotInstanceRequestStatusUpdateRequest earlierBatch =
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID + "_1", 1,
+                        getDummyInstancePlacement(), null, null);
+
+        doReturn(getDummyInstancePlacementValidationResponse(
+                    statusUpdateRequest.getPlacement(), CloudProvider.OCI, ResourceProvider.OCI))
+                .when(internalInstanceServiceHelper)
+                .validateInstancePlacement(
+                        statusUpdateRequest.getPlacement(), DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID);
+        doReturn(Optional.of(instanceRequestEntity)).when(instanceRequestV2Repository)
+                .findRequestById(DUMMY_REQUEST_ID);
+        doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
+        SqsMessageEntity earlierBatchEntity = getDummySqsMessageEntity(earlierBatch);
+        // requested capacity is 2; a stored -100 must count as 0, not let 2 more through
+        earlierBatchEntity.setAcknowledgedInstances(-100);
+        SqsMessageEntity otherBatchEntity = getDummySqsMessageEntity(
+                new SpotInstanceRequestStatusUpdateRequest(
+                        PENDING_FULFILLMENT, DUMMY_MESSAGE_BATCH_ID + "_2", 2,
+                        getDummyInstancePlacement(), null, null));
+        otherBatchEntity.setAcknowledgedInstances(2);
+        doReturn(List.of(earlierBatchEntity, otherBatchEntity)).when(sqsMessageRepository)
+                .findByRequestId(DUMMY_REQUEST_ID);
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
+                getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID,
+                        DUMMY_REQUEST_ID, CloudProvider.OCI.toString()).getLaunchSpecification());
+
+        PreConditionFailedException exception = assertThrows(PreConditionFailedException.class,
+                () -> internalInstanceService.updateInstanceRequestStatus(
+                        DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, statusUpdateRequest, auditProps));
+
+        assertEquals("The request is dummy_request_id is already fulfilled.",
+                     exception.getBody().getDetail());
+        verify(instanceRequestV2Repository, never()).update(Mockito.any());
     }
 
     @Test
@@ -1325,7 +1477,8 @@ class InternalInstanceServiceTest {
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         doReturn(getDummyInstancePlacementValidationResponse(getDummyInstancePlacement(), CloudProvider.OCI, ResourceProvider.OCI))
                 .when(internalInstanceServiceHelper).validateInstancePlacement(Mockito.any(), Mockito.any(), Mockito.any());
-        doNothing().when(instanceRequestV2Repository).update(instanceRequestEntity);
+        doReturn(true).when(instanceRequestV2Repository)
+                .updateStatusIfPendingEvaluation(Mockito.any());
         doNothing().when(auditService).sendAuditEventForInstanceRequest(Mockito.any(), Mockito.any(), Mockito.any());
         when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
                 getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID,
@@ -1449,7 +1602,7 @@ class InternalInstanceServiceTest {
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         doReturn(List.of(cannotFulfillBatch)).when(sqsMessageRepository)
                 .findByRequestId(DUMMY_REQUEST_ID);
-        doNothing().when(sqsMessageRepository).update(Mockito.any(SqsMessageEntity.class));
+        doNothing().when(sqsMessageRepository).insert(Mockito.any(SqsMessageEntity.class));
         doReturn(getDummyInstancePlacementValidationResponse(placement, CloudProvider.OCI,
                                                              ResourceProvider.OCI)).when(
                         internalInstanceServiceHelper)
@@ -1461,7 +1614,7 @@ class InternalInstanceServiceTest {
         assertDoesNotThrow(() -> internalInstanceService.updateInstanceRequestStatus(
                 DUMMY_CLUSTER_ID, DUMMY_REQUEST_ID, statusUpdateRequest, auditProps));
 
-        verify(sqsMessageRepository).update(Mockito.argThat(entity ->
+        verify(sqsMessageRepository).insert(Mockito.argThat(entity ->
                 entity.getKey().getMessageBatchId().equals(DUMMY_MESSAGE_BATCH_ID + "_2")
                         && entity.getStatus() == PENDING_FULFILLMENT
                         && entity.getAcknowledgedInstances() == 60));
@@ -1539,7 +1692,7 @@ class InternalInstanceServiceTest {
         doReturn(30).when(icmsConfigurationProperties).getRequestCancelDurationInMin();
         doReturn(List.of(legacyNullAckBatch)).when(sqsMessageRepository)
                 .findByRequestId(DUMMY_REQUEST_ID);
-        doNothing().when(sqsMessageRepository).update(Mockito.any(SqsMessageEntity.class));
+        doNothing().when(sqsMessageRepository).insert(Mockito.any(SqsMessageEntity.class));
         doReturn(getDummyInstancePlacementValidationResponse(placement, CloudProvider.OCI,
                                                              ResourceProvider.OCI)).when(
                         internalInstanceServiceHelper)

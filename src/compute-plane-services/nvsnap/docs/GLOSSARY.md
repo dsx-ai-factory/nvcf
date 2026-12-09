@@ -42,7 +42,7 @@ are listed in the generated [reference](REFERENCE.md).
 
 | Word | Meaning |
 |---|---|
-| instance | One serving unit that spans several pods, possibly on several nodes: a StatefulSet, LeaderWorkerSet or Grove group. Captured and restored as one group. |
+| instance | One serving unit, possibly spanning several pods on several nodes: a StatefulSet, LeaderWorkerSet or Grove group. Captured and restored as one group. Each replica of a StatefulSet of Dynamo workers (`-m dynamo.<engine>`) with no multi-node flag is an instance of its own, as a Deployment's replicas are. |
 | member | One pod of an instance. |
 | rank | A member that holds GPUs; its ordinal is its place in the instance. |
 | companion | A member without GPUs that the ranks talk to (an etcd, a NATS, a frontend), captured and restored with them. |
@@ -66,14 +66,14 @@ background.
 | volume pair | The `rwx-<hash>` volume a capture is written to and the `rox-<hash>` read-only volume restores mount, made from it by promotion. |
 | promotion | Turning a written `rwx-` volume into its read-only `rox-` twin (by snapshot or by a shared read-only attach, depending on storage). |
 | L3 | Peer fetch: another agent that holds the checkpoint sends it over HTTP; every node that restores becomes a peer. |
-| rails tier | Opt-in fetch between L1 and L2: bedrock-peer copies the checkpoint from nodes that hold it over the nodes' RDMA NICs. Each node has one rails pod that claims its NICs through DRA, serves its checkpoints and runs its own fetches; it stays while a fetch has claimed it. |
+| rails tier | Opt-in fetch between L1 and L2: nvstor-peer copies the checkpoint from nodes that hold it over the nodes' RDMA NICs, either from a rails pod per node or, with `agent.rails.nicMode: resource`, first inside pods that already hold the NICs. Modes: [ARCHITECTURE.md §6](ARCHITECTURE.md#6-where-bytes-live-and-how-they-move). |
 | L4 | An object-store bucket shared between clusters (cross-cluster replication of cachedir captures, `internal/agent/replication.go`). |
 
 ## Models and caches
 
 | Word | Meaning |
 |---|---|
-| model volume | One volume per model per cluster, downloaded once and read by every pod that runs the model (`internal/modelvolume`). |
+| model volume | One volume per model artifact and tenant, downloaded once and read by every pod of that tenant that runs the model (`internal/modelvolume`). |
 | identity | The model a pod will download, as a URI (`hf://`, `ngc://`, `s3://`, `nim://`), decided at admission (`internal/modelid`). |
 | landing | Where a pod finds the model volume: the path the engine already reads, mounted from the volume. |
 | primary | The volume a model or cache set is written to; readers mount read-only views of it. |

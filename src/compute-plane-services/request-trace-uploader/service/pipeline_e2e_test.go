@@ -347,11 +347,14 @@ func TestAnUnreadableJournalKeepsTheProcessAliveButNotReady(t *testing.T) {
 func TestSIGTERMStopsWithinTheDrainTimeoutAndKeepsTheBatchForTheNextStart(t *testing.T) {
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
 	fake := backendtest.NewFake()
-	// The create hangs past the drain timeout, as a stalled destination
-	// would.
-	fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+	// Every create hangs, as a stalled destination would: the first one,
+	// which the drain cuts off one quiet window before its timeout, and
+	// the resends after it, until the drain timeout.
+	for range 10 {
+		fake.Script(backendtest.SubmitStep{Delay: time.Hour})
+	}
 	listener, base := listen(t)
-	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{config.EnvDrainTimeout: "1s"})
+	uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{config.EnvDrainTimeout: "1s", config.EnvDrainQuiet: "500ms"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- uploader.Run(ctx) }()
@@ -374,9 +377,10 @@ func TestSIGTERMStopsWithinTheDrainTimeoutAndKeepsTheBatchForTheNextStart(t *tes
 	if gone(closed[0]) {
 		t.Fatal("source deleted although the create never finished")
 	}
-	// The next start finds the unfinished batch and submits it again once
-	// its short retry delay has passed.
-	next := newUploader(t, spool, fake, service.Options{}, nil)
+	// The next start, with the destination working again, finds the
+	// unfinished batch and submits it again once its short retry delay has
+	// passed.
+	next := newUploader(t, spool, backendtest.NewFake(), service.Options{}, nil)
 	waitFor(t, "the next start to upload the segment", func() bool {
 		if err := next.Pass(context.Background()); err != nil {
 			t.Fatal(err)
@@ -598,14 +602,16 @@ func TestStartupDoesNotWarnWhenDefaultBatchLimitsExceedTheBackend(t *testing.T) 
 func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 	cases := []struct {
 		name string
-		// slow holds the second create past the drain timeout.
+		// slow holds every create after the first past the drain timeout,
+		// the resend of the one the wait for quiet cut off included.
 		slow bool
 		// drain leaves the fast case room for the final intake, submit,
 		// poll and cleanup under load; the slow case must run out.
 		drain string
+		quiet string
 	}{
-		{name: "exported within the drain", drain: "10s"},
-		{name: "kept and journaled when the drain runs out", slow: true, drain: "1s"},
+		{name: "exported within the drain", drain: "10s", quiet: "1s"},
+		{name: "kept and journaled when the drain runs out", slow: true, drain: "1s", quiet: "500ms"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -613,13 +619,14 @@ func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 			lastActive := filepath.Join(spool.Dir, config.DefaultSegmentPrefix+".000001.jsonl.gz")
 			fake := backendtest.NewFake()
 			if tc.slow {
-				fake.Script(backendtest.SubmitStep{}, backendtest.SubmitStep{Delay: time.Minute})
+				fake.Script(backendtest.SubmitStep{}, backendtest.SubmitStep{Delay: time.Minute}, backendtest.SubmitStep{Delay: time.Minute}, backendtest.SubmitStep{Delay: time.Minute})
 			}
 			listener, _ := listen(t)
 			uploader := newUploader(t, spool, fake, service.Options{Listener: listener}, map[string]string{
 				config.EnvScanInterval:   "1h",
 				config.EnvStatusInterval: "1h",
 				config.EnvDrainTimeout:   tc.drain,
+				config.EnvDrainQuiet:     tc.quiet,
 			})
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
@@ -645,6 +652,174 @@ func TestDrainTakesASegmentThatClosedAfterTheLastScan(t *testing.T) {
 			}
 			if !gone(lastActive) {
 				t.Fatalf("the segment that closed after the last scan was left on the spool; jobs = %d", len(fake.Jobs()))
+			}
+		})
+	}
+}
+
+func assertRecordsUploaded(t *testing.T, metrics *telemetry.Memory, want float64) {
+	t.Helper()
+	if got, ok := metrics.Value("records_uploaded", nil); !ok || got != want {
+		t.Errorf("records_uploaded = %v, present %v; want %v, true", got, ok, want)
+	}
+}
+
+func TestRecordsUploadedSumsConfirmedMembers(t *testing.T) {
+	first := make([]string, 100)
+	second := make([]string, 34)
+	for i := range first {
+		first[i] = uploadertest.RequestEnd("a", uint64(i+1))
+	}
+	for i := range second {
+		second[i] = uploadertest.RequestEnd("b", uint64(i+1))
+	}
+	spool, _ := spoolWith(t, first, second)
+	fake := backendtest.NewFake()
+	fake.SetCapabilities(backend.Capabilities{
+		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
+		Exports:         true, MaxBatchFiles: 16,
+	})
+	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{
+		{Status: backend.StatusPending}, {Status: backend.StatusSucceeded},
+	}})
+	metrics := newMetrics(t)
+	uploader := newUploader(t, spool, fake, service.Options{Metrics: metrics}, nil)
+	if err := uploader.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if jobs := fake.Jobs(); len(jobs) != 1 || len(jobs[0].Files) != 2 {
+		t.Fatalf("jobs = %+v, want one batch with two members", jobs)
+	}
+	assertRecordsUploaded(t, metrics, 0)
+	for range 2 {
+		if err := uploader.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		assertRecordsUploaded(t, metrics, 134)
+		if got, _ := metrics.Value(telemetry.Uploads, telemetry.Labels{"status": "success"}); got != 1 {
+			t.Errorf("uploads{success} = %v, want 1", got)
+		}
+	}
+}
+
+func TestRecordsUploadedExcludesUnconfirmedBatches(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		step  backendtest.SubmitStep
+		state journal.State
+	}{
+		{"failed", backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusFailed}}}, journal.StateReleased},
+		{"stranded", backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusNotFound}}}, journal.StateStranded},
+		{"released for ambiguous resend", unconfirmedJob(), journal.StateReleased},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+			fake := backendtest.NewFake()
+			fake.Script(tt.step)
+			metrics := newMetrics(t)
+			uploader := newUploader(t, spool, fake, service.Options{Metrics: metrics}, nil)
+			if err := uploader.Pass(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := uploader.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := batchesIn(t, spool, tt.state); got != 1 {
+				t.Fatalf("batches in %s = %d, want 1", tt.state, got)
+			}
+			assertRecordsUploaded(t, metrics, 0)
+			if got, _ := metrics.Value(telemetry.Uploads, telemetry.Labels{"status": "success"}); got != 0 {
+				t.Errorf("uploads{success} = %v, want 0", got)
+			}
+		})
+	}
+}
+
+func TestRecordsUploadedCountsAmbiguousResendOnce(t *testing.T) {
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1), uploadertest.RequestEnd("b", 2)})
+	fake := backendtest.NewFake()
+	fake.Script(unconfirmedJob(), backendtest.SubmitStep{})
+	metrics := newMetrics(t)
+	uploader := newUploader(t, spool, fake, service.Options{Metrics: metrics}, nil)
+	if err := uploader.Pass(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	assertRecordsUploaded(t, metrics, 0)
+	if got, _ := metrics.Value(telemetry.SubmitsAmbiguous, nil); got != 1 {
+		t.Fatalf("submits_ambiguous = %v, want 1", got)
+	}
+	for range 3 {
+		if err := uploader.Pass(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		assertRecordsUploaded(t, metrics, 2)
+	}
+	if got := fake.SubmitCalls(); got != 2 {
+		t.Errorf("submit calls = %d, want the original and one resend", got)
+	}
+	if got, _ := metrics.Value(telemetry.Uploads, telemetry.Labels{"status": "success"}); got != 1 {
+		t.Errorf("uploads{success} = %v, want 1", got)
+	}
+}
+
+func TestRecordsUploadedWaitsForAllDestinations(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		lines   []string
+		env     map[string]string
+		exports bool
+	}{
+		{
+			name:    "exporting backend",
+			lines:   []string{uploadertest.RequestEnd("a", 1), uploadertest.RequestEnd("b", 2)},
+			exports: true,
+		},
+		{
+			name:    "suppressed stub",
+			lines:   []string{suppressedLine, uploadertest.RequestEnd("b", 2)},
+			env:     map[string]string{config.EnvSuppressNCAIDs: "acme", config.EnvSuppressNCAHeaders: ncaHeaders},
+			exports: true,
+		},
+		{
+			name:  "diagnostic backend",
+			lines: []string{uploadertest.RequestEnd("a", 1), uploadertest.RequestEnd("b", 2)},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			spool, _ := spoolWith(t, tt.lines)
+			fake := newDualBackend(false, "")
+			caps := fake.Capabilities()
+			caps.Exports = tt.exports
+			fake.SetCapabilities(caps)
+			fake.Script(backendtest.SubmitStep{}, backendtest.SubmitStep{Statuses: []backendtest.StatusStep{
+				{Status: backend.StatusPending}, {Status: backend.StatusSucceeded},
+			}})
+			metrics := newMetrics(t)
+			uploader := newUploader(t, spool, fake, service.Options{Metrics: metrics}, tt.env)
+			if err := uploader.Pass(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			jobs := fake.Jobs()
+			if len(jobs) != 2 || jobs[0].Destination == jobs[1].Destination || len(jobs[0].Files) != 1 || len(jobs[1].Files) != 1 {
+				t.Fatalf("jobs = %+v, want one batch per destination for the same segment", jobs)
+			}
+			assertRecordsUploaded(t, metrics, 0)
+			if got, _ := metrics.Value(telemetry.Uploads, telemetry.Labels{"status": "success"}); got != 1 {
+				t.Errorf("uploads{success} = %v, want 1 after the first destination confirms", got)
+			}
+			if tt.env != nil {
+				if got, _ := metrics.Value(telemetry.RecordsSuppressed, telemetry.Labels{"rule": config.NCAIDRuleName, "action": "strip_payload"}); got != 1 {
+					t.Fatalf("records_suppressed = %v, want one stored stub", got)
+				}
+			}
+			for range 2 {
+				if err := uploader.Poll(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				assertRecordsUploaded(t, metrics, 2)
+				if got, _ := metrics.Value(telemetry.Uploads, telemetry.Labels{"status": "success"}); got != 2 {
+					t.Errorf("uploads{success} = %v, want 2 after both destinations confirm", got)
+				}
 			}
 		})
 	}

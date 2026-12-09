@@ -599,7 +599,7 @@ nats:
     image:
       registry: {{ dig "nats" "container" "image" "registry" "" .Values | default "docker.io" }}
       repository: {{ dig "nats" "container" "image" "repository" "" .Values | default "synadia/nats-server" }}
-      tag: {{ dig "nats" "container" "image" "tag" "" .Values | default "2.14.9-alpine3.22" | quote }}
+      tag: {{ dig "nats" "container" "image" "tag" "" .Values | default "2.14.10-alpine3.22" | quote }}
   {{- $natsReloaderRegistry := dig "nats" "reloader" "image" "registry" "" .Values }}
   {{- $natsReloaderRepository := dig "nats" "reloader" "image" "repository" "" .Values }}
   {{- $natsReloaderTag := dig "nats" "reloader" "image" "tag" "" .Values | default "0.25.0" }}
@@ -1894,6 +1894,21 @@ stateMetrics:
   image:
     registry: {{ .Values.global.image.registry }}
     repository: {{ .Values.global.image.repository }}/nvcf-state-metrics-service
+  {{- $stateMetricsNetworkPolicy := deepCopy (dig "stateMetrics" "networkPolicy" dict .Values) }}
+  {{- $stateMetricsProfile := dig "observability" "profile" "disabled" .Values }}
+  {{- if and (has $stateMetricsProfile (list "control" "all")) (dig "enabled" true $stateMetricsNetworkPolicy) }}
+  {{- $namespace := dig "collector" "namespace" (dig "observability" "namespace" "monitoring" .Values) .Values }}
+  {{- $collector := dig "collector" "collectorName" "nvcf-observability" .Values }}
+  {{- /* Match the operator: shorten the namespace first and reserve one separator character. */}}
+  {{- $instanceNamespace := trunc (int (max 0 (sub 62 (len $collector)))) $namespace }}
+  {{- $instance := regexReplaceAll "^[^A-Za-z0-9]+|[^A-Za-z0-9]+$" (printf "%s.%s" $instanceNamespace $collector | trunc 63) "" }}
+  {{- $peer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $namespace)) "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/component" "opentelemetry-collector" "app.kubernetes.io/instance" $instance)) }}
+  {{- $_ := set $stateMetricsNetworkPolicy "additionalIngressPeers" (concat (dig "additionalIngressPeers" list $stateMetricsNetworkPolicy) (list $peer)) }}
+  {{- end }}
+  {{- with $stateMetricsNetworkPolicy }}
+  networkPolicy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   {{- with dig "stateMetrics" "resources" dict .Values }}
   resources:
     {{- toYaml . | nindent 4 }}
@@ -2398,6 +2413,10 @@ vanityGateway:
     awsRegion: {{ dig "addons" "vanityGateway" "config" "awsRegion" "" .Values | quote }}
     shadowMaxConcurrent: {{ dig "addons" "vanityGateway" "config" "shadowMaxConcurrent" 256 .Values }}
     maxRequestSizeBytes: {{ dig "addons" "vanityGateway" "config" "maxRequestSizeBytes" 26214400 .Values }}
+    {{- $vanityGatewayConfig := dig "addons" "vanityGateway" "config" dict .Values }}
+    {{- if hasKey $vanityGatewayConfig "maxStreamedRequestSizeBytes" }}
+    maxStreamedRequestSizeBytes: {{ $vanityGatewayConfig.maxStreamedRequestSizeBytes | toJson }}
+    {{- end }}
   mappingConfig:
     {{ dig "addons" "vanityGateway" "mappingConfig" (dict "v2config" (dict "openai" (dict) "vanity" (dict))) .Values | toYaml | nindent 4 | trim }}
   serviceMonitor:
