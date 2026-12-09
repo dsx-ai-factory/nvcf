@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
 )
@@ -30,6 +31,14 @@ const (
 	tokensPerMessage = 3
 	tokensPerName    = 1
 	tokensPerRole    = 2
+)
+
+// inlineMediaTokens is the most one inline base64 media payload adds to the
+// estimate, at 4 bytes per token. The backend's cost for media is unrelated to
+// its encoded size.
+const (
+	inlineMediaTokens   = 1024
+	inlineMediaMaxBytes = 4 * inlineMediaTokens
 )
 
 var tokenExtraForModel = map[string]int{
@@ -69,7 +78,7 @@ func estimatedTokenCountForMessages(messages []models.ChatMessage) int {
 	totalTokens := 0
 	for _, message := range messages {
 		if message.Raw != nil {
-			totalTokens += estimatedTokenCountForRawJSON(message.Raw)
+			totalTokens += estimatedTokenCountForMediaJSON(message.Raw, inlineMediaExcessInMessage(message.Raw))
 			continue
 		}
 		totalTokens += tokensPerMessage
@@ -98,10 +107,10 @@ func estimatedTokenCountForMessageContent(content models.ChatMessageContent) int
 			totalTokens += len(typed.String()) / 4
 			continue
 		case models.ContentPartRaw:
-			totalTokens += estimatedTokenCountForRawJSON(typed)
+			totalTokens += estimatedTokenCountForMediaJSON(typed, inlineMediaExcessInPart(typed))
 			continue
 		}
-		totalTokens += estimatedTokenCountForValue(part)
+		totalTokens += estimatedTokenCountForTypedPart(part)
 	}
 
 	return totalTokens
@@ -196,11 +205,223 @@ func estimatedTokenCountForRawJSON(raw []byte) int {
 }
 
 func estimatedTokenCountForText(text string) int {
-	if text == "" {
+	return estimatedTokenCountForLength(len(text))
+}
+
+func estimatedTokenCountForLength(length int) int {
+	if length <= 0 {
 		return 0
 	}
 
-	return 5 + int(math.Ceil(float64(len(text))/4.0))
+	return 5 + int(math.Ceil(float64(length)/4.0))
+}
+
+// estimatedTokenCountForMediaJSON is estimatedTokenCountForRawJSON with excess
+// bytes of inline media payload left out.
+func estimatedTokenCountForMediaJSON(raw []byte, excess int) int {
+	if excess <= 0 {
+		return estimatedTokenCountForRawJSON(raw)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return estimatedTokenCountForRawJSON(raw)
+	}
+	return estimatedTokenCountForLength(compact.Len() - excess)
+}
+
+// estimatedTokenCountForMessagesJSON estimates an Anthropic messages array.
+func estimatedTokenCountForMessagesJSON(raw []byte) int {
+	return estimatedTokenCountForLength(len(raw) - inlineMediaExcessInMessages(raw))
+}
+
+// estimatedTokenCountForTypedPart is estimatedTokenCountForValue for a content
+// part the gateway decoded, with excess bytes of inline media payload left out.
+func estimatedTokenCountForTypedPart(part models.ContentPart) int {
+	excess := inlineMediaExcessInTypedPart(part)
+	if excess <= 0 {
+		return estimatedTokenCountForValue(part)
+	}
+	raw, err := json.Marshal(part)
+	if err != nil {
+		return estimatedTokenCountForValue(part)
+	}
+	return estimatedTokenCountForLength(len(raw) - excess)
+}
+
+// Inline base64 media is charged at most inlineMediaMaxBytes per payload, and
+// only where a part's type says the bytes are media: the part is an element of
+// a message's content array and the payload sits in the field that type
+// defines. A data: string anywhere else, such as text, tool arguments,
+// metadata or an unmodeled member, is plain text and counted in full.
+
+func inlineMediaExcessInTypedPart(part models.ContentPart) int {
+	switch typed := part.(type) {
+	case models.ContentPartImageURL:
+		return dataURLExcess(typed.URL, "image/")
+	case *models.ContentPartImageURL:
+		if typed != nil {
+			return dataURLExcess(typed.URL, "image/")
+		}
+	case models.ContentPartAudioURL:
+		return dataURLExcess(typed.URL, "audio/")
+	case *models.ContentPartAudioURL:
+		if typed != nil {
+			return dataURLExcess(typed.URL, "audio/")
+		}
+	case models.ContentPartVideoURL:
+		return dataURLExcess(typed.URL, "video/")
+	case *models.ContentPartVideoURL:
+		if typed != nil {
+			return dataURLExcess(typed.URL, "video/")
+		}
+	case models.ContentPartInputAudio:
+		return base64Excess(typed.Data)
+	case *models.ContentPartInputAudio:
+		if typed != nil {
+			return base64Excess(typed.Data)
+		}
+	}
+	return 0
+}
+
+// inlineMediaExcessInMessage reads a raw chat or Anthropic message.
+func inlineMediaExcessInMessage(raw []byte) int {
+	if len(raw) <= inlineMediaMaxBytes {
+		return 0
+	}
+	message := exactKeyObject(raw)
+	return inlineMediaExcessInContent(message["content"])
+}
+
+// inlineMediaExcessInMessages reads an Anthropic messages array.
+func inlineMediaExcessInMessages(raw []byte) int {
+	if len(raw) <= inlineMediaMaxBytes {
+		return 0
+	}
+	var messages []json.RawMessage
+	if json.Unmarshal(raw, &messages) != nil {
+		return 0
+	}
+	excess := 0
+	for _, message := range messages {
+		excess += inlineMediaExcessInMessage(message)
+	}
+	return excess
+}
+
+func inlineMediaExcessInContent(raw json.RawMessage) int {
+	var parts []json.RawMessage
+	if json.Unmarshal(raw, &parts) != nil {
+		return 0
+	}
+	excess := 0
+	for _, part := range parts {
+		excess += inlineMediaExcessInPart(part)
+	}
+	return excess
+}
+
+func inlineMediaExcessInPart(raw []byte) int {
+	if len(raw) <= inlineMediaMaxBytes {
+		return 0
+	}
+	part := exactKeyObject(raw)
+	switch exactKeyString(part["type"]) {
+	case "image_url":
+		return dataURLExcess(exactKeyString(exactKeyObject(part["image_url"])["url"]), "image/")
+	case "audio_url":
+		return dataURLExcess(exactKeyString(exactKeyObject(part["audio_url"])["url"]), "audio/")
+	case "video_url":
+		return dataURLExcess(exactKeyString(exactKeyObject(part["video_url"])["url"]), "video/")
+	case "input_image":
+		return dataURLExcess(exactKeyString(part["image_url"]), "image/")
+	case "input_audio":
+		return base64Excess(exactKeyString(exactKeyObject(part["input_audio"])["data"]))
+	case "file":
+		return fileDataExcess(exactKeyString(exactKeyObject(part["file"])["file_data"]))
+	case "input_file":
+		return fileDataExcess(exactKeyString(part["file_data"]))
+	case "image":
+		return base64SourceExcess(part["source"])
+	case "document":
+		return base64SourceExcess(part["source"]) + fileDataExcess(exactKeyString(part["file_data"]))
+	}
+	return 0
+}
+
+// base64SourceExcess reads an Anthropic source of type base64 with an image or
+// PDF media type.
+func base64SourceExcess(raw json.RawMessage) int {
+	source := exactKeyObject(raw)
+	if exactKeyString(source["type"]) != "base64" {
+		return 0
+	}
+	mediaType := exactKeyString(source["media_type"])
+	if !strings.HasPrefix(mediaType, "image/") && mediaType != "application/pdf" {
+		return 0
+	}
+	return base64Excess(exactKeyString(source["data"]))
+}
+
+func fileDataExcess(data string) int {
+	if n := dataURLExcess(data, "application/pdf"); n > 0 {
+		return n
+	}
+	return dataURLExcess(data, "image/")
+}
+
+// dataURLExcess returns how far the base64 payload of a data URL whose media
+// type starts with mediaType exceeds inlineMediaMaxBytes.
+func dataURLExcess(url, mediaType string) int {
+	rest, ok := strings.CutPrefix(url, "data:")
+	if !ok {
+		return 0
+	}
+	header, payload, ok := strings.Cut(rest, ";base64,")
+	if !ok || !strings.HasPrefix(header, mediaType) {
+		return 0
+	}
+	return base64Excess(payload)
+}
+
+func base64Excess(payload string) int {
+	if len(payload) <= inlineMediaMaxBytes || !isBase64Text(payload) {
+		return 0
+	}
+	return len(payload) - inlineMediaMaxBytes
+}
+
+// isBase64Text reports whether text is a run of standard or URL-safe base64
+// characters, with padding.
+func isBase64Text(text string) bool {
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '+', c == '/', c == '=', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// exactKeyObject reads a JSON object with exact-case keys, as the backend does. It
+// returns nil for anything else.
+func exactKeyObject(raw []byte) map[string]json.RawMessage {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return nil
+	}
+	return object
+}
+
+// exactKeyString reads a JSON string and returns "" for anything else.
+func exactKeyString(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return ""
+	}
+	return text
 }
 
 func maxOutputTokensForRequest(request *models.ChatCompletionRequest) int {

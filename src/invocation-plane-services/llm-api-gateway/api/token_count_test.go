@@ -252,3 +252,227 @@ func TestCustomToolFormatText(t *testing.T) {
 		t.Fatal("expected format text to contribute tokens")
 	}
 }
+
+func inlineMediaBlob(prefix string, payload int) string {
+	return prefix + strings.Repeat("A", payload)
+}
+
+func chatRequestEstimate(t *testing.T, body string) int {
+	t.Helper()
+
+	var request models.ChatCompletionRequest
+	if err := json.Unmarshal([]byte(body), &request); err != nil {
+		t.Fatal(err)
+	}
+	return estimatedInputTokensForNormalizedRequest(request.Model, &request) +
+		estimatedTokenCountForUnmodeledChatFields([]byte(body), *request.Messages)
+}
+
+func contentPartEstimate(raw string) int {
+	return estimatedTokenCountForMessageContent(models.ChatMessageContent{models.ContentPartRaw(raw)})
+}
+
+func TestInlineMediaLookalikesOutsideMediaPartsAreCountedInFull(t *testing.T) {
+	t.Parallel()
+
+	blob := inlineMediaBlob("data:image/png;base64,", 1<<20)
+	filler := strings.Repeat("x", len(blob))
+	const fullCharge = 200_000
+
+	requests := map[string]string{
+		"text part":            `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"%s"}]}]}`,
+		"string content":       `{"model":"m","messages":[{"role":"user","content":"%s"}]}`,
+		"system message":       `{"model":"m","messages":[{"role":"system","content":"%s"},{"role":"user","content":"hi"}]}`,
+		"tool call arguments":  `{"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"%s"}}]}]}`,
+		"tool result text":     `{"model":"m","messages":[{"role":"tool","tool_call_id":"c","content":"%s"}]}`,
+		"metadata":             `{"model":"m","metadata":{"k":"%s"},"messages":[{"role":"user","content":"hi"}]}`,
+		"unmodeled member":     `{"model":"m","extra":{"type":"image_url","image_url":{"url":"%s"}},"messages":[{"role":"user","content":"hi"}]}`,
+		"unmodeled message":    `{"model":"m","messages":[{"role":"user","content":"hi","extra":{"type":"input_audio","input_audio":{"data":"%s","format":"wav"}}}]}`,
+		"text part media keys": `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"hi","image_url":{"url":"%s"},"format":"wav"}]}]}`,
+	}
+	for name, template := range requests {
+		t.Run("chat "+name, func(t *testing.T) {
+			t.Parallel()
+
+			got := chatRequestEstimate(t, strings.ReplaceAll(template, "%s", blob))
+			if want := chatRequestEstimate(t, strings.ReplaceAll(template, "%s", filler)); got != want {
+				t.Fatalf("estimate = %d, want %d, the same as plain text of that length", got, want)
+			}
+			if got < fullCharge {
+				t.Fatalf("estimate = %d, want at least %d", got, fullCharge)
+			}
+		})
+	}
+
+	b64 := strings.Repeat("A", 1<<20)
+	prose := strings.Repeat("hello world ", 1<<17)
+	parts := []struct {
+		name, template, payload string
+	}{
+		{"text part with media keys", `{"type":"text","text":"hi","input_audio":{"data":"%s","format":"wav"}}`, b64},
+		{"unknown type with media keys", `{"type":"custom","image_url":{"url":"%s"}}`, blob},
+		{"no type", `{"image_url":{"url":"%s"}}`, blob},
+		{"image_url as a string", `{"type":"image_url","image_url":"%s"}`, blob},
+		{"image_url with an audio URL", `{"type":"image_url","image_url":{"url":"data:audio/wav;base64,%s"}}`, b64},
+		{"audio_url with an image URL", `{"type":"audio_url","audio_url":{"url":"data:image/png;base64,%s"}}`, b64},
+		{"video_url with a text URL", `{"type":"video_url","video_url":{"url":"data:text/plain;base64,%s"}}`, b64},
+		{"input_audio that is not base64", `{"type":"input_audio","input_audio":{"data":"%s","format":"wav"}}`, prose},
+		{"input_file with a text file", `{"type":"input_file","file_data":"data:text/plain;base64,%s"}`, b64},
+		{"file with a plain string", `{"type":"file","file":{"file_data":"%s"}}`, b64},
+		{"capitalized type key", `{"Type":"image_url","image_url":{"url":"%s"}}`, blob},
+		{"payload under another key", `{"type":"image_url","image_url":{"detail":"%s"}}`, blob},
+		{"image_url with prose after the prefix", `{"type":"image_url","image_url":{"url":"data:image/png;base64,%s"}}`, prose},
+	}
+	for _, tt := range parts {
+		t.Run("part "+tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := strings.ReplaceAll(tt.template, "%s", tt.payload)
+			if got, want := contentPartEstimate(raw), estimatedTokenCountForRawJSON([]byte(raw)); got != want {
+				t.Fatalf("estimate = %d, want %d, the whole part counted as text", got, want)
+			}
+			if got := contentPartEstimate(raw); got < fullCharge {
+				t.Fatalf("estimate = %d, want at least %d", got, fullCharge)
+			}
+		})
+	}
+
+	anthropic := map[string]string{
+		"text block with a source":  `[{"role":"user","content":[{"type":"text","text":"hi","source":{"type":"base64","media_type":"image/png","data":"%s"}}]}]`,
+		"url source":                `[{"role":"user","content":[{"type":"image","source":{"type":"url","media_type":"image/png","data":"%s"}}]}]`,
+		"text media type":           `[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"text/plain","data":"%s"}}]}]`,
+		"data that is not base64":   `[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"%s!"}}]}]`,
+		"tool result content":       `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"%s"}}]}]}]`,
+		"media outside the content": `[{"role":"user","source":{"type":"base64","media_type":"image/png","data":"%s"},"content":"hi"}]`,
+		"string content":            `[{"role":"user","content":"%s"}]`,
+	}
+	for name, template := range anthropic {
+		t.Run("anthropic "+name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := strings.ReplaceAll(template, "%s", strings.Repeat("A", 1<<20))
+			if got, want := estimatedTokenCountForMessagesJSON([]byte(raw)), estimatedTokenCountForText(raw); got != want {
+				t.Fatalf("estimate = %d, want %d, the whole array counted as text", got, want)
+			}
+		})
+	}
+}
+
+func TestInlineMediaInMediaPartsIsCapped(t *testing.T) {
+	t.Parallel()
+
+	const payload = 1 << 20
+	b64 := strings.Repeat("A", payload)
+	wantAtMost := func(parts int) int { return parts*(inlineMediaTokens+16) + 64 }
+
+	chat := map[string]string{
+		"image_url":   `{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,%s"}}`,
+		"audio_url":   `{"type":"audio_url","audio_url":{"url":"data:audio/wav;base64,%s"}}`,
+		"video_url":   `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,%s"}}`,
+		"input_audio": `{"type":"input_audio","input_audio":{"data":"%s","format":"wav"}}`,
+	}
+	for name, template := range chat {
+		part := strings.ReplaceAll(template, "%s", b64)
+		t.Run("typed "+name, func(t *testing.T) {
+			t.Parallel()
+
+			body := `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"describe"},` + part + `]}]}`
+			if got := chatRequestEstimate(t, body); got > wantAtMost(1) {
+				t.Fatalf("estimate = %d, want at most %d", got, wantAtMost(1))
+			}
+		})
+		t.Run("raw "+name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := contentPartEstimate(part); got > wantAtMost(1) {
+				t.Fatalf("estimate = %d, want at most %d", got, wantAtMost(1))
+			}
+			body := `{"role":"user","content":[` + part + `]}`
+			message := estimatedTokenCountForMessages([]models.ChatMessage{{Raw: json.RawMessage(body)}})
+			if message > wantAtMost(1) {
+				t.Fatalf("raw message estimate = %d, want at most %d", message, wantAtMost(1))
+			}
+		})
+	}
+
+	rawOnly := map[string]string{
+		"input_image":            `{"type":"input_image","image_url":"data:image/png;base64,%s"}`,
+		"file":                   `{"type":"file","file":{"file_data":"data:application/pdf;base64,%s","filename":"a.pdf"}}`,
+		"input_file":             `{"type":"input_file","file_data":"data:application/pdf;base64,%s"}`,
+		"document file_data":     `{"type":"document","file_data":"data:application/pdf;base64,%s"}`,
+		"document source":        `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"%s"}}`,
+		"image source":           `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"%s"}}`,
+		"image source reordered": `{"type":"image","source":{"data":"%s","media_type":"image/webp","type":"base64"}}`,
+	}
+	for name, template := range rawOnly {
+		t.Run("raw "+name, func(t *testing.T) {
+			t.Parallel()
+
+			part := strings.ReplaceAll(template, "%s", b64)
+			if got := contentPartEstimate(part); got > wantAtMost(1) {
+				t.Fatalf("estimate = %d, want at most %d", got, wantAtMost(1))
+			}
+		})
+	}
+
+	t.Run("anthropic messages", func(t *testing.T) {
+		t.Parallel()
+
+		raw := `[{"role":"user","content":[
+			{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + b64 + `"}},
+			{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + b64 + `"}},
+			{"type":"text","text":"describe"}]}]`
+		if got := estimatedTokenCountForMessagesJSON([]byte(raw)); got > wantAtMost(2) {
+			t.Fatalf("estimate = %d, want at most %d for two media parts", got, wantAtMost(2))
+		}
+	})
+
+	t.Run("responses", func(t *testing.T) {
+		t.Parallel()
+
+		var request openairesponses.CreateRequest
+		body := `{"model":"m","input":[{"role":"user","content":[
+			{"type":"input_text","text":"describe"},
+			{"type":"input_image","image_url":"data:image/jpeg;base64,` + b64 + `"},
+			{"type":"input_audio","input_audio":{"data":"` + b64 + `","format":"wav"}}]}]}`
+		if err := json.Unmarshal([]byte(body), &request); err != nil {
+			t.Fatal(err)
+		}
+		chat := ConvertToChatCompletionRequest(&request)
+		if got := estimatedInputTokensForNormalizedRequest(chat.Model, chat); got > wantAtMost(2) {
+			t.Fatalf("estimate = %d, want at most %d for two media parts", got, wantAtMost(2))
+		}
+	})
+}
+
+func TestInlineMediaEstimateDoesNotGrowWithPayloadSize(t *testing.T) {
+	t.Parallel()
+
+	estimate := func(payload int) int {
+		part := `{"type":"image_url","image_url":{"url":"` + inlineMediaBlob("data:image/png;base64,", payload) + `"}}`
+		return contentPartEstimate(part)
+	}
+	if small, large := estimate(100_000), estimate(40<<20); small != large {
+		t.Fatalf("estimate grew with payload size: %d for 100 KB, %d for 40 MiB", small, large)
+	}
+}
+
+func TestInlineMediaUnderTheCapAndTextOnlyPartsKeepTheirEstimate(t *testing.T) {
+	t.Parallel()
+
+	for name, raw := range map[string]string{
+		"text only":      `{"type":"text","text":"` + strings.Repeat("hello ", 5000) + `"}`,
+		"image URL":      `{"type":"image_url","image_url":{"url":"https://example.com/dog.jpg"}}`,
+		"under the cap":  `{"type":"image_url","image_url":{"url":"` + inlineMediaBlob("data:image/png;base64,", inlineMediaMaxBytes-100) + `"}}`,
+		"malformed JSON": `{"type":"image_url","image_url":{"url":"` + inlineMediaBlob("data:image/png;base64,", 100_000),
+		"not an object":  `["` + inlineMediaBlob("data:image/png;base64,", 100_000) + `"]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if got, want := contentPartEstimate(raw), estimatedTokenCountForRawJSON([]byte(raw)); got != want {
+				t.Fatalf("estimate = %d, want %d", got, want)
+			}
+		})
+	}
+}
