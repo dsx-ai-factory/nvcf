@@ -18,7 +18,7 @@ limitations under the License.
 package agent
 
 // The rails tier of EnsureLocal: copy a checkpoint from nodes that hold it
-// over the nodes' RDMA NICs with bedrock-peer, before the shared filesystem,
+// over the nodes' RDMA NICs with nvstor-peer, before the shared filesystem,
 // L2 and HTTP peer tiers.
 //
 // The agent DaemonSet never holds the NICs. One rails pod per node claims
@@ -35,7 +35,7 @@ package agent
 // waits for. Sources that are not fetching themselves come first: a node
 // that is fetching may be busier.
 //
-// Any failure (no rails pod scheduled, no NICs free, bedrock-peer exiting
+// Any failure (no rails pod scheduled, no NICs free, nvstor-peer exiting
 // non-zero) stops the fetch and falls through to the next tier.
 
 import (
@@ -49,6 +49,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -63,7 +64,7 @@ import (
 
 // RailsConfig configures the rails tier. It is off unless Image is set.
 type RailsConfig struct {
-	// Image is the bedrock-peer image, pinned by digest. Empty disables
+	// Image is the nvstor-peer image, pinned by digest. Empty disables
 	// the tier.
 	Image string
 	// Namespace is where the rails pods run: the namespace of
@@ -73,7 +74,7 @@ type RailsConfig struct {
 	// NIC of a node.
 	ClaimTemplate string
 	// SecretName is the Secret whose key "secret" both ends present
-	// (BEDROCK_PEER_SECRET).
+	// (NVSTOR_PEER_SECRET).
 	SecretName string
 	// PullSecrets are imagePullSecret names for the pods.
 	PullSecrets []string
@@ -102,27 +103,64 @@ type RailsConfig struct {
 	// (ClaimTemplate); RailsNICsHost claims none and uses Devices in the
 	// host's network namespace, for clusters whose NICs are a
 	// device-plugin resource the workers take whole, where the physical
-	// functions stay on the host and the workers hold the virtual ones.
+	// functions stay on the host and the workers hold the virtual ones;
+	// RailsNICsResource requests the device-plugin resource NICResource,
+	// as a worker does, up to NICCount of the ones free on the node.
 	NICMode string
-	// Devices is bedrock-peer's --devices: "all", "netns" or a
+	// NICResource is the extended resource of a node's RDMA NICs
+	// ("nvidia.com/mlnxnics"), with RailsNICsResource.
+	NICResource string
+	// NICCount is the most NICs a rails pod requests with
+	// RailsNICsResource. It takes the ones free on its node, at least one.
+	NICCount int
+	// NICNetwork is the network attachment (namespace/name) that puts one
+	// NIC in the pod's network namespace. With RailsNICsResource the pod's
+	// k8s.v1.cni.cncf.io/networks annotation names it once per NIC
+	// requested. Empty: no annotation.
+	NICNetwork string
+	// ToolsDir is the directory shared with the agent pod's rails-tools
+	// container. With RailsNICsResource and ToolsDir set, copies always
+	// run over the NICs pods already hold first: the restoring pod's, and
+	// those of a pod of the checkpoint's tenant scope on a source node
+	// (rails_netns.go); without such a source, over the rails pods.
+	// AgentPod, AgentPodNamespace and AgentPodUID name the agent's own pod
+	// (downward API), whose rails-tools container is found through the
+	// runtime.
+	ToolsDir                                 string
+	AgentPod, AgentPodNamespace, AgentPodUID string
+	// SecretFile holds the rails secret (the mounted Secret), read for the
+	// nvstor-peer processes the agent starts in pods' namespaces.
+	SecretFile string
+	// PodServeMax and PodFetchMax bound the servers and copies one node
+	// runs over pods' NICs at once (0: 2 each).
+	PodServeMax, PodFetchMax int
+	// Devices is nvstor-peer's --devices: "all", "netns" or a
 	// comma-separated list of RDMA device names. Empty: "all" with
-	// claimed NICs (the claim holds only them), "netns" on host NICs.
+	// claimed NICs (the claim holds only them), "netns" on host NICs and
+	// device-plugin NICs (the pod's own virtual functions).
 	Devices string
 }
 
 // Rails NIC modes.
 const (
-	RailsNICsClaim = "claim"
-	RailsNICsHost  = "host"
+	RailsNICsClaim    = "claim"
+	RailsNICsHost     = "host"
+	RailsNICsResource = "resource"
 )
 
+// railsNetworksAnnotation is the Multus annotation that attaches a pod to
+// secondary networks, one entry per interface.
+const railsNetworksAnnotation = "k8s.v1.cni.cncf.io/networks"
+
 func (c RailsConfig) hostNICs() bool { return c.NICMode == RailsNICsHost }
+
+func (c RailsConfig) resourceNICs() bool { return c.NICMode == RailsNICsResource }
 
 func (c RailsConfig) devices() string {
 	switch {
 	case c.Devices != "":
 		return c.Devices
-	case c.hostNICs():
+	case c.hostNICs(), c.resourceNICs():
 		return "netns"
 	}
 	return "all"
@@ -146,9 +184,14 @@ const (
 	railsFetchSlack = 5 * time.Minute
 
 	railsMountPath = "/data"
-	// railsOwnName prefixes bedrock-peer's own entries in a destination:
-	// its staging directories and content record.
-	railsOwnName = ".bedrock-peer-"
+
+	// railsPeerBinary is the rails copy tool, nvstor-peer (the in-repo
+	// crate src/compute-plane-services/nvstor/crates/nvstor-peer), on the
+	// PATH of the rails image.
+	railsPeerBinary = "nvstor-peer"
+	// railsPeerSecretEnv is the variable nvstor-peer reads the rails
+	// secret from, on both ends.
+	railsPeerSecretEnv = "NVSTOR_PEER_SECRET"
 
 	railsLabelComponent = "app.kubernetes.io/component"
 	railsLabelFor       = "nvsnap.io/rails-for"
@@ -192,15 +235,31 @@ func (c RailsConfig) Validate() error {
 		}
 	}
 	switch c.NICMode {
-	case "", RailsNICsClaim, RailsNICsHost:
+	case "", RailsNICsClaim, RailsNICsHost, RailsNICsResource:
 	default:
-		return fmt.Errorf("rails: NIC mode %q: want %q or %q", c.NICMode, RailsNICsClaim, RailsNICsHost)
+		return fmt.Errorf("rails: NIC mode %q: want %q, %q or %q", c.NICMode, RailsNICsClaim, RailsNICsHost, RailsNICsResource)
 	}
-	if c.Namespace == "" || c.SecretName == "" || (!c.hostNICs() && c.ClaimTemplate == "") {
-		return errors.New("rails: namespace and secret, and a claim template unless on host NICs, are required")
+	if c.resourceNICs() != (c.NICResource != "") {
+		return fmt.Errorf("rails: a NIC resource (%q) goes with NIC mode %q, and only with it (mode %q)", c.NICResource, RailsNICsResource, c.NICMode)
+	}
+	if c.ToolsDir != "" && (!c.resourceNICs() || c.AgentPod == "" || c.AgentPodNamespace == "" || c.AgentPodUID == "" || c.SecretFile == "") {
+		return fmt.Errorf("rails: pod NICs need NIC mode %q, a tools directory, a secret file and the agent's pod name, namespace and UID", RailsNICsResource)
+	}
+	if last := c.port() + railsPodServeRails*railsPodServeSlots - 1; c.podNICs() && last > 65535 {
+		// Each of a pod's railsPodServeSlots servers takes
+		// railsPodServeRails ports from Port (railsPodServePort).
+		return fmt.Errorf("rails: port %d: pod NICs serve on ports up to %d, past 65535", c.port(), last)
+	}
+	if c.resourceNICs() && c.NICCount < 1 {
+		return fmt.Errorf("rails: NIC count %d: want at least 1", c.NICCount)
+	}
+	if c.Namespace == "" || c.SecretName == "" || (c.claimNICs() && c.ClaimTemplate == "") {
+		return errors.New("rails: namespace and secret, and a claim template when claiming NICs, are required")
 	}
 	return nil
 }
+
+func (c RailsConfig) claimNICs() bool { return !c.hostNICs() && !c.resourceNICs() }
 
 func (a *Agent) railsEnabled() bool {
 	return a.config.Rails.Image != "" && a.kubeClient != nil && a.config.NodeName != ""
@@ -248,7 +307,7 @@ func (c RailsConfig) keepFreePercent() int {
 	return railsDefaultKeepFree
 }
 
-// railsFetchResult is the line `bedrock-peer fetch --json` prints.
+// railsFetchResult is the line `nvstor-peer fetch --json` prints.
 type railsFetchResult struct {
 	OK         bool    `json:"ok"`
 	ExitCode   int     `json:"exit_code"`
@@ -271,9 +330,18 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	cfg := a.config.Rails
 	log := a.log.WithField("checkpoint_id", checkpointID)
 
-	sources, size := a.railsSources(ctx, checkpointID, peers, log)
+	// Over pod NICs a source needs no rails pod, so every node listing the
+	// checkpoint may serve; the rails pods below take only nodes that can
+	// run one (railsNodeUsable), so one that cannot never takes a slot.
+	pod := railsPodFrom(ctx)
+	overPodNICs := cfg.podNICs() && pod != nil
+	var canServe func(context.Context, string) error
+	if !overPodNICs {
+		canServe = a.railsNodeUsable
+	}
+	sources, size := a.railsSources(ctx, checkpointID, peers, canServe, log)
 	if len(sources) == 0 {
-		return fmt.Errorf("%w: no other node lists %s", errRailsUnavailable, checkpointID)
+		return fmt.Errorf("%w: no other node lists %s and can serve it", errRailsUnavailable, checkpointID)
 	}
 	if size < cfg.minBytes() {
 		return fmt.Errorf("%w (%d bytes, minimum %d); the peers move it sooner", errRailsSmall, size, cfg.minBytes())
@@ -283,7 +351,7 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	}
 
 	timeout := railsFetchTimeout(size)
-	// bedrock-peer's staging entries go with the fetch, unless it may
+	// nvstor-peer's staging entries go with the fetch, unless it may
 	// still write into them: railsFetchStillRunning removes them once it
 	// has ended.
 	defer func() {
@@ -291,6 +359,32 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 			removeRailsEntries(localDir)
 		}
 	}()
+
+	// The restoring pod's own NICs, from pods of the checkpoint's scope on
+	// the source nodes (rails_netns.go). Without such a source, the rails
+	// pods below; without those, the next tier.
+	if overPodNICs {
+		if done, err := a.fetchOverPodNICs(ctx, pod, checkpointID, localDir, sources, peers, size, timeout, log); done {
+			return err
+		}
+	} else if cfg.podNICs() {
+		log.Info("rails: not over pod NICs: this fetch carries no admitted restoring pod (not the restorer's prefetch); trying the rails pods")
+	}
+
+	// Device-plugin NICs: no pod anywhere unless this node and a source
+	// can run one. A pod that cannot schedule would hold up the restore,
+	// and one that can would hold NICs for a fetch that cannot run.
+	if err := a.railsNodeUsable(ctx, a.config.NodeName); err != nil {
+		return fmt.Errorf("this node's rails pod: %w", err)
+	}
+	if overPodNICs && cfg.resourceNICs() {
+		// The sources were picked for the pod NICs: pick them again among
+		// the nodes that can run a rails pod.
+		sources, _ = a.railsSources(ctx, checkpointID, peers, a.railsNodeUsable, log)
+	}
+	if len(sources) == 0 {
+		return fmt.Errorf("%w: no source node can run a rails pod", errRailsUnavailable)
+	}
 
 	// The claims cover the wait for the pods and the whole fetch: a source
 	// node's agent deletes its rails pod only once every claim has passed.
@@ -353,7 +447,7 @@ func (a *Agent) fetchOverRails(ctx context.Context, checkpointID, localDir strin
 	log.WithFields(map[string]interface{}{
 		"files": res.Files, "bytes": res.Bytes, "seconds": res.Seconds,
 		"gib_per_s": gibPerSecond(res.Bytes, res.Seconds), "retries": res.Retries,
-		"failovers": res.Failovers, "source": res.Source, "bedrock_peer": res.Version + " " + res.Commit,
+		"failovers": res.Failovers, "source": res.Source, "nvstor_peer": res.Version + " " + res.Commit,
 	}).Info("rails: fetch complete")
 	// localDir is CheckpointDir joined with an id EnsureLocal validated.
 	if fi, err := os.Stat(filepath.Join(localDir, "inventory.img")); (err != nil || fi.Size() == 0) && !cachedirCaptureComplete(localDir) { //nolint:gosec // see above
@@ -403,8 +497,10 @@ func (a *Agent) checkpointHostDir() string {
 // whose agent lists the checkpoint. A node running a fetch of its own is
 // taken only when no other node lists it: its one rails pod at a time is
 // busy, and serving would hold up its fetch. Among the rest, a node whose
-// serve pod is Ready comes first.
-func (a *Agent) railsSources(ctx context.Context, checkpointID string, peers []peerInfo, log *logrus.Entry) (sources []string, size int64) {
+// serve pod is Ready comes first. A node canServe refuses (non-nil) is
+// skipped and takes no source slot: the next candidate is tried.
+func (a *Agent) railsSources(ctx context.Context, checkpointID string, peers []peerInfo,
+	canServe func(context.Context, string) error, log *logrus.Entry) (sources []string, size int64) {
 	fetching, serving, err := a.railsNodeStates(ctx)
 	if err != nil {
 		log.WithError(err).Info("rails: cannot read the nodes' rails pods; taking the sources in catalog order")
@@ -418,21 +514,44 @@ func (a *Agent) railsSources(ctx context.Context, checkpointID string, peers []p
 		seen[p.NodeName] = true
 		candidates = append(candidates, p)
 	}
-	rank := func(p peerInfo) int {
-		switch v := railsLabelValue(p.NodeName); {
-		case fetching[v]:
-			return 2
-		case serving[v]:
-			return 0
-		default:
-			return 1
+	// Over pod NICs only a node with a pod of the restoring pod's
+	// namespace can serve: those come first.
+	tenant := map[string]bool{}
+	if pod := railsPodFrom(ctx); a.config.Rails.podNICs() && pod != nil {
+		names := make([]string, len(candidates))
+		for i, p := range candidates {
+			names[i] = p.NodeName
 		}
+		for _, n := range a.tenantPodNodes(ctx, pod, names, false) {
+			tenant[n] = true
+		}
+	}
+	const busy = 100 // a node fetching for itself: last, and only alone
+	rank := func(p peerInfo) int {
+		v := railsLabelValue(p.NodeName)
+		if fetching[v] {
+			return busy
+		}
+		r := 1
+		if serving[v] {
+			r = 0
+		}
+		if len(tenant) > 0 && !tenant[p.NodeName] {
+			r += 10
+		}
+		return r
 	}
 	slices.SortStableFunc(candidates, func(x, y peerInfo) int { return rank(x) - rank(y) })
 	limit := a.config.Rails.maxSources()
 	for _, p := range candidates {
-		if len(sources) == limit || (len(sources) > 0 && rank(p) == 2) {
+		if len(sources) == limit || (len(sources) > 0 && rank(p) == busy) {
 			break
+		}
+		if canServe != nil {
+			if err := canServe(ctx, p.NodeName); err != nil {
+				log.WithError(err).WithField("peer_node", p.NodeName).Info("rails: peer cannot run a rails pod; not a source")
+				continue
+			}
 		}
 		m, err := railsPeerManifest(ctx, p.AgentURL, checkpointID)
 		if err != nil {
@@ -499,7 +618,14 @@ func gibPerSecond(bytes int64, seconds float64) string {
 	return strconv.FormatFloat(float64(bytes)/(1<<30)/seconds, 'f', 2, 64)
 }
 
-// removeRailsEntries removes what bedrock-peer keeps in a destination's
+// railsOwnNames prefix the copy tool's own entries in a destination: its
+// staging directories and content record. ".bedrock-peer-" is the prefix
+// of the tool's builds before its rename to nvstor-peer: a checkpoint
+// directory a fetch of such a build left them in (a killed fetch, an agent
+// restarted mid-copy) is still cleaned.
+var railsOwnNames = []string{".nvstor-peer-", ".bedrock-peer-"}
+
+// removeRailsEntries removes what nvstor-peer keeps in a destination's
 // top directory (its content record, staging left by a killed fetch), so
 // the checkpoint directory holds only the checkpoint.
 func removeRailsEntries(dir string) {
@@ -508,7 +634,7 @@ func removeRailsEntries(dir string) {
 		return
 	}
 	for _, e := range ents {
-		if strings.HasPrefix(e.Name(), railsOwnName) {
+		if slices.ContainsFunc(railsOwnNames, func(p string) bool { return strings.HasPrefix(e.Name(), p) }) {
 			_ = os.RemoveAll(filepath.Join(dir, e.Name())) //nolint:gosec // dir is the agent's own checkpoint directory; the name comes from its listing
 		}
 	}
@@ -715,7 +841,7 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 			Containers: []corev1.Container{{
 				Image: cfg.Image,
 				Env: []corev1.EnvVar{{
-					Name: "BEDROCK_PEER_SECRET",
+					Name: railsPeerSecretEnv,
 					ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
 						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.SecretName},
 						Key:                  "secret",
@@ -728,7 +854,7 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 				},
 				// Root, so the source reads 0600 files and the destination
 				// keeps their owners; IPC_LOCK registers memory for RDMA.
-				// Not privileged, and no NET_ADMIN: bedrock-peer pairs rails
+				// Not privileged, and no NET_ADMIN: nvstor-peer pairs rails
 				// without routes.
 				SecurityContext: &corev1.SecurityContext{
 					AllowPrivilegeEscalation: &noEscalate,
@@ -744,7 +870,26 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 			}},
 		},
 	}
-	if cfg.hostNICs() {
+	switch {
+	case cfg.resourceNICs():
+		// The device-plugin resource, as a worker requests it, and the
+		// network attachment that moves each NIC (a virtual function)
+		// into the pod's network namespace. Unprivileged: the device
+		// plugin hands over the RDMA device files, and nvstor-peer
+		// takes the NICs of its own namespace (--devices netns).
+		pod.Spec.ResourceClaims = nil
+		c := &pod.Spec.Containers[0]
+		c.Resources.Claims = nil
+		n := *resource.NewQuantity(int64(cfg.NICCount), resource.DecimalSI)
+		c.Resources.Requests[corev1.ResourceName(cfg.NICResource)] = n
+		c.Resources.Limits = c.Resources.Requests.DeepCopy()
+		if cfg.NICNetwork != "" {
+			if pod.Annotations == nil {
+				pod.Annotations = map[string]string{}
+			}
+			pod.Annotations[railsNetworksAnnotation] = strings.Join(slices.Repeat([]string{cfg.NICNetwork}, cfg.NICCount), ",")
+		}
+	case cfg.hostNICs():
 		// No claim: the host's network namespace, where the physical
 		// functions are, and privileged to open their device files (a
 		// container is denied device files it was not given). Privileged
@@ -759,4 +904,209 @@ func railsPod(cfg RailsConfig, spec railsPodSpec) *corev1.Pod {
 		c.SecurityContext.AllowPrivilegeEscalation = nil
 	}
 	return pod
+}
+
+// railsPodSourceWait bounds how long a destination asks again a source
+// node whose pod of its namespace is starting; railsPodSourceRetry is the
+// pause between asks. Variables for tests. On a cluster of GB300 nodes a
+// placeholder's sandbox was up within about a minute of its admission
+// (2026-12-05: sources answered 7 min after the first ask only because
+// their pods were not scheduled; scheduled ones answered at once); an HTTP
+// copy of a prefill rank took 1.5-2.5 min.
+var (
+	railsPodSourceWait  = 2 * time.Minute
+	railsPodSourceRetry = 10 * time.Second
+)
+
+// The copy rates the wait for a source's tenant pod is weighed with
+// (bytes/s). Measured on GB300 nodes, 2026-12: an HTTP copy from a single
+// source ran at 4.4-7 GiB/s (5 GiB/s taken); a rails copy ran at 5.6-7.7
+// GiB/s with two copies into one node and 14.7 GiB/s alone (10 GiB/s
+// taken). Variables for tests.
+var (
+	railsHTTPRateEstimate float64 = 5 << 30
+	railsRateEstimate     float64 = 10 << 30
+	// railsPodSourceWaitFloor: a wait that could save no more than this is
+	// not worth starting.
+	railsPodSourceWaitFloor = 5 * time.Second
+)
+
+// podSourceWait is how long a destination may wait for a source's tenant
+// pod to serve a size-byte checkpoint: no longer than the copy over HTTP
+// would take beyond the copy over rails (waiting longer loses even if the
+// rails copy then runs), and at most railsPodSourceWait. Zero when that
+// gain is under railsPodSourceWaitFloor: the fetch asks once and goes on.
+func podSourceWait(size int64) time.Duration {
+	if size <= 0 || railsHTTPRateEstimate <= 0 || railsRateEstimate <= 0 {
+		return 0
+	}
+	gain := time.Duration((float64(size)/railsHTTPRateEstimate - float64(size)/railsRateEstimate) * float64(time.Second))
+	w := min(railsPodSourceWait, gain)
+	if w <= railsPodSourceWaitFloor {
+		return 0
+	}
+	return w
+}
+
+// podSourceRetry is the pause between asks of a starting source within a
+// wait of wait: railsPodSourceRetry, shortened to a quarter of a short
+// wait so the wait still holds asks after the first (an 8 s wait would
+// otherwise end before the 10 s pause). A wait of zero asks once and
+// never pauses.
+func podSourceRetry(wait time.Duration) time.Duration {
+	return min(railsPodSourceRetry, wait/4)
+}
+
+// askPodServes asks the agents of nodes, in parallel, for a server of
+// checkpointID in a pod of theirs; it returns the addresses got and their
+// nodes. One that has no pod of the scope answers at once; one starting a
+// server answers when it listens.
+func askPodServes(ctx context.Context, agentOf map[string]string, nodes []string, checkpointID string, until time.Time, log *logrus.Entry) (addrs, served []string) {
+	got := make([]string, len(nodes))
+	var wg sync.WaitGroup
+	for i, node := range nodes {
+		base := agentOf[node]
+		if base == "" {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rctx, cancel := context.WithTimeout(ctx, railsNetnsWait+railsNetnsServeReady+10*time.Second)
+			defer cancel()
+			addr, err := requestPodServe(rctx, peerHTTPClient, base, checkpointID, until)
+			if err != nil {
+				log.WithError(err).WithField("source_node", node).Info("rails: source node serves from no pod's NICs")
+				return
+			}
+			got[i] = addr
+		}()
+	}
+	wg.Wait()
+	for i, addr := range got {
+		if addr != "" {
+			addrs = append(addrs, addr)
+			served = append(served, nodes[i])
+		}
+	}
+	return addrs, served
+}
+
+// tenantPodNodes returns those of nodes where a pod of pod's namespace that
+// holds the NIC resource is scheduled and has not ended: a node that may
+// serve from a pod's NICs, now or once that pod has started. A pod on the
+// host network never counts: the source never enters one
+// (railsServeCandidates). A restore
+// placeholder still restoring (podRestoring) never counts: the source does
+// not serve from it, and it becomes Ready only once its restore (or its
+// whole group's) is done, which may need this fetch. With starting, only a
+// pod not Ready yet counts: one that is Ready and did not serve will not
+// serve on being asked again. The namespace stands for the tenant scope
+// here; the source checks the scope itself.
+func (a *Agent) tenantPodNodes(ctx context.Context, pod *corev1.Pod, nodes []string, starting bool) []string {
+	if a.kubeClient == nil || pod == nil || len(nodes) == 0 {
+		return nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	list, err := a.kubeClient.CoreV1().Pods(pod.Namespace).List(lctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
+	}
+	res := corev1.ResourceName(a.config.Rails.NICResource)
+	has := map[string]bool{}
+	for i := range list.Items {
+		p := &list.Items[i]
+		if p.Spec.NodeName == "" || (p.UID == pod.UID && p.Name == pod.Name) || podEnded(p) || p.DeletionTimestamp != nil || podResourceRequest(p, res) < 1 ||
+			p.Spec.HostNetwork || podRestoring(p) {
+			continue
+		}
+		if starting && podReady(p) {
+			continue
+		}
+		has[p.Spec.NodeName] = true
+	}
+	var out []string
+	for _, n := range nodes {
+		if has[n] {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// fetchOverPodNICs copies checkpointID in pod's network namespace from
+// servers in pods of the source nodes. done is false when no source node
+// could serve from a pod: the caller tries its rails pods.
+func (a *Agent) fetchOverPodNICs(ctx context.Context, pod *corev1.Pod, checkpointID, localDir string, sources []string, peers []peerInfo,
+	size int64, timeout time.Duration, log *logrus.Entry) (done bool, err error) {
+	agentOf := map[string]string{}
+	for _, p := range peers {
+		if _, ok := agentOf[p.NodeName]; !ok {
+			agentOf[p.NodeName] = p.AgentURL
+		}
+	}
+	// A source node whose pod of the restoring pod's namespace is still
+	// starting (not Ready yet, and not a restore placeholder: tenantPodNodes)
+	// is asked again for up to podSourceWait(size): no longer than the
+	// rails copy would save over HTTP, so a small checkpoint is asked once.
+	// The first ask runs whole; the asks again, the pod lists and the
+	// pauses end with the wait (dctx), so no ask starts or runs past it.
+	// ctx stays for the copy.
+	asking := sources
+	wait := podSourceWait(size)
+	dctx, dcancel := context.WithTimeout(ctx, wait)
+	defer dcancel()
+	var addrs, nodes []string
+	for first := true; ; first = false {
+		actx := dctx
+		if first {
+			actx = ctx
+		}
+		// The servers cap it at what a fetch of the checkpoint may take
+		// (podServeLimit); this is what this fetch may need from this ask:
+		// a server started by a later ask keeps its whole budget.
+		until := time.Now().Add(railsNetnsServeReady + railsNetnsWait + timeout + railsServeClaimSlack)
+		addrs, nodes = askPodServes(actx, agentOf, asking, checkpointID, until, log)
+		if len(addrs) > 0 {
+			break
+		}
+		if dctx.Err() == nil {
+			asking = a.tenantPodNodes(dctx, pod, asking, true)
+		}
+		if len(asking) == 0 || dctx.Err() != nil {
+			if wait == 0 {
+				log.WithFields(map[string]interface{}{"bytes": size, "source_nodes": sources}).
+					Info("rails: not waiting for a source's tenant pod: the checkpoint is too small for the wait to pay off")
+			}
+			// The destination enters its pod only with a source to read from.
+			log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
+				Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
+			return false, nil
+		}
+		log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": asking}).
+			Info("rails: a source node's pod of this namespace is not serving yet; asking again")
+		select {
+		case <-dctx.Done():
+			log.WithFields(map[string]interface{}{"pod": pod.Namespace + "/" + pod.Name, "source_nodes": sources}).
+				Info("rails: no source node serves the checkpoint from a pod's NICs, so the restoring pod's NICs were not used; trying the rails pods")
+			return false, nil
+		case <-time.After(podSourceRetry(wait)):
+		}
+	}
+	t0 := time.Now()
+	res, err := a.fetchInPodNetns(ctx, pod, checkpointID, addrs, timeout)
+	if err != nil {
+		return true, fmt.Errorf("%w: over the restoring pod's NICs: %w", errRailsUnavailable, err)
+	}
+	log.WithFields(map[string]interface{}{
+		"mode": "pod-nics", "pod": pod.Namespace + "/" + pod.Name, "sources": addrs, "source_nodes": nodes,
+		"files": res.Files, "bytes": res.Bytes, "seconds": res.Seconds, "elapsed": time.Since(t0).Round(time.Millisecond).String(),
+		"gib_per_s": gibPerSecond(res.Bytes, res.Seconds), "retries": res.Retries, "failovers": res.Failovers,
+		"nvstor_peer": res.Version + " " + res.Commit,
+	}).Info("rails: fetch complete")
+	if fi, serr := os.Stat(filepath.Join(localDir, "inventory.img")); (serr != nil || fi.Size() == 0) && !cachedirCaptureComplete(localDir) { //nolint:gosec // localDir is CheckpointDir joined with a validated id
+		return true, fmt.Errorf("rails fetch reported success but %s has no inventory.img nor cachedir manifest", localDir)
+	}
+	return true, nil
 }

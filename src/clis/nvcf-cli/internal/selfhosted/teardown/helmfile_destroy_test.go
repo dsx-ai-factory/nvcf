@@ -173,3 +173,12 @@ func TestDestroy_ExtraEnvForwarded(t *testing.T) {
 	assert.Contains(t, recorded.Env, "CLUSTER_ID=foo")
 	assert.Contains(t, recorded.Env, "CLUSTER_NAME=bar")
 }
+
+func TestDestroySuppliesBackgroundContextForNilCallerContext(t *testing.T) {
+	previous := destroyRunner
+	t.Cleanup(func() { destroyRunner = previous })
+	calls := 0
+	destroyRunner = func(command *exec.Cmd) error { calls++; require.Contains(t, command.Args, "destroy"); return nil }
+	require.NoError(t, Destroy(DestroyOpts{StackPath: t.TempDir(), Env: "local"}, &discardSink{}))
+	require.Equal(t, 1, calls)
+}

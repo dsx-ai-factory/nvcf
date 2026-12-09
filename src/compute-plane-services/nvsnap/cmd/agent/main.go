@@ -307,7 +307,7 @@ func main() {
 
 	// Rails tier of the restore fetch (internal/agent/rails_fetch.go).
 	flag.StringVar(&config.Rails.Image, "rails-image", os.Getenv("NVSNAP_RAILS_IMAGE"),
-		"bedrock-peer image, pinned by digest, for checkpoint copies between nodes over their RDMA NICs. Empty disables the rails tier.")
+		"nvstor-peer image, pinned by digest, for checkpoint copies between nodes over their RDMA NICs. Empty disables the rails tier.")
 	flag.StringVar(&config.Rails.Namespace, "rails-namespace", os.Getenv("NVSNAP_RAILS_NAMESPACE"),
 		"Namespace of the rails serve and fetch pods, their ResourceClaimTemplate and Secret. Defaults to nvsnap-system.")
 	flag.StringVar(&config.Rails.ClaimTemplate, "rails-claim-template", "nvsnap-rails",
@@ -327,9 +327,25 @@ func main() {
 	flag.StringVar(&config.Rails.FetchCPU, "rails-fetch-cpu", "32", "CPU request and limit of a rails fetch pod.")
 	flag.StringVar(&config.Rails.FetchMemory, "rails-fetch-memory", "64Gi", "Memory request and limit of a rails fetch pod.")
 	flag.StringVar(&config.Rails.NICMode, "rails-nic-mode", "claim",
-		"How a rails pod gets its node's RDMA NICs: claim (every NIC, through DRA) or host (none claimed; the --rails-devices in the host's network namespace).")
+		"How a rails pod gets its node's RDMA NICs: claim (every NIC, through DRA), host (none claimed; the --rails-devices in the host's network namespace) or resource (the device-plugin --rails-nic-resource, up to --rails-nic-count of the node's free ones).")
+	flag.StringVar(&config.Rails.NICResource, "rails-nic-resource", "",
+		"Extended resource of a node's RDMA NICs (nvidia.com/mlnxnics), with --rails-nic-mode=resource.")
+	flag.IntVar(&config.Rails.NICCount, "rails-nic-count", 0,
+		"Most NICs a rails pod requests with --rails-nic-mode=resource; it takes the node's free ones, at least one.")
+	flag.StringVar(&config.Rails.NICNetwork, "rails-nic-network", "",
+		"Network attachment (namespace/name) named once per NIC in a rails pod's k8s.v1.cni.cncf.io/networks annotation, with --rails-nic-mode=resource.")
+	flag.StringVar(&config.Rails.SecretFile, "rails-secret-file", "",
+		"File holding the rails secret, for the nvstor-peer processes started in pods' namespaces (with --rails-tools-dir).")
+	flag.IntVar(&config.Rails.PodServeMax, "rails-pod-serve-max", 0, "Most checkpoints one node serves from pods' NICs at once (0: 2).")
+	flag.IntVar(&config.Rails.PodFetchMax, "rails-pod-fetch-max", 0, "Most copies one node runs over pods' NICs at once (0: 2).")
+	flag.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
+		"Directory shared with the agent pod's rails-tools container (nvstor-peer image). With --rails-nic-mode=resource, copies run over the NICs pods already hold (the restoring pod's, and a source pod's of the checkpoint's tenant scope) whenever it is set; without it, over the rails pods.")
+	// The agent's own pod, for copies over pods' NICs (downward API).
+	config.Rails.AgentPod = os.Getenv("POD_NAME")
+	config.Rails.AgentPodNamespace = os.Getenv("POD_NAMESPACE")
+	config.Rails.AgentPodUID = os.Getenv("POD_UID")
 	flag.StringVar(&config.Rails.Devices, "rails-devices", "",
-		"bedrock-peer --devices: all, netns, or comma-separated RDMA device names (empty: all when claiming, netns on host NICs).")
+		"nvstor-peer --devices: all, netns, or comma-separated RDMA device names (empty: all when claiming, netns on host or device-plugin NICs).")
 	flag.IntVar(&config.Rails.KeepFreePercent, "rails-keep-free-percent", 0,
 		"Share of the checkpoint filesystem a rails copy must leave free (0: 10).")
 
