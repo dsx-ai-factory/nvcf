@@ -2701,3 +2701,64 @@ func TestClusterValidatorMetrics_NetpolDirectionalSeries(t *testing.T) {
 	assert.Empty(t, gatherClusterValidatorSeries(t, reg, ClusterValidatorNetpolPairPassedMetricName),
 		"netpol series from the prior run must be pruned when the pair is gone")
 }
+
+func TestUtilsReplicasDegradedInstancesMetric(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	ctx := WithDefaultMetrics(context.Background(), "nca-123", "test-cluster", "test-group", "v1.0.0", WithRegisterer(reg))
+	m := FromContext(ctx)
+	t.Cleanup(func() { m.Destroy() })
+
+	value := func() (float64, bool) {
+		mfs, err := reg.Gather()
+		require.NoError(t, err)
+		for _, mf := range mfs {
+			if mf.GetName() == UtilsReplicasDegradedInstancesMetricName && len(mf.Metric) == 1 {
+				return mf.Metric[0].GetGauge().GetValue(), true
+			}
+		}
+		return 0, false
+	}
+
+	v, ok := value()
+	require.True(t, ok, "the gauge must be exported before any instance is seen")
+	assert.Equal(t, 0.0, v)
+
+	m.SetUtilsReplicasDegradedInstances(2)
+	v, ok = value()
+	require.True(t, ok)
+	assert.Equal(t, 2.0, v)
+	m.SetUtilsReplicasDegradedInstances(0)
+	v, ok = value()
+	require.True(t, ok, "the gauge stays exported after it returns to 0")
+	assert.Equal(t, 0.0, v)
+
+	var nilMetrics *Metrics
+	assert.NotPanics(t, func() { nilMetrics.SetUtilsReplicasDegradedInstances(1) })
+}
+
+// TestDestroyUnregistersTheDegradedGaugeFromItsRegistry checks that Destroy removes the gauge from the registry it was
+// registered with, not only from the default registry.
+func TestDestroyUnregistersTheDegradedGaugeFromItsRegistry(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewDefaultMetrics("nca-123", "test-cluster", "test-group", "v1.0.0", WithRegisterer(reg))
+	exported := func() bool {
+		mfs, err := reg.Gather()
+		require.NoError(t, err)
+		for _, mf := range mfs {
+			if mf.GetName() == UtilsReplicasDegradedInstancesMetricName {
+				return true
+			}
+		}
+		return false
+	}
+	require.True(t, exported(), "registered with the custom registry")
+	m.Destroy()
+	assert.False(t, exported(), "Destroy unregisters it from that registry")
+}
+
+// TestDestroyWithoutARegistererDoesNotPanic checks that metrics built with a nil registerer, which registers nothing,
+// can be destroyed.
+func TestDestroyWithoutARegistererDoesNotPanic(t *testing.T) {
+	m := NewDefaultMetrics("nca-123", "test-cluster", "test-group", "v1.0.0", WithRegisterer(nil))
+	assert.NotPanics(t, m.Destroy)
+}
