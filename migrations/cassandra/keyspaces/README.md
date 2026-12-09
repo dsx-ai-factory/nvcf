@@ -49,11 +49,11 @@ version recorded for the keyspace.
 
 ### API Keys
 
-API Keys migrations extend the deployed schema in order. Migration
+The API Keys baseline includes the M1 management indexes, owner-status tables,
+and bulk-operation table for fresh installations. Migration
 [`05_add_multi_tenant_schema.up.sql`](api_keys_api/05_add_multi_tenant_schema.up.sql)
-adds indexes to the account-aware key table from migration 04 and creates tables
-for owner statuses and bulk operations. Existing key rows stay in their current
-tables.
+adds the same schema to existing clusters. Existing key rows stay in their
+current tables.
 
 ### Upstream vs. Our Values
 

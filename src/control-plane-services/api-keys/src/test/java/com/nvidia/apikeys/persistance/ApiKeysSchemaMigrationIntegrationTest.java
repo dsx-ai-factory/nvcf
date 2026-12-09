@@ -48,7 +48,7 @@ class ApiKeysSchemaMigrationIntegrationTest {
         session.execute("CREATE KEYSPACE " + keyspace + " WITH replication = "
                 + "{'class': 'SimpleStrategy', 'replication_factor': 1}");
         try {
-            applyMigration(session, keyspace, "03_init_tables.up.sql");
+            applyMigration(session, keyspace, "m0_init_tables.cql");
             applyMigration(session, keyspace, "04_add_nca_id_and_keys_by_account.up.sql");
             session.execute("INSERT INTO " + keyspace + ".keys (api_key_hash, nca_id, status, key_details)"
                     + " VALUES ('existing-hash', 'account-a', 'ACTIVE', 'existing-details')");
@@ -74,6 +74,27 @@ class ApiKeysSchemaMigrationIntegrationTest {
                     + " AND issuer_service_id = 'service-a' AND key_id = 'key-a'").all())
                     .extracting(row -> row.getString("nca_id"), row -> row.getString("key_status"))
                     .containsExactly(tuple("account-a", "ACTIVE"));
+        } finally {
+            session.execute("DROP KEYSPACE " + keyspace);
+        }
+    }
+
+    @Test
+    void deploymentBaselineSupportsM1BeforeLaterMigrationsRun() throws IOException {
+        Session session = IntegrationTestConfiguration.CQL_SESSION;
+        var keyspace = "api_keys_test_" + UUID.randomUUID().toString().replace("-", "");
+        session.execute("CREATE KEYSPACE " + keyspace + " WITH replication = "
+                + "{'class': 'SimpleStrategy', 'replication_factor': 1}");
+        try {
+            applyMigration(session, keyspace, "03_init_tables.up.sql");
+            insertManagementKeys(session, keyspace);
+            awaitIndexedQueries(() -> assertManagementQueries(session, keyspace));
+            assertOwnerStatusesDiscoverable(session, keyspace);
+            assertBulkOperationCanBeStored(session, keyspace);
+
+            applyMigration(session, keyspace, "04_add_nca_id_and_keys_by_account.up.sql");
+            applyMigration(session, keyspace, M1_MIGRATION);
+            assertManagementQueries(session, keyspace);
         } finally {
             session.execute("DROP KEYSPACE " + keyspace);
         }
@@ -182,7 +203,7 @@ class ApiKeysSchemaMigrationIntegrationTest {
             throws IOException {
         try (var resource = ApiKeysSchemaMigrationIntegrationTest.class
                 .getResourceAsStream("/api_keys_api/" + filename)) {
-            assertThat(resource).as("Deployment migration %s", filename).isNotNull();
+            assertThat(resource).as("Schema resource %s", filename).isNotNull();
             var cql = new String(resource.readAllBytes(), StandardCharsets.UTF_8)
                     .replace("api_keys_api.", keyspace + ".");
             for (String statement : cql.replaceAll("(?m)--.*$", "").split(";")) {
