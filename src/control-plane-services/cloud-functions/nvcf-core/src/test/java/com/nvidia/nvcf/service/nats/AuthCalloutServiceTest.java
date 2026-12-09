@@ -29,10 +29,15 @@ import com.nvidia.nvcf.service.nats.AuthCalloutService.AuthCalloutPluginRequest;
 import com.nvidia.nvcf.service.token.GrpcTokenService;
 import com.nvidia.nvcf.service.token.GrpcTokenService.NvcfIssuedToken;
 import com.nvidia.nvcf.service.token.GrpcTokenService.NvcfIssuedToken.TokenType;
+import io.nats.jwt.UserClaim;
 import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import tools.jackson.databind.json.JsonMapper;
@@ -42,6 +47,7 @@ class AuthCalloutServiceTest {
 
     private static final JsonMapper OBJECT_MAPPER = new JsonMapper();
     private static final String VALID_PAYLOAD = "valid-worker-token";
+    private static final UUID OTHER_VERSION_ID = UUID.randomUUID();
 
     @Mock
     private GrpcTokenService grpcTokenService;
@@ -136,6 +142,121 @@ class AuthCalloutServiceTest {
         assertThatThrownBy(() -> authCalloutService.validateWebhookPlugin(
                 API_USER_ACCOUNT, "webhook", VALID_PAYLOAD))
                 .isInstanceOf(ForbiddenException.class);
+    }
+
+    @Test
+    void scopedWorkerPermissionsAllowOnlyOwnRequestQueues() {
+        natsProperties.setAuthCalloutScopedWorkerPermissions(true);
+        natsProperties.setRegion("us-east");
+        natsProperties.setSecondaryRegions(List.of("eu-west"));
+        when(grpcTokenService.validateToken(VALID_PAYLOAD, TokenType.WORKER)).thenReturn(
+                workerToken());
+
+        var claim = authCalloutService.validateWebhookPlugin(API_USER_ACCOUNT, "webhook",
+                                                             VALID_PAYLOAD).userClaim();
+
+        for (var region : List.of("us-east", "eu-west")) {
+            var own = "rq_" + region + "_" + TEST_VERSION_ID_1;
+            var other = "rq_" + region + "_" + OTHER_VERSION_ID;
+            assertThat(allowed(claim, "$JS.API.CONSUMER.MSG.NEXT." + own + "." + own + "_workers"))
+                    .isTrue();
+            assertThat(allowed(claim, "$JS.API.CONSUMER.INFO." + own + "." + own + "_workers"))
+                    .isTrue();
+            assertThat(allowed(claim, "$JS.ACK." + own + "." + own + "_workers.1.2.3.4.5"))
+                    .isTrue();
+            assertThat(allowed(claim,
+                               "$JS.ACK._.hash." + own + "." + own + "_workers.1.2.3.4.5"))
+                    .isTrue();
+            assertThat(allowed(claim,
+                               "$JS.API.STREAM.PURGE.stateful_session_lookup_" + region))
+                    .isTrue();
+
+            assertThat(allowed(claim,
+                               "$JS.API.CONSUMER.MSG.NEXT." + other + "." + other + "_workers"))
+                    .isFalse();
+            assertThat(allowed(claim, "$JS.API.CONSUMER.INFO." + other + "." + other + "_workers"))
+                    .isFalse();
+            assertThat(allowed(claim, "$JS.ACK." + other + "." + other + "_workers.1.2.3.4.5"))
+                    .isFalse();
+            assertThat(allowed(claim,
+                               "$JS.ACK._.hash." + other + "." + other + "_workers.1.2.3.4.5"))
+                    .isFalse();
+            assertThat(allowed(claim, "$JS.API.STREAM.PURGE." + other)).isFalse();
+            assertThat(allowed(claim, "$JS.API.STREAM.PURGE." + own)).isFalse();
+            assertThat(allowed(claim, "$JS.API.STREAM.INFO." + other)).isFalse();
+        }
+        assertThat(allowed(claim, "rq.us-east." + TEST_VERSION_ID_1 + ".request")).isTrue();
+        assertThat(allowed(claim, "rq.us-east." + OTHER_VERSION_ID + ".request")).isFalse();
+        assertThat(allowed(claim, "_INBOX.reply")).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"us.east", "us-*", "us>", "us east", ""})
+    void scopedWorkerPermissionsRejectRegionsThatAreNotSingleSubjectTokens(String region) {
+        natsProperties.setAuthCalloutScopedWorkerPermissions(true);
+        natsProperties.setRegion("us-east");
+        natsProperties.setSecondaryRegions(List.of(region));
+        when(grpcTokenService.validateToken(VALID_PAYLOAD, TokenType.WORKER)).thenReturn(
+                workerToken());
+
+        assertThatThrownBy(() -> authCalloutService.validateWebhookPlugin(
+                API_USER_ACCOUNT, "webhook", VALID_PAYLOAD))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void subjectMatcherFollowsNatsWildcardRules() {
+        // jnats has no public subject matcher, so the test helper mirrors nats-server rules.
+        assertThat(matches("a.*.c", "a.b.c")).isTrue();
+        assertThat(matches("a.*", "a.b.c")).isFalse();
+        assertThat(matches("a.>", "a.b.c")).isTrue();
+        assertThat(matches("a.>", "a")).isFalse();
+        assertThat(matches("a.b", "a.b.c")).isFalse();
+        assertThat(matches("rq_*_x", "rq_us_x")).isFalse();
+    }
+
+    @Test
+    void workerPermissionsKeepTheLegacySubjectsByDefault() {
+        when(grpcTokenService.validateToken(VALID_PAYLOAD, TokenType.WORKER)).thenReturn(
+                workerToken());
+
+        var claim = authCalloutService.validateWebhookPlugin(API_USER_ACCOUNT, "webhook",
+                                                             VALID_PAYLOAD).userClaim();
+
+        assertThat(claim.pub.allow).contains(
+                "$JS.API.STREAM.INFO.*",
+                "rq_polling.*",
+                "$JS.API.STREAM.PURGE.*",
+                "$JS.API.CONSUMER.INFO.>",
+                "$JS.API.CONSUMER.MSG.NEXT.*.*",
+                "$JS.ACK.>",
+                "_INBOX.>");
+        assertThat(claim.sub.allow).isEqualTo(claim.pub.allow);
+    }
+
+    // NATS subject matching: "*" matches one token, ">" matches one or more trailing tokens.
+    private static boolean allowed(UserClaim claim, String subject) {
+        var pubAllowed = claim.pub.allow.stream().anyMatch(pattern -> matches(pattern, subject));
+        var subAllowed = claim.sub.allow.stream().anyMatch(pattern -> matches(pattern, subject));
+        assertThat(subAllowed).isEqualTo(pubAllowed);
+        return pubAllowed;
+    }
+
+    private static boolean matches(String pattern, String subject) {
+        var patternTokens = pattern.split("\\.");
+        var subjectTokens = subject.split("\\.");
+        for (int i = 0; i < patternTokens.length; i++) {
+            if (patternTokens[i].equals(">")) {
+                return subjectTokens.length > i;
+            }
+            if (i >= subjectTokens.length) {
+                return false;
+            }
+            if (!patternTokens[i].equals("*") && !patternTokens[i].equals(subjectTokens[i])) {
+                return false;
+            }
+        }
+        return patternTokens.length == subjectTokens.length;
     }
 
     // --- AuthCalloutPluginRequest ---

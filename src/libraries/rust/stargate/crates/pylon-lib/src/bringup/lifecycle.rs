@@ -121,15 +121,16 @@ impl CanaryProbe<'_> {
 /// closed by the server just as the next canary reuses it. A fresh connection
 /// per probe keeps that race from failing the canary. The connect timeout is
 /// shorter than the canary timeout so a connection that cannot be established
-/// surfaces as a connect error instead of an inconclusive timeout.
+/// surfaces as a connect error instead of an inconclusive timeout. Redirects
+/// follow the upstream same-origin policy, including in the fallback client.
 pub(super) fn canary_http_client(canary_timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::upstream_url::upstream_http_client_builder()
         .pool_max_idle_per_host(0)
         .connect_timeout(canary_timeout / 2)
         .build()
         .unwrap_or_else(|error| {
             tracing::warn!(error = %error, "failed to build canary HTTP client; using defaults");
-            reqwest::Client::new()
+            crate::upstream_url::upstream_http_client()
         })
 }
 

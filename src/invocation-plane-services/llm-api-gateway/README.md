@@ -330,6 +330,15 @@ Useful overrides:
 
 ## Metrics
 
+`llm_api_gateway_caller_request_ids_replaced_total` counts caller request IDs
+replaced by this gateway, with `reason="too_long"` or
+`reason="invalid_character"`. Both series start at zero. Missing and empty IDs
+generate UUIDs without incrementing the counter. Valid IDs are retained and do
+not increment it. When Vanity replaces an ID, LLM accepts the generated UUID;
+only Vanity counts that replacement. Direct requests to LLM are counted there.
+Only the first `X-Request-Id` header value is checked. This counter has no
+`function_id` label.
+
 Request-facing metrics include a `function_id` label. The value comes from the
 request routing key. Requests without a function, such as health checks, use
 `function_id="none"`.

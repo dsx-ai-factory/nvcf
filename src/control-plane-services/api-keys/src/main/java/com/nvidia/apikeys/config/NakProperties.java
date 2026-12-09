@@ -39,7 +39,7 @@ import org.springframework.validation.annotation.Validated;
 @AllArgsConstructor
 @Configuration
 @Validated
-@ConfigurationProperties(prefix = "apikeys", ignoreUnknownFields = false)
+@ConfigurationProperties(prefix = "apikeys", ignoreUnknownFields = true)
 public class NakProperties {
 
     // service metadata
@@ -51,6 +51,9 @@ public class NakProperties {
     // the service id that policies must carry in their `aud` claim.
     @NotEmpty
     private Map<String, String> serviceIdMap;
+
+    // Canonical service id to its legacy id. Merged into the matching registration as an alias.
+    private Map<String, String> legacyServiceIds;
 
     // Must equal the rule in nvcf-core's default nvcf.api-keys.account-rate-limit-evaluation-uri.
     @Builder.Default
@@ -72,4 +75,14 @@ public class NakProperties {
     @NotNull
     @NestedConfigurationProperty
     private EncryptedModelConverterProperties encryptedModelConverter;
+
+    @Valid
+    @NestedConfigurationProperty
+    @Builder.Default
+    private SchedulerProperties scheduler = new SchedulerProperties();
+
+    @Data
+    public static class SchedulerProperties {
+        private boolean enabled = true;
+    }
 }

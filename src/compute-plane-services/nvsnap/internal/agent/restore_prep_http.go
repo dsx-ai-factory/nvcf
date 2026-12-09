@@ -55,6 +55,13 @@ func (a *Agent) startRestorePrepHandler(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "restore-prep manager not initialized", http.StatusServiceUnavailable)
 		return
 	}
+	if why := a.overlayScopeMismatch(r.Context(), req.PodUID, req.CaptureHash); why != "" {
+		if a.log != nil {
+			a.log.WithField("pod", req.PodUID).WithField("reason", why).Warn("restore prep refused")
+		}
+		http.Error(w, "restore prep refused: "+why, http.StatusForbidden)
+		return
+	}
 	status := a.prepJobs.Start(r.Context(), req)
 	respondJSON(w, http.StatusAccepted, status)
 }
