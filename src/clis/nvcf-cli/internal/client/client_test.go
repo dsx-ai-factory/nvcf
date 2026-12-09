@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nvcf-cli/internal/state"
@@ -2651,4 +2652,314 @@ func TestInvocationURLValidationAndTrailingSlash(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccountAndSecretWriteHTTPContracts(t *testing.T) {
+	calls := []struct {
+		name, method, path string
+		success            int
+		call               func(context.Context, *Client) error
+	}{
+		{"create account", "POST", "/v2/nvcf/accounts/client-id", 200, func(ctx context.Context, c *Client) error {
+			got, err := c.CreateAccount(ctx, &CreateAccountRequest{Name: "fixture", AdminClientId: "client-id"})
+			if err == nil && got.Account.NcaId != "account-id" {
+				return errors.New("incorrect created account")
+			}
+			return err
+		}},
+		{"delete account", "DELETE", "/v2/nvcf/accounts/account-id", 204, func(ctx context.Context, c *Client) error { return c.DeleteAccount(ctx, "account-id") }},
+		{"function secrets", "PUT", "/v2/nvcf/secrets/functions/fid/versions/vid", 200, func(ctx context.Context, c *Client) error {
+			return c.UpdateFunctionSecrets(ctx, "fid", "vid", map[string]string{"key": "fixture"})
+		}},
+		{"telemetry secrets", "PUT", "/v2/nvcf/secrets/telemetries/tid", 204, func(ctx context.Context, c *Client) error {
+			return c.UpdateTelemetrySecrets(ctx, "tid", map[string]string{"key": "fixture"})
+		}},
+		{"admin function secrets", "PUT", "/v2/nvcf/accounts/aid/secrets/functions/fid/versions/vid", 204, func(ctx context.Context, c *Client) error {
+			return c.UpdateFunctionSecretsAdmin(ctx, "aid", "fid", "vid", map[string]string{"key": "fixture"})
+		}},
+		{"admin telemetry secrets", "PUT", "/v2/nvcf/accounts/aid/secrets/telemetries/tid", 200, func(ctx context.Context, c *Client) error {
+			return c.UpdateTelemetrySecretsAdmin(ctx, "aid", "tid", map[string]string{"key": "fixture"})
+		}},
+	}
+	for _, entry := range calls {
+		for _, mode := range []string{"success", "rejected", "cancelled"} {
+			t.Run(entry.name+"/"+mode, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method != entry.method || r.URL.Path != entry.path {
+						t.Errorf("request %s %s, want %s %s", r.Method, r.URL.Path, entry.method, entry.path)
+					}
+					if mode == "rejected" {
+						w.WriteHeader(403)
+						_, _ = io.WriteString(w, "fixture denied")
+						return
+					}
+					w.WriteHeader(entry.success)
+					if entry.success != 204 {
+						_, _ = io.WriteString(w, `{"account":{"ncaId":"account-id"}}`)
+					}
+				}))
+				defer server.Close()
+				c, err := NewClient(&Config{AuthType: AuthTypeBearer, Token: "fixture-admin-token", APIKey: "fixture-api-key", BaseHTTPURL: server.URL, BaseGRPCURL: server.Listener.Addr().String(), DefaultTimeout: time.Second})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if mode == "cancelled" {
+					cancel()
+				}
+				err = entry.call(ctx, c)
+				if mode == "success" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if err == nil {
+					t.Fatal("expected write error")
+				}
+			})
+		}
+	}
+	t.Run("invalid create response", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{") }))
+		defer server.Close()
+		c, err := NewClient(&Config{AuthType: AuthTypeBearer, Token: "fixture-admin-token", BaseHTTPURL: server.URL, BaseGRPCURL: server.Listener.Addr().String(), DefaultTimeout: time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		_, err = c.CreateAccount(context.Background(), &CreateAccountRequest{AdminClientId: "fixture"})
+		if err == nil || !strings.Contains(err.Error(), "decode") {
+			t.Fatalf("expected decode failure, got %v", err)
+		}
+	})
+}
+
+func TestSingleAPIKeyDebugTransportUsesLocalHostOverride(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		if request.Host != "fixture.example.test" {
+			t.Errorf("Host = %q", request.Host)
+		}
+		if request.Header.Get("Authorization") != "Bearer fixture-api-key" {
+			t.Error("API key was not applied")
+		}
+		_, _ = io.WriteString(w, `{"functions":[]}`)
+	}))
+	defer server.Close()
+	c, err := NewClient(&Config{AuthType: AuthTypeBearer, APIKey: "fixture-api-key", Debug: true, APIHost: "fixture.example.test", BaseHTTPURL: server.URL, BaseGRPCURL: server.Listener.Addr().String(), DefaultTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got, err := c.ListFunctions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Functions) != 0 {
+		t.Fatalf("unexpected functions: %+v", got)
+	}
+}
+
+func TestManagementClientsRejectCancelledAndMalformedResponses(t *testing.T) {
+	cases := []struct {
+		name string
+		call func(context.Context, *Client) error
+	}{
+		{"accounts", func(ctx context.Context, c *Client) error { _, err := c.ListAccounts(ctx); return err }},
+		{"account update", func(ctx context.Context, c *Client) error {
+			_, err := c.UpdateAccount(ctx, "fixture", &AccountUpdateRequest{Name: "fixture"})
+			return err
+		}},
+		{"function queues", func(ctx context.Context, c *Client) error {
+			_, err := c.GetFunctionQueueDetails(ctx, "account", "function")
+			return err
+		}},
+		{"version queues", func(ctx context.Context, c *Client) error {
+			_, err := c.GetFunctionVersionQueueDetails(ctx, "account", "function", "version")
+			return err
+		}},
+		{"registry list", func(ctx context.Context, c *Client) error {
+			_, err := c.ListRegistryCredentials(ctx, nil, nil)
+			return err
+		}},
+		{"registry create", func(ctx context.Context, c *Client) error {
+			_, err := c.AddRegistryCredential(ctx, &AddRegistryCredentialRequest{})
+			return err
+		}},
+		{"registry get", func(ctx context.Context, c *Client) error {
+			_, err := c.GetRegistryCredential(ctx, "fixture")
+			return err
+		}},
+		{"registry update", func(ctx context.Context, c *Client) error {
+			_, err := c.UpdateRegistryCredential(ctx, "fixture", &UpdateRegistryCredentialRequest{})
+			return err
+		}},
+		{"recognized registries", func(ctx context.Context, c *Client) error { _, err := c.ListRecognizedRegistries(ctx); return err }},
+		{"telemetry list", func(ctx context.Context, c *Client) error { _, err := c.ListTelemetries(ctx); return err }},
+		{"telemetry create", func(ctx context.Context, c *Client) error {
+			_, err := c.CreateTelemetry(ctx, &TelemetryRequest{})
+			return err
+		}},
+		{"telemetry get", func(ctx context.Context, c *Client) error { _, err := c.GetTelemetry(ctx, "fixture"); return err }},
+		{"function get", func(ctx context.Context, c *Client) error {
+			_, err := c.GetFunction(ctx, "function", "version")
+			return err
+		}},
+		{"function list", func(ctx context.Context, c *Client) error { _, err := c.ListFunctions(ctx); return err }},
+		{"function versions", func(ctx context.Context, c *Client) error {
+			_, err := c.ListFunctionVersions(ctx, "fixture")
+			return err
+		}},
+		{"deployment get", func(ctx context.Context, c *Client) error {
+			_, err := c.GetDeployment(ctx, "function", "version")
+			return err
+		}},
+	}
+	for _, row := range cases {
+		for _, mode := range []string{"cancelled", "forbidden", "invalid JSON"} {
+			t.Run(row.name+"/"+mode, func(t *testing.T) {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if mode == "cancelled" {
+						t.Error("cancelled request reached the server")
+					}
+					if mode == "forbidden" {
+						w.WriteHeader(http.StatusForbidden)
+					}
+					_, _ = io.WriteString(w, "{")
+				}))
+				defer server.Close()
+				c, err := NewClient(&Config{AuthType: AuthTypeBearer, APIKey: "fixture-key", Token: "fixture-admin", BaseHTTPURL: server.URL, BaseGRPCURL: server.Listener.Addr().String(), DefaultTimeout: time.Second})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if mode == "cancelled" {
+					cancel()
+				}
+				err = row.call(ctx, c)
+				if err == nil {
+					t.Fatal("malformed or cancelled response was accepted")
+				}
+				if mode == "forbidden" && !strings.Contains(err.Error(), "403") {
+					t.Fatalf("missing HTTP status: %v", err)
+				}
+				if mode == "cancelled" && !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancellation lost: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestDeploymentPollingUsesBoundedTimeoutAndCancellation(t *testing.T) {
+	for _, status := range []string{"ACTIVE", "FAILED", "DEPLOYING", "UNKNOWN"} {
+		t.Run(status, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &collectionResponseTransport{status: 200, body: `{"function":{"status":"` + status + `"}}`}
+				c := &Client{config: &Config{Debug: true}, baseURL: "http://fixture.example.test", httpClient: &http.Client{Transport: transport}}
+				err := c.WaitForFunctionDeployment(context.Background(), "function", "version", 1)
+				if status == "ACTIVE" {
+					if err != nil {
+						t.Fatal(err)
+					}
+				} else if err == nil {
+					t.Fatal("non-active deployment unexpectedly succeeded")
+				}
+				if status == "DEPLOYING" || status == "UNKNOWN" {
+					if !strings.Contains(err.Error(), "timed out") {
+						t.Fatalf("expected bounded timeout, got %v", err)
+					}
+				}
+			})
+		})
+	}
+	c := &Client{config: &Config{}, baseURL: "http://fixture.example.test", httpClient: &http.Client{Transport: &collectionResponseTransport{status: 403, body: "denied"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.WaitForFunctionDeployment(ctx, "function", "version", 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancellation lost: %v", err)
+	}
+	if err := c.WaitForFunctionDeployment(context.Background(), "function", "version", 1); err == nil {
+		t.Fatal("lookup failure unexpectedly succeeded")
+	}
+}
+
+func TestClientConfigurationDebugStateFallbackAndCorruptState(t *testing.T) {
+	settings, previousState := viper.AllSettings(), state.DefaultStateManager
+	viper.Reset()
+	t.Cleanup(func() {
+		viper.Reset()
+		for key, value := range settings {
+			viper.Set(key, value)
+		}
+		state.DefaultStateManager = previousState
+	})
+	t.Setenv("HOME", t.TempDir())
+	state.DefaultStateManager = state.NewStateManager()
+	state.DefaultStateManager.SetTokens("fixture-admin-token", "fixture-api-key", time.Now().Add(time.Hour), time.Now().Add(time.Hour))
+	if err := state.DefaultStateManager.Save(); err != nil {
+		t.Fatal(err)
+	}
+	viper.Set("debug", true)
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Token != "fixture-admin-token" || cfg.APIKey != "fixture-api-key" {
+		t.Fatalf("state fallback lost: %+v", cfg)
+	}
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".nvcf-cli.state"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(); err != nil {
+		t.Fatalf("corrupt state must not discard configured fallback: %v", err)
+	}
+	if _, err := LoadConfigWithoutAuth(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClientRequestConstructionErrorsAndAccessors(t *testing.T) {
+	c := &Client{baseURL: "://invalid", config: &Config{}, httpClient: &http.Client{}}
+	if _, err := c.makeRequest(context.Background(), "GET", "/fixture", nil); err == nil {
+		t.Fatal("invalid URL accepted")
+	}
+	if _, err := c.makeRequest(context.Background(), "POST", "/fixture", make(chan int)); err == nil {
+		t.Fatal("unsupported JSON body accepted")
+	}
+	if _, err := c.makeICMSRequest(context.Background(), "POST", "http://fixture.example.test", "/fixture", make(chan int)); err == nil {
+		t.Fatal("unsupported ICMS body accepted")
+	}
+	if _, err := c.makeICMSRequest(context.Background(), "GET", "://invalid", "/fixture", nil); err == nil {
+		t.Fatal("invalid ICMS URL accepted")
+	}
+	c.config.BaseNVCTURL = "://invalid"
+	if _, err := c.makeNVCTRequest(context.Background(), "GET", "/fixture", nil); err == nil {
+		t.Fatal("invalid task URL accepted")
+	}
+	if _, err := c.makeNVCTRequest(context.Background(), "POST", "/fixture", make(chan int)); err == nil {
+		t.Fatal("unsupported task body accepted")
+	}
+	if c.GetHTTPClient() != c.httpClient || c.GetGRPCConn() != nil {
+		t.Error("client accessors returned incorrect connections")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := llmInvocationHostname("invocation.example.test"); got != "llm.invocation.example.test" {
+		t.Fatalf("LLM hostname = %s", got)
+	}
+	if got := llmInvocationHostname("llm.example.test"); got != "llm.example.test" {
+		t.Fatalf("LLM hostname = %s", got)
+	}
+	if _, err := NewClient(&Config{AuthType: AuthType("unsupported")}); err == nil {
+		t.Fatal("unsupported authentication accepted")
+	}
+	oauthClient, err := NewClient(&Config{AuthType: AuthTypeOAuth2, OAuth2ClientID: "fixture", OAuth2ClientSecret: "fixture", OAuth2TokenEndpoint: "http://127.0.0.1:1", APIHost: "fixture.example.test", BaseHTTPURL: "http://127.0.0.1:1", BaseGRPCURL: "127.0.0.1:1", Debug: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oauthClient.Close()
 }

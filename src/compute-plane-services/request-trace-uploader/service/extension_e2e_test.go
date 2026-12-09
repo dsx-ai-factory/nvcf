@@ -225,6 +225,10 @@ func TestNewUploaderRejectsAnExtensionItCannotRun(t *testing.T) {
 		{"a side prefix that extends the segment prefix", service.Extension{SidePrefixes: []string{config.DefaultSegmentPrefix + ".side"}}},
 		{"a side prefix with a path", service.Extension{SidePrefixes: []string{"a/b"}}},
 		{"the same side prefix twice", service.Extension{SidePrefixes: []string{"side", "side"}}},
+		{"ungated paths without a handler", service.Extension{UngatedPaths: []string{"/callback"}}},
+		{"an ungated path not starting with a slash", service.Extension{Addr: "127.0.0.1:0", Handler: handler, UngatedPaths: []string{"callback"}}},
+		{"an empty ungated path", service.Extension{Addr: "127.0.0.1:0", Handler: handler, UngatedPaths: []string{""}}},
+		{"the same ungated path twice", service.Extension{Addr: "127.0.0.1:0", Handler: handler, UngatedPaths: []string{"/callback", "/callback"}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -264,6 +268,25 @@ func blockedPost(t *testing.T, url string) <-chan error {
 	return result
 }
 
+// forEachGateMode runs a test of the gated paths' stop as it is, and again
+// beside an ungated path, which keeps the listener serving past the gated
+// requests' deadline, so they are stopped apart from it.
+func forEachGateMode(t *testing.T, run func(t *testing.T, ungated []string)) {
+	forEachGateModeNamed(t, "", run)
+}
+
+func forEachGateModeNamed(t *testing.T, name string, run func(t *testing.T, ungated []string)) {
+	for _, mode := range []struct {
+		name    string
+		ungated []string
+	}{
+		{"all paths gated", nil},
+		{"beside an ungated path", []string{"/elsewhere"}},
+	} {
+		t.Run(strings.TrimPrefix(name+"/"+mode.name, "/"), func(t *testing.T) { run(t, mode.ungated) })
+	}
+}
+
 func stuckHandler(started *atomic.Bool, release <-chan struct{}) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
@@ -276,39 +299,41 @@ func stuckHandler(started *atomic.Bool, release <-chan struct{}) http.Handler {
 // A request still running when the drain runs out is cut off: Run returns
 // within the drain and the request does not outlive it.
 func TestAnExtensionRequestStuckPastTheDrainIsCutOff(t *testing.T) {
-	spool, _ := spoolWith(t)
-	var started atomic.Bool
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	health, base := listen(t)
-	extra, extraURL := listen(t)
-	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
-		Listener: health, ExtraListener: extra,
-		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: stuckHandler(&started, release)},
-	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	exited := make(chan struct{})
-	go func() { defer close(exited); done <- uploader.Run(ctx) }()
-	// Stop Run and wait for it even when the test fails before it does.
-	t.Cleanup(func() { cancel(); <-exited })
-	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
-	posted := blockedPost(t, extraURL+"/hook")
-	waitFor(t, "the request to start", started.Load)
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Run did not return after the drain timeout")
-	}
-	select {
-	case err := <-posted:
-		if err == nil {
-			t.Fatal("the stuck request got a response, want its connection closed")
+	forEachGateMode(t, func(t *testing.T, ungated []string) {
+		spool, _ := spoolWith(t)
+		var started atomic.Bool
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		health, base := listen(t)
+		extra, extraURL := listen(t)
+		uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+			Listener: health, ExtraListener: extra,
+			Extension: service.Extension{Addr: "127.0.0.1:0", UngatedPaths: ungated, Handler: stuckHandler(&started, release)},
+		}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "1s"})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		exited := make(chan struct{})
+		go func() { defer close(exited); done <- uploader.Run(ctx) }()
+		// Stop Run and wait for it even when the test fails before it does.
+		t.Cleanup(func() { cancel(); <-exited })
+		waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+		posted := blockedPost(t, extraURL+"/hook")
+		waitFor(t, "the request to start", started.Load)
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Run did not return after the drain timeout")
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the stuck request is still open after Run returned")
-	}
+		select {
+		case err := <-posted:
+			if err == nil {
+				t.Fatal("the stuck request got a response, want its connection closed")
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("the stuck request is still open after Run returned")
+		}
+	})
 }
 
 // While another uploader holds the spool, nothing would flush what the
@@ -473,45 +498,51 @@ func statusAfterHalfClose(t *testing.T, baseURL, path string) int {
 // A handler cut off at the drain timeout gets a short grace to return once
 // its request's context ends, so what it adds lands before the final flush.
 func TestACutOffHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
-	spool, _ := spoolWith(t)
-	log := &eventLog{}
-	task := &spoolTask{log: log}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
-		log.add("post-start")
-		<-r.Context().Done()
-		time.Sleep(300 * time.Millisecond)
-		log.add("handler-done")
-	})
-	metrics := newMetrics(t)
-	health, base := listen(t)
-	extra, extraURL := listen(t)
-	uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
-		Metrics: metrics, Listener: health, ExtraListener: extra,
-		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task},
-	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	exited := make(chan struct{})
-	go func() { defer close(exited); done <- uploader.Run(ctx) }()
-	// Stop Run and wait for it even when the test fails before it does.
-	t.Cleanup(func() { cancel(); <-exited })
-	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
-	posted := blockedPost(t, extraURL+"/hook")
-	waitFor(t, "the request to start", func() bool { return log.count("post-start") == 1 })
-	cancel()
-	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run() error = %v", err)
-	}
-	<-posted
-	events := log.all()
-	if handler, final := lastIndex(events, "handler-done"), lastIndex(events, "flush"); handler < 0 || handler > final {
-		t.Fatalf("events = %v, want the cut-off handler to finish before the final flush", events)
-	}
-	// Its connection was closed before it wrote anything: no response.
-	waitFor(t, "the cut-off request to be counted", func() bool {
-		got, _ := metrics.Value(telemetry.ExtraListenerRequests, telemetry.Labels{"status": "error"})
-		return got == 1
+	forEachGateMode(t, func(t *testing.T, ungated []string) {
+		spool, _ := spoolWith(t)
+		log := &eventLog{}
+		task := &spoolTask{log: log}
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+			log.add("post-start")
+			<-r.Context().Done()
+			time.Sleep(300 * time.Millisecond)
+			log.add("handler-done")
+		})
+		metrics := newMetrics(t)
+		health, base := listen(t)
+		extra, extraURL := listen(t)
+		uploader := newUploader(t, spool, backendtest.NewFake(), service.Options{
+			Metrics: metrics, Listener: health, ExtraListener: extra,
+			Extension: service.Extension{Addr: "127.0.0.1:0", UngatedPaths: ungated, Handler: mux, Spool: task},
+		}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		exited := make(chan struct{})
+		go func() { defer close(exited); done <- uploader.Run(ctx) }()
+		// Stop Run and wait for it even when the test fails before it does.
+		t.Cleanup(func() { cancel(); <-exited })
+		waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+		posted := blockedPost(t, extraURL+"/hook")
+		waitFor(t, "the request to start", func() bool { return log.count("post-start") == 1 })
+		cancel()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v", err)
+		}
+		// Its connection was closed at the cutoff, so the implicit 200 of a
+		// handler that wrote nothing never reaches the client.
+		if err := <-posted; err == nil {
+			t.Error("the cut-off request got a response, want its connection closed")
+		}
+		events := log.all()
+		if handler, final := lastIndex(events, "handler-done"), lastIndex(events, "flush"); handler < 0 || handler > final {
+			t.Fatalf("events = %v, want the cut-off handler to finish before the final flush", events)
+		}
+		// Its connection was closed before it wrote anything: no response.
+		waitFor(t, "the cut-off request to be counted", func() bool {
+			got, _ := metrics.Value(telemetry.ExtraListenerRequests, telemetry.Labels{"status": "error"})
+			return got == 1
+		})
 	})
 }
 
@@ -1025,52 +1056,54 @@ func TestAStuckPeriodicFlushLeavesTheFinalFlushItsTime(t *testing.T) {
 // drain: what that handler queues once its context ends is still flushed
 // and exported in the drain.
 func TestAHijackedHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
-	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
-	task := &queueTask{dir: spool.Dir}
-	var hijacked atomic.Bool
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
-		conn, _, err := http.NewResponseController(w).Hijack()
-		if err != nil {
-			http.Error(w, "no hijack", http.StatusInternalServerError)
-			return
+	forEachGateMode(t, func(t *testing.T, ungated []string) {
+		spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+		task := &queueTask{dir: spool.Dir}
+		var hijacked atomic.Bool
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /hook", func(w http.ResponseWriter, r *http.Request) {
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				http.Error(w, "no hijack", http.StatusInternalServerError)
+				return
+			}
+			defer conn.Close()
+			hijacked.Store(true)
+			<-r.Context().Done()
+			time.Sleep(200 * time.Millisecond)
+			task.add(uploadertest.RequestEnd("hijacked-record", 2))
+		})
+		fake := backendtest.NewFake()
+		fake.SetCapabilities(backend.Capabilities{
+			AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
+			Exports:         true,
+			MaxBatchFiles:   16,
+		})
+		exporter := newCapture(t, fake)
+		health, base := listen(t)
+		extra, extraURL := listen(t)
+		uploader := newUploader(t, spool, exporter, service.Options{
+			Listener: health, ExtraListener: extra,
+			Extension: service.Extension{Addr: "127.0.0.1:0", UngatedPaths: ungated, Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+		}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		exited := make(chan struct{})
+		go func() { defer close(exited); done <- uploader.Run(ctx) }()
+		// Stop Run and wait for it even when the test fails before it does.
+		t.Cleanup(func() { cancel(); <-exited })
+		waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
+		posted := blockedPost(t, extraURL+"/hook")
+		waitFor(t, "the handler to take its connection over", hijacked.Load)
+		cancel()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v", err)
 		}
-		defer conn.Close()
-		hijacked.Store(true)
-		<-r.Context().Done()
-		time.Sleep(200 * time.Millisecond)
-		task.add(uploadertest.RequestEnd("hijacked-record", 2))
+		<-posted
+		if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"hijacked-record"`) }) {
+			t.Error("what the hijacked handler queued on cancellation was not exported in the drain")
+		}
 	})
-	fake := backendtest.NewFake()
-	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
-	})
-	exporter := newCapture(t, fake)
-	health, base := listen(t)
-	extra, extraURL := listen(t)
-	uploader := newUploader(t, spool, exporter, service.Options{
-		Listener: health, ExtraListener: extra,
-		Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
-	}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "4s"})
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	exited := make(chan struct{})
-	go func() { defer close(exited); done <- uploader.Run(ctx) }()
-	// Stop Run and wait for it even when the test fails before it does.
-	t.Cleanup(func() { cancel(); <-exited })
-	waitFor(t, "readiness", func() bool { return statusOf(base+"/readyz") == http.StatusOK })
-	posted := blockedPost(t, extraURL+"/hook")
-	waitFor(t, "the handler to take its connection over", hijacked.Load)
-	cancel()
-	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run() error = %v", err)
-	}
-	<-posted
-	if !slices.ContainsFunc(exporter.exported(), func(line string) bool { return strings.Contains(line, `"hijacked-record"`) }) {
-		t.Error("what the hijacked handler queued on cancellation was not exported in the drain")
-	}
 }
 
 // failingTask fails every Sweep with an error whose text is request data,
@@ -1161,7 +1194,7 @@ func TestTheExtensionStopsBesideTheDrainWait(t *testing.T) {
 		},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
+		forEachGateModeNamed(t, name, func(t *testing.T, ungated []string) {
 			spool, _ := spoolWith(t)
 			task := &queueTask{dir: spool.Dir}
 			started := make(chan struct{})
@@ -1188,7 +1221,7 @@ func TestTheExtensionStopsBesideTheDrainWait(t *testing.T) {
 			}
 			uploader := newUploader(t, spool, exporter, service.Options{
 				Listener: health, ExtraListener: extra,
-				Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+				Extension: service.Extension{Addr: "127.0.0.1:0", UngatedPaths: ungated, Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
 			}, env)
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)
@@ -1296,7 +1329,7 @@ func TestTheFinalFlushHookAccountsForEveryQueuedRecord(t *testing.T) {
 		"a final flush that fails":           {failFinal: true, wantLost: 2},
 	}
 	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
+		forEachGateModeNamed(t, name, func(t *testing.T, ungated []string) {
 			spool, _ := spoolWith(t)
 			task := &finalTask{queueTask: queueTask{dir: spool.Dir}, failFinal: tc.failFinal}
 			started := make(chan struct{})
@@ -1321,7 +1354,7 @@ func TestTheFinalFlushHookAccountsForEveryQueuedRecord(t *testing.T) {
 			extra, extraURL := listen(t)
 			uploader := newUploader(t, spool, exporter, service.Options{
 				Listener: health, ExtraListener: extra,
-				Extension: service.Extension{Addr: "127.0.0.1:0", Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
+				Extension: service.Extension{Addr: "127.0.0.1:0", UngatedPaths: ungated, Handler: mux, Spool: task, SidePrefixes: []string{testSidePrefix}},
 			}, map[string]string{config.EnvScanInterval: "1h", config.EnvStatusInterval: "1h", config.EnvDrainTimeout: "2s"})
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan error, 1)

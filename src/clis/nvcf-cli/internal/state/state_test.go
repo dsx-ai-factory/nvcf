@@ -19,14 +19,27 @@ package state
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"nvcf-cli/internal/logging"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStateManagerUsesRelativePathWhenHomeIsUnavailable(t *testing.T) {
+	for _, key := range []string{"HOME", "USERPROFILE", "home"} {
+		t.Setenv(key, "")
+	}
+	sm := NewStateManagerForConfig("fixture.yaml")
+	require.Equal(t, ".nvcf-cli.fixture.state", sm.statePath)
+	require.NotNil(t, sm.state)
+	require.NotNil(t, sm.logger)
+}
 
 // newTestStateManager creates a StateManager backed by a file in a temp dir.
 func newTestStateManager(t *testing.T) *StateManager {
@@ -38,6 +51,121 @@ func newTestStateManager(t *testing.T) *StateManager {
 		logger:    nil, // logging.NewLogger() calls os.UserHomeDir; skip for unit tests
 	}
 	return sm
+}
+
+func TestDefaultStateContextPersistsAcrossReload(t *testing.T) {
+	original := DefaultStateManager
+	t.Cleanup(func() { DefaultStateManager = original })
+	DefaultStateManager = newTestStateManager(t)
+	require.Same(t, DefaultStateManager, GetStateManagerForCurrentConfig())
+
+	SetConfig("team.yaml", "team-kubeconfig", true)
+	SetEndpoints("https://api.example.invalid", "https://invoke.example.invalid", "team-account")
+	SetFunction("function-id", "version-id", "function-name")
+	SetTask("task-id", "task-name")
+	require.True(t, HasFunction())
+	require.True(t, HasTask())
+	require.NoError(t, Save())
+	want := *GetState()
+	want.LastModified = want.LastModified.UTC()
+
+	DefaultStateManager.state = &State{}
+	require.NoError(t, Load())
+	assert.Equal(t, want, *GetState())
+	ClearFunction()
+	ClearTask()
+	assert.False(t, HasFunction())
+	assert.False(t, HasTask())
+	assert.Empty(t, GetState().FunctionID)
+	assert.Empty(t, GetState().VersionID)
+	assert.Empty(t, GetState().FunctionName)
+	assert.Empty(t, GetState().TaskID)
+	assert.Empty(t, GetState().TaskName)
+	assert.Equal(t, "team.yaml", GetState().ConfigFile)
+	require.NoError(t, Save())
+	DefaultStateManager.state = &State{}
+	require.NoError(t, Load())
+	assert.False(t, HasFunction())
+	assert.False(t, HasTask())
+}
+
+func TestDefaultStateCredentialsRespectExpiryAndRevocation(t *testing.T) {
+	original := DefaultStateManager
+	t.Cleanup(func() { DefaultStateManager = original })
+	DefaultStateManager = newTestStateManager(t)
+	expires := time.Now().Add(time.Hour).UTC().Round(time.Second)
+	for _, tc := range []struct {
+		name  string
+		exp   time.Time
+		valid bool
+	}{
+		{name: "unexpired", exp: expires, valid: true},
+		{name: "legacy without expiry", valid: true},
+		{name: "expired", exp: time.Now().Add(-time.Hour).UTC()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			SetTokens("fixture-admin-token", "fixture-function-key", tc.exp, tc.exp)
+			assert.Equal(t, tc.valid, IsTokenValid())
+			assert.Equal(t, tc.valid, IsAPIKeyValid())
+		})
+	}
+	SetTokens("fixture-admin-token", "fixture-function-key", expires, expires)
+	SetNVCTAPIKey("fixture-task-key", expires)
+	SetEventLedgerAPIKey("fixture-event-key", expires)
+	require.True(t, HasNVCTAPIKey())
+	DefaultStateManager.SetAPIKeyBindings("function-route", "task-route", "event-route", "icms-route")
+	require.NoError(t, Save())
+	want := *GetState()
+	want.LastModified = want.LastModified.UTC()
+	DefaultStateManager.state = &State{}
+	require.NoError(t, Load())
+	assert.Equal(t, want, *GetState())
+
+	ClearNVCTAPIKey()
+	assert.False(t, HasNVCTAPIKey())
+	assert.Empty(t, GetState().NVCTAPIKey)
+	assert.Empty(t, GetState().NVCTAPIKeyBinding)
+	assert.True(t, GetState().NVCTAPIKeyExpiration.IsZero())
+	assert.Equal(t, "fixture-function-key", GetState().APIKey)
+	assert.Equal(t, "fixture-event-key", GetState().EventLedgerAPIKey)
+	ClearTokens()
+	assert.False(t, IsTokenValid())
+	assert.False(t, IsAPIKeyValid())
+	require.NoError(t, Save())
+	DefaultStateManager.state = &State{}
+	require.NoError(t, Load())
+	assert.Equal(t, State{LastModified: GetState().LastModified}, *GetState())
+}
+
+func TestDefaultStatePrintStatusMasksCredentials(t *testing.T) {
+	original := DefaultStateManager
+	t.Cleanup(func() { DefaultStateManager = original })
+	DefaultStateManager = newTestStateManager(t)
+	DefaultStateManager.logger = logging.NewLogger()
+	SetTokens("fixture-admin-token", "fixture-function-key", time.Time{}, time.Time{})
+	SetFunction("function-id", "version-id", "function-name")
+	SetTask("task-id", "task-name")
+
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	oldStdout := os.Stdout
+	t.Cleanup(func() {
+		os.Stdout = oldStdout
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	os.Stdout = writer
+	PrintStatus()
+	os.Stdout = oldStdout
+	require.NoError(t, writer.Close())
+	output, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Contains(t, string(output), "Admin Token: fixt...oken")
+	assert.Contains(t, string(output), "API Key: fixt...-key")
+	assert.NotContains(t, string(output), "fixture-admin-token")
+	assert.NotContains(t, string(output), "fixture-function-key")
+	assert.Contains(t, string(output), "Function ID: function-id")
+	assert.Contains(t, string(output), "Task ID: task-id")
 }
 
 // TestState_SelfHostedAuth_RoundTrip verifies that a State containing a
@@ -301,4 +429,100 @@ func TestLoad_KeepsStateWhenFileIsInvalid(t *testing.T) {
 	require.Error(t, sm.Load())
 
 	assert.Equal(t, "function-key", sm.GetState().APIKey)
+}
+
+func TestPrintStatus(t *testing.T) {
+	lastModified := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+	expiration := time.Date(2025, time.February, 3, 4, 5, 6, 0, time.UTC)
+	tests := []struct {
+		name  string
+		state State
+		want  []string
+	}{
+		{
+			name:  "empty state",
+			state: State{},
+			want: []string{
+				"Config File: (default)", "Cluster Mode: false",
+				"Admin Token: (not set)", "API Key: (not set)",
+				"(no function selected)", "(no task selected)",
+				"Last Modified: 0001-01-01T00:00:00Z",
+			},
+		},
+		{
+			name: "populated cluster state",
+			state: State{
+				ConfigFile: "cli.yaml", ClusterMode: true,
+				Token: "short-token", TokenExpiration: time.Time{},
+				APIKey: "0123456789ABCDEFGHIJKLMN", APIKeyExpiration: expiration,
+				FunctionID: "function-id", VersionID: "version-id",
+				TaskID: "task-id", FunctionName: "", TaskName: "",
+				LastModified: lastModified,
+			},
+			want: []string{
+				"Config File: cli.yaml", "Cluster Mode: true", "Kubeconfig: (default)",
+				"Admin Token: shor...oken (expires: (unknown))",
+				"API Key: 0123456789...EFGHIJKLMN (expires: 2025-02-03 04:05:06)",
+				"Function ID: function-id", "Version ID: version-id", "Name: (unknown)",
+				"Task ID: task-id", "Last Modified: 2025-01-02T03:04:05Z",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sm := newTestStateManager(t)
+			sm.state = &tt.state
+			sm.logger = logging.NewLogger()
+
+			oldStdout := os.Stdout
+			reader, writer, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stdout = writer
+			defer func() {
+				os.Stdout = oldStdout
+				_ = writer.Close()
+				_ = reader.Close()
+			}()
+
+			sm.PrintStatus()
+			os.Stdout = oldStdout
+			require.NoError(t, writer.Close())
+			captured, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			for _, want := range tt.want {
+				assert.Contains(t, string(captured), want)
+			}
+		})
+	}
+}
+
+func TestStateSaveFilesystemFailuresRemainErrors(t *testing.T) {
+	for _, mode := range []string{"marshal", "parent", "temporary path", "rename"} {
+		t.Run(mode, func(t *testing.T) {
+			sm := newTestStateManager(t)
+			switch mode {
+			case "marshal":
+				sm.state.TokenExpiration = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+			case "parent":
+				blocker := filepath.Join(t.TempDir(), "file")
+				require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+				sm.statePath = filepath.Join(blocker, "state")
+			case "temporary path":
+				require.NoError(t, os.Mkdir(sm.statePath+".tmp", 0o700))
+			case "rename":
+				require.NoError(t, os.Mkdir(sm.statePath, 0o700))
+			}
+			require.Error(t, sm.Save())
+			if mode == "rename" {
+				_, err := os.Stat(sm.statePath + ".tmp")
+				assert.True(t, os.IsNotExist(err), "failed atomic replacement must clean up its temporary file")
+			}
+		})
+	}
+	sm := newTestStateManager(t)
+	sm.SetTokens("fixture", "fixture", time.Time{}, time.Now().Add(-time.Hour))
+	assert.False(t, sm.IsAPIKeyValid())
+	sm.SetTokens("fixture", "fixture", time.Time{}, time.Time{})
+	assert.True(t, sm.IsAPIKeyValid())
 }

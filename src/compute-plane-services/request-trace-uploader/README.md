@@ -453,6 +453,18 @@ set any of:
   stack trace, and logs nothing for `http.ErrAbortHandler`. A `2xx` means a flush will run, not that the
   data is on disk: a crash before the next flush, or a flush that fails,
   can lose it.
+- `UngatedPaths`: request paths on that listener, matched exactly, served
+  apart from the rules above, for a callback that must stay reachable
+  while the uploader starts and drains. A request on one reaches the
+  handler from the start of the run until it returns, whether or not the
+  spool is held or SIGTERM has come, and is not waited for before the
+  final flush. One still running at the end is cut off within what is
+  left of the drain timeout, so the pod's grace period still covers the
+  drain timeout plus 5 seconds. Nothing flushes what such a handler takes,
+  so it must not write to the spool. Its requests are counted and traced
+  as the others are. With ungated paths, a request on another path that
+  is still running at the listener's deadline has its connection closed,
+  as when the listener closes. Each path starts with `/` and appears once.
 - `Spool` and `SidePrefixes`: side files written to the spool, swept once
   after the spool lock is held and flushed on their own interval and once
   at shutdown. A periodic flush still running when the listener stops is

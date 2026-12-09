@@ -528,3 +528,46 @@ func TestInit_DropsICMSKeyGeneratedForAnotherICMSRoute(t *testing.T) {
 
 	assert.Empty(t, state.DefaultStateManager.GetState().ICMSAPIKey)
 }
+
+func TestAdminTokenGenerationLocalResponseFormats(t *testing.T) {
+	for _, mode := range []string{"json", "plain", "invalid expiration", "empty body", "empty token", "denied", "invalid URL"} {
+		t.Run(mode, func(t *testing.T) {
+			isolateViperConfig(t)
+			t.Setenv("api_keys_admin_service_url", "")
+			t.Setenv("api_keys_host", "")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "POST", r.Method)
+				assert.Equal(t, "/v1/admin/keys", r.URL.Path)
+				assert.Equal(t, "fixture.example.test", r.Host)
+				switch mode {
+				case "json":
+					w.WriteHeader(201)
+					_, _ = w.Write([]byte(`{"value":"fixture-token","expires_at":"2030-01-01T00:00:00Z"}`))
+				case "plain":
+					_, _ = w.Write([]byte("fixture-token"))
+				case "invalid expiration":
+					_, _ = w.Write([]byte(`{"value":"fixture-token","expires_at":"invalid"}`))
+				case "empty body":
+				case "empty token":
+					_, _ = w.Write([]byte(`{}`))
+				case "denied":
+					w.WriteHeader(403)
+				}
+			}))
+			defer server.Close()
+			viper.Set("api_keys_admin_service_url", server.URL)
+			viper.Set("api_keys_host", "fixture.example.test")
+			if mode == "invalid URL" {
+				viper.Set("api_keys_admin_service_url", "://invalid")
+			}
+			token, expiration, err := generateAdminTokenViaAPI(&client.Config{Debug: true})
+			if mode == "empty body" || mode == "empty token" || mode == "denied" || mode == "invalid URL" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "fixture-token", token)
+			assert.Equal(t, mode != "json", expiration.IsZero())
+		})
+	}
+}

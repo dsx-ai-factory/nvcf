@@ -18,12 +18,14 @@ limitations under the License.
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/logging"
@@ -33,6 +35,121 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestFunctionCreatePreservesPayloadHTTPAndStateFailures(t *testing.T) {
+	for _, mode := range []string{"invalid secret", "HTTP failure", "corrupt state", "blocked state save"} {
+		t.Run(mode, func(t *testing.T) {
+			isolateViperConfig(t)
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/v2/nvcf/functions", r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				if mode == "HTTP failure" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(`{"function":{"id":"function","versionId":"version","name":"fixture"}}`))
+			}))
+			t.Cleanup(server.Close)
+			configureAdminTest(t, server.URL)
+			previous := createFlags
+			t.Cleanup(func() { createFlags = previous })
+			createFlags.inputFile = filepath.Join(t.TempDir(), "create.json")
+			createFlags.secrets = nil
+			require.NoError(t, os.WriteFile(createFlags.inputFile, []byte(`{"name":"fixture","inferenceUrl":"/infer","inferencePort":8080}`), 0o600))
+			statePath := filepath.Join(os.Getenv("HOME"), ".nvcf-cli.admin-test.state")
+			switch mode {
+			case "invalid secret":
+				createFlags.secrets = []string{"invalid-secret"}
+			case "corrupt state":
+				require.NoError(t, os.WriteFile(statePath, []byte("{"), 0o600))
+			case "blocked state save":
+				require.NoError(t, os.Mkdir(statePath, 0o700))
+			}
+			err := runCreate(&cobra.Command{}, nil)
+			switch mode {
+			case "invalid secret":
+				require.ErrorContains(t, err, "must be name=value")
+				assert.Zero(t, calls)
+			case "HTTP failure":
+				require.ErrorContains(t, err, "failed to create function")
+				assert.ErrorContains(t, err, "503")
+				assert.Equal(t, 1, calls)
+			default:
+				require.NoError(t, err)
+				assert.Equal(t, 1, calls)
+			}
+		})
+	}
+}
+
+func TestRequestPriorityPrintsDefaultWithoutAccountOverrides(t *testing.T) {
+	priority := uint32(7)
+	var output bytes.Buffer
+	printRequestPriority(&output, &client.LLMInvocationConfigDto{Priority: &client.PriorityDto{DefaultPriority: &priority}})
+	assert.Contains(t, output.String(), "Default Priority: 7")
+	assert.NotContains(t, output.String(), "Per-account")
+}
+
+func TestPriorityFlagOverridesRejectMismatchedFlagTypes(t *testing.T) {
+	for _, tc := range []struct{ flag, want string }{
+		{flag: llmDefaultPriorityFlag, want: "uint32"},
+		{flag: llmPerAccountPriorityFlag, want: "stringArray"},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			cmd := &cobra.Command{}
+			cmd.Flags().String(tc.flag, "", "fixture with mismatched type")
+			require.NoError(t, cmd.Flags().Set(tc.flag, "fixture"))
+			got, err := mergeRequestPriorityFlagOverrides(cmd, nil)
+			require.Nil(t, got)
+			require.ErrorContains(t, err, tc.want)
+			err = applyCreateFlagOverrides(cmd, &CreateConfig{})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestPriorityFlagOverridesRejectInvalidMergedAccountConfiguration(t *testing.T) {
+	defaultPriority := uint32(1)
+	current := &LLMInvocationConfigInput{Priority: &PriorityInput{DefaultPriority: &defaultPriority, PerAccountPriority: map[string]uint32{" ": 2}}}
+	cmd := &cobra.Command{}
+	cmd.Flags().Uint32(llmDefaultPriorityFlag, 0, "fixture")
+	require.NoError(t, cmd.Flags().Set(llmDefaultPriorityFlag, "3"))
+	got, err := mergeRequestPriorityFlagOverrides(cmd, current)
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "NCA ID must not be empty")
+	assert.Equal(t, uint32(1), *current.Priority.DefaultPriority, "a rejected override must leave the input untouched")
+}
+
+func TestFunctionCreateRejectsInvalidConfigBeforeConnecting(t *testing.T) {
+	oldFlags := createFlags
+	t.Cleanup(func() { createFlags = oldFlags })
+	createFlags.inputFile = filepath.Join(t.TempDir(), "function.json")
+	require.NoError(t, os.WriteFile(createFlags.inputFile, []byte(`{"name":"missing-image"}`), 0o600))
+	err := runCreate(&cobra.Command{}, nil)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "required")
+}
+
+func TestFunctionCreateReportsHumanResultWhenDemoDirectoryIsBlocked(t *testing.T) {
+	t.Chdir(t.TempDir())
+	oldJSON := jsonOutput
+	jsonOutput = false
+	t.Cleanup(func() { jsonOutput = oldJSON })
+	require.NoError(t, os.WriteFile("fixture-version_demo", []byte("keep"), 0o600))
+	response := &client.CreateFunctionResponse{}
+	require.NoError(t, json.Unmarshal([]byte(`{"function":{"id":"fixture-function","versionId":"fixture-version","name":"fixture-name","status":"ACTIVE"}}`), response))
+	var err error
+	output := captureStdout(t, func() { err = outputCreateResult(response, &CreateConfig{Name: "fixture-name"}, nil, true) })
+	require.NoError(t, err)
+	assert.Contains(t, output, "fixture-function")
+	assert.Contains(t, output, "fixture-version")
+	data, err := os.ReadFile("fixture-version_demo")
+	require.NoError(t, err)
+	assert.Equal(t, "keep", string(data))
+}
 
 func runFunctionCreateWithResponse(t *testing.T, response string, demo bool) (string, error, string) {
 	t.Helper()
@@ -678,6 +795,358 @@ func TestParseContainerEnvironment(t *testing.T) {
 			require.Len(t, entries, 1)
 			assert.Equal(t, test.wantKey, entries[0].Key)
 			assert.Equal(t, test.wantValue, entries[0].Value)
+		})
+	}
+}
+
+func TestHealthToClient(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *CreateConfig
+		want   *client.HealthDto
+	}{
+		{
+			name: "explicit health takes precedence",
+			config: &CreateConfig{
+				Health:               &HealthConfigInput{Protocol: "GRPC", URI: "/explicit", Port: 9000, Timeout: "PT5S", ExpectedStatusCode: 201},
+				HealthProtocol:       "HTTP",
+				HealthURI:            "/flat",
+				HealthPort:           8000,
+				HealthTimeout:        "PT30S",
+				HealthExpectedStatus: 204,
+			},
+			want: &client.HealthDto{Protocol: "GRPC", URI: "/explicit", Port: 9000, Timeout: "PT5S", ExpectedStatusCode: 201},
+		},
+		{
+			name:   "detailed health with optional fields",
+			config: &CreateConfig{HealthProtocol: "HTTP", HealthURI: "/ready", HealthPort: 8081, HealthTimeout: "PT9S", HealthExpectedStatus: 202},
+			want:   &client.HealthDto{Protocol: "HTTP", URI: "/ready", Port: 8081, Timeout: "PT9S", ExpectedStatusCode: 202},
+		},
+		{
+			name:   "simple URI uses inference port and optional fields",
+			config: &CreateConfig{HealthURI: "/health", InferencePort: 8080, HealthTimeout: "PT3S", HealthExpectedStatus: 200},
+			want:   &client.HealthDto{Protocol: "HTTP", URI: "/health", Port: 8080, Timeout: "PT3S", ExpectedStatusCode: 200},
+		},
+		{name: "no health settings", config: &CreateConfig{}, want: nil},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, healthToClient(test.config))
+		})
+	}
+}
+
+// runLocalCoverageHTTPCommand isolates CLI configuration and serves only local responses.
+func runLocalCoverageHTTPCommand(t *testing.T, status int, body string, jsonMode bool, run func(*cobra.Command, []string) error, args []string) (string, error) {
+	t.Helper()
+	requests := make(chan struct{}, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Contains(t, r.URL.Path, "/v2/nvcf/")
+		assert.Equal(t, "Bearer coverage-test-token", r.Header.Get("Authorization"))
+		requests <- struct{}{}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+	previousSettings := viper.AllSettings()
+	previousFile, previousManager, previousKey := cfgFile, configStateManager, configStateManagerKey
+	previousJSON := jsonOutput
+	t.Cleanup(func() {
+		cfgFile, configStateManager, configStateManagerKey = previousFile, previousManager, previousKey
+		jsonOutput = previousJSON
+		logging.SetJSONOutput(previousJSON)
+		viper.Reset()
+		for key, value := range previousSettings {
+			viper.Set(key, value)
+		}
+	})
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Chdir(home)
+	cfgFile, configStateManager, configStateManagerKey = filepath.Join(home, "config.yaml"), nil, ""
+	viper.Reset()
+	viper.Set("base_http_url", server.URL)
+	viper.Set("token", "coverage-test-token")
+	viper.Set("api_key", "coverage-test-token")
+	jsonOutput = jsonMode
+	logging.SetJSONOutput(jsonMode)
+	command := &cobra.Command{}
+	command.Flags().String("function-id", "function-1", "")
+	command.Flags().String("version-id", "version-1", "")
+	var runErr error
+	output := captureStdout(t, func() { runErr = run(command, args) })
+	select {
+	case <-requests:
+	default:
+		t.Fatal("the command did not reach its local HTTP fixture")
+	}
+	return output, runErr
+}
+
+func TestFunctionReadCommandsLocalResponses(t *testing.T) {
+	functions := `{"functions":[{"id":"function-1","versionId":"version-1","name":"sample","status":"ACTIVE","description":"test description","createdAt":"2026-01-01T00:00:00Z","containerImage":"example/image:test","tags":["tag-a"]}]}`
+	cases := []struct {
+		name     string
+		run      func(*cobra.Command, []string) error
+		args     []string
+		body     string
+		want     string
+		jsonMode bool
+		status   int
+		wantErr  string
+	}{
+		{name: "functions formatted", run: runListFunctions, body: functions, want: "Description: test description"},
+		{name: "functions json", run: runListFunctions, body: functions, jsonMode: true, want: `"functions"`},
+		{name: "functions empty", run: runListFunctions, body: `{"functions":[]}`, want: "No functions found."},
+		{name: "functions empty json", run: runListFunctions, body: `{"functions":[]}`, jsonMode: true, want: "{"},
+		{name: "functions rejected", run: runListFunctions, body: `{"message":"denied"}`, status: http.StatusForbidden, wantErr: "failed to list functions"},
+		{name: "ids formatted", run: runListFunctionIDs, body: `{"functionIds":["function-1","function-2"]}`, want: "function-2"},
+		{name: "ids json", run: runListFunctionIDs, body: `{"functionIds":["function-1"]}`, jsonMode: true, want: `"functionIds"`},
+		{name: "ids empty", run: runListFunctionIDs, body: `{"functionIds":[]}`, want: "No functions found."},
+		{name: "ids empty json", run: runListFunctionIDs, body: `{"functionIds":[]}`, jsonMode: true, want: "{"},
+		{name: "ids invalid response", run: runListFunctionIDs, body: `{`, wantErr: "failed to list function IDs"},
+		{name: "versions formatted", run: runListVersions, args: []string{"function-1"}, body: functions, want: "Version ID: version-1"},
+		{name: "versions json", run: runListVersions, args: []string{"function-1"}, body: functions, jsonMode: true, want: `"functions"`},
+		{name: "versions empty", run: runListVersions, args: []string{"function-1"}, body: `{"functions":[]}`, want: "No versions found."},
+		{name: "versions empty json", run: runListVersions, args: []string{"function-1"}, body: `{"functions":[]}`, jsonMode: true, want: "{"},
+		{name: "versions rejected", run: runListVersions, args: []string{"function-1"}, body: `{}`, status: http.StatusNotFound, wantErr: "failed to list function versions"},
+		{name: "queues by function", run: runQueueStatus, args: []string{"function-1"}, body: `{"queues":[{"functionId":"function-1","functionVersionId":"version-1","size":3,"estimatedWaitTime":2}]}`, want: "Queue Size: 3"},
+		{name: "queues by version", run: runQueueStatus, args: []string{"function-1", "version-1"}, body: `{"queues":[{"size":0}]}`, want: "Queue Size: 0"},
+		{name: "queues empty", run: runQueueStatus, args: []string{"function-1"}, body: `{"queues":[]}`, want: "No queue information"},
+		{name: "queues rejected", run: runQueueStatus, args: []string{"function-1", "version-1"}, body: `{}`, status: http.StatusServiceUnavailable, wantErr: "failed to get queue details"},
+		{name: "position short", run: runQueuePosition, args: []string{"request-1"}, body: `{"position":7}`, want: "position 7 in the queue"},
+		{name: "position long", run: runQueuePosition, args: []string{"request-1"}, body: `{"position":1001}`, want: "1001+"},
+		{name: "position complete", run: runQueuePosition, args: []string{"request-1"}, body: `{"position":0}`, want: "not currently in the queue"},
+		{name: "position rejected", run: runQueuePosition, args: []string{"request-1"}, body: `{}`, status: http.StatusNotFound, wantErr: "failed to get queue position"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			status := tc.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			out, err := runLocalCoverageHTTPCommand(t, status, tc.body, tc.jsonMode, tc.run, tc.args)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Contains(t, out, tc.want)
+		})
+	}
+}
+
+func TestGetFunctionLocalDetailVariants(t *testing.T) {
+	rich := `{"function":{"id":"function-1","versionId":"version-1","name":"sample","ncaId":"account-1","status":"ACTIVE","functionType":"DEFAULT","createdAt":"2026-01-01T00:00:00Z","description":"test description","ownedByDifferentAccount":true,"containerImage":"example/image:test","inferenceUrl":"/invoke","inferencePort":8000,"containerArgs":"--serve","apiBodyFormat":"CUSTOM","containerEnvironment":[{"key":"MODE","value":"test"}],"health":{"protocol":"HTTP","port":8001,"uri":"/health","timeout":"PT1S","expectedStatusCode":200},"helmChart":"example/chart:1","helmChartServiceName":"service-1","models":[{"name":"model-1","llmConfig":{"uris":["s3://bucket/model"],"tokenRateLimit":"10","routingMethod":"ROUND_ROBIN"}}],"secrets":["secret-name"],"tags":["tag-a"],"rateLimit":{"rateLimit":"10","exemptedNcaIds":["account-2"],"syncCheck":true},"telemetries":{"logsTelemetryId":"logs-1","metricsTelemetryId":"metrics-1","tracesTelemetryId":"traces-1"}}}`
+	for _, tc := range []struct {
+		name, body, want string
+		jsonMode         bool
+		status           int
+		wantErr          string
+	}{
+		{name: "rich formatted", body: rich, want: "Sync Check: enabled"},
+		{name: "rich json", body: rich, jsonMode: true, want: `"containerEnvironment"`},
+		{name: "legacy health", body: `{"function":{"healthUri":"/legacy-health"}}`, want: "URI: /legacy-health"},
+		{name: "empty optional values", body: `{"function":{"health":{},"models":[{"name":"without-config"},{"name":"empty-config","llmConfig":{}}],"rateLimit":{}}}`, want: "empty-config"},
+		{name: "not found", body: `{}`, status: http.StatusNotFound, wantErr: "failed to get function"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := tc.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			out, err := runLocalCoverageHTTPCommand(t, status, tc.body, tc.jsonMode, runGetFunction, nil)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Contains(t, out, tc.want)
+		})
+	}
+}
+
+func TestFunctionMutationCommandsLocalResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, operation                        string
+		deployment, graceful, explicit, failed bool
+	}{
+		{name: "delete current function", operation: "delete"},
+		{name: "delete explicit function", operation: "delete", explicit: true},
+		{name: "delete deployment", operation: "delete", deployment: true},
+		{name: "delete graceful deployment", operation: "delete", deployment: true, graceful: true},
+		{name: "delete function rejected", operation: "delete", failed: true},
+		{name: "delete deployment rejected", operation: "delete", deployment: true, failed: true},
+		{name: "update tags and model", operation: "update"},
+		{name: "update rejected", operation: "update", failed: true},
+		{name: "undeploy saved function", operation: "undeploy"},
+		{name: "undeploy explicit function", operation: "undeploy", explicit: true},
+		{name: "undeploy rejected", operation: "undeploy", failed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldDelete, oldUpdate := deleteFlags, updateFlags
+			oldFunction, oldVersion := undeployFunctionID, undeployVersionID
+			t.Cleanup(func() {
+				deleteFlags, updateFlags = oldDelete, oldUpdate
+				undeployFunctionID, undeployVersionID = oldFunction, oldVersion
+			})
+			deleteFlags.inputFile = ""
+			undeployFunctionID, undeployVersionID = "", ""
+			status := http.StatusOK
+			if tc.operation == "delete" && !tc.deployment {
+				status = http.StatusNoContent
+			}
+			if tc.failed {
+				status = http.StatusForbidden
+			}
+			run := func(command *cobra.Command, _ []string) error {
+				manager := GetStateManagerForCurrentCommand()
+				manager.SetFunction("function-1", "version-1", "sample")
+				manager.GetState().Token = "coverage-test-token"
+				require.NoError(t, SaveStateForCurrentCommand())
+				switch tc.operation {
+				case "update":
+					file := filepath.Join(t.TempDir(), "update.json")
+					require.NoError(t, os.WriteFile(file, []byte(`{"functionId":"function-1","versionId":"version-1","tags":["tag-a"],"modelUpdates":[{"modelName":"model-1","llmConfig":{"tokenRateLimit":"10-S"}}]}`), 0600))
+					updateFlags.inputFile = file
+					return runUpdate(command, nil)
+				case "undeploy":
+					if tc.explicit {
+						undeployFunctionID, undeployVersionID = "function-1", "version-1"
+					}
+					return runUndeploy(command, nil)
+				default:
+					input := map[string]any{"deleteDeploymentOnly": tc.deployment, "graceful": tc.graceful}
+					if tc.explicit {
+						input["functionId"], input["versionId"] = "function-1", "version-1"
+					}
+					body, err := json.Marshal(input)
+					require.NoError(t, err)
+					file := filepath.Join(t.TempDir(), "delete.json")
+					require.NoError(t, os.WriteFile(file, body, 0600))
+					deleteFlags.inputFile = file
+					err = runDelete(command, nil)
+					if err == nil && !tc.deployment {
+						assert.False(t, manager.HasFunction(), "deleted current function must be cleared")
+					}
+					return err
+				}
+			}
+			out, err := runLocalCoverageHTTPCommand(t, status, `{}`, false, run, nil)
+			if tc.failed {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "403")
+				return
+			}
+			require.NoError(t, err)
+			if tc.operation == "update" {
+				assert.Contains(t, out, "Function updated successfully")
+				assert.Contains(t, out, "Model updates: model-1")
+			}
+		})
+	}
+}
+
+func TestClusterGroupListLocalResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+		status           int
+		wantErr          bool
+	}{
+		{name: "empty", body: `{"clusterGroups":[]}`, want: "No cluster groups found."},
+		{name: "populated", body: `{"clusterGroups":[{"id":"group-1","name":"local-group","ncaId":"account-1","gpus":[{"name":"A100"},{"name":"H100"}],"clusters":[{"id":"cluster-1"}]}]}`, want: "A100, H100"},
+		{name: "minimal", body: `{"clusterGroups":[{"id":"group-1"}]}`, want: "ID: group-1"},
+		{name: "denied", body: `{}`, status: http.StatusForbidden, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := tc.status
+			if status == 0 {
+				status = http.StatusOK
+			}
+			cmd := setupClusterListTest(t, map[string]string{"token": "coverage-test-token"})
+			srv, auths, _ := fakeClusterGroupsServer(t, status, tc.body)
+			out, err := runClusterListCmd(t, cmd, srv.URL)
+			assert.Equal(t, []string{"Bearer coverage-test-token"}, *auths)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "failed to list cluster groups")
+				return
+			}
+			require.NoError(t, err)
+			assert.Contains(t, out, tc.want)
+		})
+	}
+}
+
+func TestCreatedFunctionHealthOutputVariants(t *testing.T) {
+	response := &client.CreateFunctionResponse{}
+	response.Function.ID, response.Function.VersionID, response.Function.Name = "function-1", "version-1", "fixture"
+	output := captureStdout(t, func() {
+		printCreateResult(response, &CreateConfig{}, &client.HealthDto{Protocol: "HTTP", URI: "/health", Port: 8080, Timeout: "PT10S", ExpectedStatusCode: 200})
+		printCreateResult(response, &CreateConfig{HealthURI: "/legacy"}, nil)
+	})
+	for _, value := range []string{"/health", "8080", "PT10S", "200", "/legacy"} {
+		require.Contains(t, output, value)
+	}
+}
+
+func TestClusterUndeployUsesOnlyFixtureKubectl(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		bin := t.TempDir()
+		script := "#!/bin/sh\nprintf '%s\\n' \"$*\"\n"
+		if fail {
+			script += "exit 1\n"
+		}
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte(script), 0o755))
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		cfg := &client.Config{ClusterConfig: &client.ClusterConfig{APIService: "api.fixture:8080", UtilityImage: "fixture-image"}, Debug: true}
+		err := undeployFunctionCluster(cfg, "fixture-token", "function-1", "version-1")
+		if fail {
+			require.ErrorContains(t, err, "kubectl undeploy request failed")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	require.Error(t, undeployFunctionCluster(&client.Config{}, "", "f", "v"))
+}
+
+func TestMutationCommandsRejectMissingOrExpiredContext(t *testing.T) {
+	for _, mode := range []string{"delete without function", "undeploy without function", "undeploy expired token", "undeploy incomplete function"} {
+		t.Run(mode, func(t *testing.T) {
+			configureAdminTest(t, "http://127.0.0.1:1")
+			previousDelete, previousFunction, previousVersion := deleteFlags, undeployFunctionID, undeployVersionID
+			t.Cleanup(func() {
+				deleteFlags, undeployFunctionID, undeployVersionID = previousDelete, previousFunction, previousVersion
+			})
+			deleteFlags.inputFile, deleteFlags.functionID, deleteFlags.versionID = "", "", ""
+			undeployFunctionID, undeployVersionID = "", ""
+			sm := GetStateManagerForCurrentCommand()
+			sm.GetState().Token = "fixture-admin-token"
+			sm.GetState().TokenExpiration = time.Now().Add(time.Hour)
+			sm.GetState().FunctionID, sm.GetState().VersionID = "", ""
+			if mode == "undeploy expired token" {
+				sm.GetState().TokenExpiration = time.Now().Add(-time.Hour)
+			}
+			if mode == "undeploy incomplete function" {
+				sm.GetState().FunctionID = "function-1"
+			}
+			require.NoError(t, SaveStateForCurrentCommand())
+			command := &cobra.Command{}
+			command.Flags().String("function-id", "", "")
+			command.Flags().String("version-id", "", "")
+			var err error
+			if mode == "delete without function" {
+				err = runDelete(command, nil)
+			} else {
+				err = runUndeploy(command, nil)
+			}
+			require.Error(t, err)
+			if mode == "undeploy expired token" {
+				require.ErrorContains(t, err, "admin token required")
+			} else {
+				require.Contains(t, err.Error(), "function")
+			}
 		})
 	}
 }
