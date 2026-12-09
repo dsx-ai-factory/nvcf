@@ -930,6 +930,12 @@ natsAuthCalloutService:
 {{- end }}
 {{- $llmRequestRouterWorkerAddress := dig "llmRequestRouterAddress" "" $workerEndpoints | trim | default $llmRequestRouterDefaultAddress }}
 {{- $llmRequestRouterWorkerAuthority := $llmRequestRouterWorkerAddress }}
+{{- $delegatedWorkerTokensEnabled := dig "security" "delegatedWorkerTokens" "enabled" false .Values }}
+{{- /* Workers present their mounted delegated token only over TLS, so the worker-facing NVCF API gRPC endpoint must be
+       https. Without it every Helm function worker fails at startup; refuse to render instead. */}}
+{{- if and $delegatedWorkerTokensEnabled (not (hasPrefix "https://" ($nvcfWorkerGrpcServiceURL | toString | trim))) }}
+{{- fail "security.delegatedWorkerTokens.enabled requires global.workerEndpoints.nvcfGrpcServiceURL to be an https:// URL: workers present their mounted token only over TLS. Route the NVCF API worker gRPC through an HTTPS listener (ingress.gatewayApi.routes.nvcfApi.grpc) and give the compute plane the CA that signs it (global.nvcaOperator.agent.workerCallbackCaPem). grpc-proxy follows this URL unless grpcproxy.nvcfGrpcServiceURL is set" }}
+{{- end }}
 {{- $llmRequestRouterDNSAddressPattern := `^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*:[0-9]{1,5}$` }}
 {{- if hasPrefix "https://" $llmRequestRouterWorkerAuthority }}
 {{- $llmRequestRouterWorkerAuthority = trimPrefix "https://" $llmRequestRouterWorkerAuthority }}
@@ -1062,6 +1068,9 @@ natsAuthCalloutService:
 {{- end }}
 {{- if $llmEnabled }}
 {{- $_ := set $stackNvcfRemoteConfig "llm" (dict "request-router" (dict "worker-address" $llmRequestRouterWorkerAddress)) }}
+{{- end }}
+{{- if $delegatedWorkerTokensEnabled }}
+{{- $_ := set $stackNvcfRemoteConfig "worker" (dict "delegated-token" (dict "enabled" $delegatedWorkerTokensEnabled)) }}
 {{- end }}
 {{- if $stackNvcfRemoteConfig }}
 {{- $_ := set $stackApiRemoteConfigData "nvcf" $stackNvcfRemoteConfig }}
@@ -1221,9 +1230,22 @@ api:
   {{- $_ := set $apiEnv "NVCF_NATS_REPLICAS" . }}
   {{- end }}
   {{- $apiEnv = mergeOverwrite $apiEnv $renderedApiEnv }}
+  {{- /* api.env can override the worker endpoint the API advertises, so check the merged value too. */}}
+  {{- if and $delegatedWorkerTokensEnabled (not (hasPrefix "https://" (dig "NVCF_GLOBAL_FQDN_GRPC" "" $apiEnv | toString | trim))) }}
+  {{- fail "security.delegatedWorkerTokens.enabled requires the NVCF API worker gRPC endpoint to be an https:// URL, but api.env.NVCF_GLOBAL_FQDN_GRPC overrides global.workerEndpoints.nvcfGrpcServiceURL with a non-https value: workers present their mounted token only over TLS" }}
+  {{- end }}
   env:
     {{- toYaml $apiEnv | nindent 4 }}
-  {{- with dig "api" "podAnnotations" dict .Values }}
+  {{- /* NVCF API reads the delegated token setting from remote config once at
+         startup, so the stack rolls the pods when the setting changes. */}}
+  {{- $apiPodAnnotations := deepCopy (dig "api" "podAnnotations" dict .Values) }}
+  {{- if hasKey $apiPodAnnotations "nvcf.nvidia.com/delegated-worker-tokens" }}
+  {{- fail "api.podAnnotations: nvcf.nvidia.com/delegated-worker-tokens is reserved for the stack" }}
+  {{- end }}
+  {{- if $delegatedWorkerTokensEnabled }}
+  {{- $_ := set $apiPodAnnotations "nvcf.nvidia.com/delegated-worker-tokens" "enabled" }}
+  {{- end }}
+  {{- with $apiPodAnnotations }}
   podAnnotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -1412,6 +1434,7 @@ nvctApi:
     {{- /* Keep the legacy worker alias until all NVCT builds consume the base URL directly. */}}
     NVCT_ESS_WORKER_BASE_URL: {{ . | quote }}
     {{- end }}
+    NVCT_WORKER_DELEGATEDTOKEN_ENABLED: {{ $delegatedWorkerTokensEnabled | toString | quote }}
     {{- with dig "nvctApi" "icmsBaseUrl" nil .Values }}
     NVCT_ICMS_BASE_URL: {{ . | quote }}
     {{- end }}
