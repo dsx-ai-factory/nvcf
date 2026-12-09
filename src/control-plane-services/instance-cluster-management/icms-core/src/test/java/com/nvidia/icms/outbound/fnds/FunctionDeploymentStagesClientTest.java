@@ -17,12 +17,14 @@
 package com.nvidia.icms.outbound.fnds;
 
 import static io.cloudevents.jackson.JsonFormat.CONTENT_TYPE;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -202,6 +204,36 @@ class FunctionDeploymentStagesClientTest {
                 arguments(false, true),
                 arguments(false, false)
         );
+    }
+
+    @Test
+    void v3TaskEventUsesTaskIdAsNamespace() {
+        mockFndsFlags(false, false);
+        when(icmsConfigurationProperties.isFndsMessagesEnabled()).thenReturn(true);
+        when(fndsStubService.postCloudEvents(any())).thenReturn(ResponseEntity.accepted().build());
+        FndsMessageV2Model message = createFndsMessage();
+        message.setFunctionId(null);
+        message.setFunctionVersionId(null);
+        message.setTaskId("task-1");
+
+        functionDeploymentStagesClient.sendFunctionDeploymentStage(message);
+
+        ArgumentCaptor<byte[]> payload = ArgumentCaptor.forClass(byte[].class);
+        verify(fndsStubService).postCloudEvents(payload.capture());
+        assertThat(new String(payload.getValue())).contains("\"namespace\":\"task-1\"");
+    }
+
+    @Test
+    void v3EventWithoutNamespaceIsNotSent() {
+        mockFndsFlags(false, false);
+        when(icmsConfigurationProperties.isFndsMessagesEnabled()).thenReturn(true);
+        FndsMessageV2Model message = createFndsMessage();
+        message.setFunctionVersionId(null);
+        message.setTaskId(null);
+
+        functionDeploymentStagesClient.sendFunctionDeploymentStage(message);
+
+        verify(fndsStubService, never()).postCloudEvents(any());
     }
 
     private FndsMessageV2Model createFndsMessage() {

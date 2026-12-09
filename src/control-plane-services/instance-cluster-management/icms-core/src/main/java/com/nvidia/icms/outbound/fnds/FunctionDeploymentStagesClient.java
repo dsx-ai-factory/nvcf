@@ -225,8 +225,14 @@ public class FunctionDeploymentStagesClient {
     }
 
     private Integer postMessageV3(@NotNull FndsMessageV2Model message) {
+        String namespace = namespaceOf(message);
+        if (Objects.isNull(namespace)) {
+            log.warn("postMessage V3: Instance {} has no function version or task id, event not sent",
+                     message.getInstanceId());
+            return 0;
+        }
         byte[] payload =
-                ("[" + new String(format.serialize(buildCloudEvent(message))) + "]").getBytes();
+                ("[" + new String(format.serialize(buildCloudEvent(message, namespace))) + "]").getBytes();
 
         try {
             ResponseEntity<Void> response = fndsStubService.postCloudEvents(payload);
@@ -250,16 +256,20 @@ public class FunctionDeploymentStagesClient {
         }
     }
 
-    private CloudEvent buildCloudEvent(@NotNull FndsMessageV2Model message) {
+    /** Event Ledger namespace: the function version for functions, the task id for tasks. */
+    private static String namespaceOf(@NotNull FndsMessageV2Model message) {
+        return Objects.nonNull(message.getFunctionVersionId())
+                ? message.getFunctionVersionId() : message.getTaskId();
+    }
+
+    private CloudEvent buildCloudEvent(@NotNull FndsMessageV2Model message, @NotNull String namespace) {
         var type = FndsStages.fromText(message.getEvent()).getCloudEventType();
         CloudEventBuilder cloudEventBuilder = CloudEventBuilder.v1()
                 .withId(UUID.randomUUID().toString())
                 .withSource(URI.create("nvidia-spot"))
                 .withTime(Instant.now().atOffset(ZoneOffset.UTC))
                 .withType(type);
-        if (Objects.nonNull(message.getFunctionVersionId())) {
-            cloudEventBuilder.withExtension("namespace", message.getFunctionVersionId());
-        }
+        cloudEventBuilder.withExtension("namespace", namespace);
         if (Objects.nonNull(message.getInstanceId())) {
             cloudEventBuilder.withExtension("instanceid", message.getInstanceId());
         }
