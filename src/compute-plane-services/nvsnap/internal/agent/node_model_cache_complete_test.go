@@ -467,3 +467,94 @@ func TestModelCacheDoesNotRestampAMetadataOnlyUnshardedCopy(t *testing.T) {
 		t.Fatal("a metadata-only copy from before the rule is served")
 	}
 }
+
+// podNameEnv makes a download vary by pod: it reads its pod's name.
+func podNameEnv(p *corev1.Pod) {
+	p.Spec.InitContainers[0].Env = append(p.Spec.InitContainers[0].Env, corev1.EnvVar{Name: "POD_NAME",
+		ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
+}
+
+// A copy from before the rule is judged in place when a pod of its key
+// comes to the node: an unjudged tree is served again unless the
+// download varies by pod; a complete tree is served either way.
+func TestModelCacheRestampsACopyFromBeforeTheRuleByItsVerdict(t *testing.T) {
+	unjudged := map[string]string{"m/config.json": "{}", "m/w.bin": "weights"}
+	for _, tc := range []struct {
+		name     string
+		mutate   func(*corev1.Pod)
+		files    map[string]string
+		served   bool
+		unjudged bool
+	}{
+		{"unjudged, the same for every pod", nil, unjudged, true, true},
+		{"unjudged, varies by pod", podNameEnv, unjudged, false, false},
+		{"complete, varies by pod", podNameEnv, fullTree(), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake.NewSimpleClientset()
+			a := newMCNode(t, kube, "a", map[string]string{})
+			pod := cachePodWith(t, "decode-0", "a", "u1", tc.mutate) // init not run yet
+			key := keyOf(pod)
+			gen := legacyGeneration(t, a.c.store, key, tc.files)
+			addPod(t, kube, pod)
+			a.c.tick(context.Background())
+			if a.has(key) != tc.served {
+				t.Fatalf("served = %v, want %v", a.has(key), tc.served)
+			}
+			if !tc.served {
+				return
+			}
+			m, err := modelcache.ReadManifest(gen)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.Unjudged != tc.unjudged || m.Complete == tc.unjudged {
+				t.Fatalf("verdict complete=%v unjudged=%v", m.Complete, m.Unjudged)
+			}
+		})
+	}
+}
+
+// A copy from before the rule whose verdict cannot be written (the disk
+// is full, or fails) is not used: its manifest and tree stay as they
+// were.
+func TestModelCacheDoesNotUseACopyFromBeforeTheRuleItCannotRestamp(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	pod := cachePod(t, "decode-0", "a", "u1") // init not run yet
+	key := keyOf(pod)
+	gen := legacyGeneration(t, a.c.store, key, fullTree())
+	before, err := os.ReadFile(filepath.Join(gen, modelcache.ManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readOnly(t, gen)
+	addPod(t, kube, pod)
+	a.c.tick(context.Background())
+	if a.has(key) {
+		t.Fatal("a copy whose verdict was not written is served")
+	}
+	after, err := os.ReadFile(filepath.Join(gen, modelcache.ManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("the manifest changed")
+	}
+	if _, err := os.Stat(filepath.Join(gen, modelcache.TreeDir, "m", "model-00001-of-00002.safetensors")); err != nil {
+		t.Fatalf("the tree changed: %v", err)
+	}
+}
+
+// readOnly makes dir unwritable, as a full or failing disk would for a
+// new file in it, until the test ends. Root ignores the mode.
+func readOnly(t *testing.T, dir string) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root writes through a read-only mode")
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+}
