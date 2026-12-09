@@ -356,9 +356,10 @@ func recordPolicy(cfg transform.Config, factory format.Factory) (string, error) 
 // keeps its transports in quarantine: they are the only copy, and sending
 // them would apply settings they were not prepared for.
 //
-// It runs at startup and again on every pass: a segment with a destination
-// in a batch that may have landed waits, its unsent destinations held from
-// batching, until that batch is done, and is then prepared again.
+// It runs at startup, on every pass and during drain intake. A segment
+// with a destination in a batch that may have landed waits, its unsent
+// destinations held from batching, until that batch is done, and is then
+// prepared again.
 func (u *Uploader) reprepareStale() error {
 	var errs []error
 	for _, b := range u.store.Batches() {
@@ -374,17 +375,15 @@ func (u *Uploader) reprepareStale() error {
 		if seg.State != journal.StatePrepared || seg.Backend != u.name {
 			continue
 		}
-		stale, batched, confirmed := false, false, 0
+		stale, confirmed := false, 0
 		for _, dest := range seg.Destinations {
 			stale = stale || dest.Transport.Policy != u.prepPolicy
 			if dest.State == journal.StateConfirmed {
 				// Its batch is finished, or gone when it was fenced.
 				confirmed++
-				continue
 			}
-			batched = batched || dest.BatchID != "" || dest.State != journal.StatePrepared
 		}
-		if !stale || batched {
+		if !stale || reprepareBlocked(seg) {
 			continue
 		}
 		same, err := sameSource(filepath.Join(u.cfg.SourceDir, seg.Name), seg)
@@ -411,6 +410,17 @@ func (u *Uploader) reprepareStale() error {
 		slog.Info("record policy changed; unsent segments are prepared again", "segments", discarded)
 	}
 	return errors.Join(errs...)
+}
+
+// Reprepare resets the whole segment, so every unfinished destination must
+// be prepared and outside a batch before any stale transport can be replaced.
+func reprepareBlocked(seg journal.Segment) bool {
+	for _, dest := range seg.Destinations {
+		if dest.State != journal.StateConfirmed && (dest.BatchID != "" || dest.State != journal.StatePrepared) {
+			return true
+		}
+	}
+	return false
 }
 
 // sameSource reports whether path still holds the segment's content: the

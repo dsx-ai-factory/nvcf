@@ -108,7 +108,12 @@ func (u *Uploader) Poll(ctx context.Context) error {
 // drain is retried here once its delay has passed.
 func (u *Uploader) takeClosed(ctx context.Context) error {
 	return errors.Join(
-		u.locked(&u.intakeMu, func() error { return u.intake(ctx, true) }),
+		u.locked(&u.intakeMu, func() error {
+			return errors.Join(
+				u.locked(&u.submitMu, u.reprepareStale),
+				u.intake(ctx, true),
+			)
+		}),
 		u.locked(&u.submitMu, func() error { return errors.Join(u.submitPrepared(ctx), u.resend(ctx)) }),
 	)
 }
@@ -165,6 +170,7 @@ func (u *Uploader) drain(ctx context.Context, began time.Time, extDone <-chan st
 		stopPoll()
 	}
 	for ctx.Err() == nil {
+		roundBegan := u.now()
 		if waiting && (!time.Now().Before(cutoff) || wait.Err() != nil) {
 			endWait("deadline")
 		}
@@ -216,7 +222,7 @@ func (u *Uploader) drain(ctx context.Context, began time.Time, extDone <-chan st
 				return nil
 			}
 		}
-		delay := u.drainDelay(deadline, polled)
+		delay := u.drainDelay(deadline, roundBegan, polled)
 		if waiting {
 			now := time.Now()
 			delay = min(delay, quiet/2, cutoff.Sub(now), max(quiet-still.stillFor(now), earliest.Sub(now)))
@@ -243,11 +249,19 @@ func (u *Uploader) drain(ctx context.Context, began time.Time, extDone <-chan st
 
 // Wake for a retry, lane or breaker resume between regular rounds. A poll
 // can also release prepared work after this round's delivery has finished.
-func (u *Uploader) drainDelay(deadline time.Time, afterPoll bool) time.Duration {
+func (u *Uploader) drainDelay(deadline, roundBegan time.Time, afterPoll bool) time.Duration {
 	now := time.Now()
 	delay := drainTick
-	if resume := u.policy.Breaker().ResumeAt().Sub(u.now()); resume > 0 && resume < deadline.Sub(now) {
-		delay = min(delay, resume)
+	if resumeAt := u.policy.Breaker().ResumeAt(); !resumeAt.IsZero() {
+		resume := resumeAt.Sub(u.now())
+		if resume <= 0 && resumeAt.After(roundBegan) {
+			// Intake may have stopped before the breaker expired during
+			// this round. Retry once; an old expiry must not cause a spin.
+			return 0
+		}
+		if resume > 0 && resume < deadline.Sub(now) {
+			delay = min(delay, resume)
+		}
 	}
 	wakeAt := func(at time.Time) {
 		if at.After(now) {
@@ -264,10 +278,11 @@ func (u *Uploader) drainDelay(deadline time.Time, afterPoll bool) time.Duration 
 		}
 	}
 	for _, seg := range u.store.Segments() {
+		repreparable := seg.State == journal.StatePrepared && seg.Backend == u.name && !reprepareBlocked(seg)
 		for lane, dest := range seg.Destinations {
 			if dest.State == journal.StatePrepared {
 				hold := u.policy.Held(now, lane).Until
-				if afterPoll && dest.BatchID == "" && dest.Transport.Policy == u.prepPolicy && !hold.After(now) {
+				if afterPoll && dest.BatchID == "" && (dest.Transport.Policy == u.prepPolicy || repreparable) && !hold.After(now) {
 					return 0
 				}
 				wakeAt(hold)
@@ -296,18 +311,12 @@ func (u *Uploader) drainPending(deadline time.Time) (bool, error) {
 			// Reprepare operates on the whole segment and waits for every
 			// unfinished destination to leave its batch. Count those batches
 			// below, but not stale work that cannot bypass them.
-			reprepareBlocked := false
-			for _, dest := range seg.Destinations {
-				if dest.State != journal.StateConfirmed && (dest.BatchID != "" || dest.State != journal.StatePrepared) {
-					reprepareBlocked = true
-					break
-				}
-			}
+			blocked := reprepareBlocked(seg)
 			for lane, dest := range seg.Destinations {
 				if dest.State == journal.StateConfirmed {
 					continue
 				}
-				if dest.BatchID == "" && dest.Transport.Policy != u.prepPolicy && reprepareBlocked {
+				if dest.BatchID == "" && dest.Transport.Policy != u.prepPolicy && blocked {
 					continue
 				}
 				if b, ok := u.store.Batch(dest.BatchID); ok {
