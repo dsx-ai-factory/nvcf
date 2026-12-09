@@ -45,7 +45,7 @@ func Classify(sql string) Class {
 }
 
 // stripComments blanks out everything CQL does not execute: line comments,
-// block comments, and single-quoted strings. Keyword matching runs on what is
+// block comments, single-quoted strings, and double-quoted identifiers. Keyword matching runs on what is
 // left, so a DROP mentioned in a comment or a table's comment option is not
 // mistaken for one the database will perform.
 //
@@ -80,6 +80,24 @@ func stripComments(sql string) string {
 				}
 				// '' is an escaped quote inside the string, not its end.
 				if i+1 < len(sql) && sql[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				i++
+				break
+			}
+			b.WriteByte(' ')
+		case sql[i] == '"':
+			// A double-quoted identifier may contain ', --, or /*, and uses
+			// "" as its own escape. Blanking it is safe: an identifier is
+			// never a keyword the database executes.
+			i++
+			for i < len(sql) {
+				if sql[i] != '"' {
+					i++
+					continue
+				}
+				if i+1 < len(sql) && sql[i+1] == '"' {
 					i += 2
 					continue
 				}
