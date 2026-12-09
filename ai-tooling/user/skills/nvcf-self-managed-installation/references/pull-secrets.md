@@ -25,7 +25,8 @@ helm install kyverno kyverno/kyverno -n kyverno --create-namespace \
 ### 2. Create control-plane pull secrets
 
 ```bash
-export NGC_API_KEY="<your-ngc-api-key>"
+# Enter the key without echoing it or keeping it in shell history.
+read -r -s -p "NGC API key: " NGC_API_KEY && echo && export NGC_API_KEY
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
   kubectl --context <control-plane-context> create namespace "$ns" \
@@ -33,12 +34,12 @@ for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-m
 done
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
-  kubectl --context <control-plane-context> create secret docker-registry nvcr-creds \
-    --docker-server=nvcr.io \
-    --docker-username='$oauthtoken' \
-    --docker-password="$NGC_API_KEY" \
-    --namespace="$ns" \
-    --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
+  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+    kubectl --context <control-plane-context> create secret generic nvcr-creds \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      --namespace="$ns" \
+      --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
 done
 ```
 
@@ -100,13 +101,13 @@ kubectl --context <compute-plane-context> create namespace nvca-operator \
   --dry-run=client -o yaml | \
   kubectl --context <compute-plane-context> apply -f -
 
-kubectl --context <compute-plane-context> create secret docker-registry nvcr-creds \
-  --docker-server=nvcr.io \
-  --docker-username='$oauthtoken' \
-  --docker-password="$NGC_API_KEY" \
-  --namespace=nvca-operator \
-  --dry-run=client -o yaml | \
-  kubectl --context <compute-plane-context> apply -f -
+printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+  "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+  kubectl --context <compute-plane-context> create secret generic nvcr-creds \
+    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+    --namespace=nvca-operator \
+    --dry-run=client -o yaml | \
+    kubectl --context <compute-plane-context> apply -f -
 ```
 
 Reference it in the compute-plane environment file:

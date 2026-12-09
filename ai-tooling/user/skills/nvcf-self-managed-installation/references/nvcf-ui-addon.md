@@ -29,13 +29,14 @@ registry:
 kubectl create namespace nvcf-ui --dry-run=client -o yaml | kubectl apply -f -
 
 # Only if pulling from a private registry (e.g., NGC nvcr.io)
-export NGC_API_KEY="<your-key>"
-kubectl create secret docker-registry nvcr-creds \
-  --docker-server=nvcr.io \
-  --docker-username='$oauthtoken' \
-  --docker-password="$NGC_API_KEY" \
-  --namespace=nvcf-ui \
-  --dry-run=client -o yaml | kubectl apply -f -
+# Enter the key without echoing it or keeping it in shell history.
+read -r -s -p "NGC API key: " NGC_API_KEY && echo && export NGC_API_KEY
+printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
+  "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
+  kubectl create secret generic nvcr-creds \
+    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+    --namespace=nvcf-ui \
+    --dry-run=client -o yaml | kubectl apply -f -
 ```
 
 The default route host is `nvcf-ui.<domain>` and the backend is
