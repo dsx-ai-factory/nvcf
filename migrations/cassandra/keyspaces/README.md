@@ -9,11 +9,9 @@ Migrations are applied in filename order and follow the naming convention:
 NN_description.up.sql
 ```
 
-The schemas in this directory follow a clean-slate model. There are no delta
-`ALTER TABLE` migrations. Each `03_init_tables.up.sql` represents the complete,
-canonical schema for its keyspace at the pinned upstream service version. When the
-upstream schema changes, `03_init_tables.up.sql` is updated in place and the
-pinned version reference is bumped accordingly.
+Each `03_init_tables.up.sql` provides a baseline schema. Fresh installations apply
+the baseline and all later migrations. Upgrades apply migrations newer than the
+version recorded for the keyspace.
 
 ---
 
@@ -49,12 +47,13 @@ pinned version reference is bumped accordingly.
 
 ## Conventions and Rules
 
-### Clean-Slate Model
+### API Keys
 
-This repo does not use incremental `ALTER TABLE` migrations for fresh
-installations. The `03_init_tables.up.sql` file always reflects the full desired
-schema. This avoids the complexity of replaying a long chain of deltas on new
-clusters.
+The API Keys baseline includes the account-aware key table, management indexes,
+and owner-status tables for fresh installations. Migration
+[`04_add_nca_id_and_keys_by_account.up.sql`](api_keys_api/04_add_nca_id_and_keys_by_account.up.sql)
+adds the same schema to existing clusters. Existing key rows stay in their
+current tables.
 
 ### Upstream vs. Our Values
 
@@ -79,10 +78,10 @@ upstream:
      -o /tmp/upstream_schema.cql
    ```
 
-3. Diff against the current `03_init_tables.up.sql`. Identify:
+3. Diff against the current `03_init_tables.up.sql` and subsequent migrations. Identify:
    - Net-new tables or columns
    - Dropped tables or columns
    - Any data/config values that must use our deployment's values
-4. Update `03_init_tables.up.sql` in place.
-5. Update the Schema Sources table in this README with the new version and
-   commit SHA.
+4. Add a numbered migration for changes that must reach existing deployments.
+5. Update the Schema Sources table in this README if the baseline version or
+   commit SHA changes.
