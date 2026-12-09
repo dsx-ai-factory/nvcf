@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -244,4 +245,81 @@ func TestDeleteAPIKey_ErrorResponses(t *testing.T) {
 			}
 		})
 	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	done := make(chan string)
+	go func() {
+		out, _ := io.ReadAll(r)
+		done <- string(out)
+	}()
+	defer func() { os.Stdout = orig }()
+	fn()
+	require.NoError(t, w.Close())
+	return <-done
+}
+
+func TestGenerateAPIKey_DebugOutputRedactsKeyValue(t *testing.T) {
+	const secret = "nvapi-super-secret-generated-key"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":"key-1","value":"` + secret + `","nested":[{"value":"` + secret + `"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	var got string
+	out := captureStdout(t, func() {
+		var err error
+		got, err = NewClient(&Config{ServiceURL: srv.URL, ServiceID: "svc-id", Debug: true}).
+			GenerateAPIKey(context.Background(), "test", time.Now().Add(time.Hour), nil)
+		require.NoError(t, err)
+	})
+
+	assert.Equal(t, secret, got)
+	assert.NotContains(t, out, secret)
+	assert.Contains(t, out, "key-1")
+	assert.Contains(t, out, "[REDACTED]")
+}
+
+func TestRedactKeyValues_MasksCredentialFieldsWithoutCase(t *testing.T) {
+	body := []byte(`{"id":"k1","Token":"tok-marker","data":{"SECRET":"sec-marker","apiKey":"key-marker","api_key":"key2-marker"},"Value":"val-marker"}`)
+	out := RedactKeyValues(body)
+	for _, marker := range []string{"tok-marker", "sec-marker", "key-marker", "key2-marker", "val-marker"} {
+		assert.NotContains(t, out, marker)
+	}
+	assert.Contains(t, out, "k1")
+}
+
+func TestRedactKeyValues_NonJSONBodyIsNotEchoed(t *testing.T) {
+	out := RedactKeyValues([]byte("value=nvapi-secret"))
+	assert.NotContains(t, out, "nvapi-secret")
+}
+
+// Go keeps Authorization on a redirect to the same host on another port, so
+// the client must strip it itself.
+func TestListAPIKeys_DoesNotSendTokenOnCrossOriginRedirect(t *testing.T) {
+	var gotAuth string
+	reached := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"keys":[]}`))
+	}))
+	defer target.Close()
+	src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer src.Close()
+
+	c := NewClient(&Config{ServiceURL: src.URL, JWTToken: "admin-jwt"})
+	_, err := c.ListAPIKeys(context.Background())
+	require.NoError(t, err)
+	require.True(t, reached, "redirect target was not reached")
+	assert.Empty(t, gotAuth, "admin token was forwarded to another origin")
 }

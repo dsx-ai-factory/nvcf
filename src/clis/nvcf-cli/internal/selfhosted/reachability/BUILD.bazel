@@ -20,6 +20,7 @@ go_library(
     srcs = ["reachability.go"],
     importpath = "nvcf-cli/internal/selfhosted/reachability",
     visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+    deps = ["//src/clis/nvcf-cli/internal/httpsafe"],
 )
 
 go_test(

@@ -224,6 +224,9 @@ func TestNewStateManagerForConfig_StatePath(t *testing.T) {
 		{filepath.Join(home, "dev.yaml"), filepath.Join(home, ".nvcf-cli.dev.state")},
 		// A file literally named nvcf-cli.yaml (no leading dot) is a distinct named config
 		{"nvcf-cli.yaml", filepath.Join(home, ".nvcf-cli.nvcf-cli.state")},
+		// A default-named config outside the home directory, such as one in a
+		// project checkout, does not share the home state
+		{"/srv/project/.nvcf-cli.yaml", filepath.Join(home, ".nvcf-cli.local-"+configDirID("/srv/project/.nvcf-cli.yaml")+".state")},
 	}
 
 	for _, tt := range tests {
@@ -276,4 +279,16 @@ func TestLoad_KeepsStateWhenFileIsInvalid(t *testing.T) {
 	require.Error(t, sm.Load())
 
 	assert.Equal(t, "function-key", sm.GetState().APIKey)
+}
+
+func TestNewStateManagerForConfig_ProjectConfigDoesNotShareHomeState(t *testing.T) {
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+	projectA := NewStateManagerForConfig(filepath.Join(t.TempDir(), ".nvcf-cli.yaml"))
+	projectB := NewStateManagerForConfig(filepath.Join(t.TempDir(), ".nvcf-cli.yml"))
+	homeState := filepath.Join(home, ".nvcf-cli.state")
+
+	assert.NotEqual(t, homeState, projectA.statePath)
+	assert.NotEqual(t, homeState, projectB.statePath)
+	assert.NotEqual(t, projectA.statePath, projectB.statePath)
 }

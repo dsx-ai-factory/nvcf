@@ -35,6 +35,7 @@ import (
 	"strings"
 	"time"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/state"
 
 	"github.com/spf13/viper"
@@ -73,6 +74,10 @@ type Config struct {
 
 	EventLedgerAPIKey string // Event Ledger read API key (EVENT_LEDGER_API_KEY)
 
+	// TokenFromState is true when Token was loaded from the saved state
+	// file rather than from the environment or the config file.
+	TokenFromState bool
+
 	// Account configuration
 	ClientID string // NVIDIA Cloud Account client ID (NVCF_CLIENT_ID)
 
@@ -92,6 +97,11 @@ type Config struct {
 	InvokeHost string // Host header for invocation requests (e.g., "invocation.gateway.example.com")
 	ICMSHost   string // Host header for SIS/ICMS requests; allows pairing icms_url=http://<bare-elb> with Host: sis.<elb> for gateway-routed self-hosted deployments where sis.<elb> does not DNS-resolve.
 	NVCTHost   string // Host header for NVCT (task) API requests; allows pairing base_nvct_url=http://<bare-gateway> with Host: tasks.<domain> for gateway-routed self-hosted deployments where tasks.<domain> does not DNS-resolve.
+
+	// API Keys service route (api_keys_service_url, api_keys_host). Empty
+	// values mean the command defaults apply.
+	APIKeysServiceURL string
+	APIKeysHost       string
 
 	// TLSConfig, when set, establishes the management-API TLS trust (R-4):
 	// system roots or a configured CA bundle. It is applied to the HTTP transport
@@ -187,6 +197,53 @@ func loadStateForActiveConfig() (*state.State, error) {
 	return state.GetState(), err
 }
 
+// loadRouteConfig reads the account, URLs, and Host overrides that decide where
+// requests, and therefore credentials, are sent.
+func loadRouteConfig() *Config {
+	return &Config{
+		ClientID:      getConfigValueWithDefault("client_id", "nvcf-default"),
+		BaseHTTPURL:   getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com"),
+		BaseGRPCURL:   getConfigValueWithDefault("grpc_url", getConfigValueWithDefault("base_grpc_url", "grpc.nvcf.nvidia.com:443")),
+		BaseInvokeURL: getConfigValueWithDefault("invoke_url", getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com")),
+		BaseNVCTURL:   getConfigValueWithDefault("base_nvct_url", "https://api.nvct.nvidia.com"),
+		APIHost:       getConfigValue("api_host"),
+		InvokeHost:    getConfigValue("invoke_host"),
+		NVCTHost:      getConfigValue("nvct_host"),
+		ICMSURL:       getConfigValue("icms_url"),
+		ICMSHost:      getConfigValue("icms_host"),
+
+		APIKeysServiceURL: routeValueWithDefault("api_keys_service_url", DefaultAPIKeysServiceURL),
+		APIKeysHost:       routeValue("api_keys_host"),
+
+		Debug: viper.GetBool("debug"),
+	}
+}
+
+// DefaultAPIKeysServiceURL is the API Keys service the commands use when
+// api_keys_service_url is not set.
+const DefaultAPIKeysServiceURL = "https://api-keys.nvcf.nvidia.com"
+
+// routeValue reads key the way the API Keys commands do: a literal
+// environment variable first, then Viper (environment or config file).
+func routeValue(key string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return getConfigValue(key)
+}
+
+// routeValueWithDefault is routeValue with the default the API Keys commands
+// apply when key is not set, so the binding names the URL actually used.
+func routeValueWithDefault(key, defaultValue string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	if viper.IsSet(key) {
+		return viper.GetString(key)
+	}
+	return defaultValue
+}
+
 // Environment variables take precedence over config file values, with state file fallback
 func LoadConfig() (*Config, error) {
 	// Load state first to get potential token fallbacks
@@ -197,6 +254,8 @@ func LoadConfig() (*Config, error) {
 			log.Printf("DEBUG: Could not load state file (not an error): %v", err)
 		}
 	}
+	route := loadRouteConfig()
+	currentState = boundStateCredentials(currentState, route)
 	config := &Config{
 		// OAuth2 configuration (Viper maps: oauth2_client_id → NVCF_OAUTH2_CLIENT_ID)
 		OAuth2ClientID:      getConfigValue("oauth2_client_id"),
@@ -210,23 +269,29 @@ func LoadConfig() (*Config, error) {
 		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
-		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
+		ClientID: route.ClientID,
 
 		// Common configuration (Viper maps: base_http_url → NVCF_BASE_HTTP_URL, etc.)
-		BaseHTTPURL:    getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com"),
-		BaseGRPCURL:    getConfigValueWithDefault("grpc_url", getConfigValueWithDefault("base_grpc_url", "grpc.nvcf.nvidia.com:443")),
-		BaseInvokeURL:  getConfigValueWithDefault("invoke_url", getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com")),
-		BaseNVCTURL:    getConfigValueWithDefault("base_nvct_url", "https://api.nvct.nvidia.com"),
-		ICMSURL:        getConfigValue("icms_url"),
+		BaseHTTPURL:    route.BaseHTTPURL,
+		BaseGRPCURL:    route.BaseGRPCURL,
+		BaseInvokeURL:  route.BaseInvokeURL,
+		BaseNVCTURL:    route.BaseNVCTURL,
+		ICMSURL:        route.ICMSURL,
 		DefaultTimeout: 300 * time.Second,
 		Debug:          viper.GetBool("debug"),
 		Demo:           viper.GetBool("demo"),
 
 		// Host header overrides for self-hosted deployments
-		APIHost:    getConfigValue("api_host"),
-		InvokeHost: getConfigValue("invoke_host"),
-		ICMSHost:   getConfigValue("icms_host"),
-		NVCTHost:   getConfigValue("nvct_host"),
+		APIHost:    route.APIHost,
+		InvokeHost: route.InvokeHost,
+		ICMSHost:   route.ICMSHost,
+		NVCTHost:   route.NVCTHost,
+
+		// API Keys service route, used to bind the saved admin token
+		APIKeysServiceURL: route.APIKeysServiceURL,
+		APIKeysHost:       route.APIKeysHost,
+
+		TokenFromState: getTokenSource("token", currentState.Token, currentState.TokenExpiration) == "state",
 
 		// Cluster mode configuration (deprecated, always false)
 		ClusterMode:    false,
@@ -357,6 +422,8 @@ func LoadConfigWithoutAuth() (*Config, error) {
 			log.Printf("DEBUG: Could not load state file (not an error): %v", err)
 		}
 	}
+	route := loadRouteConfig()
+	currentState = boundStateCredentials(currentState, route)
 	config := &Config{
 		// OAuth2 configuration (Viper maps: oauth2_client_id → NVCF_OAUTH2_CLIENT_ID)
 		OAuth2ClientID:      getConfigValue("oauth2_client_id"),
@@ -370,23 +437,29 @@ func LoadConfigWithoutAuth() (*Config, error) {
 		EventLedgerAPIKey: getTokenWithFallback("event_ledger_api_key", currentState.EventLedgerAPIKey, currentState.EventLedgerAPIKeyExpiration),
 
 		// Account configuration (Viper maps: client_id → NVCF_CLIENT_ID)
-		ClientID: getConfigValueWithDefault("client_id", "nvcf-default"),
+		ClientID: route.ClientID,
 
 		// Common configuration (Viper maps: base_http_url → NVCF_BASE_HTTP_URL, etc.)
-		BaseHTTPURL:    getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com"),
-		BaseGRPCURL:    getConfigValueWithDefault("grpc_url", getConfigValueWithDefault("base_grpc_url", "grpc.nvcf.nvidia.com:443")),
-		BaseInvokeURL:  getConfigValueWithDefault("invoke_url", getConfigValueWithDefault("base_http_url", "https://api.nvcf.nvidia.com")),
-		BaseNVCTURL:    getConfigValueWithDefault("base_nvct_url", "https://api.nvct.nvidia.com"),
-		ICMSURL:        getConfigValue("icms_url"),
+		BaseHTTPURL:    route.BaseHTTPURL,
+		BaseGRPCURL:    route.BaseGRPCURL,
+		BaseInvokeURL:  route.BaseInvokeURL,
+		BaseNVCTURL:    route.BaseNVCTURL,
+		ICMSURL:        route.ICMSURL,
 		DefaultTimeout: 300 * time.Second,
 		Debug:          viper.GetBool("debug"),
 		Demo:           viper.GetBool("demo"),
 
 		// Host header overrides for self-hosted deployments
-		APIHost:    getConfigValue("api_host"),
-		InvokeHost: getConfigValue("invoke_host"),
-		ICMSHost:   getConfigValue("icms_host"),
-		NVCTHost:   getConfigValue("nvct_host"),
+		APIHost:    route.APIHost,
+		InvokeHost: route.InvokeHost,
+		ICMSHost:   route.ICMSHost,
+		NVCTHost:   route.NVCTHost,
+
+		// API Keys service route, used to bind the saved admin token
+		APIKeysServiceURL: route.APIKeysServiceURL,
+		APIKeysHost:       route.APIKeysHost,
+
+		TokenFromState: getTokenSource("token", currentState.Token, currentState.TokenExpiration) == "state",
 
 		// Cluster mode configuration (deprecated, always false)
 		ClusterMode:    false,
@@ -572,7 +645,9 @@ func NewClient(config *Config) (*Client, error) {
 		// Set up transport chain: Debug -> Auth -> HTTP
 		// This way auth transport adds headers first, then debug transport sees them
 
-		var finalTransport http.RoundTripper = baseTransport
+		// Credential headers are stripped below the auth layer so a redirect
+		// to another origin never receives a token.
+		finalTransport := httpsafe.NewTransport(baseTransport)
 
 		// Add authentication transport layer (this adds the Authorization header)
 		if config.Token != "" {
@@ -597,12 +672,13 @@ func NewClient(config *Config) (*Client, error) {
 		// Add debug transport layer INSIDE the auth layer (so it sees auth headers)
 		if config.Debug {
 			// Replace the base transport in the auth layer with debug transport
+			debugBase := httpsafe.NewTransport(newDebugTransport(baseTransport))
 			if config.Token != "" {
-				finalTransport = newMultiTokenTransport(config.APIKey, config.Token, newDebugTransport(baseTransport))
+				finalTransport = newMultiTokenTransport(config.APIKey, config.Token, debugBase)
 			} else {
 				finalTransport = &BearerTokenTransport{
 					Token: config.APIKey,
-					Base:  newDebugTransport(baseTransport),
+					Base:  debugBase,
 				}
 			}
 		}
@@ -640,7 +716,7 @@ func NewClient(config *Config) (*Client, error) {
 		// Create HTTP client with OAuth2 transport. The context client is used
 		// by oauth2 for both token acquisition and the returned transport base.
 		ctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{
-			Transport: baseTransport,
+			Transport: httpsafe.NewTransport(baseTransport),
 			Timeout:   config.DefaultTimeout,
 		})
 		httpClient = oauth2Config.Client(ctx)
@@ -673,8 +749,11 @@ func NewClient(config *Config) (*Client, error) {
 	var nvctHTTPClient *http.Client
 	if config.NVCTAPIKey != "" {
 		nvctHTTPClient = &http.Client{
-			Transport: &BearerTokenTransport{Token: config.NVCTAPIKey},
-			Timeout:   config.DefaultTimeout,
+			Transport: &BearerTokenTransport{
+				Token: config.NVCTAPIKey,
+				Base:  httpsafe.NewTransport(http.DefaultTransport),
+			},
+			Timeout: config.DefaultTimeout,
 		}
 	}
 

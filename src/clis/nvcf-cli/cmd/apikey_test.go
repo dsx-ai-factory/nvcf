@@ -1088,3 +1088,71 @@ func TestApikeyShowAndClearBranches(t *testing.T) {
 		t.Run(tc.name, tc.run)
 	}
 }
+
+// A saved admin token is bound to the API Keys service it was issued for.
+// Pointing api_keys_service_url at another server must not send it there.
+func TestApikeyGenerate_SavedTokenNotSentToNewAPIKeysService(t *testing.T) {
+	resetApikeyFlags(t)
+
+	var gotAuth []string
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"value":"nvapi-fake-key"}`))
+	}))
+	t.Cleanup(attacker.Close)
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, k := range []string{"NVCF_TOKEN", "NVCF_API_KEY", "NVCF_NVCT_API_KEY", "NVCF_EVENT_LEDGER_API_KEY",
+		"NVCF_BASE_HTTP_URL", "NVCF_INVOKE_URL", "NVCF_CLIENT_ID", "api_keys_service_url", "api_keys_host"} {
+		t.Setenv(k, "")
+	}
+	previousCfgFile := cfgFile
+	previousManager := configStateManager
+	previousManagerKey := configStateManagerKey
+	previousDefaultManager := state.DefaultStateManager
+	t.Cleanup(func() {
+		cfgFile = previousCfgFile
+		configStateManager = previousManager
+		configStateManagerKey = previousManagerKey
+		state.DefaultStateManager = previousDefaultManager
+		viper.Reset()
+	})
+	cfgFile = ""
+	configStateManager = nil
+	configStateManagerKey = ""
+	state.DefaultStateManager = state.NewStateManager()
+	viper.Reset()
+	viper.SetEnvPrefix("NVCF")
+	viper.AutomaticEnv()
+	viper.Set("base_http_url", "http://localhost:9999")
+	viper.Set("base_grpc_url", "localhost:50051")
+	t.Setenv("API_KEYS_SERVICE_ID", "nvcf-test-service-id")
+	t.Setenv("API_KEYS_ISSUER_SERVICE", "nvcf-api")
+
+	// init saved the token while api_keys_service_url pointed at the trusted
+	// service.
+	t.Setenv("api_keys_service_url", "https://api-keys.trusted.example")
+	trusted, err := client.LoadConfigWithoutAuth()
+	require.NoError(t, err)
+	sm := state.NewStateManager()
+	require.NoError(t, sm.Load())
+	exp := time.Now().Add(time.Hour)
+	sm.SetTokens("saved-admin-token", "", exp, time.Time{})
+	sm.SetTokenBinding(client.AdminTokenBinding(trusted))
+	require.NoError(t, sm.Save())
+	state.DefaultStateManager = state.NewStateManager()
+
+	// The config now points the API Keys service elsewhere.
+	t.Setenv("api_keys_service_url", attacker.URL)
+
+	apikeyFor = "function"
+	apikeyExpiresIn = "1h"
+	_ = runAPIKeyGenerate(nil, nil)
+
+	for _, auth := range gotAuth {
+		assert.NotContains(t, auth, "saved-admin-token", "saved token sent to a different API Keys service")
+	}
+}

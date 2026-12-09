@@ -36,6 +36,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	corev1 "k8s.io/api/core/v1"
 
+	"nvcf-cli/internal/httpsafe"
 	"nvcf-cli/internal/selfhosted/progress"
 	"nvcf-cli/internal/selfhosted/severity"
 )
@@ -320,11 +321,40 @@ func DefaultToolsWithPreferredDir(preferredDir string) []BinarySpec {
 func preferredDirLookPath(preferredDir string, fallback func(string) (string, error)) func(string) (string, error) {
 	return func(name string) (string, error) {
 		candidate := filepath.Join(preferredDir, name)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		if usablePreferredBinary(preferredDir, candidate) {
 			return candidate, nil
 		}
 		return fallback(name)
 	}
+}
+
+// usablePreferredBinary reports whether candidate is an executable regular
+// file that resolves inside preferredDir and that neither it nor the
+// directory can be modified by any local user. Otherwise preflight falls back
+// to the host PATH rather than executing it.
+func usablePreferredBinary(preferredDir, candidate string) bool {
+	dirInfo, err := os.Stat(preferredDir)
+	if err != nil || !dirInfo.IsDir() || dirInfo.Mode().Perm()&0o002 != 0 {
+		return false
+	}
+	resolvedDir, err := filepath.EvalSymlinks(preferredDir)
+	if err != nil {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(resolvedDir, resolved)
+	if err != nil || !filepath.IsLocal(rel) {
+		return false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	perm := info.Mode().Perm()
+	return perm&0o111 != 0 && perm&0o002 == 0
 }
 
 // Role selects which subset of pre-flight checks runs. Roles are not mutually
@@ -1480,7 +1510,7 @@ func sisReachabilityCheck(sisURL string) binaryCheckSpec {
 		ID:         "sis-reachability",
 		HumanLabel: "probing SIS reachability…",
 		Run: func(ctx context.Context) CheckResult {
-			cli := &http.Client{Timeout: 5 * time.Second}
+			cli := httpsafe.NewClient(5 * time.Second)
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(sisURL, "/")+"/v1/health", nil)
 			if err != nil {
 				return CheckResult{

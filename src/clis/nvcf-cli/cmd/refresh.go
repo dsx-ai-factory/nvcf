@@ -101,6 +101,7 @@ func runRefresh(cmd *cobra.Command, args []string) error {
 		account = config.ClusterConfig.NVCFAccount
 	}
 	sm.SetEndpoints(config.BaseHTTPURL, config.BaseInvokeURL, account)
+	sm.SetTokenBinding(client.AdminTokenBinding(config))
 
 	if err := SaveStateForCurrentCommand(); err != nil {
 		logging.Warning("Failed to save state: %v", err)

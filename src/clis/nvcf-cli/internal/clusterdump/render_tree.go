@@ -79,17 +79,17 @@ func writeDumpTree(d Dump, sink fileSink) error {
 
 	for _, pl := range planes {
 		for _, r := range pl.p.Resources {
-			rel := path.Join(pl.dir, "namespaces", r.Namespace, r.Resource, r.Name+".yaml")
+			rel := path.Join(pl.dir, "namespaces", pathSegment(r.Namespace), pathSegment(r.Resource), pathSegment(r.Name)+".yaml")
 			if err := sink(rel, r.YAML); err != nil {
 				return err
 			}
 		}
 		for _, lg := range pl.p.PodLogs {
-			name := lg.Container + ".log"
+			name := pathSegment(lg.Container) + ".log"
 			if lg.Previous {
-				name = lg.Container + ".previous.log"
+				name = pathSegment(lg.Container) + ".previous.log"
 			}
-			rel := path.Join(pl.dir, "namespaces", lg.Namespace, "pods", lg.Pod, name)
+			rel := path.Join(pl.dir, "namespaces", pathSegment(lg.Namespace), "pods", pathSegment(lg.Pod), name)
 			body := lg.Body
 			if lg.Truncated {
 				body = append(append([]byte{}, body...), []byte(truncationNotice)...)
@@ -114,12 +114,12 @@ func writeDumpTree(d Dump, sink fileSink) error {
 			}
 		}
 		for _, sn := range pl.p.StuckNamespaces {
-			if err := sink(path.Join(pl.dir, "stuck-namespaces", sn.Name+".txt"), []byte(renderStuckNamespace(sn))); err != nil {
+			if err := sink(path.Join(pl.dir, "stuck-namespaces", pathSegment(sn.Name)+".txt"), []byte(renderStuckNamespace(sn))); err != nil {
 				return err
 			}
 		}
 		for _, h := range pl.p.HelmDetails {
-			base := path.Join(pl.dir, "helm", h.Namespace, h.Name)
+			base := path.Join(pl.dir, "helm", pathSegment(h.Namespace), pathSegment(h.Name))
 			if h.Manifest != "" {
 				if err := sink(path.Join(base, "manifest.yaml"), []byte(h.Manifest)); err != nil {
 					return err
@@ -162,6 +162,62 @@ func writeDumpTree(d Dump, sink fileSink) error {
 		}
 	}
 	return sink("upload.txt", []byte(up.String()))
+}
+
+// pathSegment turns a name reported by the cluster into a single safe path
+// component. Separators and NUL become "_", the empty, "." and ".." names are
+// replaced so a component can never address a parent directory, and Windows
+// reserved device names (con, nul, com1, ...) get a "_" suffix so the bundle
+// can be written and extracted on Windows.
+func pathSegment(name string) string {
+	switch name {
+	case "", ".":
+		return "_"
+	case "..":
+		return "__"
+	}
+	seg := strings.Map(func(r rune) rune {
+		switch r {
+		case '/', '\\', 0:
+			return '_'
+		}
+		return r
+	}, name)
+	return avoidWindowsReservedName(seg)
+}
+
+// avoidWindowsReservedName appends "_" to the stem of seg when Windows treats
+// it as a device name. Windows ignores case and any extension, and trims
+// trailing spaces and dots, when it checks device names.
+func avoidWindowsReservedName(seg string) string {
+	stem, rest := seg, ""
+	if i := strings.IndexByte(seg, '.'); i >= 0 {
+		stem, rest = seg[:i], seg[i:]
+	}
+	if isWindowsReservedName(strings.TrimRight(stem, " ")) {
+		return stem + "_" + rest
+	}
+	return seg
+}
+
+func isWindowsReservedName(stem string) bool {
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if len(stem) == 4 {
+		prefix := strings.ToUpper(stem[:3])
+		if (prefix == "COM" || prefix == "LPT") && stem[3] >= '0' && stem[3] <= '9' {
+			return true
+		}
+	}
+	if r := []rune(stem); len(r) == 4 {
+		prefix := strings.ToUpper(string(r[:3]))
+		if (prefix == "COM" || prefix == "LPT") && strings.ContainsRune("\u00b9\u00b2\u00b3", r[3]) {
+			return true
+		}
+	}
+	return false
 }
 
 // renderICMSSummary formats the ICMSRequest triage table.

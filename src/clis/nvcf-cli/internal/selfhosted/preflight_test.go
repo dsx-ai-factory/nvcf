@@ -220,6 +220,60 @@ func TestDefaultToolsWithPreferredDirUsesPinnedBinary(t *testing.T) {
 	assert.Equal(t, pinnedHelm, path)
 }
 
+func TestDefaultToolsWithPreferredDirRejectsUnsafeBinaries(t *testing.T) {
+	// A safe helm on PATH, so a rejected candidate must select it.
+	fallbackDir := t.TempDir()
+	fallbackHelm := filepath.Join(fallbackDir, "helm")
+	require.NoError(t, os.WriteFile(fallbackHelm, []byte("#!/bin/sh\n"), 0o755))
+	t.Setenv("PATH", fallbackDir)
+
+	helmLookPath := func(t *testing.T, binDir string) string {
+		t.Helper()
+		for _, tool := range DefaultToolsWithPreferredDir(binDir) {
+			if tool.Name == "helm" {
+				path, err := tool.LookPath("helm")
+				require.NoError(t, err)
+				return path
+			}
+		}
+		t.Fatal("helm tool spec not found")
+		return ""
+	}
+
+	t.Run("world_writable_binary", func(t *testing.T) {
+		binDir := t.TempDir()
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Chmod(helm, 0o777))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
+	t.Run("world_writable_directory", func(t *testing.T) {
+		binDir := t.TempDir()
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.WriteFile(helm, []byte("#!/bin/sh\n"), 0o755))
+		require.NoError(t, os.Chmod(binDir, 0o777))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
+	t.Run("symlink_outside_directory", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "helm")
+		require.NoError(t, os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755))
+		binDir := t.TempDir()
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.Symlink(outside, helm))
+		assert.Equal(t, fallbackHelm, helmLookPath(t, binDir))
+	})
+
+	t.Run("symlink_inside_directory", func(t *testing.T) {
+		binDir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, "helm-3.16.0"), []byte("#!/bin/sh\n"), 0o755))
+		helm := filepath.Join(binDir, "helm")
+		require.NoError(t, os.Symlink("helm-3.16.0", helm))
+		assert.Equal(t, helm, helmLookPath(t, binDir))
+	})
+}
+
 // captureSink records all emitted events for assertion in tests.
 type captureSink struct {
 	events []progress.Event

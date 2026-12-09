@@ -34,6 +34,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
+
+	"nvcf-cli/internal/httpsafe"
 )
 
 var clusterRegisterCmd = &cobra.Command{
@@ -75,7 +77,7 @@ const (
 	errFailedToCreateClient = "failed to create client: %w"
 )
 
-var directOIDCHTTPClient = &http.Client{Timeout: 10 * time.Second}
+var directOIDCHTTPClient = httpsafe.NewClient(10 * time.Second)
 
 type oidcDiscoveryDocument struct {
 	Issuer  string `json:"issuer"`
@@ -223,7 +225,7 @@ func supportsDirectOIDCDiscovery(issuer string) bool {
 
 func fetchDirectOIDCJWKS(ctx context.Context, issuerURL string, httpClient *http.Client) (issuer string, jwks string, err error) {
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = httpsafe.NewClient(0)
 	}
 
 	discoveryURL := strings.TrimRight(issuerURL, "/") + "/.well-known/openid-configuration"
@@ -406,6 +408,27 @@ func getICMSURL(cmd *cobra.Command, config *client.Config) string {
 	if icmsURL != "" {
 		return icmsURL
 	}
+	return configuredICMSURL(config)
+}
+
+// checkICMSURLTokenBinding refuses an --icms-url flag that points the saved
+// admin token at an ICMS endpoint other than the one it was bound to. An
+// explicitly supplied NVCF_TOKEN is not restricted.
+func checkICMSURLTokenBinding(cmd *cobra.Command, config *client.Config) error {
+	flagURL, _ := cmd.Flags().GetString(clusterFlagICMSURL)
+	if flagURL == "" || config.Token == "" || !config.TokenFromState {
+		return nil
+	}
+	if client.KeyBinding(flagURL) == client.KeyBinding(configuredICMSURL(config)) {
+		return nil
+	}
+	return fmt.Errorf("--%s %q differs from the configured ICMS endpoint the saved token was issued for; "+
+		"set icms_url in the config and run 'nvcf-cli init' again, or provide NVCF_TOKEN explicitly", clusterFlagICMSURL, flagURL)
+}
+
+// configuredICMSURL resolves the ICMS endpoint from the environment and config,
+// ignoring the --icms-url flag.
+func configuredICMSURL(config *client.Config) string {
 	if v := os.Getenv("NVCF_ICMS_URL"); v != "" {
 		return v
 	}
@@ -440,6 +463,9 @@ func runClusterRegister(cmd *cobra.Command, args []string) error {
 		config.KubeconfigPath = kubeconfig
 	}
 
+	if err := checkICMSURLTokenBinding(cmd, config); err != nil {
+		return err
+	}
 	icmsURL := getICMSURL(cmd, config)
 	natsURL := getNATSURL(cmd, icmsURL)
 
@@ -664,6 +690,9 @@ func runClusterRotate(cmd *cobra.Command, args []string) error {
 		config.KubeconfigPath = kubeconfig
 	}
 
+	if err := checkICMSURLTokenBinding(cmd, config); err != nil {
+		return err
+	}
 	icmsURL := getICMSURL(cmd, config)
 
 	logging.Info("Rotating JWKS for cluster '%s'", clusterID)
@@ -738,6 +767,9 @@ func runClusterDelete(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf(errFailedToLoadConfig, err)
 	}
 
+	if err := checkICMSURLTokenBinding(cmd, config); err != nil {
+		return err
+	}
 	icmsURL := getICMSURL(cmd, config)
 
 	// Confirmation prompt unless --force
