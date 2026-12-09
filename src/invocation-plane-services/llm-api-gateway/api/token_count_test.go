@@ -358,29 +358,30 @@ func TestInlineMediaLookalikesOutsideMediaPartsAreCountedInFull(t *testing.T) {
 	}
 }
 
-func TestInlineMediaInMediaPartsIsCapped(t *testing.T) {
+func TestInlineImagesInImagePartsAreCapped(t *testing.T) {
 	t.Parallel()
 
 	const payload = 1 << 20
 	b64 := strings.Repeat("A", payload)
-	wantAtMost := func(parts int) int { return parts*(inlineMediaTokens+16) + 64 }
+	wantAtMost := func(images int) int { return images*(inlineImageTokens+16) + 64 }
 
-	chat := map[string]string{
-		"image_url":   `{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,%s"}}`,
-		"audio_url":   `{"type":"audio_url","audio_url":{"url":"data:audio/wav;base64,%s"}}`,
-		"video_url":   `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,%s"}}`,
-		"input_audio": `{"type":"input_audio","input_audio":{"data":"%s","format":"wav"}}`,
+	t.Run("typed image_url", func(t *testing.T) {
+		t.Parallel()
+
+		body := `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,` + b64 + `"}}]}]}`
+		if got := chatRequestEstimate(t, body); got > wantAtMost(1) {
+			t.Fatalf("estimate = %d, want at most %d", got, wantAtMost(1))
+		}
+	})
+
+	raw := map[string]string{
+		"image_url":              `{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,%s"}}`,
+		"input_image":            `{"type":"input_image","image_url":"data:image/png;base64,%s"}`,
+		"image source":           `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"%s"}}`,
+		"image source reordered": `{"type":"image","source":{"data":"%s","media_type":"image/webp","type":"base64"}}`,
 	}
-	for name, template := range chat {
+	for name, template := range raw {
 		part := strings.ReplaceAll(template, "%s", b64)
-		t.Run("typed "+name, func(t *testing.T) {
-			t.Parallel()
-
-			body := `{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"describe"},` + part + `]}]}`
-			if got := chatRequestEstimate(t, body); got > wantAtMost(1) {
-				t.Fatalf("estimate = %d, want at most %d", got, wantAtMost(1))
-			}
-		})
 		t.Run("raw "+name, func(t *testing.T) {
 			t.Parallel()
 
@@ -388,29 +389,8 @@ func TestInlineMediaInMediaPartsIsCapped(t *testing.T) {
 				t.Fatalf("estimate = %d, want at most %d", got, wantAtMost(1))
 			}
 			body := `{"role":"user","content":[` + part + `]}`
-			message := estimatedTokenCountForMessages([]models.ChatMessage{{Raw: json.RawMessage(body)}})
-			if message > wantAtMost(1) {
-				t.Fatalf("raw message estimate = %d, want at most %d", message, wantAtMost(1))
-			}
-		})
-	}
-
-	rawOnly := map[string]string{
-		"input_image":            `{"type":"input_image","image_url":"data:image/png;base64,%s"}`,
-		"file":                   `{"type":"file","file":{"file_data":"data:application/pdf;base64,%s","filename":"a.pdf"}}`,
-		"input_file":             `{"type":"input_file","file_data":"data:application/pdf;base64,%s"}`,
-		"document file_data":     `{"type":"document","file_data":"data:application/pdf;base64,%s"}`,
-		"document source":        `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"%s"}}`,
-		"image source":           `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"%s"}}`,
-		"image source reordered": `{"type":"image","source":{"data":"%s","media_type":"image/webp","type":"base64"}}`,
-	}
-	for name, template := range rawOnly {
-		t.Run("raw "+name, func(t *testing.T) {
-			t.Parallel()
-
-			part := strings.ReplaceAll(template, "%s", b64)
-			if got := contentPartEstimate(part); got > wantAtMost(1) {
-				t.Fatalf("estimate = %d, want at most %d", got, wantAtMost(1))
+			if got := estimatedTokenCountForMessages([]models.ChatMessage{{Raw: json.RawMessage(body)}}); got > wantAtMost(1) {
+				t.Fatalf("raw message estimate = %d, want at most %d", got, wantAtMost(1))
 			}
 		})
 	}
@@ -418,12 +398,12 @@ func TestInlineMediaInMediaPartsIsCapped(t *testing.T) {
 	t.Run("anthropic messages", func(t *testing.T) {
 		t.Parallel()
 
-		raw := `[{"role":"user","content":[
+		text := `[{"role":"user","content":[
 			{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + b64 + `"}},
-			{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + b64 + `"}},
+			{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"` + b64 + `"}},
 			{"type":"text","text":"describe"}]}]`
-		if got := estimatedTokenCountForMessagesJSON([]byte(raw)); got > wantAtMost(2) {
-			t.Fatalf("estimate = %d, want at most %d for two media parts", got, wantAtMost(2))
+		if got := estimatedTokenCountForMessagesJSON([]byte(text)); got > wantAtMost(2) {
+			t.Fatalf("estimate = %d, want at most %d for two images", got, wantAtMost(2))
 		}
 	})
 
@@ -433,19 +413,18 @@ func TestInlineMediaInMediaPartsIsCapped(t *testing.T) {
 		var request openairesponses.CreateRequest
 		body := `{"model":"m","input":[{"role":"user","content":[
 			{"type":"input_text","text":"describe"},
-			{"type":"input_image","image_url":"data:image/jpeg;base64,` + b64 + `"},
-			{"type":"input_audio","input_audio":{"data":"` + b64 + `","format":"wav"}}]}]}`
+			{"type":"input_image","image_url":"data:image/jpeg;base64,` + b64 + `"}]}]}`
 		if err := json.Unmarshal([]byte(body), &request); err != nil {
 			t.Fatal(err)
 		}
 		chat := ConvertToChatCompletionRequest(&request)
-		if got := estimatedInputTokensForNormalizedRequest(chat.Model, chat); got > wantAtMost(2) {
-			t.Fatalf("estimate = %d, want at most %d for two media parts", got, wantAtMost(2))
+		if got := estimatedInputTokensForNormalizedRequest(chat.Model, chat); got > wantAtMost(1) {
+			t.Fatalf("estimate = %d, want at most %d", got, wantAtMost(1))
 		}
 	})
 }
 
-func TestInlineMediaEstimateDoesNotGrowWithPayloadSize(t *testing.T) {
+func TestInlineImageEstimateDoesNotGrowWithPayloadSize(t *testing.T) {
 	t.Parallel()
 
 	estimate := func(payload int) int {
@@ -457,13 +436,93 @@ func TestInlineMediaEstimateDoesNotGrowWithPayloadSize(t *testing.T) {
 	}
 }
 
+func TestInlineAudioVideoAndDocumentsInMediaPartsAreCountedInFull(t *testing.T) {
+	t.Parallel()
+
+	b64 := strings.Repeat("A", 1<<20)
+	filler := strings.Repeat("x", 1<<20)
+	const fullCharge = 200_000
+
+	requests := map[string]string{
+		"audio_url":   `{"model":"m","messages":[{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"data:audio/wav;base64,%s"}}]}]}`,
+		"video_url":   `{"model":"m","messages":[{"role":"user","content":[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,%s"}}]}]}`,
+		"input_audio": `{"model":"m","messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"%s","format":"wav"}}]}]}`,
+	}
+	for name, template := range requests {
+		t.Run("typed "+name, func(t *testing.T) {
+			t.Parallel()
+
+			got := chatRequestEstimate(t, strings.ReplaceAll(template, "%s", b64))
+			if want := chatRequestEstimate(t, strings.ReplaceAll(template, "%s", filler)); got != want {
+				t.Fatalf("estimate = %d, want %d, the same as plain text of that length", got, want)
+			}
+			if got < fullCharge {
+				t.Fatalf("estimate = %d, want at least %d", got, fullCharge)
+			}
+		})
+	}
+
+	parts := map[string]string{
+		"audio_url":          `{"type":"audio_url","audio_url":{"url":"data:audio/wav;base64,%s"}}`,
+		"video_url":          `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,%s"}}`,
+		"input_audio":        `{"type":"input_audio","input_audio":{"data":"%s","format":"wav"}}`,
+		"file":               `{"type":"file","file":{"file_data":"data:application/pdf;base64,%s","filename":"a.pdf"}}`,
+		"input_file":         `{"type":"input_file","file_data":"data:application/pdf;base64,%s"}`,
+		"document file_data": `{"type":"document","file_data":"data:application/pdf;base64,%s"}`,
+		"document source":    `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"%s"}}`,
+		"image with a PDF":   `{"type":"image_url","image_url":{"url":"data:application/pdf;base64,%s"}}`,
+		"source with a PDF":  `{"type":"image","source":{"type":"base64","media_type":"application/pdf","data":"%s"}}`,
+	}
+	for name, template := range parts {
+		t.Run("raw "+name, func(t *testing.T) {
+			t.Parallel()
+
+			raw := strings.ReplaceAll(template, "%s", b64)
+			got := contentPartEstimate(raw)
+			if want := estimatedTokenCountForRawJSON([]byte(raw)); got != want {
+				t.Fatalf("estimate = %d, want %d, the whole part counted as text", got, want)
+			}
+			if got < fullCharge {
+				t.Fatalf("estimate = %d, want at least %d", got, fullCharge)
+			}
+		})
+	}
+
+	t.Run("anthropic document", func(t *testing.T) {
+		t.Parallel()
+
+		text := `[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"` + b64 + `"}}]}]`
+		if got, want := estimatedTokenCountForMessagesJSON([]byte(text)), estimatedTokenCountForText(text); got != want {
+			t.Fatalf("estimate = %d, want %d, the whole array counted as text", got, want)
+		}
+	})
+
+	t.Run("responses input_audio", func(t *testing.T) {
+		t.Parallel()
+
+		estimate := func(data string) int {
+			var request openairesponses.CreateRequest
+			body := `{"model":"m","input":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"` + data + `","format":"wav"}}]}]}`
+			if err := json.Unmarshal([]byte(body), &request); err != nil {
+				t.Fatal(err)
+			}
+			chat := ConvertToChatCompletionRequest(&request)
+			return estimatedInputTokensForNormalizedRequest(chat.Model, chat)
+		}
+		got := estimate(b64)
+		if want := estimate(filler); got != want || got < fullCharge {
+			t.Fatalf("estimate = %d, want %d (at least %d), counted as plain text", got, want, fullCharge)
+		}
+	})
+}
+
 func TestInlineMediaUnderTheCapAndTextOnlyPartsKeepTheirEstimate(t *testing.T) {
 	t.Parallel()
 
 	for name, raw := range map[string]string{
 		"text only":      `{"type":"text","text":"` + strings.Repeat("hello ", 5000) + `"}`,
 		"image URL":      `{"type":"image_url","image_url":{"url":"https://example.com/dog.jpg"}}`,
-		"under the cap":  `{"type":"image_url","image_url":{"url":"` + inlineMediaBlob("data:image/png;base64,", inlineMediaMaxBytes-100) + `"}}`,
+		"under the cap":  `{"type":"image_url","image_url":{"url":"` + inlineMediaBlob("data:image/png;base64,", inlineImageMaxBytes-100) + `"}}`,
 		"malformed JSON": `{"type":"image_url","image_url":{"url":"` + inlineMediaBlob("data:image/png;base64,", 100_000),
 		"not an object":  `["` + inlineMediaBlob("data:image/png;base64,", 100_000) + `"]`,
 	} {
