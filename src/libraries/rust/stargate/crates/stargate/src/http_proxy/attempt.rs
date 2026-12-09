@@ -322,6 +322,7 @@ fn record_proxy_attempt_start(
     chosen: &RoutedInferenceServerSnapshot,
 ) {
     info!(
+        request_id = %run.request.request_inputs.request_id,
         routing_key = ?run.request.request_inputs.target.routing_key,
         model_id = %run.model_id(),
         input_tokens = run.request.request_inputs.input_tokens,
