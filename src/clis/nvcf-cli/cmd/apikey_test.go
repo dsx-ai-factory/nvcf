@@ -1625,15 +1625,24 @@ func TestApikeyClearAll_KeepsICMSKeySavedAfterTheListing(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"keys": keys})
 		case http.MethodDelete:
 			if issuerID == "icms-test-service-id" {
-				// Another command saves a new ICMS key while clear-all runs.
-				GetStateManagerForCurrentCommand().SetICMSAPIKey("nvapi-icms-new", "icms-2", time.Now().Add(time.Hour))
-				assert.NoError(t, SaveStateForCurrentCommand())
+				// Another command saves a new ICMS key to the state file while
+				// clear-all runs. It uses its own state manager, as a separate
+				// CLI process would, so only a reload lets clear-all see it.
+				other := state.NewStateManager()
+				assert.NoError(t, other.Load())
+				other.SetICMSAPIKey("nvapi-icms-new", "icms-2", time.Now().Add(time.Hour))
+				assert.NoError(t, other.Save())
 			}
 			w.WriteHeader(http.StatusNoContent)
 		}
 	}))
 	t.Cleanup(srv.Close)
 	configureApikeyTest(t, srv.URL)
+	// Point the default state manager at this test's HOME so the other
+	// manager above writes the same state file clear-all reads.
+	orig := state.DefaultStateManager
+	state.ResetDefaultStateManager()
+	t.Cleanup(func() { state.DefaultStateManager = orig })
 	seedSavedAPIKeys(t)
 	clearForce = true
 	t.Cleanup(func() { clearForce = false })
@@ -1644,6 +1653,10 @@ func TestApikeyClearAll_KeepsICMSKeySavedAfterTheListing(t *testing.T) {
 	assert.Empty(t, st.APIKey, "the function key was deleted, so its saved copy is cleared")
 	assert.Equal(t, "nvapi-icms-new", st.ICMSAPIKey, "a key saved after the listing was not deleted")
 	assert.Equal(t, "icms-2", st.ICMSAPIKeyID)
+
+	persisted := state.NewStateManager()
+	require.NoError(t, persisted.Load())
+	assert.Equal(t, "nvapi-icms-new", persisted.GetState().ICMSAPIKey, "clear-all must not save stale state over the new key")
 }
 
 // A saved ICMS key from before key IDs were saved has no ID, so clear-all
