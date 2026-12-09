@@ -560,7 +560,9 @@ fn gateway_timeout_response(function_id: Uuid, request_id: RequestId) -> Respons
         Some(function_id.to_string()),
     );
     Span::current().record("app_error", "true");
-    StatusCode::GATEWAY_TIMEOUT.into_response()
+    ProblemDetails::from_status_code(StatusCode::GATEWAY_TIMEOUT)
+        .with_detail("poll window expired before the function responded")
+        .into_response()
 }
 
 #[tracing::instrument(level = Level::TRACE, skip(s3_service))]
@@ -777,6 +779,25 @@ mod tests {
             .expect("gateway timeout response should record app.invocation.error by function_id");
 
         assert_eq!(metric_value, DebugValue::Counter(1));
+    }
+
+    #[tokio::test]
+    async fn gateway_timeout_response_is_a_problem_details_body() {
+        use http_body_util::BodyExt;
+
+        let response = gateway_timeout_response(Uuid::new_v4(), RequestId::new());
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            response.headers().get(http::header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["status"], 504);
+        assert_eq!(
+            problem["detail"],
+            "poll window expired before the function responded"
+        );
     }
 
     async fn make_nats_service() -> (Arc<NatsService>, async_nats::Client, ContainerAsync<Nats>) {
