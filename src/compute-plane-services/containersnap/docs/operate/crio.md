@@ -63,6 +63,12 @@ storage driver must be `overlay`.
 On new nodes, run `crio-install.sh` in node bootstrap; it works before or
 after CRI-O's first start.
 
+A node with the earlier read-only-store release (its unit has
+`--layer-store`) is refused: run that release's `crio-rollback.sh` first.
+The running CRI-O keeps listing that release's empty store,
+`<data root>/crio/store`, until its next start; this release's rollback
+leaves it in place while CRI-O lists it.
+
 Covered registries: `docker.io`, `nvcr.io`, every registry that already has
 mirrors configured, and any `--registry`. Pulls from other registries are not
 affected.

@@ -157,8 +157,11 @@ PathChanged=/root/.config/containers/registries.conf.d
 [Install]
 WantedBy=multi-user.target
 EOF
+# Enable before the reload: the [Install] symlinks are unit configuration
+# too, and enabling after it leaves systemd asking for another reload.
+systemctl enable --no-reload containersnapd "$REG_UNIT.path"
 systemctl daemon-reload
-systemctl enable --no-reload --now containersnapd
+systemctl start containersnapd
 for _ in $(seq 1 20); do
     curl -fsS "http://127.0.0.1:$PORT/v2/" >/dev/null 2>&1 && break
     sleep 0.5
@@ -170,7 +173,7 @@ say "containersnapd running; trigger answers on 127.0.0.1:$PORT"
 # 2. registries.conf drop-in, kept in step with other tools' files; the
 # service reloads CRI-O (SIGHUP, no restart) when the drop-in changed.
 systemctl start "$REG_UNIT.service"
-systemctl enable --no-reload --now "$REG_UNIT.path"
+systemctl start "$REG_UNIT.path"
 
 say "done. Pulls from covered registries go through containersnap now."
 say "rollback: sudo bash $DATA_ROOT/crio-rollback.sh"

@@ -105,6 +105,13 @@ if [ -f "$DATA_ROOT/installed-mkfs.erofs" ]; then
 fi
 if [ "$KEEP_DATA" = 1 ]; then
     say "kept $WORK (--keep-data)"
+elif [ -d "$WORK/store" ] && crio status config 2>/dev/null | grep -qF "$WORK/store"; then
+    # An earlier release's empty read-only store, which the running CRI-O
+    # lists until its next start: deleting it would break that CRI-O's
+    # image operations.
+    find "$WORK" -mindepth 1 -maxdepth 1 ! -name store -exec rm -rf {} +
+    say "removed $WORK except store/, an earlier release's empty store the running CRI-O"
+    say "  still lists; delete it after CRI-O's next start"
 else
     rm -rf "$WORK"
     say "removed $WORK"
