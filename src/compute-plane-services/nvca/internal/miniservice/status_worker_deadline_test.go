@@ -98,6 +98,35 @@ func readyUtilsPod(restartPolicy corev1.RestartPolicy, started, readySince time.
 	return pod
 }
 
+// pendingPod returns a pending pod whose single container is waiting to start. A scheduled pod started at
+// launched. An unscheduled pod was created at launched.
+func pendingPod(name, container string, scheduled bool, launched time.Time) *corev1.Pod {
+	pod := &corev1.Pod{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         deadlineTestNamespace,
+			CreationTimestamp: metav1.NewTime(launched),
+		},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyAlways,
+			Containers:    []corev1.Container{{Name: container}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  container,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			}},
+		},
+	}
+	if scheduled {
+		pod.Status.StartTime = &metav1.Time{Time: launched}
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}}
+	}
+	return pod
+}
+
 // statusCheck describes one status check of a MiniService in the deadline test namespace.
 type statusCheck struct {
 	// workerReadiness selects doStatusByWorkerReadiness instead of doStatusAggressive.
@@ -227,7 +256,9 @@ func TestDoStatusByWorkerReadiness_ScheduledWorkerIsStarting(t *testing.T) {
 // TestDoStatus_RequeuesAtWorkerDeadline checks that a status check that finds a pod that is not ready requeues
 // for the moment that pod's degradation deadline passes, when the pod is one the status path judges for
 // degradation. Otherwise a pod that stays not ready without changing is failed only at the next scheduling
-// requeue. For tasks, only the utils pod's deadline after it was ready is used.
+// requeue. For tasks, only the utils pod's deadline after it was ready is used. In the worker readiness path, an
+// unscheduled worker requeues at its scheduling timeout, and a scheduled worker requeues at its own deadline
+// only, or at the scheduling requeue when it has no deadline to requeue for.
 func TestDoStatus_RequeuesAtWorkerDeadline(t *testing.T) {
 	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
 	wdp := timeConfig.WorkerDegradationTimeout
@@ -268,12 +299,47 @@ func TestDoStatus_RequeuesAtWorkerDeadline(t *testing.T) {
 			wantRequeue: 3 * time.Minute,
 		},
 		{
-			name: "worker readiness, function deadline after the scheduling requeue",
+			name: "worker readiness, scheduled function worker deadline after the scheduling timeout",
 			check: statusCheck{
 				workerReadiness: true,
 				pods:            []*corev1.Pod{notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-time.Minute))},
 			},
+			wantPhase:   v1alpha1.MiniServiceStarting,
+			wantRequeue: wdp - time.Minute,
+		},
+		{
+			name: "worker readiness, unscheduled chart pod does not move the worker deadline requeue",
+			check: statusCheck{
+				workerReadiness: true,
+				pods: []*corev1.Pod{
+					notReadyUtilsPod(corev1.RestartPolicyAlways, started, now.Add(-wdp+20*time.Minute)),
+					pendingPod("chart-pod", "app", false, now.Add(-schedulingTimeout+3*time.Minute)),
+				},
+			},
+			wantPhase:   v1alpha1.MiniServiceStarting,
+			wantRequeue: 20 * time.Minute,
+		},
+		{
+			name: "worker readiness, scheduled worker not running yet keeps the scheduling requeue",
+			check: statusCheck{
+				workerReadiness: true,
+				pods: []*corev1.Pod{
+					pendingPod(common.UtilsPodName, common.UtilsContainerName, true, now.Add(-time.Minute)),
+				},
+			},
+			wantPhase:   v1alpha1.MiniServiceStarting,
 			wantRequeue: schedulingTimeout,
+		},
+		{
+			name: "worker readiness, unscheduled worker requeues at its scheduling timeout",
+			check: statusCheck{
+				workerReadiness: true,
+				pods: []*corev1.Pod{
+					pendingPod(common.UtilsPodName, common.UtilsContainerName, false, now.Add(-schedulingTimeout+3*time.Minute)),
+				},
+			},
+			wantPhase:   v1alpha1.MiniServiceInstalled,
+			wantRequeue: 3 * time.Minute,
 		},
 		{
 			name: "worker readiness, task worker not ready after being ready",
@@ -532,8 +598,8 @@ func TestDoStatus_FailsWorkerAtDeadline(t *testing.T) {
 	}
 }
 
-// TestWaitingStatusRequeueAfter checks how the next status check is chosen from the scheduling requeue and the
-// degradation deadlines of the pods a status path judges.
+// TestWaitingStatusRequeueAfter checks how the aggressive status path chooses the next status check from the
+// scheduling requeue and the degradation deadlines of the pods it judges.
 func TestWaitingStatusRequeueAfter(t *testing.T) {
 	timeConfig := (&nvcak8sutil.TimeConfig{}).Complete()
 	schedulingTimeout := timeConfig.PodScheduledThreshold
