@@ -72,7 +72,10 @@ func (v *helmMiniServiceValWebhookHandler) Handle(ctx context.Context, req admis
 		"gvk": gvk,
 	}).Debug("Validating request")
 
-	if !miniservice.InstanceServiceAccountNameRegexp.MatchString(req.UserInfo.Username) {
+	// The instance account gets every check. Another ServiceAccount of the instance namespace got its
+	// permissions from the instance account, so it gets the worker identity rule too.
+	isInstanceUser := miniservice.InstanceServiceAccountNameRegexp.MatchString(req.UserInfo.Username)
+	if !isInstanceUser && !isNamespaceServiceAccount(req.UserInfo.Username, req.Namespace) {
 		log.WithField("user", req.UserInfo.Username).
 			Debug("Skipping validation of non-ICMS instance user request")
 		return admission.Allowed("non-ICMS instance user request skipped")
@@ -91,7 +94,11 @@ func (v *helmMiniServiceValWebhookHandler) Handle(ctx context.Context, req admis
 			return admission.Errored(http.StatusBadRequest, err)
 		}
 
-		warnings, verr = v.validateCreate(ctx, obj)
+		if isInstanceUser {
+			warnings, verr = v.validateCreate(ctx, obj)
+		} else {
+			verr = errors.Join(validateWorkerSARestriction(obj)...)
+		}
 	case admissionv1.Update:
 		oldObj, err := v.decode(req.OldObject, req.Kind)
 		if err != nil {
@@ -102,7 +109,11 @@ func (v *helmMiniServiceValWebhookHandler) Handle(ctx context.Context, req admis
 			return admission.Errored(http.StatusBadRequest, err)
 		}
 
-		warnings, verr = v.validateUpdate(ctx, oldObj, newObj)
+		if isInstanceUser {
+			warnings, verr = v.validateUpdate(ctx, oldObj, newObj)
+		} else {
+			verr = errors.Join(validateWorkerSARestriction(newObj)...)
+		}
 	default:
 		return admission.Errored(http.StatusBadRequest, fmt.Errorf("unknown operation %q", req.Operation))
 	}
@@ -118,6 +129,11 @@ func (v *helmMiniServiceValWebhookHandler) Handle(ctx context.Context, req admis
 
 	// Return allowed if everything succeeded.
 	return admission.Allowed("").WithWarnings(warnings...)
+}
+
+// isNamespaceServiceAccount reports whether username is a ServiceAccount of namespace.
+func isNamespaceServiceAccount(username, namespace string) bool {
+	return namespace != "" && strings.HasPrefix(username, "system:serviceaccount:"+namespace+":")
 }
 
 func (v *helmMiniServiceValWebhookHandler) decode(rawObj runtime.RawExtension, gvk metav1.GroupVersionKind) (client.Object, error) {
@@ -143,6 +159,10 @@ func (v *helmMiniServiceValWebhookHandler) validateUpdate(ctx context.Context, _
 func (v *helmMiniServiceValWebhookHandler) validate(ctx context.Context, obj client.Object) (warnings admission.Warnings, err error) {
 	var errs []error
 
+	// Workload pods must never run as a worker ServiceAccount, regardless of
+	// AllowWorkloadKubernetesAPIAccess, to prevent Helm charts from forging worker tokens.
+	errs = append(errs, validateWorkerSARestriction(obj)...)
+
 	if shouldEnforceResourceLimits(v.fff, obj) {
 		warns, verrs := v.validateResourceLimits(ctx, obj)
 		warnings = append(warnings, warns...)
@@ -150,6 +170,17 @@ func (v *helmMiniServiceValWebhookHandler) validate(ctx context.Context, obj cli
 	}
 
 	return warnings, errors.Join(errs...)
+}
+
+// validateWorkerSARestriction rejects workload objects that could assume or alter the worker
+// identity (pod templates running as the worker ServiceAccount, identity objects reusing its
+// name, RoleBindings granting it permissions, objects claiming to be NVCA infra). The same rule
+// is enforced by the MiniService reconciler before workload objects are applied.
+func validateWorkerSARestriction(obj client.Object) []error {
+	if err := miniservice.ValidateWorkloadObject(obj); err != nil {
+		return []error{err}
+	}
+	return nil
 }
 
 func (v *helmMiniServiceValWebhookHandler) validateResourceLimits(ctx context.Context, obj client.Object) (
