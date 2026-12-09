@@ -1,0 +1,1467 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""UCX's RDMA state is released at "quiesce" and made again after it, under
+any engine (nvsnap_ucx.c).
+
+No GPU and no UCX. A stub libucp, built against UCX's own headers:
+  * opens an "RDMA device" file per context (in a directory the library is
+    told is /dev/infiniband) and closes it at cleanup;
+  * hands out objects from a free list, so a new object reuses the address
+    of a destroyed one, as UCX's allocator does;
+  * counts a call on a destroyed object as a use after free.
+A plugin linked against it is dlopen'ed RTLD_LOCAL by a worker with the
+library preloaded, as NIXL loads its UCX plugin, and the test talks to the
+worker's control socket. It checks that
+
+  * "quiesce" holds UCX work and passes the RDMA check, leaving UCX's own
+    RDMA file out of it; a "resume" then leaves UCX as it was;
+  * "release" destroys every UCX object, closing the RDMA file;
+  * "load" makes the context, worker, active-message handler and memory
+    registration again, and UCX work runs at "remap" or "resume"; the
+    event fd number the app polls stays valid and is the new worker's;
+  * endpoints and rkeys from before are dead: a put on one fails with
+    UCS_ERR_CONNECTION_RESET, closing it (ucp_ep_close_nbx or the older
+    ucp_ep_close_nb) succeeds, and no call reaches a destroyed object;
+  * a new endpoint whose address UCX reuses gets a stand-in value, and
+    works;
+  * after "fabmap" and "remap" with the map, an endpoint made to a peer's
+    address, and its rkey, work again under the app's values (an endpoint
+    made without an address stays dead); without the map it stays dead;
+  * after "fabmap" and "remap" with the map, an endpoint and rkey
+    made from the address and rkey cached before the release (as NIXL
+    caches its agent metadata) reach the new worker and memory; without
+    the rebind they are refused as stale;
+  * the rebuild's memory registration, which calls CUDA functions gpushare
+    wraps (as UCX's memory detection does), completes: it does not wait on
+    gpushare's state lock, which the rebuild holds;
+  * a request the app has not freed refuses "quiesce" as busy, with nothing
+    destroyed;
+  * memory mapped with ALLOCATE, or a ucp_* import the library does not
+    handle, refuses "quiesce" with the reason, with nothing destroyed.
+  * the import check looks only at objects that can hold a handle: a
+    library importing calls the library does not handle (as HPC-X's
+    libopen-pal does) that made no context and was given no handle does not
+    refuse, and NIXL's context is released and rebuilt beside it; the same
+    library refuses, by name, once it made a context, once it calls UCX
+    with a worker the plugin made, or when it is in the plugin's needed
+    closure (two links down).
+  * memory a completion callback maps with ALLOCATE during the drain
+    refuses "quiesce" too (the checks run again after the drain), and
+    "release" then destroys nothing;
+  * a worker another thread destroys while the drain looks workers up is
+    not progressed after it is freed;
+  * a completion callback that the release's forced close of an endpoint
+    runs may call UCX (close that endpoint) without hanging the release,
+    and cannot make new UCX objects then;
+  * ucp_request_cancel waits for the gate as other calls do; across a
+    release it does nothing (the request went with its worker);
+  * ucp_request_check_status and ucp_request_free, which must not wait
+    (the drain needs the app to free requests), do not reach UCX while
+    released: cancelled, and nothing;
+  * every ucp_/uct_/ucs_ call the library exports enters the gate, or is
+    listed with why no release can touch what it takes (a guard);
+  * an app's epoll set on a worker's event fd wakes after a rebuild also
+    when it was added by the raw epoll_ctl system call (as Go's runtime
+    adds it), before the release or while released;
+  * the importer refuses also when its UCX call is a tail call (the return
+    address is its caller's, in the worker program), and a tail call inside
+    the plugin's own code names the plugin alone (the importer beside it
+    does not refuse);
+  * an epoll set watching a dup of a worker's event fd wakes after a
+    rebuild, and the dup is the new worker's file;
+  * a 320-byte packed rkey (UCX packs a key per memory domain) is unpacked
+    again at the remap, and a put and a get on it work;
+  * a context made as NIXL 1.4.0's UCX backend makes it (a config read and
+    changed key by key) and one made as Open MPI 5's pml/ucx makes it (with
+    node_local_id, which UCX headers before 1.22 lack) are released and
+    made again with the same parameters and config, and a put and a get
+    work after;
+  * a context with a field_mask bit the library does not know, or given a
+    config it did not see read, refuses "quiesce" naming the bits or the
+    config and the file that made it, with nothing destroyed.
+
+Run: python3 -I tests/gpushare/host/test_ucx_release.py
+(CUDA_INC names the directory with cuda.h, default /usr/local/cuda/include;
+UCX's headers come from the compiler's path: CPATH, or /usr/include.)
+"""
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from test_rdma_nccl import CUDA_INC, SRC, STUB  # noqa: E402
+
+UCP = r"""
+#include <cuda.h>
+#include <fcntl.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include <ucp/api/ucp.h>
+
+enum { LIVE = 0x11ce, DEAD = 0xdead };
+struct o { int magic, kind, fd; unsigned serial; ucp_am_recv_callback_t am; void *am_arg; struct o *next; };
+static struct o *freelist;
+static unsigned serials;
+/* A worker's address and a memh's packed rkey name the object and its
+ * serial: one from a destroyed object is refused, even when a new object
+ * reuses its memory. */
+struct stamp { void *o; unsigned serial; char what[4]; };
+static int stamp_live(const void *p, int kind)
+{
+    const struct stamp *s = p;
+    const struct o *o = s->o;
+    return o && o->magic == LIVE && o->kind == kind && o->serial == s->serial;
+}
+static void *stamp(void *p)
+{
+    struct stamp *s = malloc(sizeof(*s));
+    *s = (struct stamp){ p, ((struct o *)p)->serial, "STM" };
+    return s;
+}
+int stub_live[8];   /* by kind: 1 ctx 2 worker 3 ep 4 memh 5 rkey 6 request */
+int stub_uaf;       /* calls on a destroyed object */
+int stub_efd = -1;  /* the live worker's event fd */
+int stub_fail_ep_create;  /* the next n ucp_ep_create calls fail (UCS_ERR_UNREACHABLE) */
+int stub_signals;  /* ucp_worker_signal calls that reached UCX */
+int stub_cancels;  /* ucp_request_cancel calls that reached UCX on a live worker */
+
+static struct o *mk(int kind)
+{
+    struct o *o = freelist;
+    if (o) freelist = o->next;
+    else o = malloc(sizeof(*o));
+    memset(o, 0, sizeof(*o));
+    o->magic = LIVE;
+    o->kind = kind;
+    o->serial = ++serials;
+    o->fd = -1;
+    stub_live[kind]++;
+    return o;
+}
+static int ok(void *p, int kind)
+{
+    struct o *o = p;
+    if (!o || o->magic != LIVE || o->kind != kind) { stub_uaf++; return 0; }
+    return 1;
+}
+int stub_ok(void *p, int kind) { return ok(p, kind); }  /* for calls in a file of their own */
+static void rm(void *p)
+{
+    struct o *o = p;
+    stub_live[o->kind]--;
+    o->magic = DEAD;
+    o->next = freelist;
+    freelist = o;
+}
+
+/* A config is what it was read with and each change made to it, in order. */
+struct cfg { char log[512]; };
+ucs_status_t ucp_config_read(const char *e, const char *f, ucp_config_t **c)
+{
+    struct cfg *g = calloc(1, sizeof(*g));
+    snprintf(g->log, sizeof(g->log), "read(%s,%s)", e ? e : "-", f ? f : "-");
+    *c = (ucp_config_t *)g;
+    return UCS_OK;
+}
+ucs_status_t ucp_config_modify(ucp_config_t *c, const char *n, const char *v)
+{
+    struct cfg *g = (struct cfg *)c;
+    size_t l = strlen(g->log);
+    snprintf(g->log + l, sizeof(g->log) - l, " %s=%s", n, v);
+    return UCS_OK;
+}
+void ucp_config_release(ucp_config_t *c) { free(c); }
+/* What the latest ucp_init was given, as UCX reads it: each field its
+ * field_mask names (node_local_id where UCX 1.22's ucp_params_t has it,
+ * after name, whatever the headers here have), and the config's log. */
+char stub_init[1024];
+int stub_inits;
+ucs_status_t ucp_init_version(unsigned a, unsigned b, const ucp_params_t *p, const ucp_config_t *c, ucp_context_h *x)
+{
+    uint64_t fm = p->field_mask;
+    size_t nlid = 0;
+    char *s = stub_init;
+    size_t m = sizeof(stub_init);
+    int k;
+    if (fm & (1ULL << 9)) memcpy(&nlid, (const char *)p + offsetof(ucp_params_t, name) + sizeof(const char *), sizeof(nlid));
+    k = snprintf(s, m, "api=%u.%u fm=%#llx", a, b, (unsigned long long)fm); s += k; m -= k;
+    if (fm & UCP_PARAM_FIELD_FEATURES) { k = snprintf(s, m, " features=%#llx", (unsigned long long)p->features); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_REQUEST_SIZE) { k = snprintf(s, m, " request_size=%zu", p->request_size); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_REQUEST_INIT) { k = snprintf(s, m, " request_init=%p", (void *)p->request_init); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_REQUEST_CLEANUP) { k = snprintf(s, m, " request_cleanup=%p", (void *)p->request_cleanup); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_TAG_SENDER_MASK) { k = snprintf(s, m, " tag_sender_mask=%#llx", (unsigned long long)p->tag_sender_mask); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_MT_WORKERS_SHARED) { k = snprintf(s, m, " mt_workers_shared=%d", p->mt_workers_shared); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_ESTIMATED_NUM_EPS) { k = snprintf(s, m, " estimated_num_eps=%zu", p->estimated_num_eps); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_ESTIMATED_NUM_PPN) { k = snprintf(s, m, " estimated_num_ppn=%zu", p->estimated_num_ppn); s += k; m -= k; }
+    if (fm & UCP_PARAM_FIELD_NAME) { k = snprintf(s, m, " name=%s", p->name ? p->name : "(null)"); s += k; m -= k; }
+    if (fm & (1ULL << 9)) { k = snprintf(s, m, " node_local_id=%zu", nlid); s += k; m -= k; }
+    snprintf(s, m, " config=[%s]", c ? ((const struct cfg *)c)->log : "none");
+    stub_inits++;
+    struct o *o = mk(1);
+    o->fd = open(getenv("STUB_IBDEV"), O_RDONLY | O_CLOEXEC);
+    *x = (ucp_context_h)o;
+    return o->fd < 0 ? UCS_ERR_IO_ERROR : UCS_OK;
+}
+void ucp_cleanup(ucp_context_h x) { if (ok(x, 1)) { close(((struct o *)x)->fd); rm(x); } }
+ucs_status_t ucp_context_query(ucp_context_h x, ucp_context_attr_t *a) { (void)a; return ok(x, 1) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+ucs_status_t ucp_worker_create(ucp_context_h x, const ucp_worker_params_t *p, ucp_worker_h *w)
+{
+    (void)p;
+    if (!ok(x, 1)) return UCS_ERR_INVALID_PARAM;
+    struct o *o = mk(2);
+    o->fd = stub_efd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    *w = (ucp_worker_h)o;
+    return UCS_OK;
+}
+void ucp_worker_destroy(ucp_worker_h w) { if (ok(w, 2)) { close(((struct o *)w)->fd); stub_efd = -1; rm(w); } }
+ucs_status_t ucp_worker_query(ucp_worker_h w, ucp_worker_attr_t *a)
+{
+    if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    if (a->field_mask & UCP_WORKER_ATTR_FIELD_ADDRESS)
+        a->address = (ucp_address_t *)stamp(w), a->address_length = sizeof(struct stamp);
+    return UCS_OK;
+}
+/* A request with a send callback completes at the next progress, which
+ * calls the callback (as UCX does, from inside ucp_worker_progress). */
+static void *pend_req, *pend_data;
+static ucp_send_nbx_callback_t pend_cb;
+/* A forced close with a send still pending on the endpoint: the close is in
+ * progress until the next progress, which completes the send as cancelled
+ * (its callback runs from inside that progress, as UCX's does). */
+static void *close_req;
+unsigned ucp_worker_progress(ucp_worker_h w)
+{
+    ok(w, 2);
+    if (close_req) {
+        void *r = pend_req;
+        close_req = NULL;
+        pend_req = NULL;
+        if (r) pend_cb(r, UCS_ERR_CANCELED, pend_data);
+        return 1;
+    }
+    void *r = pend_req;
+    if (!r) return 0;
+    pend_req = NULL;
+    pend_cb(r, UCS_OK, pend_data);
+    return 1;
+}
+ucs_status_t ucp_worker_get_efd(ucp_worker_h w, int *fd) { if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM; *fd = ((struct o *)w)->fd; return UCS_OK; }
+ucs_status_t ucp_worker_arm(ucp_worker_h w) { return ok(w, 2) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+/* As UCX's: the worker's event fd becomes readable. */
+ucs_status_t ucp_worker_signal(ucp_worker_h w)
+{
+    if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    stub_signals++;
+    uint64_t one = 1;
+    return write(((struct o *)w)->fd, &one, sizeof(one)) == sizeof(one) ? UCS_OK : UCS_ERR_IO_ERROR;
+}
+void ucp_worker_release_address(ucp_worker_h w, ucp_address_t *a) { (void)w; free(a); }
+ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h w, const ucp_am_handler_param_t *p)
+{
+    if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    ((struct o *)w)->am = p->cb;
+    ((struct o *)w)->am_arg = p->arg;
+    return UCS_OK;
+}
+ucs_status_ptr_t ucp_worker_flush_nbx(ucp_worker_h w, const ucp_request_param_t *p) { (void)p; ok(w, 2); return NULL; }
+ucs_status_t ucp_ep_create(ucp_worker_h w, const ucp_ep_params_t *p, ucp_ep_h *e)
+{
+    if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
+    if (stub_fail_ep_create > 0) { stub_fail_ep_create--; return UCS_ERR_UNREACHABLE; }
+    if ((p->field_mask & UCP_EP_PARAM_FIELD_REMOTE_ADDRESS) && !stamp_live(p->address, 2)) return UCS_ERR_UNREACHABLE;
+    *e = (ucp_ep_h)mk(3);
+    return UCS_OK;
+}
+ucs_status_ptr_t ucp_ep_close_nbx(ucp_ep_h e, const ucp_request_param_t *p)
+{
+    (void)p;
+    if (!ok(e, 3)) return NULL;
+    rm(e);
+    if (pend_req) return close_req = mk(6);
+    return NULL;
+}
+ucs_status_ptr_t ucp_ep_close_nb(ucp_ep_h e, unsigned m) { (void)m; if (ok(e, 3)) rm(e); return NULL; }
+ucs_status_ptr_t ucp_ep_flush_nbx(ucp_ep_h e, const ucp_request_param_t *p) { (void)p; ok(e, 3); return NULL; }
+ucs_status_t ucp_ep_evaluate_perf(ucp_ep_h e, const ucp_ep_evaluate_perf_param_t *p, ucp_ep_evaluate_perf_attr_t *a) { (void)p; (void)a; return ok(e, 3) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+/* As UCX's memory detection does: a CUDA call that gpushare wraps, taking its
+ * state lock. It reaches the stub driver, which lacks it: the result does not
+ * matter. */
+ucs_status_t ucp_mem_map(ucp_context_h x, const ucp_mem_map_params_t *p, ucp_mem_h *m)
+{
+    CUmemGenericAllocationHandle h;
+    if (!ok(x, 1)) return UCS_ERR_INVALID_PARAM;
+    cuMemRetainAllocationHandle(&h, p->address);
+    *m = (ucp_mem_h)mk(4);
+    return UCS_OK;
+}
+ucs_status_t ucp_mem_unmap(ucp_context_h x, ucp_mem_h m) { if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM; rm(m); return UCS_OK; }
+ucs_status_t ucp_mem_query(const ucp_mem_h m, ucp_mem_attr_t *a) { (void)a; return ok(m, 4) ? UCS_OK : UCS_ERR_INVALID_PARAM; }
+/* A packed rkey is the stamp, then (stub_rkey_len set) bytes of the
+ * object's own up to that length, as UCX packs a key per memory domain. */
+int stub_rkey_len;
+ucs_status_t ucp_rkey_pack(ucp_context_h x, ucp_mem_h m, void **b, size_t *n)
+{
+    if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM;
+    size_t len = stub_rkey_len > (int)sizeof(struct stamp) ? (size_t)stub_rkey_len : sizeof(struct stamp);
+    unsigned char *p = malloc(len);
+    void *s = stamp(m);
+    memcpy(p, s, sizeof(struct stamp));
+    free(s);
+    for (size_t i = sizeof(struct stamp); i < len; i++) p[i] = (unsigned char)(((struct o *)m)->serial * 31 + i);
+    *b = p;
+    *n = len;
+    return UCS_OK;
+}
+void ucp_rkey_buffer_release(void *b) { free(b); }
+ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h e, const void *b, ucp_rkey_h *k)
+{
+    if (!ok(e, 3)) return UCS_ERR_INVALID_PARAM;
+    if (!stamp_live(b, 4)) return UCS_ERR_INVALID_PARAM;  /* a stale key */
+    *k = (ucp_rkey_h)mk(5);
+    return UCS_OK;
+}
+void ucp_rkey_destroy(ucp_rkey_h k) { if (ok(k, 5)) rm(k); }
+/* A put with param->user_data set leaves a request for the app to free. */
+static ucs_status_ptr_t op(ucp_ep_h e, ucp_rkey_h k, const ucp_request_param_t *p)
+{
+    if (!ok(e, 3) || (k && !ok(k, 5))) return UCS_STATUS_PTR(UCS_ERR_INVALID_PARAM);
+    if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_MEMH) && !ok(p->memh, 4)) return UCS_STATUS_PTR(UCS_ERR_INVALID_PARAM);
+    if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_REQUEST) && (p->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK)) {
+        pend_req = p->request, pend_cb = p->cb.send, pend_data = NULL;  /* in the app's own request storage */
+        return p->request;
+    }
+    if (p && (p->op_attr_mask & UCP_OP_ATTR_FIELD_USER_DATA)) {
+        struct o *r = mk(6);
+        if (p->op_attr_mask & UCP_OP_ATTR_FIELD_CALLBACK) pend_req = r, pend_cb = p->cb.send, pend_data = p->user_data;
+        return r;
+    }
+    return NULL;
+}
+ucs_status_ptr_t ucp_put_nbx(ucp_ep_h e, const void *b, size_t n, uint64_t r, ucp_rkey_h k, const ucp_request_param_t *p) { (void)b; (void)n; (void)r; return op(e, k, p); }
+ucs_status_ptr_t ucp_get_nbx(ucp_ep_h e, void *b, size_t n, uint64_t r, ucp_rkey_h k, const ucp_request_param_t *p) { (void)b; (void)n; (void)r; return op(e, k, p); }
+ucs_status_ptr_t ucp_am_send_nbx(ucp_ep_h e, unsigned id, const void *h, size_t hl, const void *b, size_t n, const ucp_request_param_t *p) { (void)id; (void)h; (void)hl; (void)b; (void)n; return op(e, NULL, p); }
+ucs_status_t ucp_request_check_status(void *r) { return !ok(r, 6) ? UCS_ERR_INVALID_PARAM : r == close_req ? UCS_INPROGRESS : UCS_OK; }
+void ucp_request_free(void *r) { if (ok(r, 6)) rm(r); }
+void ucp_request_cancel(ucp_worker_h w, void *r) { (void)r; if (ok(w, 2)) stub_cancels++; }
+/* Not handled by the library: a plugin importing it refuses the release. */
+ucs_status_ptr_t ucp_tag_send_nbx(ucp_ep_h e, const void *b, size_t n, ucp_tag_t t, const ucp_request_param_t *p) { (void)b; (void)n; (void)t; return op(e, NULL, p); }
+"""
+
+# The driver call the stub UCX makes (see ucp_mem_map). It succeeds, so gpushare records the handle under its lock.
+CUDA_RETAIN = r"""
+int cuMemRetainAllocationHandle(unsigned long long *h, void *a) { (void)a; *h = 0x5eed; return 0; /* CUDA_SUCCESS: gpushare records it, under its lock */ }
+"""
+
+# The plugin: what NIXL's UCX plugin does with UCX, by command.
+PLUGIN = r"""
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <linux/kcmp.h>
+#include <sys/epoll.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <ucp/api/ucp.h>
+static ucp_context_h ctx;
+static int epfd = -1;  /* the app's own epoll set, with the worker's event fd in it */
+static ucp_worker_h w;
+static ucp_mem_h memh;
+static ucp_ep_h ep, ep2;
+static ucp_rkey_h rkey, rkey2;
+static void *held_req;
+static int efd = -1;
+static char buf[4096];
+static int dupfd = -1;  /* the app's dup of the worker's event fd */
+static char cached_addr[64], cached_rkey[1024];  /* as NIXL keeps them in its agent metadata */
+static ucs_status_t am(void *a, const void *h, size_t hl, void *d, size_t l, const ucp_am_recv_param_t *p)
+{ (void)a; (void)h; (void)hl; (void)d; (void)l; (void)p; return UCS_OK; }
+
+static int put(ucp_ep_h e, ucp_rkey_h k, int keep)
+{
+    ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH, .memh = memh };
+    if (keep) p.op_attr_mask |= UCP_OP_ATTR_FIELD_USER_DATA;
+    ucs_status_ptr_t r = ucp_put_nbx(e, buf, 8, 0, k, &p);
+    if (UCS_PTR_IS_ERR(r)) return UCS_PTR_STATUS(r);
+    if (r && keep) held_req = r;
+    else if (r) ucp_request_free(r);
+    return 0;
+}
+
+/* As an engine's completion callback does: send the next message, from
+ * inside the progress that completed this one, and free the request. */
+static int cb_puts, cb_put_status = -1;
+static void resend(void *req, ucs_status_t st, void *data)
+{
+    (void)st; (void)data;
+    ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH, .memh = memh };
+    ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
+    cb_put_status = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    if (UCS_PTR_IS_PTR(r)) ucp_request_free(r);
+    cb_puts++;
+    ucp_request_free(req);
+}
+
+/* As a completion callback may do: map memory UCX allocates (4 KiB). */
+static int cb_map_status = -1;
+static ucp_mem_h cb_memh;
+static void map_from_cb(void *req, ucs_status_t st, void *data)
+{
+    (void)st; (void)data;
+    ucp_mem_map_params_t mp = { .field_mask = UCP_MEM_MAP_PARAM_FIELD_LENGTH | UCP_MEM_MAP_PARAM_FIELD_FLAGS,
+                                .length = 4096, .flags = UCP_MEM_MAP_ALLOCATE };
+    cb_map_status = ucp_mem_map(ctx, &mp, &cb_memh);
+    ucp_request_free(req);
+}
+
+/* A send in the app's own request storage whose callback, run when the
+ * release's forced close cancels it, takes the engine's error path: close
+ * the endpoint, and (as a careless one might) map new memory. */
+static char app_req[256];
+static int cbx_runs, cbx_status = 1, cbx_close = 1, cbx_map = 1;
+static void close_on_cancel(void *req, ucs_status_t st, void *data)
+{
+    (void)req; (void)data;
+    cbx_runs++;
+    cbx_status = st;
+    ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL);
+    cbx_close = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    ucp_mem_map_params_t mp = { .field_mask = UCP_MEM_MAP_PARAM_FIELD_LENGTH | UCP_MEM_MAP_PARAM_FIELD_FLAGS,
+                                .length = 4096, .flags = UCP_MEM_MAP_ALLOCATE };
+    ucp_mem_h m;
+    cbx_map = ucp_mem_map(ctx, &mp, &m);
+}
+
+/* A request cancel on its own thread (it may wait for the gate). */
+static pthread_t cancel_th;
+static int cancel_started;
+static void *cancel_main(void *a)
+{
+    (void)a;
+    __atomic_store_n(&cancel_started, 1, __ATOMIC_SEQ_CST);
+    ucp_request_cancel(w, app_req);
+    return NULL;
+}
+
+/* For the race worker: destroy the worker (on its own thread), and does a
+ * ucp call reach UCX now (the gate is open)? */
+void race_destroy(void) { ucp_worker_destroy(w); w = NULL; }
+int race_gate_open(void)
+{
+    extern int stub_signals;
+    int before = stub_signals;
+    ucp_worker_signal(w);
+    return stub_signals != before;
+}
+
+/* As an engine's worker wrapper: optimized, it tail-calls UCX (from code
+ * in this same object). */
+__attribute__((noinline)) static unsigned progress_once(ucp_worker_h x) { return ucp_worker_progress(x); }
+
+static int link_up(ucp_ep_h *e, ucp_rkey_h *k)
+{
+    ucp_ep_params_t ep_p = { .field_mask = 0 };
+    void *rb; size_t rs;
+    int s = ucp_ep_create(w, &ep_p, e);
+    if (!s) s = ucp_rkey_pack(ctx, memh, &rb, &rs);
+    if (!s) s = ucp_ep_rkey_unpack(*e, rb, k), ucp_rkey_buffer_release(rb);
+    return s;
+}
+
+/* Make the context (and say how to make the worker) as each user does:
+ *   'i', 'A': this test's own;
+ *   '1': NIXL 1.4.0's UCX backend (nixlUcxContext, src/plugins/ucx/ucx_utils.cpp):
+ *        features and mt_workers_shared, the config read from the environment
+ *        and changed key by key (nixl::ucx::config), released after the init;
+ *   '2': Open MPI 5's pml/ucx (mca_pml_ucx_open, ompi/mca/pml/ucx/pml_ucx.c,
+ *        as HPC-X 2.51 builds it): every older field and node_local_id, a
+ *        config read with the "MPI" prefix; the worker with FLAGS;
+ *   '3': '2' with a field_mask bit no UCX here defines (1 << 10);
+ *   '4': '1' with a config read from UCX directly, not through ucp_config_read
+ *        as the library sees it. */
+static char first_init[1024];  /* the stub's record of the first init */
+static void req_init(void *r) { (void)r; }
+static void req_cleanup(void *r) { (void)r; }
+static int make_ctx(char c, ucp_worker_params_t *wp)
+{
+    extern char stub_init[];
+    ucp_config_t *cfg;
+    int s;
+    /* ucp_params_t with room for node_local_id after name, as UCX 1.22 lays it out
+     * (the headers here may not have the field). */
+    struct { ucp_params_t p; size_t tail; } pp;
+    memset(&pp, 0, sizeof(pp));
+    wp->field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE;
+    wp->thread_mode = UCS_THREAD_MODE_MULTI;
+    if (c == '1' || c == '4') {
+        if (c == '4') {
+            void *u = dlopen("libucp-x.so", RTLD_NOW | RTLD_NOLOAD);
+            ucs_status_t (*rd)(const char *, const char *, ucp_config_t **) =
+                (ucs_status_t (*)(const char *, const char *, ucp_config_t **))dlsym(u, "ucp_config_read");
+            s = rd(NULL, NULL, &cfg);
+        } else {
+            s = ucp_config_read(NULL, NULL, &cfg);
+        }
+        const char *mods[][2] = { { "RNDV_THRESH", "inf" }, { "MAX_RMA_RAILS", "2" }, { "IB_PCI_RELAXED_ORDERING", "try" },
+                                  { "RC_GDA_NUM_CHANNELS", "0" }, { "MAX_HCA_PER_GPU", "auto" },
+                                  { "RNDV_PIPELINE_ERROR_HANDLING", "y" } };
+        for (size_t i = 0; !s && i < sizeof(mods) / sizeof(mods[0]); i++) s = ucp_config_modify(cfg, mods[i][0], mods[i][1]);
+        pp.p.field_mask = UCP_PARAM_FIELD_FEATURES | UCP_PARAM_FIELD_MT_WORKERS_SHARED;
+        pp.p.features = UCP_FEATURE_RMA | UCP_FEATURE_AMO32 | UCP_FEATURE_AMO64 | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP;
+        pp.p.mt_workers_shared = 1;
+    } else if (c == '2' || c == '3') {
+        size_t nlid = 3;
+        s = ucp_config_read("MPI", NULL, &cfg);
+        pp.p.field_mask = UCP_PARAM_FIELD_FEATURES | UCP_PARAM_FIELD_REQUEST_SIZE | UCP_PARAM_FIELD_REQUEST_INIT |
+                          UCP_PARAM_FIELD_REQUEST_CLEANUP | UCP_PARAM_FIELD_TAG_SENDER_MASK |
+                          UCP_PARAM_FIELD_MT_WORKERS_SHARED | UCP_PARAM_FIELD_ESTIMATED_NUM_EPS |
+                          UCP_PARAM_FIELD_ESTIMATED_NUM_PPN | (1ULL << 9) /* UCP_PARAM_FIELD_NODE_LOCAL_ID */;
+        if (c == '3') pp.p.field_mask |= 1ULL << 10;
+        pp.p.features = UCP_FEATURE_TAG | UCP_FEATURE_RMA;  /* RMA: this test's puts */
+        pp.p.request_size = 128;
+        pp.p.request_init = req_init;
+        pp.p.request_cleanup = req_cleanup;
+        pp.p.tag_sender_mask = 0xffffff0000000000ULL;
+        pp.p.mt_workers_shared = 0;
+        pp.p.estimated_num_eps = 5;
+        pp.p.estimated_num_ppn = 5;
+        memcpy((char *)&pp + offsetof(ucp_params_t, name) + sizeof(const char *), &nlid, sizeof(nlid));
+        wp->field_mask |= UCP_WORKER_PARAM_FIELD_FLAGS;
+        wp->thread_mode = UCS_THREAD_MODE_SINGLE;
+        wp->flags = UCP_WORKER_FLAG_IGNORE_REQUEST_LEAK;
+    } else {
+        s = ucp_config_read(NULL, NULL, &cfg);
+        if (!s) s = ucp_config_modify(cfg, "TLS", "rc");
+        pp.p.field_mask = UCP_PARAM_FIELD_FEATURES;
+        pp.p.features = UCP_FEATURE_RMA | UCP_FEATURE_AM | UCP_FEATURE_WAKEUP;
+    }
+    if (!s) s = ucp_init(&pp.p, cfg, &ctx), ucp_config_release(cfg);
+    if (!s) snprintf(first_init, sizeof(first_init), "%s", stub_init);
+    return s;
+}
+
+ucp_worker_h plugin_worker(void) { return w; }  /* as an engine hands its worker to another library */
+
+int plugin(char c, char *out, size_t n)
+{
+    int s = 0;
+    if (c == 'i' || c == 'A' || (c >= '1' && c <= '4')) {
+        ucp_worker_params_t wp;
+        ucp_mem_map_params_t mp = { .field_mask = UCP_MEM_MAP_PARAM_FIELD_ADDRESS | UCP_MEM_MAP_PARAM_FIELD_LENGTH,
+                                    .address = buf, .length = sizeof(buf) };
+        if (c == 'A') mp.field_mask |= UCP_MEM_MAP_PARAM_FIELD_FLAGS, mp.flags = UCP_MEM_MAP_ALLOCATE;
+        if (c == '1') mp.field_mask |= UCP_MEM_MAP_PARAM_FIELD_FLAGS, mp.flags = 0;  /* as NIXL's memReg */
+        ucp_am_handler_param_t ap = { .field_mask = UCP_AM_HANDLER_PARAM_FIELD_ID | UCP_AM_HANDLER_PARAM_FIELD_CB,
+                                      .id = 7, .cb = am };
+        s = make_ctx(c, &wp);
+        if (!s) s = ucp_worker_create(ctx, &wp, &w);
+        if (!s) s = ucp_worker_get_efd(w, &efd);
+        if (!s) s = ucp_worker_set_am_recv_handler(w, &ap);
+        if (!s) s = ucp_mem_map(ctx, &mp, &memh);
+        if (!s) {
+            ucp_worker_attr_t a = { .field_mask = UCP_WORKER_ATTR_FIELD_ADDRESS };
+            void *rb; size_t rs;
+            s = ucp_worker_query(w, &a);
+            if (!s) memcpy(cached_addr, a.address, a.address_length), ucp_worker_release_address(w, a.address);
+            if (!s) s = ucp_rkey_pack(ctx, memh, &rb, &rs);
+            if (!s) memcpy(cached_rkey, rb, rs), ucp_rkey_buffer_release(rb);
+        }
+        if (!s) s = link_up(&ep, &rkey);
+        if (!s) s = put(ep, rkey, 0);
+    } else if (c == 'p') s = put(ep, rkey, 0);                      /* on the first endpoint */
+    else if (c == 'n') { s = link_up(&ep2, &rkey2); if (!s) s = put(ep2, rkey2, 0); }
+    else if (c == 'h') s = put(ep, rkey, 1);                        /* keep the request */
+    else if (c == 'f') { ucp_request_free(held_req); held_req = NULL; }
+    else if (c == 'R') {                                            /* a put whose callback sends again */
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FIELD_USER_DATA |
+                                                  UCP_OP_ATTR_FIELD_CALLBACK, .memh = memh, .cb.send = resend };
+        ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
+        s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    } else if (c == 'M') {                                          /* a put whose callback maps UCX-allocated memory */
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FIELD_USER_DATA |
+                                                  UCP_OP_ATTR_FIELD_CALLBACK, .memh = memh, .cb.send = map_from_cb };
+        ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
+        s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    } else if (c == 'P') {                                          /* a send in the app's request storage, left pending */
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH | UCP_OP_ATTR_FIELD_REQUEST |
+                                                  UCP_OP_ATTR_FIELD_CALLBACK, .memh = memh, .request = app_req,
+                                  .cb.send = close_on_cancel };
+        ucs_status_ptr_t r = ucp_put_nbx(ep, buf, 8, 0, rkey, &p);
+        s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+    } else if (c == 'q') s = cbx_runs;                              /* its callback's runs, status, close, map */
+    else if (c == 'u') s = cbx_status;
+    else if (c == 'v') s = cbx_close;
+    else if (c == 'V') s = cbx_map;
+    else if (c == 'x') {                                            /* returns once the thread is about to cancel */
+        __atomic_store_n(&cancel_started, 0, __ATOMIC_SEQ_CST);
+        s = pthread_create(&cancel_th, NULL, cancel_main, NULL);
+        while (!s && !__atomic_load_n(&cancel_started, __ATOMIC_SEQ_CST)) sched_yield();
+    }
+    else if (c == 'y') { extern int stub_cancels; pthread_join(cancel_th, NULL); s = stub_cancels; }
+    else if (c == 'z') { extern int stub_cancels; s = stub_cancels; }
+    else if (c == 'T') s = ucp_request_check_status(app_req);       /* a request in the app's storage: its status */
+    else if (c == 'G') ucp_request_free(app_req);                  /* (misused) freed */
+    else if (c == 'm') s = cb_map_status;                         /* the callback's ucp_mem_map status */
+    else if (c == 'k') s = cb_puts * 100 + cb_put_status;          /* callbacks run, and their put's status */
+    else if (c == 'c') { ucp_rkey_destroy(rkey); ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
+    else if (c == 'C') { ucp_rkey_destroy(rkey2); ucs_status_ptr_t r = ucp_ep_close_nb(ep2, UCP_EP_CLOSE_MODE_FORCE); s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0; }
+    else if (c == 'e') {                                            /* is efd the live worker's event fd? */
+        extern int stub_efd;  /* UCX's own fd for the live worker */
+        s = syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, efd, stub_efd) != 0;  /* the same open file */
+    } else if (c == 'O') {                                          /* reconnect from the cached metadata */
+        ucp_ep_params_t p = { .field_mask = UCP_EP_PARAM_FIELD_REMOTE_ADDRESS, .address = (ucp_address_t *)cached_addr };
+        s = ucp_ep_create(w, &p, &ep2);
+        if (!s) s = ucp_ep_rkey_unpack(ep2, cached_rkey, &rkey2);
+        if (!s) s = put(ep2, rkey2, 0);
+    } else if (c == 'Q') s = put(ep2, rkey2, 0);                   /* on the endpoint 'O' made */
+    else if (c == 'X') { extern int stub_fail_ep_create; stub_fail_ep_create = 1; }  /* the next endpoint create fails */
+    else if (c == 'E') {                                            /* an epoll set watching the event fd */
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
+        epfd = epoll_create1(EPOLL_CLOEXEC);
+        s = epoll_ctl(epfd, EPOLL_CTL_ADD, efd, &ev);
+    } else if (c == 'S') {                                          /* the same, by the raw system call (as Go's runtime) */
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
+        if (epfd < 0) epfd = epoll_create1(EPOLL_CLOEXEC);
+        s = syscall(SYS_epoll_ctl, epfd, EPOLL_CTL_ADD, efd, &ev);
+    } else if (c == 'W') {                                          /* signal the worker: does the epoll set wake? */
+        struct epoll_event ev = { 0 };
+        uint64_t v;
+        s = ucp_worker_signal(w);
+        int n = s ? -1 : epoll_wait(epfd, &ev, 1, 2000);
+        if (n == 1 && ev.data.u64 == 7) s = read(efd, &v, sizeof(v)) == sizeof(v) ? 0 : 3;  /* drained */
+        else if (!s) s = 100 + n;
+    }
+    else if (c == 'Z') { s = close(epfd); epfd = -1; }              /* the app closes its epoll set */
+    else if (c == 'Y') {                                            /* an epoll set watching a dup of the event fd */
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
+        epfd = epoll_create1(EPOLL_CLOEXEC);
+        dupfd = dup(efd);
+        s = dupfd < 0 ? -1 : epoll_ctl(epfd, EPOLL_CTL_ADD, dupfd, &ev);
+    } else if (c == 'j') {                                          /* is the dup the live worker's event fd? */
+        extern int stub_efd;
+        s = syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, dupfd, stub_efd) != 0;
+    }
+    else if (c == '5') { extern int stub_rkey_len; stub_rkey_len = 320; }  /* rkeys pack to 320 bytes from now */
+    else if (c == '6') s = (int)progress_once(w);                  /* progress through the plugin's own wrapper */
+    else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
+    else if (c == '=') {                                            /* the latest init was given what the first was */
+        extern char stub_init[];
+        s = strcmp(first_init, stub_init) != 0;
+        if (s) fprintf(stderr, "first init:  %s\nlatest init: %s\n", first_init, stub_init);
+    }
+    else if (c == '#') { extern int stub_inits; s = stub_inits; }  /* inits that reached UCX */
+    else if (c == 'g') {                                            /* a get on the endpoint 'O' made */
+        ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH, .memh = memh };
+        ucs_status_ptr_t r = ucp_get_nbx(ep2, buf, 8, 0, rkey2, &p);
+        s = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
+        if (UCS_PTR_IS_PTR(r)) ucp_request_free(r);
+    }
+    snprintf(out, n, "%d", s);
+    return s;
+}
+"""
+
+# Calls the plugin with each command and prints "<status> live=<ctx>,<worker>,<ep>,<memh>,<rkey>,<req> uaf=<n>".
+WORKER = r"""
+#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv)
+{
+    void *pl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!pl) { printf("no plugin: %s\n", dlerror()); return 1; }
+    int (*plugin)(char, char *, size_t) = (int (*)(char, char *, size_t))dlsym(pl, "plugin");
+    void *u = dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD);
+    int *live = (int *)dlsym(u, "stub_live"), *uaf = (int *)dlsym(u, "stub_uaf");
+    /* argv[3]: a library loaded as Open MPI loads libopen-pal (global). */
+    void *by = argc > 3 ? dlopen(argv[3], RTLD_NOW | RTLD_GLOBAL) : NULL;
+    if (argc > 3 && !by) { printf("no library: %s\n", dlerror()); return 1; }
+    printf("ready\n");
+    fflush(stdout);
+    char c, out[64];
+    while (scanf(" %c", &c) == 1) {
+        if (c == 'B' || c == 'U' || c == 'K' || c == 'L') {
+            /* that library makes a context; or is handed the plugin's worker, and uses it (K: its
+             * progress, a tail call; L: a fence, a call the library does not handle) */
+            int (*make)(void) = (int (*)(void))dlsym(by, "opal_make");
+            int (*use)(void *) = (int (*)(void *))dlsym(by, c == 'U' ? "opal_use" : c == 'K' ? "opal_progress" : "opal_fence");
+            void *(*worker)(void) = (void *(*)(void))dlsym(pl, "plugin_worker");
+            snprintf(out, sizeof(out), "%d", c == 'B' ? make() : use(worker()));
+        } else plugin(c, out, sizeof(out));
+        printf("%s live=%d,%d,%d,%d,%d,%d uaf=%d\n", out, live[1], live[2], live[3], live[4], live[5], live[6], *uaf);
+        fflush(stdout);
+    }
+    return 0;
+}
+"""
+
+# The worker, with the preloaded library's pthread_mutex_lock and _unlock
+# passing through it first (an executable's exported definitions come
+# first), to hold a ucp_worker_destroy on its own thread at the moment
+# quiesce's drain has looked a worker up, as a scheduler may:
+#   'D' starts a thread that destroys the worker. It is inside UCX (counted)
+#   and waits, before it takes the library's record lock, until a thread
+#   unlocks that lock with the gate closed (the drain has just read a
+#   worker), or 0.5 s. The drain thread then waits until the destroy is done.
+#   'F' prints whether that moment came (1) or the destroy went on alone (0).
+WORKER_RACE = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdio.h>
+#include <time.h>
+static int (*real_lock)(pthread_mutex_t *), (*real_unlock)(pthread_mutex_t *);
+static pthread_t destroyer;
+static int armed;              /* 1 destroyer's next lock waits; 2 waiting; 3 done */
+static pthread_mutex_t *held;  /* the lock the destroyer waits to take */
+static sem_t go, done;
+static __thread int probing;
+static int fired;
+static void (*destroy)(void);
+static int (*gate_open)(void);
+
+static void deadline(struct timespec *t, long ms)
+{
+    clock_gettime(CLOCK_REALTIME, t);
+    t->tv_nsec += ms * 1000000L;
+    t->tv_sec += t->tv_nsec / 1000000000L;
+    t->tv_nsec %= 1000000000L;
+}
+
+int pthread_mutex_lock(pthread_mutex_t *x)
+{
+    if (!real_lock) *(void **)&real_lock = dlsym(RTLD_NEXT, "pthread_mutex_lock");
+    if (__atomic_load_n(&armed, __ATOMIC_SEQ_CST) == 1 && pthread_equal(pthread_self(), destroyer)) {
+        struct timespec t;
+        held = x;
+        __atomic_store_n(&armed, 2, __ATOMIC_SEQ_CST);
+        deadline(&t, 500);
+        sem_timedwait(&go, &t);
+        int two = 2;
+        __atomic_compare_exchange_n(&armed, &two, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);  /* timed out: not fired */
+    }
+    return real_lock(x);
+}
+
+int pthread_mutex_unlock(pthread_mutex_t *x)
+{
+    if (!real_unlock) *(void **)&real_unlock = dlsym(RTLD_NEXT, "pthread_mutex_unlock");
+    int r = real_unlock(x);
+    if (__atomic_load_n(&armed, __ATOMIC_SEQ_CST) == 2 && x == held && !probing &&
+        !pthread_equal(pthread_self(), destroyer)) {
+        probing = 1;
+        int open = gate_open();
+        probing = 0;
+        int two = 2;
+        if (!open && __atomic_compare_exchange_n(&armed, &two, 3, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            struct timespec t;
+            fired = 1;
+            sem_post(&go);
+            deadline(&t, 5000);
+            sem_timedwait(&done, &t);
+        }
+    }
+    return r;
+}
+
+static void *destroyer_main(void *a)
+{
+    (void)a;
+    destroy();
+    sem_post(&done);
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    void *pl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!pl) { printf("no plugin: %s\n", dlerror()); return 1; }
+    int (*plugin)(char, char *, size_t) = (int (*)(char, char *, size_t))dlsym(pl, "plugin");
+    *(void **)&destroy = dlsym(pl, "race_destroy");
+    *(void **)&gate_open = dlsym(pl, "race_gate_open");
+    void *u = dlopen(argv[2], RTLD_NOW | RTLD_NOLOAD);
+    int *live = (int *)dlsym(u, "stub_live"), *uaf = (int *)dlsym(u, "stub_uaf");
+    sem_init(&go, 0, 0);
+    sem_init(&done, 0, 0);
+    printf("ready\n");
+    fflush(stdout);
+    char c, out[64];
+    (void)argc;
+    while (scanf(" %c", &c) == 1) {
+        if (c == 'D') {
+            __atomic_store_n(&armed, 1, __ATOMIC_SEQ_CST);
+            pthread_create(&destroyer, NULL, destroyer_main, NULL);
+            while (__atomic_load_n(&armed, __ATOMIC_SEQ_CST) == 1) sched_yield();  /* inside UCX, waiting */
+            snprintf(out, sizeof(out), "0");
+        } else if (c == 'F') {
+            pthread_join(destroyer, NULL);
+            snprintf(out, sizeof(out), "%d", fired);
+        } else plugin(c, out, sizeof(out));
+        printf("%s live=%d,%d,%d,%d,%d,%d uaf=%d\n", out, live[1], live[2], live[3], live[4], live[5], live[6], *uaf);
+        fflush(stdout);
+    }
+    return 0;
+}
+"""
+
+# Calls UCX has that the library does not handle, which HPC-X's
+# libopen-pal.so.80 imports (it lists libucp.so.0 as needed) even when Open
+# MPI runs pml=ob1 and never makes a UCX context. In a file of their own
+# (no ucp.h: several are deprecated there), in the stub UCX.
+UCP_OPAL = r"""
+void ucp_context_print_info(void *c, void *f) { (void)c; (void)f; }
+void *ucp_disconnect_nb(void *e) { (void)e; return 0; }
+void ucp_ep_destroy(void *e) { (void)e; }
+void *ucp_ep_flush_nb(void *e, unsigned f, void *cb) { (void)e; (void)f; (void)cb; return 0; }
+void ucp_request_release(void *r) { (void)r; }
+int stub_ok(void *p, int kind);
+int ucp_worker_fence(void *w) { return stub_ok(w, 2) ? 0 : -1; }  /* on a destroyed worker: a use after free */
+void *ucp_worker_flush_nb(void *w, unsigned f, void *cb) { (void)w; (void)f; (void)cb; return 0; }
+int ucp_worker_get_address(void *w, void **a, unsigned long *n) { (void)w; (void)a; (void)n; return 0; }
+"""
+
+# A library that imports those calls, as libopen-pal does. opal_make makes
+# a UCX context (as an MPI that did use UCX would); opal_use is handed a
+# worker another object made and uses it (progress, then a fence).
+OPAL = r"""
+#include <string.h>
+void ucp_context_print_info(void *c, void *f);
+void *ucp_disconnect_nb(void *e);
+void ucp_ep_destroy(void *e);
+void *ucp_ep_flush_nb(void *e, unsigned f, void *cb);
+void ucp_request_release(void *r);
+int ucp_worker_fence(void *w);
+void *ucp_worker_flush_nb(void *w, unsigned f, void *cb);
+int ucp_worker_get_address(void *w, void **a, unsigned long *n);
+int ucp_init_version(unsigned a, unsigned b, const void *params, const void *config, void **ctx);
+unsigned ucp_worker_progress(void *w);
+int opal_unused(int k, void *h)  /* never called: only imports */
+{
+    void *a = 0;
+    unsigned long n = 0;
+    switch (k) {
+    case 0: ucp_context_print_info(h, 0); break;
+    case 1: return ucp_disconnect_nb(h) != 0;
+    case 2: ucp_ep_destroy(h); break;
+    case 3: return ucp_ep_flush_nb(h, 0, 0) != 0;
+    case 4: ucp_request_release(h); break;
+    case 5: return ucp_worker_flush_nb(h, 0, 0) != 0;
+    case 6: return ucp_worker_get_address(h, &a, &n);
+    }
+    return 0;
+}
+static void *opal_ctx;
+int opal_make(void)
+{
+    char params[512];  /* a ucp_params_t with field_mask 0, whatever the headers' size */
+    memset(params, 0, sizeof(params));
+    return ucp_init_version(1, 0, params, 0, &opal_ctx);
+}
+int opal_use(void *w)
+{
+    ucp_worker_progress(w);
+    return ucp_worker_fence(w);
+}
+/* Handed a worker, as opal_use: optimized, the progress is a tail call
+ * (a jump), so UCX's caller looks like this function's caller. */
+unsigned opal_progress(void *w) { return ucp_worker_progress(w); }
+int opal_fence(void *w) { return ucp_worker_fence(w); }
+"""
+
+# Needs libopal-x.so and calls nothing in it: what a plugin's own needed
+# library may be (a link to the importer, one step removed).
+MID = r"""
+int mid(void) { return 0; }
+"""
+
+# A plugin that also sends tagged messages: a call the library does not handle.
+PLUGIN_TAG = PLUGIN + r"""
+int tag_send(ucp_ep_h e) { return (int)(intptr_t)ucp_tag_send_nbx(e, buf, 1, 0, NULL); }
+"""
+
+
+class UcxRelease(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("gcc") or not os.path.exists(os.path.join(CUDA_INC, "cuda.h")):
+            raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
+        cls.tmp = t = tempfile.mkdtemp()
+        os.chmod(t, 0o755)
+        ib = os.path.join(t, "ib")
+        os.mkdir(ib)
+        cls.dev = os.path.join(ib, "uverbs0")
+        open(cls.dev, "w").close()
+
+        def cc(*args):
+            subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, *args], check=True)
+        for name, text in (("stub.c", STUB + CUDA_RETAIN), ("ucp.c", UCP), ("ucp-opal.c", UCP_OPAL), ("plugin.c", PLUGIN),
+                           ("plugin-tag.c", PLUGIN_TAG), ("worker.c", WORKER), ("worker-race.c", WORKER_RACE),
+                           ("opal.c", OPAL), ("mid.c", MID)):
+            with open(os.path.join(t, name), "w") as f:
+                f.write(text)
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"))
+        cc("-shared", "-fPIC", "-Wl,-soname,libucp-x.so", "-o", os.path.join(t, "libucp-x.so"), os.path.join(t, "ucp.c"),
+           os.path.join(t, "ucp-opal.c"))
+        # Needed entries are kept though nothing in them is called (--no-as-needed), as libopen-pal keeps libucp.
+        cc("-shared", "-fPIC", "-Wl,-soname,libopal-x.so", "-o", os.path.join(t, "libopal-x.so"), os.path.join(t, "opal.c"),
+           "-L" + t, "-Wl,--no-as-needed", "-l:libucp-x.so", "-Wl,-rpath," + t)
+        cc("-shared", "-fPIC", "-Wl,-soname,libmid-x.so", "-o", os.path.join(t, "libmid-x.so"), os.path.join(t, "mid.c"),
+           "-L" + t, "-Wl,--no-as-needed", "-l:libopal-x.so", "-Wl,-rpath," + t)
+        for p in ("plugin", "plugin-tag"):
+            cc("-shared", "-fPIC", "-o", os.path.join(t, p + ".so"), os.path.join(t, p + ".c"), "-L" + t,
+               "-l:libucp-x.so", "-Wl,-rpath," + t, "-lpthread")
+        # The plugin with the importer in its needed closure, two steps down (plugin -> libmid -> libopal).
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "plugin-mid.so"), os.path.join(t, "plugin.c"), "-L" + t,
+           "-Wl,--no-as-needed", "-l:libmid-x.so", "-l:libucp-x.so", "-Wl,-rpath," + t, "-lpthread")
+        cc("-o", os.path.join(t, "worker"), os.path.join(t, "worker.c"), "-ldl")
+        cc("-rdynamic", "-o", os.path.join(t, "worker-race"), os.path.join(t, "worker-race.c"), "-ldl", "-lpthread")
+        cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-DGPUSHARE_RDMA_DIR=\"%s/\"" % ib,
+           "-o", os.path.join(t, "libnvsnap_gpushare.so"), os.path.join(SRC, "gpushare.c"), "-ldl", "-lpthread")
+        for f in os.listdir(t):
+            os.chmod(os.path.join(t, f), 0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def start(self, plugin="plugin.so", worker="worker", extra=None):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_IBDEV=self.dev,
+                   LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
+        self.w = subprocess.Popen([os.path.join(self.tmp, worker), os.path.join(self.tmp, plugin),
+                                   os.path.join(self.tmp, "libucp-x.so")] +
+                                  ([os.path.join(self.tmp, extra)] if extra else []), env=env,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(self.w.wait)
+        self.addCleanup(self.w.kill)
+        self.addCleanup(self.w.stdin.close)
+        self.addCleanup(self.w.stdout.close)
+        self.assertEqual(self.w.stdout.readline().strip(), "ready")
+
+    def do(self, c):
+        self.w.stdin.write(c + "\n")
+        self.w.stdin.flush()
+        return self.w.stdout.readline().strip()
+
+    def ctl(self, cmd, timeout=30):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        s.settimeout(timeout)
+        s.connect("\0nvsnap-gpushare.%d" % self.w.pid)
+        s.send(cmd.encode() + b"\0")
+        rep = s.recv(4096).rstrip(b"\0").decode()
+        s.close()
+        return rep
+
+    def rdma_open(self):
+        n = 0
+        for fd in os.listdir("/proc/%d/fd" % self.w.pid):
+            try:
+                n += os.readlink("/proc/%d/fd/%s" % (self.w.pid, fd)) == self.dev
+            except OSError:
+                pass
+        return n
+
+    def cycle(self, rebind=True):
+        """A suspend in place, as the tool drives it: UCX goes at "release",
+        comes back held at "load", and runs again at "remap" (with peers'
+        maps, here this process's own) or "resume"."""
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.rdma_open(), 0)  # what CRIU could not dump is gone
+        self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        if rebind:
+            m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+            self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+            self.assertTrue(self.ctl("remap " + m).startswith("ok"))
+        else:
+            self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_release_then_rebuild(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.rdma_open(), 1)
+        self.cycle(rebind=False)
+        # Context, worker, memory map back; endpoint and rkey not.
+        self.assertEqual(self.do("s"), "0 live=1,1,0,1,0,0 uaf=0")
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # the app's event fd is the new worker's
+        self.assertEqual(self.do("p"), "-25 live=1,1,0,1,0,0 uaf=0")  # dead: UCS_ERR_CONNECTION_RESET
+        # A new endpoint (UCX reuses the old one's address) works, under a value of its own.
+        self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("d"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("p"), "-25 live=1,1,1,1,1,0 uaf=0")  # the old one is still dead
+        self.assertEqual(self.do("c"), "0 live=1,1,1,1,1,0 uaf=0")    # and closes without reaching UCX
+        # A second round.
+        self.cycle(rebind=False)
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # still, after a second rebuild
+        self.assertEqual(self.do("C"), "0 live=1,1,0,1,0,0 uaf=0")  # a dead one closes through the older call too
+        self.assertEqual(self.do("n"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_an_epoll_set_watching_the_event_fd_wakes_after_a_rebuild(self):
+        # The app put the worker's event fd in its own epoll set before the
+        # release. The number is kept across the rebuild; the set must still
+        # watch it (an epoll entry belongs to the file the number had).
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("E"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")  # wakes before the release
+        self.cycle()
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "the app's epoll set missed the rebuilt worker's signal")
+        self.cycle()
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
+        self.assertEqual(self.do("Z"), "0 live=1,1,0,1,0,0 uaf=0")  # a set the app closed is not added to again
+        self.cycle()
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")
+
+    def test_an_epoll_set_watching_a_dup_of_the_event_fd_wakes_after_a_rebuild(self):
+        # The app dup'ed the worker's event fd and put the dup in its epoll
+        # set. The dup is the app's number for the same file: after the
+        # rebuild it must be the new worker's file, and the set must wake.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")  # wakes before the release
+        self.cycle()
+        self.assertEqual(self.do("j"), "0 live=1,1,0,1,0,0 uaf=0", "the dup is not the rebuilt worker's event fd")
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "the epoll set on the dup missed the rebuilt worker's signal")
+        self.cycle()
+        self.assertEqual(self.do("j"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")
+
+    def test_a_quiesce_that_goes_no_further_leaves_ucx_as_it_was(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")  # UCX's RDMA file is left out of its check
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("s"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")  # the same endpoint still works
+
+    def test_rebind_maps_cached_address_and_rkey(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.cycle(rebind=True)
+        self.assertEqual(self.do("O"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_rebind_revives_an_endpoint_made_to_a_peer_address(self):
+        # An engine that never dials again (vLLM's NIXL connector) keeps
+        # using the endpoint and rkey it had: made again under its values.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.cycle(rebind=True)
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("p"), "-25 live=1,1,1,1,1,0 uaf=0")  # made without an address: stays dead
+
+    def test_an_endpoint_the_rebind_cannot_make_again_fails_the_remap(self):
+        # The peer sent its map, but UCX cannot make the endpoint again: the
+        # remap must say so, not report success with the app's handle dead.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+        self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+        self.assertEqual(self.do("X"), "0 live=1,1,0,1,0,0 uaf=0")
+        rep = self.ctl("remap " + m)
+        self.assertTrue(rep.startswith("err UCX endpoint to a rebound peer could not be made again"), rep)
+        # A retry makes it again, and the app's handles work.
+        self.assertTrue(self.ctl("remap " + m).startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_without_rebind_an_endpoint_to_a_peer_stays_dead(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.cycle(rebind=False)
+        self.assertEqual(self.do("Q"), "-25 live=1,1,0,1,0,0 uaf=0")
+
+    def test_without_rebind_cached_metadata_is_stale(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.cycle(rebind=False)
+        self.assertEqual(self.do("O"), "-6 live=1,1,0,1,0,0 uaf=0")  # UCS_ERR_UNREACHABLE
+
+    def test_a_request_not_freed_is_busy(self):
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("h"), "0 live=1,1,1,1,1,1 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertTrue(rep.startswith("err busy (UCX: 0 call(s) in progress, 1 request(s) not freed"), rep)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,1 uaf=0")  # nothing destroyed; work goes on
+        self.assertEqual(self.do("f"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.cycle()
+
+    def test_a_callback_sending_from_the_quiesce_drain_does_not_block_it(self):
+        # The drain progresses the worker on the control thread with UCX work
+        # held; the completion callback it runs sends again. That send must
+        # not wait for the gate the same thread holds closed.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("R"), "0 live=1,1,1,1,1,1 uaf=0")  # a request outstanding
+        try:
+            rep = self.ctl("quiesce", timeout=10)
+        except socket.timeout:
+            self.fail("quiesce hung: the callback's send waited on the gate the draining control thread holds")
+        self.assertEqual(rep, "ok quiesced")
+        self.assertEqual(self.do("k"), "100 live=1,1,1,1,1,0 uaf=0")  # one callback, its put went through
+        self.cycle()  # the release and rebuild go on from that quiesce
+
+    def test_an_epoll_set_added_by_the_raw_syscall_wakes_after_a_rebuild(self):
+        # Go's runtime calls epoll_ctl as a system call, not through libc:
+        # no hook sees it. The set must still watch the rebuilt worker.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("S"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")  # wakes before the release
+        self.cycle()
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "the raw-syscall epoll set missed the rebuilt worker's signal")
+        self.cycle()
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
+
+    def test_an_epoll_set_added_while_released_wakes_after_the_rebuild(self):
+        # The app adds the event fd (the stand-in, then) to its epoll set
+        # between the release and the rebuild, by the raw system call.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("S"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "an epoll entry made while released was lost")
+
+    def test_memory_a_callback_allocates_during_the_drain_refuses(self):
+        # The refusal checks ran before the drain; the drain runs the app's
+        # completion callback, which maps 4 KiB UCX allocates. A release
+        # would unmap it with nothing to preserve its contents: refuse.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("M"), "0 live=1,1,1,1,1,1 uaf=0")  # a request outstanding
+        rep = self.ctl("quiesce")
+        self.assertEqual(self.do("m"), "0 live=1,1,1,2,1,0 uaf=0")  # the callback ran and mapped it
+        self.assertTrue(rep.startswith("err UCX cannot be released: UCX memory was mapped with ALLOCATE"), rep)
+        self.assertTrue(self.ctl("release").startswith("err"))      # nothing destroyed
+        self.assertEqual(self.do("p"), "0 live=1,1,1,2,1,0 uaf=0")  # the app runs on
+
+    def test_a_worker_destroyed_while_the_drain_looks_it_up_is_not_progressed(self):
+        # Another thread, already inside UCX when the gate closes, destroys
+        # the worker just after the drain read it from the records. The
+        # drain must not then progress the freed worker.
+        self.start(worker="worker-race")
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("c"), "0 live=1,1,0,1,0,0 uaf=0")  # no endpoint on it
+        self.assertEqual(self.do("D"), "0 live=1,1,0,1,0,0 uaf=0")  # the destroy waits, inside UCX
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.do("F")
+        self.assertEqual(self.do("s"), "0 live=1,0,0,1,0,0 uaf=0", "the drain progressed a destroyed worker")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_callback_the_release_forced_close_runs_may_call_ucx(self):
+        # The release force-closes an endpoint with a send still pending in
+        # the app's own request storage (not counted as outstanding). UCX
+        # cancels the send from the progress that completes the close, and
+        # its callback takes the engine's error path: it closes the
+        # endpoint. That call must not wait for the gate the release thread
+        # holds closed (the release would hang), nor reach UCX for an
+        # endpoint already being closed; new memory it maps is refused.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("P"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        try:
+            rep = self.ctl("release", timeout=10)
+        except socket.timeout:
+            self.fail("release hung: the callback its forced close ran waited on the gate")
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertEqual(self.do("q"), "1 live=0,0,0,0,0,0 uaf=0")     # the callback ran once, nothing left
+        self.assertEqual(self.do("u"), "-16 live=0,0,0,0,0,0 uaf=0")   # cancelled
+        self.assertEqual(self.do("v"), "0 live=0,0,0,0,0,0 uaf=0")     # its close succeeded, not reaching UCX twice
+        self.assertEqual(self.do("V"), "-16 live=0,0,0,0,0,0 uaf=0")   # no new memory while released
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("s"), "0 live=1,1,0,1,0,0 uaf=0")
+
+    def test_a_request_cancel_across_a_release_does_not_reach_ucx(self):
+        # A cancel while released names a request destroyed with its
+        # worker: it waits for the gate like other calls, and then does
+        # nothing (the request is gone; its worker is a new one).
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("x"), "0 live=0,0,0,0,0,0 uaf=0")
+        time.sleep(0.2)  # the cancel is called, and waits for the gate, before the rebuild
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("y"), "0 live=1,1,0,1,0,0 uaf=0", "a cancel reached UCX on a released worker")
+
+    def test_a_request_cancel_while_quiesced_runs_after_resume(self):
+        # Held, not dropped: with no release in between, the request still
+        # exists, and the cancel reaches UCX once UCX work runs again.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.do("x"), "0 live=1,1,1,1,1,0 uaf=0")
+        time.sleep(0.3)
+        self.assertEqual(self.do("z"), "0 live=1,1,1,1,1,0 uaf=0", "a cancel reached UCX with UCX work held")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("y"), "1 live=1,1,1,1,1,0 uaf=0")
+
+    def test_request_calls_while_released_do_not_reach_ucx(self):
+        # ucp_request_check_status and ucp_request_free do not wait for the
+        # gate (the drain needs the app to free requests while UCX work is
+        # held), but while released every UCX request is gone: a status
+        # check says cancelled, a free does nothing, neither reaches UCX.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("T"), "-16 live=0,0,0,0,0,0 uaf=0", "a status check reached UCX while released")
+        self.assertEqual(self.do("G"), "0 live=0,0,0,0,0,0 uaf=0", "a request free reached UCX while released")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")  # the count of requests the app holds is intact
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_every_intercepted_ucx_call_goes_through_the_gate(self):
+        # The library's interception table: every ucp_/uct_/ucs_ symbol it
+        # exports. Each must enter the gate (ux_enter, ux_enter_nowait, or
+        # the GPU-device API's ucx_dev_enter), or be listed below with why
+        # a release cannot touch what it takes. And each UCX call the
+        # library declares handled (UCP_FNS) must be exported, or be listed
+        # as passed through. A new wrapper without a gate fails here.
+        ungated = {
+            "ucp_config_read": "a config is not a UCX object the release destroys",
+            "ucp_config_modify": "a config is not a UCX object the release destroys",
+            "ucp_config_release": "a config is not a UCX object the release destroys",
+            "ucp_device_mem_list_release": "a live list refuses quiesce: no release while one exists",
+            "ucs_netlink_route_exists": "a kernel route query: no UCX object",
+            "ucs_netlink_is_best_route": "a kernel route query: no UCX object",
+            "ucs_netlink_get_local_route_ndev_index": "a kernel route query: no UCX object",
+        }
+        passed_through = {"ucp_rkey_buffer_release": "frees the app's packed-rkey bytes: no UCX object"}
+        gates = ("ux_enter(", "ux_enter_nowait(", "ucx_dev_enter(")
+        lib = os.path.join(self.tmp, "libnvsnap_gpushare.so")
+        out = subprocess.run(["nm", "-D", "--defined-only", lib], check=True, capture_output=True, text=True).stdout
+        exported = sorted({ln.split()[-1] for ln in out.splitlines()
+                           if ln.split() and ln.split()[-1].startswith(("ucp_", "uct_", "ucs_"))})
+        self.assertIn("ucp_put_nbx", exported)
+        src = ""
+        for f in ("nvsnap_ucx.c", "gpushare.c"):
+            with open(os.path.join(SRC, f)) as fh:
+                src += fh.read() + "\n"
+
+        def body(name):
+            m = re.search(r"^(?:API |int8_t |int |void |unsigned |ucs_status_t |ucs_status_ptr_t )[^;{]*\b%s\(" % name,
+                          src, re.M)
+            if not m:  # made by a macro (UCX_DEV_CREATE(name)): the macro's body
+                mm = re.search(r"^(\w+)\(%s\)$" % name, src, re.M)
+                self.assertIsNotNone(mm, "%s is exported but not defined in the library's source" % name)
+                m = re.search(r"^#define %s\(" % mm.group(1), src, re.M)
+                end = src.index("\n\n", m.start())
+                return src[m.start():end]
+            i = src.index("{", m.end())
+            depth = 0
+            for j in range(i, len(src)):
+                depth += {"{": 1, "}": -1}.get(src[j], 0)
+                if depth == 0:
+                    return src[i:j + 1]
+            self.fail("unbalanced braces after " + name)
+
+        bad = []
+        for name in exported:
+            gated = any(g in body(name) for g in gates)
+            if name in ungated:
+                if gated:
+                    bad.append("%s is listed as ungated but enters the gate: take it off the list" % name)
+            elif not gated:
+                bad.append("%s is intercepted but does not go through the gate" % name)
+        for name in ungated:
+            if name not in exported:
+                bad.append("%s is listed as ungated but not exported: take it off the list" % name)
+        fns = re.search(r"#define UCP_FNS\(X\)(.*?)\n\n", src, re.S).group(1)
+        for n in re.findall(r"X\([^,]+,\s*(\w+),", fns):
+            name = "ucp_" + n
+            if name not in exported and name not in passed_through:
+                bad.append("%s is handled (UCP_FNS) but not intercepted: it reaches UCX with no gate" % name)
+        self.assertEqual(bad, [])
+
+    def test_allocated_memory_refuses(self):
+        self.start()
+        self.assertEqual(self.do("A"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertTrue(rep.startswith("err UCX cannot be released: UCX memory was mapped with ALLOCATE"), rep)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_an_unhandled_call_refuses(self):
+        self.start("plugin-tag.so")
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertIn("plugin-tag.so calls ucp_tag_send_nbx, which this library does not handle", rep)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def released_and_rebuilt_as_made(self, how, extra=None):
+        """Context made as `how` makes it: released, made again from the same
+        parameters and config, and a put and a get work across the rebuild."""
+        self.start(extra=extra)
+        self.assertEqual(self.do(how), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("#"), "1 live=1,1,1,1,1,0 uaf=0")
+        self.cycle()
+        self.assertEqual(self.do("#"), "2 live=1,1,0,1,0,0 uaf=0")  # made again, once
+        self.assertEqual(self.do("="), "0 live=1,1,0,1,0,0 uaf=0", "the rebuild's ucp_init differs (stderr)")
+        self.assertEqual(self.do("O"), "0 live=1,1,1,1,1,0 uaf=0")  # reconnect from cached metadata, put
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")  # put
+        self.assertEqual(self.do("g"), "0 live=1,1,1,1,1,0 uaf=0")  # get
+        self.cycle()  # a second round, from the record the first rebuild kept
+        self.assertEqual(self.do("#"), "3 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("="), "0 live=1,1,1,1,1,0 uaf=0", "after a second rebuild")
+        # The endpoint made to the peer's address was made again under its value.
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("g"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_long_packed_rkey_is_made_again_at_the_remap(self):
+        # UCX packs an rkey with a key per memory domain: with several NICs
+        # it is longer than 256 bytes (320 here). An rkey unpacked from it
+        # before the release is unpacked again from the peer's new key.
+        self.start()
+        self.assertEqual(self.do("5"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.cycle()
+        self.assertEqual(self.do("O"), "0 live=1,1,1,1,1,0 uaf=0")  # endpoint and 320-byte rkey from cached metadata
+        self.cycle()
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0", "the 320-byte rkey was not made again")
+        self.assertEqual(self.do("g"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_context_made_as_nixl_makes_it_is_released_and_rebuilt(self):
+        self.released_and_rebuilt_as_made("1")
+
+    def test_a_context_made_as_open_mpi_makes_it_is_released_and_rebuilt(self):
+        # Open MPI 5's pml/ucx sets node_local_id (UCX 1.22's field_mask bit
+        # 9), which UCX headers before it do not define: it is kept and given
+        # again at its place after name.
+        self.released_and_rebuilt_as_made("2")
+
+    def test_an_importer_that_holds_no_ucx_handle_does_not_refuse(self):
+        # As HPC-X's libopen-pal under pml=ob1: it imports calls the library
+        # does not handle but never made a context or was handed a handle.
+        # NIXL's context is released and rebuilt, and works after.
+        self.released_and_rebuilt_as_made("1", extra="libopal-x.so")
+
+    def test_an_importer_that_made_a_context_refuses(self):
+        self.start(extra="libopal-x.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("B"), "0 live=2,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertRegex(rep, r"^err UCX cannot be released: \S*/libopal-x\.so calls ucp_\w+, which this library "
+                              r"does not handle", rep)
+        self.assertEqual(self.rdma_open(), 2)  # nothing destroyed, and it runs on
+        self.assertEqual(self.do("p"), "0 live=2,1,1,1,1,0 uaf=0")
+
+    def test_an_importer_handed_a_worker_that_it_uses_refuses(self):
+        # The plugin made the worker; another library, outside the plugin's
+        # needed closure, is handed it and calls UCX with it.
+        self.start(extra="libopal-x.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")  # not yet: it holds nothing
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("U"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertRegex(rep, r"^err UCX cannot be released: \S*/libopal-x\.so calls ucp_\w+, which this library "
+                              r"does not handle", rep)
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_an_importer_whose_ucx_call_is_a_tail_call_refuses(self):
+        # opal_progress ends in a jump to ucp_worker_progress (optimized), so
+        # the call's return address is in its caller (the worker program),
+        # not in libopal. The library must still count libopal as holding
+        # the worker: it can then call ucp_worker_fence, which goes straight
+        # to UCX, on a worker the release destroyed.
+        objdump = shutil.which("objdump")
+        if objdump:
+            dis = subprocess.run([objdump, "-d", "--no-show-raw-insn", os.path.join(self.tmp, "libopal-x.so")],
+                                 capture_output=True, text=True, check=True).stdout
+            body = dis.split("<opal_progress>:", 1)[1].split("\n\n", 1)[0]
+            self.assertRegex(body, r"jmp\s+\S+\s+<ucp_worker_progress@plt>", "the fixture's progress is not a tail call")
+            self.assertNotIn("call", body)
+        self.start(extra="libopal-x.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("K"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        if rep.startswith("ok"):
+            rel = self.ctl("release")
+            self.fail("quiesce let the release go on (%s; %s); libopal's fence then: %s" % (rep, rel, self.do("L")))
+        self.assertRegex(rep, r"^err UCX cannot be released: \S*/libopal-x\.so calls ucp_\w+, which this library "
+                              r"does not handle", rep)
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("L"), "0 live=1,1,1,1,1,0 uaf=0")  # its fence reaches a live worker
+
+    def test_a_tail_call_inside_the_plugin_does_not_refuse(self):
+        # NIXL's worker wrapper may end in a jump to ucp_worker_progress: the
+        # return address is then the plugin's own caller, in the plugin. That
+        # names the plugin alone, not every object importing the call (here
+        # libopal, which holds nothing).
+        self.start(extra="libopal-x.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("6"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_an_importer_in_the_makers_needed_closure_refuses(self):
+        # plugin-mid.so needs libmid-x.so, which needs libopal-x.so: the
+        # plugin can hand its handles to it without calling through the library.
+        self.start("plugin-mid.so")
+        self.assertEqual(self.do("1"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertRegex(rep, r"^err UCX cannot be released: \S*/libopal-x\.so calls ucp_\w+, which this library "
+                              r"does not handle", rep)
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_context_with_a_field_this_library_does_not_know_refuses(self):
+        self.start()
+        self.assertEqual(self.do("3"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertEqual(rep, "err UCX cannot be released: a UCX context made by plugin.so set ucp_params_t "
+                              "field_mask bits 0x400, which this library cannot give UCX again", rep)
+        self.assertEqual(self.rdma_open(), 1)  # nothing destroyed, and it runs on
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("#"), "1 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_context_from_a_config_this_library_did_not_see_read_refuses(self):
+        self.start()
+        self.assertEqual(self.do("4"), "0 live=1,1,1,1,1,0 uaf=0")
+        rep = self.ctl("quiesce")
+        self.assertEqual(rep, "err UCX cannot be released: a UCX context made by plugin.so was given a config "
+                              "this library did not see read, so it cannot read it again", rep)
+        self.assertEqual(self.rdma_open(), 1)
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+
+if __name__ == "__main__":
+    unittest.main()
