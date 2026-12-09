@@ -366,7 +366,31 @@ crate.from_cargo(
         "aarch64-unknown-linux-gnu",
     ],
 )
-use_repo(crate, "nvcf_invocation_crates", "nvstor_crates", "rs_autoscaler_crates", "stargate_crates")
+
+# containersnap: P2P container image layers (src/compute-plane-services/containersnap).
+# Linux only: a containerd snapshotter and CRI-O image store using erofs, loop
+# devices and Linux mounts.
+crate.from_cargo(
+    name = "containersnap_crates",
+    cargo_lockfile = "//src/compute-plane-services/containersnap:Cargo.lock",
+    manifests = ["//src/compute-plane-services/containersnap:Cargo.toml"],
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+    ],
+)
+
+# etcd-client's build script compiles etcd's protos with prost-build, which
+# needs protoc. Give it the same hermetic protoc the service build scripts use.
+# The label is canonical because the generated crate repository resolves labels
+# through rules_rust's repo mapping, where com_google_protobuf is not visible.
+crate.annotation(
+    build_script_data = ["@@protobuf+//:protoc"],
+    build_script_env = {"PROTOC": "$(execpath @@protobuf+//:protoc)"},
+    crate = "etcd-client",
+    repositories = ["containersnap_crates"],
+)
+use_repo(crate, "containersnap_crates", "nvcf_invocation_crates", "nvstor_crates", "rs_autoscaler_crates", "stargate_crates")
 
 # rdma-core from pinned Ubuntu noble packages, one repository per architecture:
 # the tree nvstor-rdma links against and the runtime layer of the nvstor-peer

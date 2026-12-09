@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Prometheus alert rules for containersnapd. The chart ships them as a
+# PrometheusRule (templates/prometheusrule.yaml); test/alerts-test.yaml is
+# their promtool unit test. All are severity warning: none pages.
+#
+# Thresholds are first guesses, not yet back-tested against a cluster's
+# data. Each `for` is long enough to ride out one scrape failure.
+groups:
+  - name: containersnap
+    rules:
+      - alert: ContainersnapdDown
+        # containersnapd is down or unreachable: pulls skip it (no P2P) and,
+        # after a reboot, injected layers stay unmounted.
+        expr: up{job="containersnapd"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "containersnapd on {{ $labels.instance }} does not answer"
+          description: "Pulls on this node go to the registries while containersnapd is down. After a reboot, containers on injected layers do not start until it runs. Check `systemctl status containersnapd` on the node; see docs/operate/troubleshoot.md."
+      - alert: ContainersnapMetricsAbsent
+        # Fires when nothing is scraped at all: the ServiceMonitor is not
+        # selected by any Prometheus, or no node runs containersnap.
+        expr: absent(up{job="containersnapd"})
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No containersnapd target is scraped"
+          description: "No Prometheus scrapes containersnapd, so the other containersnap alerts cannot fire. Check the ServiceMonitor's labels against the Prometheus serviceMonitorSelector (metrics.serviceMonitor.labels)."
+      - alert: ContainersnapInjectedLayerMissing
+        # An injected layer's erofs image is gone (deleted, or a disk
+        # replaced): its snapshot points at nothing, so containers of the
+        # images using it fail to start on this node.
+        expr: containersnap_containerd_missing_layers > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value }} injected layer(s) without their erofs image"
+          description: "Containers of images using those layers fail to start on this node until a peer serves the image again or the images are removed (crictl rmi) and pulled again. See docs/operate/troubleshoot.md#an-injected-layer-is-missing."
+      - alert: ContainersnapTriggerNotListed
+        # A registry's hosts.toml lacks the pull trigger for 15 m: every
+        # tick puts it back, so something keeps rewriting the file or it
+        # cannot be written. Pulls from that registry skip containersnap.
+        expr: containersnap_containerd_trigger_registries < containersnap_containerd_trigger_registries_wanted
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The pull trigger is missing from a registry's hosts.toml on {{ $labels.instance }}"
+          description: "Pulls from that registry go straight to it, without containersnap. See `trigger entry` lines in `journalctl -u containersnapd`, and docs/operate/troubleshoot.md#pulls-skip-containersnap."
+      - alert: ContainersnapTriggerErrors
+        # Most pulls the trigger saw failed inside containersnapd (not a
+        # miss: an error looking up, fetching or injecting).
+        expr: |
+          (
+            sum by (instance) (increase(containersnap_containerd_lookups_total{result="error"}[30m]))
+            / sum by (instance) (increase(containersnap_containerd_lookups_total[30m]))
+          ) > 0.5
+          and sum by (instance) (increase(containersnap_containerd_lookups_total[30m])) >= 5
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Most pulls fail inside containersnapd on {{ $labels.instance }}"
+          description: "{{ $value | humanizePercentage }} of pulls the trigger saw over 30 m ended in an error; those pulls went to the registries. See `containerd:` warnings in `journalctl -u containersnapd`."
+      - alert: ContainersnapChecksumMismatch
+        # A peer served a layer whose SHA-256 did not match. The layer was
+        # refused and pulled from the registry, but the peer is suspect.
+        expr: increase(containersnap_p2p_checksum_mismatches_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A peer served a corrupt layer to {{ $labels.instance }}"
+          description: "The download was refused; the layer came from the registry. Look for the peer in `journalctl -u containersnapd` on the node."
+      - alert: ContainersnapPeerFetchFailing
+        # Most peer fetches on a node fail: layers come from the registry,
+        # so the node gets none of containersnap's benefit.
+        expr: |
+          (
+            sum by (instance) (increase(containersnap_p2p_failed_total[30m]))
+            / sum by (instance) (increase(containersnap_p2p_attempts_total[30m]))
+          ) > 0.5
+          and sum by (instance) (increase(containersnap_p2p_attempts_total[30m])) >= 5
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Most peer fetches fail on {{ $labels.instance }}"
+          description: "{{ $value | humanizePercentage }} of peer fetches failed over 30 m; those layers came from the registry. See `P2P FAILED` lines in `journalctl -u containersnapd`."
+      - alert: ContainersnapErofsBuildsDeferred
+        # erofs images left unbuilt for hours: the node serves fewer layers
+        # to its peers.
+        expr: sum by (instance, reason) (containersnap_erofs_builds_deferred) > 0
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has left erofs builds deferred for 2 h ({{ $labels.reason }})"
+          description: "reason=disk_floor: the disk is near full; reason=cap: erofsCacheCapBytes is reached. The node serves fewer layers to peers."
+      - alert: ContainersnapGossipRestarting
+        # The mesh gossip loop panicked and was restarted.
+        expr: increase(containersnap_mesh_gossip_restarts_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Mesh gossip restarted on {{ $labels.instance }}"
+          description: "The gossip loop panicked and restarted. Look for the panic in `journalctl -u containersnapd`."

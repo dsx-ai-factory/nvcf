@@ -16,6 +16,7 @@ The following third-party licenses are included in this repository:
     infra/openbao/plugins/vault-plugin-secrets-jwt/NOTICE
     migrations/cassandra/NOTICE
     src/compute-plane-services/byoo-otel-collector/NOTICE
+    src/compute-plane-services/containersnap/NOTICE
     src/compute-plane-services/ess-agent/NOTICE
     src/compute-plane-services/image-credential-helper/vendor/dario.cat/mergo/LICENSE
     src/compute-plane-services/image-credential-helper/vendor/github.com/aws/aws-sdk-go-v2/config/LICENSE.txt
