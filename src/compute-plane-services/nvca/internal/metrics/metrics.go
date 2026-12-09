@@ -80,7 +80,11 @@ const (
 
 	// Cluster attribute metrics
 	KataRuntimeIsolationEnabledMetricName = "nvca_kata_runtime_isolation_enabled"
-	MaintenanceModeStateMetricName        = "nvca_maintenance_mode_state"
+
+	MaintenanceModeStateMetricName = "nvca_maintenance_mode_state"
+
+	// UtilsReplicasDegradedInstancesMetricName is the number of HA utils instances serving fewer replicas than desired.
+	UtilsReplicasDegradedInstancesMetricName = "nvca_utils_replicas_degraded_instances"
 
 	// BYOO metrics
 	BYOOPlatformMetricsFederationStateMetricName = "nvca_byoo_platform_metrics_federation_state"
@@ -304,6 +308,9 @@ type Metrics struct {
 	// Cluster attribute metrics
 	KataRuntimeIsolationEnabled *prometheus.GaugeVec
 
+	// UtilsReplicasDegradedInstances is the number of HA utils instances that serve fewer replicas than desired.
+	UtilsReplicasDegradedInstances *prometheus.GaugeVec
+
 	// MaintenanceModeState reports the active maintenance mode: the series
 	// whose mode label matches the active mode is set to 1 and every other
 	// mode series is 0 (one-hot encoding). See SetMaintenanceModeState() for
@@ -392,6 +399,9 @@ func (m *Metrics) Destroy() {
 	prometheus.Unregister(m.ModelCacheReuseTotal)
 	prometheus.Unregister(m.ModelCacheReclaimedTotal)
 	prometheus.Unregister(m.KataRuntimeIsolationEnabled)
+	if m.registerer != nil {
+		m.registerer.Unregister(m.UtilsReplicasDegradedInstances)
+	}
 	prometheus.Unregister(m.MaintenanceModeState)
 	prometheus.Unregister(m.BYOOPlatformMetricsFederationState)
 	prometheus.Unregister(m.ClusterValidatorReady)
@@ -775,6 +785,12 @@ func NewDefaultMetrics(ncaID, clusterName, clusterGroup, version string, opts ..
 	}, withDefaultLabels())
 	// Initialize to 0 (disabled) so it appears on first Prometheus scrape
 	m.KataRuntimeIsolationEnabled.WithLabelValues(m.WithDefaultLabelValues()...).Set(0)
+
+	m.UtilsReplicasDegradedInstances = promFactory.NewGaugeVec(prometheus.GaugeOpts{
+		Name: UtilsReplicasDegradedInstancesMetricName,
+		Help: "HA utils instances serving fewer utils replicas than desired",
+	}, withDefaultLabels())
+	m.UtilsReplicasDegradedInstances.WithLabelValues(m.WithDefaultLabelValues()...).Set(0)
 
 	m.MaintenanceModeState = promFactory.NewGaugeVec(prometheus.GaugeOpts{
 		Name: MaintenanceModeStateMetricName,
@@ -1212,6 +1228,14 @@ func (m *Metrics) SetKataRuntimeIsolationEnabled(enabled bool) {
 		val = 1.0
 	}
 	m.KataRuntimeIsolationEnabled.WithLabelValues(m.WithDefaultLabelValues()...).Set(val)
+}
+
+// SetUtilsReplicasDegradedInstances publishes the number of degraded HA utils instances. Safe on a nil receiver.
+func (m *Metrics) SetUtilsReplicasDegradedInstances(n int) {
+	if m == nil {
+		return
+	}
+	m.UtilsReplicasDegradedInstances.WithLabelValues(m.WithDefaultLabelValues()...).Set(float64(n))
 }
 
 // SetMaintenanceModeState updates the maintenance-mode gauge: the series for

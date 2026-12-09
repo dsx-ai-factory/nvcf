@@ -979,13 +979,14 @@ rules:
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
 	require.NoError(t, err)
 	assert.Equal(t, v1alpha1.MiniServiceInstalled, sms.Status.Phase)
-	if assert.Len(t, sms.Status.Conditions, 2) {
+	if assert.Len(t, sms.Status.Conditions, 3) {
 		cmpConditions(t, []metav1.Condition{
 			{
 				Reason: "AllObjectsApplied",
 				Type:   v1alpha1.MiniServiceConditionInstallSuccessful,
 				Status: metav1.ConditionTrue,
 			},
+			bareUtilsPodCondition,
 			{
 				Reason: v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness,
 				Type:   v1alpha1.MiniServiceConditionObjectsHealthy,
@@ -1044,13 +1045,14 @@ v1.Pod utils
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
 	require.NoError(t, err)
 	assert.Equal(t, v1alpha1.MiniServiceStarting, sms.Status.Phase)
-	if assert.Len(t, sms.Status.Conditions, 2) {
+	if assert.Len(t, sms.Status.Conditions, 3) {
 		cmpConditions(t, []metav1.Condition{
 			{
 				Reason: "AllObjectsApplied",
 				Type:   v1alpha1.MiniServiceConditionInstallSuccessful,
 				Status: metav1.ConditionTrue,
 			},
+			bareUtilsPodCondition,
 			{
 				Reason: v1alpha1.MiniServiceStatusReasonWaitingObjectReadiness,
 				Type:   v1alpha1.MiniServiceConditionObjectsHealthy,
@@ -1110,13 +1112,14 @@ v1.Pod utils
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
 	require.NoError(t, err)
 	assert.Equal(t, v1alpha1.MiniServiceRunning, sms.Status.Phase)
-	if assert.Len(t, sms.Status.Conditions, 2) {
+	if assert.Len(t, sms.Status.Conditions, 3) {
 		cmpConditions(t, []metav1.Condition{
 			{
 				Reason: "AllObjectsApplied",
 				Type:   v1alpha1.MiniServiceConditionInstallSuccessful,
 				Status: metav1.ConditionTrue,
 			},
+			bareUtilsPodCondition,
 			{
 				Reason: "ObjectsReady",
 				Type:   v1alpha1.MiniServiceConditionObjectsHealthy,
@@ -1235,13 +1238,14 @@ events:
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(ms), sms)
 	require.NoError(t, err)
 	assert.Equal(t, v1alpha1.MiniServiceFailed, sms.Status.Phase)
-	if assert.Len(t, sms.Status.Conditions, 2) {
+	if assert.Len(t, sms.Status.Conditions, 3) {
 		cmpConditions(t, []metav1.Condition{
 			{
 				Reason: "AllObjectsApplied",
 				Type:   v1alpha1.MiniServiceConditionInstallSuccessful,
 				Status: metav1.ConditionTrue,
 			},
+			bareUtilsPodCondition,
 			{
 				Reason:  v1alpha1.MiniServiceStatusReasonObjectsFailed,
 				Type:    v1alpha1.MiniServiceConditionObjectsHealthy,
@@ -2248,8 +2252,9 @@ rules:
 	assert.Equal(t, v1alpha1.MiniServiceInstalled, ms.Status.Phase)
 	assert.Equal(t, int64(0), ms.Status.Revision, "initial install should be revision 0")
 	assert.Equal(t, ms.Generation, ms.Status.ObservedGeneration, "observedGeneration should match generation after install")
-	if assert.Len(t, ms.Status.Conditions, 1) {
+	if assert.Len(t, ms.Status.Conditions, 2) {
 		cmpConditions(t, []metav1.Condition{
+			bareUtilsPodCondition,
 			{
 				Reason: "AllObjectsApplied",
 				Type:   v1alpha1.MiniServiceConditionInstallSuccessful,
@@ -4648,6 +4653,10 @@ func TestDecodeObjects_NonClientObject(t *testing.T) {
 	assert.Nil(t, gotObjs)
 	assert.Nil(t, gotResources)
 }
+
+// bareUtilsPodCondition is the record of a function instance created with the bare utils pod.
+var bareUtilsPodCondition = metav1.Condition{Type: ConditionUtilsHA, Status: metav1.ConditionFalse,
+	Reason: bareUtilsPodReason, Message: "the instance uses the bare utils pod"}
 
 var cmpConditions = assert.ComparisonAssertionFunc(func(tt assert.TestingT, i1, i2 interface{}, args ...interface{}) bool {
 	if t, ok := tt.(interface{ Helper() }); ok {

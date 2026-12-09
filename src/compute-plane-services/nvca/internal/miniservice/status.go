@@ -273,7 +273,7 @@ func (r *Reconciler) doStatusAggressive(
 	ctx context.Context,
 	ms *v1alpha1.MiniService,
 	icmsReq *nvcav2beta1.ICMSRequest,
-) (reconcile.Result, error) {
+) (res reconcile.Result, rerr error) {
 	log := logf.FromContext(ctx)
 
 	statuses, serrs, err := r.collectObjectStatuses(ctx, ms, icmsReq)
@@ -290,7 +290,31 @@ func (r *Reconciler) doStatusAggressive(
 		}
 		utilsPodFound = false
 	}
-	if utilsPodFound {
+	// An HA instance has utils replicas instead of the bare utils pod. Their combined status stands in for the pod's:
+	// the instance is healthy while at least one replica serves.
+	var haView *haUtilsView
+	if recordedUtilsHAReplicas(ms) > 0 || !utilsPodFound {
+		v, err := r.haUtilsView(ctx, ms, icmsReq, !utilsPodFound)
+		if err != nil && v == nil {
+			return haUtilsViewErrorResult(ctx, err)
+		}
+		if err != nil {
+			// A leader or share write failed: publish the observed health first, then report the write error.
+			defer func() {
+				if rerr == nil {
+					res, rerr = haUtilsViewErrorResult(ctx, err)
+				}
+			}()
+		}
+		haView = v
+	}
+	switch {
+	case haView != nil && haView.missing:
+		utilsPodFound = false
+	case haView != nil:
+		utilsPodFound = true
+		statuses = append(statuses, haView.summary.Status)
+	case utilsPodFound:
 		utilsStatus, err := r.checkPodStatus(ctx, utilsPod, icmsReq)
 		if err != nil {
 			serrs = append(serrs, err)
@@ -299,10 +323,6 @@ func (r *Reconciler) doStatusAggressive(
 		}
 	}
 
-	var (
-		res  reconcile.Result
-		rerr error
-	)
 	switch {
 	case !utilsPodFound:
 		// By the time doStatus is called, the utils pod must exist.
@@ -439,6 +459,7 @@ func (r *Reconciler) doStatusAggressive(
 	return res, rerr
 }
 
+//nolint:gocyclo // branches by worker state, with an HA view alongside the single utils pod
 func (r *Reconciler) doStatusByWorkerReadiness(
 	ctx context.Context,
 	ms *v1alpha1.MiniService,
@@ -480,11 +501,31 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 	// Below here, only the worker pod's status is checked for MiniService health.
 
 	utilsPod := &corev1.Pod{}
-	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: ms.Spec.Namespace, Name: common.UtilsPodName}, utilsPod); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return reconcile.Result{}, err
+	var haView *haUtilsView
+	barePodErr := r.Client.Get(ctx, client.ObjectKey{Namespace: ms.Spec.Namespace, Name: common.UtilsPodName}, utilsPod)
+	if barePodErr != nil && !apierrors.IsNotFound(barePodErr) {
+		return reconcile.Result{}, barePodErr
+	}
+	// The clock is read before the replicas, so a deadline still ahead when they were read is still checked below.
+	viewedAt := r.now()
+	if recordedUtilsHAReplicas(ms) > 0 || barePodErr != nil {
+		v, err := r.haUtilsView(ctx, ms, icmsReq, barePodErr != nil)
+		if err != nil && v == nil {
+			return haUtilsViewErrorResult(ctx, err)
 		}
-		// By the time doStatus* functions are called, the utils pod must exist.
+		if err != nil {
+			// A leader or share write failed: publish the observed health first, then report the write error.
+			defer func() {
+				if rerr == nil {
+					res, rerr = haUtilsViewErrorResult(ctx, err)
+				}
+			}()
+		}
+		haView = v
+	}
+	if (haView == nil && barePodErr != nil) || (haView != nil && haView.missing) {
+		// By the time doStatus* functions are called, the utils pod must exist. For a recorded HA instance that is its
+		// utils Deployment: a pod named utils does not replace it.
 		rerr = reconcile.TerminalError(fmt.Errorf("utils pod not found"))
 		log.Error(rerr, "Workload is unhealthy")
 		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
@@ -500,24 +541,64 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		return reconcile.Result{}, rerr
 	}
 
-	utilsStatus, err := r.checkPodStatus(ctx, utilsPod, icmsReq)
-	if err != nil {
-		return reconcile.Result{}, errors.Join(append(serrs, err)...)
+	var (
+		utilsStatus     ObjectStatus
+		workerReadyNow  bool
+		statusPresent   bool
+		workersReadyMsg string
+	)
+	if haView != nil {
+		// Utils replicas: the instance is ready while at least one replica serves. Only when none serves and all have
+		// failed is the worker in a terminal state.
+		utilsStatus = haView.summary.Status
+		workerReadyNow = haView.summary.Serving > 0
+		statusPresent = haView.summary.WorkerStatusPresent || haView.summary.Failed > 0
+		// An instance that already reported worker health and has lost every replica (replacements not yet started or
+		// scheduled) must not wait for a pod event: report it as waiting, requeue and apply MaxRunningTimeout. A fresh
+		// install without the condition waits for pod events, as the bare utils pod does.
+		statusPresent = statusPresent || (!workerReadyNow &&
+			meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy) != nil)
+		// No live replica at all (none left, or all terminating): no pod event may follow if replacements cannot start,
+		// so wait with a requeue and the timeout instead, also on a fresh install. A replica that exists without
+		// container statuses still waits for its pod events, as the bare utils pod does.
+		statusPresent = statusPresent || haView.summary.Total-haView.summary.Terminating == 0
+		workersReadyMsg = utilsStatus.Reason
+	} else {
+		var err error
+		utilsStatus, err = r.checkPodStatus(ctx, utilsPod, icmsReq)
+		if err != nil {
+			return reconcile.Result{}, errors.Join(append(serrs, err)...)
+		}
+		workerContainerStatus, present, err := getFunctionWorkerContainerStatus(utilsPod)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		workerReadyNow, statusPresent = workerContainerStatus.Ready, present
+	}
+	if !statusPresent {
+		// Utils pod events will requeue this once container statuses are present. An unscheduled HA replica, or one whose
+		// init stalls, may get no further event, so it is also checked at its next scheduling or init deadline.
+		if haView != nil {
+			wait, ok := nextSchedulingDeadline(haView.pods, getPodSchedulingTimeout(ctx, icmsReq, r.K8sTimeConfig), viewedAt)
+			if initWait, initOK := nextInitDeadline(haView.pods, r.K8sTimeConfig, viewedAt); initOK && (!ok || initWait < wait) {
+				wait, ok = initWait, true
+			}
+			if ok {
+				// The deadline was chosen against viewedAt; the requeue timer starts now, after the replica reads.
+				return reconcile.Result{RequeueAfter: max(wait-r.now().Sub(viewedAt), podSchedulingRequeueSlack)}, nil
+			}
+		}
+		return reconcile.Result{}, nil
 	}
 
-	workerContainerStatus, statusPresent, err := getFunctionWorkerContainerStatus(utilsPod)
-	if err != nil || !statusPresent {
-		// Utils pod events will requeue this once container statuses are present.
-		return reconcile.Result{}, err
-	}
-
-	// If the worker container is ready, then the miniservice is running.
-	if workerContainerStatus.Ready {
+	// If the worker container is ready (for HA, a replica serves), then the miniservice is running.
+	if workerReadyNow {
 		ms.Status.Phase = v1alpha1.MiniServiceRunning
 		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
-			Type:   v1alpha1.MiniServiceConditionWorkersHealthy,
-			Status: metav1.ConditionTrue,
-			Reason: "WorkersReady",
+			Type:    v1alpha1.MiniServiceConditionWorkersHealthy,
+			Status:  metav1.ConditionTrue,
+			Reason:  "WorkersReady",
+			Message: workersReadyMsg,
 		})
 		return reconcile.Result{}, nil
 	}
@@ -996,8 +1077,16 @@ func (r *Reconciler) podSchedulingRequeueAfter(ctx context.Context, namespace st
 			"namespace", namespace)
 		return schedulingTimeout
 	}
-	now := r.now()
-	requeueAfter := schedulingTimeout
+	if wait, ok := nextSchedulingDeadline(pods, schedulingTimeout, r.now()); ok {
+		return wait
+	}
+	return schedulingTimeout
+}
+
+// nextSchedulingDeadline returns how long until the first unscheduled pod of pods reaches its scheduling timeout (plus
+// podSchedulingRequeueSlack), capped at schedulingTimeout. ok is false when no pod is still waiting to schedule.
+func nextSchedulingDeadline(pods []*corev1.Pod, schedulingTimeout time.Duration, now time.Time) (time.Duration, bool) {
+	requeueAfter, found := schedulingTimeout, false
 	for _, pod := range pods {
 		switch pod.Status.Phase {
 		case corev1.PodPending, corev1.PodUnknown, "":
@@ -1015,11 +1104,40 @@ func (r *Reconciler) podSchedulingRequeueAfter(ctx context.Context, namespace st
 		if untilDeadline <= 0 {
 			continue
 		}
+		found = true
 		if wait := untilDeadline + podSchedulingRequeueSlack; wait < requeueAfter {
 			requeueAfter = wait
 		}
 	}
-	return requeueAfter
+	return requeueAfter, found
+}
+
+// nextInitDeadline returns how long until the first scheduled pod of pods whose init containers are incomplete reaches a
+// deadline getPodStatus checks (image pull issues, failed restarts, init failure), plus podSchedulingRequeueSlack. A stalled pull may
+// produce no further pod event, so the gate checks again then. ok is false when no such pod has a deadline ahead.
+func nextInitDeadline(pods []*corev1.Pod, cfg *nvcak8sutil.TimeConfig, now time.Time) (time.Duration, bool) {
+	var next time.Duration
+	found := false
+	for _, pod := range pods {
+		if !nvcak8sutil.IsPodScheduled(pod.Status) || isInitContainersComplete(pod) {
+			continue
+		}
+		launched, ok := nvcak8sutil.PodLaunchTime(pod)
+		if !ok {
+			continue
+		}
+		for _, d := range []time.Duration{cfg.MaxImagePullErrorThreshold, cfg.PodLaunchThresholdSecondsOnFailedRestarts,
+			cfg.PodLaunchThresholdMinutesOnInitFailure} {
+			wait := launched.Add(d).Sub(now)
+			if wait <= 0 {
+				continue
+			}
+			if wait += podSchedulingRequeueSlack; !found || wait < next {
+				next, found = wait, true
+			}
+		}
+	}
+	return next, found
 }
 
 func isTaskUtilsContainerExitedSuccessfully(pod *corev1.Pod) bool {
