@@ -13,15 +13,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+import math
 import os
-import time
+
 import uvicorn
-from pydantic import BaseModel
-from fastapi import FastAPI, status
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field, model_validator
+
+
+def _env_limit(name, default, cast):
+    """Read a non-negative request limit from the environment."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    value = cast(raw)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite, non-negative number")
+    return value
+
+
+# Request limits. Each one can be raised or lowered with its environment variable.
+MAX_MESSAGE_BYTES = _env_limit("ECHO_MAX_MESSAGE_BYTES", 1024 * 1024, int)
+MAX_REPEATS = _env_limit("ECHO_MAX_REPEATS", 10_000, int)
+MAX_RESPONSE_BYTES = _env_limit("ECHO_MAX_RESPONSE_BYTES", 16 * 1024 * 1024, int)
+MAX_DELAY_SECONDS = _env_limit("ECHO_MAX_DELAY_SECONDS", 60.0, float)
+MAX_STREAM_SECONDS = _env_limit("ECHO_MAX_STREAM_SECONDS", 600.0, float)
+
+# Each server-sent event wraps the message in "data: " and a blank line.
+SSE_FRAME_BYTES = len("data: \n\n")
 
 
 app = FastAPI()
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(request: Request, exc: RequestValidationError):
+    # Leave out the rejected input: it can be large, and NaN cannot be encoded as JSON.
+    errors = [{"type": e["type"], "loc": e["loc"], "msg": e["msg"]} for e in exc.errors()]
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"detail": errors})
 
 class HealthCheck(BaseModel):
     status: str = "OK"
@@ -32,21 +64,35 @@ def get_health() -> HealthCheck:
 
 class Echo(BaseModel):
     message: str
-    delay: float = 0.000001
-    repeats: int = 1
+    delay: float = Field(default=0.000001, ge=0, le=MAX_DELAY_SECONDS, allow_inf_nan=False)
+    repeats: int = Field(default=1, ge=0, le=MAX_REPEATS)
     stream: bool = False
+
+    @model_validator(mode="after")
+    def check_limits(self):
+        message_bytes = len(self.message.encode("utf-8"))
+        if message_bytes > MAX_MESSAGE_BYTES:
+            raise ValueError(f"message is {message_bytes} bytes; the limit is {MAX_MESSAGE_BYTES}")
+        frame_bytes = SSE_FRAME_BYTES if self.stream else 0
+        response_bytes = (message_bytes + frame_bytes) * self.repeats
+        if response_bytes > MAX_RESPONSE_BYTES:
+            raise ValueError(
+                f"response would be {response_bytes} bytes; the limit is {MAX_RESPONSE_BYTES}")
+        if self.stream and self.delay * self.repeats > MAX_STREAM_SECONDS:
+            raise ValueError(f"stream would last over {MAX_STREAM_SECONDS} seconds")
+        return self
 
 
 @app.post("/echo")
 async def echo(echo: Echo):
     if echo.stream:
-        def stream_text():
+        async def stream_text():
             for _ in range(echo.repeats):
-                time.sleep(echo.delay)
+                await asyncio.sleep(echo.delay)
                 yield f"data: {echo.message}\n\n"
         return StreamingResponse(stream_text(), media_type="text/event-stream")
     else:
-        time.sleep(echo.delay)
+        await asyncio.sleep(echo.delay)
         return echo.message*echo.repeats
 
 @app.get("/yeet")

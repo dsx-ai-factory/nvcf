@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+import os
 import time
 from concurrent import futures
 import logging
@@ -24,6 +26,25 @@ from grpc_health.v1 import health_pb2_grpc
 from grpc_reflection.v1alpha import reflection
 import echo_pb2
 import echo_pb2_grpc
+
+
+def _env_limit(name, default, cast):
+    """Read a non-negative limit from the environment."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    value = cast(raw)
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite, non-negative number")
+    return value
+
+
+# Request limits. Each one can be raised or lowered with its environment variable.
+MAX_MESSAGE_BYTES = _env_limit("GRPC_ECHO_MAX_MESSAGE_BYTES", 4 * 1024 * 1024, int)
+MAX_STREAM_MESSAGES = _env_limit("GRPC_ECHO_MAX_STREAM_MESSAGES", 100_000, int)
+MAX_STREAM_SECONDS = _env_limit("GRPC_ECHO_MAX_STREAM_SECONDS", 3600.0, float)
+MAX_CONCURRENT_RPCS = _env_limit("GRPC_ECHO_MAX_CONCURRENT_RPCS", 100, int)
+WORKERS = _env_limit("GRPC_ECHO_WORKERS", 10, int)
 
 
 def _toggle_health(health_servicer: health.HealthServicer, service: str):
@@ -62,22 +83,44 @@ class Echo(echo_pb2_grpc.EchoServicer):
         return echo_pb2.EchoReply(message=f"{request.message}")
 
     def EchoMessageStreaming(self, request_iterator, context):
-        for request in request_iterator:
-            yield echo_pb2.EchoReply(message=f"{request.message}")
+        # Cancel a stream that stays open too long, even while it waits for the client.
+        timer = threading.Timer(MAX_STREAM_SECONDS, context.cancel)
+        timer.daemon = True
+        timer.start()
+        try:
+            for count, request in enumerate(request_iterator, start=1):
+                if count > MAX_STREAM_MESSAGES:
+                    context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                                  f"stream exceeded {MAX_STREAM_MESSAGES} messages")
+                yield echo_pb2.EchoReply(message=f"{request.message}")
+        finally:
+            timer.cancel()
 
 
-def serve():
-    port = "8001"
-    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+def create_server(address="[::]:8001"):
+    """Build the echo server and return it with the port it is bound to."""
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=WORKERS),
+        options=[
+            ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
+            ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
+        ],
+        maximum_concurrent_rpcs=MAX_CONCURRENT_RPCS,
+    )
     echo_pb2_grpc.add_EchoServicer_to_server(Echo(), server)
-    server.add_insecure_port("[::]:" + port)
+    port = server.add_insecure_port(address)
     _configure_health_server(server)
     reflection.enable_server_reflection((
         echo_pb2.DESCRIPTOR.services_by_name['Echo'].full_name,
         reflection.SERVICE_NAME,
     ), server)
+    return server, port
+
+
+def serve():
+    server, port = create_server()
     server.start()
-    print("Server started, listening on " + port)
+    print(f"Server started, listening on {port}")
 
     server.wait_for_termination()
 
