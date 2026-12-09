@@ -406,8 +406,10 @@ var instanceEnv = []string{"NVCF_", "KUBERNETES_", "OTEL_"}
 // identity, and so decide per pod what to download (a ModelExpress
 // replica fetches only metadata unless its ordinal or index makes it a
 // seed). It reads the spec only, so it cannot see a script that reads the
-// identity from a file it ships; the completeness rule covers those for
-// safetensors trees. Any of these counts:
+// identity from a file it ships; the completeness rule covers those when
+// the tree has an index, safetensors files, or a model config with no
+// weight file left (modelcache.Judge), not a tree whose unindexed weight
+// files were only partly dropped. Any of these counts:
 //
 //   - an env var named in identityEnv, from any source;
 //   - an env field reference to anything but the pod's namespace, except

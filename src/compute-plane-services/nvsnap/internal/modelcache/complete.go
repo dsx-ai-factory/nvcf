@@ -29,13 +29,15 @@ type Verdict int
 
 const (
 	// Incomplete: a shard an index names is missing or empty, an index
-	// cannot be read, or a safetensors file is empty.
+	// cannot be read, a safetensors file is empty, or a model config has
+	// no weight file beside it.
 	Incomplete Verdict = iota
 	// Complete: every shard named by every safetensors index is present
 	// with a nonzero size; with no index, every safetensors file is.
 	Complete
 	// Unjudged: the tree has no safetensors file and no index, so the
-	// rule cannot tell a full tree from part of one.
+	// rule cannot tell a full tree from part of one. A model config
+	// with no weight file at all is not unjudged but incomplete.
 	Unjudged
 )
 
@@ -56,7 +58,28 @@ const (
 	maxIndexBytes = 64 << 20
 	// maxLinkHops bounds the symlinks followed to a shard.
 	maxLinkHops = 40
+	// ConfigName is a model's config (transformers' CONFIG_NAME; a
+	// TensorRT-LLM engine directory has one too).
+	ConfigName = "config.json"
 )
+
+// WeightSuffixes end the names of the weight files a download can write.
+// The set is the one the NGC download init drops in metadata-only mode
+// (WEIGHTS in its ngc_todo.py: .safetensors .bin .pt .pth .ckpt .gguf
+// .onnx .npy .npz), which covers the formats vLLM's loader fetches
+// (*.safetensors, *.bin, *.pt; GGUF), plus TensorRT-LLM engines
+// (rank<N>.engine) and TensorRT plans. A tree with a model config and
+// none of these is a metadata-only copy of an unsharded model.
+var WeightSuffixes = []string{".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf", ".onnx", ".npy", ".npz", ".engine", ".plan"}
+
+func isWeight(name string) bool {
+	for _, s := range WeightSuffixes {
+		if strings.HasSuffix(name, s) {
+			return true
+		}
+	}
+	return false
+}
 
 // Judge applies the completeness rule to a tree's entries. read returns
 // the bytes of a file entry (an index); its errors make the tree
@@ -84,9 +107,17 @@ func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
 		return Entry{}, false
 	}
 	var indexes, others []Entry
-	shards := 0
+	shards, weights, config := 0, 0, ""
 	for _, e := range entries {
 		name := strings.ToLower(path.Base(e.Path))
+		if name == ConfigName && config == "" {
+			config = e.Path
+		}
+		if isWeight(name) {
+			if f, ok := resolve(e.Path); ok && f.Type == TypeFile && f.Size > 0 {
+				weights++
+			}
+		}
 		switch {
 		case strings.HasSuffix(name, IndexSuffix):
 			indexes = append(indexes, e)
@@ -119,6 +150,11 @@ func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
 		}
 	}
 	if len(indexes) == 0 && shards == 0 {
+		// A model config without any weight file: a metadata-only copy
+		// of an unsharded model, whose one weight file no index names.
+		if config != "" && weights == 0 {
+			return Incomplete, fmt.Errorf("%w: %s and no weight file", ErrIncomplete, config)
+		}
 		return Unjudged, nil
 	}
 	for _, ix := range indexes {

@@ -92,7 +92,8 @@ without its weights while its init reports success. The rule (`modelcache.Judge`
 |---|---|---|
 | Every shard named in each `*.safetensors.index.json` `weight_map`, and in any other `*.index.json` that has a `weight_map` (`pytorch_model.bin.index.json`), is present with a nonzero size (file symlinks inside the tree followed; a shard behind a directory symlink counts as missing); with no index, every `*.safetensors` file is nonzero | complete | yes |
 | An index names a shard that is missing or empty, an index cannot be read, or a `*.safetensors` file is empty | incomplete | never |
-| No `*.safetensors` file and no index with a `weight_map` (a TensorRT engine tree, a single unindexed `.bin`) | unjudged | only if the download does not vary by pod |
+| No index and no `*.safetensors` file, a `config.json`, and no nonzero weight file (`modelcache.WeightSuffixes`: the suffixes the NGC download init drops in metadata-only mode, plus `.engine` and `.plan`): a metadata-only copy of an unsharded model | incomplete | never |
+| No `*.safetensors` file and no index with a `weight_map`, and a weight file or no `config.json` (a TensorRT engine tree, a single unindexed `.bin`) | unjudged | only if the download does not vary by pod |
 
 The verdict is recorded in the generation's `MANIFEST` (`complete` or `unjudged`) when a harvest or a peer fetch builds
 it, from the files just written (an index's bytes are checked against their sha256). A fetch judges the fetched tree
@@ -118,8 +119,9 @@ Trade-offs:
   is not known at admission, and a ModelExpress seed's choice also depends on whether a donor answers at run time.
   Judging the tree covers all of these for safetensors checkpoints.
 - The spec check cannot see a script that reads the identity some other way (a file it ships, `uname -n`). For
-  sharded safetensors or `.bin` trees the rule still holds; an unjudged tree from such a download (a single unindexed
-  weight file dropped by a metadata-only download) can be kept and shared. None is known in the Dynamo charts checked.
+  sharded safetensors or `.bin` trees, and for a model config left without any weight file, the rule still holds; an
+  unjudged tree from such a download that keeps some weight files and drops others no index names can be kept and
+  shared. None is known in the Dynamo charts checked.
 - `GROVE_*` counts whole, including per-deployment names such as `GROVE_HEADLESS_SERVICE`: a Grove pod also carries
   its per-pod index, so narrowing the prefix would change nothing for it.
 - A replica that would have downloaded only metadata is seeded with a complete tree when its node has one: the copy

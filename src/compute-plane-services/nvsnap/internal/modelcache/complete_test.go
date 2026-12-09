@@ -161,3 +161,82 @@ func TestRestampJudgesAGenerationFromBeforeTheRule(t *testing.T) {
 		}
 	}
 }
+
+// A model config with no weight file at all is what a metadata-only
+// download of an unsharded model leaves (it drops every weight file and
+// there is no index to name the one it dropped). That tree is
+// incomplete, not unjudged. A tree with a weight file of any format the
+// downloaders write stays unjudged, and a tree with no model config is
+// not a model the rule can call incomplete.
+func TestJudgeRefusesAModelConfigWithoutWeights(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		links map[string]string
+		want  Verdict
+	}{
+		{"config and tokenizer only (metadata only)", map[string]string{"m/config.json": "{}", "m/tokenizer.json": "{}", "m/generation_config.json": "{}"}, nil, Incomplete},
+		{"config and an empty weight file", map[string]string{"config.json": "{}", "pytorch_model.bin": ""}, nil, Incomplete},
+		{"config and a weight link that dangles", map[string]string{"config.json": "{}"}, map[string]string{"model.bin": "blobs/x"}, Incomplete},
+		{"config and a .bin", map[string]string{"config.json": "{}", "pytorch_model.bin": "w"}, nil, Unjudged},
+		{"config and a .pt", map[string]string{"config.json": "{}", "model.pt": "w"}, nil, Unjudged},
+		{"config and a .pth", map[string]string{"config.json": "{}", "consolidated.pth": "w"}, nil, Unjudged},
+		{"config and a .ckpt", map[string]string{"config.json": "{}", "model.ckpt": "w"}, nil, Unjudged},
+		{"config and a .gguf", map[string]string{"config.json": "{}", "model-q4.gguf": "w"}, nil, Unjudged},
+		{"config and an .onnx", map[string]string{"config.json": "{}", "model.onnx": "w"}, nil, Unjudged},
+		{"config and an .npz", map[string]string{"config.json": "{}", "weights.npz": "w"}, nil, Unjudged},
+		{"config and an .npy", map[string]string{"config.json": "{}", "embed.npy": "w"}, nil, Unjudged},
+		{"a TensorRT-LLM engine", map[string]string{"engine/config.json": "{}", "engine/rank0.engine": "w"}, nil, Unjudged},
+		{"config and a weight file in a blob behind a link", map[string]string{"config.json": "{}", "blobs/x": "w"}, map[string]string{"model.gguf": "blobs/x"}, Unjudged},
+		{"no model config", map[string]string{"tokenizer.json": "{}", "tokenizer_config.json": "{}"}, nil, Unjudged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := t.TempDir()
+			for p, b := range tc.files {
+				must(t, os.MkdirAll(filepath.Join(src, filepath.Dir(p)), 0o755))
+				must(t, os.WriteFile(filepath.Join(src, p), []byte(b), 0o644))
+			}
+			for p, target := range tc.links {
+				must(t, os.MkdirAll(filepath.Join(src, filepath.Dir(p)), 0o755))
+				must(t, os.Symlink(target, filepath.Join(src, p)))
+			}
+			ents, err := Scan(src, 0)
+			must(t, err)
+			got, err := Judge(ents[1:], ReadUnder(src))
+			if got != tc.want {
+				t.Fatalf("verdict %d (%v), want %d", got, err, tc.want)
+			}
+			if (got == Incomplete) != errors.Is(err, ErrIncomplete) {
+				t.Fatalf("verdict %d with error %v", got, err)
+			}
+		})
+	}
+}
+
+// A metadata-only tree of an unsharded model is neither harvested nor,
+// as a copy from before the rule, given a verdict.
+func TestHarvestAndRestampRefuseAModelConfigWithoutWeights(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	meta := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(meta, "config.json"), []byte("{}"), 0o644))
+	must(t, os.WriteFile(filepath.Join(meta, "tokenizer.json"), []byte("{}"), 0o644))
+	if _, err := s.Harvest("kh", meta, Limits{}); !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("harvest of a metadata-only unsharded tree: %v", err)
+	}
+	if gens := s.Generations("kh"); len(gens) != 0 {
+		t.Fatalf("generations left %v", gens)
+	}
+	// Built as before the rule: copied, no verdict.
+	a, err := s.newAttempt("kr")
+	must(t, err)
+	m, err := copyIn(meta, filepath.Join(a.dir, TreeDir), Limits{})
+	must(t, err)
+	gen, err := a.publish(m)
+	must(t, err)
+	if ok, err := s.Restamp(gen, false); ok || !errors.Is(err, ErrIncomplete) {
+		t.Fatalf("restamp = %v, %v", ok, err)
+	}
+	if _, m, ok := s.Latest("kr"); ok {
+		t.Fatalf("served %+v", m)
+	}
+}

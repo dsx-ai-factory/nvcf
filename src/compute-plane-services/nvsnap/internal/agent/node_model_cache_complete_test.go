@@ -404,3 +404,66 @@ func TestModelCacheAHarvestItWillNotKeepEvictsNothing(t *testing.T) {
 		t.Fatal("a harvest that kept nothing evicted another key")
 	}
 }
+
+// unshardedMetadataTree is what a replica told to download metadata only
+// leaves of an unsharded model: its one weight file dropped, and no index
+// that names it.
+func unshardedMetadataTree() map[string]string {
+	return map[string]string{
+		"m/config.json":            "{}",
+		"m/generation_config.json": "{}",
+		"m/tokenizer.json":         "{}",
+	}
+}
+
+// A metadata-only replica of an unsharded model is harvested first. Its
+// tree, a model config without any weight file, is not kept: a full
+// replica seeded from it would start without its weights.
+func TestModelCacheDoesNotKeepAMetadataOnlyUnshardedTree(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	meta := initDone(cachePod(t, "decode-1", "a", "u1"), 0)
+	addPod(t, kube, meta)
+	a.downloaded(t, meta, unshardedMetadataTree())
+	a.c.tick(context.Background())
+	harvestEnded(t, a, meta)
+	if gen, _, ok := modelcache.LatestIn(a.c.store.KeyDir(keyOf(meta))); ok {
+		t.Fatalf("the metadata-only tree was kept (%s)", gen)
+	}
+}
+
+// legacyGeneration publishes files as a generation built before the
+// completeness rule: copied whole, with no verdict in its manifest.
+func legacyGeneration(t *testing.T, s *modelcache.Store, key string, files map[string]string) string {
+	t.Helper()
+	src := t.TempDir()
+	for p, b := range files {
+		write(t, src, p, b)
+	}
+	// Harvested with a weight file the rule accepts unjudged, which is
+	// then taken out of the tree and the manifest, and the verdict
+	// stripped: the tree is exactly files.
+	write(t, src, "legacy-filler.bin", "w")
+	gen, err := s.Harvest(key, src, modelcache.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropFromGeneration(t, gen, "legacy-filler.bin")
+	stripVerdict(t, gen)
+	return gen
+}
+
+// A metadata-only copy of an unsharded model from before the rule is
+// not given a verdict when a pod of its key comes to the node.
+func TestModelCacheDoesNotRestampAMetadataOnlyUnshardedCopy(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	pod := cachePod(t, "decode-0", "a", "u1") // init not run yet
+	key := keyOf(pod)
+	legacyGeneration(t, a.c.store, key, unshardedMetadataTree())
+	addPod(t, kube, pod)
+	a.c.tick(context.Background())
+	if a.has(key) {
+		t.Fatal("a metadata-only copy from before the rule is served")
+	}
+}
