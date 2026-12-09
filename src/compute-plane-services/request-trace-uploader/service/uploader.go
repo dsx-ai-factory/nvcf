@@ -705,7 +705,7 @@ func (u *Uploader) openSpool(ctx context.Context) error {
 	if plan.PreparesReset > 0 || plan.BackendResets > 0 {
 		slog.Info("recovered the journal", "prepares_reset", plan.PreparesReset, "backend_resets", plan.BackendResets)
 	}
-	if err := u.reprepareStale(); err != nil {
+	if err := u.reprepareStale(ctx); err != nil {
 		return fmt.Errorf("discard transports prepared under another policy: %w", err)
 	}
 	u.cleaner = cleanup.New(cleanupJournal{store: store, point: u.point}, spoolIndex{dir: u.cfg.SourceDir, sides: u.ext.SidePrefixes}, cleanup.Options{Counter: counterFor(u.metrics)})

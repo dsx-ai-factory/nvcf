@@ -69,7 +69,7 @@ func (u *Uploader) pass(ctx context.Context, poll bool) error {
 	}
 	var errs []error
 	errs = append(errs, u.locked(&u.intakeMu, func() error {
-		return u.locked(&u.submitMu, func() error { u.enforceDiskBounds(); return u.reprepareStale() })
+		return u.locked(&u.submitMu, func() error { u.enforceDiskBounds(); return u.reprepareStale(ctx) })
 	}))
 	if !u.draining.Load() {
 		errs = append(errs, u.locked(&u.intakeMu, func() error { return u.intakeSubmitting(ctx) }))
@@ -110,7 +110,7 @@ func (u *Uploader) takeClosed(ctx context.Context) error {
 	return errors.Join(
 		u.locked(&u.intakeMu, func() error {
 			return errors.Join(
-				u.locked(&u.submitMu, u.reprepareStale),
+				u.locked(&u.submitMu, func() error { return u.reprepareStale(ctx) }),
 				u.intake(ctx, true),
 			)
 		}),

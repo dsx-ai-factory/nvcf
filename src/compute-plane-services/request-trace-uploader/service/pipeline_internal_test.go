@@ -867,3 +867,90 @@ func TestDrainConsumesAnElapsedBreakerWakeOnlyOnce(t *testing.T) {
 		t.Fatalf("delay in the next round = %v, want normal pacing without a busy loop", got)
 	}
 }
+
+func TestCanceledDrainValidationPreservesStaleSegments(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		name := "same content"
+		if replaced {
+			name = "replaced content"
+		}
+		t.Run(name, func(t *testing.T) {
+			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+			closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("stale", 1)).Bytes())
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+			u := newInternalUploader(t, spool, backendtest.NewFake())
+			if err := u.start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.intake(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			seg := u.store.Segments()[0]
+			transport := seg.Destinations[defaultLane].Transport
+			u.prepPolicy = "changed-policy"
+			if replaced {
+				data, err := os.ReadFile(closed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data[len(data)-1] ^= 1
+				if err := os.WriteFile(closed, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Same size, different timestamp forces source validation to hash.
+			mtime := seg.ModTime.Add(time.Minute)
+			if err := os.Chtimes(closed, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := u.takeClosed(ctx); !errors.Is(err, context.Canceled) {
+				t.Fatalf("takeClosed error = %v, want cancellation", err)
+			}
+			current, _ := u.store.Segment(seg.ID)
+			if current.State != seg.State || !current.UpdatedAt.Equal(seg.UpdatedAt) {
+				t.Fatalf("canceled validation changed segment from %s to %s or rewrote its journal entry", seg.State, current.State)
+			}
+			if dest := current.Destinations[defaultLane]; dest == nil || dest.Transport != transport {
+				t.Fatal("canceled validation changed the saved transport")
+			}
+			if _, err := os.Stat(transport.Path); err != nil {
+				t.Fatalf("canceled validation removed the transport: %v", err)
+			}
+			if _, err := os.Stat(closed); err != nil {
+				t.Fatalf("canceled validation removed the source: %v", err)
+			}
+			if same, err := sameSource(context.Background(), closed, seg); err != nil || same == replaced {
+				t.Fatalf("uncanceled validation = %v, %v; want same content %v", same, err, !replaced)
+			}
+		})
+	}
+}
+
+func TestSourceValidationHonorsTheDeadlineWhileHashing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A sparse file makes a full hash substantial without writing a large
+	// fixture. The canceled hash should read only a few chunks.
+	if err := os.Truncate(path, 128<<20); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg := journal.Segment{Size: info.Size(), ModTime: info.ModTime()}
+	// No hash is stored: matching metadata must still take the fast path.
+	if same, err := sameSource(context.Background(), path, seg); err != nil || !same {
+		t.Fatalf("unchanged metadata = %v, %v; want the metadata fast path", same, err)
+	}
+	seg.ModTime = seg.ModTime.Add(-time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+	defer cancel()
+	if same, err := sameSource(ctx, path, seg); same || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline during hashing = %v, %v; want no match and deadline exceeded", same, err)
+	}
+}
