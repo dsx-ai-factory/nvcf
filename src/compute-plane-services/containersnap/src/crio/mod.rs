@@ -17,20 +17,21 @@
 //! as pushed (gzip included).
 //!
 //! containers/image (as vendored by CRI-O) reuses a layer it finds by digest
-//! in any containers/storage store, read-only stores included, instead of
-//! downloading it. We keep such a store ([`rostore`]) whose layers are erofs
-//! mounts, and fill it just in time: CRI-O asks our pull trigger
-//! ([`trigger`], its first registry mirror) for the manifest, we publish the
-//! image's layers, answer 404, and CRI-O continues to the registry for the
-//! manifest and config only.
+//! in its containers/storage store instead of downloading it. We add layers
+//! whose `diff` is an erofs mount to CRI-O's own store while it runs
+//! ([`inject`]), just in time: CRI-O asks our pull trigger ([`trigger`], its
+//! first registry mirror) for the manifest, we inject the image's layers,
+//! answer 404, and CRI-O continues to the registry for the manifest and
+//! config only. Nothing about CRI-O's configuration changes but the mirror,
+//! which CRI-O reloads on SIGHUP: no CRI-O restart.
 //!
 //! ```text
 //! CRI-O pull registry.example.com/x:1 ─▶ trigger GET /v2/registry.example.com/x/manifests/1
 //!     peers advertise image key(registry.example.com/x:1)?  /imageinfo/<key>.json
 //!     each layer's erofs (key: OCI chain ID, as containerd mode):
 //!         on disk already, or download from a peer + verify
-//!     publish layers (bottom up) in the read-only store
-//!   ◀─ 404 ─ CRI-O asks the registry: manifest + config; every published
+//!     inject layers (bottom up) into CRI-O's store
+//!   ◀─ 404 ─ CRI-O asks the registry: manifest + config; every injected
 //!            layer is reused, the rest is downloaded as usual
 //! ```
 //!
@@ -40,16 +41,11 @@
 //! erofs cap) and advertised by chain ID; every image whose layers all have
 //! an erofs image is advertised by image key, so the next node finds both.
 //! erofs images of layers no image uses any more are deleted.
-//!
-//! CRI-O reads its store list only when it starts. Until the running CRI-O
-//! has loaded our store ([`criosock`]), the trigger publishes nothing and
-//! answers 404 at once; building and serving erofs images to peers goes on.
 
 pub mod build;
-pub mod criosock;
 pub mod ids;
+pub mod inject;
 pub mod mounts;
-pub mod rostore;
 pub mod storage;
 pub mod trigger;
 
@@ -62,7 +58,7 @@ use crate::metrics::{BuildStop, CrioLookup, Metrics};
 use crate::peerfetch::sanitize;
 use anyhow::{Context, Result};
 use ids::image_key;
-use rostore::RoStore;
+use inject::PrimaryStore;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -72,25 +68,24 @@ use tracing::{debug, info, warn};
 
 /// How often layers are scanned, built, advertised and collected.
 const TICK: Duration = Duration::from_secs(30);
-/// A published layer is kept at least this long after a pull asked for it,
-/// even if CRI-O does not reference it yet: a pull holds a layer between the
-/// trigger and the moment containers/storage records the image.
+/// An injected layer is kept at least this long after a pull asked for it,
+/// even if no image uses it yet: a pull holds a layer between the trigger and
+/// the moment containers/storage records the image.
 const GC_GRACE: Duration = erofs_budget::GC_GRACE;
 /// Bound on the `/imageinfo/` request to a peer (a few KiB).
 const IMAGEINFO_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Config {
-    /// CRI-O's containers/storage graph root.
+    /// CRI-O's containers/storage graph root, which layers are injected into.
     pub graphroot: PathBuf,
-    /// Our read-only store, listed in CRI-O's storage.conf
-    /// `additionalimagestores`.
-    pub store: PathBuf,
-    /// Our working dir: `erofs/` (images + `.imageinfo.json` documents).
+    /// Our working dir: `erofs/` (images + `.imageinfo.json` documents) and
+    /// `injected.json` (the layers we injected).
     pub work: PathBuf,
+    /// Where injected layers' erofs images are mounted
+    /// (`/run/containersnap/layers`).
+    pub mnt_root: PathBuf,
     /// Port of the pull trigger on 127.0.0.1.
     pub trigger_port: u16,
-    /// CRI-O's API socket, asked whether CRI-O loaded our store.
-    pub crio_socket: PathBuf,
     /// Bound on one pull trigger (peer lookups + downloads).
     pub fetch_timeout: Duration,
     pub bt_port: u16,
@@ -103,7 +98,7 @@ pub struct Config {
 struct Ctx {
     cfg: Config,
     erofs_dir: PathBuf,
-    store: RoStore,
+    store: PrimaryStore,
     discovery: Arc<dyn Discovery>,
     /// Re-sends what this node serves, independent of build passes.
     advertiser: Arc<Advertiser>,
@@ -115,8 +110,6 @@ struct Ctx {
     requested: Mutex<HashMap<String, Instant>>,
     /// One trigger at a time per image key.
     key_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Whether the running CRI-O had loaded our store when last asked.
-    loaded: Mutex<Option<bool>>,
     /// Images pulled while we ran: only their layers are built.
     wanted: build::Wanted,
     /// Why the last build pass stopped early, to log changes only.
@@ -132,22 +125,28 @@ pub async fn run(
 ) -> Result<()> {
     let erofs_dir = cfg.work.join("erofs");
     std::fs::create_dir_all(&erofs_dir)?;
-    let store = RoStore::open(&cfg.store, &erofs_dir)?;
-    let missing = store.restore()?;
+    sweep_partial(&erofs_dir);
+    let store = PrimaryStore::open(
+        &cfg.graphroot,
+        &erofs_dir,
+        &cfg.mnt_root,
+        cfg.work.join("injected.json"),
+        Box::new(crate::ctrd::inject::HostMounter),
+    )?;
+    let missing = store.restore();
     if !missing.is_empty() {
-        // Recorded layers whose erofs is gone: images using them fail to
+        // Injected layers whose erofs is gone: images using them fail to
         // start containers until we have it again. Fetch from peers now.
         warn!(
-            "crio: {} published layer(s) have no erofs image; fetching from peers",
+            "crio: {} injected layer(s) have no erofs image; fetching from peers",
             missing.len()
         );
     }
-    // Published layers are mounted again: CRI-O may start (systemd orders
+    // Injected layers are mounted again: CRI-O may start (systemd orders
     // it after us, Type=notify).
     sd_notify_ready();
     info!(
-        "crio: read-only store {}, graphroot {}, trigger 127.0.0.1:{}",
-        cfg.store.display(),
+        "crio: injecting into {}, trigger 127.0.0.1:{}",
         cfg.graphroot.display(),
         cfg.trigger_port
     );
@@ -164,7 +163,6 @@ pub async fn run(
         local_images: Mutex::new(HashMap::new()),
         requested: Mutex::new(HashMap::new()),
         key_locks: Mutex::new(HashMap::new()),
-        loaded: Mutex::new(None),
         cfg,
     });
     for chain in missing {
@@ -173,16 +171,14 @@ pub async fn run(
             match fetch_layer(&c, &chain).await {
                 Ok(()) => {
                     let r = c.clone();
-                    match tokio::task::spawn_blocking(move || r.store.restore()).await {
-                        Ok(Ok(_)) => info!("crio: published layer {} restored from a peer", chain),
-                        Ok(Err(e)) => warn!("crio: restore after fetching {}: {:#}", chain, e),
-                        Err(e) => warn!("crio: restore task: {}", e),
+                    let ch = chain.clone();
+                    match tokio::task::spawn_blocking(move || r.store.repair(&ch)).await {
+                        Ok(true) => info!("crio: injected layer {} restored from a peer", chain),
+                        Ok(false) => warn!("crio: injected layer {} not mounted again", chain),
+                        Err(e) => warn!("crio: repair task: {}", e),
                     }
                 }
-                Err(e) => warn!(
-                    "crio: published layer {} still has no erofs: {:#}",
-                    chain, e
-                ),
+                Err(e) => warn!("crio: injected layer {} still has no erofs: {:#}", chain, e),
             }
         });
     }
@@ -239,7 +235,7 @@ pub(crate) fn sd_notify_ready() {
     }
 }
 
-/// A pull of `reference` is starting: publish what we can for it in time.
+/// A pull of `reference` is starting: inject what we can for it in time.
 async fn on_pull(ctx: &Arc<Ctx>, reference: String) {
     let started = Instant::now();
     let key = image_key(&reference);
@@ -255,15 +251,6 @@ async fn on_pull(ctx: &Arc<Ctx>, reference: String) {
     // goes to the registry.
     if let Err(e) = ctx.wanted.add(&key) {
         warn!("crio: record pull of {}: {:#}", reference, e);
-    }
-    if !crio_loaded_store(ctx).await {
-        ctx.metrics.inc_crio_lookup(CrioLookup::Inactive);
-        debug!(
-            "crio: pull {}: CRI-O has not loaded {} yet; registry pull",
-            reference,
-            ctx.cfg.store.display()
-        );
-        return;
     }
     let result = match tokio::time::timeout(ctx.cfg.fetch_timeout, provide(ctx, &key)).await {
         Ok(r) => r,
@@ -295,42 +282,6 @@ async fn on_pull(ctx: &Arc<Ctx>, reference: String) {
     }
 }
 
-/// Ask CRI-O whether it loaded our store; log when that changes. If CRI-O
-/// cannot be asked, assume it did: publishing is harmless either way.
-async fn crio_loaded_store(ctx: &Arc<Ctx>) -> bool {
-    let c = ctx.clone();
-    let asked = tokio::task::spawn_blocking(move || {
-        criosock::store_loaded(&c.cfg.crio_socket, &c.cfg.store)
-    })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|r| r);
-    let now = match asked {
-        Ok(v) => v,
-        Err(e) => {
-            debug!("crio: ask CRI-O for its config: {:#}", e);
-            return true;
-        }
-    };
-    let mut last = ctx.loaded.lock().unwrap();
-    if *last != Some(now) {
-        if now {
-            info!(
-                "crio: CRI-O has loaded store {}; pulls use it",
-                ctx.cfg.store.display()
-            );
-        } else {
-            warn!(
-                "crio: CRI-O has not loaded store {}: it takes effect at CRI-O's next start; \
-                 pulls go to the registry until then",
-                ctx.cfg.store.display()
-            );
-        }
-        *last = Some(now);
-    }
-    now
-}
-
 enum Outcome {
     /// Nobody has the image.
     Miss(anyhow::Error),
@@ -344,7 +295,7 @@ impl From<anyhow::Error> for Outcome {
     }
 }
 
-/// Get the image's layer list and erofs images, then publish its layers.
+/// Get the image's layer list and erofs images, then inject its layers.
 /// Returns how, and how many of how many layers are ready.
 async fn provide(ctx: &Arc<Ctx>, key: &str) -> Result<(CrioLookup, usize, usize), Outcome> {
     let local = ctx.local_images.lock().unwrap().get(key).cloned();
@@ -368,7 +319,7 @@ async fn provide(ctx: &Arc<Ctx>, key: &str) -> Result<(CrioLookup, usize, usize)
         }
     }
 
-    // Download every missing erofs image at once; a layer is published only
+    // Download every missing erofs image at once; a layer is injected only
     // on top of its parents, so stop counting at the first failure.
     let missing: Vec<&str> = info
         .layers
@@ -402,9 +353,9 @@ async fn provide(ctx: &Arc<Ctx>, key: &str) -> Result<(CrioLookup, usize, usize)
     }
     let i = info.clone();
     let c = ctx.clone();
-    let ready = tokio::task::spawn_blocking(move || c.store.publish(&i))
+    let ready = tokio::task::spawn_blocking(move || c.store.inject(&i))
         .await
-        .map_err(|e| anyhow::anyhow!("publish task: {e}"))??;
+        .map_err(|e| anyhow::anyhow!("inject task: {e}"))??;
     for l in &info.layers[..ready] {
         ctx.erofs_cache
             .mark_used(&ctx.store.erofs_path(&l.chain_id));
@@ -455,12 +406,10 @@ fn write_json_atomic<T: serde::Serialize>(path: &Path, v: &T) -> Result<()> {
 
 /// Scan, build, advertise, collect.
 async fn background_tick(ctx: &Arc<Ctx>, chain_index: &ChainIndex) {
-    ctx.metrics
-        .set_crio_store_loaded(crio_loaded_store(ctx).await);
     let c = ctx.clone();
     let scanned = tokio::task::spawn_blocking(move || {
-        let published = c.store.published();
-        storage::scan(&c.cfg.graphroot, &published)
+        c.store.reap();
+        storage::scan(&c.cfg.graphroot, &HashMap::new())
     })
     .await;
     let scan = match scanned {
@@ -477,7 +426,7 @@ async fn background_tick(ctx: &Arc<Ctx>, chain_index: &ChainIndex) {
 
     // Every layer CRI-O unpacked itself is indexed, but only those with an
     // erofs image on disk are served and advertised. Every erofs image on
-    // disk (built, published or downloaded) is served.
+    // disk (built, injected or downloaded) is served.
     let mut sources: HashMap<String, String> = scan
         .sources
         .iter()
@@ -551,11 +500,11 @@ async fn background_tick(ctx: &Arc<Ctx>, chain_index: &ChainIndex) {
     *ctx.local_images.lock().unwrap() = images;
     ctx.advertiser.set(keys);
 
+    ctx.metrics
+        .set_crio_injected_layers(ctx.store.injected().len() as u64);
     let c = ctx.clone();
     let held = build::held_chains(&scan);
-    if let Err(e) =
-        tokio::task::spawn_blocking(move || collect(&c, &scan.external_refs, &held)).await
-    {
+    if let Err(e) = tokio::task::spawn_blocking(move || collect(&c, &held)).await {
         warn!("crio: gc task: {}", e);
     }
 }
@@ -600,33 +549,25 @@ pub(crate) fn write_imageinfo(erofs_dir: &Path, images: &HashMap<String, ImageIn
     Ok(())
 }
 
-/// Unpublish layers nothing references and no recent pull asked for, delete
+/// Remove injected layers nothing uses and no recent pull asked for, delete
 /// erofs images no image on the node uses, then keep the erofs cache under
-/// its cap (never evicting a published layer's).
-fn collect(ctx: &Ctx, external_refs: &HashSet<String>, held_chains: &HashSet<String>) {
+/// its cap (never evicting an injected layer's: it is mounted).
+fn collect(ctx: &Ctx, held_chains: &HashSet<String>) {
     let now = Instant::now();
-    let mut roots = external_refs.clone();
+    let mut protected = HashSet::new();
     ctx.requested.lock().unwrap().retain(|id, at| {
         let keep = now.duration_since(*at) < GC_GRACE;
         if keep {
-            roots.insert(id.clone());
+            protected.insert(id.clone());
         }
         keep
     });
-    match release_unreachable(&ctx.store, &roots) {
-        Ok((0, _)) => {}
-        Ok((n, _)) => info!("crio: released {} unused layer(s)", n),
+    match ctx.store.release_unused(&protected) {
+        Ok(0) => {}
+        Ok(n) => info!("crio: removed {} injected layer(s) nothing uses", n),
         Err(e) => warn!("crio: gc: {:#}", e),
     }
-    // Published layers' erofs images are mounted and must stay: if we cannot
-    // tell which they are, delete nothing this pass.
-    let published: HashSet<String> = match ctx.store.chain_ids() {
-        Ok(m) => m.into_values().collect(),
-        Err(e) => {
-            warn!("crio: gc: read store: {:#}", e);
-            return;
-        }
-    };
+    let published = ctx.store.injected_chains();
     let keep: HashSet<String> = held_chains.union(&published).cloned().collect();
     let removed =
         erofs_budget::remove_unused(&ctx.erofs_dir, &keep, &HashSet::new(), &ctx.erofs_cache);
@@ -645,30 +586,41 @@ fn collect(ctx: &Ctx, external_refs: &HashSet<String>, held_chains: &HashSet<Str
     }
 }
 
-/// Unpublish every layer not reachable from `roots`. Returns how many were
-/// released and how many remain.
-fn release_unreachable(store: &RoStore, roots: &HashSet<String>) -> Result<(usize, usize)> {
-    let records = store.records().context("read store")?;
-    let keep = rostore::reachable(&records, roots);
-    let drop: HashSet<String> = records
-        .iter()
-        .map(|r| r.id.clone())
-        .filter(|id| !keep.contains(id))
-        .collect();
-    store.remove(&drop)?;
-    Ok((drop.len(), records.len() - drop.len()))
+/// Remove downloads and builds a crash left unfinished.
+fn sweep_partial(erofs_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(erofs_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if [".erofs.dl", ".erofs.bt", ".erofs.tmp"]
+            .iter()
+            .any(|s| name.ends_with(s))
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
-/// For rollback, with containersnapd stopped: unpublish every layer no image
-/// or container in `graphroot` uses. Returns how many remain published (in
-/// use). CRI-O keeps the store listed, now empty, until its next start.
-pub fn unpublish_unused(graphroot: &Path, store: &Path, work: &Path) -> Result<usize> {
-    let store = RoStore::open(store, &work.join("erofs"))?;
-    let scan = storage::scan(graphroot, &store.published())
-        .with_context(|| format!("scan {}", graphroot.display()))?;
-    let (released, remaining) = release_unreachable(&store, &scan.external_refs)?;
-    info!("crio: released {} layer(s); {} in use", released, remaining);
-    Ok(remaining)
+/// Revert (`--mode crio-revert`, containersnapd stopped): turn every
+/// injected layer into a plain directory in CRI-O's store. Returns how many
+/// remain injected.
+pub fn revert(
+    graphroot: &Path,
+    work: &Path,
+    mnt_root: &Path,
+    floor: &DiskPressureConfig,
+) -> Result<usize> {
+    let store = PrimaryStore::open(
+        graphroot,
+        &work.join("erofs"),
+        mnt_root,
+        work.join("injected.json"),
+        Box::new(crate::ctrd::inject::HostMounter),
+    )?;
+    let left = inject::revert(&store, floor);
+    info!("crio: {} injected layer(s) remain", left);
+    Ok(left)
 }
 
 #[cfg(test)]

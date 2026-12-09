@@ -82,9 +82,10 @@ struct Args {
     /// containerd; see ctrd/mod.rs), "containerd-revert" (one-shot, with
     /// containersnapd stopped: remove the pull trigger and turn every
     /// injected layer into plain files; exits 1 if any remain), "crio"
-    /// (read-only image store + pull trigger; see crio/mod.rs), or
-    /// "crio-unpublish" (one-shot, for rollback with containersnapd stopped:
-    /// unpublish every layer CRI-O does not use; exits 1 if any remain)
+    /// (injects erofs layers into the running CRI-O's store; see
+    /// crio/mod.rs), or "crio-revert" (one-shot, with containersnapd
+    /// stopped: turn every injected layer into plain files; exits 1 if any
+    /// remain)
     #[arg(long, default_value = "containerd")]
     mode: String,
 
@@ -116,21 +117,13 @@ struct Args {
     #[arg(long, default_value_t = 19891)]
     containerd_trigger_port: u16,
 
-    /// crio mode: our read-only image store, as listed in CRI-O's
-    /// storage.conf `additionalimagestores`
-    #[arg(long, default_value = "/var/lib/containersnap/crio/store")]
-    layer_store: PathBuf,
-
     /// crio mode: port of the pull trigger on 127.0.0.1 (CRI-O's first
     /// registry mirror; registries.conf must name the same port)
     #[arg(long, default_value_t = 19890)]
     crio_trigger_port: u16,
 
-    /// crio mode: CRI-O's API socket, asked whether CRI-O loaded our store
-    #[arg(long, default_value = "/var/run/crio/crio.sock")]
-    crio_socket: PathBuf,
-
-    /// crio mode: CRI-O's containers/storage graph root
+    /// crio mode: CRI-O's containers/storage graph root; layers are
+    /// injected into it
     #[arg(long, default_value = "/var/lib/containers/storage")]
     crio_storage: PathBuf,
 
@@ -254,19 +247,23 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "crio" => run_crio_mode(args).await,
-        "crio-unpublish" => {
-            let remaining = crio::unpublish_unused(
+        "crio-revert" => {
+            let remaining = crio::revert(
                 &args.crio_storage,
-                &args.layer_store,
                 &args.data_root.join("crio"),
+                std::path::Path::new(MNT_ROOT),
+                &disk_pressure::DiskPressureConfig {
+                    min_free_bytes: args.disk_min_free_bytes,
+                    min_free_pct: args.disk_min_free_pct,
+                },
             )?;
             if remaining > 0 {
-                anyhow::bail!("{remaining} published layer(s) are still in use");
+                anyhow::bail!("{remaining} injected layer(s) remain");
             }
             Ok(())
         }
         other => anyhow::bail!(
-            "unknown mode: {} (use 'containerd', 'containerd-revert', 'crio' or 'crio-unpublish')",
+            "unknown mode: {} (use 'containerd', 'containerd-revert', 'crio' or 'crio-revert')",
             other
         ),
     }
@@ -281,7 +278,7 @@ fn ctrd_config(args: &Args) -> ctrd::Config {
             .containerd_root
             .join("io.containerd.content.v1.content"),
         hosts_roots: ctrd::hosts::roots(&args.containerd_config_path),
-        mnt_root: PathBuf::from("/run/containersnap/layers"),
+        mnt_root: PathBuf::from(MNT_ROOT),
         registries: ctrd::hosts::registries(&args.allow_refs),
         allow_refs: args
             .allow_refs
@@ -341,13 +338,16 @@ async fn run_ctrd_mode(args: Args) -> Result<()> {
     ctrd::run(cfg, booted, chain_index, discovery, metrics, erofs_cache).await
 }
 
+/// Where injected layers' erofs images are mounted (tmpfs: a reboot empties
+/// it, and containersnapd mounts them again before the runtime starts).
+const MNT_ROOT: &str = "/run/containersnap/layers";
+
 /// CRI-O mode: no snapshot database and none of containerd mode's startup
 /// self-heal (it would unmount and delete this mode's erofs images). Shares
 /// discovery and the peer servers; see crio/mod.rs.
 async fn run_crio_mode(args: Args) -> Result<()> {
     let work = args.data_root.join("crio");
     info!("containersnapd starting (mode=crio)");
-    info!("  store:        {}", args.layer_store.display());
     info!("  trigger-port: {}", args.crio_trigger_port);
     info!("  graphroot:    {}", args.crio_storage.display());
     info!("  work dir:     {}", work.display());
@@ -377,10 +377,9 @@ async fn run_crio_mode(args: Args) -> Result<()> {
     crio::run(
         crio::Config {
             graphroot: args.crio_storage.clone(),
-            store: args.layer_store.clone(),
             work,
+            mnt_root: PathBuf::from(MNT_ROOT),
             trigger_port: args.crio_trigger_port,
-            crio_socket: args.crio_socket.clone(),
             fetch_timeout: std::time::Duration::from_secs(args.fetch_timeout_secs),
             bt_port: args.bt_port,
             erofs_cache_cap_bytes: args.erofs_cache_cap_bytes,

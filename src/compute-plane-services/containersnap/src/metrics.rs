@@ -224,10 +224,10 @@ pub struct Metrics {
     http_serve_bytes: Histogram,
 
     /// CRI-O mode: pulls the trigger saw, by [`CrioLookup`] result.
-    crio_lookups: [AtomicU64; 5],
+    crio_lookups: [AtomicU64; 4],
 
     /// CRI-O mode: 1 when the running CRI-O has loaded our store.
-    crio_store_loaded: AtomicU64,
+    crio_injected_layers: AtomicU64,
 
     /// containerd mode: pulls the trigger saw, by [`CtrdLookup`] result.
     ctrd_lookups: [AtomicU64; 4],
@@ -268,20 +268,17 @@ impl BuildStop {
 pub enum CrioLookup {
     /// Layers published from erofs images already on this node.
     Local = 0,
-    /// Layers published after downloading erofs images from peers.
+    /// Layers injected after downloading erofs images from peers.
     Peer = 1,
     /// No peer has the image: CRI-O pulls every layer from the registry.
     Miss = 2,
-    /// Lookup, download, verification or mount failed (or timed out):
-    /// CRI-O pulls the layers we did not publish from the registry.
+    /// Lookup, download, verification or injection failed (or timed out):
+    /// CRI-O pulls the layers we did not inject from the registry.
     Error = 3,
-    /// The running CRI-O has not loaded our store (it does at its next
-    /// start): nothing published, CRI-O pulls from the registry.
-    Inactive = 4,
 }
 
 impl CrioLookup {
-    const LABELS: [&'static str; 5] = ["local", "peer", "miss", "error", "inactive"];
+    const LABELS: [&'static str; 4] = ["local", "peer", "miss", "error"];
 }
 
 /// What the pull trigger did for one containerd pull (label `result` of
@@ -340,7 +337,7 @@ impl Metrics {
             http_serve_seconds: new_duration_histogram(),
             http_serve_bytes: new_bytes_histogram(),
             crio_lookups: Default::default(),
-            crio_store_loaded: AtomicU64::new(0),
+            crio_injected_layers: AtomicU64::new(0),
             ctrd_lookups: Default::default(),
             ctrd_injected_layers: AtomicU64::new(0),
             ctrd_missing_layers: AtomicU64::new(0),
@@ -351,9 +348,8 @@ impl Metrics {
         })
     }
 
-    pub fn set_crio_store_loaded(&self, loaded: bool) {
-        self.crio_store_loaded
-            .store(loaded as u64, Ordering::Relaxed);
+    pub fn set_crio_injected_layers(&self, n: u64) {
+        self.crio_injected_layers.store(n, Ordering::Relaxed);
     }
 
     /// Layers left unbuilt by the last build pass: `stop` says why, `None`
@@ -771,13 +767,17 @@ impl Metrics {
                 let v = self.crio_lookups[i].load(Ordering::Relaxed);
                 writeln!(out, "{name}{{result=\"{label}\"}} {v}").ok();
             }
-            let name = "containersnap_crio_store_loaded";
-            writeln!(out, "# HELP {name} CRI-O mode: 1 when the running CRI-O has loaded the read-only store (it reads storage.conf only at start).").ok();
+            let name = "containersnap_crio_injected_layers";
+            writeln!(
+                out,
+                "# HELP {name} CRI-O mode: layers injected into CRI-O's store as erofs mounts."
+            )
+            .ok();
             writeln!(out, "# TYPE {name} gauge").ok();
             writeln!(
                 out,
                 "{name} {}",
-                self.crio_store_loaded.load(Ordering::Relaxed)
+                self.crio_injected_layers.load(Ordering::Relaxed)
             )
             .ok();
             let name = "containersnap_containerd_lookups_total";
@@ -1135,8 +1135,8 @@ mod crio_tests {
         assert!(out.contains("containersnap_crio_lookups_total{result=\"peer\"} 2\n"));
         assert!(out.contains("containersnap_crio_lookups_total{result=\"miss\"} 1\n"));
         assert!(out.contains("containersnap_crio_lookups_total{result=\"error\"} 0\n"));
-        assert!(out.contains("containersnap_crio_lookups_total{result=\"inactive\"} 0\n"));
-        assert!(out.contains("containersnap_crio_store_loaded 0\n"));
+        assert!(!out.contains("inactive"));
+        assert!(out.contains("containersnap_crio_injected_layers 0\n"));
         m.set_erofs_builds_deferred(Some(BuildStop::Cap), 3);
         m.add_erofs_removed(2);
         let out = m.render(&Gauges::default());

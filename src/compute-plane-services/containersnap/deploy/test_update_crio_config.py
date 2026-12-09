@@ -24,9 +24,6 @@ import unittest
 from unittest import mock
 
 import update_crio_config as u
-from update_crio_config import edit
-
-S = "/var/lib/containersnap/crio/store"
 
 # Shape of the storage.conf on an Ubuntu CRI-O 1.34 node (trimmed).
 UBUNTU = """\
@@ -72,55 +69,27 @@ pull-from-mirror = "all"
 ETC_MAIN = '[[registry]]\nlocation = "192.0.2.10:30346"\nprefix = "192.0.2.10:30346"\ninsecure = true\n'
 
 
-def opts(text):
-    return tomllib.loads(text)["storage"]["options"]
-
-
-class EditTest(unittest.TestCase):
-    def test_add_handles_multiline_empty_list_and_keeps_comments(self):
-        new = edit(UBUNTU, S, add=True)
-        self.assertEqual(opts(new)["additionalimagestores"], [S])
-        self.assertIn("# Paths to additional container image stores.", new)
-        self.assertEqual(tomllib.loads(new)["storage"]["options"]["overlay"], {"mountopt": "nodev"})
-
-    def test_add_then_remove_restores_the_file_exactly(self):
-        self.assertEqual(edit(edit(UBUNTU, S, add=True), S, add=False), UBUNTU)
-
-    def test_add_is_idempotent(self):
-        once = edit(UBUNTU, S, add=True)
-        self.assertIsNone(edit(once, S, add=True))
-        self.assertIsNone(edit(UBUNTU, S, add=False))
-
-    def test_add_keeps_other_stores_and_remove_restores(self):
-        text = UBUNTU.replace("additionalimagestores = [\n]", 'additionalimagestores = [\n  "/other",\n]')
-        new = edit(text, S, add=True)
-        self.assertEqual(opts(new)["additionalimagestores"], [S, "/other"])
-        self.assertEqual(edit(new, S, add=False), text)
-
-    def test_reformatted_list_is_rewritten_on_remove(self):
-        text = UBUNTU.replace("additionalimagestores = [\n]", f'additionalimagestores = ["/other", "{S}"]')
-        new = edit(text, S, add=False)
-        self.assertEqual(opts(new)["additionalimagestores"], ["/other"])
-
-    def test_missing_key_is_inserted(self):
-        text = UBUNTU.replace("additionalimagestores = [\n]\n", "")
-        new = edit(text, S, add=True)
-        self.assertEqual(opts(new)["additionalimagestores"], [S])
-        self.assertEqual(opts(edit(new, S, add=False))["additionalimagestores"], [])
-
-    def test_missing_options_table_is_created(self):
-        text = '[storage]\ndriver = "overlay"\n'
-        new = edit(text, S, add=True)
-        self.assertEqual(opts(new)["additionalimagestores"], [S])
-        self.assertEqual(tomllib.loads(new)["storage"]["driver"], "overlay")
-
-    def test_write_keeps_mode(self):
+class GraphrootTest(unittest.TestCase):
+    def test_reads_graphroot_and_defaults(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "storage.conf")
+            for text, want in [(UBUNTU, "/var/lib/containers/storage"),
+                               ('[storage]\ngraphroot = "/data/c"\n', "/data/c"),
+                               ("", u.DEFAULT_GRAPHROOT)]:
+                with open(p, "w") as f:
+                    f.write(text)
+                with mock.patch.object(sys, "argv", ["x", "graphroot", "--conf", p]), \
+                        mock.patch("builtins.print") as out:
+                    self.assertEqual(u.main(), 0)
+                out.assert_called_once_with(want)
+
+    def test_write_atomic_keeps_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "f.conf")
             with open(p, "w") as f:
-                f.write(UBUNTU)
+                f.write("a")
             os.chmod(p, 0o640)
-            u.write_atomic(p, edit(UBUNTU, S, add=True))
+            u.write_atomic(p, "b")
             self.assertEqual(os.stat(p).st_mode & 0o777, 0o640)
             self.assertFalse(os.path.exists(p + ".containersnap-tmp"))
 
@@ -194,40 +163,6 @@ class RegistriesTest(unittest.TestCase):
         self.run_cmd("--remove")
         self.assertFalse(os.path.exists(os.path.join(self.udir, u.DROPIN)))
         self.assertEqual(self.run_cmd("--remove"), 0)
-
-
-class OnStoreTest(unittest.TestCase):
-    def test_finds_images_and_containers_on_our_layers(self):
-        import json
-
-        with tempfile.TemporaryDirectory() as d:
-            g, st = os.path.join(d, "g"), os.path.join(d, "s")
-            for p, v in {
-                f"{st}/overlay-layers/layers.json": [{"id": "r1"}, {"id": "r2", "parent": "r1"}],
-                f"{g}/overlay-layers/layers.json": [
-                    {"id": "m1"},
-                    {"id": "m2", "parent": "r2"},  # pulled on top of ours
-                    {"id": "c1", "parent": "m2"},  # container layer
-                    {"id": "c2", "parent": "m1"},
-                ],
-                f"{g}/overlay-images/images.json": [
-                    {"id": "on", "layer": "r2"},
-                    {"id": "mixed", "layer": "m2"},
-                    {"id": "off", "layer": "m1"},
-                ],
-                f"{g}/overlay-containers/containers.json": [
-                    {"id": "k1", "layer": "c1"},
-                    {"id": "k2", "layer": "c2"},
-                ],
-            }.items():
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                with open(p, "w") as f:
-                    json.dump(v, f)
-            self.assertEqual(u.on_store(g, st), (["on", "mixed"], ["k1"]))
-
-    def test_empty_stores(self):
-        with tempfile.TemporaryDirectory() as d:
-            self.assertEqual(u.on_store(os.path.join(d, "g"), os.path.join(d, "s")), ([], []))
 
 
 if __name__ == "__main__":
