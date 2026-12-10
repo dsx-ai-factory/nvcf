@@ -235,15 +235,15 @@ Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
 - **Dev setup only:** `agent.allowDataOnImageFs=true` lets the agent run anyway.
 - **After moving `agent.dataRoot` (or the checkpoint directory):** every existing capture record restores cold once,
   because its checkpoint is at the old path. The old directories are left behind, not migrated, and hold their full
-  size on the old filesystem until `scripts/nvsnap-data-cleanup.sh` frees them ([Moving data](INSTALL.md#moving-data)).
+  size on the old filesystem until removed by hand ([Old data directories after a move](#old-data-directories-after-a-move)).
 
 ## Old data directories after a move
 
-`scripts/nvsnap-data-cleanup.sh` removes only nvsnap checkpoints that no record or pod names. It reports
-everything else as `not removed (no nvsnap record): <path>`, and those stay until an operator removes them.
+`scripts/nvsnap-data-cleanup.sh` lists each entry of the old directories with its size, and removes nothing: no
+nvsnap record shows an entry there unused. Remove an entry by hand only after these checks.
 
 1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system get pod -o wide` shows the agent on
-   the node, and the script refuses while that agent still mounts an old directory.
+   the node, and no longer mounts the old directory.
 2. **Reject symlinked paths.** In a node shell
    (`kubectl debug node/<node> -it --profile=sysadmin --image=<registry>/nvsnap-agent:<tag> -- sh`, the agent image
    from your registry as in INSTALL; host at `/host`), run `readlink -f /host<path>`. It must print `/host<path>`

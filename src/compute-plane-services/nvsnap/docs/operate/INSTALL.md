@@ -248,38 +248,21 @@ the roll ends.
 The old data is **left behind**, not migrated and not removed by the agent or
 the chart: the old directories keep their full size on their filesystem (often
 hundreds of GB per node, one checkpoint per captured workload plus caches)
-until the cleanup below frees them. Measure it per node before and after with
+until removed by hand, as below. Measure it per node before and after with
 `du -sh` on each old directory (through the same node shell). The same holds
 for a later change of `agent.dataRoot` or of a per-path key: existing capture
 records restore cold once, and the previous directory stays until cleaned.
 
-After every agent runs at the new paths, free the old directories node by
-node with `scripts/nvsnap-data-cleanup.sh`. It accepts only nvsnap data
-directories (named `nvsnap-*`, or `<dataRoot>/checkpoints` and its
-siblings), and refuses while an agent on the node still mounts one.
-
-It removes only what nvsnap's own records show nvsnap created and nothing
-live names. It never decides from mounts or symlinks that something is
-unused. An entry is removed only when all of these hold:
-
-- it is in a checkpoint directory;
-- it is a real directory with a plain name, holding the `metadata.json` the
-  agent writes with every checkpoint;
-- no nvsnap record (ConfigMaps labelled `app.kubernetes.io/managed-by=nvsnap`)
-  names it, nor does any pod annotation;
-- no hostPath of a pod on the node, or of a Pending pod, is the entry, lies
-  inside it, or is the old directory itself.
-
-Everything else is reported as `not removed (no nvsnap record)` and kept:
-caches, staging, overlays, model volumes, the node model cache, unknown
-entries, symlinks, and names with control characters. Remove those by hand
-([RUNBOOK, "Old data directories after a move"](RUNBOOK.md#old-data-directories-after-a-move)).
-
-The script refuses when it cannot read the nvsnap records, or when the node
-listing is incomplete. Right before removing, the node checks each entry
-again, then removes it with `rm -rf --one-file-system`. The run fails unless
-the node reports a clean finish. Directories of a previous `agent.dataRoot`
-not named `nvsnap` are accepted with `--old-data-root <that dataRoot>`.
+After every agent runs at the new paths, list the old directories node by
+node with `scripts/nvsnap-data-cleanup.sh`. It removes nothing. No nvsnap
+record shows that an entry there is nvsnap's and unused: a `metadata.json`
+can be anyone's, and a pod can read a checkpoint through a symlink or a
+mount that names no nvsnap path. It accepts only nvsnap data directories
+(named `nvsnap-*`, or `<dataRoot>/checkpoints` and its siblings), and prints
+each entry with its size. Remove entries by hand after the checks in
+[RUNBOOK, "Old data directories after a move"](RUNBOOK.md#old-data-directories-after-a-move).
+Directories of a previous `agent.dataRoot` not named `nvsnap` are accepted
+with `--old-data-root <that dataRoot>`.
 
 Pass the old directories as the previous release had them
 (`helm get values nvsnap -n nvsnap-system --all --revision <previous>`), and
@@ -292,8 +275,8 @@ scripts/nvsnap-data-cleanup.sh --node <node> --image <registry>/nvsnap-agent:<ta
   --old-dir /var/lib/containerd/nvsnap-models --old-dir /var/lib/containers/nvsnap-model-cache
 ```
 
-It prints what it would keep, remove and leave to you; rerun with `--apply`.
-Run it again once the pods restored before the move are gone. Leave the bundle root
+It prints each entry and its size, and removes nothing (`--apply` is
+accepted and changes nothing). Leave the bundle root
 (`agent.l2.hostBundleRoot`); it did not move.
 
 **Chart and image move together.** The guard runs in the agent image and
@@ -310,7 +293,7 @@ run the new image with them.
 previous chart, image and paths; nothing is deleted. What was captured
 under the new paths after the upgrade is not found at the old ones (the
 next start of each such workload is cold again) and stays on disk until
-freed with the cleanup script, passing the new directories as `--old-dir`.
+removed by hand, as below (list them with the script, passing the new directories as `--old-dir`).
 Pods admitted after the upgrade keep their gpushare store under the new
 checkpoint directory until recreated; recreate them after the rollback so
 the previous agent captures them from its own directory.
