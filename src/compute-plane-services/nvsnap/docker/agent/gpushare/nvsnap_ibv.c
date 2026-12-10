@@ -238,39 +238,50 @@ static int same_file(int fd, int pin)
 static int same_record(int fd, const struct stat *st)
 {
     struct stat now;
-    return fd >= 0 && !fstat(fd, &now) && now.st_dev == st->st_dev && now.st_ino == st->st_ino &&
+    return fd >= 0 && !syscall(SYS_fstat, fd, &now) && now.st_dev == st->st_dev && now.st_ino == st->st_ino &&
            (now.st_mode & S_IFMT) == (st->st_mode & S_IFMT) && now.st_rdev == st->st_rdev;
 }
 
-/* 1 when fd's open file holds this library's mark: the read lock (an OFD
+/* Whether fd's open file holds this library's mark: the read lock (an OFD
  * lock, owned by the open file, not by a number or the process) on byte
- * off of the file st was. Another open of that file, or anything else at
- * the number, has no such lock: /proc/self/fdinfo lists only the locks of
- * fd's own open file. 0 when not, or when fdinfo cannot be read. */
+ * off of the file st was. /proc/self/fdinfo lists only the locks of fd's
+ * own open file: another open of that file, or an epoll at the number,
+ * has none (every dup of the marked open file has it). 1 marked, 0 not,
+ * -1 cannot tell (fdinfo cannot be opened: EMFILE, no /proc). Raw system
+ * calls (callers hold omu: no interposed libc), and bounded: the lock lines
+ * follow the four header lines, before anything the file's type adds (an
+ * epoll's watches, say), which is never read. */
 static int has_mark(int fd, const struct stat *st, long long off)
 {
-    char p[64], buf[1024], line[256], tail[96];
+    char p[64], buf[512], line[256], tail[96];
     snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", fd);
-    int f = fd < 0 ? -1 : open(p, O_RDONLY | O_CLOEXEC), found = 0;
-    if (f < 0) return 0;
+    if (fd < 0) return 0;
+    int f = (int)syscall(SYS_openat, AT_FDCWD, p, O_RDONLY | O_CLOEXEC), found = 0, done = 0;
+    if (f < 0) return errno == ENOENT ? 0 : -1;  /* ENOENT: fd is closed */
     int tl = snprintf(tail, sizeof(tail), " %02x:%02x:%lu %lld %lld", major(st->st_dev), minor(st->st_dev),
                       (unsigned long)st->st_ino, off, off);
     size_t ll = 0;
-    for (ssize_t k; !found && (k = read(f, buf, sizeof(buf))) > 0;)
-        for (ssize_t i = 0; i < k && !found; i++) {
+    for (ssize_t k; !found && !done && (k = syscall(SYS_read, f, buf, sizeof(buf))) > 0;)
+        for (ssize_t i = 0; i < k && !found && !done; i++) {
             if (buf[i] != '\n') { if (ll < sizeof(line) - 1) line[ll++] = buf[i]; continue; }
             line[ll] = 0;
-            found = ll > (size_t)tl && !strcmp(line + ll - tl, tail) && strstr(line, "OFDLCK") != NULL;
+            if (strncmp(line, "lock:", 5))
+                done = strncmp(line, "pos:", 4) && strncmp(line, "flags:", 6) && strncmp(line, "mnt_id:", 7) &&
+                       strncmp(line, "ino:", 4);
+            else
+                found = ll > (size_t)tl && !strcmp(line + ll - tl, tail) && strstr(line, "OFDLCK") != NULL;
             ll = 0;
         }
-    close(f);
+    syscall(SYS_close, f);
     return found;
 }
 
 /* Hold a copy of each file c->real has open (see vctx.pin). Without one
  * (EMFILE, say), that file is never listed as NCCL's: the pauses and the
  * quiesce count it, and refuse. Each copy's open file is marked (has_mark)
- * on a byte no other copy uses. */
+ * on a byte no other copy uses; the event file is an anonymous inode every
+ * process on the host shares, so another's write lock there can refuse a
+ * byte: a few others are tried. */
 static void pin_files(struct vctx *c)
 {
     static long long next;
@@ -286,19 +297,29 @@ static void pin_files(struct vctx *c)
                   strerror(errno));
         c->pin_st[j] = st;
         c->mark[j] = -1;
-        if (c->pin[j] < 0) continue;
-        long long off = (0x6e76736eLL << 32) + __atomic_fetch_add(&next, 1, __ATOMIC_SEQ_CST);
-        struct flock l = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = off, .l_len = 1 };
-        if (!fcntl(c->pin[j], F_OFD_SETLK, &l) && has_mark(c->pin[j], &st, off)) c->mark[j] = off;
+        for (int t = 0; c->pin[j] >= 0 && c->mark[j] < 0 && t < 4; t++) {
+            long long off = (0x6e76736eLL << 32) + (__atomic_fetch_add(&next, 1, __ATOMIC_SEQ_CST) << 8);
+            struct flock l = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = off, .l_len = 1 };
+            if (fcntl(c->pin[j], F_OFD_SETLK, &l)) {
+                if (errno != EAGAIN) break;
+                continue;
+            }
+            if (has_mark(c->pin[j], &st, off) == 1) c->mark[j] = off;
+            else break;
+        }
+        if (c->pin[j] >= 0 && c->mark[j] < 0)
+            logf_("%s: cannot mark the copy of file %d: it is proven by kcmp alone", c->dev.name, fd[j]);
     }
 }
 
 /* 1 when fd is the open file c->pin[j] holds, not only the same number or
- * inode: by the mark, or, without one, by kcmp. */
+ * inode: by the mark, or, without one or when fdinfo cannot be read, by
+ * kcmp. */
 static int same_open(struct vctx *c, int j, int fd)
 {
-    if (c->mark[j] >= 0) return same_record(fd, &c->pin_st[j]) && has_mark(fd, &c->pin_st[j], c->mark[j]);
-    return same_file(fd, c->pin[j]) == 1;
+    if (!same_record(fd, &c->pin_st[j])) return 0;
+    int m = c->mark[j] >= 0 ? has_mark(fd, &c->pin_st[j], c->mark[j]) : -1;
+    return m >= 0 ? m : same_file(fd, c->pin[j]) == 1;
 }
 
 /* 1 while c->pin[j] is still the copy pin_files made (invariant 9): the
@@ -310,9 +331,12 @@ static int same_open(struct vctx *c, int j, int fd)
 static int pin_ours(struct vctx *c, int j)
 {
     int fd = c->real ? (j ? c->real->async_fd : c->real->cmd_fd) : -1;
-    if (!same_record(c->pin[j], &c->pin_st[j])) return 0;
-    return c->mark[j] >= 0 ? has_mark(c->pin[j], &c->pin_st[j], c->mark[j])
-                           : same_record(fd, &c->pin_st[j]) && same_open(c, j, fd);
+    /* Made close-on-exec; dup and dup2 clear it: the app's dup of NCCL's
+     * file at the copy's number carries the mark too, but not the flag. */
+    int fl = c->pin[j] < 0 ? -1 : (int)syscall(SYS_fcntl, c->pin[j], F_GETFD);
+    if (fl < 0 || !(fl & FD_CLOEXEC) || !same_record(c->pin[j], &c->pin_st[j])) return 0;
+    int m = c->mark[j] >= 0 ? has_mark(c->pin[j], &c->pin_st[j], c->mark[j]) : -1;
+    return m >= 0 ? m : same_open(c, j, fd);
 }
 
 /* Before real's files are closed (pin_ours compares with them): the

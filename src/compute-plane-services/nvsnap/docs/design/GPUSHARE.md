@@ -590,25 +590,37 @@ or closes it only while it can prove it is still the copy it made
 
 How a copy is proven (`pin_files`, `pin_ours`, `same_open`):
 
-- When it makes a copy (`dup` of NCCL's file, never at 0, 1 or 2), the
-  library records the file's `fstat` (`st_dev`, `st_ino`, file type,
-  `st_rdev`) and puts a read lock that only it uses on the copy's open file:
-  an OFD lock (`F_OFD_SETLK`) on one byte, a different byte per copy, far
-  past any real offset. The lock belongs to the open file, not to a number,
-  so NCCL's number and the copy carry it, and nothing else does: another
-  open of the same device, or an epoll at the copy's number, has none.
-  `/proc/self/fdinfo/<fd>` lists the locks of that fd's open file alone.
-- A number is the copy, or NCCL's file, when its `fstat` still matches the
-  record and its fdinfo shows that lock on that byte of that `st_dev:st_ino`.
-  This works with `kcmp` denied, so `ibv_close_device` closes its own copies
-  and leaks none. The record alone proves nothing: the verbs event file is an
-  anonymous inode that every epoll, eventfd and timerfd shares.
-- Without the lock (the lock or `/proc` refused when the copy was made), the
-  copy is proven by `kcmp` against NCCL's number, only while that number
-  still matches the record. If `kcmp` is denied or NCCL's number was reused,
-  the copy is not proven: it is left open and the checks refuse.
+- When it makes a copy (`F_DUPFD_CLOEXEC` of NCCL's file, never at 0, 1 or
+  2), the library records the file's `fstat` (`st_dev`, `st_ino`, file type,
+  `st_rdev`) and puts a read lock on one byte of the copy's open file: an
+  OFD lock (`F_OFD_SETLK`), a different byte per copy, far past any real
+  offset. The lock belongs to the open file, not to a number:
+  `/proc/self/fdinfo/<fd>` lists it for NCCL's number, the copy, and any
+  other dup of that open file, and for nothing else (not another open of
+  the same device, not an epoll at the copy's number).
+- A number is the copy while it is still close-on-exec (`dup` and `dup2`
+  clear the flag, so the app's own dup of NCCL's file at the copy's number
+  is not the copy; a `dup3(O_CLOEXEC)` is not told apart), its `fstat`
+  matches the record, and its fdinfo shows the lock on that byte of that
+  `st_dev:st_ino`. NCCL's number is NCCL's file when it matches the record
+  and shows the lock. None of this needs `kcmp`, so with `kcmp` denied
+  `ibv_close_device` closes its copies and leaks none. The record alone
+  proves nothing: the verbs event file is an anonymous inode that every
+  epoll, eventfd and timerfd on the host shares.
+- fdinfo is read with raw system calls and only up to the lock lines, which
+  come before anything the file's type adds.
+- When fdinfo cannot be opened (a full fd table, no `/proc`), or the copy
+  has no lock, `kcmp` against NCCL's number decides. A lock may be refused:
+  the event file's inode is shared host-wide, so another process's write
+  lock on it (any epoll, eventfd or timerfd) refuses the byte; four bytes
+  are tried. If `kcmp` is denied too, or NCCL's number was reused, the copy
+  is not proven: it is left open and the checks refuse.
 - The lock goes when the last number holding that open file closes, after
-  the device is closed.
+  the device is closed. The library's read lock makes a whole-file write
+  lock on that open file's inode fail for others; no verbs user takes one.
+- With `kcmp` denied, `gpushare.c` (`fd_identity_refusal`) still refuses a
+  capture while NCCL has RDMA devices open: the lock settles which copies
+  the library closes, not whether a capture may go ahead.
 
 `quiesce` (`nvsnap_ibv_fence`) and "release"
 (`nvsnap_ibv_suspend`) both refuse, before anything is fenced or
@@ -618,8 +630,8 @@ calls for good, so `quiesce` catches it first. The list of NCCL's files is a fix
 table in `gpushare.c` (`RDMA_MAX_OWN`, 64 entries, 4 per device): past
 16 devices it does not fit, and the checks count every file and refuse.
 An app that puts one other open file at both NCCL's number and the copy's
-(a `close_range`, then `dup2`) is told apart by the lock; without the lock,
-it cannot be.
+(a `close_range`, then `dup2`) is told apart by the lock and the
+close-on-exec flag; without the lock, it cannot be.
 `kcmp` also tells this process's exported
 memory fds apart. Where a seccomp profile denies it (RuntimeDefault without
 `CAP_SYS_PTRACE`), they refuse before anything is released, named

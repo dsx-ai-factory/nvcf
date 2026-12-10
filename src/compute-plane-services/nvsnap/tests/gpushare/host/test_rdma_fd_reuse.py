@@ -113,6 +113,8 @@ PROBE = r"""
 #include <stddef.h>
 #include <sys/prctl.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/resource.h>
 
 /* As a seccomp profile that denies kcmp (RuntimeDefault without
  * CAP_SYS_PTRACE): EPERM. */
@@ -192,6 +194,20 @@ static int count_fds(void)
     while (readdir(d)) n++;
     closedir(d);
     return n;
+}
+
+/* Fill the fd table (a limit just above the highest open number) and
+ * return how many were opened into fill[]; unfill closes them. */
+static int fill_fds(int *fill, int max)
+{
+    struct rlimit rl;
+    int top = 0, nf = 0;
+    if (getrlimit(RLIMIT_NOFILE, &rl)) exit(6);
+    for (int fd = 0; fd < 1024; fd++) if (fcntl(fd, F_GETFD) >= 0) top = fd;
+    rl.rlim_cur = top + 5;
+    if (setrlimit(RLIMIT_NOFILE, &rl)) exit(6);
+    for (int f; nf < max && (f = open("/dev/null", O_RDONLY)) >= 0;) fill[nf++] = f;
+    return nf;
 }
 
 static int sock_live(int fd)
@@ -284,6 +300,7 @@ int main(int argc, char **argv)
     if (!strcmp(c, "export")) return exports(0);
     if (!strcmp(c, "export-denied")) return exports(1);
     char before[MAX_FDS], made[MAX_FDS];
+    int base_fds = count_fds();  /* before any context (deniedcycle) */
     fd_kinds(before);
     int many = !strncmp(c, "many:", 5) ? atoi(c + 5) : 1;
     void **l = list(NULL), *ctx = NULL;
@@ -360,15 +377,46 @@ int main(int argc, char **argv)
         ssize_t k = readlink(p, l, sizeof(l) - 1);
         printf("app_file_live=%d\n", k > 0 && (l[k] = 0, !strcmp(l, want)));
         return 0;
+    } else if (!strcmp(c, "emfileclose") || !strcmp(c, "emfilerelease")) {
+        /* The fd table is full when NCCL closes its device, or between
+         * quiesce and "release" (kcmp allowed): the library's copies must
+         * still close, and "release" must not doom the process. */
+        int (*fence)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_fence");
+        int (*suspend)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_suspend");
+        int (*doomed)(void) = (int (*)(void))dlsym(h, "nvsnap_ibv_doomed");
+        char r[256];
+        int fill[16], fo = c[5] == 'r' ? fence && fence(r, sizeof(r)) == 0 : 1;
+        if (!suspend || !doomed) return 4;
+        int nf = fill_fds(fill, 16), so = 1;
+        if (c[5] == 'r') so = suspend(r, sizeof(r)) == 0;
+        else closedev(ctx);
+        for (int i = 0; i < nf; i++) close(fill[i]);
+        printf("fence_ok=%d suspend_ok=%d doomed=%d rdma_left=%d devices_open=%d\n", fo, so, doomed(), rdma_open(),
+               live());
+        return 0;
+    } else if (!strcmp(c, "dupat")) {
+        /* The app closes the library's copy of NCCL's device file, then
+         * dups NCCL's file for its own use: the dup lands at the copy's
+         * number, the same open file. NCCL then closes its device. */
+        int pin = nth_dev_fd(fds, 1);
+        if (pin < 0) return 5;
+        close(pin);
+        int mine = dup(nccl);
+        if (mine != pin) return 5;
+        closedev(ctx);
+        printf("app_dup_live=%d\n", fcntl(mine, F_GETFD) >= 0);
+        return 0;
     } else if (!strcmp(c, "deniedcycle")) {
         /* kcmp denied; NCCL opens and closes its device ten times, nothing
          * reused behind the library: no file may be left behind. */
         deny_kcmp();
-        closedev(ctx);
-        int n0 = count_fds();
+        if (closedev(ctx)) return 5;
         for (int i = 0; i < 10; i++)
             if (!(ctx = opendev(l[0])) || closedev(ctx)) return 5;
-        printf("leaked=%d devices_open=%d\n", count_fds() - n0, live());
+        char rep[GPUSHARE_REPLY_MAX];
+        do_quiesce(rep, sizeof(rep));
+        printf("leaked=%d devices_open=%d rdma_open=%d quiesce_rdma=%d\n", count_fds() - base_fds, live(),
+               rdma_open(), !!strstr(rep, "outside NCCL's verbs library"));
         return 0;
     } else if (!strcmp(c, "epollpin")) {
         /* NCCL's event file is closed behind the library and its number
@@ -377,8 +425,9 @@ int main(int argc, char **argv)
          * then closes its device: the epoll must stay open. */
         int v[MAX_FDS], k = fds(v, MAX_FDS);
         if (k < 4) return 5;
-        int ev = v[2], evpin = v[3], ep = epoll_create1(0);
-        if (ep < 0) return 6;
+        int ev = v[2], evpin = v[3], ep = epoll_create1(0), efd = eventfd(0, EFD_CLOEXEC);
+        struct epoll_event e = { .events = EPOLLIN, .data.u64 = 0x5eed };
+        if (ep < 0 || efd < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, efd, &e)) return 6;
         close(ev);
         sock_at(ev);
         close(evpin);
@@ -388,7 +437,12 @@ int main(int argc, char **argv)
         char p[64], lk[512];
         snprintf(p, sizeof(p), "/proc/self/fd/%d", evpin);
         ssize_t n = readlink(p, lk, sizeof(lk) - 1);
-        printf("epoll_live=%d\n", n > 0 && (lk[n] = 0, !strcmp(lk, "anon_inode:[eventpoll]")));
+        uint64_t one = 1;
+        struct epoll_event got = { 0 };
+        int delivered = write(efd, &one, sizeof(one)) == sizeof(one) && epoll_wait(evpin, &got, 1, 1000) == 1 &&
+                        got.data.u64 == 0x5eed;
+        printf("epoll_live=%d epoll_delivers=%d\n", n > 0 && (lk[n] = 0, !strcmp(lk, "anon_inode:[eventpoll]")),
+               delivered);
         return 0;
     } else if (!strcmp(c, "bothsock")) {
         /* NCCL's device file and the library's copy of it both closed
@@ -592,7 +646,32 @@ class RdmaFdReuse(unittest.TestCase):
         # device context alive. The copy is proven by the library's own
         # mark on its open file, not by kcmp (invariants 7, 8).
         out = self.probe("deniedcycle")
-        self.assertEqual((out["leaked"], out["devices_open"]), ("0", "0"), out)
+        self.assertEqual((out["leaked"], out["devices_open"], out["rdma_open"]), ("0", "0", "0"),
+                         "not back to the baseline fd count: %s" % out)
+        self.assertEqual(out["quiesce_rdma"], "0", "quiesce counted foreign RDMA files: %s" % out)
+
+    def test_full_fd_table_at_close_still_closes_the_copies(self):
+        # With the fd table full, fdinfo cannot be opened to read the mark:
+        # before, the copies were taken for not ours and leaked (keeping the
+        # device context alive). Cannot tell falls back to kcmp.
+        out = self.probe("emfileclose")
+        self.assertEqual((out["rdma_left"], out["devices_open"]), ("0", "0"), out)
+
+    def test_full_fd_table_between_quiesce_and_release_does_not_doom(self):
+        # The same between quiesce and "release": the release must neither
+        # doom the process nor leave the copies open (before, both copies
+        # were taken for not ours and leaked).
+        out = self.probe("emfilerelease")
+        self.assertEqual((out["fence_ok"], out["suspend_ok"], out["doomed"]), ("1", "1", "0"), out)
+        self.assertEqual((out["rdma_left"], out["devices_open"]), ("0", "0"), out)
+
+    def test_apps_dup_at_the_copys_number_is_never_closed(self):
+        # Hostile app: it closes the library's copy and dups NCCL's file,
+        # getting the copy's number: the same open file, so the mark (and
+        # kcmp) match. The copy was made close-on-exec and dup clears it:
+        # before, ibv_close_device closed the app's fd (invariant 8).
+        out = self.probe("dupat")
+        self.assertEqual(out["app_dup_live"], "1", "ibv_close_device closed the app's dup: %s" % out)
 
     def test_epoll_at_the_event_files_copy_is_never_closed(self):
         # Hostile app: NCCL's event file is replaced by a socket and the
@@ -600,7 +679,8 @@ class RdmaFdReuse(unittest.TestCase):
         # the same st_dev/st_ino, so the inode check passed and
         # ibv_close_device closed the app's epoll (invariants 8, 9).
         out = self.probe("epollpin")
-        self.assertEqual(out["epoll_live"], "1", "ibv_close_device closed the app's epoll: %s" % out)
+        self.assertEqual((out["epoll_live"], out["epoll_delivers"]), ("1", "1"),
+                         "ibv_close_device closed the app's epoll: %s" % out)
 
     def test_sockets_at_both_numbers_refuse_at_quiesce_not_after_the_fence(self):
         # Hostile app: NCCL's device file and the library's copy of it are
