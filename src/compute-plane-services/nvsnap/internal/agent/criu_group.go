@@ -1465,6 +1465,13 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 		if prev, err = cms.Get(ctx, record.Name, metav1.GetOptions{}); err != nil {
 			return nil, err
 		}
+		if c.verifyEnded(ctx, prev.Data) {
+			// The abandonment was not written (abandonVerify logged why):
+			// taking the record over now would spend the attempt it gives
+			// back and leave it uncounted. The next attempt or sweep
+			// abandons it, then claims it.
+			return nil, nil
+		}
 	}
 	replace := false
 	if !c.groupRecaptures(ctx, prev.Data) && !c.a.structuralRefusalLifted(key, prev.Data) {

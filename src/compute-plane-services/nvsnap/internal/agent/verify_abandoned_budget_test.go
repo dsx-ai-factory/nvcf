@@ -13,6 +13,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -125,6 +126,48 @@ func TestAbandonedVerify_NewInstanceCapturesAtLastAttempt(t *testing.T) {
 			}
 			if claimed.Data["captures"] != strconv.Itoa(criuGroupMaxCaptures+1) || claimed.Data[groupAbandonedCapturesKey] != "1" {
 				t.Errorf("record = %v, want captures %d with 1 abandoned", claimed.Data, criuGroupMaxCaptures+1)
+			}
+		})
+	}
+}
+
+// A claim that finds a verification ended with its namespace abandons it
+// first, so the attempt is given back and the abandonment counted. When
+// that write fails (a transient API error), the claim does not take the
+// record over anyway: that would spend the attempt the abandonment gives
+// back, and leave the abandonment uncounted. It leaves the record for the
+// next attempt or sweep, which abandons it and then claims it.
+func TestAbandonedVerify_ClaimWaitsWhenTheAbandonWriteFails(t *testing.T) {
+	for _, v2 := range []bool{true, false} {
+		t.Run(fmt.Sprintf("v2=%v", v2), func(t *testing.T) {
+			b := newAbandonBed(t, fmt.Sprintf("GB300-abandon-write-%v", v2))
+			ctx := context.Background()
+			key := b.key()
+			b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
+			b.record(t, key, v2, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-old",
+				"captures": "1", "startedAt": "2026-12-01T09:30:00Z"})
+			kc := b.c.a.kubeClient.(*fake.Clientset)
+			failed := false
+			kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if failed {
+					return false, nil, nil
+				}
+				failed = true
+				return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+			})
+			claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+			if err != nil || claimed != nil {
+				t.Fatalf("claim with the abandon write failed = %v, %v; want no claim", claimed, err)
+			}
+			if d := b.get(t, key); d["state"] != criuGroupStateVerifying || d["captures"] != "1" || d[groupAbandonedCapturesKey] != "" {
+				t.Fatalf("the record changed although its abandonment was not written: %v", d)
+			}
+			claimed, err = b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+			if err != nil || claimed == nil {
+				t.Fatalf("claim once the write succeeds = %v, %v; want the record taken over", claimed, err)
+			}
+			if claimed.Data["captures"] != "2" || claimed.Data[groupAbandonedCapturesKey] != "1" {
+				t.Errorf("record = %v, want captures 2 with 1 abandoned", claimed.Data)
 			}
 		})
 	}
