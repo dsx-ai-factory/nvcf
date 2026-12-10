@@ -18,20 +18,29 @@ SPDX-License-Identifier: Apache-2.0
  * libraries make with dlsym on a handle, and it changes nothing those calls
  * return but a pointer to a function that calls the one asked for:
  *
- * - GIN and RMA plugin contexts. A lookup of ncclGinPlugin_v13 or v14 gets
- *   a copy of the plugin's table. Each of its functions calls the plugin's
- *   current entry (an entry the plugin fills in or clears later is filled
- *   in or cleared in the copy at the next call, and as each call returns:
- *   NCCL calls devices right after init, which may fill it in);
- *   createContext and destroyContext also count live contexts. A table
- *   looked up under another version (or role) gets a copy of its own. NCCL's RMA loader looks
- *   ncclGinPlugin_v13 up right after ncclRmaPlugin_v13 is not found on the
- *   same handle (NCCL 2.31 src/plugin/rma/rma_v13.cc): that lookup gets a
- *   copy of its own, counted as RMA. A table of another version, or more
- *   loaded tables than slots, is handed out as it is and refuses every
- *   capture (its contexts cannot be counted). A slot whose contexts are all
- *   destroyed and whose plugin is unloaded is used again, only if no other
- *   lookup took it meanwhile (its generation).
+ * - GIN and RMA plugin contexts. NCCL names each table ncclGinPlugin_vN or
+ *   ncclRmaPlugin_vN (N its version: NCCL 2.31 looks GIN v14 and v13 up,
+ *   and RMA v15, v14 and v13; ncclRma_v13_t is ncclGin_v13_t). A lookup of
+ *   a version whose table this library knows gets a copy of the plugin's
+ *   table. Each of its functions calls the plugin's current entry (an
+ *   entry the plugin fills in or clears later is filled in or cleared in
+ *   the copy at the next call, and as each call returns: NCCL calls
+ *   devices right after init, which may fill it in); createContext and
+ *   destroyContext also count live contexts, and one under way counts. A
+ *   table looked up under another version (or role) gets a copy of its
+ *   own. NCCL's RMA loader looks ncclGinPlugin_v13 up right after
+ *   ncclRmaPlugin_v13 is not found on the same handle (NCCL 2.31
+ *   src/plugin/rma/rma_v13.cc): that lookup gets a copy of its own,
+ *   counted as RMA. Any other name of either form (a version not known
+ *   here: a later NCCL's), or more loaded tables than slots, is handed out
+ *   as it is and refuses every capture by name (its contexts cannot be
+ *   counted). A slot whose contexts are all destroyed and whose plugin is
+ *   unloaded is used again, only if no other lookup took it meanwhile (its
+ *   generation).
+ *   From a "quiesce" that drained (the memory gate closed) until the gates
+ *   open again, a createContext waits before it reaches the plugin: no
+ *   context is made while the process is quiesced or released. One under
+ *   way when the gate closed refuses that "quiesce" (and "release").
  * - GIN in NCCL's own GDAKI backend. Its DOCA layer (src/transport/net_ib/
  *   gdaki/doca-gpunetio, built with DOCA_VERBS_USE_NET_WRAPPER) dlopens
  *   libmlx5 and looks mlx5dv_devx_obj_create and _destroy up with dlsym;
@@ -59,7 +68,7 @@ SPDX-License-Identifier: Apache-2.0
 #define USERS_PATH 256
 #define NCCL_SLOTS 4
 #define NCCL_NAME 64
-#define GIN_MAX_PTRS 21 /* ncclGin_v13_t; ncclGin_v14_t has 17 */
+#define GIN_MAX_PTRS 21 /* ncclGin_v13_t, ncclRma_v14_t, _v15_t; ncclGin_v14_t has 17 */
 #define NCCL_INTERNAL_ERROR 3
 
 typedef int nres; /* ncclResult_t */
@@ -68,16 +77,24 @@ typedef int nres; /* ncclResult_t */
 static pthread_mutex_t nccl_mu = PTHREAD_MUTEX_INITIALIZER;
 
 enum { ROLE_GIN, ROLE_RMA };
+/* The tables known here: ncclGin_v13_t (also ncclRma_v13_t), ncclGin_v14_t,
+ * ncclRma_v14_t, ncclRma_v15_t (src/include/plugin/gin, rma). */
+enum { LAY_GIN13, LAY_GIN14, LAY_RMA14, LAY_RMA15, N_LAYS };
+static const struct layout {
+    int np, ci, di; /* entries; createContext's, destroyContext's */
+} lays[N_LAYS] = { { 21, 6, 10 }, { 17, 7, 11 }, { 21, 6, 10 }, { 21, 6, 10 } };
 static struct gin_table {
     const void *orig;         /* the plugin's table */
     void *copy[GIN_MAX_PTRS]; /* what NCCL gets */
-    int ver, np, ci, di, role, used;
-    unsigned gen; /* times the slot was taken */
-    long live;    /* contexts created and not destroyed */
-    int type;  /* netDeviceType of the last one, -1 none */
+    int lay, np, ci, di, role, used;
+    unsigned gen;  /* times the slot was taken */
+    long live;     /* contexts created and not destroyed */
+    long creating; /* createContext calls under way (atomic) */
+    int type;      /* netDeviceType of the last one, -1 none */
 } gins[NCCL_SLOTS];
-/* A table whose contexts are not counted: "NAME (SYMBOL)". */
+/* A table whose contexts are not counted: "NAME (SYMBOL)", and its role. */
 static char gin_uncounted[NCCL_NAME + 32];
+static int gin_uncounted_role;
 
 static struct net_plugin {
     const void *orig;
@@ -99,20 +116,56 @@ static void *gin_cur(int s, int i)
 
 static void gin_sync(int s);
 
+/* A createContext starts: counted as under way, unless the memory gate is
+ * closed ("quiesce" drained, and the gates have not opened since), when it
+ * waits for them to open. Counted before the gate is looked at, and the
+ * gate closed before "quiesce" counts: either this sees it closed, or
+ * "quiesce" sees this under way (gin_refuse). */
+static void gin_create_enter(int s)
+{
+    for (;;) {
+        __atomic_add_fetch(&gins[s].creating, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) return;
+        __atomic_sub_fetch(&gins[s].creating, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&gate_mu);
+        while (mgate.closed) pthread_cond_wait(&gate_cv, &gate_mu);
+        pthread_mutex_unlock(&gate_mu);
+    }
+}
+
+/* It returned r: under way no more, and live if it made one (both at once,
+ * for gin_refuse). */
+static void gin_create_exit(int s, nres r, int type)
+{
+    pthread_mutex_lock(&nccl_mu);
+    if (r == 0) {
+        gins[s].live++;
+        gins[s].type = type;
+    }
+    __atomic_sub_fetch(&gins[s].creating, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&nccl_mu);
+}
+
 static nres gin_create(int s, void *coll, void *cfg, void **ctx, void **dh)
 {
+    gin_create_enter(s);
     gin_sync(s);
     nres (*f)(void *, void *, void **, void **) = (nres(*)(void *, void *, void **, void **))gin_cur(s, gins[s].ci);
-    if (!f) return NCCL_INTERNAL_ERROR;
-    nres r = f(coll, cfg, ctx, dh);
+    nres r = f ? f(coll, cfg, ctx, dh) : NCCL_INTERNAL_ERROR;
     gin_sync(s);
-    if (r == 0) {
-        int t = dh && *dh ? *(const int *)*dh : -1; /* ncclNetDeviceHandle_v11_t.netDeviceType */
-        pthread_mutex_lock(&nccl_mu);
-        gins[s].live++;
-        gins[s].type = t;
-        pthread_mutex_unlock(&nccl_mu);
-    }
+    gin_create_exit(s, r, r == 0 && dh && *dh ? *(const int *)*dh : -1); /* ncclNetDeviceHandle_v11_t.netDeviceType */
+    return r;
+}
+
+/* ncclRma_v14_t and _v15_t: no device handle. */
+static nres gin_create3(int s, void *coll, void *cfg, void **ctx)
+{
+    gin_create_enter(s);
+    gin_sync(s);
+    nres (*f)(void *, void *, void **) = (nres(*)(void *, void *, void **))gin_cur(s, gins[s].ci);
+    nres r = f ? f(coll, cfg, ctx) : NCCL_INTERNAL_ERROR;
+    gin_sync(s);
+    gin_create_exit(s, r, -1);
     return r;
 }
 
@@ -132,7 +185,8 @@ static nres gin_destroy(int s, void *ctx)
 }
 
 /* One function per entry, per slot: the entry's own prototype
- * (src/include/plugin/gin/gin_v13.h, gin_v14.h), calling the plugin's
+ * (src/include/plugin/gin/gin_v13.h, gin_v14.h, rma/rma_v14.h,
+ * rma_v15.h; rma_v13.h is gin_v13.h), calling the plugin's
  * current entry. The copy follows the plugin's table again when the call
  * returns: NCCL calls an entry init filled in (devices) straight from the
  * copy, with no call through it in between. */
@@ -187,12 +241,58 @@ static nres gin_destroy(int s, void *ctx)
     X(s, 13, 18, (void *a), (a))                                                                             \
     X(s, 13, 19, (void *a, bool *b), (a, b))                                                                 \
     X(s, 13, 20, (void *a), (a))
+/* ncclRma_v14_t and _v15_t: alike but for iput, iputSignal and iget (v15
+ * adds optFlags). */
+#define RMA_COMMON(s, v, X)                                                                                  \
+    GIN_COMMON(s, v, X)                                                                                      \
+    X(s, v, 3, (int a, void *b), (a, b))                                                                     \
+    X(s, v, 4, (void *a, int b, void *c, void **d), (a, b, c, d))                                            \
+    X(s, v, 5, (void *a, void **b, int c, int d, void *e, void **g), (a, b, c, d, e, g))                     \
+    X(s, v, 7, (void *a, void *b, size_t c, int d, uint64_t e, void **g), (a, b, c, d, e, g))                \
+    X(s, v, 8, (void *a, void *b, size_t c, int d, uint64_t e, int g, uint64_t h, void **k),                 \
+      (a, b, c, d, e, g, h, k))                                                                              \
+    X(s, v, 9, (void *a, void *b), (a, b))                                                                   \
+    X(s, v, 11, (void *a), (a))                                                                              \
+    X(s, v, 12, (void *a), (a))                                                                              \
+    X(s, v, 16, (void *a, int b, void *c, uint32_t d, void **e), (a, b, c, d, e))                            \
+    X(s, v, 17, (void *a, void *b, int *c), (a, b, c))                                                       \
+    X(s, v, 18, (void *a), (a))                                                                              \
+    X(s, v, 19, (void *a, bool *b), (a, b))                                                                  \
+    X(s, v, 20, (void *a), (a))
+#define RMA_V14(s, X)                                                                                        \
+    RMA_COMMON(s, 24, X)                                                                                     \
+    X(s, 24, 13, (void *a, int b, uint64_t c, void *d, size_t e, uint64_t g, void *h, uint32_t k, void **l), \
+      (a, b, c, d, e, g, h, k, l))                                                                           \
+    X(s, 24, 14,                                                                                             \
+      (void *a, int b, uint64_t c, void *d, size_t e, uint64_t g, void *h, uint32_t k, uint64_t l, void *m,  \
+       uint64_t o, uint32_t q, bool r, void **t),                                                            \
+      (a, b, c, d, e, g, h, k, l, m, o, q, r, t))                                                            \
+    X(s, 24, 15, (void *a, int b, uint64_t c, void *d, size_t e, uint64_t g, void *h, uint32_t k, void **l), \
+      (a, b, c, d, e, g, h, k, l))
+#define RMA_V15(s, X)                                                                                        \
+    RMA_COMMON(s, 25, X)                                                                                     \
+    X(s, 25, 13,                                                                                             \
+      (void *a, int b, uint64_t c, void *d, size_t e, uint64_t g, void *h, uint32_t k, uint32_t l, void **m), \
+      (a, b, c, d, e, g, h, k, l, m))                                                                        \
+    X(s, 25, 14,                                                                                             \
+      (void *a, int b, uint64_t c, void *d, size_t e, uint64_t g, void *h, uint32_t k, uint64_t l, void *m,  \
+       uint64_t o, uint32_t q, bool r, uint32_t t, void **u),                                                \
+      (a, b, c, d, e, g, h, k, l, m, o, q, r, t, u))                                                         \
+    X(s, 25, 15,                                                                                             \
+      (void *a, int b, uint64_t c, void *d, size_t e, uint64_t g, void *h, uint32_t k, uint32_t l, void **m), \
+      (a, b, c, d, e, g, h, k, l, m))
 #define GIN_SLOT(s)                                                         \
     GIN_V14(s, GIN_FWD)                                                     \
     GIN_V13(s, GIN_FWD)                                                     \
+    RMA_V14(s, GIN_FWD)                                                     \
+    RMA_V15(s, GIN_FWD)                                                     \
     static nres gin_create_##s(void *c, void *g, void **x, void **h)        \
     {                                                                       \
         return gin_create(s, c, g, x, h);                                   \
+    }                                                                       \
+    static nres gin_create3_##s(void *c, void *g, void **x)                 \
+    {                                                                       \
+        return gin_create3(s, c, g, x);                                     \
     }                                                                       \
     static nres gin_destroy_##s(void *x) { return gin_destroy(s, x); }
 GIN_SLOT(0)
@@ -207,15 +307,33 @@ GIN_SLOT(3)
     { NULL, gin13_1_##s, gin13_2_##s, gin13_3_##s, gin13_4_##s, gin13_5_##s, gin_create_##s, gin13_7_##s,     \
       gin13_8_##s, gin13_9_##s, gin_destroy_##s, gin13_11_##s, gin13_12_##s, gin13_13_##s, gin13_14_##s,     \
       gin13_15_##s, gin13_16_##s, gin13_17_##s, gin13_18_##s, gin13_19_##s, gin13_20_##s }
+/* RMA v14 is "24" in the forwarders' names, v15 "25". */
+#define RMA_T(s, v)                                                                                             \
+    { NULL, gin##v##_1_##s, gin##v##_2_##s, gin##v##_3_##s, gin##v##_4_##s, gin##v##_5_##s, gin_create3_##s,  \
+      gin##v##_7_##s, gin##v##_8_##s, gin##v##_9_##s, gin_destroy_##s, gin##v##_11_##s, gin##v##_12_##s,      \
+      gin##v##_13_##s, gin##v##_14_##s, gin##v##_15_##s, gin##v##_16_##s, gin##v##_17_##s, gin##v##_18_##s,   \
+      gin##v##_19_##s, gin##v##_20_##s }
 static void *const gin14_stubs[NCCL_SLOTS][17] = { GIN_T14(0), GIN_T14(1), GIN_T14(2), GIN_T14(3) };
 static void *const gin13_stubs[NCCL_SLOTS][21] = { GIN_T13(0), GIN_T13(1), GIN_T13(2), GIN_T13(3) };
+static void *const rma14_stubs[NCCL_SLOTS][21] = { RMA_T(0, 24), RMA_T(1, 24), RMA_T(2, 24), RMA_T(3, 24) };
+static void *const rma15_stubs[NCCL_SLOTS][21] = { RMA_T(0, 25), RMA_T(1, 25), RMA_T(2, 25), RMA_T(3, 25) };
+
+static void *const *lay_stubs(int lay, int s)
+{
+    switch (lay) {
+    case LAY_GIN14: return gin14_stubs[s];
+    case LAY_RMA14: return rma14_stubs[s];
+    case LAY_RMA15: return rma15_stubs[s];
+    default: return gin13_stubs[s];
+    }
+}
 
 /* NCCL's copy follows the plugin's table: an entry the plugin has is ours,
  * one it has not is NULL, the name is its name. */
 static void gin_sync(int s)
 {
     struct gin_table *g = &gins[s];
-    void *const *stubs = g->ver == 14 ? gin14_stubs[s] : gin13_stubs[s];
+    void *const *stubs = lay_stubs(g->lay, s);
     __atomic_store_n(&g->copy[0], gin_cur(s, 0), __ATOMIC_RELAXED);
     for (int i = 1; i < g->np; i++) {
         void *want = gin_cur(s, i) ? stubs[i] : NULL;
@@ -234,15 +352,27 @@ static void nccl_miss(void *handle, const char *name)
     if (!strncmp(name, "nccl", 4)) rma_miss = strcmp(name, "ncclRmaPlugin_v13") ? NULL : handle;
 }
 
-/* ncclGinPlugin_vN on handle: the table NCCL is to use. A copy is the
- * table's at one version and role: the same address looked up at another
- * version (a plugin unloaded and another loaded where it was, or one table
- * exported under two names) gets a copy of its own, with that version's
- * entries; the other copy may still be in use, so it is not changed. */
-static void *gin_sym(void *handle, const char *name, void *real)
+/* N of a name "PREFIXN" (N digits only), else -1. */
+static int plugin_ver(const char *name, size_t prefix)
 {
-    int ver = atoi(name + sizeof("ncclGinPlugin_v") - 1);
-    int role = ver == 13 && rma_miss == handle ? ROLE_RMA : ROLE_GIN;
+    const char *p = name + prefix;
+    if (!*p || strlen(p) > 6 || strspn(p, "0123456789") != strlen(p)) return -1;
+    return atoi(p);
+}
+
+/* ncclGinPlugin_vN or ncclRmaPlugin_vN (rma) on handle: the table NCCL is
+ * to use. A copy is the table's at one layout and role: the same address
+ * looked up at another version (a plugin unloaded and another loaded where
+ * it was, or one table exported under two names) gets a copy of its own,
+ * with that version's entries; the other copy may still be in use, so it
+ * is not changed. A version not known here: handed out as it is, and every
+ * capture refused (nccl_refuse). */
+static void *gin_sym(void *handle, const char *name, void *real, int rma)
+{
+    int ver = plugin_ver(name, sizeof("ncclGinPlugin_v") - 1); /* as long as "ncclRmaPlugin_v" */
+    int role = rma || (ver == 13 && rma_miss == handle) ? ROLE_RMA : ROLE_GIN;
+    int lay = ver == 13 ? LAY_GIN13 : !rma && ver == 14 ? LAY_GIN14 : rma && ver == 14 ? LAY_RMA14
+            : rma && ver == 15 ? LAY_RMA15 : -1;
     rma_miss = NULL;
     void *out = real;
     for (;;) {
@@ -254,7 +384,8 @@ static void *gin_sym(void *handle, const char *name, void *real)
         unsigned gen[NCCL_SLOTS];
         for (int i = 0; i < NCCL_SLOTS; i++) {
             pthread_mutex_lock(&nccl_mu);
-            const void *o = gins[i].used && !gins[i].live ? gins[i].orig : NULL;
+            const void *o = gins[i].used && !gins[i].live && !__atomic_load_n(&gins[i].creating, __ATOMIC_SEQ_CST)
+                                ? gins[i].orig : NULL;
             gen[i] = gins[i].gen;
             pthread_mutex_unlock(&nccl_mu);
             Dl_info di;
@@ -263,11 +394,13 @@ static void *gin_sym(void *handle, const char *name, void *real)
         pthread_mutex_lock(&nccl_mu);
         int i = 0;
         while (i < NCCL_SLOTS &&
-               !(gins[i].used && gins[i].orig == real && gins[i].role == role && gins[i].ver == ver))
+               !(gins[i].used && gins[i].orig == real && gins[i].role == role && gins[i].lay == lay))
             i++;
         if (i < NCCL_SLOTS) out = gins[i].copy;
-        else if (ver == 13 || ver == 14) {
-            for (i = 0; i < NCCL_SLOTS && gins[i].used && !(stale[i] && !gins[i].live); i++) {}
+        else if (lay >= 0) {
+            for (i = 0; i < NCCL_SLOTS && gins[i].used &&
+                        !(stale[i] && !gins[i].live && !__atomic_load_n(&gins[i].creating, __ATOMIC_SEQ_CST));
+                 i++) {}
             if (i < NCCL_SLOTS && gins[i].used && gins[i].gen != gen[i]) {
                 /* Taken by another lookup since it was seen stale: it
                  * may already be that lookup's copy. Choose again. */
@@ -280,10 +413,10 @@ static void *gin_sym(void *handle, const char *name, void *real)
                 memset(g, 0, sizeof(*g));
                 g->gen = next;
                 g->orig = real;
-                g->ver = ver;
-                g->np = ver == 14 ? 17 : 21;
-                g->ci = ver == 14 ? 7 : 6;
-                g->di = ver == 14 ? 11 : 10;
+                g->lay = lay;
+                g->np = lays[lay].np;
+                g->ci = lays[lay].ci;
+                g->di = lays[lay].di;
                 g->role = role;
                 g->type = -1;
                 g->used = 1;
@@ -295,6 +428,7 @@ static void *gin_sym(void *handle, const char *name, void *real)
             char nm[NCCL_NAME];
             table_name(real, nm);
             snprintf(gin_uncounted, sizeof(gin_uncounted), "%s (%s)", nm, name);
+            gin_uncounted_role = role;
         }
         pthread_mutex_unlock(&nccl_mu);
         return out;
@@ -413,7 +547,8 @@ static void *nccl_sym(void *handle, const char *name, void *real)
 {
     if (!strcmp(name, "mlx5dv_devx_obj_create")) return devx_sym(devx_create_real, devx_creates, real);
     if (!strcmp(name, "mlx5dv_devx_obj_destroy")) return devx_sym(devx_destroy_real, devx_destroys, real);
-    if (!strncmp(name, "ncclGinPlugin_v", 15)) return gin_sym(handle, name, real);
+    if (!strncmp(name, "ncclGinPlugin_v", 15)) return gin_sym(handle, name, real, 0);
+    if (!strncmp(name, "ncclRmaPlugin_v", 15)) return gin_sym(handle, name, real, 1);
     rma_miss = NULL;
     if (!strncmp(name, "ncclNetPlugin_v", 15) || !strncmp(name, "ncclCollNetPlugin_v", 19)) net_note(real);
     return real;
@@ -492,27 +627,79 @@ static const char *gin_type(int t)
 
 #define GIN_TAIL "GPU kernels hold NIC queues and doorbells that no release can take back"
 
+/* Contexts of the GIN and RMA tables, live or under way, and the name of
+ * the first table with any (and its device type); the table whose contexts
+ * are not counted. No address is resolved: also with the state lock held. */
+struct gin_counts {
+    long gin, rma;
+    int type;
+    char gname[NCCL_NAME], rname[NCCL_NAME], unc[sizeof(gin_uncounted)];
+    int unc_role;
+};
+
+static void gin_count(struct gin_counts *c)
+{
+    memset(c, 0, sizeof(*c));
+    c->type = -1;
+    pthread_mutex_lock(&nccl_mu);
+    for (int i = 0; i < NCCL_SLOTS; i++) {
+        struct gin_table *g = &gins[i];
+        long k = g->live + __atomic_load_n(&g->creating, __ATOMIC_SEQ_CST);
+        if (!g->used || k <= 0) continue;
+        char *nm = g->role == ROLE_RMA ? c->rname : c->gname;
+        if (!nm[0]) {
+            table_name(g->orig, nm);
+            if (g->role == ROLE_GIN) c->type = g->type;
+        }
+        *(g->role == ROLE_RMA ? &c->rma : &c->gin) += k;
+    }
+    memcpy(c->unc, gin_uncounted, sizeof(c->unc));
+    c->unc_role = gin_uncounted_role;
+    pthread_mutex_unlock(&nccl_mu);
+}
+
+static void gin_refuse_gin(const struct gin_counts *c, char *reply, size_t n)
+{
+    snprintf(reply, n, "err NCCL GIN is in use (%ld device context(s), plugin %s, type %s): " GIN_TAIL, c->gin,
+             c->gname, gin_type(c->type));
+}
+
+static void gin_refuse_rma(const struct gin_counts *c, char *reply, size_t n)
+{
+    snprintf(reply, n, "err NCCL RMA is in use (%ld context(s), plugin %s): not releasable yet", c->rma, c->rname);
+}
+
+static void gin_refuse_unc(const struct gin_counts *c, char *reply, size_t n)
+{
+    const char *k = c->unc_role == ROLE_RMA ? "RMA" : "GIN";
+    snprintf(reply, n, "err NCCL %s plugin %s is loaded and its contexts are not counted: %s use cannot be ruled out",
+             k, c->unc, k);
+}
+
+/* GIN or RMA contexts live or under way, or a table not counted: 1, reply
+ * set. With the gates closed ("quiesce" after it drained, and "release"):
+ * no createContext starts while the memory gate is closed. */
+static int gin_refuse(char *reply, size_t n)
+{
+    struct gin_counts c;
+    gin_count(&c);
+    if (c.gin) gin_refuse_gin(&c, reply, n);
+    else if (c.rma) gin_refuse_rma(&c, reply, n);
+    else if (c.unc[0]) gin_refuse_unc(&c, reply, n);
+    else return 0;
+    return 1;
+}
+
 /* What no release can take back yet, by name. Outside the state lock (it
  * resolves addresses). 1, reply set. */
 static int nccl_refuse(char *reply, size_t n)
 {
-    long gin = 0, rma = 0;
-    int type = -1, nd, nn, uncounted;
-    char gname[NCCL_NAME] = "", rname[NCCL_NAME] = "", unc[sizeof(gin_uncounted)];
+    int nd, nn, uncounted;
+    struct gin_counts gc;
     struct net_plugin np[NCCL_SLOTS];
     struct devx_obj *dx = NULL;
+    gin_count(&gc);
     pthread_mutex_lock(&nccl_mu);
-    for (int i = 0; i < NCCL_SLOTS; i++) {
-        struct gin_table *g = &gins[i];
-        if (!g->used || g->live <= 0) continue;
-        char *nm = g->role == ROLE_RMA ? rname : gname;
-        if (!nm[0]) {
-            table_name(g->orig, nm);
-            if (g->role == ROLE_GIN) type = g->type;
-        }
-        *(g->role == ROLE_RMA ? &rma : &gin) += g->live;
-    }
-    memcpy(unc, gin_uncounted, sizeof(unc));
     nn = n_nets;
     memcpy(np, nets, sizeof(np));
     uncounted = devx_uncounted;
@@ -531,18 +718,15 @@ static int nccl_refuse(char *reply, size_t n)
         else if (!other++) snprintf(who, sizeof(who), "%s", *p ? p : "an object not known");
     }
     free(dx);
-    if (gin)
-        snprintf(reply, n, "err NCCL GIN is in use (%ld device context(s), plugin %s, type %s): " GIN_TAIL, gin, gname,
-                 gin_type(type));
+    if (gc.gin)
+        gin_refuse_gin(&gc, reply, n);
     else if (nccl_objs)
         snprintf(reply, n, "err NCCL GIN is in use (%d DEVX object(s), plugin NCCL built-in, type GDAKI): " GIN_TAIL,
                  nccl_objs);
-    else if (rma)
-        snprintf(reply, n, "err NCCL RMA is in use (%ld context(s), plugin %s): not releasable yet", rma, rname);
-    else if (unc[0])
-        snprintf(reply, n,
-                 "err NCCL GIN plugin %s is loaded and its contexts are not counted: GIN use cannot be ruled out",
-                 unc);
+    else if (gc.rma)
+        gin_refuse_rma(&gc, reply, n);
+    else if (gc.unc[0])
+        gin_refuse_unc(&gc, reply, n);
     else if (uncounted)
         snprintf(reply, n, "err DEVX objects made through dlsym are not all counted: GIN use cannot be ruled out");
     else {
@@ -598,7 +782,7 @@ static int doorbells_refuse(char *reply, size_t n)
 static void rdma_users_child(void)
 {
     pthread_mutex_init(&nccl_mu, NULL);
-    for (int i = 0; i < NCCL_SLOTS; i++) gins[i].live = 0;
+    for (int i = 0; i < NCCL_SLOTS; i++) gins[i].live = gins[i].creating = 0;
     n_devx_objs = 0;
 }
 

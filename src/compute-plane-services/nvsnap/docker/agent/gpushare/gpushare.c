@@ -1466,6 +1466,9 @@ static int rdma_files(int *open, int *mapped, int *devx, int nccl)
 static void rdma_owners(char *out, size_t n);
 static int nccl_refuse(char *reply, size_t n);
 static int doorbells_refuse(char *reply, size_t n);
+/* GIN or RMA plugin contexts live or under way (no address resolved: the
+ * state lock may be held). Reply set, 1. */
+static int gin_refuse(char *reply, size_t n);
 
 /* Hold launches, drain GPU work, and check that "release" can drop every
  * shared mapping. Separate from "release" so that a busy or refusing
@@ -1508,7 +1511,11 @@ static void do_quiesce(char *reply, size_t n)
         pthread_mutex_unlock(&mu);
         return;
     }
+    /* From here no GIN or RMA plugin context is made until the gates open
+     * (nvsnap_rdma_users.c, gin_create_enter): one made or under way since
+     * the check above refuses now, while the workload can run on. */
     reply[0] = 0;
+    gin_refuse(reply, n);
     for (int i = 0; i < n_imps; i++) {
         if (!imps[i].peer && !imps[i].released && imp_live(i)) resolve_import(&imps[i]);
         /* A multicast object the app joins is tracked as one (imp_to_mc):
@@ -1601,11 +1608,16 @@ static int void_export_copies(void)
     return nv;
 }
 
+/* The last "release" refused before it changed anything, as "err not
+ * quiesced" does: its lease stands. */
+static int release_untouched;
+
 /* args "<store> <ckpt-dir> [cache]": save the cuMemAlloc allocations to a
  * chunk store (see valloc_drop), with a copy in the node cache; NULL: to
  * host memory. */
 static void do_release(char *reply, size_t n, const char *args)
 {
+    release_untouched = 0;
     if (lock_ctl()) {
         snprintf(reply, n, "err busy (state lock)");
         /* After the fence, the other ranks release now: this one, which
@@ -1623,6 +1635,14 @@ static void do_release(char *reply, size_t n, const char *args)
     if (refuse_doomed(reply, n)) return;
     if (!gated) {
         snprintf(reply, n, "err not quiesced");
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    /* A GIN or RMA plugin context: none is made while the process is
+     * quiesced, and one under way refused the "quiesce"; checked again
+     * before anything goes. */
+    if (gin_refuse(reply, n)) {
+        release_untouched = 1;
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -2982,7 +3002,7 @@ static void serve(int s)
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
-     * (busy state lock, not quiesced): reopening the gates over memory that
+     * (busy state lock, not quiesced, a GIN or RMA context): reopening the gates over memory that
      * may be partly released could corrupt it. "resume" ends it once it
      * reopened the gates, or ("resume hold") left them for "open"; "open"
      * only once it opened them ("ok not held" opened nothing). If one fails
@@ -2990,7 +3010,7 @@ static void serve(int s)
      * "lease" and "resume hold lease" took their lease above, before
      * answering. */
     if (((!strcmp(buf, "release") || !strncmp(buf, "release ", 8)) && strcmp(rep, "err busy (state lock)") &&
-         strcmp(rep, "err not quiesced")) ||
+         strcmp(rep, "err not quiesced") && !release_untouched) ||
              (!strncmp(buf, "resume", 6) && strcmp(buf, "resume hold lease") && !strncmp(rep, "ok", 2)) ||
              (!strcmp(buf, "open") && !strcmp(rep, "ok opened"))) {
         lease_end();

@@ -13,7 +13,8 @@ event file; a signalfd stands for a DEVX event channel; a stub libcuda
 answers the driver calls, and cuLaunchKernel through the library's gate is
 the workload's progress. A fake NCCL loads a stub plugin "SPCX" (exporting
 ncclNetPlugin_v12, ncclGinPlugin_v14 "SPCX_GIN" with GDAKI contexts, and
-ncclGinPlugin_v13) as NCCL 2.31 does, and makes DEVX objects through a
+ncclGinPlugin_v13) and an RMA plugin (ncclRmaPlugin_v13 to v16, and
+ncclGinPlugin_v15) as NCCL 2.31 does, and makes DEVX objects through a
 fake libmlx5 as NCCL's DOCA layer does. The test checks that
 
   * the library defines no verbs function: with two copies of libibverbs
@@ -22,7 +23,13 @@ fake libmlx5 as NCCL's DOCA layer does. The test checks that
   * live GIN contexts refuse, naming the plugin and type; destroyed, they
     count 0 and only the net plugin's RDMA refuses; a plugin that holds no
     RDMA and no context is not refused;
-  * NCCL's RMA lookup of ncclGinPlugin_v13 is refused as RMA;
+  * NCCL's RMA lookup of ncclGinPlugin_v13 is refused as RMA, and so are
+    the tables NCCL looks up by RMA name, ncclRmaPlugin_v13, v14 and v15;
+  * a GIN or RMA table of a version the library does not know refuses
+    every capture by name;
+  * a context created after "quiesce" waits until the gates open (none is
+    made while quiesced or released); one under way at "quiesce" refuses
+    it; "release" refuses live contexts before anything goes;
   * the table NCCL gets follows a plugin that fills in an entry later, and
     one its init fills in, with no call through the table in between;
   * one table looked up as v14 and then as v13 gets a v13 copy of its own,
@@ -199,18 +206,20 @@ const struct net ncclNetPlugin_v12 = { "SPCX", init, fini };
 
 struct handle { int type, version; void *h; size_t size; int needs_proxy; };
 static struct handle gdaki = { 3, 1, NULL, 0, 0 };
-static int live;
+static int live, slow;
 static int create(void *coll, void *cfg, void **x, struct handle **dh)
 {
     (void)coll; (void)cfg;
+    while (__atomic_load_n(&slow, __ATOMIC_SEQ_CST)) usleep(1000); /* spcx_slow: a create under way */
     *x = malloc(1);
     *dh = &gdaki;
-    live++;
+    __atomic_add_fetch(&live, 1, __ATOMIC_SEQ_CST);
     return 0;
 }
-static int destroy(void *x) { free(x); live--; return 0; }
+static int destroy(void *x) { free(x); __atomic_sub_fetch(&live, 1, __ATOMIC_SEQ_CST); return 0; }
 static int query(void *x, int *e) { (void)x; *e = 0; return 0; }
-int spcx_live(void) { return live; }
+int spcx_live(void) { return __atomic_load_n(&live, __ATOMIC_SEQ_CST); }
+void spcx_slow(int on) { __atomic_store_n(&slow, on, __ATOMIC_SEQ_CST); }
 void *ncclGinPlugin_v14[17];
 /* devices is filled in by init, as a plugin may. */
 static int devices(int *n) { *n = 4; return 0; }
@@ -248,6 +257,40 @@ void *ncclGinPlugin_v14[21] = { "ALIAS_GIN", 0, 0, 0, 0, 0, (void *)create, (voi
 extern void *ncclGinPlugin_v13[21] __attribute__((alias("ncclGinPlugin_v14")));
 """
 
+# An RMA plugin exporting every table NCCL 2.31 looks up by its own name
+# (src/plugin/rma/rma_v1[345].cc), each named for its version, and tables
+# of versions this library does not know.
+RMAP = r"""
+#include <stdlib.h>
+struct handle { int type, version; void *h; size_t size; int needs_proxy; };
+static struct handle proxy = { 2, 1, NULL, 0, 0 };
+static int live;
+static int create4(void *coll, void *cfg, void **x, struct handle **dh)
+{
+    (void)coll; (void)cfg;
+    *x = malloc(1);
+    *dh = &proxy;
+    live++;
+    return 0;
+}
+static int create3(void *coll, void *cfg, void **x)
+{
+    (void)coll; (void)cfg;
+    *x = malloc(1);
+    live++;
+    return 0;
+}
+static int destroy(void *x) { free(x); live--; return 0; }
+int rmap_live(void) { return live; }
+/* ncclRma_v13_t is ncclGin_v13_t: createContext 6th (4 arguments), destroyContext 10th. */
+void *ncclRmaPlugin_v13[21] = { "RMA13", 0, 0, 0, 0, 0, (void *)create4, 0, 0, 0, (void *)destroy };
+/* ncclRma_v14_t and _v15_t: createContext 6th (3 arguments), destroyContext 10th. */
+void *ncclRmaPlugin_v14[21] = { "RMA14", 0, 0, 0, 0, 0, (void *)create3, 0, 0, 0, (void *)destroy };
+void *ncclRmaPlugin_v15[21] = { "RMA15", 0, 0, 0, 0, 0, (void *)create3, 0, 0, 0, (void *)destroy };
+void *ncclRmaPlugin_v16[21] = { "RMA16", 0, 0, 0, 0, 0, (void *)create3, 0, 0, 0, (void *)destroy };
+void *ncclGinPlugin_v15[21] = { "GIN15", 0, 0, 0, 0, 0, 0, (void *)create4, 0, 0, 0, (void *)destroy };
+"""
+
 # NCCL 2.31's lookups: the net plugin's table; GIN (v14); RMA
 # (ncclRmaPlugin_v13, then ncclGinPlugin_v13); its DOCA layer's libmlx5.
 NCCL = r"""
@@ -255,10 +298,11 @@ NCCL = r"""
 #include <stddef.h>
 struct net { const char *name; int (*init)(int, int); int (*fini)(void); };
 typedef int (*create_fn)(void *, void *, void **, void **);
+typedef int (*create3_fn)(void *, void *, void **);
 typedef int (*destroy_fn)(void *);
 static void *plugin, *ctxs[64], *objs[64];
 static void **gin;
-static int nctxs, nobjs, ci, di;
+static int nctxs, nobjs, ci, di, cargs = 4;
 static void *(*devx_create)(void *, const void *, size_t, void *, size_t);
 static int (*devx_destroy)(void *);
 
@@ -289,8 +333,19 @@ int nccl_contexts(int k)
 {
     void *dh;
     for (int i = 0; i < k; i++)
-        if (((create_fn)gin[ci])(NULL, NULL, &ctxs[nctxs++], &dh)) return -1;
+        if (cargs == 3 ? ((create3_fn)gin[ci])(NULL, NULL, &ctxs[nctxs++])
+                       : ((create_fn)gin[ci])(NULL, NULL, &ctxs[nctxs++], &dh))
+            return -1;
     return 0;
+}
+/* The table sym of the plugin at path, as NCCL looks a version up: its
+ * createContext (nargs arguments) at c, destroyContext at d. */
+void **nccl_table(const char *path, const char *sym, int c, int d, int nargs)
+{
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h || !(gin = dlsym(h, sym))) return NULL;
+    ci = c, di = d, cargs = nargs;
+    return gin;
 }
 int nccl_destroy_contexts(void)
 {
@@ -361,6 +416,17 @@ WORK = r"""
 static long ticks;
 static void *nccl;
 static char *tmp;
+static int bg_k, bg_done, bg_result;
+
+static void *sym(const char *n);
+static void *bg(void *a)  /* NCCL making contexts on a thread of its own */
+{
+    (void)a;
+    int r = ((int (*)(int))sym("nccl_contexts"))(bg_k);
+    __atomic_store_n(&bg_result, r, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&bg_done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
 
 static void *ticker(void *a)
 {
@@ -390,8 +456,8 @@ static void *own_sym(void *h, const char *n)  /* what the plugin has, past the l
 
 static void act(const char *a)
 {
-    char path[600];
-    int x, y;
+    char path[600], name[64];
+    int x, y, c, d;
     snprintf(path, sizeof(path), "%s/libnccl-net-spcx.so", tmp);
     if (sscanf(a, "net:%d:%d", &x, &y) == 2) {
         printf("net=%d\n", ((int (*)(const char *, int, int))sym("nccl_net"))(path, x, y));
@@ -401,6 +467,25 @@ static void act(const char *a)
         if (!t || !h) { printf("error=table\n"); exit(4); }
         printf("copied=%d\n", (void *)t != own_sym(h, a[0] == 'g' ? "ncclGinPlugin_v14" : "ncclGinPlugin_v13"));
         printf("contexts=%d\n", ((int (*)(int))sym("nccl_contexts"))(x));
+        printf("plugin_live=%d\n", ((int (*)(void))own_sym(h, "spcx_live"))());
+    } else if (sscanf(a, "sym:%63[^:]:%d:%d:%d:%d", name, &c, &d, &y, &x) == 5) {
+        snprintf(path, sizeof(path), "%s/libnccl-rma.so", tmp);
+        void **t = ((void **(*)(const char *, const char *, int, int, int))sym("nccl_table"))(path, name, c, d, y);
+        void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+        if (!t || !h) { printf("error=table\n"); exit(4); }
+        printf("copied=%d\n", (void *)t != own_sym(h, name));
+        printf("contexts=%d\n", ((int (*)(int))sym("nccl_contexts"))(x));
+        printf("rmap_live=%d\n", ((int (*)(void))own_sym(h, "rmap_live"))());
+    } else if (sscanf(a, "bgcontexts:%d", &x) == 1) {
+        pthread_t th;
+        bg_k = x;
+        printf("bgstarted=%d\n", pthread_create(&th, NULL, bg, NULL) == 0);
+    } else if (!strcmp(a, "bgstate") || sscanf(a, "spcxslow:%d", &x) == 1) {
+        void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+        if (!h) { printf("error=spcx\n"); exit(4); }
+        if (a[0] == 's') ((void (*)(int))own_sym(h, "spcx_slow"))(x);
+        printf("bg_done=%d\n", __atomic_load_n(&bg_done, __ATOMIC_SEQ_CST));
+        printf("bg_result=%d\n", __atomic_load_n(&bg_result, __ATOMIC_SEQ_CST));
         printf("plugin_live=%d\n", ((int (*)(void))own_sym(h, "spcx_live"))());
     } else if (!strcmp(a, "initfill")) {
         /* NCCL 2.31: init, then devices straight from the table. */
@@ -517,7 +602,7 @@ class Phase0(unittest.TestCase):
             with open(os.path.join(cls.ib, "uverbs%d" % i), "wb") as f:
                 f.write(b"\0" * 4096)
         for name, text in (("fake.c", FAKE), ("fake.map", FAKE_MAP), ("mlx5.c", MLX5), ("uct.c", UCT),
-                           ("spcx.c", SPCX), ("alias.c", ALIAS), ("nccl.c", NCCL), ("work.c", WORK),
+                           ("spcx.c", SPCX), ("alias.c", ALIAS), ("rmap.c", RMAP), ("nccl.c", NCCL), ("work.c", WORK),
                            ("stub.c", STUB)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
@@ -544,6 +629,7 @@ class Phase0(unittest.TestCase):
         cc("-shared", "-fPIC", "-o", spcx, os.path.join(t, "spcx.c"),
            "-L" + sysdir, "-l:libibverbs.so.1", "-Wl,-rpath," + sysdir)
         cc("-shared", "-fPIC", "-o", os.path.join(t, "libnccl-gin-alias.so"), os.path.join(t, "alias.c"))
+        cc("-shared", "-fPIC", "-o", os.path.join(t, "libnccl-rma.so"), os.path.join(t, "rmap.c"))
         for i in range(6):  # copies, each loaded at an address of its own
             os.mkdir(os.path.join(t, "spcx%d" % i))
             shutil.copy(spcx, os.path.join(t, "spcx%d" % i, "libnccl-net-spcx.so"))
@@ -653,6 +739,79 @@ class Phase0(unittest.TestCase):
         out = self.start("rma:2")
         self.assertEqual((out["copied"], out["plugin_live"]), ("1", "2"), out)
         self.assertEqual(self.quiesce(), "err NCCL RMA is in use (2 context(s), plugin SPCX_GIN): not releasable yet")
+
+    def test_every_rma_version_nccl_looks_up_is_counted(self):
+        # NCCL 2.31 looks ncclRmaPlugin_v15, _v14 and _v13 up by name; only
+        # a plugin without any of them reaches the ncclGinPlugin_v13 fallback.
+        for symbol, name, nargs in (("ncclRmaPlugin_v13", "RMA13", 4), ("ncclRmaPlugin_v14", "RMA14", 3),
+                                    ("ncclRmaPlugin_v15", "RMA15", 3)):
+            with self.subTest(symbol=symbol):
+                out = self.start("sym:%s:6:10:%d:2" % (symbol, nargs))
+                self.assertEqual((out["contexts"], out["rmap_live"]), ("0", "2"), out)
+                self.assertEqual(self.quiesce(),
+                                 "err NCCL RMA is in use (2 context(s), plugin %s): not releasable yet" % name)
+                self.assertEqual(out["copied"], "1", out)
+                self.assertEqual(self.send("do gindestroy")["destroyed"], "0")
+                self.assertEqual(self.quiesce(), "ok quiesced")
+
+    def test_gin_or_rma_table_of_an_unknown_version_refuses_every_capture(self):
+        for symbol, name, kind in (("ncclRmaPlugin_v16", "RMA16", "RMA"), ("ncclGinPlugin_v15", "GIN15", "GIN")):
+            with self.subTest(symbol=symbol):
+                out = self.start("sym:%s:6:10:3:0" % symbol)
+                self.assertEqual((out["copied"], out["rmap_live"]), ("0", "0"), out)
+                self.assertEqual(self.quiesce(), "err NCCL %s plugin %s (%s) is loaded and its contexts are not "
+                                 "counted: %s use cannot be ruled out" % (kind, name, symbol, kind))
+
+    def test_context_created_after_quiesce_waits_for_resume(self):
+        out = self.start("gin:0")
+        self.assertEqual(out["plugin_live"], "0", out)
+        self.assertEqual(self.quiesce(), "ok quiesced")
+        self.assertEqual(self.send("do bgcontexts:2")["bgstarted"], "1")
+        time.sleep(0.5)
+        out = self.send("do bgstate")
+        self.assertEqual((out["bg_done"], out["plugin_live"]), ("0", "0"), "a context was made after quiesce: %s" % out)
+        rel = self.ctl("release")
+        self.assertTrue(rel.startswith("ok released "), rel)
+        out = self.send("do bgstate")
+        self.assertEqual((out["bg_done"], out["plugin_live"]), ("0", "0"), "a context was made after release: %s" % out)
+        for cmd in ("load", "remap", "resume"):  # the rollback the tool sends
+            rep = self.ctl(cmd)
+            self.assertTrue(rep.startswith("ok"), "%s: %s" % (cmd, rep))
+        for _ in range(300):
+            out = self.send("do bgstate")
+            if out["bg_done"] == "1":
+                break
+            time.sleep(0.01)
+        self.assertEqual((out["bg_done"], out["bg_result"], out["plugin_live"]), ("1", "0", "2"), out)
+        self.assertEqual(self.quiesce(), GIN_TEXT % 2)
+
+    def test_release_refuses_live_contexts_before_anything_goes(self):
+        # "hold" closes the launch gate alone (a release takes it as
+        # quiesced); the contexts made before it refuse the release.
+        self.start("gin:2")
+        rep = self.ctl("hold")
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertEqual(self.ctl("release"), GIN_TEXT % 2)
+        rep = self.ctl("resume")
+        self.assertTrue(rep.startswith("ok"), rep)
+        t0 = self.ticks()
+        time.sleep(0.1)
+        self.assertGreater(self.ticks(), t0 + 10, "launches stopped after the refused release")
+
+    def test_context_under_way_at_quiesce_is_refused(self):
+        self.start("gin:0")
+        self.send("do spcxslow:1")
+        self.assertEqual(self.send("do bgcontexts:1")["bgstarted"], "1")
+        time.sleep(0.2)
+        self.assertEqual(self.quiesce(), "err NCCL GIN is in use (1 device context(s), plugin SPCX_GIN, type unknown): "
+                         "GPU kernels hold NIC queues and doorbells that no release can take back")
+        self.send("do spcxslow:0")
+        for _ in range(300):
+            out = self.send("do bgstate")
+            if out["bg_done"] == "1":
+                break
+            time.sleep(0.01)
+        self.assertEqual((out["bg_done"], out["bg_result"], out["plugin_live"]), ("1", "0", "1"), out)
 
     def test_table_follows_an_entry_the_plugin_fills_in(self):
         out = self.start("patch")

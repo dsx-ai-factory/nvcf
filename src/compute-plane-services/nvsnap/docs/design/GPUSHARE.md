@@ -592,18 +592,27 @@ workload runs on unchanged and the capture rolls back cold. gpushare sees
 them through the lookups NCCL makes with `dlsym` on a handle, and hands
 back only functions that call the ones asked for:
 
-- GIN contexts of a plugin: a lookup of `ncclGinPlugin_v13` or `v14` gets a
-  copy of the plugin's table whose entries call the plugin's current ones
+- GIN and RMA contexts of a plugin: NCCL names each table
+  `ncclGinPlugin_vN` or `ncclRmaPlugin_vN` (NCCL 2.31 looks GIN v14 and v13
+  up, and RMA v15, v14 and v13). A lookup of a version gpushare knows gets
+  a copy of the plugin's table whose entries call the plugin's current ones
   (an entry the plugin fills in later appears at the next call, and as
   each call returns: NCCL calls `devices` straight after `init`, which may
   fill it in); `createContext` and `destroyContext` also count live
-  contexts. One table looked up at two versions gets a copy for each. `err NCCL
-  GIN is in use (2 device context(s), plugin SPCX_GIN, type GDAKI): GPU
-  kernels hold NIC queues and doorbells that no release can take back`.
-  NCCL's RMA loader looks `ncclGinPlugin_v13` up after `ncclRmaPlugin_v13`
-  is not found (NCCL 2.31 `rma_v13.cc`): `err NCCL RMA is in use (...)`. A
-  GIN table of another version, or more tables than slots, refuses every
-  capture.
+  contexts, and one under way counts. One table looked up at two versions
+  gets a copy for each. `err NCCL GIN is in use (2 device context(s),
+  plugin SPCX_GIN, type GDAKI): GPU kernels hold NIC queues and doorbells
+  that no release can take back`. An `ncclRmaPlugin_v*` table, and
+  `ncclGinPlugin_v13` looked up after `ncclRmaPlugin_v13` is not found
+  (NCCL 2.31 `rma_v13.cc`), count as RMA: `err NCCL RMA is in use (...)`.
+  Any other version of either name (a later NCCL's), or more tables than
+  slots, is handed out unchanged and refuses every capture: `err NCCL RMA
+  plugin X (ncclRmaPlugin_v16) is loaded and its contexts are not counted:
+  RMA use cannot be ruled out`. Once `quiesce` has drained (the memory gate
+  closed), a `createContext` waits, before it reaches the plugin, until the
+  gates open again (`resume`, or a refusal): no context is made while the
+  process is quiesced or released. One under way when the gate closed
+  refuses that `quiesce`, and `release` checks again before anything goes.
 - GIN of NCCL's own GDAKI backend: its DOCA layer dlopens libmlx5 and looks
   up `mlx5dv_devx_obj_create`/`_destroy`; its queue pairs and completion
   queues are DEVX objects, and nothing else in NCCL makes them. gpushare
