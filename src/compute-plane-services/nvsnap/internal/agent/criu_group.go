@@ -21,6 +21,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1583,16 +1584,91 @@ var groupRecordWriteTimeout = 10 * time.Second
 // its caller logs it. Unmeasured.
 var groupRecordRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, time.Minute}
 
+// groupWritePrefix keys the writes updateGroupRecord made to a group
+// record: groupWritePrefix + a token drawn for one call, valued with when
+// it was written (Unix seconds). An update the API server committed but
+// whose reply was lost (a timeout) is tried again; the retry finds its
+// token and leaves the record as it is, so a change that counts (a failed
+// restore, a stall, a GPU fault) is counted once per call, not once per
+// attempt.
+const groupWritePrefix = "write."
+
+// groupWriteKeep bounds the tokens a record keeps: those of the last
+// groupWriteKeep writes, and of none older than groupWriteTTL. A token is
+// needed only while its call retries (groupRecordRetry.total, a minute);
+// the TTL adds room for the clocks of the agents that write the record to
+// differ, and the count for tens of agents writing one record at once.
+// Unmeasured.
+const groupWriteKeep = 128
+
+var groupWriteTTL = 10 * time.Minute
+
+// newGroupWriteToken draws a token for one updateGroupRecord call.
+func newGroupWriteToken() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// noteGroupWrite records token on group record d, and drops the tokens
+// past groupWriteKeep and groupWriteTTL.
+func noteGroupWrite(d map[string]string, token string, now time.Time) {
+	ttl := max(groupWriteTTL, groupRecordRetry.total+2*groupRecordWriteTimeout)
+	type write struct {
+		key string
+		at  int64
+	}
+	var kept []write
+	for k, v := range d {
+		if !strings.HasPrefix(k, groupWritePrefix) {
+			continue
+		}
+		at, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || now.Sub(time.Unix(at, 0)) > ttl {
+			delete(d, k)
+			continue
+		}
+		kept = append(kept, write{k, at})
+	}
+	if len(kept) >= groupWriteKeep {
+		slices.SortFunc(kept, func(a, b write) int {
+			if a.at != b.at {
+				return int(a.at - b.at)
+			}
+			return strings.Compare(a.key, b.key)
+		})
+		for _, w := range kept[:len(kept)-groupWriteKeep+1] {
+			delete(d, w.key)
+		}
+	}
+	d[groupWritePrefix+token] = strconv.FormatInt(now.Unix(), 10)
+}
+
 // updateGroupRecord applies change to the group record of key; change
 // returns false to leave the record as it is. Each attempt is bounded by
 // groupRecordWriteTimeout; one that fails on an error the API server may
-// not give again is retried within groupRecordRetry.
+// not give again is retried within groupRecordRetry. The change is applied
+// at most once: its write carries a token (groupWritePrefix), and an
+// attempt that finds it in the record, written by an earlier attempt whose
+// reply was lost, does not apply it again. change's own results (variables
+// it sets) are then those of the call that was written.
 func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, change func(map[string]string) bool) error {
+	token := newGroupWriteToken()
+	once := func(d map[string]string) bool {
+		if _, written := d[groupWritePrefix+token]; written {
+			return false
+		}
+		if !change(d) {
+			return false
+		}
+		noteGroupWrite(d, token, time.Now())
+		return true
+	}
 	var final error
 	err := retryUntil(ctx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
 		actx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
 		defer cancel()
-		err := c.updateGroupRecordOnce(actx, key, change)
+		err := c.updateGroupRecordOnce(actx, key, once)
 		if err == nil || !retriableAPIError(err) {
 			final = err
 			return true, nil

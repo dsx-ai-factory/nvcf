@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8stesting "k8s.io/client-go/testing"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1043,6 +1044,84 @@ func TestUpdateGroupRecordRetriesAStalledWrite(t *testing.T) {
 	err = c.updateGroupRecord(ctx, "gone", func(map[string]string) bool { return true })
 	if !apierrors.IsNotFound(err) || kc.gets != 1 {
 		t.Errorf("a missing record: err %v after %d reads, want NotFound after 1", err, kc.gets)
+	}
+}
+
+// A failed restore is counted once however many times its write is tried:
+// an update the API server committed but whose reply timed out is tried
+// again, and the retry finds its own write in the record instead of
+// counting the same failure again. The API server commits and times out
+// the first two updates; counted per attempt, they and the third update
+// would cost a verified capture all its criuGroupMaxRestoreFailures.
+func TestFailedRestoreCountedOnceAcrossCommittedTimeouts(t *testing.T) {
+	oldT, oldR := groupRecordWriteTimeout, groupRecordRetry
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Nanosecond, time.Nanosecond, time.Hour
+	t.Cleanup(func() { groupRecordWriteTimeout, groupRecordRetry = oldT, oldR })
+	ctx := context.Background()
+	const id = "abc__20261008-101010"
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": criuGroupStateComplete, "checkpoint.0": id}}
+	kc := k8sfake.NewSimpleClientset(cm)
+	timeouts, updates := 2, 0
+	kc.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		updates++
+		if timeouts == 0 {
+			return false, nil, nil
+		}
+		timeouts--
+		obj := action.(k8stesting.UpdateAction).GetObject()
+		if err := kc.Tracker().Update(action.GetResource(), obj, action.GetNamespace()); err != nil {
+			t.Fatalf("committing the update: %v", err)
+		}
+		return true, nil, apierrors.NewTimeoutError("the reply timed out", 1)
+	})
+	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
+
+	if c.failedRestoreBlocks(ctx, "k1", id, errors.New("restore failed"), logrus.NewEntry(logrus.New())) {
+		t.Error("one failed restore blocked a verified capture")
+	}
+	got, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if updates != 1 {
+		t.Errorf("%d updates, want 1: the retry finds its write and leaves the record", updates)
+	}
+	if got.Data[groupRestoreFailuresKey] != "1" || got.Data["state"] != criuGroupStateComplete {
+		t.Errorf("after one failed restore: restoreFailures %q, state %q; want 1, %s",
+			got.Data[groupRestoreFailuresKey], got.Data["state"], criuGroupStateComplete)
+	}
+}
+
+// A record keeps the tokens of its recent writes only: none older than
+// groupWriteTTL, and at most groupWriteKeep, the oldest dropped first.
+func TestNoteGroupWriteBoundsItsTokens(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	d := map[string]string{"state": criuGroupStateComplete,
+		groupWritePrefix + "old": strconv.FormatInt(now.Add(-time.Hour).Unix(), 10),
+		groupWritePrefix + "bad": "not a time"}
+	for i := 0; i < groupWriteKeep; i++ {
+		d[fmt.Sprintf("%s%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Add(time.Duration(i-groupWriteKeep)*time.Second).Unix(), 10)
+	}
+	noteGroupWrite(d, "new", now)
+	n := 0
+	for k := range d {
+		if strings.HasPrefix(k, groupWritePrefix) {
+			n++
+		}
+	}
+	if n != groupWriteKeep {
+		t.Errorf("%d tokens kept, want %d", n, groupWriteKeep)
+	}
+	for _, k := range []string{"old", "bad", "0000"} {
+		if _, ok := d[groupWritePrefix+k]; ok {
+			t.Errorf("token %s kept", k)
+		}
+	}
+	for _, k := range []string{"new", "0001", fmt.Sprintf("%04d", groupWriteKeep-1)} {
+		if _, ok := d[groupWritePrefix+k]; !ok {
+			t.Errorf("token %s dropped", k)
+		}
+	}
+	if d["state"] != criuGroupStateComplete {
+		t.Error("the record's other keys changed")
 	}
 }
 
