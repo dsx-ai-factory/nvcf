@@ -887,8 +887,6 @@ EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint64_t *first, int *wide)
 {
     *wide = 0;
-    for (const struct ibv_recv_wr *w = wr; w; w = w->next)
-        if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST)) *wide = w->num_sge;
     if (nr > (size_t)(INT_MAX - q->n_recvs)) return -1;
     if (q->n_recvs + (int)nr > q->cap_recvs) {
         size_t cap = q->cap_recvs ? (size_t)q->cap_recvs : 16;
@@ -898,6 +896,10 @@ static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint
         if (!g) return -1;
         q->recvs = g, q->cap_recvs = (int)cap;
     }
+    /* Only once the chain is recorded: a post refused for want of memory
+     * leaves nothing a restore would replay cut short. */
+    for (const struct ibv_recv_wr *w = wr; w; w = w->next)
+        if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST)) *wide = w->num_sge;
     *first = q->recv_seq;
     for (const struct ibv_recv_wr *w = wr; w; w = w->next) {
         struct recv_rec r = { .wr_id = w->wr_id, .seq = q->recv_seq++,
