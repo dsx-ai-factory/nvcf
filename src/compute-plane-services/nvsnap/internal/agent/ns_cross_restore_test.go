@@ -840,3 +840,35 @@ func TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses(t *testing.T)
 		t.Fatalf("%d member restores started", len(h.requests))
 	}
 }
+
+// The wiring of the cluster-wide check: the restore reads every
+// namespace's Services, so a third namespace's Service that holds a moved
+// captured address refuses the restore before any member restore is sent.
+// Listing only the new namespace's Services would miss it.
+func TestNSRestoreElsewhereRefusesAMovedAddressAThirdNamespaceHolds(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.Services = []string{"backend=10.96.0.10"}
+	for _, s := range []*corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.10"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "team-c", Name: "metrics"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"}},
+	} {
+		if _, err := b.kc.CoreV1().Services(s.Namespace).Create(ctx, s, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, ph, h := b.groupBed(t, rec, "b", "10.1.0.6")
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(rctx, view, ph)
+	if err == nil || !strings.Contains(err.Error(), "metrics of namespace team-c") {
+		t.Fatalf("restore with team-c/metrics at the moved address: %v, want a refusal naming it", err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 0 {
+		t.Fatalf("%d member restores sent before the refusal", len(h.requests))
+	}
+}
