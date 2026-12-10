@@ -35,6 +35,7 @@ import (
 
 	nvcak8sutil "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/internal/util/k8sutil"
 	nvcav1new "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v1"
+	nvcav2beta1 "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/apis/nvca/v2beta1"
 	featureflagmock "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/featureflag/mock"
 )
 
@@ -158,6 +159,7 @@ func TestSMBServerNotReadyTimeout(t *testing.T) {
 		cond := meta.FindStatusCondition(st.Status.Conditions, ConditionTypeSMBServerReady)
 		require.NotNil(t, cond)
 		assert.Equal(t, smbPendingNow.Add(-tolerance), cond.LastTransitionTime.Time.UTC(), "the timer must not restart")
+		assert.Contains(t, cond.Message, "last exit code 137", "a restart after the pod became not ready must be recorded")
 		assert.Empty(t, drainEvents(rec), "the warning is recorded once, when the pod becomes not ready")
 	})
 
@@ -167,6 +169,15 @@ func TestSMBServerNotReadyTimeout(t *testing.T) {
 		assert.Contains(t, err.Error(), "has not been ready for")
 		assert.Contains(t, err.Error(), "last exit code 137")
 		assert.Equal(t, nvcav1new.StorageFailed, st.Status.Phase)
+
+		cond := meta.FindStatusCondition(st.Status.Conditions, ConditionTypeSMBServerReady)
+		require.NotNil(t, cond)
+		assert.Equal(t, err.Error(), cond.Message, "the reported failure must be the final cause, not the waiting message")
+		assert.Equal(t, smbPendingNow.Add(-tolerance-time.Second), cond.LastTransitionTime.Time.UTC())
+		v2 := &nvcav2beta1.StorageRequest{Status: nvcav2beta1.StorageRequestStatus{
+			Phase: nvcav2beta1.StorageFailed, Conditions: st.Status.Conditions,
+		}}
+		assert.Equal(t, err.Error(), GetStorageRequestErrorLog(v2))
 	})
 }
 

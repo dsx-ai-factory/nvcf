@@ -459,10 +459,10 @@ func (r *Reconciler) checkSMBServerNotReady(ctx context.Context, st, stCopy *nvc
 	tolerance := r.smbServerNotReadyTolerance()
 	now := r.nowFunc()
 
+	msg := fmt.Sprintf("%s pod is not ready%s, shared storage fails if it is not ready again within %s",
+		pod.Name, smbServerRestartInfo(pod), tolerance)
 	cond := meta.FindStatusCondition(stCopy.Status.Conditions, ConditionTypeSMBServerReady)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != ConditionReasonPodNotReady {
-		msg := fmt.Sprintf("%s pod is not ready%s, shared storage fails if it is not ready again within %s",
-			pod.Name, smbServerRestartInfo(pod), tolerance)
 		meta.RemoveStatusCondition(&stCopy.Status.Conditions, ConditionTypeSMBServerReady)
 		meta.SetStatusCondition(&stCopy.Status.Conditions, metav1.Condition{
 			Type:               ConditionTypeSMBServerReady,
@@ -476,10 +476,15 @@ func (r *Reconciler) checkSMBServerNotReady(ctx context.Context, st, stCopy *nvc
 		return reconcile.Result{RequeueAfter: smbServerNotReadyRequeueDelay}, nil
 	}
 
+	// The condition message is the failure reported to the instance, so it is updated in place, keeping
+	// LastTransitionTime: on a new restart, and with the final cause once the tolerance has passed.
 	if notReadyFor := now.Sub(cond.LastTransitionTime.Time); notReadyFor > tolerance {
-		return reconcile.Result{}, fmt.Errorf("%s pod has not been ready for %s%s",
+		rerr := fmt.Errorf("%s pod has not been ready for %s%s",
 			pod.Name, notReadyFor.Round(time.Second), smbServerRestartInfo(pod))
+		cond.Message = rerr.Error()
+		return reconcile.Result{}, rerr
 	}
+	cond.Message = msg
 	return reconcile.Result{RequeueAfter: smbServerNotReadyRequeueDelay}, nil
 }
 
