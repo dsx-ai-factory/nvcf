@@ -21,10 +21,15 @@ go_binary(
 go_test(
     name = "nvsnap-helper_test",
     srcs = [
+        "main_eleventh_test.go",
+        "main_seedgen_test.go",
         "main_test.go",
         "modelcache_test.go",
         "pidfloor_test.go",
     ],
     embed = [":nvsnap-helper_lib"],
-    deps = ["//src/compute-plane-services/nvsnap/internal/modelcache"],
+    deps = [
+        "//src/compute-plane-services/nvsnap/internal/modelcache",
+        "@org_golang_x_sys//unix",
+    ],
 )

@@ -17,6 +17,7 @@ package agent
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -809,6 +810,10 @@ type cachedirMode struct {
 type cachedirFile struct {
 	Path string `json:"path"`
 	Size int64  `json:"size"`
+	// Sha256 is the content's, hex: a cold namespace capture's copy is
+	// checked against it, byte for byte, before it is marked ready or
+	// seeded (the seed helper checks it too).
+	Sha256 string `json:"sha256,omitempty"`
 }
 
 // claimCachedirRank makes this node the capturer of rank ordinal of key's
@@ -1198,7 +1203,11 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 			if n < 0 {
 				return nil // no longer a regular file
 			}
-			man.Files = append(man.Files, cachedirFile{Path: rel, Size: n})
+			sum, err := fileSha256(dst)
+			if err != nil {
+				return err
+			}
+			man.Files = append(man.Files, cachedirFile{Path: rel, Size: n, Sha256: sum})
 			man.Bytes += n
 			// The owner and mode of the file the bytes came from, not of
 			// the one the walk saw: it may have been replaced since.
@@ -1286,6 +1295,21 @@ func copyConfinedFile(root *os.Root, rel, dst string, limit int64, noLinks bool)
 	return n, st, err
 }
 
+// fileSha256 is p's content's sha256, hex; p is opened without following
+// a link.
+func fileSha256(p string) (string, error) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // multiplyLinked reports a regular file with more than one hard link, or
 // whose link count cannot be read.
 func multiplyLinked(info os.FileInfo) bool {
@@ -1365,8 +1389,17 @@ func completeCachedirCapture(dir string, lim cachedirLimits) error {
 		if err != nil {
 			return err
 		}
-		if !fi.Mode().IsRegular() || fi.Size() != f.Size {
-			return fmt.Errorf("%s: %d bytes of mode %v, the capture has %d", f.Path, fi.Size(), fi.Mode(), f.Size)
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%s: mode %v", f.Path, fi.Mode())
+		}
+		// A cold capture's bytes are checked, not its sizes: a peer may
+		// have served one generation's manifest and another's file.
+		if cold {
+			if sum, err := fileSha256(p); err != nil || sum != f.Sha256 {
+				return errors.Join(fmt.Errorf("%s does not match the capture's sha256", f.Path), err)
+			}
+		} else if fi.Size() != f.Size {
+			return fmt.Errorf("%s: %d bytes, the capture has %d", f.Path, fi.Size(), f.Size)
 		}
 	}
 	for _, d := range man.Dirs {
@@ -1660,18 +1693,23 @@ func (a *Agent) readyCachedirGen(ctx context.Context, key string, ordinal int, i
 	if err := emptyDir(dir); err != nil {
 		return err
 	}
-	if err := cachedirFetch(ctx, a, id); err != nil {
+	// Each source's copy is checked before the fetch takes it (and this
+	// node advertises it); a source whose copy fails is skipped.
+	check := func(d string) error {
+		err := completeCachedirCapture(d, lim)
+		if man, merr := readCachedirManifest(d); err == nil && merr == nil && man.Gen != gen {
+			err = fmt.Errorf("the fetched capture is generation %q, not %q", man.Gen, gen)
+		}
+		if err != nil {
+			_ = emptyDir(d) // its directories too: they are not the next source's
+		}
 		return err
 	}
-	if err := completeCachedirCapture(dir, lim); err != nil {
-		return fmt.Errorf("the fetched capture is not whole: %w", err)
-	}
-	man, err := readCachedirManifest(dir)
-	if err != nil {
+	if err := cachedirFetch(withFetchCheck(ctx, check), a, id); err != nil {
 		return err
 	}
-	if man.Gen != gen {
-		return fmt.Errorf("the fetched capture is generation %q, not %q", man.Gen, gen)
+	if err := check(dir); err != nil {
+		return fmt.Errorf("the fetched capture: %w", err)
 	}
 	return a.markCachedirReadyGen(id, gen)
 }

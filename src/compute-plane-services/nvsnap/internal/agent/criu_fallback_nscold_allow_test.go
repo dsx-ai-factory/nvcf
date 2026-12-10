@@ -145,7 +145,7 @@ func writeManifest(t *testing.T, dir string, man cachedirManifest) {
 // the entries' modes. A v1 pod's fetch of a v1 capture is unchanged.
 func TestNSColdFetchRefusesOutsideTheAllowlist(t *testing.T) {
 	ok := func() cachedirManifest {
-		return cachedirManifest{Files: []cachedirFile{{Path: "cache/.cache/vllm/plan", Size: 4}},
+		return cachedirManifest{Files: []cachedirFile{{Path: "cache/.cache/vllm/plan", Size: 4, Sha256: sha256Of("plan")}},
 			Dirs:  []string{"cache", "cache/.cache", "cache/.cache/vllm"},
 			Modes: coldModes(".", "cache", "cache/.cache", "cache/.cache/vllm", "cache/.cache/vllm/plan")}
 	}

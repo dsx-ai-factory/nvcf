@@ -96,7 +96,7 @@ func TestNSColdCopyFollowsNoLinks(t *testing.T) {
 func TestFetchOfAColdCaptureIsCheckedForAnyPod(t *testing.T) {
 	dir := t.TempDir()
 	writeFiles(t, filepath.Join(dir, webhook.FallbackCaptureTree), map[string]string{"cache/.cache/vllm/plan": "plan", "cache/.netrc": "cred"})
-	man := cachedirManifest{Files: []cachedirFile{{Path: "cache/.cache/vllm/plan", Size: 4}, {Path: "cache/.netrc", Size: 4}},
+	man := cachedirManifest{Files: []cachedirFile{{Path: "cache/.cache/vllm/plan", Size: 4, Sha256: sha256Of("plan")}, {Path: "cache/.netrc", Size: 4}},
 		Modes: map[string]cachedirMode{".": {Mode: 0o777, UID: os.Getuid(), GID: os.Getgid()}}}
 	writeManifest(t, dir, man)
 	if err := completeCachedirCapture(dir, cachedirLimits{}); err == nil {

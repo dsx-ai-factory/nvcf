@@ -126,12 +126,19 @@ value `agent.captureMethod`; the chart passes it to the agent as
   node's copy is that generation: any other copy, or one in v1's format, is
   emptied and fetched again (`readyCachedirGen`); a request for a
   generation the record no longer names changes nothing. A fetched tree
-  must hold exactly what its manifest lists, each with a recorded owner and
-  mode. A capture with no compile cache yet is not published (the rank
-  stays open). The seed keeps every entry's owner and mode, and reads the
-  capture's generation (manifest and `ready-<gen>` marker) before and after
-  its copy: if it changed, what was copied is removed and the engine starts
-  cold (`cmd/nvsnap-helper` `seedCmd`). Freeing a rank for disk is recorded (`freeing`),
+  must hold exactly what its manifest lists, each file matching the
+  manifest's sha256 and each entry with a recorded owner and mode; a
+  source (peer, rails, shared tier) whose copy does not is skipped and the
+  next one tried, and the node advertises itself only once its copy
+  verifies (`internal/agent/cascade_fetch.go` `withFetchCheck`). A capture
+  with no compile cache yet is not published (the rank stays open). The
+  seed reads the manifest once, copies into a staging directory in the
+  pod's cachedir, checks every file's sha256 against that manifest and
+  the `ready-<gen>` marker after the copy, and only then moves the tree
+  into place with the manifest's links; otherwise the cachedir is left
+  empty and the helper exits non-zero, once: the init container's retry
+  finds the failure recorded and the engine starts cold
+  (`cmd/nvsnap-helper` `seedGeneration`). Freeing a rank for disk is recorded (`freeing`),
   and a crash part way is finished on the agent's next reap
   (`internal/agent/record_retire.go` `recoverNSColdFreeing`).
 

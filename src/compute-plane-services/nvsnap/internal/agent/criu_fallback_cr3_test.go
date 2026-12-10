@@ -105,7 +105,7 @@ func TestNSColdCaptureHoldsTheCaptureLock(t *testing.T) {
 
 // diskFreeingAgent is an agent on node n1 short of disk, with a 1 MiB
 // cold capture of rank 0 of key "cold" recorded as data says.
-func diskFreeingAgent(t *testing.T, data map[string]string) (*Agent, string) {
+func diskFreeingAgent(t *testing.T, data map[string]string) (a *Agent, capture string) {
 	t.Helper()
 	dir := t.TempDir()
 	id := webhook.FallbackCaptureID("cold", 0)
@@ -113,7 +113,7 @@ func diskFreeingAgent(t *testing.T, data map[string]string) (*Agent, string) {
 	kc := fake.NewSimpleClientset(cachedirRecord("cold", data))
 	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)}
 	h.install(t)
-	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
+	a = &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
 	a.noteDiskWanted(int64(h.avail)+1<<19, time.Now()) //nolint:gosec // test sizes
 	return a, filepath.Join(dir, id)
 }

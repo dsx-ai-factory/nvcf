@@ -210,74 +210,7 @@ func TestSeed_Links(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(to, "model", "snapshots", "w")); err != nil || string(b) != "weights" {
 		t.Errorf("link: %q %v", b, err)
 	}
-	_ = os.WriteFile(man, []byte(`{"links":{"../../out":"/etc"}}`), 0o644)
-	if err := makeLinks(man, to); err == nil {
+	if err := makeLinks(map[string]string{"../../out": "/etc"}, to); err == nil {
 		t.Error("a link outside the cachedir was made")
 	}
-}
-
-// Hostile (#4140): the capture flips to another generation while the
-// seed copies it (the agent refills the directory in place). The seed
-// never leaves a mix, nor files an earlier attempt left: --to ends empty
-// and the engine starts cold. A manifest it cannot read at the start (mid
-// refill) seeds nothing.
-func TestSeedDiscardsACopyWhoseGenerationChanged(t *testing.T) {
-	bed := func(t *testing.T) (src, dst, manifest, marker string) {
-		capture := t.TempDir()
-		src, dst, manifest = filepath.Join(capture, "tree"), t.TempDir(), filepath.Join(capture, "manifest.json")
-		marker = filepath.Join(t.TempDir(), "ready-g1")
-		for _, f := range []struct{ p, b string }{
-			{filepath.Join(src, "cache", "a"), "g1"}, {filepath.Join(src, "cache", "z"), "g1"},
-			{manifest, `{"gen":"g1"}`}, {marker, ""},
-			// An earlier, interrupted attempt's file (an emptyDir outlives it).
-			{filepath.Join(dst, "cache", "a"), "g0"},
-		} {
-			if err := os.MkdirAll(filepath.Dir(f.p), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(f.p, []byte(f.b), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return src, dst, manifest, marker
-	}
-	seed := func(src, dst, manifest, marker string) {
-		seedCmd([]string{"--from", src, "--to", dst, "--marker", marker, "--deadline", "5", "--links", manifest, "--keep-owners"})
-	}
-	empty := func(t *testing.T, dst string) {
-		t.Helper()
-		if ents, _ := os.ReadDir(dst); len(ents) != 0 {
-			t.Errorf("the seed left %d entries in the cachedir", len(ents))
-		}
-	}
-	t.Run("the generation flips during the copy", func(t *testing.T) {
-		src, dst, manifest, marker := bed(t)
-		hook := seedCopied
-		t.Cleanup(func() { seedCopied = hook })
-		// The barrier: the copy is done, the generation not yet read again.
-		seedCopied = func() {
-			_ = os.Remove(marker)
-			_ = os.WriteFile(filepath.Join(src, "cache", "z"), []byte("g2"), 0o644)
-			_ = os.WriteFile(manifest, []byte(`{"gen":"g2"}`), 0o644)
-		}
-		seed(src, dst, manifest, marker)
-		empty(t, dst)
-	})
-	t.Run("the manifest is gone at the start", func(t *testing.T) {
-		src, dst, manifest, marker := bed(t)
-		if err := os.Remove(manifest); err != nil {
-			t.Fatal(err)
-		}
-		seed(src, dst, manifest, marker)
-		if b, err := os.ReadFile(filepath.Join(dst, "cache", "z")); err == nil {
-			t.Errorf("seeded from a capture without its manifest (cache/z = %q)", b)
-		}
-	})
-	t.Run("unchanged", func(t *testing.T) {
-		src, dst, manifest, marker := bed(t)
-		seed(src, dst, manifest, marker)
-		if b, err := os.ReadFile(filepath.Join(dst, "cache", "z")); err != nil || string(b) != "g1" {
-			t.Errorf("cache/z = %q %v, want g1", b, err)
-		}
-	})
 }
