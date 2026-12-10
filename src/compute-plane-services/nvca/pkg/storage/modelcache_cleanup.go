@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -495,7 +496,109 @@ func (r *Reconciler) cleanupIdleModelCaches(ctx context.Context) error { //nolin
 		log.Error(err, "Failed to reclaim idle shared-FS model caches")
 	}
 
+	// Released model-cache PVs the passes above do not select (no primary label)
+	// would otherwise stay Retained forever.
+	if err := r.reclaimReleasedModelCachePVs(ctx, stList); err != nil {
+		log.Error(err, "Failed to reclaim released model cache PVs")
+	}
+
 	return nil
+}
+
+// modelCacheClaimPrefixes are the claim name prefixes NVCA gives model cache
+// reader and writer claims.
+var modelCacheClaimPrefixes = []string{"ro-pvc-", "rw-pvc-"}
+
+func isModelCacheClaimRef(ref *corev1.ObjectReference) bool {
+	if ref == nil {
+		return false
+	}
+	for _, prefix := range modelCacheClaimPrefixes {
+		if strings.HasPrefix(ref.Name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// reclaimReleasedModelCachePVs deletes Released model cache PVs that have been
+// Released for the model-cache idle period. The storage class retains volumes,
+// so deleting a claim leaves its PV Released forever, and the primary-PV pass
+// ignores any PV without the primary label (a reader PV, or a writer PV that
+// was never published). Kubernetes records when the PV was Released in
+// status.lastPhaseTransitionTime, which is the idle clock here.
+//
+// Cross-namespace NVMesh volumes share one backing volume between the primary
+// and every reader PV, and the policy flip below makes the CSI driver delete
+// that backing volume. A PV is therefore kept while any other PV that is not
+// Released references the same volume, and while an active storage request
+// serves from it.
+func (r *Reconciler) reclaimReleasedModelCachePVs(ctx context.Context, stList *nvcav1new.StorageRequestList) error {
+	log := logf.FromContext(ctx)
+
+	pvs := &corev1.PersistentVolumeList{}
+	if err := r.Client.List(ctx, pvs); err != nil {
+		return err
+	}
+
+	inUse := sets.New[string]()
+	for i := range stList.Items {
+		st := &stList.Items[i]
+		if st.DeletionTimestamp != nil {
+			continue
+		}
+		if st.Status.ModelCache != nil && st.Status.ModelCache.VolumeHandle != "" {
+			inUse.Insert(volumeHandleKey(st.Status.ModelCache.VolumeHandle))
+		}
+	}
+	for i := range pvs.Items {
+		pv := &pvs.Items[i]
+		if pv.Spec.CSI != nil && pv.Status.Phase != corev1.VolumeReleased {
+			inUse.Insert(volumeHandleKey(pv.Spec.CSI.VolumeHandle))
+		}
+	}
+
+	now := r.nowFunc()
+	var errs []error
+	for i := range pvs.Items {
+		pv := &pvs.Items[i]
+		if pv.Status.Phase != corev1.VolumeReleased || pv.DeletionTimestamp != nil || pv.Spec.CSI == nil {
+			continue
+		}
+		if !isModelCacheClaimRef(pv.Spec.ClaimRef) {
+			continue
+		}
+		if _, primary := pv.Labels[primaryPVLabelKey]; primary {
+			continue
+		}
+		since := pv.Status.LastPhaseTransitionTime
+		if since == nil || since.Add(r.k8sTimeConfig.ModelCacheIdlePeriod).After(now) {
+			continue
+		}
+		if inUse.Has(volumeHandleKey(pv.Spec.CSI.VolumeHandle)) {
+			log.V(1).Info("Released model cache PV still shares its volume with a live PV or request, keeping it",
+				"pv", pv.Name)
+			continue
+		}
+
+		log.Info("Reclaiming released model cache PV", "pv", pv.Name,
+			"releasedFor", now.Sub(since.Time).Round(time.Second).String())
+		if pv.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+			pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimDelete
+			if err := r.Client.Update(ctx, pv); err != nil {
+				if !apierrors.IsNotFound(err) {
+					errs = append(errs, fmt.Errorf("set reclaim policy on PV %s: %w", pv.Name, err))
+				}
+				continue
+			}
+		}
+		if err := r.Client.Delete(ctx, pv); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("delete PV %s: %w", pv.Name, err))
+			continue
+		}
+		r.metrics.RecordModelCacheReclaimed(string(HelmCacheBackendNVMesh))
+	}
+	return errors.Join(errs...)
 }
 
 // reclaimIdleSharedFSModelCaches deletes retained shared-FS writer PVCs (the
