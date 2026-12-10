@@ -296,7 +296,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// If the CredentialStore is in anonymous mode, all requests pass through.
 pub async fn auth_middleware(
     axum::extract::Extension(creds): axum::extract::Extension<Arc<CredentialStore>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if creds.is_anonymous() {
@@ -483,6 +483,8 @@ pub async fn auth_middleware(
                     }
                 }
             }
+            
+            request.extensions_mut().insert(user);
             // If user has no policies, allow through (backward compatibility).
         }
         // If user not found in IAM, allow through (credential-only auth).

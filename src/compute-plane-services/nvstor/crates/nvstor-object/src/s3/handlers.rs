@@ -957,6 +957,7 @@ pub async fn create_bucket(
     Path(bucket): Path<String>,
     Query(params): Query<ListObjectsParams>,
     body: axum::body::Bytes,
+    user: Option<axum::extract::Extension<nvstor_iam::types::User>>,
 ) -> Response {
     if let Some(r) = redirect_to_leader(&state, &uri) {
         return r;
@@ -1137,6 +1138,7 @@ pub async fn post_bucket(
     Path(bucket): Path<String>,
     Query(params): Query<DeleteParams>,
     body: axum::body::Bytes,
+    user: Option<axum::extract::Extension<nvstor_iam::types::User>>,
 ) -> Response {
     if let Some(r) = redirect_to_leader(&state, &uri) {
         return r;
@@ -1158,6 +1160,23 @@ pub async fn post_bucket(
     let mut errors = Vec::new();
 
     for object in objects {
+        if let Some(iam) = &state.iam {
+            if let Some(axum::extract::Extension(u)) = &user {
+                let policy_docs = iam.resolve_policies(u);
+                if !policy_docs.is_empty() {
+                    let s3_resource = nvstor_iam::policy::s3_resource_arn(&bucket, Some(&object.key));
+                    let access_request = nvstor_iam::types::AccessRequest {
+                        action: "s3:DeleteObject".to_string(),
+                        resource: s3_resource,
+                    };
+                    let decision = nvstor_iam::policy::evaluate(&policy_docs, &access_request);
+                    if !matches!(decision, nvstor_iam::types::AccessDecision::Allow) {
+                        errors.push((object.key.clone(), object.version_id.clone(), "AccessDenied".to_string(), "Access Denied".to_string()));
+                        continue;
+                    }
+                }
+            }
+        }
         match delete_object_for_batch(&state, &bucket, &object.key, object.version_id.as_deref())
             .await
         {
@@ -1447,6 +1466,7 @@ pub async fn put_object(
     headers: HeaderMap,
     Query(params): Query<MultipartParams>,
     body: axum::body::Bytes,
+    user: Option<axum::extract::Extension<nvstor_iam::types::User>>,
 ) -> Response {
     if let Some(r) = redirect_to_leader(&state, &uri) {
         return r;
@@ -1823,6 +1843,7 @@ pub async fn post_object(
     Path((bucket, key)): Path<(String, String)>,
     Query(params): Query<MultipartParams>,
     body: axum::body::Bytes,
+    user: Option<axum::extract::Extension<nvstor_iam::types::User>>,
 ) -> Response {
     if let Some(r) = redirect_to_leader(&state, &uri) {
         return r;
@@ -2285,6 +2306,7 @@ pub async fn put_bucket_versioning(
     State(state): State<AppState>,
     Path(bucket): Path<String>,
     body: axum::body::Bytes,
+    user: Option<axum::extract::Extension<nvstor_iam::types::User>>,
 ) -> Response {
     let mut meta = match state.metadata.get_bucket(&bucket) {
         Ok(Some(m)) => m,
