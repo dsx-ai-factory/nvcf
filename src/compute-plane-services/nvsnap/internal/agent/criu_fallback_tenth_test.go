@@ -23,6 +23,16 @@ import (
 // testCachedirGen is a valid capture generation for record fixtures.
 const testCachedirGen = "0123456789abcdef0123456789abcdef"
 
+// waitFetched waits for a stubbed cachedirFetch to have run.
+func waitFetched(t *testing.T, fetched <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-fetched:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the capture was never fetched")
+	}
+}
+
 // helperBin is the real nvsnap-helper: the one bazel builds for the test
 // (NVSNAP_HELPER_BIN), or one built here.
 func helperBin(t *testing.T) string {
@@ -95,9 +105,13 @@ func checkStaleGenerationNeverSeeds(t *testing.T) {
 	// A's fetch: B's capture, as a peer serves it.
 	fetch := cachedirFetch
 	t.Cleanup(func() { cachedirFetch = fetch })
+	fetched := make(chan struct{})
 	cachedirFetch = func(_ context.Context, a *Agent, id string) error {
+		defer close(fetched)
 		return exec.Command("cp", "-a", filepath.Join(aB.config.CheckpointDir, id), a.config.CheckpointDir+"/").Run()
 	}
+	// The stub is restored only once the fetch goroutine has called it.
+	t.Cleanup(func() { waitFetched(t, fetched) })
 	// The seed's hostPath mount of the capture, made before the fetch.
 	mounted, err := os.Stat(filepath.Join(aA.config.CheckpointDir, id))
 	if err != nil {
@@ -156,9 +170,14 @@ func TestNSColdPodNeverSeededFromAV1Capture(t *testing.T) {
 	pod.Annotations[webhook.FallbackGenerationAnnotation] = "0123456789abcdef"
 	fetch := cachedirFetch
 	t.Cleanup(func() { cachedirFetch = fetch })
-	cachedirFetch = func(context.Context, *Agent, string) error { return os.ErrNotExist }
+	fetched := make(chan struct{})
+	cachedirFetch = func(context.Context, *Agent, string) error {
+		defer close(fetched)
+		return os.ErrNotExist
+	}
 	(&criuAutoRestorer{a: a}).considerFallbackFetch(ctx, pod)
-	time.Sleep(200 * time.Millisecond)
+	// The refetch is tried, and fails: nothing may be marked.
+	waitFetched(t, fetched)
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyGenFile("0123456789abcdef"))); err == nil {
 		t.Fatal("a v1-format capture was marked ready for a cold namespace pod")
 	}
