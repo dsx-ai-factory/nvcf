@@ -145,6 +145,8 @@ type Config struct {
 	QuarantineResume time.Duration
 	// Batch bounds each upload batch.
 	Batch BatchPolicy
+	// LaneConcurrency bounds concurrent destination uploads. Zero uses one.
+	LaneConcurrency int
 	// Faults tunes fault handling.
 	Faults FaultPolicy
 	// Spool bounds spool use: when data is deleted to keep the spool from
@@ -334,6 +336,10 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 	if err != nil {
 		return Config{}, nil, err
 	}
+	laneConcurrency, err := strictInt(lookup, EnvLaneConcurrency, DefaultLaneConcurrency, 1, MaxLaneConcurrency)
+	if err != nil {
+		return Config{}, nil, err
+	}
 	faultPolicy, err := faultPolicyValue(lookup)
 	if err != nil {
 		return Config{}, nil, err
@@ -372,6 +378,7 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 			MaximumBackoff:   maximumBackoff,
 			Multiplier:       multiplier,
 		},
+		LaneConcurrency:         laneConcurrency,
 		ObjectStore:             objectStore,
 		DebugVerbosity:          debugVerbosity,
 		Suppression:             suppression,

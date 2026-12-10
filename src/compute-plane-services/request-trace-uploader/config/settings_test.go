@@ -201,7 +201,7 @@ func TestStrictModeAcceptsExactlyTheDocumentedSettings(t *testing.T) {
 		EnvBatchMaxBytes, EnvBatchMaxSegments, EnvCreateBurst,
 		EnvCreatesPerMinute, EnvDebugVerbosity, EnvDrainMinWait, EnvDrainQuiet,
 		EnvDrainTimeout,
-		EnvHealthAddr, EnvMaxJobAge, EnvMaxRetries,
+		EnvHealthAddr, EnvLaneConcurrency, EnvMaxJobAge, EnvMaxRetries,
 		EnvObjectStoreBucket, EnvObjectStoreDryRun, EnvObjectStoreEndpoint,
 		EnvObjectStoreKeyPrefix, EnvObjectStorePathStyle, EnvObjectStoreRegion,
 		EnvObjectStoreResponseTimeout,

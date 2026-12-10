@@ -118,7 +118,8 @@ type Options struct {
 	// name.
 	Holder string
 	// Point, when set, is called at each named point. Only tests set it.
-	// It may be called from intake and a submit at the same time.
+	// It may be called from intake, polling and multiple destination submits
+	// at the same time.
 	Point func(name string)
 	// Now, when set, replaces the journal and job-aging clock. Only tests set it.
 	Now func() time.Time
@@ -179,12 +180,18 @@ type Uploader struct {
 	// shares. Only enforceDiskBounds sets it, under the submit lock.
 	guardRound *cleanup.Cleaner
 
-	// Each stage has its own lock, so polling never waits behind a slow
-	// submit or a long intake. Close takes them all, in this order.
+	// Each stage has its own lock, so ordinary confirmations do not wait
+	// behind a slow submit or a long intake. Close takes them in this order.
 	intakeMu  sync.Mutex
 	submitMu  sync.Mutex
 	pollMu    sync.Mutex
 	cleanupMu sync.Mutex
+	// filesMu keeps quarantine from moving files during a submit. The round
+	// lock already excludes eviction, give-up, reprepare and Close.
+	filesMu sync.RWMutex
+	// faultMu makes the segment fault read, decision and increment atomic
+	// across destination submits and polling.
+	faultMu sync.Mutex
 	// openFilesMu serializes metadata scans and their gauge observations.
 	openFilesMu sync.Mutex
 	openFiles   map[string]openFileObservation
@@ -225,6 +232,9 @@ type Uploader struct {
 // checks everything that does not touch the spool, so a wiring mistake
 // fails at startup.
 func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploader, error) {
+	if cfg.LaneConcurrency < 0 || cfg.LaneConcurrency > config.MaxLaneConcurrency {
+		return nil, fmt.Errorf("%s must be from 1 to %d", config.EnvLaneConcurrency, config.MaxLaneConcurrency)
+	}
 	if client == nil {
 		return nil, errors.New("request trace uploader needs a backend")
 	}

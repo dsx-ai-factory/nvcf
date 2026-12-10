@@ -72,6 +72,7 @@ go_test(
         "health_e2e_test.go",
         "hold_internal_test.go",
         "jobid_log_e2e_test.go",
+        "lanes_internal_test.go",
         "leftovers_e2e_test.go",
         "loadenv_test.go",
         "media_e2e_test.go",

@@ -64,7 +64,10 @@ volume, so every step survives a restart.
    once, beside intake, so uploads overlap preparing; a batch that is not
    full waits for the end of the pass. A batch is recorded before the
    backend is called, and a returned job id is saved before the error is
-   looked at.
+   looked at. `REQUEST_TRACE_UPLOADER_LANE_CONCURRENCY` allows different
+   destinations to upload concurrently, including retries and drain rounds.
+   Each destination still sends one batch at a time. Eviction, give-up,
+   reprepare and Close wait for all uploads in the round to finish.
 5. Polling: one loop polls every open job on the status interval. A job is
    pending, succeeded, failed or not found. A job with a saved id is polled,
    never submitted again under that id. A job whose status cannot be read or
@@ -682,6 +685,11 @@ Optional, with defaults:
   takes no object over 5 GiB.
 - `REQUEST_TRACE_UPLOADER_CREATES_PER_MINUTE`: how many backend jobs one
   pod may create per minute; default `30`, from `1` to `600`
+- `REQUEST_TRACE_UPLOADER_LANE_CONCURRENCY`: how many destinations may upload
+  concurrently in one pod; default `1`, from `1` to `16`. Set `2` to overlap
+  uploads to two tables. All destinations share the same create budget and
+  burst. Enable only with a backend that supports concurrent Submit calls
+  for different destinations. More lanes can increase network and memory use.
 - `REQUEST_TRACE_UPLOADER_CREATE_BURST`: how many creates may start back to
   back after the budget was idle; default `1`, from `1` to `100`
 - `REQUEST_TRACE_UPLOADER_SEGMENT_SCOPE_FAILURES`: how many failures of one

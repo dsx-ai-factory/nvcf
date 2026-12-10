@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
@@ -32,6 +33,8 @@ var retainedUntil = time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC)
 // in between is finished by the next pass. The count is taken once, when the
 // quarantine is recorded.
 func (u *Uploader) quarantineSegment(id string, index int, reason string, paths ...string) error {
+	u.filesMu.Lock()
+	defer u.filesMu.Unlock()
 	if err := u.store.Quarantine(id, reason); err != nil {
 		return err
 	}
@@ -144,16 +147,19 @@ func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, fl
 	if flush {
 		batches = append(batches, batcher.Due(now.Add(batch.DefaultMaxWait))...)
 	}
-	for _, b := range batches {
+	lanes := make([]string, len(batches))
+	for i, b := range batches {
+		lanes[i] = b.Destination
+	}
+	errs = append(errs, u.forLanes(ctx, lanes, func(i int) error {
+		b := batches[i]
 		if u.laneHeld(time.Now(), b.Destination) {
 			// A hold that began in this round: nothing is recorded yet,
 			// so the members stay prepared for a later round.
-			continue
+			return nil
 		}
-		if err := u.submit(ctx, b, false, false); err != nil {
-			errs = append(errs, err)
-		}
-	}
+		return u.submit(ctx, b, false, false)
+	}))
 	return errors.Join(errs...)
 }
 
@@ -164,6 +170,7 @@ func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, fl
 func (u *Uploader) resend(ctx context.Context) error {
 	now := time.Now()
 	var errs []error
+	var due []journal.Batch
 	for _, b := range u.store.Batches() {
 		switch {
 		case b.State == journal.StateRetryWait && !now.Before(b.NextRetryAt):
@@ -181,11 +188,60 @@ func (u *Uploader) resend(ctx context.Context) error {
 		if u.laneHeld(now, b.Destination) {
 			continue
 		}
-		ambiguous := b.State == journal.StateAmbiguous
-		if err := u.submit(ctx, toBatch(b), true, ambiguous); err != nil {
-			errs = append(errs, err)
-		}
+		due = append(due, b)
 	}
+	lanes := make([]string, len(due))
+	for i, b := range due {
+		lanes[i] = b.Destination
+	}
+	errs = append(errs, u.forLanes(ctx, lanes, func(i int) error {
+		b := due[i]
+		return u.submit(ctx, toBatch(b), true, b.State == journal.StateAmbiguous)
+	}))
+	return errors.Join(errs...)
+}
+
+// forLanes runs a round with one serial queue per destination. The caller
+// holds submitMu until every worker has joined, so rounds never overlap and
+// maintenance cannot touch files or release batches that are still sending.
+func (u *Uploader) forLanes(ctx context.Context, lanes []string, run func(int) error) error {
+	errs := make([]error, len(lanes))
+	if u.cfg.LaneConcurrency <= 1 {
+		for i := range lanes {
+			errs[i] = run(i)
+		}
+		return errors.Join(errs...)
+	}
+	queues := map[string][]int{}
+	var order []string
+	for i, lane := range lanes {
+		if _, ok := queues[lane]; !ok {
+			order = append(order, lane)
+		}
+		queues[lane] = append(queues[lane], i)
+	}
+	jobs := make(chan []int, len(order))
+	for _, lane := range order {
+		jobs <- queues[lane]
+	}
+	close(jobs)
+	var workers sync.WaitGroup
+	for range min(u.cfg.LaneConcurrency, len(order)) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for queue := range jobs {
+				for _, i := range queue {
+					if err := ctx.Err(); err != nil {
+						errs[i] = err
+						break
+					}
+					errs[i] = run(i)
+				}
+			}
+		}()
+	}
+	workers.Wait()
 	return errors.Join(errs...)
 }
 
@@ -251,13 +307,23 @@ func toBatch(b journal.Batch) batch.Batch {
 // that may have landed. When the batch's destination becomes held during
 // the wait, nothing is recorded or counted: a new batch's members stay
 // prepared and a resend stays waiting, for a later round.
-func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous bool) error {
+func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous bool) (result error) {
 	if err := u.policy.WaitSubmit(ctx, b.Destination); err != nil {
 		if errors.Is(err, retry.ErrLaneHeld) {
 			return nil
 		}
 		return err
 	}
+	// A failure may quarantine the source. Apply it only after releasing
+	// this call's read lock, so quarantine can wait for sibling uploads.
+	u.filesMu.RLock()
+	var failed error
+	defer func() {
+		u.filesMu.RUnlock()
+		if failed != nil {
+			result = u.submitFailed(b, failed)
+		}
+	}()
 	if ambiguous {
 		u.metrics.Add(telemetry.SubmitsAmbiguous, 1, nil)
 	}
@@ -304,7 +370,8 @@ func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous 
 	if err == nil {
 		err = errors.New("backend returned no job id")
 	}
-	return u.submitFailed(b, err)
+	failed = err
+	return nil
 }
 
 func (u *Uploader) send(ctx context.Context, b batch.Batch) (string, error) {
@@ -400,6 +467,8 @@ func (u *Uploader) submitFailed(b batch.Batch, err error) error {
 // carries over to a new batch and across restarts. The send count,
 // Attempts, still sets the backoff.
 func (u *Uploader) decideFailure(b journal.Batch, f retry.Failure, now time.Time) (retry.Decision, error) {
+	u.faultMu.Lock()
+	defer u.faultMu.Unlock()
 	held := f.Fault.Scope != backend.ScopeSegment && u.policy.Held(now, f.Lane).Active(now)
 	uncounted := held || f.Fault.Reason == backend.ReasonInterrupted
 	f.Attempts = u.segmentFaults(b.Members)
@@ -440,20 +509,21 @@ func (u *Uploader) split(b journal.Batch, reason string) error {
 		return err
 	}
 	u.stateMu.Lock()
-	defer u.stateMu.Unlock()
 	if len(b.Members) > 1 {
 		for _, m := range b.Members {
 			u.solo[m.SegmentID] = true
 		}
+		u.stateMu.Unlock()
 		u.metrics.Add(telemetry.BatchSplits, 1, nil)
 		return nil
 	}
 	m := b.Members[0]
+	delete(u.solo, m.SegmentID)
+	u.stateMu.Unlock()
 	seg, ok := u.store.Segment(m.SegmentID)
 	if !ok {
 		return nil
 	}
-	delete(u.solo, m.SegmentID)
 	return u.quarantineSegment(seg.ID, seg.Index, reason, filepath.Join(u.cfg.SourceDir, seg.Name), m.Path)
 }
 

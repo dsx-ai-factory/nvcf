@@ -14,7 +14,10 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
 )
 
-// Client submits one job and reads its status. Submit and Status are separate
+// Client submits one job and reads its status. When lane concurrency is
+// enabled, Submit may run concurrently for different destinations. Calls
+// within one destination remain serial.
+// Submit and Status are separate
 // so a slow confirmation cannot block other jobs: an asynchronous backend
 // returns from Submit once the job exists, and the caller polls Status from a
 // shared loop.

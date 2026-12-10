@@ -255,7 +255,9 @@ func (u *Uploader) confirmed(b journal.Batch, now time.Time) {
 	u.stateMu.Lock()
 	for _, m := range b.Members {
 		bytes += m.Bytes
-		delete(u.solo, m.SegmentID)
+		if seg, ok := u.store.Segment(m.SegmentID); !ok || confirmedEverywhere(seg) {
+			delete(u.solo, m.SegmentID)
+		}
 	}
 	delete(u.lastPolled, b.ID)
 	delete(u.lastStatus, b.ID)
