@@ -48,6 +48,11 @@ pub struct Credential {
     pub secret_key: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct AuthContext {
+    pub access_key: String,
+}
+
 /// Thread-safe store of access credentials.
 #[derive(Debug, Clone)]
 pub struct CredentialStore {
@@ -487,6 +492,8 @@ pub async fn auth_middleware(
         }
         // If user not found in IAM, allow through (credential-only auth).
     }
+
+    request.extensions_mut().insert(AuthContext { access_key: access_key.to_string() });
 
     next.run(request).await
 }
