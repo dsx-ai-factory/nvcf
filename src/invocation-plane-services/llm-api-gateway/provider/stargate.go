@@ -490,14 +490,12 @@ func (p *StargateProvider) Proxy(
 	if request.Header != nil {
 		outbound.Header = request.Header.Clone()
 	}
+	// Handlers may clone every client header. Stargate control headers are
+	// gateway-owned: a client value would override the estimate or routing, or
+	// make Stargate answer with a bare 400. The gateway sets its own below.
+	removeStargateControlHeaders(outbound.Header)
 	decisionRoute := isDecisionPath(request.Path)
 	if decisionRoute {
-		// Decision routes clone every client header. Stargate control headers
-		// are gateway-owned there: a client value would override the estimate
-		// or make Stargate answer with a bare 400.
-		for _, name := range stargateControlHeaders {
-			outbound.Header.Del(name)
-		}
 		// Ask for an uncompressed response so the gateway can read the
 		// reported usage, as Messages does.
 		outbound.Header.Set("Accept-Encoding", "identity")
@@ -547,18 +545,13 @@ func (p *StargateProvider) Proxy(
 		outbound.Header.Del(name)
 	}
 
+	// Stargate requires X-Input-Tokens on every route.
+	inputTokens, tokenEstimate := request.InputTokens, request.TokenEstimate
 	if decisionRoute {
-		// Stargate requires X-Input-Tokens, so send at least 1.
-		outbound.Header.Set(headerInputTokens, strconv.Itoa(max(1, request.InputTokens)))
-		outbound.Header.Set(headerTokenEstimate, strconv.Itoa(max(1, request.TokenEstimate)))
-	} else {
-		if request.InputTokens > 0 {
-			outbound.Header.Set(headerInputTokens, strconv.Itoa(request.InputTokens))
-		}
-		if request.TokenEstimate > 0 {
-			outbound.Header.Set(headerTokenEstimate, strconv.Itoa(request.TokenEstimate))
-		}
+		inputTokens, tokenEstimate = max(1, inputTokens), max(1, tokenEstimate)
 	}
+	outbound.Header.Set(headerInputTokens, strconv.Itoa(inputTokens))
+	outbound.Header.Set(headerTokenEstimate, strconv.Itoa(tokenEstimate))
 
 	start := time.Now()
 	resp, err := p.do(outbound)
@@ -581,9 +574,25 @@ func (p *StargateProvider) Proxy(
 var callerCredentialHeaders = []string{headerAuthorization, "X-Api-Key", "Proxy-Authorization", "Cookie"}
 
 // stargateControlHeaders are request headers Stargate reads to admit and
-// route a request.
+// route a request, outside its X-Stargate-* control namespace.
 var stargateControlHeaders = []string{
 	"X-Max-Wait-Ms", "X-Request-Slo-Ms", headerCacheAffinityKey, headerInputTokens, headerTokenEstimate,
+}
+
+const stargateControlHeaderPrefix = "X-Stargate-"
+
+// removeStargateControlHeaders deletes stargateControlHeaders and every
+// X-Stargate-* header, which Stargate treats as its own control metadata.
+func removeStargateControlHeaders(header http.Header) {
+	for _, name := range stargateControlHeaders {
+		header.Del(name)
+	}
+	for name := range header {
+		if len(name) >= len(stargateControlHeaderPrefix) &&
+			strings.EqualFold(name[:len(stargateControlHeaderPrefix)], stargateControlHeaderPrefix) {
+			delete(header, name)
+		}
+	}
 }
 
 // isDecisionPath reports whether path is a decision route, which forwards

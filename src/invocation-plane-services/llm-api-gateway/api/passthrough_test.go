@@ -698,6 +698,52 @@ func TestResponsesStreamReadsUncompressedStreamWhenClientAcceptsGzip(t *testing.
 	require.Equal(t, completed, rec.Body.String())
 }
 
+func TestResponsesDropsCallerStargateControlHeaders(t *testing.T) {
+	t.Parallel()
+
+	completed := "event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"completed","output":[]}}` + "\n\n"
+	callerHeaders := map[string]string{
+		"X-Max-Wait-Ms":          "not-a-number",
+		"X-Request-Slo-Ms":       "not-a-number",
+		"X-Stargate-Max-Wait-Ms": "not-a-number",
+		"X-Cache-Affinity-Key":   "caller-key",
+		"X-Input-Tokens":         "999999",
+		"X-Token-Estimate":       "999999",
+	}
+	for _, stream := range []bool{false, true} {
+		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
+			t.Parallel()
+
+			upstreamHeaders := make(chan http.Header, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				upstreamHeaders <- r.Header.Clone()
+				w.Header().Set(echo.HeaderContentType, "text/event-stream")
+				_, _ = io.WriteString(w, completed)
+			}))
+			t.Cleanup(upstream.Close)
+			e := newPassthroughAPI(t, upstream.URL)
+
+			clientBody := `{"model":"fn-alpha/company-name/model-name","input":"hi","stream":` + strconv.FormatBool(stream) + `}`
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(clientBody))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			for name, value := range callerHeaders {
+				req.Header.Set(name, value)
+			}
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			got := <-upstreamHeaders
+			for name, value := range callerHeaders {
+				require.NotContains(t, got.Values(name), value, name)
+			}
+			require.Len(t, got.Values("X-Input-Tokens"), 1)
+		})
+	}
+}
+
 func TestResponsesStreamSendsNoFailureEventWhenClientGoesAway(t *testing.T) {
 	t.Parallel()
 
