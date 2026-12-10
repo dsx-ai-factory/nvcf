@@ -103,15 +103,14 @@ writes them in this order:
    its placeholder's addresses, each family's for the captured pod's address
    of that family (IPv4, IPv6). A registration that would still name another
    address is not written, deferred or not, and the restore does not run.
-   A container-mode rank whose GPU container has
-   no readiness probe is the exception: a frontend would route to its
-   placeholder, so its registration waits.
+   A rank whose placeholder is in container mode with no readiness probe on
+   its GPU container is the exception, decided from the placeholder's spec:
+   a frontend would route to the placeholder, so its registration waits.
 2. **After the restore succeeded**, those deferred registrations are written,
    all within one budget (`registrationRetry.total`, 30 s). If one cannot be
-   written, `writeRestoredRegistrations` tries to remove the ones it wrote
-   and returns an error, and the restore is handled as one that did not
-   run (`errCheckpointUnavailable` for a lone restore, `failGroup` for a
-   group).
+   written, `writeRestoredRegistrations` returns an error, and the restore
+   is handled as one that did not run (`errCheckpointUnavailable` for a
+   lone restore, `failGroup` for a group).
 3. **Then the pods are marked restored.** The mark ends every retry of the
    restore, so it comes last. It names the pod's UID, so a pod replaced
    meanwhile is left to its own restore. It also holds when the restore

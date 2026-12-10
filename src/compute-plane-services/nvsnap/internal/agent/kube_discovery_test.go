@@ -11,7 +11,6 @@ import (
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8stesting "k8s.io/client-go/testing"
-	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -81,7 +80,19 @@ func fakeDyn(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 		map[schema.GroupVersionResource]string{dynamoWorkerMetadata: "DynamoWorkerMetadataList"}, objs...)
 }
 
-func TestReplaceIPv4WholeAddressOnly(t *testing.T) {
+// moveIn moves old to new in the string s, as movePodAddresses moves a
+// registration's strings.
+func moveIn(t *testing.T, s string, old, new []string) string {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{"k": s})
+	v, err := movePodAddresses(raw, old, new)
+	if err != nil {
+		t.Fatalf("movePodAddresses(%q): %v", s, err)
+	}
+	return v["k"].(string)
+}
+
+func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"10.0.0.1:80/x", "10.9.9.9:80/x"},
 		{"tcp://10.0.0.1:5", "tcp://10.9.9.9:5"},
@@ -91,40 +102,45 @@ func TestReplaceIPv4WholeAddressOnly(t *testing.T) {
 		{"a10.0.0.1", "a10.9.9.9"},       // a letter bounds it
 		{"10.0.0.1,10.0.0.1", "10.9.9.9,10.9.9.9"},
 	} {
-		if got := replaceIPv4(tc.in, "10.0.0.1", "10.9.9.9"); got != tc.want {
-			t.Errorf("replaceIPv4(%q) = %q, want %q", tc.in, got, tc.want)
+		if got := moveIn(t, tc.in, []string{"10.0.0.1"}, []string{"10.9.9.9"}); got != tc.want {
+			t.Errorf("moved %q = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-}
-
-func TestIPv4Tokens(t *testing.T) {
-	got := ipv4Tokens("tcp://10.0.0.1:5/1.2.3/4.5.6.7.8 and 192.168.1.20")
-	want := []string{"10.0.0.1", "192.168.1.20"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got %v, want %v", got, want)
+	if got := moveIn(t, "[fd00:0::5]:1 [fd00::50]:2 fd00::5", []string{"fd00::5"}, []string{"fd00:1::7"}); got != "[fd00:1::7]:1 [fd00::50]:2 fd00:1::7" {
+		t.Errorf("moved IPv6 = %q", got)
 	}
 }
 
-// An IPv6 address is found and replaced in any of its forms, bracketed
-// with a port or alone; one written with its port and no brackets is
-// reported, as the restore cannot tell what to replace; a time of day is
-// not an address.
-func TestIPv6Runs(t *testing.T) {
+// An address is found in any of its forms: IPv4, IPv6 bracketed with a
+// port or alone, IPv4-mapped; one written with its port and no brackets
+// is reported unparsed, as the restore cannot tell what to replace; a time
+// of day, a version and a longer run of digits and dots are not addresses.
+func TestAddressTokens(t *testing.T) {
 	for in, want := range map[string][]string{
-		"[fd00:0::5]:44325/x": {"fd00:0::5"},
-		"tcp://[fd00::5]:1":   {"fd00::5"},
-		"fd00::5:44325/x":     {"fd00::5:44325"},
-		"at 12:34:56":         nil,
-		"10.0.0.5:9090":       nil,
-		"node::ffff:10.0.0.5": nil,
-		"::ffff:10.0.0.5":     {"::ffff:10.0.0.5"},
+		"tcp://10.0.0.1:5/1.2.3/4.5.6.7.8 and 192.168.1.20": {"10.0.0.1", "192.168.1.20"},
+		"[fd00:0::5]:44325/x":                               {"fd00::5"},
+		"tcp://[fd00::5]:1":                                 {"fd00::5"},
+		"fd00::5:44325/x":                                   {"unparsed fd00::5:44325"},
+		"at 12:34:56":                                       nil,
+		"10.0.0.5:9090":                                     {"10.0.0.5"},
+		"node::ffff:10.0.0.5":                               {"10.0.0.5"},
+		"::ffff:10.0.0.5":                                   {"mapped 10.0.0.5"},
+		"[::ffff:a00:5]:1":                                  {"mapped 10.0.0.5"},
 	} {
-		if got := ipv6Runs(in); !reflect.DeepEqual(got, want) {
-			t.Errorf("ipv6Runs(%q) = %q, want %q", in, got, want)
+		var got []string
+		for _, tk := range addressTokens(in) {
+			switch {
+			case tk.unparsed:
+				got = append(got, "unparsed "+in[tk.start:tk.end])
+			case tk.mapped:
+				got = append(got, "mapped "+tk.addr.String())
+			default:
+				got = append(got, tk.addr.String())
+			}
 		}
-	}
-	if got := replaceIPv6("[fd00:0::5]:1 [fd00::50]:2 fd00::5", net.ParseIP("fd00::5"), "fd00:1::7"); got != "[fd00:1::7]:1 [fd00::50]:2 fd00:1::7" {
-		t.Errorf("replaceIPv6 = %q", got)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("addressTokens(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -569,7 +585,10 @@ func TestWriteRegistrationsDefersUnprobedContainerMode(t *testing.T) {
 	dyn := fakeDyn()
 	kc := k8sfake.NewSimpleClientset()
 	dst := &Agent{dynClient: dyn, kubeClient: kc, log: logrus.New()}
-	ph := []*corev1.Pod{containerModeRank("b", "lead-new", "u-L", "10.0.1.1"), containerModeRank("b", "wkr-new", "u-W", "10.0.1.5")}
+	// The placeholders have their pods' spec: the leader's probe too.
+	newLeader := containerModeRank("b", "lead-new", "u-L", "10.0.1.1")
+	newLeader.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
+	ph := []*corev1.Pod{newLeader, containerModeRank("b", "wkr-new", "u-W", "10.0.1.5")}
 	later, err := dst.writeRegistrations(ctx, record, ph)
 	if err != nil {
 		t.Fatal(err)
@@ -670,6 +689,146 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 				t.Errorf("the captured pod's address is still advertised: %s", sb)
 			}
 		})
+	}
+}
+
+// modeByReference sets the container's discovery mode through another
+// variable, $(MODE), which Kubernetes expands to value.
+func modeByReference(pod *corev1.Pod, value string) *corev1.Pod {
+	c := &pod.Spec.Containers[0]
+	env := []corev1.EnvVar{{Name: "MODE", Value: value}}
+	for _, e := range c.Env {
+		if e.Name == "DYN_KUBE_DISCOVERY_MODE" {
+			e.Value = "$(MODE)"
+		}
+		env = append(env, e)
+	}
+	c.Env = env
+	return pod
+}
+
+// Whether a registration waits for the restore is decided from the
+// destination placeholder, not from the captured pod. A rollout that drops
+// the readiness probe (the process hash unchanged) leaves a placeholder a
+// frontend routes to while it is still a placeholder; so does a discovery
+// mode set through $(VAR), which Kubernetes expands to "container".
+func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		src, dst func() *corev1.Pod
+	}{
+		{"probe dropped on rollout",
+			func() *corev1.Pod {
+				p := containerModeRank("a", "wkr-old", "u-w", "10.0.0.5")
+				p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
+				return p
+			},
+			func() *corev1.Pod { return containerModeRank("b", "wkr-new", "u-W", "10.0.1.5") }},
+		{"mode $(MODE) resolves to container",
+			func() *corev1.Pod {
+				return modeByReference(containerModeRank("a", "wkr-old", "u-w", "10.0.0.5"), "container")
+			},
+			func() *corev1.Pod {
+				return modeByReference(containerModeRank("b", "wkr-new", "u-W", "10.0.1.5"), "container")
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+			record, err := src.recordRegistrations(ctx, []*corev1.Pod{tc.src()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			dyn := fakeDyn()
+			dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{tc.dst()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("the registration exists before the restore (err %v): a frontend routes to the placeholder", err)
+			}
+			if err := dst.writeRestoredRegistrations(ctx, later); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); err != nil {
+				t.Errorf("not written once the restore completed: %v", err)
+			}
+		})
+	}
+}
+
+// The discovery mode is read as Kubernetes resolves the container's
+// environment: $(VAR) expands a variable defined before it, $$ escapes,
+// and a value that cannot be known here counts as container mode.
+func TestReadyOnlyOnceRestoredResolvesTheEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		env    []corev1.EnvVar
+		from   bool
+		defer_ bool
+	}{
+		{"literal pod", []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}}, false, false},
+		{"unset", nil, false, false},
+		{"$(MODE) is container", []corev1.EnvVar{{Name: "MODE", Value: "container"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}}, false, true},
+		{"$(MODE) is pod", []corev1.EnvVar{{Name: "MODE", Value: "pod"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}}, false, false},
+		{"$$(MODE) is the literal $(MODE)", []corev1.EnvVar{{Name: "MODE", Value: "container"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$$(MODE)"}}, false, false},
+		{"$(MODE) defined after it is not expanded", []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}, {Name: "MODE", Value: "container"}}, true, true},
+		{"$(MODE) from a reference", []corev1.EnvVar{{Name: "MODE", ValueFrom: &corev1.EnvVarSource{}}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}}, false, true},
+		{"chained $(A) of $(B)", []corev1.EnvVar{{Name: "B", Value: "container"}, {Name: "A", Value: "$(B)"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(A)"}}, false, true},
+		{"the last definition wins", []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}}, false, false},
+		{"envFrom only", nil, true, true},
+		{"explicit pod over envFrom", []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := kubeRank("a", "w", "u", "10.0.0.5", "kubernetes")
+			p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
+			var env []corev1.EnvVar
+			for _, e := range p.Spec.Containers[0].Env {
+				if e.Name != "DYN_KUBE_DISCOVERY_MODE" {
+					env = append(env, e)
+				}
+			}
+			p.Spec.Containers[0].Env = append(env, tc.env...)
+			if tc.from {
+				p.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{}}
+			}
+			if got := readyOnlyOnceRestored(p) != nil; got != tc.defer_ {
+				t.Errorf("deferred = %v, want %v", got, tc.defer_)
+			}
+		})
+	}
+}
+
+// A registration naming the pod's IPv4 address as an IPv4-mapped IPv6
+// address ([::ffff:a00:5]) advertises the destination pod's address after
+// the restore, never the captured pod's.
+func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
+	ctx := context.Background()
+	spec := workerSpec("10.0.0.5")
+	for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
+		e.(map[string]any)["transport"].(map[string]any)["tcp6"] = "[::ffff:a00:5]:44325/1c4c47d2f1de51/generate"
+	}
+	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dyn := fakeDyn()
+	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, _ := json.Marshal(got.Object["spec"])
+	if !strings.Contains(string(sb), "[::ffff:10.0.1.5]:44325") {
+		t.Errorf("the mapped address is not the destination pod's: %s", sb)
+	}
+	if strings.Contains(string(sb), "a00:5") || strings.Contains(string(sb), "10.0.0.5") {
+		t.Errorf("the captured pod's address is still advertised: %s", sb)
 	}
 }
 

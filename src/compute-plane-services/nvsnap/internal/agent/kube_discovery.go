@@ -31,10 +31,9 @@ package agent
 // the objects are written before it. In container mode it takes the
 // container's own readiness, which the gate does not reach; a container
 // with a readiness probe is held by it, one without is ready while it is
-// still a placeholder (readyOnlyOnceRestored). Such a rank's objects are
-// kept under another record key (kubeRegistrationAfterRestoreKey) and
-// written only once the restore succeeded, so nothing routes to the
-// placeholder. A frontend joins an object that appears after its
+// still a placeholder (readyOnlyOnceRestored, of the placeholder's own
+// spec). Such a rank's objects are written only once the restore
+// succeeded, so nothing routes to the placeholder. A frontend joins an object that appears after its
 // container is ready, so a late write only delays the route. The
 // restored process does not need its object meanwhile: Dynamo writes
 // it when it registers, which a restored process has done already.
@@ -54,6 +53,7 @@ import (
 	"fmt"
 	"github.com/sirupsen/logrus"
 	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -80,8 +80,10 @@ var dynamoWorkerMetadata = schema.GroupVersionResource{Group: "nvidia.com", Vers
 const kubeRegistrationKey = "kubeRegistrations.%d"
 
 // kubeRegistrationAfterRestoreKey holds instead the registrations of a
-// rank that a frontend could route to while it is a placeholder
-// (readyOnlyOnceRestored): written only after its restore succeeded.
+// rank the capture found a frontend could route to while a placeholder
+// (readyOnlyOnceRestored), so an agent that knows only kubeRegistrationKey
+// does not write them early. Whether a restore defers them is decided
+// from the placeholder, not from the key (writeRegistrations).
 const kubeRegistrationAfterRestoreKey = "kubeRegistrationsAfterRestore.%d"
 
 // isKubeRegistrationKey reports whether k is a rank's registrations in a
@@ -202,17 +204,9 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 func readyOnlyOnceRestored(pod *corev1.Pod) error {
 	container := false
 	for _, c := range pod.Spec.Containers {
-		explicit := false
-		for _, e := range c.Env {
-			if e.Name == "DYN_KUBE_DISCOVERY_MODE" {
-				explicit = true
-				if e.ValueFrom != nil || e.Value == "container" {
-					container = true // by reference: cannot tell, so as container mode
-				}
-			}
-		}
-		if !explicit && len(c.EnvFrom) > 0 {
-			container = true // envFrom may set it: cannot tell, so as container mode
+		// A value that cannot be known here counts as container mode.
+		if v, known := containerEnv(c, "DYN_KUBE_DISCOVERY_MODE"); !known || v == "container" {
+			container = true
 		}
 	}
 	if !container {
@@ -225,6 +219,80 @@ func readyOnlyOnceRestored(pod *corev1.Pod) error {
 		}
 	}
 	return nil
+}
+
+// containerEnv returns the value of the environment variable name in
+// container c as Kubernetes resolves it: envFrom first, then env in order,
+// the last definition winning, each value with $(VAR) expanded from the
+// variables defined before it and $$ an escaped $ (expandEnv). known is
+// false when the value depends on what cannot be read from the spec: a
+// valueFrom, an envFrom, or a reference to a variable not defined before
+// it (Kubernetes also defines service variables).
+func containerEnv(c corev1.Container, name string) (value string, known bool) {
+	type val struct {
+		s     string
+		known bool
+	}
+	vars := map[string]val{}
+	lookup := func(n string) (val, bool) {
+		if v, ok := vars[n]; ok {
+			return v, true
+		}
+		return val{}, false
+	}
+	for _, e := range c.Env {
+		if e.ValueFrom != nil {
+			vars[e.Name] = val{known: false}
+			continue
+		}
+		ok := true
+		s := expandEnv(e.Value, func(ref string) string {
+			v, defined := lookup(ref)
+			if !defined || !v.known {
+				ok = false
+				return "$(" + ref + ")"
+			}
+			return v.s
+		})
+		vars[e.Name] = val{s: s, known: ok}
+	}
+	if v, ok := vars[name]; ok {
+		return v.s, v.known
+	}
+	return "", len(c.EnvFrom) == 0
+}
+
+// expandEnv expands input as Kubernetes expands an environment value
+// (k8s.io/kubernetes third_party/forked/golang/expansion): $(NAME) is
+// mapping(NAME), $$ is $, and any other $ is left as it is.
+func expandEnv(input string, mapping func(string) string) string {
+	var b strings.Builder
+	checkpoint := 0
+	for cursor := 0; cursor < len(input); cursor++ {
+		if input[cursor] != '$' || cursor+1 >= len(input) {
+			continue
+		}
+		b.WriteString(input[checkpoint:cursor])
+		rest := input[cursor+1:]
+		advance := 1
+		switch rest[0] {
+		case '$':
+			b.WriteByte('$')
+		case '(':
+			if end := strings.IndexByte(rest, ')'); end > 0 {
+				b.WriteString(mapping(rest[1:end]))
+				advance = end + 1
+			} else {
+				b.WriteString("$(")
+			}
+		default:
+			b.WriteByte('$')
+			b.WriteByte(rest[0])
+		}
+		cursor += advance
+		checkpoint = cursor + 1
+	}
+	return b.String() + input[checkpoint:]
 }
 
 // recordRegistrations reads every Kubernetes-discovery rank's
@@ -274,13 +342,18 @@ type pendingRegistration struct {
 func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	var later []pendingRegistration
 	for i, p := range ranks {
-		v, after := record[fmt.Sprintf(kubeRegistrationKey, i)], false
+		v := record[fmt.Sprintf(kubeRegistrationKey, i)]
 		if w := record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, i)]; w != "" {
 			if v != "" {
 				return nil, fmt.Errorf("rank %d: the capture kept its registration twice", i)
 			}
-			v, after = w, true
+			v = w
 		}
+		// Whether a frontend could route to the placeholder before its
+		// restore is the placeholder's own spec, not the captured pod's:
+		// a rollout may drop a readiness probe or change the discovery
+		// mode without changing what is restored.
+		after := readyOnlyOnceRestored(p) != nil
 		if v == "" {
 			if kubeDiscoveryRank(p) {
 				return nil, fmt.Errorf("rank %d (%s) registers through Kubernetes, and its capture kept no registration", i, p.Name)
@@ -414,9 +487,11 @@ func podIPsOf(pod *corev1.Pod) []string {
 }
 
 // movePodAddresses returns spec (JSON) with each address of the captured
-// pod (old) replaced, as a whole address only (10.0.0.1 is not part of
-// 10.0.0.12; an IPv6 address in any of its forms), by the placeholder's
-// address of the same family (new). It fails when the result would still
+// pod (old) replaced by the placeholder's address of the same family
+// (new). Addresses are compared as parsed addresses (addressTokens), so
+// every form matches: IPv4, IPv6 in any notation, an IPv4-mapped IPv6
+// address (which keeps its form, ::ffff: and the placeholder's IPv4
+// address), bracketed or not. It fails when the result would still
 // advertise an address that is not the placeholder's where a peer
 // connects (foreignAddress): one of a family the placeholder has no
 // address of, or one the capture did not know to move. Such a
@@ -430,29 +505,41 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 	if err := d.Decode(&v); err != nil {
 		return nil, fmt.Errorf("registration spec: %w", err)
 	}
-	var v4, v6 string
-	for _, a := range new {
-		switch ip := net.ParseIP(a); {
-		case ip == nil:
-		case ip.To4() != nil && v4 == "":
+	var v4, v6 netip.Addr
+	for _, a := range parseAddrs(new) {
+		switch {
+		case a.Is4() && !v4.IsValid():
 			v4 = a
-		case ip.To4() == nil && v6 == "":
+		case a.Is6() && !v6.IsValid():
 			v6 = a
 		}
 	}
-	// IPv6 first: an IPv6 address may end in a dotted quad
-	// (2001:db8::10.0.0.1), which the IPv4 pass would otherwise move as
-	// the captured IPv4 address, leaving an IPv6 address neither pod has.
-	for _, a := range old {
-		if ip := net.ParseIP(a); ip != nil && ip.To4() == nil && v6 != "" {
-			walkStrings(v, false, func(s string, _ bool) string { return replaceIPv6(s, ip, v6) })
+	from := parseAddrs(old)
+	walkStrings(v, false, func(s string, _ bool) string {
+		var b strings.Builder
+		last := 0
+		for _, t := range addressTokens(s) {
+			if t.unparsed || !slices.Contains(from, t.addr) {
+				continue
+			}
+			to := v6
+			if t.addr.Is4() {
+				to = v4
+			}
+			if !to.IsValid() {
+				continue // left as it is: foreignAddress refuses it
+			}
+			b.WriteString(s[last:t.start])
+			if t.mapped {
+				b.WriteString(netip.AddrFrom16(to.As16()).String())
+			} else {
+				b.WriteString(to.String())
+			}
+			last = t.end
 		}
-	}
-	for _, a := range old {
-		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil && v4 != "" {
-			walkStrings(v, false, func(s string, _ bool) string { return replaceIPv4(s, a, v4) })
-		}
-	}
+		b.WriteString(s[last:])
+		return b.String()
+	})
 	moved, err := json.Marshal(v)
 	if err != nil {
 		return nil, fmt.Errorf("registration spec: %w", err)
@@ -463,38 +550,45 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 	return v, nil
 }
 
+// parseAddrs returns the addresses of ips that parse, unmapped (an
+// IPv4-mapped IPv6 address as its IPv4 address).
+func parseAddrs(ips []string) []netip.Addr {
+	var out []netip.Addr
+	for _, s := range ips {
+		if a, err := netip.ParseAddr(s); err == nil {
+			out = append(out, a.Unmap())
+		}
+	}
+	return out
+}
+
 // foreignAddress returns an address other than ips that spec names where
-// a peer would connect to it: an IPv4 or IPv6 address, or a host name, in
-// a string under a "transport" key, or in a URL. A run that looks like an
-// IPv6 address but does not parse as one (an address with its port and no
-// brackets) is foreign too: the restore cannot tell what to replace. ""
-// when there is none.
+// a peer would connect to it: an address (addressTokens, compared as
+// parsed addresses), or a host name, in a string under a "transport" key,
+// or in a URL. A run that looks like an IPv6 address but does not parse
+// as one (an address with its port and no brackets) is foreign too: the
+// restore cannot tell what to replace. "" when there is none.
 func foreignAddress(spec json.RawMessage, ips []string) string {
 	var v any
 	if err := json.Unmarshal(spec, &v); err != nil {
 		return "unparseable spec"
 	}
-	own := func(a net.IP) bool {
-		for _, s := range ips {
-			if a.Equal(net.ParseIP(s)) {
-				return true
-			}
-		}
-		return false
-	}
+	own := parseAddrs(ips)
 	other := ""
 	walkStrings(v, false, func(s string, transport bool) string {
 		if other != "" || (!transport && !strings.Contains(s, "://")) {
 			return s
 		}
-		toks := ipv4Tokens(s)
+		toks := addressTokens(s)
 		if strings.Contains(s, "://") {
 			// A URL's host, with or without a port: a name the restore
 			// cannot move.
 			if u, err := url.Parse(s); err == nil {
-				if h := u.Hostname(); h != "" && net.ParseIP(h) == nil {
-					other = s
-					return s
+				if h := u.Hostname(); h != "" {
+					if _, perr := netip.ParseAddr(h); perr != nil {
+						other = s
+						return s
+					}
 				}
 			}
 		}
@@ -503,20 +597,9 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 			other = s
 			return s
 		}
-		for _, a := range toks {
-			if !own(net.ParseIP(a)) {
-				other = a
-				return s
-			}
-		}
-		for _, run := range ipv6Runs(s) {
-			ip := net.ParseIP(run)
-			if ip == nil {
-				other = run
-				return s
-			}
-			if ip.To4() == nil && !own(ip) {
-				other = run
+		for _, t := range toks {
+			if t.unparsed || !slices.Contains(own, t.addr) {
+				other = s[t.start:t.end]
 				return s
 			}
 		}
@@ -525,63 +608,87 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 	return other
 }
 
-// ipv6Runs returns the runs of s that may be IPv6 addresses: the longest
-// runs of hex digits, colons and dots with two colons or more, not part of
-// a longer run of letters and digits. One that does not parse as an
-// address is returned only when it holds "::" (an address with its port
-// and no brackets); others ("12:34:56") are left out.
-func ipv6Runs(s string) []string {
-	var out []string
+// addrToken is an address addressTokens found in a string, at
+// [start, end).
+type addrToken struct {
+	start, end int
+	// addr is the address, unmapped: an IPv4-mapped IPv6 address is its
+	// IPv4 address, and mapped is set.
+	addr   netip.Addr
+	mapped bool
+	// unparsed is a run that looks like an IPv6 address (it holds "::")
+	// but does not parse as one, such as an address with its port and no
+	// brackets.
+	unparsed bool
+}
+
+// addressTokens returns the addresses written in s, in order and not
+// overlapping. Each longest run of hex digits, colons and dots is one
+// candidate. One with a colon, not part of a longer run of letters and
+// digits, is an IPv6 address when it parses as one (in any notation,
+// IPv4-mapped included), or unparsed when it holds "::"; otherwise, and
+// for a run with no colon, the dotted-quad IPv4 addresses in it that are
+// not part of a longer run of digits and dots are (10.0.0.1 in
+// 10.0.0.1:80 and in a10.0.0.1, not in 10.0.0.12 nor 10.0.0.1.5).
+func addressTokens(s string) []addrToken {
+	var out []addrToken
 	for i := 0; i < len(s); {
-		if !isIPv6Char(s[i]) || (i > 0 && isWordChar(s[i-1])) {
+		if !isAddrChar(s[i]) {
 			i++
 			continue
 		}
 		j := i
-		for j < len(s) && isIPv6Char(s[j]) {
+		for j < len(s) && isAddrChar(s[j]) {
 			j++
 		}
 		run := s[i:j]
-		if strings.Count(run, ":") >= 2 && (j == len(s) || !isWordChar(s[j])) &&
-			(net.ParseIP(run) != nil || strings.Contains(run, "::")) {
-			out = append(out, run)
+		bounded := (i == 0 || !isWordChar(s[i-1])) && (j == len(s) || !isWordChar(s[j]))
+		if strings.Contains(run, ":") && bounded {
+			if a, err := netip.ParseAddr(run); err == nil {
+				out = append(out, addrToken{start: i, end: j, addr: a.Unmap(), mapped: a.Is4In6()})
+				i = j
+				continue
+			}
+			if strings.Contains(run, "::") {
+				out = append(out, addrToken{start: i, end: j, unparsed: true})
+			}
 		}
+		out = append(out, ipv4In(s, i, j)...)
 		i = j
 	}
 	return out
 }
 
-// replaceIPv6 replaces in s each run (ipv6Runs) that is the IPv6 address
-// old, in whatever form it is written, by new.
-func replaceIPv6(s string, old net.IP, new string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		if !isIPv6Char(s[i]) || (i > 0 && isWordChar(s[i-1])) {
-			b.WriteByte(s[i])
-			i++
+// ipv4In returns the dotted-quad IPv4 addresses in s[i:j] that are not
+// part of a longer run of digits and dots.
+func ipv4In(s string, i, j int) []addrToken {
+	var out []addrToken
+	for k := i; k < j; {
+		if !isDigitOrDot(s[k]) {
+			k++
 			continue
 		}
-		j := i
-		for j < len(s) && isIPv6Char(s[j]) {
-			j++
+		l := k
+		for l < j && isDigitOrDot(s[l]) {
+			l++
 		}
-		run := s[i:j]
-		if ip := net.ParseIP(run); ip != nil && ip.To4() == nil && ip.Equal(old) && (j == len(s) || !isWordChar(s[j])) {
-			run = new
+		if a, err := netip.ParseAddr(s[k:l]); err == nil && a.Is4() {
+			out = append(out, addrToken{start: k, end: l, addr: a})
 		}
-		b.WriteString(run)
-		i = j
+		k = l
 	}
-	return b.String()
+	return out
 }
 
-func isIPv6Char(c byte) bool {
+func isAddrChar(c byte) bool {
 	return c == ':' || c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 func isWordChar(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
+
+func isDigitOrDot(c byte) bool { return c == '.' || (c >= '0' && c <= '9') }
 
 // hostPort matches a host name with a port, as a transport or URL names a
 // peer by name.
@@ -614,46 +721,6 @@ func walkStrings(v any, in bool, f func(s string, transport bool) string) any {
 		return v
 	}
 }
-
-// ipv4Tokens returns the dotted-quad IPv4 addresses in s that are not part
-// of a longer run of digits and dots.
-func ipv4Tokens(s string) []string {
-	var out []string
-	i := 0
-	for i < len(s) {
-		if !isDigitOrDot(s[i]) || (i > 0 && isDigitOrDot(s[i-1])) {
-			i++
-			continue
-		}
-		j := i
-		for j < len(s) && isDigitOrDot(s[j]) {
-			j++
-		}
-		if ip := net.ParseIP(s[i:j]); ip != nil && ip.To4() != nil && strings.Count(s[i:j], ".") == 3 {
-			out = append(out, s[i:j])
-		}
-		i = j
-	}
-	return out
-}
-
-// replaceIPv4 replaces each whole occurrence of the address old in s.
-func replaceIPv4(s, old, new string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); {
-		if strings.HasPrefix(s[i:], old) && (i == 0 || !isDigitOrDot(s[i-1])) &&
-			(i+len(old) == len(s) || !isDigitOrDot(s[i+len(old)])) {
-			b.WriteString(new)
-			i += len(old)
-			continue
-		}
-		b.WriteByte(s[i])
-		i++
-	}
-	return b.String()
-}
-
-func isDigitOrDot(c byte) bool { return c == '.' || (c >= '0' && c <= '9') }
 
 // writeGroupRegistrations is writeRegistrations for group record key.
 func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key string, ranks []*corev1.Pod) ([]pendingRegistration, error) {

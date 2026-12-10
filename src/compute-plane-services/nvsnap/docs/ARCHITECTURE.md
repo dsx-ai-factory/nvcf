@@ -365,7 +365,8 @@ is a group record: a ConfigMap naming every member's checkpoint
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
    gets its captured `DynamoWorkerMetadata` back, owned by its placeholder and
    moved to its addresses: each captured pod address, IPv4 or IPv6, becomes
-   the placeholder's address of the same family. A registration that would
+   the placeholder's address of the same family. Addresses are compared
+   parsed, so every written form matches (IPv4-mapped IPv6 included). A registration that would
    still name another address where a peer connects (a family the
    placeholder has no address of, or an address the capture did not know)
    is not written, and the instance starts again (`movePodAddresses`,
@@ -374,10 +375,13 @@ is a group record: a ConfigMap naming every member's checkpoint
    the restore, so it is written before. In container mode
    (`DYN_KUBE_DISCOVERY_MODE=container`) a frontend takes the container's own
    readiness, which the gate does not reach: for a GPU container without a
-   readiness probe, ready while still a placeholder, the capture keeps the
-   registration under `kubeRegistrationsAfterRestore.<i>` and the restore
-   writes it only once the restore succeeded (its instance IDs are claimed
-   before). A write that still fails after 30 s removes what it wrote and
+   readiness probe, ready while still a placeholder, the restore writes the
+   registration only once the restore succeeded (its instance IDs are
+   claimed before). That is decided from the placeholder's spec, not the
+   captured pod's, with the mode read as Kubernetes resolves the
+   environment: `$(VAR)` expanded, and a value that cannot be known counts
+   as container mode (`readyOnlyOnceRestored`). The capture keeps such a
+   rank's registration under `kubeRegistrationsAfterRestore.<i>`. A write that still fails after 30 s removes what it wrote and
    deletes the pods, whose replacements restore again. An agent that knows
    only `kubeRegistrations.<i>` finds no registration for such a rank and
    starts it cold. A restored rank whose engine dies loses its registration
