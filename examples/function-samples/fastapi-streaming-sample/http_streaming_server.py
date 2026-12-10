@@ -18,7 +18,7 @@ import math
 import os
 
 import uvicorn
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
@@ -41,12 +41,46 @@ MAX_REPEATS = _env_limit("ECHO_MAX_REPEATS", 10_000, int)
 MAX_RESPONSE_BYTES = _env_limit("ECHO_MAX_RESPONSE_BYTES", 16 * 1024 * 1024, int)
 MAX_DELAY_SECONDS = _env_limit("ECHO_MAX_DELAY_SECONDS", 60.0, float)
 MAX_STREAM_SECONDS = _env_limit("ECHO_MAX_STREAM_SECONDS", 600.0, float)
+# Whole request body. JSON escapes can make a message up to six times larger.
+MAX_REQUEST_BYTES = _env_limit("ECHO_MAX_REQUEST_BYTES", 8 * 1024 * 1024, int)
 
 # Each server-sent event wraps a word in "data: " and a blank line.
 SSE_FRAME_BYTES = len("data: \n\n")
 
 
+def _body_too_large():
+    return HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                         f"request body is over {MAX_REQUEST_BYTES} bytes")
+
+
+class RequestBodyLimit:
+    """Reject a request body over MAX_REQUEST_BYTES before the app reads it all into memory."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            if declared.isdigit() and int(declared) > MAX_REQUEST_BYTES:
+                raise _body_too_large()
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > MAX_REQUEST_BYTES:
+                raise _body_too_large()
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
 app = FastAPI()
+app.add_middleware(RequestBodyLimit)
 
 
 @app.exception_handler(RequestValidationError)
@@ -67,8 +101,9 @@ def get_health() -> HealthCheck:
 
 class StreamingEcho(BaseModel):
     message: str
-    repeats: int = Field(default=1, ge=0, le=MAX_REPEATS)
-    delay: float = Field(default=0.01, ge=0, le=MAX_DELAY_SECONDS, allow_inf_nan=False)
+    repeats: int = Field(default=1, ge=0, le=MAX_REPEATS, validate_default=True)
+    delay: float = Field(default=0.01, ge=0, le=MAX_DELAY_SECONDS, allow_inf_nan=False,
+                         validate_default=True)
 
     @model_validator(mode="after")
     def check_limits(self):

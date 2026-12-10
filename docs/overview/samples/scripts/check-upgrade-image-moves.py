@@ -95,6 +95,12 @@ def pair_repositories(running, target):
     return pairs, unmatched
 
 
+def tagged(found, repositories):
+    """Return each repository with every tag recorded for it, for manual comparison."""
+    return ", ".join(f"{repository}:{tag}" for repository in repositories
+                     for tag in sorted(found[repository]))
+
+
 def compare(before_file, render_dir):
     running = collect(line.split("\t", 1)[1]
                       for line in Path(before_file).read_text(encoding="utf-8").splitlines()
@@ -119,8 +125,8 @@ def compare(before_file, render_dir):
                  else f"{current_repository} -> {planned_repository}")
         print(f"BACKWARD {name}: running {current}, the render pulls {planned} ({where})")
     for name, current, planned in unmatched:
-        print(f"UNMATCHED {name}: running {', '.join(current)}; the render pulls "
-              f"{', '.join(planned)}. Compare these versions by hand")
+        print(f"UNMATCHED {name}: running {tagged(running, current)}; the render pulls "
+              f"{tagged(target, planned)}. Compare these versions by hand")
     if backward:
         print(f"{len(backward)} image(s) would move to an older version; stop and read "
               "'Releases not covered yet' and Step 3", file=sys.stderr)

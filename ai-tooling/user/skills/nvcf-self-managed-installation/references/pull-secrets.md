@@ -25,25 +25,33 @@ helm install kyverno kyverno/kyverno -n kyverno --create-namespace \
 ### 2. Create control-plane pull secrets
 
 ```bash
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-read -r -s -p "NGC API key: " NGC_API_KEY && echo && export NGC_API_KEY
+printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
   kubectl --context <control-plane-context> create namespace "$ns" \
     --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
 done
 
-for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
-  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
-    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
-    kubectl --context <control-plane-context> create secret generic nvcr-creds \
-      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
-      --namespace="$ns" \
-      --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
-done
+if [ -z "$NGC_API_KEY" ]; then
+  echo "No key entered. Pull secrets not changed." >&2
+else
+  export NGC_API_KEY
+  for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
+    printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+      "$(printf '%s:%s' "$REGISTRY_USER" "$NGC_API_KEY" | base64 | tr -d '\n')" |
+      kubectl --context <control-plane-context> create secret generic nvcr-creds \
+        --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+        --namespace="$ns" \
+        --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
+  done
+fi
 ```
 
-For non-NGC registries, replace `--docker-server`, `--docker-username`, and `--docker-password`.
+For a non-NGC registry, set `REGISTRY` to its host and `REGISTRY_USER` to its user name, then enter its password at the prompt.
 
 ### 3. Apply Kyverno ClusterPolicy
 

@@ -21,6 +21,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -47,6 +48,10 @@ class EchoLimitTest(unittest.TestCase):
     def start(self, **limits):
         env = {name: str(value) for name, value in limits.items()}
         with mock.patch.dict(os.environ, env):
+            # Limits exported in the developer's shell must not change the defaults under test.
+            for name in [name for name in os.environ
+                         if name.startswith("GRPC_ECHO_") and name not in env]:
+                del os.environ[name]
             sys.modules.pop("grpc_echo_server", None)
             server_module = importlib.import_module("grpc_echo_server")
         server, port = server_module.create_server("127.0.0.1:0")
@@ -98,6 +103,28 @@ class EchoLimitTest(unittest.TestCase):
             for _ in stub.EchoMessageStreaming(idle_requests(), timeout=20):
                 pass
         self.assertEqual(caught.exception.code(), grpc.StatusCode.CANCELLED)
+
+    def test_time_limit_counts_time_queued_for_a_worker(self):
+        # One worker: the second stream waits until the first one is cancelled.
+        stub = self.start(GRPC_ECHO_WORKERS=1, GRPC_ECHO_MAX_CONCURRENT_RPCS=2,
+                          GRPC_ECHO_MAX_STREAM_SECONDS=1)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def idle_requests():
+            yield echo_pb2.EchoRequest(message="first")
+            release.wait(30)
+
+        first = stub.EchoMessageStreaming(idle_requests(), timeout=20)
+        self.assertEqual(next(first).message, "first")
+        started = time.monotonic()
+        second = stub.EchoMessageStreaming(idle_requests(), timeout=20)
+        with self.assertRaises(grpc.RpcError) as caught:
+            for _ in second:
+                pass
+        self.assertEqual(caught.exception.code(), grpc.StatusCode.CANCELLED)
+        # Without counting queue time, the second stream would stay open about two seconds.
+        self.assertLess(time.monotonic() - started, 1.6)
 
     def test_invalid_limit_environment_fails_startup(self):
         for value in ("-1", "nan", "many"):

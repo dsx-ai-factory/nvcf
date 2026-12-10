@@ -105,16 +105,24 @@ for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-m
 done
 
 # Only if pulling from a private registry (e.g., NGC nvcr.io)
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-read -r -s -p "NGC API key: " NGC_API_KEY && echo && export NGC_API_KEY
-for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
-  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
-    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
-    kubectl create secret generic nvcr-creds \
-      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
-      --namespace="$ns" \
-      --dry-run=client -o yaml | kubectl apply -f -
-done
+printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+if [ -z "$NGC_API_KEY" ]; then
+  echo "No key entered. Pull secrets not changed." >&2
+else
+  export NGC_API_KEY
+  for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
+    printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+      "$(printf '%s:%s' "$REGISTRY_USER" "$NGC_API_KEY" | base64 | tr -d '\n')" |
+      kubectl create secret generic nvcr-creds \
+        --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+        --namespace="$ns" \
+        --dry-run=client -o yaml | kubectl apply -f -
+  done
+fi
 ```
 
 If using pull secrets, you must also configure each helmfile release to reference them. See [Image Pull Secrets](#image-pull-secrets).
@@ -417,16 +425,24 @@ helm repo update
 helm install kyverno kyverno/kyverno -n kyverno --create-namespace
 
 # 2. Create pull secret in each namespace
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-read -r -s -p "NGC API key: " NGC_API_KEY && echo && export NGC_API_KEY
-for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
-  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
-    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
-    kubectl create secret generic nvcr-creds \
-      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
-      --namespace="$ns" \
-      --dry-run=client -o yaml | kubectl apply -f -
-done
+printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+if [ -z "$NGC_API_KEY" ]; then
+  echo "No key entered. Pull secrets not changed." >&2
+else
+  export NGC_API_KEY
+  for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
+    printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+      "$(printf '%s:%s' "$REGISTRY_USER" "$NGC_API_KEY" | base64 | tr -d '\n')" |
+      kubectl create secret generic nvcr-creds \
+        --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+        --namespace="$ns" \
+        --dry-run=client -o yaml | kubectl apply -f -
+  done
+fi
 
 # 3. Apply the Kyverno ClusterPolicy
 kubectl apply -f kyverno-imagepullsecret-policy.yaml

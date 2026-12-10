@@ -111,8 +111,8 @@ class ImageMoveChecks(unittest.TestCase):
         self.write_render("nvcr.io/nvidia/nvcf/agent:1.0.0", "docker.io/example/agent:1.0.0")
         result = self.run_script("compare", str(self.before), str(self.render))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("UNMATCHED agent: running mirror.example/team/agent; the render pulls "
-                      "docker.io/example/agent, nvcr.io/nvidia/nvcf/agent. "
+        self.assertIn("UNMATCHED agent: running mirror.example/team/agent:2.0.0; the render pulls "
+                      "docker.io/example/agent:1.0.0, nvcr.io/nvidia/nvcf/agent:1.0.0. "
                       "Compare these versions by hand", result.stdout)
         self.assertIn("(0 compared)", result.stdout)
 
