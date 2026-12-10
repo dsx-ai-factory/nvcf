@@ -94,6 +94,18 @@ class PullSecretChecks(unittest.TestCase):
         self.assert_secrets_hold_key("registry.example.com", "robot")
         self.assert_key_never_leaks()
 
+    def test_exported_internal_names_do_not_carry_the_key(self):
+        env = {**self.env, "NGC_API_KEY": KEY, "password": "x", "auth": "x",
+               "docker_config": "x"}
+        result = subprocess.run(["bash", str(SCRIPT)], env=env,
+                                stdin=subprocess.DEVNULL, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_secrets_hold_key()
+        self.assert_key_never_leaks()
+        for call in self.calls():
+            for name in ("password", "auth", "docker_config"):
+                self.assertNotRegex(call["env"], rf"(?m)^{name}=")
+
     def test_does_not_send_the_ngc_key_to_another_registry(self):
         env = {**self.env, "NGC_API_KEY": KEY, "REGISTRY": "registry.example.com"}
         result = subprocess.run(["bash", str(SCRIPT)], env=env,
