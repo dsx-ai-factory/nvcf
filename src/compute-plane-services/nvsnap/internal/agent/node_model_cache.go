@@ -113,9 +113,12 @@ type nodeModelCache struct {
 	harvested map[types.UID]bool   // pods whose volume was looked at
 	counted   map[types.UID]bool   // pods whose init outcome was counted
 	restamped map[string]bool      // generations from before the completeness rule already judged
-	reserved  int64                // bytes promised to attempts in flight
-	inUse     map[string]bool      // keys a pending or running pod on the node uses
-	inUseFam  map[string]bool      // families of those keys (model_cache_sibling.go)
+	// restampLater: keys whose judging at start hit an I/O error, with
+	// their recorded sharing parameters; each tick judges them again.
+	restampLater map[string]modelcache.Sharing
+	reserved     int64           // bytes promised to attempts in flight
+	inUse        map[string]bool // keys a pending or running pod on the node uses
+	inUseFam     map[string]bool // families of those keys (model_cache_sibling.go)
 
 	// Single flight (model_cache_flight.go).
 	singleFlight  bool
@@ -141,7 +144,7 @@ func newNodeModelCache(cfg NodeModelCacheConfig, kube kubernetes.Interface, node
 		store: &modelcache.Store{Root: cfg.Root}, kube: kube, node: node, ns: ns,
 		podsRoot: cachedirPodsRoot, tenants: tenants, main: main, peerURL: peerURL,
 		client: peerHTTPClient, maxPercent: pct, fetchTimeout: to, log: log, statfs: statfsBytes,
-		busy: map[string]int{}, evicting: map[string]bool{}, failed: map[string]time.Time{}, harvested: map[types.UID]bool{}, counted: map[types.UID]bool{}, inUse: map[string]bool{}, inUseFam: map[string]bool{}, restamped: map[string]bool{},
+		busy: map[string]int{}, evicting: map[string]bool{}, failed: map[string]time.Time{}, harvested: map[types.UID]bool{}, counted: map[types.UID]bool{}, inUse: map[string]bool{}, inUseFam: map[string]bool{}, restamped: map[string]bool{}, restampLater: map[string]modelcache.Sharing{},
 		singleFlight: cfg.SingleFlight, podsWrite: cfg.PodsRoot, followMax: 5 * time.Hour,
 		timing: defaultStreamTiming, leaseDuration: 30 * time.Second,
 		flights: map[types.UID]*flight{}, liveSources: map[string]*liveSource{}, leaseSeen: map[string]leaseObs{},
@@ -227,7 +230,31 @@ func (c *nodeModelCache) restampAtStart(ctx context.Context) {
 			}
 			continue
 		}
-		c.restampLegacy(ctx, key, sh)
+		if _, retry := c.restampLegacyRetry(ctx, key, sh); retry {
+			c.mu.Lock()
+			c.restampLater[key] = sh
+			c.mu.Unlock()
+		}
+	}
+}
+
+// retryRestamps judges again the keys whose judging at start hit an I/O
+// error (a full or failing disk), until a judging of each ends without
+// one: no pod of the key need come for the node to offer its copy. A key
+// evicted meanwhile has no generation left, and ends at once.
+func (c *nodeModelCache) retryRestamps(ctx context.Context) {
+	c.mu.Lock()
+	keys := make(map[string]modelcache.Sharing, len(c.restampLater))
+	for k, sh := range c.restampLater {
+		keys[k] = sh
+	}
+	c.mu.Unlock()
+	for key, sh := range keys {
+		if _, retry := c.restampLegacyRetry(ctx, key, sh); !retry {
+			c.mu.Lock()
+			delete(c.restampLater, key)
+			c.mu.Unlock()
+		}
 	}
 }
 
@@ -318,6 +345,7 @@ func (c *nodeModelCache) tick(ctx context.Context) {
 			c.store.Touch(k)
 		}
 	}
+	c.retryRestamps(ctx)
 	c.endFlights(ctx, live)
 	c.removeStalePlans(live)
 	c.evict(ctx, 0)
@@ -418,11 +446,18 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 // before deleting it. A helper from before the rule that is seeding from
 // it when it goes finds the copy unusable and downloads.
 func (c *nodeModelCache) restampLegacy(ctx context.Context, key string, sh modelcache.Sharing) bool {
+	ok, _ := c.restampLegacyRetry(ctx, key, sh)
+	return ok
+}
+
+// restampLegacyRetry is restampLegacy, and also reports whether a
+// generation is left to judge again: its judging hit an I/O error, or the
+// key was held by an eviction.
+func (c *nodeModelCache) restampLegacyRetry(ctx context.Context, key string, sh modelcache.Sharing) (ok, retry bool) {
 	if !c.begin(key, false) {
-		return false
+		return false, true
 	}
 	defer c.end(key)
-	ok := false
 	for _, gen := range c.store.Generations(key) {
 		c.mu.Lock()
 		done := c.restamped[gen]
@@ -434,6 +469,7 @@ func (c *nodeModelCache) restampLegacy(ctx context.Context, key string, sh model
 		servable, err := c.store.Restamp(gen, sh)
 		if err != nil && modelcache.Transient(err) {
 			log.WithError(err).Warn("model cache: judging a copy from before the completeness rule failed; trying again")
+			retry = true
 			continue
 		}
 		if err != nil {
@@ -454,7 +490,7 @@ func (c *nodeModelCache) restampLegacy(ctx context.Context, key string, sh model
 		ok = ok || servable
 	}
 	if !ok {
-		return false
+		return false, retry
 	}
 	latest, _, ok := c.store.Latest(key)
 	if ok {
@@ -462,7 +498,7 @@ func (c *nodeModelCache) restampLegacy(ctx context.Context, key string, sh model
 			c.log.WithError(err).WithField("key", key).Warn("model cache: registering a judged copy failed; the next reconcile lists it")
 		}
 	}
-	return ok
+	return ok, retry
 }
 
 // countInit counts a wrapped init's outcome once per pod, and reports

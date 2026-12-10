@@ -190,3 +190,34 @@ func TestModelCacheRecordsAKeysSharingParameters(t *testing.T) {
 		t.Fatalf("recorded %+v (%v), want varies by pod in model_v1", sh, ok)
 	}
 }
+
+// A copy judged at start whose verdict could not be written (the disk
+// full or failing) is judged again on a later tick, with no pod of its
+// key on the node, and offered once the write succeeds.
+func TestModelCacheRetriesAStartJudgingAfterAnIOError(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	pod := cachePodWith(t, "w-1", "a", "u1", podNameEnv)
+	key := keyOf(pod)
+	gen := legacyGeneration(t, a.c.store, key, under("model_v1", fullTree()))
+	ruleZero(t, gen)
+	d, ok := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0)
+	if !ok {
+		t.Fatal("fixture is not a cache download")
+	}
+	if err := a.c.store.SetSharing(key, d.Sharing()); err != nil {
+		t.Fatal(err)
+	}
+	readOnly(t, gen)
+	startAgent(a)
+	if _, listed := sourcesOf(t, kube, key)["a"]; listed {
+		t.Fatal("offered while its verdict could not be written")
+	}
+	if err := os.Chmod(gen, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.c.tick(context.Background())
+	if got := sourcesOf(t, kube, key)["a"]; got != filepath.Base(gen) {
+		t.Fatalf("after the disk recovered: listed for %q, want %q", got, filepath.Base(gen))
+	}
+}
