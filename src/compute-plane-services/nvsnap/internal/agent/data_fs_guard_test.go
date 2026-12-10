@@ -654,3 +654,64 @@ func TestDataFSBlockedHandlerCountsRequests(t *testing.T) {
 		t.Errorf("rejected API paths not counted under the bounded route \"/\": %v", count("/", "503")-o0)
 	}
 }
+
+// containerd's snapshots/ mounted from the data disk two levels down
+// (io.containerd.snapshotter.v1.overlayfs/snapshots), its parent and the
+// root on the root disk: the data shares the image filesystem.
+func TestCheckDataFSNestedSnapshotsMount(t *testing.T) {
+	f := fakeFS{dev: map[string]uint64{
+		"/host/var/lib/containerd": devRoot,
+		"/host/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs": devRoot,
+		"/host/var/lib/kubelet":        devRoot,
+		"/mnt/nvme/nvsnap/checkpoints": devNVMe,
+	}, kids: map[string][]string{"/host/var/lib/containerd": {"io.containerd.snapshotter.v1.overlayfs"}}}
+	mounts := []MountDev{
+		{Point: "/host", Dev: devRoot},
+		{Point: "/host/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots", Dev: devNVMe},
+		{Point: "/host/var/lib/containerdX", Dev: devNVMe + 1}, // not under the root
+	}
+	c := DataFSCheck{
+		DataDirs:     []DataDir{{Name: "checkpoints", Path: "/mnt/nvme/nvsnap/checkpoints"}},
+		ImageStorage: ImageStorageCandidates("/var/lib/containerd"),
+		KubeletRoot:  "/var/lib/kubelet", HostRoot: "/host",
+		Stat: f.stat, Holds: f.holds, Children: f.children,
+		Mounts: func() ([]MountDev, error) { return mounts, nil },
+	}
+	if v := CheckDataFS(c); v.Result != DataFSOnImage || v.Ready {
+		t.Fatalf("data on the snapshots disk: got %s ready=%v (%s), want on_image_fs", v.Result, v.Ready, v.Reason)
+	}
+	// A mount under nvsnap-* is nvsnap data, not image storage.
+	mounts[1].Point = "/host/var/lib/containerd/nvsnap-checkpoints"
+	if v := CheckDataFS(c); v.Result != DataFSOK {
+		t.Errorf("an nvsnap-* mount counted as image storage: got %s (%s)", v.Result, v.Reason)
+	}
+	// Without the mount table the guard cannot tell.
+	c.Mounts = func() ([]MountDev, error) { return nil, syscall.EACCES }
+	if v := CheckDataFS(c); v.Result != DataFSUnknown {
+		t.Errorf("unreadable mount table: got %s, want unknown", v.Result)
+	}
+}
+
+func TestParseMountInfo(t *testing.T) {
+	in := "22 1 259:1 / /host rw - ext4 /dev/nvme0n1p1 rw\n" +
+		"901 22 259:7 / /host/var/lib/containerd/a\\040b rw - ext4 /dev/nvme1n1 rw\n" +
+		"bad line\n"
+	got := parseMountInfo(in)
+	if len(got) != 2 || got[1].Point != "/host/var/lib/containerd/a b" {
+		t.Fatalf("got %+v", got)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat("/", &st); err != nil {
+		t.Skip(err)
+	}
+	// The device encoding matches stat(2): read our own root's.
+	own, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		t.Skip(err)
+	}
+	for _, m := range parseMountInfo(string(own)) {
+		if m.Point == "/" && m.Dev != uint64(st.Dev) { //nolint:unconvert
+			t.Errorf("/ device %d from mountinfo, %d from stat", m.Dev, st.Dev)
+		}
+	}
+}

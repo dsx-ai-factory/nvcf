@@ -38,6 +38,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -109,6 +110,18 @@ type DataFSCheck struct {
 	// the directory. Each entry (content store, snapshotter, ...) may be a
 	// filesystem of its own, and counts as image storage too.
 	Children func(path string) ([]string, error)
+	// Mounts lists the mounts the agent sees, from its mount table; nil
+	// reads /proc/self/mountinfo. A mount anywhere under an image storage
+	// root (containerd's snapshots/ inside its snapshotter directory, say)
+	// is image storage too, at any depth.
+	Mounts func() ([]MountDev, error)
+}
+
+// MountDev is a mount table entry: its mountpoint (as the agent sees it)
+// and its device.
+type MountDev struct {
+	Point string
+	Dev   uint64
 }
 
 // runtimeChildren lists a runtime root's entries; a missing root has none.
@@ -204,9 +217,15 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 		children = runtimeChildren
 	}
 
+	mountsOf := c.Mounts
+	if mountsOf == nil {
+		mountsOf = selfMounts
+	}
+
 	imageDev := map[uint64]string{}
 	seen := map[string]bool{}
 	var problems []string
+	mounts, merr := mountsOf()
 	for _, p := range c.ImageStorage {
 		if p == "" || seen[filepath.Clean(p)] {
 			continue
@@ -247,6 +266,21 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 				case errors.Is(kerr, fs.ErrNotExist):
 				default:
 					problems = append(problems, fmt.Sprintf("image storage %s: %v", kp, kerr))
+				}
+			}
+			// And every mount under it, at any depth (a snapshots/ two
+			// levels down mounted from another disk), outside nvsnap-*.
+			if merr != nil {
+				problems = append(problems, fmt.Sprintf("image storage %s: mount table: %v", p, merr))
+			}
+			root := filepath.Clean(host(p))
+			for _, m := range mounts {
+				rel, err := filepath.Rel(root, m.Point)
+				if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "nvsnap-") {
+					continue
+				}
+				if _, ok := imageDev[m.Dev]; !ok {
+					imageDev[m.Dev] = filepath.Join(p, rel)
 				}
 			}
 		case errors.Is(err, fs.ErrNotExist):
@@ -549,4 +583,50 @@ func (c Config) DataDirs() []DataDir {
 		dirs = append(dirs, DataDir{Name: "model-cache", Path: c.NodeModelCache.Root})
 	}
 	return dirs
+}
+
+// selfMounts reads the agent's mount table.
+func selfMounts() ([]MountDev, error) {
+	b, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return nil, err
+	}
+	return parseMountInfo(string(b)), nil
+}
+
+// parseMountInfo reads mountinfo lines: the device (major:minor, encoded
+// as stat(2) reports st_dev) and the mountpoint, octal escapes undone.
+func parseMountInfo(s string) []MountDev {
+	var out []MountDev
+	for _, line := range strings.Split(s, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 5 {
+			continue
+		}
+		maj, min, ok := strings.Cut(f[2], ":")
+		ma, err1 := strconv.ParseUint(maj, 10, 32)
+		mi, err2 := strconv.ParseUint(min, 10, 32)
+		if !ok || err1 != nil || err2 != nil {
+			continue
+		}
+		dev := (mi & 0xff) | ((ma & 0xfff) << 8) | ((mi &^ 0xff) << 12) | ((ma &^ 0xfff) << 32)
+		out = append(out, MountDev{Point: unescapeMountPath(f[4]), Dev: dev})
+	}
+	return out
+}
+
+// unescapeMountPath undoes mountinfo's octal escapes (\040 for a space).
+func unescapeMountPath(p string) string {
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		if p[i] == '\\' && i+3 < len(p) {
+			if n, err := strconv.ParseUint(p[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(n))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(p[i])
+	}
+	return b.String()
 }
