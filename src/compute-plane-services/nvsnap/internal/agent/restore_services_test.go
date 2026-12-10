@@ -323,3 +323,110 @@ func TestCrossNamespaceServicesExemptOnlyASourceServicesOwnAddress(t *testing.T)
 		t.Fatalf("source Services at their own addresses: moves %q err %v", moves, err)
 	}
 }
+
+// Every relation a captured Service's old cluster address (VIP) can have
+// to the cluster at a restore elsewhere, through the generated /etc/hosts
+// lines and DNAT rules and then kube-proxy (a VIP reaches its Service's
+// endpoints). The rule: the restore is refused, before any rule is
+// installed, when an old VIP is held by any Service other than its own
+// counterpart in the new namespace or the captured Service itself at
+// that recorded address.
+func TestCrossNamespaceServicesOldVIPRelations(t *testing.T) {
+	captured := []string{"a=10.96.0.1", "b=10.96.0.2"}
+	type svc struct{ ns, name, ip string }
+	cases := []struct {
+		name     string
+		services []svc
+		refused  string            // a refusal containing this, or "" when restored
+		reach    map[string]string // name -> the Service (ns/name) its connections reach
+	}{
+		{"fresh VIPs, nothing holds the old ones",
+			[]svc{{"sr-b", "a", "10.96.1.1"}, {"sr-b", "b", "10.96.1.2"}}, "",
+			map[string]string{"a": "sr-b/a", "b": "sr-b/b"}},
+		{"a counterpart kept its own old VIP (no move, no rule)",
+			[]svc{{"sr-b", "a", "10.96.0.1"}, {"sr-b", "b", "10.96.1.2"}}, "",
+			map[string]string{"a": "sr-b/a", "b": "sr-b/b"}},
+		{"the captured Services still at their own VIPs in the captured namespace",
+			[]svc{{"sr-b", "a", "10.96.1.1"}, {"sr-b", "b", "10.96.1.2"}, {"sr-a", "a", "10.96.0.1"}, {"sr-a", "b", "10.96.0.2"}}, "",
+			map[string]string{"a": "sr-b/a", "b": "sr-b/b"}},
+		{"the new namespace's Services swapped the old VIPs",
+			[]svc{{"sr-b", "a", "10.96.0.2"}, {"sr-b", "b", "10.96.0.1"}}, "refused", nil},
+		{"captured b, recreated in the captured namespace at a's old VIP",
+			[]svc{{"sr-b", "a", "10.96.1.1"}, {"sr-b", "b", "10.96.1.2"}, {"sr-a", "b", "10.96.0.1"}}, "Service b of namespace sr-a", nil},
+		{"an uncaptured Service of the new namespace at an old VIP",
+			[]svc{{"sr-b", "a", "10.96.1.1"}, {"sr-b", "b", "10.96.1.2"}, {"sr-b", "c", "10.96.0.2"}}, "Service c of namespace sr-b", nil},
+		{"a third namespace's Service at an old VIP",
+			[]svc{{"sr-b", "a", "10.96.1.1"}, {"sr-b", "b", "10.96.1.2"}, {"team-c", "m", "10.96.0.1"}}, "Service m of namespace team-c", nil},
+	}
+	for _, tc := range cases {
+		var target []corev1.Service
+		vip := map[string]string{} // VIP -> ns/name, as kube-proxy serves it
+		for _, s := range tc.services {
+			target = append(target, clusterIPService(s.ns, s.name, s.ip))
+			vip[s.ip] = s.ns + "/" + s.name
+		}
+		moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, target, nil, nil, nil)
+		if tc.refused != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.refused) {
+				t.Errorf("%s: moves %q, err %v; want a refusal containing %q", tc.name, moves, err, tc.refused)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: refused: %v", tc.name, err)
+			continue
+		}
+		aliases := serviceHostAliases(names, "cluster.local")
+		for n, want := range tc.reach {
+			if got := vip[reachThroughHostsAndNAT(t, n+".sr-a.svc.cluster.local", aliases, moves)]; got != want {
+				t.Errorf("%s: %s reaches %q, want %q (moves %q)", tc.name, n, got, want, moves)
+			}
+			// A process that kept the old VIP from before the capture.
+			old := map[string]string{"a": "10.96.0.1", "b": "10.96.0.2"}[n]
+			if got := vip[natDestination(old, moves)]; got != want {
+				t.Errorf("%s: %s's captured VIP %s reaches %q, want %q", tc.name, n, old, got, want)
+			}
+		}
+	}
+}
+
+// A replicated Service of the new namespace that kept its own old VIP:
+// nothing moves it and no rule catches it, so a new connection goes to
+// the VIP and kube-proxy spreads it over both replicas.
+func TestCrossNamespaceServicesReplicatedCounterpartAtItsOwnVIPReachesBothReplicas(t *testing.T) {
+	captured := []string{"backend=10.96.0.10"}
+	dest := clusterIPService("sr-b", "backend", "10.96.0.10")
+	moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dest}, nil, nil, nil)
+	if err != nil || moves != "" {
+		t.Fatalf("moves %q err %v; want none", moves, err)
+	}
+	ip := reachThroughHostsAndNAT(t, "backend.sr-a.svc.cluster.local", serviceHostAliases(names, "cluster.local"), moves)
+	endpoints := map[string][]string{"10.96.0.10": {"10.1.0.21", "10.1.0.22"}} // kube-proxy's view of the VIP
+	if got := endpoints[ip]; len(got) != 2 {
+		t.Fatalf("backend.sr-a.svc reaches %s, which serves %v; want the VIP and both replicas", ip, got)
+	}
+	if v4, v6 := instanceNATRules(moves); len(v4)+len(v6) != 0 {
+		t.Fatalf("a rule catches the VIP: %v %v", v4, v6)
+	}
+}
+
+// natDestination is where the DNAT rules of instanceNATRules(moves) send a
+// connection to ip.
+func natDestination(ip, moves string) string {
+	v4, v6 := instanceNATRules(moves)
+	for _, r := range append(v4, v6...) {
+		var dst, to string
+		for i := 0; i+1 < len(r); i++ {
+			switch r[i] {
+			case "-d":
+				dst = r[i+1]
+			case "--to-destination":
+				to = r[i+1]
+			}
+		}
+		if d, _, _ := strings.Cut(dst, "/"); d == ip {
+			return to
+		}
+	}
+	return ip
+}

@@ -872,3 +872,37 @@ func TestNSRestoreElsewhereRefusesAMovedAddressAThirdNamespaceHolds(t *testing.T
 		t.Fatalf("%d member restores sent before the refusal", len(h.requests))
 	}
 }
+
+// The tenth-pass case through the restore itself: captured frontend was
+// recreated in the captured namespace at backend's old VIP. The move of
+// backend's VIP would send frontend's traffic from the restored pods to
+// the new namespace's backend, so the restore is refused before any
+// member restore (which installs the rules) is sent.
+func TestNSRestoreElsewhereRefusesASourceServiceAtAnotherCapturedVIP(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.Services = []string{"backend=10.96.0.10", "frontend=10.96.0.11"}
+	for _, s := range []*corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.10"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "frontend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.11"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "frontend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"}},
+	} {
+		if _, err := b.kc.CoreV1().Services(s.Namespace).Create(ctx, s, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, ph, h := b.groupBed(t, rec, "b", "10.1.0.6")
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(rctx, view, ph)
+	if err == nil || !strings.Contains(err.Error(), "Service frontend of namespace a") {
+		t.Fatalf("restore with a/frontend at backend's captured VIP: %v, want a refusal naming it", err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != 0 {
+		t.Fatalf("%d member restores sent before the refusal", len(h.requests))
+	}
+}
