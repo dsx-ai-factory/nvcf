@@ -166,3 +166,59 @@ func TestBirthTakesAZeroBirthTimeAsUnknown(t *testing.T) {
 		t.Fatalf("a birth time reads %v (%v)", at, ok)
 	}
 }
+
+// noBirthTimes makes the file system record no birth time until the test
+// ends.
+func noBirthTimes(t *testing.T) {
+	t.Helper()
+	old := birth
+	birth = func(string) (time.Time, bool) { return time.Time{}, false }
+	t.Cleanup(func() { birth = old })
+}
+
+// With no birth time and no marked link in the group, the original cannot
+// be told from the links: every member is marked.
+func TestMarkLinksWithoutBirthTimesMarksTheWholeGroup(t *testing.T) {
+	noBirthTimes(t)
+	s := &Store{Root: t.TempDir()}
+	sgen := harvest(t, s, "ksib", modelTree(t))
+	sm, err := ReadManifest(sgen)
+	must(t, err)
+	lgen, err := s.Link("kworker", sgen, sm, Limits{})
+	must(t, err)
+	oldShape(t, sgen)
+	oldShape(t, lgen)
+	marked, err := s.MarkLinks()
+	must(t, err)
+	want := []string{sgen, lgen}
+	sort.Strings(want)
+	if len(marked) != 2 || marked[0] != want[0] || marked[1] != want[1] {
+		t.Fatalf("marked %v, want the whole group %v", marked, want)
+	}
+}
+
+// With no birth time, a link this build made says its original was there
+// when it was made: the oldest unmarked member is that original and stays
+// unmarked; an earlier build's newer link is marked.
+func TestMarkLinksWithoutBirthTimesLeavesTheOldestBesideAMarkedLink(t *testing.T) {
+	noBirthTimes(t)
+	s := &Store{Root: t.TempDir()}
+	sgen := harvest(t, s, "ksib", modelTree(t))
+	sm, err := ReadManifest(sgen)
+	must(t, err)
+	if _, err := s.Link("knew", sgen, sm, Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	old, err := s.Link("kold", sgen, sm, Limits{})
+	must(t, err)
+	oldShape(t, old)
+	oldShape(t, sgen)
+	marked, err := s.MarkLinks()
+	must(t, err)
+	if len(marked) != 1 || marked[0] != old {
+		t.Fatalf("marked %v, want only the earlier build's link %s", marked, old)
+	}
+	if m, _ := ReadManifest(sgen); m.Linked {
+		t.Fatal("the oldest member beside a marked link was marked")
+	}
+}
