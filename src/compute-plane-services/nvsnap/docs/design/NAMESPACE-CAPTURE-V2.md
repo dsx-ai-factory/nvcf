@@ -830,7 +830,10 @@ cannot serve again.
   elsewhere by name (`TestCrossNamespaceServicesRefuseAnExternalNameService`). The Services must be the same at the
   attempt's second read of the namespace, before any member is held, or
   the attempt is refused and tried again
-  (`TestCaptureServiceAddedMidAttemptAborts`). A restore into another
+  (`TestCaptureServiceAddedMidAttemptAborts`); and the same once more
+  after the dump, or the capture is bound to its namespace, restored only
+  there (`TestCaptureServiceAddedAfterTheSecondReadBindsTheCapture`). A
+  restore into another
   namespace points each one at the same-named Service there, before
   anything is restored: its names (`<svc>.<captured ns>`, `.svc`,
   `.svc.<domain>`) in every restored pod's `/etc/hosts`, as the captured
@@ -885,7 +888,8 @@ cannot serve again.
   without a new capture (`SpendRuleRecapture`) (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`,
   `TestRecordFromBeforeExternalNameServicesRestoresOnlyIntoItsNamespace`). Known
   limits: a Service created after the attempt's second read (seconds
-  before the dump) is not recorded; a name of a Service that does not
+  before the dump) is not recorded, and binds the capture to its
+  namespace; a name of a Service that does not
   exist at capture is not followed; a cluster address is as stable as its
   Service, so a Service deleted and created again after the restore gets
   another address that the restored names do not follow; a headless

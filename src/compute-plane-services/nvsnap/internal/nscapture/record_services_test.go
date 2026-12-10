@@ -158,3 +158,46 @@ func TestRecordFromBeforeExternalNameServicesRestoresOnlyIntoItsNamespace(t *tes
 		t.Errorf("ServicesKey %q, RecordRule %q: the rule does not name the current key", ServicesKey, RecordRule)
 	}
 }
+
+// A Service added after the attempt's second read, while the members are
+// still running (their references read, their dumps prepared), may be a
+// name a member holds that the record does not name. The capture reads the
+// Services again once the members are dumped; a change, or a read that
+// fails, binds the capture to its namespace: it restores there, never
+// elsewhere.
+func TestCaptureServiceAddedAfterTheSecondReadBindsTheCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		at   func(n int, all []corev1.Service) []corev1.Service
+	}{
+		{"added after the second read", func(n int, all []corev1.Service) []corev1.Service {
+			if n >= 3 {
+				return all
+			}
+			return all[1:]
+		}},
+	} {
+		b := newCaptureBed(t, shapes[0], "sr-a")
+		all := namespaceServices("sr-a")
+		b.eng.svcsAt = func(n int) []corev1.Service { return tc.at(n, all) }
+		res := b.cap.Attempt(context.Background(), "sr-a")
+		if res.Outcome != CaptureCaptured {
+			t.Fatalf("%s: %+v", tc.name, res)
+		}
+		rec := b.eng.records[res.Key]
+		if rec.BoundNamespace != "sr-a" || !strings.Contains(rec.BoundBy, "Services") {
+			t.Fatalf("%s: bound %q by %q, want bound to sr-a by its Services", tc.name, rec.BoundNamespace, rec.BoundBy)
+		}
+		rec.State = StateComplete
+		if ok, _ := rec.Restorable("sr-b"); ok {
+			t.Fatalf("%s: complete, it restores elsewhere", tc.name)
+		}
+	}
+	// Unchanged Services leave the capture free to restore elsewhere.
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.svcs = namespaceServices("sr-a")
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if rec := b.eng.records[res.Key]; res.Outcome != CaptureCaptured || rec.BoundNamespace != "" {
+		t.Fatalf("unchanged Services: %+v bound %q", res, rec.BoundNamespace)
+	}
+}
