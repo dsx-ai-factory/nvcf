@@ -302,6 +302,7 @@ go_test(
         "ns_capture_agents_test.go",
         "ns_capture_test.go",
         "ns_cross_restore_test.go",
+        "ns_preflight_v1stamp_test.go",
         "ns_quiesce_racy_test.go",
         "ns_quiesce_refusal_test.go",
         "ns_registrations_test.go",
