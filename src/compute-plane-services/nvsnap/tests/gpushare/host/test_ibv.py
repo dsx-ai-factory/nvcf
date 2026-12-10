@@ -62,6 +62,7 @@ FAKE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -225,9 +226,12 @@ const char *ibv_get_device_name(struct ibv_device *d) { return d->name; }
 struct ibv_context *ibv_open_device(struct ibv_device *d)
 {
     struct ibv_context *c = calloc(1, sizeof(*c));
-    /* A device file of its own, as rdma-core's (/dev/null here). */
-    c->device = d; c->cmd_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    c->async_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    /* A device file of its own, as rdma-core's: /dev/null here, or the
+     * file FAKE_UVERBS names, with a timerfd for its event file
+     * (test_rdma_fd_reuse.py). */
+    const char *u = getenv("FAKE_UVERBS");
+    c->device = d; c->cmd_fd = open(u ? u : "/dev/null", O_RDONLY | O_CLOEXEC);
+    c->async_fd = u ? timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC) : open("/dev/null", O_RDONLY | O_CLOEXEC);
     c->ops.poll_cq = poll_cq; c->ops.post_send = post_send; c->ops.post_recv = post_recv;
     open_ctxs++;
     sysfs_sync();
