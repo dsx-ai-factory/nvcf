@@ -68,6 +68,11 @@ const (
 	cachedirRecordPrefix = "nvsnap-cachedir-"
 	cachedirCapturing    = "capturing"
 	cachedirComplete     = "complete"
+	// cachedirFormat marks a capture, and its record rank (format.<n>), as
+	// holding only the compile caches (cachedirAllowed). A capture or rank
+	// without it was written when the cachedir was the pod's HOME and may
+	// hold its credentials: it is never served.
+	cachedirFormat = "compile-caches"
 	// cachedirCaptureStale is how long a rank may be capturing before
 	// another pod of it may take it over.
 	cachedirCaptureStale = 30 * time.Minute
@@ -158,7 +163,7 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 	}
 	fb := webhook.CRIUFallback{Reason: reason}
 	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if err == nil && rec.Data["rank."+strconv.Itoa(ordinal)] == cachedirComplete {
+	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
 		fb.Capture = webhook.FallbackCaptureID(key, ordinal)
 	}
 	return fb, true
@@ -629,16 +634,32 @@ func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle,
 	return cleared, err
 }
 
+// cachedirAllowed are the cachedir subtrees a capture holds: the compile
+// caches the webhook points the engine at. Nothing else is captured.
+var cachedirAllowed = []string{"cache/torchinductor", "cache/.triton/cache", "cache/.cache/vllm", "cache/.nv/ComputeCache"}
+
+// cachedirAllows reports whether rel (slash-separated, under the
+// cachedir) is in a compile cache or, for a directory, on the way to one.
+func cachedirAllows(rel string, dir bool) bool {
+	for _, a := range cachedirAllowed {
+		if rel == a || strings.HasPrefix(rel, a+"/") || (dir && (rel == "." || strings.HasPrefix(a, rel+"/"))) {
+			return true
+		}
+	}
+	return false
+}
+
 // cachedirManifest is what a cachedir capture holds, under its tree: the
 // regular files with their sizes, the directories (empty ones included)
 // and the symbolic links, which a fetch from another node does not carry.
 type cachedirManifest struct {
-	Files []cachedirFile    `json:"files"`
-	Dirs  []string          `json:"dirs,omitempty"`
-	Links map[string]string `json:"links,omitempty"`
-	Bytes int64             `json:"bytes"`
-	Node  string            `json:"node,omitempty"`
-	At    time.Time         `json:"capturedAt"`
+	Format string            `json:"format,omitempty"`
+	Files  []cachedirFile    `json:"files"`
+	Dirs   []string          `json:"dirs,omitempty"`
+	Links  map[string]string `json:"links,omitempty"`
+	Bytes  int64             `json:"bytes"`
+	Node   string            `json:"node,omitempty"`
+	At     time.Time         `json:"capturedAt"`
 }
 
 type cachedirFile struct {
@@ -656,6 +677,7 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 	claim := func(d map[string]string) {
 		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
 		delete(d, "bytes."+n)
+		delete(d, "format."+n)
 	}
 	d := map[string]string{}
 	claim(d)
@@ -678,7 +700,9 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 	}
 	switch rec.Data["rank."+n] {
 	case cachedirComplete:
-		return false, nil
+		if rec.Data["format."+n] == cachedirFormat {
+			return false, nil
+		} // else captured when the cachedir was HOME: captured again
 	case cachedirCapturing:
 		started, err := time.Parse(time.RFC3339, rec.Data["startedAt."+n])
 		if err == nil && now.Sub(started) < cachedirCaptureStale {
@@ -711,6 +735,7 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 		}
 		if ok {
 			rec.Data["rank."+n], rec.Data["bytes."+n] = cachedirComplete, strconv.FormatInt(bytes, 10)
+			rec.Data["format."+n] = cachedirFormat
 		} else {
 			delete(rec.Data, "rank."+n)
 			delete(rec.Data, "node."+n)
@@ -769,7 +794,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": key, "rank": ordinal})
 	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if err == nil && rec.Data["rank."+strconv.Itoa(ordinal)] == cachedirComplete {
+	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
 		return false, nil // another pod of the rank was captured
 	}
 	src, err := cachedirSource(pod)
@@ -872,8 +897,14 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 		return cachedirManifest{}, err
 	}
 	defer func() { _ = root.Close() }()
-	man := cachedirManifest{Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
-	err = fs.WalkDir(root.FS(), ".", func(rel string, _ fs.DirEntry, walkErr error) error {
+	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
+	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+		if dir := d != nil && d.IsDir(); !cachedirAllows(rel, dir) {
+			if dir {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if walkErr != nil {
 			return walkErr
 		}
@@ -980,6 +1011,19 @@ func completeCachedirCapture(dir string) error {
 	if err != nil {
 		return err
 	}
+	if man.Format != cachedirFormat {
+		return errors.New("a capture from when the cachedir was HOME, which may hold credentials")
+	}
+	for _, f := range man.Files {
+		if !cachedirAllows(f.Path, false) {
+			return fmt.Errorf("%s is outside the compile caches", f.Path)
+		}
+	}
+	for l := range man.Links {
+		if !cachedirAllows(l, false) {
+			return fmt.Errorf("%s is outside the compile caches", l)
+		}
+	}
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	for _, f := range man.Files {
 		p, err := joinWithinRoot(tree, f.Path)
@@ -1038,7 +1082,15 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 		return
 	}
 	if _, err := os.Stat(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
-		return
+		if completeCachedirCapture(filepath.Join(c.a.config.CheckpointDir, id)) == nil {
+			return
+		}
+		// Marked ready by an earlier agent, of a capture that may hold
+		// credentials: it goes, and the capture the record names now is
+		// fetched in its place.
+		log.Warn("CRIU fallback: withdrawing a capture this node holds from when the cachedir was HOME")
+		_ = os.Remove(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile))
+		_ = clearFiles(filepath.Join(c.a.config.CheckpointDir, id))
 	}
 	go func() {
 		start := time.Now()
@@ -1057,6 +1109,8 @@ func (a *Agent) fetchCachedirCapture(ctx context.Context, id string) error {
 		return err
 	}
 	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+		// Not kept: a kept manifest would stop every later fetch.
+		_ = clearFiles(filepath.Join(a.config.CheckpointDir, id))
 		return fmt.Errorf("the fetched capture is not whole: %w", err)
 	}
 	return a.markCachedirReady(id)

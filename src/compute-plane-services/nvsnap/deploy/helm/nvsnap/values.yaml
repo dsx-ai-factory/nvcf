@@ -257,8 +257,9 @@ agent:
   # Restore replays the env stamped in each capture's manifest (the SoT),
   # so edits only affect FUTURE captures. Mirrors the agent's built-in
   # default; an unreadable/empty file falls back to that default.
+  # Only compile caches point into {cache}; the agent drops HOME and any
+  # other name pointed there, as the cache is seeded into other namespaces.
   cacheEnvTemplate: |
-    HOME={cache}
     TORCHINDUCTOR_CACHE_DIR={cache}/torchinductor
     TRITON_CACHE_DIR={cache}/.triton/cache
     VLLM_CACHE_ROOT={cache}/.cache/vllm

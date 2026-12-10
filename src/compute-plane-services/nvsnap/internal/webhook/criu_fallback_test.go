@@ -89,8 +89,8 @@ func TestCRIUFallbackGPUShareFailedReader(t *testing.T) {
 	if v := volumeNamed(got, cacheDirVolumeName); v == nil || v.EmptyDir == nil {
 		t.Fatalf("no cachedir: %v", got.Spec.Volumes)
 	}
-	if env := fbEnv(main); env["HOME"] != "/opt/nvsnap/cache" {
-		t.Errorf("caches not in the cachedir: HOME=%q", env["HOME"])
+	if env := fbEnv(main); env["TRITON_CACHE_DIR"] != "/opt/nvsnap/cache/.triton/cache" || env["HOME"] != "" {
+		t.Errorf("want the compile caches in the cachedir and HOME untouched: %v", env)
 	}
 	a := got.Annotations
 	if a[CaptureMethodAnnotation] != "cachedir" || a[FallbackReasonAnnotation] != FallbackGPUShareFailed || a[FallbackCaptureAnnotation] != id {
@@ -183,7 +183,7 @@ func TestCRIUFallbackWithoutModelVolume(t *testing.T) {
 	pod := gpuRank("engine-0", metav1.OwnerReference{Kind: "StatefulSet", Name: "engine"})
 	got := admit(t, m, pod)
 	env := fbEnv(got.Spec.Containers[0])
-	if env["HOME"] != "/opt/nvsnap/cache" || !strings.HasPrefix(env["HF_HOME"], "/opt/nvsnap/model") {
+	if env["HOME"] != "" || env["TORCHINDUCTOR_CACHE_DIR"] != "/opt/nvsnap/cache/torchinductor" || !strings.HasPrefix(env["HF_HOME"], "/opt/nvsnap/model") {
 		t.Errorf("env %v", env)
 	}
 	if volumeNamed(got, cacheDirVolumeName) == nil || initNamed(got, fallbackSeedInit) == nil || got.Annotations[FallbackCaptureAnnotation] != id {

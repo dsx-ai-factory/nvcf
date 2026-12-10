@@ -309,7 +309,7 @@ func TestCRIUFallbackFor(t *testing.T) {
 	for _, r := range []corev1.ConfigMap{
 		record(criuGroupConfigMapName(own), map[string]string{"state": "alias", "alias": "inst"}),
 		record(criuGroupConfigMapName("inst"), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle}),
-		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "rank.1": "capturing"}),
+		record(cachedirRecordName(own), map[string]string{"rank.0": "complete", "format.0": cachedirFormat, "rank.1": "capturing"}),
 	} {
 		if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(context.Background(), &r, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -367,7 +367,7 @@ func TestClaimCachedirRank(t *testing.T) {
 func cacheTree(t *testing.T) string {
 	t.Helper()
 	src := t.TempDir()
-	for p, body := range map[string]string{"cache/triton/k.so": "kernel", "cache/inductor/a.py": "code", "model/blobs/b1": "weights"} {
+	for p, body := range map[string]string{"cache/.triton/cache/k.so": "kernel", "cache/torchinductor/a.py": "code", "model/blobs/b1": "weights"} {
 		if err := os.MkdirAll(filepath.Join(src, filepath.Dir(p)), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -375,13 +375,10 @@ func cacheTree(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Join(src, "cache", "empty"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(src, "cache", "torchinductor", "empty"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(src, "model", "snapshots"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("../blobs/b1", filepath.Join(src, "model", "snapshots", "w")); err != nil {
+	if err := os.Symlink("a.py", filepath.Join(src, "cache", "torchinductor", "w")); err != nil {
 		t.Fatal(err)
 	}
 	return src
@@ -398,10 +395,11 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
-	if len(man.Files) != 3 || man.Bytes != int64(len("kernel")+len("code")+len("weights")) || man.Links["model/snapshots/w"] != "../blobs/b1" {
+	// Only the compile caches: the model is not captured.
+	if len(man.Files) != 2 || man.Bytes != int64(len("kernel")+len("code")) || man.Links["cache/torchinductor/w"] != "a.py" {
 		t.Fatalf("manifest %+v", man)
 	}
-	if st, err := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", "triton", "k.so")); err != nil || st.Mode().Perm() != 0o640 {
+	if st, err := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", ".triton", "cache", "k.so")); err != nil || st.Mode().Perm() != 0o640 {
 		t.Fatalf("copy: %v %v", st, err)
 	}
 	if !localCheckpointComplete(a.config.CheckpointDir, id) {
@@ -430,15 +428,15 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 	// Links live in the manifest only, never in the directory the peers
 	// serve; the seed makes them in the pod.
 	for _, d := range []string{dir, fetched} {
-		if _, err := os.Lstat(filepath.Join(d, webhook.FallbackCaptureTree, "model", "snapshots", "w")); err == nil {
+		if _, err := os.Lstat(filepath.Join(d, webhook.FallbackCaptureTree, "cache", "torchinductor", "w")); err == nil {
 			t.Errorf("a link was made in %s", d)
 		}
 	}
-	if st, err := os.Stat(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "empty")); err != nil || !st.IsDir() {
+	if st, err := os.Stat(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "torchinductor", "empty")); err != nil || !st.IsDir() {
 		t.Fatal("empty directory not made")
 	}
 	// A truncated file fails the check.
-	if err := os.WriteFile(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "inductor", "a.py"), []byte("c"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "torchinductor", "a.py"), []byte("c"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := completeCachedirCapture(fetched); err == nil {
@@ -471,14 +469,17 @@ func TestCachedirCaptureDoesNotFollowLinks(t *testing.T) {
 	if err := os.WriteFile(secret, []byte("host"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(secret, filepath.Join(src, "steal")); err != nil {
+	if err := os.MkdirAll(filepath.Join(src, "cache", "torchinductor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(src, "cache", "torchinductor", "steal")); err != nil {
 		t.Fatal(err)
 	}
 	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(man.Files) != 0 || man.Links["steal"] != secret {
+	if len(man.Files) != 0 || man.Links["cache/torchinductor/steal"] != secret {
 		t.Fatalf("manifest %+v", man)
 	}
 }

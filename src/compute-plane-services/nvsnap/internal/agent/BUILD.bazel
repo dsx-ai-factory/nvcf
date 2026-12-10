@@ -338,6 +338,7 @@ go_test(
         "tar_extract_test.go",
         "tar_pipe_test.go",
         "teardown_barrier_test.go",
+        "v1_netrc_repro_test.go",
         "verify_abandoned_test.go",
         "volume_uses_test.go",
         "workload_exited_test.go",
