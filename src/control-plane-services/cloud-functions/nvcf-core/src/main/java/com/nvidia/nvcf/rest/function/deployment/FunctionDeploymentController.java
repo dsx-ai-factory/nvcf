@@ -270,6 +270,11 @@ public class FunctionDeploymentController {
         var ncaId = accountService.getNcaId(authentication);
         var deploymentEntity =
                 functionDeploymentLookupService.getFunctionDeploymentEntityOrThrow(deploymentId);
+        
+        if (!ncaId.equals(deploymentEntity.getNcaId())) {
+            throw new org.springframework.security.access.AccessDeniedException("Deployment does not belong to the authenticated account");
+        }
+
         var functionId = deploymentEntity.getFunctionId();
         var functionVersionId = deploymentEntity.getKey().getFunctionVersionId();
 
@@ -281,7 +286,8 @@ public class FunctionDeploymentController {
                                                              "update"));
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId, functionId, functionVersionId);
-        return functionDeploymentFacade.updateGpuSpecification(deploymentEntity,
+        return functionDeploymentFacade.updateGpuSpecification(ncaId,
+                                                               deploymentEntity,
                                                                gpuSpecId,
                                                                updateGpuSpecRequest,
                                                                httpServletRequest,
