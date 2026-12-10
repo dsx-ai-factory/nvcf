@@ -167,9 +167,9 @@ struct vqp {
     struct ibv_qp_init_attr init;
     struct ibv_qp_attr attr[3]; int mask[3];  /* INIT, RTR, RTS, as NCCL set them */
     struct ibv_ece ece; int has_ece;
-    struct recv_rec *recvs; int n_recvs, cap_recvs;  /* posted, not completed */
+    struct recv_rec *recvs; int n_recvs, cap_recvs;  /* posted, not completed, in posting order */
     uint64_t recv_seq;                              /* numbers the records, for a rejected post */
-    pthread_mutex_t rmu;
+    pthread_mutex_t rmu;  /* the records; held across a receive post (recv_done) */
     int remote;                                     /* index into rports after connect */
     int markers;     /* fence writes posted and not completed yet (omu, or the gate closed) */
     int fence_wait;  /* the current fence waits for this one's markers */
@@ -855,22 +855,21 @@ EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 #define MARKER 0x6e76736e61706962ULL  /* wr_id of the suspend's fence writes */
 
 /* Records a chain of nr receives, numbered first, first + 1, ... on its
- * queue pair (one hold of rmu, so the numbers are consecutive). -1 when
- * the records cannot grow: nothing is recorded then. */
+ * queue pair; the caller holds rmu. -1 when the records cannot grow:
+ * nothing is recorded then. */
 static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint64_t *first)
 {
     for (const struct ibv_recv_wr *w = wr; w; w = w->next)
         if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST))
             logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
                   q->v.qp_num, w->num_sge, RECV_SGE);
-    pthread_mutex_lock(&q->rmu);
-    if (nr > (size_t)(INT_MAX - q->n_recvs)) { pthread_mutex_unlock(&q->rmu); return -1; }
+    if (nr > (size_t)(INT_MAX - q->n_recvs)) return -1;
     if (q->n_recvs + (int)nr > q->cap_recvs) {
         size_t cap = q->cap_recvs ? (size_t)q->cap_recvs : 16;
         while (cap < (size_t)q->n_recvs + nr) cap *= 2;
         if (cap > INT_MAX) cap = INT_MAX;
         struct recv_rec *g = cap > SIZE_MAX / sizeof(*g) ? NULL : realloc(q->recvs, cap * sizeof(*g));
-        if (!g) { pthread_mutex_unlock(&q->rmu); return -1; }
+        if (!g) return -1;
         q->recvs = g, q->cap_recvs = (int)cap;
     }
     *first = q->recv_seq;
@@ -880,23 +879,36 @@ static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint
         memcpy(r.sg, w->sg_list, r.n * sizeof(r.sg[0]));
         q->recvs[q->n_recvs++] = r;
     }
-    pthread_mutex_unlock(&q->rmu);
     return 0;
 }
 
 /* A post the provider rejected from bad_wr on: drop exactly the records made
  * for those receives, numbered from to from + n - 1 (by number, not wr_id,
- * which NCCL may reuse while an older receive with it is still outstanding). */
+ * which NCCL may reuse while an older receive with it is still outstanding).
+ * The caller holds rmu, as it has since it recorded them. */
 static void recv_drop(struct vqp *q, uint64_t from, size_t n)
 {
-    pthread_mutex_lock(&q->rmu);
     int k = 0;
     for (int i = 0; i < q->n_recvs; i++)
         if (q->recvs[i].seq - from >= n) q->recvs[k++] = q->recvs[i];
     q->n_recvs = k;
-    pthread_mutex_unlock(&q->rmu);
 }
 
+/* A successful receive completion with wr_id: retires the oldest record
+ * with that wr_id. The completion carries only NCCL's wr_id, which two
+ * outstanding receives may share; which one it ends follows from order:
+ *   - a queue pair's receive queue completes its receives in the order
+ *     they were posted (RC without an SRQ; any other queue pair, and a
+ *     failed completion, mark the process uncheckpointable by name);
+ *   - the records are in that order too: w_post_recv holds rmu from
+ *     recording a post's receives, through the provider's post, to
+ *     dropping the ones it rejected, so no other post on the queue pair
+ *     records or posts in between, and the numbers (seq) rise in the
+ *     order the receives reached the queue;
+ * so the oldest outstanding receive with this wr_id is the first record
+ * with it, and a record of a receive the provider rejected is gone before
+ * any later receive can be posted, let alone complete. The restore posts
+ * the records again in the same order. */
 static void recv_done(struct vqp *q, uint64_t wr_id)
 {
     pthread_mutex_lock(&q->rmu);
@@ -1002,9 +1014,12 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
     struct ibv_sge cs_stack[POST_SGE], *cs = cs_stack;
     if (tr) cw = post_buf(cw_stack, POST_WR, nr, sizeof(*cw)), cs = post_buf(cs_stack, POST_SGE, ns, sizeof(*cs));
     /* Recorded before posting (the completion may come first): receives a
-     * suspend finds outstanding are posted again after it. */
+     * suspend finds outstanding are posted again after it. rmu is held
+     * until the rejected ones are dropped (see recv_done). */
     uint64_t first = 0;
+    pthread_mutex_lock(&q->rmu);
     if (!cw || !cs || recv_add(q, wr, nr, &first)) {
+        pthread_mutex_unlock(&q->rmu);
         if (cw != cw_stack) free(cw);
         if (cs != cs_stack) free(cs);
         *bad = wr;
@@ -1034,6 +1049,7 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
         if (k > nr) k = nr;
         recv_drop(q, first + nr - k, k);
     }
+    pthread_mutex_unlock(&q->rmu);
     leave();
     return r;
 }
