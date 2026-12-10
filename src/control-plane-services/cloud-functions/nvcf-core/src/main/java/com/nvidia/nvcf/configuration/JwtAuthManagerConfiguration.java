@@ -37,14 +37,17 @@ public class JwtAuthManagerConfiguration {
     private final String issuerUri;
     private final String jwkSetUri;
     private final SignatureAlgorithm jwsAlgorithm;
+    private final java.util.List<String> audiences;
 
     public JwtAuthManagerConfiguration(
             @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuerUri,
             @Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") String jwkSetUri,
-            @Value("${spring.security.oauth2.resourceserver.jwt.jws-algorithms}") String jwsAlgorithm) {
+            @Value("${spring.security.oauth2.resourceserver.jwt.jws-algorithms}") String jwsAlgorithm,
+            @Value("${spring.security.oauth2.resourceserver.jwt.audiences}") java.util.List<String> audiences) {
         this.issuerUri = issuerUri;
         this.jwkSetUri = jwkSetUri;
         this.jwsAlgorithm = SignatureAlgorithm.valueOf(jwsAlgorithm); // Fail-fast if invalid.
+        this.audiences = audiences;
     }
 
     @Bean
@@ -65,7 +68,11 @@ public class JwtAuthManagerConfiguration {
                 .withJwkSetUri(jwkSet)
                 .jwsAlgorithm(jwsAlgorithm)
                 .build();
-        decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(issuer));
+        var issuerValidator = JwtValidators.createDefaultWithIssuer(issuer);
+        var audienceValidator = new org.springframework.security.oauth2.jwt.JwtClaimValidator<java.util.List<String>>(
+                org.springframework.security.oauth2.jwt.JwtClaimNames.AUD,
+                aud -> aud != null && !java.util.Collections.disjoint(aud, audiences));
+        decoder.setJwtValidator(new org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator<>(issuerValidator, audienceValidator));
         return decoder;
     }
 
