@@ -336,7 +336,38 @@ func retryThaw(record string, dirs []string, log *logrus.Entry) {
 	log.WithField("cgroups", dirs).Error("pod hold: cannot thaw the pod; the next run of the agent tries again")
 }
 
-func (a *Agent) holdRecordDir() string { return filepath.Join(a.config.CheckpointDir, ".pod-holds") }
+// holdRecordDir is where this run records its holds.
+func (a *Agent) holdRecordDir() string {
+	if a.config.PodHoldDir != "" {
+		return a.config.PodHoldDir
+	}
+	return filepath.Join(a.config.CheckpointDir, ".pod-holds")
+}
+
+// holdRecordDirsToRecover lists every directory an earlier run may have
+// recorded a hold in: this run's own first, then the one under the
+// checkpoint directory (agents before PodHoldDir), then those of earlier
+// checkpoint directories. A data root move must not hide a frozen pod.
+func (a *Agent) holdRecordDirsToRecover() []string {
+	var dirs []string
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		for _, x := range dirs {
+			if filepath.Clean(x) == filepath.Clean(d) {
+				return
+			}
+		}
+		dirs = append(dirs, d)
+	}
+	add(a.holdRecordDir())
+	add(filepath.Join(a.config.CheckpointDir, ".pod-holds"))
+	for _, d := range a.config.PreviousPodHoldDirs {
+		add(d)
+	}
+	return dirs
+}
 
 func (a *Agent) holdRecordPath(key string) string {
 	return filepath.Join(a.holdRecordDir(), strings.NewReplacer("/", "_").Replace(key)+".json")
@@ -354,24 +385,47 @@ func writeHoldRecord(path string, dirs []string) error {
 }
 
 // recoverPodHolds thaws the pods an earlier run of the agent held: their
-// captures ended with it.
+// captures ended with it. It reads every directory a hold may have been
+// recorded in; a hold it cannot thaw yet is kept in this run's directory,
+// which it can write, for the retries and the next run.
 func (a *Agent) recoverPodHolds(log *logrus.Entry) {
-	entries, err := os.ReadDir(a.holdRecordDir())
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		p := filepath.Join(a.holdRecordDir(), e.Name())
-		var dirs []string
-		if b, err := os.ReadFile(p); err == nil && json.Unmarshal(b, &dirs) == nil {
-			if left := thawAll(dirs, log); len(left) > 0 {
-				_ = writeHoldRecord(p, left)
-				go retryThaw(p, left, log)
-				continue
+	primary := a.holdRecordDir()
+	for _, dir := range a.holdRecordDirsToRecover() {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.WithError(err).WithField("dir", dir).Error("pod hold: cannot read the hold records of an earlier run")
 			}
-			log.WithField("hold", e.Name()).Warn("pod hold: thawed a pod held by an earlier run of the agent")
+			continue
 		}
-		_ = os.Remove(p)
+		for _, e := range entries {
+			p := filepath.Join(dir, e.Name())
+			var dirs []string
+			if b, err := os.ReadFile(p); err == nil && json.Unmarshal(b, &dirs) == nil {
+				if left := thawAll(dirs, log); len(left) > 0 {
+					rec := p
+					if filepath.Clean(dir) != filepath.Clean(primary) {
+						rec = filepath.Join(primary, e.Name())
+						var have []string
+						if b, err := os.ReadFile(rec); err == nil && json.Unmarshal(b, &have) == nil {
+							left = append(have, left...)
+						}
+						if err := writeHoldRecord(rec, left); err != nil {
+							log.WithError(err).WithField("hold", p).Error("pod hold: cannot move an unthawed hold record")
+							rec = p
+						} else {
+							_ = os.Remove(p)
+						}
+					} else {
+						_ = writeHoldRecord(p, left)
+					}
+					go retryThaw(rec, left, log)
+					continue
+				}
+				log.WithFields(logrus.Fields{"hold": e.Name(), "dir": dir}).Warn("pod hold: thawed a pod held by an earlier run of the agent")
+			}
+			_ = os.Remove(p)
+		}
 	}
 }
 
@@ -402,4 +456,33 @@ func thawAfterDump(cg, record string, log *logrus.Entry) {
 		return
 	}
 	_ = os.Remove(record)
+}
+
+// PodHoldDirs resolves Config.PodHoldDir and Config.PreviousPodHoldDirs
+// from the chart's settings. holdDir (NVSNAP_POD_HOLD_DIR) is used only
+// when it is an existing directory, the host mount the chart makes: a
+// record written into the container's own filesystem would not outlive a
+// restart, so without the mount holds stay under the checkpoint directory.
+// previous (NVSNAP_PREVIOUS_CHECKPOINT_DIRS) is a comma-separated list of
+// absolute host paths of earlier checkpoint directories; their .pod-holds
+// are read under hostRoot.
+func PodHoldDirs(hostRoot, holdDir, previous string, log *logrus.Entry) (string, []string) {
+	if holdDir != "" {
+		if fi, err := os.Stat(holdDir); err != nil || !fi.IsDir() {
+			log.WithField("dir", holdDir).Error("pod hold: the hold directory is not mounted; recording holds under the checkpoint directory")
+			holdDir = ""
+		}
+	}
+	var prev []string
+	for _, p := range strings.Split(previous, ",") {
+		p = strings.TrimSpace(p)
+		if !filepath.IsAbs(p) {
+			if p != "" {
+				log.WithField("dir", p).Warn("pod hold: ignoring a previous checkpoint directory that is not absolute")
+			}
+			continue
+		}
+		prev = append(prev, filepath.Join(hostRoot, filepath.Clean(p), ".pod-holds"))
+	}
+	return holdDir, prev
 }

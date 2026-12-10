@@ -417,6 +417,12 @@ func main() {
 	// v0.0.88 instrumentation: confirm at boot whether prewarm is enabled.
 	log.WithField("prewarm", config.Prewarm).Info("nvsnap-agent config: page-cache prewarm")
 
+	// Pod holds are recorded where a data root move cannot hide them, and
+	// recovered from earlier checkpoint directories too (env only, so an
+	// older image ignores them).
+	config.PodHoldDir, config.PreviousPodHoldDirs = agent.PodHoldDirs(*hostRootDir,
+		os.Getenv("NVSNAP_POD_HOLD_DIR"), os.Getenv("NVSNAP_PREVIOUS_CHECKPOINT_DIRS"), log.WithField("subsys", "pod-hold"))
+
 	// Before anything writes data: refuse to run with the data on the
 	// runtime's image filesystem. A blocked agent stays alive and not
 	// ready, so the pod shows why instead of restarting in a loop.

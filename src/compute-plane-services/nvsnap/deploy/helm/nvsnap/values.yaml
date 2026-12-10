@@ -298,6 +298,12 @@ agent:
   # kubelet volume is a separate filesystem (metric
   # nvsnap_agent_data_fs_check). True lets both through.
   allowDataOnImageFs: false
+  # Earlier checkpoint directories (host paths) of this cluster, when a
+  # move of agent.dataRoot or hostPaths.checkpoints left them behind. At
+  # startup the agent thaws any pod an earlier run held frozen and recorded
+  # there. The previous chart default, /var/lib/containerd/nvsnap-checkpoints,
+  # is always included.
+  previousCheckpointDirs: []
 
   image:
     registry: ""              # falls back to nvsnap.imageRegistry

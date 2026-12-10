@@ -399,6 +399,23 @@ spec:
               value: {{ .Values.agent.hostPaths.containerdStorage | quote }}
             - name: NVSNAP_ALLOW_DATA_ON_IMAGE_FS
               value: {{ .Values.agent.allowDataOnImageFs | default false | toString | quote }}
+            # Pod holds (a capture's frozen pods) are recorded in a host
+            # directory no data root move can hide, and recovered from the
+            # checkpoint directories of earlier runs too: the previous chart
+            # default plus agent.previousCheckpointDirs. Env, not flags, so an
+            # older image ignores them.
+            - name: NVSNAP_POD_HOLD_DIR
+              value: /run/nvsnap/pod-holds
+            {{- $cur := include "nvsnap.agent.checkpointsPath" . | clean }}
+            {{- $prev := list }}
+            {{- range concat (list "/var/lib/containerd/nvsnap-checkpoints") (.Values.agent.previousCheckpointDirs | default list) }}
+            {{- if or (not (isAbs .)) (not (regexMatch "^[A-Za-z0-9/._-]+$" .)) }}
+            {{- fail (printf "agent.previousCheckpointDirs: %q must be an absolute path of letters, digits and / . _ -" .) }}
+            {{- end }}
+            {{- if ne (clean .) $cur }}{{ $prev = append $prev (clean .) }}{{ end }}
+            {{- end }}
+            - name: NVSNAP_PREVIOUS_CHECKPOINT_DIRS
+              value: {{ $prev | uniq | join "," | quote }}
             - name: PATH
               value: "/criu-bundle:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             {{- $method := .Values.agent.captureMethod | default "cachedir" }}
@@ -453,6 +470,8 @@ spec:
               mountPropagation: Bidirectional
             - name: checkpoints
               mountPath: /var/lib/nvsnap/checkpoints
+            - name: pod-holds
+              mountPath: /run/nvsnap/pod-holds
             {{- if .Values.agent.podCacheDir }}
             # cachedir env template, read by the webhook on capture inject.
             - name: cachedir-env
@@ -600,6 +619,12 @@ spec:
         - name: checkpoints
           hostPath:
             path: {{ include "nvsnap.agent.checkpointsPath" . }}
+            type: DirectoryOrCreate
+        # Pod hold records: tmpfs on the host, so they last exactly as long
+        # as a freeze can (until reboot), wherever the data root is.
+        - name: pod-holds
+          hostPath:
+            path: /run/nvsnap/pod-holds
             type: DirectoryOrCreate
         {{- if and .Values.agent.modelVolume .Values.agent.modelVolume.enabled }}
         - name: nvsnap-models

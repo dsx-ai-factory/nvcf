@@ -305,3 +305,93 @@ func TestThawAfterDump(t *testing.T) {
 		t.Error("the hold record of a cgroup gone with its container was kept")
 	}
 }
+
+// A data root move between two runs of the agent: the second run has a new
+// checkpoint directory, and must still thaw what the first one held.
+func TestRecoverPodHoldsAfterTheCheckpointDirMoved(t *testing.T) {
+	holdDir := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: t.TempDir(), PodHoldDir: holdDir}}
+	log := logrus.NewEntry(logrus.New())
+	pod := fakePodCgroup(t, "cri-a", "cri-b")
+	if err := a.holdCgroups(holdKey("s1", "ns", "p"), filepath.Join(pod, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	moved := &Agent{config: Config{CheckpointDir: t.TempDir(), PodHoldDir: holdDir}}
+	moved.recoverPodHolds(log)
+	for _, c := range []string{"cri-a", "cri-b"} {
+		if frozenState(t, filepath.Join(pod, c)) != "0" {
+			t.Errorf("%s still frozen after the agent restarted with a new checkpoint directory", c)
+		}
+	}
+	if ents, _ := os.ReadDir(holdDir); len(ents) != 0 {
+		t.Errorf("hold records left: %d", len(ents))
+	}
+}
+
+// An agent from before PodHoldDir recorded its holds under its own
+// checkpoint directory. After an upgrade that also moves the data root,
+// the new agent reads that old directory too and thaws the pod.
+func TestRecoverPodHoldsFromAPreviousCheckpointDir(t *testing.T) {
+	oldCkpt := t.TempDir()
+	old := &Agent{config: Config{CheckpointDir: oldCkpt}}
+	log := logrus.NewEntry(logrus.New())
+	pod := fakePodCgroup(t, "cri-a")
+	if err := old.holdCgroups(holdKey("s1", "ns", "p"), filepath.Join(pod, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	holdDir := t.TempDir()
+	upgraded := &Agent{config: Config{CheckpointDir: t.TempDir(), PodHoldDir: holdDir,
+		PreviousPodHoldDirs: []string{filepath.Join(oldCkpt, ".pod-holds")}}}
+	upgraded.recoverPodHolds(log)
+	if frozenState(t, filepath.Join(pod, "cri-a")) != "0" {
+		t.Error("the pod an older agent held under its old checkpoint directory is still frozen")
+	}
+	if ents, _ := os.ReadDir(filepath.Join(oldCkpt, ".pod-holds")); len(ents) != 0 {
+		t.Errorf("old hold records left: %d", len(ents))
+	}
+}
+
+// A previous hold directory the agent can read but not write (the host
+// root is mounted read-only): a hold it cannot thaw yet moves to PodHoldDir,
+// where the retries and the next run find it.
+func TestRecoverPodHoldsMovesAnUnthawedOldRecord(t *testing.T) {
+	oldDir := t.TempDir()
+	pod := fakePodCgroup(t, "cri-a")
+	// A cgroup.freeze that is a directory cannot be written: the thaw fails.
+	stuck := filepath.Join(pod, "cri-a")
+	if err := os.Remove(filepath.Join(stuck, "cgroup.freeze")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(stuck, "cgroup.freeze"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeHoldRecord(filepath.Join(oldDir, "s1_ns_p.json"), []string{stuck}); err != nil {
+		t.Fatal(err)
+	}
+	defer func(old struct{ first, max, total time.Duration }) { thawRetry = old }(thawRetry)
+	thawRetry = struct{ first, max, total time.Duration }{time.Hour, time.Hour, 0}
+	holdDir := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: t.TempDir(), PodHoldDir: holdDir, PreviousPodHoldDirs: []string{oldDir}}}
+	a.recoverPodHolds(logrus.NewEntry(logrus.New()))
+	if _, err := os.Stat(filepath.Join(holdDir, "s1_ns_p.json")); err != nil {
+		t.Errorf("the unthawed hold was not moved to the hold directory: %v", err)
+	}
+}
+
+func TestPodHoldDirsFromTheChart(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+	mounted := t.TempDir()
+	dir, prev := PodHoldDirs("/host", mounted, " /var/lib/containerd/nvsnap-checkpoints, relative,,/mnt/old/ ", log)
+	if dir != mounted {
+		t.Errorf("hold dir = %q, want the mounted %q", dir, mounted)
+	}
+	want := []string{"/host/var/lib/containerd/nvsnap-checkpoints/.pod-holds", "/host/mnt/old/.pod-holds"}
+	if strings.Join(prev, "|") != strings.Join(want, "|") {
+		t.Errorf("previous = %q, want %q", prev, want)
+	}
+	// Not mounted: a record in the container's own filesystem would be lost
+	// with it, so holds stay under the checkpoint directory.
+	if dir, _ := PodHoldDirs("/host", filepath.Join(mounted, "absent"), "", log); dir != "" {
+		t.Errorf("an absent hold dir was used: %q", dir)
+	}
+}

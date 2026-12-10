@@ -65,6 +65,15 @@ type Config struct {
 	// own tenant.
 	TenantLabel   string
 	CheckpointDir string
+	// PodHoldDir is where a pod hold is recorded, so that the next run of
+	// the agent thaws it: a directory no data root move can hide (the
+	// chart mounts the host's /run/nvsnap/pod-holds). Empty is
+	// <CheckpointDir>/.pod-holds, where agents before it recorded holds.
+	PodHoldDir string
+	// PreviousPodHoldDirs are more directories, as the agent sees them,
+	// where an earlier run may have recorded a hold: the hold directories
+	// of earlier checkpoint directories. Read at startup only.
+	PreviousPodHoldDirs []string
 	// CRIUGhostLimit bounds, in bytes, the contents of one deleted file a
 	// dump saves (criu --ghost-limit); 0 is defaultGhostLimit.
 	CRIUGhostLimit int64

@@ -431,6 +431,28 @@ for want in 'path: /mnt/nvme/nvsnap-checkpoints' '--rootfs-cache-dir=/var/lib/ku
   grep -qF -- "$want" <<<"$OVR" || fail "explicit override render lacks: $want"
 done
 pass "nvsnap data paths derive from an explicit agent.dataRoot, agree across volume, mount, flag and env, and never render onto the image storage (dataRoot or any per-path key, --reuse-values included) without the escape hatch; probes fit the startup guard"
+# 8b. Pod hold records live in a host directory no data root move can hide
+# (/run/nvsnap/pod-holds, mounted read-write at the same path), and the agent
+# recovers holds from earlier checkpoint directories too: the previous chart
+# default and agent.previousCheckpointDirs, never the current one.
+HOLDS=$(helm template t "$CHART" "${BASE[@]}" \
+  --set 'agent.previousCheckpointDirs={/mnt/old/ckpt,/var/lib/kubelet/nvsnap/checkpoints/}' 2>&1) \
+  || fail "render with agent.previousCheckpointDirs failed: $HOLDS"
+grep -A1 'name: NVSNAP_POD_HOLD_DIR' <<<"$HOLDS" | grep -q 'value: /run/nvsnap/pod-holds' \
+  || fail "the agent is not told to record pod holds in /run/nvsnap/pod-holds"
+grep -A1 'name: pod-holds' <<<"$HOLDS" | grep -q 'mountPath: /run/nvsnap/pod-holds' \
+  || fail "the pod hold directory is not mounted into the agent"
+grep -A2 'name: pod-holds' <<<"$HOLDS" | grep -q 'path: /run/nvsnap/pod-holds' \
+  || fail "the pod hold directory is not a host path"
+grep -A1 'name: NVSNAP_PREVIOUS_CHECKPOINT_DIRS' <<<"$HOLDS" \
+  | grep -q 'value: "/var/lib/containerd/nvsnap-checkpoints,/mnt/old/ckpt"' \
+  || fail "previous checkpoint directories wrong: $(grep -A1 NVSNAP_PREVIOUS_CHECKPOINT_DIRS <<<"$HOLDS")"
+for bad in relative "/mnt/a b"; do
+  if helm template t "$CHART" "${BASE[@]}" --set "agent.previousCheckpointDirs={$bad}" >/dev/null 2>&1; then
+    fail "agent.previousCheckpointDirs accepted $bad"
+  fi
+done
+pass "pod holds are recorded on the host outside the data root, and recovered from earlier checkpoint directories"
 # 9. Rails NIC modes. Device-plugin NICs (nicMode=resource) pass the
 # resource, count and attachment to the agent and render no DRA claim
 # template; the chart refuses resource mode without a resource name or with
