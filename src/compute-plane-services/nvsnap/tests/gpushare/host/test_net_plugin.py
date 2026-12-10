@@ -139,18 +139,18 @@ static int live, fail;
 void *mlx5dv_devx_obj_create(void *c, const void *i, size_t il, void *o, size_t ol)
 {
     (void)c; (void)i; (void)il; (void)o; (void)ol;
-    live++;
+    __atomic_add_fetch(&live, 1, __ATOMIC_SEQ_CST);
     return malloc(16);
 }
 int mlx5dv_devx_obj_destroy(void *o)
 {
-    if (fail) return EBUSY;
+    if (__atomic_load_n(&fail, __ATOMIC_SEQ_CST)) return EBUSY;
     free(o);
-    live--;
+    __atomic_sub_fetch(&live, 1, __ATOMIC_SEQ_CST);
     return 0;
 }
-int mlx5_live(void) { return live; }
-void mlx5_fail(int on) { fail = on; }
+int mlx5_live(void) { return __atomic_load_n(&live, __ATOMIC_SEQ_CST); }
+void mlx5_fail(int on) { __atomic_store_n(&fail, on, __ATOMIC_SEQ_CST); }
 """
 
 # UCX's IB transport as NIXL bundles it: linked to its own libibverbs copy;
@@ -414,17 +414,19 @@ WORK = r"""
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 static long ticks;
 static void *nccl;
 static char *tmp;
-static int bg_k, bg_gdaki, bg_started, bg_done, bg_result;
+static int bg_k, bg_gdaki, bg_started, bg_done, bg_result, bg_tid;
 
 static void *sym(const char *n);
 static void *bg(void *a)  /* NCCL making contexts on a thread of its own */
 {
     (void)a;
+    __atomic_store_n(&bg_tid, (int)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
     __atomic_store_n(&bg_started, 1, __ATOMIC_SEQ_CST);
     int r = ((int (*)(int))sym(bg_gdaki ? "nccl_gdaki" : "nccl_contexts"))(bg_k);
     __atomic_store_n(&bg_result, r, __ATOMIC_SEQ_CST);
@@ -490,6 +492,7 @@ static void act(const char *a)
         if (a[0] == 's' && !h) { printf("error=spcx\n"); exit(4); }
         if (a[0] == 's') ((void (*)(int))own_sym(h, "spcx_slow"))(x);
         printf("bg_started=%d\n", __atomic_load_n(&bg_started, __ATOMIC_SEQ_CST));
+        printf("bg_tid=%d\n", __atomic_load_n(&bg_tid, __ATOMIC_SEQ_CST));
         printf("bg_entered=%d\n", h ? ((int (*)(void))own_sym(h, "spcx_entered"))() : 0);
         printf("bg_done=%d\n", __atomic_load_n(&bg_done, __ATOMIC_SEQ_CST));
         printf("bg_result=%d\n", __atomic_load_n(&bg_result, __ATOMIC_SEQ_CST));
@@ -776,8 +779,7 @@ class Phase0(unittest.TestCase):
         self.assertEqual(out["plugin_live"], "0", out)
         self.assertEqual(self.quiesce(), "ok quiesced")
         self.assertEqual(self.send("do bgcontexts:2")["bgstarted"], "1")
-        self.wait_bg("bg_started")  # the thread runs; then it has time to reach the plugin
-        time.sleep(0.5)
+        self.wait_bg_asleep()
         out = self.send("do bgstate")
         self.assertEqual((out["bg_entered"], out["bg_done"], out["plugin_live"]), ("0", "0", "0"),
                          "a context was made after quiesce: %s" % out)
@@ -805,6 +807,23 @@ class Phase0(unittest.TestCase):
             time.sleep(0.01)
         self.fail("%s never set: %s" % (key, out))
 
+    def wait_bg_asleep(self):
+        """bgstate once the background thread has started and sleeps (held
+        at the gate), up to 3 s; fails if it finished instead."""
+        out = self.wait_bg("bg_started")
+        stat = "/proc/%d/task/%s/stat" % (self.proc.pid, out["bg_tid"])
+        for _ in range(300):
+            out = self.send("do bgstate")
+            self.assertEqual(out["bg_done"], "0", "the thread was not held: %s" % out)
+            try:
+                with open(stat) as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] == "S":
+                        return out
+            except FileNotFoundError:
+                self.fail("the thread ended: %s" % out)
+            time.sleep(0.01)
+        self.fail("the thread never slept: %s" % out)
+
     def test_release_refuses_live_contexts_before_anything_goes(self):
         # "hold" closes the launch gate alone (a release takes it as
         # quiesced); the contexts made before it refuse the release.
@@ -825,8 +844,7 @@ class Phase0(unittest.TestCase):
         self.assertEqual(out["gdaki"], "0", out)
         self.assertEqual(self.quiesce(), "ok quiesced")
         self.assertEqual(self.send("do bggdaki:2")["bgstarted"], "1")
-        self.wait_bg("bg_started")
-        time.sleep(0.5)
+        self.wait_bg_asleep()
         out = self.send("do bgstate")
         self.assertEqual((out["bg_done"], out["mlx5_live"]), ("0", "0"), "a DEVX object was made after quiesce: %s" % out)
         rel = self.ctl("release")
