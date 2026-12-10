@@ -599,9 +599,13 @@ An app that puts one other open file at both NCCL's number and the copy's
 (a `close_range`, then `dup2`) cannot be told from NCCL's this way.
 `kcmp` also tells this process's exported
 memory fds apart. Where a seccomp profile denies it (RuntimeDefault without
-`CAP_SYS_PTRACE`), the pauses and `quiesce` refuse before anything is
-released, named `fd-identity-unavailable` (the agent's `fd_identity`
-reason), instead of going by number. A mapping of one of
+`CAP_SYS_PTRACE`), they refuse before anything is released, named
+`fd-identity-unavailable` (the agent's `fd_identity` reason), instead of
+going by number (`gpushare.c` `fd_identity_refusal`): a pause (`do_py`)
+when NCCL has RDMA devices open, and `quiesce` (`do_quiesce`) when NCCL
+has RDMA devices open, the process has exports, or a denial was already
+seen. With none of these, a denied `kcmp` blocks nothing. A copy of
+NCCL's file that `kcmp` cannot prove is never closed: it is left open. A mapping of one of
 NCCL's devices that another user left after closing its file cannot be told
 from NCCL's; rdma-core unmaps at close, so none is expected, and the dump
 would fail on it and roll the workload back. The check stays at the pause,

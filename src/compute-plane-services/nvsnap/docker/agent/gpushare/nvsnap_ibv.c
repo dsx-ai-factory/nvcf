@@ -1384,13 +1384,13 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     }
     __atomic_store_n(&fenced, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&released, 1, __ATOMIC_SEQ_CST);
-    int bad = 0;
+    int bad = 0, unclosed = 0;
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
     for (int i = 0; i < n_mrs; i++) if (R.dereg_mr(mrs[i]->real)) bad++; else mrs[i]->real = NULL;
     for (int i = 0; i < n_pds; i++) if (R.dealloc_pd(pds[i]->real)) bad++; else pds[i]->real = NULL;
     for (int i = 0; i < n_ctxs; i++)
-        if (unpin_files(ctxs[i]), R.close_device(ctxs[i]->real)) bad++;
+        if (unpin_files(ctxs[i]), R.close_device(ctxs[i]->real)) bad++, unclosed++;
         else ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
     /* An object whose destroy failed went with its device when the device
      * closed (the kernel destroys what is left of a closed device): its
@@ -1404,6 +1404,13 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; bad && i < n_pds; i++) if (pds[i]->real && !pds[i]->c->real) pds[i]->real = NULL;
     int nq = n_qps, nm = n_mrs, nc = n_ctxs;
     pthread_mutex_unlock(&omu);
+    /* A device that would not close keeps its handle (a restore skips it)
+     * after its objects went: NCCL's verbs cannot run on it again, nor
+     * can it be released again. Fail closed: held for good, the process
+     * is replaced (invariant 5; see doom). */
+    if (unclosed && doom())
+        logf_("release: %d RDMA device(s) did not close after their objects were destroyed: NCCL's verbs calls stay "
+              "held for good; the process cannot run again", unclosed);
     if (bad) { snprintf(reply, n, "err %d verbs object(s) could not be destroyed", bad); return -1; }
     snprintf(reply, n, "ok released %d device(s), %d queue pair(s), %d memory registration(s)", nc, nq, nm);
     return 0;

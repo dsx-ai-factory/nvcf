@@ -239,8 +239,11 @@ struct ibv_context *ibv_open_device(struct ibv_device *d)
 }
 /* As the kernel: what is left of the device's objects goes with it. The
  * context is not freed: a queue pair left over may still point at it. */
+static int fail_close;
+void fake_fail_close(int n) { fail_close = n; }  /* the next n device closes fail, closing nothing */
 int ibv_close_device(struct ibv_context *c)
 {
+    if (fail_close && fail_close--) { errno = EIO; return -1; }
     for (int i = 0; i < n_qps; i++) if (qps[i]->q.context == c) qps[i]->live = 0;
     for (int i = 0; i < n_mrs; i++) if (mrs[i]->m.context == c) mrs[i]->live = 0;
     close(c->cmd_fd); close(c->async_fd); open_ctxs--;
@@ -552,14 +555,14 @@ static int probe_broadcast(pthread_cond_t *c)
 
 #define FK(ret, name, ...) static ret (*name)(__VA_ARGS__)
 FK(void, fake_move, void); FK(void, fake_port_block, int); FK(void, fake_fail_marker, int);
-FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
+FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_fail_close, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
 FK(int, fake_qp_state, struct ibv_qp *); FK(int, fake_qp_receives, struct ibv_qp *); FK(int, fake_port_in, void);
 FK(void, fake_gid, int, int); FK(void, fake_gid_ex_fail, int); FK(int, fake_qp_sgid, struct ibv_qp *); FK(void, fake_ib, int); FK(int, fake_gid_queries, void);
 static void fakes(void)
 {
 #define G(name) *(void **)&name = dlsym(real_lib, #name); if (!name) { printf("no %s\n", #name); exit(2); }
-    G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_err_opcode);
+    G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_fail_close); G(fake_err_opcode);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
     G(fake_qp_receives); G(fake_port_in); G(fake_gid); G(fake_gid_ex_fail); G(fake_qp_sgid); G(fake_ib); G(fake_gid_queries);
 #undef G
@@ -1473,6 +1476,16 @@ int main(int argc, char **argv)
                after_refusal, after_open, __atomic_load_n(&sent, __ATOMIC_SEQ_CST), doomed_q ? doomed_q() : -1);
         return 0;  /* a held send stays blocked */
     }
+    if (!strcmp(c, "closefail")) {
+        /* The release destroys every object, then the device will not
+         * close: it cannot be restored or released again. */
+        up(1);
+        fake_fail_close(1);
+        int s = nvsnap_ibv_suspend(rep, sizeof(rep));
+        nvsnap_ibv_open();
+        printf("suspend=%d doomed=%d held=%d\n", s, nvsnap_ibv_doomed(), !!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST));
+        return 0;
+    }
     if (!strcmp(c, "destroyfail")) {
         /* The release cannot destroy one queue pair (qa); its peer (qb) is
          * destroyed. After the restore, qa must reach the new qb. */
@@ -2147,6 +2160,14 @@ class Ibv(unittest.TestCase):
         self.assertIn("remap failed; pids left SIGSTOPped", res)
         self.assertRegex(res, r"err the verbs exchange has no queue pair row for the peer of queue pair \d+ "
                               r"\(peer qpn %s\)" % first_q.split()[0].split(":")[2])
+
+    def test_device_that_will_not_close_after_release_dooms_the_process(self):
+        # Before, the release failed with the objects destroyed and the
+        # device still open, and nothing kept the process from running on
+        # (and every later capture refused). Now it is held for good.
+        out = self.probe("closefail")
+        self.assertNotEqual(out["suspend"], "0", out)
+        self.assertEqual((out["doomed"], out["held"]), ("1", "1"), out)
 
     def test_queue_pair_left_by_a_failed_destroy_reaches_its_new_peer(self):
         out = self.probe("destroyfail")
