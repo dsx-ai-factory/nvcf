@@ -206,10 +206,11 @@ const struct net ncclNetPlugin_v12 = { "SPCX", init, fini };
 
 struct handle { int type, version; void *h; size_t size; int needs_proxy; };
 static struct handle gdaki = { 3, 1, NULL, 0, 0 };
-static int live, slow;
+static int live, slow, entered;
 static int create(void *coll, void *cfg, void **x, struct handle **dh)
 {
     (void)coll; (void)cfg;
+    __atomic_add_fetch(&entered, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&slow, __ATOMIC_SEQ_CST)) usleep(1000); /* spcx_slow: a create under way */
     *x = malloc(1);
     *dh = &gdaki;
@@ -220,6 +221,7 @@ static int destroy(void *x) { free(x); __atomic_sub_fetch(&live, 1, __ATOMIC_SEQ
 static int query(void *x, int *e) { (void)x; *e = 0; return 0; }
 int spcx_live(void) { return __atomic_load_n(&live, __ATOMIC_SEQ_CST); }
 void spcx_slow(int on) { __atomic_store_n(&slow, on, __ATOMIC_SEQ_CST); }
+int spcx_entered(void) { return __atomic_load_n(&entered, __ATOMIC_SEQ_CST); }
 void *ncclGinPlugin_v14[17];
 /* devices is filled in by init, as a plugin may. */
 static int devices(int *n) { *n = 4; return 0; }
@@ -416,12 +418,13 @@ WORK = r"""
 static long ticks;
 static void *nccl;
 static char *tmp;
-static int bg_k, bg_done, bg_result;
+static int bg_k, bg_started, bg_done, bg_result;
 
 static void *sym(const char *n);
 static void *bg(void *a)  /* NCCL making contexts on a thread of its own */
 {
     (void)a;
+    __atomic_store_n(&bg_started, 1, __ATOMIC_SEQ_CST);
     int r = ((int (*)(int))sym("nccl_contexts"))(bg_k);
     __atomic_store_n(&bg_result, r, __ATOMIC_SEQ_CST);
     __atomic_store_n(&bg_done, 1, __ATOMIC_SEQ_CST);
@@ -484,6 +487,8 @@ static void act(const char *a)
         void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
         if (!h) { printf("error=spcx\n"); exit(4); }
         if (a[0] == 's') ((void (*)(int))own_sym(h, "spcx_slow"))(x);
+        printf("bg_started=%d\n", __atomic_load_n(&bg_started, __ATOMIC_SEQ_CST));
+        printf("bg_entered=%d\n", ((int (*)(void))own_sym(h, "spcx_entered"))());
         printf("bg_done=%d\n", __atomic_load_n(&bg_done, __ATOMIC_SEQ_CST));
         printf("bg_result=%d\n", __atomic_load_n(&bg_result, __ATOMIC_SEQ_CST));
         printf("plugin_live=%d\n", ((int (*)(void))own_sym(h, "spcx_live"))());
@@ -767,9 +772,11 @@ class Phase0(unittest.TestCase):
         self.assertEqual(out["plugin_live"], "0", out)
         self.assertEqual(self.quiesce(), "ok quiesced")
         self.assertEqual(self.send("do bgcontexts:2")["bgstarted"], "1")
+        self.wait_bg("bg_started")  # the thread runs; then it has time to reach the plugin
         time.sleep(0.5)
         out = self.send("do bgstate")
-        self.assertEqual((out["bg_done"], out["plugin_live"]), ("0", "0"), "a context was made after quiesce: %s" % out)
+        self.assertEqual((out["bg_entered"], out["bg_done"], out["plugin_live"]), ("0", "0", "0"),
+                         "a context was made after quiesce: %s" % out)
         rel = self.ctl("release")
         self.assertTrue(rel.startswith("ok released "), rel)
         out = self.send("do bgstate")
@@ -784,6 +791,15 @@ class Phase0(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual((out["bg_done"], out["bg_result"], out["plugin_live"]), ("1", "0", "2"), out)
         self.assertEqual(self.quiesce(), GIN_TEXT % 2)
+
+    def wait_bg(self, key):
+        """bgstate once key is 1 (up to 3 s)."""
+        for _ in range(300):
+            out = self.send("do bgstate")
+            if out[key] != "0":
+                return out
+            time.sleep(0.01)
+        self.fail("%s never set: %s" % (key, out))
 
     def test_release_refuses_live_contexts_before_anything_goes(self):
         # "hold" closes the launch gate alone (a release takes it as
@@ -802,7 +818,7 @@ class Phase0(unittest.TestCase):
         self.start("gin:0")
         self.send("do spcxslow:1")
         self.assertEqual(self.send("do bgcontexts:1")["bgstarted"], "1")
-        time.sleep(0.2)
+        self.wait_bg("bg_entered")  # inside the plugin's createContext
         self.assertEqual(self.quiesce(), "err NCCL GIN is in use (1 device context(s), plugin SPCX_GIN, type unknown): "
                          "GPU kernels hold NIC queues and doorbells that no release can take back")
         self.send("do spcxslow:0")

@@ -682,6 +682,16 @@ static void gin_refuse_unc(const struct gin_counts *c, char *reply, size_t n)
 static int gin_refuse(char *reply, size_t n)
 {
     struct gin_counts c;
+    /* A createContext that found the gate closed is counted only until it
+     * backs out (gin_create_enter), within microseconds; one that passed
+     * the gate before it closed stays counted until the plugin returns. Up
+     * to 1 ms for the first to settle, so they do not refuse falsely. */
+    for (int t = 0; t < 10; t++) {
+        long k = 0;
+        for (int i = 0; i < NCCL_SLOTS; i++) k += __atomic_load_n(&gins[i].creating, __ATOMIC_SEQ_CST);
+        if (!k) break;
+        usleep(100);
+    }
     gin_count(&c);
     if (c.gin) gin_refuse_gin(&c, reply, n);
     else if (c.rma) gin_refuse_rma(&c, reply, n);
