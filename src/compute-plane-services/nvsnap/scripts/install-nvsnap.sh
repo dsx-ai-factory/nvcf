@@ -69,19 +69,24 @@ step() { echo; echo "===> $*"; }
 info() { echo "     $*"; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
-# agent.dataRoot has no default, and the chart refuses data paths on the
-# runtime's image storage: render the chart with the given values before
-# touching the cluster, so such an error stops here, not after cert-manager.
-# (The per-path keys alone are accepted, as by the chart.)
-check_data_paths() {
+# Render the chart with the given values before touching the cluster: any
+# render failure (agent.dataRoot missing, a data path on the runtime's image
+# storage, chart dependencies not built, ...) stops here, not after the
+# namespace, the pull secret and cert-manager. The per-path keys alone are
+# accepted, as by the chart.
+check_render() {
     local out
     out=$(helm template nvsnap "$CHART_DIR" "${EXTRA_HELM_ARGS[@]}" 2>&1 >/dev/null) && return 0
     if grep -qE 'agent\.dataRoot|agent\.hostPaths|agent\.nodeModelCache\.root' <<<"$out"; then
         fail "$out
 pass --data-root DIR (or --set agent.dataRoot=DIR); see docs/operate/INSTALL.md, Node data paths"
     fi
-    # Another render failure (chart dependencies not built, ...) is left
-    # to the install step, which reports it.
+    if grep -q 'missing in charts/' <<<"$out"; then
+        fail "$out
+run: helm dependency build $CHART_DIR"
+    fi
+    fail "the chart does not render with these values:
+$out"
 }
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -104,7 +109,7 @@ case "$helm_version" in
 esac
 
 [ -d "$CHART_DIR" ] || fail "chart directory not found at $CHART_DIR (run from a nvsnap repo checkout)"
-check_data_paths
+check_render
 
 # ─── 2. Cluster + GPU node detection ───────────────────────────────────
 

@@ -40,7 +40,8 @@ Install and clusters:
 
 - `install-nvsnap.sh`, `uninstall-nvsnap.sh`: install and fully remove
   nvsnap; `tests/uninstall-nvsnap_test.sh`† tests the uninstall against fake
-  `kubectl` and `helm`.
+  `kubectl` and `helm`; `install-nvsnap-test.sh` tests the install's chart
+  preflight (the `nvsnap chart` workflow).
 - `bringup-cluster.sh`: prepares a fresh GKE cluster for nvsnap.
 - `cleanup-nodes.sh`†: frees checkpoint and containerd disk space on every
   node.
