@@ -418,7 +418,20 @@ type nsEngine struct {
 	// on another bundle than this agent's (sameBundle false), is the
 	// bundle the failure is recorded under (CommitRecord): the members'.
 	failedUnder *string
+	// key is the record ClaimRecord claimed; priorRacy the racy quiesce
+	// refusal (nsRacyRefusalKey) the attempt before it recorded, read at
+	// the claim. racyRefusal, set by a Checkpoint whose quiesce was
+	// refused that way for the first time, is what CommitRecord records
+	// for the next attempt to compare.
+	key, priorRacy, racyRefusal string
 }
+
+// nsRacyRefusalKey, in record data, is the last attempt's racy quiesce
+// refusal (racyQuiesceKind, under the sticky key it was found under): the
+// next attempt's same refusal is stable, and the configuration's. Any
+// other outcome of the next attempt drops it (CommitRecord keeps only
+// nsKeptKeys).
+const nsRacyRefusalKey = "racyQuiesceRefusal"
 
 func (e *nsEngine) Read(ctx context.Context, ns string) (map[string]string, []corev1.Pod, []corev1.Service, error) {
 	a := e.n.a
@@ -708,6 +721,7 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 		return false, "", err
 	}
 	started := rec.Data["startedAt"]
+	e.key, e.priorRacy = key, rec.Data[nsRacyRefusalKey]
 	// Read as v2 from the claim on: a v1 reader refuses it.
 	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		if d["startedAt"] != started {
@@ -745,6 +759,18 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 		}
 		if res != nil && !stopped && sameBundle(plan, a.currentBundle()) {
 			if r := quiesceRefusal(res.Members); r != nil {
+				if kind := racyQuiesceKind(r); kind != "" {
+					// A count a scan took at one moment: the
+					// configuration's only when the attempt before
+					// refused the same way, under the same bundle, shim
+					// flags and build.
+					sig := e.Sticky(e.key) + "|" + kind
+					if sig != e.priorRacy {
+						e.racyRefusal = sig
+						e.log.WithError(err).WithField("reason", r.Error()).Warn("namespace capture: a member's quiesce was refused for RDMA a scan counted; a count of one moment, so a failed capture, tried again: the configuration is refused only if the next attempt refuses the same way")
+						return nil, false, fmt.Errorf("%s (the first such refusal in a row: a scan's count may be of one moment, so it is not yet the configuration's)", r.Error())
+					}
+				}
 				e.log.WithError(err).WithField("reason", r.Error()).Warn("namespace capture: a member's quiesce was refused by name for what its code holds; the configuration is refused until nvsnap or the function version changes")
 				return nil, false, r
 			}
@@ -848,6 +874,9 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec ns
 		rec.Encode(d)
 		if failure != nil {
 			d["state"], d["reason"] = criuGroupStateFailed, truncate(failure.Error(), groupReasonMax)
+		}
+		if failure != nil && e.racyRefusal != "" {
+			d[nsRacyRefusalKey] = e.racyRefusal
 		}
 		if failure != nil && failure.Class() != nscapture.Structural && e.failedUnder != nil {
 			// The members' shim failed, not this agent bundle's: recorded

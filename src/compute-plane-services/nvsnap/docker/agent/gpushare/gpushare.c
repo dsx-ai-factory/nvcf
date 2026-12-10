@@ -1417,27 +1417,39 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
     return bad ? (errno = EIO, -1) : 0;
 }
 
-/* Set by rdma_files: NCCL's list of its files changed during the scan, so
- * every file was counted, NCCL's too. A count that says nothing of what the
- * process holds, only of a moment: "quiesce" refuses it busy, never with
- * the reply that names RDMA the code holds (which the agent reads as a
- * property of the workload). */
+/* Set by rdma_files: NCCL's list of its files kept changing during the
+ * scan, so every file was counted, NCCL's too. A count that says nothing
+ * of what the process holds, only of a moment: "quiesce" refuses it busy,
+ * never with the reply that names RDMA the code holds (which the agent
+ * reads as a property of the workload). */
 static int rdma_list_changed;
 
-/* -1 (errno set) when the scan could not finish: see rdma_scan. */
+/* How many times rdma_files takes the scan while NCCL's list changes. */
+enum { RDMA_SCAN_TRIES = 8 };
+
+/* -1 (errno set) when the scan could not finish: see rdma_scan.
+ *
+ * NCCL's list is read before the scan and again after it: a scan counts
+ * NCCL's files as NCCL's only when the list held still across it. An
+ * empty first read is a read like any other: NCCL may open its first
+ * context (a device file, its mapping, an event file) during the scan,
+ * and those files are not another user's. While the list changes, the
+ * scan is taken again, at most RDMA_SCAN_TRIES times; a list that never
+ * holds still counts every file (rdma_list_changed). */
 static int rdma_files(int *open, int *mapped, int nccl)
 {
     rdma_list_changed = 0;
     int own[RDMA_MAX_OWN], again[RDMA_MAX_OWN];
-    int n = nccl ? nccl_rdma_fds(own) : 0;
-    if (rdma_scan(open, mapped, own, n) < 0) return -1;
-    /* NCCL opened or closed a device meanwhile: a number in the list may
-     * have gone to another user. Count them all. */
-    if (n && (nccl_rdma_fds(again) != n || memcmp(own, again, n * sizeof(int)))) {
-        rdma_list_changed = 1;
-        return rdma_scan(open, mapped, own, 0);
+    if (!nccl) return rdma_scan(open, mapped, own, 0);
+    for (int t = 0; t < RDMA_SCAN_TRIES; t++) {
+        int n = nccl_rdma_fds(own);
+        if (rdma_scan(open, mapped, own, n) < 0) return -1;
+        if (nccl_rdma_fds(again) == n && !memcmp(own, again, n * sizeof(int))) return 0;
     }
-    return 0;
+    /* NCCL opened or closed a device at every look: a number in the list
+     * may have gone to another user. Count them all. */
+    rdma_list_changed = 1;
+    return rdma_scan(open, mapped, own, 0);
 }
 
 /* Hold launches, drain GPU work, and check that "release" can drop every

@@ -1120,6 +1120,21 @@ rather than blocked as "the record is failed" until a third bundle.
   most the attempt budget, never a configuration refused for good.
   `TestStructuralQuiesceRepliesAreTheShims` checks that every structural
   pattern still matches an `err` reply in the shim's sources.
+- **Racy, then structural.** `<n> RDMA device file(s) open, <m> mapped`
+  is a count the shim's scan of the process's file table took at one
+  moment. The shim reads NCCL's list of its own files before and after the
+  scan and takes the scan again, at most 8 times, until the list holds
+  still (an empty first read included: NCCL may open its first context
+  during the scan), so NCCL's files are not counted as another user's
+  (`test_nccls_first_context_opened_during_the_scan_is_not_foreign`). A
+  count can still catch a file between its open and NCCL's update of its
+  list, so the agent takes this reply as the configuration's only when it
+  repeats: the first is a counted, failed capture whose record keeps
+  `racyQuiesceRefusal` (the reply's kind under the sticky key), which lets
+  the next attempt run under the same bundle while attempts remain; the
+  same refusal on that attempt is recorded structural as below, and any
+  other outcome drops the key
+  (`TestNSRacyQuiesceRefusalIsStickyOnlyWhenItRepeats`).
 
 Recorded:
 

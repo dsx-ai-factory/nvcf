@@ -5,6 +5,7 @@ package agent
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
@@ -48,6 +49,32 @@ var structuralQuiesceReplies = []*regexp.Regexp{
 	// build releases them), CUDA IPC of memory the shim did not allocate.
 	regexp.MustCompile(`^\d+ RDMA device file\(s\) open, \d+ mapped`),
 	regexp.MustCompile(`^\d+ CUDA IPC import\(s\) of memory not allocated through`),
+}
+
+// racyQuiesceReplies are the structural quiesce refusals that report a
+// count a scan took at one moment, not a property read from the code:
+// RDMA device files the shim found in the process's file table. The shim
+// takes its scan again while NCCL's list of its own files changes, but
+// one that opens between two of NCCL's updates of its list still counts
+// as another user's. Such a refusal is the configuration's only when the
+// next attempt refuses the same way (nsEngine.Checkpoint); the first is a
+// failed capture, counted and tried again.
+var racyQuiesceReplies = []*regexp.Regexp{
+	regexp.MustCompile(`^\d+ RDMA device file\(s\) open, \d+ mapped`),
+}
+
+// racyQuiesceKind names refusal r's racy reply (racyQuiesceReplies), ""
+// when r is not one: the same kind on two attempts in a row is stable.
+func racyQuiesceKind(r *nscapture.Refusal) string {
+	if r == nil || r.Reason != nscapture.ReasonQuiesceRefused {
+		return ""
+	}
+	for i, re := range racyQuiesceReplies {
+		if re.MatchString(r.Detail) {
+			return "racy-" + strconv.Itoa(i)
+		}
+	}
+	return ""
 }
 
 // structuralQuiesceReply returns the first reply in member error s that

@@ -83,7 +83,10 @@ static void up(void)
     map0 = fd0 < 0 ? MAP_FAILED : mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd0, 0);
     ev0 = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
 }
-__attribute__((constructor)) static void init(void) { up(); }
+/* LATE: NCCL has no context yet when the scan's first look at its list
+ * comes; it opens its first one (device file, mapping, event file) during
+ * the scan, after that look. */
+__attribute__((constructor)) static void init(void) { if (!getenv("LATE")) up(); }
 
 int nvsnap_ibv_fence(char *r, size_t n) { snprintf(r, n, "ok"); return 0; }
 int nvsnap_ibv_suspend(char *r, size_t n)
@@ -114,7 +117,8 @@ int nvsnap_ibv_doom_if_fenced(void) { shim_doom_calls++; return 1; }
 #ifndef OLD
 int nvsnap_ibv_fds(int *fds, int max)
 {
-    static int calls;
+    static int calls, late;
+    if (getenv("LATE") && !late++) { up(); return 0; }  /* the list as it was before the open */
     /* FLIP: every other call finds no device, as if NCCL had just closed
      * one, and its number might have gone to another user. */
     if (fd0 < 0 || (getenv("FLIP") && calls++ % 2)) return 0;
@@ -436,6 +440,19 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "1", "0"), out)
         out = self.probe("foreignfd")
         self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "0", "1"), out)
+
+    def test_nccls_first_context_opened_during_the_scan_is_not_foreign(self):
+        # NCCL had no RDMA when the scan first looked at its list, and
+        # opened its first context (a device file, its mapping, an event
+        # file) during the scan. An empty first look is no reason not to
+        # look again: the list changed, so the scan is taken again until
+        # the list holds still, and NCCL's files are left out. Counted as
+        # another user's, they made the quiesce refuse with the named RDMA
+        # reply, which the agent records as a property of the workload.
+        out = self.probe("owned", LATE="1")
+        self.assertEqual((out["scanned"], out["pause_open"], out["pause_mapped"]), ("1", "0", "0"),
+                         "NCCL's first context, opened during the scan, was counted as another user's: %s" % out)
+        self.assertEqual((out["quiesce_ok"], out["quiesce_rdma"]), ("1", "0"), out)
 
     def test_a_mapping_of_nccls_device_without_its_file_is_not_seen(self):
         # rdma-core unmaps at close, so another user leaves none; if one is

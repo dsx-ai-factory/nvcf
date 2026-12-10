@@ -1319,6 +1319,13 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 		if captureBudgetLeft(data, true) && orderedStartUnderTimingRule(data) {
 			return true
 		}
+		// A quiesce refused for a count a scan took at one moment
+		// (nsRacyRefusalKey): tried again under the same bundle, within
+		// the attempts, so that the refusal is the configuration's only
+		// if it repeats.
+		if left && data[nsRacyRefusalKey] != "" {
+			return true
+		}
 		return left && data[groupAgentBundleKey] != bundle
 	case criuGroupStateRestoreFailed, criuGroupStateAbandoned:
 		return left
@@ -1472,6 +1479,11 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	}
 	if prev.Data["reason"] != "" {
 		data["previousReason"] = truncate(prev.Data["reason"], groupReasonMax)
+	}
+	// The last attempt's racy quiesce refusal: this attempt's same refusal
+	// makes it the configuration's (nsEngine.Checkpoint).
+	if r := prev.Data[nsRacyRefusalKey]; r != "" && !replace {
+		data[nsRacyRefusalKey] = r
 	}
 	prev.Data = data
 	// The resource version makes the takeover a compare-and-swap: of two
