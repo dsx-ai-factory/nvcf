@@ -657,12 +657,15 @@ rollback.
   replaced: when a peer's re-import of it fails, the shim returns the error
   and copies nothing. So is one the app still holds a handle of from
   `cuMemRetainAllocationHandle`: that reference would keep the old memory.
-  The shim counts retains and their releases, so a handle retained and
-  released again does not count. Whether the app still holds a reference
-  carries across an unmap and a map of the same allocation again, so
-  `release` never releases a handle the app has already released. UCX (its memory type check, `cuda_ipc`) and
-  NCCL (buffer registration) do this on the memory they touch, the KV cache
-  included.
+  The shim never counts references (the driver's count cannot be read):
+  a retain and the release of that handle with no map or unmap of the
+  allocation between them pair up and leave it saved (`struct rtn` in
+  `gpushare.c`). UCX (its memory type check, `cuda_ipc`) and NCCL (buffer
+  registration) do this on the memory they touch, the KV cache included.
+  A retain still open, or one whose release cannot be paired with it (a
+  second retain, or a map or unmap, came between), leaves the allocation
+  to the driver until a `cuMemCreate` hands out its handle again: when
+  unsure, memory stays in place, never a wrong copy.
 - `hostNetwork`: such pods share abstract socket names. If two run a process
   with the same pid, the second cannot bind its control socket and its
   checkpoint is refused.
@@ -714,10 +717,9 @@ rollback.
   physical allocation (driver handle), never by address, and each one once:
   an allocation counts only when `release` drops every live mapping of it
   (an alias mapped at a second address through a retained handle keeps it
-  resident) and every
-  reference to it (a handle the app still holds from `cuMemCreate` or
-  `cuMemRetainAllocationHandle`, also on a `cuMemAlloc` pointer, beyond the
-  one `release` drops). `plan` reads allocation properties from the driver
+  resident) and no retain of it may still be held (one open or not paired,
+  as above, also on a `cuMemAlloc` pointer); `release` drops the
+  reference `cuMemCreate` gave. `plan` reads allocation properties from the driver
   only after dropping the shim's lock. With `--store` it
   subtracts that from NVML's figure; without one, `release` keeps what it
   saves in host memory, so all of NVML's figure counts. It compares the
