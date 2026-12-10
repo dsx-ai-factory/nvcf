@@ -27,21 +27,22 @@ fi
 # The role this script creates lets any pod running as the proxy's service
 # account sign admin-scoped tokens, and OpenBao keeps it after the release is
 # uninstalled. Returning rather than exiting: the runner sources this file.
-if [ "${ADMIN_ISSUER_PROXY_ENABLED:-true}" != "true" ]; then
-  log_info "admin-issuer-proxy is disabled, skipping its OpenBao setup"
-  return 0
-fi
-
 SERVICE_ACCOUNT_NAMESPACE="api-keys"
 SERVICE_ACCOUNT_NAME="admin-issuer-proxy"
 SERVICE_NAME="admin-issuer-proxy"
-
-#-------------------------------------------
-# Set defaults for secret paths and policies
-#-------------------------------------------
-# Use the existing NVCF API JWT mount (since we're issuing tokens for that issuer)
+ROLE_NAME="admin-issuer-proxy"
 NVCF_API_JWT_MOUNT="services/nvcf-api/jwt"
 VAULT_POLICY_BASE_PATH="services-${SERVICE_ACCOUNT_NAME}"
+policy_name="${VAULT_POLICY_BASE_PATH}-jwt-sign-${ROLE_NAME}-rw"
+
+if [ "${ADMIN_ISSUER_PROXY_ENABLED:-true}" != "true" ]; then
+  log_info "admin-issuer-proxy is disabled, removing its OpenBao setup"
+  delete_auth_jwt_role "${SERVICE_ACCOUNT_NAME}" || true
+  delete_policy "${policy_name}" || true
+  delete_secret_jwt_role "${NVCF_API_JWT_MOUNT}" "${ROLE_NAME}" || true
+  return 0
+fi
+
 VAULT_JWT_AUTH_ROLE_POLICIES=""
 
 #-------------------------------------------
@@ -71,14 +72,12 @@ CLIENT_ID="${ADMIN_CLIENT_ID:-${SERVICE_ACCOUNT_NAME}}"
 jwt_secret_role=$(generate_jwt_secret_role "${NVCF_API_NAMESPACE}" "${NVCF_API_SERVICE_NAME}" "${CLIENT_ID}" "${SCOPES}")
 
 # Register the role under a descriptive name that identifies the proxy
-ROLE_NAME="admin-issuer-proxy"
 create_secret_jwt_role "${NVCF_API_JWT_MOUNT}" "${ROLE_NAME}" "${jwt_secret_role}"
 
 #-------------------------------------------
 # Policy allowing Admin Issuer Proxy to sign tokens for the role
 #-------------------------------------------
 policy=$(generate_acl_policy "${NVCF_API_JWT_MOUNT}/sign/${ROLE_NAME}" "create,update,read")
-policy_name="${VAULT_POLICY_BASE_PATH}-jwt-sign-${ROLE_NAME}-rw"
 write_policy "${policy_name}" "${policy}"
 
 # Set policy for auth role (proxy only needs signing permissions, no KV access)
@@ -88,4 +87,7 @@ VAULT_JWT_AUTH_ROLE_POLICIES="${policy_name}"
 # Provision JWT Auth Role for the Admin Issuer Proxy service account
 #-------------------------------------------
 jwt_auth_role=$(generate_jwt_auth_role "${SERVICE_ACCOUNT_NAME}" "${SERVICE_ACCOUNT_NAMESPACE}" "$VAULT_JWT_AUTH_ROLE_POLICIES")
+if [ -n "${ADMIN_ISSUER_PROXY_UID:-}" ]; then
+  jwt_auth_role=$(echo "$jwt_auth_role" | jq --arg uid "$ADMIN_ISSUER_PROXY_UID" '.bound_claims["/kubernetes.io/serviceaccount/uid"] = $uid')
+fi
 create_auth_jwt_role "${SERVICE_ACCOUNT_NAME}" "${jwt_auth_role}"

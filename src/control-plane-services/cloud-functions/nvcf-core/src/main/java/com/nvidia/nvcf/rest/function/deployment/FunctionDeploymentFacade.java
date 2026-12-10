@@ -18,6 +18,7 @@ package com.nvidia.nvcf.rest.function.deployment;
 
 import static com.nvidia.nvcf.service.function.FunctionPredicateUtils.privateFunctionMatch;
 
+import com.nvidia.boot.exceptions.ForbiddenException;
 import com.nvidia.boot.audit.event.AuditEventPayload;
 import com.nvidia.nvcf.persistence.function.entity.FunctionDeploymentEntity;
 import com.nvidia.nvcf.rest.function.deployment.dto.DeploymentResponse;
@@ -135,13 +136,16 @@ public class FunctionDeploymentFacade {
     }
 
     public UpdateGpuSpecificationResponse updateGpuSpecification(
+            String ncaId,
             FunctionDeploymentEntity deploymentEntity,
             UUID gpuSpecificationId,
             UpdateGpuSpecificationRequest updateGpuSpecRequest,
             HttpServletRequest httpServletRequest,
             Authentication authentication) {
+        if (!ncaId.equals(deploymentEntity.getNcaId())) {
+            throw new ForbiddenException("User is not authorized for deployment " + deploymentEntity.getId());
+        }
         var payloadBuilder = auditEventPayloadBuilder(httpServletRequest, authentication);
-        var ncaId = deploymentEntity.getNcaId();
         var dto = gpuSpecificationService.updateGpuSpecification(
                 deploymentEntity,
                 gpuSpecificationId,
