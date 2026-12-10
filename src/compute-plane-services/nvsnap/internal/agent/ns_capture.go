@@ -1479,9 +1479,11 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	var moves string
 	var names []serviceName
 	if to := ph[0].Namespace; rec.Namespace != "" && rec.Namespace != to {
-		svcs, err := a.kubeClient.CoreV1().Services(to).List(ctx, metav1.ListOptions{})
+		// Every namespace's: a moved address must be held by no other
+		// Service in the cluster (movesCrossTargets).
+		svcs, err := a.kubeClient.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return fmt.Errorf("list the Services of %s: %w", to, err)
+			return fmt.Errorf("list the cluster's Services: %w", err)
 		}
 		slices, err := a.kubeClient.DiscoveryV1().EndpointSlices(to).List(ctx, metav1.ListOptions{})
 		if err != nil {

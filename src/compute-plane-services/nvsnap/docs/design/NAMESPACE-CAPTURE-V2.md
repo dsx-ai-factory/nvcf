@@ -853,12 +853,15 @@ cannot serve again.
   fails the restore rather than guess it. A captured Service the new
   namespace lacks, a headless one whose counterpart has a cluster address
   or selects none of the restore's pods, a cluster address with no
-  counterpart of its family, or a captured address that moves while the
-  new namespace holds it (a Service there got it once the captured
-  namespace was gone, or two Services swapped theirs: the NAT that moves
-  it catches every packet to it, so what is looked up as that Service
-  would reach the moved one's counterpart; `movesCrossTargets`,
-  `TestCrossNamespaceServicesRefuseSwappedClusterAddresses`)
+  counterpart of its family, or a captured address that moves while
+  another Service anywhere in the cluster holds it (one in the new
+  namespace got it once the captured namespace was gone, two there
+  swapped theirs, or a third namespace's got it: the NAT that moves it
+  catches every packet to it, so what the restored pods send to that
+  Service would reach the moved one's counterpart; the captured Service
+  still in its namespace is the one holder left out; `movesCrossTargets`,
+  `TestCrossNamespaceServicesRefuseSwappedClusterAddresses`,
+  `TestCrossNamespaceServicesRefuseAMovedAddressAnotherNamespaceHolds`)
   refuses the restore by name
   (`TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks`,
   `TestCrossNamespaceServicesMoveEveryAddressFamily`,

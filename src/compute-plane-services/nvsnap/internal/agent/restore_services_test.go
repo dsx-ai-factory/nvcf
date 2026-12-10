@@ -280,3 +280,28 @@ func TestCrossNamespaceServicesRefuseSwappedClusterAddresses(t *testing.T) {
 		t.Fatalf("fresh addresses: moves %q err %v", moves, err)
 	}
 }
+
+// The NAT a restore installs catches every packet to a moved address, in
+// whatever namespace the Service that holds it now is. The captured
+// Service was deleted and its address given to a Service of a third
+// namespace: what the restored pods send to that Service would reach the
+// moved one's counterpart. The restore is refused, naming it. The
+// captured Service itself, still in the captured namespace, is the one
+// holder a move may leave behind.
+func TestCrossNamespaceServicesRefuseAMovedAddressAnotherNamespaceHolds(t *testing.T) {
+	captured := []string{"backend=10.96.0.10"}
+	dest := clusterIPService("sr-b", "backend", "10.96.1.10")
+	third := clusterIPService("team-c", "metrics", "10.96.0.10")
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dest, third}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "metrics") || !strings.Contains(err.Error(), "team-c") {
+		t.Fatalf("a third namespace's Service at the moved address: %v, want a refusal naming it", err)
+	}
+	source := clusterIPService("sr-a", "backend", "10.96.0.10")
+	moves, _, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dest, source}, nil, nil, nil)
+	if err != nil || moves != "10.96.0.10=10.96.1.10" {
+		t.Fatalf("the captured Service still in its namespace: moves %q err %v", moves, err)
+	}
+	// Only the new namespace's same-named Service is the counterpart.
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{clusterIPService("team-c", "backend", "10.96.2.10")}, nil, nil, nil); err == nil {
+		t.Fatal("another namespace's backend taken as the counterpart")
+	}
+}
