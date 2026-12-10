@@ -374,7 +374,10 @@ is a group record: a ConfigMap naming every member's checkpoint
    - a Service with cluster addresses: at the counterpart's addresses, and
      each captured address (both of a dual-stack Service) moves to the
      counterpart's of its family in the inet address map, ahead of the
-     single-backend alias;
+     single-backend alias. CRIU applies it once, to the sockets the
+     capture had open; no NAT rule is installed for a Service's cluster
+     address (`instanceNATRules`), since what holds it can change after
+     the restore and a rule to one pod would pin a replicated Service;
    - a headless Service: only at the restore's own pods that its
      counterpart selects, the way names follow pods.
 
@@ -389,13 +392,16 @@ is a group record: a ConfigMap naming every member's checkpoint
    - a captured address that moves is held by another Service anywhere in
      the cluster (one in the new namespace got it, two there swapped
      theirs, or a third namespace's got it once the captured Service was
-     gone): the NAT that moves it would catch what the restored pods send
-     to that Service. The one holder left out is a captured Service still
-     in its namespace at its own captured address;
+     gone). The one holder left out is a captured Service still in its
+     namespace at its own captured address. The check was made for a NAT
+     rule on the moved address, which is no longer installed, so it is
+     stricter than it must be: a cold start, never a wrong route;
    - the namespace has an ExternalName Service (its name resolves only
      through the captured namespace's DNS record).
 
    Limits:
+   - a process that kept a captured cluster address with no socket open
+     to it reaches whatever holds that address when it connects;
    - a Service created after the attempt's second read of the namespace
      is not recorded;
    - a Service deleted and created again after the restore gets an address

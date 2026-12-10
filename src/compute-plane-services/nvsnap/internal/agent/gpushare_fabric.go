@@ -273,7 +273,9 @@ func gpushareGroupInfo(req CheckpointRequest) *GPUShareGroupInfo {
 // restoreV2Group is a restore's part in a group restore.
 type restoreV2Group struct {
 	Session, InetAddrMap string
-	Namespace, Pod       string
+	// ServiceAddresses get no NAT rule (RestoreRequest.ServiceAddresses).
+	ServiceAddresses []string
+	Namespace, Pod   string
 	// ClockBudget is the clock budget every GPU rank of the group takes as
 	// given (groupClockBudget); 0 for a companion and outside a group
 	// restore.

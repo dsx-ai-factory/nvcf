@@ -4,13 +4,17 @@
 package agent
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 func clusterIPService(ns, name, ip string) corev1.Service {
@@ -81,7 +85,8 @@ func TestCrossNamespaceServicesFollowTheNewNamespace(t *testing.T) {
 
 // reachThroughHostsAndNAT is the address a connection to name reaches:
 // name resolved through the /etc/hosts lines aliases, then the
-// destination rewritten by the first DNAT rule of instanceNATRules(moves)
+// destination rewritten by the first DNAT rule a member restore installs
+// for moves (instanceNATRules, with the Service addresses exempt)
 // that matches it, as the OUTPUT chain does.
 func reachThroughHostsAndNAT(t *testing.T, name string, aliases []hostAlias, moves string) string {
 	t.Helper()
@@ -96,7 +101,7 @@ func reachThroughHostsAndNAT(t *testing.T, name string, aliases []hostAlias, mov
 	if ip == "" {
 		t.Fatalf("%s is in no /etc/hosts line of %+v", name, aliases)
 	}
-	v4, v6 := instanceNATRules(moves)
+	v4, v6 := instanceNATRules(moves, serviceAddresses(moves, "")...)
 	for _, r := range append(v4, v6...) {
 		var dst, to string
 		for i := 0; i+1 < len(r); i++ {
@@ -381,10 +386,12 @@ func TestCrossNamespaceServicesOldVIPRelations(t *testing.T) {
 			if got := vip[reachThroughHostsAndNAT(t, n+".sr-a.svc.cluster.local", aliases, moves)]; got != want {
 				t.Errorf("%s: %s reaches %q, want %q (moves %q)", tc.name, n, got, want, moves)
 			}
-			// A process that kept the old VIP from before the capture.
+			// No rule outlives the restore on a captured VIP: a new
+			// connection to it reaches whatever holds it then (CRIU moved
+			// the sockets the capture had open to it).
 			old := map[string]string{"a": "10.96.0.1", "b": "10.96.0.2"}[n]
-			if got := vip[natDestination(old, moves)]; got != want {
-				t.Errorf("%s: %s's captured VIP %s reaches %q, want %q", tc.name, n, old, got, want)
+			if got := natDestination(old, moves); got != old {
+				t.Errorf("%s: a rule sends %s's captured VIP %s to %s", tc.name, n, old, got)
 			}
 		}
 	}
@@ -405,15 +412,16 @@ func TestCrossNamespaceServicesReplicatedCounterpartAtItsOwnVIPReachesBothReplic
 	if got := endpoints[ip]; len(got) != 2 {
 		t.Fatalf("backend.sr-a.svc reaches %s, which serves %v; want the VIP and both replicas", ip, got)
 	}
-	if v4, v6 := instanceNATRules(moves); len(v4)+len(v6) != 0 {
+	if v4, v6 := instanceNATRules(moves, serviceAddresses(moves, "")...); len(v4)+len(v6) != 0 {
 		t.Fatalf("a rule catches the VIP: %v %v", v4, v6)
 	}
 }
 
-// natDestination is where the DNAT rules of instanceNATRules(moves) send a
+// natDestination is where the DNAT rules a member restore installs for
+// moves (instanceNATRules, with the Service addresses exempt) send a
 // connection to ip.
 func natDestination(ip, moves string) string {
-	v4, v6 := instanceNATRules(moves)
+	v4, v6 := instanceNATRules(moves, serviceAddresses(moves, "")...)
 	for _, r := range append(v4, v6...) {
 		var dst, to string
 		for i := 0; i+1 < len(r); i++ {
@@ -429,4 +437,98 @@ func natDestination(ip, moves string) string {
 		}
 	}
 	return ip
+}
+
+// crossRestoreRequests runs a group restore of the cross bed's record rec
+// into namespace b and returns the member restore requests it sent.
+func crossRestoreRequests(t *testing.T, b *crossBed, rec nscapture.Record) []RestoreRequest {
+	t.Helper()
+	view, ph, h := b.groupBed(t, rec, "b", "10.1.0.6")
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_ = (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != len(view.Checkpoints) {
+		t.Fatalf("%d member restores for %d members", len(h.requests), len(view.Checkpoints))
+	}
+	return append([]RestoreRequest(nil), h.requests...)
+}
+
+// natTo is where the NAT rules member restore req installs send a new
+// connection to ip.
+func natTo(req RestoreRequest, ip string) string {
+	v4, v6 := memberNATRules(req)
+	for _, r := range append(v4, v6...) {
+		var dst, to string
+		for i := 0; i+1 < len(r); i++ {
+			switch r[i] {
+			case "-d":
+				dst = r[i+1]
+			case "--to-destination":
+				to = r[i+1]
+			}
+		}
+		if d, _, _ := strings.Cut(dst, "/"); d == ip {
+			return to
+		}
+	}
+	return ip
+}
+
+// A restore elsewhere while the captured Service still exists; then the
+// captured Service is deleted and its VIP given to an unrelated Service.
+// A new connection from a restored pod to that VIP must reach whatever
+// holds it now: no rule installed at the restore may still send it to the
+// restored namespace's Service.
+func TestNSRestoreElsewhereLeavesNoRuleOnAVIPReassignedLater(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.Services = []string{"backend=10.96.0.10"}
+	for _, s := range []*corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.10"}},
+	} {
+		if _, err := b.kc.CoreV1().Services(s.Namespace).Create(ctx, s, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reqs := crossRestoreRequests(t, b, rec)
+	// After the restore: a/backend is deleted, and 10.96.0.10 now serves
+	// team-c/metrics.
+	if err := b.kc.CoreV1().Services("a").Delete(ctx, "backend", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range reqs {
+		if got := natTo(req, "10.96.0.10"); got != "10.96.0.10" {
+			t.Errorf("%s: a new connection to 10.96.0.10 (now team-c/metrics) goes to %s", req.PlaceholderPodName, got)
+		}
+		if !strings.Contains(req.InetAddrMap, "10.96.0.10=10.96.1.10") {
+			t.Errorf("%s: inet address map %q: the captured connections to backend do not move", req.PlaceholderPodName, req.InetAddrMap)
+		}
+	}
+}
+
+// A counterpart that kept the captured VIP, with two replicas, and a
+// capture that recorded the single-backend alias (ServiceAddrs: the VIP
+// led to the worker). New connections to the VIP must go to the VIP, which
+// kube-proxy balances over both replicas, never to one pod.
+func TestNSRestoreElsewhereKeepsAnUnchangedVIPBalancedOverItsReplicas(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.Services = []string{"backend=10.96.0.10"}
+	rec.ServiceAddrs = "10.96.0.10=10.0.0.6"
+	if _, err := b.kc.CoreV1().Services("b").Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"},
+		Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	replicas := map[string][]string{"10.96.0.10": {"10.1.0.6", "10.1.0.7"}} // kube-proxy's view of the VIP
+	for _, req := range crossRestoreRequests(t, b, rec) {
+		if got := replicas[natTo(req, "10.96.0.10")]; len(got) != 2 {
+			t.Errorf("%s: a new connection to the VIP goes to %s, not the VIP and its two replicas", req.PlaceholderPodName, natTo(req, "10.96.0.10"))
+		}
+	}
 }

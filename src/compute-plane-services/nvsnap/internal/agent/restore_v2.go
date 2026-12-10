@@ -389,7 +389,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 			// (criu_companion.go). The pod's own captured address stays a
 			// peer when the pod kept it (restore_address.go).
 			resetDeadPeers(hostPID, keepAddresses(metadata.SourcePodIP, group.InetAddrMap), log)
-			if err := natInstanceAddresses(hostPID, group.InetAddrMap, log); err != nil {
+			if err := natInstanceAddresses(hostPID, group.InetAddrMap, group.ServiceAddresses, log); err != nil {
 				return fmt.Errorf("criu-v2: lead the instance's captured addresses to its restored pods: %w", err)
 			}
 		}
