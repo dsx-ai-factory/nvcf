@@ -362,7 +362,41 @@ is a group record: a ConfigMap naming every member's checkpoint
    `groupRestore`).
 3. A member whose new address collides with an old one is replaced
    (`criu_group.go` `replaceColliding`).
-4. A restored GPU rank of a group of more than one pod is held at teardown:
+4. A namespace capture restored into another namespace (namespace capture v2)
+   points the captured namespace's Service names at the new namespace's
+   before any member restores. A restored process keeps the names it built
+   from its namespace, and the captured instance still runs. The capture
+   records every Service of its namespace (`nscapture.RecordedServices`,
+   record key `serviceRoutes`). The restore then writes the names
+   `<svc>.<captured ns>[.svc[.<domain>]]` into every restored pod's
+   `/etc/hosts`, pointing at the same-named Service:
+   - a Service with cluster addresses: at the counterpart's addresses, and
+     each captured address (both of a dual-stack Service) moves to the
+     counterpart's of its family in the inet address map, ahead of the
+     single-backend alias;
+   - a headless Service: only at the restore's own pods that its
+     counterpart selects, the way names follow pods.
+
+   The cluster domain is taken from the captured pod names or, failing
+   that, from the restored pod's resolver search list; it is never
+   guessed. The restore is refused, naming the reason, when:
+   - a captured Service has no counterpart in the new namespace;
+   - a headless counterpart selects a pod the restore does not restore
+     (its addresses change with a rollout, and `/etc/hosts` cannot follow
+     them);
+   - a captured address has no counterpart of its family;
+   - the namespace has an ExternalName Service (its name resolves only
+     through the captured namespace's DNS record).
+
+   Limits:
+   - a Service created after the attempt's second read of the namespace
+     is not recorded;
+   - a Service deleted and created again after the restore gets an address
+     the names do not follow.
+
+   Code: `internal/agent/restore_services.go`,
+   [design/NAMESPACE-CAPTURE-V2.md](design/NAMESPACE-CAPTURE-V2.md).
+5. A restored GPU rank of a group of more than one pod is held at teardown:
    its placeholder, once its own workload has exited, stays until every rank
    of the same restore has exited too, so no node's IMEX daemon leaves while a
    peer still holds fabric memory imported from it. The pod's grace period
