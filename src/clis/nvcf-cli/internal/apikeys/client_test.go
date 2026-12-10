@@ -20,15 +20,79 @@ package apikeys
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type failingAPIKeyResponseBody struct{ closed bool }
+
+func (b *failingAPIKeyResponseBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (b *failingAPIKeyResponseBody) Close() error             { b.closed = true; return nil }
+
+type apiKeyFixtureTransport func(*http.Request) (*http.Response, error)
+
+func (f apiKeyFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAPIKeyOperationsRejectMalformedRequestURL(t *testing.T) {
+	for name, call := range map[string]func(*Client) error{
+		"list":     func(c *Client) error { _, err := c.ListAPIKeys(context.Background()); return err },
+		"delete":   func(c *Client) error { return c.DeleteAPIKey(context.Background(), "fixture") },
+		"validate": func(c *Client) error { _, err := c.ValidateAPIKey(context.Background(), "fixture"); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := NewClient(&Config{ServiceURL: "://invalid"})
+			require.ErrorContains(t, call(c), "failed to create request")
+		})
+	}
+}
+
+func TestAPIKeyOperationsPreserveTransportAndResponseReadErrors(t *testing.T) {
+	for name, call := range map[string]func(*Client) error{
+		"generate": func(c *Client) error {
+			_, err := c.GenerateAPIKey(context.Background(), "fixture", time.Now().Add(time.Hour), nil)
+			return err
+		},
+		"delete": func(c *Client) error { return c.DeleteAPIKey(context.Background(), "fixture") },
+	} {
+		for _, readFailure := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read=%t", name, readFailure), func(t *testing.T) {
+				cause := errors.New("fixture transport failure")
+				body := &failingAPIKeyResponseBody{}
+				calls := 0
+				c := NewClient(&Config{ServiceURL: "http://api.example.invalid", Debug: true, JWTToken: "fixture-token", OwnerID: "fixture-owner"})
+				c.httpClient.Transport = apiKeyFixtureTransport(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if name == "generate" {
+						assert.Equal(t, "Bearer fixture-token", r.Header.Get("Authorization"))
+					} else {
+						assert.Equal(t, "fixture-owner", r.Header.Get("Key-Owner-Id"))
+					}
+					if !readFailure {
+						return nil, cause
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, Request: r}, nil
+				})
+				err := call(c)
+				if readFailure {
+					require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+					assert.True(t, body.closed)
+				} else {
+					require.ErrorIs(t, err, cause)
+				}
+				assert.Equal(t, 1, calls)
+			})
+		}
+	}
+}
 
 // captureRequest spins up a test server, calls GenerateAPIKey with the given
 // config and scopes, and returns the parsed request body and the headers the
@@ -242,6 +306,254 @@ func TestDeleteAPIKey_ErrorResponses(t *testing.T) {
 			} else {
 				assert.NotErrorIs(t, err, ErrKeyNotFound)
 			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestClient_DebugAndResponseErrors(t *testing.T) {
+	type testCase struct {
+		name string
+		run  func(*testing.T)
+	}
+	newResponse := func(status int, body io.ReadCloser) *http.Response {
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: body}
+	}
+	serverCase := func(t *testing.T, cfg *Config, handler http.HandlerFunc) *Client {
+		t.Helper()
+		srv := httptest.NewServer(handler)
+		t.Cleanup(srv.Close)
+		cfg.ServiceURL = srv.URL
+		return NewClient(cfg)
+	}
+
+	cases := []testCase{
+		{
+			name: "generate debug custom scopes and host override",
+			run: func(t *testing.T) {
+				var gotHost string
+				var payload map[string]any
+				client := serverCase(t, &Config{ServiceID: "svc-id", Debug: true, HostHeader: "routing.example"}, func(w http.ResponseWriter, r *http.Request) {
+					gotHost = r.Host
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "/v1/keys", r.URL.Path)
+					assert.Equal(t, "application/json", r.Header.Get("Content-Type"))
+					body, err := io.ReadAll(r.Body)
+					if !assert.NoError(t, err) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
+					if !assert.NoError(t, json.Unmarshal(body, &payload)) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, `{"value":"created-key"}`)
+				})
+				key, err := client.GenerateAPIKey(context.Background(), "description", time.Now().Add(time.Hour), []string{"custom"})
+				require.NoError(t, err)
+				assert.Equal(t, "created-key", key)
+				assert.Equal(t, "routing.example", gotHost)
+				assert.Equal(t, []string{"custom"}, scopesFrom(policyFrom(t, payload)))
+			},
+		},
+		{
+			name: "generate debug default scopes and missing value",
+			run: func(t *testing.T) {
+				var payload map[string]any
+				client := serverCase(t, &Config{ServiceID: "svc-id", Debug: true, DefaultScopes: []string{"configured"}}, func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "/v1/keys", r.URL.Path)
+					if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, `{}`)
+				})
+				key, err := client.GenerateAPIKey(context.Background(), "description", time.Now(), nil)
+				assert.Empty(t, key)
+				require.EqualError(t, err, "API key value not found in response")
+				assert.Equal(t, []string{"configured"}, scopesFrom(policyFrom(t, payload)))
+			},
+		},
+		{
+			name: "generate non-success response",
+			run: func(t *testing.T) {
+				client := serverCase(t, &Config{ServiceID: "svc-id", Debug: true}, func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "/v1/keys", r.URL.Path)
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, "denied")
+				})
+				key, err := client.GenerateAPIKey(context.Background(), "description", time.Now(), nil)
+				assert.Empty(t, key)
+				require.EqualError(t, err, "API error 403: denied")
+			},
+		},
+		{
+			name: "list debug valid, malformed, and non-success responses",
+			run: func(t *testing.T) {
+				for _, response := range []struct {
+					name, body, wantErr string
+					status              int
+				}{
+					{name: "valid", status: http.StatusOK, body: `{"keys":[{"id":"key-1","value":"secret"}]}`},
+					{name: "malformed", status: http.StatusOK, body: `{`, wantErr: "failed to parse API keys response"},
+					{name: "status", status: http.StatusBadGateway, body: "unavailable", wantErr: "API error 502: unavailable"},
+				} {
+					t.Run(response.name, func(t *testing.T) {
+						client := serverCase(t, &Config{Debug: true}, func(w http.ResponseWriter, r *http.Request) {
+							assert.Equal(t, http.MethodGet, r.Method)
+							assert.Equal(t, "/v1/keys", r.URL.Path)
+							w.WriteHeader(response.status)
+							_, _ = io.WriteString(w, response.body)
+						})
+						keys, err := client.ListAPIKeys(context.Background())
+						if response.wantErr == "" {
+							require.NoError(t, err)
+							require.Len(t, keys, 1)
+							assert.Equal(t, "key-1", keys[0].ID)
+						} else {
+							require.ErrorContains(t, err, response.wantErr)
+							assert.Nil(t, keys)
+						}
+					})
+				}
+			},
+		},
+		{
+			name: "validate debug response",
+			run: func(t *testing.T) {
+				client := serverCase(t, &Config{ServiceID: "svc-id", Debug: true}, func(w http.ResponseWriter, r *http.Request) {
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "/v1/introspect", r.URL.Path)
+					var payload map[string]string
+					if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&payload)) {
+						http.Error(w, "invalid fixture request", http.StatusBadRequest)
+						return
+					}
+					assert.Equal(t, "svc-id", payload["audience_service_id"])
+					assert.Equal(t, "key-value", payload["key"])
+					w.WriteHeader(http.StatusUnauthorized)
+				})
+				valid, err := client.ValidateAPIKey(context.Background(), "key-value")
+				require.NoError(t, err)
+				assert.False(t, valid)
+			},
+		},
+		{
+			name: "request and response body errors",
+			run: func(t *testing.T) {
+				requestErr := errors.New("transport unavailable")
+				client := NewClient(&Config{ServiceURL: "http://service.invalid", Debug: true})
+				client.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, requestErr })
+				_, err := client.ListAPIKeys(context.Background())
+				require.ErrorIs(t, err, requestErr)
+				assert.ErrorContains(t, err, "failed to list API keys")
+
+				client.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return newResponse(http.StatusOK, io.NopCloser(failingReader{})), nil
+				})
+				_, err = client.ListAPIKeys(context.Background())
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.ErrorContains(t, err, "failed to read response")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, tc.run)
+	}
+}
+
+func TestClient_AdditionalHTTPAndDebugPaths(t *testing.T) {
+	t.Run("delete success", func(t *testing.T) {
+		called := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			assert.Equal(t, http.MethodDelete, r.Method)
+			assert.Equal(t, "/v1/keys/key-123", r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(srv.Close)
+		err := NewClient(&Config{ServiceURL: srv.URL, Debug: true}).DeleteAPIKey(context.Background(), "key-123")
+		require.NoError(t, err)
+		assert.True(t, called)
+	})
+
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantResult bool
+	}{
+		{name: "valid", status: http.StatusOK, wantResult: true},
+		{name: "invalid", status: http.StatusUnauthorized},
+	} {
+		t.Run("validate "+tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/v1/introspect", r.URL.Path)
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, "introspection result")
+			}))
+			t.Cleanup(srv.Close)
+			valid, err := NewClient(&Config{ServiceURL: srv.URL, ServiceID: "svc-id", Debug: true}).ValidateAPIKey(context.Background(), "candidate-key")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantResult, valid)
+		})
+	}
+
+	t.Run("request construction error", func(t *testing.T) {
+		client := NewClient(&Config{ServiceURL: "://invalid", Debug: true})
+		_, err := client.GenerateAPIKey(context.Background(), "description", time.Now(), nil)
+		require.EqualError(t, err, "failed to create request: parse \"://invalid/v1/keys\": missing protocol scheme")
+	})
+
+	t.Run("response body read error", func(t *testing.T) {
+		client := NewClient(&Config{ServiceURL: "http://service.invalid", Debug: true})
+		client.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(failingReader{})}, nil
+		})
+		valid, err := client.ValidateAPIKey(context.Background(), "candidate-key")
+		assert.False(t, valid)
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		assert.ErrorContains(t, err, "failed to read response")
+	})
+
+	t.Run("host override transport", func(t *testing.T) {
+		var gotHost string
+		transport := &hostHeaderTransport{
+			hostHeader: "routing.example",
+			debug:      true,
+			base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				gotHost = req.Host
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
+			}),
+		}
+		_, err := transport.RoundTrip(httptest.NewRequest(http.MethodGet, "http://original.example/path", nil))
+		require.NoError(t, err)
+		assert.Equal(t, "routing.example", gotHost)
+	})
+
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{input: "Bearer 1234567890abcdef", want: "Bearer 1234...cdef"},
+		{input: "Bearer short", want: "Bearer [REDACTED]"},
+		{input: "Basic credentials", want: "[REDACTED]"},
+	} {
+		t.Run("redact token "+tc.input, func(t *testing.T) {
+			assert.Equal(t, tc.want, redactBearerToken(tc.input))
 		})
 	}
 }

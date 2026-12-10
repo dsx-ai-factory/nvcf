@@ -7,6 +7,7 @@ go_library(
     name = "reval",
     srcs = [
         "helm_template.go",
+        "hostname.go",
         "image.go",
         "redact.go",
         "run.go",
@@ -70,6 +71,19 @@ alias(
     name = "go_default_library",
     actual = ":reval",
     visibility = ["//visibility:public"],
+)
+
+# Hostname validation tests live in their own target so they run under the
+# default `bazel test //...` while reval_test stays manual.
+go_test(
+    name = "hostname_test",
+    srcs = ["hostname_test.go"],
+    embed = [":reval"],
+    deps = [
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+        "@org_uber_go_zap//zaptest",
+    ],
 )
 
 go_test(

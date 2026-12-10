@@ -1646,3 +1646,17 @@ func TestRegistryCredentialCheck_LocalImageIsNotProbed(t *testing.T) {
 		assert.Contains(t, buildControlPlaneValidatorConfig(entries), fmt.Sprintf("name: %q", entries[0].Registry))
 	}
 }
+
+func TestTemplateTruthIncludesNumericAndCollectionValues(t *testing.T) {
+	for _, row := range []struct {
+		value any
+		truth bool
+	}{
+		{nil, false}, {false, false}, {true, true}, {"", false}, {"false", true},
+		{float64(0), false}, {float64(2), true}, {int64(0), false}, {int64(2), true},
+		{int(0), false}, {int(2), true}, {map[string]any{}, false}, {map[string]any{"key": true}, true},
+		{[]any{}, false}, {[]any{false}, true}, {struct{}{}, true},
+	} {
+		assert.Equal(t, row.truth, templateTruth(row.value), "%#v", row.value)
+	}
+}

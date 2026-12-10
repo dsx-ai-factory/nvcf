@@ -82,6 +82,12 @@ const (
 	headerStargateLastClusterID = "X-Stargate-Last-Cluster-Id"
 )
 
+// errStargateRedirect fails a request that Stargate answers with a redirect.
+// Stargate never redirects, so a redirect came from further upstream, and
+// following it would send the request, with its routing headers, to an
+// address the gateway does not trust.
+var errStargateRedirect = errors.New("stargate answered with a redirect; redirects are not followed")
+
 type StargateProvider struct {
 	baseURL                 *url.URL
 	client                  *http.Client
@@ -118,16 +124,90 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 
 	return &StargateProvider{
 		baseURL: parsed,
-		client: &http.Client{Transport: otelhttp.NewTransport(
-			transport,
-			otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
-				return "llm-api-gateway.upstream." + upstreamName
-			}),
-		)},
+		client: &http.Client{
+			// rejectRedirectTransport fails a 3xx before the client parses
+			// its Location, so no Location reaches an error or a log.
+			Transport: rejectRedirectTransport{next: otelhttp.NewTransport(
+				transport,
+				otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
+					return "llm-api-gateway.upstream." + upstreamName
+				}),
+			)},
+			// Second layer behind rejectRedirectTransport. Fail instead of
+			// returning the 3xx (http.ErrUseLastResponse): Proxy relays
+			// response headers, so a returned redirect would hand its
+			// Location to the caller. net/http always sets req.Response to
+			// the redirect here. See also do.
+			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+				return redirectStatusError(req.Response.StatusCode)
+			},
+		},
 		requestTimeout:          cfg.RequestTimeout,
 		upstreamRequestsTotal:   telemetry.UpstreamRequestsTotal(),
 		upstreamRequestDuration: telemetry.UpstreamRequestDuration(),
 	}, nil
+}
+
+// do sends a request to Stargate and fails on any redirect status.
+// rejectRedirectTransport already fails every 3xx; the checks here back it
+// up. Without that transport the client would return a 307 or 308 unfollowed
+// when the request body cannot be replayed, and any 3xx without a Location.
+func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
+	resp, err := p.client.Do(req)
+	if err != nil {
+		// A refused redirect comes back as a *url.Error naming the redirect
+		// target, which can carry credentials or tokens. Return the
+		// URL-free cause so it never reaches logs or callers.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && errors.Is(urlErr.Err, errStargateRedirect) {
+			return nil, urlErr.Err
+		}
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		_ = resp.Body.Close()
+		return nil, redirectStatusError(resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// rejectRedirectTransport turns any 3xx response into an error. The client
+// parses Location before CheckRedirect runs, and quotes a Location it cannot
+// parse in its error, so the rejection has to happen here, below the client.
+// CheckRedirect and the status check in do remain as a second layer.
+type rejectRedirectTransport struct {
+	next http.RoundTripper
+}
+
+func (t rejectRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		_ = resp.Body.Close()
+		return nil, redirectStatusError(resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// redirectError reports a refused redirect by status only, never by
+// Location. It matches errStargateRedirect, and carries the status so
+// recordUpstreamRequest can record it.
+type redirectError struct {
+	status int
+}
+
+func (e *redirectError) Error() string {
+	return fmt.Sprintf("%s: status %d", errStargateRedirect, e.status)
+}
+
+func (e *redirectError) Unwrap() error {
+	return errStargateRedirect
+}
+
+func redirectStatusError(status int) error {
+	return &redirectError{status: status}
 }
 
 // SetLastClusterTracker enables last-cluster hints. Call it before serving
@@ -172,7 +252,7 @@ func (p *StargateProvider) Complete(
 
 	requestCtx, cancel := p.requestContext(ctx)
 	start := time.Now()
-	resp, err := p.client.Do(outbound.WithContext(requestCtx))
+	resp, err := p.do(outbound.WithContext(requestCtx))
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -216,7 +296,7 @@ func (p *StargateProvider) Stream(
 
 	requestCtx, cancel := p.requestContext(ctx)
 	start := time.Now()
-	resp, err := p.client.Do(outbound.WithContext(requestCtx))
+	resp, err := p.do(outbound.WithContext(requestCtx))
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -254,6 +334,13 @@ func (p *StargateProvider) recordUpstreamRequest(
 	statusCode int,
 	err error,
 ) {
+	// A refused redirect leaves no response. Record its 3xx, not 0, so it
+	// does not look like a connection failure.
+	var redirect *redirectError
+	if statusCode == 0 && errors.As(err, &redirect) {
+		statusCode = redirect.status
+	}
+
 	result := "success"
 	if err != nil || statusCode >= http.StatusBadRequest || statusCode == 0 {
 		result = "error"
@@ -474,7 +561,7 @@ func (p *StargateProvider) Proxy(
 	}
 
 	start := time.Now()
-	resp, err := p.client.Do(outbound)
+	resp, err := p.do(outbound)
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)

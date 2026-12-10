@@ -10,6 +10,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//src/invocation-plane-services/vanity-gateway/internal/reloadableconfig",
+        "@com_github_google_uuid//:uuid",
         "@in_gopkg_yaml_v3//:yaml_v3",
         "@io_k8s_sigs_yaml//:yaml",
     ],
