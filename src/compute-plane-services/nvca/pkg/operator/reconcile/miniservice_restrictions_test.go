@@ -229,6 +229,36 @@ func TestSetupMiniServiceValidatingWebhook(t *testing.T) {
 	}
 }
 
+// The validating webhook sees every kind the worker identity rule covers that a workload can write at runtime.
+func TestMiniServiceValidatingWebhookCoversWorkerIdentityKinds(t *testing.T) {
+	ctx := context.Background()
+	k8sClient := fake.NewSimpleClientset()
+	bc := &BackendK8sCache{clients: &kubeclients.KubeClients{K8s: k8sClient}}
+	nb := &nvidiaiov1.NVCFBackend{ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: "default"}}
+	require.NoError(t, bc.setupMiniServiceValidatingWebhook(ctx, nb, WebhookCert{CACertBytes: []byte("test-ca-cert")}))
+
+	vwcs, err := k8sClient.AdmissionregistrationV1().ValidatingWebhookConfigurations().List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, vwcs.Items, 1)
+	require.Len(t, vwcs.Items[0].Webhooks, 1)
+	covered := map[string]bool{}
+	for _, r := range vwcs.Items[0].Webhooks[0].Rules {
+		for _, g := range r.APIGroups {
+			for _, res := range r.Resources {
+				covered[g+"/"+res] = true
+			}
+		}
+	}
+	for _, want := range []string{
+		"/pods", "/replicationcontrollers", "/secrets", "/serviceaccounts",
+		"apps/deployments", "apps/replicasets", "apps/statefulsets", "apps/daemonsets",
+		"batch/jobs", "batch/cronjobs",
+		"rbac.authorization.k8s.io/roles", "rbac.authorization.k8s.io/rolebindings",
+	} {
+		assert.True(t, covered[want], "validating webhook must cover %s", want)
+	}
+}
+
 func TestGetMiniServiceRBACCmData(t *testing.T) {
 	const expRoleBase = `apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

@@ -1097,6 +1097,9 @@ func (c K8sComputeBackend) CreatePodArtifactInstances(ctx context.Context, pod *
 		// See pkg/nvca/nvsnap_hook.go.
 		c.stampNvSnapAnnotations(ctx, pod, req, plog)
 
+		// Container function and task pods keep the NVCF-issued worker token. Delegated
+		// worker identity is provisioned only for MiniService utils pods, by the
+		// MiniService controller.
 		if _, err := c.clients.K8s.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 			if !apierrors.IsAlreadyExists(err) {
 				return nil, fmt.Errorf("failed to create instance for Request %v/%v, err: %v", req.Namespace, req.Name, err)

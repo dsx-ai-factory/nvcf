@@ -57,7 +57,8 @@ type GlobalNatsConsumer struct {
 	currentlyConnectedRegionsLock sync.Mutex
 	currentlyConnectedRegions     map[string]struct{}
 
-	maxPullBatchSize atomic.Int64
+	// serverMaxBatch is the server's MaxRequestBatch once a fetch exceeded it, 0 before.
+	serverMaxBatch atomic.Int64
 }
 
 type ProvisionRegionFunc func(ctx context.Context, region string) error
@@ -77,7 +78,6 @@ func NewNatsConsumer(ctx context.Context, js jetstream.JetStream, provisionRegio
 		notifyWorkCompleted: sync.NewCond(&sync.Mutex{}),
 		secondaryConsumers:  make(map[string]jetstream.Consumer),
 	}
-	c.maxPullBatchSize.Store(int64(maxRequestConcurrency))
 	for _, region := range secondaryRegions {
 		consumer, err := getRegionalNatsConsumer(ctx, js, region, functionVersionId, provisionRegionFunc)
 		if err != nil {
@@ -340,8 +340,10 @@ func (c *GlobalNatsConsumer) adjustMaxBatchIfNeeded(err error) (bool, error) {
 			zap.L().Error("failed to convert max request batch size to int", zap.Error(err))
 			return false, err
 		}
-		c.maxPullBatchSize.Store(maxReqInt)
-		zap.L().Info("max request batch size exceeded, updating max pull batch size", zap.Int64("maxPullBatchSize", maxReqInt))
+		c.serverMaxBatch.Store(maxReqInt)
+		zap.L().Info("max request batch size exceeded, updating max pull batch size",
+			zap.String("function_version_id", c.functionVersionId),
+			zap.Int64("maxPullBatchSize", c.pullBatchLimit()), zap.Int64("serverMaxRequestBatch", maxReqInt))
 		return true, nil
 	}
 	return false, nil
@@ -359,10 +361,7 @@ func (c *GlobalNatsConsumer) fetchMax(ctx context.Context, consumer jetstream.Co
 	defer c.notifyWorkCompleted.L.Unlock()
 
 	// don't pull more than the max batch size even if we have work space
-	maxPullBatchSize := c.maxPullBatchSize.Load()
-	if maxPullBatchSize < maxReq {
-		maxReq = maxPullBatchSize
-	}
+	maxReq = min(maxReq, c.pullBatchLimit())
 
 	return fetchMax(ctx, consumer, maxReq, reconnects.next())
 }
@@ -374,6 +373,43 @@ func endFetchSpan(fetchSpan trace.Span, err error, messagesFetched int) {
 	}
 	fetchSpan.SetAttributes(attribute.Int("messagesFetched", messagesFetched))
 	fetchSpan.End()
+}
+
+// SetMaxRequestConcurrency changes how many work requests this consumer holds at once. Requests already in flight
+// finish; a lower limit only stops new fetches until the in-flight count drops below it.
+func (c *GlobalNatsConsumer) SetMaxRequestConcurrency(n int) {
+	n = max(n, 1)
+	c.workLimiter.Resize(int64(n))
+	c.notifyWorkCompleted.L.Lock()
+	c.notifyWorkCompleted.Broadcast()
+	c.notifyWorkCompleted.L.Unlock()
+}
+
+// pullBatchLimit is the largest pull batch: the current request limit, bounded by the server's MaxRequestBatch once
+// known. It is computed from the current values on each fetch, so concurrent limit and cap updates cannot leave a
+// stale batch size behind.
+func (c *GlobalNatsConsumer) pullBatchLimit() int64 {
+	limit := c.workLimiter.Size()
+	if serverMax := c.serverMaxBatch.Load(); serverMax > 0 {
+		limit = min(limit, serverMax)
+	}
+	return limit
+}
+
+// ShareWorkLimitWith makes c count its work requests against prev's limit, so requests prev admitted and that are still
+// running keep their slots after c replaces prev: a replacement cannot admit a full new set next to them. Call it
+// before c fetches work. The limit keeps prev's size until SetMaxRequestConcurrency changes it.
+func (c *GlobalNatsConsumer) ShareWorkLimitWith(prev *GlobalNatsConsumer) {
+	if prev == nil || prev == c {
+		return
+	}
+	c.workLimiter = prev.workLimiter
+	c.notifyWorkCompleted = prev.notifyWorkCompleted
+}
+
+// MaxRequestConcurrency returns the current limit set by NewNatsConsumer or SetMaxRequestConcurrency.
+func (c *GlobalNatsConsumer) MaxRequestConcurrency() int {
+	return int(c.workLimiter.Size())
 }
 
 func (c *GlobalNatsConsumer) releaseWork() {
