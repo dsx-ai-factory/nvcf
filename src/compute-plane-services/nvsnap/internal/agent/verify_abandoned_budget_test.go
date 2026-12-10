@@ -592,7 +592,7 @@ func TestOlderRuleRecapture_OncePerRuleWhateverTheBudget(t *testing.T) {
 	}
 
 	// It succeeds: the record is of the current rule, its rule kept.
-	ok, started, err = b.e.ClaimRecord(ctx, key, plan)
+	ok, _, err = b.e.ClaimRecord(ctx, key, plan)
 	if ok || err != nil {
 		t.Fatalf("a failed rule recapture with its budget spent was claimed again: %v %v", ok, err)
 	}

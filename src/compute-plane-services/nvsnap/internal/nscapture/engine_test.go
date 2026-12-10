@@ -33,6 +33,8 @@ type fakeEngine struct {
 	reads  int
 	// svcsAt, when set, is the nth Read's Services (else svcs).
 	svcsAt func(n int) []corev1.Service
+	// readErrAt, when set, is the nth Read's error.
+	readErrAt func(n int) error
 
 	blocks string
 	busy   bool
@@ -142,6 +144,11 @@ func (e *fakeEngine) Read(_ context.Context, _ string) (map[string]string, []cor
 	}
 	if e.onRead != nil {
 		e.onRead(e.reads, pods)
+	}
+	if e.readErrAt != nil {
+		if err := e.readErrAt(e.reads); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	if e.svcsAt != nil {
 		return e.nsLabels, pods, e.svcsAt(e.reads), nil

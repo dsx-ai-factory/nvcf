@@ -5,6 +5,7 @@ package nscapture
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -93,8 +94,9 @@ func namespaceServices(ns string) []corev1.Service {
 
 // A capture records every Service of its namespace a restore elsewhere
 // must point at the new namespace's: each cluster address of a dual-stack
-// Service, and a headless one by name. An ExternalName Service answers
-// the same wherever it is resolved and is left out.
+// Service, and a headless one by name. An ExternalName Service
+// is recorded as name=ExternalName, and the record then restores only into
+// its own namespace.
 func TestCaptureRecordsEveryServiceOfItsNamespace(t *testing.T) {
 	b := newCaptureBed(t, shapes[0], "sr-a")
 	b.eng.svcs = namespaceServices("sr-a")
@@ -166,26 +168,53 @@ func TestRecordFromBeforeExternalNameServicesRestoresOnlyIntoItsNamespace(t *tes
 // fails, binds the capture to its namespace: it restores there, never
 // elsewhere.
 func TestCaptureServiceAddedAfterTheSecondReadBindsTheCapture(t *testing.T) {
+	readFails := errors.New("the API server is unavailable")
 	for _, tc := range []struct {
 		name string
 		at   func(n int, all []corev1.Service) []corev1.Service
+		err  func(n int) error
+		why  string
 	}{
 		{"added after the second read", func(n int, all []corev1.Service) []corev1.Service {
 			if n >= 3 {
 				return all
 			}
 			return all[1:]
-		}},
+		}, nil, "changed"},
+		{"removed after the second read", func(n int, all []corev1.Service) []corev1.Service {
+			if n >= 3 {
+				return all[1:]
+			}
+			return all
+		}, nil, "changed"},
+		{"cluster address changed after the second read", func(n int, all []corev1.Service) []corev1.Service {
+			if n < 3 {
+				return all
+			}
+			moved := make([]corev1.Service, len(all))
+			for i := range all {
+				moved[i] = *all[i].DeepCopy()
+			}
+			moved[0].Spec.ClusterIP, moved[0].Spec.ClusterIPs = "10.96.0.11", []string{"10.96.0.11", "fd00::11"}
+			return moved
+		}, nil, "changed"},
+		{"third read fails", func(_ int, all []corev1.Service) []corev1.Service { return all }, func(n int) error {
+			if n == 3 {
+				return readFails
+			}
+			return nil
+		}, "could not be read"},
 	} {
 		b := newCaptureBed(t, shapes[0], "sr-a")
 		all := namespaceServices("sr-a")
 		b.eng.svcsAt = func(n int) []corev1.Service { return tc.at(n, all) }
+		b.eng.readErrAt = tc.err
 		res := b.cap.Attempt(context.Background(), "sr-a")
 		if res.Outcome != CaptureCaptured {
 			t.Fatalf("%s: %+v", tc.name, res)
 		}
 		rec := b.eng.records[res.Key]
-		if rec.BoundNamespace != "sr-a" || !strings.Contains(rec.BoundBy, "Services") {
+		if rec.BoundNamespace != "sr-a" || !strings.Contains(rec.BoundBy, "Services") || !strings.Contains(rec.BoundBy, tc.why) {
 			t.Fatalf("%s: bound %q by %q, want bound to sr-a by its Services", tc.name, rec.BoundNamespace, rec.BoundBy)
 		}
 		rec.State = StateComplete
