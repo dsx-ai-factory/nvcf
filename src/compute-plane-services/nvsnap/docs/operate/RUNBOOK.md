@@ -235,6 +235,7 @@ Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
 - **After moving `agent.dataRoot` (or the checkpoint directory):** every existing capture record restores cold once,
   because its checkpoint is at the old path. The old directories are left behind, not migrated, and hold their full
   size on the old filesystem until `scripts/nvsnap-data-cleanup.sh` frees them ([Moving data](INSTALL.md#moving-data)).
+
 ## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)
 
 On a cluster whose RDMA NICs are a device-plugin resource (for example `nvidia.com/mlnxnics`, 4 per node), a rails
