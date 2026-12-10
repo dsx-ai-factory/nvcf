@@ -914,3 +914,28 @@ func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 		t.Errorf("record = %v: a restore that ran left the node refusals", cm.Data)
 	}
 }
+
+// So many members that even their smallest shares overflow the record's
+// bound: the reason lists whole parts while they fit and then says how
+// many members it leaves out, rather than being cut off by storage with
+// no notice.
+func TestMembersFailedSaysHowManyMembersItOmits(t *testing.T) {
+	const n = 160
+	var failed []string
+	for i := 0; i < n; i++ {
+		failed = append(failed, memberFailure(fmt.Sprintf("fn/w-%07d", i), strings.Repeat("x", 500)+fmt.Sprintf(" cause-%d.", i), n))
+	}
+	reason := "its verify restore ended cold: the restore failed: " + membersFailed("group restore", "s1", n, failed).Error()
+	if len(reason) > groupReasonMax {
+		t.Fatalf("reason of %d bytes, over the record's bound %d", len(reason), groupReasonMax)
+	}
+	listed := 0
+	for i := 0; i < n; i++ {
+		if strings.Contains(reason, fmt.Sprintf("cause-%d.", i)) {
+			listed++
+		}
+	}
+	if listed == 0 || listed == n || !strings.Contains(reason, fmt.Sprintf("%d more members failed", n-listed)) {
+		t.Fatalf("%d of %d members listed whole; the reason does not say how many it leaves out: …%s", listed, n, reason[len(reason)-120:])
+	}
+}

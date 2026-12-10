@@ -840,7 +840,10 @@ cannot serve again.
   the restore's own pods, as v1's names follow pods: a counterpart that
   selects any pod the restore does not restore, has no selector, or lists
   an endpoint that is no pod of the restore refuses the restore, naming
-  it (`TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses`,
+  it. Of the selected pods it leaves out those being deleted or finished
+  (`Succeeded`, `Failed`); of the endpoints, only those marked
+  terminating: an endpoint of such a pod that is not marked terminating
+  still refuses the restore (`ownEndpoints`) (`TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses`,
   `TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods`);
   and each captured cluster address moved to the
   counterpart's of its family in the restored pods' inet address map and
@@ -849,8 +852,13 @@ cannot serve again.
   its pod's resolver search list (`svc.<domain>`), and a pod without one
   fails the restore rather than guess it. A captured Service the new
   namespace lacks, a headless one whose counterpart has a cluster address
-  or selects none of the restore's pods, or a cluster address with no
-  counterpart of its family
+  or selects none of the restore's pods, a cluster address with no
+  counterpart of its family, or a captured address that moves while the
+  new namespace holds it (a Service there got it once the captured
+  namespace was gone, or two Services swapped theirs: the NAT that moves
+  it catches every packet to it, so what is looked up as that Service
+  would reach the moved one's counterpart; `movesCrossTargets`,
+  `TestCrossNamespaceServicesRefuseSwappedClusterAddresses`)
   refuses the restore by name
   (`TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks`,
   `TestCrossNamespaceServicesMoveEveryAddressFamily`,
@@ -859,7 +867,8 @@ cannot serve again.
   `services` only, or the earlier `serviceRoutes`, which left ExternalName
   Services out) restores only into its own namespace, and is of an older
   rule (`RecordRule` includes `namespaceServices`), so its configuration
-  is captured again (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`,
+  gets a recapture attempt, once per rule; a refused attempt can spend it
+  without a new capture (`SpendRuleRecapture`) (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`,
   `TestRecordFromBeforeExternalNameServicesRestoresOnlyIntoItsNamespace`). Known
   limits: a Service created after the attempt's second read (seconds
   before the dump) is not recorded; a name of a Service that does not
@@ -868,8 +877,10 @@ cannot serve again.
   another address that the restored names do not follow; a headless
   Service's names are the restore's own pods it selects at the restore,
   so a pod it selects later (a scale-up, an endpoint added by hand) is
-  not among them, and a restored client reaches only the restored pods
-  by that name.
+  not among them; and the names hold the restored pods' addresses at the
+  restore, so a restored pod that goes while a client of it still runs
+  leaves its address in the client's `/etc/hosts`, where a pod that later
+  gets that address is reached by the name.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:

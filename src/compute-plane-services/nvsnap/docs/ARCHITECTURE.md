@@ -398,6 +398,9 @@ is a group record: a ConfigMap naming every member's checkpoint
      (its addresses change with a rollout, and `/etc/hosts` cannot follow
      them);
    - a captured address has no counterpart of its family;
+   - a captured address that moves is held in the new namespace (a Service
+     there got it, or two Services swapped theirs): the NAT that moves it
+     would catch what is looked up as that Service;
    - the namespace has an ExternalName Service (its name resolves only
      through the captured namespace's DNS record).
 

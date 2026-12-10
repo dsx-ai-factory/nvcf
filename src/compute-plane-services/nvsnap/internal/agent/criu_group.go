@@ -2420,8 +2420,38 @@ func truncateMiddle(s string, n int) string {
 
 // membersFailed is the failure of a group operation (what, in session)
 // that failed members of total failed, each named with its own error.
+// The parts are listed whole while they fit in a record's reason
+// (groupReasonMax, less the room memberErrorBound leaves for the text
+// around them); the rest are counted, never cut off unannounced.
 func membersFailed(what, session string, total int, failed []string) error {
-	return fmt.Errorf("%s %s: %d of %d members failed: %s", what, session, len(failed), total, strings.Join(failed, "; "))
+	head := fmt.Sprintf("%s %s: %d of %d members failed: ", what, session, len(failed), total)
+	budget := groupReasonMax - 1<<10 - len(head)
+	var b strings.Builder
+	for i, f := range failed {
+		more := len(failed) - i - 1
+		tail := 0
+		if more > 0 {
+			tail = len(fmt.Sprintf("; and %d more members failed (not listed: the reason's bound)", more+1))
+		}
+		sep := 0
+		if i > 0 {
+			sep = 2
+		}
+		if b.Len()+sep+len(f)+tail > budget {
+			if i > 0 {
+				b.WriteString("; and ")
+			} else {
+				b.WriteString("and ")
+			}
+			fmt.Fprintf(&b, "%d more members failed (not listed: the reason's bound)", len(failed)-i)
+			break
+		}
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(f)
+	}
+	return errors.New(head + b.String())
 }
 
 // truncate bounds s to n bytes, cut at a rune boundary.
