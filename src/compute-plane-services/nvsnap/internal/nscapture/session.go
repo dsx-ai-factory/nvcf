@@ -662,8 +662,8 @@ func (s *Sessions) ExpiredWhy(sess *Session) string {
 	if sess.State != SessionPending {
 		return ""
 	}
-	if limit := s.Config.RestoreLimit(); now.Sub(sess.CreatedAt) > limit {
-		return fmt.Sprintf("the restore session has waited %s for every member, its limit", limit)
+	if why := s.PastLimitWhy(sess); why != "" {
+		return why
 	}
 	last := sess.CreatedAt
 	for _, t := range sess.Claims {
@@ -676,6 +676,18 @@ func (s *Sessions) ExpiredWhy(sess *Session) string {
 	}
 	if idle := now.Sub(last); idle > s.Config.RestoreWait {
 		return fmt.Sprintf("no placeholder advanced for %s (limit %s)", idle.Round(time.Second), s.Config.RestoreWait)
+	}
+	return ""
+}
+
+// PastLimitWhy is why pending session sess is past RestoreLimit, its
+// absolute bound however its placeholders advance, or "" when it is not.
+func (s *Sessions) PastLimitWhy(sess *Session) string {
+	if sess.State != SessionPending {
+		return ""
+	}
+	if limit := s.Config.RestoreLimit(); s.now().Sub(sess.CreatedAt) > limit {
+		return fmt.Sprintf("the restore session has waited %s for every member, its limit", limit)
 	}
 	return ""
 }

@@ -833,3 +833,35 @@ func TestRestoreIntoANewNamespaceWhosePodsNameIt(t *testing.T) {
 		live = append(live, admitted(sub, b.rec.Key, a.Slot, p.Name))
 	}
 }
+
+// A placeholder that advances on the first look past RestoreLimit does not
+// extend the wait: the driver ends the session on that look, without
+// recording the progress first.
+func TestDriveProgressPastTheLimitEndsTheWaitOnThatLook(t *testing.T) {
+	b := newSlowBed(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.drive(t, ctx)
+	wait, limit := b.s.Config.RestoreWait, b.s.Config.RestoreLimit()
+	b.stillWaiting(t)
+	i := 0
+	for ; time.Duration(i+1)*(wait-time.Minute) <= limit; i++ {
+		b.advance(wait - time.Minute)
+		b.mu.Lock()
+		b.pods[2].UID = types.UID("uid-new-" + strconv.Itoa(i))
+		b.mu.Unlock()
+		b.waitProgress(t)
+		b.stillWaiting(t)
+	}
+	before, _ := b.s.Get(context.Background(), "sr-new")
+	b.mu.Lock()
+	b.pods[2].UID = types.UID("uid-new-" + strconv.Itoa(i)) // progress on the look past the limit
+	b.mu.Unlock()
+	b.advance(wait - time.Minute)
+	if r := b.ended(t); r[0] != OutcomeCold || !strings.Contains(r[1], "its limit") {
+		t.Fatalf("%v", r)
+	}
+	if s, _ := b.s.Get(context.Background(), "sr-new"); s != nil && before != nil && !s.ProgressAt.Equal(before.ProgressAt) {
+		t.Fatalf("progress recorded at %s past the limit, before the session ended", s.ProgressAt)
+	}
+}

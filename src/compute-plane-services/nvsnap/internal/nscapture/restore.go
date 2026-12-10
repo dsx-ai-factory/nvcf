@@ -186,6 +186,11 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		// work under way: it keeps the wait open, recorded once per
 		// ReportEvery.
 		working := !advanced && prog.busy(pods, rec) && now.Sub(worked) >= every
+		// Past RestoreLimit, progress no longer holds the wait: the
+		// session ends on this look, below.
+		if d.Sessions.PastLimitWhy(sess) != "" {
+			advanced, working = false, false
+		}
 		if advanced || working {
 			worked, wait = now, poll
 		}
