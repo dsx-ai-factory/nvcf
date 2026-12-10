@@ -227,3 +227,33 @@ func TestWriteRestoredHostNames_OversizedFileRefused(t *testing.T) {
 		t.Error("an oversized hosts file was changed")
 	}
 }
+
+// A file at the read bound, with the restore's names added, would be one
+// the next restore refuses. It is refused before it is truncated, so the
+// file is left as it was and every later read still accepts it.
+func TestWriteRestoredHostNames_NeverWritesPastTheReadBound(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "7", "root", "etc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "hosts")
+	pad := maxHostsBytes - len(kubeletHosts)
+	at := kubeletHosts + "#" + strings.Repeat("x", pad-2) + "\n"
+	if len(at) != maxHostsBytes {
+		t.Fatalf("fixture is %d bytes", len(at))
+	}
+	if err := os.WriteFile(p, []byte(at), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRestoredHostNames(base, 7, []hostAlias{{IP: "10.0.0.9", Names: []string{"backend.sr-a.svc"}}}); err == nil {
+		t.Error("the names were written past the bound a restore reads")
+	}
+	b, err := readHostsFile(p)
+	if err != nil {
+		t.Fatalf("the next restore refuses the file: %v", err)
+	}
+	if string(b) != at {
+		t.Error("the file was changed")
+	}
+}

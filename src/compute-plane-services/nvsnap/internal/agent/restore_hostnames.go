@@ -240,6 +240,11 @@ func writeRestoredHostNames(procBase string, pid int, aliases []hostAlias) error
 	if err != nil {
 		return err
 	}
+	// Never a file a later read refuses (readHostsFile): checked before
+	// the file is truncated, so a refusal leaves it as it was.
+	if len(b) > maxHostsBytes {
+		return fmt.Errorf("%s with the restore's names would be %d bytes, over the %d a restore reads", p, len(b), maxHostsBytes)
+	}
 	f, err := os.OpenFile(p, os.O_WRONLY|os.O_TRUNC, 0)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", p, err)
