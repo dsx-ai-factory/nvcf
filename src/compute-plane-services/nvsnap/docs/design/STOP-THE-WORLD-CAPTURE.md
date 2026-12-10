@@ -107,7 +107,11 @@ writes them in this order:
    all within one budget (`registrationRetry.total`, 30 s). If one cannot be
    written, the ones written are removed with one list of the namespace,
    within its own budget, and the instance's pods are deleted. This counts
-   as a restore that did not run; the capture is kept.
+   as a restore that did not run: a stall against the capture, whose
+   checkpoints are kept. After `criuGroupMaxStalls` (3) stalls with no
+   restore in between that succeeded (`recordRestored` clears the count),
+   the capture is not offered again: the configuration starts cold and may
+   be captured again.
 3. **Then the pods are marked restored.** The mark ends every retry of the
    restore, so it comes last. It names the pod's UID, so a pod replaced
    meanwhile is left to its own restore. It also holds when the restore
