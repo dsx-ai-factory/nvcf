@@ -244,8 +244,9 @@ everything else as `not removed (no nvsnap record): <path>`, and those stay unti
 
 1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system get pod -o wide` shows the agent on
    the node, and the script refuses while that agent still mounts an old directory.
-2. **Confirm no pod still uses the entry.** From a node shell (`kubectl debug node/<node> --profile=sysadmin`,
-   host at `/host`), run `grep -F '<path>' /host/proc/*/mountinfo` for the path and for any symlink that points at
+2. **Confirm no pod still uses the entry.** From a node shell
+   (`kubectl debug node/<node> -it --profile=sysadmin --image=<registry>/nvsnap-agent:<tag> -- sh`, the agent image
+   from your registry as in INSTALL; host at `/host`), run `grep -F '<path>' /host/proc/*/mountinfo` for the path and for any symlink that points at
    it. Run `kubectl get pods -A -o wide` for pods on the node started before the move. Wait while any of them is
    running.
 3. **Measure, then remove it.** Run `du -sh /host<path>`, then `rm -rf --one-file-system /host<path>`. Never remove an
