@@ -137,30 +137,30 @@ mistake here corrupts the workload rather than failing a capture.
 
 Every shim change keeps these, as well as 1–7 above. Cite them by number.
 
-8. The shim touches only what it created. It never closes, `dup2`s over,
-   writes to or frees an fd, socket, buffer, allocation or driver object the
-   application created or can still reach.
-9. A number is not an identity. Before acting on a recorded fd, handle or
-   pointer, check that it still names the same object (for an fd, `st_dev`
-   and `st_ino`). The application may have closed it, and the kernel or
-   driver may have reused the number for something else.
-10. What the application has seen is the application's. Once it has polled a
-    completion or a call has returned to it, the buffer, work request and
-    result belong to the application. Restore never replays, reposts or
-    rewrites them; it replays only work the application posted and has not
-    yet seen complete.
-11. A failed step undoes only what it changed. When suspend, release or load
-    fails part way, roll back exactly the objects that step changed. Leave
-    the rest as the application had them, and allocate nothing new on a
-    full device.
-12. Bounded and non-blocking. No lock is held across a call into the
-    driver or the application unless it has a timeout. Fixed tables refuse
-    a new entry when full and never overwrite an old one.
-13. Interpose as little as possible. Wrapping a new symbol (`getenv`,
-    `close`, `dlopen` and the like) changes every process in every pod that
-    loads the shim. It needs a design note in `docs/design/GPUSHARE.md` and
-    its own adversarial review, and never arrives as the fix for a review
-    finding.
+- **8.** The shim touches only what it created. It never closes, `dup2`s over,
+  writes to or frees an fd, socket, buffer, allocation or driver object the
+  application created or can still reach.
+- **9.** A number is not an identity. Before acting on a recorded fd, handle or
+  pointer, check that it still names the same object (for an fd, `st_dev`
+  and `st_ino`). The application may have closed it, and the kernel or
+  driver may have reused the number for something else.
+- **10.** What the application has seen is the application's. Once it has polled a
+  completion or a call has returned to it, the buffer, work request and
+  result belong to the application. Restore never replays, reposts or
+  rewrites them; it replays only work the application posted and has not
+  yet seen complete.
+- **11.** A failed step undoes only what it changed. When suspend, release or load
+  fails part way, roll back exactly the objects that step changed. Leave
+  the rest as the application had them, and allocate nothing new on a
+  full device.
+- **12.** Bounded and non-blocking. No lock is held across a call into the
+  driver or the application unless it has a timeout. Fixed tables refuse
+  a new entry when full and never overwrite an old one.
+- **13.** Interpose as little as possible. Wrapping a new symbol (`getenv`,
+  `close`, `dlopen` and the like) changes every process in every pod that
+  loads the shim. It needs a design note in `docs/design/GPUSHARE.md` and
+  its own adversarial review, and never arrives as the fix for a review
+  finding.
 
 ### Hostile-application tests
 
