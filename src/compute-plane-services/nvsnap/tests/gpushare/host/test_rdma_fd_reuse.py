@@ -63,17 +63,39 @@ from test_rdma_nccl import STUB, rdma_defines  # noqa: E402
 PROBE = r"""
 #include "gpushare.c"
 
+/* Only the library's commands (do_py, do_quiesce) and their replies: not
+ * its internal scan, whose shape other changes may move. */
+enum { MAX_FDS = 256 };
+
 static int nccl_dev_fd(int (*fds)(int *, int))
 {
-    int v[RDMA_MAX_OWN], n = fds(v, RDMA_MAX_OWN);
+    int v[MAX_FDS], n = fds(v, MAX_FDS);
     char p[64], l[512], want[512];
     snprintf(want, sizeof(want), "%s/uverbs0", getenv("IBDIR"));
-    for (int i = 0; i < n && i < RDMA_MAX_OWN; i++) {
+    for (int i = 0; i < n && i < MAX_FDS; i++) {
         snprintf(p, sizeof(p), "/proc/self/fd/%d", v[i]);
         ssize_t k = readlink(p, l, sizeof(l) - 1);
         if (k > 0 && (l[k] = 0, !strcmp(l, want))) return v[i];
     }
     return -1;
+}
+
+/* Every RDMA file open (device files and event files), NCCL's included. */
+static int rdma_open(void)
+{
+    char p[300], l[512];
+    int n = 0;
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) exit(8);
+    for (struct dirent *e; (e = readdir(d));) {
+        snprintf(p, sizeof(p), "/proc/self/fd/%s", e->d_name);
+        ssize_t k = readlink(p, l, sizeof(l) - 1);
+        if (k <= 0) continue;
+        l[k] = 0;
+        n += !strncmp(l, GPUSHARE_RDMA_DIR, strlen(GPUSHARE_RDMA_DIR)) || !strcmp(l, GPUSHARE_RDMA_EVENT);
+    }
+    closedir(d);
+    return n;
 }
 
 static void open_at(int fd)
@@ -117,16 +139,20 @@ int main(int argc, char **argv)
         int (*suspend)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_suspend");
         char r[256];
         int ok = suspend && suspend(r, sizeof(r)) == 0;
-        int o, m, scanned = rdma_scan(&o, &m, NULL, 0) == 0;
-        printf("suspend_ok=%d scanned=%d left_open=%d devices_open=%d\n", ok, scanned, o, live());
+        printf("suspend_ok=%d left_open=%d devices_open=%d\n", ok, rdma_open(), live());
         return 0;
     }
-    int o, m;
-    int scanned = rdma_files(&o, &m, 1) == 0;
-    printf("scanned=%d pause_open=%d pause_mapped=%d\n", scanned, o, m);
+    /* Without Python, mx-pause is the pause's RDMA check alone: "ok no
+     * Python; N RDMA device file(s) open, M mapped", or "err N RDMA device
+     * file(s) still open, M mapped (...)". */
     char rep[GPUSHARE_REPLY_MAX];
     do_py(rep, sizeof(rep), mx_py, sizeof(mx_py), "mx", "pause", "");
-    printf("mx_pause_ok=%d\n", !strncmp(rep, "ok", 2));
+    int o = -1, m = -1;
+    const char *s = strstr(rep, "; ");
+    if (!strncmp(rep, "ok", 2) ? !s || sscanf(s, "; %d RDMA device file(s) open, %d mapped", &o, &m) != 2
+                               : sscanf(rep, "err %d RDMA device file(s) still open, %d mapped", &o, &m) != 2)
+        fprintf(stderr, "mx-pause: %s\n", rep);
+    printf("pause_open=%d pause_mapped=%d mx_pause_ok=%d\n", o, m, !strncmp(rep, "ok", 2));
     do_quiesce(rep, sizeof(rep));
     printf("quiesce_ok=%d quiesce_rdma=%d\n", !strcmp(rep, "ok quiesced"),
            !!strstr(rep, "outside NCCL's verbs library"));
@@ -206,17 +232,16 @@ class RdmaFdReuse(unittest.TestCase):
 
     def test_nccls_files_alone_pass(self):
         out = self.probe("owned")
-        self.assertEqual((out["scanned"], out["pause_open"], out["pause_mapped"]), ("1", "0", "0"), out)
+        self.assertEqual((out["pause_open"], out["pause_mapped"]), ("0", "0"), out)
         self.assertEqual((out["mx_pause_ok"], out["quiesce_ok"]), ("1", "1"), out)
 
     def test_release_closes_every_file_of_nccls_device(self):
         out = self.probe("suspend")
-        self.assertEqual((out["suspend_ok"], out["scanned"], out["left_open"], out["devices_open"]),
-                         ("1", "1", "0", "0"), "RDMA files left after the release: %s" % out)
+        self.assertEqual((out["suspend_ok"], out["left_open"], out["devices_open"]), ("1", "0", "0"),
+                         "RDMA files left after the release: %s" % out)
 
     def test_reused_number_counts_and_refuses_before_release(self):
         out = self.probe("reuse")
-        self.assertEqual(out["scanned"], "1", out)
         self.assertGreaterEqual(int(out["pause_open"]), 1,
                                 "another verbs file at NCCL's old number was taken for NCCL's: %s" % out)
         self.assertEqual(out["mx_pause_ok"], "0", "mx-pause passed with another verbs file open: %s" % out)
