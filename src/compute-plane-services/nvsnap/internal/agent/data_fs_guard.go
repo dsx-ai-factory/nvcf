@@ -104,6 +104,26 @@ type DataFSCheck struct {
 	// Holds reports whether a directory holds runtime image storage, and
 	// an error when it cannot be listed; nil uses holdsRuntimeStorage.
 	Holds func(path string) (bool, error)
+	// Children lists the entry names of a runtime storage root; nil reads
+	// the directory. Each entry (content store, snapshotter, ...) may be a
+	// filesystem of its own, and counts as image storage too.
+	Children func(path string) ([]string, error)
+}
+
+// runtimeChildren lists a runtime root's entries; a missing root has none.
+func runtimeChildren(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(ents))
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	return names, nil
 }
 
 // wellKnownImageStorage are the image storage roots of containerd and
@@ -178,6 +198,10 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 	if holds == nil {
 		holds = holdsRuntimeStorage
 	}
+	children := c.Children
+	if children == nil {
+		children = runtimeChildren
+	}
 
 	imageDev := map[uint64]string{}
 	seen := map[string]bool{}
@@ -200,6 +224,29 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 		case err == nil:
 			if _, ok := imageDev[dev]; !ok {
 				imageDev[dev] = p
+			}
+			// Its entries too: a content store or snapshotter mounted
+			// from another disk is image storage, whatever the root's
+			// own device. nvsnap-* entries are nvsnap's, not the runtime's.
+			kids, kerr := children(host(p))
+			if kerr != nil {
+				problems = append(problems, fmt.Sprintf("image storage %s: list: %v", p, kerr))
+			}
+			for _, k := range kids {
+				if strings.HasPrefix(k, "nvsnap-") {
+					continue
+				}
+				kp := filepath.Join(p, k)
+				kd, kerr := stat(host(kp))
+				switch {
+				case kerr == nil:
+					if _, ok := imageDev[kd]; !ok {
+						imageDev[kd] = kp
+					}
+				case errors.Is(kerr, fs.ErrNotExist):
+				default:
+					problems = append(problems, fmt.Sprintf("image storage %s: %v", kp, kerr))
+				}
 			}
 		case errors.Is(err, fs.ErrNotExist):
 			// Not this node's runtime.

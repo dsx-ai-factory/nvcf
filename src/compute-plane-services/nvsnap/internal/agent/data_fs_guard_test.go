@@ -32,6 +32,15 @@ type fakeFS struct {
 	bare map[string]bool
 	// listErrs are directories that exist but cannot be listed.
 	listErrs map[string]error
+	// kids are the entries of a directory (host paths); none when absent.
+	kids map[string][]string
+}
+
+func (f fakeFS) children(p string) ([]string, error) {
+	if err, ok := f.listErrs[p]; ok {
+		return nil, err
+	}
+	return f.kids[p], nil
 }
 
 func (f fakeFS) holds(p string) (bool, error) {
@@ -81,6 +90,7 @@ func crioCheck(f fakeFS, dirs ...DataDir) DataFSCheck {
 		HostRoot:     "/host",
 		Stat:         f.stat,
 		Holds:        f.holds,
+		Children:     f.children,
 	}
 }
 
@@ -543,5 +553,38 @@ func TestCheckDataFSImageRootUnlistableIsUnknown(t *testing.T) {
 	}
 	if !strings.Contains(v.Reason, "/var/lib/containers/storage") {
 		t.Errorf("reason does not name the unlistable root: %s", v.Reason)
+	}
+}
+
+// Containerd's root on the kubelet's disk, with its content store and
+// snapshotter mounted from a separate disk: that disk is image storage
+// too. Data on it is on the image filesystem, though the root directory's
+// own device is the kubelet's.
+func TestCheckDataFSRuntimeSubdirOnItsOwnDisk(t *testing.T) {
+	f := fakeFS{dev: map[string]uint64{
+		"/host/var/lib/containerd":                                        devRoot,
+		"/host/var/lib/containerd/io.containerd.content.v1.content":       devNVMe,
+		"/host/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs": devNVMe,
+		"/host/var/lib/containerd/nvsnap-checkpoints":                     devRoot,
+		"/host/var/lib/kubelet":                                           devRoot,
+		"/mnt/nvme/nvsnap/checkpoints":                                    devNVMe,
+	}, kids: map[string][]string{"/host/var/lib/containerd": {
+		"io.containerd.content.v1.content", "io.containerd.snapshotter.v1.overlayfs", "nvsnap-checkpoints",
+	}}}
+	c := DataFSCheck{
+		DataDirs:     []DataDir{{Name: "checkpoints", Path: "/mnt/nvme/nvsnap/checkpoints"}},
+		ImageStorage: ImageStorageCandidates("/var/lib/containerd"),
+		KubeletRoot:  "/var/lib/kubelet", HostRoot: "/host",
+		Stat: f.stat, Holds: f.holds, Children: f.children,
+	}
+	v := CheckDataFS(c)
+	if v.Result != DataFSOnImage || v.Ready {
+		t.Fatalf("data on the content/snapshot disk: got %s ready=%v (%s), want on_image_fs", v.Result, v.Ready, v.Reason)
+	}
+	// An unlistable runtime root cannot be judged.
+	f.listErrs = map[string]error{"/host/var/lib/containerd": syscall.EACCES}
+	c.Holds, c.Children = allHold, f.children
+	if v := CheckDataFS(c); v.Result != DataFSUnknown {
+		t.Errorf("unlistable runtime root: got %s, want unknown", v.Result)
 	}
 }
