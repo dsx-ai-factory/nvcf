@@ -52,7 +52,7 @@ global:
   # to pin one component.
   openbaoMigrations:
     image:
-      tag: "0.23.1"
+      tag: "1.0.0"
 
   # =============================================================================
   # Worker Sidecar Registry Configuration
