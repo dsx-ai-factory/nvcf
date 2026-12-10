@@ -76,7 +76,8 @@ static int stub_at(CUdeviceptr va)
 }
 CUresult cuInit(unsigned f) { (void)f; return 0; }
 CUresult cuGetErrorName(CUresult r, const char **s) { (void)r; *s = "stub"; return 0; }
-CUresult cuDeviceGetCount(int *n) { *n = 1; return 0; }
+/* STUB_NDEV GPUs (default 1). */
+CUresult cuDeviceGetCount(int *n) { *n = getenv("STUB_NDEV") ? atoi(getenv("STUB_NDEV")) : 1; return 0; }
 CUresult cuDevicePrimaryCtxGetState(CUdevice d, unsigned *f, int *a) { (void)d; *f = 0; *a = 1; return 0; }
 CUresult cuDevicePrimaryCtxRetain(CUcontext *c, CUdevice d) { (void)d; *c = (CUcontext)1; return 0; }
 CUresult cuDevicePrimaryCtxRelease(CUdevice d) { (void)d; return 0; }
@@ -136,12 +137,14 @@ CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *h, void *va)
     return 0;
 }
 /* GPUs have read-write access to every mapping, unless STUB_NOACCESS is
- * set; host locations never do. */
+ * set, or STUB_ACCESS_ONLY names the one GPU that has; host locations
+ * never do. */
 CUresult cuMemGetAccess(unsigned long long *f, const CUmemLocation *l, CUdeviceptr va)
 {
     (void)va;
-    *f = l->type == CU_MEM_LOCATION_TYPE_DEVICE && !getenv("STUB_NOACCESS") ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE
-                                                                            : CU_MEM_ACCESS_FLAGS_PROT_NONE;
+    const char *only = getenv("STUB_ACCESS_ONLY");
+    *f = l->type == CU_MEM_LOCATION_TYPE_DEVICE && !getenv("STUB_NOACCESS") && (!only || atoi(only) == l->id)
+         ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE;
     return 0;
 }
 CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
@@ -335,6 +338,38 @@ int main(int argc, char **argv)
         }
         printf("after_load creates=%d h1=%d h2=%d contents=%d\n", stub_creates, k1 < 0 ? -1 : (int)lmaps[k1].h,
                k2 < 0 ? -1 : (int)lmaps[k2].h, s1 == SZ && s2 == SZ);
+        return 0;
+    }
+    if (!strcmp(c, "lease_refused")) {
+        /* The tool (a child here) holds the launches, quiesces, and
+         * sends "release" over the control socket; the app maps an alias
+         * of its fabric export in between, so release refuses before it
+         * changes anything. The tool then exits without a rollback: its
+         * lease must still reopen the gates. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+        CUmemFabricHandle fh;
+        printf("export=%d\n", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        fflush(stdout);
+        start_ctl();
+        int up[2], down[2];
+        if (pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (!k) {
+            char b, rep[512] = "", r2[512] = "";
+            int ok = request(getppid(), "hold", -1, rep, sizeof(rep), NULL) == 0 && !strcmp(rep, "ok held") &&
+                     request(getppid(), "quiesce", -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok quiesced");
+            if (write(up[1], ok ? "1" : "0", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
+            request(getppid(), "release", -1, rep, sizeof(rep), NULL);
+            if (write(up[1], strstr(rep, "mapped at 2 addresses") ? "r" : "x", 1) != 1) _exit(1);
+            _exit(0);
+        }
+        char b = 0, rel = 0;
+        if (read(up[0], &b, 1) != 1) return 4;
+        if (w_map(0x20000000, SZ, 0, h, 0) != CUDA_SUCCESS) return 3;
+        if (write(down[1], "x", 1) != 1 || read(up[0], &rel, 1) != 1) return 5;
+        waitpid(k, NULL, 0);
+        for (int i = 0; i < 300 && (lgate.closed | mgate.closed); i++) usleep(10000);
+        printf("quiesced=%c release_refused=%d closed_after_exit=%d\n", b, rel == 'r', lgate.closed | mgate.closed);
         return 0;
     }
     if (!strcmp(c, "moved") || !strcmp(c, "moved_mapfirst") || !strcmp(c, "unmapped")) {
@@ -547,6 +582,23 @@ class FabricVisible(unittest.TestCase):
         out = self.probe("unmapped")
         self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) is unmapped and not released"), out)
         self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_export_its_own_gpu_cannot_access_is_refused(self):
+        # Two GPUs; only GPU 1 has access to GPU 0's exported allocation.
+        # Release copies it in GPU 0's context: before, quiesce took GPU 1's
+        # access as enough and the copy failed at release.
+        out = self.probe("export", stub_env={"STUB_NDEV": "2", "STUB_ACCESS_ONLY": "1"})
+        self.assertTrue(out["quiesce"].startswith("err fabric handle export of allocation 0x10000000 "), out)
+        self.assertIn("its GPU 0 has no access to it", out["quiesce"])
+        self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_release_refused_untouched_keeps_the_lease(self):
+        # Before, any release reply but two fixed ones ended the lease, so
+        # a fabric refusal (nothing changed) left the gates closed after
+        # the tool exited without a rollback (invariant 7).
+        out = self.probe("lease_refused")
+        self.assertEqual((out["quiesced"], out["release_refused"]), ("1", "1"), out)
+        self.assertEqual(out["closed_after_exit"], "0", "the gates stayed closed after the tool exited: %s" % out)
 
     def test_singly_mapped_fabric_export_quiesces(self):
         for fabric in (None, "1"):

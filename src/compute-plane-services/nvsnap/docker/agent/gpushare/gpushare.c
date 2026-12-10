@@ -1467,6 +1467,16 @@ static int rdma_files(int *open, int *mapped, int nccl)
  * after the workload has stopped. So "quiesce" refuses it, and "release"
  * asks again before it changes anything: the app may map memory in
  * between (mu held; the reason in reply, else reply is left empty). */
+/* "release" copies device memory in its own GPU's context (xd_probe:
+ * sv.dev), so that GPU, not just any, must have access to the mapping. */
+static int owner_access(const struct xdrop *x)
+{
+    for (int a = 0; a < x->na; a++)
+        if (x->acc[a].location.type == CU_MEM_LOCATION_TYPE_DEVICE && x->acc[a].location.id == x->prop.location.id)
+            return 1;
+    return 0;
+}
+
 static void fabric_refusal(char *reply, size_t n)
 {
     /* Shared, still held by the app, mapped nowhere: "release" cannot save
@@ -1484,9 +1494,10 @@ static void fabric_refusal(char *reply, size_t n)
         if (e != CUDA_SUCCESS)
             snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu): %s",
                      (unsigned long long)lmaps[k].va, fexps[i].id, errstr(e));
-        else if (save && x.prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE && !x.na)
+        else if (save && x.prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE && !owner_access(&x))
             snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu) cannot be saved at release: "
-                     "no GPU has access to it", (unsigned long long)lmaps[k].va, fexps[i].id);
+                     "%s %d has no access to it", (unsigned long long)lmaps[k].va, fexps[i].id,
+                     x.na ? "its GPU" : "no GPU has access to it; its GPU", x.prop.location.id);
         else if (!save && replace_check(k, NULL, why, sizeof(why)) != CUDA_SUCCESS)
             snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu) cannot be exported again "
                      "at load: %s", (unsigned long long)lmaps[k].va, fexps[i].id, why);
@@ -1619,8 +1630,12 @@ static int void_export_copies(void)
 /* args "<store> <ckpt-dir> [cache]": save the cuMemAlloc allocations to a
  * chunk store (see valloc_drop), with a copy in the node cache; NULL: to
  * host memory. */
+/* 1 while the last "release" has changed nothing (refused before NCCL's
+ * verbs or any memory): serve keeps the lease then (invariant 7). */
+static int release_untouched;
 static void do_release(char *reply, size_t n, const char *args)
 {
+    release_untouched = 1;
     if (lock_ctl()) {
         snprintf(reply, n, "err busy (state lock)");
         /* After the fence, the other ranks release now: this one, which
@@ -1658,6 +1673,7 @@ static void do_release(char *reply, size_t n, const char *args)
         pthread_mutex_unlock(&mu);
         return;
     }
+    release_untouched = 0;
     /* Before any memory goes: NCCL's registrations of it come first. */
     if (ibv_devices() > 0 && ibv.suspend(reply, n) < 0) {
         if (ibv.doomed && ibv.doomed()) {
@@ -2292,15 +2308,13 @@ static CUresult replace_check(int k, CUmemAllocationProp *p, char *why, size_t n
         if (why) snprintf(why, n, "not device memory");
         return CUDA_ERROR_NOT_SUPPORTED;
     }
-    int ndev = 0;
-    CU(cuDeviceGetCount, &ndev);
-    for (int d = 0; d < ndev && d < MAX_DEV; d++) {  /* its contents are copied from the mapping */
-        CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
-        unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
-        if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
-            return CUDA_SUCCESS;
-    }
-    if (why) snprintf(why, n, "no GPU has access to it");
+    /* Its contents are copied from the mapping in its own GPU's context
+     * (replace_alloc): that GPU must have access. */
+    CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = p->location.id };
+    unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+    if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
+        return CUDA_SUCCESS;
+    if (why) snprintf(why, n, "its GPU %d has no access to it", p->location.id);
     return CUDA_ERROR_NOT_SUPPORTED;
 }
 
@@ -3066,15 +3080,15 @@ static void serve(int s)
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
-     * (busy state lock, not quiesced): reopening the gates over memory that
+     * (busy state lock, not quiesced, an export it cannot save:
+     * release_untouched): reopening the gates over memory that
      * may be partly released could corrupt it. "resume" ends it once it
      * reopened the gates, or ("resume hold") left them for "open"; "open"
      * only once it opened them ("ok not held" opened nothing). If one fails
      * (a busy state lock), the holder's exit still reopens them. "hold",
      * "lease" and "resume hold lease" took their lease above, before
      * answering. */
-    if (((!strcmp(buf, "release") || !strncmp(buf, "release ", 8)) && strcmp(rep, "err busy (state lock)") &&
-         strcmp(rep, "err not quiesced")) ||
+    if (((!strcmp(buf, "release") || !strncmp(buf, "release ", 8)) && !release_untouched) ||
              (!strncmp(buf, "resume", 6) && strcmp(buf, "resume hold lease") && !strncmp(rep, "ok", 2)) ||
              (!strcmp(buf, "open") && !strcmp(rep, "ok opened"))) {
         lease_end();
