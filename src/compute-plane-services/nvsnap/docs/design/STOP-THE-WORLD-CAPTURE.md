@@ -108,9 +108,10 @@ writes them in this order:
    placeholder, so its registration waits.
 2. **After the restore succeeded**, those deferred registrations are written,
    all within one budget (`registrationRetry.total`, 30 s). If one cannot be
-   written, the agent tries, in this order, to remove the ones it wrote, to
-   record a stall against the capture (`criuGroupMaxStalls`), and to
-   dispose of the instance's pods. Each registration is owned by its pod.
+   written, `writeRestoredRegistrations` tries to remove the ones it wrote
+   and returns an error, and the restore is handled as one that did not
+   run (`errCheckpointUnavailable` for a lone restore, `failGroup` for a
+   group).
 3. **Then the pods are marked restored.** The mark ends every retry of the
    restore, so it comes last. It names the pod's UID, so a pod replaced
    meanwhile is left to its own restore. It also holds when the restore
