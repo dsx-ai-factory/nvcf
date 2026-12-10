@@ -82,6 +82,12 @@ const (
 	headerStargateLastClusterID = "X-Stargate-Last-Cluster-Id"
 )
 
+// errStargateRedirect fails a request that Stargate answers with a redirect.
+// Stargate never redirects, so a redirect came from further upstream, and
+// following it would send the request, with its routing headers, to an
+// address the gateway does not trust.
+var errStargateRedirect = errors.New("stargate answered with a redirect; redirects are not followed")
+
 type StargateProvider struct {
 	baseURL                 *url.URL
 	client                  *http.Client
@@ -118,16 +124,90 @@ func NewStargateProvider(cfg config.StargateConfig) (*StargateProvider, error) {
 
 	return &StargateProvider{
 		baseURL: parsed,
-		client: &http.Client{Transport: otelhttp.NewTransport(
-			transport,
-			otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
-				return "llm-api-gateway.upstream." + upstreamName
-			}),
-		)},
+		client: &http.Client{
+			// rejectRedirectTransport fails a 3xx before the client parses
+			// its Location, so no Location reaches an error or a log.
+			Transport: rejectRedirectTransport{next: otelhttp.NewTransport(
+				transport,
+				otelhttp.WithSpanNameFormatter(func(_ string, _ *http.Request) string {
+					return "llm-api-gateway.upstream." + upstreamName
+				}),
+			)},
+			// Second layer behind rejectRedirectTransport. Fail instead of
+			// returning the 3xx (http.ErrUseLastResponse): Proxy relays
+			// response headers, so a returned redirect would hand its
+			// Location to the caller. net/http always sets req.Response to
+			// the redirect here. See also do.
+			CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+				return redirectStatusError(req.Response.StatusCode)
+			},
+		},
 		requestTimeout:          cfg.RequestTimeout,
 		upstreamRequestsTotal:   telemetry.UpstreamRequestsTotal(),
 		upstreamRequestDuration: telemetry.UpstreamRequestDuration(),
 	}, nil
+}
+
+// do sends a request to Stargate and fails on any redirect status.
+// rejectRedirectTransport already fails every 3xx; the checks here back it
+// up. Without that transport the client would return a 307 or 308 unfollowed
+// when the request body cannot be replayed, and any 3xx without a Location.
+func (p *StargateProvider) do(req *http.Request) (*http.Response, error) {
+	resp, err := p.client.Do(req)
+	if err != nil {
+		// A refused redirect comes back as a *url.Error naming the redirect
+		// target, which can carry credentials or tokens. Return the
+		// URL-free cause so it never reaches logs or callers.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && errors.Is(urlErr.Err, errStargateRedirect) {
+			return nil, urlErr.Err
+		}
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		_ = resp.Body.Close()
+		return nil, redirectStatusError(resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// rejectRedirectTransport turns any 3xx response into an error. The client
+// parses Location before CheckRedirect runs, and quotes a Location it cannot
+// parse in its error, so the rejection has to happen here, below the client.
+// CheckRedirect and the status check in do remain as a second layer.
+type rejectRedirectTransport struct {
+	next http.RoundTripper
+}
+
+func (t rejectRedirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.next.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= http.StatusMultipleChoices && resp.StatusCode < http.StatusBadRequest {
+		_ = resp.Body.Close()
+		return nil, redirectStatusError(resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// redirectError reports a refused redirect by status only, never by
+// Location. It matches errStargateRedirect, and carries the status so
+// recordUpstreamRequest can record it.
+type redirectError struct {
+	status int
+}
+
+func (e *redirectError) Error() string {
+	return fmt.Sprintf("%s: status %d", errStargateRedirect, e.status)
+}
+
+func (e *redirectError) Unwrap() error {
+	return errStargateRedirect
+}
+
+func redirectStatusError(status int) error {
+	return &redirectError{status: status}
 }
 
 // SetLastClusterTracker enables last-cluster hints. Call it before serving
@@ -172,7 +252,7 @@ func (p *StargateProvider) Complete(
 
 	requestCtx, cancel := p.requestContext(ctx)
 	start := time.Now()
-	resp, err := p.client.Do(outbound.WithContext(requestCtx))
+	resp, err := p.do(outbound.WithContext(requestCtx))
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -216,7 +296,7 @@ func (p *StargateProvider) Stream(
 
 	requestCtx, cancel := p.requestContext(ctx)
 	start := time.Now()
-	resp, err := p.client.Do(outbound.WithContext(requestCtx))
+	resp, err := p.do(outbound.WithContext(requestCtx))
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -254,6 +334,13 @@ func (p *StargateProvider) recordUpstreamRequest(
 	statusCode int,
 	err error,
 ) {
+	// A refused redirect leaves no response. Record its 3xx, not 0, so it
+	// does not look like a connection failure.
+	var redirect *redirectError
+	if statusCode == 0 && errors.As(err, &redirect) {
+		statusCode = redirect.status
+	}
+
 	result := "success"
 	if err != nil || statusCode >= http.StatusBadRequest || statusCode == 0 {
 		result = "error"
@@ -403,14 +490,11 @@ func (p *StargateProvider) Proxy(
 	if request.Header != nil {
 		outbound.Header = request.Header.Clone()
 	}
+	// Handlers may clone every client header, and a client control value would
+	// override the gateway's estimate or routing, or make Stargate answer 400.
+	removeStargateControlHeaders(outbound.Header)
 	decisionRoute := isDecisionPath(request.Path)
 	if decisionRoute {
-		// Decision routes clone every client header. Stargate control headers
-		// are gateway-owned there: a client value would override the estimate
-		// or make Stargate answer with a bare 400.
-		for _, name := range stargateControlHeaders {
-			outbound.Header.Del(name)
-		}
 		// Ask for an uncompressed response so the gateway can read the
 		// reported usage, as Messages does.
 		outbound.Header.Set("Accept-Encoding", "identity")
@@ -460,21 +544,16 @@ func (p *StargateProvider) Proxy(
 		outbound.Header.Del(name)
 	}
 
+	// Stargate requires X-Input-Tokens on every route.
+	inputTokens, tokenEstimate := request.InputTokens, request.TokenEstimate
 	if decisionRoute {
-		// Stargate requires X-Input-Tokens, so send at least 1.
-		outbound.Header.Set(headerInputTokens, strconv.Itoa(max(1, request.InputTokens)))
-		outbound.Header.Set(headerTokenEstimate, strconv.Itoa(max(1, request.TokenEstimate)))
-	} else {
-		if request.InputTokens > 0 {
-			outbound.Header.Set(headerInputTokens, strconv.Itoa(request.InputTokens))
-		}
-		if request.TokenEstimate > 0 {
-			outbound.Header.Set(headerTokenEstimate, strconv.Itoa(request.TokenEstimate))
-		}
+		inputTokens, tokenEstimate = max(1, inputTokens), max(1, tokenEstimate)
 	}
+	outbound.Header.Set(headerInputTokens, strconv.Itoa(inputTokens))
+	outbound.Header.Set(headerTokenEstimate, strconv.Itoa(tokenEstimate))
 
 	start := time.Now()
-	resp, err := p.client.Do(outbound)
+	resp, err := p.do(outbound)
 	if err != nil {
 		cancel()
 		p.recordUpstreamRequest(ctx, reqCtx, start, 0, err)
@@ -494,9 +573,36 @@ func (p *StargateProvider) Proxy(
 var callerCredentialHeaders = []string{headerAuthorization, "X-Api-Key", "Proxy-Authorization", "Cookie"}
 
 // stargateControlHeaders are request headers Stargate reads to admit and
-// route a request.
+// route a request, outside its X-Stargate-* control namespace.
 var stargateControlHeaders = []string{
 	"X-Max-Wait-Ms", "X-Request-Slo-Ms", headerCacheAffinityKey, headerInputTokens, headerTokenEstimate,
+}
+
+const stargateControlHeaderPrefix = "X-Stargate-"
+
+// removeStargateControlHeaders deletes stargateControlHeaders and every
+// X-Stargate-* header, which Stargate treats as its own control metadata.
+// It matches in any letter case, because a key set directly in the map skips
+// canonical form.
+func removeStargateControlHeaders(header http.Header) {
+	for name := range header {
+		if isStargateControlHeader(name) {
+			delete(header, name)
+		}
+	}
+}
+
+func isStargateControlHeader(name string) bool {
+	if len(name) >= len(stargateControlHeaderPrefix) &&
+		strings.EqualFold(name[:len(stargateControlHeaderPrefix)], stargateControlHeaderPrefix) {
+		return true
+	}
+	for _, control := range stargateControlHeaders {
+		if strings.EqualFold(name, control) {
+			return true
+		}
+	}
+	return false
 }
 
 // isDecisionPath reports whether path is a decision route, which forwards

@@ -496,3 +496,31 @@ func TestRenderJSONL_CheckTransientAndTimeout(t *testing.T) {
 	assert.Equal(t, false, events[3]["success"])
 	assert.Equal(t, "timeout", events[3]["verdict"])
 }
+
+func TestJSONStatusCompositionHandlesUnknownEventsAndWriterFailures(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		var output bytes.Buffer
+		var renderer *JSONLRenderer
+		if stream {
+			renderer = NewJSONLRendererWithTotalPhases(&output, 3)
+		} else {
+			renderer = NewJSONLRendererForStatus(&output)
+		}
+		require.NoError(t, renderer.Emit(context.Background(), nil))
+		require.NoError(t, renderer.Emit(context.Background(), PhaseStarted{Num: 1, Name: "fixture"}))
+		assert.Contains(t, output.String(), `"schemaVersion"`)
+		assert.Contains(t, output.String(), `"phase_started"`)
+	}
+	for _, next := range []Event{Snapshot{Cluster: "next"}, Final{Success: true}} {
+		renderer := NewJSONLRendererForStatus(&localCoverageFailWriter{remaining: 1})
+		require.NoError(t, renderer.Emit(context.Background(), Snapshot{Cluster: "pending"}))
+		require.Error(t, renderer.Emit(context.Background(), next))
+	}
+	renderer := NewJSONLRendererForStatus(&localCoverageFailWriter{})
+	require.Error(t, renderer.Emit(context.Background(), Final{Success: true}))
+	var plain bytes.Buffer
+	p := NewPlainRendererWithTotalPhases(&plain, 3)
+	require.NoError(t, p.Emit(context.Background(), PhaseStarted{Num: 1, Name: "fixture"}))
+	assert.Contains(t, plain.String(), "[01/3]")
+	assert.Equal(t, "2d", humanizeSec(172800))
+}

@@ -69,7 +69,7 @@ NVSNAP_CRIU_REPO="${NVSNAP_CRIU_REPO:-https://github.com/balajinvda/criu.git}"
 #   fatal: couldn't find remote ref 169595fd8
 # Only the clean-checkout path fetches, so a developer with a local ../criu
 # checkout never sees this; it breaks OSS clone-and-build only.
-NVSNAP_CRIU_REF="${NVSNAP_CRIU_REF:-95b7728d05a17f68454fcb880b5de3fa09b76b93}"
+NVSNAP_CRIU_REF="${NVSNAP_CRIU_REF:-27fddf7030a77516e873be55c02401cb94ccc44b}"
 
 
 # vLLM base image

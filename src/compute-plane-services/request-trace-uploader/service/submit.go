@@ -114,6 +114,11 @@ func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, fl
 			if dest.State != journal.StatePrepared || dest.BatchID != "" || dest.Transport.Policy != u.prepPolicy {
 				continue
 			}
+			if u.laneHeld(now, lane) {
+				// It stays prepared and in no batch until its lane's hold
+				// ends; the other lanes keep sending.
+				continue
+			}
 			preparedAt := seg.PreparedAt
 			if preparedAt.IsZero() {
 				preparedAt = now
@@ -124,7 +129,7 @@ func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, fl
 				File:        batch.File{Path: dest.Transport.Path, SHA256: dest.Transport.SHA256, Bytes: dest.Transport.Bytes, Rows: dest.Transport.Rows},
 				PreparedAt:  preparedAt,
 			}
-			closed, err := u.batchMember(batcher, seg.ID, member, now)
+			closed, err := u.batchMember(batcher, seg, member, now)
 			if errors.Is(err, batch.ErrMemberTooLarge) {
 				errs = append(errs, u.quarantineSegment(seg.ID, seg.Index, reasonTooLarge, filepath.Join(u.cfg.SourceDir, seg.Name), dest.Transport.Path))
 				continue
@@ -140,7 +145,12 @@ func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, fl
 		batches = append(batches, batcher.Due(now.Add(batch.DefaultMaxWait))...)
 	}
 	for _, b := range batches {
-		if err := u.submit(ctx, b, false); err != nil {
+		if u.laneHeld(time.Now(), b.Destination) {
+			// A hold that began in this round: nothing is recorded yet,
+			// so the members stay prepared for a later round.
+			continue
+		}
+		if err := u.submit(ctx, b, false, false); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -159,17 +169,20 @@ func (u *Uploader) resend(ctx context.Context) error {
 		case b.State == journal.StateRetryWait && !now.Before(b.NextRetryAt):
 		case b.State == journal.StateAmbiguous && b.Receipt == nil && u.retainsAmbiguous():
 			// Recovery counted it when it found the submit unfinished.
-			slog.Warn("submit retained for an operator", "batch", shortID(b.ID))
+			slog.Warn("submit retained for an operator", "batch", b.ID)
 			if err := u.store.RetryBatch(b.ID, retainedUntil, reasonRetained); err != nil {
 				errs = append(errs, err)
 			}
 			continue
 		case b.State == journal.StateAmbiguous && b.Receipt == nil:
-			u.metrics.Add(telemetry.SubmitsAmbiguous, 1, nil)
 		default:
 			continue
 		}
-		if err := u.submit(ctx, toBatch(b), true); err != nil {
+		if u.laneHeld(now, b.Destination) {
+			continue
+		}
+		ambiguous := b.State == journal.StateAmbiguous
+		if err := u.submit(ctx, toBatch(b), true, ambiguous); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -202,7 +215,7 @@ func (u *Uploader) retryUnsentReleases() {
 	for _, id := range ids {
 		if b, ok := u.store.Batch(id); ok && b.State == journal.StateSubmitting {
 			if err := u.store.ReleaseBatch(id); err != nil {
-				slog.Warn("release a batch that was never sent", "batch", shortID(id), "error", safeError(err))
+				slog.Warn("release a batch that was never sent", "batch", id, "error", safeError(err))
 				continue
 			}
 		}
@@ -234,10 +247,19 @@ func toBatch(b journal.Batch) batch.Batch {
 
 // submit waits for the create budget and any hold, records the batch (a new
 // one) or moves it back to Submitting (a resend), sends it, and saves the job
-// id before it looks at the error.
-func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend bool) error {
-	if err := u.policy.WaitSubmit(ctx); err != nil {
+// id before it looks at the error. ambiguous counts a resend of a submit
+// that may have landed. When the batch's destination becomes held during
+// the wait, nothing is recorded or counted: a new batch's members stay
+// prepared and a resend stays waiting, for a later round.
+func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous bool) error {
+	if err := u.policy.WaitSubmit(ctx, b.Destination); err != nil {
+		if errors.Is(err, retry.ErrLaneHeld) {
+			return nil
+		}
 		return err
+	}
+	if ambiguous {
+		u.metrics.Add(telemetry.SubmitsAmbiguous, 1, nil)
 	}
 	j := batchJournal{store: u.store, point: u.point, exports: u.caps.Exports}
 	if resend {
@@ -248,7 +270,7 @@ func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend bool) error
 			// The batch is Submitting on disk and in memory; only the
 			// directory sync failed. It is sent now, because later rounds
 			// pick up only waiting and ambiguous batches.
-			slog.Warn("resume a batch", "batch", shortID(b.ID), "error", safeError(err))
+			slog.Warn("resume a batch", "batch", b.ID, "error", safeError(err))
 		}
 	} else if err := j.OpenBatch(b, u.name); err != nil {
 		// A batch recorded with only some members pointing at it must
@@ -273,9 +295,9 @@ func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend bool) error
 			return err
 		}
 		if err != nil {
-			slog.Warn("create returned a job id and an error; the job is polled", "batch", shortID(b.ID), "fault", faultText(backend.Classify(u.client, err)))
+			slog.Warn("create returned a job id and an error; the job is polled", "batch", b.ID, "fault", faultText(backend.Classify(u.client, err)))
 		}
-		args := append([]any{"batch", shortID(b.ID)}, jobArgs(u.client, receipt)...)
+		args := append([]any{"batch", b.ID}, jobArgs(u.client, receipt)...)
 		slog.Info("submitted request trace batch", append(args, "segments", len(b.Members), "bytes", b.Bytes)...)
 		return nil
 	}
@@ -341,9 +363,9 @@ func (u *Uploader) submitFailed(b batch.Batch, err error) error {
 	stored, _ := u.store.Batch(b.ID)
 	fault := backend.Classify(u.client, err)
 	u.countAuth(fault)
-	decision, countErr := u.decideFailure(stored, retry.Failure{Key: failureKey(stored.Members), Stage: retry.StageSubmit, Fault: fault}, now)
+	decision, countErr := u.decideFailure(stored, retry.Failure{Key: failureKey(stored.Members), Lane: stored.Destination, Stage: retry.StageSubmit, Fault: fault}, now)
 	class := errorClass(fault)
-	slog.Warn("submit failed", "batch", shortID(b.ID), "segments", len(b.Members), "fault", faultText(fault), "action", decision.Action)
+	slog.Warn("submit failed", "batch", b.ID, "destination", b.Destination, "segments", len(b.Members), "fault", faultText(fault), "action", decision.Action)
 	switch decision.Action {
 	case retry.ActionResubmit:
 		return errors.Join(countErr, u.store.MarkBatchAmbiguous(b.ID, class))
@@ -354,7 +376,7 @@ func (u *Uploader) submitFailed(b batch.Batch, err error) error {
 		// so the batch waits for an operator and is never sent again
 		// automatically, also after a restart. It is recorded as ambiguous
 		// first, so a restart never treats it as only refused.
-		slog.Warn("submit retained for an operator", "batch", shortID(b.ID))
+		slog.Warn("submit retained for an operator", "batch", b.ID)
 		if err := u.store.MarkBatchAmbiguous(b.ID, class); err != nil {
 			return errors.Join(countErr, err)
 		}
@@ -369,20 +391,23 @@ func (u *Uploader) submitFailed(b batch.Batch, err error) error {
 
 // decideFailure applies the fault policy to a failure of b and then counts it
 // toward each member segment's quarantine threshold in the journal, unless
-// its scope turned out to be the whole backend, or it names no segment scope
-// and arrived while an earlier fault held the backend: a failure while the
-// backend is held says nothing about the segments. The policy sees the
-// highest member count, with this failure included when it counts. The
-// count lives on the segment entry, so it carries over to a new batch and
-// across restarts. The send count, Attempts, still sets the backoff.
+// its scope turned out to be the whole backend or the whole destination, or
+// it names no segment scope and arrived while an earlier fault held the
+// backend or its destination: a failure while held says nothing about the
+// segments. A call the uploader itself stopped, such as at the drain's
+// deadlines, says nothing about them either, so it does not count. The policy sees the highest member count, with this failure
+// included when it counts. The count lives on the segment entry, so it
+// carries over to a new batch and across restarts. The send count,
+// Attempts, still sets the backoff.
 func (u *Uploader) decideFailure(b journal.Batch, f retry.Failure, now time.Time) (retry.Decision, error) {
-	held := f.Fault.Scope != backend.ScopeSegment && u.policy.Gate().Hold(now).Active(now)
+	held := f.Fault.Scope != backend.ScopeSegment && u.policy.Held(now, f.Lane).Active(now)
+	uncounted := held || f.Fault.Reason == backend.ReasonInterrupted
 	f.Attempts = u.segmentFaults(b.Members)
-	if !held {
+	if !uncounted {
 		f.Attempts++
 	}
 	decision := u.policy.Failed(now, u.caps, f)
-	if held || decision.Scope == backend.ScopeBackend {
+	if uncounted || decision.Scope == backend.ScopeBackend {
 		return decision, nil
 	}
 	ids := make([]string, 0, len(b.Members))
@@ -390,6 +415,13 @@ func (u *Uploader) decideFailure(b journal.Batch, f retry.Failure, now time.Time
 		ids = append(ids, m.SegmentID)
 	}
 	return decision, u.store.CountFaults(ids)
+}
+
+// laneHeld reports whether lane is under a hold of its own at now: its
+// destination failed alike on several items while the others may still
+// work. A hold on the whole backend is waited out in WaitSubmit instead.
+func (u *Uploader) laneHeld(now time.Time, lane string) bool {
+	return u.policy.LaneHold(now, lane).Active(now)
 }
 
 func (u *Uploader) retryDelay(attempts int) time.Duration {
@@ -426,10 +458,12 @@ func (u *Uploader) split(b journal.Batch, reason string) error {
 }
 
 // batchMember adds a member to its lane on batcher, or closes a batch of it
-// alone when a split sent it alone. Both refuse a member over the batch byte
-// limit.
-func (u *Uploader) batchMember(batcher *batch.Batcher, segmentID string, member batch.Member, now time.Time) ([]batch.Batch, error) {
-	if !u.isSolo(segmentID) {
+// alone when a split sent it alone or its work was already sent again after
+// a job that may have landed. Such work fails alone, so a second failure of
+// that kind strands only it and never a segment sent for the first time.
+// Both refuse a member over the batch byte limit.
+func (u *Uploader) batchMember(batcher *batch.Batcher, seg journal.Segment, member batch.Member, now time.Time) ([]batch.Batch, error) {
+	if seg.ResendsTo(member.Destination) == 0 && !u.isSolo(seg.ID) {
 		return batcher.Add(member, now)
 	}
 	solo, err := batcher.Solo(member, now)

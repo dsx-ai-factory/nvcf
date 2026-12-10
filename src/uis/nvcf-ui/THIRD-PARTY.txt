@@ -334,7 +334,7 @@ UI (Node.js / npm) Dependencies
   Homepage: https://biomejs.dev
 
 @faker-js/faker
-  Version:  ^10.4.0
+  Version:  ^10.6.0
   License:  MIT
   Homepage: https://fakerjs.dev
 
@@ -364,7 +364,7 @@ UI (Node.js / npm) Dependencies
   Homepage: https://tailwindcss.com
 
 @tanstack/react-devtools
-  Version:  latest
+  Version:  ^0.10.15
   License:  MIT
   Homepage: https://tanstack.com
 
@@ -448,7 +448,7 @@ UI (Node.js / npm) Dependencies
   Homepage: https://github.com/vitejs/vite-plugin-react
 
 @vitest/coverage-v8
-  Version:  4.1.5
+  Version:  4.1.12
   License:  MIT
   Homepage: https://vitest.dev
 
@@ -465,7 +465,7 @@ dayjs
   Notice:   Copyright (c) 2018-present, iamkun
 
 happy-dom
-  Version:  ^20.9.0
+  Version:  ^21.0.4
   License:  MIT
   Homepage: https://github.com/capricorn86/happy-dom
 
@@ -492,18 +492,18 @@ msw
   Notice:   Copyright (c) 2018-present Artem Zakharchenko
 
 orval
-  Version:  ^8.9.0
+  Version:  ^8.49.0
   License:  MIT
   Homepage: https://orval.dev
 
 react
-  Version:  ^19.2.0
+  Version:  ^19.3.1
   License:  MIT
   Homepage: https://react.dev
   Notice:   Copyright (c) Meta Platforms, Inc. and affiliates.
 
 react-dom
-  Version:  ^19.2.0
+  Version:  ^19.3.1
   License:  MIT
   Homepage: https://react.dev
   Notice:   Copyright (c) Meta Platforms, Inc. and affiliates.
@@ -532,13 +532,13 @@ typescript
   Notice:   Copyright (c) Microsoft Corporation. All rights reserved.
 
 vite
-  Version:  ^8.0.0
+  Version:  ^8.1.7
   License:  MIT
   Homepage: https://vite.dev
   Notice:   Copyright (c) 2019-present, VoidZero Inc. and Vite contributors
 
 vitest
-  Version:  ^4.1.5
+  Version:  ^4.1.12
   License:  MIT
   Homepage: https://vitest.dev
   Notice:   Copyright (c) 2021-present Matias Capeletto, Antfu and Vitest

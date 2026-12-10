@@ -51,7 +51,7 @@ use axum_extra::headers::authorization::Bearer;
 use axum_extra::headers::Authorization;
 use axum_extra::TypedHeader;
 use bytes::Bytes;
-use futures::future::try_join_all;
+use futures::{stream, Future, StreamExt, TryStreamExt};
 use http::Extensions;
 use problem_details::ProblemDetails;
 use rand::{self, seq::IndexedRandom};
@@ -238,19 +238,11 @@ pub async fn pexec(
             HeaderValue::from_static("true"),
         );
     };
-    let headers =
-        to_nvcf_request_headers(headers).context("failed to parse http request headers")?;
+    let headers = to_nvcf_request_headers(headers)?;
 
     tracing::trace!("headers: {:?}", headers);
 
-    let poll_duration = poll_duration(&parts.headers, is_tlb)
-        .context("failed to parse poll duration")
-        .map_err(|err| {
-            AppError(
-                ProblemDetails::from_status_code(StatusCode::BAD_REQUEST)
-                    .with_detail(err.to_string()),
-            )
-        })?;
+    let poll_duration = parse_poll_duration(&parts.headers, is_tlb)?;
 
     let (first_body_chunk, remaining_body) =
         maybe_buffered_request_body(&app_config, &parts.headers, request_body).await?;
@@ -568,7 +560,9 @@ fn gateway_timeout_response(function_id: Uuid, request_id: RequestId) -> Respons
         Some(function_id.to_string()),
     );
     Span::current().record("app_error", "true");
-    StatusCode::GATEWAY_TIMEOUT.into_response()
+    ProblemDetails::from_status_code(StatusCode::GATEWAY_TIMEOUT)
+        .with_detail("poll window expired before the function responded")
+        .into_response()
 }
 
 #[tracing::instrument(level = Level::TRACE, skip(s3_service))]
@@ -577,9 +571,9 @@ async fn request_assets(
     allowed_functions: &AllowedFunctionInvocations,
     asset_ids: &[Uuid],
 ) -> Result<Vec<InputAssetReference>, AppError> {
-    try_join_all(asset_ids.iter().map(|asset_id| {
-        s3_service.get_asset_dto(&allowed_functions.authed_client_nca_id, *asset_id)
-    }))
+    lookup_bounded(asset_ids, MAX_CONCURRENT_ASSET_LOOKUPS, |asset_id| {
+        s3_service.get_asset_dto(&allowed_functions.authed_client_nca_id, asset_id)
+    })
     .await
     .map_err(|err| match err {
         Error::NotFound { .. } => AppError(
@@ -587,6 +581,26 @@ async fn request_assets(
         ),
         Error::Other(err) => err.context("failed to get asset dtos").into(),
     })
+}
+
+/// Upper bound on concurrent object-store lookups for one invocation.
+const MAX_CONCURRENT_ASSET_LOOKUPS: usize = 8;
+
+/// Runs `lookup` for each asset id with at most `limit` lookups in flight,
+/// preserving input order and stopping at the first error.
+async fn lookup_bounded<T, E, F, Fut>(
+    asset_ids: &[Uuid],
+    limit: usize,
+    lookup: F,
+) -> Result<Vec<T>, E>
+where
+    F: Fn(Uuid) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+{
+    stream::iter(asset_ids.iter().copied().map(lookup))
+        .buffered(limit.max(1))
+        .try_collect()
+        .await
 }
 
 pub const NVCF_POLL_SECONDS: HeaderName = HeaderName::from_static("nvcf-poll-seconds");
@@ -630,13 +644,30 @@ pub fn poll_duration(headers: &HeaderMap, is_tlb: bool) -> anyhow::Result<Durati
     Ok(poll_duration)
 }
 
-pub fn to_nvcf_request_headers(map: &HeaderMap) -> anyhow::Result<Vec<StringKv>> {
+pub fn parse_poll_duration(headers: &HeaderMap, is_tlb: bool) -> Result<Duration, AppError> {
+    poll_duration(headers, is_tlb)
+        .context("failed to parse poll duration")
+        .map_err(|err| {
+            AppError(
+                ProblemDetails::from_status_code(StatusCode::BAD_REQUEST)
+                    .with_detail(format!("{err:#}")),
+            )
+        })
+}
+
+pub fn to_nvcf_request_headers(map: &HeaderMap) -> Result<Vec<StringKv>, AppError> {
     map.iter()
         .map(|(key, value)| {
-            let key = key.as_str().to_owned();
-            let value = String::from_utf8(value.as_bytes().to_vec())
-                .context("failed to convert header value to utf8")?;
-            Ok(StringKv { key, value })
+            let value = std::str::from_utf8(value.as_bytes()).map_err(|_| {
+                AppError(
+                    ProblemDetails::from_status_code(StatusCode::BAD_REQUEST)
+                        .with_detail("request header values must be valid UTF-8"),
+                )
+            })?;
+            Ok(StringKv {
+                key: key.as_str().to_owned(),
+                value: value.to_owned(),
+            })
         })
         .collect()
 }
@@ -675,6 +706,49 @@ mod tests {
     use testcontainers_modules::testcontainers::core::Mount;
     use testcontainers_modules::testcontainers::{runners::AsyncRunner, ContainerAsync, ImageExt};
 
+    #[tokio::test]
+    async fn lookup_bounded_caps_concurrent_lookups_and_preserves_order() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let asset_ids: Vec<Uuid> = (0..64).map(|_| Uuid::new_v4()).collect();
+
+        let looked_up = lookup_bounded(&asset_ids, 4, |asset_id| {
+            let in_flight = &in_flight;
+            let peak = &peak;
+            async move {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, ()>(asset_id)
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(looked_up, asset_ids);
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        assert!(peak.load(Ordering::SeqCst) > 1);
+    }
+
+    #[tokio::test]
+    async fn lookup_bounded_stops_at_first_error() {
+        let asset_ids: Vec<Uuid> = (0..16).map(|_| Uuid::new_v4()).collect();
+        let failing = asset_ids[3];
+        let result = lookup_bounded(&asset_ids, 2, |asset_id| async move {
+            if asset_id == failing {
+                Err(asset_id)
+            } else {
+                Ok(asset_id)
+            }
+        })
+        .await;
+        assert_eq!(result, Err(failing));
+    }
+
     #[test]
     fn gateway_timeout_response_records_function_error_metric() {
         let recorder = DebuggingRecorder::new();
@@ -705,6 +779,25 @@ mod tests {
             .expect("gateway timeout response should record app.invocation.error by function_id");
 
         assert_eq!(metric_value, DebugValue::Counter(1));
+    }
+
+    #[tokio::test]
+    async fn gateway_timeout_response_is_a_problem_details_body() {
+        use http_body_util::BodyExt;
+
+        let response = gateway_timeout_response(Uuid::new_v4(), RequestId::new());
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            response.headers().get(http::header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/problem+json"))
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem["status"], 504);
+        assert_eq!(
+            problem["detail"],
+            "poll window expired before the function responded"
+        );
     }
 
     async fn make_nats_service() -> (Arc<NatsService>, async_nats::Client, ContainerAsync<Nats>) {
@@ -890,5 +983,56 @@ mod tests {
             !found_disconnect,
             "server-side error must not record a client early disconnect"
         );
+    }
+
+    #[test]
+    fn non_utf8_request_header_is_a_bad_request() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            HeaderValue::from_bytes(&[0xE9, 0xFF]).unwrap(),
+        );
+        let Err(AppError(problem)) = to_nvcf_request_headers(&headers) else {
+            panic!("non-UTF-8 header value must be rejected");
+        };
+        assert_eq!(problem.status, Some(StatusCode::BAD_REQUEST));
+        assert_eq!(
+            problem.detail.as_deref(),
+            Some("request header values must be valid UTF-8")
+        );
+    }
+
+    #[test]
+    fn utf8_request_headers_are_converted() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("abc"));
+        let Ok(kvs) = to_nvcf_request_headers(&headers) else {
+            panic!("UTF-8 header values must be accepted");
+        };
+        assert_eq!(kvs.len(), 1);
+        assert_eq!(kvs[0].key, "x-request-id");
+        assert_eq!(kvs[0].value, "abc");
+    }
+
+    #[test]
+    fn poll_duration_errors_name_the_cause() {
+        for (value, detail) in [
+            (
+                "999999999",
+                "failed to parse poll duration: NVCF-POLL-SECONDS must be <= 3600",
+            ),
+            (
+                "abc",
+                "failed to parse poll duration: failed to parse NVCF-POLL-SECONDS: invalid digit found in string",
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(NVCF_POLL_SECONDS, HeaderValue::from_static(value));
+            let Err(AppError(problem)) = parse_poll_duration(&headers, false) else {
+                panic!("NVCF-POLL-SECONDS {value} must be rejected");
+            };
+            assert_eq!(problem.status, Some(StatusCode::BAD_REQUEST));
+            assert_eq!(problem.detail.as_deref(), Some(detail));
+        }
     }
 }

@@ -41,6 +41,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,6 +53,30 @@
 
 #define V11 "IBVERBS_1.1"
 
+/* Write a log line to stderr. A dead stderr (a pipe whose reader has gone)
+ * must never end the process: the write raises SIGPIPE on this thread, and
+ * its default action kills. SIGPIPE is blocked on this thread only, around
+ * the write; the one the write raised is taken back with a zero-timeout
+ * sigtimedwait, unless one was pending before (the application's, which
+ * stays). The application's disposition, every other thread's mask, and
+ * errno are left as they were. */
+static void log_write(const char *b, size_t n)
+{
+    int e = errno;
+    sigset_t pipe_sig, old, pend;
+    sigemptyset(&pipe_sig);
+    sigaddset(&pipe_sig, SIGPIPE);
+    int masked = pthread_sigmask(SIG_BLOCK, &pipe_sig, &old) == 0;
+    int had = !masked || sigpending(&pend) != 0 || sigismember(&pend, SIGPIPE);
+    ssize_t w = write(2, b, n);
+    if (w < 0 && errno == EPIPE && !had) {
+        static const struct timespec now = { 0, 0 };
+        while (sigtimedwait(&pipe_sig, NULL, &now) < 0 && errno == EINTR) {}
+    }
+    if (masked) pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = e;
+}
+
 static void logf_(const char *fmt, ...)
 {
     char b[512];
@@ -61,7 +86,7 @@ static void logf_(const char *fmt, ...)
     vsnprintf(b + n, sizeof(b) - n - 1, fmt, ap);
     va_end(ap);
     strcat(b, "\n");
-    ssize_t __attribute__((unused)) w = write(2, b, strlen(b));
+    log_write(b, strlen(b));
 }
 
 /* ── the real verbs ───────────────────────────────────────────────────── */
