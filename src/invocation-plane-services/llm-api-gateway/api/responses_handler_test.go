@@ -585,8 +585,9 @@ func TestCreateResponseStreamsNativeResponsesThroughProxy(t *testing.T) {
 	if call.InputTokens <= 0 {
 		t.Fatalf("proxy InputTokens = %d, want > 0", call.InputTokens)
 	}
-	if call.TokenEstimate < call.InputTokens {
-		t.Fatalf("proxy TokenEstimate = %d, want >= InputTokens %d", call.TokenEstimate, call.InputTokens)
+	// The request sets no max_output_tokens, so the output reserve is 1.
+	if call.TokenEstimate != call.InputTokens+1 {
+		t.Fatalf("proxy TokenEstimate = %d, want InputTokens %d + 1", call.TokenEstimate, call.InputTokens)
 	}
 
 	var outbound map[string]any
