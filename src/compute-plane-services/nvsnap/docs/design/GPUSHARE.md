@@ -584,7 +584,17 @@ and device mappings) skip NCCL's files, which the library names
 still fails the pause, even on one of NCCL's devices. The library names a
 number only while it is still the file NCCL opened there (it holds a copy
 of each and compares them with `kcmp`): a number NCCL's file had, reused by
-another file, fails the pause. `kcmp` also tells this process's exported
+another file, fails the pause. The copy is a number too: the library uses
+or closes it only while it is still the file it made (`st_dev` and
+`st_ino`, and `kcmp` against NCCL's file; `nvsnap_ibv.c` `pin_ours`), and
+leaves a number the app got back open. "release" (`nvsnap_ibv_suspend`,
+`foreign_files`) refuses before it destroys anything when one of NCCL's
+numbers is not NCCL's file any more. The list of NCCL's files is a fixed
+table in `gpushare.c` (`RDMA_MAX_OWN`, 64 entries, 4 per device): past
+16 devices it does not fit, and the checks count every file and refuse.
+An app that puts one other open file at both NCCL's number and the copy's
+(a `close_range`, then `dup2`) cannot be told from NCCL's this way.
+`kcmp` also tells this process's exported
 memory fds apart. Where a seccomp profile denies it (RuntimeDefault without
 `CAP_SYS_PTRACE`), the pauses and `quiesce` refuse before anything is
 released, named `fd-identity-unavailable` (the agent's `fd_identity`

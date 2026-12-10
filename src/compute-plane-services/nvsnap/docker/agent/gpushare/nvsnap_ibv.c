@@ -48,6 +48,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -146,8 +147,11 @@ struct vctx {
     unsigned gen;                   /* changes whenever real does */
     /* Copies (dup) of real's command and event files, held while real is
      * open: a number is NCCL's file only while it is still the file these
-     * hold (nvsnap_ibv_fds). -1: none. */
+     * hold (nvsnap_ibv_fds). -1: none. pin_dev, pin_ino: the file each
+     * was when made (see pin_ours). */
     int pin[2];
+    dev_t pin_dev[2];
+    ino_t pin_ino[2];
     int wake;                       /* eventfd: wakes the async event wait */
     struct vgid *gids; int n_gids;
     struct vport *ports; int n_ports;
@@ -216,34 +220,64 @@ static void pin_files(struct vctx *c)
 {
     int fd[2] = { c->real->cmd_fd, c->real->async_fd };
     for (int j = 0; j < 2; j++) {
+        struct stat st = { 0 };
         c->pin[j] = fd[j] < 0 ? -1 : fcntl(fd[j], F_DUPFD_CLOEXEC, 0);
+        if (c->pin[j] >= 0 && fstat(c->pin[j], &st)) close(c->pin[j]), c->pin[j] = -1;  /* just made: ours */
         if (fd[j] >= 0 && c->pin[j] < 0)
             logf_("%s: cannot hold a copy of file %d (%s): the capture checks will count it", c->dev.name, fd[j],
                   strerror(errno));
+        if (c->pin[j] >= 0) c->pin_dev[j] = st.st_dev, c->pin_ino[j] = st.st_ino;
     }
 }
 
-/* After real's files are closed: the copies go too, so the device closes. */
-static void unpin_files(struct vctx *c)
-{
-    for (int j = 0; j < 2; j++)
-        if (c->pin[j] >= 0) close(c->pin[j]), c->pin[j] = -1;
-}
-
 /* 1 when fd is still the file pin holds: the same open file, not only the
- * same number (closed behind the library and reused, it is another). A
- * kcmp the process may not make (a seccomp profile, say) proves nothing:
- * 0, and said once. */
+ * same number (closed behind the library and reused, it is another); 0
+ * when not (or one is closed). A kcmp the process may not make (a seccomp
+ * profile, say) proves nothing: -1, and said once. */
 static int same_file(int fd, int pin)
 {
     static int said;
     if (fd < 0 || pin < 0) return 0;
     pid_t me = getpid();
     long r = syscall(SYS_kcmp, me, me, KCMP_FILE, fd, pin);
-    if (r < 0 && errno != EBADF && !__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
+    if (r >= 0 || errno == EBADF) return r == 0;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
         logf_("fd-identity-unavailable: kcmp: %s: NCCL's RDMA files cannot be told from another user's; "
               "the capture checks count them", strerror(errno));
-    return r == 0;
+    return -1;
+}
+
+static int same_inode(int fd, dev_t dev, ino_t ino)
+{
+    struct stat st;
+    return fd >= 0 && !fstat(fd, &st) && st.st_dev == dev && st.st_ino == ino;
+}
+
+/* 1 while c->pin[j] is still the copy pin_files made (invariant 9): the
+ * app may have closed it and got the number back for its own file. The
+ * same file (st_dev, st_ino) it was made from; and, while NCCL's number
+ * holds that file too, the same open file (kcmp): another open of the
+ * device at the pin's number is not ours. */
+static int pin_ours(struct vctx *c, int j)
+{
+    int fd = c->real ? (j ? c->real->async_fd : c->real->cmd_fd) : -1;
+    if (!same_inode(c->pin[j], c->pin_dev[j], c->pin_ino[j])) return 0;
+    return !same_inode(fd, c->pin_dev[j], c->pin_ino[j]) || same_file(fd, c->pin[j]) != 0;
+}
+
+/* Before real's files are closed (pin_ours compares with them): the
+ * copies go, so the device closes with them. A copy that is not ours any
+ * more is forgotten, never closed (invariant 8): the number is the app's. */
+static void unpin_files(struct vctx *c)
+{
+    for (int j = 0; j < 2; j++) {
+        if (c->pin[j] < 0) continue;
+        if (pin_ours(c, j)) close(c->pin[j]);
+        else
+            logf_("%s: file %d is not this library's copy of NCCL's file any more (closed and reused behind it): "
+                  "left open", c->dev.name, c->pin[j]);
+        c->pin[j] = -1;
+    }
 }
 
 /* ── the data path gate ───────────────────────────────────────────────── */
@@ -445,8 +479,8 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
     pthread_mutex_lock(&omu);
     drop((void **)ctxs, &n_ctxs, c);
     pthread_mutex_unlock(&omu);
-    int r = c->real ? R.close_device(c->real) : 0;
     unpin_files(c);
+    int r = c->real ? R.close_device(c->real) : 0;
     leave();
     if (c->wake >= 0) close(c->wake);
     free(c->gids); free(c->ports); free(c);
@@ -1296,6 +1330,24 @@ EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
     return r;
 }
 
+/* Closing NCCL's devices closes the files at their numbers (rdma-core
+ * closes cmd_fd and async_fd): refuse, before anything is destroyed, when
+ * a number is not NCCL's file any more, or cannot be told (omu held;
+ * invariants 8, 9). */
+static int foreign_files(char *reply, size_t n)
+{
+    int bad = 0;
+    for (int i = 0; i < n_ctxs; i++) {
+        struct vctx *c = ctxs[i];
+        int fd[2] = { c->real ? c->real->cmd_fd : -1, c->real ? c->real->async_fd : -1 };
+        for (int j = 0; j < 2; j++) bad += fd[j] >= 0 && !(pin_ours(c, j) && same_file(fd[j], c->pin[j]) == 1);
+    }
+    if (bad)
+        snprintf(reply, n, "err %d of NCCL's RDMA file number(s) are not NCCL's file any more, or cannot be told "
+                 "(closed and reused behind NCCL's verbs library, or kcmp denied): nothing released", bad);
+    return bad ? -1 : 0;
+}
+
 /* Destroy every real object (gpushare "release", after quiesce). After
  * nvsnap_ibv_fence only the completions that arrived since are collected:
  * a fence now could wait on a peer another node has already released, and
@@ -1317,7 +1369,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
         return -1;
     }
     pthread_mutex_lock(&omu);
-    if (untracked(reply, n) < 0 || fence(reply, n, !fenced) < 0) {
+    if (untracked(reply, n) < 0 || foreign_files(reply, n) < 0 || fence(reply, n, !fenced) < 0) {
         pthread_mutex_unlock(&omu);
         release_refused();
         return -1;
@@ -1330,8 +1382,8 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; i < n_mrs; i++) if (R.dereg_mr(mrs[i]->real)) bad++; else mrs[i]->real = NULL;
     for (int i = 0; i < n_pds; i++) if (R.dealloc_pd(pds[i]->real)) bad++; else pds[i]->real = NULL;
     for (int i = 0; i < n_ctxs; i++)
-        if (R.close_device(ctxs[i]->real)) bad++;
-        else ctxs[i]->real = NULL, unpin_files(ctxs[i]), __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
+        if (unpin_files(ctxs[i]), R.close_device(ctxs[i]->real)) bad++;
+        else ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
     /* An object whose destroy failed went with its device when the device
      * closed (the kernel destroys what is left of a closed device): its
      * handle is stale. Forget it, so the restore creates it again with the
@@ -1492,8 +1544,8 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 bad = 1;
             }
         if (bad) {
-            R.close_device(c->real);
             unpin_files(c);
+            R.close_device(c->real);
             c->real = NULL;
             __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
             break;
@@ -2014,9 +2066,11 @@ EXPORT int nvsnap_ibv_doom_if_fenced(void)
  * fds; returns how many there are. gpushare's "mx" and "nixl" pauses and
  * its quiesce leave these to nvsnap_ibv_suspend, which closes them,
  * instead of failing on them. A number is listed only while it is still
- * the file the context opened there: one closed behind this library and
- * reused by another file (another verbs device, say) is left out, with
- * its copy, so the checks count both and refuse. */
+ * the file the context opened there, and its copy is still the one this
+ * library made (pin_ours): one closed behind this library and reused by
+ * another file (another verbs device, say), or a copy whose number the app
+ * got back for its own file, is left out, so the checks count it and
+ * refuse. */
 EXPORT int nvsnap_ibv_fds(int *fds, int max)
 {
     int k = 0;
@@ -2026,7 +2080,7 @@ EXPORT int nvsnap_ibv_fds(int *fds, int max)
         if (!c->real) continue;
         int fd[2] = { c->real->cmd_fd, c->real->async_fd };
         for (int j = 0; j < 2; j++) {
-            if (!same_file(fd[j], c->pin[j])) continue;
+            if (!pin_ours(c, j) || same_file(fd[j], c->pin[j]) != 1) continue;
             if (k < max) fds[k] = fd[j];
             k++;
             if (k < max) fds[k] = c->pin[j];

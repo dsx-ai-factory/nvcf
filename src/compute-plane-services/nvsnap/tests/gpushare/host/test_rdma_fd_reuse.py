@@ -9,9 +9,14 @@ A file number is not a file. If NCCL's file is closed behind the library's
 back and another verbs file is opened at the same number, the number alone
 makes that file look like NCCL's: the check passes, "release" closes only
 what the library holds, and CRIU fails on the other file after the
-workload has stopped. The library lists a number only while it still holds
+workload has stopped. The library lists a number only while it is still
 the file it opened there, so the check counts the other file and the
-capture is refused before anything is released.
+capture is refused before anything is released. The library's own copy of
+each file (the pin it compares with) is a number too: the app can close it
+and get the number back for a socket. The library closes a pin only while
+it is still the file it made (st_dev and st_ino, and kcmp against NCCL's
+file), and "release" refuses before closing anything when a number is not
+NCCL's file any more.
 
 No NIC and no root: the real libnvsnap_ibv runs over test_ibv.py's fake
 libibverbs, whose device file is a file in a temporary directory that
@@ -25,8 +30,19 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
   * the same through the library (ibv_close_device, then the number
     reused) counts;
   * another file on NCCL's file (a dup) counts;
-  * "release" leaves no file of NCCL's device open (the library's copies
-    of NCCL's files close with them);
+  * "release" leaves no file of NCCL's device open (the library's
+    copies of NCCL's files close with them), and refuses before closing
+    anything when a number holds another file;
+  * NCCL's device file, or the library's copy of it, closed behind the
+    library and its number reused for the app's socket: the checks and
+    "release" refuse, and the socket stays open;
+  * after a close_range over everything the device opened, with the app's
+    live sockets at the library's old numbers, ibv_close_device closes
+    none of them;
+  * gpushare's list of NCCL's files is a fixed table (64 entries, 16
+    devices): with 16 contexts mx-pause and "quiesce" pass on NCCL's files
+    alone; with 17 the list does not fit, and they refuse, with nothing
+    released;
   * with kcmp denied (a seccomp filter, as RuntimeDefault denies it),
     mx-pause and "quiesce" refuse before anything is released, named
     "fd-identity-unavailable", and the export checks (this process's own
@@ -54,10 +70,20 @@ from test_nixl_host import WORKER as NIXL_WORKER  # noqa: E402
 from test_rdma_nccl import STUB, rdma_defines  # noqa: E402
 
 # argv: CASE LIBNVSNAP_IBV FAKE_LIBIBVERBS. Opens one device through the
-# library, as NCCL does, then, as CASE says:
+# library, as NCCL does (K of them for "many:K"), then, as CASE says:
 #   owned    nothing else
+#   many:K   nothing else
 #   reuse    closes NCCL's device file behind the library, and opens
-#            another file on the device at the same number
+#            another file on the device at the same number (and, after the
+#            checks, "release")
+#   sockreuse  the same, with the app's socket at the number (and, after
+#            the checks, "release"; prints whether the socket is open)
+#   pinsock  the same, at the number of the library's copy of NCCL's
+#            device file
+#   sockets  close_range over every file opening the device made, then
+#            the app's sockets at the
+#            library's numbers, then ibv_close_device; prints how many of
+#            the sockets are still open
 #   closed   closes NCCL's device (ibv_close_device), and opens another
 #            file on the device at the number its file had
 #   dup      another file on NCCL's file (dup), at another number
@@ -119,7 +145,7 @@ static int exports(int deny)
  * its internal scan, whose shape other changes may move. */
 enum { MAX_FDS = 256 };
 
-static int nccl_dev_fd(int (*fds)(int *, int))
+static int nth_dev_fd(int (*fds)(int *, int), int nth)
 {
     int v[MAX_FDS], n = fds(v, MAX_FDS);
     char p[64], l[512], want[512];
@@ -127,9 +153,29 @@ static int nccl_dev_fd(int (*fds)(int *, int))
     for (int i = 0; i < n && i < MAX_FDS; i++) {
         snprintf(p, sizeof(p), "/proc/self/fd/%d", v[i]);
         ssize_t k = readlink(p, l, sizeof(l) - 1);
-        if (k > 0 && (l[k] = 0, !strcmp(l, want))) return v[i];
+        if (k > 0 && (l[k] = 0, !strcmp(l, want)) && !nth--) return v[i];
     }
     return -1;
+}
+
+/* NCCL's device file: listed first, the library's copy of it next. */
+static int nccl_dev_fd(int (*fds)(int *, int)) { return nth_dev_fd(fds, 0); }
+
+/* A live socket at fd (a socketpair's end; the other is closed). */
+static void sock_at(int fd)
+{
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) exit(6);
+    if (sv[0] != fd && dup2(sv[0], fd) != fd) exit(6);
+    if (sv[0] != fd) close(sv[0]);
+    if (sv[1] != fd) close(sv[1]);
+}
+
+static int sock_live(int fd)
+{
+    int t;
+    socklen_t tl = sizeof(t);
+    return !getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &tl) && t == SOCK_STREAM;
 }
 
 /* Every RDMA file open (device files and event files), NCCL's included. */
@@ -147,6 +193,48 @@ static int rdma_open(void)
         n += !strncmp(l, GPUSHARE_RDMA_DIR, strlen(GPUSHARE_RDMA_DIR)) || !strcmp(l, GPUSHARE_RDMA_EVENT);
     }
     closedir(d);
+    return n;
+}
+
+/* What each file number below MAX_FDS is: 0 nothing, 1 a device file,
+ * 2 a verbs event file, 3 an eventfd, 4 anything else. */
+static void fd_kinds(char *k)
+{
+    char p[300], l[512];
+    memset(k, 0, MAX_FDS);
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) exit(8);
+    for (struct dirent *e; (e = readdir(d));) {
+        int fd = atoi(e->d_name);
+        if (e->d_name[0] == '.' || fd == dirfd(d) || fd >= MAX_FDS) continue;
+        snprintf(p, sizeof(p), "/proc/self/fd/%s", e->d_name);
+        ssize_t n = readlink(p, l, sizeof(l) - 1);
+        if (n <= 0) continue;
+        l[n] = 0;
+        k[fd] = !strncmp(l, GPUSHARE_RDMA_DIR, strlen(GPUSHARE_RDMA_DIR)) ? 1 : !strcmp(l, GPUSHARE_RDMA_EVENT) ? 2
+              : !strcmp(l, "anon_inode:[eventfd]") ? 3 : 4;
+    }
+    closedir(d);
+}
+
+/* close_range over every file opening the device opened (made[], kinds as
+ * fd_kinds; lo and hi set). */
+static void bulk_close(const char *made, int *lo, int *hi)
+{
+    *lo = *hi = -1;
+    for (int fd = 0; fd < MAX_FDS; fd++)
+        if (made[fd]) { if (*lo < 0) *lo = fd; *hi = fd; }
+    if (*lo < 0 || syscall(SYS_close_range, *lo, *hi, 0)) exit(6);
+}
+
+/* f put at every number in want[] (1), then closed unless it is one. */
+static int put_at(int f, const char *want)
+{
+    int n = 0;
+    if (f < 0) exit(6);
+    for (int fd = 0; fd < MAX_FDS; fd++)
+        if (want[fd]) { if (fd != f && dup2(f, fd) != fd) exit(6); n++; }
+    if (f >= MAX_FDS || !want[f]) close(f);
     return n;
 }
 
@@ -172,14 +260,21 @@ int main(int argc, char **argv)
     if (!list || !opendev || !closedev || !fds) return 4;
     if (!strcmp(c, "export")) return exports(0);
     if (!strcmp(c, "export-denied")) return exports(1);
-    void **l = list(NULL), *ctx = l ? opendev(l[0]) : NULL;
-    if (!ctx) return 5;
+    char before[MAX_FDS], made[MAX_FDS];
+    fd_kinds(before);
+    int many = !strncmp(c, "many:", 5) ? atoi(c + 5) : 1;
+    void **l = list(NULL), *ctx = NULL;
+    for (int i = 0; i < many; i++)
+        if (!l || !(ctx = opendev(l[0]))) return 5;
+    fd_kinds(made);
+    for (int fd = 0; fd < MAX_FDS; fd++) made[fd] = before[fd] ? 0 : made[fd];
     /* Loaded by the library's first call. */
     void *fk = dlopen(argv[3], RTLD_NOW | RTLD_NOLOAD);
     int (*live)(void) = fk ? (int (*)(void))dlsym(fk, "fake_open_contexts") : NULL;
     if (!live) return 4;
     int nccl = nccl_dev_fd(fds);
     if (nccl < 0) return 5;
+    int sock = -1;  /* sockreuse, pinsock: the app's socket */
     if (!strcmp(c, "reuse")) {
         close(nccl);  /* behind the library's back */
         open_at(nccl);
@@ -188,6 +283,28 @@ int main(int argc, char **argv)
         open_at(nccl);
     } else if (!strcmp(c, "dup")) {
         if (dup(nccl) < 0) return 6;
+    } else if (!strcmp(c, "sockreuse") || !strcmp(c, "pinsock")) {
+        sock = c[0] == 's' ? nccl : nth_dev_fd(fds, 1);
+        if (sock < 0) return 5;
+        close(sock);  /* behind the library's back */
+        sock_at(sock);
+    } else if (!strcmp(c, "sockets")) {
+        /* close_range over everything opening the device opened; the app
+         * then puts a live socket at every one of those numbers but its
+         * device's own two (rdma-core closes those) and its wake eventfd;
+         * then closes the device, as NCCL does. */
+        int lo, hi, sv[2], nccl_ev = -1;
+        char want[MAX_FDS];
+        for (int fd = 0; fd < MAX_FDS && nccl_ev < 0; fd++) if (made[fd] == 2) nccl_ev = fd;
+        for (int fd = 0; fd < MAX_FDS; fd++) want[fd] = made[fd] && made[fd] != 3 && fd != nccl && fd != nccl_ev;
+        bulk_close(made, &lo, &hi);
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 6;
+        int n = put_at(sv[0], want), live = 0;
+        close(sv[1]);
+        closedev(ctx);
+        for (int fd = 0; fd < MAX_FDS; fd++) live += want[fd] && sock_live(fd);
+        printf("sockets=%d sockets_live=%d\n", n, live);
+        return 0;
     } else if (!strcmp(c, "denied")) {
         deny_kcmp();
     } else if (!strcmp(c, "suspend")) {
@@ -213,14 +330,24 @@ int main(int argc, char **argv)
     do_quiesce(rep, sizeof(rep));
     printf("quiesce_ok=%d quiesce_rdma=%d quiesce_named=%d\n", !strcmp(rep, "ok quiesced"),
            !!strstr(rep, "outside NCCL's verbs library"), !!strstr(rep, FD_IDENTITY_TEXT));
-    printf("devices_open=%d\n", live());
+    printf("devices_open=%d", live());
+    if (!strcmp(c, "reuse") || sock >= 0) {
+        /* "release" itself, past the checks: it must not close the app's
+         * file either (rdma-core closes the numbers). */
+        int (*suspend)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_suspend");
+        int ok = suspend && suspend(rep, sizeof(rep)) == 0;
+        printf(" suspend_ok=%d suspend_reused=%d devices_after=%d", ok, !!strstr(rep, "not NCCL's file any more"),
+               live());
+        if (sock >= 0) printf(" sock_live=%d", sock_live(sock));
+    }
+    printf("\n");
     return 0;
 }
 """
 
 # nixl-pause's worker (test_nixl_host.py) runs this once libnvsnap_ibv is
-# loaded: NCCL's device, opened through it, and, with REUSE, its file
-# closed behind the library and the number reused by another verbs file.
+# loaded: NCCL's device, opened through it, and, with REUSE, its file closed behind the library and the number
+# reused by another verbs file.
 NIXL_PRE = r"""
 lib = ctypes.CDLL(os.environ["SHIM"], mode=os.RTLD_NOLOAD)
 lib.ibv_get_device_list.restype = ctypes.POINTER(ctypes.c_void_p)
@@ -327,10 +454,48 @@ class RdmaFdReuse(unittest.TestCase):
         self.assertEqual((out["quiesce_ok"], out["quiesce_rdma"]), ("0", "1"),
                          "quiesce did not refuse on the RDMA file: %s" % out)
         self.assertEqual(out["devices_open"], "1", "something was released: %s" % out)
+        # "release" past the checks refuses too, before closing anything.
+        self.assertEqual((out["suspend_ok"], out["suspend_reused"], out["devices_after"]), ("0", "1", "1"), out)
 
     def test_number_reused_after_the_library_closed_it_counts(self):
         out = self.probe("closed")
         self.assertEqual((out["pause_open"], out["mx_pause_ok"], out["quiesce_ok"]), ("1", "0", "0"), out)
+
+    def test_socket_at_nccls_number_refuses_and_stays_open(self):
+        # The app closes NCCL's device file behind the library and gets the
+        # number back for a socket. The checks count NCCL's file (the
+        # library's copy), and "release" refuses before rdma-core closes
+        # the number: the app's socket stays open.
+        out = self.probe("sockreuse")
+        self.assertEqual((out["mx_pause_ok"], out["quiesce_ok"], out["devices_open"]), ("0", "0", "1"), out)
+        self.assertEqual((out["suspend_ok"], out["suspend_reused"], out["devices_after"]), ("0", "1", "1"), out)
+        self.assertEqual(out["sock_live"], "1", "release closed the app's socket: %s" % out)
+
+    def test_socket_at_the_librarys_copy_refuses_and_stays_open(self):
+        # The same at the number of the library's copy of NCCL's file:
+        # the copy is not the library's any more, so NCCL's file cannot be
+        # told; everything refuses, and nothing closes the app's socket.
+        out = self.probe("pinsock")
+        self.assertEqual((out["mx_pause_ok"], out["quiesce_ok"], out["devices_open"]), ("0", "0", "1"), out)
+        self.assertEqual((out["suspend_ok"], out["suspend_reused"], out["devices_after"]), ("0", "1", "1"), out)
+        self.assertEqual(out["sock_live"], "1", "release closed the app's socket: %s" % out)
+
+    def test_close_device_never_closes_a_number_the_library_lost(self):
+        # close_range, then the app's live sockets at the numbers the
+        # library had: ibv_close_device must close none of them.
+        out = self.probe("sockets")
+        self.assertGreaterEqual(int(out["sockets"]), 1, out)
+        self.assertEqual(out["sockets_live"], out["sockets"], "ibv_close_device closed the app's sockets: %s" % out)
+
+    def test_nccl_list_is_a_fixed_table_that_refuses_when_full(self):
+        # gpushare's list of NCCL's files holds 64 entries (4 per device:
+        # 2 files, the library's copy of each). 16 devices fit and pass;
+        # 17 do not fit, and the checks count every file and refuse, with
+        # nothing released (never a truncated list taken as complete).
+        out = self.probe("many:16")
+        self.assertEqual((out["pause_open"], out["mx_pause_ok"], out["quiesce_ok"]), ("0", "1", "1"), out)
+        out = self.probe("many:17")
+        self.assertEqual((out["mx_pause_ok"], out["quiesce_ok"], out["devices_open"]), ("0", "0", "17"), out)
 
     def test_another_file_on_nccls_file_counts(self):
         out = self.probe("dup")
