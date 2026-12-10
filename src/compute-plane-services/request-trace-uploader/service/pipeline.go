@@ -170,7 +170,7 @@ func (u *Uploader) drain(ctx context.Context, began time.Time, extDone <-chan st
 		stopPoll()
 	}
 	for ctx.Err() == nil {
-		roundBegan := u.now()
+		roundBegan := drainRoundStart{wall: time.Now(), policy: u.now()}
 		if waiting && (!time.Now().Before(cutoff) || wait.Err() != nil) {
 			endWait("deadline")
 		}
@@ -247,45 +247,51 @@ func (u *Uploader) drain(ctx context.Context, began time.Time, extDone <-chan st
 	return ctx.Err()
 }
 
-// Wake for a retry, lane or breaker resume between regular rounds. A poll
-// can also release prepared work after this round's delivery has finished.
-func (u *Uploader) drainDelay(deadline, roundBegan time.Time, afterPoll bool) time.Duration {
+// Delivery retries and holds use wall time; the breaker uses the policy
+// clock. Keep both round starts so elapsed wakes compare within one clock.
+type drainRoundStart struct {
+	wall, policy time.Time
+}
+
+// Wake for a retry, lane or breaker resume between regular rounds. A wake
+// that elapsed during this round gets one immediate round; older times do
+// not cause a spin. Polling may also release work after delivery finished.
+func (u *Uploader) drainDelay(deadline time.Time, roundBegan drainRoundStart, afterPoll bool) time.Duration {
 	now := time.Now()
+	remaining := deadline.Sub(now)
 	delay := drainTick
-	if resumeAt := u.policy.Breaker().ResumeAt(); !resumeAt.IsZero() {
-		resume := resumeAt.Sub(u.now())
-		if resume <= 0 && resumeAt.After(roundBegan) {
-			// Intake may have stopped before the breaker expired during
-			// this round. Retry once; an old expiry must not cause a spin.
-			return 0
+	wakeAt := func(at, began, clockNow time.Time) {
+		until := at.Sub(clockNow)
+		if at.IsZero() || until >= remaining {
+			return
 		}
-		if resume > 0 && resume < deadline.Sub(now) {
-			delay = min(delay, resume)
-		}
-	}
-	wakeAt := func(at time.Time) {
-		if at.After(now) {
-			delay = min(delay, at.Sub(now))
+		if until > 0 {
+			delay = min(delay, until)
+		} else if at.After(began) {
+			delay = 0
 		}
 	}
+	wakeAt(u.policy.Breaker().ResumeAt(), roundBegan.policy, u.now())
+	// Held(now) hides a hold that expired during this round. Query at the
+	// round's start to retain its wake, including one that delayed a retry.
 	for _, b := range u.store.Batches() {
 		if b.State == journal.StateRetryWait {
 			at := b.NextRetryAt
-			if hold := u.policy.Held(now, b.Destination); hold.Until.After(at) {
+			if hold := u.policy.Held(roundBegan.wall, b.Destination); hold.Until.After(at) {
 				at = hold.Until
 			}
-			wakeAt(at)
+			wakeAt(at, roundBegan.wall, now)
 		}
 	}
 	for _, seg := range u.store.Segments() {
 		repreparable := seg.State == journal.StatePrepared && seg.Backend == u.name && !reprepareBlocked(seg)
 		for lane, dest := range seg.Destinations {
 			if dest.State == journal.StatePrepared {
-				hold := u.policy.Held(now, lane).Until
+				hold := u.policy.Held(roundBegan.wall, lane).Until
 				if afterPoll && dest.BatchID == "" && (dest.Transport.Policy == u.prepPolicy || repreparable) && !hold.After(now) {
 					return 0
 				}
-				wakeAt(hold)
+				wakeAt(hold, roundBegan.wall, now)
 			}
 		}
 	}

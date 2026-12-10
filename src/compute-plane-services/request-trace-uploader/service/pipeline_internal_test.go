@@ -619,7 +619,7 @@ func TestDrainWakesForBreakerResume(t *testing.T) {
 			if budget == 0 {
 				budget = 2 * time.Second
 			}
-			if got := u.drainDelay(time.Now().Add(budget), policyNow, false); got != tc.want {
+			if got := u.drainDelay(time.Now().Add(budget), drainRoundStart{wall: time.Now(), policy: policyNow}, false); got != tc.want {
 				t.Fatalf("drain delay = %v, want %v", got, tc.want)
 			}
 		})
@@ -844,7 +844,7 @@ func TestDrainConsumesAnElapsedBreakerWakeOnlyOnce(t *testing.T) {
 	policyNow := time.Unix(1000, 0)
 	u.now = func() time.Time { return policyNow }
 	deadline := time.Now().Add(time.Second)
-	if got := u.drainDelay(deadline, policyNow, true); got != drainTick {
+	if got := u.drainDelay(deadline, drainRoundStart{wall: time.Now(), policy: policyNow}, true); got != drainTick {
 		t.Fatalf("closed breaker delay = %v, want normal pacing", got)
 	}
 	for range u.faults.QuarantineTrip {
@@ -852,7 +852,7 @@ func TestDrainConsumesAnElapsedBreakerWakeOnlyOnce(t *testing.T) {
 	}
 	roundBegan := policyNow
 	policyNow = policyNow.Add(2 * time.Millisecond)
-	if got := u.drainDelay(deadline, roundBegan, true); got != 0 {
+	if got := u.drainDelay(deadline, drainRoundStart{wall: time.Now(), policy: roundBegan}, true); got != 0 {
 		t.Fatalf("delay after the breaker expired during the round = %v, want immediate intake", got)
 	}
 	// With no closed file, intake does not touch the breaker. The next
@@ -863,7 +863,7 @@ func TestDrainConsumesAnElapsedBreakerWakeOnlyOnce(t *testing.T) {
 	if u.policy.Breaker().ResumeAt().IsZero() {
 		t.Fatal("fixture must retain an expired breaker without closed work")
 	}
-	if got := u.drainDelay(deadline, policyNow, true); got != drainTick {
+	if got := u.drainDelay(deadline, drainRoundStart{wall: time.Now(), policy: policyNow}, true); got != drainTick {
 		t.Fatalf("delay in the next round = %v, want normal pacing without a busy loop", got)
 	}
 }
@@ -952,5 +952,119 @@ func TestSourceValidationHonorsTheDeadlineWhileHashing(t *testing.T) {
 	defer cancel()
 	if same, err := sameSource(ctx, path, seg); same || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("deadline during hashing = %v, %v; want no match and deadline exceeded", same, err)
+	}
+}
+
+func TestDrainWakesOnceForTimersThatElapsedDuringTheRound(t *testing.T) {
+	for _, source := range []string{"retry", "retry lane hold", "prepared lane hold"} {
+		t.Run(source, func(t *testing.T) {
+			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("ready", 1)).Bytes())
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+			u := newInternalUploader(t, spool, backendtest.NewFake())
+			if err := u.start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.intake(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			seg := u.store.Segments()[0]
+			now := time.Now()
+			roundBegan := now.Add(-time.Second)
+			due := now.Add(-500 * time.Millisecond)
+			if source != "prepared lane hold" {
+				b := journal.Batch{ID: "retry", Backend: u.name, Destination: defaultLane, Members: []journal.Member{{SegmentID: seg.ID, Path: seg.Destinations[defaultLane].Transport.Path}}}
+				if err := u.store.CreateBatch(b); err != nil {
+					t.Fatal(err)
+				}
+				retryAt := due
+				if source == "retry lane hold" {
+					retryAt = roundBegan.Add(-time.Second)
+				}
+				if err := u.store.RetryBatch(b.ID, retryAt, "retryable"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if source != "retry" {
+				u.policy.IsolateLanes([]string{defaultLane, "other"})
+				for _, key := range []string{"one", "two", "three"} {
+					u.policy.Failed(due.Add(-time.Second), u.caps, retry.Failure{Key: key, Lane: defaultLane, Stage: retry.StageSubmit, Fault: backend.Fault{Class: backend.ClassRetryable, Scope: backend.ScopeUnknown, Reason: backend.ReasonUnavailable, RetryAfter: time.Second}})
+				}
+				if hold := u.policy.Held(roundBegan, defaultLane); !hold.Until.Equal(due) {
+					t.Fatalf("hold ended at %v, want %v", hold.Until, due)
+				}
+			}
+			if got := u.drainDelay(now.Add(time.Second), drainRoundStart{wall: roundBegan, policy: roundBegan}, false); got != 0 {
+				t.Errorf("elapsed %s delay = %v, want an immediate round", source, got)
+			}
+			if got := u.drainDelay(now.Add(time.Second), drainRoundStart{wall: now, policy: now}, false); got != drainTick {
+				t.Errorf("old %s delay = %v, want normal pacing", source, got)
+			}
+			if got := u.drainDelay(due, drainRoundStart{wall: roundBegan, policy: roundBegan}, false); got != drainTick {
+				t.Errorf("%s at the deadline delay = %v, want normal pacing", source, got)
+			}
+		})
+	}
+}
+
+func TestDrainResendsARetryThatBecomesDueDuringTheFinalPoll(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("pending", 1)).Bytes())
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("retry", 2)).Bytes())
+	fake := &pollHookBackend{Fake: backendtest.NewFake()}
+	fake.Script(backendtest.SubmitStep{Statuses: []backendtest.StatusStep{{Status: backend.StatusPending}}})
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.DrainQuiet = 0
+	u.cfg.DrainTimeout = time.Second
+	u.cfg.StatusInterval = time.Hour
+	ctx := context.Background()
+	if err := u.start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.takeClosed(ctx); err != nil {
+		t.Fatal(err)
+	}
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 3)).Bytes())
+	if err := u.intake(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, seg := range u.store.Segments() {
+		if seg.Index != 1 {
+			continue
+		}
+		b := journal.Batch{ID: "retry", Backend: u.name, Destination: defaultLane, Members: []journal.Member{{SegmentID: seg.ID, Path: seg.Destinations[defaultLane].Transport.Path}}}
+		if err := u.store.CreateBatch(b); err != nil {
+			t.Fatal(err)
+		}
+		if err := u.store.RetryBatch(b.ID, time.Now().Add(time.Hour), "retryable"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	polls := 0
+	fake.status = func(ctx context.Context, id string) (backend.Status, error) {
+		polls++
+		if polls == 2 {
+			// Make the saved retry due inside the forced final poll without
+			// relying on a sleep to hit its short remaining budget.
+			if err := u.store.ResumeBatch("retry"); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.store.RetryBatch("retry", time.Now(), "retryable"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return fake.Fake.Status(ctx, id)
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
+	defer cancel()
+	_ = u.drain(drainCtx, time.Now(), nil, func() {})
+	if got := fake.SubmitCalls(); got != 2 {
+		t.Fatalf("submits = %d, want the retry delivered after the final poll", got)
+	}
+	if polls != 2 {
+		t.Fatalf("polls = %d, want unchanged initial and final status polls", polls)
+	}
+	if b, _ := u.store.Batch("retry"); b.Receipt == nil {
+		t.Fatal("retry did not persist its new receipt")
 	}
 }
