@@ -2875,11 +2875,11 @@ static const char nixl_py[] =
     "        return True, ('resumed as engine %s, side channel %s:%s, %d request(s) prefilled here'\n"
     "                      % (new_id or kc.engine_id, s.side_channel_host, s.side_channel_port, n))\n"
     "\n"
-    "    # Restored into another pod, only UCX 1.21 and 1.22 read their routes again (see\n"
+    "    # Restored into another pod, only UCX 1.21 to 1.23 read their routes again (see\n"
     "    # ucs_netlink_route_exists in gpushare.c): refuse the pause for another.\n"
     "    def ucx_ok():\n"
-    "        if op == 'pause' and ucx and not ucx.startswith(('1.21.', '1.22.')):\n"
-    "            raise RuntimeError('UCX %s is not 1.21 or 1.22: restored into another pod, it would keep the old '\n"
+    "        if op == 'pause' and ucx and not ucx.startswith(('1.21.', '1.22.', '1.23.')):\n"
+    "            raise RuntimeError('UCX %s is not 1.21, 1.22 or 1.23: restored into another pod, it would keep the old '\n"
     "                               'pod\\'s routes, and NIXL would reach no peer' % ucx)\n"
     "        return ', UCX ' + ucx if op == 'pause' and ucx else ''\n"
     "\n"
@@ -3150,14 +3150,17 @@ static int find_exporter(const char *req, int fd, unsigned long long *key, int *
  * in UCX 1.22) and never again. A process restored into another pod keeps
  * the old pod's table, in which the new pod's interfaces have no routes, so
  * UCX finds no device that reaches anything (NIXL: NIXL_ERR_BACKEND). UCX's
- * RoCE transport calls the three functions below in libucs through the
+ * RoCE and TCP transports call the functions below in libucs through the
  * dynamic linker, so they are defined here: while the process is in the
  * network namespace it was in at the first call (when UCX read its table),
  * they call UCX's; in another one, they read the routes again on each call
  * and match them as UCX does: every table (policy rules, as in pods whose
  * RoCE interfaces have their own tables, are ignored), longest prefix on the
- * interface. Only for UCX 1.21 and 1.22, whose signatures these are; other
- * versions keep UCX's table. */
+ * interface. Only for UCX 1.21, 1.22 and 1.23, whose signatures these are;
+ * other versions keep UCX's table. 1.23 replaced ucs_netlink_is_best_route
+ * with ucs_netlink_route_matches (a relaxed mode that accepts any route
+ * but a default one) and added ucs_netlink_foreach_route; the others are
+ * unchanged. */
 
 struct ucx_find { const char *stem; char path[512]; };
 
@@ -3202,12 +3205,13 @@ static int ucx_loaded(void)
     return 1;
 }
 
-/* UCX 1.21 and 1.22: ucs_netlink_route_exists and ucs_netlink_is_best_route
- * are the same in both (1.22 adds ucs_netlink_get_local_route_ndev_index,
- * which 1.21's transports never call). */
+/* UCX 1.21 to 1.23: ucs_netlink_route_exists is the same in all three
+ * (1.22 adds ucs_netlink_get_local_route_ndev_index, which 1.21's
+ * transports never call; 1.23 replaces ucs_netlink_is_best_route, see
+ * above). */
 static int ucx_routes_known(void)
 {
-    return ucx_loaded() && ucx_ver[0] == 1 && (ucx_ver[1] == 21 || ucx_ver[1] == 22);
+    return ucx_loaded() && ucx_ver[0] == 1 && ucx_ver[1] >= 21 && ucx_ver[1] <= 23;
 }
 
 static unsigned long first_netns;
@@ -3226,7 +3230,7 @@ static int kernel_routes(void)
     int k = ucx_routes_known();
     if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST)) {
         if (k) logf_("network namespace changed since UCX read its routes: UCX route checks read the routes again");
-        else logf_("network namespace changed since UCX read its routes, but UCX %u.%u.%u is not 1.21 or 1.22: "
+        else logf_("network namespace changed since UCX read its routes, but UCX %u.%u.%u is not 1.21, 1.22 or 1.23: "
                    "UCX keeps the old routes, and RoCE peers may look unreachable", ucx_ver[0], ucx_ver[1], ucx_ver[2]);
     }
     return k;
@@ -3281,38 +3285,47 @@ static int rt_dump(int fam, void (*each)(const struct rt *, void *), void *arg)
     return k >= 0 && intr ? RT_DUMP_INTR : k;
 }
 
-struct rt_match { const unsigned char *a; int bits, oif, type, best, dev; };
+struct rt_match { const unsigned char *a; int bits, oif, type, best, dev, all; };
 
+/* Of the routes of type TYPE (any when 0) that hold the address: the
+ * longest prefix out of interface OIF (any when < 0) in BEST, its
+ * interface in DEV, and the longest out of any interface in ALL. */
 static void rt_match(const struct rt *e, void *arg)
 {
     struct rt_match *q = arg;
     int full = e->len / 8, rem = e->len % 8;
-    if ((q->oif >= 0 && e->oif != q->oif) || (q->type && e->type != q->type) || e->len > q->bits || e->len <= q->best)
-        return;
+    if ((q->type && e->type != q->type) || e->len > q->bits || (e->len <= q->best && e->len <= q->all)) return;
     if (memcmp(q->a, e->dst, full) || (rem && ((q->a[full] ^ e->dst[full]) & (0xff << (8 - rem)) & 0xff))) return;
-    q->best = e->len;
-    q->dev = e->oif;
+    if (e->len > q->all) q->all = e->len;
+    if ((q->oif < 0 || e->oif == q->oif) && e->len > q->best) {
+        q->best = e->len;
+        q->dev = e->oif;
+    }
 }
 
 /* The longest prefix among the routes that hold SA, out of interface OIF
- * (any when < 0) and of type TYPE (any when 0); its interface in *DEV.
- * -1 if none, or if every dump was interrupted (read up to 3 times: a
- * partial one could miss the longer prefix and name the wrong interface). */
-static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev)
+ * (any when < 0) and of type TYPE (any when 0); its interface in *DEV, and
+ * in *ALL (when not NULL) the longest out of any interface, from the same
+ * dump (two dumps could each see different tables). -1 if none, or if
+ * every dump was interrupted (read up to 3 times: a partial one could miss
+ * the longer prefix and name the wrong interface). */
+static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev, int *all)
 {
     struct rt_match q = {
         sa->sa_family == AF_INET ? (const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr
         : sa->sa_family == AF_INET6 ? (const unsigned char *)&((const struct sockaddr_in6 *)sa)->sin6_addr
         : NULL,
-        sa->sa_family == AF_INET ? 32 : 128, oif, type, -1, -1 };
+        sa->sa_family == AF_INET ? 32 : 128, oif, type, -1, -1, -1 };
+    if (all) *all = -1;
     if (!q.a) return -1;
     int k = RT_DUMP_INTR;
     for (int i = 0; i < 3 && k == RT_DUMP_INTR; i++) {
-        q.best = q.dev = -1;
+        q.best = q.dev = q.all = -1;
         k = rt_dump(sa->sa_family, rt_match, &q);
     }
     if (k < 0) return -1;
     if (q.best >= 0) *dev = q.dev;
+    if (all) *all = q.all;
     return q.best;
 }
 
@@ -3324,7 +3337,7 @@ int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int
         if (!real) real = (int (*)(int, const struct sockaddr *, int *))ucx_sym("libucs", __func__);
         return real ? real(if_index, sa_remote, netmask_len_p) : 0;
     }
-    len = rt_len(sa_remote, if_index, 0, &dev);
+    len = rt_len(sa_remote, if_index, 0, &dev, NULL);
     if (netmask_len_p) *netmask_len_p = len;
     return len > -1;
 }
@@ -3337,8 +3350,77 @@ int ucs_netlink_is_best_route(int if_index, const struct sockaddr *sa_remote)
         if (!real) real = (int (*)(int, const struct sockaddr *))ucx_sym("libucs", __func__);
         return real ? real(if_index, sa_remote) : 0;
     }
-    len = rt_len(sa_remote, if_index, 0, &dev);
-    return len > -1 && rt_len(sa_remote, -1, 0, &dev) == len;
+    int all;
+    len = rt_len(sa_remote, if_index, 0, &dev, &all);
+    return len > -1 && all == len;
+}
+
+/* UCX 1.23: ROUTE_CHECK 1 (UCS_NETLINK_ROUTE_CHECK_RELAXED) accepts any
+ * route to SA_REMOTE out of IF_INDEX but a default one; otherwise, and for
+ * a default route, only the longest prefix among every interface's. */
+int ucs_netlink_route_matches(int if_index, const struct sockaddr *sa_remote, int route_check)
+{
+    static int (*real)(int, const struct sockaddr *, int);
+    int len, dev;
+    if (!kernel_routes()) {
+        if (!real) real = (int (*)(int, const struct sockaddr *, int))ucx_sym("libucs", __func__);
+        return real ? real(if_index, sa_remote, route_check) : 0;
+    }
+    int all;
+    len = rt_len(sa_remote, if_index, 0, &dev, &all);
+    if (len < 0) return 0;
+    if (route_check == 1 && len > 0) return 1;
+    return all == len;
+}
+
+struct rt_list { int oif, n, cap; struct rt *v; };
+
+static void rt_keep(const struct rt *e, void *arg)
+{
+    struct rt_list *l = arg;
+    if (e->oif != l->oif || l->n < 0) return;
+    if (l->n == l->cap) {
+        struct rt *v = realloc(l->v, (size_t)(l->cap ? l->cap * 2 : 16) * sizeof(*v));
+        if (!v) { l->n = -1; return; }
+        l->v = v, l->cap = l->cap ? l->cap * 2 : 16;
+    }
+    l->v[l->n++] = *e;
+}
+
+/* UCX 1.23: CB for each route out of IF_INDEX, IPv4 then IPv6, from every
+ * table: with its destination (the family's zero address for a default
+ * route), prefix length and type. Read in full first (up to 3 times, as
+ * rt_len): an interrupted or failed dump calls CB for no route. */
+void ucs_netlink_foreach_route(int if_index, void (*cb)(const struct sockaddr *, unsigned, uint8_t, void *),
+                               void *arg)
+{
+    static void (*real)(int, void (*)(const struct sockaddr *, unsigned, uint8_t, void *), void *);
+    if (!kernel_routes()) {
+        if (!real)
+            real = (void (*)(int, void (*)(const struct sockaddr *, unsigned, uint8_t, void *), void *))ucx_sym(
+                "libucs", __func__);
+        if (real) real(if_index, cb, arg);
+        return;
+    }
+    struct rt_list l = { if_index, 0, 0, NULL };
+    static const int fams[] = { AF_INET, AF_INET6 };
+    for (int f = 0; f < 2 && l.n >= 0; f++) {
+        int start = l.n, k = RT_DUMP_INTR;
+        for (int i = 0; i < 3 && k == RT_DUMP_INTR; i++) {
+            l.n = start;
+            k = rt_dump(fams[f], rt_keep, &l);
+        }
+        if (k < 0) l.n = -1;
+    }
+    for (int i = 0; i < l.n; i++) {
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
+        ss.ss_family = (sa_family_t)l.v[i].family;
+        if (l.v[i].family == AF_INET) memcpy(&((struct sockaddr_in *)&ss)->sin_addr, l.v[i].dst, 4);
+        else memcpy(&((struct sockaddr_in6 *)&ss)->sin6_addr, l.v[i].dst, 16);
+        cb((const struct sockaddr *)&ss, (unsigned)l.v[i].len, (uint8_t)l.v[i].type, arg);
+    }
+    free(l.v);
 }
 
 int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
@@ -3349,7 +3431,7 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
         if (!real) real = (int (*)(const struct sockaddr *))ucx_sym("libucs", __func__);
         return real ? real(sa_remote) : -1;
     }
-    return rt_len(sa_remote, -1, RTN_LOCAL, &dev) > -1 ? dev : -1;
+    return rt_len(sa_remote, -1, RTN_LOCAL, &dev, NULL) > -1 ? dev : -1;
 }
 
 /* ── Wrappers ─────────────────────────────────────────────────────────── */
