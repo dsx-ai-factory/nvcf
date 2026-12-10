@@ -111,7 +111,8 @@ record's own schema version (`modelcache.SharingSchema`, independent of the rule
 manifest an earlier rule judged was written by that rule's build), once the key has a generation. At start, before it reconciles the sources, it judges
 every key with no servable generation whose parameters are recorded, exactly as a pod of the key would
 (`restampAtStart`), and registers the node for each key that then has one: no pod of the key needs to run on the node
-before peers can fetch it (`TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod`). A key with no recorded
+before peers can fetch it (`TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod`). A judging at start that hits an I/O
+error is tried again on every tick until one ends without it (`TestModelCacheRetriesAStartJudgingAfterAnIOError`). A key with no recorded
 parameters (a copy from a build that recorded none) waits for a pod of its key: judging it as varying by pod without
 its model directory would pass a tree whose model lies elsewhere, and the written verdict is never judged again
 (`TestModelCacheLeavesACopyWithoutRecordedParametersForItsPod`). A
@@ -360,6 +361,7 @@ Assumptions, and how each is checked:
 | V: a `.sharing` record an earlier rule version's build wrote is read by the next one | V: host tests `TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod` (record rewritten to the earlier rule), `TestSharingRecordRoundTrips` (this build) | `go test ./internal/agent -run AtStart`; `go test ./internal/modelcache -run SharingRecord` |
 | V: no build in the field writes `.sharing` in another shape | V: `.sharing` first appears in this branch's local commits (`git log -S'".sharing"'`); ct4 runs int15t-trt2, which has none; int15v3 is deployed nowhere (per the coordinator, not checked on a cluster) | `git log -S'".sharing"' -- src/compute-plane-services/nvsnap` |
 | U: copies from builds before this one (no `.sharing`) cost one extra registry download per key that a peer needs before a pod of the key runs on the holding node | U: by design (left for a pod of the key); not measured on a cluster | after the upgrade, count `source="ngc"` inits per model (`ModelCacheSourceInits`) |
+| V: a zero statx birth time is taken as none, and with none MarkLinks marks the whole group unless a marked link is beside it | V: host tests `TestBirthTakesAZeroBirthTimeAsUnknown`, `TestMarkLinksWithoutBirthTimes*` (birth stubbed; this build) | `go test ./internal/modelcache -run 'Birth'` |
 | V: writers of a key's `.family` running at once never fail each other | V: host test `TestConcurrentFamilyWritersDoNotCollide` (this build) | `go test ./internal/modelcache -run ConcurrentFamily` |
 | U: the restore wait drops from ~10 min to the seed time | unverified (no cluster run of this build) | time the frontend placeholder's init on a restore with the workers' copy on the node |
 | U: seeds clone on XFS with reflink or btrfs | unverified | `filefrag -v` on a seeded shard and its cache copy (shared extents) |
