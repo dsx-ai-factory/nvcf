@@ -17,6 +17,9 @@ set -euo pipefail
 namespaces=(cassandra-system nats-system nvcf api-keys ess sis vault-system
             nvca-operator nvca-system nvcf-backend)
 
+# A variable the caller exported keeps that attribute when assigned here, so
+# clear the ones that will hold the password before using them.
+unset password auth docker_config
 registry_user="${REGISTRY_USER:-\$oauthtoken}"
 registry="${REGISTRY:-nvcr.io}"
 password="${REGISTRY_PASSWORD:-}"
