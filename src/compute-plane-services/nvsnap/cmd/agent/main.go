@@ -537,9 +537,10 @@ func parseDurationEnv(key string) time.Duration {
 	return 0
 }
 
-// configurePodHolds sets where holds are recorded, and the hold
-// directories of earlier checkpoint directories, from the chart's env.
+// configurePodHolds sets where the records startup recovery reads are
+// kept (pod holds, capture markers), and the earlier checkpoint
+// directories, from the chart's env.
 func configurePodHolds(cfg *agent.Config, getenv func(string) string, log *logrus.Entry) {
-	cfg.PodHoldDir, cfg.PreviousPodHoldDirs = agent.PodHoldDirs(
-		getenv("NVSNAP_POD_HOLD_DIR"), getenv("NVSNAP_PREVIOUS_POD_HOLD_DIRS"), log)
+	cfg.RecordDir, cfg.PreviousCheckpointDirs = agent.RecordDirs(
+		getenv("NVSNAP_RECORD_DIR"), getenv("NVSNAP_PREVIOUS_CHECKPOINT_DIRS"), log)
 }

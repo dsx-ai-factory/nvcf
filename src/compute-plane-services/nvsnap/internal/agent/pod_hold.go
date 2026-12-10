@@ -338,37 +338,11 @@ func retryThaw(record holdRecord, dirs []string, log *logrus.Entry) {
 }
 
 // holdRecordDir is where this run records its holds.
-func (a *Agent) holdRecordDir() string {
-	if a.config.PodHoldDir != "" {
-		return a.config.PodHoldDir
-	}
-	return filepath.Join(a.config.CheckpointDir, ".pod-holds")
-}
+func (a *Agent) holdRecordDir() string { return a.recordDirs(podHoldRecords)[0] }
 
-// holdRecordDirsToRecover lists every directory an earlier run may have
-// recorded a hold in: this run's own first, then the one under the
-// checkpoint directory (agents before PodHoldDir), then those of earlier
-// checkpoint directories. A data root move must not hide a frozen pod.
-func (a *Agent) holdRecordDirsToRecover() []string {
-	var dirs []string
-	add := func(d string) {
-		if d == "" {
-			return
-		}
-		for _, x := range dirs {
-			if filepath.Clean(x) == filepath.Clean(d) {
-				return
-			}
-		}
-		dirs = append(dirs, d)
-	}
-	add(a.holdRecordDir())
-	add(filepath.Join(a.config.CheckpointDir, ".pod-holds"))
-	for _, d := range a.config.PreviousPodHoldDirs {
-		add(d)
-	}
-	return dirs
-}
+// holdRecordDirsToRecover lists every directory a hold may be recorded in
+// (recordDirs). A data root move must not hide a frozen pod.
+func (a *Agent) holdRecordDirsToRecover() []string { return a.recordDirs(podHoldRecords) }
 
 // holdRecordPath is the record of hold key: in holdRecordDir, and also in
 // every other directory an agent may recover from: under the checkpoint
@@ -379,11 +353,7 @@ func (a *Agent) holdRecordPath(key string) holdRecord {
 }
 
 func (a *Agent) holdRecordFor(name string) holdRecord {
-	var r holdRecord
-	for _, d := range a.holdRecordDirsToRecover() {
-		r = append(r, filepath.Join(d, name))
-	}
-	return r
+	return holdRecord(a.recordPaths(podHoldRecords, name))
 }
 
 // holdRecord is a hold's record files: the primary, then the copies for
@@ -422,32 +392,11 @@ func (r holdRecord) remove() {
 }
 
 func writeHoldRecord(path string, dirs []string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
 	b, err := json.Marshal(dirs)
 	if err != nil {
 		return err
 	}
-	// Replaced atomically: a write cut short never leaves an empty record.
-	f, err := os.CreateTemp(filepath.Dir(path), ".hold-*")
-	if err != nil {
-		return err
-	}
-	_, werr := f.Write(b)
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr == nil {
-		werr = os.Chmod(f.Name(), 0o644)
-	}
-	if werr == nil {
-		werr = os.Rename(f.Name(), path)
-	}
-	if werr != nil {
-		_ = os.Remove(f.Name())
-	}
-	return werr
+	return writeRecordFile(path, b)
 }
 
 // recoverPodHolds thaws the pods an earlier run of the agent held: their
@@ -533,36 +482,4 @@ func thawAfterDump(cg string, record holdRecord, log *logrus.Entry) {
 		return
 	}
 	record.remove()
-}
-
-// PodHoldDirs resolves Config.PodHoldDir and Config.PreviousPodHoldDirs
-// from the chart's settings. holdDir (NVSNAP_POD_HOLD_DIR) is used only
-// when it is an existing directory, the host mount the chart makes: a
-// record written into the container's own filesystem would not outlive a
-// restart, so without the mount holds stay under the checkpoint directory.
-// previous (NVSNAP_PREVIOUS_POD_HOLD_DIRS) is a comma-separated list of
-// the agent's mounts of the .pod-holds of earlier checkpoint directories,
-// read-write: every hold is recorded there too. One not mounted is skipped.
-func PodHoldDirs(holdDir, previous string, log *logrus.Entry) (string, []string) {
-	mounted := func(d string) bool {
-		fi, err := os.Stat(d)
-		return err == nil && fi.IsDir()
-	}
-	if holdDir != "" && !mounted(holdDir) {
-		log.WithField("dir", holdDir).Error("pod hold: the hold directory is not mounted; recording holds under the checkpoint directory")
-		holdDir = ""
-	}
-	var prev []string
-	for _, p := range strings.Split(previous, ",") {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
-		}
-		if !filepath.IsAbs(p) || !mounted(p) {
-			log.WithField("dir", p).Error("pod hold: an earlier checkpoint directory's hold records are not mounted; an agent rolled back to it will not see new holds")
-			continue
-		}
-		prev = append(prev, filepath.Clean(p))
-	}
-	return holdDir, prev
 }

@@ -298,19 +298,23 @@ Pods admitted after the upgrade keep their gpushare store under the new
 checkpoint directory until recreated; recreate them after the rollback so
 the previous agent captures them from its own directory.
 
-**Frozen pods across a move or rollback.** A capture freezes its pods and
-records the hold, so that the next run of the agent thaws them if the agent
-stops mid-capture. The record is kept in `/run/nvsnap/pod-holds` on the
-host, outside every data root, and is copied under the current checkpoint
-directory and under each earlier one: the previous chart default
-`/var/lib/containerd/nvsnap-checkpoints`, plus any you list in
-`agent.previousCheckpointDirs`. The chart mounts each earlier directory's
-`.pod-holds` read-write into the agent (creating it if absent). A hold is
-taken only when every copy is written. An agent of any version, rolled
-back to any of these checkpoint directories, therefore finds the record
-and thaws the pod; the agent of this release reads them all at startup.
-List in `agent.previousCheckpointDirs` every checkpoint directory a
-previous release used.
+**Interrupted captures across a move or rollback.** The agent keeps records
+of what a restart may cut short, so that the next run of the agent finishes
+or undoes it:
+- pods frozen for a capture (thawed);
+- a dump that stopped a pod (the pod is deleted, for its controller to replace);
+- what it restored into each pod (a placeholder whose engine died is disposed of).
+
+The records are kept in `/run/nvsnap` on the host, outside every data root.
+They are copied under the current checkpoint directory and under each
+earlier one: the previous chart default `/var/lib/containerd/nvsnap-checkpoints`,
+plus any you list in `agent.previousCheckpointDirs`. The chart mounts each
+earlier directory read-write into the agent (creating it if absent), and a
+record counts only when every copy is written. So an agent of any version,
+rolled back to any of these directories, finds the records, and this
+release's agent reads them all at startup. List in
+`agent.previousCheckpointDirs` every checkpoint directory a previous
+release used.
 
 ## Upgrade
 

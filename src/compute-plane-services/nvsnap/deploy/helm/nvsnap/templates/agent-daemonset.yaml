@@ -399,20 +399,21 @@ spec:
               value: {{ .Values.agent.hostPaths.containerdStorage | quote }}
             - name: NVSNAP_ALLOW_DATA_ON_IMAGE_FS
               value: {{ .Values.agent.allowDataOnImageFs | default false | toString | quote }}
-            # Pod holds (a capture's frozen pods) are recorded in a host
-            # directory no data root move can hide, and also under every
-            # earlier checkpoint directory (the previous chart default plus
+            # Records startup recovery reads (pod holds, capture markers,
+            # restore records) are kept in a host directory no data root
+            # change can hide, and also under every earlier checkpoint
+            # directory (the previous chart default plus
             # agent.previousCheckpointDirs), the only place an agent rolled
             # back to one of them looks. Env, not flags, so an older image
             # ignores them.
-            - name: NVSNAP_POD_HOLD_DIR
-              value: /run/nvsnap/pod-holds
-            {{- $prevHolds := list }}
+            - name: NVSNAP_RECORD_DIR
+              value: /run/nvsnap
+            {{- $prevDirs := list }}
             {{- range $i, $d := splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
-            {{- if $d }}{{ $prevHolds = append $prevHolds (printf "/var/lib/nvsnap/previous-pod-holds/%d" $i) }}{{ end }}
+            {{- if $d }}{{ $prevDirs = append $prevDirs (printf "/var/lib/nvsnap/previous-checkpoints/%d" $i) }}{{ end }}
             {{- end }}
-            - name: NVSNAP_PREVIOUS_POD_HOLD_DIRS
-              value: {{ $prevHolds | join "," | quote }}
+            - name: NVSNAP_PREVIOUS_CHECKPOINT_DIRS
+              value: {{ $prevDirs | join "," | quote }}
             - name: PATH
               value: "/criu-bundle:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
             {{- $method := .Values.agent.captureMethod | default "cachedir" }}
@@ -467,12 +468,12 @@ spec:
               mountPropagation: Bidirectional
             - name: checkpoints
               mountPath: /var/lib/nvsnap/checkpoints
-            - name: pod-holds
-              mountPath: /run/nvsnap/pod-holds
+            - name: nvsnap-records
+              mountPath: /run/nvsnap
             {{- range $i, $d := splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
             {{- if $d }}
-            - name: pod-holds-previous-{{ $i }}
-              mountPath: /var/lib/nvsnap/previous-pod-holds/{{ $i }}
+            - name: previous-checkpoints-{{ $i }}
+              mountPath: /var/lib/nvsnap/previous-checkpoints/{{ $i }}
             {{- end }}
             {{- end }}
             {{- if .Values.agent.podCacheDir }}
@@ -623,19 +624,19 @@ spec:
           hostPath:
             path: {{ include "nvsnap.agent.checkpointsPath" . }}
             type: DirectoryOrCreate
-        # Pod hold records: tmpfs on the host, so they last exactly as long
-        # as a freeze can (until reboot), wherever the data root is.
-        - name: pod-holds
+        # Recovery records: tmpfs on the host, so they last exactly as long
+        # as what they record can (until reboot), wherever the data root is.
+        - name: nvsnap-records
           hostPath:
-            path: /run/nvsnap/pod-holds
+            path: /run/nvsnap
             type: DirectoryOrCreate
-        # The hold records under each earlier checkpoint directory, for an
-        # agent rolled back to it (the kubelet resolves host symlinks).
+        # Earlier checkpoint directories, for the records an agent rolled
+        # back to one of them reads (the kubelet resolves host symlinks).
         {{- range $i, $d := splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
         {{- if $d }}
-        - name: pod-holds-previous-{{ $i }}
+        - name: previous-checkpoints-{{ $i }}
           hostPath:
-            path: {{ $d }}/.pod-holds
+            path: {{ $d }}
             type: DirectoryOrCreate
         {{- end }}
         {{- end }}

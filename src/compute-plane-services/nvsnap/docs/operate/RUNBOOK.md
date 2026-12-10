@@ -243,7 +243,9 @@ Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
 nvsnap record shows an entry there unused. Remove an entry by hand only after these checks.
 
 1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system get pod -o wide` shows the agent on
-   the node, and no longer mounts the old directory.
+   the node. The agent still mounts each earlier checkpoint directory (the previous chart default and
+   `agent.previousCheckpointDirs`) for its recovery records: keep that directory itself and its `.pod-holds`,
+   `.capturing` and `.restored`, and remove only other entries.
 2. **Reject symlinked paths.** In a node shell
    (`kubectl debug node/<node> -it --profile=sysadmin --image=<registry>/nvsnap-agent:<tag> -- sh`, the agent image
    from your registry as in INSTALL; host at `/host`), run `readlink -f /host<path>`. It must print `/host<path>`

@@ -38,6 +38,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -124,10 +125,18 @@ type MountDev struct {
 	Dev   uint64
 }
 
-// runtimeChildren lists a runtime root's entries; a missing root has none.
+// runtimeWalkDepth is how deep the guard walks a runtime root, resolving
+// symlinks at each level: the runtime's own layout, down to a layer
+// (containerd: <plugin>/snapshots/<id>/fs; CRI-O: overlay/<id>/diff). Below
+// that is image content, whose symlinks are the image's, not storage.
+// Deeper mounts are found in the mount table.
+const runtimeWalkDepth = 4
+
+// runtimeChildren lists a directory's entries; a missing directory, or a
+// file, has none.
 func runtimeChildren(dir string) ([]string, error) {
 	ents, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil, nil
 	}
 	if err != nil {
@@ -245,45 +254,53 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 			if _, ok := imageDev[dev]; !ok {
 				imageDev[dev] = p
 			}
-			// Its entries too: a content store or snapshotter mounted
-			// from another disk is image storage, whatever the root's
-			// own device. nvsnap-* entries are nvsnap's, not the runtime's.
-			kids, kerr := children(host(p))
-			if kerr != nil {
-				problems = append(problems, fmt.Sprintf("image storage %s: list: %v", p, kerr))
-			}
-			for _, k := range kids {
-				if strings.HasPrefix(k, "nvsnap-") {
-					continue
-				}
-				kp := filepath.Join(p, k)
-				kd, kerr := stat(host(kp))
-				switch {
-				case kerr == nil:
-					if _, ok := imageDev[kd]; !ok {
-						imageDev[kd] = kp
-					}
-				case errors.Is(kerr, fs.ErrNotExist):
-				default:
-					problems = append(problems, fmt.Sprintf("image storage %s: %v", kp, kerr))
-				}
-			}
-			// And every mount under it, at any depth (a snapshots/ two
-			// levels down mounted from another disk), outside nvsnap-*.
+			// Its entries too, at every depth of the runtime's own layout
+			// (runtimeWalkDepth): a content store, a snapshotter, or its
+			// snapshots/ mounted from another disk, or a symlink to one, is
+			// image storage, whatever the root's own device. Each path is
+			// resolved as the host resolves it. nvsnap-* entries of the
+			// root are nvsnap's, not the runtime's.
 			if merr != nil {
 				problems = append(problems, fmt.Sprintf("image storage %s: mount table: %v", p, merr))
 			}
-			// A child that is a symlink out of the root (resolved as the
-			// host would) is scanned at its target.
 			roots := []string{filepath.Clean(host(p))}
-			for _, k := range kids {
-				if strings.HasPrefix(k, "nvsnap-") {
-					continue
+			var walk func(dir string, depth int)
+			walk = func(dir string, depth int) {
+				kids, kerr := children(host(dir))
+				if kerr != nil && !errors.Is(kerr, fs.ErrNotExist) {
+					problems = append(problems, fmt.Sprintf("image storage %s: list: %v", dir, kerr))
 				}
-				if r := filepath.Clean(host(filepath.Join(p, k))); !pathWithin(r, roots[0]) {
-					roots = append(roots, r)
+				for _, k := range kids {
+					if depth == 1 && strings.HasPrefix(k, "nvsnap-") {
+						continue
+					}
+					kp := filepath.Join(dir, k)
+					r := filepath.Clean(host(kp))
+					kd, kerr := stat(r)
+					switch {
+					case kerr == nil:
+						if _, ok := imageDev[kd]; !ok {
+							imageDev[kd] = kp
+						}
+					case errors.Is(kerr, fs.ErrNotExist):
+						continue // gone meanwhile (a snapshot removed)
+					default:
+						problems = append(problems, fmt.Sprintf("image storage %s: %v", kp, kerr))
+						continue
+					}
+					// A symlink out of the root: the mounts below its
+					// target are scanned too.
+					if !pathWithin(r, roots[0]) && !slices.Contains(roots, r) {
+						roots = append(roots, r)
+					}
+					if depth < runtimeWalkDepth {
+						walk(kp, depth+1)
+					}
 				}
 			}
+			walk(p, 1)
+			// And every mount under it, at any depth (a snapshots/ two
+			// levels down mounted from another disk), outside nvsnap-*.
 			for i, root := range roots {
 				for _, m := range mounts {
 					rel, err := filepath.Rel(root, m.Point)

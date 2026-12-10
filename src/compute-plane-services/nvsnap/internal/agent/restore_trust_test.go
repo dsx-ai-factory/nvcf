@@ -307,3 +307,39 @@ func TestSweepRestoreRecords(t *testing.T) {
 		t.Error("the record of a pod gone was kept")
 	}
 }
+
+// The record of a lone restore (which the restored-pod watch needs to
+// dispose of a placeholder whose engine died, or whose failure is
+// recorded) survives a checkpoint root change, forward and back.
+func TestRestoreRecordsAfterTheRootChanged(t *testing.T) {
+	rec := restoreRecord{Checkpoint: "t0", Container: "engine", Namespace: "ns", Pod: "p", Failed: true}
+	for _, tc := range []struct {
+		name          string
+		before, after func(state, r1, r2 string) Config
+	}{
+		{"older agent, then a new root", func(_, r1, _ string) Config { return Config{CheckpointDir: r1} },
+			func(state, r1, r2 string) Config {
+				return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+			}},
+		{"rolled back to the old root and image", func(state, r1, r2 string) Config {
+			return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+		}, func(_, r1, _ string) Config { return Config{CheckpointDir: r1} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+			before := &criuAutoRestorer{a: &Agent{config: tc.before(state, r1, r2)}}
+			if err := before.recordRestore("uid-1", rec); err != nil {
+				t.Fatal(err)
+			}
+			after := &criuAutoRestorer{a: &Agent{config: tc.after(state, r1, r2)}}
+			got, ok := after.restoredRecordOf("uid-1")
+			if !ok || got != rec {
+				t.Fatalf("restore record after the root change = %+v, %v; want %+v", got, ok, rec)
+			}
+			after.dropRestoreRecord("uid-1")
+			if _, ok := after.restoredRecordOf("uid-1"); ok {
+				t.Error("a dropped record still reads")
+			}
+		})
+	}
+}

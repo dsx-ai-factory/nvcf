@@ -9,8 +9,8 @@ package agent
 // which replaces it. An agent that stops mid-dump (a rollout, a crash)
 // does neither, and the pod may read Ready while it serves nothing.
 //
-// So each dump leaves a marker on the node, in the agent's checkpoint
-// directory, until it ends; and so does each restore, which changes its
+// So each dump leaves a marker on the node until it ends, a recovery
+// record (recovery_records.go) that no data root change can hide; and so does each restore, which changes its
 // placeholder from the CRIU restore until the GPU resume. A marker that
 // outlives the agent's run names a pod the agent may have left stopped or
 // half restored: the next run deletes it, so its controller replaces it. A group capture also recovers through its
@@ -43,7 +43,8 @@ type captureMarker struct {
 // validPodUID is the shape of a pod uid, which names the marker's file.
 var validPodUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
-func (a *Agent) captureMarkerDir() string { return filepath.Join(a.config.CheckpointDir, ".capturing") }
+// captureMarkerDir is where this run writes its markers first.
+func (a *Agent) captureMarkerDir() string { return a.recordDirs(captureMarkers)[0] }
 
 // markCapturing records that a dump is about to stop pod m. The returned
 // func removes the record, once the dump has ended.
@@ -51,18 +52,25 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 	if !validPodUID.MatchString(m.UID) {
 		return nil, fmt.Errorf("capture marker: invalid pod uid %q", m.UID)
 	}
-	if err := os.MkdirAll(a.captureMarkerDir(), 0o755); err != nil {
-		return nil, fmt.Errorf("capture marker: %w", err)
-	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
 	}
-	p := filepath.Join(a.captureMarkerDir(), m.UID+".json")
-	if err := os.WriteFile(p, b, 0o644); err != nil { //nolint:gosec // a pod's name, read back by the agent
-		return nil, fmt.Errorf("capture marker: %w", err)
+	// Every copy, or no dump: a marker an agent rolled back to cannot see
+	// would leave the pod stopped.
+	paths := a.recordPaths(captureMarkers, m.UID+".json")
+	removeAll := func() {
+		for _, p := range paths {
+			_ = os.Remove(p)
+		}
 	}
-	return func() { _ = os.Remove(p) }, nil
+	for _, p := range paths {
+		if err := writeRecordFile(p, b); err != nil {
+			removeAll()
+			return nil, fmt.Errorf("capture marker: %w", err)
+		}
+	}
+	return removeAll, nil
 }
 
 // recoverInterruptedSources deletes the pods an earlier run of the agent
@@ -78,38 +86,49 @@ func (a *Agent) recoverInterruptedSources(ctx context.Context, log *logrus.Entry
 // recoverInterruptedSourcesOnce is one pass of recoverInterruptedSources;
 // it reports whether every marker was handled.
 func (a *Agent) recoverInterruptedSourcesOnce(ctx context.Context, log *logrus.Entry) bool {
-	entries, err := os.ReadDir(a.captureMarkerDir())
-	if err != nil {
-		return true
-	}
 	done := true
-	for _, e := range entries {
-		p := filepath.Join(a.captureMarkerDir(), e.Name())
-		var m captureMarker
-		b, rerr := os.ReadFile(p)
-		if rerr != nil || json.Unmarshal(b, &m) != nil || !validPodUID.MatchString(m.UID) || m.UID+".json" != e.Name() {
-			log.WithField("marker", e.Name()).Warn("capture marker: unreadable; removing it")
+	handled := map[string]bool{}
+	for _, dir := range a.recordDirs(captureMarkers) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if handled[e.Name()] {
+				continue // a copy of a marker read in an earlier directory
+			}
+			p := filepath.Join(dir, e.Name())
+			var m captureMarker
+			b, rerr := os.ReadFile(p)
+			if rerr != nil || json.Unmarshal(b, &m) != nil || !validPodUID.MatchString(m.UID) || m.UID+".json" != e.Name() {
+				// Only this copy: another may still read.
+				log.WithField("marker", p).Warn("capture marker: unreadable; removing it")
+				_ = os.Remove(p)
+				continue
+			}
+			handled[e.Name()] = true
+			if a.kubeClient == nil {
+				done = false
+				continue
+			}
+			uid := types.UID(m.UID)
+			err := a.kubeClient.CoreV1().Pods(m.Namespace).Delete(ctx, m.Pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+			fl := log.WithField("pod", m.Namespace+"/"+m.Pod)
+			switch {
+			case err == nil:
+				fl.Error("a capture was interrupted by this agent's restart and may have left the workload stopped; deleted its pod, which its controller replaces")
+			case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
+				// Gone, or replaced already: nothing left to recover.
+			default:
+				fl.WithError(err).Warn("capture marker: cannot delete the pod of an interrupted capture yet; retrying")
+				done = false
+				continue
+			}
+			for _, c := range a.recordPaths(captureMarkers, e.Name()) {
+				_ = os.Remove(c)
+			}
 			_ = os.Remove(p)
-			continue
 		}
-		if a.kubeClient == nil {
-			done = false
-			continue
-		}
-		uid := types.UID(m.UID)
-		err := a.kubeClient.CoreV1().Pods(m.Namespace).Delete(ctx, m.Pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
-		fl := log.WithField("pod", m.Namespace+"/"+m.Pod)
-		switch {
-		case err == nil:
-			fl.Error("a capture was interrupted by this agent's restart and may have left the workload stopped; deleted its pod, which its controller replaces")
-		case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
-			// Gone, or replaced already: nothing left to recover.
-		default:
-			fl.WithError(err).Warn("capture marker: cannot delete the pod of an interrupted capture yet; retrying")
-			done = false
-			continue
-		}
-		_ = os.Remove(p)
 	}
 	return done
 }

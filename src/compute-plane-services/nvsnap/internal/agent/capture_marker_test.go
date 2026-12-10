@@ -179,3 +179,52 @@ func TestRecoverInterruptedSourcesRetries(t *testing.T) {
 		t.Errorf("markers left: %v", ents)
 	}
 }
+
+// Eleventh pass: a single-pod dump interrupted after the GPU release (its
+// marker left), then the checkpoint root changed and the agent restarted.
+// Recovery still deletes the interrupted pod, bound to its uid, so its
+// controller replaces it: forward (a new root, the old one listed as
+// previous) and back (a rollback to an agent that reads only its own,
+// older root).
+func TestRecoverInterruptedSourcesAfterTheRootChanged(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+	interrupted := captureMarker{Namespace: "ns", Pod: "gpu-0", UID: markerUID}
+	for _, tc := range []struct {
+		name          string
+		before, after func(state, r1, r2 string) Config
+	}{
+		{"older agent, then a new root", func(_, r1, _ string) Config { return Config{CheckpointDir: r1} },
+			func(state, r1, r2 string) Config {
+				return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+			}},
+		{"a new root, the record dir kept", func(state, r1, _ string) Config { return Config{CheckpointDir: r1, RecordDir: state} },
+			func(state, r1, r2 string) Config {
+				return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+			}},
+		{"rolled back to the old root and image", func(state, r1, r2 string) Config {
+			return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+		}, func(_, r1, _ string) Config { return Config{CheckpointDir: r1} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+			dumping := &Agent{config: tc.before(state, r1, r2)}
+			if _, err := dumping.markCapturing(interrupted); err != nil { // the dump never ends
+				t.Fatal(err)
+			}
+			cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gpu-0", UID: types.UID(markerUID)}})
+			var deleted []string
+			cs.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				d := action.(k8stesting.DeleteActionImpl)
+				if p := d.GetDeleteOptions().Preconditions; p != nil && p.UID != nil {
+					deleted = append(deleted, d.GetName()+"="+string(*p.UID))
+				}
+				return false, nil, nil
+			})
+			restarted := &Agent{config: tc.after(state, r1, r2), kubeClient: cs}
+			restarted.recoverInterruptedSourcesOnce(t.Context(), log)
+			if len(deleted) != 1 || deleted[0] != "gpu-0="+markerUID {
+				t.Errorf("the interrupted pod was not replaced after the root change: deletes %v", deleted)
+			}
+		})
+	}
+}

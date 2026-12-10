@@ -256,9 +256,9 @@ Otherwise empty, and copies use the rails pods. There is no switch.
 
 {{/*
 Earlier checkpoint directories, comma-separated: the previous chart default
-plus agent.previousCheckpointDirs, never the current one. Each one's
-.pod-holds is mounted read-write into the agent, which records every pod
-hold there too: an agent rolled back to that directory thaws the pod.
+plus agent.previousCheckpointDirs, never the current one. Each one is
+mounted read-write into the agent, which writes every record startup
+recovery reads there too: an agent rolled back to that directory finds it.
 */}}
 {{- define "nvsnap.agent.previousCheckpointDirs" -}}
 {{- $cur := include "nvsnap.agent.checkpointsPath" . | clean }}

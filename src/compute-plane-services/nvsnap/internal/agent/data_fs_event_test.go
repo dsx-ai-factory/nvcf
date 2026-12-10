@@ -104,8 +104,8 @@ func TestRecoverWhileBlockedThawsHoldsAfterTheRootMoved(t *testing.T) {
 			t.Fatalf("%s not frozen by the hold", c)
 		}
 	}
-	after := Config{CheckpointDir: t.TempDir(), PodHoldDir: t.TempDir(),
-		PreviousPodHoldDirs: []string{filepath.Join(oldRoot, ".pod-holds")}}
+	after := Config{CheckpointDir: t.TempDir(), RecordDir: t.TempDir(),
+		PreviousCheckpointDirs: []string{oldRoot}}
 	RecoverWhileBlocked(context.Background(), after, nil, log)
 	for _, c := range held {
 		if frozenState(t, c) != "0" {

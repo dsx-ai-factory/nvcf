@@ -431,38 +431,39 @@ for want in 'path: /mnt/nvme/nvsnap-checkpoints' '--rootfs-cache-dir=/var/lib/ku
   grep -qF -- "$want" <<<"$OVR" || fail "explicit override render lacks: $want"
 done
 pass "nvsnap data paths derive from an explicit agent.dataRoot, agree across volume, mount, flag and env, and never render onto the image storage (dataRoot or any per-path key, --reuse-values included) without the escape hatch; probes fit the startup guard"
-# 8b. Pod hold records live in a host directory no data root move can hide
-# (/run/nvsnap/pod-holds, mounted read-write at the same path), and also
-# under every earlier checkpoint directory, the previous chart default and
-# agent.previousCheckpointDirs, never the current one: each one's .pod-holds
-# is a read-write host mount the env names, for an agent rolled back to it.
+# 8b. The records startup recovery reads (pod holds, capture markers,
+# restore records) live in a host directory no data root change can hide
+# (/run/nvsnap, mounted read-write at the same path), and also under every
+# earlier checkpoint directory, the previous chart default and
+# agent.previousCheckpointDirs, never the current one: each one is a
+# read-write host mount the env names, for an agent rolled back to it.
 HOLDS=$(helm template t "$CHART" "${BASE[@]}" \
   --set 'agent.previousCheckpointDirs={/mnt/old/ckpt,/var/lib/kubelet/nvsnap/checkpoints/}' 2>&1) \
   || fail "render with agent.previousCheckpointDirs failed: $HOLDS"
-grep -A1 'name: NVSNAP_POD_HOLD_DIR$' <<<"$HOLDS" | grep -q 'value: /run/nvsnap/pod-holds' \
-  || fail "the agent is not told to record pod holds in /run/nvsnap/pod-holds"
-grep -A1 'name: pod-holds$' <<<"$HOLDS" | grep -q 'mountPath: /run/nvsnap/pod-holds' \
-  || fail "the pod hold directory is not mounted into the agent"
-grep -A2 'name: pod-holds$' <<<"$HOLDS" | grep -q 'path: /run/nvsnap/pod-holds' \
-  || fail "the pod hold directory is not a host path"
-grep -A1 'name: NVSNAP_PREVIOUS_POD_HOLD_DIRS' <<<"$HOLDS" \
-  | grep -q 'value: "/var/lib/nvsnap/previous-pod-holds/0,/var/lib/nvsnap/previous-pod-holds/1"' \
-  || fail "previous hold directories wrong: $(grep -A1 NVSNAP_PREVIOUS_POD_HOLD_DIRS <<<"$HOLDS")"
+grep -A1 'name: NVSNAP_RECORD_DIR$' <<<"$HOLDS" | grep -q 'value: /run/nvsnap$' \
+  || fail "the agent is not told to keep its recovery records in /run/nvsnap"
+grep -A1 'name: nvsnap-records$' <<<"$HOLDS" | grep -q 'mountPath: /run/nvsnap$' \
+  || fail "the record directory is not mounted into the agent"
+grep -A2 'name: nvsnap-records$' <<<"$HOLDS" | grep -q 'path: /run/nvsnap$' \
+  || fail "the record directory is not a host path"
+grep -A1 'name: NVSNAP_PREVIOUS_CHECKPOINT_DIRS' <<<"$HOLDS" \
+  | grep -q 'value: "/var/lib/nvsnap/previous-checkpoints/0,/var/lib/nvsnap/previous-checkpoints/1"' \
+  || fail "previous checkpoint directories wrong: $(grep -A1 NVSNAP_PREVIOUS_CHECKPOINT_DIRS <<<"$HOLDS")"
 for i in 0 1; do
   dir=$( [ $i = 0 ] && echo /var/lib/containerd/nvsnap-checkpoints || echo /mnt/old/ckpt )
-  grep -A1 "name: pod-holds-previous-$i\$" <<<"$HOLDS" | grep -q "mountPath: /var/lib/nvsnap/previous-pod-holds/$i\$" \
-    || fail "previous hold directory $i is not mounted at the path the env names"
-  grep -A3 "name: pod-holds-previous-$i\$" <<<"$HOLDS" | grep -q "path: $dir/.pod-holds\$" \
-    || fail "previous hold directory $i is not $dir/.pod-holds on the host"
+  grep -A1 "name: previous-checkpoints-$i\$" <<<"$HOLDS" | grep -q "mountPath: /var/lib/nvsnap/previous-checkpoints/$i\$" \
+    || fail "previous checkpoint directory $i is not mounted at the path the env names"
+  grep -A3 "name: previous-checkpoints-$i\$" <<<"$HOLDS" | grep -q "path: $dir\$" \
+    || fail "previous checkpoint directory $i is not $dir on the host"
 done
-grep -q 'pod-holds-previous-2' <<<"$HOLDS" && fail "the current checkpoint directory is mounted as a previous one"
-grep -B3 'readOnly' <<<"$HOLDS" | grep -q 'pod-holds' && fail "a pod hold directory is mounted read-only"
+grep -q 'previous-checkpoints-2' <<<"$HOLDS" && fail "the current checkpoint directory is mounted as a previous one"
+grep -B3 'readOnly' <<<"$HOLDS" | grep -qE 'nvsnap-records|previous-checkpoints' && fail "a record directory is mounted read-only"
 for bad in relative "/mnt/a b"; do
   if helm template t "$CHART" "${BASE[@]}" --set "agent.previousCheckpointDirs={$bad}" >/dev/null 2>&1; then
     fail "agent.previousCheckpointDirs accepted $bad"
   fi
 done
-pass "pod holds are recorded on the host outside the data root, and under every earlier checkpoint directory for a rollback"
+pass "recovery records are kept on the host outside the data root, and under every earlier checkpoint directory for a rollback"
 # 9. Rails NIC modes. Device-plugin NICs (nicMode=resource) pass the
 # resource, count and attachment to the agent and render no DRA claim
 # template; the chart refuses resource mode without a resource name or with

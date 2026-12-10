@@ -766,3 +766,39 @@ func TestCheckDataFSMountUnderASymlinkedRuntimeChild(t *testing.T) {
 		t.Errorf("snapshots under a symlinked snapshotter on the data disk: got %s ready=%v (%s), want on_image_fs", v.Result, v.Ready, v.Reason)
 	}
 }
+
+// Eleventh pass: the snapshotter's snapshots/ is a symlink one level below
+// its plugin directory, to the disk that holds the checkpoints. That disk
+// is image storage: the guard refuses.
+func TestCheckDataFSNestedSnapshotsSymlink(t *testing.T) {
+	root := t.TempDir()
+	plugin := "io.containerd.snapshotter.v1.overlayfs"
+	for _, d := range []string{"var/lib/containerd/" + plugin, "var/lib/kubelet", "mnt/nvme/snaps"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/mnt/nvme/snaps", filepath.Join(root, "var/lib/containerd", plugin, "snapshots")); err != nil {
+		t.Fatal(err)
+	}
+	f := fakeFS{dev: map[string]uint64{
+		filepath.Join(root, "var/lib/containerd"):         devRoot,
+		filepath.Join(root, "var/lib/containerd", plugin): devRoot,
+		filepath.Join(root, "mnt/nvme/snaps"):             devNVMe,
+		filepath.Join(root, "var/lib/kubelet"):            devRoot,
+		"/mnt/nvme/nvsnap/checkpoints":                    devNVMe,
+	}, kids: map[string][]string{
+		filepath.Join(root, "var/lib/containerd"):         {plugin},
+		filepath.Join(root, "var/lib/containerd", plugin): {"snapshots"},
+	}}
+	c := DataFSCheck{
+		DataDirs:     []DataDir{{Name: "checkpoints", Path: "/mnt/nvme/nvsnap/checkpoints"}},
+		ImageStorage: []string{"/var/lib/containerd"},
+		KubeletRoot:  "/var/lib/kubelet", HostRoot: root,
+		Stat: f.stat, Holds: f.holds, Children: f.children,
+		Mounts: func() ([]MountDev, error) { return nil, nil },
+	}
+	if v := CheckDataFS(c); v.Result != DataFSOnImage || v.Ready {
+		t.Errorf("checkpoints on the disk of a nested snapshots/ symlink: got %s ready=%v (%s), want on_image_fs", v.Result, v.Ready, v.Reason)
+	}
+}

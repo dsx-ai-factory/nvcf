@@ -188,17 +188,17 @@ binary.
 | `NVSNAP_PIDNS_FDS` |  | cmd/agent/pidns_exec.go |
 | `NVSNAP_PIDNS_UNIX_LISTENERS` |  | cmd/agent/pidns_exec.go |
 | `NVSNAP_POD_CACHE_DIR` |  | cmd/agent/main.go |
-| `NVSNAP_POD_HOLD_DIR` | yes | cmd/agent/main.go |
 | `NVSNAP_POD_UID` |  | cmd/nvsnap-helper/modelcache.go, cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_POLL_INTERVAL` |  | cmd/nvsnap-l2-wait/main.go |
 | `NVSNAP_PREP_DEADLINE` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREP_MOUNTS` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREP_POLL` |  | cmd/nvsnap-mount-prep/main.go |
-| `NVSNAP_PREVIOUS_POD_HOLD_DIRS` | yes | cmd/agent/main.go |
+| `NVSNAP_PREVIOUS_CHECKPOINT_DIRS` | yes | cmd/agent/main.go |
 | `NVSNAP_PREWARM` |  | cmd/agent/main.go, cmd/nvsnap-helper/main.go, cmd/nvsnap-rootfs-restore/prewarm.go |
 | `NVSNAP_PREWARM_DIR` |  | cmd/nvsnap-rootfs-restore/main.go |
 | `NVSNAP_RAILS_IMAGE` |  | cmd/agent/main.go |
 | `NVSNAP_RAILS_NAMESPACE` |  | cmd/agent/main.go |
+| `NVSNAP_RECORD_DIR` | yes | cmd/agent/main.go |
 | `NVSNAP_REPLAY_EMPTYDIR_MAX_BYTES` |  | internal/agent/replay_mounts.go |
 | `NVSNAP_REPLAY_MOUNTS` |  | internal/agent/replay_mounts.go |
 | `NVSNAP_REPLICATION_HOME_BUCKET` | yes | cmd/agent/main.go |
