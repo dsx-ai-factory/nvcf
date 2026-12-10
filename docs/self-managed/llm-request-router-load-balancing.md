@@ -323,13 +323,14 @@ their values from authenticated function metadata and the request.
 | `x-input-tokens` | Gateway input-token estimate. |
 | `x-cache-affinity-key` | Gateway session-affinity derivation. |
 | `x-priority` | Gateway-owned priority when one is resolved. |
-| `x-request-slo-ms` | Optional request SLO in milliseconds. Stargate uses it to interpolate queue-admission limits; it does not shorten the affinity wait. The LLM API Gateway does not set it. |
-| `x-max-wait-ms` | Optional routing wait limit in milliseconds from request arrival, capped at 60000. It can expire before global buckets open. The LLM API Gateway does not set it. |
-| `x-stargate-max-wait-ms` | Optional proxy retry budget in milliseconds. The LLM API Gateway does not set it. |
+| `x-request-slo-ms` | Optional request SLO in milliseconds. Stargate uses it to interpolate queue-admission limits; it does not shorten the affinity wait. |
+| `x-max-wait-ms` | Optional routing wait limit in milliseconds from request arrival, capped at 60000. It can expire before global buckets open. |
+| `x-stargate-max-wait-ms` | Optional proxy retry budget in milliseconds. |
 
 The LLM API Gateway removes client copies of `x-input-tokens`,
-`x-cache-affinity-key`, `x-request-slo-ms`, `x-max-wait-ms`, and every
-`x-stargate-*` header before it sets its own values.
+`x-token-estimate`, `x-cache-affinity-key`, `x-request-slo-ms`,
+`x-max-wait-ms`, and every `x-stargate-*` header. It then sets its own
+values. It does not set the three optional headers above.
 
 An explicit `x-max-wait-ms` shorter than the configured affinity wait can end
 routing with HTTP `503` before global buckets become eligible. Set the

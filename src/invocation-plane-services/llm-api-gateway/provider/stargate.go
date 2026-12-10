@@ -490,9 +490,8 @@ func (p *StargateProvider) Proxy(
 	if request.Header != nil {
 		outbound.Header = request.Header.Clone()
 	}
-	// Handlers may clone every client header. Stargate control headers are
-	// gateway-owned: a client value would override the estimate or routing, or
-	// make Stargate answer with a bare 400. The gateway sets its own below.
+	// Handlers may clone every client header, and a client control value would
+	// override the gateway's estimate or routing, or make Stargate answer 400.
 	removeStargateControlHeaders(outbound.Header)
 	decisionRoute := isDecisionPath(request.Path)
 	if decisionRoute {

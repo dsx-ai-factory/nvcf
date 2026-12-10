@@ -1557,8 +1557,8 @@ func TestStargateProxyRemovesCallerControlHeadersOnEveryRoute(t *testing.T) {
 					got = r.Header.Clone()
 					return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
 				})}
-				header := http.Header{"X-Cache-Affinity-Key": {"caller-key"}, "X-Input-Tokens": {"999999"},
-					"X-Token-Estimate": {"999999"}, "X-Vendor": {"kept"}}
+				header := http.Header{"X-Cache-Affinity-Key": {"caller-key"}, "X-Input-Tokens": {"not-a-number"},
+					"X-Token-Estimate": {"not-a-number"}, "X-Vendor": {"kept"}}
 				for _, name := range removed {
 					header.Set(name, "not-a-number")
 				}

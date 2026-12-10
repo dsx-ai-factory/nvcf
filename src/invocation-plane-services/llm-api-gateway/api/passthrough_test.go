@@ -708,8 +708,8 @@ func TestResponsesDropsCallerStargateControlHeaders(t *testing.T) {
 		"X-Request-Slo-Ms":       "not-a-number",
 		"X-Stargate-Max-Wait-Ms": "not-a-number",
 		"X-Cache-Affinity-Key":   "caller-key",
-		"X-Input-Tokens":         "999999",
-		"X-Token-Estimate":       "999999",
+		"X-Input-Tokens":         "not-a-number",
+		"X-Token-Estimate":       "not-a-number",
 	}
 	for _, stream := range []bool{false, true} {
 		t.Run("stream="+strconv.FormatBool(stream), func(t *testing.T) {
@@ -739,7 +739,9 @@ func TestResponsesDropsCallerStargateControlHeaders(t *testing.T) {
 			for name, value := range callerHeaders {
 				require.NotContains(t, got.Values(name), value, name)
 			}
-			require.Len(t, got.Values("X-Input-Tokens"), 1)
+			for _, name := range []string{"X-Input-Tokens", "X-Token-Estimate"} {
+				require.Len(t, got.Values(name), 1, name)
+			}
 		})
 	}
 }
