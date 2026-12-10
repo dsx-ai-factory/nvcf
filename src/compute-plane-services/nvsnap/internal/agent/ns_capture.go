@@ -1573,7 +1573,7 @@ func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
 	var nodeAddrs map[string]bool
 	if err := inNetNS(1, func() error {
 		var err error
-		nodeAddrs, err = netnsAddrs()
+		nodeAddrs, err = threadNetnsAddrs()
 		return err
 	}); err != nil {
 		// Fail closed: without them a probe is traffic, not exempt.
@@ -1599,9 +1599,9 @@ func (a *Agent) inboundHandler(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(conns)
 }
 
-// netnsAddrs are the addresses of every interface of the calling thread's
+// threadNetnsAddrs are the addresses of every interface of the calling thread's
 // network namespace.
-func netnsAddrs() (map[string]bool, error) {
+func threadNetnsAddrs() (map[string]bool, error) {
 	addrs, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
 	if err != nil {
 		return nil, err

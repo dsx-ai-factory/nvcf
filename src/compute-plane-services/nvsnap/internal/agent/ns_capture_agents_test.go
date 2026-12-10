@@ -161,7 +161,7 @@ func TestInboundConnsMarksNodeAddresses(t *testing.T) {
 // The node's addresses are read from a network namespace's links: here
 // the test's own, which has loopback.
 func TestNetNSAddrs(t *testing.T) {
-	addrs, err := netnsAddrs()
+	addrs, err := threadNetnsAddrs()
 	if err != nil {
 		t.Skipf("netlink unavailable: %v", err)
 	}

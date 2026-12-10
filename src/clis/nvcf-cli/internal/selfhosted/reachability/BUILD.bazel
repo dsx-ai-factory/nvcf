@@ -24,7 +24,10 @@ go_library(
 
 go_test(
     name = "reachability_test",
-    srcs = ["reachability_test.go"],
+    srcs = [
+        "coverage_completion_test.go",
+        "reachability_test.go",
+    ],
     embed = [":reachability"],
     deps = [
         "@com_github_stretchr_testify//assert",

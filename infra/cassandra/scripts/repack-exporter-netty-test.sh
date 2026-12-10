@@ -5,6 +5,13 @@
 set -eu
 
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+# Read the pinned version from the script under test so a Netty bump does not
+# need a matching test edit.
+netty_version=$(sed -n 's/^NETTY_VERSION=//p' "${script_dir}/repack-exporter-netty.sh")
+[ -n "${netty_version}" ] || {
+    echo 'NETTY_VERSION is not set in repack-exporter-netty.sh' >&2
+    exit 1
+}
 work_dir=$(mktemp -d)
 trap 'rm -rf "${work_dir}"' EXIT HUP INT TERM
 
@@ -123,7 +130,7 @@ module_count=$(unzip -Z1 "${output_jar}" |
 [ "${module_count}" = 8 ]
 
 for properties in $(unzip -Z1 "${output_jar}" | grep '^META-INF/maven/io.netty/.*/pom.properties$'); do
-    [ "$(unzip -p "${output_jar}" "${properties}" | sed -n 's/^version=//p')" = '4.1.137.Final' ]
+    [ "$(unzip -p "${output_jar}" "${properties}" | sed -n 's/^version=//p')" = "${netty_version}" ]
 done
 
 if unzip -p "${output_jar}" | grep -q '4.1.135.Final'; then

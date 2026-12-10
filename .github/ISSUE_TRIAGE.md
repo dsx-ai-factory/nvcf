@@ -20,16 +20,25 @@ issues that do not include enough information after requesting follow-up.
 Use lowercase dash-case for all repo labels. Do not create labels with spaces,
 slashes, or mixed case.
 
-## Priority labels
+## Priority
 
-- `priority-p0`: major functionality is broken, user impact is significant,
-  and no workaround exists.
-- `priority-p1`: the product is usable but not working as documented, and a
+Priority is set with the organization's **Priority** issue field, shown under
+**Fields** in the issue sidebar. It is not a label.
+
+- `Urgent`: major functionality is broken, user impact is significant, and no
   workaround exists.
-- `priority-p2`: minor defect, low-impact issue, or small improvement.
-- `priority-unprioritized`: priority has not been set.
+- `High`: the product is usable but not working as documented, and a
+  workaround exists.
+- `Medium`: the default for new bugs. The
+  [Default bug priority](workflows/default-bug-priority.yaml) workflow sets it
+  on any open issue of type Bug that has no Priority yet. Maintainers keep it,
+  or change it during triage.
+- `Low`: minor defect, low-impact issue, or small improvement.
 
-Every open bug should have exactly one priority label after triage.
+Every open bug should have exactly one Priority value after triage. The
+workflow never overwrites a value a maintainer has set. To fill in Priority on
+existing open bugs that have none, run the workflow manually with `backfill`
+set to true.
 
 ## Status labels
 

@@ -202,7 +202,7 @@ type Config struct {
 	NodeModelCache NodeModelCacheConfig
 
 	// Rails is the rails tier of EnsureLocal: checkpoint copies between
-	// nodes over their RDMA NICs with bedrock-peer (rails_fetch.go). Off
+	// nodes over their RDMA NICs with nvstor-peer (rails_fetch.go). Off
 	// unless Rails.Image is set.
 	Rails RailsConfig
 
@@ -379,7 +379,12 @@ type Agent struct {
 	railsRunning sync.Map
 	// railsFetches counts the fetches this node's rails pod runs
 	// (railsFetchStarted).
-	railsFetchMu sync.Mutex
+	// railsPodServes are the servers this agent runs in pods' network
+	// namespaces (rails_netns.go).
+	railsPodServes railsPodServes
+	// railsNetnsFetches counts the copies running in pods' namespaces.
+	railsNetnsFetches atomic.Int32
+	railsFetchMu      sync.Mutex
 	// diskNoteMu serializes the disk note's read, compare, write and
 	// removal (record_retire.go): member preflights of one node run at
 	// once.
@@ -727,6 +732,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	// guaranteed to exist on this node's hostPath. Tier order:
 	// same-node → peer agents → blob store (5d.2).
 	router.HandleFunc("/v1/checkpoints/{id}/ensure-local", a.ensureLocalHandler).Methods("POST")
+	// Rails over pods' own NICs: serve a checkpoint from a pod of its
+	// tenant scope on this node, for a fetch on another (rails_netns.go).
+	router.HandleFunc("/v1/rails/pod-serve/{id}", a.railsPodServeHandler).Methods("POST")
 
 	// pprof — for diagnosing cascade throughput on the actual cluster.
 	// Off-the-shelf net/http/pprof handlers registered on the agent's

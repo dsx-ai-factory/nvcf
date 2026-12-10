@@ -48,6 +48,137 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+func TestValidatorPublishesRunIdentityBeforeRBACFailure(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	cause := errors.New("fixture service account creation denied")
+	client.PrependReactor("create", "serviceaccounts", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	started := ""
+	result := runValidatorJob(context.Background(), client, ClusterValidatorParams{Image: "fixture:1", Role: clusterValidatorControlPlaneRole, OnStart: func(id string) { started = id }})
+	require.ErrorIs(t, result.Err, cause)
+	require.Len(t, started, 10)
+	assert.Equal(t, started, result.RunID)
+	for _, action := range client.Actions() {
+		assert.False(t, action.GetVerb() == "create" && action.GetResource().Resource == "jobs", "RBAC failure must not start a Job")
+	}
+}
+
+func TestValidatorLogRetryStopsAtItsDeadline(t *testing.T) {
+	previous := clusterValidatorLogFetchTimeout
+	clusterValidatorLogFetchTimeout = -time.Second
+	t.Cleanup(func() { clusterValidatorLogFetchTimeout = previous })
+	client := fake.NewSimpleClientset()
+	cause := errors.New("fixture transient pod listing failure")
+	calls := 0
+	client.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) { calls++; return true, nil, cause })
+	logs, err := readValidatorLogs(client, "fixture")
+	require.ErrorIs(t, err, cause)
+	assert.Empty(t, logs)
+	assert.Equal(t, 1, calls)
+}
+
+func TestValidatorJobLookupReportsMissingJob(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	job, err := thisRunsValidatorJob(context.Background(), client, "missing", "fixture", runObjects{})
+	assert.Nil(t, job)
+	require.True(t, apierrors.IsNotFound(err), "%v", err)
+}
+
+func TestOrphanSweepReclaimsStaleNamespacedRolesAndBindings(t *testing.T) {
+	now := time.Now().UTC()
+	name := clusterValidatorRBACName(clusterValidatorControlPlaneRole, "deadbeef01")
+	metadata := metav1.ObjectMeta{Name: name, Namespace: clusterValidatorNamespace, Labels: clusterValidatorLabels(), CreationTimestamp: metav1.NewTime(now.Add(-2 * orphanValidatorRBACTTL)), UID: "fixture-rbac"}
+	client := fake.NewSimpleClientset(&rbacv1.Role{ObjectMeta: metadata}, &rbacv1.RoleBinding{ObjectMeta: metadata})
+	sweepOrphanClusterValidatorRBAC(context.Background(), client, now, orphanValidatorRBACTTL, "current", "provided")
+	_, err := client.RbacV1().Roles(clusterValidatorNamespace).Get(context.Background(), name, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "%v", err)
+	_, err = client.RbacV1().RoleBindings(clusterValidatorNamespace).Get(context.Background(), name, metav1.GetOptions{})
+	require.True(t, apierrors.IsNotFound(err), "%v", err)
+	deletes := 0
+	for _, action := range client.Actions() {
+		if action.GetVerb() == "delete" {
+			deletes++
+			options := action.(ktesting.DeleteAction).GetDeleteOptions()
+			require.NotNil(t, options.Preconditions)
+			require.NotNil(t, options.Preconditions.UID)
+			assert.Equal(t, metadata.UID, *options.Preconditions.UID)
+		}
+	}
+	assert.Equal(t, 2, deletes)
+}
+
+func TestValidatorJobTerminalConditionsWithoutCounters(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		condition           batchv1.JobCondition
+		finished, succeeded bool
+	}{
+		{name: "complete", condition: batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}, finished: true, succeeded: true},
+		{name: "failed", condition: batchv1.JobCondition{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}, finished: true},
+		{name: "not complete", condition: batchv1.JobCondition{Type: batchv1.JobComplete, Status: corev1.ConditionFalse}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &batchv1.Job{Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{tc.condition}}}
+			assert.Equal(t, tc.finished, jobFinished(job))
+			assert.Equal(t, tc.succeeded, jobSucceeded(job))
+		})
+	}
+}
+
+func TestValidatorRBACPreservesBindingAndRoleCreateFailures(t *testing.T) {
+	for _, resource := range []string{"clusterrolebindings", "roles", "rolebindings"} {
+		t.Run(resource, func(t *testing.T) {
+			client := fake.NewSimpleClientset()
+			cause := errors.New("fixture RBAC creation denied")
+			calls := 0
+			client.PrependReactor("create", resource, func(ktesting.Action) (bool, runtime.Object, error) { calls++; return true, nil, cause })
+			err := ensureClusterValidatorRBAC(context.Background(), client, "control", "0123456789", false, runObjects{})
+			require.ErrorIs(t, err, cause)
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestValidatorWaitPreservesCancellationDuringJobRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	client := fake.NewSimpleClientset()
+	calls := 0
+	client.PrependReactor("get", "jobs", func(ktesting.Action) (bool, runtime.Object, error) {
+		calls++
+		cancel()
+		return true, nil, context.Canceled
+	})
+	_, err := waitForClusterValidatorJob(ctx, client, "fixture")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.ErrorContains(t, err, "waiting for job fixture")
+	assert.Equal(t, 1, calls)
+}
+
+func TestValidatorPodHelpersReportMissingPodAndListFailure(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	exit, reason := containerTermination(context.Background(), client, "fixture")
+	assert.Equal(t, int32(-1), exit)
+	assert.Empty(t, reason)
+	cause := errors.New("fixture pod listing denied")
+	client.PrependReactor("list", "pods", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	_, err := podNameForClusterValidatorJob(context.Background(), client, "fixture")
+	require.ErrorIs(t, err, cause)
+	assert.ErrorContains(t, err, "list pods for job fixture")
+	assert.Empty(t, cleanValidatorOutput(" \n\t"))
+	assert.Zero(t, timeLeft(context.Background()))
+	assert.Equal(t, clusterValidatorConfigName, clusterValidatorConfigRunName(""))
+}
+
+func TestValidatorPullFailureDetectsPodConditionBeforeContainerStatus(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fixture-pod", Namespace: clusterValidatorNamespace, Labels: map[string]string{"job-name": "fixture"}}, Status: corev1.PodStatus{Conditions: []corev1.PodCondition{
+		{}, {Reason: "SchedulingPending"}, {Reason: "FailedToRetrieveImagePullSecret", Message: "fixture missing secret"},
+	}}}
+	client := fake.NewSimpleClientset(pod)
+	reason, message := podPullFailureReason(context.Background(), client, "fixture")
+	assert.Equal(t, "FailedToRetrieveImagePullSecret", reason)
+	assert.Equal(t, "fixture missing secret", message)
+}
+
 func jobSucceededReactor(name string) ktesting.ReactionFunc {
 	return func(action ktesting.Action) (bool, runtime.Object, error) {
 		getAction, ok := action.(ktesting.GetAction)
