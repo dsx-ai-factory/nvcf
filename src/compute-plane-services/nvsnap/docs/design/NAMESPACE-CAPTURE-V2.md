@@ -858,8 +858,9 @@ cannot serve again.
   namespace got it once the captured namespace was gone, two there
   swapped theirs, or a third namespace's got it: the NAT that moves it
   catches every packet to it, so what the restored pods send to that
-  Service would reach the moved one's counterpart; the captured Service
-  still in its namespace is the one holder left out; `movesCrossTargets`,
+  Service would reach the moved one's counterpart; the one holder left
+  out is a captured Service still in its namespace at its own captured
+  address; `movesCrossTargets`,
   `TestCrossNamespaceServicesRefuseSwappedClusterAddresses`,
   `TestCrossNamespaceServicesRefuseAMovedAddressAnotherNamespaceHolds`)
   refuses the restore by name

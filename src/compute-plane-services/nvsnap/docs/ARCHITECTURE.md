@@ -390,8 +390,8 @@ is a group record: a ConfigMap naming every member's checkpoint
      the cluster (one in the new namespace got it, two there swapped
      theirs, or a third namespace's got it once the captured Service was
      gone): the NAT that moves it would catch what the restored pods send
-     to that Service. The captured Service still in its namespace is the
-     one holder left out;
+     to that Service. The one holder left out is a captured Service still
+     in its namespace at its own captured address;
    - the namespace has an ExternalName Service (its name resolves only
      through the captured namespace's DNS record).
 

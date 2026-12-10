@@ -305,3 +305,21 @@ func TestCrossNamespaceServicesRefuseAMovedAddressAnotherNamespaceHolds(t *testi
 		t.Fatal("another namespace's backend taken as the counterpart")
 	}
 }
+
+// The captured backend and frontend were recreated in the captured
+// namespace with each other's addresses. The holder left out of the check
+// is a captured Service at its own recorded address only: frontend there
+// now holds backend's captured address, which the move sends to the new
+// namespace's backend, so the restore is refused.
+func TestCrossNamespaceServicesExemptOnlyASourceServicesOwnAddress(t *testing.T) {
+	captured := []string{"backend=10.96.0.10", "frontend=10.96.0.11"}
+	dest := []corev1.Service{clusterIPService("sr-b", "backend", "10.96.1.10"), clusterIPService("sr-b", "frontend", "10.96.1.11")}
+	swappedSource := append(dest, clusterIPService("sr-a", "backend", "10.96.0.11"), clusterIPService("sr-a", "frontend", "10.96.0.10"))
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, swappedSource, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "of namespace sr-a") {
+		t.Fatalf("source Services that swapped addresses: %v, want a refusal naming one", err)
+	}
+	sameSource := append(dest, clusterIPService("sr-a", "backend", "10.96.0.10"), clusterIPService("sr-a", "frontend", "10.96.0.11"))
+	if moves, _, err := crossNamespaceServices("sr-a", "sr-b", captured, sameSource, nil, nil, nil); err != nil || moves != "10.96.0.10=10.96.1.10,10.96.0.11=10.96.1.11" {
+		t.Fatalf("source Services at their own addresses: moves %q err %v", moves, err)
+	}
+}

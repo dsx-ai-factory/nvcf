@@ -145,27 +145,31 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 // movesCrossTargets is an error naming the first address that moves ("OLD=NEW"
 // pairs) moves away from while something else has it: a cluster address of
 // a Service of target, in any namespace, or an address a restored name
-// points at. A captured Service still in from (captured) is the one holder
-// left out: its address is the one the move is for.
+// points at. A captured Service still in from at its own recorded address
+// (captured) is the one holder left out: that address is the one the move
+// is for. At another captured Service's address it is a holder like any.
 func movesCrossTargets(moves []string, target []corev1.Service, names []serviceName, captured []string, from, to string) error {
 	if len(moves) == 0 {
 		return nil
 	}
-	source := map[string]bool{}
+	recorded := map[string]bool{} // "<name>=<address>" of each captured Service
 	for _, c := range captured {
-		if name, _, ok := strings.Cut(c, "="); ok {
-			source[name] = true
+		if name, olds, ok := strings.Cut(c, "="); ok {
+			for _, o := range strings.Split(olds, "/") {
+				if a := net.ParseIP(o); a != nil {
+					recorded[name+"="+a.String()] = true
+				}
+			}
 		}
 	}
 	held := map[string]string{}
 	for _, s := range target {
-		if s.Namespace == from && source[s.Name] {
-			continue
-		}
 		for _, ip := range nscapture.ServiceClusterIPs(s) {
-			if a := net.ParseIP(ip); a != nil {
-				held[a.String()] = "Service " + s.Name + " of namespace " + s.Namespace
+			a := net.ParseIP(ip)
+			if a == nil || s.Namespace == from && recorded[s.Name+"="+a.String()] {
+				continue
 			}
+			held[a.String()] = "Service " + s.Name + " of namespace " + s.Namespace
 		}
 	}
 	for _, n := range names {
