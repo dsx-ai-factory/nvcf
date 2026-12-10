@@ -267,13 +267,7 @@ public class NvcaAccountController {
         Map<String, Object> auditProps = AuditUtils.getAuditPropertiesFromRequest(request);
         clusterManagementService.updateCluster(clusterUpdateRequest, ncaId, clusterId, auditProps);
     }
-
-    // Used only for super admin endpoints to ensure that the NCA Id specified in the path
-    // matches the corresponding property in ApiKey or NotaryService auth token. With this check,
-    // the same ApiKey with admin or account_setup scopes cannot be used across accounts. This
-    // is different from JWTs with admin or account_setup scopes which can be used across
-    // different accounts. The reason we chose to make ApiKeys not portable across accounts as
-    // they are long-lived when compared to JWTs which are ephemeral and short-lived.
+    
     public void assertAccountIdFromPathMatches(
             String ncaId,  // Value of the path variable in super admin endpoints
             Authentication authentication) {
