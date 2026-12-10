@@ -83,10 +83,16 @@ helm registry login nvcr.io -u '$oauthtoken' -p "$NGC_API_KEY"
 # For a registry other than NGC, set its host and user name.
 REGISTRY=nvcr.io
 REGISTRY_USER='$oauthtoken'
-# Enter the key without echoing it or keeping it in shell history.
-# A key already set in NGC_API_KEY is used as is.
-if [ -z "$NGC_API_KEY" ]; then
-  printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+# Enter secrets without echoing them or keeping them in shell history.
+if [ "$REGISTRY" = nvcr.io ]; then
+  # An NGC_API_KEY already set in this shell is used as is.
+  if [ -z "$NGC_API_KEY" ]; then
+    printf '%s' "NGC API key: "; read -r -s NGC_API_KEY; echo
+  fi
+  export NGC_API_KEY
+  REGISTRY_PASSWORD=$NGC_API_KEY
+else
+  printf '%s' "Password for $REGISTRY: "; read -r -s REGISTRY_PASSWORD; echo
 fi
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
@@ -94,13 +100,12 @@ for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-m
     --dry-run=client -o yaml | kubectl --context <control-plane-context> apply -f -
 done
 
-if [ -z "$NGC_API_KEY" ]; then
-  echo "No key entered. Pull secrets not changed." >&2
+if [ -z "$REGISTRY_PASSWORD" ]; then
+  echo "No password entered. Pull secrets not changed." >&2
 else
-  export NGC_API_KEY
   for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
     printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
-      "$(printf '%s:%s' "$REGISTRY_USER" "$NGC_API_KEY" | base64 | tr -d '\n')" |
+      "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\n')" |
       kubectl --context <control-plane-context> create secret generic nvcr-creds \
         --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
         --namespace="$ns" \
