@@ -329,10 +329,12 @@ their values from authenticated function metadata and the request.
 
 The LLM API Gateway removes client copies of `x-input-tokens`,
 `x-token-estimate`, `x-cache-affinity-key`, `x-request-slo-ms`,
-`x-max-wait-ms`, and every `x-stargate-*` header. It then sets its own token
-estimate, affinity key, and last-cluster hint. It does not set the three
-optional headers above. Keep the ingress filter below as a second layer, and
-for gateway versions that pass these headers through.
+`x-max-wait-ms`, and every `x-stargate-*` header. It always sets its own token
+estimate. It sets its own affinity key when the request has a session, and its
+last-cluster hint when that feature is on. It does not set the three optional
+headers above. Earlier gateway versions pass these headers through on some
+routes, so the ingress filter below stays required for them. With a current
+gateway it is a second layer.
 
 An explicit `x-max-wait-ms` shorter than the configured affinity wait can end
 routing with HTTP `503` before global buckets become eligible. Set the

@@ -71,9 +71,10 @@ On every route it removes `Authorization`, `X-Api-Key`, `Proxy-Authorization`,
 and `Cookie`, because caller credentials authorize NVCF, not the model server.
 It also removes client copies of the Stargate control headers
 `x-input-tokens`, `x-token-estimate`, `x-max-wait-ms`, `x-request-slo-ms`,
-`x-cache-affinity-key`, and every `x-stargate-*` header. It then sets its own
-token estimate, affinity key, and last-cluster hint. Outside the decision
-routes, a zero token estimate is sent as `0`.
+`x-cache-affinity-key`, and every `x-stargate-*` header. It always sets its own
+token estimate; outside the decision routes, a zero estimate is sent as `0`. It
+sets its own affinity key when the request has a session, and its last-cluster
+hint when that feature is on.
 
 For OpenAI-compatible multi-turn stickiness, chat completions and responses
 accept `prompt_cache_key` and return the selected session value, trimmed, in
