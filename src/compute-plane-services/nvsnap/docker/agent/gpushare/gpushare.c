@@ -1536,12 +1536,14 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
+    /* NCCL's RDMA files and this process's exports are told apart by
+     * kcmp: without it, refuse, named, before anything stops. */
+    if (!reply[0] && (ibv_devices() > 0 || n_exps > 0 || __atomic_load_n(&kcmp_errno, __ATOMIC_SEQ_CST)))
+        fd_identity_refusal(reply, n);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
     int ro, rm;
-    if (!reply[0] && (ibv_devices() > 0 || n_exps > 0 || __atomic_load_n(&kcmp_errno, __ATOMIC_SEQ_CST)))
-        fd_identity_refusal(reply, n);
     if (!reply[0] && rdma_files(&ro, &rm, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
