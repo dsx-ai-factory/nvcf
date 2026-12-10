@@ -14,6 +14,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // cachedFrontend leaves a harvested frontend key on node n holding files,
@@ -27,14 +28,38 @@ func cachedFrontend(t *testing.T, n *mcNode, kube *fake.Clientset, uid types.UID
 	return fe
 }
 
+// nonVaryingWorkerCachePod is a worker of the frontend's family whose
+// download does not read its pod's identity (no NODE_NAME): for its key
+// an unjudged tree is shareable, so only the sibling guard (the
+// completeness rule must prove the sibling's tree complete) keeps such a
+// tree from it.
+func nonVaryingWorkerCachePod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
+	t.Helper()
+	pod := cachePod(t, name, node, uid)
+	init := &pod.Spec.InitContainers[0]
+	init.Env = append(init.Env, corev1.EnvVar{Name: "NGC_NODE_CACHE_DIR", Value: "/ngc-node-cache"})
+	pod = relabel(t, pod)
+	if d, _ := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0); d.VariesByPod {
+		t.Fatal("fixture: the worker's download should not vary by pod")
+	}
+	return pod
+}
+
 // The prior review's HIGH: a lone sibling key is linked to a full
 // worker's key with no other check than "unambiguous and readable", so a
 // frontend's metadata-only tree could be handed to a worker that needs
 // every weight. A sibling's tree was written by another recipe: only a
 // tree the completeness rule proves complete may be linked to a key whose
-// own download has not run. A tree the rule cannot judge (no index, no
-// shard: a tokenizer-only download) is refused, even for a worker whose
-// download does not vary by pod.
+// own download has not run.
+//
+// Each case runs for two workers. For one whose download varies by pod
+// (NODE_NAME, as the Dynamo chart's), an unjudged tree is refused anyway:
+// the linked tree is judged again for the worker's key, and the rule keeps
+// no unjudged tree for a key that varies by pod (ErrVariesByPod). Only the
+// worker whose download does not vary by pod exercises the sibling guard
+// itself (linkHeld's m.Complete check, Limits.CompleteOnly in Store.Link):
+// for its key an unjudged tree is shareable, so without the guard a
+// tokenizer-only tree would be linked to it.
 func TestModelCacheNeverLinksAWorkerToAnIncompleteSibling(t *testing.T) {
 	for name, tc := range map[string]struct {
 		files map[string]string // what the frontend's download left
@@ -54,34 +79,39 @@ func TestModelCacheNeverLinksAWorkerToAnIncompleteSibling(t *testing.T) {
 		// The control: a complete sharded tree is linked.
 		"complete sharded tree": {files: modelFiles, kept: true, link: true},
 	} {
-		t.Run(name, func(t *testing.T) {
-			kube := fake.NewSimpleClientset()
-			a := newMCNode(t, kube, "a", map[string]string{})
-			fe := cachedFrontend(t, a, kube, "ufe", tc.files)
-			if tc.kept {
-				mcEventually(t, "frontend harvest", func() bool { return a.has(keyOf(fe)) })
-			} else if a.has(keyOf(fe)) {
-				t.Fatal("the frontend's key kept a tree the completeness rule calls incomplete")
-			}
-			w := workerCachePod(t, "w", "a", "uw")
-			if keyOf(w) == keyOf(fe) || familyOf(t, w) != familyOf(t, fe) {
-				t.Fatal("fixture: the worker and frontend should be two keys of one family")
-			}
-			addPod(t, kube, w)
-			a.c.tick(context.Background())
-			gen, m, linked := a.c.store.Latest(keyOf(w))
-			if linked != tc.link {
-				t.Fatalf("worker key linked = %v, want %v", linked, tc.link)
-			}
-			if !linked {
-				return
-			}
-			if !m.Complete {
-				t.Fatal("the linked generation does not record the complete verdict")
-			}
-			if _, err := os.Stat(filepath.Join(gen, modelcache.TreeDir, modelShard)); err != nil {
-				t.Fatal(err)
-			}
-		})
+		for wname, worker := range map[string]func(*testing.T, string, string, types.UID) *corev1.Pod{
+			"worker varies by pod":        workerCachePod,
+			"worker does not vary by pod": nonVaryingWorkerCachePod,
+		} {
+			t.Run(name+"/"+wname, func(t *testing.T) {
+				kube := fake.NewSimpleClientset()
+				a := newMCNode(t, kube, "a", map[string]string{})
+				fe := cachedFrontend(t, a, kube, "ufe", tc.files)
+				if tc.kept {
+					mcEventually(t, "frontend harvest", func() bool { return a.has(keyOf(fe)) })
+				} else if a.has(keyOf(fe)) {
+					t.Fatal("the frontend's key kept a tree the completeness rule calls incomplete")
+				}
+				w := worker(t, "w", "a", "uw")
+				if keyOf(w) == keyOf(fe) || familyOf(t, w) != familyOf(t, fe) {
+					t.Fatal("fixture: the worker and frontend should be two keys of one family")
+				}
+				addPod(t, kube, w)
+				a.c.tick(context.Background())
+				gen, m, linked := a.c.store.Latest(keyOf(w))
+				if linked != tc.link {
+					t.Fatalf("worker key linked = %v, want %v", linked, tc.link)
+				}
+				if !linked {
+					return
+				}
+				if !m.Complete {
+					t.Fatal("the linked generation does not record the complete verdict")
+				}
+				if _, err := os.Stat(filepath.Join(gen, modelcache.TreeDir, modelShard)); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
