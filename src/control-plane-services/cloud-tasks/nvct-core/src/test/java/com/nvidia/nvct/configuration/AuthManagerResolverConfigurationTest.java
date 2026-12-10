@@ -119,14 +119,14 @@ class AuthManagerResolverConfigurationTest {
     @Test
     void rejectsAnInvalidSignatureAlgorithm() {
         assertThatThrownBy(() -> new AuthManagerResolverConfiguration(
-                apiKeysService, "NOT_AN_ALGORITHM", PRIMARY_ISS, PRIMARY_JWKS, properties()))
+                apiKeysService, "NOT_AN_ALGORITHM", PRIMARY_ISS, PRIMARY_JWKS, "nvct-api", properties()))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
     private AuthenticationManagerResolver<HttpServletRequest> resolver(
             TrustedJwtIssuerProperties properties) {
         return new AuthManagerResolverConfiguration(
-                apiKeysService, "ES256", PRIMARY_ISS, PRIMARY_JWKS, properties)
+                apiKeysService, "ES256", PRIMARY_ISS, PRIMARY_JWKS, "nvct-api", properties)
                 .authenticationManagerResolver();
     }
 
@@ -142,7 +142,7 @@ class AuthManagerResolverConfigurationTest {
         try {
             var jwt = new SignedJWT(
                     new JWSHeader.Builder(JWSAlgorithm.ES256).keyID(signingKey.getKeyID()).build(),
-                    new JWTClaimsSet.Builder().issuer(issuer).subject("someone").build());
+                    new JWTClaimsSet.Builder().issuer(issuer).subject("someone").audience("nvct-api").build());
             jwt.sign(new ECDSASigner(signingKey));
             return jwt.serialize();
         } catch (Exception e) {
