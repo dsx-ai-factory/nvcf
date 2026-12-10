@@ -99,9 +99,11 @@ func (f *holdFixture) startWait(t *testing.T, ctx context.Context) <-chan error 
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
 	exited := make(chan struct{})
+	// Capture the hold here: restart replaces f.hold while this wait runs.
+	h := f.hold
 	go func() {
 		defer close(exited)
-		done <- f.hold.wait(ctx)
+		done <- h.wait(ctx)
 	}()
 	t.Cleanup(func() {
 		cancel()
