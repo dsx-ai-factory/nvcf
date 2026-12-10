@@ -519,6 +519,12 @@ func TestReclaimReleasedModelCachePVs(t *testing.T) {
 			others: []client.Object{alias(corev1.VolumeReleased)}, wantGone: true},
 		{name: "active request serving from the volume keeps it", pv: releasedPV("pv", 2*time.Hour, nil),
 			others: []client.Object{request()}},
+		{name: "released primary PV on the same backing volume keeps it", pv: releasedPV("pv", 2*time.Hour, nil),
+			others: []client.Object{func() client.Object {
+				p := alias(corev1.VolumeReleased)
+				p.Labels = map[string]string{primaryPVLabelKey: primaryPVLabelValue}
+				return p
+			}()}},
 		{name: "primary PV is left to the primary pass", pv: releasedPV("pv", 2*time.Hour, func(p *corev1.PersistentVolume) {
 			p.Labels = map[string]string{primaryPVLabelKey: primaryPVLabelValue}
 		})},
