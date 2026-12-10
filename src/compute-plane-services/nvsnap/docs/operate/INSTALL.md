@@ -158,12 +158,12 @@ or changes `agent.dataRoot`:
 
 ```bash
 kubectl debug node/<node> -it --image=<registry>/nvsnap-agent:<tag> -- \
-  chroot /host findmnt -T /var/lib/kubelet -T /var/lib/containerd -T /var/lib/containers/storage \
-    -o TARGET,SOURCE,FSTYPE,SIZE,AVAIL
+  chroot /host sh -c 'for p in /var/lib/kubelet /var/lib/containerd /var/lib/containers/storage; do
+    [ -e "$p" ] && { printf "%s: " "$p"; findmnt -n -T "$p" -o TARGET,SOURCE,FSTYPE,SIZE,AVAIL; }; done'
 ```
 
-(`findmnt -T` prints the filesystem holding each path; drop the runtime path
-the node does not use.) Then:
+(`findmnt -T` prints the filesystem holding a path, one path per call: a
+second `-T` replaces the first. Paths the node does not use are skipped.) Then:
 
 - the runtime path on its own filesystem, `/var/lib/kubelet` on a large one:
   `agent.dataRoot=/var/lib/kubelet/nvsnap`;

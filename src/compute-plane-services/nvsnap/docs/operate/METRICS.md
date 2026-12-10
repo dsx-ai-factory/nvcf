@@ -77,7 +77,8 @@ percentiles there.
 | `nvsnap_identity_restore_decisions_total` | `decision` | Identity restore ([IDENTITY-RESTORE.md](../design/IDENTITY-RESTORE.md), off by default): `captured`, `capture_refused`, `peers_reset`, `peers_reset_failed`, `refused_live_lease`, `refused_held`, `refused_error`, `refused_disabled`, `regranted`, `keepalive_handoff`, `keepalive_handoff_timeout`, `keepalive_lease_lost`, `keys_write_failed`, `restore_aborted`, `keeper_agent_stopped` |
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
 | `nvsnap_agent_data_fs_check` | `result` | 1 on the agent's startup check result: `ok`, `shared_fs` (image and kubelet on one filesystem), `on_image_fs` or `unknown` (the agent is not running), `on_image_fs_allowed`, `unknown_allowed` ([Node data paths](INSTALL.md#node-data-paths)) |
-| `nvsnap_agent_data_fs_bytes`, `nvsnap_agent_data_fs_smaller_than_image` | `fs`, `kind` | Size and available bytes of the `data`, `image` and `kubelet` filesystems at agent start; 1 when the data filesystem is smaller than a separate image filesystem |
+| `nvsnap_agent_data_fs_bytes` | `fs`, `kind` | Size and available bytes of the `data`, `image` and `kubelet` filesystems at agent start |
+| `nvsnap_agent_data_fs_smaller_than_image` | none | 1 when the data filesystem is smaller than a separate image filesystem |
 
 Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as before.
 

@@ -433,7 +433,7 @@ func main() {
 	if !verdict.Ready {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
-		kc := recordDataFSBlocked(ctx, verdict, log.WithField("subsys", "data-fs"))
+		kc := recordDataFSBlocked(ctx, config.NodeName, verdict, log.WithField("subsys", "data-fs"))
 		// Still release what an earlier run held (frozen pods, cut-short
 		// dumps): the blocked agent starts nothing new.
 		agent.RecoverWhileBlocked(ctx, config, kc, log.WithField("subsys", "data-fs"))
@@ -469,7 +469,7 @@ func main() {
 // node (agent.RecordDataFSBlockedEvent), best effort: a failure is logged
 // and the agent still serves its probes and /metrics. It returns the client
 // it made, nil when it could not make one.
-func recordDataFSBlocked(ctx context.Context, v agent.DataFSVerdict, log logrus.FieldLogger) kubernetes.Interface {
+func recordDataFSBlocked(ctx context.Context, node string, v agent.DataFSVerdict, log logrus.FieldLogger) kubernetes.Interface {
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		log.WithError(err).Warn("data filesystem guard: no in-cluster config; node event not recorded")
@@ -482,7 +482,7 @@ func recordDataFSBlocked(ctx context.Context, v agent.DataFSVerdict, log logrus.
 	}
 	ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := agent.RecordDataFSBlockedEvent(ectx, kc, os.Getenv("NODE_NAME"), v); err != nil {
+	if err := agent.RecordDataFSBlockedEvent(ectx, kc, node, v); err != nil {
 		log.WithError(err).Warn("data filesystem guard: node event not recorded")
 		return kc
 	}
