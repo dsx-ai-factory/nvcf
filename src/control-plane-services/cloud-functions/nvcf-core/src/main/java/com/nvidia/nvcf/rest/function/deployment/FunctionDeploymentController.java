@@ -270,6 +270,9 @@ public class FunctionDeploymentController {
         var ncaId = accountService.getNcaId(authentication);
         var deploymentEntity =
                 functionDeploymentLookupService.getFunctionDeploymentEntityOrThrow(deploymentId);
+        if (!org.apache.commons.lang3.StringUtils.equals(ncaId, deploymentEntity.getNcaId())) {
+            throw new com.nvidia.boot.exceptions.UnauthorizedException("Caller is not authorized to update this deployment");
+        }
         var functionId = deploymentEntity.getFunctionId();
         var functionVersionId = deploymentEntity.getKey().getFunctionVersionId();
 
@@ -281,7 +284,8 @@ public class FunctionDeploymentController {
                                                              "update"));
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId, functionId, functionVersionId);
-        return functionDeploymentFacade.updateGpuSpecification(deploymentEntity,
+        return functionDeploymentFacade.updateGpuSpecification(ncaId,
+                                                               deploymentEntity,
                                                                gpuSpecId,
                                                                updateGpuSpecRequest,
                                                                httpServletRequest,
