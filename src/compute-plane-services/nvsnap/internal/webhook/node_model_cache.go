@@ -128,11 +128,12 @@ func (m *Mutator) modelCacheWrapPatches(ctx context.Context, pod *corev1.Pod) []
 	if wait <= 0 {
 		wait = 600
 	}
-	// No single flight for a download that varies by pod: its streaming
-	// pods would copy the holder's tree only to find it may not be theirs
-	// (an unjudged tree, or a metadata-only holder), then download anyway.
-	// Each such pod downloads, or seeds from a complete copy.
-	single := c.PlanWait > 0 && !d.VariesByPod
+	// Single flight for every download, one that varies by pod included:
+	// otherwise each pod of such a model downloads it from the registry.
+	// The agent judges each streamed tree for the key (VariesByPod) before
+	// it reports the volume filled; a pod whose stream is refused (a
+	// metadata-only holder, an unjudged tree) downloads on its own.
+	single := c.PlanWait > 0
 	argv := []string{HelperBin, "model-cache", "--cache", ModelCacheMount, "--to", to, "--wait", strconv.Itoa(wait)}
 	for _, w := range d.Watch {
 		argv = append(argv, "--watch", w)

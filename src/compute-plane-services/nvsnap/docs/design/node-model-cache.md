@@ -128,8 +128,14 @@ Trade-offs:
 - A replica that would have downloaded only metadata is seeded with a complete tree when its node has one: the copy
   takes longer than its metadata download, and fills its volume with the whole checkpoint. This was already so before
   the rule.
-- Under single flight, for a download not detected as varying by pod, a metadata-only holder's streaming pods each fall
-  back to their own download after its stream ends (section 5).
+- Every download gets single flight, one detected as varying by pod included: without it each pod of such a model
+  downloads it from the registry (int15u gave these none; on one cluster 12 DeepSeek pods on 9 nodes each
+  downloaded 475 GiB). Each streamed tree is judged for the key before the volume is reported filled, so a
+  metadata-only holder's streaming pods, or pods of a key that varies by pod whose holder left a tree the rule cannot
+  judge, each fall back to their own download after the stream ends (section 5)
+  (`TestNodeModelCacheGivesSingleFlightToADownloadThatVariesByPod`,
+  `TestSingleFlightFollowersOfACompleteHolderStreamWhenTheDownloadVariesByPod`,
+  `TestSingleFlightFollowersOfAMetadataOnlyHolderFallBackWhenTheDownloadVariesByPod`).
 
 **Layout on the node.** One directory per key under `agent.nodeModelCache.root`:
 
@@ -284,6 +290,7 @@ Assumptions, and how each is checked:
 
 | Assumption | Status | How to verify |
 |---|---|---|
+| A download that varies by pod is downloaded from the registry once per cluster, its other pods streaming the holder's tree | verified in host tests only (this build); unverified on a cluster | count the model's `source="ngc"` inits (`ModelCacheSourceInits`) after a cold start of a multi-node DeepSeek function: 1 |
 | A cold CPU pod's spec is unchanged by admission | verified (host test `TestColdPodWithoutGPUsIsLeftAsItWas`, this build) | `go test ./internal/webhook -run TestColdPodWithoutGPUs` |
 | A CPU restore placeholder's init is wrapped and mounts the cache | verified (host tests in `internal/webhook/cpu_model_cache_test.go`, this build) | `go test ./internal/webhook -run SeedsItsDownloadFromTheNodeCache` |
 | A sibling link serves only a tree the rule proves complete | verified (host test `TestModelCacheNeverLinksAWorkerToAnIncompleteSibling`, this build) | `go test ./internal/agent -run NeverLinks` |

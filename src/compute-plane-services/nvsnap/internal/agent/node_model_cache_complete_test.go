@@ -13,9 +13,11 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelcache"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // The completeness rule (docs/design/node-model-cache.md, "Complete
@@ -269,6 +271,77 @@ func TestSingleFlightFollowersOfACompleteHolderStream(t *testing.T) {
 	})
 	assertTree(t, b.volume(pb, "ngc-models"), fullTree())
 	mcEventually(t, "b knows the streamed tree", func() bool { tree, _ := b.c.streamedTree(pb.UID); return tree != "" })
+}
+
+// variesByPodFlightPod is a single-flight pod whose download reads its
+// pod's identity, as DeepSeek's: a Grove index and ${HOSTNAME} in its
+// script. Admission gives it single flight like any other download.
+func variesByPodFlightPod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
+	t.Helper()
+	pod := flightPodWith(t, name, node, uid, func(p *corev1.Pod) {
+		c := &p.Spec.InitContainers[0]
+		c.Env = append(c.Env, corev1.EnvVar{Name: "GROVE_PCLQ_POD_INDEX", Value: "1"})
+		c.Args[0] = `echo "downloading on ${HOSTNAME}"; ` + c.Args[0]
+	})
+	if d, _ := webhook.ResolveModelCacheDownload(context.Background(), nil, pod, 0); !d.VariesByPod {
+		t.Fatal("fixture: the download should vary by pod")
+	}
+	return pod
+}
+
+// For a key whose download varies by pod, a follower of a metadata-only
+// holder streams its tree, finds shards missing, and gets no done marker:
+// its helper downloads on its own, and nothing streamed is harvested.
+func TestSingleFlightFollowersOfAMetadataOnlyHolderFallBackWhenTheDownloadVariesByPod(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	urls := map[string]string{}
+	a, b := newFlightNode(t, kube, "a", urls), newFlightNode(t, kube, "b", urls)
+	pa, pb := variesByPodFlightPod(t, "pa", "a", "ua"), variesByPodFlightPod(t, "pb", "b", "ub")
+	addPod(t, kube, pa)
+	addPod(t, kube, pb)
+	emptyVolumes(t, map[*mcNode]*corev1.Pod{a: pa, b: pb})
+	tickAll(a, b)
+	if a.plan(pa) != modelcache.PlanDownload || b.plan(pb) != modelcache.PlanWait {
+		t.Fatalf("plans %q %q; want download, wait", a.plan(pa), b.plan(pb))
+	}
+	a.downloadedLive(t, pa, metadataOnlyTree())
+	a.signal(t, pa)
+	mcEventually(t, "a's final manifest", func() bool { tickAll(a); return a.marker(pa, modelcache.FinalFile(string(pa.UID))) })
+	mcEventually(t, "b's stream ended", func() bool {
+		tickAll(a, b)
+		return !b.marker(pb, modelcache.StreamingFileOf(string(pb.UID)))
+	})
+	if b.marker(pb, modelcache.DoneFile(string(pb.UID))) {
+		t.Fatal("b's volume was reported filled with a tree that lacks its shards")
+	}
+	if tree, _ := b.c.streamedTree(pb.UID); tree != "" {
+		t.Fatal("b recorded the streamed tree for harvest")
+	}
+}
+
+// The regression: for a key whose download varies by pod, a follower of a
+// holder that downloaded every shard streams the tree and gets the done
+// marker, so the model is downloaded from the registry once, not once per
+// pod.
+func TestSingleFlightFollowersOfACompleteHolderStreamWhenTheDownloadVariesByPod(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	urls := map[string]string{}
+	a, b := newFlightNode(t, kube, "a", urls), newFlightNode(t, kube, "b", urls)
+	pa, pb := variesByPodFlightPod(t, "pa", "a", "ua"), variesByPodFlightPod(t, "pb", "b", "ub")
+	addPod(t, kube, pa)
+	addPod(t, kube, pb)
+	emptyVolumes(t, map[*mcNode]*corev1.Pod{a: pa, b: pb})
+	tickAll(a, b)
+	if a.plan(pa) != modelcache.PlanDownload || b.plan(pb) != modelcache.PlanWait {
+		t.Fatalf("plans %q %q; want download, wait", a.plan(pa), b.plan(pb))
+	}
+	a.downloadedLive(t, pa, fullTree())
+	a.signal(t, pa)
+	mcEventually(t, "b done", func() bool {
+		tickAll(a, b)
+		return b.marker(pb, modelcache.DoneFile(string(pb.UID)))
+	})
+	assertTree(t, b.volume(pb, "ngc-models"), fullTree())
 }
 
 // A generation built before the completeness rule records no verdict: it

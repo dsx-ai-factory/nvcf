@@ -790,33 +790,62 @@ func TestModelCacheMarksADownloadThatReadsItsPodsIdentity(t *testing.T) {
 	}
 }
 
-// A download that varies by pod gets no single flight: its streaming pods
-// would copy a tree that may not be theirs, then download anyway.
-func TestNodeModelCacheGivesNoSingleFlightToADownloadThatVariesByPod(t *testing.T) {
+// A download that varies by pod gets single flight like any other: one
+// pod of the key in the cluster downloads, and the others stream its tree.
+// Each streamed tree is still judged for the key (the agent's streamed:
+// a tree the completeness rule does not let be shared gets no done
+// marker, and that pod downloads on its own). Without single flight
+// (int15u), every pod of such a model downloaded it from the registry:
+// a DeepSeek init with Grove variables and ${HOSTNAME} in its script,
+// 12 pods on 9 nodes, 475 GiB each.
+func TestNodeModelCacheGivesSingleFlightToADownloadThatVariesByPod(t *testing.T) {
 	m := nodeCacheMutator(t)
 	m.NodeModelCache.PlanWait = 60
-	pod := ngcFunctionPod()
-	c := initByName(pod, "download-ngc-model")
-	c.Env = append(c.Env, corev1.EnvVar{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
-	out := applyPatches(t, pod, m.nodeModelCachePatches(context.Background(), pod, true))
-	init := initByName(out, "download-ngc-model")
-	if !wrappedByCache(init) {
-		t.Fatal("not wrapped")
-	}
-	for _, a := range init.Command {
-		if a == "--plan-wait" {
-			t.Fatalf("single flight for a download that varies by pod: %q", init.Command)
-		}
-	}
-	for _, v := range out.Spec.Volumes {
-		if v.Name == ModelCacheSignalVolume {
-			t.Fatal("a signal volume without single flight")
-		}
-	}
-	plain := ngcFunctionPod()
-	out = applyPatches(t, plain, m.nodeModelCachePatches(context.Background(), plain, true))
-	if !hasArgWebhook(initByName(out, "download-ngc-model").Command, "--plan-wait") {
-		t.Fatal("the plain download lost single flight")
+	for name, mutate := range map[string]func(c *corev1.Container){
+		"Grove index and the host name in the script": func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "GROVE_PCLQ_POD_INDEX", Value: "1"})
+			c.Args[0] = `echo "downloading on ${HOSTNAME}"` + "\n" + c.Args[0]
+		},
+		"StatefulSet POD_NAME": func(c *corev1.Container) {
+			c.Env = append(c.Env, corev1.EnvVar{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}})
+		},
+		"does not vary by pod": func(*corev1.Container) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := ngcFunctionPod()
+			mutate(initByName(pod, "download-ngc-model"))
+			d, ok := ResolveModelCacheDownload(context.Background(), nil, pod, m.MainContainer)
+			if !ok || d.VariesByPod != (name != "does not vary by pod") {
+				t.Fatalf("fixture: resolved %v, varies by pod %v", ok, d.VariesByPod)
+			}
+			out := applyPatches(t, pod, m.nodeModelCachePatches(context.Background(), pod, true))
+			init := initByName(out, "download-ngc-model")
+			if !wrappedByCache(init) {
+				t.Fatal("not wrapped")
+			}
+			if !hasArgWebhook(init.Command, "--plan-wait") || !hasArgWebhook(init.Command, "--signal") {
+				t.Fatalf("no single flight: %q", init.Command)
+			}
+			uid := false
+			for _, e := range init.Env {
+				if e.Name == PodUIDEnv && e.ValueFrom != nil && e.ValueFrom.FieldRef != nil && e.ValueFrom.FieldRef.FieldPath == "metadata.uid" {
+					uid = true
+				}
+			}
+			if !uid {
+				t.Fatal("the init does not get its pod's uid")
+			}
+			vol, mount := false, false
+			for _, v := range out.Spec.Volumes {
+				vol = vol || v.Name == ModelCacheSignalVolume
+			}
+			for _, vm := range init.VolumeMounts {
+				mount = mount || (vm.Name == ModelCacheSignalVolume && vm.MountPath == ModelCacheSignalMount)
+			}
+			if !vol || !mount {
+				t.Fatalf("signal volume %v, mounted %v", vol, mount)
+			}
+		})
 	}
 }
 
