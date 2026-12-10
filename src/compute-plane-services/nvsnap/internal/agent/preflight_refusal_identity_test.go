@@ -1,0 +1,282 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+// The identity of a preflight refusal, through the capture entrypoint
+// (considerGroupCapture) and the webhook's view (criuFallbackFor): a
+// refusal is of a live namespace, by UID, and of the agent bundle. Every
+// test runs the real preflight against a node agent whose host checks
+// find a socket no checkpoint saves (MPTCP), which refuses every capture
+// of the configuration.
+
+// refusalBed is an agent on node n0 whose host preflight refuses, with
+// namespaces of one function version.
+type refusalBed struct {
+	t  *testing.T
+	a  *Agent
+	cs *fake.Clientset
+	c  *criuAutoRestorer
+
+	mu         sync.Mutex
+	preflights map[string]int // host preflights asked, by namespace
+	leaders    map[string]*corev1.Pod
+	serial     int
+}
+
+func newRefusalBed(t *testing.T, namespaces ...string) *refusalBed {
+	t.Helper()
+	saved := groupWarmupWait
+	groupWarmupWait = 0
+	t.Cleanup(func() { groupWarmupWait = saved })
+	a, cs := fallbackAgent(t)
+	b := &refusalBed{t: t, a: a, cs: cs, c: &criuAutoRestorer{a: a}, preflights: map[string]int{}, leaders: map[string]*corev1.Pod{}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const prefix = "/v1/capture-preflight/pod/"
+		if !strings.HasPrefix(r.URL.Path, prefix) {
+			_ = json.NewEncoder(w).Encode([]string{}) // a pod's connections: none
+			return
+		}
+		ns, pod, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, prefix), "/")
+		b.mu.Lock()
+		b.preflights[ns]++
+		b.mu.Unlock()
+		_ = json.NewEncoder(w).Encode([]PreflightFinding{{Pod: pod, Container: r.URL.Query().Get("container"), Severity: preflightBlock,
+			Check: "socket", Detail: "process 7 (nats-server) holds MPTCP sockets"}})
+	}))
+	t.Cleanup(srv.Close)
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.config.ListenAddr = ":" + port
+	ctx := context.Background()
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n0"},
+		Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "127.0.0.1"}},
+			Allocatable: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}}}
+	if _, err := cs.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	agent := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-n0", Namespace: a.criuFailedNamespace(), Labels: map[string]string{"app": "nvsnap-agent"}},
+		Spec: corev1.PodSpec{NodeName: "n0"}, Status: corev1.PodStatus{Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
+	if _, err := cs.CoreV1().Pods(agent.Namespace).Create(ctx, agent, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ns := range namespaces {
+		b.createNamespace(ns)
+	}
+	return b
+}
+
+// createNamespace creates ns of function version pfr-version, under a
+// UID of its own.
+func (b *refusalBed) createNamespace(ns string) {
+	b.t.Helper()
+	b.serial++
+	n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: types.UID(ns + "-uid-" + strconv.Itoa(b.serial)),
+		Labels: map[string]string{"function-version-id": "pfr-version"}}}
+	if _, err := b.cs.CoreV1().Namespaces().Create(context.Background(), n, metav1.CreateOptions{}); err != nil {
+		b.t.Fatal(err)
+	}
+}
+
+// recreateNamespace deletes ns and creates it again under its old name.
+func (b *refusalBed) recreateNamespace(ns string) {
+	b.t.Helper()
+	if err := b.cs.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{}); err != nil {
+		b.t.Fatal(err)
+	}
+	b.createNamespace(ns)
+}
+
+// newLeader replaces ns's one-pod instance with a new, Ready one.
+func (b *refusalBed) newLeader(ns string) *corev1.Pod {
+	b.t.Helper()
+	ctx := context.Background()
+	if old := b.leaders[ns]; old != nil {
+		if err := b.cs.CoreV1().Pods(ns).Delete(ctx, old.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			b.t.Fatal(err)
+		}
+	}
+	b.serial++
+	p := withLibrary(admittedPod(0, 1, time.Second))
+	p.Namespace = ns
+	p.UID = types.UID(ns + "-pod-" + strconv.Itoa(b.serial))
+	isController := true
+	p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "engine", UID: "sts-" + types.UID(ns), Controller: &isController}}
+	if _, err := b.cs.CoreV1().Pods(ns).Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		b.t.Fatal(err)
+	}
+	b.leaders[ns] = p
+	return p
+}
+
+// deliver hands pod's event to considerGroupCapture and waits for its
+// capture to end: settled (decided for good) or left to be tried again.
+func (b *refusalBed) deliver(pod *corev1.Pod) (settled bool) {
+	b.t.Helper()
+	if !b.c.considerGroupCapture(context.Background(), pod) {
+		return true // decided at once
+	}
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if _, done := b.c.captureDecided.Load(pod.UID); done {
+			return true
+		}
+		if _, running := b.c.attempted.Load("capture/" + string(pod.UID)); !running {
+			return false
+		}
+	}
+	b.t.Fatalf("the capture of %s/%s did not end", pod.Namespace, pod.Name)
+	return false
+}
+
+func (b *refusalBed) preflighted(ns string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.preflights[ns]
+}
+
+// fallsBack is the webhook's view of ns's next pod of the configuration.
+func (b *refusalBed) fallsBack(ns string) bool {
+	p := withLibrary(admittedPod(0, 1, time.Second))
+	p.Namespace = ns
+	_, ok := b.a.criuFallbackFor(context.Background(), ns, criuURI(p), 0, "")
+	return ok
+}
+
+// A write error while the refusal is recorded settles nothing: the leader
+// is tried again, not marked done, and once the API answers the refusal
+// is recorded and the configuration falls back in the namespace.
+func TestRefusalWriteErrorSettlesNothing(t *testing.T) {
+	b := newRefusalBed(t, pfrOld)
+	ctx := context.Background()
+	scope, err := b.a.criuGroupScope(ctx, pfrOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader := b.newLeader(pfrOld)
+	name := criuGroupConfigMapName(criuGroupKeyDriver(criuURI(leader), scope, b.a.keyDriver(ctx)))
+	failed := false
+	b.cs.PrependReactor("create", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		cm, ok := act.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		if ok && cm.Name == name && !failed {
+			failed = true
+			return true, nil, apierrors.NewInternalError(errors.New("injected"))
+		}
+		return false, nil, nil
+	})
+	if b.deliver(leader) {
+		t.Fatal("the leader was settled although its refusal was not recorded")
+	}
+	if !failed {
+		t.Fatal("the record's create was never tried: the preflight did not refuse")
+	}
+	if b.fallsBack(pfrOld) {
+		t.Fatal("falls back on a refusal that was never written")
+	}
+	// The API answers again; the same leader's next event.
+	if !b.deliver(leader) {
+		t.Fatal("the retried capture was not settled")
+	}
+	if !b.fallsBack(pfrOld) {
+		t.Errorf("the fallback is not visible after the retry: record %v", getRecord(t, b.a, name))
+	}
+}
+
+// Two live namespaces of one function version whose new leaders
+// alternate: neither displaces the other's refusal, and each namespace is
+// preflighted once under the bundle.
+func TestRefusalAlternatingNamespacesPreflightOnce(t *testing.T) {
+	b := newRefusalBed(t, pfrOld, pfrNew)
+	for round := 0; round < 3; round++ {
+		for _, ns := range []string{pfrOld, pfrNew} {
+			if !b.deliver(b.newLeader(ns)) {
+				t.Fatalf("round %d, %s: the capture was left to be tried again", round, ns)
+			}
+		}
+	}
+	for _, ns := range []string{pfrOld, pfrNew} {
+		if n := b.preflighted(ns); n != 1 {
+			t.Errorf("%s was preflighted %d times under one bundle, want 1", ns, n)
+		}
+		if !b.fallsBack(ns) {
+			t.Errorf("%s does not fall back on its own refusal", ns)
+		}
+	}
+}
+
+// A namespace recreated under its old name is another namespace: the old
+// one's refusal does not hold for it, and its own instance is preflighted.
+func TestRefusalRecreatedNamespaceDecidesAfresh(t *testing.T) {
+	b := newRefusalBed(t, pfrOld)
+	if !b.deliver(b.newLeader(pfrOld)) || b.preflighted(pfrOld) != 1 || !b.fallsBack(pfrOld) {
+		t.Fatalf("the first namespace was not refused: preflights %d", b.preflighted(pfrOld))
+	}
+	b.recreateNamespace(pfrOld)
+	if b.fallsBack(pfrOld) {
+		t.Error("the recreated namespace falls back on its predecessor's refusal")
+	}
+	if !b.deliver(b.newLeader(pfrOld)) {
+		t.Fatal("the recreated namespace's capture was left to be tried again")
+	}
+	if n := b.preflighted(pfrOld); n != 2 {
+		t.Errorf("preflights %d, want 2: the recreated namespace's instance is preflighted afresh", n)
+	}
+	if !b.fallsBack(pfrOld) {
+		t.Error("the recreated namespace does not fall back on its own refusal")
+	}
+}
+
+// A capture's claim at the attempt limit that never ended (its capture
+// failed after its pods were deleted, its agent restarted) is taken over
+// by no agent (criuGroupRecaptures), so it expires where it is read: the
+// configuration falls back as on a failed capture rather than start cold
+// for good (invariant 7). A claim still within its capture's time, or one
+// with attempts left (taken over), does not.
+func TestAbandonedClaimAtTheLimitFallsBack(t *testing.T) {
+	long := time.Now().Add(-criuGroupCaptureTimeout - time.Hour).UTC().Format(time.RFC3339)
+	recent := time.Now().UTC().Format(time.RFC3339)
+	for name, c := range map[string]struct {
+		captures, startedAt string
+		want                bool
+	}{
+		"at the limit, abandoned":            {"4", long, true},
+		"at the limit exactly, abandoned":    {strconv.Itoa(criuGroupMaxCaptures), long, true},
+		"at the limit, no start time":        {"4", "", true},
+		"at the limit, capture under way":    {"4", recent, false},
+		"attempts left, abandoned (retaken)": {"1", long, false},
+	} {
+		a, _ := refusalAgent(t, record("", map[string]string{"state": criuGroupStateCapturing, "captures": c.captures,
+			"startedAt": c.startedAt, "source": pfrNew + "/engine-0", groupAgentBundleKey: fbBundle}))
+		for _, ns := range []string{pfrOld, pfrNew} {
+			fb, ok := a.criuFallbackFor(context.Background(), ns, "cache://cfg", 0, "")
+			if ok != c.want || (ok && fb.Reason != criuGroupStateFailed) {
+				t.Errorf("%s, %s: fallback %+v %v, want %v", name, ns, fb, ok, c.want)
+			}
+		}
+	}
+}

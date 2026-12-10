@@ -57,6 +57,11 @@ for the current `agentBundle`, `state=failed` (capture failed), `state=restore-f
 any bundle, until `criuGroupMaxCaptures` is spent; once it is, the record falls back whatever its bundle. A fallback pod is never taken for a CRIU capture, since its restore
 placeholder would lack its cachedir. A usable record, or none, changes nothing.
 
+A capture's claim (`state=capturing`) past its capture's time with `criuGroupMaxCaptures` spent falls back as a
+failed capture (`claimAbandonedAtLimit` in `criu_fallback.go`). No agent takes such a claim over, and its capture may
+have failed where nothing wrote the failure (its pods deleted, its agent restarted); read as `capturing`, it would
+leave the configuration starting cold for good. A stale claim with attempts left is taken over instead.
+
 A record of another process configuration is replaced, whatever its state, unless it is `capturing` or `verifying`.
 The key leaves out per-deployment settings such as `DYN_NAMESPACE_WORKER_SUFFIX`, and admission refuses to restore a
 pod whose process configuration differs from its checkpoint's, so after a redeploy that changes one, the record could
@@ -114,23 +119,31 @@ the current bundle (`configurationRefusal` in `internal/agent/capture_preflight.
 frozen, the refusal spends no capture attempt (the claim's count is given back). Blocks that can clear (a pod
 restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture.
 
-A refusal is scoped to the namespace it refused (`refusedNamespace`, `refusedElsewhere` in `criu_fallback.go`).
-What the preflight found may belong to one deployment only: a companion admitted by an older webhook, before it
-injected `GODEBUG=multipathtcp=0`, holds MPTCP sockets that the same companion admitted after the fix does not.
+A refusal is of the namespace it refused, told by the namespace's UID, and of the bundle that refused it: the
+record holds `refused.<namespace UID>=<bundle>` for each namespace refused (`refusedIn`, `isRefusal` in
+`criu_fallback.go`). What the preflight found may belong to one deployment only: a companion admitted by an older
+webhook, before it injected `GODEBUG=multipathtcp=0`, holds MPTCP sockets that the same companion admitted after the
+fix does not. A namespace deleted and recreated under its old name has a new UID, so it is decided afresh.
 
 | Pod or instance of | Falls back (2.2) | Its capture claims the record |
 | --- | --- | --- |
-| the refused namespace | yes, under the refusing bundle | no, under the refusing bundle (no retry loop) |
-| another namespace (a later deployment of the same function version) | no | yes, whatever attempts are left; the preflight runs again |
+| the refused namespace (same UID) | yes, under the refusing bundle | no, under the refusing bundle (no retry loop) |
+| another namespace (a later deployment of the same function version, or the name recreated) | no | yes, whatever attempts are left; the preflight runs again |
 | any namespace, after a new bundle | no, while attempts remain (2.2) | yes, while attempts remain |
 
-So a refusal is retried at most once per namespace per bundle: by the first instance of a later deployment whose
-pods are admitted for CRIU. If that instance is refused too, the record moves to its namespace (`source`), which
-then falls back; the earlier namespace's new pods are admitted for CRIU again and are themselves preflighted at
-most once each (a pod's capture is decided once, `captureDecided`). Records written before this scoping
-(`state=failed`, reason `preflight: ...`) read the same way, so they stop forcing a later deployment to fall back
-without being deleted. A failure of a capture that froze the instance (any other `reason`) is unchanged: every
-namespace falls back under its bundle.
+So each live namespace is preflighted at most once per bundle: by its first instance admitted for CRIU. If that
+instance is refused too, its namespace is added to the record beside the earlier ones (the record is taken over in
+one compare-and-swap that keeps their `refused.*` entries of the current bundle), and it then falls back. Namespaces
+whose new leaders alternate do not displace each other's refusal. Entries of an older bundle are dropped when a
+refusal is next recorded. Records written before refusals were keyed by namespace UID (`state=failed`, reason
+`preflight: ...`, no `refused.*` entry) refuse no namespace: each is preflighted again once. A failure of a capture
+that froze the instance (any other `reason`) is unchanged: every namespace falls back under its bundle.
+
+Nothing is settled on an error. When the namespace's UID cannot be read for the configuration's record, or the
+refusal or one of its aliases cannot be written, the capture is left to be tried again (`captureGroup` returns retry) rather than its leader decided: an
+unwritten refusal would leave the configuration admitted for CRIU and not falling back. The retry finds a refusal
+already written and writes only what is missing. In the webhook, a namespace whose UID cannot be read is not taken
+for another: it falls back on the record (the cachedir always serves).
 
 ### 2.6 A workload that fails under the gpushare library
 

@@ -98,7 +98,7 @@ func blocking(fs []PreflightFinding) []PreflightFinding {
 
 // preflightRefusalPrefix starts the reason of every refusal
 // configurationRefusal makes: how a record tells a refusal (nothing was
-// frozen) from a capture that failed (refusedNamespace).
+// frozen) from a capture that failed (isRefusal).
 const preflightRefusalPrefix = "preflight: "
 
 // configurationRefusal is why the blocking findings fs refuse every

@@ -343,7 +343,11 @@ func (c *criuAutoRestorer) poolSlotForCapture(ctx context.Context, base, ns stri
 		if err != nil {
 			return "", false
 		}
-		if c.groupRecaptures(ctx, cm.Data, ns) || (replace != nil && replace(cm.Data)) {
+		again, err := c.groupRecaptures(ctx, cm.Data, ns)
+		if err != nil {
+			return "", false // as a record that cannot be read
+		}
+		if again || (replace != nil && replace(cm.Data)) {
 			return key, true
 		}
 	}

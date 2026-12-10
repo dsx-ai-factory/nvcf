@@ -26,6 +26,9 @@ import (
 const (
 	pfrOld = "pfr-old"
 	pfrNew = "pfr-new"
+
+	pfrOldUID = "pfr-old-uid"
+	pfrNewUID = "pfr-new-uid"
 )
 
 // refusalAgent is fallbackAgent with namespaces pfrOld and pfrNew of one
@@ -35,8 +38,8 @@ func refusalAgent(t *testing.T, objs ...corev1.ConfigMap) (*Agent, string) {
 	t.Helper()
 	a, cs := fallbackAgent(t)
 	ctx := context.Background()
-	for _, ns := range []string{pfrOld, pfrNew} {
-		if _, err := cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns,
+	for ns, uid := range map[string]types.UID{pfrOld: pfrOldUID, pfrNew: pfrNewUID} {
+		if _, err := cs.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: uid,
 			Labels: map[string]string{"function-version-id": "pfr-version"}}}, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -65,19 +68,25 @@ func leaderIn(ns string) *corev1.Pod {
 	return p
 }
 
-// A record as recordRefusal wrote it before refusals were scoped to their
-// namespace: state=failed, reason "preflight: ...". Such records exist on
-// clusters today and must stop forcing every later deployment to fall back.
-func legacyRefusal(captures string) corev1.ConfigMap {
-	return record("", map[string]string{"state": criuGroupStateFailed, "reason": "preflight: kv-0: process 7 (nats-server) holds MPTCP sockets",
-		"captures": captures, "source": pfrOld + "/engine-0", "startedAt": time.Now().UTC().Format(time.RFC3339), groupAgentBundleKey: fbBundle})
+// A record of the preflight's refusal under fbBundle of the namespaces of
+// UIDs uids, the last refused from pfr-old. With none, a record as
+// recordRefusal wrote it before refusals were keyed by namespace UID.
+func refusalRecord(captures string, uids ...string) corev1.ConfigMap {
+	d := map[string]string{"state": criuGroupStateFailed, "reason": "preflight: kv-0: process 7 (nats-server) holds MPTCP sockets",
+		"captures": captures, "source": pfrOld + "/engine-0", "startedAt": time.Now().UTC().Format(time.RFC3339), groupAgentBundleKey: fbBundle}
+	for _, u := range uids {
+		d[refusalKeyPrefix+u] = fbBundle
+	}
+	return record("", d)
 }
 
 // The webhook's view: a preflight refusal falls back only in the namespace
 // whose instance was refused. A later deployment of the configuration is
 // admitted for CRIU, so its instance is preflighted (and captured) again.
+// A record that names no namespace UID (written before refusals were
+// keyed by it) refuses none: each namespace is preflighted again, once.
 func TestPreflightRefusalFallsBackOnlyInItsNamespace(t *testing.T) {
-	a, _ := refusalAgent(t, legacyRefusal("1"))
+	a, _ := refusalAgent(t, refusalRecord("1", pfrOldUID))
 	ctx := context.Background()
 	if fb, ok := a.criuFallbackFor(ctx, pfrOld, "cache://cfg", 0, ""); !ok || fb.Reason != criuGroupStateFailed {
 		t.Errorf("the refused namespace: fallback %v %v, want failed", fb, ok)
@@ -85,12 +94,34 @@ func TestPreflightRefusalFallsBackOnlyInItsNamespace(t *testing.T) {
 	if fb, ok := a.criuFallbackFor(ctx, pfrNew, "cache://cfg", 0, ""); ok {
 		t.Errorf("a later deployment falls back on another namespace's refusal: %v", fb)
 	}
+	legacy, _ := refusalAgent(t, refusalRecord("1"))
+	for _, ns := range []string{pfrOld, pfrNew} {
+		if fb, ok := legacy.criuFallbackFor(ctx, ns, "cache://cfg", 0, ""); ok {
+			t.Errorf("%s falls back on a refusal of no namespace UID: %v", ns, fb)
+		}
+	}
+}
+
+// A namespace whose UID cannot be read is not taken for another: it falls
+// back on the refusal (the cachedir always serves).
+func TestPreflightRefusalUnreadableNamespaceFallsBack(t *testing.T) {
+	a, _ := refusalAgent(t, refusalRecord("1", pfrOldUID))
+	cs := a.kubeClient.(*fake.Clientset)
+	cs.PrependReactor("get", "namespaces", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.(k8stesting.GetAction).GetName() == pfrNew {
+			return true, nil, apierrors.NewInternalError(errors.New("injected"))
+		}
+		return false, nil, nil
+	})
+	if _, ok := a.criuFallbackFor(context.Background(), pfrNew, "cache://cfg", 0, ""); !ok {
+		t.Error("a namespace that could not be read was admitted for CRIU on another namespace's refusal")
+	}
 }
 
 // A capture that froze the instance and failed is unchanged: every
 // deployment of the configuration falls back under this bundle.
 func TestCaptureFailureStillFallsBackEverywhere(t *testing.T) {
-	failed := legacyRefusal("1")
+	failed := refusalRecord("1", pfrOldUID)
 	failed.Data["reason"] = "group pfr-old 1 of 1 members failed: engine-0: criu dump exited 1"
 	a, _ := refusalAgent(t, failed)
 	for _, ns := range []string{pfrOld, pfrNew} {
@@ -105,7 +136,7 @@ func TestCaptureFailureStillFallsBackEverywhere(t *testing.T) {
 // later deployment it is, whatever attempts the refusals counted before.
 func TestPreflightRefusalRetriedInANewNamespaceOnly(t *testing.T) {
 	for _, captures := range []string{"1", "3"} {
-		a, key := refusalAgent(t, legacyRefusal(captures))
+		a, key := refusalAgent(t, refusalRecord(captures, pfrOldUID))
 		c := &criuAutoRestorer{a: a}
 		ctx := context.Background()
 		if rec, err := c.claimGroupRecord(ctx, key, 0, leaderIn(pfrOld), 2); err != nil || rec != nil {
@@ -122,28 +153,51 @@ func TestPreflightRefusalRetriedInANewNamespaceOnly(t *testing.T) {
 }
 
 // A refusal froze nothing, so it spends none of the configuration's
-// capture attempts, and a refusal in a later deployment moves the record
-// to that namespace: only it falls back now, and it is not retried there.
+// capture attempts, and a refusal in a later deployment is added to the
+// record beside the earlier one: both namespaces fall back now, and
+// neither is retried under this bundle.
 func TestPreflightRefusalSpendsNoAttempt(t *testing.T) {
-	a, key := refusalAgent(t, legacyRefusal("1"))
+	a, key := refusalAgent(t, refusalRecord("1", pfrOldUID))
 	c := &criuAutoRestorer{a: a}
 	ctx := context.Background()
 	log := logrus.NewEntry(logrus.New())
-	c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: kv-0: MPTCP again", log)
+	if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: kv-0: MPTCP again", log); err != nil {
+		t.Fatal(err)
+	}
 	d := getRecord(t, a, criuGroupConfigMapName(key))
-	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: kv-0: MPTCP again" || d["source"] != pfrNew+"/engine-0" || d["captures"] != "1" {
+	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: kv-0: MPTCP again" || d["source"] != pfrNew+"/engine-0" || d["captures"] != "1" ||
+		!refusedIn(d, pfrOldUID, fbBundle) || !refusedIn(d, pfrNewUID, fbBundle) {
 		t.Fatalf("record after the later deployment's refusal: %v", d)
 	}
-	if _, ok := a.criuFallbackFor(ctx, pfrNew, "cache://cfg", 0, ""); !ok {
-		t.Error("the newly refused namespace does not fall back")
-	}
-	if fb, ok := a.criuFallbackFor(ctx, pfrOld, "cache://cfg", 0, ""); ok {
-		t.Errorf("the namespace refused before still falls back: %v", fb)
+	for _, ns := range []string{pfrOld, pfrNew} {
+		if _, ok := a.criuFallbackFor(ctx, ns, "cache://cfg", 0, ""); !ok {
+			t.Errorf("%s does not fall back on its refusal", ns)
+		}
 	}
 	// Bounded: the namespace just refused does not claim it again.
-	c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: a third time", log)
+	if err := c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: a third time", log); err != nil {
+		t.Fatal(err)
+	}
 	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: kv-0: MPTCP again" {
 		t.Errorf("refused twice in one namespace: %v", again)
+	}
+}
+
+// A refusal of an older bundle is over: it is dropped when another
+// namespace's refusal is recorded under the current one.
+func TestPreflightRefusalOfAnOlderBundleIsDropped(t *testing.T) {
+	old := refusalRecord("1")
+	old.Data[refusalKeyPrefix+pfrOldUID] = "older-bundle"
+	old.Data[groupAgentBundleKey] = "older-bundle"
+	a, key := refusalAgent(t, old)
+	c := &criuAutoRestorer{a: a}
+	if err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: x",
+		logrus.NewEntry(logrus.New())); err != nil {
+		t.Fatal(err)
+	}
+	d := getRecord(t, a, criuGroupConfigMapName(key))
+	if _, kept := d[refusalKeyPrefix+pfrOldUID]; kept || !refusedIn(d, pfrNewUID, fbBundle) {
+		t.Errorf("record %v: want only pfr-new's refusal, under the current bundle", d)
 	}
 }
 
@@ -156,7 +210,7 @@ func TestPreflightRefusalSpendsNoAttempt(t *testing.T) {
 func TestRecordRefusalLeavesNoClaimWhenAWriteFails(t *testing.T) {
 	for _, captures := range []string{"1", "3"} {
 		for failAt := 0; failAt <= 3; failAt++ { // 0: no write fails
-			a, key := refusalAgent(t, legacyRefusal(captures))
+			a, key := refusalAgent(t, refusalRecord(captures, pfrOldUID))
 			c := &criuAutoRestorer{a: a}
 			name := criuGroupConfigMapName(key)
 			writes := 0
@@ -170,24 +224,27 @@ func TestRecordRefusalLeavesNoClaimWhenAWriteFails(t *testing.T) {
 				}
 				return false, nil, nil
 			})
-			c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: kv-0: MPTCP again",
+			err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: kv-0: MPTCP again",
 				logrus.NewEntry(logrus.New()))
 			d := getRecord(t, a, name)
 			if d["state"] != criuGroupStateFailed {
 				t.Errorf("captures %s, write %d fails: the refusal left a claim: %v", captures, failAt, d)
 				continue
 			}
-			switch refusedNamespace(d) {
-			case pfrNew:
+			if !refusedIn(d, pfrOldUID, fbBundle) {
+				t.Errorf("captures %s, write %d fails: the earlier refusal was lost: %v", captures, failAt, d)
+			}
+			// Any write that failed (the record's, or its alias's) is
+			// reported, so the caller settles nothing and tries again.
+			if injected := failAt > 0 && writes >= failAt; injected != (err != nil) {
+				t.Errorf("captures %s, write %d fails: error %v", captures, failAt, err)
+			}
+			if refusedIn(d, pfrNewUID, fbBundle) {
 				if d["captures"] != captures {
 					t.Errorf("captures %s, write %d fails: the refusal spent an attempt: %v", captures, failAt, d)
 				}
-			case pfrOld:
-				if failAt == 0 {
-					t.Errorf("captures %s: the refusal was not recorded: %v", captures, d)
-				}
-			default:
-				t.Errorf("captures %s, write %d fails: not a refusal record: %v", captures, failAt, d)
+			} else if failAt == 0 {
+				t.Errorf("captures %s: the refusal was not recorded: %v", captures, d)
 			}
 		}
 	}
@@ -196,23 +253,32 @@ func TestRecordRefusalLeavesNoClaimWhenAWriteFails(t *testing.T) {
 // The pure rule, for records of every shape.
 func TestCRIUFallbackReasonPreflightRefusal(t *testing.T) {
 	now := time.Now()
-	refusal := func(source, reason string) map[string]string {
-		return map[string]string{"state": criuGroupStateFailed, "reason": reason, "captures": "1", "source": source, groupAgentBundleKey: fbBundle}
+	refusal := func(reason string, refused map[string]string) map[string]string {
+		d := map[string]string{"state": criuGroupStateFailed, "reason": reason, "captures": "1", "source": "a/p", groupAgentBundleKey: fbBundle}
+		for uid, bundle := range refused {
+			d[refusalKeyPrefix+uid] = bundle
+		}
+		return d
 	}
+	a := map[string]string{"a-uid": fbBundle}
 	for name, c := range map[string]struct {
-		d    map[string]string
-		ns   string
-		want string
+		d     map[string]string
+		nsUID string
+		want  string
 	}{
-		"refusal, its namespace":                 {refusal("a/p", "preflight: x"), "a", criuGroupStateFailed},
-		"refusal, another namespace":             {refusal("a/p", "preflight: x"), "b", ""},
-		"refusal, no source":                     {refusal("", "preflight: x"), "b", criuGroupStateFailed},
-		"refusal, namespace unknown":             {refusal("a/p", "preflight: x"), "", criuGroupStateFailed},
-		"capture failure, another namespace":     {refusal("a/p", "criu dump exited 1"), "b", criuGroupStateFailed},
-		"reason only mentions preflight":         {refusal("a/p", "group: preflight: x"), "b", criuGroupStateFailed},
-		"restore failed with a preflight reason": {map[string]string{"state": criuGroupStateRestoreFailed, "reason": "preflight: x", "captures": "3", "source": "a/p"}, "b", criuGroupStateRestoreFailed},
+		"refusal, its namespace":                     {refusal("preflight: x", a), "a-uid", criuGroupStateFailed},
+		"refusal, another namespace":                 {refusal("preflight: x", a), "b-uid", ""},
+		"refusal, its namespace recreated":           {refusal("preflight: x", a), "a-uid-2", ""},
+		"refusal, two namespaces":                    {refusal("preflight: x", map[string]string{"a-uid": fbBundle, "b-uid": fbBundle}), "b-uid", criuGroupStateFailed},
+		"refusal, its namespace under an old bundle": {refusal("preflight: x", map[string]string{"a-uid": "older"}), "a-uid", ""},
+		"refusal of no namespace UID":                {refusal("preflight: x", nil), "b-uid", ""},
+		"refusal, namespace unknown":                 {refusal("preflight: x", a), "", criuGroupStateFailed},
+		"capture failure, another namespace":         {refusal("criu dump exited 1", a), "b-uid", criuGroupStateFailed},
+		"reason only mentions preflight":             {refusal("group: preflight: x", a), "b-uid", criuGroupStateFailed},
+		"restore failed with a preflight reason": {map[string]string{"state": criuGroupStateRestoreFailed, "reason": "preflight: x", "captures": "3",
+			"source": "a/p", refusalKeyPrefix + "a-uid": fbBundle}, "b-uid", criuGroupStateRestoreFailed},
 	} {
-		if got := criuFallbackReason(c.d, now, fbBundle, c.ns); got != c.want {
+		if got := criuFallbackReason(c.d, now, fbBundle, c.nsUID); got != c.want {
 			t.Errorf("%s: got %q, want %q", name, got, c.want)
 		}
 	}
@@ -236,7 +302,7 @@ func TestConsiderGroupCaptureRetriesARefusalInANewNamespaceOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refusal := legacyRefusal("1")
+	refusal := refusalRecord("1", pfrOldUID)
 	refusal.Name = criuGroupConfigMapName(criuGroupKeyDriver(criuURI(leader(pfrOld)), scope, a.keyDriver(ctx)))
 	refusal.Namespace = a.criuFailedNamespace()
 	if _, err := a.kubeClient.CoreV1().ConfigMaps(refusal.Namespace).Create(ctx, &refusal, metav1.CreateOptions{}); err != nil {

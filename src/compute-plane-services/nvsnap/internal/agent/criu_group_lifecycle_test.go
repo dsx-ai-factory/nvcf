@@ -711,7 +711,7 @@ func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 		{"complete, whatever the namespace", map[string]string{"state": criuGroupStateComplete, "captures": "1", "sourceNamespace": "gone"}, false},
 		{"capturing, whatever the namespace", map[string]string{"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), "sourceNamespace": "gone"}, false},
 	} {
-		if got := c.groupRecaptures(ctx, tc.data, ""); got != tc.want {
+		if got, err := c.groupRecaptures(ctx, tc.data, ""); err != nil || got != tc.want {
 			t.Errorf("%s: recaptures = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -725,7 +725,7 @@ func TestGroupRecaptures_UnreadableNamespaceKeepsTheRecord(t *testing.T) {
 	})
 	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
 	data := map[string]string{"state": criuGroupStateVerifying, "captures": "1", "sourceNamespace": "fn"}
-	if c.groupRecaptures(context.Background(), data, "") {
+	if again, _ := c.groupRecaptures(context.Background(), data, ""); again {
 		t.Error("a namespace the agent cannot read must not release the record")
 	}
 }
