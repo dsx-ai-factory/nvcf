@@ -312,3 +312,47 @@ func TestRestoreTail_PrepareFailsKillsTheTreeCRIURestored(t *testing.T) {
 		})
 	}
 }
+
+// PID reuse during the host scan: the scan reads the tree's pid 21 while
+// it is the restored rank, then pid 21 is freed and taken by an unrelated
+// process, whose child (pid 40) the scan reads next. At the kill, pid 21
+// is rejected for its start time; its unrelated child must be left alone
+// too, because its ancestry no longer reaches the restored root.
+func TestKillRestoredTree_PidReuseMidScanSparesUnrelatedChild(t *testing.T) {
+	proc := t.TempDir()
+	writeStatPPID(t, proc, 20, 1, 200)  // the restored root
+	writeStatPPID(t, proc, 21, 20, 201) // a GPU rank (read by the scan)
+	writeStatPPID(t, proc, 22, 20, 202) // the front process
+	writeStatPPID(t, proc, 40, 1, 50)   // another workload's process, about to exit
+	orig := treeScanStat
+	t.Cleanup(func() { treeScanStat = orig })
+	treeScanStat = func(procBase string, pid int) (procStat, error) {
+		if pid == 40 {
+			// Between the scan's reads: the rank exits, an unrelated
+			// process takes pid 21, and its child takes pid 40.
+			writeStatPPID(t, proc, 21, 7, 901)
+			writeStatPPID(t, proc, 40, 21, 902)
+		}
+		return readProcStat(procBase, pid)
+	}
+	var killed []int
+	// The fake signal checks the start time as pidfdKill does.
+	kill := func(pid int, start uint64) error {
+		st, err := readProcStat(proc, pid)
+		if err != nil {
+			return err
+		}
+		if st.start != start {
+			return fmt.Errorf("pid %d started at %d, not %d", pid, st.start, start)
+		}
+		killed = append(killed, pid)
+		return nil
+	}
+	_, _ = killRestoredTree(proc, 20, 200, kill)
+	if slices.Contains(killed, 40) {
+		t.Errorf("killed %v: pid 40, the child of the process that took pid 21, is not the tree's", killed)
+	}
+	if !slices.Contains(killed, 20) || !slices.Contains(killed, 22) {
+		t.Errorf("killed %v, want the root 20 and its child 22", killed)
+	}
+}

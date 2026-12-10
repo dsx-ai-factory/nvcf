@@ -294,11 +294,24 @@ func restoredTreeWatch(procBase string, gpu bool, pid *int, start *uint64) func(
 	}
 }
 
+// treeScanStat reads a process's stat during killRestoredTree's host
+// scan; a test replaces it to change the host mid-scan.
+var treeScanStat = readProcStat
+
 // killRestoredTree SIGKILLs (signal) the restored tree whose root is host
 // pid root, started at start: the root and every descendant, found by
 // their parents, each with its own start time for signal to check. A root
 // whose start time is not start (its pid now another process's) is not
 // touched. It returns how many it killed.
+//
+// A pid is only a name: between the host scan's reads, a process of the
+// tree can exit and its pid go to an unrelated process, whose child the
+// scan then reads as the tree's. So no process is signalled on the scan's
+// word alone: just before its kill, its whole line of parents up to the
+// root is read again (verifyTreeAncestry), child first, each with the
+// start time the scan recorded. A process whose line no longer reaches
+// the root that way is left alone. The tree is killed leaves first, so a
+// process's parents are still there to be checked when it is.
 func killRestoredTree(procBase string, root int, start uint64, signal func(pid int, start uint64) error) (int, error) {
 	if root <= 0 {
 		return 0, errors.New("no restored root to kill")
@@ -314,32 +327,36 @@ func killRestoredTree(procBase string, root int, start uint64, signal func(pid i
 	if err != nil {
 		return 0, err
 	}
-	type proc struct {
-		pid   int
-		start uint64
-	}
-	children := map[int][]proc{}
+	children := map[int][]treeProc{}
 	for _, e := range ents {
 		pid, aerr := strconv.Atoi(e.Name())
 		if aerr != nil {
 			continue
 		}
-		if s, serr := readProcStat(procBase, pid); serr == nil {
-			children[s.ppid] = append(children[s.ppid], proc{pid, s.start})
+		if s, serr := treeScanStat(procBase, pid); serr == nil {
+			children[s.ppid] = append(children[s.ppid], treeProc{pid: pid, start: s.start})
 		}
 	}
-	tree, seen := []proc{{root, start}}, map[int]bool{root: true}
+	tree, seen := []treeProc{{pid: root, start: start, parent: -1}}, map[int]bool{root: true}
 	for i := 0; i < len(tree); i++ {
 		for _, c := range children[tree[i].pid] {
 			if !seen[c.pid] {
 				seen[c.pid] = true
+				c.parent = i
 				tree = append(tree, c)
 			}
 		}
 	}
 	n := 0
 	var errs []error
-	for _, p := range tree {
+	for i := len(tree) - 1; i >= 0; i-- {
+		p := tree[i]
+		if verr := verifyTreeAncestry(procBase, tree, i); verr != nil {
+			if !errors.Is(verr, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("leaving host pid %d alone: %w", p.pid, verr))
+			}
+			continue
+		}
 		if kerr := signal(p.pid, p.start); kerr != nil && !errors.Is(kerr, syscall.ESRCH) {
 			errs = append(errs, fmt.Errorf("kill %d: %w", p.pid, kerr))
 			continue
@@ -347,6 +364,46 @@ func killRestoredTree(procBase string, root int, start uint64, signal func(pid i
 		n++
 	}
 	return n, errors.Join(errs...)
+}
+
+// treeProc is a process of a restored tree as the host scan found it:
+// parent is the index, in the scan's tree, of the parent it was found
+// under (-1 for the root).
+type treeProc struct {
+	pid    int
+	start  uint64
+	parent int
+}
+
+// verifyTreeAncestry checks, now, that tree[i] is still a descendant of
+// the tree's root: its stat and each parent's, read child first, show the
+// start time the scan recorded and the parent the scan found it under. A
+// pid's later holder, or a process whose parent's pid another process now
+// holds, fails it.
+//
+// Child first is what makes the line hold at once: reading a parent after
+// its child's stat named it, with the start time recorded, shows that
+// process held the pid all along (a pid is not reused while its process
+// lives), so it was the child's parent when the child's stat was read.
+func verifyTreeAncestry(procBase string, tree []treeProc, i int) error {
+	for steps := 0; i >= 0; steps++ {
+		if steps > len(tree) {
+			return errors.New("the tree's parents form a loop")
+		}
+		p := tree[i]
+		st, err := readProcStat(procBase, p.pid)
+		if err != nil {
+			return err
+		}
+		if st.start != p.start {
+			return fmt.Errorf("host pid %d started at %d, not %d: another process now holds it", p.pid, st.start, p.start)
+		}
+		if p.parent >= 0 && st.ppid != tree[p.parent].pid {
+			return fmt.Errorf("host pid %d's parent is %d, not %d: it no longer descends from the restored root", p.pid, st.ppid, tree[p.parent].pid)
+		}
+		i = p.parent
+	}
+	return nil
 }
 
 // pidfdKill SIGKILLs host pid pid only while it is the process that
