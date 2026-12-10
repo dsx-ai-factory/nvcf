@@ -20,19 +20,19 @@ fe00::0	ip6-localnet
 `
 
 func TestPodHostNames(t *testing.T) {
-	got := podHostNames([]byte(kubeletHosts), "10.245.21.34")
+	got, _ := podHostNames([]byte(kubeletHosts), "10.245.21.34")
 	want := []string{"dsv-0-decode-0-decode-ldr-0.dsv-0.kd-dsv.svc.cluster.local", "dsv-0-decode-0-decode-ldr-0"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("names = %v, want %v", got, want)
 	}
-	if got := podHostNames([]byte(kubeletHosts), "10.245.99.9"); got != nil {
+	if got, _ := podHostNames([]byte(kubeletHosts), "10.245.99.9"); got != nil {
 		t.Errorf("another address: %v, want none", got)
 	}
-	if got := podHostNames([]byte(kubeletHosts), "not-an-ip"); got != nil {
+	if got, _ := podHostNames([]byte(kubeletHosts), "not-an-ip"); got != nil {
 		t.Errorf("bad address: %v, want none", got)
 	}
 	// A comment on the line is not a name.
-	if got := podHostNames([]byte("10.0.0.1 a # b c\n"), "10.0.0.1"); !reflect.DeepEqual(got, []string{"a"}) {
+	if got, _ := podHostNames([]byte("10.0.0.1 a # b c\n"), "10.0.0.1"); !reflect.DeepEqual(got, []string{"a"}) {
 		t.Errorf("comment: %v", got)
 	}
 }
@@ -174,5 +174,56 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	}
 	if err := writeRestoredHostNames(base, 8, nil); err != nil {
 		t.Errorf("nothing to write: %v", err)
+	}
+}
+
+// A line longer than bufio.Scanner's default 64 KiB token (a 68 kB alias
+// line) must not end the rewrite there: every entry after it is kept, or
+// the rewrite fails loudly. It is never reported done with entries lost.
+func TestWriteRestoredHostNames_LongLineKeepsLaterEntries(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "7", "root", "etc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	long := "10.1.1.1\t" + strings.Repeat("a", 68*1000) + "\n"
+	after := "10.2.2.2\tafter-the-long-line\n10.3.3.3\tlast-entry\n"
+	p := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(p, []byte(kubeletHosts+long+after), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}
+	if err := writeRestoredHostNames(base, 7, aliases); err != nil {
+		t.Fatalf("rewrite: %v", err)
+	}
+	b, _ := os.ReadFile(p)
+	for _, want := range []string{long, after, "10.0.0.9\tldr-0\n"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("rewritten file lost %.40q (%d bytes left)", want, len(b))
+		}
+	}
+	// The capture reads the same file: a name after the long line is found.
+	if got, err := capturedHostNames(base, 7, "10.3.3.3"); err != nil || len(got) != 1 || got[0] != "last-entry" {
+		t.Errorf("captured names after the long line = %v (%v), want [last-entry]", got, err)
+	}
+}
+
+// A hosts file past the read bound is refused, not read or truncated.
+func TestWriteRestoredHostNames_OversizedFileRefused(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "7", "root", "etc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "hosts")
+	big := kubeletHosts + strings.Repeat("#"+strings.Repeat("x", 1023)+"\n", maxHostsBytes/1024+1)
+	if err := os.WriteFile(p, []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRestoredHostNames(base, 7, []hostAlias{{IP: "10.0.0.9", Names: []string{"x"}}}); err == nil {
+		t.Error("an oversized hosts file was rewritten")
+	}
+	if b, _ := os.ReadFile(p); string(b) != big {
+		t.Error("an oversized hosts file was changed")
 	}
 }

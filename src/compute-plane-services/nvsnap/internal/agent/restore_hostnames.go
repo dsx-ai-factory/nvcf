@@ -17,14 +17,48 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"slices"
 	"sort"
 	"strings"
 )
+
+// maxHostsBytes bounds a read of the workload's /etc/hosts. kubelet's file
+// for a pod is a few hundred bytes, a host's a few KiB; the workload can
+// write the file (kubelet mounts it writable), so a file past this is
+// refused, never read into the agent's memory or rewritten in part.
+const maxHostsBytes = 1 << 20
+
+// hostsScanner scans the lines of hosts, a file of at most maxHostsBytes:
+// no line of it is longer than the scanner's buffer, so a scan ends only
+// at the file's end. Its Err is still checked by every caller.
+func hostsScanner(hosts []byte) *bufio.Scanner {
+	sc := bufio.NewScanner(bytes.NewReader(hosts))
+	sc.Buffer(make([]byte, 0, 4096), maxHostsBytes+1)
+	return sc
+}
+
+// readHostsFile reads the hosts file p, refusing one past maxHostsBytes.
+func readHostsFile(p string) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", p, err)
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxHostsBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", p, err)
+	}
+	if len(b) > maxHostsBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes: refused, not read in part", p, maxHostsBytes)
+	}
+	return b, nil
+}
 
 const (
 	hostsBlockBegin = "# nvsnap restore: names of the captured instance (begin)"
@@ -34,15 +68,16 @@ const (
 // podHostNames returns the names kubelet's /etc/hosts gives ip (the pod's
 // own line: "<ip> <hostname>.<subdomain>.<namespace>.svc.<domain>
 // <hostname>"), in file order, without duplicates. A pod with no line for
-// its address has none.
-func podHostNames(hosts []byte, ip string) []string {
+// its address has none. A file whose lines cannot all be read is an
+// error: the names found may not be all of them.
+func podHostNames(hosts []byte, ip string) ([]string, error) {
 	want := net.ParseIP(ip)
 	if want == nil {
-		return nil
+		return nil, nil
 	}
 	var names []string
 	seen := map[string]bool{}
-	sc := bufio.NewScanner(strings.NewReader(string(hosts)))
+	sc := hostsScanner(hosts)
 	for sc.Scan() {
 		line := sc.Text()
 		if i := strings.IndexByte(line, '#'); i >= 0 {
@@ -59,7 +94,10 @@ func podHostNames(hosts []byte, ip string) []string {
 			}
 		}
 	}
-	return names
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("read the lines of /etc/hosts: %w", err)
+	}
+	return names, nil
 }
 
 // kubeletPodHostsHeader opens the /etc/hosts kubelet writes for a
@@ -77,11 +115,14 @@ func capturedHostNames(procBase string, pid int, podIP string) ([]string, error)
 		return nil, nil
 	}
 	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
-	b, err := os.ReadFile(p)
+	b, err := readHostsFile(p)
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", p, err)
+		return nil, err
 	}
-	names := podHostNames(b, podIP)
+	names, err := podHostNames(b, podIP)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
 	if len(names) == 0 && strings.HasPrefix(string(b), kubeletPodHostsHeader) {
 		return nil, fmt.Errorf("%s: kubelet's file has no line for the pod address %s", p, podIP)
 	}
@@ -143,7 +184,7 @@ func groupHostAliases(names [][]string, newIPs []string) ([]hostAlias, error) {
 func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 	var b strings.Builder
 	in := false
-	sc := bufio.NewScanner(strings.NewReader(string(hosts)))
+	sc := hostsScanner(hosts)
 	for sc.Scan() {
 		line := sc.Text()
 		switch {
@@ -158,6 +199,11 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 		}
 		b.WriteString(line)
 		b.WriteByte('\n')
+	}
+	if err := sc.Err(); err != nil {
+		// Never a rewrite of part of the file: the lines past the error
+		// would be dropped.
+		return nil, fmt.Errorf("read the lines of /etc/hosts: %w", err)
 	}
 	if in {
 		return nil, errors.New("/etc/hosts has an unterminated nvsnap block")
@@ -186,9 +232,9 @@ func writeRestoredHostNames(procBase string, pid int, aliases []hostAlias) error
 		return nil
 	}
 	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
-	old, err := os.ReadFile(p)
+	old, err := readHostsFile(p)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", p, err)
+		return err
 	}
 	b, err := withHostAliases(old, aliases)
 	if err != nil {
