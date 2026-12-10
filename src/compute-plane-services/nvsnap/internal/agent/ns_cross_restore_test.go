@@ -723,6 +723,11 @@ func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
 	ctx := context.Background()
 	rec := b.rec
 	rec.Services = []string{"backend=10.96.0.10", "workers=None"}
+	// backend had one endpoint at capture, the worker: the same-namespace
+	// alias (ServiceAddrs) would map its address to the restored worker.
+	// Elsewhere the move to the new namespace's backend wins, so the
+	// address follows that Service rather than one pod.
+	rec.ServiceAddrs = "10.96.0.10=10.0.0.6"
 	for _, s := range []*corev1.Service{
 		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.10"}},
 		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "workers"}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{"role": "worker"}}},

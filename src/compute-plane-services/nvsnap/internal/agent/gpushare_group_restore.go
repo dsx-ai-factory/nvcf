@@ -306,8 +306,12 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if err != nil {
 		return nil, err
 	}
-	addrMap = aliasAddrMap(addrMap, req.ServiceAddrs)
+	// Into another namespace a captured Service address moves to the
+	// same-named Service there (restore_services.go) before the
+	// single-backend alias is applied, which skips an address already
+	// moved: the address follows that Service, not one restored pod.
 	addrMap = moveAddrs(addrMap, req.serviceMoves)
+	addrMap = aliasAddrMap(addrMap, req.ServiceAddrs)
 	names := make([][]string, len(entries))
 	for i, e := range entries {
 		names[i] = e.HostNames
