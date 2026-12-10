@@ -5,13 +5,18 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 )
@@ -139,6 +144,52 @@ func TestPreflightRefusalSpendsNoAttempt(t *testing.T) {
 	c.recordRefusal(ctx, key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: a third time", log)
 	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: kv-0: MPTCP again" {
 		t.Errorf("refused twice in one namespace: %v", again)
+	}
+}
+
+// A refusal leaves no claim behind when a write of the record fails
+// (invariant 7): whichever API write fails, the record is the refusal it
+// was or the new one, never a capture under way. A capture under way at
+// the attempt limit is never taken over, so a claim left behind would keep
+// the configuration from falling back, and every later deployment from
+// being preflighted again, for good.
+func TestRecordRefusalLeavesNoClaimWhenAWriteFails(t *testing.T) {
+	for _, captures := range []string{"1", "3"} {
+		for failAt := 0; failAt <= 3; failAt++ { // 0: no write fails
+			a, key := refusalAgent(t, legacyRefusal(captures))
+			c := &criuAutoRestorer{a: a}
+			name := criuGroupConfigMapName(key)
+			writes := 0
+			a.kubeClient.(*fake.Clientset).PrependReactor("*", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				if act.GetVerb() != "create" && act.GetVerb() != "update" {
+					return false, nil, nil
+				}
+				writes++
+				if writes == failAt {
+					return true, nil, apierrors.NewInternalError(errors.New("injected"))
+				}
+				return false, nil, nil
+			})
+			c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrNew), "preflight: kv-0: MPTCP again",
+				logrus.NewEntry(logrus.New()))
+			d := getRecord(t, a, name)
+			if d["state"] != criuGroupStateFailed {
+				t.Errorf("captures %s, write %d fails: the refusal left a claim: %v", captures, failAt, d)
+				continue
+			}
+			switch refusedNamespace(d) {
+			case pfrNew:
+				if d["captures"] != captures {
+					t.Errorf("captures %s, write %d fails: the refusal spent an attempt: %v", captures, failAt, d)
+				}
+			case pfrOld:
+				if failAt == 0 {
+					t.Errorf("captures %s: the refusal was not recorded: %v", captures, d)
+				}
+			default:
+				t.Errorf("captures %s, write %d fails: not a refusal record: %v", captures, failAt, d)
+			}
+		}
 	}
 }
 
