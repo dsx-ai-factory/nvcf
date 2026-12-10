@@ -109,12 +109,19 @@ writes them in this order:
 2. **After the restore succeeded**, those deferred registrations are written,
    all within one budget (`registrationRetry.total`, 30 s). If one cannot be
    written, the ones written are removed with one list of the namespace,
-   within its own budget, and the instance's pods are deleted. This counts
-   as a restore that did not run: a stall against the capture, whose
-   checkpoints are kept. After `criuGroupMaxStalls` (3) stalls with no
-   restore in between that succeeded (`recordRestored` clears the count),
-   the capture is not offered again: the configuration starts cold and may
-   be captured again.
+   within its own budget, and the instance's pods are deleted. The removal
+   is best effort: if the list or a delete fails, the error is logged and
+   the pods are deleted all the same, and a registration left behind is
+   removed with its pod by the garbage collector (it is owned by the pod).
+   This counts as a restore that did not run: a stall against the capture,
+   whose checkpoints are kept. After `criuGroupMaxStalls` (3) stalls with
+   no restore in between that succeeded, the capture is not offered again:
+   the configuration starts cold and may be captured again. A restore that
+   succeeded clears the count only when its group record write succeeds
+   (`recordRestored`, through `updateGroupRecord`). A write that fails is
+   logged, the pods stay marked restored, and the count is not cleared. A
+   stall's own write can fail the same way: it is logged, and that stall is
+   not counted.
 3. **Then the pods are marked restored.** The mark ends every retry of the
    restore, so it comes last. It names the pod's UID, so a pod replaced
    meanwhile is left to its own restore. It also holds when the restore
@@ -122,7 +129,9 @@ writes them in this order:
    marks it; a group restore marks its ranks, then names them there.
 4. **When a restored engine dies**, its rank's registration is removed first,
    ahead of the GPU probe. The other ranks' registrations follow with one
-   cleanup, and then the pods are deleted. A companion's registration is
+   cleanup, and then the pods are deleted. Both removals are best effort:
+   one that fails is logged, the pods are deleted all the same, and their
+   registrations go with them through the garbage collector. A companion's registration is
    not removed: another live leader may have claimed the companion, and it
    goes with its pod.
 

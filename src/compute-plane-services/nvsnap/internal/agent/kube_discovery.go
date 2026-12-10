@@ -440,14 +440,17 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 			v6 = a
 		}
 	}
+	// IPv6 first: an IPv6 address may end in a dotted quad
+	// (2001:db8::10.0.0.1), which the IPv4 pass would otherwise move as
+	// the captured IPv4 address, leaving an IPv6 address neither pod has.
 	for _, a := range old {
-		ip := net.ParseIP(a)
-		switch {
-		case ip == nil:
-		case ip.To4() != nil && v4 != "":
-			walkStrings(v, false, func(s string, _ bool) string { return replaceIPv4(s, a, v4) })
-		case ip.To4() == nil && v6 != "":
+		if ip := net.ParseIP(a); ip != nil && ip.To4() == nil && v6 != "" {
 			walkStrings(v, false, func(s string, _ bool) string { return replaceIPv6(s, ip, v6) })
+		}
+	}
+	for _, a := range old {
+		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil && v4 != "" {
+			walkStrings(v, false, func(s string, _ bool) string { return replaceIPv4(s, a, v4) })
 		}
 	}
 	moved, err := json.Marshal(v)

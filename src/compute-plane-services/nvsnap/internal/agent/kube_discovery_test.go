@@ -150,6 +150,25 @@ func TestMovePodAddresses(t *testing.T) {
 	}
 }
 
+// An IPv6 address written with its low 32 bits as a dotted quad moves as
+// the IPv6 address it is: its embedded IPv4 text is not moved first as
+// the captured pod's IPv4 address, which would leave an address neither
+// pod has and refuse the registration.
+func TestMovePodAddressesMixedNotationIPv6(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "[2001:db8::10.0.0.1]:8000/path"}})
+	if other := foreignAddress(raw, []string{"10.0.0.1", "2001:db8::a00:1"}); other != "" {
+		t.Fatalf("the capture would refuse the registration (%s)", other)
+	}
+	got, err := movePodAddresses(raw, []string{"10.0.0.1", "2001:db8::a00:1"}, []string{"10.0.0.2", "fd00::2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(got)
+	if want := `"tcp":"[fd00::2]:8000/path"`; !strings.Contains(string(b), want) {
+		t.Errorf("spec lacks %s: %s", want, b)
+	}
+}
+
 func TestRegistrationsOf(t *testing.T) {
 	ctx := context.Background()
 	pod := kubeRank("a", "worker-x", "u1", "10.0.0.1", "kubernetes")
