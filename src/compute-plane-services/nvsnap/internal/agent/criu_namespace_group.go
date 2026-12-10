@@ -1137,11 +1137,39 @@ func (c *criuAutoRestorer) settleNamespaceGroup(ctx context.Context, key string,
 	if ns := d[namespaceGroupSourceKey]; ns != "" {
 		for _, u := range uris {
 			ak := criuGroupKeyDriver(u, verifyScope(scope, ns), drv)
-			if err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Delete(ctx, criuGroupConfigMapName(ak), metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+			if err := c.deleteOwnedAlias(ctx, criuGroupConfigMapName(ak), key); err != nil {
 				log.WithError(err).Debug("CRIU group capture: cannot remove a verification alias; it leads nowhere now")
 			}
 		}
 	}
+}
+
+// deleteOwnedAlias removes the alias record name only while it names
+// owner: a later capture of the same configurations in the same scope (a
+// newer namespace group being verified in the same namespace) writes its
+// own alias under the same name, and that alias is not the owner's to
+// remove. The delete names the resourceVersion read, so an alias
+// re-pointed since is kept. A missing record, a record that is not an
+// alias, or one that names another record is left alone. Bounded: one
+// read and one delete.
+func (c *criuAutoRestorer) deleteOwnedAlias(ctx context.Context, name, owner string) error {
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if cm.Data["state"] != criuGroupStateAlias || cm.Data["alias"] != owner {
+		return nil
+	}
+	rv := cm.ResourceVersion
+	err = cms.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		return nil // removed, or re-pointed since it was read
+	}
+	return err
 }
 
 // settleNamespaceGroups settles the verified namespace group records among

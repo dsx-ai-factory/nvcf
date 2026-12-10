@@ -442,6 +442,65 @@ func TestNamespaceGroupPublished_AliasesAndRetirement(t *testing.T) {
 	}
 }
 
+// Settling an older namespace group removes only the verification aliases
+// it owns: a newer capture of the same configurations in the same
+// namespace, being verified, keeps the aliases that lead its namespace's
+// replacement pods to its checkpoint.
+func TestNamespaceGroupSettle_KeepsNewerGroupsVerificationAlias(t *testing.T) {
+	const ns = "sr-ds-newer"
+	scope := "function-version/fv-" + ns
+	c, kc, uris, _ := publishBed(t, ns, criuGroupStateComplete)
+	ctx := context.Background()
+	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Create(ctx, nsgRecord("nsg-new", ns, scope, criuGroupStateVerifying, uris), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.capturePublished(ctx, "nsg-new", scope, 0, uris, 3, ns, nil, nil, logrus.NewEntry(c.a.log))()
+	c.settleNamespaceGroup(ctx, "nsg", true)
+	for i, u := range uris {
+		cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName(criuGroupKeyDriver(u, verifyScope(scope, ns), 0)), metav1.GetOptions{})
+		if err != nil {
+			t.Errorf("configuration %d: the newer group's verification alias was removed: %v", i, err)
+			continue
+		}
+		if cm.Data["alias"] != "nsg-new" {
+			t.Errorf("configuration %d: verification alias names %q, want nsg-new", i, cm.Data["alias"])
+		}
+		if got := c.found(t, ns, u); got != "nsg-new" {
+			t.Errorf("configuration %d: its namespace found %q, want the newer group being verified", i, got)
+		}
+	}
+	// The newer group, verified, removes its own aliases, each delete
+	// conditional on the alias it read.
+	verifyAlias := map[string]bool{}
+	for _, u := range uris {
+		verifyAlias[criuGroupConfigMapName(criuGroupKeyDriver(u, verifyScope(scope, ns), 0))] = true
+	}
+	var unconditional []string
+	kc.PrependReactor("delete", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		del := act.(k8stesting.DeleteAction)
+		if o := del.GetDeleteOptions(); verifyAlias[del.GetName()] && (o.Preconditions == nil || o.Preconditions.ResourceVersion == nil) {
+			unconditional = append(unconditional, del.GetName())
+		}
+		return false, nil, nil
+	})
+	if err := c.updateGroupRecord(ctx, "nsg-new", func(d map[string]string) bool {
+		d["state"] = criuGroupStateComplete
+		delete(d, "sourceNamespace")
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.settleNamespaceGroup(ctx, "nsg-new", true)
+	if len(unconditional) > 0 {
+		t.Errorf("verification aliases deleted without a resourceVersion precondition: %v", unconditional)
+	}
+	for i, u := range uris {
+		if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName(criuGroupKeyDriver(u, verifyScope(scope, ns), 0)), metav1.GetOptions{}); err == nil {
+			t.Errorf("configuration %d: the newer group kept its own verification alias once verified", i)
+		}
+	}
+}
+
 // A pool a placeholder still waits on, or one admitted from recently, is
 // kept, and its configuration's pods keep restoring from it; a later
 // settle retires it once it is free and idle.
