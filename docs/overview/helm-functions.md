@@ -445,3 +445,9 @@ seconds. Charts need no changes for this order.
 For an LLM function, the worker is the `pylon` sidecar, and its drain deadline
 follows the `worker.llmInferenceStopPause` value of the `nvca-operator` chart.
 Refer to [LLM function enablement](../self-managed/llm-function-enablement.md).
+
+With Bring Your Own Observability (BYOO), the collector and log-forwarder
+sidecars run in the worker Pod. For an LLM function they keep running through
+the `pylon` drain. For other functions they stop when NVCA deletes the worker
+Pod, so logs and telemetry from requests that the worker finishes during
+removal may not be sent.

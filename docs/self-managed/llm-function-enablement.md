@@ -70,8 +70,11 @@ instance is removed, NVCA deletes the worker pod first and normally deletes the
 chart only after the worker pod is gone, so the chart keeps serving while `pylon`
 drains. The chart's pods get no pause, and the chart needs no changes. `pylon`
 gets the same `PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS`, and the worker pod the same
-termination grace period, as a container-based worker pod. With BYOO, the
-collector and log-forwarder sidecars in the worker pod wait for the pause, so
+termination grace period, as a container-based worker pod. `pylon`'s own
+default drain is 90 seconds, so with the default pause a Helm-based function
+drains for at most 55 seconds; raise `worker.llmInferenceStopPause` for longer
+responses. With BYOO, the collector and log-forwarder sidecars in the worker pod
+wait for the pause, so
 the telemetry they collect from the chart during the drain is still sent. For
 what they collect, refer to [What is exported](byoo.md#what-is-exported). For
 the removal order and its exceptions, refer to
