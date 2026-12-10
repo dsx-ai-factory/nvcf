@@ -178,9 +178,10 @@ func TestInvocationHold_FutureDeadlineHoldsThenProceeds(t *testing.T) {
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	f.setDeadline(t, rfc3339(deadline))
 
-	// Before the worker reaches the hold point (inference-ready wait),
-	// readiness is already held.
-	assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus())
+	// Readiness follows the state file only. Before the worker reaches the
+	// hold point nothing is recorded, so readiness is the inference health
+	// check's (which, in the worker, has not passed yet at that point).
+	assert.Equal(t, http.StatusOK, f.readyStatus(), "nothing recorded before the hold point")
 
 	done := f.startWait(t, context.Background())
 	requireStillHeld(t, done, 300*time.Millisecond)
@@ -225,6 +226,112 @@ func TestInvocationHold_FileRemovedMidWait(t *testing.T) {
 	assert.False(t, s.Held)
 }
 
+// requireReadinessMatchesState fails unless readiness and the on-disk hold
+// state agree: readiness is withheld exactly when the state file says held.
+// A missing state file means not held.
+func (f *holdFixture) requireReadinessMatchesState(t *testing.T, wantHeld bool, step string) {
+	t.Helper()
+	s, ok := f.state(t)
+	diskHeld := ok && s.Held
+	readyHeld := f.readyStatus() == http.StatusServiceUnavailable
+	require.Equal(t, diskHeld, readyHeld, "%s: readiness held=%v but state file held=%v", step, readyHeld, diskHeld)
+	require.Equal(t, wantHeld, diskHeld, "%s: held", step)
+}
+
+// restart replaces the hold with a fresh one over the same hold file and
+// state volume, the way a restarted worker container sees them. The old
+// hold's wait is left blocked (its interval is an hour, so it never re-reads
+// the hold file or writes again until test cleanup): it stands in for a
+// killed worker that never wrote its release.
+func (f *holdFixture) restart(interval time.Duration) {
+	f.hold = newInvocationHold(f.holdFile, f.stateFile)
+	f.hold.interval = interval
+}
+
+// TestInvocationHold_RestartAfterKillReadinessMatchesState kills a held
+// worker, changes its deadline, and restarts it on the same state volume.
+// Readiness and the on-disk hold state must agree at every step: before the
+// restarted worker reaches the hold point, and after it passes it.
+func TestInvocationHold_RestartAfterKillReadinessMatchesState(t *testing.T) {
+	for name, change := range map[string]func(f *holdFixture){
+		"deadline removed": func(f *holdFixture) { require.NoError(t, os.Remove(f.holdFile)) },
+		"deadline cleared": func(f *holdFixture) { f.setDeadline(t, "") },
+		"deadline passed":  func(f *holdFixture) { f.setDeadline(t, rfc3339(time.Now().Add(-time.Minute))) },
+		"deadline kept":    func(*holdFixture) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHoldFixture(t, time.Hour)
+			f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+			killed := f.startWait(t, context.Background())
+			require.Eventually(t, func() bool { s, ok := f.state(t); return ok && s.Held },
+				2*time.Second, 5*time.Millisecond, "first worker never reported held")
+			f.requireReadinessMatchesState(t, true, "first worker held")
+
+			// Kill: the first worker never writes its release.
+			change(f)
+			f.restart(10 * time.Millisecond)
+			// The state volume still says held until the restarted worker
+			// reaches the hold point; readiness must say the same.
+			f.requireReadinessMatchesState(t, true, "restarted, before the hold point")
+
+			done := f.startWait(t, context.Background())
+			if name == "deadline kept" {
+				requireStillHeld(t, done, 100*time.Millisecond)
+				f.requireReadinessMatchesState(t, true, "restarted, still held")
+				require.NoError(t, os.Remove(f.holdFile))
+			}
+			require.NoError(t, waitResult(t, done, 2*time.Second))
+			f.requireReadinessMatchesState(t, false, "restarted, past the hold point")
+
+			// A later hold does not hold a worker that has passed the hold point.
+			f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+			f.requireReadinessMatchesState(t, false, "later hold")
+			requireStillHeld(t, killed, 0)
+		})
+	}
+}
+
+// TestInvocationHold_FailedReleaseWriteRemovesState makes the release write
+// fail (the state path is an empty directory, so the rename onto it fails).
+// The worker must then remove the state, so readiness is not withheld after
+// it starts pulling.
+func TestInvocationHold_FailedReleaseWriteRemovesState(t *testing.T) {
+	f := newHoldFixture(t, 10*time.Millisecond)
+	f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+	done := f.startWait(t, context.Background())
+	require.Eventually(t, func() bool { s, ok := f.state(t); return ok && s.Held },
+		2*time.Second, 5*time.Millisecond, "worker never reported held")
+
+	require.NoError(t, os.Remove(f.stateFile))
+	require.NoError(t, os.Mkdir(f.stateFile, 0o755))
+	require.NoError(t, os.Remove(f.holdFile))
+	require.NoError(t, waitResult(t, done, 2*time.Second))
+
+	_, err := os.Lstat(f.stateFile)
+	assert.ErrorIs(t, err, os.ErrNotExist, "a failed release write must remove the state")
+	assert.Equal(t, http.StatusOK, f.readyStatus())
+}
+
+func TestInvocationHold_UnreadableStateMeansNotHeld(t *testing.T) {
+	for name, value := range map[string]string{
+		"garbage":   "held",
+		"truncated": `{"held":tr`,
+		"oversized": `{"held":true}` + strings.Repeat(" ", maxHoldFileBytes),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHoldFixture(t, 10*time.Millisecond)
+			require.NoError(t, os.WriteFile(f.stateFile, []byte(value), 0o644))
+			assert.Equal(t, http.StatusOK, f.readyStatus())
+		})
+	}
+	t.Run("held at the size limit", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		v := `{"held":true}`
+		require.NoError(t, os.WriteFile(f.stateFile, []byte(v+strings.Repeat(" ", maxHoldFileBytes-len(v))), 0o644))
+		assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus())
+	})
+}
+
 func TestInvocationHold_MalformedOrPastMeansNoHold(t *testing.T) {
 	for name, value := range map[string]string{
 		"empty":         "",
@@ -252,7 +359,8 @@ func TestInvocationHold_MalformedOrPastMeansNoHold(t *testing.T) {
 func TestInvocationHold_TrailingNewlineAccepted(t *testing.T) {
 	f := newHoldFixture(t, 10*time.Millisecond)
 	f.setDeadline(t, rfc3339(time.Now().Add(time.Hour))+"\n")
-	assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus())
+	_, ok := f.hold.deadline()
+	assert.True(t, ok)
 }
 
 func TestInvocationHold_OversizedFileMeansNoHold(t *testing.T) {
@@ -261,20 +369,23 @@ func TestInvocationHold_OversizedFileMeansNoHold(t *testing.T) {
 	t.Run("valid deadline padded past the limit then garbage", func(t *testing.T) {
 		f := newHoldFixture(t, 10*time.Millisecond)
 		f.setDeadline(t, future+strings.Repeat(" ", maxHoldFileBytes)+"garbage")
-		assert.Equal(t, http.StatusOK, f.readyStatus())
+		_, ok := f.hold.deadline()
+		assert.False(t, ok)
 		require.NoError(t, waitResult(t, f.startWait(t, context.Background()), time.Second))
 	})
 
 	t.Run("exactly at the limit is still read", func(t *testing.T) {
 		f := newHoldFixture(t, 10*time.Millisecond)
 		f.setDeadline(t, future+strings.Repeat(" ", maxHoldFileBytes-len(future)))
-		assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus())
+		_, ok := f.hold.deadline()
+		assert.True(t, ok)
 	})
 
 	t.Run("one byte over the limit is rejected", func(t *testing.T) {
 		f := newHoldFixture(t, 10*time.Millisecond)
 		f.setDeadline(t, future+strings.Repeat(" ", maxHoldFileBytes-len(future)+1))
-		assert.Equal(t, http.StatusOK, f.readyStatus())
+		_, ok := f.hold.deadline()
+		assert.False(t, ok)
 	})
 }
 

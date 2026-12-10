@@ -26,7 +26,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -44,8 +43,9 @@ const (
 	defaultHoldStateFile = "/var/run/nvsnap/worker/state"
 	// holdCheckInterval is how often the hold file is re-read while held.
 	holdCheckInterval = time.Second
-	// maxHoldFileBytes bounds the hold file. An RFC3339 timestamp is well
-	// under this; a larger file is malformed and means no hold.
+	// maxHoldFileBytes bounds the hold file and the state file. An RFC3339
+	// timestamp, and the state JSON, are well under this; a larger file is
+	// malformed and means no hold.
 	maxHoldFileBytes = 256
 )
 
@@ -58,8 +58,13 @@ const (
 // malformed or past deadline means no hold. Once the worker has passed the
 // hold point the file is never read again, so a later hold has no effect.
 //
-// When holdFile does not exist the hold is a no-op: no wait, no state file,
-// and readiness is unchanged.
+// The state file is the one record of whether the worker is held: wait is
+// its only writer, and readiness reads it on every probe. Readiness keeps no
+// state of its own, so after a worker restart on the same state volume the
+// two cannot disagree. A missing or unreadable state file means not held.
+//
+// When holdFile does not exist the hold is a no-op: no wait, no state file
+// (a stale one from an earlier run is removed), and readiness is unchanged.
 type invocationHold struct {
 	holdFile  string
 	stateFile string
@@ -67,8 +72,6 @@ type invocationHold struct {
 	now       func() time.Time
 	// logFields identify the function in every hold log line.
 	logFields []zap.Field
-	// passed is set once the worker has passed the hold point.
-	passed atomic.Bool
 }
 
 // holdState is the JSON the worker writes to the state file.
@@ -119,18 +122,27 @@ func (h *invocationHold) deadline() (time.Time, bool) {
 	return d, true
 }
 
-// held reports whether readiness must be withheld now.
+// held reports whether the state file records the worker as held.
 func (h *invocationHold) held() bool {
-	if h.passed.Load() {
+	f, err := os.Open(h.stateFile)
+	if err != nil {
 		return false
 	}
-	_, ok := h.deadline()
-	return ok
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, maxHoldFileBytes+1))
+	if err != nil || len(b) > maxHoldFileBytes {
+		return false
+	}
+	var s holdState
+	if err := json.Unmarshal(b, &s); err != nil {
+		return false
+	}
+	return s.Held
 }
 
-// readyHandler wraps the worker's readiness handler. While the worker has
-// not passed the hold point and a hold is in force it answers 503, without
-// consulting the inference health checks; otherwise it defers to next.
+// readyHandler wraps the worker's readiness handler. While the state file
+// records the worker as held it answers 503, without consulting the
+// inference health checks; otherwise it defers to next.
 func (h *invocationHold) readyHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if h.held() {
@@ -147,20 +159,20 @@ func (h *invocationHold) readyHandler(next http.Handler) http.Handler {
 // interval. It returns nil when the hold ends or there is none, and
 // ctx.Err() if ctx ends first.
 func (h *invocationHold) wait(ctx context.Context) error {
-	defer h.passed.Store(true)
-
 	if _, err := os.Stat(h.holdFile); err != nil {
-		// No hold file: the platform agent is not present.
+		// No hold file: the platform agent is not present, or it removed
+		// the deadline. Remove any state an earlier, killed run left.
+		h.removeState()
 		return nil
 	}
 	deadline, ok := h.deadline()
 	if !ok {
-		h.writeState(holdState{Held: false})
+		h.release()
 		return nil
 	}
 
 	start := h.now()
-	h.writeState(holdState{Held: true, Since: start.UTC().Format(time.RFC3339)})
+	_ = h.writeState(holdState{Held: true, Since: start.UTC().Format(time.RFC3339)})
 	utilsMetrics.HoldActiveGauge.Set(1)
 	h.log().Info("invocation hold: waiting before pulling work",
 		zap.Time("deadline", deadline),
@@ -190,7 +202,7 @@ func (h *invocationHold) wait(ctx context.Context) error {
 	heldFor := h.now().Sub(start)
 	utilsMetrics.HoldActiveGauge.Set(0)
 	utilsMetrics.HoldSecondsCounter.Add(heldFor.Seconds())
-	h.writeState(holdState{Held: false})
+	h.release()
 	h.log().Info("invocation hold: released",
 		zap.String("reason", reason),
 		zap.Time("deadline", deadline),
@@ -198,20 +210,38 @@ func (h *invocationHold) wait(ctx context.Context) error {
 	return err
 }
 
+// release records that the worker is not held. If {"held":false} cannot be
+// written it removes the state file, which also means not held, so a failed
+// write cannot leave readiness withheld after the worker starts pulling.
+func (h *invocationHold) release() {
+	if err := h.writeState(holdState{Held: false}); err != nil {
+		h.removeState()
+	}
+}
+
+// removeState removes the state file. A missing file is not an error.
+func (h *invocationHold) removeState() {
+	if err := os.Remove(h.stateFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+		h.log().Error("invocation hold: failed to remove state", zap.String("file", h.stateFile), zap.Error(err))
+	}
+}
+
 // writeState replaces the state file atomically (temp file + rename). If the
 // state directory does not exist the agent is not present and nothing is
-// written.
-func (h *invocationHold) writeState(s holdState) {
+// written. It returns the error of a failed write, after logging it.
+func (h *invocationHold) writeState(s holdState) error {
 	dir := filepath.Dir(h.stateFile)
 	if _, err := os.Stat(dir); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			h.log().Warn("invocation hold: state directory unavailable", zap.String("dir", dir), zap.Error(err))
 		}
-		return
+		return nil
 	}
 	if err := writeFileAtomic(h.stateFile, s); err != nil {
 		h.log().Warn("invocation hold: failed to write state", zap.String("file", h.stateFile), zap.Error(err))
+		return err
 	}
+	return nil
 }
 
 func writeFileAtomic(path string, v any) error {

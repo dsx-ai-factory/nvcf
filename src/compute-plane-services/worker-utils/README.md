@@ -33,10 +33,15 @@ inference container is ready and before it starts pulling work:
   an RFC3339 deadline in the future, the worker waits. It re-reads the file
   every second and proceeds when the deadline passes or the file is cleared or
   removed. A missing, malformed or past deadline means no hold.
-- While held, `/v1/health/ready` returns 503, and the worker writes
-  `{"held":true,"since":"<RFC3339>"}` to `NVSNAP_WORKER_STATE_FILE` (default
-  `/var/run/nvsnap/worker/state`); it writes `{"held":false}` when it proceeds.
+- While held, the worker writes `{"held":true,"since":"<RFC3339>"}` to
+  `NVSNAP_WORKER_STATE_FILE` (default `/var/run/nvsnap/worker/state`); it writes
+  `{"held":false}` when it proceeds, and removes the file if that write fails.
   The state file is skipped if its directory does not exist.
+- `/v1/health/ready` reads the state file on every probe and returns 503 while
+  it says `held:true`, so readiness and the state file always agree, including
+  after a worker restart on the same volume. A missing or malformed state file
+  means not held. A restarted worker whose hold file is gone removes a state
+  file left by the earlier run when it reaches the hold point.
 - The wait is not counted against `INFERENCE_READY_TIMEOUT`. A shutdown during
   the hold exits at once.
 - The hold applies only before the first pull. A hold that appears later has no
