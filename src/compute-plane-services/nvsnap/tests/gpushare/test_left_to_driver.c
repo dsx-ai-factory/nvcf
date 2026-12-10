@@ -130,9 +130,17 @@ static int holder_pidfd(pid_t pid, const char *tool)
 
 /* After a failed suspend or resume the child may stay frozen, and the
  * tool's holder (hfd, from holder_pidfd; -1 for none) waits for a signal
- * forever: end both and reap the child. */
+ * forever: end both and reap the child. A holder the test could not
+ * identify (no pidfd: an old kernel, say) is named, never signalled. */
 static void end_child(pid_t pid, int hfd)
 {
+    char p[128];
+    int h = 0;
+    snprintf(p, sizeof(p), "/tmp/nvsnap-gpu-suspend/%d.holder", (int)pid);
+    FILE *f = hfd < 0 ? fopen(p, "r") : NULL;
+    if (f) { if (fscanf(f, "%d", &h) != 1) h = 0; fclose(f); }
+    if (h > 0)  /* no pidfd of it (none taken, or not the tool): name it, never signal it */
+        fprintf(stderr, "FAIL: holder pid %d (%s) was not identified and is left running\n", h, p);
     if (hfd >= 0) syscall(SYS_pidfd_send_signal, hfd, SIGKILL, NULL, 0), close(hfd);
     kill(pid, SIGKILL);
     waitpid(pid, NULL, 0);
