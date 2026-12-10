@@ -150,12 +150,21 @@ func ownEndpoints(svc corev1.Service, slices []discoveryv1.EndpointSlice, pods [
 		if !own[p.Name] {
 			return nil, fmt.Errorf("selects pod %s, which the restore does not restore", p.Name)
 		}
-		if p.Status.PodIP == "" || net.ParseIP(p.Status.PodIP) == nil {
+		ips := podAddresses(p)
+		if len(ips) == 0 {
 			return nil, fmt.Errorf("selects pod %s of the restore, which has no address", p.Name)
 		}
-		if !mine[p.Status.PodIP] {
-			mine[p.Status.PodIP] = true
-			out = append(out, p.Status.PodIP)
+		for _, ip := range ips {
+			// Every address of the pod is its own (an endpoint of it is
+			// no other pod's); the names get those of the Service's
+			// families, the primary one when it names none.
+			if mine[ip] {
+				continue
+			}
+			mine[ip] = true
+			if ofServiceFamily(svc, ip, ip == ips[0]) {
+				out = append(out, ip)
+			}
 		}
 	}
 	for _, sl := range slices {
@@ -175,6 +184,43 @@ func ownEndpoints(svc corev1.Service, slices []discoveryv1.EndpointSlice, pods [
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// podAddresses are pod p's addresses, its primary first: every family of
+// a dual-stack pod (Status.PodIPs), or Status.PodIP alone.
+func podAddresses(p corev1.Pod) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(ip string) {
+		if ip != "" && net.ParseIP(ip) != nil && !seen[ip] {
+			seen[ip] = true
+			out = append(out, ip)
+		}
+	}
+	add(p.Status.PodIP)
+	for _, a := range p.Status.PodIPs {
+		add(a.IP)
+	}
+	return out
+}
+
+// ofServiceFamily reports whether address ip is of a family Service svc
+// serves (Spec.IPFamilies). A Service that names none serves the pod's
+// primary address only (primary).
+func ofServiceFamily(svc corev1.Service, ip string, primary bool) bool {
+	if len(svc.Spec.IPFamilies) == 0 {
+		return primary
+	}
+	fam := corev1.IPv4Protocol
+	if net.ParseIP(ip).To4() == nil {
+		fam = corev1.IPv6Protocol
+	}
+	for _, f := range svc.Spec.IPFamilies {
+		if f == fam {
+			return true
+		}
+	}
+	return false
 }
 
 // serviceHostAliases are the /etc/hosts lines of names: each Service's
