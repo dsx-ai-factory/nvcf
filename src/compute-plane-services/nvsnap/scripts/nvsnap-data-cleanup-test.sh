@@ -205,5 +205,50 @@ expect_kept "$OLD/nvsnap-cache/h\\back/tree"
 expect_kept "$OLD/nvsnap-cache/h-second"
 expect_gone "$OLD/nvsnap-cache/hash-orphan"
 
+# Hostile names. A tab or newline in an entry name made the plan line
+# parse wrong: the removal argument became the old directory itself, and
+# --apply deleted kept entries. Any control character in a name now refuses
+# --apply outright, and nothing is removed.
+for bad_name in "$(printf '\thash-tab')" "$(printf 'hash\nnewline')" "$(printf 'trail\t')"; do
+  build_host; write_pods
+  mkdir -p "$HOST$OLD/nvsnap-cache/$bad_name/tree"
+  if out=$(run --apply --old-dir "$OLD/nvsnap-cache"); then
+    bad "--apply ran with a control character in an entry name: $(printf %q "$bad_name")"
+  else ok "refuses --apply on entry name $(printf %q "$bad_name")"; fi
+  expect_kept "$OLD/nvsnap-cache/hash-mounted/tree"
+  expect_kept "$OLD/nvsnap-cache/hash-lower/tree"
+  expect_kept "$OLD/nvsnap-cache/hash-orphan"
+  expect_kept "$OLD/nvsnap-cache/$bad_name/tree"
+done
+
+# A pod that mounts a symlink to an old entry (absolute or relative link,
+# or a link to a directory inside the entry) keeps that entry: what is in
+# use is judged by what the path resolves to on the node, not its string.
+build_host
+mkdir -p "$HOST$OLD/nvsnap-cache/hash-abs/w" "$HOST$OLD/nvsnap-cache/hash-rel/w" "$HOST$OLD/nvsnap-cache/hash-sub/tree/w" "$HOST/data"
+ln -s "$OLD/nvsnap-cache/hash-abs" "$HOST/data/model-abs"
+ln -s "../var/lib/containerd/nvsnap-cache/hash-rel" "$HOST/data/model-rel"
+ln -s "$OLD/nvsnap-cache/hash-sub/tree" "$HOST/data/model-sub"
+ln -s /data "$HOST/srv"   # a symlinked parent on the way
+write_pods '{"metadata": {"namespace": "fn", "name": "serving-0"}, "spec": {"volumes": [
+  {"name": "a", "hostPath": {"path": "/data/model-abs"}},
+  {"name": "r", "hostPath": {"path": "/srv/model-rel/w"}},
+  {"name": "s", "hostPath": {"path": "/data/model-sub"}}]}}'
+run --apply --old-dir "$OLD/nvsnap-cache" >/dev/null || bad "apply failed"
+expect_kept "$OLD/nvsnap-cache/hash-abs/w"
+expect_kept "$OLD/nvsnap-cache/hash-rel/w"
+expect_kept "$OLD/nvsnap-cache/hash-sub/tree/w"
+expect_gone "$OLD/nvsnap-cache/hash-orphan"
+
+# A pod path that exists but cannot be resolved (a symlink loop) makes the
+# judgment impossible: --apply refuses and removes nothing.
+build_host
+ln -s /data/loop-b "$HOST/data-loop-a"; mkdir -p "$HOST/data"; ln -s /data-loop-a "$HOST/data/loop-b"
+write_pods '{"metadata": {"namespace": "fn", "name": "loopy"}, "spec": {"volumes": [{"name": "l", "hostPath": {"path": "/data-loop-a"}}]}}'
+if run --apply --old-dir "$OLD/nvsnap-cache" >/dev/null; then bad "ran with an unresolvable pod path"
+else ok "refuses an unresolvable pod path"; fi
+expect_kept "$OLD/nvsnap-cache/hash-orphan"
+
+cp "$T/apply-out" /tmp/claude-326660296/s/551606516773/scratchpad/apply-out 2>/dev/null || true
 [ "$fails" -eq 0 ] || { echo "$fails failure(s)" >&2; exit 1; }
 echo "OK — nvsnap-data-cleanup checks passed"

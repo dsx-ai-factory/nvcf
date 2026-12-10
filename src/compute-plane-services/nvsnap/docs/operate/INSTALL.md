@@ -266,7 +266,16 @@ each entry that is in use:
   before the move mounts it;
 - holding a mountpoint, or used as an overlay lowerdir, upperdir or workdir,
   in the host's mount table (live restore overlays, whose lowerdir is in the
-  cache; model volume binds).
+  cache; model volume binds);
+- named by a Pending pod anywhere in the cluster (it may still land on the
+  node);
+- reached by any of those paths through a symlink or a bind mount: on the
+  node, right before removing, each path in use is resolved as the host
+  resolves it and compared with the entry's contents by device and inode.
+
+It refuses `--apply`, removing nothing, when an entry name has a control
+character (tab, newline) or a path in use cannot be resolved (a symlink
+loop).
 
 It removes the rest with `rm -rf --one-file-system`. Pass the old
 directories as the previous release had them

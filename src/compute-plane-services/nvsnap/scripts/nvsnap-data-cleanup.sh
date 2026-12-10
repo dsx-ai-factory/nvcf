@@ -24,7 +24,13 @@
 #     overlay lowerdir, upperdir or workdir (the agent's restore overlays:
 #     merged under the overlays root, lowerdir in the cache; model volume
 #     binds under the models root);
-#   - everything, if a pod mounts the old directory itself.
+#   - everything, if a pod mounts the old directory itself;
+#   - an entry a Pending pod anywhere names (it may still bind to the node);
+#   - an entry any of those paths reaches through a symlink or a bind mount:
+#     right before removing, the node resolves every path in use as the host
+#     does and compares it with the entry's contents by device and inode.
+# --apply is refused, nothing removed, when an entry name has a control
+# character or a path in use cannot be resolved. Plans travel NUL-separated.
 # A pod or mount on a parent (the agent's /, the runtime root, a node
 # exporter's /) keeps nothing by that. Removal is rm -rf --one-file-system,
 # so it never descends into a mount it missed.
@@ -111,8 +117,11 @@ def unesc(s):
     return split_esc(s)[0]
 
 mode, pods_file = sys.argv[1], sys.argv[2]
+args = sys.argv[3:]
+if mode == "plan":  # plan <pods> <dir>... <remove file> <uses file>
+    args, (remove_file, uses_file) = args[:-2], args[-2:]
 dirs = []
-for raw in sys.argv[3:]:
+for raw in args:
     if not raw.startswith("/"):
         sys.exit("refusing --old-dir %s: not absolute" % raw)
     if ".." in raw.split("/"):
@@ -166,6 +175,9 @@ for line in lines[:-1]:
     tag, _, rest = line.partition(" ")
     if tag == "L":
         sys.exit("refusing --old-dir %s: a component of it is a symlink on the node" % rest)
+    if tag == "X":
+        sys.exit("refusing: an entry of %s has a control character (tab, newline, ...) in its name; "
+                 "remove it by hand after checking it, then rerun. Nothing was removed" % rest)
     if tag == "E":
         entries.append(norm(rest))
     elif tag == "M":
@@ -201,17 +213,36 @@ for line in lines[:-1]:
 if not any(m == "/" and w.startswith("mountpoint") for m, w in mounts):
     sys.exit("the node mount table has no root mount; it is incomplete, removing nothing")
 
+CNTRL = re.compile("[\x00-\x1f\x7f]")
 whole = {d for d in dirs for h, _ in keep if h == d}
 for d in sorted(whole):
-    print("KEEP\t%s\ta pod mounts the old directory itself" % d)
+    print("keep (a pod mounts the old directory itself): %s" % d)
+remove = []
 for e in entries:
     d = next((d for d in dirs if within(e, d) and e != d), None)
     if d is None or d in whole:
         continue
+    # Only a direct child of an old directory is ever removed.
+    if os.path.dirname(e) != d or os.path.basename(e) in ("", ".", "..") or CNTRL.search(e):
+        sys.exit("refusing: listed entry %r is not a plain child of %s; nothing was removed" % (e, d))
     # In use: a pod path or mount at or under the entry (a parent of the old
-    # directory, such as /, is no use of it).
+    # directory, such as /, is no use of it). Symlinked and bind-mounted
+    # uses are caught on the node, by what they resolve to, before removal.
     why = next((w for h, w in keep + mounts if within(h, e)), None)
-    print("KEEP\t%s\t%s" % (e, why) if why else "REMOVE\t%s" % e)
+    if why:
+        print("keep (%s): %s" % (why, e))
+    else:
+        remove.append((d, e))
+# NUL-separated, so no name can be misread: (old dir, entry) pairs, and
+# every path in use (pod hostPaths, mountpoints, overlay layers) for the
+# node to resolve.
+with open(remove_file, "w") as f:
+    for d, e in remove:
+        f.write(d + "\0" + e + "\0")
+with open(uses_file, "w") as f:
+    for h, _ in keep + mounts:
+        if h.startswith("/") and h != "/":
+            f.write(h + "\0")
 '
 
 PODS_FILE=$(mktemp)
@@ -247,41 +278,100 @@ for d in "$@"; do
     c=${rest%%/*}
     case "$rest" in */*) rest=${rest#*/} ;; *) rest="" ;; esac
     p="$p/$c"
-    if [ -L "$R$p" ]; then echo "L $d"; continue 2; fi
+    if [ -L "$R$p" ]; then printf "L %s\n" "$d"; continue 2; fi
   done
-  [ -d "$R$d" ] || { echo "absent: $d" >&2; continue; }
-  echo "D $d"
+  [ -d "$R$d" ] || { printf "absent: %s\n" "$d" >&2; continue; }
+  printf "D %s\n" "$d"
   for e in "$R$d"/* "$R$d"/.[!.]* "$R$d"/..?*; do
     [ -e "$e" ] || [ -L "$e" ] || continue
-    echo "E ${e#"$R"}"
+    # A name with a control character (tab, newline, ...) cannot travel in
+    # this line format; say so without printing it.
+    case "${e#"$R$d"/}" in *[[:cntrl:]]*) printf "X %s\n" "$d"; continue ;; esac
+    printf "E %s\n" "${e#"$R"}"
   done
 done
 sed "s/^/M /" "$R/proc/1/mountinfo" || exit 1
 echo END
 '
 LISTING=$(debug "$LIST" "${DIRS[@]}")
-PLAN=$(python3 -c "$PLANNER" plan "$PODS_FILE" "${DIRS[@]}" <<<"$LISTING")
-REMOVE=()
-while IFS=$'\t' read -r verdict path why; do
-  case "$verdict" in
-    KEEP) echo "keep ($why): $path" ;;
-    REMOVE) REMOVE+=("$path"); $APPLY || echo "would remove: $path" ;;
-  esac
-done <<<"$PLAN"
+REMOVE_FILE=$(mktemp) USES_FILE=$(mktemp)
+trap 'rm -f "$PODS_FILE" "$PENDING_FILE" "$REMOVE_FILE" "$USES_FILE"' EXIT
+python3 -c "$PLANNER" plan "$PODS_FILE" "${DIRS[@]}" "$REMOVE_FILE" "$USES_FILE" <<<"$LISTING"
+# NUL-separated: (old dir, entry) pairs to remove, and the paths in use.
+PAIRS=() USES=()
+while IFS= read -r -d '' d && IFS= read -r -d '' e; do PAIRS+=("$d" "$e"); done <"$REMOVE_FILE"
+while IFS= read -r -d '' u; do USES+=("$u"); done <"$USES_FILE"
+for ((i = 1; i < ${#PAIRS[@]}; i += 2)); do
+  printf '%s: %q\n' "$($APPLY && echo "to remove, if the node agrees" || echo "would remove")" "${PAIRS[i]}"
+done
 
-if $APPLY && [[ ${#REMOVE[@]} -gt 0 ]]; then
+if $APPLY && [[ ${#PAIRS[@]} -gt 0 ]]; then
+  # On the node, right before removing: every path in use is resolved as
+  # the host resolves it (symlinks followed under the host root), and an
+  # entry is removed only when it is a plain child of its old directory and
+  # no path in use is the entry or lies inside it, compared by device and
+  # inode (a symlinked or bind-mounted use). A path in use that cannot be
+  # resolved stops the run before anything is removed.
   # shellcheck disable=SC2016 # expands on the node
   RM='
 R=${NVSNAP_HOST_ROOT:-/host}
+nl="
+"
 rm --help 2>&1 | grep -q one-file-system || { echo "this image has no GNU rm --one-file-system; refusing" >&2; exit 1; }
-failed=0
-for p in "$@"; do
-  case "$p" in /*) ;; *) echo "skip $p" >&2; continue ;; esac
-  if rm -rf --one-file-system -- "$R$p"; then echo "removed: $p"; else echo "not removed: $p" >&2; failed=1; fi
+# hreal PATH: PATH with its symlinks followed as the host would (links
+# read under $R), printed without $R. Fails on a loop or a link target
+# with a control character.
+hreal() {
+  _o="" _r=${1#/} _h=0
+  while [ -n "$_r" ]; do
+    _c=${_r%%/*}
+    case "$_r" in */*) _r=${_r#*/} ;; *) _r="" ;; esac
+    case "$_c" in ""|.) continue ;; ..) _o=${_o%/*}; continue ;; esac
+    if [ -L "$R$_o/$_c" ]; then
+      _h=$((_h + 1)); [ "$_h" -le 40 ] || return 1
+      _t=$(readlink -- "$R$_o/$_c" && echo x) || return 1
+      _t=${_t%x}; _t=${_t%"$nl"}
+      case "$_t" in ""|*[[:cntrl:]]*) return 1 ;; /*) _o="" ;; esac
+      _t=${_t#/}
+      _r="$_t${_r:+/$_r}"
+    else
+      _o="$_o/$_c"
+    fi
+  done
+  printf "%s\n" "${_o:-/}"
+}
+U=$(mktemp) && S=$(mktemp) || exit 1
+trap "rm -f \"\$U\" \"\$S\"" EXIT
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  u=$1; shift
+  # Resolved first: "$R$u" itself would follow an absolute link against
+  # the root of this pod, not of the host.
+  r=$(hreal "$u") || { echo "cannot resolve a path in use ($u); removing nothing" >&2; exit 1; }
+  [ -e "$R$r" ] || continue
+  di=$(stat -c "%d:%i" -- "$R$r") || { echo "cannot stat a path in use ($u); removing nothing" >&2; exit 1; }
+  echo "$di" >>"$U"
 done
+failed=0
+while [ $# -ge 2 ]; do
+  d=$1 e=$2; shift 2
+  b=${e#"$d"/}
+  case "$e" in "$d"/*) ;; *) echo "refusing an entry not under its directory" >&2; failed=1; continue ;; esac
+  case "$b" in ""|.|..|*/*|*[[:cntrl:]]*) echo "refusing an entry that is not a plain child of $d" >&2; failed=1; continue ;; esac
+  rd=$(hreal "$d") && [ "$rd" = "$d" ] || { printf "refusing: %s no longer resolves to itself\n" "$d" >&2; failed=1; continue; }
+  [ -e "$R$e" ] || [ -L "$R$e" ] || continue
+  dd=$(stat -c "%d:%i" -- "$R$d") || { failed=1; continue; }
+  if grep -qxF "$dd" "$U"; then printf "keep (a path in use resolves to %s): %s\n" "$d" "$e"; continue; fi
+  if [ ! -L "$R$e" ]; then
+    find "$R$e" -xdev -exec stat -c "%d:%i" -- {} + >"$S" || { printf "cannot read %s; not removed\n" "$e" >&2; failed=1; continue; }
+    if [ -s "$U" ] && grep -qxF -f "$U" "$S"; then printf "keep (a path in use resolves into it): %s\n" "$e"; continue; fi
+  fi
+  if rm -rf --one-file-system -- "$R$e"; then printf "removed: %s\n" "$e"; else printf "not removed: %s\n" "$e" >&2; failed=1; fi
+done
+[ $# -eq 0 ] || { echo "odd removal arguments; stopped" >&2; failed=1; }
 exit "$failed"
 '
-  debug "$RM" "${REMOVE[@]}"
+  debug "$RM" "${USES[@]}" -- "${PAIRS[@]}"
 fi
 $APPLY || echo "dry run: nothing removed; rerun with --apply" >&2
 echo "the debug pods stay on the node: kubectl get pods -A | grep node-debugger" >&2
