@@ -1593,14 +1593,19 @@ var groupRecordRetry = struct{ first, most, total time.Duration }{time.Second, 4
 // attempt.
 const groupWritePrefix = "write."
 
-// groupWriteKeep bounds the tokens a record keeps: those of the last
-// groupWriteKeep writes, and of none older than groupWriteTTL. A token is
-// needed only while its call retries (groupRecordRetry.total, a minute);
-// the TTL adds room for the clocks of the agents that write the record to
-// differ, and the count for tens of agents writing one record at once.
-// Unmeasured.
-const groupWriteKeep = 128
-
+// groupWriteTTL is how long a record keeps a write's token. A writer reads
+// its token back only within its own retry loop: the token is written no
+// earlier than the call starts, and the call's last read ends before
+// groupRecordRetry.total + groupRecordWriteTimeout after that (retryUntil
+// starts no attempt past its deadline, and each attempt is bounded by
+// groupRecordWriteTimeout), 70s as set. Tokens are dropped by age alone,
+// never by count, so no number of writes by other agents evicts a token
+// whose writer may still retry. noteGroupWrite uses the larger of this and
+// twice that span; the 10 minutes leave about 9 for the clocks of the
+// agents that write the record to differ. A token takes about 30 bytes, so
+// a record reaches the 1 MiB ConfigMap limit only past about 60 writes a
+// second for 10 minutes; a group record is written per capture and
+// restore event of its instance. Unmeasured.
 var groupWriteTTL = 10 * time.Minute
 
 // newGroupWriteToken draws a token for one updateGroupRecord call.
@@ -1611,14 +1616,9 @@ func newGroupWriteToken() string {
 }
 
 // noteGroupWrite records token on group record d, and drops the tokens
-// past groupWriteKeep and groupWriteTTL.
+// older than groupWriteTTL.
 func noteGroupWrite(d map[string]string, token string, now time.Time) {
-	ttl := max(groupWriteTTL, groupRecordRetry.total+2*groupRecordWriteTimeout)
-	type write struct {
-		key string
-		at  int64
-	}
-	var kept []write
+	ttl := max(groupWriteTTL, 2*(groupRecordRetry.total+groupRecordWriteTimeout))
 	for k, v := range d {
 		if !strings.HasPrefix(k, groupWritePrefix) {
 			continue
@@ -1626,19 +1626,6 @@ func noteGroupWrite(d map[string]string, token string, now time.Time) {
 		at, err := strconv.ParseInt(v, 10, 64)
 		if err != nil || now.Sub(time.Unix(at, 0)) > ttl {
 			delete(d, k)
-			continue
-		}
-		kept = append(kept, write{k, at})
-	}
-	if len(kept) >= groupWriteKeep {
-		slices.SortFunc(kept, func(a, b write) int {
-			if a.at != b.at {
-				return int(a.at - b.at)
-			}
-			return strings.Compare(a.key, b.key)
-		})
-		for _, w := range kept[:len(kept)-groupWriteKeep+1] {
-			delete(d, w.key)
 		}
 	}
 	d[groupWritePrefix+token] = strconv.FormatInt(now.Unix(), 10)

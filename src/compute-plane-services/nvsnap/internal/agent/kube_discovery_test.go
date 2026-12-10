@@ -1090,15 +1090,67 @@ func TestFailedRestoreCountedOnceAcrossCommittedTimeouts(t *testing.T) {
 	}
 }
 
-// A record keeps the tokens of its recent writes only: none older than
-// groupWriteTTL, and at most groupWriteKeep, the oldest dropped first.
-func TestNoteGroupWriteBoundsItsTokens(t *testing.T) {
+// A retry finds its token however many writes land between its lost reply
+// and its retry: tens of agents writing one record in that time do not
+// evict it, so a capture with one failure to its name is not retired by
+// one more failure counted twice.
+func TestFailedRestoreCountedOnceAcrossManyInterveningWrites(t *testing.T) {
+	oldT, oldR := groupRecordWriteTimeout, groupRecordRetry
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Nanosecond, time.Nanosecond, time.Hour
+	t.Cleanup(func() { groupRecordWriteTimeout, groupRecordRetry = oldT, oldR })
+	ctx := context.Background()
+	const id = "abc__20261008-101010"
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": criuGroupStateComplete, "checkpoint.0": id, groupRestoreFailuresKey: "1"}}
+	kc := k8sfake.NewSimpleClientset(cm)
+	lost := true
+	kc.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if !lost {
+			return false, nil, nil
+		}
+		lost = false
+		if err := kc.Tracker().Update(gvr, action.(k8stesting.UpdateAction).GetObject(), action.GetNamespace()); err != nil {
+			t.Fatalf("committing the update: %v", err)
+		}
+		// Other agents' writes land before the reply is retried.
+		for i := 0; i < 200; i++ {
+			o, err := kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := o.(*corev1.ConfigMap).DeepCopy()
+			other.Data[groupRestoredPodsKey] = fmt.Sprintf("u%d/main", i)
+			noteGroupWrite(other.Data, fmt.Sprintf("other%03d", i), time.Now())
+			if err := kc.Tracker().Update(gvr, other, "nvsnap-system"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true, nil, apierrors.NewTimeoutError("the reply timed out", 1)
+	})
+	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
+
+	if c.failedRestoreBlocks(ctx, "k1", id, errors.New("restore failed"), logrus.NewEntry(logrus.New())) {
+		t.Error("a second failed restore blocked a verified capture")
+	}
+	got, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if got.Data[groupRestoreFailuresKey] != "2" || got.Data["state"] != criuGroupStateComplete {
+		t.Errorf("after a second failed restore: restoreFailures %q, state %q; want 2, %s",
+			got.Data[groupRestoreFailuresKey], got.Data["state"], criuGroupStateComplete)
+	}
+}
+
+// A record drops the tokens of its writes by age alone: none younger than
+// groupWriteTTL, however many, so a writer still retrying finds its own.
+func TestNoteGroupWriteDropsTokensByAgeOnly(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	d := map[string]string{"state": criuGroupStateComplete,
-		groupWritePrefix + "old": strconv.FormatInt(now.Add(-time.Hour).Unix(), 10),
-		groupWritePrefix + "bad": "not a time"}
-	for i := 0; i < groupWriteKeep; i++ {
-		d[fmt.Sprintf("%s%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Add(time.Duration(i-groupWriteKeep)*time.Second).Unix(), 10)
+		groupWritePrefix + "old":  strconv.FormatInt(now.Add(-groupWriteTTL-time.Minute).Unix(), 10),
+		groupWritePrefix + "bad":  "not a time",
+		groupWritePrefix + "edge": strconv.FormatInt(now.Add(-groupWriteTTL).Unix(), 10)}
+	const fresh = 500
+	for i := 0; i < fresh; i++ {
+		d[fmt.Sprintf("%s%04d", groupWritePrefix, i)] = strconv.FormatInt(now.Add(-time.Duration(i)*time.Second).Unix(), 10)
 	}
 	noteGroupWrite(d, "new", now)
 	n := 0
@@ -1107,15 +1159,15 @@ func TestNoteGroupWriteBoundsItsTokens(t *testing.T) {
 			n++
 		}
 	}
-	if n != groupWriteKeep {
-		t.Errorf("%d tokens kept, want %d", n, groupWriteKeep)
+	if n != fresh+2 {
+		t.Errorf("%d tokens kept, want %d", n, fresh+2)
 	}
-	for _, k := range []string{"old", "bad", "0000"} {
+	for _, k := range []string{"old", "bad"} {
 		if _, ok := d[groupWritePrefix+k]; ok {
 			t.Errorf("token %s kept", k)
 		}
 	}
-	for _, k := range []string{"new", "0001", fmt.Sprintf("%04d", groupWriteKeep-1)} {
+	for _, k := range []string{"new", "edge", "0000", fmt.Sprintf("%04d", fresh-1)} {
 		if _, ok := d[groupWritePrefix+k]; !ok {
 			t.Errorf("token %s dropped", k)
 		}
