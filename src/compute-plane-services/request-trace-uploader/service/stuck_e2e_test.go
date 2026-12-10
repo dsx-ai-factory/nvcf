@@ -494,7 +494,7 @@ func TestOldestJobAgeAdvancesDuringALongPollRound(t *testing.T) {
 	metrics := newMetrics(t)
 	listener, _ := listen(t)
 	uploader := newUploader(t, spool, fake, service.Options{Listener: listener, Metrics: metrics, Now: clock},
-		map[string]string{config.EnvSpoolCheckInterval: "1s"})
+		map[string]string{config.EnvSpoolCheckInterval: "1s", config.EnvDrainTimeout: "250ms"})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- uploader.Run(ctx) }()

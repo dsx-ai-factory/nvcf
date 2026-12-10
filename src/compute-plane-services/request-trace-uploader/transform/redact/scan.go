@@ -25,7 +25,7 @@ type span struct {
 	hasMIME    bool
 }
 
-func (s span) mediaType() mimeType { return mimeType{value: s.mime, set: s.hasMIME} }
+func (s span) mediaType() mimeType { return mimeType{value: s.mime, set: s.hasMIME, raw: s.mime} }
 
 // mediaSpans finds every media data URL, and, in strings long enough, every
 // base64 run outside them, in order.

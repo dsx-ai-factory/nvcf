@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,74 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
+
+func TestGPUPodAccountingSkipsTerminalPodsAndReportsAPIErrors(t *testing.T) {
+	request := corev1.ResourceRequirements{Requests: corev1.ResourceList{gpuResourceName: resource.MustParse("2")}}
+	var objects []runtime.Object
+	for _, phase := range []corev1.PodPhase{corev1.PodSucceeded, corev1.PodFailed, corev1.PodRunning} {
+		objects = append(objects, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: string(phase), Namespace: "fixture"}, Spec: corev1.PodSpec{NodeName: "fixture-node", Containers: []corev1.Container{{Name: "worker", Resources: request}}}, Status: corev1.PodStatus{Phase: phase}})
+	}
+	kube := k8sfake.NewSimpleClientset(objects...)
+	pc := &PlaneCollector{Kube: kube}
+	var warnings []string
+	byNode, unscheduled := pc.gpuRequestsByNode(context.Background(), &warnings)
+	assert.Equal(t, map[string]int64{"fixture-node": 2}, byNode)
+	assert.Zero(t, unscheduled)
+	assert.Empty(t, warnings)
+	cause := errors.New("fixture pod listing denied")
+	kube.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	byNode, unscheduled = pc.gpuRequestsByNode(context.Background(), &warnings)
+	assert.Empty(t, byNode)
+	assert.Zero(t, unscheduled)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], cause.Error())
+}
+
+func TestGPUBackendTotalsIgnoreMalformedEntriesAndDecodeJSONNumbers(t *testing.T) {
+	obj := map[string]interface{}{"status": map[string]interface{}{"gpuUsage": map[string]interface{}{
+		"fixture":   map[string]interface{}{"capacity": float64(8), "allocated": float64(2), "available": float64(6)},
+		"malformed": "not-an-object",
+	}}}
+	capacity, allocated, available := backendGPUTotals(obj)
+	assert.Equal(t, int64(8), capacity)
+	assert.Equal(t, int64(2), allocated)
+	assert.Equal(t, int64(6), available)
+	assert.Equal(t, int64(8), backendGPUCapacity(obj))
+	capacity, allocated, available = backendGPUTotals(map[string]interface{}{})
+	assert.Zero(t, capacity)
+	assert.Zero(t, allocated)
+	assert.Zero(t, available)
+}
+
+func TestNodeDiagnosticsReportDiskPressureWithoutInventingReadiness(t *testing.T) {
+	node := &corev1.Node{Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+		{Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue},
+		{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse},
+	}}}
+	assert.Equal(t, []string{"DiskPressure"}, nodePressures(node))
+	assert.False(t, nodeReady(node))
+}
+
+func TestCollectorDefaultClockUsesUTC(t *testing.T) {
+	got := (&PlaneCollector{}).now()
+	assert.False(t, got.IsZero())
+	assert.Equal(t, time.UTC, got.Location())
+}
+
+func TestCollectedPodsSortByNamespaceBeforeName(t *testing.T) {
+	kube := k8sfake.NewSimpleClientset(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "z-namespace", Name: "a-pod"}},
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "a-namespace", Name: "z-pod"}},
+	)
+	pc := &PlaneCollector{Kube: kube, Namespaces: []string{"z-namespace", "a-namespace"}, NowFunc: nowFunc}
+	rows, err := pc.collectPods(context.Background())
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "a-namespace", rows[0].Namespace)
+	assert.Equal(t, "z-namespace", rows[1].Namespace)
+}
 
 var fixedNow = time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 
@@ -437,4 +505,146 @@ func TestCollectNVCFBackendsSortedAndUnknownFallback(t *testing.T) {
 	assert.Equal(t, "Healthy", rows[1].AgentStatus)
 	assert.Equal(t, "2.0", rows[1].NVCAVersion)
 	assert.Equal(t, int64(3), rows[1].GPUCapacity)
+}
+
+func TestCollectorTextHelperBoundaries(t *testing.T) {
+	t.Run("pod health", func(t *testing.T) {
+		cases := []struct {
+			name string
+			row  PodRow
+			want bool
+		}{
+			{name: "succeeded", row: PodRow{Status: "Succeeded"}, want: true},
+			{name: "completed", row: PodRow{Status: "Completed"}, want: true},
+			{name: "running and ready", row: PodRow{Status: "Running", Ready: "2/2"}, want: true},
+			{name: "running with no containers", row: PodRow{Status: "Running", Ready: "0/0"}},
+			{name: "running but unready", row: PodRow{Status: "Running", Ready: "1/2"}},
+			{name: "malformed readiness", row: PodRow{Status: "Running", Ready: "ready"}},
+			{name: "other status", row: PodRow{Status: "Pending", Ready: "1/1"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, tc.want, podRowHealthy(tc.row))
+			})
+		}
+	})
+
+	t.Run("readiness parsing", func(t *testing.T) {
+		cases := []struct {
+			input        string
+			ready, total int
+			ok           bool
+		}{
+			{input: "3/4", ready: 3, total: 4, ok: true},
+			{input: "3", ready: 0, total: 0},
+			{input: "x/4", ready: 0, total: 0},
+			{input: "/4", ready: 0, total: 0},
+		}
+		for _, tc := range cases {
+			ready, total, ok := parseReady(tc.input)
+			assert.Equal(t, tc.ready, ready, tc.input)
+			assert.Equal(t, tc.total, total, tc.input)
+			assert.Equal(t, tc.ok, ok, tc.input)
+		}
+	})
+
+	t.Run("truncation", func(t *testing.T) {
+		assert.Equal(t, "short text", truncate("short\ntext", 20))
+		assert.Equal(t, "abc", truncate("abcdef", 3))
+		assert.Equal(t, "abc...", truncate("abcdefgh", 6))
+	})
+}
+
+func TestCollectEventsRetainsSortedRowsWhenNamespaceFails(t *testing.T) {
+	const goodNamespace = "events-good"
+	const badNamespace = "events-bad"
+	sentinel := errors.New("event list failed")
+
+	var events []runtime.Object
+	for i := 0; i < maxEventsPerNamespace+3; i++ {
+		name := fmt.Sprintf("event-%02d", (i*7)%(maxEventsPerNamespace+3))
+		event := warningEvent(goodNamespace, name, "BackOff", "warning")
+		// Deliberately insert oldest first and vary names independently from time.
+		event.LastTimestamp = metav1.NewTime(fixedNow.Add(time.Duration(i-(maxEventsPerNamespace+3)) * time.Minute))
+		events = append(events, event)
+	}
+	kube := k8sfake.NewSimpleClientset(events...)
+	kube.PrependReactor("list", "events", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == badNamespace {
+			return true, nil, sentinel
+		}
+		return false, nil, nil
+	})
+
+	pc := &PlaneCollector{Kube: kube, Namespaces: []string{goodNamespace, badNamespace}}
+	rows, err := pc.collectEvents(context.Background())
+
+	require.ErrorIs(t, err, sentinel)
+	require.Len(t, rows, maxEventsPerNamespace)
+	for i, row := range rows {
+		assert.Equal(t, goodNamespace, row.Namespace)
+		newestEventIndex := maxEventsPerNamespace + 2 - i
+		name := fmt.Sprintf("event-%02d", (newestEventIndex*7)%(maxEventsPerNamespace+3))
+		assert.Equal(t, "pod/"+name, row.Object, "rows should be sorted most recent first")
+	}
+}
+
+func TestPlaneCollector_ProbeFailuresReturnPartialSnapshot(t *testing.T) {
+	kube := k8sfake.NewSimpleClientset()
+	nodeErr := errors.New("node list failed")
+	podErr := errors.New("pod list failed")
+	eventErr := errors.New("event list failed")
+	versionErr := errors.New("version probe failed")
+	kube.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nodeErr
+	})
+	kube.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, podErr
+	})
+	kube.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, eventErr
+	})
+	kube.PrependReactor("get", "version", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, versionErr
+	})
+	release := HelmRelease{Name: "nats", Namespace: "nats-system", Status: "deployed"}
+	pc := &PlaneCollector{
+		Role: RoleControlPlane, Context: "cp", Kube: kube,
+		Helm:       &fakeHelm{releases: []HelmRelease{release}},
+		Namespaces: []string{"nvcf"}, NowFunc: nowFunc,
+	}
+
+	snap := pc.collect(context.Background())
+
+	assert.Equal(t, RoleControlPlane, snap.Role)
+	require.Len(t, snap.HelmReleases, 1)
+	assert.Equal(t, release, snap.HelmReleases[0])
+	assert.Empty(t, snap.KubernetesVersion)
+	warnings := strings.Join(snap.Warnings, "\n")
+	assert.Contains(t, warnings, "nodes: node list failed")
+	assert.Contains(t, warnings, "pods: pod list failed")
+	assert.Contains(t, warnings, "events: event list failed")
+	assert.Contains(t, warnings, "kubernetes version: version probe failed")
+}
+
+func TestDeepPlaneCollectorPreservesProbeFailureEvidence(t *testing.T) {
+	kube := k8sfake.NewSimpleClientset()
+	sentinel := errors.New("fixture probe denied")
+	kube.PrependReactor("*", "*", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, sentinel })
+	kinds := allCoreListKinds()
+	for _, gvr := range nvcaStackGVRs {
+		kinds[gvr] = gvr.Resource + "List"
+	}
+	kinds[nvcfBackendGVR], kinds[icmsRequestGVR] = "NVCFBackendList", "ICMSRequestList"
+	dc := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), kinds)
+	dc.PrependReactor("*", "*", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, sentinel })
+	pc := &PlaneCollector{Role: RoleComputePlane, Context: "fixture", Kube: kube, Dynamic: dc, Helm: &localCoverageHelmDetails{fakeHelm: fakeHelm{err: sentinel}}, Namespaces: []string{"fixture"}, Options: DumpOptions{Sections: map[string]bool{SectionAll: true}}, NowFunc: nowFunc}
+	snapshot := pc.collect(context.Background())
+	assert.Equal(t, "fixture", snapshot.Context)
+	warnings := strings.Join(snapshot.Warnings, "\n")
+	for _, section := range []string{"nodes", "pods", "events", "helm", "kubernetes version", "nvcfbackend", "deployments in fixture", "list pods in fixture"} {
+		assert.Contains(t, warnings, section)
+	}
+	assert.Contains(t, warnings, "fixture probe denied")
+	assert.NotEmpty(t, snapshot.Warnings)
 }

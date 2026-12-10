@@ -132,22 +132,33 @@ var magicMIME = []struct {
 }
 
 // mimeType is a MIME type that may be absent; absent is written as null.
+// raw is the hint as sent, valid or not; only keep decisions read it, so an
+// audio hint the marker drops still marks audio.
 type mimeType struct {
 	value string
 	set   bool
+	raw   string
 }
 
-func someMIME(value string) mimeType { return mimeType{value: value, set: true} }
+func someMIME(value string) mimeType { return mimeType{value: value, set: true, raw: value} }
 
-// marker describes one redacted media value.
+// marker describes one redacted media value. reason, when set, says why a
+// keep policy redacted it; obj is the marker object once placed, so a later
+// reason change reaches it. rawMIME is the type the earlier uploader would
+// have written, which keep decisions classify by, except that an audio or
+// video hint is never replaced by a closer hint or data URL of another type
+// (see rawHint).
 type marker struct {
-	kind   string
-	mime   mimeType
-	bytes  int
-	sha256 string
+	kind    string
+	mime    mimeType
+	rawMIME string
+	bytes   int
+	sha256  string
+	reason  string
+	obj     *jsonvalue.Value
 }
 
-func (m marker) value() *jsonvalue.Value {
+func (m *marker) value() *jsonvalue.Value {
 	out := jsonvalue.NewObject()
 	out.Set("redacted", jsonvalue.NewString("multimodal"))
 	out.Set("kind", jsonvalue.NewString(m.kind))
@@ -158,45 +169,115 @@ func (m marker) value() *jsonvalue.Value {
 	}
 	out.Set("bytes", jsonvalue.NewInt(int64(m.bytes)))
 	out.Set("sha256", jsonvalue.NewString(m.sha256))
+	if m.reason != "" {
+		out.Set("reason", jsonvalue.NewString(m.reason))
+	}
+	m.obj = out
 	return out
 }
 
-func (m marker) token() string {
+func (m *marker) token() string {
 	mime := "null"
 	if m.mime.set {
 		mime = m.mime.value
 	}
-	return "[redacted:multimodal kind=" + m.kind + " mime=" + mime + " bytes=" + strconv.Itoa(m.bytes) + " sha256=" + m.sha256 + "]"
+	reason := ""
+	if m.reason != "" {
+		reason = " reason=" + m.reason
+	}
+	return "[redacted:multimodal kind=" + m.kind + " mime=" + mime + " bytes=" + strconv.Itoa(m.bytes) + " sha256=" + m.sha256 + reason + "]"
+}
+
+// setReason changes the reason, also on the placed marker object. An inline
+// token already written keeps the reason it was written with.
+func (m *marker) setReason(reason string) {
+	m.reason = reason
+	if m.obj != nil {
+		m.obj.Set("reason", jsonvalue.NewString(reason))
+	}
 }
 
 func newMarker(text, kind string, mime mimeType) marker {
+	raw := mime.raw
 	switch kind {
 	case "data_url":
-		if own, ok := dataURLMIME(text); ok && isMediaType(own) {
-			mime = someMIME(own)
+		if own, ok := dataURLMIME(text); ok {
+			raw = rawHint(raw, own)
+			if isMediaType(own) {
+				mime = someMIME(own)
+			}
 		}
 	case "inline":
-		if !mime.set {
+		if !mime.set || raw == "" {
 			if sniffed, ok := sniffMIME(text); ok {
-				mime = someMIME(sniffed)
+				if !mime.set {
+					mime = someMIME(sniffed)
+				}
+				if raw == "" {
+					raw = sniffed
+				}
 			}
 		}
 	}
 	sum := sha256.Sum256([]byte(text))
-	return marker{kind: kind, mime: mime, bytes: jsonvalue.CodePoints(text), sha256: hex.EncodeToString(sum[:])}
+	return marker{kind: kind, mime: mime, rawMIME: raw, bytes: jsonvalue.CodePoints(text), sha256: hex.EncodeToString(sum[:])}
 }
 
-func stringMarker(text, field string, mime mimeType) marker {
-	return newMarker(text, mediaKind(text, field), mime)
+// occurrence is one media value the walk found, shown to a keep policy
+// before it is replaced.
+type occurrence struct {
+	// text is the media string; isString is false for other values, such
+	// as an embedding list, which are never kept.
+	text     string
+	isString bool
+	field    string
+	// hint is the enclosing content part's type and keys, when the media is
+	// in a content part.
+	hint string
+	// slot is the raw media key or multi_modal_data modality that holds
+	// the media, when it is raw media.
+	slot string
+	m    *marker
+}
+
+// walker is one redaction walk. With a nil policy it redacts all media.
+type walker struct {
+	// policy returns true to keep the value in place. It may set the
+	// marker's reason.
+	policy func(occurrence) bool
+	hint   string
+	slot   string
+	// kept holds string nodes the policy kept in place, so the string walk
+	// that follows does not ask about them again.
+	kept map[*jsonvalue.Value]bool
+}
+
+// ask returns the marker for a media value, or nil when the policy keeps it.
+func (w *walker) ask(text string, isString bool, field string, m marker) *marker {
+	if w.policy != nil && w.policy(occurrence{text: text, isString: isString, field: field, hint: w.hint, slot: w.slot, m: &m}) {
+		return nil
+	}
+	return &m
+}
+
+func (w *walker) stringMarker(text, field string, mime mimeType) *marker {
+	return w.ask(text, true, field, newMarker(text, mediaKind(text, field), mime))
 }
 
 // valueMarker marks any value. A value that is not a string, such as an
 // embedding list, is hashed as its canonical JSON.
-func valueMarker(v *jsonvalue.Value, field string, mime mimeType) marker {
+func (w *walker) valueMarker(v *jsonvalue.Value, field string, mime mimeType) *marker {
 	if text, ok := v.String(); ok {
-		return stringMarker(text, field, mime)
+		return w.stringMarker(text, field, mime)
 	}
-	return newMarker(string(jsonvalue.CanonicalSorted(v)), "inline", mime)
+	return w.ask("", false, field, newMarker(string(jsonvalue.CanonicalSorted(v)), "inline", mime))
+}
+
+func (w *walker) keep(node *jsonvalue.Value) {
+	if w.kept == nil {
+		w.kept = map[*jsonvalue.Value]bool{}
+	}
+	w.kept[node] = true
 }
 
 // Record redacts media anywhere in a decoded record and returns the record,
@@ -206,26 +287,35 @@ func valueMarker(v *jsonvalue.Value, field string, mime mimeType) marker {
 // on the payload, or on the event when there is no payload object.
 func Record(record *jsonvalue.Value) (*jsonvalue.Value, int) {
 	wasObject := record.Kind() == jsonvalue.Object
-	root, count := redactTree(record)
+	root, count := (&walker{}).redactTree(record)
 	if count > 0 && wasObject {
-		// The event is picked as suppression picks it: a record with its own
-		// event_type is bare, whatever its "event" field holds.
-		event := root
-		if nested := root.Get("event"); nested != nil && nested.Kind() == jsonvalue.Object && !root.Has("event_type") {
-			event = nested
-		}
-		container := event
-		if payload := event.Get("payload"); payload != nil && payload.Kind() == jsonvalue.Object {
-			container = payload
-		}
-		container.Set("multimodal_redacted_parts", jsonvalue.NewInt(int64(count)))
+		countContainer(root).Set("multimodal_redacted_parts", jsonvalue.NewInt(int64(count)))
 	}
 	return root, count
 }
 
-func redactTree(root *jsonvalue.Value) (*jsonvalue.Value, int) {
+// recordEvent picks the event as suppression picks it: a record with its
+// own event_type is bare, whatever its "event" field holds.
+func recordEvent(root *jsonvalue.Value) *jsonvalue.Value {
+	if nested := root.Get("event"); nested != nil && nested.Kind() == jsonvalue.Object && !root.Has("event_type") {
+		return nested
+	}
+	return root
+}
+
+// countContainer is where a record's part counts go: the event's payload
+// object, or the event.
+func countContainer(root *jsonvalue.Value) *jsonvalue.Value {
+	event := recordEvent(root)
+	if payload := event.Get("payload"); payload != nil && payload.Kind() == jsonvalue.Object {
+		return payload
+	}
+	return event
+}
+
+func (w *walker) redactTree(root *jsonvalue.Value) (*jsonvalue.Value, int) {
 	if text, ok := root.String(); ok {
-		if replaced, count := redactString(text); count > 0 {
+		if replaced, count := w.redactString(text); count > 0 {
 			return replaced, count
 		}
 		return root, 0
@@ -242,8 +332,11 @@ func redactTree(root *jsonvalue.Value) (*jsonvalue.Value, int) {
 		node := top.node
 		switch node.Kind() {
 		case jsonvalue.Object:
-			if redactMediaPart(node, top.inList) {
+			switch w.redactMediaPart(node, top.inList) {
+			case partRedacted:
 				count++
+				continue
+			case partKept:
 				continue
 			}
 			members := node.Members()
@@ -251,18 +344,18 @@ func redactTree(root *jsonvalue.Value) (*jsonvalue.Value, int) {
 				key, value := members[i].Key, members[i].Value
 				switch {
 				case rawMediaStringKeys[key] || rawMediaListKeys[key] || rawMediaMapKeys[key] || rawMediaObjectKeys[key]:
-					count += redactRawMediaField(node, key, value)
+					count += w.redactRawMediaField(node, key, value)
 					value = node.Get(key)
 				case key == "result" && isString(node.Get("type"), "image_generation_call"):
 					// The Responses API image_generation_call.result is raw base64.
-					if m, ok := rawMediaMarker(value, key, mimeType{}); ok {
+					if m := w.rawMediaMarker(value, key, mimeType{}); m != nil {
 						node.Set(key, m.value())
 						count++
 						continue
 					}
 				}
-				if text, ok := value.String(); ok {
-					if replaced, found := redactString(text); found > 0 {
+				if text, ok := value.String(); ok && !w.kept[value] {
+					if replaced, found := w.redactString(text); found > 0 {
 						node.Set(key, replaced)
 						count += found
 					}
@@ -272,8 +365,8 @@ func redactTree(root *jsonvalue.Value) (*jsonvalue.Value, int) {
 			}
 		case jsonvalue.Array:
 			for i, value := range node.Items() {
-				if text, ok := value.String(); ok {
-					if replaced, found := redactString(text); found > 0 {
+				if text, ok := value.String(); ok && !w.kept[value] {
+					if replaced, found := w.redactString(text); found > 0 {
 						node.SetItem(i, replaced)
 						count += found
 					}
@@ -301,21 +394,34 @@ const (
 	noMediaString
 )
 
-// redactMediaPart redacts one content part in place and reports whether it
-// was media.
-func redactMediaPart(part *jsonvalue.Value, inList bool) bool {
+// partResult is what redactMediaPart did.
+type partResult int
+
+const (
+	partNotMedia partResult = iota
+	partRedacted
+	partKept
+)
+
+// redactMediaPart redacts one content part in place, or keeps it when the
+// policy keeps its media.
+func (w *walker) redactMediaPart(part *jsonvalue.Value, inList bool) partResult {
+	if w.policy != nil {
+		w.hint = partHint(part)
+		defer func() { w.hint = "" }()
+	}
 	partType, typed := part.Get("type").String()
 	var candidates []string
 	switch {
 	case typed:
 		if !multimodalPartTypes[partType] {
-			return false
+			return partNotMedia
 		}
 		candidates = append([]string{partType}, mediaFieldOrder...)
 	case !part.Has("type") && inList && hasAny(part, untypedMediaKeys):
 		candidates = untypedMediaKeys
 	default:
-		return false
+		return partNotMedia
 	}
 	field := ""
 	for _, key := range candidates {
@@ -327,35 +433,63 @@ func redactMediaPart(part *jsonvalue.Value, inList bool) bool {
 	if field == "" {
 		// No media field, for example {"type": "document", "text": "..."}.
 		// Its strings still go through the string checks.
-		return false
+		return partNotMedia
 	}
 	value := part.Get(field)
 	if text, ok := value.String(); ok && !typed && !looksLikeMedia(text) {
 		// The untyped shorthand counts only when the value looks like media,
 		// so {"image_url": "label"} in a schema example is kept.
-		return false
+		return partNotMedia
 	}
 	textCapable := typed && textCapablePartTypes[partType]
 	if text, ok := value.String(); ok && textCapable && !looksLikeMedia(text) {
-		return false
+		return partNotMedia
 	}
 	partMIME := mimeHint(part, typed && partType == "input_audio")
-	m, result := mediaValueMarker(value, field, partMIME)
+	m, path, result := w.mediaValueMarker(value, field, partMIME)
 	switch result {
 	case textSource:
-		return false
+		return partNotMedia
 	case noMediaString:
 		if textCapable {
-			return false
+			return partNotMedia
 		}
-		m = valueMarker(value, field, partMIME)
+		m, path = w.valueMarker(value, field, partMIME), nil
+	}
+	if m == nil {
+		// Kept: the part keeps its type, its short hints and the path to the
+		// media; every other field is dropped, as when redacted.
+		hints := keptHints(part)
+		kept := keptValue(value, path)
+		part.Clear()
+		if typed {
+			part.Set("type", jsonvalue.NewString(partType))
+		}
+		for _, hint := range hints {
+			part.Set(hint.Key, hint.Value)
+		}
+		part.Set(field, kept)
+		return partKept
 	}
 	part.Clear()
 	if typed {
 		part.Set("type", jsonvalue.NewString(partType))
 	}
 	part.Set(field, m.value())
-	return true
+	return partRedacted
+}
+
+// partHint is a content part's type and keys, which tell a policy what slot
+// the media came in.
+func partHint(part *jsonvalue.Value) string {
+	words := []string{}
+	if partType, ok := part.Get("type").String(); ok {
+		words = append(words, partType)
+	}
+	for _, member := range part.Members() {
+		words = append(words, member.Key)
+	}
+	return strings.Join(words, " ")
 }
 
 func hasAny(object *jsonvalue.Value, keys []string) bool {
@@ -369,48 +503,78 @@ func hasAny(object *jsonvalue.Value, keys []string) bool {
 
 // mediaValueMarker finds the media in one media field, looking inside an
 // object value when needed. A MIME type stated closer to the media wins.
-func mediaValueMarker(value *jsonvalue.Value, field string, mime mimeType) (marker, mediaResult) {
+//
+// When the policy keeps the media the marker is nil and path holds the keys
+// from value down to it.
+func (w *walker) mediaValueMarker(value *jsonvalue.Value, field string, mime mimeType) (m *marker, path []string, result mediaResult) {
 	if value.Kind() != jsonvalue.Object {
-		return valueMarker(value, field, mime), foundMedia
+		return w.valueMarker(value, field, mime), nil, foundMedia
 	}
 	if sourceType, ok := value.Get("type").String(); ok && textSourceTypes[sourceType] {
-		return marker{}, textSource
+		return nil, nil, textSource
 	}
-	if hint := mimeHint(value, field == "input_audio"); hint.set {
-		mime = hint
+	hint := mimeHint(value, field == "input_audio")
+	if hint.set {
+		mime.value, mime.set = hint.value, true
+	}
+	if hint.raw != "" {
+		mime.raw = rawHint(mime.raw, hint.raw)
 	}
 	for _, key := range mediaStringKeys {
 		if text, ok := value.Get(key).String(); ok {
-			return stringMarker(text, key, mime), foundMedia
+			if m := w.stringMarker(text, key, mime); m != nil {
+				return m, nil, foundMedia
+			}
+			return nil, []string{key}, foundMedia
 		}
 	}
 	for _, key := range mediaStringKeys {
 		if nested := value.Get(key); nested != nil && nested.Kind() == jsonvalue.Object {
-			if m, result := mediaValueMarker(nested, key, mime); result == foundMedia {
-				return m, foundMedia
+			if m, path, result := w.mediaValueMarker(nested, key, mime); result == foundMedia {
+				if m == nil {
+					path = append([]string{key}, path...)
+				}
+				return m, path, foundMedia
 			}
 		}
 	}
-	return marker{}, noMediaString
+	return nil, nil, noMediaString
 }
 
 // mimeHint returns a MIME type stated next to the media, such as media_type.
 // For audio, a "format" such as "wav" gives audio/wav. A hint that is not a
 // media type is treated as absent, so the marker never carries its text.
+//
+// raw is the first non-empty hint as sent, as the earlier uploader read it,
+// unless a later key holds an audio or video type: then that one.
 func mimeHint(container *jsonvalue.Value, audio bool) mimeType {
+	out := mimeType{}
 	for _, key := range mimeHintKeys {
-		if text, ok := container.Get(key).String(); ok && isMediaType(text) {
-			return someMIME(text)
+		text, ok := container.Get(key).String()
+		if !ok || text == "" {
+			continue
+		}
+		// The first key wins, as in the earlier uploader, but an audio or
+		// video type under a later key is not lost.
+		if out.raw == "" || (!namesAudioOrVideo(out.raw) && namesAudioOrVideo(text)) {
+			out.raw = text
+		}
+		if !out.set && isMediaType(text) {
+			out.value, out.set = text, true
 		}
 	}
-	if audio {
+	if audio && (!out.set || out.raw == "") {
 		if format, ok := container.Get("format").String(); ok && format != "" {
-			if hint := "audio/" + pyLower(format); isMediaType(hint) {
-				return someMIME(hint)
+			hint := "audio/" + pyLower(format)
+			if !out.set && isMediaType(hint) {
+				out.value, out.set = hint, true
+			}
+			if out.raw == "" {
+				out.raw = hint
 			}
 		}
 	}
-	return mimeType{}
+	return out
 }
 
 // maxMediaTypeBytes bounds a MIME hint copied into a marker: two names of
@@ -459,33 +623,42 @@ func isMediaName(name string) bool {
 
 // rawMediaMarker marks a string in a field that holds media, when it looks
 // like media.
-func rawMediaMarker(value *jsonvalue.Value, field string, mime mimeType) (marker, bool) {
+//
+// It returns nil for other values and for media the policy keeps; a kept
+// string stays in place and the string walk skips it.
+func (w *walker) rawMediaMarker(value *jsonvalue.Value, field string, mime mimeType) *marker {
 	text, ok := value.String()
 	if !ok || !looksLikeMedia(text) {
-		return marker{}, false
+		return nil
 	}
-	return stringMarker(text, field, mime), true
+	m := w.stringMarker(text, field, mime)
+	if m == nil {
+		w.keep(value)
+	}
+	return m
 }
 
 // redactRawMediaField redacts a field known to hold raw media and returns the
 // part count.
-func redactRawMediaField(node *jsonvalue.Value, key string, value *jsonvalue.Value) int {
+func (w *walker) redactRawMediaField(node *jsonvalue.Value, key string, value *jsonvalue.Value) int {
+	w.slot = key
+	defer func() { w.slot = "" }()
 	count := 0
 	switch {
 	case rawMediaStringKeys[key]:
-		if m, ok := rawMediaMarker(value, key, mimeHint(node, false)); ok {
+		if m := w.rawMediaMarker(value, key, mimeHint(node, false)); m != nil {
 			node.Set(key, m.value())
 			count = 1
 		}
 	case rawMediaListKeys[key]:
 		if value.Kind() == jsonvalue.Array {
 			for i, item := range value.Items() {
-				if m, ok := rawMediaMarker(item, key, mimeType{}); ok {
+				if m := w.rawMediaMarker(item, key, mimeType{}); m != nil {
 					value.SetItem(i, m.value())
 					count++
 				}
 			}
-		} else if m, ok := rawMediaMarker(value, key, mimeType{}); ok {
+		} else if m := w.rawMediaMarker(value, key, mimeType{}); m != nil {
 			node.Set(key, m.value())
 			count = 1
 		}
@@ -495,31 +668,38 @@ func redactRawMediaField(node *jsonvalue.Value, key string, value *jsonvalue.Val
 		}
 		for _, member := range value.Members() {
 			modality, item := member.Key, member.Value
+			w.slot = key + " " + modality
 			switch {
 			case isNumberList(item):
 				// One clip as its samples: [0.01, -0.02, ...].
-				value.Set(modality, valueMarker(item, modality, mimeType{}).value())
-				count++
+				if m := w.valueMarker(item, modality, mimeType{}); m != nil {
+					value.Set(modality, m.value())
+					count++
+				}
 			case item.Kind() == jsonvalue.Array:
 				for i, entry := range item.Items() {
 					switch entry.Kind() {
 					case jsonvalue.Array, jsonvalue.Object:
 						// Decoded media, such as audio samples as a list of
 						// floats; a scalar beside it (the sample rate) stays.
-						item.SetItem(i, valueMarker(entry, modality, mimeType{}).value())
-						count++
+						if m := w.valueMarker(entry, modality, mimeType{}); m != nil {
+							item.SetItem(i, m.value())
+							count++
+						}
 					default:
-						if m, ok := rawMediaMarker(entry, modality, mimeType{}); ok {
+						if m := w.rawMediaMarker(entry, modality, mimeType{}); m != nil {
 							item.SetItem(i, m.value())
 							count++
 						}
 					}
 				}
 			case item.Kind() == jsonvalue.Object:
-				value.Set(modality, valueMarker(item, modality, mimeType{}).value())
-				count++
+				if m := w.valueMarker(item, modality, mimeType{}); m != nil {
+					value.Set(modality, m.value())
+					count++
+				}
 			default:
-				if m, ok := rawMediaMarker(item, modality, mimeType{}); ok {
+				if m := w.rawMediaMarker(item, modality, mimeType{}); m != nil {
 					value.Set(modality, m.value())
 					count++
 				}
@@ -527,7 +707,7 @@ func redactRawMediaField(node *jsonvalue.Value, key string, value *jsonvalue.Val
 		}
 	case rawMediaObjectKeys[key]:
 		if value.Kind() == jsonvalue.Object {
-			count += redactMediaObject(value, key == "audio")
+			count += w.redactMediaObject(value, key == "audio")
 		}
 	}
 	return count
@@ -536,11 +716,11 @@ func redactRawMediaField(node *jsonvalue.Value, key string, value *jsonvalue.Val
 // redactMediaObject replaces the media fields of an object that holds media,
 // such as inline_data or an object entry of multi_modal_data, and returns the
 // part count.
-func redactMediaObject(value *jsonvalue.Value, audio bool) int {
+func (w *walker) redactMediaObject(value *jsonvalue.Value, audio bool) int {
 	count := 0
 	mime := mimeHint(value, audio)
 	for _, field := range []string{"data", "file_uri", "fileUri"} {
-		if m, ok := rawMediaMarker(value.Get(field), field, mime); ok {
+		if m := w.rawMediaMarker(value.Get(field), field, mime); m != nil {
 			value.Set(field, m.value())
 			count++
 		}
@@ -550,28 +730,42 @@ func redactMediaObject(value *jsonvalue.Value, audio bool) int {
 
 // redactString returns the replacement for a string and the number of media
 // parts in it. A count of zero means the string is kept as is.
-func redactString(text string) (*jsonvalue.Value, int) {
+// Media the policy keeps stays as text.
+func (w *walker) redactString(text string) (*jsonvalue.Value, int) {
 	spans := mediaSpans(text)
 	if len(spans) == 0 {
 		if isBase64String(text) && len(text) >= base64StringMinChars && isBase64Media(text, 0, len(text)) {
-			return stringMarker(pyStrip(text), "", mimeType{}).value(), 1
+			if m := w.stringMarker(pyStrip(text), "", mimeType{}); m != nil {
+				return m.value(), 1
+			}
 		}
 		return nil, 0
 	}
 	if len(spans) == 1 && pyStrip(text[:spans[0].start]) == "" && pyStrip(text[spans[0].end:]) == "" {
 		// The whole string is the media.
 		s := spans[0]
-		return stringMarker(text[s.start:s.end], "", s.mediaType()).value(), 1
+		if m := w.stringMarker(text[s.start:s.end], "", s.mediaType()); m != nil {
+			return m.value(), 1
+		}
+		return nil, 0
 	}
 	var b strings.Builder
-	position := 0
+	position, count := 0, 0
 	for _, s := range spans {
 		b.WriteString(text[position:s.start])
-		b.WriteString(stringMarker(text[s.start:s.end], "", s.mediaType()).token())
+		if m := w.stringMarker(text[s.start:s.end], "", s.mediaType()); m != nil {
+			b.WriteString(m.token())
+			count++
+		} else {
+			b.WriteString(text[s.start:s.end])
+		}
 		position = s.end
 	}
+	if count == 0 {
+		return nil, 0
+	}
 	b.WriteString(text[position:])
-	return jsonvalue.NewString(b.String()), len(spans)
+	return jsonvalue.NewString(b.String()), count
 }
 
 // looksLikeMedia reports a data URL, a URL, or base64 long enough to be

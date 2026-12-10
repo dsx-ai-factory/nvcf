@@ -256,6 +256,19 @@ func (s *Store) BeginPrepare(id string) error {
 	})
 }
 
+// AbortPrepare sends a Preparing segment back to Discovered. It is for a
+// prepare that stopped before recording anything, so the segment is read
+// again later and waits like any segment not read yet.
+func (s *Store) AbortPrepare(id string) error {
+	return s.updateSegment(id, func(seg *journal.Segment) error {
+		if seg.State != journal.StatePreparing {
+			return fmt.Errorf("%w: segment %s is %s, not preparing", journal.ErrInvalidTransition, shortID(id), seg.State)
+		}
+		seg.PrepareStartedAt = time.Time{}
+		return transition(seg, journal.StateDiscovered)
+	})
+}
+
 // MarkPrepared records the transports written for each destination, in the
 // format of the named backend, and moves the segment to Prepared.
 func (s *Store) MarkPrepared(id, backendName string, transports map[string]journal.Transport) error {
