@@ -23,6 +23,16 @@ const (
 	// EnvDrainTimeout bounds the shutdown drain after SIGTERM, as a duration
 	// such as "60s". A deployment sets it to fit the pod's grace period.
 	EnvDrainTimeout = "REQUEST_TRACE_UPLOADER_DRAIN_TIMEOUT"
+	// EnvDrainQuiet is how long the spool must stay still during the
+	// shutdown drain before it may finish, as a duration such as "10s".
+	// The frontend can keep writing for a while after SIGTERM; "0s" skips
+	// waiting for quiet.
+	EnvDrainQuiet = "REQUEST_TRACE_UPLOADER_DRAIN_QUIET"
+	// EnvDrainMinWait is how long after SIGTERM the drain keeps taking
+	// segments before a quiet spool may end it, as a duration such as "35s".
+	// Set it to how long the frontend keeps writing after the pod starts to
+	// stop, so a pause in traffic does not end the drain early.
+	EnvDrainMinWait = "REQUEST_TRACE_UPLOADER_DRAIN_MIN_WAIT"
 	// EnvMaxJobAge is how long a submitted job may stay unfinished before it
 	// is reported stranded, as a duration such as "6h".
 	EnvMaxJobAge = "REQUEST_TRACE_UPLOADER_MAX_JOB_AGE"
@@ -56,7 +66,11 @@ const (
 	// EnvObjectStoreResponseTimeout.
 	DefaultObjectStoreResponseTimeout = 5 * time.Minute
 
-	DefaultDrainTimeout     = 60 * time.Second
+	DefaultDrainTimeout = 60 * time.Second
+	// DefaultDrainQuiet is the default for EnvDrainQuiet. A shorter drain
+	// timeout lowers the default to half the drain, so delivery keeps
+	// time to run.
+	DefaultDrainQuiet       = 10 * time.Second
 	DefaultMaxJobAge        = 6 * time.Hour
 	DefaultPendingJobLimit  = 30 * time.Minute
 	DefaultQuarantineTrip   = 5
@@ -204,6 +218,37 @@ func strictDuration(lookup LookupFunc, name string, fallback, minimum, maximum t
 		return 0, fmt.Errorf("%s must be a duration with a unit, such as 30s or 1h, from %s to %s", name, minimum, maximum)
 	}
 	return parsed, nil
+}
+
+// drainQuietValue reads EnvDrainQuiet. A value that is set must be "0s" or
+// shorter than the drain timeout, since the drain stops waiting for quiet
+// that long before its end to keep that time for pending delivery.
+func drainQuietValue(lookup LookupFunc, drainTimeout time.Duration) (time.Duration, error) {
+	quiet, err := strictDuration(lookup, EnvDrainQuiet, -1, 0, time.Hour)
+	if err != nil {
+		return 0, err
+	}
+	if quiet < 0 {
+		return min(DefaultDrainQuiet, drainTimeout/2), nil
+	}
+	if quiet > 0 && quiet >= drainTimeout {
+		return 0, fmt.Errorf("%s must be 0s or shorter than %s", EnvDrainQuiet, EnvDrainTimeout)
+	}
+	return quiet, nil
+}
+
+// drainMinWaitValue reads EnvDrainMinWait. A value above "0s" needs the
+// quiet window on. The wait plus the quiet window reserved for delivery
+// must fit within the drain timeout.
+func drainMinWaitValue(lookup LookupFunc, drainTimeout, quiet time.Duration) (time.Duration, error) {
+	wait, err := strictDuration(lookup, EnvDrainMinWait, 0, 0, time.Hour)
+	if err != nil {
+		return 0, err
+	}
+	if wait > 0 && (quiet <= 0 || wait+quiet > drainTimeout) {
+		return 0, fmt.Errorf("%s needs %s above 0s, and the two together must fit within %s", EnvDrainMinWait, EnvDrainQuiet, EnvDrainTimeout)
+	}
+	return wait, nil
 }
 
 // pendingLimit reads EnvPendingJobLimit: "0s" for off, or from one minute to

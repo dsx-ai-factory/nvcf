@@ -106,7 +106,7 @@ request message from `/echo`. The single-cluster LLM field-fidelity scenario
 deploys the in-repo `examples/function-samples/openai-compatible-sample`, which
 supports the `x_load_tester_echo` body control, and reads the forwarded request
 from its reply. It defaults to the released
-`nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:5.1.0`;
+`nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:5.4.0`;
 set `SAMPLE_LLM_ECHO_IMAGE` to override it.
 The Vanity Gateway shadow sampling scenario deploys two LLM functions from the
 same image, so it must also honor the `LOAD_TESTER_DEFAULT_*` container
@@ -132,6 +132,11 @@ export SAMPLE_LLM_DECISIONS_IMAGE=nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/n
 
 Or push a tag and set `SAMPLE_LLM_DECISIONS_IMAGE` to it. The Vanity scenario
 needs two free 1x GPU instances.
+
+The Vanity Gateway streamed limit scenario runs the gateway image tag in
+`VANITY_GATEWAY_IMAGE_TAG`, because the pinned chart's default image predates
+the streamed limit. It defaults to a released gateway that has the limit. Set
+it to test a branch build imported into the cluster.
 
 Each `-run` argument is anchored with `^...$` so the live entry point
 runs without also matching its `...FeatureFileWiresToSteps` wiring
@@ -160,6 +165,7 @@ NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
   SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
   SAMPLE_LLM_ECHO_IMAGE=<optional-image-reference> \
   SAMPLE_LLM_DECISIONS_IMAGE=<optional-image-reference-enables-decision-routes> \
+  VANITY_GATEWAY_IMAGE_TAG=<optional-tag> \
   go test -run '^TestSingleClusterHelmfile$' -timeout 90m -v
 
 # Full local installation, upgrade to an explicit candidate agent, and saturated

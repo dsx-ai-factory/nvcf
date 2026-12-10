@@ -465,7 +465,7 @@ dayjs
   Notice:   Copyright (c) 2018-present, iamkun
 
 happy-dom
-  Version:  ^20.14.6
+  Version:  ^21.0.4
   License:  MIT
   Homepage: https://github.com/capricorn86/happy-dom
 

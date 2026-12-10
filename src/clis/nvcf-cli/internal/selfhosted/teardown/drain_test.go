@@ -39,6 +39,55 @@ type fakeSIS struct {
 	statusCallCnt int32
 }
 
+type listFailureSIS struct {
+	*fakeSIS
+	err error
+}
+
+func (s *listFailureSIS) ListActiveDeployments(context.Context, string, string, string) ([]ActiveDeployment, error) {
+	return nil, s.err
+}
+
+func TestDrainPreservesListFailureWithoutMutating(t *testing.T) {
+	cause := errors.New("fixture list failure")
+	sis := &listFailureSIS{fakeSIS: &fakeSIS{}, err: cause}
+	sink := &recordSink{}
+	err := Drain(context.Background(), sis, "http://fixture.invalid", "account", "cluster", DrainModeForce, sink)
+	require.ErrorIs(t, err, cause)
+	assert.ErrorContains(t, err, "list active deployments")
+	assert.Empty(t, sis.removeCalled)
+	assert.Empty(t, sink.events)
+}
+
+func TestDrainRejectsUntranslatedPromptWithoutMutating(t *testing.T) {
+	sis := &fakeSIS{deployments: []ActiveDeployment{{ID: "deployment", Name: "function"}}}
+	sink := &recordSink{}
+	err := Drain(context.Background(), sis, "http://fixture.invalid", "account", "cluster", DrainModePrompt, sink)
+	require.ErrorContains(t, err, "requires TTY pre-translation")
+	assert.Empty(t, sis.removeCalled)
+	assert.Empty(t, sink.events)
+}
+
+func TestDrainStopsAfterRemovalFailure(t *testing.T) {
+	cause := errors.New("fixture removal failure")
+	sis := &fakeSIS{deployments: []ActiveDeployment{{ID: "first", Name: "function"}, {ID: "second", Name: "other"}}, removeErr: cause}
+	err := Drain(context.Background(), sis, "http://fixture.invalid", "account", "cluster", DrainModeForce, &recordSink{})
+	require.ErrorIs(t, err, cause)
+	assert.ErrorContains(t, err, "remove deployment function")
+	assert.Equal(t, []string{"first"}, sis.removeCalled)
+	assert.Zero(t, atomic.LoadInt32(&sis.statusCallCnt))
+}
+
+func TestDrainCancellationInterruptsTransientStatusFailure(t *testing.T) {
+	sis := &fakeSIS{deployments: []ActiveDeployment{{ID: "deployment", Name: "function"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := Drain(ctx, sis, "http://fixture.invalid", "account", "cluster", DrainModeForce, &recordSink{})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, []string{"deployment"}, sis.removeCalled)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&sis.statusCallCnt))
+}
+
 func (f *fakeSIS) ListActiveDeployments(_ context.Context, _, _, _ string) ([]ActiveDeployment, error) {
 	return f.deployments, nil
 }

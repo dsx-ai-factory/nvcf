@@ -306,6 +306,12 @@ The gateway forwards the body unchanged except for these fields:
 The gateway does not add `service_tier`. The backend receives it only when the
 client sends it.
 
+On every endpoint, the gateway owns the request router control headers. It
+ignores client values of `X-Max-Wait-Ms`, `X-Request-Slo-Ms`,
+`X-Cache-Affinity-Key`, `X-Input-Tokens`, `X-Token-Estimate`, and every
+`X-Stargate-*` header. It always sets its own token estimate, and its own
+affinity key when the request has a session.
+
 ### Decision models (beta)
 
 Decision models answer typed questions about an input and return probabilities
@@ -356,10 +362,9 @@ with these exceptions:
 
 - Credentials are not forwarded. The gateway removes `Authorization`,
   `X-Api-Key`, `Proxy-Authorization`, and `Cookie`.
-- The gateway owns the request router control headers. It removes
-  `X-Max-Wait-Ms`, `X-Request-Slo-Ms`, `X-Cache-Affinity-Key`,
-  `X-Input-Tokens`, and `X-Token-Estimate` sent by the client, and sets
-  `X-Input-Tokens` and `X-Token-Estimate` to its own estimate, at least `1`.
+- The gateway owns the request router control headers, as on every endpoint.
+  On these routes it sends `X-Input-Tokens` and `X-Token-Estimate` as its
+  estimate, at least `1`.
 
 #### Token estimate
 

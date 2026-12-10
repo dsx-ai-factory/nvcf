@@ -143,9 +143,11 @@ type FunctionInfo struct {
 	eol                    time.Time
 	offlineMessage         string
 	tooManyRequestsMessage string
+	overloadAs429          bool
 	shadows                []shadowConfig
 	promptCacheKeyHeaders  []string
 	functionType           config.FunctionType
+	overrideName           string
 }
 
 func (f FunctionInfo) targetsLLMGateway() bool {
@@ -215,9 +217,11 @@ type ModelNameToFunctionIdVersionId struct {
 	EOL                    time.Time
 	OfflineMessage         string
 	TooManyRequestsMessage string
+	OverloadAs429          bool
 	Shadows                []shadowConfig
 	PromptCacheKeyHeaders  []string
 	FunctionType           config.FunctionType
+	OverrideName           string
 }
 
 type openAIRequestBody struct {
@@ -338,9 +342,11 @@ func buildModelMapping(
 			eol:                    entry.EOL,
 			offlineMessage:         entry.OfflineMessage,
 			tooManyRequestsMessage: entry.TooManyRequestsMessage,
+			overloadAs429:          entry.OverloadAs429,
 			shadows:                entry.Shadows,
 			promptCacheKeyHeaders:  entry.PromptCacheKeyHeaders,
 			functionType:           entry.FunctionType,
+			overrideName:           entry.OverrideName,
 		}
 
 		// build the modelInfo list and modelName to modelInfo map
@@ -586,9 +592,11 @@ func convertIntoModelNameToFunctionIdAndVersionIdMappingV2(mapping map[string]co
 			EOL:                    entry.EOL,
 			OfflineMessage:         entry.OfflineMessage,
 			TooManyRequestsMessage: entry.TooManyRequestsMessage,
+			OverloadAs429:          entry.OverloadAs429,
 			Shadows:                normalizeShadowConfigs(entry.EffectiveShadows()),
 			PromptCacheKeyHeaders:  entry.EffectivePromptCacheKeyHeadersForSection(sectionName),
 			FunctionType:           entry.FunctionType,
+			OverrideName:           entry.OverrideName,
 		}
 	}
 
@@ -915,6 +923,8 @@ func (d *ModelDirector) resolveModelMappedRequest(writer http.ResponseWriter, re
 		ctx := context.WithValue(request.Context(), tooManyRequestsKey, nvcfUrl.tooManyRequestsMessage)
 		request = request.WithContext(ctx)
 	}
+	// Set either way: a shadow replay keeps its primary's context values.
+	request = request.WithContext(context.WithValue(request.Context(), overloadAs429Key, nvcfUrl.overloadAs429))
 
 	// setPollingHeaderIfNotPresent checks the Accept header, so we have to override it first.
 	// Decision routes never read stream, so body.Stream is false there.
@@ -1102,15 +1112,20 @@ func (d *ModelDirector) proxyToLLMGateway(writer http.ResponseWriter, resolved r
 	resolved.request.Body = rewritten
 	resolved.request.ContentLength = rewritten.Len()
 
-	return d.llmGatewayDirector.ServeProxy(
-		LLMGatewayRequest{
-			CustomHeaders:  resolved.functionInfo.customHeaders,
-			EOL:            resolved.functionInfo.eol,
-			OfflineMessage: resolved.functionInfo.offlineMessage,
-		},
-		writer,
-		resolved.request,
-	)
+	target := LLMGatewayRequest{
+		CustomHeaders:  resolved.functionInfo.customHeaders,
+		EOL:            resolved.functionInfo.eol,
+		OfflineMessage: resolved.functionInfo.offlineMessage,
+	}
+	// overrideName is an openai option, so native Anthropic and SystemOne
+	// requests, which share this director, keep their responses as they are.
+	if protocol := requestProtocol(resolved.request); resolved.functionInfo.overrideName != "" &&
+		(protocol == nativeProtocolNone || protocol == nativeProtocolDecisions) {
+		target.HideFunctionID = resolved.functionInfo.functionId
+		target.PublicModel = resolved.modelName
+		target.OverrideName = resolved.functionInfo.overrideName
+	}
+	return d.llmGatewayDirector.ServeProxy(target, writer, resolved.request)
 }
 
 func (d *ModelDirector) proxyResolvedRequest(writer http.ResponseWriter, resolved resolvedOpenAIRequest) error {

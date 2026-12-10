@@ -114,6 +114,13 @@ type Config struct {
 	SkipRedaction bool
 	// DrainTimeout bounds the shutdown drain after SIGTERM.
 	DrainTimeout time.Duration
+	// DrainQuiet is how long the spool must stay still during the drain
+	// before it may finish. Zero skips waiting for quiet; pending delivery
+	// still uses the remaining drain budget.
+	DrainQuiet time.Duration
+	// DrainMinWait is how long after SIGTERM the drain keeps taking
+	// segments before a quiet spool may end it.
+	DrainMinWait time.Duration
 	// MaxJobAge is how long a submitted job may stay unfinished before it
 	// is reported stranded.
 	MaxJobAge time.Duration
@@ -280,6 +287,14 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 	if err != nil {
 		return Config{}, nil, err
 	}
+	drainQuiet, err := drainQuietValue(lookup, drainTimeout)
+	if err != nil {
+		return Config{}, nil, err
+	}
+	drainMinWait, err := drainMinWaitValue(lookup, drainTimeout, drainQuiet)
+	if err != nil {
+		return Config{}, nil, err
+	}
 	maxJobAge, err := strictDuration(lookup, EnvMaxJobAge, DefaultMaxJobAge, time.Minute, 7*24*time.Hour)
 	if err != nil {
 		return Config{}, nil, err
@@ -348,6 +363,8 @@ func Load(lookup LookupFunc) (Config, []string, error) {
 		AuditPrefix:     auditPrefix,
 		SkipRedaction:   !redactMultimodal,
 		DrainTimeout:    drainTimeout,
+		DrainQuiet:      drainQuiet,
+		DrainMinWait:    drainMinWait,
 		MaxJobAge:       maxJobAge,
 		PendingJobLimit: pendingJobLimit,
 		StatusInterval:  pollInterval,
