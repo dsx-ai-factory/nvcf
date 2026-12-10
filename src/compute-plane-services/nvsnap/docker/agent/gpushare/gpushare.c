@@ -433,7 +433,7 @@ VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
  * retain to the release of that value; unproven once another retain, or a
  * map or unmap of the allocation, came while one was open. A retain and
  * its release with nothing between (NCCL and UCX register an export so)
- * leave the app's reference as it was (see shared_refusal, xd_why_not). */
+ * leave the app's reference as it was (see xd_why_not). */
 struct rtn { CUmemGenericAllocationHandle h; int open, unproven; };
 VEC(struct rtn, rtns);
 VEC(struct swap, swaps);
@@ -534,13 +534,12 @@ static struct rtn *rtn_of(CUmemGenericAllocationHandle h)
     return NULL;
 }
 
-/* The app let go of h, unmapped (mu held): unless a retain of it is open
- * or unproven, it holds no reference, and an unmapped id of it dies. */
-static void xreg_dead(CUmemGenericAllocationHandle h)
+/* The app may hold a retained reference to h: one open, or one whose
+ * release could not be paired with its retain. Unsure counts as held. */
+static int rtn_held(CUmemGenericAllocationHandle h)
 {
     const struct rtn *t = rtn_of(h);
-    for (int x = n_xregs - 1; !(t && (t->open || t->unproven)) && x >= 0; x--)
-        if (xregs[x].changed == h) DEL(xregs, x);
+    return t && (t->open || t->unproven);
 }
 
 /* A map or unmap of h: an open retain cannot be paired any more. */
@@ -548,6 +547,21 @@ static void rtn_moved(CUmemGenericAllocationHandle h)
 {
     struct rtn *t = rtn_of(h);
     if (t && t->open) t->unproven = 1;
+}
+
+/* cuMemCreate handed out h: a new allocation, whatever the value's old one
+ * had (mu held). */
+static void rtn_new(CUmemGenericAllocationHandle h)
+{
+    for (int i = n_rtns - 1; i >= 0; i--) if (rtns[i].h == h) DEL(rtns, i);
+}
+
+/* The app let go of h, unmapped (mu held): unless it may hold a retain of
+ * it, it holds no reference, and an unmapped id of it dies. */
+static void xreg_dead(CUmemGenericAllocationHandle h)
+{
+    for (int x = n_xregs - 1; !rtn_held(h) && x >= 0; x--)
+        if (xregs[x].changed == h) DEL(xregs, x);
 }
 
 /* The allocation at [va, va+size) is going away (mu held). */
@@ -4325,7 +4339,7 @@ static const char *xd_why_not(int k)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return "valloc";
     for (int x = 0; x < n_xregs; x++)
         if (xregs[x].va == l->va && !xregs[x].h) return NULL;  /* shared */
-    return rtn_of(l->h) ? "retained" : NULL;
+    return rtn_held(l->h) ? "retained" : NULL;
 }
 
 static int xd_eligible(int k) { return !xd_why_not(k); }
@@ -4721,7 +4735,7 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
     /* A new allocation: the value's old one was freed. */
-    for (int i = n_rtns - 1; i >= 0; i--) if (rtns[i].h == *h) DEL(rtns, i);
+    rtn_new(*h);
     for (int x = n_xregs - 1; x >= 0; x--) if (xregs[x].changed == *h) DEL(xregs, x);
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));

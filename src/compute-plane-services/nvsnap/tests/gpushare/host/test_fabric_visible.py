@@ -258,6 +258,38 @@ extern unsigned stub_last_types;
 
 #define SZ (2u << 20)
 
+/* A change the app makes after "quiesce", on a thread of its own: a
+ * memory gate (when the shim has one) holds it until the gates open, so
+ * it may never reach the driver before "release". late_done says whether
+ * it did within 300 ms. */
+static const char *late_what;
+static CUmemGenericAllocationHandle late_h;
+static int late_done, late_r;
+static void *late_run(void *a)
+{
+    (void)a;
+    CUmemFabricHandle fh;
+    CUmemGenericAllocationHandle ih;
+    int r;
+    if (!strcmp(late_what, "map")) r = w_map(0x20000000, SZ, 0, late_h, 0);
+    else if (!strcmp(late_what, "unmap")) r = w_unmap(0x10000000, SZ);
+    else memset(&fh, 0x7e, sizeof(fh)), r = w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC);
+    late_r = r;
+    __atomic_store_n(&late_done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+static void late(const char *what, CUmemGenericAllocationHandle h)
+{
+    pthread_t t;
+    late_what = what, late_h = h;
+    if (pthread_create(&t, NULL, late_run, NULL)) exit(3);
+    pthread_detach(t);
+    for (int i = 0; i < 300 && !__atomic_load_n(&late_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+    int done = __atomic_load_n(&late_done, __ATOMIC_SEQ_CST);
+    if (done && late_r != CUDA_SUCCESS) exit(3);
+    printf("late_done=%d\n", done);
+}
+
 static void quiesce(void)
 {
     char rep[512];
@@ -357,7 +389,7 @@ int main(int argc, char **argv)
         CUmemFabricHandle fh;
         printf("export=%d\n", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
         quiesce();
-        if (w_map(0x20000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
+        late("map", h);
         char rep[512];
         do_release(rep, sizeof(rep), NULL);
         printf("release=%s\n", rep[0] ? rep : "ok");
@@ -380,7 +412,7 @@ int main(int argc, char **argv)
         printf("export=%d", (int)w_export(&fh, h1, CU_MEM_HANDLE_TYPE_FABRIC, 0));
         printf(" export2=%d\n", (int)w_export(&fh, h2, CU_MEM_HANDLE_TYPE_FABRIC, 0));
         quiesce();
-        if (!strcmp(c, "two_late_alias") && w_map(0x20000000, SZ, 0, h1, 0) != CUDA_SUCCESS) exit(3);
+        if (!strcmp(c, "two_late_alias")) late("map", h1);
         char rep[512];
         do_release(rep, sizeof(rep), NULL);
         printf("release=%s\n", rep[0] ? rep : "ok");
@@ -533,11 +565,8 @@ int main(int argc, char **argv)
             exit(3);
         if (!strcmp(c, "heldretain") && w_retain(&t, (void *)0x10000000)) exit(3);
         quiesce();
-        if (!strcmp(c, "unmap_late") && w_unmap(0x10000000, SZ)) exit(3);
-        if (!strcmp(c, "late_import")) {
-            memset(&fh, 0x7e, sizeof(fh));
-            if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC)) exit(3);
-        }
+        if (!strcmp(c, "unmap_late")) late("unmap", 0);
+        if (!strcmp(c, "late_import")) late("import", 0);
         char rep[512];
         do_release(rep, sizeof(rep), NULL);
         printf("release=%s\n", rep[0] ? rep : "ok");
@@ -707,9 +736,20 @@ class FabricVisible(unittest.TestCase):
             self.assertEqual(out["gates_closed"], "0", "a refused quiesce must let the app run on")
             self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"), out)
 
+    def held_in_gate(self, out):
+        # The late change runs on an app thread. Where a memory gate holds
+        # it until the gates open, it never reaches the driver before
+        # "release", which then has nothing to refuse.
+        if out["late_done"] == "1":
+            return False
+        self.assertEqual(out["release"], "ok", "the held change must not be seen by release: %s" % out)
+        return True
+
     def test_alias_mapped_after_quiesce_refused_at_release_and_rolls_back(self):
         out = self.probe("late_alias")
         self.assertEqual(out["quiesce"], "ok quiesced", out)
+        if self.held_in_gate(out):
+            return
         r = out["release"]
         self.assertTrue(r.startswith("err fabric handle export of allocation "), out)
         self.assertIn("mapped at 2 addresses", r)
@@ -722,6 +762,9 @@ class FabricVisible(unittest.TestCase):
         # rollback after a release that dropped nothing must not allocate.
         out = self.probe("two_late_alias", stub_env={"STUB_MAX_CREATES": "2"})
         self.assertEqual((out["export"], out["export2"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
+        if out["late_done"] == "0":  # held in a memory gate: release saw no alias
+            self.assertNotIn("mapped at 2 addresses", out["release"], out)
+            return
         r = out["release"]
         self.assertTrue(r.startswith("err fabric handle export of allocation 0x10000000 "), out)
         self.assertIn("mapped at 2 addresses", r)
@@ -821,6 +864,8 @@ class FabricVisible(unittest.TestCase):
         # no address and failed, so the rollback stopped (CodeRabbit).
         out = self.probe("unmap_late")
         self.assertEqual(out["quiesce"], "ok quiesced", out)
+        if self.held_in_gate(out):
+            return
         self.assertTrue(out["release"].startswith("err shared allocation (id 1) was unmapped"), out)
         self.assertEqual((out["untouched"], out["releases"]), ("1", "0"), out)
         self.assertTrue(out["load"].startswith("ok loaded"), "the rollback's load must succeed: %s" % out)
@@ -831,6 +876,8 @@ class FabricVisible(unittest.TestCase):
         # released and the restore could not import it again (CodeRabbit).
         out = self.probe("late_import")
         self.assertEqual(out["quiesce"], "ok quiesced", out)
+        if self.held_in_gate(out):
+            return
         self.assertTrue(out["release"].startswith("err fabric handle import of handle "), out)
         self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"), out)
 
