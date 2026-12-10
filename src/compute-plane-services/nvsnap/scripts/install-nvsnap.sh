@@ -69,10 +69,20 @@ step() { echo; echo "===> $*"; }
 info() { echo "     $*"; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
-# agent.dataRoot has no default (the chart refuses to render without it);
-# ask for it before touching the cluster rather than after cert-manager.
-printf '%s\n' "${EXTRA_HELM_ARGS[@]}" | grep -q '^agent\.dataRoot=.' \
-    || fail "--data-root DIR (or --set agent.dataRoot=DIR) is required; see docs/operate/INSTALL.md, Node data paths"
+# agent.dataRoot has no default, and the chart refuses data paths on the
+# runtime's image storage: render the chart with the given values before
+# touching the cluster, so such an error stops here, not after cert-manager.
+# (The per-path keys alone are accepted, as by the chart.)
+check_data_paths() {
+    local out
+    out=$(helm template nvsnap "$CHART_DIR" "${EXTRA_HELM_ARGS[@]}" 2>&1 >/dev/null) && return 0
+    if grep -qE 'agent\.dataRoot|agent\.hostPaths|agent\.nodeModelCache\.root' <<<"$out"; then
+        fail "$out
+pass --data-root DIR (or --set agent.dataRoot=DIR); see docs/operate/INSTALL.md, Node data paths"
+    fi
+    # Another render failure (chart dependencies not built, ...) is left
+    # to the install step, which reports it.
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -94,6 +104,7 @@ case "$helm_version" in
 esac
 
 [ -d "$CHART_DIR" ] || fail "chart directory not found at $CHART_DIR (run from a nvsnap repo checkout)"
+check_data_paths
 
 # ─── 2. Cluster + GPU node detection ───────────────────────────────────
 

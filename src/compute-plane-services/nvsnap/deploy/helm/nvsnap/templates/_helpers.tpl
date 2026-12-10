@@ -191,6 +191,9 @@ imagePullSecrets:
 {{- if not (hasPrefix "/" $given) -}}
 {{- fail (printf "%s must be an absolute path, got %q" $key $given) -}}
 {{- end -}}
+{{- if not (regexMatch "^[A-Za-z0-9/._-]+$" $given) -}}
+{{- fail (printf "%s %q: use only letters, digits, /, ., _ and - (the path is written unquoted into agent flags and mounts)" $key $given) -}}
+{{- end -}}
 {{- $p := clean $given -}}
 {{- if not .Values.agent.allowDataOnImageFs -}}
 {{- $storage := .Values.agent.hostPaths.containerdStorage | default "" -}}

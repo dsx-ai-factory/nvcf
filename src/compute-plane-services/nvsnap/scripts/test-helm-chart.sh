@@ -362,7 +362,8 @@ check_data_paths "agent.dataRoot on a dedicated disk" /mnt/nvme/nvsnap "$BASE_VO
   -f "$EXAMPLES/values-crio.yaml" --set agent.dataRoot=/mnt/nvme/nvsnap/
 # A dataRoot on the image filesystem, or relative, fails the render; the
 # escape hatch (dev setups) lets it through.
-for bad in /var/lib/containers/nvsnap /var/lib/containerd/nvsnap /var/lib/containers/storage/nvsnap var/lib/kubelet/nvsnap; do
+for bad in /var/lib/containers/nvsnap /var/lib/containerd/nvsnap /var/lib/containers/storage/nvsnap var/lib/kubelet/nvsnap \
+           "/mnt/nvme #1/nvsnap" "/mnt/a: b"; do
   if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" --set "agent.dataRoot=$bad" 2>&1); then
     fail "agent.dataRoot=$bad should fail the render but didn't"
   fi
