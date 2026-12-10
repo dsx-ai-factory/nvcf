@@ -295,8 +295,9 @@ func TestRemoveGeneration(t *testing.T) {
 	}
 }
 
-// A key's recorded sharing parameters read back as written; a record an
-// earlier rule version wrote, or none, is not taken.
+// A key's recorded sharing parameters read back as written, also when an
+// earlier rule version's build wrote them; a record of another schema, or
+// none, is not taken.
 func TestSharingRecordRoundTrips(t *testing.T) {
 	s := &Store{Root: t.TempDir()}
 	if _, ok := s.SharingOf("kshare"); ok {
@@ -308,9 +309,15 @@ func TestSharingRecordRoundTrips(t *testing.T) {
 	if got, ok := s.SharingOf("kshare"); !ok || got != want {
 		t.Fatalf("read %+v (%v), want %+v", got, ok, want)
 	}
-	must(t, os.WriteFile(filepath.Join(s.KeyDir("kshare"), sharingFile), []byte(`{"rule":1,"variesByPod":false}`), 0o644))
-	if _, ok := s.SharingOf("kshare"); ok {
-		t.Fatal("an earlier rule version's record is taken")
+	must(t, os.WriteFile(filepath.Join(s.KeyDir("kshare"), sharingFile), []byte(`{"schema":1,"rule":1,"variesByPod":true,"modelDir":"model_v1"}`), 0o644))
+	if got, ok := s.SharingOf("kshare"); !ok || got != want {
+		t.Fatalf("an earlier rule version's record read %+v (%v), want %+v", got, ok, want)
+	}
+	for _, rec := range []string{`{"schema":2,"rule":2,"variesByPod":true}`, `{"rule":2,"variesByPod":true}`, `not json`} {
+		must(t, os.WriteFile(filepath.Join(s.KeyDir("kshare"), sharingFile), []byte(rec), 0o644))
+		if _, ok := s.SharingOf("kshare"); ok {
+			t.Fatalf("record %s is taken", rec)
+		}
 	}
 	if err := s.SetSharing("kshare", Sharing{ModelDir: "../x"}); err == nil {
 		t.Fatal("a model directory leaving the tree is recorded")

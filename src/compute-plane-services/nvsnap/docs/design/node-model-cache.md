@@ -107,7 +107,8 @@ again on a later tick; one the rule refuses is removed (renamed out of view, the
 be shared is offered to peers at once (the node registers as a source).
 
 The agent records each key's sharing parameters (`variesByPod`, the model directory) in `<key>/.sharing`, with the
-rule version that reads them, once the key has a generation. At start, before it reconciles the sources, it judges
+record's own schema version (`modelcache.SharingSchema`, independent of the rule version: the record beside a
+manifest an earlier rule judged was written by that rule's build), once the key has a generation. At start, before it reconciles the sources, it judges
 every key with no servable generation whose parameters are recorded, exactly as a pod of the key would
 (`restampAtStart`), and registers the node for each key that then has one: no pod of the key needs to run on the node
 before peers can fetch it (`TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod`). A key with no recorded
@@ -169,7 +170,7 @@ Trade-offs:
 | `<key>/gen-<id>/.complete` | written last, after the tree is synced |
 | `<key>/.attempt-<id>/` | a harvest or fetch in progress, mode 0700 |
 | `<key>/.family` | the key's family (below), written once the key has a generation |
-| `<key>/.sharing` | the key's sharing parameters and the rule version that reads them, written once the key has a generation |
+| `<key>/.sharing` | the key's sharing parameters, the record's schema version and the rule version of the build that wrote it, written once the key has a generation |
 | `<key>/.tmp-<name>-<random>` | a `.family` or `.sharing` being written (`os.CreateTemp`, then renamed over the file); removed at start |
 
 A generation is immutable once complete. A new copy is always built in an attempt directory and renamed into place,
@@ -356,6 +357,8 @@ Assumptions, and how each is checked:
 | U: an earlier build made a link at least one file-system timestamp tick after the original's first file was made | U: holds when the original's harvest or fetch took longer than a tick (a model tree takes seconds); not checked | compare `stat -c %W` of a link's tree and its first file |
 | V: a key's sharing parameters depend on its key only (`variesByPod` is in the recipe the key hashes; the model directory comes from the `ShareKey`) | V: code, `internal/webhook/node_model_cache.go` `ResolveModelCacheDownload` (this build) | read `ResolveModelCacheDownload`: `recipe += "variesByPod\n"`, `d.ModelDir = res.ModelDir()` |
 | V: at start, a copy an earlier rule version judged, of a key whose parameters are recorded, is judged as a pod of the key would and offered to peers with no pod on the node; one the key's rule refuses is removed | V: host tests `TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod`, `TestModelCacheJudgesAtStartByTheKeysRecordedRule` (this build) | `go test ./internal/agent -run 'AtStart'` |
+| V: a `.sharing` record an earlier rule version's build wrote is read by the next one | V: host tests `TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod` (record rewritten to the earlier rule), `TestSharingRecordRoundTrips` (this build) | `go test ./internal/agent -run AtStart`; `go test ./internal/modelcache -run SharingRecord` |
+| V: no build in the field writes `.sharing` in another shape | V: `.sharing` first appears in this branch's local commits (`git log -S'".sharing"'`); ct4 runs int15t-trt2, which has none; int15v3 is deployed nowhere (per the coordinator, not checked on a cluster) | `git log -S'".sharing"' -- src/compute-plane-services/nvsnap` |
 | U: copies from builds before this one (no `.sharing`) cost one extra registry download per key that a peer needs before a pod of the key runs on the holding node | U: by design (left for a pod of the key); not measured on a cluster | after the upgrade, count `source="ngc"` inits per model (`ModelCacheSourceInits`) |
 | V: writers of a key's `.family` running at once never fail each other | V: host test `TestConcurrentFamilyWritersDoNotCollide` (this build) | `go test ./internal/modelcache -run ConcurrentFamily` |
 | U: the restore wait drops from ~10 min to the seed time | unverified (no cluster run of this build) | time the frontend placeholder's init on a restore with the workers' copy on the node |

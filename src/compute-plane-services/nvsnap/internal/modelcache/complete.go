@@ -253,10 +253,19 @@ type Sharing struct {
 // sharingFile, in a key directory, records the key's Sharing (SetSharing).
 const sharingFile = ".sharing"
 
-// sharingRecord is sharingFile's content. Rule is the rule version that
-// reads it: a later version may need more of the download than Sharing
-// says today, and does not take a record an earlier one wrote.
+// SharingSchema is sharingFile's format version. It is independent of
+// RuleVersion: the record beside a manifest an earlier rule judged was
+// written by that rule's build, and is exactly what the next rule's
+// start needs to judge the manifest again. Bump it only when Sharing
+// gains a field a record without it cannot answer; a reader then refuses
+// the older records, and their keys wait for a pod.
+const SharingSchema = 1
+
+// sharingRecord is sharingFile's content. Rule is the rule version of the
+// build that wrote it, for the record's reader to log; it does not gate
+// the record.
 type sharingRecord struct {
+	Schema      int    `json:"schema"`
 	Rule        int    `json:"rule"`
 	VariesByPod bool   `json:"variesByPod"`
 	ModelDir    string `json:"modelDir,omitempty"`
@@ -273,23 +282,24 @@ func (s *Store) SetSharing(key string, sh Sharing) error {
 	if sh.ModelDir != "" && !validRel(sh.ModelDir) {
 		return fmt.Errorf("model cache: bad model directory %q", sh.ModelDir)
 	}
-	b, err := json.Marshal(sharingRecord{Rule: RuleVersion, VariesByPod: sh.VariesByPod, ModelDir: sh.ModelDir})
+	b, err := json.Marshal(sharingRecord{Schema: SharingSchema, Rule: RuleVersion, VariesByPod: sh.VariesByPod, ModelDir: sh.ModelDir})
 	if err != nil {
 		return err
 	}
 	return writeKeyFile(s.KeyDir(key), sharingFile, b)
 }
 
-// SharingOf is key's recorded Sharing. ok is false when none is recorded,
-// or the record is unreadable, or an earlier rule version wrote it: the
-// key's generations then wait for a pod of the key to be judged.
+// SharingOf is key's recorded Sharing, whatever rule version's build
+// wrote it. ok is false when none is recorded, or the record is
+// unreadable, or its schema is not SharingSchema: the key's generations
+// then wait for a pod of the key to be judged.
 func (s *Store) SharingOf(key string) (sh Sharing, ok bool) {
 	b, err := os.ReadFile(filepath.Join(s.KeyDir(key), sharingFile))
 	if err != nil {
 		return sh, false
 	}
 	var r sharingRecord
-	if err := json.Unmarshal(b, &r); err != nil || r.Rule != RuleVersion {
+	if err := json.Unmarshal(b, &r); err != nil || r.Schema != SharingSchema {
 		return sh, false
 	}
 	if r.ModelDir != "" && !validRel(r.ModelDir) {

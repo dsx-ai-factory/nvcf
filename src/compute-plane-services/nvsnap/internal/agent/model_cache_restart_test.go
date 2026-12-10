@@ -49,6 +49,29 @@ func ruleZero(t *testing.T, gen string) {
 	}
 }
 
+// earlierRulesSharing rewrites the key's sharing record as the build of
+// the earlier rule version wrote it: that build wrote it beside the
+// manifest the new rule judges again.
+func earlierRulesSharing(t *testing.T, keyDir string) {
+	t.Helper()
+	p := filepath.Join(keyDir, ".sharing")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("no sharing record: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["rule"] = modelcache.RuleVersion - 1
+	if b, err = json.Marshal(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // restartedOn is a new agent on node, over root (the same node's cache
 // after an upgrade), with kube.
 func restartedOn(t *testing.T, kube *fake.Clientset, node, root string) *mcNode {
@@ -78,6 +101,7 @@ func TestModelCacheOffersAnEarlierRulesCopiesAtStartWithoutAPod(t *testing.T) {
 		t.Fatal("the indexed tree was not kept")
 	}
 	ruleZero(t, gen)
+	earlierRulesSharing(t, a.c.store.KeyDir(key))
 
 	// The upgraded agent: a new API (no pod, no source listed).
 	kube2 := fake.NewSimpleClientset()
