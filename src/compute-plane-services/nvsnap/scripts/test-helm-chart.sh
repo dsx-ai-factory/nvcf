@@ -247,24 +247,27 @@ grep -q 'is no longer read' <<<"$NOTES" \
   && fail "NOTES warns about server.service.type when it is not set"
 pass "nvsnap-server is ClusterIP whatever server.service.type says"
 
-# Namespace capture v2 (agent.namespaceCapture): off by default, with no
-# /scale or namespace patch rule; on, the agent gets its flags, get on the
-# /scale of the controller kinds it reads, and patch on namespaces.
-echo "$RENDER" | grep -q -- '--namespace-capture' \
-  && fail "namespace capture is on by default"
-echo "$RENDER" | grep -q '/scale' \
-  && fail "the agent ClusterRole grants /scale with namespace capture off"
-echo "$RENDER" | grep -q 'podcliquescalinggroups' \
-  && fail "the agent ClusterRole lists controllers with namespace capture off"
-NSCAP=$(helm template "$RELEASE" "$CHART" --namespace "$NS" --set agent.namespaceCapture.enabled=true \
+# Namespace capture v2 (agent.namespaceCapture): always on, with no on/off
+# switch (no --namespace-capture flag, no enabled value) and no namespace
+# patch rule; the agent gets get on the /scale of the controller kinds it
+# reads in every render, and the tuning values become its flags.
+grep -qE -- '--namespace-capture(=|$|")' <<<"$RENDER" \
+  && fail "the chart still renders the removed --namespace-capture switch"
+grep -q 'namespaceCapture.enabled\|^ *enabled:.*namespace capture' "$CHART/values.yaml" \
+  && fail "values.yaml still offers agent.namespaceCapture.enabled"
+grep -q 'statefulsets/scale' <<<"$RENDER" \
+  || fail "the default agent ClusterRole lacks /scale: namespace capture is always on"
+NSCAP=$(helm template "$RELEASE" "$CHART" --namespace "$NS" \
   --set agent.namespaceCapture.edgeServiceSelector='nvsnap.io/edge=true' --set agent.namespaceCapture.restoreWait=5m) \
-  || fail "helm template with agent.namespaceCapture.enabled=true failed"
+  || fail "helm template with agent.namespaceCapture tuning failed"
 echo "$NSCAP" | python3 -c '
 import sys, yaml
 docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
 ds = [d for d in docs if d["kind"] == "DaemonSet" and d["metadata"]["name"] == "nvsnap-agent"][0]
 args = [a for c in ds["spec"]["template"]["spec"]["containers"] for a in (c.get("args") or [])]
-for want in ["--namespace-capture", "--namespace-capture-edge-service-selector=nvsnap.io/edge=true", "--namespace-capture-restore-wait=5m"]:
+if "--namespace-capture" in args:
+    sys.exit("agent args carry the removed --namespace-capture switch")
+for want in ["--namespace-capture-edge-service-selector=nvsnap.io/edge=true", "--namespace-capture-restore-wait=5m"]:
     if want not in args:
         sys.exit("agent args lack %s" % want)
 cr = [d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == "nvsnap-agent"][0]
@@ -287,7 +290,7 @@ for r in cr["rules"]:
         if res.endswith("/scale") and set(r.get("verbs", [])) != {"get"}:
             sys.exit("the agent ClusterRole allows %s on %s; get only" % (r["verbs"], res))
 ' || fail "namespace capture flags or RBAC are wrong"
-pass "namespace capture is off by default; on, it gets its flags, get on /scale and list on its controller kinds, and no namespace patch"
+pass "namespace capture is always on, with no switch: its tuning flags, get on /scale and list on its controller kinds, and no namespace patch"
 
 # 8. Rails NIC modes. Device-plugin NICs (nicMode=resource) pass the
 # resource, count and attachment to the agent and render no DRA claim
