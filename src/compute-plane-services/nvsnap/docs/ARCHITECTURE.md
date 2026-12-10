@@ -393,6 +393,9 @@ is a group record: a ConfigMap naming every member's checkpoint
      is not recorded;
    - a Service deleted and created again after the restore gets an address
      the names do not follow.
+   - a headless Service's names are the restore's own pods it selects at
+     the restore; a pod it selects later (a scale-up, an endpoint added by
+     hand) is not among them.
 
    Code: `internal/agent/restore_services.go`,
    [design/NAMESPACE-CAPTURE-V2.md](design/NAMESPACE-CAPTURE-V2.md).

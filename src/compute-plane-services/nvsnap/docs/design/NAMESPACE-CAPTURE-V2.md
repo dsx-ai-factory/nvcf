@@ -864,7 +864,11 @@ cannot serve again.
   before the dump) is not recorded; a name of a Service that does not
   exist at capture is not followed; a cluster address is as stable as its
   Service, so a Service deleted and created again after the restore gets
-  another address that the restored names do not follow.
+  another address that the restored names do not follow; a headless
+  Service's names are the restore's own pods it selects at the restore,
+  so a pod it selects later (a scale-up, an endpoint added by hand) is
+  not among them, and a restored client reaches only the restored pods
+  by that name.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:
