@@ -39,7 +39,7 @@ func TestNamespaceRestoreWritesRegistrationsInTheNewNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(regs)
-	rec := nscapture.Record{Key: "ns2-x", State: nscapture.StateComplete, Namespace: "a",
+	rec := nscapture.Record{Key: "ns2-x", State: nscapture.StateComplete, Namespace: "a", ServicesRecorded: true,
 		Slots:         []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "etcd", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}, {Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}},
 		Checkpoints:   []string{"ck-etcd", "ck-w"},
 		Registrations: []string{"", string(b)}}
@@ -110,7 +110,7 @@ func TestOlderRuleNamespaceRecordIsCapturedAgain(t *testing.T) {
 	if criuGroupRecaptures(older(criuGroupMaxCaptures+1, map[string]string{nscapture.RuleRecaptureKey: nscapture.RecordRule}), now, "b") {
 		t.Fatal("captured again past its one recapture for this rule")
 	}
-	if criuGroupRecaptures(older(1, map[string]string{"namespace": "sr-a"}), now, "b") {
+	if criuGroupRecaptures(older(1, map[string]string{"namespace": "sr-a", "services": "none"}), now, "b") {
 		t.Fatal("a record that knows its namespace is captured again")
 	}
 	if criuGroupRecaptures(map[string]string{"state": criuGroupStateComplete, "captures": "1"}, now, "b") {

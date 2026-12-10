@@ -569,7 +569,8 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		return res
 	}
 	rec := Record{Key: key, State: StateVerifying, Scope: plan.Scope, Slots: plan.Slots(), Controllers: plan.Controllers,
-		SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode, LeftOut: plan.LeftOut}
+		SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode, LeftOut: plan.LeftOut,
+		Services: ClusterIPServices(svcs), ServicesRecorded: true}
 	if !plan.EdgeKnown {
 		rec.Edge = "edge-unknown"
 	}

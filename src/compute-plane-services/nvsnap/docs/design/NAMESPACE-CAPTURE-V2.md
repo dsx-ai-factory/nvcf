@@ -813,6 +813,28 @@ cannot serve again.
   resolves the server's name in the new namespace (a name without the
   namespace) or fails as against any server that went away.
 
+  Service names follow the new namespace. Every pod mounts the
+  service-account volume, whose namespace file a process may read at
+  startup and build Service names from (`backend.<namespace>.svc`); that
+  name lives in process memory, which no restore rewrites, and in another
+  namespace it would reach the captured instance, which still runs. So
+  the capture records its namespace's Services with a cluster address
+  (`services`: `name=clusterIP`, `none` when there are none;
+  `nscapture.ClusterIPServices`), and a restore into another namespace
+  points each one at the same-named Service there, before anything is
+  restored: its names (`<svc>.<captured ns>`, `.svc`, `.svc.<domain>`)
+  in every restored pod's `/etc/hosts`, as the captured pod names are
+  (v1's rule), and its captured cluster address in the restored pods'
+  inet address map and NAT (`restore_services.go`). A captured Service
+  the new namespace lacks refuses the restore by name
+  (`TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks`).
+  A record without `services` restores only into its own namespace, and
+  is of an older rule (`RecordRule` includes `services`), so its
+  configuration is captured again
+  (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`). Known limit:
+  a headless Service has no cluster address; the names under it are its
+  pods', and only the GPU members' captured names follow.
+
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:
   their headless service names the leader of the gang, and the `/etc/hosts`

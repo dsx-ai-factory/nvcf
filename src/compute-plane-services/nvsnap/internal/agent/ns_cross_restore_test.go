@@ -60,7 +60,7 @@ func newCrossBed(t *testing.T) *crossBed {
 	}
 	rb, _ := json.Marshal(regs)
 	scope := "function-version/fv-x"
-	rec := nscapture.Record{Key: nscapture.RecordKey(scope, 0), State: nscapture.StateComplete, Scope: scope, Namespace: "a",
+	rec := nscapture.Record{Key: nscapture.RecordKey(scope, 0), State: nscapture.StateComplete, Scope: scope, Namespace: "a", ServicesRecorded: true,
 		Slots: []nscapture.Slot{
 			{Group: "apps", Kind: "ReplicaSet", Name: "fe", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"},
 			{Group: "apps", Kind: "StatefulSet", Name: "etcd", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"},
@@ -673,5 +673,31 @@ func TestNSRestoreRefusesAReplacedOrTerminatingPlaceholder(t *testing.T) {
 				t.Fatalf("%d member restores started", len(h.requests))
 			}
 		})
+	}
+}
+
+// A restore into another namespace whose capture recorded a Service the
+// new namespace lacks is refused before anything is written or restored:
+// a name of that Service the restored processes hold (built from the
+// namespace they read at startup, the service-account namespace file
+// among them) would reach the captured instance.
+func TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.Services = []string{"backend=10.96.0.10"}
+	b.put(t, rec)
+	view, ok, why := rec.For("b")
+	if !ok {
+		t.Fatal(why)
+	}
+	var ph []*corev1.Pod
+	for i, id := range view.Checkpoints {
+		ph = append(ph, b.placeholder("b", "ph-"+id, strconv.Itoa(i), id, id == "ck-w"))
+	}
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+	if err == nil || !strings.Contains(err.Error(), "Service backend of the captured namespace a") {
+		t.Fatalf("restore into b without the captured Service backend: %v, want a refusal naming it", err)
 	}
 }

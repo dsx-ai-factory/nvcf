@@ -515,7 +515,7 @@ func TestBoundCaptureOfAnEndedNamespace_AdmissionHolds(t *testing.T) {
 	started := time.Now().Add(-30 * time.Minute)
 	b.namespace(t, "sr-new", time.Now())
 	bound := func(bundle string) {
-		b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone",
+		b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "services": "none",
 			"boundNamespace": "sr-gone", "captures": "1", "startedAt": rfc(started), groupAgentBundleKey: bundle})
 	}
 	labels := map[string]string{"function-version-id": b.fv}
@@ -553,7 +553,7 @@ func TestOlderRuleRecapture_OncePerRuleWhateverTheBudget(t *testing.T) {
 	labels := map[string]string{"function-version-id": b.fv}
 	b.namespace(t, "sr-new", time.Now())
 	older := func(extra map[string]string) {
-		d := map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+		d := map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "services": "none", "captures": "4",
 			"startedAt": rfc(time.Now().Add(-48 * time.Hour))}
 		maps.Copy(d, extra)
 		b.record(t, key, true, d)
@@ -601,7 +601,7 @@ func TestOlderRuleRecapture_OncePerRuleWhateverTheBudget(t *testing.T) {
 		t.Fatalf("claim = %v, %v", ok, err)
 	}
 	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: plan.Scope, Slots: plan.Slots(),
-		Checkpoints: []string{"ck-new"}, Namespace: "sr-new"}
+		Checkpoints: []string{"ck-new"}, Namespace: "sr-new", ServicesRecorded: true}
 	if written, err := b.e.CommitRecord(ctx, key, started, rec, nil); err != nil || !written {
 		t.Fatalf("commit = %v, %v", written, err)
 	}
@@ -711,7 +711,7 @@ func TestOlderRuleRecapture_RefusalsEndTheHolds(t *testing.T) {
 			key := b.key()
 			labels := map[string]string{"function-version-id": b.fv}
 			b.namespace(t, "sr-new", time.Now())
-			b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+			b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "services": "none", "captures": "4",
 				"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
 			cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
 			cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
@@ -759,7 +759,7 @@ func TestOlderRuleRecapture_AdmissionSaysWhyItHolds(t *testing.T) {
 	key := b.key()
 	labels := map[string]string{"function-version-id": b.fv}
 	b.namespace(t, "sr-new", time.Now())
-	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "1",
+	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "services": "none", "captures": "1",
 		"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
 	cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
 	cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
@@ -804,7 +804,7 @@ func TestOlderRuleRecapture_ExpiredHoldsEndTheHolds(t *testing.T) {
 			ctx := context.Background()
 			key := b.key()
 			labels := map[string]string{"function-version-id": b.fv}
-			b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+			b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "services": "none", "captures": "4",
 				"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
 			cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
 			cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
@@ -874,7 +874,7 @@ func TestOlderRuleRecapture_WorkerModeCountsTheLapseNotTheGate(t *testing.T) {
 	key := b.key()
 	b.c.a.nsCapture = b.n
 	b.c.a.nsCaptureOnce.Do(func() {})
-	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "services": "none", "captures": "4",
 		"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
 	cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
 	cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
@@ -979,7 +979,7 @@ func lapsedWorkerBed(t *testing.T, gpu, ns string) (*abandonBed, *corev1.Pod) {
 	key := b.key()
 	b.c.a.nsCapture = b.n
 	b.c.a.nsCaptureOnce.Do(func() {})
-	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "captures": "4",
+	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", "services": "none", "captures": "4",
 		"startedAt": rfc(time.Now().Add(-48 * time.Hour))})
 	cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
 	cm, _ := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})

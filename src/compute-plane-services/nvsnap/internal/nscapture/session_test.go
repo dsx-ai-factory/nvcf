@@ -145,7 +145,7 @@ func newSessionBed(t *testing.T, sh shape) *sessionBed {
 		ref := metav1.GetControllerOf(m.Pod)
 		b.scale.replicas[ref.Name] = int32(p.Controllers[m.Slot.ControllerKey()])
 	}
-	b.rec = Record{Key: RecordKey(p.Scope, 0), State: StateComplete, Scope: p.Scope, Slots: p.Slots(), Checkpoints: ids, GPU: gpus, Controllers: p.Controllers}
+	b.rec = Record{Key: RecordKey(p.Scope, 0), State: StateComplete, Scope: p.Scope, Slots: p.Slots(), Checkpoints: ids, GPU: gpus, Controllers: p.Controllers, ServicesRecorded: true}
 	return b
 }
 

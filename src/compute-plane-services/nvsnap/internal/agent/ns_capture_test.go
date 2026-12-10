@@ -212,7 +212,7 @@ func TestNamespaceCaptureAdmissionFindsTheRecord(t *testing.T) {
 	}
 	scope, _ := adm.Config.Scope(labels)
 	key := nscapture.RecordKey(scope, b.keyDriver(ctx))
-	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0"}, GPU: []bool{true},
+	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, ServicesRecorded: true, Namespace: "sr-cap", Checkpoints: []string{"ck-0"}, GPU: []bool{true},
 		Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"}}, Controllers: map[string]int{"apps/StatefulSet/w": 1}}
 	d := map[string]string{}
 	rec.Encode(d)
@@ -445,7 +445,7 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 			n := a.namespaceCapture()
 			scope, _ := n.cfg.Scope(map[string]string{"function-version-id": "fv-any"})
 			key := nscapture.RecordKey(scope, 0)
-			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
+			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, ServicesRecorded: true, Namespace: "sr-cap", Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
 				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"},
 					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "1"}},
 				Controllers: map[string]int{"apps/StatefulSet/w": 2}}
@@ -640,7 +640,7 @@ func TestUnfilledRestoreElsewhereCountsAgainstTheCapture(t *testing.T) {
 			n.sessions.Config.RestoreWait = time.Nanosecond
 			scope, _ := n.cfg.Scope(map[string]string{"function-version-id": "fv-u"})
 			key := nscapture.RecordKey(scope, 0)
-			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
+			rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, ServicesRecorded: true, Namespace: "sr-cap", Checkpoints: []string{"ck-0", "ck-1"}, GPU: []bool{true, true},
 				Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "0"},
 					{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: nscapture.FingerprintRule + "-f", Index: "1"}},
 				Controllers: map[string]int{"apps/StatefulSet/w": 2}}
@@ -720,7 +720,7 @@ func TestNamespaceCaptureOlderRuleFingerprintsAreCapturedAgain(t *testing.T) {
 	labels := map[string]string{"function-version-id": "fv-fp"}
 	scope, _ := adm.Config.Scope(labels)
 	key := nscapture.RecordKey(scope, b.keyDriver(ctx))
-	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, Namespace: "sr-cap", Checkpoints: []string{"ck-0"}, GPU: []bool{true},
+	rec := nscapture.Record{Key: key, State: nscapture.StateComplete, Scope: scope, ServicesRecorded: true, Namespace: "sr-cap", Checkpoints: []string{"ck-0"}, GPU: []bool{true},
 		Slots: []nscapture.Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "01b2b0956e538ebe", Index: "0"}}, Controllers: map[string]int{"apps/StatefulSet/w": 1}}
 	d := map[string]string{}
 	rec.Encode(d)
@@ -770,7 +770,7 @@ func TestColdVerifyOfOlderRuleSlotsGivesTheAttemptBack(t *testing.T) {
 	started := time.Now().Add(-time.Hour)
 	verifying := func(fp string) map[string]string {
 		return map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateVerifying,
-			"sourceNamespace": "sr-a", "namespace": "sr-a", "startedAt": started.UTC().Format(time.RFC3339),
+			"sourceNamespace": "sr-a", "namespace": "sr-a", "services": "none", "startedAt": started.UTC().Format(time.RFC3339),
 			"captures": strconv.Itoa(criuGroupMaxCaptures), "size": "1", "slot.0": "apps/StatefulSet/w/" + fp + "/0",
 			"checkpoint.0": "ck-0", "node.0": "n0"}
 	}

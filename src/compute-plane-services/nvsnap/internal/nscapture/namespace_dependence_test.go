@@ -361,7 +361,7 @@ func TestRecordUnderAnOlderRule(t *testing.T) {
 	}
 	// One that knows its namespace is not, and a bound one without a
 	// reason prints none.
-	r.Namespace = "sr-a"
+	r.Namespace, r.ServicesRecorded = "sr-a", true
 	d = map[string]string{}
 	r.Encode(d)
 	if RecordedUnderOlderRule(d) {

@@ -262,7 +262,7 @@ func TestPodPreflightHandlerNotesOnlyForACapture(t *testing.T) {
 		if capture {
 			u += "&capture=1"
 		}
-		req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, u, http.NoBody), map[string]string{"namespace": "ns", "pod": "w0"})
+		req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, u, http.NoBody), map[string]string{"namespace": "ns", "services": "none", "pod": "w0"})
 		rec := httptest.NewRecorder()
 		a.podPreflightHandler(rec, req)
 		if rec.Code != http.StatusOK {

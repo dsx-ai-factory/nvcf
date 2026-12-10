@@ -1473,6 +1473,20 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	if why := c.groupDriverMismatch(ctx, rec.Key, ph); why != "" {
 		return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
 	}
+	// Into another namespace, the captured namespace's Services lead to
+	// the new namespace's (restore_services.go), or the restore is
+	// refused before anything is restored.
+	var moves string
+	var names []serviceName
+	if to := ph[0].Namespace; rec.Namespace != "" && rec.Namespace != to {
+		svcs, err := a.kubeClient.CoreV1().Services(to).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("list the Services of %s: %w", to, err)
+		}
+		if moves, names, err = crossNamespaceServices(rec.Namespace, to, rec.Services, svcs.Items); err != nil {
+			return err
+		}
+	}
 	// Before the restore, as a v1 group restore does: a worker that
 	// registers through Kubernetes is routed to only once its
 	// registration names its placeholder. Not written, the namespace
@@ -1481,6 +1495,7 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 		return fmt.Errorf("registrations: %w", err)
 	}
 	req := nsRestoreRequest(rec, ph)
+	req.serviceMoves, req.serviceNames = moves, names
 	// Bounded by the session's restore timeout: a session left restoring
 	// past it ends cold (nscapture.Sessions.ExpiredWhy).
 	rctx, cancel := context.WithTimeout(ctx, e.n.cfg.RestoreTimeout)

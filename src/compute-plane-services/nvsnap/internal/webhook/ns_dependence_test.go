@@ -144,7 +144,7 @@ func TestRealPodsDecidedPerMemberForAnotherNamespace(t *testing.T) {
 		}
 		var members []nscapture.Member
 		var results []nscapture.MemberResult
-		rec := nscapture.Record{Key: "ns2-real", State: nscapture.StateComplete, Scope: "s", Controllers: map[string]int{}}
+		rec := nscapture.Record{Key: "ns2-real", State: nscapture.StateComplete, Scope: "s", ServicesRecorded: true, Controllers: map[string]int{}}
 		for _, p := range cfg.Members(pods).Members {
 			s, err := cfg.SlotOf(p)
 			if err != nil {

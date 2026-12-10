@@ -568,7 +568,7 @@ func TestSlotOfAnOlderRuleStampIsNoFingerprint(t *testing.T) {
 // A complete capture whose slots carry fingerprints of an older rule is
 // of an older rule: its configuration is captured again.
 func TestRecordWithOlderRuleFingerprintsIsOfAnOlderRule(t *testing.T) {
-	r := Record{Key: "ns2-x", State: StateComplete, Scope: "s", Namespace: "sr-a", Checkpoints: []string{"c", "c2"},
+	r := Record{Key: "ns2-x", State: StateComplete, Scope: "s", Namespace: "sr-a", ServicesRecorded: true, Checkpoints: []string{"c", "c2"},
 		Slots: []Slot{{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: FingerprintRule + "-0a", Index: "0"},
 			{Group: "apps", Kind: "StatefulSet", Name: "w", Fingerprint: "01b2b0956e538ebe", Index: "1"}}}
 	d := map[string]string{}

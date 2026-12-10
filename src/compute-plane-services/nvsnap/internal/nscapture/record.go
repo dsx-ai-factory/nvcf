@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"slices"
 	"sort"
 	"strconv"
@@ -76,7 +77,18 @@ type Record struct {
 	// (old cluster IP = old pod IP), kept so connections through them
 	// restore to the member's new pod (criu_companion.go serviceAliases).
 	ServiceAddrs string
-	GPUShare     bool
+	// Services are the captured namespace's Services with a cluster
+	// address ("name=clusterIP", sorted: ClusterIPServices), and
+	// ServicesRecorded that the capture recorded them (none is "none").
+	// A restore into another namespace points each one's names and
+	// address at the same-named Service there: a process that built
+	// <service>.<namespace>.svc from its namespace (the service-account
+	// namespace file every pod mounts, say) reaches the new namespace's,
+	// never the captured instance's. A record without them restores only
+	// into its own namespace (Restorable).
+	Services         []string
+	ServicesRecorded bool
+	GPUShare         bool
 	// Namespace is the namespace captured. A record without one was
 	// written under an older rule and restores nowhere (Restorable); its
 	// configuration is captured again (RecordedUnderOlderRule).
@@ -168,6 +180,12 @@ func (r Record) Encode(d map[string]string) {
 	put(d, "holdMode", r.HoldMode)
 	put(d, "sourceNamespace", r.SourceNamespace)
 	put(d, "serviceAddrs", r.ServiceAddrs)
+	if r.ServicesRecorded {
+		d["services"] = "none"
+		if len(r.Services) > 0 {
+			d["services"] = strings.Join(r.Services, ",")
+		}
+	}
 	put(d, "namespace", r.Namespace)
 	put(d, "boundNamespace", r.BoundNamespace)
 	put(d, "boundBy", r.BoundBy)
@@ -193,20 +211,23 @@ const RegistrationsKey = "kubeRegistrations."
 // RecordedUnderOlderRule reports v2 record data d of a complete capture
 // written under an older rule, whose configuration is captured again while
 // it has attempts left: before captures recorded their members' namespace
-// dependence (no "namespace"; it restores nowhere, Restorable), or with a
+// dependence (no "namespace"; it restores nowhere, Restorable), before
+// they recorded their namespace's Services (no "services"; it restores
+// only into its own namespace), or with a
 // slot fingerprint of an older rule (FingerprintRule), which no pod
 // admitted now matches.
 func RecordedUnderOlderRule(d map[string]string) bool {
 	if d[SchemaVersionKey] != SchemaVersion || d["state"] != StateComplete {
 		return false
 	}
-	return d["namespace"] == "" || OlderRuleSlots(d)
+	return d["namespace"] == "" || d["services"] == "" || OlderRuleSlots(d)
 }
 
 // RecordRule names the rules that can make a complete record one of an
 // older rule (RecordedUnderOlderRule): the members' namespace dependence
-// ("namespace") and the slot fingerprint rule. Change it with either.
-const RecordRule = "namespace+" + FingerprintRule
+// ("namespace"), the namespace's Services ("services") and the slot
+// fingerprint rule. Change it with any of them.
+const RecordRule = "namespace+services+" + FingerprintRule
 
 // RuleRecaptureKey records, on a record a capture claimed because it was of
 // an older rule, the RecordRule that capture was for: one recapture per
@@ -351,6 +372,12 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 		Edge: d["edge"], SourceNamespace: d["sourceNamespace"], ServiceAddrs: d["serviceAddrs"], GPUShare: d["gpushare"] == "true",
 		Namespace: d["namespace"], BoundNamespace: d["boundNamespace"], BoundBy: d["boundBy"], HoldMode: d["holdMode"],
 		Controllers: map[string]int{}}
+	if v := d["services"]; v != "" {
+		r.ServicesRecorded = true
+		if v != "none" {
+			r.Services = strings.Split(v, ",")
+		}
+	}
 	for i := 0; i < n; i++ {
 		s, err := ParseSlot(d["slot."+strconv.Itoa(i)])
 		if err != nil {
@@ -414,6 +441,8 @@ func (r Record) Restorable(ns string) (bool, string) {
 			by = " (" + r.BoundBy + ")"
 		}
 		return false, "the capture depends on its namespace " + r.BoundNamespace + by + " in a way a restore elsewhere cannot follow; it restores only there"
+	case r.State == StateComplete && ns != r.Namespace && !r.ServicesRecorded:
+		return false, "the capture did not record the Services of its namespace " + r.Namespace + ", whose names and addresses a restore elsewhere points at the new namespace's: restored there, a name of them its processes hold would reach the captured instance; it restores only into " + r.Namespace + ", and its configuration is captured again"
 	case r.State == StateComplete:
 	case r.State == StateVerifying && r.SourceNamespace == ns:
 	case r.State == StateVerifying:
@@ -529,4 +558,21 @@ func IdentityDrift(rec Record, ns string, byValue []string, placeholders []*core
 		}
 	}
 	return ""
+}
+
+// ClusterIPServices lists svcs that have a cluster address as
+// "name=clusterIP", sorted (Record.Services). A headless Service has none:
+// the names under it are its pods', which follow the restored pods (the
+// captured host names), as v1 group restores have them follow.
+func ClusterIPServices(svcs []corev1.Service) []string {
+	var out []string
+	for _, s := range svcs {
+		ip := s.Spec.ClusterIP
+		if ip == "" || ip == corev1.ClusterIPNone || net.ParseIP(ip) == nil || strings.ContainsAny(s.Name, ",=") {
+			continue
+		}
+		out = append(out, s.Name+"="+ip)
+	}
+	sort.Strings(out)
+	return out
 }

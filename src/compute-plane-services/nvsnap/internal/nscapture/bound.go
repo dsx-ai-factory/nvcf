@@ -200,7 +200,11 @@ type Refs func(kind, name string) (Ref, error)
 // ("", or not in the pod). The service-account volume Kubernetes mounts
 // (isServiceAccountVolume) never counts: every pod has it, and its
 // namespace file is the default namespace of the API client it
-// authenticates. Every other container of the pod (init containers, native
+// authenticates. A process that builds Service names from that file
+// (backend.<namespace>.svc) is covered by the restore instead: into
+// another namespace it points the captured namespace's Services' names
+// and addresses at the new namespace's, or refuses (Record.Services, the
+// agent's restore_services.go). Every other container of the pod (init containers, native
 // sidecars, other containers) starts again in the placeholder from the
 // new namespace's spec. RestoreNeutral env never counts, and neither does
 // a pod name under the container's neutral Grove headless service
@@ -443,8 +447,13 @@ const rootCAConfigMap = "kube-root-ca.crt"
 // mounts it into every pod: kube-api-access-<suffix>, projecting a
 // service-account token, the kube-root-ca.crt CA bundle and the
 // namespace file, and nothing else. Its namespace file is the default
-// namespace of the in-cluster API client, not how a member reaches its
-// peers. A projected volume of any other shape counts as any volume does.
+// namespace of the in-cluster API client. A process that also builds the
+// names it reaches its peers by from it (<service>.<namespace>.svc) keeps
+// the captured namespace in memory, where no restore can rewrite it: a
+// restore into another namespace points those names, and the Services'
+// captured addresses, at the new namespace's Services instead
+// (Record.Services), so they never reach the captured instance. A
+// projected volume of any other shape counts as any volume does.
 func isServiceAccountVolume(v corev1.Volume) bool {
 	if v.Projected == nil || !strings.HasPrefix(v.Name, "kube-api-access-") || len(v.Projected.Sources) != 3 {
 		return false

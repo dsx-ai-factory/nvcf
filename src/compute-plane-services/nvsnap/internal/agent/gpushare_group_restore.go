@@ -75,6 +75,12 @@ type GroupRestoreRequest struct {
 	// process in the placeholder's pid namespace (a CUDA sidecar) is no
 	// proof that the restored engine runs. Not part of the HTTP request.
 	refusedIsFailure bool
+	// serviceMoves and serviceNames point the captured namespace's
+	// Services at the new namespace's (restore_services.go): namespace
+	// capture sets them for a restore into another namespace. Not part
+	// of the HTTP request.
+	serviceMoves string
+	serviceNames []serviceName
 }
 
 // GroupRestoreMemberResult is one member's outcome.
@@ -301,6 +307,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 		return nil, err
 	}
 	addrMap = aliasAddrMap(addrMap, req.ServiceAddrs)
+	addrMap = moveAddrs(addrMap, req.serviceMoves)
 	names := make([][]string, len(entries))
 	for i, e := range entries {
 		names[i] = e.HostNames
@@ -309,6 +316,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if err != nil {
 		return nil, fmt.Errorf("group restore: %w", err)
 	}
+	aliases = append(aliases, serviceHostAliases(req.serviceNames, restoreClusterDomain(names))...)
 	res.InetAddrMap = addrMap
 	res.Session = newFabricSession()
 	log = log.WithFields(logrus.Fields{"fabricSession": res.Session, "inetAddrMap": addrMap})
