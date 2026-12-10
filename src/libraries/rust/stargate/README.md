@@ -58,6 +58,18 @@ check. `GET /ready` on the metrics listener returns 503 until a router
 acknowledges the registration and the reverse tunnel, if used, connects. It then
 returns 200 for the life of the process.
 
+After startup, Pylon reports health in metrics, not in `/ready`. An active
+canary sends a small request to each model every `--active-canary-interval-ms`
+(5000 by default, `0` turns it off). A model with request progress in that
+interval skips the canary. If a canary fails, Pylon advertises the model as
+inactive, and the router stops routing that model to this Pylon. Pylon
+advertises the model as active again after the upstream health check and a
+recovery canary pass. `pylon_model_advertised_status` shows the status sent to
+each router. `pylon_registration_stream_connected` and
+`pylon_reverse_tunnel_connected` show the connection to each router. An
+orchestrator that runs Pylon can watch these metrics to find a worker that
+cannot serve. A Pylon restart does not fix a failed backend.
+
 For engines without a stats endpoint, set `pylon --max-engine-concurrency N`
 to provide a positive concurrency fallback for routing and local queue
 admission. Engine-reported limits take precedence. See the

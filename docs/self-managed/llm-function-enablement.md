@@ -132,7 +132,12 @@ With the gate on, `pylon` waits for the declared check, with its path, port,
 expected status, and timeout, before it calibrates and registers. NVCA adds a
 readiness probe on `pylon`'s `/ready`. It returns `200` after
 `llm-request-router` accepts the registration. NVCA runs `pylon` with a reverse
-tunnel, so `/ready` also waits until the tunnel connects.
+tunnel, so `/ready` also waits until the tunnel connects. The probe uses the
+metrics port, 9089, every 10 seconds with a 6 second timeout, and marks the pod
+NotReady after 2 failures. NVCA sets no liveness probe on `pylon`. After
+startup, `/ready` stays `200`; see the
+[pylon health contract](https://github.com/dsx-ai-factory/nvcf/blob/main/src/libraries/rust/stargate/README.md) for how
+`pylon` reports a failed backend later.
 
 Before the gate applies to your LLM functions:
 
