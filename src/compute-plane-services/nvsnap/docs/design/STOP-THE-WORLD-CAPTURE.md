@@ -100,7 +100,10 @@ DynamoWorkerMetadata objects (`internal/agent/kube_discovery.go`). A restore
 writes them in this order:
 
 1. **Before the restore**, each rank's captured registration is written with
-   its placeholder's address. A container-mode rank whose GPU container has
+   its placeholder's addresses, each family's for the captured pod's address
+   of that family (IPv4, IPv6). A registration that would still name another
+   address is not written, deferred or not, and the restore does not run.
+   A container-mode rank whose GPU container has
    no readiness probe is the exception: a frontend would route to its
    placeholder, so its registration waits.
 2. **After the restore succeeded**, those deferred registrations are written,

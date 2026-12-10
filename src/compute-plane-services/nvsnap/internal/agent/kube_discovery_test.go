@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8stesting "k8s.io/client-go/testing"
+	"net"
 	"reflect"
 	"strconv"
 	"strings"
@@ -104,9 +105,32 @@ func TestIPv4Tokens(t *testing.T) {
 	}
 }
 
-func TestReplacePodIP(t *testing.T) {
+// An IPv6 address is found and replaced in any of its forms, bracketed
+// with a port or alone; one written with its port and no brackets is
+// reported, as the restore cannot tell what to replace; a time of day is
+// not an address.
+func TestIPv6Runs(t *testing.T) {
+	for in, want := range map[string][]string{
+		"[fd00:0::5]:44325/x": {"fd00:0::5"},
+		"tcp://[fd00::5]:1":   {"fd00::5"},
+		"fd00::5:44325/x":     {"fd00::5:44325"},
+		"at 12:34:56":         nil,
+		"10.0.0.5:9090":       nil,
+		"node::ffff:10.0.0.5": nil,
+		"::ffff:10.0.0.5":     {"::ffff:10.0.0.5"},
+	} {
+		if got := ipv6Runs(in); !reflect.DeepEqual(got, want) {
+			t.Errorf("ipv6Runs(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := replaceIPv6("[fd00:0::5]:1 [fd00::50]:2 fd00::5", net.ParseIP("fd00::5"), "fd00:1::7"); got != "[fd00:1::7]:1 [fd00::50]:2 fd00:1::7" {
+		t.Errorf("replaceIPv6 = %q", got)
+	}
+}
+
+func TestMovePodAddresses(t *testing.T) {
 	raw, _ := json.Marshal(workerSpec("10.0.0.1"))
-	got, err := replacePodIP(raw, "10.0.0.1", "10.9.9.9")
+	got, err := movePodAddresses(raw, []string{"10.0.0.1"}, []string{"10.9.9.9"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,11 +377,11 @@ func TestForeignAddressNamedHost(t *testing.T) {
 	spec["data"].(map[string]any)["endpoints"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["transport"] =
 		map[string]any{"tcp": "worker-0.svc.cluster.local:44325/1c4c/generate"}
 	raw, _ := json.Marshal(spec)
-	if got := foreignAddress(raw, "10.0.0.1"); got == "" {
+	if got := foreignAddress(raw, []string{"10.0.0.1"}); got == "" {
 		t.Error("a transport naming a host passed: the restore cannot move it")
 	}
 	raw, _ = json.Marshal(workerSpec("10.0.0.1"))
-	if got := foreignAddress(raw, "10.0.0.1"); got != "" {
+	if got := foreignAddress(raw, []string{"10.0.0.1"}); got != "" {
 		t.Errorf("own address flagged: %s", got)
 	}
 }
@@ -446,12 +470,12 @@ func TestForeignAddressURLHostWithoutPort(t *testing.T) {
 	spec := workerSpec("10.0.0.1")
 	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": "http://worker-old/tokenizer.json"}
 	raw, _ := json.Marshal(spec)
-	if got := foreignAddress(raw, "10.0.0.1"); got == "" {
+	if got := foreignAddress(raw, []string{"10.0.0.1"}); got == "" {
 		t.Error("a URL naming another host without a port passed")
 	}
 	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": "http://10.0.0.1/tokenizer.json"}
 	raw, _ = json.Marshal(spec)
-	if got := foreignAddress(raw, "10.0.0.1"); got != "" {
+	if got := foreignAddress(raw, []string{"10.0.0.1"}); got != "" {
 		t.Errorf("own address without a port flagged: %s", got)
 	}
 }
@@ -558,6 +582,88 @@ func TestWriteRegistrationsDefersUnprobedContainerMode(t *testing.T) {
 	sb, _ := json.Marshal(got.Object["spec"])
 	if !strings.Contains(string(sb), "10.0.1.5:44325") || strings.Contains(string(sb), "10.0.0.5") {
 		t.Errorf("not moved to the placeholder's address: %s", sb)
+	}
+}
+
+// dualStack gives pod its IPv4 address first and an IPv6 address second,
+// as a dual-stack cluster lists them.
+func dualStack(pod *corev1.Pod, v6 string) *corev1.Pod {
+	pod.Status.PodIPs = []corev1.PodIP{{IP: pod.Status.PodIP}, {IP: v6}}
+	return pod
+}
+
+// workerSpecV6 is workerSpec that also serves at the IPv6 address v6.
+func workerSpecV6(ip, v6 string) map[string]any {
+	spec := workerSpec(ip)
+	for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
+		e.(map[string]any)["transport"].(map[string]any)["tcp6"] = "[" + v6 + "]:44325/1c4c47d2f1de51/generate"
+	}
+	return spec
+}
+
+// The registration of an unprobed, IPv4-primary dual-stack follower,
+// written after its restore, advertises the destination pod's IPv6
+// address, not the captured pod's. A destination with no IPv6 address
+// gets no registration: the old address is never advertised.
+func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		dstV6 string
+	}{
+		{"dual-stack destination", "fd00:1::5"},
+		{"IPv4-only destination", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpecV6("10.0.0.5", "fd00:0::5")))}
+			record, err := src.recordRegistrations(ctx, []*corev1.Pod{dualStack(containerModeRank("a", "wkr-old", "u-w", "10.0.0.5"), "fd00::5")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, 0)] == "" {
+				t.Fatalf("the unprobed follower's registration is not deferred: %v", record)
+			}
+			dyn := fakeDyn()
+			dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+			ph := containerModeRank("b", "wkr-new", "u-W", "10.0.1.5")
+			if tc.dstV6 != "" {
+				dualStack(ph, tc.dstV6)
+			}
+			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
+			if err == nil {
+				err = dst.writeRestoredRegistrations(ctx, later)
+			}
+			got, gerr := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{})
+			if tc.dstV6 == "" {
+				if err == nil || gerr == nil {
+					t.Fatalf("an IPv4-only destination: err %v, registration written %v; want it refused, none written", err, gerr == nil)
+				}
+				return
+			}
+			if err != nil || gerr != nil {
+				t.Fatalf("write: %v; get: %v", err, gerr)
+			}
+			sb, _ := json.Marshal(got.Object["spec"])
+			if !strings.Contains(string(sb), "[fd00:1::5]:44325") {
+				t.Errorf("the advertised IPv6 address is not the destination pod's: %s", sb)
+			}
+			if strings.Contains(string(sb), "fd00:0::5") || strings.Contains(string(sb), "fd00::5]") || strings.Contains(string(sb), "10.0.0.5") {
+				t.Errorf("the captured pod's address is still advertised: %s", sb)
+			}
+		})
+	}
+}
+
+// A capture refuses a registration that serves at an IPv6 address that is
+// not its pod's: the restore could not move it.
+func TestRegistrationsOfRefusesAForeignIPv6Address(t *testing.T) {
+	ctx := context.Background()
+	src := &Agent{dynClient: fakeDyn(workerCR("a", "w", "w", "u", true, workerSpecV6("10.0.0.5", "fd00::99")))}
+	if _, err := src.registrationsOf(ctx, dualStack(containerModeRank("a", "w", "u", "10.0.0.5"), "fd00::5")); err == nil {
+		t.Error("a registration serving at another pod's IPv6 address was captured")
+	}
+	if _, err := src.registrationsOf(ctx, containerModeRank("a", "w", "u", "10.0.0.5")); err == nil {
+		t.Error("a registration serving at an IPv6 address of an IPv4-only pod was captured")
 	}
 }
 

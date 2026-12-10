@@ -136,7 +136,10 @@ type workerRegistration struct {
 
 // rankRegistrations is what a capture keeps of a rank's registration.
 type rankRegistrations struct {
-	PodIP   string               `json:"podIP"`
+	PodIP string `json:"podIP"`
+	// PodIPs are every address of the pod, one per family (dual stack),
+	// that the registration may advertise.
+	PodIPs  []string             `json:"podIPs,omitempty"`
 	Objects []workerRegistration `json:"objects"`
 }
 
@@ -155,7 +158,7 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 	if err != nil {
 		return out, fmt.Errorf("list DynamoWorkerMetadata in %s: %w", pod.Namespace, err)
 	}
-	out.PodIP = ip
+	out.PodIP, out.PodIPs = ip, podIPsOf(pod)
 	for i := range list.Items {
 		o := &list.Items[i]
 		owner, controller := false, false
@@ -178,9 +181,9 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 		if err != nil {
 			return out, fmt.Errorf("DynamoWorkerMetadata %s: %w", o.GetName(), err)
 		}
-		if other := foreignAddress(raw, ip); other != "" {
+		if other := foreignAddress(raw, out.PodIPs); other != "" {
 			// An address the restore would not know to replace.
-			return out, fmt.Errorf("DynamoWorkerMetadata %s serves at %s, not at its pod's address %s", o.GetName(), other, ip)
+			return out, fmt.Errorf("DynamoWorkerMetadata %s serves at %s, not at its pod's addresses %v", o.GetName(), other, out.PodIPs)
 		}
 		out.Objects = append(out.Objects, workerRegistration{Suffix: strings.TrimPrefix(o.GetName(), pod.Name), Controller: controller, Spec: raw})
 	}
@@ -299,7 +302,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
 		for _, o := range regs.Objects {
-			spec, err := replacePodIP(o.Spec, regs.PodIP, ip)
+			spec, err := movePodAddresses(o.Spec, append([]string{regs.PodIP}, regs.PodIPs...), podIPsOf(p))
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
@@ -395,10 +398,31 @@ func (a *Agent) applyRegistration(ctx context.Context, pod *corev1.Pod, name str
 	return nil
 }
 
-// replacePodIP returns spec (JSON) with the IPv4 address old replaced by
-// new in every string, as a whole address only (10.0.0.1 is not part of
-// 10.0.0.12).
-func replacePodIP(spec json.RawMessage, old, new string) (map[string]any, error) {
+// podIPsOf returns the pod's addresses: status.podIPs, and status.podIP
+// when it is not among them.
+func podIPsOf(pod *corev1.Pod) []string {
+	var out []string
+	for _, a := range pod.Status.PodIPs {
+		if a.IP != "" && !slices.Contains(out, a.IP) {
+			out = append(out, a.IP)
+		}
+	}
+	if ip := pod.Status.PodIP; ip != "" && !slices.Contains(out, ip) {
+		out = append([]string{ip}, out...)
+	}
+	return out
+}
+
+// movePodAddresses returns spec (JSON) with each address of the captured
+// pod (old) replaced, as a whole address only (10.0.0.1 is not part of
+// 10.0.0.12; an IPv6 address in any of its forms), by the placeholder's
+// address of the same family (new). It fails when the result would still
+// advertise an address that is not the placeholder's where a peer
+// connects (foreignAddress): one of a family the placeholder has no
+// address of, or one the capture did not know to move. Such a
+// registration is not written: it would route to the captured pod's
+// address.
+func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, error) {
 	// Numbers decoded exactly: instance IDs are integers of up to 53 bits.
 	d := json.NewDecoder(bytes.NewReader(spec))
 	d.UseNumber()
@@ -406,45 +430,154 @@ func replacePodIP(spec json.RawMessage, old, new string) (map[string]any, error)
 	if err := d.Decode(&v); err != nil {
 		return nil, fmt.Errorf("registration spec: %w", err)
 	}
-	walkStrings(v, false, func(s string, _ bool) string { return replaceIPv4(s, old, new) })
+	var v4, v6 string
+	for _, a := range new {
+		switch ip := net.ParseIP(a); {
+		case ip == nil:
+		case ip.To4() != nil && v4 == "":
+			v4 = a
+		case ip.To4() == nil && v6 == "":
+			v6 = a
+		}
+	}
+	for _, a := range old {
+		ip := net.ParseIP(a)
+		switch {
+		case ip == nil:
+		case ip.To4() != nil && v4 != "":
+			walkStrings(v, false, func(s string, _ bool) string { return replaceIPv4(s, a, v4) })
+		case ip.To4() == nil && v6 != "":
+			walkStrings(v, false, func(s string, _ bool) string { return replaceIPv6(s, ip, v6) })
+		}
+	}
+	moved, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("registration spec: %w", err)
+	}
+	if other := foreignAddress(moved, new); other != "" {
+		return nil, fmt.Errorf("the registration would serve at %s, not at the placeholder's addresses %v", other, new)
+	}
 	return v, nil
 }
 
-// foreignAddress returns an IPv4 address other than ip that spec names
-// where a peer would connect to it: in a string under a "transport" key,
-// or in a URL. "" when there is none.
-func foreignAddress(spec json.RawMessage, ip string) string {
+// foreignAddress returns an address other than ips that spec names where
+// a peer would connect to it: an IPv4 or IPv6 address, or a host name, in
+// a string under a "transport" key, or in a URL. A run that looks like an
+// IPv6 address but does not parse as one (an address with its port and no
+// brackets) is foreign too: the restore cannot tell what to replace. ""
+// when there is none.
+func foreignAddress(spec json.RawMessage, ips []string) string {
 	var v any
 	if err := json.Unmarshal(spec, &v); err != nil {
 		return "unparseable spec"
 	}
+	own := func(a net.IP) bool {
+		for _, s := range ips {
+			if a.Equal(net.ParseIP(s)) {
+				return true
+			}
+		}
+		return false
+	}
 	other := ""
 	walkStrings(v, false, func(s string, transport bool) string {
-		if !transport && !strings.Contains(s, "://") {
+		if other != "" || (!transport && !strings.Contains(s, "://")) {
 			return s
 		}
 		toks := ipv4Tokens(s)
-		if other == "" && strings.Contains(s, "://") {
+		if strings.Contains(s, "://") {
 			// A URL's host, with or without a port: a name the restore
 			// cannot move.
 			if u, err := url.Parse(s); err == nil {
-				if h := u.Hostname(); h != "" && h != ip && net.ParseIP(h) == nil {
+				if h := u.Hostname(); h != "" && net.ParseIP(h) == nil {
 					other = s
+					return s
 				}
 			}
 		}
-		if len(toks) == 0 && other == "" && hostPort.MatchString(s) {
+		if len(toks) == 0 && hostPort.MatchString(s) {
 			// A host named, not addressed: the restore cannot move it.
 			other = s
+			return s
 		}
 		for _, a := range toks {
-			if a != ip && other == "" {
+			if !own(net.ParseIP(a)) {
 				other = a
+				return s
+			}
+		}
+		for _, run := range ipv6Runs(s) {
+			ip := net.ParseIP(run)
+			if ip == nil {
+				other = run
+				return s
+			}
+			if ip.To4() == nil && !own(ip) {
+				other = run
+				return s
 			}
 		}
 		return s
 	})
 	return other
+}
+
+// ipv6Runs returns the runs of s that may be IPv6 addresses: the longest
+// runs of hex digits, colons and dots with two colons or more, not part of
+// a longer run of letters and digits. One that does not parse as an
+// address is returned only when it holds "::" (an address with its port
+// and no brackets); others ("12:34:56") are left out.
+func ipv6Runs(s string) []string {
+	var out []string
+	for i := 0; i < len(s); {
+		if !isIPv6Char(s[i]) || (i > 0 && isWordChar(s[i-1])) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isIPv6Char(s[j]) {
+			j++
+		}
+		run := s[i:j]
+		if strings.Count(run, ":") >= 2 && (j == len(s) || !isWordChar(s[j])) &&
+			(net.ParseIP(run) != nil || strings.Contains(run, "::")) {
+			out = append(out, run)
+		}
+		i = j
+	}
+	return out
+}
+
+// replaceIPv6 replaces in s each run (ipv6Runs) that is the IPv6 address
+// old, in whatever form it is written, by new.
+func replaceIPv6(s string, old net.IP, new string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if !isIPv6Char(s[i]) || (i > 0 && isWordChar(s[i-1])) {
+			b.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && isIPv6Char(s[j]) {
+			j++
+		}
+		run := s[i:j]
+		if ip := net.ParseIP(run); ip != nil && ip.To4() == nil && ip.Equal(old) && (j == len(s) || !isWordChar(s[j])) {
+			run = new
+		}
+		b.WriteString(run)
+		i = j
+	}
+	return b.String()
+}
+
+func isIPv6Char(c byte) bool {
+	return c == ':' || c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isWordChar(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // hostPort matches a host name with a port, as a transport or URL names a

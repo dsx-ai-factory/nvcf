@@ -364,7 +364,13 @@ is a group record: a ConfigMap naming every member's checkpoint
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
    gets its captured `DynamoWorkerMetadata` back, owned by its placeholder and
-   moved to its address. In pod mode the readiness gate holds the pod until
+   moved to its addresses: each captured pod address, IPv4 or IPv6, becomes
+   the placeholder's address of the same family. A registration that would
+   still name another address where a peer connects (a family the
+   placeholder has no address of, or an address the capture did not know)
+   is not written, and the instance starts again (`movePodAddresses`,
+   `foreignAddress`). A capture refuses a registration that serves at an
+   address other than its pod's. In pod mode the readiness gate holds the pod until
    the restore, so it is written before. In container mode
    (`DYN_KUBE_DISCOVERY_MODE=container`) a frontend takes the container's own
    readiness, which the gate does not reach: for a GPU container without a
