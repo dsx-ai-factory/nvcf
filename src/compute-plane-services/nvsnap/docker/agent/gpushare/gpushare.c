@@ -707,6 +707,11 @@ static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHa
 static CUresult valloc_drop(struct valloc *v);
 static CUresult valloc_restore(struct valloc *v);
 static CUresult xdrop_save_all(int *nx, size_t *nb);
+static const char *xd_why_not(int k);
+/* Eligible allocations xdrop_save_all left by location (last "release"):
+ * HOST or HOST_NUMA_CURRENT, and HOST_NUMA that no device maps. */
+static int xd_left_host, xd_left_numa;
+static size_t xd_left_host_b, xd_left_numa_b;
 static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n);
 static void stage_put(void);
 #define STAGE_SIZE (64UL << 20)
@@ -1553,6 +1558,52 @@ static int void_export_copies(void)
 /* args "<store> <ckpt-dir> [cache]": save the cuMemAlloc allocations to a
  * chunk store (see valloc_drop), with a copy in the node cache; NULL: to
  * host memory. */
+/* After a successful "release": one line on what the driver checkpoint
+ * still takes from this process (mu held). Counts are n/MiB. "maps" are
+ * this process's mappings of NVIDIA device files, which include memory
+ * the shim never sees (the driver's own, managed, pinned). */
+static void log_left_to_driver(void)
+{
+    static const char *why[] = { "offset", "multi", "valloc", "retained" };
+    int nw[4] = { 0 }, ndev = 0, nm[3] = { 0 };
+    size_t bw[4] = { 0 }, bm[3] = { 0 };
+    unsigned long long pres = 0, pused = 0, gres = 0;
+    for (int k = 0; k < n_lmaps; k++) {
+        const char *w = xd_why_not(k);
+        for (int i = 0; w && i < 4; i++)
+            if (!strcmp(w, why[i])) nw[i]++, bw[i] += lmaps[k].size;
+    }
+    CU(cuDeviceGetCount, &ndev);
+    for (int d = 0; d < ndev && d < MAX_DEV; d++) {
+        CUmemoryPool pl[2] = { 0 };
+        cuuint64_t v;
+        CU(cuDeviceGetDefaultMemPool, &pl[0], d);
+        CU(cuDeviceGetMemPool, &pl[1], d);
+        for (int i = 0; i < 2; i++) {
+            if (!pl[i] || (i && pl[1] == pl[0])) continue;
+            if (CU(cuMemPoolGetAttribute, pl[i], CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &v) == CUDA_SUCCESS) pres += v;
+            if (CU(cuMemPoolGetAttribute, pl[i], CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &v) == CUDA_SUCCESS) pused += v;
+        }
+        if (CU(cuDeviceGetGraphMemAttribute, d, CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &v) == CUDA_SUCCESS) gres += v;
+    }
+    FILE *f = fopen("/proc/self/maps", "re");
+    char line[512];
+    while (f && fgets(line, sizeof(line), f)) {
+        unsigned long a, b;
+        char *p = strstr(line, " /dev/nvidia");
+        if (!p || sscanf(line, "%lx-%lx", &a, &b) != 2) continue;
+        int i = !strncmp(p + 1, "/dev/nvidiactl", 14) ? 0 : !strncmp(p + 1, "/dev/nvidia-uvm", 15) ? 1 : 2;
+        nm[i]++, bm[i] += b - a;
+    }
+    if (f) fclose(f);
+    logf_("left to driver: app cuMem offset=%d/%zu multi=%d/%zu valloc=%d/%zu retained=%d/%zu host=%d/%zu "
+          "numa-unmapped=%d/%zu; pools reserved=%llu used=%llu; graph-mem=%llu; "
+          "maps nvidiactl=%d/%zu nvidia-uvm=%d/%zu nvidiaN=%d/%zu (MiB)",
+          nw[0], bw[0] >> 20, nw[1], bw[1] >> 20, nw[2], bw[2] >> 20, nw[3], bw[3] >> 20, xd_left_host,
+          xd_left_host_b >> 20, xd_left_numa, xd_left_numa_b >> 20, pres >> 20, pused >> 20, gres >> 20,
+          nm[0], bm[0] >> 20, nm[1], bm[1] >> 20, nm[2], bm[2] >> 20);
+}
+
 static void do_release(char *reply, size_t n, const char *args)
 {
     if (lock_ctl()) {
@@ -1720,6 +1771,7 @@ static void do_release(char *reply, size_t n, const char *args)
         n_evs = 0;
         pthread_mutex_unlock(&imex_mu);
     }
+    if (r == CUDA_SUCCESS) log_left_to_driver();
     pop_ctx(dev);
     if (r == CUDA_SUCCESS)
         snprintf(reply, n, "ok released %d mapping(s), %d multicast object(s), %d host buffer(s), "
@@ -3899,25 +3951,30 @@ static CUresult valloc_load(struct valloc *v)
  * (cuMemRetainAllocationHandle) is left to the driver: a reference the app
  * still holds would keep the old memory past "release", and handle
  * references are not counted here. */
-static int xd_eligible(int k)
+/* NULL when lmaps[k] is eligible, else why not (the "left to driver" line's names). */
+static const char *xd_why_not(int k)
 {
     const struct lmap *l = &lmaps[k];
-    if (l->off) return 0;
+    if (l->off) return "offset";
     for (int j = 0; j < n_lmaps; j++)
-        if (j != k && lmaps[j].h == l->h) return 0;
+        if (j != k && lmaps[j].h == l->h) return "multi";
     for (int j = 0; j < n_vallocs; j++)
-        if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
+        if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return "valloc";
     for (int x = 0; x < n_xregs; x++)
-        if (xregs[x].va == l->va && !xregs[x].h) return 1;  /* shared */
+        if (xregs[x].va == l->va && !xregs[x].h) return NULL;  /* shared */
     for (int j = 0; j < n_retained; j++)
-        if (retained[j] == l->h) return 0;
-    return 1;
+        if (retained[j] == l->h) return "retained";
+    return NULL;
 }
+
+static int xd_eligible(int k) { return !xd_why_not(k); }
 
 /* "release": save and free them (mu held). */
 static CUresult xdrop_save_all(int *nx, size_t *nb)
 {
     CUresult r = CUDA_SUCCESS;
+    xd_left_host = xd_left_numa = 0;
+    xd_left_host_b = xd_left_numa_b = 0;
     for (int k = 0; r == CUDA_SUCCESS && k < n_lmaps; k++) {
         if (!xd_eligible(k)) continue;
         struct lmap *l = &lmaps[k];
@@ -3933,7 +3990,10 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         REAL(r_release, "cuMemRelease")(rh);
         if (r != CUDA_SUCCESS) break;
         int host = x.prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA;
-        if (x.prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE && !host) continue;
+        if (x.prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE && !host) {
+            xd_left_host++, xd_left_host_b += l->size;
+            continue;
+        }
         int ndev = 0;
         CU(cuDeviceGetCount, &ndev);
         x.sv.dev = host ? -1 : x.prop.location.id;
@@ -3949,7 +4009,10 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
             unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
             if (CU(cuMemGetAccess, &f, &x.prop.location, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
                 x.acc[x.na++] = (CUmemAccessDesc){ x.prop.location, (CUmemAccess_flags)f };
-            if (x.sv.dev < 0) continue;
+            if (x.sv.dev < 0) {
+                xd_left_numa++, xd_left_numa_b += l->size;
+                continue;
+            }
         }
         if (host) {
             int dn = dev_numa(x.sv.dev);
