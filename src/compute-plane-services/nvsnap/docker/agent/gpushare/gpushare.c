@@ -1348,11 +1348,12 @@ static int ibv_devices(void)
  * which libnvsnap_ibv holds and "release" closes (nvsnap_ibv_fds): its open
  * files, and mappings of the devices they are, which cannot be told from
  * another user's. The library lists a number only while it is still the
- * file NCCL opened there (one reused by another file counts). Another user's open file still counts, even on one of
+ * file NCCL opened there: a number reused by another file counts. Another
+ * user's open file still counts, even on one of
  * those devices. A mapping another user left of one of them after closing
  * its file (rdma-core unmaps at close) is not seen here: the dump fails on
  * it, and the capture rolls back as for any failed dump. */
-enum { RDMA_MAX_OWN = 64 };  /* 4 per device NCCL has open (2 files, the library's copies): 16 devices */
+enum { RDMA_MAX_OWN = 64 };
 
 /* NCCL's files (nvsnap_ibv_fds) in own; 0 when there are none, or more
  * than fit (cannot tell: count them all). */
