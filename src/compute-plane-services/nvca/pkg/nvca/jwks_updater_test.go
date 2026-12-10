@@ -26,12 +26,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -964,4 +966,131 @@ func TestJWKSUpdater_PushPropagatesTraceContext(t *testing.T) {
 
 	assert.NotEmpty(t, traceparent,
 		"ICMS must receive W3C trace context on the JWKS push; otelhttp is missing from the transport chain")
+}
+
+type stubTokenFetcher struct {
+	token string
+	err   error
+}
+
+func (f stubTokenFetcher) FetchToken(context.Context) (string, error) { return f.token, f.err }
+
+func TestJWKSUpdater_PushTokenFetcherAuthenticatesThePush(t *testing.T) {
+	ctx := context.Background()
+	publicJWKS := `{"keys":[{"kty":"RSA","kid":"managed-key"}]}`
+
+	var issuerURL string
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"issuer":"` + issuerURL + `","jwks_uri":"/keys"}`))
+		case "/keys":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(publicJWKS))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer issuer.Close()
+	issuerURL = issuer.URL
+
+	tokenPath := filepath.Join(t.TempDir(), "sa-token")
+	require.NoError(t, os.WriteFile(tokenPath, []byte(unsignedJWTWithIssuer(t, issuer.URL)), 0o600))
+
+	tests := []struct {
+		name     string
+		fetcher  stubTokenFetcher
+		wantPush bool
+	}{
+		{name: "fetched token is the bearer", fetcher: stubTokenFetcher{token: " managed-icms-token\n"}, wantPush: true},
+		{name: "fetch error skips the push", fetcher: stubTokenFetcher{err: errors.New("no credentials")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var pushes atomic.Int32
+			icms := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pushes.Add(1)
+				assert.Equal(t, "Bearer managed-icms-token", r.Header.Get("Authorization"))
+				assert.Equal(t, "/v1/nvca/clusters/cluster-123/jwks", r.URL.Path)
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer icms.Close()
+
+			updater := &JWKSUpdater{
+				icmsURL:          icms.URL,
+				clusterID:        "cluster-123",
+				tokenPath:        tokenPath,
+				pushTokenFetcher: tt.fetcher,
+				icmsClient:       icms.Client(),
+			}
+			updater.checkAndPush(ctx)
+
+			if tt.wantPush {
+				assert.Equal(t, int32(1), pushes.Load())
+			} else {
+				assert.Zero(t, pushes.Load())
+				assert.Empty(t, updater.lastHash, "a failed push must be retried on the next tick")
+			}
+		})
+	}
+}
+
+// A managed cluster is registered without an OIDC issuer, and ICMS rejects worker tokens until one is stored, so the
+// push carries the projected token issuer. Unchanged keys and issuer are not pushed again; a new issuer is.
+func TestJWKSUpdater_PushCarriesTheTokenIssuer(t *testing.T) {
+	ctx := context.Background()
+	publicJWKS := `{"keys":[{"kty":"RSA","kid":"managed-key"}]}`
+	newIssuer := func() *httptest.Server {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/.well-known/openid-configuration":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"issuer":"` + srv.URL + `","jwks_uri":"/keys"}`))
+			case "/keys":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(publicJWKS))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		return srv
+	}
+	first, second := newIssuer(), newIssuer()
+	defer first.Close()
+	defer second.Close()
+
+	var pushed []map[string]string
+	icms := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		pushed = append(pushed, body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer icms.Close()
+
+	tokenPath := filepath.Join(t.TempDir(), "sa-token")
+	writeToken := func(issuer string) {
+		require.NoError(t, os.WriteFile(tokenPath, []byte(unsignedJWTWithIssuer(t, issuer)), 0o600))
+	}
+	updater := &JWKSUpdater{
+		icmsURL:          icms.URL,
+		clusterID:        "cluster-123",
+		tokenPath:        tokenPath,
+		pushTokenFetcher: stubTokenFetcher{token: "managed-icms-token"},
+		icmsClient:       icms.Client(),
+	}
+
+	writeToken(first.URL)
+	updater.checkAndPush(ctx)
+	updater.checkAndPush(ctx)
+	require.Len(t, pushed, 1, "unchanged keys and issuer are pushed once")
+	assert.Equal(t, first.URL, pushed[0]["oidcIssuer"])
+	assert.JSONEq(t, publicJWKS, pushed[0]["jwks"])
+
+	writeToken(second.URL)
+	updater.checkAndPush(ctx)
+	require.Len(t, pushed, 2, "a new issuer with the same keys is pushed")
+	assert.Equal(t, second.URL, pushed[1]["oidcIssuer"])
 }

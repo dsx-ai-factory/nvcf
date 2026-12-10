@@ -301,11 +301,19 @@ func deleteFinalizedSystemJobs(ctx context.Context, crclient client.Client, name
 }
 
 // workerIdentityEnabled reports whether NVCA provisions a delegated worker identity (worker ServiceAccount, projected
-// token, workerAuth registration) for MiniService utils pods. It needs a self-hosted cluster and the PSAT identity
-// source. An empty source means PSAT, as in the config defaults and the NATS queue setup.
+// token, workerAuth registration) for MiniService utils pods. It needs the PSAT identity source and either a self-hosted
+// cluster or a managed cluster with the ManagedWorkerIdentity feature flag. An empty source means PSAT, as in the
+// config defaults and the NATS queue setup.
 func workerIdentityEnabled(ff featureflag.FeatureFlagFetcher, tokenSource nvcaconfig.ClusterIssuedTokenSource) bool {
 	if tokenSource == "" {
 		tokenSource = nvcaconfig.ClusterIssuedTokenSourcePSAT
 	}
-	return ff.IsFeatureFlagEnabled(featureflag.SelfHosted) && tokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT
+	return (ff.IsFeatureFlagEnabled(featureflag.SelfHosted) || managedWorkerIdentityEnabled(ff)) &&
+		tokenSource == nvcaconfig.ClusterIssuedTokenSourcePSAT
+}
+
+// managedWorkerIdentityEnabled reports whether a managed (not self-hosted) cluster opted in to delegated worker
+// identity. NVCA then also pushes the cluster's signing keys to ICMS with its managed credentials.
+func managedWorkerIdentityEnabled(ff featureflag.FeatureFlagFetcher) bool {
+	return !ff.IsFeatureFlagEnabled(featureflag.SelfHosted) && ff.IsFeatureFlagEnabled(featureflag.ManagedWorkerIdentity)
 }
