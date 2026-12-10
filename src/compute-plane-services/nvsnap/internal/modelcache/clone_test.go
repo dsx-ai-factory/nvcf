@@ -108,3 +108,21 @@ func TestSeedWallTimeOnALargeSparseShard(t *testing.T) {
 	t.Logf("%d GiB sparse shard, filesystem type 0x%x: user-space copy+hash %s; seed (copy_file_range + verify) %s; seeded file allocates %d MiB",
 		gb, fs.Type, userCopy.Round(time.Millisecond), seed.Round(time.Millisecond), st.Blocks*512>>20)
 }
+
+// An error closing the seeded file fails the seed, as it does for the
+// plain copy: the filesystem may report a lost write only then.
+func TestCloneCheckedReportsACloseError(t *testing.T) {
+	saved := closeFile
+	t.Cleanup(func() { closeFile = saved })
+	boom := errors.New("close failed")
+	closeFile = func(f *os.File) error {
+		_ = saved(f)
+		return boom
+	}
+	s := &Store{Root: t.TempDir()}
+	harvest(t, s, "k1", modelTree(t))
+	gen, m, _ := s.Latest("k1")
+	if err := Seed(gen, m, t.TempDir()); !errors.Is(err, boom) {
+		t.Fatalf("seed with a failing close: %v, want the close error", err)
+	}
+}

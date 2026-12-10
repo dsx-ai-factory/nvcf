@@ -26,15 +26,23 @@ import (
 // copyRange is copy_file_range; a test replaces it.
 var copyRange = unix.CopyFileRange
 
+// closeFile closes a seeded file; a test replaces it.
+var closeFile = (*os.File).Close
+
 // cloneChecked writes src to the new file out, by copy_file_range when the
 // kernel offers it and a plain copy otherwise, and checks out holds e's
-// size and sha256.
-func cloneChecked(src *os.File, out string, e Entry) error {
+// size and sha256. An error closing out (a write the filesystem reports
+// only then, as NFS can) fails the copy, as for the plain copy.
+func cloneChecked(src *os.File, out string, e Entry) (err error) {
 	f, err := os.OpenFile(out, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		if cerr := closeFile(f); err == nil {
+			err = cerr
+		}
+	}()
 	n, err := copyRanges(src, f, e.Size+1)
 	if err != nil {
 		return err
