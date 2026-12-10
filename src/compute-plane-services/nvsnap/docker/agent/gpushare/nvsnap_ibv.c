@@ -49,7 +49,6 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
-#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -147,13 +146,11 @@ struct vctx {
     struct ibv_context *real;
     unsigned gen;                   /* changes whenever real does */
     /* Copies (dup) of real's command and event files, held while real is
-     * open: a number is NCCL's file only while it is still the file these
-     * hold (nvsnap_ibv_fds). -1: none. pin_st: the file each was when
-     * made; mark: the byte this library read-locks on each copy's open
-     * file, -1 if it could not (see pin_ours). */
+     * open: a number is NCCL's file only while kcmp says it is still the
+     * open file these hold (nvsnap_ibv_fds). -1: none (see pin_files).
+     * pin_st: the file each was when made. */
     int pin[2];
     struct stat pin_st[2];
-    long long mark[2];
     int wake;                       /* eventfd: wakes the async event wait */
     struct vgid *gids; int n_gids;
     struct vport *ports; int n_ports;
@@ -242,106 +239,53 @@ static int same_record(int fd, const struct stat *st)
            (now.st_mode & S_IFMT) == (st->st_mode & S_IFMT) && now.st_rdev == st->st_rdev;
 }
 
-/* Whether fd's open file holds this library's mark: the read lock (an OFD
- * lock, owned by the open file, not by a number or the process) on byte
- * off of the file st was. /proc/self/fdinfo lists only the locks of fd's
- * own open file: another open of that file, or an epoll at the number,
- * has none (every dup of the marked open file has it). 1 marked, 0 not,
- * -1 cannot tell (fdinfo cannot be opened: EMFILE, no /proc). Raw system
- * calls (callers hold omu: no interposed libc), and bounded: the lock lines
- * follow the four header lines, before anything the file's type adds (an
- * epoll's watches, say), which is never read. */
-static int has_mark(int fd, const struct stat *st, long long off)
-{
-    char p[64], buf[512], line[256], tail[96];
-    snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", fd);
-    if (fd < 0 || syscall(SYS_fcntl, fd, F_GETFD) < 0) return 0;  /* closed */
-    int f = (int)syscall(SYS_openat, AT_FDCWD, p, O_RDONLY | O_CLOEXEC), found = 0, done = 0;
-    if (f < 0) return -1;
-    int tl = snprintf(tail, sizeof(tail), " %02x:%02x:%lu %lld %lld", major(st->st_dev), minor(st->st_dev),
-                      (unsigned long)st->st_ino, off, off);
-    size_t ll = 0;
-    ssize_t k = 0;
-    while (!found && !done && (k = syscall(SYS_read, f, buf, sizeof(buf))) > 0)
-        for (ssize_t i = 0; i < k && !found && !done; i++) {
-            if (buf[i] != '\n') { if (ll < sizeof(line) - 1) line[ll++] = buf[i]; continue; }
-            line[ll] = 0;
-            if (strncmp(line, "lock:", 5))
-                done = strncmp(line, "pos:", 4) && strncmp(line, "flags:", 6) && strncmp(line, "mnt_id:", 7) &&
-                       strncmp(line, "ino:", 4);
-            else
-                found = ll > (size_t)tl && !strcmp(line + ll - tl, tail) && strstr(line, "OFDLCK") != NULL;
-            ll = 0;
-        }
-    syscall(SYS_close, f);
-    return found ? 1 : done || k == 0 ? 0 : -1;  /* a failed read: cannot tell */
-}
+/* A copy of NCCL's file this library could not prove its own once
+ * (unpin_files), or one of NCCL's numbers found not NCCL's file
+ * (foreign_files): from then on no capture of this process goes ahead
+ * (foreign_files, nvsnap_ibv_fds), for its life. Proof once lost is never
+ * regained: the app may hold a file the library took for its own. */
+static int tainted;
 
-/* Hold a copy of each file c->real has open (see vctx.pin). Without one
- * (EMFILE, say), that file is never listed as NCCL's: the pauses and the
- * quiesce count it, and refuse. Each copy's open file is marked (has_mark)
- * on a byte no other copy uses; the event file is an anonymous inode every
- * process on the host shares, so another's write lock there can refuse a
- * byte: a few others are tried. */
+/* Hold a copy of each file c->real has open (see vctx.pin), proven by kcmp
+ * as it is made. Without one (EMFILE; or kcmp denied, when no copy is made
+ * at all, so none can be left unproven and leak), that file is never
+ * listed as NCCL's: the pauses and the quiesce count it, and refuse. */
 static void pin_files(struct vctx *c)
 {
-    static long long next;
     int fd[2] = { c->real->cmd_fd, c->real->async_fd };
     for (int j = 0; j < 2; j++) {
         struct stat st = { 0 };
         /* Never 0, 1 or 2: in a process that closed them, a copy there
          * would take the shim's log (stderr) and the app's dup2 onto them. */
         c->pin[j] = fd[j] < 0 ? -1 : fcntl(fd[j], F_DUPFD_CLOEXEC, 3);
-        if (c->pin[j] >= 0 && fstat(c->pin[j], &st)) close(c->pin[j]), c->pin[j] = -1;  /* just made: ours */
+        if (c->pin[j] >= 0 && (fstat(c->pin[j], &st) || same_file(fd[j], c->pin[j]) != 1))
+            close(c->pin[j]), c->pin[j] = -1;  /* just made: ours */
         if (fd[j] >= 0 && c->pin[j] < 0)
-            logf_("%s: cannot hold a copy of file %d (%s): the capture checks will count it", c->dev.name, fd[j],
-                  strerror(errno));
+            logf_("%s: no proven copy of file %d (fd table full, or kcmp denied): the capture checks will count it",
+                  c->dev.name, fd[j]);
         c->pin_st[j] = st;
-        c->mark[j] = -1;
-        for (int t = 0; c->pin[j] >= 0 && c->mark[j] < 0 && t < 4; t++) {
-            long long off = (0x6e76736eLL << 32) + (__atomic_fetch_add(&next, 1, __ATOMIC_SEQ_CST) << 8);
-            struct flock l = { .l_type = F_RDLCK, .l_whence = SEEK_SET, .l_start = off, .l_len = 1 };
-            if (fcntl(c->pin[j], F_OFD_SETLK, &l)) {
-                if (errno != EAGAIN) break;
-                continue;
-            }
-            /* -1 (fdinfo cannot be opened now, EMFILE): kept; each check
-             * reads it again, and cannot tell falls back to kcmp. */
-            if (has_mark(c->pin[j], &st, off) != 0) c->mark[j] = off;
-            else break;
-        }
-        if (c->pin[j] >= 0 && c->mark[j] < 0)
-            logf_("%s: cannot mark the copy of file %d: it is proven by kcmp alone", c->dev.name, fd[j]);
     }
 }
 
-/* 1 when fd is the open file c->pin[j] holds, not only the same number or
- * inode: by the mark, or, without one or when fdinfo cannot be read, by
- * kcmp. */
+/* 1 when fd is the open file c->pin[j] holds, by kcmp, not only the same
+ * number or inode. */
 static int same_open(struct vctx *c, int j, int fd)
 {
-    if (!same_record(fd, &c->pin_st[j])) return 0;
-    int m = c->mark[j] >= 0 ? has_mark(fd, &c->pin_st[j], c->mark[j]) : -1;
-    return m >= 0 ? m : same_file(fd, c->pin[j]) == 1;
+    return same_record(fd, &c->pin_st[j]) && same_file(fd, c->pin[j]) == 1;
 }
 
-/* 1 while c->pin[j] is still the copy pin_files made (invariant 9): the
- * app may have closed it and got the number back for its own file (an
- * epoll, another open of the device). The file it was made from
- * (same_record), and the open file pin_files marked; without a mark, the
- * open file NCCL's number still holds (kcmp). Unproven is not ours
- * (invariant 8; the copy is left open). */
+/* 1 while c->pin[j] is still the copy pin_files made and NCCL's number is
+ * still the open file it holds (invariant 9): the app may have closed
+ * either and got the number back for its own file (an epoll, another
+ * open of the device, a dup). The copy is close-on-exec (dup and dup2
+ * clear it, so the app's dup of NCCL's file at the copy's number is not
+ * the copy), its record matches, and kcmp says NCCL's number is the same
+ * open file. Unproven is not ours (invariant 8; the copy is left open). */
 static int pin_ours(struct vctx *c, int j)
 {
     int fd = c->real ? (j ? c->real->async_fd : c->real->cmd_fd) : -1;
-    /* Made close-on-exec; dup and dup2 clear it: the app's dup of NCCL's
-     * file at the copy's number carries the mark too, but not the flag. */
     int fl = c->pin[j] < 0 ? -1 : (int)syscall(SYS_fcntl, c->pin[j], F_GETFD);
-    if (fl < 0 || !(fl & FD_CLOEXEC) || !same_record(c->pin[j], &c->pin_st[j])) return 0;
-    int m = c->mark[j] >= 0 ? has_mark(c->pin[j], &c->pin_st[j], c->mark[j]) : -1;
-    /* Cannot tell from the copy: kcmp of the copy itself against NCCL's
-     * number (never NCCL's mark alone: it says nothing of the copy). */
-    return m >= 0 ? m : same_record(fd, &c->pin_st[j]) && same_file(fd, c->pin[j]) == 1;
+    return fl >= 0 && (fl & FD_CLOEXEC) && same_record(c->pin[j], &c->pin_st[j]) && same_open(c, j, fd);
 }
 
 /* Before real's files are closed (pin_ours compares with them): the
@@ -352,9 +296,12 @@ static void unpin_files(struct vctx *c)
     for (int j = 0; j < 2; j++) {
         if (c->pin[j] < 0) continue;
         if (pin_ours(c, j)) close(c->pin[j]);
-        else
+        else {
+            __atomic_store_n(&tainted, 1, __ATOMIC_SEQ_CST);
             logf_("%s: file %d is not this library's copy of NCCL's file any more (closed and reused behind it), "
-                  "or cannot be proven its copy (no mark, kcmp denied): left open", c->dev.name, c->pin[j]);
+                  "or cannot be proven its copy (kcmp denied): left open; no capture of this process goes ahead",
+                  c->dev.name, c->pin[j]);
+        }
         c->pin[j] = -1;
     }
 }
@@ -1424,12 +1371,16 @@ static int foreign_files(char *reply, size_t n)
     for (int i = 0; i < n_ctxs; i++) {
         struct vctx *c = ctxs[i];
         int fd[2] = { c->real ? c->real->cmd_fd : -1, c->real ? c->real->async_fd : -1 };
-        for (int j = 0; j < 2; j++) bad += fd[j] >= 0 && !(pin_ours(c, j) && same_open(c, j, fd[j]));
+        for (int j = 0; j < 2; j++) bad += fd[j] >= 0 && !pin_ours(c, j);
     }
     if (bad)
         snprintf(reply, n, "err %d of NCCL's RDMA file number(s) are not NCCL's file any more, or cannot be told "
                  "(closed and reused behind NCCL's verbs library, or kcmp denied): nothing released", bad);
-    return bad ? -1 : 0;
+    else if (__atomic_load_n(&tainted, __ATOMIC_SEQ_CST))
+        snprintf(reply, n, "err fd-identity-unavailable: NCCL's RDMA files were replaced behind its verbs library "
+                 "once: this process is never captured (nothing released)");
+    if (bad) __atomic_store_n(&tainted, 1, __ATOMIC_SEQ_CST);
+    return bad || __atomic_load_n(&tainted, __ATOMIC_SEQ_CST) ? -1 : 0;
 }
 
 /* Destroy every real object (gpushare "release", after quiesce). After
@@ -2161,17 +2112,19 @@ EXPORT int nvsnap_ibv_doom_if_fenced(void)
  * library made (pin_ours): one closed behind this library and reused by
  * another file (another verbs device, say), or a copy whose number the app
  * got back for its own file, is left out, so the checks count it and
- * refuse. */
+ * refuse. fds may be NULL with max 0, to ask how many. -1 once tainted:
+ * no list may be taken for NCCL's. */
 EXPORT int nvsnap_ibv_fds(int *fds, int max)
 {
     int k = 0;
+    if (__atomic_load_n(&tainted, __ATOMIC_SEQ_CST)) return -1;
     pthread_mutex_lock(&omu);
     for (int i = 0; i < n_ctxs; i++) {
         struct vctx *c = ctxs[i];
         if (!c->real) continue;
         int fd[2] = { c->real->cmd_fd, c->real->async_fd };
         for (int j = 0; j < 2; j++) {
-            if (!pin_ours(c, j) || !same_open(c, j, fd[j])) continue;
+            if (!pin_ours(c, j)) continue;
             if (k < max) fds[k] = fd[j];
             k++;
             if (k < max) fds[k] = c->pin[j];

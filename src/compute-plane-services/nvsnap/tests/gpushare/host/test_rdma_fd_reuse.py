@@ -14,9 +14,10 @@ the file it opened there, so the check counts the other file and the
 capture is refused before anything is released. The library's own copy of
 each file (the pin it compares with) is a number too: the app can close it
 and get the number back for a socket. The library closes a pin only while
-it is still the file it made (st_dev and st_ino, and kcmp against NCCL's
-file), and "release" refuses before closing anything when a number is not
-NCCL's file any more.
+kcmp proves it is still the open file NCCL's number holds (and it is still
+close-on-exec, of the same file), and "release" refuses before closing
+anything when a number is not NCCL's file any more. A copy it cannot prove
+once taints the process: no later capture goes ahead.
 
 No NIC and no root: the real libnvsnap_ibv runs over test_ibv.py's fake
 libibverbs, whose device file is a file in a temporary directory that
@@ -39,10 +40,8 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
   * after a close_range over everything the device opened, with the app's
     live sockets at the library's old numbers, ibv_close_device closes
     none of them;
-  * gpushare's list of NCCL's files is a fixed table (64 entries, 16
-    devices): with 16 contexts mx-pause and "quiesce" pass on NCCL's files
-    alone; with 17 the list does not fit, and they refuse, with nothing
-    released;
+  * gpushare's list of NCCL's files is as long as the library's: 16, 17
+    and 24 contexts pass mx-pause and "quiesce" on NCCL's files alone;
   * with kcmp denied (a seccomp filter, as RuntimeDefault denies it),
     mx-pause and "quiesce" refuse before anything is released, named
     "fd-identity-unavailable", and the export checks (this process's own
@@ -50,9 +49,17 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
     closed with the same name instead of taking "different file";
   * with kcmp denied, the app's own open of the device at the number of
     the library's copy is left open when NCCL closes its device;
-  * with kcmp denied, ten open/close cycles of NCCL's device leave no
-    file behind: the library proves its copies by its own lock on their
-    open file;
+  * with kcmp denied from the start, ten open/close cycles of NCCL's
+    device leave no file behind, nor does a close with the fd table full:
+    the library makes no copy it cannot prove;
+  * once a copy could not be proven, every later mx-pause, "quiesce" and
+    nixl-pause refuses, named, before anything stops, even after NCCL
+    opens its device again;
+  * another process's NCCL file, received by SCM_RIGHTS into the numbers
+    close_range freed: quiesce refuses and the files stay open; received
+    MSG_CMSG_CLOEXEC, it cannot be told from NCCL's (a known limit, pinned
+    as it is: "release" closes it, then dooms the process on the RDMA
+    left);
   * an epoll at the number of the library's copy of NCCL's event file (an
     anonymous inode with the same st_dev/st_ino) is never closed;
   * NCCL's device file and the library's copy both replaced by sockets
@@ -61,7 +68,7 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
   * the library's copies never take 0, 1 or 2 (a process that closed
     them before "load" re-opens NCCL's devices);
   * end to end, nixl-pause in a vLLM worker refuses the reused number and
-    passes with NCCL's files alone.
+    passes with NCCL's files alone, with 17 devices too.
 
 Run: python3 -I tests/gpushare/host/test_rdma_fd_reuse.py
 (IBV_INC names the directory with infiniband/verbs.h; default /usr/include.
@@ -115,6 +122,9 @@ PROBE = r"""
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/resource.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 
 /* As a seccomp profile that denies kcmp (RuntimeDefault without
  * CAP_SYS_PTRACE): EPERM. */
@@ -300,6 +310,8 @@ int main(int argc, char **argv)
     if (!strcmp(c, "export")) return exports(0);
     if (!strcmp(c, "export-denied")) return exports(1);
     char before[MAX_FDS], made[MAX_FDS];
+    /* As a seccomp profile does from the start (deniedcycle, deniedemfile). */
+    if (!strcmp(c, "deniedcycle") || !strcmp(c, "deniedemfile")) deny_kcmp();
     int base_fds = count_fds();  /* before any context (deniedcycle) */
     fd_kinds(before);
     int many = !strncmp(c, "many:", 5) ? atoi(c + 5) : 1;
@@ -313,7 +325,8 @@ int main(int argc, char **argv)
     int (*live)(void) = fk ? (int (*)(void))dlsym(fk, "fake_open_contexts") : NULL;
     if (!live) return 4;
     int nccl = nccl_dev_fd(fds);
-    if (nccl < 0) return 5;
+    /* kcmp denied from the start: the library lists nothing. */
+    if (nccl < 0 && strcmp(c, "deniedcycle") && strcmp(c, "deniedemfile")) return 5;
     if (!strcmp(c, "lowstdio")) {
         /* "release", then the process closes 0, 1 and 2 (a daemonized
          * worker), then "load" opens NCCL's device again: the library's
@@ -330,7 +343,77 @@ int main(int argc, char **argv)
         return k < 2 ? 5 : low ? 40 : 0;
     }
     int sock = -1;  /* sockreuse, pinsock: the app's socket */
-    if (!strcmp(c, "reuse")) {
+    if (!strcmp(c, "peer")) {
+        /* Another process's NCCL, through its own copy of the library:
+         * sends its device file and the library's copy of it (one open
+         * file) to PEER_FD, then waits for a byte back. */
+        int s = atoi(getenv("PEER_FD")), v[MAX_FDS], k = fds(v, MAX_FDS);
+        char b = 0, cm[CMSG_SPACE(2 * sizeof(int))] = { 0 };
+        struct iovec io = { &b, 1 };
+        struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = cm, .msg_controllen = sizeof(cm) };
+        struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+        if (k < 2) return 5;
+        h->cmsg_level = SOL_SOCKET, h->cmsg_type = SCM_RIGHTS, h->cmsg_len = CMSG_LEN(2 * sizeof(int));
+        memcpy(CMSG_DATA(h), v, 2 * sizeof(int));
+        return sendmsg(s, &m, 0) == 1 && read(s, &b, 1) == 1 ? 0 : 6;
+    }
+    if (!strcmp(c, "scm") || !strcmp(c, "scmcloexec")) {
+        /* NCCL's device file and the library's copy of it are freed by
+         * close_range, and another process (its own library, the same
+         * device) sends its device file and its copy (one open file) by
+         * SCM_RIGHTS into those numbers: close-on-exec with "scmcloexec"
+         * (MSG_CMSG_CLOEXEC). A mapping of NCCL's device stands for RDMA
+         * that closing the numbers leaves. Prints whether quiesce and
+         * "release" passed, whether the process is doomed, and how many
+         * of the two received numbers are still open. */
+        int cx = !strcmp(c, "scmcloexec"), pin = nth_dev_fd(fds, 1), sv[2], got[2];
+        void *map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, nccl, 0);
+        if (pin < 0 || map == MAP_FAILED || socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 6;
+        pid_t pid = fork();
+        if (!pid) {
+            char a[16];
+            snprintf(a, sizeof(a), "%d", sv[1]);
+            setenv("PEER_FD", a, 1);
+            execv(argv[0], (char *[]){ argv[0], "peer", argv[2], argv[3], NULL });
+            _exit(9);
+        }
+        close(sv[1]);
+        if (pid < 0 || syscall(SYS_close_range, nccl, nccl, 0) || syscall(SYS_close_range, pin, pin, 0)) return 6;
+        char b, cm[CMSG_SPACE(2 * sizeof(int))];
+        struct iovec io = { &b, 1 };
+        struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1, .msg_control = cm, .msg_controllen = sizeof(cm) };
+        if (recvmsg(sv[0], &m, cx ? MSG_CMSG_CLOEXEC : 0) != 1 || !CMSG_FIRSTHDR(&m)) return 6;
+        memcpy(got, CMSG_DATA(CMSG_FIRSTHDR(&m)), sizeof(got));
+        int at[2] = { nccl, pin };
+        for (int i = 0; i < 2; i++)
+            if (got[i] != at[i] && (dup3(got[i], at[i], cx ? O_CLOEXEC : 0) != at[i] || close(got[i]))) return 6;
+        char rep[GPUSHARE_REPLY_MAX];
+        do_quiesce(rep, sizeof(rep));
+        int qok = !strcmp(rep, "ok quiesced"), rok = -1;
+        if (qok) do_release(rep, sizeof(rep), NULL), rok = !strncmp(rep, "ok", 2);
+        printf("quiesce_ok=%d release_ok=%d doomed=%d received_live=%d\n", qok, rok, ibv_doomed_here,
+               (fcntl(nccl, F_GETFD) >= 0) + (fcntl(pin, F_GETFD) >= 0));
+        if (write(sv[0], "x", 1) != 1 || waitpid(pid, NULL, 0) != pid) return 6;
+        return 0;
+    }
+    if (!strcmp(c, "deniedemfile")) {
+        /* kcmp denied from the start, and the fd table full when NCCL
+         * closes its device: no file of the library's may be left. */
+        int fill[16], nf = fill_fds(fill, 16);
+        int r = closedev(ctx);
+        for (int i = 0; i < nf; i++) close(fill[i]);
+        printf("close_ok=%d leaked=%d rdma_open=%d\n", !r, count_fds() - base_fds, rdma_open());
+        return 0;
+    }
+    if (!strcmp(c, "taint")) {
+        /* The app's dup of NCCL's file takes the number of the library's
+         * copy (dupat): unproven, left open. The app then closes its dup,
+         * and NCCL opens its device again: every later check below. */
+        int pin = nth_dev_fd(fds, 1);
+        if (pin < 0) return 5;
+        close(pin);
+        if (dup(nccl) != pin || closedev(ctx) || close(pin) || !(ctx = opendev(l[0]))) return 5;
+    } else if (!strcmp(c, "reuse")) {
         close(nccl);  /* behind the library's back */
         open_at(nccl);
     } else if (!strcmp(c, "closed")) {
@@ -519,12 +602,21 @@ lib = ctypes.CDLL(os.environ["SHIM"], mode=os.RTLD_NOLOAD)
 lib.ibv_get_device_list.restype = ctypes.POINTER(ctypes.c_void_p)
 lib.ibv_open_device.restype = ctypes.c_void_p
 lib.ibv_open_device.argtypes = [ctypes.c_void_p]
-ctx = lib.ibv_open_device(lib.ibv_get_device_list(None)[0])
-assert ctx
+for _ in range(int(os.environ.get("MANY", "1"))):
+    ctx = lib.ibv_open_device(lib.ibv_get_device_list(None)[0])
+    assert ctx
 dev = os.path.join(os.environ["IBDIR"], "uverbs0")
 a = (ctypes.c_int * 128)()
 k = lib.nvsnap_ibv_fds(a, 128)
 nccl = [f for f in a[:k] if os.readlink("/proc/self/fd/%d" % f) == dev][0]
+if os.environ.get("TAINT"):  # the app's dup at the library's copy (unproven), then NCCL reopens
+    pin = [f for f in a[:k] if os.readlink("/proc/self/fd/%d" % f) == dev][1]
+    os.close(pin)
+    os.dup2(nccl, pin)  # inheritable, as C's dup: not close-on-exec
+    lib.ibv_close_device.argtypes = [ctypes.c_void_p]
+    assert lib.ibv_close_device(ctypes.c_void_p(ctx)) == 0
+    os.close(pin)
+    assert lib.ibv_open_device(lib.ibv_get_device_list(None)[0])
 if os.environ.get("REUSE"):
     os.close(nccl)
     f = os.open(dev, os.O_RDWR)
@@ -656,43 +748,42 @@ class RdmaFdReuse(unittest.TestCase):
         self.assertEqual(out["app_file_live"], "1", "ibv_close_device closed the app's file: %s" % out)
 
     def test_kcmp_denied_open_close_cycles_leave_no_file(self):
-        # With kcmp denied, every ibv_close_device left the library's two
-        # copies open (unproven): ten cycles leaked 20 files and kept each
-        # device context alive. The copy is proven by the library's own
-        # mark on its open file, not by kcmp (invariants 7, 8).
+        # With kcmp denied (from the start, as a seccomp profile does),
+        # every ibv_close_device left the library's two copies open
+        # (unproven): ten cycles leaked 20 files and kept each device
+        # context alive. No copy is made that kcmp cannot prove, so none
+        # is left (invariants 7, 8).
         out = self.probe("deniedcycle")
         self.assertEqual((out["leaked"], out["devices_open"], out["rdma_open"]), ("0", "0", "0"),
                          "not back to the baseline fd count: %s" % out)
         self.assertEqual(out["quiesce_rdma"], "0", "quiesce counted foreign RDMA files: %s" % out)
 
     def test_full_fd_table_at_close_still_closes_the_copies(self):
-        # With the fd table full, fdinfo cannot be opened to read the mark:
-        # before, the copies were taken for not ours and leaked (keeping the
-        # device context alive). Cannot tell falls back to kcmp.
+        # With the fd table full, the copies are still proven (kcmp needs
+        # no free fd) and closed, and the device context goes.
         out = self.probe("emfileclose")
         self.assertEqual((out["rdma_left"], out["devices_open"]), ("0", "0"), out)
 
     def test_full_fd_table_between_quiesce_and_release_does_not_doom(self):
         # The same between quiesce and "release": the release must neither
-        # doom the process nor leave the copies open (before, both copies
-        # were taken for not ours and leaked).
+        # doom the process nor leave the copies open.
         out = self.probe("emfilerelease")
         self.assertEqual((out["fence_ok"], out["suspend_ok"], out["doomed"]), ("1", "1", "0"), out)
         self.assertEqual((out["rdma_left"], out["devices_open"]), ("0", "0"), out)
 
     def test_apps_dup_at_the_copys_number_is_never_closed(self):
         # Hostile app: it closes the library's copy and dups NCCL's file,
-        # getting the copy's number: the same open file, so the mark (and
-        # kcmp) match. The copy was made close-on-exec and dup clears it:
+        # getting the copy's number: the same open file, so kcmp matches.
+        # The copy was made close-on-exec and dup clears it:
         # before, ibv_close_device closed the app's fd (invariant 8).
         out = self.probe("dupat")
         self.assertEqual(out["app_dup_live"], "1", "ibv_close_device closed the app's dup: %s" % out)
 
     def test_apps_cloexec_reopen_at_the_copys_number_is_never_closed(self):
         # The app's own close-on-exec open of the same device at the copy's
-        # number passes the record and the flag: only the mark tells it is
-        # not the library's open file (a check that trusted the record
-        # would close it).
+        # number passes the record and the flag: only kcmp tells it is not
+        # the library's open file (a check that trusted the record would
+        # close it).
         out = self.probe("reopencloexec")
         self.assertEqual(out["app_file_live"], "1", "ibv_close_device closed the app's file: %s" % out)
 
@@ -733,15 +824,54 @@ class RdmaFdReuse(unittest.TestCase):
         self.assertGreaterEqual(int(out["sockets"]), 1, out)
         self.assertEqual(out["sockets_live"], out["sockets"], "ibv_close_device closed the app's sockets: %s" % out)
 
-    def test_nccl_list_is_a_fixed_table_that_refuses_when_full(self):
-        # gpushare's list of NCCL's files holds 64 entries (4 per device:
-        # 2 files, the library's copy of each). 16 devices fit and pass;
-        # 17 do not fit, and the checks count every file and refuse, with
-        # nothing released (never a truncated list taken as complete).
-        out = self.probe("many:16")
-        self.assertEqual((out["pause_open"], out["mx_pause_ok"], out["quiesce_ok"]), ("0", "1", "1"), out)
-        out = self.probe("many:17")
-        self.assertEqual((out["mx_pause_ok"], out["quiesce_ok"], out["devices_open"]), ("0", "0", "17"), out)
+    def test_nccl_list_holds_any_number_of_devices(self):
+        # gpushare's list of NCCL's files was a fixed table of 64 entries
+        # (16 devices): with 17 the checks counted every file and refused.
+        # The list is as long as the library's (tenth-pass P2).
+        for k in ("16", "17", "24"):
+            out = self.probe("many:" + k)
+            self.assertEqual((out["pause_open"], out["mx_pause_ok"], out["quiesce_ok"], out["devices_open"]),
+                             ("0", "1", "1", k), out)
+
+    def test_kcmp_denied_full_fd_table_at_close_leaks_nothing(self):
+        # kcmp denied and the fd table full when NCCL closes its device:
+        # the library's copies could be proven neither by their mark
+        # (fdinfo needs a free fd) nor by kcmp, and both leaked
+        # (tenth-pass P2). With kcmp denied no copy is made at all.
+        out = self.probe("deniedemfile")
+        self.assertEqual((out["close_ok"], out["leaked"], out["rdma_open"]), ("1", "0", "0"), out)
+
+    def test_lost_proof_refuses_every_later_capture_named(self):
+        # Once a copy could not be proven (the app's dup at its number),
+        # proof is never regained: after the app closes its dup and NCCL
+        # opens its device again, mx-pause and quiesce still refuse, named,
+        # with nothing released. Before, both passed.
+        out = self.probe("taint")
+        self.assertEqual((out["mx_pause_ok"], out["mx_named"]), ("0", "1"), out)
+        self.assertEqual((out["quiesce_ok"], out["quiesce_named"], out["devices_open"]), ("0", "1", "1"), out)
+
+    def test_peer_files_received_into_nccls_numbers_refuse_and_stay_open(self):
+        # close_range frees NCCL's device file and the library's copy, and
+        # another process's NCCL file (one open file, sent with the peer
+        # library's copy) arrives by SCM_RIGHTS at both numbers. Received
+        # without MSG_CMSG_CLOEXEC, the copy's number is not close-on-exec:
+        # quiesce refuses, and both received files stay open.
+        out = self.probe("scm")
+        self.assertEqual((out["quiesce_ok"], out["doomed"], out["received_live"]), ("0", "0", "2"), out)
+
+    def test_known_limit_peer_files_received_cloexec(self):
+        # KNOWN LIMIT (docs/design/GPUSHARE.md): this pins today's
+        # behaviour, so that a fix shows up as a change here. The same, with
+        # the files received MSG_CMSG_CLOEXEC: the number and the copy hold
+        # one open file, close-on-exec, of NCCL's device, and nothing in the
+        # process can tell it from NCCL's own. Quiesce passes and "release"
+        # closes both received files. Its check after NCCL's verbs closed
+        # finds RDMA left (the mapping) and dooms the process instead of
+        # letting it run on, or be dumped, with it. Before, "release"
+        # passed and the process ran on.
+        out = self.probe("scmcloexec")
+        self.assertEqual((out["quiesce_ok"], out["release_ok"], out["doomed"]), ("1", "0", "1"), out)
+        self.assertEqual(out["received_live"], "0", "the known limit changed: %s" % out)
 
     def test_another_file_on_nccls_file_counts(self):
         out = self.probe("dup")
@@ -769,6 +899,26 @@ class RdmaFdReuse(unittest.TestCase):
         p = self.nixl_pause()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("released on 1 worker(s)", p.stdout)
+
+    def test_nixl_pause_passes_with_17_devices(self):
+        # 17 of NCCL's devices: the worker's list held 64 entries, so
+        # after the connector shut down every NCCL file counted, and the
+        # engine came back under a new id (tenth-pass P2).
+        p = self.nixl_pause(MANY="17")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("released on 1 worker(s)", p.stdout)
+
+    def test_nixl_pause_after_lost_proof_refuses_before_shutdown(self):
+        # NCCL's files cannot be listed once proof was lost: the pause
+        # refuses, named, before the connector shuts down, so the engine
+        # keeps its id. Before, it passed.
+        p = self.nixl_pause(TAINT="1")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("fd-identity-unavailable", p.stdout + p.stderr)
+        with open(os.path.join(self.tmp, "log." + self._testMethodName)) as f:
+            log = f.read()
+        self.assertNotIn("shutdown", log)
+        self.assertEqual([x for x in log.split("\n") if x.startswith("worker ") and x != "worker e0"], [], log)
 
     def test_nixl_pause_refuses_a_reused_number(self):
         p = self.nixl_pause(REUSE="1")
