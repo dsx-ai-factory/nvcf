@@ -587,9 +587,12 @@ of each and compares them with `kcmp`): a number NCCL's file had, reused by
 another file, fails the pause. The copy is a number too: the library uses
 or closes it only while it is still the file it made (`st_dev` and
 `st_ino`, and `kcmp` against NCCL's file; `nvsnap_ibv.c` `pin_ours`), and
-leaves a number the app got back open. "release" (`nvsnap_ibv_suspend`,
-`foreign_files`) refuses before it destroys anything when one of NCCL's
-numbers is not NCCL's file any more. The list of NCCL's files is a fixed
+leaves a number the app got back open, or one it cannot tell because
+`kcmp` is denied. `quiesce` (`nvsnap_ibv_fence`) and "release"
+(`nvsnap_ibv_suspend`) both refuse, before anything is fenced or
+destroyed, when one of NCCL's numbers is not NCCL's file any more
+(`foreign_files`): a refusal at "release" after the fence holds NCCL's
+calls for good, so `quiesce` catches it first. The list of NCCL's files is a fixed
 table in `gpushare.c` (`RDMA_MAX_OWN`, 64 entries, 4 per device): past
 16 devices it does not fit, and the checks count every file and refuse.
 An app that puts one other open file at both NCCL's number and the copy's
