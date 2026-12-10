@@ -54,6 +54,7 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
         args.secrets_path.take(),
         args.secrets_json_path.take(),
         args.oauth2_provider_host.take(),
+        args.allow_insecure_worker_auth,
     )?;
 
     let mut runtime_config = runtime_config_from_args(&args, proxy_transport)?;
@@ -347,8 +348,13 @@ pub(super) fn worker_auth_startup_from_args(
     secrets_path: Option<String>,
     secrets_json_path: Option<String>,
     oauth2_provider_host: Option<String>,
+    allow_insecure_worker_auth: bool,
 ) -> Result<Option<WorkerAuthStartup>> {
     let Some(endpoint) = endpoint else {
+        return Ok(None);
+    };
+    if !endpoint.starts_with("https://") && !allow_insecure_worker_auth {
+        bail!("worker authentication endpoint {} is not HTTPS. GrpcWorkerAuthenticator requires confidential server-authenticated transport. Pass --allow-insecure-worker-auth (or STARGATE_ALLOW_INSECURE_WORKER_AUTH=true) to override for development loopback use.", endpoint);
         return Ok(None);
     };
     let token_provider = if let Some(host) = oauth2_provider_host {
