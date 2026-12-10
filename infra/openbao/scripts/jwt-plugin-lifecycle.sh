@@ -4,20 +4,22 @@
 set -euo pipefail
 
 usage() {
-    echo 'Usage: jwt-plugin-lifecycle {image-check|wait-ready|bridge-preflight|deployment-preflight|status|preflight|pin-old|upgrade|rollback|verify|check-cleanup|cleanup}' >&2
+    echo 'Usage: jwt-plugin-lifecycle {image-check|wait-ready|bridge-preflight|deployment-preflight|status|preflight|pin-old|upgrade|rollback|rollback-previous|verify|check-cleanup|cleanup}' >&2
     echo 'Requires authenticated bao, jq, and JWT_VERSIONS_FILE when run outside the image.' >&2
     exit 1
 }
 [[ $# == 1 ]] || usage
 action=$1
 case "$action" in
-    image-check|wait-ready|bridge-preflight|deployment-preflight|status|preflight|pin-old|upgrade|rollback|verify|check-cleanup|cleanup) ;;
+    image-check|wait-ready|bridge-preflight|deployment-preflight|status|preflight|pin-old|upgrade|rollback|rollback-previous|verify|check-cleanup|cleanup) ;;
     *) usage ;;
 esac
 source "${JWT_VERSIONS_FILE:-/openbao/jwt-plugin-versions.env}"
 plugin=vault-plugin-secrets-jwt
 plugin_dir=${JWT_PLUGIN_DIR:-/openbao/plugins}
 old=$JWT_PLUGIN_OLD_VERSION
+# The last published target. Mounts may run it before upgrade and after rollback.
+previous=${JWT_PLUGIN_PREVIOUS_VERSION:-}
 target=$JWT_PLUGIN_TARGET_VERSION
 
 fail() { echo "JWT plugin lifecycle: $*" >&2; exit 1; }
@@ -28,6 +30,10 @@ local_target_sha=$(sha256sum "$target_binary" | awk '{print $1}')
 local_old_sha=""
 if [[ -x $plugin_dir/${plugin}-${old} ]]; then
     local_old_sha=$(sha256sum "$plugin_dir/${plugin}-${old}" | awk '{print $1}')
+fi
+local_previous_sha=""
+if [[ -n $previous && -x $plugin_dir/${plugin}-${previous} ]]; then
+    local_previous_sha=$(sha256sum "$plugin_dir/${plugin}-${previous}" | awk '{print $1}')
 fi
 
 catalog_sha() {
@@ -42,6 +48,10 @@ if [[ $action == image-check ]]; then
     config=${JWT_PLUGIN_CONFIG_DIR:-/openbao/plugin-config}/jwt.hcl
     [[ -r $config ]] || fail 'missing declarative plugin config'
     grep -Fq "$local_target_sha" "$config" || fail 'config does not contain target binary SHA'
+    if [[ -n $local_old_sha && -n $previous ]]; then
+        [[ -n $local_previous_sha ]] || fail "bridge image is missing the previous binary: $previous"
+        grep -Fq "$local_previous_sha" "$config" || fail 'config does not contain previous binary SHA'
+    fi
     echo 'Versioned JWT image is ready'
     exit 0
 fi
@@ -64,14 +74,16 @@ fi
 mounts=$(bao secrets list -detailed -format=json)
 jq -e 'type == "object" and all(.[]; type == "object" and (.type | type == "string"))' \
     <<< "$mounts" >/dev/null || fail 'invalid mount inventory'
-mounts=$(jq --arg plugin "$plugin" --arg oldsha "$local_old_sha" --arg targetsha "$local_target_sha" '
+mounts=$(jq --arg plugin "$plugin" --arg oldsha "$local_old_sha" --arg previoussha "$local_previous_sha" \
+    --arg targetsha "$local_target_sha" '
     if any(.[]; .type == "plugin" and
       ((.plugin_name // .options.plugin_name // .config.plugin_name // "") == ""))
     then error("unidentified external plugin mount") else . end |
     to_entries | map(select(.value.type == $plugin or
       (.value.plugin_name // .value.options.plugin_name // .value.config.plugin_name) == $plugin or
       .value.running_sha256 == $targetsha or
-      ($oldsha != "" and .value.running_sha256 == $oldsha)))' <<< "$mounts")
+      ($oldsha != "" and .value.running_sha256 == $oldsha) or
+      ($previoussha != "" and .value.running_sha256 == $previoussha)))' <<< "$mounts")
 if [[ $action == status ]]; then
     jq '.' <<< "$mounts"
     exit 0
@@ -81,18 +93,25 @@ if [[ $action == bridge-preflight ]]; then
     [[ -n $local_old_sha && -x $plugin_dir/$plugin ]] || fail 'bridge must retain the legacy binary'
     [[ $(sha256sum "$plugin_dir/$plugin" | awk '{print $1}') == "$local_old_sha" ]] ||
         fail 'legacy alias does not match the explicit old binary'
-    jq -e --arg old "$old" --arg target "$target" --arg oldsha "$local_old_sha" --arg targetsha "$local_target_sha" '
+    [[ -z $previous || -n $local_previous_sha ]] || fail "bridge must retain the previous binary: $previous"
+    jq -e --arg old "$old" --arg previous "$previous" --arg target "$target" --arg oldsha "$local_old_sha" \
+        --arg previoussha "$local_previous_sha" --arg targetsha "$local_target_sha" '
       all(.[]; (.value.plugin_version // "") as $configured |
         (.value.running_plugin_version // "") as $running |
-        ($configured == "" or $configured == $old or $configured == $target) and
+        ($configured == "" or $configured == $old or $configured == $target or
+         ($previous != "" and $configured == $previous)) and
         ((($running == "" or $running == $old) and .value.running_sha256 == $oldsha) or
+         ($previous != "" and $running == $previous and .value.running_sha256 == $previoussha) or
          ($running == $target and .value.running_sha256 == $targetsha)))' <<< "$mounts" >/dev/null ||
         fail 'bridge binary cannot serve the existing mount versions/digests'
-    for version in "" "$old" "$target"; do
+    versions=("" "$old" "$target")
+    [[ -z $previous ]] || versions+=("$previous")
+    for version in "${versions[@]}"; do
         if jq -e --arg version "$version" 'any(.[]; (.value.plugin_version // "") == $version or
             (.value.running_plugin_version // "") == $version)' <<< "$mounts" >/dev/null; then
             expected_sha=$local_old_sha
             [[ $version != "$target" ]] || expected_sha=$local_target_sha
+            [[ -z $previous || $version != "$previous" ]] || expected_sha=$local_previous_sha
             if [[ -z $version ]]; then
                 info=$(bao plugin info -format=json secret "$plugin")
                 jq -e --arg sha "$expected_sha" --arg command "$plugin" \
@@ -137,11 +156,14 @@ case "$action" in
     verify|check-cleanup|cleanup)
         verify_target
         if [[ $action == cleanup ]]; then
-            [[ ! -e $plugin_dir/${plugin}-${old} && ! -e $plugin_dir/$plugin ]] ||
+            if [[ -e $plugin_dir/${plugin}-${old} || -e $plugin_dir/$plugin ||
+                -n $previous && -e $plugin_dir/${plugin}-${previous} ]]; then
                 fail 'deploy the later target-only image/config on every member before cleanup'
+            fi
             # Run only after deploying target-only config on every member.
             # Never remove binaries from running containers; retire them in a later image.
             bao plugin deregister -version="$old" secret "$plugin"
+            [[ -z $previous ]] || bao plugin deregister -version="$previous" secret "$plugin"
             bao plugin deregister secret "$plugin"
         fi
         echo "JWT mounts are configured and running on $target"
@@ -153,6 +175,13 @@ old_sha=$(catalog_sha "$old") || fail "invalid or missing rollback catalog entry
 [[ -x $plugin_dir/${plugin}-${old} ]] || fail "missing rollback binary: $old"
 [[ $(sha256sum "$plugin_dir/${plugin}-${old}" | awk '{print $1}') == "$old_sha" ]] ||
     fail 'old binary does not match the catalog'
+previous_sha=""
+if [[ -n $local_previous_sha ]]; then
+    previous_sha=$(catalog_sha "$previous") || fail "invalid or missing previous catalog entry: $previous"
+    [[ $local_previous_sha == "$previous_sha" ]] || fail 'previous binary does not match the catalog'
+fi
+[[ $action != rollback-previous || -n $previous_sha ]] ||
+    fail "missing previous rollback binary: ${previous:-none declared}"
 if [[ $action == preflight || $action == pin-old ]]; then
     [[ -x $plugin_dir/$plugin ]] || fail 'bridge image is missing the unversioned binary'
     legacy_sha=$(sha256sum "$plugin_dir/$plugin" | awk '{print $1}')
@@ -171,20 +200,24 @@ fi
 # unversioned reloads, and unexpected versions fail closed.
 allow_unversioned=false
 [[ $action == preflight || $action == pin-old ]] && allow_unversioned=true
-jq -e --arg old "$old" --arg target "$target" --arg oldsha "$old_sha" \
-    --arg targetsha "$target_sha" --argjson unversioned "$allow_unversioned" '
+jq -e --arg old "$old" --arg previous "$previous" --arg target "$target" --arg oldsha "$old_sha" \
+    --arg previoussha "$previous_sha" --arg targetsha "$target_sha" \
+    --argjson unversioned "$allow_unversioned" '
   all(.[];
     (.value.plugin_version // "") as $configured |
     (.value.running_plugin_version // "") as $running |
-    ($configured == $old or $configured == $target or ($unversioned and $configured == "")) and
+    ($configured == $old or $configured == $target or
+     ($previoussha != "" and $configured == $previous) or ($unversioned and $configured == "")) and
     (($running == $old and .value.running_sha256 == $oldsha) or
      ($running == $target and .value.running_sha256 == $targetsha) or
+     ($previoussha != "" and $running == $previous and .value.running_sha256 == $previoussha) or
      ($unversioned and $running == "" and .value.running_sha256 == $oldsha)))' \
-    <<< "$mounts" >/dev/null || fail 'unexpected JWT mount version or digest; inspect status and complete the old-version reload first'
+    <<< "$mounts" >/dev/null || fail 'unexpected JWT mount version or digest; inspect status and complete the pending reload first'
 
 [[ $action != preflight ]] || { echo 'Bridge preflight passed'; exit 0; }
 destination=$target
 [[ $action == pin-old || $action == rollback ]] && destination=$old
+[[ $action == rollback-previous ]] && destination=$previous
 paths=$(jq -r --arg action "$action" --arg destination "$destination" '
     .[] | select(if $action == "pin-old" then (.value.plugin_version // "") == ""
       else .value.plugin_version != $destination end) | .key' <<< "$mounts")

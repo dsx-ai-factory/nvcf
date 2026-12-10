@@ -45,6 +45,7 @@ func SetupHTTPMetrics() error {
 
 		provider := newHTTPMeterProvider(exporter)
 		otel.SetMeterProvider(provider)
+		setupHTTPMetricsErr = setupRequestIDMetrics(provider.Meter("ai-api-gateway-service/middleware"))
 	})
 
 	return setupHTTPMetricsErr

@@ -308,6 +308,46 @@ func TestReplicateFromObjectStore_L2IdempotencyCheck(t *testing.T) {
 	})
 }
 
+// A bucket key that climbs out of its capture is refused before anything
+// is written, and nothing lands outside the cache.
+func TestReplicateFromObjectStore_RejectsKeyEscapingCapture(t *testing.T) {
+	base := t.TempDir()
+	cacheDir := filepath.Join(base, "cache")
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hash := "f00dcafe"
+	home := newFakeBucket("home")
+	m := checkpointstore.Manifest{Hash: hash, CaptureMethod: "rootfs", CaptureFormatVersion: checkpointstore.CaptureFormatVersion}
+	mj, _ := json.Marshal(m)
+	_ = home.Put(context.Background(), hash+"/manifest.json", bytes.NewReader(mj), int64(len(mj)))
+	_ = home.Put(context.Background(), hash+"/../../../escaped", bytes.NewReader([]byte("x")), 1)
+
+	local, err := checkpointstore.NewLocal(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := testAgent(t, cacheDir)
+	a.objectStoreHome = home
+	a.captureBackend = local
+	if err := a.ReplicateFromObjectStore(context.Background(), hash); err == nil {
+		t.Fatal("replicate must fail on a key that escapes the capture")
+	}
+	found := ""
+	_ = filepath.Walk(base, func(p string, info os.FileInfo, err error) error {
+		if err == nil && info.Name() == "escaped" {
+			found = p
+		}
+		return nil
+	})
+	if found != "" {
+		t.Fatalf("escaping key was written at %s", found)
+	}
+	if _, err := local.Stat(context.Background(), hash); err == nil {
+		t.Fatal("a refused pull must not commit the capture")
+	}
+}
+
 func TestReplicateFromObjectStore_NotFound(t *testing.T) {
 	cacheDir := t.TempDir()
 	local, _ := checkpointstore.NewLocal(cacheDir)
@@ -334,5 +374,32 @@ func mustWrite(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A symlink already in the staging tree, even one whose target does not
+// exist yet, is not followed when an object lands at its name.
+func TestDownloadOneObject_DoesNotFollowStagingSymlinks(t *testing.T) {
+	staging, outside := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(staging, "tree"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "new"), filepath.Join(staging, "tree", "x")); err != nil {
+		t.Fatal(err)
+	}
+	home := newFakeBucket("home")
+	_ = home.Put(context.Background(), "h/tree/x", bytes.NewReader([]byte("payload")), 7)
+	root, err := os.OpenRoot(staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+
+	a := testAgent(t, staging)
+	if err := a.downloadOneObject(context.Background(), home, "h/tree/x", root, filepath.Join("tree", "x")); err == nil {
+		t.Fatal("download must not write through a symlink in staging")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "new")); err == nil {
+		t.Fatal("the object was written outside staging")
 	}
 }

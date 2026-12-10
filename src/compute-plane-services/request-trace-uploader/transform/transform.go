@@ -63,6 +63,9 @@ type Config struct {
 	Redact bool
 	// Suppression lists the suppression rules. No rules turns it off.
 	Suppression suppress.Config
+	// Media keeps media an outside check covers instead of redacting it.
+	// Nil redacts all media.
+	Media *MediaConfig `json:",omitempty"`
 }
 
 // DefaultConfig returns the defaults: redaction on, no suppression rules.
@@ -89,6 +92,11 @@ func (c Config) Validate() error {
 	if err := c.Suppression.Validate(); err != nil {
 		return fmt.Errorf("suppression: %w", err)
 	}
+	if c.Media != nil {
+		if err := c.Media.validate(c); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -113,6 +121,8 @@ type Record struct {
 	Suppression suppress.Outcome
 	// RedactedParts counts media parts replaced in this record.
 	RedactedParts int
+	// KeptParts counts media parts kept in this record.
+	KeptParts int
 }
 
 // Writer turns records into a backend's transport format.
@@ -152,6 +162,14 @@ type Result struct {
 	HeaderPresent int
 	// RedactedParts counts media parts replaced.
 	RedactedParts int
+	// KeptParts counts media parts kept.
+	KeptParts int
+	// MediaDecisions counts media occurrences by outcome, modality and
+	// reason when media keeping is on.
+	MediaDecisions map[redact.Decision]int
+	// MediaDone holds each decided record's MediaDecision.Done, in record
+	// order, for the caller to run once the segment is recorded as prepared.
+	MediaDone []func()
 	// Unparseable counts lines that are not valid JSON in UTF-8.
 	Unparseable int
 	// LineTooLong counts lines over RawLineMax.
@@ -205,6 +223,7 @@ type Preparer struct {
 	cfg    Config
 	opts   Options
 	engine *suppress.Engine
+	keep   redact.KeepOptions
 }
 
 // Options tunes how a Preparer runs. They never change what it writes, so
@@ -229,7 +248,11 @@ func NewWithOptions(cfg Config, opts Options) (*Preparer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Preparer{cfg: cfg, opts: opts, engine: engine}, nil
+	p := &Preparer{cfg: cfg, opts: opts, engine: engine}
+	if cfg.Media != nil {
+		p.keep = cfg.Media.keepOptions()
+	}
+	return p, nil
 }
 
 // SuppressionActive reports whether any suppression rule is configured.
@@ -239,7 +262,9 @@ func (p *Preparer) SuppressionActive() bool { return p.engine.Active() }
 // of rejected lines go to rejects, which may be nil; they can hold user data
 // and must stay local. The writer is closed when records were written and
 // the segment is not quarantined, and aborted otherwise. An error means the
-// segment was not prepared and can be retried.
+// segment was not prepared and can be retried. With media keeping, an error
+// that is ErrHold means a record's media decision is not ready yet; ctx
+// marked WithDraining asks the decider not to hold.
 func (p *Preparer) Prepare(ctx context.Context, path string, w Writer, rejects io.Writer) (result Result, err error) {
 	if rejects == nil {
 		rejects = io.Discard
@@ -263,6 +288,7 @@ func (p *Preparer) Prepare(ctx context.Context, path string, w Writer, rejects i
 		}
 	}()
 
+	draining := isDraining(ctx)
 	for lines.Next() {
 		if err := ctx.Err(); err != nil {
 			return result, errors.Join(err, w.Abort())
@@ -282,7 +308,10 @@ func (p *Preparer) Prepare(ctx context.Context, path string, w Writer, rejects i
 			result.UnsupportedVersion++
 			continue
 		}
-		out, ok := p.transform(value, line, &result)
+		out, ok, hold := p.transform(value, line, &result, draining)
+		if hold != nil {
+			return result, errors.Join(hold, w.Abort())
+		}
 		if !ok {
 			continue
 		}
@@ -299,6 +328,7 @@ func (p *Preparer) Prepare(ctx context.Context, path string, w Writer, rejects i
 		}
 		result.Written++
 		result.RedactedParts += out.RedactedParts
+		result.KeptParts += out.KeptParts
 	}
 	if err := lines.Err(); err != nil {
 		return result, errors.Join(err, w.Abort())
@@ -350,15 +380,15 @@ func (c contextWriter) Write(p []byte) (int, error) {
 // redacted too: it keeps no body, but its copied fields could still hold
 // media. The record is re-serialized only when something changed, so other
 // records keep their source bytes.
-func (p *Preparer) transform(value *jsonvalue.Value, line []byte, result *Result) (Record, bool) {
-	out, ok := p.apply(value, line, result)
+func (p *Preparer) transform(value *jsonvalue.Value, line []byte, result *Result, draining bool) (Record, bool, *HoldError) {
+	out, ok, hold := p.apply(value, line, result, draining)
 	if ok {
 		out.Headers = cloneAll(suppress.HeaderSets(suppress.EventOf(out.Value)))
 	}
-	return out, ok
+	return out, ok, hold
 }
 
-func (p *Preparer) apply(value *jsonvalue.Value, line []byte, result *Result) (Record, bool) {
+func (p *Preparer) apply(value *jsonvalue.Value, line []byte, result *Result, draining bool) (Record, bool, *HoldError) {
 	event := suppress.EventOf(value)
 	out := Record{
 		CarriesPayload: suppress.CarriesPayload(event),
@@ -401,10 +431,10 @@ func (p *Preparer) apply(value *jsonvalue.Value, line []byte, result *Result) (R
 				result.HeaderlessDropped = map[string]int{}
 			}
 			result.HeaderlessDropped[recordType(event)]++
-			return Record{}, false
+			return Record{}, false, nil
 		}
 		result.Dropped++
-		return Record{}, false
+		return Record{}, false, nil
 	case suppress.StripPayload:
 		result.Suppressed++
 		out.Value = kept
@@ -415,9 +445,15 @@ func (p *Preparer) apply(value *jsonvalue.Value, line []byte, result *Result) (R
 			}
 		}
 		out.Payload = jsonvalue.Encode(out.Value)
-		return out, true
+		return out, true, nil
 	}
 	out.Value = value
+	if p.cfg.Media != nil {
+		if hold := p.keepMedia(value, &out, result, draining); hold != nil {
+			return Record{}, false, hold
+		}
+		return out, true, nil
+	}
 	if p.cfg.Redact {
 		redacted, parts := redact.Record(value)
 		if parts > 0 {
@@ -426,7 +462,7 @@ func (p *Preparer) apply(value *jsonvalue.Value, line []byte, result *Result) (R
 			out.RedactedParts = parts
 		}
 	}
-	return out, true
+	return out, true, nil
 }
 
 // countType counts one received line by its record type. An unparseable line

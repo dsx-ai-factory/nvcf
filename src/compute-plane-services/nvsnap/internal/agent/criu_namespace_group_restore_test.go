@@ -234,7 +234,20 @@ func dsRestoreBed(t *testing.T, outs bool) (*groupRestoreHarness, GroupRestoreRe
 	}
 	h = newGroupRestoreHarness(t, ckpts)
 	h.outs = outMap
-	groupRestoreCluster(t, h, ips)
+	kc := groupRestoreCluster(t, h, ips)
+	// The cluster's pods are the placeholders the request was built from:
+	// the restore refuses a member whose pod's UID is not the one it was set
+	// up for (GroupRestoreMember.PlaceholderUID).
+	for _, p := range ranks {
+		live, err := kc.CoreV1().Pods("llm").Get(context.Background(), p.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		live.UID = p.UID
+		if _, err := kc.CoreV1().Pods("llm").Update(context.Background(), live, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return h, req, outMap
 }
 

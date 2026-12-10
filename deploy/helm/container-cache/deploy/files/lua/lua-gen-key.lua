@@ -18,6 +18,13 @@
 local openssl_pkey = require "resty.openssl.pkey"
 local certs_key    = ngx.shared.certs_key
 
+-- init_by_lua runs again on every reload (SIGHUP), but shared dicts keep
+-- their contents, including leaf certs minted for STATIC_KEY. A new key would
+-- not match them and handshakes would fail until those certs expire.
+if certs_key:get("STATIC_KEY") then
+    return
+end
+
 ngx.log(ngx.INFO, "generating new private key for MITM")
 
 local key = openssl_pkey.new({ bits = 4096 })
