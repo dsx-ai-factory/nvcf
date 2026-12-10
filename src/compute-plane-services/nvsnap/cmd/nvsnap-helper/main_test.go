@@ -4,6 +4,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -213,5 +214,55 @@ func TestSeed_Links(t *testing.T) {
 	_ = os.WriteFile(man, []byte(`{"links":{"../../out":"/etc"}}`), 0o644)
 	if err := makeLinks(man, to); err == nil {
 		t.Error("a link outside the cachedir was made")
+	}
+}
+
+// Hostile (#4140, tenth pass follow-up): the capture flips to another
+// generation while the seed copies it (the agent refills the directory
+// in place). The seed never leaves a mix: it discards what it copied
+// and the engine starts cold.
+func TestSeedDiscardsACopyWhoseGenerationChanged(t *testing.T) {
+	capture, dst := t.TempDir(), t.TempDir()
+	src, manifest := filepath.Join(capture, "tree"), filepath.Join(capture, "manifest.json")
+	marker := filepath.Join(t.TempDir(), "ready-g1")
+	const n = 3000
+	for i := 0; i < n; i++ {
+		p := filepath.Join(src, "cache", fmt.Sprintf("a%05d", i))
+		if i == 0 {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(p, []byte("g1"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(src, "cache", "z"), []byte("g1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []struct{ p, b string }{{manifest, `{"gen":"g1"}`}, {marker, ""}} {
+		if err := os.WriteFile(f.p, []byte(f.b), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The flip: once the first file lands, the agent takes the marker and
+	// refills the capture with generation g2.
+	flipped := make(chan struct{})
+	go func() {
+		defer close(flipped)
+		for !exists(filepath.Join(dst, "cache", "a00000")) {
+			time.Sleep(50 * time.Microsecond)
+		}
+		_ = os.Remove(marker)
+		_ = os.WriteFile(filepath.Join(src, "cache", "z"), []byte("g2"), 0o644)
+		_ = os.WriteFile(manifest, []byte(`{"gen":"g2"}`), 0o644)
+	}()
+	seedCmd([]string{"--from", src, "--to", dst, "--marker", marker, "--deadline", "5", "--links", manifest, "--keep-owners"})
+	<-flipped
+	if b, err := os.ReadFile(filepath.Join(dst, "cache", "z")); err == nil {
+		t.Fatalf("the seed kept a copy across a generation change (cache/z = %q)", b)
+	}
+	if exists(filepath.Join(dst, "cache", "a00000")) {
+		t.Error("the seed kept files of a copy whose generation changed")
 	}
 }

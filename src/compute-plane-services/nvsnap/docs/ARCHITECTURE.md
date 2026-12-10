@@ -128,7 +128,10 @@ value `agent.captureMethod`; the chart passes it to the agent as
   generation the record no longer names changes nothing. A fetched tree
   must hold exactly what its manifest lists, each with a recorded owner and
   mode. A capture with no compile cache yet is not published (the rank
-  stays open). The seed keeps every entry's owner and mode. Freeing a rank for disk is recorded (`freeing`),
+  stays open). The seed keeps every entry's owner and mode, and reads the
+  capture's generation (manifest and `ready-<gen>` marker) before and after
+  its copy: if it changed, what was copied is removed and the engine starts
+  cold (`cmd/nvsnap-helper` `seedCmd`). Freeing a rank for disk is recorded (`freeing`),
   and a crash part way is finished on the agent's next reap
   (`internal/agent/record_retire.go` `recoverNSColdFreeing`).
 

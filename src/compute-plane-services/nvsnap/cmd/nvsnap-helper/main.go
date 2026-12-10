@@ -259,10 +259,24 @@ func seedCmd(args []string) {
 		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", *label, *deadline)
 		*from = ""
 	}
+	// A capture naming its generation is copied whole from that one
+	// generation or not at all: read before and after the copy, with the
+	// marker; any change and what was copied is removed.
+	gen, had := "", map[string]bool(nil)
+	if *from != "" && *marker != "" && *links != "" {
+		if gen = manifestGen(*links); gen != "" {
+			had = listAll(*to)
+		}
+	}
 	if fi, err := os.Stat(*from); *from != "" && err == nil && fi.IsDir() {
 		if err := copyTree(*from, *to, *keepOwners); err != nil {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 		}
+	}
+	if gen != "" && (!exists(*marker) || manifestGen(*links) != gen) {
+		fmt.Printf("nvsnap: %s changed generation while copied; the engine starts without it\n", *label)
+		discardNew(*to, had)
+		*from = ""
 	}
 	_ = os.MkdirAll(*to, 0o777)
 	if *from != "" && *links != "" {
@@ -278,6 +292,50 @@ func seedCmd(args []string) {
 		_ = os.WriteFile(filepath.Join(*to, *index), []byte(strings.Join(files, "\n")+"\n"), 0o666)
 	}
 	fmt.Printf("nvsnap: seeded %s, %d files\n", *label, len(files))
+}
+
+// manifestGen is the generation a capture's manifest records; "" for
+// none or an unreadable manifest.
+func manifestGen(manifest string) string {
+	b, err := os.ReadFile(manifest)
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		Gen string `json:"gen"`
+	}
+	if json.Unmarshal(b, &m) != nil {
+		return ""
+	}
+	return m.Gen
+}
+
+// listAll is every path under dir, relative, dir itself excluded.
+func listAll(dir string) map[string]bool {
+	out := map[string]bool{}
+	_ = filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
+		if rel, rerr := filepath.Rel(dir, p); err == nil && rerr == nil && rel != "." {
+			out[rel] = true
+		}
+		return nil
+	})
+	return out
+}
+
+// discardNew removes every path under dir that had does not list, deepest
+// first.
+func discardNew(dir string, had map[string]bool) {
+	now := listAll(dir)
+	paths := make([]string, 0, len(now))
+	for rel := range now {
+		if !had[rel] {
+			paths = append(paths, rel)
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(paths)))
+	for _, rel := range paths {
+		_ = os.RemoveAll(filepath.Join(dir, rel))
+	}
 }
 
 // makeLinks makes the symbolic links manifest lists under dir: each path,
