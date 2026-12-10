@@ -600,7 +600,7 @@
                     "type": "string",
                     "$ref": "#/definitions/optionalDuration",
                     "default": "",
-                    "description": "How long an LLM container function's inference container keeps serving after pod deletion while Pylon drains, as a Go duration between 10s and 1h (NVCA rejects other values). Empty keeps the agent's default (60s)."
+                    "description": "How long an LLM container function's inference container keeps serving after pod deletion while Pylon drains, as a Go duration between 10s and 1h (NVCA rejects other values). Pylon's drain timeout for Helm-based LLM functions also follows it. Empty keeps the agent's default (60s)."
                 }
             }
         },
@@ -747,14 +747,14 @@
                 },
                 "workerContainerRestartCountToFailInstance": {
                     "type": "integer",
-                    "description": "NVCA worker (utils) container restart count at which NVCA marks a function instance failed and replaces it. Other containers always use 3. 0 uses the NVCA default of 3",
+                    "description": "NVCA worker container (utils, or llm-worker in LLM functions) restart count at which NVCA marks a function instance failed and replaces it. Other containers always use 3. 0 uses the NVCA default of 3",
                     "default": 0,
                     "minimum": 0,
                     "maximum": 2147483647
                 },
                 "workerContainerRestartScoreDecayPeriod": {
                     "type": "string",
-                    "description": "How long it takes the NVCA worker (utils) container restart score to drop by 1. Each worker restart adds 1, and NVCA replaces the instance when the score reaches workerContainerRestartCountToFailInstance (e.g., \"30m\", \"2h\"). Empty uses the NVCA default of 1h. To count every worker restart instead, add the CountAllWorkerRestarts feature flag to worker.featureFlags",
+                    "description": "How long it takes the NVCA worker container (utils, or llm-worker in LLM functions) restart score to drop by 1. Each worker restart adds 1, and NVCA replaces the instance when the score reaches workerContainerRestartCountToFailInstance (e.g., \"30m\", \"2h\"). Empty uses the NVCA default of 1h. To count every worker restart instead, add the CountAllWorkerRestarts feature flag to worker.featureFlags",
                     "pattern": "^$|^0$|^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$",
                     "default": ""
                 },
@@ -827,12 +827,18 @@
                 },
                 "functionEnvOverrides": {
                     "type": "object",
-                    "description": "Map of environment variable overrides for function workloads (e.g., {\"INIT_CONTAINER\": \"nvcr.io/custom/init:v1.0\", \"UTILS_CONTAINER\": \"nvcr.io/custom/utils:v1.0\"})",
+                    "additionalProperties": {
+                        "type": "string"
+                    },
+                    "description": "Map of environment variable overrides for function workloads (e.g., {\"INIT_CONTAINER\": \"nvcr.io/custom/init:v1.0\", \"UTILS_CONTAINER\": \"nvcr.io/custom/utils:v1.0\"}). Values must be strings",
                     "default": {}
                 },
                 "taskEnvOverrides": {
                     "type": "object",
-                    "description": "Map of environment variable overrides for task workloads (e.g., {\"INIT_CONTAINER\": \"nvcr.io/custom/init:v1.0\", \"ESS_AGENT_CONTAINER\": \"nvcr.io/custom/ess:v1.0\"})",
+                    "additionalProperties": {
+                        "type": "string"
+                    },
+                    "description": "Map of environment variable overrides for task workloads (e.g., {\"INIT_CONTAINER\": \"nvcr.io/custom/init:v1.0\", \"ESS_AGENT_CONTAINER\": \"nvcr.io/custom/ess:v1.0\"}). Values must be strings",
                     "default": {}
                 },
                 "tolerations": {

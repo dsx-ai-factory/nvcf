@@ -84,3 +84,16 @@ func TestValidateFlags_BothSame(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot both be")
 }
+
+func TestTopologyModeNames(t *testing.T) {
+	for _, row := range []struct {
+		mode Mode
+		name string
+	}{
+		{ModeSingle, "single"}, {ModeSplit, "split"}, {ModeError, "error"}, {Mode(99), "unknown"},
+	} {
+		if got := row.mode.String(); got != row.name {
+			t.Errorf("mode %d = %q, want %q", row.mode, got, row.name)
+		}
+	}
+}

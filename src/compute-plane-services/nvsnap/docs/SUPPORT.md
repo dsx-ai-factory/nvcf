@@ -74,7 +74,7 @@ What to search the agent log for. Each refusal leaves the workload running.
 | A rank admitted without the nvsnap webhook, or opted out | `admitted without the nvsnap webhook`, `opts out of nvsnap` |
 | A pod held past the hold limit (about 66 min after it became warm) | `held past the hold limit` |
 | A member on a node with no nvsnap agent | `where no nvsnap agent runs`, `no nvsnap agent came after` |
-| MPTCP sockets (Go 1.24 opens them by default); falls back to cachedir | `holds MPTCP sockets` |
+| MPTCP sockets a program opens itself; falls back to cachedir. Go's default MPTCP (Go 1.24+) is turned off at admission (`GODEBUG=multipathtcp=0`, `internal/webhook/mptcp.go`) | `holds MPTCP sockets` |
 | A new pod whose command, arguments or environment differ from the checkpoint's | `process configuration differs from its checkpoint's` |
 | A Job's pod (runs to completion), unless annotated `nvsnap.io/gpushare: "true"` | not given the library, so not captured |
 

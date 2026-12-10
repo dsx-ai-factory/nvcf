@@ -46,7 +46,8 @@ for platform in ${PLATFORMS:-linux/amd64 linux/arm64}; do
             fi
             echo "$(basename "$bin"): needs glibc $need"
         done
-        /src/scripts/check-gpushare-entry.sh /tmp/gpushare/libnvsnap_gpushare.so'
+        /src/scripts/check-gpushare-entry.sh /tmp/gpushare/libnvsnap_gpushare.so
+        /src/scripts/check-gpushare-tailcall.sh /tmp/gpushare/libnvsnap_gpushare.so'
     rm -rf "$hdr"
     docker run --rm --platform "$platform" -v "$root:/src:ro" "$cuda" bash -ceu '
         cp -r /src/tests/gpushare /tmp/tests

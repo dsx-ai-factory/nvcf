@@ -303,6 +303,13 @@ func (s *Store) resetSegmentLocked(id string) error {
 		if err := transition(seg, journal.StateDiscovered); err != nil {
 			return err
 		}
+		// A released resend that has not reached this segment yet is
+		// counted here, since the reset drops the link that settling uses.
+		for name, dest := range seg.Destinations {
+			if b := s.batches[dest.BatchID]; b != nil && b.State == journal.StateReleased && b.Resend {
+				countResend(seg, name)
+			}
+		}
 		seg.Backend = ""
 		seg.Destinations = nil
 		seg.PrepareStartedAt = time.Time{}

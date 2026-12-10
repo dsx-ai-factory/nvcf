@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_go//go:def.bzl", "go_binary", "go_cross_binary", "go_library")
+load("@rules_go//go:def.bzl", "go_binary", "go_cross_binary", "go_library", "go_test")
 load("//rules/oci:defs.bzl", "go_oci_image")
 
 # gazelle:prefix nvcf-cli
@@ -105,4 +105,10 @@ go_oci_image(
     binary = ":nvcf-cli",
     tags = ["nvcf-cli"],
     visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "nvcf-cli_test",
+    srcs = ["main_test.go"],
+    embed = [":nvcf-cli_lib"],
 )

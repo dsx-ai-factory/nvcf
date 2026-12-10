@@ -875,7 +875,7 @@ func TestCRIUAutoRestore_GroupRecordBeforeMark(t *testing.T) {
 			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
 				Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}},
 				Status: corev1.PodStatus{Phase: corev1.PodRunning}}
-			data := map[string]string{"state": criuGroupStateVerifying, "size": "1", "checkpoint.0": "abc__20261008-101010"}
+			data := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-1", "size": "1", "checkpoint.0": "abc__20261008-101010"}
 			kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
 			namedAtMark := "unmarked"
 			kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -985,7 +985,9 @@ func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
 		Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
-	kc := &stallingKube{Interface: k8sfake.NewSimpleClientset(pod)}
+	rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"},
+		Data: map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "abc__20261008-101010"}}
+	kc := &stallingKube{Interface: k8sfake.NewSimpleClientset(pod, rec)}
 	a := &Agent{kubeClient: kc, log: logrus.New()}
 	a.config.CheckpointDir = t.TempDir()
 	prev := restoreForRequest
