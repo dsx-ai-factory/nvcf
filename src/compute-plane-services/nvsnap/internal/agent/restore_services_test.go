@@ -52,6 +52,66 @@ func TestCrossNamespaceServicesFollowTheNewNamespace(t *testing.T) {
 	if moves, names, err := crossNamespaceServices("sr-a", "sr-a", captured, target, nil, nil, nil); moves != "" || names != nil || err != nil {
 		t.Errorf("same namespace: %q %v %v", moves, names, err)
 	}
+
+	// The captured namespace is gone and its addresses were given out
+	// again: the new namespace's backend and frontend got each other's
+	// captured cluster addresses. A restored process looks each name up in
+	// the generated /etc/hosts lines and connects; the generated DNAT
+	// rules rewrite what it sends. Each name must reach its own Service's
+	// backend, or the restore is refused before anything serves.
+	swapped := []corev1.Service{clusterIPService("sr-b", "backend", "10.96.0.11"), clusterIPService("sr-b", "frontend", "10.96.0.10")}
+	backends := map[string]string{"10.96.0.11": "backend", "10.96.0.10": "frontend"} // the new namespace's
+	// crossNamespaceServices runs before any member is restored
+	// (ns_capture.go), so its refusal is a refusal before serving.
+	moves, names, err = crossNamespaceServices("sr-a", "sr-b", captured, swapped, nil, nil, nil)
+	if err != nil {
+		if !strings.Contains(err.Error(), "10.96.0.1") || !strings.Contains(err.Error(), "refused") {
+			t.Errorf("swapped addresses: refused without naming the address: %v", err)
+		}
+		return
+	}
+	aliases := serviceHostAliases(names, "cluster.local")
+	for _, svc := range []string{"backend", "frontend"} {
+		name := svc + ".sr-a.svc.cluster.local"
+		if got := reachThroughHostsAndNAT(t, name, aliases, moves); backends[got] != svc {
+			t.Errorf("swapped addresses: %s reaches %s (%s's backend), not its own; moves %q", name, got, backends[got], moves)
+		}
+	}
+}
+
+// reachThroughHostsAndNAT is the address a connection to name reaches:
+// name resolved through the /etc/hosts lines aliases, then the
+// destination rewritten by the first DNAT rule of instanceNATRules(moves)
+// that matches it, as the OUTPUT chain does.
+func reachThroughHostsAndNAT(t *testing.T, name string, aliases []hostAlias, moves string) string {
+	t.Helper()
+	ip := ""
+	for _, a := range aliases {
+		for _, n := range a.Names {
+			if n == name && ip == "" {
+				ip = a.IP
+			}
+		}
+	}
+	if ip == "" {
+		t.Fatalf("%s is in no /etc/hosts line of %+v", name, aliases)
+	}
+	v4, v6 := instanceNATRules(moves)
+	for _, r := range append(v4, v6...) {
+		var dst, to string
+		for i := 0; i+1 < len(r); i++ {
+			switch r[i] {
+			case "-d":
+				dst = r[i+1]
+			case "--to-destination":
+				to = r[i+1]
+			}
+		}
+		if d, _, _ := strings.Cut(dst, "/"); d == ip {
+			return to
+		}
+	}
+	return ip
 }
 
 // A dual-stack Service's process may hold either address. Both captured
