@@ -19,6 +19,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -540,11 +541,19 @@ func TestRealDynamoSidecarWorkersKeepNoRegistration(t *testing.T) {
 // etcd member had 10.0.0.5 at capture.
 func (b *crossBed) collisionBed(t *testing.T, workerIP string) (nscapture.Record, []*corev1.Pod, *groupRestoreHarness) {
 	t.Helper()
-	ctx := context.Background()
 	rec := b.rec
 	rec.State, rec.SourceNamespace = nscapture.StateVerifying, "a"
+	return b.groupBed(t, rec, "a", workerIP)
+}
+
+// groupBed is the bed's capture rec (written as the record) restored into
+// namespace ns through the group restore harness, its placeholders on one
+// node; the worker's placeholder has address workerIP.
+func (b *crossBed) groupBed(t *testing.T, rec nscapture.Record, ns, workerIP string) (nscapture.Record, []*corev1.Pod, *groupRestoreHarness) {
+	t.Helper()
+	ctx := context.Background()
 	b.put(t, rec)
-	view, ok, why := rec.For("a")
+	view, ok, why := rec.For(ns)
 	if !ok {
 		t.Fatal(why)
 	}
@@ -568,9 +577,9 @@ func (b *crossBed) collisionBed(t *testing.T, workerIP string) (nscapture.Record
 	ips := map[string]string{"ck-fe": "10.1.0.4", "ck-etcd": "10.1.0.5", "ck-w": workerIP}
 	var ph []*corev1.Pod
 	for i, id := range view.Checkpoints {
-		p := b.placeholder("a", "ph-"+id, strconv.Itoa(i), id, id == "ck-w")
+		p := b.placeholder(ns, "ph-"+id, strconv.Itoa(i), id, id == "ck-w")
 		p.Spec.NodeName, p.Status.PodIP = "node-x", ips[id]
-		if _, err := b.kc.CoreV1().Pods("a").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+		if _, err := b.kc.CoreV1().Pods(ns).Create(ctx, p, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		ph = append(ph, p)
@@ -699,5 +708,58 @@ func TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks(t *testin
 	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
 	if err == nil || !strings.Contains(err.Error(), "Service backend of the captured namespace a") {
 		t.Fatalf("restore into b without the captured Service backend: %v, want a refusal naming it", err)
+	}
+}
+
+// A restore into another namespace sends every member's restore the
+// Service moves and names (restore_services.go): the captured cluster
+// address moved to the new namespace's Service's in the inet address
+// map, and the captured names, a headless one's included, pointing at the
+// new namespace's in the host aliases. The capture's names carry no
+// cluster domain here, so the name under it is left to each restoring
+// agent (InClusterDomain).
+func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.Services = []string{"backend=10.96.0.10", "workers=None"}
+	for _, s := range []*corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.10"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "workers"}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone}},
+	} {
+		if _, err := b.kc.CoreV1().Services("b").Create(ctx, s, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := b.kc.DiscoveryV1().EndpointSlices("b").Create(ctx, &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "workers-x", Labels: map[string]string{discoveryv1.LabelServiceName: "workers"}},
+		Endpoints:  []discoveryv1.Endpoint{{Addresses: []string{"10.1.0.6"}}}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	view, ph, h := b.groupBed(t, rec, "b", "10.1.0.6")
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	_ = (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(rctx, view, ph)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.requests) != len(view.Checkpoints) {
+		t.Fatalf("%d member restores for %d members", len(h.requests), len(view.Checkpoints))
+	}
+	for _, req := range h.requests {
+		if !strings.Contains(","+req.InetAddrMap+",", ",10.96.0.10=10.96.1.10,") {
+			t.Errorf("%s: inet address map %q does not move the captured backend address", req.CheckpointID, req.InetAddrMap)
+		}
+		got := map[string]hostAlias{}
+		for _, a := range req.HostAliases {
+			got[a.IP] = a
+		}
+		be, wk := got["10.96.1.10"], got["10.1.0.6"]
+		if strings.Join(be.Names, " ") != "backend.a backend.a.svc" || strings.Join(be.InClusterDomain, " ") != "backend.a.svc" {
+			t.Errorf("%s: backend alias %+v", req.CheckpointID, be)
+		}
+		if strings.Join(wk.Names, " ") != "workers.a workers.a.svc" {
+			t.Errorf("%s: headless alias %+v (aliases %+v)", req.CheckpointID, wk, req.HostAliases)
+		}
 	}
 }

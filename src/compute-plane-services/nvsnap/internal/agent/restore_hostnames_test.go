@@ -257,3 +257,47 @@ func TestWriteRestoredHostNames_NeverWritesPastTheReadBound(t *testing.T) {
 		t.Error("the file was changed")
 	}
 }
+
+// A Service name under the cluster domain the capture could not tell is
+// completed from the restored pod's resolver search list (kubelet's
+// "<ns>.svc.<domain> svc.<domain> <domain>"). A pod whose resolver gives
+// no domain fails the restore: the name would still reach the captured
+// instance.
+func TestWriteRestoredHostNames_CompletesTheClusterDomainFromTheResolver(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "7", "root", "etc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hosts"), []byte(kubeletHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resolv := filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(resolv, []byte("search sr-b.svc.example.org svc.example.org example.org\nnameserver 10.96.0.10\noptions ndots:5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := []hostAlias{{IP: "10.96.1.10", Names: []string{"backend.sr-a", "backend.sr-a.svc"}, InClusterDomain: []string{"backend.sr-a.svc"}}}
+	if err := writeRestoredHostNames(base, 7, a); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, "hosts"))
+	if !strings.Contains(string(b), "10.96.1.10\tbackend.sr-a backend.sr-a.svc backend.sr-a.svc.example.org\n") {
+		t.Errorf("hosts:\n%s", b)
+	}
+	if !reflect.DeepEqual(a[0].Names, []string{"backend.sr-a", "backend.sr-a.svc"}) {
+		t.Errorf("the request's aliases were changed: %v", a[0].Names)
+	}
+
+	if err := os.WriteFile(resolv, []byte("nameserver 8.8.8.8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hosts"), []byte(kubeletHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRestoredHostNames(base, 7, a); err == nil || !strings.Contains(err.Error(), "cluster domain") {
+		t.Errorf("a resolver without the cluster domain: %v, want a failure", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "hosts")); string(b) != kubeletHosts {
+		t.Error("the hosts file was changed by a failed restore")
+	}
+}

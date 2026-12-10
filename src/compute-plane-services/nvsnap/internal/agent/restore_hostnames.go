@@ -133,6 +133,12 @@ func capturedHostNames(procBase string, pid int, podIP string) ([]string, error)
 type hostAlias struct {
 	IP    string   `json:"ip"`
 	Names []string `json:"names"`
+	// InClusterDomain are names the restoring agent completes with the
+	// cluster domain (name + "." + domain) and adds to Names: the domain
+	// read from the restored pod's resolver configuration, which the
+	// capture could not tell (restoreClusterDomain). Unreadable there,
+	// the restore fails rather than guess it.
+	InClusterDomain []string `json:"inClusterDomain,omitempty"`
 }
 
 // groupHostAliases returns, for a group restore, each member's captured
@@ -231,6 +237,10 @@ func writeRestoredHostNames(procBase string, pid int, aliases []hostAlias) error
 	if len(aliases) == 0 {
 		return nil
 	}
+	aliases, err := inClusterDomain(procBase, pid, aliases)
+	if err != nil {
+		return err
+	}
 	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
 	old, err := readHostsFile(p)
 	if err != nil {
@@ -254,4 +264,60 @@ func writeRestoredHostNames(procBase string, pid int, aliases []hostAlias) error
 		return fmt.Errorf("write %s: %w", p, err)
 	}
 	return f.Close()
+}
+
+// maxResolvConfBytes bounds the read of a pod's /etc/resolv.conf.
+const maxResolvConfBytes = 64 << 10
+
+// inClusterDomain completes each alias's InClusterDomain names with the
+// cluster domain of the pod whose root is procBase/pid: the domain of the
+// "svc.<domain>" entry of its resolver's search list, which kubelet writes
+// for every pod with cluster DNS. Without one, the restore fails: a name
+// left out would still resolve to the captured instance.
+func inClusterDomain(procBase string, pid int, aliases []hostAlias) ([]hostAlias, error) {
+	need := false
+	for _, a := range aliases {
+		need = need || len(a.InClusterDomain) > 0
+	}
+	if !need {
+		return aliases, nil
+	}
+	p := fmt.Sprintf("%s/%d/root/etc/resolv.conf", procBase, pid)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, fmt.Errorf("the cluster domain of the restored names: %w", err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxResolvConfBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("the cluster domain of the restored names: read %s: %w", p, err)
+	}
+	if len(b) > maxResolvConfBytes {
+		return nil, fmt.Errorf("the cluster domain of the restored names: %s is over %d bytes", p, maxResolvConfBytes)
+	}
+	domain := ""
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 0 || f[0] != "search" {
+			continue
+		}
+		for _, e := range f[1:] {
+			if d, ok := strings.CutPrefix(e, "svc."); ok && d != "" && domain == "" {
+				domain = strings.TrimSuffix(d, ".")
+			}
+		}
+	}
+	if domain == "" {
+		return nil, fmt.Errorf("the cluster domain of the restored names: %s has no svc.<domain> search entry, and the capture's names did not say it", p)
+	}
+	out := make([]hostAlias, len(aliases))
+	for i, a := range aliases {
+		a.Names = append([]string(nil), a.Names...)
+		for _, n := range a.InClusterDomain {
+			a.Names = append(a.Names, n+"."+domain)
+		}
+		a.InClusterDomain = nil
+		out[i] = a
+	}
+	return out, nil
 }

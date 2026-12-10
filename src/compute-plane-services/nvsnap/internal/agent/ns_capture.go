@@ -1483,7 +1483,11 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 		if err != nil {
 			return fmt.Errorf("list the Services of %s: %w", to, err)
 		}
-		if moves, names, err = crossNamespaceServices(rec.Namespace, to, rec.Services, svcs.Items); err != nil {
+		slices, err := a.kubeClient.DiscoveryV1().EndpointSlices(to).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("list the EndpointSlices of %s: %w", to, err)
+		}
+		if moves, names, err = crossNamespaceServices(rec.Namespace, to, rec.Services, svcs.Items, slices.Items); err != nil {
 			return err
 		}
 	}

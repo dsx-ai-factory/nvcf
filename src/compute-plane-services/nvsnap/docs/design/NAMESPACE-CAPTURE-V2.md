@@ -818,22 +818,39 @@ cannot serve again.
   startup and build Service names from (`backend.<namespace>.svc`); that
   name lives in process memory, which no restore rewrites, and in another
   namespace it would reach the captured instance, which still runs. So
-  the capture records its namespace's Services with a cluster address
-  (`services`: `name=clusterIP`, `none` when there are none;
-  `nscapture.ClusterIPServices`), and a restore into another namespace
-  points each one at the same-named Service there, before anything is
-  restored: its names (`<svc>.<captured ns>`, `.svc`, `.svc.<domain>`)
-  in every restored pod's `/etc/hosts`, as the captured pod names are
-  (v1's rule), and its captured cluster address in the restored pods'
-  inet address map and NAT (`restore_services.go`). A captured Service
-  the new namespace lacks refuses the restore by name
-  (`TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks`).
-  A record without `services` restores only into its own namespace, and
-  is of an older rule (`RecordRule` includes `services`), so its
+  the capture records every Service of its namespace (`serviceRoutes`:
+  `name=IP[/IP]` with each cluster address, a dual-stack Service's both,
+  `name=None` for a headless one, `none` when there are none; an
+  ExternalName Service answers the same anywhere and is left out;
+  `nscapture.RecordedServices`). The Services must be the same at the
+  attempt's second read of the namespace, before any member is held, or
+  the attempt is refused and tried again
+  (`TestCaptureServiceAddedMidAttemptAborts`). A restore into another
+  namespace points each one at the same-named Service there, before
+  anything is restored: its names (`<svc>.<captured ns>`, `.svc`,
+  `.svc.<domain>`) in every restored pod's `/etc/hosts`, as the captured
+  pod names are (v1's rule), at the counterpart's cluster addresses, or
+  at a headless counterpart's endpoints (the restore's own pods among
+  them, ready or not); and each captured cluster address moved to the
+  counterpart's of its family in the restored pods' inet address map and
+  NAT (`restore_services.go`). The cluster domain is the one the captured
+  pod names carry; when none does, each restoring agent reads it from
+  its pod's resolver search list (`svc.<domain>`), and a pod without one
+  fails the restore rather than guess it. A captured Service the new
+  namespace lacks, a headless one whose counterpart has a cluster address
+  or no endpoint, or a cluster address with no counterpart of its family
+  refuses the restore by name
+  (`TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks`,
+  `TestCrossNamespaceServicesMoveEveryAddressFamily`,
+  `TestCrossNamespaceServicesPointAHeadlessNameAtTheNewEndpoints`). A
+  record without `serviceRoutes` (none, or the earlier cluster-address
+  `services` only) restores only into its own namespace, and is of an
+  older rule (`RecordRule` includes `serviceRoutes`), so its
   configuration is captured again
-  (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`). Known limit:
-  a headless Service has no cluster address; the names under it are its
-  pods', and only the GPU members' captured names follow.
+  (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`). Known
+  limits: a Service created after the attempt's second read (seconds
+  before the dump) is not recorded; a name of a Service that does not
+  exist at capture is not followed.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:
