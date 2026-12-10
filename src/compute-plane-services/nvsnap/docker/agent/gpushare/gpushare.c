@@ -4275,35 +4275,41 @@ static int release_frees(CUmemGenericAllocationHandle h)
  * each physical allocation it frees (release_frees), counted once, if it
  * is device memory. The tool subtracts it from what NVML says the process
  * holds, to tell before any process releases whether the driver
- * checkpoint will fit in host memory. Second number: the HOST_NUMA
- * allocations it saves (a GPU maps them, see xdrop_save_all), which are
- * not GPU memory: without a store, "release" copies them into host memory
- * before it frees them, so the tool adds them (invariant 11: a release
- * must not run out of memory part way).
+ * checkpoint will fit in host memory. Second number: what "release"
+ * copies (every allocation it saves, xd_eligible) that no GPU memory it
+ * frees pays for: each HOST_NUMA one, whether a GPU has access now or not
+ * (the app may grant it after "plan"), and each device one whose backing
+ * stays resident (a retained reference: release_frees). Without a store
+ * those copies go to host memory on top of the driver checkpoint, so the
+ * tool adds them (invariants 5, 11: a release must not run out of memory
+ * part way; counted from above, never below).
  * The allocations are chosen under mu; their properties are read after mu
  * is dropped, so no driver call is made under it here (the shim's locking
  * rule, #3990). "plan" follows "quiesce", so the memory gate holds the
  * app's maps, unmaps, retains and allocations meanwhile; a cuMemRelease
  * can only drop a reference, which never keeps a counted allocation
  * resident. */
-struct plan_item { CUdeviceptr va; size_t size; int device; };
+struct plan_item { CUdeviceptr va; size_t size; int device; int saved; int frees; };
 static void do_plan(char *reply, size_t n)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
-    struct plan_item *it = calloc((size_t)n_vallocs + (size_t)n_lmaps + 1, sizeof(*it));
+    struct plan_item *it = calloc((size_t)n_vallocs + 2 * (size_t)n_lmaps + 1, sizeof(*it));
     if (!it) { pthread_mutex_unlock(&mu); snprintf(reply, n, "err busy (no memory)"); return; }
     int ni = 0;
     for (int i = 0; i < n_vallocs; i++) {
         const struct valloc *v = &vallocs[i];
-        if (!v->dropped && release_frees(v->h)) it[ni++] = (struct plan_item){ v->va, v->size, 1 };  /* device */
+        if (!v->dropped && release_frees(v->h)) it[ni++] = (struct plan_item){ v->va, v->size, 1, 0, 1 };  /* device */
     }
     for (int k = 0; k < n_lmaps; k++) {
         const struct lmap *l = &lmaps[k];
         int seen = 0;  /* each allocation once, by handle */
         for (int i = 0; !seen && i < n_vallocs; i++) seen = !vallocs[i].dropped && vallocs[i].h == l->h;
         for (int j = 0; !seen && j < k; j++) seen = lmaps[j].h == l->h;
-        if (!seen && release_frees(l->h)) it[ni++] = (struct plan_item){ l->va, l->size, 0 };
+        if (!seen && release_frees(l->h)) it[ni++] = (struct plan_item){ l->va, l->size, 0, 0, 1 };
     }
+    for (int k = 0; k < n_lmaps; k++)  /* what xdrop_save_all copies */
+        if (xd_eligible(k))
+            it[ni++] = (struct plan_item){ lmaps[k].va, lmaps[k].size, 0, 1, release_frees(lmaps[k].h) };
     pthread_mutex_unlock(&mu);
     unsigned long long b = 0, hb = 0;
     for (int i = 0; i < ni; i++) {
@@ -4314,15 +4320,10 @@ static void do_plan(char *reply, size_t n)
             CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &prop, rh);
             REAL(r_release, "cuMemRelease")(rh);
             if (r != CUDA_SUCCESS) continue;
-            if (prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
-                int ndev = 0, mapped = 0;
-                CU(cuDeviceGetCount, &ndev);
-                for (int d = 0; !mapped && d < ndev && d < MAX_DEV; d++) {
-                    CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
-                    unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
-                    mapped = CU(cuMemGetAccess, &f, &loc, it[i].va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE;
-                }
-                if (mapped) hb += it[i].size;
+            int host = prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA;
+            if (it[i].saved) {
+                if (host || (prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE && !it[i].frees)) hb += it[i].size;
+                continue;
             }
             if (prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE) continue;
         }

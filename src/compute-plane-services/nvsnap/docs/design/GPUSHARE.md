@@ -729,9 +729,13 @@ rollback.
   does not fit, `suspend` exits non-zero with `refused: the checkpoint would
   copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
   released` (`... kept in host memory by release (no --store)` without one).
-  Without `--store`, the host (`HOST_NUMA`) allocations `release` saves
-  count too: it copies them into host memory before freeing them, and NVML
-  does not count them as held (`plan` reports them as its second number).
+  Without `--store`, what `release` copies into host memory beyond what it
+  frees counts too (`plan`'s second number, `do_plan`). That is every host
+  (`HOST_NUMA`) allocation it saves, whether a GPU has access when `plan`
+  runs or not, since the app may grant it later; NVML does not count these
+  as held. It also includes every device allocation it saves but cannot
+  free, because a reference the app still holds keeps the backing
+  resident (`release_frees`). The plan counts from above, never below.
   A process too busy to answer `plan` makes the attempt a busy quiesce: it
   is made again (voting `busy` meanwhile), never followed by `release`.
   With `--fabric-map`, of any size, it first votes `busy`, so no `go` can

@@ -134,8 +134,9 @@ CUresult cuMemRelease(unsigned long long h)
     if (h < 512 && --stub_refs[h] < 0) { stub_over_released++; stub_over_h = h; }
     return 0;
 }
+int stub_noaccess;  /* no location has access yet (granted later) */
 CUresult cuMemGetAccess(unsigned long long *f, const void *l, unsigned long long va)
-{ (void)l; (void)va; *f = 3; return 0; }  /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
+{ (void)l; (void)va; *f = stub_noaccess ? 0 : 3; return 0; }  /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
 CUresult cuMemcpyDtoH_v2(void *d, unsigned long long s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 CUresult cuMemcpyHtoD_v2(unsigned long long d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 /* What replace_alloc needs besides the mapping calls. */
@@ -713,12 +714,17 @@ int main(int argc, char **argv)
         printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
         return 0;
     }
-    if (argc > 1 && !strcmp(argv[1], "plan_numa")) {
+    if (argc > 1 && (!strcmp(argv[1], "plan_numa") || !strcmp(argv[1], "plan_numa_ret") ||
+                     !strcmp(argv[1], "plan_numa_late"))) {
         /* One shared device allocation and one shared HOST_NUMA one a GPU
          * maps: "release" saves both. The host one is not GPU memory, but
          * without a store release copies it into host memory: plan's
-         * second number. */
+         * second number. plan_numa_ret: the app also holds a retained
+         * reference to the host one (release still copies it, and frees
+         * nothing); plan_numa_late: no GPU has access to it when "plan"
+         * runs, and the app grants it after. */
         extern unsigned long long stub_numa_h;
+        extern int stub_noaccess;
         stub_map_ok = 1;
         const size_t sz = 2 << 20;
         for (int i = 0; i < 2; i++) {
@@ -729,9 +735,13 @@ int main(int argc, char **argv)
             if (w_mem_create(&h, sz, &p, 0) || w_map(va, sz, 0, h, 0)) { printf("setup_failed=%d\n", i); return 3; }
             pthread_mutex_lock(&mu); xreg_id(va, 0); pthread_mutex_unlock(&mu);  /* exported */
             if (i) { pthread_mutex_lock(&mu); stub_numa_h = own_h(h); pthread_mutex_unlock(&mu); }
+            CUmemGenericAllocationHandle rh;
+            if (i && !strcmp(argv[1], "plan_numa_ret") && w_retain(&rh, (void *)(uintptr_t)va)) return 3;
         }
+        stub_noaccess = !strcmp(argv[1], "plan_numa_late");
         char rep[64];
         do_plan(rep, sizeof(rep));
+        stub_noaccess = 0;
         unsigned long long b = 0, hb = 0;
         int got = sscanf(rep, "ok plan %llu %llu", &b, &hb);
         printf("plan=%llu host=%llu\n", got >= 1 ? b : ~0ULL, got == 2 ? hb : ~0ULL);
@@ -1225,6 +1235,16 @@ class GateSync(unittest.TestCase):
         # host memory part way (invariant 11).
         out = self.probe("plan_numa")
         self.assertEqual((out.get("plan"), out.get("host")), (str(2 << 20), str(2 << 20)), repr(out))
+
+    def test_plan_counts_host_allocations_release_copies_even_if_retained_or_unmapped_yet(self):
+        # A shared HOST_NUMA allocation the app also holds a retained
+        # reference to: release still copies it (and frees nothing), so the
+        # plan's host part must count it; before, it planned 0 bytes and
+        # release ran out of host memory. And one no GPU had access to when
+        # "plan" ran, granted after: counted as well (invariants 5, 11).
+        for case in ("plan_numa_ret", "plan_numa_late"):
+            out = self.probe(case)
+            self.assertEqual(out.get("host"), str(2 << 20), "%s: %r" % (case, out))
 
     def test_plan_counts_only_what_release_frees_of_shim_allocations(self):
         out = self.probe("plan_shim")
