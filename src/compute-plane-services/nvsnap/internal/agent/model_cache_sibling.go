@@ -36,8 +36,14 @@ import (
 //     cannot judge (a frontend's tokenizer-only download) says nothing of
 //     what this key's recipe writes, and could hand a worker a tree
 //     without its weights. After the download, a sibling is linked only
-//     when it holds exactly the pod's own tree, which harvest has already
-//     judged for this key.
+//     when it holds exactly the pod's own tree, owners and modes included
+//     (modelcache.TreeMatches), which harvest has already judged for this
+//     key.
+//
+// A linked generation's owners are the sibling's: the helper seeds it only
+// where that changes no owner (modelcache.LinkedOwnersMatch). A pod that
+// downloaded instead has its download kept for the key, replacing the link
+// (harvest, removeLinked).
 
 // recordFamily records d's family for its key once the key has a
 // generation, so the key can serve as a sibling.

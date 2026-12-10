@@ -286,7 +286,7 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 			st = &pod.Status.InitContainerStatuses[i]
 		}
 	}
-	_, _, have := c.store.Latest(d.Key)
+	_, lm, have := c.store.Latest(d.Key)
 	if !have {
 		have = c.restampLegacy(d)
 	}
@@ -323,7 +323,12 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 		done := c.harvested[pod.UID]
 		c.harvested[pod.UID] = true
 		c.mu.Unlock()
-		if done || have {
+		// A key linked to a sibling's copy whose pod downloaded anyway
+		// (the seed refused the sibling's owners, or failed) keeps the
+		// pod's own download: otherwise every later pod of the key finds
+		// the same unusable link and downloads again.
+		replace := have && lm.Linked && modelcache.DownloadedTree(st.State.Terminated.Message) != ""
+		if done || (have && !replace) {
 			return
 		}
 		if !c.begin(d.Key, true) {
@@ -741,12 +746,16 @@ type peerStatusError struct {
 
 func (e *peerStatusError) Error() string { return "peer answered " + e.status }
 
-// harvest copies a pod's finished download volume into the cache.
+// harvest copies a pod's finished download volume into the cache. A key
+// whose only copy is linked to a sibling's (that the pod did not seed
+// from) gets the pod's own download, which replaces the link.
 func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook.ModelCacheDownload, finishedAt time.Time, fingerprint string) {
 	log := c.log.WithFields(logrus.Fields{"key": d.Key, "pod": pod.Namespace + "/" + pod.Name})
-	if _, _, ok := c.store.Latest(d.Key); ok {
+	_, lm, have := c.store.Latest(d.Key)
+	if have && !lm.Linked {
 		return
 	}
+	replacing := have // the key's copy is a link this pod did not seed from
 	if finishedAt.IsZero() || fingerprint == "" {
 		// Without the download's own record of its tree, what the engine
 		// changed since cannot be told apart.
@@ -780,8 +789,9 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 		return
 	}
 	// The same model as a sibling's copy on this node: link to it, not a
-	// second copy (model_cache_sibling.go).
-	if c.linkHeld(ctx, d, func(m modelcache.Manifest) bool {
+	// second copy (model_cache_sibling.go). Not when the key's link is
+	// what this pod could not seed from.
+	if !replacing && c.linkHeld(ctx, d, func(m modelcache.Manifest) bool {
 		ok, err := modelcache.TreeMatches(src, m, modelCacheMaxEntries)
 		return err == nil && ok
 	}) {
@@ -820,8 +830,31 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 	metrics.AddModelCacheBytes("harvest", size)
 	log.WithFields(logrus.Fields{"bytes": size, "seconds": fmt.Sprintf("%.1f", time.Since(start).Seconds())}).Info("model cache: harvested the download")
 	c.recordFamily(d)
+	if replacing {
+		c.removeLinked(d.Key, gen, log)
+	}
 	if err := c.register(ctx, d.Key, filepath.Base(gen)); err != nil {
 		log.WithError(err).Warn("model cache: registering the harvested key failed")
+	}
+}
+
+// removeLinked removes key's linked generations other than keep, once the
+// key has its own download: they served no pod of the key, and would
+// otherwise hold the sibling's files after the sibling is evicted. The
+// caller holds the key.
+func (c *nodeModelCache) removeLinked(key, keep string, log logrus.FieldLogger) {
+	for _, g := range c.store.Generations(key) {
+		if g == keep {
+			continue
+		}
+		if m, err := modelcache.ReadManifest(g); err != nil || !m.Linked {
+			continue
+		}
+		if err := c.store.RemoveGeneration(key, g); err != nil {
+			log.WithError(err).WithField("gen", filepath.Base(g)).Warn("model cache: removing the key's unused link to a sibling's copy failed")
+			continue
+		}
+		log.WithField("gen", filepath.Base(g)).Info("model cache: the key keeps its own download; removed its link to a sibling's copy")
 	}
 }
 

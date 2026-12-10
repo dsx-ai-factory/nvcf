@@ -301,3 +301,137 @@ func TestLinkJudgesTheTreeAgainForTheLinkingKey(t *testing.T) {
 		}
 	})
 }
+
+// otherGroup is a group the test user is in other than its effective
+// one, or skips.
+func otherGroup(t *testing.T) int {
+	t.Helper()
+	gs, err := os.Getgroups()
+	must(t, err)
+	for _, g := range gs {
+		if g != os.Getegid() {
+			return g
+		}
+	}
+	t.Skip("the test user is in no other group")
+	return 0
+}
+
+// chgrpTree gives every entry under root (not root itself) group gid.
+func chgrpTree(t *testing.T, root string, gid int) {
+	t.Helper()
+	must(t, filepath.Walk(root, func(p string, _ os.FileInfo, err error) error {
+		if err != nil || p == root {
+			return err
+		}
+		return os.Lchown(p, -1, gid)
+	}))
+}
+
+// A linked generation records its sibling's owners, which another recipe's
+// download gave the tree, perhaps as another user. A seed of it changes no
+// owner: it serves only a helper whose own download would have left
+// exactly those owners, and otherwise refuses before writing (the pod
+// downloads, and the agent keeps that download for the key). A root helper
+// no longer chowns the volume to the sibling's user, and a non-root helper
+// no longer gives it the sibling's group.
+func TestSeedOfALinkedGenerationChangesNoOwner(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("runs as a non-root helper")
+	}
+	linked := func(t *testing.T, src string, mut func(*Manifest)) (string, Manifest) {
+		t.Helper()
+		must(t, os.Chmod(filepath.Join(src, "m/empty"), 0o755))
+		s := &Store{Root: t.TempDir()}
+		harvest(t, s, "kworker", src)
+		sgen, sm, _ := s.Latest("kworker")
+		if mut != nil {
+			mut(&sm)
+		}
+		if !WorldReadable(sm) {
+			t.Fatal("fixture: the sibling's tree should be world readable")
+		}
+		gen, err := s.Link("kfrontend", sgen, sm, Limits{CompleteOnly: true})
+		must(t, err)
+		_, lm, _ := s.Latest("kfrontend")
+		if !lm.Linked {
+			t.Fatal("the linked generation is not marked linked")
+		}
+		return gen, lm
+	}
+	refused := func(t *testing.T, gen string, m Manifest, dst string) {
+		t.Helper()
+		err := Seed(gen, m, dst)
+		if !errors.Is(err, ErrOwner) {
+			t.Fatalf("seed of a linked generation with another download's owners: %v, want ErrOwner", err)
+		}
+		if ents, _ := os.ReadDir(dst); len(ents) != 0 {
+			t.Fatalf("the refused seed wrote %d entries", len(ents))
+		}
+	}
+	t.Run("another user", func(t *testing.T) {
+		gen, m := linked(t, modelTree(t), func(m *Manifest) {
+			for i := range m.Entries {
+				m.Entries[i].UID = os.Geteuid() + 1
+			}
+		})
+		refused(t, gen, m, t.TempDir())
+	})
+	t.Run("another group", func(t *testing.T) {
+		src := modelTree(t)
+		chgrpTree(t, src, otherGroup(t))
+		gen, m := linked(t, src, nil)
+		refused(t, gen, m, t.TempDir())
+	})
+	t.Run("the volume's group, set-group-ID", func(t *testing.T) {
+		// A pod's fsGroup: the volume is set-group-ID, so the download's
+		// entries take its group. A sibling whose entries have it seeds.
+		g := otherGroup(t)
+		src := modelTree(t)
+		chgrpTree(t, src, g)
+		must(t, os.Chown(src, -1, g))
+		must(t, os.Chmod(src, os.ModeSetgid|0o755))
+		gen, m := linked(t, src, nil)
+		dst := t.TempDir()
+		must(t, os.Chown(dst, -1, g))
+		must(t, os.Chmod(dst, os.ModeSetgid|0o755))
+		must(t, Seed(gen, m, dst))
+		var st syscall.Stat_t
+		must(t, syscall.Lstat(filepath.Join(dst, "m/config.json"), &st))
+		if int(st.Gid) != g || int(st.Uid) != os.Geteuid() {
+			t.Fatalf("seeded file is %d:%d", st.Uid, st.Gid)
+		}
+	})
+	t.Run("the helper's own owners", func(t *testing.T) {
+		gen, m := linked(t, modelTree(t), nil)
+		must(t, Seed(gen, m, t.TempDir()))
+	})
+}
+
+// A finished download matches a sibling's manifest only if a seed of the
+// manifest would leave it as it is: owners and modes too, the volume's
+// own included. Otherwise the key would be linked to another download's
+// owners.
+func TestTreeMatchesComparesOwnersAndModes(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	harvest(t, s, "ka", modelTree(t))
+	_, m, _ := s.Latest("ka")
+	for name, mut := range map[string]func(t *testing.T, dir string){
+		"a file's mode":   func(t *testing.T, d string) { must(t, os.Chmod(filepath.Join(d, "m/config.json"), 0o600)) },
+		"a dir's mode":    func(t *testing.T, d string) { must(t, os.Chmod(filepath.Join(d, "m/weights"), 0o700)) },
+		"the root's mode": func(t *testing.T, d string) { must(t, os.Chmod(d, 0o700)) },
+		"a file's group": func(t *testing.T, d string) {
+			must(t, os.Lchown(filepath.Join(d, "m/config.json"), -1, otherGroup(t)))
+		},
+		"the root's group": func(t *testing.T, d string) { must(t, os.Chown(d, -1, otherGroup(t))) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := modelTree(t)
+			must(t, os.Chmod(d, os.FileMode(m.Root.Mode&0o777)))
+			mut(t, d)
+			if got, err := TreeMatches(d, m, 0); err != nil || got {
+				t.Fatalf("TreeMatches = %v (%v), want false", got, err)
+			}
+		})
+	}
+}

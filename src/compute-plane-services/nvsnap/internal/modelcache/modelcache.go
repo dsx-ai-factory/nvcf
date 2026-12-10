@@ -146,6 +146,12 @@ type Manifest struct {
 	// is never served.
 	Complete bool `json:"complete,omitempty"`
 	Unjudged bool `json:"unjudged,omitempty"`
+	// Linked: the generation's files are a sibling key's (Store.Link),
+	// and its owners are those the sibling's download gave them, not
+	// necessarily those this key's download writes. A seed of it changes
+	// no owner (Seed): it is served only to a helper whose own writes get
+	// the recorded owners.
+	Linked bool `json:"linked,omitempty"`
 }
 
 // Servable reports whether a generation with this manifest may be seeded
@@ -665,8 +671,11 @@ func (s *Store) Fetch(key string, m Manifest, open func(rel string) (ReadCloser,
 // Every entry then gets its recorded owner, mode and mtime, children
 // before their directory. Running as root it sets any owner; otherwise
 // every entry must be the helper's own user, as when the download ran as
-// that user, or it refuses before writing. On error dst may hold part of
-// the tree; the caller empties it before falling back to the download.
+// that user, or it refuses before writing. A linked generation (another
+// recipe's download, perhaps as another user) is seeded only when the
+// seed changes no owner (LinkedOwnersMatch), root or not. On error dst
+// may hold part of the tree; the caller empties it before falling back to
+// the download.
 func Seed(gen string, m Manifest, dst string) error {
 	if err := m.Check(Limits{}); err != nil {
 		return err
@@ -680,6 +689,11 @@ func Seed(gen string, m Manifest, dst string) error {
 	}
 	if len(ents) > 0 {
 		return ErrTargetNotEmpty
+	}
+	if m.Linked {
+		if err := LinkedOwnersMatch(dst, m); err != nil {
+			return err
+		}
 	}
 	root := os.Geteuid() == 0
 	if !root {
@@ -696,6 +710,36 @@ func Seed(gen string, m Manifest, dst string) error {
 		return err
 	}
 	return ApplyMeta(dst, m)
+}
+
+// LinkedOwnersMatch reports, as an ErrOwner error, an owner a seed of
+// linked manifest m into the volume dst would have to change. The owners a
+// linked generation records are its sibling's download's; this key's
+// download, run by this helper, writes every entry as the helper's
+// effective user, in the volume's group when the volume is set-group-ID
+// (a pod's fsGroup) and in the helper's effective group otherwise, and
+// leaves the volume's own owner as it is. Only a tree with exactly those
+// owners is what this key's download would have left; any other is not
+// seeded, and the pod downloads (and the agent keeps that download for the
+// key: node_model_cache.go, harvest).
+func LinkedOwnersMatch(dst string, m Manifest) error {
+	var st unix.Stat_t
+	if err := unix.Stat(dst, &st); err != nil {
+		return err
+	}
+	uid, gid := os.Geteuid(), os.Getegid()
+	if st.Mode&unix.S_ISGID != 0 {
+		gid = int(st.Gid)
+	}
+	if r := m.Root; r != nil && (r.UID != int(st.Uid) || r.GID != int(st.Gid)) {
+		return fmt.Errorf("%w: a sibling's copy records the volume as %d:%d, this volume is %d:%d", ErrOwner, r.UID, r.GID, st.Uid, st.Gid)
+	}
+	for _, e := range m.Entries {
+		if e.UID != uid || e.GID != gid {
+			return fmt.Errorf("%w: a sibling's copy records %s as %d:%d, this download writes %d:%d", ErrOwner, e.Path, e.UID, e.GID, uid, gid)
+		}
+	}
+	return nil
 }
 
 // ApplyMeta gives every entry of m under dst, and dst itself, its recorded

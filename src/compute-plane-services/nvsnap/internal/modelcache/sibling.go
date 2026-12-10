@@ -126,7 +126,9 @@ func WorldReadable(m Manifest) bool {
 // and symlinks are made anew. The sibling's verdict is not taken: the
 // linked tree is judged again for key (lim.VariesByPod), and with
 // lim.CompleteOnly only a tree the rule proves complete is published
-// (ErrIncomplete, ErrVariesByPod otherwise). Any error leaves nothing.
+// (ErrIncomplete, ErrVariesByPod otherwise). The generation is marked
+// Linked: its owners are the sibling's, so a seed serves it only where it
+// changes no owner (Seed). Any error leaves nothing.
 func (s *Store) Link(key, gen string, m Manifest, lim Limits) (string, error) {
 	if err := m.Check(Limits{}); err != nil {
 		return "", err
@@ -153,7 +155,7 @@ func (s *Store) Link(key, gen string, m Manifest, lim Limits) (string, error) {
 			return "", fmt.Errorf("%s: %w", e.Path, err)
 		}
 	}
-	m.Complete, m.Unjudged = false, false
+	m.Complete, m.Unjudged, m.Linked = false, false, true
 	if err := stamp(&m, dst, lim.VariesByPod); err != nil {
 		a.abort()
 		return "", err
@@ -196,9 +198,13 @@ func linkFile(in, out string, e Entry) error {
 }
 
 // TreeMatches reports whether the tree at root (a pod's finished download
-// volume) holds exactly m's content (ContentDigest): the same entries, each
-// file of the same size and sha256. It reads every file, without following
-// a symlink anywhere.
+// volume) is m's tree as a seed of m would leave it: the same entries
+// (ContentDigest), each file of the same size and sha256, and every entry,
+// and the root when m records it, with the same owner and mode. A seed
+// gives the tree m's owners and modes, so a tree the pod's download left
+// with others (another user's download) does not match: linking it would
+// hand the key another download's owners. It reads every file, without
+// following a symlink anywhere.
 func TreeMatches(root string, m Manifest, max int) (bool, error) {
 	ents, err := Scan(root, max)
 	if err != nil {
@@ -207,13 +213,16 @@ func TreeMatches(root string, m Manifest, max int) (bool, error) {
 	if len(ents) != len(m.Entries)+1 {
 		return false, nil
 	}
+	if r := m.Root; r != nil && !sameMeta(*r, ents[0]) {
+		return false, nil
+	}
 	want := make(map[string]Entry, len(m.Entries))
 	for _, e := range m.Entries {
 		want[e.Path] = e
 	}
 	for _, e := range ents[1:] { // [0] is the root
 		w, ok := want[e.Path]
-		if !ok || w.Type != e.Type || w.Target != e.Target || (e.Type == TypeFile && w.Size != e.Size) {
+		if !ok || w.Type != e.Type || w.Target != e.Target || (e.Type == TypeFile && w.Size != e.Size) || !sameMeta(w, e) {
 			return false, nil
 		}
 	}
@@ -235,4 +244,10 @@ func TreeMatches(root string, m Manifest, max int) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// sameMeta reports whether a and b have the same owner and, but for a
+// symlink (whose mode a seed does not set), the same mode.
+func sameMeta(a, b Entry) bool {
+	return a.UID == b.UID && a.GID == b.GID && (a.Type == TypeSymlink || a.Mode == b.Mode)
 }

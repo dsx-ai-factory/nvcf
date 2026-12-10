@@ -235,8 +235,10 @@ the pod seeds from it, every file checked against the manifest as it copies, and
 model. The agent links:
 
 - before the pod's init runs and before any single-flight plan, so the helper finds a copy and seeds; and
-- instead of harvesting a finished download that holds exactly a sibling's content (`TreeMatches`: the same
-  entries, every file's sha256), so a frontend that downloaded keeps no second copy.
+- instead of harvesting a finished download that holds exactly a sibling's tree as a seed would leave it
+  (`TreeMatches`: the same entries, every file's sha256, and every entry's and the volume's owner and mode), so a
+  frontend that downloaded keeps no second copy. A download that left other owners or modes (another user's) is
+  kept as the key's own copy.
 
 It links only when all of these hold, and otherwise the pod downloads as before:
 
@@ -256,6 +258,18 @@ It links only when all of these hold, and otherwise the pod downloads as before:
 `VariesByPod`), as a fetch does, and publishes nothing the rule refuses
 (`TestModelCacheNeverLinksAWorkerToAnIncompleteSibling`, `TestLinkJudgesTheTreeAgainForTheLinkingKey`).
 
+**Owners of a linked copy.** A linked generation is marked `linked` in its manifest; its owners are those the
+sibling's download gave the tree, perhaps as another user. A seed of it changes no owner
+(`modelcache.LinkedOwnersMatch`), whether the helper runs as root or not: every entry must be owned by the helper's
+effective user, in the volume's group when the volume is set-group-ID (the pod's `fsGroup`) and the helper's
+effective group otherwise, and the volume's own owner must be the one recorded. Those are the owners this key's
+download, run by the same helper, would have left. Otherwise the seed refuses before writing and the pod
+downloads; a root helper never chowns a frontend's volume to a worker's user. When a pod of a linked key
+downloads (its termination message reports a downloaded tree, not a seed), the agent keeps that download as the
+key's own generation and removes the link, so later pods of the key seed from it instead of downloading again
+(`TestModelCacheKeepsTheDownloadOfAPodItsLinkDidNotServe`, `TestSeedOfALinkedGenerationChangesNoOwner`). A
+frontend whose helper runs as another user than its workers' thus downloads once per node, as before linking.
+
 Each linked file must be the regular file of its recorded size, and the seed checks its bytes. A linked file
 shares its inode with the sibling's, so `Usage` counts it once and evicting either key leaves the other whole. A
 key whose family a pending or running pod on the node uses is not evicted: that pod's key may share its files or
@@ -273,6 +287,8 @@ Assumptions, and how each is checked:
 | A cold CPU pod's spec is unchanged by admission | verified (host test `TestColdPodWithoutGPUsIsLeftAsItWas`, this build) | `go test ./internal/webhook -run TestColdPodWithoutGPUs` |
 | A CPU restore placeholder's init is wrapped and mounts the cache | verified (host tests in `internal/webhook/cpu_model_cache_test.go`, this build) | `go test ./internal/webhook -run SeedsItsDownloadFromTheNodeCache` |
 | A sibling link serves only a tree the rule proves complete | verified (host test `TestModelCacheNeverLinksAWorkerToAnIncompleteSibling`, this build) | `go test ./internal/agent -run NeverLinks` |
+| A seed of a linked copy changes no owner; a pod that could not seed from a link keeps its own download | verified as a non-root helper (host tests `TestSeedOfALinkedGenerationChangesNoOwner`, `TestModelCacheKeepsTheDownloadOfAPodItsLinkDidNotServe`, this build); unverified for a helper running as root (the host tests do not run as root) | `go test ./internal/modelcache -run LinkedGeneration`; on a node, a frontend placeholder's init log `cannot give the tree its recorded owners` is followed by agent log `removed its link to a sibling's copy` |
+| Real frontends' and workers' download inits run as the same user, so a link seeds | unverified | compare the `uid` of a worker's cache `MANIFEST` entries with the frontend init's user |
 | A Dynamo frontend's download and its workers' resolve to one family (same tenant scope and `ShareKey`) | verified for the test fixtures only; unverified for the GLM vLLM and SGLang charts on a cluster | compare `modelcache.Family` of a frontend and a worker pod of one function (agent log `linked the key to a sibling's copy`) |
 | Real frontends download a sharded safetensors tree with an index (so the rule calls the workers' copy complete) | unverified | list the workers' cache generation's `MANIFEST` (`"complete":true`) on a node after a cold start |
 | The restore wait drops from ~10 min to the seed time | unverified (no cluster run of this build) | time the frontend placeholder's init on a restore with the workers' copy on the node |
@@ -284,6 +300,7 @@ Assumptions, and how each is checked:
 |---|---|
 | Corrupt or missing cached file | The helper's copy fails its checksum; the pod downloads |
 | Sibling keys on the node hold different trees, one not every user can read, or one the rule does not prove complete | No link (`link skipped`); the pod downloads |
+| A linked copy's owners are not those the pod's download would write | The seed refuses (`ErrOwner`) before writing; the pod downloads, and the agent keeps that download for the key and removes the link |
 | Peer serves bytes that do not match its manifest | The fetch is discarded; the next peer is tried; with none left, the key is not fetched again for 10 minutes |
 | Agent restarts during a fetch | The heartbeat goes stale; waiting inits download; the attempt is removed at the next start |
 | Download init fails | Nothing is harvested |

@@ -279,3 +279,60 @@ func TestModelCacheCountsEachInitsSourceAndBytes(t *testing.T) {
 		t.Fatalf("node inits +%v, ngc +%v; want 1 and 1", get(metrics.ModelCacheSourceInits, m, "node")-s0, get(metrics.ModelCacheSourceInits, m, "ngc")-n0)
 	}
 }
+
+// A frontend's key linked to its workers' copy, whose pod then downloaded
+// anyway: the helper's seed refused the link (the workers' download wrote
+// the tree as another user: modelcache.LinkedOwnersMatch) or failed. The
+// pod's own download is kept for the key, and the link it could not use is
+// removed. Before, the key kept the link forever: every later frontend
+// pod refused it too and downloaded the model from the registry again.
+func TestModelCacheKeepsTheDownloadOfAPodItsLinkDidNotServe(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	w := cachedWorker(t, a, kube, "w", "uw", modelFiles)
+	fe := frontendCachePod(t, "fe", "a", "ufe")
+	addPod(t, kube, fe)
+	a.c.tick(context.Background())
+	if _, m, ok := a.c.store.Latest(keyOf(fe)); !ok || !m.Linked {
+		t.Fatalf("fixture: the frontend's key should be linked (have %v, linked %v)", ok, m.Linked)
+	}
+	fe = initDone(fe, 0)
+	a.downloaded(t, fe, modelFiles) // the init reports a download, not a seed
+	a.c.tick(context.Background())
+	mcEventually(t, "the frontend's own download kept", func() bool {
+		_, m, ok := a.c.store.Latest(keyOf(fe))
+		return ok && !m.Linked
+	})
+	fgen, _, _ := a.c.store.Latest(keyOf(fe))
+	wgen, _, _ := a.c.store.Latest(keyOf(w))
+	if ino(t, filepath.Join(fgen, modelcache.TreeDir, modelShard)) == ino(t, filepath.Join(wgen, modelcache.TreeDir, modelShard)) {
+		t.Fatal("the frontend's key still serves the worker's files")
+	}
+	if gens := a.c.store.Generations(keyOf(fe)); len(gens) != 1 {
+		t.Fatalf("the frontend's key has %d generations; the unused link should be gone", len(gens))
+	}
+}
+
+// After its download, a frontend is linked to its workers' copy only if a
+// seed of that copy leaves the tree its own download did, owners and modes
+// included. A download that left another mode (or, as another user,
+// other owners) is kept as the key's own copy.
+func TestModelCacheDoesNotLinkADownloadWithOtherOwnersOrModes(t *testing.T) {
+	kube := fake.NewSimpleClientset()
+	a := newMCNode(t, kube, "a", map[string]string{})
+	w := cachedWorker(t, a, kube, "w", "uw", modelFiles)
+	fe := initDone(frontendCachePod(t, "fe", "a", "ufe"), 0)
+	addPod(t, kube, fe)
+	a.downloaded(t, fe, modelFiles)
+	if err := os.Chmod(filepath.Join(a.c.podsRoot, "ufe", "volumes", "kubernetes.io~empty-dir", "ngc-models", "model/config.json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.downloaded(t, fe, nil) // report the tree as it is now
+	a.c.tick(context.Background())
+	mcEventually(t, "frontend key", func() bool { return a.has(keyOf(fe)) })
+	fgen, m, _ := a.c.store.Latest(keyOf(fe))
+	wgen, _, _ := a.c.store.Latest(keyOf(w))
+	if m.Linked || ino(t, filepath.Join(fgen, modelcache.TreeDir, modelShard)) == ino(t, filepath.Join(wgen, modelcache.TreeDir, modelShard)) {
+		t.Fatal("the frontend's key was linked to a copy whose modes differ from its own download's")
+	}
+}
