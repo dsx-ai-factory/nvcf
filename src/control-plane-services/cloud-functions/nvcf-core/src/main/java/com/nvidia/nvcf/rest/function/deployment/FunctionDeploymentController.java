@@ -272,6 +272,10 @@ public class FunctionDeploymentController {
                 functionDeploymentLookupService.getFunctionDeploymentEntityOrThrow(deploymentId);
         var functionId = deploymentEntity.getFunctionId();
         var functionVersionId = deploymentEntity.getKey().getFunctionVersionId();
+        
+        if (!ncaId.equals(deploymentEntity.getNcaId())) {
+            throw new com.nvidia.boot.exceptions.NotFoundException("Function Deployment not found");
+        }
 
         // Account Admin cannot update public function's deployment.
         azpsService
@@ -281,7 +285,8 @@ public class FunctionDeploymentController {
                                                              "update"));
         NvcfUtils.addTagsToCurrentSpan(tracer, Map.of(SPAN_TAG_NCA_ID, ncaId));
         rateLimiterService.verifyLimits(ncaId, functionId, functionVersionId);
-        return functionDeploymentFacade.updateGpuSpecification(deploymentEntity,
+        return functionDeploymentFacade.updateGpuSpecification(ncaId,
+                                                               deploymentEntity,
                                                                gpuSpecId,
                                                                updateGpuSpecRequest,
                                                                httpServletRequest,
