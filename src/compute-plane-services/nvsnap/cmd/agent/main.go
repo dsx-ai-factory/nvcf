@@ -232,10 +232,9 @@ func main() {
 	flag.StringVar(&config.Webhook.AgentPlacement, "webhook-agent-placement", "",
 		"The agent DaemonSet's nodeSelector and nodeAffinity as JSON; pods nvsnap creates without a GPU request run within it.")
 
-	// Accepted and ignored for one release, so a chart that still passes it
-	// does not stop the agent: group placeholders always skip the setup of
-	// volumes no restored process uses (internal/webhook/unused_volumes.go).
-	flag.Bool("webhook-skip-unused-inits", true, "Deprecated and ignored: always on.")
+	// Flags earlier releases took, accepted and ignored so that a chart that
+	// still passes them does not stop the agent (removed_flags.go).
+	registerRemovedFlags(flag.CommandLine)
 
 	flag.StringVar(&config.Webhook.DynamoNamespace, "webhook-dynamo-namespace", "",
 		"Fixed Dynamo namespace (DYN_NAMESPACE, DYN_NAMESPACE_PREFIX) for Dynamo components whose etcd and NATS are their instance's own; empty keeps the operator's.")
@@ -395,6 +394,7 @@ func main() {
 
 	log := logrus.New()
 	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+	warnRemovedFlags(flag.CommandLine, log)
 	// v0.0.88 instrumentation: confirm at boot whether prewarm is enabled.
 	log.WithField("prewarm", config.Prewarm).Info("nvsnap-agent config: page-cache prewarm")
 

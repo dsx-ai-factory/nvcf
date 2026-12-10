@@ -4788,11 +4788,36 @@ void *dlsym(void *handle, const char *name)
     return next(handle, name);
 }
 
+/* ── NCCL's verbs library, unless the workload names its own ──────────
+ * The webhook names libnvsnap_ibv.so in NVSNAP_IBV_LIB, not in
+ * NCCL_IBVERBS_LIB: a pod's env replaces a variable its image sets, and
+ * admission cannot read the image's. Here, before main and while the
+ * process has one thread, it becomes NCCL_IBVERBS_LIB only where the process
+ * has none: a value the image (or anything before) set, empty included, is
+ * the workload's own choice and wins. NCCL then keeps that library and its
+ * transport, and the capture preflight refuses a process whose NCCL holds
+ * RDMA outside libnvsnap_ibv (capture_preflight.go). Children inherit what
+ * is set here. Fails open: when it cannot be set, NCCL keeps the system's
+ * verbs. */
+__attribute__((constructor)) static void ibv_default_lib(void)
+{
+    const char *ours = getenv("NVSNAP_IBV_LIB");
+    if (!ours || !*ours) return;
+    const char *own = getenv("NCCL_IBVERBS_LIB");
+    if (own) {
+        if (strcmp(own, ours) && getenv("NVSNAP_GPUSHARE_DEBUG"))
+            logf_("NCCL_IBVERBS_LIB=%s is the workload's own: NCCL keeps it, not %s", own, ours);
+        return;
+    }
+    if (setenv("NCCL_IBVERBS_LIB", ours, 0))
+        logf_("cannot set NCCL_IBVERBS_LIB=%s (%s): NCCL keeps the system's verbs", ours, strerror(errno));
+}
+
 /* ── NCCL's verbs library, for an NCCL without NCCL_IBVERBS_LIB ────────
  * NCCL reads NCCL_IBVERBS_LIB from 2.30.7 (src/misc/ibvsymbols.cc); an
  * older one dlopens "libibverbs.so", then "libibverbs.so.1", and its RDMA
  * devices stay outside libnvsnap_ibv, so "quiesce" refuses the capture.
- * With the variable naming libnvsnap_ibv.so (the webhook sets it for
+ * With the variable naming libnvsnap_ibv.so (ibv_default_lib above, for
  * every pod under the library), NCCL's own dlopen of either name gets
  * that library, as a newer NCCL would load it.
  *

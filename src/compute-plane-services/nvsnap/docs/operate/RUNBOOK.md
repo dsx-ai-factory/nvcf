@@ -171,16 +171,23 @@ then skip the inits that only fill them.
 
 A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE is refused ("holds RDMA devices").
 
-- **Always on** (no switch): pods under the gpushare library get `NCCL_IBVERBS_LIB=/nvsnap/libnvsnap_ibv.so`, which
-  releases NCCL's RDMA state around the capture; NCCL keeps its transport. Not when the container sets
-  `NCCL_IBVERBS_LIB` itself, `webhook.debugEnv` sets it for the pod, the container mounts something else at `/nvsnap`,
-  or it has an `envFrom` that could set it (the annotation `nvsnap.io/gpushare-ibv: "true"` overrides that last case).
+- **Always on** (no switch): pods under the gpushare library get `NVSNAP_IBV_LIB=/nvsnap/libnvsnap_ibv.so`, which the
+  preloaded library makes `NCCL_IBVERBS_LIB` in each process that has none. `libnvsnap_ibv.so` releases NCCL's RDMA
+  state around the capture; NCCL keeps its transport. Not when the image or the container sets `NCCL_IBVERBS_LIB`
+  itself, `webhook.debugEnv` sets it for the pod, the container mounts something else at `/nvsnap`, or it has an
+  `envFrom` that could set it. The annotation `nvsnap.io/gpushare-ibv: "true"` sets `NCCL_IBVERBS_LIB` in the pod's
+  env, over the image's value and over `envFrom`.
+- **Image sets its own:** a process whose image sets `NCCL_IBVERBS_LIB` keeps that library, and a capture of it is
+  refused when its NCCL holds RDMA devices; the preflight finding names the library ("its NCCL_IBVERBS_LIB names
+  ..."). To capture it, annotate the pod `nvsnap.io/gpushare-ibv: "true"` (the workload owner's choice: NCCL then
+  loads `libnvsnap_ibv.so` over the system's verbs, not the image's library).
 - **Admission time only:** the webhook sets this when a pod is created. Pods already running when the agent is
   upgraded or rolled back keep what they had: recreate them to get it, or, after a rollback, to drop it. A version
   before this one injects it again for a pod annotated `nvsnap.io/gpushare-ibv: "true"`, or for every pod when its
   values set `webhook.gpushareIBV: true`: remove those before recreating pods. Recreate them from the workload's own
   template (its controller does), not from an exported spec of an admitted pod, which keeps the injected
-  `NCCL_IBVERBS_LIB`. Annotating a running pod `"false"` does not remove it either.
+  `NCCL_IBVERBS_LIB` (annotated `"true"`); a version before this one ignores the `NVSNAP_IBV_LIB` an unannotated
+  pod's spec carries. Annotating a running pod `"false"` does not remove it either.
 - **Restored pods keep it:** a pod restored from a capture taken while the library was loaded runs with it, whatever
   the webhook sets now: the restored processes keep their environment and mappings. To drop it after a rollback, start
   those workloads cold: first turn off their group-capture opt-in (`nvsnap.io/criu-capture: "true"` or

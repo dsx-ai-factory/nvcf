@@ -420,8 +420,20 @@ NCCL opens the node's RDMA devices when it starts, even when every rank is on
 one node, and keeps them, with its queue pairs and memory registrations, until
 the process exits. CRIU cannot dump them, so the capture preflight refuses
 such a pod. So every pod under the library, unless annotated
-`nvsnap.io/gpushare-ibv: "false"`, has its GPU containers get `NCCL_IBVERBS_LIB`
-pointed at `libnvsnap_ibv.so` from the node bundle; there is no cluster switch. A value the pod sets itself in
+`nvsnap.io/gpushare-ibv: "false"`, has NCCL in its GPU containers pointed at
+`libnvsnap_ibv.so` from the node bundle; there is no cluster switch.
+Unannotated, the webhook sets the path in `NVSNAP_IBV_LIB`, not in
+`NCCL_IBVERBS_LIB`: a pod's env replaces a variable its image sets, and
+admission cannot read the image's. The preload library makes it
+`NCCL_IBVERBS_LIB` before `main`, only in a process that has none
+(`gpushare.c`, `ibv_default_lib`), so a value the image sets wins: NCCL keeps
+that library, and the capture preflight refuses a process whose NCCL then
+holds RDMA devices, naming the library. nvsnap does not chain
+`libnvsnap_ibv.so` over the image's library: an NCCL older than 2.30.7 never
+loads it, so chaining would put a library under NCCL that NCCL did not use,
+and `libnvsnap_ibv.so` is tested only over the verbs NCCL would load. The
+annotation `"true"` is the workload owner's choice: it sets `NCCL_IBVERBS_LIB`
+in the pod's env, over the image's value. A value the pod sets itself in
 `env` wins. So does one an `envFrom` source might set, except over the
 annotation `"true"`. So does a value an operator configures for the pod in the
 chart's `webhook.debugEnv`. A container that mounts anything but the selected node
@@ -430,7 +442,7 @@ NCCL's RDMA off (`gpusharePatches`).
 NCCL reads `NCCL_IBVERBS_LIB` from 2.30.7. An older NCCL dlopens
 `libibverbs.so`, then `libibverbs.so.1`, by name; the preload library sends
 that dlopen to the library the variable names, when it is a path to
-`libnvsnap_ibv.so`, as the webhook sets it (`gpushare.c`, `ibv_redirect`). A bare
+`libnvsnap_ibv.so`, as the webhook (or `ibv_default_lib`) sets it (`gpushare.c`, `ibv_redirect`). A bare
 name is left alone: it would be searched from the preload library's `RUNPATH`, not
 NCCL's.
 

@@ -29,7 +29,10 @@ node bundle:
   library, and so cannot be checkpointed
   ([`internal/webhook/gpushare.go`](../../../internal/webhook/gpushare.go)).
 - The webhook always points NCCL at `libnvsnap_ibv.so` (no chart switch);
-  a pod annotated `nvsnap.io/gpushare-ibv: "false"` opts out. The webhook never replaces a `NCCL_IBVERBS_LIB` the container
+  a pod annotated `nvsnap.io/gpushare-ibv: "false"` opts out. Unannotated, it sets the path in `NVSNAP_IBV_LIB`, and
+  the preload library makes that `NCCL_IBVERBS_LIB` before `main` only in a process that has none, so a value the
+  image sets wins; the annotation `"true"` sets `NCCL_IBVERBS_LIB` itself. The webhook never replaces a
+  `NCCL_IBVERBS_LIB` the container
   sets in `env` or that `webhook.debugEnv` sets for the pod, skips a container whose `envFrom` may set it unless the
   annotation is `"true"`, and skips a container that mounts anything but the node bundle at `/nvsnap`.
   The preload library hands an NCCL older than 2.30.7, which ignores the variable, the same library when NCCL dlopens
