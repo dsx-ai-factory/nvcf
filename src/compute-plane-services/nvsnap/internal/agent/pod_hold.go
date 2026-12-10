@@ -385,13 +385,15 @@ func (a *Agent) holdRecordFor(name string) holdRecord {
 	return r
 }
 
-// holdRecord is a hold's record files: the first must be written, the
-// others (the copy for an older agent) are written as they can be.
+// holdRecord is a hold's record files: the primary, then the copy for an
+// older agent. Both must be written: a hold without its copy would be
+// invisible to an agent rolled back to, and stay frozen.
 type holdRecord []string
 
 func (r holdRecord) write(dirs []string) error {
-	for i, p := range r {
-		if err := writeHoldRecord(p, dirs); err != nil && i == 0 {
+	for _, p := range r {
+		if err := writeHoldRecord(p, dirs); err != nil {
+			r.remove()
 			return err
 		}
 	}
@@ -432,13 +434,15 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 		}
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
-			if filepath.Clean(dir) == filepath.Clean(primary) {
-				handled[e.Name()] = true
-			} else if handled[e.Name()] && dir == filepath.Join(a.config.CheckpointDir, ".pod-holds") {
+			if handled[e.Name()] && dir == filepath.Join(a.config.CheckpointDir, ".pod-holds") {
 				continue // the copy of a record handled above
 			}
 			var dirs []string
 			if b, err := os.ReadFile(p); err == nil && json.Unmarshal(b, &dirs) == nil {
+				if filepath.Clean(dir) == filepath.Clean(primary) {
+					// Only a record that reads: else its copy is read below.
+					handled[e.Name()] = true
+				}
 				rec := a.holdRecordFor(e.Name())
 				if left := thawAll(dirs, log); len(left) > 0 {
 					if filepath.Clean(dir) != filepath.Clean(primary) {
@@ -464,7 +468,7 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 					continue
 				}
 			}
-			_ = os.Remove(p)
+			_ = os.Remove(p) // unreadable, or thawed: its copy, if any, is read next
 		}
 	}
 }
@@ -522,7 +526,9 @@ func PodHoldDirs(hostRoot, holdDir, previous string, log *logrus.Entry) (string,
 			}
 			continue
 		}
-		prev = append(prev, filepath.Join(hostRoot, filepath.Clean(p), ".pod-holds"))
+		// Resolved as the host resolves it: an absolute symlink on the way
+		// (/var/lib/containerd -> /mnt/runtime) is the host's.
+		prev = append(prev, filepath.Join(hostPath(hostRoot, filepath.Clean(p)), ".pod-holds"))
 	}
 	return holdDir, prev
 }

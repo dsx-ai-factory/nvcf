@@ -459,3 +459,65 @@ func TestPodHoldRecordMirroredForRollback(t *testing.T) {
 		t.Errorf("records left in the hold dir: %d", len(ents))
 	}
 }
+
+// A hold whose copy for an older agent cannot be written is not taken: a
+// rollback would find no record of it. The primary record goes too.
+func TestPodHoldNeedsTheRollbackCopy(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	holdDir := t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: file, PodHoldDir: holdDir}}
+	pod := fakePodCgroup(t, "cri-a")
+	if err := a.holdCgroups(holdKey("s1", "ns", "p"), filepath.Join(pod, "cri-a"), false, logrus.NewEntry(logrus.New())); err == nil {
+		t.Error("a hold without its rollback copy was taken")
+	}
+	if frozenState(t, filepath.Join(pod, "cri-a")) == "1" {
+		t.Error("the pod was frozen without its rollback copy")
+	}
+	if ents, _ := os.ReadDir(holdDir); len(ents) != 0 {
+		t.Errorf("primary record left: %d", len(ents))
+	}
+}
+
+// A primary record left empty by a failed rewrite: the copy under the
+// checkpoint directory still names the hold, and recovery thaws it.
+func TestRecoverPodHoldsFallsBackToTheCopy(t *testing.T) {
+	ckpt, holdDir := t.TempDir(), t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: ckpt, PodHoldDir: holdDir}}
+	log := logrus.NewEntry(logrus.New())
+	pod := fakePodCgroup(t, "cri-a")
+	key := holdKey("s1", "ns", "p")
+	if err := a.holdCgroups(key, filepath.Join(pod, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.holdRecordPath(key)[0], nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	(&Agent{config: a.config}).recoverPodHolds(log)
+	if frozenState(t, filepath.Join(pod, "cri-a")) != "0" {
+		t.Error("the pod stayed frozen: recovery skipped the valid copy")
+	}
+}
+
+// An earlier checkpoint directory under a host symlink with an absolute
+// target (/var/lib/containerd -> /mnt/runtime) is read as the host
+// resolves it, not through the agent's own root.
+func TestPodHoldDirsResolvesHostSymlinks(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "mnt/runtime/nvsnap-checkpoints/.pod-holds"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "var/lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/mnt/runtime", filepath.Join(root, "var/lib/containerd")); err != nil {
+		t.Fatal(err)
+	}
+	_, prev := PodHoldDirs(root, "", "/var/lib/containerd/nvsnap-checkpoints", logrus.NewEntry(logrus.New()))
+	want := filepath.Join(root, "mnt/runtime/nvsnap-checkpoints/.pod-holds")
+	if len(prev) != 1 || prev[0] != want {
+		t.Errorf("previous = %q, want %q", prev, want)
+	}
+}
