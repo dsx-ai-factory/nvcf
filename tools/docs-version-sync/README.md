@@ -569,7 +569,7 @@ that each selected stack's deployment bundle exists:
 ```bash
 export NGC_EXTERNAL_API_KEY=<pull-only customer account key>
 go run -C tools/docs-version-sync . umbrella availability \
-  --manifest deploy/releases/<version>/manifest.json \
+  --manifest "$PWD/deploy/releases/<version>/manifest.json" \
   --inventories /tmp/selected-stack-inventories \
   --mode report
 ```
