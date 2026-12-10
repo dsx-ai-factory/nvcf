@@ -90,3 +90,41 @@ func TestRetireForDiskDetachesBeforeReleasingTheRank(t *testing.T) {
 		t.Fatal("the freed capture is still there")
 	}
 }
+
+// CodeRabbit (#4140), invariant 4, the bad order: a pod admitted for a
+// capture after the freeing listed the pods, before the rank is released.
+// The pod is not seeded (no ready marker comes) and starts cold once its
+// seed deadline passes, as with no capture; the rank is released, so the
+// next pod's admission is not given the gone capture and its rank is
+// captured again. Nothing is left naming files that are not there.
+func TestRetireForDiskAdmissionAfterThePodList(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	started := now.Add(-time.Hour).UTC().Format(time.RFC3339)
+	id := webhook.FallbackCaptureID("cold", 0)
+	writeFiles(t, filepath.Join(dir, id, webhook.FallbackCaptureTree), map[string]string{"cache/torchinductor/k.bin": strings.Repeat("x", 1<<20)})
+	ready := filepath.Join(dir, webhook.FallbackReadySubdir, id, webhook.FallbackReadyFile)
+	writeFiles(t, filepath.Dir(ready), map[string]string{webhook.FallbackReadyFile: ""})
+	kc := fake.NewSimpleClientset(cachedirRecord("cold", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n1", "startedAt.0": started}))
+	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)}
+	h.install(t)
+	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
+	a.noteDiskWanted(int64(h.avail)+1<<19, now) //nolint:gosec // test sizes
+	// The pod list is taken before the late pod is admitted: it is empty.
+	a.retireForDisk(context.Background(), listRecords(t, a), nil, now)
+	// The late pod's seed: no marker, so it waits out its deadline and
+	// starts cold.
+	if _, err := os.Stat(ready); err == nil {
+		t.Fatal("a pod admitted after the list would be seeded from a removed capture")
+	}
+	// The record no longer offers the capture, and the rank is open for
+	// the next pod to capture.
+	d := getRecord(t, a, cachedirRecordName("cold"))
+	if d["rank.0"] != "" || d["owner.0"] != "" {
+		t.Fatalf("record %v: the freed rank still names a capture", d)
+	}
+	ok, err := (&criuAutoRestorer{a: a}).claimCachedirRank(context.Background(), "cold", 0, now, cachedirOwnerNSCold)
+	if err != nil || !ok {
+		t.Fatalf("the next pod cannot capture the rank again: %v %v", ok, err)
+	}
+}
