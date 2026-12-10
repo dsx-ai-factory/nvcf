@@ -1298,6 +1298,47 @@ static struct {
 /* NCCL's RDMA devices open through libnvsnap_ibv (0: none, or not loaded). */
 static int ibv_devices(void);
 
+/* Which open file an fd is, not only its number, is told with kcmp
+ * (KCMP_FILE): NCCL's RDMA files (nvsnap_ibv_fds) and the fds this process
+ * exported (exps). A seccomp profile can deny kcmp (RuntimeDefault does,
+ * without CAP_SYS_PTRACE): then nothing here can be told apart, and every
+ * check that needs it refuses, named (FD_IDENTITY_TEXT), instead of taking
+ * a file on its number alone. kcmp_errno: the first denial, kept. */
+#define FD_IDENTITY_TEXT "fd-identity-unavailable"
+static int kcmp_errno;
+
+/* 1: a and b are the same open file; 0: not (or one is closed); -1: kcmp
+ * was denied (kcmp_errno set). */
+static int same_open_file(int a, int b)
+{
+    pid_t me = getpid();
+    long r = syscall(SYS_kcmp, me, me, KCMP_FILE, a, b);
+    if (r >= 0) return r == 0;
+    if (errno == EBADF) return 0;
+    int e = errno, was = 0;
+    if (__atomic_compare_exchange_n(&kcmp_errno, &was, e, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        logf_(FD_IDENTITY_TEXT ": kcmp: %s: open files cannot be told apart; a capture of this process is refused",
+              strerror(e));
+    errno = e;
+    return -1;
+}
+
+/* A capture check that needs kcmp, when it cannot be made: 1 and the named
+ * refusal in reply. */
+static int fd_identity_refusal(char *reply, size_t n)
+{
+    int e = __atomic_load_n(&kcmp_errno, __ATOMIC_SEQ_CST);
+    if (!e) {
+        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0 && same_open_file(fd, fd) < 0) e = errno;
+        if (fd >= 0) close(fd);
+    }
+    if (!e) return 0;
+    snprintf(reply, n, "err " FD_IDENTITY_TEXT " (kcmp denied: %s; a seccomp profile without it?): NCCL's RDMA files "
+             "and exported memory fds cannot be told from other files at the same numbers", strerror(e));
+    return 1;
+}
+
 /* A "quiesce" leaves NCCL's verbs calls held until "release" (see
  * nvsnap_ibv_fence): every path that lets the app run again without a
  * release lets them run too. Nothing after a release (the library keeps
@@ -1499,6 +1540,8 @@ static void do_quiesce(char *reply, size_t n)
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
     int ro, rm;
+    if (!reply[0] && (ibv_devices() > 0 || n_exps > 0 || __atomic_load_n(&kcmp_errno, __ATOMIC_SEQ_CST)))
+        fd_identity_refusal(reply, n);
     if (!reply[0] && rdma_files(&ro, &rm, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
@@ -1534,14 +1577,16 @@ static int void_export_copies(void)
 {
     DIR *d = opendir("/proc/self/fd");
     int nul = open("/dev/null", O_RDWR | O_CLOEXEC), nv = 0;
-    pid_t me = getpid();
     struct dirent *e;
     if (!d || nul < 0) nv = -1;
     while (nv >= 0 && (e = readdir(d))) {
-        int fd = atoi(e->d_name), fl;
+        int fd = atoi(e->d_name), fl, same = 0;
         if (e->d_name[0] == '.' || fd == dirfd(d) || fd == nul) continue;
         for (int i = 0; i < n_exps; i++) {
-            if (fd == exps[i].fd || syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, fd) != 0) continue;
+            /* kcmp denied: a copy cannot be told, so none is left behind
+             * unseen (fails closed: -1). */
+            if (fd == exps[i].fd || !(same = same_open_file(exps[i].fd, fd))) continue;
+            if (same < 0) { nv = -1; break; }
             if ((fl = fcntl(fd, F_GETFD)) < 0 || dup3(nul, fd, fl & FD_CLOEXEC ? O_CLOEXEC : 0) < 0) nv = -1;
             else nv++;
             break;
@@ -2303,13 +2348,17 @@ static void do_export(unsigned long long id, int fab, int s)
 static void do_whose(int fd, int s)
 {
     char rep[64] = "err not ours";
-    pid_t me = getpid();
     if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
-    for (int i = 0; i < n_exps; i++)
-        if (exps[i].id && syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, fd) == 0) {
+    for (int i = 0; i < n_exps; i++) {
+        int same = exps[i].id ? same_open_file(exps[i].fd, fd) : 0;
+        /* Cannot tell: neither "ours" nor "not ours" (kcmp_errno is set:
+         * this process's quiesce refuses). */
+        if (same < 0) { snprintf(rep, sizeof(rep), "err " FD_IDENTITY_TEXT); break; }
+        if (same) {
             snprintf(rep, sizeof(rep), "ok %llu%s", exps[i].id, exps[i].mc ? " mc" : "");
             break;
         }
+    }
     pthread_mutex_unlock(&mu);
     msg_send(s, rep, -1);
 }
@@ -2548,6 +2597,9 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
                                                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ.:-")])) {
         snprintf(reply, n, "err unknown command"); return;
     }
+    /* NCCL's RDMA, left to "release", is told from other RDMA by kcmp:
+     * without it, refuse before anything is paused. */
+    if (!strcmp(op, "pause") && ibv_devices() > 0 && fd_identity_refusal(reply, n)) return;
     if (!is_init || !ensure || !release || !run || !is_init()) {
         snprintf(out, sizeof(out), "ok no Python");
     } else if (__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST)) {
@@ -3343,8 +3395,10 @@ static int self_export(void *os, int fab, unsigned long long *key, int *mc)
         if (fexps[i].id && !memcmp(fexps[i].fh.data, ((CUmemFabricHandle *)os)->data, sizeof(fexps[i].fh.data))) {
             *key = fexps[i].id; *mc = fexps[i].mc; found = me;
         }
+    /* kcmp denied: not found here (the peers are asked), and kcmp_errno
+     * makes this process's quiesce refuse. */
     for (int i = 0; !fab && !found && i < n_exps; i++)
-        if (exps[i].id && syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, (int)(uintptr_t)os) == 0) {
+        if (exps[i].id && same_open_file(exps[i].fd, (int)(uintptr_t)os) > 0) {
             *key = exps[i].id; *mc = exps[i].mc; found = me;
         }
     pthread_mutex_unlock(&mu);

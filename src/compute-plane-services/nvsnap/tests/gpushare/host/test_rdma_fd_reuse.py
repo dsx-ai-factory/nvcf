@@ -27,6 +27,11 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
   * another file on NCCL's file (a dup) counts;
   * "release" leaves no file of NCCL's device open (the library's copies
     of NCCL's files close with them);
+  * with kcmp denied (a seccomp filter, as RuntimeDefault denies it),
+    mx-pause and "quiesce" refuse before anything is released, named
+    "fd-identity-unavailable", and the export checks (this process's own
+    export, a peer's "whose", the copies "release" voids, "quiesce") fail
+    closed with the same name instead of taking "different file";
   * end to end, nixl-pause in a vLLM worker refuses the reused number and
     passes with NCCL's files alone.
 
@@ -58,10 +63,57 @@ from test_rdma_nccl import STUB, rdma_defines  # noqa: E402
 #   dup      another file on NCCL's file (dup), at another number
 #   suspend  "release" (nvsnap_ibv_suspend), then counts every RDMA file
 #            left, NCCL's included
+#   denied   kcmp denied (a seccomp filter), as a RuntimeDefault profile does
+# or, without opening a device, the export checks (exps), with kcmp
+# allowed ("export") or denied ("export-denied").
 # then prints the pause's count, whether mx-pause and "quiesce" passed,
 # and how many devices are still open in the fake verbs.
 PROBE = r"""
 #include "gpushare.c"
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+
+/* As a seccomp profile that denies kcmp (RuntimeDefault without
+ * CAP_SYS_PTRACE): EPERM. */
+static void deny_kcmp(void)
+{
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kcmp, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { sizeof(f) / sizeof(f[0]), f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) exit(9);
+}
+
+/* The export checks (exps): one exported fd, and the app's own copy of it.
+ * Prints whether this process finds its own export, what a peer asking
+ * "whose" is told, how many copies "release" points at /dev/null, and
+ * whether "quiesce" passed (and named the refusal). */
+static int exports(int deny)
+{
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC), app = dup(fd), sv[2];
+    if (fd < 0 || app < 0 || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) return 6;
+    PUSH(exps, ((struct exp){ fd, 1, 0, 0 }));
+    if (deny) deny_kcmp();
+    unsigned long long key = 0;
+    int mc = 0, self = self_export((void *)(uintptr_t)app, 0, &key, &mc) != 0;
+    char who[64] = "";
+    do_whose(app, sv[0]);
+    if (recv(sv[1], who, sizeof(who) - 1, 0) < 0) return 6;
+    pthread_mutex_lock(&mu);
+    int voided = void_export_copies();
+    pthread_mutex_unlock(&mu);
+    char rep[GPUSHARE_REPLY_MAX];
+    do_quiesce(rep, sizeof(rep));
+    printf("self=%d whose_ok=%d whose_named=%d voided=%d quiesce_ok=%d quiesce_named=%d\n", self,
+           !strncmp(who, "ok ", 3), !!strstr(who, FD_IDENTITY_TEXT), voided, !strcmp(rep, "ok quiesced"),
+           !!strstr(rep, FD_IDENTITY_TEXT));
+    return 0;
+}
 
 /* Only the library's commands (do_py, do_quiesce) and their replies: not
  * its internal scan, whose shape other changes may move. */
@@ -118,6 +170,8 @@ int main(int argc, char **argv)
     int (*closedev)(void *) = (int (*)(void *))dlsym(h, "ibv_close_device");
     int (*fds)(int *, int) = (int (*)(int *, int))dlsym(h, "nvsnap_ibv_fds");
     if (!list || !opendev || !closedev || !fds) return 4;
+    if (!strcmp(c, "export")) return exports(0);
+    if (!strcmp(c, "export-denied")) return exports(1);
     void **l = list(NULL), *ctx = l ? opendev(l[0]) : NULL;
     if (!ctx) return 5;
     /* Loaded by the library's first call. */
@@ -134,6 +188,8 @@ int main(int argc, char **argv)
         open_at(nccl);
     } else if (!strcmp(c, "dup")) {
         if (dup(nccl) < 0) return 6;
+    } else if (!strcmp(c, "denied")) {
+        deny_kcmp();
     } else if (!strcmp(c, "suspend")) {
         /* "release": every file of NCCL's device closes, copies too. */
         int (*suspend)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_suspend");
@@ -152,10 +208,11 @@ int main(int argc, char **argv)
     if (!strncmp(rep, "ok", 2) ? !s || sscanf(s, "; %d RDMA device file(s) open, %d mapped", &o, &m) != 2
                                : sscanf(rep, "err %d RDMA device file(s) still open, %d mapped", &o, &m) != 2)
         fprintf(stderr, "mx-pause: %s\n", rep);
-    printf("pause_open=%d pause_mapped=%d mx_pause_ok=%d\n", o, m, !strncmp(rep, "ok", 2));
+    printf("pause_open=%d pause_mapped=%d mx_pause_ok=%d mx_named=%d\n", o, m, !strncmp(rep, "ok", 2),
+           !!strstr(rep, FD_IDENTITY_TEXT));
     do_quiesce(rep, sizeof(rep));
-    printf("quiesce_ok=%d quiesce_rdma=%d\n", !strcmp(rep, "ok quiesced"),
-           !!strstr(rep, "outside NCCL's verbs library"));
+    printf("quiesce_ok=%d quiesce_rdma=%d quiesce_named=%d\n", !strcmp(rep, "ok quiesced"),
+           !!strstr(rep, "outside NCCL's verbs library"), !!strstr(rep, FD_IDENTITY_TEXT));
     printf("devices_open=%d\n", live());
     return 0;
 }
@@ -239,6 +296,28 @@ class RdmaFdReuse(unittest.TestCase):
         out = self.probe("suspend")
         self.assertEqual((out["suspend_ok"], out["left_open"], out["devices_open"]), ("1", "0", "0"),
                          "RDMA files left after the release: %s" % out)
+
+    def test_kcmp_denied_refuses_named_before_release(self):
+        # A seccomp profile that denies kcmp: NCCL's files cannot be told
+        # from another's at the same number. mx-pause refuses before it
+        # pauses anything, quiesce refuses, both with the named reason the
+        # agent classes (metrics.FDIdentityText); NCCL's device stays open.
+        out = self.probe("denied")
+        self.assertEqual((out["mx_pause_ok"], out["mx_named"]), ("0", "1"), out)
+        self.assertEqual((out["quiesce_ok"], out["quiesce_named"]), ("0", "1"), out)
+        self.assertEqual(out["devices_open"], "1", "something was released: %s" % out)
+
+    def test_export_checks_find_the_exported_file(self):
+        out = self.probe("export")
+        self.assertEqual((out["self"], out["whose_ok"], out["voided"], out["quiesce_ok"]), ("1", "1", "1", "1"), out)
+
+    def test_export_checks_fail_closed_when_kcmp_is_denied(self):
+        # Before: a denied kcmp read as "another file": not our export, a
+        # peer told "not ours", the app's copy left open, and quiesce passed.
+        out = self.probe("export-denied")
+        self.assertEqual((out["self"], out["whose_ok"], out["whose_named"]), ("0", "0", "1"), out)
+        self.assertEqual(out["voided"], "-1", "release would leave the app's copy of its export open: %s" % out)
+        self.assertEqual((out["quiesce_ok"], out["quiesce_named"]), ("0", "1"), out)
 
     def test_reused_number_counts_and_refuses_before_release(self):
         out = self.probe("reuse")

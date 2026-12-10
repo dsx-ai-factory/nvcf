@@ -241,8 +241,8 @@ static int same_file(int fd, int pin)
     pid_t me = getpid();
     long r = syscall(SYS_kcmp, me, me, KCMP_FILE, fd, pin);
     if (r < 0 && errno != EBADF && !__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
-        logf_("kcmp: %s: NCCL's RDMA files cannot be told from another user's; the capture checks count them",
-              strerror(errno));
+        logf_("fd-identity-unavailable: kcmp: %s: NCCL's RDMA files cannot be told from another user's; "
+              "the capture checks count them", strerror(errno));
     return r == 0;
 }
 

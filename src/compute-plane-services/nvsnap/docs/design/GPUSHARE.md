@@ -581,7 +581,14 @@ KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
 (`nvsnap_ibv_fds`), and mappings of those devices: another user's open file
-still fails the pause, even on one of NCCL's devices. A mapping of one of
+still fails the pause, even on one of NCCL's devices. The library names a
+number only while it is still the file NCCL opened there (it holds a copy
+of each and compares them with `kcmp`): a number NCCL's file had, reused by
+another file, fails the pause. `kcmp` also tells this process's exported
+memory fds apart. Where a seccomp profile denies it (RuntimeDefault without
+`CAP_SYS_PTRACE`), the pauses and `quiesce` refuse before anything is
+released, named `fd-identity-unavailable` (the agent's `fd_identity`
+reason), instead of going by number. A mapping of one of
 NCCL's devices that another user left after closing its file cannot be told
 from NCCL's; rdma-core unmaps at close, so none is expected, and the dump
 would fail on it and roll the workload back. The check stays at the pause,
