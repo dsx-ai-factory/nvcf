@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,7 +51,7 @@ type podHold struct {
 	// frozenAt is when target was frozen (frozen_clock.go); zero when the
 	// hold left it running.
 	frozenAt clocks
-	record   string // the hold's record, for an agent that restarts
+	record   holdRecord // the hold's record, for an agent that restarts
 	timer    *time.Timer
 }
 
@@ -189,7 +190,7 @@ func (a *Agent) holdCgroups(key, target string, keep bool, log *logrus.Entry) er
 	}
 	// Unrecorded, a hold would outlive an agent restart: the record is
 	// what the next run thaws (recoverPodHolds).
-	if err := writeHoldRecord(h.record, dirs); err != nil {
+	if err := h.record.write(dirs); err != nil {
 		a.holds.mu.Lock()
 		if a.holds.m[key] == h {
 			delete(a.holds.m, key)
@@ -296,11 +297,11 @@ func (a *Agent) releaseHold(key string, log *logrus.Entry) {
 	}
 	if left := thawAll(h.frozen, log); len(left) > 0 {
 		// Kept recorded until thawed: retried here, and by the next run.
-		_ = writeHoldRecord(h.record, left)
+		_ = h.record.write(left)
 		go retryThaw(h.record, left, log)
 		return
 	}
-	_ = os.Remove(h.record)
+	h.record.remove()
 	log.WithField("containers", len(h.frozen)).Info("pod hold: pod thawed")
 }
 
@@ -322,16 +323,16 @@ func thawAll(dirs []string, log *logrus.Entry) []string {
 var thawRetry = struct{ first, max, total time.Duration }{time.Second, 30 * time.Second, podHoldTimeout}
 
 // retryThaw thaws dirs until it can, then removes their record.
-func retryThaw(record string, dirs []string, log *logrus.Entry) {
+func retryThaw(record holdRecord, dirs []string, log *logrus.Entry) {
 	wait := thawRetry.first
 	for deadline := time.Now().Add(thawRetry.total); time.Now().Before(deadline); wait = min(2*wait, thawRetry.max) {
 		time.Sleep(wait)
 		if dirs = thawAll(dirs, log); len(dirs) == 0 {
-			_ = os.Remove(record)
+			record.remove()
 			log.Info("pod hold: pod thawed on a retry")
 			return
 		}
-		_ = writeHoldRecord(record, dirs)
+		_ = record.write(dirs)
 	}
 	log.WithField("cgroups", dirs).Error("pod hold: cannot thaw the pod; the next run of the agent tries again")
 }
@@ -369,8 +370,38 @@ func (a *Agent) holdRecordDirsToRecover() []string {
 	return dirs
 }
 
-func (a *Agent) holdRecordPath(key string) string {
-	return filepath.Join(a.holdRecordDir(), strings.NewReplacer("/", "_").Replace(key)+".json")
+// holdRecordPath is the record of hold key: in holdRecordDir, and also
+// under the checkpoint directory when that is elsewhere, where an agent
+// from before PodHoldDir (a rollback) looks for it.
+func (a *Agent) holdRecordPath(key string) holdRecord {
+	return a.holdRecordFor(strings.NewReplacer("/", "_").Replace(key) + ".json")
+}
+
+func (a *Agent) holdRecordFor(name string) holdRecord {
+	r := holdRecord{filepath.Join(a.holdRecordDir(), name)}
+	if legacy := filepath.Join(a.config.CheckpointDir, ".pod-holds"); filepath.Clean(legacy) != filepath.Clean(a.holdRecordDir()) {
+		r = append(r, filepath.Join(legacy, name))
+	}
+	return r
+}
+
+// holdRecord is a hold's record files: the first must be written, the
+// others (the copy for an older agent) are written as they can be.
+type holdRecord []string
+
+func (r holdRecord) write(dirs []string) error {
+	for i, p := range r {
+		if err := writeHoldRecord(p, dirs); err != nil && i == 0 {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r holdRecord) remove() {
+	for _, p := range r {
+		_ = os.Remove(p)
+	}
 }
 
 func writeHoldRecord(path string, dirs []string) error {
@@ -390,6 +421,7 @@ func writeHoldRecord(path string, dirs []string) error {
 // which it can write, for the retries and the next run.
 func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 	primary := a.holdRecordDir()
+	handled := map[string]bool{}
 	for _, dir := range a.holdRecordDirsToRecover() {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -400,29 +432,37 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 		}
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
+			if filepath.Clean(dir) == filepath.Clean(primary) {
+				handled[e.Name()] = true
+			} else if handled[e.Name()] && dir == filepath.Join(a.config.CheckpointDir, ".pod-holds") {
+				continue // the copy of a record handled above
+			}
 			var dirs []string
 			if b, err := os.ReadFile(p); err == nil && json.Unmarshal(b, &dirs) == nil {
+				rec := a.holdRecordFor(e.Name())
 				if left := thawAll(dirs, log); len(left) > 0 {
-					rec := p
 					if filepath.Clean(dir) != filepath.Clean(primary) {
-						rec = filepath.Join(primary, e.Name())
 						var have []string
-						if b, err := os.ReadFile(rec); err == nil && json.Unmarshal(b, &have) == nil {
+						if b, err := os.ReadFile(rec[0]); err == nil && json.Unmarshal(b, &have) == nil {
 							left = append(have, left...)
 						}
-						if err := writeHoldRecord(rec, left); err != nil {
+						if err := rec.write(left); err != nil {
 							log.WithError(err).WithField("hold", p).Error("pod hold: cannot move an unthawed hold record")
-							rec = p
-						} else {
+							rec = holdRecord{p}
+						} else if !slices.Contains(rec, p) {
 							_ = os.Remove(p)
 						}
 					} else {
-						_ = writeHoldRecord(p, left)
+						_ = rec.write(left)
 					}
 					go retryThaw(rec, left, log)
 					continue
 				}
 				log.WithFields(logrus.Fields{"hold": e.Name(), "dir": dir}).Warn("pod hold: thawed a pod held by an earlier run of the agent")
+				if filepath.Clean(dir) == filepath.Clean(primary) {
+					rec.remove()
+					continue
+				}
 			}
 			_ = os.Remove(p)
 		}
@@ -444,7 +484,7 @@ func (a *Agent) holdMember(ctx context.Context, session, ns, pod, container stri
 // its hold record. A dump that ends the container's processes (a capture
 // that stops the instance) leaves no cgroup to thaw: that is the end of
 // the hold, not a failure. A thaw that fails otherwise is retried.
-func thawAfterDump(cg, record string, log *logrus.Entry) {
+func thawAfterDump(cg string, record holdRecord, log *logrus.Entry) {
 	err := setFrozen(cg, false)
 	switch {
 	case err == nil:
@@ -455,7 +495,7 @@ func thawAfterDump(cg, record string, log *logrus.Entry) {
 		go retryThaw(record, []string{cg}, log)
 		return
 	}
-	_ = os.Remove(record)
+	record.remove()
 }
 
 // PodHoldDirs resolves Config.PodHoldDir and Config.PreviousPodHoldDirs
