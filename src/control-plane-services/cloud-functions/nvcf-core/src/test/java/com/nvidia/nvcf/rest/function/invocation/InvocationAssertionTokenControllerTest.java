@@ -114,7 +114,7 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
                                                                         .build(),
                                                                 BasicFunctionDto
                                                                         .builder()
-                                                                        .functionVersionId(TEST_FUNCTION_ID_2)
+                                                                        .functionId(TEST_FUNCTION_ID_2)
                                                                         .build())
                                                        )
                                      .clientId("test_client_id")
@@ -220,6 +220,7 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
                                          MultiFunctionsInvocationTokenRequest assertionTokenRequest,
                                          HttpStatus expectedStatus) {
         setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setFunctionActive(TEST_FUNCTION_ID_2, TEST_VERSION_ID_2);
         var requestEntity = RequestEntity.post("/v2/nvcf/tokens/functions")
                 .header("Authorization", "Bearer " + token)
                 .body(assertionTokenRequest);
@@ -300,6 +301,7 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
     void getAssertionToken(String token, InvocationTokenRequest assertionTokenRequest,
                            HttpStatus expectedStatus) {
         setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setFunctionActive(TEST_FUNCTION_ID_2, TEST_VERSION_ID_2);
         var requestEntity = RequestEntity.post("/v2/nvcf/tokens/functions/" + TEST_FUNCTION_ID +
                                                        "/versions/" + TEST_VERSION_ID_1)
                 .header("Authorization", "Bearer " + token)
@@ -337,6 +339,7 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
                                                    InvocationTokenRequest assertionTokenRequest,
                                                    HttpStatus expectedStatus) {
         setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        setFunctionActive(TEST_FUNCTION_ID_2, TEST_VERSION_ID_2);
         var requestEntity = RequestEntity.post("/v2/nvcf/tokens/functions/" + TEST_FUNCTION_ID)
                 .header("Authorization", "Bearer " + token)
                 .body(assertionTokenRequest);
