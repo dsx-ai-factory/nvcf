@@ -1518,7 +1518,19 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 
 // updateGroupRecord applies change to the group record of key; change
 // returns false to leave the record as it is.
+// groupRecordWriteTimeout bounds one updateGroupRecord: a get and an update
+// of one ConfigMap, repeated on a conflict (retry.DefaultRetry: at most 5
+// tries, 10ms apart), each round trip normally milliseconds. Many callers
+// pass contexts that carry no deadline and the clients set no request
+// timeout, so without it a ConfigMap call to an API server that does not
+// answer holds what follows it, such as a restored pod's mark, forever. A
+// write that times out is the caller's error, as any other failure is.
+// 10s, as a registration write's attempt. Unmeasured.
+var groupRecordWriteTimeout = 10 * time.Second
+
 func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, change func(map[string]string) bool) error {
+	ctx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+	defer cancel()
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})

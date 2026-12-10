@@ -373,6 +373,7 @@ go_test(
         "@io_k8s_client_go//dynamic/fake",
         "@io_k8s_client_go//kubernetes",
         "@io_k8s_client_go//kubernetes/fake",
+        "@io_k8s_client_go//kubernetes/typed/core/v1:core",
         "@io_k8s_client_go//rest",
         "@io_k8s_client_go//testing",
         "@io_k8s_client_go//tools/record",

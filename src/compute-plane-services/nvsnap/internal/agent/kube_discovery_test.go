@@ -26,7 +26,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -915,6 +917,87 @@ func TestCRIUAutoRestore_GroupRecordBeforeMark(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// stallingKube is a clientset whose ConfigMap reads record whether their
+// context has a deadline, and wait for it to end, as an API server that
+// does not answer: with no deadline such a read would never return, so it
+// fails at once instead and is recorded as unbounded. Reads stall only
+// once stall is set.
+type stallingKube struct {
+	kubernetes.Interface
+	mu        sync.Mutex
+	stall     bool
+	unbounded int
+}
+
+func (k *stallingKube) CoreV1() typedcorev1.CoreV1Interface {
+	return stallingCoreV1{k.Interface.CoreV1(), k}
+}
+
+type stallingCoreV1 struct {
+	typedcorev1.CoreV1Interface
+	k *stallingKube
+}
+
+func (c stallingCoreV1) ConfigMaps(ns string) typedcorev1.ConfigMapInterface {
+	return stallingConfigMaps{c.CoreV1Interface.ConfigMaps(ns), c.k}
+}
+
+type stallingConfigMaps struct {
+	typedcorev1.ConfigMapInterface
+	k *stallingKube
+}
+
+func (c stallingConfigMaps) Get(ctx context.Context, name string, o metav1.GetOptions) (*corev1.ConfigMap, error) {
+	c.k.mu.Lock()
+	stall := c.k.stall
+	c.k.mu.Unlock()
+	if !stall {
+		return c.ConfigMapInterface.Get(ctx, name, o)
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		c.k.mu.Lock()
+		c.k.unbounded++
+		c.k.mu.Unlock()
+		return nil, errors.New("unbounded call")
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// A group record write that stalls does not hold the restored pod's mark:
+// the write has a deadline though its caller's context has none, and the
+// pod is marked restored when it passes.
+func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
+	old := groupRecordWriteTimeout
+	groupRecordWriteTimeout = time.Millisecond
+	t.Cleanup(func() { groupRecordWriteTimeout = old })
+	ctx := context.Background()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
+		Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	kc := &stallingKube{Interface: k8sfake.NewSimpleClientset(pod)}
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		kc.mu.Lock()
+		kc.stall = true // the API server stops answering once the restore ran
+		kc.mu.Unlock()
+		return &RestoreResult{}, nil
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+
+	a.criuRestorer().restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "k1", false)
+
+	if kc.unbounded != 0 {
+		t.Errorf("%d group record reads with no deadline", kc.unbounded)
+	}
+	p, _ := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
+	if p.Annotations[webhook.CRIURestoredAnnotation] == "" {
+		t.Error("the restored pod is not marked restored after the group record write stalled")
 	}
 }
 

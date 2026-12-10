@@ -336,6 +336,9 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		c.recordLoneRestore(ctx, ns, pod, id, container, log)
 		// The group record before the mark, which ends every retry: an
 		// agent that stops between them retries and names the pod there.
+		// A write that fails or times out (groupRecordWriteTimeout) is
+		// logged and the pod marked all the same: it runs its restored
+		// engine, and only its capture's verification waits on the record.
 		took, now := time.Since(t0), time.Now()
 		record(func(d map[string]string) bool {
 			changed := recordRestored(d, id, string(uid)+"/"+container)
