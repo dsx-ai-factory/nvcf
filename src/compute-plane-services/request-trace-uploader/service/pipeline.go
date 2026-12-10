@@ -160,8 +160,10 @@ func (u *Uploader) drain(ctx context.Context, began time.Time, extDone <-chan st
 	if waiting {
 		still.observe(u.activeState())
 	}
+	intakeNow := false
 	endWait := func(until string) {
 		waiting = false
+		intakeNow = until == "deadline"
 		cancel()
 		stopPoll()
 		slog.Info("drain stopped waiting for the spool to go quiet", "until", until, "waited_seconds", time.Since(began).Seconds())
@@ -223,6 +225,10 @@ func (u *Uploader) drain(ctx context.Context, began time.Time, extDone <-chan st
 			}
 		}
 		delay := u.drainDelay(deadline, roundBegan, polled)
+		if intakeNow {
+			delay = 0
+			intakeNow = false
+		}
 		if waiting {
 			now := time.Now()
 			delay = min(delay, quiet/2, cutoff.Sub(now), max(quiet-still.stillFor(now), earliest.Sub(now)))

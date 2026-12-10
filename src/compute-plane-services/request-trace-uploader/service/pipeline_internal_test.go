@@ -1068,3 +1068,47 @@ func TestDrainResendsARetryThatBecomesDueDuringTheFinalPoll(t *testing.T) {
 		t.Fatal("retry did not persist its new receipt")
 	}
 }
+
+func TestDrainTakesClosedWorkImmediatelyAfterTheQuietWaitCutoff(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("initial", 1)).Bytes())
+	late := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("late", 2)).Bytes())
+	fake := backendtest.NewFake()
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.DrainTimeout = time.Second
+	u.cfg.DrainQuiet = 700 * time.Millisecond
+	u.cfg.StatusInterval = time.Hour
+	ctx := context.Background()
+	if err := u.start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	cutoff := began.Add(u.cfg.DrainTimeout - u.cfg.DrainQuiet)
+	closed := false
+	u.point = func(name string) {
+		if name == PointReceiptSaved && !closed {
+			// Intake already scanned. Close the next segment, then keep
+			// this round running until its quiet-wait context expires.
+			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 3)).Bytes())
+			closed = true
+			time.Sleep(time.Until(cutoff) + 20*time.Millisecond)
+		}
+		if name == PointPrepared && closed {
+			// Prepare completion takes longer than the final poll's
+			// 100 ms margin, but fits easily after the quiet-wait cutoff.
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	drainCtx, cancel := context.WithDeadline(ctx, began.Add(u.cfg.DrainTimeout))
+	defer cancel()
+	err := u.drain(drainCtx, began, nil, func() {})
+	if got := fake.SubmitCalls(); got != 2 {
+		t.Fatalf("submits = %d, want the segment closed after the scan delivered before the drain deadline", got)
+	}
+	if err != nil {
+		t.Fatalf("drain = %v, want delivery and confirmation before the deadline", err)
+	}
+	if _, err := os.Stat(late); !os.IsNotExist(err) {
+		t.Fatalf("late source after drain: %v, want removed after confirmation", err)
+	}
+}
