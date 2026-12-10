@@ -304,6 +304,8 @@ func TestModelCacheKeepsTheDownloadOfAPodItsLinkDidNotServe(t *testing.T) {
 		_, m, ok := a.c.store.Latest(keyOf(fe))
 		return ok && !m.Linked
 	})
+	// The harvest publishes the download, then removes the link.
+	harvestEnded(t, a, fe)
 	fgen, _, _ := a.c.store.Latest(keyOf(fe))
 	wgen, _, _ := a.c.store.Latest(keyOf(w))
 	if ino(t, filepath.Join(fgen, modelcache.TreeDir, modelShard)) == ino(t, filepath.Join(wgen, modelcache.TreeDir, modelShard)) {
