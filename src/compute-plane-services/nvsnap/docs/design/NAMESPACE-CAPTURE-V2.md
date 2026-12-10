@@ -5,9 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Namespace capture v2: the namespace is the unit
 
-Status: built behind `agent.namespaceCapture` (default off), not yet run
-on a GPU cluster. The v1 group capture path is unchanged with the flag
-off. Code: `internal/nscapture` (every decision), `internal/agent/ns_capture.go`
+Status: always on for CRIU deployments (`captureMethod: criu`): admission
+takes a namespace through v2, with no switch to turn it off; the
+deployed version gates it. `agent.namespaceCapture` only tunes it (edge
+and exclude selectors, hold and wait limits). Code: `internal/nscapture` (every decision), `internal/agent/ns_capture.go`
 (the capture and restore drivers), `internal/agent/ns_worker_hold.go` (the
 worker hold's lease and state file), `internal/webhook/ns_capture.go`
 (admission). End-to-end tests over a fake cluster:
