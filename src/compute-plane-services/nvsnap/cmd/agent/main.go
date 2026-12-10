@@ -420,8 +420,7 @@ func main() {
 	// Pod holds are recorded where a data root move cannot hide them, and
 	// recovered from earlier checkpoint directories too (env only, so an
 	// older image ignores them).
-	config.PodHoldDir, config.PreviousPodHoldDirs = agent.PodHoldDirs(*hostRootDir,
-		os.Getenv("NVSNAP_POD_HOLD_DIR"), os.Getenv("NVSNAP_PREVIOUS_CHECKPOINT_DIRS"), log.WithField("subsys", "pod-hold"))
+	configurePodHolds(&config, *hostRootDir, os.Getenv, log.WithField("subsys", "pod-hold"))
 
 	// Before anything writes data: refuse to run with the data on the
 	// runtime's image filesystem. A blocked agent stays alive and not
@@ -536,4 +535,11 @@ func parseDurationEnv(key string) time.Duration {
 		}
 	}
 	return 0
+}
+
+// configurePodHolds sets where holds are recorded and the earlier
+// checkpoint directories recovery reads, from the chart's env.
+func configurePodHolds(cfg *agent.Config, hostRoot string, getenv func(string) string, log *logrus.Entry) {
+	cfg.PodHoldDir, cfg.PreviousPodHoldDirs = agent.PodHoldDirs(hostRoot,
+		getenv("NVSNAP_POD_HOLD_DIR"), getenv("NVSNAP_PREVIOUS_CHECKPOINT_DIRS"), log)
 }

@@ -56,3 +56,48 @@ func TestBlockedStartupThawsHoldsBeforeServing(t *testing.T) {
 		t.Error("the blocked agent did not serve its probes")
 	}
 }
+
+// The startup wiring after a data root move: an older agent held a pod
+// under its checkpoint directory, which the host reaches through an
+// absolute symlink (/var/lib/containerd -> /mnt/runtime). The chart's env
+// names that directory; startup (configurePodHolds, then the blocked path)
+// thaws the pod.
+func TestStartupThawsAHoldUnderAPreviousCheckpointDir(t *testing.T) {
+	hostRoot := t.TempDir()
+	oldHolds := filepath.Join(hostRoot, "mnt/runtime/nvsnap-checkpoints/.pod-holds")
+	if err := os.MkdirAll(oldHolds, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(hostRoot, "var/lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/mnt/runtime", filepath.Join(hostRoot, "var/lib/containerd")); err != nil {
+		t.Fatal(err)
+	}
+	cg := filepath.Join(t.TempDir(), "kubepods", "pod1", "cri-main")
+	if err := os.MkdirAll(cg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	freeze := filepath.Join(cg, "cgroup.freeze")
+	if err := os.WriteFile(freeze, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal([]string{cg})
+	if err := os.WriteFile(filepath.Join(oldHolds, "s1_ns_p.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"NVSNAP_POD_HOLD_DIR":             t.TempDir(),
+		"NVSNAP_PREVIOUS_CHECKPOINT_DIRS": "/var/lib/containerd/nvsnap-checkpoints",
+	}
+	log := logrus.NewEntry(logrus.New())
+	cfg := agent.Config{CheckpointDir: t.TempDir(), ListenAddr: "127.0.0.1:0"}
+	configurePodHolds(&cfg, hostRoot, func(k string) string { return env[k] }, log)
+	serve := func(context.Context, string, agent.DataFSVerdict) error { return nil }
+	if err := runDataFSBlocked(context.Background(), cfg, agent.DataFSVerdict{Result: agent.DataFSOnImage}, nil, log, serve); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(freeze); string(got) != "0" {
+		t.Errorf("the pod an older agent held stays frozen after startup (cgroup.freeze=%q)", got)
+	}
+}
