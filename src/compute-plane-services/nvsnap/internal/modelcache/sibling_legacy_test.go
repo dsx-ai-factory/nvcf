@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"testing"
+	"time"
 )
 
 // oldShape rewrites gen's manifest as a build from before Manifest.Linked
@@ -30,14 +31,16 @@ func oldShape(t *testing.T, gen string) {
 // A link an earlier build made to a sibling's copy records no Linked:
 // read as is, it is an ordinary copy, seeded without the owner check and
 // copied by a stream with the sibling download's owners. A generation
-// whose files share inodes with another key's is a link: MarkLinks marks
-// it, and the sibling's copy it shares them with. A copy sharing nothing
-// is left alone.
+// whose files share inodes with another key's, and were made before its
+// tree (a link), is marked. The sibling's copy it shares them with, whose
+// files were made in its own tree, is the original and stays the key's
+// own. A copy sharing nothing is left alone.
 func TestMarkLinksMarksCopiesSharingFilesWithAnotherKey(t *testing.T) {
 	s := &Store{Root: t.TempDir()}
 	sgen := harvest(t, s, "ksib", modelTree(t))
 	sm, err := ReadManifest(sgen)
 	must(t, err)
+	afterATick()
 	lgen, err := s.Link("kworker", sgen, sm, Limits{})
 	must(t, err)
 	other := harvest(t, s, "kother", modelTree(t))
@@ -50,13 +53,10 @@ func TestMarkLinksMarksCopiesSharingFilesWithAnotherKey(t *testing.T) {
 
 	marked, err := s.MarkLinks()
 	must(t, err)
-	sort.Strings(marked)
-	want := []string{sgen, lgen}
-	sort.Strings(want)
-	if len(marked) != 2 || marked[0] != want[0] || marked[1] != want[1] {
-		t.Fatalf("marked %v, want %v", marked, want)
+	if len(marked) != 1 || marked[0] != lgen {
+		t.Fatalf("marked %v, want only the link %s", marked, lgen)
 	}
-	for g, linked := range map[string]bool{sgen: true, lgen: true, other: false} {
+	for g, linked := range map[string]bool{sgen: false, lgen: true, other: false} {
 		m, err := ReadManifest(g)
 		must(t, err)
 		if m.Linked != linked {
@@ -81,6 +81,7 @@ func TestMarkLinksLeavesTheOriginalOfAMarkedLink(t *testing.T) {
 	sgen := harvest(t, s, "ksib", modelTree(t))
 	sm, err := ReadManifest(sgen)
 	must(t, err)
+	afterATick()
 	if _, err := s.Link("knew", sgen, sm, Limits{}); err != nil {
 		t.Fatal(err)
 	}
@@ -100,5 +101,45 @@ func TestMarkLinksLeavesTheOriginalOfAMarkedLink(t *testing.T) {
 	}
 	if m, _ := ReadManifest(sgen); m.Linked {
 		t.Fatal("the original of a link was marked linked")
+	}
+}
+
+// afterATick waits past the file system's timestamp granularity, so a
+// link made next is made later than the files it links.
+func afterATick() { time.Sleep(50 * time.Millisecond) }
+
+// When the original of earlier build's links is gone (its key evicted),
+// the links left share files with each other only: none of them made its
+// files in its own tree, and the oldest is no original. Every one is
+// marked, with or without a link this build made beside them.
+func TestMarkLinksMarksEveryLinkWhenTheOriginalIsGone(t *testing.T) {
+	for _, current := range []bool{false, true} {
+		s := &Store{Root: t.TempDir()}
+		sgen := harvest(t, s, "ksib", modelTree(t))
+		sm, err := ReadManifest(sgen)
+		must(t, err)
+		afterATick()
+		w1, err := s.Link("kw1", sgen, sm, Limits{})
+		must(t, err)
+		oldShape(t, w1)
+		w2, err := s.Link("kw2", sgen, sm, Limits{})
+		must(t, err)
+		want := []string{w1}
+		if !current {
+			oldShape(t, w2)
+			want = append(want, w2)
+		}
+		must(t, s.EvictKey("ksib"))
+		marked, err := s.MarkLinks()
+		must(t, err)
+		sort.Strings(want)
+		if len(marked) != len(want) || marked[0] != want[0] || marked[len(marked)-1] != want[len(want)-1] {
+			t.Fatalf("this build's link %v: marked %v, want %v", current, marked, want)
+		}
+		for _, g := range []string{w1, w2} {
+			if m, err := ReadManifest(g); err != nil || !m.Linked {
+				t.Fatalf("this build's link %v: %s left unmarked (%v)", current, filepath.Base(filepath.Dir(g)), err)
+			}
+		}
 	}
 }

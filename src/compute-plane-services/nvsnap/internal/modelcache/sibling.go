@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -299,15 +300,19 @@ func sameMeta(a, b Entry) bool {
 // and must not be served as the key's own (Seed, the agent's stream).
 //
 // Generations whose regular files share inodes (the same device and inode
-// number) across keys form a group: one original and links to it. When a
-// generation of the group is already marked (a link this build made), the
-// oldest unmarked one is the original (a link is made after the copy it
-// links to) and is left as it is; every other unmarked one is an earlier
-// build's link. When none is marked, the original cannot be told from the
-// links, and every generation of the group is marked: a marked copy is
-// still seeded where its owners are the pod's (LinkedOwnersMatch), and a
-// pod that downloads instead replaces it. The manifest is replaced whole;
-// the tree is not touched.
+// number) across keys form a group: links, and the original they link to
+// unless it is gone (its key evicted). The original is the oldest
+// unmarked generation (a link is made after the copy it links to) whose
+// files were made in its own tree (bornInTree): a link's files are older
+// than its tree. It is left as it is; every other unmarked generation is
+// an earlier build's link and is marked. When the file system does not
+// tell when a file was made, the oldest unmarked generation is taken for
+// the original only beside a link this build made (which says the
+// original was there when it was made); otherwise the original cannot be
+// told from the links, and every generation of the group is marked: a
+// marked copy is still seeded where its owners are the pod's
+// (LinkedOwnersMatch), and a pod that downloads instead replaces it. The
+// manifest is replaced whole; the tree is not touched.
 func (s *Store) MarkLinks() ([]string, error) {
 	type fileID struct{ dev, ino uint64 }
 	type genInfo struct {
@@ -371,9 +376,19 @@ func (s *Store) MarkLinks() ([]string, error) {
 				original = i // generation names start with a zero-padded time
 			}
 		}
+		keep := -1
+		if original >= 0 {
+			born, known := bornInTree(gens[original].gen, gens[original].m)
+			switch {
+			case known && born:
+				keep = original
+			case !known && anyMarked:
+				keep = original
+			}
+		}
 		for _, i := range members {
 			g := gens[i]
-			if g.m.Linked || (anyMarked && i == original) {
+			if g.m.Linked || i == keep {
 				continue
 			}
 			g.m.Linked = true
@@ -388,4 +403,39 @@ func (s *Store) MarkLinks() ([]string, error) {
 	}
 	sort.Strings(marked)
 	return marked, first
+}
+
+// bornInTree reports whether generation gen's files were made in its own
+// tree: the first regular file of m was made no earlier than the tree's
+// directory. A copy's files are (Harvest, Fetch write them into the new
+// tree); a link's are older than its tree (Link makes the tree, then
+// links files made before). known is false when the file system does not
+// record when a file was made (statx without a birth time).
+func bornInTree(gen string, m Manifest) (born, known bool) {
+	tree := filepath.Join(gen, TreeDir)
+	dir, ok := birth(tree)
+	if !ok {
+		return false, false
+	}
+	for _, e := range m.Entries {
+		if e.Type != TypeFile {
+			continue
+		}
+		f, ok := birth(filepath.Join(tree, filepath.FromSlash(e.Path)))
+		if !ok {
+			return false, false
+		}
+		return !f.Before(dir), true
+	}
+	return false, false
+}
+
+// birth is when p was made, without following a symlink; ok is false when
+// the file system does not say.
+func birth(p string) (time.Time, bool) {
+	var st unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, p, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &st); err != nil || st.Mask&unix.STATX_BTIME == 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(st.Btime.Sec, int64(st.Btime.Nsec)), true
 }
