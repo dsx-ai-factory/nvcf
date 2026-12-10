@@ -3208,38 +3208,47 @@ static int rt_dump(int fam, void (*each)(const struct rt *, void *), void *arg)
     return k >= 0 && intr ? RT_DUMP_INTR : k;
 }
 
-struct rt_match { const unsigned char *a; int bits, oif, type, best, dev; };
+struct rt_match { const unsigned char *a; int bits, oif, type, best, dev, all; };
 
+/* Of the routes of type TYPE (any when 0) that hold the address: the
+ * longest prefix out of interface OIF (any when < 0) in BEST, its
+ * interface in DEV, and the longest out of any interface in ALL. */
 static void rt_match(const struct rt *e, void *arg)
 {
     struct rt_match *q = arg;
     int full = e->len / 8, rem = e->len % 8;
-    if ((q->oif >= 0 && e->oif != q->oif) || (q->type && e->type != q->type) || e->len > q->bits || e->len <= q->best)
-        return;
+    if ((q->type && e->type != q->type) || e->len > q->bits || (e->len <= q->best && e->len <= q->all)) return;
     if (memcmp(q->a, e->dst, full) || (rem && ((q->a[full] ^ e->dst[full]) & (0xff << (8 - rem)) & 0xff))) return;
-    q->best = e->len;
-    q->dev = e->oif;
+    if (e->len > q->all) q->all = e->len;
+    if ((q->oif < 0 || e->oif == q->oif) && e->len > q->best) {
+        q->best = e->len;
+        q->dev = e->oif;
+    }
 }
 
 /* The longest prefix among the routes that hold SA, out of interface OIF
- * (any when < 0) and of type TYPE (any when 0); its interface in *DEV.
- * -1 if none, or if every dump was interrupted (read up to 3 times: a
- * partial one could miss the longer prefix and name the wrong interface). */
-static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev)
+ * (any when < 0) and of type TYPE (any when 0); its interface in *DEV, and
+ * in *ALL (when not NULL) the longest out of any interface, from the same
+ * dump (two dumps could each see different tables). -1 if none, or if
+ * every dump was interrupted (read up to 3 times: a partial one could miss
+ * the longer prefix and name the wrong interface). */
+static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev, int *all)
 {
     struct rt_match q = {
         sa->sa_family == AF_INET ? (const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr
         : sa->sa_family == AF_INET6 ? (const unsigned char *)&((const struct sockaddr_in6 *)sa)->sin6_addr
         : NULL,
-        sa->sa_family == AF_INET ? 32 : 128, oif, type, -1, -1 };
+        sa->sa_family == AF_INET ? 32 : 128, oif, type, -1, -1, -1 };
+    if (all) *all = -1;
     if (!q.a) return -1;
     int k = RT_DUMP_INTR;
     for (int i = 0; i < 3 && k == RT_DUMP_INTR; i++) {
-        q.best = q.dev = -1;
+        q.best = q.dev = q.all = -1;
         k = rt_dump(sa->sa_family, rt_match, &q);
     }
     if (k < 0) return -1;
     if (q.best >= 0) *dev = q.dev;
+    if (all) *all = q.all;
     return q.best;
 }
 
@@ -3251,7 +3260,7 @@ int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int
         if (!real) real = (int (*)(int, const struct sockaddr *, int *))ucx_sym("libucs", __func__);
         return real ? real(if_index, sa_remote, netmask_len_p) : 0;
     }
-    len = rt_len(sa_remote, if_index, 0, &dev);
+    len = rt_len(sa_remote, if_index, 0, &dev, NULL);
     if (netmask_len_p) *netmask_len_p = len;
     return len > -1;
 }
@@ -3264,8 +3273,9 @@ int ucs_netlink_is_best_route(int if_index, const struct sockaddr *sa_remote)
         if (!real) real = (int (*)(int, const struct sockaddr *))ucx_sym("libucs", __func__);
         return real ? real(if_index, sa_remote) : 0;
     }
-    len = rt_len(sa_remote, if_index, 0, &dev);
-    return len > -1 && rt_len(sa_remote, -1, 0, &dev) == len;
+    int all;
+    len = rt_len(sa_remote, if_index, 0, &dev, &all);
+    return len > -1 && all == len;
 }
 
 /* UCX 1.23: ROUTE_CHECK 1 (UCS_NETLINK_ROUTE_CHECK_RELAXED) accepts any
@@ -3279,10 +3289,11 @@ int ucs_netlink_route_matches(int if_index, const struct sockaddr *sa_remote, in
         if (!real) real = (int (*)(int, const struct sockaddr *, int))ucx_sym("libucs", __func__);
         return real ? real(if_index, sa_remote, route_check) : 0;
     }
-    len = rt_len(sa_remote, if_index, 0, &dev);
+    int all;
+    len = rt_len(sa_remote, if_index, 0, &dev, &all);
     if (len < 0) return 0;
     if (route_check == 1 && len > 0) return 1;
-    return rt_len(sa_remote, -1, 0, &dev) == len;
+    return all == len;
 }
 
 struct rt_list { int oif, n, cap; struct rt *v; };
@@ -3343,7 +3354,7 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
         if (!real) real = (int (*)(const struct sockaddr *))ucx_sym("libucs", __func__);
         return real ? real(sa_remote) : -1;
     }
-    return rt_len(sa_remote, -1, RTN_LOCAL, &dev) > -1 ? dev : -1;
+    return rt_len(sa_remote, -1, RTN_LOCAL, &dev, NULL) > -1 ? dev : -1;
 }
 
 /* ── Wrappers ─────────────────────────────────────────────────────────── */
