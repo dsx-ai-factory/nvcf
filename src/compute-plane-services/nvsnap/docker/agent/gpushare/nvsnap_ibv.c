@@ -231,11 +231,19 @@ static void unpin_files(struct vctx *c)
 }
 
 /* 1 when fd is still the file pin holds: the same open file, not only the
- * same number (closed behind the library and reused, it is another). */
+ * same number (closed behind the library and reused, it is another). A
+ * kcmp the process may not make (a seccomp profile, say) proves nothing:
+ * 0, and said once. */
 static int same_file(int fd, int pin)
 {
+    static int said;
+    if (fd < 0 || pin < 0) return 0;
     pid_t me = getpid();
-    return fd >= 0 && pin >= 0 && syscall(SYS_kcmp, me, me, KCMP_FILE, fd, pin) == 0;
+    long r = syscall(SYS_kcmp, me, me, KCMP_FILE, fd, pin);
+    if (r < 0 && errno != EBADF && !__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
+        logf_("kcmp: %s: NCCL's RDMA files cannot be told from another user's; the capture checks count them",
+              strerror(errno));
+    return r == 0;
 }
 
 /* ── the data path gate ───────────────────────────────────────────────── */

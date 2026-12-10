@@ -462,9 +462,10 @@ int main(int argc, char **argv)
         char rep[256];
         /* Round 1 as gpushare does it: fence at "quiesce", then "release". */
         if (round == 1 && fence(rep, sizeof(rep))) { printf("fence: %s\n", rep); return 1; }
-        /* NCCL's device files, which the pause checks leave to the suspend. */
-        int fv[8], one, nf = fds(fv, 8), cut = fds(&one, 1), dn = 0;
-        for (int i = 0; i < nf && i < 8; i++) {
+        /* NCCL's device files, and the library's copies of them, which the
+         * pause checks leave to the suspend. */
+        int fv[16], one, nf = fds(fv, 16), cut = fds(&one, 1), dn = 0;
+        for (int i = 0; i < nf && i < 16; i++) {
             char p[64], t[64] = "";
             snprintf(p, sizeof(p), "/proc/self/fd/%d", fv[i]);
             ssize_t k = readlink(p, t, sizeof(t) - 1);
@@ -1744,11 +1745,11 @@ class Ibv(unittest.TestCase):
         for r in (0, 1):  # two checkpoints in a row
             sus = [x for x in rounds if x.get("round") == str(r) and "open_after_suspend" in x][0]
             self.assertEqual(sus["open_after_suspend"], "0", p.stdout)
-            # Each open device's command and event files, all of them even
-            # past max; none once closed.
+            # Each open device's command and event files and the library's
+            # copy of each, all of them even past max; none once closed.
             fd = [x for x in rounds if x.get("round") == str(r) and "fds" in x][0]
             self.assertEqual((fd["fds"], fd["fds_cut"], fd["fds_devnull"], fd["fds_after_suspend"]),
-                             ("4", "4", "4", "0"), p.stdout)
+                             ("8", "8", "8", "0"), p.stdout)
         self.assertIn("same_numbers=1", p.stdout)  # two NICs, the same keys and queue pair numbers
         done = [x for x in rounds if "held" in x]
         self.assertEqual(len(done), 4, p.stdout + p.stderr)  # 2 rounds x 2 devices
