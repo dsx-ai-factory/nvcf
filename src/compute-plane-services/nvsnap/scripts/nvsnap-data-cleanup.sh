@@ -215,8 +215,21 @@ for e in entries:
 '
 
 PODS_FILE=$(mktemp)
-trap 'rm -f "$PODS_FILE"' EXIT
+PENDING_FILE=$(mktemp)
+trap 'rm -f "$PODS_FILE" "$PENDING_FILE"' EXIT
+# The node's pods, and every Pending pod in the cluster: a restore pod not
+# yet bound may still land on this node and mount an old checkpoint entry,
+# so what it names is kept as if it ran here.
 kubectl get pods -A --field-selector "spec.nodeName=$NODE" -o json >"$PODS_FILE"
+kubectl get pods -A --field-selector "status.phase=Pending" -o json >"$PENDING_FILE"
+python3 - "$PODS_FILE" "$PENDING_FILE" <<'PY'
+import json, sys
+node, pending = (json.load(open(f)) for f in sys.argv[1:3])
+seen = {(p["metadata"].get("namespace"), p["metadata"]["name"]) for p in node.get("items", [])}
+node["items"] = node.get("items", []) + [p for p in pending.get("items", [])
+    if (p["metadata"].get("namespace"), p["metadata"]["name"]) not in seen]
+json.dump(node, open(sys.argv[1], "w"))
+PY
 DIRS_OUT=$(python3 -c "$PLANNER" dirs "$PODS_FILE" "${OLD_DIRS[@]}")
 mapfile -t DIRS <<<"$DIRS_OUT"
 
@@ -261,10 +274,12 @@ if $APPLY && [[ ${#REMOVE[@]} -gt 0 ]]; then
   RM='
 R=${NVSNAP_HOST_ROOT:-/host}
 rm --help 2>&1 | grep -q one-file-system || { echo "this image has no GNU rm --one-file-system; refusing" >&2; exit 1; }
+failed=0
 for p in "$@"; do
   case "$p" in /*) ;; *) echo "skip $p" >&2; continue ;; esac
-  rm -rf --one-file-system -- "$R$p" && echo "removed: $p"
+  if rm -rf --one-file-system -- "$R$p"; then echo "removed: $p"; else echo "not removed: $p" >&2; failed=1; fi
 done
+exit "$failed"
 '
   debug "$RM" "${REMOVE[@]}"
 fi

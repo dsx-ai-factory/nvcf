@@ -75,7 +75,11 @@ mkdir -p "$T/bin"
 cat >"$T/bin/kubectl" <<EOF
 #!/usr/bin/env bash
 case "\$1" in
-  get) cat "$T/pods.json" ;;
+  get)
+    case "\$*" in
+      *status.phase=Pending*) if [ -e "$T/pending.json" ]; then cat "$T/pending.json"; else echo '{"items": []}'; fi ;;
+      *) cat "$T/pods.json" ;;
+    esac ;;
   debug)
     echo "\$*" >>"$T/debug-args"
     while [ "\$1" != "--" ]; do shift; done; shift
@@ -123,6 +127,22 @@ build_host
 write_pods '{"metadata": {"namespace": "fn", "name": "premove"}, "spec": {"volumes": [{"name": "nvsnap-gpushare-store", "hostPath": {"path": "'"$OLD"'/nvsnap-checkpoints/gpushare-pods"}}]}}'
 run --apply --old-dir "$OLD/nvsnap-checkpoints" >/dev/null || bad "apply failed"
 expect_kept "$OLD/nvsnap-checkpoints/gpushare-pods/uid-old"
+
+# A Pending pod, not yet bound to any node, keeps what it names: it may
+# land on this node after the listing.
+build_host; write_pods
+echo '{"items": [{"metadata": {"namespace": "fn", "name": "pending-0"}, "spec": {"volumes": [{"name": "c", "hostPath": {"path": "'"$OLD"'/nvsnap-checkpoints/ckpt-orphan"}}]}}]}' >"$T/pending.json"
+run --apply --old-dir "$OLD/nvsnap-checkpoints" >/dev/null || bad "apply failed"
+expect_kept "$OLD/nvsnap-checkpoints/ckpt-orphan"
+rm -f "$T/pending.json"
+
+# A removal that fails makes the run fail, even when a later one succeeds.
+build_host; write_pods
+chmod 555 "$HOST$OLD/nvsnap-overlays"
+if out=$(run --apply --old-dir "$OLD/nvsnap-cache" --old-dir "$OLD/nvsnap-overlays" --old-dir "$OLD/nvsnap-staging"); then
+  bad "a failed removal exited 0: $out"; else ok "a failed removal fails the run"; fi
+chmod 755 "$HOST$OLD/nvsnap-overlays"
+expect_gone "$OLD/nvsnap-staging/x"
 
 # A pod that mounts the old directory itself keeps all of it.
 build_host
