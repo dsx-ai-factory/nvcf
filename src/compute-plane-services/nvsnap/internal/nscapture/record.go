@@ -79,7 +79,8 @@ type Record struct {
 	ServiceAddrs string
 	// Services are the captured namespace's Services, each as
 	// "name=IP[/IP]" (every cluster address, a dual-stack Service's both)
-	// or "name=None" (headless), sorted (RecordedServices), and
+	// "name=None" (headless) or "name=ExternalName", sorted
+	// (RecordedServices), and
 	// ServicesRecorded that the capture recorded them (none is "none").
 	// A restore into another namespace points each one's names and
 	// address at the same-named Service there: a process that built
@@ -213,9 +214,9 @@ const RegistrationsKey = "kubeRegistrations."
 // written under an older rule, whose configuration is captured again while
 // it has attempts left: before captures recorded their members' namespace
 // dependence (no "namespace"; it restores nowhere, Restorable), before
-// they recorded every Service of their namespace, headless and
-// dual-stack ones included (no ServicesKey; it restores only into its own
-// namespace), or with a
+// they recorded every Service of their namespace, headless, dual-stack
+// and ExternalName ones included (no ServicesKey; it restores only into
+// its own namespace), or with a
 // slot fingerprint of an older rule (FingerprintRule), which no pod
 // admitted now matches.
 func RecordedUnderOlderRule(d map[string]string) bool {
@@ -226,15 +227,18 @@ func RecordedUnderOlderRule(d map[string]string) bool {
 }
 
 // ServicesKey is the record data key of Record.Services. Records of the
-// earlier rule (cluster-address Services only, under "services") lack it:
-// their headless and dual-stack Services are unknown.
-const ServicesKey = "serviceRoutes"
+// earlier rules lack it: cluster-address Services only (under "services"),
+// with their headless and dual-stack Services unknown, or every Service
+// but an ExternalName one (under "serviceRoutes"), whose name a process
+// holds would still resolve through the captured namespace. Change it with
+// what the capture records of a namespace's Services.
+const ServicesKey = "namespaceServices"
 
 // RecordRule names the rules that can make a complete record one of an
 // older rule (RecordedUnderOlderRule): the members' namespace dependence
 // ("namespace"), the namespace's Services (ServicesKey) and the slot
 // fingerprint rule. Change it with any of them.
-const RecordRule = "namespace+serviceRoutes+" + FingerprintRule
+const RecordRule = "namespace+" + ServicesKey + "+" + FingerprintRule
 
 // RuleRecaptureKey records, on a record a capture claimed because it was of
 // an older rule, the RecordRule that capture was for: one recapture per
@@ -572,12 +576,17 @@ func IdentityDrift(rec Record, ns string, byValue []string, placeholders []*core
 // dual-stack Service's IPv4 and IPv6), a headless one as "name=None". A
 // headless Service's own name resolves to its endpoints, which a restore
 // elsewhere points at the same-named Service's in the new namespace. An
-// ExternalName Service, which has no address of the namespace, is left
-// out: its name answers the same external name wherever it is resolved.
+// ExternalName Service is "name=ExternalName": its name resolves only
+// through its namespace's DNS record, which a restore elsewhere cannot
+// point at another name, so it restores only into its own namespace.
 func RecordedServices(svcs []corev1.Service) []string {
 	var out []string
 	for _, s := range svcs {
-		if s.Spec.Type == corev1.ServiceTypeExternalName || strings.ContainsAny(s.Name, ",=/") {
+		if strings.ContainsAny(s.Name, ",=/") {
+			continue
+		}
+		if s.Spec.Type == corev1.ServiceTypeExternalName {
+			out = append(out, s.Name+"="+ExternalNameService)
 			continue
 		}
 		if s.Spec.ClusterIP == corev1.ClusterIPNone {
@@ -595,6 +604,9 @@ func RecordedServices(svcs []corev1.Service) []string {
 	sort.Strings(out)
 	return out
 }
+
+// ExternalNameService marks an ExternalName Service in Record.Services.
+const ExternalNameService = "ExternalName"
 
 // ServiceClusterIPs are s's cluster addresses: every one of
 // Spec.ClusterIPs (a dual-stack Service has two), else Spec.ClusterIP.

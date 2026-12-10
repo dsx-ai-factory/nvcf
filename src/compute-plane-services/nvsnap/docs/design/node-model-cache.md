@@ -280,8 +280,11 @@ It links only when all of these hold, and otherwise the pod downloads as before:
   published, or its own download matched a sibling). The digest covers paths, types, sizes, sha256 and link targets,
   not modes or owners: the seed leaves the sibling's modes (the link rule below requires them world-readable). Two
   recipes can download identical weights while one also generates files (a `chat_template.jinja`); a seed skips the
-  recipe's init, so a weights-only sibling would start that pod without them. With no record, or another tree recorded, the recipe's own init runs
-  (`TestModelCacheDoesNotSeedARecipeFromASiblingMissingItsGeneratedFiles`);
+  recipe's init, so a weights-only sibling would start that pod without them. With no record, or another tree recorded,
+  the sibling is not linked (`TestModelCacheDoesNotSeedARecipeFromASiblingMissingItsGeneratedFiles`). This rule
+  governs only the sibling link: a generation of the key's own, harvested from its own recipe or fetched from a peer
+  that holds the same key (`Fetch`), still seeds the pod, and the recipe's init runs only when no such generation is
+  on the node;
 - the download writes no other volume a later container reads (no `--watch` volume): a seed would not produce it;
 - every sibling generation on the node holds the same content (`ContentDigest`: paths, types, sizes, sha256,
   link targets). A metadata-only download beside a full one leaves no way to tell which tree the pod's recipe

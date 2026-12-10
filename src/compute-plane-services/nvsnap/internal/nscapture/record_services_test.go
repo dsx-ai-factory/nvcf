@@ -106,7 +106,7 @@ func TestCaptureRecordsEveryServiceOfItsNamespace(t *testing.T) {
 	if !ok {
 		t.Fatalf("no record %s", res.Key)
 	}
-	want := []string{"backend=10.96.0.10/fd00::10", "workers=None"}
+	want := []string{"backend=10.96.0.10/fd00::10", "ext=ExternalName", "workers=None"}
 	if !rec.ServicesRecorded || !reflect.DeepEqual(rec.Services, want) {
 		t.Fatalf("recorded %v (%v), want %v", rec.Services, rec.ServicesRecorded, want)
 	}
@@ -130,5 +130,31 @@ func TestCaptureServiceAddedMidAttemptAborts(t *testing.T) {
 	}
 	if len(b.eng.checkpoints) != 0 {
 		t.Fatalf("members dumped: %v", b.eng.checkpoints)
+	}
+}
+
+// Records written before ExternalName Services were recorded carry their
+// Services under "serviceRoutes" and leave an ExternalName one out: a
+// name of it a process holds (ext.sr-a.svc) would still resolve through
+// the captured namespace when restored elsewhere. Such a record restores
+// only into its own namespace and is captured again, whatever it lists.
+func TestRecordFromBeforeExternalNameServicesRestoresOnlyIntoItsNamespace(t *testing.T) {
+	for _, v := range []string{"backend=10.96.0.10", "none"} {
+		r := completeRecord(t, map[string]string{"serviceRoutes": v})
+		if ok, why := r.Restorable("sr-b"); ok || !strings.Contains(why, "Services") {
+			t.Errorf("serviceRoutes=%s: restores elsewhere (%v %q)", v, ok, why)
+		}
+		if ok, why := r.Restorable("sr-a"); !ok {
+			t.Errorf("serviceRoutes=%s: its own namespace: %q", v, why)
+		}
+		d := map[string]string{}
+		r.Encode(d)
+		d["serviceRoutes"] = v
+		if !RecordedUnderOlderRule(d) {
+			t.Errorf("serviceRoutes=%s: not captured again", v)
+		}
+	}
+	if ServicesKey == "serviceRoutes" || !strings.Contains(RecordRule, ServicesKey) {
+		t.Errorf("ServicesKey %q, RecordRule %q: the rule does not name the current key", ServicesKey, RecordRule)
 	}
 }

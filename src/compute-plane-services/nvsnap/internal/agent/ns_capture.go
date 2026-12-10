@@ -1495,7 +1495,15 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 		if err != nil {
 			return fmt.Errorf("list the EndpointSlices of %s: %w", to, err)
 		}
-		if moves, names, err = crossNamespaceServices(rec.Namespace, to, rec.Services, svcs.Items, slices.Items); err != nil {
+		pods, err := a.kubeClient.CoreV1().Pods(to).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return fmt.Errorf("list the pods of %s: %w", to, err)
+		}
+		own := map[string]bool{}
+		for _, p := range ph {
+			own[p.Name] = true
+		}
+		if moves, names, err = crossNamespaceServices(rec.Namespace, to, rec.Services, svcs.Items, slices.Items, pods.Items, own); err != nil {
 			return err
 		}
 	}

@@ -27,7 +27,7 @@ func TestCrossNamespaceServicesFollowTheNewNamespace(t *testing.T) {
 	captured := []string{"backend=10.96.0.10", "frontend=10.96.0.11"}
 	target := []corev1.Service{clusterIPService("sr-b", "backend", "10.96.1.10"), clusterIPService("sr-b", "frontend", "10.96.1.11"),
 		{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "workers"}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone}}}
-	moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, target, nil)
+	moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, target, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,11 +45,11 @@ func TestCrossNamespaceServicesFollowTheNewNamespace(t *testing.T) {
 
 	// A captured Service the new namespace lacks: its name would resolve to
 	// the captured instance. The restore is refused, named.
-	if _, _, err := crossNamespaceServices("sr-a", "sr-b", append(captured, "router=10.96.0.12"), target, nil); err == nil || !strings.Contains(err.Error(), "router") {
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", append(captured, "router=10.96.0.12"), target, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "router") {
 		t.Errorf("a captured Service missing in the new namespace: %v, want a refusal naming it", err)
 	}
 	// Into the captured namespace: nothing moves.
-	if moves, names, err := crossNamespaceServices("sr-a", "sr-a", captured, target, nil); moves != "" || names != nil || err != nil {
+	if moves, names, err := crossNamespaceServices("sr-a", "sr-a", captured, target, nil, nil, nil); moves != "" || names != nil || err != nil {
 		t.Errorf("same namespace: %q %v %v", moves, names, err)
 	}
 }
@@ -63,7 +63,7 @@ func TestCrossNamespaceServicesMoveEveryAddressFamily(t *testing.T) {
 		return corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: ips[0], ClusterIPs: ips}}
 	}
 	captured := []string{"backend=10.96.0.10/fd00::10"}
-	moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dual("sr-b", "fd00::20", "10.96.1.10")}, nil)
+	moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dual("sr-b", "fd00::20", "10.96.1.10")}, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,45 +73,54 @@ func TestCrossNamespaceServicesMoveEveryAddressFamily(t *testing.T) {
 	if len(names) != 1 || !reflect.DeepEqual(names[0].IPs, []string{"10.96.1.10", "fd00::20"}) {
 		t.Errorf("names %+v", names)
 	}
-	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dual("sr-b", "10.96.1.10")}, nil); err == nil || !strings.Contains(err.Error(), "IPv6") {
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dual("sr-b", "10.96.1.10")}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "IPv6") {
 		t.Errorf("a single-stack counterpart of a dual-stack Service: %v, want a refusal naming IPv6", err)
 	}
 }
 
 // A headless Service's own name (workers.sr-a.svc) resolves to its
-// endpoints. Restored elsewhere it leads to the same-named headless
-// Service's endpoints in the new namespace (the restore's own pods, not
-// ready yet), never to the captured namespace's. A counterpart that is not
-// headless, or has no endpoint, refuses the restore.
-func TestCrossNamespaceServicesPointAHeadlessNameAtTheNewEndpoints(t *testing.T) {
-	headless := corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "workers"}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone}}
-	no, yes := false, true
-	slices := []discoveryv1.EndpointSlice{
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "workers-x", Labels: map[string]string{discoveryv1.LabelServiceName: "workers"}},
-			Endpoints: []discoveryv1.Endpoint{
-				{Addresses: []string{"10.1.0.7"}, Conditions: discoveryv1.EndpointConditions{Ready: &no}},
-				{Addresses: []string{"10.1.0.6"}, Conditions: discoveryv1.EndpointConditions{Ready: &yes}},
-				{Addresses: []string{"10.1.0.9"}, Conditions: discoveryv1.EndpointConditions{Terminating: &yes}}}},
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "other-x", Labels: map[string]string{discoveryv1.LabelServiceName: "other"}},
-			Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.1.0.8"}}}},
+// endpoints. Restored elsewhere it follows the restore's own pods the
+// same-named headless Service selects there (as v1's names follow pods),
+// never an address the cluster can hand to another pod: a counterpart that
+// selects a pod the restore does not restore, has no selector, lists an
+// endpoint that is no pod of the restore, or selects none of them refuses
+// the restore, naming why.
+func TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods(t *testing.T) {
+	sel := map[string]string{"app": "workers"}
+	headless := corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "workers"}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: sel}}
+	pod := func(name, ip string, l map[string]string) corev1.Pod {
+		return corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: name, Labels: l}, Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip}}
 	}
-	moves, names, err := crossNamespaceServices("sr-a", "sr-b", []string{"workers=None"}, []corev1.Service{headless}, slices)
+	yes := true
+	gone := pod("w-old", "10.1.0.9", sel)
+	now := metav1.Now()
+	gone.DeletionTimestamp = &now
+	pods := []corev1.Pod{pod("ph-w0", "10.1.0.7", sel), pod("ph-w1", "10.1.0.6", sel), pod("ph-fe", "10.1.0.4", nil), gone}
+	own := map[string]bool{"ph-w0": true, "ph-w1": true, "ph-fe": true}
+	slices := []discoveryv1.EndpointSlice{{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "workers-x", Labels: map[string]string{discoveryv1.LabelServiceName: "workers"}},
+		Endpoints: []discoveryv1.Endpoint{{Addresses: []string{"10.1.0.6"}}, {Addresses: []string{"10.1.0.9"}, Conditions: discoveryv1.EndpointConditions{Terminating: &yes}}}}}
+	moves, names, err := crossNamespaceServices("sr-a", "sr-b", []string{"workers=None"}, []corev1.Service{headless}, slices, pods, own)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if moves != "" || len(names) != 1 || names[0].Base != "workers.sr-a" || !reflect.DeepEqual(names[0].IPs, []string{"10.1.0.6", "10.1.0.7"}) {
-		t.Fatalf("moves %q names %+v: workers.sr-a.svc does not lead to the new namespace's endpoints", moves, names)
+		t.Fatalf("moves %q names %+v: workers.sr-a.svc does not follow the restore's own pods", moves, names)
 	}
-	if got := serviceHostAliases(names, "cluster.local"); len(got) != 2 || got[0].IP != "10.1.0.6" || got[1].IP != "10.1.0.7" {
-		t.Errorf("host aliases %+v", got)
+	refused := func(what string, svc corev1.Service, sl []discoveryv1.EndpointSlice, ps []corev1.Pod, want string) {
+		t.Helper()
+		if _, _, err := crossNamespaceServices("sr-a", "sr-b", []string{"workers=None"}, []corev1.Service{svc}, sl, ps, own); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want a refusal containing %q", what, err, want)
+		}
 	}
-	if _, _, err := crossNamespaceServices("sr-a", "sr-b", []string{"workers=None"}, []corev1.Service{headless}, nil); err == nil || !strings.Contains(err.Error(), "endpoint") {
-		t.Errorf("a headless counterpart without endpoints: %v, want a refusal", err)
-	}
-	notHeadless := clusterIPService("sr-b", "workers", "10.96.1.5")
-	if _, _, err := crossNamespaceServices("sr-a", "sr-b", []string{"workers=None"}, []corev1.Service{notHeadless}, slices); err == nil || !strings.Contains(err.Error(), "headless") {
-		t.Errorf("a counterpart with a cluster address: %v, want a refusal", err)
-	}
+	refused("a selected pod the restore does not restore", headless, slices, append(pods, pod("backend-1", "10.2.0.1", sel)), "backend-1")
+	refused("an endpoint that is no pod of the restore", headless, append(slices, discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "workers-y", Labels: map[string]string{discoveryv1.LabelServiceName: "workers"}},
+		Endpoints:  []discoveryv1.Endpoint{{Addresses: []string{"10.2.0.5"}}}}), pods, "10.2.0.5")
+	noSel := headless
+	noSel.Spec.Selector = nil
+	refused("no selector", noSel, slices, pods, "no selector")
+	refused("no pod of the restore selected", headless, nil, pods[2:], "selects a pod of the restore")
+	refused("a counterpart with a cluster address", clusterIPService("sr-b", "workers", "10.96.1.5"), slices, pods, "headless")
 }
 
 // The cluster domain is the one kubelet's lines carry in the captured
@@ -127,5 +136,54 @@ func TestRestoreClusterDomain(t *testing.T) {
 	got := serviceHostAliases([]serviceName{{IPs: []string{"10.96.1.10"}, Base: "backend.sr-a"}}, "")
 	if len(got) != 1 || !reflect.DeepEqual(got[0].Names, []string{"backend.sr-a", "backend.sr-a.svc"}) || !reflect.DeepEqual(got[0].InClusterDomain, []string{"backend.sr-a.svc"}) {
 		t.Errorf("aliases %+v: the name under an unknown domain is not left to the restoring agent", got)
+	}
+}
+
+// An ExternalName Service's name (ext.sr-a.svc) resolves only through the
+// captured namespace's DNS record, which goes with that namespace (NVCF
+// tears it down), and /etc/hosts cannot point a name at another name. A
+// restore elsewhere is refused, naming it; into its own namespace nothing
+// changes.
+func TestCrossNamespaceServicesRefuseAnExternalNameService(t *testing.T) {
+	ext := corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "ext"}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "example.org"}}
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", []string{"ext=ExternalName"}, []corev1.Service{ext}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "Service ext of the captured namespace sr-a is an ExternalName Service") || !strings.Contains(err.Error(), "DNS record") {
+		t.Errorf("an ExternalName Service: %v, want a refusal naming it", err)
+	}
+	if moves, names, err := crossNamespaceServices("sr-a", "sr-a", []string{"ext=ExternalName"}, nil, nil, nil, nil); moves != "" || names != nil || err != nil {
+		t.Errorf("same namespace: %q %v %v", moves, names, err)
+	}
+}
+
+// A dual-stack headless Service lists each selected pod's address of
+// every family (one EndpointSlice per family). The pod's secondary
+// address is its own, not a pod outside the restore: the name follows
+// the pod in both families. A single-stack Service keeps only its family.
+func TestCrossNamespaceServicesPointADualStackHeadlessNameAtBothAddresses(t *testing.T) {
+	sel := map[string]string{"app": "workers"}
+	headless := corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "workers"}, Spec: corev1.ServiceSpec{
+		ClusterIP: corev1.ClusterIPNone, Selector: sel, IPFamilies: []corev1.IPFamily{corev1.IPv4Protocol, corev1.IPv6Protocol}}}
+	pod := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "ph-w0", Labels: sel}, Status: corev1.PodStatus{
+		Phase: corev1.PodRunning, PodIP: "10.1.0.7", PodIPs: []corev1.PodIP{{IP: "10.1.0.7"}, {IP: "fd00::7"}}}}
+	own := map[string]bool{"ph-w0": true}
+	slice := func(name, ip string) discoveryv1.EndpointSlice {
+		return discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: name, Labels: map[string]string{discoveryv1.LabelServiceName: "workers"}},
+			Endpoints: []discoveryv1.Endpoint{{Addresses: []string{ip}}}}
+	}
+	slices := []discoveryv1.EndpointSlice{slice("workers-v4", "10.1.0.7"), slice("workers-v6", "fd00::7")}
+	_, names, err := crossNamespaceServices("sr-a", "sr-b", []string{"workers=None"}, []corev1.Service{headless}, slices, []corev1.Pod{pod}, own)
+	if err != nil {
+		t.Fatalf("a dual-stack headless Service of the restore's own pod is refused: %v", err)
+	}
+	if len(names) != 1 || !reflect.DeepEqual(names[0].IPs, []string{"10.1.0.7", "fd00::7"}) {
+		t.Fatalf("names %+v, want workers.sr-a at both of the pod's addresses", names)
+	}
+	v4 := headless
+	v4.Spec.IPFamilies = []corev1.IPFamily{corev1.IPv4Protocol}
+	_, names, err = crossNamespaceServices("sr-a", "sr-b", []string{"workers=None"}, []corev1.Service{v4}, slices[:1], []corev1.Pod{pod}, own)
+	if err != nil || len(names) != 1 || !reflect.DeepEqual(names[0].IPs, []string{"10.1.0.7"}) {
+		t.Fatalf("single-stack: names %+v err %v, want only the IPv4 address", names, err)
+	}
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", []string{"workers=None"}, []corev1.Service{headless}, append(slices, slice("workers-v6b", "fd00::21")), []corev1.Pod{pod}, own); err == nil || !strings.Contains(err.Error(), "fd00::21") {
+		t.Errorf("an IPv6 endpoint of no pod of the restore: %v, want a refusal naming it", err)
 	}
 }
