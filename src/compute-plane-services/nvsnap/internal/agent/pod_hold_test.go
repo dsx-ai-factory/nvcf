@@ -521,3 +521,28 @@ func TestPodHoldDirsResolvesHostSymlinks(t *testing.T) {
 		t.Errorf("previous = %q, want %q", prev, want)
 	}
 }
+
+// Rewriting a record (a thaw that failed in part) never deletes the
+// records there are: a copy that cannot be rewritten keeps its old content,
+// and the primary still names what is frozen.
+func TestPodHoldRecordUpdateKeepsRecords(t *testing.T) {
+	primary, copyDir := t.TempDir(), t.TempDir()
+	rec := holdRecord{filepath.Join(primary, "k.json"), filepath.Join(copyDir, "k.json")}
+	if err := rec.write([]string{"/a", "/b"}); err != nil {
+		t.Fatal(err)
+	}
+	// The copy cannot be written (EACCES); its directory still allows unlink.
+	if err := os.Chmod(rec[1], 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.update([]string{"/b"}); err != nil {
+		t.Errorf("update with only the copy unwritable: %v", err)
+	}
+	if b, err := os.ReadFile(rec[0]); err != nil || string(b) != `["/b"]` {
+		t.Errorf("primary = %q, %v; want [\"/b\"]", b, err)
+	}
+	// The copy is kept: its old record, or the new one (replaced whole).
+	if b, err := os.ReadFile(rec[1]); err != nil || (string(b) != `["/a","/b"]` && string(b) != `["/b"]`) {
+		t.Errorf("copy = %q, %v; want a record kept", b, err)
+	}
+}

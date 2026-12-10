@@ -297,7 +297,7 @@ func (a *Agent) releaseHold(key string, log *logrus.Entry) {
 	}
 	if left := thawAll(h.frozen, log); len(left) > 0 {
 		// Kept recorded until thawed: retried here, and by the next run.
-		_ = h.record.write(left)
+		_ = h.record.update(left)
 		go retryThaw(h.record, left, log)
 		return
 	}
@@ -332,7 +332,7 @@ func retryThaw(record holdRecord, dirs []string, log *logrus.Entry) {
 			log.Info("pod hold: pod thawed on a retry")
 			return
 		}
-		_ = record.write(dirs)
+		_ = record.update(dirs)
 	}
 	log.WithField("cgroups", dirs).Error("pod hold: cannot thaw the pod; the next run of the agent tries again")
 }
@@ -390,6 +390,7 @@ func (a *Agent) holdRecordFor(name string) holdRecord {
 // invisible to an agent rolled back to, and stay frozen.
 type holdRecord []string
 
+// write records a new hold: every copy, or none.
 func (r holdRecord) write(dirs []string) error {
 	for _, p := range r {
 		if err := writeHoldRecord(p, dirs); err != nil {
@@ -398,6 +399,19 @@ func (r holdRecord) write(dirs []string) error {
 		}
 	}
 	return nil
+}
+
+// update rewrites the record of a hold still (partly) frozen. It never
+// deletes a copy: one it cannot rewrite keeps naming what it named, which
+// still thaws the pod. It fails only when the primary cannot be written.
+func (r holdRecord) update(dirs []string) error {
+	var first error
+	for i, p := range r {
+		if err := writeHoldRecord(p, dirs); err != nil && i == 0 {
+			first = err
+		}
+	}
+	return first
 }
 
 func (r holdRecord) remove() {
@@ -414,7 +428,25 @@ func writeHoldRecord(path string, dirs []string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o644)
+	// Replaced atomically: a write cut short never leaves an empty record.
+	f, err := os.CreateTemp(filepath.Dir(path), ".hold-*")
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(b)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(f.Name(), 0o644)
+	}
+	if werr == nil {
+		werr = os.Rename(f.Name(), path)
+	}
+	if werr != nil {
+		_ = os.Remove(f.Name())
+	}
+	return werr
 }
 
 // recoverPodHolds thaws the pods an earlier run of the agent held: their
@@ -450,14 +482,14 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 						if b, err := os.ReadFile(rec[0]); err == nil && json.Unmarshal(b, &have) == nil {
 							left = append(have, left...)
 						}
-						if err := rec.write(left); err != nil {
+						if err := rec.update(left); err != nil {
 							log.WithError(err).WithField("hold", p).Error("pod hold: cannot move an unthawed hold record")
 							rec = holdRecord{p}
 						} else if !slices.Contains(rec, p) {
 							_ = os.Remove(p)
 						}
 					} else {
-						_ = rec.write(left)
+						_ = rec.update(left)
 					}
 					go retryThaw(rec, left, log)
 					continue
