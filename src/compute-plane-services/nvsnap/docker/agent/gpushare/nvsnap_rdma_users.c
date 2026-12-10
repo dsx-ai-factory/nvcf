@@ -48,6 +48,8 @@ SPDX-License-Identifier: Apache-2.0
  *   else in NCCL makes them. A lookup of these gets a function that calls
  *   libmlx5's and counts live objects with the address that made each:
  *   objects made from libnccl are GIN's, live until NCCL tears GIN down.
+ *   As for a createContext, a create waits while the process is quiesced
+ *   or released, and "release" refuses any object live or under way.
  *   NCCL's GIN proxy backend (host-initiated, over NCCL's own verbs) is
  *   not seen.
  * - NIC doorbells mapped for GPU access: a host registration with
@@ -461,15 +463,27 @@ static struct devx_obj {
     int dying; /* its destroy is under way: still live until it succeeds */
 } *devx_objs;
 static int n_devx_objs, cap_devx_objs;
+static long devx_creating; /* creates under way (atomic) */
 
+/* As for a createContext (gin_create_enter): a create waits while the
+ * memory gate is closed, so no DEVX object is made while the process is
+ * quiesced or released; one under way is counted. */
 static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *out, size_t outlen, const void *caller)
 {
+    for (;;) {
+        __atomic_add_fetch(&devx_creating, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) break;
+        __atomic_sub_fetch(&devx_creating, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&gate_mu);
+        while (mgate.closed) pthread_cond_wait(&gate_cv, &gate_mu);
+        pthread_mutex_unlock(&gate_mu);
+    }
     void *(*f)(void *, const void *, size_t, void *, size_t) =
         (void *(*)(void *, const void *, size_t, void *, size_t))devx_create_real[s];
     void *o = f(ctx, in, inlen, out, outlen);
+    int e = errno;
+    pthread_mutex_lock(&nccl_mu);
     if (o) {
-        int e = errno;
-        pthread_mutex_lock(&nccl_mu);
         if (n_devx_objs == cap_devx_objs) {
             int nc = cap_devx_objs ? 2 * cap_devx_objs : 64;
             void *q = realloc(devx_objs, nc * sizeof(*devx_objs));
@@ -477,9 +491,10 @@ static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *o
         }
         if (n_devx_objs < cap_devx_objs) devx_objs[n_devx_objs++] = (struct devx_obj){ o, caller, 0 };
         else devx_uncounted = 1; /* no memory: refuse rather than miss one */
-        pthread_mutex_unlock(&nccl_mu);
-        errno = e;
     }
+    __atomic_sub_fetch(&devx_creating, 1, __ATOMIC_SEQ_CST); /* with the object counted, for gin_refuse */
+    pthread_mutex_unlock(&nccl_mu);
+    errno = e;
     return o;
 }
 
@@ -676,8 +691,8 @@ static void gin_refuse_unc(const struct gin_counts *c, char *reply, size_t n)
              k, c->unc, k);
 }
 
-/* GIN or RMA contexts live or under way, or a table not counted: 1, reply
- * set. With the gates closed ("quiesce" after it drained, and "release"):
+/* GIN or RMA contexts live or under way, a table not counted, or DEVX
+ * objects made through dlsym live or under way: 1, reply set. With the gates closed ("quiesce" after it drained, and "release"):
  * no createContext starts while the memory gate is closed. */
 static int gin_refuse(char *reply, size_t n)
 {
@@ -687,15 +702,27 @@ static int gin_refuse(char *reply, size_t n)
      * the gate before it closed stays counted until the plugin returns. Up
      * to 1 ms for the first to settle, so they do not refuse falsely. */
     for (int t = 0; t < 10; t++) {
-        long k = 0;
+        long k = __atomic_load_n(&devx_creating, __ATOMIC_SEQ_CST);
         for (int i = 0; i < NCCL_SLOTS; i++) k += __atomic_load_n(&gins[i].creating, __ATOMIC_SEQ_CST);
         if (!k) break;
         usleep(100);
     }
     gin_count(&c);
+    /* DEVX objects made through dlsym: "quiesce" refused any live at its
+     * start, so these were made since. Not told apart by maker here (that
+     * resolves addresses, not with the state lock held). */
+    pthread_mutex_lock(&nccl_mu);
+    long dx = n_devx_objs + __atomic_load_n(&devx_creating, __ATOMIC_SEQ_CST);
+    int dxu = devx_uncounted;
+    pthread_mutex_unlock(&nccl_mu);
     if (c.gin) gin_refuse_gin(&c, reply, n);
     else if (c.rma) gin_refuse_rma(&c, reply, n);
     else if (c.unc[0]) gin_refuse_unc(&c, reply, n);
+    else if (dx)
+        snprintf(reply, n, "err %ld DEVX object(s) made through dlsym are live or being made (NCCL GIN's GDAKI, or "
+                 "another user): " GIN_TAIL, dx);
+    else if (dxu)
+        snprintf(reply, n, "err DEVX objects made through dlsym are not all counted: GIN use cannot be ruled out");
     else return 0;
     return 1;
 }
@@ -794,6 +821,7 @@ static void rdma_users_child(void)
     pthread_mutex_init(&nccl_mu, NULL);
     for (int i = 0; i < NCCL_SLOTS; i++) gins[i].live = gins[i].creating = 0;
     n_devx_objs = 0;
+    devx_creating = 0;
 }
 
 __attribute__((constructor)) static void rdma_users_init(void)

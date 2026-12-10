@@ -1466,8 +1466,9 @@ static int rdma_files(int *open, int *mapped, int *devx, int nccl)
 static void rdma_owners(char *out, size_t n);
 static int nccl_refuse(char *reply, size_t n);
 static int doorbells_refuse(char *reply, size_t n);
-/* GIN or RMA plugin contexts live or under way (no address resolved: the
- * state lock may be held). Reply set, 1. */
+/* GIN or RMA plugin contexts, or DEVX objects made through dlsym, live or
+ * under way (no address resolved: the state lock may be held). Reply set,
+ * 1. */
 static int gin_refuse(char *reply, size_t n);
 
 /* Hold launches, drain GPU work, and check that "release" can drop every
@@ -1511,9 +1512,9 @@ static void do_quiesce(char *reply, size_t n)
         pthread_mutex_unlock(&mu);
         return;
     }
-    /* From here no GIN or RMA plugin context is made until the gates open
-     * (nvsnap_rdma_users.c, gin_create_enter): one made or under way since
-     * the check above refuses now, while the workload can run on. */
+    /* From here no GIN or RMA plugin context and no DEVX object is made
+     * until the gates open (nvsnap_rdma_users.c): one made or under way
+     * since the check above refuses now, while the workload can run on. */
     reply[0] = 0;
     gin_refuse(reply, n);
     for (int i = 0; i < n_imps; i++) {
@@ -1638,9 +1639,9 @@ static void do_release(char *reply, size_t n, const char *args)
         pthread_mutex_unlock(&mu);
         return;
     }
-    /* A GIN or RMA plugin context: none is made while the process is
-     * quiesced, and one under way refused the "quiesce"; checked again
-     * before anything goes. */
+    /* A GIN or RMA plugin context or DEVX object: none is made while the
+     * process is quiesced, and one under way refused the "quiesce"; checked
+     * again before anything goes. */
     if (gin_refuse(reply, n)) {
         release_untouched = 1;
         pthread_mutex_unlock(&mu);

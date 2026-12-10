@@ -620,7 +620,11 @@ back only functions that call the ones asked for:
   them (one whose destroy failed stays counted): `err NCCL GIN is in use (N
   DEVX object(s), plugin NCCL built-in, type GDAKI): ...`. They live until
   NCCL tears GIN down, whatever made the connections (a device
-  communicator, a symmetric window). NCCL's GIN proxy backend
+  communicator, a symmetric window). As for a plugin's `createContext`, a
+  create through these waits while the process is quiesced or released,
+  and `release` refuses any such object live or under way (`err N DEVX
+  object(s) made through dlsym are live or being made ...`) before
+  anything goes. NCCL's GIN proxy backend
   (host-initiated, over NCCL's own verbs) has no such signal and is not
   refused.
 - NIC doorbells registered for GPU access (`CU_MEMHOSTREGISTER_IOMEMORY`

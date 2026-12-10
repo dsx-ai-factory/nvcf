@@ -27,9 +27,10 @@ fake libmlx5 as NCCL's DOCA layer does. The test checks that
     the tables NCCL looks up by RMA name, ncclRmaPlugin_v13, v14 and v15;
   * a GIN or RMA table of a version the library does not know refuses
     every capture by name;
-  * a context created after "quiesce" waits until the gates open (none is
-    made while quiesced or released); one under way at "quiesce" refuses
-    it; "release" refuses live contexts before anything goes;
+  * a context or DEVX object created after "quiesce" waits until the gates
+    open (none is made while quiesced or released); a context under way at
+    "quiesce" refuses it; "release" refuses live contexts and DEVX objects
+    before anything goes;
   * the table NCCL gets follows a plugin that fills in an entry later, and
     one its init fills in, with no call through the table in between;
   * one table looked up as v14 and then as v13 gets a v13 copy of its own,
@@ -418,14 +419,14 @@ WORK = r"""
 static long ticks;
 static void *nccl;
 static char *tmp;
-static int bg_k, bg_started, bg_done, bg_result;
+static int bg_k, bg_gdaki, bg_started, bg_done, bg_result;
 
 static void *sym(const char *n);
 static void *bg(void *a)  /* NCCL making contexts on a thread of its own */
 {
     (void)a;
     __atomic_store_n(&bg_started, 1, __ATOMIC_SEQ_CST);
-    int r = ((int (*)(int))sym("nccl_contexts"))(bg_k);
+    int r = ((int (*)(int))sym(bg_gdaki ? "nccl_gdaki" : "nccl_contexts"))(bg_k);
     __atomic_store_n(&bg_result, r, __ATOMIC_SEQ_CST);
     __atomic_store_n(&bg_done, 1, __ATOMIC_SEQ_CST);
     return NULL;
@@ -479,19 +480,21 @@ static void act(const char *a)
         printf("copied=%d\n", (void *)t != own_sym(h, name));
         printf("contexts=%d\n", ((int (*)(int))sym("nccl_contexts"))(x));
         printf("rmap_live=%d\n", ((int (*)(void))own_sym(h, "rmap_live"))());
-    } else if (sscanf(a, "bgcontexts:%d", &x) == 1) {
+    } else if (sscanf(a, "bgcontexts:%d", &x) == 1 || sscanf(a, "bggdaki:%d", &x) == 1) {
         pthread_t th;
         bg_k = x;
+        bg_gdaki = a[2] == 'g';
         printf("bgstarted=%d\n", pthread_create(&th, NULL, bg, NULL) == 0);
     } else if (!strcmp(a, "bgstate") || sscanf(a, "spcxslow:%d", &x) == 1) {
-        void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
-        if (!h) { printf("error=spcx\n"); exit(4); }
+        void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD), *m = dlopen("libmlx5.so.1", RTLD_NOW | RTLD_NOLOAD);
+        if (a[0] == 's' && !h) { printf("error=spcx\n"); exit(4); }
         if (a[0] == 's') ((void (*)(int))own_sym(h, "spcx_slow"))(x);
         printf("bg_started=%d\n", __atomic_load_n(&bg_started, __ATOMIC_SEQ_CST));
-        printf("bg_entered=%d\n", ((int (*)(void))own_sym(h, "spcx_entered"))());
+        printf("bg_entered=%d\n", h ? ((int (*)(void))own_sym(h, "spcx_entered"))() : 0);
         printf("bg_done=%d\n", __atomic_load_n(&bg_done, __ATOMIC_SEQ_CST));
         printf("bg_result=%d\n", __atomic_load_n(&bg_result, __ATOMIC_SEQ_CST));
-        printf("plugin_live=%d\n", ((int (*)(void))own_sym(h, "spcx_live"))());
+        printf("plugin_live=%d\n", h ? ((int (*)(void))own_sym(h, "spcx_live"))() : 0);
+        printf("mlx5_live=%d\n", m ? ((int (*)(void))own_sym(m, "mlx5_live"))() : 0);
     } else if (!strcmp(a, "initfill")) {
         /* NCCL 2.31: init, then devices straight from the table. */
         void **t = ((void **(*)(const char *))sym("nccl_gin"))(path);
@@ -589,6 +592,7 @@ int main(int argc, char **argv)
 }
 """
 
+GIN_TAIL = "GPU kernels hold NIC queues and doorbells that no release can take back"
 GIN_TEXT = ("err NCCL GIN is in use (%d device context(s), plugin SPCX_GIN, type GDAKI): GPU kernels hold NIC "
             "queues and doorbells that no release can take back")
 NET_TEXT = "err NCCL net plugin SPCX holds RDMA (%d device file(s), %d DEVX event file(s)): not releasable yet"
@@ -813,6 +817,38 @@ class Phase0(unittest.TestCase):
         t0 = self.ticks()
         time.sleep(0.1)
         self.assertGreater(self.ticks(), t0 + 10, "launches stopped after the refused release")
+
+    def test_devx_object_created_after_quiesce_waits_for_resume(self):
+        # NCCL's GDAKI (its DOCA layer) makes DEVX objects through what it
+        # looked up with dlsym; none is made while quiesced or released.
+        out = self.start("gdaki:0")
+        self.assertEqual(out["gdaki"], "0", out)
+        self.assertEqual(self.quiesce(), "ok quiesced")
+        self.assertEqual(self.send("do bggdaki:2")["bgstarted"], "1")
+        self.wait_bg("bg_started")
+        time.sleep(0.5)
+        out = self.send("do bgstate")
+        self.assertEqual((out["bg_done"], out["mlx5_live"]), ("0", "0"), "a DEVX object was made after quiesce: %s" % out)
+        rel = self.ctl("release")
+        self.assertTrue(rel.startswith("ok released "), rel)
+        out = self.send("do bgstate")
+        self.assertEqual((out["bg_done"], out["mlx5_live"]), ("0", "0"), "a DEVX object was made after release: %s" % out)
+        for cmd in ("load", "remap", "resume"):
+            rep = self.ctl(cmd)
+            self.assertTrue(rep.startswith("ok"), "%s: %s" % (cmd, rep))
+        out = self.wait_bg("bg_done")
+        self.assertEqual((out["bg_result"], out["mlx5_live"]), ("0", "2"), out)
+        self.assertEqual(self.quiesce(), "err NCCL GIN is in use (2 DEVX object(s), plugin NCCL built-in, type "
+                         "GDAKI): GPU kernels hold NIC queues and doorbells that no release can take back")
+
+    def test_release_refuses_live_devx_objects_before_anything_goes(self):
+        self.start("gdaki:2")
+        rep = self.ctl("hold")
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertEqual(self.ctl("release"), "err 2 DEVX object(s) made through dlsym are live or being made (NCCL "
+                         "GIN's GDAKI, or another user): " + GIN_TAIL)
+        rep = self.ctl("resume")
+        self.assertTrue(rep.startswith("ok"), rep)
 
     def test_context_under_way_at_quiesce_is_refused(self):
         self.start("gin:0")
