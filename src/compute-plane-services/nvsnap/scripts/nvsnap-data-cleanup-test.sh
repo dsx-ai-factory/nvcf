@@ -126,6 +126,40 @@ expect_kept "$CK/ckpt-link"
 expect_kept "$CK/ckpt-metalink/metadata.json"
 expect_gone "$CK/ckpt-orphan-2"
 
+# Ninth pass, item 6, live model weights. A serving pod mounted the model
+# directory that `current` selected (rev-1); `current` was then retargeted
+# to rev-2, and cleanup ran with --apply. The weights file, reopened
+# through the existing mount, still reads back. With a real bind mount
+# where the host allows one (unshare -rm); otherwise the original directory
+# is held as a process working directory, which follows its inode across
+# the retarget exactly as a mount does.
+build_host; write_pods
+W=$OLD/nvsnap-model-cache
+mkdir -p "$HOST$W/rev-1" "$HOST$W/rev-2" "$HOST/srv/mnt" "$HOST/proc/1"
+echo "22 1 259:1 / / rw - ext4 /dev/nvme0n1p1 rw" >"$HOST/proc/1/mountinfo"
+printf 'weights-v1\n' >"$HOST$W/rev-1/model.safetensors"; printf 'weights-v2\n' >"$HOST$W/rev-2/model.safetensors"
+echo '{}' >"$HOST$W/rev-1/metadata.json"
+ln -s "$W/rev-1" "$HOST$W/current"
+write_pods '{"metadata": {"namespace": "fn", "name": "llm"}, "spec": {"nodeName": "n1", "volumes": [{"name": "w", "hostPath": {"path": "'"$W"'/current"}}]}}'
+if unshare -rm true 2>/dev/null; then
+  got=$(unshare -rm bash -c 'mount --bind "$1" "$2" || exit 9
+    ln -sfn "$3" "$4"
+    "$5" --node n1 --image nvcr.io/example/nvsnap-agent:v1 --apply --old-dir "$6" >/dev/null 2>&1 || echo "apply failed" >&2
+    cat "$2/model.safetensors"' sh "$HOST$W/rev-1" "$HOST/srv/mnt" "$W/rev-2" "$HOST$W/current" "$SCRIPT" "$W" 2>&1) || true
+  how="a bind mount"
+else
+  (cd "$HOST$W/rev-1" && exec sleep 300) & holder=$!
+  sleep 0.2
+  ln -sfn "$W/rev-2" "$HOST$W/current"
+  run --apply --old-dir "$W" >/dev/null || bad "live weights: apply failed"
+  got=$(cat "/proc/$holder/cwd/model.safetensors" 2>&1) || true
+  kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || true
+  how="a held working directory (no unprivileged mount here)"
+fi
+if [ "$got" = weights-v1 ]; then ok "live weights: read back through $how after the retarget and cleanup"
+else bad "live weights: through $how, got $(printf %q "$got") instead of weights-v1"; fi
+expect_kept "$W/rev-1/model.safetensors"
+
 # A bind mount: an entry with no nvsnap record is kept whatever is mounted
 # on or from it (the host mount table is not read to call anything unused).
 build_host; write_pods

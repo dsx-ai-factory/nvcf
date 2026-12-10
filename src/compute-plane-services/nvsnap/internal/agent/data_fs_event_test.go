@@ -82,3 +82,34 @@ func TestRecoverWhileBlockedThawsHolds(t *testing.T) {
 		t.Errorf("hold records left: %d", len(ents))
 	}
 }
+
+// Ninth pass, item 7: pods frozen under the old checkpoint root by an
+// agent from before the move, then the agent exits and its successor
+// starts (blocked) with a new data root: every held cgroup thaws.
+func TestRecoverWhileBlockedThawsHoldsAfterTheRootMoved(t *testing.T) {
+	oldRoot := t.TempDir()
+	log := logrus.NewEntry(logrus.New())
+	before := &Agent{config: Config{CheckpointDir: oldRoot}}
+	p1 := fakePodCgroup(t, "cri-a", "cri-b")
+	p2 := fakePodCgroup(t, "cri-c")
+	if err := before.holdCgroups(holdKey("s1", "ns", "p1"), filepath.Join(p1, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := before.holdCgroups(holdKey("s1", "ns", "p2"), filepath.Join(p2, "cri-c"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	held := []string{filepath.Join(p1, "cri-a"), filepath.Join(p1, "cri-b"), filepath.Join(p2, "cri-c")}
+	for _, c := range held {
+		if frozenState(t, c) != "1" {
+			t.Fatalf("%s not frozen by the hold", c)
+		}
+	}
+	after := Config{CheckpointDir: t.TempDir(), PodHoldDir: t.TempDir(),
+		PreviousPodHoldDirs: []string{filepath.Join(oldRoot, ".pod-holds")}}
+	RecoverWhileBlocked(context.Background(), after, nil, log)
+	for _, c := range held {
+		if frozenState(t, c) != "0" {
+			t.Errorf("%s still frozen after the agent restarted with a new data root", c)
+		}
+	}
+}

@@ -587,6 +587,24 @@ func TestCheckDataFSRuntimeSubdirOnItsOwnDisk(t *testing.T) {
 	if v := CheckDataFS(c); v.Result != DataFSUnknown {
 		t.Errorf("unlistable runtime root: got %s, want unknown", v.Result)
 	}
+
+	// Ninth pass, item 10: the snapshotter's snapshots/ on the checkpoint
+	// filesystem, its parent and the root on another device. Under the
+	// default settings (no escape hatch) the guard refuses startup.
+	f.listErrs = nil
+	f.dev["/host/var/lib/containerd/io.containerd.content.v1.content"] = devRoot
+	f.dev["/host/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs"] = devRoot
+	f.dev["/host/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots"] = devNVMe
+	c.Holds, c.Children = f.holds, f.children
+	c.Mounts = func() ([]MountDev, error) {
+		return []MountDev{
+			{Point: "/host", Dev: devRoot},
+			{Point: "/host/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots", Dev: devNVMe},
+		}, nil
+	}
+	if v := CheckDataFS(c); v.Result != DataFSOnImage || v.Ready {
+		t.Errorf("snapshots/ on the checkpoint disk: got %s ready=%v (%s), want on_image_fs, not ready", v.Result, v.Ready, v.Reason)
+	}
 }
 
 // The runtime root on the small kubelet disk with its content store on a
