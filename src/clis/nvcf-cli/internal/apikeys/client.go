@@ -244,7 +244,6 @@ func (c *Client) GenerateAPIKey(ctx context.Context, description string, expires
 
 	if c.config.Debug {
 		logging.Debug("API key generation response status: %d", resp.StatusCode)
-		logging.Debug("API key generation response: %s", string(body))
 	}
 
 	// Check status code

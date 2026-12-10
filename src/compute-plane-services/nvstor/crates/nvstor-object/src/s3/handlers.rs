@@ -1136,6 +1136,7 @@ pub async fn post_bucket(
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Path(bucket): Path<String>,
     Query(params): Query<DeleteParams>,
+    policy_docs: Option<axum::extract::Extension<std::sync::Arc<Vec<nvstor_iam::types::PolicyDocument>>>>,
     body: axum::body::Bytes,
 ) -> Response {
     if let Some(r) = redirect_to_leader(&state, &uri) {
@@ -1158,6 +1159,19 @@ pub async fn post_bucket(
     let mut errors = Vec::new();
 
     for object in objects {
+        if let Some(axum::extract::Extension(docs)) = &policy_docs {
+            if !docs.is_empty() {
+                let resource = nvstor_iam::policy::s3_resource_arn(&bucket, Some(&object.key));
+                let req = nvstor_iam::types::AccessRequest {
+                    action: "s3:DeleteObject".to_string(),
+                    resource,
+                };
+                if !matches!(nvstor_iam::policy::evaluate(docs, &req), nvstor_iam::types::AccessDecision::Allow) {
+                    errors.push((object.key, object.version_id, "AccessDenied".to_string(), "Access Denied".to_string()));
+                    continue;
+                }
+            }
+        }
         match delete_object_for_batch(&state, &bucket, &object.key, object.version_id.as_deref())
             .await
         {
