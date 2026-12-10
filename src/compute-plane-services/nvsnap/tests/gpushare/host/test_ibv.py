@@ -1752,7 +1752,8 @@ class Ibv(unittest.TestCase):
         # The fake verbs, whatever NVSNAP_IBV_REAL_LIB the caller has.
         p = subprocess.run([os.path.join(self.tmp, "app"), os.path.join(self.tmp, "libnvsnap_ibv.so")],
                            capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake))
+                           env={**{k: v for k, v in os.environ.items() if k != "FAKE_UVERBS"},
+                                "LD_LIBRARY_PATH": self.tmp, "NVSNAP_IBV_REAL_LIB": self.fake})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         rounds = [dict(kv.split("=", 1) for kv in l.split() if "=" in kv) for l in p.stdout.splitlines()]
         for r in (0, 1):  # two checkpoints in a row

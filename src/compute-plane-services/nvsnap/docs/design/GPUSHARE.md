@@ -615,6 +615,11 @@ How a copy is proven (`pin_files`, `pin_ours`, `same_open`):
   lock on it (any epoll, eventfd or timerfd) refuses the byte; four bytes
   are tried. If `kcmp` is denied too, or NCCL's number was reused, the copy
   is not proven: it is left open and the checks refuse.
+- The proof holds when it is made: an app thread that closes and reuses the
+  copy's number between the check and the library's `close` is not
+  excluded (no process can lock its own fd table against its threads). If
+  fdinfo cannot be opened and `kcmp` is denied, the copy is not proven: it
+  is left open and forgotten, a leak, never a close of the app's file.
 - The lock goes when the last number holding that open file closes, after
   the device is closed. The library's read lock makes a whole-file write
   lock on that open file's inode fail for others; no verbs user takes one.

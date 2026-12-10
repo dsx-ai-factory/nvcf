@@ -255,13 +255,14 @@ static int has_mark(int fd, const struct stat *st, long long off)
 {
     char p[64], buf[512], line[256], tail[96];
     snprintf(p, sizeof(p), "/proc/self/fdinfo/%d", fd);
-    if (fd < 0) return 0;
+    if (fd < 0 || syscall(SYS_fcntl, fd, F_GETFD) < 0) return 0;  /* closed */
     int f = (int)syscall(SYS_openat, AT_FDCWD, p, O_RDONLY | O_CLOEXEC), found = 0, done = 0;
-    if (f < 0) return errno == ENOENT ? 0 : -1;  /* ENOENT: fd is closed */
+    if (f < 0) return -1;
     int tl = snprintf(tail, sizeof(tail), " %02x:%02x:%lu %lld %lld", major(st->st_dev), minor(st->st_dev),
                       (unsigned long)st->st_ino, off, off);
     size_t ll = 0;
-    for (ssize_t k; !found && !done && (k = syscall(SYS_read, f, buf, sizeof(buf))) > 0;)
+    ssize_t k = 0;
+    while (!found && !done && (k = syscall(SYS_read, f, buf, sizeof(buf))) > 0)
         for (ssize_t i = 0; i < k && !found && !done; i++) {
             if (buf[i] != '\n') { if (ll < sizeof(line) - 1) line[ll++] = buf[i]; continue; }
             line[ll] = 0;
@@ -273,7 +274,7 @@ static int has_mark(int fd, const struct stat *st, long long off)
             ll = 0;
         }
     syscall(SYS_close, f);
-    return found;
+    return found ? 1 : done || k == 0 ? 0 : -1;  /* a failed read: cannot tell */
 }
 
 /* Hold a copy of each file c->real has open (see vctx.pin). Without one
@@ -304,7 +305,9 @@ static void pin_files(struct vctx *c)
                 if (errno != EAGAIN) break;
                 continue;
             }
-            if (has_mark(c->pin[j], &st, off) == 1) c->mark[j] = off;
+            /* -1 (fdinfo cannot be opened now, EMFILE): kept; each check
+             * reads it again, and cannot tell falls back to kcmp. */
+            if (has_mark(c->pin[j], &st, off) != 0) c->mark[j] = off;
             else break;
         }
         if (c->pin[j] >= 0 && c->mark[j] < 0)
@@ -336,7 +339,9 @@ static int pin_ours(struct vctx *c, int j)
     int fl = c->pin[j] < 0 ? -1 : (int)syscall(SYS_fcntl, c->pin[j], F_GETFD);
     if (fl < 0 || !(fl & FD_CLOEXEC) || !same_record(c->pin[j], &c->pin_st[j])) return 0;
     int m = c->mark[j] >= 0 ? has_mark(c->pin[j], &c->pin_st[j], c->mark[j]) : -1;
-    return m >= 0 ? m : same_open(c, j, fd);
+    /* Cannot tell from the copy: kcmp of the copy itself against NCCL's
+     * number (never NCCL's mark alone: it says nothing of the copy). */
+    return m >= 0 ? m : same_record(fd, &c->pin_st[j]) && same_file(fd, c->pin[j]) == 1;
 }
 
 /* Before real's files are closed (pin_ours compares with them): the

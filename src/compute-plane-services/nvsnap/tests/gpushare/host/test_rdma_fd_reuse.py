@@ -360,6 +360,21 @@ int main(int argc, char **argv)
         for (int fd = 0; fd < MAX_FDS; fd++) live += want[fd] && sock_live(fd);
         printf("sockets=%d sockets_live=%d\n", n, live);
         return 0;
+    } else if (!strcmp(c, "reopencloexec")) {
+        /* The app closes the library's copy of NCCL's device file and opens
+         * the same device again, close-on-exec, at that number: the same
+         * st_dev, st_ino, type and st_rdev, the flag set, but not the
+         * library's open file (no mark). NCCL then closes its device. */
+        int pin = nth_dev_fd(fds, 1);
+        char p[512];
+        snprintf(p, sizeof(p), "%s/uverbs0", getenv("IBDIR"));
+        if (pin < 0) return 5;
+        close(pin);
+        int f = open(p, O_RDWR | O_CLOEXEC);
+        if (f < 0 || (f != pin && (dup3(f, pin, O_CLOEXEC) != pin || close(f)))) return 6;
+        closedev(ctx);
+        printf("app_file_live=%d\n", fcntl(pin, F_GETFD) >= 0);
+        return 0;
     } else if (!strcmp(c, "deniedpin")) {
         /* kcmp denied; the app closes the library's copy of NCCL's device
          * file behind it and opens the same device again, getting the
@@ -672,6 +687,14 @@ class RdmaFdReuse(unittest.TestCase):
         # before, ibv_close_device closed the app's fd (invariant 8).
         out = self.probe("dupat")
         self.assertEqual(out["app_dup_live"], "1", "ibv_close_device closed the app's dup: %s" % out)
+
+    def test_apps_cloexec_reopen_at_the_copys_number_is_never_closed(self):
+        # The app's own close-on-exec open of the same device at the copy's
+        # number passes the record and the flag: only the mark tells it is
+        # not the library's open file (a check that trusted the record
+        # would close it).
+        out = self.probe("reopencloexec")
+        self.assertEqual(out["app_file_live"], "1", "ibv_close_device closed the app's file: %s" % out)
 
     def test_epoll_at_the_event_files_copy_is_never_closed(self):
         # Hostile app: NCCL's event file is replaced by a socket and the
