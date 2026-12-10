@@ -20,13 +20,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.nvidia.icms.integration.IntegrationTest;
-import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2ByDayEntity;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2Entity;
 import com.nvidia.icms.util.TimeUtils;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Optional;
-import java.util.UUID;
 
 public class InstanceRequestTestBase extends IntegrationTest {
 
@@ -77,22 +75,6 @@ public class InstanceRequestTestBase extends IntegrationTest {
         assertEquals(expected.getDeploymentId(), actual.getDeploymentId(), "Deployment ID mismatch");
         assertEquals(expected.getGpuSpecificationId(), actual.getGpuSpecificationId(), "GPU specification ID mismatch");
         assertEquals(expected.getNcaId(), actual.getNcaId(), "NCA ID mismatch");
-    }
-
-    void assertInstanceRequestV2ByDayEntity(Optional<InstanceRequestV2ByDayEntity> instanceRequestV2ByDayEntity,
-                                        String requestId,
-                                        Instant createTime ) {
-        assertTrue(instanceRequestV2ByDayEntity.isPresent());
-
-
-        if (createTime != null) {
-            assertEquals(createTime.truncatedTo(ChronoUnit.DAYS),
-                         instanceRequestV2ByDayEntity.get().getKey().getTruncatedTsByDay());
-            assertEquals(createTime.truncatedTo(ChronoUnit.MILLIS), TimeUtils.getInstantFromUuid(instanceRequestV2ByDayEntity.get().getCreateTimeuuid()));
-        }
-        if (requestId != null) {
-            assertEquals(requestId, instanceRequestV2ByDayEntity.get().getKey().getRequestId());
-        }
     }
 
 }

@@ -22,15 +22,13 @@ import static com.nvidia.icms.configuration.SchedulingConfiguration.SCHEDULED_JO
 import com.google.common.base.Stopwatch;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.outbound.cassandra.instance.InstanceV2Repository;
-import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByDayEntity;
 import com.nvidia.icms.outbound.cassandra.request.InstanceRequestV2Repository;
-import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2ByDayEntity;
 import com.nvidia.icms.service.ExpiredInstanceTerminateService;
 import com.nvidia.icms.service.LockProviderService;
 import com.nvidia.icms.service.TerminateInstanceService;
 import com.nvidia.icms.service.scheduled.cleanup.DatabaseCleanupTask;
-import com.nvidia.icms.service.scheduled.cleanup.InstancesByDayCleanupExecutor;
-import com.nvidia.icms.service.scheduled.cleanup.RequestsByDayCleanupExecutor;
+import com.nvidia.icms.service.scheduled.cleanup.InstancesCleanupExecutor;
+import com.nvidia.icms.service.scheduled.cleanup.RequestsCleanupExecutor;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient.EventMetaData;
 import com.nvidia.icms.service.telemetry.model.Events;
@@ -50,6 +48,9 @@ import org.springframework.stereotype.Service;
 @Profile(SCHEDULED_JOBS_PROFILES)
 public class DatabaseCleanupTaskController {
     public static final String DATABASE_CLEANUP_JOB_NAME = "DatabaseCleanupJob";
+    // Keep lock names and telemetry job labels stable across rolling upgrades.
+    private static final String REQUESTS_CLEANUP_JOB = "requests_by_day";
+    private static final String INSTANCES_CLEANUP_JOB = "instances_by_day";
 
     private final TelemetryEventClient telemetryEventClient;
     private final LockProviderService lockProviderService;
@@ -90,16 +91,16 @@ public class DatabaseCleanupTaskController {
                 return;
             }
 
-            DatabaseCleanupTask<InstanceRequestV2ByDayEntity> task = new DatabaseCleanupTask<>(
+            var task = new DatabaseCleanupTask(
                     icmsConfigurationProperties,
                     telemetryEventClient,
                     lockProviderService);
-            RequestsByDayCleanupExecutor executor = new RequestsByDayCleanupExecutor(
+            var executor = new RequestsCleanupExecutor(
                     instanceRequestV2Repository,
                     terminateInstanceService,
                     icmsConfigurationProperties);
 
-            task.execute(executor, "requests_by_day");
+            task.execute(executor, REQUESTS_CLEANUP_JOB);
         }
         catch(Exception e) {
             log.error("Job {} :Error of cleaning tables for requests {}", DATABASE_CLEANUP_JOB_NAME, e.getMessage(), e);
@@ -113,17 +114,17 @@ public class DatabaseCleanupTaskController {
                 return;
             }
 
-            DatabaseCleanupTask<InstanceByDayEntity> task = new DatabaseCleanupTask<>(
+            var task = new DatabaseCleanupTask(
                     icmsConfigurationProperties,
                     telemetryEventClient,
                     lockProviderService);
-            InstancesByDayCleanupExecutor executor = new InstancesByDayCleanupExecutor(
+            var executor = new InstancesCleanupExecutor(
                     instanceV2Repository,
                     instanceRequestV2Repository,
                     expiredInstanceTerminateService,
                     icmsConfigurationProperties);
 
-            task.execute(executor, "instances_by_day");
+            task.execute(executor, INSTANCES_CLEANUP_JOB);
         }
         catch(Exception e) {
             log.error("Job {} :Error of cleaning tables for instances {}", DATABASE_CLEANUP_JOB_NAME, e.getMessage(), e);

@@ -59,7 +59,6 @@ public interface InstanceRequestV2Repo extends
 
     /**
      * Backed by the {@code idx_requests_by_creation_day} storage-attached index.
-     * Used only when {@code icms.creation-bucket-reads-enabled} is on.
      */
     @Query("SELECT request_id FROM requests WHERE creation_bucket = :creationBucket")
     ResultSet findRequestIdsByCreationBucket(@Param("creationBucket") Instant creationBucket);

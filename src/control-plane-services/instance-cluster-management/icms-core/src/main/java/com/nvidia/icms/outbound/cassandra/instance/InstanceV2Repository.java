@@ -18,13 +18,10 @@ package com.nvidia.icms.outbound.cassandra.instance;
 
 import static com.nvidia.icms.service.telemetry.model.Events.DB_INSERT_FAILED;
 import static com.nvidia.icms.service.telemetry.model.Events.DELETED_INCONSISTENT_DATA;
-import static com.nvidia.icms.service.telemetry.model.Events.UPDATE_CONFLICT_RESOLUTION;
 
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.IcmsBadRequestException;
-import com.nvidia.icms.errors.IcmsConflictException;
 import com.nvidia.icms.errors.IcmsInternalServerException;
-import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByDayEntity;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByZoneEntity;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
@@ -62,8 +59,6 @@ public class InstanceV2Repository {
 
     @Getter
     private final InstanceV2Repo instanceV2Repo;
-    @Getter
-    private final InstanceByDayRepo instanceByDayRepo;
 
     private final InstancePerZoneRepository instancePerZoneRepository;
 
@@ -81,19 +76,7 @@ public class InstanceV2Repository {
         populateCreationBucket(entity);
 
         try {
-            if (!instanceV2Repo.isInserted(entity) ||
-                    !instanceByDayRepo.isInserted(InstanceConverter.toInstanceByDayEntity(entity))) {
-
-                // Handling conflict error
-                handleConflictWhileInsert(entity);
-                return;
-            }
-
-        } catch (IcmsConflictException icmsConflictException) {
-
-            // Rethrowing custom conflict exception thrown by handleConflictWhileInsert
-            throw icmsConflictException;
-
+            instanceV2Repo.update(entity);
         } catch (Exception exception) {
             log.error(
                     "InstanceV2Repository: insert in DB failed, deleting entries to avoid inconsistency." +
@@ -128,20 +111,8 @@ public class InstanceV2Repository {
     }
 
     @Observed
-    public void delete(@NotNull InstanceByDayEntity instanceByDayEntity) {
-        instanceByDayEntity.setMarkedAsDeleted(true);
-        instanceByDayRepo.update(instanceByDayEntity);
-    }
-
-    @Observed
     public void delete(@NotNull InstanceV2Entity entity, boolean loggingEnabled) {
         try {
-            Instant entityDay = TimeUtils.getDateFromInstant(TimeUtils.getInstantFromUuid(entity.getCreateTimeuuid()));
-
-            Optional<InstanceByDayEntity> instanceByDayEntity = instanceByDayRepo.findByKeyTruncatedTsByDayAndKeyInstanceId(entityDay,
-                                                     entity.getInstanceId());
-            instanceByDayEntity.ifPresent(this::delete);
-
             instanceV2Repo.deleteById(entity.getInstanceId());
 
             deleteFromInstancePerZoneRepository(entity);
@@ -191,7 +162,6 @@ public class InstanceV2Repository {
     @Observed
     public void restore(@NotNull InstanceV2Entity entity) {
         populateCreationBucket(entity);
-        instanceByDayRepo.update(InstanceConverter.toInstanceByDayEntity(entity));
         instanceV2Repo.update(entity);
     }
 
@@ -442,25 +412,10 @@ public class InstanceV2Repository {
 
         List<String> allInstanceIds = new ArrayList<>();
 
-        boolean creationBucketReadsEnabled =
-                icmsConfigurationProperties.isCreationBucketReadsEnabled();
-
         while (currentDate.isBefore(periodDateEnd)) {
-            if (creationBucketReadsEnabled) {
-                // Deleted instances are removed from the instances table,
-                // so there are no tombstones to filter out.
-                instanceV2Repo.findInstanceIdsByCreationBucket(currentDate)
-                        .forEach(row -> allInstanceIds.add(
-                                row.getString(InstanceV2Entity.COLUMN_INSTANCE_ID)));
-            } else {
-                List<InstanceByDayEntity> instancesByDay =
-                        instanceByDayRepo.findAllByKeyTruncatedTsByDay(currentDate);
-                instancesByDay.forEach(r -> {
-                    if (!r.isMarkedAsDeleted()) {
-                        allInstanceIds.add(r.getKey().getInstanceId());
-                    }
-                });
-            }
+            instanceV2Repo.findInstanceIdsByCreationBucket(currentDate)
+                    .forEach(row -> allInstanceIds.add(
+                            row.getString(InstanceV2Entity.COLUMN_INSTANCE_ID)));
             currentDate = currentDate.plus(1, ChronoUnit.DAYS);
         }
 
@@ -598,46 +553,6 @@ public class InstanceV2Repository {
                                              instanceByZoneEntity.getKey().getInstanceId());
     }
 
-    private void handleConflictWhileInsert(@NotNull InstanceV2Entity entity) {
-
-        validateConflictException(entity);
-
-        log.info("InstanceV2Repository: Resolving conflict by updating entity; occurred due to CAS error," +
-                         " instanceId: {} requestId: {} instanceState: {} requestState: {}",
-                 entity.getInstanceId(), entity.getRequestId(),
-                 entity.getInstanceStateName().getStateName(), entity.getRequestState().toString());
-
-        // else due to CAS error there is inconsistency in DB, update entry to resolve inconsistency
-        restore(entity);
-        updateInstancePerZoneRepository(entity);
-
-        telemetryEventClient.triggerEvent(List.of(new GenericMetric()
-                                                           .withInstanceId(entity.getInstanceId())
-                                                           .withRequestId(entity.getRequestId())
-                                                           .withResourceProvider(entity.getResourceProvider())
-                                                           .withInstanceState(entity.getInstanceStateName().getStateName())
-                                                           .withRequestState(entity.getRequestState().toString())
-                                                           .withEventName(UPDATE_CONFLICT_RESOLUTION.toString())));
-    }
-
-    private boolean isEntryPresentInAllTables(
-            @Nullable InstanceV2Entity instanceV2Entity) {
-
-        // checking for instanceByIdDao
-        if (instanceV2Entity != null) {
-
-            Instant entityDay = TimeUtils.getDateFromInstant(TimeUtils.getInstantFromUuid(instanceV2Entity.getCreateTimeuuid()));
-
-            if (instanceV2Repo.findById(instanceV2Entity.getInstanceId()).isPresent() &&
-                    instanceByDayRepo.findByKeyTruncatedTsByDayAndKeyInstanceId(entityDay, instanceV2Entity.getInstanceId()).isPresent())
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     private void logDataInconsistency(boolean loggingEnabled, @NotNull InstanceV2Entity entity) {
 
         if (loggingEnabled) {
@@ -652,21 +567,6 @@ public class InstanceV2Repository {
         }
     }
 
-
-    /*
-   Conflict error will be due to reason:
-   1. Entry is present in all tables (valid scenario)
-    */
-    private void validateConflictException(@NotNull InstanceV2Entity entity) {
-        // 1. Entry is present in all tables (valid scenario)
-        if (isEntryPresentInAllTables(entity)) {
-            log.error("validateConflictException: {} customer with instanceId {} already exists",
-                      entity.getCustomer(),
-                      entity.getInstanceId());
-            throw new IcmsConflictException(String.format("Instance with %s id already exists",
-                                                         entity.getInstanceId()));
-        }
-    }
 
     private void populateCreationBucket(InstanceV2Entity entity) {
         if (entity.getCreationBucket() == null && entity.getCreateTimeuuid() != null) {

@@ -23,7 +23,6 @@ import com.nvidia.icms.errors.IcmsInternalServerException;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestState;
 import com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode;
 import com.nvidia.icms.outbound.cassandra.SliceResult;
-import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2ByDayEntity;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2Entity;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
 import com.nvidia.icms.service.telemetry.model.Events;
@@ -46,7 +45,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
-import org.springframework.data.domain.Limit;
 import org.springframework.stereotype.Repository;
 
 @Slf4j
@@ -64,10 +62,6 @@ public class InstanceRequestV2Repository {
     @Getter
     final InstanceRequestV2Repo instanceRequestV2Repo;
 
-    @VisibleForTesting
-    @Getter
-    final InstanceRequestV2ByDayRepo instanceRequestV2ByDayRepo;
-
     private final TelemetryEventClient telemetryEventClient;
     private final IcmsConfigurationProperties icmsConfigurationProperties;
 
@@ -80,14 +74,11 @@ public class InstanceRequestV2Repository {
             }
             populateCreationBucket(entity);
 
-            if (!instanceRequestV2Repo.isInserted(entity) ||
-                    !instanceRequestV2ByDayRepo.isInserted(InstanceRequestConverter.toInstanceRequest2ByDayEntity(entity)))
-            {
-                    log.error("{} customer with requestId {} already exists",
-                              entity.getCustomer(),
-                              entity.getRequestId());
-                    throw new IcmsConflictException(String.format("Request with %s id already exists",
-                                                                 entity.getRequestId()));
+            if (!instanceRequestV2Repo.isInserted(entity)) {
+                log.error("{} customer with requestId {} already exists",
+                        entity.getCustomer(), entity.getRequestId());
+                throw new IcmsConflictException(String.format("Request with %s id already exists",
+                        entity.getRequestId()));
             }
 
             // rethrowing custom exception thrown from logic
@@ -104,23 +95,8 @@ public class InstanceRequestV2Repository {
 
 
     @Observed
-    public void delete(@NotNull InstanceRequestV2ByDayEntity instanceRequestV2ByDayEntity)
-    {
-        instanceRequestV2ByDayEntity.setMarkedAsDeleted(true);
-        instanceRequestV2ByDayRepo.update(instanceRequestV2ByDayEntity);
-    }
-
-
-    @Observed
     public void delete(@NotNull InstanceRequestV2Entity entity) {
-        Instant entityDay = null;
         try {
-            entityDay = TimeUtils.getDateFromInstant(TimeUtils.getInstantFromUuid(entity.getCreateTimeuuid()));
-
-            // Instead of deleting records from DB we have to mark it as deleted.
-            Optional<InstanceRequestV2ByDayEntity> instanceRequestV2ByDayEntity = instanceRequestV2ByDayRepo.findByKeyTruncatedTsByDayAndKeyRequestId(entityDay, entity.getRequestId());
-            instanceRequestV2ByDayEntity.ifPresent(this::delete);
-
             instanceRequestV2Repo.deleteById(entity.getRequestId());
         } catch (Exception exception) {
             log.error(
@@ -145,7 +121,6 @@ public class InstanceRequestV2Repository {
             populateCreationBucket(entity);
             // Update: Update existing entry if present else insert
             instanceRequestV2Repo.update(entity);
-            instanceRequestV2ByDayRepo.update(InstanceRequestConverter.toInstanceRequest2ByDayEntity(entity));
         } catch (Exception exception) {
             log.error("class:InstanceRequestV2Repository function: restore, failed to restore entries, requestId - {}, error - {}",
                     entity.getRequestId(), exception.getMessage(), exception);
@@ -330,26 +305,10 @@ public class InstanceRequestV2Repository {
 
             Set<String> allRequestIds = new HashSet<>();
 
-            boolean creationBucketReadsEnabled =
-                    icmsConfigurationProperties.isCreationBucketReadsEnabled();
-
             while (currentDate.isBefore(periodDateEnd)) {
-                if (creationBucketReadsEnabled) {
-                    // Deleted requests are removed from the requests table,
-                    // so there are no tombstones to filter out.
-                    instanceRequestV2Repo.findRequestIdsByCreationBucket(currentDate)
-                            .forEach(row -> allRequestIds.add(
-                                    row.getString(InstanceRequestV2Entity.COLUMN_REQUEST_ID)));
-                } else {
-                    List<InstanceRequestV2ByDayEntity> requestsByDay =
-                            instanceRequestV2ByDayRepo.findAllByKeyTruncatedTsByDay(
-                                    currentDate, Limit.unlimited());
-                    requestsByDay.forEach(r -> {
-                        if (!r.isMarkedAsDeleted()) {
-                            allRequestIds.add(r.getKey().getRequestId());
-                        }
-                    });
-                }
+                instanceRequestV2Repo.findRequestIdsByCreationBucket(currentDate)
+                        .forEach(row -> allRequestIds.add(
+                                row.getString(InstanceRequestV2Entity.COLUMN_REQUEST_ID)));
                 currentDate = currentDate.plus(1, ChronoUnit.DAYS);
             }
 
