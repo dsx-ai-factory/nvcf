@@ -74,6 +74,26 @@ func (a *Agent) recordPaths(k recordKind, name string) []string {
 	return out
 }
 
+// recordTempPattern names a record being written, before its rename.
+const recordTempPattern = ".rec-*"
+
+// isRecordTemp says whether name is a record being written: recovery,
+// which runs beside new captures and restores, leaves it alone.
+func isRecordTemp(name string) bool { return strings.HasPrefix(name, ".rec-") }
+
+// writeRecordCopies writes b to every path and never deletes one: a copy
+// it cannot rewrite keeps what it held, which still names the obligation.
+// It fails only when the primary (paths[0]) cannot be written.
+func writeRecordCopies(paths []string, b []byte, dirMode, mode os.FileMode) error {
+	var first error
+	for i, p := range paths {
+		if err := writeRecordFileMode(p, b, dirMode, mode); err != nil && i == 0 {
+			first = err
+		}
+	}
+	return first
+}
+
 // writeRecordFile replaces path with b atomically: a write cut short never
 // leaves an empty or partial record.
 func writeRecordFile(path string, b []byte) error {
@@ -86,7 +106,7 @@ func writeRecordFileMode(path string, b []byte, dirMode, mode os.FileMode) error
 	if err := os.MkdirAll(filepath.Dir(path), dirMode); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".rec-*")
+	f, err := os.CreateTemp(filepath.Dir(path), recordTempPattern)
 	if err != nil {
 		return err
 	}

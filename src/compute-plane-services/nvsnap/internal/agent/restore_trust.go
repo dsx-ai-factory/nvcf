@@ -61,8 +61,11 @@ func (c *criuAutoRestorer) restoreRecordPaths(uid types.UID) []string {
 	return c.a.recordPaths(restoreRecords, string(uid)+".json")
 }
 
-// recordRestore writes the record of a lone restore into pod uid: every
-// copy, or none.
+// recordRestore writes the record of a lone restore into pod uid. The
+// restore has already happened, so the record is kept as far as it can be:
+// it fails only when the primary copy cannot be written, and it never
+// deletes a copy. An update (the restore failed) therefore never drops the
+// obligation an existing record names.
 func (c *criuAutoRestorer) recordRestore(uid types.UID, rec restoreRecord) error {
 	if uid == "" || strings.ContainsAny(string(uid), "/.") {
 		return fmt.Errorf("pod UID %q cannot name a record", uid)
@@ -71,16 +74,7 @@ func (c *criuAutoRestorer) recordRestore(uid types.UID, rec restoreRecord) error
 	if err != nil {
 		return err
 	}
-	paths := c.restoreRecordPaths(uid)
-	for _, p := range paths {
-		if err := writeRecordFileMode(p, b, 0o700, 0o600); err != nil {
-			for _, q := range paths {
-				_ = os.Remove(q)
-			}
-			return err
-		}
-	}
-	return nil
+	return writeRecordCopies(c.restoreRecordPaths(uid), b, 0o700, 0o600)
 }
 
 // restoredRecordOf returns the record of the lone restore the agent made
@@ -115,6 +109,9 @@ func (c *criuAutoRestorer) sweepRestoreRecords(onNode map[types.UID]bool) {
 			continue
 		}
 		for _, e := range ents {
+			if isRecordTemp(e.Name()) {
+				continue // a record being written
+			}
 			uid := types.UID(strings.TrimSuffix(e.Name(), ".json"))
 			if !onNode[uid] {
 				_ = os.Remove(filepath.Join(dir, e.Name()))

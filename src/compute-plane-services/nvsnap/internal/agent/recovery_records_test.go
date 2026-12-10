@@ -4,6 +4,12 @@
 package agent
 
 import (
+	"os"
+
+	"github.com/sirupsen/logrus"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -143,5 +149,35 @@ func TestRecoveryRecordsOutliveARootChange(t *testing.T) {
 	}
 	for k, test := range rootChangeTests {
 		t.Run(k.name, test)
+	}
+}
+
+// Recovery runs while new captures and restores do: a record being
+// written (its temp file, before the rename) is not taken for an
+// unreadable record and removed.
+func TestRecoveryLeavesRecordsBeingWritten(t *testing.T) {
+	a := &Agent{config: Config{CheckpointDir: t.TempDir(), RecordDir: t.TempDir()}}
+	var temps []string
+	for _, k := range recoveryRecords {
+		d := a.recordDirs(k)[0]
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.CreateTemp(d, ".rec-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+		temps = append(temps, f.Name())
+	}
+	log := logrus.NewEntry(logrus.New())
+	a.recoverPodHolds(log)
+	a.kubeClient = fake.NewClientset()
+	a.recoverInterruptedSourcesOnce(t.Context(), log)
+	(&criuAutoRestorer{a: a}).sweepRestoreRecords(map[types.UID]bool{})
+	for _, p := range temps {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("a record being written was removed: %s", p)
+		}
 	}
 }

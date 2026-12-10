@@ -416,6 +416,9 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 		}
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
+			if isRecordTemp(e.Name()) {
+				continue // a record being written
+			}
 			if handled[e.Name()] && filepath.Clean(dir) != filepath.Clean(primary) {
 				continue // the copy of a record handled above
 			}

@@ -94,8 +94,8 @@ func (a *Agent) recoverInterruptedSourcesOnce(ctx context.Context, log *logrus.E
 			continue
 		}
 		for _, e := range entries {
-			if handled[e.Name()] {
-				continue // a copy of a marker read in an earlier directory
+			if handled[e.Name()] || isRecordTemp(e.Name()) {
+				continue // a copy read already, or a marker being written
 			}
 			p := filepath.Join(dir, e.Name())
 			var m captureMarker

@@ -343,3 +343,43 @@ func TestRestoreRecordsAfterTheRootChanged(t *testing.T) {
 		})
 	}
 }
+
+// A copy of a restore record that cannot be written (an earlier checkpoint
+// filesystem full or read-only) neither fails the record nor deletes the
+// copies there are: the first write keeps the primary, and an update keeps
+// the old copy, which still names the restore.
+func TestRestoreRecordCopyFailureKeepsRecords(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	state, cur, old := t.TempDir(), t.TempDir(), t.TempDir()
+	c := &criuAutoRestorer{a: &Agent{config: Config{CheckpointDir: cur, RecordDir: state, PreviousCheckpointDirs: []string{old}}}}
+	rec := restoreRecord{Checkpoint: "t0", Container: "engine", Namespace: "ns", Pod: "p"}
+	if err := c.recordRestore("uid-1", rec); err != nil {
+		t.Fatal(err)
+	}
+	copyDir := filepath.Join(old, restoreRecordsDir)
+	if err := os.Chmod(copyDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(copyDir, 0o755) })
+	failed := rec
+	failed.Failed = true
+	if err := c.recordRestore("uid-1", failed); err != nil {
+		t.Errorf("update with only an earlier copy unwritable: %v", err)
+	}
+	if got, ok := c.restoredRecordOf("uid-1"); !ok || got != failed {
+		t.Errorf("after the update: %+v, %v; want %+v", got, ok, failed)
+	}
+	rolledBack := &criuAutoRestorer{a: &Agent{config: Config{CheckpointDir: old}}}
+	if got, ok := rolledBack.restoredRecordOf("uid-1"); !ok || got != rec {
+		t.Errorf("the earlier copy was not kept: %+v, %v", got, ok)
+	}
+	// A first write with that copy unwritable keeps the others.
+	if err := c.recordRestore("uid-2", rec); err != nil {
+		t.Errorf("first write with only an earlier copy unwritable: %v", err)
+	}
+	if _, ok := c.restoredRecordOf("uid-2"); !ok {
+		t.Error("the restore was left without its record")
+	}
+}

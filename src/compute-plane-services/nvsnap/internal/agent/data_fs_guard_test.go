@@ -802,3 +802,49 @@ func TestCheckDataFSNestedSnapshotsSymlink(t *testing.T) {
 		t.Errorf("checkpoints on the disk of a nested snapshots/ symlink: got %s ready=%v (%s), want on_image_fs", v.Result, v.Ready, v.Reason)
 	}
 }
+
+// An image layer's own symlink (a CRI-O overlay/<id>/diff/models ->
+// /mnt/models) is image content, not storage: the guard does not resolve
+// it, so the data disk it happens to name is not image storage.
+func TestCheckDataFSIgnoresSymlinksInsideImageLayers(t *testing.T) {
+	root := t.TempDir()
+	id := "0123abcd"
+	for _, d := range []string{"var/lib/containers/storage/overlay/" + id + "/diff", "var/lib/containers/storage/overlay/l", "var/lib/kubelet", "mnt/models"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ov := filepath.Join(root, "var/lib/containers/storage/overlay")
+	if err := os.Symlink("/mnt/models", filepath.Join(ov, id, "diff", "models")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../"+id+"/diff", filepath.Join(ov, "l", "ALIAS")); err != nil {
+		t.Fatal(err)
+	}
+	f := fakeFS{dev: map[string]uint64{
+		filepath.Join(root, "var/lib/containers/storage"): devImage,
+		ov:                                     devImage,
+		filepath.Join(ov, id):                  devImage,
+		filepath.Join(ov, id, "diff"):          devImage,
+		filepath.Join(ov, "l"):                 devImage,
+		filepath.Join(root, "mnt/models"):      devNVMe,
+		filepath.Join(root, "var/lib/kubelet"): devRoot,
+		"/mnt/models/nvsnap/checkpoints":       devNVMe,
+	}, kids: map[string][]string{
+		filepath.Join(root, "var/lib/containers/storage"): {"overlay"},
+		ov:                            {id, "l"},
+		filepath.Join(ov, id):         {"diff"},
+		filepath.Join(ov, id, "diff"): {"models"},
+		filepath.Join(ov, "l"):        {"ALIAS"},
+	}}
+	c := DataFSCheck{
+		DataDirs:     []DataDir{{Name: "checkpoints", Path: "/mnt/models/nvsnap/checkpoints"}},
+		ImageStorage: []string{"/var/lib/containers/storage"},
+		KubeletRoot:  "/var/lib/kubelet", HostRoot: root,
+		Stat: f.stat, Holds: f.holds, Children: f.children,
+		Mounts: func() ([]MountDev, error) { return nil, nil },
+	}
+	if v := CheckDataFS(c); v.Result != DataFSOK || !v.Ready {
+		t.Errorf("a symlink inside an image layer counted as storage: got %s ready=%v (%s), want ok", v.Result, v.Ready, v.Reason)
+	}
+}

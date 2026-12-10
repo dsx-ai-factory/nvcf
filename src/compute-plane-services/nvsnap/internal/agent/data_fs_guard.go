@@ -125,12 +125,15 @@ type MountDev struct {
 	Dev   uint64
 }
 
-// runtimeWalkDepth is how deep the guard walks a runtime root, resolving
-// symlinks at each level: the runtime's own layout, down to a layer
-// (containerd: <plugin>/snapshots/<id>/fs; CRI-O: overlay/<id>/diff). Below
-// that is image content, whose symlinks are the image's, not storage.
-// Deeper mounts are found in the mount table.
-const runtimeWalkDepth = 4
+// runtimeWalkDepth bounds the guard's walk of a runtime root to the
+// runtime's own layout above its layers: it lists the root and each of its
+// entries (containerd plugin dirs, CRI-O overlay/), and resolves, as the
+// host does, and stats every entry it lists (containerd's snapshots/, a
+// symlink one level down included; CRI-O's layer ids). It lists nothing
+// deeper: a layer (containerd snapshots/<id>, CRI-O overlay/<id>/diff and
+// its l/ alias) holds image content, whose symlinks are the image's, not
+// storage. Deeper mounts are found in the mount table.
+const runtimeWalkDepth = 3
 
 // runtimeChildren lists a directory's entries; a missing directory, or a
 // file, has none.
@@ -293,7 +296,7 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 					if !pathWithin(r, roots[0]) && !slices.Contains(roots, r) {
 						roots = append(roots, r)
 					}
-					if depth < runtimeWalkDepth {
+					if depth+1 < runtimeWalkDepth {
 						walk(kp, depth+1)
 					}
 				}
