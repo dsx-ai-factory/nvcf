@@ -1606,6 +1606,21 @@ int main(int argc, char **argv)
         printf("refused=%d posted=%d fence=%d\n", r1 == ENOMEM, r2 == 0, nvsnap_ibv_fence(rep, sizeof(rep)));
         return 0;
     }
+    if (!strcmp(c, "sge5full")) {
+        /* The receive queue is full (the fake holds 64): the provider
+         * rejects a five-entry receive. The 64 it accepted are fenced as
+         * usual; the rejected one never reached the queue. */
+        up(1);
+        struct ibv_sge sg[5] = { { (uintptr_t)buf, 4, mr->lkey } };
+        for (int i = 1; i < 5; i++) sg[i] = sg[0];
+        struct ibv_recv_wr one = { .wr_id = 10, .sg_list = sg, .num_sge = 1 }, *rb;
+        int acc = 0;
+        for (int i = 0; i < 64; i++) acc += qb->context->ops.post_recv(qb, &one, &rb) == 0;
+        struct ibv_recv_wr rw = { .wr_id = 9, .sg_list = sg, .num_sge = 5 };
+        int rej = qb->context->ops.post_recv(qb, &rw, &rb) != 0 && rb == &rw;
+        printf("accepted=%d rejected=%d fence=%d\n", acc, rej, nvsnap_ibv_fence(rep, sizeof(rep)));
+        return 0;
+    }
     if (!strcmp(c, "openrace")) {
         /* An open that has checked the doomed state, and not yet let the
          * calls go, when the release (state lock busy) dooms the process:
@@ -1707,9 +1722,9 @@ int main(int argc, char **argv)
         for (int i = 1; i < 5; i++) sg[i] = sg[0];
         struct ibv_recv_wr rw = { .wr_id = 9, .sg_list = sg, .num_sge = 5 };
         uint64_t first;
-        int wide;
         pthread_mutex_lock(&((struct vqp *)qb)->rmu);
-        recv_add((struct vqp *)qb, &rw, 1, &first, &wide);
+        recv_add((struct vqp *)qb, &rw, 1, &first);
+        recv_wide(&rw, NULL);  /* as w_post_recv, once the provider accepted it */
         pthread_mutex_unlock(&((struct vqp *)qb)->rmu);
         leave();
         pthread_join(t, NULL);
@@ -2262,6 +2277,13 @@ class Ibv(unittest.TestCase):
         # refused one marked the process uncheckpointable for good.
         out = self.probe("sge5nomem")
         self.assertEqual((out["refused"], out["posted"], out["fence"]), ("1", "1", "0"), out)
+
+    def test_wide_receive_rejected_by_a_full_queue_does_not_refuse_the_checkpoint(self):
+        # The provider's receive queue is full and it rejects a five-entry
+        # receive: nothing of it is outstanding. Before, it marked the
+        # process uncheckpointable for good; the accepted ones must fence.
+        out = self.probe("sge5full")
+        self.assertEqual((out["accepted"], out["rejected"], out["fence"]), ("64", "1", "0"), out)
 
     def test_release_refused_after_the_fence_keeps_nccl_held(self):
         out = self.probe("refusefenced")

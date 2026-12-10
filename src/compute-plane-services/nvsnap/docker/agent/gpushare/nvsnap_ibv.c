@@ -881,12 +881,11 @@ EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 
 /* Records a chain of nr receives, numbered first, first + 1, ... on its
  * queue pair; the caller holds rmu. -1 when the records cannot grow:
- * nothing is recorded then. A receive with more than RECV_SGE scatter
- * entries makes the process uncheckpointable; *wide is then its count, for
- * the caller to log once rmu is released (a log write may block), else 0. */
-static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint64_t *first, int *wide)
+ * nothing is recorded then. (A receive with more than RECV_SGE scatter
+ * entries is kept cut short; recv_wide marks the process once the
+ * provider has accepted it.) */
+static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint64_t *first)
 {
-    *wide = 0;
     if (nr > (size_t)(INT_MAX - q->n_recvs)) return -1;
     if (q->n_recvs + (int)nr > q->cap_recvs) {
         size_t cap = q->cap_recvs ? (size_t)q->cap_recvs : 16;
@@ -896,10 +895,6 @@ static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint
         if (!g) return -1;
         q->recvs = g, q->cap_recvs = (int)cap;
     }
-    /* Only once the chain is recorded: a post refused for want of memory
-     * leaves nothing a restore would replay cut short. */
-    for (const struct ibv_recv_wr *w = wr; w; w = w->next)
-        if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST)) *wide = w->num_sge;
     *first = q->recv_seq;
     for (const struct ibv_recv_wr *w = wr; w; w = w->next) {
         struct recv_rec r = { .wr_id = w->wr_id, .seq = q->recv_seq++,
@@ -908,6 +903,20 @@ static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint
         q->recvs[q->n_recvs++] = r;
     }
     return 0;
+}
+
+/* The receives the provider accepted, wr up to (not including) end: one
+ * with more than RECV_SGE scatter entries is outstanding cut short in the
+ * records, so the process cannot be checkpointed. Returns its count, for
+ * the caller to log once rmu is released (a log write may block), else 0.
+ * A receive refused (no memory here, a full queue in the provider) never
+ * reached the queue: it marks nothing. */
+static int recv_wide(const struct ibv_recv_wr *wr, const struct ibv_recv_wr *end)
+{
+    int wide = 0;
+    for (const struct ibv_recv_wr *w = wr; w && w != end; w = w->next)
+        if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST)) wide = w->num_sge;
+    return wide;
 }
 
 /* A post the provider rejected from bad_wr on: drop exactly the records made
@@ -1056,11 +1065,8 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
     uint64_t first = 0;
     int wide = 0;
     pthread_mutex_lock(&q->rmu);
-    if (!cw || !cs || recv_add(q, wr, nr, &first, &wide)) {
+    if (!cw || !cs || recv_add(q, wr, nr, &first)) {
         pthread_mutex_unlock(&q->rmu);
-        if (wide)
-            logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
-                  q->v.qp_num, wide, RECV_SGE);
         if (cw != cw_stack) free(cw);
         if (cs != cs_stack) free(cs);
         *bad = wr;
@@ -1090,6 +1096,7 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
         if (k > nr) k = nr;
         recv_drop(q, first + nr - k, k);
     }
+    wide = recv_wide(wr, r ? *bad : NULL);
     pthread_mutex_unlock(&q->rmu);
     if (wide)
         logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
