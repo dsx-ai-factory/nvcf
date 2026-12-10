@@ -46,9 +46,11 @@ A StatefulSet of Dynamo workers with no multi-node flag is not one engine: each 
 
 Dynamo workers on Kubernetes discovery in container mode (`DYN_KUBE_DISCOVERY_MODE=container`) need no readiness
 probe on their GPU container: such a rank's registration is written only after its restore succeeded, so no frontend
-routes to its placeholder. Until the agent acts on a restored engine that died (at once when its container restarts,
-once it has stayed gone a minute otherwise), a frontend can still route to that rank; a readiness probe on the container closes that
-window (`internal/agent/kube_discovery.go`).
+routes to its placeholder (`internal/agent/kube_discovery.go`). Until the agent acts on a restored engine that died, a
+frontend can still route to that rank. The agent acts when it sees the container restarted after the restore finished.
+Otherwise it acts when it has seen only the placeholder left, with no GPU process, on two looks at least a minute apart.
+It then removes the rank's registration, best effort, before it deletes the pod (`considerRestored`,
+`restoredEngineGone`, `internal/agent/restored_watch.go`). A readiness probe on the container closes that window.
 
 A pod that does not start under gpushare moves its configuration to cachedir only when the agent can name the
 configuration and knows its node bundle version, and the pod did not fail on a faulty GPU. Otherwise the pod is left

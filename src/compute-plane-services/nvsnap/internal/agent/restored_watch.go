@@ -170,7 +170,8 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 	ctx = context.WithoutCancel(ctx)
 	// A container ready with no engine in it (no readiness probe, in
 	// container discovery mode) is routed to while its registration
-	// lasts: it is removed now, not when the pod is gone.
+	// lasts: it is removed now, not when the pod is gone, ahead of the
+	// GPU probe; the group's other ranks' follow, once each (endGroup).
 	c.a.unregisterRestored(ctx, pod)
 	if ref.group == "" && ref.failed {
 		// Recorded already: only the disposal is left to do.

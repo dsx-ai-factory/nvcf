@@ -279,6 +279,8 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	// Registrations left for after the restore (kube_discovery.go).
 	var laterRegs []pendingRegistration
 	var refusedPod *corev1.Pod
+	// When the restore returned: the restored mark's time.
+	var finished time.Time
 	err := func() error {
 		if why := c.driverMismatch(rctx, groupKey); why != "" {
 			// Not run, and not held against the capture: the replacement is
@@ -329,6 +331,7 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			req.PlaceholderPodUID = string(uid)
 		}
 		_, err := restoreForRequest(a, rctx, req)
+		finished = time.Now()
 		keeper.restored(err)
 		if errors.Is(err, errPlaceholderReplaced) {
 			// Nothing restored: refused, so the replacement is left to its
@@ -376,7 +379,7 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			changed := recordRestored(d, id, string(uid)+"/"+container)
 			return recordRestoreHistory(d, id, now, took, uid) || changed
 		})
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)
+		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, finished, log)
 		return
 	}
 	if ctx.Err() != nil {
@@ -416,7 +419,12 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		if !rec.Failed {
 			record(func(d map[string]string) bool { return recordRestored(d, id, string(uid)+"/"+container) })
 		}
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)
+		// The earlier agent's restore finished before its record.
+		at := finished
+		if recorded {
+			at = rec.At
+		}
+		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, at, log)
 		return
 	}
 	outcome := metrics.RestoreFailed
@@ -616,19 +624,38 @@ func (c *criuAutoRestorer) recordLoneRestore(ctx context.Context, ns, pod, id, c
 	}
 }
 
-// markRestored annotates a restored placeholder so a restarted agent does
-// not restore into it again (and, refused, delete it), and lets its
-// readiness pass (restored_condition.go). The annotation comes first: the
-// condition makes the pod Ready, and the pod's start is recorded from the
-// first event that shows it Ready (observePodReady), which must already
-// say the pod was restored. A condition that fails here is set on the
-// pod's next event, from the annotation.
-func (a *Agent) markRestored(ctx context.Context, ns, pod string, log *logrus.Entry) {
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, webhook.CRIURestoredAnnotation, time.Now().UTC().Format(time.RFC3339))
-	if _, err := a.kubeClient.CoreV1().Pods(ns).Patch(ctx, pod, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+// markRestored annotates restored placeholder ns/pod, pod uid, so a
+// restarted agent does not restore into it again (and, refused, delete
+// it), and lets its readiness pass (restored_condition.go). The annotation
+// comes first: the condition makes the pod Ready, and the pod's start is
+// recorded from the first event that shows it Ready (observePodReady),
+// which must already say the pod was restored. A condition that fails
+// here is set on the pod's next event, from the annotation. Both writes
+// name uid (metadata.uid cannot change, so the API server refuses a patch
+// that names another): a pod replaced since the restore ran is not
+// marked, and is left to its own restore. The annotation holds at, when
+// the restore finished, which the restored-pod watch compares a container
+// restart with (restoredEngineGone): a restart while the restore's
+// bookkeeping ran is after the restore.
+func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) {
+	meta := map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: at.UTC().Format(time.RFC3339)}}
+	if uid != "" {
+		meta["uid"] = uid
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": meta})
+	if err == nil {
+		_, err = a.kubeClient.CoreV1().Pods(ns).Patch(ctx, pod, types.MergePatchType, patch, metav1.PatchOptions{})
+	}
+	switch {
+	case apierrors.IsNotFound(err):
+		return
+	case apierrors.IsConflict(err) || apierrors.IsInvalid(err):
+		log.WithError(err).Warn("CRIU restore: the pod was replaced since the restore ran; not marking its replacement restored")
+		return
+	case err != nil:
 		log.WithError(err).Warn("CRIU restore: could not mark the pod restored; an agent restart may try it again")
 	}
-	if err := a.setRestoredCondition(ctx, ns, pod); err != nil {
+	if err := a.setRestoredCondition(ctx, ns, pod, uid); err != nil {
 		log.WithError(err).Warn("CRIU restore: could not set the pod's restored condition; the agent sets it on the pod's next event")
 	}
 }

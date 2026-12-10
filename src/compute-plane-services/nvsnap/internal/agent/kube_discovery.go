@@ -48,6 +48,7 @@ package agent
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -55,6 +56,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -317,15 +319,19 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 // left for after the restore, which has succeeded. A write that keeps
 // failing is an error: the restored ranks run with no route to them, and
 // the caller ends them. What it wrote is removed first, so no frontend
-// routes to some of them meanwhile.
+// routes to some of them meanwhile. The writes share one budget,
+// registrationRetry.total, every attempt included; the removal has its own
+// (deleteRegistrationsOf).
 func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRegistration) error {
 	if len(regs) == 0 {
 		return nil
 	}
+	octx, ocancel := context.WithTimeout(ctx, registrationRetry.total)
+	defer ocancel()
 	var last error
 	for _, r := range regs {
-		err := retryUntil(ctx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
-			actx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+		err := retryUntil(octx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
+			actx, cancel := context.WithTimeout(octx, registrationAttemptTimeout)
 			defer cancel()
 			err := a.applyRegistration(actx, r.pod, r.name, r.controller, r.spec)
 			return err == nil, err
@@ -338,15 +344,12 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 	if last == nil {
 		return nil
 	}
-	done := map[types.UID]bool{}
+	pods := make([]*corev1.Pod, 0, len(regs))
 	for _, r := range regs {
-		if done[r.pod.UID] {
-			continue
-		}
-		done[r.pod.UID] = true
-		if derr := a.deleteRegistrations(ctx, r.pod.Namespace, r.pod.UID); derr != nil {
-			a.log.WithError(derr).WithField("pod", r.pod.Namespace+"/"+r.pod.Name).Warn("CRIU restore: cannot remove a restored rank's registration; it goes with its pod")
-		}
+		pods = append(pods, r.pod)
+	}
+	if derr := a.deleteRegistrationsOf(ctx, pods); derr != nil {
+		a.log.WithError(derr).Warn("CRIU restore: cannot remove the restored ranks' registrations; they go with their pods")
 	}
 	return fmt.Errorf("write the restored ranks' registrations: %w", last)
 }
@@ -674,35 +677,69 @@ func (a *Agent) ownerLive(ctx context.Context, p *corev1.Pod, ns string, refs []
 // owns in ns: a placeholder that starts cold in place registers anew, and
 // the restored registration (the capture's instance IDs at its address)
 // must not route to it meanwhile.
-//
-// Bounded by registrationCleanupTimeout, apart from ctx's cancellation: a
-// removal on the way to disposing of a pod runs though the work that
-// called it was cancelled, and does not hold the disposal.
 func (a *Agent) deleteRegistrations(ctx context.Context, ns string, uid types.UID) error {
-	if a.dynClient == nil {
+	return a.deleteRegistrationsOf(ctx, []*corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Namespace: ns, UID: uid}}})
+}
+
+// deleteRegistrationsOf removes the DynamoWorkerMetadata objects pods own,
+// with one list of each of their namespaces, those of earlier pods first.
+//
+// Bounded by registrationCleanupTimeout for all of them, apart from ctx's
+// cancellation: a removal on the way to disposing of pods runs though the
+// work that called it was cancelled, and does not hold the disposal for
+// longer however many pods it is for.
+func (a *Agent) deleteRegistrationsOf(ctx context.Context, pods []*corev1.Pod) error {
+	if a.dynClient == nil || len(pods) == 0 {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registrationCleanupTimeout)
 	defer cancel()
-	api := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(ns)
-	list, err := api.List(ctx, metav1.ListOptions{})
-	if err != nil {
-		return err
+	var namespaces []string
+	order := map[string]map[types.UID]int{} // namespace: owner UID: its place in pods
+	for i, p := range pods {
+		if order[p.Namespace] == nil {
+			order[p.Namespace] = map[types.UID]int{}
+			namespaces = append(namespaces, p.Namespace)
+		}
+		if _, ok := order[p.Namespace][p.UID]; !ok {
+			order[p.Namespace][p.UID] = i
+		}
 	}
-	for i := range list.Items {
-		for _, r := range list.Items[i].GetOwnerReferences() {
-			if r.UID != uid {
-				continue
+	var first error
+	for _, ns := range namespaces {
+		api := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(ns)
+		list, err := api.List(ctx, metav1.ListOptions{})
+		if err != nil {
+			first = cmp.Or(first, err)
+			continue
+		}
+		type owned struct {
+			obj   *unstructured.Unstructured
+			place int
+		}
+		var del []owned
+		for i := range list.Items {
+			for _, r := range list.Items[i].GetOwnerReferences() {
+				if place, ok := order[ns][r.UID]; ok {
+					del = append(del, owned{&list.Items[i], place})
+					break
+				}
 			}
+		}
+		slices.SortStableFunc(del, func(x, y owned) int { return x.place - y.place })
+		for _, o := range del {
 			// Bound to the object listed: one of the same name a later
 			// restore wrote is not removed (Conflict).
-			oid := list.Items[i].GetUID()
-			if err := api.Delete(ctx, list.Items[i].GetName(), metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &oid}}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-				return err
+			oid := o.obj.GetUID()
+			if err := api.Delete(ctx, o.obj.GetName(), metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &oid}}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+				first = cmp.Or(first, err)
+				if ctx.Err() != nil {
+					return first
+				}
 			}
 		}
 	}
-	return nil
+	return first
 }
 
 // unregisterRestored removes, best effort, the registration of a restored
@@ -711,11 +748,25 @@ func (a *Agent) deleteRegistrations(ctx context.Context, ns string, uid types.UI
 // (readyOnlyOnceRestored), and the objects outlive their pod until the
 // garbage collector removes them.
 func (a *Agent) unregisterRestored(ctx context.Context, pod *corev1.Pod) {
-	if !kubeDiscoveryRank(pod) {
-		return
+	a.unregisterRestoredPods(ctx, []*corev1.Pod{pod})
+}
+
+// unregisterRestoredPods is unregisterRestored for several pods, with one
+// cleanup (deleteRegistrationsOf): the registrations of earlier pods go
+// first.
+func (a *Agent) unregisterRestoredPods(ctx context.Context, pods []*corev1.Pod) {
+	var ranks []*corev1.Pod
+	for _, p := range pods {
+		if kubeDiscoveryRank(p) {
+			ranks = append(ranks, p)
+		}
 	}
-	if err := a.deleteRegistrations(ctx, pod.Namespace, pod.UID); err != nil {
-		a.log.WithError(err).WithField("pod", pod.Namespace+"/"+pod.Name).Warn("CRIU restore: cannot remove the registration of a restored pod whose engine died; it goes with the pod")
+	if err := a.deleteRegistrationsOf(ctx, ranks); err != nil {
+		names := make([]string, len(ranks))
+		for i, p := range ranks {
+			names[i] = p.Namespace + "/" + p.Name
+		}
+		a.log.WithError(err).WithField("pods", names).Warn("CRIU restore: cannot remove the registrations of restored pods whose engine died; they go with the pods")
 	}
 }
 

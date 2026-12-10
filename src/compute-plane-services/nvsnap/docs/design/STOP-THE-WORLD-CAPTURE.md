@@ -10,6 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 
 - [Problem](#problem)
 - [Design](#design)
+- [Routes to a restored instance](#routes-to-a-restored-instance)
 - [Cost](#cost)
 - [Scaling groups of several replicas](#scaling-groups-of-several-replicas)
 - [Not covered](#not-covered)
@@ -91,6 +92,32 @@ froze, and a hold ends on its own after the capture timeout.
 Large engine buffers in deleted shared-memory files (a vLLM CPU KV-cache tier,
 `--kv-offloading-size`) are part of the engine's state and are dumped whole;
 `agent.criuGhostLimit` bounds them (1 TiB by default).
+
+## Routes to a restored instance
+
+Dynamo workers on Kubernetes discovery are routed to by their
+DynamoWorkerMetadata objects (`internal/agent/kube_discovery.go`). A restore
+writes them in this order:
+
+1. **Before the restore**, each rank's captured registration is written with
+   its placeholder's address. A container-mode rank whose GPU container has
+   no readiness probe is the exception: a frontend would route to its
+   placeholder, so its registration waits.
+2. **After the restore succeeded**, those deferred registrations are written,
+   all within one budget (`registrationRetry.total`, 30 s). If one cannot be
+   written, the ones written are removed with one list of the namespace,
+   within its own budget, and the instance's pods are deleted. This counts
+   as a restore that did not run; the capture is kept.
+3. **Then the pods are marked restored.** The mark ends every retry of the
+   restore, so it comes last. It names the pod's UID, so a pod replaced
+   meanwhile is left to its own restore. It also holds when the restore
+   finished. A lone restore names its pod in the group record before it
+   marks it; a group restore marks its ranks, then names them there.
+4. **When a restored engine dies**, its rank's registration is removed first,
+   ahead of the GPU probe. The other ranks' registrations follow with one
+   cleanup, and then the pods are deleted. A companion's registration is
+   not removed: another live leader may have claimed the companion, and it
+   goes with its pod.
 
 ## Cost
 

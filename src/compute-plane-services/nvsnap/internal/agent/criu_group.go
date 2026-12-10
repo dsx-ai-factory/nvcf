@@ -1595,17 +1595,16 @@ const groupWritePrefix = "write."
 
 // groupWriteTTL is how long a record keeps a write's token. A writer reads
 // its token back only within its own retry loop: the token is written no
-// earlier than the call starts, and the call's last read ends before
-// groupRecordRetry.total + groupRecordWriteTimeout after that (retryUntil
-// starts no attempt past its deadline, and each attempt is bounded by
-// groupRecordWriteTimeout), 70s as set. Tokens are dropped by age alone,
-// never by count, so no number of writes by other agents evicts a token
-// whose writer may still retry. noteGroupWrite uses the larger of this and
-// twice that span; the 10 minutes leave about 9 for the clocks of the
-// agents that write the record to differ. A token takes about 30 bytes, so
-// a record reaches the 1 MiB ConfigMap limit only past about 60 writes a
-// second for 10 minutes; a group record is written per capture and
-// restore event of its instance. Unmeasured.
+// earlier than the call starts, and every attempt of the call, its reads
+// included, ends within groupRecordRetry.total of that (one context bounds
+// them all), 60s as set. Tokens are dropped by age alone, never by count,
+// so no number of writes by other agents evicts a token whose writer may
+// still retry. noteGroupWrite uses the larger of this and twice the sum of
+// groupRecordRetry.total and groupRecordWriteTimeout; the 10 minutes leave
+// about 9 for the clocks of the agents that write the record to differ. A
+// token takes about 30 bytes, so a record reaches the 1 MiB ConfigMap limit
+// only past about 60 writes a second for 10 minutes; a group record is
+// written per capture and restore event of its instance. Unmeasured.
 var groupWriteTTL = 10 * time.Minute
 
 // newGroupWriteToken draws a token for one updateGroupRecord call.
@@ -1651,9 +1650,14 @@ func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, ch
 		noteGroupWrite(d, token, time.Now())
 		return true
 	}
+	// One budget for every attempt, the last included: an attempt that
+	// starts near its end is cut short with it, and the write reports
+	// that attempt's error.
+	octx, ocancel := context.WithTimeout(ctx, groupRecordRetry.total)
+	defer ocancel()
 	var final error
-	err := retryUntil(ctx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
-		actx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+	err := retryUntil(octx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
+		actx, cancel := context.WithTimeout(octx, groupRecordWriteTimeout)
 		defer cancel()
 		err := c.updateGroupRecordOnce(actx, key, once)
 		if err == nil || !retriableAPIError(err) {
@@ -2062,6 +2066,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		return
 	}
 	_, err = restoreInstance(a, rctx, req, log)
+	finished := time.Now() // the restored marks' time
 	keeper.restored(err)
 	if ac := new(addressCollision); errors.As(err, &ac) {
 		c.replaceColliding(ctx, leader, key, ac, log)
@@ -2079,7 +2084,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
-			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, log)
+			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log)
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
 		id := leader.Annotations[webhook.CRIURestoreAnnotation]
@@ -2238,6 +2243,21 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 		return
 	}
 	members := groupPlaceholders(pods.Items, leader, key, includeRestored)
+	if includeRestored {
+		// A restored rank whose container is ready with no engine in it
+		// is routed to while its registration lasts: the other ranks'
+		// registrations go first, with one cleanup; failRestored removed
+		// the failed rank's (leader) already. Not a companion's: another
+		// live leader may claim it after the list above, and keep it
+		// (deleteCompanionUnlessClaimed); its registration goes with it.
+		var ranks []*corev1.Pod
+		for _, p := range members {
+			if p.UID != leader.UID && !isCompanion(p) {
+				ranks = append(ranks, p)
+			}
+		}
+		c.a.unregisterRestoredPods(ctx, ranks)
+	}
 	// The checkpoints these pods restore from: the record may since name
 	// another capture of the configuration, which this failure says
 	// nothing about.
@@ -2304,9 +2324,6 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 		log.WithError(cause).Error("CRIU group restore failed; its capture was verified, so it is kept and the replacements restore from it again")
 	}
 	for _, p := range members {
-		if includeRestored {
-			c.a.unregisterRestored(ctx, p) // as failRestored's
-		}
 		var del error
 		if isCompanion(p) {
 			// Another leader may claim it between the list above and the

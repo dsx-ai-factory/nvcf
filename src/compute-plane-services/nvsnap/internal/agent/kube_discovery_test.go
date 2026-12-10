@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -736,6 +737,269 @@ func TestWriteRestoredRegistrationsBoundsEveryCall(t *testing.T) {
 	}
 }
 
+// The restored ranks' registrations are published within one budget,
+// registrationRetry.total, not one per object: an API server that answers
+// each object only after a while does not hold the instance's disposal for
+// the sum of them.
+func TestWriteRestoredRegistrationsOneBudget(t *testing.T) {
+	old := registrationRetry
+	registrationRetry.first, registrationRetry.most, registrationRetry.total = 10*time.Millisecond, 10*time.Millisecond, 300*time.Millisecond
+	defer func() { registrationRetry = old }()
+	dyn := fakeDyn()
+	var mu sync.Mutex
+	first := map[string]time.Time{}
+	dyn.PrependReactor("create", "dynamoworkermetadatas", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		name := act.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).GetName()
+		mu.Lock()
+		defer mu.Unlock()
+		if _, ok := first[name]; !ok {
+			first[name] = time.Now()
+		}
+		if time.Since(first[name]) < 200*time.Millisecond {
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	var regs []pendingRegistration
+	for i := 0; i < 3; i++ {
+		ph := containerModeRank("b", fmt.Sprintf("w%d", i), fmt.Sprintf("u%d", i), "10.0.1.5")
+		regs = append(regs, pendingRegistration{pod: ph, name: ph.Name, controller: true, spec: workerSpec("10.0.1.5")})
+	}
+	start := time.Now()
+	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(context.Background(), regs)
+	took := time.Since(start)
+	if err == nil {
+		t.Errorf("publication took %s, past its %s budget, and passed", took.Round(time.Millisecond), registrationRetry.total)
+	}
+	if took > registrationRetry.total+150*time.Millisecond {
+		t.Errorf("publication took %s, want about its %s budget", took.Round(time.Millisecond), registrationRetry.total)
+	}
+}
+
+// A failed publication removes what it wrote with one list of each
+// namespace, not one per rank, so its cleanup takes one call's time
+// however many ranks the instance has.
+func TestWriteRestoredRegistrationsRollbackListsOnce(t *testing.T) {
+	old := registrationRetry
+	registrationRetry.first, registrationRetry.most, registrationRetry.total = time.Nanosecond, time.Nanosecond, 0
+	defer func() { registrationRetry = old }()
+	dyn := fakeDyn()
+	dyn.PrependReactor("create", "dynamoworkermetadatas", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).GetName() == "w7" {
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	var regs []pendingRegistration
+	for i := 0; i < 8; i++ {
+		ph := containerModeRank("b", fmt.Sprintf("w%d", i), fmt.Sprintf("u%d", i), "10.0.1.5")
+		regs = append(regs, pendingRegistration{pod: ph, name: ph.Name, controller: true, spec: workerSpec("10.0.1.5")})
+	}
+	dyn.ClearActions()
+	if err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(context.Background(), regs); err == nil {
+		t.Fatal("a failed publication passed")
+	}
+	lists := 0
+	for _, act := range dyn.Actions() {
+		if act.GetVerb() == "list" {
+			lists++
+		}
+	}
+	if lists != 1 {
+		t.Errorf("rollback listed the namespace %d times, want once", lists)
+	}
+	if l, _ := dyn.Resource(dynamoWorkerMetadata).Namespace("b").List(context.Background(), metav1.ListOptions{}); len(l.Items) != 0 {
+		t.Errorf("%d registrations left after the failure; want none", len(l.Items))
+	}
+}
+
+// workerSpecID is workerSpec with its endpoint's instance ID id.
+func workerSpecID(ip string, id int64) map[string]any {
+	spec := workerSpec(ip)
+	for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
+		e.(map[string]any)["instance_id"] = id
+	}
+	return spec
+}
+
+// A group restore of a probed leader and an unprobed follower, both in
+// container discovery mode: the leader is registered before the restore,
+// the follower only after it, and before any rank is marked restored, so
+// no frontend routes to the follower's placeholder, and no rank is marked
+// with no route to the follower.
+func TestRestoreGroup_PublishesAnUnprobedFollowerAfterTheRestore(t *testing.T) {
+	noServiceAccount(t)
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	dynEnv := []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: "qwen"}, {Name: "DYN_DISCOVERY_BACKEND", Value: "kubernetes"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"}}
+	ips := []string{"10.0.1.5", "10.0.1.6"}
+	srcDyn := fakeDyn()
+	var sources []*corev1.Pod
+	for i, name := range []string{"kimi-0", "kimi-1"} {
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Spec.Containers[1].Env = dynEnv
+		if i == 0 {
+			p.Spec.Containers[1].ReadinessProbe = &corev1.Probe{}
+		}
+		p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+		p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = strconv.Itoa(i)
+		p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+		p.Spec.NodeName = "node-" + name
+		p.Status.Phase, p.Status.PodIP = corev1.PodRunning, ips[i]
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		if p, err = kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			leader = p
+		}
+		// The captured rank, and its registration.
+		src := p.DeepCopy()
+		src.Namespace, src.UID, src.Status.PodIP = "src", types.UID("src-"+name), "10.0.0."+strconv.Itoa(i+5)
+		sources = append(sources, src)
+		if _, err := srcDyn.Resource(dynamoWorkerMetadata).Namespace("src").Create(ctx,
+			workerCR("src", name, name, string(src.UID), true, workerSpecID(src.Status.PodIP, int64(1000+i))), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	data, err := (&Agent{dynClient: srcDyn}).recordRegistrations(ctx, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRecord(t, kc, data)
+	dyn := fakeDyn()
+	c.a.dynClient = dyn
+	registered := func(name string) bool {
+		_, err := dyn.Resource(dynamoWorkerMetadata).Namespace("fn").Get(ctx, name, metav1.GetOptions{})
+		return err == nil
+	}
+	var leaderDuring, followerDuring, ran bool
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		ran, leaderDuring, followerDuring = true, registered("kimi-0"), registered("kimi-1")
+		return &GroupRestoreResult{}, nil
+	}
+	followerAtMark := map[string]bool{}
+	kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.GetSubresource() == "" {
+			followerAtMark[act.(k8stesting.PatchAction).GetName()] = registered("kimi-1")
+		}
+		return false, nil, nil
+	})
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	c.restoreGroup(rctx, leader, "k1", 2)
+
+	if !ran {
+		t.Fatal("the group restore did not run")
+	}
+	if !leaderDuring || followerDuring {
+		t.Errorf("during the restore: leader registered %v, follower registered %v; want true, false", leaderDuring, followerDuring)
+	}
+	if !registered("kimi-1") {
+		t.Error("the unprobed follower has no registration after the restore")
+	}
+	for _, name := range []string{"kimi-0", "kimi-1"} {
+		at, marked := followerAtMark[name]
+		if !marked {
+			t.Errorf("%s was not marked restored", name)
+		} else if !at {
+			t.Errorf("%s was marked restored before the follower's registration was written", name)
+		}
+	}
+}
+
+// restoredGroupRank is rank uid of a restored group "k1" in namespace sr-1
+// that registers through Kubernetes in container mode.
+func restoredGroupRank(name, uid string) *corev1.Pod {
+	p := containerModeRank("sr-1", name, uid, "10.0.1.5")
+	p.Labels = map[string]string{lwsGroupKeyLabel: "g1"}
+	p.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main",
+		webhook.CRIUGroupAnnotation: "k1", webhook.CRIURestoredAnnotation: "2026-12-10T00:00:00Z"}
+	p.Status.Phase = corev1.PodRunning
+	return p
+}
+
+// A restored group whose engine died loses each rank's registration once:
+// the failed rank's first, then the others' with one cleanup, not the
+// failed rank's and then one cleanup per rank, the failed one again.
+func TestFailRestoredGroupRemovesRegistrationsOnce(t *testing.T) {
+	ctx := context.Background()
+	r0, r1 := restoredGroupRank("w0", "u0"), restoredGroupRank("w1", "u1")
+	kc := k8sfake.NewSimpleClientset(r0, r1)
+	dyn := fakeDyn(workerCR("sr-1", "w0", "w0", "u0", true, workerSpec("10.0.1.5")), workerCR("sr-1", "w1", "w1", "u1", true, workerSpec("10.0.1.6")))
+	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+	dyn.ClearActions()
+
+	a.criuRestorer().failRestored(ctx, r0, restoredRef{checkpoint: "abc__20261008-101010", group: "k1"}, errors.New("the restored engine is gone"))
+
+	lists := 0
+	for _, act := range dyn.Actions() {
+		if act.GetVerb() == "list" {
+			lists++
+		}
+	}
+	if lists != 2 {
+		t.Errorf("the group's registrations were listed %d times, want twice (the failed rank's, then the others')", lists)
+	}
+	if l, _ := dyn.Resource(dynamoWorkerMetadata).Namespace("sr-1").List(ctx, metav1.ListOptions{}); len(l.Items) != 0 {
+		t.Errorf("%d registrations left, want none", len(l.Items))
+	}
+}
+
+// Ending a restored group keeps the registration of a companion another
+// live leader claims after the group's pods were listed: the companion
+// keeps running for that leader (deleteCompanionUnlessClaimed), and the
+// frontends keep their route to it.
+func TestEndGroupKeepsAClaimedCompanionsRegistration(t *testing.T) {
+	ctx := context.Background()
+	r0 := restoredGroupRank("w0", "u0")
+	comp := containerModeRank("sr-1", "c0", "uc", "10.0.1.7")
+	comp.Annotations = map[string]string{webhook.CRIUGroupAnnotation: "k1", webhook.CRIUGroupCompanionAnnotation: "true",
+		webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoredAnnotation: "2026-12-10T00:00:00Z"}
+	other := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "other-leader", UID: "u-other"}}
+	kc := k8sfake.NewSimpleClientset(r0, comp, other)
+	podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
+	claimed := false
+	kc.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if claimed {
+			return false, nil, nil
+		}
+		claimed = true
+		// The list endGroup reads, then the claim lands.
+		o, err := kc.Tracker().List(podsGVR, corev1.SchemeGroupVersion.WithKind("Pod"), "sr-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot := o.(*corev1.PodList).DeepCopy()
+		c, _ := kc.Tracker().Get(podsGVR, "sr-1", "c0")
+		cc := c.(*corev1.Pod).DeepCopy()
+		cc.Annotations[companionClaimAnnotation] = "u-other"
+		if err := kc.Tracker().Update(podsGVR, cc, "sr-1"); err != nil {
+			t.Fatal(err)
+		}
+		return true, snapshot, nil
+	})
+	dyn := fakeDyn(workerCR("sr-1", "w0", "w0", "u0", true, workerSpec("10.0.1.5")), workerCR("sr-1", "c0", "c0", "uc", true, workerSpec("10.0.1.7")))
+	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+
+	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
+
+	if !claimed {
+		t.Fatal("endGroup never listed the pods")
+	}
+	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("sr-1").Get(ctx, "c0", metav1.GetOptions{}); err != nil {
+		t.Errorf("the claimed companion lost its registration: %v", err)
+	}
+}
+
 // A restored pod whose engine died loses its registration before the pod
 // is deleted; a rank that does not register through Kubernetes is left.
 func TestUnregisterRestored(t *testing.T) {
@@ -933,6 +1197,7 @@ type stallingKube struct {
 	stalls    int // the next reads to stall, then answer
 	gets      int
 	unbounded int
+	deadlines []time.Time // of every read
 }
 
 func (k *stallingKube) CoreV1() typedcorev1.CoreV1Interface {
@@ -956,6 +1221,9 @@ type stallingConfigMaps struct {
 func (c stallingConfigMaps) Get(ctx context.Context, name string, o metav1.GetOptions) (*corev1.ConfigMap, error) {
 	c.k.mu.Lock()
 	c.k.gets++
+	if d, ok := ctx.Deadline(); ok {
+		c.k.deadlines = append(c.k.deadlines, d)
+	}
 	stall := c.k.stall || c.k.stalls > 0
 	if c.k.stalls > 0 {
 		c.k.stalls--
@@ -1177,6 +1445,143 @@ func TestNoteGroupWriteDropsTokensByAgeOnly(t *testing.T) {
 	}
 }
 
+// uidPreconditionKube rejects a pod patch that names another UID than the
+// pod's, as the API server does (metadata.uid is immutable).
+func uidPreconditionKube(t *testing.T, kc *k8sfake.Clientset) {
+	kc.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		pa := action.(k8stesting.PatchAction)
+		var patch struct {
+			Metadata struct {
+				UID types.UID `json:"uid"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(pa.GetPatch(), &patch); err != nil || patch.Metadata.UID == "" {
+			return false, nil, nil
+		}
+		o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), pa.GetNamespace(), pa.GetName())
+		if err != nil {
+			return false, nil, nil
+		}
+		if o.(*corev1.Pod).UID != patch.Metadata.UID {
+			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), pa.GetName(), errors.New("Precondition failed: UID"))
+		}
+		return false, nil, nil
+	})
+}
+
+// A pod replaced while the restore's group record write waits is not
+// marked restored: the mark names the pod the restore ran in, and its
+// replacement is left to its own restore.
+func TestCRIUAutoRestore_MarkSparesAReplacedPod(t *testing.T) {
+	ctx := context.Background()
+	const id = "abc__20261008-101010"
+	ann := map[string]string{webhook.CRIURestoreAnnotation: id, webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1", Annotations: ann},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	data := map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": id}
+	kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
+	uidPreconditionKube(t, kc)
+	podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
+	replaced := false
+	kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if !replaced {
+			replaced = true
+			// The controller replaces the pod meanwhile.
+			if err := kc.Tracker().Delete(podsGVR, "sr-1", "fn-0"); err != nil {
+				t.Fatal(err)
+			}
+			repl := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u2", Annotations: map[string]string{webhook.CRIURestoreAnnotation: id}}}
+			if err := kc.Tracker().Add(repl); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil, nil
+	})
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) { return &RestoreResult{}, nil }
+	t.Cleanup(func() { restoreForRequest = prev })
+
+	a.criuRestorer().restore(ctx, "sr-1", "fn-0", "u1", id, "main", "k1", false)
+
+	if !replaced {
+		t.Fatal("the group record was never written")
+	}
+	p, err := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Annotations[webhook.CRIURestoredAnnotation] != "" || restoredConditionTrue(p) {
+		t.Errorf("the replacement pod %s was marked restored though the restore ran in another pod", p.UID)
+	}
+}
+
+// The restored mark carries when the restore finished, not when the pod
+// was marked: a container restart while the group record write waited is
+// after the restore, and the restored-pod watch sees it as one
+// (restoredEngineGone).
+func TestCRIUAutoRestore_MarkCarriesTheRestoreTime(t *testing.T) {
+	ctx := context.Background()
+	const id = "abc__20261008-101010"
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
+		Annotations: map[string]string{webhook.CRIURestoreAnnotation: id, webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	data := map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": id}
+	kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
+	kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		time.Sleep(2100 * time.Millisecond) // a slow API server
+		return false, nil, nil
+	})
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+	var done time.Time
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		done = time.Now()
+		return &RestoreResult{}, nil
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+
+	a.criuRestorer().restore(ctx, "sr-1", "fn-0", "u1", id, "main", "k1", false)
+
+	p, _ := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
+	at := restoredAt(p)
+	if at.IsZero() {
+		t.Fatal("the pod was not marked restored")
+	}
+	if at.Time.After(done.Add(time.Second)) {
+		t.Errorf("restored mark %s, want the restore's end %s", at.Time.UTC(), done.UTC())
+	}
+}
+
+// A group record write ends within groupRecordRetry.total, its last
+// attempt included: no attempt runs past it, and the write reports the
+// last attempt's error.
+func TestUpdateGroupRecordEndsWithinItsBudget(t *testing.T) {
+	oldT, oldR := groupRecordWriteTimeout, groupRecordRetry
+	groupRecordWriteTimeout = 200 * time.Millisecond
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Nanosecond, time.Nanosecond, 300*time.Millisecond
+	t.Cleanup(func() { groupRecordWriteTimeout, groupRecordRetry = oldT, oldR })
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: map[string]string{"state": "complete"}}
+	kc := &stallingKube{Interface: k8sfake.NewSimpleClientset(cm), stall: true}
+	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
+	start := time.Now()
+	err := c.updateGroupRecord(context.Background(), "k1", func(d map[string]string) bool { return true })
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a write that never answered: err %v, want the attempt's deadline", err)
+	}
+	end := start.Add(groupRecordRetry.total + 20*time.Millisecond)
+	for i, d := range kc.deadlines {
+		if d.After(end) {
+			t.Errorf("read %d may run until %s after the write began, past its %s budget", i, d.Sub(start).Round(time.Millisecond), groupRecordRetry.total)
+		}
+	}
+	if len(kc.deadlines) == 0 {
+		t.Fatal("no read had a deadline")
+	}
+}
+
 // The retry of a restore that an agent restart interrupted after the
 // worker resumed cannot publish its route: the pod is not marked restored
 // (which would end every retry with the worker unreachable) but handled as
@@ -1188,13 +1593,15 @@ func TestCRIUAutoRestore_RestoredBeforeRestartRouteFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data["state"], data["size"] = "complete", "1"
+	data["state"], data["size"], data["checkpoint.0"] = "complete", "1", "abc__20261008-101010"
 	pod := containerModeRank("sr-1", "fn-0", "u1", "10.0.1.5")
 	pod.Annotations = map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}
 	pod.Status.Phase = corev1.PodRunning
 	kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
 	dyn := fakeDyn()
+	var publishes atomic.Int32
 	dyn.PrependReactor("create", "dynamoworkermetadatas", func(k8stesting.Action) (bool, runtime.Object, error) {
+		publishes.Add(1)
 		return true, nil, errors.New("apiserver unavailable")
 	})
 	prevRetry := registrationRetry
@@ -1209,8 +1616,14 @@ func TestCRIUAutoRestore_RestoredBeforeRestartRouteFailsClosed(t *testing.T) {
 
 	a.criuRestorer().restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "k1", true)
 
+	if publishes.Load() == 0 {
+		t.Fatal("the restore never tried to publish the registration")
+	}
 	p, gerr := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
 	if gerr == nil && p.Annotations[webhook.CRIURestoredAnnotation] != "" {
 		t.Error("the pod was marked restored though its registration could not be written")
+	}
+	if !apierrors.IsNotFound(gerr) {
+		t.Errorf("the unreachable worker's pod is left (get: %v), want it deleted", gerr)
 	}
 }
