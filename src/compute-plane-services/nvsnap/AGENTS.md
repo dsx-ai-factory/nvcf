@@ -139,9 +139,11 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
 
 - **8.** The shim touches only what it created. It never closes, `dup2`s over,
   writes to or frees an fd, socket, buffer, allocation or driver object the
-  application created or can still reach. The one exception is an output the
-  application's own call asks for, such as the `wc` array of `ibv_poll_cq` or
-  the pointer a `cuMemAlloc` returns through.
+  application created or can still reach, unless the application's own call
+  asks for exactly that: an output such as the `wc` array of `ibv_poll_cq` or
+  the pointer `cuMemAlloc` returns through, or a release such as the free
+  behind the application's `cuMemFree`. Nothing the application did not ask
+  for is ever changed.
 - **9.** A number is not an identity. Before acting on a recorded fd, handle or
   pointer, check that it still names the same object (for an fd, `st_dev`
   and `st_ino`). The application may have closed it, and the kernel or
