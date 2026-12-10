@@ -42,6 +42,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
@@ -365,13 +366,52 @@ func ReportDataFSSizes(c DataFSCheck, log logrus.FieldLogger) {
 	if holds == nil {
 		holds = holdsRuntimeStorage
 	}
+	children := c.Children
+	if children == nil {
+		children = runtimeChildren
+	}
+	stat := c.Stat
+	if stat == nil {
+		stat = statDev
+	}
+	// The image filesystems: the first root that holds runtime storage and
+	// its own entries (content store, snapshotter), each possibly a disk of
+	// its own, as in CheckDataFS.
+	var images []string
 	for _, p := range c.ImageStorage {
-		if hp := hostPath(c.HostRoot, p); p == "" {
+		hp := hostPath(c.HostRoot, p)
+		if p == "" {
 			continue
-		} else if ok, _ := holds(hp); ok {
-			paths["image"] = hp
-			break
 		}
+		if ok, _ := holds(hp); !ok {
+			continue
+		}
+		images = append(images, hp)
+		kids, _ := children(hp)
+		for _, k := range kids {
+			if !strings.HasPrefix(k, "nvsnap-") {
+				images = append(images, filepath.Join(hp, k))
+			}
+		}
+		break
+	}
+	// Reported as "image": the largest image filesystem separate from the
+	// data's (the same filesystem is never smaller than itself), else the
+	// root.
+	dataDev, dataErr := statExisting(stat, paths["data"])
+	separate := false
+	var best uint64
+	for _, img := range images {
+		dev, err := stat(img)
+		if err != nil || (dataErr == nil && paths["data"] != "" && dev == dataDev) {
+			continue
+		}
+		if s, _, err := statfs(img); err == nil && s > best {
+			best, separate, paths["image"] = s, true, img
+		}
+	}
+	if !separate && len(images) > 0 {
+		paths["image"] = images[0]
 	}
 	size := map[string]uint64{}
 	for name, p := range paths {
@@ -384,23 +424,9 @@ func ReportDataFSSizes(c DataFSCheck, log logrus.FieldLogger) {
 		metrics.DataFSBytes.WithLabelValues(name, "size").Set(float64(s))
 		metrics.DataFSBytes.WithLabelValues(name, "avail").Set(float64(a))
 	}
-	smaller := size["data"] > 0 && size["image"] > size["data"]
-	if smaller {
-		stat := c.Stat
-		if stat == nil {
-			stat = statDev
-		}
-		// The same filesystem is never smaller than itself; only a
-		// separate image filesystem counts.
-		if dd, err := statExisting(stat, paths["data"]); err == nil {
-			if id, err := stat(paths["image"]); err == nil && id == dd {
-				smaller = false
-			}
-		}
-	}
-	if smaller {
+	if separate && size["data"] > 0 && size["image"] > size["data"] {
 		metrics.DataFSSmallerThanImage.Set(1)
-		log.WithFields(logrus.Fields{"data_dir": paths["data"], "data_fs_bytes": size["data"], "image_fs_bytes": size["image"]}).
+		log.WithFields(logrus.Fields{"data_dir": paths["data"], "data_fs_bytes": size["data"], "image_fs_bytes": size["image"], "image_fs": paths["image"]}).
 			Warn("nvsnap data is on a smaller filesystem than the separate image filesystem: check agent.dataRoot is on the node's large local disk (docs/operate/INSTALL.md, Node data paths)")
 	} else {
 		metrics.DataFSSmallerThanImage.Set(0)
@@ -469,15 +495,22 @@ func readyHandler(w http.ResponseWriter, _ *http.Request) {
 // nvsnap-server's agent health check reads; liveness is a TCP check, so the
 // pod stays up, not ready, instead of restarting in a loop.
 func dataFSBlockedHandler(v DataFSVerdict) http.Handler {
-	mux := http.NewServeMux()
 	body, _ := json.Marshal(v)
-	mux.Handle("/metrics", metrics.Handler())
-	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+	blocked := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = w.Write(body)
-	})
-	return mux
+	}
+	// Routed and instrumented like the running agent (RED metrics), with
+	// bounded route labels: /metrics, /health, /ready, and "/" for any
+	// other path.
+	r := mux.NewRouter()
+	r.Use(metrics.InstrumentRoute())
+	r.Handle("/metrics", metrics.Handler())
+	r.HandleFunc("/health", blocked)
+	r.HandleFunc("/ready", blocked)
+	r.PathPrefix("/").HandlerFunc(blocked)
+	return r
 }
 
 // ServeDataFSBlocked serves a blocked agent on addr until ctx ends.

@@ -588,3 +588,69 @@ func TestCheckDataFSRuntimeSubdirOnItsOwnDisk(t *testing.T) {
 		t.Errorf("unlistable runtime root: got %s, want unknown", v.Result)
 	}
 }
+
+// The runtime root on the small kubelet disk with its content store on a
+// large disk of its own: the image filesystem reported, and compared with
+// the data, is that large disk, so data on the small disk is flagged.
+func TestReportDataFSSizesRuntimeChildOnItsOwnDisk(t *testing.T) {
+	log, _ := logtest.NewNullLogger()
+	f := fakeFS{dev: map[string]uint64{
+		"/host/var/lib/containerd":                                  devRoot,
+		"/host/var/lib/containerd/io.containerd.content.v1.content": devNVMe,
+		"/host/var/lib/kubelet":                                     devRoot,
+		"/var/lib/kubelet/nvsnap/checkpoints":                       devRoot,
+	}, kids: map[string][]string{"/host/var/lib/containerd": {"io.containerd.content.v1.content"}}}
+	c := DataFSCheck{
+		DataDirs:     []DataDir{{Name: "checkpoints", Path: "/var/lib/kubelet/nvsnap/checkpoints"}},
+		ImageStorage: ImageStorageCandidates("/var/lib/containerd"),
+		KubeletRoot:  "/var/lib/kubelet", HostRoot: "/host",
+		Stat: f.stat, Holds: f.holds, Children: f.children,
+		Statfs: func(p string) (uint64, uint64, error) {
+			switch p {
+			case "/host/var/lib/containerd/io.containerd.content.v1.content":
+				return 4 << 40, 3 << 40, nil
+			case "/host/var/lib/containerd", "/host/var/lib/kubelet", "/var/lib/kubelet/nvsnap/checkpoints":
+				return 200 << 30, 100 << 30, nil
+			}
+			return 0, 0, errors.New("no such fs")
+		},
+	}
+	ReportDataFSSizes(c, log)
+	var m dto.Metric
+	_ = metrics.DataFSSmallerThanImage.Write(&m)
+	if m.GetGauge().GetValue() != 1 {
+		t.Error("data on the small disk, image content on a large one: not flagged")
+	}
+	m = dto.Metric{}
+	_ = metrics.DataFSBytes.WithLabelValues("image", "size").Write(&m)
+	if m.GetGauge().GetValue() != 4<<40 {
+		t.Errorf("image size %v, want the content store's 4 TiB", m.GetGauge().GetValue())
+	}
+}
+
+// A blocked agent keeps the RED metrics of its HTTP server: each request is
+// counted by method, a bounded route and status.
+func TestDataFSBlockedHandlerCountsRequests(t *testing.T) {
+	metrics.RegisterAgent()
+	srv := httptest.NewServer(dataFSBlockedHandler(DataFSVerdict{Result: DataFSOnImage}))
+	defer srv.Close()
+	count := func(route, code string) float64 {
+		var m dto.Metric
+		_ = metrics.APIRequestsTotal.WithLabelValues("GET", route, code).Write(&m)
+		return m.GetCounter().GetValue()
+	}
+	h0, o0 := count("/health", "503"), count("/", "503")
+	for _, p := range []string{"/health", "/v1/checkpoint", "/v1/x/y/z"} {
+		resp, err := http.Get(srv.URL + p) //nolint:noctx // test
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	if count("/health", "503")-h0 != 1 {
+		t.Error("/health not counted")
+	}
+	if count("/", "503")-o0 != 2 {
+		t.Errorf("rejected API paths not counted under the bounded route \"/\": %v", count("/", "503")-o0)
+	}
+}
