@@ -68,7 +68,7 @@ int main(int argc, char **argv)
 {
     if (getenv("THL_CHILD")) return child();
     if (argc < 3) { fprintf(stderr, "usage: %s <nvsnap-gpu-suspend> <libnvsnap_gpushare.so>\n", argv[0]); return 1; }
-    char cmd[1024], line[512] = "", vis[16];
+    char cmd[1024], line[512] = "", vis[48];
     int in[2], out[2], n = 0, numa = 0, dev = -1;
     CUdevice d;
     CK(cuInit(0));
@@ -78,27 +78,46 @@ int main(int argc, char **argv)
             cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, d) == CUDA_SUCCESS && numa > 0) dev = i;
     if (dev < 0) { printf("SKIP: no GPU on a host NUMA node other than 0\n"); return 0; }
     printf("GPU %d, host NUMA node %d\n", dev, numa);
-    snprintf(vis, sizeof(vis), "%d", dev);
+    /* By UUID: dev is an ordinal among the GPUs this process sees, which
+     * CUDA_VISIBLE_DEVICES may already have renumbered. */
+    CUuuid u;
+    CK(cuDeviceGetUuid(&u, d));
+    const unsigned char *b = (const unsigned char *)u.bytes;
+    snprintf(vis, sizeof(vis), "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", b[0], b[1],
+             b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
     setenv("CUDA_VISIBLE_DEVICES", vis, 1);
     if (pipe(in) || pipe(out)) return 1;
     pid_t pid = fork();
+    if (pid < 0) return 1;
     if (pid == 0) {
         dup2(in[0], 0), dup2(out[1], 1);
+        close(in[0]), close(in[1]), close(out[0]), close(out[1]);
         setenv("LD_PRELOAD", argv[2], 1);
         setenv("THL_CHILD", "1", 1);
         execl("/proc/self/exe", argv[0], (char *)NULL);
         _exit(127);
     }
+    /* The child's ends: a child that exits early gives EOF, not a hang. */
+    close(in[0]), close(out[1]);
     FILE *co = fdopen(out[0], "r");
-    if (!fgets(line, sizeof(line), co) || strcmp(line, "ready\n")) { fprintf(stderr, "child: %s\n", line); return 1; }
+    int st;
+    if (!co || !fgets(line, sizeof(line), co) || strcmp(line, "ready\n")) {
+        fprintf(stderr, "child: %s\n", line);
+        kill(pid, 9);
+        waitpid(pid, &st, 0);
+        return 1;
+    }
     snprintf(cmd, sizeof(cmd), "%s suspend %d && %s resume %d", argv[1], pid, argv[1], pid);
     if (system(cmd)) {
         fprintf(stderr, "FAIL: %s\n", cmd);
         kill(pid, 9);
         return 1;
     }
-    if (write(in[1], "go\n", 3) != 3 || !fgets(line, sizeof(line), co)) return 1;
-    int st;
+    if (write(in[1], "go\n", 3) != 3 || !fgets(line, sizeof(line), co)) {
+        kill(pid, 9);
+        waitpid(pid, &st, 0);
+        return 1;
+    }
     waitpid(pid, &st, 0);
     printf("child: %s", line);
     int fail = strncmp(line, "data ok", 7) != 0;
