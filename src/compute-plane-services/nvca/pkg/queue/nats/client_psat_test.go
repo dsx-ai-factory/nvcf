@@ -105,12 +105,18 @@ func TestBuildAuthCalloutToken_EmptyJWT(t *testing.T) {
 }
 
 func TestNewClientWithTokenFetcher_NilFetcher(t *testing.T) {
+	origURL := DefaultNATSURL
+	DefaultNATSURL = "tls://127.0.0.1:1"
+	defer func() { DefaultNATSURL = origURL }()
 	_, err := NewClientWithTokenFetcher(context.Background(), "cluster", nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "token fetcher is required")
 }
 
 func TestNewClientWithTokenFetcher_PreFlightFailure(t *testing.T) {
+	origURL := DefaultNATSURL
+	DefaultNATSURL = "tls://127.0.0.1:1"
+	defer func() { DefaultNATSURL = origURL }()
 	// A broken fetcher surfaces a precise error at construction, before nats.Connect
 	// is invoked. Guards the fail-fast contract that the constructor uses the
 	// caller's ctx for its one pre-flight FetchToken.
@@ -122,6 +128,9 @@ func TestNewClientWithTokenFetcher_PreFlightFailure(t *testing.T) {
 }
 
 func TestNewClientWithTokenFetcher_PreFlightRespectsCancelledCtx(t *testing.T) {
+	origURL := DefaultNATSURL
+	DefaultNATSURL = "tls://127.0.0.1:1"
+	defer func() { DefaultNATSURL = origURL }()
 	// A cancelled ctx passed to the constructor must short-circuit the pre-flight
 	// fetch rather than waste a NATS connect attempt. This exercises the "honest
 	// use of the caller's ctx" contract (different from the bounded
@@ -137,7 +146,7 @@ func TestNewClientWithTokenFetcher_NatsUnreachable(t *testing.T) {
 	// With a valid fetcher but an unreachable NATS URL, connect must surface
 	// an error rather than panic. Exercises the full constructor path.
 	origURL := DefaultNATSURL
-	DefaultNATSURL = "nats://127.0.0.1:1" // unreachable
+	DefaultNATSURL = "tls://127.0.0.1:1" // unreachable
 	defer func() { DefaultNATSURL = origURL }()
 
 	_, err := NewClientWithTokenFetcher(context.Background(), "cluster",
