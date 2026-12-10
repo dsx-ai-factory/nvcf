@@ -108,38 +108,18 @@ writes them in this order:
    placeholder, so its registration waits.
 2. **After the restore succeeded**, those deferred registrations are written,
    all within one budget (`registrationRetry.total`, 30 s). If one cannot be
-   written, the ones written are removed with one list of the namespace,
-   within its own budget, and the instance's pods are deleted. The removal
-   is best effort: if the list or a delete fails, the error is logged and
-   the pods are disposed of all the same. A registration left behind is
-   owned by its pod, so the garbage collector removes it only once the pod
-   is deleted. It stays while the pod does: a pod nothing would recreate
-   may start cold in place instead of being deleted
-   (`disposeFailedPlaceholderIn`), and a delete can fail after its retries.
-   This counts as a restore that did not run: a stall against the capture,
-   whose checkpoints are kept. After `criuGroupMaxStalls` (3) stalls with
-   no restore in between that succeeded, the capture is not offered again:
-   the configuration starts cold and may be captured again. A restore that
-   succeeded clears the count only when its group record write succeeds
-   (`recordRestored`, through `updateGroupRecord`). A write that returns an
-   error is logged and the pods stay marked restored. What the record then
-   holds is not known: a last attempt whose reply timed out may have been
-   committed, and it is not read again, so the count may or may not be
-   cleared. A stall's own write is the same: after an error it is logged,
-   and the stall may or may not be counted.
+   written, the agent tries to remove the ones it wrote, to dispose of the
+   instance's pods, and to record a stall against the capture
+   (`criuGroupMaxStalls`). Each registration is owned by its pod.
 3. **Then the pods are marked restored.** The mark ends every retry of the
    restore, so it comes last. It names the pod's UID, so a pod replaced
    meanwhile is left to its own restore. It also holds when the restore
    finished. A lone restore names its pod in the group record before it
    marks it; a group restore marks its ranks, then names them there.
-4. **When a restored engine dies**, its rank's registration is removed first,
-   ahead of the GPU probe. The other ranks' registrations follow with one
-   cleanup, and then the pods are deleted. Both removals are best effort:
-   one that fails is logged and the pods are disposed of all the same. A
-   registration left behind goes only when its pod is deleted, as in step 2.
-   A companion's registration is
-   not removed: another live leader may have claimed the companion, and it
-   goes with its pod.
+4. **When a restored engine dies**, the agent tries to remove its rank's
+   registration first, ahead of the GPU probe, then the other ranks', and
+   then to dispose of the pods. A companion's registration is left alone:
+   another live leader may have claimed the companion.
 
 ## Cost
 
