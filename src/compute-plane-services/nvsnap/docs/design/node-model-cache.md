@@ -284,8 +284,10 @@ It links only when all of these hold, and otherwise the pod downloads as before:
   the sibling is not linked (`TestModelCacheDoesNotSeedARecipeFromASiblingMissingItsGeneratedFiles`). This rule
   governs only the sibling link: a generation of the key's own, harvested from its own recipe or fetched from a peer
   that holds the same key (`Fetch`), still seeds the pod. The recipe's init runs when no such generation is on the
-  node, and also when the seed from one fails (`cmd/nvsnap-helper/modelcache.go`: a file that does not match the
-  manifest, or a download volume that is not empty, as on a restarted init);
+  node. It also runs in two other cases (`seedFromCache`, `cmd/nvsnap-helper/modelcache.go`): when the seed from such
+  a generation fails (a file that does not match the manifest), the helper empties the volume and downloads; and an
+  init that restarts and finds the volume not empty downloads at once, onto what is there, without seeding (unless
+  its single-flight plan is still to wait for the agent's stream into it);
 - the download writes no other volume a later container reads (no `--watch` volume): a seed would not produce it;
 - every sibling generation on the node holds the same content (`ContentDigest`: paths, types, sizes, sha256,
   link targets). A metadata-only download beside a full one leaves no way to tell which tree the pod's recipe

@@ -840,9 +840,10 @@ cannot serve again.
   the restore's own pods, as v1's names follow pods: a counterpart that
   selects any pod the restore does not restore, has no selector, or lists
   an endpoint that is no pod of the restore refuses the restore, naming
-  it. The check leaves out what is already going: a pod being deleted or
-  finished (`Succeeded`, `Failed`), and an endpoint marked terminating
-  (`ownEndpoints`) (`TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses`,
+  it. Of the selected pods it leaves out those being deleted or finished
+  (`Succeeded`, `Failed`); of the endpoints, only those marked
+  terminating: an endpoint of such a pod that is not marked terminating
+  still refuses the restore (`ownEndpoints`) (`TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses`,
   `TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods`);
   and each captured cluster address moved to the
   counterpart's of its family in the restored pods' inet address map and
@@ -866,7 +867,8 @@ cannot serve again.
   `services` only, or the earlier `serviceRoutes`, which left ExternalName
   Services out) restores only into its own namespace, and is of an older
   rule (`RecordRule` includes `namespaceServices`), so its configuration
-  is captured again (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`,
+  gets a recapture attempt, once per rule; a refused attempt can spend it
+  without a new capture (`SpendRuleRecapture`) (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`,
   `TestRecordFromBeforeExternalNameServicesRestoresOnlyIntoItsNamespace`). Known
   limits: a Service created after the attempt's second read (seconds
   before the dump) is not recorded; a name of a Service that does not
