@@ -23,8 +23,16 @@ SPDX-License-Identifier: Apache-2.0
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifndef SYS_pidfd_open  /* glibc before 2.31; the same on every architecture */
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
 
 #define MB (1UL << 20)
 #define CK(x) do { CUresult r_ = (x); if (r_ != CUDA_SUCCESS) { const char *s_ = "?"; \
@@ -95,22 +103,28 @@ static int fail_with_log(const char *log, const char *what, const char *line)
 
 /* After a failed suspend or resume the child may stay frozen, and the
  * tool's holder waits for a signal forever: end both and reap the child.
- * The holder pid comes from the tool's state file, and is killed only if
- * that process is still the tool (not a recycled pid). */
+ * The holder pid comes from the tool's state file for this child. A pidfd
+ * pins that process first; it is killed through the pidfd only if, once
+ * pinned, it is still the tool and the state file still names it, so a
+ * pid recycled before or during the check is never signalled. */
 static void end_child(pid_t pid, const char *tool)
 {
     char p[128], cl[512] = "";
-    int h = 0;
+    int h = 0, h2 = 0;
     snprintf(p, sizeof(p), "/tmp/nvsnap-gpu-suspend/%d.holder", (int)pid);
     FILE *f = fopen(p, "r");
     if (f) { if (fscanf(f, "%d", &h) != 1) h = 0; fclose(f); }
-    if (h > 0) {
-        snprintf(p, sizeof(p), "/proc/%d/cmdline", h);
-        FILE *c = fopen(p, "r");
+    int pfd = h > 0 ? (int)syscall(SYS_pidfd_open, h, 0) : -1;
+    if (pfd >= 0) {
+        char cp[64];
+        snprintf(cp, sizeof(cp), "/proc/%d/cmdline", h);
+        FILE *c = fopen(cp, "r");
         size_t k = c ? fread(cl, 1, sizeof(cl) - 1, c) : 0;
         if (c) fclose(c);
         cl[k] = 0;
-        if (!strcmp(cl, tool)) kill(h, SIGKILL);
+        if ((f = fopen(p, "r"))) { if (fscanf(f, "%d", &h2) != 1) h2 = 0; fclose(f); }
+        if (!strcmp(cl, tool) && h2 == h) syscall(SYS_pidfd_send_signal, pfd, SIGKILL, NULL, 0);
+        close(pfd);
     }
     kill(pid, SIGKILL);
     waitpid(pid, NULL, 0);
