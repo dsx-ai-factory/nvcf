@@ -400,7 +400,7 @@ func TestAbandonedVerify_V1CommitKeepsTheAbandonedCount(t *testing.T) {
 			data[k] = v
 		}
 		data["state"], data["sourceNamespace"], data["checkpoint.0"], data["node.0"] = criuGroupStateVerifying, ns, "ck-"+ns, "n0"
-		b.c.commitCapture(ctx, key, claimed.Data["startedAt"], data, nil, false, func() {}, quietEntry())
+		b.c.commitCapture(ctx, key, claimed.Data["startedAt"], data, nil, nil, false, func() {}, quietEntry())
 		if got := b.get(t, key)[groupAbandonedCapturesKey]; got != claimed.Data[groupAbandonedCapturesKey] {
 			t.Fatalf("%s: the commit changed abandonedCaptures from %q to %q", ns, claimed.Data[groupAbandonedCapturesKey], got)
 		}

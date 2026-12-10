@@ -1028,7 +1028,9 @@ func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, 
 // MarkCapturing marks the held edge pods as being captured
 // (holdForCapture): their hold then lasts the capture's timeout from now.
 func (e *nsEngine) MarkCapturing(ctx context.Context, edge []*corev1.Pod) (string, error) {
-	if serving, err := e.n.c.holdForCapture(ctx, edge, e.log); serving != "" || err != nil {
+	// The hold starts feed v1's captured-hold metric
+	// (nvsnap_capture_hold_seconds); namespace captures do not report it yet.
+	if serving, _, err := e.n.c.holdForCapture(ctx, edge, e.log); serving != "" || err != nil {
 		return serving, err
 	}
 	return e.ungatedServing(ctx, edge)
