@@ -572,14 +572,14 @@ func TestDestinationInFlightGauge(t *testing.T) {
 			u.metrics = m
 			check := func(want float64) {
 				t.Helper()
-				got, ok := m.Value("nvcf_request_trace_uploader_uploads_in_flight", nil)
+				got, ok := m.Value(telemetry.UploadsInFlight, nil)
 				if !ok || got != want {
 					t.Fatalf("in-flight gauge = %v (%v), want %v", got, ok, want)
 				}
 			}
 			check(0)
 			if outcome == "error" {
-				b.Script(backendtest.SubmitStep{Err: errors.New("failed")}, backendtest.SubmitStep{Err: errors.New("failed")})
+				b.Script(backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: errors.New("failed")}, backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: errors.New("failed")})
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
@@ -590,7 +590,7 @@ func TestDestinationInFlightGauge(t *testing.T) {
 			close(first.release)
 			deadline := time.Now().Add(5 * time.Second)
 			for {
-				got, _ := m.Value("nvcf_request_trace_uploader_uploads_in_flight", nil)
+				got, _ := m.Value(telemetry.UploadsInFlight, nil)
 				if got == 1 {
 					break
 				}
@@ -606,6 +606,13 @@ func TestDestinationInFlightGauge(t *testing.T) {
 				close(second.release)
 			}
 			<-done
+			if outcome == "error" {
+				for _, batch := range u.store.Batches() {
+					if batch.Receipt != nil {
+						t.Error("refused upload saved a successful receipt")
+					}
+				}
+			}
 			check(0)
 		})
 	}

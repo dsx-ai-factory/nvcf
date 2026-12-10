@@ -396,6 +396,11 @@ func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[
 			}
 			replayable := map[string]map[string]int{}
 			for _, root := range roots {
+				for id, count := range committedRequests(t, root, nil) {
+					if count > 1 {
+						t.Fatalf("request %s landed %d times in %s before restart", id, count, filepath.Base(root))
+					}
+				}
 				replayable[root] = committedRequests(t, root, saved)
 			}
 			restarted := newUploader(t, spool, client, service.Options{}, env)

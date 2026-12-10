@@ -98,7 +98,7 @@ const (
 	// "stranded" for one awaiting release or a late success. Zero when absent.
 	OldestJobAge = "oldest_job_age"
 	// UploadsInFlight counts active backend Submit calls, excluding budget waits.
-	UploadsInFlight = "nvcf_request_trace_uploader_uploads_in_flight"
+	UploadsInFlight = "uploads_in_flight"
 	// OpenFileAge estimates the oldest wait in nonempty active files from
 	// their first observed modification time, retained across appends.
 	OpenFileAge   = "open_file_age"

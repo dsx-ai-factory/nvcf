@@ -217,10 +217,8 @@ The exported resource reads the standard `OTEL_RESOURCE_ATTRIBUTES` and
 them, so the collector can tell producers apart; `service.name` defaults to
 `request-trace-uploader`.
 
-Every instrument is
-named `dynamo.request_trace.<name>` except the full `nvcf_` name below. Each
-carries a `backend` attribute and uses only bounded attributes; counters
-start at zero.
+Every instrument is named `dynamo.request_trace.<name>`, carries a `backend`
+attribute, and uses only bounded attributes; counters start at zero.
 
 Every datapoint also carries a `pod` attribute, so series from the pods of
 one function stay apart even when the collector does not copy resource
@@ -247,7 +245,7 @@ Rate, errors and duration of the export path:
   Dynamo v1.4.0 event type, or `unknown` for an unparseable line, an older
   release's record, or an event type this build does not know.
 
-- `nvcf_request_trace_uploader_uploads_in_flight`: active backend Submit
+- `uploads_in_flight` (`dynamo.request_trace.uploads_in_flight`): active backend Submit
   calls, excluding budget and hold waits. Preinitialized to zero. The ready
   log includes `lane_concurrency` to show the configured limit.
 - `open_file_age`, seconds: estimated oldest wait across nonempty active
