@@ -250,6 +250,54 @@ type Sharing struct {
 	ModelDir string
 }
 
+// sharingFile, in a key directory, records the key's Sharing (SetSharing).
+const sharingFile = ".sharing"
+
+// sharingRecord is sharingFile's content. Rule is the rule version that
+// reads it: a later version may need more of the download than Sharing
+// says today, and does not take a record an earlier one wrote.
+type sharingRecord struct {
+	Rule        int    `json:"rule"`
+	VariesByPod bool   `json:"variesByPod"`
+	ModelDir    string `json:"modelDir,omitempty"`
+}
+
+// SetSharing records key's Sharing in its key directory, replacing the
+// record whole, so a generation of key can be judged again (Restamp)
+// when no pod of the key is on the node, as one would judge it. The key
+// directory must exist: a key with no generation needs no record.
+func (s *Store) SetSharing(key string, sh Sharing) error {
+	if !ValidKey(key) && !testKey(key) {
+		return fmt.Errorf("model cache: bad key %q", key)
+	}
+	if sh.ModelDir != "" && !validRel(sh.ModelDir) {
+		return fmt.Errorf("model cache: bad model directory %q", sh.ModelDir)
+	}
+	b, err := json.Marshal(sharingRecord{Rule: RuleVersion, VariesByPod: sh.VariesByPod, ModelDir: sh.ModelDir})
+	if err != nil {
+		return err
+	}
+	return writeKeyFile(s.KeyDir(key), sharingFile, b)
+}
+
+// SharingOf is key's recorded Sharing. ok is false when none is recorded,
+// or the record is unreadable, or an earlier rule version wrote it: the
+// key's generations then wait for a pod of the key to be judged.
+func (s *Store) SharingOf(key string) (sh Sharing, ok bool) {
+	b, err := os.ReadFile(filepath.Join(s.KeyDir(key), sharingFile))
+	if err != nil {
+		return sh, false
+	}
+	var r sharingRecord
+	if err := json.Unmarshal(b, &r); err != nil || r.Rule != RuleVersion {
+		return sh, false
+	}
+	if r.ModelDir != "" && !validRel(r.ModelDir) {
+		return sh, false
+	}
+	return Sharing{VariesByPod: r.VariesByPod, ModelDir: r.ModelDir}, true
+}
+
 // Shareable reports whether a tree may be kept, served, fetched, linked
 // or streamed to another pod of its key. The error says why not.
 //

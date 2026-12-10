@@ -167,6 +167,7 @@ func (c *nodeModelCache) run(ctx context.Context) {
 		c.log.WithError(err).Warn("model cache: cleaning abandoned attempts failed")
 	}
 	c.markLegacyLinks()
+	c.restampAtStart(ctx)
 	c.reconcileSources(ctx)
 	t := time.NewTicker(modelCacheTick)
 	defer t.Stop()
@@ -198,6 +199,35 @@ func (c *nodeModelCache) markLegacyLinks() {
 	for _, gen := range marked {
 		c.log.WithFields(logrus.Fields{"key": filepath.Base(filepath.Dir(gen)), "gen": filepath.Base(gen)}).
 			Info("model cache: a copy sharing files with another key's is marked linked")
+	}
+}
+
+// restampAtStart judges, at the agent's start, the generations of every
+// key with no servable one whose sharing parameters were recorded
+// (modelcache.Store.SharingOf), as a pod of the key would judge them
+// (restampLegacy), and lists the node for each key that then has a
+// servable one. Otherwise a rule version that judges every copy again
+// leaves the node unlisted for a key until a pod of it runs here, and a
+// peer downloads it once more meanwhile.
+//
+// A key with no recorded parameters (a copy from a build that recorded
+// none) is left for a pod of the key to judge. Judging it as one that
+// varies by pod is not enough: without the key's model directory the
+// rule passes a tree whose model lies elsewhere (another artifact's
+// download), and the verdict, once written, is never judged again.
+func (c *nodeModelCache) restampAtStart(ctx context.Context) {
+	for _, key := range c.store.Keys() {
+		if _, _, ok := c.store.Latest(key); ok {
+			continue
+		}
+		sh, ok := c.store.SharingOf(key)
+		if !ok {
+			if len(c.store.Generations(key)) > 0 {
+				c.log.WithField("key", key).Info("model cache: a copy from an earlier version waits for a pod of its key to be judged; its key's parameters are not recorded")
+			}
+			continue
+		}
+		c.restampLegacy(ctx, key, sh)
 	}
 }
 
@@ -267,7 +297,7 @@ func (c *nodeModelCache) tick(ctx context.Context) {
 			inUseFam[d.Family] = true
 		}
 		c.handlePod(ctx, pod, d)
-		c.recordFamily(d)
+		c.recordKey(d)
 	}
 	c.mu.Lock()
 	c.inUse = inUse
@@ -303,7 +333,7 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 	}
 	_, lm, have := c.store.Latest(d.Key)
 	if !have {
-		have = c.restampLegacy(d)
+		have = c.restampLegacy(ctx, d.Key, d.Sharing())
 	}
 	if st != nil && st.State.Terminated != nil && c.countInit(pod.UID, st.State.Terminated) {
 		c.reportSource(pod, d, st.State.Terminated)
@@ -329,7 +359,7 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 					if n := c.fill(ctx, d.Key, modelcache.Limits{Sharing: d.Sharing(), Family: d.Family}); n > 0 {
 						metrics.AddModelCacheSourceBytes(d.ShareKey, metrics.ModelSourcePeer, n)
 					}
-					c.recordFamily(d)
+					c.recordKey(d)
 				}()
 			}
 		}
@@ -367,7 +397,7 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 	}
 }
 
-// restampLegacy judges each generation of d's key built before the
+// restampLegacy judges each generation of key built before the
 // completeness rule, or judged by an earlier version of it (for a key
 // that varies by pod, version 2 also needs an index and the key's model
 // directory), and records the verdict on those it lets be shared
@@ -376,7 +406,9 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 // disk) is judged again on a later tick: otherwise the pod downloads,
 // and its harvest publishes a second copy of a tree the node has. A
 // generation the rule refuses can never be served and is removed. It
-// reports whether the key then has a servable generation.
+// reports whether the key then has a servable generation, and lists the
+// node as a source of it at once. sh is the key's download's sharing
+// parameters: a pod's (handlePod), or those recorded (restampAtStart).
 //
 // Removing under a shared hold on the key is safe: the hold keeps the
 // key from being evicted; harvests and fills only add generations; a
@@ -385,27 +417,27 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 // of this version reads it; and the removal renames it out of view
 // before deleting it. A helper from before the rule that is seeding from
 // it when it goes finds the copy unusable and downloads.
-func (c *nodeModelCache) restampLegacy(d webhook.ModelCacheDownload) bool {
-	if !c.begin(d.Key, false) {
+func (c *nodeModelCache) restampLegacy(ctx context.Context, key string, sh modelcache.Sharing) bool {
+	if !c.begin(key, false) {
 		return false
 	}
-	defer c.end(d.Key)
+	defer c.end(key)
 	ok := false
-	for _, gen := range c.store.Generations(d.Key) {
+	for _, gen := range c.store.Generations(key) {
 		c.mu.Lock()
 		done := c.restamped[gen]
 		c.mu.Unlock()
 		if done {
 			continue
 		}
-		log := c.log.WithFields(logrus.Fields{"key": d.Key, "gen": filepath.Base(gen)})
-		servable, err := c.store.Restamp(gen, d.Sharing())
+		log := c.log.WithFields(logrus.Fields{"key": key, "gen": filepath.Base(gen)})
+		servable, err := c.store.Restamp(gen, sh)
 		if err != nil && modelcache.Transient(err) {
 			log.WithError(err).Warn("model cache: judging a copy from before the completeness rule failed; trying again")
 			continue
 		}
 		if err != nil {
-			if rerr := c.store.RemoveGeneration(d.Key, gen); rerr != nil {
+			if rerr := c.store.RemoveGeneration(key, gen); rerr != nil {
 				log.WithError(err).WithField("remove_error", rerr.Error()).
 					Warn("model cache: a copy from before the completeness rule is not used, and removing it failed")
 				c.mu.Lock()
@@ -421,8 +453,14 @@ func (c *nodeModelCache) restampLegacy(d webhook.ModelCacheDownload) bool {
 		c.mu.Unlock()
 		ok = ok || servable
 	}
+	if !ok {
+		return false
+	}
+	latest, _, ok := c.store.Latest(key)
 	if ok {
-		_, _, ok = c.store.Latest(d.Key)
+		if err := c.register(ctx, key, filepath.Base(latest)); err != nil {
+			c.log.WithError(err).WithField("key", key).Warn("model cache: registering a judged copy failed; the next reconcile lists it")
+		}
 	}
 	return ok
 }
@@ -847,7 +885,7 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 	metrics.CountModelCacheOp("harvest", "ok")
 	metrics.AddModelCacheBytes("harvest", size)
 	log.WithFields(logrus.Fields{"bytes": size, "seconds": fmt.Sprintf("%.1f", time.Since(start).Seconds())}).Info("model cache: harvested the download")
-	c.recordFamily(d)
+	c.recordKey(d)
 	if replacing {
 		c.removeLinked(d.Key, gen, log)
 	}

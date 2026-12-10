@@ -294,3 +294,25 @@ func TestRemoveGeneration(t *testing.T) {
 		t.Fatalf("k2 generations %v", gens)
 	}
 }
+
+// A key's recorded sharing parameters read back as written; a record an
+// earlier rule version wrote, or none, is not taken.
+func TestSharingRecordRoundTrips(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	if _, ok := s.SharingOf("kshare"); ok {
+		t.Fatal("a key with no record has parameters")
+	}
+	must(t, os.MkdirAll(s.KeyDir("kshare"), 0o755))
+	want := Sharing{VariesByPod: true, ModelDir: "model_v1"}
+	must(t, s.SetSharing("kshare", want))
+	if got, ok := s.SharingOf("kshare"); !ok || got != want {
+		t.Fatalf("read %+v (%v), want %+v", got, ok, want)
+	}
+	must(t, os.WriteFile(filepath.Join(s.KeyDir("kshare"), sharingFile), []byte(`{"rule":1,"variesByPod":false}`), 0o644))
+	if _, ok := s.SharingOf("kshare"); ok {
+		t.Fatal("an earlier rule version's record is taken")
+	}
+	if err := s.SetSharing("kshare", Sharing{ModelDir: "../x"}); err == nil {
+		t.Fatal("a model directory leaving the tree is recorded")
+	}
+}

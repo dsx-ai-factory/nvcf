@@ -45,6 +45,29 @@ import (
 // downloaded instead has its download kept for the key, replacing the link
 // (harvest, removeLinked).
 
+// recordKey records what the node keeps of d's key beside its
+// generations: its family and its sharing parameters.
+func (c *nodeModelCache) recordKey(d webhook.ModelCacheDownload) {
+	c.recordFamily(d)
+	c.recordSharing(d)
+}
+
+// recordSharing records d's sharing parameters for its key once the key
+// has a generation (harvested, fetched, linked, or from an earlier
+// version), so the agent's next start can judge the key's generations
+// again with no pod of the key on the node (restampAtStart).
+func (c *nodeModelCache) recordSharing(d webhook.ModelCacheDownload) {
+	if sh, ok := c.store.SharingOf(d.Key); ok && sh == d.Sharing() {
+		return
+	}
+	if len(c.store.Generations(d.Key)) == 0 {
+		return
+	}
+	if err := c.store.SetSharing(d.Key, d.Sharing()); err != nil {
+		c.log.WithError(err).WithField("key", d.Key).Warn("model cache: cannot record the key's sharing parameters")
+	}
+}
+
 // recordFamily records d's family for its key once the key has a
 // generation, so the key can serve as a sibling.
 func (c *nodeModelCache) recordFamily(d webhook.ModelCacheDownload) {
