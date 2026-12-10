@@ -425,8 +425,15 @@ such a pod. So every pod under the library, unless annotated
 Unannotated, the webhook sets the path in `NVSNAP_IBV_LIB`, not in
 `NCCL_IBVERBS_LIB`: a pod's env replaces a variable its image sets, and
 admission cannot read the image's. The preload library makes it
-`NCCL_IBVERBS_LIB` before `main`, only in a process that has none
-(`gpushare.c`, `ibv_default_lib`), so a value the image sets wins: NCCL keeps
+`NCCL_IBVERBS_LIB`, only in a process that has none (`gpushare.c`,
+`ibv_default_apply`), before anything in the process can read it with
+`getenv`: on the first `getenv("NCCL_IBVERBS_LIB")`, which may come from a
+constructor of a library the program links (ld.so runs those before a
+preloaded library's own constructor; a constructor priority orders only
+within one object), or else in the library's constructor, before `main`.
+Code that reads `environ` directly or calls `secure_getenv` before that
+constructor, or an object loaded `RTLD_DEEPBIND`, does not see the default.
+A value the image sets wins: NCCL keeps
 that library, and the capture preflight refuses a process whose NCCL then
 holds RDMA devices, naming the library. nvsnap does not chain
 `libnvsnap_ibv.so` over the image's library: an NCCL older than 2.30.7 never

@@ -17,7 +17,9 @@ environment at startup, as Python does), and checks that
   * NVSNAP_IBV_LIB becomes NCCL_IBVERBS_LIB where the process has none,
     and a child the process starts inherits it;
   * a value the process has, empty included, is kept;
-  * without NVSNAP_IBV_LIB, or with it empty, nothing is set.
+  * without NVSNAP_IBV_LIB, or with it empty, nothing is set;
+  * a library the program links, whose constructor ld.so runs before
+    gpushare's, already sees the default, or the process's own value.
 
 Run: python3 -I tests/gpushare/host/test_ibv_default_lib.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -45,6 +47,31 @@ int main(void)
 }
 """
 
+# A library the program links (DT_NEEDED) whose constructor looks NCCL's
+# verbs library up, as a dependency that initializes NCCL's provider lookup
+# at load would. ld.so runs it before the constructors of LD_PRELOAD objects
+# that do not depend on it, gpushare's included: priorities
+# (constructor(101)) order constructors only within one object.
+DEP = r"""
+#include <stdlib.h>
+const char *dep_seen = "<not run>";
+__attribute__((constructor)) static void dep_init(void)
+{
+    const char *v = getenv("NCCL_IBVERBS_LIB");
+    dep_seen = v ? (*v ? v : "<empty>") : "<unset>";
+}
+"""
+
+DEP_PROBE = r"""
+#include <stdio.h>
+extern const char *dep_seen;
+int main(void)
+{
+    printf("%s", dep_seen);
+    return 0;
+}
+"""
+
 OURS = "/nvsnap/libnvsnap_ibv.so"
 IMAGES = "/opt/vendor/lib/libibverbs.so.1"
 
@@ -60,6 +87,14 @@ class IBVDefaultLib(unittest.TestCase):
             f.write(PROBE)
         subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-o", os.path.join(t, "probe"),
                         os.path.join(t, "probe.c")], check=True)
+        with open(os.path.join(t, "dep.c"), "w") as f:
+            f.write(DEP)
+        with open(os.path.join(t, "dep_probe.c"), "w") as f:
+            f.write(DEP_PROBE)
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-o",
+                        os.path.join(t, "libdep.so"), os.path.join(t, "dep.c")], check=True)
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-o", os.path.join(t, "dep_probe"),
+                        os.path.join(t, "dep_probe.c"), "-L" + t, "-ldep", "-Wl,-rpath," + t], check=True)
         cls.lib = os.path.join(t, "libnvsnap_gpushare.so")
         subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC,
                         "-fpatchable-function-entry=4", "-shared", "-fPIC", "-o", cls.lib,
@@ -93,6 +128,19 @@ class IBVDefaultLib(unittest.TestCase):
         self.assertEqual(self.probe(NVSNAP_IBV_LIB=OURS, NCCL_IBVERBS_LIB=IMAGES), IMAGES)
         self.assertEqual(self.shell(NVSNAP_IBV_LIB=OURS, NCCL_IBVERBS_LIB=IMAGES), IMAGES + "|" + IMAGES)
         self.assertEqual(self.probe(NVSNAP_IBV_LIB=OURS, NCCL_IBVERBS_LIB=""), "<empty>")
+
+    def dep_probe(self, **env):
+        return self.run_with([os.path.join(self.tmp, "dep_probe")], **env)
+
+    def test_a_dependency_constructor_sees_the_default(self):
+        # The probe's own dependency reads the variable in its constructor,
+        # which ld.so runs before gpushare's: it must already see ours.
+        self.assertEqual(self.dep_probe(NVSNAP_IBV_LIB=OURS), OURS)
+
+    def test_a_dependency_constructor_sees_the_images_own(self):
+        self.assertEqual(self.dep_probe(NVSNAP_IBV_LIB=OURS, NCCL_IBVERBS_LIB=IMAGES), IMAGES)
+        self.assertEqual(self.dep_probe(NVSNAP_IBV_LIB=OURS, NCCL_IBVERBS_LIB=""), "<empty>")
+        self.assertEqual(self.dep_probe(), "<unset>")
 
     def test_nothing_without_ours(self):
         self.assertEqual(self.probe(), "<unset>")
