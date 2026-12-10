@@ -431,11 +431,16 @@ func bornInTree(gen string, m Manifest) (born, known bool) {
 }
 
 // birth is when p was made, without following a symlink; ok is false when
-// the file system does not say.
-func birth(p string) (time.Time, bool) {
+// the file system does not say, or says zero. A test replaces it.
+var birth = func(p string) (time.Time, bool) {
 	var st unix.Statx_t
-	if err := unix.Statx(unix.AT_FDCWD, p, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &st); err != nil || st.Mask&unix.STATX_BTIME == 0 {
+	// A zero time with the flag set is no time: taken as one, every file
+	// would look made before its tree.
+	if err := statx(unix.AT_FDCWD, p, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &st); err != nil || st.Mask&unix.STATX_BTIME == 0 || st.Btime.Sec == 0 {
 		return time.Time{}, false
 	}
 	return time.Unix(st.Btime.Sec, int64(st.Btime.Nsec)), true
 }
+
+// statx is unix.Statx; a test replaces it.
+var statx = unix.Statx

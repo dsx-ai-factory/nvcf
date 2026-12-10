@@ -10,6 +10,8 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // oldShape rewrites gen's manifest as a build from before Manifest.Linked
@@ -141,5 +143,26 @@ func TestMarkLinksMarksEveryLinkWhenTheOriginalIsGone(t *testing.T) {
 				t.Fatalf("this build's link %v: %s left unmarked (%v)", current, filepath.Base(filepath.Dir(g)), err)
 			}
 		}
+	}
+}
+
+// A birth time of zero seconds is no birth time: some file systems set
+// the statx flag and leave the time empty. Taken as a time, every file
+// would look made before its tree, and an original would be marked.
+func TestBirthTakesAZeroBirthTimeAsUnknown(t *testing.T) {
+	defer func(f func(int, string, int, int, *unix.Statx_t) error) { statx = f }(statx)
+	statx = func(_ int, _ string, _ int, _ int, st *unix.Statx_t) error {
+		*st = unix.Statx_t{Mask: unix.STATX_BTIME}
+		return nil
+	}
+	if at, ok := birth(t.TempDir()); ok {
+		t.Fatalf("a zero birth time is taken as %v", at)
+	}
+	statx = func(_ int, _ string, _ int, _ int, st *unix.Statx_t) error {
+		*st = unix.Statx_t{Mask: unix.STATX_BTIME, Btime: unix.StatxTimestamp{Sec: 1700000000}}
+		return nil
+	}
+	if at, ok := birth(t.TempDir()); !ok || at.Unix() != 1700000000 {
+		t.Fatalf("a birth time reads %v (%v)", at, ok)
 	}
 }
