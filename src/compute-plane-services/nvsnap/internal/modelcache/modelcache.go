@@ -951,7 +951,8 @@ func (s *Store) EvictKey(key string) error {
 	return os.RemoveAll(s.KeyDir(key))
 }
 
-// CleanAttempts removes every attempt directory. Called when the agent
+// CleanAttempts removes every attempt directory, and every temporary
+// file a key file's writer left (writeKeyFile). Called when the agent
 // starts, before it begins any attempt: no attempt then has a live owner.
 func (s *Store) CleanAttempts() error {
 	keys, err := os.ReadDir(s.Root)
@@ -967,7 +968,7 @@ func (s *Store) CleanAttempts() error {
 		}
 		ents, _ := os.ReadDir(filepath.Join(s.Root, k.Name()))
 		for _, e := range ents {
-			if strings.HasPrefix(e.Name(), AttemptPrefix) {
+			if strings.HasPrefix(e.Name(), AttemptPrefix) || strings.HasPrefix(e.Name(), keyTmpPrefix) {
 				if err := os.RemoveAll(filepath.Join(s.Root, k.Name(), e.Name())); err != nil {
 					return err
 				}

@@ -56,11 +56,42 @@ func writeFamily(keyDir, family string) error {
 	if !ValidKey(family) {
 		return fmt.Errorf("model cache: bad family %q", family)
 	}
-	tmp := filepath.Join(keyDir, familyFile+".tmp")
-	if err := os.WriteFile(tmp, []byte(family), 0o644); err != nil {
+	return writeKeyFile(keyDir, familyFile, []byte(family))
+}
+
+// keyTmpPrefix starts the name of a temporary file in a key directory;
+// the agent's start removes one left behind (CleanAttempts).
+const keyTmpPrefix = ".tmp-"
+
+// writeKeyFile replaces the key directory's file name whole with b,
+// through a temporary file of its own: writers that run at once (a
+// publish and SetFamily) never rename away each other's file, and the
+// last rename wins whole.
+func writeKeyFile(keyDir, name string, b []byte) error {
+	f, err := os.CreateTemp(keyDir, keyTmpPrefix+name+"-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(keyDir, familyFile))
+	tmp := f.Name()
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(keyDir, name)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // FamilyOf is key's recorded family, "" when none is.
