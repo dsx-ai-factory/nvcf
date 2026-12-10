@@ -163,8 +163,8 @@ imagePullSecrets:
        never be the container runtime's image filesystem
        (/var/lib/containerd, /var/lib/containers): image pulls and these
        writes then share one disk, and filling it puts the node in
-       DiskPressure, which evicts the agent (CRI-O GB300, 634 GB restore
-       copies on the 4 TB image volume). A per-path key, when set, still
+       DiskPressure, which evicts the agent (restore copies of a large
+       model are hundreds of GB each). A per-path key, when set, still
        wins and needs no dataRoot, but gets the same check: a key under
        /var/lib/containerd, /var/lib/containers or the configured runtime
        storage fails the render. So does `helm upgrade --reuse-values` from

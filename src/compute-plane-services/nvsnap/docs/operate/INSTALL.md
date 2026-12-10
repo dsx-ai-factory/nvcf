@@ -139,10 +139,9 @@ When every override is set, `agent.dataRoot` is not needed.
 The data never goes on the container runtime's image filesystem
 (`/var/lib/containerd`, `/var/lib/containers`). Image pulls and nvsnap's
 writes would then fill one disk, and a full image filesystem puts the node in
-DiskPressure, which evicts the agent: on a CRI-O GB300 cluster the chart put
-checkpoints under `/var/lib/containers`, a 4 TB volume of its own; restore
-copies of 634 GB each filled three nodes, the agent was evicted and a
-restore was killed.
+DiskPressure, which evicts the agent and kills restores in progress. A
+restore copies a whole checkpoint, which for a large model is hundreds of
+GB, so a few restores can fill an image volume.
 
 It should also be on the node's large local disk. On some GPU nodes
 containerd's root is the large local NVMe and `/var/lib/kubelet` a small boot
