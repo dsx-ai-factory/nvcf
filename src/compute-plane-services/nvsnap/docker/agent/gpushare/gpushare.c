@@ -1546,16 +1546,9 @@ static int id_live(unsigned long long id)
  * its base shape, the app's one reference to it as it was created, and
  * imports whose exporter is known. Anything else refuses, and the process
  * starts cold: nothing is touched (mu held; the reason in reply). */
-/* The app's retains between their driver call and their record (mu):
- * shared_refusal cannot see their reference, so quiesce and release
- * refuse as busy (w_retain). */
-static int retains_inflight;
-
 static void shared_refusal(char *reply, size_t n)
 {
     int remote_ok = fabric_path();
-    if (retains_inflight)
-        snprintf(reply, n, "err busy (%d retain(s) of the app's memory in flight)", retains_inflight);
     /* Not asked of the driver: a handle the app may have freed is never
      * passed to it (see export_id). */
     for (int x = 0; !reply[0] && x < n_xregs; x++)
@@ -3918,13 +3911,15 @@ static __typeof__(&cuMemRetainAllocationHandle) r_retain;
 /* Remember which VA a retained handle came from (see do_export). */
 static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
 {
+    /* The driver call runs under mu, as w_release's: a reference the
+     * driver has accepted is recorded before a release of the same handle
+     * or the save check (xd_eligible) can run. */
     pthread_mutex_lock(&mu);
-    retains_inflight++;
-    pthread_mutex_unlock(&mu);
     CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
-    pthread_mutex_lock(&mu);
-    retains_inflight--;
-    if (r != CUDA_SUCCESS) { pthread_mutex_unlock(&mu); return r; }
+    if (r != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
     CUdeviceptr a = (CUdeviceptr)addr, base = a;
     for (int i = 0; i < n_lmaps; i++)
         if (a >= lmaps[i].va && a < lmaps[i].va + lmaps[i].size) base = lmaps[i].va;

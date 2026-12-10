@@ -344,6 +344,15 @@ static void untouched(int k)
            stub_creates);
 }
 
+static char quiesce_rep[512];
+static int quiesce_answered;
+static void *quiesce_thread(void *arg)
+{
+    do_quiesce(quiesce_rep, sizeof(quiesce_rep));
+    if (!quiesce_rep[0]) strcpy(quiesce_rep, "ok");
+    __atomic_store_n(&quiesce_answered, 1, __ATOMIC_SEQ_CST);
+    return arg;
+}
 static void *retain_thread(void *arg)
 {
     CUmemGenericAllocationHandle t = 0;
@@ -612,10 +621,16 @@ int main(int argc, char **argv)
         pthread_create(&t, NULL, retain_thread, NULL);
         for (int i = 0; i < 5000 && !__atomic_load_n(&stub_in_retain, __ATOMIC_SEQ_CST); i++) usleep(1000);
         printf("in_driver=%d\n", __atomic_load_n(&stub_in_retain, __ATOMIC_SEQ_CST));
-        quiesce();
-        if (lgate.closed | mgate.closed) gate_open();
+        /* quiesce must not answer before that retain is recorded. */
+        pthread_t q;
+        pthread_create(&q, NULL, quiesce_thread, NULL);
+        usleep(300000);
+        printf("answered_in_flight=%d\n", __atomic_load_n(&quiesce_answered, __ATOMIC_SEQ_CST));
         __atomic_store_n(&stub_in_retain, 0, __ATOMIC_SEQ_CST);
         pthread_join(t, NULL);
+        pthread_join(q, NULL);
+        printf("quiesce=%s\n", quiesce_rep);
+        if (lgate.closed | mgate.closed) gate_open();
         return 0;
     }
     if (!strncmp(c, "importretain", 12)) {
@@ -963,13 +978,16 @@ class FabricVisible(unittest.TestCase):
                                                   "and has not released"), out)
         self.assertEqual(out["gates_closed"], "0", out)
 
-    def test_retain_in_flight_refuses_as_busy(self):
-        # The retain has its reference from the driver but is not recorded:
-        # the checks cannot see it, so quiesce (and release) answer busy.
+    def test_retain_in_flight_is_seen_by_quiesce(self):
+        # A retain is inside the driver, not recorded yet, when quiesce
+        # runs. Quiesce must not answer until it is recorded, and then
+        # refuses the open retain. Before, quiesce passed without it.
         out = self.probe("retaininflight")
         self.assertEqual((out["export"], out["in_driver"]), ("0", "1"), out)
-        self.assertTrue(out["quiesce"].startswith("err busy (1 retain(s)"),
-                        "quiesce passed while a retain was between the driver and its record: %s" % out)
+        self.assertEqual(out["answered_in_flight"], "0",
+                         "quiesce answered while a retain was between the driver and its record: %s" % out)
+        self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) holds a reference the app retained "
+                                                  "and has not released"), out)
 
     def test_retained_import_reference_held_refuses(self):
         # The app keeps a handle it retained at an import's address.
