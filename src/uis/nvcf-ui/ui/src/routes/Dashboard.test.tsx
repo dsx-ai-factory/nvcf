@@ -178,6 +178,18 @@ describe("Dashboard", () => {
 				screen.getByRole("link", { name: /tango-mesa/ }),
 			).toBeInTheDocument();
 		});
+
+		it("still shows control plane health when there are no clusters", async () => {
+			server.use(getGetClustersMockHandler([]));
+			render();
+
+			expect(
+				await screen.findByRole("button", { name: /components healthy/ }),
+			).toBeInTheDocument();
+			expect(
+				screen.getByRole("link", { name: "Clusters need attention" }),
+			).toBeInTheDocument();
+		});
 	});
 
 	describe("RecentFunctionsList", () => {

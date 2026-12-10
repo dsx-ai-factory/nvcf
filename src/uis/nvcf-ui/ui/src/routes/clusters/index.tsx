@@ -17,19 +17,22 @@
 
 import {
 	Anchor,
+	Button,
 	Flex,
 	PageHeader,
 	Panel,
 	SegmentedControl,
 	Skeleton,
 	Spinner,
+	StatusMessage,
 	Tag,
 } from "@nvidia/foundations-react-core";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { createColumnHelper } from "@tanstack/react-table";
 import { uniq } from "lodash-es";
-import { Boxes } from "lucide-react";
+import { AlertTriangleIcon, Boxes } from "lucide-react";
 import { z } from "zod";
+import { AsyncBoundary } from "~/components/AsyncBoundary";
 import { DataTable } from "~/components/DataTable";
 import { baseTableSearchSchema } from "~/components/DataTable/utils/tableSearchSchema";
 import { OverflowGroup } from "~/components/OverflowGroup";
@@ -70,17 +73,13 @@ export const Route = createFileRoute("/clusters/")({
 	loaderDeps: ({ search: { view } }) => ({ view }),
 	loader: async ({ context: { queryClient }, deps: { view } }) => {
 		const ncaId = await getActiveNcaId(queryClient);
-		await Promise.all([
-			queryClient.ensureQueryData({
-				...getGetClustersQueryOptions(ncaId),
-				revalidateIfStale: true,
-			}),
-			view === "topology" &&
-				queryClient.ensureQueryData({
-					...getGetControlPlaneStatusQueryOptions(),
-					revalidateIfStale: true,
-				}),
-		]);
+		if (view === "topology") {
+			void queryClient.prefetchQuery(getGetControlPlaneStatusQueryOptions());
+		}
+		await queryClient.ensureQueryData({
+			...getGetClustersQueryOptions(ncaId),
+			revalidateIfStale: true,
+		});
 		return { ncaId };
 	},
 	component: ClustersList,
@@ -267,11 +266,32 @@ function ClustersList() {
 					<DataTable.Content<GetClusterResponse>
 						renderContent={({ data }) => (
 							<Panel className="h-[70dvh] min-h-96">
-								<ClusterTopology
-									clusters={data}
-									key={JSON.stringify([search.search, search.filters])}
-									ncaId={ncaId}
-								/>
+								<AsyncBoundary
+									errorFallback={({ resetErrorBoundary }) => (
+										<Flex align="center" className="h-full" justify="center">
+											<StatusMessage
+												slotFooter={
+													<Button kind="secondary" onClick={resetErrorBoundary}>
+														Retry
+													</Button>
+												}
+												slotHeading="Failed to load topology."
+												slotMedia={<AlertTriangleIcon />}
+											/>
+										</Flex>
+									)}
+									fallback={
+										<Flex align="center" className="h-full" justify="center">
+											<Spinner slotDescription="Loading clusters..." />
+										</Flex>
+									}
+								>
+									<ClusterTopology
+										clusters={data}
+										key={JSON.stringify([ncaId, search.search, search.filters])}
+										ncaId={ncaId}
+									/>
+								</AsyncBoundary>
 							</Panel>
 						)}
 					/>

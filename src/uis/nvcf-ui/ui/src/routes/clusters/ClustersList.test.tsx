@@ -17,7 +17,7 @@
 
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { HttpResponse, http } from "msw";
+import { delay, HttpResponse, http } from "msw";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
 	getGetClusterForNcaIdAndClusterIdResponseMock,
@@ -148,6 +148,35 @@ describe("ClustersList", () => {
 				10,
 			);
 		});
+	});
+
+	it("keeps the page usable when the control plane fails", async () => {
+		const user = userEvent.setup();
+		server.use(
+			http.get(
+				"/v1/control-plane",
+				() => new HttpResponse(null, { status: 500 }),
+			),
+		);
+		renderWithRouter({ initialLocation: "/clusters" });
+
+		expect(
+			await screen.findByText("Failed to load topology."),
+		).toBeInTheDocument();
+
+		await user.click(screen.getByRole("radio", { name: "List View" }));
+
+		expect(await screen.findByRole("table")).toBeInTheDocument();
+	});
+
+	it("shows the page while the control plane is still loading", async () => {
+		const user = userEvent.setup();
+		server.use(http.get("/v1/control-plane", () => delay("infinite")));
+		renderWithRouter({ initialLocation: "/clusters" });
+
+		await user.click(await screen.findByRole("radio", { name: "List View" }));
+
+		expect(await screen.findByRole("table")).toBeInTheDocument();
 	});
 
 	it("shows error state when the API fails", async () => {

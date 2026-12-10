@@ -93,7 +93,7 @@ function PageHeading() {
 
 function ComputeClustersTopology({ ncaId }: { ncaId: string }) {
 	const { data: clusters } = useGetClustersSuspense(ncaId);
-	return <ClusterTopology clusters={clusters} ncaId={ncaId} />;
+	return <ClusterTopology clusters={clusters} key={ncaId} ncaId={ncaId} />;
 }
 
 function Dashboard() {

@@ -31,6 +31,7 @@ import { useGetControlPlaneStatusSuspense } from "~/generated/api/control-plane/
 import type { ControlPlaneComponentStatus } from "~/generated/model/controlPlaneComponentStatus";
 import { ControlPlaneComponentStatusStatus } from "~/generated/model/controlPlaneComponentStatusStatus";
 import type { GetClusterResponse } from "~/generated/model/getClusterResponse";
+import { LIST_REFETCH_INTERVAL } from "~/lib/queryClient";
 import { formatDateTime } from "~/utils/formatters";
 
 export type ControlPlaneNode = Node<{ ncaId: string }, "controlPlane">;
@@ -64,7 +65,10 @@ export function ControlPlaneCard({
 	data: { ncaId },
 }: NodeProps<ControlPlaneNode>) {
 	const { data: health } = useGetControlPlaneStatusSuspense({
-		query: { select: selectHealthyComponents },
+		query: {
+			refetchInterval: LIST_REFETCH_INTERVAL,
+			select: selectHealthyComponents,
+		},
 	});
 	const { data: serving } = useGetClustersSuspense(ncaId, undefined, {
 		query: { select: selectServing },
