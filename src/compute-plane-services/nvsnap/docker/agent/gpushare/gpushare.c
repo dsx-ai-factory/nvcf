@@ -4791,102 +4791,26 @@ void *dlsym(void *handle, const char *name)
 /* ── NCCL's verbs library, unless the workload names its own ──────────
  * The webhook names libnvsnap_ibv.so in NVSNAP_IBV_LIB, not in
  * NCCL_IBVERBS_LIB: a pod's env replaces a variable its image sets, and
- * admission cannot read the image's. Here it becomes NCCL_IBVERBS_LIB only
- * where the process has none: a value the image (or anything before) set,
- * empty included, is the workload's own choice and wins. NCCL then keeps
- * that library and its transport, and the capture preflight refuses a
- * process whose NCCL holds RDMA outside libnvsnap_ibv
- * (capture_preflight.go). Children inherit what is set here. Fails open:
- * when it cannot be set, NCCL keeps the system's verbs.
- *
- * When: before anything in the process reads the variable. Our constructor
- * is not early enough: ld.so runs the constructors of the program's
- * libraries (DT_NEEDED, and theirs) before those of an LD_PRELOAD object
- * that does not depend on them, and a constructor priority
- * (constructor(101)) orders constructors only within one object. So the
- * default is also set by getenv below, the first time anything asks for
- * NCCL_IBVERBS_LIB, which may be a library's constructor that runs before
- * ours. The constructor sets it for code that reads environ itself (a shell,
- * Python's os.environ) in main. Not covered: code that reads environ
- * directly, or calls secure_getenv, before our constructor, and an object
- * loaded RTLD_DEEPBIND, whose getenv is glibc's. */
-static int ibv_default_done;
-
-typedef char *(*getenv_fn)(const char *);
-static getenv_fn glibc_getenv_fn;
-
-/* glibc's getenv (ours is exported over it), as real_dlsym finds dlsym.
- * One lookup, at the platform's only version: a failed one would replace
- * the dlerror() message of the program's last failed dlopen, and getenv
- * leaves errno as it was. */
-static getenv_fn glibc_getenv(void)
+ * admission cannot read the image's. Here, before main and while the
+ * process has one thread, it becomes NCCL_IBVERBS_LIB only where the process
+ * has none: a value the image (or anything before) set, empty included, is
+ * the workload's own choice and wins. NCCL then keeps that library and its
+ * transport, and the capture preflight refuses a process whose NCCL holds
+ * RDMA outside libnvsnap_ibv (capture_preflight.go). Children inherit what
+ * is set here. Fails open: when it cannot be set, NCCL keeps the system's
+ * verbs. */
+__attribute__((constructor)) static void ibv_default_lib(void)
 {
-    getenv_fn f = __atomic_load_n(&glibc_getenv_fn, __ATOMIC_ACQUIRE);
-    if (f) return f;
-    int saved = errno;
-#if defined(__aarch64__)
-    f = (getenv_fn)dlvsym(RTLD_NEXT, "getenv", "GLIBC_2.17");
-#else
-    f = (getenv_fn)dlvsym(RTLD_NEXT, "getenv", "GLIBC_2.2.5");
-#endif
-    errno = saved;
-    if (f) __atomic_store_n(&glibc_getenv_fn, f, __ATOMIC_RELEASE);
-    return f;
-}
-
-/* environ's value of name, as glibc's getenv finds it: for when glibc's
- * cannot be looked up. */
-static char *environ_value(const char *name)
-{
-    size_t n = strlen(name);
-    for (char **e = environ; e && *e; e++)
-        if (!strncmp(*e, name, n) && (*e)[n] == '=') return *e + n + 1;
-    return NULL;
-}
-
-static char *env_get(const char *name)
-{
-    getenv_fn f = glibc_getenv();
-    return f ? f(name) : environ_value(name);
-}
-
-/* Once per process, from the first of our constructor and getenv's first
- * ask for NCCL_IBVERBS_LIB; reads with glibc's getenv, so it never enters
- * ours. Before main a process runs constructors on one thread; a second
- * thread that asks while this sets the variable races setenv, as it would
- * with any setenv. */
-static void ibv_default_apply(void)
-{
-    if (__atomic_exchange_n(&ibv_default_done, 1, __ATOMIC_ACQ_REL)) return;
-    const char *ours = env_get("NVSNAP_IBV_LIB");
+    const char *ours = getenv("NVSNAP_IBV_LIB");
     if (!ours || !*ours) return;
-    const char *own = env_get("NCCL_IBVERBS_LIB");
+    const char *own = getenv("NCCL_IBVERBS_LIB");
     if (own) {
-        if (strcmp(own, ours) && env_get("NVSNAP_GPUSHARE_DEBUG"))
+        if (strcmp(own, ours) && getenv("NVSNAP_GPUSHARE_DEBUG"))
             logf_("NCCL_IBVERBS_LIB=%s is the workload's own: NCCL keeps it, not %s", own, ours);
         return;
     }
     if (setenv("NCCL_IBVERBS_LIB", ours, 0))
         logf_("cannot set NCCL_IBVERBS_LIB=%s (%s): NCCL keeps the system's verbs", ours, strerror(errno));
-}
-
-__attribute__((constructor)) static void ibv_default_lib(void)
-{
-    ibv_default_apply();
-}
-
-/* Every other name, and every call after the first, goes straight on to
- * glibc's (a tail call). */
-char *getenv(const char *name)
-{
-    if (!__atomic_load_n(&ibv_default_done, __ATOMIC_ACQUIRE) && name[0] == 'N' && !strcmp(name, "NCCL_IBVERBS_LIB")) {
-        int saved = errno;
-        ibv_default_apply();
-        errno = saved;
-    }
-    getenv_fn f = glibc_getenv();
-    if (!f) return environ_value(name);
-    return f(name);
 }
 
 /* ── NCCL's verbs library, for an NCCL without NCCL_IBVERBS_LIB ────────

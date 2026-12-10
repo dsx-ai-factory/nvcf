@@ -425,17 +425,21 @@ such a pod. So every pod under the library, unless annotated
 Unannotated, the webhook sets the path in `NVSNAP_IBV_LIB`, not in
 `NCCL_IBVERBS_LIB`: a pod's env replaces a variable its image sets, and
 admission cannot read the image's. The preload library makes it
-`NCCL_IBVERBS_LIB`, only in a process that has none (`gpushare.c`,
-`ibv_default_apply`), before anything in the process can read it with
-`getenv`: on the first `getenv("NCCL_IBVERBS_LIB")`, which may come from a
-constructor of a library the program links (ld.so runs those before a
-preloaded library's own constructor; a constructor priority orders only
-within one object), or else in the library's constructor, before `main`.
-Code that reads `environ` directly or calls `secure_getenv` before that
-constructor, or an object loaded `RTLD_DEEPBIND`, does not see the default.
-A value the image sets wins: NCCL keeps
+`NCCL_IBVERBS_LIB` before `main`, only in a process that has none
+(`gpushare.c`, `ibv_default_lib`), so a value the image sets wins: NCCL keeps
 that library, and the capture preflight refuses a process whose NCCL then
-holds RDMA devices, naming the library. nvsnap does not chain
+holds RDMA devices, naming the library. The default is set in the library's
+constructor, which ld.so runs after the constructors of the program's own
+libraries (`DT_NEEDED`, and theirs): a constructor priority orders only
+within one object. So a library the program links whose constructor reads
+`NCCL_IBVERBS_LIB` (for example, one that runs NCCL's provider lookup at
+load) does not see the default and gets the system's verbs; a capture of a
+process whose NCCL then holds RDMA devices is refused, as for an image's
+own library. NCCL itself looks the variable up when it initializes its
+network (first unique ID or communicator), normally after `main`, and sees
+the default; so does a library loaded later with `dlopen`
+(Python extension modules). The test `test_ibv_default_lib.py` keeps this
+case as an expected failure. nvsnap does not chain
 `libnvsnap_ibv.so` over the image's library: an NCCL older than 2.30.7 never
 loads it, so chaining would put a library under NCCL that NCCL did not use,
 and `libnvsnap_ibv.so` is tested only over the verbs NCCL would load. The
@@ -607,6 +611,23 @@ would fail on it and roll the workload back. The check stays at the pause,
 before any rank releases: a refusal at `release`, with other ranks already
 released, would leave shared GPU memory and other nodes to a harder
 rollback.
+
+#### Later: the default before every constructor
+
+Not built. The limit above (a linked library's constructor runs before the
+default is set) could be closed by having the preload library export
+`getenv` and set the default on the first `getenv("NCCL_IBVERBS_LIB")`,
+then hand every call to glibc's. A host prototype passed the dependency case.
+Blast radius: `getenv` is called by every process in every pod that loads
+the library, so a fault in the wrapper (the lookup of glibc's `getenv`, its
+`errno` and `dlerror` side effects, a second thread asking while the default
+is set) reaches workloads that never use NCCL. It would still miss code that
+reads `environ` directly or calls `secure_getenv` before the constructor, and
+objects loaded `RTLD_DEEPBIND`. Interposing a new symbol needs its own
+adversarial review (AGENTS.md, invariant 13), so it is left for a separate
+change. The other choice, the webhook setting `NCCL_IBVERBS_LIB` only when the
+image's config sets none, needs a registry client and pull credentials in
+admission, which has a 5 s timeout.
 
 ## Requirements and limits
 
