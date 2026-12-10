@@ -1434,6 +1434,34 @@ static int rdma_files(int *open, int *mapped, int nccl)
 /* Hold launches, drain GPU work, and check that "release" can drop every
  * shared mapping. Separate from "release" so that a busy or refusing
  * process leaves every process's mappings untouched. */
+/* Memory exported as a fabric handle that "release" does not save and
+ * free (xd_probe: what it saves comes back new at "load") is replaced at
+ * "load" before it is exported again (see replace_alloc). One "release"
+ * cannot save (device memory no GPU has access to) or "load" cannot
+ * replace (mapped at two addresses, or host memory no GPU maps) would fail
+ * after the workload has stopped. So "quiesce" refuses it, and "release"
+ * asks again before it changes anything: the app may map memory in
+ * between (mu held; the reason in reply, else reply is left empty). */
+static void fabric_refusal(char *reply, size_t n)
+{
+    for (int i = 0; !reply[0] && i < n_fexps; i++) {
+        int k = fexp_lmap(i), save = 0;
+        if (k < 0) continue;
+        struct xdrop x;
+        char why[96];
+        CUresult e = xd_probe(k, &x, &save);
+        if (e != CUDA_SUCCESS)
+            snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu): %s",
+                     (unsigned long long)lmaps[k].va, fexps[i].id, errstr(e));
+        else if (save && x.prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE && !x.na)
+            snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu) cannot be saved at release: "
+                     "no GPU has access to it", (unsigned long long)lmaps[k].va, fexps[i].id);
+        else if (!save && replace_check(k, NULL, why, sizeof(why)) != CUDA_SUCCESS)
+            snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu) cannot be exported again "
+                     "at load: %s", (unsigned long long)lmaps[k].va, fexps[i].id, why);
+    }
+}
+
 static void do_quiesce(char *reply, size_t n)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
@@ -1494,25 +1522,7 @@ static void do_quiesce(char *reply, size_t n)
                      "node, and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session re-imports it"
                      : "err multicast import of handle %llu has no known creator",
                      (unsigned long long)mcs[i].app_h);
-    /* Memory exported as a fabric handle that "release" does not save and
-     * free (xd_probe: what it saves comes back new at "load") is replaced at
-     * "load" before it is exported again (see replace_alloc). One it cannot
-     * replace (mapped at two addresses, or host memory no GPU maps) would
-     * fail that "load" after the workload has stopped: refuse it here
-     * instead, as "release" and "load" will decide. */
-    for (int i = 0; !reply[0] && i < n_fexps; i++) {
-        int k = fexp_lmap(i), save = 0;
-        if (k < 0) continue;
-        struct xdrop x;
-        char why[96];
-        CUresult e = xd_probe(k, &x, &save);
-        if (e != CUDA_SUCCESS)
-            snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu): %s",
-                     (unsigned long long)lmaps[k].va, fexps[i].id, errstr(e));
-        else if (!save && replace_check(k, NULL, why, sizeof(why)) != CUDA_SUCCESS)
-            snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu) cannot be exported again "
-                     "at load: %s", (unsigned long long)lmaps[k].va, fexps[i].id, why);
-    }
+    if (!reply[0]) fabric_refusal(reply, n);
     for (int i = 0; !reply[0] && i < n_mcbinds; i++) {
         struct mcbind *b = &mcbinds[i];
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
@@ -1597,6 +1607,20 @@ static void do_release(char *reply, size_t n, const char *args)
     if (refuse_doomed(reply, n)) return;
     if (!gated) {
         snprintf(reply, n, "err not quiesced");
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    /* As at "quiesce", on the layout this release would save: nothing is
+     * changed yet, and the tool's rollback runs "load" (see do_load). */
+    reply[0] = 0;
+    fabric_refusal(reply, n);
+    if (reply[0]) {
+        /* After the fence, as for a busy state lock above. */
+        if (ibv_fenced_here && !ibv_doomed_here) {
+            if (ibv.doom_if_fenced) ibv.doom_if_fenced();
+            ibv_doomed_here = 1;
+            logf_("release: %s after the fence: this process cannot run again", reply);
+        }
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -1876,8 +1900,12 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         /* A fabric handle exported again for memory created before the
          * checkpoint does not import (INVALID_VALUE): replace the memory
          * first (see replace_alloc). Multicast objects are re-created. */
+        /* One it cannot replace was refused at "quiesce" and "release": here
+         * it is a rollback before anything was dropped, and the memory
+         * exports as it is (export_id replaces it if the driver says so). */
         int k = fexp_lmap(i);
-        if (k >= 0 && !lmaps[k].fresh && (r = replace_alloc(k)) != CUDA_SUCCESS) {
+        if (k >= 0 && !lmaps[k].fresh && replace_check(k, NULL, NULL, 0) == CUDA_SUCCESS &&
+            (r = replace_alloc(k)) != CUDA_SUCCESS) {
             snprintf(reply, n, "err replace fabric id %llu: %s", fexps[i].id, errstr(r));
             break;
         }
@@ -2226,7 +2254,16 @@ static CUresult replace_check(int k, CUmemAllocationProp *p, char *why, size_t n
         if (why) snprintf(why, n, "not device memory");
         return CUDA_ERROR_NOT_SUPPORTED;
     }
-    return CUDA_SUCCESS;
+    int ndev = 0;
+    CU(cuDeviceGetCount, &ndev);
+    for (int d = 0; d < ndev && d < MAX_DEV; d++) {  /* its contents are copied from the mapping */
+        CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
+        unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+        if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
+            return CUDA_SUCCESS;
+    }
+    if (why) snprintf(why, n, "no GPU has access to it");
+    return CUDA_ERROR_NOT_SUPPORTED;
 }
 
 /* Driver 610 will not export an allocation of 512 MiB or more that a

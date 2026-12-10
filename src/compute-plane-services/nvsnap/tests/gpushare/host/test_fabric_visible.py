@@ -24,9 +24,12 @@ that would change them. The test checks that
   * "quiesce" refuses memory exported as a fabric handle that "load" could
     not export again: an allocation mapped at more than one address, which
     replace_alloc does not replace (NOT_SUPPORTED), or host memory no GPU
-    maps, which "release" does not save either. The reply names that
-    cause and is not "busy"; the gates open again and the memory is neither
-    unmapped, released nor changed. Memory exported as a fabric handle and
+    maps, which "release" does not save either, or device memory no GPU
+    has access to, which "release" cannot copy. The reply names that cause
+    and is not "busy"; the gates open again and the memory is neither
+    unmapped, released nor changed. "release" checks again before it
+    changes anything: an alias the app maps after "quiesce" is refused
+    there, and the rollback's "load" exports the memory as it is. Memory exported as a fabric handle and
     mapped once quiesces;
   * a process with no fabric use quiesces as before.
 
@@ -112,11 +115,13 @@ CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *h, void *va)
         if (stub_va[i] && stub_va[i] == (CUdeviceptr)va) { *h = i; stub_retains++; return 0; }
     return CUDA_ERROR_INVALID_VALUE;
 }
-/* No GPU is granted access to anything. */
+/* GPUs have read-write access to every mapping, unless STUB_NOACCESS is
+ * set; host locations never do. */
 CUresult cuMemGetAccess(unsigned long long *f, const CUmemLocation *l, CUdeviceptr va)
 {
-    (void)l; (void)va;
-    *f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+    (void)va;
+    *f = l->type == CU_MEM_LOCATION_TYPE_DEVICE && !getenv("STUB_NOACCESS") ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+                                                                            : CU_MEM_ACCESS_FLAGS_PROT_NONE;
     return 0;
 }
 CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
@@ -221,6 +226,22 @@ int main(int argc, char **argv)
         }
         return 0;
     }
+    if (!strcmp(c, "late_alias")) {
+        /* Mapped a second time after "quiesce", before "release"; the
+         * tool then rolls back with "load". */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+        CUmemFabricHandle fh;
+        printf("export=%d\n", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        quiesce();
+        if (w_map(0x20000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
+        char rep[512];
+        do_release(rep, sizeof(rep), NULL);
+        printf("release=%s\n", rep[0] ? rep : "ok");
+        untouched(1);
+        do_load(rep, sizeof(rep), NULL);
+        printf("load=%s\n", rep);
+        return 0;
+    }
     if (!strcmp(c, "import")) {
         CUmemFabricHandle fh;
         memset(&fh, 0x7e, sizeof(fh));
@@ -256,17 +277,20 @@ class FabricVisible(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def probe(self, case, fabric=None):
-        env = {k: v for k, v in os.environ.items() if k != "NVSNAP_GPUSHARE_FABRIC"}
+    def probe(self, case, fabric=None, noaccess=False):
+        env = {k: v for k, v in os.environ.items() if k not in ("NVSNAP_GPUSHARE_FABRIC", "STUB_NOACCESS")}
         if fabric is not None:
             env["NVSNAP_GPUSHARE_FABRIC"] = fabric
+        if noaccess:
+            env["STUB_NOACCESS"] = "1"
         p = subprocess.run([os.path.join(self.tmp, "probe"), case], capture_output=True, text=True, timeout=60,
                            env=env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         out = {}
         for line in p.stdout.splitlines():
-            if line.startswith("quiesce="):
-                out["quiesce"] = line[len("quiesce="):]
+            key = line.split("=", 1)[0]
+            if key in ("quiesce", "release", "load"):
+                out[key] = line[len(key) + 1:]
                 continue
             out.update(kv.split("=", 1) for kv in line.split() if "=" in kv)
         out["log"] = p.stderr
@@ -321,7 +345,7 @@ class FabricVisible(unittest.TestCase):
 
     def test_unsaved_host_fabric_export_refused_at_quiesce(self):
         for fabric in (None, "1"):
-            out = self.probe("hostnuma", fabric)
+            out = self.probe("hostnuma", fabric, noaccess=True)
             q = out["quiesce"]
             self.assertEqual(out["export"], "0", out)
             self.assertEqual(out["replace"], "801", "load cannot replace it (NOT_SUPPORTED): %s" % out)
@@ -330,6 +354,25 @@ class FabricVisible(unittest.TestCase):
             self.assertEqual(out["gates_closed"], "0", "a refused quiesce must let the app run on")
             self.assertEqual((out["untouched"], out["unmaps"], out["releases"], out["creates"]),
                              ("1", "0", "0", "1"), out)
+
+    def test_fabric_export_no_gpu_can_access_refused_at_quiesce(self):
+        for fabric in (None, "1"):
+            out = self.probe("export", fabric, noaccess=True)
+            q = out["quiesce"]
+            self.assertTrue(q.startswith("err fabric handle export of allocation "), out)
+            self.assertIn("no GPU has access to it", q)
+            self.assertEqual(out["gates_closed"], "0", "a refused quiesce must let the app run on")
+            self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"), out)
+
+    def test_alias_mapped_after_quiesce_refused_at_release_and_rolls_back(self):
+        out = self.probe("late_alias")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        r = out["release"]
+        self.assertTrue(r.startswith("err fabric handle export of allocation "), out)
+        self.assertIn("mapped at 2 addresses", r)
+        self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"),
+                         "a refused release must change nothing: %s" % out)
+        self.assertTrue(out["load"].startswith("ok loaded"), "the rollback's load must succeed: %s" % out)
 
     def test_singly_mapped_fabric_export_quiesces(self):
         for fabric in (None, "1"):
