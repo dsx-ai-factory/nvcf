@@ -26,7 +26,9 @@ SYNC_MS and counts its calls. The test checks that
   * synchronous allocations (cuMemAlloc, cuMemCreate) wait at the memory
     gate, so the memory "plan" measured after "quiesce" still holds at
     "release"; so do cuMemMap, cuMemUnmap and cuMemRetainAllocationHandle,
-    which change which allocations "release" may drop;
+    which change which allocations "release" may drop; and a call already
+    past the memory gate when "quiesce" starts finishes (it takes the state
+    lock, which quiesce does not hold while it drains the gates);
   * "plan" counts each physical allocation once, and only when "release"
     drops every live mapping of it and every reference to it: an alias
     mapped at a second address through a retained handle keeps the backing
@@ -171,6 +173,11 @@ PROBE = r"""
 /* Runs once, on the next lock of gate_mu: what another thread did just
  * before the lock was taken. */
 static void (*on_gate_lock)(void);
+/* Set on a thread whose next lock of the state lock (mu) first waits for
+ * mu_lock_after (see mapquiesce). */
+static __thread int probe_mu_wait;
+static int (*mu_lock_after)(void);
+static int probe_at_mu;
 static int probe_lock(pthread_mutex_t *m);
 #define pthread_mutex_lock(m) probe_lock(m)
 /* FAIL_PIDFD: pidfd_open fails (EMFILE), so no lease can be taken. */
@@ -196,6 +203,11 @@ static int probe_lock(pthread_mutex_t *m)
 {
     void (*f)(void) = m == &gate_mu ? on_gate_lock : NULL;
     if (f) on_gate_lock = NULL, f();
+    if (m == &mu && probe_mu_wait) {
+        probe_mu_wait = 0;
+        __atomic_store_n(&probe_at_mu, 1, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 5000 && !mu_lock_after(); i++) usleep(1000);
+    }
     return pthread_mutex_lock(m);
 }
 /* What gate_enter does for a held launch let through by "step". */
@@ -291,6 +303,18 @@ static void *ctl_retainer(void *arg)
     return NULL;
 }
 static void *mapper(void *arg) { (void)w_map(0x200000, 2 << 20, 0, 7, 0); return arg; }
+/* An app thread's cuMemMap that is past the memory gate and reaches for the
+ * state lock only once "quiesce" has started closing the gates. */
+static int quiesce_closing(void) { return __atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST); }
+static int gated_map_done;
+static void *gated_mapper(void *arg)
+{
+    probe_mu_wait = 1;
+    mu_lock_after = quiesce_closing;
+    (void)w_map(0x200000, 2 << 20, 0, 7, 0);
+    __atomic_store_n(&gated_map_done, 1, __ATOMIC_SEQ_CST);
+    return arg;
+}
 static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
 static void *retainer(void *arg)
 {
@@ -621,6 +645,33 @@ int main(int argc, char **argv)
         gate_open();
         for (int i = 0; i < 3; i++) pthread_join(t[i], NULL);
         printf("mapped_after_open=%d\n", stub_maps);
+        printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "mapquiesce")) {
+        /* A cuMemMap enters the memory gate, then "quiesce" starts before
+         * the map takes the state lock. Quiesce must let it finish (it
+         * changes what "plan" counts) and then quiesce, not wait for it
+         * while holding the lock it needs. */
+        stub_map_ok = 1;
+        pthread_t t;
+        pthread_create(&t, NULL, gated_mapper, NULL);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&probe_at_mu, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        printf("in_gate=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        do_quiesce(rep, sizeof(rep));
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+        /* The map's bookkeeping is in before quiesce answers. */
+        pthread_mutex_lock(&mu);
+        int mapped = lmap_at(0x200000) >= 0;
+        pthread_mutex_unlock(&mu);
+        printf("quiesce=%s\n", rep[0] == 'o' ? "ok" : "busy");
+        printf("quiesce_ms=%ld map_done=%d map_recorded=%d closed=%d:%d\n", ms,
+               __atomic_load_n(&gated_map_done, __ATOMIC_SEQ_CST), mapped, closed(&lgate), closed(&mgate));
+        gate_open();
+        pthread_join(t, NULL);
         printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
         return 0;
     }
@@ -1119,6 +1170,19 @@ class GateSync(unittest.TestCase):
                          "the memory plan no longer holds")
         self.assertEqual(out["mapped_after_open"], "3", out)
         self.assertEqual(out["inflight_after"], "0", "a mapping call left the memory gate held")
+
+    def test_quiesce_lets_a_map_already_in_the_memory_gate_finish(self):
+        # The map entered the memory gate, then quiesce started: quiesce must
+        # not hold the state lock the map needs while it waits for the map.
+        out = self.probe("mapquiesce")
+        self.assertEqual(out["in_gate"], "1", out)
+        self.assertEqual(out["quiesce"], "ok",
+                         "quiesce waited for a map in the memory gate while holding the lock it needs: %s" % out)
+        self.assertLess(int(out["quiesce_ms"]), 1500, out)
+        self.assertEqual((out["map_done"], out["map_recorded"]), ("1", "1"),
+                         "quiesce answered before the map in the memory gate was recorded: %s" % out)
+        self.assertEqual(out["closed"], "1:1", out)
+        self.assertEqual(out["inflight_after"], "0", out)
 
     def test_plan_counts_only_what_release_frees(self):
         out = self.probe("plan")

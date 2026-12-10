@@ -1499,12 +1499,18 @@ static void do_quiesce(char *reply, size_t n)
     lgate.closed = 1;
     lgate.pass = mgate.pass = 0;
     pthread_mutex_unlock(&gate_mu);
-    if (gate_close(&lgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0 ||
-        gate_close(&mgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0) {
+    /* Drain without the state lock: a call already past the memory gate
+     * (w_map, w_alloc, ...) takes it, and gate_close waits for that call.
+     * Only this thread runs commands, so nothing else opens the gates or
+     * steps a launch meanwhile; what the calls draining now change is read
+     * below, once the lock is taken again with both gates closed. */
+    pthread_mutex_unlock(&mu);
+    int busy = gate_close(&lgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0 ||
+               gate_close(&mgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0;
+    if (busy || lock_ctl()) {
         if (holding) hold_launches();
         else gate_open();
-        snprintf(reply, n, "err busy (GPU work did not drain)");
-        pthread_mutex_unlock(&mu);
+        snprintf(reply, n, busy ? "err busy (GPU work did not drain)" : "err busy (state lock)");
         return;
     }
     reply[0] = 0;
