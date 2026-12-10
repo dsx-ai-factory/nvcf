@@ -217,6 +217,10 @@ pod is running but not ready. The agent found an nvsnap data directory on the co
 filesystem separate from the kubelet's, and runs nothing: its node's pods are not captured or restored, and the webhook
 Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
 
+- **Seen without a running agent:** a blocked agent runs nothing, but it logs the refusal at error at startup, serves
+  `nvsnap_agent_data_fs_check` on its `/metrics`, and records a Warning event `NvsnapDataOnImageFS` on its node
+  (`kubectl get events -n default --field-selector reason=NvsnapDataOnImageFS`, or `kubectl describe node <node>`).
+  `on_image_fs_allowed` and `unknown_allowed` mean the agent runs only because of `agent.allowDataOnImageFs`.
 - **Why:** `kubectl -n nvsnap-system logs <agent> | grep data-fs` gives the data directories, the image storage and the
   kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/health`, gives the
   reason.
@@ -228,6 +232,9 @@ Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
   a separate image filesystem; check the layout ([Before choosing agent.dataRoot](INSTALL.md#before-choosing-agentdataroot-required-per-cluster)).
 - **`unknown`:** a data directory or the image storage could not be read; the log names it.
 - **Dev setup only:** `agent.allowDataOnImageFs=true` lets the agent run anyway.
+- **After moving `agent.dataRoot` (or the checkpoint directory):** every existing capture record restores cold once,
+  because its checkpoint is at the old path. The old directories are left behind, not migrated, and hold their full
+  size on the old filesystem until `scripts/nvsnap-data-cleanup.sh` frees them ([Moving data](INSTALL.md#moving-data)).
 ## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)
 
 On a cluster whose RDMA NICs are a device-plugin resource (for example `nvidia.com/mlnxnics`, 4 per node), a rails

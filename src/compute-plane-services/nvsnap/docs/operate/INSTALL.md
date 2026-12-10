@@ -246,6 +246,14 @@ node whose agent is not yet upgraded, and the reverse; such a restore finds
 no checkpoint at the path it mounts and starts cold. Expect cold starts until
 the roll ends.
 
+The old data is **left behind**, not migrated and not removed by the agent or
+the chart: the old directories keep their full size on their filesystem (often
+hundreds of GB per node, one checkpoint per captured workload plus caches)
+until the cleanup below frees them. Measure it per node before and after with
+`du -sh` on each old directory (through the same node shell). The same holds
+for a later change of `agent.dataRoot` or of a per-path key: existing capture
+records restore cold once, and the previous directory stays until cleaned.
+
 After every agent runs at the new paths, free the old directories node by
 node with `scripts/nvsnap-data-cleanup.sh`. It accepts only nvsnap data
 directories (named `nvsnap-*`, or `<dataRoot>/checkpoints` and its

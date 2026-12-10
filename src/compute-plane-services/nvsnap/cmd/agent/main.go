@@ -31,6 +31,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
 )
@@ -431,6 +433,7 @@ func main() {
 	if !verdict.Ready {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
+		recordDataFSBlocked(ctx, verdict, log.WithField("subsys", "data-fs"))
 		if err := agent.ServeDataFSBlocked(ctx, config.ListenAddr, verdict); err != nil {
 			log.WithError(err).Fatal("data filesystem guard: serving probes failed")
 		}
@@ -457,6 +460,29 @@ func main() {
 	if err := a.Run(ctx); err != nil {
 		log.WithError(err).Fatal("Agent failed")
 	}
+}
+
+// recordDataFSBlocked records the guard's refusal as a Warning Event on the
+// node (agent.RecordDataFSBlockedEvent), best effort: a failure is logged
+// and the agent still serves its probes and /metrics.
+func recordDataFSBlocked(ctx context.Context, v agent.DataFSVerdict, log logrus.FieldLogger) {
+	cfg, err := rest.InClusterConfig()
+	if err != nil {
+		log.WithError(err).Warn("data filesystem guard: no in-cluster config; node event not recorded")
+		return
+	}
+	kc, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		log.WithError(err).Warn("data filesystem guard: no Kubernetes client; node event not recorded")
+		return
+	}
+	ectx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := agent.RecordDataFSBlockedEvent(ectx, kc, os.Getenv("NODE_NAME"), v); err != nil {
+		log.WithError(err).Warn("data filesystem guard: node event not recorded")
+		return
+	}
+	log.Info("data filesystem guard: recorded Warning event NvsnapDataOnImageFS on the node")
 }
 
 // dataFSEnv is the data filesystem guard's settings from the environment,
