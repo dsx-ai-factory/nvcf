@@ -4,6 +4,8 @@
 package modelcache
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -31,7 +33,7 @@ func TestLinkFromASiblingSharesItsFilesAndSeeds(t *testing.T) {
 	before, err := s.Usage()
 	must(t, err)
 	sgen, sm, _ := s.Latest("kworker")
-	gen, err := s.Link("kfrontend", sgen, sm)
+	gen, err := s.Link("kfrontend", sgen, sm, Limits{})
 	must(t, err)
 	if g, _, ok := s.Latest("kfrontend"); !ok || g != gen {
 		t.Fatalf("no generation of the linked key: %q %v", g, ok)
@@ -66,7 +68,7 @@ func TestLinkRefusesASiblingThatDoesNotMatchItsManifest(t *testing.T) {
 	harvest(t, s, "kworker", modelTree(t))
 	sgen, sm, _ := s.Latest("kworker")
 	must(t, os.Truncate(filepath.Join(sgen, TreeDir, "m/weights/w-0001.safetensors"), 10))
-	if _, err := s.Link("kfrontend", sgen, sm); !errors.Is(err, ErrCorrupt) {
+	if _, err := s.Link("kfrontend", sgen, sm, Limits{}); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("link = %v, want ErrCorrupt", err)
 	}
 	if _, _, ok := s.Latest("kfrontend"); ok {
@@ -90,7 +92,7 @@ func TestSeedFromALinkedGenerationRefusesChangedBytes(t *testing.T) {
 	f := filepath.Join(sgen, TreeDir, "m/config.json")
 	must(t, os.Chmod(f, 0o644))
 	must(t, os.WriteFile(f, []byte(`{"a":2}`), 0o644))
-	gen, err := s.Link("kfrontend", sgen, sm)
+	gen, err := s.Link("kfrontend", sgen, sm, Limits{})
 	must(t, err)
 	if err := Seed(gen, sm, t.TempDir()); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("seed = %v, want ErrCorrupt", err)
@@ -134,13 +136,17 @@ func TestContentDigest(t *testing.T) {
 	src := modelTree(t)
 	must(t, os.Chtimes(filepath.Join(src, "m/config.json"), oldTime, oldTime))
 	harvest(t, s, "kb", src)
-	small := modelTree(t)
-	must(t, os.Remove(filepath.Join(small, "m/weights/w-0001.safetensors")))
-	must(t, os.Remove(filepath.Join(small, "m/latest")))
-	harvest(t, s, "kc", small)
 	_, ma, _ := s.Latest("ka")
 	_, mb, _ := s.Latest("kb")
-	_, mc, _ := s.Latest("kc")
+	// A tree without a weight file is not kept (the completeness rule),
+	// so its manifest is made from ma's.
+	mc := ma
+	mc.Entries = nil
+	for _, e := range ma.Entries {
+		if e.Path != "m/weights/w-0001.safetensors" {
+			mc.Entries = append(mc.Entries, e)
+		}
+	}
 	if ContentDigest(ma) != ContentDigest(mb) {
 		t.Fatal("an mtime changed the content digest")
 	}
@@ -181,7 +187,7 @@ func TestUsageCountsAHardLinkOnce(t *testing.T) {
 	one, err := s.Usage()
 	must(t, err)
 	gen, m, _ := s.Latest("ka")
-	_, err = s.Link("kb", gen, m)
+	_, err = s.Link("kb", gen, m, Limits{})
 	must(t, err)
 	two, err := s.Usage()
 	must(t, err)
@@ -217,4 +223,81 @@ func TestTreeMatches(t *testing.T) {
 			t.Errorf("%s: %v (%v), want %v", name, got, err, tc.want)
 		}
 	}
+}
+
+// Link does not take the sibling's verdict. With CompleteOnly it publishes
+// only a tree the rule proves complete: an unjudged tree (no index, no
+// safetensors file) is refused. Without it, the tree is judged for the
+// linking key: an unjudged tree is refused for a key whose download
+// varies by pod. A manifest that claims complete for a tree the rule
+// calls incomplete is refused either way.
+func TestLinkJudgesTheTreeAgainForTheLinkingKey(t *testing.T) {
+	unjudged := func(t *testing.T) string {
+		src := t.TempDir()
+		must(t, os.MkdirAll(filepath.Join(src, "m"), 0o755))
+		must(t, os.WriteFile(filepath.Join(src, "m/tokenizer.json"), []byte("{}"), 0o644))
+		return src
+	}
+	noAttempt := func(t *testing.T, s *Store, key string) {
+		t.Helper()
+		if _, _, ok := s.Latest(key); ok {
+			t.Fatal("a generation was published")
+		}
+		ents, _ := os.ReadDir(s.KeyDir(key))
+		for _, e := range ents {
+			if strings.HasPrefix(e.Name(), AttemptPrefix) {
+				t.Fatalf("attempt left: %s", e.Name())
+			}
+		}
+	}
+	t.Run("complete only refuses an unjudged tree", func(t *testing.T) {
+		s := &Store{Root: t.TempDir()}
+		harvest(t, s, "kfe", unjudged(t))
+		sgen, sm, _ := s.Latest("kfe")
+		if !sm.Unjudged {
+			t.Fatal("fixture: the tree should be unjudged")
+		}
+		if _, err := s.Link("kworker", sgen, sm, Limits{CompleteOnly: true}); !errors.Is(err, ErrIncomplete) {
+			t.Fatalf("link = %v, want ErrIncomplete", err)
+		}
+		noAttempt(t, s, "kworker")
+	})
+	t.Run("varies by pod refuses an unjudged tree", func(t *testing.T) {
+		s := &Store{Root: t.TempDir()}
+		harvest(t, s, "kfe", unjudged(t))
+		sgen, sm, _ := s.Latest("kfe")
+		if _, err := s.Link("kworker", sgen, sm, Limits{VariesByPod: true}); !errors.Is(err, ErrVariesByPod) {
+			t.Fatalf("link = %v, want ErrVariesByPod", err)
+		}
+		noAttempt(t, s, "kworker")
+	})
+	t.Run("a manifest's claim is not taken", func(t *testing.T) {
+		s := &Store{Root: t.TempDir()}
+		harvest(t, s, "kfe", modelTree(t))
+		sgen, sm, _ := s.Latest("kfe")
+		// An index naming a shard the tree lacks, recorded as complete.
+		ix := []byte(`{"weight_map":{"a":"missing.safetensors"}}`)
+		must(t, os.WriteFile(filepath.Join(sgen, TreeDir, "m/model.safetensors.index.json"), ix, 0o644))
+		sum := sha256.Sum256(ix)
+		sm.Entries = append(sm.Entries, Entry{Path: "m/model.safetensors.index.json", Type: TypeFile, Mode: 0o644,
+			Size: int64(len(ix)), SHA256: hex.EncodeToString(sum[:])})
+		sm.Bytes += int64(len(ix))
+		sm.Complete, sm.Unjudged = true, false
+		if _, err := s.Link("kworker", sgen, sm, Limits{}); !errors.Is(err, ErrIncomplete) {
+			t.Fatalf("link = %v, want ErrIncomplete", err)
+		}
+		noAttempt(t, s, "kworker")
+	})
+	t.Run("a complete tree is linked and recorded complete", func(t *testing.T) {
+		s := &Store{Root: t.TempDir()}
+		harvest(t, s, "kfe", modelTree(t))
+		sgen, sm, _ := s.Latest("kfe")
+		gen, err := s.Link("kworker", sgen, sm, Limits{VariesByPod: true, CompleteOnly: true})
+		must(t, err)
+		m, err := ReadManifest(gen)
+		must(t, err)
+		if !m.Complete || m.Unjudged {
+			t.Fatalf("linked verdict complete=%v unjudged=%v", m.Complete, m.Unjudged)
+		}
+	})
 }

@@ -30,7 +30,14 @@ import (
 //     (modelcache.ContentDigest): a metadata-only download beside a full
 //     one leaves no way to tell which the pod's recipe makes;
 //   - any user can read the tree (modelcache.WorldReadable): it was
-//     written by another recipe, perhaps as another user.
+//     written by another recipe, perhaps as another user;
+//   - before the pod's own download has run, the completeness rule proves
+//     the sibling's tree complete (modelcache.Complete). A tree the rule
+//     cannot judge (a frontend's tokenizer-only download) says nothing of
+//     what this key's recipe writes, and could hand a worker a tree
+//     without its weights. After the download, a sibling is linked only
+//     when it holds exactly the pod's own tree, which harvest has already
+//     judged for this key.
 
 // recordFamily records d's family for its key once the key has a
 // generation, so the key can serve as a sibling.
@@ -104,11 +111,18 @@ func (c *nodeModelCache) linkHeld(ctx context.Context, d webhook.ModelCacheDownl
 	if _, _, have := c.store.Latest(d.Key); have {
 		return true
 	}
+	if match == nil && !m.Complete {
+		log.WithField("sibling", src).Info("model cache: the sibling's tree is not proven complete; not linking")
+		metrics.CountModelCacheOp("link", "skipped")
+		return false
+	}
 	if match != nil && !match(m) {
 		return false
 	}
 	start := time.Now()
-	out, err := c.store.Link(d.Key, gen, m)
+	// Without match, only a complete tree; with it, the tree is the pod's
+	// own download, judged for d's key as a harvest would.
+	out, err := c.store.Link(d.Key, gen, m, modelcache.Limits{VariesByPod: d.VariesByPod, CompleteOnly: match == nil})
 	if err != nil {
 		log.WithError(err).WithField("sibling", src).Warn("model cache: linking the sibling's copy failed")
 		metrics.CountModelCacheOp("link", "error")

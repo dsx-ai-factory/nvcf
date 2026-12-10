@@ -123,8 +123,11 @@ func WorldReadable(m Manifest) bool {
 // of generation gen (a sibling's), with gen's manifest m. Each linked
 // file must be the regular file of the size its entry records; content is
 // checked by every seed (Seed hashes each file as it copies). Directories
-// and symlinks are made anew. Any error leaves nothing.
-func (s *Store) Link(key, gen string, m Manifest) (string, error) {
+// and symlinks are made anew. The sibling's verdict is not taken: the
+// linked tree is judged again for key (lim.VariesByPod), and with
+// lim.CompleteOnly only a tree the rule proves complete is published
+// (ErrIncomplete, ErrVariesByPod otherwise). Any error leaves nothing.
+func (s *Store) Link(key, gen string, m Manifest, lim Limits) (string, error) {
 	if err := m.Check(Limits{}); err != nil {
 		return "", err
 	}
@@ -149,6 +152,15 @@ func (s *Store) Link(key, gen string, m Manifest) (string, error) {
 			a.abort()
 			return "", fmt.Errorf("%s: %w", e.Path, err)
 		}
+	}
+	m.Complete, m.Unjudged = false, false
+	if err := stamp(&m, dst, lim.VariesByPod); err != nil {
+		a.abort()
+		return "", err
+	}
+	if lim.CompleteOnly && !m.Complete {
+		a.abort()
+		return "", fmt.Errorf("%w: a sibling's tree the rule cannot judge proves nothing for another recipe", ErrIncomplete)
 	}
 	out, err := a.publish(m)
 	if err != nil {

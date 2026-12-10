@@ -244,19 +244,46 @@ It links only when all of these hold, and otherwise the pod downloads as before:
 - every sibling generation on the node holds the same content (`ContentDigest`: paths, types, sizes, sha256,
   link targets). A metadata-only download beside a full one leaves no way to tell which tree the pod's recipe
   makes;
-- any user can read the tree (`WorldReadable`): another recipe wrote it, perhaps as another user.
+- any user can read the tree (`WorldReadable`): another recipe wrote it, perhaps as another user;
+- before the pod's own download has run, the completeness rule proves the sibling's tree **complete**
+  (`modelcache.Complete`; `Limits.CompleteOnly`). An unjudged tree (no index and no `*.safetensors` file: a
+  frontend's tokenizer-only download, a single unindexed `.bin`) says nothing of what another recipe writes, so it
+  is never linked to a key whose download has not run: a worker would start without its weights. Incomplete trees
+  are never kept, so never a sibling. After the download, a sibling is linked only when it holds exactly the pod's
+  own tree, which harvest has already judged for the pod's key.
+
+`Store.Link` does not take the sibling's verdict: it judges the linked tree again for the linking key (its
+`VariesByPod`), as a fetch does, and publishes nothing the rule refuses
+(`TestModelCacheNeverLinksAWorkerToAnIncompleteSibling`, `TestLinkJudgesTheTreeAgainForTheLinkingKey`).
 
 Each linked file must be the regular file of its recorded size, and the seed checks its bytes. A linked file
 shares its inode with the sibling's, so `Usage` counts it once and evicting either key leaves the other whole. A
 key whose family a pending or running pod on the node uses is not evicted: that pod's key may share its files or
 be linked from it next.
 
+**Restore placeholders without GPUs.** A CPU pod's download init (a Dynamo frontend's) is wrapped only when the pod
+is a restore placeholder (`placeholderModelCachePatches`); a cold CPU pod is admitted as before
+(`TestColdPodWithoutGPUsIsLeftAsItWas`). On a node that holds its workers' copy, the placeholder's key is linked to
+it (above) and seeds, instead of downloading the model again.
+
+Assumptions, and how each is checked:
+
+| Assumption | Status | How to verify |
+|---|---|---|
+| A cold CPU pod's spec is unchanged by admission | verified (host test `TestColdPodWithoutGPUsIsLeftAsItWas`, this build) | `go test ./internal/webhook -run TestColdPodWithoutGPUs` |
+| A CPU restore placeholder's init is wrapped and mounts the cache | verified (host tests in `internal/webhook/cpu_model_cache_test.go`, this build) | `go test ./internal/webhook -run SeedsItsDownloadFromTheNodeCache` |
+| A sibling link serves only a tree the rule proves complete | verified (host test `TestModelCacheNeverLinksAWorkerToAnIncompleteSibling`, this build) | `go test ./internal/agent -run NeverLinks` |
+| A Dynamo frontend's download and its workers' resolve to one family (same tenant scope and `ShareKey`) | verified for the test fixtures only; unverified for the GLM vLLM and SGLang charts on a cluster | compare `modelcache.Family` of a frontend and a worker pod of one function (agent log `linked the key to a sibling's copy`) |
+| Real frontends download a sharded safetensors tree with an index (so the rule calls the workers' copy complete) | unverified | list the workers' cache generation's `MANIFEST` (`"complete":true`) on a node after a cold start |
+| The restore wait drops from ~10 min to the seed time | unverified (no cluster run of this build) | time the frontend placeholder's init on a restore with the workers' copy on the node |
+| Seeds clone on XFS with reflink or btrfs | unverified | `filefrag -v` on a seeded shard and its cache copy (shared extents) |
+
 ## 5. Failure handling
 
 | Failure | Result |
 |---|---|
 | Corrupt or missing cached file | The helper's copy fails its checksum; the pod downloads |
-| Sibling keys on the node hold different trees, or one not every user can read | No link; the pod downloads |
+| Sibling keys on the node hold different trees, one not every user can read, or one the rule does not prove complete | No link (`link skipped`); the pod downloads |
 | Peer serves bytes that do not match its manifest | The fetch is discarded; the next peer is tried; with none left, the key is not fetched again for 10 minutes |
 | Agent restarts during a fetch | The heartbeat goes stale; waiting inits download; the attempt is removed at the next start |
 | Download init fails | Nothing is harvested |

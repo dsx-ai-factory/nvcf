@@ -170,6 +170,12 @@ type Limits struct {
 	// the key (it reads the pod's identity). A tree the completeness rule
 	// cannot judge is then not kept.
 	VariesByPod bool
+	// CompleteOnly, for a Link, keeps only a tree the completeness rule
+	// proves complete, whatever VariesByPod says: a sibling's tree was
+	// written by another recipe, so a tree the rule cannot judge (a
+	// tokenizer-only download) says nothing of what this key's download
+	// writes.
+	CompleteOnly bool
 }
 
 // ErrWrittenAfter: the tree changed after the download finished.

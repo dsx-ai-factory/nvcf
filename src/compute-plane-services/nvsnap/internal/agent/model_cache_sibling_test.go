@@ -71,7 +71,24 @@ func cachedWorker(t *testing.T, n *mcNode, kube *fake.Clientset, name string, ui
 	return w
 }
 
-var modelFiles = map[string]string{"model/config.json": "{}", "model/w.bin": "weights"}
+// modelFiles is a sharded model the completeness rule proves complete
+// (its index names its one shard, which is there). The worker's download
+// varies by pod (NODE_NAME), so only such a tree is kept for its key, and
+// only such a tree is linked to a key whose download has not run.
+var modelFiles = map[string]string{
+	"model/config.json":                      "{}",
+	"model/model.safetensors.index.json":     `{"weight_map":{"a":"model-00001-of-00001.safetensors"}}`,
+	"model/model-00001-of-00001.safetensors": "weights",
+}
+
+const modelShard = "model/model-00001-of-00001.safetensors"
+
+func modelBytes() (n int) {
+	for _, b := range modelFiles {
+		n += len(b)
+	}
+	return n
+}
 
 func ino(t *testing.T, p string) uint64 {
 	t.Helper()
@@ -102,7 +119,7 @@ func TestModelCacheLinksAFrontendToItsWorkersCopy(t *testing.T) {
 		t.Fatal("the frontend's key has no generation: its init downloads the model again")
 	}
 	wgen, _, _ := a.c.store.Latest(keyOf(w))
-	if ino(t, filepath.Join(fgen, modelcache.TreeDir, "model/w.bin")) != ino(t, filepath.Join(wgen, modelcache.TreeDir, "model/w.bin")) {
+	if ino(t, filepath.Join(fgen, modelcache.TreeDir, modelShard)) != ino(t, filepath.Join(wgen, modelcache.TreeDir, modelShard)) {
 		t.Fatal("the frontend's generation is a second copy, not the worker's files")
 	}
 	if a.c.store.FamilyOf(keyOf(fe)) != familyOf(t, fe) {
@@ -117,8 +134,9 @@ func TestModelCacheDoesNotLinkAnUncertainSibling(t *testing.T) {
 		setup func(t *testing.T, a *mcNode, kube *fake.Clientset)
 		fe    func(t *testing.T) *corev1.Pod
 	}{
-		// Two siblings that hold different trees (one a metadata-only
-		// download): which the frontend's recipe makes cannot be told.
+		// Two siblings that hold different complete trees (another
+		// build of the shard): which the frontend's recipe makes cannot
+		// be told.
 		"siblings disagree": {
 			setup: func(t *testing.T, a *mcNode, kube *fake.Clientset) {
 				cachedWorker(t, a, kube, "w1", "uw1", modelFiles)
@@ -126,7 +144,12 @@ func TestModelCacheDoesNotLinkAnUncertainSibling(t *testing.T) {
 				p.Spec.InitContainers[0].Env = append(p.Spec.InitContainers[0].Env, corev1.EnvVar{Name: "NGC_MODEL_METADATA_ONLY", Value: "1"})
 				p = initDone(relabel(t, p), 0)
 				addPod(t, kube, p)
-				a.downloaded(t, p, map[string]string{"model/config.json": "{}"})
+				other := map[string]string{}
+				for k, v := range modelFiles {
+					other[k] = v
+				}
+				other[modelShard] = "other weights"
+				a.downloaded(t, p, other)
 				a.c.tick(context.Background())
 				mcEventually(t, "second harvest", func() bool { return a.has(keyOf(p)) })
 			},
@@ -139,7 +162,7 @@ func TestModelCacheDoesNotLinkAnUncertainSibling(t *testing.T) {
 				addPod(t, kube, w)
 				a.downloaded(t, w, modelFiles)
 				dir := filepath.Join(a.c.podsRoot, "uw", "volumes", "kubernetes.io~empty-dir", "ngc-models")
-				if err := os.Chmod(filepath.Join(dir, "model/w.bin"), 0o600); err != nil {
+				if err := os.Chmod(filepath.Join(dir, modelShard), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				a.downloaded(t, w, nil) // report the tree as it is now
@@ -210,7 +233,7 @@ func TestModelCacheLinksInsteadOfHarvestingASecondCopy(t *testing.T) {
 	mcEventually(t, "frontend key", func() bool { return a.has(keyOf(fe)) })
 	fgen, _, _ := a.c.store.Latest(keyOf(fe))
 	wgen, _, _ := a.c.store.Latest(keyOf(w))
-	if ino(t, filepath.Join(fgen, modelcache.TreeDir, "model/w.bin")) != ino(t, filepath.Join(wgen, modelcache.TreeDir, "model/w.bin")) {
+	if ino(t, filepath.Join(fgen, modelcache.TreeDir, modelShard)) != ino(t, filepath.Join(wgen, modelcache.TreeDir, modelShard)) {
 		t.Fatal("the frontend's download was harvested as a second copy")
 	}
 }
@@ -241,7 +264,7 @@ func TestModelCacheCountsEachInitsSourceAndBytes(t *testing.T) {
 	a.downloaded(t, w, modelFiles)
 	a.c.tick(context.Background())
 	mcEventually(t, "harvest", func() bool { return a.has(keyOf(w)) })
-	if get(metrics.ModelCacheSourceInits, m, "ngc")-n0 != 1 || get(metrics.ModelCacheSourceBytes, m, "ngc")-b0 != float64(len("{}")+len("weights")) {
+	if get(metrics.ModelCacheSourceInits, m, "ngc")-n0 != 1 || get(metrics.ModelCacheSourceBytes, m, "ngc")-b0 != float64(modelBytes()) {
 		t.Fatalf("ngc inits +%v bytes +%v", get(metrics.ModelCacheSourceInits, m, "ngc")-n0, get(metrics.ModelCacheSourceBytes, m, "ngc")-b0)
 	}
 	// A pod that seeded from this node's copy.
