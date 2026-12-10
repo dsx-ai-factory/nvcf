@@ -367,7 +367,8 @@ is a group record: a ConfigMap naming every member's checkpoint
    before any member restores. A restored process keeps the names it built
    from its namespace, and the captured instance still runs. The capture
    records every Service of its namespace (`nscapture.RecordedServices`,
-   record key `serviceRoutes`). The restore then writes the names
+   record key `namespaceServices`; a record without it restores only into
+   its own namespace). The restore then writes the names
    `<svc>.<captured ns>[.svc[.<domain>]]` into every restored pod's
    `/etc/hosts`, pointing at the same-named Service:
    - a Service with cluster addresses: at the counterpart's addresses, and

@@ -818,7 +818,7 @@ cannot serve again.
   startup and build Service names from (`backend.<namespace>.svc`); that
   name lives in process memory, which no restore rewrites, and in another
   namespace it would reach the captured instance, which still runs. So
-  the capture records every Service of its namespace (`serviceRoutes`:
+  the capture records every Service of its namespace (`namespaceServices`:
   `name=IP[/IP]` with each cluster address, a dual-stack Service's both,
   `name=None` for a headless one, `name=ExternalName` for an
   ExternalName one, `none` when there are none;
@@ -855,11 +855,12 @@ cannot serve again.
   (`TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks`,
   `TestCrossNamespaceServicesMoveEveryAddressFamily`,
   `TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods`). A
-  record without `serviceRoutes` (none, or the earlier cluster-address
-  `services` only) restores only into its own namespace, and is of an
-  older rule (`RecordRule` includes `serviceRoutes`), so its
-  configuration is captured again
-  (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`). Known
+  record without `namespaceServices` (none, the earlier cluster-address
+  `services` only, or the earlier `serviceRoutes`, which left ExternalName
+  Services out) restores only into its own namespace, and is of an older
+  rule (`RecordRule` includes `namespaceServices`), so its configuration
+  is captured again (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`,
+  `TestRecordFromBeforeExternalNameServicesRestoresOnlyIntoItsNamespace`). Known
   limits: a Service created after the attempt's second read (seconds
   before the dump) is not recorded; a name of a Service that does not
   exist at capture is not followed; a cluster address is as stable as its

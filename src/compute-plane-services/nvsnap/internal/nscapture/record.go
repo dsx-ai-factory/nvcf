@@ -214,9 +214,9 @@ const RegistrationsKey = "kubeRegistrations."
 // written under an older rule, whose configuration is captured again while
 // it has attempts left: before captures recorded their members' namespace
 // dependence (no "namespace"; it restores nowhere, Restorable), before
-// they recorded every Service of their namespace, headless and
-// dual-stack ones included (no ServicesKey; it restores only into its own
-// namespace), or with a
+// they recorded every Service of their namespace, headless, dual-stack
+// and ExternalName ones included (no ServicesKey; it restores only into
+// its own namespace), or with a
 // slot fingerprint of an older rule (FingerprintRule), which no pod
 // admitted now matches.
 func RecordedUnderOlderRule(d map[string]string) bool {
@@ -227,15 +227,18 @@ func RecordedUnderOlderRule(d map[string]string) bool {
 }
 
 // ServicesKey is the record data key of Record.Services. Records of the
-// earlier rule (cluster-address Services only, under "services") lack it:
-// their headless and dual-stack Services are unknown.
-const ServicesKey = "serviceRoutes"
+// earlier rules lack it: cluster-address Services only (under "services"),
+// with their headless and dual-stack Services unknown, or every Service
+// but an ExternalName one (under "serviceRoutes"), whose name a process
+// holds would still resolve through the captured namespace. Change it with
+// what the capture records of a namespace's Services.
+const ServicesKey = "namespaceServices"
 
 // RecordRule names the rules that can make a complete record one of an
 // older rule (RecordedUnderOlderRule): the members' namespace dependence
 // ("namespace"), the namespace's Services (ServicesKey) and the slot
 // fingerprint rule. Change it with any of them.
-const RecordRule = "namespace+serviceRoutes+" + FingerprintRule
+const RecordRule = "namespace+" + ServicesKey + "+" + FingerprintRule
 
 // RuleRecaptureKey records, on a record a capture claimed because it was of
 // an older rule, the RecordRule that capture was for: one recapture per
