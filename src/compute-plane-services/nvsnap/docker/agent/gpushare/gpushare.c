@@ -4014,6 +4014,20 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             p.requestedHandleTypes &= ~CU_MEM_HANDLE_TYPE_FABRIC;  /* see "IMEX channel" */
             r = REAL(r_mem_create, "cuMemCreate")(&nh, x->size, &p, 0);
         }
+        if (r == CUDA_ERROR_INVALID_VALUE && p.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
+            /* The driver reports an allocation created at
+             * CU_MEM_LOCATION_TYPE_HOST as HOST_NUMA (node 0 on 610), and
+             * those properties create nothing: create it at HOST again. */
+            CUmemAllocationProp hp = p;
+            hp.location.type = CU_MEM_LOCATION_TYPE_HOST;
+            hp.location.id = 0;
+            if ((r = REAL(r_mem_create, "cuMemCreate")(&nh, x->size, &hp, 0)) == CUDA_SUCCESS) {
+                logf_("shared host allocation %#llx+%zu: HOST_NUMA node %d does not create it; created at HOST",
+                      (unsigned long long)x->va, x->size, p.location.id);
+                x->prop = p = hp;
+                x->numa = -1;
+            }
+        }
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
             mapped = 1;
