@@ -291,30 +291,79 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 	return []byte(b.String()), nil
 }
 
-// writeRestoredHostNames writes aliases into the placeholder container's
-// /etc/hosts (kubelet's file, bind-mounted into the container), in place:
-// the bind mount keeps the file's inode, so it is rewritten, not replaced.
-// A file that already holds them is left as it is.
-func writeRestoredHostNames(procBase string, pid int, aliases []hostAlias) error {
-	if len(aliases) == 0 {
-		return nil
-	}
+// kubeletHostsHeader opens every /etc/hosts kubelet writes (pod network
+// or host network).
+const kubeletHostsHeader = "# Kubernetes-managed hosts file"
+
+// kubeletHostsReadTries bounds the reads kubeletHostsBase makes of a file
+// kubelet is rewriting (os.WriteFile truncates, then writes: a read in
+// between sees an empty file).
+const kubeletHostsReadTries = 10
+
+// kubeletHostsBase returns the placeholder's /etc/hosts as kubelet wrote it
+// (the restore's block, if any, left out). kubelet writes the same file
+// for a pod at every rewrite (pod spec and addresses), so this is the base
+// every later write of the names goes on. A read that lands within a
+// rewrite (no kubelet header) is tried again, a bounded number of times.
+func kubeletHostsBase(procBase string, pid int) ([]byte, error) {
 	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
-	old, err := readHostsFile(procBase, pid)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", p, err)
+	var n int
+	for i := 0; i < kubeletHostsReadTries; i++ {
+		if i > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		b, err := readHostsFile(procBase, pid)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", p, err)
+		}
+		base, err := withHostAliases(b, nil)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.HasPrefix(base, []byte(kubeletHostsHeader)) {
+			return base, nil
+		}
+		n = len(base)
 	}
-	b, err := withHostAliases(old, aliases)
+	return nil, fmt.Errorf("%s: not kubelet's file after %d reads (%d bytes, no %q header)", p, kubeletHostsReadTries, n, kubeletHostsHeader)
+}
+
+// ensureHostAliases makes the placeholder's /etc/hosts base followed by
+// the aliases' block, writing it (in place: the bind mount keeps the
+// file's inode) only when it is not already that. What the file holds is
+// never the base of the write: a read within a kubelet rewrite (an empty
+// or partial file) is replaced whole.
+func ensureHostAliases(procBase string, pid int, base []byte, aliases []hostAlias) error {
+	want, err := withHostAliases(base, aliases)
 	if err != nil {
 		return err
 	}
-	if bytes.Equal(b, old) {
+	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
+	cur, err := readHostsFile(procBase, pid)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", p, err)
+	}
+	if bytes.Equal(cur, want) {
 		return nil
 	}
-	if err := rewriteHostsFile(procBase, pid, b); err != nil {
+	if err := rewriteHostsFile(procBase, pid, want); err != nil {
 		return fmt.Errorf("write %s: %w", p, err)
 	}
 	return nil
+}
+
+// writeRestoredHostNames writes aliases into the placeholder container's
+// /etc/hosts (kubelet's file, bind-mounted into the container), on
+// kubelet's lines, and returns those lines (the base).
+func writeRestoredHostNames(procBase string, pid int, aliases []hostAlias) ([]byte, error) {
+	if len(aliases) == 0 {
+		return nil, nil
+	}
+	base, err := kubeletHostsBase(procBase, pid)
+	if err != nil {
+		return nil, err
+	}
+	return base, ensureHostAliases(procBase, pid, base, aliases)
 }
 
 // hostAliasKeepInterval is how often a kept placeholder's /etc/hosts is
@@ -325,8 +374,10 @@ var hostAliasKeepInterval = time.Second
 // hostAliasRecord is what the agent keeps on disk of one kept placeholder,
 // for an agent that starts again to take up the keeping.
 type hostAliasRecord struct {
-	PID     int         `json:"pid"`
-	Start   uint64      `json:"start"`
+	PID   int    `json:"pid"`
+	Start uint64 `json:"start"`
+	// Base is kubeletHostsBase's file the aliases go after.
+	Base    string      `json:"base"`
 	Aliases []hostAlias `json:"aliases"`
 }
 
@@ -334,7 +385,7 @@ type hostAliasRecord struct {
 // goroutine per placeholder process, until the process ends.
 type hostAliasKeeper struct {
 	mu      sync.Mutex
-	running map[string]*[]hostAlias // by record key: the aliases to keep
+	running map[string]*hostAliasRecord // by record key: what to keep
 }
 
 func (a *Agent) hostAliasRecordDir() string {
@@ -352,14 +403,15 @@ func (a *Agent) pointRestoredHostNames(procBase string, pid int, aliases []hostA
 	if len(aliases) == 0 {
 		return nil
 	}
-	if err := writeRestoredHostNames(procBase, pid, aliases); err != nil {
+	base, err := writeRestoredHostNames(procBase, pid, aliases)
+	if err != nil {
 		return err
 	}
 	start, err := procStartTime(procBase, pid)
 	if err != nil {
 		return fmt.Errorf("keep the names in the placeholder's /etc/hosts: pid %d: %w", pid, err)
 	}
-	rec := hostAliasRecord{PID: pid, Start: start, Aliases: aliases}
+	rec := hostAliasRecord{PID: pid, Start: start, Base: string(base), Aliases: aliases}
 	if err := a.writeHostAliasRecord(rec); err != nil {
 		return fmt.Errorf("keep the names in the placeholder's /etc/hosts: %w", err)
 	}
@@ -386,13 +438,13 @@ func (a *Agent) keepHostAliases(procBase string, rec hostAliasRecord, log *logru
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.running == nil {
-		k.running = map[string]*[]hostAlias{}
+		k.running = map[string]*hostAliasRecord{}
 	}
 	if cur, ok := k.running[key]; ok {
-		*cur = rec.Aliases
+		*cur = rec
 		return
 	}
-	cur := rec.Aliases
+	cur := rec
 	k.running[key] = &cur
 	go a.runHostAliasKeeper(procBase, rec.PID, rec.Start, key, hostAliasKeepInterval, log.WithField("placeholderPid", rec.PID))
 }
@@ -415,9 +467,9 @@ func (a *Agent) runHostAliasKeeper(procBase string, pid int, start uint64, key s
 			return
 		}
 		k.mu.Lock()
-		aliases := *k.running[key]
+		rec := *k.running[key]
 		k.mu.Unlock()
-		err := writeRestoredHostNames(procBase, pid, aliases)
+		err := ensureHostAliases(procBase, pid, []byte(rec.Base), rec.Aliases)
 		switch {
 		case err != nil && !failing:
 			// Logged once per failing spell; the next tick tries again.
@@ -446,6 +498,7 @@ func (a *Agent) recoverHostAliasKeepers(procBase string, log *logrus.Entry) {
 		var rec hostAliasRecord
 		b, err := dir.readFile(e.Name(), maxHostsBytes)
 		if err != nil || json.Unmarshal(b, &rec) != nil || rec.PID <= 0 || rec.Start == 0 ||
+			!strings.HasPrefix(rec.Base, kubeletHostsHeader) ||
 			e.Name() != hostAliasKey(rec.PID, rec.Start)+".json" || processEnded(procBase, rec.PID, rec.Start) {
 			_ = os.Remove(p)
 			continue

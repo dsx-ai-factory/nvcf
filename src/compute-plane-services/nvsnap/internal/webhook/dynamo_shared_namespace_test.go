@@ -178,6 +178,44 @@ func TestSharedNamespaceOnGroupRestorePlaceholder(t *testing.T) {
 	}
 }
 
+// Through Mutate: a rank of a 4-pod Grove gang that registers through
+// Kubernetes is admitted as its group restore's placeholder on the pod
+// network (its captured names follow the new pods), and starts cold on the
+// host network (its /etc/hosts is the node's: no names are captured, and
+// the leader's name would keep naming the captured instance).
+func TestMutateKubeDiscoveryGangHostNetworkStartsCold(t *testing.T) {
+	g := CRIUGroup{Checkpoints: []string{"r0__1", "r1__1", "r2__1", "r3__1"}, Nodes: []string{"n0", "n1", "n2", "n3"}, GPUShare: true}
+	for _, tc := range []struct {
+		name        string
+		hostNetwork bool
+		restore     bool
+	}{
+		{"pod network", false, true},
+		{"host network", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _ := groupMutator(t, g, "")
+			m.DynamoNamespace = "nvcf-nvsnap"
+			m.Kube = fake.NewSimpleClientset()
+			pod := deepseekPod("decode-0", "1", corev1.EnvVar{Name: groveScalingGroupSizeEnv, Value: "4"})
+			pod.Labels = map[string]string{GroveScalingGroupLabel: "dsv41-flash-0-decode", GroveScalingGroupPodLabel: "0"}
+			pod.Spec.HostNetwork = tc.hostNetwork
+			pod.Spec.Containers[0].Image, pod.Spec.Containers[0].Command = "vllm", []string{"python3", "-m", "dynamo.vllm"}
+			patches, err := m.Mutate(context.Background(), pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := applyPatches(t, pod, patches).Annotations[CRIURestoreAnnotation]
+			if (got != "") != tc.restore {
+				t.Fatalf("restore annotation %q, want restore %v", got, tc.restore)
+			}
+			if tc.restore && got != "r0__1" {
+				t.Errorf("rank 0 restores %q, want r0__1", got)
+			}
+		})
+	}
+}
+
 // Instances of one graph get different worker suffixes (the operator's hash):
 // for a worker that registers through Kubernetes the suffix is left out of
 // the process configuration, so another instance's capture restores; an etcd

@@ -166,7 +166,7 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	}
 	before, _ := os.Stat(p)
 	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0.dsv-0.old.svc.cluster.local"}}}
-	if err := writeRestoredHostNames(base, 7, aliases); err != nil {
+	if _, err := writeRestoredHostNames(base, 7, aliases); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.Stat(p)
@@ -177,10 +177,10 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	if !strings.Contains(string(b), "10.0.0.9\tldr-0.dsv-0.old.svc.cluster.local") {
 		t.Errorf("not written:\n%s", b)
 	}
-	if err := writeRestoredHostNames(base, 8, aliases); err == nil {
+	if _, err := writeRestoredHostNames(base, 8, aliases); err == nil {
 		t.Error("missing placeholder hosts file: no error (the restore must fail, not run with stale names)")
 	}
-	if err := writeRestoredHostNames(base, 8, nil); err != nil {
+	if _, err := writeRestoredHostNames(base, 8, nil); err != nil {
 		t.Errorf("nothing to write: %v", err)
 	}
 }
@@ -235,7 +235,7 @@ func TestHostsFileReads_AreBounded(t *testing.T) {
 		t.Errorf("4 MiB hosts file: names %v, want an error", got)
 	}
 	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}
-	if err := writeRestoredHostNames(base, 42, aliases); err == nil {
+	if _, err := writeRestoredHostNames(base, 42, aliases); err == nil {
 		t.Error("4 MiB hosts file: restore wrote it, want an error")
 	}
 	if b, _ := os.ReadFile(p); string(b) != huge {
@@ -257,7 +257,7 @@ func TestHostsFile_LongLineNeitherTruncatesNorHidesNames(t *testing.T) {
 	}
 	base := t.TempDir()
 	p := fakeHostsProc(t, base, 42, hosts, 1)
-	if err := writeRestoredHostNames(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err != nil {
+	if _, err := writeRestoredHostNames(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(p)
@@ -412,10 +412,10 @@ func TestRecoverHostAliasKeepers_TakesUpTheKeeping(t *testing.T) {
 	fakeHostsProc(t, base, 5151, kubeletHosts, 900)
 	a := hostNamesTestAgent(t, base, 4242)
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
-	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: aliases}); err != nil {
+	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Base: kubeletHosts, Aliases: aliases}); err != nil {
 		t.Fatal(err)
 	}
-	ended := hostAliasRecord{PID: 5151, Start: 899, Aliases: aliases} // 5151 now started at 900
+	ended := hostAliasRecord{PID: 5151, Start: 899, Base: kubeletHosts, Aliases: aliases} // 5151 now started at 900
 	if err := a.writeHostAliasRecord(ended); err != nil {
 		t.Fatal(err)
 	}
@@ -438,5 +438,61 @@ func waitHostsCond(t *testing.T, cond func() bool, what string) {
 			t.Fatalf("timed out waiting: %s", what)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// kubelet's rewrite (os.WriteFile) truncates the file, then writes it: a
+// keeper's read in between sees an empty file. Whatever the keeper writes
+// then must hold kubelet's lines, not its block alone, and a later tick
+// must not take a file without them as the base: kubelet's file for the
+// pod is the same at every rewrite, so the keeper restores all of it.
+func TestHostAliasKeeper_EmptyReadMidKubeletRewriteKeepsKubeletsLines(t *testing.T) {
+	old := hostAliasKeepInterval
+	hostAliasKeepInterval = 10 * time.Millisecond
+	t.Cleanup(func() { hostAliasKeepInterval = old })
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	a := hostNamesTestAgent(t, base, 4242)
+	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
+	if err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+	// kubelet truncated the file; the keeper's next tick reads it empty
+	// and writes before kubelet's write lands.
+	if err := os.Truncate(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	want := kubeletHosts + hostsBlockBegin + "\n10.1.0.10\tldr-0\n" + hostsBlockEnd + "\n"
+	waitHostsCond(t, func() bool { b, _ := os.ReadFile(p); return len(b) > 0 }, "keeper wrote after the truncate")
+	time.Sleep(5 * hostAliasKeepInterval) // later ticks see the keeper's own file
+	if b, _ := os.ReadFile(p); string(b) != want {
+		t.Fatalf("after an empty read mid-rewrite the file is:\n%s\nwant:\n%s", b, want)
+	}
+}
+
+// The restore's base is kubelet's file: a read within a kubelet rewrite
+// (empty) is tried again until kubelet's write lands, and a file that is
+// not kubelet's is refused after a bounded number of reads, never taken
+// as the base.
+func TestKubeletHostsBase_RetriesARewriteAndRefusesAnotherFile(t *testing.T) {
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 42, "", 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(50 * time.Millisecond)
+		_ = os.WriteFile(p, []byte(kubeletHosts+hostsBlockBegin+"\n10.0.0.9\tx\n"+hostsBlockEnd+"\n"), 0o644)
+	}()
+	got, err := kubeletHostsBase(base, 42)
+	<-done
+	if err != nil || string(got) != kubeletHosts {
+		t.Fatalf("base after kubelet's write landed: %q (%v), want kubelet's lines without the block", got, err)
+	}
+	if err := os.WriteFile(p, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := kubeletHostsBase(base, 42); err == nil {
+		t.Errorf("a file without kubelet's header taken as the base: %q", got)
 	}
 }
