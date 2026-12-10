@@ -405,11 +405,13 @@ struct fexp { CUmemFabricHandle fh; unsigned long long id; int mc; CUmemGenericA
  * its allocation: a re-export never hands out a different allocation. */
 struct xreg {
     unsigned long long id;
-    CUdeviceptr va;                      /* where it is mapped here; 0: nowhere (see unmapped) */
+    CUdeviceptr va;                      /* where it is mapped here; 0: see changed */
     CUmemGenericAllocationHandle h;      /* held handle (valloc), else 0 */
-    /* va 0: the allocation the app still holds, unmapped (see xreg_unmap);
-     * its next mapping takes the id back (w_map). */
-    CUmemGenericAllocationHandle unmapped;
+    /* The app unmapped it (va 0): the id is never moved to another mapping,
+     * and is never exported again. It dies once the app lets go of changed,
+     * the allocation's handle (xreg_dead), or cuMemCreate hands the value
+     * out again; until then every "quiesce" refuses (shared_refusal). */
+    CUmemGenericAllocationHandle changed;
 };
 
 #define VEC(T, name) static T *name; static int n_##name, cap_##name
@@ -426,18 +428,14 @@ VEC(struct map, maps);
 VEC(struct lmap, lmaps);
 VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
 /* Driver handles the app has retained (cuMemRetainAllocationHandle), kept
- * across unmap and remap: references are not counted, so one stays marked
- * until cuMemCreate hands out its value for a new allocation (see
- * xd_eligible). */
-VEC(CUmemGenericAllocationHandle, retained);
-/* The app's references to each allocation it created (by driver handle):
- * one from cuMemCreate, one more per cuMemRetainAllocationHandle, one less
- * per cuMemRelease; moved with the allocation by "load". Dropped at none
- * left; reset when cuMemCreate hands out the value again. Whether an
- * unmapped shared allocation is still live (xreg_unmap, w_release) comes
- * from this count, not from the last handle call. */
-struct href { CUmemGenericAllocationHandle h; int refs; };
-VEC(struct href, hrefs);
+ * until cuMemCreate hands out the value for a new allocation. References
+ * are never counted (the driver's count cannot be read): open from a
+ * retain to the release of that value; unproven once another retain, or a
+ * map or unmap of the allocation, came while one was open. A retain and
+ * its release with nothing between (NCCL and UCX register an export so)
+ * leave the app's reference as it was (see shared_refusal, xd_why_not). */
+struct rtn { CUmemGenericAllocationHandle h; int open, unproven; };
+VEC(struct rtn, rtns);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
 struct valloc {
@@ -529,43 +527,27 @@ static unsigned long long xreg_id(CUdeviceptr va, CUmemGenericAllocationHandle h
     return next_id++;
 }
 
-/* The app's references to h (mu held); NULL: none counted. */
-static struct href *href_of(CUmemGenericAllocationHandle h)
+static struct rtn *rtn_of(CUmemGenericAllocationHandle h)
 {
-    for (int i = 0; i < n_hrefs; i++)
-        if (hrefs[i].h == h) return &hrefs[i];
+    for (int i = 0; i < n_rtns; i++)
+        if (rtns[i].h == h) return &rtns[i];
     return NULL;
 }
 
-/* "load" replaced the allocation old with nh (mu held): its count goes
- * with it. */
-static void href_move(CUmemGenericAllocationHandle old, CUmemGenericAllocationHandle nh)
+/* The app let go of h, unmapped (mu held): unless a retain of it is open
+ * or unproven, it holds no reference, and an unmapped id of it dies. */
+static void xreg_dead(CUmemGenericAllocationHandle h)
 {
-    struct href *hr = href_of(nh);
-    if (hr) DEL(hrefs, hr - hrefs);
-    if ((hr = href_of(old))) hr->h = nh;
+    const struct rtn *t = rtn_of(h);
+    for (int x = n_xregs - 1; !(t && (t->open || t->unproven)) && x >= 0; x--)
+        if (xregs[x].changed == h) DEL(xregs, x);
 }
 
-/* lmaps[k] is being unmapped, with [va, va+size) (mu held). An id names
- * the allocation, not the address it was first mapped at (invariant 9):
- * another mapping of the same allocation outside the range takes it over;
- * an allocation the app still holds, mapped nowhere, keeps it until its
- * next mapping or its release. Only an allocation the app released goes
- * with its last mapping (xreg_kill). */
-static void xreg_unmap(int k, CUdeviceptr va, size_t size)
+/* A map or unmap of h: an open retain cannot be paired any more. */
+static void rtn_moved(CUmemGenericAllocationHandle h)
 {
-    /* Counted: the app holds a reference while any is left (a temporary
-     * one taken to move the mapping included); else as its release said. */
-    const struct href *hr = href_of(lmaps[k].h);
-    int held = hr ? hr->refs > 0 : !lmaps[k].app_rel;
-    for (int x = 0; x < n_xregs; x++) {
-        if (xregs[x].va != lmaps[k].va || xregs[x].h) continue;
-        int o = -1;
-        for (int l = 0; o < 0 && l < n_lmaps; l++)
-            if (l != k && lmaps[l].h == lmaps[k].h && (lmaps[l].va < va || lmaps[l].va >= va + size)) o = l;
-        if (o >= 0) xregs[x].va = lmaps[o].va;
-        else if (held) xregs[x].va = 0, xregs[x].unmapped = lmaps[k].h;
-    }
+    struct rtn *t = rtn_of(h);
+    if (t && t->open) t->unproven = 1;
 }
 
 /* The allocation at [va, va+size) is going away (mu held). */
@@ -1537,14 +1519,65 @@ static int owner_access(const struct xdrop *x)
     return 0;
 }
 
-static void fabric_refusal(char *reply, size_t n)
+/* Does id name a shared allocation still mapped here (mu held)? */
+static int id_live(unsigned long long id)
 {
-    /* Shared, still held by the app, mapped nowhere: "release" cannot save
-     * it and a peer's re-import would find no memory. Refuse (invariant 5). */
+    for (int x = 0; x < n_xregs; x++)
+        if (xregs[x].id == id) return xregs[x].va || xregs[x].h;
+    return 0;
+}
+
+/* What "release" can save and "load" give back is only what the shim's own
+ * records prove (invariants 5, 9): a shared allocation (one with an id) in
+ * its base shape, the app's one reference to it as it was created, and
+ * imports whose exporter is known. Anything else refuses, and the process
+ * starts cold: nothing is touched (mu held; the reason in reply). */
+static void shared_refusal(char *reply, size_t n)
+{
+    int remote_ok = fabric_path();
+    /* Not asked of the driver: a handle the app may have freed is never
+     * passed to it (see export_id). */
     for (int x = 0; !reply[0] && x < n_xregs; x++)
-        if (!xregs[x].va && xregs[x].unmapped)
-            snprintf(reply, n, "err shared allocation (id %llu) is unmapped and not released: it cannot be saved "
-                     "or exported again", xregs[x].id);
+        if (xregs[x].changed)
+            snprintf(reply, n, "err shared allocation (id %llu) was unmapped while still referenced: it cannot be "
+                     "saved or exported again (cold start)", xregs[x].id);
+    for (int k = 0; !reply[0] && k < n_lmaps; k++) {
+        const struct rtn *t = rtn_of(lmaps[k].h);
+        CUmemGenericAllocationHandle rh = 0;
+        int x = 0;
+        while (x < n_xregs && (xregs[x].va != lmaps[k].va || xregs[x].h)) x++;
+        if (x == n_xregs) continue;
+        /* The driver confirms the allocation mapped there is the one
+         * tracked; a retain the app has not released, or one not paired
+         * with its release, cannot be given back at "load". */
+        if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)lmaps[k].va) != CUDA_SUCCESS || rh != lmaps[k].h)
+            snprintf(reply, n, "err shared allocation (id %llu) at %#llx is not the allocation mapped there",
+                     xregs[x].id, (unsigned long long)lmaps[k].va);
+        else if (t && (t->open || t->unproven))
+            snprintf(reply, n, "err shared allocation (id %llu) holds a reference the app retained %s: it cannot be "
+                     "given back at load (cold start)", xregs[x].id, t->open ? "and has not released" : "while moving it");
+        if (rh) REAL(r_release, "cuMemRelease")(rh);
+    }
+    /* Imports: of this process's own exports, by an id still mapped here;
+     * of another node's memory (no exporter here), only on the fabric
+     * path, whose session exchanges the new handles. Checked again at
+     * "release": the app may import in between. */
+    for (int i = 0; !reply[0] && i < n_imps; i++)
+        if (imps[i].released || !imp_live(i)) continue;
+        else if (imps[i].peer == getpid() && !imps[i].mc && !id_live(imps[i].key))
+            snprintf(reply, n, "err import of handle %llu: this process's export (id %llu) was freed or unmapped",
+                     (unsigned long long)imps[i].app_h, imps[i].key);
+        else if (!imps[i].peer && !(imps[i].fab && remote_ok))
+            snprintf(reply, n, imps[i].fab ? "err fabric handle import of handle %llu has no exporter on this node "
+                     "(memory of another node), and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session "
+                     "re-imports it" : "err import of handle %llu has no known exporter",
+                     (unsigned long long)imps[i].app_h);
+    for (int i = 0; !reply[0] && i < n_mcs; i++)
+        if (!mcs[i].dead && !mcs[i].creator && !mcs[i].peer && !(mcs[i].fab && remote_ok) && mc_live(i))
+            snprintf(reply, n, mcs[i].fab ? "err fabric handle multicast import of handle %llu has no creator on this "
+                     "node, and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session re-imports it"
+                     : "err multicast import of handle %llu has no known creator",
+                     (unsigned long long)mcs[i].app_h);
     for (int i = 0; !reply[0] && i < n_fexps; i++) {
         int k = fexp_lmap(i), save = 0;
         if (k < 0) continue;
@@ -1608,23 +1641,19 @@ static void do_quiesce(char *reply, size_t n)
     else if (n_legacy)
         snprintf(reply, n, "err %d CUDA IPC import(s) of memory not allocated through "
                  "libnvsnap_gpushare (cuMemAlloc >= 2 MiB) cannot be restored", n_legacy);
-    /* Fabric imports with no exporter on this node: from another node (see
-     * struct fabmap), re-imported only on the fabric path, whose session
-     * exchanges the new handles. Off it, refused with that reason. */
-    int remote_ok = fabric_path();
-    for (int i = 0; !reply[0] && i < n_imps; i++)
-        if (!imps[i].peer && !(imps[i].fab && remote_ok) && !imps[i].released && imp_live(i))
-            snprintf(reply, n, imps[i].fab ? "err fabric handle import of handle %llu has no exporter on this node "
-                     "(memory of another node), and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session "
-                     "re-imports it" : "err import of handle %llu has no known exporter",
-                     (unsigned long long)imps[i].app_h);
-    for (int i = 0; !reply[0] && i < n_mcs; i++)
-        if (!mcs[i].dead && !mcs[i].creator && !mcs[i].peer && !(mcs[i].fab && remote_ok) && mc_live(i))
-            snprintf(reply, n, mcs[i].fab ? "err fabric handle multicast import of handle %llu has no creator on this "
-                     "node, and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session re-imports it"
-                     : "err multicast import of handle %llu has no known creator",
-                     (unsigned long long)mcs[i].app_h);
-    if (!reply[0]) fabric_refusal(reply, n);
+    if (!reply[0]) shared_refusal(reply, n);
+    /* A peer's export this process maps must still be live there: the
+     * exporter answers by id ("live"). Here only, not at "release" (the
+     * tool asks one process at a time to quiesce, see resolve_import). */
+    for (int i = 0; !reply[0] && i < n_imps; i++) {
+        char req[48], rep[64] = "";
+        if (imps[i].released || !imp_live(i) || imps[i].peer <= 0 || imps[i].peer == getpid() || imps[i].mc) continue;
+        snprintf(req, sizeof(req), "live %llu", imps[i].key);
+        if (request(imps[i].peer, req, -1, rep, sizeof(rep), NULL) < 0 || strcmp(rep, "ok"))
+            snprintf(reply, n, "err %simport of handle %llu: its exporter (pid %d) answers \"%.40s\" for id %llu",
+                     strstr(rep, "busy") ? "busy (" : "", (unsigned long long)imps[i].app_h, imps[i].peer,
+                     rep[0] ? rep : "no reply", imps[i].key);
+    }
     for (int i = 0; !reply[0] && i < n_mcbinds; i++) {
         struct mcbind *b = &mcbinds[i];
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
@@ -1769,7 +1798,7 @@ static void do_release(char *reply, size_t n, const char *args)
     /* As at "quiesce", on the layout this release would save: nothing is
      * changed yet, and the tool's rollback runs "load" (see do_load). */
     reply[0] = 0;
-    fabric_refusal(reply, n);
+    shared_refusal(reply, n);
     if (reply[0]) {
         /* After the fence, as for a busy state lock above. */
         if (ibv_fenced_here && !ibv_doomed_here) {
@@ -2478,7 +2507,6 @@ static CUresult replace_alloc(int k)
     if (r != CUDA_SUCCESS) { REAL(r_release, "cuMemRelease")(nh); goto out; }
     REAL(r_release, "cuMemRelease")(old);
     l->h = nh;
-    href_move(old, nh);
     l->ckpt = 0;
     for (int j = 0; j < n_mcbinds; j++)
         if (mcbinds[j].memh == old) mcbinds[j].memh = nh;
@@ -2507,7 +2535,9 @@ static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHa
     }
     int i = 0;
     while (i < n_xregs && xregs[i].id != id) i++;
-    if (i == n_xregs) return CUDA_ERROR_NOT_FOUND;  /* freed: never export a handle we do not hold (the driver crashes) */
+    /* Freed, or unmapped (changed): never export a handle we do not hold
+     * (the driver crashes), nor retain one at no address. */
+    if (i == n_xregs || (!xregs[i].va && !xregs[i].h)) return CUDA_ERROR_NOT_FOUND;
     for (int v = 0; v < n_vallocs; v++)  /* a peer re-imports before our own "remap" */
         if (xregs[i].va >= vallocs[v].va && xregs[i].va < vallocs[v].va + vallocs[v].size) {
             CUresult r = valloc_restore(&vallocs[v]);
@@ -2543,6 +2573,16 @@ static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHa
 }
 
 /* A peer asks for a fresh export of our shared allocation `id`. */
+/* "live ID": a peer that maps our export asks at its "quiesce". */
+static void do_live(unsigned long long id, int s)
+{
+    if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
+    int ok = id_live(id);
+    for (int m = 0; !ok && m < n_mcs; m++) ok = mcs[m].creator && mcs[m].key == id && !mcs[m].dead;
+    pthread_mutex_unlock(&mu);
+    msg_send(s, ok ? "ok" : "err gone", -1);
+}
+
 static void do_export(unsigned long long id, int fab, int s)
 {
     int fd = -1;
@@ -3187,6 +3227,7 @@ static void serve(int s)
     else if (!strcmp(buf, "whose") && fd >= 0) do_whose(fd, s);
     else if (!strncmp(buf, "whosefab ", 9)) do_whosefab(buf + 9, s);
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
+    else if (!strncmp(buf, "live ", 5)) do_live(strtoull(buf + 5, NULL, 10), s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
      * (busy state lock, not quiesced, an export it cannot save:
@@ -3735,8 +3776,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
         else {
             PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off }));
-            for (int x = 0; x < n_xregs; x++)  /* mapped again: its id comes back (see xreg_unmap) */
-                if (!xregs[x].va && xregs[x].unmapped == h) xregs[x].va = va, xregs[x].unmapped = 0;
+            rtn_moved(h);
             for (int j = 0; j < n_exps; j++) if (exps[j].h == h && !exps[j].id) { exps[j].id = xreg_id(va, 0); exps[j].h = 0; }
             for (int j = 0; j < n_fexps; j++) if (fexps[j].h == h && !fexps[j].id) { fexps[j].id = xreg_id(va, 0); fexps[j].h = 0; }
         }
@@ -3758,7 +3798,13 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
     for (int i = n_lmaps - 1; i >= 0; i--)
         if (lmaps[i].va >= va && lmaps[i].va < va + size) {
             if (lmaps[i].ours) REAL(r_release, "cuMemRelease")(lmaps[i].h);
-            xreg_unmap(i, va, size);
+            rtn_moved(lmaps[i].h);
+            /* An id names its allocation, never an address (invariant 9),
+             * and is never moved: see struct xreg. Released by the app
+             * already, the allocation goes with its mapping (xreg_dead). */
+            for (int x = n_xregs - 1; x >= 0; x--)
+                if (xregs[x].va == lmaps[i].va && !xregs[x].h) xregs[x].va = 0, xregs[x].changed = lmaps[i].h;
+            if (lmaps[i].app_rel) xreg_dead(lmaps[i].h);
             DEL(lmaps, i);
         }
     for (int i = n_rets - 1; i >= 0; i--)
@@ -3785,24 +3831,21 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
     if (m >= 0) { h = mcs[m].cur_h; mcs[m].app_released = 1; }
     for (int j = n_swaps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (swaps[j].app_h == h) { h = swaps[j].cur_h; DEL(swaps, j); }
-    for (int j = 0; i < 0 && m < 0 && j < n_mcbinds; j++)
+    /* The release of an open retain: the app's own reference stays. */
+    struct rtn *t = i < 0 && m < 0 ? rtn_of(h) : NULL;
+    int paired = t && t->open;
+    if (paired) t->open = 0;
+    for (int j = 0; !paired && i < 0 && m < 0 && j < n_mcbinds; j++)
         if (mcbinds[j].memh == h) mcbinds[j].memh_released = 1;
-    for (int j = 0; i < 0 && m < 0 && j < n_lmaps; j++)
+    for (int j = 0; !paired && i < 0 && m < 0 && j < n_lmaps; j++)
         if (lmaps[j].h == h) lmaps[j].app_rel = 1;
+    if (!paired && i < 0 && m < 0) xreg_dead(h);
     /* Exported, never mapped: forget it before the handle value is reused. */
-    for (int j = n_exps - 1; i < 0 && m < 0 && j >= 0; j--)
+    for (int j = n_exps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
-    for (int j = n_fexps - 1; i < 0 && m < 0 && j >= 0; j--)
+    for (int j = n_fexps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
     CUresult r = REAL(r_release, "cuMemRelease")(h);
-    /* Mapped nowhere and the app's last reference released: freed, and
-     * its id with it. A reference released while another is held (a
-     * temporary one) leaves both. */
-    struct href *hr = i < 0 && m < 0 && r == CUDA_SUCCESS ? href_of(h) : NULL;
-    int none = r == CUDA_SUCCESS && (!hr || hr->refs <= 1);
-    if (hr && --hr->refs <= 0) DEL(hrefs, hr - hrefs);
-    for (int x = n_xregs - 1; none && i < 0 && m < 0 && x >= 0; x--)
-        if (!xregs[x].va && xregs[x].unmapped == h) DEL(xregs, x);
     pthread_mutex_unlock(&mu);
     return r;
 }
@@ -3855,12 +3898,9 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     while (i < n_rets && rets[i].h != *h) i++;
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
-    struct href *hr = href_of(*h);
-    if (hr) hr->refs++;
-    else PUSH(hrefs, ((struct href){ *h, 1 }));  /* the app had released all of its own */
-    int k = 0;
-    while (k < n_retained && retained[k] != *h) k++;
-    if (k == n_retained) PUSH(retained, *h);
+    struct rtn *t = rtn_of(*h);
+    if (!t) PUSH(rtns, ((struct rtn){ *h, 1, 0 }));
+    else t->unproven |= t->open, t->open = 1;
     CUmemGenericAllocationHandle v = app_value(*h);
     /* Retained between a partial load and its retry: *h is already this
      * load's (see xdrop_load_all), not to be translated again. */
@@ -4285,9 +4325,7 @@ static const char *xd_why_not(int k)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return "valloc";
     for (int x = 0; x < n_xregs; x++)
         if (xregs[x].va == l->va && !xregs[x].h) return NULL;  /* shared */
-    for (int j = 0; j < n_retained; j++)
-        if (retained[j] == l->h) return "retained";
-    return NULL;
+    return rtn_of(l->h) ? "retained" : NULL;
 }
 
 static int xd_eligible(int k) { return !xd_why_not(k); }
@@ -4459,7 +4497,6 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             break;
         }
         x->nh = nh;
-        href_move(x->old, nh);
         for (int l = 0; l < n_lmaps; l++)  /* by VA: unambiguous */
             if (lmaps[l].va == x->va && lmaps[l].size == x->size) {
                 lmaps[l].h = nh;
@@ -4683,10 +4720,9 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     }
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
-    for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
-    struct href *hr = href_of(*h);
-    if (hr) hr->refs = 1;
-    else PUSH(hrefs, ((struct href){ *h, 1 }));
+    /* A new allocation: the value's old one was freed. */
+    for (int i = n_rtns - 1; i >= 0; i--) if (rtns[i].h == *h) DEL(rtns, i);
+    for (int x = n_xregs - 1; x >= 0; x--) if (xregs[x].changed == *h) DEL(xregs, x);
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;

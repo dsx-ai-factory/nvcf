@@ -639,21 +639,28 @@ rollback.
   new allocation, such as one mapped at two addresses or host memory no GPU
   maps (`err fabric handle export of allocation 0x... (id N) cannot be
   exported again at load: mapped at 2 addresses`; `fabric_refusal` in
-  `gpushare.c`). An export's id names the allocation, not the address it
-  was first mapped at: it follows the allocation when the app moves the
-  mapping, and an allocation the app still holds but maps nowhere refuses
-  at `quiesce` (`err shared allocation (id N) is unmapped and not
-  released`). Whether the app still holds it comes from the shim's count of
-  the app's references (one per `cuMemCreate` and
-  `cuMemRetainAllocationHandle`, one less per `cuMemRelease`; `struct
-  href`), not from the last handle call: a temporary reference released
-  while moving the mapping leaves the id in place. `release` asks again before it changes anything, since the
+  `gpushare.c`). An export's id names the allocation mapped at an address
+  and is never moved to another address or allocation (`shared_refusal` in
+  `gpushare.c`): an exported mapping the app unmaps refuses every later
+  `quiesce` (`err shared allocation (id N) was unmapped while still
+  referenced`) until the app releases that allocation, which retires the
+  id; the workload then runs on untouched (cold start). Each `quiesce`
+  also refuses a shared mapping whose allocation the driver does not
+  report at its address, and an allocation the app retained with
+  `cuMemRetainAllocationHandle` and has not released (`struct rtn`; a
+  retain and its paired release cancel, and liveness always comes from
+  the driver, never from a shim count). An import of this process's own
+  export that was freed or unmapped refuses (`err import of handle N:
+  this process's export (id N) was freed or unmapped`), and an import of
+  a peer's export asks that peer (`live <id>` on its control socket);
+  any reply but `ok` refuses, as `busy` if the peer is busy. `release`
+  asks again before it changes anything, since the
   app may map memory after `quiesce`. `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
   After a `release` that refused or failed, the tool's rollback `load`
-  re-creates only what that `release` saved and freed. It exports every
-  other allocation as it is and allocates nothing for it, so a GPU with no
-  free memory rolls back. The workload then runs on (after an NCCL verbs
+  re-creates only what that `release` saved and freed. When exporting
+  again succeeds, it exports every other allocation as it is and
+  allocates nothing for it, so a GPU with no free memory rolls back. The workload then runs on (after an NCCL verbs
   fence, the rank cannot run again, as for any refused `release`). The
   annotation
   `nvsnap.io/gpushare-fabric: "true"` is never needed to keep a workload

@@ -34,11 +34,16 @@ that would change them. The test checks that
     that dropped nothing allocates nothing, and after a "release" that saved
     one and then failed it re-creates only that one. Memory exported as a
     fabric handle and mapped once quiesces;
-  * an export is tracked by its allocation, not its address: when the app
-    moves the exporter's mapping to another address, its own import of
-    that export is mapped again by "remap" (not taken as freed), and an
-    exported allocation the app unmaps but still holds is refused at
-    "quiesce";
+  * an export's id is never moved: when the app unmaps or moves the
+    exporter's mapping, "quiesce" refuses and changes nothing, before and
+    after the app maps it again, until the app releases the allocation;
+    an allocation the app retained and has not released refuses; a retain
+    and its paired release cancel and restore coherently, also when the
+    driver hands the same handle values out again after a checkpoint;
+    the exporter's last reference released under its own import refuses,
+    an import whose peer exporter answers "live <id>" with anything but
+    ok refuses, and an unmap or import after "quiesce" is refused at
+    "release" with a rollback that loads;
   * a process with no fabric use quiesces as before.
 
 Run: python3 -I tests/gpushare/host/test_fabric_visible.py
@@ -66,6 +71,10 @@ CUmemAllocationProp stub_prop[NH + 1];
 CUdeviceptr stub_va[NH + 1];
 CUdeviceptr stub_va2[NH + 1];  /* a second address (the app moved its mapping) */
 int stub_creates, stub_unmaps, stub_releases, stub_retains, stub_mc_creates;
+/* STUB_REUSE: a handle whose references (create, retains) are all
+ * released is freed, and the next cuMemCreate hands its value out again,
+ * as the driver may. */
+static int stub_refs[NH + 1], stub_free[NH], stub_nfree;
 unsigned stub_last_types;
 /* The newest allocation mapped at va (0: none). */
 static int stub_at(CUdeviceptr va)
@@ -90,6 +99,14 @@ CUresult cuDeviceGetAttribute(int *v, CUdevice_attribute a, CUdevice d)
     *v = a == CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED;
     return 0;
 }
+/* The one entry point the attribute probe looks up. */
+#undef cuGetProcAddress
+CUresult cuGetProcAddress(const char *s, void **p, int v, cuuint64_t f)
+{
+    (void)v; (void)f;
+    *p = strcmp(s, "cuDeviceGetAttribute") ? NULL : (void *)cuDeviceGetAttribute;
+    return *p ? CUDA_SUCCESS : CUDA_ERROR_NOT_FOUND;
+}
 CUresult cuMemCreate(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
                      unsigned long long f)
 {
@@ -98,9 +115,13 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *h, size_t size, const CUmemAl
     const char *cap = getenv("STUB_MAX_CREATES");
     if (stub_creates >= NH || (cap && stub_creates >= atoi(cap))) return CUDA_ERROR_OUT_OF_MEMORY;
     stub_last_types = p->requestedHandleTypes;
-    stub_mem[++stub_creates] = calloc(1, size);
-    stub_prop[stub_creates] = *p;
-    *h = (CUmemGenericAllocationHandle)stub_creates;
+    int k = stub_nfree ? stub_free[--stub_nfree] : stub_creates + 1;
+    stub_creates++;
+    stub_mem[k] = calloc(1, size);
+    stub_prop[k] = *p;
+    stub_refs[k] = 1;
+    stub_va[k] = stub_va2[k] = 0;
+    *h = (CUmemGenericAllocationHandle)k;
     return 0;
 }
 CUresult cuMulticastCreate(CUmemGenericAllocationHandle *h, const CUmulticastObjectProp *p)
@@ -147,6 +168,7 @@ CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *h, void *va)
     if (!i) return CUDA_ERROR_INVALID_VALUE;
     *h = i;
     stub_retains++;
+    stub_refs[i]++;
     return 0;
 }
 /* GPUs have read-write access to every mapping, unless STUB_NOACCESS is
@@ -173,10 +195,19 @@ CUresult cuMemUnmap(CUdeviceptr va, size_t s)
     (void)s;
     for (int i = 0; i < stub_nimp; i++)
         if (stub_imp_va[i] == va) stub_imp_va[i] = 0;
+    for (int i = 1; i <= NH; i++) {
+        if (stub_va[i] == va) stub_va[i] = 0;
+        if (stub_va2[i] == va) stub_va2[i] = 0;
+    }
     stub_unmaps++;
     return 0;
 }
-CUresult cuMemRelease(CUmemGenericAllocationHandle h) { (void)h; stub_releases++; return 0; }
+CUresult cuMemRelease(CUmemGenericAllocationHandle h)
+{
+    stub_releases++;
+    if (getenv("STUB_REUSE") && h >= 1 && h <= NH && --stub_refs[h] == 0) stub_free[stub_nfree++] = (int)h;
+    return 0;
+}
 CUresult cuMemSetAccess(CUdeviceptr va, size_t s, const CUmemAccessDesc *d, size_t n)
 {
     (void)va; (void)s; (void)d; (void)n;
@@ -271,6 +302,16 @@ int main(int argc, char **argv)
         /* As the app calls it: through whatever the library exports. */
         CUresult r = cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 0);
         printf("attr=%d r=%d\n", v, (int)r);
+        /* Looked up: by dlsym, and through cuGetProcAddress (the hook table). */
+        CUresult (*f)(int *, CUdevice_attribute, CUdevice) = dlsym(RTLD_DEFAULT, "cuDeviceGetAttribute");
+        void *g = NULL;
+        int d = -1, e = -1, hooked = 0;
+        if (f) f(&d, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 0);
+        if (w_gpa1("cuDeviceGetAttribute", &g, 12000, 0) == CUDA_SUCCESS && g)
+            ((CUresult (*)(int *, CUdevice_attribute, CUdevice))g)(&e, CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED, 0);
+        for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++)
+            hooked |= hooks[i].name && !strcmp(hooks[i].name, "cuDeviceGetAttribute");
+        printf("dlsym=%d gpa=%d hooked=%d\n", d, e, hooked);
         return 0;
     }
     if (!strcmp(c, "fabric") || !strcmp(c, "plain")) {
@@ -436,6 +477,107 @@ int main(int argc, char **argv)
         printf("import_maps=%d gone=%d down=%d sentinel=%d\n", n_maps, gone, down, stub_imp_read(0x50000000) == 0x5a);
         return 0;
     }
+    if (!strcmp(c, "coherent") || !strcmp(c, "reuse")) {
+        /* The app exports an allocation as a fabric handle and imports
+         * and maps its own export. "coherent": NCCL's way to register it,
+         * a retain and its release, then a checkpoint; after the restore
+         * the app maps its own handle again at a new address and writes
+         * there, which its import must read. "reuse" (STUB_REUSE): two
+         * such allocations, and two checkpoints, whose "load" hands out
+         * the freed handle values again (swapped, the first time); then
+         * the same write through the first one's handle. */
+        int two = c[0] == 'r';
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000), h2 = 0, ih = 0, t = 0;
+        CUmemFabricHandle fh;
+        printf("export=%d", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        printf(" import=%d\n", (int)w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC));
+        if (w_map(0x50000000, SZ, 0, ih, 0) != CUDA_SUCCESS) exit(3);
+        if (two) {
+            h2 = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x30000000);
+            memset(stub_mem[2], 0x6b, SZ);
+            if (w_export(&fh, h2, CU_MEM_HANDLE_TYPE_FABRIC, 0) || w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) ||
+                w_map(0x58000000, SZ, 0, ih, 0)) exit(3);
+        } else if (w_retain(&t, (void *)0x10000000) != CUDA_SUCCESS || w_release(t) != CUDA_SUCCESS) exit(3);
+        char rep[512];
+        for (int cycle = 0; cycle < 1 + two; cycle++) {
+            quiesce();
+            do_release(rep, sizeof(rep), NULL);
+            printf("release%d=%d ", cycle, !strncmp(rep, "ok", 2));
+            do_load(rep, sizeof(rep), NULL);
+            printf("load%d=%d ", cycle, !strncmp(rep, "ok", 2));
+            do_remap(rep, sizeof(rep), NULL);
+            printf("remap%d=%d\n", cycle, !strncmp(rep, "ok", 2));
+            gate_open();
+        }
+        int gone = 0;
+        for (int j = 0; j < n_maps; j++) gone += maps[j].gone;
+        printf("gone=%d a=%d b=%d", gone, stub_imp_read(0x50000000), two ? stub_imp_read(0x58000000) : -1);
+        unsigned char v[4] = { 0x77, 0x77, 0x77, 0x77 };
+        if (w_map(0x60000000, SZ, 0, h, 0) != CUDA_SUCCESS || cuMemcpyHtoD_v2(0x60000000, v, sizeof(v))) exit(3);
+        printf(" after_write=%d b_after=%d\n", stub_imp_read(0x50000000), two ? stub_imp_read(0x58000000) : -1);
+        return 0;
+    }
+    if (!strcmp(c, "lastref") || !strcmp(c, "heldretain") || !strcmp(c, "unmap_late") || !strcmp(c, "late_import")) {
+        /* "lastref": the app imports and maps its own fabric export, then
+         * unmaps and releases the exporter's allocation (the import keeps
+         * the memory). "heldretain": the app retains a second reference
+         * to its export and keeps it. "unmap_late": the app unmaps its
+         * export after "quiesce", keeping the handle. "late_import": it
+         * imports another node's memory after "quiesce". Then a
+         * checkpoint, rolled back with "load" if "release" refuses. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000), ih = 0, t = 0;
+        CUmemFabricHandle fh;
+        printf("export=%d\n", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        if (!strcmp(c, "lastref") && (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) ||
+                                      w_map(0x50000000, SZ, 0, ih, 0) || w_unmap(0x10000000, SZ) || w_release(h)))
+            exit(3);
+        if (!strcmp(c, "heldretain") && w_retain(&t, (void *)0x10000000)) exit(3);
+        quiesce();
+        if (!strcmp(c, "unmap_late") && w_unmap(0x10000000, SZ)) exit(3);
+        if (!strcmp(c, "late_import")) {
+            memset(&fh, 0x7e, sizeof(fh));
+            if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC)) exit(3);
+        }
+        char rep[512];
+        do_release(rep, sizeof(rep), NULL);
+        printf("release=%s\n", rep[0] ? rep : "ok");
+        untouched(1);
+        do_load(rep, sizeof(rep), NULL);
+        printf("load=%s\n", rep);
+        return 0;
+    }
+    if (!strcmp(c, "peerlive")) {
+        /* Another process exports an allocation as a fabric handle; this
+         * one imports and maps it. "quiesce" passes; then the exporter
+         * unmaps and releases its allocation (this import keeps the
+         * memory), and "quiesce" must refuse: the exporter cannot give
+         * it back. */
+        int up[2], down[2];
+        CUmemFabricHandle fh;
+        if (pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (!k) {
+            CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+            char b;
+            if (w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || write(up[1], &fh, sizeof(fh)) != sizeof(fh) ||
+                read(down[0], &b, 1) != 1 || w_unmap(0x10000000, SZ) || w_release(h) || write(up[1], "d", 1) != 1)
+                _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        CUmemGenericAllocationHandle ih = 0;
+        char b;
+        if (read(up[0], &fh, sizeof(fh)) != sizeof(fh)) return 4;
+        if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) return 3;
+        printf("peer=%d\n", imps[0].peer == k);
+        quiesce();
+        gate_open();
+        if (write(down[1], "x", 1) != 1 || read(up[0], &b, 1) != 1) return 5;
+        quiesce();
+        kill(k, SIGKILL);
+        waitpid(k, NULL, 0);
+        return 0;
+    }
     if (!strcmp(c, "import")) {
         CUmemFabricHandle fh;
         memset(&fh, 0x7e, sizeof(fh));
@@ -487,15 +629,20 @@ class FabricVisible(unittest.TestCase):
             key = line.split("=", 1)[0]
             if key in ("quiesce", "release", "load"):
                 out[key] = line[len(key) + 1:]
+                out.setdefault(key + "s", []).append(out[key])
                 continue
             out.update(kv.split("=", 1) for kv in line.split() if "=" in kv)
         out["log"] = p.stderr
         return out
 
     def test_attribute_reads_as_the_driver_reports(self):
+        # Linked directly, through dlsym and through cuGetProcAddress (the
+        # shim's hook table): a hook there would hide it from apps that
+        # look it up (CodeRabbit).
         for fabric in (None, "0", "1"):
             out = self.probe("attr", fabric)
             self.assertEqual((out["attr"], out["r"]), ("1", "0"), "NVSNAP_GPUSHARE_FABRIC=%s: %s" % (fabric, out))
+            self.assertEqual((out["dlsym"], out["gpa"], out["hooked"]), ("1", "1", "0"), out)
         self.assertNotIn("hiding fabric", out["log"])
 
     def test_fabric_allocation_reaches_the_driver_and_quiesces(self):
@@ -595,48 +742,97 @@ class FabricVisible(unittest.TestCase):
                         "the rollback's load must re-create only the dropped allocation: %s" % out)
         self.assertEqual((out["creates"], out["h1"], out["h2"], out["contents"]), ("3", "3", "2", "1"), out)
 
-    def test_exporter_mapping_moved_keeps_the_import(self):
+    def test_exporter_mapping_moved_refuses_untouched(self):
         # Hostile app: it imports its own fabric export, then moves the
-        # exporter's mapping to another address. The allocation is live;
-        # before, its id went with the old address, and remap took the
-        # import's memory as freed: it reported success with the import
-        # left unmapped ("gone"). Invariant 9: an id names the allocation.
-        # "tempref": a retain before the unmap and its release after it.
-        # After the restore the import must read the exporter's original
-        # contents (0x5a), not only be mapped.
-        for case in ("moved", "moved_mapfirst", "tempref"):
+        # exporter's mapping (unmaps it and maps it elsewhere, maps it
+        # elsewhere first, or holds a temporary reference while it does).
+        # An id names an allocation and is never moved (invariant 9); what
+        # the shim's records cannot prove it can give back at "load" is
+        # refused: quiesce refuses, named, and the app runs on untouched
+        # (invariant 5). Before, the ninth pass moved the id and restored,
+        # and the tenth pass found states that tracking missed.
+        for case in ("moved", "moved_mapfirst", "tempref", "relretain", "unmapped"):
             out = self.probe(case)
-            self.assertEqual((out["export"], out["import"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
-            self.assertTrue(out["release"].startswith("ok released"), out)
-            self.assertTrue(out["load"].startswith("ok loaded"), out)
-            self.assertTrue(out["remap"].startswith("ok"), out)
-            self.assertEqual((out["import_maps"], out["gone"], out["down"]), ("1", "0", "0"),
-                             "%s: the import's memory was taken as freed: %s" % (case, out))
-            self.assertEqual(out["sentinel"], "1", "%s: the import does not read the exporter's memory: %s" % (case, out))
+            self.assertEqual((out["export"], out["import"]), ("0", "0"), out)
+            self.assertTrue(out["quiesce"].startswith(
+                "err shared allocation (id 1) was unmapped while still referenced"), "%s: %s" % (case, out))
+            self.assertEqual(out["gates_closed"], "0", "%s: %s" % (case, out))
 
-    def test_exporter_mapping_moved_with_a_temporary_reference_keeps_the_import(self):
-        # Hostile app: it moves the exporter's mapping holding a temporary
-        # reference (retain, unmap, release it, map again), or after
-        # releasing its own handle, through a retained one. The allocation
-        # stays live throughout: before, the temporary release (or the
-        # earlier one) dropped its id, and remap took the import's memory
-        # as freed ("gone"). Liveness is the app's reference count, not the
-        # last handle call (invariants 9, 10).
-        for case in ("tempref", "relretain"):
-            out = self.probe(case)
-            self.assertEqual((out["export"], out["import"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
-            self.assertTrue(out["release"].startswith("ok released"), out)
-            self.assertTrue(out["remap"].startswith("ok"), out)
-            self.assertEqual((out["import_maps"], out["gone"], out["down"]), ("1", "0", "0"),
-                             "%s: the import's memory was taken as freed: %s" % (case, out))
+    def test_balanced_retain_restores_coherently(self):
+        # NCCL registers an export with a retain and its release. After the
+        # restore, the app maps its own handle again at a new address and
+        # writes there: its import must read the write (one allocation).
+        # Before, the temporary release was taken for the app's own: the
+        # app's handle still named the old memory, and the import read
+        # stale data (tenth pass).
+        out = self.probe("coherent")
+        self.assertEqual((out["quiesce"], out["release0"], out["load0"], out["remap0"]), ("ok quiesced", "1", "1", "1"), out)
+        self.assertEqual((out["gone"], out["a"]), ("0", str(0x5a)), out)
+        self.assertEqual(out["after_write"], str(0x77), "the app's handle and its import name different memory: %s" % out)
 
-    def test_exporter_unmapped_but_held_refuses(self):
-        # The app unmaps its exported allocation and keeps the handle:
-        # release cannot save it and a re-import would find nothing.
-        # Quiesce refuses (invariant 5) and changes nothing.
-        out = self.probe("unmapped")
-        self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) is unmapped and not released"), out)
+    def test_handle_values_reused_across_two_checkpoints(self):
+        # Two exports, two checkpoints, and "load" hands the freed handle
+        # values out again, swapped the first time (CodeRabbit: a count
+        # kept by value followed the other allocation). Both imports read
+        # their own exporter's memory after each restore, and a write
+        # through the first one's handle reaches its import only.
+        out = self.probe("reuse", stub_env={"STUB_REUSE": "1"})
+        self.assertEqual(out["quiesces"], ["ok quiesced", "ok quiesced"], out)
+        for c in "01":
+            self.assertEqual((out["release" + c], out["load" + c], out["remap" + c]), ("1", "1", "1"), out)
+        self.assertEqual((out["gone"], out["a"], out["b"]), ("0", str(0x5a), str(0x6b)), out)
+        self.assertEqual((out["after_write"], out["b_after"]), (str(0x77), str(0x6b)), out)
+
+    def test_exporters_last_reference_released_under_its_import_refuses(self):
+        # The app unmaps and releases its exported allocation while its own
+        # import still maps it. Before, quiesce passed and the restore left
+        # the import unmapped ("gone"). Now quiesce refuses, named.
+        out = self.probe("lastref")
+        self.assertTrue(out["quiesce"].startswith("err import of handle "), out)
+        self.assertIn("was freed or unmapped", out["quiesce"])
         self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_peer_exporter_freed_under_an_import_refuses(self):
+        # Another process exports; this one imports and maps it. Quiesce
+        # passes; once the exporter unmaps and releases its allocation, it
+        # cannot give it back at the restore, and this quiesce refuses
+        # (the exporter answers "live" by id). Before, it passed and the
+        # restore left the import unmapped.
+        out = self.probe("peerlive")
+        self.assertEqual(out["peer"], "1", out)
+        self.assertEqual(out["quiesces"][0], "ok quiesced", out)
+        self.assertTrue(out["quiesces"][1].startswith("err import of handle "), out)
+        self.assertIn('answers "err gone"', out["quiesces"][1])
+
+    def test_retained_reference_held_refuses(self):
+        # The app holds a second reference to its export (a retain it
+        # keeps). "load" can give back one reference, not two: refused at
+        # quiesce, untouched (CodeRabbit). Before, it was saved, and the
+        # old memory stayed pinned.
+        out = self.probe("heldretain")
+        self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) holds a reference the app retained "
+                                                  "and has not released"), out)
+        self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_unmapped_after_quiesce_refused_and_rollback_loads(self):
+        # The app unmaps its export after quiesce, keeping the handle:
+        # release refuses before it changes anything, and the rollback's
+        # "load" exports nothing for it. Before, "load" retained a handle at
+        # no address and failed, so the rollback stopped (CodeRabbit).
+        out = self.probe("unmap_late")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertTrue(out["release"].startswith("err shared allocation (id 1) was unmapped"), out)
+        self.assertEqual((out["untouched"], out["releases"]), ("1", "0"), out)
+        self.assertTrue(out["load"].startswith("ok loaded"), "the rollback's load must succeed: %s" % out)
+
+    def test_import_after_quiesce_refused_at_release(self):
+        # Another node's memory imported after quiesce, off the fabric
+        # path: release refuses before it changes anything. Before, it
+        # released and the restore could not import it again (CodeRabbit).
+        out = self.probe("late_import")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertTrue(out["release"].startswith("err fabric handle import of handle "), out)
+        self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"), out)
 
     def test_export_its_own_gpu_cannot_access_is_refused(self):
         # Two GPUs; only GPU 1 has access to GPU 0's exported allocation.
