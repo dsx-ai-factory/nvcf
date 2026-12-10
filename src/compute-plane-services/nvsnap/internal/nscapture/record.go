@@ -79,7 +79,8 @@ type Record struct {
 	ServiceAddrs string
 	// Services are the captured namespace's Services, each as
 	// "name=IP[/IP]" (every cluster address, a dual-stack Service's both)
-	// or "name=None" (headless), sorted (RecordedServices), and
+	// "name=None" (headless) or "name=ExternalName", sorted
+	// (RecordedServices), and
 	// ServicesRecorded that the capture recorded them (none is "none").
 	// A restore into another namespace points each one's names and
 	// address at the same-named Service there: a process that built
@@ -572,12 +573,17 @@ func IdentityDrift(rec Record, ns string, byValue []string, placeholders []*core
 // dual-stack Service's IPv4 and IPv6), a headless one as "name=None". A
 // headless Service's own name resolves to its endpoints, which a restore
 // elsewhere points at the same-named Service's in the new namespace. An
-// ExternalName Service, which has no address of the namespace, is left
-// out: its name answers the same external name wherever it is resolved.
+// ExternalName Service is "name=ExternalName": its name resolves only
+// through its namespace's DNS record, which a restore elsewhere cannot
+// point at another name, so it restores only into its own namespace.
 func RecordedServices(svcs []corev1.Service) []string {
 	var out []string
 	for _, s := range svcs {
-		if s.Spec.Type == corev1.ServiceTypeExternalName || strings.ContainsAny(s.Name, ",=/") {
+		if strings.ContainsAny(s.Name, ",=/") {
+			continue
+		}
+		if s.Spec.Type == corev1.ServiceTypeExternalName {
+			out = append(out, s.Name+"="+ExternalNameService)
 			continue
 		}
 		if s.Spec.ClusterIP == corev1.ClusterIPNone {
@@ -595,6 +601,9 @@ func RecordedServices(svcs []corev1.Service) []string {
 	sort.Strings(out)
 	return out
 }
+
+// ExternalNameService marks an ExternalName Service in Record.Services.
+const ExternalNameService = "ExternalName"
 
 // ServiceClusterIPs are s's cluster addresses: every one of
 // Spec.ClusterIPs (a dual-stack Service has two), else Spec.ClusterIP.

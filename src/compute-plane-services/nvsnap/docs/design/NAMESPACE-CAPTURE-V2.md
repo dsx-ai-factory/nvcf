@@ -820,9 +820,13 @@ cannot serve again.
   namespace it would reach the captured instance, which still runs. So
   the capture records every Service of its namespace (`serviceRoutes`:
   `name=IP[/IP]` with each cluster address, a dual-stack Service's both,
-  `name=None` for a headless one, `none` when there are none; an
-  ExternalName Service answers the same anywhere and is left out;
-  `nscapture.RecordedServices`). The Services must be the same at the
+  `name=None` for a headless one, `name=ExternalName` for an
+  ExternalName one, `none` when there are none;
+  `nscapture.RecordedServices`). An ExternalName Service's name resolves
+  only through its namespace's DNS record, which goes with the
+  namespace, and `/etc/hosts` cannot point a name at another name: a
+  capture with one restores only into its own namespace, refused
+  elsewhere by name (`TestCrossNamespaceServicesRefuseAnExternalNameService`). The Services must be the same at the
   attempt's second read of the namespace, before any member is held, or
   the attempt is refused and tried again
   (`TestCaptureServiceAddedMidAttemptAborts`). A restore into another

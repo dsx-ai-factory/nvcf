@@ -138,3 +138,18 @@ func TestRestoreClusterDomain(t *testing.T) {
 		t.Errorf("aliases %+v: the name under an unknown domain is not left to the restoring agent", got)
 	}
 }
+
+// An ExternalName Service's name (ext.sr-a.svc) resolves only through the
+// captured namespace's DNS record, which goes with that namespace (NVCF
+// tears it down), and /etc/hosts cannot point a name at another name. A
+// restore elsewhere is refused, naming it; into its own namespace nothing
+// changes.
+func TestCrossNamespaceServicesRefuseAnExternalNameService(t *testing.T) {
+	ext := corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-b", Name: "ext"}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "example.org"}}
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", []string{"ext=ExternalName"}, []corev1.Service{ext}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "Service ext of the captured namespace sr-a is an ExternalName Service") || !strings.Contains(err.Error(), "DNS record") {
+		t.Errorf("an ExternalName Service: %v, want a refusal naming it", err)
+	}
+	if moves, names, err := crossNamespaceServices("sr-a", "sr-a", []string{"ext=ExternalName"}, nil, nil, nil, nil); moves != "" || names != nil || err != nil {
+		t.Errorf("same namespace: %q %v %v", moves, names, err)
+	}
+}

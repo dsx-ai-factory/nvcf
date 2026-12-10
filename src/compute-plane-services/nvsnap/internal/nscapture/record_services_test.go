@@ -106,7 +106,7 @@ func TestCaptureRecordsEveryServiceOfItsNamespace(t *testing.T) {
 	if !ok {
 		t.Fatalf("no record %s", res.Key)
 	}
-	want := []string{"backend=10.96.0.10/fd00::10", "workers=None"}
+	want := []string{"backend=10.96.0.10/fd00::10", "ext=ExternalName", "workers=None"}
 	if !rec.ServicesRecorded || !reflect.DeepEqual(rec.Services, want) {
 		t.Fatalf("recorded %v (%v), want %v", rec.Services, rec.ServicesRecorded, want)
 	}

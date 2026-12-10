@@ -73,6 +73,11 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 			return fmt.Errorf("Service %s of the captured namespace %s has no counterpart %s in %s: "+
 				"a name of it the restored processes hold (%s.%s.svc) would reach the captured instance", name, from, what, to, name, from)
 		}
+		if olds == nscapture.ExternalNameService {
+			return "", nil, fmt.Errorf("Service %s of the captured namespace %s is an ExternalName Service: its name (%s.%s.svc) resolves "+
+				"only through that namespace's DNS record, which goes with the namespace, and /etc/hosts cannot point a name at another name; "+
+				"the capture restores only into %s", name, from, name, from, from)
+		}
 		nw, ok := now[name]
 		if !ok {
 			return "", nil, lost("")
