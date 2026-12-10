@@ -5,8 +5,12 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sirupsen/logrus"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
@@ -55,5 +59,26 @@ func TestDataFSVerdictAllowed(t *testing.T) {
 		if got := (DataFSVerdict{Result: r}).Allowed(); got != want {
 			t.Errorf("%s: Allowed() = %v, want %v", r, got, want)
 		}
+	}
+}
+
+// An agent the guard blocks still releases what its earlier run held: a
+// pod frozen for a capture that the restart cut short is thawed, though
+// the blocked agent starts nothing else.
+func TestRecoverWhileBlockedThawsHolds(t *testing.T) {
+	a := &Agent{config: Config{CheckpointDir: t.TempDir()}}
+	log := logrus.NewEntry(logrus.New())
+	pod := fakePodCgroup(t, "cri-a", "cri-b")
+	if err := a.holdCgroups(holdKey("s1", "ns", "p"), filepath.Join(pod, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	RecoverWhileBlocked(context.Background(), a.config, nil, log)
+	for _, c := range []string{"cri-a", "cri-b"} {
+		if frozenState(t, filepath.Join(pod, c)) != "0" {
+			t.Errorf("%s still frozen after a blocked agent started", c)
+		}
+	}
+	if ents, _ := os.ReadDir(a.holdRecordDir()); len(ents) != 0 {
+		t.Errorf("hold records left: %d", len(ents))
 	}
 }

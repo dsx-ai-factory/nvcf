@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -55,4 +56,19 @@ func RecordDataFSBlockedEvent(ctx context.Context, kc kubernetes.Interface, node
 	}
 	_, err := kc.CoreV1().Events(metav1.NamespaceDefault).Create(ctx, ev, metav1.CreateOptions{})
 	return err
+}
+
+// RecoverWhileBlocked releases what an earlier run of the agent left
+// behind, for an agent the data filesystem guard blocks: pods it held
+// frozen for a capture are thawed (invariant: every hold is released on
+// every path, an agent restart included), and pods whose dump it cut short
+// are deleted for their controllers to replace, in the background while
+// the blocked agent serves. It starts no capture or restore. kc may be nil;
+// interrupted dumps are then left for a later run with a client.
+func RecoverWhileBlocked(ctx context.Context, cfg Config, kc kubernetes.Interface, log *logrus.Entry) {
+	a := &Agent{config: cfg, kubeClient: kc, log: log.Logger}
+	a.recoverPodHolds(log.WithField("subsys", "pod-hold"))
+	if kc != nil {
+		go a.recoverInterruptedSources(ctx, log.WithField("subsys", "capture-marker"))
+	}
 }
