@@ -41,7 +41,7 @@ class PullSecretChecks(unittest.TestCase):
         stub.write_text(KUBECTL_STUB)
         stub.chmod(0o700)
         self.env = {key: value for key, value in os.environ.items()
-                    if key not in ("NGC_API_KEY", "REGISTRY", "REGISTRY_USER")}
+                    if key not in ("NGC_API_KEY", "REGISTRY", "REGISTRY_USER", "REGISTRY_PASSWORD")}
         self.env.update(RECORD=str(self.record),
                         PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
@@ -86,13 +86,21 @@ class PullSecretChecks(unittest.TestCase):
         self.assertNotIn(KEY, result.stdout + result.stderr)
 
     def test_uses_another_registry_and_user(self):
-        env = {**self.env, "NGC_API_KEY": KEY, "REGISTRY": "registry.example.com",
-               "REGISTRY_USER": "robot"}
+        env = {**self.env, "REGISTRY_PASSWORD": KEY, "REGISTRY": "registry.example.com",
+               "REGISTRY_USER": "robot", "NGC_API_KEY": "nvapi-not-for-the-mirror"}
         result = subprocess.run(["bash", str(SCRIPT)], env=env,
                                 stdin=subprocess.DEVNULL, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_secrets_hold_key("registry.example.com", "robot")
         self.assert_key_never_leaks()
+
+    def test_does_not_send_the_ngc_key_to_another_registry(self):
+        env = {**self.env, "NGC_API_KEY": KEY, "REGISTRY": "registry.example.com"}
+        result = subprocess.run(["bash", str(SCRIPT)], env=env,
+                                stdin=subprocess.DEVNULL, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("REGISTRY_PASSWORD", result.stderr)
+        self.assertEqual(self.calls(), [])
 
     def test_prompts_for_the_key_in_a_terminal(self):
         controller, terminal = pty.openpty()
@@ -103,7 +111,7 @@ class PullSecretChecks(unittest.TestCase):
         self.addCleanup(process.kill)
         # Type the key only after the prompt: turning echo off discards earlier input.
         prompt = b""
-        while b"registry password:" not in prompt:
+        while b"NGC API key:" not in prompt:
             ready = select.select([process.stderr], [], [], 30)[0]
             self.assertTrue(ready, f"no prompt: {prompt!r}")
             chunk = os.read(process.stderr.fileno(), 1024)
