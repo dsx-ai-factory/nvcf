@@ -77,13 +77,14 @@ class UpgradeGuideFormatChecks(unittest.TestCase):
                     first = next(n for n, text in prose if text)
                     self.assertTrue(prose[[n for n, _ in prose].index(first)][1].startswith("| Item |"),
                                     "the stage table comes first under the heading")
-                    do = [n for n, text in prose if text == "Do:"]
-                    done = [n for n, text in prose if text == "Done when:"]
+                    labels = stage.labels()
+                    do = [n for n, label in labels if label == "Do"]
+                    done = [n for n, label in labels if label == "Done when"]
                     self.assertEqual(1, len(do))
                     self.assertEqual(1, len(done))
                     self.assertLess(do[0], done[0])
                     after_done = [text for n, text in prose if n > done[0] and text]
-                    self.assertTrue(after_done, "'Done when:' needs a condition")
+                    self.assertTrue(after_done, "'Done when' needs a condition")
 
     def test_no_stage_returns_before_the_recovery_boundary(self):
         for guide in GUIDES:

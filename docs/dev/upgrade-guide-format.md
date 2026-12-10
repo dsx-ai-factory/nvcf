@@ -31,11 +31,11 @@ not use the format. A conditional stage stays at its place in the procedure.
 | If it fails | Investigate each failed job before you continue. Do not disable hooks. |
 | Recovery | Crosses the recovery boundary. The migrations add columns, and a rollback does not remove them. |
 
-Do:
+<div className="stage-label">Do:</div>
 
 (the explanation and the commands of the stage)
 
-Done when:
+<div className="stage-label">Done when:</div>
 
 (the completion condition that the guide states)
 
@@ -54,7 +54,9 @@ The stage table comes first under the heading. Its rows:
 The recovery boundary is the first stage that a return to the previous
 packages does not undo. No stage after it is before it.
 
-`Do:` and `Done when:` are lines of their own. `Do:` holds the explanation and
+`Do:` and `Done when:` are lines of their own, written as the `stage-label`
+element above so that `fern/custom.css` sets them apart from the text. Do not
+use bold for them. `Do:` holds the explanation and
 the commands. `Done when:` holds the condition that completes the stage. Add
 a `Manual:` line only when a person reads output to decide, and name that
 output.
