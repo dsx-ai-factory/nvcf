@@ -244,7 +244,6 @@ func (c *Client) GenerateAPIKey(ctx context.Context, description string, expires
 
 	if c.config.Debug {
 		logging.Debug("API key generation response status: %d", resp.StatusCode)
-		logging.Debug("API key generation response: %s", string(body))
 	}
 
 	// Check status code
@@ -263,6 +262,14 @@ func (c *Client) GenerateAPIKey(ctx context.Context, description string, expires
 		return "", fmt.Errorf("API key value not found in response")
 	}
 
+	if c.config.Debug {
+		redactedResponse := make(map[string]interface{})
+		for k, v := range response { redactedResponse[k] = v }
+		redactedResponse["value"] = "[REDACTED]"
+		if redactedJSON, err := json.Marshal(redactedResponse); err == nil {
+			logging.Debug("API key generation response: %s", string(redactedJSON))
+		}
+	}
 	if c.config.Debug {
 		logging.Debug("Successfully generated API key - Length: %d", len(value))
 	}
