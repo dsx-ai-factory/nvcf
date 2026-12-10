@@ -609,10 +609,11 @@ rollback.
   (`err fabric handle import of handle N has no exporter on this node ...`;
   not `busy`, so the tool does not retry it), and the process runs on
   untouched (`fabric_path` in `gpushare.c`). On either path, `quiesce` also
-  refuses memory exported as a fabric handle that `load` could not copy into
-  a new allocation, such as one mapped at two addresses (`err fabric handle
-  export of allocation 0x... (id N) cannot be exported again at load: mapped
-  at 2 addresses`; `replace_check` in `gpushare.c`). The annotation
+  refuses memory exported as a fabric handle that `release` does not save
+  and `load` could not copy into a new allocation, such as one mapped at two
+  addresses or host memory no GPU maps (`err fabric handle export of
+  allocation 0x... (id N) cannot be exported again at load: mapped at 2
+  addresses`; `xd_probe` and `replace_check` in `gpushare.c`). The annotation
   `nvsnap.io/gpushare-fabric: "true"` is never needed to keep a workload
   healthy.
 - Multi-node NVLink: fabric handles change across a restore, and a node must

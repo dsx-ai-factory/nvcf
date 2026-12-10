@@ -504,7 +504,7 @@ static int lock_ctl(void)
 
 static int fabric_path(void);
 static int fexp_lmap(int i);
-static int xd_eligible(int k);
+static CUresult xd_probe(int k, struct xdrop *x, int *save);
 static CUresult replace_check(int k, CUmemAllocationProp *p, char *why, size_t n);
 
 /* Entries are found by the value the app holds, never by cur_h: after a
@@ -1495,14 +1495,21 @@ static void do_quiesce(char *reply, size_t n)
                      : "err multicast import of handle %llu has no known creator",
                      (unsigned long long)mcs[i].app_h);
     /* Memory exported as a fabric handle that "release" does not save and
-     * free (xd_eligible: it comes back new at "load") is replaced at "load"
-     * before it is exported again (see replace_alloc). One it cannot
-     * replace (mapped at two addresses, say) would fail that "load" after
-     * the workload has stopped: refuse it here instead, as "load" decides. */
+     * free (xd_probe: what it saves comes back new at "load") is replaced at
+     * "load" before it is exported again (see replace_alloc). One it cannot
+     * replace (mapped at two addresses, or host memory no GPU maps) would
+     * fail that "load" after the workload has stopped: refuse it here
+     * instead, as "release" and "load" will decide. */
     for (int i = 0; !reply[0] && i < n_fexps; i++) {
-        int k = fexp_lmap(i);
+        int k = fexp_lmap(i), save = 0;
+        if (k < 0) continue;
+        struct xdrop x;
         char why[96];
-        if (k >= 0 && !xd_eligible(k) && replace_check(k, NULL, why, sizeof(why)) != CUDA_SUCCESS)
+        CUresult e = xd_probe(k, &x, &save);
+        if (e != CUDA_SUCCESS)
+            snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu): %s",
+                     (unsigned long long)lmaps[k].va, fexps[i].id, errstr(e));
+        else if (!save && replace_check(k, NULL, why, sizeof(why)) != CUDA_SUCCESS)
             snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu) cannot be exported again "
                      "at load: %s", (unsigned long long)lmaps[k].va, fexps[i].id, why);
     }
@@ -3968,44 +3975,58 @@ static int xd_eligible(int k)
     return 1;
 }
 
+/* Does "release" save and free lmaps[k] (mu held)? *save, and in x what
+ * it saves it with. "quiesce" asks too (see do_quiesce). */
+static CUresult xd_probe(int k, struct xdrop *x, int *save)
+{
+    const struct lmap *l = &lmaps[k];
+    *save = 0;
+    if (!xd_eligible(k)) return CUDA_SUCCESS;
+    memset(x, 0, sizeof(*x));
+    x->va = l->va;
+    x->size = l->size;
+    x->old = l->h;
+    x->app_rel = l->app_rel;
+    CUmemGenericAllocationHandle rh;  /* the app's handle may be released */
+    CUresult r = CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)l->va);
+    if (r != CUDA_SUCCESS) return r;
+    r = CU(cuMemGetAllocationPropertiesFromHandle, &x->prop, rh);
+    REAL(r_release, "cuMemRelease")(rh);
+    if (r != CUDA_SUCCESS) return r;
+    int host = x->prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    if (x->prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE && !host) return CUDA_SUCCESS;
+    int ndev = 0;
+    CU(cuDeviceGetCount, &ndev);
+    x->sv.dev = host ? -1 : x->prop.location.id;
+    for (int d = 0; d < ndev && d < MAX_DEV; d++) {
+        CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
+        unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+        if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE) {
+            x->acc[x->na++] = (CUmemAccessDesc){ loc, (CUmemAccess_flags)f };
+            if (x->sv.dev < 0) x->sv.dev = d;  /* host memory: copied through a device that maps it */
+        }
+    }
+    if (host) {
+        unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+        if (CU(cuMemGetAccess, &f, &x->prop.location, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
+            x->acc[x->na++] = (CUmemAccessDesc){ x->prop.location, (CUmemAccess_flags)f };
+        if (x->sv.dev < 0) return CUDA_SUCCESS;
+    }
+    *save = 1;
+    return CUDA_SUCCESS;
+}
+
 /* "release": save and free them (mu held). */
 static CUresult xdrop_save_all(int *nx, size_t *nb)
 {
     CUresult r = CUDA_SUCCESS;
     for (int k = 0; r == CUDA_SUCCESS && k < n_lmaps; k++) {
-        if (!xd_eligible(k)) continue;
         struct lmap *l = &lmaps[k];
         struct xdrop x;
-        memset(&x, 0, sizeof(x));
-        x.va = l->va;
-        x.size = l->size;
-        x.old = l->h;
-        x.app_rel = l->app_rel;
-        CUmemGenericAllocationHandle rh;  /* the app's handle may be released */
-        if ((r = CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)l->va)) != CUDA_SUCCESS) break;
-        r = CU(cuMemGetAllocationPropertiesFromHandle, &x.prop, rh);
-        REAL(r_release, "cuMemRelease")(rh);
-        if (r != CUDA_SUCCESS) break;
-        int host = x.prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA;
-        if (x.prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE && !host) continue;
-        int ndev = 0;
-        CU(cuDeviceGetCount, &ndev);
-        x.sv.dev = host ? -1 : x.prop.location.id;
-        for (int d = 0; d < ndev && d < MAX_DEV; d++) {
-            CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
-            unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
-            if (CU(cuMemGetAccess, &f, &loc, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE) {
-                x.acc[x.na++] = (CUmemAccessDesc){ loc, (CUmemAccess_flags)f };
-                if (x.sv.dev < 0) x.sv.dev = d;  /* host memory: copied through a device that maps it */
-            }
-        }
-        if (host) {
-            unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
-            if (CU(cuMemGetAccess, &f, &x.prop.location, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
-                x.acc[x.na++] = (CUmemAccessDesc){ x.prop.location, (CUmemAccess_flags)f };
-            if (x.sv.dev < 0) continue;
-        }
-        if (host) {
+        int save = 0;
+        if ((r = xd_probe(k, &x, &save)) != CUDA_SUCCESS) break;
+        if (!save) continue;
+        if (x.prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
             int dn = dev_numa(x.sv.dev);
             x.numa = dn == x.prop.location.id ? dn : -1;
             logf_("shared host allocation %#llx+%zu: NUMA node %d, GPU %d's node %d%s", (unsigned long long)l->va,

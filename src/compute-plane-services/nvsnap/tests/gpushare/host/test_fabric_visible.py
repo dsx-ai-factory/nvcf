@@ -23,7 +23,8 @@ that would change them. The test checks that
     fabric path the same import quiesces;
   * "quiesce" refuses memory exported as a fabric handle that "load" could
     not export again: an allocation mapped at more than one address, which
-    replace_alloc does not replace (NOT_SUPPORTED). The reply names that
+    replace_alloc does not replace (NOT_SUPPORTED), or host memory no GPU
+    maps, which "release" does not save either. The reply names that
     cause and is not "busy"; the gates open again and the memory is neither
     unmapped, released nor changed. Memory exported as a fabric handle and
     mapped once quiesces;
@@ -50,7 +51,9 @@ STUB = r"""
 /* Each allocation is host memory; the probe reads it back. */
 #define NH 16
 unsigned char *stub_mem[NH + 1];
-int stub_creates, stub_unmaps, stub_releases, stub_mc_creates;
+CUmemAllocationProp stub_prop[NH + 1];
+CUdeviceptr stub_va[NH + 1];
+int stub_creates, stub_unmaps, stub_releases, stub_retains, stub_mc_creates;
 unsigned stub_last_types;
 CUresult cuInit(unsigned f) { (void)f; return 0; }
 CUresult cuGetErrorName(CUresult r, const char **s) { (void)r; *s = "stub"; return 0; }
@@ -74,6 +77,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *h, size_t size, const CUmemAl
     if (stub_creates >= NH) return CUDA_ERROR_OUT_OF_MEMORY;
     stub_last_types = p->requestedHandleTypes;
     stub_mem[++stub_creates] = calloc(1, size);
+    stub_prop[stub_creates] = *p;
     *h = (CUmemGenericAllocationHandle)stub_creates;
     return 0;
 }
@@ -98,14 +102,29 @@ CUresult cuMemExportToShareableHandle(void *sh, CUmemGenericAllocationHandle h, 
 }
 CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *p, CUmemGenericAllocationHandle h)
 {
-    (void)h;
-    memset(p, 0, sizeof(*p));
-    p->type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    p->location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    if (h < 1 || h > NH) return CUDA_ERROR_INVALID_VALUE;
+    *p = stub_prop[h];
+    return 0;
+}
+CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *h, void *va)
+{
+    for (int i = 1; i <= NH; i++)
+        if (stub_va[i] && stub_va[i] == (CUdeviceptr)va) { *h = i; stub_retains++; return 0; }
+    return CUDA_ERROR_INVALID_VALUE;
+}
+/* No GPU is granted access to anything. */
+CUresult cuMemGetAccess(unsigned long long *f, const CUmemLocation *l, CUdeviceptr va)
+{
+    (void)l; (void)va;
+    *f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
     return 0;
 }
 CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
-{ (void)va; (void)s; (void)o; (void)h; (void)f; return 0; }
+{
+    (void)s; (void)o; (void)f;
+    if (h >= 1 && h <= NH && !stub_va[h]) stub_va[h] = va;
+    return 0;
+}
 CUresult cuMemUnmap(CUdeviceptr va, size_t s) { (void)va; (void)s; stub_unmaps++; return 0; }
 CUresult cuMemRelease(CUmemGenericAllocationHandle h) { (void)h; stub_releases++; return 0; }
 """
@@ -115,7 +134,7 @@ PROBE = r"""
 #include "gpushare.c"
 
 extern unsigned char *stub_mem[];
-extern int stub_creates, stub_unmaps, stub_releases;
+extern int stub_creates, stub_unmaps, stub_releases, stub_retains;
 extern unsigned stub_last_types;
 
 #define SZ (2u << 20)
@@ -129,10 +148,10 @@ static void quiesce(void)
 }
 
 /* An allocation of the given handle types, mapped and filled. */
-static CUmemGenericAllocationHandle alloc(CUmemAllocationHandleType types, CUdeviceptr va)
+static CUmemGenericAllocationHandle alloc_at(CUmemAllocationHandleType types, CUdeviceptr va, CUmemLocationType loc)
 {
     CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED, .requestedHandleTypes = types,
-                              .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+                              .location = { .type = loc, .id = 0 } };
     CUmemGenericAllocationHandle h = 0;
     CUresult r = w_mem_create(&h, SZ, &p, 0);
     printf("create=%d types=%#x\n", (int)r, stub_last_types);
@@ -142,11 +161,17 @@ static CUmemGenericAllocationHandle alloc(CUmemAllocationHandleType types, CUdev
     return h;
 }
 
+static CUmemGenericAllocationHandle alloc(CUmemAllocationHandleType types, CUdeviceptr va)
+{
+    return alloc_at(types, va, CU_MEM_LOCATION_TYPE_DEVICE);
+}
+
 static void untouched(int k)
 {
     size_t same = 0;
     for (size_t i = 0; i < SZ; i++) same += stub_mem[k][i] == 0x5a;
-    printf("untouched=%d unmaps=%d releases=%d creates=%d\n", same == SZ, stub_unmaps, stub_releases,
+    /* A reference retained and released again changes nothing. */
+    printf("untouched=%d unmaps=%d releases=%d creates=%d\n", same == SZ, stub_unmaps, stub_releases - stub_retains,
            stub_creates);
 }
 
@@ -176,17 +201,18 @@ int main(int argc, char **argv)
         quiesce();
         return 0;
     }
-    if (!strcmp(c, "export") || !strcmp(c, "alias")) {
+    if (!strcmp(c, "export") || !strcmp(c, "alias") || !strcmp(c, "hostnuma")) {
         /* Memory exported as a fabric handle; "alias": also mapped at a
-         * second address. */
-        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+         * second address; "hostnuma": host memory no GPU maps. */
+        CUmemGenericAllocationHandle h = alloc_at(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000,
+            strcmp(c, "hostnuma") ? CU_MEM_LOCATION_TYPE_DEVICE : CU_MEM_LOCATION_TYPE_HOST_NUMA);
         if (!strcmp(c, "alias") && w_map(0x20000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
         CUmemFabricHandle fh;
         CUresult r = w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0);
         printf("export=%d\n", (int)r);
         quiesce();
         untouched(1);
-        if (!strcmp(c, "alias")) {
+        if (strcmp(c, "export")) {
             /* What "load" would do with it (see do_load). */
             int k = -1;
             for (int l = 0; k < 0 && l < n_lmaps; l++)
@@ -289,6 +315,18 @@ class FabricVisible(unittest.TestCase):
             self.assertTrue(q.startswith("err fabric handle export of allocation "), out)
             self.assertIn("mapped at 2 addresses", q)
             self.assertNotIn("busy", q)
+            self.assertEqual(out["gates_closed"], "0", "a refused quiesce must let the app run on")
+            self.assertEqual((out["untouched"], out["unmaps"], out["releases"], out["creates"]),
+                             ("1", "0", "0", "1"), out)
+
+    def test_unsaved_host_fabric_export_refused_at_quiesce(self):
+        for fabric in (None, "1"):
+            out = self.probe("hostnuma", fabric)
+            q = out["quiesce"]
+            self.assertEqual(out["export"], "0", out)
+            self.assertEqual(out["replace"], "801", "load cannot replace it (NOT_SUPPORTED): %s" % out)
+            self.assertTrue(q.startswith("err fabric handle export of allocation "), out)
+            self.assertIn("not device memory", q)
             self.assertEqual(out["gates_closed"], "0", "a refused quiesce must let the app run on")
             self.assertEqual((out["untouched"], out["unmaps"], out["releases"], out["creates"]),
                              ("1", "0", "0", "1"), out)
