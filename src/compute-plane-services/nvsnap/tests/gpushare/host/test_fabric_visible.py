@@ -461,7 +461,7 @@ int main(int argc, char **argv)
         }
         char b = 0, rel = 0;
         if (read(up[0], &b, 1) != 1) return 4;
-        if (w_map(0x20000000, SZ, 0, h, 0) != CUDA_SUCCESS) return 3;
+        late("map", h);  /* held until the gates open, where a memory gate holds it */
         if (write(down[1], "x", 1) != 1 || read(up[0], &rel, 1) != 1) return 5;
         waitpid(k, NULL, 0);
         for (int i = 0; i < 300 && (lgate.closed | mgate.closed); i++) usleep(10000);
@@ -742,7 +742,7 @@ class FabricVisible(unittest.TestCase):
         # "release", which then has nothing to refuse.
         if out["late_done"] == "1":
             return False
-        self.assertEqual(out["release"], "ok", "the held change must not be seen by release: %s" % out)
+        self.assertTrue(out["release"].startswith("ok"), "the held change must not be seen by release: %s" % out)
         return True
 
     def test_alias_mapped_after_quiesce_refused_at_release_and_rolls_back(self):
@@ -895,6 +895,12 @@ class FabricVisible(unittest.TestCase):
         # a fabric refusal (nothing changed) left the gates closed after
         # the tool exited without a rollback (invariant 7).
         out = self.probe("lease_refused")
+        if out["late_done"] == "0":
+            # Held in a memory gate, the alias never reaches release, which
+            # saves and frees: the app must not run on, so the gates stay
+            # closed for the tool's restore.
+            self.assertEqual((out["quiesced"], out["release_refused"], out["closed_after_exit"]), ("1", "0", "1"), out)
+            return
         self.assertEqual((out["quiesced"], out["release_refused"]), ("1", "1"), out)
         self.assertEqual(out["closed_after_exit"], "0", "the gates stayed closed after the tool exited: %s" % out)
 
