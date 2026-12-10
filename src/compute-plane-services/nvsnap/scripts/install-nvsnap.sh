@@ -23,7 +23,11 @@
 # cert-manager.
 #
 # Usage:
-#   ./scripts/install-nvsnap.sh                       # full install (webhook on)
+#   ./scripts/install-nvsnap.sh --data-root /var/lib/kubelet/nvsnap   # full install (webhook on)
+#
+# --data-root (agent.dataRoot) is required: the node directory all nvsnap data
+# lives under. Check the nodes' disks first (docs/operate/INSTALL.md, Node data
+# paths); it must not be the container runtime's image filesystem.
 #   ./scripts/install-nvsnap.sh --without-webhook     # skip cert-manager + webhook
 #   ./scripts/install-nvsnap.sh --namespace my-nvsnap   # custom namespace
 #   ./scripts/install-nvsnap.sh --dry-run             # render manifests, don't apply
@@ -46,8 +50,9 @@ while [ "$#" -gt 0 ]; do
         --with-webhook)    WITH_WEBHOOK=true; shift ;;  # back-compat no-op (default)
         --dry-run)      DRY_RUN=true; shift ;;
         --set)          EXTRA_HELM_ARGS+=(--set "$2"); shift 2 ;;
+        --data-root)    EXTRA_HELM_ARGS+=(--set "agent.dataRoot=$2"); shift 2 ;;
         -h|--help)
-            sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's|^# \?||'
+            sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's|^# \?||'
             exit 0
             ;;
         *)
@@ -63,6 +68,11 @@ done
 step() { echo; echo "===> $*"; }
 info() { echo "     $*"; }
 fail() { echo "ERROR: $*" >&2; exit 1; }
+
+# agent.dataRoot has no default (the chart refuses to render without it);
+# ask for it before touching the cluster rather than after cert-manager.
+printf '%s\n' "${EXTRA_HELM_ARGS[@]}" | grep -q '^agent\.dataRoot=.' \
+    || fail "--data-root DIR (or --set agent.dataRoot=DIR) is required; see docs/operate/INSTALL.md, Node data paths"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
