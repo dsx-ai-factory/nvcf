@@ -285,6 +285,13 @@ spec:
 	if _, err := RenderRestoreWith(src, RestorePaths{CheckpointRoot: "relative", BundleRoot: "/b"}); err == nil {
 		t.Error("a relative checkpoint root was accepted")
 	}
+	// The filesystem root is no checkpoint root: trimmed, it rendered an
+	// empty hostPath.
+	for _, root := range []string{"/", "//"} {
+		if _, err := RenderRestoreWith(src, RestorePaths{CheckpointRoot: root, BundleRoot: "/b"}); err == nil {
+			t.Errorf("checkpoint root %q was accepted", root)
+		}
+	}
 }
 
 // N3: the inserted node paths are quoted, so a path YAML would read as

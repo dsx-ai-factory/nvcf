@@ -134,6 +134,9 @@ func RenderRestoreWith(src []byte, paths RestorePaths) ([]byte, error) {
 		if !strings.HasPrefix(p, "/") {
 			return nil, fmt.Errorf("node path %q is not absolute", p)
 		}
+		if strings.Trim(p, "/") == "" {
+			return nil, fmt.Errorf("node path %q is the filesystem root", p)
+		}
 	}
 	paths.CheckpointRoot = strings.TrimSuffix(paths.CheckpointRoot, "/")
 	paths.BundleRoot = strings.TrimSuffix(paths.BundleRoot, "/")
