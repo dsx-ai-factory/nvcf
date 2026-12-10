@@ -450,6 +450,10 @@ OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}") \
   || fail "rails with DRA NICs does not render"
 grep -q '^kind: ResourceClaimTemplate' <<<"$OUT" \
   || fail "rails claim mode rendered no DRA claim template"
+# A copy leaves more free than the kubelet's nodefs eviction line (10%):
+# the checkpoint directory is on the kubelet volume.
+grep -q -- '- --rails-keep-free-percent=20$' <<<"$OUT" \
+  || fail "rails copies must leave 20% of the checkpoint filesystem free by default"
 grep -q -- '--rails-nic-resource' <<<"$OUT" \
   && fail "rails claim mode passed a NIC resource"
 for bad in "--set agent.rails.nicMode=resource" \

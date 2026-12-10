@@ -654,8 +654,12 @@ agent:
     fetch:
       cpu: "32"
       memory: 64Gi
-    # Share of the checkpoint filesystem a copy must leave free.
-    keepFreePercent: 10
+    # Share of the checkpoint filesystem a copy must leave free, in
+    # percent. The checkpoint directory is on the kubelet volume (nodefs,
+    # agent.dataRoot), where the kubelet evicts pods once less than 10% is
+    # free (its default nodefs.available hard threshold): a copy that left
+    # only 10% put the node at that line. 20, as captureDiskKeepPercent.
+    keepFreePercent: 20
     # How a rails pod gets its node's RDMA NICs. "claim": every NIC,
     # through DRA (deviceClass). "host": none claimed; it runs in the
     # host's network namespace, privileged, on `devices`. For clusters

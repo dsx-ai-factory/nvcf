@@ -284,6 +284,25 @@ It prints what it would keep and remove; rerun with `--apply`. Run it again
 once the pods restored before the move are gone. Leave the bundle root
 (`agent.l2.hostBundleRoot`); it did not move.
 
+**Chart and image move together.** The guard runs in the agent image and
+reads its settings from the chart. A new agent image under the previous
+chart (an image tag override alone) judges the previous chart's paths under
+`/var/lib/containerd`: on a node whose runtime storage is a filesystem of its
+own it blocks, and the previous chart's HTTP liveness probe restarts it in a
+loop. Upgrade the chart and the image in one `helm upgrade`. The raw
+manifests under `deploy/k8s/agent-daemonset*.yaml` are not updated for the
+guard (no `/host` mount on CRI-O, data under `/var/lib/containerd`); do not
+run the new image with them.
+
+**Rollback.** `helm rollback nvsnap <previous revision>` restores the
+previous chart, image and paths; nothing is deleted. What was captured
+under the new paths after the upgrade is not found at the old ones (the
+next start of each such workload is cold again) and stays on disk until
+freed with the cleanup script, passing the new directories as `--old-dir`.
+Pods admitted after the upgrade keep their gpushare store under the new
+checkpoint directory until recreated; recreate them after the rollback so
+the previous agent captures them from its own directory.
+
 ## Upgrade
 
 ```bash
