@@ -51,7 +51,7 @@ never allocates GPU memory itself, as vLLM's engine core at TP > 1 does not;
 | Command | Who | What it does |
 | --- | --- | --- |
 | `quiesce` | all pids, before any release | Holds launches, copies, memsets and stream memory operations; drains the GPU; checks that everything shared can be released. |
-| `release` | all pids at once | Unmaps imported memory and multicast objects, unregisters host memory, saves the shim's cuMem allocations and the app's shared cuMem allocations to host memory or a chunk store, and frees them. Each process then logs what it leaves to the driver checkpoint (`left to driver:`): the app's cuMem allocations it did not save, by reason (`offset`, `multi`, `valloc`, `retained`, `host`, `numa-unmapped`), stream-ordered pool and graph memory, and its mappings of `/dev/nvidia*` files. |
+| `release` | all pids at once | Unmaps imported memory and multicast objects, unregisters host memory, saves the shim's cuMem allocations and the app's shared cuMem allocations to host memory or a chunk store, and frees them. Each process then logs what it leaves to the driver checkpoint (`left to driver:`, `log_left_to_driver` in `docker/agent/gpushare/gpushare.c`): the app's cuMem allocations it did not save, by reason (`offset`, `multi`, `valloc`, `retained`, `host`, `numa-unmapped`), stream-ordered pool and graph memory, and its mappings of `/dev/nvidia*` files. |
 | *(driver)* | | `cuCheckpointProcessLock` / `Checkpoint`, in parallel. |
 | `load` | all pids at once, after restore | Re-creates the saved allocations at the same addresses, with the same properties and access. |
 | `remap` | each pid | Re-imports peers' memory and rebuilds multicast objects. |
