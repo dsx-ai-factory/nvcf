@@ -33,6 +33,8 @@ SYNC_MS and counts its calls. The test checks that
     drops every live mapping of it and every reference to it: an alias
     mapped at a second address through a retained handle keeps the backing
     resident (an import of its own export does not: "release" drops it);
+    host (HOST_NUMA) allocations "release" saves are reported apart, as
+    its second number;
   * a batched copy (CUDA 12 and 13 entry points) waits at the memory gate,
     and a lookup through cuGetProcAddress gets the wrapper of the version
     and stream it asked for, even at an address no exported name has.
@@ -148,8 +150,9 @@ CUresult cuMemAddressReserve(unsigned long long *va, size_t n, size_t al, unsign
 CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c) { (void)va; (void)n; (void)d; (void)c; return 0; }
 /* Device memory: CUmemAllocationProp's location.type (the probe checks
  * the offset) is CU_MEM_LOCATION_TYPE_DEVICE. */
+unsigned long long stub_numa_h;  /* this handle is HOST_NUMA memory (location.type 3) */
 CUresult cuMemGetAllocationPropertiesFromHandle(int *p, unsigned long long h)
-{ (void)h; memset(p, 0, 4 * sizeof(int)); p[2] = 1; return 0; }
+{ memset(p, 0, 4 * sizeof(int)); p[2] = h && h == stub_numa_h ? 3 : 1; return 0; }
 int stub_batches;
 CUresult cuMemcpyBatchAsync(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuMemcpyBatchAsync_v2(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
@@ -710,6 +713,30 @@ int main(int argc, char **argv)
         printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "plan_numa")) {
+        /* One shared device allocation and one shared HOST_NUMA one a GPU
+         * maps: "release" saves both. The host one is not GPU memory, but
+         * without a store release copies it into host memory: plan's
+         * second number. */
+        extern unsigned long long stub_numa_h;
+        stub_map_ok = 1;
+        const size_t sz = 2 << 20;
+        for (int i = 0; i < 2; i++) {
+            CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                      .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+            CUmemGenericAllocationHandle h = 0;
+            CUdeviceptr va = 0x10000000ULL + i * (4ULL << 20);
+            if (w_mem_create(&h, sz, &p, 0) || w_map(va, sz, 0, h, 0)) { printf("setup_failed=%d\n", i); return 3; }
+            pthread_mutex_lock(&mu); xreg_id(va, 0); pthread_mutex_unlock(&mu);  /* exported */
+            if (i) { pthread_mutex_lock(&mu); stub_numa_h = own_h(h); pthread_mutex_unlock(&mu); }
+        }
+        char rep[64];
+        do_plan(rep, sizeof(rep));
+        unsigned long long b = 0, hb = 0;
+        int got = sscanf(rep, "ok plan %llu %llu", &b, &hb);
+        printf("plan=%llu host=%llu\n", got >= 1 ? b : ~0ULL, got == 2 ? hb : ~0ULL);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "plan_shim")) {
         /* Allocations the shim made or re-created: "release" drops only the
          * shim's own reference, so one the app retained and still holds
@@ -1191,6 +1218,13 @@ class GateSync(unittest.TestCase):
         # "release" drops one.
         self.assertEqual(out["plan"], str(6 * (2 << 20)),
                          "plan counted an allocation release leaves resident: the memory guard under-counts")
+
+    def test_plan_reports_host_allocations_release_saves(self):
+        # Before, a HOST_NUMA allocation release saves counted nowhere in
+        # the plan, and without a store release's copy of it ran out of
+        # host memory part way (invariant 11).
+        out = self.probe("plan_numa")
+        self.assertEqual((out.get("plan"), out.get("host")), (str(2 << 20), str(2 << 20)), repr(out))
 
     def test_plan_counts_only_what_release_frees_of_shim_allocations(self):
         out = self.probe("plan_shim")

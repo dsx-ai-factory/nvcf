@@ -4273,9 +4273,13 @@ static int release_frees(CUmemGenericAllocationHandle h)
 
 /* "plan": the GPU memory "release" would save and free, without doing it:
  * each physical allocation it frees (release_frees), counted once, if it
- * is device memory (host ones are not GPU memory). The tool subtracts it
- * from what NVML says the process holds, to tell before any process
- * releases whether the driver checkpoint will fit in host memory.
+ * is device memory. The tool subtracts it from what NVML says the process
+ * holds, to tell before any process releases whether the driver
+ * checkpoint will fit in host memory. Second number: the HOST_NUMA
+ * allocations it saves (a GPU maps them, see xdrop_save_all), which are
+ * not GPU memory: without a store, "release" copies them into host memory
+ * before it frees them, so the tool adds them (invariant 11: a release
+ * must not run out of memory part way).
  * The allocations are chosen under mu; their properties are read after mu
  * is dropped, so no driver call is made under it here (the shim's locking
  * rule, #3990). "plan" follows "quiesce", so the memory gate holds the
@@ -4301,7 +4305,7 @@ static void do_plan(char *reply, size_t n)
         if (!seen && release_frees(l->h)) it[ni++] = (struct plan_item){ l->va, l->size, 0 };
     }
     pthread_mutex_unlock(&mu);
-    unsigned long long b = 0;
+    unsigned long long b = 0, hb = 0;
     for (int i = 0; i < ni; i++) {
         if (!it[i].device) {
             CUmemGenericAllocationHandle rh;
@@ -4309,12 +4313,23 @@ static void do_plan(char *reply, size_t n)
             if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)it[i].va) != CUDA_SUCCESS) continue;
             CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &prop, rh);
             REAL(r_release, "cuMemRelease")(rh);
-            if (r != CUDA_SUCCESS || prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE) continue;
+            if (r != CUDA_SUCCESS) continue;
+            if (prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
+                int ndev = 0, mapped = 0;
+                CU(cuDeviceGetCount, &ndev);
+                for (int d = 0; !mapped && d < ndev && d < MAX_DEV; d++) {
+                    CUmemLocation loc = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = d };
+                    unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+                    mapped = CU(cuMemGetAccess, &f, &loc, it[i].va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE;
+                }
+                if (mapped) hb += it[i].size;
+            }
+            if (prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE) continue;
         }
         b += it[i].size;
     }
     free(it);
-    snprintf(reply, n, "ok plan %llu", b);
+    snprintf(reply, n, "ok plan %llu %llu", b, hb);
 }
 
 /* "release": save and free them (mu held). */

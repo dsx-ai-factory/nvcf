@@ -32,7 +32,8 @@ read its cgroup files from a directory the test writes. The test checks that
   * before any release ("plan"): GPU memory held less what release saves
     over the headroom is refused with nothing released, in a --fabric-map
     session of any size too, after a "busy" vote; one that fits goes on;
-    a library without "plan" leaves the check to after release.
+    a library without "plan" leaves the check to after release; without
+    --store the host allocations release copies count too.
 
 Run: python3 -I tests/gpushare/host/test_memory_guard.py
 (CUDA_INC names the directory with cuda.h and nvml.h; default /usr/local/cuda/include.)
@@ -344,6 +345,27 @@ class MemoryGuard(unittest.TestCase):
                       "container's 7168 MiB headroom (less a 2048 MiB margin): 10240 MiB held, 9216 MiB kept in "
                       "host memory by release (no --store); nothing released", s.stdout)
         self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+
+    def test_host_allocations_release_copies_count_without_a_store(self):
+        # Without --store, release copies a host (HOST_NUMA) allocation it
+        # saves into host memory before freeing it; NVML does not count it.
+        # 4 GiB held and 2 GiB of host allocations do not fit 7 GiB less
+        # the margin. Before, the plan let release run and its copy failed
+        # with CUDA_ERROR_OUT_OF_MEMORY part way (invariant 11).
+        self.start_rank("plan=4096:2048")
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.refused(4096)
+        self.assertIn("memory plan: release copies 2048 MiB of host allocations into host memory (no --store)",
+                      s.stdout)
+        self.assertIn("refused: the checkpoint would copy 6144 MiB", s.stdout)
+        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+
+    def test_host_allocations_do_not_count_with_a_store(self):
+        # With --store they go to the store through a small staging buffer.
+        self.start_rank("plan=4096:2048")
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.suspend_and_resume(4096, *self.store())
+        self.assertIn("memory plan: checkpoint will copy 0 MiB into host memory", s.stdout)
 
     def test_a_busy_plan_reply_does_not_let_release_run(self):
         # The library is too busy to answer "plan" once: the attempt counts

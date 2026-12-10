@@ -1772,7 +1772,8 @@ static int host_room(int pid, long long *room, long long *cache)
  * at no cost: what the checkpoint will put into host memory is the GPU
  * memory the pids hold (NVML) less what "release" saves ("plan") to the
  * store. Without --store, release keeps what it saves in host memory too
- * (valloc_save, xdrop_save_all), so all of it counts.
+ * (valloc_save, xdrop_save_all), so all of it counts, and so do the host
+ * allocations it saves (plan's second number), which NVML does not count.
  * Refuse (-1) if it would not fit the container's headroom less
  * GUARD_MARGIN; in a --fabric-map session too, as nothing is released yet.
  * Without NVML, a limit, or a library that answers "plan" (an older one),
@@ -1784,22 +1785,28 @@ static int host_room(int pid, long long *room, long long *cache)
 static int plan_guard(const int *pids, int n)
 {
     char why[128] = "", rep[GPUSHARE_REPLY_MAX];
-    long long held = gpu_held(pids, n, why, sizeof(why)), saves = 0, room = 0, cache = 0;
+    long long held = gpu_held(pids, n, why, sizeof(why)), saves = 0, hsaves = 0, room = 0, cache = 0;
     if (held < 0) { printf("memory plan: %s; checked after release\n", why); return 0; }
     for (int i = 0; i < n; i++) {
         int r = ctl_rep(pids[i], "plan", rep, sizeof(rep), 1);
-        unsigned long long b = 0;
+        unsigned long long b = 0, hb = 0;
         if (r == 1) continue;  /* shares no GPU memory: releases nothing */
         if (r == -3) { printf("memory plan: pid %d's library predates \"plan\"; checked after release\n", pids[i]); return 0; }
         /* Busy (its state lock): no plan, and no release without one. */
         if (r == -2) { printf("memory plan: pid %d is busy; quiescing again\n", pids[i]); return -2; }
-        if (r < 0 || sscanf(rep, "ok plan %llu", &b) != 1) {
+        /* hb: host allocations release copies (absent from an older library: 0). */
+        if (r < 0 || sscanf(rep, "ok plan %llu %llu", &b, &hb) < 1) {
             printf("memory plan: pid %d: %s; checked after release\n", pids[i], rep);
             return 0;
         }
         saves += (long long)b;
+        hsaves += (long long)hb;
     }
-    long long need = !store_dir ? held : held > saves ? held - saves : 0;
+    /* Without --store, release copies the host allocations it saves into
+     * host memory before it frees them, as it does GPU memory: count both. */
+    long long need = !store_dir ? held + hsaves : held > saves ? held - saves : 0;
+    if (!store_dir && hsaves)
+        printf("memory plan: release copies %lld MiB of host allocations into host memory (no --store)\n", hsaves >> 20);
     const char *saved = store_dir ? "saved to the store by release" : "kept in host memory by release (no --store)";
     int h = host_room(pids[0], &room, &cache);
     if (h == 1) { printf("memory plan: checkpoint will copy %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
