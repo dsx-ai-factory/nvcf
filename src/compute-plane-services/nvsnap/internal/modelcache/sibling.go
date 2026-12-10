@@ -251,3 +251,100 @@ func TreeMatches(root string, m Manifest, max int) (bool, error) {
 func sameMeta(a, b Entry) bool {
 	return a.UID == b.UID && a.GID == b.GID && (a.Type == TypeSymlink || a.Mode == b.Mode)
 }
+
+// MarkLinks marks Linked the links to siblings' copies a build from
+// before Manifest.Linked made without saying so, and returns the
+// generations it marked. Such a copy holds the sibling download's owners
+// and must not be served as the key's own (Seed, the agent's stream).
+//
+// Generations whose regular files share inodes (the same device and inode
+// number) across keys form a group: one original and links to it. When a
+// generation of the group is already marked (a link this build made), the
+// oldest unmarked one is the original (a link is made after the copy it
+// links to) and is left as it is; every other unmarked one is an earlier
+// build's link. When none is marked, the original cannot be told from the
+// links, and every generation of the group is marked: a marked copy is
+// still seeded where its owners are the pod's (LinkedOwnersMatch), and a
+// pod that downloads instead replaces it. The manifest is replaced whole;
+// the tree is not touched.
+func (s *Store) MarkLinks() ([]string, error) {
+	type fileID struct{ dev, ino uint64 }
+	type genInfo struct {
+		key, gen string
+		m        Manifest
+	}
+	var gens []genInfo
+	parent := []int{}
+	var find func(int) int
+	find = func(i int) int {
+		for parent[i] != i {
+			parent[i] = parent[parent[i]]
+			i = parent[i]
+		}
+		return i
+	}
+	owner := map[fileID]int{} // a file -> the first generation holding it
+	for _, key := range s.Keys() {
+		for _, gen := range s.Generations(key) {
+			m, err := ReadManifest(gen)
+			if err != nil {
+				continue // never served; nothing to mark
+			}
+			i := len(gens)
+			gens = append(gens, genInfo{key: key, gen: gen, m: m})
+			parent = append(parent, i)
+			for _, e := range m.Entries {
+				if e.Type != TypeFile {
+					continue
+				}
+				var st unix.Stat_t
+				if err := unix.Lstat(filepath.Join(gen, TreeDir, filepath.FromSlash(e.Path)), &st); err != nil {
+					continue
+				}
+				id := fileID{uint64(st.Dev), st.Ino}
+				if j, ok := owner[id]; ok {
+					if gens[j].key != key {
+						parent[find(i)] = find(j)
+					}
+				} else {
+					owner[id] = i
+				}
+			}
+		}
+	}
+	groups := map[int][]int{}
+	for i := range gens {
+		groups[find(i)] = append(groups[find(i)], i)
+	}
+	var marked []string
+	var first error
+	for _, members := range groups {
+		if len(members) < 2 {
+			continue
+		}
+		anyMarked, original := false, -1
+		for _, i := range members {
+			if gens[i].m.Linked {
+				anyMarked = true
+			} else if original < 0 || filepath.Base(gens[i].gen) < filepath.Base(gens[original].gen) {
+				original = i // generation names start with a zero-padded time
+			}
+		}
+		for _, i := range members {
+			g := gens[i]
+			if g.m.Linked || (anyMarked && i == original) {
+				continue
+			}
+			g.m.Linked = true
+			if err := replaceManifest(g.gen, g.m); err != nil {
+				if first == nil {
+					first = fmt.Errorf("%s: %w", g.gen, err)
+				}
+				continue
+			}
+			marked = append(marked, g.gen)
+		}
+	}
+	sort.Strings(marked)
+	return marked, first
+}

@@ -166,6 +166,7 @@ func (c *nodeModelCache) run(ctx context.Context) {
 	if err := c.store.CleanAttempts(); err != nil {
 		c.log.WithError(err).Warn("model cache: cleaning abandoned attempts failed")
 	}
+	c.markLegacyLinks()
 	c.reconcileSources(ctx)
 	t := time.NewTicker(modelCacheTick)
 	defer t.Stop()
@@ -183,6 +184,20 @@ func (c *nodeModelCache) run(ctx context.Context) {
 			return
 		case <-t.C:
 		}
+	}
+}
+
+// markLegacyLinks marks, at the agent's start, the links an earlier
+// build made to siblings' copies without marking them Linked
+// (modelcache.Store.MarkLinks). Nothing else runs on the store yet.
+func (c *nodeModelCache) markLegacyLinks() {
+	marked, err := c.store.MarkLinks()
+	if err != nil {
+		c.log.WithError(err).Warn("model cache: finding links to siblings' copies from an earlier version failed")
+	}
+	for _, gen := range marked {
+		c.log.WithFields(logrus.Fields{"key": filepath.Base(filepath.Dir(gen)), "gen": filepath.Base(gen)}).
+			Info("model cache: a copy sharing files with another key's is marked linked")
 	}
 }
 

@@ -338,20 +338,29 @@ func (s *Store) Restamp(gen string, sh Sharing) (bool, error) {
 	if err := stamp(&m, filepath.Join(gen, TreeDir), sh); err != nil {
 		return false, err
 	}
+	if err := replaceManifest(gen, m); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// replaceManifest replaces gen's manifest whole with m: a temporary file,
+// synced, renamed over it, and the generation directory synced.
+func replaceManifest(gen string, m Manifest) error {
 	b, err := json.Marshal(m)
 	if err != nil {
-		return false, err
+		return err
 	}
 	tmp := filepath.Join(gen, ManifestFile+".restamp")
 	if err := writeSynced(tmp, b); err != nil {
 		_ = os.Remove(tmp)
-		return false, err
+		return err
 	}
 	if err := os.Rename(tmp, filepath.Join(gen, ManifestFile)); err != nil {
 		_ = os.Remove(tmp)
-		return false, err
+		return err
 	}
-	return true, syncDir(gen)
+	return syncDir(gen)
 }
 
 // Transient reports whether err, from Restamp, may pass on a retry: an

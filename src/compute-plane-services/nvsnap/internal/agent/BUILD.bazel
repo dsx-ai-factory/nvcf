@@ -278,6 +278,7 @@ go_test(
         "main_test.go",
         "missed_ranks_test.go",
         "model_cache_flight_test.go",
+        "model_cache_legacy_link_test.go",
         "model_cache_published_linked_test.go",
         "model_cache_sibling_complete_test.go",
         "model_cache_sibling_test.go",

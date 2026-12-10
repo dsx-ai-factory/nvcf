@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package modelcache
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sort"
+	"testing"
+)
+
+// oldShape rewrites gen's manifest as a build from before Manifest.Linked
+// (and Manifest.Rule) wrote it: no "linked", no "rule".
+func oldShape(t *testing.T, gen string) {
+	t.Helper()
+	p := filepath.Join(gen, ManifestFile)
+	b, err := os.ReadFile(p)
+	must(t, err)
+	var raw map[string]any
+	must(t, json.Unmarshal(b, &raw))
+	delete(raw, "linked")
+	delete(raw, "rule")
+	b, err = json.Marshal(raw)
+	must(t, err)
+	must(t, os.WriteFile(p, b, 0o644))
+}
+
+// A link an earlier build made to a sibling's copy records no Linked:
+// read as is, it is an ordinary copy, seeded without the owner check and
+// copied by a stream with the sibling download's owners. A generation
+// whose files share inodes with another key's is a link: MarkLinks marks
+// it, and the sibling's copy it shares them with. A copy sharing nothing
+// is left alone.
+func TestMarkLinksMarksCopiesSharingFilesWithAnotherKey(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	sgen := harvest(t, s, "ksib", modelTree(t))
+	sm, err := ReadManifest(sgen)
+	must(t, err)
+	lgen, err := s.Link("kworker", sgen, sm, Limits{})
+	must(t, err)
+	other := harvest(t, s, "kother", modelTree(t))
+	for _, g := range []string{sgen, lgen, other} {
+		oldShape(t, g)
+	}
+	if m, err := ReadManifest(lgen); err != nil || m.Linked {
+		t.Fatalf("fixture: the old-shape link reads linked=%v (%v)", m.Linked, err)
+	}
+
+	marked, err := s.MarkLinks()
+	must(t, err)
+	sort.Strings(marked)
+	want := []string{sgen, lgen}
+	sort.Strings(want)
+	if len(marked) != 2 || marked[0] != want[0] || marked[1] != want[1] {
+		t.Fatalf("marked %v, want %v", marked, want)
+	}
+	for g, linked := range map[string]bool{sgen: true, lgen: true, other: false} {
+		m, err := ReadManifest(g)
+		must(t, err)
+		if m.Linked != linked {
+			t.Fatalf("%s: linked = %v, want %v", filepath.Base(filepath.Dir(g)), m.Linked, linked)
+		}
+		if !m.Complete || m.Bytes != sm.Bytes || len(m.Entries) != len(sm.Entries) {
+			t.Fatalf("%s: the manifest changed beyond linked: %+v", filepath.Base(filepath.Dir(g)), m)
+		}
+	}
+	// Once marked, nothing more to do.
+	if again, err := s.MarkLinks(); err != nil || len(again) != 0 {
+		t.Fatalf("a second pass marked %v (%v)", again, err)
+	}
+}
+
+// A link this build made is marked on the link side only: the sibling's
+// own copy it shares files with is the original and stays the key's own,
+// on every restart. An earlier build's link beside it (unmarked, newer
+// than the original) is marked.
+func TestMarkLinksLeavesTheOriginalOfAMarkedLink(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	sgen := harvest(t, s, "ksib", modelTree(t))
+	sm, err := ReadManifest(sgen)
+	must(t, err)
+	if _, err := s.Link("knew", sgen, sm, Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	if marked, err := s.MarkLinks(); err != nil || len(marked) != 0 {
+		t.Fatalf("marked %v (%v); a current link and its original need nothing", marked, err)
+	}
+	if m, _ := ReadManifest(sgen); m.Linked {
+		t.Fatal("the original of a link was marked linked")
+	}
+	old, err := s.Link("kold", sgen, sm, Limits{})
+	must(t, err)
+	oldShape(t, old)
+	marked, err := s.MarkLinks()
+	must(t, err)
+	if len(marked) != 1 || marked[0] != old {
+		t.Fatalf("marked %v, want only the earlier build's link %s", marked, old)
+	}
+	if m, _ := ReadManifest(sgen); m.Linked {
+		t.Fatal("the original of a link was marked linked")
+	}
+}
