@@ -25,7 +25,10 @@ The test checks that
   * the same for HOST_NUMA node 0, which the driver reports exactly like a
     HOST one;
   * a HOST_NUMA allocation whose handle value a released HOST allocation
-    had is not taken for a HOST one.
+    had is not taken for a HOST one;
+  * releasing a temporary reference (cuMemRetainAllocationHandle) to a
+    HOST allocation, then unmapping, mapping and exporting it again,
+    keeps it HOST.
 
 Run: python3 -I tests/gpushare/host/test_host_numa_load.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -42,6 +45,7 @@ SRC = os.path.normpath(os.path.join(HERE, "../../../docker/agent/gpushare"))
 CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
 
 STUB = r"""
+#include <fcntl.h>
 #include <string.h>
 #include <cuda.h>
 #define NH 16
@@ -119,6 +123,15 @@ CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *h, void *addr
         if (ms[i].va == (CUdeviceptr)addr) { *h = ms[i].h; hs[*h].refs++; return CUDA_SUCCESS; }
     return CUDA_ERROR_INVALID_VALUE;
 }
+/* An fd export: a file standing for the allocation. */
+CUresult cuMemExportToShareableHandle(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType t,
+                                      unsigned long long f)
+{
+    (void)f;
+    if (!h || h > NH || !hs[h].refs || t != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) return CUDA_ERROR_INVALID_VALUE;
+    *(int *)sh = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    return *(int *)sh < 0 ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
+}
 CUresult cuMemSetAccess(CUdeviceptr va, size_t size, const CUmemAccessDesc *d, size_t n)
 { (void)va; (void)size; (void)d; (void)n; return CUDA_SUCCESS; }
 CUresult cuMemGetAccess(unsigned long long *f, const CUmemLocation *l, CUdeviceptr va)
@@ -177,6 +190,20 @@ int main(int argc, char **argv)
         if (!strcmp(c, "hostrel")) w_release(h);  /* the mapping keeps it */
         cycle("first", node0);
         cycle("second", node0);
+    } else if (!strcmp(c, "tempref")) {
+        /* Hostile app: retains a temporary reference to its HOST
+         * allocation and releases it, then unmaps and maps the allocation
+         * again (its own handle still held) and exports it (shared, so
+         * "release" saves it although a handle was retained). */
+        CUmemGenericAllocationHandle h = create(CU_MEM_LOCATION_TYPE_HOST, 0), rh = 0;
+        if (w_map(va, SZ, 0, h, 0) != CUDA_SUCCESS) return 4;
+        if (w_retain(&rh, (void *)va) != CUDA_SUCCESS) return 4;
+        printf("same_value=%d\n", rh == h);
+        w_release(rh);
+        if (w_unmap(va, SZ) != CUDA_SUCCESS || w_map(va, SZ, 0, h, 0) != CUDA_SUCCESS) return 4;
+        int fd = -1;
+        if (w_export(&fd, h, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0) != CUDA_SUCCESS) return 4;
+        cycle("first", node0);
     } else if (!strcmp(c, "numa1") || !strcmp(c, "numa0")) {
         CUmemGenericAllocationHandle h = create(CU_MEM_LOCATION_TYPE_HOST_NUMA, c[4] - '0');
         if (w_map(va, SZ, 0, h, 0) != CUDA_SUCCESS) return 4;
@@ -241,6 +268,15 @@ class HostNumaLoad(unittest.TestCase):
         out = self.probe("hostrel")
         self.recreated_at_host(out, "first")
         self.recreated_at_host(out, "second")
+
+    def test_temporary_reference_release_keeps_host_mark(self):
+        # Before: releasing the retained reference cleared the allocation's
+        # HOST mark, the remap carried no mark, and "load" failed with
+        # INVALID_VALUE on a GPU of NUMA node 1 (invariant 11: load puts
+        # back what the app had).
+        out = self.probe("tempref")
+        self.assertEqual(out["same_value"], "1", "the stub did not return the same value: %s" % out)
+        self.recreated_at_host(out, "first")
 
     def refused_by_name(self, out, node):
         self.assertEqual(out["first_saved"], "1", out)

@@ -424,11 +424,15 @@ VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
  * until cuMemCreate hands out its value for a new allocation (see
  * xd_eligible). */
 VEC(CUmemGenericAllocationHandle, retained);
-/* Driver handles of allocations created at CU_MEM_LOCATION_TYPE_HOST, until
- * released. The driver reports such an allocation as HOST_NUMA node 0, like
- * one created there: only this record tells "load" which it may create at
- * HOST again (see xdrop_load_all). w_map copies it into the lmap, which
- * outlives the app's handle. */
+/* Driver handles of allocations created at CU_MEM_LOCATION_TYPE_HOST. The
+ * driver reports such an allocation as HOST_NUMA node 0, like one created
+ * there: only this record tells "load" which it may create at HOST again
+ * (see xdrop_load_all). w_map copies it into the lmap, which outlives the
+ * app's handle. A mark belongs to the allocation, not to one reference: a
+ * release may drop only a reference the app retained, and references are
+ * not counted (as retained). So it stays until the value is handed out
+ * for a new allocation, and cuMemCreate (w_mem_create) or "load" marks it
+ * anew. */
 VEC(CUmemGenericAllocationHandle, hostcs);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
@@ -3594,7 +3598,7 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
         if (mcmaps[i].va >= va && mcmaps[i].va < va + size) DEL(mcmaps, i);
     for (int i = n_lmaps - 1; i >= 0; i--)
         if (lmaps[i].va >= va && lmaps[i].va < va + size) {
-            if (lmaps[i].ours && REAL(r_release, "cuMemRelease")(lmaps[i].h) == CUDA_SUCCESS) host_mark(lmaps[i].h, 0);
+            if (lmaps[i].ours) REAL(r_release, "cuMemRelease")(lmaps[i].h);
             DEL(lmaps, i);
         }
     for (int i = n_rets - 1; i >= 0; i--)
@@ -3630,8 +3634,9 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
     for (int j = n_fexps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
+    /* The HOST mark stays (see hostcs): this may be one of several
+     * references (cuMemRetainAllocationHandle), and they are not counted. */
     CUresult r = REAL(r_release, "cuMemRelease")(h);
-    if (r == CUDA_SUCCESS && i < 0 && m < 0) host_mark(h, 0);
     pthread_mutex_unlock(&mu);
     return r;
 }
