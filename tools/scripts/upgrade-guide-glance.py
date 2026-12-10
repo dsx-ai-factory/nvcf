@@ -115,13 +115,22 @@ def recovery_position(value):
     return ""
 
 
+def recovery_cell(value):
+    """The position, with any condition that the first Recovery sentence adds."""
+    position = recovery_position(value)
+    if not position:
+        return ""
+    rest = value[len(position + " the recovery boundary"):]
+    return position + rest.split(". ", 1)[0].rstrip(".")
+
+
 def glance(sections):
     rows = list(GLANCE_HEADER)
     for stage in stages(sections):
         fields = dict(stage.stage_rows())
         rows.append("| [{}](#{}) | {} | {} | {} |".format(
             stage.title, stage.slug, fields.get("Applies when", ""),
-            fields.get("Interruption", ""), recovery_position(fields.get("Recovery", ""))))
+            fields.get("Interruption", ""), recovery_cell(fields.get("Recovery", ""))))
     return rows
 
 

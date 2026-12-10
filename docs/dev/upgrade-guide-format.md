@@ -51,7 +51,7 @@ The stage table comes first under the heading. Its rows:
 | Applies when | Required. `Always.`, or a condition the operator can check. |
 | Interruption | The services the stage stops or restarts. For a stage that only reads, write `None.` and what the commands do. |
 | If it fails | The action that the guide gives when the stage fails. |
-| Recovery | Starts with `Before the recovery boundary.`, `Crosses the recovery boundary.` or `After the recovery boundary.` |
+| Recovery | Starts with `Before the recovery boundary`, `Crosses the recovery boundary` or `After the recovery boundary`. A condition can follow in the same sentence, and the overview shows it. |
 
 The recovery boundary is the first stage that a return to the previous
 packages does not undo. No stage after it is before it.

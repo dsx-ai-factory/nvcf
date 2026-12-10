@@ -86,12 +86,20 @@ class UpgradeGuideFormatChecks(unittest.TestCase):
                     self.assertEqual(1, len(do))
                     self.assertEqual(1, len(done))
                     self.assertLess(do[0], done[0])
-                    after_done = [text for n, text in prose if n > done[0] and text]
-                    self.assertTrue(after_done, "'Done when' needs a condition")
+                    later = [n for n, _ in labels if n > done[0]]
+                    end = later[0] if later else float("inf")
+                    condition = [text for n, text in prose if done[0] < n < end and text]
+                    self.assertTrue(condition, "'Done when' needs a condition before the next label")
                     manual = [n for n, label in labels if label == "Manual"]
                     self.assertTrue(all(n > done[0] for n in manual), "'Manual' comes after 'Done when'")
                     plain = [text for _, text in prose if re.match(r"^(Do|Done when|Manual):", text)]
                     self.assertFalse(plain, "write the label as a stage-label element")
+
+    def test_overview_keeps_the_recovery_condition(self):
+        self.assertEqual("Before", glance.recovery_cell("Before the recovery boundary."))
+        self.assertEqual("After", glance.recovery_cell("After the recovery boundary. A rollback does not remove it."))
+        self.assertEqual("Crosses, unless X ran; this stage is then after it",
+                         glance.recovery_cell("Crosses the recovery boundary, unless X ran; this stage is then after it. More."))
 
     def test_headings_inside_fenced_blocks_do_not_count(self):
         page = "\n".join([
