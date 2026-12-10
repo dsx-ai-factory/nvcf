@@ -100,6 +100,8 @@ class UpgradeGuideFormatChecks(unittest.TestCase):
         self.assertEqual("After", glance.recovery_cell("After the recovery boundary. A rollback does not remove it."))
         self.assertEqual("Crosses, unless X ran; this stage is then after it",
                          glance.recovery_cell("Crosses the recovery boundary, unless X ran; this stage is then after it. More."))
+        self.assertEqual("Crosses, unless [3. Expand](#3-expand) ran",
+                         glance.recovery_cell("Crosses the recovery boundary, unless [3. Expand](#3-expand) ran. More."))
 
     def test_headings_inside_fenced_blocks_do_not_count(self):
         page = "\n".join([

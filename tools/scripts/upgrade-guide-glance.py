@@ -121,7 +121,20 @@ def recovery_cell(value):
     if not position:
         return ""
     rest = value[len(position + " the recovery boundary"):]
-    return position + rest.split(". ", 1)[0].rstrip(".")
+    return position + first_sentence(rest).rstrip(".")
+
+
+def first_sentence(text):
+    """Text up to the first ". " outside a Markdown link."""
+    depth = 0
+    for index, char in enumerate(text):
+        if char in "[(":
+            depth += 1
+        elif char in ")]":
+            depth = max(depth - 1, 0)
+        elif text.startswith(". ", index) and depth == 0:
+            return text[:index]
+    return text
 
 
 def glance(sections):
