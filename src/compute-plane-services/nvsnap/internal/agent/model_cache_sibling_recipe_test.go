@@ -39,8 +39,10 @@ func TestModelCacheDoesNotSeedARecipeFromASiblingMissingItsGeneratedFiles(t *tes
 	feFiles["model_v1/chat_template.jinja"] = "{{ messages }}"
 	fe = initDone(fe, 0)
 	a.downloaded(t, fe, feFiles)
-	a.c.tick(context.Background())
-	mcEventually(t, "frontend harvest", func() bool { return a.has(keyOf(fe)) })
+	// Ticked until it harvests: the first tick's background fill can
+	// still hold the key, and a tick then skips the pod.
+	mcEventually(t, "frontend harvest", func() bool { a.c.tick(context.Background()); return a.has(keyOf(fe)) })
+	harvestEnded(t, a, fe)
 	gen, _, _ := a.c.store.Latest(keyOf(fe))
 	if _, err := os.Stat(filepath.Join(gen, modelcache.TreeDir, "model_v1/chat_template.jinja")); err != nil {
 		t.Fatalf("the frontend's generation lacks its generated file: %v", err)
@@ -57,8 +59,10 @@ func TestModelCacheLinksBeforeTheDownloadOnlyWhenTheRecipesTreeIsKnown(t *testin
 	fe := initDone(frontendCachePod(t, "fe", "a", "ufe"), 0)
 	addPod(t, kube, fe)
 	a.downloaded(t, fe, modelFiles)
-	a.c.tick(context.Background())
-	mcEventually(t, "frontend link after its download", func() bool { return a.has(keyOf(fe)) })
+	mcEventually(t, "frontend link after its download", func() bool { a.c.tick(context.Background()); return a.has(keyOf(fe)) })
+	// The link is published before the key's recipe tree is recorded:
+	// read the record once the harvest has ended.
+	harvestEnded(t, a, fe)
 	gen, m, _ := a.c.store.Latest(keyOf(fe))
 	if !m.Linked {
 		t.Fatalf("the frontend's identical download was kept as a second copy (%s)", gen)
