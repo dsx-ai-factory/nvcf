@@ -96,6 +96,11 @@ func TestModelCacheNeverLinksAWorkerToAnIncompleteSibling(t *testing.T) {
 				if keyOf(w) == keyOf(fe) || familyOf(t, w) != familyOf(t, fe) {
 					t.Fatal("fixture: the worker and frontend should be two keys of one family")
 				}
+				if tc.kept {
+					// The worker's recipe is known to make the frontend's
+					// tree: only the completeness rule decides here.
+					recipeMakesSiblingsTree(t, a, w, keyOf(fe))
+				}
 				addPod(t, kube, w)
 				a.c.tick(context.Background())
 				gen, m, linked := a.c.store.Latest(keyOf(w))

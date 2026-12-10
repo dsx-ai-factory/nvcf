@@ -275,6 +275,12 @@ model. The agent links:
 
 It links only when all of these hold, and otherwise the pod downloads as before:
 
+- before the pod's own download has run, the sibling's tree is exactly the tree this key's recipe is known to make
+  (`Store.RecipeTreeOf`, `<key>/.recipe-tree`: the `ContentDigest` recorded when the key's own harvest or fetch
+  published, or its own download matched a sibling). Two recipes can download identical weights while one also
+  generates files (a `chat_template.jinja`); a seed skips the recipe's init, so a weights-only sibling would start
+  that pod without them. With no record, or another tree recorded, the recipe's own init runs
+  (`TestModelCacheDoesNotSeedARecipeFromASiblingMissingItsGeneratedFiles`);
 - the download writes no other volume a later container reads (no `--watch` volume): a seed would not produce it;
 - every sibling generation on the node holds the same content (`ContentDigest`: paths, types, sizes, sha256,
   link targets). A metadata-only download beside a full one leaves no way to tell which tree the pod's recipe

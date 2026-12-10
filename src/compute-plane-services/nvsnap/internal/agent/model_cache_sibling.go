@@ -31,7 +31,13 @@ import (
 //     one leaves no way to tell which the pod's recipe makes;
 //   - any user can read the tree (modelcache.WorldReadable): it was
 //     written by another recipe, perhaps as another user;
-//   - before the pod's own download has run, the completeness rule proves
+//   - before the pod's own download has run, the sibling's tree is the
+//     whole tree this key's recipe is known to make (Store.RecipeTreeOf:
+//     recorded when the key's own download or fetch last published, or
+//     matched a sibling). A recipe that also generates files the
+//     sibling's does not (a chat template) would otherwise start without
+//     them, its init skipped by the seed; with no record, the recipe's
+//     own init runs. And the completeness rule proves
 //     the sibling's tree complete (modelcache.Complete). A tree the rule
 //     cannot judge (a frontend's tokenizer-only download) says nothing of
 //     what this key's recipe writes, and could hand a worker a tree
@@ -145,6 +151,16 @@ func (c *nodeModelCache) linkHeld(ctx context.Context, d webhook.ModelCacheDownl
 		metrics.CountModelCacheOp("link", "skipped")
 		return false
 	}
+	if match == nil && c.store.RecipeTreeOf(d.Key) != modelcache.ContentDigest(m) {
+		// Before the key's download has run, a sibling's tree stands in
+		// for it only when it is known to be the whole tree the key's own
+		// recipe makes: a recipe that also generates files (a chat
+		// template, say) would otherwise start without them, its init
+		// skipped by the seed. The recipe's own init runs instead.
+		log.WithField("sibling", src).Info("model cache: the sibling's tree is not known to be the whole tree this key's recipe makes; not linking")
+		metrics.CountModelCacheOp("link", "skipped")
+		return false
+	}
 	if match != nil && !match(m) {
 		return false
 	}
@@ -159,6 +175,12 @@ func (c *nodeModelCache) linkHeld(ctx context.Context, d webhook.ModelCacheDownl
 	}
 	if err := c.store.SetFamily(d.Key, d.Family); err != nil {
 		log.WithError(err).Warn("model cache: cannot record the linked key's family")
+	}
+	if match != nil {
+		// The key's own download made exactly the sibling's tree.
+		if err := c.store.SetRecipeTree(d.Key, modelcache.ContentDigest(m)); err != nil {
+			log.WithError(err).Warn("model cache: cannot record the tree the key's recipe makes")
+		}
 	}
 	metrics.CountModelCacheOp("link", "ok")
 	log.WithFields(logrus.Fields{"sibling": src, "bytes": m.Bytes, "seconds": time.Since(start).Seconds()}).

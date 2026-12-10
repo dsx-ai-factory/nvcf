@@ -439,3 +439,24 @@ func TestTreeMatchesComparesOwnersAndModes(t *testing.T) {
 		})
 	}
 }
+
+// A key's own tree (a harvest of its download) records what its recipe
+// makes; a link to a sibling's tree does not, since the key's recipe has
+// not been seen to make it.
+func TestPublishRecordsTheRecipeTreeOnlyForAKeysOwnTree(t *testing.T) {
+	s := &Store{Root: t.TempDir()}
+	harvest(t, s, "kworker", modelTree(t))
+	sgen, sm, _ := s.Latest("kworker")
+	if got := s.RecipeTreeOf("kworker"); got != ContentDigest(sm) {
+		t.Fatalf("harvested key's recipe tree = %q, want its content digest", got)
+	}
+	if _, err := s.Link("kfrontend", sgen, sm, Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.RecipeTreeOf("kfrontend"); got != "" {
+		t.Fatalf("a linked key's recipe tree = %q, want none recorded", got)
+	}
+	if err := s.SetRecipeTree("kfrontend", "not-a-digest"); err == nil {
+		t.Fatal("a bad digest was recorded")
+	}
+}

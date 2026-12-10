@@ -104,6 +104,51 @@ func (s *Store) FamilyOf(key string) string {
 	return string(b)
 }
 
+// recipeTreeFile, in a key directory, holds the ContentDigest of the tree
+// the key's own recipe made: a generation harvested or fetched for the key,
+// or a sibling's tree the key's own download matched exactly.
+const recipeTreeFile = ".recipe-tree"
+
+// SetRecipeTree records digest (a ContentDigest) as the tree key's recipe
+// makes, replacing the file whole.
+func (s *Store) SetRecipeTree(key, digest string) error {
+	if !ValidKey(key) && !testKey(key) {
+		return fmt.Errorf("model cache: bad key %q", key)
+	}
+	if !validDigest(digest) {
+		return fmt.Errorf("model cache: bad tree digest %q", digest)
+	}
+	dir := s.KeyDir(key)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeKeyFile(dir, recipeTreeFile, []byte(digest))
+}
+
+// RecipeTreeOf is the recorded ContentDigest of the tree key's recipe
+// makes, "" when none is recorded: the key's download has not run on this
+// node since its key directory was made.
+func (s *Store) RecipeTreeOf(key string) string {
+	b, err := os.ReadFile(filepath.Join(s.KeyDir(key), recipeTreeFile))
+	if err != nil || !validDigest(string(b)) {
+		return ""
+	}
+	return string(b)
+}
+
+// validDigest reports whether d is a ContentDigest: 64 lowercase hex.
+func validDigest(d string) bool {
+	if len(d) != 64 {
+		return false
+	}
+	for _, c := range d {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // Siblings lists, sorted, the keys other than key whose recorded family is
 // family and that have a complete generation.
 func (s *Store) Siblings(family, key string) []string {

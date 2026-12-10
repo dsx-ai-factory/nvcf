@@ -103,8 +103,9 @@ func ino(t *testing.T, p string) uint64 {
 // The failure this fixes: a frontend's init (another recipe, so another
 // key) found no copy of its key on a node that held its workers' copy of
 // the same model, and downloaded the whole model again. Its key now gets
-// a generation sharing the worker's files before its init runs: no
-// registry download, no second copy on disk.
+// a generation sharing the worker's files before its init runs, once its
+// recipe is known to make exactly that tree (RecipeTreeOf): no registry
+// download, no second copy on disk.
 func TestModelCacheLinksAFrontendToItsWorkersCopy(t *testing.T) {
 	kube := fake.NewSimpleClientset()
 	a := newMCNode(t, kube, "a", map[string]string{})
@@ -113,6 +114,7 @@ func TestModelCacheLinksAFrontendToItsWorkersCopy(t *testing.T) {
 	if keyOf(fe) == keyOf(w) || familyOf(t, fe) != familyOf(t, w) {
 		t.Fatalf("fixture: keys %s %s should differ, families %s %s should match", keyOf(fe), keyOf(w), familyOf(t, fe), familyOf(t, w))
 	}
+	recipeMakesSiblingsTree(t, a, fe, keyOf(w))
 	addPod(t, kube, fe)
 	a.c.tick(context.Background())
 	fgen, _, ok := a.c.store.Latest(keyOf(fe))
@@ -292,6 +294,7 @@ func TestModelCacheKeepsTheDownloadOfAPodItsLinkDidNotServe(t *testing.T) {
 	a := newMCNode(t, kube, "a", map[string]string{})
 	w := cachedWorker(t, a, kube, "w", "uw", modelFiles)
 	fe := frontendCachePod(t, "fe", "a", "ufe")
+	recipeMakesSiblingsTree(t, a, fe, keyOf(w))
 	addPod(t, kube, fe)
 	a.c.tick(context.Background())
 	if _, m, ok := a.c.store.Latest(keyOf(fe)); !ok || !m.Linked {

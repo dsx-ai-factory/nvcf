@@ -446,6 +446,14 @@ func (a *attempt) publish(m Manifest) (string, error) {
 			return "", err
 		}
 	}
+	if !m.Linked {
+		// The key's own tree (a harvest of its download, or a fetch of
+		// its generation from a peer): what its recipe makes, for a later
+		// sibling link before its download runs (RecipeTreeOf).
+		if err := writeKeyFile(a.keyDir, recipeTreeFile, []byte(ContentDigest(m))); err != nil {
+			return "", err
+		}
+	}
 	// The key directory may be new (newAttempt made it): its own entry
 	// lives in the root.
 	if err := syncDir(filepath.Dir(a.keyDir)); err != nil {
