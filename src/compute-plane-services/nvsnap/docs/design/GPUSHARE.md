@@ -615,10 +615,14 @@ rollback.
   maps (`err fabric handle export of allocation 0x... (id N) cannot be
   exported again at load: mapped at 2 addresses`; `fabric_refusal` in
   `gpushare.c`). `release` asks again before it changes anything, since the
-  app may map memory after `quiesce`. When it refuses, the tool's rollback
-  `load` exports such memory as it is, and the workload runs on (after an
-  NCCL verbs fence, the rank cannot run again, as for any refused
-  `release`). The annotation
+  app may map memory after `quiesce`. `load` replaces only memory that a
+  completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
+  After a `release` that refused or failed, the tool's rollback `load`
+  re-creates only what that `release` saved and freed. It exports every
+  other allocation as it is and allocates nothing for it, so a GPU with no
+  free memory rolls back. The workload then runs on (after an NCCL verbs
+  fence, the rank cannot run again, as for any refused `release`). The
+  annotation
   `nvsnap.io/gpushare-fabric: "true"` is never needed to keep a workload
   healthy.
 - Multi-node NVLink: fabric handles change across a restore, and a node must

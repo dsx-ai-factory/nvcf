@@ -351,7 +351,11 @@ struct lmap {
     CUdeviceptr va; size_t size; CUmemGenericAllocationHandle h; size_t off;
     int app_rel;  /* the app released its handle (the mapping keeps the memory) */
     int ours;     /* re-created by "load" (see struct xdrop): the shim releases h at unmap */
-    int fresh;    /* created after the checkpoint: exports as is (see replace_alloc) */
+    /* Kept through a "release" that completed: the checkpoint has its
+     * memory, which "load" replaces before exporting it again (see
+     * replace_alloc). One "release" saved, or that a failed "release" left
+     * alone, exports as it is: a rollback replaces nothing it never dropped. */
+    int ckpt;
 };
 /* A local allocation the shim replaced (see replace_alloc): the app's
  * handle stands for the new one. Also a handle value of ours that the app
@@ -1605,6 +1609,9 @@ static void do_release(char *reply, size_t n, const char *args)
         return;
     }
     if (refuse_doomed(reply, n)) return;
+    /* What an earlier checkpoint took was replaced at its "load", or
+     * exports as it is: set again below only if this one completes. */
+    for (int i = 0; i < n_lmaps; i++) lmaps[i].ckpt = 0;
     if (!gated) {
         snprintf(reply, n, "err not quiesced");
         pthread_mutex_unlock(&mu);
@@ -1733,7 +1740,6 @@ static void do_release(char *reply, size_t n, const char *args)
         nb += nxb;
     }
     if (nx) logf_("release: saved and freed %d allocation(s) of the app (%zu MiB)", nx, nxb >> 20);
-    for (int i = 0; i < n_lmaps; i++) lmaps[i].fresh = 0;  /* pre-checkpoint from now on */
     for (int i = 0; i < n_swaps; i++) swaps[i].loaded = 0;
     for (int i = 0; i < n_mcbinds; i++) mcbinds[i].loaded = 0;
     if (r == CUDA_SUCCESS) what = "write chunk list";
@@ -1763,6 +1769,9 @@ static void do_release(char *reply, size_t n, const char *args)
     if (nv > 0) logf_("pointed %d fd(s) the app kept of its exports at /dev/null", nv);
     for (int i = 0; r == CUDA_SUCCESS && i < n_exps; i++) close(exps[i].fd);
     if (r == CUDA_SUCCESS) n_exps = n_pubs = 0;
+    /* Only now does the checkpoint take what was not saved (see struct
+     * lmap); the saved ones are re-created at "load", new. */
+    for (int i = 0; r == CUDA_SUCCESS && i < n_lmaps; i++) lmaps[i].ckpt = 1;
     if (r == CUDA_SUCCESS) {  /* our import events (see ioctl): CRIU cannot dump them */
         pthread_mutex_lock(&imex_mu);
         for (int i = 0; i < n_evs; i++) close(evs[i].fd);
@@ -1900,11 +1909,13 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         /* A fabric handle exported again for memory created before the
          * checkpoint does not import (INVALID_VALUE): replace the memory
          * first (see replace_alloc). Multicast objects are re-created. */
-        /* One it cannot replace was refused at "quiesce" and "release": here
-         * it is a rollback before anything was dropped, and the memory
-         * exports as it is (export_id replaces it if the driver says so). */
+        /* Only memory the checkpoint took (ckpt): after a "release" that
+         * failed or was refused, the memory it did not drop exports as it
+         * is, and allocating a replacement could fail for want of room.
+         * One it cannot replace was refused at "quiesce" and "release"
+         * (export_id replaces it if the driver says so). */
         int k = fexp_lmap(i);
-        if (k >= 0 && !lmaps[k].fresh && replace_check(k, NULL, NULL, 0) == CUDA_SUCCESS &&
+        if (k >= 0 && lmaps[k].ckpt && replace_check(k, NULL, NULL, 0) == CUDA_SUCCESS &&
             (r = replace_alloc(k)) != CUDA_SUCCESS) {
             snprintf(reply, n, "err replace fabric id %llu: %s", fexps[i].id, errstr(r));
             break;
@@ -2318,6 +2329,7 @@ static CUresult replace_alloc(int k)
     if (r != CUDA_SUCCESS) { REAL(r_release, "cuMemRelease")(nh); goto out; }
     REAL(r_release, "cuMemRelease")(old);
     l->h = nh;
+    l->ckpt = 0;
     for (int j = 0; j < n_mcbinds; j++)
         if (mcbinds[j].memh == old) mcbinds[j].memh = nh;
     /* The app's values for old now stand for nh; unless only retained
@@ -4171,7 +4183,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
                 lmaps[l].h = nh;
                 lmaps[l].app_rel = x->app_rel;
                 lmaps[l].ours = x->app_rel;  /* nobody else releases it */
-                lmaps[l].fresh = 1;
+                lmaps[l].ckpt = 0;
             }
         free(x->sv.save);
         free(x->sv.chunks);

@@ -29,8 +29,11 @@ that would change them. The test checks that
     and is not "busy"; the gates open again and the memory is neither
     unmapped, released nor changed. "release" checks again before it
     changes anything: an alias the app maps after "quiesce" is refused
-    there, and the rollback's "load" exports the memory as it is. Memory exported as a fabric handle and
-    mapped once quiesces;
+    there, and the rollback's "load" exports the memory as it is. With two
+    exports on a GPU with no free memory, the rollback after a "release"
+    that dropped nothing allocates nothing, and after a "release" that saved
+    one and then failed it re-creates only that one. Memory exported as a
+    fabric handle and mapped once quiesces;
   * a process with no fabric use quiesces as before.
 
 Run: python3 -I tests/gpushare/host/test_fabric_visible.py
@@ -58,6 +61,13 @@ CUmemAllocationProp stub_prop[NH + 1];
 CUdeviceptr stub_va[NH + 1];
 int stub_creates, stub_unmaps, stub_releases, stub_retains, stub_mc_creates;
 unsigned stub_last_types;
+/* The newest allocation mapped at va (0: none). */
+static int stub_at(CUdeviceptr va)
+{
+    for (int i = NH; i >= 1; i--)
+        if (stub_va[i] && stub_va[i] == va) return i;
+    return 0;
+}
 CUresult cuInit(unsigned f) { (void)f; return 0; }
 CUresult cuGetErrorName(CUresult r, const char **s) { (void)r; *s = "stub"; return 0; }
 CUresult cuDeviceGetCount(int *n) { *n = 1; return 0; }
@@ -77,7 +87,9 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *h, size_t size, const CUmemAl
                      unsigned long long f)
 {
     (void)f;
-    if (stub_creates >= NH) return CUDA_ERROR_OUT_OF_MEMORY;
+    /* STUB_MAX_CREATES: the GPU's memory holds that many allocations. */
+    const char *cap = getenv("STUB_MAX_CREATES");
+    if (stub_creates >= NH || (cap && stub_creates >= atoi(cap))) return CUDA_ERROR_OUT_OF_MEMORY;
     stub_last_types = p->requestedHandleTypes;
     stub_mem[++stub_creates] = calloc(1, size);
     stub_prop[stub_creates] = *p;
@@ -111,9 +123,11 @@ CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *p, CUmemGen
 }
 CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *h, void *va)
 {
-    for (int i = 1; i <= NH; i++)
-        if (stub_va[i] && stub_va[i] == (CUdeviceptr)va) { *h = i; stub_retains++; return 0; }
-    return CUDA_ERROR_INVALID_VALUE;
+    int i = stub_at((CUdeviceptr)va);
+    if (!i) return CUDA_ERROR_INVALID_VALUE;
+    *h = i;
+    stub_retains++;
+    return 0;
 }
 /* GPUs have read-write access to every mapping, unless STUB_NOACCESS is
  * set; host locations never do. */
@@ -132,6 +146,42 @@ CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHand
 }
 CUresult cuMemUnmap(CUdeviceptr va, size_t s) { (void)va; (void)s; stub_unmaps++; return 0; }
 CUresult cuMemRelease(CUmemGenericAllocationHandle h) { (void)h; stub_releases++; return 0; }
+CUresult cuMemSetAccess(CUdeviceptr va, size_t s, const CUmemAccessDesc *d, size_t n)
+{
+    (void)va; (void)s; (void)d; (void)n;
+    return 0;
+}
+CUresult cuMemAddressReserve(CUdeviceptr *va, size_t s, size_t a, CUdeviceptr f, unsigned long long g)
+{
+    (void)s; (void)a; (void)f; (void)g;
+    *va = 0x70000000;
+    return 0;
+}
+CUresult cuMemAddressFree(CUdeviceptr va, size_t s) { (void)va; (void)s; return 0; }
+/* STUB_DTOH_FAIL: the copy out of the allocation mapped at that address
+ * (hex) fails, as a GPU fault would. */
+CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr va, size_t n)
+{
+    const char *bad = getenv("STUB_DTOH_FAIL");
+    int i = stub_at(va);
+    if (!i || (bad && strtoull(bad, NULL, 16) == va)) return CUDA_ERROR_LAUNCH_FAILED;
+    memcpy(dst, stub_mem[i], n);
+    return 0;
+}
+CUresult cuMemcpyHtoD_v2(CUdeviceptr va, const void *src, size_t n)
+{
+    int i = stub_at(va);
+    if (!i) return CUDA_ERROR_INVALID_VALUE;
+    memcpy(stub_mem[i], src, n);
+    return 0;
+}
+CUresult cuMemcpyDtoD_v2(CUdeviceptr d, CUdeviceptr s, size_t n)
+{
+    int a = stub_at(d), b = stub_at(s);
+    if (!a || !b) return CUDA_ERROR_INVALID_VALUE;
+    memcpy(stub_mem[a], stub_mem[b], n);
+    return 0;
+}
 """
 
 PROBE = r"""
@@ -242,6 +292,44 @@ int main(int argc, char **argv)
         printf("load=%s\n", rep);
         return 0;
     }
+    if (!strcmp(c, "two_late_alias") || !strcmp(c, "two_partial")) {
+        /* Two allocations exported as fabric handles, on a GPU with room
+         * for no more (STUB_MAX_CREATES), then a "release" that fails and
+         * the tool's rollback "load". "two_late_alias": the first is mapped
+         * again after "quiesce", so "release" refuses before it drops
+         * anything. "two_partial": "release" saves and frees the first,
+         * then fails to copy the second (STUB_DTOH_FAIL). */
+        CUmemGenericAllocationHandle h1 = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+        CUmemGenericAllocationHandle h2 = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x30000000);
+        memset(stub_mem[2], 0x5a, SZ);
+        CUmemFabricHandle fh;
+        printf("export=%d", (int)w_export(&fh, h1, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        printf(" export2=%d\n", (int)w_export(&fh, h2, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        quiesce();
+        if (!strcmp(c, "two_late_alias") && w_map(0x20000000, SZ, 0, h1, 0) != CUDA_SUCCESS) exit(3);
+        char rep[512];
+        do_release(rep, sizeof(rep), NULL);
+        printf("release=%s\n", rep[0] ? rep : "ok");
+        size_t same = 0;
+        for (size_t i = 0; i < SZ; i++) same += stub_mem[2][i] == 0x5a;
+        printf("second_untouched=%d\n", same == SZ);
+        do_load(rep, sizeof(rep), NULL);
+        printf("load=%s\n", rep);
+        /* Both addresses map the app's memory, with its contents. */
+        int k1 = -1, k2 = -1;
+        for (int l = 0; l < n_lmaps; l++) {
+            if (lmaps[l].va == 0x10000000) k1 = l;
+            if (lmaps[l].va == 0x30000000) k2 = l;
+        }
+        size_t s1 = 0, s2 = 0;
+        for (size_t i = 0; k1 >= 0 && k2 >= 0 && i < SZ; i++) {
+            s1 += stub_mem[lmaps[k1].h][i] == 0x5a;
+            s2 += stub_mem[lmaps[k2].h][i] == 0x5a;
+        }
+        printf("after_load creates=%d h1=%d h2=%d contents=%d\n", stub_creates, k1 < 0 ? -1 : (int)lmaps[k1].h,
+               k2 < 0 ? -1 : (int)lmaps[k2].h, s1 == SZ && s2 == SZ);
+        return 0;
+    }
     if (!strcmp(c, "import")) {
         CUmemFabricHandle fh;
         memset(&fh, 0x7e, sizeof(fh));
@@ -277,12 +365,14 @@ class FabricVisible(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def probe(self, case, fabric=None, noaccess=False):
-        env = {k: v for k, v in os.environ.items() if k not in ("NVSNAP_GPUSHARE_FABRIC", "STUB_NOACCESS")}
+    def probe(self, case, fabric=None, noaccess=False, stub_env=None):
+        env = {k: v for k, v in os.environ.items() if k not in ("NVSNAP_GPUSHARE_FABRIC", "STUB_NOACCESS")
+               and not k.startswith("STUB_")}
         if fabric is not None:
             env["NVSNAP_GPUSHARE_FABRIC"] = fabric
         if noaccess:
             env["STUB_NOACCESS"] = "1"
+        env.update(stub_env or {})
         p = subprocess.run([os.path.join(self.tmp, "probe"), case], capture_output=True, text=True, timeout=60,
                            env=env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -373,6 +463,31 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"),
                          "a refused release must change nothing: %s" % out)
         self.assertTrue(out["load"].startswith("ok loaded"), "the rollback's load must succeed: %s" % out)
+
+    def test_two_exports_late_alias_rollback_allocates_nothing(self):
+        # The GPU has room for the app's two allocations and no more: a
+        # rollback after a release that dropped nothing must not allocate.
+        out = self.probe("two_late_alias", stub_env={"STUB_MAX_CREATES": "2"})
+        self.assertEqual((out["export"], out["export2"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
+        r = out["release"]
+        self.assertTrue(r.startswith("err fabric handle export of allocation 0x10000000 "), out)
+        self.assertIn("mapped at 2 addresses", r)
+        self.assertEqual(out["second_untouched"], "1", out)
+        self.assertTrue(out["load"].startswith("ok loaded 0 allocation(s)"),
+                        "the rollback's load must not replace what release never dropped: %s" % out)
+        self.assertEqual((out["creates"], out["h1"], out["h2"], out["contents"]), ("2", "1", "2", "1"), out)
+
+    def test_partial_release_rollback_replaces_only_what_was_dropped(self):
+        # Release saves and frees the first export, then fails on the
+        # second: the rollback re-creates the first (one allocation, room
+        # for which the free left) and leaves the second as it is.
+        out = self.probe("two_partial", stub_env={"STUB_MAX_CREATES": "3", "STUB_DTOH_FAIL": "30000000"})
+        self.assertEqual((out["export"], out["export2"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
+        self.assertTrue(out["release"].startswith("err release: save app allocation: "), out)
+        self.assertEqual(out["second_untouched"], "1", out)
+        self.assertTrue(out["load"].startswith("ok loaded 1 allocation(s)"),
+                        "the rollback's load must re-create only the dropped allocation: %s" % out)
+        self.assertEqual((out["creates"], out["h1"], out["h2"], out["contents"]), ("3", "3", "2", "1"), out)
 
     def test_singly_mapped_fabric_export_quiesces(self):
         for fabric in (None, "1"):
