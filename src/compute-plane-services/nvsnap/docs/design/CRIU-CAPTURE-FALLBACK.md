@@ -131,9 +131,12 @@ fix does not. A namespace deleted and recreated under its old name has a new UID
 | another namespace (a later deployment of the same function version, or the name recreated) | no | yes, whatever attempts are left; the preflight runs again |
 | any namespace, after a new bundle | no, while attempts remain (2.2) | yes, while attempts remain |
 
-So each live namespace is preflighted at most once per bundle: by its first instance admitted for CRIU. If that
-instance is refused too, its namespace is added to the record beside the earlier ones (the record is taken over in
-one compare-and-swap that keeps their `refused.*` entries of the current bundle), and it then falls back. Namespaces
+So a recorded refusal suppresses later preflights of its namespace (by UID) under its bundle (`groupRecaptures`
+reads the record as not to be captured again there). A block that is not recorded (one that can clear, such as RDMA
+devices still held) suppresses nothing: the namespace's next instance admitted for CRIU is preflighted again. When
+an instance of another namespace is refused too, its namespace is added to the record beside the earlier ones (the
+record is taken over in one compare-and-swap that keeps their `refused.*` entries of the current bundle), and it then
+falls back. Namespaces
 whose new leaders alternate do not displace each other's refusal. Entries of an older bundle are dropped when a
 refusal is next recorded. Records written before refusals were keyed by namespace UID (`state=failed`, reason
 `preflight: ...`, no `refused.*` entry) refuse no namespace: each is preflighted again once. A failure of a capture

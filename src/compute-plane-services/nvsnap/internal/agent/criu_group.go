@@ -641,9 +641,14 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 			if c.a.poolHasFreeSlot(ctx, pod.Namespace, base, pod) {
 				return false
 			}
-			if _, ok := c.poolSlotForCapture(ctx, base, pod.Namespace, func(d map[string]string) bool {
+			_, ok, perr := c.poolSlotForCapture(ctx, base, pod.Namespace, func(d map[string]string) bool {
 				return replaceableRecord(d, time.Now()) && len(processConfigChanged(d, []*corev1.Pod{pod}, 1, nil)) > 0
-			}); !ok {
+			})
+			if perr != nil {
+				c.a.log.WithError(perr).WithField("pod", pod.Namespace+"/"+pod.Name).Info("CRIU group capture: cannot read the identity pool; tried again")
+				return true // tried again on the pod's next event
+			}
+			if !ok {
 				return false
 			}
 		} else if prev, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(base), metav1.GetOptions{}); err == nil {
@@ -860,9 +865,13 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	pooled := len(ranks) == 1 && len(companions) == 0 && (kubeDiscoveryRank(ranks[0]) || alone)
 	if pooled {
 		// Into the identity pool's next slot (identity_pool.go).
-		slot, ok := c.poolSlotForCapture(ctx, key, leader.Namespace, func(d map[string]string) bool {
+		slot, ok, perr := c.poolSlotForCapture(ctx, key, leader.Namespace, func(d map[string]string) bool {
 			return replaceableRecord(d, time.Now()) && reconfigured(d)
 		})
+		if perr != nil {
+			log.WithError(perr).WithField("criuGroup", key).Info("CRIU group capture: cannot read the identity pool; tried again")
+			return true
+		}
 		if !ok {
 			log.WithField("criuGroup", key).Info("CRIU group capture: skipped; the configuration's identity pool is full")
 			return false
@@ -1615,8 +1624,8 @@ func processConfigChanged(data map[string]string, members []*corev1.Pod, ranks i
 // one recreated, is preflighted again, and a new bundle tries CRIU again.
 // The refusal is keyed by the namespace's UID and the bundle (refusedIn),
 // and the refusals of other live namespaces under this bundle are kept:
-// namespaces that alternate do not displace each other's refusal, each is
-// preflighted once per bundle.
+// namespaces that alternate do not displace each other's refusal, and
+// once recorded, a namespace is not preflighted again under the bundle.
 //
 // The record is taken as for a capture, so only one agent writes it, but
 // in the same write it is failed and, as nothing was frozen, the attempt
@@ -1669,14 +1678,14 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 			return nil // another agent captures it
 		}
 	}
-	if err := c.groupAliases(ctx, key, scope, drv, uris, ranks, log); err != nil {
-		return err
-	}
 	if record != nil {
+		// Observed once, when the refusal is written: before the aliases,
+		// whose write may fail and be retried (the retry finds the record
+		// written, record nil, and observes nothing again).
 		log.Warn("CRIU group capture: recorded as refused; the configuration falls back in this namespace under this agent version, and any other namespace of it is preflighted again")
 		c.observeRefusal(ctx, key, leader, ranks, why, log)
 	}
-	return nil
+	return c.groupAliases(ctx, key, scope, drv, uris, ranks, log)
 }
 
 // updateGroupRecord applies change to the group record of key; change

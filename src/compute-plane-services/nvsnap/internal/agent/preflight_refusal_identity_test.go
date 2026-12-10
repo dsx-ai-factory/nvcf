@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -24,6 +25,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 // The identity of a preflight refusal, through the capture entrypoint
@@ -278,5 +281,76 @@ func TestAbandonedClaimAtTheLimitFallsBack(t *testing.T) {
 				t.Errorf("%s, %s: fallback %+v %v, want %v", name, ns, fb, ok, c.want)
 			}
 		}
+	}
+}
+
+// A pooled worker (registered through Kubernetes) whose identity-pool slot
+// record cannot be read is tried again, not decided as if the pool were
+// full: the read error settles nothing.
+func TestPoolSlotReadErrorSettlesNothing(t *testing.T) {
+	b := newRefusalBed(t, pfrOld)
+	leader := b.newLeader(pfrOld)
+	leader.Spec.Containers[0].Env = append(leader.Spec.Containers[0].Env,
+		corev1.EnvVar{Name: "DYN_NAMESPACE", Value: "dynamo"}, corev1.EnvVar{Name: "DYN_DISCOVERY_BACKEND", Value: "kubernetes"})
+	if _, err := b.cs.CoreV1().Pods(pfrOld).Update(context.Background(), leader, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !kubeDiscoveryRank(leader) {
+		t.Fatal("the leader is not a worker registered through Kubernetes")
+	}
+	read := false
+	b.cs.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if strings.HasPrefix(act.(k8stesting.GetAction).GetName(), "nvsnap-criu-group-") {
+			read = true
+			return true, nil, apierrors.NewInternalError(errors.New("injected"))
+		}
+		return false, nil, nil
+	})
+	scope, err := b.a.criuGroupScope(context.Background(), pfrOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retry := b.c.captureGroup(context.Background(), leader, scope, 1); !retry {
+		t.Errorf("the capture was decided on an identity-pool slot it could not read (read: %v)", read)
+	}
+	if !read {
+		t.Error("no slot record was read: the test did not reach the identity pool")
+	}
+}
+
+// A refusal whose record is written but whose alias write fails is
+// observed once (its CaptureRefused metric and event), when the record is
+// written: the retry that writes the alias does not lose it or count it
+// again.
+func TestRefusalObservedOnceWhenAnAliasWriteFails(t *testing.T) {
+	a, key := refusalAgent(t)
+	c := &criuAutoRestorer{a: a}
+	cs := a.kubeClient.(*fake.Clientset)
+	aliasFailed := false
+	cs.PrependReactor("create", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		cm, ok := act.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		if ok && cm.Name != criuGroupConfigMapName(key) && strings.HasPrefix(cm.Name, "nvsnap-criu-group-") && !aliasFailed {
+			aliasFailed = true
+			return true, nil, apierrors.NewInternalError(errors.New("injected"))
+		}
+		return false, nil, nil
+	})
+	// Each observation writes the capture summary, outcome refused.
+	var logs strings.Builder
+	lg := logrus.New()
+	lg.SetOutput(&logs)
+	log := logrus.NewEntry(lg)
+	// The alias is the configuration's own key in another scope: written
+	// beside the instance's record.
+	uris := []string{"cache://cfg"}
+	_ = c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), "preflight: kv-0: MPTCP", log)
+	if !aliasFailed {
+		t.Fatal("no alias write was tried")
+	}
+	if err := c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), "preflight: kv-0: MPTCP", log); err != nil {
+		t.Fatalf("the retry did not write the alias: %v", err)
+	}
+	if got := strings.Count(logs.String(), "outcome="+metrics.CaptureRefused); got != 1 {
+		t.Errorf("the refusal was observed %d times, want once\n%s", got, logs.String())
 	}
 }

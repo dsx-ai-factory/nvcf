@@ -143,8 +143,8 @@ func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
 // refusalKeyPrefix keys, on a record of a preflight refusal, each
 // namespace the preflight refused: refused.<namespace UID> = the agent
 // bundle it was refused under. A refusal is of a namespace (by UID, so a
-// namespace recreated under its old name is a new one) and a bundle: each
-// live namespace of the configuration is preflighted once per bundle, and
+// namespace recreated under its old name is a new one) and a bundle: once
+// recorded, a namespace is not preflighted again under that bundle, and
 // one namespace's refusal does not displace another's.
 const refusalKeyPrefix = "refused."
 
