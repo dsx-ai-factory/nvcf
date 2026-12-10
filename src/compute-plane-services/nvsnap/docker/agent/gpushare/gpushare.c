@@ -503,6 +503,9 @@ static int lock_ctl(void)
 }
 
 static int fabric_path(void);
+static int fexp_lmap(int i);
+static int xd_eligible(int k);
+static CUresult replace_check(int k, CUmemAllocationProp *p, char *why, size_t n);
 
 /* Entries are found by the value the app holds, never by cur_h: after a
  * remap, cur_h may equal a stale value the app holds for another entry. */
@@ -1491,6 +1494,18 @@ static void do_quiesce(char *reply, size_t n)
                      "node, and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session re-imports it"
                      : "err multicast import of handle %llu has no known creator",
                      (unsigned long long)mcs[i].app_h);
+    /* Memory exported as a fabric handle that "release" does not save and
+     * free (xd_eligible: it comes back new at "load") is replaced at "load"
+     * before it is exported again (see replace_alloc). One it cannot
+     * replace (mapped at two addresses, say) would fail that "load" after
+     * the workload has stopped: refuse it here instead, as "load" decides. */
+    for (int i = 0; !reply[0] && i < n_fexps; i++) {
+        int k = fexp_lmap(i);
+        char why[96];
+        if (k >= 0 && !xd_eligible(k) && replace_check(k, NULL, why, sizeof(why)) != CUDA_SUCCESS)
+            snprintf(reply, n, "err fabric handle export of allocation %#llx (id %llu) cannot be exported again "
+                     "at load: %s", (unsigned long long)lmaps[k].va, fexps[i].id, why);
+    }
     for (int i = 0; !reply[0] && i < n_mcbinds; i++) {
         struct mcbind *b = &mcbinds[i];
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
@@ -1854,11 +1869,7 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         /* A fabric handle exported again for memory created before the
          * checkpoint does not import (INVALID_VALUE): replace the memory
          * first (see replace_alloc). Multicast objects are re-created. */
-        int k = -1;
-        for (int x = 0; !fexps[i].mc && k < 0 && x < n_xregs; x++)
-            if (xregs[x].id == fexps[i].id && !xregs[x].h)
-                for (int l = 0; k < 0 && l < n_lmaps; l++)
-                    if (lmaps[l].va == xregs[x].va) k = l;
+        int k = fexp_lmap(i);
         if (k >= 0 && !lmaps[k].fresh && (r = replace_alloc(k)) != CUDA_SUCCESS) {
             snprintf(reply, n, "err replace fabric id %llu: %s", fexps[i].id, errstr(r));
             break;
@@ -2169,6 +2180,48 @@ static void send_export(int s, CUresult r, int fab, int fd, const CUmemFabricHan
     if (fd >= 0) close(fd);
 }
 
+/* The local allocation fexps[i] exported, by its mapping in lmaps (mu
+ * held); -1: a multicast object, or not mapped here. */
+static int fexp_lmap(int i)
+{
+    for (int x = 0; !fexps[i].mc && x < n_xregs; x++)
+        if (xregs[x].id == fexps[i].id && !xregs[x].h)
+            for (int l = 0; l < n_lmaps; l++)
+                if (lmaps[l].va == xregs[x].va) return l;
+    return -1;
+}
+
+/* Can replace_alloc replace lmaps[k] (mu held)? Its properties in p (if
+ * not NULL); otherwise NOT_SUPPORTED, or the driver's error, and the
+ * reason in why (if not NULL). "quiesce" asks first (see do_quiesce). */
+static CUresult replace_check(int k, CUmemAllocationProp *p, char *why, size_t n)
+{
+    const struct lmap *l = &lmaps[k];
+    CUmemAllocationProp q;
+    int nmap = 1;
+    if (!p) p = &q;
+    for (int j = 0; j < n_lmaps; j++)
+        if (j != k && lmaps[j].h == l->h) nmap++;
+    if (nmap > 1) {
+        if (why) snprintf(why, n, "mapped at %d addresses", nmap);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    if (l->off) {
+        if (why) snprintf(why, n, "mapped from offset %zu", l->off);
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, p, l->h);
+    if (r != CUDA_SUCCESS) {
+        if (why) snprintf(why, n, "properties: %s", errstr(r));
+        return r;
+    }
+    if (p->location.type != CU_MEM_LOCATION_TYPE_DEVICE) {
+        if (why) snprintf(why, n, "not device memory");
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    return CUDA_SUCCESS;
+}
+
 /* Driver 610 will not export an allocation of 512 MiB or more that a
  * restored process created before its checkpoint (INVALID_VALUE), while
  * one created afterwards exports. FlashInfer's all-reduce workspace is
@@ -2181,11 +2234,8 @@ static CUresult replace_alloc(int k)
     struct lmap *l = &lmaps[k];
     CUmemGenericAllocationHandle old = l->h, nh;
     CUmemAllocationProp p;
-    for (int j = 0; j < n_lmaps; j++)
-        if (j != k && lmaps[j].h == old) return CUDA_ERROR_NOT_SUPPORTED;
-    CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &p, old);
+    CUresult r = replace_check(k, &p, NULL, 0);
     if (r != CUDA_SUCCESS) return r;
-    if (l->off || p.location.type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_NOT_SUPPORTED;
     CUmemAccessDesc a[MAX_DEV], own = { { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = p.location.id }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     int na = 0, ndev = 0;
     CU(cuDeviceGetCount, &ndev);

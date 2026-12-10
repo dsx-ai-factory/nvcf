@@ -21,6 +21,12 @@ that would change them. The test checks that
     not "busy" (the tool does not retry it); the gates open again and the
     process's memory is neither unmapped, released nor changed. On the
     fabric path the same import quiesces;
+  * "quiesce" refuses memory exported as a fabric handle that "load" could
+    not export again: an allocation mapped at more than one address, which
+    replace_alloc does not replace (NOT_SUPPORTED). The reply names that
+    cause and is not "busy"; the gates open again and the memory is neither
+    unmapped, released nor changed. Memory exported as a fabric handle and
+    mapped once quiesces;
   * a process with no fabric use quiesces as before.
 
 Run: python3 -I tests/gpushare/host/test_fabric_visible.py
@@ -81,6 +87,21 @@ CUresult cuMemImportFromShareableHandle(CUmemGenericAllocationHandle *h, void *o
 {
     (void)os; (void)t;
     *h = 200;
+    return 0;
+}
+CUresult cuMemExportToShareableHandle(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType t,
+                                      unsigned long long f)
+{
+    (void)t; (void)f;
+    memset(sh, 0x40 + (int)h, sizeof(CUmemFabricHandle));
+    return 0;
+}
+CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *p, CUmemGenericAllocationHandle h)
+{
+    (void)h;
+    memset(p, 0, sizeof(*p));
+    p->type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    p->location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     return 0;
 }
 CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
@@ -153,6 +174,25 @@ int main(int argc, char **argv)
         printf("create=%d types=%#x\n", (int)r, stub_last_types);
         if (r != CUDA_SUCCESS) return 0;
         quiesce();
+        return 0;
+    }
+    if (!strcmp(c, "export") || !strcmp(c, "alias")) {
+        /* Memory exported as a fabric handle; "alias": also mapped at a
+         * second address. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+        if (!strcmp(c, "alias") && w_map(0x20000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
+        CUmemFabricHandle fh;
+        CUresult r = w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0);
+        printf("export=%d\n", (int)r);
+        quiesce();
+        untouched(1);
+        if (!strcmp(c, "alias")) {
+            /* What "load" would do with it (see do_load). */
+            int k = -1;
+            for (int l = 0; k < 0 && l < n_lmaps; l++)
+                if (lmaps[l].va == 0x10000000) k = l;
+            printf("replace=%d\n", k < 0 ? -1 : (int)replace_alloc(k));
+        }
         return 0;
     }
     if (!strcmp(c, "import")) {
@@ -239,6 +279,26 @@ class FabricVisible(unittest.TestCase):
 
     def test_remote_fabric_import_quiesces_on_the_fabric_path(self):
         self.assertEqual(self.probe("import", "1")["quiesce"], "ok quiesced")
+
+    def test_aliased_fabric_export_refused_at_quiesce(self):
+        for fabric in (None, "1"):
+            out = self.probe("alias", fabric)
+            q = out["quiesce"]
+            self.assertEqual(out["export"], "0", out)
+            self.assertEqual(out["replace"], "801", "load cannot replace it (NOT_SUPPORTED): %s" % out)
+            self.assertTrue(q.startswith("err fabric handle export of allocation "), out)
+            self.assertIn("mapped at 2 addresses", q)
+            self.assertNotIn("busy", q)
+            self.assertEqual(out["gates_closed"], "0", "a refused quiesce must let the app run on")
+            self.assertEqual((out["untouched"], out["unmaps"], out["releases"], out["creates"]),
+                             ("1", "0", "0", "1"), out)
+
+    def test_singly_mapped_fabric_export_quiesces(self):
+        for fabric in (None, "1"):
+            out = self.probe("export", fabric)
+            self.assertEqual(out["export"], "0", out)
+            self.assertEqual(out["quiesce"], "ok quiesced", out)
+            self.assertEqual((out["untouched"], out["unmaps"], out["releases"]), ("1", "0", "0"), out)
 
     def test_no_fabric_use_quiesces_as_before(self):
         out = self.probe("plain")
