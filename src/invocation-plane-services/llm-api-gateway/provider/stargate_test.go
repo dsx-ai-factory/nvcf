@@ -1564,6 +1564,7 @@ func TestStargateProxyRemovesCallerControlHeadersOnEveryRoute(t *testing.T) {
 				}
 				// A key set directly in the map skips canonical form.
 				header["x-stargate-raw-key"] = []string{"not-a-number"}
+				header["x-max-wait-ms"] = []string{"not-a-number"}
 				resp, err := p.Proxy(context.Background(),
 					&requestctx.RequestContext{RoutingKey: "fn-route", CacheAffinityKey: tc.gatewayKey},
 					&ProxyRequest{Method: "POST", Path: path, Header: header,
@@ -1575,6 +1576,7 @@ func TestStargateProxyRemovesCallerControlHeadersOnEveryRoute(t *testing.T) {
 					require.Empty(t, got.Values(name), name)
 				}
 				require.NotContains(t, got, "x-stargate-raw-key")
+				require.NotContains(t, got, "x-max-wait-ms")
 				require.Equal(t, tc.wantAffinity, got.Values(headerCacheAffinityKey))
 				require.Equal(t, []string{"7"}, got.Values(headerInputTokens))
 				require.Equal(t, []string{"11"}, got.Values(headerTokenEstimate))

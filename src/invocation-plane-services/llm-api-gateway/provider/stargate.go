@@ -582,16 +582,27 @@ const stargateControlHeaderPrefix = "X-Stargate-"
 
 // removeStargateControlHeaders deletes stargateControlHeaders and every
 // X-Stargate-* header, which Stargate treats as its own control metadata.
+// It matches in any letter case, because a key set directly in the map skips
+// canonical form.
 func removeStargateControlHeaders(header http.Header) {
-	for _, name := range stargateControlHeaders {
-		header.Del(name)
-	}
 	for name := range header {
-		if len(name) >= len(stargateControlHeaderPrefix) &&
-			strings.EqualFold(name[:len(stargateControlHeaderPrefix)], stargateControlHeaderPrefix) {
+		if isStargateControlHeader(name) {
 			delete(header, name)
 		}
 	}
+}
+
+func isStargateControlHeader(name string) bool {
+	if len(name) >= len(stargateControlHeaderPrefix) &&
+		strings.EqualFold(name[:len(stargateControlHeaderPrefix)], stargateControlHeaderPrefix) {
+		return true
+	}
+	for _, control := range stargateControlHeaders {
+		if strings.EqualFold(name, control) {
+			return true
+		}
+	}
+	return false
 }
 
 // isDecisionPath reports whether path is a decision route, which forwards
