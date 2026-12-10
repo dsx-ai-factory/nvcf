@@ -15,7 +15,7 @@ import (
 )
 
 // A link an earlier build made to a sibling's copy, without the "linked"
-// field, is marked Linked when the agent starts: from then on a seed
+// field, is marked Linked when the agent starts (run): from then on a seed
 // checks its owners, a stream does not copy it, and a pod's own download
 // replaces it.
 func TestModelCacheMarksAnEarlierBuildsLinksAtStart(t *testing.T) {
@@ -56,7 +56,7 @@ func TestModelCacheMarksAnEarlierBuildsLinksAtStart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a.c.markLegacyLinks()
+	startAgent(a)
 
 	m, err := modelcache.ReadManifest(lgen)
 	if err != nil {
