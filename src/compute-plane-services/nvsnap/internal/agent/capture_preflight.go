@@ -406,8 +406,8 @@ const maxEnvironBytes = 1 << 20
 
 // ownIBVerbsLib returns the NCCL_IBVERBS_LIB process pid started with when
 // it names a library other than libnvsnap_ibv.so: the workload's own (its
-// image set it; the preloaded library then leaves it, gpushare.c
-// ibv_default_lib). "" when it names none or the environment cannot be
+// image set it; the preloaded library never sets it, gpushare.c
+// ibv_redirect). "" when it names none or the environment cannot be
 // read. /proc/<pid>/environ is the environment the process was started
 // with, as the image and the pod gave it.
 func ownIBVerbsLib(procBase string, pid int) string {

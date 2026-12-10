@@ -423,23 +423,14 @@ such a pod. So every pod under the library, unless annotated
 `nvsnap.io/gpushare-ibv: "false"`, has NCCL in its GPU containers pointed at
 `libnvsnap_ibv.so` from the node bundle; there is no cluster switch.
 Unannotated, the webhook sets the path in `NVSNAP_IBV_LIB`, not in
-`NCCL_IBVERBS_LIB`: a pod's env replaces a variable its image sets, and
-admission cannot read the image's. The preload library makes it
-`NCCL_IBVERBS_LIB` before `main`, only in a process that has none
-(`gpushare.c`, `ibv_default_lib`), so a value the image sets wins: NCCL keeps
+`NCCL_IBVERBS_LIB`, and the preload library never sets `NCCL_IBVERBS_LIB`:
+which verbs NCCL loads stays NCCL's choice. NCCL 2.30.7 reads that variable
+from its env, and from `NCCL_CONF_FILE` only when the env has none, so a
+value the shim set would replace a provider the config file names (eleventh
+review pass: a vendor provider was lost, and a copy only NCCL's `RUNPATH`
+finds was replaced by none). A value the image sets wins too: NCCL keeps
 that library, and the capture preflight refuses a process whose NCCL then
-holds RDMA devices, naming the library. The default is set in the library's
-constructor, which ld.so runs after the constructors of the program's own
-libraries (`DT_NEEDED`, and theirs): a constructor priority orders only
-within one object. So a library the program links whose constructor reads
-`NCCL_IBVERBS_LIB` (for example, one that runs NCCL's provider lookup at
-load) does not see the default and gets the system's verbs; a capture of a
-process whose NCCL then holds RDMA devices is refused, as for an image's
-own library. NCCL itself looks the variable up when it initializes its
-network (first unique ID or communicator), normally after `main`, and sees
-the default; so does a library loaded later with `dlopen`
-(Python extension modules). The test `test_ibv_default_lib.py` keeps this
-case as an expected failure. nvsnap does not chain
+holds RDMA devices, naming the library. nvsnap does not chainnvsnap does not chain
 `libnvsnap_ibv.so` over the image's library: an NCCL older than 2.30.7 never
 loads it, so chaining would put a library under NCCL that NCCL did not use,
 and `libnvsnap_ibv.so` is tested only over the verbs NCCL would load. The
@@ -450,10 +441,12 @@ annotation `"true"`. So does a value an operator configures for the pod in the
 chart's `webhook.debugEnv`. A container that mounts anything but the selected node
 bundle at `/nvsnap` gets no path: a library that is not there would turn
 NCCL's RDMA off (`gpusharePatches`).
-NCCL reads `NCCL_IBVERBS_LIB` from 2.30.7. An older NCCL dlopens
+Without `NCCL_IBVERBS_LIB` (and before 2.30.7 always), NCCL dlopens
 `libibverbs.so`, then `libibverbs.so.1`, by name; the preload library sends
-that dlopen to the library the variable names, when it is a path to
-`libnvsnap_ibv.so`, as the webhook (or `ibv_default_lib`) sets it (`gpushare.c`, `ibv_redirect`). A bare
+that dlopen to the library `NVSNAP_IBV_LIB` names (or `NCCL_IBVERBS_LIB`,
+the annotation `"true"`), when it is a path to `libnvsnap_ibv.so`
+(`gpushare.c`, `ibv_redirect`), wrapping the copy NCCL's own search path
+finds. A library NCCL loads by any other name or path is left alone. A bare
 name is left alone: it would be searched from the preload library's `RUNPATH`, not
 NCCL's.
 

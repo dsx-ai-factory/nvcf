@@ -46,8 +46,9 @@ const (
 	// so that a pod whose NCCL uses RDMA (IB or RoCE) can be captured: the
 	// library destroys NCCL's RDMA state before the checkpoint and creates
 	// it again after the restore (docs/design/GPUSHARE.md). Unset, the
-	// path goes in NVSNAP_IBV_LIB, which the preloaded library makes
-	// NCCL_IBVERBS_LIB only in a process whose image sets none; a container
+	// path goes in NVSNAP_IBV_LIB, which the preloaded library hands NCCL
+	// for its dlopen of the default verbs names; it never sets
+	// NCCL_IBVERBS_LIB, so an image's or NCCL_CONF_FILE's value wins; a container
 	// whose envFrom may set the variable (admission does not read
 	// ConfigMaps or Secrets) is skipped. "true" sets NCCL_IBVERBS_LIB itself,
 	// over the image's value and envFrom's. A container that
@@ -77,10 +78,10 @@ const (
 	gpushareFabricEnv   = "NVSNAP_GPUSHARE_FABRIC"
 	ncclIBVerbsLibEnv   = "NCCL_IBVERBS_LIB"
 	// gpushareIBVLibEnv carries GPUShareIBVLibPath for a pod not annotated
-	// nvsnap.io/gpushare-ibv. The preloaded library makes it
-	// NCCL_IBVERBS_LIB in a process that has none (gpushare.c
-	// ibv_default_lib): a NCCL_IBVERBS_LIB in the pod's env would replace
-	// one the image sets, which admission cannot see.
+	// nvsnap.io/gpushare-ibv. The preloaded library reads it for NCCL's
+	// dlopen of the default verbs names (gpushare.c ibv_redirect): a
+	// NCCL_IBVERBS_LIB in the pod's env would replace one the image sets,
+	// which admission cannot see.
 	gpushareIBVLibEnv = "NVSNAP_IBV_LIB"
 
 	// NIXLPauseAnnotation opts a gpushare pod in to nixl-pause when it is

@@ -171,9 +171,12 @@ then skip the inits that only fill them.
 
 A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE is refused ("holds RDMA devices").
 
-- **Always on** (no switch): pods under the gpushare library get `NVSNAP_IBV_LIB=/nvsnap/libnvsnap_ibv.so`, which the
-  preloaded library makes `NCCL_IBVERBS_LIB` in each process that has none. `libnvsnap_ibv.so` releases NCCL's RDMA
-  state around the capture; NCCL keeps its transport. Not when the image or the container sets `NCCL_IBVERBS_LIB`
+- **Always on** (no switch): pods under the gpushare library get `NVSNAP_IBV_LIB=/nvsnap/libnvsnap_ibv.so`. When
+  NCCL loads its verbs by the default name (`libibverbs.so`, `libibverbs.so.1`), the preloaded library hands it
+  `libnvsnap_ibv.so` over the copy NCCL's own search path finds; it never sets `NCCL_IBVERBS_LIB`. `libnvsnap_ibv.so`
+  releases NCCL's RDMA state around the capture; NCCL keeps its transport. Not when the image, the container or
+  NCCL's `NCCL_CONF_FILE` names another verbs library (a vendor provider): NCCL keeps it and a capture is refused;
+  nor when the container sets `NCCL_IBVERBS_LIB`
   itself, `webhook.debugEnv` sets it for the pod, the container mounts something else at `/nvsnap`, or it has an
   `envFrom` that could set it. The annotation `nvsnap.io/gpushare-ibv: "true"` sets `NCCL_IBVERBS_LIB` in the pod's
   env, over the image's value and over `envFrom`.

@@ -842,9 +842,9 @@ func TestEngineSpansPods(t *testing.T) {
 // An image may set NCCL_IBVERBS_LIB in its own environment, which
 // admission cannot see and which any value in the pod's env replaces. So an
 // unannotated pod gets no NCCL_IBVERBS_LIB, only the bundled library's path
-// in NVSNAP_IBV_LIB, which the preloaded library makes NCCL_IBVERBS_LIB in
-// a process that has none (gpushare.c ibv_default_lib): the image's value
-// wins. Only the annotation "true", the pod owner's own choice, sets
+// in NVSNAP_IBV_LIB, which the preloaded library reads for NCCL's dlopen of
+// the default verbs names (gpushare.c ibv_redirect); it never sets
+// NCCL_IBVERBS_LIB, so the image's value wins. Only the annotation "true", the pod owner's own choice, sets
 // NCCL_IBVERBS_LIB itself.
 func TestGPUSharePatches_IBVDefaultKeepsTheImagesLib(t *testing.T) {
 	m := &Mutator{}
