@@ -100,9 +100,14 @@ func (p *OAuthPlugin) Authenticate(_ context.Context, request *types.Request) (*
 		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "invalid claims", 403)
 	}
 
+	if request.Account != "" && request.Account != p.config.Audience {
+		p.logger.Warn("requested account does not match authorized audience", zap.String("requested_account", request.Account), zap.String("audience", p.config.Audience))
+		return nil, types.NewAuthError(types.ErrTypeUnauthorized, "account mismatch", 403)
+	}
+
 	return &types.Result{
 		UserID:      claims.Subject,
-		Account:     request.Account, // Use account from request
+		Account:     p.config.Audience,
 		Permissions: permissions,
 	}, nil
 }

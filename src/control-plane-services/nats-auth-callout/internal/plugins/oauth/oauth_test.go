@@ -120,6 +120,22 @@ func TestOAuthPlugin(t *testing.T) {
 			assert.Nil(t, result)
 		})
 
+		t.Run("unauthorized when requested account does not match audience", func(t *testing.T) {
+			setup()
+			defer teardown()
+			token := test_helpers.CreateValidJWT(t, "test-user", []string{"read", "write"})
+			plugin, err := NewPlugin(configData, logger)
+			assert.NoError(t, err)
+			request := &types.Request{
+				Account:    "wrong-account",
+				PluginName: "oauth",
+				Payload:    token,
+			}
+			result, err := plugin.Authenticate(context.Background(), request)
+			assert.Error(t, err)
+			assert.Nil(t, result)
+		})
+
 		t.Run("unauthorized when JWT is malformed", func(t *testing.T) {
 			setup()
 			defer teardown()
