@@ -309,8 +309,9 @@ client sends it.
 On every endpoint, the gateway owns the request router control headers. It
 ignores client values of `X-Max-Wait-Ms`, `X-Request-Slo-Ms`,
 `X-Cache-Affinity-Key`, `X-Input-Tokens`, `X-Token-Estimate`, and every
-`X-Stargate-*` header. It sends its own values to the router. A token
-estimate of zero is sent as `0`, except on the decision routes.
+`X-Stargate-*` header. It sends its own token estimate and session affinity
+key to the router. A token estimate of zero is sent as `0`, except on the
+decision routes.
 
 ### Decision models (beta)
 
