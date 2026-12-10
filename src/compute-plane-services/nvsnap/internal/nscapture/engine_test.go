@@ -31,6 +31,8 @@ type fakeEngine struct {
 	// namespace mid-attempt.
 	onRead func(n int, pods []corev1.Pod)
 	reads  int
+	// svcsAt, when set, is the nth Read's Services (else svcs).
+	svcsAt func(n int) []corev1.Service
 
 	blocks string
 	busy   bool
@@ -140,6 +142,9 @@ func (e *fakeEngine) Read(_ context.Context, _ string) (map[string]string, []cor
 	}
 	if e.onRead != nil {
 		e.onRead(e.reads, pods)
+	}
+	if e.svcsAt != nil {
+		return e.nsLabels, pods, e.svcsAt(e.reads), nil
 	}
 	return e.nsLabels, pods, e.svcs, nil
 }

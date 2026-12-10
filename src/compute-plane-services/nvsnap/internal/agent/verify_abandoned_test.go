@@ -129,7 +129,7 @@ func TestBoundCaptureOfAnEndedNamespaceIsCapturedAgainByANewBuild(t *testing.T) 
 	}
 	started := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339)
 	rec := func(mod func(d map[string]string)) map[string]string {
-		d := map[string]string{"schemaVersion": "2", "state": criuGroupStateComplete, "namespace": "gone", "services": "none",
+		d := map[string]string{"schemaVersion": "2", "state": criuGroupStateComplete, "namespace": "gone", "serviceRoutes": "none",
 			"boundNamespace": "gone", "captures": "1", "startedAt": started, groupAgentBundleKey: "v-older", "checkpoint.0": "c0"}
 		if mod != nil {
 			mod(d)

@@ -770,7 +770,7 @@ func TestColdVerifyOfOlderRuleSlotsGivesTheAttemptBack(t *testing.T) {
 	started := time.Now().Add(-time.Hour)
 	verifying := func(fp string) map[string]string {
 		return map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateVerifying,
-			"sourceNamespace": "sr-a", "namespace": "sr-a", "services": "none", "startedAt": started.UTC().Format(time.RFC3339),
+			"sourceNamespace": "sr-a", "namespace": "sr-a", nscapture.ServicesKey: "none", "startedAt": started.UTC().Format(time.RFC3339),
 			"captures": strconv.Itoa(criuGroupMaxCaptures), "size": "1", "slot.0": "apps/StatefulSet/w/" + fp + "/0",
 			"checkpoint.0": "ck-0", "node.0": "n0"}
 	}

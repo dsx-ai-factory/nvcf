@@ -77,8 +77,9 @@ type Record struct {
 	// (old cluster IP = old pod IP), kept so connections through them
 	// restore to the member's new pod (criu_companion.go serviceAliases).
 	ServiceAddrs string
-	// Services are the captured namespace's Services with a cluster
-	// address ("name=clusterIP", sorted: ClusterIPServices), and
+	// Services are the captured namespace's Services, each as
+	// "name=IP[/IP]" (every cluster address, a dual-stack Service's both)
+	// or "name=None" (headless), sorted (RecordedServices), and
 	// ServicesRecorded that the capture recorded them (none is "none").
 	// A restore into another namespace points each one's names and
 	// address at the same-named Service there: a process that built
@@ -181,9 +182,9 @@ func (r Record) Encode(d map[string]string) {
 	put(d, "sourceNamespace", r.SourceNamespace)
 	put(d, "serviceAddrs", r.ServiceAddrs)
 	if r.ServicesRecorded {
-		d["services"] = "none"
+		d[ServicesKey] = "none"
 		if len(r.Services) > 0 {
-			d["services"] = strings.Join(r.Services, ",")
+			d[ServicesKey] = strings.Join(r.Services, ",")
 		}
 	}
 	put(d, "namespace", r.Namespace)
@@ -212,22 +213,28 @@ const RegistrationsKey = "kubeRegistrations."
 // written under an older rule, whose configuration is captured again while
 // it has attempts left: before captures recorded their members' namespace
 // dependence (no "namespace"; it restores nowhere, Restorable), before
-// they recorded their namespace's Services (no "services"; it restores
-// only into its own namespace), or with a
+// they recorded every Service of their namespace, headless and
+// dual-stack ones included (no ServicesKey; it restores only into its own
+// namespace), or with a
 // slot fingerprint of an older rule (FingerprintRule), which no pod
 // admitted now matches.
 func RecordedUnderOlderRule(d map[string]string) bool {
 	if d[SchemaVersionKey] != SchemaVersion || d["state"] != StateComplete {
 		return false
 	}
-	return d["namespace"] == "" || d["services"] == "" || OlderRuleSlots(d)
+	return d["namespace"] == "" || d[ServicesKey] == "" || OlderRuleSlots(d)
 }
+
+// ServicesKey is the record data key of Record.Services. Records of the
+// earlier rule (cluster-address Services only, under "services") lack it:
+// their headless and dual-stack Services are unknown.
+const ServicesKey = "serviceRoutes"
 
 // RecordRule names the rules that can make a complete record one of an
 // older rule (RecordedUnderOlderRule): the members' namespace dependence
-// ("namespace"), the namespace's Services ("services") and the slot
+// ("namespace"), the namespace's Services (ServicesKey) and the slot
 // fingerprint rule. Change it with any of them.
-const RecordRule = "namespace+services+" + FingerprintRule
+const RecordRule = "namespace+serviceRoutes+" + FingerprintRule
 
 // RuleRecaptureKey records, on a record a capture claimed because it was of
 // an older rule, the RecordRule that capture was for: one recapture per
@@ -372,7 +379,7 @@ func DecodeRecord(key string, d map[string]string) (Record, bool, error) {
 		Edge: d["edge"], SourceNamespace: d["sourceNamespace"], ServiceAddrs: d["serviceAddrs"], GPUShare: d["gpushare"] == "true",
 		Namespace: d["namespace"], BoundNamespace: d["boundNamespace"], BoundBy: d["boundBy"], HoldMode: d["holdMode"],
 		Controllers: map[string]int{}}
-	if v := d["services"]; v != "" {
+	if v := d[ServicesKey]; v != "" {
 		r.ServicesRecorded = true
 		if v != "none" {
 			r.Services = strings.Split(v, ",")
@@ -560,19 +567,47 @@ func IdentityDrift(rec Record, ns string, byValue []string, placeholders []*core
 	return ""
 }
 
-// ClusterIPServices lists svcs that have a cluster address as
-// "name=clusterIP", sorted (Record.Services). A headless Service has none:
-// the names under it are its pods', which follow the restored pods (the
-// captured host names), as v1 group restores have them follow.
-func ClusterIPServices(svcs []corev1.Service) []string {
+// RecordedServices lists every Service of svcs, sorted (Record.Services):
+// one with cluster addresses as "name=IP[/IP]", every address of it (a
+// dual-stack Service's IPv4 and IPv6), a headless one as "name=None". A
+// headless Service's own name resolves to its endpoints, which a restore
+// elsewhere points at the same-named Service's in the new namespace. An
+// ExternalName Service, which has no address of the namespace, is left
+// out: its name answers the same external name wherever it is resolved.
+func RecordedServices(svcs []corev1.Service) []string {
 	var out []string
 	for _, s := range svcs {
-		ip := s.Spec.ClusterIP
-		if ip == "" || ip == corev1.ClusterIPNone || net.ParseIP(ip) == nil || strings.ContainsAny(s.Name, ",=") {
+		if s.Spec.Type == corev1.ServiceTypeExternalName || strings.ContainsAny(s.Name, ",=/") {
 			continue
 		}
-		out = append(out, s.Name+"="+ip)
+		if s.Spec.ClusterIP == corev1.ClusterIPNone {
+			out = append(out, s.Name+"="+corev1.ClusterIPNone)
+			continue
+		}
+		var ips []string
+		for _, ip := range ServiceClusterIPs(s) {
+			ips = append(ips, ip)
+		}
+		if len(ips) > 0 {
+			out = append(out, s.Name+"="+strings.Join(ips, "/"))
+		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// ServiceClusterIPs are s's cluster addresses: every one of
+// Spec.ClusterIPs (a dual-stack Service has two), else Spec.ClusterIP.
+func ServiceClusterIPs(s corev1.Service) []string {
+	all := s.Spec.ClusterIPs
+	if len(all) == 0 && s.Spec.ClusterIP != "" {
+		all = []string{s.Spec.ClusterIP}
+	}
+	var out []string
+	for _, ip := range all {
+		if ip != corev1.ClusterIPNone && net.ParseIP(ip) != nil {
+			out = append(out, ip)
+		}
+	}
 	return out
 }

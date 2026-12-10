@@ -110,7 +110,7 @@ func TestOlderRuleNamespaceRecordIsCapturedAgain(t *testing.T) {
 	if criuGroupRecaptures(older(criuGroupMaxCaptures+1, map[string]string{nscapture.RuleRecaptureKey: nscapture.RecordRule}), now, "b") {
 		t.Fatal("captured again past its one recapture for this rule")
 	}
-	if criuGroupRecaptures(older(1, map[string]string{"namespace": "sr-a", "services": "none"}), now, "b") {
+	if criuGroupRecaptures(older(1, map[string]string{"namespace": "sr-a", nscapture.ServicesKey: "none"}), now, "b") {
 		t.Fatal("a record that knows its namespace is captured again")
 	}
 	if criuGroupRecaptures(map[string]string{"state": criuGroupStateComplete, "captures": "1"}, now, "b") {

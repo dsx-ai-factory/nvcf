@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -454,6 +455,13 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	if r := c.Config.SameMembers(plan, now); r != nil {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, asRefusal(r), warmAt))
 	}
+	// The Services the record names (Record.Services) are the ones the
+	// namespace still has: one added or changed since the plan's read
+	// could be a name a member holds that a restore elsewhere would not
+	// point at the new namespace.
+	if was, is := strings.Join(RecordedServices(svcs), ","), strings.Join(RecordedServices(nowSvcs), ","); was != is {
+		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, refuse(ReasonMemberChanged, "the namespace's Services changed during the attempt (%q, now %q)", was, is), warmAt))
+	}
 	if r := c.leftOutUnchanged(ctx, plan, now, nowSvcs); r != nil {
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	}
@@ -570,7 +578,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	}
 	rec := Record{Key: key, State: StateVerifying, Scope: plan.Scope, Slots: plan.Slots(), Controllers: plan.Controllers,
 		SourceNamespace: ns, ServiceAddrs: addrs, Edge: "held", HoldMode: mode, LeftOut: plan.LeftOut,
-		Services: ClusterIPServices(svcs), ServicesRecorded: true}
+		Services: RecordedServices(svcs), ServicesRecorded: true}
 	if !plan.EdgeKnown {
 		rec.Edge = "edge-unknown"
 	}

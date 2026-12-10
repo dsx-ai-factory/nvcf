@@ -4,8 +4,13 @@
 package nscapture
 
 import (
+	"context"
+	"reflect"
 	"strings"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // completeRecord is a complete capture of namespace sr-a that depends on
@@ -54,21 +59,76 @@ func TestRecordWithoutServicesRestoresOnlyIntoItsNamespace(t *testing.T) {
 		t.Fatal("a record without its namespace's Services is not captured again")
 	}
 
-	r = completeRecord(t, map[string]string{"services": "backend=10.96.0.10"})
+	r = completeRecord(t, map[string]string{ServicesKey: "backend=10.96.0.10/fd00::10"})
 	if ok, why := r.Restorable("sr-b"); !ok {
 		t.Fatalf("a record with its Services: %q", why)
 	}
-	if len(r.Services) != 1 || r.Services[0] != "backend=10.96.0.10" {
+	if len(r.Services) != 1 || r.Services[0] != "backend=10.96.0.10/fd00::10" {
 		t.Fatalf("services %v", r.Services)
 	}
 	d = map[string]string{}
 	r.Encode(d)
-	if d["services"] != "backend=10.96.0.10" || RecordedUnderOlderRule(d) {
-		t.Fatalf("encoded %q, older rule %v", d["services"], RecordedUnderOlderRule(d))
+	if d[ServicesKey] != "backend=10.96.0.10/fd00::10" || RecordedUnderOlderRule(d) {
+		t.Fatalf("encoded %q, older rule %v", d[ServicesKey], RecordedUnderOlderRule(d))
 	}
 	// A namespace with no Service records that it had none.
-	r = completeRecord(t, map[string]string{"services": "none"})
+	r = completeRecord(t, map[string]string{ServicesKey: "none"})
 	if ok, _ := r.Restorable("sr-b"); !ok || len(r.Services) != 0 {
 		t.Fatalf("no Services: %v %v", ok, r.Services)
+	}
+}
+
+// namespaceServices are Services a namespace can have beside its members':
+// a dual-stack one, a headless one and an ExternalName one, none selecting
+// a member (so the plan's edge is the shape's).
+func namespaceServices(ns string) []corev1.Service {
+	sel := map[string]string{"app": "elsewhere"}
+	return []corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "backend"}, Spec: corev1.ServiceSpec{Selector: sel,
+			ClusterIP: "10.96.0.10", ClusterIPs: []string{"10.96.0.10", "fd00::10"}}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "workers"}, Spec: corev1.ServiceSpec{Selector: sel, ClusterIP: corev1.ClusterIPNone}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "ext"}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeExternalName, ExternalName: "example.org"}},
+	}
+}
+
+// A capture records every Service of its namespace a restore elsewhere
+// must point at the new namespace's: each cluster address of a dual-stack
+// Service, and a headless one by name. An ExternalName Service answers
+// the same wherever it is resolved and is left out.
+func TestCaptureRecordsEveryServiceOfItsNamespace(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	b.eng.svcs = namespaceServices("sr-a")
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome != CaptureCaptured {
+		t.Fatalf("%+v", res)
+	}
+	rec, ok := b.eng.records[res.Key]
+	if !ok {
+		t.Fatalf("no record %s", res.Key)
+	}
+	want := []string{"backend=10.96.0.10/fd00::10", "workers=None"}
+	if !rec.ServicesRecorded || !reflect.DeepEqual(rec.Services, want) {
+		t.Fatalf("recorded %v (%v), want %v", rec.Services, rec.ServicesRecorded, want)
+	}
+}
+
+// A Service added during the attempt, after the read the record is made
+// of, could be a name a member holds that the record would not name. The
+// attempt is refused before any member is dumped and tried again.
+func TestCaptureServiceAddedMidAttemptAborts(t *testing.T) {
+	b := newCaptureBed(t, shapes[0], "sr-a")
+	all := namespaceServices("sr-a")
+	b.eng.svcsAt = func(n int) []corev1.Service {
+		if n >= 2 {
+			return all
+		}
+		return all[1:]
+	}
+	res := b.cap.Attempt(context.Background(), "sr-a")
+	if res.Outcome == CaptureCaptured || res.Refusal == nil || res.Refusal.Reason != ReasonMemberChanged || !strings.Contains(res.Detail, "Services") {
+		t.Fatalf("%+v", res)
+	}
+	if len(b.eng.checkpoints) != 0 {
+		t.Fatalf("members dumped: %v", b.eng.checkpoints)
 	}
 }
