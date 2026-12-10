@@ -273,6 +273,10 @@ It links only when all of these hold, and otherwise the pod downloads as before:
   are never kept, so never a sibling. After the download, a sibling is linked only when it holds exactly the pod's
   own tree, which harvest has already judged for the pod's key.
 
+Every path that publishes a generation (harvest, fetch, link) records the key's family before the generation is in
+view (`Limits.Family`), so a listed copy is always a sibling of its family: a link decided in between used to see
+one sibling fewer, and could link where two siblings disagree (`TestPublishRecordsTheFamilyBeforeTheCopyIsInView`).
+
 `Store.Link` does not take the sibling's verdict: it judges the linked tree again for the linking key (its
 `VariesByPod`), as a fetch does, and publishes nothing the rule refuses
 (`TestModelCacheNeverLinksAWorkerToAnIncompleteSibling`, `TestLinkJudgesTheTreeAgainForTheLinkingKey`).

@@ -128,7 +128,7 @@ func (c *nodeModelCache) linkHeld(ctx context.Context, d webhook.ModelCacheDownl
 	start := time.Now()
 	// Without match, only a complete tree; with it, the tree is the pod's
 	// own download, judged for d's key as a harvest would.
-	out, err := c.store.Link(d.Key, gen, m, modelcache.Limits{Sharing: d.Sharing(), CompleteOnly: match == nil})
+	out, err := c.store.Link(d.Key, gen, m, modelcache.Limits{Sharing: d.Sharing(), Family: d.Family, CompleteOnly: match == nil})
 	if err != nil {
 		log.WithError(err).WithField("sibling", src).Warn("model cache: linking the sibling's copy failed")
 		metrics.CountModelCacheOp("link", "error")

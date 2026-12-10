@@ -186,6 +186,11 @@ type Limits struct {
 	// Sharing is what the completeness rule knows of the key's download:
 	// a tree it does not let be shared is not kept.
 	Sharing
+	// Family, when set, is the key's family (Family), recorded before the
+	// new generation is in view: a key whose copy is listed is always
+	// a sibling to the rest of its family, never for a moment a key of
+	// none (model_cache_sibling.go counts every sibling).
+	Family string
 	// CompleteOnly, for a Link, keeps only a tree the completeness rule
 	// proves complete, whatever VariesByPod says: a sibling's tree was
 	// written by another recipe, so a tree the rule cannot judge (a
@@ -378,6 +383,9 @@ func (m Manifest) Check(lim Limits) error {
 // attempt is a directory a harvest or fetch builds a generation in.
 type attempt struct {
 	keyDir, dir string
+	// family, when set, is written to the key directory before the
+	// generation is renamed into view (Limits.Family).
+	family string
 }
 
 func (s *Store) newAttempt(key string) (*attempt, error) {
@@ -432,6 +440,12 @@ func (a *attempt) publish(m Manifest) (string, error) {
 	if err := syncDir(a.dir); err != nil {
 		return "", err
 	}
+	if a.family != "" {
+		// Before the generation is in view (Limits.Family).
+		if err := writeFamily(a.keyDir, a.family); err != nil {
+			return "", err
+		}
+	}
 	// The key directory may be new (newAttempt made it): its own entry
 	// lives in the root.
 	if err := syncDir(filepath.Dir(a.keyDir)); err != nil {
@@ -449,6 +463,9 @@ func (a *attempt) publish(m Manifest) (string, error) {
 		}
 		return "", err
 	}
+	if afterPublish != nil {
+		afterPublish(gen)
+	}
 	return gen, nil
 }
 
@@ -462,6 +479,7 @@ func (s *Store) Harvest(key, src string, lim Limits) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	a.family = lim.Family
 	tree := filepath.Join(a.dir, TreeDir)
 	m, err := copyIn(src, tree, lim)
 	if err == nil {
@@ -608,6 +626,10 @@ const maxOpenFiles = 65536
 // afterOpen, in tests, runs once every file is open and before any copy.
 var afterOpen func()
 
+// afterPublish, in tests, runs once a generation is in view, before
+// publish returns.
+var afterPublish func(gen string)
+
 // copyFrom copies the open regular file in, whose status at the walk was
 // st, to dst: never more than its size, hashing it, and checking its size
 // and mtime did not change.
@@ -656,6 +678,7 @@ func (s *Store) Fetch(key string, m Manifest, open func(rel string) (ReadCloser,
 	if err != nil {
 		return "", err
 	}
+	a.family = lim.Family
 	tree := filepath.Join(a.dir, TreeDir)
 	if err := materializeAll(tree, m.Entries, func(e Entry) (ReadCloser, error) { return open(e.Path) }); err != nil {
 		a.abort()

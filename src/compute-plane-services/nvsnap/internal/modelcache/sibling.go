@@ -47,11 +47,20 @@ func (s *Store) SetFamily(key, family string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, familyFile+".tmp")
+	return writeFamily(dir, family)
+}
+
+// writeFamily records family in the key directory keyDir, replacing the
+// file whole.
+func writeFamily(keyDir, family string) error {
+	if !ValidKey(family) {
+		return fmt.Errorf("model cache: bad family %q", family)
+	}
+	tmp := filepath.Join(keyDir, familyFile+".tmp")
 	if err := os.WriteFile(tmp, []byte(family), 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, familyFile))
+	return os.Rename(tmp, filepath.Join(keyDir, familyFile))
 }
 
 // FamilyOf is key's recorded family, "" when none is.
@@ -137,6 +146,7 @@ func (s *Store) Link(key, gen string, m Manifest, lim Limits) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	a.family = lim.Family
 	src, dst := filepath.Join(gen, TreeDir), filepath.Join(a.dir, TreeDir)
 	for _, e := range m.Entries {
 		out := filepath.Join(dst, filepath.FromSlash(e.Path))
