@@ -101,9 +101,9 @@ type DataFSCheck struct {
 	// Statfs returns the size and the space available to an unprivileged
 	// user of the filesystem holding path; nil uses statfs(2).
 	Statfs func(path string) (size, avail uint64, err error)
-	// Holds reports whether a directory holds runtime image storage; nil
-	// uses holdsRuntimeStorage.
-	Holds func(path string) bool
+	// Holds reports whether a directory holds runtime image storage, and
+	// an error when it cannot be listed; nil uses holdsRuntimeStorage.
+	Holds func(path string) (bool, error)
 }
 
 // wellKnownImageStorage are the image storage roots of containerd and
@@ -126,19 +126,24 @@ func ImageStorageCandidates(configured string) []string {
 
 // holdsRuntimeStorage reports whether dir holds a runtime's image storage:
 // containerd's io.containerd.* plugin directories, or containers/storage's
-// <driver>-images and <driver>-layers.
-func holdsRuntimeStorage(dir string) bool {
+// <driver>-images and <driver>-layers. A directory it cannot list is an
+// error, not "no storage": the guard then cannot tell (unknown) rather
+// than skip what may be the real image root.
+func holdsRuntimeStorage(dir string) (bool, error) {
 	ents, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, e := range ents {
 		n := e.Name()
 		if strings.HasPrefix(n, "io.containerd.") || strings.HasSuffix(n, "-images") || strings.HasSuffix(n, "-layers") {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // DataFSVerdict is the outcome of CheckDataFS.
@@ -183,8 +188,14 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 		}
 		seen[filepath.Clean(p)] = true
 		dev, err := stat(host(p))
+		held := false
+		if err == nil {
+			if held, err = holds(host(p)); err != nil {
+				err = fmt.Errorf("list: %w", err)
+			}
+		}
 		switch {
-		case err == nil && !holds(host(p)):
+		case err == nil && !held:
 			// Exists, holds no runtime storage (a bare directory).
 		case err == nil:
 			if _, ok := imageDev[dev]; !ok {
@@ -308,7 +319,9 @@ func ReportDataFSSizes(c DataFSCheck, log logrus.FieldLogger) {
 		holds = holdsRuntimeStorage
 	}
 	for _, p := range c.ImageStorage {
-		if hp := hostPath(c.HostRoot, p); p != "" && holds(hp) {
+		if hp := hostPath(c.HostRoot, p); p == "" {
+			continue
+		} else if ok, _ := holds(hp); ok {
 			paths["image"] = hp
 			break
 		}

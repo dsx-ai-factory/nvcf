@@ -30,11 +30,18 @@ type fakeFS struct {
 	errs map[string]error
 	// bare are directories that exist but hold no runtime storage.
 	bare map[string]bool
+	// listErrs are directories that exist but cannot be listed.
+	listErrs map[string]error
 }
 
-func (f fakeFS) holds(p string) bool { return !f.bare[p] }
+func (f fakeFS) holds(p string) (bool, error) {
+	if err, ok := f.listErrs[p]; ok {
+		return false, err
+	}
+	return !f.bare[p], nil
+}
 
-func allHold(string) bool { return true }
+func allHold(string) (bool, error) { return true, nil }
 
 func (f fakeFS) stat(p string) (uint64, error) {
 	if err, ok := f.errs[p]; ok {
@@ -499,13 +506,16 @@ func TestImageStorageCandidates(t *testing.T) {
 
 func TestHoldsRuntimeStorage(t *testing.T) {
 	dir := t.TempDir()
-	if holdsRuntimeStorage(dir) {
-		t.Error("an empty directory holds runtime storage")
+	if ok, err := holdsRuntimeStorage(dir); ok || err != nil {
+		t.Errorf("an empty directory: holds %v, err %v", ok, err)
+	}
+	if ok, err := holdsRuntimeStorage(filepath.Join(dir, "absent")); ok || err != nil {
+		t.Errorf("a missing directory: holds %v, err %v", ok, err)
 	}
 	if err := os.MkdirAll(filepath.Join(dir, "nvsnap-bundle"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if holdsRuntimeStorage(dir) {
+	if ok, _ := holdsRuntimeStorage(dir); ok {
 		t.Error("a directory holding only nvsnap's bundle holds runtime storage")
 	}
 	for _, marker := range []string{"io.containerd.snapshotter.v1.overlayfs", "overlay-images"} {
@@ -513,8 +523,25 @@ func TestHoldsRuntimeStorage(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(d, marker), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if !holdsRuntimeStorage(d) {
+		if ok, err := holdsRuntimeStorage(d); !ok || err != nil {
 			t.Errorf("%s: not recognised as runtime storage", marker)
 		}
+	}
+}
+
+// An image root that exists but cannot be listed is not "no storage": data
+// on its filesystem must not pass as ok because another candidate (on
+// another disk) holds runtime storage.
+func TestCheckDataFSImageRootUnlistableIsUnknown(t *testing.T) {
+	// Containerd storage on the root disk holds markers; the CRI-O root,
+	// on the image volume with the data, cannot be listed.
+	f := gb300(map[string]uint64{"/host/var/lib/containerd": devRoot, "/var/lib/nvsnap/checkpoints": devImage})
+	f.listErrs = map[string]error{"/host/var/lib/containers/storage": syscall.EIO}
+	v := CheckDataFS(crioCheck(f, DataDir{Name: "checkpoints", Path: "/var/lib/nvsnap/checkpoints"}))
+	if v.Result != DataFSUnknown || v.Ready {
+		t.Fatalf("unlistable image root: got %s ready=%v (%s), want unknown, not ready", v.Result, v.Ready, v.Reason)
+	}
+	if !strings.Contains(v.Reason, "/var/lib/containers/storage") {
+		t.Errorf("reason does not name the unlistable root: %s", v.Reason)
 	}
 }
