@@ -721,18 +721,30 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 		return false, "", err
 	}
 	started := rec.Data["startedAt"]
-	e.key, e.priorRacy = key, rec.Data[nsRacyRefusalKey]
 	// Read as v2 from the claim on: a v1 reader refuses it.
+	marked := false
 	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		marked = false
 		if d["startedAt"] != started {
 			return false
 		}
 		d[nscapture.SchemaVersionKey] = nscapture.SchemaVersion
 		delete(d, nsRefusalClassKey)
 		delete(d, nsRefusedStickyKey)
+		marked = true
 		return true
 	})
-	return true, started, err
+	if err != nil {
+		// Claimed but unmarked: ended now, not left capturing (and
+		// blocking the configuration) until it is stale.
+		e.EndCapture(context.WithoutCancel(ctx), key, started, "the capture could not mark its record: "+err.Error())
+		return false, "", err
+	}
+	if !marked {
+		return false, "", nil // another capture took the record between the writes
+	}
+	e.key, e.priorRacy = key, rec.Data[nsRacyRefusalKey]
+	return true, started, nil
 }
 
 // nsCaptureTimeout bounds a namespace's group checkpoint, as v1's.

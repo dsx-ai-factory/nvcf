@@ -1077,3 +1077,59 @@ func TestOlderRuleRecapture_ForgetPodClearsLapsed(t *testing.T) {
 		}
 	}
 }
+
+// ClaimRecord claims the record, then marks it v2. When the mark cannot
+// be written, the claim is ended (restore-failed, captured again while
+// attempts remain) rather than left capturing without its mark until it
+// is stale; and when the record no longer carries this claim (another
+// capture took it between the two writes), the claim is not reported.
+func TestNSClaimRecordEndsAClaimItCannotMark(t *testing.T) {
+	plan := func(b *abandonBed) *nscapture.Plan {
+		return &nscapture.Plan{Namespace: "sr-new", Scope: "function-version/" + b.fv,
+			Members: []nscapture.Member{{Pod: leaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
+	}
+	t.Run("mark write fails", func(t *testing.T) {
+		b := newAbandonBed(t, "GB300-claim-mark-fails")
+		ctx := context.Background()
+		key := b.key()
+		b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
+		kc := b.c.a.kubeClient.(*fake.Clientset)
+		failed := false
+		kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failed {
+				return false, nil, nil
+			}
+			failed = true
+			return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+		})
+		ok, _, err := b.e.ClaimRecord(ctx, key, plan(b))
+		if ok || err == nil {
+			t.Fatalf("claim with its mark unwritten = %v, %v; want not claimed, with the error", ok, err)
+		}
+		if d := b.get(t, key); d["state"] != criuGroupStateRestoreFailed {
+			t.Fatalf("the unmarked claim stays %q: it blocks the configuration until it is stale: %v", d["state"], d)
+		}
+	})
+	t.Run("record taken between the writes", func(t *testing.T) {
+		b := newAbandonBed(t, "GB300-claim-taken")
+		ctx := context.Background()
+		key := b.key()
+		b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
+		kc := b.c.a.kubeClient.(*fake.Clientset)
+		kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.(k8stesting.GetAction).GetName() != criuGroupConfigMapName(key) {
+				return false, nil, nil
+			}
+			obj, err := kc.Tracker().Get(a.GetResource(), a.GetNamespace(), criuGroupConfigMapName(key))
+			if err != nil {
+				return true, nil, err
+			}
+			cm := obj.(*corev1.ConfigMap).DeepCopy()
+			cm.Data["startedAt"] = "2000-01-01T00:00:00Z" // another capture's claim
+			return true, cm, nil
+		})
+		if ok, _, err := b.e.ClaimRecord(ctx, key, plan(b)); ok || err != nil {
+			t.Fatalf("claim of a record another capture took = %v, %v; want not claimed", ok, err)
+		}
+	})
+}
