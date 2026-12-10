@@ -88,13 +88,18 @@ int main(int argc, char **argv)
     int lfd = mkstemp(log), in[2], out[2];
     if (lfd < 0 || pipe(in) || pipe(out)) return 1;
     pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return 1; }
     if (pid == 0) {
+        /* Only the parent writes in[1] and reads out[0]. */
+        close(in[1]), close(out[0]);
         dup2(in[0], 0), dup2(out[1], 1), dup2(lfd, 2);
         setenv("LD_PRELOAD", argv[2], 1);
         setenv("LTD_CHILD", "1", 1);
         execl("/proc/self/exe", argv[0], (char *)NULL);
         _exit(127);
     }
+    /* A child that exits before "ready" must end the read with EOF. */
+    close(in[0]), close(out[1]);
     FILE *co = fdopen(out[0], "r");
     if (!fgets(line, sizeof(line), co) || strcmp(line, "ready\n")) { fprintf(stderr, "child: %s\n", line); return 1; }
     snprintf(cmd, sizeof(cmd), "%s suspend %d && %s resume %d", argv[1], pid, argv[1], pid);
