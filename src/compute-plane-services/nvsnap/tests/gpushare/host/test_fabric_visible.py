@@ -34,6 +34,11 @@ that would change them. The test checks that
     that dropped nothing allocates nothing, and after a "release" that saved
     one and then failed it re-creates only that one. Memory exported as a
     fabric handle and mapped once quiesces;
+  * an export is tracked by its allocation, not its address: when the app
+    moves the exporter's mapping to another address, its own import of
+    that export is mapped again by "remap" (not taken as freed), and an
+    exported allocation the app unmaps but still holds is refused at
+    "quiesce";
   * a process with no fabric use quiesces as before.
 
 Run: python3 -I tests/gpushare/host/test_fabric_visible.py
@@ -59,13 +64,14 @@ STUB = r"""
 unsigned char *stub_mem[NH + 1];
 CUmemAllocationProp stub_prop[NH + 1];
 CUdeviceptr stub_va[NH + 1];
+CUdeviceptr stub_va2[NH + 1];  /* a second address (the app moved its mapping) */
 int stub_creates, stub_unmaps, stub_releases, stub_retains, stub_mc_creates;
 unsigned stub_last_types;
 /* The newest allocation mapped at va (0: none). */
 static int stub_at(CUdeviceptr va)
 {
     for (int i = NH; i >= 1; i--)
-        if (stub_va[i] && stub_va[i] == va) return i;
+        if ((stub_va[i] && stub_va[i] == va) || (stub_va2[i] && stub_va2[i] == va)) return i;
     return 0;
 }
 CUresult cuInit(unsigned f) { (void)f; return 0; }
@@ -142,6 +148,7 @@ CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHand
 {
     (void)s; (void)o; (void)f;
     if (h >= 1 && h <= NH && !stub_va[h]) stub_va[h] = va;
+    else if (h >= 1 && h <= NH && stub_va[h] != va && !stub_va2[h]) stub_va2[h] = va;
     return 0;
 }
 CUresult cuMemUnmap(CUdeviceptr va, size_t s) { (void)va; (void)s; stub_unmaps++; return 0; }
@@ -330,6 +337,35 @@ int main(int argc, char **argv)
                k2 < 0 ? -1 : (int)lmaps[k2].h, s1 == SZ && s2 == SZ);
         return 0;
     }
+    if (!strcmp(c, "moved") || !strcmp(c, "moved_mapfirst") || !strcmp(c, "unmapped")) {
+        /* Hostile app: exports an allocation as a fabric handle, imports
+         * its own export and maps it, then moves the exporter's mapping
+         * to another address: unmaps it and maps it again there
+         * ("moved"), or maps it there first ("moved_mapfirst"), or only
+         * unmaps it, still holding the handle ("unmapped"). Then a
+         * checkpoint: quiesce, release, load, remap. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000), ih = 0;
+        CUmemFabricHandle fh;
+        printf("export=%d\n", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        printf("import=%d\n", (int)w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC));
+        if (w_map(0x50000000, SZ, 0, ih, 0) != CUDA_SUCCESS) exit(3);
+        if (!strcmp(c, "moved_mapfirst") && w_map(0x30000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
+        if (w_unmap(0x10000000, SZ) != CUDA_SUCCESS) exit(3);
+        if (!strcmp(c, "moved") && w_map(0x30000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
+        quiesce();
+        if (!strcmp(c, "unmapped")) return 0;
+        char rep[512];
+        do_release(rep, sizeof(rep), NULL);
+        printf("release=%s\n", rep[0] ? rep : "ok");
+        do_load(rep, sizeof(rep), NULL);
+        printf("load=%s\n", rep);
+        do_remap(rep, sizeof(rep), NULL);
+        printf("remap=%s\n", rep);
+        int gone = 0, down = 0;
+        for (int j = 0; j < n_maps; j++) gone += maps[j].gone, down += maps[j].down;
+        printf("import_maps=%d gone=%d down=%d\n", n_maps, gone, down);
+        return 0;
+    }
     if (!strcmp(c, "import")) {
         CUmemFabricHandle fh;
         memset(&fh, 0x7e, sizeof(fh));
@@ -488,6 +524,29 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["load"].startswith("ok loaded 1 allocation(s)"),
                         "the rollback's load must re-create only the dropped allocation: %s" % out)
         self.assertEqual((out["creates"], out["h1"], out["h2"], out["contents"]), ("3", "3", "2", "1"), out)
+
+    def test_exporter_mapping_moved_keeps_the_import(self):
+        # Hostile app: it imports its own fabric export, then moves the
+        # exporter's mapping to another address. The allocation is live;
+        # before, its id went with the old address, and remap took the
+        # import's memory as freed: it reported success with the import
+        # left unmapped ("gone"). Invariant 9: an id names the allocation.
+        for case in ("moved", "moved_mapfirst"):
+            out = self.probe(case)
+            self.assertEqual((out["export"], out["import"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
+            self.assertTrue(out["release"].startswith("ok released"), out)
+            self.assertTrue(out["load"].startswith("ok loaded"), out)
+            self.assertTrue(out["remap"].startswith("ok"), out)
+            self.assertEqual((out["import_maps"], out["gone"], out["down"]), ("1", "0", "0"),
+                             "%s: the import's memory was taken as freed: %s" % (case, out))
+
+    def test_exporter_unmapped_but_held_refuses(self):
+        # The app unmaps its exported allocation and keeps the handle:
+        # release cannot save it and a re-import would find nothing.
+        # Quiesce refuses (invariant 5) and changes nothing.
+        out = self.probe("unmapped")
+        self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) is unmapped and not released"), out)
+        self.assertEqual(out["gates_closed"], "0", out)
 
     def test_singly_mapped_fabric_export_quiesces(self):
         for fabric in (None, "1"):

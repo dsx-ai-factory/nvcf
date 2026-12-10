@@ -377,8 +377,11 @@ struct fexp { CUmemFabricHandle fh; unsigned long long id; int mc; CUmemGenericA
  * its allocation: a re-export never hands out a different allocation. */
 struct xreg {
     unsigned long long id;
-    CUdeviceptr va;                      /* where it is mapped here */
+    CUdeviceptr va;                      /* where it is mapped here; 0: nowhere (see unmapped) */
     CUmemGenericAllocationHandle h;      /* held handle (valloc), else 0 */
+    /* va 0: the allocation the app still holds, unmapped (see xreg_unmap);
+     * its next mapping takes the id back (w_map). */
+    CUmemGenericAllocationHandle unmapped;
 };
 
 #define VEC(T, name) static T *name; static int n_##name, cap_##name
@@ -486,8 +489,26 @@ static unsigned long long xreg_id(CUdeviceptr va, CUmemGenericAllocationHandle h
 {
     for (int i = 0; i < n_xregs; i++)
         if (xregs[i].va == va) return xregs[i].id;
-    PUSH(xregs, ((struct xreg){ next_id, va, h }));
+    PUSH(xregs, ((struct xreg){ .id = next_id, .va = va, .h = h }));
     return next_id++;
+}
+
+/* lmaps[k] is being unmapped, with [va, va+size) (mu held). An id names
+ * the allocation, not the address it was first mapped at (invariant 9):
+ * another mapping of the same allocation outside the range takes it over;
+ * an allocation the app still holds, mapped nowhere, keeps it until its
+ * next mapping or its release. Only an allocation the app released goes
+ * with its last mapping (xreg_kill). */
+static void xreg_unmap(int k, CUdeviceptr va, size_t size)
+{
+    for (int x = 0; x < n_xregs; x++) {
+        if (xregs[x].va != lmaps[k].va || xregs[x].h) continue;
+        int o = -1;
+        for (int l = 0; o < 0 && l < n_lmaps; l++)
+            if (l != k && lmaps[l].h == lmaps[k].h && (lmaps[l].va < va || lmaps[l].va >= va + size)) o = l;
+        if (o >= 0) xregs[x].va = lmaps[o].va;
+        else if (!lmaps[k].app_rel) xregs[x].va = 0, xregs[x].unmapped = lmaps[k].h;
+    }
 }
 
 /* The allocation at [va, va+size) is going away (mu held). */
@@ -1448,6 +1469,12 @@ static int rdma_files(int *open, int *mapped, int nccl)
  * between (mu held; the reason in reply, else reply is left empty). */
 static void fabric_refusal(char *reply, size_t n)
 {
+    /* Shared, still held by the app, mapped nowhere: "release" cannot save
+     * it and a peer's re-import would find no memory. Refuse (invariant 5). */
+    for (int x = 0; !reply[0] && x < n_xregs; x++)
+        if (!xregs[x].va && xregs[x].unmapped)
+            snprintf(reply, n, "err shared allocation (id %llu) is unmapped and not released: it cannot be saved "
+                     "or exported again", xregs[x].id);
     for (int i = 0; !reply[0] && i < n_fexps; i++) {
         int k = fexp_lmap(i), save = 0;
         if (k < 0) continue;
@@ -3504,6 +3531,8 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
         else {
             PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off }));
+            for (int x = 0; x < n_xregs; x++)  /* mapped again: its id comes back (see xreg_unmap) */
+                if (!xregs[x].va && xregs[x].unmapped == h) xregs[x].va = va, xregs[x].unmapped = 0;
             for (int j = 0; j < n_exps; j++) if (exps[j].h == h && !exps[j].id) { exps[j].id = xreg_id(va, 0); exps[j].h = 0; }
             for (int j = 0; j < n_fexps; j++) if (fexps[j].h == h && !fexps[j].id) { fexps[j].id = xreg_id(va, 0); fexps[j].h = 0; }
         }
@@ -3525,6 +3554,7 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
     for (int i = n_lmaps - 1; i >= 0; i--)
         if (lmaps[i].va >= va && lmaps[i].va < va + size) {
             if (lmaps[i].ours) REAL(r_release, "cuMemRelease")(lmaps[i].h);
+            xreg_unmap(i, va, size);
             DEL(lmaps, i);
         }
     for (int i = n_rets - 1; i >= 0; i--)
@@ -3560,6 +3590,9 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
     for (int j = n_fexps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
+    /* Mapped nowhere and released: freed, and its id with it. */
+    for (int x = n_xregs - 1; i < 0 && m < 0 && x >= 0; x--)
+        if (!xregs[x].va && xregs[x].unmapped == h) DEL(xregs, x);
     CUresult r = REAL(r_release, "cuMemRelease")(h);
     pthread_mutex_unlock(&mu);
     return r;
