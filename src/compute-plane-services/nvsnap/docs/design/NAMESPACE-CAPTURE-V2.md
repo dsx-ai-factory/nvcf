@@ -608,10 +608,7 @@ cannot serve again.
      restore ends the session the same way: while the capture is being
      verified (the capture fails), and also for a later restore of a
      verified capture (it keeps its failure budget), so a namespace never
-     sits NotReady behind a hung restore (`considerVerify`). v2 adds no
-     `/etc/hosts` aliases (addresses are rewritten at the IP layer), so a
-     sidecar restart that rewrites `/etc/hosts` changes nothing it relies
-     on.
+     sits NotReady behind a hung restore (`considerVerify`).
 - **Namespace dependence, per member.** A redeploy of a function always
   gets a new namespace, so most restores are into a namespace other than
   the captured one. A restored process keeps what it read of its
@@ -901,9 +898,10 @@ cannot serve again.
   gets that address is reached by the name.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
-  restores only into its own namespace. Multi-pod Grove gangs stay bound:
-  their headless service names the leader of the gang, and the `/etc/hosts`
-  aliases that follow it (#3769) exist only for v1 groups.
+  restores only into its own namespace. Multi-pod Grove gangs stay bound
+  when a member holds a name the restore cannot follow: a name captured
+  without the host names that would let it follow the restored pods
+  (`namesFollow`).
 
   A complete record written before this rule has no `namespace`. It
   restores nowhere (`Record.Restorable`), and its configuration is

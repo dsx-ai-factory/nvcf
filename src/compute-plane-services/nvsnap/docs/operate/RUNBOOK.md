@@ -281,14 +281,16 @@ node. `record retirement: the checkpoint disk is still short` means everything l
 A build that changes the slot or namespace-dependence rule captures each older-rule namespace record once more, holding
 new namespaces of the configuration for it; their held pods carry `nvsnap.io/held-for-rule`. When those namespaces are
 refused (one structural refusal, or 3 of them with transient ones; a held namespace never decided whose hold ends counts
-as a transient `hold-expired` refusal: the edge gate's expiry, or in worker hold mode the worker hold lapsing after 2 h), the recapture is spent: warning `the recapture for the current rule was refused`,
+as a transient `hold-expired` refusal: the edge gate's expiry, or in worker hold mode the worker hold lapsing after 2 h;
+`agents-unsettled` and `record-busy` refusals are not counted), the recapture is spent: warning `the recapture for the current rule was refused`,
 event `NvsnapRuleRecaptureSpent` on the held pod, `nvsnap_namespace_capture_rule_recapture_spent_total{class}`. The
 configuration then starts cold until its record is retired. The record's `ruleRecaptureRefused` says which namespace
 and why; once the cause is fixed, delete the record to capture the configuration again.
 
 A `verifying` record whose namespace has ended (deleted, or created again under the same name) becomes `abandoned`, a
 final state, in the same sweep. It does not block the configuration's next capture: abandoned captures are not
-spent attempts. A configuration abandoned 3 times starts cold until its record retires as `idle`; to capture it
+spent attempts. The exception is a verify restore that ended cold while its namespace still existed: the record becomes
+`restore-failed`, not `abandoned`, and the capture spends an attempt like any failed capture. A configuration abandoned 3 times starts cold until its record retires as `idle`; to capture it
 sooner, delete the record.
 
 ## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)
