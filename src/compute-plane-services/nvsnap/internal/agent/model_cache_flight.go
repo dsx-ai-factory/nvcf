@@ -986,6 +986,14 @@ func (p *publishedClient) View(ctx context.Context) (liveView, error) {
 		p.c.log.WithError(err).WithField("peer", p.node).Warn("model cache: single flight: the published copy is unavailable")
 		return liveView{State: liveFailed}, nil
 	}
+	if pm.Manifest.Linked {
+		// A link to a sibling key's copy records that download's owners:
+		// copied as root into the pod's volume, it would hand the pod
+		// them (streamer.finish refuses it too). Not copied: the next
+		// node, and with none the pod downloads.
+		p.c.log.WithField("peer", p.node).Info("model cache: single flight: the published copy is linked to a sibling key's; not copying it")
+		return liveView{State: liveFailed}, nil
+	}
 	p.gen = pm.Gen
 	m := pm.Manifest
 	return liveView{State: liveDone, Final: &m}, nil
