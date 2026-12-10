@@ -283,7 +283,7 @@ func TestNSColdOversizeDuringTheCopy(t *testing.T) {
 		writeFiles(t, vol, map[string]string{"cache/torchinductor/zz/late.bin": strings.Repeat("x", 100)})
 		return false, nil, nil
 	})
-	if again, err := c.captureFallbackRank(context.Background(), pod); again {
+	if again, err := c.captureFallbackRank(context.Background(), pod); err != nil || again {
 		t.Fatalf("capture: %v again %v", err, again)
 	}
 	key := fnKey(t, a)
@@ -563,7 +563,7 @@ func TestCachedirSeedForSkipsV1AndOversizeCaptures(t *testing.T) {
 		seed bool
 	}{
 		{"v1 capture", map[string]string{"rank.0": "complete", "bytes.0": "7"}, false},
-		{"past the cap", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": strconv.FormatInt(nsColdMaxBytes+1, 10)}, false},
+		{"past the cap", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": strconv.FormatInt(nsColdMaxBytes+1, 10), "gen.0": testCachedirGen}, false},
 		{"cold namespace capture", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": "7", "gen.0": testCachedirGen}, true},
 		{"cold namespace capture with no generation", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": "7"}, false},
 	} {
@@ -615,15 +615,15 @@ func TestCopyConfinedFileStopsPastTheLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	info, err := root.Lstat("f")
+	_, err = root.Lstat("f")
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := copyConfinedFile(root, "f", filepath.Join(t.TempDir(), "f"), info, 10, false)
+	n, _, err := copyConfinedFile(root, "f", filepath.Join(t.TempDir(), "f"), 10, false)
 	if !errors.Is(err, errCachedirOversize) || n != 11 {
 		t.Fatalf("copied %d: %v", n, err)
 	}
-	if n, err := copyConfinedFile(root, "f", filepath.Join(t.TempDir(), "f"), info, -1, false); err != nil || n != 100 {
+	if n, _, err := copyConfinedFile(root, "f", filepath.Join(t.TempDir(), "f"), -1, false); err != nil || n != 100 {
 		t.Fatalf("no limit: copied %d: %v", n, err)
 	}
 }

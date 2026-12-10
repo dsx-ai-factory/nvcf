@@ -55,7 +55,7 @@ func TestNSColdCaptureSkipsHardlinks(t *testing.T) {
 func TestNSColdCopyFollowsNoLinks(t *testing.T) {
 	src := t.TempDir()
 	writeFiles(t, src, map[string]string{"cache/.netrc": netrcBody, "cache/.cache/vllm/real": "plan"})
-	info, err := os.Lstat(filepath.Join(src, "cache/.cache/vllm/real"))
+	_, err := os.Lstat(filepath.Join(src, "cache/.cache/vllm/real"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestNSColdCopyFollowsNoLinks(t *testing.T) {
 	defer func() { _ = root.Close() }()
 	for _, rel := range []string{"cache/.cache/vllm/plan", "cache/.cache/flashinfer/../.netrc", "cache/.cache/flashinfer/.netrc"} {
 		dst := filepath.Join(t.TempDir(), "out")
-		if _, err := copyConfinedFile(root, rel, dst, info, -1, true); err == nil {
+		if _, _, err := copyConfinedFile(root, rel, dst, -1, true); err == nil {
 			b, _ := os.ReadFile(dst)
 			if strings.Contains(string(b), "password") {
 				t.Errorf("%s: copied the credential through a link", rel)
@@ -82,10 +82,10 @@ func TestNSColdCopyFollowsNoLinks(t *testing.T) {
 		}
 	}
 	dst := filepath.Join(t.TempDir(), "out")
-	if n, err := copyConfinedFile(root, "cache/.cache/vllm/real", dst, info, -1, true); err != nil || n != 4 {
+	if n, _, err := copyConfinedFile(root, "cache/.cache/vllm/real", dst, -1, true); err != nil || n != 4 {
 		t.Errorf("a plain file: %d %v", n, err)
 	}
-	if n, err := copyConfinedFile(root, "cache/.cache/vllm/plan", filepath.Join(t.TempDir(), "v1"), info, -1, false); err != nil || n != int64(len(netrcBody)) {
+	if n, _, err := copyConfinedFile(root, "cache/.cache/vllm/plan", filepath.Join(t.TempDir(), "v1"), -1, false); err != nil || n != int64(len(netrcBody)) {
 		t.Errorf("v1 copy changed: %d %v", n, err)
 	}
 }
@@ -104,8 +104,16 @@ func TestFetchOfAColdCaptureIsCheckedForAnyPod(t *testing.T) {
 		t.Error("a v1 pod's fetch accepted a cold namespace capture holding a credential")
 	}
 	man.Files = man.Files[:1]
+	man.Modes = coldModes(".", "cache", "cache/.cache", "cache/.cache/vllm")
 	man.Modes["cache/.cache/vllm/plan"] = cachedirMode{Mode: 0o600, UID: os.Getuid(), GID: os.Getgid()}
 	writeManifest(t, dir, man)
+	// The credential, unlisted, still in the tree the seed copies.
+	if err := completeCachedirCapture(dir, cachedirLimits{}); err == nil {
+		t.Error("a fetch accepted a cold namespace tree holding a file its manifest does not list")
+	}
+	if err := os.Remove(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/.netrc")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/.cache/vllm/plan"), 0o666); err != nil {
 		t.Fatal(err)
 	}
@@ -160,21 +168,27 @@ func TestRetireForDiskRemovesDetachedLeftovers(t *testing.T) {
 	t.Run("a crash just after the detach", checkCrashAfterDetach)
 }
 
-// Review: when the rank cannot be released after its capture was
-// detached, the capture is put back, ready, so the record that still
-// names it here stays true.
-func TestRetireForDiskPutsBackWhenTheReleaseFails(t *testing.T) {
+// Review (CodeRabbit on 392159f8b): the freeing is recorded, then the
+// capture goes; when the release that follows fails, the rank stays
+// freeing (admission offers only complete ranks) with no capture and no
+// marker, and the next reaper pass releases it.
+func TestRetireForDiskLeavesTheRankFreeingWhenTheReleaseFails(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now()
 	started := now.Add(-time.Hour).UTC().Format(time.RFC3339)
 	id := webhook.FallbackCaptureID("cold", 0)
 	tree := filepath.Join(dir, id, webhook.FallbackCaptureTree)
 	writeFiles(t, tree, map[string]string{"cache/torchinductor/k.bin": strings.Repeat("x", 1<<20)})
-	ready := filepath.Join(dir, webhook.FallbackReadySubdir, id, webhook.FallbackReadyFile)
-	writeFiles(t, filepath.Dir(ready), map[string]string{webhook.FallbackReadyFile: ""})
-	kc := fake.NewSimpleClientset(cachedirRecord("cold", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n1", "startedAt.0": started}))
+	ready := filepath.Join(dir, webhook.FallbackReadySubdir, id, webhook.FallbackReadyGenFile(testCachedirGen))
+	writeFiles(t, filepath.Dir(ready), map[string]string{filepath.Base(ready): ""})
+	kc := fake.NewSimpleClientset(cachedirRecord("cold", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n1",
+		"startedAt.0": started, "gen.0": testCachedirGen}))
+	failRelease := true
 	kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
-		if act.(k8stesting.UpdateActionImpl).Object.(*corev1.ConfigMap).Name == cachedirRecordName("cold") {
+		cm := act.(k8stesting.UpdateActionImpl).Object.(*corev1.ConfigMap)
+		// Only the release (the rank cleared) fails; marking it freeing
+		// succeeds.
+		if failRelease && cm.Name == cachedirRecordName("cold") && cm.Data["rank.0"] == "" {
 			return true, nil, errors.New("the API server is unavailable")
 		}
 		return false, nil, nil
@@ -184,10 +198,18 @@ func TestRetireForDiskPutsBackWhenTheReleaseFails(t *testing.T) {
 	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
 	a.noteDiskWanted(int64(h.avail)+1<<19, now) //nolint:gosec // test sizes
 	a.retireForDisk(context.Background(), listRecords(t, a), nil, now)
-	if _, err := os.Stat(filepath.Join(tree, "cache/torchinductor/k.bin")); err != nil {
-		t.Errorf("the capture was removed although its rank still names it here: %v", err)
+	if d := getRecord(t, a, cachedirRecordName("cold")); d["rank.0"] != cachedirFreeing || d["freeingAt.0"] == "" {
+		t.Fatalf("record %v: want the rank freeing", d)
 	}
-	if _, err := os.Stat(ready); err != nil {
-		t.Errorf("the put-back capture is not ready: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, id)); err == nil {
+		t.Error("the capture of a freeing rank is still there")
+	}
+	if _, err := os.Stat(ready); err == nil {
+		t.Error("the marker of a freed capture is still there")
+	}
+	failRelease = false
+	a.recoverNSColdFreeing(context.Background(), listRecords(t, a))
+	if d := getRecord(t, a, cachedirRecordName("cold")); d["rank.0"] != "" || d["gen.0"] != "" || d["owner.0"] != "" {
+		t.Fatalf("record %v: the next pass did not release the rank", d)
 	}
 }

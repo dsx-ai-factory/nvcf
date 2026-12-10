@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -140,7 +141,8 @@ func checkStaleGenerationNeverSeeds(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(dst, "cache/torchinductor/new.py")); err != nil || string(b) != "new" {
 		t.Errorf("B's capture did not arrive: %q %v\n%s", b, err, out)
-	}	// A seed already mounted sees the new generation: the directory is
+	}
+	// A seed already mounted sees the new generation: the directory is
 	// emptied and refilled, not replaced.
 	if now, err := os.Stat(filepath.Join(aA.config.CheckpointDir, id)); err != nil || !os.SameFile(mounted, now) {
 		t.Errorf("the capture directory was replaced under the seed's mount: %v", err)
@@ -164,22 +166,58 @@ func TestNSColdPodNeverSeededFromAV1Capture(t *testing.T) {
 	if _, err := cs.CoreV1().ConfigMaps(r.Namespace).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	pod := enginePod(0)
-	pod.Annotations[webhook.FallbackReasonAnnotation] = webhook.FallbackNSCold
-	pod.Annotations[webhook.FallbackCaptureAnnotation] = id
-	pod.Annotations[webhook.FallbackGenerationAnnotation] = "0123456789abcdef"
 	fetch := cachedirFetch
 	t.Cleanup(func() { cachedirFetch = fetch })
-	fetched := make(chan struct{})
+	fetches := 0
 	cachedirFetch = func(context.Context, *Agent, string) error {
-		defer close(fetched)
+		fetches++
 		return os.ErrNotExist
 	}
-	(&criuAutoRestorer{a: a}).considerFallbackFetch(ctx, pod)
-	// The refetch is tried, and fails: nothing may be marked.
-	waitFetched(t, fetched)
+	// Synchronously: the refetch is tried, fails, and nothing is marked.
+	if err := a.readyCachedirGen(ctx, key, 0, id, "0123456789abcdef"); err == nil || fetches != 1 {
+		t.Fatalf("readyCachedirGen: %v after %d fetches; want the refetch's error", err, fetches)
+	}
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyGenFile("0123456789abcdef"))); err == nil {
 		t.Fatal("a v1-format capture was marked ready for a cold namespace pod")
+	}
+}
+
+// CodeRabbit on 392159f8b: a request for a generation the record no
+// longer names (a pod admitted before the rank was captured again)
+// leaves the current generation's copy and marker alone, and fetches
+// nothing.
+func TestReadyCachedirGenIgnoresAnObsoleteGeneration(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	ctx := context.Background()
+	key := fnKey(t, a)
+	id := webhook.FallbackCaptureID(key, 0)
+	const g1, g2 = "11111111111111111111111111111111", "22222222222222222222222222222222"
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	writeFiles(t, filepath.Join(dir, webhook.FallbackCaptureTree), map[string]string{"cache/torchinductor/a.py": "g2"})
+	writeManifest(t, dir, cachedirManifest{Files: []cachedirFile{{Path: "cache/torchinductor/a.py", Size: 2}}, Gen: g2,
+		Modes: coldModes(".", "cache", "cache/torchinductor", "cache/torchinductor/a.py")})
+	if err := a.markCachedirReadyGen(id, g2); err != nil {
+		t.Fatal(err)
+	}
+	r := record(cachedirRecordName(key), map[string]string{"rank.0": "complete", "owner.0": "ns-cold", "gen.0": g2, "node.0": "n0"})
+	r.Namespace = a.criuFailedNamespace()
+	if _, err := cs.CoreV1().ConfigMaps(r.Namespace).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	fetch := cachedirFetch
+	t.Cleanup(func() { cachedirFetch = fetch })
+	cachedirFetch = func(context.Context, *Agent, string) error {
+		t.Error("an obsolete generation's request fetched")
+		return nil
+	}
+	if err := a.readyCachedirGen(ctx, key, 0, id, g1); !errors.Is(err, errCachedirGenObsolete) {
+		t.Fatalf("readyCachedirGen(g1): %v, want errCachedirGenObsolete", err)
+	}
+	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyGenFile(g2))); err != nil {
+		t.Errorf("the current generation's marker went: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/torchinductor/a.py")); err != nil || string(b) != "g2" {
+		t.Errorf("the current generation's copy changed: %q %v", b, err)
 	}
 }
 

@@ -119,6 +119,15 @@ func TestNSColdCaptureCopiesOnlyCompileCaches(t *testing.T) {
 	}
 }
 
+// coldModes records the test user as owner of each of rels, mode 0755.
+func coldModes(rels ...string) map[string]cachedirMode {
+	m := make(map[string]cachedirMode, len(rels))
+	for _, r := range rels {
+		m[r] = cachedirMode{Mode: 0o755, UID: os.Getuid(), GID: os.Getgid()}
+	}
+	return m
+}
+
 // writeManifest writes man as capture dir's manifest.
 func writeManifest(t *testing.T, dir string, man cachedirManifest) {
 	t.Helper()
@@ -137,28 +146,37 @@ func writeManifest(t *testing.T, dir string, man cachedirManifest) {
 func TestNSColdFetchRefusesOutsideTheAllowlist(t *testing.T) {
 	ok := func() cachedirManifest {
 		return cachedirManifest{Files: []cachedirFile{{Path: "cache/.cache/vllm/plan", Size: 4}},
-			Dirs: []string{"cache", "cache/.cache", "cache/.cache/vllm"},
-			Modes: map[string]cachedirMode{".": {Mode: 0o777, UID: os.Getuid(), GID: os.Getgid()},
-				"cache/.cache/vllm/plan": {Mode: 0o600, UID: os.Getuid(), GID: os.Getgid()}}}
+			Dirs:  []string{"cache", "cache/.cache", "cache/.cache/vllm"},
+			Modes: coldModes(".", "cache", "cache/.cache", "cache/.cache/vllm", "cache/.cache/vllm/plan")}
 	}
 	for name, tc := range map[string]struct {
 		edit   func(m *cachedirManifest)
 		refuse bool
+		// tree are the capture's files on disk besides the plan.
+		tree map[string]string
 	}{
-		"compile caches": {func(*cachedirManifest) {}, false},
-		"a credential": {func(m *cachedirManifest) {
+		"compile caches": {edit: func(*cachedirManifest) {}},
+		// The seed copies the whole tree: a file the manifest does not
+		// list is refused, though every listed entry is allowed.
+		"an unlisted file in the tree":   {edit: func(*cachedirManifest) {}, refuse: true, tree: map[string]string{"cache/.netrc": "cred"}},
+		"a listed file without its mode": {edit: func(m *cachedirManifest) { delete(m.Modes, "cache/.cache/vllm/plan") }, refuse: true},
+		"a credential": {edit: func(m *cachedirManifest) {
 			m.Files = append(m.Files, cachedirFile{Path: "cache/.netrc", Size: 4})
-		}, true},
-		"a directory outside": {func(m *cachedirManifest) { m.Dirs = append(m.Dirs, "cache/.ssh") }, true},
-		"a link outside": {func(m *cachedirManifest) {
+		}, refuse: true, tree: map[string]string{"cache/.netrc": "cred"}},
+		"a directory outside": {edit: func(m *cachedirManifest) { m.Dirs = append(m.Dirs, "cache/.ssh") }, refuse: true},
+		"a link outside": {edit: func(m *cachedirManifest) {
 			m.Links = map[string]string{"cache/.git-credentials": ".netrc"}
-		}, true},
-		"a mode outside": {func(m *cachedirManifest) { m.Modes["cache/.netrc"] = cachedirMode{Mode: 0o600} }, true},
-		"no modes":       {func(m *cachedirManifest) { m.Modes = nil }, true},
+		}, refuse: true},
+		"a mode outside": {edit: func(m *cachedirManifest) { m.Modes["cache/.netrc"] = cachedirMode{Mode: 0o600} }, refuse: true},
+		"no modes":       {edit: func(m *cachedirManifest) { m.Modes = nil }, refuse: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
-			writeFiles(t, filepath.Join(dir, webhook.FallbackCaptureTree), map[string]string{"cache/.cache/vllm/plan": "plan", "cache/.netrc": "cred"})
+			files := map[string]string{"cache/.cache/vllm/plan": "plan"}
+			for p, b := range tc.tree {
+				files[p] = b
+			}
+			writeFiles(t, filepath.Join(dir, webhook.FallbackCaptureTree), files)
 			man := ok()
 			tc.edit(&man)
 			writeManifest(t, dir, man)

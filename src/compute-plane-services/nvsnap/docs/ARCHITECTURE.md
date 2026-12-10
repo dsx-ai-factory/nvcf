@@ -124,8 +124,11 @@ value `agent.captureMethod`; the chart passes it to the agent as
   (`gen.<n>` in the record and in the manifest). The pod waits for that
   generation's marker (`ready-<gen>`), which the agent writes only once the
   node's copy is that generation: any other copy, or one in v1's format, is
-  emptied and fetched again (`readyCachedirGen`). The seed keeps every
-  entry's owner and mode. Freeing a rank for disk is recorded (`freeing`),
+  emptied and fetched again (`readyCachedirGen`); a request for a
+  generation the record no longer names changes nothing. A fetched tree
+  must hold exactly what its manifest lists, each with a recorded owner and
+  mode. A capture with no compile cache yet is not published (the rank
+  stays open). The seed keeps every entry's owner and mode. Freeing a rank for disk is recorded (`freeing`),
   and a crash part way is finished on the agent's next reap
   (`internal/agent/record_retire.go` `recoverNSColdFreeing`).
 

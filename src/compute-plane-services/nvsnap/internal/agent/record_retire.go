@@ -536,15 +536,15 @@ func (a *Agent) freeNSColdCaptures(ctx context.Context, records []corev1.ConfigM
 		}
 		dir := filepath.Join(a.config.CheckpointDir, c.id)
 		bytes := dirBytes(dir)
-		a.removeCachedirMarkers(c.id)
 		gone := filepath.Join(a.config.CheckpointDir, nsColdFreeingPrefix+c.id)
-		_ = os.RemoveAll(gone)
-		if err := os.Rename(dir, gone); err != nil {
+		// Markers and directory go under the capture's lock: a pod's
+		// readyCachedirGen cannot mark the copy in between and leave a
+		// marker naming a removed capture.
+		if crashed, err := a.detachNSColdCapture(c.id, dir, gone); crashed {
+			return freed
+		} else if err != nil {
 			log.WithError(err).Warn("record retirement: cannot detach a cold namespace cachedir capture")
 			continue
-		}
-		if nsColdFreeingCrash != nil && nsColdFreeingCrash("detached") {
-			return freed
 		}
 		if err := os.RemoveAll(gone); err != nil {
 			log.WithError(err).Warn("record retirement: cannot remove a cold namespace cachedir capture")
@@ -566,6 +566,21 @@ func (a *Agent) freeNSColdCaptures(ctx context.Context, records []corev1.ConfigM
 // would. For tests.
 var nsColdFreeingCrash func(step string) bool
 
+// detachNSColdCapture removes capture id's ready markers and renames its
+// directory to gone, under the capture's lock; crashed when the test hook
+// stopped it after the detach.
+func (a *Agent) detachNSColdCapture(id, dir, gone string) (crashed bool, err error) {
+	defer lockCachedirCapture(id)()
+	if err := a.removeCachedirMarkers(id); err != nil {
+		return false, err
+	}
+	_ = os.RemoveAll(gone)
+	if err := os.Rename(dir, gone); err != nil {
+		return false, err
+	}
+	return nsColdFreeingCrash != nil && nsColdFreeingCrash("detached"), nil
+}
+
 // recoverNSColdFreeing finishes, on this node, the freeings a crash
 // interrupted: a rank of this node left freeing loses its capture and is
 // released, so its next pod captures again; detached copies are removed.
@@ -584,8 +599,17 @@ func (a *Agent) recoverNSColdFreeing(ctx context.Context, records []corev1.Confi
 				continue
 			}
 			id := webhook.FallbackCaptureID(key, rank)
-			a.removeCachedirMarkers(id)
-			if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+			// Fenced first: the freeing is renewed in a compare-and-swap
+			// from this node's freeing, so no claim can take the rank (a
+			// claim waits for a stale freeing) while its files go. A rank
+			// claimed since the list fails the swap and keeps its files.
+			if ok, err := a.renewNSColdFreeing(ctx, key, rank); err != nil || !ok {
+				if err != nil {
+					a.log.WithError(err).WithField("capture", id).Warn("record retirement: cannot renew an interrupted freeing; trying on the next pass")
+				}
+				continue
+			}
+			if err := a.removeNSColdCapture(id); err != nil {
 				a.log.WithError(err).WithField("capture", id).Warn("record retirement: cannot remove an interrupted freeing's capture")
 				continue
 			}
@@ -599,6 +623,45 @@ func (a *Agent) recoverNSColdFreeing(ctx context.Context, records []corev1.Confi
 			_ = os.RemoveAll(d)
 		}
 	}
+}
+
+// removeNSColdCapture removes capture id's ready markers and directory on
+// this node, under the capture's lock.
+func (a *Agent) removeNSColdCapture(id string) error {
+	defer lockCachedirCapture(id)()
+	if err := a.removeCachedirMarkers(id); err != nil {
+		return err
+	}
+	return os.RemoveAll(filepath.Join(a.config.CheckpointDir, id))
+}
+
+// renewNSColdFreeing restarts rank ordinal's freeing clock when it is
+// still this node's freeing; false when it is not (claimed since, or
+// released).
+func (a *Agent) renewNSColdFreeing(ctx context.Context, key string, ordinal int) (bool, error) {
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	n := strconv.Itoa(ordinal)
+	renewed := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		renewed = false
+		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if rec.Data["rank."+n] != cachedirFreeing || rec.Data["node."+n] != a.config.NodeName {
+			return nil
+		}
+		rec.Data["freeingAt."+n] = time.Now().UTC().Format(time.RFC3339)
+		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		renewed = true
+		return nil
+	})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return renewed, err
 }
 
 // markNSColdFreeing marks rank ordinal of key's record freeing, when it is
