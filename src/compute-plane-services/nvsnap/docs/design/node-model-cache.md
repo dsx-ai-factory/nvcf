@@ -90,7 +90,7 @@ without its weights while its init reports success. The rule (`modelcache.Judge`
 
 | Tree | Verdict | Shared across pods of the key |
 |---|---|---|
-| Every shard named in each `*.safetensors.index.json` `weight_map`, and in any other `*.index.json` that has a `weight_map` (`pytorch_model.bin.index.json`), is present with a nonzero size (file symlinks inside the tree followed; a shard behind a directory symlink counts as missing); with no index, every `*.safetensors` file is nonzero | complete | yes |
+| Every shard named in each `*.safetensors.index.json` `weight_map`, and in any other `*.index.json` that has a `weight_map` (`pytorch_model.bin.index.json`), is present with a nonzero size (file symlinks inside the tree followed; a shard behind a directory symlink counts as missing); with no index, every `*.safetensors` file is nonzero | complete | yes, but for a download that varies by pod only when at least one index proves it and every model file lies in the key's model directory (below) |
 | An index names a shard that is missing or empty, an index cannot be read, or a `*.safetensors` file is empty | incomplete | never |
 | No index and no `*.safetensors` file, a `config.json`, and no nonzero weight file (`modelcache.WeightSuffixes`: the suffixes the NGC download init drops in metadata-only mode, plus `.engine` and `.plan`): a metadata-only copy of an unsharded model | incomplete | never |
 | No `*.safetensors` file and no index with a `weight_map`, and a weight file or no `config.json` (a TensorRT engine tree, a single unindexed `.bin`) | unjudged | only if the download does not vary by pod |
@@ -98,9 +98,10 @@ without its weights while its init reports success. The rule (`modelcache.Judge`
 The verdict is recorded in the generation's `MANIFEST` (`complete` or `unjudged`) when a harvest or a peer fetch builds
 it, from the files just written (an index's bytes are checked against their sha256). A fetch judges the fetched tree
 again and ignores the peer's verdict. A harvest judges the pod's volume before it reserves room, so a tree it will not
-keep evicts nothing and is not copied, and judges its copy again. Only a generation with a verdict is seeded or
-served (`Latest`, `LatestIn`, `Seed`). A generation built before the rule has none: when a pod of its key is on the
-node, the agent judges it once in place (`Restamp`) and records the verdict if the rule lets it be shared, so an
+keep evicts nothing and is not copied, and judges its copy again. Only a generation with a verdict of the current rule
+version (`Manifest.Rule`, `modelcache.RuleVersion`) is seeded or served (`Latest`, `LatestIn`, `Seed`). A generation
+built before the rule has none, and one an earlier rule version judged has an old one: when a pod of its key is on
+the node, the agent judges it once in place (`Restamp`) and records the verdict if the rule lets it be shared, so an
 upgrade does not make every node download again. Judging that hits an I/O error (a full or failing disk) is tried
 again on a later tick; one the rule refuses is removed (renamed out of view, then deleted). A
 streamed copy (single flight) is judged when its stream ends, before the done marker: if it fails, the stream ends
@@ -111,7 +112,19 @@ A download **varies by pod** (`variesByPod`) when, by its spec, its init can rea
 except the platform's per-instance variables (`NVCF_*`, `KUBERNETES_*`, `OTEL_*`); a mounted downward-API volume with
 such a field; or a command that names the host name (`$HOSTNAME`, `hostname`, `/etc/hostname`). Such a download is
 still wrapped, without single flight: its streaming pods would copy a tree that may not be theirs and then download
-anyway. Its complete trees are shared like any other; its unjudged trees are not kept. A download whose own variable
+anyway. Its unjudged trees are not kept, and of its complete trees only those the rule proves by an index
+(`modelcache.Shareable`, rule version 2): one pod's tree says what another pod needs only when an index names every
+shard the model has. A tree complete with no index counts as unjudged (`ErrVariesByPod`): a TensorRT-LLM checkpoint
+fetched per rank (`config.json` and `rank0.safetensors`), or a metadata-only download that kept one unindexed weight
+file (`NGC_MODEL_METADATA_KEEP`). When the key's `ShareKey` names the model's directory (an NGC download: the NGC CLI
+writes `org/team/<name>:<version>` to `<dest>/<name>_v<version>`, `modelid.Result.ModelDir`), every model file
+(weights, indexes, `config.json`) must lie in it: a ModelExpress target replica that switches its download to
+another artifact (`MX_TARGET_NGC_MODEL_NAME`) writes that artifact's directory, and its tree is not shared. This holds
+on every path that shares a tree: stream, harvest, fetch, link, and seed (through the rule version). Every refusal
+leaves the pod to its own download (`TestShareableNeedsAnIndexForADownloadThatVariesByPod`,
+`TestShareableRefusesAnotherArtifactsModelDirectory`, `TestShareableKeepsAnIndexedTreeThatVariesByPod`,
+`TestSingleFlightFollowersFallBackFromATreeThatVariesByPodWithoutProof`,
+`TestModelCacheDoesNotKeepATreeThatVariesByPodWithoutProof`, `TestModelCacheKeepsAnIndexedTreeThatVariesByPod`). A download whose own variable
 reads a label or an annotation (the DGD form, `DGD_POD_INDEX` from a pod label) is not wrapped at all, as above.
 
 Trade-offs:
@@ -276,6 +289,18 @@ key's own generation and removes the link, so later pods of the key seed from it
 (`TestModelCacheKeepsTheDownloadOfAPodItsLinkDidNotServe`, `TestSeedOfALinkedGenerationChangesNoOwner`). A
 frontend whose helper runs as another user than its workers' thus downloads once per node, as before linking.
 
+The agent never copies a linked copy into a pod's volume itself: a single-flight stream that falls back to a node's
+published copy treats a linked one as unavailable, and `streamer.finish` refuses any linked manifest before writing,
+since the agent runs as root and would give the volume the sibling download's owners
+(`TestSingleFlightAStreamDoesNotCopyALinkedPublishedCopy`, `TestStreamFinishRefusesALinkedManifest`).
+
+Links made by a build from before the `linked` field read as ordinary copies. At start the agent groups the
+generations whose regular files share inodes across keys and marks the links among them (`Store.MarkLinks`): when a
+group already holds a marked link, its oldest unmarked generation is the original (a link is made after the copy it
+links to) and stays as it is; when none is marked, the whole group is marked, the sibling's own copy too, since the
+original cannot be told apart (`TestMarkLinksMarksCopiesSharingFilesWithAnotherKey`,
+`TestMarkLinksLeavesTheOriginalOfAMarkedLink`, `TestModelCacheMarksAnEarlierBuildsLinksAtStart`).
+
 Each linked file must be the regular file of its recorded size, and the seed checks its bytes. A linked file
 shares its inode with the sibling's, so `Usage` counts it once and evicting either key leaves the other whole. A
 key whose family a pending or running pod on the node uses is not evicted: that pod's key may share its files or
@@ -298,6 +323,14 @@ Assumptions, and how each is checked:
 | Real frontends' and workers' download inits run as the same user, so a link seeds | unverified | compare the `uid` of a worker's cache `MANIFEST` entries with the frontend init's user |
 | A Dynamo frontend's download and its workers' resolve to one family (same tenant scope and `ShareKey`) | verified for the test fixtures only; unverified for the GLM vLLM and SGLang charts on a cluster | compare `modelcache.Family` of a frontend and a worker pod of one function (agent log `linked the key to a sibling's copy`) |
 | Real frontends download a sharded safetensors tree with an index (so the rule calls the workers' copy complete) | unverified | list the workers' cache generation's `MANIFEST` (`"complete":true`) on a node after a cold start |
+| V: for a download that varies by pod, an unindexed tree (a per-rank subset, a metadata-only tree keeping one unindexed weight file) and a tree in another artifact's directory are not shared on any path, and an indexed tree in the key's directory is | V: host tests (this build) | `go test ./internal/modelcache -run 'Shareable|VariesByPod|EarlierRule'`; `go test ./internal/agent -run 'WithoutProof|KeepsAnIndexedTree'` |
+| U: real ModelExpress charts write the model to `<NGC_MODEL_MOUNT>/<name>_v<version>` and point the engine there, and the target artifact (`MX_TARGET_NGC_MODEL_NAME`) is the only per-pod change to the directory | U: checked only against the captured pod specs in `internal/webhook/testdata/realpods` (the engine serves `/config/models/<name>_v<version>`); the chart template is not in this repo | on a node, a target replica's agent log `is not in the model directory` and the seed replica's `source="ngc"` init |
+| U: a target replica given the seed's full tree in the key's directory (the key's own `<name>_v<version>`) runs correctly | U: not tested; the rule only keeps the target's own artifact directory from being shared | start a target replica on a node holding the seed's copy and check the engine loads |
+| U: no indexed varies-by-pod download leaves an index naming every shard while its pods need different files beyond it | U | review new download recipes that read pod identity |
+| V: copies judged by an earlier rule version are judged again before any pod seeds from them | V: host test `TestAGenerationJudgedByAnEarlierRuleIsJudgedAgain` (this build); U: the cost of the one re-judge on a node after upgrade | `go test ./internal/modelcache -run EarlierRule` |
+| V: a stream never copies a linked published copy | V: host tests `TestSingleFlightAStreamDoesNotCopyALinkedPublishedCopy`, `TestStreamFinishRefusesALinkedManifest` (this build) | `go test ./internal/agent -run 'LinkedPublishedCopy|RefusesALinkedManifest'` |
+| V: an earlier build's link sharing inodes with another key's copy is marked at start; a current link's original is not | V: host tests with the old manifest shape (this build) | `go test ./internal/modelcache -run MarkLinks` |
+| U: an earlier build's link whose original was since evicted (its files no longer shared) is found | U: not found; it shares no inode, so it stays an ordinary copy | none in code; `find <root> -links 1` cannot tell it apart |
 | The restore wait drops from ~10 min to the seed time | unverified (no cluster run of this build) | time the frontend placeholder's init on a restore with the workers' copy on the node |
 | Seeds clone on XFS with reflink or btrfs | unverified | `filefrag -v` on a seeded shard and its cache copy (shared extents) |
 
