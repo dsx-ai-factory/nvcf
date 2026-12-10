@@ -275,11 +275,12 @@ model. The agent links:
 
 It links only when all of these hold, and otherwise the pod downloads as before:
 
-- before the pod's own download has run, the sibling's tree is exactly the tree this key's recipe is known to make
-  (`Store.RecipeTreeOf`, `<key>/.recipe-tree`: the `ContentDigest` recorded when the key's own harvest or fetch
-  published, or its own download matched a sibling). Two recipes can download identical weights while one also
-  generates files (a `chat_template.jinja`); a seed skips the recipe's init, so a weights-only sibling would start
-  that pod without them. With no record, or another tree recorded, the recipe's own init runs
+- before the pod's own download has run, the sibling's tree holds exactly the content this key's recipe is known to
+  make (`Store.RecipeTreeOf`, `<key>/.recipe-tree`: the `ContentDigest` recorded when the key's own harvest or fetch
+  published, or its own download matched a sibling). The digest covers paths, types, sizes, sha256 and link targets,
+  not modes or owners: the seed leaves the sibling's modes (the link rule below requires them world-readable). Two
+  recipes can download identical weights while one also generates files (a `chat_template.jinja`); a seed skips the
+  recipe's init, so a weights-only sibling would start that pod without them. With no record, or another tree recorded, the recipe's own init runs
   (`TestModelCacheDoesNotSeedARecipeFromASiblingMissingItsGeneratedFiles`);
 - the download writes no other volume a later container reads (no `--watch` volume): a seed would not produce it;
 - every sibling generation on the node holds the same content (`ContentDigest`: paths, types, sizes, sha256,
@@ -351,7 +352,7 @@ Assumptions, and how each is checked:
 | U: real frontends' and workers' download inits run as the same user, so a link seeds | unverified | compare the `uid` of a worker's cache `MANIFEST` entries with the frontend init's user |
 | U: a Dynamo frontend's download and its workers' resolve to one family (same tenant scope and `ShareKey`) | verified for the test fixtures only; unverified for the GLM vLLM and SGLang charts on a cluster | compare `modelcache.Family` of a frontend and a worker pod of one function (agent log `linked the key to a sibling's copy`) |
 | U: real frontends download a sharded safetensors tree with an index (so the rule calls the workers' copy complete) | unverified | list the workers' cache generation's `MANIFEST` (`"complete":true`) on a node after a cold start |
-| V: for a download that varies by pod, an unindexed tree (a per-rank subset, a metadata-only tree keeping one unindexed weight file) and a tree in another artifact's directory are not shared on any path, and an indexed tree in the key's directory is | V: host tests (this build) | `go test ./internal/modelcache -run 'Shareable\|VariesByPod\|EarlierRule'`; `go test ./internal/agent -run 'WithoutProof\|KeepsAnIndexedTree'` |
+| V: for a download that varies by pod, an unindexed tree (a per-rank subset, a metadata-only tree keeping one unindexed weight file) is not shared on any path; where the key names its model directory (an NGC download with a chart layout, `modelid.Result.ModelDir`), a tree in another artifact's directory is not shared either, and an indexed tree in the key's directory is. A download with no known directory (any other source) gets no directory check: its indexed tree is shared wherever it lies | V: host tests (this build) | `go test ./internal/modelcache -run 'Shareable\|VariesByPod\|EarlierRule'`; `go test ./internal/agent -run 'WithoutProof\|KeepsAnIndexedTree'` |
 | U: real ModelExpress charts write the model to `<NGC_MODEL_MOUNT>/<name>_v<version>` and point the engine there, and the target artifact (`MX_TARGET_NGC_MODEL_NAME`) is the only per-pod change to the directory | U: checked only against the captured pod specs in `internal/webhook/testdata/realpods` (the engine serves `/config/models/<name>_v<version>`); the chart template is not in this repo | on a node, a target replica's agent log `is not in the model directory` and the seed replica's `source="ngc"` init |
 | U: a target replica given the seed's full tree in the key's directory (the key's own `<name>_v<version>`) runs correctly | U: not tested; the rule only keeps the target's own artifact directory from being shared | start a target replica on a node holding the seed's copy and check the engine loads |
 | U: no indexed varies-by-pod download leaves an index naming every shard while its pods need different files beyond it | U | review new download recipes that read pod identity |
