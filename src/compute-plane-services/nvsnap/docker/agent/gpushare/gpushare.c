@@ -1352,7 +1352,7 @@ static int ibv_devices(void)
  * those devices. A mapping another user left of one of them after closing
  * its file (rdma-core unmaps at close) is not seen here: the dump fails on
  * it, and the capture rolls back as for any failed dump. */
-enum { RDMA_MAX_OWN = 128 };  /* 4 per device NCCL has open: 2 files, and the library's copies */
+enum { RDMA_MAX_OWN = 64 };  /* 4 per device NCCL has open (2 files, the library's copies): 16 devices */
 
 /* NCCL's files (nvsnap_ibv_fds) in own; 0 when there are none, or more
  * than fit (cannot tell: count them all). */
@@ -2663,9 +2663,9 @@ static const char nixl_py[] =
     "        d, own, devs, n, m = '" GPUSHARE_RDMA_DIR "', set(), set(), 0, 0\n"
     "        def nccl_fds():\n"
     "            try:\n"
-    "                a = (ctypes.c_int * 128)()\n"
-    "                k = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds(a, 128)\n"
-    "                return list(a[:k]) if 0 <= k <= 128 else []\n"
+    "                a = (ctypes.c_int * 64)()\n"
+    "                k = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds(a, 64)\n"
+    "                return list(a[:k]) if 0 <= k <= 64 else []\n"
     "            except (OSError, AttributeError):\n"
     "                return []\n"
     "        first = nccl_fds() if skip else []\n"
