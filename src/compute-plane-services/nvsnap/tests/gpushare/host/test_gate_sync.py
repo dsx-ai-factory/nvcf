@@ -134,6 +134,9 @@ CUresult cuMemRelease(unsigned long long h)
     if (h < 512 && --stub_refs[h] < 0) { stub_over_released++; stub_over_h = h; }
     return 0;
 }
+int stub_exports;  /* refused: the probes need only that the call reached the driver */
+CUresult cuMemExportToShareableHandle(void *sh, unsigned long long h, int t, unsigned long long f)
+{ (void)sh; (void)h; (void)t; (void)f; __atomic_add_fetch(&stub_exports, 1, __ATOMIC_SEQ_CST); return 801; }
 int stub_noaccess;  /* no location has access yet (granted later) */
 CUresult cuMemGetAccess(unsigned long long *f, const void *l, unsigned long long va)
 { (void)l; (void)va; *f = stub_noaccess ? 0 : 3; return 0; }  /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
@@ -310,16 +313,20 @@ static void *mapper(void *arg) { (void)w_map(0x200000, 2 << 20, 0, 7, 0); return
 /* An app thread's cuMemMap that is past the memory gate and reaches for the
  * state lock only once "quiesce" has started closing the gates. */
 static int quiesce_closing(void) { return __atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST); }
-static int gated_map_done;
 static void *gated_mapper(void *arg)
 {
     probe_mu_wait = 1;
     mu_lock_after = quiesce_closing;
     (void)w_map(0x200000, 2 << 20, 0, 7, 0);
-    __atomic_store_n(&gated_map_done, 1, __ATOMIC_SEQ_CST);
     return arg;
 }
 static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
+static void *exporter(void *arg)
+{
+    int fd = -1;
+    (void)w_export(&fd, 7, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
+    return arg;
+}
 static void *retainer(void *arg)
 {
     CUmemGenericAllocationHandle h = 0;
@@ -636,6 +643,20 @@ int main(int argc, char **argv)
         printf("allocated_after_open=%d\n", stub_allocs);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "exportgate")) {
+        /* An export registers the allocation as shared, which can make it
+         * eligible after "plan" left it out: held like a mapping. */
+        extern int stub_exports;
+        mgate.closed = 1;
+        pthread_t t;
+        pthread_create(&t, NULL, exporter, NULL);
+        wait_waiting(&mgate, 1);
+        printf("exported_while_closed=%d\n", __atomic_load_n(&stub_exports, __ATOMIC_SEQ_CST));
+        gate_open();
+        pthread_join(t, NULL);
+        printf("exported_after_open=%d\n", stub_exports);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "remap")) {
         /* A mapping, unmap or retained handle after "plan" changes which
          * allocations "release" drops (xd_eligible): held like allocations. */
@@ -672,8 +693,7 @@ int main(int argc, char **argv)
         int mapped = lmap_at(0x200000) >= 0;
         pthread_mutex_unlock(&mu);
         printf("quiesce=%s\n", rep[0] == 'o' ? "ok" : "busy");
-        printf("quiesce_ms=%ld map_done=%d map_recorded=%d closed=%d:%d\n", ms,
-               __atomic_load_n(&gated_map_done, __ATOMIC_SEQ_CST), mapped, closed(&lgate), closed(&mgate));
+        printf("quiesce_ms=%ld map_recorded=%d closed=%d:%d\n", ms, mapped, closed(&lgate), closed(&mgate));
         gate_open();
         pthread_join(t, NULL);
         printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
@@ -948,8 +968,9 @@ int main(int argc, char **argv)
         CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
                                   .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
         CUmemGenericAllocationHandle h = 0, rh = 0;
+        int kept = argc > 2 && !strcmp(argv[2], "kept");  /* the app keeps its own handle */
         if (w_mem_create(&h, sz, &p, 0) || w_map(va, sz, 0, h, 0)) { printf("setup_failed=1\n"); return 3; }
-        w_release(h);
+        if (!kept) w_release(h);
         if (w_retain(&rh, (void *)(uintptr_t)va) || w_unmap(va, sz) || w_map(va, sz, 0, rh, 0)) {
             printf("setup_failed=2\n"); return 3;
         }
@@ -957,6 +978,10 @@ int main(int argc, char **argv)
         xreg_id(va, 0);  /* exported again where it is mapped now */
         pthread_mutex_unlock(&mu);
         w_release(rh);
+        pthread_mutex_lock(&mu);
+        int k = lmap_at(va);
+        printf("eligible=%d\n", k >= 0 && xd_eligible(k));
+        pthread_mutex_unlock(&mu);
         cycle();
         cycle();
         printf("over_released=%d\n", stub_over_released);
@@ -1226,6 +1251,14 @@ class GateSync(unittest.TestCase):
         self.assertEqual(out["mapped_after_open"], "3", out)
         self.assertEqual(out["inflight_after"], "0", "a mapping call left the memory gate held")
 
+    def test_exports_wait_at_the_memory_gate(self):
+        p = subprocess.run([os.path.join(self.tmp, "probe"), "exportgate"], capture_output=True, text=True, timeout=60)
+        self.assertNotIn("no_waiter=1", p.stdout, "cuMemExportToShareableHandle passed the closed memory gate: "
+                         "an export after plan could make an allocation release copies uncounted")
+        out = dict(kv.split("=", 1) for kv in p.stdout.split() if "=" in kv)
+        self.assertEqual(out.get("exported_while_closed"), "0", p.stdout + p.stderr)
+        self.assertEqual(out.get("exported_after_open"), "1", p.stdout + p.stderr)
+
     def test_quiesce_lets_a_map_already_in_the_memory_gate_finish(self):
         # The map entered the memory gate, then quiesce started: quiesce must
         # not hold the state lock the map needs while it waits for the map.
@@ -1234,7 +1267,7 @@ class GateSync(unittest.TestCase):
         self.assertEqual(out["quiesce"], "ok",
                          "quiesce waited for a map in the memory gate while holding the lock it needs: %s" % out)
         self.assertLess(int(out["quiesce_ms"]), 1500, out)
-        self.assertEqual((out["map_done"], out["map_recorded"]), ("1", "1"),
+        self.assertEqual(out["map_recorded"], "1",
                          "quiesce answered before the map in the memory gate was recorded: %s" % out)
         self.assertEqual(out["closed"], "1:1", out)
         self.assertEqual(out["inflight_after"], "0", out)
@@ -1347,6 +1380,15 @@ class GateSync(unittest.TestCase):
         # the old count got this right; it pins it for the bit.)
         out = self.probe("sharedremap")
         self.assertEqual(out.get("over_released"), "0", "release dropped a reference the app no longer held: " + repr(out))
+
+    def test_unpaired_retain_of_shared_memory_stays_resident(self):
+        # The same, but the app keeps its own handle: "load" would not
+        # translate it, and a later map through it would name the old
+        # backing. Unsure, the allocation is left to the driver.
+        out = self.probe("sharedremap", case="kept")
+        self.assertEqual(out.get("eligible"), "0",
+                         "shared memory with an unproven retain was saved: the app's handle would map stale memory")
+        self.assertEqual(out.get("over_released"), "0", out)
 
     def test_retained_and_released_handles_do_not_keep_memory_from_release(self):
         out = self.probe("retainreleased")

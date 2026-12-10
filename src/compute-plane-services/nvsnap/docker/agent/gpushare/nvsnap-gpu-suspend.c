@@ -1787,21 +1787,24 @@ static int plan_guard(const int *pids, int n)
     char why[128] = "", rep[GPUSHARE_REPLY_MAX];
     long long held = gpu_held(pids, n, why, sizeof(why)), saves = 0, hsaves = 0, room = 0, cache = 0;
     if (held < 0) { printf("memory plan: %s; checked after release\n", why); return 0; }
+    int unknown = 0;  /* every pid is asked: a busy one after an unknown answer still gives -2 */
     for (int i = 0; i < n; i++) {
         int r = ctl_rep(pids[i], "plan", rep, sizeof(rep), 1);
         unsigned long long b = 0, hb = 0;
         if (r == 1) continue;  /* shares no GPU memory: releases nothing */
-        if (r == -3) { printf("memory plan: pid %d's library predates \"plan\"; checked after release\n", pids[i]); return 0; }
         /* Busy (its state lock): no plan, and no release without one. */
         if (r == -2) { printf("memory plan: pid %d is busy; quiescing again\n", pids[i]); return -2; }
+        if (r == -3) { printf("memory plan: pid %d's library predates \"plan\"; checked after release\n", pids[i]); unknown = 1; continue; }
         /* hb: host allocations release copies (absent from an older library: 0). */
         if (r < 0 || sscanf(rep, "ok plan %llu %llu", &b, &hb) < 1) {
             printf("memory plan: pid %d: %s; checked after release\n", pids[i], rep);
-            return 0;
+            unknown = 1;
+            continue;
         }
         saves += (long long)b;
         hsaves += (long long)hb;
     }
+    if (unknown) return 0;
     /* Without --store, release copies the host allocations it saves into
      * host memory before it frees them, as it does GPU memory: count both. */
     long long need = !store_dir ? held + hsaves : held > saves ? held - saves : 0;

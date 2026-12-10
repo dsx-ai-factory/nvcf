@@ -411,6 +411,24 @@ class MemoryGuard(unittest.TestCase):
         with open(os.path.join(self.fabric, "q")) as f:
             self.assertEqual(f.read().split()[1], "busy")
 
+    def test_a_busy_pid_after_an_older_library_still_counts_as_busy(self):
+        # Every pid is asked: an older library listed first must not hide
+        # a busy pid after it (the answer depended on pid order).
+        self.start_rank()
+        old = self.pid
+        self.start_rank("plan=busy,0")
+        busy = self.pid
+        self.limit(8 * GIB, 1 * GIB)
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(old), NVML_STUB_MIB="10240",
+                   NVML_STUB_FREED=self.log + ".freed")
+        run = lambda cmd: subprocess.run([self.tool, cmd, str(old), str(busy)], env=env, capture_output=True,
+                                         text=True, timeout=60)
+        s = run("suspend")
+        if s.returncode == 0:
+            run("resume")
+        self.assertIn("memory plan: pid %d is busy; quiescing again" % busy, s.stdout,
+                      "a busy pid after an older library was never asked for its plan:\n" + s.stdout)
+
     def test_a_library_without_plan_is_checked_after_release(self):
         self.limit(8 * GIB, 1 * GIB)
         s = self.refused(10240)

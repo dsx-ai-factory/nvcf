@@ -3495,8 +3495,8 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
 
 /* ── Wrappers ─────────────────────────────────────────────────────────── */
 
-static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
-                         unsigned long long flags)
+static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
+                           unsigned long long flags)
 {
     pthread_mutex_lock(&mu);
     int mc = find_mc(h);
@@ -3545,6 +3545,18 @@ static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocati
         }
         pthread_mutex_unlock(&mu);
     }
+    return r;
+}
+
+/* In the memory gate, as w_map: an export registers the allocation as
+ * shared, which can make it eligible after "plan" counted it as not. The
+ * control thread's own exports pass (gate_enter). */
+static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
+                         unsigned long long flags)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_export(sh, h, type, flags);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -4201,7 +4213,10 @@ static CUresult valloc_load(struct valloc *v)
  * (cuMemMap of part of one: NOT_SUPPORTED on 610). One the app shares with
  * nobody and holds a reference to besides the one "release" drops (a
  * handle from cuMemRetainAllocationHandle not released yet) is left to the
- * driver: that reference would keep the old memory past "release". One
+ * driver: that reference would keep the old memory past "release". A
+ * shared one is saved with a retain open (its old backing stays resident).
+ * One with a retain unproven (struct rtn) is left to the driver, shared or
+ * not: the app may hold a handle "load" would not translate. One
  * whose retained handles were released again is saved: UCX (cuda_copy's
  * memory type check, cuda_ipc) and NCCL (buffer registration) retain and
  * release at once, on the KV cache too. */
@@ -4219,6 +4234,8 @@ static const char *xd_why_not(int k)
         if (!vallocs[j].dropped && vallocs[j].h == l->h) return "valloc";
     for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return "valloc";
+    const struct rtn *t = rtn_of(l->h);
+    if (t && t->unproven) return "retained";  /* the app may hold a handle load would not translate */
     for (int x = 0; x < n_xregs; x++)
         if (xregs[x].va == l->va && !xregs[x].h) return NULL;  /* shared */
     return rtn_held(l->h) ? "retained" : NULL;
@@ -4329,12 +4346,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         x.va = l->va;
         x.size = l->size;
         x.old = l->h;
-        /* Shared memory is saved even with a retain held. One whose release
-         * could not be paired with its retain leaves unknown whether the
-         * app still holds its own reference: none is dropped for it, and
-         * the old allocation stays resident (release_frees). */
-        const struct rtn *t = rtn_of(l->h);
-        x.app_rel = l->app_rel || (t && t->unproven);
+        x.app_rel = l->app_rel;  /* shared memory is saved with an open retain, never an unproven one */
         CUmemGenericAllocationHandle rh;  /* the app's handle may be released */
         if ((r = CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)l->va)) != CUDA_SUCCESS) break;
         r = CU(cuMemGetAllocationPropertiesFromHandle, &x.prop, rh);

@@ -662,9 +662,11 @@ rollback.
   allocation between them pair up and leave it saved (`struct rtn` in
   `gpushare.c`). UCX (its memory type check, `cuda_ipc`) and NCCL (buffer
   registration) do this on the memory they touch, the KV cache included.
-  A retain still open, or one whose release cannot be paired with it (a
-  second retain, or a map or unmap, came between), leaves the allocation
-  to the driver until a `cuMemCreate` hands out its handle again: when
+  A retain still open leaves an unshared allocation to the driver; a shared
+  one is still saved, and its old backing stays resident. A retain whose
+  release cannot be paired with it (a second retain, or a map or unmap,
+  came between) leaves the allocation to the driver, shared or not
+  (`xd_why_not`), until a `cuMemCreate` hands out its handle again: when
   unsure, memory stays in place, never a wrong copy.
 - `hostNetwork`: such pods share abstract socket names. If two run a process
   with the same pid, the second cannot bind its control socket and its
@@ -678,13 +680,16 @@ rollback.
   entry-point lookup (as PyTorch, NCCL and vLLM do), including batched
   copies, managed-memory prefetches and stream-ordered allocations. From
   `quiesce` until `release` or `resume`, synchronous `cuMemAlloc` and
-  `cuMemCreate`, and `cuMemMap`, `cuMemUnmap` and
-  `cuMemRetainAllocationHandle` (each can change which allocations
-  `release` may drop) are held too, so the memory plan stays true while the
-  nodes vote. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
+  `cuMemCreate`, and `cuMemMap`, `cuMemUnmap`,
+  `cuMemRetainAllocationHandle` and `cuMemExportToShareableHandle` (each
+  can change which allocations `release` may drop) are held too, so the
+  memory plan stays true while the nodes vote. The shim's control thread
+  is never held. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
   `cuLaunchGridAsync`, allocators the shim does not wrap
-  (`cuMemAllocPitch`, `cuMemAllocManaged`, arrays), and calls a program
-  links directly against `libcuda`.
+  (`cuMemAllocPitch`, `cuMemAllocManaged`, arrays), and calls that bypass
+  the preload (a `dlopen` of `libcuda` with `RTLD_DEEPBIND`, or a driver
+  entry point the shim does not export). A program linked directly against
+  `libcuda` is held: the preload's exports come first.
 - State files: the tool keeps state in `/tmp/nvsnap-gpu-suspend` and refuses
   to run if it exists and is not owned by its user with mode 0700.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
