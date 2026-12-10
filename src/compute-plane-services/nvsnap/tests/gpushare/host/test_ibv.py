@@ -1668,8 +1668,9 @@ int main(int argc, char **argv)
         for (int i = 1; i < 5; i++) sg[i] = sg[0];
         struct ibv_recv_wr rw = { .wr_id = 9, .sg_list = sg, .num_sge = 5 };
         uint64_t first;
+        int wide;
         pthread_mutex_lock(&((struct vqp *)qb)->rmu);
-        recv_add((struct vqp *)qb, &rw, 1, &first);
+        recv_add((struct vqp *)qb, &rw, 1, &first, &wide);
         pthread_mutex_unlock(&((struct vqp *)qb)->rmu);
         leave();
         pthread_join(t, NULL);

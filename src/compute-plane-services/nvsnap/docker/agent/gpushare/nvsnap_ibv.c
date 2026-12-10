@@ -881,13 +881,14 @@ EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 
 /* Records a chain of nr receives, numbered first, first + 1, ... on its
  * queue pair; the caller holds rmu. -1 when the records cannot grow:
- * nothing is recorded then. */
-static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint64_t *first)
+ * nothing is recorded then. A receive with more than RECV_SGE scatter
+ * entries makes the process uncheckpointable; *wide is then its count, for
+ * the caller to log once rmu is released (a log write may block), else 0. */
+static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint64_t *first, int *wide)
 {
+    *wide = 0;
     for (const struct ibv_recv_wr *w = wr; w; w = w->next)
-        if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST))
-            logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
-                  q->v.qp_num, w->num_sge, RECV_SGE);
+        if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST)) *wide = w->num_sge;
     if (nr > (size_t)(INT_MAX - q->n_recvs)) return -1;
     if (q->n_recvs + (int)nr > q->cap_recvs) {
         size_t cap = q->cap_recvs ? (size_t)q->cap_recvs : 16;
@@ -1040,11 +1041,24 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
     if (tr) cw = post_buf(cw_stack, POST_WR, nr, sizeof(*cw)), cs = post_buf(cs_stack, POST_SGE, ns, sizeof(*cs));
     /* Recorded before posting (the completion may come first): receives a
      * suspend finds outstanding are posted again after it. rmu is held
-     * until the rejected ones are dropped (see recv_done). */
+     * until the rejected ones are dropped (see recv_done).
+     *
+     * Invariant 12 (no lock across a driver call without a timeout) holds:
+     * ibv_post_recv(3) never blocks. A provider's post writes the requests
+     * to the receive queue and rings the doorbell, or refuses them at once
+     * (ENOMEM when the queue is full); the provider holds its own queue
+     * lock only for such short sections, never across a wait. Nothing
+     * else under rmu here can block: no log write (recv_add returns what
+     * to log), no allocation beyond the record growth. So a poll that
+     * finds a receive completion waits for at most one post. */
     uint64_t first = 0;
+    int wide = 0;
     pthread_mutex_lock(&q->rmu);
-    if (!cw || !cs || recv_add(q, wr, nr, &first)) {
+    if (!cw || !cs || recv_add(q, wr, nr, &first, &wide)) {
         pthread_mutex_unlock(&q->rmu);
+        if (wide)
+            logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
+                  q->v.qp_num, wide, RECV_SGE);
         if (cw != cw_stack) free(cw);
         if (cs != cs_stack) free(cs);
         *bad = wr;
@@ -1075,6 +1089,9 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
         recv_drop(q, first + nr - k, k);
     }
     pthread_mutex_unlock(&q->rmu);
+    if (wide)
+        logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
+              q->v.qp_num, wide, RECV_SGE);
     leave();
     return r;
 }
