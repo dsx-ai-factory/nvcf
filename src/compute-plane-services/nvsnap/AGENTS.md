@@ -143,7 +143,13 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
   asks for exactly that: an output such as the `wc` array of `ibv_poll_cq` or
   the pointer `cuMemAlloc` returns through, or a release such as the free
   behind the application's `cuMemFree`. Nothing the application did not ask
-  for is ever changed.
+  for is ever changed. The one exception is the checkpoint itself: between a
+  successful `quiesce` and the matching `load`, `release` may save and free
+  device allocations the application owns. It does so only after their
+  contents are saved, and `load` recreates each one at the same address
+  before any application thread runs again. If `release` or `load` fails,
+  invariant 11 applies: the allocations it changed are restored, or the
+  process is marked doomed and never resumed with them missing.
 - **9.** A number is not an identity. Before acting on a recorded fd, handle or
   pointer, check that it still names the same object (for an fd, `st_dev`
   and `st_ino`). The application may have closed it, and the kernel or
