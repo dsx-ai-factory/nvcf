@@ -8,7 +8,6 @@ of tools/scripts/upgrade-guide-glance.py.
 
 import importlib.util
 import pathlib
-import re
 import tempfile
 import unittest
 
@@ -92,8 +91,6 @@ class UpgradeGuideFormatChecks(unittest.TestCase):
                     self.assertTrue(condition, "'Done when' needs a condition before the next label")
                     manual = [n for n, label in labels if label == "Manual"]
                     self.assertTrue(all(n > done[0] for n in manual), "'Manual' comes after 'Done when'")
-                    plain = [text for _, text in prose if re.match(r"^(Do|Done when|Manual):", text)]
-                    self.assertFalse(plain, "write the label as a stage-label element")
 
     def test_overview_keeps_the_recovery_condition(self):
         self.assertEqual("Before", glance.recovery_cell("Before the recovery boundary."))

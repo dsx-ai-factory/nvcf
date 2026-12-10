@@ -32,8 +32,8 @@ GLANCE_HEADER = (
     "| --- | --- | --- | --- |",
 )
 PROCEDURE = re.compile(r"^\d+\. ")
-# Do:, Done when: and Manual: are lines of their own, styled by fern/custom.css.
-STAGE_LABEL = re.compile(r'^<div className="stage-label">(Do|Done when|Manual):</div>$')
+# Do: and Done when: are lines of their own; a Manual: line starts with its label.
+STAGE_LABEL = re.compile(r"^(?:(Do|Done when):|(Manual): .*)$")
 HEADING = re.compile(r"^(#{1,6}) (.*\S)\s*$")
 FENCE = re.compile(r"^(`{3,}|~{3,})")
 
@@ -60,7 +60,7 @@ class Section:
         for number, text in self.prose():
             match = STAGE_LABEL.match(text)
             if match:
-                found.append((number, match.group(1)))
+                found.append((number, match.group(1) or match.group(2)))
         return found
 
     def has_command_block(self):

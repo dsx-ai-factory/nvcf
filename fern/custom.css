@@ -8,14 +8,3 @@
 [data-theme="dark"] #fern-footer, [data-theme="dark"] footer.bd-footer {
     background-color: var(--background, var(--bg-color, #111111));
 }
-
-/* Do, Done when and Manual labels in the self-hosted upgrade guides (docs/dev/upgrade-guide-format.md) */
-.stage-label {
-    margin: 1.75rem 0 0.5rem;
-    padding-left: 0.6rem;
-    border-left: 3px solid #76b900;
-    font-weight: 600;
-    font-size: 0.95em;
-    line-height: 1.4;
-    color: var(--grayscale-a12, inherit);
-}
