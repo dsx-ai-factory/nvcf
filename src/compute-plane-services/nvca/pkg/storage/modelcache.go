@@ -1301,9 +1301,12 @@ func (r *Reconciler) doInitModelCacheNVMesh(ctx context.Context,
 		r.initStatuses.put(cacheHandle, stCopy.Status)
 	}
 
-	// Consolidate result.
+	// Consolidate result. The lease result's RequeueAfter is the renewal
+	// deadline, an upper bound on how long the holder may wait; a shorter
+	// explicit requeue from the init path (such as the writer detach poll)
+	// must win, or it would be stretched to half the lease duration.
 	res.Requeue = res.Requeue || lres.Requeue //nolint:staticcheck
-	if lres.RequeueAfter > res.RequeueAfter {
+	if lres.RequeueAfter > 0 && (res.RequeueAfter == 0 || lres.RequeueAfter < res.RequeueAfter) {
 		res.RequeueAfter = lres.RequeueAfter
 	}
 	return res, err
@@ -1404,7 +1407,41 @@ func (r *Reconciler) reconcileInitModelCacheNVMesh(ctx context.Context,
 				// NVMesh: retain the bound dynamic PV as the cross-namespace
 				// "primary" PV (it carries the data volume handle that secondary
 				// PVs copy) and tear down the writer job/RW PVC.
-				log.Info("Cache init RW PVC bound, finalizing primary PV")
+				//
+				// The primary label is what every namespace's reconcile keys on to
+				// publish its read-only reader, so it must not be set while the
+				// writer still holds the volume read-write. The completed writer
+				// Pod unmounts and detaches asynchronously after the Job reports
+				// success; a reader staged before that sees the on-disk state
+				// without the writer's unflushed metadata (mounted ro,norecovery)
+				// and so a cache missing its last files. Wait for the detach here,
+				// never blocking the reconcile worker, and publish afterwards.
+				detached, err := r.isVolumeDetached(ctx, rwPVC.Spec.VolumeName)
+				if err != nil {
+					if k8sutil.IsTransientK8sError(err) {
+						// An explicit interval, not a bare Requeue: the lease
+						// wrapper would otherwise fall back to its renewal
+						// deadline and delay this retry by half the lease duration.
+						log.V(1).Info("Transient error checking writer volume attachment, requeuing", "error", err)
+						return reconcile.Result{RequeueAfter: volumeDetachRequeueInterval}, nil
+					}
+					return reconcile.Result{}, err
+				}
+				if !detached {
+					if initJob.Status.CompletionTime != nil {
+						if waited := r.nowFunc().Sub(initJob.Status.CompletionTime.Time); waited > volumeDetachStuckAfter {
+							log.Error(errors.New("writer volume still attached"),
+								"Writer volume has not detached; primary PV stays unpublished, still waiting",
+								"pv", rwPVC.Spec.VolumeName, "waited", waited.Round(time.Second).String(),
+								"detachError", r.volumeDetachError(ctx, rwPVC.Spec.VolumeName))
+							return reconcile.Result{RequeueAfter: volumeDetachStuckRequeueInterval}, nil
+						}
+					}
+					log.V(1).Info("Cache init RW PVC bound, waiting for the writer volume to detach before publishing the primary PV",
+						"pv", rwPVC.Spec.VolumeName)
+					return reconcile.Result{RequeueAfter: volumeDetachRequeueInterval}, nil
+				}
+				log.Info("Cache init RW PVC bound and writer volume detached, finalizing primary PV")
 				if err := r.finalizePrimaryPVOnSuccessfulInit(ctx, stCopy, rwPVC); err != nil {
 					log.Error(err, "Failed to finalize primary PV")
 					return reconcile.Result{}, err
@@ -1996,6 +2033,24 @@ func (r *Reconciler) isVolumeDetached(ctx context.Context, volumeName string) (b
 		return false, nil
 	}
 	return true, nil
+}
+
+// volumeDetachError returns the CSI detach error reported on volumeName's
+// VolumeAttachment, or a note that none was reported. Diagnostic only.
+func (r *Reconciler) volumeDetachError(ctx context.Context, volumeName string) string {
+	vaList := &storagev1.VolumeAttachmentList{}
+	if err := r.Client.List(ctx, vaList); err != nil {
+		return fmt.Sprintf("volume attachments unavailable: %v", err)
+	}
+	for _, va := range vaList.Items {
+		if va.Spec.Source.PersistentVolumeName == nil || *va.Spec.Source.PersistentVolumeName != volumeName {
+			continue
+		}
+		if va.Status.DetachError != nil && va.Status.DetachError.Message != "" {
+			return va.Status.DetachError.Message
+		}
+	}
+	return "no detach error reported"
 }
 
 // Cross-namespace NVMesh volumes (in NVMesh 3.2) are a required feature for this controller's

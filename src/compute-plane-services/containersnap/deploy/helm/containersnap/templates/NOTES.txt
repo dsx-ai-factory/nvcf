@@ -1,0 +1,56 @@
+containersnap has been installed.
+
+The installer DaemonSet is rolling out across your cluster. On each
+node, the initContainer is:
+  1. Checking containerd's configuration allows containersnapd
+     (CRI registry config_path set, overlayfs snapshotter)
+  2. Copying containersnapd and mkfs.erofs to /usr/local/bin/
+  3. Writing /etc/systemd/system/containersnapd.service and starting it
+containerd is not restarted, reloaded or reconfigured.
+
+Watch the rollout:
+  kubectl -n {{ .Release.Namespace }} rollout status daemonset/{{ include "containersnap.fullname" . }}
+
+Verify on a node (replace <node>):
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/name=containersnap --container install --tail=20
+
+Or via SSH:
+  systemctl is-active containersnapd
+  grep -l 'containersnap: begin' /etc/containerd/certs.d/*/hosts.toml
+
+Metrics + health (port {{ .Values.httpPort }} on each node's host network):
+  curl http://<node>:{{ .Values.httpPort }}/healthz
+  curl http://<node>:{{ .Values.httpPort }}/metrics
+
+{{- if .Values.discovery.db.url }}
+
+Discovery: {{ upper .Values.discovery.db.backend }} at {{ .Values.discovery.db.url }}
+{{- else if .Values.discovery.registry.url }}
+
+Discovery: HTTP REGISTRY at {{ .Values.discovery.registry.url }}
+{{- else if .Values.discovery.peer }}
+
+Discovery: STATIC PEER {{ .Values.discovery.peer }}
+{{- else }}
+
+Discovery: NONE (every node a source). Set
+.Values.discovery.db.url / .registry.url / .peer to enable
+P2P adoption.
+{{- end }}
+
+Uninstall (the proper way — runs revert on each node before tearing down):
+  helm upgrade {{ .Release.Name }} -n {{ .Release.Namespace }} . \
+      --reuse-values --set mode=revert
+  kubectl -n {{ .Release.Namespace }} rollout status \
+      daemonset/{{ include "containersnap.fullname" . }} --timeout=30m
+  # Verify the revert ran on every node by spot-checking logs:
+  kubectl -n {{ .Release.Namespace }} logs \
+      -l app.kubernetes.io/name=containersnap --container install --tail=5
+  helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
+
+The revert is idempotent and keeps images and running containers: it
+stops containersnapd, takes the pull trigger out of the hosts.toml files,
+copies each injected layer into plain files in its containerd snapshot,
+then removes containersnapd. containerd is not restarted. A node that
+cannot finish (disk floor, a missing erofs image) keeps containersnapd and
+its init container fails; see docs/operate/containerd.md.

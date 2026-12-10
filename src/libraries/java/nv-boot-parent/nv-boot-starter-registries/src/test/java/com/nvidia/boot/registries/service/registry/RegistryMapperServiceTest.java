@@ -185,6 +185,57 @@ class RegistryMapperServiceTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"http://127.0.0.1:8443", "http://[::1]:8443", "http://localhost:8443"})
+    void toRegistryBaseUrl_WithLoopbackOverride_UsesOverride(String override) {
+        assertThat(RegistryMapperService.toRegistryBaseUrl("other.example", override))
+                .isEqualTo(override);
+        assertThat(RegistryMapperService.isLocalOverride(override)).isTrue();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://localhost.example.com", "https://example.com/localhost"})
+    void toRegistryBaseUrl_WithNonLoopbackOverride_UsesRegistryHost(String override) {
+        assertThat(RegistryMapperService.toRegistryBaseUrl("registry.io", override))
+                .isEqualTo("https://registry.io");
+        assertThat(RegistryMapperService.isLocalOverride(override)).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "azurecr.io",
+            "myregistry.azurecr.io",
+            "MyRegistry.AzureCR.io",
+            "myregistry.eastus.data.azurecr.io",
+            "myregistry.azurecr.io.",
+            "myregistry.azurecr.io:443",
+            "MYREGISTRY.AZURECR.IO.:5000"
+    })
+    void toNormalizedRecognizedRegistryHostname_WithAzureHostnames_ReturnsGlobalHostname(
+            String azureHostname) {
+        assertThat(registryMapperService.toNormalizedRecognizedRegistryHostname(azureHostname))
+                .isEqualTo("azurecr.io");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "myregistry.azurecr.io.example.com",
+            "azurecr.io.example.com",
+            "notazurecr.io",
+            "myregistry-azurecr.io",
+            "azurecr.iox",
+            "myregistry.azurecr.io.example.com:443",
+            "example.com#.azurecr.io",
+            "user@myregistry.azurecr.io",
+            "myregistry.azurecr.io:443/path"
+    })
+    void toNormalizedRecognizedRegistryHostname_WithAzureLookalikeHostnames_ReturnsSameHostname(
+            String hostname) {
+        assertThat(registryMapperService.toNormalizedRecognizedRegistryHostname(hostname))
+                .isEqualTo(hostname);
+        assertThat(RegistryMapperService.isAzureRegistryHostname(hostname)).isFalse();
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {
             "ghcr.io",
             "quay.io",
@@ -283,6 +334,7 @@ class RegistryMapperServiceTest {
         return Stream.of(
                 // Normal URLs
                 Arguments.of("https://registry.io", "https://registry.io"),
+                Arguments.of("https://registry.io/localhost-acr:9107", "https://registry.io/localhost-acr:9107"),
 
                 // Localhost patterns
                 Arguments.of("localhost-ngc:9100", "localhost:9100"),
@@ -326,6 +378,10 @@ class RegistryMapperServiceTest {
         return Stream.of(
                 Arguments.of("localhost-ngc:9100", "localhost:9100"),
                 Arguments.of("http://localhost-docker:9105", "http://localhost:9105"),
+                Arguments.of("http://LOCALHOST-acr:9107", "http://localhost:9107"),
+                Arguments.of("http://LOCALHOST-acr:9107/path/LOCALHOST-docker:9105",
+                             "http://localhost:9107/path/LOCALHOST-docker:9105"),
+                Arguments.of("https://localhost-acr", "https://localhost"),
                 Arguments.of("localhost-acr:9200", "localhost:9200"),
                 Arguments.of("localhost-test-123:8080", "localhost:8080")
         );

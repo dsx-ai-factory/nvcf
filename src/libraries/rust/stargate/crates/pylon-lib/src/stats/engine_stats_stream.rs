@@ -381,7 +381,7 @@ async fn run_engine_stats_stream(
     stats_update_tx: flume::Sender<StatsAggregatorUpdate>,
     stop: CancellationToken,
 ) {
-    let client = reqwest::Client::new();
+    let client = crate::upstream_url::upstream_http_client();
     let mut backoff = config.initial_reconnect_backoff;
     let mut valid_event_seen = false;
     let mut connect_failure_reported = false;

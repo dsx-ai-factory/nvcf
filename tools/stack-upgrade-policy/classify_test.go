@@ -74,3 +74,30 @@ DROP TABLE IF EXISTS nvcf_api.old;`
 		t.Fatalf("Classify() = %v, want Destructive", got)
 	}
 }
+
+// A double-quoted identifier may hold characters that open a string or a
+// comment. They must not hide a real DROP later in the file, and the ""
+// escape must not end the identifier early.
+func TestClassifyQuotedIdentifiersDoNotHideRealDrops(t *testing.T) {
+	cases := map[string]string{
+		"apostrophe":    "ALTER TABLE nvcf_api.t ADD \"it's\" text;\nDROP TABLE nvcf_api.old;",
+		"block comment": "ALTER TABLE nvcf_api.t ADD \"a/*b\" text;\nDROP TABLE nvcf_api.old;",
+		"line comment":  "ALTER TABLE nvcf_api.t ADD \"a--b\" text; DROP TABLE nvcf_api.old;",
+		"doubled quote": "ALTER TABLE nvcf_api.t ADD \"a\"\"'b\" text;\nDROP TABLE nvcf_api.old;",
+	}
+	for name, sql := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := Classify(sql); got != Destructive {
+				t.Fatalf("Classify(%q) = %v, want Destructive", sql, got)
+			}
+		})
+	}
+}
+
+// A keyword inside a quoted identifier is a name, not a statement.
+func TestClassifyIgnoresKeywordsInQuotedIdentifiers(t *testing.T) {
+	sql := `ALTER TABLE nvcf_api.t ADD "drop" text;`
+	if got := Classify(sql); got != Additive {
+		t.Fatalf("Classify() = %v, want Additive", got)
+	}
+}
