@@ -109,11 +109,24 @@ CUresult cuMulticastCreate(CUmemGenericAllocationHandle *h, const CUmulticastObj
     *h = (CUmemGenericAllocationHandle)(100 + ++stub_mc_creates);
     return 0;
 }
+/* A fabric handle names the allocation it was exported from (its bytes:
+ * 0x40 + handle): importing it gives 200 + that handle, and a mapping of
+ * the import reads that allocation (stub_imp_read). Other imports: 200. */
 CUresult cuMemImportFromShareableHandle(CUmemGenericAllocationHandle *h, void *os, CUmemAllocationHandleType t)
 {
-    (void)os; (void)t;
-    *h = 200;
+    int k = t == CU_MEM_HANDLE_TYPE_FABRIC ? ((unsigned char *)os)[0] - 0x40 : 0;
+    *h = 200 + (k >= 1 && k <= NH ? k : 0);
     return 0;
+}
+/* Mappings of imports, newest last; an unmap drops those at its address. */
+static CUdeviceptr stub_imp_va[64];
+static int stub_imp_k[64], stub_nimp;
+/* The first byte the import mapped at va reads, -1 when none is mapped. */
+int stub_imp_read(CUdeviceptr va)
+{
+    for (int i = stub_nimp - 1; i >= 0; i--)
+        if (stub_imp_va[i] == va) return stub_imp_k[i] ? stub_mem[stub_imp_k[i]][0] : -1;
+    return -1;
 }
 CUresult cuMemExportToShareableHandle(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType t,
                                       unsigned long long f)
@@ -150,11 +163,19 @@ CUresult cuMemGetAccess(unsigned long long *f, const CUmemLocation *l, CUdevicep
 CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
 {
     (void)s; (void)o; (void)f;
+    if (h >= 200 && h <= 200 + NH && stub_nimp < 64) stub_imp_va[stub_nimp] = va, stub_imp_k[stub_nimp++] = h - 200;
     if (h >= 1 && h <= NH && !stub_va[h]) stub_va[h] = va;
     else if (h >= 1 && h <= NH && stub_va[h] != va && !stub_va2[h]) stub_va2[h] = va;
     return 0;
 }
-CUresult cuMemUnmap(CUdeviceptr va, size_t s) { (void)va; (void)s; stub_unmaps++; return 0; }
+CUresult cuMemUnmap(CUdeviceptr va, size_t s)
+{
+    (void)s;
+    for (int i = 0; i < stub_nimp; i++)
+        if (stub_imp_va[i] == va) stub_imp_va[i] = 0;
+    stub_unmaps++;
+    return 0;
+}
 CUresult cuMemRelease(CUmemGenericAllocationHandle h) { (void)h; stub_releases++; return 0; }
 CUresult cuMemSetAccess(CUdeviceptr va, size_t s, const CUmemAccessDesc *d, size_t n)
 {
@@ -199,6 +220,7 @@ PROBE = r"""
 #include "gpushare.c"
 
 extern unsigned char *stub_mem[];
+int stub_imp_read(CUdeviceptr va);
 extern int stub_creates, stub_unmaps, stub_releases, stub_retains;
 extern unsigned stub_last_types;
 
@@ -410,7 +432,7 @@ int main(int argc, char **argv)
         printf("remap=%s\n", rep);
         int gone = 0, down = 0;
         for (int j = 0; j < n_maps; j++) gone += maps[j].gone, down += maps[j].down;
-        printf("import_maps=%d gone=%d down=%d\n", n_maps, gone, down);
+        printf("import_maps=%d gone=%d down=%d sentinel=%d\n", n_maps, gone, down, stub_imp_read(0x50000000) == 0x5a);
         return 0;
     }
     if (!strcmp(c, "import")) {
@@ -578,7 +600,10 @@ class FabricVisible(unittest.TestCase):
         # before, its id went with the old address, and remap took the
         # import's memory as freed: it reported success with the import
         # left unmapped ("gone"). Invariant 9: an id names the allocation.
-        for case in ("moved", "moved_mapfirst"):
+        # "tempref": a retain before the unmap and its release after it.
+        # After the restore the import must read the exporter's original
+        # contents (0x5a), not only be mapped.
+        for case in ("moved", "moved_mapfirst", "tempref"):
             out = self.probe(case)
             self.assertEqual((out["export"], out["import"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
             self.assertTrue(out["release"].startswith("ok released"), out)
@@ -586,6 +611,7 @@ class FabricVisible(unittest.TestCase):
             self.assertTrue(out["remap"].startswith("ok"), out)
             self.assertEqual((out["import_maps"], out["gone"], out["down"]), ("1", "0", "0"),
                              "%s: the import's memory was taken as freed: %s" % (case, out))
+            self.assertEqual(out["sentinel"], "1", "%s: the import does not read the exporter's memory: %s" % (case, out))
 
     def test_exporter_mapping_moved_with_a_temporary_reference_keeps_the_import(self):
         # Hostile app: it moves the exporter's mapping holding a temporary
