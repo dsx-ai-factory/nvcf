@@ -46,7 +46,8 @@ Install and clusters:
 - `cleanup-nodes.sh`†: frees checkpoint and containerd disk space on every
   node.
 - `nvsnap-data-cleanup.sh`: frees one node's old nvsnap data directories
-  after `agent.dataRoot` moves, keeping what its pods mount
+  after `agent.dataRoot` moves: only nvsnap checkpoints that no record or
+  pod names; it reports the rest for removal by hand
   (docs/operate/INSTALL.md, "Moving data"); `nvsnap-data-cleanup-test.sh`
   tests it against a fake `kubectl` (the `nvsnap chart` workflow).
 

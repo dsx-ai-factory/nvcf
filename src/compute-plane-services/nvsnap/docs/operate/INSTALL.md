@@ -256,33 +256,32 @@ records restore cold once, and the previous directory stays until cleaned.
 After every agent runs at the new paths, free the old directories node by
 node with `scripts/nvsnap-data-cleanup.sh`. It accepts only nvsnap data
 directories (named `nvsnap-*`, or `<dataRoot>/checkpoints` and its
-siblings), refuses while an agent on the node still mounts one, and keeps
-each entry that is in use:
+siblings), and refuses while an agent on the node still mounts one.
 
-- named by a hostPath of a pod on the node (restored pods' binds are in
-  their own mount namespaces, so they are read from the pods): a restored
-  pod's checkpoint and store, and `gpushare-pods/` while a pod admitted
-  before the move mounts it;
-- holding a mountpoint, or used as an overlay lowerdir, upperdir or workdir,
-  in the host's mount table (live restore overlays, whose lowerdir is in the
-  cache; model volume binds);
-- named by a Pending pod anywhere in the cluster (it may still land on the
-  node);
-- the root of a mount any process on the node holds (every
-  `/proc/<pid>/mountinfo`): a pod keeps what it bound at start, even when the
-  symlink it named was repointed since;
-- reached by any of those paths through a symlink or a bind mount: on the
-  node, right before removing, each path in use is resolved as the host
-  resolves it and compared with the entry's contents by device and inode.
+It removes only what nvsnap's own records show nvsnap created and nothing
+live names. It never decides from mounts or symlinks that something is
+unused. An entry is removed only when all of these hold:
 
-It refuses `--apply`, removing nothing, when an entry name has a control
-character (tab, newline) or a path in use cannot be resolved (a symlink
-loop). It fails unless the node reports a clean finish. Directories of a
-previous `agent.dataRoot` not named `nvsnap` are accepted with
-`--old-data-root <that dataRoot>`.
+- it is in a checkpoint directory;
+- it is a real directory with a plain name, holding the `metadata.json` the
+  agent writes with every checkpoint;
+- no nvsnap record (ConfigMaps labelled `app.kubernetes.io/managed-by=nvsnap`)
+  names it, nor does any pod annotation;
+- no hostPath of a pod on the node, or of a Pending pod, is the entry, lies
+  inside it, or is the old directory itself.
 
-It removes the rest with `rm -rf --one-file-system`. Pass the old
-directories as the previous release had them
+Everything else is reported as `not removed (no nvsnap record)` and kept:
+caches, staging, overlays, model volumes, the node model cache, unknown
+entries, symlinks, and names with control characters. Remove those by hand
+([RUNBOOK, "Old data directories after a move"](RUNBOOK.md#old-data-directories-after-a-move)).
+
+The script refuses when it cannot read the nvsnap records, or when the node
+listing is incomplete. Right before removing, the node checks each entry
+again, then removes it with `rm -rf --one-file-system`. The run fails unless
+the node reports a clean finish. Directories of a previous `agent.dataRoot`
+not named `nvsnap` are accepted with `--old-data-root <that dataRoot>`.
+
+Pass the old directories as the previous release had them
 (`helm get values nvsnap -n nvsnap-system --all --revision <previous>`), and
 the agent image from your registry for the node shell:
 
@@ -293,8 +292,8 @@ scripts/nvsnap-data-cleanup.sh --node <node> --image <registry>/nvsnap-agent:<ta
   --old-dir /var/lib/containerd/nvsnap-models --old-dir /var/lib/containers/nvsnap-model-cache
 ```
 
-It prints what it would keep and remove; rerun with `--apply`. Run it again
-once the pods restored before the move are gone. Leave the bundle root
+It prints what it would keep, remove and leave to you; rerun with `--apply`.
+Run it again once the pods restored before the move are gone. Leave the bundle root
 (`agent.l2.hostBundleRoot`); it did not move.
 
 **Chart and image move together.** The guard runs in the agent image and

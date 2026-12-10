@@ -24,6 +24,7 @@ default namespace, `nvsnap-system`.
 - [Checkpoint disk (`agent.captureDiskKeepPercent`)](#checkpoint-disk-agentcapturediskkeeppercent)
   - [Record retirement](#record-retirement)
 - [Agent not ready: data on the image filesystem](#agent-not-ready-data-on-the-image-filesystem)
+- [Old data directories after a move](#old-data-directories-after-a-move)
 - [Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)](#rails-fetch-on-device-plugin-nics-agentrailsnicmode-resource)
 - [Node model cache](#node-model-cache)
 <!-- /toc -->
@@ -235,6 +236,22 @@ Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
 - **After moving `agent.dataRoot` (or the checkpoint directory):** every existing capture record restores cold once,
   because its checkpoint is at the old path. The old directories are left behind, not migrated, and hold their full
   size on the old filesystem until `scripts/nvsnap-data-cleanup.sh` frees them ([Moving data](INSTALL.md#moving-data)).
+
+## Old data directories after a move
+
+`scripts/nvsnap-data-cleanup.sh` removes only nvsnap checkpoints that no record or pod names. It reports
+everything else as `not removed (no nvsnap record): <path>`, and those stay until an operator removes them.
+
+1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system get pod -o wide` shows the agent on
+   the node, and the script refuses while that agent still mounts an old directory.
+2. **Confirm no pod still uses the entry.** From a node shell (`kubectl debug node/<node> --profile=sysadmin`,
+   host at `/host`), run `grep -F '<path>' /host/proc/*/mountinfo` for the path and for any symlink that points at
+   it. Run `kubectl get pods -A -o wide` for pods on the node started before the move. Wait while any of them is
+   running.
+3. **Measure, then remove it.** Run `du -sh /host<path>`, then `rm -rf --one-file-system /host<path>`. Never remove an
+   old directory whose agent has not moved, or the runtime storage around it.
+
+Any doubt: keep it. A kept entry costs only disk space.
 
 ## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)
 
