@@ -1516,36 +1516,81 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 	c.observeRefusal(ctx, key, leader, ranks, why, log)
 }
 
-// updateGroupRecord applies change to the group record of key; change
-// returns false to leave the record as it is.
-// groupRecordWriteTimeout bounds one updateGroupRecord: a get and an update
-// of one ConfigMap, repeated on a conflict (retry.DefaultRetry: at most 5
-// tries, 10ms apart), each round trip normally milliseconds. Many callers
-// pass contexts that carry no deadline and the clients set no request
-// timeout, so without it a ConfigMap call to an API server that does not
-// answer holds what follows it, such as a restored pod's mark, forever. A
-// write that times out is the caller's error, as any other failure is.
+// groupRecordWriteTimeout bounds one attempt of updateGroupRecord: a get
+// and an update of one ConfigMap, repeated on a conflict (retry.DefaultRetry:
+// at most 5 tries, 10ms apart), each round trip normally milliseconds. Many
+// callers pass contexts that carry no deadline and the clients set no
+// request timeout, so without it a ConfigMap call to an API server that does
+// not answer holds what follows it, such as a restored pod's mark, forever.
 // 10s, as a registration write's attempt. Unmeasured.
 var groupRecordWriteTimeout = 10 * time.Second
 
+// groupRecordRetry bounds the attempts of updateGroupRecord: an attempt that
+// timed out or met an API server error is tried again, so a slow API server
+// does not cost a restore its bookkeeping (restoredPods, which the
+// restored-pod watch and verification read). 60s rides out an API server's
+// restart or failover, normally tens of seconds; the write then fails and
+// its caller logs it. Unmeasured.
+var groupRecordRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, time.Minute}
+
+// updateGroupRecord applies change to the group record of key; change
+// returns false to leave the record as it is. Each attempt is bounded by
+// groupRecordWriteTimeout; one that fails on an error the API server may
+// not give again is retried within groupRecordRetry.
 func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, change func(map[string]string) bool) error {
-	ctx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
-	defer cancel()
-	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
-		if err != nil {
-			return err
+	var final error
+	err := retryUntil(ctx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
+		actx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+		defer cancel()
+		err := c.updateGroupRecordOnce(actx, key, change)
+		if err == nil || !retriableAPIError(err) {
+			final = err
+			return true, nil
 		}
-		if cm.Data == nil {
-			cm.Data = map[string]string{}
-		}
-		if !change(cm.Data) {
-			return nil
-		}
-		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
-		return err
+		return false, err
 	})
+	if err != nil {
+		return err
+	}
+	return final
+}
+
+// updateGroupRecordOnce is one attempt of updateGroupRecord.
+func (c *criuAutoRestorer) updateGroupRecordOnce(ctx context.Context, key string, change func(map[string]string) bool) error {
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	// The attempt's own error: retry.RetryOnConflict returns nil for a
+	// first try that ends with its context (wait.Interrupted), which would
+	// report a write that timed out as done.
+	var last error
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		last = func() error {
+			cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if cm.Data == nil {
+				cm.Data = map[string]string{}
+			}
+			if !change(cm.Data) {
+				return nil
+			}
+			_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+			return err
+		}()
+		return last
+	})
+	if err == nil {
+		err = last
+	}
+	return err
+}
+
+// retriableAPIError reports whether an API call that failed with err may
+// succeed when tried again: not for an object that is gone or a request the
+// API server refuses as such.
+func retriableAPIError(err error) bool {
+	return !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) &&
+		!apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) && !apierrors.IsMethodNotSupported(err)
 }
 
 // recordOf reports whether the group record data is of the capture

@@ -929,6 +929,8 @@ type stallingKube struct {
 	kubernetes.Interface
 	mu        sync.Mutex
 	stall     bool
+	stalls    int // the next reads to stall, then answer
+	gets      int
 	unbounded int
 }
 
@@ -952,7 +954,11 @@ type stallingConfigMaps struct {
 
 func (c stallingConfigMaps) Get(ctx context.Context, name string, o metav1.GetOptions) (*corev1.ConfigMap, error) {
 	c.k.mu.Lock()
-	stall := c.k.stall
+	c.k.gets++
+	stall := c.k.stall || c.k.stalls > 0
+	if c.k.stalls > 0 {
+		c.k.stalls--
+	}
 	c.k.mu.Unlock()
 	if !stall {
 		return c.ConfigMapInterface.Get(ctx, name, o)
@@ -971,9 +977,10 @@ func (c stallingConfigMaps) Get(ctx context.Context, name string, o metav1.GetOp
 // the write has a deadline though its caller's context has none, and the
 // pod is marked restored when it passes.
 func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
-	old := groupRecordWriteTimeout
+	old, oldR := groupRecordWriteTimeout, groupRecordRetry
 	groupRecordWriteTimeout = time.Millisecond
-	t.Cleanup(func() { groupRecordWriteTimeout = old })
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Nanosecond, time.Nanosecond, 0 // one attempt
+	t.Cleanup(func() { groupRecordWriteTimeout, groupRecordRetry = old, oldR })
 	ctx := context.Background()
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
 		Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}},
@@ -998,6 +1005,42 @@ func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
 	p, _ := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
 	if p.Annotations[webhook.CRIURestoredAnnotation] == "" {
 		t.Error("the restored pod is not marked restored after the group record write stalled")
+	}
+}
+
+// A group record write whose ConfigMap reads stall past their deadline is
+// tried again once the API server answers, so a slow API server does not
+// cost a restore its bookkeeping (restoredPods, which the restored-pod
+// watch reads). A record that is gone is not retried. The retries end on
+// success, not on a time budget.
+func TestUpdateGroupRecordRetriesAStalledWrite(t *testing.T) {
+	oldT, oldR := groupRecordWriteTimeout, groupRecordRetry
+	groupRecordWriteTimeout = time.Millisecond
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Nanosecond, time.Nanosecond, time.Hour
+	t.Cleanup(func() { groupRecordWriteTimeout, groupRecordRetry = oldT, oldR })
+	ctx := context.Background()
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: map[string]string{"state": "complete"}}
+	kc := &stallingKube{Interface: k8sfake.NewSimpleClientset(cm), stalls: 2}
+	c := (&Agent{kubeClient: kc, log: logrus.New()}).criuRestorer()
+	err := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool {
+		d[groupRestoredPodsKey] = "u1/main"
+		return true
+	})
+	if err != nil {
+		t.Fatalf("a write whose first reads stalled failed: %v", err)
+	}
+	got, _ := kc.Interface.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if got.Data[groupRestoredPodsKey] != "u1/main" {
+		t.Errorf("restoredPods = %q, want u1/main", got.Data[groupRestoredPodsKey])
+	}
+	if kc.unbounded != 0 {
+		t.Errorf("%d reads with no deadline", kc.unbounded)
+	}
+
+	kc.gets = 0
+	err = c.updateGroupRecord(ctx, "gone", func(map[string]string) bool { return true })
+	if !apierrors.IsNotFound(err) || kc.gets != 1 {
+		t.Errorf("a missing record: err %v after %d reads, want NotFound after 1", err, kc.gets)
 	}
 }
 
