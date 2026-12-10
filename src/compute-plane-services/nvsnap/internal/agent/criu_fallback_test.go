@@ -424,7 +424,7 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := completeCachedirCapture(fetched); err != nil {
+	if err := completeCachedirCapture(fetched, cachedirLimits{}); err != nil {
 		t.Fatal(err)
 	}
 	// Links live in the manifest only, never in the directory the peers
@@ -441,7 +441,7 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "inductor", "a.py"), []byte("c"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := completeCachedirCapture(fetched); err == nil {
+	if err := completeCachedirCapture(fetched, cachedirLimits{}); err == nil {
 		t.Fatal("a truncated capture passed")
 	}
 }
@@ -456,7 +456,7 @@ func TestCompleteCachedirCaptureConfined(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, cachedirManifestFile), []byte(man), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := completeCachedirCapture(dir); err == nil {
+		if err := completeCachedirCapture(dir, cachedirLimits{}); err == nil {
 			t.Errorf("%s: a path out of the tree was used", man)
 		}
 	}

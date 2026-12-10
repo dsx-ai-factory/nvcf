@@ -187,10 +187,13 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	for i := range vols {
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: vols[i]})
 	}
-	// Root reads the capture whatever owners the fetch left; the copy is
-	// the pod's scratch and is opened to the engine's user.
+	// Root reads the capture whatever owners the fetch left; a v1 copy is
+	// the pod's scratch and is opened to the engine's user. A
+	// FallbackNSCold capture seeds pods of other namespaces: its copy
+	// keeps the owner and mode the engine left (the agent gives a fetched
+	// capture the ones its manifest records), never wider.
 	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: fallbackCaptureVolume, Path: fallbackCaptureMount}, FallbackCaptureTree,
-		volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, "", "fallback cache "+fb.Capture, rootPosture, false)
+		volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, "", "fallback cache "+fb.Capture, rootPosture, fb.Reason == FallbackNSCold)
 	deadline := fallbackSeedDeadline
 	if fb.Reason == FallbackNSCold {
 		deadline = nsColdSeedDeadline(fb.Bytes)

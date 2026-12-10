@@ -477,17 +477,27 @@ func (a *Agent) freeNSColdCaptures(ctx context.Context, records []corev1.ConfigM
 		rank             int
 		mine             bool
 	}
+	var freed int64
+	// The detached copies of a freeing interrupted before their removal.
+	if left, err := filepath.Glob(filepath.Join(a.config.CheckpointDir, nsColdFreeingPrefix+"*")); err == nil {
+		for _, d := range left {
+			bytes := dirBytes(d)
+			if os.RemoveAll(d) == nil {
+				freed += bytes
+			}
+		}
+	}
 	var caps []capture
 	for i := range records {
 		r := &records[i]
 		key, ok := strings.CutPrefix(r.Name, cachedirRecordPrefix)
-		if !ok || r.Data[cachedirOwnerKey] != cachedirOwnerNSCold {
+		if !ok {
 			continue
 		}
 		for k, v := range r.Data {
 			n, ok := strings.CutPrefix(k, "rank.")
 			rank, err := strconv.Atoi(n)
-			if !ok || err != nil || v != cachedirComplete {
+			if !ok || err != nil || v != cachedirComplete || r.Data[cachedirOwnerPrefix+n] != cachedirOwnerNSCold {
 				continue
 			}
 			id := webhook.FallbackCaptureID(key, rank)
@@ -501,37 +511,61 @@ func (a *Agent) freeNSColdCaptures(ctx context.Context, records []corev1.ConfigM
 		}
 	}
 	sort.Slice(caps, func(i, j int) bool { return caps[i].id < caps[j].id })
-	var freed int64
 	for _, c := range caps {
 		if freed >= need {
 			break
 		}
 		log := a.log.WithFields(logrus.Fields{"capture": c.id, "node": a.config.NodeName})
-		if still, err := a.takeNSColdRank(ctx, c.key, c.rank, c.started, c.mine); err != nil || !still {
+		// Still complete as listed: while it is, no pod can claim the rank,
+		// so nothing writes its directory.
+		if still, err := a.takeNSColdRank(ctx, c.key, c.rank, c.started, false); err != nil || !still {
 			if err != nil {
-				log.WithError(err).Warn("record retirement: cannot read or clear the cold namespace rank; keeping its capture")
+				log.WithError(err).Warn("record retirement: cannot read the cold namespace rank; keeping its capture")
 			}
 			continue // taken over since the list: it may be being written
 		}
+		// Detached before the rank is released: a pod that claims it the
+		// moment it is writes a new directory, which this never removes.
 		dir := filepath.Join(a.config.CheckpointDir, c.id)
 		bytes := dirBytes(dir)
-		_ = os.Remove(filepath.Join(a.cachedirReadyDir(c.id), webhook.FallbackReadyFile))
-		if err := os.RemoveAll(dir); err != nil {
+		_ = os.RemoveAll(a.cachedirReadyDir(c.id))
+		gone := filepath.Join(a.config.CheckpointDir, nsColdFreeingPrefix+c.id)
+		_ = os.RemoveAll(gone)
+		if err := os.Rename(dir, gone); err != nil {
+			log.WithError(err).Warn("record retirement: cannot detach a cold namespace cachedir capture")
+			continue
+		}
+		if c.mine {
+			if _, err := a.takeNSColdRank(ctx, c.key, c.rank, c.started, true); err != nil {
+				// The record still names the capture here: put it back.
+				log.WithError(err).Warn("record retirement: cannot release the cold namespace rank; keeping its capture")
+				if err := os.Rename(gone, dir); err == nil {
+					_ = a.markCachedirReady(c.id)
+				}
+				continue
+			}
+		}
+		if err := os.RemoveAll(gone); err != nil {
 			log.WithError(err).Warn("record retirement: cannot remove a cold namespace cachedir capture")
 			continue
 		}
-		_ = os.RemoveAll(a.cachedirReadyDir(c.id))
 		freed += bytes
 		log.WithField("bytes", bytes).Info("record retirement: freed a cold namespace cachedir capture for disk")
 	}
 	return freed
 }
 
+// nsColdFreeingPrefix names a cold namespace capture detached for removal
+// (freeNSColdCaptures); a dot name, which no sweep takes for a capture.
+const nsColdFreeingPrefix = ".freeing-"
+
 // takeNSColdRank reports whether rank ordinal of key's cachedir record is
-// still the complete capture started at started, as listed, so its
-// capture here may be freed; with mine, this node captured it, and the
-// rank is cleared in the same compare-and-swap so its next pod captures
-// again. A record that is gone names the capture no more.
+// still the complete cold namespace capture started at started, as
+// listed, so its capture here may be freed; with mine, this node captured
+// it, and the rank and its owner are cleared in the same compare-and-swap
+// so its next pod captures again. freeNSColdCaptures asks without mine
+// first, and with mine only once the capture is detached. A record that
+// is gone names the capture no more.
 func (a *Agent) takeNSColdRank(ctx context.Context, key string, ordinal int, started string, mine bool) (bool, error) {
 	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
@@ -542,7 +576,8 @@ func (a *Agent) takeNSColdRank(ctx context.Context, key string, ordinal int, sta
 		if err != nil {
 			return err
 		}
-		if rec.Data["rank."+n] != cachedirComplete || rec.Data["startedAt."+n] != started {
+		if rec.Data["rank."+n] != cachedirComplete || rec.Data["startedAt."+n] != started ||
+			rec.Data[cachedirOwnerPrefix+n] != cachedirOwnerNSCold {
 			return nil
 		}
 		if !mine || rec.Data["node."+n] != a.config.NodeName {
@@ -550,6 +585,7 @@ func (a *Agent) takeNSColdRank(ctx context.Context, key string, ordinal int, sta
 			return nil
 		}
 		delete(rec.Data, "rank."+n)
+		delete(rec.Data, cachedirOwnerPrefix+n)
 		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
 			return err
 		}

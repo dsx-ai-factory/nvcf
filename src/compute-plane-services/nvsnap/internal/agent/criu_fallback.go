@@ -22,6 +22,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -72,11 +74,13 @@ const (
 	// nothing is copied, and the rank is not tried again while the record
 	// stays.
 	cachedirOversize = "oversize"
-	// cachedirOwnerKey names, on a cachedir record, who claimed it:
-	// cachedirOwnerNSCold for the cachedir of GPU pods namespace capture
-	// admitted cold, which no group record backs. The reaper keeps such a
-	// record for idleRecordAge (retirableCachedirCaptures).
-	cachedirOwnerKey    = "owner"
+	// cachedirOwnerPrefix names, on a cachedir record, who claimed a
+	// rank (owner.<n>): cachedirOwnerNSCold for the cachedir of a GPU pod
+	// namespace capture admitted cold, which no group record backs; none
+	// for a v1 fallback. Per rank: ranks of one key may be captured under
+	// either. The reaper keeps a record with a young cold namespace rank
+	// for idleRecordAge (retirableCachedirCaptures).
+	cachedirOwnerPrefix = "owner."
 	cachedirOwnerNSCold = webhook.FallbackNSCold
 	// cachedirCaptureStale is how long a rank may be capturing before
 	// another pod of it may take it over.
@@ -111,25 +115,44 @@ var errCachedirOversize = errors.New("the cachedir is larger than a cold namespa
 // cachedirLimits are what a capture leaves out and may write. The zero
 // value is the v1 capture: the whole cachedir, with no cap.
 type cachedirLimits struct {
-	// exclude leaves out the model and the Hugging Face cache
-	// (nsColdExcluded).
-	exclude bool
+	// nsCold is a FallbackNSCold capture: it holds the compile caches
+	// only (nsColdAllowed), with every entry's owner and mode.
+	nsCold bool
 	// maxBytes caps the bytes copied; 0 for no cap.
 	maxBytes int64
 }
 
-// nsColdExcluded are the parts of a cachedir, relative to its root, a
-// FallbackNSCold capture leaves out: the model (the template's
-// {model}) and the Hugging Face cache under HOME ({cache}/.cache). A
-// seeded pod downloads its model as it would cold; the capture holds the
-// compile caches only.
-var nsColdExcluded = []string{"model", "cache/.cache/huggingface"}
+// nsColdAllowed are the subtrees of a cachedir, relative to its root, a
+// FallbackNSCold capture holds: the compile caches the default template
+// points at (TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR, VLLM_CACHE_ROOT,
+// CUDA_CACHE_PATH), and those engines keep under HOME whatever the env
+// says (DeepGEMM, TVM FFI, FlashInfer, sgl-kernel). Nothing else: HOME is
+// {cache}, and a capture seeds pods of other namespaces running the same
+// function version, so its dotfiles and credentials (.netrc, .ssh, the
+// Hugging Face token), the model and the Hugging Face cache stay out. A
+// template that moves a cache elsewhere captures less, never more.
+var nsColdAllowed = []string{
+	"cache/torchinductor",
+	"cache/.triton/cache",
+	"cache/.cache/vllm",
+	"cache/.nv/ComputeCache",
+	"cache/.cache/deep_gemm",
+	"cache/.cache/tvm-ffi",
+	"cache/.cache/flashinfer",
+	"cache/.cache/sgl_kernel",
+}
 
-// nsColdExcludes reports whether rel, a slash path relative to the
-// cachedir, is or is under an nsColdExcluded path.
-func nsColdExcludes(rel string) bool {
-	for _, p := range nsColdExcluded {
-		if rel == p || strings.HasPrefix(rel, p+"/") {
+// nsColdAllows reports whether a cold namespace capture holds rel, a
+// slash path relative to the cachedir: anything in an nsColdAllowed
+// subtree, and, when dir, a directory on the way to one (the cachedir
+// itself included), without its other contents.
+func nsColdAllows(rel string, dir bool) bool {
+	rel = path.Clean(rel)
+	if rel == "." {
+		return dir
+	}
+	for _, p := range nsColdAllowed {
+		if rel == p || strings.HasPrefix(rel, p+"/") || (dir && strings.HasPrefix(p, rel+"/")) {
 			return true
 		}
 	}
@@ -137,12 +160,13 @@ func nsColdExcludes(rel string) bool {
 }
 
 // cachedirLimitsFor are the limits of a capture of pod's rank: a
-// FallbackNSCold pod's leaves out the model and is capped; v1's are none.
+// FallbackNSCold pod's holds the compile caches only and is capped; v1's
+// are none.
 func cachedirLimitsFor(pod *corev1.Pod) cachedirLimits {
 	if pod.Annotations[webhook.FallbackReasonAnnotation] != webhook.FallbackNSCold {
 		return cachedirLimits{}
 	}
-	return cachedirLimits{exclude: true, maxBytes: nsColdMaxBytes}
+	return cachedirLimits{nsCold: true, maxBytes: nsColdMaxBytes}
 }
 
 // cachedirRankCapture returns the complete cachedir capture of rank
@@ -153,19 +177,20 @@ func (a *Agent) cachedirRankCapture(ctx context.Context, key string, ordinal int
 	return id, bytes, err
 }
 
-// cachedirRank is cachedirRankCapture with the record's owner
-// (cachedirOwnerKey).
+// cachedirRank is cachedirRankCapture with the rank's owner
+// (cachedirOwnerPrefix).
 func (a *Agent) cachedirRank(ctx context.Context, key string, ordinal int) (id string, bytes int64, owner string, err error) {
 	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
 	if err != nil {
 		return "", 0, "", err
 	}
 	n := strconv.Itoa(ordinal)
+	owner = rec.Data[cachedirOwnerPrefix+n]
 	if rec.Data["rank."+n] != cachedirComplete {
-		return "", 0, rec.Data[cachedirOwnerKey], nil
+		return "", 0, owner, nil
 	}
 	bytes, _ = strconv.ParseInt(rec.Data["bytes."+n], 10, 64)
-	return webhook.FallbackCaptureID(key, ordinal), bytes, rec.Data[cachedirOwnerKey], nil
+	return webhook.FallbackCaptureID(key, ordinal), bytes, owner, nil
 }
 
 // cachedirSeedFor is the webhook's seed lookup for a GPU pod namespace
@@ -739,9 +764,20 @@ type cachedirManifest struct {
 	Files []cachedirFile    `json:"files"`
 	Dirs  []string          `json:"dirs,omitempty"`
 	Links map[string]string `json:"links,omitempty"`
-	Bytes int64             `json:"bytes"`
-	Node  string            `json:"node,omitempty"`
-	At    time.Time         `json:"capturedAt"`
+	// Modes are the owner and mode of every entry of a FallbackNSCold
+	// capture, "." included: a fetch applies them, so the seed copies
+	// them as the engine left them (--keep-owners).
+	Modes map[string]cachedirMode `json:"modes,omitempty"`
+	Bytes int64                   `json:"bytes"`
+	Node  string                  `json:"node,omitempty"`
+	At    time.Time               `json:"capturedAt"`
+}
+
+// cachedirMode is an entry's owner and full mode in the pod's cachedir.
+type cachedirMode struct {
+	Mode uint32 `json:"mode"`
+	UID  int    `json:"uid"`
+	GID  int    `json:"gid"`
 }
 
 type cachedirFile struct {
@@ -753,7 +789,7 @@ type cachedirFile struct {
 // cachedir: it creates the record or takes the rank over when nobody
 // captured it or its capture went stale. False when another node holds or
 // completed it, or the rank is oversize. A non-empty owner is written on
-// the record (cachedirOwnerKey).
+// the rank (cachedirOwnerPrefix); a v1 claim clears it.
 func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time, owner string) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
@@ -761,7 +797,9 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
 		delete(d, "bytes."+n)
 		if owner != "" {
-			d[cachedirOwnerKey] = owner
+			d[cachedirOwnerPrefix+n] = owner
+		} else {
+			delete(d, cachedirOwnerPrefix+n)
 		}
 	}
 	d := map[string]string{}
@@ -825,6 +863,7 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 			delete(rec.Data, "rank."+n)
 			delete(rec.Data, "node."+n)
 			delete(rec.Data, "startedAt."+n)
+			delete(rec.Data, cachedirOwnerPrefix+n)
 		}
 		_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
 		return err
@@ -907,7 +946,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		return true, err
 	}
 	owner := ""
-	if lim.exclude {
+	if lim.nsCold {
 		owner = cachedirOwnerNSCold
 	}
 	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now(), owner)
@@ -966,8 +1005,8 @@ func treeSignature(root string) (string, error) {
 func treeSignatureOf(root string, lim cachedirLimits) (string, int64, error) {
 	var files, bytes, latest int64
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if lim.exclude {
-			if rel, rerr := filepath.Rel(root, p); rerr == nil && nsColdExcludes(filepath.ToSlash(rel)) {
+		if lim.nsCold {
+			if rel, rerr := filepath.Rel(root, p); rerr == nil && !nsColdAllows(filepath.ToSlash(rel), d != nil && d.IsDir()) {
 				if d != nil && d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -1005,6 +1044,9 @@ func treeSignatureOf(root string, lim cachedirLimits) (string, int64, error) {
 // rewrite rather than copy a torn tree. Under lim, the model is left out
 // and a copy past the cap stops, removes the capture and returns
 // errCachedirOversize with the bytes it reached.
+//
+// A FallbackNSCold capture (lim.nsCold) holds the nsColdAllowed subtrees
+// only, and records every entry's owner and mode in the manifest.
 func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
@@ -1019,8 +1061,11 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 	}
 	defer func() { _ = root.Close() }()
 	man := cachedirManifest{Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
+	if lim.nsCold {
+		man.Modes = map[string]cachedirMode{}
+	}
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if lim.exclude && nsColdExcludes(rel) {
+		if lim.nsCold && !nsColdAllows(rel, d != nil && d.IsDir()) {
 			if d != nil && d.IsDir() {
 				return fs.SkipDir
 			}
@@ -1058,7 +1103,7 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 				}
 				limit = lim.maxBytes - man.Bytes
 			}
-			n, err := copyConfinedFile(root, rel, dst, info, limit)
+			n, err := copyConfinedFile(root, rel, dst, info, limit, lim.nsCold)
 			if errors.Is(err, errCachedirOversize) {
 				man.Bytes += n
 				return err
@@ -1075,6 +1120,14 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 			return nil // sockets, fifos: nothing an engine reads back
 		}
 		keepOwner(dst, info)
+		if man.Modes != nil {
+			if st, ok := info.Sys().(*syscall.Stat_t); ok {
+				man.Modes[rel] = cachedirMode{Mode: st.Mode & 0o7777, UID: int(st.Uid), GID: int(st.Gid)}
+				// The full mode, setgid and sticky included, as a fetch
+				// gives it (keepOwner keeps the permission bits only).
+				_ = syscall.Chmod(dst, st.Mode&0o7777)
+			}
+		}
 		return nil
 	})
 	if errors.Is(err, errCachedirOversize) {
@@ -1100,14 +1153,30 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 // anything but a regular file, to dst; it returns the bytes copied, -1
 // when rel is no longer a regular file. With limit >= 0, a file that grew
 // past limit bytes stops the copy with errCachedirOversize.
-func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo, limit int64) (int64, error) {
-	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+//
+// With noLinks (a FallbackNSCold capture) no part of rel may be a
+// symbolic link when it is opened (openat2 RESOLVE_NO_SYMLINKS, so a link
+// swapped in after the walk read the entry fails the copy), and a file
+// with more than one hard link is skipped (-1): either could put HOME's
+// credentials under an allowlisted name.
+func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo, limit int64, noLinks bool) (int64, error) {
+	var in *os.File
+	var err error
+	if noLinks {
+		in, err = openNoLinks(root.Name(), rel)
+	} else {
+		in, err = root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	}
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = in.Close() }()
-	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() {
+	st, err := in.Stat()
+	if err != nil || !st.Mode().IsRegular() {
 		return -1, err
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); noLinks && (!ok || sys.Nlink != 1) {
+		return -1, nil
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
 	if err != nil {
@@ -1125,6 +1194,24 @@ func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo, limit in
 		err = errCachedirOversize
 	}
 	return n, err
+}
+
+// openNoLinks opens rel under dir for reading, without blocking, with no
+// symbolic link anywhere in rel and nothing outside dir.
+func openNoLinks(dir, rel string) (*os.File, error) {
+	d, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = unix.Close(d) }()
+	fd, err := unix.Openat2(d, rel, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("open %s without links: %w", rel, err)
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(dir, rel)), nil
 }
 
 // keepOwner gives dst the owner and mode src had; best effort, as the seed
@@ -1152,10 +1239,24 @@ func readCachedirManifest(dir string) (cachedirManifest, error) {
 // completeCachedirCapture checks capture dir against its manifest, and
 // makes the directories a fetch does not carry. Its links are the seed's
 // to make.
-func completeCachedirCapture(dir string) error {
+//
+// For a FallbackNSCold pod (lim.nsCold) the capture must hold nothing
+// outside nsColdAllowed, links and modes included, and must record its
+// entries' modes; a fetch gives every entry the owner and mode recorded,
+// so the seed (--keep-owners) copies none of them wider than the engine
+// left them.
+func completeCachedirCapture(dir string, lim cachedirLimits) error {
 	man, err := readCachedirManifest(dir)
 	if err != nil {
 		return err
+	}
+	// A manifest with modes is a cold namespace capture's, whichever pod
+	// fetches it: a later cold pod on this node is seeded from this copy.
+	cold := lim.nsCold || man.Modes != nil
+	if cold {
+		if err := nsColdManifestAllowed(man); err != nil {
+			return err
+		}
 	}
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	for _, f := range man.Files {
@@ -1177,6 +1278,70 @@ func completeCachedirCapture(dir string) error {
 			return err
 		}
 		if err := os.MkdirAll(p, 0o755); err != nil {
+			return err
+		}
+	}
+	if cold {
+		return applyCachedirModes(tree, man.Modes)
+	}
+	return nil
+}
+
+// nsColdManifestAllowed refuses a cold namespace capture's manifest that
+// names anything outside nsColdAllowed, or records no modes.
+func nsColdManifestAllowed(man cachedirManifest) error {
+	if man.Modes == nil {
+		return errors.New("a cold namespace capture without its entries' modes")
+	}
+	outside := func(what, rel string) error {
+		return fmt.Errorf("a cold namespace capture holds %s %q, outside its compile caches", what, rel)
+	}
+	for _, f := range man.Files {
+		if !nsColdAllows(f.Path, false) {
+			return outside("file", f.Path)
+		}
+	}
+	for _, d := range man.Dirs {
+		if !nsColdAllows(d, true) {
+			return outside("directory", d)
+		}
+	}
+	for rel := range man.Links {
+		if !nsColdAllows(rel, false) {
+			return outside("link", rel)
+		}
+	}
+	for rel := range man.Modes {
+		if !nsColdAllows(rel, true) {
+			return outside("mode of", rel)
+		}
+	}
+	return nil
+}
+
+// applyCachedirModes gives every entry of tree that modes names, tree
+// itself for ".", the owner and then the mode recorded (a chown clears
+// setuid and setgid). An entry that is missing or a link fails it.
+func applyCachedirModes(tree string, modes map[string]cachedirMode) error {
+	for rel, m := range modes {
+		p := tree
+		if path.Clean(rel) != "." {
+			var err error
+			if p, err = joinWithinRoot(tree, rel); err != nil {
+				return err
+			}
+		}
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s: a link where the capture has an entry", rel)
+		}
+		if err := os.Lchown(p, m.UID, m.GID); err != nil {
+			return err
+		}
+		if err := syscall.Chmod(p, m.Mode&0o7777); err != nil {
 			return err
 		}
 	}
@@ -1219,7 +1384,7 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 	}
 	go func() {
 		start := time.Now()
-		if err := c.a.fetchCachedirCapture(ctx, id); err != nil {
+		if err := c.a.fetchCachedirCapture(ctx, id, cachedirLimitsFor(pod)); err != nil {
 			log.WithError(err).Warn("CRIU fallback: cannot bring the capture to this node; the pod starts without it")
 			return
 		}
@@ -1229,11 +1394,11 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 
 // fetchCachedirCapture fetches capture id like a checkpoint, checks it
 // against its manifest and marks it ready.
-func (a *Agent) fetchCachedirCapture(ctx context.Context, id string) error {
+func (a *Agent) fetchCachedirCapture(ctx context.Context, id string, lim cachedirLimits) error {
 	if err := a.EnsureLocal(ctx, id); err != nil {
 		return err
 	}
-	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id), lim); err != nil {
 		return fmt.Errorf("the fetched capture is not whole: %w", err)
 	}
 	return a.markCachedirReady(id)

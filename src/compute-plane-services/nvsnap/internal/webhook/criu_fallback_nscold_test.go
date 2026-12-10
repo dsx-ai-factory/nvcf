@@ -125,6 +125,7 @@ func TestNSColdGPUPodGetsTheCachedir(t *testing.T) {
 			}
 		})
 	}
+	t.Run("offline model on a claim", checkOfflineModelFromPVC)
 }
 
 // R2: a CPU member of a cold namespace (etcd) is admitted exactly as

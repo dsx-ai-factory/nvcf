@@ -107,6 +107,18 @@ value `agent.captureMethod`; the chart passes it to the agent as
   cachedir capture watcher and no election (`internal/webhook/model_volume.go`
   `criuModelEnvPatches`; `internal/agent/criu_auto_restore.go` `criuIsDefault`
   gates the rest). The model volume, when enabled, still shares the model.
+  The exception is a pod that falls back (`nvsnap.io/fallback-reason`): a
+  configuration CRIU gave up on (v1 reasons), and a GPU pod namespace
+  capture admits cold although its function version has a record
+  (`ns-cold`). It gets the cachedir decoration, its rank's capture and a
+  seed (`internal/webhook/criu_fallback.go` `criuFallback`,
+  `internal/webhook/cachedir.go` `fallbackCacheDirPatches`,
+  `internal/agent/criu_fallback.go` `captureFallbackRank`). An `ns-cold`
+  capture holds only the compile-cache subtrees in `nsColdAllowed`, never
+  HOME's dotfiles, the model or the Hugging Face cache; at most
+  `nsColdMaxBytes` (16 GiB, a placeholder until measured) per rank; its
+  seed keeps every entry's owner and mode, and the pod's own env wins over
+  the template.
 
 | Condition | What runs | Enforcing code |
 |---|---|---|

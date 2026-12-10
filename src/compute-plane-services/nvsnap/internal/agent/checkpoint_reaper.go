@@ -163,10 +163,14 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 		if !gated && (!ok || recordUsable(g)) && (ok || !nsColdRecordKept(r.Data, now)) {
 			rv := r.ResourceVersion
 			err := cms.Delete(ctx, r.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
-			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			if err == nil || apierrors.IsNotFound(err) {
+				continue
+			}
+			// Not deleted (changed since the list, or the delete failed):
+			// the record stays, and so do the captures it names.
+			if !apierrors.IsConflict(err) {
 				a.log.WithError(err).WithField("record", r.Name).Warn("checkpoint reaper: cannot delete a cachedir record no configuration falls back to")
 			}
-			continue
 		}
 		for k, v := range r.Data {
 			if !strings.HasPrefix(k, "rank.") || v == "" {
@@ -199,16 +203,15 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 	return out, nil
 }
 
-// nsColdRecordKept reports a cold namespace's cachedir record whose newest
-// capture start is within idleRecordAge of now. An oversize rank keeps its
-// start, so it is not tried again until the record goes.
+// nsColdRecordKept reports a cachedir record with a cold namespace rank
+// (owner.<n>) whose capture started within idleRecordAge of now; a v1
+// rank's start does not count. An oversize rank keeps its start, so it is
+// not tried again until the record goes.
 func nsColdRecordKept(d map[string]string, now time.Time) bool {
-	if d[cachedirOwnerKey] != cachedirOwnerNSCold {
-		return false
-	}
 	var newest time.Time
 	for k, v := range d {
-		if !strings.HasPrefix(k, "startedAt.") {
+		n, ok := strings.CutPrefix(k, "startedAt.")
+		if !ok || d[cachedirOwnerPrefix+n] != cachedirOwnerNSCold {
 			continue
 		}
 		if t, err := time.Parse(time.RFC3339, v); err == nil && t.After(newest) {

@@ -42,9 +42,9 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 // coldTree is a cold namespace pod's cachedir: compile caches (14 bytes),
 // the model, and the Hugging Face cache under HOME.
 var coldTree = map[string]string{
-	"cache/triton/k.so":                      "kernel",
+	"cache/.triton/cache/k.so":               "kernel",
 	"cache/.cache/vllm/plan":                 "plan",
-	"cache/inductor/a.py":                    "code",
+	"cache/torchinductor/a.py":               "code",
 	"model/blobs/b1":                         "weights-weights-weights",
 	"cache/.cache/huggingface/hub/m/weights": "hf-weights-hf-weights",
 	"cache/.cache/huggingface/modules/x.py":  "mod",
@@ -106,7 +106,7 @@ func TestCachedirSeedFor(t *testing.T) {
 	if id, b, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 0); !ok || id != "" || b != 0 {
 		t.Fatalf("no record: %q %d %v", id, b, ok)
 	}
-	r := record(cachedirRecordName(key), map[string]string{"rank.0": "complete", "bytes.0": "7", "owner": "ns-cold"})
+	r := record(cachedirRecordName(key), map[string]string{"rank.0": "complete", "bytes.0": "7", "owner.0": "ns-cold"})
 	r.Namespace = a.criuFailedNamespace()
 	if _, err := cs.CoreV1().ConfigMaps(r.Namespace).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -147,13 +147,13 @@ func TestClaimCachedirRankOwner(t *testing.T) {
 	if ok, err := c.claimCachedirRank(ctx, "cold", 0, time.Now(), cachedirOwnerNSCold); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if d := getRecord(t, a, cachedirRecordName("cold")); d["owner"] != "ns-cold" || d["rank.0"] != "capturing" {
+	if d := getRecord(t, a, cachedirRecordName("cold")); d["owner.0"] != "ns-cold" || d["rank.0"] != "capturing" {
 		t.Fatalf("record %v", d)
 	}
 	if ok, err := c.claimCachedirRank(ctx, "v1", 0, time.Now(), ""); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if d := getRecord(t, a, cachedirRecordName("v1")); d["owner"] != "" {
+	if d := getRecord(t, a, cachedirRecordName("v1")); d["owner.0"] != "" {
 		t.Fatalf("a v1 claim wrote an owner: %v", d)
 	}
 }
@@ -188,7 +188,7 @@ func TestNSColdCaptureExcludesTheModel(t *testing.T) {
 	a := bundleAgent(t)
 	src := t.TempDir()
 	writeFiles(t, src, coldTree)
-	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("cold", 0), cachedirLimits{exclude: true, maxBytes: 1 << 20})
+	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("cold", 0), cachedirLimits{nsCold: true, maxBytes: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestNSColdCaptureExcludesTheModel(t *testing.T) {
 			t.Errorf("manifest lists directory %s", d)
 		}
 	}
-	_, cold, err := treeSignatureOf(src, cachedirLimits{exclude: true})
+	_, cold, err := treeSignatureOf(src, cachedirLimits{nsCold: true})
 	if err != nil || cold != coldTreeCacheBytes {
 		t.Errorf("signature of the cold tree: %d bytes %v", cold, err)
 	}
@@ -229,6 +229,7 @@ func TestNSColdCaptureExcludesTheModel(t *testing.T) {
 	if _, whole, _ := treeSignatureOf(src, cachedirLimits{}); whole != all {
 		t.Errorf("v1 signature %d bytes, want %d", whole, all)
 	}
+	t.Run("credentials stay out of a second namespace", checkColdSeedCarriesNoCredentials)
 }
 
 // R3, R4 wiring: a cold namespace pod's rank is captured without the
@@ -243,7 +244,7 @@ func TestCaptureFallbackRankNSCold(t *testing.T) {
 	}
 	key := fnKey(t, a)
 	d := getRecord(t, a, cachedirRecordName(key))
-	if d["rank.0"] != "complete" || d["owner"] != "ns-cold" || d["bytes.0"] != strconv.FormatInt(coldTreeCacheBytes, 10) {
+	if d["rank.0"] != "complete" || d["owner.0"] != "ns-cold" || d["bytes.0"] != strconv.FormatInt(coldTreeCacheBytes, 10) {
 		t.Fatalf("record %v", d)
 	}
 	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 0), webhook.FallbackCaptureTree, "model")); err == nil {
@@ -263,7 +264,7 @@ func TestNSColdOversizeBeforeTheClaim(t *testing.T) {
 	}
 	key := fnKey(t, a)
 	d := getRecord(t, a, cachedirRecordName(key))
-	if d["rank.0"] != "oversize" || d["bytes.0"] != strconv.FormatInt(coldTreeCacheBytes, 10) || d["owner"] != "ns-cold" || d["startedAt.0"] == "" {
+	if d["rank.0"] != "oversize" || d["bytes.0"] != strconv.FormatInt(coldTreeCacheBytes, 10) || d["owner.0"] != "ns-cold" || d["startedAt.0"] == "" {
 		t.Fatalf("record %v", d)
 	}
 	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 0))); err == nil {
@@ -279,7 +280,7 @@ func TestNSColdOversizeDuringTheCopy(t *testing.T) {
 	pods := fastCapture(t, 64)
 	pod, vol := stampedPod(t, pods, "uid-grow", 0, webhook.FallbackNSCold, coldTree)
 	cs.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
-		writeFiles(t, vol, map[string]string{"cache/zz/late.bin": strings.Repeat("x", 100)})
+		writeFiles(t, vol, map[string]string{"cache/torchinductor/zz/late.bin": strings.Repeat("x", 100)})
 		return false, nil, nil
 	})
 	if again, err := c.captureFallbackRank(context.Background(), pod); again {
@@ -354,7 +355,7 @@ func TestV1CaptureHasNoCap(t *testing.T) {
 	}
 	key := fnKey(t, a)
 	d := getRecord(t, a, cachedirRecordName(key))
-	if d["rank.0"] != "complete" || d["owner"] != "" {
+	if d["rank.0"] != "complete" || d["owner.0"] != "" {
 		t.Fatalf("record %v", d)
 	}
 	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 0), webhook.FallbackCaptureTree, "model", "blobs", "b1")); err != nil {
@@ -432,11 +433,11 @@ func TestReaperKeepsNSColdRecordsForAWeek(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	ctx := context.Background()
 	for _, r := range []*corev1.ConfigMap{
-		cachedirRecord("young", map[string]string{"owner": "ns-cold", "rank.0": "complete", "startedAt.0": ago(6 * 24 * time.Hour)}),
-		cachedirRecord("mixed", map[string]string{"owner": "ns-cold", "rank.0": "complete", "startedAt.0": ago(30 * 24 * time.Hour),
-			"rank.1": "oversize", "startedAt.1": ago(time.Hour)}),
-		cachedirRecord("old", map[string]string{"owner": "ns-cold", "rank.0": "complete", "startedAt.0": ago(8 * 24 * time.Hour)}),
-		cachedirRecord("undated", map[string]string{"owner": "ns-cold", "rank.0": "complete"}),
+		cachedirRecord("young", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "startedAt.0": ago(6 * 24 * time.Hour)}),
+		cachedirRecord("mixed", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "startedAt.0": ago(30 * 24 * time.Hour),
+			"owner.1": "ns-cold", "rank.1": "oversize", "startedAt.1": ago(time.Hour)}),
+		cachedirRecord("old", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "startedAt.0": ago(8 * 24 * time.Hour)}),
+		cachedirRecord("undated", map[string]string{"owner.0": "ns-cold", "rank.0": "complete"}),
 		cachedirRecord("v1-orphan", map[string]string{"rank.0": "complete", "startedAt.0": ago(time.Hour)}),
 	} {
 		if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, r, metav1.CreateOptions{}); err != nil {
@@ -518,7 +519,7 @@ func TestRetireForDiskFreesNSColdCapturesFirst(t *testing.T) {
 	}
 	kc := fake.NewSimpleClientset(
 		diskTestRecord("oldest", map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "ck-oldest", "startedAt": ago(72 * time.Hour)}),
-		cachedirRecord("cold", map[string]string{"owner": "ns-cold",
+		cachedirRecord("cold", map[string]string{"owner.0": "ns-cold", "owner.1": "ns-cold", "owner.2": "ns-cold",
 			"rank.0": "complete", "node.0": "n1", "startedAt.0": ago(time.Hour),
 			"rank.1": "complete", "node.1": "other", "startedAt.1": ago(time.Hour),
 			"rank.2": "complete", "node.2": "n1", "startedAt.2": ago(time.Hour)}),
@@ -562,8 +563,8 @@ func TestCachedirSeedForSkipsV1AndOversizeCaptures(t *testing.T) {
 		seed bool
 	}{
 		{"v1 capture", map[string]string{"rank.0": "complete", "bytes.0": "7"}, false},
-		{"past the cap", map[string]string{"owner": "ns-cold", "rank.0": "complete", "bytes.0": strconv.FormatInt(nsColdMaxBytes+1, 10)}, false},
-		{"cold namespace capture", map[string]string{"owner": "ns-cold", "rank.0": "complete", "bytes.0": "7"}, true},
+		{"past the cap", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": strconv.FormatInt(nsColdMaxBytes+1, 10)}, false},
+		{"cold namespace capture", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": "7"}, true},
 	} {
 		r := record(cachedirRecordName(key), tc.data)
 		r.Namespace = a.criuFailedNamespace()
@@ -576,6 +577,7 @@ func TestCachedirSeedForSkipsV1AndOversizeCaptures(t *testing.T) {
 			t.Errorf("%s: seeded from %q (ok %v), want seeded %v", tc.name, id, ok, tc.seed)
 		}
 	}
+	t.Run("mixed ranks", checkMixedRanksSeedOnlyTheColdRank)
 }
 
 // Review finding 6: a capture whose rank changed since the records were
@@ -586,8 +588,8 @@ func TestRetireForDiskKeepsARankChangedSinceTheList(t *testing.T) {
 	started := now.Add(-time.Hour).UTC().Format(time.RFC3339)
 	id := webhook.FallbackCaptureID("cold", 0)
 	writeFiles(t, filepath.Join(dir, id, webhook.FallbackCaptureTree), map[string]string{"cache/k.bin": strings.Repeat("x", 1<<20)})
-	listed := *cachedirRecord("cold", map[string]string{"owner": "ns-cold", "rank.0": "complete", "node.0": "n1", "startedAt.0": started})
-	kc := fake.NewSimpleClientset(cachedirRecord("cold", map[string]string{"owner": "ns-cold", "rank.0": "capturing", "node.0": "n1",
+	listed := *cachedirRecord("cold", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n1", "startedAt.0": started})
+	kc := fake.NewSimpleClientset(cachedirRecord("cold", map[string]string{"owner.0": "ns-cold", "rank.0": "capturing", "node.0": "n1",
 		"startedAt.0": now.UTC().Format(time.RFC3339)}))
 	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)}
 	h.install(t)
@@ -616,11 +618,11 @@ func TestCopyConfinedFileStopsPastTheLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n, err := copyConfinedFile(root, "f", filepath.Join(t.TempDir(), "f"), info, 10)
+	n, err := copyConfinedFile(root, "f", filepath.Join(t.TempDir(), "f"), info, 10, false)
 	if !errors.Is(err, errCachedirOversize) || n != 11 {
 		t.Fatalf("copied %d: %v", n, err)
 	}
-	if n, err := copyConfinedFile(root, "f", filepath.Join(t.TempDir(), "f"), info, -1); err != nil || n != 100 {
+	if n, err := copyConfinedFile(root, "f", filepath.Join(t.TempDir(), "f"), info, -1, false); err != nil || n != 100 {
 		t.Fatalf("no limit: copied %d: %v", n, err)
 	}
 }

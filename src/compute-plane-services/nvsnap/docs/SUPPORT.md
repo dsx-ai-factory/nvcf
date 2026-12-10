@@ -41,7 +41,7 @@ caches are captured, and the engine starts again with them.
 | ModelExpress | Not tested; refused in the same pod as NIXL | |
 | NCCL over InfiniBand or RoCE | On request | `webhook.gpushareIBV`, or `nvsnap.io/gpushare-ibv: "true"` per pod |
 | Any configuration checkpoint/restore cannot serve (a failed capture or restore, an engine that does not start under gpushare, drivers too old) | Works: falls back to cachedir, with the limits below | nothing |
-| A GPU pod of a namespace-captured function that starts cold although its function version has a capture (refused, blocked, no restore session, left out of a restore elsewhere) | Falls back to cachedir (`fallback-reason=ns-cold`): compile caches only, under a per-rank cap (16 GiB until measured); the model downloads again. CPU members start as before | nothing |
+| A GPU pod of a namespace-captured function that starts cold although its function version has a capture (refused, blocked, no restore session, left out of a restore elsewhere) | Falls back to cachedir (`fallback-reason=ns-cold`): the known compile-cache subtrees only (`nsColdAllowed`; no HOME dotfiles or credentials), under a per-rank cap (16 GiB until measured), seeded with owners and modes kept; env the pod sets itself wins; the model downloads again. CPU members start as before | nothing |
 
 A StatefulSet of Dynamo workers with no multi-node flag is not one engine: each replica is its own instance.
 
