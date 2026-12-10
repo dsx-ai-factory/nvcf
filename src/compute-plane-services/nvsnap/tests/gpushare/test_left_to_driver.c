@@ -101,31 +101,36 @@ static int fail_with_log(const char *log, const char *what, const char *line)
     return 1;
 }
 
-/* After a failed suspend or resume the child may stay frozen, and the
- * tool's holder waits for a signal forever: end both and reap the child.
- * The holder pid comes from the tool's state file for this child. A pidfd
- * pins that process first; it is killed through the pidfd only if, once
- * pinned, it is still the tool and the state file still names it, so a
- * pid recycled before or during the check is never signalled. */
-static void end_child(pid_t pid, const char *tool)
+/* The holder the tool's "suspend" just started for this child: a pidfd,
+ * taken right after that suspend succeeded, of the pid in the tool's state
+ * file for this child, kept only if that process is the tool. The child is
+ * alive and the file was written by this suspend (the tool refuses a
+ * suspend while one exists), so it is not a stale file or a recycled pid;
+ * the pidfd keeps it that way until it is used. -1 for none. */
+static int holder_pidfd(pid_t pid, const char *tool)
 {
     char p[128], cl[512] = "";
-    int h = 0, h2 = 0;
+    int h = 0;
     snprintf(p, sizeof(p), "/tmp/nvsnap-gpu-suspend/%d.holder", (int)pid);
     FILE *f = fopen(p, "r");
     if (f) { if (fscanf(f, "%d", &h) != 1) h = 0; fclose(f); }
     int pfd = h > 0 ? (int)syscall(SYS_pidfd_open, h, 0) : -1;
-    if (pfd >= 0) {
-        char cp[64];
-        snprintf(cp, sizeof(cp), "/proc/%d/cmdline", h);
-        FILE *c = fopen(cp, "r");
-        size_t k = c ? fread(cl, 1, sizeof(cl) - 1, c) : 0;
-        if (c) fclose(c);
-        cl[k] = 0;
-        if ((f = fopen(p, "r"))) { if (fscanf(f, "%d", &h2) != 1) h2 = 0; fclose(f); }
-        if (!strcmp(cl, tool) && h2 == h) syscall(SYS_pidfd_send_signal, pfd, SIGKILL, NULL, 0);
-        close(pfd);
-    }
+    if (pfd < 0) return -1;
+    snprintf(p, sizeof(p), "/proc/%d/cmdline", h);
+    FILE *c = fopen(p, "r");
+    size_t k = c ? fread(cl, 1, sizeof(cl) - 1, c) : 0;
+    if (c) fclose(c);
+    cl[k] = 0;
+    if (strcmp(cl, tool)) { close(pfd); return -1; }
+    return pfd;
+}
+
+/* After a failed suspend or resume the child may stay frozen, and the
+ * tool's holder (hfd, from holder_pidfd; -1 for none) waits for a signal
+ * forever: end both and reap the child. */
+static void end_child(pid_t pid, int hfd)
+{
+    if (hfd >= 0) syscall(SYS_pidfd_send_signal, hfd, SIGKILL, NULL, 0), close(hfd);
     kill(pid, SIGKILL);
     waitpid(pid, NULL, 0);
 }
@@ -155,11 +160,18 @@ int main(int argc, char **argv)
         waitpid(pid, NULL, 0);  /* it closed its stdout: exited, or about to */
         return fail_with_log(log, "child not ready: ", line);
     }
-    snprintf(cmd, sizeof(cmd), "%s suspend %d && %s resume %d", argv[1], pid, argv[1], pid);
+    snprintf(cmd, sizeof(cmd), "%s suspend %d", argv[1], pid);
     if (system(cmd)) {
-        end_child(pid, argv[1]);
+        end_child(pid, -1);  /* the tool rolled back: no holder */
         return fail_with_log(log, cmd, "");
     }
+    int hfd = holder_pidfd(pid, argv[1]);
+    snprintf(cmd, sizeof(cmd), "%s resume %d", argv[1], pid);
+    if (system(cmd)) {
+        end_child(pid, hfd);
+        return fail_with_log(log, cmd, "");
+    }
+    if (hfd >= 0) close(hfd);
     if (write(in[1], "go\n", 3) != 3 || !fgets(line, sizeof(line), co)) return 1;
     int st, fail = strcmp(line, "data ok\n") != 0;
     if (fail) fprintf(stderr, "FAIL: child: %s", line);
