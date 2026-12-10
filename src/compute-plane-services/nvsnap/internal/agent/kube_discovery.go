@@ -93,6 +93,24 @@ func isKubeRegistrationKey(k string) bool {
 // unmeasured, chosen to ride out an API server's brief unavailability.
 var registrationRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, 30 * time.Second}
 
+// registrationAttemptTimeout bounds one attempt of that write, a create
+// and, for an object written already, a get and an update: three API
+// round trips of a few KiB, each normally milliseconds. Its callers'
+// contexts carry no deadline (the restore ran; the write must not end with
+// it) and the clients set no request timeout, so without it one call to an
+// API server that does not answer holds the restore, and the pod's mark or
+// disposal, forever. 10s abandons such a call with room for a second
+// attempt inside registrationRetry.total. Unmeasured.
+var registrationAttemptTimeout = 10 * time.Second
+
+// registrationCleanupTimeout bounds deleteRegistrations: one list of the
+// namespace's DynamoWorkerMetadata and a delete for each object a pod owns
+// (a rank owns a few). Its callers run it on the way to disposing of a
+// pod, with contexts that carry no deadline; a removal that does not
+// finish in time is left to the garbage collector, which removes the
+// objects with their pod. 30s, as registrationRetry.total. Unmeasured.
+var registrationCleanupTimeout = 30 * time.Second
+
 // kubeRegistrationBudget bounds the registrations one capture keeps in
 // its group record, which shares a ConfigMap's 1 MiB with the rest of
 // the record. A Dynamo worker's object is a few KiB (its model card).
@@ -307,7 +325,9 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 	var last error
 	for _, r := range regs {
 		err := retryUntil(ctx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
-			err := a.applyRegistration(ctx, r.pod, r.name, r.controller, r.spec)
+			actx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+			defer cancel()
+			err := a.applyRegistration(actx, r.pod, r.name, r.controller, r.spec)
 			return err == nil, err
 		})
 		if err != nil {
@@ -324,7 +344,7 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 			continue
 		}
 		done[r.pod.UID] = true
-		if derr := a.deleteRegistrations(context.WithoutCancel(ctx), r.pod.Namespace, r.pod.UID); derr != nil {
+		if derr := a.deleteRegistrations(ctx, r.pod.Namespace, r.pod.UID); derr != nil {
 			a.log.WithError(derr).WithField("pod", r.pod.Namespace+"/"+r.pod.Name).Warn("CRIU restore: cannot remove a restored rank's registration; it goes with its pod")
 		}
 	}
@@ -654,10 +674,16 @@ func (a *Agent) ownerLive(ctx context.Context, p *corev1.Pod, ns string, refs []
 // owns in ns: a placeholder that starts cold in place registers anew, and
 // the restored registration (the capture's instance IDs at its address)
 // must not route to it meanwhile.
+//
+// Bounded by registrationCleanupTimeout, apart from ctx's cancellation: a
+// removal on the way to disposing of a pod runs though the work that
+// called it was cancelled, and does not hold the disposal.
 func (a *Agent) deleteRegistrations(ctx context.Context, ns string, uid types.UID) error {
 	if a.dynClient == nil {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), registrationCleanupTimeout)
+	defer cancel()
 	api := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(ns)
 	list, err := api.List(ctx, metav1.ListOptions{})
 	if err != nil {

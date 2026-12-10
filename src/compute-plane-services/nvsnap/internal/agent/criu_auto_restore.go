@@ -334,12 +334,14 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
 		c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, time.Since(t0), log)
 		c.recordLoneRestore(ctx, ns, pod, id, container, log)
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)
+		// The group record before the mark, which ends every retry: an
+		// agent that stops between them retries and names the pod there.
 		took, now := time.Since(t0), time.Now()
 		record(func(d map[string]string) bool {
 			changed := recordRestored(d, id, string(uid)+"/"+container)
 			return recordRestoreHistory(d, id, now, took, uid) || changed
 		})
+		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)
 		return
 	}
 	if ctx.Err() != nil {
@@ -355,11 +357,19 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// death and removes its route (restored_watch.go). A record that
 		// exists is the earlier agent's, kept as it is. The restore's
 		// duration is not known: none is observed.
-		if _, recorded := c.restoredRecordOf(uid); !recorded {
+		rec, recorded := c.restoredRecordOf(uid)
+		if !recorded {
 			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, 0, log)
 			if rerr := c.recordRestore(uid, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}); rerr != nil {
 				log.WithError(rerr).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
 			}
+		}
+		// The group record names the pod whether or not the node's record
+		// exists: an agent that stopped after it wrote that record and
+		// before the group record leaves the capture unverified otherwise
+		// (restored_verify.go). Not for a restore recorded failed: its
+		// engine died, and it does not verify the capture.
+		if !rec.Failed {
 			record(func(d map[string]string) bool { return recordRestored(d, id, string(uid)+"/"+container) })
 		}
 		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)

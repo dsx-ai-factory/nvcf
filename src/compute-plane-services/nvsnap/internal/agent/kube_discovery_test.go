@@ -13,6 +13,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
@@ -579,17 +581,23 @@ func TestWriteRegistrationsAfterRestoreKeyOnly(t *testing.T) {
 }
 
 // A write after the restore that keeps failing is an error, and what it
-// wrote is removed so no frontend routes to part of the instance.
+// wrote is removed so no frontend routes to part of the instance. The
+// write is retried: the test ends the retries by cancelling its context on
+// the third failed write, not by a time budget, so the count it asserts
+// does not depend on how fast the test runs.
 func TestWriteRestoredRegistrationsFailsClosed(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	old := registrationRetry
-	registrationRetry.first, registrationRetry.most, registrationRetry.total = time.Millisecond, time.Millisecond, 5*time.Millisecond
+	registrationRetry.first, registrationRetry.most, registrationRetry.total = time.Nanosecond, time.Nanosecond, time.Hour
 	defer func() { registrationRetry = old }()
 	dyn := fakeDyn()
-	creates := 0
+	failed := 0
 	dyn.PrependReactor("create", "dynamoworkermetadatas", func(act k8stesting.Action) (bool, runtime.Object, error) {
-		creates++
 		if act.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).GetName() == "w-b" {
+			if failed++; failed == 3 {
+				cancel()
+			}
 			return true, nil, errors.New("apiserver unavailable")
 		}
 		return false, nil, nil
@@ -601,10 +609,126 @@ func TestWriteRestoredRegistrationsFailsClosed(t *testing.T) {
 	if err == nil {
 		t.Fatal("a failed write after the restore passed")
 	}
-	if creates < 3 {
-		t.Errorf("creates = %d, want the failing write retried", creates)
+	if failed < 3 {
+		t.Errorf("the failing write ran %d times, want it retried", failed)
 	}
-	if l, _ := dyn.Resource(dynamoWorkerMetadata).Namespace("b").List(ctx, metav1.ListOptions{}); len(l.Items) != 0 {
+	if l, _ := dyn.Resource(dynamoWorkerMetadata).Namespace("b").List(context.Background(), metav1.ListOptions{}); len(l.Items) != 0 {
+		t.Errorf("%d registrations left after the failure; want none", len(l.Items))
+	}
+}
+
+// deadlineDyn is a dynamic client whose calls record whether their context
+// has a deadline. A create of stall waits for its context to end, as a
+// call to an API server that does not answer: with no deadline it would
+// never return, so it fails at once instead and is recorded as unbounded.
+type deadlineDyn struct {
+	dynamic.Interface
+	stall     string
+	mu        sync.Mutex
+	unbounded []string
+	creates   int
+	onCreate  func(int)
+}
+
+func (d *deadlineDyn) Resource(r schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return deadlineNSResource{d.Interface.Resource(r), d}
+}
+
+type deadlineNSResource struct {
+	dynamic.NamespaceableResourceInterface
+	d *deadlineDyn
+}
+
+func (r deadlineNSResource) Namespace(ns string) dynamic.ResourceInterface {
+	return deadlineResource{r.NamespaceableResourceInterface.Namespace(ns), r.d}
+}
+
+type deadlineResource struct {
+	dynamic.ResourceInterface
+	d *deadlineDyn
+}
+
+func (r deadlineResource) bounded(ctx context.Context, call string) bool {
+	if _, ok := ctx.Deadline(); ok {
+		return true
+	}
+	r.d.mu.Lock()
+	defer r.d.mu.Unlock()
+	r.d.unbounded = append(r.d.unbounded, call)
+	return false
+}
+
+func (r deadlineResource) Create(ctx context.Context, obj *unstructured.Unstructured, o metav1.CreateOptions, sub ...string) (*unstructured.Unstructured, error) {
+	r.d.mu.Lock()
+	r.d.creates++
+	n := r.d.creates
+	r.d.mu.Unlock()
+	if r.d.onCreate != nil {
+		r.d.onCreate(n)
+	}
+	if !r.bounded(ctx, "create "+obj.GetName()) {
+		return nil, errors.New("unbounded call")
+	}
+	if obj.GetName() == r.d.stall {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return r.ResourceInterface.Create(ctx, obj, o, sub...)
+}
+
+func (r deadlineResource) Get(ctx context.Context, name string, o metav1.GetOptions, sub ...string) (*unstructured.Unstructured, error) {
+	r.bounded(ctx, "get "+name)
+	return r.ResourceInterface.Get(ctx, name, o, sub...)
+}
+
+func (r deadlineResource) Update(ctx context.Context, obj *unstructured.Unstructured, o metav1.UpdateOptions, sub ...string) (*unstructured.Unstructured, error) {
+	r.bounded(ctx, "update "+obj.GetName())
+	return r.ResourceInterface.Update(ctx, obj, o, sub...)
+}
+
+func (r deadlineResource) List(ctx context.Context, o metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	r.bounded(ctx, "list")
+	return r.ResourceInterface.List(ctx, o)
+}
+
+func (r deadlineResource) Delete(ctx context.Context, name string, o metav1.DeleteOptions, sub ...string) error {
+	r.bounded(ctx, "delete "+name)
+	return r.ResourceInterface.Delete(ctx, name, o, sub...)
+}
+
+// Every API call that publishes a restored rank's registrations, or removes
+// them when that fails, has a deadline, though its callers pass a context
+// without one (context.WithoutCancel; here a context that is cancelled but
+// has no deadline): a call to an API server that does
+// not answer returns, and the restore goes on to mark or dispose of the
+// pod. The stalled create returns when its own deadline passes; the test
+// ends the retries by cancelling its context on the fourth create, and the
+// removal, bounded apart from that context, still runs.
+func TestWriteRestoredRegistrationsBoundsEveryCall(t *testing.T) {
+	old, oldAttempt := registrationRetry, registrationAttemptTimeout
+	registrationRetry.first, registrationRetry.most, registrationRetry.total = time.Nanosecond, time.Nanosecond, time.Hour
+	registrationAttemptTimeout = time.Millisecond
+	defer func() { registrationRetry, registrationAttemptTimeout = old, oldAttempt }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dyn := &deadlineDyn{Interface: fakeDyn(), stall: "w-b"}
+	// The fourth create is the third of w-b, after w's.
+	dyn.onCreate = func(n int) {
+		if n == 4 {
+			cancel()
+		}
+	}
+	ph := containerModeRank("b", "w", "u", "10.0.1.5")
+	spec := workerSpec("10.0.1.5")
+	regs := []pendingRegistration{{pod: ph, name: "w", controller: true, spec: spec}, {pod: ph, name: "w-b", spec: spec}}
+	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(ctx, regs)
+	if err == nil {
+		t.Fatal("a stalled write after the restore passed")
+	}
+	if len(dyn.unbounded) != 0 {
+		t.Errorf("API calls with no deadline: %v", dyn.unbounded)
+	}
+	if l, _ := dyn.Interface.Resource(dynamoWorkerMetadata).Namespace("b").List(context.Background(), metav1.ListOptions{}); len(l.Items) != 0 {
 		t.Errorf("%d registrations left after the failure; want none", len(l.Items))
 	}
 }
@@ -688,6 +812,11 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 				if rec, ok := a.criuRestorer().restoredRecordOf("u1"); !ok || rec.Checkpoint != "abc__20261008-101010" || rec.Container != "main" {
 					t.Errorf("restore record = %+v, %v; want this restore recorded", rec, ok)
 				}
+				// The restored-pod watch owns the pod: what it reads to act
+				// on the engine's death (restored_watch.go).
+				if ref, ok, err := a.criuRestorer().restoredBy(ctx, p); err != nil || !ok || ref.container != "main" {
+					t.Errorf("restoredBy = %+v, %v, %v; want the watch to own the restored pod", ref, ok, err)
+				}
 				cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 				if got := cm.Data[groupRestoredPodsKey]; got != "u1/main" {
 					t.Errorf("group record names restored pods %q, want u1/main", got)
@@ -720,6 +849,72 @@ func TestCRIUAutoRestore_RetryKeepsAnExistingRestoreRecord(t *testing.T) {
 	c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
 	if got, ok := c.restoredRecordOf("u1"); !ok || !got.Failed {
 		t.Errorf("record = %+v, %v; want the existing record kept", got, ok)
+	}
+}
+
+// An agent that restarted after it wrote a restore's node record and before
+// it wrote the group record: the retry finds the pod restored and its
+// record present, and still names the pod in the group record, which
+// restored-pod verification reads (restored_verify.go); the node record is
+// kept as it is. On either try the group record names the pod before the
+// pod is marked restored, which ends every retry.
+func TestCRIUAutoRestore_GroupRecordBeforeMark(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		restore error
+		local   bool
+	}{
+		{"restored", nil, false},
+		{"retry with the node record written", fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder), true},
+		{"retry with no record", fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
+				Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main", webhook.CRIUGroupAnnotation: "k1"}},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+			data := map[string]string{"state": criuGroupStateVerifying, "size": "1", "checkpoint.0": "abc__20261008-101010"}
+			kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
+			namedAtMark := "unmarked"
+			kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				// The tracker, not the client: a reactor runs under the
+				// client's lock.
+				o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", criuGroupConfigMapName("k1"))
+				if err == nil {
+					namedAtMark = o.(*corev1.ConfigMap).Data[groupRestoredPodsKey]
+				}
+				return false, nil, nil
+			})
+			a := &Agent{kubeClient: kc, log: logrus.New()}
+			a.config.CheckpointDir = t.TempDir()
+			c := a.criuRestorer()
+			want := restoreRecord{Checkpoint: "abc__20261008-101010", Container: "main", Namespace: "sr-1", Pod: "fn-0", At: time.Unix(1, 0).UTC()}
+			if tc.local {
+				if err := c.recordRestore("u1", want); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prev := restoreForRequest
+			restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+				return &RestoreResult{}, tc.restore
+			}
+			t.Cleanup(func() { restoreForRequest = prev })
+
+			c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "k1", false)
+
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if got := cm.Data[groupRestoredPodsKey]; got != "u1/main" {
+				t.Errorf("group record names restored pods %q, want u1/main: the capture is never verified", got)
+			}
+			if namedAtMark != "u1/main" {
+				t.Errorf("group record named %q when the pod was marked restored, want u1/main", namedAtMark)
+			}
+			if tc.local {
+				if got, ok := c.restoredRecordOf("u1"); !ok || !got.At.Equal(want.At) {
+					t.Errorf("node record = %+v, %v; want the earlier agent's kept", got, ok)
+				}
+			}
+		})
 	}
 }
 
