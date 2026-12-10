@@ -5,6 +5,7 @@ package webhook
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -188,5 +189,26 @@ func TestNSColdSeedWaitsForItsGeneration(t *testing.T) {
 	}
 	if got := b2.admit(t, nsShapes[0].pods("sr-b", "2")[0]); initNamed(got, fallbackSeedInit) != nil || got.Annotations[FallbackCaptureAnnotation] != "" {
 		t.Errorf("seeded from a capture with no valid generation: %v", got.Annotations)
+	}
+}
+
+// CodeRabbit (#4140): a template that moves a compile cache elsewhere
+// under {cache} (TORCHINDUCTOR_CACHE_DIR={cache}/custom) is not given to a
+// cold namespace pod: its capture holds only the four allowlisted
+// subtrees, so later pods could never reuse what it compiled there.
+func TestNSColdEnvOnlyAtTheCapturedSubtrees(t *testing.T) {
+	b := nsColdBed(t)
+	withSeed(b, 1<<20, true, true)
+	tmpl := filepath.Join(t.TempDir(), "env")
+	if err := os.WriteFile(tmpl, []byte("TORCHINDUCTOR_CACHE_DIR={cache}/custom\nTRITON_CACHE_DIR={cache}/.triton/cache\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b.m.CacheEnvFile = tmpl
+	env := fbEnv(b.admit(t, nsShapes[0].pods("sr-b", "2")[0]).Spec.Containers[0])
+	if v, ok := env["TORCHINDUCTOR_CACHE_DIR"]; ok {
+		t.Errorf("TORCHINDUCTOR_CACHE_DIR=%q, outside the captured subtrees", v)
+	}
+	if env["TRITON_CACHE_DIR"] != "/opt/nvsnap/cache/.triton/cache" {
+		t.Errorf("TRITON_CACHE_DIR at its captured subtree not set: %v", env)
 	}
 }

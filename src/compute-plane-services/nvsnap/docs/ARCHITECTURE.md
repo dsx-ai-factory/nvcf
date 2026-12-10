@@ -116,7 +116,7 @@ value `agent.captureMethod`; the chart passes it to the agent as
   `internal/agent/criu_fallback.go` `captureFallbackRank`). An `ns-cold`
   pod gets only the pure compile-cache variables (`nsColdEnv`:
   `TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, `VLLM_CACHE_ROOT`,
-  `CUDA_CACHE_PATH`), never `HOME`, `HF_HOME`, `NIM_CACHE_PATH` or another
+  `CUDA_CACHE_PATH`), each only at the subtree its capture holds, never `HOME`, `HF_HOME`, `NIM_CACHE_PATH` or another
   model or data path, which the webhook cannot see in the image's ENV; a
   name the pod sets itself is not added. Its capture holds only the
   matching subtrees (`nsColdAllowed`), at most `nsColdMaxBytes` (16 GiB, a

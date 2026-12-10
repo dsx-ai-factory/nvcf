@@ -273,11 +273,15 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 // image may set HF_HOME=/weights for an offline model), so those are
 // never set. Switches (VLLM_ENABLE_STARTUP_PLAN) change behaviour and are
 // not set either.
-var nsColdEnv = map[string]bool{
-	"TORCHINDUCTOR_CACHE_DIR": true,
-	"TRITON_CACHE_DIR":        true,
-	"VLLM_CACHE_ROOT":         true,
-	"CUDA_CACHE_PATH":         true,
+//
+// Each is set only at its subtree of the cachedir, the one a cold
+// namespace capture holds (the agent's nsColdAllowed): elsewhere, what
+// the engine compiled would never be captured for the next pod.
+var nsColdEnv = map[string]string{
+	"TORCHINDUCTOR_CACHE_DIR": "cache/torchinductor",
+	"TRITON_CACHE_DIR":        "cache/.triton/cache",
+	"VLLM_CACHE_ROOT":         "cache/.cache/vllm",
+	"CUDA_CACHE_PATH":         "cache/.nv/ComputeCache",
 }
 
 // cacheDirPatchesAt is cacheDirPatches into container ci. For a
@@ -348,7 +352,7 @@ func (m *Mutator) cacheDirPatchesAt(pod *corev1.Pod, ci int, nsCold bool) []Patc
 		Value: corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir},
 	})
 	for _, e := range envs {
-		if nsCold && (!nsColdEnv[e.Name] || !strings.HasPrefix(e.Value, m.CacheDir+"/cache/") || hasEnv(&main, e.Name)) {
+		if sub, ok := nsColdEnv[e.Name]; nsCold && (!ok || e.Value != m.CacheDir+"/"+sub || hasEnv(&main, e.Name)) {
 			continue
 		}
 		patches = append(patches, appendEnv(ci, e))

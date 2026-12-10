@@ -285,7 +285,10 @@ agent:
   # placeholders ({cache}=<podCacheDir>/cache, {model}=<podCacheDir>/model).
   # Restore replays the env stamped in each capture's manifest (the SoT),
   # so edits only affect FUTURE captures. Mirrors the agent's built-in
-  # default; an unreadable/empty file falls back to that default.
+  # default; an unreadable/empty file falls back to that default. A cold
+  # namespace pod (fallback-reason ns-cold) gets only the four compile-cache
+  # names, each only at the path shown here: its capture holds those
+  # subtrees alone.
   cacheEnvTemplate: |
     HOME={cache}
     TORCHINDUCTOR_CACHE_DIR={cache}/torchinductor
