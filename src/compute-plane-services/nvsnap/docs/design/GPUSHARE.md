@@ -729,6 +729,9 @@ rollback.
   does not fit, `suspend` exits non-zero with `refused: the checkpoint would
   copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
   released` (`... kept in host memory by release (no --store)` without one).
+  Without `--store`, the host (`HOST_NUMA`) allocations `release` saves
+  count too: it copies them into host memory before freeing them, and NVML
+  does not count them as held (`plan` reports them as its second number).
   A process too busy to answer `plan` makes the attempt a busy quiesce: it
   is made again (voting `busy` meanwhile), never followed by `release`.
   With `--fabric-map`, of any size, it first votes `busy`, so no `go` can
