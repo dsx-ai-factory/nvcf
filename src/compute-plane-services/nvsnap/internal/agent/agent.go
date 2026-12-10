@@ -70,9 +70,10 @@ type Config struct {
 	// chart mounts the host's /run/nvsnap/pod-holds). Empty is
 	// <CheckpointDir>/.pod-holds, where agents before it recorded holds.
 	PodHoldDir string
-	// PreviousPodHoldDirs are more directories, as the agent sees them,
-	// where an earlier run may have recorded a hold: the hold directories
-	// of earlier checkpoint directories. Read at startup only.
+	// PreviousPodHoldDirs are the hold directories of earlier checkpoint
+	// directories, as the agent sees them (read-write mounts): an earlier
+	// run may have recorded a hold there, and every hold is recorded there
+	// too, for an agent rolled back to one of them.
 	PreviousPodHoldDirs []string
 	// CRIUGhostLimit bounds, in bytes, the contents of one deleted file a
 	// dump saves (criu --ghost-limit); 0 is defaultGhostLimit.

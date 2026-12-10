@@ -253,3 +253,21 @@ Otherwise empty, and copies use the rails pods. There is no switch.
 {{- $r := .Values.agent.rails -}}
 {{- if and $r.enabled (eq ($r.nicMode | default "claim") "resource") .Values.agent.hostPID -}}true{{- end -}}
 {{- end -}}
+
+{{/*
+Earlier checkpoint directories, comma-separated: the previous chart default
+plus agent.previousCheckpointDirs, never the current one. Each one's
+.pod-holds is mounted read-write into the agent, which records every pod
+hold there too: an agent rolled back to that directory thaws the pod.
+*/}}
+{{- define "nvsnap.agent.previousCheckpointDirs" -}}
+{{- $cur := include "nvsnap.agent.checkpointsPath" . | clean }}
+{{- $prev := list }}
+{{- range concat (list "/var/lib/containerd/nvsnap-checkpoints") (.Values.agent.previousCheckpointDirs | default list) }}
+{{- if or (not (isAbs .)) (not (regexMatch "^[A-Za-z0-9/._-]+$" .)) }}
+{{- fail (printf "agent.previousCheckpointDirs: %q must be an absolute path of letters, digits and / . _ -" .) }}
+{{- end }}
+{{- if ne (clean .) $cur }}{{ $prev = append $prev (clean .) }}{{ end }}
+{{- end }}
+{{- $prev | uniq | join "," }}
+{{- end }}

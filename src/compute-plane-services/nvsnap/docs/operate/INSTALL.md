@@ -301,16 +301,16 @@ the previous agent captures them from its own directory.
 **Frozen pods across a move or rollback.** A capture freezes its pods and
 records the hold, so that the next run of the agent thaws them if the agent
 stops mid-capture. The record is kept in `/run/nvsnap/pod-holds` on the
-host, outside every data root, and is copied under the checkpoint directory
-for an older agent. At startup the agent also reads the records under the
-checkpoint directories of earlier releases: the previous chart default
+host, outside every data root, and is copied under the current checkpoint
+directory and under each earlier one: the previous chart default
 `/var/lib/containerd/nvsnap-checkpoints`, plus any you list in
-`agent.previousCheckpointDirs`. List there every checkpoint directory a
-previous release used. A rollback to an agent from before this change
-reads only its own checkpoint directory. A hold taken after a move, under
-the new directory, is therefore not seen by it: roll back between
-captures, or thaw such a pod by hand (`echo 0` to each `cgroup.freeze`
-listed in the record).
+`agent.previousCheckpointDirs`. The chart mounts each earlier directory's
+`.pod-holds` read-write into the agent (creating it if absent). A hold is
+taken only when every copy is written. An agent of any version, rolled
+back to any of these checkpoint directories, therefore finds the record
+and thaws the pod; the agent of this release reads them all at startup.
+List in `agent.previousCheckpointDirs` every checkpoint directory a
+previous release used.
 
 ## Upgrade
 

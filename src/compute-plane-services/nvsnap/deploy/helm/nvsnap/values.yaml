@@ -299,10 +299,11 @@ agent:
   # nvsnap_agent_data_fs_check). True lets both through.
   allowDataOnImageFs: false
   # Earlier checkpoint directories (host paths) of this cluster, when a
-  # move of agent.dataRoot or hostPaths.checkpoints left them behind. At
-  # startup the agent thaws any pod an earlier run held frozen and recorded
-  # there. The previous chart default, /var/lib/containerd/nvsnap-checkpoints,
-  # is always included.
+  # move of agent.dataRoot or hostPaths.checkpoints left them behind. Each
+  # one's .pod-holds is mounted read-write: every pod hold is recorded there
+  # too, so an agent rolled back to it thaws the pod, and at startup the
+  # agent thaws any pod an earlier run held there. The previous chart
+  # default, /var/lib/containerd/nvsnap-checkpoints, is always included.
   previousCheckpointDirs: []
 
   image:

@@ -370,23 +370,24 @@ func (a *Agent) holdRecordDirsToRecover() []string {
 	return dirs
 }
 
-// holdRecordPath is the record of hold key: in holdRecordDir, and also
-// under the checkpoint directory when that is elsewhere, where an agent
-// from before PodHoldDir (a rollback) looks for it.
+// holdRecordPath is the record of hold key: in holdRecordDir, and also in
+// every other directory an agent may recover from: under the checkpoint
+// directory, and under each earlier one. An agent rolled back to (older
+// image, older checkpoint directory) reads only <its CheckpointDir>/.pod-holds.
 func (a *Agent) holdRecordPath(key string) holdRecord {
 	return a.holdRecordFor(strings.NewReplacer("/", "_").Replace(key) + ".json")
 }
 
 func (a *Agent) holdRecordFor(name string) holdRecord {
-	r := holdRecord{filepath.Join(a.holdRecordDir(), name)}
-	if legacy := filepath.Join(a.config.CheckpointDir, ".pod-holds"); filepath.Clean(legacy) != filepath.Clean(a.holdRecordDir()) {
-		r = append(r, filepath.Join(legacy, name))
+	var r holdRecord
+	for _, d := range a.holdRecordDirsToRecover() {
+		r = append(r, filepath.Join(d, name))
 	}
 	return r
 }
 
-// holdRecord is a hold's record files: the primary, then the copy for an
-// older agent. Both must be written: a hold without its copy would be
+// holdRecord is a hold's record files: the primary, then the copies for
+// other agents. All must be written: a hold without its copy would be
 // invisible to an agent rolled back to, and stay frozen.
 type holdRecord []string
 
@@ -466,7 +467,7 @@ func (a *Agent) recoverPodHolds(log *logrus.Entry) {
 		}
 		for _, e := range entries {
 			p := filepath.Join(dir, e.Name())
-			if handled[e.Name()] && dir == filepath.Join(a.config.CheckpointDir, ".pod-holds") {
+			if handled[e.Name()] && filepath.Clean(dir) != filepath.Clean(primary) {
 				continue // the copy of a record handled above
 			}
 			var dirs []string
@@ -539,28 +540,29 @@ func thawAfterDump(cg string, record holdRecord, log *logrus.Entry) {
 // when it is an existing directory, the host mount the chart makes: a
 // record written into the container's own filesystem would not outlive a
 // restart, so without the mount holds stay under the checkpoint directory.
-// previous (NVSNAP_PREVIOUS_CHECKPOINT_DIRS) is a comma-separated list of
-// absolute host paths of earlier checkpoint directories; their .pod-holds
-// are read under hostRoot.
-func PodHoldDirs(hostRoot, holdDir, previous string, log *logrus.Entry) (string, []string) {
-	if holdDir != "" {
-		if fi, err := os.Stat(holdDir); err != nil || !fi.IsDir() {
-			log.WithField("dir", holdDir).Error("pod hold: the hold directory is not mounted; recording holds under the checkpoint directory")
-			holdDir = ""
-		}
+// previous (NVSNAP_PREVIOUS_POD_HOLD_DIRS) is a comma-separated list of
+// the agent's mounts of the .pod-holds of earlier checkpoint directories,
+// read-write: every hold is recorded there too. One not mounted is skipped.
+func PodHoldDirs(holdDir, previous string, log *logrus.Entry) (string, []string) {
+	mounted := func(d string) bool {
+		fi, err := os.Stat(d)
+		return err == nil && fi.IsDir()
+	}
+	if holdDir != "" && !mounted(holdDir) {
+		log.WithField("dir", holdDir).Error("pod hold: the hold directory is not mounted; recording holds under the checkpoint directory")
+		holdDir = ""
 	}
 	var prev []string
 	for _, p := range strings.Split(previous, ",") {
 		p = strings.TrimSpace(p)
-		if !filepath.IsAbs(p) {
-			if p != "" {
-				log.WithField("dir", p).Warn("pod hold: ignoring a previous checkpoint directory that is not absolute")
-			}
+		if p == "" {
 			continue
 		}
-		// Resolved as the host resolves it: an absolute symlink on the way
-		// (/var/lib/containerd -> /mnt/runtime) is the host's.
-		prev = append(prev, filepath.Join(hostPath(hostRoot, filepath.Clean(p)), ".pod-holds"))
+		if !filepath.IsAbs(p) || !mounted(p) {
+			log.WithField("dir", p).Error("pod hold: an earlier checkpoint directory's hold records are not mounted; an agent rolled back to it will not see new holds")
+			continue
+		}
+		prev = append(prev, filepath.Clean(p))
 	}
 	return holdDir, prev
 }

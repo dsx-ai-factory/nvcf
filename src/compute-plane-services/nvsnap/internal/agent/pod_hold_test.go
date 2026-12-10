@@ -400,18 +400,20 @@ func TestRecoverPodHoldsMovesAnUnthawedOldRecord(t *testing.T) {
 
 func TestPodHoldDirsFromTheChart(t *testing.T) {
 	log := logrus.NewEntry(logrus.New())
-	mounted := t.TempDir()
-	dir, prev := PodHoldDirs("/host", mounted, " /var/lib/containerd/nvsnap-checkpoints, relative,,/mnt/old/ ", log)
+	mounted, old1, old2 := t.TempDir(), t.TempDir(), t.TempDir()
+	dir, prev := PodHoldDirs(mounted, " "+old1+", relative,,"+filepath.Join(old1, "absent")+","+old2+"/ ", log)
 	if dir != mounted {
 		t.Errorf("hold dir = %q, want the mounted %q", dir, mounted)
 	}
-	want := []string{"/host/var/lib/containerd/nvsnap-checkpoints/.pod-holds", "/host/mnt/old/.pod-holds"}
+	// Relative and unmounted entries are skipped: a required copy there
+	// would fail every hold.
+	want := []string{old1, old2}
 	if strings.Join(prev, "|") != strings.Join(want, "|") {
 		t.Errorf("previous = %q, want %q", prev, want)
 	}
 	// Not mounted: a record in the container's own filesystem would be lost
 	// with it, so holds stay under the checkpoint directory.
-	if dir, _ := PodHoldDirs("/host", filepath.Join(mounted, "absent"), "", log); dir != "" {
+	if dir, _ := PodHoldDirs(filepath.Join(mounted, "absent"), "", log); dir != "" {
 		t.Errorf("an absent hold dir was used: %q", dir)
 	}
 }
@@ -501,27 +503,6 @@ func TestRecoverPodHoldsFallsBackToTheCopy(t *testing.T) {
 	}
 }
 
-// An earlier checkpoint directory under a host symlink with an absolute
-// target (/var/lib/containerd -> /mnt/runtime) is read as the host
-// resolves it, not through the agent's own root.
-func TestPodHoldDirsResolvesHostSymlinks(t *testing.T) {
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "mnt/runtime/nvsnap-checkpoints/.pod-holds"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(root, "var/lib"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("/mnt/runtime", filepath.Join(root, "var/lib/containerd")); err != nil {
-		t.Fatal(err)
-	}
-	_, prev := PodHoldDirs(root, "", "/var/lib/containerd/nvsnap-checkpoints", logrus.NewEntry(logrus.New()))
-	want := filepath.Join(root, "mnt/runtime/nvsnap-checkpoints/.pod-holds")
-	if len(prev) != 1 || prev[0] != want {
-		t.Errorf("previous = %q, want %q", prev, want)
-	}
-}
-
 // Rewriting a record (a thaw that failed in part) never deletes the
 // records there are: a copy that cannot be rewritten keeps its old content,
 // and the primary still names what is frozen.
@@ -544,5 +525,33 @@ func TestPodHoldRecordUpdateKeepsRecords(t *testing.T) {
 	// The copy is kept: its old record, or the new one (replaced whole).
 	if b, err := os.ReadFile(rec[1]); err != nil || (string(b) != `["/a","/b"]` && string(b) != `["/b"]`) {
 		t.Errorf("copy = %q, %v; want a record kept", b, err)
+	}
+}
+
+// Tenth pass: pods frozen by the new agent (new checkpoint root), the agent
+// interrupted, then chart and image rolled back. The older agent runs with
+// the old checkpoint root and knows nothing of PodHoldDir; every held
+// cgroup still thaws, because the hold was also recorded under each earlier
+// checkpoint root the chart mounts.
+func TestRollbackToTheOldRootThawsEveryHold(t *testing.T) {
+	oldRoot, newRoot := t.TempDir(), t.TempDir()
+	log := logrus.NewEntry(logrus.New())
+	current := &Agent{config: Config{CheckpointDir: newRoot, PodHoldDir: t.TempDir(),
+		PreviousPodHoldDirs: []string{filepath.Join(oldRoot, ".pod-holds")}}}
+	p1 := fakePodCgroup(t, "cri-a", "cri-b")
+	p2 := fakePodCgroup(t, "cri-c")
+	if err := current.holdCgroups(holdKey("s1", "ns", "p1"), filepath.Join(p1, "cri-a"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := current.holdCgroups(holdKey("s1", "ns", "p2"), filepath.Join(p2, "cri-c"), false, log); err != nil {
+		t.Fatal(err)
+	}
+	// Interrupted: no release. Rolled back: the old image, the old root.
+	rolledBack := &Agent{config: Config{CheckpointDir: oldRoot}}
+	rolledBack.recoverPodHolds(log)
+	for _, c := range []string{filepath.Join(p1, "cri-a"), filepath.Join(p1, "cri-b"), filepath.Join(p2, "cri-c")} {
+		if frozenState(t, c) != "0" {
+			t.Errorf("%s still frozen after the rollback to the old root", c)
+		}
 	}
 }

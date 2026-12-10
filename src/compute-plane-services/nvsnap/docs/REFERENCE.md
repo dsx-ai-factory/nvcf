@@ -194,7 +194,7 @@ binary.
 | `NVSNAP_PREP_DEADLINE` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREP_MOUNTS` |  | cmd/nvsnap-mount-prep/main.go |
 | `NVSNAP_PREP_POLL` |  | cmd/nvsnap-mount-prep/main.go |
-| `NVSNAP_PREVIOUS_CHECKPOINT_DIRS` | yes | cmd/agent/main.go |
+| `NVSNAP_PREVIOUS_POD_HOLD_DIRS` | yes | cmd/agent/main.go |
 | `NVSNAP_PREWARM` |  | cmd/agent/main.go, cmd/nvsnap-helper/main.go, cmd/nvsnap-rootfs-restore/prewarm.go |
 | `NVSNAP_PREWARM_DIR` |  | cmd/nvsnap-rootfs-restore/main.go |
 | `NVSNAP_RAILS_IMAGE` |  | cmd/agent/main.go |
