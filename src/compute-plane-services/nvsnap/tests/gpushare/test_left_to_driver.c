@@ -19,6 +19,7 @@ SPDX-License-Identifier: Apache-2.0
  * Run:   ./test_left_to_driver <nvsnap-gpu-suspend> <libnvsnap_gpushare.so>
  */
 #include <cuda.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +81,41 @@ static int child(void)
     return ok ? 0 : 1;
 }
 
+/* A setup failure: show the child's log (its stderr), then remove it. */
+static int fail_with_log(const char *log, const char *what, const char *line)
+{
+    char b[4096];
+    fprintf(stderr, "FAIL: %s%s\n--- child log %s ---\n", what, line, log);
+    FILE *f = fopen(log, "r");
+    while (f && fgets(b, sizeof(b), f)) fputs(b, stderr);
+    if (f) fclose(f);
+    unlink(log);
+    return 1;
+}
+
+/* After a failed suspend or resume the child may stay frozen, and the
+ * tool's holder waits for a signal forever: end both and reap the child.
+ * The holder pid comes from the tool's state file, and is killed only if
+ * that process is still the tool (not a recycled pid). */
+static void end_child(pid_t pid, const char *tool)
+{
+    char p[128], cl[512] = "";
+    int h = 0;
+    snprintf(p, sizeof(p), "/tmp/nvsnap-gpu-suspend/%d.holder", (int)pid);
+    FILE *f = fopen(p, "r");
+    if (f) { if (fscanf(f, "%d", &h) != 1) h = 0; fclose(f); }
+    if (h > 0) {
+        snprintf(p, sizeof(p), "/proc/%d/cmdline", h);
+        FILE *c = fopen(p, "r");
+        size_t k = c ? fread(cl, 1, sizeof(cl) - 1, c) : 0;
+        if (c) fclose(c);
+        cl[k] = 0;
+        if (!strcmp(cl, tool)) kill(h, SIGKILL);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+}
+
 int main(int argc, char **argv)
 {
     if (getenv("LTD_CHILD")) return child();
@@ -101,9 +137,15 @@ int main(int argc, char **argv)
     /* A child that exits before "ready" must end the read with EOF. */
     close(in[0]), close(out[1]);
     FILE *co = fdopen(out[0], "r");
-    if (!fgets(line, sizeof(line), co) || strcmp(line, "ready\n")) { fprintf(stderr, "child: %s\n", line); return 1; }
+    if (!fgets(line, sizeof(line), co) || strcmp(line, "ready\n")) {
+        waitpid(pid, NULL, 0);  /* it closed its stdout: exited, or about to */
+        return fail_with_log(log, "child not ready: ", line);
+    }
     snprintf(cmd, sizeof(cmd), "%s suspend %d && %s resume %d", argv[1], pid, argv[1], pid);
-    if (system(cmd)) { fprintf(stderr, "FAIL: %s\n", cmd); return 1; }
+    if (system(cmd)) {
+        end_child(pid, argv[1]);
+        return fail_with_log(log, cmd, "");
+    }
     if (write(in[1], "go\n", 3) != 3 || !fgets(line, sizeof(line), co)) return 1;
     int st, fail = strcmp(line, "data ok\n") != 0;
     if (fail) fprintf(stderr, "FAIL: child: %s", line);
