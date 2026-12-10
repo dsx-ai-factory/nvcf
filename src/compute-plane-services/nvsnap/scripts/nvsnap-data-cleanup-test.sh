@@ -83,10 +83,12 @@ case "\$1" in
   debug)
     echo "\$*" >>"$T/debug-args"
     while [ "\$1" != "--" ]; do shift; done; shift
+    # kubectl debug --attach returns 0 whatever the container's exit
+    # status (it streams the logs), so this fake does too.
     if [ -e "$T/truncate" ]; then
-      NVSNAP_HOST_ROOT="$HOST" "\$@" | sed '\$d'; exit "\${PIPESTATUS[0]}"
+      NVSNAP_HOST_ROOT="$HOST" "\$@" | sed '\$d'; exit 0
     fi
-    NVSNAP_HOST_ROOT="$HOST" exec "\$@" ;;
+    NVSNAP_HOST_ROOT="$HOST" "\$@"; exit 0 ;;
   *) echo "unexpected kubectl \$*" >&2; exit 1 ;;
 esac
 EOF
@@ -250,5 +252,38 @@ else ok "refuses an unresolvable pod path"; fi
 expect_kept "$OLD/nvsnap-cache/hash-orphan"
 
 cp "$T/apply-out" /tmp/claude-326660296/s/551606516773/scratchpad/apply-out 2>/dev/null || true
+# A pod mounted an entry through a symlink that was later repointed: the
+# path now resolves elsewhere, but the mount the pod holds (seen in a
+# process's mount table) still names the old entry, which is kept.
+build_host
+mkdir -p "$HOST$OLD/nvsnap-cache/hash-A/w" "$HOST$OLD/nvsnap-cache/hash-B/w" "$HOST/data" "$HOST/proc/4242"
+ln -s "$OLD/nvsnap-cache/hash-B" "$HOST/data/model"
+echo "1 0 259:1 $OLD/nvsnap-cache/hash-A /model rw,relatime - ext4 /dev/nvme0n1p1 rw" >"$HOST/proc/4242/mountinfo"
+write_pods '{"metadata": {"namespace": "fn", "name": "serving-1"}, "spec": {"volumes": [{"name": "m", "hostPath": {"path": "/data/model"}}]}}'
+run --apply --old-dir "$OLD/nvsnap-cache" >/dev/null || bad "apply failed"
+expect_kept "$OLD/nvsnap-cache/hash-A/w"
+expect_kept "$OLD/nvsnap-cache/hash-B/w"
+expect_gone "$OLD/nvsnap-cache/hash-orphan"
+# The same through an escaped name (a space is \040 in mountinfo).
+build_host
+mkdir -p "$HOST$OLD/nvsnap-cache/hash C/w" "$HOST/proc/4243"
+echo "1 0 259:1 $OLD/nvsnap-cache/hash\040C/w /m rw - ext4 /dev/nvme0n1p1 rw" >"$HOST/proc/4243/mountinfo"
+write_pods
+run --apply --old-dir "$OLD/nvsnap-cache" >/dev/null || bad "apply failed"
+expect_kept "$OLD/nvsnap-cache/hash C/w"
+
+# A dataRoot not named nvsnap: its layout directories are accepted only
+# under an --old-data-root given explicitly.
+build_host; write_pods
+mkdir -p "$HOST/mnt/nvme/data/cache/h1"
+if run --old-dir /mnt/nvme/data/cache >/dev/null; then bad "accepted /mnt/nvme/data/cache without --old-data-root"
+else ok "refuses <root>/cache without --old-data-root"; fi
+run --apply --old-data-root /mnt/nvme/data --old-dir /mnt/nvme/data/cache >/dev/null || bad "refused <root>/cache under --old-data-root"
+expect_gone "/mnt/nvme/data/cache/h1"
+for r in / /var/lib/containerd /var/lib/kubelet /var/lib/kubelet/pods relative; do
+  if run --old-data-root "$r" --old-dir "${r%/}/cache" >/dev/null; then bad "accepted --old-data-root $r"
+  else ok "refuses --old-data-root $r"; fi
+done
+
 [ "$fails" -eq 0 ] || { echo "$fails failure(s)" >&2; exit 1; }
 echo "OK — nvsnap-data-cleanup checks passed"

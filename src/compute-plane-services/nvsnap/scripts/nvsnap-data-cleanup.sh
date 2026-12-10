@@ -10,8 +10,10 @@
 # Only nvsnap data directories are accepted: an --old-dir, once normalised
 # (// and /./ collapsed, trailing / dropped, no ..), must be named nvsnap-*
 # or be one of checkpoints, cache, staging, overlays, models, model-cache
-# under a directory named nvsnap (the agent.dataRoot layout), and no
-# component of it may be a symlink on the node. Everything else is refused.
+# under a directory named nvsnap (the agent.dataRoot layout), or under a
+# root given with --old-data-root (a previous dataRoot not named nvsnap; never
+# a system, kubelet or runtime directory), and no component of it may be a
+# symlink on the node. Everything else is refused.
 #
 # Kept, per top-level entry of each old directory:
 #   - an entry a hostPath volume of a pod on the node names, contains or lies
@@ -26,11 +28,16 @@
 #     binds under the models root);
 #   - everything, if a pod mounts the old directory itself;
 #   - an entry a Pending pod anywhere names (it may still bind to the node);
+#   - an entry a mount held by any process on the node (every
+#     /proc/<pid>/mountinfo) has its root in: a pod keeps what it bound at
+#     start, even through a symlink repointed since;
 #   - an entry any of those paths reaches through a symlink or a bind mount:
 #     right before removing, the node resolves every path in use as the host
 #     does and compares it with the entry's contents by device and inode.
 # --apply is refused, nothing removed, when an entry name has a control
 # character or a path in use cannot be resolved. Plans travel NUL-separated.
+# kubectl debug does not return the node script's exit status, so the node
+# prints NVSNAP_CLEANUP_STATUS=<n> last; anything but 0 fails the run.
 # A pod or mount on a parent (the agent's /, the runtime root, a node
 # exporter's /) keeps nothing by that. Removal is rm -rf --one-file-system,
 # so it never descends into a mount it missed.
@@ -51,18 +58,21 @@
 # Usage:
 #   scripts/nvsnap-data-cleanup.sh --node <node> --image <registry>/nvsnap-agent:<tag> \
 #     --old-dir /var/lib/containerd/nvsnap-checkpoints --old-dir /var/lib/containerd/nvsnap-cache [--apply]
+#   scripts/nvsnap-data-cleanup.sh --node <node> --image <...> --old-data-root /mnt/nvme/data \
+#     --old-dir /mnt/nvme/data/checkpoints --old-dir /mnt/nvme/data/cache [--apply]
 #
 # Test: scripts/nvsnap-data-cleanup-test.sh
 
 set -euo pipefail
 
 NODE="" IMAGE="" APPLY=false
-OLD_DIRS=()
+OLD_DIRS=() OLD_ROOTS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --node) NODE="$2"; shift 2 ;;
     --image) IMAGE="$2"; shift 2 ;;
     --old-dir) OLD_DIRS+=("$2"); shift 2 ;;
+    --old-data-root) OLD_ROOTS+=("$2"); shift 2 ;;
     --apply) APPLY=true; shift ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -118,6 +128,19 @@ def unesc(s):
 
 mode, pods_file = sys.argv[1], sys.argv[2]
 args = sys.argv[3:]
+# --old-data-root: a previous agent.dataRoot not named nvsnap, given
+# explicitly. Never a system or runtime directory, or one above them.
+PROTECTED = ["/var/lib/kubelet", "/var/lib/containerd", "/var/lib/containers", "/etc", "/usr", "/boot",
+             "/run", "/var/log", "/var/lib", "/var", "/opt", "/home", "/root", "/srv", "/tmp"]
+old_roots = set()
+for raw in filter(None, os.environ.get("NVSNAP_OLD_DATA_ROOTS", "").split("\n")):
+    r = norm(raw)
+    if not raw.startswith("/") or ".." in raw.split("/") or r == "/":
+        sys.exit("refusing --old-data-root %s: not an absolute directory" % raw)
+    if any(within(q, r) for q in PROTECTED) or any(within(r, q) for q in
+            ("/var/lib/kubelet/pods", "/var/lib/containerd", "/var/lib/containers", "/proc", "/sys", "/dev", "/etc", "/usr", "/boot")):
+        sys.exit("refusing --old-data-root %s: a system, kubelet or runtime directory" % raw)
+    old_roots.add(r)
 if mode == "plan":  # plan <pods> <dir>... <remove file> <uses file>
     args, (remove_file, uses_file) = args[:-2], args[-2:]
 dirs = []
@@ -128,7 +151,9 @@ for raw in args:
         sys.exit("refusing --old-dir %s: .. in the path" % raw)
     d = norm(raw)
     base, parent = os.path.basename(d), os.path.basename(os.path.dirname(d))
-    if not (base.startswith("nvsnap-") or (base in LAYOUT and parent == "nvsnap")):
+    if base in LAYOUT and os.path.dirname(d) in old_roots:
+        pass  # <--old-data-root>/<layout>, a dataRoot not named nvsnap
+    elif not (base.startswith("nvsnap-") or (base in LAYOUT and parent == "nvsnap")):
         sys.exit("refusing --old-dir %s: not an nvsnap data directory (nvsnap-*, or nvsnap/<%s>)" % (raw, "|".join(sorted(LAYOUT))))
     if any(within(d, p) for p in ("/var/lib/kubelet/pods", "/proc", "/sys", "/dev")):
         sys.exit("refusing --old-dir %s" % raw)
@@ -170,7 +195,7 @@ if mode == "dirs":
 lines = sys.stdin.read().rstrip("\n").split("\n")
 if not lines or lines[-1] != "END":
     sys.exit("the node listing is incomplete (no END marker last); removing nothing")
-entries, mounts = [], []
+entries, mounts, host_mounts, held = [], [], [], []
 for line in lines[:-1]:
     tag, _, rest = line.partition(" ")
     if tag == "L":
@@ -180,11 +205,18 @@ for line in lines[:-1]:
                  "remove it by hand after checking it, then rerun. Nothing was removed" % rest)
     if tag == "E":
         entries.append(norm(rest))
+    elif tag == "B":
+        # A mount some process holds, in any mount namespace: "<dev> <root
+        # within that filesystem>". The hostPath bind of a pod shows here as what
+        # it bound when it started, whatever its path resolves to now.
+        dev, _, root = rest.partition(" ")
+        held.append((dev, norm(unesc(root))))
     elif tag == "M":
         f = rest.split(" ")
         if len(f) < 5:
             continue
         mp = norm(unesc(f[4]))
+        host_mounts.append((mp, f[2], norm(unesc(f[3]))))
         mounts.append((mp, "mountpoint " + mp))
         if " - " in rest:
             sb = rest.split(" - ", 1)[1].split(" ")
@@ -229,6 +261,16 @@ for e in entries:
     # directory, such as /, is no use of it). Symlinked and bind-mounted
     # uses are caught on the node, by what they resolve to, before removal.
     why = next((w for h, w in keep + mounts if within(h, e)), None)
+    if not why:
+        # The entry as its filesystem names it: the host mount holding it
+        # (longest mountpoint), its root plus the rest of the path.
+        hm = max((m for m in host_mounts if within(e, m[0])), key=lambda m: len(m[0]), default=None)
+        if hm is None:
+            sys.exit("refusing: no host mount holds %r; nothing was removed" % e)
+        mp, dev, root = hm
+        rel = norm(root.rstrip("/") + "/" + e[len(mp):].lstrip("/")) if mp != "/" else norm(root.rstrip("/") + e)
+        why = next(("a process holds a mount of %s (device %s)" % (r, dv) for dv, r in held
+                    if dv == dev and within(r, rel)), None)
     if why:
         print("keep (%s): %s" % (why, e))
     else:
@@ -261,6 +303,9 @@ node["items"] = node.get("items", []) + [p for p in pending.get("items", [])
     if (p["metadata"].get("namespace"), p["metadata"]["name"]) not in seen]
 json.dump(node, open(sys.argv[1], "w"))
 PY
+for r in "${OLD_ROOTS[@]}"; do [[ "$r" != *$'\n'* ]] || { echo "refusing --old-data-root with a newline" >&2; exit 2; }; done
+NVSNAP_OLD_DATA_ROOTS=$(printf '%s\n' "${OLD_ROOTS[@]}")
+export NVSNAP_OLD_DATA_ROOTS
 DIRS_OUT=$(python3 -c "$PLANNER" dirs "$PODS_FILE" "${OLD_DIRS[@]}")
 mapfile -t DIRS <<<"$DIRS_OUT"
 
@@ -291,6 +336,9 @@ for d in "$@"; do
   done
 done
 sed "s/^/M /" "$R/proc/1/mountinfo" || exit 1
+for f in "$R"/proc/[0-9]*/mountinfo; do
+  [ -r "$f" ] && cut -d" " -f3,4 "$f"
+done 2>/dev/null | sort -u | sed "s/^/B /"
 echo END
 '
 LISTING=$(debug "$LIST" "${DIRS[@]}")
@@ -350,7 +398,7 @@ while [ $# -gt 0 ]; do
   r=$(hreal "$u") || { echo "cannot resolve a path in use ($u); removing nothing" >&2; exit 1; }
   [ -e "$R$r" ] || continue
   di=$(stat -c "%d:%i" -- "$R$r") || { echo "cannot stat a path in use ($u); removing nothing" >&2; exit 1; }
-  echo "$di" >>"$U"
+  echo "$di" >>"$U" || { echo "cannot record a path in use; removing nothing" >&2; exit 1; }
 done
 failed=0
 while [ $# -ge 2 ]; do
@@ -369,9 +417,17 @@ while [ $# -ge 2 ]; do
   if rm -rf --one-file-system -- "$R$e"; then printf "removed: %s\n" "$e"; else printf "not removed: %s\n" "$e" >&2; failed=1; fi
 done
 [ $# -eq 0 ] || { echo "odd removal arguments; stopped" >&2; failed=1; }
+# kubectl debug --attach does not return this exit status; the caller reads
+# this line instead, and treats its absence as a failure.
+echo "NVSNAP_CLEANUP_STATUS=$failed"
 exit "$failed"
 '
-  debug "$RM" "${USES[@]}" -- "${PAIRS[@]}"
+  RM_OUT=$(debug "$RM" "${USES[@]}" -- "${PAIRS[@]}" 2>&1) || true
+  grep -v '^NVSNAP_CLEANUP_STATUS=' <<<"$RM_OUT" || true
+  if [[ "$(tail -n 1 <<<"$RM_OUT")" != "NVSNAP_CLEANUP_STATUS=0" ]]; then
+    echo "the node removal did not finish cleanly (see above); some entries may remain" >&2
+    exit 1
+  fi
 fi
 $APPLY || echo "dry run: nothing removed; rerun with --apply" >&2
 echo "the debug pods stay on the node: kubectl get pods -A | grep node-debugger" >&2

@@ -268,13 +268,18 @@ each entry that is in use:
   cache; model volume binds);
 - named by a Pending pod anywhere in the cluster (it may still land on the
   node);
+- the root of a mount any process on the node holds (every
+  `/proc/<pid>/mountinfo`): a pod keeps what it bound at start, even when the
+  symlink it named was repointed since;
 - reached by any of those paths through a symlink or a bind mount: on the
   node, right before removing, each path in use is resolved as the host
   resolves it and compared with the entry's contents by device and inode.
 
 It refuses `--apply`, removing nothing, when an entry name has a control
 character (tab, newline) or a path in use cannot be resolved (a symlink
-loop).
+loop). It fails unless the node reports a clean finish. Directories of a
+previous `agent.dataRoot` not named `nvsnap` are accepted with
+`--old-data-root <that dataRoot>`.
 
 It removes the rest with `rm -rf --one-file-system`. Pass the old
 directories as the previous release had them
