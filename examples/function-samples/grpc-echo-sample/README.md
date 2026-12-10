@@ -19,7 +19,7 @@ to change one.
 |---|---|---|
 | `GRPC_ECHO_MAX_MESSAGE_BYTES` | `4194304` | Largest request or reply message. Larger messages fail with `RESOURCE_EXHAUSTED`. |
 | `GRPC_ECHO_MAX_STREAM_MESSAGES` | `100000` | Messages accepted on one `EchoMessageStreaming` call before it fails with `RESOURCE_EXHAUSTED`. |
-| `GRPC_ECHO_MAX_STREAM_SECONDS` | `3600` | Time one `EchoMessageStreaming` call may stay open, even when idle. The server then cancels it, and the client sees `CANCELLED`. |
+| `GRPC_ECHO_MAX_STREAM_SECONDS` | `3600` | Time one `EchoMessageStreaming` call may stay open, even when idle, counted from when the server accepts it, including time queued for a worker thread. The server then cancels it, and the client sees `CANCELLED`. |
 | `GRPC_ECHO_MAX_CONCURRENT_RPCS` | `100` | Calls in progress at once. Further calls fail with `RESOURCE_EXHAUSTED`. |
 | `GRPC_ECHO_WORKERS` | `10` | Threads that serve calls. Each open stream holds one thread. |
 

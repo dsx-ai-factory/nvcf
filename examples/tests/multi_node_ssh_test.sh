@@ -69,17 +69,22 @@ render() {
         [[ -s "$out/$key" ]] || fail "render has no $key"
         chmod 600 "$out/$key"
     done
-    grep -q 'checksum/ssh-keys:' "$out/manifest.yaml" || fail "pod template has no key checksum"
     grep -q 'mountPath: /etc/nvcf-ssh' "$out/manifest.yaml" || fail "pod does not mount the keys"
+    secret_names "$out/manifest.yaml" > "$out/secret-names"
+    [[ "$(wc -l < "$out/secret-names" | tr -d ' ')" == 2 && "$(sort -u "$out/secret-names" | wc -l | tr -d ' ')" == 1 ]] \
+        || fail "the pod does not mount the Secret this render creates"
+}
+# The Secret's own name, then the name the pod template mounts.
+secret_names() {
+    awk '/^kind: Secret$/ { secret = 1 } secret && $1 == "name:" { print $2; secret = 0 }
+         $1 == "secretName:" { print $2 }' "$1"
 }
 render "$work/a"
 render "$work/b"
 cmp -s "$work/a/id_ecdsa" "$work/b/id_ecdsa" && fail "two renders share a client key"
 cmp -s "$work/a/ssh_host_ecdsa_key" "$work/b/ssh_host_ecdsa_key" && fail "two renders share a host key"
-checksum() { awk '/checksum\/ssh-keys:/ { print $2 }' "$1"; }
-[[ "$(checksum "$work/a/manifest.yaml")" != "$(checksum "$work/b/manifest.yaml")" ]] \
-    || fail "the key checksum does not change between renders"
-pass "each render has its own keys and checksum"
+cmp -s "$work/a/secret-names" "$work/b/secret-names" && fail "two renders share a Secret name"
+pass "each render has its own keys and Secret name"
 
 # An impostor presents another render's host key but accepts this render's client key.
 mkdir -p "$work/impostor"
@@ -125,6 +130,14 @@ for _ in $(seq 1 30); do
     fi
     sleep 1
 done
+# The impostor must be listening too, so that its check below fails on the host key.
+for _ in $(seq 1 30); do
+    if [[ -n "$(on_head ssh-keyscan -T 2 "$group-2" 2>/dev/null)" ]]; then
+        break
+    fi
+    sleep 1
+done
+[[ -n "$(on_head ssh-keyscan -T 2 "$group-2" 2>/dev/null)" ]] || fail "the impostor's sshd is not listening"
 [[ "$(on_head ssh_helper "$group-1" hostname)" == "$group-1" ]] || fail "ssh_helper cannot reach the worker"
 [[ "$(on_head ssh "$group-1" hostname)" == "$group-1" ]] || fail "ssh by short host name fails"
 pass "the head logs in to the worker with the rendered key"

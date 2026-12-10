@@ -83,18 +83,46 @@ class Echo(echo_pb2_grpc.EchoServicer):
         return echo_pb2.EchoReply(message=f"{request.message}")
 
     def EchoMessageStreaming(self, request_iterator, context):
-        # Cancel a stream that stays open too long, even while it waits for the client.
-        timer = threading.Timer(MAX_STREAM_SECONDS, context.cancel)
-        timer.daemon = True
-        timer.start()
-        try:
-            for count, request in enumerate(request_iterator, start=1):
-                if count > MAX_STREAM_MESSAGES:
-                    context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
-                                  f"stream exceeded {MAX_STREAM_MESSAGES} messages")
-                yield echo_pb2.EchoReply(message=f"{request.message}")
-        finally:
-            timer.cancel()
+        # StreamTimeLimit cancels the call when it stays open too long.
+        for count, request in enumerate(request_iterator, start=1):
+            if count > MAX_STREAM_MESSAGES:
+                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                              f"stream exceeded {MAX_STREAM_MESSAGES} messages")
+            yield echo_pb2.EchoReply(message=f"{request.message}")
+
+
+class StreamTimeLimit(grpc.ServerInterceptor):
+    """Cancel an echo stream MAX_STREAM_SECONDS after the server accepts it.
+
+    The server accepts a call before a worker thread is free to run it, so the
+    clock starts here, at admission. Time spent queued for a worker and time
+    spent waiting for the client both count.
+    """
+
+    METHOD = "/Echo/EchoMessageStreaming"
+
+    def intercept_service(self, continuation, handler_call_details):
+        handler = continuation(handler_call_details)
+        if handler is None or handler_call_details.method != self.METHOD:
+            return handler
+        admitted = time.monotonic()
+        behavior = handler.stream_stream
+
+        def limited(request_iterator, context):
+            remaining = MAX_STREAM_SECONDS - (time.monotonic() - admitted)
+            timer = threading.Timer(max(remaining, 0), context.cancel)
+            timer.daemon = True
+            timer.start()
+            try:
+                yield from behavior(request_iterator, context)
+            finally:
+                timer.cancel()
+
+        return grpc.stream_stream_rpc_method_handler(
+            limited,
+            request_deserializer=handler.request_deserializer,
+            response_serializer=handler.response_serializer,
+        )
 
 
 def create_server(address="[::]:8001"):
@@ -106,6 +134,7 @@ def create_server(address="[::]:8001"):
             ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
         ],
         maximum_concurrent_rpcs=MAX_CONCURRENT_RPCS,
+        interceptors=[StreamTimeLimit()],
     )
     echo_pb2_grpc.add_EchoServicer_to_server(Echo(), server)
     port = server.add_insecure_port(address)

@@ -26,6 +26,7 @@ limit. Set an environment variable on the container to change a limit.
 
 | Variable | Default | Limits |
 |---|---|---|
+| `ECHO_MAX_REQUEST_BYTES` | `8388608` | Whole request body, checked before it is parsed; larger bodies get HTTP 413 |
 | `ECHO_MAX_MESSAGE_BYTES` | `1048576` | UTF-8 size of `message` |
 | `ECHO_MAX_REPEATS` | `10000` | `repeats` |
 | `ECHO_MAX_RESPONSE_BYTES` | `16777216` | `message` size times `repeats`, including event framing when `stream` is true |

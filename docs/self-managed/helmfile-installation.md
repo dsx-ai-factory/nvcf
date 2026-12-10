@@ -856,26 +856,36 @@ If your `image` registry is private and your cluster nodes do not have built-in 
    ([create-nvcr-pull-secrets.sh](https://raw.githubusercontent.com/NVIDIA/nvcf/main/docs/overview/samples/scripts/create-nvcr-pull-secrets.sh)):
 
 ```bash
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-read -r -s -p "NGC API key: " NGC_API_KEY && echo && export NGC_API_KEY
+printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis \
           vault-system cert-manager; do
   kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
 done
 
-for ns in cassandra-system nats-system nvcf api-keys ess sis \
-          vault-system cert-manager; do
-  printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
-    "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
-    kubectl create secret generic nvcr-pull-secret \
-      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
-      --namespace="$ns" \
-      --dry-run=client -o yaml | kubectl apply -f -
-done
+if [ -z "$NGC_API_KEY" ]; then
+  echo "No key entered. Pull secrets not changed." >&2
+else
+  export NGC_API_KEY
+  for ns in cassandra-system nats-system nvcf api-keys ess sis \
+            vault-system cert-manager; do
+    printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+      "$(printf '%s:%s' "$REGISTRY_USER" "$NGC_API_KEY" | base64 | tr -d '\n')" |
+      kubectl create secret generic nvcr-pull-secret \
+        --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+        --namespace="$ns" \
+        --dry-run=client -o yaml | kubectl apply -f -
+  done
+fi
 ```
 
-For registries other than NGC, replace `--docker-server`, `--docker-username`, and `--docker-password` with your registry credentials.
+For a registry other than NGC, set `REGISTRY` to the registry host and
+`REGISTRY_USER` to its user name, then enter that registry's password at the
+prompt. The same variables work with `create-nvcr-pull-secrets.sh`.
 
 1. Reference the secret in your Helmfile environment. The Helmfile propagates
    `imagePullSecrets` to all NVCF charts automatically. Add the secret name to
@@ -1273,16 +1283,24 @@ mirrored NVCF artifacts to a CSP-managed registry with built-in credential
 helpers, as described in [Step 4](#step-4-configure-image-pull-secrets-conditional).
 
 ```bash
+# For a registry other than NGC, set its host and user name.
+REGISTRY=nvcr.io
+REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-read -r -s -p "NGC API key: " NGC_API_KEY && echo && export NGC_API_KEY
+printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
 
 kubectl create namespace nvcf-ui --dry-run=client -o yaml | kubectl apply -f -
-printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
-  "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
-  kubectl create secret generic nvcr-pull-secret \
-    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
-    --namespace=nvcf-ui \
-    --dry-run=client -o yaml | kubectl apply -f -
+if [ -z "$NGC_API_KEY" ]; then
+  echo "No key entered. Pull secrets not changed." >&2
+else
+  export NGC_API_KEY
+  printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+    "$(printf '%s:%s' "$REGISTRY_USER" "$NGC_API_KEY" | base64 | tr -d '\n')" |
+    kubectl create secret generic nvcr-pull-secret \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      --namespace=nvcf-ui \
+      --dry-run=client -o yaml | kubectl apply -f -
+fi
 ```
 
 By default, the route host is `nvcf-ui.<domain>` and the backend is

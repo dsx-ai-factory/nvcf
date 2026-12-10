@@ -40,7 +40,8 @@ class PullSecretChecks(unittest.TestCase):
         stub = bin_dir / "kubectl"
         stub.write_text(KUBECTL_STUB)
         stub.chmod(0o700)
-        self.env = {key: value for key, value in os.environ.items() if key != "NGC_API_KEY"}
+        self.env = {key: value for key, value in os.environ.items()
+                    if key not in ("NGC_API_KEY", "REGISTRY", "REGISTRY_USER")}
         self.env.update(RECORD=str(self.record),
                         PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
@@ -68,12 +69,13 @@ class PullSecretChecks(unittest.TestCase):
             self.assertNotIn(KEY, call["env"])
             self.assertNotIn(KEY, call["stdin"])
 
-    def assert_secrets_hold_key(self):
+    def assert_secrets_hold_key(self, registry="nvcr.io", user="$oauthtoken"):
         secrets = self.secrets()
         self.assertEqual(sorted(secrets), sorted(NAMESPACES))
         for config in secrets.values():
-            auth = base64.b64decode(config["auths"]["nvcr.io"]["auth"]).decode()
-            self.assertEqual(auth, f"$oauthtoken:{KEY}")
+            self.assertEqual(list(config["auths"]), [registry])
+            auth = base64.b64decode(config["auths"][registry]["auth"]).decode()
+            self.assertEqual(auth, f"{user}:{KEY}")
 
     def test_reads_the_key_from_the_environment(self):
         result = subprocess.run(["bash", str(SCRIPT)], env={**self.env, "NGC_API_KEY": KEY},
@@ -82,6 +84,15 @@ class PullSecretChecks(unittest.TestCase):
         self.assert_secrets_hold_key()
         self.assert_key_never_leaks()
         self.assertNotIn(KEY, result.stdout + result.stderr)
+
+    def test_uses_another_registry_and_user(self):
+        env = {**self.env, "NGC_API_KEY": KEY, "REGISTRY": "registry.example.com",
+               "REGISTRY_USER": "robot"}
+        result = subprocess.run(["bash", str(SCRIPT)], env=env,
+                                stdin=subprocess.DEVNULL, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_secrets_hold_key("registry.example.com", "robot")
+        self.assert_key_never_leaks()
 
     def test_prompts_for_the_key_in_a_terminal(self):
         controller, terminal = pty.openpty()
@@ -92,7 +103,7 @@ class PullSecretChecks(unittest.TestCase):
         self.addCleanup(process.kill)
         # Type the key only after the prompt: turning echo off discards earlier input.
         prompt = b""
-        while b"NGC API key:" not in prompt:
+        while b"registry password:" not in prompt:
             ready = select.select([process.stderr], [], [], 30)[0]
             self.assertTrue(ready, f"no prompt: {prompt!r}")
             chunk = os.read(process.stderr.fileno(), 1024)

@@ -16,12 +16,15 @@
 One SSH client key and one SSH host key per render. Every pod in the instance
 shares them, so pods log in to each other with the key only and verify each
 other's host key. NVCF renders a chart once per instance and again only when
-its values change; the checksum annotation restarts every pod on a re-render so
-no pod keeps an old key.
+its values change. Each render names its Secret after its keys, and the pod
+template refers to that name, so a re-render restarts every pod with new keys.
+The Secret of the previous render is left in place: if the new StatefulSet is
+rejected, a pod the old StatefulSet recreates still gets the keys its peers use.
 */}}
-{{ $sshSecretName := printf "%s-ssh-keys" (include "multi-node-task-test.name" .) -}}
 {{ $sshClientKey := genPrivateKey "ecdsa" -}}
 {{ $sshHostKey := genPrivateKey "ecdsa" -}}
+{{ $sshKeysHash := printf "%s%s" $sshClientKey $sshHostKey | sha256sum | trunc 10 -}}
+{{ $sshSecretName := printf "%s-ssh-%s" (include "multi-node-task-test.name" .) $sshKeysHash -}}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -48,9 +51,8 @@ spec:
       {{- include "multi-node-task-test.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      annotations:
-        checksum/ssh-keys: {{ printf "%s%s" $sshClientKey $sshHostKey | sha256sum }}
       {{- with .Values.podAnnotations }}
+      annotations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
