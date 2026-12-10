@@ -395,7 +395,7 @@ VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
  * same handle, also of an allocation the shim made: cuMemAlloc, "load"),
  * one less per cuMemRelease and per reference "release" drops for it. An
  * allocation the app still holds a reference to beyond the one "release"
- * drops stays resident after "release" (see xd_frees, valloc_frees).
+ * drops stays resident after "release" (see release_frees).
  * Dropped at none left, so only handles the app holds are kept; reset when
  * a cuMemCreate, the app's or the shim's, hands out the value again. */
 struct href { CUmemGenericAllocationHandle h; int refs; };
@@ -2267,6 +2267,10 @@ static CUresult replace_alloc(int k)
     if (r != CUDA_SUCCESS) { REAL(r_release, "cuMemRelease")(nh); goto out; }
     REAL(r_release, "cuMemRelease")(old);
     l->h = nh;
+    /* The app's references to old are now to nh (its values stand for nh,
+     * below): counted for nh, so "plan" sees what the app still holds. */
+    struct href *hr = href_of(old);
+    if (hr) hr->h = nh;
     for (int j = 0; j < n_mcbinds; j++)
         if (mcbinds[j].memh == old) mcbinds[j].memh = nh;
     /* The app's values for old now stand for nh; unless only retained
@@ -4028,8 +4032,13 @@ static int xd_eligible(int k)
 {
     const struct lmap *l = &lmaps[k];
     if (l->off) return 0;
+    /* Another live mapping of the same allocation (another lmap, or the
+     * cuMemAlloc mapping it aliases through a retained handle) would keep
+     * the backing, and see none of what "load" restores: never dropped. */
     for (int j = 0; j < n_lmaps; j++)
         if (j != k && lmaps[j].h == l->h) return 0;
+    for (int j = 0; j < n_vallocs; j++)
+        if (!vallocs[j].dropped && vallocs[j].h == l->h) return 0;
     for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
     for (int x = 0; x < n_xregs; x++)
@@ -4037,49 +4046,85 @@ static int xd_eligible(int k)
     return app_refs(l->h) - (!l->ours && !l->app_rel) <= 0;
 }
 
-/* Does "release" free lmaps[k], not only drop it (mu held)? It drops every
- * eligible one; one stays resident while the app holds a reference to it
- * besides the one "release" drops: the app's cuMemCreate handle, unless the
- * app released a value of it already (x.sv.h in xdrop_save_all), or the
- * shim's own for one "load" re-created (ours). "plan" counts only these, so
- * it never subtracts memory the driver checkpoint still copies. Unshared
- * eligible ones were never retained (xd_eligible), so this changes nothing
- * for them. */
-static int xd_frees(int k)
+/* Does "release" free the physical allocation whose driver handle is h
+ * (mu held)? Counted by allocation, never by address: an allocation can be
+ * mapped at several addresses (an alias through a retained handle) and
+ * referenced by several handles. Its backing is freed only when "release"
+ * drops every live mapping of it and every reference to it:
+ *   - mappings: the shim's own cuMemAlloc mapping (valloc) and each of the
+ *     app's mappings of it (lmaps). "release" drops a valloc (valloc_drop)
+ *     and the lmaps it finds eligible (xd_eligible);
+ *   - references: the app's (its cuMemCreate, each retain, less each
+ *     release: hrefs) and the shim's (a valloc's, or an lmap "load"
+ *     re-created: ours). "release" drops the shim's, and the app's
+ *     cuMemCreate one of an eligible lmap the app has not released (see
+ *     xdrop_save_all).
+ * Anything left keeps the backing resident, so "plan" must not credit it.
+ * Imports, of the app's own exports too, are not counted: "release"
+ * unmaps and releases every one (do_release) before the allocations. */
+static int release_frees(CUmemGenericAllocationHandle h)
 {
-    if (!xd_eligible(k)) return 0;
-    const struct lmap *l = &lmaps[k];
-    return app_refs(l->h) - (!l->ours && !l->app_rel) <= 0;
-}
-
-/* Does "release" free vallocs[i] (mu held)? It drops only the shim's
- * reference: one the app retained (cuMemRetainAllocationHandle on the
- * cuMemAlloc pointer) and still holds stays resident. */
-static int valloc_frees(int i)
-{
-    return !vallocs[i].dropped && app_refs(vallocs[i].h) <= 0;
+    int nmap = 0, nmap_dropped = 0, nref = app_refs(h), nref_dropped = 0;
+    for (int i = 0; i < n_vallocs; i++) {
+        if (vallocs[i].dropped || vallocs[i].h != h) continue;
+        nmap++, nmap_dropped++;
+        nref++, nref_dropped++;
+    }
+    for (int k = 0; k < n_lmaps; k++) {
+        const struct lmap *l = &lmaps[k];
+        if (l->h != h) continue;
+        nmap++;
+        nref += l->ours;
+        if (!xd_eligible(k)) continue;
+        nmap_dropped++;
+        nref_dropped += l->ours || !l->app_rel;
+    }
+    return nmap && nmap == nmap_dropped && nref <= nref_dropped;
 }
 
 /* "plan": the GPU memory "release" would save and free, without doing it:
- * the cuMemAlloc allocations and the app's own device allocations it
- * frees (valloc_frees, xd_frees; host ones are not GPU memory). The tool subtracts it
+ * each physical allocation it frees (release_frees), counted once, if it
+ * is device memory (host ones are not GPU memory). The tool subtracts it
  * from what NVML says the process holds, to tell before any process
- * releases whether the driver checkpoint will fit in host memory. */
+ * releases whether the driver checkpoint will fit in host memory.
+ * The allocations are chosen under mu; their properties are read after mu
+ * is dropped, so no driver call is made under it here (the shim's locking
+ * rule, #3990). "plan" follows "quiesce", so the memory gate holds the
+ * app's maps, unmaps, retains and allocations meanwhile; a cuMemRelease
+ * can only drop a reference, which never keeps a counted allocation
+ * resident. */
+struct plan_item { CUdeviceptr va; size_t size; int device; };
 static void do_plan(char *reply, size_t n)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
-    unsigned long long b = 0;
-    for (int i = 0; i < n_vallocs; i++) if (valloc_frees(i)) b += vallocs[i].size;
+    struct plan_item *it = calloc((size_t)n_vallocs + (size_t)n_lmaps + 1, sizeof(*it));
+    if (!it) { pthread_mutex_unlock(&mu); snprintf(reply, n, "err busy (no memory)"); return; }
+    int ni = 0;
+    for (int i = 0; i < n_vallocs; i++) {
+        const struct valloc *v = &vallocs[i];
+        if (!v->dropped && release_frees(v->h)) it[ni++] = (struct plan_item){ v->va, v->size, 1 };  /* device */
+    }
     for (int k = 0; k < n_lmaps; k++) {
-        if (!xd_frees(k)) continue;
-        CUmemGenericAllocationHandle rh;
-        CUmemAllocationProp prop;
-        if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)lmaps[k].va) != CUDA_SUCCESS) continue;
-        CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &prop, rh);
-        REAL(r_release, "cuMemRelease")(rh);
-        if (r == CUDA_SUCCESS && prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE) b += lmaps[k].size;
+        const struct lmap *l = &lmaps[k];
+        int seen = 0;  /* each allocation once, by handle */
+        for (int i = 0; !seen && i < n_vallocs; i++) seen = !vallocs[i].dropped && vallocs[i].h == l->h;
+        for (int j = 0; !seen && j < k; j++) seen = lmaps[j].h == l->h;
+        if (!seen && release_frees(l->h)) it[ni++] = (struct plan_item){ l->va, l->size, 0 };
     }
     pthread_mutex_unlock(&mu);
+    unsigned long long b = 0;
+    for (int i = 0; i < ni; i++) {
+        if (!it[i].device) {
+            CUmemGenericAllocationHandle rh;
+            CUmemAllocationProp prop;
+            if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)it[i].va) != CUDA_SUCCESS) continue;
+            CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &prop, rh);
+            REAL(r_release, "cuMemRelease")(rh);
+            if (r != CUDA_SUCCESS || prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE) continue;
+        }
+        b += it[i].size;
+    }
+    free(it);
     snprintf(reply, n, "ok plan %llu", b);
 }
 

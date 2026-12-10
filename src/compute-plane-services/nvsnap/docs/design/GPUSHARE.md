@@ -685,10 +685,15 @@ rollback.
 - Memory plan, the same check before any process releases: once the
   processes are quiesced, and before this node votes `ok`, `suspend` asks
   each for what `release` would save (`plan`: its `cuMemAlloc` allocations
-  and the app's own device allocations it would free; one the app still
-  holds a handle reference to (`cuMemRetainAllocationHandle`, also on a
-  `cuMemAlloc` pointer), beyond the one `release` drops, stays resident and
-  is not counted). With `--store` it
+  and the app's own device allocations it would free). `plan` counts by
+  physical allocation (driver handle), never by address, and each one once:
+  an allocation counts only when `release` drops every live mapping of it
+  (an alias mapped at a second address through a retained handle keeps it
+  resident) and every
+  reference to it (a handle the app still holds from `cuMemCreate` or
+  `cuMemRetainAllocationHandle`, also on a `cuMemAlloc` pointer, beyond the
+  one `release` drops). `plan` reads allocation properties from the driver
+  only after dropping the shim's lock. With `--store` it
   subtracts that from NVML's figure; without one, `release` keeps what it
   saves in host memory, so all of NVML's figure counts. It compares the
   result with the same headroom, after every successful `quiesce` (a
