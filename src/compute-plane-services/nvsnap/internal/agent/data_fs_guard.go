@@ -273,14 +273,29 @@ func CheckDataFS(c DataFSCheck) DataFSVerdict {
 			if merr != nil {
 				problems = append(problems, fmt.Sprintf("image storage %s: mount table: %v", p, merr))
 			}
-			root := filepath.Clean(host(p))
-			for _, m := range mounts {
-				rel, err := filepath.Rel(root, m.Point)
-				if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "nvsnap-") {
+			// A child that is a symlink out of the root (resolved as the
+			// host would) is scanned at its target.
+			roots := []string{filepath.Clean(host(p))}
+			for _, k := range kids {
+				if strings.HasPrefix(k, "nvsnap-") {
 					continue
 				}
-				if _, ok := imageDev[m.Dev]; !ok {
-					imageDev[m.Dev] = filepath.Join(p, rel)
+				if r := filepath.Clean(host(filepath.Join(p, k))); !pathWithin(r, roots[0]) {
+					roots = append(roots, r)
+				}
+			}
+			for i, root := range roots {
+				for _, m := range mounts {
+					rel, err := filepath.Rel(root, m.Point)
+					if err != nil || rel == ".." || strings.HasPrefix(rel, "../") || (rel == "." && i == 0) {
+						continue
+					}
+					if i == 0 && strings.HasPrefix(rel, "nvsnap-") {
+						continue
+					}
+					if _, ok := imageDev[m.Dev]; !ok {
+						imageDev[m.Dev] = m.Point
+					}
 				}
 			}
 		case errors.Is(err, fs.ErrNotExist):
@@ -629,4 +644,9 @@ func unescapeMountPath(p string) string {
 		b.WriteByte(p[i])
 	}
 	return b.String()
+}
+
+// pathWithin reports whether p is dir or lies under it.
+func pathWithin(p, dir string) bool {
+	return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
 }

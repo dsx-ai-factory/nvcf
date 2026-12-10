@@ -733,3 +733,36 @@ func TestParseMountInfo(t *testing.T) {
 		}
 	}
 }
+
+// A runtime child that is a symlink out of the runtime root, with a
+// filesystem mounted below its target: that mount is image storage too.
+func TestCheckDataFSMountUnderASymlinkedRuntimeChild(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"var/lib/containerd", "var/lib/kubelet", "mnt/snap/snapshots"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := "io.containerd.snapshotter.v1.overlayfs"
+	if err := os.Symlink("/mnt/snap", filepath.Join(root, "var/lib/containerd", child)); err != nil {
+		t.Fatal(err)
+	}
+	f := fakeFS{dev: map[string]uint64{
+		filepath.Join(root, "var/lib/containerd"): devRoot,
+		filepath.Join(root, "mnt/snap"):           devRoot,
+		filepath.Join(root, "var/lib/kubelet"):    devRoot,
+		"/mnt/nvme/nvsnap/checkpoints":            devNVMe,
+	}, kids: map[string][]string{filepath.Join(root, "var/lib/containerd"): {child}}}
+	c := DataFSCheck{
+		DataDirs:     []DataDir{{Name: "checkpoints", Path: "/mnt/nvme/nvsnap/checkpoints"}},
+		ImageStorage: []string{"/var/lib/containerd"},
+		KubeletRoot:  "/var/lib/kubelet", HostRoot: root,
+		Stat: f.stat, Holds: f.holds, Children: f.children,
+		Mounts: func() ([]MountDev, error) {
+			return []MountDev{{Point: filepath.Join(root, "mnt/snap/snapshots"), Dev: devNVMe}}, nil
+		},
+	}
+	if v := CheckDataFS(c); v.Result != DataFSOnImage || v.Ready {
+		t.Errorf("snapshots under a symlinked snapshotter on the data disk: got %s ready=%v (%s), want on_image_fs", v.Result, v.Ready, v.Reason)
+	}
+}
