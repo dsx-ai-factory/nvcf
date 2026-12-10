@@ -104,18 +104,25 @@ secret into new control-plane pods.
 
 Create the secret only in `nvca-operator` on the compute cluster:
 
+Run this in the shell from step 2, which set `REGISTRY`, `REGISTRY_USER`, and
+`NGC_API_KEY`:
+
 ```bash
 kubectl --context <compute-plane-context> create namespace nvca-operator \
   --dry-run=client -o yaml | \
   kubectl --context <compute-plane-context> apply -f -
 
-printf '{"auths":{"nvcr.io":{"auth":"%s"}}}' \
-  "$(printf '%s:%s' '$oauthtoken' "$NGC_API_KEY" | base64 | tr -d '\n')" |
-  kubectl --context <compute-plane-context> create secret generic nvcr-creds \
-    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
-    --namespace=nvca-operator \
-    --dry-run=client -o yaml | \
-    kubectl --context <compute-plane-context> apply -f -
+if [ -z "$NGC_API_KEY" ] || [ -z "$REGISTRY" ] || [ -z "$REGISTRY_USER" ]; then
+  echo "Set REGISTRY, REGISTRY_USER and NGC_API_KEY as in step 2. Secret not changed." >&2
+else
+  printf '{"auths":{"%s":{"auth":"%s"}}}' "$REGISTRY" \
+    "$(printf '%s:%s' "$REGISTRY_USER" "$NGC_API_KEY" | base64 | tr -d '\n')" |
+    kubectl --context <compute-plane-context> create secret generic nvcr-creds \
+      --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin \
+      --namespace=nvca-operator \
+      --dry-run=client -o yaml | \
+      kubectl --context <compute-plane-context> apply -f -
+fi
 ```
 
 Reference it in the compute-plane environment file:
