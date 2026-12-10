@@ -261,21 +261,27 @@ func seedCmd(args []string) {
 	}
 	// A capture naming its generation is copied whole from that one
 	// generation or not at all: read before and after the copy, with the
-	// marker; any change and what was copied is removed.
-	gen, had := "", map[string]bool(nil)
+	// marker. A manifest it cannot read seeds nothing (it may be mid
+	// refill); one without a generation is v1's.
+	gen := ""
 	if *from != "" && *marker != "" && *links != "" {
-		if gen = manifestGen(*links); gen != "" {
-			had = listAll(*to)
+		var err error
+		if gen, err = manifestGen(*links); err != nil {
+			fmt.Printf("nvsnap: %s: cannot read its manifest (%v); the engine starts without it\n", *label, err)
+			*from = ""
 		}
 	}
 	if fi, err := os.Stat(*from); *from != "" && err == nil && fi.IsDir() {
 		if err := copyTree(*from, *to, *keepOwners); err != nil {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 		}
+		seedCopied()
 	}
-	if gen != "" && (!exists(*marker) || manifestGen(*links) != gen) {
+	if after, err := manifestGen(*links); gen != "" && (err != nil || after != gen || !exists(*marker)) {
+		// Everything under --to goes, an earlier attempt's files
+		// included: the cachedir starts empty and the engine compiles.
 		fmt.Printf("nvsnap: %s changed generation while copied; the engine starts without it\n", *label)
-		discardNew(*to, had)
+		emptyOut(*to)
 		*from = ""
 	}
 	_ = os.MkdirAll(*to, 0o777)
@@ -294,47 +300,31 @@ func seedCmd(args []string) {
 	fmt.Printf("nvsnap: seeded %s, %d files\n", *label, len(files))
 }
 
-// manifestGen is the generation a capture's manifest records; "" for
-// none or an unreadable manifest.
-func manifestGen(manifest string) string {
+// seedCopied runs after a seed's copy, before its generation is read
+// again. For tests.
+var seedCopied = func() {}
+
+// manifestGen is the generation a capture's manifest records; "" for one
+// that records none (v1's).
+func manifestGen(manifest string) (string, error) {
 	b, err := os.ReadFile(manifest)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	var m struct {
 		Gen string `json:"gen"`
 	}
-	if json.Unmarshal(b, &m) != nil {
-		return ""
+	if err := json.Unmarshal(b, &m); err != nil {
+		return "", err
 	}
-	return m.Gen
+	return m.Gen, nil
 }
 
-// listAll is every path under dir, relative, dir itself excluded.
-func listAll(dir string) map[string]bool {
-	out := map[string]bool{}
-	_ = filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
-		if rel, rerr := filepath.Rel(dir, p); err == nil && rerr == nil && rel != "." {
-			out[rel] = true
-		}
-		return nil
-	})
-	return out
-}
-
-// discardNew removes every path under dir that had does not list, deepest
-// first.
-func discardNew(dir string, had map[string]bool) {
-	now := listAll(dir)
-	paths := make([]string, 0, len(now))
-	for rel := range now {
-		if !had[rel] {
-			paths = append(paths, rel)
-		}
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(paths)))
-	for _, rel := range paths {
-		_ = os.RemoveAll(filepath.Join(dir, rel))
+// emptyOut removes everything under dir, keeping dir.
+func emptyOut(dir string) {
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 	}
 }
 

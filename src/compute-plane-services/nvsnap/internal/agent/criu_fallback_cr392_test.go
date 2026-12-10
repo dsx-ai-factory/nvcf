@@ -130,43 +130,6 @@ func TestRewriteStopsWhenAMarkerCannotBeRemoved(t *testing.T) {
 	}
 }
 
-// Disk freeing removes a capture's markers and directory under the
-// capture's lock, the one readyCachedirGen takes: a pod cannot mark the
-// copy in between. (lockCachedirCapture is new here: no run on
-// 392159f8b.)
-func TestDiskFreeingTakesTheCaptureLock(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Now()
-	id := webhook.FallbackCaptureID("cold", 0)
-	writeFiles(t, filepath.Join(dir, id, webhook.FallbackCaptureTree), map[string]string{"cache/torchinductor/k.bin": strings.Repeat("x", 1<<20)})
-	kc := fake.NewSimpleClientset(cachedirRecord("cold", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n1",
-		"startedAt.0": now.Add(-time.Hour).UTC().Format(time.RFC3339), "gen.0": testCachedirGen}))
-	h := &diskHost{avail: uint64(3 * tib), total: uint64(4 * tib)}
-	h.install(t)
-	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "n1", CheckpointDir: dir, CaptureDiskKeepPercent: 20}}
-	a.noteDiskWanted(int64(h.avail)+1<<19, now) //nolint:gosec // test sizes
-	records := listRecords(t, a)
-	unlock := lockCachedirCapture(id)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		a.retireForDisk(context.Background(), records, nil, now)
-	}()
-	time.Sleep(200 * time.Millisecond)
-	if _, err := os.Stat(filepath.Join(dir, id)); err != nil {
-		t.Errorf("the capture went while its lock was held: %v", err)
-	}
-	unlock()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the freeing never finished")
-	}
-	if _, err := os.Stat(filepath.Join(dir, id)); err == nil {
-		t.Error("the capture was not freed once the lock was released")
-	}
-}
-
 // Recovery of an interrupted freeing does not remove a capture whose rank
 // another claim took since the list: the freeing is renewed in a
 // compare-and-swap first, which a claimed rank fails.

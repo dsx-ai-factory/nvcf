@@ -224,6 +224,7 @@ go_test(
         "criu_companion_slots_test.go",
         "criu_companion_test.go",
         "criu_fallback_cr392_test.go",
+        "criu_fallback_cr3_test.go",
         "criu_fallback_ninth_regress_test.go",
         "criu_fallback_nscold_allow_test.go",
         "criu_fallback_nscold_cr_test.go",

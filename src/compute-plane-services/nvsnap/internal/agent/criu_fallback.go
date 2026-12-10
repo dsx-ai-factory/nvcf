@@ -992,6 +992,11 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	if lim.nsCold {
 		owner = cachedirOwnerNSCold
 	}
+	id := webhook.FallbackCaptureID(key, ordinal)
+	// Claim to record under the capture's lock: a pod's readyCachedirGen
+	// or a disk freeing of this capture cannot interleave with a new
+	// generation's write and publication.
+	defer lockCachedirCapture(id)()
 	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now(), owner)
 	if err != nil || !ok {
 		return false, err
@@ -1001,7 +1006,6 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.WithFields(logrus.Fields{"bytes": size, "max": lim.maxBytes}).Warn("CRIU fallback: the cachedir is larger than a cold namespace's capture may be; not capturing the rank")
 		return false, c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, size, cachedirOversize)
 	}
-	id := webhook.FallbackCaptureID(key, ordinal)
 	if lim.nsCold {
 		if lim.gen, err = newCachedirGen(); err != nil {
 			_ = c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "")
@@ -1019,8 +1023,8 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		// request): an empty generation would be every later pod's seed.
 		// The rank stays open for a later pod.
 		log.Info("CRIU fallback: the cold namespace cachedir has no compile cache yet; capturing on a later pod")
-		_ = os.RemoveAll(filepath.Join(c.a.config.CheckpointDir, id))
-		return false, c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "")
+		rmErr := os.RemoveAll(filepath.Join(c.a.config.CheckpointDir, id))
+		return false, errors.Join(rmErr, c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, ""))
 	}
 	if err == nil {
 		err = c.a.markCachedirReady(id)
@@ -1169,6 +1173,9 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 			man.Links[rel] = target
 			return nil
 		case info.Mode().IsRegular():
+			if cachedirBeforeCopy != nil {
+				cachedirBeforeCopy(rel)
+			}
 			if lim.nsCold && multiplyLinked(info) {
 				return nil // skipped (copyConfinedFile): not counted either
 			}
@@ -1228,6 +1235,10 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 	}
 	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
 }
+
+// cachedirBeforeCopy, when set, is called with each regular file's path
+// between the walk's lstat and its copy. For tests.
+var cachedirBeforeCopy func(rel string)
 
 // copyConfinedFile copies rel, opened through root without blocking on
 // anything but a regular file, to dst; it returns the bytes copied, -1
@@ -1382,6 +1393,9 @@ func completeCachedirCapture(dir string, lim cachedirLimits) error {
 // Only regular files the manifest lists and directories with a mode may
 // be there; links live in the manifest only.
 func nsColdTreeMatches(tree string, man cachedirManifest) error {
+	if _, ok := man.Modes["."]; !ok {
+		return errors.New("a cold namespace capture without its root's mode")
+	}
 	files := make(map[string]bool, len(man.Files))
 	for _, f := range man.Files {
 		files[f.Path] = true
@@ -1400,7 +1414,7 @@ func nsColdTreeMatches(tree string, man cachedirManifest) error {
 		rel = filepath.ToSlash(rel)
 		_, moded := man.Modes[rel]
 		switch {
-		case d.IsDir() && (rel == "." || moded):
+		case d.IsDir() && moded:
 			return nil
 		case d.Type().IsRegular() && files[rel]:
 			return nil
@@ -1632,6 +1646,11 @@ func (a *Agent) readyCachedirGen(ctx context.Context, key string, ordinal int, i
 	lim := cachedirLimits{nsCold: true}
 	if man, merr := readCachedirManifest(dir); merr == nil && man.Gen == gen && completeCachedirCapture(dir, lim) == nil {
 		return a.markCachedirReadyGen(id, gen)
+	}
+	// A cancelled rails fetch that may still write here keeps the
+	// directory as it is; EnsureLocal would refuse the fetch anyway.
+	if a.railsFetchStillRunning(ctx, id) {
+		return fmt.Errorf("capture %s: %w", id, errRailsFetchRunning)
 	}
 	if err := a.removeCachedirMarkers(id); err != nil {
 		return err
