@@ -51,16 +51,19 @@ type serviceName struct {
 // from into namespace to, the captured Services' cluster addresses moved
 // to their counterparts' ("OLD=NEW,...", for the inet address map) and
 // their names. captured is the record's Services
-// (nscapture.RecordedServices); target the Services of to, slices its
-// EndpointSlices, pods its pods and own the names of the pods this restore
-// restores. Into from itself, nothing.
+// (nscapture.RecordedServices); target the cluster's Services (the
+// counterparts are those of to; any namespace's may hold an address a
+// move would catch), slices to's EndpointSlices, pods its pods and own the
+// names of the pods this restore restores. Into from itself, nothing.
 func crossNamespaceServices(from, to string, captured []string, target []corev1.Service, slices []discoveryv1.EndpointSlice, pods []corev1.Pod, own map[string]bool) (string, []serviceName, error) {
 	if from == "" || from == to {
 		return "", nil, nil
 	}
 	now := map[string]corev1.Service{}
 	for _, s := range target {
-		now[s.Name] = s
+		if s.Namespace == to {
+			now[s.Name] = s
+		}
 	}
 	var moves []string
 	var names []serviceName
@@ -132,7 +135,7 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 	// addresses were given out again; two Services swapped them) would be
 	// reached as the moved one's counterpart. Refused before anything is
 	// restored, never applied in part.
-	if err := movesCrossTargets(moves, target, names, from, to); err != nil {
+	if err := movesCrossTargets(moves, target, names, captured, from, to); err != nil {
 		return "", nil, err
 	}
 	sort.Strings(moves)
@@ -140,17 +143,28 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 }
 
 // movesCrossTargets is an error naming the first address that moves ("OLD=NEW"
-// pairs) moves away from while the new namespace to has it: a cluster
-// address of a Service of target, or an address a restored name points at.
-func movesCrossTargets(moves []string, target []corev1.Service, names []serviceName, from, to string) error {
+// pairs) moves away from while something else has it: a cluster address of
+// a Service of target, in any namespace, or an address a restored name
+// points at. A captured Service still in from (captured) is the one holder
+// left out: its address is the one the move is for.
+func movesCrossTargets(moves []string, target []corev1.Service, names []serviceName, captured []string, from, to string) error {
 	if len(moves) == 0 {
 		return nil
 	}
+	source := map[string]bool{}
+	for _, c := range captured {
+		if name, _, ok := strings.Cut(c, "="); ok {
+			source[name] = true
+		}
+	}
 	held := map[string]string{}
 	for _, s := range target {
+		if s.Namespace == from && source[s.Name] {
+			continue
+		}
 		for _, ip := range nscapture.ServiceClusterIPs(s) {
 			if a := net.ParseIP(ip); a != nil {
-				held[a.String()] = "Service " + s.Name
+				held[a.String()] = "Service " + s.Name + " of namespace " + s.Namespace
 			}
 		}
 	}
@@ -172,8 +186,8 @@ func movesCrossTargets(moves []string, target []corev1.Service, names []serviceN
 			continue
 		}
 		if who, ok := held[a.String()]; ok {
-			return fmt.Errorf("the captured address %s of namespace %s moves to %s, but in %s %s has it: "+
-				"what is looked up there would be sent to the moved Service's counterpart; the restore elsewhere is refused", old, from, nw, to, who)
+			return fmt.Errorf("the captured address %s of namespace %s moves to %s (in %s), but %s has it: "+
+				"what the restored pods send to it would reach the moved Service's counterpart; the restore elsewhere is refused", old, from, nw, to, who)
 		}
 	}
 	return nil
