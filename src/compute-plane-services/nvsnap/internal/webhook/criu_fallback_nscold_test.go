@@ -6,6 +6,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -56,7 +57,8 @@ var nsColdCases = map[string]func(b *nsBed, rec *nscapture.Record){
 func coldCaseBed(t *testing.T, set func(b *nsBed, rec *nscapture.Record)) *nsBed {
 	t.Helper()
 	b := nsColdBed(t)
-	for k, rec := range b.records {
+	for k := range b.records {
+		rec := b.records[k]
 		rec.Refused = ""
 		set(b, &rec)
 		b.records[k] = rec
@@ -153,7 +155,7 @@ func TestNSColdCPUMemberUnchanged(t *testing.T) {
 	}
 	wb, _ := json.Marshal(want)
 	gb, _ := json.Marshal(got)
-	if string(wb) != string(gb) {
+	if !slices.Equal(wb, gb) {
 		t.Errorf("the CPU member's admission changed\n got: %s\nwant: %s", gb, wb)
 	}
 	if len(*calls) != 0 {
@@ -213,7 +215,7 @@ func TestNSColdNotForPlaceholdersOrHeldPods(t *testing.T) {
 		// Review finding 15: a held pod's admission is byte-identical.
 		wb, _ := json.Marshal(want)
 		gb, _ := json.Marshal(got)
-		if string(wb) != string(gb) {
+		if !slices.Equal(wb, gb) {
 			t.Fatalf("held pod %s: the admission changed\n got: %s\nwant: %s", p.Name, gb, wb)
 		}
 		if strings.Contains(string(gb), FallbackReasonAnnotation) {

@@ -40,8 +40,9 @@ func TestCRIUFallbackForPinned(t *testing.T) {
 	claimRecordName(criuGroupConfigMapName(other), time.Now())
 	a.criuFallbackFor(ctx, "fn", "cache://cfg", 0, "") // warms the driver view
 	calls := func() string {
-		var out []string
-		for _, act := range cs.Actions() {
+		acts := cs.Actions()
+		out := make([]string, 0, len(acts))
+		for _, act := range acts {
 			s := act.GetVerb() + " " + act.GetResource().Resource
 			if g, ok := act.(k8stesting.GetAction); ok {
 				s += " " + strings.ReplaceAll(strings.ReplaceAll(g.GetName(), own, "OWN"), other, "OTHER")

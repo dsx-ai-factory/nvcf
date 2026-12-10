@@ -83,10 +83,10 @@ func TestRetireForDiskDetachesBeforeReleasingTheRank(t *testing.T) {
 	if !released {
 		t.Fatal("the rank was not released")
 	}
-	if _, err := os.Stat(filepath.Join(tree, "cache/torchinductor/fresh.bin")); err != nil {
+	if _, err := os.Stat(filepath.Join(tree, "cache", "torchinductor", "fresh.bin")); err != nil {
 		t.Fatalf("the new claimer's capture was removed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(tree, "cache/torchinductor/k.bin")); err == nil {
+	if _, err := os.Stat(filepath.Join(tree, "cache", "torchinductor", "k.bin")); err == nil {
 		t.Fatal("the freed capture is still there")
 	}
 }

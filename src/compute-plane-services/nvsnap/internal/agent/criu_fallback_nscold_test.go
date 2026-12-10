@@ -64,15 +64,15 @@ func fastCapture(t *testing.T, maxBytes int64) string {
 	return pods
 }
 
-// stampedPod is a Ready rank ordinal of cache://cfg stamped with reason,
+// stampedPod is a Ready rank 0 of cache://cfg stamped with reason,
 // its cachedir emptyDir holding files.
-func stampedPod(t *testing.T, pods, uid string, ordinal int, reason string, files map[string]string) (*corev1.Pod, string) {
+func stampedPod(t *testing.T, pods, uid, reason string, files map[string]string) (pod *corev1.Pod, vol string) {
 	t.Helper()
-	pod := ready(enginePod(ordinal))
+	pod = ready(enginePod(0))
 	pod.UID = types.UID(uid)
 	pod.Annotations[webhook.FallbackReasonAnnotation] = reason
 	pod.Spec.Volumes = []corev1.Volume{{Name: webhook.CacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
-	vol := filepath.Join(pods, uid, "volumes", "kubernetes.io~empty-dir", webhook.CacheDirVolumeName)
+	vol = filepath.Join(pods, uid, "volumes", "kubernetes.io~empty-dir", webhook.CacheDirVolumeName)
 	writeFiles(t, vol, files)
 	return pod, vol
 }
@@ -103,7 +103,7 @@ func TestCachedirSeedFor(t *testing.T) {
 	a, cs := fallbackAgent(t)
 	key := fnKey(t, a)
 	ctx := context.Background()
-	if id, b, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != "" || b != 0 {
+	if id, b, ok := seedTriple(ctx, a, "fn", 0); !ok || id != "" || b != 0 {
 		t.Fatalf("no record: %q %d %v", id, b, ok)
 	}
 	r := record(cachedirRecordName(key), map[string]string{"rank.0": "complete", "bytes.0": "7", "owner.0": "ns-cold", "gen.0": testCachedirGen})
@@ -111,16 +111,16 @@ func TestCachedirSeedFor(t *testing.T) {
 	if _, err := cs.CoreV1().ConfigMaps(r.Namespace).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if id, b, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != webhook.FallbackCaptureID(key, 0) || b != 7 {
+	if id, b, ok := seedTriple(ctx, a, "fn", 0); !ok || id != webhook.FallbackCaptureID(key, 0) || b != 7 {
 		t.Fatalf("complete: %q %d %v", id, b, ok)
 	}
-	if _, _, ok := seedTriple(a, ctx, "no-such-namespace", "cache://cfg", 0); ok {
+	if _, _, ok := seedTriple(ctx, a, "no-such-namespace", 0); ok {
 		t.Fatal("an unreadable scope said yes")
 	}
 	cs.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "x", nil)
 	})
-	if id, _, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != "" {
+	if id, _, ok := seedTriple(ctx, a, "fn", 0); !ok || id != "" {
 		t.Fatalf("unreadable record: %q %v", id, ok)
 	}
 }
@@ -197,7 +197,7 @@ func TestNSColdCaptureExcludesTheModel(t *testing.T) {
 	}
 	tree := filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID("cold", 0), webhook.FallbackCaptureTree)
 	for _, p := range []string{"model", "cache/.cache/huggingface"} {
-		if _, err := os.Lstat(filepath.Join(tree, p)); err == nil {
+		if _, lerr := os.Lstat(filepath.Join(tree, p)); lerr == nil {
 			t.Errorf("%s captured", p)
 		}
 	}
@@ -238,7 +238,7 @@ func TestCaptureFallbackRankNSCold(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
 	pods := fastCapture(t, 1<<20)
-	pod, _ := stampedPod(t, pods, "uid-cold", 0, webhook.FallbackNSCold, coldTree)
+	pod, _ := stampedPod(t, pods, "uid-cold", webhook.FallbackNSCold, coldTree)
 	if again, err := c.captureFallbackRank(context.Background(), pod); err != nil || again {
 		t.Fatalf("capture: %v again %v", err, again)
 	}
@@ -258,7 +258,7 @@ func TestNSColdOversizeBeforeTheClaim(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
 	pods := fastCapture(t, coldTreeCacheBytes-1)
-	pod, _ := stampedPod(t, pods, "uid-big", 0, webhook.FallbackNSCold, coldTree)
+	pod, _ := stampedPod(t, pods, "uid-big", webhook.FallbackNSCold, coldTree)
 	if again, err := c.captureFallbackRank(context.Background(), pod); err != nil || again {
 		t.Fatalf("capture: %v again %v", err, again)
 	}
@@ -278,7 +278,7 @@ func TestNSColdOversizeDuringTheCopy(t *testing.T) {
 	a, cs := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
 	pods := fastCapture(t, 64)
-	pod, vol := stampedPod(t, pods, "uid-grow", 0, webhook.FallbackNSCold, coldTree)
+	pod, vol := stampedPod(t, pods, "uid-grow", webhook.FallbackNSCold, coldTree)
 	cs.PrependReactor("create", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		writeFiles(t, vol, map[string]string{"cache/torchinductor/zz/late.bin": strings.Repeat("x", 100)})
 		return false, nil, nil
@@ -311,7 +311,7 @@ func TestNSColdOversizeClaimReaperClaim(t *testing.T) {
 	c := &criuAutoRestorer{a: a}
 	ctx := context.Background()
 	pods := fastCapture(t, coldTreeCacheBytes-1)
-	pod, _ := stampedPod(t, pods, "uid-1", 0, webhook.FallbackNSCold, coldTree)
+	pod, _ := stampedPod(t, pods, "uid-1", webhook.FallbackNSCold, coldTree)
 	if _, err := c.captureFallbackRank(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
@@ -326,7 +326,7 @@ func TestNSColdOversizeClaimReaperClaim(t *testing.T) {
 		t.Fatalf("after a reaper pass: %v", d)
 	}
 	nsColdMaxBytes = 1 << 20 // even a later, larger cap does not reopen the rank
-	second, _ := stampedPod(t, pods, "uid-2", 0, webhook.FallbackNSCold, coldTree)
+	second, _ := stampedPod(t, pods, "uid-2", webhook.FallbackNSCold, coldTree)
 	if _, err := c.captureFallbackRank(ctx, second); err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +349,7 @@ func TestV1CaptureHasNoCap(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
 	pods := fastCapture(t, 1)
-	pod, _ := stampedPod(t, pods, "uid-v1", 0, "failed", coldTree)
+	pod, _ := stampedPod(t, pods, "uid-v1", "failed", coldTree)
 	if again, err := c.captureFallbackRank(context.Background(), pod); err != nil || again {
 		t.Fatalf("capture: %v again %v", err, again)
 	}
@@ -573,7 +573,7 @@ func TestCachedirSeedForSkipsV1AndOversizeCaptures(t *testing.T) {
 		if _, err := cs.CoreV1().ConfigMaps(r.Namespace).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		id, _, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0)
+		id, _, ok := seedTriple(ctx, a, "fn", 0)
 		if !ok || (id != "") != tc.seed {
 			t.Errorf("%s: seeded from %q (ok %v), want seeded %v", tc.name, id, ok, tc.seed)
 		}

@@ -23,13 +23,13 @@ func TestNSColdCapSkipsHardlinkedFiles(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
 	pods := fastCapture(t, 64)
-	pod, vol := stampedPod(t, pods, "uid-links", 0, webhook.FallbackNSCold, map[string]string{
+	pod, vol := stampedPod(t, pods, "uid-links", webhook.FallbackNSCold, map[string]string{
 		"cache/torchinductor/a.py": "code", "cache/torchinductor/big": strings.Repeat("x", 100)})
 	// Two allowlisted names for one inode, past the cap together.
-	if err := os.MkdirAll(filepath.Join(vol, "cache/.triton/cache"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(vol, "cache", ".triton", "cache"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(filepath.Join(vol, "cache/torchinductor/big"), filepath.Join(vol, "cache/.triton/cache/big")); err != nil {
+	if err := os.Link(filepath.Join(vol, "cache", "torchinductor", "big"), filepath.Join(vol, "cache", ".triton", "cache", "big")); err != nil {
 		t.Fatal(err)
 	}
 	if again, err := c.captureFallbackRank(context.Background(), pod); err != nil || again {
@@ -47,7 +47,7 @@ func TestNSColdEmptyCaptureLeavesTheRankOpen(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
 	pods := fastCapture(t, 1<<20)
-	pod, _ := stampedPod(t, pods, "uid-empty", 0, webhook.FallbackNSCold, map[string]string{"model/blobs/b1": "weights"})
+	pod, _ := stampedPod(t, pods, "uid-empty", webhook.FallbackNSCold, map[string]string{"model/blobs/b1": "weights"})
 	if again, err := c.captureFallbackRank(context.Background(), pod); err != nil || again {
 		t.Fatalf("capture: %v again %v", err, again)
 	}
@@ -78,10 +78,10 @@ func TestTreeSignatureOfAMissingRoot(t *testing.T) {
 func TestCopyReportsTheOpenedFilesMode(t *testing.T) {
 	src := t.TempDir()
 	writeFiles(t, src, map[string]string{"cache/torchinductor/f": "old", "cache/torchinductor/g": "secret"})
-	if err := os.Chmod(filepath.Join(src, "cache/torchinductor/f"), 0o644); err != nil {
+	if err := os.Chmod(filepath.Join(src, "cache", "torchinductor", "f"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(filepath.Join(src, "cache/torchinductor/g"), 0o600); err != nil {
+	if err := os.Chmod(filepath.Join(src, "cache", "torchinductor", "g"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	root, err := os.OpenRoot(src)
@@ -89,7 +89,7 @@ func TestCopyReportsTheOpenedFilesMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	if err := os.Rename(filepath.Join(src, "cache/torchinductor/g"), filepath.Join(src, "cache/torchinductor/f")); err != nil {
+	if err = os.Rename(filepath.Join(src, "cache", "torchinductor", "g"), filepath.Join(src, "cache", "torchinductor", "f")); err != nil {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(t.TempDir(), "f")
@@ -125,7 +125,7 @@ func TestRewriteStopsWhenAMarkerCannotBeRemoved(t *testing.T) {
 	if _, err := a.writeCachedirCapture(src, id, cachedirLimits{nsCold: true, gen: testCachedirGen}); err == nil {
 		t.Error("the rewrite went on with a marker it could not remove")
 	}
-	if _, err := os.Stat(filepath.Join(tree, "cache/torchinductor/old.py")); err != nil {
+	if _, err := os.Stat(filepath.Join(tree, "cache", "torchinductor", "old.py")); err != nil {
 		t.Errorf("the tree under the surviving marker changed: %v", err)
 	}
 }
@@ -191,7 +191,7 @@ func TestRecoveryKeepsAReplacementCapture(t *testing.T) {
 	}
 	writeFiles(t, filepath.Join(dir, id, webhook.FallbackCaptureTree), map[string]string{"cache/torchinductor/new.py": "new"})
 	a.recoverNSColdFreeing(context.Background(), listed)
-	if _, err := os.Stat(filepath.Join(dir, id, webhook.FallbackCaptureTree, "cache/torchinductor/new.py")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, id, webhook.FallbackCaptureTree, "cache", "torchinductor", "new.py")); err != nil {
 		t.Errorf("recovery removed the replacement capture: %v", err)
 	}
 	if d := getRecord(t, a, cachedirRecordName("cold")); d["rank.0"] != cachedirCapturing {

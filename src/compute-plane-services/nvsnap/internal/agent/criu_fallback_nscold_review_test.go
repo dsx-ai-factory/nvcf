@@ -28,7 +28,7 @@ func TestNSColdCaptureSkipsHardlinks(t *testing.T) {
 	a := bundleAgent(t)
 	src := t.TempDir()
 	writeFiles(t, src, map[string]string{"cache/.netrc": netrcBody, "cache/.cache/vllm/plan": "plan"})
-	if err := os.Link(filepath.Join(src, "cache/.netrc"), filepath.Join(src, "cache/.cache/vllm/x")); err != nil {
+	if err := os.Link(filepath.Join(src, "cache", ".netrc"), filepath.Join(src, "cache", ".cache", "vllm", "x")); err != nil {
 		t.Fatal(err)
 	}
 	id := webhook.FallbackCaptureID("cold", 0)
@@ -41,10 +41,10 @@ func TestNSColdCaptureSkipsHardlinks(t *testing.T) {
 			t.Error("a hardlink of $HOME/.netrc was captured")
 		}
 	}
-	if _, err := os.Lstat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache/.cache/vllm/x")); err == nil {
+	if _, err := os.Lstat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache", ".cache", "vllm", "x")); err == nil {
 		t.Error("the hardlink is in the tree")
 	}
-	if _, err := os.Lstat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache/.cache/vllm/plan")); err != nil {
+	if _, err := os.Lstat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache", ".cache", "vllm", "plan")); err != nil {
 		t.Errorf("the plan was not captured: %v", err)
 	}
 }
@@ -55,16 +55,15 @@ func TestNSColdCaptureSkipsHardlinks(t *testing.T) {
 func TestNSColdCopyFollowsNoLinks(t *testing.T) {
 	src := t.TempDir()
 	writeFiles(t, src, map[string]string{"cache/.netrc": netrcBody, "cache/.cache/vllm/real": "plan"})
-	_, err := os.Lstat(filepath.Join(src, "cache/.cache/vllm/real"))
-	if err != nil {
+	if _, err := os.Lstat(filepath.Join(src, "cache", ".cache", "vllm", "real")); err != nil {
 		t.Fatal(err)
 	}
 	// The swap: the walk saw a regular file here.
-	if err := os.Symlink("../../.netrc", filepath.Join(src, "cache/.cache/vllm/plan")); err != nil {
+	if err := os.Symlink("../../.netrc", filepath.Join(src, "cache", ".cache", "vllm", "plan")); err != nil {
 		t.Fatal(err)
 	}
 	// And a directory swapped for a link to HOME.
-	if err := os.Symlink("..", filepath.Join(src, "cache/.cache/flashinfer")); err != nil {
+	if err := os.Symlink("..", filepath.Join(src, "cache", ".cache", "flashinfer")); err != nil {
 		t.Fatal(err)
 	}
 	root, err := os.OpenRoot(src)
@@ -111,16 +110,16 @@ func TestFetchOfAColdCaptureIsCheckedForAnyPod(t *testing.T) {
 	if err := completeCachedirCapture(dir, cachedirLimits{}); err == nil {
 		t.Error("a fetch accepted a cold namespace tree holding a file its manifest does not list")
 	}
-	if err := os.Remove(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/.netrc")); err != nil {
+	if err := os.Remove(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", ".netrc")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/.cache/vllm/plan"), 0o666); err != nil {
+	if err := os.Chmod(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", ".cache", "vllm", "plan"), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	if err := completeCachedirCapture(dir, cachedirLimits{}); err != nil {
 		t.Fatal(err)
 	}
-	if fi, _ := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/.cache/vllm/plan")); fi.Mode().Perm() != 0o600 {
+	if fi, _ := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", ".cache", "vllm", "plan")); fi.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v, want the recorded 0600", fi.Mode().Perm())
 	}
 	t.Run("a stale generation never seeds", checkStaleGenerationNeverSeeds)
@@ -132,7 +131,7 @@ func TestNSColdCaptureKeepsSpecialBits(t *testing.T) {
 	a := bundleAgent(t)
 	src := t.TempDir()
 	writeFiles(t, src, map[string]string{"cache/.cache/vllm/plan": "plan"})
-	vllm := filepath.Join(src, "cache/.cache/vllm")
+	vllm := filepath.Join(src, "cache", ".cache", "vllm")
 	if err := os.Chmod(vllm, 0o2775|os.ModeSetgid); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +143,7 @@ func TestNSColdCaptureKeepsSpecialBits(t *testing.T) {
 	if _, err := a.writeCachedirCapture(src, id, cachedirLimits{nsCold: true, maxBytes: 1 << 20}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.Stat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache/.cache/vllm"))
+	got, err := os.Stat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache", ".cache", "vllm"))
 	if err != nil || got.Mode()&os.ModeSetgid == 0 {
 		t.Errorf("the captured directory lost setgid: %v %v", got.Mode(), err)
 	}

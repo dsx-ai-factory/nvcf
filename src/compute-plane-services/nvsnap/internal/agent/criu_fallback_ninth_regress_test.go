@@ -34,7 +34,7 @@ func seedFromCapture(t *testing.T, dir, dst string) {
 		case info.IsDir():
 			return os.MkdirAll(out, 0o755)
 		case info.Mode().IsRegular():
-			in, err := os.Open(p)
+			in, err := os.Open(p) //nolint:gosec // reads the test's own temp tree
 			if err != nil {
 				return err
 			}
@@ -83,34 +83,34 @@ func checkColdSeedCarriesNoCredentials(t *testing.T) {
 	}
 	pods := fastCapture(t, 1<<20)
 	c := &criuAutoRestorer{a: a}
-	pod, vol := stampedPod(t, pods, "uid-sr-a", 0, webhook.FallbackNSCold, map[string]string{
+	pod, vol := stampedPod(t, pods, "uid-sr-a", webhook.FallbackNSCold, map[string]string{
 		"cache/.triton/cache/k.so": "kernel",
 		"cache/.netrc":             "machine hub login u password p",
 	})
 	pod.Namespace = "sr-a"
-	if err := os.Chmod(filepath.Join(vol, "cache/.netrc"), 0o600); err != nil {
+	if err := os.Chmod(filepath.Join(vol, "cache", ".netrc"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if again, err := c.captureFallbackRank(ctx, pod); err != nil || again {
 		t.Fatalf("capture: %v again %v", err, again)
 	}
-	id, _, ok := seedTriple(a, ctx, "sr-b", "cache://cfg", 0)
+	id, _, ok := seedTriple(ctx, a, "sr-b", 0)
 	if !ok || id == "" {
 		t.Fatalf("the second namespace is not seeded: %q %v", id, ok)
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	dst := t.TempDir()
 	seedFromCapture(t, dir, dst)
-	if b, err := os.ReadFile(filepath.Join(dst, "cache/.triton/cache/k.so")); err != nil || string(b) != "kernel" {
+	if b, err := os.ReadFile(filepath.Join(dst, "cache", ".triton", "cache", "k.so")); err != nil || string(b) != "kernel" {
 		t.Errorf("the kernel did not arrive: %q %v", b, err)
 	}
-	if _, err := os.Lstat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/.netrc")); err == nil {
+	if _, err := os.Lstat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", ".netrc")); err == nil {
 		t.Error("the capture holds $HOME/.netrc")
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, cachedirManifestFile)); err == nil && strings.Contains(string(b), ".netrc") {
 		t.Error("the capture's manifest names $HOME/.netrc")
 	}
-	if _, err := os.Lstat(filepath.Join(dst, "cache/.netrc")); err == nil {
+	if _, err := os.Lstat(filepath.Join(dst, "cache", ".netrc")); err == nil {
 		t.Error("the seeded namespace holds $HOME/.netrc")
 	}
 }
@@ -135,16 +135,16 @@ func checkMixedRanksSeedOnlyTheColdRank(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if id, _, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != "" {
+	if id, _, ok := seedTriple(ctx, a, "fn", 0); !ok || id != "" {
 		t.Errorf("rank 0's v1 capture qualifies as a compile-cache seed: %q", id)
 	}
-	if id, b, ok := seedTriple(a, ctx, "fn", "cache://cfg", 1); !ok || id != webhook.FallbackCaptureID(key, 1) || b != 5 {
+	if id, b, ok := seedTriple(ctx, a, "fn", 1); !ok || id != webhook.FallbackCaptureID(key, 1) || b != 5 {
 		t.Errorf("rank 1's cold namespace capture: %q %d %v", id, b, ok)
 	}
 }
 
 // seedTriple is cachedirSeedFor's capture, bytes and ok.
-func seedTriple(a *Agent, ctx context.Context, ns, uri string, ordinal int) (string, int64, bool) {
-	s, ok := a.cachedirSeedFor(ctx, ns, uri, ordinal)
+func seedTriple(ctx context.Context, a *Agent, ns string, ordinal int) (id string, bytes int64, ok bool) {
+	s, ok := a.cachedirSeedFor(ctx, ns, "cache://cfg", ordinal)
 	return s.Capture, s.Bytes, ok
 }

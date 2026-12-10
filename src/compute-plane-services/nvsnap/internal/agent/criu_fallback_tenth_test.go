@@ -40,13 +40,13 @@ func helperBin(t *testing.T) string {
 	t.Helper()
 	if p := os.Getenv("NVSNAP_HELPER_BIN"); p != "" {
 		if abs, err := filepath.Abs(p); err == nil {
-			if _, err := os.Stat(abs); err == nil {
+			if _, err := os.Stat(abs); err == nil { //nolint:gosec // path from the test env
 				return abs
 			}
 		}
 		if rf := os.Getenv("TEST_SRCDIR"); rf != "" {
 			for _, base := range []string{filepath.Join(rf, os.Getenv("TEST_WORKSPACE")), filepath.Join(rf, "_main")} {
-				if _, err := os.Stat(filepath.Join(base, p)); err == nil {
+				if _, err := os.Stat(filepath.Join(base, p)); err == nil { //nolint:gosec // path from the test env
 					return filepath.Join(base, p)
 				}
 			}
@@ -56,7 +56,7 @@ func helperBin(t *testing.T) string {
 	_, self, _, _ := runtime.Caller(0)
 	pkg := filepath.Join(filepath.Dir(self), "..", "..", "cmd", "nvsnap-helper")
 	bin := filepath.Join(t.TempDir(), "nvsnap-helper")
-	cmd := exec.Command("go", "build", "-o", bin, ".")
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, ".") //nolint:gosec // builds the helper under test
 	cmd.Dir = pkg
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build the seed helper: %v\n%s", err, out)
@@ -87,7 +87,7 @@ func checkStaleGenerationNeverSeeds(t *testing.T) {
 
 	// B: the rank captured again from a cold namespace pod.
 	pods := fastCapture(t, 1<<20)
-	podB, _ := stampedPod(t, pods, "uid-b", 0, webhook.FallbackNSCold, map[string]string{
+	podB, _ := stampedPod(t, pods, "uid-b", webhook.FallbackNSCold, map[string]string{
 		"cache/torchinductor/new.py": "new", "cache/.netrc": netrcBody})
 	if again, err := (&criuAutoRestorer{a: aB}).captureFallbackRank(ctx, podB); err != nil || again {
 		t.Fatalf("capture on B: %v again %v", err, again)
@@ -107,9 +107,9 @@ func checkStaleGenerationNeverSeeds(t *testing.T) {
 	fetch := cachedirFetch
 	t.Cleanup(func() { cachedirFetch = fetch })
 	fetched := make(chan struct{})
-	cachedirFetch = func(_ context.Context, a *Agent, id string) error {
+	cachedirFetch = func(ctx context.Context, a *Agent, id string) error {
 		defer close(fetched)
-		return exec.Command("cp", "-a", filepath.Join(aB.config.CheckpointDir, id), a.config.CheckpointDir+"/").Run()
+		return exec.CommandContext(ctx, "cp", "-a", filepath.Join(aB.config.CheckpointDir, id), a.config.CheckpointDir+"/").Run() //nolint:gosec // test stub copying its own temp tree
 	}
 	// The stub is restored only once the fetch goroutine has called it.
 	t.Cleanup(func() { waitFetched(t, fetched) })
@@ -127,19 +127,19 @@ func checkStaleGenerationNeverSeeds(t *testing.T) {
 	if webhook.ValidFallbackGen(seed.Gen) {
 		marker = filepath.Join(ready, webhook.FallbackReadyGenFile(seed.Gen))
 	}
-	out, err := exec.Command(helperBin(t), "seed", "--from", filepath.Join(aA.config.CheckpointDir, id, webhook.FallbackCaptureTree),
+	out, err := exec.CommandContext(ctx, helperBin(t), "seed", "--from", filepath.Join(aA.config.CheckpointDir, id, webhook.FallbackCaptureTree), //nolint:gosec // runs the helper under test
 		"--to", dst, "--label", "test", "--index", ".nvsnap-seeded", "--marker", marker, "--deadline", "5",
 		"--links", filepath.Join(aA.config.CheckpointDir, id, webhook.FallbackManifestFile), "--keep-owners").CombinedOutput()
 	if err != nil {
 		t.Fatalf("seed: %v\n%s", err, out)
 	}
-	if _, err := os.Lstat(filepath.Join(dst, "cache/.netrc")); err == nil {
+	if _, err := os.Lstat(filepath.Join(dst, "cache", ".netrc")); err == nil {
 		t.Error("the pod was seeded with the previous generation's $HOME/.netrc")
 	}
-	if _, err := os.Lstat(filepath.Join(dst, "cache/torchinductor/old.py")); err == nil {
+	if _, err := os.Lstat(filepath.Join(dst, "cache", "torchinductor", "old.py")); err == nil {
 		t.Error("the pod was seeded with the previous generation")
 	}
-	if b, err := os.ReadFile(filepath.Join(dst, "cache/torchinductor/new.py")); err != nil || string(b) != "new" {
+	if b, err := os.ReadFile(filepath.Join(dst, "cache", "torchinductor", "new.py")); err != nil || string(b) != "new" {
 		t.Errorf("B's capture did not arrive: %q %v\n%s", b, err, out)
 	}
 	// A seed already mounted sees the new generation: the directory is
@@ -216,7 +216,7 @@ func TestReadyCachedirGenIgnoresAnObsoleteGeneration(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyGenFile(g2))); err != nil {
 		t.Errorf("the current generation's marker went: %v", err)
 	}
-	if b, err := os.ReadFile(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/torchinductor/a.py")); err != nil || string(b) != "g2" {
+	if b, err := os.ReadFile(filepath.Join(dir, webhook.FallbackCaptureTree, "cache", "torchinductor", "a.py")); err != nil || string(b) != "g2" {
 		t.Errorf("the current generation's copy changed: %q %v", b, err)
 	}
 }

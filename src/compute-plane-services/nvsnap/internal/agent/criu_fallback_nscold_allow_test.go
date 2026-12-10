@@ -53,13 +53,13 @@ func TestNSColdCaptureCopiesOnlyCompileCaches(t *testing.T) {
 	a := bundleAgent(t)
 	src := t.TempDir()
 	writeFiles(t, src, homeTree)
-	if err := os.Chmod(filepath.Join(src, "cache/.cache/vllm/plan"), 0o600); err != nil {
+	if err := os.Chmod(filepath.Join(src, "cache", ".cache", "vllm", "plan"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../.netrc", filepath.Join(src, "cache/.git-credentials")); err != nil {
+	if err := os.Symlink("../.netrc", filepath.Join(src, "cache", ".git-credentials")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("plan", filepath.Join(src, "cache/.cache/vllm/latest")); err != nil {
+	if err := os.Symlink("plan", filepath.Join(src, "cache", ".cache", "vllm", "latest")); err != nil {
 		t.Fatal(err)
 	}
 	id := webhook.FallbackCaptureID("cold", 0)
@@ -67,7 +67,7 @@ func TestNSColdCaptureCopiesOnlyCompileCaches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var files []string
+	files := make([]string, 0, len(man.Files))
 	var want int64
 	for _, f := range man.Files {
 		files = append(files, f.Path)
@@ -92,7 +92,7 @@ func TestNSColdCaptureCopiesOnlyCompileCaches(t *testing.T) {
 	}
 	tree := filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree)
 	for _, p := range []string{"cache/.netrc", "cache/.ssh", "cache/.config", "cache/.cache/huggingface", "cache/.bash_history", "cache/notes.txt", "model"} {
-		if _, err := os.Lstat(filepath.Join(tree, p)); err == nil {
+		if _, lerr := os.Lstat(filepath.Join(tree, p)); lerr == nil {
 			t.Errorf("%s captured", p)
 		}
 	}
@@ -107,8 +107,8 @@ func TestNSColdCaptureCopiesOnlyCompileCaches(t *testing.T) {
 	if _, ok := man.Modes["."]; !ok {
 		t.Error("the cachedir's own mode is not recorded")
 	}
-	if _, size, err := treeSignatureOf(src, cachedirLimits{nsCold: true}); err != nil || size != want {
-		t.Errorf("signature %d bytes %v, want %d", size, err, want)
+	if _, size, serr := treeSignatureOf(src, cachedirLimits{nsCold: true}); serr != nil || size != want {
+		t.Errorf("signature %d bytes %v, want %d", size, serr, want)
 	}
 	v1, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("v1", 0), cachedirLimits{})
 	if err != nil {
@@ -215,7 +215,7 @@ func TestNSColdFetchAppliesTheModes(t *testing.T) {
 	// A fetch that left everything open.
 	_ = filepath.Walk(tree, func(p string, info os.FileInfo, err error) error {
 		if err == nil {
-			_ = os.Chmod(p, 0o777)
+			_ = os.Chmod(p, 0o777) //nolint:gosec // test cleanup of its own temp tree
 		}
 		return nil
 	})
@@ -254,10 +254,10 @@ func TestNSColdOwnerIsPerRank(t *testing.T) {
 	if err := c.endCachedirRankGen(ctx, key, 1, 5, cachedirComplete, testCachedirGen); err != nil {
 		t.Fatal(err)
 	}
-	if id, _, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != "" {
+	if id, _, ok := seedTriple(ctx, a, "fn", 0); !ok || id != "" {
 		t.Errorf("rank 0's v1 capture seeds a cold namespace pod: %q", id)
 	}
-	if id, b, ok := seedTriple(a, ctx, "fn", "cache://cfg", 1); !ok || id != webhook.FallbackCaptureID(key, 1) || b != 5 {
+	if id, b, ok := seedTriple(ctx, a, "fn", 1); !ok || id != webhook.FallbackCaptureID(key, 1) || b != 5 {
 		t.Errorf("rank 1's own capture: %q %d %v", id, b, ok)
 	}
 	d := getRecord(t, a, cachedirRecordName(key))

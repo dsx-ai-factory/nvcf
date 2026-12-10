@@ -300,8 +300,8 @@ func (m *Mutator) cacheDirPatchesAt(pod *corev1.Pod, ci int, nsCold bool) []Patc
 	}
 	main := pod.Spec.Containers[ci]
 	if nsCold {
-		for _, v := range pod.Spec.Volumes {
-			if v.Name == cacheDirVolumeName {
+		for i := range pod.Spec.Volumes {
+			if pod.Spec.Volumes[i].Name == cacheDirVolumeName {
 				return nil
 			}
 		}

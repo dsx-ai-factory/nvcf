@@ -162,14 +162,14 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 		}
 		if !gated && (!ok || recordUsable(g)) && (ok || !nsColdRecordKept(r.Data, now)) {
 			rv := r.ResourceVersion
-			err := cms.Delete(ctx, r.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
-			if err == nil || apierrors.IsNotFound(err) {
+			derr := cms.Delete(ctx, r.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
+			if derr == nil || apierrors.IsNotFound(derr) {
 				continue
 			}
 			// Not deleted (changed since the list, or the delete failed):
 			// the record stays, and so do the captures it names.
-			if !apierrors.IsConflict(err) {
-				a.log.WithError(err).WithField("record", r.Name).Warn("checkpoint reaper: cannot delete a cachedir record no configuration falls back to")
+			if !apierrors.IsConflict(derr) {
+				a.log.WithError(derr).WithField("record", r.Name).Warn("checkpoint reaper: cannot delete a cachedir record no configuration falls back to")
 			}
 		}
 		for k, v := range r.Data {

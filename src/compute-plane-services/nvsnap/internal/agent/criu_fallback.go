@@ -184,7 +184,7 @@ func cachedirLimitsFor(pod *corev1.Pod) cachedirLimits {
 // cachedirRankCapture returns the complete cachedir capture of rank
 // ordinal of the configuration whose group record key is key, and the
 // bytes it recorded; "" when the rank has none. One read: the record.
-func (a *Agent) cachedirRankCapture(ctx context.Context, key string, ordinal int) (string, int64, error) {
+func (a *Agent) cachedirRankCapture(ctx context.Context, key string, ordinal int) (id string, bytes int64, err error) {
 	r, err := a.cachedirRank(ctx, key, ordinal)
 	return r.id, r.bytes, err
 }
@@ -1062,9 +1062,9 @@ func treeSignature(root string) (string, error) {
 
 // treeSignatureOf is treeSignature of what a capture under lim reads, with
 // its bytes.
-func treeSignatureOf(root string, lim cachedirLimits) (string, int64, error) {
+func treeSignatureOf(root string, lim cachedirLimits) (sig string, size int64, err error) {
 	var files, bytes, latest int64
-	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
 		// A missing or unreadable root is an error, whatever the filter.
 		if p == root && err != nil {
 			return err
@@ -1239,9 +1239,8 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 // swapped in after the walk read the entry fails the copy), and a file
 // with more than one hard link is skipped (-1): either could put HOME's
 // credentials under an allowlisted name.
-func copyConfinedFile(root *os.Root, rel, dst string, limit int64, noLinks bool) (int64, os.FileInfo, error) {
+func copyConfinedFile(root *os.Root, rel, dst string, limit int64, noLinks bool) (n int64, opened os.FileInfo, err error) {
 	var in *os.File
-	var err error
 	if noLinks {
 		in, err = openNoLinks(root.Name(), rel)
 	} else {
@@ -1251,22 +1250,22 @@ func copyConfinedFile(root *os.Root, rel, dst string, limit int64, noLinks bool)
 		return 0, nil, err
 	}
 	defer func() { _ = in.Close() }()
-	st, err := in.Stat()
-	if err != nil || !st.Mode().IsRegular() {
-		return -1, nil, err
+	st, serr := in.Stat()
+	if serr != nil || !st.Mode().IsRegular() {
+		return -1, nil, serr
 	}
 	if noLinks && multiplyLinked(st) {
 		return -1, nil, nil
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, st.Mode().Perm())
-	if err != nil {
-		return 0, nil, err
+	out, oerr := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, st.Mode().Perm())
+	if oerr != nil {
+		return 0, nil, oerr
 	}
 	var r io.Reader = in
 	if limit >= 0 {
 		r = io.LimitReader(in, limit+1)
 	}
-	n, err := io.Copy(out, r)
+	n, err = io.Copy(out, r)
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
@@ -1622,16 +1621,16 @@ func (a *Agent) readyCachedirGen(ctx context.Context, key string, ordinal int, i
 	if _, err := os.Stat(marker); err == nil {
 		return nil
 	}
-	r, err := a.cachedirRank(ctx, key, ordinal)
-	if err != nil {
-		return err
+	r, rerr := a.cachedirRank(ctx, key, ordinal)
+	if rerr != nil {
+		return rerr
 	}
 	if r.id != id || r.gen != gen {
 		return errCachedirGenObsolete
 	}
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	lim := cachedirLimits{nsCold: true}
-	if man, err := readCachedirManifest(dir); err == nil && man.Gen == gen && completeCachedirCapture(dir, lim) == nil {
+	if man, merr := readCachedirManifest(dir); merr == nil && man.Gen == gen && completeCachedirCapture(dir, lim) == nil {
 		return a.markCachedirReadyGen(id, gen)
 	}
 	if err := a.removeCachedirMarkers(id); err != nil {
