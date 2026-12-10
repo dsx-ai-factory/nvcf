@@ -29,15 +29,18 @@ type seedCall struct {
 // false; it returns the calls made.
 func withSeed(b *nsBed, bytes int64, capture, ok bool) *[]seedCall {
 	var calls []seedCall
-	b.m.CachedirSeed = func(_ context.Context, ns, uri string, ordinal int) (string, int64, bool) {
+	b.m.CachedirSeed = func(_ context.Context, ns, uri string, ordinal int) (CachedirSeed, bool) {
 		calls = append(calls, seedCall{ns, uri, ordinal})
 		if !capture {
-			return "", 0, ok
+			return CachedirSeed{}, ok
 		}
-		return FallbackCaptureID("k", ordinal), bytes, ok
+		return CachedirSeed{Capture: FallbackCaptureID("k", ordinal), Bytes: bytes, Gen: testSeedGen}, ok
 	}
 	return &calls
 }
+
+// testSeedGen is the generation withSeed's captures record.
+const testSeedGen = "0123456789abcdef"
 
 // nsColdCases are the ways a member of a namespace whose function
 // version has a record starts cold.
@@ -92,7 +95,9 @@ func TestNSColdGPUPodGetsTheCachedir(t *testing.T) {
 					t.Fatalf("%s: annotations %v", p.Name, a)
 				}
 				main := got.Spec.Containers[0]
-				if fbEnv(main)["HOME"] != "/opt/nvsnap/cache" || !strings.HasPrefix(fbEnv(main)["HF_HOME"], "/opt/nvsnap/model") {
+				// Only the compile caches: never HOME or a model path.
+				env := fbEnv(main)
+				if env["TRITON_CACHE_DIR"] != "/opt/nvsnap/cache/.triton/cache" || env["HOME"] != "" || env["HF_HOME"] != "" || env["NIM_CACHE_PATH"] != "" {
 					t.Errorf("%s: env %v", p.Name, fbEnv(main))
 				}
 				if v := volumeNamed(got, cacheDirVolumeName); v == nil || v.EmptyDir == nil {
@@ -272,11 +277,11 @@ func TestNSColdTargetsTheGPUContainer(t *testing.T) {
 	if got.Annotations[FallbackReasonAnnotation] != FallbackNSCold {
 		t.Fatalf("annotations %v", got.Annotations)
 	}
-	if env := fbEnv(got.Spec.Containers[0]); env["HOME"] != "" {
+	if env := fbEnv(got.Spec.Containers[0]); env["TRITON_CACHE_DIR"] != "" {
 		t.Errorf("the sidecar got the template: %v", env)
 	}
 	gpu := got.Spec.Containers[1]
-	if fbEnv(gpu)["HOME"] != "/opt/nvsnap/cache" {
+	if fbEnv(gpu)["TRITON_CACHE_DIR"] != "/opt/nvsnap/cache/.triton/cache" {
 		t.Errorf("the GPU container lacks the template: %v", fbEnv(gpu))
 	}
 	mounted := false

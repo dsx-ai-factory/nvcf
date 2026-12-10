@@ -39,7 +39,6 @@ var homeTree = map[string]string{
 // homeTreeAllowed are the files of homeTree a cold namespace capture
 // holds.
 var homeTreeAllowed = []string{
-	"cache/.cache/flashinfer/jit.so",
 	"cache/.cache/vllm/plan",
 	"cache/.nv/ComputeCache/index",
 	"cache/.triton/cache/k.so",
@@ -234,13 +233,13 @@ func TestNSColdOwnerIsPerRank(t *testing.T) {
 	if ok, err := c.claimCachedirRank(ctx, key, 1, time.Now(), cachedirOwnerNSCold); err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if err := c.endCachedirRank(ctx, key, 1, 5, cachedirComplete); err != nil {
+	if err := c.endCachedirRankGen(ctx, key, 1, 5, cachedirComplete, testCachedirGen); err != nil {
 		t.Fatal(err)
 	}
-	if id, _, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 0); !ok || id != "" {
+	if id, _, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != "" {
 		t.Errorf("rank 0's v1 capture seeds a cold namespace pod: %q", id)
 	}
-	if id, b, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 1); !ok || id != webhook.FallbackCaptureID(key, 1) || b != 5 {
+	if id, b, ok := seedTriple(a, ctx, "fn", "cache://cfg", 1); !ok || id != webhook.FallbackCaptureID(key, 1) || b != 5 {
 		t.Errorf("rank 1's own capture: %q %d %v", id, b, ok)
 	}
 	d := getRecord(t, a, cachedirRecordName(key))

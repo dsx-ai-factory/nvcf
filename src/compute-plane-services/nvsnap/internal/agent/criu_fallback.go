@@ -16,6 +16,8 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -81,6 +84,14 @@ const (
 	// either. The reaper keeps a record with a young cold namespace rank
 	// for idleRecordAge (retirableCachedirCaptures).
 	cachedirOwnerPrefix = "owner."
+	// cachedirGenPrefix names a complete FallbackNSCold rank's generation
+	// (gen.<n>), also in its manifest: a node's copy seeds a pod only when
+	// it is the generation the record names, and the pod waits for that
+	// generation's marker (webhook.FallbackReadyGenFile).
+	cachedirGenPrefix = "gen."
+	// cachedirFreeing is a rank whose node is removing its capture for
+	// disk (freeNSColdCaptures): never offered, claimed only once stale.
+	cachedirFreeing     = "freeing"
 	cachedirOwnerNSCold = webhook.FallbackNSCold
 	// cachedirCaptureStale is how long a rank may be capturing before
 	// another pod of it may take it over.
@@ -120,26 +131,27 @@ type cachedirLimits struct {
 	nsCold bool
 	// maxBytes caps the bytes copied; 0 for no cap.
 	maxBytes int64
+	// gen is a FallbackNSCold capture's generation, written in its
+	// manifest.
+	gen string
 }
 
 // nsColdAllowed are the subtrees of a cachedir, relative to its root, a
 // FallbackNSCold capture holds: the compile caches the default template
-// points at (TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR, VLLM_CACHE_ROOT,
-// CUDA_CACHE_PATH), and those engines keep under HOME whatever the env
-// says (DeepGEMM, TVM FFI, FlashInfer, sgl-kernel). Nothing else: HOME is
-// {cache}, and a capture seeds pods of other namespaces running the same
-// function version, so its dotfiles and credentials (.netrc, .ssh, the
-// Hugging Face token), the model and the Hugging Face cache stay out. A
-// template that moves a cache elsewhere captures less, never more.
+// points a cold namespace pod at (webhook nsColdEnv:
+// TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR, VLLM_CACHE_ROOT,
+// CUDA_CACHE_PATH). Nothing else: a capture seeds pods of other
+// namespaces running the same function version, so dotfiles and
+// credentials (.netrc, .ssh, the Hugging Face token), the model and the
+// Hugging Face cache stay out. Such a pod keeps its own HOME, so the
+// caches engines keep under HOME (DeepGEMM, FlashInfer) are not in the
+// cachedir. A template that moves a cache elsewhere captures less, never
+// more.
 var nsColdAllowed = []string{
 	"cache/torchinductor",
 	"cache/.triton/cache",
 	"cache/.cache/vllm",
 	"cache/.nv/ComputeCache",
-	"cache/.cache/deep_gemm",
-	"cache/.cache/tvm-ffi",
-	"cache/.cache/flashinfer",
-	"cache/.cache/sgl_kernel",
 }
 
 // nsColdAllows reports whether a cold namespace capture holds rel, a
@@ -173,24 +185,33 @@ func cachedirLimitsFor(pod *corev1.Pod) cachedirLimits {
 // ordinal of the configuration whose group record key is key, and the
 // bytes it recorded; "" when the rank has none. One read: the record.
 func (a *Agent) cachedirRankCapture(ctx context.Context, key string, ordinal int) (string, int64, error) {
-	id, bytes, _, err := a.cachedirRank(ctx, key, ordinal)
-	return id, bytes, err
+	r, err := a.cachedirRank(ctx, key, ordinal)
+	return r.id, r.bytes, err
 }
 
-// cachedirRank is cachedirRankCapture with the rank's owner
-// (cachedirOwnerPrefix).
-func (a *Agent) cachedirRank(ctx context.Context, key string, ordinal int) (id string, bytes int64, owner string, err error) {
+// cachedirRankInfo is what a record says of one rank.
+type cachedirRankInfo struct {
+	id    string // the complete capture; "" for none
+	bytes int64
+	owner string // cachedirOwnerPrefix
+	gen   string // cachedirGenPrefix
+}
+
+// cachedirRank is cachedirRankCapture with the rank's owner and
+// generation.
+func (a *Agent) cachedirRank(ctx context.Context, key string, ordinal int) (cachedirRankInfo, error) {
 	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
 	if err != nil {
-		return "", 0, "", err
+		return cachedirRankInfo{}, err
 	}
 	n := strconv.Itoa(ordinal)
-	owner = rec.Data[cachedirOwnerPrefix+n]
+	r := cachedirRankInfo{owner: rec.Data[cachedirOwnerPrefix+n], gen: rec.Data[cachedirGenPrefix+n]}
 	if rec.Data["rank."+n] != cachedirComplete {
-		return "", 0, owner, nil
+		return r, nil
 	}
-	bytes, _ = strconv.ParseInt(rec.Data["bytes."+n], 10, 64)
-	return webhook.FallbackCaptureID(key, ordinal), bytes, owner, nil
+	r.bytes, _ = strconv.ParseInt(rec.Data["bytes."+n], 10, 64)
+	r.id = webhook.FallbackCaptureID(key, ordinal)
+	return r, nil
 }
 
 // cachedirSeedFor is the webhook's seed lookup for a GPU pod namespace
@@ -199,24 +220,25 @@ func (a *Agent) cachedirRank(ctx context.Context, key string, ordinal int) (id s
 // ok is false when the namespace's scope cannot be read, so the pod is
 // admitted plainly; a record that cannot be read gives no capture, so the
 // pod gets the cachedir without a seed. Only a capture made under the
-// cold namespace rules seeds: one a v1 fallback of the same key made
-// holds the whole cachedir, model included, and one past nsColdMaxBytes
-// would outlast the seed's deadline.
-func (a *Agent) cachedirSeedFor(ctx context.Context, ns, uri string, ordinal int) (string, int64, bool) {
+// cold namespace rules seeds, with the generation it recorded: one a v1
+// fallback of the same key made holds the whole cachedir, model included,
+// one past nsColdMaxBytes would outlast the seed's deadline, and one with
+// no generation could not be told from an earlier one on a node.
+func (a *Agent) cachedirSeedFor(ctx context.Context, ns, uri string, ordinal int) (webhook.CachedirSeed, bool) {
 	scope, err := a.criuGroupScope(ctx, ns)
 	if err != nil {
 		a.log.WithError(err).WithField("namespace", ns).Warn("CRIU fallback: cannot read the namespace's scope; the cold pod gets no cachedir")
-		return "", 0, false
+		return webhook.CachedirSeed{}, false
 	}
 	key := criuGroupKeyDriver(uri, scope, a.keyDriver(ctx))
-	id, bytes, owner, err := a.cachedirRank(ctx, key, ordinal)
+	r, err := a.cachedirRank(ctx, key, ordinal)
 	if err != nil && !apierrors.IsNotFound(err) {
 		a.log.WithError(err).WithField("criuGroup", key).Warn("CRIU fallback: cannot read the cachedir record; the cold pod is not seeded")
 	}
-	if id != "" && (owner != cachedirOwnerNSCold || bytes > nsColdMaxBytes) {
-		return "", 0, true
+	if r.id == "" || r.owner != cachedirOwnerNSCold || r.bytes > nsColdMaxBytes || !webhook.ValidFallbackGen(r.gen) {
+		return webhook.CachedirSeed{}, true
 	}
-	return id, bytes, true
+	return webhook.CachedirSeed{Capture: r.id, Bytes: r.bytes, Gen: r.gen}, true
 }
 
 // criuFallbackReason is the reason a configuration falls back, from its
@@ -768,9 +790,13 @@ type cachedirManifest struct {
 	// capture, "." included: a fetch applies them, so the seed copies
 	// them as the engine left them (--keep-owners).
 	Modes map[string]cachedirMode `json:"modes,omitempty"`
-	Bytes int64                   `json:"bytes"`
-	Node  string                  `json:"node,omitempty"`
-	At    time.Time               `json:"capturedAt"`
+	// Gen is a FallbackNSCold capture's generation, also recorded on its
+	// rank (gen.<n>): a node's copy seeds only the generation the record
+	// names.
+	Gen   string    `json:"gen,omitempty"`
+	Bytes int64     `json:"bytes"`
+	Node  string    `json:"node,omitempty"`
+	At    time.Time `json:"capturedAt"`
 }
 
 // cachedirMode is an entry's owner and full mode in the pod's cachedir.
@@ -796,6 +822,8 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 	claim := func(d map[string]string) {
 		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
 		delete(d, "bytes."+n)
+		delete(d, cachedirGenPrefix+n)
+		delete(d, "freeingAt."+n)
 		if owner != "" {
 			d[cachedirOwnerPrefix+n] = owner
 		} else {
@@ -829,6 +857,11 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 		if err == nil && now.Sub(started) < cachedirCaptureStale {
 			return false, nil
 		}
+	case cachedirFreeing:
+		at, err := time.Parse(time.RFC3339, rec.Data["freeingAt."+n])
+		if err == nil && now.Sub(at) < cachedirCaptureStale {
+			return false, nil
+		}
 	}
 	claim(rec.Data)
 	// The resource version makes the claim a compare-and-swap.
@@ -847,6 +880,12 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 // node and start, so the record is kept (retirableCachedirCaptures) and
 // the rank is not tried again while it is.
 func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, end string) error {
+	return c.endCachedirRankGen(ctx, key, ordinal, bytes, end, "")
+}
+
+// endCachedirRankGen is endCachedirRank recording the capture's
+// generation (cachedirGenPrefix) with a complete end.
+func (c *criuAutoRestorer) endCachedirRankGen(ctx context.Context, key string, ordinal int, bytes int64, end, gen string) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -859,11 +898,15 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 		}
 		if end != "" {
 			rec.Data["rank."+n], rec.Data["bytes."+n] = end, strconv.FormatInt(bytes, 10)
+			if gen != "" {
+				rec.Data[cachedirGenPrefix+n] = gen
+			}
 		} else {
 			delete(rec.Data, "rank."+n)
 			delete(rec.Data, "node."+n)
 			delete(rec.Data, "startedAt."+n)
 			delete(rec.Data, cachedirOwnerPrefix+n)
+			delete(rec.Data, cachedirGenPrefix+n)
 		}
 		_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
 		return err
@@ -959,6 +1002,12 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		return false, c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, size, cachedirOversize)
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
+	if lim.nsCold {
+		if lim.gen, err = newCachedirGen(); err != nil {
+			_ = c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "")
+			return false, err
+		}
+	}
 	start := time.Now()
 	man, err := c.a.writeCachedirCapture(src, id, lim)
 	if errors.Is(err, errCachedirOversize) {
@@ -967,6 +1016,9 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	if err == nil {
 		err = c.a.markCachedirReady(id)
+	}
+	if err == nil && lim.gen != "" {
+		err = c.a.markCachedirReadyGen(id, lim.gen)
 	}
 	if err != nil {
 		c.observeCachedirCapture(ctx, pod, 0, err, time.Since(start), log)
@@ -984,7 +1036,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		}
 		cancel()
 	}
-	if err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, cachedirComplete); err != nil {
+	if err := c.endCachedirRankGen(context.WithoutCancel(ctx), key, ordinal, man.Bytes, cachedirComplete, lim.gen); err != nil {
 		return false, fmt.Errorf("record the rank complete: %w", err)
 	}
 	log.WithFields(logrus.Fields{"capture": id, "bytes": man.Bytes, "files": len(man.Files), "elapsed": time.Since(start).Round(time.Millisecond)}).
@@ -1050,7 +1102,7 @@ func treeSignatureOf(root string, lim cachedirLimits) (string, int64, error) {
 func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
-	_ = os.Remove(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile))
+	a.removeCachedirMarkers(id)
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
 	if err := os.RemoveAll(tree); err != nil {
 		return cachedirManifest{}, err
@@ -1062,7 +1114,7 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 	defer func() { _ = root.Close() }()
 	man := cachedirManifest{Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
 	if lim.nsCold {
-		man.Modes = map[string]cachedirMode{}
+		man.Modes, man.Gen = map[string]cachedirMode{}, lim.gen
 	}
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if lim.nsCold && !nsColdAllows(rel, d != nil && d.IsDir()) {
@@ -1353,6 +1405,45 @@ func (a *Agent) cachedirReadyDir(id string) string {
 	return filepath.Join(a.config.CheckpointDir, webhook.FallbackReadySubdir, id)
 }
 
+// newCachedirGen is a new capture generation: 32 random hex digits.
+func newCachedirGen() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// removeCachedirMarkers removes every ready marker of capture id on this
+// node, v1's and each generation's; the directory stays, as seeding pods
+// mount it.
+func (a *Agent) removeCachedirMarkers(id string) {
+	dir := a.cachedirReadyDir(id)
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if n := e.Name(); n == webhook.FallbackReadyFile || strings.HasPrefix(n, webhook.FallbackReadyFile+"-") {
+			_ = os.Remove(filepath.Join(dir, n))
+		}
+	}
+}
+
+// markCachedirReadyGen tells the cold namespace pods seeded from
+// generation gen of capture id on this node that this node's copy is that
+// generation, whole.
+func (a *Agent) markCachedirReadyGen(id, gen string) error {
+	if !webhook.ValidFallbackGen(gen) {
+		return fmt.Errorf("generation %q", gen)
+	}
+	dir := a.cachedirReadyDir(id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, webhook.FallbackReadyGenFile(gen)), nil, 0o644)
+}
+
 // markCachedirReady tells the pods seeded from capture id on this node
 // that it is whole.
 func (a *Agent) markCachedirReady(id string) error {
@@ -1379,6 +1470,22 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 		log.WithError(err).Warn("CRIU fallback: the pod names a capture that is not its own rank's; not fetching it")
 		return
 	}
+	if pod.Annotations[webhook.FallbackReasonAnnotation] == webhook.FallbackNSCold {
+		gen := pod.Annotations[webhook.FallbackGenerationAnnotation]
+		if !webhook.ValidFallbackGen(gen) {
+			log.Warn("CRIU fallback: a cold namespace pod names no valid capture generation; not fetching")
+			return
+		}
+		go func() {
+			start := time.Now()
+			if err := c.a.readyCachedirGen(ctx, id, gen); err != nil {
+				log.WithError(err).WithField("generation", gen).Warn("CRIU fallback: cannot have the capture's generation on this node; the pod starts without it")
+				return
+			}
+			log.WithFields(logrus.Fields{"generation": gen, "elapsed": time.Since(start).Round(time.Millisecond)}).Info("CRIU fallback: the capture's generation is on this node")
+		}()
+		return
+	}
 	if _, err := os.Stat(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
 		return
 	}
@@ -1394,14 +1501,78 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 
 // fetchCachedirCapture fetches capture id like a checkpoint, checks it
 // against its manifest and marks it ready.
+// cachedirFetch brings capture id to this node; a variable for tests.
+var cachedirFetch = func(ctx context.Context, a *Agent, id string) error { return a.EnsureLocal(ctx, id) }
+
 func (a *Agent) fetchCachedirCapture(ctx context.Context, id string, lim cachedirLimits) error {
-	if err := a.EnsureLocal(ctx, id); err != nil {
+	if err := cachedirFetch(ctx, a, id); err != nil {
 		return err
 	}
 	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id), lim); err != nil {
 		return fmt.Errorf("the fetched capture is not whole: %w", err)
 	}
 	return a.markCachedirReady(id)
+}
+
+// cachedirGenLocks serializes, per capture, readyCachedirGen.
+var cachedirGenLocks sync.Map
+
+// readyCachedirGen makes this node's copy of capture id generation gen,
+// checked whole and against the cold namespace allowlist, and marks that
+// generation ready. A copy of another generation, or of none (v1's
+// format), is emptied first, its markers before it, and the capture
+// fetched again; a fetch that brings another generation marks nothing.
+func (a *Agent) readyCachedirGen(ctx context.Context, id, gen string) error {
+	mu, _ := cachedirGenLocks.LoadOrStore(id, &sync.Mutex{})
+	mu.(*sync.Mutex).Lock()
+	defer mu.(*sync.Mutex).Unlock()
+	marker := filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyGenFile(gen))
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	lim := cachedirLimits{nsCold: true}
+	if man, err := readCachedirManifest(dir); err == nil && man.Gen == gen && completeCachedirCapture(dir, lim) == nil {
+		return a.markCachedirReadyGen(id, gen)
+	}
+	a.removeCachedirMarkers(id)
+	// Emptied, not removed: a seeding pod may have the directory mounted
+	// already (hostPath), and would not see a new one at its path.
+	if err := emptyDir(dir); err != nil {
+		return err
+	}
+	if err := cachedirFetch(ctx, a, id); err != nil {
+		return err
+	}
+	if err := completeCachedirCapture(dir, lim); err != nil {
+		return fmt.Errorf("the fetched capture is not whole: %w", err)
+	}
+	man, err := readCachedirManifest(dir)
+	if err != nil {
+		return err
+	}
+	if man.Gen != gen {
+		return fmt.Errorf("the fetched capture is generation %q, not %q", man.Gen, gen)
+	}
+	return a.markCachedirReadyGen(id, gen)
+}
+
+// emptyDir removes everything in dir, keeping dir; a missing dir is
+// empty.
+func emptyDir(dir string) error {
+	ents, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // cachedirCaptureComplete reports a cachedir capture whose manifest is in

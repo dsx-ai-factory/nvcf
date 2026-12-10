@@ -230,6 +230,8 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"}); err != nil {
 		a.log.WithError(err).Warn("record retirement: cannot list the records; retiring none this sweep")
 	} else {
+		// A freeing a crash interrupted is finished first (record_retire.go).
+		a.recoverNSColdFreeing(ctx, records.Items)
 		a.retireIdleRecords(ctx, records.Items, now)
 		// What the idle pass retired is no longer named, and retireForDisk
 		// counts it among what the reaper is about to free.

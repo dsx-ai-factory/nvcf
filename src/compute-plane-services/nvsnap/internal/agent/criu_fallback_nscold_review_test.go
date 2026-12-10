@@ -115,6 +115,7 @@ func TestFetchOfAColdCaptureIsCheckedForAnyPod(t *testing.T) {
 	if fi, _ := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, "cache/.cache/vllm/plan")); fi.Mode().Perm() != 0o600 {
 		t.Errorf("mode %v, want the recorded 0600", fi.Mode().Perm())
 	}
+	t.Run("a stale generation never seeds", checkStaleGenerationNeverSeeds)
 }
 
 // Review: the capturing node's own tree keeps setgid and sticky, as the
@@ -156,6 +157,7 @@ func TestRetireForDiskRemovesDetachedLeftovers(t *testing.T) {
 	if _, err := os.Stat(left); err == nil {
 		t.Fatal("the detached copy of an interrupted freeing is left")
 	}
+	t.Run("a crash just after the detach", checkCrashAfterDetach)
 }
 
 // Review: when the rank cannot be released after its capture was

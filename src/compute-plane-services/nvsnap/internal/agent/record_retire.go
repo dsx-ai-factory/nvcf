@@ -516,43 +516,145 @@ func (a *Agent) freeNSColdCaptures(ctx context.Context, records []corev1.ConfigM
 			break
 		}
 		log := a.log.WithFields(logrus.Fields{"capture": c.id, "node": a.config.NodeName})
-		// Still complete as listed: while it is, no pod can claim the rank,
-		// so nothing writes its directory.
-		if still, err := a.takeNSColdRank(ctx, c.key, c.rank, c.started, false); err != nil || !still {
-			if err != nil {
-				log.WithError(err).Warn("record retirement: cannot read the cold namespace rank; keeping its capture")
-			}
-			continue // taken over since the list: it may be being written
+		// A rank this node captured is marked freeing first, in one
+		// compare-and-swap from complete as listed: admission no longer
+		// offers it, and no pod claims it until it is released (or the
+		// freeing goes stale), so nothing writes its directory meanwhile.
+		// Another node's rank is only checked: this frees a fetched copy.
+		var still bool
+		var err error
+		if c.mine {
+			still, err = a.markNSColdFreeing(ctx, c.key, c.rank, c.started)
+		} else {
+			still, err = a.takeNSColdRank(ctx, c.key, c.rank, c.started)
 		}
-		// Detached before the rank is released: a pod that claims it the
-		// moment it is writes a new directory, which this never removes.
+		if err != nil || !still {
+			if err != nil {
+				log.WithError(err).Warn("record retirement: cannot read or mark the cold namespace rank; keeping its capture")
+			}
+			continue // changed since the list: it may be being written
+		}
 		dir := filepath.Join(a.config.CheckpointDir, c.id)
 		bytes := dirBytes(dir)
-		_ = os.RemoveAll(a.cachedirReadyDir(c.id))
+		a.removeCachedirMarkers(c.id)
 		gone := filepath.Join(a.config.CheckpointDir, nsColdFreeingPrefix+c.id)
 		_ = os.RemoveAll(gone)
 		if err := os.Rename(dir, gone); err != nil {
 			log.WithError(err).Warn("record retirement: cannot detach a cold namespace cachedir capture")
 			continue
 		}
-		if c.mine {
-			if _, err := a.takeNSColdRank(ctx, c.key, c.rank, c.started, true); err != nil {
-				// The record still names the capture here: put it back.
-				log.WithError(err).Warn("record retirement: cannot release the cold namespace rank; keeping its capture")
-				if err := os.Rename(gone, dir); err == nil {
-					_ = a.markCachedirReady(c.id)
-				}
-				continue
-			}
+		if nsColdFreeingCrash != nil && nsColdFreeingCrash("detached") {
+			return freed
 		}
 		if err := os.RemoveAll(gone); err != nil {
 			log.WithError(err).Warn("record retirement: cannot remove a cold namespace cachedir capture")
 			continue
 		}
+		if c.mine {
+			if err := a.finishNSColdFreeing(ctx, c.key, c.rank); err != nil {
+				log.WithError(err).Warn("record retirement: cannot release the freed cold namespace rank; the next pass does")
+			}
+		}
 		freed += bytes
 		log.WithField("bytes", bytes).Info("record retirement: freed a cold namespace cachedir capture for disk")
 	}
 	return freed
+}
+
+// nsColdFreeingCrash, when set, is asked after each step of freeing a
+// cold namespace capture ("detached"); true stops there, as a crash
+// would. For tests.
+var nsColdFreeingCrash func(step string) bool
+
+// recoverNSColdFreeing finishes, on this node, the freeings a crash
+// interrupted: a rank of this node left freeing loses its capture and is
+// released, so its next pod captures again; detached copies are removed.
+// Every reaper pass runs it, the first at start-up.
+func (a *Agent) recoverNSColdFreeing(ctx context.Context, records []corev1.ConfigMap) {
+	for i := range records {
+		r := &records[i]
+		key, ok := strings.CutPrefix(r.Name, cachedirRecordPrefix)
+		if !ok {
+			continue
+		}
+		for k, v := range r.Data {
+			n, ok := strings.CutPrefix(k, "rank.")
+			rank, err := strconv.Atoi(n)
+			if !ok || err != nil || v != cachedirFreeing || r.Data["node."+n] != a.config.NodeName {
+				continue
+			}
+			id := webhook.FallbackCaptureID(key, rank)
+			a.removeCachedirMarkers(id)
+			if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+				a.log.WithError(err).WithField("capture", id).Warn("record retirement: cannot remove an interrupted freeing's capture")
+				continue
+			}
+			if err := a.finishNSColdFreeing(ctx, key, rank); err != nil {
+				a.log.WithError(err).WithField("capture", id).Warn("record retirement: cannot release an interrupted freeing's rank")
+			}
+		}
+	}
+	if left, err := filepath.Glob(filepath.Join(a.config.CheckpointDir, nsColdFreeingPrefix+"*")); err == nil {
+		for _, d := range left {
+			_ = os.RemoveAll(d)
+		}
+	}
+}
+
+// markNSColdFreeing marks rank ordinal of key's record freeing, when it is
+// still the complete cold namespace capture this node made, started at
+// started; false when it changed.
+func (a *Agent) markNSColdFreeing(ctx context.Context, key string, ordinal int, started string) (bool, error) {
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	n := strconv.Itoa(ordinal)
+	marked := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		marked = false
+		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if rec.Data["rank."+n] != cachedirComplete || rec.Data["startedAt."+n] != started ||
+			rec.Data[cachedirOwnerPrefix+n] != cachedirOwnerNSCold || rec.Data["node."+n] != a.config.NodeName {
+			return nil
+		}
+		rec.Data["rank."+n], rec.Data["freeingAt."+n] = cachedirFreeing, time.Now().UTC().Format(time.RFC3339)
+		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		marked = true
+		return nil
+	})
+	if apierrors.IsNotFound(err) {
+		return true, nil // no record names it: free the copy
+	}
+	return marked, err
+}
+
+// finishNSColdFreeing releases rank ordinal of key's record when it is
+// still this node's freeing: the rank's entries go, so its next pod
+// captures again.
+func (a *Agent) finishNSColdFreeing(ctx context.Context, key string, ordinal int) error {
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	n := strconv.Itoa(ordinal)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if rec.Data["rank."+n] != cachedirFreeing || rec.Data["node."+n] != a.config.NodeName {
+			return nil // taken over once stale
+		}
+		for _, k := range []string{"rank.", "node.", "startedAt.", "bytes.", "freeingAt.", cachedirOwnerPrefix, cachedirGenPrefix} {
+			delete(rec.Data, k+n)
+		}
+		_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
+		return err
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // nsColdFreeingPrefix names a cold namespace capture detached for removal
@@ -561,39 +663,17 @@ const nsColdFreeingPrefix = ".freeing-"
 
 // takeNSColdRank reports whether rank ordinal of key's cachedir record is
 // still the complete cold namespace capture started at started, as
-// listed, so its capture here may be freed; with mine, this node captured
-// it, and the rank and its owner are cleared in the same compare-and-swap
-// so its next pod captures again. freeNSColdCaptures asks without mine
-// first, and with mine only once the capture is detached. A record that
-// is gone names the capture no more.
-func (a *Agent) takeNSColdRank(ctx context.Context, key string, ordinal int, started string, mine bool) (bool, error) {
-	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+// listed, so this node's copy of it may be freed. A record that is gone
+// names the capture no more.
+func (a *Agent) takeNSColdRank(ctx context.Context, key string, ordinal int, started string) (bool, error) {
 	n := strconv.Itoa(ordinal)
-	still := false
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		still = false
-		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-		if err != nil {
-			return err
-		}
-		if rec.Data["rank."+n] != cachedirComplete || rec.Data["startedAt."+n] != started ||
-			rec.Data[cachedirOwnerPrefix+n] != cachedirOwnerNSCold {
-			return nil
-		}
-		if !mine || rec.Data["node."+n] != a.config.NodeName {
-			still = true
-			return nil
-		}
-		delete(rec.Data, "rank."+n)
-		delete(rec.Data, cachedirOwnerPrefix+n)
-		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
-			return err
-		}
-		still = true
-		return nil
-	})
+	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		return true, nil
 	}
-	return still, err
+	if err != nil {
+		return false, err
+	}
+	return rec.Data["rank."+n] == cachedirComplete && rec.Data["startedAt."+n] == started &&
+		rec.Data[cachedirOwnerPrefix+n] == cachedirOwnerNSCold, nil
 }

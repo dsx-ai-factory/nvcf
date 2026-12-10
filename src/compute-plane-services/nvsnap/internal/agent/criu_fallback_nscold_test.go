@@ -103,24 +103,24 @@ func TestCachedirSeedFor(t *testing.T) {
 	a, cs := fallbackAgent(t)
 	key := fnKey(t, a)
 	ctx := context.Background()
-	if id, b, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 0); !ok || id != "" || b != 0 {
+	if id, b, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != "" || b != 0 {
 		t.Fatalf("no record: %q %d %v", id, b, ok)
 	}
-	r := record(cachedirRecordName(key), map[string]string{"rank.0": "complete", "bytes.0": "7", "owner.0": "ns-cold"})
+	r := record(cachedirRecordName(key), map[string]string{"rank.0": "complete", "bytes.0": "7", "owner.0": "ns-cold", "gen.0": testCachedirGen})
 	r.Namespace = a.criuFailedNamespace()
 	if _, err := cs.CoreV1().ConfigMaps(r.Namespace).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if id, b, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 0); !ok || id != webhook.FallbackCaptureID(key, 0) || b != 7 {
+	if id, b, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != webhook.FallbackCaptureID(key, 0) || b != 7 {
 		t.Fatalf("complete: %q %d %v", id, b, ok)
 	}
-	if _, _, ok := a.cachedirSeedFor(ctx, "no-such-namespace", "cache://cfg", 0); ok {
+	if _, _, ok := seedTriple(a, ctx, "no-such-namespace", "cache://cfg", 0); ok {
 		t.Fatal("an unreadable scope said yes")
 	}
 	cs.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "x", nil)
 	})
-	if id, _, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 0); !ok || id != "" {
+	if id, _, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != "" {
 		t.Fatalf("unreadable record: %q %v", id, ok)
 	}
 }
@@ -134,7 +134,7 @@ func TestWireCRIUAdmissionSetsTheSeed(t *testing.T) {
 	if mut.CRIUFallback == nil || mut.CachedirSeed == nil {
 		t.Fatal("the webhook has no cachedir seed lookup")
 	}
-	if _, _, ok := mut.CachedirSeed(context.Background(), "no-such-namespace", "cache://cfg", 0); ok {
+	if _, ok := mut.CachedirSeed(context.Background(), "no-such-namespace", "cache://cfg", 0); ok {
 		t.Fatal("the wired lookup is not cachedirSeedFor")
 	}
 }
@@ -564,7 +564,8 @@ func TestCachedirSeedForSkipsV1AndOversizeCaptures(t *testing.T) {
 	}{
 		{"v1 capture", map[string]string{"rank.0": "complete", "bytes.0": "7"}, false},
 		{"past the cap", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": strconv.FormatInt(nsColdMaxBytes+1, 10)}, false},
-		{"cold namespace capture", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": "7"}, true},
+		{"cold namespace capture", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": "7", "gen.0": testCachedirGen}, true},
+		{"cold namespace capture with no generation", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "bytes.0": "7"}, false},
 	} {
 		r := record(cachedirRecordName(key), tc.data)
 		r.Namespace = a.criuFailedNamespace()
@@ -572,7 +573,7 @@ func TestCachedirSeedForSkipsV1AndOversizeCaptures(t *testing.T) {
 		if _, err := cs.CoreV1().ConfigMaps(r.Namespace).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		id, _, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 0)
+		id, _, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0)
 		if !ok || (id != "") != tc.seed {
 			t.Errorf("%s: seeded from %q (ok %v), want seeded %v", tc.name, id, ok, tc.seed)
 		}

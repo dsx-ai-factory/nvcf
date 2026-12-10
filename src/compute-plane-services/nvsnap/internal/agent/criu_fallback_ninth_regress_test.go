@@ -94,7 +94,7 @@ func checkColdSeedCarriesNoCredentials(t *testing.T) {
 	if again, err := c.captureFallbackRank(ctx, pod); err != nil || again {
 		t.Fatalf("capture: %v again %v", err, again)
 	}
-	id, _, ok := a.cachedirSeedFor(ctx, "sr-b", "cache://cfg", 0)
+	id, _, ok := seedTriple(a, ctx, "sr-b", "cache://cfg", 0)
 	if !ok || id == "" {
 		t.Fatalf("the second namespace is not seeded: %q %v", id, ok)
 	}
@@ -131,14 +131,20 @@ func checkMixedRanksSeedOnlyTheColdRank(t *testing.T) {
 		if ok, err := c.claimCachedirRank(ctx, key, r.ordinal, time.Now(), r.owner); err != nil || !ok {
 			t.Fatalf("claim rank %d: %v %v", r.ordinal, ok, err)
 		}
-		if err := c.endCachedirRank(ctx, key, r.ordinal, r.bytes, cachedirComplete); err != nil {
+		if err := c.endCachedirRankGen(ctx, key, r.ordinal, r.bytes, cachedirComplete, testCachedirGen); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if id, _, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 0); !ok || id != "" {
+	if id, _, ok := seedTriple(a, ctx, "fn", "cache://cfg", 0); !ok || id != "" {
 		t.Errorf("rank 0's v1 capture qualifies as a compile-cache seed: %q", id)
 	}
-	if id, b, ok := a.cachedirSeedFor(ctx, "fn", "cache://cfg", 1); !ok || id != webhook.FallbackCaptureID(key, 1) || b != 5 {
+	if id, b, ok := seedTriple(a, ctx, "fn", "cache://cfg", 1); !ok || id != webhook.FallbackCaptureID(key, 1) || b != 5 {
 		t.Errorf("rank 1's cold namespace capture: %q %d %v", id, b, ok)
 	}
+}
+
+// seedTriple is cachedirSeedFor's capture, bytes and ok.
+func seedTriple(a *Agent, ctx context.Context, ns, uri string, ordinal int) (string, int64, bool) {
+	s, ok := a.cachedirSeedFor(ctx, ns, uri, ordinal)
+	return s.Capture, s.Bytes, ok
 }

@@ -114,11 +114,20 @@ value `agent.captureMethod`; the chart passes it to the agent as
   seed (`internal/webhook/criu_fallback.go` `criuFallback`,
   `internal/webhook/cachedir.go` `fallbackCacheDirPatches`,
   `internal/agent/criu_fallback.go` `captureFallbackRank`). An `ns-cold`
-  capture holds only the compile-cache subtrees in `nsColdAllowed`, never
-  HOME's dotfiles, the model or the Hugging Face cache; at most
-  `nsColdMaxBytes` (16 GiB, a placeholder until measured) per rank; its
-  seed keeps every entry's owner and mode, and the pod's own env wins over
-  the template.
+  pod gets only the pure compile-cache variables (`nsColdEnv`:
+  `TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, `VLLM_CACHE_ROOT`,
+  `CUDA_CACHE_PATH`), never `HOME`, `HF_HOME`, `NIM_CACHE_PATH` or another
+  model or data path, which the webhook cannot see in the image's ENV; a
+  name the pod sets itself is not added. Its capture holds only the
+  matching subtrees (`nsColdAllowed`), at most `nsColdMaxBytes` (16 GiB, a
+  placeholder until measured) per rank, and records a generation
+  (`gen.<n>` in the record and in the manifest). The pod waits for that
+  generation's marker (`ready-<gen>`), which the agent writes only once the
+  node's copy is that generation: any other copy, or one in v1's format, is
+  emptied and fetched again (`readyCachedirGen`). The seed keeps every
+  entry's owner and mode. Freeing a rank for disk is recorded (`freeing`),
+  and a crash part way is finished on the agent's next reap
+  (`internal/agent/record_retire.go` `recoverNSColdFreeing`).
 
 | Condition | What runs | Enforcing code |
 |---|---|---|

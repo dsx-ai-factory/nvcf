@@ -95,6 +95,41 @@ type CRIUFallback struct {
 	// Bytes is what Capture recorded; set for FallbackNSCold only, where
 	// it bounds the seed's wait (nsColdSeedDeadline).
 	Bytes int64
+	// Gen is the generation of Capture the record names; set for
+	// FallbackNSCold only. The seed waits for that generation's marker
+	// (FallbackReadyGenFile): a node's copy of an earlier generation of
+	// the capture never seeds the pod.
+	Gen string
+}
+
+// CachedirSeed is a FallbackNSCold pod's capture (Mutator.CachedirSeed).
+type CachedirSeed struct {
+	Capture string
+	Bytes   int64
+	Gen     string
+}
+
+// FallbackGenerationAnnotation names, on a FallbackNSCold pod seeded from
+// a capture, the generation of the capture it waits for.
+const FallbackGenerationAnnotation = "nvsnap.io/fallback-generation"
+
+// FallbackReadyGenFile is the ready marker of generation gen of a
+// capture: the agent writes it only once the node's copy is that
+// generation, checked against its allowlist.
+func FallbackReadyGenFile(gen string) string { return FallbackReadyFile + "-" + gen }
+
+// ValidFallbackGen reports a generation a marker name may be made of:
+// 16 to 64 lowercase hex digits.
+func ValidFallbackGen(gen string) bool {
+	if len(gen) < 16 || len(gen) > 64 {
+		return false
+	}
+	for _, c := range gen {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // FallbackCaptureID is the name of the cachedir capture of rank ordinal of
@@ -133,11 +168,16 @@ func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod, nsCold bool
 		}
 		// The v1 reason decides first; with none, a cold namespace's GPU
 		// pod gets the cachedir. An unreadable scope leaves it plain.
-		id, bytes, ok := m.CachedirSeed(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod))
+		seed, ok := m.CachedirSeed(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod))
 		if !ok {
 			return CRIUFallback{}, false
 		}
-		fb = CRIUFallback{Reason: FallbackNSCold, Capture: id, Bytes: bytes}
+		fb = CRIUFallback{Reason: FallbackNSCold, Capture: seed.Capture, Bytes: seed.Bytes, Gen: seed.Gen}
+		// A capture with no valid generation could not be told from an
+		// earlier copy on the node: the pod gets the cachedir unseeded.
+		if !ValidFallbackGen(fb.Gen) {
+			fb.Capture, fb.Bytes, fb.Gen = "", 0, ""
+		}
 	}
 	if fb.Capture != "" && !validFallbackCapture(fb.Capture) {
 		fb.Capture = ""
@@ -177,6 +217,17 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 		return patches
 	}
 	patches = append(patches, mp.annotation(FallbackCaptureAnnotation, fb.Capture)...)
+	marker := FallbackReadyFile
+	if fb.Reason == FallbackNSCold {
+		// The agent marks the generation only once this node's copy is
+		// that generation (it refetches any other), so the seed never
+		// copies an earlier capture of the rank left on the node.
+		if !ValidFallbackGen(fb.Gen) {
+			return patches
+		}
+		patches = append(patches, mp.annotation(FallbackGenerationAnnotation, fb.Gen)...)
+		marker = FallbackReadyGenFile(fb.Gen)
+	}
 	orCreate := corev1.HostPathDirectoryOrCreate
 	vols := []corev1.Volume{
 		{Name: fallbackCaptureVolume, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
@@ -198,7 +249,7 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	if fb.Reason == FallbackNSCold {
 		deadline = nsColdSeedDeadline(fb.Bytes)
 	}
-	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, FallbackReadyFile),
+	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, marker),
 		"--deadline", strconv.Itoa(deadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile))
 	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: fallbackReadyVolume, MountPath: fallbackReadyMount, ReadOnly: true})
 	return m.withHelperVolume(pod, appendInits(pod, patches, seed))

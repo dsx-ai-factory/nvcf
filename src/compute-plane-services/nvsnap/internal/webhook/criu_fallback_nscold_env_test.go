@@ -4,6 +4,8 @@
 package webhook
 
 import (
+	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -51,6 +53,7 @@ func TestNSColdWorkloadEnvWins(t *testing.T) {
 	if v := fbEnv(main)["TORCHINDUCTOR_CACHE_DIR"]; v != "/opt/nvsnap/cache/torchinductor" {
 		t.Errorf("TORCHINDUCTOR_CACHE_DIR %q: the template was not applied to names the pod does not set", v)
 	}
+	t.Run("image ENV model kept", checkImageEnvModelKept)
 }
 
 // A cold namespace pod's seed keeps every entry's owner and mode as the
@@ -110,5 +113,80 @@ func TestNSColdEnvFromKeepsHomeAndModel(t *testing.T) {
 	}
 	if env["TORCHINDUCTOR_CACHE_DIR"] != "/opt/nvsnap/cache/torchinductor" {
 		t.Errorf("the compile caches were not pointed at the cachedir: %v", env)
+	}
+}
+
+// nsColdEnvAllowed is the rule for the env a cold namespace pod gets: only
+// variables that name where an engine writes compiled artifacts it can
+// rebuild (a miss recompiles to the same result), never HOME, HF_HOME or
+// any model or data path, which change what the workload loads.
+var nsColdEnvAllowedTest = map[string]bool{
+	"TORCHINDUCTOR_CACHE_DIR": true, "TRITON_CACHE_DIR": true, "VLLM_CACHE_ROOT": true, "CUDA_CACHE_PATH": true,
+}
+
+// checkImageEnvModelKept (tenth pass, missing test): HF_HOME=/weights
+// comes from the image's ENV, which admission cannot see, with an offline
+// model on a claim there. Admission adds no HF_HOME or HOME, so the
+// image's value stands and the model is read from the claim.
+func checkImageEnvModelKept(t *testing.T) {
+	b := nsColdBed(t)
+	withSeed(b, 1<<20, true, true)
+	p := nsShapes[0].pods("sr-b", "2")[0]
+	p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "weights",
+		VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "weights-pvc", ReadOnly: true}}})
+	gpu := &p.Spec.Containers[0]
+	gpu.VolumeMounts = append(gpu.VolumeMounts, corev1.VolumeMount{Name: "weights", MountPath: "/weights", ReadOnly: true})
+	gpu.Env = append(gpu.Env, corev1.EnvVar{Name: "HF_HUB_OFFLINE", Value: "1"})
+	got := b.admit(t, p)
+	if got.Annotations[FallbackReasonAnnotation] != FallbackNSCold {
+		t.Fatalf("annotations %v", got.Annotations)
+	}
+	main := got.Spec.Containers[0]
+	for _, e := range main.Env {
+		if e.Name == "HF_HOME" || e.Name == "HOME" || e.Name == "HF_HUB_CACHE" || e.Name == "NIM_CACHE_PATH" {
+			t.Errorf("%s=%s set over the image's ENV", e.Name, e.Value)
+		}
+	}
+	found := false
+	for _, vm := range main.VolumeMounts {
+		if filepath.Clean(vm.MountPath) == "/weights" {
+			v := volumeNamed(got, vm.Name)
+			found = v != nil && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == "weights-pvc"
+		}
+	}
+	if !found {
+		t.Error("/weights is no longer the weights claim")
+	}
+	// The rule: only compile-cache locations are added.
+	for _, e := range main.Env {
+		if strings.HasPrefix(e.Value, "/opt/nvsnap") && !nsColdEnvAllowedTest[e.Name] {
+			t.Errorf("%s=%s is not a compile-cache location", e.Name, e.Value)
+		}
+	}
+}
+
+// A cold namespace pod's seed waits for its capture's generation's
+// marker, and the pod names that generation; a seed with no valid
+// generation is not used.
+func TestNSColdSeedWaitsForItsGeneration(t *testing.T) {
+	b := nsColdBed(t)
+	withSeed(b, 1<<20, true, true)
+	got := b.admit(t, nsShapes[0].pods("sr-b", "2")[0])
+	seed := initNamed(got, fallbackSeedInit)
+	if seed == nil {
+		t.Fatal("no seed")
+	}
+	if cmd := strings.Join(seed.Command, " "); !strings.Contains(cmd, "--marker "+fallbackReadyMount+"/"+FallbackReadyGenFile(testSeedGen)+" ") {
+		t.Errorf("seed %q does not wait for generation %s", cmd, testSeedGen)
+	}
+	if got.Annotations[FallbackGenerationAnnotation] != testSeedGen {
+		t.Errorf("annotations %v", got.Annotations)
+	}
+	b2 := nsColdBed(t)
+	b2.m.CachedirSeed = func(context.Context, string, string, int) (CachedirSeed, bool) {
+		return CachedirSeed{Capture: FallbackCaptureID("k", 0), Bytes: 1, Gen: "../x"}, true
+	}
+	if got := b2.admit(t, nsShapes[0].pods("sr-b", "2")[0]); initNamed(got, fallbackSeedInit) != nil || got.Annotations[FallbackCaptureAnnotation] != "" {
+		t.Errorf("seeded from a capture with no valid generation: %v", got.Annotations)
 	}
 }

@@ -263,15 +263,29 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 	return m.cacheDirPatchesAt(pod, m.MainContainer, false)
 }
 
+// nsColdEnv are the only names a FallbackNSCold pod gets from the
+// template, each only with a value under {cache}. The rule: a name is
+// allowed only when it is a pure compile cache, one whose override can
+// change how long the engine takes to start but never what it loads or
+// where it finds its model, data, home or credentials. An empty compile
+// cache is rebuilt; a moved HOME, HF_HOME, NIM_CACHE_PATH or other
+// model/data path is not, and the webhook cannot see the image's ENV (an
+// image may set HF_HOME=/weights for an offline model), so those are
+// never set. Switches (VLLM_ENABLE_STARTUP_PLAN) change behaviour and are
+// not set either.
+var nsColdEnv = map[string]bool{
+	"TORCHINDUCTOR_CACHE_DIR": true,
+	"TRITON_CACHE_DIR":        true,
+	"VLLM_CACHE_ROOT":         true,
+	"CUDA_CACHE_PATH":         true,
+}
+
 // cacheDirPatchesAt is cacheDirPatches into container ci. For a
-// FallbackNSCold pod (nsCold) the template adds no name the container's
-// env already sets: the kubelet uses the last entry of a name, so an
-// added HF_HOME would move an offline pod's model to an empty directory,
-// and an added HOME would move its home. A container with envFrom gets
-// neither HOME nor a model location, which envFrom may set. Nor is the
-// pod decorated when it
-// declares a volume of the cachedir's name already (mounted in another
-// container: the GPU container need not be container 0).
+// FallbackNSCold pod (nsCold) the template adds only the nsColdEnv names,
+// and none the container's env already sets (the workload's own value
+// wins). Nor is the pod decorated when it declares a volume of the
+// cachedir's name already (mounted in another container: the GPU
+// container need not be container 0).
 func (m *Mutator) cacheDirPatchesAt(pod *corev1.Pod, ci int, nsCold bool) []PatchOp {
 	if ci < 0 || ci >= len(pod.Spec.Containers) {
 		return nil
@@ -334,12 +348,7 @@ func (m *Mutator) cacheDirPatchesAt(pod *corev1.Pod, ci int, nsCold bool) []Patc
 		Value: corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir},
 	})
 	for _, e := range envs {
-		if nsCold && hasEnv(&main, e.Name) {
-			continue
-		}
-		// envFrom may set HOME or the model's location; an entry here
-		// would override it. Only the compile-cache locations are added.
-		if nsCold && len(main.EnvFrom) > 0 && (e.Name == "HOME" || strings.HasPrefix(e.Value, m.CacheDir+"/model")) {
+		if nsCold && (!nsColdEnv[e.Name] || !strings.HasPrefix(e.Value, m.CacheDir+"/cache/") || hasEnv(&main, e.Name)) {
 			continue
 		}
 		patches = append(patches, appendEnv(ci, e))
