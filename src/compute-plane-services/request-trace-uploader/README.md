@@ -101,14 +101,22 @@ volume, so every step survives a restart.
    traffic during the minimum wait does not end it. Polling and the spool
    check keep their intervals meanwhile. It stops waiting one quiet window
    before the drain timeout, stops any submit or poll still running then,
-   and starts no new scan after it, keeping that time for the final pass. The final pass scans the
-   spool one last time, submits what is prepared and what is due again,
-   polls once more, and releases the spool, all within the drain timeout.
-   An extension's listener stops taking requests at SIGTERM. It stops, and
-   its last spool flush runs, while the uploader waits for the spool to go
-   quiet, and before the final pass, so the final pass reads what it
-   wrote. The final pass waits for that flush, so a slow flush takes from
-   its time. What is left stays in the journal for the next start. The log line `drain stopped waiting for the spool to go quiet`
+   leaving the remaining budget for delivery. The same drain loop keeps
+   taking closed segments, submitting prepared work, retrying when due,
+   polling and cleaning up until no work can progress before the full drain
+   timeout, or that timeout expires. Polling keeps its status interval, with
+   one last poll just before the deadline. The spool check keeps running
+   throughout delivery. Prepared work, retries and holds that end before
+   the deadline, unconfirmed jobs and closed files not yet prepared keep
+   the drain running. Retained batches, stranded jobs and retries or holds
+   beyond the deadline do not delay shutdown. Retry and
+   ambiguous-submit policies remain unchanged. Active files are never read.
+   An extension's listener stops taking requests at SIGTERM. Its last spool
+   flush runs beside the drain. The drain takes another intake after that
+   flush completes, so its records can be submitted and retried too. An
+   idle spool exits once the quiet and minimum waits and extension flush
+   finish. Work left at the deadline stays in the journal for the next
+   start. The log line `drain stopped waiting for the spool to go quiet`
    says why the wait ended: `quiet`, `deadline`, or `cut_short` when a step
    in progress used up the drain timeout.
 8. Spool bounds: every 10 seconds, apart from scan passes so a long prepare
@@ -446,8 +454,9 @@ set any of:
   promptly: it gets up to a second, less when little of the listener's
   half is left, and what it adds after that is not flushed. A handler
   that took its connection over is waited for too, within that half. The
-  final spool flush follows, before the final pass's intake, without
-  waiting for a backend call in progress or for the spool to go quiet. A
+  final spool flush follows without waiting for a backend call in progress
+  or for the spool to go quiet. The drain takes another intake after the
+  flush completes before it may finish. A
   handler that panics has its connection closed, unless it took the connection over; the uploader logs only the
   panic's type (its kind for a type with no name), never its value or a
   stack trace, and logs nothing for `http.ErrAbortHandler`. A `2xx` means a flush will run, not that the
@@ -521,10 +530,10 @@ Optional, with defaults:
   default `60s`, `0s` for none, at most `1h`. Set it to fit the pod's grace
   period.
 - `REQUEST_TRACE_UPLOADER_DRAIN_QUIET`: how long the active segments must
-  stay unchanged during the shutdown drain before the final pass; default
+  stay unchanged before the shutdown drain may finish; default
   `10s`, or half the drain timeout when that is shorter. A value that is set
-  must be `0s`, which runs the final pass at once, or shorter than the drain
-  timeout.
+  must be `0s`, which skips waiting for quiet, or shorter than the drain
+  timeout. Pending delivery still uses the remaining drain budget.
 - `REQUEST_TRACE_UPLOADER_DRAIN_MIN_WAIT`: how long after SIGTERM the
   shutdown drain keeps taking segments before a quiet spool may end it;
   default `0s`. Set it to how long the frontend keeps writing after the pod
