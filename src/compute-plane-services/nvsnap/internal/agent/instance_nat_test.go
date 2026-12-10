@@ -49,3 +49,12 @@ func TestInetAddrMapMoves(t *testing.T) {
 		t.Error("an empty map moves nothing")
 	}
 }
+
+// A Service's cluster address in the map gets no rule; the pods' moves
+// keep theirs.
+func TestInstanceNATRulesLeaveServiceAddressesOut(t *testing.T) {
+	v4, _ := instanceNATRules("10.96.0.10=10.96.1.10,10.0.0.6=10.1.0.6", "10.96.0.10")
+	if len(v4) != 1 || v4[0][5] != "10.0.0.6/32" {
+		t.Fatalf("rules %v, want only the pod's", v4)
+	}
+}

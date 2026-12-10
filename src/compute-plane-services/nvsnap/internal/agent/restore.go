@@ -162,6 +162,10 @@ type RestoreRequest struct {
 	// driver reports every pod restored.
 	GPUShareFabricSession string `json:"gpushareFabricSession,omitempty"`
 	InetAddrMap           string `json:"inetAddrMap,omitempty"`
+	// ServiceAddresses are the Service cluster addresses among
+	// InetAddrMap's old ones: CRIU moves their captured sockets, and no
+	// NAT rule is installed for them (instanceNATRules).
+	ServiceAddresses []string `json:"serviceAddresses,omitempty"`
 	// HostAliases are the captured instance's DNS names with the new pods'
 	// addresses, written into the placeholder's /etc/hosts before the
 	// processes resume (restore_hostnames.go).
@@ -540,7 +544,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 // restoreV2 takes it.
 func restoreV2GroupOf(req RestoreRequest) restoreV2Group {
 	return restoreV2Group{
-		Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap,
+		Session: req.GPUShareFabricSession, InetAddrMap: req.InetAddrMap, ServiceAddresses: req.ServiceAddresses,
 		Namespace: req.PlaceholderNamespace, Pod: req.PlaceholderPodName,
 		ClockBudget: time.Duration(req.GroupRestoreClockBudgetMS) * time.Millisecond,
 	}

@@ -846,8 +846,17 @@ cannot serve again.
   still refuses the restore (`ownEndpoints`) (`TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses`,
   `TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods`);
   and each captured cluster address moved to the
-  counterpart's of its family in the restored pods' inet address map and
-  NAT (`restore_services.go`). The cluster domain is the one the captured
+  counterpart's of its family in the restored pods' inet address map
+  (`restore_services.go`), which CRIU applies once to the sockets the
+  capture had open. No NAT rule is installed for a Service's cluster
+  address (`instanceNATRules`, `RestoreRequest.ServiceAddresses`): a rule
+  lives as long as the pod, while what holds the address can change after
+  the restore, and a rule to one pod would pin a replicated Service to it
+  (`TestNSRestoreElsewhereLeavesNoRuleOnAVIPReassignedLater`,
+  `TestNSRestoreElsewhereKeepsAnUnchangedVIPBalancedOverItsReplicas`). New
+  connections go by name, or to the address as kube-proxy serves it then;
+  a process that kept a captured address with no socket open to it
+  reaches whatever holds that address. The cluster domain is the one the captured
   pod names carry; when none does, each restoring agent reads it from
   its pod's resolver search list (`svc.<domain>`), and a pod without one
   fails the restore rather than guess it. A captured Service the new
@@ -856,11 +865,11 @@ cannot serve again.
   counterpart of its family, or a captured address that moves while
   another Service anywhere in the cluster holds it (one in the new
   namespace got it once the captured namespace was gone, two there
-  swapped theirs, or a third namespace's got it: the NAT that moves it
-  catches every packet to it, so what the restored pods send to that
-  Service would reach the moved one's counterpart; the one holder left
-  out is a captured Service still in its namespace at its own captured
-  address; `movesCrossTargets`,
+  swapped theirs, or a third namespace's got it; the one holder left out
+  is a captured Service still in its namespace at its own captured
+  address; made for a NAT rule on the moved address, which is no longer
+  installed, so it is stricter than it must be: a cold start, never a
+  wrong route; `movesCrossTargets`,
   `TestCrossNamespaceServicesRefuseSwappedClusterAddresses`,
   `TestCrossNamespaceServicesRefuseAMovedAddressAnotherNamespaceHolds`)
   refuses the restore by name

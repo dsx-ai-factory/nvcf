@@ -129,12 +129,11 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 		}
 		names = append(names, serviceName{IPs: ips, Base: name + "." + from})
 	}
-	// The NAT that moves a captured address catches every packet to it,
-	// so no address of the new namespace may be one it moves: a Service
-	// there that holds it (the captured namespace is gone and its
-	// addresses were given out again; two Services swapped them) would be
-	// reached as the moved one's counterpart. Refused before anything is
-	// restored, never applied in part.
+	// A captured address that moves while another Service holds it is
+	// refused before anything is restored. The rule was made for a NAT
+	// rule on the moved address; Service addresses get none now
+	// (instanceNATRules), so the refusal is stricter than it must be, a
+	// cold start rather than a wrong route. Its removal is a follow-up.
 	if err := movesCrossTargets(moves, target, names, captured, from, to); err != nil {
 		return "", nil, err
 	}

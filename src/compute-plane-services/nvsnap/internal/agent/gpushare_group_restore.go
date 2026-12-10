@@ -312,6 +312,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	// moved: the address follows that Service, not one restored pod.
 	addrMap = moveAddrs(addrMap, req.serviceMoves)
 	addrMap = aliasAddrMap(addrMap, req.ServiceAddrs)
+	svcAddrs := serviceAddresses(req.serviceMoves, req.ServiceAddrs)
 	names := make([][]string, len(entries))
 	for i, e := range entries {
 		names[i] = e.HostNames
@@ -365,6 +366,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				ReservePIDs:               m.ReservePIDs,
 				GPUShareFabricSession:     res.Session,
 				InetAddrMap:               addrMap,
+				ServiceAddresses:          svcAddrs,
 				HostAliases:               aliases,
 				GroupRestoreClockBudgetMS: rankClockBudgetMS(entries[i].Group, budget),
 			})
@@ -797,4 +799,25 @@ func awaitRestored(ctx context.Context, members []fabricMember, idx []int, done 
 		case <-tick.C:
 		}
 	}
+}
+
+// serviceAddresses are the Service cluster addresses of a group restore's
+// inet address map: the old ones of the Service moves ("OLD=NEW,...") and
+// of the single-backend aliases ("CLUSTERIP=OLDPODIP,..."), sorted.
+func serviceAddresses(moves, aliases string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range []string{moves, aliases} {
+		for _, pair := range strings.Split(m, ",") {
+			o, _, ok := strings.Cut(pair, "=")
+			a := net.ParseIP(strings.TrimSpace(o))
+			if !ok || a == nil || seen[a.String()] {
+				continue
+			}
+			seen[a.String()] = true
+			out = append(out, a.String())
+		}
+	}
+	sort.Strings(out)
+	return out
 }

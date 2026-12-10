@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -90,10 +91,11 @@ func TestRestoredTreeWatch(t *testing.T) {
 // The restore request's group part, as restoreV2 gets it: the budget in
 // milliseconds.
 func TestRestoreV2GroupOf(t *testing.T) {
-	g := restoreV2GroupOf(RestoreRequest{GPUShareFabricSession: "s1", InetAddrMap: "a=b", PlaceholderNamespace: "ns",
-		PlaceholderPodName: "p0", GroupRestoreClockBudgetMS: 174721})
-	want := restoreV2Group{Session: "s1", InetAddrMap: "a=b", Namespace: "ns", Pod: "p0", ClockBudget: 174721 * time.Millisecond}
-	if g != want {
+	g := restoreV2GroupOf(RestoreRequest{GPUShareFabricSession: "s1", InetAddrMap: "a=b", ServiceAddresses: []string{"10.96.0.10"},
+		PlaceholderNamespace: "ns", PlaceholderPodName: "p0", GroupRestoreClockBudgetMS: 174721})
+	want := restoreV2Group{Session: "s1", InetAddrMap: "a=b", ServiceAddresses: []string{"10.96.0.10"}, Namespace: "ns", Pod: "p0",
+		ClockBudget: 174721 * time.Millisecond}
+	if !reflect.DeepEqual(g, want) {
 		t.Errorf("group %+v, want %+v", g, want)
 	}
 }
