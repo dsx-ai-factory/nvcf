@@ -244,12 +244,18 @@ everything else as `not removed (no nvsnap record): <path>`, and those stay unti
 
 1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system get pod -o wide` shows the agent on
    the node, and the script refuses while that agent still mounts an old directory.
-2. **Confirm no pod still uses the entry.** From a node shell
+2. **Reject symlinked paths.** In a node shell
    (`kubectl debug node/<node> -it --profile=sysadmin --image=<registry>/nvsnap-agent:<tag> -- sh`, the agent image
-   from your registry as in INSTALL; host at `/host`), run `grep -F '<path>' /host/proc/*/mountinfo` for the path and for any symlink that points at
-   it. Run `kubectl get pods -A -o wide` for pods on the node started before the move. Wait while any of them is
-   running.
-3. **Measure, then remove it.** Run `du -sh /host<path>`, then `rm -rf --one-file-system /host<path>`. Never remove an
+   from your registry as in INSTALL; host at `/host`), run `readlink -f /host<path>`. It must print `/host<path>`
+   unchanged. If any component of the path is a symlink, keep the entry: the cleanup script refuses such paths too.
+3. **Confirm no pod names or uses the entry.**
+   - Pod specs, Pending pods included:
+     `kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.spec.volumes[*].hostPath.path}{"\n"}{end}' | grep -F '<old directory>'`.
+     Also search for any symlink that points into the old directory. Keep the entry while any pod, running or
+     Pending, names it, contains it, or names a path inside it.
+   - Mounts held now: `grep -F '<path>' /host/proc/*/mountinfo`.
+   - Pods on the node that started before the move: wait until they are gone.
+4. **Measure, then remove it.** Run `du -sh /host<path>`, then `rm -rf --one-file-system /host<path>`. Never remove an
    old directory whose agent has not moved, or the runtime storage around it.
 
 Any doubt: keep it. A kept entry costs only disk space.
