@@ -48,7 +48,7 @@ The stage table comes first under the heading. Its rows:
 
 | Row | Content |
 | --- | --- |
-| Applies when | `Always.`, or a condition the operator can check. |
+| Applies when | Required. `Always.`, or a condition the operator can check. |
 | Interruption | The services the stage stops or restarts. For a stage that only reads, write `None.` and what the commands do. |
 | If it fails | The action that the guide gives when the stage fails. |
 | Recovery | Starts with `Before the recovery boundary.`, `Crosses the recovery boundary.` or `After the recovery boundary.` |
@@ -70,7 +70,8 @@ it only when a person reads output to decide, and name that output.
   statement that the guide makes for the whole upgrade, such as "stop and
   use your reviewed recovery procedure" under `Rollback boundary`, answers
   `If it fails` for each stage that changes the installation.
-- When the guide does not answer a row, leave the row out. Do not write
+- When the guide does not answer a row other than `Applies when`, leave the
+  row out. Do not write
   `Not stated`. List the open rows in the Pull Request for the guide owners.
 - Do not split, merge, reorder or edit a command block. When a block applies
   and checks together, `Done when:` names the condition and the block stays

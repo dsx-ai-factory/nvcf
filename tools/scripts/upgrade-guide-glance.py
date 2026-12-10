@@ -35,6 +35,7 @@ PROCEDURE = re.compile(r"^\d+\. ")
 # Do:, Done when: and Manual: are lines of their own, styled by fern/custom.css.
 STAGE_LABEL = re.compile(r'^<div className="stage-label">(Do|Done when|Manual):</div>$')
 HEADING = re.compile(r"^(#{1,6}) (.*\S)\s*$")
+FENCE = re.compile(r"^(`{3,}|~{3,})")
 
 
 class Section:
@@ -82,12 +83,13 @@ def read_page(path):
     fence, procedure = None, False
     for number, raw in enumerate(pathlib.Path(path).read_text().split("\n"), 1):
         stripped = raw.strip()
-        if fence is None and stripped.startswith("```"):
-            fence = re.match(r"`+", stripped).group(0)
+        if fence is None and FENCE.match(stripped):
+            fence = FENCE.match(stripped).group(0)
             sections[-1].body.append((number, raw, True))
             continue
         if fence is not None:
-            if stripped.startswith(fence) and stripped.strip("`") == "":
+            # A fence closes with a run of the same character at least as long.
+            if stripped.startswith(fence) and stripped.strip(fence[0]) == "":
                 fence = None
             sections[-1].body.append((number, raw, True))
             continue

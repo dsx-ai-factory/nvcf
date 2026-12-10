@@ -7,7 +7,9 @@ of tools/scripts/upgrade-guide-glance.py.
 """
 
 import importlib.util
+import pathlib
 import re
+import tempfile
 import unittest
 
 from test_recovery_upgrade_check import DOCS
@@ -90,6 +92,18 @@ class UpgradeGuideFormatChecks(unittest.TestCase):
                     self.assertTrue(all(n > done[0] for n in manual), "'Manual' comes after 'Done when'")
                     plain = [text for _, text in prose if re.match(r"^(Do|Done when|Manual):", text)]
                     self.assertFalse(plain, "write the label as a stage-label element")
+
+    def test_headings_inside_fenced_blocks_do_not_count(self):
+        page = "\n".join([
+            "## 1. First", "", "~~~bash", "# a shell comment", "~~~~", "",
+            "## 2. Second", "", "````bash", "# another comment", "```", "````", "",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "guide.md")
+            path.write_text(page)
+            sections = glance.read_page(path)
+        self.assertEqual(["", "1. First", "2. Second"], [section.title for section in sections])
+        self.assertTrue(all(section.procedure for section in sections[1:]))
 
     def test_no_stage_returns_before_the_recovery_boundary(self):
         for guide in GUIDES:
