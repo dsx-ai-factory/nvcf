@@ -4,6 +4,7 @@
 package service
 
 import (
+	"slices"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/batch"
@@ -98,10 +99,17 @@ func (j cleanupJournal) FinishCleaning(id string) error {
 func (j cleanupJournal) FinishEmpty(id string) error { return j.store.FinishEmpty(id) }
 
 // spoolIndex reports the highest segment index on the spool, which the
-// writer may still be appending to.
-type spoolIndex struct{ dir string }
+// writer may still be appending to. A side family has none: its files are
+// complete when they appear.
+type spoolIndex struct {
+	dir   string
+	sides []string
+}
 
 func (s spoolIndex) HighestIndex(prefix string) (int, bool, error) {
+	if slices.Contains(s.sides, prefix) {
+		return 0, false, nil
+	}
 	scan, err := segment.ScanDir(s.dir, []string{prefix})
 	if err != nil {
 		return 0, false, err

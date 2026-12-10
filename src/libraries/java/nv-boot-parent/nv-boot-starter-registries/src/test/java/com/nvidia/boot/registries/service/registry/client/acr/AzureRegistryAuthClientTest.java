@@ -24,7 +24,9 @@ import static com.nvidia.boot.registries.util.TestConstants.MOCK_AZURE_REGISTRY_
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.nvidia.boot.exceptions.BadRequestException;
 import com.nvidia.boot.mock.azure.MockAcrAuthServer;
 import com.nvidia.boot.registries.service.registry.client.oci.dto.OciArtifactComponents;
 import org.junit.jupiter.api.AfterAll;
@@ -105,6 +107,20 @@ class AzureRegistryAuthClientTest {
         assertEquals(
                 "https://testregistry.azurecr.io/oauth2/token?service=testregistry.azurecr.io",
                 tokenUrl);
+    }
+
+    @Test
+    void getCanonicalAuthTokenUrl_WithNonAzureHost_ThrowsBadRequest() {
+        var authClient = new AzureRegistryAuthClient(WebClientUtils.builder(),
+                                                     "https://azurecr.io",
+                                                     MOCK_AZURE_REGISTRY_CLIENT_CALL_TIMEOUT);
+
+        assertThrows(BadRequestException.class,
+                     () -> authClient.getCanonicalAuthTokenUrl(
+                             "myregistry.azurecr.io.example.com", "myrepo/myimage"));
+        assertThrows(BadRequestException.class,
+                     () -> authClient.validateCredential(
+                             "myregistry.azurecr.io.example.com", MOCK_ACR_CREDENTIALS));
     }
 
     // ===== INTEGRATION TESTS WITH MOCK SERVER =====

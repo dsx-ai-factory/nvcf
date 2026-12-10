@@ -185,7 +185,9 @@ func shouldTraceOutboundRequest(req *http.Request) bool {
 
 func newInstrumentedOutboundTransport(base http.RoundTripper) http.RoundTripper {
 	return otelhttp.NewTransport(
-		redactingTransport{next: base},
+		// Host validation runs before net/http converts the host with IDNA,
+		// for the first request and for each redirect target.
+		hostValidatingTransport{next: redactingTransport{next: base}},
 		// Query parameters commonly contain short-lived registry or object-store
 		// credentials. Skip those spans because otelhttp records url.full.
 		otelhttp.WithFilter(shouldTraceOutboundRequest),
@@ -526,6 +528,9 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL.Scheme != "https" {
 		return fmt.Errorf("redirected requests must use HTTPS, got %q", req.URL.Scheme)
 	}
+	if err := validateHostname(req.URL.Hostname()); err != nil {
+		return fmt.Errorf("redirect host: %w", err)
+	}
 	if isPrivateIP(req.URL.Hostname()) {
 		return fmt.Errorf("redirect to blocked address %q is not allowed", req.URL.Hostname())
 	}
@@ -594,6 +599,8 @@ func validateHelmChartURL(urlStr string) (errs []error) {
 
 	if u.Hostname() == "" {
 		errs = append(errs, fmt.Errorf("helm chart URL must have a host"))
+	} else if err := validateHostname(u.Hostname()); err != nil {
+		errs = append(errs, fmt.Errorf("helm chart URL host: %w", err))
 	}
 
 	if isPrivateIP(u.Hostname()) {

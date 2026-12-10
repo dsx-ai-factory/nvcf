@@ -340,6 +340,16 @@ func (p *Policy) LaneHold(now time.Time, name string) Hold {
 	return Hold{}
 }
 
+// LaneDown reports whether lane is under a hold of its own at now, or one
+// ended and no item has succeeded in lane since. It is always false without
+// IsolateLanes.
+func (p *Policy) LaneDown(now time.Time, name string) bool {
+	if l := p.lanes[name]; l != nil {
+		return l.gate.Down(now)
+	}
+	return false
+}
+
 // everyLaneHeld reports whether every isolated lane is held at now.
 func (p *Policy) everyLaneHeld(now time.Time) bool {
 	for _, l := range p.lanes {
