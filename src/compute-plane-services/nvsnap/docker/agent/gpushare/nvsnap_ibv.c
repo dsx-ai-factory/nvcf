@@ -257,12 +257,13 @@ static int same_inode(int fd, dev_t dev, ino_t ino)
  * app may have closed it and got the number back for its own file. The
  * same file (st_dev, st_ino) it was made from; and, while NCCL's number
  * holds that file too, the same open file (kcmp): another open of the
- * device at the pin's number is not ours. */
+ * device at the pin's number is not ours. A kcmp the process may not make
+ * proves nothing: not ours (invariant 8; the copy is left open). */
 static int pin_ours(struct vctx *c, int j)
 {
     int fd = c->real ? (j ? c->real->async_fd : c->real->cmd_fd) : -1;
     if (!same_inode(c->pin[j], c->pin_dev[j], c->pin_ino[j])) return 0;
-    return !same_inode(fd, c->pin_dev[j], c->pin_ino[j]) || same_file(fd, c->pin[j]) != 0;
+    return !same_inode(fd, c->pin_dev[j], c->pin_ino[j]) || same_file(fd, c->pin[j]) == 1;
 }
 
 /* Before real's files are closed (pin_ours compares with them): the
@@ -274,8 +275,8 @@ static void unpin_files(struct vctx *c)
         if (c->pin[j] < 0) continue;
         if (pin_ours(c, j)) close(c->pin[j]);
         else
-            logf_("%s: file %d is not this library's copy of NCCL's file any more (closed and reused behind it): "
-                  "left open", c->dev.name, c->pin[j]);
+            logf_("%s: file %d is not this library's copy of NCCL's file any more (closed and reused behind it), "
+                  "or cannot be told (kcmp denied): left open", c->dev.name, c->pin[j]);
         c->pin[j] = -1;
     }
 }
@@ -1313,6 +1314,7 @@ static int untracked(char *reply, size_t n)
  * can post the last write of a send whose kernel has finished). Held, it
  * is posted after the restore, on the new queue pair. Whatever lets the
  * process run again without a release calls nvsnap_ibv_open. */
+static int foreign_files(char *reply, size_t n);
 EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
 {
     if (doomed()) {
@@ -1323,6 +1325,10 @@ EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
     if (r < 0) return r;
     pthread_mutex_lock(&omu);
     r = untracked(reply, n);
+    /* "release" refuses on these (foreign_files), and after a fence a
+     * refused release holds NCCL's calls for good: refuse here instead,
+     * where the calls open again (invariants 7, 9). */
+    if (r == 0) r = foreign_files(reply, n);
     if (r == 0) r = fence(reply, n, 1);
     __atomic_store_n(&fenced, r == 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&omu);

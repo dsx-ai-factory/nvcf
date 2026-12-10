@@ -48,6 +48,11 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
     "fd-identity-unavailable", and the export checks (this process's own
     export, a peer's "whose", the copies "release" voids, "quiesce") fail
     closed with the same name instead of taking "different file";
+  * with kcmp denied, the app's own open of the device at the number of
+    the library's copy is left open when NCCL closes its device;
+  * NCCL's device file and the library's copy both replaced by sockets
+    before quiesce: quiesce refuses (not the release after the fence),
+    so NCCL's verbs calls are not held for good;
   * end to end, nixl-pause in a vLLM worker refuses the reused number and
     passes with NCCL's files alone.
 
@@ -305,6 +310,33 @@ int main(int argc, char **argv)
         for (int fd = 0; fd < MAX_FDS; fd++) live += want[fd] && sock_live(fd);
         printf("sockets=%d sockets_live=%d\n", n, live);
         return 0;
+    } else if (!strcmp(c, "deniedpin")) {
+        /* kcmp denied; the app closes the library's copy of NCCL's device
+         * file behind it and opens the same device again, getting the
+         * copy's number back. NCCL then closes its device: the app's file
+         * at that number must stay open. */
+        int pin = nth_dev_fd(fds, 1);
+        if (pin < 0) return 5;
+        close(pin);
+        open_at(pin);
+        deny_kcmp();
+        closedev(ctx);
+        char p[64], l[512], want[512];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", pin);
+        snprintf(want, sizeof(want), "%s/uverbs0", getenv("IBDIR"));
+        ssize_t k = readlink(p, l, sizeof(l) - 1);
+        printf("app_file_live=%d\n", k > 0 && (l[k] = 0, !strcmp(l, want)));
+        return 0;
+    } else if (!strcmp(c, "bothsock")) {
+        /* NCCL's device file and the library's copy of it both closed
+         * behind the library, each number reused for the app's socket. */
+        int pin = nth_dev_fd(fds, 1);
+        if (pin < 0) return 5;
+        sock = nccl;
+        close(nccl);
+        close(pin);
+        sock_at(nccl);
+        sock_at(pin);
     } else if (!strcmp(c, "denied")) {
         deny_kcmp();
     } else if (!strcmp(c, "suspend")) {
@@ -339,6 +371,8 @@ int main(int argc, char **argv)
         printf(" suspend_ok=%d suspend_reused=%d devices_after=%d", ok, !!strstr(rep, "not NCCL's file any more"),
                live());
         if (sock >= 0) printf(" sock_live=%d", sock_live(sock));
+        int (*doomed)(void) = (int (*)(void))dlsym(h, "nvsnap_ibv_doomed");
+        printf(" doomed=%d", doomed ? doomed() : -1);
     }
     printf("\n");
     return 0;
@@ -478,6 +512,28 @@ class RdmaFdReuse(unittest.TestCase):
         out = self.probe("pinsock")
         self.assertEqual((out["mx_pause_ok"], out["quiesce_ok"], out["devices_open"]), ("0", "0", "1"), out)
         self.assertEqual((out["suspend_ok"], out["suspend_reused"], out["devices_after"]), ("0", "1", "1"), out)
+        self.assertEqual(out["sock_live"], "1", "release closed the app's socket: %s" % out)
+
+    def test_kcmp_denied_close_device_leaves_the_apps_reopened_file(self):
+        # Hostile app: with kcmp denied, it closes the library's copy of
+        # NCCL's device file and opens the same device at that number.
+        # The inode matches and the open file cannot be told apart: before,
+        # ibv_close_device took it for the library's copy and closed the
+        # app's file (invariants 8, 9). Unproven is not ours: left open.
+        out = self.probe("deniedpin")
+        self.assertEqual(out["app_file_live"], "1", "ibv_close_device closed the app's file: %s" % out)
+
+    def test_sockets_at_both_numbers_refuse_at_quiesce_not_after_the_fence(self):
+        # Hostile app: NCCL's device file and the library's copy of it are
+        # both replaced by sockets before quiesce. Neither number is an
+        # RDMA file, so the RDMA scan finds nothing; before, the fence
+        # passed, "release" then refused on the numbers and held NCCL's
+        # verbs calls for good (doomed). Quiesce refuses now, and the
+        # refused release that follows lets the calls run (invariants 7, 11).
+        out = self.probe("bothsock")
+        self.assertEqual((out["quiesce_ok"], out["devices_open"]), ("0", "1"), out)
+        self.assertEqual((out["suspend_ok"], out["suspend_reused"], out["devices_after"]), ("0", "1", "1"), out)
+        self.assertEqual(out["doomed"], "0", "NCCL's verbs calls are held for good: %s" % out)
         self.assertEqual(out["sock_live"], "1", "release closed the app's socket: %s" % out)
 
     def test_close_device_never_closes_a_number_the_library_lost(self):
