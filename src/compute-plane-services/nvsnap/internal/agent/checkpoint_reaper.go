@@ -129,7 +129,10 @@ func (a *Agent) retirableCheckpoints(ctx context.Context, pods []corev1.Pod, now
 // cachedir record names, older than checkpointRetireAge and seeding no pod
 // on this node. A record whose configuration CRIU serves again, or whose
 // group record is gone, is deleted first: its captures are never seeded
-// from.
+// from. A cold namespace's record (cachedirOwnerNSCold) has no group
+// record, and is kept for idleRecordAge after its newest capture start
+// (nsColdRecordKept). A delete names the record's resourceVersion: one
+// that changed since the list waits for the next pass.
 func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod, now time.Time) ([]string, error) {
 	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
 	records, err := cms.List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"})
@@ -157,8 +160,10 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 		if ok && g["state"] == criuGroupStateAlias {
 			g, ok = groups[g["alias"]]
 		}
-		if !gated && (!ok || recordUsable(g)) {
-			if err := cms.Delete(ctx, r.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		if !gated && (!ok || recordUsable(g)) && (ok || !nsColdRecordKept(r.Data, now)) {
+			rv := r.ResourceVersion
+			err := cms.Delete(ctx, r.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
+			if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 				a.log.WithError(err).WithField("record", r.Name).Warn("checkpoint reaper: cannot delete a cachedir record no configuration falls back to")
 			}
 			continue
@@ -192,6 +197,25 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 		}
 	}
 	return out, nil
+}
+
+// nsColdRecordKept reports a cold namespace's cachedir record whose newest
+// capture start is within idleRecordAge of now. An oversize rank keeps its
+// start, so it is not tried again until the record goes.
+func nsColdRecordKept(d map[string]string, now time.Time) bool {
+	if d[cachedirOwnerKey] != cachedirOwnerNSCold {
+		return false
+	}
+	var newest time.Time
+	for k, v := range d {
+		if !strings.HasPrefix(k, "startedAt.") {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, v); err == nil && t.After(newest) {
+			newest = t
+		}
+	}
+	return !newest.IsZero() && now.Sub(newest) < idleRecordAge
 }
 
 // reapCheckpoints retires this node's dead checkpoints and their L2 copies.

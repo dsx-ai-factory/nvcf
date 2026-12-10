@@ -105,7 +105,8 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 | `gpu_xid`, `resume_stalled` | nvsnap | a leave-running capture broke its workload (in the error and log only, not in the capture outcomes) |
 
 `fallback` and `cold` admissions carry their reason: the configuration's state (`failed`, `restore-failed`,
-`gpushare-failed`), `driver`, `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
+`gpushare-failed`), `driver`, `ns-cold` (a GPU pod of a namespace-captured function admitted cold although its
+function version has a capture), `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
 `config-changed`, `prepare-failed`, `model-unavailable`.
 
 **First observations count.** `rate()` and `increase()` miss the observation that creates a series, which on a quiet

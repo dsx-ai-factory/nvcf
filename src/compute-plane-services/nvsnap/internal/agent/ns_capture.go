@@ -613,6 +613,14 @@ func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscaptu
 			plan.Members[i].Container = e.containers[m.Pod.Name]
 		}
 	}()
+	// A member stamped for the cachedir fallback runs with the cachedir,
+	// which a dump does not carry: never dumped (as v1, criu_group.go).
+	for _, m := range plan.Members {
+		if r := m.Pod.Annotations[webhook.FallbackReasonAnnotation]; r != "" {
+			return &nscapture.Refusal{Reason: nscapture.ReasonPreflight,
+				Detail: fmt.Sprintf("pod %s falls back to the cachedir (%s=%s)", m.Pod.Name, webhook.FallbackReasonAnnotation, r)}
+		}
+	}
 	for _, m := range plan.Members {
 		if m.GPU {
 			if !a.gpushareEnabledFor(m.Pod) {

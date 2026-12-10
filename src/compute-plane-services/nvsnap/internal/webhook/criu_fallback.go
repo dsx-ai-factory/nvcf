@@ -19,6 +19,8 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 const (
@@ -40,6 +42,12 @@ const (
 	// than one major. The gpushare library is left out too: nothing is
 	// captured with it.
 	FallbackDriver = "driver"
+	// FallbackNSCold is the reason of a GPU pod that namespace capture
+	// admitted cold although its function version has a record (refused,
+	// blocked, no session, or left out of a restore): it gets the
+	// cachedir its configuration's v1 fallback would, and keeps the
+	// gpushare library.
+	FallbackNSCold = metrics.FallbackNSCold
 
 	// FallbackCapturePrefix starts the name of every cachedir capture in
 	// the checkpoint directory: cachedir-<configuration key>-<rank>.
@@ -67,6 +75,12 @@ const (
 	// node, in seconds: past it the engine starts as it would have,
 	// compiling.
 	fallbackSeedDeadline = 900
+	// nsColdSeedBase and nsColdSeedRate bound the wait of a FallbackNSCold
+	// pod's seed by its capture's recorded bytes (nsColdSeedDeadline): the
+	// base, plus the bytes at the rate in bytes per second. The rate is a
+	// placeholder until the gate measures the fetch rate.
+	nsColdSeedBase = 60
+	nsColdSeedRate = 100 << 20
 )
 
 // CRIUFallback is why a configuration falls back, and the capture of the
@@ -78,6 +92,9 @@ type CRIUFallback struct {
 	// Capture is the complete cachedir capture of the pod's rank, a
 	// directory of the checkpoint directory; "" for none yet.
 	Capture string
+	// Bytes is what Capture recorded; set for FallbackNSCold only, where
+	// it bounds the seed's wait (nsColdSeedDeadline).
+	Bytes int64
 }
 
 // FallbackCaptureID is the name of the cachedir capture of rank ordinal of
@@ -94,8 +111,11 @@ func validFallbackCapture(id string) bool {
 
 // criuFallback reports whether pod's configuration falls back, and how.
 // Only a GPU pod admitted fresh on a CRIU cluster can: a restore
-// placeholder is CRIU's.
-func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod) (CRIUFallback, bool) {
+// placeholder is CRIU's. nsCold is set for a pod namespace capture
+// admitted cold although its function version has a record: with no v1
+// reason, it falls back as FallbackNSCold, seeded from its rank's capture
+// when there is one (Mutator.CachedirSeed).
+func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod, nsCold bool) (CRIUFallback, bool) {
 	if !m.CRIUCapture || m.CRIUFallback == nil || m.CacheDir == "" || gpuRequest(pod) == 0 {
 		return CRIUFallback{}, false
 	}
@@ -108,7 +128,16 @@ func (m *Mutator) criuFallback(ctx context.Context, pod *corev1.Pod) (CRIUFallba
 	}
 	fb, ok := m.CRIUFallback(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod), ProcessConfig(pod))
 	if !ok || fb.Reason == "" {
-		return CRIUFallback{}, false
+		if !nsCold || m.CachedirSeed == nil {
+			return CRIUFallback{}, false
+		}
+		// The v1 reason decides first; with none, a cold namespace's GPU
+		// pod gets the cachedir. An unreadable scope leaves it plain.
+		id, bytes, ok := m.CachedirSeed(ctx, pod.Namespace, CRIUURI(uri, pod), podOrdinal(pod))
+		if !ok {
+			return CRIUFallback{}, false
+		}
+		fb = CRIUFallback{Reason: FallbackNSCold, Capture: id, Bytes: bytes}
 	}
 	if fb.Capture != "" && !validFallbackCapture(fb.Capture) {
 		fb.Capture = ""
@@ -162,8 +191,27 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	// the pod's scratch and is opened to the engine's user.
 	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: fallbackCaptureVolume, Path: fallbackCaptureMount}, FallbackCaptureTree,
 		volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, "", "fallback cache "+fb.Capture, rootPosture, false)
+	deadline := fallbackSeedDeadline
+	if fb.Reason == FallbackNSCold {
+		deadline = nsColdSeedDeadline(fb.Bytes)
+	}
 	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, FallbackReadyFile),
-		"--deadline", strconv.Itoa(fallbackSeedDeadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile))
+		"--deadline", strconv.Itoa(deadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile))
 	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: fallbackReadyVolume, MountPath: fallbackReadyMount, ReadOnly: true})
 	return m.withHelperVolume(pod, appendInits(pod, patches, seed))
+}
+
+// nsColdSeedDeadline is the seed wait of a FallbackNSCold pod whose
+// capture recorded bytes, in seconds: nsColdSeedBase plus the bytes at
+// nsColdSeedRate, at most fallbackSeedDeadline. A capture is copied only
+// once its marker is there, so past this the engine starts compiling, as
+// a v1 pod does past its 900 s.
+func nsColdSeedDeadline(bytes int64) int {
+	if bytes <= 0 {
+		return nsColdSeedBase
+	}
+	if bytes/nsColdSeedRate >= fallbackSeedDeadline-nsColdSeedBase {
+		return fallbackSeedDeadline
+	}
+	return nsColdSeedBase + int(bytes/nsColdSeedRate)
 }

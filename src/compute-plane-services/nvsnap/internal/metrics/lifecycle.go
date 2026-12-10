@@ -68,6 +68,11 @@ const (
 	AdmitMissed   = "missed"
 )
 
+// FallbackNSCold is the reason of a fallback admission (AdmitFallback) of
+// a GPU pod that namespace capture admitted cold although its function
+// version has a record: it gets the cachedir.
+const FallbackNSCold = "ns-cold"
+
 var (
 	secondsBuckets = []float64{1, 2, 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200, 1800, 2700, 3600}
 	bytesBuckets   = []float64{1e6, 1e7, 1e8, 1e9, 5e9, 1e10, 2.5e10, 5e10, 1e11, 2.5e11, 5e11, 1e12, 2e12}

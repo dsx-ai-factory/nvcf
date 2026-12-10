@@ -52,9 +52,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -346,8 +348,9 @@ func dirBytes(dir string) int64 {
 	return n
 }
 
-// retireForDisk retires the configurations with complete captures on this
-// node, least recently used first, until the free space a capture noted
+// retireForDisk frees this node's cold namespace captures first
+// (freeNSColdCaptures), then retires the configurations with complete
+// captures on this node, least recently used first, until the free space a capture noted
 // (diskWanted) is covered by what is free, what the reaper is about to
 // remove, and what their checkpoints hold here. It reports whether
 // anything is to be freed, so the reaper reclaims at once.
@@ -377,6 +380,9 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 		}
 		return pending > 0
 	}
+	// A cold namespace's compile-cache captures go first: a cold pod
+	// recompiles without one, while a group record serves restores.
+	freedNSCold := a.freeNSColdCaptures(ctx, records, pods, need)
 	inUse := map[string]bool{}
 	for i := range pods {
 		if id := pods[i].Annotations[webhook.CRIURestoreAnnotation]; id != "" && pods[i].DeletionTimestamp == nil {
@@ -430,8 +436,8 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 		}
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].last.Before(cands[j].last) })
-	var freed int64
-	retired := false
+	freed := freedNSCold
+	retired := freedNSCold > 0
 	for _, c := range cands {
 		if freed >= need {
 			break
@@ -451,4 +457,107 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 	// The note stays until the space is free: the next sweep counts what
 	// this one retired (pending) before it takes more.
 	return retired || pending > 0
+}
+
+// freeNSColdCaptures removes, until need bytes are freed, this node's
+// complete cold namespace cachedir captures (cachedirOwnerNSCold) that no
+// pod here is seeded from, ready marker first. For a rank this node
+// captured, the rank is cleared first, so its next pod captures again
+// rather than be seeded from a node without the files. It returns the
+// bytes freed.
+func (a *Agent) freeNSColdCaptures(ctx context.Context, records []corev1.ConfigMap, pods []corev1.Pod, need int64) int64 {
+	named := map[string]bool{}
+	for i := range pods {
+		if id := pods[i].Annotations[webhook.FallbackCaptureAnnotation]; id != "" && pods[i].DeletionTimestamp == nil {
+			named[id] = true
+		}
+	}
+	type capture struct {
+		key, id, started string
+		rank             int
+		mine             bool
+	}
+	var caps []capture
+	for i := range records {
+		r := &records[i]
+		key, ok := strings.CutPrefix(r.Name, cachedirRecordPrefix)
+		if !ok || r.Data[cachedirOwnerKey] != cachedirOwnerNSCold {
+			continue
+		}
+		for k, v := range r.Data {
+			n, ok := strings.CutPrefix(k, "rank.")
+			rank, err := strconv.Atoi(n)
+			if !ok || err != nil || v != cachedirComplete {
+				continue
+			}
+			id := webhook.FallbackCaptureID(key, rank)
+			if named[id] {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+				continue
+			}
+			caps = append(caps, capture{key, id, r.Data["startedAt."+n], rank, r.Data["node."+n] == a.config.NodeName})
+		}
+	}
+	sort.Slice(caps, func(i, j int) bool { return caps[i].id < caps[j].id })
+	var freed int64
+	for _, c := range caps {
+		if freed >= need {
+			break
+		}
+		log := a.log.WithFields(logrus.Fields{"capture": c.id, "node": a.config.NodeName})
+		if still, err := a.takeNSColdRank(ctx, c.key, c.rank, c.started, c.mine); err != nil || !still {
+			if err != nil {
+				log.WithError(err).Warn("record retirement: cannot read or clear the cold namespace rank; keeping its capture")
+			}
+			continue // taken over since the list: it may be being written
+		}
+		dir := filepath.Join(a.config.CheckpointDir, c.id)
+		bytes := dirBytes(dir)
+		_ = os.Remove(filepath.Join(a.cachedirReadyDir(c.id), webhook.FallbackReadyFile))
+		if err := os.RemoveAll(dir); err != nil {
+			log.WithError(err).Warn("record retirement: cannot remove a cold namespace cachedir capture")
+			continue
+		}
+		_ = os.RemoveAll(a.cachedirReadyDir(c.id))
+		freed += bytes
+		log.WithField("bytes", bytes).Info("record retirement: freed a cold namespace cachedir capture for disk")
+	}
+	return freed
+}
+
+// takeNSColdRank reports whether rank ordinal of key's cachedir record is
+// still the complete capture started at started, as listed, so its
+// capture here may be freed; with mine, this node captured it, and the
+// rank is cleared in the same compare-and-swap so its next pod captures
+// again. A record that is gone names the capture no more.
+func (a *Agent) takeNSColdRank(ctx context.Context, key string, ordinal int, started string, mine bool) (bool, error) {
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	n := strconv.Itoa(ordinal)
+	still := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		still = false
+		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if rec.Data["rank."+n] != cachedirComplete || rec.Data["startedAt."+n] != started {
+			return nil
+		}
+		if !mine || rec.Data["node."+n] != a.config.NodeName {
+			still = true
+			return nil
+		}
+		delete(rec.Data, "rank."+n)
+		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		still = true
+		return nil
+	})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	return still, err
 }
