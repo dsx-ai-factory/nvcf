@@ -90,8 +90,8 @@ func (u *Uploader) locked(mu *sync.Mutex, run func() error) error {
 }
 
 // Poll polls every open job once and cleans up what is confirmed. Run calls
-// it on the status interval, apart from passes. Confirmations do not wait
-// for submits; quarantining a failed job waits for uploads using its files.
+// it on the status interval, apart from passes. Polling and quarantine do
+// not wait for uploads, which read only their own destination's transports.
 func (u *Uploader) Poll(ctx context.Context) error {
 	if err := u.start(ctx); err != nil {
 		return err

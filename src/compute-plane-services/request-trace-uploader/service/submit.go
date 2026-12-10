@@ -33,8 +33,6 @@ var retainedUntil = time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC)
 // in between is finished by the next pass. The count is taken once, when the
 // quarantine is recorded.
 func (u *Uploader) quarantineSegment(id string, index int, reason string, paths ...string) error {
-	u.filesMu.Lock()
-	defer u.filesMu.Unlock()
 	if err := u.store.Quarantine(id, reason); err != nil {
 		return err
 	}
@@ -307,23 +305,13 @@ func toBatch(b journal.Batch) batch.Batch {
 // that may have landed. When the batch's destination becomes held during
 // the wait, nothing is recorded or counted: a new batch's members stay
 // prepared and a resend stays waiting, for a later round.
-func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous bool) (result error) {
+func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous bool) error {
 	if err := u.policy.WaitSubmit(ctx, b.Destination); err != nil {
 		if errors.Is(err, retry.ErrLaneHeld) {
 			return nil
 		}
 		return err
 	}
-	// A failure may quarantine the source. Apply it only after releasing
-	// this call's read lock, so quarantine can wait for sibling uploads.
-	u.filesMu.RLock()
-	var failed error
-	defer func() {
-		u.filesMu.RUnlock()
-		if failed != nil {
-			result = u.submitFailed(b, failed)
-		}
-	}()
 	if ambiguous {
 		u.metrics.Add(telemetry.SubmitsAmbiguous, 1, nil)
 	}
@@ -370,8 +358,7 @@ func (u *Uploader) submit(ctx context.Context, b batch.Batch, resend, ambiguous 
 	if err == nil {
 		err = errors.New("backend returned no job id")
 	}
-	failed = err
-	return nil
+	return u.submitFailed(b, err)
 }
 
 func (u *Uploader) send(ctx context.Context, b batch.Batch) (string, error) {
@@ -401,7 +388,9 @@ func (u *Uploader) send(ctx context.Context, b batch.Batch) (string, error) {
 	// No core deadline: a submit uploads the files, and a full batch can take
 	// longer than any fixed limit on a slow link, so a cut would fail it on
 	// every retry. An upload deadline belongs to the backend.
+	u.trackUpload(1)
 	id, err := u.client.Submit(ctx, request)
+	u.trackUpload(-1)
 	u.metrics.Observe(telemetry.UploadDuration, time.Since(started).Seconds(), uploadOutcome(id, err))
 	switch {
 	case id != "" && err == nil:
@@ -413,6 +402,15 @@ func (u *Uploader) send(ctx context.Context, b batch.Batch) (string, error) {
 	}
 	u.point(PointSubmitted)
 	return id, err
+}
+
+// Keep the count and observation together so concurrent completions cannot
+// publish an older count after a newer one.
+func (u *Uploader) trackUpload(delta int) {
+	u.uploadsMu.Lock()
+	defer u.uploadsMu.Unlock()
+	u.uploadsInFlight += delta
+	u.metrics.Set(telemetry.UploadsInFlight, float64(u.uploadsInFlight), nil)
 }
 
 // uploadOutcome labels one backend submit call: success when it returned a

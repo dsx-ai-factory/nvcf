@@ -97,6 +97,8 @@ const (
 	// id by status: "submitted" for a job still waiting for an outcome, and
 	// "stranded" for one awaiting release or a late success. Zero when absent.
 	OldestJobAge = "oldest_job_age"
+	// UploadsInFlight counts active backend Submit calls, excluding budget waits.
+	UploadsInFlight = "nvcf_request_trace_uploader_uploads_in_flight"
 	// OpenFileAge estimates the oldest wait in nonempty active files from
 	// their first observed modification time, retained across appends.
 	OpenFileAge   = "open_file_age"
@@ -297,6 +299,7 @@ var catalog = cloneAll([]Instrument{
 	{Name: OldestJobAge, Kind: Gauge, Unit: "s", Labels: []string{"status"},
 		Values: map[string][]string{"status": JobAgeStatuses}},
 	{Name: OpenFileAge, Kind: Gauge, Unit: "s"},
+	{Name: UploadsInFlight, Kind: Gauge, Unit: "{upload}"},
 	{Name: BatchSegments, Kind: Histogram, Unit: "1", Buckets: countBuckets},
 	{Name: BatchBytes, Kind: Histogram, Unit: "By", Buckets: bytesBuckets},
 	{Name: BatchSplits, Kind: Counter, Unit: "1"},
@@ -544,11 +547,12 @@ func presetLabels(instrument Instrument) []Labels {
 }
 
 // Preset records zero for every counter series known before any traffic, so
-// the first export already shows them. OpenFileAge and
+// the first export already shows them. OpenFileAge, UploadsInFlight and
 // JobsStrandedNeedsOperator start at zero until their first observations.
 func Preset(m Metrics) {
 	markCatalogRead()
 	m.Set(OpenFileAge, 0, nil)
+	m.Set(UploadsInFlight, 0, nil)
 	m.Set(JobsStrandedNeedsOperator, 0, nil)
 	for _, instrument := range catalog {
 		if instrument.Kind != Counter {

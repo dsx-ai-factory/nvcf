@@ -265,9 +265,10 @@ func TestWorkSentAgainOnceGoesAloneSoNewSegmentsAreNotStrandedWithIt(t *testing.
 	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)}, []string{uploadertest.RequestEnd("b", 1)})
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	fake.Script(unconfirmedJob(), unconfirmedJob(), unconfirmedJob(), backendtest.SubmitStep{})
 	metrics := newMetrics(t)

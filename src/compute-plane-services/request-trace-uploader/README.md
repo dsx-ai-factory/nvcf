@@ -218,8 +218,9 @@ them, so the collector can tell producers apart; `service.name` defaults to
 `request-trace-uploader`.
 
 Every instrument is
-named `dynamo.request_trace.<name>`, carries a `backend` attribute, and uses
-only bounded attributes; counters start at zero.
+named `dynamo.request_trace.<name>` except the full `nvcf_` name below. Each
+carries a `backend` attribute and uses only bounded attributes; counters
+start at zero.
 
 Every datapoint also carries a `pod` attribute, so series from the pods of
 one function stay apart even when the collector does not copy resource
@@ -246,6 +247,9 @@ Rate, errors and duration of the export path:
   Dynamo v1.4.0 event type, or `unknown` for an unparseable line, an older
   release's record, or an event type this build does not know.
 
+- `nvcf_request_trace_uploader_uploads_in_flight`: active backend Submit
+  calls, excluding budget and hold waits. Preinitialized to zero. The ready
+  log includes `lane_concurrency` to show the configured limit.
 - `open_file_age`, seconds: estimated oldest wait across nonempty active
   files, including each configured prefix and tied highest indices. The
   first observed modification time is retained across appends. Empty,
@@ -688,8 +692,10 @@ Optional, with defaults:
 - `REQUEST_TRACE_UPLOADER_LANE_CONCURRENCY`: how many destinations may upload
   concurrently in one pod; default `1`, from `1` to `16`. Set `2` to overlap
   uploads to two tables. All destinations share the same create budget and
-  burst. Enable only with a backend that supports concurrent Submit calls
-  for different destinations. More lanes can increase network and memory use.
+  burst. Values above `1` require the backend capability
+  `ConcurrentDestinations`; startup fails if it is absent. Backend authors
+  must validate concurrent Submit calls for different destinations. More lanes
+  can increase network and memory use.
 - `REQUEST_TRACE_UPLOADER_CREATE_BURST`: how many creates may start back to
   back after the budget was idle; default `1`, from `1` to `100`
 - `REQUEST_TRACE_UPLOADER_SEGMENT_SCOPE_FAILURES`: how many failures of one

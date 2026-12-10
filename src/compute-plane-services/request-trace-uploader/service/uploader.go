@@ -180,15 +180,12 @@ type Uploader struct {
 	// shares. Only enforceDiskBounds sets it, under the submit lock.
 	guardRound *cleanup.Cleaner
 
-	// Each stage has its own lock, so ordinary confirmations do not wait
+	// Each stage has its own lock, so polling does not wait
 	// behind a slow submit or a long intake. Close takes them in this order.
 	intakeMu  sync.Mutex
 	submitMu  sync.Mutex
 	pollMu    sync.Mutex
 	cleanupMu sync.Mutex
-	// filesMu keeps quarantine from moving files during a submit. The round
-	// lock already excludes eviction, give-up, reprepare and Close.
-	filesMu sync.RWMutex
 	// faultMu makes the segment fault read, decision and increment atomic
 	// across destination submits and polling.
 	faultMu sync.Mutex
@@ -202,6 +199,9 @@ type Uploader struct {
 	// Submits read it under the submit lock, which intake does not hold, so
 	// it is atomic and each use loads it once.
 	backlog atomic.Pointer[backlogSubmits]
+	// uploadsMu keeps the in-flight count and gauge observations ordered.
+	uploadsMu       sync.Mutex
+	uploadsInFlight int
 	// stateMu guards the maps below, which several stages share.
 	stateMu    sync.Mutex
 	solo       map[string]bool
@@ -233,7 +233,10 @@ type Uploader struct {
 // fails at startup.
 func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploader, error) {
 	if cfg.LaneConcurrency < 0 || cfg.LaneConcurrency > config.MaxLaneConcurrency {
-		return nil, fmt.Errorf("%s must be from 1 to %d", config.EnvLaneConcurrency, config.MaxLaneConcurrency)
+		return nil, fmt.Errorf("%s must be from 1 to %d (zero uses the default for a hand-built Config)", config.EnvLaneConcurrency, config.MaxLaneConcurrency)
+	}
+	if cfg.LaneConcurrency == 0 {
+		cfg.LaneConcurrency = config.DefaultLaneConcurrency
 	}
 	if client == nil {
 		return nil, errors.New("request trace uploader needs a backend")
@@ -250,6 +253,7 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 		metrics = discardMetrics{}
 	}
 	metrics = telemetry.Safe(metrics)
+	metrics.Set(telemetry.UploadsInFlight, 0, nil)
 	if cfg.Prepare.Workers < 0 || cfg.Prepare.MemoryBytes < 0 {
 		return nil, fmt.Errorf("prepare workers %d and memory bytes %d must not be negative", cfg.Prepare.Workers, cfg.Prepare.MemoryBytes)
 	}
@@ -314,6 +318,9 @@ func NewUploader(cfg config.Config, client backend.Client, opts Options) (*Uploa
 		return nil, fmt.Errorf("%s must be from 1m to 24h", config.EnvStrandedAutoReleaseWait)
 	}
 	caps := client.Capabilities()
+	if cfg.LaneConcurrency > 1 && !caps.ConcurrentDestinations {
+		return nil, fmt.Errorf("%s greater than 1 requires backend ConcurrentDestinations capability", config.EnvLaneConcurrency)
+	}
 	batchConfig, batchLimits, err := batchSettings(cfg, caps)
 	if err != nil {
 		return nil, err
@@ -500,7 +507,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 		return err
 	}
 	u.sweepSpool(ctx)
-	slog.Info("request trace uploader ready", "backend", u.name)
+	slog.Info("request trace uploader ready", "backend", u.name, "lane_concurrency", u.cfg.LaneConcurrency)
 	readyAt := u.now()
 	u.reportUptime(readyAt)
 

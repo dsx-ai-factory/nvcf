@@ -28,6 +28,9 @@ func newInternalUploader(t *testing.T, spool *uploadertest.Spool, client backend
 		t.Fatal(err)
 	}
 	env := map[string]string{config.EnvSourceDir: spool.Dir, config.EnvBackend: string(config.BackendDebug), config.EnvSecretsFile: secrets}
+	if value := os.Getenv("RTU_TEST_LANE_CONCURRENCY"); value != "" {
+		env[config.EnvLaneConcurrency] = value
+	}
 	cfg, err := config.LoadStrict(func(name string) (string, bool) {
 		value, ok := env[name]
 		return value, ok
@@ -55,7 +58,7 @@ func TestDrainTakesClosedWorkBeyondThePrepareAheadBound(t *testing.T) {
 		spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("backlog", 1)).Bytes())
 	}
 	fake := backendtest.NewFake()
-	fake.SetCapabilities(backend.Capabilities{AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}, Exports: true, MaxBatchFiles: 16})
+	fake.SetCapabilities(backend.Capabilities{ConcurrentDestinations: true, AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}, Exports: true, MaxBatchFiles: 16})
 	u := newInternalUploader(t, spool, fake)
 	u.cfg.DrainQuiet = 0
 	u.cfg.StatusInterval = 100 * time.Millisecond

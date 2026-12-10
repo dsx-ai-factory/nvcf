@@ -41,7 +41,7 @@ const (
 	// reads the standard OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME.
 	EnvMetricsEndpoint = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
 	EnvMetricsProtocol = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"
-	// MetricPrefix is prepended to every catalog name on export.
+	// MetricPrefix is prepended to legacy catalog names on export.
 	MetricPrefix = "dynamo.request_trace."
 	// ServiceName is the default service.name resource attribute.
 	// OTEL_SERVICE_NAME, or service.name in OTEL_RESOURCE_ATTRIBUTES,
@@ -155,6 +155,9 @@ func New(ctx context.Context, cfg Config, backend string) (*Exporter, error) {
 	meter := e.provider.Meter(meterName)
 	for _, instrument := range telemetry.Instruments() {
 		name, unit := MetricPrefix+instrument.Name, metric.WithUnit(instrument.Unit)
+		if instrument.Name == telemetry.UploadsInFlight {
+			name = instrument.Name
+		}
 		var err error
 		switch instrument.Kind {
 		case telemetry.Counter:

@@ -8,33 +8,50 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend/backendtest"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/batch"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/config"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/diskguard"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/journalfs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/retry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/uploadertest"
 )
 
 type laneCall struct {
 	lane    backend.Destination
 	release chan struct{}
+	files   int
 }
 
 type gatedLanes struct {
 	*backendtest.Fake
-	calls chan laneCall
+	calls           chan laneCall
+	mu              sync.Mutex
+	inFlight        map[backend.Destination]int
+	maxInFlight     map[backend.Destination]int
+	total, maxTotal int
 }
 
 func (b *gatedLanes) Submit(ctx context.Context, request backend.SubmitRequest) (string, error) {
-	call := laneCall{request.Destination, make(chan struct{})}
+	b.mu.Lock()
+	if b.inFlight == nil {
+		b.inFlight = map[backend.Destination]int{}
+		b.maxInFlight = map[backend.Destination]int{}
+	}
+	b.inFlight[request.Destination]++
+	b.maxInFlight[request.Destination] = max(b.maxInFlight[request.Destination], b.inFlight[request.Destination])
+	b.total++
+	b.maxTotal = max(b.maxTotal, b.total)
+	b.mu.Unlock()
+	defer func() { b.mu.Lock(); b.inFlight[request.Destination]--; b.total--; b.mu.Unlock() }()
+	call := laneCall{lane: request.Destination, release: make(chan struct{}), files: len(request.Transports())}
 	b.calls <- call
 	select {
 	case <-call.release:
@@ -284,7 +301,7 @@ func TestDestinationFaultDecisionsCountEveryFailure(t *testing.T) {
 	}
 }
 
-func TestDestinationQuarantineWaitsForSiblingUpload(t *testing.T) {
+func TestDestinationQuarantineLeavesSiblingTransportReadable(t *testing.T) {
 	u, b := laneFixture(t, 2, 2, 1)
 	seg := u.store.Segments()[0]
 	b.Script(backendtest.SubmitStep{Outcome: backendtest.Refuse, Err: &backend.Fault{Class: backend.ClassPermanent, Scope: backend.ScopeSegment}})
@@ -294,55 +311,94 @@ func TestDestinationQuarantineWaitsForSiblingUpload(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 	first, second := nextLaneCall(t, b), nextLaneCall(t, b)
 	close(first.release)
-	// ReleaseBatch happens before quarantine asks for exclusive file access.
+	// Quarantine must finish while the sibling is still uploading. It moves
+	// only the source and the failed destination's transport.
 	deadline := time.Now().Add(time.Second)
 	for {
-		released := false
-		for _, batch := range u.store.Batches() {
-			released = released || batch.State == journal.StateReleased
-		}
-		if released {
+		current, _ := u.store.Segment(seg.ID)
+		if current.State == journal.StateQuarantined {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("failed destination did not release its batch")
+			t.Fatal("quarantine waited for the sibling upload")
 		}
 		time.Sleep(time.Millisecond)
 	}
-	time.Sleep(30 * time.Millisecond)
-	current, _ := u.store.Segment(seg.ID)
-	if current.State == journal.StateQuarantined {
-		t.Fatal("quarantined while a sibling still reads the source")
-	}
-	if _, err := os.Stat(filepath.Join(u.cfg.SourceDir, seg.Name)); err != nil {
+	if _, err := os.ReadFile(seg.Destinations[string(second.lane)].Transport.Path); err != nil {
 		t.Fatal(err)
 	}
 	close(second.release)
 	deadline = time.Now().Add(time.Second)
 	for {
-		current, _ = u.store.Segment(seg.ID)
-		if current.State == journal.StateQuarantined {
-			break
+		for _, batch := range u.store.Batches() {
+			if batch.Destination == string(second.lane) && batch.Receipt != nil {
+				return
+			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("quarantine did not finish after sibling upload")
+			t.Fatal("sibling did not save its receipt after quarantine")
 		}
 		time.Sleep(time.Millisecond)
-	}
-	for _, batch := range u.store.Batches() {
-		if batch.Destination == string(second.lane) && batch.Receipt == nil {
-			t.Fatal("sibling's receipt was lost during quarantine")
-		}
 	}
 }
 
 func TestDestinationConfirmationRetainsSiblingSoloState(t *testing.T) {
-	u, _ := laneFixture(t, 2, 2, 1)
-	seg := u.store.Segments()[0]
-	u.solo[seg.ID] = true
-	u.confirmed(journal.Batch{ID: "confirmed", Destination: "lane0", Members: []journal.Member{{SegmentID: seg.ID}}}, time.Now())
-	if !u.isSolo(seg.ID) {
-		t.Fatal("one destination cleared the unfinished sibling's solo state")
+	u, client := laneFixture(t, 2, 2, 2)
+	caps := client.Capabilities()
+	caps.MaxBatchFiles = 2
+	client.SetCapabilities(caps)
+	u.caps = caps
+	u.batchConfig.MaxSegments = 2
+	u.batchLimits.MaxFiles = 2
+	u.batchLimits.Batching = true
+	var err error
+	u.batcher, err = batch.New(u.batchConfig, u.batchLimits, batch.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lane := range []string{"lane0", "lane1"} {
+		b := journal.Batch{ID: lane, Backend: u.name, Destination: lane}
+		for _, seg := range u.store.Segments() {
+			b.Members = append(b.Members, journal.Member{SegmentID: seg.ID, Path: seg.Destinations[lane].Transport.Path})
+		}
+		if err := u.store.CreateBatch(b); err != nil {
+			t.Fatal(err)
+		}
+		if lane == "lane0" {
+			if err := u.split(b, reasonRejected); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if err := u.store.SetReceipt(b.ID, journal.Receipt{Backend: u.name, ID: "confirmed", Exported: true}); err != nil {
+				t.Fatal(err)
+			}
+			if err := u.store.ConfirmBatch(b.ID); err != nil {
+				t.Fatal(err)
+			}
+			u.confirmed(b, time.Now())
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var roundErr error
+	go func() {
+		defer close(done)
+		roundErr = u.locked(&u.submitMu, func() error { return u.submitPrepared(ctx) })
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	for range 2 {
+		call := nextLaneCall(t, client)
+		if call.files != 1 || call.lane != "lane0" {
+			t.Errorf("submit has %d files in %s, want split members sent alone to lane0", call.files, call.lane)
+		}
+		close(call.release)
+	}
+	<-done
+	if roundErr != nil {
+		t.Fatal(roundErr)
+	}
+	if client.SubmitCalls() != 2 {
+		t.Fatal("split members did not finish both submits")
 	}
 }
 
@@ -460,6 +516,97 @@ func TestDestinationConcurrencyLimitAndSerialLanes(t *testing.T) {
 			if b.SubmitCalls() != 6 || b.Duplicates() != 0 {
 				t.Fatal("expected six creates with no duplicate uploads")
 			}
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if b.maxTotal != limit || b.total != 0 {
+				t.Errorf("max/current in-flight = %d/%d, want %d/0", b.maxTotal, b.total, limit)
+			}
+			for lane, peak := range b.maxInFlight {
+				if peak != 1 {
+					t.Errorf("destination %s had %d concurrent calls", lane, peak)
+				}
+			}
+		})
+	}
+}
+
+func TestConcurrentDestinationsRequiresBackendCapability(t *testing.T) {
+	cfg := loadTuning(t, nil)
+	cfg.LaneConcurrency = 2
+	client := backendtest.NewFake()
+	client.SetCapabilities(backend.Capabilities{AcceptedFormats: []backend.Format{backend.FormatGzipJSONL}})
+	if _, err := NewUploader(cfg, client, Options{}); err == nil {
+		t.Fatal("concurrent uploads accepted without backend capability")
+	}
+	cfg.LaneConcurrency = 0
+	u, err := NewUploader(cfg, client, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	if u.cfg.LaneConcurrency != 1 {
+		t.Fatalf("zero concurrency normalized to %d, want 1", u.cfg.LaneConcurrency)
+	}
+	caps := client.Capabilities()
+	caps.ConcurrentDestinations = true
+	client.SetCapabilities(caps)
+	cfg.LaneConcurrency = 2
+	concurrent, err := NewUploader(cfg, client, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer concurrent.Close()
+	if concurrent.cfg.LaneConcurrency != 2 {
+		t.Fatal("advertised concurrency was not retained")
+	}
+}
+
+func TestDestinationInFlightGauge(t *testing.T) {
+	for _, outcome := range []string{"success", "error", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			u, b := laneFixture(t, 2, 2, 1)
+			m, err := telemetry.NewMemory("fake")
+			if err != nil {
+				t.Fatal(err)
+			}
+			u.metrics = m
+			check := func(want float64) {
+				t.Helper()
+				got, ok := m.Value("nvcf_request_trace_uploader_uploads_in_flight", nil)
+				if !ok || got != want {
+					t.Fatalf("in-flight gauge = %v (%v), want %v", got, ok, want)
+				}
+			}
+			check(0)
+			if outcome == "error" {
+				b.Script(backendtest.SubmitStep{Err: errors.New("failed")}, backendtest.SubmitStep{Err: errors.New("failed")})
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan struct{})
+			go func() { defer close(done); _ = u.locked(&u.submitMu, func() error { return u.submitPrepared(ctx) }) }()
+			t.Cleanup(func() { cancel(); <-done })
+			first, second := nextLaneCall(t, b), nextLaneCall(t, b)
+			check(2)
+			close(first.release)
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				got, _ := m.Value("nvcf_request_trace_uploader_uploads_in_flight", nil)
+				if got == 1 {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("first upload did not finish")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			check(1)
+			if outcome == "cancel" {
+				cancel()
+			} else {
+				close(second.release)
+			}
+			<-done
+			check(0)
 		})
 	}
 }

@@ -82,6 +82,7 @@ go_test(
         "parallel_e2e_test.go",
         "pipeline_e2e_test.go",
         "pipeline_internal_test.go",
+        "poll_quarantine_internal_test.go",
         "quarantine_e2e_test.go",
         "release_e2e_test.go",
         "secrets_e2e_test.go",
