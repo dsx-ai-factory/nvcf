@@ -126,8 +126,57 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 		}
 		names = append(names, serviceName{IPs: ips, Base: name + "." + from})
 	}
+	// The NAT that moves a captured address catches every packet to it,
+	// so no address of the new namespace may be one it moves: a Service
+	// there that holds it (the captured namespace is gone and its
+	// addresses were given out again; two Services swapped them) would be
+	// reached as the moved one's counterpart. Refused before anything is
+	// restored, never applied in part.
+	if err := movesCrossTargets(moves, target, names, from, to); err != nil {
+		return "", nil, err
+	}
 	sort.Strings(moves)
 	return strings.Join(moves, ","), names, nil
+}
+
+// movesCrossTargets is an error naming the first address that moves ("OLD=NEW"
+// pairs) moves away from while the new namespace to has it: a cluster
+// address of a Service of target, or an address a restored name points at.
+func movesCrossTargets(moves []string, target []corev1.Service, names []serviceName, from, to string) error {
+	if len(moves) == 0 {
+		return nil
+	}
+	held := map[string]string{}
+	for _, s := range target {
+		for _, ip := range nscapture.ServiceClusterIPs(s) {
+			if a := net.ParseIP(ip); a != nil {
+				held[a.String()] = "Service " + s.Name
+			}
+		}
+	}
+	for _, n := range names {
+		for _, ip := range n.IPs {
+			if a := net.ParseIP(ip); a != nil {
+				if _, ok := held[a.String()]; !ok {
+					held[a.String()] = "the name " + n.Base + ".svc"
+				}
+			}
+		}
+	}
+	sorted := append([]string(nil), moves...)
+	sort.Strings(sorted)
+	for _, m := range sorted {
+		old, nw, _ := strings.Cut(m, "=")
+		a := net.ParseIP(old)
+		if a == nil {
+			continue
+		}
+		if who, ok := held[a.String()]; ok {
+			return fmt.Errorf("the captured address %s of namespace %s moves to %s, but in %s %s has it: "+
+				"what is looked up there would be sent to the moved Service's counterpart; the restore elsewhere is refused", old, from, nw, to, who)
+		}
+	}
+	return nil
 }
 
 // ownEndpoints are the addresses, sorted, of the pods of own that headless

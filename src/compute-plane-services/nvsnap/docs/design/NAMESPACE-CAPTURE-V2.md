@@ -851,8 +851,13 @@ cannot serve again.
   its pod's resolver search list (`svc.<domain>`), and a pod without one
   fails the restore rather than guess it. A captured Service the new
   namespace lacks, a headless one whose counterpart has a cluster address
-  or selects none of the restore's pods, or a cluster address with no
-  counterpart of its family
+  or selects none of the restore's pods, a cluster address with no
+  counterpart of its family, or a captured address that moves while the
+  new namespace holds it (a Service there got it once the captured
+  namespace was gone, or two Services swapped theirs: the NAT that moves
+  it catches every packet to it, so what is looked up as that Service
+  would reach the moved one's counterpart; `movesCrossTargets`,
+  `TestCrossNamespaceServicesRefuseSwappedClusterAddresses`)
   refuses the restore by name
   (`TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks`,
   `TestCrossNamespaceServicesMoveEveryAddressFamily`,

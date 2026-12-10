@@ -187,3 +187,36 @@ func TestCrossNamespaceServicesPointADualStackHeadlessNameAtBothAddresses(t *tes
 		t.Errorf("an IPv6 endpoint of no pod of the restore: %v, want a refusal naming it", err)
 	}
 }
+
+// The captured namespace is gone, and the new namespace's Services A and B
+// got each other's old cluster addresses. The NAT that moves A's captured
+// address to its counterpart's would also catch B's new address (the same
+// one), and send what is looked up as B to A's counterpart. A move whose
+// old address is the new address of a restored name is refused before
+// anything is restored; the restore starts cold.
+func TestCrossNamespaceServicesRefuseSwappedClusterAddresses(t *testing.T) {
+	captured := []string{"a=10.96.0.1", "b=10.96.0.2"}
+	swapped := []corev1.Service{clusterIPService("sr-b", "a", "10.96.0.2"), clusterIPService("sr-b", "b", "10.96.0.1")}
+	moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, swapped, nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "10.96.0.") {
+		t.Fatalf("swapped addresses: moves %q names %+v err %v; want a refusal naming the address", moves, names, err)
+	}
+	// One Service took the other's old address, the other a fresh one.
+	taken := []corev1.Service{clusterIPService("sr-b", "a", "10.96.0.2"), clusterIPService("sr-b", "b", "10.96.0.9")}
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, taken, nil, nil, nil); err == nil {
+		t.Fatal("a's new address is b's captured one, which the NAT moves: not refused")
+	}
+	// A Service of the new namespace that the capture did not record holds
+	// a's captured address: what is looked up as it would reach a's
+	// counterpart.
+	other := append([]corev1.Service{clusterIPService("sr-b", "c", "10.96.0.1")}, clusterIPService("sr-b", "a", "10.96.0.7"), clusterIPService("sr-b", "b", "10.96.0.2"))
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, other, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "Service c") {
+		t.Fatalf("an unrecorded Service at a moved address: %v, want a refusal naming it", err)
+	}
+	// Distinct addresses, and an unchanged one, still restore.
+	fresh := []corev1.Service{clusterIPService("sr-b", "a", "10.96.0.7"), clusterIPService("sr-b", "b", "10.96.0.2")}
+	moves, _, err = crossNamespaceServices("sr-a", "sr-b", captured, fresh, nil, nil, nil)
+	if err != nil || moves != "10.96.0.1=10.96.0.7" {
+		t.Fatalf("fresh addresses: moves %q err %v", moves, err)
+	}
+}
