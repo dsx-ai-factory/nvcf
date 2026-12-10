@@ -75,6 +75,19 @@ grep -q "nothing removed" <<<"$out" && ok "says nothing was removed" || bad "no 
 grep -q "$CK/ckpt-orphan" <<<"$out" && ok "reports the entries" || bad "entries not reported: $out"
 grep -q "RUNBOOK" <<<"$out" && ok "points to the RUNBOOK" || bad "no RUNBOOK pointer: $out"
 
+# A size du cannot fully measure (an unreadable subtree) is reported as
+# unknown, never as a partial total.
+if [ "$(id -u)" != 0 ]; then
+  build_host; write_pods
+  mkdir -p "$HOST$CK/ckpt-orphan/locked"; head -c 70000 /dev/zero >"$HOST$CK/ckpt-orphan/locked/blob"
+  chmod 000 "$HOST$CK/ckpt-orphan/locked"
+  out=$(run --old-dir "$CK") || bad "listing failed: $out"
+  chmod 755 "$HOST$CK/ckpt-orphan/locked"
+  if grep -q "unknown.*$CK/ckpt-orphan\$" <<<"$out" && grep -q "$CK (total unknown" <<<"$out"; then
+    ok "a partial size is reported as unknown"
+  else bad "a partial size was reported as complete: $out"; fi
+fi
+
 # Ninth pass, item 6, live model weights: `current` retargeted after a pod
 # mounted what it selected; the weights still read back through the
 # existing reference (a held working directory: no unprivileged mount here,

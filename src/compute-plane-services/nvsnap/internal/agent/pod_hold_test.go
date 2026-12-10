@@ -512,9 +512,17 @@ func TestPodHoldRecordUpdateKeepsRecords(t *testing.T) {
 	if err := rec.write([]string{"/a", "/b"}); err != nil {
 		t.Fatal(err)
 	}
-	// The copy cannot be written (EACCES); its directory still allows unlink.
-	if err := os.Chmod(rec[1], 0o444); err != nil {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	// The copy cannot be rewritten: its directory takes no new file, so
+	// the temp file of the atomic replace fails.
+	if err := os.Chmod(copyDir, 0o555); err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(copyDir, 0o755) })
+	if err := writeHoldRecord(rec[1], []string{"/b"}); err == nil {
+		t.Fatal("the copy's rewrite did not fail; the test proves nothing")
 	}
 	if err := rec.update([]string{"/b"}); err != nil {
 		t.Errorf("update with only the copy unwritable: %v", err)
@@ -522,9 +530,9 @@ func TestPodHoldRecordUpdateKeepsRecords(t *testing.T) {
 	if b, err := os.ReadFile(rec[0]); err != nil || string(b) != `["/b"]` {
 		t.Errorf("primary = %q, %v; want [\"/b\"]", b, err)
 	}
-	// The copy is kept: its old record, or the new one (replaced whole).
-	if b, err := os.ReadFile(rec[1]); err != nil || (string(b) != `["/a","/b"]` && string(b) != `["/b"]`) {
-		t.Errorf("copy = %q, %v; want a record kept", b, err)
+	// The copy keeps its old record, which still names what is frozen.
+	if b, err := os.ReadFile(rec[1]); err != nil || string(b) != `["/a","/b"]` {
+		t.Errorf("copy = %q, %v; want the old record kept", b, err)
 	}
 }
 

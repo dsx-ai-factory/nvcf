@@ -103,14 +103,16 @@ mapfile -t DIRS <<<"$DIRS_OUT"
 # shellcheck disable=SC2016 # expands on the node
 LIST='
 R=${NVSNAP_HOST_ROOT:-/host}
+# du prints a partial total, and fails, on a subtree it cannot read.
+size() { s=$(du -sxh "$1" 2>/dev/null) && printf "%s" "${s%%[[:space:]]*}" || printf "unknown (du could not read all of it)"; }
 for d in "$@"; do
   [ -d "$R$d" ] || { printf "absent: %s\n" "$d"; continue; }
-  printf "%s (total %s)\n" "$d" "$(du -sxh "$R$d" 2>/dev/null | cut -f1)"
+  printf "%s (total %s)\n" "$d" "$(size "$R$d")"
   for e in "$R$d"/* "$R$d"/.[!.]* "$R$d"/..?*; do
     [ -e "$e" ] || [ -L "$e" ] || continue
     case "${e#"$R$d"/}" in *[[:cntrl:]]*) printf "  ?  %s/<a name with a control character>\n" "$d"; continue ;; esac
     if [ -L "$e" ]; then printf "  -  %s (symlink)\n" "${e#"$R"}"; continue; fi
-    printf "  %s  %s\n" "$(du -sxh "$e" 2>/dev/null | cut -f1)" "${e#"$R"}"
+    printf "  %s  %s\n" "$(size "$e")" "${e#"$R"}"
   done
 done
 '
