@@ -63,6 +63,7 @@ CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
 STUB = r"""
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <cuda.h>
 /* Each allocation is host memory; the probe reads it back. */
 #define NH 16
@@ -162,9 +163,18 @@ CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *p, CUmemGen
     *p = stub_prop[h];
     return 0;
 }
+/* stub_retain_block: the next retain waits inside the driver while
+ * stub_in_retain is 1 (the probe clears it); later ones pass. */
+int stub_retain_block, stub_in_retain;
 CUresult cuMemRetainAllocationHandle(CUmemGenericAllocationHandle *h, void *va)
 {
+    if (__atomic_exchange_n(&stub_retain_block, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&stub_in_retain, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&stub_in_retain, __ATOMIC_SEQ_CST)) usleep(1000);
+    }
     int i = stub_at((CUdeviceptr)va);
+    for (int j = stub_nimp - 1; !i && j >= 0; j--)  /* an import: its own handle (see the import stub) */
+        if (stub_imp_va[j] == (CUdeviceptr)va && stub_imp_k[j]) { *h = 200 + stub_imp_k[j]; return 0; }
     if (!i) return CUDA_ERROR_INVALID_VALUE;
     *h = i;
     stub_retains++;
@@ -260,8 +270,9 @@ extern unsigned stub_last_types;
 
 /* A change the app makes after "quiesce", on a thread of its own: a
  * memory gate (when the shim has one) holds it until the gates open, so
- * it may never reach the driver before "release". late_done says whether
- * it did within 300 ms. */
+ * it may never reach the driver before "release". late_done: 1 once it
+ * returned, 0 once it waits in the memory gate; neither within 10 s fails
+ * the probe (a slow thread is never taken for a gate). */
 static const char *late_what;
 static CUmemGenericAllocationHandle late_h;
 static int late_done, late_r;
@@ -284,8 +295,15 @@ static void late(const char *what, CUmemGenericAllocationHandle h)
     late_what = what, late_h = h;
     if (pthread_create(&t, NULL, late_run, NULL)) exit(3);
     pthread_detach(t);
-    for (int i = 0; i < 300 && !__atomic_load_n(&late_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
-    int done = __atomic_load_n(&late_done, __ATOMIC_SEQ_CST);
+    int done = 0, held = 0;
+    for (int i = 0; i < 10000 && !done && !held; i++) {
+        usleep(1000);
+        done = __atomic_load_n(&late_done, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&gate_mu);
+        held = mgate.waiting > 0;
+        pthread_mutex_unlock(&gate_mu);
+    }
+    if (!done && !held) { printf("late_stuck=1\n"); exit(3); }
     if (done && late_r != CUDA_SUCCESS) exit(3);
     printf("late_done=%d\n", done);
 }
@@ -326,9 +344,33 @@ static void untouched(int k)
            stub_creates);
 }
 
+static void *retain_thread(void *arg)
+{
+    CUmemGenericAllocationHandle t = 0;
+    (void)w_retain(&t, (void *)0x10000000);
+    return arg;
+}
+
+/* Leaves stale bytes, no NUL, where serve's reply buffer will be. */
+static void __attribute__((noinline)) dirty_stack(void)
+{
+    volatile char b[2 * GPUSHARE_REPLY_MAX];
+    for (size_t i = 0; i < sizeof(b); i++) b[i] = 'Q';
+}
+
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
+    if (!strcmp(c, "livelog")) {
+        /* "live" answers on the socket; serve's log line must not print
+         * a reply buffer it never wrote (stale stack bytes). */
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) exit(3);
+        msg_send(sv[1], "live 1", -1);
+        dirty_stack();
+        serve(sv[0]);
+        return 0;
+    }
     if (!strcmp(c, "attr")) {
         int v = -1;
         /* As the app calls it: through whatever the library exports. */
@@ -496,7 +538,16 @@ int main(int argc, char **argv)
         } else if (w_unmap(0x10000000, SZ) != CUDA_SUCCESS) exit(3);
         if (!strcmp(c, "moved") && w_map(0x30000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
         quiesce();
-        if (!strcmp(c, "unmapped")) return 0;
+        if (!strcmp(c, "unmapped")) {
+            /* What a peer's rollback "load" would get for that id. */
+            CUmemGenericAllocationHandle x = 0;
+            char r2[256];
+            pthread_mutex_lock(&mu);
+            fetch_import(getpid(), 1, 1, &x, r2, sizeof(r2));
+            pthread_mutex_unlock(&mu);
+            printf("refetch_gone=%d refetch_export_err=%d\n", !strncmp(r2, "err gone", 8), !strncmp(r2, "err export: ", 12));
+            return 0;
+        }
         char rep[512];
         do_release(rep, sizeof(rep), NULL);
         printf("release=%s\n", rep[0] ? rep : "ok");
@@ -549,6 +600,37 @@ int main(int argc, char **argv)
         printf(" after_write=%d b_after=%d\n", stub_imp_read(0x50000000), two ? stub_imp_read(0x58000000) : -1);
         return 0;
     }
+    if (!strcmp(c, "retaininflight")) {
+        /* An app thread's retain of an exported allocation is inside the
+         * driver, not recorded yet, when "quiesce" runs. */
+        extern int stub_retain_block, stub_in_retain;
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+        CUmemFabricHandle fh;
+        printf("export=%d\n", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        __atomic_store_n(&stub_retain_block, 1, __ATOMIC_SEQ_CST);
+        pthread_t t;
+        pthread_create(&t, NULL, retain_thread, NULL);
+        for (int i = 0; i < 5000 && !__atomic_load_n(&stub_in_retain, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        printf("in_driver=%d\n", __atomic_load_n(&stub_in_retain, __ATOMIC_SEQ_CST));
+        quiesce();
+        if (lgate.closed | mgate.closed) gate_open();
+        __atomic_store_n(&stub_in_retain, 0, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+        return 0;
+    }
+    if (!strncmp(c, "importretain", 12)) {
+        /* The app imports its own fabric export, maps it, and retains a
+         * handle at the import's address that it keeps. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000), ih = 0, t = 0;
+        CUmemFabricHandle fh;
+        printf("export=%d\n", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
+        printf("import=%d\n", (int)w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC));
+        if (w_map(0x50000000, SZ, 0, ih, 0) != CUDA_SUCCESS) exit(3);
+        printf("retain=%d\n", (int)w_retain(&t, (void *)0x50000000));
+        if (!strcmp(c, "importretain_rel")) w_release(t);  /* released at once (NCCL's registration): still checkpoints */
+        quiesce();
+        return 0;
+    }
     if (!strcmp(c, "lastref") || !strcmp(c, "heldretain") || !strcmp(c, "unmap_late") || !strcmp(c, "late_import")) {
         /* "lastref": the app imports and maps its own fabric export, then
          * unmaps and releases the exporter's allocation (the import keeps
@@ -585,7 +667,9 @@ int main(int argc, char **argv)
         CUmemFabricHandle fh;
         if (pipe(up) || pipe(down)) return 3;
         pid_t k = fork();
+        if (k < 0) return 3;
         if (!k) {
+            close(up[0]), close(down[1]);
             CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
             char b;
             if (w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || write(up[1], &fh, sizeof(fh)) != sizeof(fh) ||
@@ -594,18 +678,22 @@ int main(int argc, char **argv)
             sleep(60);
             _exit(0);
         }
+        close(up[1]), close(down[0]);  /* a child that exits early gives EOF, not a hang */
         CUmemGenericAllocationHandle ih = 0;
         char b;
-        if (read(up[0], &fh, sizeof(fh)) != sizeof(fh)) return 4;
-        if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) return 3;
-        printf("peer=%d\n", imps[0].peer == k);
-        quiesce();
-        gate_open();
-        if (write(down[1], "x", 1) != 1 || read(up[0], &b, 1) != 1) return 5;
-        quiesce();
+        int rc = 0;
+        if (read(up[0], &fh, sizeof(fh)) != sizeof(fh)) rc = 4;
+        else if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) rc = 3;
+        if (!rc) {
+            printf("peer=%d\n", imps[0].peer == k);
+            quiesce();
+            gate_open();
+            if (write(down[1], "x", 1) != 1 || read(up[0], &b, 1) != 1) rc = 5;
+            else quiesce();  /* the child stays alive through this second "live" */
+        }
         kill(k, SIGKILL);
         waitpid(k, NULL, 0);
-        return 0;
+        return rc;
     }
     if (!strcmp(c, "import")) {
         CUmemFabricHandle fh;
@@ -801,6 +889,24 @@ class FabricVisible(unittest.TestCase):
                 "err shared allocation (id 1) was unmapped while still referenced"), "%s: %s" % (case, out))
             self.assertEqual(out["gates_closed"], "0", "%s: %s" % (case, out))
 
+    def test_changed_export_is_not_reported_gone(self):
+        # An importer's rollback "load" takes "err gone" as success and
+        # leaves its mapping down. An export that was unmapped while still
+        # referenced is not gone: it cannot be given back, so the importer's
+        # load must fail and the rollback must not report success.
+        out = self.probe("unmapped")
+        self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) was unmapped"), out)
+        self.assertEqual(out["refetch_gone"], "0",
+                         "a changed export was reported gone: a rollback would leave its import unmapped: %s" % out)
+        self.assertEqual(out["refetch_export_err"], "1", out)
+
+    def test_live_request_logs_no_stale_reply(self):
+        p = subprocess.run([os.path.join(self.tmp, "probe"), "livelog"], capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        line = [l for l in p.stderr.splitlines() if "live 1:" in l]
+        self.assertEqual(len(line), 1, p.stderr)
+        self.assertNotIn("QQQQ", line[0], "serve logged an unwritten reply buffer for live: " + line[0][:200])
+
     def test_balanced_retain_restores_coherently(self):
         # NCCL registers an export with a retain and its release. After the
         # restore, the app maps its own handle again at a new address and
@@ -856,6 +962,27 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) holds a reference the app retained "
                                                   "and has not released"), out)
         self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_retain_in_flight_refuses_as_busy(self):
+        # The retain has its reference from the driver but is not recorded:
+        # the checks cannot see it, so quiesce (and release) answer busy.
+        out = self.probe("retaininflight")
+        self.assertEqual((out["export"], out["in_driver"]), ("0", "1"), out)
+        self.assertTrue(out["quiesce"].startswith("err busy (1 retain(s)"),
+                        "quiesce passed while a retain was between the driver and its record: %s" % out)
+
+    def test_retained_import_reference_held_refuses(self):
+        # The app keeps a handle it retained at an import's address.
+        # "release" drops the import, "remap" moves it, but the retained
+        # handle would still name the old memory: refused at quiesce.
+        # A retain released at once still checkpoints.
+        out = self.probe("importretain")
+        self.assertEqual((out["export"], out["import"], out["retain"]), ("0", "0", "0"), out)
+        self.assertTrue(out["quiesce"].startswith("err import of handle "), out)
+        self.assertIn("holds a reference the app retained", out["quiesce"])
+        self.assertEqual(out["gates_closed"], "0", out)
+        out = self.probe("importretain_rel")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
 
     def test_unmapped_after_quiesce_refused_and_rollback_loads(self):
         # The app unmaps its export after quiesce, keeping the handle:

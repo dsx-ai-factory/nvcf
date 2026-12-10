@@ -1546,9 +1546,16 @@ static int id_live(unsigned long long id)
  * its base shape, the app's one reference to it as it was created, and
  * imports whose exporter is known. Anything else refuses, and the process
  * starts cold: nothing is touched (mu held; the reason in reply). */
+/* The app's retains between their driver call and their record (mu):
+ * shared_refusal cannot see their reference, so quiesce and release
+ * refuse as busy (w_retain). */
+static int retains_inflight;
+
 static void shared_refusal(char *reply, size_t n)
 {
     int remote_ok = fabric_path();
+    if (retains_inflight)
+        snprintf(reply, n, "err busy (%d retain(s) of the app's memory in flight)", retains_inflight);
     /* Not asked of the driver: a handle the app may have freed is never
      * passed to it (see export_id). */
     for (int x = 0; !reply[0] && x < n_xregs; x++)
@@ -1578,6 +1585,9 @@ static void shared_refusal(char *reply, size_t n)
      * "release": the app may import in between. */
     for (int i = 0; !reply[0] && i < n_imps; i++)
         if (imps[i].released || !imp_live(i)) continue;
+        else if (rtn_held(imps[i].cur_h))  /* "remap" moves the import, not the app's retained handle */
+            snprintf(reply, n, "err import of handle %llu holds a reference the app retained: it cannot be given "
+                     "back at load (cold start)", (unsigned long long)imps[i].app_h);
         else if (imps[i].peer == getpid() && !imps[i].mc && !id_live(imps[i].key))
             snprintf(reply, n, "err import of handle %llu: this process's export (id %llu) was freed or unmapped",
                      (unsigned long long)imps[i].app_h, imps[i].key);
@@ -2115,7 +2125,7 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
             break;
         }
         CUresult e = export_id(fexps[i].id, 1, NULL, &nf);
-        if (e == CUDA_ERROR_NOT_FOUND) continue;  /* freed */
+        if (e == CUDA_ERROR_NOT_FOUND || e == CUDA_ERROR_ILLEGAL_STATE) continue;  /* freed, or changed: refused at quiesce */
         if ((r = e) != CUDA_SUCCESS) {
             snprintf(reply, n, "err export fabric id %llu again: %s", fexps[i].id, errstr(r));
             break;
@@ -2536,7 +2546,9 @@ out:
 }
 
 /* Export our allocation or multicast object `id` afresh (mu held, a
- * context current): an fd, or (fab) a fabric handle. NOT_FOUND: freed. */
+ * context current): an fd, or (fab) a fabric handle. NOT_FOUND: freed;
+ * ILLEGAL_STATE: unmapped while still referenced (changed), so it cannot
+ * be given back, and an importer must not take it as gone. */
 static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHandle *fh)
 {
     CUmemAllocationHandleType type = fab ? CU_MEM_HANDLE_TYPE_FABRIC : CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
@@ -2551,7 +2563,8 @@ static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHa
     while (i < n_xregs && xregs[i].id != id) i++;
     /* Freed, or unmapped (changed): never export a handle we do not hold
      * (the driver crashes), nor retain one at no address. */
-    if (i == n_xregs || (!xregs[i].va && !xregs[i].h)) return CUDA_ERROR_NOT_FOUND;
+    if (i == n_xregs) return CUDA_ERROR_NOT_FOUND;
+    if (!xregs[i].va && !xregs[i].h) return CUDA_ERROR_ILLEGAL_STATE;
     for (int v = 0; v < n_vallocs; v++)  /* a peer re-imports before our own "remap" */
         if (xregs[i].va >= vallocs[v].va && xregs[i].va < vallocs[v].va + vallocs[v].size) {
             CUresult r = valloc_restore(&vallocs[v]);
@@ -3194,7 +3207,7 @@ static const char nixl_py[] =
  * reads at most GPUSHARE_REPLY_MAX bytes of it (nvsnap-gpu-suspend.c). */
 static void serve(int s)
 {
-    char buf[256], rep[GPUSHARE_REPLY_MAX];
+    char buf[256], rep[GPUSHARE_REPLY_MAX] = "";  /* "live" replies on the socket and leaves rep unset */
     int fd = -1;
     if (msg_recv(s, buf, sizeof(buf), &fd) < 0) return;
     if (!strcmp(buf, "quiesce")) { do_quiesce(rep, sizeof(rep)); msg_send(s, rep, -1); }
@@ -3769,6 +3782,7 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     if (!peer && !fab) im.ufd = fcntl((int)(uintptr_t)os, F_DUPFD_CLOEXEC, 3);
     if (im.ufd < 0) im.ufd = 0;
     pthread_mutex_lock(&mu);
+    rtn_new(im.cur_h);  /* a new import: no retain of an earlier one with this value */
     im.app_h = *h = app_value(*h);
     if (mc) PUSH(mcs, ((struct mcobj){ .app_h = *h, .cur_h = im.cur_h, .peer = peer, .key = key, .fab = fab }));
     else PUSH(imps, im);
@@ -3840,15 +3854,17 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
 {
     pthread_mutex_lock(&mu);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1;
-    if (i >= 0) { h = imps[i].cur_h; imps[i].app_released = 1; }
-    if (i >= 0 && imps[i].ufd && !imp_live(i)) { close(imps[i].ufd); imps[i].ufd = 0; }  /* pins the exporter's memory */
+    if (i >= 0) h = imps[i].cur_h;
     if (m >= 0) { h = mcs[m].cur_h; mcs[m].app_released = 1; }
     for (int j = n_swaps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (swaps[j].app_h == h) { h = swaps[j].cur_h; DEL(swaps, j); }
-    /* The release of an open retain: the app's own reference stays. */
-    struct rtn *t = i < 0 && m < 0 ? rtn_of(h) : NULL;
+    /* The release of an open retain (of its own memory or at an import's
+     * address): the app's own reference stays. */
+    struct rtn *t = m < 0 ? rtn_of(h) : NULL;
     int paired = t && t->open;
     if (paired) t->open = 0;
+    if (i >= 0 && !paired) imps[i].app_released = 1;
+    if (i >= 0 && !paired && imps[i].ufd && !imp_live(i)) { close(imps[i].ufd); imps[i].ufd = 0; }  /* pins the exporter's memory */
     for (int j = 0; !paired && i < 0 && m < 0 && j < n_mcbinds; j++)
         if (mcbinds[j].memh == h) mcbinds[j].memh_released = 1;
     for (int j = 0; !paired && i < 0 && m < 0 && j < n_lmaps; j++)
@@ -3902,10 +3918,14 @@ static __typeof__(&cuMemRetainAllocationHandle) r_retain;
 /* Remember which VA a retained handle came from (see do_export). */
 static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
 {
-    CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
-    if (r != CUDA_SUCCESS) return r;
-    CUdeviceptr a = (CUdeviceptr)addr, base = a;
     pthread_mutex_lock(&mu);
+    retains_inflight++;
+    pthread_mutex_unlock(&mu);
+    CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
+    pthread_mutex_lock(&mu);
+    retains_inflight--;
+    if (r != CUDA_SUCCESS) { pthread_mutex_unlock(&mu); return r; }
+    CUdeviceptr a = (CUdeviceptr)addr, base = a;
     for (int i = 0; i < n_lmaps; i++)
         if (a >= lmaps[i].va && a < lmaps[i].va + lmaps[i].size) base = lmaps[i].va;
     int i = 0;

@@ -644,7 +644,10 @@ rollback.
   `gpushare.c`): an exported mapping the app unmaps refuses every later
   `quiesce` (`err shared allocation (id N) was unmapped while still
   referenced`) until the app releases that allocation, which retires the
-  id; the workload then runs on untouched (cold start). Each `quiesce`
+  id; the workload then runs on untouched (cold start). A retain of it
+  whose release could not be paired (`struct rtn`, unproven) keeps the id
+  until `cuMemCreate` hands out that handle value again: until then every
+  `quiesce` refuses, possibly for the life of the process. Each `quiesce`
   also refuses a shared mapping whose allocation the driver does not
   report at its address, and an allocation the app retained with
   `cuMemRetainAllocationHandle` and has not released (`struct rtn`; a
@@ -654,8 +657,9 @@ rollback.
   this process's export (id N) was freed or unmapped`), and an import of
   a peer's export asks that peer (`live <id>` on its control socket);
   any reply but `ok` refuses, as `busy` if the peer is busy. `release`
-  asks again before it changes anything, since the
-  app may map memory after `quiesce`. `load` replaces only memory that a
+  repeats the local checks (`shared_refusal`: the shim's records and each
+  import's own state) before it changes anything, since the app may map
+  memory after `quiesce`; it does not ask peers `live` again. `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
   After a `release` that refused or failed, the tool's rollback `load`
   re-creates only what that `release` saved and freed. When exporting
