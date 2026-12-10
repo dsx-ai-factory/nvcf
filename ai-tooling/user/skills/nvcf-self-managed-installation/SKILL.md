@@ -109,7 +109,10 @@ done
 REGISTRY=nvcr.io
 REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+# A key already set in NGC_API_KEY is used as is.
+if [ -z "$NGC_API_KEY" ]; then
+  printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+fi
 if [ -z "$NGC_API_KEY" ]; then
   echo "No key entered. Pull secrets not changed." >&2
 else
@@ -429,7 +432,10 @@ helm install kyverno kyverno/kyverno -n kyverno --create-namespace
 REGISTRY=nvcr.io
 REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+# A key already set in NGC_API_KEY is used as is.
+if [ -z "$NGC_API_KEY" ]; then
+  printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+fi
 if [ -z "$NGC_API_KEY" ]; then
   echo "No key entered. Pull secrets not changed." >&2
 else

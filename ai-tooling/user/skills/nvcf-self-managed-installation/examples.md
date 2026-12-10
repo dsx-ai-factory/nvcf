@@ -84,7 +84,10 @@ helm registry login nvcr.io -u '$oauthtoken' -p "$NGC_API_KEY"
 REGISTRY=nvcr.io
 REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+# A key already set in NGC_API_KEY is used as is.
+if [ -z "$NGC_API_KEY" ]; then
+  printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+fi
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis vault-system cert-manager; do
   kubectl --context <control-plane-context> create namespace "$ns" \

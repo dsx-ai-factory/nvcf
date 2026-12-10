@@ -860,7 +860,10 @@ If your `image` registry is private and your cluster nodes do not have built-in 
 REGISTRY=nvcr.io
 REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+# A key already set in NGC_API_KEY is used as is.
+if [ -z "$NGC_API_KEY" ]; then
+  printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+fi
 
 for ns in cassandra-system nats-system nvcf api-keys ess sis \
           vault-system cert-manager; do
@@ -1287,7 +1290,10 @@ helpers, as described in [Step 4](#step-4-configure-image-pull-secrets-condition
 REGISTRY=nvcr.io
 REGISTRY_USER='$oauthtoken'
 # Enter the key without echoing it or keeping it in shell history.
-printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+# A key already set in NGC_API_KEY is used as is.
+if [ -z "$NGC_API_KEY" ]; then
+  printf '%s' "NGC API key or registry password: "; read -r -s NGC_API_KEY; echo
+fi
 
 kubectl create namespace nvcf-ui --dry-run=client -o yaml | kubectl apply -f -
 if [ -z "$NGC_API_KEY" ]; then
