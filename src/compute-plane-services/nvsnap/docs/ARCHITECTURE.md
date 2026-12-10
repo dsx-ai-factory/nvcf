@@ -371,22 +371,14 @@ is a group record: a ConfigMap naming every member's checkpoint
    placeholder has no address of, or an address the capture did not know)
    is not written, and the instance starts again (`movePodAddresses`,
    `foreignAddress`). A capture refuses a registration that serves at an
-   address other than its pod's. In pod mode the readiness gate holds the pod until
-   the restore, so it is written before. In container mode
-   (`DYN_KUBE_DISCOVERY_MODE=container`) a frontend takes the container's own
-   readiness, which the gate does not reach: for a GPU container without a
-   readiness probe, ready while still a placeholder, the restore writes the
-   registration only once the restore succeeded (its instance IDs are
-   claimed before). That is decided from the placeholder's spec, not the
-   captured pod's, with the mode read as Kubernetes resolves the
-   environment: `$(VAR)` expanded, and a value that cannot be known counts
-   as container mode (`readyOnlyOnceRestored`). The capture keeps such a
-   rank's registration under `kubeRegistrationsAfterRestore.<i>`. A write that still fails after 30 s removes what it wrote and
-   deletes the pods, whose replacements restore again. An agent that knows
-   only `kubeRegistrations.<i>` finds no registration for such a rank and
-   starts it cold. A restored rank whose engine dies loses its registration
-   before its pod is deleted (`internal/agent/kube_discovery.go`
-   `writeRegistrations`, `writeRestoredRegistrations`, `unregisterRestored`).
+   address other than its pod's. When the placeholder's GPU container has no
+   readiness probe, the registration is written only once the restore
+   succeeded (its instance IDs are claimed before): a frontend in container
+   discovery mode takes the container's own readiness, which the readiness
+   gate does not reach. That is decided from the placeholder's spec
+   (`readyOnlyOnceRestored`). A write that still fails after 30 s fails the
+   restore (`internal/agent/kube_discovery.go` `writeRegistrations`,
+   `writeRestoredRegistrations`, `unregisterRestored`).
 4. A restored GPU rank of a group of more than one pod is held at teardown:
    its placeholder, once its own workload has exited, stays until every rank
    of the same restore has exited too, so no node's IMEX daemon leaves while a

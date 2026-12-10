@@ -84,12 +84,12 @@ func fakeDyn(objs ...runtime.Object) *dynamicfake.FakeDynamicClient {
 // registration's strings.
 func moveIn(t *testing.T, s string, old, new []string) string {
 	t.Helper()
-	raw, _ := json.Marshal(map[string]any{"k": s})
+	raw, _ := json.Marshal(map[string]any{"transport": map[string]any{"k": s}})
 	v, err := movePodAddresses(raw, old, new)
 	if err != nil {
 		t.Fatalf("movePodAddresses(%q): %v", s, err)
 	}
-	return v["k"].(string)
+	return v["transport"].(map[string]any)["k"].(string)
 }
 
 func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
@@ -102,11 +102,13 @@ func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
 		{"a10.0.0.1", "a10.9.9.9"},       // a letter bounds it
 		{"10.0.0.1,10.0.0.1", "10.9.9.9,10.9.9.9"},
 	} {
-		if got := moveIn(t, tc.in, []string{"10.0.0.1"}, []string{"10.9.9.9"}); got != tc.want {
+		// The other addresses are the destination's too: only what moves is
+		// at issue here, not what foreignAddress refuses.
+		if got := moveIn(t, tc.in, []string{"10.0.0.1"}, []string{"10.9.9.9", "10.0.0.12", "110.0.0.1"}); got != tc.want {
 			t.Errorf("moved %q = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got := moveIn(t, "[fd00:0::5]:1 [fd00::50]:2 fd00::5", []string{"fd00::5"}, []string{"fd00:1::7"}); got != "[fd00:1::7]:1 [fd00::50]:2 fd00:1::7" {
+	if got := moveIn(t, "[fd00:0::5]:1 [fd00::50]:2 fd00::5", []string{"fd00::5"}, []string{"fd00:1::7", "fd00::50"}); got != "[fd00:1::7]:1 [fd00::50]:2 fd00:1::7" {
 		t.Errorf("moved IPv6 = %q", got)
 	}
 }
@@ -421,22 +423,6 @@ func TestForeignAddressNamedHost(t *testing.T) {
 	}
 }
 
-func TestReadyOnlyOnceRestored(t *testing.T) {
-	p := kubeRank("a", "w", "u", "10.0.0.1", "kubernetes")
-	p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
-	if err := readyOnlyOnceRestored(p); err != nil {
-		t.Errorf("pod mode: %v", err)
-	}
-	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"})
-	if err := readyOnlyOnceRestored(p); err == nil {
-		t.Error("container mode without a readiness probe passed")
-	}
-	p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
-	if err := readyOnlyOnceRestored(p); err != nil {
-		t.Errorf("container mode with a probe: %v", err)
-	}
-}
-
 func TestInstanceIDs(t *testing.T) {
 	raw, _ := json.Marshal(workerSpec("10.0.0.1"))
 	if got := instanceIDs(raw); len(got) != 1 || got[0] != "7965170713353809" {
@@ -485,19 +471,6 @@ func TestDeleteRegistrationsPreconditionUID(t *testing.T) {
 	}
 	if got == nil || got.UID == nil || *got.UID != "obj-1" {
 		t.Errorf("delete preconditions %+v, want UID obj-1", got)
-	}
-}
-
-func TestReadyOnlyOnceRestoredEnvFrom(t *testing.T) {
-	p := kubeRank("a", "w", "u", "10.0.0.1", "kubernetes")
-	p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
-	p.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "dyn"}}}}
-	if err := readyOnlyOnceRestored(p); err == nil {
-		t.Error("envFrom may set container mode: no readiness probe passed")
-	}
-	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"})
-	if err := readyOnlyOnceRestored(p); err != nil {
-		t.Errorf("explicit pod mode beside envFrom: %v", err)
 	}
 }
 
@@ -758,45 +731,51 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	}
 }
 
-// The discovery mode is read as Kubernetes resolves the container's
-// environment: $(VAR) expands a variable defined before it, $$ escapes,
-// and a value that cannot be known here counts as container mode.
-func TestReadyOnlyOnceRestoredResolvesTheEnvironment(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		env    []corev1.EnvVar
-		from   bool
-		defer_ bool
-	}{
-		{"literal pod", []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}}, false, false},
-		{"unset", nil, false, false},
-		{"$(MODE) is container", []corev1.EnvVar{{Name: "MODE", Value: "container"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}}, false, true},
-		{"$(MODE) is pod", []corev1.EnvVar{{Name: "MODE", Value: "pod"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}}, false, false},
-		{"$$(MODE) is the literal $(MODE)", []corev1.EnvVar{{Name: "MODE", Value: "container"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$$(MODE)"}}, false, false},
-		{"$(MODE) defined after it is not expanded", []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}, {Name: "MODE", Value: "container"}}, true, true},
-		{"$(MODE) from a reference", []corev1.EnvVar{{Name: "MODE", ValueFrom: &corev1.EnvVarSource{}}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}}, false, true},
-		{"chained $(A) of $(B)", []corev1.EnvVar{{Name: "B", Value: "container"}, {Name: "A", Value: "$(B)"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(A)"}}, false, true},
-		{"the last definition wins", []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}}, false, false},
-		{"envFrom only", nil, true, true},
-		{"explicit pod over envFrom", []corev1.EnvVar{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}}, true, false},
+// A registration waits for the restore whenever the placeholder's GPU
+// container has no readiness probe, whatever discovery mode the
+// placeholder declares or however it is set: a frontend reads readiness
+// by its own mode, which the placeholder's environment does not tell. A
+// probed one is held by its probe, and is written before.
+func TestReadyOnlyOnceRestoredIsTheProbe(t *testing.T) {
+	for _, env := range [][]corev1.EnvVar{
+		nil,
+		{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}},
+		{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"}},
+		{{Name: "MODE", Value: "container"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}},
+		{{Name: "DYN_KUBE_DISCOVERY_MODE", ValueFrom: &corev1.EnvVarSource{}}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		for _, probed := range []bool{false, true} {
 			p := kubeRank("a", "w", "u", "10.0.0.5", "kubernetes")
+			p.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "dyn"}}}}
 			p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
-			var env []corev1.EnvVar
-			for _, e := range p.Spec.Containers[0].Env {
-				if e.Name != "DYN_KUBE_DISCOVERY_MODE" {
-					env = append(env, e)
-				}
+			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, env...)
+			if probed {
+				p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
 			}
-			p.Spec.Containers[0].Env = append(env, tc.env...)
-			if tc.from {
-				p.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{}}
+			if got := readyOnlyOnceRestored(p) != nil; got != !probed {
+				t.Errorf("env %v, probed %v: deferred = %v, want %v", env, probed, got, !probed)
 			}
-			if got := readyOnlyOnceRestored(p) != nil; got != tc.defer_ {
-				t.Errorf("deferred = %v, want %v", got, tc.defer_)
-			}
-		})
+		}
+	}
+}
+
+// Text a peer does not connect to, such as a model card's display name,
+// is left as it is: only transports and URLs are moved.
+func TestMovePodAddressesLeavesOtherText(t *testing.T) {
+	spec := workerSpec("10.0.0.5")
+	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
+	card["display_name"] = "Worker [fd00::5] 10.0.0.5"
+	raw, _ := json.Marshal(spec)
+	got, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(got)
+	if !strings.Contains(string(b), `"display_name":"Worker [fd00::5] 10.0.0.5"`) {
+		t.Errorf("the display name changed: %s", b)
+	}
+	if !strings.Contains(string(b), `"tcp":"10.0.1.5:44325`) {
+		t.Errorf("the transport did not move: %s", b)
 	}
 }
 

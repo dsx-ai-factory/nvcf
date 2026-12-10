@@ -25,15 +25,10 @@ package agent
 // IDs in the objects stay those it was captured with: the restored
 // process answers to them.
 //
-// When they are written depends on what holds the rank's readiness. In
-// pod mode (DYN_KUBE_DISCOVERY_MODE=pod, the default) a frontend takes the
-// pod's readiness, which nvsnap's readiness gate holds until the restore:
-// the objects are written before it. In container mode it takes the
-// container's own readiness, which the gate does not reach; a container
-// with a readiness probe is held by it, one without is ready while it is
-// still a placeholder (readyOnlyOnceRestored, of the placeholder's own
-// spec). Such a rank's objects are written only once the restore
-// succeeded, so nothing routes to the placeholder. A frontend joins an object that appears after its
+// When they are written depends on what holds the rank's readiness: a
+// placeholder whose GPU container has no readiness probe gets them only
+// once the restore succeeded, so nothing routes to it
+// (readyOnlyOnceRestored, of the placeholder's own spec). A frontend joins an object that appears after its
 // container is ready, so a late write only delays the route. The
 // restored process does not need its object meanwhile: Dynamo writes
 // it when it registers, which a restored process has done already.
@@ -80,10 +75,9 @@ var dynamoWorkerMetadata = schema.GroupVersionResource{Group: "nvidia.com", Vers
 const kubeRegistrationKey = "kubeRegistrations.%d"
 
 // kubeRegistrationAfterRestoreKey holds instead the registrations of a
-// rank the capture found a frontend could route to while a placeholder
-// (readyOnlyOnceRestored), so an agent that knows only kubeRegistrationKey
-// does not write them early. Whether a restore defers them is decided
-// from the placeholder, not from the key (writeRegistrations).
+// captured rank whose GPU container had no readiness probe
+// (readyOnlyOnceRestored). The key is the capture's; when a restore writes
+// them is the placeholder's (writeRegistrations).
 const kubeRegistrationAfterRestoreKey = "kubeRegistrationsAfterRestore.%d"
 
 // isKubeRegistrationKey reports whether k is a rank's registrations in a
@@ -196,103 +190,23 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 }
 
 // readyOnlyOnceRestored fails for a rank a frontend could route to before
-// its restore runs, were its registration written then. In container mode
-// a frontend takes a container's own readiness, which nvsnap's readiness
-// gate does not reach: a container without a readiness probe is ready
-// while it is still a placeholder. Such a rank's registration is written
-// after its restore (kubeRegistrationAfterRestoreKey).
+// its restore runs, were its registration written then: one whose GPU
+// container has no readiness probe. A frontend reads a worker's readiness
+// by its own discovery mode, which the worker's spec does not tell; in
+// container mode it takes the container's own readiness, which nvsnap's
+// readiness gate does not reach, and an unprobed container is ready while
+// it is still a placeholder. A probed one is held by its probe, and in pod
+// mode the gate holds the pod: writing such a rank's registration after
+// its restore (kubeRegistrationAfterRestoreKey) only delays a route that
+// waits for the restore anyway.
 func readyOnlyOnceRestored(pod *corev1.Pod) error {
-	container := false
-	for _, c := range pod.Spec.Containers {
-		// A value that cannot be known here counts as container mode.
-		if v, known := containerEnv(c, "DYN_KUBE_DISCOVERY_MODE"); !known || v == "container" {
-			container = true
-		}
-	}
-	if !container {
-		return nil // pod mode: the pod's readiness, which the gate holds
-	}
 	name := gpuContainer(pod)
 	for _, c := range pod.Spec.Containers {
 		if c.Name == name && c.ReadinessProbe == nil {
-			return fmt.Errorf("container %s of pod %s has no readiness probe: in container discovery mode it would be routed to before its restore", name, pod.Name)
+			return fmt.Errorf("container %s of pod %s has no readiness probe: a frontend could route to it before its restore", name, pod.Name)
 		}
 	}
 	return nil
-}
-
-// containerEnv returns the value of the environment variable name in
-// container c as Kubernetes resolves it: envFrom first, then env in order,
-// the last definition winning, each value with $(VAR) expanded from the
-// variables defined before it and $$ an escaped $ (expandEnv). known is
-// false when the value depends on what cannot be read from the spec: a
-// valueFrom, an envFrom, or a reference to a variable not defined before
-// it (Kubernetes also defines service variables).
-func containerEnv(c corev1.Container, name string) (value string, known bool) {
-	type val struct {
-		s     string
-		known bool
-	}
-	vars := map[string]val{}
-	lookup := func(n string) (val, bool) {
-		if v, ok := vars[n]; ok {
-			return v, true
-		}
-		return val{}, false
-	}
-	for _, e := range c.Env {
-		if e.ValueFrom != nil {
-			vars[e.Name] = val{known: false}
-			continue
-		}
-		ok := true
-		s := expandEnv(e.Value, func(ref string) string {
-			v, defined := lookup(ref)
-			if !defined || !v.known {
-				ok = false
-				return "$(" + ref + ")"
-			}
-			return v.s
-		})
-		vars[e.Name] = val{s: s, known: ok}
-	}
-	if v, ok := vars[name]; ok {
-		return v.s, v.known
-	}
-	return "", len(c.EnvFrom) == 0
-}
-
-// expandEnv expands input as Kubernetes expands an environment value
-// (k8s.io/kubernetes third_party/forked/golang/expansion): $(NAME) is
-// mapping(NAME), $$ is $, and any other $ is left as it is.
-func expandEnv(input string, mapping func(string) string) string {
-	var b strings.Builder
-	checkpoint := 0
-	for cursor := 0; cursor < len(input); cursor++ {
-		if input[cursor] != '$' || cursor+1 >= len(input) {
-			continue
-		}
-		b.WriteString(input[checkpoint:cursor])
-		rest := input[cursor+1:]
-		advance := 1
-		switch rest[0] {
-		case '$':
-			b.WriteByte('$')
-		case '(':
-			if end := strings.IndexByte(rest, ')'); end > 0 {
-				b.WriteString(mapping(rest[1:end]))
-				advance = end + 1
-			} else {
-				b.WriteString("$(")
-			}
-		default:
-			b.WriteByte('$')
-			b.WriteByte(rest[0])
-		}
-		cursor += advance
-		checkpoint = cursor + 1
-	}
-	return b.String() + input[checkpoint:]
 }
 
 // recordRegistrations reads every Kubernetes-discovery rank's
@@ -515,7 +429,10 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 		}
 	}
 	from := parseAddrs(old)
-	walkStrings(v, false, func(s string, _ bool) string {
+	walkStrings(v, false, func(s string, transport bool) string {
+		if !transport && !strings.Contains(s, "://") {
+			return s // text no peer connects to, such as a display name
+		}
 		var b strings.Builder
 		last := 0
 		for _, t := range addressTokens(s) {
