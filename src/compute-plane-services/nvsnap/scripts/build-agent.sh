@@ -483,6 +483,12 @@ sync_versions() {
     # images). Workloads now live in the workloads/ subdirectory; the
     # previous glob deploy/k8s/vllm-*.yaml silently missed nim/sglang/
     # trtllm and everything under workloads/.
+    # The path goes into a sed replacement and unquoted YAML: the chart's
+    # data path charset only (no #, &, spaces), so neither can misread it.
+    if [[ -n "${NVSNAP_CHECKPOINT_HOST_PATH:-}" && ! "$NVSNAP_CHECKPOINT_HOST_PATH" =~ ^/[A-Za-z0-9/._-]+$ ]]; then
+        echo "NVSNAP_CHECKPOINT_HOST_PATH=$NVSNAP_CHECKPOINT_HOST_PATH: use only letters, digits, /, ., _ and -" >&2
+        exit 1
+    fi
     sync_workload_manifest() {
         local manifest="$1"
         sed -i \
