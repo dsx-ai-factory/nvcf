@@ -30,6 +30,7 @@ Run: python3 -I tests/gpushare/host/test_ibv.py
 CUDA_INC names the one with cuda.h; default /usr/local/cuda/include.)
 """
 
+import errno
 import os
 import re
 import selectors
@@ -535,7 +536,15 @@ static int in_drain_wait;
 /* Counts the broadcasts that let NCCL's held verbs calls go (reopen). */
 static int probe_broadcast(pthread_cond_t *c);
 #define pthread_cond_broadcast(c) probe_broadcast(c)
+/* nomem: the library's malloc and realloc fail while fail_alloc is set. */
+static int fail_alloc;
+static void *probe_malloc(size_t n) { return __atomic_load_n(&fail_alloc, __ATOMIC_SEQ_CST) ? NULL : malloc(n); }
+static void *probe_realloc(void *p, size_t n) { return __atomic_load_n(&fail_alloc, __ATOMIC_SEQ_CST) ? NULL : realloc(p, n); }
+#define malloc(n) probe_malloc(n)
+#define realloc(p, n) probe_realloc(p, n)
 #include "nvsnap_ibv.c"
+#undef malloc
+#undef realloc
 #undef poll
 #undef pthread_cond_broadcast
 static int gate_opens;
@@ -770,6 +779,34 @@ static void *send_t(void *a)
     __atomic_store_n(&sent, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
+/* smallstack: one chain of receives, then one of sends, posted from a
+ * thread with a 16 KiB stack, as an application thread may have. */
+#define BIG 4096
+static struct ibv_recv_wr big_r[BIG], *big_rb;
+static struct ibv_send_wr big_s[BIG], *big_sb;
+static struct ibv_sge big_sg;
+static struct ibv_qp *big_qp;
+static int big_rr, big_sr;
+static void *post_big(void *a)
+{
+    (void)a;
+    big_rb = NULL, big_sb = NULL;
+    big_rr = big_qp->context->ops.post_recv(big_qp, big_r, &big_rb);
+    big_sr = big_qp->context->ops.post_send(big_qp, big_s, &big_sb);
+    return NULL;
+}
+static int post_small_stack(struct ibv_qp *q)
+{
+    pthread_attr_t at;
+    pthread_t th;
+    big_qp = q;
+    pthread_attr_init(&at);
+    if (pthread_attr_setstacksize(&at, 16384)) return -1;
+    if (pthread_create(&th, &at, post_big, NULL)) return -1;
+    pthread_join(th, NULL);
+    pthread_attr_destroy(&at);
+    return 0;
+}
 static void *leave_later(void *a) { (void)a; usleep(100000); __atomic_sub_fetch(&inflight, 1, __ATOMIC_SEQ_CST); return NULL; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
@@ -876,6 +913,57 @@ int main(int argc, char **argv)
         for (int i = 0; i < q->n_recvs; i++)
             if (q->recvs[i].wr_id == 7) kept_a += q->recvs[i].sg[0].addr == sa.addr, kept_b += q->recvs[i].sg[0].addr == sb.addr;
         printf("rejected=%d added=%d kept_a=%d kept_b=%d\n", rej, q->n_recvs - n0, kept_a, kept_b);
+        return 0;
+    }
+    if (!strcmp(c, "smallstack")) {
+        /* 4,096 receives and 4,096 sends in one post each, from a 16 KiB
+         * stack: before a checkpoint, then with keys translated (after a
+         * restore). The fake holds 64 receives: it rejects the 65th on. */
+        up(1);
+        big_sg = (struct ibv_sge){ (uintptr_t)buf, 0, mr->lkey };
+        for (int i = 0; i < BIG; i++) {
+            big_r[i] = (struct ibv_recv_wr){ .wr_id = i, .next = i + 1 < BIG ? &big_r[i + 1] : NULL,
+                                             .sg_list = &big_sg, .num_sge = 1 };
+            big_s[i] = (struct ibv_send_wr){ .wr_id = i, .next = i + 1 < BIG ? &big_s[i + 1] : NULL, .sg_list = &big_sg,
+                                             .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE,
+                                             .wr = { .rdma = { (uintptr_t)buf, mr->rkey } } };
+        }
+        struct ibv_qp *on[2] = { qa, qb };
+        for (int t = 0; t < 2; t++) {
+            __atomic_store_n(&translated, t, __ATOMIC_SEQ_CST);
+            if (post_small_stack(on[t])) { printf("no 16 KiB thread\n"); return 1; }
+            printf("t%d_recv_rc=%d t%d_recv_bad=%ld t%d_recorded=%d t%d_posted=%d t%d_send_rc=%d t%d_send_bad=%d\n",
+                   t, big_rr, t, big_rb ? (long)(big_rb - big_r) : -1L, t, ((struct vqp *)on[t])->n_recvs,
+                   t, fake_qp_receives(((struct vqp *)on[t])->real), t, big_sr, t, big_sb != NULL);
+        }
+        return 0;
+    }
+    if (!strcmp(c, "nomem")) {
+        /* The library cannot allocate: a post is refused whole, as a
+         * provider refuses one (an error, bad_wr at the first request),
+         * with nothing recorded or posted. */
+        up(1);
+        struct ibv_sge sg = { (uintptr_t)buf, 4, mr->lkey };
+        struct ibv_recv_wr rw[64];
+        struct ibv_send_wr sw[64];
+        for (int i = 0; i < 64; i++) {
+            rw[i] = (struct ibv_recv_wr){ .wr_id = i, .next = i + 1 < 64 ? &rw[i + 1] : NULL, .sg_list = &sg, .num_sge = 1 };
+            sw[i] = (struct ibv_send_wr){ .wr_id = i, .next = i + 1 < 64 ? &sw[i + 1] : NULL, .sg_list = &sg, .num_sge = 1,
+                                          .opcode = IBV_WR_RDMA_WRITE, .wr = { .rdma = { (uintptr_t)buf, mr->rkey } } };
+        }
+        for (int t = 0; t < 2; t++) {
+            struct ibv_recv_wr *rb = NULL;
+            struct ibv_send_wr *sb = NULL;
+            __atomic_store_n(&translated, t, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&fail_alloc, 1, __ATOMIC_SEQ_CST);
+            int rr = qa->context->ops.post_recv(qa, rw, &rb);
+            int sr = t ? qa->context->ops.post_send(qa, sw, &sb) : ENOMEM;
+            __atomic_store_n(&fail_alloc, 0, __ATOMIC_SEQ_CST);
+            printf("t%d_recv_rc=%d t%d_recv_bad_first=%d t%d_recorded=%d t%d_posted=%d",
+                   t, rr, t, rb == rw, t, ((struct vqp *)qa)->n_recvs, t, fake_qp_receives(((struct vqp *)qa)->real));
+            if (t) printf(" t1_send_rc=%d t1_send_bad_first=%d", sr, sb == sw);
+            printf("\n");
+        }
         return 0;
     }
     if (!strcmp(c, "failedwc")) {
@@ -1515,7 +1603,8 @@ int main(int argc, char **argv)
         struct ibv_sge sg[5] = { { (uintptr_t)buf, 4, mr->lkey } };
         for (int i = 1; i < 5; i++) sg[i] = sg[0];
         struct ibv_recv_wr rw = { .wr_id = 9, .sg_list = sg, .num_sge = 5 };
-        recv_add((struct vqp *)qb, &rw);
+        uint64_t first;
+        recv_add((struct vqp *)qb, &rw, 1, &first);
         leave();
         pthread_join(t, NULL);
         printf("fence=%d\n", fence_rc);
@@ -1833,6 +1922,23 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["rejected"], "1", out)
         self.assertEqual((out["added"], out["kept_a"], out["kept_b"]), ("1", "1", "0"),
                          "a rejected receive removed the outstanding one with its wr_id")
+
+    def test_long_chains_post_from_a_small_stack(self):
+        # 4,096 receives and 4,096 sends, each in one post, from a thread
+        # with a 16 KiB stack: no copy or record sized by the chain may be on
+        # the caller's stack. The fake holds 64 receives and refuses the rest.
+        out = self.probe("smallstack")
+        for t in ("t0", "t1"):
+            self.assertEqual((out[t + "_recv_rc"], out[t + "_recv_bad"]), (str(errno.EINVAL), "64"), out)
+            self.assertEqual((out[t + "_recorded"], out[t + "_posted"]), ("64", "64"), out)
+            self.assertEqual((out[t + "_send_rc"], out[t + "_send_bad"]), ("0", "0"), out)
+
+    def test_post_that_cannot_allocate_is_refused_whole(self):
+        out = self.probe("nomem")
+        for t in ("t0", "t1"):
+            self.assertEqual((out[t + "_recv_rc"], out[t + "_recv_bad_first"]), (str(errno.ENOMEM), "1"), out)
+            self.assertEqual((out[t + "_recorded"], out[t + "_posted"]), ("0", "0"), out)
+        self.assertEqual((out["t1_send_rc"], out["t1_send_bad_first"]), (str(errno.ENOMEM), "1"), out)
 
     def test_failed_completion_refuses_the_checkpoint(self):
         out = self.probe("failedwc")

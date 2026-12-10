@@ -38,6 +38,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -853,34 +854,46 @@ EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 
 #define MARKER 0x6e76736e61706962ULL  /* wr_id of the suspend's fence writes */
 
-/* Returns the record's number, unique on its queue pair. */
-static uint64_t recv_add(struct vqp *q, const struct ibv_recv_wr *w)
+/* Records a chain of nr receives, numbered first, first + 1, ... on its
+ * queue pair (one hold of rmu, so the numbers are consecutive). -1 when
+ * the records cannot grow: nothing is recorded then. */
+static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint64_t *first)
 {
-    if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST))
-        logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
-              q->v.qp_num, w->num_sge, RECV_SGE);
-    struct recv_rec r = { .wr_id = w->wr_id, .n = w->num_sge > RECV_SGE ? RECV_SGE : w->num_sge };
-    memcpy(r.sg, w->sg_list, r.n * sizeof(r.sg[0]));
+    for (const struct ibv_recv_wr *w = wr; w; w = w->next)
+        if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST))
+            logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
+                  q->v.qp_num, w->num_sge, RECV_SGE);
     pthread_mutex_lock(&q->rmu);
-    if (q->n_recvs == q->cap_recvs) {
-        q->cap_recvs = q->cap_recvs ? 2 * q->cap_recvs : 16;
-        q->recvs = realloc(q->recvs, q->cap_recvs * sizeof(*q->recvs));
+    if (nr > (size_t)(INT_MAX - q->n_recvs)) { pthread_mutex_unlock(&q->rmu); return -1; }
+    if (q->n_recvs + (int)nr > q->cap_recvs) {
+        size_t cap = q->cap_recvs ? (size_t)q->cap_recvs : 16;
+        while (cap < (size_t)q->n_recvs + nr) cap *= 2;
+        if (cap > INT_MAX) cap = INT_MAX;
+        struct recv_rec *g = cap > SIZE_MAX / sizeof(*g) ? NULL : realloc(q->recvs, cap * sizeof(*g));
+        if (!g) { pthread_mutex_unlock(&q->rmu); return -1; }
+        q->recvs = g, q->cap_recvs = (int)cap;
     }
-    r.seq = q->recv_seq++;
-    q->recvs[q->n_recvs++] = r;
+    *first = q->recv_seq;
+    for (const struct ibv_recv_wr *w = wr; w; w = w->next) {
+        struct recv_rec r = { .wr_id = w->wr_id, .seq = q->recv_seq++,
+                              .n = w->num_sge > RECV_SGE ? RECV_SGE : w->num_sge < 0 ? 0 : w->num_sge };
+        memcpy(r.sg, w->sg_list, r.n * sizeof(r.sg[0]));
+        q->recvs[q->n_recvs++] = r;
+    }
     pthread_mutex_unlock(&q->rmu);
-    return r.seq;
+    return 0;
 }
 
 /* A post the provider rejected from bad_wr on: drop exactly the records made
- * for those receives (by number, not wr_id, which NCCL may reuse while an
- * older receive with it is still outstanding). */
-static void recv_drop(struct vqp *q, const uint64_t *seq, int n)
+ * for those receives, numbered from to from + n - 1 (by number, not wr_id,
+ * which NCCL may reuse while an older receive with it is still outstanding). */
+static void recv_drop(struct vqp *q, uint64_t from, size_t n)
 {
     pthread_mutex_lock(&q->rmu);
-    for (int k = 0; k < n; k++)
-        for (int i = 0; i < q->n_recvs; i++)
-            if (q->recvs[i].seq == seq[k]) { memmove(&q->recvs[i], &q->recvs[i + 1], (--q->n_recvs - i) * sizeof(*q->recvs)); break; }
+    int k = 0;
+    for (int i = 0; i < q->n_recvs; i++)
+        if (q->recvs[i].seq - from >= n) q->recvs[k++] = q->recvs[i];
+    q->n_recvs = k;
     pthread_mutex_unlock(&q->rmu);
 }
 
@@ -905,6 +918,24 @@ static uint32_t lkey_of(struct vctx *c, uint32_t k)
     return map_get(&c->lkeys, k, &v) ? k : v;
 }
 
+/* A chain's copy with real keys: on the caller's stack up to POST_WR
+ * requests and POST_SGE entries (an application thread's stack may be a
+ * few KiB), else on the heap. Nothing sized by the chain goes on the
+ * stack. NULL when the heap has no room. */
+#define POST_WR 8
+#define POST_SGE 16
+static void *post_buf(void *stack, size_t fits, size_t n, size_t size)
+{
+    if (n <= fits) return stack;
+    return n > SIZE_MAX / size ? NULL : malloc(n * size);
+}
+
+/* Requests and scatter entries in a chain. */
+#define CHAIN_COUNT(wr, nw, ns) do { \
+        (nw) = 0, (ns) = 0; \
+        for (__typeof__(wr) w_ = (wr); w_; w_ = w_->next) (nw)++, (ns) += w_->num_sge > 0 ? (size_t)w_->num_sge : 0; \
+    } while (0)
+
 static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr **bad)
 {
     struct vqp *q = (struct vqp *)qp;
@@ -913,13 +944,24 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
     if (!__atomic_load_n(&translated, __ATOMIC_RELAXED)) {
         r = q->real->context->ops.post_send(q->real, wr, bad);
     } else {
-        /* Copy the chain with real keys; NCCL's stays as it wrote it. */
-        int nw = 0, ns = 0;
-        for (struct ibv_send_wr *w = wr; w; w = w->next) nw++, ns += w->num_sge;
-        struct ibv_send_wr *cw = alloca(nw * sizeof(*cw));
-        struct ibv_sge *cs = alloca((ns ? ns : 1) * sizeof(*cs));
+        /* Copy the chain with real keys; NCCL's stays as it wrote it. A copy
+         * that cannot be made refuses the whole post, as a provider with no
+         * room does (ENOMEM, bad_wr at the first request): nothing is posted. */
+        size_t nw, ns;
+        CHAIN_COUNT(wr, nw, ns);
+        struct ibv_send_wr cw_stack[POST_WR];
+        struct ibv_sge cs_stack[POST_SGE];
+        struct ibv_send_wr *cw = post_buf(cw_stack, POST_WR, nw, sizeof(*cw));
+        struct ibv_sge *cs = post_buf(cs_stack, POST_SGE, ns, sizeof(*cs));
+        if (!cw || !cs) {
+            if (cw != cw_stack) free(cw);
+            if (cs != cs_stack) free(cs);
+            *bad = wr;
+            leave();
+            return ENOMEM;
+        }
         struct rport *rp = q->remote >= 0 ? &rports[q->remote] : NULL;
-        int i = 0, s = 0;
+        size_t i = 0, s = 0;
         for (struct ibv_send_wr *w = wr; w; w = w->next, i++) {
             cw[i] = *w;
             cw[i].next = w->next ? &cw[i + 1] : NULL;
@@ -937,8 +979,10 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
                 cw[i].wr.atomic.rkey = k;
         }
         struct ibv_send_wr *cb = NULL;
-        r = q->real->context->ops.post_send(q->real, cw, &cb);
+        r = q->real->context->ops.post_send(q->real, nw ? cw : NULL, &cb);
         if (r && cb) { struct ibv_send_wr *w = wr; for (struct ibv_send_wr *x = cw; x != cb; x = x->next) w = w->next; *bad = w; }
+        if (cw != cw_stack) free(cw);
+        if (cs != cs_stack) free(cs);
     }
     leave();
     return r;
@@ -948,22 +992,30 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
 {
     struct vqp *q = (struct vqp *)qp;
     enter();
+    int tr = __atomic_load_n(&translated, __ATOMIC_RELAXED);
+    size_t nr, ns;
+    CHAIN_COUNT(wr, nr, ns);
+    /* What the post needs is allocated before anything is recorded or
+     * posted: when it cannot be, the whole post is refused as a provider
+     * with no room refuses one (ENOMEM, bad_wr at the first request). */
+    struct ibv_recv_wr cw_stack[POST_WR], *cw = cw_stack;
+    struct ibv_sge cs_stack[POST_SGE], *cs = cs_stack;
+    if (tr) cw = post_buf(cw_stack, POST_WR, nr, sizeof(*cw)), cs = post_buf(cs_stack, POST_SGE, ns, sizeof(*cs));
     /* Recorded before posting (the completion may come first): receives a
      * suspend finds outstanding are posted again after it. */
-    int nr = 0;
-    for (struct ibv_recv_wr *w = wr; w; w = w->next) nr++;
-    uint64_t *seq = alloca((nr ? nr : 1) * sizeof(*seq));
-    nr = 0;
-    for (struct ibv_recv_wr *w = wr; w; w = w->next) seq[nr++] = recv_add(q, w);
+    uint64_t first = 0;
+    if (!cw || !cs || recv_add(q, wr, nr, &first)) {
+        if (cw != cw_stack) free(cw);
+        if (cs != cs_stack) free(cs);
+        *bad = wr;
+        leave();
+        return ENOMEM;
+    }
     int r;
-    if (!__atomic_load_n(&translated, __ATOMIC_RELAXED)) {
+    if (!tr) {
         r = q->real->context->ops.post_recv(q->real, wr, bad);
     } else {
-        int nw = 0, ns = 0;
-        for (struct ibv_recv_wr *w = wr; w; w = w->next) nw++, ns += w->num_sge;
-        struct ibv_recv_wr *cw = alloca(nw * sizeof(*cw));
-        struct ibv_sge *cs = alloca((ns ? ns : 1) * sizeof(*cs));
-        int i = 0, s = 0;
+        size_t i = 0, s = 0;
         for (struct ibv_recv_wr *w = wr; w; w = w->next, i++) {
             cw[i] = *w;
             cw[i].next = w->next ? &cw[i + 1] : NULL;
@@ -971,14 +1023,16 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
             for (int j = 0; j < w->num_sge; j++, s++) cs[s] = w->sg_list[j], cs[s].lkey = lkey_of(q->pd->c, cs[s].lkey);
         }
         struct ibv_recv_wr *cb = NULL;
-        r = q->real->context->ops.post_recv(q->real, cw, &cb);
+        r = q->real->context->ops.post_recv(q->real, nr ? cw : NULL, &cb);
         if (r && cb) { struct ibv_recv_wr *w = wr; for (struct ibv_recv_wr *x = cw; x != cb; x = x->next) w = w->next; *bad = w; }
+        if (cw != cw_stack) free(cw);
+        if (cs != cs_stack) free(cs);
     }
     if (r) {
-        int k = 0;
+        size_t k = 0;
         for (struct ibv_recv_wr *w = *bad; w; w = w->next) k++;
         if (k > nr) k = nr;
-        recv_drop(q, seq + nr - k, k);
+        recv_drop(q, first + nr - k, k);
     }
     leave();
     return r;

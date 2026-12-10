@@ -228,9 +228,15 @@ INTR_PROBE = r"""
 #define _GNU_SOURCE
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <stdlib.h>
 static ssize_t probe_recv(int fd, void *b, size_t n, int f);
 #define recv probe_recv
+/* nomem: the library's malloc fails while fail_alloc is set. */
+static int fail_alloc;
+static void *probe_malloc(size_t n) { return __atomic_load_n(&fail_alloc, __ATOMIC_SEQ_CST) ? NULL : malloc(n); }
+#define malloc(n) probe_malloc(n)
 #include "gpushare.c"
+#undef malloc
 #undef recv
 
 static int intr_left;
@@ -248,11 +254,32 @@ static ssize_t probe_recv(int fd, void *b, size_t n, int f)
     return r;
 }
 
+static int len, dev;
+static void *lookup(void *a)
+{
+    (void)a;
+    struct sockaddr_in lo = { .sin_family = AF_INET, .sin_addr = { htonl(INADDR_LOOPBACK) } };
+    dev = -1, len = rt_len((struct sockaddr *)&lo, -1, RTN_LOCAL, &dev);
+    return NULL;
+}
+
+/* argv[2] "smallstack": the lookup runs on a thread with a 16 KiB stack (it
+ * runs on UCX's, an application's, threads); "nomem": malloc fails. */
 int main(int argc, char **argv)
 {
     intr_left = argc > 1 ? atoi(argv[1]) : 0;
-    struct sockaddr_in lo = { .sin_family = AF_INET, .sin_addr = { htonl(INADDR_LOOPBACK) } };
-    int dev = -1, len = rt_len((struct sockaddr *)&lo, -1, RTN_LOCAL, &dev);
+    const char *how = argc > 2 ? argv[2] : "";
+    if (!strcmp(how, "smallstack")) {
+        pthread_attr_t at;
+        pthread_t t;
+        pthread_attr_init(&at);
+        if (pthread_attr_setstacksize(&at, 16384) || pthread_create(&t, &at, lookup, NULL)) return 3;
+        pthread_join(t, NULL);
+    } else {
+        __atomic_store_n(&fail_alloc, !strcmp(how, "nomem"), __ATOMIC_SEQ_CST);
+        lookup(NULL);
+        __atomic_store_n(&fail_alloc, 0, __ATOMIC_SEQ_CST);
+    }
     printf("len=%d dev=%d intr_left=%d\n", len, dev, intr_left);
     return 0;
 }
@@ -277,14 +304,22 @@ class RouteDumpInterrupted(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def lookup(self, interrupted):
-        p = subprocess.run([self.probe_bin, str(interrupted)], capture_output=True, text=True, timeout=60)
+    def lookup(self, interrupted, how=""):
+        p = subprocess.run([self.probe_bin, str(interrupted), how], capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return dict(kv.split("=", 1) for kv in p.stdout.split())
 
     def test_interrupted_dump_is_read_again(self):
         self.assertEqual(self.lookup(0), {"len": "32", "dev": "1", "intr_left": "0"})  # 127.0.0.1, local, on lo
         self.assertEqual(self.lookup(1), {"len": "32", "dev": "1", "intr_left": "0"})
+
+    def test_lookup_runs_on_a_small_stack(self):
+        # UCX calls the lookup on its own (application) threads: no 16 KiB
+        # buffer on their stack.
+        self.assertEqual(self.lookup(0, "smallstack"), {"len": "32", "dev": "1", "intr_left": "0"})
+
+    def test_lookup_that_cannot_allocate_finds_no_route(self):
+        self.assertEqual(self.lookup(0, "nomem")["len"], "-1")
 
     def test_dump_interrupted_every_time_is_not_used(self):
         out = self.lookup(100)
