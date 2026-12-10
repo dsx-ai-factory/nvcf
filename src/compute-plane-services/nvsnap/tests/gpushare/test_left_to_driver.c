@@ -109,19 +109,22 @@ static int fail_with_log(const char *log, const char *what, const char *line)
  * the pidfd keeps it that way until it is used. -1 for none. */
 static int holder_pidfd(pid_t pid, const char *tool)
 {
-    char p[128], cl[512] = "";
+    char p[128];
     int h = 0;
     snprintf(p, sizeof(p), "/tmp/nvsnap-gpu-suspend/%d.holder", (int)pid);
     FILE *f = fopen(p, "r");
     if (f) { if (fscanf(f, "%d", &h) != 1) h = 0; fclose(f); }
     int pfd = h > 0 ? (int)syscall(SYS_pidfd_open, h, 0) : -1;
     if (pfd < 0) return -1;
+    /* Its argv[0] is the tool's path, whole: the path and its NUL. */
+    size_t n = strlen(tool), k = 0;
+    char *cl = malloc(n + 1);
     snprintf(p, sizeof(p), "/proc/%d/cmdline", h);
-    FILE *c = fopen(p, "r");
-    size_t k = c ? fread(cl, 1, sizeof(cl) - 1, c) : 0;
-    if (c) fclose(c);
-    cl[k] = 0;
-    if (strcmp(cl, tool)) { close(pfd); return -1; }
+    FILE *c = cl ? fopen(p, "r") : NULL;
+    if (c) k = fread(cl, 1, n + 1, c), fclose(c);
+    int same = k == n + 1 && !memcmp(cl, tool, n) && cl[n] == 0;
+    free(cl);
+    if (!same) { close(pfd); return -1; }
     return pfd;
 }
 
