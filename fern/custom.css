@@ -9,7 +9,7 @@
     background-color: var(--background, var(--bg-color, #111111));
 }
 
-/* Do and Done when labels in the self-hosted upgrade guides (docs/dev/upgrade-guide-format.md) */
+/* Do, Done when and Manual labels in the self-hosted upgrade guides (docs/dev/upgrade-guide-format.md) */
 .stage-label {
     margin: 1.75rem 0 0.5rem;
     padding-left: 0.6rem;

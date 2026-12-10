@@ -32,8 +32,8 @@ GLANCE_HEADER = (
     "| --- | --- | --- | --- |",
 )
 PROCEDURE = re.compile(r"^\d+\. ")
-# Do: and Done when: are lines of their own, styled by fern/custom.css.
-STAGE_LABEL = re.compile(r'^<div className="stage-label">(Do|Done when):</div>$')
+# Do:, Done when: and Manual: are lines of their own, styled by fern/custom.css.
+STAGE_LABEL = re.compile(r'^<div className="stage-label">(Do|Done when|Manual):</div>$')
 HEADING = re.compile(r"^(#{1,6}) (.*\S)\s*$")
 
 
@@ -54,7 +54,7 @@ class Section:
         return [(number, text.strip()) for number, text, fenced in self.body if not fenced]
 
     def labels(self):
-        """Do and Done when label lines, as (line number, label), in page order."""
+        """Do, Done when and Manual label lines, as (line number, label), in page order."""
         found = []
         for number, text in self.prose():
             match = STAGE_LABEL.match(text)

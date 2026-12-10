@@ -39,7 +39,9 @@ not use the format. A conditional stage stays at its place in the procedure.
 
 (the completion condition that the guide states)
 
-Manual: the `nodetool status` and `get jobs` output.
+<div className="stage-label">Manual:</div>
+
+The `nodetool status` and `get jobs` output.
 ````
 
 The stage table comes first under the heading. Its rows:
@@ -54,12 +56,11 @@ The stage table comes first under the heading. Its rows:
 The recovery boundary is the first stage that a return to the previous
 packages does not undo. No stage after it is before it.
 
-`Do:` and `Done when:` are lines of their own, written as the `stage-label`
-element above so that `fern/custom.css` sets them apart from the text. Do not
-use bold for them. `Do:` holds the explanation and
-the commands. `Done when:` holds the condition that completes the stage. Add
-a `Manual:` line only when a person reads output to decide, and name that
-output.
+`Do:`, `Done when:` and `Manual:` are lines of their own, written as the
+`stage-label` element above so that `fern/custom.css` sets them apart from the
+text. Do not use bold for them. `Do:` holds the explanation and the commands.
+`Done when:` holds the condition that completes the stage. Add `Manual:` after
+it only when a person reads output to decide, and name that output.
 
 ## Rules
 

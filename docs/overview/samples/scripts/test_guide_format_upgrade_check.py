@@ -7,6 +7,7 @@ of tools/scripts/upgrade-guide-glance.py.
 """
 
 import importlib.util
+import re
 import unittest
 
 from test_recovery_upgrade_check import DOCS
@@ -85,6 +86,10 @@ class UpgradeGuideFormatChecks(unittest.TestCase):
                     self.assertLess(do[0], done[0])
                     after_done = [text for n, text in prose if n > done[0] and text]
                     self.assertTrue(after_done, "'Done when' needs a condition")
+                    manual = [n for n, label in labels if label == "Manual"]
+                    self.assertTrue(all(n > done[0] for n in manual), "'Manual' comes after 'Done when'")
+                    plain = [text for _, text in prose if re.match(r"^(Do|Done when|Manual):", text)]
+                    self.assertFalse(plain, "write the label as a stage-label element")
 
     def test_no_stage_returns_before_the_recovery_boundary(self):
         for guide in GUIDES:
