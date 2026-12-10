@@ -434,10 +434,7 @@ func main() {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
 		kc := recordDataFSBlocked(ctx, config.NodeName, verdict, log.WithField("subsys", "data-fs"))
-		// Still release what an earlier run held (frozen pods, cut-short
-		// dumps): the blocked agent starts nothing new.
-		agent.RecoverWhileBlocked(ctx, config, kc, log.WithField("subsys", "data-fs"))
-		if err := agent.ServeDataFSBlocked(ctx, config.ListenAddr, verdict); err != nil {
+		if err := runDataFSBlocked(ctx, config, verdict, kc, log.WithField("subsys", "data-fs"), agent.ServeDataFSBlocked); err != nil {
 			log.WithError(err).Fatal("data filesystem guard: serving probes failed")
 		}
 		return
@@ -463,6 +460,15 @@ func main() {
 	if err := a.Run(ctx); err != nil {
 		log.WithError(err).Fatal("Agent failed")
 	}
+}
+
+// runDataFSBlocked runs a blocked agent: first it releases what an earlier
+// run held (frozen pods, cut-short dumps), then it serves the probes and
+// /metrics until ctx ends. It starts nothing new.
+func runDataFSBlocked(ctx context.Context, cfg agent.Config, v agent.DataFSVerdict, kc kubernetes.Interface,
+	log *logrus.Entry, serve func(context.Context, string, agent.DataFSVerdict) error) error {
+	agent.RecoverWhileBlocked(ctx, cfg, kc, log)
+	return serve(ctx, cfg.ListenAddr, v)
 }
 
 // recordDataFSBlocked records the guard's refusal as a Warning Event on the

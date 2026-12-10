@@ -30,6 +30,7 @@ go_test(
     name = "agent_test",
     srcs = [
         "capture_write_test.go",
+        "data_fs_blocked_test.go",
         "data_fs_env_test.go",
         "describe_exec_test.go",
         "pidns_exec_test.go",
