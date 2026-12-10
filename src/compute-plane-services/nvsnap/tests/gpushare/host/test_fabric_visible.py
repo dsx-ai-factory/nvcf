@@ -218,6 +218,7 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr d, CUdeviceptr s, size_t n)
 PROBE = r"""
 #define _GNU_SOURCE
 #include "gpushare.c"
+#include <sys/wait.h>
 
 extern unsigned char *stub_mem[];
 int stub_imp_read(CUdeviceptr va);
