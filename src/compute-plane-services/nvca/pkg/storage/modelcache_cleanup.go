@@ -541,7 +541,7 @@ func isModelCacheClaimRef(ref *corev1.ObjectReference) bool {
 // Cross-namespace NVMesh volumes share one backing volume between the primary
 // and every reader PV, and the policy flip below makes the CSI driver delete
 // that backing volume. A PV is therefore kept while any other PV that is not
-// Released references the same volume, and while an active storage request
+// Released, or any primary PV, references the same volume, and while an active storage request
 // serves from it.
 func (r *Reconciler) reclaimReleasedModelCachePVs(ctx context.Context, stList *nvcav1new.StorageRequestList) error {
 	log := logf.FromContext(ctx)
@@ -563,7 +563,12 @@ func (r *Reconciler) reclaimReleasedModelCachePVs(ctx context.Context, stList *n
 	}
 	for i := range pvs.Items {
 		pv := &pvs.Items[i]
-		if pv.Spec.CSI != nil && pv.Status.Phase != corev1.VolumeReleased {
+		if pv.Spec.CSI == nil {
+			continue
+		}
+		// A primary PV owns the shared volume in any phase: the primary pass
+		// decides when it goes, and only then can its readers be reclaimed.
+		if _, primary := pv.Labels[primaryPVLabelKey]; primary || pv.Status.Phase != corev1.VolumeReleased {
 			inUse.Insert(volumeHandleKey(pv.Spec.CSI.VolumeHandle))
 		}
 	}
