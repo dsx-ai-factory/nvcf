@@ -124,3 +124,68 @@ changes either:
 - Cite the exact build with every result. A result from another build does
   not validate this one.
 - In a bug fix, name the change that introduced the bug.
+
+## In-process shim changes
+
+These rules apply to code that runs inside the workload's own process:
+`docker/agent/gpushare` (`gpushare.c`, `nvsnap_ibv.c`,
+`nvsnap-gpu-suspend.c`) and anything else loaded with `LD_PRELOAD`. The shim
+shares the application's fd table, memory, threads and driver objects, so a
+mistake here corrupts the workload rather than failing a capture.
+
+### Ownership invariants
+
+Every shim change keeps these, as well as 1–7 above. Cite them by number.
+
+8. The shim touches only what it created. It never closes, `dup2`s over,
+   writes to or frees an fd, socket, buffer, allocation or driver object the
+   application created or can still reach.
+9. A number is not an identity. Before acting on a recorded fd, handle or
+   pointer, check that it still names the same object (for an fd, `st_dev`
+   and `st_ino`). The application may have closed it, and the kernel or
+   driver may have reused the number for something else.
+10. What the application has seen is the application's. Once it has polled a
+    completion or a call has returned to it, the buffer, work request and
+    result belong to the application. Restore never replays, reposts or
+    rewrites them; it replays only work the application posted and has not
+    yet seen complete.
+11. A failed step undoes only what it changed. When suspend, release or load
+    fails part way, roll back exactly the objects that step changed. Leave
+    the rest as the application had them, and allocate nothing new on a
+    full device.
+12. Bounded and non-blocking. No lock is held across a call into the
+    driver or the application unless it has a timeout. Fixed tables refuse
+    a new entry when full and never overwrite an old one.
+13. Interpose as little as possible. Wrapping a new symbol (`getenv`,
+    `close`, `dlopen` and the like) changes every process in every pod that
+    loads the shim. It needs a design note in `docs/design/GPUSHARE.md` and
+    its own adversarial review, and never arrives as the fix for a review
+    finding.
+
+### Hostile-application tests
+
+The host suite under `tests/gpushare/host` runs against stub drivers that
+behave the way we expect. A shim change also adds or extends cases where the
+application misbehaves in the way the change is exposed to:
+
+- closes an fd and gets the same number back for a socket or another device
+  before suspend or restore;
+- reuses a receive buffer immediately after polling its completion;
+- calls into the same API from a second thread during quiesce, suspend or
+  load;
+- releases a handle or mapping it created, then creates another that gets
+  the same value;
+- forks, or exits, while the shim holds a lock.
+
+Show each new case failing on the code before the change.
+
+### Fixing a review finding
+
+- Fix the finding with the narrowest change that closes it. If closing it
+  needs a new mechanism, a new interposed symbol or a change in what the shim
+  owns, stop: write the design note and get it reviewed first.
+- For shim code, the adversarial review (above) runs before the pull request
+  opens, with invariants 8–13 as the checklist, not after it.
+- One owner at a time for the shim. Parallel fixes to `gpushare.c` or
+  `nvsnap_ibv.c` on separate branches get one combined adversarial review
+  before any of them merges.
