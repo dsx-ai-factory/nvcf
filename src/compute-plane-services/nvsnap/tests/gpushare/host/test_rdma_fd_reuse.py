@@ -53,6 +53,8 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
   * NCCL's device file and the library's copy both replaced by sockets
     before quiesce: quiesce refuses (not the release after the fence),
     so NCCL's verbs calls are not held for good;
+  * the library's copies never take 0, 1 or 2 (a process that closed
+    them before "load" re-opens NCCL's devices);
   * end to end, nixl-pause in a vLLM worker refuses the reused number and
     passes with NCCL's files alone.
 
@@ -279,6 +281,21 @@ int main(int argc, char **argv)
     if (!live) return 4;
     int nccl = nccl_dev_fd(fds);
     if (nccl < 0) return 5;
+    if (!strcmp(c, "lowstdio")) {
+        /* "release", then the process closes 0, 1 and 2 (a daemonized
+         * worker), then "load" opens NCCL's device again: the library's
+         * copies of its files must not take those numbers. stdout is
+         * closed: the copy's number comes back in the exit status. */
+        int (*suspend)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_suspend");
+        int (*restore)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_restore");
+        char r[256];
+        if (!suspend || !restore || suspend(r, sizeof(r))) return 5;
+        close(0); close(1); close(2);
+        if (restore(r, sizeof(r))) return 7;
+        int v[MAX_FDS], k = fds(v, MAX_FDS), low = 0;
+        for (int i = 1; i < k && i < MAX_FDS; i += 2) low |= v[i] < 3;  /* copies at odd places */
+        return k < 2 ? 5 : low ? 40 : 0;
+    }
     int sock = -1;  /* sockreuse, pinsock: the app's socket */
     if (!strcmp(c, "reuse")) {
         close(nccl);  /* behind the library's back */
@@ -535,6 +552,14 @@ class RdmaFdReuse(unittest.TestCase):
         self.assertEqual((out["suspend_ok"], out["suspend_reused"], out["devices_after"]), ("0", "1", "1"), out)
         self.assertEqual(out["doomed"], "0", "NCCL's verbs calls are held for good: %s" % out)
         self.assertEqual(out["sock_live"], "1", "release closed the app's socket: %s" % out)
+
+    def test_copy_never_lands_on_stdio_numbers(self):
+        # A process that closed 0, 1 and 2 before "load": the library's
+        # copies of NCCL's files must not take one of them (the shim logs
+        # to 2, and the app may dup2 onto them). Exit 40: one did.
+        p = subprocess.run([os.path.join(self.tmp, "probe"), "lowstdio", self.shim, self.fake],
+                           capture_output=True, text=True, timeout=60, env=self.env)
+        self.assertEqual(p.returncode, 0, "exit %d (40: a copy on 0, 1 or 2)" % p.returncode)
 
     def test_close_device_never_closes_a_number_the_library_lost(self):
         # close_range, then the app's live sockets at the numbers the

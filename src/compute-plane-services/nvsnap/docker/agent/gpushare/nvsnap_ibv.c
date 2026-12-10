@@ -221,7 +221,9 @@ static void pin_files(struct vctx *c)
     int fd[2] = { c->real->cmd_fd, c->real->async_fd };
     for (int j = 0; j < 2; j++) {
         struct stat st = { 0 };
-        c->pin[j] = fd[j] < 0 ? -1 : fcntl(fd[j], F_DUPFD_CLOEXEC, 0);
+        /* Never 0, 1 or 2: in a process that closed them, a copy there
+         * would take the shim's log (stderr) and the app's dup2 onto them. */
+        c->pin[j] = fd[j] < 0 ? -1 : fcntl(fd[j], F_DUPFD_CLOEXEC, 3);
         if (c->pin[j] >= 0 && fstat(c->pin[j], &st)) close(c->pin[j]), c->pin[j] = -1;  /* just made: ours */
         if (fd[j] >= 0 && c->pin[j] < 0)
             logf_("%s: cannot hold a copy of file %d (%s): the capture checks will count it", c->dev.name, fd[j],
