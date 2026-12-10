@@ -283,8 +283,9 @@ It links only when all of these hold, and otherwise the pod downloads as before:
   recipe's init, so a weights-only sibling would start that pod without them. With no record, or another tree recorded,
   the sibling is not linked (`TestModelCacheDoesNotSeedARecipeFromASiblingMissingItsGeneratedFiles`). This rule
   governs only the sibling link: a generation of the key's own, harvested from its own recipe or fetched from a peer
-  that holds the same key (`Fetch`), still seeds the pod, and the recipe's init runs only when no such generation is
-  on the node;
+  that holds the same key (`Fetch`), still seeds the pod. The recipe's init runs when no such generation is on the
+  node, and also when the seed from one fails (`cmd/nvsnap-helper/modelcache.go`: a file that does not match the
+  manifest, or a download volume that is not empty, as on a restarted init);
 - the download writes no other volume a later container reads (no `--watch` volume): a seed would not produce it;
 - every sibling generation on the node holds the same content (`ContentDigest`: paths, types, sizes, sha256,
   link targets). A metadata-only download beside a full one leaves no way to tell which tree the pod's recipe

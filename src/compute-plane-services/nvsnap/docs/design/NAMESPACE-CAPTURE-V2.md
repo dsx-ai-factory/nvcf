@@ -840,7 +840,9 @@ cannot serve again.
   the restore's own pods, as v1's names follow pods: a counterpart that
   selects any pod the restore does not restore, has no selector, or lists
   an endpoint that is no pod of the restore refuses the restore, naming
-  it (`TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses`,
+  it. The check leaves out what is already going: a pod being deleted or
+  finished (`Succeeded`, `Failed`), and an endpoint marked terminating
+  (`ownEndpoints`) (`TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses`,
   `TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods`);
   and each captured cluster address moved to the
   counterpart's of its family in the restored pods' inet address map and
@@ -868,8 +870,10 @@ cannot serve again.
   another address that the restored names do not follow; a headless
   Service's names are the restore's own pods it selects at the restore,
   so a pod it selects later (a scale-up, an endpoint added by hand) is
-  not among them, and a restored client reaches only the restored pods
-  by that name.
+  not among them; and the names hold the restored pods' addresses at the
+  restore, so a restored pod that goes while a client of it still runs
+  leaves its address in the client's `/etc/hosts`, where a pod that later
+  gets that address is reached by the name.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:
