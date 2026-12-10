@@ -1133,3 +1133,36 @@ func TestNSClaimRecordEndsAClaimItCannotMark(t *testing.T) {
 		}
 	})
 }
+
+// A restore records the pods it made; verification reads only them. When
+// that write fails (a transient API error), a capture still being
+// verified is ended (restore-failed, captured again while attempts
+// remain): left verifying, it is never verified and refuses every other
+// namespace of the configuration until its own namespace ends. A complete
+// record is left complete: its later restores are not what verifies it.
+func TestNSRestoreEndsAVerificationWhoseRestoredPodsCannotBeRecorded(t *testing.T) {
+	for _, tc := range []struct{ state, want string }{
+		{criuGroupStateVerifying, criuGroupStateRestoreFailed},
+		{criuGroupStateComplete, criuGroupStateComplete},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-restored-pods-"+tc.state)
+			key := b.key()
+			b.record(t, key, true, map[string]string{"state": tc.state, "sourceNamespace": "sr-a", "captures": "1",
+				"startedAt": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)})
+			kc := b.c.a.kubeClient.(*fake.Clientset)
+			failed := false
+			kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if failed {
+					return false, nil, nil
+				}
+				failed = true
+				return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+			})
+			(&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0")
+			if d := b.get(t, key); d["state"] != tc.want {
+				t.Fatalf("record is %q after the restored pods could not be recorded, want %q: %v", d["state"], tc.want, d)
+			}
+		})
+	}
+}
