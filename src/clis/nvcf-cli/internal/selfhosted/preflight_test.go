@@ -1293,3 +1293,14 @@ func TestClusterValidatorRunCeiling_CountsEveryTerm(t *testing.T) {
 		assert.Equal(t, tc.count*time.Second, after-before, name)
 	}
 }
+
+func TestPreflightRoleNames(t *testing.T) {
+	for _, row := range []struct {
+		role Role
+		name string
+	}{
+		{RoleLocalOnly, "local-only"}, {RoleControlPlane, "control-plane"}, {RoleComputePlane, "compute-plane"}, {Role(99), "unknown"},
+	} {
+		assert.Equal(t, row.name, row.role.String())
+	}
+}

@@ -49,7 +49,7 @@ where the files column says.
 | `nvsnap.io/cache-uri` | `CacheURIAnnotation` (internal/webhook/cache_volume.go)<br>`cacheURIAnnotation` (internal/agent/modelvolume_controller.go) | Carries the cache identity (config hash, ordinal). |
 | `nvsnap.io/cache-volume` | `CacheVolumeAnnotation` (internal/webhook/cache_volume.go)<br>`cacheVolumeAnnotation` (internal/agent/modelvolume_controller.go) | Names the emptyDir volume holding the cache. |
 | `nvsnap.io/capture` | `CaptureLabel` (internal/webhook/mutate.go)<br>`DefaultCaptureLabel` (internal/rootfsonly/watcher.go)<br>`rootfsCaptureLabel` (internal/server/server.go) | Is the pod-label key the agent watches for capture candidates. |
-| `nvsnap.io/capture-hash` | `CMAnnotationHash` (internal/checkpointstore/cmregistry.go) | Is the full sha256 hex; annotations have a per-object 256KiB total cap so 64 chars is fine. |
+| `nvsnap.io/capture-hash` | `CMAnnotationHash` (internal/checkpointstore/cmregistry.go)<br>`writerHashAnnotation` (internal/checkpointstore/percapture_pvc.go) | Is the full sha256 hex; annotations have a per-object 256KiB total cap so 64 chars is fine. |
 | `nvsnap.io/capture-method` | `CaptureMethodAnnotation` (internal/webhook/criu_fallback.go) | Names how a pod of a CRIU cluster is captured when it is not by CRIU: "cachedir" for a fallback pod. |
 | `nvsnap.io/capture-settled` | inline: internal/capturehold/capturehold.go |  |
 | `nvsnap.io/checkpoint` | `railsAnnoCheckpoint` (internal/agent/rails_fetch.go) |  |
@@ -120,6 +120,7 @@ where the files column says.
 | `nvsnap.io/rails-serves` | `railsLabelServes` (internal/agent/rails_serve.go) | Names, on a serve pod, the node it serves. |
 | `nvsnap.io/rails-sources` | `railsAnnoSources` (internal/agent/rails_serve.go) | Lists, on a fetch pod, the nodes it reads from (railsLabelValue of each, comma-separated). |
 | `nvsnap.io/rails-wanted-until` | `railsAnnoWantedUntil` (internal/agent/rails_serve.go) | Keeps a serve pod until a fetcher that is waiting for it has created its fetch pod. |
+| `nvsnap.io/reclaim-pending` | `labelReclaimPending` (internal/checkpointstore/promoter_shared.go) | On a primary PV is the short hash of a delete that found it through a view and is waiting for the views to go: a later Delete finds the primary through it when no view is left. |
 | `nvsnap.io/restore-failure-threshold` | inline: internal/manifests/restore.go |  |
 | `nvsnap.io/restore-from` | `RestoreFromAnnotation` (internal/podtimings/podtimings.go)<br>`RestoreFromAnnotation` (internal/webhook/mutate.go) | Is the annotation key NVCA's Hook A stamps to tell NvSnap's restore webhook which checkpoint to inject. |
 | `nvsnap.io/restored` | inline: internal/webhook/criu_restore.go |  |
@@ -129,12 +130,13 @@ where the files column says.
 | `nvsnap.io/source-engine` | `LabelSourceEngine` (internal/checkpointstore/cmregistry.go) | Is the engine type ("vllm", "sglang", "trtllm", "nim"). |
 | `nvsnap.io/source-image-base` | `LabelSourceImageBase` (internal/checkpointstore/cmregistry.go) | Is the base image name (no registry, no tag, DNS-label-sanitized). |
 | `nvsnap.io/source-namespace` | `LabelSourceNamespace` (internal/checkpointstore/cmregistry.go) | Identifies the originating pod's namespace. |
-| `nvsnap.io/source-pv` | `SourcePVLabel` (internal/modelvolume/modelvolume.go) | On a read-only view names the primary it was minted from, so liveness and retirement work per generation. |
+| `nvsnap.io/source-pv` | `SourcePVLabel` (internal/modelvolume/modelvolume.go)<br>`labelSourcePV` (internal/checkpointstore/promoter_shared.go) | On a read-only view names the primary it was minted from (modelvolume.SourcePVLabel), so liveness and retirement work per generation and a checkpoint delete hands back exactly that primary. |
 | `nvsnap.io/target-node` | `TargetNodeAnnotation` (internal/webhook/mutate.go) | Overrides the auto-pin to manifest.CapturedOnNodes. |
 | `nvsnap.io/tenant` | `LabelTenant` (internal/fnstatus/fnstatus.go) |  |
 | `nvsnap.io/unused-volumes` | `unusedVolumesMeta` (internal/webhook/unused_volumes.go) | Carries a group record's UnusedVolumes to the placeholder patches, comma-separated. |
 | `nvsnap.io/v1alpha1` | inline: internal/server/server.go |  |
 | `nvsnap.io/volume-bytes` | `BytesAnnotation` (internal/modelvolume/modelvolume.go) | On a primary PV is the byte count of the tree it holds, measured at completion. |
+| `nvsnap.io/volume-handle-transform` | `annVolumeHandleTransform` (internal/checkpointstore/promoter_shared.go) | On a view names the volumeHandleTransforms entry that minted its handle from the primary's. |
 | `nvsnap.io/wait-for-cache` | `GateName` (internal/election/election.go) | Is the schedulingGates entry a follower carries until the capture for its hash is promoted. |
 
 ## Environment variables
@@ -217,6 +219,9 @@ binary.
 | `OTEL_TRACE_PARENT` |  | internal/tracing/tracing.go |
 | `OTEL_TRACE_STATE` |  | internal/tracing/tracing.go |
 | `POD_IP` | yes | cmd/agent/main.go |
+| `POD_NAME` | yes | cmd/agent/main.go |
+| `POD_NAMESPACE` | yes | cmd/agent/main.go |
+| `POD_UID` | yes | cmd/agent/main.go |
 
 ## Agent HTTP API
 
@@ -252,6 +257,7 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/v1/checkpoints/{id}/file` | GET | `readCheckpointFileHandler` |
 | `/v1/checkpoints/{id}/manifest` | GET | `checkpointManifestHandler`: Phase 5d.1: peer-fanout manifest endpoint. |
 | `/v1/checkpoints/{id}/ensure-local` | POST | `ensureLocalHandler`: Phase 5d.1: cascading fetch entrypoint. |
+| `/v1/rails/pod-serve/{id}` | POST | `railsPodServeHandler`: Rails over pods' own NICs: serve a checkpoint from a pod of its tenant scope on this node, for a fetch on another (rails_netns.go). |
 | `/debug/pprof/` | any | `pprof.Index`: Pprof — for diagnosing cascade throughput on the actual cluster. |
 | `/debug/pprof/cmdline` | any | `pprof.Cmdline` |
 | `/debug/pprof/profile` | any | `pprof.Profile` |

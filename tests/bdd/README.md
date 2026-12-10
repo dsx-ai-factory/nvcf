@@ -54,6 +54,39 @@ It checks rolling workloads and the upgrade receipt. It does not apply an
 upgrade, replace OnDelete pods, or qualify data preservation across an
 upgrade. Run it alongside the live upgrade rehearsal.
 
+TestAPIKeysUpgrade needs an installation that runs the release before
+multi-tenant API Keys Milestone 0 (M0). On an installation that is already
+upgraded it fails at its first check. The test upgrades the installation to M0
+itself, then checks that a key created before the upgrade still works and that
+new keys carry the account ID. Each run changes the installation, so reinstall
+the release before M0 before running it again.
+
+The upgrade runs `make -C deploy/stacks/self-managed install
+HELMFILE_ENV=$UPGRADE_ENV KUBECONFIG_FILE=$UPGRADE_KUBECONFIG`. The make target
+takes no kube context, so the test first checks that the kubeconfig's current
+context is `UPGRADE_CONTEXT`. Set `UPGRADE_APPLY_COMMAND` to replace the default
+command, for example while the M0 images are not published.
+
+Export these before the run. The harness exports `NVCF_CLI` and `REPO_ROOT`.
+
+| Variable | Meaning |
+|----------|---------|
+| `UPGRADE_CLI_CONFIG` | nvcf-cli config for the installation. |
+| `UPGRADE_KUBECONFIG`, `UPGRADE_CONTEXT` | Kubeconfig and context of the control-plane cluster. |
+| `UPGRADE_NCA_ID` | Account ID API Keys is configured with (`NVCF_NCA_ID`, default `nvcf-default`). |
+| `UPGRADE_ENV` | Helmfile environment, for the default upgrade. |
+| `UPGRADE_APPLY_COMMAND` | Optional. Replaces the default upgrade command. |
+
+The key migration waits 30 minutes by default and the test waits up to 45. On a
+test cluster, lower `APIKEYS_ACCOUNT_INDEX_MIGRATION_INITIAL_DELAY` for the
+upgrade. `helm`, `jq` and `kubectl` must be on the PATH.
+
+```sh
+unset BDD_CLEANUP_MODE
+cd tests/bdd
+go test -count=1 -run '^TestAPIKeysUpgrade$' -timeout 90m -v
+```
+
 Wiring tests use a fake CommandRunner and do not touch a cluster. Safe in
 CI; fast.
 
@@ -73,7 +106,7 @@ request message from `/echo`. The single-cluster LLM field-fidelity scenario
 deploys the in-repo `examples/function-samples/openai-compatible-sample`, which
 supports the `x_load_tester_echo` body control, and reads the forwarded request
 from its reply. It defaults to the released
-`nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:5.1.0`;
+`nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/nvcf-openai-compatible-sample:5.4.0`;
 set `SAMPLE_LLM_ECHO_IMAGE` to override it.
 The Vanity Gateway shadow sampling scenario deploys two LLM functions from the
 same image, so it must also honor the `LOAD_TESTER_DEFAULT_*` container
@@ -99,6 +132,11 @@ export SAMPLE_LLM_DECISIONS_IMAGE=nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/n
 
 Or push a tag and set `SAMPLE_LLM_DECISIONS_IMAGE` to it. The Vanity scenario
 needs two free 1x GPU instances.
+
+The Vanity Gateway streamed limit scenario runs the gateway image tag in
+`VANITY_GATEWAY_IMAGE_TAG`, because the pinned chart's default image predates
+the streamed limit. It defaults to a released gateway that has the limit. Set
+it to test a branch build imported into the cluster.
 
 Each `-run` argument is anchored with `^...$` so the live entry point
 runs without also matching its `...FeatureFileWiresToSteps` wiring
@@ -127,6 +165,7 @@ NGC_API_KEY=<key> SAMPLE_NGC_ORG=<org> SAMPLE_NGC_TEAM=<team> \
   SAMPLE_HELM_TASK_CHART_WITHOUT_RESOURCES=<chart-url-or-oci-reference> \
   SAMPLE_LLM_ECHO_IMAGE=<optional-image-reference> \
   SAMPLE_LLM_DECISIONS_IMAGE=<optional-image-reference-enables-decision-routes> \
+  VANITY_GATEWAY_IMAGE_TAG=<optional-tag> \
   go test -run '^TestSingleClusterHelmfile$' -timeout 90m -v
 
 # Full local installation, upgrade to an explicit candidate agent, and saturated

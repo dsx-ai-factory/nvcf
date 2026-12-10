@@ -51,7 +51,7 @@ never allocates GPU memory itself, as vLLM's engine core at TP > 1 does not;
 | Command | Who | What it does |
 | --- | --- | --- |
 | `quiesce` | all pids, before any release | Holds launches, copies, memsets and stream memory operations; drains the GPU; checks that everything shared can be released. |
-| `release` | all pids at once | Unmaps imported memory and multicast objects, unregisters host memory, saves the shim's cuMem allocations and the app's shared cuMem allocations to host memory or a chunk store, and frees them. |
+| `release` | all pids at once | Unmaps imported memory and multicast objects, unregisters host memory, saves the shim's cuMem allocations and the app's shared cuMem allocations to host memory or a chunk store, and frees them. Each process then logs what it leaves to the driver checkpoint (`left to driver:`, `log_left_to_driver` in `docker/agent/gpushare/gpushare.c`): the app's cuMem mappings it did not save (a count and their mapped MiB, so one allocation mapped twice counts twice), by reason (`offset`, `multi`, `valloc`, `retained`, `host`, `numa-unmapped`), stream-ordered pool and graph memory, and its mappings of `/dev/nvidia*` files. |
 | *(driver)* | | `cuCheckpointProcessLock` / `Checkpoint`, in parallel. |
 | `load` | all pids at once, after restore | Re-creates the saved allocations at the same addresses, with the same properties and access. |
 | `remap` | each pid | Re-imports peers' memory and rebuilds multicast objects. |
@@ -427,6 +427,31 @@ at `libnvsnap_ibv.so` from the node bundle. A value the pod sets itself in
 annotation `"true"`. A container that mounts anything but the selected node
 bundle at `/nvsnap` gets no path: a library that is not there would turn
 NCCL's RDMA off (`gpusharePatches`).
+NCCL reads `NCCL_IBVERBS_LIB` from 2.30.7. An older NCCL dlopens
+`libibverbs.so`, then `libibverbs.so.1`, by name; the preload library sends
+that dlopen to the library the variable names, when it is a path to
+`libnvsnap_ibv.so`, as the webhook sets it (`gpushare.c`, `ibv_redirect`). A bare
+name is left alone: it would be searched from the preload library's `RUNPATH`, not
+NCCL's.
+
+- Only NCCL's call: one from code in an object that defines
+  `ncclGetVersion`, loading locally. `libnvsnap_ibv.so` exports only the verbs
+  NCCL looks up, so any other user (PyTorch's TensorPipe looks up
+  `ibv_create_srq`) keeps the system's verbs, and so does the library's own
+  dlopen of them. A global load would hand its verbs to every library loaded
+  after it, so it is left alone too.
+- When the library cannot be loaded, or the real verbs cannot be loaded from
+  the library's own search path (a copy only NCCL's `RUNPATH` finds), the call
+  goes on as NCCL made it: NCCL runs on the system's verbs and `quiesce`
+  refuses the capture, as without the redirect.
+- Every other dlopen goes on to glibc's as a tail call, so glibc still
+  searches its caller's `RUNPATH` (`scripts/check-gpushare-tailcall.sh`).
+- A library linked against `libibverbs` (`DT_NEEDED`: UCX's `libuct_ib`, an
+  NCCL net plugin) is loaded by `ld.so`, not by `dlopen`, and keeps the
+  system's verbs. Its device files are its own, never NCCL's, so the UCX
+  release and `libnvsnap_ibv` never close the same file; whatever it still
+  holds makes `quiesce` refuse.
+
 The workload keeps its transport: NCCL still runs over RDMA. NCCL then loads its verbs from that
 library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
 

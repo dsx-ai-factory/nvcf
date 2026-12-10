@@ -21,6 +21,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/format"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/internal/journalfs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/record"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
@@ -43,7 +44,7 @@ type fileIdentity struct {
 // at once, and recorded in spool order; intake returns once every segment
 // it started is recorded.
 func (u *Uploader) intake(ctx context.Context, final bool) error {
-	scan, err := segment.ScanDir(u.cfg.SourceDir, u.cfg.Prefixes())
+	scan, err := segment.ScanFamilies(u.cfg.SourceDir, u.families())
 	if err != nil {
 		return fmt.Errorf("scan the spool: %w", err)
 	}
@@ -254,14 +255,14 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		return u.quarantineSegment(seg.ID, item.Index, result.Quarantine, item.Path)
 	case len(outputs) == 0:
 		span.SetAttributes(attrStatus("empty"))
-		return u.store.MarkEmpty(seg.ID)
+		return u.recorded(u.store.MarkEmpty(seg.ID), result)
 	}
 	span.SetAttributes(attrStatus("prepared"))
 	transports := make(map[string]journal.Transport, len(outputs))
 	for _, output := range outputs {
 		transports[laneOf(output.Destination)] = journal.Transport{Path: output.Path, SHA256: output.SHA256, Rows: output.Rows, Bytes: output.Bytes, Policy: u.prepPolicy}
 	}
-	if err := u.store.MarkPrepared(seg.ID, u.name, transports); err != nil {
+	if err := u.recorded(u.store.MarkPrepared(seg.ID, u.name, transports), result); err != nil {
 		return err
 	}
 	u.point(PointPrepared)
@@ -270,6 +271,30 @@ func (u *Uploader) finishPrepare(job *prepareJob) error {
 		backlog.notePrepared()
 	}
 	return nil
+}
+
+// recorded finishes the journal transition that err is the result of. Once
+// the transition took effect, the segment's media is reported, even when
+// only its directory sync failed (journalfs.ErrNotSynced: the record is in
+// place and the segment is not prepared again); err is returned as is.
+func (u *Uploader) recorded(err error, result transform.Result) error {
+	if err == nil || errors.Is(err, journalfs.ErrNotSynced) {
+		u.mediaRecorded(result)
+	}
+	return err
+}
+
+// mediaRecorded reports the segment's media decisions and runs each decided
+// record's Done once the journal has recorded the segment as prepared or
+// empty, so a failed journal write or a quarantine never counts a record
+// and a retry counts it once.
+func (u *Uploader) mediaRecorded(result transform.Result) {
+	if u.ext.MediaDecisions != nil && len(result.MediaDecisions) > 0 {
+		u.ext.MediaDecisions(result.MediaDecisions)
+	}
+	for _, done := range result.MediaDone {
+		done()
+	}
 }
 
 // recordSchemaVersion is the version of what the core hands a format writer
@@ -331,12 +356,16 @@ func recordPolicy(cfg transform.Config, factory format.Factory) (string, error) 
 // keeps its transports in quarantine: they are the only copy, and sending
 // them would apply settings they were not prepared for.
 //
-// It runs at startup and again on every pass: a segment with a destination
-// in a batch that may have landed waits, its unsent destinations held from
-// batching, until that batch is done, and is then prepared again.
-func (u *Uploader) reprepareStale() error {
+// It runs at startup, on every pass and during drain intake. A segment
+// with a destination in a batch that may have landed waits, its unsent
+// destinations held from batching, until that batch is done, and is then
+// prepared again.
+func (u *Uploader) reprepareStale(ctx context.Context) error {
 	var errs []error
 	for _, b := range u.store.Batches() {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		if b.State != journal.StateRetryWait || b.Receipt != nil || b.MayHaveLanded || b.Backend != u.name || !u.holdsStale(b) {
 			continue
 		}
@@ -346,23 +375,27 @@ func (u *Uploader) reprepareStale() error {
 	}
 	discarded := 0
 	for _, seg := range u.store.Segments() {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 		if seg.State != journal.StatePrepared || seg.Backend != u.name {
 			continue
 		}
-		stale, batched, confirmed := false, false, 0
+		stale, confirmed := false, 0
 		for _, dest := range seg.Destinations {
 			stale = stale || dest.Transport.Policy != u.prepPolicy
 			if dest.State == journal.StateConfirmed {
 				// Its batch is finished, or gone when it was fenced.
 				confirmed++
-				continue
 			}
-			batched = batched || dest.BatchID != "" || dest.State != journal.StatePrepared
 		}
-		if !stale || batched {
+		if !stale || reprepareBlocked(seg) {
 			continue
 		}
-		same, err := sameSource(filepath.Join(u.cfg.SourceDir, seg.Name), seg)
+		same, err := sameSource(ctx, filepath.Join(u.cfg.SourceDir, seg.Name), seg)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(append(errs, ctxErr)...)
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("check the source of a stale transport: %w", err))
 			continue
@@ -388,11 +421,25 @@ func (u *Uploader) reprepareStale() error {
 	return errors.Join(errs...)
 }
 
+// Reprepare resets the whole segment, so every unfinished destination must
+// be prepared and outside a batch before any stale transport can be replaced.
+func reprepareBlocked(seg journal.Segment) bool {
+	for _, dest := range seg.Destinations {
+		if dest.State != journal.StateConfirmed && (dest.BatchID != "" || dest.State != journal.StatePrepared) {
+			return true
+		}
+	}
+	return false
+}
+
 // sameSource reports whether path still holds the segment's content: the
 // same size and modification time, as cleanup checks, or else the same
 // sha256. A missing file, one that is not a regular file, or other content
 // under the name is not the source.
-func sameSource(path string, seg journal.Segment) (bool, error) {
+func sameSource(ctx context.Context, path string, seg journal.Segment) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
@@ -412,7 +459,10 @@ func sameSource(path string, seg journal.Segment) (bool, error) {
 	}
 	defer file.Close()
 	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
+	if _, err := io.Copy(contextWriter{ctx: ctx, w: hash}, file); err != nil {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	return hex.EncodeToString(hash.Sum(nil)) == seg.SHA256, nil

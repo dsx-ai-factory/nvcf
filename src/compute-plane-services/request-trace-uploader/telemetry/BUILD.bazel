@@ -25,6 +25,8 @@ go_test(
         "export_path_test.go",
         "imports_test.go",
         "receiver_test.go",
+        "register_internal_test.go",
+        "register_test.go",
         "safe_test.go",
         "suppression_test.go",
         "telemetry_test.go",

@@ -169,10 +169,6 @@ call_agent_api() {
     # token.
     local namespace="${5:-$NAMESPACE}"
 
-    # Empty unless the chart was installed with agent.auth.enabled; without it
-    # every call here returns "unauthorized" under --auth-mode=required.
-    nvsnap_agent_auth_args "$namespace"
-
     # Start port-forward in background (redirect output to avoid contaminating API response)
     kubectl port-forward -n "$namespace" "$agent_pod" "${AGENT_PORT}:${AGENT_PORT}" >/dev/null 2>&1 &
     local pf_pid=$!
@@ -196,16 +192,18 @@ call_agent_api() {
         return 1
     fi
     
-    # Make the API call (10 min timeout for large checkpoints like 70B)
+    # Make the API call (10 min timeout for large checkpoints like 70B).
+    # The token config is empty unless the chart was installed with
+    # agent.auth.enabled; without it every call here returns "unauthorized"
+    # under --auth-mode=required. curl reads it on stdin, never from its
+    # command line or a variable here, where set -x would print it.
     local max_time="${CHECKPOINT_TIMEOUT:-600}"
     if [[ -n "$data" ]]; then
-        curl -s --max-time "$max_time" -X "$method" "http://localhost:${AGENT_PORT}${endpoint}" \
-            "${NVSNAP_AUTH_ARGS[@]}" \
+        nvsnap_agent_curl_config "$namespace" | curl -s -K - --max-time "$max_time" -X "$method" "http://localhost:${AGENT_PORT}${endpoint}" \
             -H "Content-Type: application/json" \
             -d "$data"
     else
-        curl -s --max-time "$max_time" -X "$method" "http://localhost:${AGENT_PORT}${endpoint}" \
-            "${NVSNAP_AUTH_ARGS[@]}"
+        nvsnap_agent_curl_config "$namespace" | curl -s -K - --max-time "$max_time" -X "$method" "http://localhost:${AGENT_PORT}${endpoint}"
     fi
     
     # Cleanup

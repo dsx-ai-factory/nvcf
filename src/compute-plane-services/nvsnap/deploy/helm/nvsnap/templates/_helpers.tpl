@@ -238,3 +238,15 @@ imagePullSecrets:
 {{- define "nvsnap.agent.modelCachePath" -}}
 {{- include "nvsnap.agent.dataPath" (dict "path" (.Values.agent.nodeModelCache | default dict).root "sub" "model-cache" "key" "agent.nodeModelCache.root" "ctx" .) -}}
 {{- end }}
+
+{{/*
+"true" when rails copies run over the NICs pods already hold
+(internal/agent/rails_netns.go): always, wherever they can, that is rails
+on, device-plugin NICs (nicMode=resource) and an agent in the host PID
+namespace, which enters pods' network namespaces by their processes.
+Otherwise empty, and copies use the rails pods. There is no switch.
+*/}}
+{{- define "nvsnap.rails.podNICs" -}}
+{{- $r := .Values.agent.rails -}}
+{{- if and $r.enabled (eq ($r.nicMode | default "claim") "resource") .Values.agent.hostPID -}}true{{- end -}}
+{{- end -}}

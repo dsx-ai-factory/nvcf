@@ -53,8 +53,8 @@ CI and docs:
 
 - `test-helm-chart.sh`: chart smoke tests (the `nvsnap chart` workflow).
 - `check-gpushare-build.sh`: compiles gpushare with warnings as errors (the
-  `nvsnap gpushare` workflow) and runs `check-gpushare-entry.sh` on the
-  library.
+  `nvsnap gpushare` workflow) and runs `check-gpushare-entry.sh` and
+  `check-gpushare-tailcall.sh` on the library.
 - `check-mermaid.sh`: renders the Mermaid blocks of given Markdown files.
 - `grafana-dashboard-history.py`: generates the chart's history dashboard
   JSON.
