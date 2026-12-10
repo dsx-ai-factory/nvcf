@@ -266,7 +266,7 @@ func TestLinkJudgesTheTreeAgainForTheLinkingKey(t *testing.T) {
 		s := &Store{Root: t.TempDir()}
 		harvest(t, s, "kfe", unjudged(t))
 		sgen, sm, _ := s.Latest("kfe")
-		if _, err := s.Link("kworker", sgen, sm, Limits{VariesByPod: true}); !errors.Is(err, ErrVariesByPod) {
+		if _, err := s.Link("kworker", sgen, sm, Limits{Sharing: Sharing{VariesByPod: true}}); !errors.Is(err, ErrVariesByPod) {
 			t.Fatalf("link = %v, want ErrVariesByPod", err)
 		}
 		noAttempt(t, s, "kworker")
@@ -290,9 +290,13 @@ func TestLinkJudgesTheTreeAgainForTheLinkingKey(t *testing.T) {
 	})
 	t.Run("a complete tree is linked and recorded complete", func(t *testing.T) {
 		s := &Store{Root: t.TempDir()}
-		harvest(t, s, "kfe", modelTree(t))
+		// Indexed: for a key that varies by pod, only an index proves a
+		// tree has every shard.
+		src := modelTree(t)
+		must(t, os.WriteFile(filepath.Join(src, "m/model.safetensors.index.json"), []byte(`{"weight_map":{"a":"weights/w-0001.safetensors"}}`), 0o644))
+		harvest(t, s, "kfe", src)
 		sgen, sm, _ := s.Latest("kfe")
-		gen, err := s.Link("kworker", sgen, sm, Limits{VariesByPod: true, CompleteOnly: true})
+		gen, err := s.Link("kworker", sgen, sm, Limits{Sharing: Sharing{VariesByPod: true}, CompleteOnly: true})
 		must(t, err)
 		m, err := ReadManifest(gen)
 		must(t, err)

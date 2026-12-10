@@ -90,12 +90,12 @@ type flight struct {
 	uid           types.UID
 	role          string
 	vol           string
-	// variesByPod: the pod's download reads its identity
-	// (webhook.ModelCacheDownload.VariesByPod).
-	variesByPod bool
-	src         *liveSource // what this node serves for the key, when this pod's volume is it
-	cancel      context.CancelFunc
-	finalized   bool // finalize started (it runs once, in the background)
+	// sharing: what the completeness rule knows of the pod's download
+	// (webhook.ModelCacheDownload.Sharing).
+	sharing   modelcache.Sharing
+	src       *liveSource // what this node serves for the key, when this pod's volume is it
+	cancel    context.CancelFunc
+	finalized bool // finalize started (it runs once, in the background)
 	// tree and treeAt: once a stream is done, the fingerprint of the tree
 	// the agent wrote and checked, and when; the node harvests that tree
 	// as it would a download's.
@@ -167,7 +167,7 @@ func (c *nodeModelCache) flightPod(ctx context.Context, pod *corev1.Pod, d webho
 		c.becomeHolder(ctx, d.Key, identity, pod.UID, vol, nil, log)
 		return true
 	}
-	c.becomeFollower(ctx, d.Key, identity, pod.UID, vol, holder, d.VariesByPod, log)
+	c.becomeFollower(ctx, d.Key, identity, pod.UID, vol, holder, d.Sharing(), log)
 	return true
 }
 
@@ -545,7 +545,7 @@ func (c *nodeModelCache) clientFor(key, source string) liveClient {
 	return &httpLiveClient{c: c, node: node, uid: uid, key: key}
 }
 
-func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity string, uid types.UID, vol, holder string, variesByPod bool, log logrus.FieldLogger) {
+func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity string, uid types.UID, vol, holder string, sharing modelcache.Sharing, log logrus.FieldLogger) {
 	keyDir := c.store.KeyDir(key)
 	stopHB := c.heartbeatFile(key, modelcache.StreamingFileOf(string(uid)))
 	if err := modelcache.WritePlan(keyDir, string(uid), modelcache.PlanWait); err != nil {
@@ -554,7 +554,7 @@ func (c *nodeModelCache) becomeFollower(ctx context.Context, key, identity strin
 		return
 	}
 	fctx, cancel := context.WithCancel(ctx)
-	f := &flight{key: key, identity: identity, uid: uid, role: roleFollower, vol: vol, cancel: cancel, variesByPod: variesByPod}
+	f := &flight{key: key, identity: identity, uid: uid, role: roleFollower, vol: vol, cancel: cancel, sharing: sharing}
 	c.mu.Lock()
 	if c.liveSources[key] == nil {
 		// This pod's volume is a relay for later streaming pods.
@@ -662,7 +662,7 @@ func (c *nodeModelCache) streamed(f *flight, s *streamer, start time.Time, log l
 		log.Warn("model cache: single flight: a stream ended with no final manifest; the pod downloads")
 		return false
 	}
-	if _, err := modelcache.Shareable(s.final.Entries, modelcache.ReadUnder(f.vol), f.variesByPod); err != nil {
+	if _, err := modelcache.Shareable(s.final.Entries, modelcache.ReadUnder(f.vol), f.sharing); err != nil {
 		log.WithError(err).Warn("model cache: single flight: the streamed tree is not complete; the pod downloads")
 		return false
 	}

@@ -243,6 +243,15 @@ type ModelCacheDownload struct {
 	// of the key. The cache then shares only a tree the completeness rule
 	// proves complete (docs/design/node-model-cache.md).
 	VariesByPod bool
+	// ModelDir is the directory, relative to the volume, the key's
+	// ShareKey says the model lies in (modelid.Result.ModelDir); "" when
+	// it names none.
+	ModelDir string
+}
+
+// Sharing is what the completeness rule knows of d's download.
+func (d ModelCacheDownload) Sharing() modelcache.Sharing {
+	return modelcache.Sharing{VariesByPod: d.VariesByPod, ModelDir: d.ModelDir}
 }
 
 // modelCachePrefix starts a wrapped init's command.
@@ -305,7 +314,7 @@ func ResolveModelCacheDownload(ctx context.Context, tenants TenantScoper, pod *c
 	d.Key = modelcache.Key(scope, res.ShareKey(), init.Image, recipe)
 	d.Family = modelcache.Family(scope, res.ShareKey())
 	d.ShareKey, d.Landing, d.InitIndex, d.Download, d.Watch, d.Wrapped = res.ShareKey(), land, idx, containerArgv(&init), watch, wrapped
-	d.VariesByPod = varies
+	d.VariesByPod, d.ModelDir = varies, res.ModelDir()
 	return d, true
 }
 

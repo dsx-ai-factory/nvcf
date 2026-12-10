@@ -86,6 +86,13 @@ func isWeight(name string) bool {
 // the bytes of a file entry (an index); its errors make the tree
 // Incomplete. An Incomplete verdict comes with an error that says why.
 func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
+	v, _, err := judge(entries, read)
+	return v, err
+}
+
+// judge is Judge, and also returns the paths of the indexes a Complete
+// verdict rests on (none when it rests on unindexed safetensors files).
+func judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, []string, error) {
 	byPath := make(map[string]Entry, len(entries))
 	for _, e := range entries {
 		byPath[e.Path] = e
@@ -129,7 +136,7 @@ func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
 		case strings.HasSuffix(name, ShardSuffix):
 			f, ok := resolve(e.Path)
 			if !ok || f.Type != TypeFile || f.Size <= 0 {
-				return Incomplete, fmt.Errorf("%w: %s is missing or empty", ErrIncomplete, e.Path)
+				return Incomplete, nil, fmt.Errorf("%w: %s is missing or empty", ErrIncomplete, e.Path)
 			}
 			shards++
 		}
@@ -141,7 +148,7 @@ func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
 		}
 		b, err := read(f)
 		if err != nil {
-			return Incomplete, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
+			return Incomplete, nil, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
 		}
 		var doc struct {
 			WeightMap map[string]string `json:"weight_map"`
@@ -154,27 +161,27 @@ func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
 		// A model config without any weight file: a metadata-only copy
 		// of an unsharded model, whose one weight file no index names.
 		if config != "" && weights == 0 {
-			return Incomplete, fmt.Errorf("%w: %s and no weight file", ErrIncomplete, config)
+			return Incomplete, nil, fmt.Errorf("%w: %s and no weight file", ErrIncomplete, config)
 		}
-		return Unjudged, nil
+		return Unjudged, nil, nil
 	}
 	for _, ix := range indexes {
 		f, ok := resolve(ix.Path)
 		if !ok || f.Type != TypeFile {
-			return Incomplete, fmt.Errorf("%w: index %s is not a file in the tree", ErrIncomplete, ix.Path)
+			return Incomplete, nil, fmt.Errorf("%w: index %s is not a file in the tree", ErrIncomplete, ix.Path)
 		}
 		b, err := read(f)
 		if err != nil {
-			return Incomplete, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
+			return Incomplete, nil, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
 		}
 		var doc struct {
 			WeightMap map[string]string `json:"weight_map"`
 		}
 		if err := json.Unmarshal(b, &doc); err != nil {
-			return Incomplete, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
+			return Incomplete, nil, fmt.Errorf("%w: index %s: %w", ErrIncomplete, ix.Path, err)
 		}
 		if len(doc.WeightMap) == 0 {
-			return Incomplete, fmt.Errorf("%w: index %s names no shard", ErrIncomplete, ix.Path)
+			return Incomplete, nil, fmt.Errorf("%w: index %s names no shard", ErrIncomplete, ix.Path)
 		}
 		// Shard names are relative to the index's own directory.
 		dir := path.Dir(ix.Path)
@@ -186,15 +193,19 @@ func Judge(entries []Entry, read func(Entry) ([]byte, error)) (Verdict, error) {
 			seen[shard] = true
 			rel := path.Join(dir, shard)
 			if shard == "" || path.IsAbs(shard) || !validRel(rel) {
-				return Incomplete, fmt.Errorf("%w: index %s names %q", ErrIncomplete, ix.Path, shard)
+				return Incomplete, nil, fmt.Errorf("%w: index %s names %q", ErrIncomplete, ix.Path, shard)
 			}
 			s, ok := resolve(rel)
 			if !ok || s.Type != TypeFile || s.Size <= 0 {
-				return Incomplete, fmt.Errorf("%w: index %s names %s, which is missing or empty", ErrIncomplete, ix.Path, rel)
+				return Incomplete, nil, fmt.Errorf("%w: index %s names %s, which is missing or empty", ErrIncomplete, ix.Path, rel)
 			}
 		}
 	}
-	return Complete, nil
+	paths := make([]string, len(indexes))
+	for i, ix := range indexes {
+		paths[i] = ix.Path
+	}
+	return Complete, paths, nil
 }
 
 // ReadUnder returns a reader for Judge of the tree at root: it opens an
@@ -227,38 +238,91 @@ func ReadUnder(root string) func(Entry) ([]byte, error) {
 	}
 }
 
-// Shareable reports whether a tree may be kept, served or streamed to
-// another pod of its key: the rule finds it complete, or cannot judge it
-// and the download does not vary by pod. The error says why not.
-func Shareable(entries []Entry, read func(Entry) ([]byte, error), variesByPod bool) (Verdict, error) {
-	v, err := Judge(entries, read)
+// Sharing is what the completeness rule knows of a key's download when it
+// judges a tree for another pod of the key.
+type Sharing struct {
+	// VariesByPod: the download can write another tree for another pod of
+	// the key (it reads the pod's identity).
+	VariesByPod bool
+	// ModelDir, when the key's ShareKey names one, is the directory,
+	// relative to the download volume, the model lies in
+	// (modelid.Result.ModelDir): the NGC CLI writes <name>_v<version>.
+	ModelDir string
+}
+
+// Shareable reports whether a tree may be kept, served, fetched, linked
+// or streamed to another pod of its key. The error says why not.
+//
+// For a download that does not vary by pod, every pod of the key writes
+// the same tree: the rule must not find it incomplete.
+//
+// For one that varies by pod, one pod's tree says what another pod needs
+// only when an index names every shard the model has: the rule must find
+// it complete by at least one index. A tree complete with no index (a
+// per-rank subset, a metadata-only download that kept one weight file)
+// counts as unjudged. And when sh names the model's directory, every
+// model file (weights, indexes, model configs) lies in it: a tree with
+// the model elsewhere is another artifact's download (a ModelExpress
+// target replica's).
+func Shareable(entries []Entry, read func(Entry) ([]byte, error), sh Sharing) (Verdict, error) {
+	v, indexes, err := judge(entries, read)
 	switch {
 	case v == Incomplete:
 		return v, err
-	case v == Unjudged && variesByPod:
+	case !sh.VariesByPod:
+		return v, nil
+	case v == Unjudged:
 		return v, ErrVariesByPod
+	case len(indexes) == 0:
+		return Unjudged, fmt.Errorf("%w: no index names the shards", ErrVariesByPod)
+	}
+	if sh.ModelDir != "" {
+		if err := inModelDir(entries, sh.ModelDir); err != nil {
+			return Unjudged, err
+		}
 	}
 	return v, nil
 }
 
+// inModelDir reports, as an ErrVariesByPod error, a model file of the
+// tree that is not in dir, or dir missing.
+func inModelDir(entries []Entry, dir string) error {
+	found := false
+	for _, e := range entries {
+		if e.Path == dir && e.Type == TypeDir {
+			found = true
+		}
+		name := strings.ToLower(path.Base(e.Path))
+		model := isWeight(name) || name == ConfigName || strings.HasSuffix(name, ".index.json")
+		if model && !strings.HasPrefix(e.Path, dir+"/") {
+			return fmt.Errorf("%w: %s is not in the model directory %s", ErrVariesByPod, e.Path, dir)
+		}
+	}
+	if !found {
+		return fmt.Errorf("%w: no model directory %s", ErrVariesByPod, dir)
+	}
+	return nil
+}
+
 // stamp judges the tree at root, whose manifest is m, and records the
 // verdict in m; a tree that may not be shared is an error.
-func stamp(m *Manifest, root string, variesByPod bool) error {
-	v, err := Shareable(m.Entries, ReadUnder(root), variesByPod)
+func stamp(m *Manifest, root string, sh Sharing) error {
+	v, err := Shareable(m.Entries, ReadUnder(root), sh)
 	if err != nil {
 		return err
 	}
-	m.Complete, m.Unjudged = v == Complete, v == Unjudged
+	m.Complete, m.Unjudged, m.Rule = v == Complete, v == Unjudged, RuleVersion
 	return nil
 }
 
 // Restamp judges a generation of key built before the completeness rule
-// (its manifest records no verdict) and, when the rule lets its tree be
+// (its manifest records no verdict), or judged by an earlier version of
+// it (Manifest.Rule below RuleVersion), and, when the rule lets its tree be
 // shared, records the verdict, so a node's copies from an earlier version
 // are not all downloaded again at once. The manifest is replaced whole (a
 // temporary file renamed over it); the tree is not touched. It reports
 // whether the generation is servable afterwards.
-func (s *Store) Restamp(gen string, variesByPod bool) (bool, error) {
+func (s *Store) Restamp(gen string, sh Sharing) (bool, error) {
 	m, err := ReadManifest(gen)
 	if err != nil {
 		return false, err
@@ -266,10 +330,12 @@ func (s *Store) Restamp(gen string, variesByPod bool) (bool, error) {
 	if m.Servable() {
 		return true, nil
 	}
-	if m.Complete || m.Unjudged {
+	if (m.Complete || m.Unjudged) && m.Rule >= RuleVersion {
 		return false, nil
 	}
-	if err := stamp(&m, filepath.Join(gen, TreeDir), variesByPod); err != nil {
+	// No verdict, or one an earlier rule gave: judged again whole.
+	m.Complete, m.Unjudged = false, false
+	if err := stamp(&m, filepath.Join(gen, TreeDir), sh); err != nil {
 		return false, err
 	}
 	b, err := json.Marshal(m)

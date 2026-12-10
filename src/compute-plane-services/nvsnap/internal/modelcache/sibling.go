@@ -124,7 +124,7 @@ func WorldReadable(m Manifest) bool {
 // file must be the regular file of the size its entry records; content is
 // checked by every seed (Seed hashes each file as it copies). Directories
 // and symlinks are made anew. The sibling's verdict is not taken: the
-// linked tree is judged again for key (lim.VariesByPod), and with
+// linked tree is judged again for key (lim.Sharing), and with
 // lim.CompleteOnly only a tree the rule proves complete is published
 // (ErrIncomplete, ErrVariesByPod otherwise). The generation is marked
 // Linked: its owners are the sibling's, so a seed serves it only where it
@@ -156,7 +156,7 @@ func (s *Store) Link(key, gen string, m Manifest, lim Limits) (string, error) {
 		}
 	}
 	m.Complete, m.Unjudged, m.Linked = false, false, true
-	if err := stamp(&m, dst, lim.VariesByPod); err != nil {
+	if err := stamp(&m, dst, lim.Sharing); err != nil {
 		a.abort()
 		return "", err
 	}

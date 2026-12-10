@@ -72,16 +72,17 @@ func cachedWorker(t *testing.T, n *mcNode, kube *fake.Clientset, name string, ui
 }
 
 // modelFiles is a sharded model the completeness rule proves complete
-// (its index names its one shard, which is there). The worker's download
+// (its index names its one shard, which is there), where the NGC CLI
+// writes the fixture's artifact (org/team/model:1 in model_v1). The worker's download
 // varies by pod (NODE_NAME), so only such a tree is kept for its key, and
 // only such a tree is linked to a key whose download has not run.
 var modelFiles = map[string]string{
-	"model/config.json":                      "{}",
-	"model/model.safetensors.index.json":     `{"weight_map":{"a":"model-00001-of-00001.safetensors"}}`,
-	"model/model-00001-of-00001.safetensors": "weights",
+	"model_v1/config.json":                      "{}",
+	"model_v1/model.safetensors.index.json":     `{"weight_map":{"a":"model-00001-of-00001.safetensors"}}`,
+	"model_v1/model-00001-of-00001.safetensors": "weights",
 }
 
-const modelShard = "model/model-00001-of-00001.safetensors"
+const modelShard = "model_v1/model-00001-of-00001.safetensors"
 
 func modelBytes() (n int) {
 	for _, b := range modelFiles {
@@ -324,7 +325,7 @@ func TestModelCacheDoesNotLinkADownloadWithOtherOwnersOrModes(t *testing.T) {
 	fe := initDone(frontendCachePod(t, "fe", "a", "ufe"), 0)
 	addPod(t, kube, fe)
 	a.downloaded(t, fe, modelFiles)
-	if err := os.Chmod(filepath.Join(a.c.podsRoot, "ufe", "volumes", "kubernetes.io~empty-dir", "ngc-models", "model/config.json"), 0o600); err != nil {
+	if err := os.Chmod(filepath.Join(a.c.podsRoot, "ufe", "volumes", "kubernetes.io~empty-dir", "ngc-models", "model_v1/config.json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	a.downloaded(t, fe, nil) // report the tree as it is now

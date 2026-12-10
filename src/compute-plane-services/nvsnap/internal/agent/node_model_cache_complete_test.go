@@ -320,7 +320,8 @@ func TestSingleFlightFollowersOfAMetadataOnlyHolderFallBackWhenTheDownloadVaries
 }
 
 // The regression: for a key whose download varies by pod, a follower of a
-// holder that downloaded every shard streams the tree and gets the done
+// holder that downloaded every shard, in the directory the NGC CLI writes
+// the key's artifact to, streams the tree and gets the done
 // marker, so the model is downloaded from the registry once, not once per
 // pod.
 func TestSingleFlightFollowersOfACompleteHolderStreamWhenTheDownloadVariesByPod(t *testing.T) {
@@ -335,13 +336,13 @@ func TestSingleFlightFollowersOfACompleteHolderStreamWhenTheDownloadVariesByPod(
 	if a.plan(pa) != modelcache.PlanDownload || b.plan(pb) != modelcache.PlanWait {
 		t.Fatalf("plans %q %q; want download, wait", a.plan(pa), b.plan(pb))
 	}
-	a.downloadedLive(t, pa, fullTree())
+	a.downloadedLive(t, pa, under("model_v1", fullTree()))
 	a.signal(t, pa)
 	mcEventually(t, "b done", func() bool {
 		tickAll(a, b)
 		return b.marker(pb, modelcache.DoneFile(string(pb.UID)))
 	})
-	assertTree(t, b.volume(pb, "ngc-models"), fullTree())
+	assertTree(t, b.volume(pb, "ngc-models"), under("model_v1", fullTree()))
 }
 
 // A generation built before the completeness rule records no verdict: it
@@ -569,7 +570,7 @@ func TestModelCacheRestampsACopyFromBeforeTheRuleByItsVerdict(t *testing.T) {
 	}{
 		{"unjudged, the same for every pod", nil, unjudged, true, true},
 		{"unjudged, varies by pod", podNameEnv, unjudged, false, false},
-		{"complete, varies by pod", podNameEnv, fullTree(), true, false},
+		{"complete, varies by pod", podNameEnv, under("model_v1", fullTree()), true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			kube := fake.NewSimpleClientset()

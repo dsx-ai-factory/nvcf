@@ -21,6 +21,7 @@ go_test(
     srcs = [
         "clone_test.go",
         "complete_test.go",
+        "complete_varies_test.go",
         "live_test.go",
         "modelcache_test.go",
         "sibling_test.go",

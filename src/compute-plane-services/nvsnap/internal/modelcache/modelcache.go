@@ -152,11 +152,22 @@ type Manifest struct {
 	// no owner (Seed): it is served only to a helper whose own writes get
 	// the recorded owners.
 	Linked bool `json:"linked,omitempty"`
+	// Rule is the version of the completeness rule that gave the verdict
+	// (RuleVersion when it was given by this build).
+	Rule int `json:"rule,omitempty"`
 }
 
+// RuleVersion is the completeness rule's version. A verdict an earlier
+// version gave is not served: the agent judges the generation again
+// (Store.Restamp) before any pod seeds from it. Version 2: for a
+// download that varies by pod, a tree is shared only when an index names
+// every shard, in the key's model directory.
+const RuleVersion = 2
+
 // Servable reports whether a generation with this manifest may be seeded
-// from or served: the completeness rule passed when it was built.
-func (m Manifest) Servable() bool { return m.Complete != m.Unjudged }
+// from or served: the completeness rule, in its current version, passed
+// when it was built.
+func (m Manifest) Servable() bool { return m.Complete != m.Unjudged && m.Rule >= RuleVersion }
 
 // Limits bounds what a harvest or fetch writes. Zero means no limit.
 type Limits struct {
@@ -172,10 +183,9 @@ type Limits struct {
 	// Fingerprint, for a harvest, is the tree's Fingerprint as the
 	// download left it; the copy is published only if it matches.
 	Fingerprint string
-	// VariesByPod: the download can write another tree for another pod of
-	// the key (it reads the pod's identity). A tree the completeness rule
-	// cannot judge is then not kept.
-	VariesByPod bool
+	// Sharing is what the completeness rule knows of the key's download:
+	// a tree it does not let be shared is not kept.
+	Sharing
 	// CompleteOnly, for a Link, keeps only a tree the completeness rule
 	// proves complete, whatever VariesByPod says: a sibling's tree was
 	// written by another recipe, so a tree the rule cannot judge (a
@@ -455,7 +465,7 @@ func (s *Store) Harvest(key, src string, lim Limits) (string, error) {
 	tree := filepath.Join(a.dir, TreeDir)
 	m, err := copyIn(src, tree, lim)
 	if err == nil {
-		err = stamp(&m, tree, lim.VariesByPod)
+		err = stamp(&m, tree, lim.Sharing)
 	}
 	if err != nil {
 		a.abort()
@@ -654,7 +664,7 @@ func (s *Store) Fetch(key string, m Manifest, open func(rel string) (ReadCloser,
 	// The peer's verdict is not taken on its word: the tree as fetched is
 	// judged again.
 	m.Complete, m.Unjudged = false, false
-	if err := stamp(&m, tree, lim.VariesByPod); err != nil {
+	if err := stamp(&m, tree, lim.Sharing); err != nil {
 		a.abort()
 		return "", err
 	}

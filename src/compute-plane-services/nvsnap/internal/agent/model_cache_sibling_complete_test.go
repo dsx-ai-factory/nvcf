@@ -68,14 +68,14 @@ func TestModelCacheNeverLinksAWorkerToAnIncompleteSibling(t *testing.T) {
 	}{
 		// A config and no weight file: the rule calls it incomplete, so
 		// the frontend's key never keeps it (int15u, complete.go).
-		"config without weights": {files: map[string]string{"model/config.json": "{}", "model/tokenizer.json": "{}"}},
+		"config without weights": {files: map[string]string{"model_v1/config.json": "{}", "model_v1/tokenizer.json": "{}"}},
 		// No config, no index, no weight: the rule cannot judge it. The
 		// frontend's own key keeps it (its download does not vary by
 		// pod), but it proves nothing for another recipe's key.
-		"tokenizer only": {files: map[string]string{"model/tokenizer.json": "{}", "model/tokenizer_config.json": "{}"}, kept: true},
+		"tokenizer only": {files: map[string]string{"model_v1/tokenizer.json": "{}", "model_v1/tokenizer_config.json": "{}"}, kept: true},
 		// An index whose shard is missing: incomplete.
 		"index without its shard": {files: map[string]string{
-			"model/config.json": "{}", "model/model.safetensors.index.json": `{"weight_map":{"a":"model-00001-of-00001.safetensors"}}`}},
+			"model_v1/config.json": "{}", "model_v1/model.safetensors.index.json": `{"weight_map":{"a":"model-00001-of-00001.safetensors"}}`}},
 		// The control: a complete sharded tree is linked.
 		"complete sharded tree": {files: modelFiles, kept: true, link: true},
 	} {

@@ -311,7 +311,7 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 			if (!failed || time.Since(last) > modelCacheRetry) && c.begin(d.Key, true) {
 				go func() {
 					defer c.end(d.Key)
-					if n := c.fill(ctx, d.Key, d.VariesByPod); n > 0 {
+					if n := c.fill(ctx, d.Key, d.Sharing()); n > 0 {
 						metrics.AddModelCacheSourceBytes(d.ShareKey, metrics.ModelSourcePeer, n)
 					}
 					c.recordFamily(d)
@@ -353,7 +353,9 @@ func (c *nodeModelCache) handlePod(ctx context.Context, pod *corev1.Pod, d webho
 }
 
 // restampLegacy judges each generation of d's key built before the
-// completeness rule, and records the verdict on those it lets be shared
+// completeness rule, or judged by an earlier version of it (for a key
+// that varies by pod, version 2 also needs an index and the key's model
+// directory), and records the verdict on those it lets be shared
 // (modelcache.Store.Restamp). A generation is judged once per agent run,
 // except that one whose judging hit an I/O error (a full or failing
 // disk) is judged again on a later tick: otherwise the pod downloads,
@@ -382,7 +384,7 @@ func (c *nodeModelCache) restampLegacy(d webhook.ModelCacheDownload) bool {
 			continue
 		}
 		log := c.log.WithFields(logrus.Fields{"key": d.Key, "gen": filepath.Base(gen)})
-		servable, err := c.store.Restamp(gen, d.VariesByPod)
+		servable, err := c.store.Restamp(gen, d.Sharing())
 		if err != nil && modelcache.Transient(err) {
 			log.WithError(err).Warn("model cache: judging a copy from before the completeness rule failed; trying again")
 			continue
@@ -631,9 +633,9 @@ type modelPeerManifest struct {
 }
 
 // fill brings key to this node from the first peer that serves it whole
-// and complete (variesByPod as for a harvest), and returns the bytes it
+// and complete (sh as for a harvest), and returns the bytes it
 // fetched.
-func (c *nodeModelCache) fill(ctx context.Context, key string, variesByPod bool) int64 {
+func (c *nodeModelCache) fill(ctx context.Context, key string, sh modelcache.Sharing) int64 {
 	peers := c.sources(ctx, key)
 	if len(peers) == 0 {
 		return 0
@@ -643,7 +645,7 @@ func (c *nodeModelCache) fill(ctx context.Context, key string, variesByPod bool)
 	log := c.log.WithField("key", key)
 	for _, node := range peers {
 		start := time.Now()
-		gen, bytes, err := c.fillFrom(ctx, key, node, variesByPod)
+		gen, bytes, err := c.fillFrom(ctx, key, node, sh)
 		if err != nil {
 			log.WithError(err).WithField("peer", node).Warn("model cache: fetch from peer failed")
 			continue
@@ -665,7 +667,7 @@ func (c *nodeModelCache) fill(ctx context.Context, key string, variesByPod bool)
 	return 0
 }
 
-func (c *nodeModelCache) fillFrom(ctx context.Context, key, node string, variesByPod bool) (gen string, bytes int64, err error) {
+func (c *nodeModelCache) fillFrom(ctx context.Context, key, node string, sh modelcache.Sharing) (gen string, bytes int64, err error) {
 	ctx, span := tracing.Tracer().Start(ctx, "model_cache.peer_fetch")
 	span.SetAttributes(attribute.String("nvsnap.model_cache.key", key), attribute.String("nvsnap.peer", node))
 	defer func() {
@@ -715,7 +717,7 @@ func (c *nodeModelCache) fillFrom(ctx context.Context, key, node string, variesB
 		}
 		return resp.Body, nil
 	}
-	gen, err = c.store.Fetch(key, pm.Manifest, open, modelcache.Limits{MaxBytes: pm.Manifest.Bytes, MaxEntries: modelCacheMaxEntries, VariesByPod: variesByPod})
+	gen, err = c.store.Fetch(key, pm.Manifest, open, modelcache.Limits{MaxBytes: pm.Manifest.Bytes, MaxEntries: modelCacheMaxEntries, Sharing: sh})
 	return gen, pm.Manifest.Bytes, err
 }
 
@@ -783,7 +785,7 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 	// Judged on the pod's volume first, so a tree that will not be kept
 	// evicts nothing, is not copied and is not linked. The copy is judged
 	// again: the volume is the pod's to write.
-	if _, err := modelcache.Shareable(ents[1:], modelcache.ReadUnder(src), d.VariesByPod); err != nil {
+	if _, err := modelcache.Shareable(ents[1:], modelcache.ReadUnder(src), d.Sharing()); err != nil {
 		log.WithError(err).Info("model cache: not keeping the download; it is not a complete tree")
 		metrics.CountModelCacheOp("harvest", "skipped")
 		return
@@ -812,7 +814,7 @@ func (c *nodeModelCache) harvest(ctx context.Context, pod *corev1.Pod, d webhook
 	// Anything written after the init finished (one-second resolution,
 	// so a second of slack) is the engine's, not the download's.
 	gen, err := c.store.Harvest(d.Key, src, modelcache.Limits{MaxBytes: size, ExactBytes: true, MaxEntries: modelCacheMaxEntries,
-		NotAfter: finishedAt.Add(time.Second), Fingerprint: fingerprint, VariesByPod: d.VariesByPod})
+		NotAfter: finishedAt.Add(time.Second), Fingerprint: fingerprint, Sharing: d.Sharing()})
 	if errors.Is(err, modelcache.ErrIncomplete) || errors.Is(err, modelcache.ErrVariesByPod) {
 		// Another pod of the key may need more than this pod downloaded (a
 		// metadata-only replica): keeping it could seed that pod without

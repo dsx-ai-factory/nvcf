@@ -89,7 +89,7 @@ func TestHarvestPublishesOnlyAShareableTree(t *testing.T) {
 	}
 	bin := t.TempDir()
 	must(t, os.WriteFile(filepath.Join(bin, "w.bin"), []byte("w"), 0o644))
-	if _, err := s.Harvest("k2", bin, Limits{VariesByPod: true}); !errors.Is(err, ErrVariesByPod) {
+	if _, err := s.Harvest("k2", bin, Limits{Sharing: Sharing{VariesByPod: true}}); !errors.Is(err, ErrVariesByPod) {
 		t.Fatalf("harvest of an unjudged tree that varies by pod: %v", err)
 	}
 	for _, k := range []string{"k1", "k2"} {
@@ -156,7 +156,7 @@ func TestRestampJudgesAGenerationFromBeforeTheRule(t *testing.T) {
 		if _, _, ok := s.Latest(tc.key); ok {
 			t.Fatalf("%s: served before it was judged", tc.key)
 		}
-		ok, err := s.Restamp(gen, false)
+		ok, err := s.Restamp(gen, Sharing{})
 		if ok != tc.want || (tc.want && err != nil) {
 			t.Fatalf("%s: restamp = %v, %v", tc.key, ok, err)
 		}
@@ -237,7 +237,7 @@ func TestHarvestAndRestampRefuseAModelConfigWithoutWeights(t *testing.T) {
 	must(t, err)
 	gen, err := a.publish(m)
 	must(t, err)
-	if ok, err := s.Restamp(gen, false); ok || !errors.Is(err, ErrIncomplete) {
+	if ok, err := s.Restamp(gen, Sharing{}); ok || !errors.Is(err, ErrIncomplete) {
 		t.Fatalf("restamp = %v, %v", ok, err)
 	}
 	if _, m, ok := s.Latest("kr"); ok {
