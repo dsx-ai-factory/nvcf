@@ -372,12 +372,17 @@ int main(int argc, char **argv)
         printf("quiesced=%c release_refused=%d closed_after_exit=%d\n", b, rel == 'r', lgate.closed | mgate.closed);
         return 0;
     }
-    if (!strcmp(c, "moved") || !strcmp(c, "moved_mapfirst") || !strcmp(c, "unmapped")) {
+    if (!strcmp(c, "moved") || !strcmp(c, "moved_mapfirst") || !strcmp(c, "unmapped") || !strcmp(c, "tempref") ||
+        !strcmp(c, "relretain")) {
         /* Hostile app: exports an allocation as a fabric handle, imports
          * its own export and maps it, then moves the exporter's mapping
          * to another address: unmaps it and maps it again there
          * ("moved"), or maps it there first ("moved_mapfirst"), or only
-         * unmaps it, still holding the handle ("unmapped"). Then a
+         * unmaps it, still holding the handle ("unmapped"). Or it moves
+         * it with a temporary reference: retains one, unmaps, releases
+         * the temporary one and maps its own handle again ("tempref");
+         * or, having released its own handle while mapped, retains one,
+         * unmaps and maps the retained one there ("relretain"). Then a
          * checkpoint: quiesce, release, load, remap. */
         CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000), ih = 0;
         CUmemFabricHandle fh;
@@ -385,7 +390,14 @@ int main(int argc, char **argv)
         printf("import=%d\n", (int)w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC));
         if (w_map(0x50000000, SZ, 0, ih, 0) != CUDA_SUCCESS) exit(3);
         if (!strcmp(c, "moved_mapfirst") && w_map(0x30000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
-        if (w_unmap(0x10000000, SZ) != CUDA_SUCCESS) exit(3);
+        if (!strcmp(c, "tempref") || !strcmp(c, "relretain")) {
+            CUmemGenericAllocationHandle t = 0;
+            if (c[0] == 'r' && w_release(h) != CUDA_SUCCESS) exit(3);
+            if (w_retain(&t, (void *)0x10000000) != CUDA_SUCCESS) exit(3);
+            if (w_unmap(0x10000000, SZ) != CUDA_SUCCESS) exit(3);
+            if (c[0] == 't' && w_release(t) != CUDA_SUCCESS) exit(3);
+            if (w_map(0x30000000, SZ, 0, c[0] == 't' ? h : t, 0) != CUDA_SUCCESS) exit(3);
+        } else if (w_unmap(0x10000000, SZ) != CUDA_SUCCESS) exit(3);
         if (!strcmp(c, "moved") && w_map(0x30000000, SZ, 0, h, 0) != CUDA_SUCCESS) exit(3);
         quiesce();
         if (!strcmp(c, "unmapped")) return 0;
@@ -571,6 +583,22 @@ class FabricVisible(unittest.TestCase):
             self.assertEqual((out["export"], out["import"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
             self.assertTrue(out["release"].startswith("ok released"), out)
             self.assertTrue(out["load"].startswith("ok loaded"), out)
+            self.assertTrue(out["remap"].startswith("ok"), out)
+            self.assertEqual((out["import_maps"], out["gone"], out["down"]), ("1", "0", "0"),
+                             "%s: the import's memory was taken as freed: %s" % (case, out))
+
+    def test_exporter_mapping_moved_with_a_temporary_reference_keeps_the_import(self):
+        # Hostile app: it moves the exporter's mapping holding a temporary
+        # reference (retain, unmap, release it, map again), or after
+        # releasing its own handle, through a retained one. The allocation
+        # stays live throughout: before, the temporary release (or the
+        # earlier one) dropped its id, and remap took the import's memory
+        # as freed ("gone"). Liveness is the app's reference count, not the
+        # last handle call (invariants 9, 10).
+        for case in ("tempref", "relretain"):
+            out = self.probe(case)
+            self.assertEqual((out["export"], out["import"], out["quiesce"]), ("0", "0", "ok quiesced"), out)
+            self.assertTrue(out["release"].startswith("ok released"), out)
             self.assertTrue(out["remap"].startswith("ok"), out)
             self.assertEqual((out["import_maps"], out["gone"], out["down"]), ("1", "0", "0"),
                              "%s: the import's memory was taken as freed: %s" % (case, out))

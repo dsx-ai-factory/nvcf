@@ -402,6 +402,14 @@ VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
  * until cuMemCreate hands out its value for a new allocation (see
  * xd_eligible). */
 VEC(CUmemGenericAllocationHandle, retained);
+/* The app's references to each allocation it created (by driver handle):
+ * one from cuMemCreate, one more per cuMemRetainAllocationHandle, one less
+ * per cuMemRelease; moved with the allocation by "load". Dropped at none
+ * left; reset when cuMemCreate hands out the value again. Whether an
+ * unmapped shared allocation is still live (xreg_unmap, w_release) comes
+ * from this count, not from the last handle call. */
+struct href { CUmemGenericAllocationHandle h; int refs; };
+VEC(struct href, hrefs);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
 struct valloc {
@@ -493,6 +501,23 @@ static unsigned long long xreg_id(CUdeviceptr va, CUmemGenericAllocationHandle h
     return next_id++;
 }
 
+/* The app's references to h (mu held); NULL: none counted. */
+static struct href *href_of(CUmemGenericAllocationHandle h)
+{
+    for (int i = 0; i < n_hrefs; i++)
+        if (hrefs[i].h == h) return &hrefs[i];
+    return NULL;
+}
+
+/* "load" replaced the allocation old with nh (mu held): its count goes
+ * with it. */
+static void href_move(CUmemGenericAllocationHandle old, CUmemGenericAllocationHandle nh)
+{
+    struct href *hr = href_of(nh);
+    if (hr) DEL(hrefs, hr - hrefs);
+    if ((hr = href_of(old))) hr->h = nh;
+}
+
 /* lmaps[k] is being unmapped, with [va, va+size) (mu held). An id names
  * the allocation, not the address it was first mapped at (invariant 9):
  * another mapping of the same allocation outside the range takes it over;
@@ -501,13 +526,17 @@ static unsigned long long xreg_id(CUdeviceptr va, CUmemGenericAllocationHandle h
  * with its last mapping (xreg_kill). */
 static void xreg_unmap(int k, CUdeviceptr va, size_t size)
 {
+    /* Counted: the app holds a reference while any is left (a temporary
+     * one taken to move the mapping included); else as its release said. */
+    const struct href *hr = href_of(lmaps[k].h);
+    int held = hr ? hr->refs > 0 : !lmaps[k].app_rel;
     for (int x = 0; x < n_xregs; x++) {
         if (xregs[x].va != lmaps[k].va || xregs[x].h) continue;
         int o = -1;
         for (int l = 0; o < 0 && l < n_lmaps; l++)
             if (l != k && lmaps[l].h == lmaps[k].h && (lmaps[l].va < va || lmaps[l].va >= va + size)) o = l;
         if (o >= 0) xregs[x].va = lmaps[o].va;
-        else if (!lmaps[k].app_rel) xregs[x].va = 0, xregs[x].unmapped = lmaps[k].h;
+        else if (held) xregs[x].va = 0, xregs[x].unmapped = lmaps[k].h;
     }
 }
 
@@ -2370,6 +2399,7 @@ static CUresult replace_alloc(int k)
     if (r != CUDA_SUCCESS) { REAL(r_release, "cuMemRelease")(nh); goto out; }
     REAL(r_release, "cuMemRelease")(old);
     l->h = nh;
+    href_move(old, nh);
     l->ckpt = 0;
     for (int j = 0; j < n_mcbinds; j++)
         if (mcbinds[j].memh == old) mcbinds[j].memh = nh;
@@ -3604,10 +3634,15 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
     for (int j = n_fexps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
-    /* Mapped nowhere and released: freed, and its id with it. */
-    for (int x = n_xregs - 1; i < 0 && m < 0 && x >= 0; x--)
-        if (!xregs[x].va && xregs[x].unmapped == h) DEL(xregs, x);
     CUresult r = REAL(r_release, "cuMemRelease")(h);
+    /* Mapped nowhere and the app's last reference released: freed, and
+     * its id with it. A reference released while another is held (a
+     * temporary one) leaves both. */
+    struct href *hr = i < 0 && m < 0 && r == CUDA_SUCCESS ? href_of(h) : NULL;
+    int none = r == CUDA_SUCCESS && (!hr || hr->refs <= 1);
+    if (hr && --hr->refs <= 0) DEL(hrefs, hr - hrefs);
+    for (int x = n_xregs - 1; none && i < 0 && m < 0 && x >= 0; x--)
+        if (!xregs[x].va && xregs[x].unmapped == h) DEL(xregs, x);
     pthread_mutex_unlock(&mu);
     return r;
 }
@@ -3660,6 +3695,9 @@ static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
     while (i < n_rets && rets[i].h != *h) i++;
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
+    struct href *hr = href_of(*h);
+    if (hr) hr->refs++;
+    else PUSH(hrefs, ((struct href){ *h, 1 }));  /* the app had released all of its own */
     int k = 0;
     while (k < n_retained && retained[k] != *h) k++;
     if (k == n_retained) PUSH(retained, *h);
@@ -4225,6 +4263,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             break;
         }
         x->nh = nh;
+        href_move(x->old, nh);
         for (int l = 0; l < n_lmaps; l++)  /* by VA: unambiguous */
             if (lmaps[l].va == x->va && lmaps[l].size == x->size) {
                 lmaps[l].h = nh;
@@ -4449,6 +4488,9 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
     for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
+    struct href *hr = href_of(*h);
+    if (hr) hr->refs = 1;
+    else PUSH(hrefs, ((struct href){ *h, 1 }));
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;

@@ -614,7 +614,15 @@ rollback.
   new allocation, such as one mapped at two addresses or host memory no GPU
   maps (`err fabric handle export of allocation 0x... (id N) cannot be
   exported again at load: mapped at 2 addresses`; `fabric_refusal` in
-  `gpushare.c`). `release` asks again before it changes anything, since the
+  `gpushare.c`). An export's id names the allocation, not the address it
+  was first mapped at: it follows the allocation when the app moves the
+  mapping, and an allocation the app still holds but maps nowhere refuses
+  at `quiesce` (`err shared allocation (id N) is unmapped and not
+  released`). Whether the app still holds it comes from the shim's count of
+  the app's references (one per `cuMemCreate` and
+  `cuMemRetainAllocationHandle`, one less per `cuMemRelease`; `struct
+  href`), not from the last handle call: a temporary reference released
+  while moving the mapping leaves the id in place. `release` asks again before it changes anything, since the
   app may map memory after `quiesce`. `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
   After a `release` that refused or failed, the tool's rollback `load`
