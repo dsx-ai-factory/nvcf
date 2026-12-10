@@ -582,13 +582,35 @@ devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
 (`nvsnap_ibv_fds`), and mappings of those devices: another user's open file
 still fails the pause, even on one of NCCL's devices. The library names a
-number only while it is still the file NCCL opened there (it holds a copy
-of each and compares them with `kcmp`): a number NCCL's file had, reused by
+number only while it is still the open file NCCL opened there (it holds a
+copy of each and compares them): a number NCCL's file had, reused by
 another file, fails the pause. The copy is a number too: the library uses
-or closes it only while it is still the file it made (`st_dev` and
-`st_ino`, and `kcmp` against NCCL's file; `nvsnap_ibv.c` `pin_ours`), and
-leaves a number the app got back open, or one it cannot tell because
-`kcmp` is denied. `quiesce` (`nvsnap_ibv_fence`) and "release"
+or closes it only while it can prove it is still the copy it made
+(`nvsnap_ibv.c` `pin_ours`), and otherwise leaves the number open.
+
+How a copy is proven (`pin_files`, `pin_ours`, `same_open`):
+
+- When it makes a copy (`dup` of NCCL's file, never at 0, 1 or 2), the
+  library records the file's `fstat` (`st_dev`, `st_ino`, file type,
+  `st_rdev`) and puts a read lock that only it uses on the copy's open file:
+  an OFD lock (`F_OFD_SETLK`) on one byte, a different byte per copy, far
+  past any real offset. The lock belongs to the open file, not to a number,
+  so NCCL's number and the copy carry it, and nothing else does: another
+  open of the same device, or an epoll at the copy's number, has none.
+  `/proc/self/fdinfo/<fd>` lists the locks of that fd's open file alone.
+- A number is the copy, or NCCL's file, when its `fstat` still matches the
+  record and its fdinfo shows that lock on that byte of that `st_dev:st_ino`.
+  This works with `kcmp` denied, so `ibv_close_device` closes its own copies
+  and leaks none. The record alone proves nothing: the verbs event file is an
+  anonymous inode that every epoll, eventfd and timerfd shares.
+- Without the lock (the lock or `/proc` refused when the copy was made), the
+  copy is proven by `kcmp` against NCCL's number, only while that number
+  still matches the record. If `kcmp` is denied or NCCL's number was reused,
+  the copy is not proven: it is left open and the checks refuse.
+- The lock goes when the last number holding that open file closes, after
+  the device is closed.
+
+`quiesce` (`nvsnap_ibv_fence`) and "release"
 (`nvsnap_ibv_suspend`) both refuse, before anything is fenced or
 destroyed, when one of NCCL's numbers is not NCCL's file any more
 (`foreign_files`): a refusal at "release" after the fence holds NCCL's
@@ -596,7 +618,8 @@ calls for good, so `quiesce` catches it first. The list of NCCL's files is a fix
 table in `gpushare.c` (`RDMA_MAX_OWN`, 64 entries, 4 per device): past
 16 devices it does not fit, and the checks count every file and refuse.
 An app that puts one other open file at both NCCL's number and the copy's
-(a `close_range`, then `dup2`) cannot be told from NCCL's this way.
+(a `close_range`, then `dup2`) is told apart by the lock; without the lock,
+it cannot be.
 `kcmp` also tells this process's exported
 memory fds apart. Where a seccomp profile denies it (RuntimeDefault without
 `CAP_SYS_PTRACE`), they refuse before anything is released, named
@@ -605,7 +628,7 @@ going by number (`gpushare.c` `fd_identity_refusal`): a pause (`do_py`)
 when NCCL has RDMA devices open, and `quiesce` (`do_quiesce`) when NCCL
 has RDMA devices open, the process has exports, or a denial was already
 seen. With none of these, a denied `kcmp` blocks nothing. A copy of
-NCCL's file that `kcmp` cannot prove is never closed: it is left open. A mapping of one of
+NCCL's file that neither its lock nor `kcmp` proves is never closed: it is left open. A mapping of one of
 NCCL's devices that another user left after closing its file cannot be told
 from NCCL's; rdma-core unmaps at close, so none is expected, and the dump
 would fail on it and roll the workload back. The check stays at the pause,

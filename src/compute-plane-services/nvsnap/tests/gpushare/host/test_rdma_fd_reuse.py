@@ -50,6 +50,11 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
     closed with the same name instead of taking "different file";
   * with kcmp denied, the app's own open of the device at the number of
     the library's copy is left open when NCCL closes its device;
+  * with kcmp denied, ten open/close cycles of NCCL's device leave no
+    file behind: the library proves its copies by its own lock on their
+    open file;
+  * an epoll at the number of the library's copy of NCCL's event file (an
+    anonymous inode with the same st_dev/st_ino) is never closed;
   * NCCL's device file and the library's copy both replaced by sockets
     before quiesce: quiesce refuses (not the release after the fence),
     so NCCL's verbs calls are not held for good;
@@ -107,6 +112,7 @@ PROBE = r"""
 #include <linux/seccomp.h>
 #include <stddef.h>
 #include <sys/prctl.h>
+#include <sys/epoll.h>
 
 /* As a seccomp profile that denies kcmp (RuntimeDefault without
  * CAP_SYS_PTRACE): EPERM. */
@@ -176,6 +182,16 @@ static void sock_at(int fd)
     if (sv[0] != fd && dup2(sv[0], fd) != fd) exit(6);
     if (sv[0] != fd) close(sv[0]);
     if (sv[1] != fd) close(sv[1]);
+}
+
+static int count_fds(void)
+{
+    int n = 0;
+    DIR *d = opendir("/proc/self/fd");
+    if (!d) exit(8);
+    while (readdir(d)) n++;
+    closedir(d);
+    return n;
 }
 
 static int sock_live(int fd)
@@ -343,6 +359,36 @@ int main(int argc, char **argv)
         snprintf(want, sizeof(want), "%s/uverbs0", getenv("IBDIR"));
         ssize_t k = readlink(p, l, sizeof(l) - 1);
         printf("app_file_live=%d\n", k > 0 && (l[k] = 0, !strcmp(l, want)));
+        return 0;
+    } else if (!strcmp(c, "deniedcycle")) {
+        /* kcmp denied; NCCL opens and closes its device ten times, nothing
+         * reused behind the library: no file may be left behind. */
+        deny_kcmp();
+        closedev(ctx);
+        int n0 = count_fds();
+        for (int i = 0; i < 10; i++)
+            if (!(ctx = opendev(l[0])) || closedev(ctx)) return 5;
+        printf("leaked=%d devices_open=%d\n", count_fds() - n0, live());
+        return 0;
+    } else if (!strcmp(c, "epollpin")) {
+        /* NCCL's event file is closed behind the library and its number
+         * reused for the app's socket; the library's copy of it, for the
+         * app's epoll (an anonymous inode, as the event file is). NCCL
+         * then closes its device: the epoll must stay open. */
+        int v[MAX_FDS], k = fds(v, MAX_FDS);
+        if (k < 4) return 5;
+        int ev = v[2], evpin = v[3], ep = epoll_create1(0);
+        if (ep < 0) return 6;
+        close(ev);
+        sock_at(ev);
+        close(evpin);
+        if (dup2(ep, evpin) != evpin) return 6;
+        close(ep);
+        closedev(ctx);
+        char p[64], lk[512];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", evpin);
+        ssize_t n = readlink(p, lk, sizeof(lk) - 1);
+        printf("epoll_live=%d\n", n > 0 && (lk[n] = 0, !strcmp(lk, "anon_inode:[eventpoll]")));
         return 0;
     } else if (!strcmp(c, "bothsock")) {
         /* NCCL's device file and the library's copy of it both closed
@@ -539,6 +585,22 @@ class RdmaFdReuse(unittest.TestCase):
         # app's file (invariants 8, 9). Unproven is not ours: left open.
         out = self.probe("deniedpin")
         self.assertEqual(out["app_file_live"], "1", "ibv_close_device closed the app's file: %s" % out)
+
+    def test_kcmp_denied_open_close_cycles_leave_no_file(self):
+        # With kcmp denied, every ibv_close_device left the library's two
+        # copies open (unproven): ten cycles leaked 20 files and kept each
+        # device context alive. The copy is proven by the library's own
+        # mark on its open file, not by kcmp (invariants 7, 8).
+        out = self.probe("deniedcycle")
+        self.assertEqual((out["leaked"], out["devices_open"]), ("0", "0"), out)
+
+    def test_epoll_at_the_event_files_copy_is_never_closed(self):
+        # Hostile app: NCCL's event file is replaced by a socket and the
+        # library's copy of it by an epoll. Both are anonymous inodes with
+        # the same st_dev/st_ino, so the inode check passed and
+        # ibv_close_device closed the app's epoll (invariants 8, 9).
+        out = self.probe("epollpin")
+        self.assertEqual(out["epoll_live"], "1", "ibv_close_device closed the app's epoll: %s" % out)
 
     def test_sockets_at_both_numbers_refuse_at_quiesce_not_after_the_fence(self):
         # Hostile app: NCCL's device file and the library's copy of it are
