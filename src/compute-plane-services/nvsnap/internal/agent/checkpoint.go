@@ -839,16 +839,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	}
 	// The pod's own DNS names (restore_hostnames.go), read while the
 	// process is alive, for a group restore to point at the new pods.
-	hostNames, herr := capturedHostNames(hostProcBase(), int(containerInfo.PID), podIP)
-	if herr != nil {
-		if req.GPUShareFabricSession != "" || req.GroupSession != "" {
-			// A group restore points every member's names at the new
-			// pods; a member whose names are unknown would keep resolving
-			// to this pod. Not captured rather than restored so.
-			return nil, fmt.Errorf("group capture of %s/%s: host names: %w", req.Namespace, req.PodName, herr)
-		}
-		// A lone restore writes no names.
-		log.WithError(herr).Warn("Could not read the pod's host names")
+	hostNames, err := captureHostNames(hostNamesProcBase(), int(containerInfo.PID), podIP, req, log)
+	if err != nil {
+		return nil, err
 	}
 	if podIP != "" {
 		log.WithFields(logrus.Fields{"podIP": podIP, "hostNames": hostNames}).Info("Captured pod IP for restore compatibility")

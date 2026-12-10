@@ -133,6 +133,20 @@ func TestNamesOwnInstanceKubeDiscovery(t *testing.T) {
 	if got := NamesOwnInstance(m.asAdmitted(ctx, gang)); got != "" {
 		t.Errorf("pod of a 4-pod gang: %q, want none", got)
 	}
+	// A host-network gang's captured /etc/hosts is the node's: no names are
+	// captured, none follow the new pods, and the leader's name would still
+	// name the captured instance. The guard stays.
+	hostNetGang := deepseekPod("decode-0", "4", corev1.EnvVar{Name: "GROVE_PCSG_TEMPLATE_NUM_PODS", Value: "4"})
+	hostNetGang.Spec.HostNetwork = true
+	if got := NamesOwnInstance(m.asAdmitted(ctx, hostNetGang)); got != "GROVE_HEADLESS_SERVICE" {
+		t.Errorf("pod of a 4-pod host-network gang: %q, want GROVE_HEADLESS_SERVICE", got)
+	}
+	// A host-network pod alone joins no leader by name: still exempt.
+	hostNetOne := deepseekPod("prefill-1", "2")
+	hostNetOne.Spec.HostNetwork = true
+	if got := NamesOwnInstance(m.asAdmitted(ctx, hostNetOne)); got != "" {
+		t.Errorf("host-network pod alone: %q, want none", got)
+	}
 	etcd := deepseekPod("w", "1")
 	etcd.Spec.Containers[0].Env[0].Value = "etcd"
 	etcd.Spec.Containers[0].Env[1].Value = "fixed"

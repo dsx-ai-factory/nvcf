@@ -184,14 +184,23 @@ func (m *Mutator) asAdmitted(ctx context.Context, pod *corev1.Pod) *corev1.Pod {
 // scaling group reaches its leader under a name in that headless service
 // (vLLM's --data-parallel-address); the group restore points the captured
 // instance's names at the new pods (agent restore_hostnames.go), so a
-// reconnect reaches the new leader, not the captured one.
+// reconnect reaches the new leader, not the captured one. It can only for
+// pod-network pods: a host-network pod's /etc/hosts is the node's, so no
+// names are captured and the leader's name keeps naming the captured
+// instance. A host-network pod of a multi-pod group is not exempt.
 func kubeDiscoveryExempt(pod *corev1.Pod, c *corev1.Container, name string) bool {
 	if !kubeDiscoveryComponent(pod) {
 		return false
 	}
 	switch name {
-	case "DYN_PARENT_DGD_K8S_NAMESPACE", "GROVE_HEADLESS_SERVICE":
+	case "DYN_PARENT_DGD_K8S_NAMESPACE":
 		return true
+	case "GROVE_HEADLESS_SERVICE":
+		if !pod.Spec.HostNetwork {
+			return true
+		}
+		v, _ := envValue(c, groveScalingGroupSizeEnv)
+		return v == "" || v == "1"
 	}
 	return false
 }

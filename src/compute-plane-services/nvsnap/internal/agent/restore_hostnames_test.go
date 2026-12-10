@@ -4,11 +4,19 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
 )
 
 // kubelet's /etc/hosts for a pod of a Grove gang (hostname + subdomain).
@@ -174,5 +182,261 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	}
 	if err := writeRestoredHostNames(base, 8, nil); err != nil {
 		t.Errorf("nothing to write: %v", err)
+	}
+}
+
+// fakeHostsProc lays out base/<pid>/root/etc/hosts holding hosts and a
+// /proc/<pid>/stat whose start time is start; it returns the hosts path.
+func fakeHostsProc(t *testing.T, base string, pid int, hosts string, start uint64) string {
+	t.Helper()
+	dir := filepath.Join(base, strconv.Itoa(pid), "root", "etc")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "hosts")
+	if err := os.WriteFile(p, []byte(hosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	setFakeStart(t, base, pid, start)
+	return p
+}
+
+// setFakeStart writes base/<pid>/stat with start time start (field 22).
+func setFakeStart(t *testing.T, base string, pid int, start uint64) {
+	t.Helper()
+	stat := fmt.Sprintf("%d (nvsnap-idle) S%s 1 0 %d\n", pid, strings.Repeat(" 1", 16), start)
+	if err := os.WriteFile(filepath.Join(base, strconv.Itoa(pid), "stat"), []byte(stat), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A host-network pod's file is the node's /etc/hosts, which may well have a
+// line for the node's address, the pod's too: those are the node's names,
+// not the pod's. Its capture records none, so the guard for a member
+// without names refuses a group that mixes it with pod-network members.
+func TestCapturedHostNames_HostNetworkFileHasNoNames(t *testing.T) {
+	base := t.TempDir()
+	hostNet := "# Kubernetes-managed hosts file (host network).\n127.0.0.1 localhost\n10.0.0.1 node-a node-a.example\n"
+	fakeHostsProc(t, base, 42, hostNet, 1)
+	if got, err := capturedHostNames(base, 42, "10.0.0.1"); err != nil || got != nil {
+		t.Errorf("host network: names %v (%v), want none", got, err)
+	}
+}
+
+// The workload can write its /etc/hosts (kubelet mounts it writable): a
+// file grown past any real hosts file is refused, not read into the
+// agent's memory, by the capture and the restore alike, and the restore
+// leaves it as it was.
+func TestHostsFileReads_AreBounded(t *testing.T) {
+	base := t.TempDir()
+	huge := kubeletHosts + "#" + strings.Repeat("x", 4<<20) + "\n"
+	p := fakeHostsProc(t, base, 42, huge, 1)
+	if got, err := capturedHostNames(base, 42, "10.245.21.34"); err == nil {
+		t.Errorf("4 MiB hosts file: names %v, want an error", got)
+	}
+	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}
+	if err := writeRestoredHostNames(base, 42, aliases); err == nil {
+		t.Error("4 MiB hosts file: restore wrote it, want an error")
+	}
+	if b, _ := os.ReadFile(p); string(b) != huge {
+		t.Error("the refused file was changed")
+	}
+}
+
+// A line longer than bufio.Scanner's default 64 KiB token neither ends the
+// scan early nor truncates the file the restore writes back: every line
+// after it is kept, and the pod's own line after it is found.
+func TestHostsFile_LongLineNeitherTruncatesNorHidesNames(t *testing.T) {
+	long := "# " + strings.Repeat("c", 70<<10) + "\n"
+	// A 68 kB alias line (not a comment) and entries after it.
+	alias := "10.9.9.9\t" + strings.Repeat("a", 68<<10) + "\n"
+	hosts := "# Kubernetes-managed hosts file.\n" + long + alias + "10.245.21.34\tldr-0.g.ns.svc.cluster.local\tldr-0\n" +
+		"10.245.21.35\tafter-1\n10.245.21.36\tafter-2\n"
+	if got := podHostNames([]byte(hosts), "10.245.21.34"); len(got) != 2 {
+		t.Errorf("names after a 70 KiB line: %v, want 2", got)
+	}
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 42, hosts, 1)
+	if err := writeRestoredHostNames(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.HasPrefix(string(b), hosts) || !strings.Contains(string(b), "10.0.0.9\told-ldr\n") {
+		t.Errorf("rewritten file lost lines after the long one (%d bytes, want > %d)", len(b), len(hosts))
+	}
+	// A line longer than the whole bound: refused, never written back cut.
+	if out, err := withHostAliases([]byte("# x\n"+strings.Repeat("y", maxHostsBytes+2)+"\n10.0.0.1 z\n"),
+		[]hostAlias{{IP: "10.0.0.9", Names: []string{"n"}}}); err == nil {
+		t.Errorf("line over the bound: %d bytes back, want an error", len(out))
+	}
+}
+
+// restoreIntoFakePlaceholder runs the production Restore up to its end for
+// a checkpoint of a capture path Restore does not run (so it stops before
+// CRIU), against a placeholder whose /proc is under base. It returns the
+// restore's error, which is the unsupported capture path.
+func restoreIntoFakePlaceholder(t *testing.T, a *Agent, pid int, aliases []hostAlias) error {
+	t.Helper()
+	dir := filepath.Join(a.config.CheckpointDir, "ckpt-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	md, _ := json.Marshal(CheckpointMetadata{ID: "ckpt-1", CapturePath: "test-not-run"})
+	if err := os.WriteFile(filepath.Join(dir, "metadata.json"), md, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := a.Restore(context.Background(), RestoreRequest{
+		CheckpointID: "ckpt-1", PlaceholderNamespace: "ns", PlaceholderPodName: "new-0",
+		HostAliases: aliases,
+	})
+	return err
+}
+
+func hostNamesTestAgent(t *testing.T, base string, pid int) *Agent {
+	t.Helper()
+	old := hostNamesProcBase
+	hostNamesProcBase = func() string { return base }
+	t.Cleanup(func() { hostNamesProcBase = old })
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	return &Agent{log: l, config: Config{CheckpointDir: t.TempDir()},
+		runtime: pidRuntime{pid: uint32(pid), id: "0123456789abcdef0123"}}
+}
+
+// The wiring: Restore itself writes the request's names into the
+// placeholder's /etc/hosts (remove the call in Restore and this fails).
+func TestRestore_WritesCapturedNamesIntoThePlaceholder(t *testing.T) {
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	a := hostNamesTestAgent(t, base, 4242)
+	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0.g-0.old.svc.cluster.local", "ldr-0"}}}
+	err := restoreIntoFakePlaceholder(t, a, 4242, aliases)
+	if err == nil || !strings.Contains(err.Error(), "test-not-run") {
+		t.Fatalf("restore: %v, want it to stop at the capture path", err)
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.Contains(string(b), "10.1.0.10\tldr-0.g-0.old.svc.cluster.local ldr-0\n") {
+		t.Errorf("Restore did not write the names:\n%s", b)
+	}
+	setFakeStart(t, base, 4242, 778) // the placeholder ends
+}
+
+// kubelet rewrites a pod's /etc/hosts from the pod spec whenever any of
+// its containers starts (a sidecar's restart among them), dropping the
+// restore's lines while the restored engine runs on. The names are put
+// back, and stay, for as long as the placeholder runs.
+func TestRestore_CapturedNamesSurviveKubeletRewritingTheHostsFile(t *testing.T) {
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	a := hostNamesTestAgent(t, base, 4242)
+	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0.g-0.old.svc.cluster.local"}}}
+	_ = restoreIntoFakePlaceholder(t, a, 4242, aliases)
+	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+	const want = "10.1.0.10\tldr-0.g-0.old.svc.cluster.local\n"
+	// kubelet's ensureHostsFile: os.WriteFile of the spec's content.
+	if err := os.WriteFile(p, []byte(kubeletHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, _ := os.ReadFile(p)
+		if strings.Contains(string(b), want) && strings.HasPrefix(string(b), kubeletHosts) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("names not put back 5s after kubelet rewrote the file:\n%s", b)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// Checkpoint's step for the pod's names: a group member whose names cannot
+// be read is not captured; a lone capture goes on without them.
+func TestCaptureHostNames_GroupMemberWithoutNamesIsNotCaptured(t *testing.T) {
+	base := t.TempDir()
+	fakeHostsProc(t, base, 42, kubeletHosts, 1)
+	log := quietFabricLog()
+	group := CheckpointRequest{Namespace: "ns", PodName: "ldr-0", GroupSession: "s1"}
+	if got, err := captureHostNames(base, 42, "10.245.21.34", group, log); err != nil || len(got) != 2 {
+		t.Errorf("group member: names %v (%v), want 2", got, err)
+	}
+	if _, err := captureHostNames(base, 43, "10.245.21.34", group, log); err == nil {
+		t.Error("group member without a readable /etc/hosts: captured, want an error")
+	}
+	fabric := CheckpointRequest{Namespace: "ns", PodName: "ldr-0", GPUShareFabricSession: "f1"}
+	if _, err := captureHostNames(base, 42, "10.245.99.9", fabric, log); err == nil {
+		t.Error("fabric member without its line: captured, want an error")
+	}
+	lone := CheckpointRequest{Namespace: "ns", PodName: "one"}
+	if got, err := captureHostNames(base, 43, "10.245.21.34", lone, log); err != nil || got != nil {
+		t.Errorf("lone capture: %v (%v), want no names and no error", got, err)
+	}
+}
+
+// The keeping ends with the placeholder: its record goes and nothing is
+// written into the file any more.
+func TestHostAliasKeeper_EndsWithThePlaceholder(t *testing.T) {
+	old := hostAliasKeepInterval
+	hostAliasKeepInterval = 10 * time.Millisecond
+	t.Cleanup(func() { hostAliasKeepInterval = old })
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	a := hostNamesTestAgent(t, base, 4242)
+	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
+	if err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog()); err != nil {
+		t.Fatal(err)
+	}
+	rec := filepath.Join(a.hostAliasRecordDir(), "4242-777.json")
+	if _, err := os.Stat(rec); err != nil {
+		t.Fatalf("no record of the kept placeholder: %v", err)
+	}
+	setFakeStart(t, base, 4242, 778) // pid 4242 is now another process
+	waitHostsCond(t, func() bool { _, err := os.Stat(rec); return os.IsNotExist(err) }, "record removed")
+	if err := os.WriteFile(p, []byte(kubeletHosts), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * hostAliasKeepInterval)
+	if b, _ := os.ReadFile(p); string(b) != kubeletHosts {
+		t.Errorf("written after the placeholder ended:\n%s", b)
+	}
+}
+
+// An agent that starts again takes up the keeping from the record of the
+// one before it, and drops the records of placeholders that ended.
+func TestRecoverHostAliasKeepers_TakesUpTheKeeping(t *testing.T) {
+	old := hostAliasKeepInterval
+	hostAliasKeepInterval = 10 * time.Millisecond
+	t.Cleanup(func() { hostAliasKeepInterval = old })
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	fakeHostsProc(t, base, 5151, kubeletHosts, 900)
+	a := hostNamesTestAgent(t, base, 4242)
+	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
+	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: aliases}); err != nil {
+		t.Fatal(err)
+	}
+	ended := hostAliasRecord{PID: 5151, Start: 899, Aliases: aliases} // 5151 now started at 900
+	if err := a.writeHostAliasRecord(ended); err != nil {
+		t.Fatal(err)
+	}
+	a.recoverHostAliasKeepers(base, quietFabricLog())
+	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+	if _, err := os.Stat(filepath.Join(a.hostAliasRecordDir(), "5151-899.json")); !os.IsNotExist(err) {
+		t.Errorf("record of an ended placeholder kept: %v", err)
+	}
+	waitHostsCond(t, func() bool {
+		b, _ := os.ReadFile(p)
+		return strings.Contains(string(b), "10.1.0.10\tldr-0\n")
+	}, "names written by the recovered keeper")
+}
+
+func waitHostsCond(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting: %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

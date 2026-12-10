@@ -343,6 +343,10 @@ type Agent struct {
 	// logged (leavingPod), so each is logged once.
 	leavingIgnored sync.Map
 
+	// hostAliases keeps restored names in placeholders' /etc/hosts
+	// (restore_hostnames.go).
+	hostAliases hostAliasKeeper
+
 	// fabricSessions maps a multi-node gpushare session's pod key to its
 	// directory on this node (see gpushare_fabric.go).
 	fabricSessions sync.Map
@@ -599,6 +603,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.publishBuildInfo()
 	// A capture this agent was holding pods for ended with its last run.
 	a.recoverPodHolds(a.log.WithField("subsys", "pod-hold"))
+	// Restored names kubelet may drop from a placeholder's /etc/hosts are
+	// kept by whichever run of the agent is up.
+	a.recoverHostAliasKeepers(hostNamesProcBase(), a.log.WithField("subsys", "host-aliases"))
 	// So did a dump it was running: replace what it may have left stopped.
 	go a.recoverInterruptedSources(ctx, a.log.WithField("subsys", "capture-marker"))
 
