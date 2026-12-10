@@ -446,40 +446,66 @@ pub async fn auth_middleware(
                 let path = request.uri().path();
                 let parts: Vec<&str> = path.trim_start_matches('/').splitn(2, '/').collect();
                 let is_bucket_op = parts.len() <= 1 || parts[1].is_empty();
-                let s3_action = nvstor_iam::policy::s3_action(&method, is_bucket_op);
-                let s3_resource = if parts.is_empty() || parts[0].is_empty() {
-                    "*".to_string()
-                } else if is_bucket_op {
-                    nvstor_iam::policy::s3_resource_arn(parts[0], None)
+                
+                let mut requests_to_check = Vec::new();
+                
+                if is_bucket_op && method == "POST" && query_params.contains_key("delete") {
+                    // This is a BatchDelete. We must consume the body to parse the keys and check DeleteObject for each.
+                    let (parts_req, body) = request.into_parts();
+                    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+                        Ok(b) => b,
+                        Err(_) => return (StatusCode::BAD_REQUEST, "InvalidBody").into_response(),
+                    };
+                    let body_str = String::from_utf8_lossy(&bytes);
+                    
+                    // Simple parsing matching handlers.rs:
+                    let mut start = 0;
+                    while let Some(idx) = body_str[start..].find("<Key>") {
+                        let key_start = start + idx + 5;
+                        if let Some(end_idx) = body_str[key_start..].find("</Key>") {
+                            let key = &body_str[key_start..key_start + end_idx];
+                            requests_to_check.push(nvstor_iam::types::AccessRequest {
+                                action: "s3:DeleteObject".to_string(),
+                                resource: nvstor_iam::policy::s3_resource_arn(parts[0], Some(key)),
+                            });
+                            start = key_start + end_idx + 6;
+                        } else {
+                            break;
+                        }
+                    }
+                    request = Request::from_parts(parts_req, axum::body::Body::from(bytes));
+                    
+                    if requests_to_check.is_empty() {
+                        requests_to_check.push(nvstor_iam::types::AccessRequest {
+                            action: "s3:DeleteObject".to_string(),
+                            resource: nvstor_iam::policy::s3_resource_arn(parts[0], Some("*")),
+                        });
+                    }
                 } else {
-                    nvstor_iam::policy::s3_resource_arn(parts[0], Some(parts[1]))
-                };
-
-                let access_request = nvstor_iam::types::AccessRequest {
-                    action: s3_action.to_string(),
-                    resource: s3_resource,
-                };
-                let decision = nvstor_iam::policy::evaluate(&policy_docs, &access_request);
-
-                match decision {
-                    nvstor_iam::types::AccessDecision::Deny => {
-                        warn!(
-                            access_key = %access_key,
-                            action = %access_request.action,
-                            "IAM policy denied"
-                        );
-                        return (StatusCode::FORBIDDEN, "AccessDenied").into_response();
-                    }
-                    nvstor_iam::types::AccessDecision::DefaultDeny => {
-                        warn!(
-                            access_key = %access_key,
-                            action = %access_request.action,
-                            "IAM no matching policy"
-                        );
-                        return (StatusCode::FORBIDDEN, "AccessDenied").into_response();
-                    }
-                    nvstor_iam::types::AccessDecision::Allow => {
-                        debug!(access_key = %access_key, action = %s3_action, "IAM allowed");
+                    let s3_action = nvstor_iam::policy::s3_action(&method, is_bucket_op);
+                    let s3_resource = if parts.is_empty() || parts[0].is_empty() {
+                        "*".to_string()
+                    } else if is_bucket_op {
+                        nvstor_iam::policy::s3_resource_arn(parts[0], None)
+                    } else {
+                        nvstor_iam::policy::s3_resource_arn(parts[0], Some(parts[1]))
+                    };
+                    requests_to_check.push(nvstor_iam::types::AccessRequest {
+                        action: s3_action.to_string(),
+                        resource: s3_resource,
+                    });
+                }
+                
+                for access_request in requests_to_check {
+                    let decision = nvstor_iam::policy::evaluate(&policy_docs, &access_request);
+                    match decision {
+                        nvstor_iam::types::AccessDecision::Deny | nvstor_iam::types::AccessDecision::DefaultDeny => {
+                            warn!(access_key = %access_key, action = %access_request.action, "IAM policy denied/no-match");
+                            return (StatusCode::FORBIDDEN, "AccessDenied").into_response();
+                        }
+                        nvstor_iam::types::AccessDecision::Allow => {
+                            debug!(access_key = %access_key, action = %access_request.action, "IAM allowed");
+                        }
                     }
                 }
             }

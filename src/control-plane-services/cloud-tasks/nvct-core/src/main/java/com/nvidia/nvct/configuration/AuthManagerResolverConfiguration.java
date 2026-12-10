@@ -38,7 +38,11 @@ import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jwt.JwtValidators;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.server.resource.authentication.BearerTokenAuthentication;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
@@ -58,19 +62,21 @@ public class AuthManagerResolverConfiguration {
     private final String jwkSetUri;
     private final SignatureAlgorithm jwsAlgorithm;
     private final TrustedJwtIssuerProperties trustedIssuerProperties;
-
+    private final String nvctAudience;
 
     public AuthManagerResolverConfiguration(
             ApiKeysService apiKeysService,
             @Value("${spring.security.oauth2.resourceserver.jwt.jws-algorithms}") String jwsAlgorithm,
             @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuerUri,
             @Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") String jwkSetUri,
+            @Value("${nvcf.notary.audiences.nvct}") String nvctAudience,
             TrustedJwtIssuerProperties trustedIssuerProperties) {
         this.apiKeysService = apiKeysService;
         this.issuerUri = issuerUri;
         this.jwkSetUri = jwkSetUri;
         this.jwsAlgorithm = SignatureAlgorithm.valueOf(jwsAlgorithm); // Fail-fast if invalid.
         this.trustedIssuerProperties = trustedIssuerProperties;
+        this.nvctAudience = nvctAudience;
     }
 
     // Refresh-scoped so trusted-issuers[] changes take effect without a restart.
@@ -135,7 +141,10 @@ public class AuthManagerResolverConfiguration {
                 .withJwkSetUri(jwkSet)
                 .jwsAlgorithm(jwsAlgorithm)
                 .build();
-        decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(issuer));
+        var issuerValidator = JwtValidators.createDefaultWithIssuer(issuer);
+        var audValidator = new JwtClaimValidator<java.util.List<String>>("aud", 
+                aud -> aud != null && aud.contains(nvctAudience));
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(issuerValidator, audValidator));
         return decoder;
     }
 

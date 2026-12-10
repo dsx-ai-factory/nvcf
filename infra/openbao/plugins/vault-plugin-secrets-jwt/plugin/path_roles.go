@@ -51,6 +51,9 @@ type Role struct {
 
 	// Headers defines header values to be set on the issued JWT; each header must be allowed by the plugin config.
 	Headers map[string]interface{} `json:"headers"`
+
+	// AllowedClaims defines claims which are able to be set by the caller.
+	AllowedClaims []string `json:"allowed_claims"`
 }
 
 // Return response data for a role
@@ -61,6 +64,7 @@ func (r *Role) toResponseData() map[string]interface{} {
 		keyHeaders:         r.Headers,
 		keySubjectPattern:  r.SubjectPattern,
 		keyAudiencePattern: r.AudiencePattern,
+		keyAllowedClaims:   r.AllowedClaims,
 	}
 	return respData
 }
@@ -213,6 +217,10 @@ func (b *backend) pathRolesWrite(ctx context.Context, req *logical.Request, d *f
 
 	if newHeaders, ok := d.GetOk(keyHeaders); ok {
 		role.Headers = newHeaders.(map[string]interface{})
+	}
+
+	if newAllowedClaims, ok := d.GetOk(keyAllowedClaims); ok {
+		role.AllowedClaims = newAllowedClaims.([]string)
 	}
 
 	if newAudiencePattern, ok := d.GetOk(keyAudiencePattern); ok {

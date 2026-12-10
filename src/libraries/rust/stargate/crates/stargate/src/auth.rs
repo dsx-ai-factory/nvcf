@@ -41,9 +41,25 @@ impl GrpcWorkerAuthenticator {
         endpoint: &str,
         token_provider: Option<AuthTokenProvider>,
     ) -> Result<Self> {
-        let channel = Channel::from_shared(endpoint.to_string())?
-            .connect()
-            .await?;
+        let uri = tonic::transport::Uri::try_from(endpoint)
+            .map_err(|e| anyhow::anyhow!("invalid worker-auth endpoint URI: {e}"))?;
+
+        if uri.scheme_str() != Some("https") {
+            let is_loopback = uri.host() == Some("127.0.0.1") || uri.host() == Some("localhost") || uri.host() == Some("[::1]");
+            let allow_plaintext = std::env::var("STARGATE_ALLOW_PLAINTEXT_WORKER_AUTH").ok().unwrap_or_default() == "true";
+            if !allow_plaintext {
+                anyhow::bail!("worker authentication endpoint must be HTTPS (or configure STARGATE_ALLOW_PLAINTEXT_WORKER_AUTH=true for testing)");
+            }
+        }
+
+        let mut channel_builder = Channel::builder(uri.clone());
+        if uri.scheme_str() == Some("https") {
+            let tls = tonic::transport::ClientTlsConfig::new().with_native_roots();
+            channel_builder = channel_builder.tls_config(tls)?;
+        }
+
+        let channel = channel_builder.connect().await?;
+
         Ok(Self {
             client: LlmGatewayClient::new(channel),
             token_provider: token_provider.map(Arc::new),

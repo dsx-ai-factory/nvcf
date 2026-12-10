@@ -18,6 +18,8 @@ limitations under the License.
 package clusterdump
 
 import (
+	"fmt"
+	"strings"
 	"os"
 	"path/filepath"
 )
@@ -26,8 +28,16 @@ import (
 // are written 0600 because a dump may contain sensitive material even after
 // redaction.
 func RenderDirectory(dir string, d Dump) error {
+	cleanDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
 	return writeDumpTree(d, func(rel string, body []byte) error {
 		full := filepath.Join(dir, filepath.FromSlash(rel))
+		cleanFull, _ := filepath.Abs(full)
+		if !strings.HasPrefix(cleanFull, cleanDir+string(filepath.Separator)) {
+			return fmt.Errorf("path escapes dump directory: %s", rel)
+		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			return err
 		}

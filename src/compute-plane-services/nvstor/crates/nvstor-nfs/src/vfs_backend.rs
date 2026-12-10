@@ -54,7 +54,10 @@ impl VfsBackend {
 
     pub fn lookup(&self, parent_ino: u64, name: &str, ctx: &CallerCtx) -> Result<InodeAttrs> {
         match self {
-            Self::Synthetic(v) => v.lookup(parent_ino, name),
+            Self::Synthetic(v) => {
+                v.check_permission(parent_ino, ctx.uid, ctx.gid, 1)?;
+                v.lookup(parent_ino, name)
+            }
             Self::Passthrough(v) => v.lookup(parent_ino, name, ctx),
         }
     }
@@ -84,6 +87,15 @@ impl VfsBackend {
     ) -> Result<InodeAttrs> {
         match self {
             Self::Synthetic(v) => {
+                if ctx.uid != 0 {
+                    let attrs = v.getattr(ino)?;
+                    if attrs.uid != ctx.uid {
+                        return Err(crate::vfs::NvstorError::PermissionDenied.into());
+                    }
+                    if uid.is_some() && uid.unwrap() != attrs.uid {
+                        return Err(crate::vfs::NvstorError::PermissionDenied.into());
+                    }
+                }
                 if let Some(m) = mode {
                     v.set_mode(ino, m);
                 }
@@ -129,7 +141,10 @@ impl VfsBackend {
 
     pub fn read(&self, ino: u64, offset: u64, len: u64, ctx: &CallerCtx) -> Result<Vec<u8>> {
         match self {
-            Self::Synthetic(v) => v.read(ino, offset, len),
+            Self::Synthetic(v) => {
+                v.check_permission(ino, ctx.uid, ctx.gid, 4)?;
+                v.read(ino, offset, len)
+            }
             Self::Passthrough(v) => v.read(ino, offset, len, ctx),
         }
     }
@@ -144,14 +159,20 @@ impl VfsBackend {
         ctx: &CallerCtx,
     ) -> Result<usize> {
         match self {
-            Self::Synthetic(v) => v.read_into(ino, offset, buf),
+            Self::Synthetic(v) => {
+                v.check_permission(ino, ctx.uid, ctx.gid, 4)?;
+                v.read_into(ino, offset, buf)
+            }
             Self::Passthrough(v) => v.read_into(ino, offset, buf, ctx),
         }
     }
 
     pub fn write(&self, ino: u64, offset: u64, data: &[u8], ctx: &CallerCtx) -> Result<usize> {
         match self {
-            Self::Synthetic(v) => v.write(ino, offset, data),
+            Self::Synthetic(v) => {
+                v.check_permission(ino, ctx.uid, ctx.gid, 2)?;
+                v.write(ino, offset, data)
+            }
             Self::Passthrough(v) => v.write(ino, offset, data, ctx),
         }
     }
@@ -167,9 +188,16 @@ impl VfsBackend {
         ctx: &CallerCtx,
     ) -> Result<(InodeAttrs, bool)> {
         match self {
-            Self::Synthetic(v) => v
-                .create_file(parent_ino, name, mode)
-                .map(|attrs| (attrs, true)),
+            Self::Synthetic(v) => {
+                v.check_permission(parent_ino, ctx.uid, ctx.gid, 3)?;
+                v.create_file(parent_ino, name, mode).map(|attrs| {
+                    v.set_owner(attrs.ino, ctx.uid, ctx.gid);
+                    let mut new_attrs = attrs;
+                    new_attrs.uid = ctx.uid;
+                    new_attrs.gid = ctx.gid;
+                    (new_attrs, true)
+                })
+            }
             Self::Passthrough(v) => v.create_file(parent_ino, name, mode, ctx),
         }
     }
@@ -182,28 +210,46 @@ impl VfsBackend {
         ctx: &CallerCtx,
     ) -> Result<InodeAttrs> {
         match self {
-            Self::Synthetic(v) => v.mkdir(parent_ino, name, mode),
+            Self::Synthetic(v) => {
+                v.check_permission(parent_ino, ctx.uid, ctx.gid, 3)?;
+                v.mkdir(parent_ino, name, mode).map(|attrs| {
+                    v.set_owner(attrs.ino, ctx.uid, ctx.gid);
+                    let mut new_attrs = attrs;
+                    new_attrs.uid = ctx.uid;
+                    new_attrs.gid = ctx.gid;
+                    new_attrs
+                })
+            }
             Self::Passthrough(v) => v.mkdir(parent_ino, name, mode, ctx),
         }
     }
 
     pub fn unlink(&self, parent_ino: u64, name: &str, ctx: &CallerCtx) -> Result<()> {
         match self {
-            Self::Synthetic(v) => v.unlink(parent_ino, name),
+            Self::Synthetic(v) => {
+                v.check_permission(parent_ino, ctx.uid, ctx.gid, 3)?;
+                v.unlink(parent_ino, name)
+            }
             Self::Passthrough(v) => v.unlink(parent_ino, name, ctx),
         }
     }
 
     pub fn rmdir(&self, parent_ino: u64, name: &str, ctx: &CallerCtx) -> Result<()> {
         match self {
-            Self::Synthetic(v) => v.rmdir(parent_ino, name),
+            Self::Synthetic(v) => {
+                v.check_permission(parent_ino, ctx.uid, ctx.gid, 3)?;
+                v.rmdir(parent_ino, name)
+            }
             Self::Passthrough(v) => v.rmdir(parent_ino, name, ctx),
         }
     }
 
     pub fn lookupp(&self, ino: u64, ctx: &CallerCtx) -> Result<InodeAttrs> {
         match self {
-            Self::Synthetic(v) => v.lookupp(ino),
+            Self::Synthetic(v) => {
+                v.check_permission(ino, ctx.uid, ctx.gid, 1)?;
+                v.lookupp(ino)
+            }
             Self::Passthrough(v) => v.lookupp(ino, ctx),
         }
     }
@@ -224,7 +270,11 @@ impl VfsBackend {
         ctx: &CallerCtx,
     ) -> Result<()> {
         match self {
-            Self::Synthetic(v) => v.rename(from_dir, from_name, to_dir, to_name),
+            Self::Synthetic(v) => {
+                v.check_permission(from_dir, ctx.uid, ctx.gid, 3)?;
+                v.check_permission(to_dir, ctx.uid, ctx.gid, 3)?;
+                v.rename(from_dir, from_name, to_dir, to_name)
+            }
             Self::Passthrough(v) => v.rename(from_dir, from_name, to_dir, to_name, ctx),
         }
     }
@@ -280,7 +330,16 @@ impl VfsBackend {
         ctx: &CallerCtx,
     ) -> Result<InodeAttrs> {
         match self {
-            Self::Synthetic(v) => v.create_symlink(parent_ino, name, target),
+            Self::Synthetic(v) => {
+                v.check_permission(parent_ino, ctx.uid, ctx.gid, 3)?;
+                v.create_symlink(parent_ino, name, target).map(|attrs| {
+                    v.set_owner(attrs.ino, ctx.uid, ctx.gid);
+                    let mut new_attrs = attrs;
+                    new_attrs.uid = ctx.uid;
+                    new_attrs.gid = ctx.gid;
+                    new_attrs
+                })
+            }
             Self::Passthrough(v) => v.create_symlink(parent_ino, name, target, ctx),
         }
     }
@@ -338,7 +397,10 @@ impl VfsBackend {
 
     pub fn allocate(&self, ino: u64, offset: u64, length: u64, ctx: &CallerCtx) -> Result<()> {
         match self {
-            Self::Synthetic(v) => v.allocate(ino, offset, length),
+            Self::Synthetic(v) => {
+                v.check_permission(ino, ctx.uid, ctx.gid, 2)?;
+                v.allocate(ino, offset, length)
+            }
             Self::Passthrough(v) => v.allocate(ino, offset, length, false, ctx),
         }
     }
@@ -348,7 +410,10 @@ impl VfsBackend {
             // Synthetic Vfs treats DEALLOCATE the same as a zero fill — until it
             // grows native sparse-file support. Acceptable since v4.2 deallocate
             // is "may be served as a zero-fill" per RFC 7862 §15.4.
-            Self::Synthetic(v) => v.allocate(ino, offset, length),
+            Self::Synthetic(v) => {
+                v.check_permission(ino, ctx.uid, ctx.gid, 2)?;
+                v.allocate(ino, offset, length)
+            }
             Self::Passthrough(v) => v.allocate(ino, offset, length, true, ctx),
         }
     }
