@@ -725,7 +725,7 @@ func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
 	rec.Services = []string{"backend=10.96.0.10", "workers=None"}
 	for _, s := range []*corev1.Service{
 		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.10"}},
-		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "workers"}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "workers"}, Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{"role": "worker"}}},
 	} {
 		if _, err := b.kc.CoreV1().Services("b").Create(ctx, s, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -737,6 +737,15 @@ func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, ph, h := b.groupBed(t, rec, "b", "10.1.0.6")
+	// The headless workers Service selects the restore's worker.
+	w, err := b.kc.CoreV1().Pods("b").Get(ctx, "ph-ck-w", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Labels = map[string]string{"role": "worker"}
+	if _, err := b.kc.CoreV1().Pods("b").Update(ctx, w, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -761,5 +770,68 @@ func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
 		if strings.Join(wk.Names, " ") != "workers.a workers.a.svc" {
 			t.Errorf("%s: headless alias %+v (aliases %+v)", req.CheckpointID, wk, req.HostAliases)
 		}
+	}
+}
+
+// A headless backend Service selects pods this restore does not restore
+// (a Deployment that rolls). Its name cannot be pointed at their addresses:
+// after a rollout the restored processes would resolve it to a dead
+// address, or to an unrelated pod that got it. The restore is refused,
+// naming the Service, before anything is restored; after the rollout no
+// member holds the old address under the name.
+func TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.Services = []string{"backend=None"}
+	sel := map[string]string{"app": "backend"}
+	if _, err := b.kc.CoreV1().Services("b").Create(ctx, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"},
+		Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: sel}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backendPod := func(name, ip string) {
+		t.Helper()
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: name, Labels: sel},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip}}
+		if _, err := b.kc.CoreV1().Pods("b").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		sl := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend-x", Labels: map[string]string{discoveryv1.LabelServiceName: "backend"}},
+			Endpoints: []discoveryv1.Endpoint{{Addresses: []string{ip}}}}
+		if _, err := b.kc.DiscoveryV1().EndpointSlices("b").Update(ctx, sl, metav1.UpdateOptions{}); err != nil {
+			if _, err := b.kc.DiscoveryV1().EndpointSlices("b").Create(ctx, sl, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	backendPod("backend-1", "10.2.0.1")
+	view, ph, h := b.groupBed(t, rec, "b", "10.1.0.6")
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(rctx, view, ph)
+
+	// The backend rolls: its pod and address are replaced.
+	if err := b.kc.CoreV1().Pods("b").Delete(ctx, "backend-1", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backendPod("backend-2", "10.2.0.2")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, req := range h.requests {
+		for _, a := range req.HostAliases {
+			for _, name := range a.Names {
+				if strings.HasPrefix(name, "backend.a") {
+					t.Errorf("%s: %s points at %s, an address of a pod the restore does not restore; after the rollout it is dead", req.CheckpointID, name, a.IP)
+				}
+			}
+		}
+	}
+	if err == nil || !strings.Contains(err.Error(), "backend") || !strings.Contains(err.Error(), "backend-1") {
+		t.Fatalf("restore: %v; want a refusal naming the Service backend and the pod it selects that the restore does not restore", err)
+	}
+	if len(h.requests) != 0 {
+		t.Fatalf("%d member restores started", len(h.requests))
 	}
 }

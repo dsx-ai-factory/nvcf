@@ -15,11 +15,15 @@ package agent
 // the same-named Service of the new namespace in every restored pod's
 // /etc/hosts: a Service with cluster addresses at its counterpart's, each
 // captured address (a dual-stack Service's both) also moved to the
-// counterpart's of its family in the pods' network namespaces; a headless
-// Service at its counterpart's endpoints, as the name would resolve in
-// the new namespace. A captured Service the new namespace does not have,
-// or has without an address its names could point at, refuses the
-// restore: its names would reach the captured instance.
+// counterpart's of its family in the pods' network namespaces. A headless
+// Service's names resolve to its endpoints, addresses a rollout changes,
+// and /etc/hosts holds addresses, not names: they follow the new namespace
+// only as v1's names follow pods, to the restore's own pods, the ones its
+// counterpart selects. A counterpart that selects any other pod (a backend
+// that can roll) refuses the restore, as a captured Service the new
+// namespace does not have, or has without an address its names could
+// point at, does: its names would reach the captured instance, or an
+// address the cluster gives another pod.
 
 import (
 	"fmt"
@@ -29,6 +33,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/labels"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
@@ -46,9 +51,10 @@ type serviceName struct {
 // from into namespace to, the captured Services' cluster addresses moved
 // to their counterparts' ("OLD=NEW,...", for the inet address map) and
 // their names. captured is the record's Services
-// (nscapture.RecordedServices); target the Services of to and slices its
-// EndpointSlices. Into from itself, nothing.
-func crossNamespaceServices(from, to string, captured []string, target []corev1.Service, slices []discoveryv1.EndpointSlice) (string, []serviceName, error) {
+// (nscapture.RecordedServices); target the Services of to, slices its
+// EndpointSlices, pods its pods and own the names of the pods this restore
+// restores. Into from itself, nothing.
+func crossNamespaceServices(from, to string, captured []string, target []corev1.Service, slices []discoveryv1.EndpointSlice, pods []corev1.Pod, own map[string]bool) (string, []serviceName, error) {
 	if from == "" || from == to {
 		return "", nil, nil
 	}
@@ -75,9 +81,14 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 			if nw.Spec.ClusterIP != corev1.ClusterIPNone {
 				return "", nil, lost("that is headless")
 			}
-			ips := serviceEndpoints(name, slices)
+			ips, err := ownEndpoints(nw, slices, pods, own)
+			if err != nil {
+				return "", nil, fmt.Errorf("Service %s of the captured namespace %s is headless, and its counterpart in %s %v: "+
+					"its names (%s.%s.svc) can follow only the restore's own pods; pointed at another pod's address, they would reach "+
+					"whatever holds it after that pod is replaced (a rollout)", name, from, to, err, name, from)
+			}
 			if len(ips) == 0 {
-				return "", nil, lost("with an endpoint")
+				return "", nil, lost("that selects a pod of the restore")
 			}
 			names = append(names, serviceName{IPs: ips, Base: name + "." + from})
 			continue
@@ -114,14 +125,36 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 	return strings.Join(moves, ","), names, nil
 }
 
-// serviceEndpoints are the addresses of headless Service name's endpoints
-// in slices, ready or not (the restore's own placeholders are not ready
-// yet), a terminating one left out, sorted.
-func serviceEndpoints(name string, slices []discoveryv1.EndpointSlice) []string {
-	seen := map[string]bool{}
+// ownEndpoints are the addresses, sorted, of the pods of own that headless
+// Service svc selects: the restore's own pods, whose addresses live as
+// long as the restored processes do. svc selecting any other live pod of
+// pods, having no selector, or listing in slices an endpoint that is not
+// one of own's pods is an error naming it: that address changes when the
+// cluster replaces the pod, and a name frozen to it would not follow.
+func ownEndpoints(svc corev1.Service, slices []discoveryv1.EndpointSlice, pods []corev1.Pod, own map[string]bool) ([]string, error) {
+	if len(svc.Spec.Selector) == 0 {
+		return nil, fmt.Errorf("has no selector (its endpoints are not the restore's pods)")
+	}
+	sel := labels.SelectorFromSet(svc.Spec.Selector)
+	mine := map[string]bool{}
 	var out []string
+	for _, p := range pods {
+		if p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || !sel.Matches(labels.Set(p.Labels)) {
+			continue
+		}
+		if !own[p.Name] {
+			return nil, fmt.Errorf("selects pod %s, which the restore does not restore", p.Name)
+		}
+		if p.Status.PodIP == "" || net.ParseIP(p.Status.PodIP) == nil {
+			return nil, fmt.Errorf("selects pod %s of the restore, which has no address", p.Name)
+		}
+		if !mine[p.Status.PodIP] {
+			mine[p.Status.PodIP] = true
+			out = append(out, p.Status.PodIP)
+		}
+	}
 	for _, sl := range slices {
-		if sl.Labels[discoveryv1.LabelServiceName] != name {
+		if sl.Labels[discoveryv1.LabelServiceName] != svc.Name {
 			continue
 		}
 		for _, ep := range sl.Endpoints {
@@ -129,15 +162,14 @@ func serviceEndpoints(name string, slices []discoveryv1.EndpointSlice) []string 
 				continue
 			}
 			for _, ip := range ep.Addresses {
-				if net.ParseIP(ip) != nil && !seen[ip] {
-					seen[ip] = true
-					out = append(out, ip)
+				if !mine[ip] {
+					return nil, fmt.Errorf("has endpoint %s, which is no pod of the restore", ip)
 				}
 			}
 		}
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
 }
 
 // serviceHostAliases are the /etc/hosts lines of names: each Service's

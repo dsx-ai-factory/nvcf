@@ -829,20 +829,28 @@ cannot serve again.
   namespace points each one at the same-named Service there, before
   anything is restored: its names (`<svc>.<captured ns>`, `.svc`,
   `.svc.<domain>`) in every restored pod's `/etc/hosts`, as the captured
-  pod names are (v1's rule), at the counterpart's cluster addresses, or
-  at a headless counterpart's endpoints (the restore's own pods among
-  them, ready or not); and each captured cluster address moved to the
+  pod names are (v1's rule), at the counterpart's cluster addresses, or,
+  for a headless Service, at the restore's own pods its counterpart
+  selects. `/etc/hosts` holds addresses, not names, and a headless
+  Service's endpoints change with every rollout, so its names follow only
+  the restore's own pods, as v1's names follow pods: a counterpart that
+  selects any pod the restore does not restore, has no selector, or lists
+  an endpoint that is no pod of the restore refuses the restore, naming
+  it (`TestNSRestoreElsewhereDoesNotFreezeAHeadlessBackendsAddresses`,
+  `TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods`);
+  and each captured cluster address moved to the
   counterpart's of its family in the restored pods' inet address map and
   NAT (`restore_services.go`). The cluster domain is the one the captured
   pod names carry; when none does, each restoring agent reads it from
   its pod's resolver search list (`svc.<domain>`), and a pod without one
   fails the restore rather than guess it. A captured Service the new
   namespace lacks, a headless one whose counterpart has a cluster address
-  or no endpoint, or a cluster address with no counterpart of its family
+  or selects none of the restore's pods, or a cluster address with no
+  counterpart of its family
   refuses the restore by name
   (`TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks`,
   `TestCrossNamespaceServicesMoveEveryAddressFamily`,
-  `TestCrossNamespaceServicesPointAHeadlessNameAtTheNewEndpoints`). A
+  `TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods`). A
   record without `serviceRoutes` (none, or the earlier cluster-address
   `services` only) restores only into its own namespace, and is of an
   older rule (`RecordRule` includes `serviceRoutes`), so its
@@ -850,7 +858,9 @@ cannot serve again.
   (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`). Known
   limits: a Service created after the attempt's second read (seconds
   before the dump) is not recorded; a name of a Service that does not
-  exist at capture is not followed.
+  exist at capture is not followed; a cluster address is as stable as its
+  Service, so a Service deleted and created again after the restore gets
+  another address that the restored names do not follow.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
   restores only into its own namespace. Multi-pod Grove gangs stay bound:
