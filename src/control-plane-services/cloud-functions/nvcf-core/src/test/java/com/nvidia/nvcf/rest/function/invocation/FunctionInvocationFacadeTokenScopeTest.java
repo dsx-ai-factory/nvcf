@@ -30,6 +30,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.nvidia.boot.exceptions.ForbiddenException;
+import com.nvidia.boot.exceptions.NotFoundException;
 import com.nvidia.nvcf.configuration.notary.NotaryServiceAuthenticationToken;
 import com.nvidia.nvcf.persistence.function.entity.ApiBodyFormat;
 import com.nvidia.nvcf.persistence.function.entity.FunctionEntity;
@@ -126,9 +127,6 @@ class FunctionInvocationFacadeTokenScopeTest {
     void versionScopedKeyIsPinnedToAllowedVersions() {
         var request = request(new BasicFunctionDto(FUNCTION_A, null));
         var auth = apiKey(Map.of(FUNCTION_A, VERSION_A1.toString()), false, false);
-        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
-                                                       isNull()))
-                .thenReturn(List.of(context(FUNCTION_A, VERSION_A1)));
 
         facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
 
@@ -140,9 +138,6 @@ class FunctionInvocationFacadeTokenScopeTest {
         var request = request(new BasicFunctionDto(FUNCTION_A, null));
         var auth = apiKey(Map.of(FUNCTION_A, VERSION_A1.toString()), false, false);
         var publicVersion = UUID.randomUUID();
-        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
-                                                       isNull()))
-                .thenReturn(List.of(context(FUNCTION_A, publicVersion)));
         when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_A, auth))
                 .thenReturn(List.of(function(FUNCTION_A, publicVersion, "public-owner")));
 
@@ -158,9 +153,6 @@ class FunctionInvocationFacadeTokenScopeTest {
         var request = request(new BasicFunctionDto(FUNCTION_B, null));
         var auth = apiKey(Map.of(FUNCTION_A, "*"), true, false);
         var version = UUID.randomUUID();
-        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_B),
-                                                       isNull()))
-                .thenReturn(List.of(context(FUNCTION_B, version)));
         when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_B, auth))
                 .thenReturn(List.of(function(FUNCTION_B, version, NCA_ID)));
 
@@ -174,9 +166,6 @@ class FunctionInvocationFacadeTokenScopeTest {
         var request = request(new BasicFunctionDto(FUNCTION_B, null));
         var auth = apiKey(Map.of(FUNCTION_A, "*"), false, false);
         var publicVersion = UUID.randomUUID();
-        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_B),
-                                                       isNull()))
-                .thenReturn(List.of(context(FUNCTION_B, publicVersion)));
         when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_B, auth))
                 .thenReturn(List.of(function(FUNCTION_B, publicVersion, NCA_ID)));
 
@@ -191,11 +180,52 @@ class FunctionInvocationFacadeTokenScopeTest {
         var request = request(new BasicFunctionDto(FUNCTION_B, null));
         var auth = apiKey(Map.of(), true, false);
         var publicVersion = UUID.randomUUID();
-        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_B),
-                                                       isNull()))
-                .thenReturn(List.of(context(FUNCTION_B, publicVersion)));
         when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_B, auth))
                 .thenReturn(List.of(function(FUNCTION_B, publicVersion, "other-nca")));
+
+        facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
+
+        assertThat(signedFunctions())
+                .containsExactly(new BasicFunctionDto(FUNCTION_B, publicVersion));
+    }
+
+    @Test
+    void versionlessRequestIsNotRejectedWhenFirstLookupTierIsNotInvocable() {
+        var request = request(new BasicFunctionDto(FUNCTION_A, null));
+        var auth = apiKey(Map.of(FUNCTION_A, VERSION_A1.toString()), false, false);
+        var inactivePublicVersion = UUID.randomUUID();
+        when(validationService.lookupAndValidateAccess(eq(auth), eq(NCA_ID), eq(FUNCTION_A),
+                                                       isNull()))
+                .thenThrow(new NotFoundException("not found"));
+        when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_A, auth))
+                .thenReturn(List.of(function(FUNCTION_A, inactivePublicVersion, "public-owner")));
+
+        facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
+
+        assertThat(signedFunctions()).containsExactlyInAnyOrder(
+                new BasicFunctionDto(FUNCTION_A, VERSION_A1),
+                new BasicFunctionDto(FUNCTION_A, inactivePublicVersion));
+    }
+
+    @Test
+    void sharedFunctionAllowedByAuthorizedWildcardIsSignedAsRequested() {
+        var request = request(new BasicFunctionDto(FUNCTION_B, null));
+        var auth = apiKey(Map.of(), false, true);
+        when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_B, auth))
+                .thenReturn(List.of(function(FUNCTION_B, UUID.randomUUID(), "other-nca")));
+
+        facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
+
+        assertThat(signedFunctions()).containsExactly(new BasicFunctionDto(FUNCTION_B, null));
+    }
+
+    @Test
+    void authorizedWildcardKeyIsPinnedForOwnFunction() {
+        var request = request(new BasicFunctionDto(FUNCTION_B, null));
+        var auth = apiKey(Map.of(), false, true);
+        var publicVersion = UUID.randomUUID();
+        when(validationService.lookupInvocableVersions(NCA_ID, FUNCTION_B, auth))
+                .thenReturn(List.of(function(FUNCTION_B, publicVersion, NCA_ID)));
 
         facade.issueMultiFunctionsInvocationToken(request, NCA_ID, auth);
 

@@ -20,6 +20,7 @@ import static com.nvidia.nvcf.IntegrationTestConfiguration.MOCK_OAUTH2_TOKEN_SER
 import static com.nvidia.nvcf.configuration.notary.NotaryAuthManagerConfiguration.VALIDITY;
 import static com.nvidia.nvcf.service.azp.AuthorizedPartiesService.AUTHORIZED_WILDCARD_ACCOUNT;
 import static com.nvidia.nvcf.util.TestConstants.SCOPE_INVOKE_FUNCTION;
+import static com.nvidia.nvcf.util.TestConstants.TEST_AUTHORIZED_NCA_ID_1;
 import static com.nvidia.nvcf.util.TestConstants.TEST_CLIENT_SUBJECT;
 import static com.nvidia.nvcf.util.TestConstants.TEST_CLIENT_SUBJECT_2;
 import static com.nvidia.nvcf.util.TestConstants.TEST_FUNCTION_ID;
@@ -34,11 +35,13 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.nimbusds.jwt.JWTParser;
+import com.nvidia.nvcf.proto.ClientInvokeResponse;
 import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.invocation.dto.InvocationTokenResponse;
 import com.nvidia.nvcf.rest.function.invocation.dto.MultiFunctionsInvocationTokenRequest;
 import com.nvidia.nvcf.rest.function.management.dto.BasicFunctionDto;
 import com.nvidia.nvcf.service.apikeys.ApiKeyValidationResult.Resource;
+import com.nvidia.nvcf.service.azp.AuthorizedPartiesService;
 import com.nvidia.nvcf.service.token.client.NotaryService.InvocationAssertion;
 import com.nvidia.nvcf.util.MockApiKeysServer;
 import com.nvidia.nvcf.util.MockNotaryServer;
@@ -57,6 +60,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.RequestEntity;
@@ -68,6 +72,9 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
     private static final UUID OTHER_FUNCTION_ID = UUID.randomUUID();
     private static final UUID OTHER_VERSION_ID = UUID.randomUUID();
     private static final UUID PUBLIC_VERSION_ID = UUID.randomUUID();
+
+    @Autowired
+    private AuthorizedPartiesService authPartiesService;
 
     @Value("${nvcf.notary.base-url}")
     private String notaryBaseUrl;
@@ -435,6 +442,35 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
     }
 
     @Test
+    void versionScopedApiKeyGetsBulkTokenWhenPublicVersionIsNotActive() {
+        createFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        shareFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID, AUTHORIZED_WILDCARD_ACCOUNT);
+        setApiKeyResources(new Resource("function", TEST_FUNCTION_ID + "/" + TEST_VERSION_ID_1));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response)).containsExactlyInAnyOrder(
+                new BasicFunctionDto(TEST_FUNCTION_ID, TEST_VERSION_ID_1),
+                new BasicFunctionDto(TEST_FUNCTION_ID, PUBLIC_VERSION_ID));
+    }
+
+    @Test
+    void authorizedFunctionsKeyKeepsSharedFunctionVersionless() {
+        setFunctionActive(TEST_FUNCTION_ID, TEST_VERSION_ID_1);
+        MockApiKeysServer.setResponse(TEST_AUTHORIZED_NCA_ID_1, TEST_OWNER_ID,
+                                      List.of(new Resource("authorized-functions", "*")),
+                                      List.of(SCOPE_INVOKE_FUNCTION));
+
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, null));
+    }
+
+    @Test
     void versionlessTokenOutsideKeyCannotInvokePrivateVersion() {
         createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
         setFunctionActive(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
@@ -452,6 +488,30 @@ class InvocationAssertionTokenControllerTest extends BaseFunctionInvocationTest 
         assertInvocationDenied(API_KEY, TEST_FUNCTION_ID, TEST_VERSION_ID_1);
         assertInvocationDenied(response.getBody().accessToken(), TEST_FUNCTION_ID,
                                TEST_VERSION_ID_1);
+    }
+
+    @Test
+    void pinnedTokenInvokesPublicVersionCreatedAfterIssue() {
+        createFunctionVersion(OTHER_FUNCTION_ID, OTHER_VERSION_ID);
+        createFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        setFunctionActive(TEST_FUNCTION_ID, PUBLIC_VERSION_ID);
+        shareFunctionVersion(TEST_FUNCTION_ID, PUBLIC_VERSION_ID, AUTHORIZED_WILDCARD_ACCOUNT);
+        setApiKeyResources(new Resource("function", OTHER_FUNCTION_ID + "/*"));
+        var response = issueBulkToken(API_KEY, new BasicFunctionDto(TEST_FUNCTION_ID, null));
+        assertThat(intendedFunctions(response))
+                .containsExactly(new BasicFunctionDto(TEST_FUNCTION_ID, PUBLIC_VERSION_ID));
+        var laterVersion = UUID.randomUUID();
+        createFunctionVersion(TEST_FUNCTION_ID, laterVersion);
+        setFunctionActive(TEST_FUNCTION_ID, laterVersion);
+        shareFunctionVersion(TEST_FUNCTION_ID, laterVersion, AUTHORIZED_WILDCARD_ACCOUNT);
+        authPartiesService.clearPublicFunctionCache();
+
+        var invoked = functionAuth(response.getBody().accessToken(), TEST_FUNCTION_ID.toString(),
+                                   laterVersion.toString());
+
+        assertThat(invoked.getFunctionVersionsList())
+                .extracting(ClientInvokeResponse.FunctionVersion::getFunctionVersionId)
+                .containsExactly(laterVersion.toString());
     }
 
     @Test

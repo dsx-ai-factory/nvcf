@@ -172,16 +172,17 @@ public class FunctionInvocationFacade {
                 scoped.add(function);
                 continue;
             }
-            functionInvocationValidationService.lookupAndValidateAccess(
-                    authentication, ncaId, functionId, versionId);
             if (versionId != null) {
+                functionInvocationValidationService.lookupAndValidateAccess(
+                        authentication, ncaId, functionId, versionId);
                 scoped.add(function);
                 continue;
             }
             var invocable = functionInvocationValidationService.lookupInvocableVersions(
                     ncaId, functionId, authentication);
-            if (access.privateFunctionsAllowed()
-                    && invocable.stream().anyMatch(entity -> ncaId.equals(entity.getNcaId()))) {
+            var owned = invocable.stream().anyMatch(entity -> ncaId.equals(entity.getNcaId()));
+            if (!invocable.isEmpty()
+                    && (owned ? access.privateFunctionsAllowed() : access.azpFunctionsAllowed())) {
                 scoped.add(function);
                 continue;
             }
@@ -191,6 +192,11 @@ public class FunctionInvocationFacade {
                 versions.addAll(keyVersions.getAllowedVersions());
             }
             invocable.forEach(entity -> versions.add(entity.getFunctionVersionId()));
+            if (versions.isEmpty()) {
+                // Throws the not-found or forbidden error for the function.
+                functionInvocationValidationService.lookupAndValidateAccess(
+                        authentication, ncaId, functionId, null);
+            }
             versions.forEach(version -> scoped.add(
                     function.toBuilder().functionVersionId(version).build()));
         }
