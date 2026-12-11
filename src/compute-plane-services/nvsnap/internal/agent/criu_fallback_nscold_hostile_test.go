@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -191,14 +192,11 @@ func canRead(t *testing.T, root, rel string, who principal) bool {
 // directory as the webhook seeds a pod whose engine runs as target, with
 // the real helper; it returns the seeded directory.
 //
-// On 2d436a21e the webhook passes no identity (the seed keeps the
-// source's owners and modes, --keep-owners). The redesign gives the seed
-// the target's identity; this function changes with it, the assertions
-// do not.
+// The seed is given the target's identity (--strict --uid --gid
+// --groups); the copy's group is the target's last group.
 func seedFor(t *testing.T, a *Agent, pod *corev1.Pod, target principal) string {
 	t.Helper()
 	ctx := context.Background()
-	_ = target
 	if again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err != nil || again {
 		t.Fatalf("capture: %v again %v", err, again)
 	}
@@ -206,6 +204,7 @@ func seedFor(t *testing.T, a *Agent, pod *corev1.Pod, target principal) string {
 	if !ok || seed.Capture == "" {
 		t.Fatalf("no capture to seed from: %+v %v", seed, ok)
 	}
+	_, _, gen, _ := webhook.ParseNSColdCaptureID(seed.Capture)
 	dst := filepath.Join(t.TempDir(), "cachedir")
 	// An emptyDir's root is open to every user of the pod.
 	if err := os.Mkdir(dst, 0o777); err != nil {
@@ -214,18 +213,20 @@ func seedFor(t *testing.T, a *Agent, pod *corev1.Pod, target principal) string {
 	if err := os.Chmod(dst, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	ready := a.cachedirReadyDir(seed.Capture)
-	marker := filepath.Join(ready, webhook.FallbackReadyFile)
-	if webhook.ValidFallbackGen(seed.Gen) {
-		marker = filepath.Join(ready, webhook.FallbackReadyGenFile(seed.Gen))
+	groups := make([]string, len(target.gids))
+	for i, g := range target.gids {
+		groups[i] = strconv.Itoa(g)
 	}
+	marker := filepath.Join(a.cachedirReadyDir(seed.Capture), webhook.FallbackReadyFile)
 	capture := filepath.Join(a.config.CheckpointDir, seed.Capture)
 	out, err := exec.CommandContext(ctx, helperBin(t), "seed", "--from", filepath.Join(capture, webhook.FallbackCaptureTree), //nolint:gosec // runs the helper under test
 		"--to", dst, "--label", "test", "--index", ".nvsnap-seeded", "--marker", marker, "--deadline", "5",
-		"--links", filepath.Join(capture, webhook.FallbackManifestFile), "--keep-owners").CombinedOutput()
+		"--links", filepath.Join(capture, webhook.FallbackManifestFile), "--strict", "--gen", gen,
+		"--uid", strconv.Itoa(target.uid), "--gid", strconv.Itoa(target.gids[len(target.gids)-1]), "--groups", strings.Join(groups, ",")).CombinedOutput()
 	if err != nil {
 		t.Fatalf("seed: %v\n%s", err, out)
 	}
+	t.Logf("seed: %s", out)
 	return dst
 }
 

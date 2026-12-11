@@ -762,6 +762,9 @@ func (c *criuAutoRestorer) considerFallbackCapture(ctx context.Context, pod *cor
 // captureFallbackRank captures the pod's rank. again reports a capture
 // that may succeed on a later event (the tree was still changing).
 func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.Pod) (again bool, err error) {
+	if pod.Annotations[webhook.FallbackReasonAnnotation] == webhook.FallbackNSCold {
+		return c.captureNSColdRank(ctx, pod) // nscold_cachedir.go
+	}
 	defer metrics.Active("checkpoint")()
 	key, ordinal, err := c.a.podFallbackKey(ctx, pod)
 	if err != nil {
@@ -1024,6 +1027,10 @@ func (a *Agent) markCachedirReady(id string) error {
 // considerFallbackFetch brings the capture a pod is seeded from to this
 // node and marks it ready. The pod may name only its own rank's capture.
 func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev1.Pod) {
+	if pod.Annotations[webhook.FallbackReasonAnnotation] == webhook.FallbackNSCold {
+		c.considerNSColdFetch(ctx, pod) // nscold_cachedir.go
+		return
+	}
 	id := pod.Annotations[webhook.FallbackCaptureAnnotation]
 	if id == "" {
 		return

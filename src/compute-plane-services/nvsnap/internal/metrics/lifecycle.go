@@ -342,6 +342,35 @@ var (
 	}, []string{"class"})
 )
 
+// Cold namespace cachedir (docs/ARCHITECTURE.md): what was left cold, and
+// why. Every label is a bounded enum.
+var (
+	// NSColdCaptureSkips counts cold namespace captures that published
+	// nothing: engine-unknown (its identity could not be read),
+	// still-changing (never quiet), source-changed (changed while copied),
+	// oversize, empty (no compile cache yet).
+	NSColdCaptureSkips = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_capture_skips_total",
+		Help:      "Cold namespace captures that published nothing, by reason (engine-unknown, still-changing, source-changed, oversize, empty).",
+	}, []string{"reason"})
+	// NSColdSeedSkips counts cold namespace pods admitted without a seed
+	// although their rank has a capture: target-unknown (the identity the
+	// pod runs as cannot be known from its spec).
+	NSColdSeedSkips = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_seed_skips_total",
+		Help:      "Cold namespace pods given no seed although their rank has a capture, by reason (target-unknown).",
+	}, []string{"reason"})
+	// NSColdRankReleases counts complete ranks released so the next pod
+	// captures them again: files-lost, node-gone, disk.
+	NSColdRankReleases = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_rank_releases_total",
+		Help:      "Complete cold namespace ranks released for a new capture, by reason (files-lost, node-gone, disk).",
+	}, []string{"reason"})
+)
+
 var lifecycleCollectors = []prometheus.Collector{
 	CaptureOutcomes, CapturePhaseSeconds, CaptureBytes,
 	RestoreOutcomes, RestorePhaseSeconds, RestoreFetches, RestoreFetchSeconds,
@@ -351,6 +380,7 @@ var lifecycleCollectors = []prometheus.Collector{
 	ModelCacheInits, ModelCacheOps, ModelCacheBytes, ModelCacheSourceInits, ModelCacheSourceBytes,
 	RecordsRetired, NamespaceCaptureHoldModes,
 	NamespaceCaptureRuleRecaptureSpent,
+	NSColdCaptureSkips, NSColdSeedSkips, NSColdRankReleases,
 }
 
 // Ranks buckets an instance size: the label stays bounded for instances of
@@ -601,6 +631,24 @@ func CountModelCacheOp(op, result string) {
 // first sight.
 func CountRecordRetired(reason string) {
 	count("records_retired", RecordsRetired, reason)
+}
+
+// CountNSColdCaptureSkip counts a cold namespace capture that published
+// nothing, held on first sight.
+func CountNSColdCaptureSkip(reason string) {
+	count("nscold_capture_skips", NSColdCaptureSkips, reason)
+}
+
+// CountNSColdSeedSkip counts a cold namespace pod given no seed, held on
+// first sight.
+func CountNSColdSeedSkip(reason string) {
+	count("nscold_seed_skips", NSColdSeedSkips, reason)
+}
+
+// CountNSColdRankRelease counts a released cold namespace rank, held on
+// first sight.
+func CountNSColdRankRelease(reason string) {
+	count("nscold_rank_releases", NSColdRankReleases, reason)
 }
 
 // CountRuleRecaptureSpent counts a rule recapture spent by a refusal of

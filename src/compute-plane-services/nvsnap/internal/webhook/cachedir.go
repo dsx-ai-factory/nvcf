@@ -239,6 +239,9 @@ func (m *Mutator) cacheDirCapturePatchesFor(pod *corev1.Pod, elected bool) []Pat
 // cachedir, and the fallback's capture and seed. The configuration is
 // opted in already, so no label is needed.
 func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []PatchOp {
+	if fb.Reason == FallbackNSCold {
+		return m.nsColdPatches(pod, fb)
+	}
 	if m.CacheDir == "" {
 		return nil
 	}

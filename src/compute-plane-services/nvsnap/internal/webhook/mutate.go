@@ -535,13 +535,13 @@ type Mutator struct {
 	// back to the caches, and the cachedir capture of the pod's rank
 	// (criu_fallback.go). Nil: none does.
 	CRIUFallback func(ctx context.Context, namespace, cacheURI string, ordinal int, processConfig string) (CRIUFallback, bool)
-	// CachedirSeed returns the complete cachedir capture of rank ordinal
-	// of configuration cacheURI in namespace's scope, with the bytes and
-	// the generation it recorded, for a GPU pod namespace capture admitted
-	// cold although its function version has a record (FallbackNSCold);
-	// a zero Seed for none yet. ok is false when the scope cannot be read:
-	// the pod is then admitted as it would be without this. Nil: such pods
-	// get no cachedir.
+	// CachedirSeed returns the complete cold namespace capture of rank
+	// ordinal of configuration cacheURI in namespace's scope, with the
+	// bytes and the source it recorded, for a GPU pod namespace capture
+	// admitted cold although its function version has a record
+	// (FallbackNSCold, nscold.go); a zero seed for none yet. ok is false
+	// when the scope cannot be read: the pod is then admitted as it would
+	// be without this. Nil: such pods get no cachedir.
 	CachedirSeed func(ctx context.Context, namespace, cacheURI string, ordinal int) (seed CachedirSeed, ok bool)
 	// CRIUScope returns the tenant scope of a namespace, the value a CRIU
 	// capture records under checkpointstore.CRIUScopeMetaKey. Nil: the

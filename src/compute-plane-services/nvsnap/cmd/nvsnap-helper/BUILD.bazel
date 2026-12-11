@@ -6,10 +6,14 @@ go_library(
         "main.go",
         "modelcache.go",
         "pidfloor.go",
+        "seed_strict.go",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/cmd/nvsnap-helper",
     visibility = ["//visibility:private"],
-    deps = ["//src/compute-plane-services/nvsnap/internal/modelcache"],
+    deps = [
+        "//src/compute-plane-services/nvsnap/internal/fsaccess",
+        "//src/compute-plane-services/nvsnap/internal/modelcache",
+    ],
 )
 
 go_binary(
@@ -21,15 +25,14 @@ go_binary(
 go_test(
     name = "nvsnap-helper_test",
     srcs = [
-        "main_eleventh_test.go",
-        "main_seedgen_test.go",
         "main_test.go",
         "modelcache_test.go",
         "pidfloor_test.go",
+        "seed_strict_test.go",
     ],
     embed = [":nvsnap-helper_lib"],
     deps = [
+        "//src/compute-plane-services/nvsnap/internal/fsaccess",
         "//src/compute-plane-services/nvsnap/internal/modelcache",
-        "@org_golang_x_sys//unix",
     ],
 )
