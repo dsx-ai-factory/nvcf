@@ -498,12 +498,20 @@ static int avoid_hit(struct vctx *c, int kind, uint32_t n)
     return 0;
 }
 
+/* Numbers are unique per device, not per context: a process may open one
+ * NIC more than once, and each context's objects share its numbers. */
+static int same_dev(const struct vctx *a, const struct vctx *b)
+{
+    return a == b || !strcmp(a->dev.name, b->dev.name);
+}
+
 /* omu held. Whether n may not be the number of a new queue pair on c:
- * an old number peers translate, or the visible number of a live one. */
+ * an old number peers translate, or the visible number of a live one on
+ * its device (any context of it). */
 static int qpn_taken(struct vctx *c, uint32_t n)
 {
     if (avoid_hit(c, 0, n)) return 1;
-    for (int i = 0; i < n_qps; i++) if (qps[i]->pd->c == c && qps[i]->v.qp_num == n) return 1;
+    for (int i = 0; i < n_qps; i++) if (same_dev(qps[i]->pd->c, c) && qps[i]->v.qp_num == n) return 1;
     return 0;
 }
 
@@ -511,7 +519,7 @@ static int qpn_taken(struct vctx *c, uint32_t n)
 static int rkey_taken(struct vctx *c, uint32_t k)
 {
     if (avoid_hit(c, 1, k)) return 1;
-    for (int i = 0; i < n_mrs; i++) if (mrs[i]->pd->c == c && mrs[i]->v.rkey == k) return 1;
+    for (int i = 0; i < n_mrs; i++) if (same_dev(mrs[i]->pd->c, c) && mrs[i]->v.rkey == k) return 1;
     return 0;
 }
 
@@ -775,9 +783,15 @@ static int key_used(struct u32map *m, uint32_t k)
         if (!x_) errno = e_;                                                                      \
         x_; })
 
+/* Set by new_mr when r's rkey was reserved after REG_FRESH checked it (a
+ * remap between the check and the record): r is deregistered, and the
+ * caller registers again (REG). */
+static __thread int mr_raced;
+
 static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int access, uint64_t iova,
                              uint64_t off, size_t dsize, void *addr, size_t len)
 {
+    mr_raced = 0;
     if (!r) return NULL;
     struct vmr *m = calloc(1, sizeof(*m));
     if (!m) { R.dereg_mr(r); errno = ENOMEM; return NULL; }
@@ -786,6 +800,14 @@ static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int acce
     m->v = *r;
     m->v.context = &p->c->v; m->v.pd = &p->v; m->v.addr = addr; m->v.length = len;
     pthread_mutex_lock(&omu);
+    if (rkey_taken(p->c, r->rkey)) {  /* checked and recorded under one omu hold */
+        pthread_mutex_unlock(&omu);
+        free(m);
+        if (R.dereg_mr(r)) stranded("registration");
+        mr_raced = 1;
+        errno = EAGAIN;
+        return NULL;
+    }
     struct u32map *lk = &p->c->lkeys;
     if (lk->t) {
         static uint32_t next = 0x80000000u;
@@ -798,11 +820,19 @@ static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int acce
     return &m->v;
 }
 
+/* new_mr(REG_FRESH(...)) again while the record finds the rkey reserved
+ * since the check, within FRESH_TRIES. */
+#define REG(p, call, ...) ({                                                                     \
+        struct ibv_mr *m_ = NULL;                                                                 \
+        for (int a_ = 0; a_ < FRESH_TRIES; a_++)                                                  \
+            if ((m_ = new_mr(p, REG_FRESH(p, call), __VA_ARGS__)) || !mr_raced) break;            \
+        m_; })
+
 EXPORT struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int access)
 {
     struct vpd *p = (struct vpd *)pd;
     enter();
-    struct ibv_mr *r = new_mr(p, REG_FRESH(p, R.reg_mr(p->real, addr, len, access)), MR_PLAIN, access, (uintptr_t)addr, 0, 0, addr, len);
+    struct ibv_mr *r = REG(p, R.reg_mr(p->real, addr, len, access), MR_PLAIN, access, (uintptr_t)addr, 0, 0, addr, len);
     leave();
     return r;
 }
@@ -812,7 +842,7 @@ EXPORT struct ibv_mr *ibv_reg_mr_iova2(struct ibv_pd *pd, void *addr, size_t len
     struct vpd *p = (struct vpd *)pd;
     if (!R.reg_mr_iova2) { errno = EOPNOTSUPP; return NULL; }
     enter();
-    struct ibv_mr *r = new_mr(p, REG_FRESH(p, R.reg_mr_iova2(p->real, addr, len, iova, access)), MR_IOVA2, access, iova, 0, 0, addr, len);
+    struct ibv_mr *r = REG(p, R.reg_mr_iova2(p->real, addr, len, iova, access), MR_IOVA2, access, iova, 0, 0, addr, len);
     leave();
     return r;
 }
@@ -826,7 +856,7 @@ EXPORT struct ibv_mr *ibv_reg_dmabuf_mr(struct ibv_pd *pd, uint64_t off, size_t 
     if (!R.reg_dmabuf_mr) { errno = EOPNOTSUPP; return NULL; }
     off_t size = lseek(fd, 0, SEEK_END);
     enter();
-    struct ibv_mr *r = new_mr(p, REG_FRESH(p, R.reg_dmabuf_mr(p->real, off, len, iova, fd, access)), MR_DMABUF, access, iova, off,
+    struct ibv_mr *r = REG(p, R.reg_dmabuf_mr(p->real, off, len, iova, fd, access), MR_DMABUF, access, iova, off,
                               size > 0 ? (size_t)size : off + len, (void *)(uintptr_t)iova, len);
     leave();
     return r;
@@ -896,6 +926,8 @@ EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *
     enter();
     a.send_cq = ((struct vcq *)ia->send_cq)->real;
     a.recv_cq = ((struct vcq *)ia->recv_cq)->real;
+    int raced = 0;
+again:;
     struct ibv_qp *r = R.create_qp(p->real, &a), *held[FRESH_TRIES];
     /* Again while its number is one peers translate (qpn_taken), holding
      * the taken ones so the provider cannot hand them back. err: why there
@@ -933,6 +965,17 @@ EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *
     pthread_mutex_init(&q->v.mutex, NULL);
     pthread_cond_init(&q->v.cond, NULL);
     pthread_mutex_lock(&omu);
+    if (qpn_taken(p->c, r->qp_num)) {  /* reserved since the check: checked and recorded under one omu hold */
+        pthread_mutex_unlock(&omu);
+        pthread_mutex_destroy(&q->rmu), pthread_mutex_destroy(&q->v.mutex), pthread_cond_destroy(&q->v.cond);
+        free(q);
+        if (R.destroy_qp(r)) stranded("queue pair");
+        if (++raced < FRESH_TRIES) goto again;
+        logf_("a queue pair kept getting numbers peers translate (%d tries): refused", FRESH_TRIES);
+        errno = EAGAIN;
+        leave();
+        return NULL;
+    }
     PUSHP(qps, n_qps, q);
     q->slot = qslot_add(q);
     if (q->slot < 0) logf_("queue pair %u: no slot left to track its receives: this process cannot be checkpointed", r->qp_num);
@@ -2102,6 +2145,21 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
             PUSHP(sent, n_sent, x);
         }
     }
+    /* One port row per old GID: entries that shared it before (RoCE v1
+     * and v2 can) but are found at different addresses here leave no
+     * single answer for a peer. Refuse the exchange (the pod starts cold)
+     * rather than send one of them; entries that agree still coalesce. */
+    for (int j = 0; j < n_sent; j++)
+        for (int k = j + 1; k < n_sent; k++)
+            if (!memcmp(sent[k].e->old.raw, sent[j].e->old.raw, 16) &&
+                memcmp(sent[k].e->cur.raw, sent[j].e->cur.raw, 16)) {
+                hex16(&sent[j].e->old, a);
+                logf_("exchange refused: GID %s (entries %d and %d of port %d) is at two addresses after the restore", a,
+                      sent[j].e->index, sent[k].e->index, sent[j].e->port);
+                free(sent);
+                pthread_mutex_unlock(&omu);
+                return -1;
+            }
     for (int j = 0; j < n_sent; j++) {
         struct vctx *c = sent[j].c;
         struct vgid *e = sent[j].e;

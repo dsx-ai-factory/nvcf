@@ -485,7 +485,12 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   exchange (`nvsnap_ibv_map`), with each process's count of its keys per
   port and, on each queue pair row, the process's token. It adds them only
   for the queue pairs NCCL had connected, whose GID entries the restore
-  picked again. Across nodes, the agent's fabric session merges them.
+  picked again. A peer reads one port row per old GID. Two entries can
+  share an old GID (RoCE v1 and v2 can) and still be found at different
+  addresses here. In that case `fabmap` refuses (`err the verbs exchange
+  has no single address for a GID NCCL used`) and the pod starts cold.
+  Entries that agree share one row. Across nodes, the agent's fabric
+  session merges them.
   Without `--fabric-map`, the tool merges the lists of the pods' own
   processes. `remap` (`nvsnap_ibv_connect`) then brings each queue pair to
   RTR and RTS with its peer's new numbers, and `resume` lets NCCL's verbs
@@ -493,11 +498,13 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   restore's exchange only, never an earlier one's.
   - A `remap` with no queue pair to reconnect (none re-created since NCCL's
     calls last ran) reconnects nothing. It still reads the numbers to
-    avoid (below). With NCCL's calls held, and no live queue pair
-    translating through the current peer table, it also takes the
-    exchange as the peer table, and succeeds only if that exchange opens
-    and passes the checks below; otherwise it refuses. In every other case
-    it leaves the peer table alone and returns success.
+    avoid (below). `nvsnap_ibv_connect` also takes the exchange as the
+    peer table when three conditions hold: NCCL's calls are held at the
+    gate, no verbs call is still in flight (the wait for in-flight calls
+    has drained), and no live queue pair translates through the current
+    peer table. It then succeeds only if that exchange opens and passes
+    the checks below; otherwise it refuses. If any condition fails, it
+    leaves the peer table alone and returns success.
   - A `remap` that reconnects queue pairs checks the exchange for every
     queue pair of this restore before it changes any (`nvsnap_ibv_connect`,
     `peer_attr`). That includes queue pairs an earlier try already brought

@@ -2077,6 +2077,7 @@ static void do_fabmap(char *reply, size_t n, const char *path)
     }
     int nv = fp && ibv_devices() > 0 ? ibv.map(fp) : 0;  /* NCCL's queue pairs, keys and ports */
     if (!fp || fclose(fp)) snprintf(reply, n, "err write %.200s: %s", path, strerror(errno));
+    else if (nv < 0) snprintf(reply, n, "err the verbs exchange has no single address for a GID NCCL used (see the log)");
     else snprintf(reply, n, "ok %d fabric handle(s), %d verbs line(s)", n_pubs, nv);
     pthread_mutex_unlock(&mu);
 }

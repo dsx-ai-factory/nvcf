@@ -151,6 +151,14 @@ void fake_err_opcode(int on) { err_opcode = on; }       /* failed completions ca
 void fake_next_lkey(uint32_t k) { next_lkey = k; }
 void fake_next_rkey(uint32_t k) { next_rkey = k; }  /* the next registration's rkey */
 void fake_next_qpn(uint32_t n) { next_qpn = n; }    /* the next queue pair's number */
+/* Called once, at the start of the next queue pair destroy or
+ * deregistration (the white-box race cases); the last numbers made. */
+static void (*on_release)(void);
+static uint32_t last_qpn, last_rkey;
+void fake_on_release(void (*f)(void)) { on_release = f; }
+uint32_t fake_last_qpn(void) { return last_qpn; }
+uint32_t fake_last_rkey(void) { return last_rkey; }
+static void released(void) { void (*f)(void) = on_release; on_release = NULL; if (f) f(); }
 static int create_fail = -1;  /* the create (queue pair or registration) after this many fails, ENOMEM */
 void fake_create_fail(int after) { create_fail = after; }
 static int create_fails(void) { if (create_fail < 0 || create_fail--) return 0; errno = ENOMEM; return 1; }
@@ -367,11 +375,12 @@ struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int acces
     m->m.lkey = 5000 + 1000 * epoch + counter[d]; m->m.rkey = 7000 + 1000 * epoch + counter[d]++;
     if (next_lkey) m->m.lkey = next_lkey, next_lkey = 0;
     if (next_rkey) m->m.rkey = next_rkey, next_rkey = 0;
+    last_rkey = m->m.rkey;
     m->live = 1;
     mrs[n_mrs++] = m;
     return &m->m;
 }
-int ibv_dereg_mr(struct ibv_mr *m) { if (fail_dereg && fail_dereg--) return EBUSY; ((struct fmr *)m)->live = 0; return 0; }
+int ibv_dereg_mr(struct ibv_mr *m) { released(); if (fail_dereg && fail_dereg--) return EBUSY; ((struct fmr *)m)->live = 0; return 0; }
 struct ibv_cq *ibv_create_cq(struct ibv_context *c, int cqe, void *x, struct ibv_comp_channel *ch, int v)
 {
     (void)ch; (void)v;
@@ -391,6 +400,7 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
     q->q.context = pd->context; q->q.pd = pd; q->q.send_cq = a->send_cq; q->q.recv_cq = a->recv_cq;
     q->q.qp_num = 100 + 1000 * epoch + counter[di(pd->context)]++; q->q.state = IBV_QPS_RESET; q->q.qp_type = a->qp_type;
     if (next_qpn) q->q.qp_num = next_qpn, next_qpn = 0;
+    last_qpn = q->q.qp_num;
     q->live = 1;
     qps[n_qps++] = q;
     return &q->q;
@@ -417,6 +427,7 @@ int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
 /* As rdma-core: waits until every event of the queue pair is acknowledged. */
 int ibv_destroy_qp(struct ibv_qp *q)
 {
+    released();
     struct fqp *f = (struct fqp *)q;
     for (int i = 0; i < 3000 && __atomic_load_n(&f->unacked, __ATOMIC_SEQ_CST); i++) usleep(1000);
     if (__atomic_load_n(&f->unacked, __ATOMIC_SEQ_CST)) return EBUSY;
@@ -647,6 +658,7 @@ FK(void, fake_modify_block, int); FK(int, fake_modify_in, void); FK(void, fake_f
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
 FK(int, fake_qp_state, struct ibv_qp *); FK(int, fake_qp_receives, struct ibv_qp *); FK(int, fake_port_in, void);
 FK(void, fake_ports, int); FK(void, fake_gid_fail, int, int);
+FK(void, fake_on_release, void (*)(void)); FK(uint32_t, fake_last_qpn, void); FK(uint32_t, fake_last_rkey, void);
 FK(void, fake_gid, int, int); FK(void, fake_gid_ex_fail, int); FK(int, fake_qp_sgid, struct ibv_qp *); FK(void, fake_ib, int); FK(int, fake_gid_queries, void);
 FK(void, fake_recv_hold, void); FK(int, fake_recv_in, void); FK(void, fake_recv_go, void); FK(int, fake_sends, void);
 static void fakes(void)
@@ -657,12 +669,28 @@ static void fakes(void)
     G(fake_modify_block); G(fake_modify_in); G(fake_fail_dereg);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
     G(fake_qp_receives); G(fake_port_in); G(fake_gid); G(fake_gid_ex_fail); G(fake_qp_sgid); G(fake_ib); G(fake_gid_queries);
-    G(fake_ports); G(fake_gid_fail);
+    G(fake_ports); G(fake_gid_fail); G(fake_on_release); G(fake_last_qpn); G(fake_last_rkey);
     G(fake_recv_hold); G(fake_recv_in); G(fake_recv_go); G(fake_sends);
 #undef G
 }
 
 static char rep[256];
+
+/* "othercollide race": a remap's reservation of the numbers the provider
+ * just gave, made from inside the provider's destroy (see fake_on_release). */
+static union ibv_gid race_gid;
+static uint32_t race_q, race_k;
+static void race_reserve(int kind)
+{
+    pthread_mutex_lock(&omu);
+    struct avoid_set *a = avoid_get(&avoid, &n_avoid, &race_gid);
+    if (kind) map_put(&a->k, race_k = fake_last_rkey(), 1);
+    else map_put(&a->q, race_q = fake_last_qpn(), 1);
+    avoid_epoch++;
+    pthread_mutex_unlock(&omu);
+}
+static void race_reserve_qpn(void) { race_reserve(0); }
+static void race_reserve_rkey(void) { race_reserve(1); }
 static struct ibv_context *ctx;
 static struct ibv_pd *pd;
 static struct ibv_cq *cq;
@@ -1214,6 +1242,32 @@ int main(int argc, char **argv)
                !memcmp(buf + 32, "ping", 4));
         return 0;
     }
+    if (!strcmp(c, "samedev")) {
+        /* Review: after a restore qa and mr keep their old numbers as
+         * visible ones (the provider's are new). NCCL then opens the same
+         * NIC again: a queue pair and a registration made in that second
+         * context must not get those numbers, which peers already use for
+         * qa and mr. */
+        up(1);
+        if (cycle()) return 1;
+        int nd;
+        struct ibv_device **l = ibv_get_device_list(&nd);
+        struct ibv_context *ctx2 = ibv_open_device(l[0]);
+        struct ibv_pd *pd2 = ibv_alloc_pd(ctx2);
+        struct ibv_cq *cq2 = ibv_create_cq(ctx2, 64, NULL, NULL, 0);
+        struct ibv_qp_init_attr ia = { .send_cq = cq2, .recv_cq = cq2, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        uint32_t vq = qa->qp_num, vk = mr->rkey;
+        int moved = ((struct vqp *)qa)->real->qp_num != vq && ((struct vmr *)mr)->real->rkey != vk;
+        fake_next_qpn(vq);
+        struct ibv_qp *q2 = ibv_create_qp(pd2, &ia);
+        fake_next_rkey(vk);
+        static char b2[64];
+        struct ibv_mr *m2 = ibv_reg_mr(pd2, b2, sizeof(b2), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        printf("moved=%d qp=%d qpn_free=%d mr=%d rkey_free=%d\n", moved, q2 != NULL, q2 && q2->qp_num != vq, m2 != NULL,
+               m2 && m2->rkey != vk);
+        return 0;
+    }
     if (!strcmp(c, "othercollide")) {
         /* Another process on this port (token 77) had queue pair 4242 and
          * rkey 424242 before the restore; the exchange says so. After it,
@@ -1242,15 +1296,24 @@ int main(int argc, char **argv)
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
         /* "strand": the rejected candidates cannot be destroyed; "enomem":
-         * the provider fails the retry out of memory. */
-        int strand = argc > 2 && !strcmp(argv[2], "strand"), enomem = argc > 2 && !strcmp(argv[2], "enomem");
-        if (strand) fake_fail_destroy(1);
+         * the provider fails the retry out of memory; "race": while the
+         * rejected candidate is destroyed, after the retry's number passed
+         * the check and before the object is recorded, a remap reserves
+         * that number (race_gid, race_reserve). */
+        /* "strandqp", "strandmr": only that one cannot be destroyed. */
+        int strand = argc > 2 && !strncmp(argv[2], "strand", 6), enomem = argc > 2 && !strcmp(argv[2], "enomem");
+        int strand_qp = strand && strcmp(argv[2], "strandmr"), strand_mr = strand && strcmp(argv[2], "strandqp");
+        int race = argc > 2 && !strcmp(argv[2], "race");
+        race_gid = gid;
+        if (race) fake_on_release(race_reserve_qpn);
+        if (strand_qp) fake_fail_destroy(1);
         if (enomem) fake_create_fail(1);
         fake_next_qpn(4242);
         errno = 0;
         struct ibv_qp *qc = ibv_create_qp(pd, &ia);
         int qerr = errno;
-        if (strand) fake_fail_dereg(1);
+        if (race) fake_on_release(race_reserve_rkey);
+        if (strand_mr) fake_fail_dereg(1);
         if (enomem) fake_create_fail(1);
         fake_next_rkey(424242);
         static char b3[64];
@@ -1258,6 +1321,8 @@ int main(int argc, char **argv)
         struct ibv_mr *m3 = ibv_reg_mr(pd, b3, sizeof(b3), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
         int merr = errno;
         printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
+        if (race) printf("qp_reserved=%d mr_reserved=%d raced=%d\n", qc && qc->qp_num == race_q, m3 && m3->rkey == race_k,
+                         race_q && race_k);
         if (enomem) printf("qp_errno=%s mr_errno=%s\n", qerr == ENOMEM ? "ENOMEM" : qerr == EAGAIN ? "EAGAIN" : "other",
                            merr == ENOMEM ? "ENOMEM" : merr == EAGAIN ? "EAGAIN" : "other");
         if (strand) {
@@ -1291,7 +1356,10 @@ int main(int argc, char **argv)
         pthread_create(&t2, NULL, fence_t, NULL);
         int done = 0;
         for (int i = 0; i < 8000 && !(done = __atomic_load_n(&fence_rc, __ATOMIC_SEQ_CST) != 99); i++) usleep(1000);
-        printf("gid_in=%d fence_done=%d\n", in, done);
+        /* Counted as in flight: the fence timed its drain out (before the
+         * provider let go), not answered as if no call were running. */
+        printf("gid_in=%d fence_done=%d fence_rc=%d drain_timeout=%d\n", in, done, done ? fence_rc : 99,
+               done && strstr(rep, "did not return in 2 s") != NULL);
         fflush(stdout);
         fake_gid_block(0);
         pthread_join(t2, NULL);
@@ -2071,6 +2139,48 @@ int main(int argc, char **argv)
         printf("nccl_connect=%d held_after_open=%d remap=%d\n", r1 || r2, held, k);
         return 0;
     }
+    if (!strcmp(c, "ambiggid")) {
+        /* Review: entries 3 (qa and qb's, RoCE v2) and 4 (RoCE v1, read by
+         * NCCL; qc at INIT may connect from it) hold the same GID. After
+         * the restore they are found again at the addresses how says
+         * ("agree": the same; "differ": entry 4 elsewhere). One old GID,
+         * two addresses: no port row can be right for both. */
+        up(1);
+        fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V1);
+        union ibv_gid g3, g4;
+        ibv_query_gid(ctx, 1, 3, &g3);
+        ibv_query_gid(ctx, 1, 4, &g4);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        if (nvsnap_ibv_restore(rep, sizeof(rep))) return printf("restore: %s\n", rep), 1;
+        FILE *devnull = fopen("/dev/null", "w");
+        nvsnap_ibv_map(devnull);  /* entry 4 is looked up again here (pending_gid) */
+        fclose(devnull);
+        struct vctx *vc = (struct vctx *)ctx;
+        int found = 0;
+        for (int i = 0; i < vc->n_gids; i++)
+            if (vc->gids[i].port == 1 && vc->gids[i].index == 4 && !vc->gids[i].stale) {
+                found = 1;
+                if (argc > 2 && !strcmp(argv[2], "differ")) vc->gids[i].cur.raw[15] ^= 0x5a;
+            }
+        char *mb = NULL, w1[160], w2[160], hex3[33];
+        size_t len = 0;
+        FILE *f = open_memstream(&mb, &len);
+        int lines = nvsnap_ibv_map(f);
+        fclose(f);
+        hex16(&g3, hex3);
+        int ports = 0, off = 0, k;
+        while (mb && sscanf(mb + off, "%159s %159s%n", w1, w2, &k) == 2)
+            off += k, ports += !strncmp(w1, "ibvp:", 5) && !strncmp(w1 + 5, hex3, 32);
+        free(mb);
+        printf("same_old=%d entry4=%d map=%d ports=%d\n", !memcmp(&g3, &g4, 16), found, lines < 0 ? -1 : lines > 0, ports);
+        return 0;
+    }
     if (!strcmp(c, "mapnoav")) {
         /* qc is at INIT (no RTR address) at the capture, and NCCL read GID
          * index 0, which no connected queue pair uses. The exchange sends no
@@ -2102,9 +2212,14 @@ int main(int argc, char **argv)
             if (vc->gids[i].port == 1 && vc->gids[i].index == 0 && !vc->gids[i].stale &&
                 !R.query_gid(vc->real, 1, vc->gids[i].cur_index, &now0))
                 hex16(&now0, hexnow0);
-        int rows_qc = 0, port0 = 0, fresh0 = 0, rows_qa = 0, ports = 0, off = 0, k;
+        int rows_qc = 0, port0 = 0, fresh0 = 0, rows_qa = 0, ports = 0, off = 0, k, ibvi0 = 0;
+        char want[64];  /* qc's row under index 0: its visible number -> its re-created one */
+        snprintf(want, sizeof(want), ":%u:", qc->qp_num);
         while (sscanf(buf + off, "%159s %159s%n", w1, w2, &k) == 2) {
             off += k;
+            if (!strncmp(w1, "ibvi:", 5) && !strncmp(w1 + 5, hex0, 32) && !strncmp(w1 + 37, want, strlen(want)) &&
+                strtoul(w2, NULL, 10) == ((struct vqp *)qc)->real->qp_num)
+                ibvi0++;
             uint32_t q = !strncmp(w1, "ibvq:", 5) && strlen(w1) > 38 ? strtoul(w1 + 38, NULL, 10) : 0;
             rows_qc += q == qc->qp_num, rows_qa += q == qa->qp_num;
             if (!strncmp(w1, "ibvp:", 5) && !strncmp(w1 + 5, hex0, 32))
@@ -2113,8 +2228,8 @@ int main(int argc, char **argv)
         }
         free(buf);
         int k2 = reconnect();
-        printf("rows_qc=%d port0=%d fresh0=%d rows_qa=%d ports=%d connect=%d moved0=%d\n", rows_qc, port0, fresh0, rows_qa,
-               ports, k2, hexnow0[0] && strcmp(hex0, hexnow0) != 0);
+        printf("rows_qc=%d port0=%d fresh0=%d rows_qa=%d ports=%d connect=%d moved0=%d ibvi0=%d\n", rows_qc, port0, fresh0,
+               rows_qa, ports, k2, hexnow0[0] && strcmp(hex0, hexnow0) != 0, ibvi0);
         return 0;
     }
     if (!strcmp(c, "forktoken")) {
@@ -2650,6 +2765,7 @@ class Ibv(unittest.TestCase):
                            text=True, timeout=60, env=e)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.probe_stdout = p.stdout  # with the "connect: <reply>" lines
+        self.probe_stderr = p.stderr
         return dict(kv.split("=", 1) for line in p.stdout.splitlines() for kv in line.split() if "=" in kv)
 
     # The connect replies the probe prints ("connect: <reply>"), exactly.
@@ -2778,14 +2894,40 @@ class Ibv(unittest.TestCase):
         out = self.probe("lazyblock")
         self.assertEqual(out["gid_in"], "1", "the connect never reached the provider's GID query: " + self.probe_stdout)
         self.assertEqual(out["fence_done"], "1", "the fence waited on a stalled GID lookup: " + self.probe_stdout)
+        # Review: a lookup outside the verbs gate too would let the fence
+        # succeed with the provider still blocked.
+        self.assertEqual((out["fence_rc"], out["drain_timeout"]), ("-1", "1"), self.probe_stdout)
 
     def test_rejected_number_that_cannot_be_destroyed_refuses_the_checkpoint(self):
         # Review: the provider refused to destroy a queue pair (and a
         # registration) rejected for a number peers translate; its only
         # handle was dropped and the capture went on.
-        out = self.probe("othercollide", "strand")
+        # One process per kind (review): either one alone must refuse.
+        for how in ("strandqp", "strandmr"):
+            with self.subTest(how=how):
+                out = self.probe("othercollide", how)
+                self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
+                                 self.probe_stdout)
+                self.assertNotEqual(out["fence"], "0", "a capture went on past a rejected object it could not destroy")
+
+    def test_numbers_are_unique_per_device_across_contexts(self):
+        # Review: the live-number checks compared contexts, so a second
+        # context on the same NIC could get the visible number of a queue
+        # pair (registration) of the first, which peers already use.
+        out = self.probe("samedev")
+        self.assertEqual(out["moved"], "1", "the restore kept the provider's numbers: " + self.probe_stdout)
         self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"), self.probe_stdout)
-        self.assertNotEqual(out["fence"], "0", "a capture went on past a rejected object it could not destroy")
+
+    def test_number_reserved_between_check_and_record_is_not_kept(self):
+        # Review: the check of a new queue pair's (registration's) number
+        # and its record were two omu sections; a remap's reservation of
+        # that number in between went unseen, and the object kept a number
+        # peers translate. The reservation is made inside the provider's
+        # destroy of the rejected candidate, in that window.
+        out = self.probe("othercollide", "race")
+        self.assertEqual((out["qp"], out["mr"], out["raced"]), ("1", "1", "1"), self.probe_stdout)
+        self.assertEqual((out["qp_reserved"], out["mr_reserved"]), ("0", "0"),
+                         "an object kept a number reserved before it was recorded: " + self.probe_stdout)
 
     def test_provider_error_on_a_retry_is_kept(self):
         # Review: one colliding candidate, then the provider fails out of
@@ -3085,6 +3227,21 @@ class Ibv(unittest.TestCase):
                          "the GID an INIT queue pair may connect from went without a port row, or with its GID from before: %s"
                          % out)
         self.assertEqual((out["rows_qa"], out["ports"], out["connect"]), ("1", "2", "0"), out)
+        # Review: and qc's ibvi row under index 0, which the port row alone
+        # does not show.
+        self.assertEqual(out["ibvi0"], "1", self.probe_stdout)
+
+    def test_one_old_gid_at_two_addresses_refuses_the_exchange(self):
+        # Review: two entries with one old GID, found at different
+        # addresses after the restore; one port row went out for both.
+        # When they agree they still coalesce into one row.
+        for how, want in (("agree", ("1", "1")), ("differ", ("-1", "0"))):
+            with self.subTest(how=how):
+                out = self.probe("ambiggid", how=how)
+                self.assertEqual((out["same_old"], out["entry4"]), ("1", "1"), self.probe_stdout)
+                self.assertEqual((out["map"], out["ports"]), want, self.probe_stdout)
+                if how == "differ":
+                    self.assertIn("is at two addresses after the restore", self.probe_stdout + self.probe_stderr)
 
     def test_forked_process_sends_its_own_key_count_token(self):
         out = self.probe("forktoken")
