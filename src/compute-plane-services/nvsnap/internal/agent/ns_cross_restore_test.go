@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -904,5 +905,75 @@ func TestNSRestoreElsewhereRefusesASourceServiceAtAnotherCapturedVIP(t *testing.
 	defer h.mu.Unlock()
 	if len(h.requests) != 0 {
 		t.Fatalf("%d member restores sent before the refusal", len(h.requests))
+	}
+}
+
+// nsRestoreEngine.Restore end to end, over the group-restore harness (a
+// stub agent per node, gpushare members that report restored): the verify
+// restore of a capture in its own namespace records the pods it made, and
+// when that write fails, the capture being verified is ended
+// (restore-failed) rather than left verifying with nothing to verify it.
+func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("write fails=%v", fail), func(t *testing.T) {
+			b := newCrossBed(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			rec := b.rec
+			rec.State, rec.SourceNamespace = nscapture.StateVerifying, "a"
+			b.put(t, rec)
+			view, ok, why := rec.For("a")
+			if !ok {
+				t.Fatal(why)
+			}
+			h := newGroupRestoreHarness(t, map[string]*CheckpointMetadata{
+				"ck-w":    {SourcePodIP: "10.0.0.1", GPUShareGroup: &GPUShareGroupInfo{Session: "sx", Index: 0, Size: len(view.Checkpoints)}},
+				"ck-fe":   {SourcePodIP: "10.0.0.3", GPUShareGroup: &GPUShareGroupInfo{Session: "sx", Index: 1, Size: len(view.Checkpoints), Companion: true}},
+				"ck-etcd": {SourcePodIP: "10.0.0.4", GPUShareGroup: &GPUShareGroupInfo{Session: "sx", Index: 2, Size: len(view.Checkpoints), Companion: true}},
+			})
+			host, port, err := net.SplitHostPort(strings.TrimPrefix(h.srv.URL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.a.config.ListenAddr = ":" + port
+			if _, err := b.kc.CoreV1().Nodes().Create(ctx, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n"},
+				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: host}}}}, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			var ph []*corev1.Pod
+			for i, id := range view.Checkpoints {
+				p := b.placeholder("a", "ph-"+id, strconv.Itoa(i), id, id == "ck-w")
+				p.Spec.NodeName, p.Status.PodIP = "n", "10.1.0."+strconv.Itoa(10+i)
+				if _, err := b.kc.CoreV1().Pods("a").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				ph = append(ph, p)
+			}
+			if fail {
+				failed := false
+				b.kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					cm, _ := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+					if failed || cm == nil || cm.Name != criuGroupConfigMapName(rec.Key) || cm.Data[groupRestoredPodsKey] == "" {
+						return false, nil, nil
+					}
+					failed = true
+					return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+				})
+			}
+			n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+			if err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph); err != nil {
+				t.Fatalf("restore: %v", err)
+			}
+			cm, err := b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(rec.Key), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch d := cm.Data; {
+			case fail && d["state"] != criuGroupStateRestoreFailed:
+				t.Fatalf("its restored pods unrecorded, the capture is still %q: nothing verifies it: %v", d["state"], d)
+			case !fail && (d["state"] != criuGroupStateVerifying || d[groupRestoredPodsKey] == ""):
+				t.Fatalf("the restore did not record its pods for verification: %v", d)
+			}
+		})
 	}
 }
