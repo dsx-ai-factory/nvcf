@@ -538,15 +538,16 @@ func (a *Agent) recordLogTail(ctx context.Context, pod *corev1.Pod, container st
 	return tail
 }
 
-// boundLogTail is the end of log as the record keeps it: secrets redacted
-// first, so no cut can split one past recognition, then its last
-// gpushareRecordLogLines lines within gpushareRecordLogMax bytes.
+// boundLogTail is the end of log as the record keeps it: its last
+// gpushareRecordLogLines lines, redacted together (redactLines), within
+// gpushareRecordLogMax bytes. Only the lines kept are redacted: a log read
+// can be megabytes. log starts at a line (readTail cuts at one).
 func boundLogTail(log string) string {
-	s := strings.TrimRight(redact.String(log), "\n")
-	if lines := strings.Split(s, "\n"); len(lines) > gpushareRecordLogLines {
-		s = strings.Join(lines[len(lines)-gpushareRecordLogLines:], "\n")
+	lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
+	if len(lines) > gpushareRecordLogLines {
+		lines = lines[len(lines)-gpushareRecordLogLines:]
 	}
-	return lastBytes(s, gpushareRecordLogMax-len(cutMark))
+	return lastBytes(strings.Join(redactLines(lines), "\n"), gpushareRecordLogMax-len(cutMark))
 }
 
 // readPodLogs reads a container's log (podLogs in tests), keeping its
@@ -569,20 +570,26 @@ func (a *Agent) readPodLogs(ctx context.Context, pod *corev1.Pod, opts *corev1.P
 	return readTail(rc, max)
 }
 
-// readTail reads r to its end, keeping its last max bytes.
+// readTail reads r to its end, keeping its last max bytes; from a line's
+// start when it cut r (fromLineStart).
 func readTail(r io.Reader, max int) ([]byte, error) {
 	buf := make([]byte, 0, min(max, 64<<10))
 	chunk := make([]byte, 32<<10)
+	cut := false
 	for {
 		n, err := r.Read(chunk)
 		buf = append(buf, chunk[:n]...)
 		if len(buf) > max {
 			buf = append(buf[:0], buf[len(buf)-max:]...)
-		}
-		if err == io.EOF {
-			return buf, nil
+			cut = true
 		}
 		if err != nil {
+			if cut {
+				buf = fromLineStart(buf)
+			}
+			if err == io.EOF {
+				return buf, nil
+			}
 			return buf, err
 		}
 	}

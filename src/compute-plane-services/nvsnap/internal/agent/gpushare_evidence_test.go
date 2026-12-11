@@ -834,6 +834,31 @@ func TestReadTail(t *testing.T) {
 	if got, _ := readTail(strings.NewReader("short"), 1<<10); string(got) != "short" {
 		t.Errorf("readTail = %q", got)
 	}
+	// A cut inside a line drops that line's end: it can be a secret whose
+	// key the cut left behind, which nothing can redact.
+	secret := "Zq9" + "LmT4vRw2Xs8Kp"
+	log := strings.Repeat("step ok\n", 1000) + "worker: token=" + secret + "\nfinal line\n"
+	if got, _ := readTail(strings.NewReader(log), len(secret[3:]+"\nfinal line\n")); string(got) != "final line\n" {
+		t.Errorf("readTail cut inside a line = %q, want the next whole line", got)
+	}
+}
+
+// boundLogTail redacts only the lines it keeps: a log read can be
+// megabytes, and redacting one whole takes seconds.
+func TestBoundLogTail_RedactsOnlyWhatItKeeps(t *testing.T) {
+	var b strings.Builder
+	for i := 0; b.Len() < 4<<20; i++ {
+		fmt.Fprintf(&b, "step %d ok\n", i)
+	}
+	b.WriteString("worker: Authorization: Bearer " + "Zq9LmT4vRw2Xs8Kp\nFATAL: boom\n")
+	start := time.Now()
+	got := boundLogTail(b.String())
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("boundLogTail of a 4 MiB log took %v", d)
+	}
+	if strings.Contains(got, "Zq9LmT4vRw2Xs8Kp") || !strings.HasSuffix(got, "FATAL: boom") {
+		t.Errorf("boundLogTail = …%q", got[max(0, len(got)-120):])
+	}
 }
 
 // A previous run with an empty log and a current run whose read fails
