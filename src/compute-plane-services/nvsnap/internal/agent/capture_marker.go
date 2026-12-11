@@ -268,7 +268,7 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 	defer cancel()
 	// A marker cannot prove the dump was cut short: a capture whose end
 	// could not be written (a full disk) leaves it saying capturing too.
-	// The proof is the pod's: it reads not Ready, or this agent marked it
+	// The proof is the pod's: its containers read not ready, or this agent marked it
 	// for disposal. A Ready pod is left once its readiness probe had the
 	// time to fail; one without a probe gives no proof and is left.
 	if !dispose {
@@ -337,10 +337,12 @@ var markerNow = time.Now
 // not measured.
 const readinessSlack = 10 * time.Second
 
-// podReadyCondition reads the pod's Ready condition (known: present).
+// podReadyCondition reads the pod's ContainersReady condition (known:
+// present): its containers' own readiness probes, without the readiness
+// gates Ready also waits on, which a healthy pod can lack.
 func podReadyCondition(p *corev1.Pod) (ready, known bool) {
 	for _, c := range p.Status.Conditions {
-		if c.Type == corev1.PodReady {
+		if c.Type == corev1.ContainersReady {
 			return c.Status == corev1.ConditionTrue, true
 		}
 	}
@@ -358,8 +360,8 @@ func readinessWindow(p *corev1.Pod) (window time.Duration, probed bool) {
 		}
 		return time.Duration(v) * time.Second
 	}
-	for _, c := range p.Spec.Containers {
-		pr := c.ReadinessProbe
+	for i := range p.Spec.Containers {
+		pr := p.Spec.Containers[i].ReadinessProbe
 		if pr == nil {
 			continue
 		}

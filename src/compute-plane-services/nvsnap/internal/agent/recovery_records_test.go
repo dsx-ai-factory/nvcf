@@ -481,7 +481,7 @@ func servingPod(name string) *corev1.Pod {
 			ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health"}},
 			PeriodSeconds: 10, FailureThreshold: 3, TimeoutSeconds: 1,
 		}}}},
-		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.ContainersReady, Status: corev1.ConditionTrue}, {Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
 }
 
@@ -570,9 +570,15 @@ func TestRecoverySparesAServingPodWhoseOnlyDoneCopyIsGone(t *testing.T) {
 // Ready pod within its probe window is not judged yet.
 func TestRecoveryDeletesOnlyOnProof(t *testing.T) {
 	notReady := servingPod("p")
-	notReady.Status.Conditions[0].Status = corev1.ConditionFalse
+	notReady.Status.Conditions[0].Status = corev1.ConditionFalse // its containers fail their probe
+	notReady.Status.Conditions[1].Status = corev1.ConditionFalse
 	noProbe := servingPod("p")
 	noProbe.Spec.Containers[0].ReadinessProbe = nil
+	gated := servingPod("p") // its containers serve; a readiness gate is not met yet
+	gated.Status.Conditions = []corev1.PodCondition{
+		{Type: corev1.ContainersReady, Status: corev1.ConditionTrue},
+		{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+	}
 	for name, tc := range map[string]struct {
 		state      string
 		pod        *corev1.Pod
@@ -585,6 +591,7 @@ func TestRecoveryDeletesOnlyOnProof(t *testing.T) {
 		"capturing, Ready, no probe":    {markerCapturing, noProbe, false, false, true},
 		"capturing, Ready, in window":   {markerCapturing, servingPod("p"), false, false, false},
 		"capturing, Ready, past window": {markerCapturing, servingPod("p"), true, false, true},
+		"capturing, gate unmet":         {markerCapturing, gated, true, false, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := Config{CheckpointDir: t.TempDir(), RecordDir: t.TempDir()}
