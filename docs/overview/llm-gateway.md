@@ -136,6 +136,8 @@ These per-model routing fields are mutable. Use `nvcf-cli function update --llm-
 
 For request admission and rate limiting, the gateway uses request estimates until the upstream service returns usage data. Do not depend on gateway-side exact token counts.
 
+For Chat Completions, the gateway asks the upstream service for usage on every request and charges the reported tokens. A stream that is canceled or fails before the upstream service sends its final usage is charged its estimated input tokens only, even when earlier chunks carried running usage. A streaming client that does not set `stream_options.include_usage` to `true` does not receive usage in its stream. The gateway does not relay the usage chunk, which has `usage` and empty `choices`, to that client. Other members that the upstream service puts on that chunk are not relayed.
+
 ## Endpoint Behavior
 
 ### Chat Completions

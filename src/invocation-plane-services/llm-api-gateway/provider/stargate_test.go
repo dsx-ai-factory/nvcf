@@ -1167,7 +1167,7 @@ func TestStargateProviderNewOutboundRequestOmitsFieldsTheClientDidNotSend(t *tes
 			name:       "streaming chat",
 			body:       `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}`,
 			stream:     true,
-			wantFields: []string{"messages", "model", "stream"},
+			wantFields: []string{"messages", "model", "stream", "stream_options"},
 		},
 		{
 			name:       "explicit reasoning fields",
