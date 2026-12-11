@@ -857,7 +857,13 @@ cannot serve again.
   `TestNSRestoreElsewhereKeepsAnUnchangedVIPBalancedOverItsReplicas`). New
   connections go by name, or to the address as kube-proxy serves it then;
   a process that kept a captured address with no socket open to it
-  reaches whatever holds that address. The cluster domain is the one the captured
+  reaches whatever holds that address. Known limit: a restored process
+  that reconnects to a cached single-backend Service address without
+  resolving the name again reaches the source instance while that
+  instance lives (names follow the new instance); the full fix needs a
+  watcher, after the scope freeze
+  (`TestKnownLimitNoNATOnServiceAddressesAfterACrossNamespaceRestore`).
+  The cluster domain is the one the captured
   pod names carry; when none does, each restoring agent reads it from
   its pod's resolver search list (`svc.<domain>`), and a pod without one
   fails the restore rather than guess it. A captured Service the new
