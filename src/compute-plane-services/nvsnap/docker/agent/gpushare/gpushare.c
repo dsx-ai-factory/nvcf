@@ -3250,14 +3250,18 @@ static int rt_dump(int fam, void (*each)(const struct rt *, void *), void *arg)
     struct { struct nlmsghdr h; struct rtmsg r; } req = {
         { NLMSG_LENGTH(sizeof(struct rtmsg)), RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 1, 0 },
         { .rtm_family = (unsigned char)fam } };
-    char buf[16384] __attribute__((aligned(8)));
+    /* On the heap: UCX looks routes up on its threads, whose stack may be
+     * only a few KiB. No room: no routes read (-1), as a failed socket. */
+    enum { RT_BUF = 16384 };
+    char *buf = malloc(RT_BUF);
     struct timeval tv = { 1, 0 };
+    if (!buf) return -1;
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), k = 0, done = 0, intr = 0;
-    if (fd < 0) return -1;
+    if (fd < 0) { free(buf); return -1; }
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     if (send(fd, &req, req.h.nlmsg_len, 0) != (ssize_t)req.h.nlmsg_len) done = 1, k = -1;
     while (!done) {
-        ssize_t got = recv(fd, buf, sizeof(buf), 0);
+        ssize_t got = recv(fd, buf, RT_BUF, 0);
         int left = (int)got;
         if (got <= 0) { k = -1; break; }
         for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
@@ -3282,6 +3286,7 @@ static int rt_dump(int fam, void (*each)(const struct rt *, void *), void *arg)
         }
     }
     close(fd);
+    free(buf);
     return k >= 0 && intr ? RT_DUMP_INTR : k;
 }
 
