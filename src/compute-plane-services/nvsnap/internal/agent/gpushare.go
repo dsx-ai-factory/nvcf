@@ -46,6 +46,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -396,6 +397,9 @@ const toolFailureMax = 8
 // printed, each with how many times it was (a quiesce retried every 250 ms
 // prints the same busy reply hundreds of times); "" when there is none.
 func toolFailures(out string) string {
+	// Redacted first (internal/redact), as lastLines: the lines kept are
+	// joined, which can hide a secret from the redactor.
+	out = redact.String(out)
 	var order []string
 	count := map[string]int{}
 	for _, l := range strings.Split(out, "\n") {
@@ -722,7 +726,11 @@ func intsToStrings(v []int) []string {
 	return out
 }
 
+// lastLines is s's last n lines, joined by " | ". s is redacted first
+// (internal/redact): the join can hide a secret from the redactor, such as
+// a private key's body lines, recognized only one per line.
 func lastLines(s string, n int) string {
+	s = redact.String(s)
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]

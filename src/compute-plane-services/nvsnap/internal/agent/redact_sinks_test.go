@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -274,4 +275,38 @@ func TestRedactSinks_AgentLogFieldsAndErrors(t *testing.T) {
 	a.log.WithField("url", plantedText(markCaller)).WithError(errors.New(plantedText(markEvent))).Warn("fetch failed: " + plantedText(markTermination))
 	a.log.WithFields(logrus.Fields{"tails": []string{plantedText(markLog)}}).Info("tails")
 	assertNoSecret(t, "agent log", buf.String(), markCaller, markEvent, markTermination, markLog)
+}
+
+// A tool's or CRIU's output reaches a record, an event and the agent log
+// only as a tail of its lines, joined on one line (lastLines, tailOfText).
+// The join must not hide a secret from the redactor: the body of a private
+// key whose BEGIN line the tail cut off is recognized line by line, which
+// it no longer is once joined. So the tail is redacted before it is cut.
+func TestRedactSinks_ToolAndCRIUOutputTails(t *testing.T) {
+	body := []string{
+		synth("MIIEpAIBAAKCAQEA", strings.Repeat("q7Zk", 12)),
+		synth("kT9xLm2Pq8Rv", strings.Repeat("W3nB", 13)),
+		synth("ZpR4", strings.Repeat("y8Hc", 15)),
+	}
+	last := synth("c2hv", "cnRMYXN0TGluZQ==")
+	out := strings.Join(append(append([]string{"step 1", "-----BEGIN RSA " + "PRIVATE KEY-----", "MIIfirst" + strings.Repeat("A", 56)}, body...),
+		last, "-----END RSA "+"PRIVATE KEY-----", "Error (criu/cr-restore.c:1): restore failed"), "\n")
+	markers := append(append([]string{}, body...), last)
+	te := &toolError{args: []string{"suspend"}, err: errors.New("exit status 1"), out: out}
+	for sink, text := range map[string]string{
+		"lastLines":        lastLines(out, 6),
+		"tailOfText":       tailOfText(out, 6),
+		"tool error":       te.Error(),
+		"tool error, kept": recordText(te.Error()),
+	} {
+		got := redact.String(text)
+		for _, m := range markers {
+			if strings.Contains(got, m) {
+				t.Errorf("%s: a private key's body line reached the sink: %s", sink, got)
+			}
+		}
+		if !strings.Contains(got, "restore failed") {
+			t.Errorf("%s: the tail lost what failed: %s", sink, got)
+		}
+	}
 }
