@@ -68,14 +68,20 @@ func plantedSecrets() []plantedSecret {
 // probeToken is a token in an HTTP probe's URL.
 var probeToken = synth("PROBETOKsynth", "0123456789")
 
-// plantedContext is a harmless line beside the secrets: each sink must
-// keep it, so that a path that did not run cannot pass.
-const plantedContext = "nvsnap-planted-context-line"
+// Harmless markers, one per source, planted beside the secrets: each sink
+// must keep the markers of the sources it is fed from, so that a path
+// that did not run, or a source no longer read, cannot pass.
+const (
+	markLog         = "nvsnap-marker-pod-log"
+	markTermination = "nvsnap-marker-termination"
+	markEvent       = "nvsnap-marker-pod-event"
+	markCaller      = "nvsnap-marker-caller-text"
+)
 
-// plantedText is every planted secret, one per line, with plantedContext.
-func plantedText() string {
+// plantedText is every planted secret, one per line, after marker.
+func plantedText(marker string) string {
 	var b strings.Builder
-	b.WriteString(plantedContext + "\n")
+	b.WriteString(marker + "\n")
 	for _, s := range plantedSecrets() {
 		b.WriteString("worker: " + s.text + "\n")
 	}
@@ -83,11 +89,13 @@ func plantedText() string {
 }
 
 // assertNoSecret fails t when sink's output holds any planted secret, or
-// lacks plantedContext when mustHaveContext.
-func assertNoSecret(t *testing.T, sink, out string, mustHaveContext bool) {
+// lacks any of markers, the sources it must have been fed from.
+func assertNoSecret(t *testing.T, sink, out string, markers ...string) {
 	t.Helper()
-	if mustHaveContext && !strings.Contains(out, plantedContext) {
-		t.Errorf("%s: the planted text never reached this sink (path did not run?):\n%s", sink, out)
+	for _, m := range markers {
+		if !strings.Contains(out, m) {
+			t.Errorf("%s: %s never reached this sink (path did not run, or the source is no longer read)", sink, m)
+		}
 	}
 	for _, s := range plantedSecrets() {
 		if strings.Contains(out, s.marker) {
@@ -99,35 +107,41 @@ func assertNoSecret(t *testing.T, sink, out string, mustHaveContext bool) {
 	}
 }
 
-// plantedLogs is a kube client whose every pod log read returns body.
+// plantedLogs is a kube client whose every pod log read returns body, or
+// previous when it is set and the read is of the previous run.
 type plantedLogs struct {
 	kubernetes.Interface
-	body string
+	body, previous string
 }
 
 func (p plantedLogs) CoreV1() typedcorev1.CoreV1Interface {
-	return plantedCore{p.Interface.CoreV1(), p.body}
+	return plantedCore{p.Interface.CoreV1(), p}
 }
 
 type plantedCore struct {
 	typedcorev1.CoreV1Interface
-	body string
+	p plantedLogs
 }
 
 func (c plantedCore) Pods(ns string) typedcorev1.PodInterface {
-	return plantedPods{c.CoreV1Interface.Pods(ns), ns, c.body}
+	return plantedPods{c.CoreV1Interface.Pods(ns), ns, c.p}
 }
 
 type plantedPods struct {
 	typedcorev1.PodInterface
-	ns, body string
+	ns string
+	p  plantedLogs
 }
 
 func (p plantedPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.Request {
 	_ = p.PodInterface.GetLogs(name, opts) // the fake's reactors still see the read
+	body := p.p.body
+	if opts.Previous && p.p.previous != "" {
+		body = p.p.previous
+	}
 	c := &fakerest.RESTClient{
 		Client: fakerest.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(p.body))}, nil
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 		}),
 		NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
 		GroupVersion:         corev1.SchemeGroupVersion,
@@ -142,7 +156,7 @@ func (p plantedPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.Requ
 func sinkAgent(t *testing.T) (*Agent, *bytes.Buffer, *k8sevents.FakeRecorder) {
 	t.Helper()
 	a, _ := fallbackAgent(t)
-	a.kubeClient = plantedLogs{a.kubeClient, plantedText()}
+	a.kubeClient = plantedLogs{Interface: a.kubeClient, body: plantedText(markLog)}
 	var buf bytes.Buffer
 	a.log = sinkLogger(&buf)
 	rec := k8sevents.NewFakeRecorder(64)
@@ -195,9 +209,9 @@ func TestRedactSinks_FirstFailedRunLog(t *testing.T) {
 	if !strings.Contains(buf.String(), "first failed run") {
 		t.Fatalf("the first failed run was not logged:\n%s", buf.String())
 	}
-	assertNoSecret(t, "agent log", buf.String(), true)
-	assertNoSecret(t, "group record", allRecords(t, a), false)
-	assertNoSecret(t, "events", recorded(rec), false)
+	assertNoSecret(t, "agent log", buf.String(), markLog)
+	assertNoSecret(t, "group record", allRecords(t, a))
+	assertNoSecret(t, "events", recorded(rec))
 }
 
 // #3982 P1 and P2: a pod replaced after failing under the library. Its
@@ -212,7 +226,7 @@ func TestRedactSinks_ReplacedPodEvidence(t *testing.T) {
 	pod := withLibrary(crashing(enginePod(0), 2, 137))
 	term := pod.Status.ContainerStatuses[0].LastTerminationState.Terminated
 	term.StartedAt, term.FinishedAt = metav1.NewTime(now.Add(-time.Minute)), metav1.NewTime(now)
-	term.Message = plantedText()
+	term.Message = plantedText(markTermination)
 	pod.Spec.Containers[0].ReadinessProbe = &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health?token=" + probeToken, Port: intstr.FromInt32(8000)}},
 	}
@@ -226,7 +240,7 @@ func TestRedactSinks_ReplacedPodEvidence(t *testing.T) {
 	if _, err := a.kubeClient.CoreV1().Events("fn").Create(ctx, &corev1.Event{
 		ObjectMeta:     metav1.ObjectMeta{Name: "k", Namespace: "fn"},
 		InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "fn", Name: "engine-0", UID: "uid-0"},
-		Reason:         "Unhealthy", Message: "Readiness probe failed: " + plantedText(), LastTimestamp: metav1.NewTime(now),
+		Reason:         "Unhealthy", Message: "Readiness probe failed: " + plantedText(markEvent), LastTimestamp: metav1.NewTime(now),
 	}, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -238,9 +252,9 @@ func TestRedactSinks_ReplacedPodEvidence(t *testing.T) {
 	if !strings.Contains(records, "/health") || !strings.Contains(records, "/live") {
 		t.Errorf("the record lost the probes' paths:\n%s", records)
 	}
-	assertNoSecret(t, "group record", records, true)
-	assertNoSecret(t, "agent log", buf.String(), true)
-	assertNoSecret(t, "events", recorded(rec), false)
+	assertNoSecret(t, "group record", records, markTermination, markEvent)
+	assertNoSecret(t, "agent log", buf.String(), markLog)
+	assertNoSecret(t, "events", recorded(rec))
 }
 
 // Kubernetes events the agent records carry what callers format into
@@ -248,30 +262,30 @@ func TestRedactSinks_ReplacedPodEvidence(t *testing.T) {
 func TestRedactSinks_KubernetesEvents(t *testing.T) {
 	a, _, rec := sinkAgent(t)
 	pod := enginePod(0)
-	a.event(pod, true, "FetchFailed", "fetch failed: %s", plantedText())
-	a.event(pod, false, "Fetched", "%s", plantedText())
-	assertNoSecret(t, "events", recorded(rec), true)
+	a.event(pod, true, "FetchFailed", "fetch failed: %s", plantedText(markCaller))
+	a.event(pod, false, "Fetched", "%s", plantedText(markEvent))
+	assertNoSecret(t, "events", recorded(rec), markCaller, markEvent)
 }
 
 // Every agent log line, not only the evidence's: fields, errors and the
 // message itself.
 func TestRedactSinks_AgentLogFieldsAndErrors(t *testing.T) {
 	a, buf, _ := sinkAgent(t)
-	a.log.WithField("url", plantedText()).WithError(errors.New(plantedText())).Warn("fetch failed: " + plantedText())
-	a.log.WithFields(logrus.Fields{"tails": []string{plantedText()}}).Info("tails")
-	assertNoSecret(t, "agent log", buf.String(), true)
+	a.log.WithField("url", plantedText(markCaller)).WithError(errors.New(plantedText(markEvent))).Warn("fetch failed: " + plantedText(markTermination))
+	a.log.WithFields(logrus.Fields{"tails": []string{plantedText(markLog)}}).Info("tails")
+	assertNoSecret(t, "agent log", buf.String(), markCaller, markEvent, markTermination, markLog)
 }
 
 // #3982: a failed capture keeps its members' evidence (captureEvidence)
-// and its error (reason) on the record, and a failed restore its pod's
-// (restoreEvidence). The error can name a signed URL; the evidence holds
-// the workload's log tails, termination message and events.
-func TestRedactSinks_CaptureAndRestoreEvidence(t *testing.T) {
+// and its error (reason) on the record. The error can name a signed URL;
+// the evidence holds the workload's log tails, termination message and
+// events.
+func TestRedactSinks_CaptureEvidence(t *testing.T) {
 	a, buf, rec := sinkAgent(t)
 	c := &criuAutoRestorer{a: a}
 	ctx := context.Background()
 	pod := withLibrary(crashing(enginePod(0), 2, 137))
-	pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = plantedText()
+	pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = plantedText(markTermination)
 	pod.Spec.Containers[0].ReadinessProbe = &corev1.Probe{
 		ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health?token=" + probeToken, Port: intstr.FromInt32(8000)}},
 	}
@@ -279,21 +293,45 @@ func TestRedactSinks_CaptureAndRestoreEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := map[string]string{}
-	c.captureFailed(ctx, data, []*corev1.Pod{pod}, errors.New("upload failed: "+plantedText()), logrus.NewEntry(a.log))
-	if data[groupCaptureEvidenceKey] == "" || data["reason"] == "" {
-		t.Fatalf("capture failure not recorded: %v", data)
-	}
-	var b strings.Builder
-	for k, v := range data {
-		b.WriteString(k + "=" + v + "\n")
-	}
-	assertNoSecret(t, "capture record", b.String(), true)
+	c.captureFailed(ctx, data, []*corev1.Pod{pod}, errors.New("upload failed: "+plantedText(markCaller)), logrus.NewEntry(a.log))
+	assertNoSecret(t, "capture reason", data["reason"], markCaller)
+	assertNoSecret(t, "capture evidence", data[groupCaptureEvidenceKey], markTermination, markLog)
+	assertNoSecret(t, "agent log", buf.String(), markCaller)
+	assertNoSecret(t, "events", recorded(rec))
+}
 
-	restore := a.podEvidence(ctx, "fn", pod.Name, pod.UID, logrus.NewEntry(a.log))
-	if restore.Empty() {
-		t.Fatal("no restore evidence")
+// #3982: a failed group restore writes its error (reason) and its pods'
+// evidence (restoreEvidence) on the instance's record, through failGroup,
+// the production call site; the record is read back from the ConfigMap.
+func TestRedactSinks_RestoreFailureRecord(t *testing.T) {
+	c, kc, _ := groupFixture(t)
+	leader := failedMembers(t, kc)
+	c.a.kubeClient = plantedLogs{Interface: kc, body: plantedText(markLog)}
+	var buf bytes.Buffer
+	c.a.log = sinkLogger(&buf)
+	rec := k8sevents.NewFakeRecorder(64)
+	c.a.events = rec
+	c.failGroup(context.Background(), leader, "k1", true, errors.New("criu restore: fetch "+plantedText(markCaller)), logrus.NewEntry(c.a.log))
+	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	assertNoSecret(t, "restore evidence", restore.String(), true)
-	assertNoSecret(t, "agent log", buf.String(), true)
-	assertNoSecret(t, "events", recorded(rec), false)
+	// A verified capture keeps its state; the failure goes to its last
+	// restore failure.
+	assertNoSecret(t, "restore failure", cm.Data[groupLastRestoreFailureKey], markCaller)
+	assertNoSecret(t, "restore evidence", cm.Data[groupRestoreEvidenceKey], markLog)
+	// Every ConfigMap the failure wrote, in any namespace.
+	list, err := kc.CoreV1().ConfigMaps("").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all strings.Builder
+	for _, m := range list.Items {
+		for k, v := range m.Data {
+			all.WriteString(m.Namespace + "/" + m.Name + "/" + k + "=" + v + "\n")
+		}
+	}
+	assertNoSecret(t, "every ConfigMap", all.String(), markCaller, markLog)
+	assertNoSecret(t, "agent log", buf.String(), markCaller)
+	assertNoSecret(t, "events", recorded(rec))
 }

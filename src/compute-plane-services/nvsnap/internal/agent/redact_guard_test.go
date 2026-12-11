@@ -41,6 +41,7 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 				continue
 			}
 			name := fn.Name.Name
+			recordLiterals := recordMapLiterals(fn.Body)
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.AssignStmt:
@@ -70,6 +71,30 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 							}
 						}
 					}
+				case *ast.CompositeLit:
+					// A record's Data built at once, as a map literal: its
+					// free-text keys and evidence keys.
+					if !recordLiterals[x] {
+						return true
+					}
+					for _, el := range x.Elts {
+						kv, ok := el.(*ast.KeyValueExpr)
+						if !ok {
+							continue
+						}
+						if id, ok := kv.Key.(*ast.Ident); ok && strings.HasSuffix(id.Name, "EvidenceKey") {
+							bad(kv, "evidence written outside putEvidence: "+id.Name)
+						}
+						lit, ok := kv.Key.(*ast.BasicLit)
+						if !ok || lit.Kind != token.STRING {
+							continue
+						}
+						if key, _ := strconv.Unquote(lit.Value); recordTextKeys[key] && !isCallTo(kv.Value, "recordText") {
+							if _, lit := kv.Value.(*ast.BasicLit); !lit {
+								bad(kv, "record text "+key+" initialized without recordText")
+							}
+						}
+					}
 				case *ast.CallExpr:
 					if isCallTo(x, "truncate") && len(x.Args) == 2 && isIdent(x.Args[1], "groupReasonMax") && name != "recordText" {
 						bad(x, "record text bounded without recordText")
@@ -85,8 +110,8 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 				}
 				return true
 			})
-			if name == "New" && fn.Recv == nil && !calls(fn.Body, "newAgentLogger") {
-				bad(fn, "New does not build its logger with newAgentLogger")
+			if name == "New" && fn.Recv == nil && !agentLogFromFactory(fn.Body) {
+				bad(fn, "New does not give the Agent (its log field) the logger newAgentLogger built")
 			}
 			if name == "newAgentLogger" && !callsSelector(fn.Body, "redact", "NewLogger") {
 				bad(fn, "newAgentLogger does not use redact.NewLogger")
@@ -104,6 +129,84 @@ func isIdent(e ast.Expr, name string) bool {
 func isCallTo(e ast.Expr, name string) bool {
 	c, ok := e.(*ast.CallExpr)
 	return ok && isIdent(c.Fun, name)
+}
+
+// recordMapLiterals are body's map literals that are a group record's
+// data: a ConfigMap's Data field, a value assigned to x.Data, or a map
+// bound to d or data, the names record code gives it. (Other maps, such
+// as an HTTP reply's or logrus.Fields, are not records.)
+func recordMapLiterals(body ast.Node) map[*ast.CompositeLit]bool {
+	out := map[*ast.CompositeLit]bool{}
+	mapLit := func(e ast.Expr) {
+		if cl, ok := e.(*ast.CompositeLit); ok {
+			if _, ok := cl.Type.(*ast.MapType); ok {
+				out[cl] = true
+			}
+		}
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.KeyValueExpr:
+			if isIdent(x.Key, "Data") {
+				mapLit(x.Value)
+			}
+		case *ast.AssignStmt:
+			if len(x.Lhs) != len(x.Rhs) {
+				return true
+			}
+			for i, l := range x.Lhs {
+				switch lv := l.(type) {
+				case *ast.SelectorExpr:
+					if lv.Sel.Name == "Data" {
+						mapLit(x.Rhs[i])
+					}
+				case *ast.Ident:
+					if lv.Name == "d" || lv.Name == "data" {
+						mapLit(x.Rhs[i])
+					}
+				}
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// agentLogFromFactory is whether body builds an Agent literal whose log
+// field is newAgentLogger's logger: the call itself, or a variable only
+// ever assigned from it.
+func agentLogFromFactory(body ast.Node) bool {
+	fromFactory, other := map[string]bool{}, map[string]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if as, ok := n.(*ast.AssignStmt); ok && len(as.Lhs) == len(as.Rhs) {
+			for i, l := range as.Lhs {
+				if id, ok := l.(*ast.Ident); ok {
+					if isCallTo(as.Rhs[i], "newAgentLogger") {
+						fromFactory[id.Name] = true
+					} else {
+						other[id.Name] = true
+					}
+				}
+			}
+		}
+		return true
+	})
+	found, ok := false, true
+	ast.Inspect(body, func(n ast.Node) bool {
+		cl, isLit := n.(*ast.CompositeLit)
+		if !isLit || !isIdent(cl.Type, "Agent") {
+			return true
+		}
+		for _, el := range cl.Elts {
+			if kv, isKV := el.(*ast.KeyValueExpr); isKV && isIdent(kv.Key, "log") {
+				found = true
+				id, isID := kv.Value.(*ast.Ident)
+				ok = ok && (isCallTo(kv.Value, "newAgentLogger") || (isID && fromFactory[id.Name] && !other[id.Name]))
+			}
+		}
+		return true
+	})
+	return found && ok
 }
 
 func calls(body ast.Node, name string) bool {
@@ -174,8 +277,16 @@ func bypass(d map[string]string, fields map[string]any, a *Agent, s string) {
 	d["reason"] = "a literal"
 	d["reason"] = recordText(s)
 }
-func New() { _ = logrus.New() }
+func New() { _ = logrus.New(); _ = newAgentLogger(); _ = &Agent{log: other} }
 func newAgentLogger() { _ = logrus.New() }
+func record(cm *ConfigMap, err error) {
+	cm.Data = map[string]string{"reason": err.Error(), "state": "failed", groupRestoreEvidenceKey: ""}
+}
+func fine(cm *ConfigMap, err error) (map[string]string, logrus.Fields) {
+	data := map[string]string{"reason": recordText(err.Error()), "lastStall": "x"}
+	_ = &ConfigMap{Data: data}
+	return map[string]string{"reason": err.Error()}, logrus.Fields{"reason": err.Error()}
+}
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "bypass.go", src, 0)
@@ -190,14 +301,16 @@ func newAgentLogger() { _ = logrus.New() }
 		"bypass.go:5:36: record text bounded without recordText",
 		"bypass.go:6:2: Kubernetes event recorded outside Agent.event",
 		"New builds its logger without newAgentLogger",
-		"New does not build its logger with newAgentLogger",
+		"New does not give the Agent (its log field) the logger newAgentLogger built",
+		"bypass.go:14:30: record text reason initialized without recordText",
+		"bypass.go:14:72: evidence written outside putEvidence",
 		"newAgentLogger does not use redact.NewLogger",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("guard missed %q; got:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n") + 1; n != 8 {
-		t.Errorf("guard reported %d violations, want 8 (fields and literals and recordText are allowed):\n%s", n, got)
+	if n := strings.Count(got, "\n") + 1; n != 10 {
+		t.Errorf("guard reported %d violations, want 10 (fields and literals and recordText are allowed):\n%s", n, got)
 	}
 }
