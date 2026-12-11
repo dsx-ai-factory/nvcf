@@ -80,6 +80,10 @@ type Config struct {
 	// on its loopback, translated at its edge, when no other pod uses it
 	// (restore_address.go).
 	RestoreCapturedAddress bool
+	// IdentityRestore captures a Dynamo worker that registers in a shared
+	// etcd alone, with its etcd identity, and restores it as that identity
+	// (identity_etcd.go; --identity-restore).
+	IdentityRestore bool
 	// CheckpointHostDir is the host filesystem path that backs CheckpointDir
 	// inside the agent container. The capture-write writer Job consumes
 	// CaptureSource.SrcPath as a host path (joined with /host), so the
@@ -194,7 +198,7 @@ type Config struct {
 	NodeModelCache NodeModelCacheConfig
 
 	// Rails is the rails tier of EnsureLocal: checkpoint copies between
-	// nodes over their RDMA NICs with bedrock-peer (rails_fetch.go). Off
+	// nodes over their RDMA NICs with nvstor-peer (rails_fetch.go). Off
 	// unless Rails.Image is set.
 	Rails RailsConfig
 
@@ -327,6 +331,10 @@ const DefaultWriterPullSecret = "nvsnap-agent-pull" //nolint:gosec // secret nam
 
 // Agent is the NVSNAP node agent
 type Agent struct {
+	// identityDisabledSeen holds the identity records admission found
+	// with identity restore off, each counted once (identityRecordVisible).
+	identityDisabledSeen sync.Map
+
 	// peerURLCheck replaces peerURLMismatch (peer_verify.go) in tests
 	// whose peers are local test servers. Nil in production.
 	peerURLCheck func(ctx context.Context, nodeName, agentURL string) string
@@ -350,6 +358,9 @@ type Agent struct {
 	// leavingIgnored holds the leaving listings admission ignored and
 	// logged (leavingPod), so each is logged once.
 	leavingIgnored sync.Map
+	// recordNotUsedSeen holds the group records admission found and did
+	// not use, with why, each logged once (recordNotUsed).
+	recordNotUsedSeen sync.Map
 
 	// fabricSessions maps a multi-node gpushare session's pod key to its
 	// directory on this node (see gpushare_fabric.go).
@@ -367,7 +378,12 @@ type Agent struct {
 	railsRunning sync.Map
 	// railsFetches counts the fetches this node's rails pod runs
 	// (railsFetchStarted).
-	railsFetchMu sync.Mutex
+	// railsPodServes are the servers this agent runs in pods' network
+	// namespaces (rails_netns.go).
+	railsPodServes railsPodServes
+	// railsNetnsFetches counts the copies running in pods' namespaces.
+	railsNetnsFetches atomic.Int32
+	railsFetchMu      sync.Mutex
 	// diskNoteMu serializes the disk note's read, compare, write and
 	// removal (record_retire.go): member preflights of one node run at
 	// once.
@@ -711,6 +727,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	// guaranteed to exist on this node's hostPath. Tier order:
 	// same-node → peer agents → blob store (5d.2).
 	router.HandleFunc("/v1/checkpoints/{id}/ensure-local", a.ensureLocalHandler).Methods("POST")
+	// Rails over pods' own NICs: serve a checkpoint from a pod of its
+	// tenant scope on this node, for a fetch on another (rails_netns.go).
+	router.HandleFunc("/v1/rails/pod-serve/{id}", a.railsPodServeHandler).Methods("POST")
 
 	// pprof — for diagnosing cascade throughput on the actual cluster.
 	// Off-the-shelf net/http/pprof handlers registered on the agent's

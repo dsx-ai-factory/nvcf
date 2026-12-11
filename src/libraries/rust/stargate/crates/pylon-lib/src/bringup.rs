@@ -2986,6 +2986,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn canary_client_refuses_cross_origin_redirects() {
+        let other = TestHttpServer::spawn(
+            Router::new().route("/v1/chat/completions", post(|| async { "other origin" })),
+        )
+        .await;
+        let target = format!("{}/v1/chat/completions", other.as_str());
+        let upstream = TestHttpServer::spawn(Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move { axum::response::Redirect::temporary(&target) }),
+        ))
+        .await;
+
+        let result = canary_http_client(Duration::from_secs(1))
+            .post(format!("{}/v1/chat/completions", upstream.as_str()))
+            .body("{}")
+            .send()
+            .await;
+
+        let error = result.expect_err("a cross-origin redirect must fail the canary");
+        assert!(error.is_redirect(), "{error:?}");
+        upstream.shutdown().await;
+        other.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn active_bringup_stops_when_cancelled() {
         let base_url = spawn_test_server(TestServerState::default()).await;
         let runtime_state = test_runtime_state();
