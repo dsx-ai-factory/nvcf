@@ -21,6 +21,13 @@ package agent
 // the agent keeps them (hostAliasKeeper): it puts them back whenever they
 // are gone, for as long as the placeholder runs, and an agent that starts
 // again takes up the keeping from its record.
+//
+// The restore's lines are one marked block; nothing else in the file is
+// the restore's, so nothing else is ever written (withHostAliases): kubelet's
+// lines, a hostAliases entry and a sidecar's later addition stay byte for
+// byte. A captured name the destination's own lines give another address
+// is left out of the block and logged: no place in the file makes the
+// restored peer the only answer in both glibc and Go.
 
 import (
 	"bufio"
@@ -246,124 +253,175 @@ func groupHostAliases(names [][]string, newIPs []string) ([]hostAlias, error) {
 	return out, nil
 }
 
-// withHostAliases returns hosts with the restore's block replaced by
-// aliases (removed when there are none). Lines outside the block, kubelet's
-// own among them, are kept as they are.
-func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
-	var b strings.Builder
-	in := false
-	sc := hostsScanner(hosts)
-	for sc.Scan() {
-		line := sc.Text()
-		switch {
-		case line == hostsBlockBegin:
-			in = true
-			continue
-		case line == hostsBlockEnd:
-			in = false
-			continue
-		case in:
-			continue
-		}
-		b.WriteString(line)
-		b.WriteByte('\n')
-	}
-	if err := sc.Err(); err != nil {
+// withHostAliases returns hosts with the restore's block holding aliases
+// (removed when there are none), and the names it refused. Only the block
+// is the restore's: every other line, kubelet's, a hostAliases entry's or
+// a sidecar's, stays byte for byte, wherever it is. The block keeps its
+// place; one that is not there yet goes at the end (after a newline ending
+// the last line, if it has none). An unchanged block leaves hosts as it is.
+//
+// A name a line outside the block gives another address is refused (left
+// out of the block): glibc's gethostbyname returns the first line naming
+// it, getaddrinfo and Go's resolver every line's address (getaddrinfo then
+// sorts them by RFC 6724), so no place in the file makes the restored
+// peer's address the only answer in each. Names are matched without case,
+// as both resolvers match them.
+func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, []string, error) {
+	if len(hosts) > maxHostsBytes {
 		// Writing back what was read would truncate the file.
-		return nil, fmt.Errorf("/etc/hosts: %w", err)
+		return nil, nil, fmt.Errorf("/etc/hosts: over %d bytes", maxHostsBytes)
+	}
+	lines := bytes.SplitAfter(hosts, []byte("\n"))
+	if len(lines[len(lines)-1]) == 0 {
+		lines = lines[:len(lines)-1]
+	}
+	isLine := func(l []byte, s string) bool { return string(bytes.TrimSuffix(l, []byte("\n"))) == s }
+	var outside [][]byte
+	at := -1 // index in outside where the (first) block was
+	in := false
+	for _, l := range lines {
+		switch {
+		case isLine(l, hostsBlockBegin):
+			if at < 0 {
+				at = len(outside)
+			}
+			in = true
+		case isLine(l, hostsBlockEnd):
+			in = false
+		case !in:
+			outside = append(outside, l)
+		}
 	}
 	if in {
-		return nil, errors.New("/etc/hosts has an unterminated nvsnap block")
+		return nil, nil, errors.New("/etc/hosts has an unterminated nvsnap block")
 	}
-	if len(aliases) == 0 {
-		return []byte(b.String()), nil
-	}
-	b.WriteString(hostsBlockBegin + "\n")
-	for _, a := range aliases {
-		for _, n := range a.Names {
-			if strings.ContainsAny(n, " \t\n#") {
-				return nil, fmt.Errorf("host name %q", n)
-			}
+	// Every address another line gives each name.
+	other := map[string][]net.IP{}
+	for _, l := range outside {
+		line := string(l)
+		if k := strings.IndexByte(line, '#'); k >= 0 {
+			line = line[:k]
 		}
-		b.WriteString(a.IP + "\t" + strings.Join(a.Names, " ") + "\n")
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		ip := net.ParseIP(f[0])
+		if ip == nil {
+			continue // neither resolver takes the line
+		}
+		for _, n := range f[1:] {
+			other[strings.ToLower(n)] = append(other[strings.ToLower(n)], ip)
+		}
 	}
-	b.WriteString(hostsBlockEnd + "\n")
-	return []byte(b.String()), nil
+	var block strings.Builder
+	var refused []string
+	for _, a := range aliases {
+		ip := net.ParseIP(a.IP)
+		if ip == nil {
+			return nil, nil, fmt.Errorf("host alias address %q", a.IP)
+		}
+		var keep []string
+		for _, n := range a.Names {
+			if n == "" || strings.ContainsAny(n, " \t\r\n#") {
+				return nil, nil, fmt.Errorf("host name %q", n)
+			}
+			if slices.ContainsFunc(other[strings.ToLower(n)], func(o net.IP) bool { return !o.Equal(ip) }) {
+				refused = append(refused, n)
+				continue
+			}
+			keep = append(keep, n)
+		}
+		if len(keep) > 0 {
+			block.WriteString(a.IP + "\t" + strings.Join(keep, " ") + "\n")
+		}
+	}
+	var b bytes.Buffer
+	b.Grow(len(hosts) + block.Len() + len(hostsBlockBegin) + len(hostsBlockEnd) + 3)
+	put := func() {
+		if block.Len() == 0 {
+			return
+		}
+		b.WriteString(hostsBlockBegin + "\n" + block.String() + hostsBlockEnd + "\n")
+	}
+	for k, l := range outside {
+		if k == at {
+			put()
+		}
+		b.Write(l)
+	}
+	if at < 0 || at == len(outside) {
+		if b.Len() > 0 && !bytes.HasSuffix(b.Bytes(), []byte("\n")) && block.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		put()
+	}
+	return b.Bytes(), refused, nil
 }
 
 // kubeletHostsHeader opens every /etc/hosts kubelet writes (pod network
 // or host network).
 const kubeletHostsHeader = "# Kubernetes-managed hosts file"
 
-// kubeletHostsReadTries bounds the reads kubeletHostsBase makes of a file
-// kubelet is rewriting (os.WriteFile truncates, then writes: a read in
-// between sees an empty file).
+// kubeletHostsReadTries bounds the reads ensureHostAliases makes of a file
+// being rewritten (kubelet's os.WriteFile truncates, then writes: a read
+// in between sees an empty file; or a writer changed it between the
+// restore's read and its write).
 const kubeletHostsReadTries = 10
 
-// kubeletHostsBase returns the placeholder's /etc/hosts as kubelet wrote it
-// (the restore's block, if any, left out). kubelet writes the same file
-// for a pod at every rewrite (pod spec and addresses), so this is the base
-// every later write of the names goes on. A read that lands within a
-// rewrite (no kubelet header) is tried again, a bounded number of times.
-func kubeletHostsBase(procBase string, pid int) ([]byte, error) {
+// errHostsChanging is a hosts file another writer is changing: it is left
+// alone, and tried again.
+var errHostsChanging = errors.New("being rewritten")
+
+// ensureHostAliases puts the aliases' block into the placeholder's
+// /etc/hosts, on the file as it is now: nothing but the block is ever
+// written (withHostAliases), and nothing at all when the block is already
+// as wanted. A read within a kubelet rewrite (an empty file, no kubelet
+// header) is never written on; nor is a file that changed between the
+// read and the write (re-read just before it): each is tried again, a
+// bounded number of times. kubelet writes a pod's file (a few hundred
+// bytes) in one write(2), so a read sees it empty or whole. Returns the
+// names refused (withHostAliases).
+func ensureHostAliases(procBase string, pid int, aliases []hostAlias) ([]string, error) {
 	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
 	var n int
 	for i := 0; i < kubeletHostsReadTries; i++ {
 		if i > 0 {
 			time.Sleep(20 * time.Millisecond)
 		}
-		b, err := readHostsFile(procBase, pid)
+		cur, err := readHostsFile(procBase, pid)
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", p, err)
 		}
-		base, err := withHostAliases(b, nil)
+		n = len(cur)
+		if !bytes.HasPrefix(cur, []byte(kubeletHostsHeader)) {
+			continue
+		}
+		want, refused, err := withHostAliases(cur, aliases)
 		if err != nil {
 			return nil, err
 		}
-		if bytes.HasPrefix(base, []byte(kubeletHostsHeader)) {
-			return base, nil
+		if bytes.Equal(cur, want) {
+			return refused, nil
 		}
-		n = len(base)
+		if now, err := readHostsFile(procBase, pid); err != nil || !bytes.Equal(now, cur) {
+			continue
+		}
+		if err := rewriteHostsFile(procBase, pid, want); err != nil {
+			return nil, fmt.Errorf("write %s: %w", p, err)
+		}
+		return refused, nil
 	}
-	return nil, fmt.Errorf("%s: not kubelet's file after %d reads (%d bytes, no %q header)", p, kubeletHostsReadTries, n, kubeletHostsHeader)
+	return nil, fmt.Errorf("%s: %w: not kubelet's file, or changing, at each of %d reads (%d bytes)", p, errHostsChanging, kubeletHostsReadTries, n)
 }
 
-// ensureHostAliases makes the placeholder's /etc/hosts base followed by
-// the aliases' block, writing it (in place: the bind mount keeps the
-// file's inode) only when it is not already that. What the file holds is
-// never the base of the write: a read within a kubelet rewrite (an empty
-// or partial file) is replaced whole.
-func ensureHostAliases(procBase string, pid int, base []byte, aliases []hostAlias) error {
-	want, err := withHostAliases(base, aliases)
-	if err != nil {
-		return err
+// logRefusedHostAliases says which captured names the restore left to the
+// destination's own lines (withHostAliases): a lookup of one reaches what
+// the destination's line names, not the restored peer.
+func logRefusedHostAliases(log *logrus.Entry, refused []string) {
+	if len(refused) > 0 {
+		log.WithField("refused", strings.Join(refused, ",")).Warn("restore: captured host names another line of the placeholder's /etc/hosts gives another address are not written: neither resolver would answer with the restored peer alone")
 	}
-	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
-	cur, err := readHostsFile(procBase, pid)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", p, err)
-	}
-	if bytes.Equal(cur, want) {
-		return nil
-	}
-	if err := rewriteHostsFile(procBase, pid, want); err != nil {
-		return fmt.Errorf("write %s: %w", p, err)
-	}
-	return nil
-}
-
-// writeRestoredHostNames writes aliases into the placeholder container's
-// /etc/hosts (kubelet's file, bind-mounted into the container), on
-// kubelet's lines, and returns those lines (the base).
-func writeRestoredHostNames(procBase string, pid int, aliases []hostAlias) ([]byte, error) {
-	if len(aliases) == 0 {
-		return nil, nil
-	}
-	base, err := kubeletHostsBase(procBase, pid)
-	if err != nil {
-		return nil, err
-	}
-	return base, ensureHostAliases(procBase, pid, base, aliases)
 }
 
 // hostAliasKeepInterval is how often a kept placeholder's /etc/hosts is
@@ -374,10 +432,8 @@ var hostAliasKeepInterval = time.Second
 // hostAliasRecord is what the agent keeps on disk of one kept placeholder,
 // for an agent that starts again to take up the keeping.
 type hostAliasRecord struct {
-	PID   int    `json:"pid"`
-	Start uint64 `json:"start"`
-	// Base is kubeletHostsBase's file the aliases go after.
-	Base    string      `json:"base"`
+	PID     int         `json:"pid"`
+	Start   uint64      `json:"start"`
 	Aliases []hostAlias `json:"aliases"`
 }
 
@@ -403,15 +459,16 @@ func (a *Agent) pointRestoredHostNames(procBase string, pid int, aliases []hostA
 	if len(aliases) == 0 {
 		return nil
 	}
-	base, err := writeRestoredHostNames(procBase, pid, aliases)
+	refused, err := ensureHostAliases(procBase, pid, aliases)
 	if err != nil {
 		return err
 	}
+	logRefusedHostAliases(log, refused)
 	start, err := procStartTime(procBase, pid)
 	if err != nil {
 		return fmt.Errorf("keep the names in the placeholder's /etc/hosts: pid %d: %w", pid, err)
 	}
-	rec := hostAliasRecord{PID: pid, Start: start, Base: string(base), Aliases: aliases}
+	rec := hostAliasRecord{PID: pid, Start: start, Aliases: aliases}
 	if err := a.writeHostAliasRecord(rec); err != nil {
 		return fmt.Errorf("keep the names in the placeholder's /etc/hosts: %w", err)
 	}
@@ -462,6 +519,7 @@ func (a *Agent) runHostAliasKeeper(procBase string, pid int, start uint64, key s
 	t := time.NewTicker(every)
 	defer t.Stop()
 	failing := false
+	said := "" // the refused names last logged
 	for range t.C {
 		if processEnded(procBase, pid, start) {
 			return
@@ -469,7 +527,11 @@ func (a *Agent) runHostAliasKeeper(procBase string, pid int, start uint64, key s
 		k.mu.Lock()
 		rec := *k.running[key]
 		k.mu.Unlock()
-		err := ensureHostAliases(procBase, pid, []byte(rec.Base), rec.Aliases)
+		refused, err := ensureHostAliases(procBase, pid, rec.Aliases)
+		if r := strings.Join(refused, ","); err == nil && r != said {
+			logRefusedHostAliases(log, refused)
+			said = r
+		}
 		switch {
 		case err != nil && !failing:
 			// Logged once per failing spell; the next tick tries again.
@@ -498,7 +560,6 @@ func (a *Agent) recoverHostAliasKeepers(procBase string, log *logrus.Entry) {
 		var rec hostAliasRecord
 		b, err := dir.readFile(e.Name(), maxHostsBytes)
 		if err != nil || json.Unmarshal(b, &rec) != nil || rec.PID <= 0 || rec.Start == 0 ||
-			!strings.HasPrefix(rec.Base, kubeletHostsHeader) ||
 			e.Name() != hostAliasKey(rec.PID, rec.Start)+".json" || processEnded(procBase, rec.PID, rec.Start) {
 			_ = os.Remove(p)
 			continue
