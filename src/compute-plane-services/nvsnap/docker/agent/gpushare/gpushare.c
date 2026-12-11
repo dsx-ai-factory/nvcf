@@ -647,6 +647,34 @@ struct pend {
 };
 VEC(struct pend, pends);
 static unsigned long long next_pend = 1;
+
+/* A map and an unmap of overlapping ranges run one at a time, from before
+ * their driver call until their record (mu held; as bindop_begin for
+ * binds). Otherwise an unmap could record itself between a map's driver
+ * call and the map's record, which would then name memory no longer
+ * mapped; or a map of a range an unmap just freed could record itself
+ * before the unmap's record dropped every entry in the range. Waiting adds
+ * no wait the app did not ask for: the driver orders the two calls too. */
+struct vop { CUdeviceptr va; size_t size; };
+VEC(struct vop, vops);
+static pthread_cond_t vop_cv = PTHREAD_COND_INITIALIZER;
+static int vop_busy(CUdeviceptr va, size_t size)
+{
+    for (int k = 0; k < n_vops; k++)
+        if (va < vops[k].va + vops[k].size && vops[k].va < va + size) return 1;
+    return 0;
+}
+static void vop_begin(CUdeviceptr va, size_t size)
+{
+    while (vop_busy(va, size)) pthread_cond_wait(&vop_cv, &mu);
+    PUSH(vops, ((struct vop){ va, size }));
+}
+static void vop_end(CUdeviceptr va, size_t size)
+{
+    for (int k = 0; k < n_vops; k++)
+        if (vops[k].va == va && vops[k].size == size) { DEL(vops, k); break; }
+    pthread_cond_broadcast(&vop_cv);
+}
 /* Mappings and joins whose entry was gone when the driver call returned
  * (never expected): "quiesce" refuses, as a restore would miss them. */
 static int n_untracked;
@@ -3822,6 +3850,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
     CUmemGenericAllocationHandle app = h;
     gate_enter(&mgate);
     pthread_mutex_lock(&mu);
+    vop_begin(va, size);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1, local = i < 0 && m < 0;
     if (i >= 0) h = imps[i].cur_h;
     if (m >= 0) h = mcs[m].cur_h;
@@ -3868,6 +3897,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         close(imps[i].ufd);
         imps[i].ufd = 0;
     }
+    vop_end(va, size);
     pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
     if (r == CUDA_SUCCESS && local) start_ctl();  /* "release" must save it (xdrop) */
@@ -3876,9 +3906,16 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
 
 static CUresult w_unmap(CUdeviceptr va, size_t size)
 {
-    CUresult r = REAL(r_unmap, "cuMemUnmap")(va, size);
-    if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
+    vop_begin(va, size);
+    pthread_mutex_unlock(&mu);
+    CUresult r = REAL(r_unmap, "cuMemUnmap")(va, size);
+    pthread_mutex_lock(&mu);
+    if (r != CUDA_SUCCESS) {
+        vop_end(va, size);
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
     for (int i = n_maps - 1; i >= 0; i--)
         if (maps[i].va >= va && maps[i].va < va + size) DEL(maps, i);
     for (int i = n_mcmaps - 1; i >= 0; i--)
@@ -3899,6 +3936,7 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
         if (used) break;
         n_imps--;
     }
+    vop_end(va, size);
     pthread_mutex_unlock(&mu);
     return r;
 }

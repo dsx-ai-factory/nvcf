@@ -70,6 +70,7 @@ CUmemGenericAllocationHandle stub_add_h;  /* the handle the last join got */
 int stub_fail_map;   /* cuMemMap fails */
 int stub_wait_export;  /* 1 join, 2 unbind, 4 bind: wait until an export */
 int stub_hold_bind, stub_hold_unbind;  /* bind (unbind) waits while set */
+void (*stub_after_map)(void);  /* run by a map that succeeded, before it returns */
 /* Read by the probe. */
 int stub_in_map, stub_in_add, stub_in_unbind, stub_in_bind;
 int stub_maps, stub_adds, stub_unbinds, stub_binds, stub_exports, stub_releases;
@@ -150,9 +151,11 @@ CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHand
     while (!mc_ready(h) || (LD(stub_hold_map) && LD(stub_map_go) != my)) usleep(1000);
     if (LD(stub_fail_map)) return CUDA_ERROR_INVALID_VALUE;
     INC(stub_maps);
+    if (stub_after_map) stub_after_map();
     return 0;
 }
-CUresult cuMemUnmap(CUdeviceptr va, size_t s) { (void)va; (void)s; return 0; }
+int stub_unmaps;
+CUresult cuMemUnmap(CUdeviceptr va, size_t s) { (void)va; (void)s; INC(stub_unmaps); return 0; }
 CUresult cuMemExportToShareableHandle(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType t,
                                       unsigned long long f)
 {
@@ -175,6 +178,8 @@ PROBE = r"""
 
 extern int stub_hold_map, stub_map_go, stub_fail_map, stub_wait_export, stub_hold_bind, stub_hold_unbind;
 extern CUmemGenericAllocationHandle stub_add_h;
+extern void (*stub_after_map)(void);
+extern int stub_unmaps;
 extern int stub_in_map, stub_in_add, stub_in_unbind, stub_in_bind;
 extern int stub_maps, stub_adds, stub_unbinds, stub_binds, stub_exports, stub_releases;
 #define LD(x) __atomic_load_n(&(x), __ATOMIC_SEQ_CST)
@@ -267,6 +272,19 @@ static void *mapper(void *a)
     (void)a;
     th_r = w_map(VA, SZ, 0, th_h, 0);
     return NULL;
+}
+/* An app thread unmaps VA while a map of it is between the driver and its
+ * record: the driver's map is done, and the unmap of it runs (up to 2 s)
+ * before the map returns from the driver. */
+static int unmap_done;
+static void *unmapper(void *a) { (void)a; w_unmap(VA, SZ); ST(unmap_done, 1); return NULL; }
+static void unmap_during_map(void)
+{
+    pthread_t u;
+    stub_after_map = NULL;
+    pthread_create(&u, NULL, unmapper, NULL);
+    pthread_detach(u);
+    for (int i = 0; i < 2000 && !LD(unmap_done); i++) usleep(1000);
 }
 /* A second map of th_h, at another address. */
 static CUresult th_r3 = 99;
@@ -498,6 +516,22 @@ int main(int argc, char **argv)
         printf("app_differs=%d driver_handle=%d\n", th_h != drv, stub_add_h == drv);
         return 0;
     }
+    if (!strcmp(c, "mapunmap")) {
+        /* 13th review: both driver calls succeeded, the unmap's record
+         * first; the map then recorded the address unmapped already, and
+         * "release" unmapped it again. */
+        th_h = mem_new();
+        stub_after_map = unmap_during_map;
+        pthread_create(&t, NULL, mapper, NULL);
+        pthread_join(t, NULL);
+        for (int i = 0; i < 5000 && !LD(unmap_done); i++) usleep(1000);
+        pthread_mutex_lock(&mu);
+        int left = 0;
+        for (int i = 0; i < n_lmaps; i++) left += lmaps[i].va == VA;
+        pthread_mutex_unlock(&mu);
+        printf("map=%d unmapped=%d unmaps=%d recorded=%d\n", th_r, LD(unmap_done), LD(stub_unmaps), left);
+        return 0;
+    }
     if (!strcmp(c, "mapfail")) {
         /* A failed map of an import, a multicast object and a local
          * allocation changes no table. */
@@ -631,6 +665,15 @@ class DriverWaitLock(unittest.TestCase):
         self.assertNotIn("watchdog", out, "%s: deadlock (watchdog after 10 s): %s" % (case, p.stdout + p.stderr))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         return out
+
+    def test_unmap_during_a_map_never_leaves_the_address_recorded(self):
+        # 13th review (P2): the driver mapped, an app thread's unmap of the
+        # same range succeeded and recorded itself, and only then did the
+        # map record the address: an entry for memory no longer mapped,
+        # which "release" unmapped again.
+        out = self.probe("mapunmap")
+        self.assertEqual((out["map"], out["unmapped"], out["unmaps"]), ("0", "1", "1"), out)
+        self.assertEqual(out["recorded"], "0", "a mapping unmapped while its map was being recorded stayed recorded: %s" % out)
 
     def test_multicast_map_does_not_block_the_export_its_peer_waits_for(self):
         out = self.probe("mcmap")
