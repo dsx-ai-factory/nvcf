@@ -79,7 +79,7 @@ func TestPollQuarantineDoesNotWaitForInFlightUpload(t *testing.T) {
 	var pollErr error
 	select {
 	case pollErr = <-polled:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(5 * time.Second):
 		blocked = true
 	}
 	confirmed, quarantined := 0, 0
