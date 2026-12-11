@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -320,7 +321,7 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 		return nil, errors.New("/etc/hosts has an unterminated nvsnap block")
 	}
 	// Every address another line gives each name.
-	other := map[string][]net.IP{}
+	other := map[string][]netip.Addr{}
 	for _, l := range outside {
 		line := string(l)
 		if k := strings.IndexByte(line, '#'); k >= 0 {
@@ -330,26 +331,28 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 		if len(f) < 2 {
 			continue
 		}
-		ip := net.ParseIP(f[0])
-		if ip == nil {
+		// netip, as Go's resolver: it takes a scoped IPv6 address too.
+		ip, err := netip.ParseAddr(f[0])
+		if err != nil {
 			continue // neither resolver takes the line
 		}
 		for _, n := range f[1:] {
-			other[hostNameKey(n)] = append(other[hostNameKey(n)], ip)
+			other[hostNameKey(n)] = append(other[hostNameKey(n)], ip.Unmap())
 		}
 	}
 	var block strings.Builder
 	var collide []string
 	for _, a := range aliases {
-		ip := net.ParseIP(a.IP)
-		if ip == nil {
+		ip, err := netip.ParseAddr(a.IP)
+		if err != nil || ip.Zone() != "" {
 			return nil, fmt.Errorf("host alias address %q", a.IP)
 		}
+		ip = ip.Unmap()
 		for _, n := range a.Names {
 			if n == "" || strings.ContainsAny(n, " \t\r\n#") {
 				return nil, fmt.Errorf("host name %q", n)
 			}
-			if slices.ContainsFunc(other[hostNameKey(n)], func(o net.IP) bool { return !o.Equal(ip) }) {
+			if slices.ContainsFunc(other[hostNameKey(n)], func(o netip.Addr) bool { return o != ip }) {
 				collide = append(collide, n)
 			}
 		}
@@ -461,7 +464,13 @@ func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 		if h := testHostsHooks.Load(); h != nil && h.pid == pid && h.beforeWrite != nil {
 			h.beforeWrite()
 		}
-		if err := appendHostsFile(procBase, pid, want[len(cur):]); err != nil {
+		// The block starts on a line of its own even when another
+		// writer added a line without a final newline after the read.
+		suffix := want[len(cur):]
+		if !bytes.HasPrefix(suffix, []byte("\n")) {
+			suffix = append([]byte("\n"), suffix...)
+		}
+		if err := appendHostsFile(procBase, pid, suffix); err != nil {
 			return fmt.Errorf("write %s: %w", p, err)
 		}
 		if h := testHostsHooks.Load(); h != nil && h.pid == pid && h.afterWrite != nil {
@@ -490,9 +499,11 @@ func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 	return fmt.Errorf("%s: %w: not kubelet's file, or changing, at each of %d reads (%d bytes)", p, errHostsChanging, kubeletHostsReadTries, n)
 }
 
-// hostAliasKeepInterval is how often a kept placeholder's /etc/hosts is
-// checked: the longest a lookup after kubelet rewrites the file can miss
-// the names. One small bounded read per restored pod per interval.
+// hostAliasKeepInterval is how often the keeper checks a kept
+// placeholder's /etc/hosts. It does not bound how long a lookup can miss
+// the names after kubelet rewrites the file: a check can fail, and a
+// resolver may cache the file (Go's for up to 5 s). One small bounded read
+// per restored pod per interval.
 var hostAliasKeepInterval = time.Second
 
 // hostAliasRecord is what the agent keeps on disk of one kept placeholder,
@@ -639,7 +650,12 @@ func (a *Agent) recoverHostAliasKeepersIn(procBase, recDir string, log *logrus.E
 		p := filepath.Join(recDir, e.Name())
 		var rec hostAliasRecord
 		b, err := dir.readFile(e.Name(), maxHostsBytes)
-		if err != nil || json.Unmarshal(b, &rec) != nil || rec.PID <= 0 || rec.Start == 0 ||
+		if err != nil {
+			// Not known to be invalid: kept for a later start.
+			log.WithError(err).WithField("record", p).Warn("restore: cannot read a kept placeholder's record; left for a later start")
+			continue
+		}
+		if json.Unmarshal(b, &rec) != nil || rec.PID <= 0 || rec.Start == 0 ||
 			e.Name() != hostAliasKey(rec.PID, rec.Start)+".json" || processEnded(procBase, rec.PID, rec.Start) {
 			_ = os.Remove(p)
 			continue

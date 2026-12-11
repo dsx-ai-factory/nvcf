@@ -139,8 +139,9 @@ Scope: `internal/agent/restore_hostnames.go`. A group capture records each pod's
 line for the pod address). A group restore writes every captured name, with the new address of the pod that holds its
 rank, into each placeholder's `/etc/hosts` as one marked block (`ensureHostAliases`), before the processes resume.
 kubelet rewrites the file whenever a container of the pod starts, which drops the block; the keeper
-(`runHostAliasKeeper`) checks the file every `hostAliasKeepInterval` (1 s) and appends the block again. A lookup between
-kubelet's rewrite and the keeper's next check can miss the names. The keeper's records (`hostAliasRecords`) are recovery
+(`runHostAliasKeeper`) checks the file every `hostAliasKeepInterval` (1 s) and appends the block again. That is how
+often it checks, not a bound on how long a lookup can miss the names: a check can fail, and a resolver may cache the
+file (Go's for up to 5 s). The keeper's records (`hostAliasRecords`) are recovery
 records: an agent restarted after a data root change, forward or back, takes up the keeping.
 
 The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
@@ -150,8 +151,9 @@ write at offset 0 after) can cut the block, leaving its tail after kubelet's lin
 fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines; a tail that names a
 restored name with another address is a collision, reported and left as it is.
 
-A name the plan cannot place fails the group restore before any member restores: a name two captured pods claim, or
-a member captured without names beside members with them.
+A name the plan cannot place fails the group restore before any member restores (`groupHostAliases` in
+`internal/agent/restore_hostnames.go`): a name two captured pods claim for different new addresses (the same name at
+the same address is kept once), or a member captured without names beside members with them.
 
 **Collision with the destination.** When a line the destination pod already has (kubelet's, a `hostAliases` entry,
 a sidecar's) gives a captured name another address, that member's restore fails. glibc's `gethostbyname` returns the

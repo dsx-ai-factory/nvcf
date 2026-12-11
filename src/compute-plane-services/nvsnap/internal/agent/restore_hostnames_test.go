@@ -472,7 +472,9 @@ func TestHostAliasKeeper_EmptyReadMidKubeletRewriteWritesNothingUntilKubeletsWri
 	if err := os.WriteFile(p, []byte(kubeletHosts), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	want := kubeletHosts + hostsBlockBegin + "\n10.1.0.10\tldr-0\n" + hostsBlockEnd + "\n"
+	// The block is appended after a blank line: it starts on a line of
+	// its own whatever another writer added.
+	want := kubeletHosts + "\n" + hostsBlockBegin + "\n10.1.0.10\tldr-0\n" + hostsBlockEnd + "\n"
 	waitHostsCond(t, func() bool { b, _ := os.ReadFile(p); return string(b) == want }, "block back on kubelet's file")
 }
 
@@ -498,7 +500,7 @@ func TestEnsureHostAliases_RetriesARewriteAndRefusesAnotherFile(t *testing.T) {
 	if len(reads) < 2 || reads[0] != 0 {
 		t.Fatalf("reads %v: want an empty read, then another", reads)
 	}
-	want := kubeletHosts + hostsBlockBegin + "\n10.0.0.9\tx\n" + hostsBlockEnd + "\n"
+	want := kubeletHosts + "\n" + hostsBlockBegin + "\n10.0.0.9\tx\n" + hostsBlockEnd + "\n"
 	if b, _ := os.ReadFile(p); err != nil || string(b) != want {
 		t.Fatalf("after kubelet's write landed: %q (%v), want %q", b, err, want)
 	}
@@ -719,7 +721,7 @@ func TestHostAliasKeeper_KeepsASidecarsLaterAddition(t *testing.T) {
 	if err := os.WriteFile(p, []byte(rewritten), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	waitHostsCond(t, func() bool { b, _ := os.ReadFile(p); return string(b) == rewritten+block }, "block put back after the sidecar's line")
+	waitHostsCond(t, func() bool { b, _ := os.ReadFile(p); return string(b) == rewritten+"\n"+block }, "block put back after the sidecar's line")
 }
 
 // kubelet's rewrite truncates the file, then writes it: a capture's read in
@@ -917,11 +919,11 @@ func TestEnsureHostAliases_RepairsABlockKubeletsRewriteCut(t *testing.T) {
 				_ = f.Close()
 			}})
 		t.Cleanup(func() { testHostsHooks.Store(nil) })
-		_ = ensureHostAliases(base, 77, aliases)
-		testHostsHooks.Store(nil)
+		// The same call reads the cut back and repairs it.
 		if err := ensureHostAliases(base, 77, aliases); err != nil {
-			t.Fatalf("next tick: %v", err)
+			t.Fatalf("the call around the cut: %v", err)
 		}
+		testHostsHooks.Store(nil)
 		check(t, p)
 	})
 
@@ -949,5 +951,70 @@ func TestEnsureHostAliases_RefusesACutThatMisnamesAPeer(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(p); string(b) != cut {
 		t.Errorf("file changed:\n%s", b)
+	}
+}
+
+// Go's resolver takes a scoped IPv6 line (netip.ParseAddr keeps the zone):
+// a destination line giving a captured name one is a collision.
+func TestWithHostAliases_ScopedIPv6IsACollision(t *testing.T) {
+	hosts := kubeletHosts + "fe80::1%eth0 ldr-0\n"
+	if _, err := withHostAliases([]byte(hosts), []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}); err == nil {
+		t.Error("a scoped IPv6 line for ldr-0: no collision")
+	}
+}
+
+// A sidecar's line added without a final newline between the read and the
+// append: the block still starts on its own line, and the sidecar's line
+// stays whole.
+func TestEnsureHostAliases_BlockStartsOnItsOwnLineAfterAnUnterminatedAddition(t *testing.T) {
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 80, kubeletHosts, 1)
+	testHostsHooks.Store(&hostsHooks{pid: 80, beforeWrite: func() {
+		f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = f.WriteString("10.9.9.9 mesh-peer")
+		_ = f.Close()
+	}})
+	t.Cleanup(func() { testHostsHooks.Store(nil) })
+	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}
+	if err := ensureHostAliases(base, 80, aliases); err != nil {
+		t.Fatal(err)
+	}
+	testHostsHooks.Store(nil)
+	b, _ := os.ReadFile(p)
+	if n := strings.Count(string(b), hostsBlockBegin); n != 1 {
+		t.Errorf("%d blocks, want 1:\n%s", n, b)
+	}
+	if !strings.Contains(string(b), "\n"+hostsBlockBegin+"\n") {
+		t.Errorf("the block's first line is not its own:\n%s", b)
+	}
+	if got := resolveAll(string(b), "mesh-peer"); !reflect.DeepEqual(got, []string{"10.9.9.9"}) {
+		t.Errorf("the sidecar's line: mesh-peer -> %v\n%s", got, b)
+	}
+}
+
+// A record the agent cannot read at startup is kept (a later start may
+// read it), not taken for an invalid one and deleted.
+func TestRecoverHostAliasKeepers_KeepsAnUnreadableRecord(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	base := t.TempDir()
+	fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+	a := hostNamesTestAgent(t, base, 4242)
+	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777, Aliases: []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	rec := filepath.Join(a.hostAliasRecordDir(), "4242-777.json")
+	if err := os.Chmod(rec, 0); err != nil {
+		t.Fatal(err)
+	}
+	a.recoverHostAliasKeepers(base, quietFabricLog())
+	if _, err := os.Lstat(rec); err != nil {
+		t.Errorf("an unreadable record was removed: %v", err)
 	}
 }
