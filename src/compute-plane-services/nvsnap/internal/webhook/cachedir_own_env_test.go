@@ -10,6 +10,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/election"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelid"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
@@ -91,6 +92,17 @@ func TestCachedir_WebhookOwnEnvNeverDenied(t *testing.T) {
 			if denied := CachedirEnvDenied(pod); len(denied) > 0 {
 				t.Errorf("the webhook's own env is refused by the capture: %v", denied)
 			}
+			// Each scratch place exists in the volume (a subPath mount makes
+			// it), so a read-only restore of a capture has its mount point.
+			for _, d := range CachedirScratchDirs {
+				made := false
+				for _, vm := range pod.Spec.Containers[0].VolumeMounts {
+					made = made || vm.Name == cacheDirVolumeName && vm.SubPath == d
+				}
+				if !made {
+					t.Errorf("the cachedir holds no %s (mounts %v)", d, pod.Spec.Containers[0].VolumeMounts)
+				}
+			}
 		})
 	}
 }
@@ -129,5 +141,53 @@ func TestCachedirJudge_ModulesCacheBesideTheCapture(t *testing.T) {
 		if got := CachedirJudge(mounts, []corev1.EnvVar{tc.env}, ""); (len(got) > 0) != tc.denied {
 			t.Errorf("%s=%s: denials %v, want denied %v", tc.env.Name, tc.env.Value, got, tc.denied)
 		}
+	}
+}
+
+// A cachedir restore replays the capture's stamped env verbatim, and
+// mounts the captured tree read-only with only cache/ made writable. Every
+// scratch place beside the captured subtree (CachedirScratchDirs) gets a
+// writable mount from the same table, so an engine writing there at the
+// restore (transformers' module cache for a trust_remote_code model) does
+// not fail on a read-only filesystem.
+func TestCachedirRestore_ScratchDirsWritable(t *testing.T) {
+	m := &Mutator{
+		CacheDir: "/opt/nvsnap",
+		L2Backend: &stubL2Backend{mountResult: checkpointstore.PodMount{
+			Volume: corev1.Volume{Name: "x", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox-abc"}}},
+		}},
+	}
+	stamped := map[string]string{"TORCHINDUCTOR_CACHE_DIR": "/opt/nvsnap/cache/torchinductor", "HF_HOME": "/opt/nvsnap/model"}
+	for name, d := range CachedirScratchDirs {
+		stamped[name] = path.Join(m.CacheDir, d)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: "ns"},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "vllm"}},
+			Volumes: []corev1.Volume{{Name: "dshm", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}}}
+	patches, err := m.tryL2CacheDir(context.Background(), pod, "abc", checkpointstore.Manifest{Hash: "abc", CaptureMethod: "cachedir", CacheEnv: stamped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := applyPatches(t, pod, patches)
+	c := got.Spec.Containers[0]
+	env := fbEnv(c)
+	for name := range CachedirScratchDirs {
+		if env[name] != stamped[name] {
+			t.Fatalf("%s not replayed: %v", name, env)
+		}
+		if !onWritableMount(c, env[name]) || onWritableMount(c, path.Join(m.CacheDir, "model")) {
+			t.Errorf("%s=%s is not on a writable mount, or the model became writable (mounts %v)", name, env[name], c.VolumeMounts)
+		}
+	}
+}
+
+// A restore whose replayed env names no scratch place (a capture taken
+// before the place was made at capture) mounts none: the read-only rox
+// may have no mount point for it.
+func TestCachedirRestore_NoScratchMountUnlessNamed(t *testing.T) {
+	m := &Mutator{CacheDir: "/opt/nvsnap"}
+	for _, vm := range m.cacheScratchMounts([]corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"}}) {
+		t.Errorf("scratch mount without a stamped name: %v", vm)
 	}
 }

@@ -52,9 +52,11 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -84,6 +86,11 @@ const (
 	// model (<CacheDir>/model) stays RO from the rox (never copied).
 	// See ember-cache-env.md "On a shared read-only (ROX) store".
 	cacheRWVolumeName = "nvsnap-cache-rw"
+	// cacheScratchVolumeName is the writable emptyDir a cachedir restore
+	// mounts over each scratch place of the read-only rox
+	// (CachedirScratchDirs), one subPath per place, empty at start: the
+	// capture holds nothing of them.
+	cacheScratchVolumeName = "nvsnap-cache-scratch"
 
 	// cacheSeedSrcPath is where the seed-cache init container mounts the
 	// rox (RO) to copy the cache subtree from.
@@ -141,11 +148,13 @@ var CachedirCompileDirs = map[string]string{
 	"VLLM_CACHE_ROOT": "cache/.cache/vllm", "CUDA_CACHE_PATH": "cache/.nv/ComputeCache",
 }
 
-// CachedirScratchDirs are places in the cachedir beside its captured
+// CachedirScratchDirs are places in the cachedir beside its cache
 // subtree, by the env name nvsnap points there: writable whatever the
-// pod's root filesystem, and never captured nor seeded (the capture reads
-// only CachedirCompileDirs). Transformers' module cache, which must leave
-// a read-only model landing, is one.
+// pod's root filesystem, never in a fallback capture (which reads only
+// CachedirCompileDirs) or a cache set (cache/ only), and made writable
+// again at a read-only cachedir restore (cacheScratchMounts).
+// Transformers' module cache, which must leave a read-only model landing,
+// is one.
 var CachedirScratchDirs = map[string]string{"HF_MODULES_CACHE": "hf_modules"}
 
 // cacheEnvSafe reports whether e, resolved under root, may be set: HOME
@@ -535,12 +544,18 @@ func pathUnder(p, base string) bool {
 }
 
 // cacheDirHides reports whether a mount the cachedir adds (its root, and
-// its cache and model directories) holds clean path p and lies over at, the
+// its directories, cachedirSubdirs) holds clean path p and lies over at, the
 // pod's own mount holding p: a mount lies over every mount above it, and
 // the cachedir adds none where the pod mounts its own.
 func (m *Mutator) cacheDirHides(p, at string) bool {
 	root := path.Clean(m.CacheDir)
-	for _, mp := range []string{root, path.Join(root, cacheSubdir), path.Join(root, "model")} {
+	subs := cachedirSubdirs()
+	mps := make([]string, 0, 1+len(subs))
+	mps = append(mps, root)
+	for _, sub := range subs {
+		mps = append(mps, path.Join(root, sub))
+	}
+	for _, mp := range mps {
 		if pathUnder(p, mp) && !pathUnder(at, mp) {
 			return true
 		}
@@ -667,8 +682,16 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 	return patches
 }
 
-// cacheDirSubdirMounts mounts <CacheDir>/cache and <CacheDir>/model of the
-// cachedir emptyDir into the main container as subPath mounts. An emptyDir
+// cachedirSubdirs are the directories the cachedir volume always holds:
+// cache, model and each scratch place (CachedirScratchDirs). A capture of
+// the volume then holds each of them, so a restore that mounts the
+// capture read-only has a mount point for every writable mount it adds.
+func cachedirSubdirs() []string {
+	return append([]string{cacheSubdir, "model"}, slices.Sorted(maps.Values(CachedirScratchDirs))...)
+}
+
+// cacheDirSubdirMounts mounts each of cachedirSubdirs of the cachedir
+// emptyDir into the main container as subPath mounts. An emptyDir
 // starts empty, and NIM refuses to start when NIM_CACHE_PATH does not exist
 // ("Unable to read from NIM_CACHE_PATH", dev1 2026-09-28). The kubelet
 // creates a subPath directory before the container starts, with the mode of
@@ -680,7 +703,7 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 // for another architecture, crash-looped in the init. A mount runs nothing.
 func (m *Mutator) cacheDirSubdirMounts(main *corev1.Container) []PatchOp {
 	var patches []PatchOp
-	for _, sub := range []string{cacheSubdir, "model"} {
+	for _, sub := range cachedirSubdirs() {
 		path := filepath.Join(m.CacheDir, sub)
 		taken := false
 		for _, vm := range main.VolumeMounts {
@@ -792,6 +815,9 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	//   - roxVol: rox PVC (RO) — the captured cache+model tree.
 	cacheRWVol := corev1.Volume{Name: cacheRWVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 	vols := []corev1.Volume{roxVol, cacheRWVol}
+	if len(m.cacheScratchMounts(envs)) > 0 {
+		vols = append(vols, corev1.Volume{Name: cacheScratchVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+	}
 	for i := range vols {
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: vols[i]})
 	}
@@ -800,10 +826,11 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	// <CacheDir>/cache (the JIT cache, RW). The model under
 	// <CacheDir>/model stays read-only from the rox.
 	cacheSub := filepath.Join(m.CacheDir, "cache")
-	for _, vm := range []corev1.VolumeMount{
+	mounts := append([]corev1.VolumeMount{
 		{Name: cacheDirVolumeName, MountPath: m.CacheDir, ReadOnly: true},
 		{Name: cacheRWVolumeName, MountPath: cacheSub},
-	} {
+	}, m.cacheScratchMounts(envs)...)
+	for _, vm := range mounts {
 		patches = append(patches, PatchOp{
 			Op:    "add",
 			Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts/-", m.MainContainer),
@@ -850,6 +877,26 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	// No securityContext, SYS_ADMIN or seccomp changes: this path only adds
 	// volumes, mounts, env and a copying init container.
 	return patches, nil
+}
+
+// cacheScratchMounts makes writable, at a cachedir restore, each scratch
+// place (CachedirScratchDirs) the replayed env points at: the read-only
+// rox holds it empty or not at all, and the engine writes there. Only a
+// place the env names is mounted: a capture taken before the place was
+// made at capture (cachedirSubdirs) has no mount point for it in the
+// read-only rox.
+func (m *Mutator) cacheScratchMounts(envs []corev1.EnvVar) []corev1.VolumeMount {
+	var out []corev1.VolumeMount
+	for _, d := range slices.Sorted(maps.Values(CachedirScratchDirs)) {
+		at := path.Join(path.Clean(m.CacheDir), d)
+		for _, e := range envs {
+			if e.ValueFrom == nil && pathUnder(path.Clean(e.Value), at) {
+				out = append(out, corev1.VolumeMount{Name: cacheScratchVolumeName, MountPath: at, SubPath: d})
+				break
+			}
+		}
+	}
+	return out
 }
 
 // prewarmChunkBytes is the read unit of the sweep: 256 MiB, 16 dd blocks
