@@ -1,0 +1,298 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/mux"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+)
+
+const (
+	hostileNetrc = "machine hub login u password NETRC-SECRET"
+	hostileToken = "hf_TOKEN-SECRET"
+)
+
+// peerGet calls one of the peer API's checkpoint handlers as a peer would.
+func peerGet(h http.HandlerFunc, id, path string) (code int, body string) {
+	target := "/v1/checkpoints/" + id
+	if path != "" {
+		target += "?path=" + url.QueryEscape(path)
+	}
+	req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, http.NoBody), map[string]string{"id": id})
+	rec := httptest.NewRecorder()
+	h(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+// writeCapture lays out capture id under the agent's checkpoint directory:
+// the manifest (raw JSON) and the tree's files.
+func writeCapture(t *testing.T, a *Agent, id, manifest string, files map[string]string) {
+	t.Helper()
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for rel, body := range files {
+		p := filepath.Join(dir, webhook.FallbackCaptureTree, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, webhook.FallbackManifestFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An upgraded peer serves a cachedir capture only as the receiving side
+// would accept it: a formatless (legacy HOME) capture is withheld from
+// the manifest, listing and file requests, and so is a file the
+// capture's manifest does not list.
+func TestHostile_PeerAPIWithholdsWhatTheReaderRefuses(t *testing.T) {
+	kernel := "kernel"
+	for name, tc := range map[string]struct {
+		manifest string
+		files    map[string]string
+		planted  string
+	}{
+		"formatless capture": {
+			manifest: `{"files":[{"path":"cache/.netrc","size":42}]}`,
+			files:    map[string]string{"cache/.netrc": hostileNetrc},
+			planted:  "cache/.netrc",
+		},
+		"file the manifest does not list": {
+			manifest: `{"format":"compile-caches","files":[{"path":"cache/torchinductor/k.py","size":6}]}`,
+			files:    map[string]string{"cache/torchinductor/k.py": kernel, "cache/torchinductor/.netrc": hostileNetrc},
+			planted:  "cache/torchinductor/.netrc",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := bundleAgent(t)
+			id := webhook.FallbackCaptureID("k", 0)
+			writeCapture(t, a, id, tc.manifest, tc.files)
+			if code, body := peerGet(a.checkpointManifestHandler, id, ""); code == http.StatusOK && strings.Contains(body, ".netrc") {
+				t.Errorf("manifest request lists the credential: %d %s", code, body)
+			}
+			if code, body := peerGet(a.listCheckpointFilesHandler, id, filepath.Dir(filepath.Join(webhook.FallbackCaptureTree, tc.planted))); code == http.StatusOK && strings.Contains(body, ".netrc") {
+				t.Errorf("listing request shows the credential: %d %s", code, body)
+			}
+			if code, body := peerGet(a.readCheckpointFileHandler, id, filepath.Join(webhook.FallbackCaptureTree, tc.planted)); code == http.StatusOK || strings.Contains(body, "NETRC-SECRET") {
+				t.Errorf("file request serves the credential: %d %q", code, body)
+			}
+			if localCheckpointComplete(a.config.CheckpointDir, id) {
+				t.Error("the capture counts as whole on this node (rails and EnsureLocal serve it)")
+			}
+		})
+	}
+	// A capture the reader accepts is still served.
+	a := bundleAgent(t)
+	id := webhook.FallbackCaptureID("k", 1)
+	writeCapture(t, a, id, `{"format":"compile-caches","files":[{"path":"cache/torchinductor/k.py","size":6}]}`,
+		map[string]string{"cache/torchinductor/k.py": kernel})
+	if code, body := peerGet(a.readCheckpointFileHandler, id, filepath.Join(webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))); code != http.StatusOK || body != kernel {
+		t.Errorf("a valid capture's file: %d %q", code, body)
+	}
+	if code, body := peerGet(a.checkpointManifestHandler, id, ""); code != http.StatusOK || !strings.Contains(body, "cache/torchinductor/k.py") || !strings.Contains(body, webhook.FallbackManifestFile) {
+		t.Errorf("a valid capture's manifest: %d %s", code, body)
+	}
+}
+
+// hostilePod is a Ready fallback pod of rank 1 whose cachedir volume
+// (mounted at /opt/nvsnap) is laid out by lay; it returns the pod and the
+// volume's directory on the node.
+func hostilePod(t *testing.T, env []corev1.EnvVar, lay func(vol string)) *corev1.Pod {
+	t.Helper()
+	pods := t.TempDir()
+	cachedirPodsRoot = pods
+	pod := ready(enginePod(1))
+	pod.Annotations[webhook.FallbackReasonAnnotation] = "failed"
+	pod.Spec.Volumes = []corev1.Volume{{Name: webhook.CacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	c := &pod.Spec.Containers[0]
+	c.Env = env
+	c.VolumeMounts = []corev1.VolumeMount{{Name: webhook.CacheDirVolumeName, MountPath: "/opt/nvsnap"}}
+	vol := filepath.Join(pods, string(pod.UID), "volumes", "kubernetes.io~empty-dir", webhook.CacheDirVolumeName)
+	if err := os.MkdirAll(filepath.Join(vol, "cache", "torchinductor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vol, "cache", "torchinductor", "k.py"), []byte("kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lay(vol)
+	return pod
+}
+
+// captureHostile runs the real capture of pod's rank and returns the
+// capture directory.
+func captureHostile(t *testing.T, pod *corev1.Pod) string {
+	t.Helper()
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	a, _ := fallbackAgent(t)
+	ctx := context.Background()
+	key := fnKey(t, a)
+	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	if retry, err := c.captureFallbackRank(ctx, pod); err != nil || retry {
+		t.Fatalf("capture: %v retry %v", err, retry)
+	}
+	return filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1))
+}
+
+// secretsIn returns the files under root whose bytes hold a planted
+// credential.
+func secretsIn(t *testing.T, root string) []string {
+	t.Helper()
+	var found []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return nil
+		}
+		b, err := os.ReadFile(p) //nolint:gosec // the test's own temp tree
+		if err == nil && (bytes.Contains(b, []byte("NETRC-SECRET")) || bytes.Contains(b, []byte("TOKEN-SECRET"))) {
+			found = append(found, p)
+		}
+		return nil
+	})
+	return found
+}
+
+func plant(t *testing.T, p, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// hostileCases are cachedirs that put a credential inside an allowed
+// compile cache.
+var hostileCases = map[string]struct {
+	env []corev1.EnvVar
+	lay func(t *testing.T, vol string)
+}{
+	"HF_TOKEN_PATH through an ordered $(VAR) reference": {
+		env: []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"},
+			{Name: "HF_TOKEN_PATH", Value: "$(TORCHINDUCTOR_CACHE_DIR)/token"}},
+		lay: func(t *testing.T, vol string) {
+			plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
+		},
+	},
+	"HF_HOME directory through a reference": {
+		env: []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"},
+			{Name: "HF_HOME", Value: "$(TORCHINDUCTOR_CACHE_DIR)/hf"}},
+		lay: func(t *testing.T, vol string) {
+			plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/hf/token")), hostileToken)
+		},
+	},
+	"credential path reached through a symbolic link": {
+		env: []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/torchinductor/via/token"}},
+		lay: func(t *testing.T, vol string) {
+			plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/real/token")), hostileToken)
+			if err := os.Symlink("real", filepath.Join(vol, filepath.FromSlash("cache/torchinductor/via"))); err != nil {
+				t.Fatal(err)
+			}
+		},
+	},
+	"hard link to an excluded .netrc": {
+		lay: func(t *testing.T, vol string) {
+			plant(t, filepath.Join(vol, filepath.FromSlash("cache/.netrc")), hostileNetrc)
+			if err := os.Link(filepath.Join(vol, filepath.FromSlash("cache/.netrc")), filepath.Join(vol, filepath.FromSlash("cache/torchinductor/cached.py"))); err != nil {
+				t.Fatal(err)
+			}
+		},
+	},
+}
+
+// What a capture holds is decided by identity: no file a credential env
+// var points at (after the kubelet's $(VAR) expansion), nor under such a
+// directory, nor reached through a link, nor a hard link of any file.
+func TestHostile_CaptureRefusesCredentialsInsideCompileCaches(t *testing.T) {
+	defer func(r string) { cachedirPodsRoot = r }(cachedirPodsRoot)
+	for name, tc := range hostileCases {
+		t.Run(name, func(t *testing.T) {
+			pod := hostilePod(t, tc.env, func(vol string) { tc.lay(t, vol) })
+			dir := captureHostile(t, pod)
+			if found := secretsIn(t, dir); len(found) > 0 {
+				t.Errorf("the capture holds a credential: %v", found)
+			}
+			if _, err := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))); err != nil {
+				t.Errorf("the compile cache was not captured: %v", err)
+			}
+		})
+	}
+}
+
+// The bytes the real seed helper installs into a pod from a capture hold
+// no credential.
+func TestHostile_SeedHelperInstallsNoCredential(t *testing.T) {
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("no go toolchain to build the seed helper")
+	}
+	helper := filepath.Join(t.TempDir(), "nvsnap-helper")
+	if out, err := exec.CommandContext(t.Context(), gobin, "build", "-o", helper, "../../cmd/nvsnap-helper").CombinedOutput(); err != nil { //nolint:gosec // the test's own build
+		t.Fatalf("build the seed helper: %v\n%s", err, out)
+	}
+	defer func(r string) { cachedirPodsRoot = r }(cachedirPodsRoot)
+	for name, tc := range hostileCases {
+		t.Run(name, func(t *testing.T) {
+			pod := hostilePod(t, tc.env, func(vol string) { tc.lay(t, vol) })
+			dir := captureHostile(t, pod)
+			to := filepath.Join(t.TempDir(), "nvsnap")
+			out, err := exec.CommandContext(t.Context(), helper, "seed", "--from", filepath.Join(dir, webhook.FallbackCaptureTree), "--to", to, //nolint:gosec // the test's own helper
+				"--links", filepath.Join(dir, webhook.FallbackManifestFile), "--label", "hostile").CombinedOutput()
+			if err != nil {
+				t.Fatalf("seed: %v\n%s", err, out)
+			}
+			if found := secretsIn(t, to); len(found) > 0 {
+				t.Errorf("the seed installed a credential: %v\n%s", found, out)
+			}
+			if b, err := os.ReadFile(filepath.Join(to, filepath.FromSlash("cache/torchinductor/k.py"))); err != nil || string(b) != "kernel" { //nolint:gosec // test temp
+				t.Errorf("the seed did not install the compile cache: %q %v\n%s", b, err, out)
+			}
+		})
+	}
+}
+
+// A formatless capture leaves the node at the next sweep even while its
+// rank's record and a seeding pod name it: the rails server serves the
+// checkpoint root as it is on disk.
+func TestHostile_ReaperRetiresFormatlessCapture(t *testing.T) {
+	a, _ := fallbackAgent(t,
+		record(criuGroupConfigMapName("live"), map[string]string{"state": "failed"}),
+		record(cachedirRecordName("live"), map[string]string{"rank.0": cachedirComplete, "rank.1": cachedirComplete}),
+	)
+	legacy, current := webhook.FallbackCaptureID("live", 0), webhook.FallbackCaptureID("live", 1)
+	writeCapture(t, a, legacy, `{"files":[{"path":"cache/.netrc","size":42}]}`, map[string]string{"cache/.netrc": hostileNetrc})
+	writeCapture(t, a, current, `{"format":"compile-caches","files":[]}`, nil)
+	seeding := enginePod(0)
+	seeding.Annotations[webhook.FallbackCaptureAnnotation] = legacy
+	got, err := a.retirableCachedirCaptures(context.Background(), []corev1.Pod{*seeding}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != legacy {
+		t.Errorf("retired %v, want only the formatless %s", got, legacy)
+	}
+}

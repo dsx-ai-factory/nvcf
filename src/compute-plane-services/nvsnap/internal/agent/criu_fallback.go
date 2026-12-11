@@ -22,9 +22,11 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -822,7 +824,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
-	man, err := c.a.writeCachedirCapture(src, id)
+	man, err := c.a.writeCachedirCapture(src, id, webhook.CachedirEnvDenied(pod))
 	if err == nil {
 		err = c.a.markCachedirReady(id)
 	}
@@ -882,7 +884,12 @@ func treeSignature(root string) (string, error) {
 // path resolves outside it. Its symbolic links are recorded in the
 // manifest only, never made in the checkpoint directory, which the peers
 // serve; the seed makes them in the pod's own cachedir.
-func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
+//
+// What it holds is decided by identity, not by name: no file with more
+// than one link (it may be a credential anywhere in the volume), and
+// nothing that is, or is under, a path of denied
+// (webhook.CachedirEnvDenied), however it is reached.
+func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
@@ -894,6 +901,12 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 		return cachedirManifest{}, err
 	}
 	defer func() { _ = root.Close() }()
+	refused := map[inode]bool{}
+	for _, rel := range denied {
+		if fi, serr := root.Stat(rel); serr == nil {
+			refused[inodeOf(fi)] = true
+		}
+	}
 	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if dir := d != nil && d.IsDir(); !cachedirAllows(rel, dir) {
@@ -908,6 +921,12 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 		info, err := root.Lstat(rel)
 		if err != nil {
 			return err
+		}
+		if refused[inodeOf(info)] {
+			if info.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		dst := filepath.Join(tree, filepath.FromSlash(rel))
 		switch {
@@ -926,12 +945,12 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 			man.Links[rel] = target
 			return nil
 		case info.Mode().IsRegular():
-			n, err := copyConfinedFile(root, rel, dst, info)
+			n, err := copyConfinedFile(root, rel, dst, info, refused)
 			if err != nil {
 				return err
 			}
 			if n < 0 {
-				return nil // no longer a regular file
+				return nil // refused, or no longer a regular file
 			}
 			man.Files = append(man.Files, cachedirFile{Path: rel, Size: n})
 			man.Bytes += n
@@ -955,17 +974,32 @@ func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
 }
 
+// inode is a file's identity on the node.
+type inode struct{ dev, ino uint64 }
+
+func inodeOf(fi os.FileInfo) inode {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return inode{}
+	}
+	return inode{uint64(st.Dev), st.Ino} //nolint:unconvert // Dev is not uint64 on every platform
+}
+
 // copyConfinedFile copies rel, opened through root without blocking on
 // anything but a regular file, to dst; it returns the bytes copied, -1
-// when rel is no longer a regular file.
-func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, error) {
+// when what was opened is not a regular file of one link, or is refused.
+func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo, refused map[inode]bool) (int64, error) {
 	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = in.Close() }()
-	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() {
+	st, err := in.Stat()
+	if err != nil {
 		return -1, err
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || !ok || sys.Nlink != 1 || refused[inodeOf(st)] {
+		return -1, nil
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
 	if err != nil {
@@ -1000,41 +1034,73 @@ func readCachedirManifest(dir string) (cachedirManifest, error) {
 	return man, err
 }
 
-// completeCachedirCapture checks capture dir against its manifest, and
-// makes the directories a fetch does not carry. Its links are the seed's
-// to make.
-func completeCachedirCapture(dir string) error {
+// validCachedirCapture is the one check of a cachedir capture, made by
+// the node that serves it (cachedirServed) and the node that receives it
+// (completeCachedirCapture): its manifest is of the compile caches only
+// (cachedirFormat), names nothing outside them, and its tree holds
+// exactly the regular files it lists, at their sizes, and directories.
+func validCachedirCapture(dir string) (cachedirManifest, error) {
 	man, err := readCachedirManifest(dir)
 	if err != nil {
-		return err
+		return man, err
 	}
 	if man.Format != cachedirFormat {
-		return errors.New("a capture from when the cachedir was HOME, which may hold credentials")
+		return man, errors.New("a capture from when the cachedir was HOME, which may hold credentials")
 	}
+	sizes := make(map[string]int64, len(man.Files))
 	for _, f := range man.Files {
 		if !cachedirAllows(f.Path, false) {
-			return fmt.Errorf("%s is outside the compile caches", f.Path)
+			return man, fmt.Errorf("%s is outside the compile caches", f.Path)
 		}
+		sizes[f.Path] = f.Size
 	}
 	for l := range man.Links {
 		if !cachedirAllows(l, false) {
-			return fmt.Errorf("%s is outside the compile caches", l)
+			return man, fmt.Errorf("%s is outside the compile caches", l)
+		}
+	}
+	for _, d := range man.Dirs {
+		if !cachedirAllows(d, true) {
+			return man, fmt.Errorf("%s is outside the compile caches", d)
 		}
 	}
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
-	for _, f := range man.Files {
-		p, err := joinWithinRoot(tree, f.Path)
+	seen := 0
+	err = filepath.WalkDir(tree, func(p string, d fs.DirEntry, err error) error { //nolint:gosec // dir is a capture in the agent's own checkpoint directory
+		if errors.Is(err, fs.ErrNotExist) && p == tree {
+			return nil // nothing fetched yet: the files are counted below
+		}
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(tree, p)
+		rel = filepath.ToSlash(rel)
+		want, listed := sizes[rel]
+		fi, err := d.Info()
 		if err != nil {
 			return err
 		}
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return err
+		if !listed || !fi.Mode().IsRegular() || fi.Size() != want {
+			return fmt.Errorf("%s: %d bytes of mode %v, not as the manifest lists it", rel, fi.Size(), fi.Mode())
 		}
-		if !fi.Mode().IsRegular() || fi.Size() != f.Size {
-			return fmt.Errorf("%s: %d bytes of mode %v, the capture has %d", f.Path, fi.Size(), fi.Mode(), f.Size)
-		}
+		seen++
+		return nil
+	})
+	if err == nil && seen != len(sizes) {
+		err = fmt.Errorf("%d of the %d files the manifest lists are in the capture", seen, len(sizes))
 	}
+	return man, err
+}
+
+// completeCachedirCapture checks capture dir (validCachedirCapture), and
+// makes the directories a fetch does not carry. Its links are the seed's
+// to make.
+func completeCachedirCapture(dir string) error {
+	man, err := validCachedirCapture(dir)
+	if err != nil {
+		return err
+	}
+	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	for _, d := range man.Dirs {
 		p, err := joinWithinRoot(tree, d)
 		if err != nil {
@@ -1113,10 +1179,68 @@ func (a *Agent) fetchCachedirCapture(ctx context.Context, id string) error {
 	return a.markCachedirReady(id)
 }
 
-// cachedirCaptureComplete reports a cachedir capture whose manifest is in
-// place: written last on the capturing node, and on a fetching node
-// checked by fetchCachedirCapture before the capture is marked ready.
+// cachedirCaptureComplete reports a cachedir capture that is whole and
+// valid (validCachedirCapture): this node may serve it, and need not fetch
+// it again.
 func cachedirCaptureComplete(dir string) bool {
+	if !strings.HasPrefix(filepath.Base(dir), webhook.FallbackCapturePrefix) {
+		return false
+	}
+	_, err := validCachedirCapture(dir)
+	return err == nil
+}
+
+// cachedirServeSets holds, by capture directory, what cachedirServed
+// found in a valid capture, with the manifest it read: a peer fetches a
+// capture one file a request, and the check reads the whole capture. A
+// capture is rewritten with a new manifest (writeCachedirCapture).
+var cachedirServeSets sync.Map
+
+type cachedirServeSet struct {
+	manifest    inode
+	mtime       time.Time
+	files, dirs map[string]bool
+}
+
+// cachedirServed returns what of checkpoint id the peer API may serve,
+// by slash-separated path under the checkpoint and whether it is a
+// directory; nil for a cachedir capture the receiving side would refuse
+// (validCachedirCapture), which is not served at all. Of a valid one, it
+// is the manifest, the files it lists and the directories on the way to
+// them. cachedir is false for a checkpoint that is not a cachedir capture.
+func (a *Agent) cachedirServed(id string) (serves func(rel string, dir bool) bool, cachedir bool) {
+	if !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		return nil, false
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
 	fi, err := os.Stat(filepath.Join(dir, cachedirManifestFile))
-	return err == nil && fi.Size() > 0 && strings.HasPrefix(filepath.Base(dir), webhook.FallbackCapturePrefix)
+	if err != nil {
+		return nil, true
+	}
+	set, ok := cachedirServeSets.Load(dir)
+	if s, _ := set.(cachedirServeSet); !ok || s.manifest != inodeOf(fi) || !s.mtime.Equal(fi.ModTime()) {
+		man, err := validCachedirCapture(dir)
+		if err != nil {
+			cachedirServeSets.Delete(dir)
+			return nil, true
+		}
+		s = cachedirServeSet{manifest: inodeOf(fi), mtime: fi.ModTime(), files: map[string]bool{cachedirManifestFile: true}, dirs: map[string]bool{".": true}}
+		for _, f := range man.Files {
+			p := path.Join(webhook.FallbackCaptureTree, f.Path)
+			s.files[p] = true
+			for d := path.Dir(p); !s.dirs[d]; d = path.Dir(d) {
+				s.dirs[d] = true
+			}
+		}
+		cachedirServeSets.Store(dir, s)
+		set = s
+	}
+	files, dirs := set.(cachedirServeSet).files, set.(cachedirServeSet).dirs
+	return func(rel string, dir bool) bool {
+		rel = path.Clean(rel)
+		if dir {
+			return dirs[rel]
+		}
+		return files[rel]
+	}, true
 }

@@ -148,11 +148,115 @@ func cacheEnvSafe(e corev1.EnvVar, root string) bool {
 		return false
 	}
 	rel, err := filepath.Rel(root, e.Value)
-	if !filepath.IsAbs(e.Value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") || rel == "model" || strings.HasPrefix(rel, "model/") {
+	if !filepath.IsAbs(e.Value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 		return true
 	}
-	d := CachedirCompileDirs[e.Name]
-	return d != "" && (rel == d || strings.HasPrefix(rel, d+"/"))
+	return cachedirPathSafe(e.Name, filepath.ToSlash(rel))
+}
+
+// cachedirPathSafe reports whether env name may point at rel, a path in
+// the cachedir volume: in the model subtree (never captured nor seeded),
+// or a compile cache at its own place.
+func cachedirPathSafe(name, rel string) bool {
+	under := func(rel, d string) bool { return rel == d || strings.HasPrefix(rel, d+"/") }
+	d := CachedirCompileDirs[name]
+	return under(rel, "model") || d != "" && under(rel, d)
+}
+
+// expandEnvRefs expands s as the kubelet expands a container's env value:
+// $(NAME) of a name in defined is its value, $$ is $, and anything else,
+// an undefined name included, stays as written.
+func expandEnvRefs(s string, defined map[string]string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] != '$' || i+1 == len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		switch end := strings.IndexByte(s[i+1:], ')'); {
+		case s[i+1] == '$':
+			b.WriteByte('$')
+			i++
+		case s[i+1] == '(' && end > 0:
+			ref := s[i : i+2+end]
+			if v, ok := defined[ref[2:len(ref)-1]]; ok {
+				b.WriteString(v)
+			} else {
+				b.WriteString(ref)
+			}
+			i += 1 + end
+		default:
+			b.WriteByte('$')
+		}
+	}
+	return b.String()
+}
+
+// CachedirEnvDenied returns the paths in the cachedir volume, relative to
+// it and slash-separated, that a container of pod mounting the volume
+// points at through its env, as the kubelet sets it (each value expanded
+// against the entries before it, a path list split), or its working
+// directory, other than those cachedirPathSafe allows. A credential an
+// engine keeps at such a path would otherwise be captured and seeded into
+// pods of other namespaces: admission gives no cachedir to a pod with
+// one, and the capture leaves out what is there.
+//
+// A value from a reference (valueFrom, envFrom) is not known here and is
+// not judged; a file at it is still left out of a capture when it has
+// more than one link, or is outside the compile caches.
+func CachedirEnvDenied(pod *corev1.Pod) []string {
+	var out []string
+	cs := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
+	for i := range cs {
+		c := &cs[i]
+		var mounts []corev1.VolumeMount
+		for _, vm := range c.VolumeMounts {
+			if vm.Name == cacheDirVolumeName {
+				mounts = append(mounts, vm)
+			}
+		}
+		if len(mounts) == 0 {
+			continue
+		}
+		judge := func(name, value string) {
+			for _, p := range filepath.SplitList(value) {
+				if rel, ok := inCachedirVolume(mounts, p); ok && !cachedirPathSafe(name, rel) {
+					out = append(out, rel)
+				}
+			}
+		}
+		defined := map[string]string{}
+		for _, e := range c.Env {
+			if e.ValueFrom != nil {
+				delete(defined, e.Name)
+				continue
+			}
+			v := expandEnvRefs(e.Value, defined)
+			defined[e.Name] = v
+			judge(e.Name, v)
+		}
+		judge("", expandEnvRefs(c.WorkingDir, defined))
+	}
+	return out
+}
+
+// inCachedirVolume maps p, a path in a container, to its path in the
+// cachedir volume through the deepest of mounts holding it.
+func inCachedirVolume(mounts []corev1.VolumeMount, p string) (string, bool) {
+	if !filepath.IsAbs(p) {
+		return "", false
+	}
+	p = filepath.Clean(p)
+	best, rel := -1, ""
+	for _, vm := range mounts {
+		mp := filepath.Clean(vm.MountPath)
+		r, err := filepath.Rel(mp, p)
+		if err != nil || r == ".." || strings.HasPrefix(r, "../") || len(mp) <= best {
+			continue
+		}
+		best, rel = len(mp), filepath.ToSlash(filepath.Join(vm.SubPath, r))
+	}
+	return rel, best >= 0
 }
 
 // parseCacheEnvTemplate parses `NAME=value` lines (blank lines and lines
@@ -308,6 +412,16 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 	}
 
 	envs := m.cacheEnvFor(m.CacheDir+"/cache", m.CacheDir+"/model")
+	// Judged as the pod will run: its env, then the cachedir's, appended.
+	probe := pod.DeepCopy()
+	pc := &probe.Spec.Containers[m.MainContainer]
+	pc.Env = append(pc.Env, envs...)
+	pc.VolumeMounts = append(pc.VolumeMounts, corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir})
+	if denied := CachedirEnvDenied(probe); len(denied) > 0 {
+		m.logger().WithFields(map[string]any{"pod": pod.Namespace + "/" + pod.Name, "paths": denied}).
+			Warn("cachedir: the pod points env into the cache other than a compile cache at its place; not injecting the cachedir")
+		return nil
+	}
 	patches := make([]PatchOp, 0, 5+len(envs))
 	if pod.Spec.Volumes == nil {
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes", Value: []any{}})

@@ -30,6 +30,7 @@ import (
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1160,6 +1161,16 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
+	serves, ok := a.peerServes(w, id)
+	if !ok {
+		return
+	}
+	relDir, _ := filepath.Rel(checkpointDir, targetDir)
+	relDir = filepath.ToSlash(relDir)
+	if !serves(relDir, true) {
+		http.Error(w, "failed to read directory", http.StatusNotFound)
+		return
+	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
@@ -1175,7 +1186,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	files := make([]fileEntry, 0, len(entries))
 	for _, entry := range entries {
 		info, err := entry.Info()
-		if err != nil {
+		if err != nil || !serves(path.Join(relDir, entry.Name()), entry.IsDir()) {
 			continue
 		}
 		files = append(files, fileEntry{
@@ -1222,6 +1233,10 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
+	serves, ok := a.peerServes(w, id)
+	if !ok {
+		return
+	}
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -1243,7 +1258,7 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			return err
 		}
-		if nodeLocalCheckpointFile(rel) {
+		if nodeLocalCheckpointFile(rel) || !serves(filepath.ToSlash(rel), false) {
 			return nil
 		}
 		files = append(files, manifestFile{
@@ -1266,6 +1281,21 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		"file_count":    len(files),
 		"files":         files,
 	})
+}
+
+// peerServes is cachedirServed for a peer API handler: what of checkpoint
+// id it may serve (all of a checkpoint that is not a cachedir capture);
+// false, with 404 written, for a cachedir capture this node may not serve.
+func (a *Agent) peerServes(w http.ResponseWriter, id string) (func(rel string, dir bool) bool, bool) {
+	serves, cachedir := a.cachedirServed(id)
+	switch {
+	case !cachedir:
+		return func(string, bool) bool { return true }, true
+	case serves == nil:
+		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		return nil, false
+	}
+	return serves, true
 }
 
 // ensureLocalHandler runs EnsureLocal synchronously and returns once
@@ -1327,6 +1357,12 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		return
+	}
+	if serves, ok := a.peerServes(w, id); !ok {
+		return
+	} else if !serves(filepath.ToSlash(relPath), false) {
+		http.Error(w, "file not found", http.StatusNotFound)
 		return
 	}
 
