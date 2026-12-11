@@ -4,23 +4,28 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
-	"os"
-
-	"github.com/sirupsen/logrus"
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/kubernetes/fake"
-
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 )
 
 // notRecoveryRecords are the fixed directories the agent keeps under its
@@ -276,5 +281,123 @@ func TestRecoveryLeavesThePodWithoutProof(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A copy's directory turns read-only while a good capture ends: its done
+// write and its unlink both fail. The done copies elsewhere must stay as
+// evidence until that copy is gone, through restarts in the same boot,
+// with the directory still read-only and after access returns.
+func TestRecoveryKeepsDoneEvidenceWhileACopySaysCapturing(t *testing.T) {
+	state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+	cfg := Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+	a := &Agent{config: cfg}
+	done, err := a.markCapturing(captureMarker{Namespace: "ns", Pod: "healthy", UID: markerUID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuckDir := filepath.Dir(a.recordPaths(captureMarkers, markerUID+".json")[2])
+	if err := os.Chmod(stuckDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stuckDir, 0o700) })
+	done() // the capture succeeded; the pod keeps running
+	cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "healthy", UID: types.UID(markerUID)}})
+	log := logrus.NewEntry(logrus.New())
+	(&Agent{config: cfg, kubeClient: cs}).recoverInterruptedSourcesOnce(t.Context(), log) // still read-only
+	if err := os.Chmod(stuckDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	(&Agent{config: cfg, kubeClient: cs}).recoverInterruptedSourcesOnce(t.Context(), log) // access back
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "healthy", metav1.GetOptions{}); err != nil {
+		t.Errorf("recovery deleted a healthy pod whose capture had ended: %v", err)
+	}
+}
+
+// A done copy that cannot be read, or a record directory that cannot be
+// listed, is unresolved: recovery leaves the pod and every copy, and
+// retries; it does not judge from the capturing copy alone.
+func TestRecoveryDefersWhenAMarkerCopyCannotBeRead(t *testing.T) {
+	for name, hide := range map[string]func(t *testing.T, doneCopy string){
+		"unreadable copy": func(t *testing.T, p string) {
+			if err := os.Chmod(p, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
+		},
+		"unlistable directory": func(t *testing.T, p string) {
+			if err := os.Chmod(filepath.Dir(p), 0o300); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(filepath.Dir(p), 0o700) })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := &Agent{config: Config{CheckpointDir: t.TempDir(), RecordDir: t.TempDir()}}
+			m := captureMarker{Namespace: "ns", Pod: "p", UID: markerUID, State: markerCapturing, Boot: bootID(), Epoch: "an-earlier-run"}
+			paths := a.recordPaths(captureMarkers, markerUID+".json")
+			for i, p := range paths {
+				m.State = markerCapturing
+				if i == 1 {
+					m.State = markerDone // the agent stopped between the done writes
+				}
+				b, _ := json.Marshal(m)
+				if err := writeRecordFile(p, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hide(t, paths[1])
+			cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: types.UID(markerUID)}})
+			a.kubeClient = cs
+			if a.recoverInterruptedSourcesOnce(t.Context(), logrus.NewEntry(logrus.New())) {
+				t.Error("recovery settled a marker it could not read")
+			}
+			if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "p", metav1.GetOptions{}); err != nil {
+				t.Errorf("deleted on a capturing copy while the done copy was unreadable: %v", err)
+			}
+			if _, err := os.Stat(paths[0]); err != nil {
+				t.Errorf("the capturing copy was dropped: %v", err)
+			}
+		})
+	}
+}
+
+// A pod delete the API server never answers gives up after its deadline:
+// recovery retries later, and captures can start meanwhile.
+func TestRecoveryDeleteHasADeadline(t *testing.T) {
+	stop := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select { // never answers, until the test ends
+		case <-r.Context().Done():
+		case <-stop:
+		}
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(stop) }) // runs first
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := markerDeleteTimeout
+	t.Cleanup(func() { markerDeleteTimeout = prev })
+	markerDeleteTimeout = 200 * time.Millisecond
+	a := &Agent{config: Config{CheckpointDir: t.TempDir(), RecordDir: t.TempDir()}, kubeClient: cs}
+	b, _ := json.Marshal(captureMarker{Namespace: "ns", Pod: "p", UID: markerUID, State: markerCapturing, Boot: bootID(), Epoch: "an-earlier-run"})
+	for _, p := range a.recordPaths(captureMarkers, markerUID+".json") {
+		if err := writeRecordFile(p, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	res := make(chan bool, 1)
+	go func() { res <- a.recoverInterruptedSourcesOnce(ctx, logrus.NewEntry(logrus.New())) }()
+	select {
+	case ok := <-res:
+		if ok {
+			t.Error("a delete that timed out counted as settled")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("recovery still waits on a delete the API server never answers")
 	}
 }

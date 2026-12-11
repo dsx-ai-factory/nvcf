@@ -116,8 +116,17 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 	return func() {
 		a.markers.mu.Lock()
 		defer a.markers.mu.Unlock()
+		allDone := true
 		for _, p := range paths {
-			_ = writeRecordFile(p, doneB)
+			if writeRecordFile(p, doneB) != nil {
+				allDone = false
+			}
+		}
+		if !allDone {
+			// A copy may still say capturing: keep the done copies as
+			// evidence; the next run's recovery removes the capturing
+			// copy first, then them.
+			return
 		}
 		for _, p := range paths {
 			_ = removeRecordFile(p)
@@ -144,8 +153,13 @@ func (a *Agent) recoverInterruptedSourcesOnce(ctx context.Context, log *logrus.E
 	for _, dir := range a.recordDirs(captureMarkers) {
 		entries, err := os.ReadDir(dir)
 		markersScanned(dir)
-		if err != nil {
+		if os.IsNotExist(err) {
 			continue
+		}
+		if err != nil {
+			// A copy there may say done: decide nothing until it lists.
+			log.WithError(err).WithField("dir", dir).Warn("capture marker: cannot list a record directory; leaving every marker and pod, retrying")
+			return false
 		}
 		for _, e := range entries {
 			if isRecordTemp(e.Name()) {
@@ -175,15 +189,22 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 	defer a.markers.mu.Unlock()
 	var m captureMarker
 	read, interrupted := 0, true
+	var doneCopies, otherCopies []string
 	for _, p := range paths {
 		var c captureMarker
 		b, err := os.ReadFile(p)
 		if os.IsNotExist(err) {
 			continue // gone since the scan: its capture ended
 		}
-		if err != nil || json.Unmarshal(b, &c) != nil || !validPodUID.MatchString(c.UID) || c.UID+".json" != name {
-			log.WithField("marker", p).Warn("capture marker: unreadable; removing it")
-			_ = removeRecordFile(p)
+		if err != nil {
+			// It may say done: decide nothing until it reads.
+			log.WithError(err).WithField("marker", p).Warn("capture marker: cannot read a copy; leaving the pod and the marker, retrying")
+			return false
+		}
+		if json.Unmarshal(b, &c) != nil || !validPodUID.MatchString(c.UID) || c.UID+".json" != name {
+			log.WithField("marker", p).Warn("capture marker: unparseable copy; no proof, so the pod is left")
+			interrupted = false
+			otherCopies = append(otherCopies, p)
 			continue
 		}
 		if c.Epoch == a.markerEpoch() {
@@ -191,18 +212,30 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 		}
 		read++
 		m = c
+		if c.State == markerDone {
+			doneCopies = append(doneCopies, p)
+		} else {
+			otherCopies = append(otherCopies, p)
+		}
 		interrupted = interrupted && c.State == markerCapturing && c.Boot != "" && c.Boot == bootID()
 	}
-	if read == 0 {
+	if read == 0 && len(otherCopies) == 0 {
 		return true
 	}
-	removeAll := func() {
-		for _, p := range a.recordPaths(captureMarkers, name) {
+	// removeAll removes every copy but a done one first; the done copies
+	// go only once no other copy is left, so a copy that says capturing
+	// never outlives the evidence against it.
+	removeAll := func() bool {
+		for _, p := range otherCopies {
+			if err := removeRecordFile(p); err != nil && !os.IsNotExist(err) {
+				log.WithError(err).WithField("marker", p).Warn("capture marker: cannot remove a copy yet; keeping the done copies, retrying")
+				return false
+			}
+		}
+		for _, p := range doneCopies {
 			_ = removeRecordFile(p)
 		}
-		for _, p := range paths {
-			_ = removeRecordFile(p)
-		}
+		return true
 	}
 	fl := log.WithField("pod", m.Namespace+"/"+m.Pod)
 	if !interrupted {
@@ -211,14 +244,15 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 			// leave the pod, and say so.
 			fl.Warn("capture marker: cannot prove the capture was interrupted in this boot; leaving the pod (check it serves)")
 		}
-		removeAll()
-		return true
+		return removeAll()
 	}
 	if a.kubeClient == nil {
 		return false
 	}
 	uid := types.UID(m.UID)
-	err := a.kubeClient.CoreV1().Pods(m.Namespace).Delete(ctx, m.Pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+	dctx, cancel := context.WithTimeout(ctx, markerDeleteTimeout)
+	defer cancel()
+	err := a.kubeClient.CoreV1().Pods(m.Namespace).Delete(dctx, m.Pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 	switch {
 	case err == nil:
 		fl.Error("a capture was interrupted by this agent's restart and may have left the workload stopped; deleted its pod, which its controller replaces")
@@ -228,12 +262,20 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 		fl.WithError(err).Warn("capture marker: cannot delete the pod of an interrupted capture yet; retrying")
 		return false
 	}
-	removeAll()
-	return true
+	// Every copy said capturing; one left behind deletes again on the
+	// next start, which the uid precondition makes NotFound.
+	return removeAll()
 }
 
 // removeRecordFile removes a record file; a hook for tests.
 var removeRecordFile = os.Remove
+
+// markerDeleteTimeout bounds the delete of an interrupted capture's pod,
+// which holds the marker lock: a delete the API server never answers
+// gives up and is retried, rather than stalling every capture start. 30s
+// is a single API write's ceiling chosen well above normal latency, not
+// a measured value.
+var markerDeleteTimeout = 30 * time.Second
 
 // markersScanned runs after recovery has read one marker directory; a
 // hook for tests.

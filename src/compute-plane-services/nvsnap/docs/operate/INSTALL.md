@@ -305,8 +305,9 @@ or undoes it:
 - pods frozen for a capture (thawed);
 - a dump that stopped a pod (the pod is deleted, for its controller to
   replace, only when the record proves the dump was cut short: written in
-  this boot by an earlier run of the agent, and never marked done; any
-  other record leaves the pod and logs a warning);
+  this boot by an earlier run of the agent, and no copy marked done; any
+  other record leaves the pod and logs a warning, and a copy that cannot
+  be read or listed holds the decision until it can);
 - what it restored into each pod (a placeholder whose engine died is disposed of).
 
 The records are kept in `/run/nvsnap` on the host, outside every data root.
