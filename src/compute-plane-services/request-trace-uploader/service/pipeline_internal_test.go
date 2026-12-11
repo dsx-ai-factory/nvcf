@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/backend"
@@ -712,81 +713,85 @@ func TestDrainRepreparesStaleWorkAfterItsSiblingConfirms(t *testing.T) {
 			name = "final poll"
 		}
 		t.Run(name, func(t *testing.T) {
-			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
-			closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("stale", 1)).Bytes())
-			spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
-			fake := &pollHookBackend{Fake: backendtest.NewFake()}
-			u := newInternalUploader(t, spool, fake)
-			u.cfg.DrainQuiet = 0
-			u.cfg.DrainTimeout = time.Second
-			u.cfg.StatusInterval = time.Hour
-			ctx := context.Background()
-			if err := u.start(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if err := u.intake(ctx, true); err != nil {
-				t.Fatal(err)
-			}
-			seg := u.store.Segments()[0]
-			transport := seg.Destinations[defaultLane].Transport
-			if err := u.store.Reprepare(seg.ID); err != nil {
-				t.Fatal(err)
-			}
-			if err := u.store.BeginPrepare(seg.ID); err != nil {
-				t.Fatal(err)
-			}
-			stale := transport
-			stale.Policy = "previous-policy"
-			if err := u.store.MarkPrepared(seg.ID, u.name, map[string]journal.Transport{defaultLane: stale, "sibling": transport}); err != nil {
-				t.Fatal(err)
-			}
-			b := journal.Batch{ID: "saved-sibling", Backend: u.name, Destination: "sibling", Members: []journal.Member{{SegmentID: seg.ID, Path: transport.Path}}}
-			if err := u.store.CreateBatch(b); err != nil {
-				t.Fatal(err)
-			}
-			if err := u.store.SetReceipt(b.ID, journal.Receipt{Backend: u.name, ID: "saved-job", Exported: true}); err != nil {
-				t.Fatal(err)
-			}
-			polls := 0
-			fake.status = func(ctx context.Context, id string) (backend.Status, error) {
-				if id != "saved-job" {
-					return fake.Fake.Status(ctx, id)
-				}
-				polls++
-				current, _ := u.store.Segment(seg.ID)
-				if current.Destinations[defaultLane].Transport.Policy != stale.Policy || current.Destinations["sibling"].BatchID != b.ID || fake.SubmitCalls() != 0 {
-					t.Fatal("stale segment was reprepared or submitted while its sibling was still batched")
-				}
-				if finalPoll && polls == 1 {
-					return backend.StatusPending, nil
-				}
-				return backend.StatusSucceeded, nil
-			}
-			drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
-			defer cancel()
-			err := u.drain(drainCtx, time.Now(), nil, func() {})
-			if got := fake.SubmitCalls(); got != 1 {
-				t.Fatalf("submits = %d, want the stale record prepared and delivered after sibling confirmation", got)
-			}
-			current, _ := u.store.Segment(seg.ID)
-			if current.Destinations[defaultLane].Transport.Policy != u.prepPolicy {
-				t.Fatal("submitted transport did not use the current policy")
-			}
-			if finalPoll {
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("drain error = %v, want deadline with the new job awaiting confirmation", err)
-				}
-				if _, err := os.Stat(closed); err != nil {
-					t.Fatalf("unconfirmed source must remain: %v", err)
-				}
-			} else {
-				if err != nil {
+			// Keep filesystem latency out of the final poll's delivery budget.
+			// The fake clock advances only while the drain waits on timers.
+			synctest.Test(t, func(t *testing.T) {
+				spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+				closed := spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("stale", 1)).Bytes())
+				spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+				fake := &pollHookBackend{Fake: backendtest.NewFake()}
+				u := newInternalUploader(t, spool, fake)
+				u.cfg.DrainQuiet = 0
+				u.cfg.DrainTimeout = time.Second
+				u.cfg.StatusInterval = time.Hour
+				ctx := context.Background()
+				if err := u.start(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := os.Stat(closed); !os.IsNotExist(err) {
-					t.Fatalf("confirmed source still exists: %v", err)
+				if err := u.intake(ctx, true); err != nil {
+					t.Fatal(err)
 				}
-			}
+				seg := u.store.Segments()[0]
+				transport := seg.Destinations[defaultLane].Transport
+				if err := u.store.Reprepare(seg.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := u.store.BeginPrepare(seg.ID); err != nil {
+					t.Fatal(err)
+				}
+				stale := transport
+				stale.Policy = "previous-policy"
+				if err := u.store.MarkPrepared(seg.ID, u.name, map[string]journal.Transport{defaultLane: stale, "sibling": transport}); err != nil {
+					t.Fatal(err)
+				}
+				b := journal.Batch{ID: "saved-sibling", Backend: u.name, Destination: "sibling", Members: []journal.Member{{SegmentID: seg.ID, Path: transport.Path}}}
+				if err := u.store.CreateBatch(b); err != nil {
+					t.Fatal(err)
+				}
+				if err := u.store.SetReceipt(b.ID, journal.Receipt{Backend: u.name, ID: "saved-job", Exported: true}); err != nil {
+					t.Fatal(err)
+				}
+				polls := 0
+				fake.status = func(ctx context.Context, id string) (backend.Status, error) {
+					if id != "saved-job" {
+						return fake.Fake.Status(ctx, id)
+					}
+					polls++
+					current, _ := u.store.Segment(seg.ID)
+					if current.Destinations[defaultLane].Transport.Policy != stale.Policy || current.Destinations["sibling"].BatchID != b.ID || fake.SubmitCalls() != 0 {
+						t.Fatal("stale segment was reprepared or submitted while its sibling was still batched")
+					}
+					if finalPoll && polls == 1 {
+						return backend.StatusPending, nil
+					}
+					return backend.StatusSucceeded, nil
+				}
+				drainCtx, cancel := context.WithTimeout(ctx, u.cfg.DrainTimeout)
+				defer cancel()
+				err := u.drain(drainCtx, time.Now(), nil, func() {})
+				if got := fake.SubmitCalls(); got != 1 {
+					t.Fatalf("submits = %d, want the stale record prepared and delivered after sibling confirmation", got)
+				}
+				current, _ := u.store.Segment(seg.ID)
+				if current.Destinations[defaultLane].Transport.Policy != u.prepPolicy {
+					t.Fatal("submitted transport did not use the current policy")
+				}
+				if finalPoll {
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("drain error = %v, want deadline with the new job awaiting confirmation", err)
+					}
+					if _, err := os.Stat(closed); err != nil {
+						t.Fatalf("unconfirmed source must remain: %v", err)
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := os.Stat(closed); !os.IsNotExist(err) {
+						t.Fatalf("confirmed source still exists: %v", err)
+					}
+				}
+			})
 		})
 	}
 }
