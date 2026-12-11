@@ -10,6 +10,7 @@ SPDX-License-Identifier: Apache-2.0
 
 - [Problem](#problem)
 - [Design](#design)
+- [Routes to a restored instance](#routes-to-a-restored-instance)
 - [Cost](#cost)
 - [Scaling groups of several replicas](#scaling-groups-of-several-replicas)
 - [Not covered](#not-covered)
@@ -91,6 +92,33 @@ froze, and a hold ends on its own after the capture timeout.
 Large engine buffers in deleted shared-memory files (a vLLM CPU KV-cache tier,
 `--kv-offloading-size`) are part of the engine's state and are dumped whole;
 `agent.criuGhostLimit` bounds them (1 TiB by default).
+
+## Routes to a restored instance
+
+Dynamo workers on Kubernetes discovery are routed to by their
+DynamoWorkerMetadata objects (`internal/agent/kube_discovery.go`). A restore
+writes them in this order:
+
+1. **Before the restore**, nothing is written: a placeholder can look ready
+   before its engine is restored (a sidecar may answer its probe). Each
+   rank's captured registration is moved to its placeholder's addresses
+   (the hosts of its transports and model card files only) and its instance IDs are
+   claimed. A registration that would still name another host stops the
+   restore (`writeRegistrations`).
+2. **After the restore succeeded**, the registrations are written,
+   all within one budget (`registrationRetry.total`, 30 s). If one cannot be
+   written, `writeRestoredRegistrations` returns an error, and the restore
+   is handled as one that did not run (`errCheckpointUnavailable` for a
+   lone restore, `failGroup` for a group).
+3. **Then the pods are marked restored.** The mark ends every retry of the
+   restore, so it comes last. It names the pod's UID, so a pod replaced
+   meanwhile is left to its own restore. It also holds when the restore
+   finished. A lone restore names its pod in the group record before it
+   marks it; a group restore marks its ranks, then names them there.
+4. **When a restored engine dies**, the agent tries to remove its rank's
+   registration first, ahead of the GPU probe, then the other ranks', and
+   then to dispose of the pods. A companion's registration is left alone:
+   another live leader may have claimed the companion.
 
 ## Cost
 

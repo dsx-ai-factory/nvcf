@@ -21,6 +21,7 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1620,24 +1621,147 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 	c.observeRefusal(ctx, key, leader, ranks, why, log)
 }
 
+// groupRecordWriteTimeout bounds one attempt of updateGroupRecord: a get
+// and an update of one ConfigMap, repeated on a conflict (retry.DefaultRetry:
+// at most 5 tries, 10ms apart), each round trip normally milliseconds. Many
+// callers pass contexts that carry no deadline and the clients set no
+// request timeout, so without it a ConfigMap call to an API server that does
+// not answer holds what follows it, such as a restored pod's mark, forever.
+// 10s, as a registration write's attempt. Unmeasured.
+var groupRecordWriteTimeout = 10 * time.Second
+
+// groupRecordRetry bounds the attempts of updateGroupRecord: an attempt that
+// timed out or met an API server error is tried again, so a slow API server
+// does not cost a restore its bookkeeping (restoredPods, which the
+// restored-pod watch and verification read). 60s rides out an API server's
+// restart or failover, normally tens of seconds; the write then fails and
+// its caller logs it. Unmeasured.
+var groupRecordRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, time.Minute}
+
+// groupWritePrefix keys the writes updateGroupRecord made to a group
+// record: groupWritePrefix + a token drawn for one call, valued with when
+// it was written (Unix seconds). An update the API server committed but
+// whose reply was lost (a timeout) is tried again; the retry finds its
+// token and leaves the record as it is, so a change that counts (a failed
+// restore, a stall, a GPU fault) is counted once per call, not once per
+// attempt.
+const groupWritePrefix = "write."
+
+// groupWriteTTL is how long a record keeps a write's token. A writer reads
+// its token back only within its own retry loop: the token is written no
+// earlier than the call starts, and every attempt of the call, its reads
+// included, ends within groupRecordRetry.total of that (one context bounds
+// them all), 60s as set. Tokens are dropped by age alone, never by count,
+// so no number of writes by other agents evicts a token whose writer may
+// still retry. noteGroupWrite uses the larger of this and twice the sum of
+// groupRecordRetry.total and groupRecordWriteTimeout; the 10 minutes leave
+// about 9 for the clocks of the agents that write the record to differ. A
+// token takes about 30 bytes, so a record reaches the 1 MiB ConfigMap limit
+// only past about 60 writes a second for 10 minutes; a group record is
+// written per capture and restore event of its instance. Unmeasured.
+var groupWriteTTL = 10 * time.Minute
+
+// newGroupWriteToken draws a token for one updateGroupRecord call.
+func newGroupWriteToken() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// noteGroupWrite records token on group record d, and drops the tokens
+// older than groupWriteTTL.
+func noteGroupWrite(d map[string]string, token string, now time.Time) {
+	ttl := max(groupWriteTTL, 2*(groupRecordRetry.total+groupRecordWriteTimeout))
+	for k, v := range d {
+		if !strings.HasPrefix(k, groupWritePrefix) {
+			continue
+		}
+		at, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || now.Sub(time.Unix(at, 0)) > ttl {
+			delete(d, k)
+		}
+	}
+	d[groupWritePrefix+token] = strconv.FormatInt(now.Unix(), 10)
+}
+
 // updateGroupRecord applies change to the group record of key; change
-// returns false to leave the record as it is.
+// returns false to leave the record as it is. Each attempt is bounded by
+// groupRecordWriteTimeout; one that fails on an error the API server may
+// not give again is retried within groupRecordRetry. The change is applied
+// at most once: its write carries a token (groupWritePrefix), and an
+// attempt that finds it in the record, written by an earlier attempt whose
+// reply was lost, does not apply it again. change's own results (variables
+// it sets) are then those of the call that was written.
 func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, change func(map[string]string) bool) error {
-	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
-		if err != nil {
-			return err
+	token := newGroupWriteToken()
+	once := func(d map[string]string) bool {
+		if _, written := d[groupWritePrefix+token]; written {
+			return false
 		}
-		if cm.Data == nil {
-			cm.Data = map[string]string{}
+		if !change(d) {
+			return false
 		}
-		if !change(cm.Data) {
-			return nil
+		noteGroupWrite(d, token, time.Now())
+		return true
+	}
+	// One budget for every attempt, the last included: an attempt that
+	// starts near its end is cut short with it, and the write reports
+	// that attempt's error.
+	octx, ocancel := context.WithTimeout(ctx, groupRecordRetry.total)
+	defer ocancel()
+	var final error
+	err := retryUntil(octx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
+		actx, cancel := context.WithTimeout(octx, groupRecordWriteTimeout)
+		defer cancel()
+		err := c.updateGroupRecordOnce(actx, key, once)
+		if err == nil || !retriableAPIError(err) {
+			final = err
+			return true, nil
 		}
-		_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
-		return err
+		return false, err
 	})
+	if err != nil {
+		return err
+	}
+	return final
+}
+
+// updateGroupRecordOnce is one attempt of updateGroupRecord.
+func (c *criuAutoRestorer) updateGroupRecordOnce(ctx context.Context, key string, change func(map[string]string) bool) error {
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	// The attempt's own error: retry.RetryOnConflict returns nil for a
+	// first try that ends with its context (wait.Interrupted), which would
+	// report a write that timed out as done.
+	var last error
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		last = func() error {
+			cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if cm.Data == nil {
+				cm.Data = map[string]string{}
+			}
+			if !change(cm.Data) {
+				return nil
+			}
+			_, err = cms.Update(ctx, cm, metav1.UpdateOptions{})
+			return err
+		}()
+		return last
+	})
+	if err == nil {
+		err = last
+	}
+	return err
+}
+
+// retriableAPIError reports whether an API call that failed with err may
+// succeed when tried again: not for an object that is gone or a request the
+// API server refuses as such.
+func retriableAPIError(err error) bool {
+	return !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsUnauthorized(err) &&
+		!apierrors.IsInvalid(err) && !apierrors.IsBadRequest(err) && !apierrors.IsMethodNotSupported(err)
 }
 
 // recordOf reports whether the group record data is of the capture
@@ -2028,7 +2152,10 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// Before the restore: a rank that registers through Kubernetes is
 	// routed to only once its registration names its placeholder. Not
 	// written, the instance starts cold rather than restore unreachable.
-	if err := c.writeGroupRegistrations(ctx, key, ranks); err != nil {
+	// A rank whose container is ready while it is a placeholder gets its
+	// registration only after the restore (kube_discovery.go).
+	later, err := c.writeGroupRegistrations(ctx, key, ranks)
+	if err != nil {
 		c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", err), log)
 		return
 	}
@@ -2045,18 +2172,26 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			func() { c.attempted.Delete("restore/" + string(leader.UID)) }, log)
 		return
 	}
-	_, err := restoreInstance(a, rctx, req, log)
+	_, err = restoreInstance(a, rctx, req, log)
+	finished := time.Now() // the restored marks' time
 	keeper.restored(err)
 	if ac := new(addressCollision); errors.As(err, &ac) {
 		c.replaceColliding(ctx, leader, key, ac, log)
 		return
 	}
 	if err == nil {
+		if werr := a.writeRestoredRegistrations(context.WithoutCancel(ctx), later); werr != nil {
+			// Restored, with no route to it: its pods are deleted and
+			// their replacements restore again; the capture is not at
+			// fault.
+			c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", werr), log)
+			return
+		}
 		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
 		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
-			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, log)
+			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log)
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
 		id := leader.Annotations[webhook.CRIURestoreAnnotation]
@@ -2215,6 +2350,21 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 		return
 	}
 	members := groupPlaceholders(pods.Items, leader, key, includeRestored)
+	if includeRestored {
+		// A restored rank whose container is ready with no engine in it
+		// is routed to while its registration lasts: the other ranks'
+		// registrations go first, with one cleanup; failRestored removed
+		// the failed rank's (leader) already. Not a companion's: another
+		// live leader may claim it after the list above, and keep it
+		// (deleteCompanionUnlessClaimed); its registration goes with it.
+		var ranks []*corev1.Pod
+		for _, p := range members {
+			if p.UID != leader.UID && !isCompanion(p) {
+				ranks = append(ranks, p)
+			}
+		}
+		c.a.unregisterRestoredPods(ctx, ranks)
+	}
 	// The checkpoints these pods restore from: the record may since name
 	// another capture of the configuration, which this failure says
 	// nothing about.
