@@ -18,9 +18,10 @@ fixture tests that need no cluster.
 
 ## Key files
 
-- `agent-auth.sh`: adds the agent's bearer token to calls to the agent API.
+- `agent-auth.sh`: gives curl the agent's bearer token as a config on
+  stdin, never on a command line.
 - `restore-guard.sh`: guards that stop a restore test from reporting a cold
   start as a restore.
 - `wait-progress.sh`: waits for pod readiness while the pod shows progress.
-- `restore-guard-test.sh`, `wait-progress-test.sh`: their tests; run them
-  directly.
+- `agent-auth-test.sh`, `restore-guard-test.sh`, `wait-progress-test.sh`:
+  their tests; run them directly.

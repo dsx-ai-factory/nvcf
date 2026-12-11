@@ -98,6 +98,30 @@ NOLABEL=$(helm template "$RELEASE" "$CHART" --namespace "$NS" --api-versions "$S
 ! grep -q "servicemonitor-discover" <<<"$NOLABEL" || fail "the default label cannot be dropped"
 pass "agent ServiceMonitor selects the nvsnap-agent Service only, renders where the cluster serves the API, in monitoring with the discover label; the agent may create events"
 
+# The health alerts always render as their own PrometheusRule beside the
+# main one, and never without it. There is no switch for them.
+PR_API=monitoring.coreos.com/v1/PrometheusRule
+pr_names() { helm template "$RELEASE" "$CHART" --namespace "$NS" --api-versions "$PR_API" "$@" \
+  | python3 -c '
+import sys, yaml
+print(" ".join(sorted(d["metadata"]["name"] for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "PrometheusRule")))'; }
+[[ "$(pr_names)" == "nvsnap nvsnap-health" ]] || fail "default PrometheusRules: $(pr_names), want nvsnap nvsnap-health"
+[[ -z "$(pr_names --set agent.metrics.prometheusRule.enabled=false)" ]] \
+  || fail "a PrometheusRule renders with prometheusRule.enabled=false"
+! grep -rq healthAlerts "$CHART/values.yaml" "$CHART/templates" || fail "the chart still has a healthAlerts switch"
+helm template "$RELEASE" "$CHART" --namespace "$NS" --api-versions "$PR_API" | python3 -c '
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "PrometheusRule"]
+main, health = sorted(docs, key=lambda d: d["metadata"]["name"])
+if (health["metadata"]["namespace"], health["metadata"]["labels"].get("release")) != (main["metadata"]["namespace"], main["metadata"]["labels"].get("release")):
+    sys.exit("nvsnap-health is not in the namespace, or lacks the labels, of nvsnap")
+alerts = sorted(r["alert"] for g in health["spec"]["groups"] for r in g["rules"])
+want = ["NvsnapHarm", "NvsnapHarmMetricMissing", "NvsnapHoldLong", "NvsnapNoCapture24h", "NvsnapRecordsMissing"]
+if alerts != want:
+    sys.exit("nvsnap-health alerts %s, want %s" % (alerts, want))
+' || fail "nvsnap-health PrometheusRule is wrong"
+pass "health alerts always render as PrometheusRule nvsnap-health beside nvsnap"
+
 # 2. ClusterRole 'nvsnap-server' has the nvsnap.io rule block (nvsnap#54)
 # Split the rendered output on '---\n' (YAML doc separators), then
 # pick the document that's both a ClusterRole AND named nvsnap-server.
@@ -246,5 +270,93 @@ grep -q 'port-forward svc/nvsnap-server' <<<"$NOTES" \
 grep -q 'is no longer read' <<<"$NOTES" \
   && fail "NOTES warns about server.service.type when it is not set"
 pass "nvsnap-server is ClusterIP whatever server.service.type says"
+
+# 8. Rails NIC modes. Device-plugin NICs (nicMode=resource) pass the
+# resource, count and attachment to the agent and render no DRA claim
+# template; the chart refuses resource mode without a resource name or with
+# a count under 1, a resource name in another mode, and an unknown mode.
+RAILS=(--set agent.rails.enabled=true)
+RES=("${RAILS[@]}" --set agent.rails.nicMode=resource
+  --set agent.rails.nicResource.name=nvidia.com/mlnxnics
+  --set agent.rails.nicResource.network=network-operator/sriov-net)
+OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}") \
+  || fail "rails with device-plugin NICs does not render"
+for flag in --rails-nic-mode=resource --rails-nic-resource=nvidia.com/mlnxnics \
+  --rails-nic-count=4 --rails-nic-network=network-operator/sriov-net; do
+  grep -q -- "- $flag\$" <<<"$OUT" || fail "rails resource mode: agent lacks $flag"
+done
+grep -q '^kind: ResourceClaimTemplate' <<<"$OUT" \
+  && fail "rails resource mode rendered a DRA claim template"
+OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}") \
+  || fail "rails with DRA NICs does not render"
+grep -q '^kind: ResourceClaimTemplate' <<<"$OUT" \
+  || fail "rails claim mode rendered no DRA claim template"
+grep -q -- '--rails-nic-resource' <<<"$OUT" \
+  && fail "rails claim mode passed a NIC resource"
+for bad in "--set agent.rails.nicMode=resource" \
+  "--set agent.rails.nicMode=resource --set agent.rails.nicResource.name=x --set agent.rails.nicResource.count=0" \
+  "--set agent.rails.nicResource.name=nvidia.com/mlnxnics" \
+  "--set agent.rails.nicMode=host --set agent.rails.nicResource.name=nvidia.com/mlnxnics" \
+  "--set agent.rails.nicMode=bogus"; do
+  # shellcheck disable=SC2086 # $bad is a list of flags
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}" $bad >/dev/null 2>&1; then
+    fail "rails values should fail the render: $bad"
+  fi
+done
+# Pod NICs, always on with resource mode (no switch): the agent gets the
+# rails secret as a file, the tools directory and the rails-tools container
+# (nvstor-peer image, unprivileged, the node's /dev/infiniband read-only).
+! grep -rqE '^\s*podNICs:|rails\.podNICs [}|)]|[ (]\.podNICs' "$CHART/values.yaml" "$CHART/templates" \
+  || fail "the chart still has an agent.rails.podNICs switch"
+OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RES[@]}") \
+  || fail "rails pod NICs do not render"
+echo "$OUT" | python3 -c '
+import sys, yaml
+ds = [d for d in yaml.safe_load_all(sys.stdin) if d and d["kind"] == "DaemonSet" and d["metadata"]["name"] == "nvsnap-agent"][0]
+spec = ds["spec"]["template"]["spec"]
+cs = {c["name"]: c for c in spec["containers"]}
+agent, tools = cs["agent"], cs.get("rails-tools")
+if tools is None: sys.exit("no rails-tools container")
+if "--rails-tools-dir=/run/nvsnap-rails" not in agent["args"]: sys.exit("agent lacks --rails-tools-dir")
+if "--rails-pod-nics" in agent["args"]: sys.exit("agent still gets the removed --rails-pod-nics")
+env = {e["name"]: e for e in agent["env"]}
+if "NVSTOR_PEER_SECRET" in env: sys.exit("the rails secret is in the agent environment")
+if "--rails-secret-file=/run/nvsnap-rails-secret/secret" not in agent["args"]: sys.exit("agent lacks --rails-secret-file")
+vols = {v["name"]: v for v in spec["volumes"]}
+if vols.get("rails-secret", {}).get("secret", {}).get("secretName") != "nvsnap-rails": sys.exit("no rails-secret volume")
+am = {v["name"]: v for v in agent["volumeMounts"]}
+if not am.get("rails-secret", {}).get("readOnly"): sys.exit("rails secret not mounted read-only in the agent")
+for k, f in [("POD_NAME", "metadata.name"), ("POD_NAMESPACE", "metadata.namespace"), ("POD_UID", "metadata.uid")]:
+    if env.get(k, {}).get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") != f:
+        sys.exit("agent lacks %s from %s: it finds rails-tools through the runtime by its own pod" % (k, f))
+if "pid" in " ".join(tools.get("command", [])): sys.exit("rails-tools still writes a pid file")
+sc = tools.get("securityContext", {})
+if sc.get("privileged") or sc.get("allowPrivilegeEscalation") is not False or sc["capabilities"]["drop"] != ["ALL"]:
+    sys.exit("rails-tools is not unprivileged: %r" % sc)
+m = {v["name"]: v for v in tools["volumeMounts"]}
+if not m["rails-dev-infiniband"].get("readOnly"): sys.exit("/dev/infiniband is writable in rails-tools")
+if vols["rails-dev-infiniband"]["hostPath"].get("type") != "DirectoryOrCreate":
+    sys.exit("/dev/infiniband must not keep the agent from starting on a node without RDMA devices")
+if m["checkpoints"]["mountPath"] != "/data": sys.exit("checkpoints not at /data")
+' || fail "rails pod NICs: agent pod spec"
+# Captured first: with pipefail, grep -q closing the pipe early (or a
+# failed render) would make the check pass without looking.
+# Where pods' NICs cannot be used (claim or host mode, or no hostPID), no
+# rails-tools: copies fall back to the rails pods.
+for nope in "" "${RES[*]} --set agent.hostPID=false"; do
+  # shellcheck disable=SC2086 # $nope is a list of flags
+  RENDER=$(helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}" $nope) \
+    || fail "helm template failed: $nope"
+  if grep -q 'rails-tools' <<<"$RENDER"; then
+    fail "rails-tools rendered where pods' NICs cannot be used: ${nope:-claim mode}"
+  fi
+done
+for bad in "${RES[*]} --set agent.rails.port=65530"; do
+  # shellcheck disable=SC2086 # $bad is a list of flags
+  if helm template "$RELEASE" "$CHART" --namespace "$NS" "${RAILS[@]}" $bad >/dev/null 2>&1; then
+    fail "rails values should fail the render: $bad"
+  fi
+done
+pass "rails NIC modes render, and bad NIC values fail the render"
 
 echo "OK — all helm chart checks passed"

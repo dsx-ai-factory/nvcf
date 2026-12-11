@@ -26,6 +26,7 @@ import (
 	echo "github.com/labstack/echo/v4"
 	"go.opentelemetry.io/otel/attribute"
 	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -83,8 +84,7 @@ func NewNVCFAuthMiddleware(client InvocationAuthClient) echo.MiddlewareFunc {
 				reqCtx.RoutingKey,
 			)
 			if err != nil {
-				span.RecordError(err)
-				span.SetStatus(otelcodes.Error, "nvcf auth failed")
+				recordAuthError(span, err)
 				span.End()
 				if status.Code(err) == codes.FailedPrecondition {
 					gc.Response().Header().Set("Retry-After", strconv.Itoa(modelNotReadyRetryAfterSeconds))
@@ -170,9 +170,8 @@ func rateLimitSubjectKey(rateLimitKey string, projectID string, routingKey strin
 // and dial state. This path is reachable before authentication succeeds, so
 // that was available to anyone who could reach the gateway.
 //
-// The status code still carries what a caller can act on. The detail is not
-// lost: the call site records the original error on the span before calling
-// this, so it stays in traces for debugging.
+// The status code still carries what a caller can act on. Traces get the
+// gRPC status code from recordAuthError, not the message.
 func nvcfAuthHTTPError(err error) error {
 	switch status.Code(err) {
 	case codes.OK:
@@ -194,4 +193,16 @@ func nvcfAuthHTTPError(err error) error {
 	default:
 		return echo.NewHTTPError(http.StatusBadGateway, "authentication failed")
 	}
+}
+
+// recordAuthError marks the auth span failed with the gRPC status code only.
+//
+// The error message is not safe to export. Besides dial details, a non-gRPC
+// HTTP response from anything between the gateway and the auth service makes
+// the gRPC client append up to 1 KiB of that response body to the message.
+func recordAuthError(span trace.Span, err error) {
+	code := status.Code(err)
+	span.SetAttributes(attribute.Int("rpc.grpc.status_code", int(code)))
+	span.RecordError(fmt.Errorf("nvcf auth failed: %s", code))
+	span.SetStatus(otelcodes.Error, "nvcf auth failed")
 }

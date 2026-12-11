@@ -30,6 +30,7 @@ import (
 func TestOpenBaoJWTPluginLifecycleFeatureFileWiresToSteps(t *testing.T) {
 	t.Setenv("OPENBAO_JWT_TEST_CONTAINER", "jwt-lifecycle-wiring")
 	t.Setenv("OPENBAO_JWT_RECOVERY_CONTAINER", "jwt-recovery-wiring")
+	t.Setenv("OPENBAO_JWT_PREVIOUS_CONTAINER", "jwt-previous-wiring")
 	runner := newFakeRunner(nil)
 	runner.respond = func(command string) (harness.Result, bool) {
 		if strings.Contains(command, "bao plugin info") {
@@ -62,6 +63,9 @@ func TestOpenBaoJWTPluginLifecycleFeatureFileWiresToSteps(t *testing.T) {
 	}
 	if !commandRanThatContains(runner.runs, "jwt-plugin-lifecycle rollback") {
 		t.Fatal("rollback command was never invoked")
+	}
+	if !commandRanThatContains(runner.runs, "jwt-plugin-lifecycle rollback-previous") {
+		t.Fatal("previous-target rollback command was never invoked")
 	}
 }
 

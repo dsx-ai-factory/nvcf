@@ -140,9 +140,13 @@ type Segment struct {
 	Destinations map[string]*Destination `json:"destinations,omitempty"`
 	Reason       string                  `json:"reason,omitempty"`
 	// UnconfirmedResends counts the times this segment was sent again after
-	// a job that may still have landed. It is at most one, and preparing the
-	// segment again keeps it.
+	// a job that may still have landed, over all destinations. Read it per
+	// destination with ResendsTo. Preparing the segment again keeps it.
 	UnconfirmedResends int `json:"unconfirmed_resends,omitempty"`
+	// DestinationResends splits UnconfirmedResends by destination. The
+	// initial automatic resend and each automatic or operator release of a
+	// stranded batch add one. Preparing the segment again keeps it.
+	DestinationResends map[string]int `json:"destination_resends,omitempty"`
 	// Faults counts this segment's failures that were not of the whole
 	// backend: the failures that count toward its quarantine threshold. It
 	// carries over when the segment is batched again and across restarts. A
@@ -156,6 +160,19 @@ type Segment struct {
 	CleaningAt       time.Time `json:"cleaning_at,omitzero"`
 	DoneAt           time.Time `json:"done_at,omitzero"`
 	UpdatedAt        time.Time `json:"updated_at,omitzero"`
+}
+
+// ResendsTo returns how many times this segment's work for destination was
+// sent again after a job that may have landed. A resend in
+// UnconfirmedResends that DestinationResends does not place, written before
+// resends were counted per destination or by an older version that dropped
+// the split, counts for every destination.
+func (s Segment) ResendsTo(destination string) int {
+	unplaced := s.UnconfirmedResends
+	for _, n := range s.DestinationResends {
+		unplaced -= n
+	}
+	return max(unplaced, 0) + s.DestinationResends[destination]
 }
 
 // Receipt is what a backend returned for an accepted upload: a job id for an
@@ -198,6 +215,11 @@ type Batch struct {
 	// without a job id. A batch without it was only ever refused, so its
 	// members can be released and prepared again.
 	MayHaveLanded bool `json:"may_have_landed,omitempty"`
+	// Resend marks a release that sends the work again as a new job. The
+	// resend is counted on each member in the same write that frees it from
+	// the batch, so a stop between the writes never leaves a count without
+	// its release, nor a freed member without its count.
+	Resend bool `json:"resend,omitempty"`
 	// LastErrorClass is a bounded error class, never error text.
 	LastErrorClass string    `json:"last_error_class,omitempty"`
 	CreatedAt      time.Time `json:"created_at,omitzero"`
@@ -221,9 +243,10 @@ func SegmentID(prefix string, index int, size int64, contentSHA256 string) strin
 
 // segmentTransitions is the segment state machine. Upload progress between
 // Submitting and Confirmed is held by the batch record, so a segment only
-// records that it is in flight. Two moves are outside this table, and the
-// store applies them explicitly: eviction, the one loss path, and reopening
-// a segment finished without an export.
+// records that it is in flight. Three moves are outside this table, and the
+// store applies them explicitly: eviction, the one loss path; giving up a
+// destination, which confirms a Prepared segment every other destination
+// confirmed; and reopening a segment finished without an export.
 var segmentTransitions = map[State][]State{
 	StateDiscovered: {StatePreparing},
 	StatePreparing:  {StatePrepared, StateEmpty, StateQuarantined, StateDiscovered},
@@ -245,7 +268,10 @@ var batchTransitions = map[State][]State{
 	// One with a receipt is aged like a submitted job, so it can be stranded.
 	StateAmbiguous: {StateSubmitting, StateReleased, StateConfirmed, StateRetryWait, StateStranded},
 	StateSubmitted: {StateConfirmed, StateAmbiguous, StateStranded, StateReleased},
-	StateStranded:  {StateConfirmed},
+	// A stranded batch stays pinned until a late success or an explicit
+	// ReleaseStranded call. Operator and eligible automatic releases use
+	// that counted move outside this table.
+	StateStranded: {StateConfirmed},
 }
 
 // CanTransition reports whether a segment may move from one state to another.

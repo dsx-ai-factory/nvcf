@@ -38,8 +38,10 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <infiniband/verbs.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,6 +53,30 @@
 
 #define V11 "IBVERBS_1.1"
 
+/* Write a log line to stderr. A dead stderr (a pipe whose reader has gone)
+ * must never end the process: the write raises SIGPIPE on this thread, and
+ * its default action kills. SIGPIPE is blocked on this thread only, around
+ * the write; the one the write raised is taken back with a zero-timeout
+ * sigtimedwait, unless one was pending before (the application's, which
+ * stays). The application's disposition, every other thread's mask, and
+ * errno are left as they were. */
+static void log_write(const char *b, size_t n)
+{
+    int e = errno;
+    sigset_t pipe_sig, old, pend;
+    sigemptyset(&pipe_sig);
+    sigaddset(&pipe_sig, SIGPIPE);
+    int masked = pthread_sigmask(SIG_BLOCK, &pipe_sig, &old) == 0;
+    int had = !masked || sigpending(&pend) != 0 || sigismember(&pend, SIGPIPE);
+    ssize_t w = write(2, b, n);
+    if (w < 0 && errno == EPIPE && !had) {
+        static const struct timespec now = { 0, 0 };
+        while (sigtimedwait(&pipe_sig, NULL, &now) < 0 && errno == EINTR) {}
+    }
+    if (masked) pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = e;
+}
+
 static void logf_(const char *fmt, ...)
 {
     char b[512];
@@ -60,7 +86,7 @@ static void logf_(const char *fmt, ...)
     vsnprintf(b + n, sizeof(b) - n - 1, fmt, ap);
     va_end(ap);
     strcat(b, "\n");
-    ssize_t __attribute__((unused)) w = write(2, b, strlen(b));
+    log_write(b, strlen(b));
 }
 
 /* ── the real verbs ───────────────────────────────────────────────────── */
@@ -160,14 +186,15 @@ struct vcq {
     struct ibv_wc *held; int n_held, cap_held;  /* completions polled at suspend, for NCCL */
 };
 #define RECV_SGE 4  /* a receive with more makes the process uncheckpointable */
-struct recv_rec { uint64_t wr_id; int n; struct ibv_sge sg[RECV_SGE]; };
+struct recv_rec { uint64_t wr_id, seq; int n; struct ibv_sge sg[RECV_SGE]; };
 struct vqp {
     struct ibv_qp v; struct vpd *pd; struct ibv_qp *real;
     struct ibv_qp_init_attr init;
     struct ibv_qp_attr attr[3]; int mask[3];  /* INIT, RTR, RTS, as NCCL set them */
     struct ibv_ece ece; int has_ece;
-    struct recv_rec *recvs; int n_recvs, cap_recvs;  /* posted, not completed */
-    pthread_mutex_t rmu;
+    struct recv_rec *recvs; int n_recvs, cap_recvs;  /* posted, not completed, in posting order */
+    uint64_t recv_seq;                              /* numbers the records, for a rejected post */
+    pthread_mutex_t rmu;  /* the records; held across a receive post (recv_done) */
     int remote;                                     /* index into rports after connect */
     int markers;     /* fence writes posted and not completed yet (omu, or the gate closed) */
     int fence_wait;  /* the current fence waits for this one's markers */
@@ -865,22 +892,73 @@ EXPORT void ibv_ack_async_event(struct ibv_async_event *ev)
 
 #define MARKER 0x6e76736e61706962ULL  /* wr_id of the suspend's fence writes */
 
-static void recv_add(struct vqp *q, const struct ibv_recv_wr *w)
+/* Records a chain of nr receives, numbered first, first + 1, ... on its
+ * queue pair; the caller holds rmu. -1 when the records cannot grow:
+ * nothing is recorded then. (A receive with more than RECV_SGE scatter
+ * entries is kept cut short; recv_wide marks the process once the
+ * provider has accepted it.) */
+static int recv_add(struct vqp *q, const struct ibv_recv_wr *wr, size_t nr, uint64_t *first)
 {
-    if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST))
-        logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
-              q->v.qp_num, w->num_sge, RECV_SGE);
-    struct recv_rec r = { .wr_id = w->wr_id, .n = w->num_sge > RECV_SGE ? RECV_SGE : w->num_sge };
-    memcpy(r.sg, w->sg_list, r.n * sizeof(r.sg[0]));
-    pthread_mutex_lock(&q->rmu);
-    if (q->n_recvs == q->cap_recvs) {
-        q->cap_recvs = q->cap_recvs ? 2 * q->cap_recvs : 16;
-        q->recvs = realloc(q->recvs, q->cap_recvs * sizeof(*q->recvs));
+    if (nr > (size_t)(INT_MAX - q->n_recvs)) return -1;
+    if (q->n_recvs + (int)nr > q->cap_recvs) {
+        size_t cap = q->cap_recvs ? (size_t)q->cap_recvs : 16;
+        while (cap < (size_t)q->n_recvs + nr) cap *= 2;
+        if (cap > INT_MAX) cap = INT_MAX;
+        struct recv_rec *g = cap > SIZE_MAX / sizeof(*g) ? NULL : realloc(q->recvs, cap * sizeof(*g));
+        if (!g) return -1;
+        q->recvs = g, q->cap_recvs = (int)cap;
     }
-    q->recvs[q->n_recvs++] = r;
-    pthread_mutex_unlock(&q->rmu);
+    *first = q->recv_seq;
+    for (const struct ibv_recv_wr *w = wr; w; w = w->next) {
+        struct recv_rec r = { .wr_id = w->wr_id, .seq = q->recv_seq++,
+                              .n = w->num_sge > RECV_SGE ? RECV_SGE : w->num_sge < 0 ? 0 : w->num_sge };
+        memcpy(r.sg, w->sg_list, r.n * sizeof(r.sg[0]));
+        q->recvs[q->n_recvs++] = r;
+    }
+    return 0;
 }
 
+/* The receives the provider accepted, wr up to (not including) end: one
+ * with more than RECV_SGE scatter entries is outstanding cut short in the
+ * records, so the process cannot be checkpointed. Returns its count, for
+ * the caller to log once rmu is released (a log write may block), else 0.
+ * A receive refused (no memory here, a full queue in the provider) never
+ * reached the queue: it marks nothing. */
+static int recv_wide(const struct ibv_recv_wr *wr, const struct ibv_recv_wr *end)
+{
+    int wide = 0;
+    for (const struct ibv_recv_wr *w = wr; w && w != end; w = w->next)
+        if (w->num_sge > RECV_SGE && !__atomic_exchange_n(&unsupported, 1, __ATOMIC_SEQ_CST)) wide = w->num_sge;
+    return wide;
+}
+
+/* A post the provider rejected from bad_wr on: drop exactly the records made
+ * for those receives, numbered from to from + n - 1 (by number, not wr_id,
+ * which NCCL may reuse while an older receive with it is still outstanding).
+ * The caller holds rmu, as it has since it recorded them. */
+static void recv_drop(struct vqp *q, uint64_t from, size_t n)
+{
+    int k = 0;
+    for (int i = 0; i < q->n_recvs; i++)
+        if (q->recvs[i].seq - from >= n) q->recvs[k++] = q->recvs[i];
+    q->n_recvs = k;
+}
+
+/* A successful receive completion with wr_id: retires the oldest record
+ * with that wr_id. The completion carries only NCCL's wr_id, which two
+ * outstanding receives may share; which one it ends follows from order:
+ *   - a queue pair's receive queue completes its receives in the order
+ *     they were posted (RC without an SRQ; any other queue pair, and a
+ *     failed completion, mark the process uncheckpointable by name);
+ *   - the records are in that order too: w_post_recv holds rmu from
+ *     recording a post's receives, through the provider's post, to
+ *     dropping the ones it rejected, so no other post on the queue pair
+ *     records or posts in between, and the numbers (seq) rise in the
+ *     order the receives reached the queue;
+ * so the oldest outstanding receive with this wr_id is the first record
+ * with it, and a record of a receive the provider rejected is gone before
+ * any later receive can be posted, let alone complete. The restore posts
+ * the records again in the same order. */
 static void recv_done(struct vqp *q, uint64_t wr_id)
 {
     pthread_mutex_lock(&q->rmu);
@@ -902,6 +980,24 @@ static uint32_t lkey_of(struct vctx *c, uint32_t k)
     return map_get(&c->lkeys, k, &v) ? k : v;
 }
 
+/* A chain's copy with real keys: on the caller's stack up to POST_WR
+ * requests and POST_SGE entries (an application thread's stack may be a
+ * few KiB), else on the heap. Nothing sized by the chain goes on the
+ * stack. NULL when the heap has no room. */
+#define POST_WR 8
+#define POST_SGE 16
+static void *post_buf(void *stack, size_t fits, size_t n, size_t size)
+{
+    if (n <= fits) return stack;
+    return n > SIZE_MAX / size ? NULL : malloc(n * size);
+}
+
+/* Requests and scatter entries in a chain. */
+#define CHAIN_COUNT(wr, nw, ns) do { \
+        (nw) = 0, (ns) = 0; \
+        for (__typeof__(wr) w_ = (wr); w_; w_ = w_->next) (nw)++, (ns) += w_->num_sge > 0 ? (size_t)w_->num_sge : 0; \
+    } while (0)
+
 static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_send_wr **bad)
 {
     struct vqp *q = (struct vqp *)qp;
@@ -910,13 +1006,24 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
     if (!__atomic_load_n(&translated, __ATOMIC_RELAXED)) {
         r = q->real->context->ops.post_send(q->real, wr, bad);
     } else {
-        /* Copy the chain with real keys; NCCL's stays as it wrote it. */
-        int nw = 0, ns = 0;
-        for (struct ibv_send_wr *w = wr; w; w = w->next) nw++, ns += w->num_sge;
-        struct ibv_send_wr *cw = alloca(nw * sizeof(*cw));
-        struct ibv_sge *cs = alloca((ns ? ns : 1) * sizeof(*cs));
+        /* Copy the chain with real keys; NCCL's stays as it wrote it. A copy
+         * that cannot be made refuses the whole post, as a provider with no
+         * room does (ENOMEM, bad_wr at the first request): nothing is posted. */
+        size_t nw, ns;
+        CHAIN_COUNT(wr, nw, ns);
+        struct ibv_send_wr cw_stack[POST_WR];
+        struct ibv_sge cs_stack[POST_SGE];
+        struct ibv_send_wr *cw = post_buf(cw_stack, POST_WR, nw, sizeof(*cw));
+        struct ibv_sge *cs = post_buf(cs_stack, POST_SGE, ns, sizeof(*cs));
+        if (!cw || !cs) {
+            if (cw != cw_stack) free(cw);
+            if (cs != cs_stack) free(cs);
+            *bad = wr;
+            leave();
+            return ENOMEM;
+        }
         struct rport *rp = q->remote >= 0 ? &rports[q->remote] : NULL;
-        int i = 0, s = 0;
+        size_t i = 0, s = 0;
         for (struct ibv_send_wr *w = wr; w; w = w->next, i++) {
             cw[i] = *w;
             cw[i].next = w->next ? &cw[i + 1] : NULL;
@@ -934,8 +1041,10 @@ static int w_post_send(struct ibv_qp *qp, struct ibv_send_wr *wr, struct ibv_sen
                 cw[i].wr.atomic.rkey = k;
         }
         struct ibv_send_wr *cb = NULL;
-        r = q->real->context->ops.post_send(q->real, cw, &cb);
+        r = q->real->context->ops.post_send(q->real, nw ? cw : NULL, &cb);
         if (r && cb) { struct ibv_send_wr *w = wr; for (struct ibv_send_wr *x = cw; x != cb; x = x->next) w = w->next; *bad = w; }
+        if (cw != cw_stack) free(cw);
+        if (cs != cs_stack) free(cs);
     }
     leave();
     return r;
@@ -945,18 +1054,43 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
 {
     struct vqp *q = (struct vqp *)qp;
     enter();
+    int tr = __atomic_load_n(&translated, __ATOMIC_RELAXED);
+    size_t nr, ns;
+    CHAIN_COUNT(wr, nr, ns);
+    /* What the post needs is allocated before anything is recorded or
+     * posted: when it cannot be, the whole post is refused as a provider
+     * with no room refuses one (ENOMEM, bad_wr at the first request). */
+    struct ibv_recv_wr cw_stack[POST_WR], *cw = cw_stack;
+    struct ibv_sge cs_stack[POST_SGE], *cs = cs_stack;
+    if (tr) cw = post_buf(cw_stack, POST_WR, nr, sizeof(*cw)), cs = post_buf(cs_stack, POST_SGE, ns, sizeof(*cs));
     /* Recorded before posting (the completion may come first): receives a
-     * suspend finds outstanding are posted again after it. */
-    for (struct ibv_recv_wr *w = wr; w; w = w->next) recv_add(q, w);
+     * suspend finds outstanding are posted again after it. rmu is held
+     * until the rejected ones are dropped (see recv_done).
+     *
+     * Invariant 12 (no lock across a driver call without a timeout) holds:
+     * ibv_post_recv(3) never blocks. A provider's post writes the requests
+     * to the receive queue and rings the doorbell, or refuses them at once
+     * (ENOMEM when the queue is full); the provider holds its own queue
+     * lock only for such short sections, never across a wait. Nothing
+     * else under rmu here can block: no log write (recv_add returns what
+     * to log), no allocation beyond the record growth. So a poll that
+     * finds a receive completion waits for at most one post. */
+    uint64_t first = 0;
+    int wide = 0;
+    pthread_mutex_lock(&q->rmu);
+    if (!cw || !cs || recv_add(q, wr, nr, &first)) {
+        pthread_mutex_unlock(&q->rmu);
+        if (cw != cw_stack) free(cw);
+        if (cs != cs_stack) free(cs);
+        *bad = wr;
+        leave();
+        return ENOMEM;
+    }
     int r;
-    if (!__atomic_load_n(&translated, __ATOMIC_RELAXED)) {
+    if (!tr) {
         r = q->real->context->ops.post_recv(q->real, wr, bad);
     } else {
-        int nw = 0, ns = 0;
-        for (struct ibv_recv_wr *w = wr; w; w = w->next) nw++, ns += w->num_sge;
-        struct ibv_recv_wr *cw = alloca(nw * sizeof(*cw));
-        struct ibv_sge *cs = alloca((ns ? ns : 1) * sizeof(*cs));
-        int i = 0, s = 0;
+        size_t i = 0, s = 0;
         for (struct ibv_recv_wr *w = wr; w; w = w->next, i++) {
             cw[i] = *w;
             cw[i].next = w->next ? &cw[i + 1] : NULL;
@@ -964,10 +1098,22 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
             for (int j = 0; j < w->num_sge; j++, s++) cs[s] = w->sg_list[j], cs[s].lkey = lkey_of(q->pd->c, cs[s].lkey);
         }
         struct ibv_recv_wr *cb = NULL;
-        r = q->real->context->ops.post_recv(q->real, cw, &cb);
+        r = q->real->context->ops.post_recv(q->real, nr ? cw : NULL, &cb);
         if (r && cb) { struct ibv_recv_wr *w = wr; for (struct ibv_recv_wr *x = cw; x != cb; x = x->next) w = w->next; *bad = w; }
+        if (cw != cw_stack) free(cw);
+        if (cs != cs_stack) free(cs);
     }
-    if (r) for (struct ibv_recv_wr *w = *bad; w; w = w->next) recv_done(q, w->wr_id);
+    if (r) {
+        size_t k = 0;
+        for (struct ibv_recv_wr *w = *bad; w; w = w->next) k++;
+        if (k > nr) k = nr;
+        recv_drop(q, first + nr - k, k);
+    }
+    wide = recv_wide(wr, r ? *bad : NULL);
+    pthread_mutex_unlock(&q->rmu);
+    if (wide)
+        logf_("queue pair %u: a receive with %d scatter entries (kept: %d): this process cannot be checkpointed",
+              q->v.qp_num, wide, RECV_SGE);
     leave();
     return r;
 }

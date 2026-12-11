@@ -109,6 +109,11 @@ would stop companions the others still use, and each instance's restore
 would restore the same companions again. So the agent does not capture or
 restore those instances as groups:
 
+- The same holds for a scaling group's instance beside GPU pods of no scaling
+  group (Grove PodCliques of their own, such as a disaggregated graph's prefill
+  workers): those pods reach the same companions, though the scaling groups'
+  replicas do not count them (`gpuPodOutsideGrove`, `grove_replicas.go`).
+
 - Admission sums the replicas of the namespace's scaling groups, and counts
   at least what the pods' replica indexes show. With more than one, GPU
   ranks and the namespace's companions are admitted cold, to start from the

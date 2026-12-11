@@ -7,7 +7,9 @@ go_library(
     name = "reval",
     srcs = [
         "helm_template.go",
+        "hostname.go",
         "image.go",
+        "redact.go",
         "run.go",
         "serialize.go",
     ],
@@ -16,6 +18,7 @@ go_library(
     deps = [
         "//src/control-plane-services/helm-reval/pkg/telemetry/metrics",
         "//src/control-plane-services/helm-reval/reval/cache",
+        "//src/control-plane-services/helm-reval/reval/chartlimit",
         "@com_github_google_go_containerregistry//pkg/name",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/icms-translate/translate/common",
         "@com_github_dsx_ai_factory_nvcf_src_libraries_go_lib//pkg/imagecredential",
@@ -40,6 +43,7 @@ go_library(
         "@io_k8s_sigs_controller_runtime//pkg/client",
         "@io_opentelemetry_go_otel//:otel",
         "@io_opentelemetry_go_otel//attribute",
+        "@io_opentelemetry_go_otel//codes",
         "@io_opentelemetry_go_otel_metric//noop",
         "@io_opentelemetry_go_otel_trace//:trace",
         "@land_oras_oras_go_v2//errdef",
@@ -69,13 +73,28 @@ alias(
     visibility = ["//visibility:public"],
 )
 
+# Hostname validation tests live in their own target so they run under the
+# default `bazel test //...` while reval_test stays manual.
+go_test(
+    name = "hostname_test",
+    srcs = ["hostname_test.go"],
+    embed = [":reval"],
+    deps = [
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+        "@org_uber_go_zap//zaptest",
+    ],
+)
+
 go_test(
     name = "reval_test",
     srcs = [
+        "chart_limit_wiring_test.go",
         "helm_template_helpers_test.go",
         "helm_template_test.go",
         "image_test.go",
         "print_log_writer_test.go",
+        "redact_test.go",
         "run_test.go",
         "serialize_extra_test.go",
         "serialize_test.go",
@@ -99,6 +118,7 @@ go_test(
     tags = ["manual"],
     deps = [
         "//src/control-plane-services/helm-reval/reval/cache",
+        "//src/control-plane-services/helm-reval/reval/chartlimit",
         "@com_github_google_go_containerregistry//pkg/name",
         "@com_github_google_go_containerregistry//pkg/registry",
         "@com_github_google_go_containerregistry//pkg/v1/random",
@@ -108,6 +128,10 @@ go_test(
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
         "@io_opentelemetry_go_contrib_instrumentation_net_http_otelhttp//:otelhttp",
+        "@io_opentelemetry_go_otel//:otel",
+        "@io_opentelemetry_go_otel//codes",
+        "@io_opentelemetry_go_otel_sdk//trace",
+        "@io_opentelemetry_go_otel_sdk//trace/tracetest",
         "@io_k8s_api//autoscaling/v2:autoscaling",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
@@ -121,8 +145,23 @@ go_test(
         "@org_uber_go_zap//:zap",
         "@org_uber_go_zap//zapcore",
         "@org_uber_go_zap//zaptest",
+        "@org_uber_go_zap//zaptest/observer",
         "@sh_helm_helm_v3//pkg/action",
         "@sh_helm_helm_v3//pkg/chart",
         "@sh_helm_helm_v3//pkg/getter",
+    ],
+)
+
+# Runs outside the manual reval_test target so CI exercises it.
+go_test(
+    name = "helm_files_lines_test",
+    srcs = ["helm_files_lines_test.go"],
+    embed = [":reval"],
+    deps = [
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+        "@sh_helm_helm_v3//pkg/chart",
+        "@sh_helm_helm_v3//pkg/chartutil",
+        "@sh_helm_helm_v3//pkg/engine",
     ],
 )

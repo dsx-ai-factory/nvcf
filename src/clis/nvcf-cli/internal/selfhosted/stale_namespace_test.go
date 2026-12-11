@@ -1037,3 +1037,27 @@ func TestProbeStaleNamespaces_SQLDriverSkipsTheReleaseLists(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, got)
 }
+
+func TestStaleNamespacePropagatesConfigMapDaemonSetAndLiveHelmFailures(t *testing.T) {
+	cause := errors.New("fixture permission denied")
+	kube := fake.NewSimpleClientset()
+	kube.PrependReactor("list", "configmaps", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	_, _, err := helmReleaseListers(context.Background(), kube, "fixture")["configmaps"](metav1.ListOptions{})
+	require.ErrorIs(t, err, cause)
+	kube = fake.NewSimpleClientset()
+	kube.PrependReactor("list", "daemonsets", func(ktesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	_, err = holdsInstallLeftovers(context.Background(), kube, "fixture")
+	require.ErrorIs(t, err, cause)
+	kube = fake.NewSimpleClientset()
+	lists := 0
+	kube.PrependReactor("list", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		lists++
+		if lists > 1 {
+			return true, nil, cause
+		}
+		return false, nil, nil
+	})
+	_, _, err = probeHelmReleases(context.Background(), kube, "fixture")
+	require.ErrorIs(t, err, cause)
+	require.ErrorContains(t, err, "list Helm secrets")
+}

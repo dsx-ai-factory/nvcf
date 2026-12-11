@@ -34,6 +34,7 @@ USAGE-GUIDE.md
 go.mod
 go.sum
 main.go
+main_test.go
 run_tests.sh
 test-requirements.txt
 

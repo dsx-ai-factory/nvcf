@@ -186,8 +186,9 @@ window.
 Fallback input throughput counts only uncached prompt tokens when usage reports
 `cached_tokens` (Chat `prompt_tokens_details` or Responses
 `input_tokens_details`), and total prompt tokens otherwise. Chat Completions
-usage is available only when the client sets `stream_options.include_usage=true`
-or the deployment sets `--force-chat-completions-include-usage`. vLLM reports
+usage is available only when the request sets `stream_options.include_usage=true`
+or the deployment sets `--force-chat-completions-include-usage`. The LLM API
+gateway sets it on every chat request. vLLM reports
 Chat cached tokens only when started with `--enable-prompt-tokens-details`;
 vLLM Responses usage and Dynamo vLLM workers report them by default. Engines
 that report cached tokens may omit Chat details on a cache miss, so once a model
@@ -276,6 +277,19 @@ it cannot hit the prefix cache. Duplicate engine events for calibration IDs are
 ignored. Pylon logs the current stats at timeout without reinjecting them.
 Later valid runtime samples continue updating either unpinned distribution.
 
+Before each model's ramp, Pylon sends rounds of `--calibration-max-concurrency`
+unobserved warm-up requests at once, at the first step's prompt size, until one
+round completes within one request's share of the first load step's timeout. A
+slow first request on a new engine then does not end the first load step. A fast
+round is a heuristic: if a round-robin frontend has more workers than a round
+has requests, a cold worker can remain. Only slow rounds repeat: an error reply
+ends the warm-up once the other requests reply, or after one load step's
+timeout. At most 4 rounds run, within
+`--bringup-warmup-timeout-ms` in total (60 seconds by default). If no round is
+fast in time, Pylon logs a warning and runs the ramp.
+`pylon_model_calibration_warmup_duration_ms` records the warm-up;
+`pylon_model_calibration_duration_ms` covers the ramp only.
+
 With both `--do-calibration` and `--initial-input-tps`, Pylon calibrates each
 model, one at a time, including models discovered later. A 429, 503, or 529
 response ends a model's ramp like a load-step timeout, and ramp requests count
@@ -286,9 +300,10 @@ Pylon. If those responses have no `usage.prompt_tokens`, Pylon
 logs a warning and counts prompt characters instead, as calibration alone does.
 If a model's calibration fails or measures no input rate,
 Pylon logs a warning and starts that model at the `--initial-input-tps` value.
-An unhealthy upstream still fails startup. `PYLON_DO_CALIBRATION` and
-`PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS` set the two calibration flags from the
-environment; a command-line flag takes precedence.
+An unhealthy upstream still fails startup. `PYLON_DO_CALIBRATION`,
+`PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS`, and `PYLON_BRINGUP_WARMUP_TIMEOUT_MS`
+set the three calibration flags from the environment; a command-line flag takes
+precedence.
 
 Labels:
 
