@@ -173,6 +173,22 @@ func TestStreamChatCompletion_AnyUsageOptIn_ChargesBackendUsage(t *testing.T) {
 	}
 }
 
+// This test replaces the global meter provider, so it does not run in parallel.
+func TestStreamChatCompletion_WithoutUsageOptIn_RecordsBackendUsage(t *testing.T) {
+	reader := installDecisionMetricReader(t)
+
+	usageOnly := chunkJSON(`"choices":[],` + usageJSON(3))
+	body, _ := usageStreamFixture{
+		provider: &stubStreamProvider{events: rawChunkEvents(t, chunkJSON(contentChoicesJSON), usageOnly)},
+	}.run(t)
+
+	require.NotContains(t, body, `"usage"`)
+	streamLabel := map[string]string{"stream": "true"}
+	tokens := counterSeries(t, reader, "llm_api_gateway_llm_tokens_total", streamLabel, "token_type")
+	require.EqualValues(t, 4, tokens["prompt"], "prompt tokens")
+	require.EqualValues(t, 3, tokens["completion"], "completion tokens")
+}
+
 func TestStreamChatCompletion_UsageOptIn_DecidesClientUsage(t *testing.T) {
 	t.Parallel()
 
@@ -183,6 +199,8 @@ func TestStreamChatCompletion_UsageOptIn_DecidesClientUsage(t *testing.T) {
 		usageOnly      = chunkJSON(`"choices":[],` + usageJSON(3))
 		usageExtension = chunkJSON(`"choices":[],` + usageJSON(3) + `,"nvext":{"worker_id":"w-1"}`)
 		extensionOnly  = chunkJSON(`"choices":[],"nvext":{"worker_id":"w-1"}`)
+		nullUsage      = chunkJSON(`"choices":[],"usage":null`)
+		emptyChoices   = chunkJSON(`"choices":[]`)
 	)
 	optIn := &models.ChatCompletionStreamOptions{IncludeUsage: ptr.To(true)}
 
@@ -195,6 +213,7 @@ func TestStreamChatCompletion_UsageOptIn_DecidesClientUsage(t *testing.T) {
 		{"usage chunk dropped", nil, []string{content, usageOnly}, []string{contentNoUsage}},
 		{"running usage removed", nil, []string{running, usageOnly}, []string{contentNoUsage}},
 		{"extension members kept", nil, []string{content, usageExtension}, []string{contentNoUsage, extensionOnly}},
+		{"null usage chunk kept", nil, []string{content, nullUsage, usageOnly}, []string{contentNoUsage, emptyChoices}},
 		{"include_usage false", &models.ChatCompletionStreamOptions{IncludeUsage: ptr.To(false)},
 			[]string{content, usageOnly}, []string{contentNoUsage}},
 		{"opt-in client gets usage", optIn, []string{content, usageOnly}, []string{content, usageOnly}},
