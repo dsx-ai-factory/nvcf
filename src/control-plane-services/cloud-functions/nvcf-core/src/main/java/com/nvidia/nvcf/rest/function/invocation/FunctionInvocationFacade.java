@@ -100,7 +100,11 @@ public class FunctionInvocationFacade {
             MultiFunctionsInvocationTokenRequest invocationTokenRequest,
             String ncaId,
             Authentication authentication) {
-        // Don't validate if ncaId is authorized to invoke the function for linear scaling NVCF-5015
+        if (invocationTokenRequest.functions() != null) {
+            for (BasicFunctionDto function : invocationTokenRequest.functions()) {
+                validateAccess(function.functionId(), function.functionVersionId(), UUID.randomUUID(), ncaId, authentication);
+            }
+        }
         var token = notaryClient.issueFunctionInvocationAssertionToken(invocationTokenRequest, ncaId);
         return new InvocationTokenResponse(token, (int) VALIDITY.toSeconds());
     }

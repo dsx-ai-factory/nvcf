@@ -1137,6 +1137,7 @@ pub async fn post_bucket(
     Path(bucket): Path<String>,
     Query(params): Query<DeleteParams>,
     body: axum::body::Bytes,
+    auth_ctx: Option<axum::extract::Extension<crate::auth::AuthContext>>,
 ) -> Response {
     if let Some(r) = redirect_to_leader(&state, &uri) {
         return r;
@@ -1158,6 +1159,27 @@ pub async fn post_bucket(
     let mut errors = Vec::new();
 
     for object in objects {
+        if let Some(ref iam) = state.iam {
+            if let Some(ref auth) = auth_ctx {
+                if let Ok(Some(user)) = iam.get_user(&auth.access_key) {
+                    if user.enabled {
+                        let policy_docs = iam.resolve_policies(&user);
+                        if !policy_docs.is_empty() {
+                            let resource = nvstor_iam::policy::s3_resource_arn(&bucket, Some(&object.key));
+                            let access_request = nvstor_iam::types::AccessRequest {
+                                action: "s3:DeleteObject".to_string(),
+                                resource,
+                            };
+                            let decision = nvstor_iam::policy::evaluate(&policy_docs, &access_request);
+                            if !matches!(decision, nvstor_iam::types::AccessDecision::Allow) {
+                                errors.push((object.key, object.version_id, "AccessDenied".to_string(), "IAM policy denied".to_string()));
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         match delete_object_for_batch(&state, &bucket, &object.key, object.version_id.as_deref())
             .await
         {
