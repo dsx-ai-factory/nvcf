@@ -355,14 +355,25 @@ func TestInstallSecretFieldsAndBytes(t *testing.T) {
 // Many arrays a cut left unclosed under secret keys do not make String
 // quadratic: each is scanned a bounded way for its close.
 func TestStringUnclosedValuesStayLinear(t *testing.T) {
-	in := strings.Repeat(`token: [alpha "q`+"\n", 32<<10) // 512 KiB: 10 s unbounded
-	start := time.Now()
-	out := String(in)
-	if d := time.Since(start); d > 5*time.Second {
-		t.Errorf("String of 32Ki unclosed values took %v", d)
+	// Compared by how its time scales, not by a wall-clock limit, so a
+	// loaded machine does not fail it: 8x the values takes ~8x as long
+	// when linear, ~64x when quadratic. Each size's fastest of 3 runs.
+	timeOf := func(n int) time.Duration {
+		in := strings.Repeat(`token: [alpha "q`+"\n", n)
+		best := time.Duration(1<<63 - 1)
+		for range 3 {
+			start := time.Now()
+			out := String(in)
+			best = min(best, time.Since(start))
+			if strings.Contains(out, "alpha") {
+				t.Fatalf("an unclosed value was kept")
+			}
+		}
+		return best
 	}
-	if strings.Contains(out, "alpha") {
-		t.Errorf("an unclosed value was kept")
+	small, large := timeOf(2<<10), timeOf(16<<10) // 32 KiB, 256 KiB
+	if ratio := float64(large) / float64(small); ratio > 24 {
+		t.Errorf("8x the unclosed values took %.1fx as long (%v, %v): not linear", ratio, small, large)
 	}
 }
 
