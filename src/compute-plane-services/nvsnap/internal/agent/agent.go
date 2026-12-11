@@ -30,6 +30,7 @@ import (
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -39,6 +40,9 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	k8sevents "k8s.io/client-go/tools/record"
@@ -1194,6 +1198,16 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
+	serves, ok := a.peerServes(w, r, id, true)
+	if !ok {
+		return
+	}
+	relDir, _ := filepath.Rel(checkpointDir, targetDir)
+	relDir = filepath.ToSlash(relDir)
+	if !serves(relDir, true) {
+		http.Error(w, "failed to read directory", http.StatusNotFound)
+		return
+	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
@@ -1209,7 +1223,7 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 	files := make([]fileEntry, 0, len(entries))
 	for _, entry := range entries {
 		info, err := entry.Info()
-		if err != nil {
+		if err != nil || !serves(path.Join(relDir, entry.Name()), entry.IsDir()) {
 			continue
 		}
 		files = append(files, fileEntry{
@@ -1256,6 +1270,10 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
+	serves, ok := a.peerServes(w, r, id, true)
+	if !ok {
+		return
+	}
 
 	type manifestFile struct {
 		Path  string `json:"path"`
@@ -1277,7 +1295,7 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		if err != nil {
 			return err
 		}
-		if nodeLocalCheckpointFile(rel) {
+		if nodeLocalCheckpointFile(rel) || !serves(filepath.ToSlash(rel), false) {
 			return nil
 		}
 		files = append(files, manifestFile{
@@ -1300,6 +1318,34 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		"file_count":    len(files),
 		"files":         files,
 	})
+}
+
+// peerCachedirRefusedSpan traces a peer request refused for a cachedir
+// capture the receiving side would refuse.
+const peerCachedirRefusedSpan = "peer.cachedir_refused"
+
+// peerServes is cachedirServed for a peer API handler: what of checkpoint
+// id it may serve (all of a checkpoint that is not a cachedir capture);
+// false, with 404 written, for a cachedir capture this node may not serve.
+// fresh judges the tree as it is now (the manifest and listing requests a
+// fetch starts with); a file request uses the set last judged, and a file
+// gone since is not found when it is opened.
+func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fresh bool) (func(rel string, dir bool) bool, bool) {
+	serves, cachedir := a.cachedirServed(id, fresh)
+	switch {
+	case !cachedir:
+		return func(string, bool) bool { return true }, true
+	case serves == nil:
+		_, span := tracing.Tracer().Start(r.Context(), peerCachedirRefusedSpan,
+			trace.WithAttributes(attribute.String("nvsnap.checkpoint", id), attribute.String("nvsnap.peer_route", r.URL.Path)))
+		span.SetStatus(codes.Error, "cachedir capture refused")
+		span.End()
+		a.log.WithFields(logrus.Fields{"checkpoint": id, "route": r.URL.Path}).
+			Info("peer API: not serving a cachedir capture the receiving side would refuse (invalid or incomplete)")
+		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		return nil, false
+	}
+	return serves, true
 }
 
 // ensureLocalHandler runs EnsureLocal synchronously and returns once
@@ -1361,6 +1407,12 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 	// Validate checkpoint exists
 	if _, err := os.Stat(checkpointDir); os.IsNotExist(err) {
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
+		return
+	}
+	if serves, ok := a.peerServes(w, r, id, false); !ok {
+		return
+	} else if !serves(filepath.ToSlash(relPath), false) {
+		http.Error(w, "file not found", http.StatusNotFound)
 		return
 	}
 

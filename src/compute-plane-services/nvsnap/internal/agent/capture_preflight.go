@@ -96,6 +96,11 @@ func blocking(fs []PreflightFinding) []PreflightFinding {
 	return out
 }
 
+// preflightRefusalPrefix starts the reason of every refusal
+// configurationRefusal makes: how a record tells a refusal (nothing was
+// frozen) from a capture that failed (isRefusal).
+const preflightRefusalPrefix = "preflight: "
+
 // configurationRefusal is why the blocking findings fs refuse every
 // capture of the configuration, not only of this instance; "" when they
 // may not. A socket a checkpoint cannot save (MPTCP) is opened by the
@@ -113,7 +118,7 @@ func configurationRefusal(fs []PreflightFinding) string {
 	if len(why) == 0 {
 		return ""
 	}
-	return "preflight: " + strings.Join(why, "; ")
+	return preflightRefusalPrefix + strings.Join(why, "; ")
 }
 
 // podPreflight is the spec checks of member pod, whose container is
