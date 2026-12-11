@@ -109,7 +109,9 @@ func newProvider(exporter sdktrace.SpanExporter, res *resource.Resource) *sdktra
 		sdktrace.WithBatcher(redactingExporter{exporter},
 			sdktrace.WithBatchTimeout(5*time.Second),
 		),
-		sdktrace.WithResource(res),
+		// Its attributes (OTEL_RESOURCE_ATTRIBUTES among them) are
+		// exported with every span: redacted too.
+		sdktrace.WithResource(resource.NewWithAttributes(res.SchemaURL(), redactAttributes(res.Attributes())...)),
 		// AlwaysSample for now — checkpoint/restore are infrequent
 		// enough that we want every trace. Move to ParentBased +
 		// TraceIDRatio if span volume becomes a concern.
@@ -191,12 +193,20 @@ func (s redactedSpan) Events() []sdktrace.Event {
 	return events
 }
 
-// redactAttributes is kvs with their string values redacted.
+// redactAttributes is kvs with their string and string-slice values
+// redacted.
 func redactAttributes(kvs []attribute.KeyValue) []attribute.KeyValue {
 	out := make([]attribute.KeyValue, len(kvs))
 	for i, kv := range kvs {
-		if kv.Value.Type() == attribute.STRING {
+		switch kv.Value.Type() {
+		case attribute.STRING:
 			kv.Value = attribute.StringValue(redact.String(kv.Value.AsString()))
+		case attribute.STRINGSLICE:
+			ss := slices.Clone(kv.Value.AsStringSlice())
+			for j := range ss {
+				ss[j] = redact.String(ss[j])
+			}
+			kv.Value = attribute.StringSliceValue(ss)
 		}
 		out[i] = kv
 	}

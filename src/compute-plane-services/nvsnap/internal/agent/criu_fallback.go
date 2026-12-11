@@ -1596,12 +1596,15 @@ func (c *criuAutoRestorer) logFirstFailedRun(ctx context.Context, pod *corev1.Po
 	if !ok || !c.a.gpushareEnabledFor(pod) {
 		return
 	}
-	if _, done := c.attempted.LoadOrStore("gpushare-first/"+string(pod.UID), struct{}{}); done {
+	key := "gpushare-first/" + string(pod.UID)
+	if _, done := c.attempted.LoadOrStore(key, struct{}{}); done {
 		return
 	}
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
 		"failure": fmt.Sprintf("%s, exit code %d, signal %d", t.Reason, t.ExitCode, t.Signal)})
-	c.a.logFailedRunTail(ctx, pod, name, log, "gpushare: the first failed run's log under the library")
+	if !c.a.logFailedRunTail(ctx, pod, name, log, "gpushare: the first failed run's log under the library") {
+		c.attempted.Delete(key) // not read: the pod's next event tries again
+	}
 }
 
 // firstFailedRun reports whether the failed run lastFailure chose is the

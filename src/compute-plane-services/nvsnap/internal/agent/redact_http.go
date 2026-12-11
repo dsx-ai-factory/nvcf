@@ -34,7 +34,9 @@ type errorReply struct {
 }
 
 func (e *errorReply) WriteHeader(code int) {
-	if !e.wrote {
+	// An informational status (1xx) is not the reply's: the final one
+	// that follows decides.
+	if !e.wrote && code >= http.StatusOK {
 		e.wrote, e.failed = true, code >= http.StatusBadRequest
 		if e.failed {
 			e.Header().Del("Content-Length") // redaction changes it

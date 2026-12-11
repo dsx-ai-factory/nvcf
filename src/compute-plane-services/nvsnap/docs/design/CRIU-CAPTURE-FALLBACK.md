@@ -179,10 +179,12 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    its times, the container's probes and grace period, the pod's last 20 events (Kyverno `PolicyViolation` events are
    left out first and only counted, in `policyEventsDropped`, so they cannot push out the kubelet's and the
    scheduler's), and `logTails`: the last 50 lines (at most 8 KiB) of the logs of at most 3 containers: the lead's GPU
-   container always, failed or not, then containers that failed, then other pods' GPU containers. The previous run is
-   read, or the current one when that is empty or unreadable, and each tail's `run` says which: a `previous` tail of
-   a container that did not fail, or a `current` tail of one running again, is not the failure. A read that fails
-   leaves its `error` and the record is written anyway. All the reads (events and logs, in parallel, and
+   container always, failed or not, then containers that failed, then other pods' GPU containers. The current run is
+   read when it has terminated with a failure, else the previous run, or the current one when that is empty or
+   unreadable, and each tail's `run` says which: a `previous` tail of a container that did not fail, or a `current`
+   tail of one running again, is not the failure. A container that restarted during the read has its `run` marked
+   unverified. A read that fails leaves its `error`, an events read that fails leaves `eventsError`, and the record
+   is written anyway. All the reads (events and logs, in parallel, and
    the agent's own log tail in step 2) share one 5 s budget, so a hung read delays the pod's replacement by 5 s at most. Anything that looks like a secret or a token
    (`HF_TOKEN=…`, `password: …`, `Bearer …`, a URL's password, NGC/Hugging Face/GitHub/GitLab/AWS/JWT token shapes,
    private keys), in the log lines, the termination message and the events, is replaced by `[REDACTED]` before the lines

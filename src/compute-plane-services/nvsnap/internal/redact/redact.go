@@ -32,6 +32,7 @@ package redact
 
 import (
 	"encoding/json"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -76,7 +77,7 @@ var base64RunRE = regexp.MustCompile(`(?m)^(?:[A-Za-z0-9+/]{40,}={0,2}\r?\n)+[A-
 
 // blockScalar is a YAML block scalar (|, >-, ...) under a key that names
 // a secret: its value is the more indented lines that follow.
-var blockScalarRE = regexp.MustCompile(`(?im)^([ \t]*(?:-[ \t]+)?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*\r?$`)
+var blockScalarRE = regexp.MustCompile(`(?im)^([ \t]*(?:-[ \t]+)?["']?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*\r?$`)
 
 // structured is a key that names a secret, then an array or an object:
 // its whole value is replaced, however it nests or wraps.
@@ -117,7 +118,9 @@ var patterns = []struct {
 	{regexp.MustCompile(`(?i)([\w.%-]*` + secretKeys + `(?:%22|%27)?%3[ad](?:%22|%27|%20)*)(?:[^\s&"'%]|%(?:[013-9a-f][0-9a-f]|2[013-57-9a-f]))+`), "${1}" + Mark},
 	// A command-line flag that names a secret, then its value: --token …
 	// (a value may start with one dash); and docker login -p ….
-	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + secretKeys + `\s+)(?:[^\s-]|-[^\s-])\S*`), "${1}" + Mark},
+	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)"(?:[^"\\\r\n]|\\.)*(?:"|$)`), "${1}\"" + Mark + "\""},
+	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)'(?:[^'\\\r\n]|\\.)*(?:'|$)`), "${1}'" + Mark + "'"},
+	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + secretKeys + `\s+)(?:[^\s"'-]|-[^\s-])\S*`), "${1}" + Mark},
 	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))\S+`), "${1}" + Mark},
 	// Tokens by their shape: NGC, Hugging Face, GitHub, GitLab, Slack, AWS
 	// access key IDs, OpenAI-style, Stripe, Google API keys and OAuth
@@ -244,13 +247,18 @@ func structuredValues(s string) string {
 	}
 }
 
+// closeScanMax bounds how far closeOf looks for a close, so that many
+// values a cut left unclosed do not make String quadratic.
+const closeScanMax = 4 << 10
+
 // closeOf is the end of the array or object that opens at s[i]: past its
 // matching close, brackets in its strings ("…", '…', and \"…\" nested in
-// a JSON string) not counted; unclosed, its line's end.
+// a JSON string) not counted; unclosed within closeScanMax, its line's
+// end.
 func closeOf(s string, i int) int {
 	depth, nested := 0, false
 	var quote byte
-	for j := i; j < len(s); j++ {
+	for j := i; j < len(s) && j-i < closeScanMax; j++ {
 		c := s[j]
 		switch {
 		case quote != 0:
@@ -315,8 +323,17 @@ func headerValue(line string) (int, string) {
 	case line == "":
 		return 0, ""
 	case strings.HasPrefix(line, `\"`):
-		if k := strings.Index(line[2:], `\"`); k >= 0 {
-			return k + 4, `\"` + Mark + `\"`
+		// Nested in a JSON string: an escaped backslash or quote inside it
+		// (\\\\, \\\") does not close it.
+		for j := 2; j < len(line); {
+			switch {
+			case strings.HasPrefix(line[j:], `\\\\`), strings.HasPrefix(line[j:], `\\\"`):
+				j += 4
+			case strings.HasPrefix(line[j:], `\"`):
+				return j + 2, `\"` + Mark + `\"`
+			default:
+				j++
+			}
 		}
 		return len(line), `\"` + Mark + `\"`
 	case line[0] == '"' || line[0] == '\'':
@@ -440,4 +457,60 @@ func Texts(ss ...string) []Text {
 		out[i] = Of(s)
 	}
 	return out
+}
+
+// orphanScanMax bounds how far into a tail DropOrphanHead looks.
+const orphanScanMax = 16 << 10
+
+// DropOrphanHead is a log tail without a head that lies inside an array
+// or object the cut opened before it: the lines to the last close that
+// has no opener in the tail, within its first orphanScanMax bytes. Such a
+// head's entries can be a secret's values without the key that names
+// them, which String cannot then recognize. Brackets in quoted strings do
+// not count.
+func DropOrphanHead(s string) string {
+	depth, cut := 0, -1
+	var quote byte
+	for j := 0; j < len(s) && j < orphanScanMax; j++ {
+		c := s[j]
+		switch {
+		case quote != 0:
+			if c == '\\' {
+				j++
+			} else if c == quote || c == '\n' {
+				quote = 0
+			}
+		case c == '\\':
+			j++
+		case c == '"' || c == '\'':
+			quote = c
+		case c == '[' || c == '{':
+			depth++
+		case c == ']' || c == '}':
+			if depth--; depth < 0 {
+				depth, cut = 0, j
+			}
+		}
+	}
+	if cut < 0 {
+		return s
+	}
+	if k := strings.IndexByte(s[cut:], '\n'); k >= 0 {
+		return s[cut+k+1:]
+	}
+	return ""
+}
+
+// Writer is w, with what is written through it redacted: for writers that
+// are not loggers, as the flag parser's error output. Each write is
+// redacted alone.
+func Writer(w io.Writer) io.Writer { return redactingWriter{w} }
+
+type redactingWriter struct{ w io.Writer }
+
+func (r redactingWriter) Write(b []byte) (int, error) {
+	if _, err := io.WriteString(r.w, String(string(b))); err != nil {
+		return 0, err
+	}
+	return len(b), nil
 }

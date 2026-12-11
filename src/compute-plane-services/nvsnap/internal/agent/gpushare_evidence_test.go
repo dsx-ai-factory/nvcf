@@ -16,6 +16,10 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace/noop"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -948,8 +952,14 @@ func TestFailGroup_EvidenceBudgetHoldsWhenLogReadsHang(t *testing.T) {
 	c, kc, _ := groupFixture(t)
 	leader := failedMembers(t, kc)
 	c.a.podLogs = func(ctx context.Context, _, _ string, _ *corev1.PodLogOptions) ([]byte, error) {
-		<-ctx.Done()
-		return nil, ctx.Err()
+		// The watchdog ends a read the budget never cancels, with an error
+		// the asserts below do not take for the budget's.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(30 * time.Second):
+			return nil, errors.New("watchdog: the read was never cancelled")
+		}
 	}
 	t0 := time.Now()
 	c.failGroup(context.Background(), leader, "k1", true, errors.New("criu restore: exit status 1"), logrus.NewEntry(logrus.New()))
@@ -1218,5 +1228,100 @@ func TestLogFailedRunTail_NoRestartReadsOnce(t *testing.T) {
 	a.logFailedRunTail(ctx, pod, "engine", logrus.NewEntry(l), "tail")
 	if len(*reads) != 1 || strings.Contains(agentLog.String(), "unverified") {
 		t.Errorf("reads %+v, agent log:\n%s", *reads, agentLog.String())
+	}
+}
+
+// An events read that fails is named in the evidence, redacted: without
+// it a record with no events reads as a pod that had none.
+func TestFailureEvidence_KeepsTheEventsReadError(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	secret := fakeSecret("hf_", "eventsreaderrorsecretev04")
+	cs.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("events is forbidden: HF_TOKEN=" + secret)
+	})
+	a.podLogs = func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		return []byte("CUDA error\n"), nil
+	}
+	pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
+	rec := a.failureEvidence(context.Background(), []*corev1.Pod{pod}, logrus.NewEntry(logrus.New()))
+	if strings.Contains(rec.String(), secret) {
+		t.Fatalf("the evidence keeps the secret: %s", rec.String())
+	}
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(rec.String()), &e); err != nil {
+		t.Fatalf("evidence %q: %v", rec.String(), err)
+	}
+	if !strings.Contains(e.EventsError.String(), "events is forbidden: HF_TOKEN=[REDACTED]") || len(e.Events) != 0 {
+		t.Errorf("events %q, events error %q", e.Events, e.EventsError.String())
+	}
+}
+
+// A container that restarts while its log is read may have had its run
+// replaced under the read: the tail says its run is unverified. One that
+// does not keeps its run plain.
+func TestRecordLogTail_MarksARunThatRestartedDuringTheRead(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		a, cs := fallbackAgent(t)
+		pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
+		a.podLogs = func(ctx context.Context, ns, name string, _ *corev1.PodLogOptions) ([]byte, error) {
+			if restart {
+				live, err := cs.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+				if err != nil {
+					return nil, err
+				}
+				live.Status.ContainerStatuses[0].RestartCount++
+				if _, err := cs.CoreV1().Pods(ns).Update(ctx, live, metav1.UpdateOptions{}); err != nil {
+					return nil, err
+				}
+			}
+			return []byte("CUDA error\n"), nil
+		}
+		tail := a.recordLogTail(context.Background(), pod, "engine")
+		want := "previous"
+		if restart {
+			want = "previous, unverified: the container restarted during the read"
+		}
+		if tail.Run.String() != want || tail.Lines.String() != "CUDA error" {
+			t.Errorf("restart %v: tail %+v, want run %q", restart, tail, want)
+		}
+	}
+}
+
+// A failure's evidence is read under one span, so every read of it (the
+// pods' status, their events, their logs) is traced, under the caller's.
+func TestFailureEvidence_OneSpanCoversItsReads(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	defer otel.SetTracerProvider(noop.NewTracerProvider())
+	a, cs := fallbackAgent(t)
+	a.podLogs = func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		return []byte("CUDA error\n"), nil
+	}
+	pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
+	log := logrus.NewEntry(logrus.New())
+	for name, read := range map[string]func(context.Context){
+		"podsFailureEvidence": func(ctx context.Context) { a.podsFailureEvidence(ctx, []*corev1.Pod{pod}, log) },
+		"podEvidence":         func(ctx context.Context) { a.podEvidence(ctx, pod.Namespace, pod.Name, pod.UID, log) },
+	} {
+		ctx, caller := otel.Tracer("test").Start(context.Background(), "caller")
+		before := len(rec.Ended())
+		read(ctx)
+		caller.End()
+		spans := rec.Ended()[before:]
+		var evidence sdktrace.ReadOnlySpan
+		for _, s := range spans {
+			if s.Name() == "gpushare.evidence" {
+				evidence = s
+			}
+		}
+		if evidence == nil || evidence.Parent().SpanID() != caller.SpanContext().SpanID() {
+			t.Errorf("%s: no evidence span under the caller's in %d spans", name, len(spans))
+			continue
+		}
+		for _, s := range spans {
+			if strings.HasPrefix(s.Name(), "gpushare.evidence.") && s.Parent().SpanID() != evidence.SpanContext().SpanID() {
+				t.Errorf("%s: span %s is not under the evidence span", name, s.Name())
+			}
+		}
 	}
 }

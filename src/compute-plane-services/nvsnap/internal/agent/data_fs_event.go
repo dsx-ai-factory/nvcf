@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/sirupsen/logrus"
@@ -41,7 +42,11 @@ func RecordDataFSBlockedEvent(ctx context.Context, kc kubernetes.Interface, node
 	// can carry what a mount's options held.
 	msg := redact.String(fmt.Sprintf("nvsnap-agent will not run (%s): %s", v.Result, v.Reason))
 	if len(msg) > dataFSEventMessageMax {
-		msg = msg[:dataFSEventMessageMax]
+		n := dataFSEventMessageMax
+		for n > 0 && !utf8.RuneStart(msg[n]) {
+			n-- // at a rune's start: the message stays valid UTF-8
+		}
+		msg = msg[:n]
 	}
 	now := metav1.NewTime(time.Now())
 	ev := &corev1.Event{

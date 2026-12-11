@@ -127,6 +127,12 @@ func TestString(t *testing.T) {
 		fake("https://u:", "pa/ss@host.example/p"): "https://[REDACTED]@host.example/p",
 		"https://host.example:8443/a@b":            "https://host.example:8443/a@b",
 		"https://registry.example/v2/@scope/pkg":   "https://registry.example/v2/@scope/pkg",
+		// A YAML block under a quoted key; a quoted flag value, whole; a
+		// nested Authorization value with an escaped quote inside it.
+		fake("\"password\": |\n  alpha\n  bravo\n", "next: 1"):                    "\"password\": [REDACTED]\nnext: 1",
+		fake("run --password '", "alpha bravo' --port 8"):                         "run --password '[REDACTED]' --port 8",
+		fake(`run --token "`, `alpha \" bravo" --port 8`):                         `run --token "[REDACTED]" --port 8`,
+		fake(`{"m":"{\"Authorization\":\"Bearer `, `alpha\\\"bravo charlie\"}"}`): `{"m":"{\"Authorization\":\"[REDACTED]\"}"}`,
 		// Not over-redacted: an Authorization or Cookie value ends at " | "
 		// or its closing quote; Basic needs a credential's shape.
 		fake("Authorization: Bearer ", "abc | next=1"):               "Authorization: [REDACTED] | next=1",
@@ -343,5 +349,46 @@ func TestInstallSecretFieldsAndBytes(t *testing.T) {
 		if !strings.Contains(out, kept) {
 			t.Errorf("lost %s: %s", kept, out)
 		}
+	}
+}
+
+// Many arrays a cut left unclosed under secret keys do not make String
+// quadratic: each is scanned a bounded way for its close.
+func TestStringUnclosedValuesStayLinear(t *testing.T) {
+	in := strings.Repeat(`token: [alpha "q`+"\n", 32<<10) // 512 KiB: 10 s unbounded
+	start := time.Now()
+	out := String(in)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("String of 32Ki unclosed values took %v", d)
+	}
+	if strings.Contains(out, "alpha") {
+		t.Errorf("an unclosed value was kept")
+	}
+}
+
+// DropOrphanHead drops a tail's head that lies inside a structured value
+// whose key the cut left out: its entries would be a secret's values
+// without the key that names them.
+func TestDropOrphanHead(t *testing.T) {
+	for in, want := range map[string]string{
+		fake("  \"", "swordfish\",\n  \"marlin\"\n]}\nfinal line\n"): "final line\n",
+		fake("  \"", "swordfish\"\n  }\n}\nnext\n"):                  "next\n",
+		"[INFO] ok {a} [b]\nfinal\n":                                 "[INFO] ok {a} [b]\nfinal\n",
+		"error: ']' unexpected\nfinal\n":                             "error: ']' unexpected\nfinal\n",
+		"":                                                           "",
+	} {
+		if got := DropOrphanHead(in); got != want {
+			t.Errorf("DropOrphanHead(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Writer redacts what is written through it (the flag parser's errors).
+func TestWriter(t *testing.T) {
+	var buf bytes.Buffer
+	w := Writer(&buf)
+	n, err := fmt.Fprintf(w, "invalid value %q for flag -qps\n", fake("https://h/p?sig=", "FLAGSIG"))
+	if err != nil || n == 0 || strings.Contains(buf.String(), "FLAGSIG") || !strings.Contains(buf.String(), "invalid value") {
+		t.Errorf("Writer wrote %q (%d, %v)", buf.String(), n, err)
 	}
 }
