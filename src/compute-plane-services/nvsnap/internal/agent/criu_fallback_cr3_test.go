@@ -118,14 +118,16 @@ func diskFreeingAgent(t *testing.T, data map[string]string) (a *Agent, capture s
 	return a, filepath.Join(dir, id)
 }
 
-// atLock runs disk freeing until it reaches the capture's lock, then
-// calls at, and returns once the freeing has finished.
-func atLock(t *testing.T, a *Agent, at func()) {
+// atLock holds capture id's lock and runs disk freeing until it reaches
+// that lock, then calls at with the release (which may be called more
+// than once). It returns once the lock is released and the freeing has
+// finished, whatever at did.
+func atLock(t *testing.T, a *Agent, id string, at func(unlock func())) {
 	t.Helper()
 	records := listRecords(t, a)
+	unlock := sync.OnceFunc(lockCachedirCapture(id))
 	reached := make(chan struct{})
 	crash := nsColdFreeingCrash
-	t.Cleanup(func() { nsColdFreeingCrash = crash })
 	nsColdFreeingCrash = func(step string) bool {
 		if step == "locking" {
 			close(reached)
@@ -137,16 +139,16 @@ func atLock(t *testing.T, a *Agent, at func()) {
 		defer close(done)
 		a.retireForDisk(context.Background(), records, nil, time.Now())
 	}()
+	defer func() {
+		unlock()
+		<-done
+		nsColdFreeingCrash = crash
+	}()
 	select {
 	case <-reached:
+		at(unlock)
 	case <-time.After(10 * time.Second):
-		t.Fatal("the freeing never reached the capture's lock")
-	}
-	at()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the freeing never finished")
+		t.Error("the freeing never reached the capture's lock")
 	}
 }
 
@@ -156,8 +158,7 @@ func atLock(t *testing.T, a *Agent, at func()) {
 func TestDiskFreeingWaitsAtTheCaptureLock(t *testing.T) {
 	a, dir := diskFreeingAgent(t, map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n1",
 		"startedAt.0": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), "gen.0": testCachedirGen})
-	unlock := lockCachedirCapture(webhook.FallbackCaptureID("cold", 0))
-	atLock(t, a, func() {
+	atLock(t, a, webhook.FallbackCaptureID("cold", 0), func(unlock func()) {
 		time.Sleep(200 * time.Millisecond)
 		if _, err := os.Stat(dir); err != nil {
 			t.Errorf("the capture went while its lock was held: %v", err)
@@ -178,9 +179,7 @@ func TestDiskFreeingKeepsAFetchedCopyRecapturedSinceTheList(t *testing.T) {
 	a, dir := diskFreeingAgent(t, map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n2",
 		"startedAt.0": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), "gen.0": testCachedirGen})
 	// The recapture holds the capture's lock while it takes the rank.
-	unlock := lockCachedirCapture(webhook.FallbackCaptureID("cold", 0))
-	atLock(t, a, func() {
-		defer unlock()
+	atLock(t, a, webhook.FallbackCaptureID("cold", 0), func(func()) {
 		cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
 		rec, err := cms.Get(context.Background(), cachedirRecordName("cold"), metav1.GetOptions{})
 		if err != nil {
@@ -233,5 +232,33 @@ func TestReadyCachedirGenLeavesARunningRailsFetchAlone(t *testing.T) {
 	}
 	if _, err := os.Stat(part); err != nil {
 		t.Errorf("the running fetch's file was removed: %v", err)
+	}
+}
+
+// CodeRabbit (#4140): this node's own rank is marked freeing under the
+// capture's lock, not before it: a capture of a new generation that took
+// the rank (its record recreated) while the freeing waited for the lock
+// keeps its copy and its record. Fails with the mark taken before the
+// lock.
+func TestDiskFreeingMarksItsOwnRankUnderTheLock(t *testing.T) {
+	const g2 = "22222222222222222222222222222222"
+	a, dir := diskFreeingAgent(t, map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n1",
+		"startedAt.0": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), "gen.0": testCachedirGen})
+	atLock(t, a, webhook.FallbackCaptureID("cold", 0), func(func()) {
+		cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+		if err := cms.Delete(context.Background(), cachedirRecordName("cold"), metav1.DeleteOptions{}); err != nil {
+			t.Error(err)
+		}
+		rec := cachedirRecord("cold", map[string]string{"owner.0": "ns-cold", "rank.0": "complete", "node.0": "n1",
+			"startedAt.0": time.Now().UTC().Format(time.RFC3339), "gen.0": g2})
+		if _, err := cms.Create(context.Background(), rec, metav1.CreateOptions{}); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("the new generation's copy was freed: %v", err)
+	}
+	if d := getRecord(t, a, cachedirRecordName("cold")); d["rank.0"] != cachedirComplete || d["gen.0"] != g2 {
+		t.Errorf("record %v: want the new generation complete", d)
 	}
 }

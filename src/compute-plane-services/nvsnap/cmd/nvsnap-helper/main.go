@@ -257,7 +257,16 @@ func seedCmd(args []string) error {
 	marker := fs.String("marker", "", "wait for this file before copying: --from is being brought to the node")
 	links := fs.String("links", "", "JSON manifest whose \"links\" (path under --to: target) are made after the copy")
 	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
+	failOnce := fs.Bool("fail-once", false, "a generation's seed that fails exits non-zero once, for the init container's retry; without, the engine starts cold at once")
 	_ = fs.Parse(args)
+	// A generation's seed (its marker names one) leaves nothing an
+	// interrupted attempt left, whether it seeds or not.
+	genSeed := strings.Contains(filepath.Base(*marker), "-")
+	if genSeed {
+		if err := clearSeed(*to); err != nil {
+			return fmt.Errorf("clear %s: %w", *to, err)
+		}
+	}
 	if *marker != "" && !awaitMarker(*marker, time.Duration(*deadline)*time.Second, 2*time.Second) {
 		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", *label, *deadline)
 		*from = ""
@@ -268,8 +277,8 @@ func seedCmd(args []string) error {
 			// It may be mid refill.
 			fmt.Printf("nvsnap: %s: cannot read its manifest (%v); the engine starts without it\n", *label, err)
 			*from = ""
-		} else if man.Gen != "" {
-			return seedGeneration(*from, *to, *marker, *label, *index, *keepOwners, man)
+		} else if man.Gen != "" || genSeed { // a v1 rewrite never seeds a generation's pod
+			return seedGeneration(*from, *to, *marker, *label, *index, *keepOwners, *failOnce, man)
 		}
 	}
 	if fi, err := os.Stat(*from); *from != "" && err == nil && fi.IsDir() {
@@ -320,22 +329,25 @@ func readSeedManifest(p string) (seedManifest, error) {
 // seedGeneration seeds generation man.Gen of a capture, read once: the
 // copy is staged under to, every file checked against the manifest's
 // sha256, and moved into place only when all match and marker, the
-// generation's ready marker, is still there. Anything else leaves to
-// empty and fails the helper, once: the init container's retry finds the
-// failure recorded and lets the engine start cold.
-func seedGeneration(from, to, marker, label, index string, keepOwners bool, man seedManifest) error {
-	failed := filepath.Join(to, ".nvsnap-seed-failed-"+man.Gen)
+// generation's ready marker (or v1's plain one), is still there.
+// Anything else leaves to empty and the engine starts cold; with
+// failOnce the helper first fails, once: the init container's retry
+// finds the failure recorded and lets the engine start.
+func seedGeneration(from, to, marker, label, index string, keepOwners, failOnce bool, man seedManifest) error {
+	failed := filepath.Join(to, seedFailedPrefix+man.Gen)
 	if exists(failed) {
 		fmt.Printf("nvsnap: seeding %s failed before; the engine starts without it\n", label)
 		return nil
 	}
-	emptyOut(to) // an interrupted attempt's
+	if err := clearSeed(to); err != nil { // an interrupted attempt's
+		return err
+	}
 	stage := filepath.Join(to, ".nvsnap-staging-"+man.Gen)
 	err := copyTree(from, stage, keepOwners)
 	if err == nil {
 		err = verifyStaged(stage, man)
 	}
-	if err == nil && (!exists(marker) || !strings.HasSuffix(filepath.Base(marker), "-"+man.Gen)) {
+	if b := filepath.Base(marker); err == nil && (!exists(marker) || strings.Contains(b, "-") && !strings.HasSuffix(b, "-"+man.Gen)) {
 		err = errors.New("its ready marker is not this generation's any more")
 	}
 	if err == nil {
@@ -352,7 +364,13 @@ func seedGeneration(from, to, marker, label, index string, keepOwners bool, man 
 	}
 	_ = os.RemoveAll(stage)
 	if err != nil {
-		emptyOut(to)
+		if cerr := clearSeed(to); cerr != nil {
+			return errors.Join(err, cerr)
+		}
+		if !failOnce {
+			fmt.Printf("nvsnap: %s generation %s not seeded (%v); the engine starts without it\n", label, man.Gen, err)
+			return nil
+		}
 		_ = os.WriteFile(failed, nil, 0o644)
 		return fmt.Errorf("seed %s generation %s: %w; the engine starts without it", label, man.Gen, err)
 	}
@@ -406,12 +424,22 @@ func fileSha256(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// emptyOut removes everything under dir, keeping dir.
-func emptyOut(dir string) {
-	ents, _ := os.ReadDir(dir)
-	for _, e := range ents {
-		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+// seedFailedPrefix names a generation's recorded seed failure under --to.
+const seedFailedPrefix = ".nvsnap-seed-failed-"
+
+// clearSeed removes everything under dir, keeping dir and the failures
+// recorded; a missing dir is clear.
+func clearSeed(dir string) error {
+	ents, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
 	}
+	for _, e := range ents {
+		if err == nil && !strings.HasPrefix(e.Name(), seedFailedPrefix) {
+			err = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+	return err
 }
 
 // makeLinks makes links (path under dir: target) under dir, each

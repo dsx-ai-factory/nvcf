@@ -251,6 +251,12 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	}
 	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, marker),
 		"--deadline", strconv.Itoa(deadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile))
+	// A cold namespace seed that fails verification fails its init once,
+	// only where the init is retried; a pod that never restarts (and v1)
+	// starts cold at once.
+	if fb.Reason == FallbackNSCold && pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
+		seed.Command = append(seed.Command, "--fail-once")
+	}
 	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: fallbackReadyVolume, MountPath: fallbackReadyMount, ReadOnly: true})
 	return m.withHelperVolume(pod, appendInits(pod, patches, seed))
 }

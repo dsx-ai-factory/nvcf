@@ -136,8 +136,9 @@ value `agent.captureMethod`; the chart passes it to the agent as
   pod's cachedir, checks every file's sha256 against that manifest and
   the `ready-<gen>` marker after the copy, and only then moves the tree
   into place with the manifest's links; otherwise the cachedir is left
-  empty and the helper exits non-zero, once: the init container's retry
-  finds the failure recorded and the engine starts cold
+  empty and the engine starts cold. Where the init is retried (restart
+  policy not `Never`, `--fail-once`) the helper first exits non-zero,
+  once: the retry finds the failure recorded and the engine starts cold
   (`cmd/nvsnap-helper` `seedGeneration`). Freeing a rank for disk is recorded (`freeing`),
   and a crash part way is finished on the agent's next reap
   (`internal/agent/record_retire.go` `recoverNSColdFreeing`).

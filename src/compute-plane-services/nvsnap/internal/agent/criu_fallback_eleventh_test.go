@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gorilla/mux"
@@ -110,14 +111,17 @@ const genA, genB = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb
 // serves B's kernel of the same size. A is never marked ready with B's
 // bytes.
 func TestNSColdFetchNeverMarksAManifestReadyWithAnotherGenerationsBytes(t *testing.T) {
-	pdir := t.TempDir()
+	pdir, recaptured := t.TempDir(), t.TempDir()
 	a, key, id := coldReceiver(t, genA)
 	coldCaptureOn(t, pdir, id, genA, "A")
+	coldCaptureOn(t, recaptured, id, genB, "B") // the recapture, ready to swap in
 	manA, err := os.ReadFile(filepath.Join(pdir, id, cachedirManifestFile))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var once sync.Once
+	var swapErr error
+	var servedB atomic.Bool
 	url := peerServer(t, pdir, func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Query().Get("path") {
@@ -125,15 +129,34 @@ func TestNSColdFetchNeverMarksAManifestReadyWithAnotherGenerationsBytes(t *testi
 				_, _ = w.Write(manA)
 				return
 			case webhook.FallbackCaptureTree + "/" + kernelRel:
-				once.Do(func() { coldCaptureOn(t, pdir, id, genB, "B") })
+				once.Do(func() {
+					if swapErr = os.RemoveAll(filepath.Join(pdir, id)); swapErr == nil {
+						swapErr = os.Rename(filepath.Join(recaptured, id), filepath.Join(pdir, id))
+					}
+				})
+				if swapErr != nil {
+					http.Error(w, swapErr.Error(), http.StatusInternalServerError)
+					return
+				}
+				servedB.Store(true)
 			}
 			next(w, r)
 		}
 	})
-	listPeers(t, a, id, []string{url}, func() {})
+	var adds atomic.Int32
+	listPeers(t, a, id, []string{url}, func() { adds.Add(1) })
 	err = a.readyCachedirGen(context.Background(), key, 0, id, genA)
+	if swapErr != nil || !servedB.Load() {
+		t.Fatalf("the peer did not serve B's kernel: %v", swapErr)
+	}
+	if err == nil {
+		t.Error("readyCachedirGen accepted A's manifest with B's kernel")
+	}
 	if _, serr := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyGenFile(genA))); serr == nil {
-		t.Fatalf("generation A marked ready (err %v) with kernel %q...", err, kernelOf(filepath.Join(a.config.CheckpointDir, id))[:8])
+		t.Errorf("generation A marked ready (err %v) with kernel %.8q...", err, kernelOf(filepath.Join(a.config.CheckpointDir, id)))
+	}
+	if n := adds.Load(); n != 0 {
+		t.Errorf("the receiver advertised the mixed copy %d times", n)
 	}
 }
 

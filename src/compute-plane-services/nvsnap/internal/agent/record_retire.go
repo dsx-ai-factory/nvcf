@@ -517,23 +517,15 @@ func (a *Agent) freeNSColdCaptures(ctx context.Context, records []corev1.ConfigM
 			break
 		}
 		log := a.log.WithFields(logrus.Fields{"capture": c.id, "node": a.config.NodeName})
-		// A rank this node captured is marked freeing first, in one
-		// compare-and-swap from the generation listed: admission no
-		// longer offers it, and no pod claims it until it is released (or
-		// the freeing goes stale), so nothing writes its directory
-		// meanwhile. Another node's rank (this frees a fetched copy) is
-		// checked again under the capture's lock, which a claim on this
-		// node also holds through its write.
+		// Under the capture's lock, which a claim on this node also holds
+		// through its write: a rank this node captured is marked freeing,
+		// in one compare-and-swap from the generation listed, so
+		// admission no longer offers it and no pod claims it until it is
+		// released (or the freeing goes stale); another node's rank (this
+		// frees a fetched copy) is checked to be still that generation.
 		still := func() (bool, error) { return a.takeNSColdRank(ctx, c.key, c.rank, c.gen) }
 		if c.mine {
-			marked, err := a.markNSColdFreeing(ctx, c.key, c.rank, c.gen)
-			if err != nil || !marked {
-				if err != nil {
-					log.WithError(err).Warn("record retirement: cannot mark the cold namespace rank freeing; keeping its capture")
-				}
-				continue // changed since the list: it may be being written
-			}
-			still = func() (bool, error) { return true, nil }
+			still = func() (bool, error) { return a.markNSColdFreeing(ctx, c.key, c.rank, c.gen) }
 		}
 		dir := filepath.Join(a.config.CheckpointDir, c.id)
 		bytes := dirBytes(dir)

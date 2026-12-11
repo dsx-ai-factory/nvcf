@@ -352,7 +352,7 @@ func (m *Mutator) cacheDirPatchesAt(pod *corev1.Pod, ci int, nsCold bool) []Patc
 		Value: corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir},
 	})
 	for _, e := range envs {
-		if sub, ok := nsColdEnv[e.Name]; nsCold && (!ok || e.Value != m.CacheDir+"/"+sub || hasEnv(&main, e.Name)) {
+		if sub, ok := nsColdEnv[e.Name]; nsCold && (!ok || e.Value != filepath.Join(m.CacheDir, sub) || hasEnv(&main, e.Name)) {
 			continue
 		}
 		patches = append(patches, appendEnv(ci, e))

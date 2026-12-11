@@ -1203,11 +1203,13 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 			if n < 0 {
 				return nil // no longer a regular file
 			}
-			sum, err := fileSha256(dst)
-			if err != nil {
-				return err
+			f := cachedirFile{Path: rel, Size: n}
+			if lim.nsCold { // v1 checks sizes: no second pass over a model
+				if f.Sha256, err = fileSha256(dst); err != nil {
+					return err
+				}
 			}
-			man.Files = append(man.Files, cachedirFile{Path: rel, Size: n, Sha256: sum})
+			man.Files = append(man.Files, f)
 			man.Bytes += n
 			// The owner and mode of the file the bytes came from, not of
 			// the one the walk saw: it may have been replaced since.

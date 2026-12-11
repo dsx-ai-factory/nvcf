@@ -77,7 +77,7 @@ func put(t *testing.T, p, b string) {
 
 func seedArgs(c capture, dst string) []string {
 	return []string{"seed", "--from", c.tree, "--to", dst, "--label", "test", "--index", ".nvsnap-seeded",
-		"--marker", c.marker, "--deadline", "2", "--links", c.manifest, "--keep-owners"}
+		"--marker", c.marker, "--deadline", "2", "--links", c.manifest, "--keep-owners", "--fail-once"}
 }
 
 // oneGenerationOrCold checks dst holds exactly want (files and links) or
@@ -219,8 +219,18 @@ func TestSeedInterruptedBetweenItsCheckAndTheLinks(t *testing.T) {
 	// it, and for the links.
 	stop := serveManifest(t, c.manifest, m1, m1, m2)
 	dst := t.TempDir()
-	_ = seedCmd(seedArgs(c, dst)[1:])
-	t.Logf("%d manifest reads", stop())
+	err := seedCmd(seedArgs(c, dst)[1:])
+	if n := stop(); n != 1 {
+		t.Errorf("%d manifest reads, want 1: each is a moment the capture may change", n)
+	}
+	// Read once, the manifest never changed for the seed: generation 1
+	// is seeded whole.
+	if err != nil {
+		t.Errorf("seed: %v", err)
+	}
+	if b, rerr := os.ReadFile(filepath.Join(dst, "cache", "torchinductor", "b.so")); rerr != nil || string(b) != "g1-b" {
+		t.Errorf("generation 1 not seeded: %q %v", b, rerr)
+	}
 	oneGenerationOrCold(t, dst, filesG1, linksG1)
 }
 
@@ -243,6 +253,11 @@ func TestSeedShortWriteNeverReachesTheLoader(t *testing.T) {
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) {
 		t.Errorf("the helper exited 0 after a short write: %v\n%s", err, out)
+	}
+	// The limit took: the write of lib.so failed (not ulimit, nor a
+	// panic before the copy).
+	if !strings.Contains(string(out), "lib.so") || !strings.Contains(string(out), "file too large") {
+		t.Errorf("no short write of lib.so in the helper's output:\n%s", out)
 	}
 	if b, err := os.ReadFile(filepath.Join(dst, "cache", "torchinductor", "lib.so")); err == nil && string(b) != lib {
 		t.Errorf("the loader can see a truncated lib.so: %d of %d bytes\n%s", len(b), len(lib), out)

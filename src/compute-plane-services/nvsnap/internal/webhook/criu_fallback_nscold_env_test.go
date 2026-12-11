@@ -212,3 +212,34 @@ func TestNSColdEnvOnlyAtTheCapturedSubtrees(t *testing.T) {
 		t.Errorf("TRITON_CACHE_DIR at its captured subtree not set: %v", env)
 	}
 }
+
+// CodeRabbit (#4140): a cachedir given with a trailing slash still points
+// the compile caches at their captured subtrees.
+func TestNSColdEnvWithATrailingSlashCacheDir(t *testing.T) {
+	b := nsColdBed(t)
+	withSeed(b, 1<<20, true, true)
+	b.m.CacheDir = "/opt/nvsnap/"
+	env := fbEnv(b.admit(t, nsShapes[0].pods("sr-b", "2")[0]).Spec.Containers[0])
+	if env["TORCHINDUCTOR_CACHE_DIR"] != "/opt/nvsnap/cache/torchinductor" {
+		t.Errorf("compile caches not redirected: %v", env)
+	}
+}
+
+// CodeRabbit (#4140): a cold namespace seed fails its init once
+// (--fail-once) only where the init is retried; a pod that never restarts
+// starts cold at once.
+func TestNSColdSeedFailsOnceOnlyWhereRetried(t *testing.T) {
+	for policy, want := range map[corev1.RestartPolicy]bool{"": true, corev1.RestartPolicyAlways: true, corev1.RestartPolicyNever: false} {
+		b := nsColdBed(t)
+		withSeed(b, 1<<20, true, true)
+		p := nsShapes[0].pods("sr-b", "2")[0]
+		p.Spec.RestartPolicy = policy
+		seed := initNamed(b.admit(t, p), fallbackSeedInit)
+		if seed == nil {
+			t.Fatalf("%q: no seed", policy)
+		}
+		if got := strings.Contains(strings.Join(seed.Command, " "), " --fail-once"); got != want {
+			t.Errorf("restartPolicy %q: --fail-once %v, want %v", policy, got, want)
+		}
+	}
+}
