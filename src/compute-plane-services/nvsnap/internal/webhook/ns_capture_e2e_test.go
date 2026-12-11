@@ -210,6 +210,14 @@ func TestNSCaptureEndToEndThroughAdmission(t *testing.T) {
 			// and template hashes, restores from it as well.
 			rec.State, rec.SourceNamespace = nscapture.StateComplete, ""
 			b.records[rec.Key] = rec
+			// The new deploy's controllers exist, with as many pods as it
+			// creates: the restore reads their /scale again.
+			for _, p := range sh.pods("sr-b", "2") {
+				b.scale[metav1.GetControllerOf(p).Name] = 0
+			}
+			for _, p := range sh.pods("sr-b", "2") {
+				b.scale[metav1.GetControllerOf(p).Name]++
+			}
 			ids := map[string]bool{}
 			for _, p := range sh.pods("sr-b", "2") {
 				got := b.admit(t, p)
