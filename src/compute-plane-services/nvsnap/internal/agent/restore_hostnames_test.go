@@ -1018,3 +1018,23 @@ func TestRecoverHostAliasKeepers_KeepsAnUnreadableRecord(t *testing.T) {
 		t.Errorf("an unreadable record was removed: %v", err)
 	}
 }
+
+// The block's leading newline counts toward the read bound: an append that
+// would take the file one byte past it is refused, the file left as it is.
+func TestEnsureHostAliases_SeparatorWithinTheReadBound(t *testing.T) {
+	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"n"}}}
+	block := hostsBlockBegin + "\n10.0.0.9\tn\n" + hostsBlockEnd + "\n"
+	pad := maxHostsBytes - len(kubeletHosts) - len(block) - len("# \n")
+	hosts := kubeletHosts + "# " + strings.Repeat("y", pad) + "\n"
+	if out, err := withHostAliases([]byte(hosts), aliases); err != nil || len(out) != maxHostsBytes {
+		t.Fatalf("setup: %d bytes (%v), want exactly %d", len(out), err, maxHostsBytes)
+	}
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 81, hosts, 1)
+	if err := ensureHostAliases(base, 81, aliases); err == nil {
+		t.Error("an append past the read bound: no error")
+	}
+	if b, _ := os.ReadFile(p); string(b) != hosts {
+		t.Errorf("file changed (%d bytes)", len(b))
+	}
+}

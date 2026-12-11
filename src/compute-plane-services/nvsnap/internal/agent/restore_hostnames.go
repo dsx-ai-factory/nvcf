@@ -470,6 +470,9 @@ func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 		if !bytes.HasPrefix(suffix, []byte("\n")) {
 			suffix = append([]byte("\n"), suffix...)
 		}
+		if len(cur)+len(suffix) > maxHostsBytes {
+			return fmt.Errorf("%s: with the restore's names: over %d bytes", p, maxHostsBytes)
+		}
 		if err := appendHostsFile(procBase, pid, suffix); err != nil {
 			return fmt.Errorf("write %s: %w", p, err)
 		}
