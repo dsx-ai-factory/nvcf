@@ -32,6 +32,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Service;
 
 @Slf4j
@@ -82,7 +83,7 @@ public class FunctionDeploymentStagesService {
                                                                        event,
                                                                        instanceRequest.getDeploymentId(),
                                                                        instanceRequest.getGpuSpecificationId(),
-                                                                       launchSpecification.getTaskId());
+                                                                       taskIdOf(launchSpecification, instanceRequest));
                 functionDeploymentStagesClient.sendFunctionDeploymentStage(fndsMessageModel);
             }
         } catch (Exception e) {
@@ -97,6 +98,14 @@ public class FunctionDeploymentStagesService {
                      message,
                      e);
         }
+    }
+
+    private static String taskIdOf(ClientRequestDataModel.LaunchSpecification launchSpecification,
+                                   InstanceRequestV2Entity instanceRequest) {
+        if (StringUtils.isNotBlank(launchSpecification.getTaskId())) {
+            return launchSpecification.getTaskId();
+        }
+        return instanceRequest.getTaskId() != null ? instanceRequest.getTaskId().toString() : null;
     }
 
     public FndsMessageV2Model toFndsMessageModel(

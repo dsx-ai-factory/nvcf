@@ -236,6 +236,22 @@ class FunctionDeploymentStagesClientTest {
         verify(fndsStubService, never()).postCloudEvents(any());
     }
 
+    @Test
+    void v3BlankFunctionVersionIdFallsBackToTaskId() {
+        mockFndsFlags(false, false);
+        when(icmsConfigurationProperties.isFndsMessagesEnabled()).thenReturn(true);
+        when(fndsStubService.postCloudEvents(any())).thenReturn(ResponseEntity.accepted().build());
+        FndsMessageV2Model message = createFndsMessage();
+        message.setFunctionVersionId("  ");
+        message.setTaskId("task-1");
+
+        functionDeploymentStagesClient.sendFunctionDeploymentStage(message);
+
+        ArgumentCaptor<byte[]> payload = ArgumentCaptor.forClass(byte[].class);
+        verify(fndsStubService).postCloudEvents(payload.capture());
+        assertThat(new String(payload.getValue())).contains("\"namespace\":\"task-1\"");
+    }
+
     private FndsMessageV2Model createFndsMessage() {
         return FndsMessageV2Model.builder()
                 .ncaId(UUID.randomUUID().toString())

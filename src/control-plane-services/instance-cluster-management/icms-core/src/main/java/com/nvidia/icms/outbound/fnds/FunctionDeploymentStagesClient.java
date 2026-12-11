@@ -44,6 +44,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -226,7 +227,7 @@ public class FunctionDeploymentStagesClient {
 
     private Integer postMessageV3(@NotNull FndsMessageV2Model message) {
         String namespace = namespaceOf(message);
-        if (Objects.isNull(namespace)) {
+        if (StringUtils.isBlank(namespace)) {
             log.warn("postMessage V3: Instance {} has no function version or task id, event not sent",
                      message.getInstanceId());
             return 0;
@@ -258,7 +259,7 @@ public class FunctionDeploymentStagesClient {
 
     /** Event Ledger namespace: the function version for functions, the task id for tasks. */
     private static String namespaceOf(@NotNull FndsMessageV2Model message) {
-        return Objects.nonNull(message.getFunctionVersionId())
+        return StringUtils.isNotBlank(message.getFunctionVersionId())
                 ? message.getFunctionVersionId() : message.getTaskId();
     }
 
