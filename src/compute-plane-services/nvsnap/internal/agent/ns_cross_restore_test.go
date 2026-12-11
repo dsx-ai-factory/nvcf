@@ -715,8 +715,9 @@ func TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks(t *testin
 // A restore into another namespace sends every member's restore the
 // Service moves and names (restore_services.go): the captured cluster
 // address moved to the new namespace's Service's in the inet address
-// map, and the captured names, a headless one's included, pointing at the
-// new namespace's in the host aliases. The capture's names carry no
+// map, and the headless Service's captured names pointing at the
+// restore's own pods in the host aliases (no line for a ClusterIP
+// Service's name). The capture's names carry no
 // cluster domain here, so the name under it is left to each restoring
 // agent (InClusterDomain).
 func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
@@ -770,8 +771,8 @@ func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
 			got[a.IP] = a
 		}
 		be, wk := got["10.96.1.10"], got["10.1.0.6"]
-		if strings.Join(be.Names, " ") != "backend.a backend.a.svc" || strings.Join(be.InClusterDomain, " ") != "backend.a.svc" {
-			t.Errorf("%s: backend alias %+v", req.CheckpointID, be)
+		if be.IP != "" {
+			t.Errorf("%s: ClusterIP backend pinned in /etc/hosts %+v (known limit: its name goes to cluster DNS)", req.CheckpointID, be)
 		}
 		if strings.Join(wk.Names, " ") != "workers.a workers.a.svc" {
 			t.Errorf("%s: headless alias %+v (aliases %+v)", req.CheckpointID, wk, req.HostAliases)
@@ -914,8 +915,10 @@ func TestNSRestoreElsewhereRefusesASourceServiceAtAnotherCapturedVIP(t *testing.
 // when that write fails, the capture being verified is ended
 // (restore-failed) rather than left verifying with nothing to verify it.
 func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(fmt.Sprintf("write fails=%v", fail), func(t *testing.T) {
+	// mode: "" the write succeeds; "fails" it fails; "reply lost" it is
+	// committed and its reply lost (the update errors after it landed).
+	for _, mode := range []string{"", "fails", "reply lost"} {
+		t.Run(fmt.Sprintf("write %q", mode), func(t *testing.T) {
 			b := newCrossBed(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -949,7 +952,7 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 				}
 				ph = append(ph, p)
 			}
-			if fail {
+			if mode != "" {
 				failed := false
 				b.kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
 					cm, _ := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
@@ -957,6 +960,11 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 						return false, nil, nil
 					}
 					failed = true
+					if mode == "reply lost" {
+						if err := b.kc.Tracker().Update(a.GetResource(), cm, a.GetNamespace()); err != nil {
+							return true, nil, err
+						}
+					}
 					return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
 				})
 			}
@@ -969,9 +977,9 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch d := cm.Data; {
-			case fail && d["state"] != criuGroupStateRestoreFailed:
+			case mode == "fails" && d["state"] != criuGroupStateRestoreFailed:
 				t.Fatalf("its restored pods unrecorded, the capture is still %q: nothing verifies it: %v", d["state"], d)
-			case !fail && (d["state"] != criuGroupStateVerifying || d[groupRestoredPodsKey] == ""):
+			case mode != "fails" && (d["state"] != criuGroupStateVerifying || d[groupRestoredPodsKey] == ""):
 				t.Fatalf("the restore did not record its pods for verification: %v", d)
 			}
 		})

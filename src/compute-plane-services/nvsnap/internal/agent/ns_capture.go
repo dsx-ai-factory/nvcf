@@ -1034,9 +1034,52 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 		}
 		return
 	}
+	if sess == nil {
+		// No session at the lookup: fenced on the session's creation. A
+		// cold one opened for the capture fails it as any whose verify
+		// restore ended cold; one admission opened since keeps it.
+		ns := d["sourceNamespace"]
+		created, rv, err := n.sessions.CreateCold(ctx, ns, key, "nothing can verify the capture: "+verifyOrphaned(d, key, nil, "", now))
+		if err != nil {
+			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end a capture nothing can verify; trying on the next sweep")
+			return
+		}
+		if !created {
+			return
+		}
+		// The record read again after the session's creation: still this
+		// claim, a later one starts after the session and coldVerifyFailed
+		// leaves it alone. Another claim (the record ended and was claimed
+		// again since the sweep's read) may predate the session, which
+		// would read as that capture's own: taken back, unless written
+		// since (its capture's Reset).
+		same := false
+		err = n.c.updateGroupRecord(ctx, key, func(fresh map[string]string) bool {
+			same = fresh["startedAt"] == d["startedAt"]
+			return false
+		})
+		if err == nil && same {
+			n.resolveColdVerify(ctx, key, ns, log)
+			return
+		}
+		if err := n.sessions.DeleteIfUnchanged(ctx, ns, rv); err != nil {
+			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot take back the cold session opened for a capture that was claimed again; its next capture's reset replaces it")
+		}
+		return
+	}
 	var why string
 	if err := n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		why = verifyOrphaned(d, key, sess, expired, now)
+		// The session read again with the record: decided on both as
+		// they are at the write, not on the sweep's first look.
+		why = ""
+		fresh, err := n.sessions.Get(ctx, d["sourceNamespace"])
+		if err != nil || fresh == nil {
+			return false // gone since: the next sweep fences its absence
+		}
+		if fresh.Record == key && !fresh.CreatedAt.Before(started) && fresh.State != nscapture.SessionRestored {
+			return false // its own session now: the fenced paths above decide, next sweep
+		}
+		why = verifyOrphaned(d, key, fresh, n.sessions.ExpiredWhy(fresh), now)
 		return why != "" && endCapture(d, d["startedAt"], "nothing can verify the capture: "+why)
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {
@@ -1699,9 +1742,9 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 // verified, and left verifying it refuses every other namespace of the
 // configuration until its own ends.
 func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, took time.Duration, uid types.UID) {
-	now := time.Now()
+	now, pods := time.Now(), strings.Join(uids, ",")
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		changed := recordRestored(d, id, strings.Join(uids, ","))
+		changed := recordRestored(d, id, pods)
 		return recordRestoreHistory(d, id, now, took, uid) || changed
 	})
 	if err == nil || apierrors.IsNotFound(err) {
@@ -1710,7 +1753,9 @@ func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string
 	e.log.WithError(err).Warn("namespace restore: cannot record the restored pods; a capture being verified by this restore is ended")
 	why := "its verify restore's pods could not be recorded, so it cannot be verified: " + err.Error()
 	if err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		return recordOf(d, id) && d["state"] == criuGroupStateVerifying && endCapture(d, d["startedAt"], why)
+		// Read again: the write may have landed with only its reply lost,
+		// and then the pods are recorded and verification runs.
+		return recordOf(d, id) && d["state"] == criuGroupStateVerifying && d[groupRestoredPodsKey] != pods && endCapture(d, d["startedAt"], why)
 	}); err != nil && !apierrors.IsNotFound(err) {
 		e.log.WithError(err).WithField("record", key).Error("namespace restore: cannot end a capture whose verification cannot run; it stays verifying until its namespace ends")
 	}

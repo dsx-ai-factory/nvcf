@@ -21,12 +21,11 @@ func clusterIPService(ns, name, ip string) corev1.Service {
 	return corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Spec: corev1.ServiceSpec{ClusterIP: ip}}
 }
 
-// A worker read its namespace from the service-account namespace file at
-// startup and keeps backend.<namespace>.svc in memory. Restored into
-// another namespace, that name (and the address it resolved to) must lead
-// to the new namespace's backend, never to the captured instance's: the
-// restore points every captured Service's names and cluster address at
-// the same-named Service of the new namespace.
+// Restored into another namespace, each captured ClusterIP Service maps
+// to the same-named Service of the new namespace (a captured Service the
+// new namespace lacks refuses the restore). No /etc/hosts line is written
+// for a ClusterIP Service's name: it goes to cluster DNS (known limit,
+// TestNSRestoreElsewhereWritesNoHostsLineForAClusterIPServiceName).
 func TestCrossNamespaceServicesFollowTheNewNamespace(t *testing.T) {
 	captured := []string{"backend=10.96.0.10", "frontend=10.96.0.11"}
 	target := []corev1.Service{clusterIPService("sr-b", "backend", "10.96.1.10"), clusterIPService("sr-b", "frontend", "10.96.1.11"),
@@ -38,13 +37,8 @@ func TestCrossNamespaceServicesFollowTheNewNamespace(t *testing.T) {
 	if moves != "10.96.0.10=10.96.1.10,10.96.0.11=10.96.1.11" {
 		t.Errorf("address moves %q: the captured cluster addresses do not lead to the new namespace's", moves)
 	}
-	want := []serviceName{{IPs: []string{"10.96.1.10"}, Base: "backend.sr-a"}, {IPs: []string{"10.96.1.11"}, Base: "frontend.sr-a"}}
-	if !reflect.DeepEqual(names, want) {
-		t.Errorf("names %+v, want %+v", names, want)
-	}
-	got := serviceHostAliases(names, "cluster.local")
-	if len(got) != 2 || !reflect.DeepEqual(got[0].Names, []string{"backend.sr-a", "backend.sr-a.svc", "backend.sr-a.svc.cluster.local"}) || got[0].IP != "10.96.1.10" {
-		t.Errorf("host aliases %+v: backend.sr-a.svc does not resolve to the new namespace's backend", got)
+	if len(names) != 0 {
+		t.Errorf("names %+v: a ClusterIP Service's name is pinned in /etc/hosts", names)
 	}
 
 	// A captured Service the new namespace lacks: its name would resolve to
@@ -59,64 +53,15 @@ func TestCrossNamespaceServicesFollowTheNewNamespace(t *testing.T) {
 
 	// The captured namespace is gone and its addresses were given out
 	// again: the new namespace's backend and frontend got each other's
-	// captured cluster addresses. A restored process looks each name up in
-	// the generated /etc/hosts lines and connects; the generated DNAT
-	// rules rewrite what it sends. Each name must reach its own Service's
-	// backend, or the restore is refused before anything serves.
+	// captured cluster addresses, so a captured address now serves the
+	// other Service. The restore is refused, naming the address, before
+	// anything is restored (crossNamespaceServices runs first,
+	// ns_capture.go).
 	swapped := []corev1.Service{clusterIPService("sr-b", "backend", "10.96.0.11"), clusterIPService("sr-b", "frontend", "10.96.0.10")}
-	backends := map[string]string{"10.96.0.11": "backend", "10.96.0.10": "frontend"} // the new namespace's
-	// crossNamespaceServices runs before any member is restored
-	// (ns_capture.go), so its refusal is a refusal before serving.
-	moves, names, err = crossNamespaceServices("sr-a", "sr-b", captured, swapped, nil, nil, nil)
-	if err != nil {
-		if !strings.Contains(err.Error(), "10.96.0.1") || !strings.Contains(err.Error(), "refused") {
-			t.Errorf("swapped addresses: refused without naming the address: %v", err)
-		}
-		return
+	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, swapped, nil, nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "10.96.0.1") || !strings.Contains(err.Error(), "refused") {
+		t.Errorf("swapped addresses: %v, want a refusal naming the address", err)
 	}
-	aliases := serviceHostAliases(names, "cluster.local")
-	for _, svc := range []string{"backend", "frontend"} {
-		name := svc + ".sr-a.svc.cluster.local"
-		if got := reachThroughHostsAndNAT(t, name, aliases, moves); backends[got] != svc {
-			t.Errorf("swapped addresses: %s reaches %s (%s's backend), not its own; moves %q", name, got, backends[got], moves)
-		}
-	}
-}
-
-// reachThroughHostsAndNAT is the address a connection to name reaches:
-// name resolved through the /etc/hosts lines aliases, then the
-// destination rewritten by the first DNAT rule a member restore installs
-// for moves (instanceNATRules, with the Service addresses exempt)
-// that matches it, as the OUTPUT chain does.
-func reachThroughHostsAndNAT(t *testing.T, name string, aliases []hostAlias, moves string) string {
-	t.Helper()
-	ip := ""
-	for _, a := range aliases {
-		for _, n := range a.Names {
-			if n == name && ip == "" {
-				ip = a.IP
-			}
-		}
-	}
-	if ip == "" {
-		t.Fatalf("%s is in no /etc/hosts line of %+v", name, aliases)
-	}
-	v4, v6 := instanceNATRules(moves, serviceAddresses(moves, "")...)
-	for _, r := range append(v4, v6...) {
-		var dst, to string
-		for i := 0; i+1 < len(r); i++ {
-			switch r[i] {
-			case "-d":
-				dst = r[i+1]
-			case "--to-destination":
-				to = r[i+1]
-			}
-		}
-		if d, _, _ := strings.Cut(dst, "/"); d == ip {
-			return to
-		}
-	}
-	return ip
 }
 
 // A dual-stack Service's process may hold either address. Both captured
@@ -135,8 +80,8 @@ func TestCrossNamespaceServicesMoveEveryAddressFamily(t *testing.T) {
 	if moves != "10.96.0.10=10.96.1.10,fd00::10=fd00::20" {
 		t.Errorf("moves %q: the IPv6 address is not moved to the counterpart's", moves)
 	}
-	if len(names) != 1 || !reflect.DeepEqual(names[0].IPs, []string{"10.96.1.10", "fd00::20"}) {
-		t.Errorf("names %+v", names)
+	if len(names) != 0 {
+		t.Errorf("names %+v: a ClusterIP Service's name is pinned in /etc/hosts", names)
 	}
 	if _, _, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dual("sr-b", "10.96.1.10")}, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "IPv6") {
 		t.Errorf("a single-stack counterpart of a dual-stack Service: %v, want a refusal naming IPv6", err)
@@ -343,7 +288,7 @@ func TestCrossNamespaceServicesOldVIPRelations(t *testing.T) {
 		name     string
 		services []svc
 		refused  string            // a refusal containing this, or "" when restored
-		reach    map[string]string // name -> the Service (ns/name) its connections reach
+		reach    map[string]string // restored cases: the captured Services whose VIPs are checked
 	}{
 		{"fresh VIPs, nothing holds the old ones",
 			[]svc{{"sr-b", "a", "10.96.1.1"}, {"sr-b", "b", "10.96.1.2"}}, "",
@@ -365,10 +310,8 @@ func TestCrossNamespaceServicesOldVIPRelations(t *testing.T) {
 	}
 	for _, tc := range cases {
 		var target []corev1.Service
-		vip := map[string]string{} // VIP -> ns/name, as kube-proxy serves it
 		for _, s := range tc.services {
 			target = append(target, clusterIPService(s.ns, s.name, s.ip))
-			vip[s.ip] = s.ns + "/" + s.name
 		}
 		moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, target, nil, nil, nil)
 		if tc.refused != "" {
@@ -381,11 +324,12 @@ func TestCrossNamespaceServicesOldVIPRelations(t *testing.T) {
 			t.Errorf("%s: refused: %v", tc.name, err)
 			continue
 		}
-		aliases := serviceHostAliases(names, "cluster.local")
-		for n, want := range tc.reach {
-			if got := vip[reachThroughHostsAndNAT(t, n+".sr-a.svc.cluster.local", aliases, moves)]; got != want {
-				t.Errorf("%s: %s reaches %q, want %q (moves %q)", tc.name, n, got, want, moves)
-			}
+		// No /etc/hosts line for a ClusterIP name: it goes to cluster DNS
+		// (known limit), never to an address pinned at restore.
+		if len(names) != 0 {
+			t.Errorf("%s: names %+v pinned in /etc/hosts", tc.name, names)
+		}
+		for n := range tc.reach {
 			// No rule outlives the restore on a captured VIP: a new
 			// connection to it reaches whatever holds it then (CRIU moved
 			// the sockets the capture had open to it).
@@ -403,14 +347,14 @@ func TestCrossNamespaceServicesOldVIPRelations(t *testing.T) {
 func TestCrossNamespaceServicesReplicatedCounterpartAtItsOwnVIPReachesBothReplicas(t *testing.T) {
 	captured := []string{"backend=10.96.0.10"}
 	dest := clusterIPService("sr-b", "backend", "10.96.0.10")
-	moves, names, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dest}, nil, nil, nil)
+	moves, _, err := crossNamespaceServices("sr-a", "sr-b", captured, []corev1.Service{dest}, nil, nil, nil)
 	if err != nil || moves != "" {
 		t.Fatalf("moves %q err %v; want none", moves, err)
 	}
-	ip := reachThroughHostsAndNAT(t, "backend.sr-a.svc.cluster.local", serviceHostAliases(names, "cluster.local"), moves)
+	ip := natDestination("10.96.0.10", moves)                                  // a cached VIP
 	endpoints := map[string][]string{"10.96.0.10": {"10.1.0.21", "10.1.0.22"}} // kube-proxy's view of the VIP
 	if got := endpoints[ip]; len(got) != 2 {
-		t.Fatalf("backend.sr-a.svc reaches %s, which serves %v; want the VIP and both replicas", ip, got)
+		t.Fatalf("the cached VIP reaches %s, which serves %v; want the VIP and both replicas", ip, got)
 	}
 	if v4, v6 := instanceNATRules(moves, serviceAddresses(moves, "")...); len(v4)+len(v6) != 0 {
 		t.Fatalf("a rule catches the VIP: %v %v", v4, v6)
@@ -529,6 +473,51 @@ func TestNSRestoreElsewhereKeepsAnUnchangedVIPBalancedOverItsReplicas(t *testing
 	for _, req := range crossRestoreRequests(t, b, rec) {
 		if got := replicas[natTo(req, "10.96.0.10")]; len(got) != 2 {
 			t.Errorf("%s: a new connection to the VIP goes to %s, not the VIP and its two replicas", req.PlaceholderPodName, natTo(req, "10.96.0.10"))
+		}
+	}
+}
+
+// A restore elsewhere; then the destination Service is recreated (a new
+// VIP) and its old VIP given to an unrelated Service. A fresh lookup of
+// the captured-namespace-qualified name (backend.a.svc) from a restored
+// pod must not reach the unrelated Service: no /etc/hosts line pins a
+// ClusterIP Service's name to an address, which would outlive the
+// Service it was read from. The name goes to cluster DNS.
+//
+// KNOWN LIMIT (pinned, decided on #3989): through DNS that qualified
+// name, like a cached VIP, reaches the captured namespace's Service, so
+// the source instance while it lives. Headless names still follow the
+// restore's own pods (TestCrossNamespaceServicesPointAHeadlessNameAtTheRestoresOwnPods).
+func TestNSRestoreElsewhereWritesNoHostsLineForAClusterIPServiceName(t *testing.T) {
+	b := newCrossBed(t)
+	ctx := context.Background()
+	rec := b.rec
+	rec.Services = []string{"backend=10.96.0.10"}
+	for _, s := range []*corev1.Service{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"}},
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "backend"}, Spec: corev1.ServiceSpec{ClusterIP: "10.96.1.10"}},
+	} {
+		if _, err := b.kc.CoreV1().Services(s.Namespace).Create(ctx, s, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reqs := crossRestoreRequests(t, b, rec)
+	// After the restore: b/backend is recreated at 10.96.1.11, and
+	// 10.96.1.10 now serves team-c/metrics.
+	unrelated := "10.96.1.10"
+	for _, req := range reqs {
+		for _, a := range req.HostAliases {
+			for _, n := range append(append([]string(nil), a.Names...), a.InClusterDomain...) {
+				if strings.HasPrefix(n, "backend.a") {
+					t.Errorf("%s: /etc/hosts pins %s to %s; once that VIP is reassigned, a fresh lookup reaches the unrelated Service at %s",
+						req.PlaceholderPodName, n, a.IP, unrelated)
+				}
+			}
+		}
+		// The known limit, pinned: no rule catches the captured VIP, so a
+		// cached one reaches a/backend, the source instance.
+		if got := natTo(req, "10.96.0.10"); got != "10.96.0.10" {
+			t.Errorf("%s: a rule sends the captured VIP to %s; the known limit changed, update NAMESPACE-CAPTURE-V2.md", req.PlaceholderPodName, got)
 		}
 	}
 }

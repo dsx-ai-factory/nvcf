@@ -398,23 +398,23 @@ is a group record: a ConfigMap naming every member's checkpoint
 3. A member whose new address collides with an old one is replaced
    (`criu_group.go` `replaceColliding`).
 4. A namespace capture restored into another namespace (namespace capture v2)
-   points the captured namespace's Service names at the new namespace's
-   before any member restores. A restored process keeps the names it built
-   from its namespace, and the captured instance still runs. The capture
+   maps the captured namespace's Services to the new namespace's before
+   any member restores. A restored process keeps the names it built from
+   its namespace, and the captured instance still runs. The capture
    records every Service of its namespace (`nscapture.RecordedServices`,
    record key `namespaceServices`; a record without it restores only into
-   its own namespace). The restore then writes the names
-   `<svc>.<captured ns>[.svc[.<domain>]]` into every restored pod's
-   `/etc/hosts`, pointing at the same-named Service:
-   - a Service with cluster addresses: at the counterpart's addresses, and
-     each captured address (both of a dual-stack Service) moves to the
+   its own namespace). For each same-named Service of the new namespace:
+   - a Service with cluster addresses: no `/etc/hosts` line (pinned, it
+     would outlive a recreated Service and reach whatever gets its
+     address); its name goes to cluster DNS. Each captured address (both of a dual-stack Service) moves to the
      counterpart's of its family in the inet address map, ahead of the
      single-backend alias. CRIU applies it once, to the sockets the
      capture had open; no NAT rule is installed for a Service's cluster
      address (`instanceNATRules`), since what holds it can change after
      the restore and a rule to one pod would pin a replicated Service;
-   - a headless Service: only at the restore's own pods that its
-     counterpart selects, the way names follow pods.
+   - a headless Service: its names `<svc>.<captured ns>[.svc[.<domain>]]`
+     go into every restored pod's `/etc/hosts`, at the restore's own pods
+     that its counterpart selects, the way names follow pods.
 
    The cluster domain is taken from the captured pod names or, failing
    that, from the restored pod's resolver search list; it is never
@@ -435,14 +435,13 @@ is a group record: a ConfigMap naming every member's checkpoint
      through the captured namespace's DNS record).
 
    Limits:
-   - a process that kept a captured cluster address with no socket open
-     to it reaches whatever holds that address when it connects;
+   - a process that uses a captured-namespace-qualified ClusterIP Service
+     name (through cluster DNS) or a cached cluster address reaches the
+     source instance while it lives, or whatever holds that address;
    - a Service created after the attempt's second read of the namespace,
      while the members still run, is not recorded; the capture reads the
      Services again after the dump, and a change (or a failed read) binds
      it to its namespace;
-   - a Service deleted and created again after the restore gets an address
-     the names do not follow.
    - a headless Service's names are the restore's own pods it selects at
      the restore; a pod it selects later (a scale-up, an endpoint added by
      hand) is not among them.

@@ -331,6 +331,36 @@ func (s *Sessions) FlipColdFrom(ctx context.Context, ns, from, why string) (bool
 	return flipped, err
 }
 
+// CreateCold opens namespace ns's session for record already cold, with
+// why, when it has none: a decision taken on a lookup that found no
+// session is fenced on the session's creation (one opened since, by
+// admission, keeps it). It reports whether this call created it, and the
+// created session's resource version (for DeleteIfUnchanged).
+func (s *Sessions) CreateCold(ctx context.Context, ns, record, why string) (bool, string, error) {
+	cm := s.newSessionCM(ns, record)
+	cm.Data["state"], cm.Data["reason"], cm.Data["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), cm.Data["createdAt"]
+	created, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	return true, created.ResourceVersion, nil
+}
+
+// DeleteIfUnchanged deletes namespace ns's session when it is still at
+// resource version rv: a session written since (a capture's Reset, an
+// admission's claim) is left as it is. Gone or changed is no error.
+func (s *Sessions) DeleteIfUnchanged(ctx context.Context, ns, rv string) error {
+	err := s.Client.CoreV1().ConfigMaps(s.Namespace).Delete(ctx, SessionName(ns),
+		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
+	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+		return nil
+	}
+	return err
+}
+
 // FlipColdIfExpired ends namespace ns's session as cold when, as it is at
 // the write, it is record's, created no earlier than since, pending or
 // restoring, and past its wait (ExpiredWhy). It returns why it flipped it,
