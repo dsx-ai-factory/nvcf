@@ -1919,18 +1919,19 @@ static void do_release(char *reply, size_t n, const char *args)
         return;
     }
     if (refuse_doomed(reply, n)) return;
+    /* A GIN or RMA plugin context or DEVX object: none is made while the
+     * process is quiesced, and one under way refused the "quiesce"; checked
+     * again before anything goes. First: it names what no release can take
+     * back, also after a "hold", which closes the launch gate only. */
+    if (gin_refuse(reply, n)) {
+        release_untouched = 1;
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     /* Both gates: the memory gate keeps out the driver calls made without
      * mu (see "Locking"); "hold" closes only the launch gate. */
     if (!gated || !__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) {
         snprintf(reply, n, "err not quiesced");
-        pthread_mutex_unlock(&mu);
-        return;
-    }
-    /* A GIN or RMA plugin context or DEVX object: none is made while the
-     * process is quiesced, and one under way refused the "quiesce"; checked
-     * again before anything goes. */
-    if (gin_refuse(reply, n)) {
-        release_untouched = 1;
         pthread_mutex_unlock(&mu);
         return;
     }
