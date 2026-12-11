@@ -215,7 +215,9 @@ func TestStreamChatCompletion_UsageOptIn_DecidesClientUsage(t *testing.T) {
 	}{
 		{"usage chunk dropped", nil, []string{content, usageOnly}, []string{contentNoUsage}},
 		{"running usage removed", nil, []string{running, usageOnly}, []string{contentNoUsage}},
-		{"extension members kept", nil, []string{content, usageExtension}, []string{contentNoUsage, extensionOnly}},
+		{"usage chunk with extension members dropped", nil, []string{content, usageExtension}, []string{contentNoUsage}},
+		{"extension chunk without usage kept", nil,
+			[]string{content, extensionOnly, usageOnly}, []string{contentNoUsage, extensionOnly}},
 		{"null usage chunk kept", nil, []string{content, nullUsage, usageOnly}, []string{contentNoUsage, emptyChoices}},
 		{"include_usage false", &models.ChatCompletionStreamOptions{IncludeUsage: ptr.To(false)},
 			[]string{content, usageOnly}, []string{contentNoUsage}},

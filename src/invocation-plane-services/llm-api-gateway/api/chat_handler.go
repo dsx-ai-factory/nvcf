@@ -456,24 +456,18 @@ func isUsageOnlyChunk(chunk *models.ChatCompletionChunk) bool {
 	return chunk.Usage != nil && len(chunk.Choices) == 0
 }
 
-// chatChunkEnvelopeFields carry no content of their own: a usage-only chunk
-// with no other members is not relayed to a client that did not opt in.
-var chatChunkEnvelopeFields = map[string]bool{
-	"id": true, "object": true, "created": true, "model": true,
-	"system_fingerprint": true, "service_tier": true, "choices": true,
-}
-
 // clientChatChunkPayload relays the upstream chunk bytes so fields the gateway
 // does not model reach the client. Model is rewritten, matching
 // setChunkResponseModel. With shouldHideUsage, usage is removed, and a nil
-// payload means the chunk carried nothing else and is not relayed.
+// payload means a usage-only chunk that is not relayed: a client that did not
+// opt in never received it, whatever other members the backend puts on it.
 func clientChatChunkPayload(event provider.StreamEvent, responseModel string, shouldHideUsage bool) ([]byte, error) {
+	if shouldHideUsage && isUsageOnlyChunk(event.Chunk) {
+		return nil, nil
+	}
 	if len(event.Raw) == 0 {
 		chunk := *event.Chunk
 		if shouldHideUsage {
-			if isUsageOnlyChunk(&chunk) {
-				return nil, nil
-			}
 			chunk.Usage = nil
 		}
 		payload, err := json.Marshal(chunk)
@@ -491,9 +485,6 @@ func clientChatChunkPayload(event provider.StreamEvent, responseModel string, sh
 		return nil, fmt.Errorf("decode chat chunk: %w", err)
 	}
 	if shouldHideUsage {
-		if isUsageOnlyChunk(event.Chunk) && hasOnlyEnvelopeFields(chunk) {
-			return nil, nil
-		}
 		delete(chunk, "usage")
 	}
 	if responseModel != "" {
@@ -549,15 +540,6 @@ func recordFirstTokenIfNeeded(
 		attribute.String("endpoint", endpoint),
 		telemetry.FunctionIDAttribute(functionID),
 	)
-}
-
-func hasOnlyEnvelopeFields(chunk map[string]json.RawMessage) bool {
-	for key := range chunk {
-		if key != "usage" && !chatChunkEnvelopeFields[key] {
-			return false
-		}
-	}
-	return true
 }
 
 func (h *OpenAIChatHandlers) finalizeStreamUsage(obs streamObservation, usage *models.ChatCompletionUsage) {
