@@ -69,6 +69,7 @@ go_test(
         "admission_test.go",
         "admitted_config_test.go",
         "cachedir_noshim_test.go",
+        "cachedir_own_env_test.go",
         "cachedir_test.go",
         "capture_hold_test.go",
         "criu_companion_test.go",

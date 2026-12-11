@@ -1221,8 +1221,8 @@ func TestModelVolume_EngineNGCDownload_LaterPodReadsCapturedVolume(t *testing.T)
 // A chart that points HF_HOME at the model directory (the nemoton-3-omni
 // dynamo chart) makes transformers write trust_remote_code modules into
 // $HF_HOME/modules, which is the read-only shared volume for every
-// reader. The webhook moves that cache next to the other per-pod caches;
-// a chart that set HF_MODULES_CACHE itself is left alone.
+// reader. The webhook moves that cache to the writable layer, outside
+// the cachedir the capture judges; a chart that set HF_MODULES_CACHE itself is left alone.
 func TestModelVolume_HFHomeOnLanding_ModulesCacheMovedOffVolume(t *testing.T) {
 	kc := fake.NewSimpleClientset()
 	m, _ := mvMutatorReader(t, modelvolume.ModeBlock, modelvolume.ReaderPVC, election.RoleFollower, kc)
@@ -1233,7 +1233,7 @@ func TestModelVolume_HFHomeOnLanding_ModulesCacheMovedOffVolume(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := viewMV(pod, patches)
-	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/cache/hf_modules" {
+	if v.env["HF_MODULES_CACHE"] != hfModulesCache {
 		t.Errorf("HF_MODULES_CACHE must leave the read-only landing, got %q (env %v)", v.env["HF_MODULES_CACHE"], v.env)
 	}
 	if v.env["HF_HOME"] != "" {
@@ -1297,7 +1297,7 @@ func TestModelVolume_DefaultHFCache_PinsHFHomeToLanding(t *testing.T) {
 	if !mounted {
 		t.Errorf("the model is not mounted at %s", modelid.NVSnapHFHome)
 	}
-	if v.env["HF_MODULES_CACHE"] != "/opt/nvsnap/cache/hf_modules" {
+	if v.env["HF_MODULES_CACHE"] != hfModulesCache {
 		t.Errorf("a pinned HF_HOME is on the read-only landing; HF_MODULES_CACHE must leave it, got %q", v.env["HF_MODULES_CACHE"])
 	}
 

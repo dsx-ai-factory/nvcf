@@ -776,10 +776,12 @@ func (m *Mutator) modelCacheEnvPatches(ctx context.Context, pod *corev1.Pod, mai
 	// HF_MODULES_CACHE, which defaults to $HF_HOME/modules. Charts that
 	// point HF_HOME at the model directory then write into the shared
 	// volume, which is read-only for every reader (GB300, 2026-09-30:
-	// "Read-only file system: /config/models/modules"). Keep that cache
-	// with the other per-pod caches unless the chart placed it itself.
+	// "Read-only file system: /config/models/modules"). Move that cache to
+	// the writable layer unless the chart placed it itself; never into the
+	// cachedir, where the capture refuses any env but a compile cache
+	// (CachedirJudge).
 	if (pinned || hfHomeUnderLanding(main, land)) && !hasEnv(main, "HF_MODULES_CACHE") {
-		patches = append(patches, appendEnv(m.MainContainer, corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: path.Join(root, "hf_modules")}))
+		patches = append(patches, appendEnv(m.MainContainer, corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: hfModulesCache}))
 	}
 	// The local cachedir the capture reads, and the per-key cache set
 	// that shares the compile caches between pods of one configuration.
@@ -793,11 +795,14 @@ func (m *Mutator) modelCacheEnvPatches(ctx context.Context, pod *corev1.Pod, mai
 	return m.cacheVolumePatches(ctx, pod, main, m.logger().WithFields(logrus.Fields{"pod": election.PodIdentity(pod), "model": uri}), patches)
 }
 
-// criuHFModulesCache is where transformers writes trust_remote_code module
-// sources under CRIU capture: the container's writable layer, which the
-// capture's rootfs diff carries to a restore. /tmp is writable by any user
-// in every engine image.
-const criuHFModulesCache = "/tmp/nvsnap/hf_modules"
+// hfModulesCache is where transformers writes trust_remote_code module
+// sources when the webhook moves them off a read-only model landing: the
+// container's writable layer, which a CRIU capture's rootfs diff carries
+// to a restore. It is not in the cachedir: the module sources are copied
+// from the model at each start, and no name but a compile cache may point
+// there (CachedirCompileDirs). /tmp is writable by any user in every
+// engine image.
+const hfModulesCache = "/tmp/nvsnap/hf_modules"
 
 // criuModelEnvPatches is modelCacheEnvPatches under CRIU capture. A CRIU
 // restore brings the process back with its compile caches, so they stay
@@ -820,7 +825,7 @@ func (m *Mutator) criuModelEnvPatches(main *corev1.Container, land modelid.Landi
 		patches = append(patches, appendEnv(m.MainContainer, corev1.EnvVar{Name: "HF_HOME", Value: land.Path}))
 	}
 	if moduleCache {
-		patches = append(patches, appendEnv(m.MainContainer, corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: criuHFModulesCache}))
+		patches = append(patches, appendEnv(m.MainContainer, corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: hfModulesCache}))
 	}
 	return patches
 }

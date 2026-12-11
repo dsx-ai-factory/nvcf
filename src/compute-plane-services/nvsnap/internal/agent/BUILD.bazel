@@ -203,6 +203,7 @@ go_test(
         "bundle_digest_test.go",
         "bundle_tools_test.go",
         "bundle_versions_test.go",
+        "cachedir_capture_followups_test.go",
         "capture_candidate_test.go",
         "capture_disk_test.go",
         "capture_hold_test.go",

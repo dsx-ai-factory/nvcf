@@ -995,8 +995,10 @@ func treeSignature(root string) (string, error) {
 func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
 	man, err := a.copyCachedirCapture(src, id, safe)
 	if err != nil {
-		// Nothing of a refused or failed capture stays on the node.
+		// Nothing of a refused or failed capture stays on the node, its
+		// ready marker first: a seeding pod never reads a capture going.
 		dir := filepath.Join(a.config.CheckpointDir, id)
+		_ = a.withdrawCachedirReady(id)
 		_ = os.RemoveAll(filepath.Join(dir, webhook.FallbackCaptureTree))
 		_ = os.Remove(filepath.Join(dir, "."+cachedirManifestFile+".tmp"))
 	}
@@ -1008,6 +1010,10 @@ func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedi
 func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
+	// The capture it replaces goes, its ready marker first.
+	if err := a.withdrawCachedirReady(id); err != nil {
+		return cachedirManifest{}, err
+	}
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
 	if err := os.RemoveAll(tree); err != nil {
 		return cachedirManifest{}, err
@@ -1021,7 +1027,7 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 	// was judged safe before it is what is copied.
 	before, err := treeState(src)
 	if err != nil {
-		return cachedirManifest{}, err
+		return cachedirManifest{}, vanishedIsChanged(err)
 	}
 	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
 	beforeCachedirWalk()
@@ -1072,7 +1078,7 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 		return nil
 	})
 	if err != nil {
-		return cachedirManifest{}, err
+		return cachedirManifest{}, vanishedIsChanged(err)
 	}
 	if after, serr := treeState(src); serr != nil || !maps.Equal(after, before) {
 		return cachedirManifest{}, errors.Join(errCachedirChanged, serr)
@@ -1111,6 +1117,7 @@ func treeState(root string) (map[string]entryState, error) {
 		if err != nil {
 			return err
 		}
+		onCachedirStateEntry(p)
 		info, err := d.Info()
 		if err != nil {
 			return err
@@ -1134,9 +1141,22 @@ func treeState(root string) (map[string]entryState, error) {
 // nothing is captured, and a later event tries again.
 var errCachedirChanged = errors.New("the cachedir changed while it was captured")
 
+// vanishedIsChanged makes err, when an entry it names no longer exists (the
+// engine deleted it while the tree was read), a tree that changed.
+func vanishedIsChanged(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(errCachedirChanged, err)
+	}
+	return err
+}
+
 // beforeCachedirWalk runs between the resolution of the denied paths and
 // the walk; a test hook.
 var beforeCachedirWalk = func() {}
+
+// onCachedirStateEntry runs as treeState reaches each entry, before it
+// reads the entry; a test hook.
+var onCachedirStateEntry = func(string) {}
 
 // cachedirProcRoot lists the node's processes; "" is the host's /proc
 // (/host/proc when the agent mounts it there). A variable for tests.
@@ -1443,6 +1463,14 @@ func completeCachedirCapture(dir string) error {
 // cachedirReadyDir is the per-capture directory a seeding pod mounts.
 func (a *Agent) cachedirReadyDir(id string) string {
 	return filepath.Join(a.config.CheckpointDir, webhook.FallbackReadySubdir, id)
+}
+
+// withdrawCachedirReady removes capture id's ready marker on this node.
+func (a *Agent) withdrawCachedirReady(id string) error {
+	if err := os.Remove(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 // markCachedirReady tells the pods seeded from capture id on this node

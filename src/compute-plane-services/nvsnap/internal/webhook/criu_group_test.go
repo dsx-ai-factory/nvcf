@@ -309,8 +309,8 @@ func TestCRIUGroupRestore_PlaceholderGetsTheLandingsEnvironment(t *testing.T) {
 			modules = e.Value
 		}
 	}
-	if modules != criuHFModulesCache {
-		t.Errorf("HF_MODULES_CACHE = %q, want %q off the read-only landing", modules, criuHFModulesCache)
+	if modules != hfModulesCache {
+		t.Errorf("HF_MODULES_CACHE = %q, want %q off the read-only landing", modules, hfModulesCache)
 	}
 }
 

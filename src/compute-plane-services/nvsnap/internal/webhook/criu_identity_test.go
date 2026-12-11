@@ -186,7 +186,7 @@ func TestCRIUModelEnvKeepsModulesOffTheLanding(t *testing.T) {
 	for _, e := range got.Spec.Containers[0].Env {
 		env[e.Name] = e.Value
 	}
-	if env["HF_HOME"] != modelid.DefaultHFHome || env["HF_MODULES_CACHE"] != criuHFModulesCache {
+	if env["HF_HOME"] != modelid.DefaultHFHome || env["HF_MODULES_CACHE"] != hfModulesCache {
 		t.Errorf("env %v", env)
 	}
 }
