@@ -447,9 +447,14 @@ spec:
             - name: host-proc
               mountPath: /host/proc
               readOnly: true
+            # HostToContainer: the GPU operator's driver pod mounts its
+            # root at /run/nvidia/driver each time it starts. Without
+            # propagation an agent started before a driver restart keeps
+            # the old, empty mount point: no nvidia-smi, no libcuda.
             - name: host-nvidia-run
               mountPath: /host/run/nvidia
               readOnly: true
+              mountPropagation: HostToContainer
             - name: host-usr
               mountPath: /host/usr
               readOnly: true
