@@ -2620,6 +2620,7 @@ static CUresult replace_alloc(int k)
         r = REAL(r_mem_create, "cuMemCreate")(&nh, l->size, &p, 0);
     }
     if (r != CUDA_SUCCESS) goto out;
+    rtn_new(nh);
     if ((r = CU(cuMemAddressReserve, &tmp, l->size, 0, 0, 0)) == CUDA_SUCCESS &&
         (r = REAL(r_map, "cuMemMap")(tmp, l->size, 0, nh, 0)) == CUDA_SUCCESS) {
         if ((r = REAL(r_set_access, "cuMemSetAccess")(tmp, l->size, &own, 1)) == CUDA_SUCCESS &&
@@ -4635,6 +4636,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
                 x->numa = -1;
             }
         }
+        if (r == CUDA_SUCCESS) rtn_new(nh);
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
             mapped = 1;
