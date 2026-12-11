@@ -185,10 +185,11 @@ It covers the stack combination in docs editions 1.0.2 and 1.0.3 and the
 required hostname-policy, NVCA and control-plane ordering. Older source stacks
 must complete their intermediate migration steps first.
 
-If the target stack includes API Keys 2.0.0 or later, follow
-[Upgrading API Keys](./api-keys-upgrade.md) before you apply `02-core`. It
-covers checking `NVCF_NCA_ID` and backing up Cassandra before the one-way
-upgrade.
+If the target stack includes API Keys 2.0.0 or later, complete
+"Before you upgrade" in [Upgrading API Keys](./api-keys-upgrade.md) before you
+apply `02-core`: check `NVCF_NCA_ID` and back up Cassandra. Do not run that
+guide's whole-stack sync. Use the staged procedure above, then complete the
+guide's checks after the upgrade.
 
 The commands below are for targeted fixes to individual services. A spot
 upgrade bypasses the stack's coordinated versions and migrations. Review the
