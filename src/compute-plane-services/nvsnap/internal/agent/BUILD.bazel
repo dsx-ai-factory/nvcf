@@ -379,6 +379,7 @@ go_test(
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_prometheus_client_model//go",
         "@com_github_sirupsen_logrus//:logrus",
+        "@com_github_sirupsen_logrus//hooks/test",
         "@com_github_vishvananda_netlink//:netlink",
         "@com_github_vishvananda_netns//:netns",
         "@io_k8s_api//apps/v1:apps",
