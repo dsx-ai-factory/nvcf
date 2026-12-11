@@ -144,8 +144,12 @@ that froze the instance (any other `reason`) is unchanged: every namespace falls
 
 Nothing is settled on an error. When the namespace's UID cannot be read for the configuration's record, or the
 refusal or one of its aliases cannot be written, the capture is left to be tried again (`captureGroup` returns retry) rather than its leader decided: an
-unwritten refusal would leave the configuration admitted for CRIU and not falling back. The retry finds a refusal
-already written and writes only what is missing. In the webhook, a namespace whose UID cannot be read is not taken
+unwritten refusal would leave the configuration admitted for CRIU and not falling back. An alias that already exists
+and cannot be read counts as unwritten: it may still lead a member's configuration to an older record. The retry
+finds a refusal already written and writes only what is missing. That includes a refusal whose write reply and
+readback were both lost. The retry finds the record refusing the namespace, with this agent's token on it, and
+observes it then (its `NvsnapCaptureRefused` event and refused-capture summary, once). The leader is not settled
+while the refusal's aliases are unwritten. In the webhook, a namespace whose UID cannot be read is not taken
 for another: it falls back on the record (the cachedir always serves).
 
 The refusal is of the namespace the preflight ran in: its UID is read before the preflight, and the refusal is written

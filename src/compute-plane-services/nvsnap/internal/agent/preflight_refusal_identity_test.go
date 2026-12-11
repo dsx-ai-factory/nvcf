@@ -474,3 +474,120 @@ func TestRefusalLostWriteReplyObservedOnce(t *testing.T) {
 		t.Errorf("%s events: %d, want 1", eventCaptureRefused, events)
 	}
 }
+
+// An alias that already exists, of an earlier instance (its companion's
+// configuration restoring from an older record), is read before it is
+// pointed at the refusal. A read that fails (its outcome unknown) is not
+// a written alias: the refusal is not recorded as done, so the caller
+// tries again, and the retry points the alias at the refusal. Taken as
+// written, the alias kept leading the companion's next pod to the older
+// record instead of falling back.
+func TestRefusalUnreadExistingAliasIsNotWritten(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	scope := fnScope(t, a)
+	uris := []string{"cache://cfg", "cache://kv"}
+	key := criuGroupKey(instanceConfigURIOf(uris), scope)
+	older := criuGroupKey(instanceConfigURIOf([]string{"cache://cfg-old", "cache://kv"}), scope)
+	aliasName := criuGroupConfigMapName(criuGroupKeyDriver("cache://kv", scope, 0))
+	if _, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: aliasName, Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}},
+		Data:       map[string]string{"state": criuGroupStateAlias, "alias": older, "slot": "1", "slots": "1"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	readFailed := false
+	cs.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.(k8stesting.GetAction).GetName() != aliasName || readFailed {
+			return false, nil, nil
+		}
+		readFailed = true
+		return true, nil, apierrors.NewServerTimeout(corev1.Resource("configmaps"), "get", 1)
+	})
+	log := logrus.NewEntry(logrus.New())
+	err := c.recordRefusal(ctx, key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", log)
+	if !readFailed {
+		t.Fatal("the existing alias was never read: the test proves nothing")
+	}
+	if err == nil {
+		t.Fatal("the refusal was recorded as done although its companion's alias could not be read")
+	}
+	if err := c.recordRefusal(ctx, key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", log); err != nil {
+		t.Fatalf("the retry did not write the alias: %v", err)
+	}
+	if d := getRecord(t, a, aliasName); d["alias"] != key {
+		t.Fatalf("the companion's alias still leads to %q, not the refusal %q: %v", d["alias"], key, d)
+	}
+	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://kv", 1, ""); !ok || fb.Reason != criuGroupStateFailed {
+		t.Errorf("the companion's configuration does not fall back: %+v %v", fb, ok)
+	}
+}
+
+// A refusal whose write committed with its reply lost, and whose readback
+// failed too, leaves its outcome unknown: the capture is tried again. The
+// retry finds the record settled (it refuses the namespace) and must still
+// observe the refusal this agent wrote, once: its NvsnapCaptureRefused event
+// and refused-capture summary. Settled without it, both were lost.
+func TestRefusalLostWriteReplyAndReadbackObservedOnce(t *testing.T) {
+	b := newRefusalBed(t, pfrOld)
+	ctx := context.Background()
+	scope, err := b.a.criuGroupScope(ctx, pfrOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	lg := logrus.New()
+	lg.SetOutput(&logs)
+	b.a.log = lg
+	rec := k8sevents.NewFakeRecorder(16)
+	b.a.events = rec
+	leader := b.newLeader(pfrOld)
+	name := criuGroupConfigMapName(criuGroupKeyDriver(criuURI(leader), scope, b.a.keyDriver(ctx)))
+	dropped, readFailed := false, false
+	b.cs.PrependReactor("create", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		cm, ok := act.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		if !ok || cm.Name != name || dropped {
+			return false, nil, nil
+		}
+		dropped = true
+		committed := cm.DeepCopy()
+		committed.Namespace = act.GetNamespace()
+		if err := b.cs.Tracker().Create(corev1.SchemeGroupVersion.WithResource("configmaps"), committed, committed.Namespace); err != nil {
+			t.Errorf("committing the record: %v", err)
+		}
+		return true, nil, apierrors.NewServerTimeout(corev1.Resource("configmaps"), "create", 1)
+	})
+	b.cs.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		// The readback right after the lost reply fails too.
+		if !dropped || readFailed || act.(k8stesting.GetAction).GetName() != name {
+			return false, nil, nil
+		}
+		readFailed = true
+		return true, nil, apierrors.NewServerTimeout(corev1.Resource("configmaps"), "get", 1)
+	})
+	settled := b.deliver(leader)
+	if !dropped || !readFailed {
+		t.Fatalf("the reply was dropped %v, the readback failed %v: the test proves nothing", dropped, readFailed)
+	}
+	if settled {
+		t.Fatal("a refusal whose write and readback both failed was settled")
+	}
+	if !b.deliver(leader) {
+		t.Fatal("the retried capture was not settled")
+	}
+	if !b.fallsBack(pfrOld) {
+		t.Error("the committed refusal does not make the namespace fall back")
+	}
+	if got := strings.Count(logs.String(), "outcome="+metrics.CaptureRefused); got != 1 {
+		t.Errorf("refused-capture summaries: %d, want 1\n%s", got, logs.String())
+	}
+	events := 0
+	for len(rec.Events) > 0 {
+		if strings.Contains(<-rec.Events, eventCaptureRefused) {
+			events++
+		}
+	}
+	if events != 1 {
+		t.Errorf("%s events: %d, want 1", eventCaptureRefused, events)
+	}
+}

@@ -657,7 +657,9 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 				c.a.log.WithError(rerr).WithField("pod", pod.Namespace+"/"+pod.Name).Info("CRIU group capture: cannot read the namespace for the record's refusal; tried again")
 				return true // tried again on the pod's next event
 			}
-			if !again && prev.Data["state"] != criuGroupStateAlias &&
+			// Not a refusal this agent wrote whose write it never
+			// confirmed: captureGroup finishes it (observes it once).
+			if !again && prev.Data["state"] != criuGroupStateAlias && c.unconfirmedRefusal(base, prev.Data) == "" &&
 				(!replaceableRecord(prev.Data, time.Now()) || len(processConfigChanged(prev.Data, []*corev1.Pod{pod}, 1, nil)) == 0) {
 				return false
 			}
@@ -896,7 +898,23 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 			log.WithFields(logrus.Fields{"state": prev.Data["state"], "changed": changed[0]}).
 				Info("CRIU group capture: the configuration's record is of another process configuration, which no pod of this one restores from; capturing again")
 		} else {
-			c.writeGroupAliases(ctx, key, scope, drv, uris, len(ranks), log)
+			if uid := c.unconfirmedRefusal(key, prev.Data); uid != "" {
+				// A refusal this agent wrote, its write's reply and its
+				// readback both lost: finished as any retry of it
+				// (recordRefusal), so it is observed once, its event and
+				// summary included, rather than settled unobserved.
+				if rerr := c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, uid, prev.Data["reason"], log); rerr != nil {
+					log.WithError(rerr).Warn("CRIU group capture: cannot finish recording the preflight's refusal; tried again")
+					return true
+				}
+			}
+			if aerr := c.groupAliases(ctx, key, scope, drv, uris, len(ranks), log); aerr != nil && isRefusal(prev.Data) {
+				// A refusal's alias not known written may still lead a
+				// member's configuration to an older record, which
+				// restores where the refusal says fall back: tried again,
+				// as a refusal write that failed is (recordRefusal).
+				return true
+			}
 			log.WithFields(logrus.Fields{"state": prev.Data["state"], "captures": prev.Data["captures"], "source": prev.Data["source"]}).
 				Info("CRIU group capture: skipped; the configuration's record says it is captured, being captured, or out of attempts")
 			return false
@@ -1359,13 +1377,19 @@ func (c *criuAutoRestorer) groupAliases(ctx context.Context, key, scope string, 
 		}
 		_, err := cms.Create(ctx, alias, metav1.CreateOptions{})
 		if apierrors.IsAlreadyExists(err) {
+			// An alias already there may lead elsewhere (an earlier
+			// instance's record): unread, it is not written.
 			prev, gerr := cms.Get(ctx, alias.Name, metav1.GetOptions{})
-			if gerr != nil || prev.Data["state"] != criuGroupStateAlias ||
-				(prev.Data["alias"] == key && prev.Data["slot"] == data["slot"] && prev.Data["slots"] == data["slots"]) {
+			switch {
+			case gerr != nil:
+				err = gerr
+			case prev.Data["state"] != criuGroupStateAlias ||
+				(prev.Data["alias"] == key && prev.Data["slot"] == data["slot"] && prev.Data["slots"] == data["slots"]):
 				continue
+			default:
+				prev.Data = data
+				_, err = cms.Update(ctx, prev, metav1.UpdateOptions{})
 			}
-			prev.Data = data
-			_, err = cms.Update(ctx, prev, metav1.UpdateOptions{})
 		}
 		if err != nil {
 			errs = append(errs, err)
@@ -1722,6 +1746,26 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 		c.observeRefusal(ctx, key, leader, ranks, why, log)
 	}
 	return c.groupAliases(ctx, key, scope, drv, uris, ranks, log)
+}
+
+// unconfirmedRefusal is the namespace UID of a refusal in record d of key
+// that this agent wrote and has not observed (recordRefusal's token still
+// pending): its write's outcome was unknown when it was tried. "" when
+// there is none.
+func (c *criuAutoRestorer) unconfirmedRefusal(key string, d map[string]string) string {
+	if !isRefusal(d) {
+		return ""
+	}
+	for k, v := range d {
+		uid, ok := strings.CutPrefix(k, refusalKeyPrefix)
+		if !ok || uid == "" {
+			continue
+		}
+		if t, ok := c.attempted.Load("refusal/" + key + "/" + uid); ok && t == v {
+			return uid
+		}
+	}
+	return ""
 }
 
 // updateGroupRecord applies change to the group record of key; change
