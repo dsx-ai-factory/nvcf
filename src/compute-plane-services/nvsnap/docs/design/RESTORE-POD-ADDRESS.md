@@ -142,7 +142,10 @@ kubelet rewrites the file whenever a container of the pod starts, which drops th
 (`runHostAliasKeeper`) checks the file every `hostAliasKeepInterval` (1 s) and appends the block again. That is how
 often it checks, not a bound on how long a lookup can miss the names: a check can fail, and a resolver may cache the
 file (Go's for up to 5 s). The keeper's records (`hostAliasRecords`) are recovery
-records: an agent restarted after a data root change, forward or back, takes up the keeping.
+records: an agent restarted after a data root change, forward or back, takes up the keeping. Every read and append goes through
+one handle on `/proc/<pid>`, opened first and proven to be the placeholder by its start time (`openPlaceholderEtc`): a
+pid another process takes later cannot redirect a write into that process's `/etc/hosts`. A placeholder that cannot be
+proven is treated as gone, nothing is written, and the keeping ends.
 
 The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file

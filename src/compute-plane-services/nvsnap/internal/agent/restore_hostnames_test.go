@@ -6,7 +6,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"os"
@@ -159,17 +163,10 @@ func TestWithHostAliases_KeepsKubeletsLinesAndReplacesItsOwnBlock(t *testing.T) 
 
 func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	base := t.TempDir()
-	dir := filepath.Join(base, "7", "root", "etc")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	p := filepath.Join(dir, "hosts")
-	if err := os.WriteFile(p, []byte(kubeletHosts), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	p := fakeHostsProc(t, base, 7, kubeletHosts, 1)
 	before, _ := os.Stat(p)
 	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0.dsv-0.old.svc.cluster.local"}}}
-	if err := ensureHostAliases(base, 7, aliases); err != nil {
+	if _, err := ensureHostAliases(base, 7, 0, aliases); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.Stat(p)
@@ -180,7 +177,7 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	if !strings.Contains(string(b), "10.0.0.9\tldr-0.dsv-0.old.svc.cluster.local") {
 		t.Errorf("not written:\n%s", b)
 	}
-	if err := ensureHostAliases(base, 8, aliases); err == nil {
+	if _, err := ensureHostAliases(base, 8, 0, aliases); err == nil {
 		t.Error("missing placeholder hosts file: no error (the restore must fail, not run with stale names)")
 	}
 	if err := (&Agent{}).pointRestoredHostNames(base, 8, nil, quietFabricLog()); err != nil {
@@ -238,7 +235,7 @@ func TestHostsFileReads_AreBounded(t *testing.T) {
 		t.Errorf("4 MiB hosts file: names %v, want an error", got)
 	}
 	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}
-	if err := ensureHostAliases(base, 42, aliases); err == nil {
+	if _, err := ensureHostAliases(base, 42, 0, aliases); err == nil {
 		t.Error("4 MiB hosts file: restore wrote it, want an error")
 	}
 	if b, _ := os.ReadFile(p); string(b) != huge {
@@ -260,7 +257,7 @@ func TestHostsFile_LongLineNeitherTruncatesNorHidesNames(t *testing.T) {
 	}
 	base := t.TempDir()
 	p := fakeHostsProc(t, base, 42, hosts, 1)
-	if err := ensureHostAliases(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err != nil {
+	if _, err := ensureHostAliases(base, 42, 0, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(p)
@@ -495,7 +492,7 @@ func TestEnsureHostAliases_RetriesARewriteAndRefusesAnotherFile(t *testing.T) {
 		}
 	}})
 	t.Cleanup(func() { testHostsHooks.Store(nil) })
-	err := ensureHostAliases(base, 42, aliases)
+	_, err := ensureHostAliases(base, 42, 0, aliases)
 	testHostsHooks.Store(nil)
 	if len(reads) < 2 || reads[0] != 0 {
 		t.Fatalf("reads %v: want an empty read, then another", reads)
@@ -508,7 +505,7 @@ func TestEnsureHostAliases_RetriesARewriteAndRefusesAnotherFile(t *testing.T) {
 	if err := os.WriteFile(p, []byte(other), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureHostAliases(base, 42, aliases); err == nil {
+	if _, err := ensureHostAliases(base, 42, 0, aliases); err == nil {
 		t.Error("a file without kubelet's header written on")
 	}
 	if b, _ := os.ReadFile(p); string(b) != other {
@@ -752,7 +749,7 @@ func TestEnsureHostAliases_KeepsALineAddedBeforeTheWrite(t *testing.T) {
 		_ = f.Close()
 	}})
 	t.Cleanup(func() { testHostsHooks.Store(nil) })
-	if err := ensureHostAliases(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}); err != nil {
+	if _, err := ensureHostAliases(base, 42, 0, []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(p)
@@ -773,7 +770,7 @@ func TestEnsureHostAliases_RefusesToRewriteADifferentBlock(t *testing.T) {
 	base := t.TempDir()
 	cur := kubeletHosts + hostsBlockBegin + "\n10.0.0.8\tldr-0\n" + hostsBlockEnd + "\n10.9.9.9 after\n"
 	p := fakeHostsProc(t, base, 42, cur, 1)
-	if err := ensureHostAliases(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}); err == nil {
+	if _, err := ensureHostAliases(base, 42, 0, []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}); err == nil {
 		t.Error("a different block rewritten, want a refusal")
 	}
 	if b, _ := os.ReadFile(p); string(b) != cur {
@@ -920,7 +917,7 @@ func TestEnsureHostAliases_RepairsABlockKubeletsRewriteCut(t *testing.T) {
 			}})
 		t.Cleanup(func() { testHostsHooks.Store(nil) })
 		// The same call reads the cut back and repairs it.
-		if err := ensureHostAliases(base, 77, aliases); err != nil {
+		if _, err := ensureHostAliases(base, 77, 0, aliases); err != nil {
 			t.Fatalf("the call around the cut: %v", err)
 		}
 		testHostsHooks.Store(nil)
@@ -931,7 +928,7 @@ func TestEnsureHostAliases_RepairsABlockKubeletsRewriteCut(t *testing.T) {
 		base := t.TempDir()
 		cut := kubeletHosts + string(block[len(kubeletHosts):])
 		p := fakeHostsProc(t, base, 78, cut, 1)
-		if err := ensureHostAliases(base, 78, aliases); err != nil {
+		if _, err := ensureHostAliases(base, 78, 0, aliases); err != nil {
 			t.Fatalf("one tick: %v", err)
 		}
 		check(t, p)
@@ -945,7 +942,7 @@ func TestEnsureHostAliases_RefusesACutThatMisnamesAPeer(t *testing.T) {
 	base := t.TempDir()
 	cut := kubeletHosts + "0.1.0.10\tldr-0\n" + hostsBlockEnd + "\n"
 	p := fakeHostsProc(t, base, 79, cut, 1)
-	err := ensureHostAliases(base, 79, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}})
+	_, err := ensureHostAliases(base, 79, 0, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}})
 	if err == nil || !strings.Contains(err.Error(), "ldr-0") {
 		t.Errorf("a misnamed peer: %v, want an error naming ldr-0", err)
 	}
@@ -980,7 +977,7 @@ func TestEnsureHostAliases_BlockStartsOnItsOwnLineAfterAnUnterminatedAddition(t 
 	}})
 	t.Cleanup(func() { testHostsHooks.Store(nil) })
 	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}
-	if err := ensureHostAliases(base, 80, aliases); err != nil {
+	if _, err := ensureHostAliases(base, 80, 0, aliases); err != nil {
 		t.Fatal(err)
 	}
 	testHostsHooks.Store(nil)
@@ -1031,10 +1028,99 @@ func TestEnsureHostAliases_SeparatorWithinTheReadBound(t *testing.T) {
 	}
 	base := t.TempDir()
 	p := fakeHostsProc(t, base, 81, hosts, 1)
-	if err := ensureHostAliases(base, 81, aliases); err == nil {
+	if _, err := ensureHostAliases(base, 81, 0, aliases); err == nil {
 		t.Error("an append past the read bound: no error")
 	}
 	if b, _ := os.ReadFile(p); string(b) != hosts {
 		t.Errorf("file changed (%d bytes)", len(b))
+	}
+}
+
+// The placeholder's pid is taken by another process between the restore's
+// check of it and its write: the block goes to the placeholder's file or
+// nowhere, never into the other process's /etc/hosts.
+func TestPointRestoredHostNames_PidTakenBeforeTheWriteLeavesTheOtherFileAlone(t *testing.T) {
+	base := t.TempDir()
+	old := fakeHostsProc(t, base, 4343, kubeletHosts, 777)
+	a := hostNamesTestAgent(t, base, 4343)
+	other := kubeletHosts + "10.5.5.5\tsomeone-else\n"
+	swapped := false
+	testHostsHooks.Store(&hostsHooks{pid: 4343, read: func([]byte) {
+		if swapped {
+			return
+		}
+		swapped = true
+		// The placeholder ends; pid 4343 now belongs to another pod's
+		// container, started later, with its own kubelet file.
+		if err := os.Rename(filepath.Join(base, "4343"), filepath.Join(base, "4343-ended")); err != nil {
+			t.Error(err)
+		}
+		fakeHostsProc(t, base, 4343, other, 999)
+	}})
+	t.Cleanup(func() { testHostsHooks.Store(nil); setFakeStart(t, base, 4343, 1000) })
+	_ = a.pointRestoredHostNames(base, 4343, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}, quietFabricLog())
+	testHostsHooks.Store(nil)
+	if b, _ := os.ReadFile(filepath.Join(base, "4343", "root", "etc", "hosts")); string(b) != other {
+		t.Errorf("another process's /etc/hosts was written:\n%s", b)
+	}
+	_ = old
+}
+
+// The keeper proves the placeholder at each check: a pid another process
+// holds (another start time) is the placeholder gone; nothing is written,
+// and ensureHostAliases says so.
+func TestEnsureHostAliases_AnotherProcessUnderThePidIsGone(t *testing.T) {
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4444, kubeletHosts, 999)
+	_, err := ensureHostAliases(base, 4444, 777, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}})
+	if !errors.Is(err, errPlaceholderGone) {
+		t.Errorf("another process under the pid: %v, want errPlaceholderGone", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != kubeletHosts {
+		t.Errorf("written:\n%s", b)
+	}
+}
+
+// The startup wiring: Run's recovery (recoverAtStart) takes up the keeping
+// of a placeholder an earlier run of the agent recorded, and Run calls it.
+func TestRecoverAtStart_TakesUpHostAliasKeeping(t *testing.T) {
+	old := hostAliasKeepInterval
+	hostAliasKeepInterval = 10 * time.Millisecond
+	t.Cleanup(func() { hostAliasKeepInterval = old })
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4545, kubeletHosts, 777)
+	t.Cleanup(func() { setFakeStart(t, base, 4545, 778) })
+	a := hostNamesTestAgent(t, base, 4545)
+	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4545, Start: 777, Aliases: []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	a.recoverAtStart(ctx)
+	waitHostsCond(t, func() bool {
+		b, _ := os.ReadFile(p)
+		return strings.Contains(string(b), "10.1.0.10\tldr-0\n")
+	}, "names kept after the agent's start")
+
+	fset := token.NewFileSet()
+	af, err := parser.ParseFile(fset, "agent.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := false
+	for _, d := range af.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "Run" && fn.Recv != nil {
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if c, ok := n.(*ast.CallExpr); ok {
+					if s, ok := c.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "recoverAtStart" {
+						calls = true
+					}
+				}
+				return true
+			})
+		}
+	}
+	if !calls {
+		t.Error("Agent.Run does not call recoverAtStart")
 	}
 }

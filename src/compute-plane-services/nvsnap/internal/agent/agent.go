@@ -642,12 +642,9 @@ func New(cfg Config) (*Agent, error) {
 	return agent, nil
 }
 
-// Run starts the agent
-func (a *Agent) Run(ctx context.Context) error {
-	metrics.RegisterAgent()
-	// Every agent exports nvsnap_build_info, whatever its capture method,
-	// so a missing series means an agent is not scraped.
-	a.publishBuildInfo()
+// recoverAtStart takes up what an earlier run of the agent left in
+// progress (recoveryRecords).
+func (a *Agent) recoverAtStart(ctx context.Context) {
 	// A capture this agent was holding pods for ended with its last run.
 	a.recoverPodHolds(a.log.WithField("subsys", "pod-hold"))
 	// Restored names kubelet may drop from a placeholder's /etc/hosts are
@@ -655,6 +652,15 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.recoverHostAliasKeepers(hostNamesProcBase(), a.log.WithField("subsys", "host-aliases"))
 	// So did a dump it was running: replace what it may have left stopped.
 	go a.recoverInterruptedSources(ctx, a.log.WithField("subsys", "capture-marker"))
+}
+
+// Run starts the agent
+func (a *Agent) Run(ctx context.Context) error {
+	metrics.RegisterAgent()
+	// Every agent exports nvsnap_build_info, whatever its capture method,
+	// so a missing series means an agent is not scraped.
+	a.publishBuildInfo()
+	a.recoverAtStart(ctx)
 
 	// OpenTelemetry. No-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset,
 	// so prod clusters without Jaeger pay zero overhead.

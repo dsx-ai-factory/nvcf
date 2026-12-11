@@ -38,9 +38,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -52,6 +54,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sys/unix"
 )
 
 // hostNamesProcBase is the /proc the capture and the restore read the
@@ -123,18 +126,69 @@ func readHostsFile(procBase string, pid int) ([]byte, error) {
 	return d.readFile("hosts", maxHostsBytes)
 }
 
-// appendHostsFile appends b to the /etc/hosts of process pid, in place:
-// the file is kubelet's, bind-mounted into the container, so it keeps its
-// inode. It never truncates and never writes over a byte already there, so
-// a line another writer added at any time stays. Confined to the process's
-// root; a name that is not a regular file is refused without blocking on
-// it.
-func appendHostsFile(procBase string, pid int, b []byte) error {
-	d, err := openWorkloadDir(procBase, pid, "/etc")
+// errPlaceholderGone is a placeholder process that is not running any
+// more (its pid free, or another process's): nothing of it is written.
+var errPlaceholderGone = errors.New("the placeholder process is gone")
+
+// openPlaceholderEtc opens the /etc of placeholder process pid, proven to
+// be the process that started at start (0: whichever runs now), and
+// returns that start. The proof and every later access go through one
+// handle on /proc/<pid> opened first: the kernel binds it to that process,
+// so once its start time matches, the root opened through it is that
+// process's, and a pid taken by another process later cannot redirect a
+// read or a write (lookups through the handle of an ended process fail).
+// A process that cannot be proven to be the placeholder is
+// errPlaceholderGone: nothing is written.
+func openPlaceholderEtc(procBase string, pid int, start uint64) (*confinedDir, uint64, error) {
+	procDir := path.Join(procBase, strconv.Itoa(pid))
+	pd, err := os.Open(procDir)
 	if err != nil {
-		return err
+		return nil, 0, fmt.Errorf("%s: %w: %w", procDir, errPlaceholderGone, err)
 	}
-	defer func() { _ = d.Close() }()
+	defer func() { _ = pd.Close() }()
+	pfd := int(pd.Fd())
+	sfd, err := unix.Openat(pfd, "stat", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s/stat: %w: %w", procDir, errPlaceholderGone, err)
+	}
+	sf := os.NewFile(uintptr(sfd), procDir+"/stat")
+	b, err := io.ReadAll(io.LimitReader(sf, 4096))
+	_ = sf.Close()
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s/stat: %w: %w", procDir, errPlaceholderGone, err)
+	}
+	st, err := parseProcStat(b, procDir+"/stat")
+	if err != nil {
+		return nil, 0, err
+	}
+	if (start != 0 && st.start != start) || (st.state == 'Z' || st.state == 'X') && st.threads <= 1 {
+		return nil, 0, fmt.Errorf("%s: %w (started at %d, want %d, state %c)", procDir, errPlaceholderGone, st.start, start, st.state)
+	}
+	rfd, err := unix.Openat(pfd, "root", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%s/root: %w: %w", procDir, errPlaceholderGone, err)
+	}
+	defer func() { _ = unix.Close(rfd) }()
+	// os.Root takes a path: the agent's own fd of that root names it.
+	top, err := os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", rfd))
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = top.Close() }()
+	etc, err := top.OpenRoot("etc")
+	if err != nil {
+		return nil, 0, err
+	}
+	return &confinedDir{root: etc, host: procDir + "/root/etc"}, st.start, nil
+}
+
+// appendHosts appends b to the hosts file of etc (a placeholder's /etc,
+// openPlaceholderEtc), in place: the file is kubelet's, bind-mounted into
+// the container, so it keeps its inode. It never truncates and never
+// writes over a byte already there, so a line another writer added at any
+// time stays. A name that is not a regular file is refused without
+// blocking on it.
+func appendHosts(d *confinedDir, b []byte) error {
 	f, err := d.root.OpenFile("hosts", os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return err
@@ -433,14 +487,28 @@ var errHostsChanging = errors.New("being rewritten")
 // a cut block stays (it is not the restore's to remove); one that names a
 // restored name with another address is a collision: reported, never
 // written over. A collision (withHostAliases) writes nothing.
-func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
+//
+// The placeholder is the process pid that started at start (0: whichever
+// runs now); every read and the append go through one handle proven to be
+// it (openPlaceholderEtc), and the start it had is returned. One that is
+// not running any more is errPlaceholderGone, with nothing written.
+func ensureHostAliases(procBase string, pid int, start uint64, aliases []hostAlias) (uint64, error) {
 	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
+	etc, start, err := openPlaceholderEtc(procBase, pid, start)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = etc.Close() }()
+	return start, ensureHostAliasesIn(etc, p, pid, aliases)
+}
+
+func ensureHostAliasesIn(etc *confinedDir, p string, pid int, aliases []hostAlias) error {
 	var n int
 	for i := 0; i < kubeletHostsReadTries; i++ {
 		if i > 0 {
 			time.Sleep(20 * time.Millisecond)
 		}
-		cur, err := readHostsFile(procBase, pid)
+		cur, err := etc.readFile("hosts", maxHostsBytes)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", p, err)
 		}
@@ -473,7 +541,7 @@ func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 		if len(cur)+len(suffix) > maxHostsBytes {
 			return fmt.Errorf("%s: with the restore's names: over %d bytes", p, maxHostsBytes)
 		}
-		if err := appendHostsFile(procBase, pid, suffix); err != nil {
+		if err := appendHosts(etc, suffix); err != nil {
 			return fmt.Errorf("write %s: %w", p, err)
 		}
 		if h := testHostsHooks.Load(); h != nil && h.pid == pid && h.afterWrite != nil {
@@ -483,7 +551,7 @@ func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 		// before it, its write at offset 0 after) leaves the file empty
 		// but for the block, or kubelet's lines and the block's tail.
 		// Either is repaired from a fresh read, by appending again.
-		now, err := readHostsFile(procBase, pid)
+		now, err := etc.readFile("hosts", maxHostsBytes)
 		if err != nil {
 			return fmt.Errorf("read back %s: %w", p, err)
 		}
@@ -541,12 +609,9 @@ func (a *Agent) pointRestoredHostNames(procBase string, pid int, aliases []hostA
 	if len(aliases) == 0 {
 		return nil
 	}
-	if err := ensureHostAliases(procBase, pid, aliases); err != nil {
-		return err
-	}
-	start, err := procStartTime(procBase, pid)
+	start, err := ensureHostAliases(procBase, pid, 0, aliases)
 	if err != nil {
-		return fmt.Errorf("keep the names in the placeholder's /etc/hosts: pid %d: %w", pid, err)
+		return err
 	}
 	rec := hostAliasRecord{PID: pid, Start: start, Aliases: aliases}
 	if err := a.writeHostAliasRecord(rec); err != nil {
@@ -614,7 +679,13 @@ func (a *Agent) runHostAliasKeeper(procBase string, pid int, start uint64, key s
 		k.mu.Lock()
 		rec := *k.running[key]
 		k.mu.Unlock()
-		err := ensureHostAliases(procBase, pid, rec.Aliases)
+		_, err := ensureHostAliases(procBase, pid, start, rec.Aliases)
+		if errors.Is(err, errPlaceholderGone) {
+			// Not proven to be the placeholder: nothing written, and the
+			// keeping ends.
+			log.WithError(err).Info("restore: the placeholder is gone; no longer keeping its names")
+			return
+		}
 		switch {
 		case err != nil && !failing:
 			// Logged once per failing spell; the next tick tries again.

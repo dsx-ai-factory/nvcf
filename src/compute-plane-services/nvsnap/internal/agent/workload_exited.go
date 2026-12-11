@@ -58,18 +58,24 @@ func readProcStat(procBase string, pid int) (procStat, error) {
 	if err != nil {
 		return procStat{}, err
 	}
+	return parseProcStat(b, fmt.Sprintf("%s/%d/stat", procBase, pid))
+}
+
+// parseProcStat parses the content of a /proc/<pid>/stat read from where.
+func parseProcStat(b []byte, where string) (procStat, error) {
+	var err error
 	// The command name, in parentheses, may hold spaces and parentheses:
 	// the fields that follow start after its last ')'.
 	s := string(b)
 	i := strings.LastIndexByte(s, ')')
 	if i < 0 {
-		return procStat{}, fmt.Errorf("%s/%d/stat: no command name", procBase, pid)
+		return procStat{}, fmt.Errorf("%s: no command name", where)
 	}
 	f := strings.Fields(s[i+1:])
 	// Fields 1 and 2 are the pid and the name: field 3 is f[0].
 	const stateField, threadsField, startTimeField = 0, 20 - 3, 22 - 3
 	if len(f) <= startTimeField {
-		return procStat{}, fmt.Errorf("%s/%d/stat: %d fields after the name", procBase, pid, len(f))
+		return procStat{}, fmt.Errorf("%s: %d fields after the name", where, len(f))
 	}
 	var st procStat
 	st.state = f[stateField][0]
