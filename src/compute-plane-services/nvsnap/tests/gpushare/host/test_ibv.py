@@ -2109,11 +2109,12 @@ class Ibv(unittest.TestCase):
         root = tempfile.mkdtemp(dir=self.tmp)
         for name, pci in (("fake0", "1a"), ("fake1", "2a"), ("nicB", "3a"), ("nicA", "4a"), ("nicC", "5a")):
             os.mkdir(os.path.join(root, name))
-            if name != self.no_pci:
+            if name != self.no_pci and name not in self.no_pci_set:
                 os.symlink("../../../0000:%s:00.1" % pci, os.path.join(root, name, "device"))
         return root
 
     no_pci = None  # a NIC whose sysfs "device" link is missing
+    no_pci_set = ()  # NICs whose links are all missing
 
     def app(self, pod):
         return subprocess.run([os.path.join(self.tmp, "app"), os.path.join(self.tmp, "libnvsnap_ibv.so"), pod],
@@ -2144,6 +2145,21 @@ class Ibv(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("restore: err RDMA device fake0 is not here, and the PCI order of this process's devices is not "
                       "known (sysfs gave some an address and not others): cannot match it by position", p.stdout)
+
+    def test_restore_ordered_by_name_after_a_release_ordered_by_pci_fails(self):
+        # Review: the release ordered fake0 and fake1 by PCI address; none
+        # of the replacement NICs has one, so their order here is by name
+        # (nicA, nicB). The two orders are not comparable: matching by
+        # position would put fake0 on nicA, whatever NIC that is. Before,
+        # both counted as "known" and the restore went on.
+        self.no_pci_set = ("nicA", "nicB")
+        try:
+            p = self.app("renamed")
+        finally:
+            self.no_pci_set = ()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device fake0 is not here, and this process's devices are ordered by name "
+                      "where the checkpoint's were ordered by PCI address: cannot match it by position", p.stdout)
 
     def test_retried_restore_keeps_the_mapping_by_position(self):
         # fake0 is gone: fake0 -> fake1 and fake1 -> nicC by position. The

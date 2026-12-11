@@ -578,7 +578,12 @@ between attempts). A process with fewer devices than at `release` cannot restore
 one past the end. When sysfs gives some devices a PCI address and not
 others (at `release` or at `load`), their order is unknown, and a device
 that is not there by name fails the restore. With no address for any
-device, the order is by name. A queue pair's source GID is matched by address family and
+device, the order is by name. The basis (PCI address or name) is
+recorded at `release`, and positions are compared only on the same
+basis: a restore whose devices are ordered by the other one fails
+(`err RDMA device X is not here, and this process's devices are ordered
+by name where the checkpoint's were ordered by PCI address`; `cap_basis`
+and `reopen_name` in `nvsnap_ibv.c`), and the pod starts cold. A queue pair's source GID is matched by address family and
 GID type (IB, RoCE v1 or RoCE v2), which the library records when NCCL
 reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,

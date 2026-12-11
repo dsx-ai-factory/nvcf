@@ -502,7 +502,7 @@ static int gid_type(struct vctx *c, uint8_t port, int index)
 #define NVSNAP_IBV_MAX_DEVS 64
 struct devname { char pci[256], name[IBV_SYSFS_NAME_MAX]; };
 static struct devname cap_devs[NVSNAP_IBV_MAX_DEVS];  /* at the last release */
-static int n_cap_devs, cap_order_known;
+static int n_cap_devs, cap_basis;  /* dev_order's basis at that release */
 /* An attempt of this restore matched devices by position: every retry does
  * too, until the next release (a device back by then changes nothing). */
 static int by_pos_kept;
@@ -514,10 +514,13 @@ static int devname_cmp(const void *a, const void *b)
     return r ? r : strcmp(x->name, y->name);
 }
 
-/* *known: 0 when some devices have a PCI address and others not (a sysfs
- * read failed): their order is then not the NICs' order, and no device may
- * be matched by position. */
-static int dev_order(struct ibv_device **l, int nd, struct devname *o, int *known)
+/* *basis: what the order is by. ORDER_PCI when every device has a PCI
+ * address, ORDER_NAME when none has, ORDER_NONE when some have and others
+ * not (a sysfs read failed): that order is not the NICs', and no device
+ * may be matched by position. Two orders are comparable only on the same
+ * basis: a PCI order and a name order say nothing about each other. */
+enum { ORDER_NONE, ORDER_PCI, ORDER_NAME };
+static int dev_order(struct ibv_device **l, int nd, struct devname *o, int *basis)
 {
     int n = 0, with = 0;
     for (int i = 0; i < nd && n < NVSNAP_IBV_MAX_DEVS; i++, n++) {
@@ -530,7 +533,7 @@ static int dev_order(struct ibv_device **l, int nd, struct devname *o, int *know
         snprintf(o[n].pci, sizeof(o[n].pci), "%s", b ? b + 1 : t);
         with += !!o[n].pci[0];
     }
-    *known = with == 0 || with == n;
+    *basis = with == n && n ? ORDER_PCI : with == 0 ? ORDER_NAME : ORDER_NONE;
     qsort(o, n, sizeof(*o), devname_cmp);
     return n;
 }
@@ -1482,7 +1485,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     __atomic_store_n(&released, 1, __ATOMIC_SEQ_CST);
     int bad = 0, nd = 0;
     struct ibv_device **l = R.get_device_list(&nd);
-    n_cap_devs = l ? dev_order(l, nd, cap_devs, &cap_order_known) : 0;
+    n_cap_devs = l ? dev_order(l, nd, cap_devs, &cap_basis) : 0;
     by_pos_kept = 0;
     if (l) R.free_device_list(l);
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
@@ -1577,13 +1580,19 @@ static struct ibv_device *find_dev(struct ibv_device **l, int nd, const char *na
 
 /* Where each closed device opens again: by name when every one is here,
  * else by position (see cap_devs). NULL with reply set when one has none. */
-static const char *reopen_name(struct vctx *c, const struct devname *now, int n_now, int by_pos, int known,
+static const char *reopen_name(struct vctx *c, const struct devname *now, int n_now, int by_pos, int basis,
                                char *reply, size_t n)
 {
     if (!by_pos) return c->cap;
-    if (!known) {
+    if (basis == ORDER_NONE || cap_basis == ORDER_NONE) {
         snprintf(reply, n, "err RDMA device %s is not here, and the PCI order of this process's devices is not known "
                  "(sysfs gave some an address and not others): cannot match it by position", c->cap);
+        return NULL;
+    }
+    if (basis != cap_basis) {
+        snprintf(reply, n, "err RDMA device %s is not here, and this process's devices are ordered by %s where the "
+                 "checkpoint's were ordered by %s: cannot match it by position", c->cap,
+                 basis == ORDER_PCI ? "PCI address" : "name", cap_basis == ORDER_PCI ? "PCI address" : "name");
         return NULL;
     }
     for (int p = 0; p < n_cap_devs; p++)
@@ -1645,7 +1654,7 @@ static const char *gid_type_name(int t)
 EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
 {
     pthread_mutex_lock(&omu);
-    int nd = 0, bad = 0, by_pos = 0, n_now = 0, moved = 0, omitted = 0, known = 0;
+    int nd = 0, bad = 0, by_pos = 0, n_now = 0, moved = 0, omitted = 0, basis = ORDER_NONE;
     char moves[256] = "";
     static struct devname now[NVSNAP_IBV_MAX_DEVS];
     struct ibv_device **l = n_ctxs ? R.get_device_list(&nd) : NULL;
@@ -1658,14 +1667,13 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     for (int i = 0; i < n_ctxs; i++) by_pos |= ctxs[i]->cap[0] && !(l && find_dev(l, nd, ctxs[i]->cap));
     by_pos |= by_pos_kept;
     if (by_pos) by_pos_kept = 1;
-    if (by_pos && l) n_now = dev_order(l, nd, now, &known);
-    known = known && cap_order_known;
+    if (by_pos && l) n_now = dev_order(l, nd, now, &basis);
     /* A device an earlier attempt opened must still be the one at its
      * position: the devices changed between the attempts otherwise. */
     for (int i = 0; i < n_ctxs && by_pos && !bad; i++) {
         struct vctx *c = ctxs[i];
         if (!c->real || !c->cap[0]) continue;
-        const char *name = reopen_name(c, now, n_now, by_pos, known, reply, n);
+        const char *name = reopen_name(c, now, n_now, by_pos, basis, reply, n);
         if (!name) bad = 1;
         else if (strcmp(name, c->cur)) {
             snprintf(reply, n, "err RDMA device %s was opened on %s by an earlier attempt of this restore, and %s is at "
@@ -1676,7 +1684,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     for (int i = 0; i < n_ctxs && !bad; i++) {
         struct vctx *c = ctxs[i];
         if (c->real) continue;
-        const char *name = reopen_name(c, now, n_now, by_pos, known, reply, n);
+        const char *name = reopen_name(c, now, n_now, by_pos, basis, reply, n);
         struct ibv_device *d = name && l ? find_dev(l, nd, name) : NULL;
         if (!d || !(c->real = R.open_device(d))) {
             if (name) snprintf(reply, n, "err RDMA device %s is not here", name);
