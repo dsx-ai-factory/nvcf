@@ -994,6 +994,7 @@ func TestLoneRestore_FailedRestoreRevokes(t *testing.T) {
 	useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
+	casConfigMaps(kc)
 	c := idAgent(kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
