@@ -811,11 +811,10 @@ cannot serve again.
   resolves the server's name in the new namespace (a name without the
   namespace) or fails as against any server that went away.
 
-  Service names follow the new namespace. Every pod mounts the
+  Service names. Every pod mounts the
   service-account volume, whose namespace file a process may read at
   startup and build Service names from (`backend.<namespace>.svc`); that
-  name lives in process memory, which no restore rewrites, and in another
-  namespace it would reach the captured instance, which still runs. So
+  name lives in process memory, which no restore rewrites. So
   the capture records every Service of its namespace (`namespaceServices`:
   `name=IP[/IP]` with each cluster address, a dual-stack Service's both,
   `name=None` for a headless one, `name=ExternalName` for an
@@ -831,12 +830,17 @@ cannot serve again.
   after the dump, or the capture is bound to its namespace, restored only
   there (`TestCaptureServiceAddedAfterTheSecondReadBindsTheCapture`). A
   restore into another
-  namespace points each one at the same-named Service there, before
-  anything is restored: its names (`<svc>.<captured ns>`, `.svc`,
-  `.svc.<domain>`) in every restored pod's `/etc/hosts`, as the captured
-  pod names are (v1's rule), at the counterpart's cluster addresses, or,
-  for a headless Service, at the restore's own pods its counterpart
-  selects. `/etc/hosts` holds addresses, not names, and a headless
+  namespace maps each one to the same-named Service there, before
+  anything is restored. A headless Service's names (`<svc>.<captured ns>`,
+  `.svc`, `.svc.<domain>`) go into every restored pod's `/etc/hosts`, as
+  the captured pod names are (v1's rule), at the restore's own pods its
+  counterpart selects. A Service with a cluster address gets no
+  `/etc/hosts` line: pinned to the counterpart's address, the line would
+  outlive that Service (deleted and created again, its address given to
+  an unrelated Service) and send fresh lookups to whatever holds the
+  address then; its name goes to cluster DNS
+  (`TestNSRestoreElsewhereWritesNoHostsLineForAClusterIPServiceName`).
+  `/etc/hosts` holds addresses, not names, and a headless
   Service's endpoints change with every rollout, so its names follow only
   the restore's own pods, as v1's names follow pods: a counterpart that
   selects any pod the restore does not restore, has no selector, or lists
@@ -858,11 +862,13 @@ cannot serve again.
   connections go by name, or to the address as kube-proxy serves it then;
   a process that kept a captured address with no socket open to it
   reaches whatever holds that address. Known limit: a restored process
-  that reconnects to a cached single-backend Service address without
-  resolving the name again reaches the source instance while that
-  instance lives (names follow the new instance); the full fix needs a
-  watcher, after the scope freeze
-  (`TestKnownLimitNoNATOnServiceAddressesAfterACrossNamespaceRestore`).
+  that uses a captured-namespace-qualified ClusterIP Service name
+  (`backend.<captured ns>.svc`, through cluster DNS), or reconnects to a
+  cached Service address, reaches the source instance while that
+  instance lives (headless names follow the new instance); the full fix
+  needs a watcher, after the scope freeze
+  (`TestKnownLimitNoNATOnServiceAddressesAfterACrossNamespaceRestore`,
+  `TestNSRestoreElsewhereWritesNoHostsLineForAClusterIPServiceName`).
   The cluster domain is the one the captured
   pod names carry; when none does, each restoring agent reads it from
   its pod's resolver search list (`svc.<domain>`), and a pod without one
@@ -893,9 +899,7 @@ cannot serve again.
   limits: a Service created after the attempt's second read (seconds
   before the dump) is not recorded, and binds the capture to its
   namespace; a name of a Service that does not
-  exist at capture is not followed; a cluster address is as stable as its
-  Service, so a Service deleted and created again after the restore gets
-  another address that the restored names do not follow; a headless
+  exist at capture is not followed; a headless
   Service's names are the restore's own pods it selects at the restore,
   so a pod it selects later (a scale-up, an endpoint added by hand) is
   not among them; and the names hold the restored pods' addresses at the

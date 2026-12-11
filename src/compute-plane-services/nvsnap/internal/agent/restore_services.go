@@ -3,21 +3,23 @@
 
 package agent
 
-// Service names follow the new namespace, as pod names and addresses do
-// (restore_hostnames.go, instance_nat.go). A restored process keeps the
+// Services of the captured namespace map to the new namespace's (pod names
+// and addresses: restore_hostnames.go, instance_nat.go). A restored process keeps the
 // namespace it read at startup, from its env or from the service-account
 // namespace file every pod mounts, and the names it built from it: a
 // worker that caches backend.<namespace>.svc would, restored into another
 // namespace, send its requests to the captured instance, which still runs.
 // So the capture records every Service of its namespace
-// (nscapture.Record.Services), and a restore into another namespace points
-// each one's names (<service>.<captured namespace>[.svc[.<domain>]]) at
-// the same-named Service of the new namespace in every restored pod's
-// /etc/hosts: a Service with cluster addresses at its counterpart's, each
-// captured address (a dual-stack Service's both) also moved to the
-// counterpart's of its family in the pods' network namespaces. A headless
-// Service's names resolve to its endpoints, addresses a rollout changes,
-// and /etc/hosts holds addresses, not names: they follow the new namespace
+// (nscapture.Record.Services), and a restore into another namespace maps
+// each one to the same-named Service of the new namespace. A Service with
+// cluster addresses has each captured address (a dual-stack Service's
+// both) moved to the counterpart's of its family in the pods' network
+// namespaces, and no /etc/hosts line: its name goes to cluster DNS, so a
+// captured-namespace-qualified one reaches the source instance while it
+// lives (known limit, NAMESPACE-CAPTURE-V2.md). A headless Service's names
+// (<service>.<captured namespace>[.svc[.<domain>]]) go into every restored
+// pod's /etc/hosts. They resolve to its endpoints, addresses a rollout
+// changes, and /etc/hosts holds addresses, not names: they follow the new namespace
 // only as v1's names follow pods, to the restore's own pods, the ones its
 // counterpart selects. A counterpart that selects any other pod (a backend
 // that can roll) refuses the restore, as a captured Service the new
@@ -40,8 +42,9 @@ import (
 
 // serviceName is a Service of the captured namespace, as
 // <service>.<captured namespace> (Base), and the addresses its names lead
-// to in the namespace restored into (IPs): its counterpart's cluster
-// addresses, or a headless counterpart's endpoints.
+// to in the namespace restored into (IPs): a headless counterpart's
+// endpoints (those returned), or its counterpart's cluster addresses
+// (kept only for the swap check, never written to /etc/hosts).
 type serviceName struct {
 	IPs  []string
 	Base string
@@ -50,7 +53,7 @@ type serviceName struct {
 // crossNamespaceServices returns, for a restore of a capture of namespace
 // from into namespace to, the captured Services' cluster addresses moved
 // to their counterparts' ("OLD=NEW,...", for the inet address map) and
-// their names. captured is the record's Services
+// the headless Services' names. captured is the record's Services
 // (nscapture.RecordedServices); target the cluster's Services (the
 // counterparts are those of to; any namespace's may hold an address a
 // move would catch), slices to's EndpointSlices, pods its pods and own the
@@ -66,7 +69,7 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 		}
 	}
 	var moves []string
-	var names []serviceName
+	var names, clusterNames []serviceName
 	for _, c := range captured {
 		name, olds, ok := strings.Cut(c, "=")
 		if !ok || name == "" || olds == "" {
@@ -127,14 +130,21 @@ func crossNamespaceServices(from, to string, captured []string, target []corev1.
 			}
 			ips = append(ips, nwIP)
 		}
-		names = append(names, serviceName{IPs: ips, Base: name + "." + from})
+		// No /etc/hosts line for a ClusterIP Service's name: pinned to the
+		// counterpart's address, it would outlive that Service (recreated,
+		// its address reassigned) and send fresh lookups to whatever holds
+		// the address then. The name goes to cluster DNS; a captured-
+		// namespace-qualified one reaches the captured namespace's Service
+		// (known limit, NAMESPACE-CAPTURE-V2.md). Kept only for the swap
+		// check below.
+		clusterNames = append(clusterNames, serviceName{IPs: ips, Base: name + "." + from})
 	}
 	// A captured address that moves while another Service holds it is
 	// refused before anything is restored. The rule was made for a NAT
 	// rule on the moved address; Service addresses get none now
 	// (instanceNATRules), so the refusal is stricter than it must be, a
 	// cold start rather than a wrong route. Its removal is a follow-up.
-	if err := movesCrossTargets(moves, target, names, captured, from, to); err != nil {
+	if err := movesCrossTargets(moves, target, append(append([]serviceName(nil), names...), clusterNames...), captured, from, to); err != nil {
 		return "", nil, err
 	}
 	sort.Strings(moves)

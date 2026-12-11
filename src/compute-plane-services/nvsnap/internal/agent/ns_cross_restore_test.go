@@ -715,8 +715,9 @@ func TestNSRestoreElsewhereRefusesACapturedServiceTheNewNamespaceLacks(t *testin
 // A restore into another namespace sends every member's restore the
 // Service moves and names (restore_services.go): the captured cluster
 // address moved to the new namespace's Service's in the inet address
-// map, and the captured names, a headless one's included, pointing at the
-// new namespace's in the host aliases. The capture's names carry no
+// map, and the headless Service's captured names pointing at the
+// restore's own pods in the host aliases (no line for a ClusterIP
+// Service's name). The capture's names carry no
 // cluster domain here, so the name under it is left to each restoring
 // agent (InClusterDomain).
 func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
@@ -770,8 +771,8 @@ func TestNSRestoreElsewhereSendsTheServiceMovesToEveryMember(t *testing.T) {
 			got[a.IP] = a
 		}
 		be, wk := got["10.96.1.10"], got["10.1.0.6"]
-		if strings.Join(be.Names, " ") != "backend.a backend.a.svc" || strings.Join(be.InClusterDomain, " ") != "backend.a.svc" {
-			t.Errorf("%s: backend alias %+v", req.CheckpointID, be)
+		if be.IP != "" {
+			t.Errorf("%s: ClusterIP backend pinned in /etc/hosts %+v (known limit: its name goes to cluster DNS)", req.CheckpointID, be)
 		}
 		if strings.Join(wk.Names, " ") != "workers.a workers.a.svc" {
 			t.Errorf("%s: headless alias %+v (aliases %+v)", req.CheckpointID, wk, req.HostAliases)

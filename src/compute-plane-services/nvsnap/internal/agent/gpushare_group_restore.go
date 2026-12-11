@@ -75,8 +75,9 @@ type GroupRestoreRequest struct {
 	// process in the placeholder's pid namespace (a CUDA sidecar) is no
 	// proof that the restored engine runs. Not part of the HTTP request.
 	refusedIsFailure bool
-	// serviceMoves and serviceNames point the captured namespace's
-	// Services at the new namespace's (restore_services.go): namespace
+	// serviceMoves and serviceNames (headless Services' names only)
+	// map the captured namespace's Services to the new namespace's
+	// (restore_services.go): namespace
 	// capture sets them for a restore into another namespace. Not part
 	// of the HTTP request.
 	serviceMoves string
