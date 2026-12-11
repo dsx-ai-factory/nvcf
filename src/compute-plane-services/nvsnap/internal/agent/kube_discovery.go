@@ -48,7 +48,6 @@ import (
 	"github.com/sirupsen/logrus"
 	"net"
 	"net/netip"
-	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -523,25 +522,34 @@ type endpoint struct {
 
 // endpointHost returns the host s names where a peer connects: the host of
 // a URL (scheme://[userinfo@]host[:port]), or, for a string under a
-// "transport" key, its leading host before any '/' ([IPv6], an address,
-// or host:port). ok is false when s names none.
+// "transport" key, its leading host:port before any '/' ([IPv6]:port, an
+// address with or without a port, or a host with its port). ok is false
+// when s names none: text with no port and no address, or a URL with an
+// empty host (a file). It is the one parser that decides whether a host is
+// the captured pod's address (hostAddr), a name (hostName) or a host it
+// cannot tell (hostUnclear); a host it finds is never skipped for its
+// spelling, so a caller refuses every host that is not an address of the
+// pod's (foreignAddress).
 func endpointHost(s string, transport bool) (endpoint, bool) {
-	if i := strings.Index(s, "://"); i > 0 {
-		if u, err := url.Parse(s); err == nil && u.Host != "" {
-			start := i + 3
-			end := len(s)
-			if j := strings.IndexAny(s[start:], "/?#"); j >= 0 {
-				end = start + j
-			}
-			auth := s[start:end]
-			if at := strings.LastIndexByte(auth, '@'); at >= 0 {
-				start, auth = start+at+1, auth[at+1:]
-			}
-			if h, ok := hostIn(start, auth); ok {
-				return h, true
-			}
-			return endpoint{start: start, end: start + len(auth), kind: hostName}, true
+	if i := strings.Index(s, "://"); i > 0 && uriSchemeRe.MatchString(s[:i]) {
+		// The authority is read here, not by url.Parse: a URL it rejects
+		// (a bad escape in its path, say) still names its host.
+		start := i + 3
+		end := len(s)
+		if j := strings.IndexAny(s[start:], "/?#"); j >= 0 {
+			end = start + j
 		}
+		auth := s[start:end]
+		if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+			start, auth = start+at+1, auth[at+1:]
+		}
+		if auth == "" {
+			return endpoint{}, false
+		}
+		if h, ok := hostIn(start, auth); ok {
+			return h, true
+		}
+		return hostNamed(start, auth), true
 	}
 	if !transport {
 		return endpoint{}, false
@@ -553,7 +561,9 @@ func endpointHost(s string, transport bool) (endpoint, bool) {
 	return hostIn(0, lead)
 }
 
-// hostIn classifies hp, a host with or without a port at offset start.
+// hostIn classifies hp, a host with or without a port at offset start: an
+// address with or without its port, or any other host with its port. ok
+// is false only for text with no address and no port.
 func hostIn(start int, hp string) (endpoint, bool) {
 	if strings.HasPrefix(hp, "[") {
 		if j := strings.IndexByte(hp, ']'); j > 0 {
@@ -566,7 +576,7 @@ func hostIn(start int, hp string) (endpoint, bool) {
 	if h, ok := addrAt(start, hp); ok {
 		return h, true
 	}
-	if k := strings.LastIndexByte(hp, ':'); k > 0 && isPort(hp[k+1:]) {
+	if k := strings.LastIndexByte(hp, ':'); k >= 0 && isPort(hp[k+1:]) {
 		host := hp[:k]
 		if strings.Contains(host, ":") && ipv6Like(host) {
 			// An IPv6 address with its port and no brackets.
@@ -575,14 +585,49 @@ func hostIn(start int, hp string) (endpoint, bool) {
 		if h, ok := addrAt(start, host); ok {
 			return h, true
 		}
-		if hostNameRe.MatchString(host) {
-			return endpoint{start: start, end: start + k, kind: hostName}, true
-		}
+		// Whatever else stands before a port is a host: a name, or one it
+		// cannot tell (empty, or not a DNS name). Neither is the pod's
+		// address.
+		return hostNamed(start, host), true
 	}
 	if strings.Contains(hp, "::") && ipv6Like(hp) {
 		return endpoint{start: start, end: start + len(hp), kind: hostUnclear}, true
 	}
 	return endpoint{}, false
+}
+
+// hostNamed is host, at offset start, that is not an address: a name when
+// it is a DNS name (dnsName), else a host it cannot tell.
+func hostNamed(start int, host string) endpoint {
+	kind := hostUnclear
+	if dnsName(host) {
+		kind = hostName
+	}
+	return endpoint{start: start, end: start + len(host), kind: kind}
+}
+
+// dnsName reports whether s is a DNS name as a resolver takes it: labels
+// of 1 to 63 letters, digits and hyphens, of either case, neither starting
+// nor ending with a hyphen, a label may start with a digit (RFC 1123), and
+// a single trailing dot. It does not tell a name from an address:
+// callers try the address first.
+func dnsName(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if s == "" || len(s) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(s, ".") {
+		if len(l) == 0 || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(l); i++ {
+			c := l[i]
+			if c != '-' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ipv6Like reports whether s is made of what an IPv6 address is: hex
@@ -618,8 +663,8 @@ func isPort(s string) bool {
 	return true
 }
 
-// hostNameRe matches a host name, as a transport names a peer by name.
-var hostNameRe = regexp.MustCompile(`^[A-Za-z][-A-Za-z0-9.]*$`)
+// uriSchemeRe matches a URI scheme (RFC 3986).
+var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
 
 // walkStrings replaces, in place, every string of v with f's result; f
 // learns whether the string is under a "transport" key, and whether its

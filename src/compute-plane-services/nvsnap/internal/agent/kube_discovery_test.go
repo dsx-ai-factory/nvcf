@@ -132,7 +132,8 @@ func TestEndpointHost(t *testing.T) {
 		{"[fd00:0::5]:44325/x", true, "fd00::5"},
 		{"tcp://[fd00::5]:1", false, "fd00::5"},
 		{"fd00::5:44325/x", true, "unclear"},
-		{"at 12:34:56", true, "none"},
+		{"at 12:34:56", true, "unclear"}, // text before a port: a host it cannot tell, refused
+		{"at 12h34", true, "none"},
 		{"10.0.0.5:9090", true, "10.0.0.5"},
 		{"10.0.0.5:9090", false, "none"},
 		{"::ffff:10.0.0.5", true, "mapped 10.0.0.5"},

@@ -369,7 +369,11 @@ is a group record: a ConfigMap naming every member's checkpoint
    (addresses compared parsed, so every form matches). Paths, query strings
    and other text keep the captured text. A registration that would still
    name another host is not written, and the instance starts again
-   (`movePodAddresses`, `foreignAddress`, `endpointHost`). A capture
+   (`movePodAddresses`, `foreignAddress`, `endpointHost`). Anything before
+   a port, or in a URL's host, is a host whatever its spelling (a name
+   starting with a digit, a malformed name, an empty host): only the pod's
+   own address passes, and one parser decides it for capture and restore.
+   A capture
    refuses a registration that serves at a host other than its pod's
    address. Every registration is written only once the restore succeeded
    (its instance IDs are claimed, and its name checked, before): a
