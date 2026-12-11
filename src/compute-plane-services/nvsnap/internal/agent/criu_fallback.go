@@ -37,6 +37,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -310,7 +311,9 @@ func failedStart(pod *corev1.Pod) string {
 		return ""
 	}
 	s := fmt.Sprintf("container %s failed %d times; last: %s, exit code %d, signal %d", name, failures, t.Reason, t.ExitCode, t.Signal)
-	if m := strings.TrimSpace(t.Message); m != "" {
+	// The termination message is the workload's own text: redacted before
+	// it is cut, as a cut can split a secret past recognition.
+	if m := strings.TrimSpace(redact.String(t.Message)); m != "" {
 		s += ": " + truncateMiddle(m, terminationMessageMax)
 	}
 	return s
@@ -532,7 +535,7 @@ func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bo
 		d[groupGPUSharePreviousKey] = d["state"]
 	case criuGroupStateGPUShareFailed:
 		if d[groupAgentBundleKey] == bundle {
-			d[groupGPUShareFailureKey] = truncate(failure, groupReasonMax)
+			d[groupGPUShareFailureKey] = recordText(failure)
 			return true
 		}
 	case criuGroupStateCapturing:
@@ -545,7 +548,7 @@ func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bo
 		return false
 	}
 	d["state"], d[groupAgentBundleKey] = criuGroupStateGPUShareFailed, bundle
-	d[groupGPUShareFailureKey] = truncate(failure, groupReasonMax)
+	d[groupGPUShareFailureKey] = recordText(failure)
 	return true
 }
 
@@ -560,7 +563,7 @@ func clearGPUShare(d map[string]string, bundle, failure string) bool {
 		d["state"] = criuGroupStateFailed
 	}
 	d[groupGPUShareClearedKey] = bundle
-	d[groupGPUShareFailureKey] = truncate("without the library too: "+failure, groupReasonMax)
+	d[groupGPUShareFailureKey] = recordText("without the library too: " + failure)
 	delete(d, groupGPUSharePreviousKey)
 	return true
 }
@@ -569,7 +572,7 @@ func clearGPUShare(d map[string]string, bundle, failure string) bool {
 // through an alias), creating it when there is none, and keeps the failed
 // pod's evidence (gpushare_evidence.go) and process configuration
 // (markFailedConfiguration; pod is rank ordinal) with the mark.
-func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle, failure, evidence string, pod *corev1.Pod, ordinal int) (bool, error) {
+func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle, failure string, evidence redact.Record, pod *corev1.Pod, ordinal int) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	target := key
 	if cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); err == nil && cm.Data["state"] == criuGroupStateAlias {

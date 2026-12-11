@@ -1,0 +1,83 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package redact
+
+import (
+	"fmt"
+
+	"github.com/sirupsen/logrus"
+)
+
+// NewLogger is a logger whose every entry is redacted (Install) before
+// any other hook or its formatter sees it.
+func NewLogger() *logrus.Logger {
+	l := logrus.New()
+	Install(l)
+	return l
+}
+
+// Install makes l redact every entry: its message and every field, errors
+// included. Call it before adding any other hook: hooks run in the order
+// they were added, and every one after it sees the entry redacted.
+func Install(l *logrus.Logger) {
+	hooks := make(logrus.LevelHooks)
+	hooks.Add(hook{})
+	for lvl, hs := range l.ReplaceHooks(hooks) {
+		for _, h := range hs {
+			hooks[lvl] = append(hooks[lvl], h)
+		}
+	}
+}
+
+// hook redacts an entry in place. logrus hands hooks and the formatter a
+// copy of the entry (Entry.Dup), with its own Data, so the caller's entry
+// keeps its fields.
+type hook struct{}
+
+func (hook) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (hook) Fire(e *logrus.Entry) error {
+	e.Message = String(e.Message)
+	data := make(logrus.Fields, len(e.Data))
+	for k, v := range e.Data {
+		data[k] = Value(v)
+	}
+	e.Data = data
+	return nil
+}
+
+// Value is v, redacted: a string or text redacted; an error, a Stringer or
+// anything else replaced by its redacted text only when redaction changes
+// it (so a field keeps its type unless it held a secret). Numbers and
+// booleans are as they are.
+func Value(v any) any {
+	switch x := v.(type) {
+	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
+		return v
+	case Text:
+		return x
+	case string:
+		return String(x)
+	case []string:
+		out := make([]string, len(x))
+		for i := range x {
+			out[i] = String(x[i])
+		}
+		return out
+	case error:
+		return changed(v, x.Error())
+	case fmt.Stringer:
+		return changed(v, x.String())
+	default:
+		return changed(v, fmt.Sprint(v))
+	}
+}
+
+// changed is v, or text redacted when redaction changes it.
+func changed(v any, text string) any {
+	if r := String(text); r != text {
+		return r
+	}
+	return v
+}

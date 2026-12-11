@@ -11,10 +11,17 @@ package agent
 // the configuration's group record keeps the failed container's last
 // termination, its probes and the pod's last events (their messages bounded; a termination message or a probe failure can quote the workload),
 // and the agent's own log keeps the end of the failed run's log.
+//
+// Every sink of this evidence redacts it with internal/redact, the one
+// redactor: the record's fields are redact.Text and the record a
+// redact.Record (putEvidence is its only writer), the agent's logger
+// redacts every entry (redact.NewLogger), and so does every Kubernetes
+// event (Agent.event). redact_sinks_test.go plants secrets in each source
+// and greps each sink; redact_guard_test.go fails the build when a sink is
+// written around it.
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -26,6 +33,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -51,16 +59,17 @@ const (
 	gpushareEvidenceTimeout = 5 * time.Second
 )
 
-// gpushareEvidence is what the record keeps of a pod's failed starts.
+// gpushareEvidence is what the record keeps of a pod's failed starts. Its
+// text is redact.Text: none of it reaches the record unredacted.
 type gpushareEvidence struct {
-	Pod           string   `json:"pod"`
-	Container     string   `json:"container"`
-	RestartCount  int32    `json:"restartCount"`
-	LastState     string   `json:"lastState"`
-	Probes        []string `json:"probes,omitempty"`
-	GracePeriodS  *int64   `json:"terminationGracePeriodSeconds,omitempty"`
-	Events        []string `json:"events,omitempty"`
-	EventsDropped int      `json:"eventsDropped,omitempty"`
+	Pod           redact.Text   `json:"pod"`
+	Container     redact.Text   `json:"container"`
+	RestartCount  int32         `json:"restartCount"`
+	LastState     redact.Text   `json:"lastState"`
+	Probes        []redact.Text `json:"probes,omitempty"`
+	GracePeriodS  *int64        `json:"terminationGracePeriodSeconds,omitempty"`
+	Events        []redact.Text `json:"events,omitempty"`
+	EventsDropped int           `json:"eventsDropped,omitempty"`
 	// bounded: encode has cut the fields to gpushareEvidenceFieldMax.
 	bounded bool
 }
@@ -68,18 +77,21 @@ type gpushareEvidence struct {
 // newGPUShareEvidence is the evidence of container of pod, failed in its
 // last run t, with the pod's events evs (any order).
 func newGPUShareEvidence(pod *corev1.Pod, container string, t *corev1.ContainerStateTerminated, evs []corev1.Event) gpushareEvidence {
-	e := gpushareEvidence{Pod: pod.Namespace + "/" + pod.Name, Container: container, GracePeriodS: pod.Spec.TerminationGracePeriodSeconds}
+	e := gpushareEvidence{Pod: redact.Of(pod.Namespace + "/" + pod.Name), Container: redact.Of(container), GracePeriodS: pod.Spec.TerminationGracePeriodSeconds}
 	for i := range pod.Status.ContainerStatuses {
 		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == container {
 			e.RestartCount = cs.RestartCount
 		}
 	}
 	if t != nil {
-		e.LastState = fmt.Sprintf("reason %s, exit code %d, signal %d, ran %s to %s", t.Reason, t.ExitCode, t.Signal,
+		last := fmt.Sprintf("reason %s, exit code %d, signal %d, ran %s to %s", t.Reason, t.ExitCode, t.Signal,
 			t.StartedAt.UTC().Format(time.RFC3339), t.FinishedAt.UTC().Format(time.RFC3339))
-		if m := strings.TrimSpace(t.Message); m != "" {
-			e.LastState += ": " + truncateMiddle(m, terminationMessageMax)
+		// The termination message is the workload's own text: redacted
+		// before it is cut, so no cut splits a secret past recognition.
+		if m := strings.TrimSpace(redact.String(t.Message)); m != "" {
+			last += ": " + truncateMiddle(m, terminationMessageMax)
 		}
+		e.LastState = redact.Of(last)
 	}
 	for i := range pod.Spec.Containers {
 		if c := &pod.Spec.Containers[i]; c.Name == container {
@@ -88,7 +100,7 @@ func newGPUShareEvidence(pod *corev1.Pod, container string, t *corev1.ContainerS
 				probe *corev1.Probe
 			}{{"liveness", c.LivenessProbe}, {"readiness", c.ReadinessProbe}, {"startup", c.StartupProbe}} {
 				if p.probe != nil {
-					e.Probes = append(e.Probes, describeProbe(p.kind, p.probe))
+					e.Probes = append(e.Probes, redact.Of(describeProbe(p.kind, p.probe)))
 				}
 			}
 		}
@@ -108,17 +120,18 @@ func newGPUShareEvidence(pod *corev1.Pod, container string, t *corev1.ContainerS
 		if ev.InvolvedObject.FieldPath != "" {
 			line += " " + ev.InvolvedObject.FieldPath
 		}
-		e.Events = append(e.Events, line+": "+truncateMiddle(strings.TrimSpace(ev.Message), gpushareEventMessageMax))
+		e.Events = append(e.Events, redact.Of(line+": "+truncateMiddle(strings.TrimSpace(redact.String(ev.Message)), gpushareEventMessageMax)))
 	}
 	return e
 }
 
-// describeProbe is a probe's kind, handler and timing.
+// describeProbe is a probe's kind, handler and timing. An HTTP probe's
+// path keeps only its path: its query (a token, a signature) is dropped.
 func describeProbe(kind string, p *corev1.Probe) string {
 	h := "unknown"
 	switch {
 	case p.HTTPGet != nil:
-		h = fmt.Sprintf("http %s:%s", p.HTTPGet.Path, p.HTTPGet.Port.String())
+		h = fmt.Sprintf("http %s:%s", redact.URLPath(p.HTTPGet.Path), p.HTTPGet.Port.String())
 	case p.TCPSocket != nil:
 		h = "tcp :" + p.TCPSocket.Port.String()
 	case p.GRPC != nil:
@@ -134,41 +147,42 @@ func describeProbe(kind string, p *corev1.Probe) string {
 // gpushareEvidenceMax: the oldest events go first, then every event; then
 // the remaining fields are bounded (a probe's HTTP path has no limit), and
 // last the probes go. Fields are cut, never the JSON, which stays valid.
-func (e gpushareEvidence) encode() string {
+// The zero Record when it cannot be kept.
+func (e gpushareEvidence) encode() redact.Record {
 	for {
-		b, err := json.Marshal(e)
+		r, err := redact.JSON(e)
 		if err != nil {
-			return ""
+			return redact.Record{}
 		}
 		switch {
-		case len(b) <= gpushareEvidenceMax:
-			return string(b)
+		case len(r.String()) <= gpushareEvidenceMax:
+			return r
 		case len(e.Events) > 0:
 			e.Events = e.Events[1:]
 			e.EventsDropped++
 		case !e.bounded:
 			e.bounded = true
-			e.Pod = truncateMiddle(e.Pod, gpushareEvidenceFieldMax)
-			e.Container = truncateMiddle(e.Container, gpushareEvidenceFieldMax)
-			e.LastState = truncateMiddle(e.LastState, gpushareEvidenceFieldMax)
+			cut := func(s string) string { return truncateMiddle(s, gpushareEvidenceFieldMax) }
+			e.Pod, e.Container, e.LastState = e.Pod.Map(cut), e.Container.Map(cut), e.LastState.Map(cut)
+			e.Probes = append([]redact.Text(nil), e.Probes...)
 			for i := range e.Probes {
-				e.Probes[i] = truncateMiddle(e.Probes[i], gpushareEvidenceFieldMax)
+				e.Probes[i] = e.Probes[i].Map(cut)
 			}
 		case len(e.Probes) > 0:
 			e.Probes = nil
 		default:
-			return ""
+			return redact.Record{}
 		}
 	}
 }
 
 // gpushareFailureEvidence reads the evidence of pod's failed container
-// (lastFailure). "" when it has none. A read that fails leaves out what it
-// would have read.
-func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, log *logrus.Entry) string {
+// (lastFailure). Empty when it has none. A read that fails leaves out what
+// it would have read.
+func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, log *logrus.Entry) redact.Record {
 	name, t, _ := lastFailure(pod)
 	if name == "" || t == nil || a.kubeClient == nil {
-		return ""
+		return redact.Record{}
 	}
 	var evs []corev1.Event
 	ectx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
@@ -190,7 +204,8 @@ func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, lo
 
 // logFailedRunTail logs, as msg, the end of container's failed run's log: the
 // workload's own output, kept in the agent's log (and its retention) only,
-// never on the record.
+// never on the record. It is redacted before it is cut (a cut could split
+// a secret past recognition), and again by the agent's logger.
 func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string) {
 	lctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
 	defer cancel()
@@ -228,7 +243,7 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 	if !ok || now != want {
 		l = l.WithField("logRun", "unverified: the container restarted during the read; this tail may be a later run's")
 	}
-	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn(msg)
+	l.WithField("logTail", lastBytes(redact.String(string(b)), gpushareLogTailMax)).Warn(msg)
 }
 
 // containerRestartCount is container's restart count in pod's status.
@@ -269,14 +284,31 @@ func failedRunLogOptions(pod *corev1.Pod, container string) *corev1.PodLogOption
 
 // keepEvidence puts a failed pod's evidence on marked record data d; none
 // leaves what an earlier pod's mark kept.
-func keepEvidence(d map[string]string, evidence string) {
-	if evidence != "" {
-		d[groupGPUShareEvidenceKey] = evidence
+func keepEvidence(d map[string]string, evidence redact.Record) {
+	putEvidence(d, groupGPUShareEvidenceKey, evidence)
+}
+
+// putEvidence is the only writer of evidence on a group record: it takes
+// a redact.Record, so what it writes has been redacted. None leaves what
+// the record kept. (redact_guard_test.go fails on any other write.)
+func putEvidence(d map[string]string, key string, evidence redact.Record) {
+	if !evidence.Empty() {
+		d[key] = evidence.String()
 	}
 }
 
-// lastBytes is the end of s, at most n bytes, marked when cut.
+// recordText is s as a group record keeps a failure's text (its reason, a
+// failure, a stall): redacted, then bounded to groupReasonMax. An error's
+// text can name a signed URL; a failure, a workload's termination message.
+// (redact_guard_test.go fails on a record text bounded without it.)
+func recordText(s string) string {
+	return truncate(redact.String(s), groupReasonMax)
+}
+
+// lastBytes is the end of s, at most n bytes, marked when cut. s is
+// redacted first, as truncateMiddle's is.
 func lastBytes(s string, n int) string {
+	s = redact.String(s)
 	if len(s) <= n {
 		return s
 	}

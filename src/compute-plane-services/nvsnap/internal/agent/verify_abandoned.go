@@ -69,7 +69,7 @@ func (c *criuAutoRestorer) abandonVerify(ctx context.Context, key, ns string, no
 		if d["state"] != criuGroupStateVerifying || d["sourceNamespace"] != ns || d[groupAbandonedKey] != "" {
 			return false // verified, captured again, or marked by another agent
 		}
-		d[groupAbandonedKey], d["reason"] = now.UTC().Format(time.RFC3339), abandonReason(ns, d)
+		d[groupAbandonedKey], d["reason"] = now.UTC().Format(time.RFC3339), recordText(abandonReason(ns, d))
 		marked = true
 		data = make(map[string]string, len(d))
 		for k, v := range d {

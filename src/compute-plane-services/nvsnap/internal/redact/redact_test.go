@@ -1,0 +1,172 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package redact
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/sirupsen/logrus"
+)
+
+// fake joins parts: a synthetic secret, built from parts so that secret
+// scanners do not flag the test.
+func fake(parts ...string) string { return strings.Join(parts, "") }
+
+func TestString(t *testing.T) {
+	for in, want := range map[string]string{
+		// URLs keep scheme, host and path only.
+		fake("get https://acct.blob.core.windows.net/c/b.tar?sv=2022-11-02&sp=r&sig=", "abc%2Bdef%3D", " failed"): "get https://acct.blob.core.windows.net/c/b.tar?[REDACTED] failed",
+		fake("https://b.s3.amazonaws.com/k?X-Amz-Credential=AKID%2F1&X-Amz-Signature=", "deadbeef"):               "https://b.s3.amazonaws.com/k?[REDACTED]",
+		fake("https://storage.googleapis.com/b/o?X-Goog-Signature=", "cafe#frag"):                                 "https://storage.googleapis.com/b/o?[REDACTED]",
+		fake("https://user:", "pa55", "@host.example:8443/p"):                                                     "https://[REDACTED]@host.example:8443/p",
+		fake("git clone https://", "ghtok", "@github.com/o/r.git"):                                                "git clone https://[REDACTED]@github.com/o/r.git",
+		fake("s3://bucket/key#", "frag"):                                                                          "s3://bucket/key?[REDACTED]",
+		"see https://docs.example.com/a/b.html.":                                                                  "see https://docs.example.com/a/b.html.",
+		// A path with a query and no scheme keeps its path.
+		fake("GET /v1/models?api-version=1&sig=", "zz", " 403"): "GET /v1/models?[REDACTED] 403",
+		fake(`path="/health?token=`, "abc", `"`):                `path="/health?[REDACTED]"`,
+		// Headers and HTTP credentials.
+		fake("Authorization: Bearer ", "abc.def"):          "Authorization: [REDACTED]",
+		fake("authorization=token ", "zzz extra"):          "authorization=[REDACTED]",
+		fake("curl -H 'Proxy-Authorization: Basic ", "QQ"): "curl -H 'Proxy-Authorization: [REDACTED]",
+		fake("sent bearer ", "xyz"):                        "sent bearer [REDACTED]",
+		fake("Cookie: a=", "1; b=2"):                       "Cookie: [REDACTED]",
+		// Keys that name a secret.
+		fake("HF_TOKEN=", "hfsecret"):                  "HF_TOKEN=[REDACTED]",
+		fake(`{"password": "`, `p\"w", "user": "u"}`):  `{"password": "[REDACTED]", "user": "u"}`,
+		fake("AccountKey=", "base64==;EndpointSuffix"): "AccountKey=[REDACTED];EndpointSuffix",
+		fake("client_secret: '", "a b'"):               "client_secret: '[REDACTED]'",
+		fake("sig=", "abc&se=1"):                       "sig=[REDACTED]&se=1",
+		fake("run --api-key ", "k123 --port 8"):        "run --api-key [REDACTED] --port 8",
+		// Tokens by shape.
+		fake("jwt eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxIn0", ".abcdefghijklmnop"):  "jwt [REDACTED]",
+		fake("aws ", "AKIA", "ABCDEFGHIJKLMNOP", " key"):                                   "aws [REDACTED] key",
+		fake("-----BEGIN RSA PRIVATE", " KEY-----\nMII\n-----END RSA PRIVATE KEY-----\nx"): "[REDACTED]\nx",
+		// What an inference engine logs is left as it is.
+		"max_num_batched_tokens=8192 max_tokens: 512":     "max_num_batched_tokens=8192 max_tokens: 512",
+		"RuntimeError: CUDA error: out of memory":         "RuntimeError: CUDA error: out of memory",
+		"INFO 12-03 10:00:00 Loading weights took 41.2 s": "INFO 12-03 10:00:00 Loading weights took 41.2 s",
+		"liveness http /health:8000 period=10s":           "liveness http /health:8000 period=10s",
+		"":                                                "",
+	} {
+		got := String(in)
+		if got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+		if again := String(got); again != got {
+			t.Errorf("String is not idempotent on %q: %q", got, again)
+		}
+	}
+}
+
+func TestURLPath(t *testing.T) {
+	for in, want := range map[string]string{
+		fake("/health?token=", "x"): "/health",
+		"/ready#frag":               "/ready",
+		"/v1/health":                "/v1/health",
+	} {
+		if got := URLPath(in); got != want {
+			t.Errorf("URLPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A Text holds only redacted text, however it was made or read back.
+func TestText(t *testing.T) {
+	secret := fake("Bearer ", "tok123")
+	if s := Of(secret).String(); strings.Contains(s, "tok123") {
+		t.Errorf("Of kept the secret: %q", s)
+	}
+	if s := Of("a").Map(func(string) string { return secret }).String(); strings.Contains(s, "tok123") {
+		t.Errorf("Map kept the secret: %q", s)
+	}
+	var v struct{ T Text }
+	if err := json.Unmarshal([]byte(`{"T":"`+secret+`"}`), &v); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "tok123") || !strings.Contains(string(b), Mark) {
+		t.Errorf("JSON round trip kept the secret: %s", b)
+	}
+	if !Of("").Empty() || Of("x").Empty() {
+		t.Error("Empty")
+	}
+}
+
+// Every entry of an installed logger is redacted before hooks and the
+// formatter: message, string, error, Stringer and slice fields; and the
+// caller's entry keeps its own fields.
+func TestInstall(t *testing.T) {
+	secret := fake("https://h/p?sig=", "SIGVALUE")
+	for name, f := range map[string]logrus.Formatter{"text": &logrus.TextFormatter{}, "json": &logrus.JSONFormatter{}} {
+		t.Run(name, func(t *testing.T) {
+			var buf bytes.Buffer
+			l := logrus.New()
+			l.SetOutput(&buf)
+			l.SetFormatter(f)
+			seen := &captureHook{}
+			l.AddHook(seen)
+			Install(l)
+			e := l.WithField("url", secret)
+			e.WithError(errors.New(secret)).WithField("list", []string{secret}).WithField("n", 3).Warn("msg " + secret)
+			if strings.Contains(buf.String(), "SIGVALUE") || strings.Contains(seen.got, "SIGVALUE") {
+				t.Errorf("leaked: out %s; hook %s", buf.String(), seen.got)
+			}
+			if !strings.Contains(buf.String(), "https://h/p?[REDACTED]") || !strings.Contains(buf.String(), "3") {
+				t.Errorf("out %s", buf.String())
+			}
+			if e.Data["url"] != secret {
+				t.Error("Install changed the caller's entry")
+			}
+		})
+	}
+}
+
+type captureHook struct{ got string }
+
+func (*captureHook) Levels() []logrus.Level { return logrus.AllLevels }
+func (h *captureHook) Fire(e *logrus.Entry) error {
+	h.got += e.Message
+	for _, v := range e.Data {
+		if s, ok := v.(string); ok {
+			h.got += s
+		}
+	}
+	return nil
+}
+
+// A Record holds only Text: a type that could hold a plain string is
+// refused.
+func TestJSON(t *testing.T) {
+	type ok struct {
+		A Text   `json:"a"`
+		B []Text `json:"b"`
+		N int    `json:"n"`
+		p string //nolint:unused // not encoded
+	}
+	r, err := JSON(ok{A: Of(fake("token=", "abc")), B: Texts("x"), N: 1})
+	if err != nil || strings.Contains(r.String(), "abc") || r.Empty() {
+		t.Fatalf("JSON = %q, %v", r.String(), err)
+	}
+	type nested struct{ In []struct{ S string } }
+	for _, v := range []any{
+		struct{ S string }{"s"},
+		struct{ S []string }{},
+		struct{ S map[string]Text }{},
+		struct{ S any }{},
+		nested{},
+		"plain",
+	} {
+		if _, err := JSON(v); err == nil {
+			t.Errorf("JSON(%T) accepted a plain string", v)
+		}
+	}
+}

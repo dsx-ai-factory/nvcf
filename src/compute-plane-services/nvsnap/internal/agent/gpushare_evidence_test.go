@@ -19,6 +19,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 )
 
 // A pod replaced after failing under the library leaves on its record
@@ -61,19 +63,19 @@ func TestConsiderGPUShareFailure_KeepsTheEvidence(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &e); err != nil {
 		t.Fatalf("evidence %q: %v", raw, err)
 	}
-	if e.Pod != "fn/engine-0" || e.Container != "engine" || e.RestartCount != 2 {
+	if e.Pod.String() != "fn/engine-0" || e.Container.String() != "engine" || e.RestartCount != 2 {
 		t.Errorf("evidence names %s %s restarts %d", e.Pod, e.Container, e.RestartCount)
 	}
-	if !strings.Contains(e.LastState, "reason Error, exit code 137") {
+	if !strings.Contains(e.LastState.String(), "reason Error, exit code 137") {
 		t.Errorf("lastState %q", e.LastState)
 	}
-	if len(e.Probes) != 1 || e.Probes[0] != "liveness http /health:8000 initialDelay=0s period=10s timeout=1s failureThreshold=3" {
+	if len(e.Probes) != 1 || e.Probes[0].String() != "liveness http /health:8000 initialDelay=0s period=10s timeout=1s failureThreshold=3" {
 		t.Errorf("probes %q", e.Probes)
 	}
 	if e.GracePeriodS == nil || *e.GracePeriodS != 30 {
 		t.Errorf("grace period %v", e.GracePeriodS)
 	}
-	if len(e.Events) != 1 || !strings.Contains(e.Events[0], "Killing spec.containers{engine}: Container engine failed liveness probe") {
+	if len(e.Events) != 1 || !strings.Contains(e.Events[0].String(), "Killing spec.containers{engine}: Container engine failed liveness probe") {
 		t.Errorf("events %q", e.Events)
 	}
 	// The fake clientset answers every log read with "fake logs".
@@ -122,21 +124,21 @@ func TestGPUShareEvidence_Bounded(t *testing.T) {
 	if len(e.Events) != gpushareEvidenceEvents || e.EventsDropped != 50-gpushareEvidenceEvents {
 		t.Fatalf("kept %d events, dropped %d", len(e.Events), e.EventsDropped)
 	}
-	if !strings.Contains(e.Events[0], " R30") || !strings.Contains(e.Events[len(e.Events)-1], " R49") {
+	if !strings.Contains(e.Events[0].String(), " R30") || !strings.Contains(e.Events[len(e.Events)-1].String(), " R49") {
 		t.Errorf("kept %q … %q, want R30 … R49", e.Events[0], e.Events[len(e.Events)-1])
 	}
 	for _, line := range e.Events {
-		if len(line) > gpushareEventMessageMax+64 {
-			t.Fatalf("event line of %d bytes", len(line))
+		if len(line.String()) > gpushareEventMessageMax+64 {
+			t.Fatalf("event line of %d bytes", len(line.String()))
 		}
 	}
 
 	// Past the byte bound, the oldest events go first.
-	big := gpushareEvidence{Pod: "fn/p", Container: "c"}
+	big := gpushareEvidence{Pod: redact.Of("fn/p"), Container: redact.Of("c")}
 	for i := 0; i < 200; i++ {
-		big.Events = append(big.Events, fmt.Sprintf("E%03d %s", i, strings.Repeat("x", 200)))
+		big.Events = append(big.Events, redact.Of(fmt.Sprintf("E%03d %s", i, strings.Repeat("x", 200))))
 	}
-	s := big.encode()
+	s := big.encode().String()
 	if len(s) > gpushareEvidenceMax {
 		t.Fatalf("encoded %d bytes, max %d", len(s), gpushareEvidenceMax)
 	}
@@ -144,8 +146,8 @@ func TestGPUShareEvidence_Bounded(t *testing.T) {
 	if err := json.Unmarshal([]byte(s), &back); err != nil {
 		t.Fatal(err)
 	}
-	if back.EventsDropped == 0 || !strings.HasPrefix(back.Events[len(back.Events)-1], "E199") {
-		t.Errorf("dropped %d, last %q", back.EventsDropped, back.Events[len(back.Events)-1][:4])
+	if back.EventsDropped == 0 || !strings.HasPrefix(back.Events[len(back.Events)-1].String(), "E199") {
+		t.Errorf("dropped %d, last %q", back.EventsDropped, back.Events[len(back.Events)-1].String()[:4])
 	}
 }
 
@@ -173,7 +175,7 @@ func TestGPUShareEvidence_OversizedEscapedProbeStaysValidJSON(t *testing.T) {
 		LivenessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 			Path: "/" + strings.Repeat("<&>", 20000), Port: intstr.FromInt(8000)}}},
 	}}}}
-	enc := newGPUShareEvidence(pod, "inference", &corev1.ContainerStateTerminated{ExitCode: 137}, nil).encode()
+	enc := newGPUShareEvidence(pod, "inference", &corev1.ContainerStateTerminated{ExitCode: 137}, nil).encode().String()
 	if enc == "" || len(enc) > gpushareEvidenceMax {
 		t.Fatalf("encoded %d bytes, want 1..%d", len(enc), gpushareEvidenceMax)
 	}
@@ -181,7 +183,7 @@ func TestGPUShareEvidence_OversizedEscapedProbeStaysValidJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(enc), &back); err != nil {
 		t.Fatalf("not valid JSON: %v", err)
 	}
-	if back.Pod != "fn/p" || len(back.Probes) != 1 {
+	if back.Pod.String() != "fn/p" || len(back.Probes) != 1 {
 		t.Errorf("decoded %+v", back)
 	}
 }

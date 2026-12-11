@@ -50,6 +50,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/objectstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime"
 	_ "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime/crio" // register CRI-O factory
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tenant"
@@ -491,10 +492,19 @@ type Agent struct {
 	prewarmed sync.Map
 }
 
+// newAgentLogger is the agent's logger. Every entry is redacted
+// (internal/redact) before any hook or the formatter sees it: a log field
+// can hold a workload's log, or an error naming a signed URL.
+// (redact_guard_test.go fails when New builds its logger otherwise.)
+func newAgentLogger() *logrus.Logger {
+	log := redact.NewLogger()
+	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+	return log
+}
+
 // New creates a new agent
 func New(cfg Config) (*Agent, error) {
-	log := logrus.New()
-	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
+	log := newAgentLogger()
 	level, _ := logrus.ParseLevel(cfg.LogLevel)
 	log.SetLevel(level)
 
