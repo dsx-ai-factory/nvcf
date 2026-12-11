@@ -1312,3 +1312,76 @@ func TestStructuralRefusalThatFailsToPersistIsWrittenAgainAsARefusal(t *testing.
 		t.Fatalf("after the recovery sweep the record is not the structural refusal with its attempt given back: %v", d)
 	}
 }
+
+// The sweep decides on a session it read; a driver may renew that session
+// (progress) or begin its restore before the sweep writes. The end of a
+// capture whose session expired is fenced on the session as it is at the
+// write: a session renewed, or moved to restoring, since the read is not
+// failed by it, and the capture stays verifying.
+func TestOrphanedVerifyExpiryIsFencedOnTheSessionAtTheWrite(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-2 * time.Hour)
+	for _, tc := range []struct {
+		name  string
+		renew func(d map[string]string)
+	}{
+		{"progress renewed", func(d map[string]string) { d["progressAt"] = time.Now().UTC().Format(time.RFC3339Nano) }},
+		{"restore begun", func(d map[string]string) {
+			d["state"], d["decidedAt"] = nscapture.SessionRestoring, time.Now().UTC().Format(time.RFC3339Nano)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-orphan-fence-"+strings.ReplaceAll(tc.name, " ", "-"))
+			ctx := context.Background()
+			key := b.key()
+			b.namespace(t, "sr-a", now.Add(-3*time.Hour))
+			b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+				"startedAt": old.UTC().Format(time.RFC3339)})
+			// Idle past RestoreWait, within RestoreLimit: expired only by
+			// its idleness, which a renewal lifts.
+			b.n.sessions.Now = func() time.Time { return now.Add(-20 * time.Minute) }
+			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				t.Fatal(err)
+			}
+			b.n.sessions.Now = nil
+			kc := b.c.a.kubeClient.(*fake.Clientset)
+			sessionGets, renewed := 0, false
+			renew := func(a k8stesting.Action) error {
+				if renewed {
+					return nil
+				}
+				renewed = true
+				obj, err := kc.Tracker().Get(a.GetResource(), b.c.a.criuFailedNamespace(), nscapture.SessionName("sr-a"))
+				if err != nil {
+					return err
+				}
+				cm := obj.(*corev1.ConfigMap).DeepCopy()
+				tc.renew(cm.Data)
+				return kc.Tracker().Update(a.GetResource(), cm, b.c.a.criuFailedNamespace())
+			}
+			// The renewal lands at the first step after the sweep's read of
+			// the session: a later read of it, or the record's write.
+			kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.(k8stesting.GetAction).GetName() == nscapture.SessionName("sr-a") {
+					if sessionGets++; sessionGets == 2 {
+						return false, nil, renew(a)
+					}
+				}
+				return false, nil, nil
+			})
+			kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if cm, _ := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap); cm != nil && cm.Name == criuGroupConfigMapName(key) {
+					return false, nil, renew(a)
+				}
+				return false, nil, nil
+			})
+			b.c.resolveAbandonedVerifies(ctx, now)
+			if !renewed {
+				t.Fatal("the session was not renewed between the sweep's read and its write: the test proves nothing")
+			}
+			if d := b.get(t, key); d["state"] != criuGroupStateVerifying {
+				t.Fatalf("a session renewed after the sweep's read failed its capture: %v", d)
+			}
+		})
+	}
+}

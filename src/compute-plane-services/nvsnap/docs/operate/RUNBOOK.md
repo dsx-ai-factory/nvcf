@@ -295,7 +295,8 @@ spent attempts. The exception is a verify restore that ended cold while its name
 A `verifying` record whose namespace still exists but that nothing can verify any more is ended `restore-failed` by
 the same sweep, 70 min after its claim: its namespace has no restore session, or only an older capture's (the agent
 stopped, or a write failed, between publishing the record and opening the session), its session is `pending` or
-`restoring` past its wait with no `restoredPods` (the members ran on, or the restore's writes were lost), or the
+`restoring` past its wait with no `restoredPods` (the members ran on, or the restore's writes were lost; the session is
+ended `cold` first, only if it is still expired at that write, so a driver that renewed it keeps it), or the
 session is `restored` but the record has no `restoredPods`. Warning `nothing can verify the capture`. A structural
 refusal whose write failed is written again by the sweep, as the refusal, only while the agent that found it keeps
 running: the retry is held in that agent's memory. If the agent restarts first, the refusal is lost; the claim goes

@@ -1000,6 +1000,23 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 	if verifyOrphaned(d, key, sess, expired, now) == "" {
 		return
 	}
+	started, _ := time.Parse(time.RFC3339, d["startedAt"])
+	if expired != "" && sess.Record == key && !sess.CreatedAt.Before(started) && d[groupRestoredPodsKey] == "" &&
+		(sess.State == nscapture.SessionPending || sess.State == nscapture.SessionRestoring) {
+		// Its own session expired: fenced on the session as it is at the
+		// write (a driver may have renewed it, or begun its restore, since
+		// the read). Flipped cold, the capture fails as any whose verify
+		// restore ended cold (resolveColdVerify).
+		why, err := n.sessions.FlipColdIfExpired(ctx, d["sourceNamespace"], key, started)
+		if err != nil {
+			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end the expired restore session of a capture being verified; trying on the next sweep")
+			return
+		}
+		if why != "" {
+			n.resolveColdVerify(ctx, key, d["sourceNamespace"], log)
+		}
+		return
+	}
 	var why string
 	if err := n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		why = verifyOrphaned(d, key, sess, expired, now)
