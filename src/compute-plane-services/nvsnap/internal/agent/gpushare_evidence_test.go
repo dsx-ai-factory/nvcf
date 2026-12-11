@@ -932,13 +932,34 @@ func TestFailGroup_EvidenceBudgetHoldsWhenLogReadsHang(t *testing.T) {
 // The containers' logs are read in parallel: three slow reads that each
 // fit the budget all fit it together.
 func TestFailGroup_EvidenceReadsContainersInParallel(t *testing.T) {
-	withBudget(t, 600*time.Millisecond)
+	// No timing assumption on the reads themselves: each waits at a barrier
+	// that opens once every container's read has started. A serial reader
+	// never opens it; the watchdog then fails its reads (and releases them).
+	withBudget(t, 30*time.Second)
 	c, kc, _ := groupFixture(t)
 	leader := failedMembers(t, kc)
+	var mu sync.Mutex
+	started := map[string]bool{}
+	open := make(chan struct{})
+	watchdog := make(chan struct{}) // closed: every blocked read sees it
+	timer := time.AfterFunc(10*time.Second, func() { close(watchdog) })
+	t.Cleanup(func() { timer.Stop() })
 	c.a.podLogs = func(ctx context.Context, _, pod string, o *corev1.PodLogOptions) ([]byte, error) {
+		mu.Lock()
+		started[pod+"/"+o.Container] = true
+		if len(started) == gpushareLogTailContainers {
+			select {
+			case <-open:
+			default:
+				close(open)
+			}
+		}
+		mu.Unlock()
 		select {
-		case <-time.After(250 * time.Millisecond):
+		case <-open:
 			return []byte(pod + "/" + o.Container + " ran\n"), nil
+		case <-watchdog:
+			return nil, errors.New("the reads did not run in parallel")
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}

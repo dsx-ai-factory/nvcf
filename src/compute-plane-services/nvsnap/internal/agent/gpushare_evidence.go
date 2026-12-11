@@ -593,7 +593,12 @@ func readTail(r io.Reader, max int) ([]byte, error) {
 // log (and its retention). It is redacted before it is cut (a cut could
 // split a secret past recognition), and again by the agent's logger.
 func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string) {
-	lctx, span := tracing.Tracer().Start(ctx, "gpushare.evidence.log_tail", trace.WithSpanKind(trace.SpanKindClient))
+	// Bounded by failureEvidenceBudget, so a stalled API server cannot hold
+	// the pod informer's handler (the first failed run's path passes its
+	// context); a caller's earlier deadline still holds.
+	bctx, cancel := context.WithTimeout(ctx, failureEvidenceBudget)
+	defer cancel()
+	lctx, span := tracing.Tracer().Start(bctx, "gpushare.evidence.log_tail", trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
 	opts := failedRunLogOptions(pod, container)
 	want, _ := containerRestartCount(pod, container)
