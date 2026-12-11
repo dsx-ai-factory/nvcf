@@ -1192,6 +1192,25 @@ int main(int argc, char **argv)
         pthread_join(t, NULL);
         return 0;
     }
+    if (!strcmp(c, "refused_load")) {
+        /* The first release is refused before anything is destroyed (an
+         * unacknowledged event): the contexts were never released and have
+         * no recorded device name. The tool's rollback runs "load", which
+         * must leave them as they are and succeed. */
+        up(1);
+        fake_raise_qp_event(((struct vqp *)qa)->real);
+        pthread_create(&t, NULL, event_t, NULL);
+        for (int i = 0; i < 2000 && !__atomic_load_n(&got_event, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        int r = nvsnap_ibv_suspend(rep, sizeof(rep));
+        printf("suspend=%d qps_destroyed=%d\n", r, ((struct vqp *)qa)->real == NULL);
+        struct ibv_context *real = ((struct vctx *)ctx)->real;
+        char rrep[256] = "";
+        int rr = nvsnap_ibv_restore(rrep, sizeof(rrep));
+        for (char *q = rrep; *q; q++) if (*q == ' ') *q = '_';
+        printf("restore=%d same_ctx=%d restore_reply=%s\n", rr, ((struct vctx *)ctx)->real == real, rrep);
+        pthread_join(t, NULL);
+        return 0;
+    }
     if (!strcmp(c, "asyncgen")) {
         /* The wait outlives a suspend, restore and resume between its poll
          * and its read. */
@@ -2278,6 +2297,17 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["suspend"], "0", out)
         self.assertEqual((out["qps_destroyed"], out["reason"]), ("0", "unacked"), out)
         self.assertLess(int(out["took_ms"]), 2900, out)
+
+    def test_load_after_a_refused_first_release_succeeds(self):
+        # Review: a release refused before it destroys anything (here an
+        # unacknowledged event) leaves contexts that were never released,
+        # with no recorded device name. The rollback's "load" took that for
+        # a moved device, chose positional mapping and refused the open
+        # context; remap then never ran and the workload stayed released.
+        out = self.probe("refused_load")
+        self.assertNotEqual(out["suspend"], "0", out)
+        self.assertEqual(out["qps_destroyed"], "0", out)
+        self.assertEqual((out["restore"], out["same_ctx"]), ("0", "1"), out)
 
     def test_async_wait_that_outlived_a_restore_polls_again(self):
         out = self.probe("asyncgen", ASYNCGEN="1")

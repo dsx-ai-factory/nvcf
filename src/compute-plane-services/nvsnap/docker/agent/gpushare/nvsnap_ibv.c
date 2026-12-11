@@ -1651,8 +1651,11 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     struct ibv_device **l = n_ctxs ? R.get_device_list(&nd) : NULL;
     /* One mapping for the whole restore, retries too: from every captured
      * device, also one a failed attempt already opened (by position), so a
-     * retry does not open the rest by name onto a device already taken. */
-    for (int i = 0; i < n_ctxs; i++) by_pos |= !(l && find_dev(l, nd, ctxs[i]->cap));
+     * retry does not open the rest by name onto a device already taken.
+     * A context with no recorded name was opened after the last release
+     * (or before the first) and never closed: nothing to restore, it
+     * neither chooses the mapping nor is checked against it. */
+    for (int i = 0; i < n_ctxs; i++) by_pos |= ctxs[i]->cap[0] && !(l && find_dev(l, nd, ctxs[i]->cap));
     by_pos |= by_pos_kept;
     if (by_pos) by_pos_kept = 1;
     if (by_pos && l) n_now = dev_order(l, nd, now, &known);
@@ -1661,7 +1664,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
      * position: the devices changed between the attempts otherwise. */
     for (int i = 0; i < n_ctxs && by_pos && !bad; i++) {
         struct vctx *c = ctxs[i];
-        if (!c->real) continue;
+        if (!c->real || !c->cap[0]) continue;
         const char *name = reopen_name(c, now, n_now, by_pos, known, reply, n);
         if (!name) bad = 1;
         else if (strcmp(name, c->cur)) {
@@ -1790,7 +1793,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
      * this restore opened; what does not fit is counted, not cut. */
     for (int i = 0; i < n_ctxs && !bad; i++) {
         struct vctx *c = ctxs[i];
-        if (!strcmp(c->cur, c->cap)) continue;
+        if (!c->cap[0] || !strcmp(c->cur, c->cap)) continue;
         size_t o = strlen(moves);
         int w = snprintf(moves + o, sizeof(moves) - o, "%s%s on %s", moved ? ", " : "", c->cap, c->cur);
         if (omitted || w < 0 || o + (size_t)w >= sizeof(moves) - 24) moves[o] = 0, omitted++;  /* room for the count */
