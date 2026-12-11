@@ -444,7 +444,9 @@ highest major among the stack's stable tags and release branches. A train can
 be cut before its first stable tag, so the branches count too. If `VERSION`'s
 major is not already higher, the pull request sets `VERSION` to the next major
 (`M+1.0.0`). The next branch cut then opens `vM+1.0`. Later breaking changes
-for the same train leave `VERSION` alone.
+for the same train leave `VERSION` alone. A branch cut does not wait for open
+breaking pull requests, so each one repeats the comparison right before it
+merges and raises `VERSION` if a train was cut since review.
 
 ### Cutting a train
 

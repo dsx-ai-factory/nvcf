@@ -48,12 +48,16 @@ to that train's next minor by then.
 
 ```bash
 stack=self-managed   # or nvcf-compute-plane, observability
-{ git ls-remote --tags --refs origin "deploy/stacks/$stack/v*" \
-    | grep -E '/v[0-9]+\.[0-9]+\.[0-9]+$'
-  git ls-remote --heads origin "release-deploy/stacks/$stack/v*"
-} | sed -E 's|.*/v([0-9]+)\..*|\1|' | sort -n | tail -1   # highest cut major
+tags=$(git ls-remote --tags --refs origin "deploy/stacks/$stack/v*") &&
+branches=$(git ls-remote --heads origin "release-deploy/stacks/$stack/v*") &&
+printf '%s\n%s\n' "$tags" "$branches" \
+  | grep -E '/v[0-9]+\.[0-9]+(\.[0-9]+)?$' \
+  | sed -E 's|.*/v([0-9]+)\..*|\1|' | sort -n | tail -1   # highest cut major
 cat "deploy/stacks/$stack/VERSION"                       # next train
 ```
+
+If either `git ls-remote` fails, the command prints nothing. Fix the error and
+run it again; never decide from a partial result.
 
 - If the major in `VERSION` is higher than the highest cut major, an earlier
   change already bumped it. Leave `VERSION` alone.
@@ -61,7 +65,12 @@ cat "deploy/stacks/$stack/VERSION"                       # next train
   highest cut major) in the same pull request. For example, with a `v2.0`
   branch cut and `VERSION` at `2.1.0`, set `VERSION` to `3.0.0`.
 
-When you review a breaking stack change, run the same check.
+Branch cuts are manual and can land while a breaking pull request is open.
+For example, `VERSION` is already `2.0.0`, so the pull request leaves it alone,
+and then `v2.0` is cut and `main` moves to `2.1.0` before it merges. Run the
+check when you review a breaking stack change, and again on the rebased branch
+right before it merges. If a train was cut in between, raise `VERSION` before
+merging.
 
 See "Release branches" in
 [`docs/dev/github-release-process.md`](../../docs/dev/github-release-process.md).
