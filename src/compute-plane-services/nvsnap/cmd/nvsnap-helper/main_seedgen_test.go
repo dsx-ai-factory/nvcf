@@ -107,3 +107,64 @@ func TestSeedOfAGenerationNeverTakesAV1Rewrite(t *testing.T) {
 	_ = seedCmd(args[1 : len(args)-1])
 	oneGenerationOrCold(t, dst, nil, nil)
 }
+
+// CodeRabbit (#4140): a v1 pod (no --keep-owners) seeded from a cold
+// capture gets its copy opened to the engine's user, as v1's path does.
+func TestSeedOfAColdCaptureOpensAV1PodsCopy(t *testing.T) {
+	c := publishCapture(t, filesG1, linksG1)
+	if err := os.Chmod(filepath.Join(c.tree, "cache", "torchinductor", "b.so"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(filepath.Dir(c.marker), "ready")
+	put(t, plain, "")
+	c.marker = plain
+	dst := t.TempDir()
+	args := []string{}
+	for _, a := range seedArgs(c, dst)[1:] {
+		if a != "--keep-owners" {
+			args = append(args, a)
+		}
+	}
+	if err := seedCmd(args); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(filepath.Join(dst, "cache", "torchinductor", "b.so")); err != nil || fi.Mode().Perm()&0o066 != 0o066 {
+		t.Errorf("b.so %v %v: not opened to the engine's user", fi, err)
+	}
+}
+
+// CodeRabbit (#4140): a failure the helper cannot record would fail every
+// retry; it starts the engine cold instead.
+func TestSeedFailureItCannotRecordStartsCold(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes whatever the directory's mode")
+	}
+	c := publishCapture(t, filesG1, linksG1)
+	dst := t.TempDir()
+	if err := os.Chmod(dst, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dst, 0o755) })
+	if err := seedCmd(seedArgs(c, dst)[1:]); err != nil {
+		t.Errorf("seed: %v, want a cold start", err)
+	}
+	oneGenerationOrCold(t, dst, nil, nil)
+}
+
+// CodeRabbit (#4140): a mode the seed cannot give (Linux drops setgid
+// silently for a group the init is not in) is not published: the engine
+// starts cold rather than with a directory that behaves differently.
+func TestSeedNeverPublishesAModeItCouldNotGive(t *testing.T) {
+	c := publishCapture(t, filesG1, linksG1)
+	if err := os.Chmod(filepath.Join(c.tree, "cache", "torchinductor"), 0o775|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	saved := chmod
+	t.Cleanup(func() { chmod = saved })
+	chmod = func(p string, mode uint32) error { return saved(p, mode&^0o2000) }
+	dst := t.TempDir()
+	if err := seedCmd(seedArgs(c, dst)[1:]); err == nil {
+		t.Error("seeded with setgid lost")
+	}
+	oneGenerationOrCold(t, dst, nil, nil)
+}

@@ -40,13 +40,15 @@ func TestNSColdWorkloadEnvWins(t *testing.T) {
 	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env,
 		corev1.EnvVar{Name: "HF_HOME", Value: "/weights"},
 		corev1.EnvVar{Name: "HF_HUB_OFFLINE", Value: "1"},
-		corev1.EnvVar{Name: "HOME", Value: "/home/app"})
+		corev1.EnvVar{Name: "HOME", Value: "/home/app"},
+		// A compile cache the template would set: the pod's value stays.
+		corev1.EnvVar{Name: "TRITON_CACHE_DIR", Value: "/scratch/triton"})
 	got := b.admit(t, p)
 	if got.Annotations[FallbackReasonAnnotation] != FallbackNSCold {
 		t.Fatalf("annotations %v", got.Annotations)
 	}
 	main := got.Spec.Containers[0]
-	for name, want := range map[string]string{"HF_HOME": "/weights", "HOME": "/home/app", "HF_HUB_OFFLINE": "1"} {
+	for name, want := range map[string]string{"HF_HOME": "/weights", "HOME": "/home/app", "HF_HUB_OFFLINE": "1", "TRITON_CACHE_DIR": "/scratch/triton"} {
 		if n, v := envCount(main, name), fbEnv(main)[name]; n != 1 || v != want {
 			t.Errorf("%s: %d entries, last %q; want one, %q", name, n, v, want)
 		}

@@ -362,6 +362,9 @@ func seedGeneration(from, to, marker, label, index string, keepOwners, failOnce 
 	if fi, serr := os.Stat(stage); err == nil && serr == nil && keepOwners {
 		err = keepOwnerMode(to, fi, true)
 	}
+	if err == nil && !keepOwners {
+		openToAll(to) // a v1 pod's scratch, as seedCmd opens it
+	}
 	_ = os.RemoveAll(stage)
 	if err != nil {
 		if cerr := clearSeed(to); cerr != nil {
@@ -371,7 +374,11 @@ func seedGeneration(from, to, marker, label, index string, keepOwners, failOnce 
 			fmt.Printf("nvsnap: %s generation %s not seeded (%v); the engine starts without it\n", label, man.Gen, err)
 			return nil
 		}
-		_ = os.WriteFile(failed, nil, 0o644)
+		if werr := os.WriteFile(failed, nil, 0o644); werr != nil {
+			// Unrecorded, a retry would fail again: start cold now.
+			fmt.Printf("nvsnap: %s generation %s not seeded (%v), the failure not recorded (%v); the engine starts without it\n", label, man.Gen, err, werr)
+			return nil
+		}
 		return fmt.Errorf("seed %s generation %s: %w; the engine starts without it", label, man.Gen, err)
 	}
 	files := listFiles(to, index)
@@ -540,9 +547,23 @@ func keepOwnerMode(p string, info fs.FileInfo, exact bool) error {
 	if !exact || info.Mode()&fs.ModeSymlink != 0 {
 		return nil
 	}
-	// After the chown, which clears setuid and setgid.
-	return syscall.Chmod(p, st.Mode&0o7777)
+	// After the chown, which clears setuid and setgid. Linux drops setgid
+	// silently for a group the caller is not in: the mode is checked.
+	if err := chmod(p, st.Mode&0o7777); err != nil {
+		return err
+	}
+	var got syscall.Stat_t
+	if err := syscall.Stat(p, &got); err != nil {
+		return err
+	}
+	if got.Mode&0o7777 != st.Mode&0o7777 {
+		return fmt.Errorf("%s: mode %o, the source has %o", p, got.Mode&0o7777, st.Mode&0o7777)
+	}
+	return nil
 }
+
+// chmod is syscall.Chmod; a variable for tests.
+var chmod = syscall.Chmod
 
 func copyFile(src, dst string, info fs.FileInfo) error {
 	in, err := os.Open(src)
