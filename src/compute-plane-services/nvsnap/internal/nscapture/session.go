@@ -331,6 +331,20 @@ func (s *Sessions) FlipColdFrom(ctx context.Context, ns, from, why string) (bool
 	return flipped, err
 }
 
+// CreateCold opens namespace ns's session for record already cold, with
+// why, when it has none: a decision taken on a lookup that found no
+// session is fenced on the session's creation (one opened since, by
+// admission, keeps it). It reports whether this call created it.
+func (s *Sessions) CreateCold(ctx context.Context, ns, record, why string) (bool, error) {
+	cm := s.newSessionCM(ns, record)
+	cm.Data["state"], cm.Data["reason"], cm.Data["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), cm.Data["createdAt"]
+	_, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
+	if apierrors.IsAlreadyExists(err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // FlipColdIfExpired ends namespace ns's session as cold when, as it is at
 // the write, it is record's, created no earlier than since, pending or
 // restoring, and past its wait (ExpiredWhy). It returns why it flipped it,

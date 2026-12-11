@@ -1435,3 +1435,44 @@ func TestOrphanedVerifyColdSessionIsResolvedByTheNextSweep(t *testing.T) {
 		t.Fatalf("the next sweep left the capture %q with its session cold: nothing else ends it: %v", d["state"], d)
 	}
 }
+
+// The sweep looks the session up, finds none (404), and would end the
+// capture; admission may open the capture's pending session between that
+// lookup and the write. The end is fenced on the session: the capture
+// stays verifying, its session as admission opened it.
+func TestOrphanedVerifyWithNoSessionIsFencedOnTheSessionAtTheWrite(t *testing.T) {
+	now := time.Now()
+	b := newAbandonBed(t, "GB300-orphan-404-fence")
+	ctx := context.Background()
+	key := b.key()
+	b.namespace(t, "sr-a", now.Add(-3*time.Hour))
+	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+		"startedAt": now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)})
+	kc := b.c.a.kubeClient.(*fake.Clientset)
+	opened := false
+	kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if opened || a.(k8stesting.GetAction).GetName() != nscapture.SessionName("sr-a") {
+			return false, nil, nil
+		}
+		// The sweep's lookup answers 404; admission opens the session
+		// right after.
+		opened = true
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: nscapture.SessionName("sr-a"), Namespace: b.c.a.criuFailedNamespace()},
+			Data: map[string]string{"namespace": "sr-a", "record": key, "state": nscapture.SessionPending,
+				"createdAt": time.Now().UTC().Format(time.RFC3339Nano)}}
+		if err := kc.Tracker().Add(cm); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewNotFound(a.GetResource().GroupResource(), nscapture.SessionName("sr-a"))
+	})
+	b.c.resolveAbandonedVerifies(ctx, now)
+	if !opened {
+		t.Fatal("the sweep never looked the session up: the test proves nothing")
+	}
+	if d := b.get(t, key); d["state"] != criuGroupStateVerifying {
+		t.Fatalf("a session opened after the sweep's 404 lookup did not keep the verification: %v", d)
+	}
+	if sess, err := b.n.sessions.Get(ctx, "sr-a"); err != nil || sess == nil || sess.State != nscapture.SessionPending {
+		t.Fatalf("the session admission opened is %+v (%v), want it pending", sess, err)
+	}
+}

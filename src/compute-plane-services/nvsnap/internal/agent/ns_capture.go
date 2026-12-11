@@ -1025,9 +1025,33 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 		}
 		return
 	}
+	if sess == nil {
+		// No session at the lookup: fenced on the session's creation. A
+		// cold one opened for the capture fails it as any whose verify
+		// restore ended cold; one admission opened since keeps it.
+		created, err := n.sessions.CreateCold(ctx, d["sourceNamespace"], key, "nothing can verify the capture: "+verifyOrphaned(d, key, nil, "", now))
+		if err != nil {
+			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end a capture nothing can verify; trying on the next sweep")
+			return
+		}
+		if created {
+			n.resolveColdVerify(ctx, key, d["sourceNamespace"], log)
+		}
+		return
+	}
 	var why string
 	if err := n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		why = verifyOrphaned(d, key, sess, expired, now)
+		// The session read again with the record: decided on both as
+		// they are at the write, not on the sweep's first look.
+		why = ""
+		fresh, err := n.sessions.Get(ctx, d["sourceNamespace"])
+		if err != nil || fresh == nil {
+			return false // gone since: the next sweep fences its absence
+		}
+		if fresh.Record == key && !fresh.CreatedAt.Before(started) && fresh.State != nscapture.SessionRestored {
+			return false // its own session now: the fenced paths above decide, next sweep
+		}
+		why = verifyOrphaned(d, key, fresh, n.sessions.ExpiredWhy(fresh), now)
 		return why != "" && endCapture(d, d["startedAt"], "nothing can verify the capture: "+why)
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {
