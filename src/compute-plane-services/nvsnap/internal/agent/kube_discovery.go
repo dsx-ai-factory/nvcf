@@ -433,7 +433,7 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 		}
 	}
 	from := parseAddrs(old)
-	walkStrings(v, false, func(s string, _ bool) string {
+	walkStrings(v, false, "", func(s string, _, _ bool) string {
 		var b strings.Builder
 		last, moved := 0, false
 		for _, h := range addressTokens(s) {
@@ -483,12 +483,11 @@ func parseAddrs(ips []string) []netip.Addr {
 	return out
 }
 
-// foreignAddress returns what spec names, in any string, that is not an
-// address of ips: an address standing as a whole address
-// (addressTokens), or a host where a peer connects (endpointHost: a
-// URL's host, or a transport's) that is another address, a name, or a
-// host it cannot tell, such as an IPv6 address with its port and no
-// brackets. "" when there is none. Every string is judged: a restore moves
+// foreignAddress returns what spec names that is not an address of ips:
+// in any string, an address standing as a whole address (addressTokens);
+// in a transport or a model card file path, a host where a peer connects
+// (endpointHost) that is another address, a name, or a host it cannot
+// tell, such as an IPv6 address with its port and no brackets. "" when there is none. Every string is judged: a restore moves
 // only the pod's addresses, and a worker may publish its address under
 // any key.
 func foreignAddress(spec json.RawMessage, ips []string) string {
@@ -498,7 +497,7 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 	}
 	own := parseAddrs(ips)
 	other := ""
-	walkStrings(v, false, func(s string, transport bool) string {
+	walkStrings(v, false, "", func(s string, transport, path bool) string {
 		if other != "" {
 			return s
 		}
@@ -507,6 +506,9 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 				other = s[h.start:h.end]
 				return s
 			}
+		}
+		if !transport && !path {
+			return s // a name elsewhere is not where a peer connects
 		}
 		h, ok := endpointHost(s, transport)
 		switch {
@@ -521,15 +523,16 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 	return other
 }
 
-// addressTokens returns the addresses that stand whole in s: a run of hex
-// digits, dots and colons, not part of a word, that is an IPv4 or IPv6
-// address (10.0.0.1 is not part of 10.0.0.12, 1.10.0.0.1 or worker10.0.0.1;
-// a sentence's final dot is not the address's), or that is one followed by
-// its port (10.0.0.1:80, an unbracketed fd00::5:44325 whose last group
-// cannot be an address's) or by a colon. An IPv6 address does not start
-// with a colon unless it is IPv4-mapped (::ffff:10.0.0.1), so that text
-// such as ::1 or a colon-separated word is no address; the unspecified
-// address is none.
+// addressTokens returns the addresses that stand whole in s. A run of hex
+// digits, dots and colons not part of a word (10.0.0.1 is not part of
+// 10.0.0.12, 1.10.0.0.1 or worker10.0.0.1; a sentence's final dot is not
+// the address's) holds them: the run itself when it is an address, else
+// its colon-separated pieces that are, longest first (10.0.0.1:80,
+// host:10.0.0.1, 10.0.0.1:10.0.0.2, an unbracketed fd00::5:44325 whose
+// last group cannot be an address's). A run that follows a word keeps
+// only the pieces after a colon (host:10.0.0.1). An IPv6 address does not
+// start with a colon unless it is IPv4-mapped (::ffff:10.0.0.1), so text
+// such as ::1 is no address; the unspecified address is none.
 func addressTokens(s string) []endpoint {
 	var out []endpoint
 	for i := 0; i < len(s); {
@@ -543,20 +546,37 @@ func addressTokens(s string) []endpoint {
 		}
 		start, end := i, j
 		i = j
-		if (start > 0 && wordChar(s[start-1])) || (end < len(s) && wordChar(s[end])) {
+		if end < len(s) && wordChar(s[end]) {
 			continue
 		}
 		for end > start && s[end-1] == '.' {
 			end--
 		}
-		if h, ok := tokenAddr(start, s[start:end]); ok {
-			out = append(out, h)
-			continue
+		// Piece bounds: the run's ends and its single colons.
+		lefts, rights := []int{start}, []int{end}
+		for k := start; k < end; k++ {
+			if s[k] == ':' {
+				lefts, rights = append(lefts, k+1), append(rights, k)
+			}
 		}
-		// An address followed by its port, or by a colon alone.
-		if k := strings.LastIndexByte(s[start:end], ':'); k > 0 && (k == end-start-1 || isPort(s[start+k+1:end])) {
-			if h, ok := tokenAddr(start, s[start:start+k]); ok {
-				out = append(out, h)
+		afterWord := start > 0 && wordChar(s[start-1])
+		next := start // pieces before it are taken
+		for _, l := range lefts {
+			if l < next || (l == start && afterWord) {
+				continue
+			}
+			best, ok := endpoint{}, false
+			for _, r := range rights {
+				if r <= l {
+					continue
+				}
+				if h, good := tokenAddr(l, s[l:r]); good && (!ok || r > best.end) {
+					best, ok = h, true
+				}
+			}
+			if ok {
+				out = append(out, best)
+				next = best.end
 			}
 		}
 	}
@@ -754,21 +774,22 @@ func isPort(s string) bool {
 var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
 
 // walkStrings replaces, in place, every string of v with f's result; f
-// learns whether the string is under a "transport" key.
-func walkStrings(v any, in bool, f func(s string, transport bool) string) any {
+// learns whether the string is under a "transport" key, and whether its
+// key is "path" (a model card file, which a frontend fetches).
+func walkStrings(v any, in bool, key string, f func(s string, transport, path bool) string) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, e := range t {
-			t[k] = walkStrings(e, in || k == "transport", f)
+			t[k] = walkStrings(e, in || k == "transport", k, f)
 		}
 		return t
 	case []any:
 		for i, e := range t {
-			t[i] = walkStrings(e, in, f)
+			t[i] = walkStrings(e, in, key, f)
 		}
 		return t
 	case string:
-		return f(t, in)
+		return f(t, in, key == "path")
 	case json.Number:
 		// As an unstructured object holds numbers.
 		if i, err := t.Int64(); err == nil {

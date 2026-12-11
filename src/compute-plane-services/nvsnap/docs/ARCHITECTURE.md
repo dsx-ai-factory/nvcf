@@ -380,15 +380,18 @@ is a group record: a ConfigMap naming every member's checkpoint
    family wherever it stands as a whole address, in any string: transports,
    model card file URLs, and fields such as an SGLang prefill worker's
    `bootstrap_host` (addresses compared parsed, so every form matches). A
-   registration that would still name a captured address, or another host,
-   is not written, and the instance starts again (`movePodAddresses`,
+   registration that would still name a captured address, any other
+   address, or another host in a transport or a model card file URL, is
+   not written, and the instance starts again (`movePodAddresses`,
    `foreignAddress`, `addressTokens`, `endpointHost`). Anything before
    a port, or in a URL's host, is a host whatever its spelling (a name
    starting with a digit, a malformed name, an empty host): only the pod's
    own address passes, and one parser decides it for capture and restore.
    A capture
    refuses a registration that names, in any string, an address other than
-   its pod's, or serves at a host other than its pod's address. Every registration is written only once the restore succeeded
+   its pod's, or serves at a host other than its pod's address. Text that
+   reads as an address, such as a four-part version (`1.2.3.4`), refuses
+   the capture too: the pod starts cold. Every registration is written only once the restore succeeded
    (its instance IDs are claimed, and its name checked, before): a
    placeholder can look ready before its engine is restored. A write that
    still fails after 30 s fails the restore

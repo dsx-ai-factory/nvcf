@@ -62,6 +62,12 @@ func TestMovePodAddressesMovesABootstrapHost(t *testing.T) {
 		{"::ffff:10.0.0.5", "::ffff:10.0.1.5"},
 		{"see 10.0.0.5.", "see 10.0.1.5."},
 		{"10.0.0.5:", "10.0.1.5:"},
+		// After a word and a colon, as a key=value or scheme-less form.
+		{"host:10.0.0.5", "host:10.0.1.5"},
+		{"addr:10.0.0.5:8998", "addr:10.0.1.5:8998"},
+		{"bad:10.0.0.5", "bad:10.0.1.5"},
+		{"ip:fd00::5", "ip:fd00::7"},
+		{"10.0.0.5:10.0.0.5", "10.0.1.5:10.0.1.5"},
 		{"10.0.0.50", "10.0.0.50"},           // a longer address
 		{"worker10.0.0.5", "worker10.0.0.5"}, // part of a word
 		{"1.10.0.0.5", "1.10.0.0.5"},         // not an address
@@ -100,14 +106,18 @@ func TestForeignAddressJudgesEveryString(t *testing.T) {
 	if other := foreignAddress(raw, []string{"10.0.0.5"}); other != "" {
 		t.Errorf("the pod's own bootstrap host refused: %s", other)
 	}
-	for _, host := range []string{"10.0.0.9", "fd00::9", "[fd00::9]:8998", "http://worker-old:8998"} {
+	for _, host := range []string{"10.0.0.9", "fd00::9", "[fd00::9]:8998", "http://10.0.0.9:8998", "host:10.0.0.9"} {
 		raw, _ := json.Marshal(sglangPrefillSpec("10.0.0.5", host, 1))
 		if other := foreignAddress(raw, []string{"10.0.0.5"}); other == "" {
 			t.Errorf("bootstrap_host %q passed the capture: the restore cannot move it", host)
 		}
 	}
 	// Text that holds no address is no reason to refuse.
-	for _, s := range []string{"Qwen 1.2.3", "v0.6.3.post1", "dynamo::llm::Model", "at 12:34:56", "1c4c47d2f1de51"} {
+	// Nor is a URL naming a host outside a transport or a file path, such
+	// as a model hub's: a restore moves addresses, and a name there is not
+	// where a peer connects to the worker.
+	for _, s := range []string{"Qwen 1.2.3", "v0.6.3.post1", "dynamo::llm::Model", "at 12:34:56", "1c4c47d2f1de51",
+		"hf://Qwen/Qwen3-0.6B", "https://huggingface.co/Qwen/Qwen3"} {
 		raw, _ := json.Marshal(map[string]any{"display_name": s})
 		if other := foreignAddress(raw, []string{"10.0.0.5"}); other != "" {
 			t.Errorf("%q refused as %q", s, other)

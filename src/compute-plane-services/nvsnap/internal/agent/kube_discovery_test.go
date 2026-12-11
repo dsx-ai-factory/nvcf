@@ -746,8 +746,8 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 
 // A URL in a field a peer does not fetch from, such as a model name, moves
 // too: a captured address is moved wherever it stands. A URL naming
-// another host, in any field, stops the restore: the restore cannot tell
-// a name from where a peer connects.
+// another host there (a model hub's) does not stop the restore: only a
+// transport or a file path names where a peer connects.
 func TestMovePodAddressesURLShapedNames(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
@@ -766,8 +766,8 @@ func TestMovePodAddressesURLShapedNames(t *testing.T) {
 	}
 	card["display_name"] = "http://worker-old/model"
 	raw, _ = json.Marshal(spec)
-	if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err == nil {
-		t.Error("a URL naming another host was restored")
+	if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err != nil {
+		t.Errorf("a URL-shaped model name stopped the restore: %v", err)
 	}
 }
 
