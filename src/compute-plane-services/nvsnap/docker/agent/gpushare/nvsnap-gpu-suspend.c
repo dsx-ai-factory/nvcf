@@ -2461,6 +2461,27 @@ static void cat_file(const char *name, long from)
     fclose(fp);
 }
 
+/* A holder marker whose holder is gone, of a pid that is not stopped: 1.
+ * Anything not proven stale (a live holder pid, a stopped or unreadable
+ * pid, an unreadable marker) counts as suspended. */
+static int holder_is_stale(const char *marker, int pid)
+{
+    int holder = 0;
+    FILE *fp = state_fopen(marker);
+    if (!fp) return 0;
+    if (fscanf(fp, "%d", &holder) != 1) holder = 0;
+    fclose(fp);
+    if (holder <= 0 || kill(holder, 0) == 0 || errno != ESRCH) return 0;
+    char p[64], st[512];
+    snprintf(p, sizeof(p), "/proc/%d/stat", pid);
+    FILE *f = fopen(p, "re");
+    if (!f) return 0;
+    int ok = fgets(st, sizeof(st), f) != NULL;
+    fclose(f);
+    const char *e = ok ? strrchr(st, ')') : NULL;  /* the state follows the command's closing parenthesis */
+    return e && e[1] == ' ' && e[2] != 'T' && e[2] != 't' && e[2] != 'Z' && e[2] != 'X';
+}
+
 static int suspend(const int *pids, int n, unsigned timeout_ms)
 {
     char log[256], path[256];
@@ -2470,6 +2491,13 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
      * the pid is already suspended is not known. */
     if (state_dir() < 0) { set_result("refused", "unknown", "state"); return -1; }
     state_path(path, sizeof(path), pids[0], "holder");
+    if (state_exists(path) && holder_is_stale(path, pids[0])) {
+        /* Its holder is gone and the pid runs: a resume thawed it but could
+         * not remove the marker. Not suspended; the marker goes. */
+        fprintf(stderr, "pid=%d: stale holder marker (" STATE_DIR "/%s; holder gone, pid running): removed\n",
+                pids[0], path);
+        state_unlink(path);
+    }
     if (state_exists(path)) {
         fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[0], path);
         set_result("refused", "suspended", "already-suspended");

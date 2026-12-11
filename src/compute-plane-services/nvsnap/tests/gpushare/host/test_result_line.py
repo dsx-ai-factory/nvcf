@@ -312,6 +312,48 @@ class ResultLine(unittest.TestCase):
         self.assertIn("refusing to use it", p.stderr)
         self.result(p, "suspend", "refused", "unknown", "state")
 
+    def own_state_dir_tool(self):
+        """A tool built with its own state directory (mode 0700), and it."""
+        d = os.path.join(tempfile.mkdtemp(dir=self.tmp), "sd")
+        os.mkdir(d, 0o700)
+        tool = os.path.join(os.path.dirname(d), "nvsnap-gpu-suspend")
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, '-DSTATE_DIR="%s"' % d,
+                        "-o", tool, os.path.join(SRC, "nvsnap-gpu-suspend.c"), "-ldl", "-lpthread"], check=True)
+        return tool, d
+
+    def run_tool(self, tool, *args):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0")
+        return subprocess.run([tool, *args], env=env, capture_output=True, text=True, timeout=60)
+
+    def stale_holder(self, d):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        with open(os.path.join(d, "%d.holder" % self.pid), "w") as f:
+            f.write("%d\n" % gone.pid)
+
+    def test_stale_holder_marker_of_a_running_pid_does_not_block_a_suspend(self):
+        # Pass 14: a resume thawed the pid but could not remove its holder
+        # marker; the next suspend reported refused/suspended, and the
+        # agent replaced a healthy source.
+        tool, d = self.own_state_dir_tool()
+        self.stale_holder(d)
+        p = self.run_tool(tool, "suspend", str(self.pid))
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        self.result(p, "suspend", "ok", "suspended", "none")
+        self.assertIn("stale", p.stderr)
+
+    def test_stale_holder_marker_of_a_stopped_pid_stays_suspended(self):
+        # Control: the holder is gone but the pid is SIGSTOPped (after
+        # "stop"): it serves nothing, so the refusal keeps "suspended".
+        tool, d = self.own_state_dir_tool()
+        self.stale_holder(d)
+        os.kill(self.pid, signal.SIGSTOP)
+        try:
+            p = self.run_tool(tool, "suspend", str(self.pid))
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.result(p, "suspend", "refused", "suspended", "already-suspended")
+
     def test_failed_lock_whose_rollback_fails(self):
         p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")
         self.result(p, "suspend", "failed", "suspended", "rollback")
