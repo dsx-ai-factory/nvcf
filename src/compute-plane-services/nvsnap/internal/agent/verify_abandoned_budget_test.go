@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -18,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -93,7 +95,7 @@ func (b *abandonBed) get(t *testing.T, key string) map[string]string {
 }
 
 // leader is a pod of a new instance in namespace ns.
-func leaderIn(ns string) *corev1.Pod {
+func stsLeaderIn(ns string) *corev1.Pod {
 	p := stsRank("engine-0", "0", "1", "sts-new", true)
 	p.Namespace = ns
 	return &p
@@ -117,7 +119,7 @@ func TestAbandonedVerify_NewInstanceCapturesAtLastAttempt(t *testing.T) {
 				"captures": strconv.Itoa(criuGroupMaxCaptures), groupAbandonedKey: "2026-12-01T10:00:00Z",
 				"startedAt": "2026-12-01T09:30:00Z"})
 
-			if !b.c.groupRecaptures(ctx, b.get(t, key)) {
+			if !b.c.recapturesNoNS(ctx, b.get(t, key)) {
 				t.Fatal("a capture whose namespace is gone still counts as an attempt spent: the configuration is never captured again")
 			}
 			if v2 {
@@ -128,7 +130,7 @@ func TestAbandonedVerify_NewInstanceCapturesAtLastAttempt(t *testing.T) {
 					t.Fatalf("the new instance's capture is refused: %q busy %v err %v", why, busy, err)
 				}
 			}
-			claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+			claimed, err := b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn("sr-new"), 1)
 			if err != nil || claimed == nil {
 				t.Fatalf("claim = %v, %v; want the record taken over", claimed, err)
 			}
@@ -161,16 +163,16 @@ func TestAbandonedVerify_ClaimWaitsWhenTheAbandonWriteFails(t *testing.T) {
 					return false, nil, nil
 				}
 				failed = true
-				return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+				return true, nil, errWriteRefused()
 			})
-			claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+			claimed, err := b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn("sr-new"), 1)
 			if err != nil || claimed != nil {
 				t.Fatalf("claim with the abandon write failed = %v, %v; want no claim", claimed, err)
 			}
 			if d := b.get(t, key); d["state"] != criuGroupStateVerifying || d["captures"] != "1" || d[groupAbandonedCapturesKey] != "" {
 				t.Fatalf("the record changed although its abandonment was not written: %v", d)
 			}
-			claimed, err = b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+			claimed, err = b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn("sr-new"), 1)
 			if err != nil || claimed == nil {
 				t.Fatalf("claim once the write succeeds = %v, %v; want the record taken over", claimed, err)
 			}
@@ -197,7 +199,7 @@ func TestAbandonedVerify_SameNamedNamespace(t *testing.T) {
 	b.record(t, "k-v1", false, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a",
 		"captures": "1", "startedAt": rfc(started)})
 
-	if !b.c.groupRecaptures(ctx, b.get(t, key)) {
+	if !b.c.recapturesNoNS(ctx, b.get(t, key)) {
 		t.Error("the recreated namespace's instance may not capture: the old verification still blocks it")
 	}
 	if _, found, err := b.n.record(ctx, "sr-a", map[string]string{"function-version-id": b.fv}); found || err != nil {
@@ -220,7 +222,7 @@ func TestAbandonedVerify_SameNamedNamespace(t *testing.T) {
 	b.namespace(t, "sr-b", started.Add(-time.Hour))
 	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-b",
 		"captures": "1", "startedAt": rfc(started)})
-	if b.c.groupRecaptures(ctx, b.get(t, key)) {
+	if b.c.recapturesNoNS(ctx, b.get(t, key)) {
 		t.Error("a verification whose namespace still exists was released")
 	}
 	b.c.resolveAbandonedVerifies(ctx, time.Now())
@@ -255,7 +257,7 @@ func TestAbandonedVerify_RealFailureStillCounts(t *testing.T) {
 	if d["state"] != criuGroupStateRestoreFailed || d[groupAbandonedCapturesKey] != "" || d[groupAbandonedKey] != "" {
 		t.Fatalf("a verify restore that ended cold was taken for abandoned: %v", d)
 	}
-	if b.c.groupRecaptures(ctx, d) {
+	if b.c.recapturesNoNS(ctx, d) {
 		t.Error("a configuration whose attempts failed is captured again")
 	}
 	if why, _, _ := b.e.RecordBlocks(ctx, key, "sticky"); why == "" {
@@ -276,7 +278,7 @@ func TestAbandonedVerify_NoLoop(t *testing.T) {
 	for i := range 10 {
 		ns := fmt.Sprintf("sr-%d", i)
 		b.namespace(t, ns, time.Now().Add(-time.Hour))
-		claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn(ns), 1)
+		claimed, err := b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn(ns), 1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +351,7 @@ func TestAbandonedVerify_StuckRecordsResolveInOneSweep(t *testing.T) {
 		if d["state"] != criuGroupStateAbandoned || d[groupAbandonedCapturesKey] != "1" || !recordFinal(d) {
 			t.Errorf("%s: not ended in one sweep: %v", k, d)
 		}
-		if !b.c.groupRecaptures(ctx, d) {
+		if !b.c.recapturesNoNS(ctx, d) {
 			t.Errorf("%s: still blocks the configuration's next capture", k)
 		}
 	}
@@ -387,7 +389,7 @@ func TestAbandonedVerify_V2CommitKeepsTheAbandonedCount(t *testing.T) {
 		t.Helper()
 		b.namespace(t, ns, time.Now().Add(-time.Hour))
 		plan := &nscapture.Plan{Namespace: ns, Scope: "function-version/" + b.fv,
-			Members: []nscapture.Member{{Pod: leaderIn(ns), Slot: slotOf(t), GPU: true}}}
+			Members: []nscapture.Member{{Pod: stsLeaderIn(ns), Slot: slotOf(t), GPU: true}}}
 		ok, started, err := b.e.ClaimRecord(ctx, key, plan)
 		if err != nil || !ok {
 			t.Fatalf("%s: claim = %v, %v; want the record", ns, ok, err)
@@ -428,7 +430,7 @@ func TestAbandonedVerify_V2CommitKeepsTheAbandonedCount(t *testing.T) {
 		t.Fatalf("one attempt spent, and the configuration is refused: %q, %v", why, err)
 	}
 	b.namespace(t, "sr-next", time.Now().Add(-time.Hour))
-	if claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-next"), 1); err != nil || claimed == nil {
+	if claimed, err := b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn("sr-next"), 1); err != nil || claimed == nil {
 		t.Fatalf("claim = %v, %v; want the configuration captured again", claimed, err)
 	}
 }
@@ -442,7 +444,7 @@ func TestAbandonedVerify_V1CommitKeepsTheAbandonedCount(t *testing.T) {
 	capture := func(ns string) {
 		t.Helper()
 		b.namespace(t, ns, time.Now().Add(-time.Hour))
-		claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn(ns), 1)
+		claimed, err := b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn(ns), 1)
 		if err != nil || claimed == nil {
 			t.Fatalf("%s: claim = %v, %v; want the record", ns, claimed, err)
 		}
@@ -476,7 +478,7 @@ func TestAbandonedVerify_V1CommitKeepsTheAbandonedCount(t *testing.T) {
 		t.Fatalf("after the failed restore: %v", d)
 	}
 	b.namespace(t, "v1-next", time.Now().Add(-time.Hour))
-	if claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("v1-next"), 1); err != nil || claimed == nil {
+	if claimed, err := b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn("v1-next"), 1); err != nil || claimed == nil {
 		t.Fatalf("claim = %v, %v; want the configuration captured again", claimed, err)
 	}
 }
@@ -627,7 +629,7 @@ func TestOlderRuleRecapture_OncePerRuleWhateverTheBudget(t *testing.T) {
 		t.Fatalf("admission served the older-rule record (found %v, err %v): every namespace would start cold", found, err)
 	}
 	plan := &nscapture.Plan{Namespace: "sr-new", Scope: "function-version/" + b.fv,
-		Members: []nscapture.Member{{Pod: leaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
+		Members: []nscapture.Member{{Pod: stsLeaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
 	ok, started, err := b.e.ClaimRecord(ctx, key, plan)
 	if err != nil || !ok {
 		t.Fatalf("claim = %v, %v", ok, err)
@@ -1094,7 +1096,7 @@ func TestOlderRuleRecapture_ForgetPodClearsLapsed(t *testing.T) {
 func TestNSClaimRecordEndsAClaimItCannotMark(t *testing.T) {
 	plan := func(b *abandonBed) *nscapture.Plan {
 		return &nscapture.Plan{Namespace: "sr-new", Scope: "function-version/" + b.fv,
-			Members: []nscapture.Member{{Pod: leaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
+			Members: []nscapture.Member{{Pod: stsLeaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
 	}
 	t.Run("mark write fails", func(t *testing.T) {
 		b := newAbandonBed(t, "GB300-claim-mark-fails")
@@ -1108,7 +1110,7 @@ func TestNSClaimRecordEndsAClaimItCannotMark(t *testing.T) {
 				return false, nil, nil
 			}
 			failed = true
-			return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+			return true, nil, errWriteRefused()
 		})
 		ok, _, err := b.e.ClaimRecord(ctx, key, plan(b))
 		if ok || err == nil {
@@ -1165,11 +1167,69 @@ func TestNSRestoreEndsAVerificationWhoseRestoredPodsCannotBeRecorded(t *testing.
 					return false, nil, nil
 				}
 				failed = true
-				return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+				return true, nil, errWriteRefused()
 			})
-			(&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0")
+			(&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", func(context.Context) (bool, error) { return true, nil })
 			if d := b.get(t, key); d["state"] != tc.want {
 				t.Fatalf("record is %q after the restored pods could not be recorded, want %q: %v", d["state"], tc.want, d)
+			}
+		})
+	}
+}
+
+// A restore attempt that lost the namespace (owns false, or the session
+// unreadable) records nothing on the record: neither its restored pods
+// on success nor, when that write fails, the end of the capture being
+// verified. The control (owns true) records them.
+func TestNSRestoreRecordsNothingOnceItLostTheNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		owns      func(context.Context) (bool, error)
+		writeFail bool
+		recorded  bool
+	}{
+		{"owns: records", func(context.Context) (bool, error) { return true, nil }, false, true},
+		{"lost: success writes nothing", func(context.Context) (bool, error) { return false, nil }, false, false},
+		{"session unreadable: writes nothing", func(context.Context) (bool, error) { return false, errors.New("timeout") }, false, false},
+		{"lost: failure ends nothing", func(context.Context) (bool, error) { return false, nil }, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-stale-record-"+strings.ReplaceAll(tc.name, " ", "-"))
+			key := b.key()
+			b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+				"startedAt": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)})
+			before := b.get(t, key)
+			if tc.writeFail {
+				// The first write (the restored pods) fails; the end of
+				// the capture would be the next.
+				kc := b.c.a.kubeClient.(*fake.Clientset)
+				failed := false
+				kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					if failed {
+						return false, nil, nil
+					}
+					failed = true
+					return true, nil, errWriteRefused()
+				})
+			}
+			owns := tc.owns
+			if tc.writeFail {
+				// Owned at the first write, lost before the second.
+				n := 0
+				owns = func(ctx context.Context) (bool, error) {
+					if n++; n == 1 {
+						return true, nil
+					}
+					return tc.owns(ctx)
+				}
+			}
+			(&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", owns)
+			after := b.get(t, key)
+			if got := after[groupRestoredPodsKey] != ""; got != tc.recorded {
+				t.Fatalf("restored pods recorded %v, want %v: %v", got, tc.recorded, after)
+			}
+			if !tc.recorded && !maps.Equal(before, after) {
+				t.Fatalf("a stale attempt changed the record:\n was %v\n now %v", before, after)
 			}
 		})
 	}
@@ -1303,7 +1363,7 @@ func TestStructuralRefusalThatFailsToPersistIsWrittenAgainAsARefusal(t *testing.
 	key := b.key()
 	b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
 	plan := &nscapture.Plan{Namespace: "sr-new", Scope: "function-version/" + b.fv,
-		Members: []nscapture.Member{{Pod: leaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
+		Members: []nscapture.Member{{Pod: stsLeaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
 	ok, started, err := b.e.ClaimRecord(ctx, key, plan)
 	if err != nil || !ok {
 		t.Fatalf("claim = %v, %v", ok, err)
@@ -1315,7 +1375,7 @@ func TestStructuralRefusalThatFailsToPersistIsWrittenAgainAsARefusal(t *testing.
 			return false, nil, nil
 		}
 		failed = true
-		return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+		return true, nil, errWriteRefused()
 	})
 	q := &nscapture.Refusal{Reason: nscapture.ReasonQuiesceRefused, Detail: "a process holds a device the dump cannot save"}
 	if _, err := b.e.CommitRecord(ctx, key, started, nscapture.Record{Key: key, State: nscapture.StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, q); err == nil {
@@ -1429,7 +1489,7 @@ func TestOrphanedVerifyColdSessionIsResolvedByTheNextSweep(t *testing.T) {
 			return false, nil, nil
 		}
 		failed = true
-		return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+		return true, nil, errWriteRefused()
 	})
 	b.c.resolveAbandonedVerifies(ctx, now)
 	if sess, err := b.n.sessions.Get(ctx, "sr-a"); err != nil || sess == nil || sess.State != nscapture.SessionCold || !failed {
@@ -1629,13 +1689,25 @@ func TestUnfilledElsewhere_CountsOnlyAgainstTheCaptureRestored(t *testing.T) {
 	}
 	log := quietEntry()
 
-	b.n.unfilledElsewhere(ctx, key, "sr-other", nscapture.Record{Namespace: "sr-src", Checkpoints: []string{"ck-A0"}}, "a slot never ran", log)
+	b.n.unfilledElsewhere(ctx, key, "sr-other", nscapture.Record{Namespace: "sr-src", Checkpoints: []string{"ck-A0"}}, "a slot never ran", ownsAlways, log)
 	if d := b.get(t, key); d[groupRestoreFailuresKey] != "" || d["state"] != criuGroupStateComplete {
 		t.Fatalf("a restore of the replaced capture was counted against its replacement: %v", d)
 	}
 
+	// An attempt that lost the namespace since it ended cold counts
+	// nothing, whether the session moved on or cannot be read.
+	for _, owns := range []func(context.Context) (bool, error){
+		func(context.Context) (bool, error) { return false, nil },
+		func(context.Context) (bool, error) { return false, errors.New("timeout") },
+	} {
+		b.n.unfilledElsewhere(ctx, key, "sr-other", nscapture.Record{Namespace: "sr-src", Checkpoints: []string{"ck-B1"}}, "a slot never ran", owns, log)
+		if d := b.get(t, key); d[groupRestoreFailuresKey] != "" {
+			t.Fatalf("a stale attempt's cold end was counted against the capture: %v", d)
+		}
+	}
+
 	// The control: a view of the current capture without its slot 0.
-	b.n.unfilledElsewhere(ctx, key, "sr-other", nscapture.Record{Namespace: "sr-src", Checkpoints: []string{"ck-B1"}}, "a slot never ran", log)
+	b.n.unfilledElsewhere(ctx, key, "sr-other", nscapture.Record{Namespace: "sr-src", Checkpoints: []string{"ck-B1"}}, "a slot never ran", ownsAlways, log)
 	if d := b.get(t, key); d[groupRestoreFailuresKey] != "1" {
 		t.Fatalf("a restore of the current capture was not counted: %v", d)
 	}
@@ -1650,7 +1722,7 @@ func TestDrive_UnusableRecordEndsOnlyItsOwnSession(t *testing.T) {
 	if err := b.n.sessions.Reset(ctx, "sr-d", "ns2-newer", "claim-new"); err != nil {
 		t.Fatal(err)
 	}
-	b.n.drive(ctx, leaderIn("sr-d"), "ns2-gone")
+	b.n.drive(ctx, stsLeaderIn("sr-d"), "ns2-gone")
 	if sess, _ := b.n.sessions.Get(ctx, "sr-d"); sess.State != nscapture.SessionPending {
 		t.Fatalf("an old driver ended the session of a newer record: %s (%s)", sess.State, sess.Reason)
 	}
@@ -1658,7 +1730,7 @@ func TestDrive_UnusableRecordEndsOnlyItsOwnSession(t *testing.T) {
 	if err := b.n.sessions.Reset(ctx, "sr-d", "ns2-gone", "claim-old"); err != nil {
 		t.Fatal(err)
 	}
-	b.n.drive(ctx, leaderIn("sr-d"), "ns2-gone")
+	b.n.drive(ctx, stsLeaderIn("sr-d"), "ns2-gone")
 	if sess, _ := b.n.sessions.Get(ctx, "sr-d"); sess.State != nscapture.SessionCold {
 		t.Fatalf("the driver's own pending session is %s, want cold", sess.State)
 	}
@@ -1703,13 +1775,13 @@ func TestBoundRecapture_OncePerBuildAcrossARollout(t *testing.T) {
 		"boundNamespace": "sr-gone", "captures": "1", "startedAt": rfc(started), groupAgentBundleKey: "v-a"})
 
 	use("v-b")
-	claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+	claimed, err := b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn("sr-new"), 1)
 	if err != nil || claimed == nil {
 		t.Fatalf("B's first recapture of A's bound capture: %v, %v", claimed, err)
 	}
 	commit(claimed)
 	use("v-a")
-	claimed, err = b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+	claimed, err = b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn("sr-new"), 1)
 	if err != nil || claimed == nil {
 		t.Fatalf("A's first recapture of B's bound capture: %v, %v", claimed, err)
 	}
@@ -1718,7 +1790,7 @@ func TestBoundRecapture_OncePerBuildAcrossARollout(t *testing.T) {
 	if b.c.boundToEndedNamespace(ctx, b.get(t, key)) {
 		t.Fatalf("B recaptures a bound capture a second time: %v", b.get(t, key))
 	}
-	if claimed, _ := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1); claimed != nil {
+	if claimed, _ := b.c.claimGroupRecord(ctx, key, 0, stsLeaderIn("sr-new"), 1); claimed != nil {
 		t.Fatalf("B took the record over for a second bound recapture: %v", claimed.Data)
 	}
 }
@@ -1752,7 +1824,7 @@ func TestSweepDefersAbandonWhenTheColdOutcomeCannotBeWritten(t *testing.T) {
 			return false, nil, nil
 		}
 		failed = true
-		return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+		return true, nil, errWriteRefused()
 	})
 	b.c.resolveAbandonedVerifies(ctx, time.Now())
 	if d := b.get(t, key); !failed || d["state"] != criuGroupStateVerifying || d[groupAbandonedCapturesKey] != "" {
@@ -1763,3 +1835,20 @@ func TestSweepDefersAbandonWhenTheColdOutcomeCannotBeWritten(t *testing.T) {
 		t.Fatalf("the next sweep did not write the failure: %v", d)
 	}
 }
+
+// recapturesNoNS is groupRecaptures for no namespace, which reads none
+// and so returns no error.
+func (c *criuAutoRestorer) recapturesNoNS(ctx context.Context, d map[string]string) bool {
+	again, _ := c.groupRecaptures(ctx, d, "")
+	return again
+}
+
+// errWriteRefused fails a ConfigMap write for good: updateGroupRecord
+// retries an error the API server may not give again (retriableAPIError),
+// so a test of a write that fails injects one it does not.
+func errWriteRefused() error {
+	return apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "record", errors.New("the write is refused"))
+}
+
+// ownsAlways is an owns check of an attempt that still has its namespace.
+func ownsAlways(context.Context) (bool, error) { return true, nil }

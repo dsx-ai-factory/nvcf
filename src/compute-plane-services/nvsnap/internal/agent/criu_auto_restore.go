@@ -298,7 +298,11 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	defer cancel()
 	t0 := time.Now()
 	ref := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid}}
+	// Registrations left for after the restore (kube_discovery.go).
+	var laterRegs []pendingRegistration
 	var refusedPod *corev1.Pod
+	// When the restore returned: the restored mark's time.
+	var finished time.Time
 	err := func() error {
 		if why := c.driverMismatch(rctx, groupKey); why != "" {
 			// Not run, and not held against the capture: the replacement is
@@ -319,9 +323,11 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			if gerr != nil {
 				return fmt.Errorf("%w: placeholder: %w", errCheckpointUnavailable, gerr)
 			}
-			if werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p}); werr != nil {
+			later, werr := c.writeGroupRegistrations(rctx, groupKey, []*corev1.Pod{p})
+			if werr != nil {
 				return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
 			}
+			laterRegs = later
 		}
 		keeper, target, ierr := c.loneIdentityBeforeRestore(rctx, ctx, groupKey, ns, pod, uid, id, log)
 		if ierr != nil {
@@ -347,12 +353,30 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			req.PlaceholderPodUID = string(uid)
 		}
 		_, err := restoreForRequest(a, rctx, req)
+		finished = time.Now()
 		keeper.restored(err)
 		if errors.Is(err, errPlaceholderReplaced) {
 			// Nothing restored: refused, so the replacement is left to its
 			// own restore and nothing is counted.
 			refusedPod = target
 			return refuseIdentity(identityRefusedError, err)
+		}
+		// errNotPlaceholder: the pod runs its restored engine already, an
+		// agent that restarted after the restore resumed the worker and
+		// before it wrote the registration and marked the pod (a pod
+		// named for a restore and not cold-started runs the placeholder
+		// until restored: criuRestoreTarget). Its registration is written
+		// now, as for a restore that just ran (applyRegistration updates
+		// one written already), before the pod is marked restored, which
+		// ends every retry.
+		if err != nil && !errors.Is(err, errNotPlaceholder) {
+			return err
+		}
+		// Restored, with no route to it when this fails: the pod is
+		// deleted and its replacement restores again; the capture is not
+		// at fault.
+		if werr := a.writeRestoredRegistrations(context.WithoutCancel(rctx), laterRegs); werr != nil {
+			return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
 		}
 		return err
 	}()
@@ -367,12 +391,17 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
 		c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, time.Since(t0), log)
 		c.recordLoneRestore(ctx, ns, pod, id, container, log)
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, log)
+		// The group record before the mark, which ends every retry: an
+		// agent that stops between them retries and names the pod there.
+		// A write that fails or times out (groupRecordWriteTimeout) is
+		// logged and the pod marked all the same: it runs its restored
+		// engine, and only its capture's verification waits on the record.
 		took, now := time.Since(t0), time.Now()
 		record(func(d map[string]string) bool {
 			changed := recordRestored(d, id, string(uid)+"/"+container)
 			return recordRestoreHistory(d, id, now, took, uid) || changed
 		})
+		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, finished, log)
 		return
 	}
 	if ctx.Err() != nil {
@@ -391,7 +420,33 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// Restored already (by this agent before a restart, which kept its
 		// record), or a pod that runs its own workload: leave it be.
 		log.WithError(err).Warn("CRIU auto-restore: the pod already runs its workload; not restoring, not deleting")
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, log)
+		// Restored by an agent that stopped before it recorded the restore
+		// (its registration is written above): recorded now as the first
+		// try records it, so the restored-pod watch acts on the engine's
+		// death and removes its route (restored_watch.go). A record that
+		// exists is the earlier agent's, kept as it is. The restore's
+		// duration is not known: none is observed.
+		rec, recorded := c.restoredRecordOf(uid)
+		if !recorded {
+			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, 0, log)
+			if rerr := c.recordRestore(uid, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}); rerr != nil {
+				log.WithError(rerr).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
+			}
+		}
+		// The group record names the pod whether or not the node's record
+		// exists: an agent that stopped after it wrote that record and
+		// before the group record leaves the capture unverified otherwise
+		// (restored_verify.go). Not for a restore recorded failed: its
+		// engine died, and it does not verify the capture.
+		if !rec.Failed {
+			record(func(d map[string]string) bool { return recordRestored(d, id, string(uid)+"/"+container) })
+		}
+		// The earlier agent's restore finished before its record.
+		at := finished
+		if recorded {
+			at = rec.At
+		}
+		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, at, log)
 		return
 	}
 	outcome := metrics.RestoreFailed
@@ -591,22 +646,27 @@ func (c *criuAutoRestorer) recordLoneRestore(ctx context.Context, ns, pod, id, c
 	}
 }
 
-// markRestored annotates a restored placeholder so a restarted agent does
-// not restore into it again (and, refused, delete it), and lets its
-// readiness pass (restored_condition.go). The annotation comes first: the
-// condition makes the pod Ready, and the pod's start is recorded from the
-// first event that shows it Ready (observePodReady), which must already
-// say the pod was restored. A condition that fails here is set on the
-// pod's next event, from the annotation. Both writes are bound to uid, the
-// pod restored into (patchPodUID): a replacement of the same name is not
-// marked.
-func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, log *logrus.Entry) {
-	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: time.Now().UTC().Format(time.RFC3339)}}}
-	if err := a.patchPodUID(ctx, ns, pod, uid, types.MergePatchType, patch, ""); err != nil {
-		if errors.Is(err, errPlaceholderReplaced) {
-			log.WithField("uid", uid).Info("CRIU restore: the pod restored into was replaced; its replacement is not marked restored")
-			return
-		}
+// markRestored annotates restored placeholder ns/pod, pod uid, so a
+// restarted agent does not restore into it again (and, refused, delete
+// it), and lets its readiness pass (restored_condition.go). The annotation
+// comes first: the condition makes the pod Ready, and the pod's start is
+// recorded from the first event that shows it Ready (observePodReady),
+// which must already say the pod was restored. A condition that fails
+// here is set on the pod's next event, from the annotation. Both writes
+// are bound to uid (patchPodUID): a pod replaced since the restore ran is
+// not marked, and is left to its own restore. The annotation holds at,
+// when the restore finished, which the restored-pod watch compares a
+// container restart with (restoredEngineGone): a restart while the
+// restore's bookkeeping ran is after the restore.
+func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) {
+	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: at.UTC().Format(time.RFC3339)}}}
+	switch err := a.patchPodUID(ctx, ns, pod, uid, types.MergePatchType, patch, ""); {
+	case errors.Is(err, errPlaceholderReplaced) || apierrors.IsConflict(err) || apierrors.IsInvalid(err):
+		// Replaced before the read, or between the read and the write
+		// (the API server refuses the patch's uid).
+		log.WithError(err).WithField("uid", uid).Info("CRIU restore: the pod restored into was replaced; its replacement is not marked restored")
+		return
+	case err != nil:
 		log.WithError(err).Warn("CRIU restore: could not mark the pod restored; an agent restart may try it again")
 	}
 	if err := a.setRestoredCondition(ctx, ns, pod, uid); err != nil {

@@ -89,7 +89,7 @@ func TestResolveAbandonedVerifies(t *testing.T) {
 	}
 
 	// The next deployment still captures the configuration again.
-	if !c.groupRecaptures(ctx, get("gone")) {
+	if again, err := c.groupRecaptures(ctx, get("gone"), ""); err != nil || !again {
 		t.Error("an abandoned capture is no longer captured again")
 	}
 	// nvsnap-server shows it as abandoned, with its reason, and admission
@@ -157,7 +157,7 @@ func TestBoundCaptureOfAnEndedNamespaceIsCapturedAgainByANewBuild(t *testing.T) 
 			t.Errorf("%s: boundToEndedNamespace = %v, want %v", name, got, tc.want)
 		}
 	}
-	if !c.groupRecaptures(ctx, rec(nil)) {
+	if again, err := c.groupRecaptures(ctx, rec(nil), ""); err != nil || !again {
 		t.Error("groupRecaptures does not capture a bound capture of an ended namespace again")
 	}
 }

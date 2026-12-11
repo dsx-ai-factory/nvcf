@@ -659,3 +659,40 @@ func TestReleaseFindings_ReplacedShimKeepsTheRDMABlock(t *testing.T) {
 		})
 	}
 }
+
+// M1: a pod started before nvsnap's data moved mounts its gpushare store
+// from the old checkpoint directory; the agent saves stores and opens
+// fabric sessions under the new one, which the pod does not see. Its
+// capture is refused with the reason, instead of failing or saving the
+// wrong store.
+func TestPodPreflightStoreOutsideCheckpointDir(t *testing.T) {
+	a := &Agent{config: Config{CheckpointHostDir: "/var/lib/kubelet/nvsnap/checkpoints", Webhook: WebhookConfig{CaptureLivenessBudget: 300}}}
+	pod := func(store string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w"}, Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Env: []corev1.EnvVar{{Name: "LD_PRELOAD", Value: webhook.GPUShareLibPath}}}},
+			Volumes: []corev1.Volume{{Name: webhook.GPUShareStoreVolume, VolumeSource: corev1.VolumeSource{
+				HostPath: &corev1.HostPathVolumeSource{Path: store}}}},
+		}}
+	}
+	for store, want := range map[string]bool{
+		"/var/lib/kubelet/nvsnap/checkpoints/gpushare-pods":      false,
+		"/var/lib/kubelet/nvsnap/checkpoints/abc__1/gpushare":    false, // a restore placeholder's
+		"/var/lib/kubelet//nvsnap/checkpoints/gpushare-pods/":    false,
+		"/var/lib/containerd/nvsnap-checkpoints/gpushare-pods":   true,
+		"/var/lib/containerd/nvsnap-checkpoints/abc__1/gpushare": true,
+		"/var/lib/kubelet/nvsnap/checkpoints-old/gpushare-pods":  true,
+	} {
+		fs := a.podPreflight(pod(store), "main", true)
+		if got := preflightBlocked(fs, "gpushare-store"); got != want {
+			t.Errorf("store %s: blocked=%v, want %v (%+v)", store, got, want, fs)
+		}
+		if f, _ := findingFor(fs, "gpushare-store"); want && !strings.Contains(f.Detail, "recreate") {
+			t.Errorf("store %s: detail %q does not say to recreate the pod", store, f.Detail)
+		}
+	}
+	// A pod without the store volume is not judged by it.
+	if preflightBlocked(a.podPreflight(&corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main",
+		Env: []corev1.EnvVar{{Name: "LD_PRELOAD", Value: webhook.GPUShareLibPath}}}}}}, "main", true), "gpushare-store") {
+		t.Error("a pod without a store volume was refused")
+	}
+}

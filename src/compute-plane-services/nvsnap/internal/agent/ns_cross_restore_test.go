@@ -24,6 +24,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -233,11 +234,10 @@ func TestNSDriveUsesTheView(t *testing.T) {
 }
 
 // The verify restore, into the captured namespace, writes the worker's
-// kept registration for its placeholder before it restores: the restored
-// worker keeps its instance and does not register again.
+// kept registration for its placeholder once the restore succeeded: the
+// restored worker keeps its instance and does not register again.
 func TestNSVerifyRestoreWritesTheRegistration(t *testing.T) {
 	b := newCrossBed(t)
-	ctx := context.Background()
 	rec := b.rec
 	rec.State, rec.SourceNamespace = nscapture.StateVerifying, "a"
 	b.put(t, rec)
@@ -250,15 +250,7 @@ func TestNSVerifyRestoreWritesTheRegistration(t *testing.T) {
 		ph = append(ph, b.placeholder("a", "ph-"+id, strconv.Itoa(i), id, id == "ck-w"))
 	}
 	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
-	// No runtime here: the restore itself fails after the write.
-	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
-	if err != nil && strings.Contains(err.Error(), "registrations:") {
-		t.Fatal(err)
-	}
-	got, gerr := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").Get(ctx, "ph-ck-w", metav1.GetOptions{})
-	if gerr != nil {
-		t.Fatalf("the verify restore did not write the worker's registration: %v", gerr)
-	}
+	got := verifyRestoreRegistration(t, b, n, view, ph)
 	if refs := got.GetOwnerReferences(); len(refs) != 1 || refs[0].UID != "a/ph-ck-w" {
 		t.Fatalf("owner %+v", refs)
 	}
@@ -352,8 +344,11 @@ func TestNamespaceMemberRegistrations(t *testing.T) {
 	}
 	p := worker()
 	p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, corev1.EnvVar{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"})
-	if _, r := a.memberRegistrations(ctx, plan(p)); r == nil || r.Reason != nscapture.ReasonNoRegistration || r.Class() != nscapture.Structural {
-		t.Fatalf("container mode without a readiness probe: %+v", r)
+	// Registrations are written only after the restore succeeded
+	// (writeRegistrations): a worker ready while still a placeholder is
+	// captured too.
+	if regs, r := a.memberRegistrations(ctx, plan(p)); r != nil || !strings.Contains(regs[2], "10.0.0.1") {
+		t.Fatalf("container mode without a readiness probe: %q %+v", regs, r)
 	}
 	dyn := fakeDyn()
 	dyn.PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -411,12 +406,37 @@ func TestNSCaptureToVerifyRestoreWritesTheRegistration(t *testing.T) {
 		ph = append(ph, b.placeholder("a", "ph-"+id, strconv.Itoa(i), id, id == "ck-w"))
 	}
 	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
-	if err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph); err != nil && strings.Contains(err.Error(), "registrations:") {
+	verifyRestoreRegistration(t, b, n, view, ph)
+}
+
+// verifyRestoreRegistration runs the verify restore of view into ph. No
+// runtime here, so the restore itself fails: its registration checks
+// pass, and nothing is written, since a registration is written only once
+// the restore succeeded (writeRegistrations). It then writes what the
+// restore prepares, as a restore that succeeded does
+// (writeRestoredRegistrations), and returns the worker's registration.
+func verifyRestoreRegistration(t *testing.T, b *crossBed, n *nsCapture, view nscapture.Record, ph []*corev1.Pod) *unstructured.Unstructured {
+	t.Helper()
+	ctx := context.Background()
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph)
+	if err == nil || strings.Contains(err.Error(), "registrations:") {
+		t.Fatalf("restore without a runtime: %v", err)
+	}
+	if _, gerr := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").Get(ctx, "ph-ck-w", metav1.GetOptions{}); !apierrors.IsNotFound(gerr) {
+		t.Fatalf("a registration was written for a restore that failed: %v", gerr)
+	}
+	later, err := b.a.writeNamespaceRegistrations(ctx, view, ph)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").Get(ctx, "ph-ck-w", metav1.GetOptions{}); err != nil {
-		t.Fatalf("the verify restore did not write the registration: %v", err)
+	if err := b.a.writeRestoredRegistrations(ctx, later); err != nil {
+		t.Fatal(err)
 	}
+	got, err := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").Get(ctx, "ph-ck-w", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("the verify restore did not write the worker's registration: %v", err)
+	}
+	return got
 }
 
 // MINOR 1 and 2 (third review): a ConfigMap read is transient only for a
@@ -538,7 +558,7 @@ func TestRealDynamoSidecarWorkersKeepNoRegistration(t *testing.T) {
 			t.Fatalf("%s: %q %+v", name, regs, r)
 		}
 		rec := nscapture.Record{GPU: []bool{true}, Registrations: []string{""}}
-		if err := (&Agent{}).writeNamespaceRegistrations(ctx, rec, []*corev1.Pod{realPod(t, name, "b")}); err != nil {
+		if _, err := (&Agent{}).writeNamespaceRegistrations(ctx, rec, []*corev1.Pod{realPod(t, name, "b")}); err != nil {
 			t.Fatalf("%s: the restore does not proceed: %v", name, err)
 		}
 	}
@@ -972,14 +992,19 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 						if err := b.kc.Tracker().Update(a.GetResource(), cm, a.GetNamespace()); err != nil {
 							return true, nil, err
 						}
+						return true, nil, apierrors.NewServiceUnavailable("the reply was lost")
 					}
-					return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+					return true, nil, errWriteRefused()
 				})
 			}
 			n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
-			if err := (&nsRestoreEngine{n: n, log: quietEntry()}).Restore(ctx, view, ph); err != nil {
+			eng := &nsRestoreEngine{n: n, log: quietEntry()}
+			if err := eng.Restore(ctx, view, ph); err != nil {
 				t.Fatalf("restore: %v", err)
 			}
+			// As the driver does once the session is this attempt's
+			// restored (nscapture.Sessions.EndRestore).
+			eng.RecordRestored(ctx, view, ph, time.Minute, ownsAlways)
 			cm, err := b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(rec.Key), metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)

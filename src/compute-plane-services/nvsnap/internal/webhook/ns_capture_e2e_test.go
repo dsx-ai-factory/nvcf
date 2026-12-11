@@ -119,6 +119,8 @@ func (r *e2eRestorer) Restore(_ context.Context, rec nscapture.Record, ph []*cor
 	return nil
 }
 func (r *e2eRestorer) Delete(context.Context, *corev1.Pod) error { return nil }
+func (r *e2eRestorer) RecordRestored(context.Context, nscapture.Record, []*corev1.Pod, time.Duration, func(context.Context) (bool, error)) {
+}
 func (r *e2eRestorer) Restored(p *corev1.Pod) bool {
 	return p.Annotations[CRIURestoredAnnotation] != ""
 }

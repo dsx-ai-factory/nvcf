@@ -564,8 +564,22 @@ cannot serve again.
      recorded after the read keeps it (the `transientWait` bound in all
      still ends it). Moving it to `restoring` is fenced the same way
      (`BeginRestore`). Right before the restore, the driver reads each
-     controller's `/scale` again: one scaled since admission ends the
-     session cold. A restore marks the placeholders it restored into by
+     controller's `/scale` again: one scaled since admission, gone, or
+     with no `/scale` ends the session cold; a read that fails otherwise
+     (throttled, a timeout) is read again within the session's wait. An
+     attempt that lost the namespace (its session expired and ended, or
+     reset for a newer attempt of the same record) changes nothing of the
+     newer one. Each write is fenced on the attempt at the write: session
+     writes are compare-and-swap on the session with the attempt's
+     identity (same record, claim and creation, and its `restorer`:
+     `EndRestore`, `FlipColdSeen`, `BeginRestore`, `Replace`, `Progress`,
+     `MembersDeletedOwned`); a placeholder is deleted bound to its UID and
+     only while the session, read right before, is still the attempt's
+     (`deleteOwned`); the restored pods go on the record only after
+     `EndRestore` made the session the attempt's `restored`, rechecked on
+     each compare-and-swap try of the record (`RecordRestored`). Restored
+     marks and registrations are bound to the UIDs of the pods the attempt
+     restored into. A restore marks the placeholders it restored into by
      UID (`patchPodUID`), so a same-name replacement is never marked
      restored.
      Timeout or a failed restore flips the session to `cold` once; claimed placeholders are deleted and their
@@ -744,19 +758,20 @@ cannot serve again.
   DynamoWorkerMetadata within `nsRegistrationsDeadline` (10 s). One that
   cannot be read now (the list failed or ran past the deadline, the
   worker has not registered yet) is a transient refusal. One that can
-  never be kept is `no-registration`, structural: a container-mode worker
-  without a readiness probe (`readyOnlyOnceRestored`), or registrations
-  past the record's budget. No capture is made that would restore
+  never be kept is `no-registration`, structural: registrations past the
+  record's budget. A worker without a readiness probe is captured: its
+  registration is written only after its restore succeeded. No capture is made that would restore
   unroutable. The record keeps it as `kubeRegistrations.<i>`, the
   key a v1 group record uses, whatever the member's dependence: the
   verify restore writes it too, and binding (not dropping it) is what
-  keeps a restore elsewhere from using it. Before the restore, it is
-  written for the
-  placeholder (`writeRegistrations`): named after the placeholder, owned
-  by it, at its address, in its namespace. Every GPU member's placeholder
-  is passed, so one that registers through Kubernetes with none kept
-  fails the restore as a backstop. If it cannot be written, the
-  namespace starts cold. A restored worker's own watches still point at
+  keeps a restore elsewhere from using it. Before the restore it is
+  checked, and once the restore succeeded it is written for the
+  placeholder (`writeRegistrations`, `writeRestoredRegistrations`): named
+  after the placeholder, owned by it, at its address, in its namespace.
+  Every GPU member's placeholder is passed, so one that registers through
+  Kubernetes with none kept fails the restore as a backstop. If it cannot
+  be checked, the namespace starts cold; if it cannot be written after
+  the restore, the restore fails. A restored worker's own watches still point at
   the old namespace. A v1 restore of a Kubernetes-discovery worker into a
   new namespace runs the same way: those watches are refused (403), and
   the frontend routes by the rewritten registration.
@@ -773,7 +788,7 @@ cannot serve again.
   the Dynamo env (`DYN_DISCOVERY_BACKEND=kubernetes`) is not on the GPU
   container but on the native `runtime` sidecar, a restartable init
   container. The worker classification (`kubeDiscoveryRank`,
-  `readyOnlyOnceRestored`, `webhook.dynamoComponent`) reads only regular
+  `webhook.dynamoComponent`) reads only regular
   containers, so for this shape no registration is kept, none is
   required at restore, and the backstop does not fire. The dump saves the
   GPU container; the sidecar starts cold in the placeholder, from the
@@ -1135,7 +1150,7 @@ unused; v1 records are untouched by v2.
 | `record-busy` | transient | another capture of the function version is writing the record |
 | `not-warm` | transient | a member restarted before the capture: it is never warm, so its pod set is never captured. A crash-looping member with no GPU that is not the edge is left out instead ([Left-out members](#left-out-members)) |
 | `preflight` | transient | the v1 preflight found what would fail the capture |
-| `no-registration` | structural | a Kubernetes-discovery GPU worker's registration can never be kept for a restore to write again: container discovery mode without a readiness probe, or the registrations exceed the record's budget |
+| `no-registration` | structural | a Kubernetes-discovery GPU worker's registration can never be kept for a restore to write again: the registrations exceed the record's budget |
 | `quiesce-refused` | structural | the shim refused a GPU member's quiesce by name for what the workload's code holds (UCX used by a library the shim cannot release, NCCL GIN or GDAKI, NCCL RMA, RDMA of a net plugin or another library, CUDA IPC of memory it did not allocate); decided at the quiesce vote, with every process resumed ([Refusals at the quiesce](#refusals-at-the-quiesce)) |
 | `hold-expired` | transient | not an attempt's: a namespace admission held for a due rule recapture was never decided and its hold ended (edge mode: the gate expired; worker mode: the worker hold lapsed); counted toward spending its rule recapture ([Slots and the restore session](#slots-and-the-restore-session)) |
 

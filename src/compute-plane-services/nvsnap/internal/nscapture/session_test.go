@@ -71,7 +71,10 @@ type fakeScale struct {
 	mu       sync.Mutex
 	replicas map[string]int32
 	err      error
-	reads    int
+	// errs, while any are left, fail the next reads, in order, before
+	// err.
+	errs  []error
+	reads int
 	// ctrls are the namespace's controllers Controllers lists, by
 	// resource kind; replicas of a member's own controller come from
 	// replicas.
@@ -94,6 +97,11 @@ func (f *fakeScale) Replicas(_ context.Context, _, _, resource, name string) (in
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
+	if len(f.errs) > 0 {
+		err := f.errs[0]
+		f.errs = f.errs[1:]
+		return 0, err
+	}
 	if f.err != nil {
 		return 0, f.err
 	}

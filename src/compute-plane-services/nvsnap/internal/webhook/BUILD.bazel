@@ -111,6 +111,7 @@ go_test(
         "rootfs_l2_overlay_test.go",
         "server_test.go",
         "tools_mount_test.go",
+        "v1_credentials_hostile_test.go",
     ],
     data = glob(["testdata/**"]),
     embed = [":webhook"],

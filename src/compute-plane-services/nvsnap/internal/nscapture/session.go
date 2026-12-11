@@ -239,6 +239,25 @@ type Deletion struct {
 // restored alone is no restore; pending, it would hold that pod for
 // RestoreWait before starting it cold); the namespace's next capture
 // resets it.
+// MembersDeletedOwned is MembersDeleted for the attempt mine, in state:
+// written by compare-and-swap only while the session is still mine's
+// (owned), never on a newer attempt's session, and never creating one.
+func (s *Sessions) MembersDeletedOwned(ctx context.Context, ns string, mine *Session, state string) error {
+	at := s.now().UTC().Format(time.RFC3339Nano)
+	err := s.update(ctx, ns, func(m map[string]string) (bool, error) {
+		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: m})
+		if err != nil || !owned(cur, mine, state) || m[membersDeletedKey] != "" {
+			return false, nil
+		}
+		m[membersDeletedKey] = at
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
+}
+
 func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) error {
 	at := s.now().UTC().Format(time.RFC3339Nano)
 	mark := func(m map[string]string) bool {
@@ -388,6 +407,26 @@ func sameSession(cur, seen *Session) bool {
 	return cur.Record == seen.Record && cur.Claim == seen.Claim && cur.CreatedAt.Equal(seen.CreatedAt)
 }
 
+// owned reports whether cur is still the attempt mine: the same session
+// (sameSession), in state, with mine's restorer (BeginRestore; "" for a
+// session no restore began in). A session reset, or ended and opened
+// again, for a newer attempt is never an older attempt's.
+func owned(cur, mine *Session, state string) bool {
+	return cur != nil && mine != nil && cur.State == state && sameSession(cur, mine) && cur.Restorer == mine.Restorer
+}
+
+// Owns reports whether namespace ns's session, as it is now, is still the
+// attempt mine, in state (owned). What an attempt writes or deletes
+// outside the session (a placeholder, the record) is checked with it right
+// before the write.
+func (s *Sessions) Owns(ctx context.Context, ns string, mine *Session, state string) (bool, error) {
+	cur, err := s.Get(ctx, ns)
+	if err != nil {
+		return false, err
+	}
+	return owned(cur, mine, state), nil
+}
+
 // CreateCold opens namespace ns's session for record's claim claim
 // already cold, with why, when it has none: a decision taken on a lookup
 // that found no session is fenced on the session's creation (one opened
@@ -433,6 +472,37 @@ func (s *Sessions) FlipColdIfExpired(ctx context.Context, ns, record, claim stri
 		return "", err
 	}
 	return why, nil
+}
+
+// EndRestore decides the restore attempt mine: it moves namespace ns's
+// session from restoring to to (restored, or cold with why) only while,
+// as it is at the write, it is still mine's (the same record, claim and
+// creation, sameSession) and restoring for mine's restorer
+// (BeginRestore). A restore that outlived its session (expired and ended
+// meanwhile, a newer attempt begun under the same record) decides
+// nothing of the newer one. It reports whether this call moved it.
+func (s *Sessions) EndRestore(ctx context.Context, ns string, mine *Session, to, why string) (bool, error) {
+	if mine == nil || mine.State != SessionRestoring {
+		return false, nil
+	}
+	moved := false
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		moved = false
+		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
+		if err != nil || cur.State != SessionRestoring || !sameSession(cur, mine) || cur.Restorer != mine.Restorer {
+			return false, nil
+		}
+		d["state"], d["decidedAt"] = to, s.now().UTC().Format(time.RFC3339Nano)
+		if to == SessionCold {
+			d["reason"] = truncate(why, SessionReasonMax)
+		}
+		moved = true
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return moved, err
 }
 
 // Mark moves namespace ns's session from one state to another; false when
@@ -706,17 +776,22 @@ func (s *Sessions) scaleMismatch(ctx context.Context, pod *corev1.Pod, slot Slot
 	return why, err
 }
 
+// errNoScale: a pod whose controller's /scale cannot be read at all (no
+// controller, no /scale reader or none configured for its kind): no read
+// later changes that.
+var errNoScale = errors.New("no /scale to read")
+
 // scaleMismatchStrict is scaleMismatch with a controller that does not
 // exist an error (apierrors.IsNotFound): at the restore, placeholders
 // whose controller is gone have no count to match.
 func (s *Sessions) scaleMismatchStrict(ctx context.Context, pod *corev1.Pod, slot Slot, expected int) (string, error) {
 	ref := metav1.GetControllerOf(pod)
 	if ref == nil || s.Scale == nil {
-		return "", errors.New("no controller or no /scale reader")
+		return "", fmt.Errorf("%w: no controller or no /scale reader", errNoScale)
 	}
 	res, ok := s.Config.ScaleResources[slot.Group+"/"+slot.Kind]
 	if !ok {
-		return "", fmt.Errorf("no /scale configured for %s/%s", slot.Group, slot.Kind)
+		return "", fmt.Errorf("%w: none configured for %s/%s", errNoScale, slot.Group, slot.Kind)
 	}
 	n, err := s.Scale.Replicas(ctx, pod.Namespace, ref.APIVersion, res, ref.Name)
 	if err != nil {
@@ -730,9 +805,11 @@ func (s *Sessions) scaleMismatchStrict(ctx context.Context, pod *corev1.Pod, slo
 
 // scaleChanged says why placeholders ph (by slot of rec) no longer match
 // the capture's controllers: a controller's /scale now differs from
-// rec.Controllers, or cannot be read. "" when every one matches. Each
-// controller is read once.
-func (s *Sessions) scaleChanged(ctx context.Context, rec Record, ph []*corev1.Pod) string {
+// rec.Controllers, the controller is gone, or it has no /scale to read
+// (errNoScale). "" when every one matches. Each controller is read once.
+// Any other failed read (throttled, a timeout, the API server
+// unavailable) decides nothing: it is err, and the caller reads again.
+func (s *Sessions) scaleChanged(ctx context.Context, rec Record, ph []*corev1.Pod) (string, error) {
 	seen := map[string]bool{}
 	for i, p := range ph {
 		if i >= len(rec.Slots) || p == nil {
@@ -745,14 +822,17 @@ func (s *Sessions) scaleChanged(ctx context.Context, rec Record, ph []*corev1.Po
 		}
 		seen[k] = true
 		why, err := s.scaleMismatchStrict(ctx, p, slot, rec.Controllers[k])
+		if apierrors.IsNotFound(err) || errors.Is(err, errNoScale) {
+			return fmt.Sprintf("pod %s: cannot read its controller's /scale before the restore: %v", p.Name, err), nil
+		}
 		if err != nil {
-			return fmt.Sprintf("pod %s: cannot read its controller's /scale before the restore: %v", p.Name, err)
+			return "", fmt.Errorf("pod %s: read its controller's /scale: %w", p.Name, err)
 		}
 		if why != "" {
-			return "before the restore: " + why
+			return "before the restore: " + why, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // heldSlots are the slots of record key that a live placeholder in the
@@ -876,11 +956,14 @@ func withWaiting(why, waiting string) string {
 	return why + "; waiting on: " + waiting
 }
 
-// Progress records on namespace ns's pending session for record what its
-// restore waits on, and, when advanced, that a placeholder advanced now.
-func (s *Sessions) Progress(ctx context.Context, ns, record, waiting string, advanced bool) error {
+// Progress records on namespace ns's pending session, while it is still
+// the one seen was read from (sameSession: a session reset since is
+// another attempt's), what its restore waits on, and, when advanced, that
+// a placeholder advanced now.
+func (s *Sessions) Progress(ctx context.Context, ns string, seen *Session, waiting string, advanced bool) error {
 	return s.update(ctx, ns, func(d map[string]string) (bool, error) {
-		if d["state"] != SessionPending || d["record"] != record {
+		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
+		if err != nil || cur.State != SessionPending || seen == nil || !sameSession(cur, seen) {
 			return false, nil
 		}
 		d["waiting"] = truncate(waiting, 2048)

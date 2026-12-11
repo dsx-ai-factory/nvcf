@@ -528,7 +528,12 @@ func (e *nsEngine) RecordBlocks(ctx context.Context, key, sticky string) (string
 			return "", false, err
 		}
 	}
-	return recordBlocks(cm.Data, sticky, func(d map[string]string) bool { return e.n.c.groupRecaptures(ctx, d) })
+	// No namespace: a v1 preflight refusal (isRefusal) is not lifted for
+	// it, and groupRecaptures reads none, so it returns no error.
+	return recordBlocks(cm.Data, sticky, func(d map[string]string) bool {
+		again, _ := e.n.c.groupRecaptures(ctx, d, "")
+		return again
+	})
 }
 
 // recordBlocks is RecordBlocks over record data d: busy when another
@@ -1379,9 +1384,8 @@ var nsRegistrationsDeadline = 10 * time.Second
 // that registers through Kubernetes (kubeDiscoveryRank), by member: a
 // restore writes it again for the member's placeholder, the verify
 // restore included, since the restored worker keeps its instance and
-// does not register again. A member that can never have one kept (a
-// container-mode worker without a readiness probe, readyOnlyOnceRestored;
-// registrations past kubeRegistrationBudget) is a structural refusal: any
+// does not register again. A member that can never have one kept
+// (registrations past kubeRegistrationBudget) is a structural refusal: any
 // restore of it would be unroutable. One that cannot be read now (the
 // list failed, it has not registered yet) is transient.
 func (a *Agent) memberRegistrations(ctx context.Context, plan *nscapture.Plan) ([]string, *nscapture.Refusal) {
@@ -1390,9 +1394,6 @@ func (a *Agent) memberRegistrations(ctx context.Context, plan *nscapture.Plan) (
 	for i, m := range plan.Members {
 		if !m.GPU || !kubeDiscoveryRank(m.Pod) {
 			continue
-		}
-		if err := readyOnlyOnceRestored(m.Pod); err != nil {
-			return nil, &nscapture.Refusal{Reason: nscapture.ReasonNoRegistration, Detail: fmt.Sprintf("pod %s: %v", m.Pod.Name, err)}
 		}
 		ranks = append(ranks, i)
 	}
@@ -1513,8 +1514,8 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 		Warn: func(what string, err error) {
 			log.WithError(err).Warn("namespace restore: " + what)
 		},
-		Unfilled: func(ctx context.Context, ns string, rec nscapture.Record, why string) {
-			n.unfilledElsewhere(ctx, key, ns, rec, why, log)
+		Unfilled: func(ctx context.Context, ns string, rec nscapture.Record, why string, owns func(context.Context) (bool, error)) {
+			n.unfilledElsewhere(ctx, key, ns, rec, why, owns, log)
 		},
 		Report: func(waiting string, advanced bool) {
 			e := log.WithFields(logrus.Fields{"waitingOn": waiting, "advanced": advanced})
@@ -1552,7 +1553,7 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 // It counts only against the capture rec restored from (any of its
 // checkpoints, recordOf): a capture that replaced it in the record since
 // has a failure budget of its own.
-func (n *nsCapture) unfilledElsewhere(ctx context.Context, key, ns string, rec nscapture.Record, why string, log *logrus.Entry) {
+func (n *nsCapture) unfilledElsewhere(ctx context.Context, key, ns string, rec nscapture.Record, why string, owns func(context.Context) (bool, error), log *logrus.Entry) {
 	if ns == rec.Namespace || rec.Namespace == "" {
 		return
 	}
@@ -1565,7 +1566,14 @@ func (n *nsCapture) unfilledElsewhere(ctx context.Context, key, ns string, rec n
 	}
 	cause := fmt.Errorf("a restore into namespace %s ended cold: %s", ns, why)
 	counted := false
+	// Counted only while the session is still the one the driver ended
+	// (owns), checked on each compare-and-swap try of the record: an
+	// attempt that lost the namespace counts nothing.
 	err := n.c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
+		if ok, oerr := owns(ctx); oerr != nil || !ok {
+			counted = false
+			return false
+		}
 		counted = d["state"] == criuGroupStateComplete && recordFailure(d, id, true, cause)
 		return counted
 	})
@@ -1739,11 +1747,13 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 			return err
 		}
 	}
-	// Before the restore, as a v1 group restore does: a worker that
-	// registers through Kubernetes is routed to only once its
-	// registration names its placeholder. Not written, the namespace
-	// starts cold rather than restore unreachable.
-	if err := a.writeNamespaceRegistrations(ctx, rec, ph); err != nil {
+	// Checked before the restore, written after it, as a v1 group
+	// restore does (writeRegistrations): a worker that registers through
+	// Kubernetes is routed to only once its registration names its
+	// placeholder and its engine is restored. One that cannot be, the
+	// namespace starts cold rather than restore unreachable.
+	later, err := a.writeNamespaceRegistrations(ctx, rec, ph)
+	if err != nil {
 		return fmt.Errorf("registrations: %w", err)
 	}
 	req := nsRestoreRequest(rec, ph)
@@ -1752,33 +1762,42 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	// past it ends cold (nscapture.Sessions.ExpiredWhy).
 	rctx, cancel := context.WithTimeout(ctx, e.n.cfg.RestoreTimeout)
 	defer cancel()
-	t0 := time.Now()
 	if _, err := a.groupRestore(rctx, req, e.log); err != nil {
 		// Placeholders that got addresses other members had at capture:
 		// nothing was restored; the driver replaces them, as a v1 group
 		// restore does (replaceColliding).
+		// No registration was written yet (writeRegistrations): nothing
+		// of this attempt's to remove for them.
 		if ac := new(addressCollision); errors.As(err, &ac) {
-			// The registrations this attempt wrote for them go first:
-			// a replacement of the same name could not write its own.
-			for _, p := range ph {
-				if slices.Contains(ac.Pods, p.Namespace+"/"+p.Name) {
-					if derr := a.deleteRegistrations(context.WithoutCancel(ctx), p.Namespace, p.UID); derr != nil {
-						e.log.WithError(derr).WithField("placeholder", p.Name).
-							Warn("namespace restore: cannot delete the registrations of a placeholder being replaced; its replacement's restore may fail")
-					}
-				}
-			}
 			return &nscapture.ReplacePlaceholders{Pods: ac.Pods, Cause: err}
 		}
 		return err
 	}
+	finished := time.Now() // the restored marks' time
+	if err := a.writeRestoredRegistrations(context.WithoutCancel(ctx), later); err != nil {
+		// Restored, with no route to it: the restore fails, and is not
+		// marked restored.
+		return fmt.Errorf("registrations: %w", err)
+	}
+	// Each mark is bound to the UID of a pod this restore restored into
+	// (patchPodUID): it says what those pods are, and touches no other.
+	for _, p := range ph {
+		a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, e.log)
+	}
+	return nil
+}
+
+// RecordRestored is nscapture.RestoreEngine.RecordRestored: the driver
+// calls it once the session says the restore is its attempt's.
+func (e *nsRestoreEngine) RecordRestored(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error)) {
+	if len(ph) == 0 {
+		return
+	}
 	uids := make([]string, 0, len(ph))
 	for _, p := range ph {
-		a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, e.log)
 		uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 	}
-	e.recordRestoredPods(context.WithoutCancel(ctx), rec.Key, ph[0].Annotations[webhook.CRIURestoreAnnotation], uids, time.Since(t0), ph[0].UID)
-	return nil
+	e.recordRestoredPods(ctx, rec.Key, ph[0].Annotations[webhook.CRIURestoreAnnotation], uids, took, ph[0].UID, owns)
 }
 
 // recordRestoredPods records on the record of key the pods restore id
@@ -1786,13 +1805,29 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 // history. When that write fails, a capture of id still being verified
 // is ended (restore-failed): with its restored pods unrecorded it is never
 // verified, and left verifying it refuses every other namespace of the
-// configuration until its own ends.
-func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, took time.Duration, uid types.UID) {
+// configuration until its own ends. Both writes are made only while owns
+// says the restore attempt still has the namespace, checked on each
+// compare-and-swap try of the record (updateGroupRecord): a newer
+// attempt's record write conflicts with it, and the try that follows sees
+// the newer attempt. A session that cannot be read writes nothing.
+func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, took time.Duration, uid types.UID, owns func(context.Context) (bool, error)) {
 	now, pods := time.Now(), strings.Join(uids, ",")
+	stillOwns := func() bool {
+		ok, err := owns(ctx)
+		return err == nil && ok
+	}
+	lost := false
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		if lost = !stillOwns(); lost {
+			return false
+		}
 		changed := recordRestored(d, id, pods)
 		return recordRestoreHistory(d, id, now, took, uid) || changed
 	})
+	if lost {
+		e.log.WithField("record", key).Warn("namespace restore: a newer attempt has the namespace; this restore's pods are not recorded")
+		return
+	}
 	if err == nil || apierrors.IsNotFound(err) {
 		return
 	}
@@ -1801,19 +1836,20 @@ func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string
 	if err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		// Read again: the write may have landed with only its reply lost,
 		// and then the pods are recorded and verification runs.
-		return recordOf(d, id) && d["state"] == criuGroupStateVerifying && d[groupRestoredPodsKey] != pods && endCapture(d, d[nsClaimKey], why)
+		return stillOwns() && recordOf(d, id) && d["state"] == criuGroupStateVerifying && d[groupRestoredPodsKey] != pods && endCapture(d, d[nsClaimKey], why)
 	}); err != nil && !apierrors.IsNotFound(err) {
 		e.log.WithError(err).WithField("record", key).Error("namespace restore: cannot end a capture whose verification cannot run; it stays verifying until its namespace ends")
 	}
 }
 
-// writeNamespaceRegistrations writes, for each GPU member's placeholder of
-// ph (by slot of rec, as nscapture.Record.For gives it) whose member's
+// writeNamespaceRegistrations prepares, for each GPU member's placeholder
+// of ph (by slot of rec, as nscapture.Record.For gives it) whose member's
 // registration the capture kept (rec.Registrations), that registration as
-// the placeholder's, in the placeholder's namespace (writeRegistrations).
-// A GPU placeholder that registers through Kubernetes with none kept is
-// an error: its restore would be unroutable.
-func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) error {
+// the placeholder's, in the placeholder's namespace (writeRegistrations),
+// for writeRestoredRegistrations once the restore succeeded. A GPU
+// placeholder that registers through Kubernetes with none kept is an
+// error: its restore would be unroutable.
+func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) ([]pendingRegistration, error) {
 	// Every GPU member's placeholder (the members whose registration a
 	// capture keeps), so that one that registers through Kubernetes and
 	// has none kept fails the restore (writeRegistrations) rather than

@@ -35,6 +35,12 @@ type RestoreEngine interface {
 	// Restored reports a placeholder its restore was recorded on: it
 	// serves, and is never deleted by the driver.
 	Restored(p *corev1.Pod) bool
+	// RecordRestored records on the capture's record the placeholders a
+	// restore that took took restored into, once the session says the
+	// restore is this attempt's (Sessions.EndRestore). Every write checks
+	// owns right before it, on each compare-and-swap try of the record: a
+	// newer attempt's session leaves the record as it is.
+	RecordRestored(ctx context.Context, rec Record, placeholders []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error))
 }
 
 // ReplacePlaceholders is a restore that did not start because some of its
@@ -101,7 +107,9 @@ type RestoreDriver struct {
 	// the session's wait (ExpiredWhy): a placeholder that never came,
 	// whatever kept it away (a controller that never creates it, a pod
 	// that never schedules).
-	Unfilled func(ctx context.Context, ns string, rec Record, why string)
+	// owns says, right before each write it makes, whether the session
+	// is still the one that driver ended (Sessions.Owns).
+	Unfilled func(ctx context.Context, ns string, rec Record, why string, owns func(context.Context) (bool, error))
 }
 
 // Drive runs namespace ns's restore from rec. It is run by the agent of
@@ -137,7 +145,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		}
 		switch sess.State {
 		case SessionCold:
-			d.deletePlaceholders(ctx, ns, rec)
+			d.deletePlaceholders(ctx, ns, rec, sess)
 			return OutcomeCold, sess.Reason, nil
 		case SessionPending:
 		case SessionRestoring:
@@ -149,7 +157,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 				return "", "", err
 			}
 			if d.allRestored(pods, rec) {
-				moved, err := d.Sessions.Mark(ctx, ns, SessionRestoring, SessionRestored)
+				moved, err := d.Sessions.EndRestore(ctx, ns, sess, SessionRestored, "")
 				if err != nil {
 					return "", "", err
 				}
@@ -201,7 +209,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			}
 			if advanced || working || on != lastOn {
 				lastOn = on
-				if err := d.Sessions.Progress(ctx, ns, rec.Key, on, advanced || working); err != nil {
+				if err := d.Sessions.Progress(ctx, ns, sess, on, advanced || working); err != nil {
 					return "", "", err
 				}
 			}
@@ -216,7 +224,11 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			}
 			if out, detail, done, err := d.coldSeen(ctx, ns, rec, sess, why, true); done {
 				if err == nil && out == OutcomeCold && d.Unfilled != nil {
-					d.Unfilled(context.WithoutCancel(ctx), ns, rec, detail)
+					decided := *sess
+					decided.State = SessionCold
+					d.Unfilled(context.WithoutCancel(ctx), ns, rec, detail, func(ctx context.Context) (bool, error) {
+						return d.Sessions.Owns(ctx, ns, &decided, SessionCold)
+					})
 				}
 				return out, detail, err
 			}
@@ -226,11 +238,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		// stopped before it deleted them, or a delete failed): deleted
 		// again, and nothing restores until they are gone.
 		if live := liveReplacing(pods, sess.Replacing); len(live) > 0 {
-			for _, p := range live {
-				if err := d.Engine.Delete(context.WithoutCancel(ctx), p); err != nil {
-					d.warn("cannot delete placeholder "+p.Name+", being replaced; trying again", err)
-				}
-			}
+			d.deleteOwned(context.WithoutCancel(ctx), ns, sess, live)
 			if err := d.sleep(ctx, wait); err != nil {
 				return "", "", err
 			}
@@ -261,8 +269,19 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			continue
 		}
 		// The controllers as they are now, not as admission read them: one
-		// scaled since no longer has the capture's shape.
-		if why := d.Sessions.scaleChanged(ctx, rec, ph); why != "" {
+		// scaled since no longer has the capture's shape. A read that
+		// failed (throttled, a timeout) is tried again, within the
+		// session's wait (ExpiredWhy), never taken for a change.
+		why, serr := d.Sessions.scaleChanged(ctx, rec, ph)
+		if serr != nil {
+			d.warn("cannot read a controller's /scale before the restore; trying again", serr)
+			if err := d.sleep(ctx, wait); err != nil {
+				return "", "", err
+			}
+			wait = min(2*wait, maxPoll)
+			continue
+		}
+		if why != "" {
 			if out, detail, done, err := d.coldSeen(ctx, ns, rec, sess, why, false); done {
 				return out, detail, err
 			}
@@ -276,23 +295,38 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		if !moved {
 			continue // decided meanwhile: read it again
 		}
+		// This attempt: every write and delete after the restore is fenced
+		// on it (Sessions.EndRestore, Sessions.Owns), so a restore that
+		// outlived its session touches no newer attempt.
+		mine := *sess
+		mine.State, mine.Restorer = SessionRestoring, restorer
+		t0 := time.Now()
 		if rerr := d.Engine.Restore(ctx, rec, ph); rerr != nil {
 			var rp *ReplacePlaceholders
 			if errors.As(rerr, &rp) {
-				if out, detail, done, err := d.replace(ctx, ns, rec, restorer, ph, rp); done {
+				if out, detail, done, err := d.replace(ctx, ns, rec, &mine, ph, rp); done {
 					return out, detail, err
 				}
 				wait = poll
 				continue
 			}
-			if out, detail, done, err := d.cold(ctx, ns, rec, SessionRestoring, "the restore failed: "+rerr.Error()); done {
+			if out, detail, done, err := d.coldMine(ctx, ns, rec, &mine, ph, "the restore failed: "+rerr.Error()); done {
 				return out, detail, err
 			}
 			continue
 		}
-		if _, err := d.Sessions.Mark(ctx, ns, SessionRestoring, SessionRestored); err != nil {
+		moved, err = d.Sessions.EndRestore(context.WithoutCancel(ctx), ns, &mine, SessionRestored, "")
+		if err != nil {
 			return OutcomeRestored, "restored; the session could not be marked: " + err.Error(), nil
 		}
+		if !moved {
+			return OutcomeRestored, "restored; the session had moved on to a newer attempt, left as it is", nil
+		}
+		done := mine
+		done.State = SessionRestored
+		d.Engine.RecordRestored(context.WithoutCancel(ctx), rec, ph, time.Since(t0), func(ctx context.Context) (bool, error) {
+			return d.Sessions.Owns(ctx, ns, &done, SessionRestored)
+		})
 		return OutcomeRestored, "", nil
 	}
 }
@@ -309,19 +343,23 @@ func (d *RestoreDriver) sleep(ctx context.Context, t time.Duration) error {
 	}
 }
 
-// cold ends the session cold from state from, the state the decision was
-// made on, and deletes its placeholders. done is false when the session
-// had moved on from from (another driver decided, or started the
-// restore): nothing is deleted, and the session is read again.
-func (d *RestoreDriver) cold(ctx context.Context, ns string, rec Record, from, why string) (outcome, detail string, done bool, err error) {
-	flipped, err := d.Sessions.FlipColdFrom(context.WithoutCancel(ctx), ns, from, why)
+// coldMine ends the restore attempt mine cold with why, only while the
+// session is still restoring for it (Sessions.EndRestore), and then
+// deletes its placeholders ph, each bound to its UID (Engine.Delete): never
+// a newer attempt's. done is false when the session had moved on: nothing
+// is deleted, and the session is read again.
+func (d *RestoreDriver) coldMine(ctx context.Context, ns string, rec Record, mine *Session, ph []*corev1.Pod, why string) (outcome, detail string, done bool, err error) {
+	bg := context.WithoutCancel(ctx)
+	moved, err := d.Sessions.EndRestore(bg, ns, mine, SessionCold, why)
 	if err != nil {
 		return "", "", true, err
 	}
-	if !flipped {
+	if !moved {
 		return "", "", false, nil
 	}
-	d.deletePlaceholders(ctx, ns, rec)
+	decided := *mine
+	decided.State = SessionCold
+	d.deleteOwned(bg, ns, &decided, ph)
 	return OutcomeCold, why, true, nil
 }
 
@@ -337,7 +375,9 @@ func (d *RestoreDriver) coldSeen(ctx context.Context, ns string, rec Record, see
 	if !flipped {
 		return "", "", false, nil
 	}
-	d.deletePlaceholders(ctx, ns, rec)
+	decided := *seen
+	decided.State = SessionCold
+	d.deletePlaceholders(ctx, ns, rec, &decided)
 	return OutcomeCold, why, true, nil
 }
 
@@ -349,7 +389,7 @@ func (d *RestoreDriver) coldSeen(ctx context.Context, ns string, rec Record, see
 // admitted while it is restoring would start cold. Past MaxReplacements,
 // or when rp names a pod that is not one of ph, the session ends cold.
 // done is false when the session is read again (replaced, or moved on).
-func (d *RestoreDriver) replace(ctx context.Context, ns string, rec Record, restorer string, ph []*corev1.Pod, rp *ReplacePlaceholders) (outcome, detail string, done bool, err error) {
+func (d *RestoreDriver) replace(ctx context.Context, ns string, rec Record, mine *Session, ph []*corev1.Pod, rp *ReplacePlaceholders) (outcome, detail string, done bool, err error) {
 	named := make(map[string]bool, len(rp.Pods))
 	for _, n := range rp.Pods {
 		named[n] = true
@@ -363,32 +403,28 @@ func (d *RestoreDriver) replace(ctx context.Context, ns string, rec Record, rest
 		}
 	}
 	if len(victims) == 0 || len(victims) != len(named) {
-		return d.cold(ctx, ns, rec, SessionRestoring, fmt.Sprintf("the restore failed: %s; it names pods to replace that are not all its placeholders (%s)", rp.Error(), strings.Join(rp.Pods, ", ")))
+		return d.coldMine(ctx, ns, rec, mine, ph, fmt.Sprintf("the restore failed: %s; it names pods to replace that are not all its placeholders (%s)", rp.Error(), strings.Join(rp.Pods, ", ")))
 	}
 	bg := context.WithoutCancel(ctx)
-	n, moved, err := d.Sessions.Replace(bg, ns, rec.Key, restorer, slots, uids, rp.Error(), MaxReplacements)
+	n, moved, err := d.Sessions.Replace(bg, ns, rec.Key, mine.Restorer, slots, uids, rp.Error(), MaxReplacements)
 	if err != nil {
 		return "", "", true, err
 	}
 	if !moved {
 		if n > MaxReplacements {
-			return d.cold(ctx, ns, rec, SessionRestoring, fmt.Sprintf("the restore failed: %s; replaced placeholders %d times, the limit", rp.Error(), n-1))
+			return d.coldMine(ctx, ns, rec, mine, ph, fmt.Sprintf("the restore failed: %s; replaced placeholders %d times, the limit", rp.Error(), n-1))
 		}
 		return "", "", false, nil // the session moved on: read it again
 	}
 	if d.Replaced != nil {
 		d.Replaced(ns, rp.Pods, n, rp)
 	}
-	// Before the first delete: what replaces them is created after
-	// (Sessions.MembersDeleted).
-	_ = d.Sessions.MembersDeleted(bg, ns, Deletion{Record: rec.Key})
-	for _, p := range victims {
-		// One that fails is deleted again before the next restore
-		// (Session.Replacing).
-		if err := d.Engine.Delete(bg, p); err != nil {
-			d.warn("cannot delete placeholder "+p.Name+", being replaced; trying again", err)
-		}
-	}
+	// The session as Replace left it: pending, no restorer. One that fails
+	// to delete is deleted again before the next restore
+	// (Session.Replacing).
+	replaced := *mine
+	replaced.State, replaced.Restorer = SessionPending, ""
+	d.deleteOwned(bg, ns, &replaced, victims)
 	return "", "", false, nil
 }
 
@@ -442,26 +478,49 @@ func (d *RestoreDriver) allRestored(pods []corev1.Pod, rec Record) bool {
 	return len(done) > 0
 }
 
-// deletePlaceholders deletes the session's live placeholders, never one
-// that was restored.
-func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec Record) {
+// deletePlaceholders deletes the live placeholders of decided, a cold
+// session, never one that was restored (deleteOwned).
+func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec Record, decided *Session) {
 	pods, err := d.Pods(context.WithoutCancel(ctx), ns)
 	if err != nil {
 		return
 	}
-	marked := false
+	var ph []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key || d.Engine.Restored(p) {
+		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key {
 			continue
 		}
+		ph = append(ph, p)
+	}
+	d.deleteOwned(context.WithoutCancel(ctx), ns, decided, ph)
+}
+
+// deleteOwned deletes placeholders ph of the attempt mine, never one that
+// was restored. Each delete is bound to the pod's UID (Engine.Delete) and
+// made only while the session is still mine's, read right before it
+// (Sessions.Owns): once a newer attempt has the namespace, nothing more
+// is deleted. Before the first delete the session records it
+// (Sessions.MembersDeletedOwned: what replaces them is created after).
+func (d *RestoreDriver) deleteOwned(ctx context.Context, ns string, mine *Session, ph []*corev1.Pod) {
+	marked := false
+	for _, p := range ph {
+		if p == nil || d.Engine.Restored(p) {
+			continue
+		}
+		if ok, err := d.Sessions.Owns(ctx, ns, mine, mine.State); err != nil || !ok {
+			if err != nil {
+				d.warn("cannot read the session before deleting placeholder "+p.Name+"; not deleting it", err)
+			}
+			return
+		}
 		if !marked {
-			// Before the first delete: what replaces them is created after
-			// (Sessions.MembersDeleted).
-			_ = d.Sessions.MembersDeleted(context.WithoutCancel(ctx), ns, Deletion{Record: rec.Key})
+			_ = d.Sessions.MembersDeletedOwned(ctx, ns, mine, mine.State)
 			marked = true
 		}
-		_ = d.Engine.Delete(context.WithoutCancel(ctx), p)
+		if err := d.Engine.Delete(ctx, p); err != nil {
+			d.warn("cannot delete placeholder "+p.Name+"; trying again", err)
+		}
 	}
 }
 

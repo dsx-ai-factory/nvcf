@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -38,6 +41,11 @@ type fakeRestorer struct {
 	// (nil: the delete succeeds); deleteErr fails every later one.
 	deleteErrs []error
 	deleteErr  error
+	// onRestore, when set, runs at the start of a restore (outside the
+	// lock): what happens while the restore runs.
+	onRestore func()
+	// recorded counts RecordRestored calls whose owns held.
+	recorded int
 }
 
 func (f *fakeRestorer) Running(p *corev1.Pod) bool {
@@ -48,6 +56,9 @@ func (f *fakeRestorer) Running(p *corev1.Pod) bool {
 }
 
 func (f *fakeRestorer) Restore(_ context.Context, _ Record, ph []*corev1.Pod) error {
+	if f.onRestore != nil {
+		f.onRestore()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var names []string
@@ -67,6 +78,15 @@ func (f *fakeRestorer) Restore(_ context.Context, _ Record, ph []*corev1.Pod) er
 }
 
 func (f *fakeRestorer) Restored(p *corev1.Pod) bool { return f.done[p.Name] }
+
+func (f *fakeRestorer) RecordRestored(ctx context.Context, _ Record, _ []*corev1.Pod, _ time.Duration, owns func(context.Context) (bool, error)) {
+	ok, err := owns(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err == nil && ok {
+		f.recorded++
+	}
+}
 
 func (f *fakeRestorer) Delete(_ context.Context, p *corev1.Pod) error {
 	f.mu.Lock()
@@ -961,5 +981,167 @@ func TestDriveRestoreScaleCheckFailsClosedOnAMissingController(t *testing.T) {
 	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
 	if out != OutcomeCold || len(eng.restored) != 0 {
 		t.Fatalf("%s %q %v; restored %v: a restore ran for a controller that is gone", out, detail, err, eng.restored)
+	}
+}
+
+// An attempt that lost the namespace (its session expired and was ended,
+// or was reset, and a newer attempt of the same record has it) changes
+// nothing of the newer attempt, whatever it does next. Each row is one of
+// the stale attempt's writes or deletes, on its success or failure path;
+// ownership moves (the newer attempt's session is opened, and, where it
+// restores, begun) right before that write. Every row then checks the
+// newer attempt's session, as a whole, its placeholders, and the
+// record's restored pods (RecordRestored).
+func TestDriveStaleAttemptLeavesTheNewerOneAlone(t *testing.T) {
+	const ns = "sr-new"
+	bg := context.Background()
+	// newer opens the newer attempt's session; begin also starts its
+	// restore.
+	newer := func(t *testing.T, b *sessionBed, expire, begin bool) {
+		if expire {
+			if _, err := b.s.FlipCold(bg, ns, "the restore session expired"); err != nil {
+				t.Errorf("expire: %v", err)
+			}
+		}
+		if err := b.s.Reset(bg, ns, b.rec.Key, "claim-newer"); err != nil {
+			t.Errorf("reset: %v", err)
+		}
+		if !begin {
+			return
+		}
+		if moved, err := b.s.BeginRestore(bg, ns, seenSession(t, b, ns), "newer"); err != nil || !moved {
+			t.Errorf("newer attempt's restore: %v %v", moved, err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// set arranges the stale attempt's path and when ownership moves
+		// (moved); it returns a hook run on each pod list (call n). The
+		// first list after the move ends the drive with an error: the
+		// stale attempt's write is done, and a later look would drive the
+		// newer session as its own.
+		set func(t *testing.T, b *sessionBed, eng *fakeRestorer, pods *[]corev1.Pod, moved func()) func(n int)
+	}{
+		{"success: mark the session restored, record the restored pods", func(t *testing.T, b *sessionBed, eng *fakeRestorer, _ *[]corev1.Pod, moved func()) func(int) {
+			eng.onRestore = func() { newer(t, b, true, true); moved() }
+			return func(int) {}
+		}},
+		{"failure: end the session cold, delete its placeholders", func(t *testing.T, b *sessionBed, eng *fakeRestorer, _ *[]corev1.Pod, moved func()) func(int) {
+			eng.err = errors.New("restore failed")
+			eng.onRestore = func() { newer(t, b, true, true); moved() }
+			return func(int) {}
+		}},
+		{"failure: replace placeholders (session back to pending, deletes)", func(t *testing.T, b *sessionBed, eng *fakeRestorer, pods *[]corev1.Pod, moved func()) func(int) {
+			eng.err = &ReplacePlaceholders{Pods: []string{ns + "/" + (*pods)[0].Name}, Cause: errors.New("address collision")}
+			eng.onRestore = func() { newer(t, b, true, true); moved() }
+			return func(int) {}
+		}},
+		{"failure: a replacement naming other pods ends cold, delete", func(t *testing.T, b *sessionBed, eng *fakeRestorer, pods *[]corev1.Pod, moved func()) func(int) {
+			eng.err = &ReplacePlaceholders{Pods: []string{ns + "/not-a-placeholder"}, Cause: errors.New("address collision")}
+			eng.onRestore = func() { newer(t, b, true, true); moved() }
+			return func(int) {}
+		}},
+		{"waiting on placeholders being replaced: delete them", func(t *testing.T, b *sessionBed, _ *fakeRestorer, pods *[]corev1.Pod, moved func()) func(int) {
+			if ok, err := b.s.BeginRestore(bg, ns, seenSession(t, b, ns), "old"); err != nil || !ok {
+				t.Fatalf("begin: %v %v", ok, err)
+			}
+			(*pods)[0].UID = "uid-replaced"
+			p := (*pods)[0]
+			if _, ok, err := b.s.Replace(bg, ns, b.rec.Key, "old", []int{0}, []string{string(p.UID)}, "address collision", MaxReplacements); err != nil || !ok {
+				t.Fatalf("replace: %v %v", ok, err)
+			}
+			return func(n int) {
+				if n == 2 { // the first look records progress; the second deletes
+					newer(t, b, false, false)
+					moved()
+				}
+			}
+		}},
+		{"waiting: record progress on the session", func(t *testing.T, b *sessionBed, _ *fakeRestorer, _ *[]corev1.Pod, moved func()) func(int) {
+			return func(n int) {
+				if n == 1 {
+					newer(t, b, false, false)
+					moved()
+				}
+			}
+		}},
+		{"decided cold before the restore: delete its placeholders", func(t *testing.T, b *sessionBed, _ *fakeRestorer, _ *[]corev1.Pod, moved func()) func(int) {
+			b.scale.mu.Lock()
+			b.scale.replicas["worker"] = 3
+			b.scale.mu.Unlock()
+			lists := 0
+			return func(int) {
+				// The scale check runs on the second look (the first
+				// records progress); its cold decision's delete lists
+				// the pods once more.
+				if lists++; lists == 3 {
+					newer(t, b, false, true)
+					moved()
+				}
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, d, eng, pods := driverBed(t)
+			admitAll(t, b, ns, pods)
+			var snap map[string]string
+			deletesAt, movedAt, calls := -1, 0, 0
+			moved := func() {
+				movedAt = calls
+				cm, err := b.kc.CoreV1().ConfigMaps(b.s.Namespace).Get(bg, SessionName(ns), metav1.GetOptions{})
+				if err != nil {
+					t.Fatalf("newer session: %v", err)
+				}
+				snap = maps.Clone(cm.Data)
+				_, deletesAt = eng.counts()
+			}
+			hook := tc.set(t, b, eng, pods, moved)
+			d.Pods = func(context.Context, string) ([]corev1.Pod, error) {
+				calls++
+				if snap != nil && calls > movedAt {
+					return nil, errors.New("the test ends the drive")
+				}
+				hook(calls)
+				return *pods, nil
+			}
+			ctx, cancel := context.WithTimeout(bg, 2*time.Second)
+			defer cancel()
+			out, detail, err := d.Drive(ctx, ns, b.rec)
+			if snap == nil {
+				t.Fatalf("%s %q %v: ownership never moved", out, detail, err)
+			}
+			cm, gerr := b.kc.CoreV1().ConfigMaps(b.s.Namespace).Get(bg, SessionName(ns), metav1.GetOptions{})
+			if gerr != nil {
+				t.Fatal(gerr)
+			}
+			_, deletes := eng.counts()
+			eng.mu.Lock()
+			recorded := eng.recorded
+			eng.mu.Unlock()
+			if !maps.Equal(cm.Data, snap) {
+				t.Errorf("the newer attempt's session changed:\n was %v\n now %v", snap, cm.Data)
+			}
+			if deletes != deletesAt {
+				t.Errorf("%d placeholders deleted after the newer attempt had them", deletes-deletesAt)
+			}
+			if recorded != 0 {
+				t.Errorf("the stale attempt recorded its restored pods on the record")
+			}
+		})
+	}
+}
+
+// A throttled /scale read before the restore (HTTP 429) is read again,
+// not taken for a changed controller: the restore runs once it reads.
+func TestDriveRetriesAThrottledScaleRead(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	b.scale.mu.Lock()
+	b.scale.errs = []error{apierrors.NewTooManyRequests("slow down", 1)}
+	b.scale.mu.Unlock()
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	restores, deletes := eng.counts()
+	if err != nil || out != OutcomeRestored || restores != 1 || deletes != 0 {
+		t.Fatalf("%s %q %v; %d restores, %d deletes: one 429 ended the restore", out, detail, err, restores, deletes)
 	}
 }

@@ -57,7 +57,15 @@ func TestNamespaceRestoreWritesRegistrationsInTheNewNamespace(t *testing.T) {
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset()}
 	etcd := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "etcd-0", UID: "u-etcd"}, Status: corev1.PodStatus{PodIP: "10.0.0.9"}}
 	ph := kubeRank("b", "w-new", "u-new", "10.0.0.2", "kubernetes")
-	if err := dst.writeNamespaceRegistrations(ctx, view, []*corev1.Pod{etcd, ph}); err != nil {
+	later, err := dst.writeNamespaceRegistrations(ctx, view, []*corev1.Pod{etcd, ph})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Nothing before the restore succeeded (writeRegistrations).
+	if list, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").List(ctx, metav1.ListOptions{}); err != nil || len(list.Items) != 0 {
+		t.Fatalf("written before the restore: %v %v", list, err)
+	}
+	if err := dst.writeRestoredRegistrations(ctx, later); err != nil {
 		t.Fatal(err)
 	}
 	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "w-new", metav1.GetOptions{})
@@ -77,11 +85,11 @@ func TestNamespaceRestoreWritesRegistrationsInTheNewNamespace(t *testing.T) {
 	}
 	// None kept: nothing to write, nothing asked of the API.
 	none := &Agent{}
-	if err := none.writeNamespaceRegistrations(ctx, nscapture.Record{Registrations: []string{""}}, []*corev1.Pod{etcd}); err != nil {
+	if _, err := none.writeNamespaceRegistrations(ctx, nscapture.Record{Registrations: []string{""}}, []*corev1.Pod{etcd}); err != nil {
 		t.Fatal(err)
 	}
 	// Not writable: the restore does not run (it starts cold).
-	if err := (&Agent{}).writeNamespaceRegistrations(ctx, view, []*corev1.Pod{etcd, ph}); err == nil {
+	if _, err := (&Agent{}).writeNamespaceRegistrations(ctx, view, []*corev1.Pod{etcd, ph}); err == nil {
 		t.Fatal("written without a client")
 	}
 }

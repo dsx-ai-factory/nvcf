@@ -15,6 +15,8 @@ go_library(
         "//src/compute-plane-services/nvsnap/internal/nscapture",
         "//src/compute-plane-services/nvsnap/internal/treecopy",
         "@com_github_sirupsen_logrus//:logrus",
+        "@io_k8s_client_go//kubernetes",
+        "@io_k8s_client_go//rest",
         "@org_golang_x_sys//unix",
     ],
 )
@@ -29,6 +31,8 @@ go_test(
     name = "agent_test",
     srcs = [
         "capture_write_test.go",
+        "data_fs_blocked_test.go",
+        "data_fs_env_test.go",
         "describe_exec_test.go",
         "pidns_exec_test.go",
     ],
