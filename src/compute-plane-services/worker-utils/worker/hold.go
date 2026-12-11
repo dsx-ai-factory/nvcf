@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -58,10 +59,19 @@ const (
 // malformed or past deadline means no hold. Once the worker has passed the
 // hold point the file is never read again, so a later hold has no effect.
 //
-// The state file is the one record of whether the worker is held: wait is
-// its only writer, and readiness reads it on every probe. Readiness keeps no
-// state of its own, so after a worker restart on the same state volume the
-// two cannot disagree. A missing or unreadable state file means not held.
+// The state file is the one record of whether the worker is held, and both
+// readiness and the pull gate follow it:
+//   - wait blocks the pull only after held:true is written. If it cannot be
+//     written (no state directory, write error), wait does not hold: the hold
+//     is an optimization, and a failure falls back to normal behavior.
+//   - On release wait writes held:false before the pull starts; if that
+//     fails it removes the file.
+//   - Readiness reads the file on every probe. A missing or unreadable file
+//     means not held.
+//   - A held:true this process cannot clean up (a stale file from an earlier
+//     run that the constructor cannot remove, or this run's file after a
+//     release that can neither overwrite nor remove it) is recorded in
+//     ignored, and readiness treats exactly that file as not held.
 //
 // When holdFile does not exist the hold is a no-op: no wait, no state file
 // (a stale one from an earlier run is removed), and readiness is unchanged.
@@ -72,7 +82,15 @@ type invocationHold struct {
 	now       func() time.Time
 	// logFields identify the function in every hold log line.
 	logFields []zap.Field
+	// ignored is a state file that could not be cleaned up. It only ever
+	// makes readiness more open: readiness ignores that exact file (same
+	// inode, size and mtime); a newly written state file is a new inode.
+	ignored atomic.Pointer[os.FileInfo]
 }
+
+// errNoStateDir means the state directory does not exist: the agent is not
+// present, nothing is written, and the worker does not hold.
+var errNoStateDir = errors.New("invocation hold: state directory does not exist")
 
 // holdState is the JSON the worker writes to the state file.
 type holdState struct {
@@ -87,13 +105,17 @@ func newInvocationHold(holdFile, stateFile string, logFields ...zap.Field) *invo
 	if stateFile == "" {
 		stateFile = defaultHoldStateFile
 	}
-	return &invocationHold{
+	h := &invocationHold{
 		holdFile:  holdFile,
 		stateFile: stateFile,
 		interval:  holdCheckInterval,
 		now:       time.Now,
 		logFields: logFields,
 	}
+	// A state file present at process start is from an earlier run of this
+	// worker: this one has not held yet.
+	h.discardState()
+	return h
 }
 
 // log returns the global logger with the function identity attached. The
@@ -129,6 +151,9 @@ func (h *invocationHold) held() bool {
 		return false
 	}
 	defer func() { _ = f.Close() }()
+	if fi, err := f.Stat(); err != nil || h.isIgnored(fi) {
+		return false
+	}
 	b, err := io.ReadAll(io.LimitReader(f, maxHoldFileBytes+1))
 	if err != nil || len(b) > maxHoldFileBytes {
 		return false
@@ -162,7 +187,7 @@ func (h *invocationHold) wait(ctx context.Context) error {
 	if _, err := os.Stat(h.holdFile); err != nil {
 		// No hold file: the platform agent is not present, or it removed
 		// the deadline. Remove any state an earlier, killed run left.
-		h.removeState()
+		h.discardState()
 		return nil
 	}
 	deadline, ok := h.deadline()
@@ -172,7 +197,13 @@ func (h *invocationHold) wait(ctx context.Context) error {
 	}
 
 	start := h.now()
-	_ = h.writeState(holdState{Held: true, Since: start.UTC().Format(time.RFC3339)})
+	if err := h.writeState(holdState{Held: true, Since: start.UTC().Format(time.RFC3339)}); err != nil {
+		// Readiness cannot report the hold, so do not hold: fall back to
+		// normal behavior.
+		h.log().Warn("invocation hold: not holding, the held state could not be recorded",
+			zap.Time("deadline", deadline), zap.String("state_file", h.stateFile), zap.Error(err))
+		return nil
+	}
 	utilsMetrics.HoldActiveGauge.Set(1)
 	h.log().Info("invocation hold: waiting before pulling work",
 		zap.Time("deadline", deadline),
@@ -211,31 +242,51 @@ func (h *invocationHold) wait(ctx context.Context) error {
 }
 
 // release records that the worker is not held. If {"held":false} cannot be
-// written it removes the state file, which also means not held, so a failed
-// write cannot leave readiness withheld after the worker starts pulling.
+// written it discards the state file, so a failed write cannot leave
+// readiness withheld after the worker starts pulling.
 func (h *invocationHold) release() {
-	if err := h.writeState(holdState{Held: false}); err != nil {
-		h.removeState()
+	if err := h.writeState(holdState{Held: false}); err != nil && !errors.Is(err, errNoStateDir) {
+		h.discardState()
 	}
 }
 
-// removeState removes the state file. A missing file is not an error.
-func (h *invocationHold) removeState() {
-	if err := os.Remove(h.stateFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		h.log().Error("invocation hold: failed to remove state", zap.String("file", h.stateFile), zap.Error(err))
+// discardState removes the state file. A missing file is not an error. If
+// the file cannot be removed, readiness ignores it from now on.
+func (h *invocationHold) discardState() {
+	err := os.Remove(h.stateFile)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return
 	}
+	h.log().Error("invocation hold: failed to remove state; readiness ignores it",
+		zap.String("file", h.stateFile), zap.Error(err))
+	if fi, err := os.Stat(h.stateFile); err == nil {
+		h.ignored.Store(&fi)
+	}
+}
+
+// isIgnored reports whether fi is the state file discardState could not
+// remove, unchanged since.
+func (h *invocationHold) isIgnored(fi os.FileInfo) bool {
+	p := h.ignored.Load()
+	if p == nil {
+		return false
+	}
+	ign := *p
+	return os.SameFile(ign, fi) && fi.Size() == ign.Size() && fi.ModTime().Equal(ign.ModTime())
 }
 
 // writeState replaces the state file atomically (temp file + rename). If the
-// state directory does not exist the agent is not present and nothing is
-// written. It returns the error of a failed write, after logging it.
+// state directory does not exist the agent is not present, nothing is
+// written, and it returns errNoStateDir. It returns the error of a failed
+// write, after logging it.
 func (h *invocationHold) writeState(s holdState) error {
 	dir := filepath.Dir(h.stateFile)
 	if _, err := os.Stat(dir); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			h.log().Warn("invocation hold: state directory unavailable", zap.String("dir", dir), zap.Error(err))
+			return err
 		}
-		return nil
+		return errNoStateDir
 	}
 	if err := writeFileAtomic(h.stateFile, s); err != nil {
 		h.log().Warn("invocation hold: failed to write state", zap.String("file", h.stateFile), zap.Error(err))

@@ -116,6 +116,16 @@ func (f *holdFixture) startWait(t *testing.T, ctx context.Context) <-chan error 
 	return done
 }
 
+// startWaitChan is startWait returning a channel pullBlocked can put the
+// result back on.
+func (f *holdFixture) startWaitChan(t *testing.T) chan error {
+	t.Helper()
+	out := make(chan error, 1)
+	in := f.startWait(t, context.Background())
+	go func() { out <- <-in }()
+	return out
+}
+
 func waitResult(t *testing.T, done <-chan error, within time.Duration) error {
 	t.Helper()
 	select {
@@ -272,9 +282,9 @@ func TestInvocationHold_RestartAfterKillReadinessMatchesState(t *testing.T) {
 			// Kill: the first worker never writes its release.
 			change(f)
 			f.restart(10 * time.Millisecond)
-			// The state volume still says held until the restarted worker
-			// reaches the hold point; readiness must say the same.
-			f.requireReadinessMatchesState(t, true, "restarted, before the hold point")
+			// The restarted worker has not held yet: it removes the earlier
+			// run's held:true at start, and readiness says the same.
+			f.requireReadinessMatchesState(t, false, "restarted, before the hold point")
 
 			done := f.startWait(t, context.Background())
 			if name == "deadline kept" {
@@ -331,6 +341,102 @@ func TestInvocationHold_UnreadableStateMeansNotHeld(t *testing.T) {
 		v := `{"held":true}`
 		require.NoError(t, os.WriteFile(f.stateFile, []byte(v+strings.Repeat(" ", maxHoldFileBytes-len(v))), 0o644))
 		assert.Equal(t, http.StatusServiceUnavailable, f.readyStatus())
+	})
+}
+
+// pullBlocked reports whether the wait still blocks the first pull after d.
+// If the wait has returned, its result is put back for a later receive.
+func pullBlocked(t *testing.T, done chan error, d time.Duration) bool {
+	t.Helper()
+	select {
+	case err := <-done:
+		done <- err
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// requireReadinessMatchesPull fails unless readiness is withheld exactly
+// when the first pull is blocked.
+func (f *holdFixture) requireReadinessMatchesPull(t *testing.T, done chan error, wantBlocked bool, step string) {
+	t.Helper()
+	blocked := pullBlocked(t, done, 100*time.Millisecond)
+	readyHeld := f.readyStatus() == http.StatusServiceUnavailable
+	require.Equal(t, blocked, readyHeld, "%s: pull blocked=%v but readiness held=%v", step, blocked, readyHeld)
+	require.Equal(t, wantBlocked, blocked, "%s: pull blocked", step)
+}
+
+// readOnlyDir makes dir read-only (no file can be created, replaced or
+// removed in it) until test cleanup.
+func readOnlyDir(t *testing.T, dir string) {
+	t.Helper()
+	require.NoError(t, os.Chmod(dir, 0o555))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+}
+
+// TestInvocationHold_ReadinessMatchesPullWhenStateCannotBeWritten covers
+// every way the state file can fail to follow the hold: no state directory,
+// a held:true that cannot be written, a release that can neither overwrite
+// nor remove held:true, and a restart over a stale held:true that cannot be
+// removed. In each, readiness and the pull gate must agree, and a failure
+// falls back to normal behavior (no hold).
+func TestInvocationHold_ReadinessMatchesPullWhenStateCannotBeWritten(t *testing.T) {
+	t.Run("no state directory", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		require.NoError(t, os.Remove(filepath.Dir(f.stateFile)))
+		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+		f.requireReadinessMatchesPull(t, f.startWaitChan(t), false, "hold without a state directory")
+	})
+
+	t.Run("held:true cannot be written", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		readOnlyDir(t, filepath.Dir(f.stateFile))
+		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+		f.requireReadinessMatchesPull(t, f.startWaitChan(t), false, "hold with an unwritable state")
+	})
+
+	t.Run("release cannot overwrite or remove held:true", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+		done := f.startWaitChan(t)
+		f.requireReadinessMatchesPull(t, done, true, "held")
+		readOnlyDir(t, filepath.Dir(f.stateFile))
+		require.NoError(t, os.Remove(f.holdFile))
+		require.Eventually(t, func() bool { return !pullBlocked(t, done, 0) }, 2*time.Second, 10*time.Millisecond)
+		f.requireReadinessMatchesPull(t, done, false, "released, state directory read-only")
+	})
+
+	t.Run("restart over a stale held:true that cannot be removed", func(t *testing.T) {
+		f := newHoldFixture(t, time.Hour)
+		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+		killed := f.startWait(t, context.Background())
+		require.Eventually(t, func() bool { s, ok := f.state(t); return ok && s.Held },
+			2*time.Second, 5*time.Millisecond, "first worker never reported held")
+		require.NoError(t, os.Remove(f.holdFile))
+		readOnlyDir(t, filepath.Dir(f.stateFile))
+
+		f.restart(10 * time.Millisecond)
+		assert.Equal(t, http.StatusOK, f.readyStatus(), "a stale held:true from an earlier run must not withhold readiness")
+		f.requireReadinessMatchesPull(t, f.startWaitChan(t), false, "restarted, deadline gone")
+		requireStillHeld(t, killed, 0)
+	})
+
+	t.Run("an ignored stale file does not hide a new hold", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		stateDir := filepath.Dir(f.stateFile)
+		require.NoError(t, os.WriteFile(f.stateFile, []byte(`{"held":true}`), 0o644))
+		require.NoError(t, os.Chmod(stateDir, 0o555))
+		f.restart(10 * time.Millisecond)
+		require.NoError(t, os.Chmod(stateDir, 0o755))
+		assert.Equal(t, http.StatusOK, f.readyStatus(), "stale held:true ignored")
+
+		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+		done := f.startWaitChan(t)
+		f.requireReadinessMatchesPull(t, done, true, "new hold after an ignored stale file")
+		require.NoError(t, os.Remove(f.holdFile))
+		require.NoError(t, waitResult(t, done, 2*time.Second))
+		assert.Equal(t, http.StatusOK, f.readyStatus())
 	})
 }
 
