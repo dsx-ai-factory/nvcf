@@ -39,6 +39,7 @@ Run: python3 -I tests/gpushare/host/test_result_line.py
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -72,8 +73,10 @@ CUresult cuCheckpointProcessRestore(int pid, void *a)
 { (void)pid; (void)a; if (fails("restore")) return 1; state = LOCKED; return 0; }
 CUresult cuCheckpointProcessUnlock(int pid, void *a)
 { (void)pid; (void)a; if (fails("unlock")) return 1; state = RUNNING; return 0; }
-CUresult cuCheckpointProcessGetState(int pid, int *s) { (void)pid; *s = state; return 0; }
-CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { (void)pid; *tid = 0; return 0; }
+CUresult cuCheckpointProcessGetState(int pid, int *s) { (void)pid; if (fails("getstate")) return 1; *s = state; return 0; }
+/* STUB_TID_SELF: the restore thread is the main thread, so a SIGSTOPped
+ * process reads as stopped. */
+CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { *tid = getenv("STUB_TID_SELF") ? pid : 0; return 0; }
 """
 
 # A rank whose library cannot quiesce ("err ..."), and whose "resume"
@@ -152,8 +155,8 @@ class ResultLine(unittest.TestCase):
         self.assertEqual(p.stdout.readline().strip(), "ready")
         return p.pid
 
-    def tool_run(self, *args, fail="", state=0):
-        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL=fail, STUB_STATE=str(state))
+    def tool_run(self, *args, fail="", state=0, env=None):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL=fail, STUB_STATE=str(state), **(env or {}))
         return subprocess.run([self.tool, *args], env=env, capture_output=True, text=True, timeout=60)
 
     def result(self, p, verb, outcome, source, cls=None):
@@ -259,6 +262,24 @@ class ResultLine(unittest.TestCase):
         p = self.tool_run("state", str(self.pid), state=3)
         self.assertIn("state=FAILED", p.stdout)
         self.result(p, "state", "failed", "unknown", "cuda")
+
+    def test_state_that_cannot_be_read_is_never_resumed(self):
+        # 14th review: a "state" whose query failed reported
+        # failed/resumed/error, saying the workload runs as before.
+        p = self.tool_run("state", str(self.pid), fail="getstate")
+        self.assertIn("get_state failed", p.stderr)
+        self.result(p, "state", "failed", "unknown", "cuda")
+
+    def test_state_of_a_stopped_pid_is_never_resumed(self):
+        # 14th review: a pid left SIGSTOPped (after stop or a CRIU restore)
+        # serves nothing, yet "state" reported failed/resumed/error.
+        os.kill(self.pid, signal.SIGSTOP)
+        try:
+            p = self.tool_run("state", str(self.pid), env={"STUB_TID_SELF": "1"})
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.assertIn("is SIGSTOPped", p.stderr)
+        self.result(p, "state", "failed", "suspended", "state")
 
     def test_failed_lock_whose_rollback_fails(self):
         p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")

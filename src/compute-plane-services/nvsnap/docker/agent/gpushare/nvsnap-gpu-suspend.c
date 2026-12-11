@@ -469,12 +469,13 @@ static int is_stopped(int pid)
     return thread_stopped(pid, tid);
 }
 
+/* 0, or -1 when the query failed, or -2 when pid is SIGSTOPped. */
 static int get_state(int pid, CUprocessState *s)
 {
     if (is_stopped(pid)) {
         fprintf(stderr, "pid=%d is SIGSTOPped (after stop / CRIU restore); "
                         "CUDA state unavailable until resume\n", pid);
-        return -1;
+        return -2;
     }
     CUresult r = fn_state(pid, s);
     if (r != CUDA_SUCCESS) {
@@ -2909,6 +2910,12 @@ static int run(int argc, char **argv)
                 CUprocessState s;
                 r = get_state(pids[i], &s);
                 if (r == 0) printf("pid=%d state=%s\n", pids[i], state_name(s));
+                /* Never "resumed": a stopped pid serves nothing, and a
+                 * failed query says nothing; unknown wins over suspended. */
+                if (r == -2 && !(res_source && !strcmp(res_source, "unknown")))
+                    set_result("failed", "suspended", "state");
+                else if (r == -1)
+                    set_result("failed", "unknown", "cuda");
                 /* FAILED: an uncorrectable error; the process cannot run
                  * again. A failure, never "ok". */
                 if (r == 0 && s == CU_PROCESS_STATE_FAILED) {
