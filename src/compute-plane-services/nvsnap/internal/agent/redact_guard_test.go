@@ -116,10 +116,18 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 			if name == "newAgentLogger" && !callsSelector(fn.Body, "redact", "NewLogger") {
 				bad(fn, "newAgentLogger does not use redact.NewLogger")
 			}
+			if tailCutters[name] && fn.Recv == nil && !callsSelector(fn.Body, "redact", "String") {
+				bad(fn, name+" cuts text without redacting it first")
+			}
 		}
 	}
 	return out
 }
+
+// tailCutters cut text that reaches a sink (a tool's or CRIU's output
+// tail, a record's middle. Each redacts before it cuts, since a cut (or the
+// join of the lines it keeps) can hide a secret from the redactor.
+var tailCutters = map[string]bool{"lastLines": true, "tailOfText": true, "toolFailures": true, "boundLogTail": true, "lastBytes": true, "truncateMiddle": true}
 
 func isIdent(e ast.Expr, name string) bool {
 	id, ok := e.(*ast.Ident)
@@ -279,6 +287,7 @@ func bypass(d map[string]string, fields map[string]any, a *Agent, s string) {
 }
 func New() { _ = logrus.New(); _ = newAgentLogger(); _ = &Agent{log: other} }
 func newAgentLogger() { _ = logrus.New() }
+func lastLines(s string, n int) string { return s }
 func record(cm *ConfigMap, err error) {
 	cm.Data = map[string]string{"reason": err.Error(), "state": "failed", groupRestoreEvidenceKey: ""}
 }
@@ -302,15 +311,16 @@ func fine(cm *ConfigMap, err error) (map[string]string, logrus.Fields) {
 		"bypass.go:6:2: Kubernetes event recorded outside Agent.event",
 		"New builds its logger without newAgentLogger",
 		"New does not give the Agent (its log field) the logger newAgentLogger built",
-		"bypass.go:14:30: record text reason initialized without recordText",
-		"bypass.go:14:72: evidence written outside putEvidence",
+		"bypass.go:15:30: record text reason initialized without recordText",
+		"bypass.go:15:72: evidence written outside putEvidence",
 		"newAgentLogger does not use redact.NewLogger",
+		"lastLines cuts text without redacting it first",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("guard missed %q; got:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n") + 1; n != 10 {
-		t.Errorf("guard reported %d violations, want 10 (fields and literals and recordText are allowed):\n%s", n, got)
+	if n := strings.Count(got, "\n") + 1; n != 11 {
+		t.Errorf("guard reported %d violations, want 11 (fields and literals and recordText are allowed):\n%s", n, got)
 	}
 }

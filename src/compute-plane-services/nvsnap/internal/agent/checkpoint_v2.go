@@ -62,6 +62,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -879,6 +880,9 @@ func tailOfFile(path string, n int) string {
 
 // tailOfText is tailOfFile on a log's content.
 func tailOfText(content string, n int) string {
+	// Redacted first (internal/redact): the join below can hide a secret
+	// from the redactor, such as a private key's body lines.
+	content = redact.String(content)
 	lines := strings.Split(strings.TrimSpace(content), "\n")
 	// CRIU's first errors name the cause; the tail is how it gave up
 	// ("Unfreezing tasks", "Dumping FAILED"). Report both.

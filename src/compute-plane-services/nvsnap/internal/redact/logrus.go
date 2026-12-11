@@ -47,11 +47,13 @@ func (hook) Fire(e *logrus.Entry) error {
 	return nil
 }
 
-// Value is v, redacted: a string or text redacted; an error, a Stringer or
-// anything else replaced by its redacted text only when redaction changes
-// it (so a field keeps its type unless it held a secret). Numbers and
-// booleans are as they are. Its text is fmt.Sprint's, which recovers from
-// a typed-nil receiver's panic in Error or String.
+// Value is v, redacted: a string or text redacted; an error always its
+// redacted text, since a formatter given the error would call Error on it
+// (a typed-nil one panics); a Stringer or anything else replaced by its
+// redacted text only when redaction changes it (so a field keeps its type
+// unless it held a secret). Numbers and booleans are as they are. Its text
+// is fmt.Sprint's, which recovers from a typed-nil receiver's panic in
+// Error or String.
 func Value(v any) any {
 	switch x := v.(type) {
 	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
@@ -60,6 +62,8 @@ func Value(v any) any {
 		return x
 	case string:
 		return String(x)
+	case error:
+		return String(fmt.Sprint(x))
 	case []string:
 		out := make([]string, len(x))
 		for i := range x {
