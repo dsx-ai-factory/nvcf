@@ -90,6 +90,9 @@ func (u *Uploader) pollRound(ctx context.Context) error {
 	return nil
 }
 
+// pointJobAgeSnapshot lets tests wait for the snapshot before changing exemptions.
+const pointJobAgeSnapshot = "job-age-snapshot"
+
 // observeJobAges sets oldest_job_age for jobs still waiting for an outcome
 // and for stranded jobs, each zero when there is none, so a
 // stuck job shows by itself and not only as a rising oldest_pending_age.
@@ -98,6 +101,7 @@ func (u *Uploader) observeJobAges(now time.Time) {
 	ready := u.releaseGaugeReady
 	exemptUntil := maps.Clone(u.releaseExemptUntil)
 	u.stateMu.Unlock()
+	u.point(pointJobAgeSnapshot)
 	// Journal writes hold their lock across fsync. Wait without blocking
 	// other users of the uploader's state mutex.
 	needsOperator := 0

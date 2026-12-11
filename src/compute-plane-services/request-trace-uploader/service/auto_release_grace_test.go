@@ -198,12 +198,20 @@ func TestJobAgeObservationDoesNotBlockStateBehindJournalWrite(t *testing.T) {
 	writer := make(chan error, 1)
 	go func() { writer <- store.CountFaults([]string{b.Members[0].SegmentID}) }()
 	<-entered // The journal holds its mutex across the blocked write clock.
+	snapshotTaken := make(chan struct{})
+	var snapshotOnce sync.Once
+	f.u.point = func(name string) {
+		if name == pointJobAgeSnapshot {
+			snapshotOnce.Do(func() { close(snapshotTaken) })
+		}
+	}
 	observed := make(chan struct{})
 	go func() { f.u.observeJobAges(f.now()); close(observed) }()
+	<-snapshotTaken // Deletion must follow the snapshot, regardless of scheduling.
 	select {
 	case <-observed:
 		t.Error("observation bypassed the blocked journal")
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 	stateRead := make(chan struct{})
 	go func() {
@@ -216,6 +224,7 @@ func TestJobAgeObservationDoesNotBlockStateBehindJournalWrite(t *testing.T) {
 	select {
 	case <-stateRead:
 	case <-time.After(time.Second):
+		// A deadlock watchdog only; the snapshot ordering comes from the signal.
 		t.Error("journal wait blocked unrelated uploader state")
 	}
 	close(resume)
