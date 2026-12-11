@@ -18,7 +18,9 @@ handle exchange (DIR/out to DIR/in) and sync-open (DIR/resumed to DIR/o).
 The test checks that
 
   * with two nodes that fit, both vote "fit" and both checkpoint;
-  * when one node refuses, both roll back: no lock, every rank held at its
+  * when one node refuses, both roll back: each node measures once its
+    processes are locked, so an allocation that lands after release and
+    before the lock is counted; no checkpoint, every rank unlocked, held at its
     resume and opened only once both nodes resumed, and each node says
     "refused:", the one over the limit with its figures;
   * the driver counts only a vote it claimed (renamed DIR/m to DIR/mc). A
@@ -88,8 +90,11 @@ class Driver(threading.Thread):
     verdict, so that the rollback's handle exchange fails."""
 
     def __init__(self, dirs, memory=True, unread=(), answer=True, delay=0, deliver=None, seal=False,
-                 break_exchange=False):
+                 break_exchange=False, grow=None):
         super().__init__(daemon=True)
+        # grow: (file, MiB) written when the quiesce vote goes, as a process
+        # allocating through a path the shim does not hold (NVML_STUB_GROWN).
+        self.grow = grow
         self.dirs, self.memory, self.unread, self.answer = dirs, memory, set(unread), answer
         self.delay, self.deliver, self.seal, self.break_exchange = delay, deliver or dirs, seal, break_exchange
         self.sealed = set()
@@ -116,6 +121,8 @@ class Driver(threading.Thread):
         a = attempts.pop()
         if (answer, a) not in self.done:
             self.done[(answer, a)] = decide([v.split()[1] for v in votes])
+            if self.grow and self.done[(answer, a)] == "go":
+                write_atomic(self.grow[0], "%d\n" % self.grow[1])
         for d in self.dirs:
             if self.read(d, answer) != "%s %s\n" % (a, self.done[(answer, a)]):
                 write_atomic(os.path.join(d, answer), "%s %s\n" % (a, self.done[(answer, a)]))
@@ -221,12 +228,17 @@ class MemoryVote(unittest.TestCase):
             f.write("anon %d\nfile 0\nactive_file 0\ninactive_file 0\n" % GIB)
         return p.pid, log, fabric
 
-    def suspend(self, node, mib, timeout_ms=10000, vote_ms=30000):
+    def suspend(self, node, mib, timeout_ms=10000, vote_ms=30000, env=None):
         pid, _, fabric = node
-        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(pid), NVML_STUB_MIB=str(mib))
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(pid), NVML_STUB_MIB=str(mib),
+                   NVML_STUB_GROWN=self.grown(node), **(env or {}))
         return subprocess.Popen([self.tool, "--timeout-ms", str(timeout_ms), "--fabric-map", fabric,
                                  "--memory-vote", str(vote_ms), "suspend", str(pid)],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def grown(self, node):
+        """The node's NVML_STUB_GROWN file (see Driver's grow)."""
+        return os.path.join(os.path.dirname(node[2]), "grown")
 
     def finish(self, procs, timeout=90):
         outs = []
@@ -259,9 +271,18 @@ class MemoryVote(unittest.TestCase):
             return f.read().split()[1:]
 
     def after_release(self, node):
-        """The verbs a node's rank got after its "release"."""
+        """The verbs a node's rank got after its "release", less the queries
+        any libnvsnap_gpushare process on the host may send to every
+        control socket it finds (find_exporter: "whose", "export",
+        "ipcget"), which do not come from this tool."""
         verbs = [c[1].split(" ")[0] for c in self.commands(node[1])]
-        return verbs[verbs.index("release") + 1:]
+        return [v for v in verbs[verbs.index("release") + 1:] if v not in ("whose", "export", "ipcget")]
+
+    def assert_unlocked(self, out):
+        """No driver checkpoint, and every process the tool locked (it
+        measures once locked) unlocked again."""
+        self.assertNotIn("checkpoint=", out)
+        self.assertEqual(out.count(" lock=CUDA_SUCCESS"), out.count(" unlock=CUDA_SUCCESS"), out)
 
     def assert_undecided(self, node, r, out):
         """No verdict while this node's vote may count: neither checkpointed
@@ -269,7 +290,9 @@ class MemoryVote(unittest.TestCase):
         self.assertNotEqual(r, 0, out)
         self.assertIn("neither checkpointed nor rolled back", out)
         self.assertIn("suspend failed and so did the rollback", out)  # gpushare.go suspendRollbackFailed
-        self.assertNotIn("lock=", out)
+        self.assertIn(" lock=CUDA_SUCCESS", out)  # locked, then measured: it stays locked
+        self.assertNotIn("checkpoint=", out)
+        self.assertNotIn("unlock=", out)
         self.assertNotIn("sync-open", out)
         # Still released, launches held: no load, remap, resume or open.
         self.assertEqual(self.after_release(node), [])
@@ -302,7 +325,7 @@ class MemoryVote(unittest.TestCase):
                       "container's 7168 MiB headroom (less a 2048 MiB margin)", ob)
         self.assertEqual(self.vote_of(b), ["refuse", "10240", "7168"])
         for out in (oa, ob):  # (the holder's stderr goes to its log)
-            self.assertNotIn("lock=", out)
+            self.assert_unlocked(out)
             self.assertIn("sync-open: every node resumed: launches let through", out)
         # Each rank was held at its resume and opened only after both nodes resumed.
         self.assertIsNotNone(driver.opened_at)
@@ -318,6 +341,28 @@ class MemoryVote(unittest.TestCase):
         # (multicast bound everywhere): the ranks log one monotonic clock.
         self.assertLess(max(held), min(opened))
         self.assertLess(took, 60, "a refusal must not wait out a timeout")
+
+    def test_an_allocation_that_lands_before_the_lock_is_in_the_vote(self):
+        """Node b allocates through a path the shim does not hold, and the
+        allocation completes after release, just before the lock. Its vote
+        must count it: both nodes roll back, neither checkpoints."""
+        a, b = self.node(), self.node()
+        self.drive([a, b])
+        (ra, oa, ea), (rb, ob, eb) = self.finish([self.suspend(a, 1024),
+                                                  self.suspend(b, 1024, env={"STUB_GROW_AT_LOCK": "9216"})])
+        if ra == 0 and rb == 0:
+            self.resume(a, b)
+        self.assertNotEqual(rb, 0, ob)
+        self.assertNotEqual(ra, 0, oa)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory", ob)
+        self.assertIn("refused: the memory vote was aborted: another node refused", oa)
+        for out in (oa, ob):
+            self.assertNotIn("checkpoint=", out)
+            self.assertIn("unlock=CUDA_SUCCESS", out)
+        for node in (a, b):
+            after = self.after_release(node)
+            self.assertIn("load", after)
+            self.assertIn("remap", after)
 
     def read(self, node, name):
         try:
@@ -341,7 +386,7 @@ class MemoryVote(unittest.TestCase):
         self.assertEqual(self.read(a, "out"), "")  # its handle list: empty
         self.assertIsNotNone(self.read(a, "resumed"))
         for out in (oa, ob):
-            self.assertNotIn("lock=", out)
+            self.assert_unlocked(out)
             self.assertIn("sync-open: every node resumed: launches let through", out)
             self.assertNotIn("suspend failed and so did the rollback", out)
         self.assertIsNotNone(driver.opened_at)
@@ -364,7 +409,7 @@ class MemoryVote(unittest.TestCase):
         self.assertIn("refused: the memory vote was aborted", oa)
         self.assertNotIn("neither checkpointed nor rolled back", oa)
         for node, out in ((a, oa), (b, ob)):
-            self.assertNotIn("lock=", out)
+            self.assert_unlocked(out)
             self.assertIn("sync-open: every node resumed: launches let through", out)
             self.assertNotIn("suspend failed and so did the rollback", out)
             self.assertIn("remap", self.after_release(node))
@@ -397,7 +442,7 @@ class MemoryVote(unittest.TestCase):
         self.assertEqual(self.vote_of(a), ["refuse", "1024", "7168"])  # what the driver counted
         self.assertIn("refused: the memory vote was aborted", ob)
         for node, out in ((a, oa), (b, ob)):
-            self.assertNotIn("lock=", out)
+            self.assert_unlocked(out)
             self.assertIn("sync-open: every node resumed: launches let through", out)
             self.assertIn("remap", self.after_release(node))
         self.assertLess(took, 25, "b follows a's \"refuse\", not its own deadline")
@@ -411,7 +456,7 @@ class MemoryVote(unittest.TestCase):
         self.assertNotEqual(r, 0, out)
         self.assertIn("this node took its vote back before the driver read it", out)
         self.assertEqual(self.vote_of(a, "m"), ["refuse", "1024", "7168"])
-        self.assertNotIn("lock=", out)
+        self.assert_unlocked(out)
         self.assertIn("sync-open: every node resumed: launches let through", out)
 
     def test_go_to_one_node_and_silence_to_another_does_not_split_them(self):
@@ -454,8 +499,10 @@ class MemoryVote(unittest.TestCase):
         runs whatever its exchange does, so the agent must not be told to
         replace it."""
         a = self.node(mode="nosock")
-        self.drive([a], break_exchange=True)
-        (r, out, err), = self.finish([self.suspend(a, 10240)])
+        # Fits when quiesced (the memory plan lets it vote "ok"); over the
+        # limit once the vote has gone, so the memory vote refuses it.
+        self.drive([a], break_exchange=True, grow=(self.grown(a), 9216))
+        (r, out, err), = self.finish([self.suspend(a, 1024)])
         self.assertNotEqual(r, 0, out)
         self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
         self.assertIn("no process here released GPU memory, so the workload runs", out)

@@ -215,6 +215,11 @@ checkpoint and re-creates it at the same virtual addresses after restore, so
 pointers and captured CUDA graphs stay valid. `nvsnap-gpu-suspend` drives it.
 Across nodes, the members' tools vote on the quiesce and exchange fabric
 handles through the agents (`internal/agent/gpushare_fabric.go`).
+Before a node votes `ok`, its tool asks each quiesced process what
+`release` would free (`plan`) and refuses when the checkpoint's host copy
+would not fit the container's memory (`plan_guard` in
+`nvsnap-gpu-suspend.c`; the accounting is in
+[design/GPUSHARE.md](design/GPUSHARE.md), "Memory plan").
 
 ![gpushare in nvsnap: admission, capture, the checkpoint, and the restore of a placeholder](figures/nvsnap-gpushare-integration.svg)
 
