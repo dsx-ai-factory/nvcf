@@ -3798,15 +3798,30 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
      * mu. */
     __typeof__(r_release) rel = REAL(r_release, "cuMemRelease");
     pthread_mutex_lock(&mu);
-    int i = find_imp(h), m = i < 0 ? find_mc(h) : -1;
-    if (i >= 0) { h = imps[i].cur_h; imps[i].app_released = 1; }
-    if (i >= 0 && imps[i].ufd && !imp_live(i)) { close(imps[i].ufd); imps[i].ufd = 0; }  /* pins the exporter's memory */
-    if (m >= 0) { h = mcs[m].cur_h; mcs[m].app_released = 1; }
-    for (int j = n_swaps - 1; i < 0 && m < 0 && j >= 0; j--)
-        if (swaps[j].app_h == h) { h = swaps[j].cur_h; DEL(swaps, j); }
+    /* What the release changes is recorded only once the driver took it: a
+     * refused release leaves every record as it was, so a retry is
+     * translated and paired the same way (a reserved app value never
+     * reaches the driver as itself). */
+    int i = find_imp(h), m = i < 0 ? find_mc(h) : -1, sw = -1;
+    CUmemGenericAllocationHandle app_h = h;
+    if (i >= 0) h = imps[i].cur_h;
+    if (m >= 0) h = mcs[m].cur_h;
+    for (int j = 0; i < 0 && m < 0 && j < n_swaps && sw < 0; j++)  /* as own_h */
+        if (swaps[j].app_h == app_h) sw = j, h = swaps[j].cur_h;
     /* The release of an open retain: the app's own reference stays. */
     struct rtn *t = i < 0 && m < 0 ? rtn_of(h) : NULL;
     int paired = t && t->open;
+    /* The HOST mark stays (see hostcs): this may be one of several
+     * references (cuMemRetainAllocationHandle), and they are not counted. */
+    CUresult r = rel ? rel(h) : CUDA_ERROR_NOT_FOUND;
+    if (r != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+    if (i >= 0) imps[i].app_released = 1;
+    if (i >= 0 && imps[i].ufd && !imp_live(i)) { close(imps[i].ufd); imps[i].ufd = 0; }  /* pins the exporter's memory */
+    if (m >= 0) mcs[m].app_released = 1;
+    if (sw >= 0) DEL(swaps, sw);
     if (paired) t->open = 0;
     for (int j = 0; !paired && i < 0 && m < 0 && j < n_mcbinds; j++)
         if (mcbinds[j].memh == h) mcbinds[j].memh_released = 1;
@@ -3821,12 +3836,6 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
     for (int j = n_fexps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
-    /* The HOST mark stays (see hostcs): this may be one of several
-     * references (cuMemRetainAllocationHandle), and they are not counted. */
-    CUresult r = rel ? rel(h) : CUDA_ERROR_NOT_FOUND;
-    /* A release the driver refused may not have consumed the reference:
-     * the retain stays open (held is the safe answer). */
-    if (paired && r != CUDA_SUCCESS) t->open = 1;
     pthread_mutex_unlock(&mu);
     return r;
 }

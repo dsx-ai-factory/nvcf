@@ -129,8 +129,14 @@ CUresult cuMemRetainAllocationHandle(unsigned long long *h, void *a)
         }
     return 1;
 }
+/* stub_release_fail: refuse that many releases (CUDA_ERROR_INVALID_VALUE),
+ * taking no reference. stub_last_rel: the handle the last release named. */
+int stub_release_fail;
+unsigned long long stub_last_rel;
 CUresult cuMemRelease(unsigned long long h)
 {
+    stub_last_rel = h;
+    if (stub_release_fail > 0) { stub_release_fail--; return 1; }
     if (h < 512 && --stub_refs[h] < 0) { stub_over_released++; stub_over_h = h; }
     return 0;
 }
@@ -1027,6 +1033,33 @@ int main(int argc, char **argv)
         printf("over_released=%d\n", stub_over_released);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "relretry")) {
+        /* After the first "release" a retain hands the app a reserved
+         * value (swaps translates it). The driver refuses the app's first
+         * release of it; the retry must reach the driver as the handle. */
+        extern int stub_release_fail;
+        extern unsigned long long stub_last_rel;
+        stub_map_ok = 1;
+        const CUdeviceptr va = 0x100000;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h = 0, rh = 0;
+        if (w_mem_create(&h, 2 << 20, &p, 0) || w_map(va, 2 << 20, 0, h, 0)) { printf("setup_failed=1\n"); return 3; }
+        pthread_mutex_lock(&mu);
+        virt = 1;
+        pthread_mutex_unlock(&mu);
+        if (w_retain(&rh, (void *)(uintptr_t)va)) { printf("setup_failed=2\n"); return 3; }
+        stub_release_fail = 1;
+        CUresult r1 = w_release(rh);
+        unsigned long long first = stub_last_rel;
+        CUresult r2 = w_release(rh);
+        pthread_mutex_lock(&mu);
+        int open = rtn_of(h) && rtn_of(h)->open;
+        pthread_mutex_unlock(&mu);
+        printf("virtual=%d first=%d first_h=%d retry=%d retry_h=%d open=%d over=%d\n", rh != h, r1, first == h, r2,
+               stub_last_rel == h, open, stub_over_released);
+        return 0;
+    }
     if (argc > 1 && (!strcmp(argv[1], "retainreleased") || !strcmp(argv[1], "retainheld"))) {
         /* An unshared allocation the app created and mapped, then retained
          * by VA three times: "retainreleased" releases each at once (UCX's
@@ -1336,6 +1369,15 @@ class GateSync(unittest.TestCase):
         # host memory part way (invariant 11).
         out = self.probe("plan_numa")
         self.assertEqual((out.get("plan"), out.get("host")), (str(2 << 20), str(2 << 20)), repr(out))
+
+    def test_a_refused_release_of_a_reserved_value_is_retried_translated(self):
+        # Review: the release dropped the value's translation (swaps) before
+        # the driver call; refused, the retry sent the reserved value to
+        # the driver as if it were a handle.
+        out = self.probe("relretry")
+        self.assertEqual(out["virtual"], "1", "the retain did not hand out a reserved value: %s" % out)
+        self.assertEqual((out["first"], out["first_h"]), ("1", "1"), out)
+        self.assertEqual((out["retry"], out["retry_h"], out["open"], out["over"]), ("0", "1", "0", "0"), out)
 
     def test_plan_with_unreadable_allocation_properties_is_busy(self):
         # Review: the property query of an eligible allocation fails at
