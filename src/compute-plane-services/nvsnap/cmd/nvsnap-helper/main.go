@@ -15,6 +15,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -48,7 +50,7 @@ func main() {
 	case "write":
 		code, err = writeCmd(args)
 	case "seed":
-		seedCmd(args)
+		err = seedCmd(args)
 	case "model-cache":
 		code, err = modelCacheCmd(args)
 	case "prewarm":
@@ -243,8 +245,9 @@ func treeBytes(dir string) int64 {
 // shared volume). With --marker it first waits for the source to be
 // brought to the node, and past --deadline copies nothing. It never fails
 // the pod: a missing or broken source leaves the cache empty and the
-// engine compiles as it would have anyway.
-func seedCmd(args []string) {
+// engine compiles as it would have anyway. A capture naming its
+// generation is seeded by seedGeneration.
+func seedCmd(args []string) error {
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)
 	from := fs.String("from", "", "source directory")
 	to := fs.String("to", "", "destination directory")
@@ -254,10 +257,29 @@ func seedCmd(args []string) {
 	marker := fs.String("marker", "", "wait for this file before copying: --from is being brought to the node")
 	links := fs.String("links", "", "JSON manifest whose \"links\" (path under --to: target) are made after the copy")
 	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
+	failOnce := fs.Bool("fail-once", false, "a generation's seed that fails exits non-zero once, for the init container's retry; without, the engine starts cold at once")
 	_ = fs.Parse(args)
+	// A generation's seed (its marker names one) leaves nothing an
+	// interrupted attempt left, whether it seeds or not.
+	genSeed := strings.Contains(filepath.Base(*marker), "-")
+	if genSeed {
+		if err := clearSeed(*to); err != nil {
+			return fmt.Errorf("clear %s: %w", *to, err)
+		}
+	}
 	if *marker != "" && !awaitMarker(*marker, time.Duration(*deadline)*time.Second, 2*time.Second) {
 		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", *label, *deadline)
 		*from = ""
+	}
+	if *from != "" && *marker != "" && *links != "" {
+		man, err := readSeedManifest(*links)
+		if err != nil {
+			// It may be mid refill.
+			fmt.Printf("nvsnap: %s: cannot read its manifest (%v); the engine starts without it\n", *label, err)
+			*from = ""
+		} else if man.Gen != "" || genSeed { // a v1 rewrite never seeds a generation's pod
+			return seedGeneration(*from, *to, *marker, *label, *index, *keepOwners, *failOnce, man)
+		}
 	}
 	if fi, err := os.Stat(*from); *from != "" && err == nil && fi.IsDir() {
 		if err := copyTree(*from, *to, *keepOwners); err != nil {
@@ -266,7 +288,11 @@ func seedCmd(args []string) {
 	}
 	_ = os.MkdirAll(*to, 0o777)
 	if *from != "" && *links != "" {
-		if err := makeLinks(*links, *to); err != nil {
+		man, err := readSeedManifest(*links)
+		if err == nil {
+			err = makeLinks(man.Links, *to)
+		}
+		if err != nil {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed links:", err)
 		}
 	}
@@ -278,23 +304,156 @@ func seedCmd(args []string) {
 		_ = os.WriteFile(filepath.Join(*to, *index), []byte(strings.Join(files, "\n")+"\n"), 0o666)
 	}
 	fmt.Printf("nvsnap: seeded %s, %d files\n", *label, len(files))
+	return nil
 }
 
-// makeLinks makes the symbolic links manifest lists under dir: each path,
+// seedManifest is what the seed reads of a capture's manifest.
+type seedManifest struct {
+	Files []struct {
+		Path   string `json:"path"`
+		Sha256 string `json:"sha256"`
+	} `json:"files"`
+	Links map[string]string `json:"links"`
+	Gen   string            `json:"gen"`
+}
+
+func readSeedManifest(p string) (seedManifest, error) {
+	var m seedManifest
+	b, err := os.ReadFile(p)
+	if err == nil {
+		err = json.Unmarshal(b, &m)
+	}
+	return m, err
+}
+
+// seedGeneration seeds generation man.Gen of a capture, read once: the
+// copy is staged under to, every file checked against the manifest's
+// sha256, and moved into place only when all match and marker, the
+// generation's ready marker (or v1's plain one), is still there.
+// Anything else leaves to empty and the engine starts cold; with
+// failOnce the helper first fails, once: the init container's retry
+// finds the failure recorded and lets the engine start.
+func seedGeneration(from, to, marker, label, index string, keepOwners, failOnce bool, man seedManifest) error {
+	failed := filepath.Join(to, seedFailedPrefix+man.Gen)
+	if exists(failed) {
+		fmt.Printf("nvsnap: seeding %s failed before; the engine starts without it\n", label)
+		return nil
+	}
+	if err := clearSeed(to); err != nil { // an interrupted attempt's
+		return err
+	}
+	stage := filepath.Join(to, ".nvsnap-staging-"+man.Gen)
+	err := copyTree(from, stage, keepOwners)
+	if err == nil {
+		err = verifyStaged(stage, man)
+	}
+	if b := filepath.Base(marker); err == nil && (!exists(marker) || strings.Contains(b, "-") && !strings.HasSuffix(b, "-"+man.Gen)) {
+		err = errors.New("its ready marker is not this generation's any more")
+	}
+	if err == nil {
+		err = makeLinks(man.Links, stage)
+	}
+	ents, _ := os.ReadDir(stage)
+	for _, e := range ents {
+		if err == nil {
+			err = os.Rename(filepath.Join(stage, e.Name()), filepath.Join(to, e.Name()))
+		}
+	}
+	if fi, serr := os.Stat(stage); err == nil && serr == nil && keepOwners {
+		err = keepOwnerMode(to, fi, true)
+	}
+	if err == nil && !keepOwners {
+		openToAll(to) // a v1 pod's scratch, as seedCmd opens it
+	}
+	_ = os.RemoveAll(stage)
+	if err != nil {
+		if cerr := clearSeed(to); cerr != nil {
+			return errors.Join(err, cerr)
+		}
+		if !failOnce {
+			fmt.Printf("nvsnap: %s generation %s not seeded (%v); the engine starts without it\n", label, man.Gen, err)
+			return nil
+		}
+		if werr := os.WriteFile(failed, nil, 0o644); werr != nil {
+			// Unrecorded, a retry would fail again: start cold now.
+			fmt.Printf("nvsnap: %s generation %s not seeded (%v), the failure not recorded (%v); the engine starts without it\n", label, man.Gen, err, werr)
+			return nil
+		}
+		return fmt.Errorf("seed %s generation %s: %w; the engine starts without it", label, man.Gen, err)
+	}
+	files := listFiles(to, index)
+	if index != "" {
+		_ = os.WriteFile(filepath.Join(to, index), []byte(strings.Join(files, "\n")+"\n"), 0o666)
+	}
+	fmt.Printf("nvsnap: seeded %s generation %s, %d files\n", label, man.Gen, len(files))
+	return nil
+}
+
+// verifyStaged checks dir holds man's files, each of its sha256, and
+// nothing else but directories.
+func verifyStaged(dir string, man seedManifest) error {
+	want := make(map[string]string, len(man.Files))
+	for _, f := range man.Files {
+		want[f.Path] = f.Sha256
+	}
+	seen := 0
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		sum, ok := want[filepath.ToSlash(rel)]
+		if !ok || !d.Type().IsRegular() {
+			return fmt.Errorf("%s is not in generation %s", rel, man.Gen)
+		}
+		if got, err := fileSha256(p); err != nil || got != sum {
+			return errors.Join(fmt.Errorf("%s is not generation %s's", rel, man.Gen), err)
+		}
+		seen++
+		return nil
+	})
+	if err == nil && seen != len(want) {
+		err = fmt.Errorf("%d of generation %s's %d files", seen, man.Gen, len(want))
+	}
+	return err
+}
+
+func fileSha256(p string) (string, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// seedFailedPrefix names a generation's recorded seed failure under --to.
+const seedFailedPrefix = ".nvsnap-seed-failed-"
+
+// clearSeed removes everything under dir, keeping dir and the failures
+// recorded; a missing dir is clear.
+func clearSeed(dir string) error {
+	ents, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	for _, e := range ents {
+		if err == nil && !strings.HasPrefix(e.Name(), seedFailedPrefix) {
+			err = os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}
+	return err
+}
+
+// makeLinks makes links (path under dir: target) under dir, each
 // confined to dir, pointing where it pointed in the capture. A link whose
 // path is taken is left as it is.
-func makeLinks(manifest, dir string) error {
-	b, err := os.ReadFile(manifest)
-	if err != nil {
-		return err
-	}
-	var m struct {
-		Links map[string]string `json:"links"`
-	}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return err
-	}
-	for rel, target := range m.Links {
+func makeLinks(links map[string]string, dir string) error {
+	for rel, target := range links {
 		p := filepath.Join(dir, filepath.FromSlash(rel))
 		if r, err := filepath.Rel(dir, p); err != nil || r == "." || strings.HasPrefix(r, "..") {
 			return fmt.Errorf("link %q is outside %s", rel, dir)
@@ -388,9 +547,23 @@ func keepOwnerMode(p string, info fs.FileInfo, exact bool) error {
 	if !exact || info.Mode()&fs.ModeSymlink != 0 {
 		return nil
 	}
-	// After the chown, which clears setuid and setgid.
-	return syscall.Chmod(p, st.Mode&0o7777)
+	// After the chown, which clears setuid and setgid. Linux drops setgid
+	// silently for a group the caller is not in: the mode is checked.
+	if err := chmod(p, st.Mode&0o7777); err != nil {
+		return err
+	}
+	var got syscall.Stat_t
+	if err := syscall.Stat(p, &got); err != nil {
+		return err
+	}
+	if got.Mode&0o7777 != st.Mode&0o7777 {
+		return fmt.Errorf("%s: mode %o, the source has %o", p, got.Mode&0o7777, st.Mode&0o7777)
+	}
+	return nil
 }
+
+// chmod is syscall.Chmod; a variable for tests.
+var chmod = syscall.Chmod
 
 func copyFile(src, dst string, info fs.FileInfo) error {
 	in, err := os.Open(src)

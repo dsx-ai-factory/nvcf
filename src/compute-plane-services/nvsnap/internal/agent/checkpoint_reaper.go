@@ -129,7 +129,10 @@ func (a *Agent) retirableCheckpoints(ctx context.Context, pods []corev1.Pod, now
 // cachedir record names, older than checkpointRetireAge and seeding no pod
 // on this node. A record whose configuration CRIU serves again, or whose
 // group record is gone, is deleted first: its captures are never seeded
-// from.
+// from. A cold namespace's record (cachedirOwnerNSCold) has no group
+// record, and is kept for idleRecordAge after its newest capture start
+// (nsColdRecordKept). A delete names the record's resourceVersion: one
+// that changed since the list waits for the next pass.
 func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod, now time.Time) ([]string, error) {
 	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
 	records, err := cms.List(ctx, metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"})
@@ -157,11 +160,17 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 		if ok && g["state"] == criuGroupStateAlias {
 			g, ok = groups[g["alias"]]
 		}
-		if !gated && (!ok || recordUsable(g)) {
-			if err := cms.Delete(ctx, r.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-				a.log.WithError(err).WithField("record", r.Name).Warn("checkpoint reaper: cannot delete a cachedir record no configuration falls back to")
+		if !gated && (!ok || recordUsable(g)) && (ok || !nsColdRecordKept(r.Data, now)) {
+			rv := r.ResourceVersion
+			derr := cms.Delete(ctx, r.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
+			if derr == nil || apierrors.IsNotFound(derr) {
+				continue
 			}
-			continue
+			// Not deleted (changed since the list, or the delete failed):
+			// the record stays, and so do the captures it names.
+			if !apierrors.IsConflict(derr) {
+				a.log.WithError(derr).WithField("record", r.Name).Warn("checkpoint reaper: cannot delete a cachedir record no configuration falls back to")
+			}
 		}
 		for k, v := range r.Data {
 			if !strings.HasPrefix(k, "rank.") || v == "" {
@@ -194,6 +203,24 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 	return out, nil
 }
 
+// nsColdRecordKept reports a cachedir record with a cold namespace rank
+// (owner.<n>) whose capture started within idleRecordAge of now; a v1
+// rank's start does not count. An oversize rank keeps its start, so it is
+// not tried again until the record goes.
+func nsColdRecordKept(d map[string]string, now time.Time) bool {
+	var newest time.Time
+	for k, v := range d {
+		n, ok := strings.CutPrefix(k, "startedAt.")
+		if !ok || d[cachedirOwnerPrefix+n] != cachedirOwnerNSCold {
+			continue
+		}
+		if t, err := time.Parse(time.RFC3339, v); err == nil && t.After(newest) {
+			newest = t
+		}
+	}
+	return !newest.IsZero() && now.Sub(newest) < idleRecordAge
+}
+
 // reapCheckpoints retires this node's dead checkpoints and their L2 copies.
 func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time.Time) {
 	// Records first (record_retire.go): what a retired record named is
@@ -203,6 +230,8 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"}); err != nil {
 		a.log.WithError(err).Warn("record retirement: cannot list the records; retiring none this sweep")
 	} else {
+		// A freeing a crash interrupted is finished first (record_retire.go).
+		a.recoverNSColdFreeing(ctx, records.Items)
 		a.retireIdleRecords(ctx, records.Items, now)
 		// What the idle pass retired is no longer named, and retireForDisk
 		// counts it among what the reaper is about to free.

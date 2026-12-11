@@ -614,6 +614,15 @@ func (e *nsEngine) Preflight(ctx context.Context, plan *nscapture.Plan) *nscaptu
 			plan.Members[i].Container = e.containers[m.Pod.Name]
 		}
 	}()
+	// A member namespace capture admitted cold (fallback-reason=ns-cold)
+	// runs with the cachedir, which a dump does not carry: never dumped.
+	// A v1 reason does not change namespace capture.
+	for _, m := range plan.Members {
+		if r := m.Pod.Annotations[webhook.FallbackReasonAnnotation]; r == webhook.FallbackNSCold {
+			return &nscapture.Refusal{Reason: nscapture.ReasonPreflight,
+				Detail: fmt.Sprintf("pod %s falls back to the cachedir (%s=%s)", m.Pod.Name, webhook.FallbackReasonAnnotation, r)}
+		}
+	}
 	for _, m := range plan.Members {
 		if m.GPU {
 			if !a.gpushareEnabledFor(m.Pod) {

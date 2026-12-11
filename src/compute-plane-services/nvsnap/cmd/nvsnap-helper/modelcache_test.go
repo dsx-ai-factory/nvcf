@@ -47,6 +47,12 @@ func read(t *testing.T, p string) string {
 }
 
 func TestMain(m *testing.M) {
+	// Re-executed as the helper itself (a subprocess under a resource
+	// limit, main_eleventh_test.go).
+	if os.Getenv("NVSNAP_HELPER_AS_MAIN") == "1" {
+		os.Args = append([]string{"nvsnap-helper"}, os.Args[1:]...)
+		main()
+	}
 	terminationLog = filepath.Join(os.TempDir(), "nvsnap-helper-test-termination-log")
 	os.Exit(m.Run())
 }

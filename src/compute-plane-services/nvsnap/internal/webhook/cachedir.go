@@ -238,22 +238,60 @@ func (m *Mutator) cacheDirCapturePatchesFor(pod *corev1.Pod, elected bool) []Pat
 // decoration a labelled pod gets without CRIU, with the model under the
 // cachedir, and the fallback's capture and seed. The configuration is
 // opted in already, so no label is needed.
+//
+// A FallbackNSCold pod gets it on its GPU container, which may not be
+// container 0 (a sidecar ahead of the engine); v1 keeps MainContainer.
 func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []PatchOp {
 	if m.CacheDir == "" {
 		return nil
 	}
-	patches := m.cacheDirPatches(pod)
+	i := m.MainContainer
+	if fb.Reason == FallbackNSCold {
+		i = gpuContainerIndex(pod, m.MainContainer)
+	}
+	patches := m.cacheDirPatchesAt(pod, i, fb.Reason == FallbackNSCold)
 	if patches == nil {
 		return nil
 	}
-	main := pod.Spec.Containers[m.MainContainer]
+	main := pod.Spec.Containers[i]
 	return append(patches, m.fallbackPatches(pod, &main, fb)...)
 }
 
 // cacheDirPatches injects the cache/model env vars and an emptyDir at
 // m.CacheDir into the main container; nil when it cannot or need not.
 func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
-	if m.MainContainer < 0 || m.MainContainer >= len(pod.Spec.Containers) {
+	return m.cacheDirPatchesAt(pod, m.MainContainer, false)
+}
+
+// nsColdEnv are the only names a FallbackNSCold pod gets from the
+// template, each only with a value under {cache}. The rule: a name is
+// allowed only when it is a pure compile cache, one whose override can
+// change how long the engine takes to start but never what it loads or
+// where it finds its model, data, home or credentials. An empty compile
+// cache is rebuilt; a moved HOME, HF_HOME, NIM_CACHE_PATH or other
+// model/data path is not, and the webhook cannot see the image's ENV (an
+// image may set HF_HOME=/weights for an offline model), so those are
+// never set. Switches (VLLM_ENABLE_STARTUP_PLAN) change behaviour and are
+// not set either.
+//
+// Each is set only at its subtree of the cachedir, the one a cold
+// namespace capture holds (the agent's nsColdAllowed): elsewhere, what
+// the engine compiled would never be captured for the next pod.
+var nsColdEnv = map[string]string{
+	"TORCHINDUCTOR_CACHE_DIR": "cache/torchinductor",
+	"TRITON_CACHE_DIR":        "cache/.triton/cache",
+	"VLLM_CACHE_ROOT":         "cache/.cache/vllm",
+	"CUDA_CACHE_PATH":         "cache/.nv/ComputeCache",
+}
+
+// cacheDirPatchesAt is cacheDirPatches into container ci. For a
+// FallbackNSCold pod (nsCold) the template adds only the nsColdEnv names,
+// and none the container's env already sets (the workload's own value
+// wins). Nor is the pod decorated when it declares a volume of the
+// cachedir's name already (mounted in another container: the GPU
+// container need not be container 0).
+func (m *Mutator) cacheDirPatchesAt(pod *corev1.Pod, ci int, nsCold bool) []PatchOp {
+	if ci < 0 || ci >= len(pod.Spec.Containers) {
 		return nil
 	}
 	// A model already served from a cluster model cache (NVCA rewrites the
@@ -264,7 +302,14 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).Info("cachedir: model served from a cluster model cache; not injecting the capture cachedir")
 		return nil
 	}
-	main := pod.Spec.Containers[m.MainContainer]
+	main := pod.Spec.Containers[ci]
+	if nsCold {
+		for i := range pod.Spec.Volumes {
+			if pod.Spec.Volumes[i].Name == cacheDirVolumeName {
+				return nil
+			}
+		}
+	}
 
 	// Idempotency: if the cache volume/mount is already present (re-admit,
 	// or the workload pre-wired it), don't double-inject.
@@ -282,14 +327,14 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 	if main.VolumeMounts == nil {
 		patches = append(patches, PatchOp{
 			Op:    "add",
-			Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts", m.MainContainer),
+			Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts", ci),
 			Value: []any{},
 		})
 	}
 	if main.Env == nil {
 		patches = append(patches, PatchOp{
 			Op:    "add",
-			Path:  fmt.Sprintf("/spec/containers/%d/env", m.MainContainer),
+			Path:  fmt.Sprintf("/spec/containers/%d/env", ci),
 			Value: []any{},
 		})
 	}
@@ -303,13 +348,16 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 		},
 	}, PatchOp{
 		Op:    "add",
-		Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts/-", m.MainContainer),
+		Path:  fmt.Sprintf("/spec/containers/%d/volumeMounts/-", ci),
 		Value: corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir},
 	})
 	for _, e := range envs {
-		patches = append(patches, appendEnv(m.MainContainer, e))
+		if sub, ok := nsColdEnv[e.Name]; nsCold && (!ok || e.Value != filepath.Join(m.CacheDir, sub) || hasEnv(&main, e.Name)) {
+			continue
+		}
+		patches = append(patches, appendEnv(ci, e))
 	}
-	patches = append(patches, m.cacheDirSubdirMounts(&main)...)
+	patches = append(patches, m.cacheDirSubdirMountsAt(ci, &main)...)
 	return patches
 }
 
@@ -325,6 +373,11 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 // that borrowed the image's limits, and an image without a shell, or built
 // for another architecture, crash-looped in the init. A mount runs nothing.
 func (m *Mutator) cacheDirSubdirMounts(main *corev1.Container) []PatchOp {
+	return m.cacheDirSubdirMountsAt(m.MainContainer, main)
+}
+
+// cacheDirSubdirMountsAt is cacheDirSubdirMounts into container ci.
+func (m *Mutator) cacheDirSubdirMountsAt(ci int, main *corev1.Container) []PatchOp {
 	var patches []PatchOp
 	for _, sub := range []string{cacheSubdir, "model"} {
 		path := filepath.Join(m.CacheDir, sub)
@@ -335,7 +388,7 @@ func (m *Mutator) cacheDirSubdirMounts(main *corev1.Container) []PatchOp {
 		if taken {
 			continue // the pod mounts its own volume there
 		}
-		patches = append(patches, PatchOp{Op: "add", Path: fmt.Sprintf("/spec/containers/%d/volumeMounts/-", m.MainContainer),
+		patches = append(patches, PatchOp{Op: "add", Path: fmt.Sprintf("/spec/containers/%d/volumeMounts/-", ci),
 			Value: corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: path, SubPath: sub}})
 	}
 	return patches

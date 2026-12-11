@@ -224,6 +224,16 @@ go_test(
         "criu_auto_restore_test.go",
         "criu_companion_slots_test.go",
         "criu_companion_test.go",
+        "criu_fallback_cr392_test.go",
+        "criu_fallback_cr3_test.go",
+        "criu_fallback_eleventh_test.go",
+        "criu_fallback_ninth_regress_test.go",
+        "criu_fallback_nscold_allow_test.go",
+        "criu_fallback_nscold_cr_test.go",
+        "criu_fallback_nscold_review_test.go",
+        "criu_fallback_nscold_test.go",
+        "criu_fallback_pin_test.go",
+        "criu_fallback_tenth_test.go",
         "criu_fallback_test.go",
         "criu_group_admit_test.go",
         "criu_group_delete_test.go",
@@ -302,6 +312,7 @@ go_test(
         "ns_capture_agents_test.go",
         "ns_capture_test.go",
         "ns_cross_restore_test.go",
+        "ns_preflight_v1stamp_test.go",
         "ns_quiesce_racy_test.go",
         "ns_quiesce_refusal_test.go",
         "ns_registrations_test.go",
@@ -374,6 +385,7 @@ go_test(
     ],
     data = glob(["testdata/**"]) + [
         ":go_srcs",
+        "//src/compute-plane-services/nvsnap/cmd/nvsnap-helper",
         "//src/compute-plane-services/nvsnap/cmd/nvsnap-idle:c/nvsnap-idle.c",
         "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules.test.yaml",
         "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules.yaml",
@@ -390,6 +402,7 @@ go_test(
         "//src/compute-plane-services/nvsnap/internal/webhook:realpods",
     ],  # keep
     embed = [":agent"],
+    env = {"NVSNAP_HELPER_BIN": "$(rootpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [
         "//src/compute-plane-services/nvsnap/internal/capturehold",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",
