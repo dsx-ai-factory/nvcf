@@ -479,8 +479,8 @@ func TestRefusalLostWriteReplyObservedOnce(t *testing.T) {
 // An alias that already exists, of an earlier instance (its companion's
 // configuration restoring from an older record), is read before it is
 // pointed at the refusal. A read that fails (its outcome unknown) is not
-// a written alias: the refusal is not recorded as done, so the caller
-// tries again, and the retry points the alias at the refusal. Taken as
+// a written alias: recordRefusal reports it (errRefusalAliasUnwritten),
+// and a later try points the alias at the refusal. Taken as
 // written, the alias kept leading the companion's next pod to the older
 // record instead of falling back.
 func TestRefusalUnreadExistingAliasIsNotWritten(t *testing.T) {
@@ -510,8 +510,8 @@ func TestRefusalUnreadExistingAliasIsNotWritten(t *testing.T) {
 	if !readFailed {
 		t.Fatal("the existing alias was never read: the test proves nothing")
 	}
-	if err == nil {
-		t.Fatal("the refusal was recorded as done although its companion's alias could not be read")
+	if !errors.Is(err, errRefusalAliasUnwritten) {
+		t.Fatalf("the refusal was recorded as done although its companion's alias could not be read: %v", err)
 	}
 	if err := c.recordRefusal(ctx, key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", log); err != nil {
 		t.Fatalf("the retry did not write the alias: %v", err)
@@ -593,14 +593,16 @@ func TestRefusalLostWriteReplyAndReadbackObservedOnce(t *testing.T) {
 	}
 }
 
-// A later leader of an instance whose configuration is already refused in
-// its namespace reaches captureGroup's settled branch, which writes the
-// refusal's aliases (one per member configuration). While an alias write
-// fails, the leader is not settled: settled, its companion's next pod
-// could follow an older alias to a record that restores, where the
-// refusal says fall back. Once the aliases are written, it settles.
-func TestCaptureGroup_SettledRefusalWithAnUnwrittenAliasIsRetried(t *testing.T) {
-	for _, aliasFails := range []bool{true, false} {
+// A refusal writes its aliases (one per member configuration): when the
+// preflight refuses (recordRefusal), and when a later leader of an
+// instance already refused in its namespace reaches captureGroup's
+// settled branch. Once the refusal itself is written, the leader settles
+// (its instance is released) whether or not an alias write fails; a
+// failed one is logged. Held for the alias, the instance could stay out
+// of service for good.
+func TestCaptureGroup_SettledRefusalWithAnUnwrittenAliasIsReleased(t *testing.T) {
+	for _, tc := range []struct{ aliasFails, refusedBefore bool }{{true, true}, {false, true}, {true, false}} {
+		aliasFails := tc.aliasFails
 		saved := groupWarmupWait
 		groupWarmupWait = 0
 		t.Cleanup(func() { groupWarmupWait = saved })
@@ -608,6 +610,15 @@ func TestCaptureGroup_SettledRefusalWithAnUnwrittenAliasIsRetried(t *testing.T) 
 		a, cs := fallbackAgent(t)
 		a.specCacheURI = func(*corev1.Pod) (string, bool) { return "cache://companion", true }
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/v1/capture-preflight/pod/") {
+				ns, pod, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/capture-preflight/pod/"), "/")
+				var f []PreflightFinding
+				if ns == "fn" && pod == "etcd" {
+					f = []PreflightFinding{{Pod: pod, Container: "etcd", Severity: preflightBlock, Check: "socket", Detail: "process 7 (etcd) holds MPTCP sockets"}}
+				}
+				_ = json.NewEncoder(w).Encode(f)
+				return
+			}
 			if strings.Contains(r.URL.Path, "/fn/engine-0/") {
 				_ = json.NewEncoder(w).Encode([]string{"10.9.9.7"}) // the rank talks to its etcd
 				return
@@ -627,8 +638,8 @@ func TestCaptureGroup_SettledRefusalWithAnUnwrittenAliasIsRetried(t *testing.T) 
 		if _, err := cs.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		agent := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-g", Namespace: a.criuFailedNamespace(), Labels: map[string]string{"app": "nvsnap-agent"}},
-			Spec: corev1.PodSpec{NodeName: "gpu-1"}}
+		agent := ready(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-g", Namespace: a.criuFailedNamespace(), Labels: map[string]string{"app": "nvsnap-agent"}},
+			Spec: corev1.PodSpec{NodeName: "gpu-1"}})
 		if _, err := cs.CoreV1().Pods(agent.Namespace).Create(ctx, agent, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -655,8 +666,10 @@ func TestCaptureGroup_SettledRefusalWithAnUnwrittenAliasIsRetried(t *testing.T) 
 		record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}},
 			Data: map[string]string{"state": criuGroupStateFailed, "reason": preflightRefusalPrefix + "etcd: MPTCP", "captures": "0", "size": "2",
 				refusalKeyPrefix + "fn-uid": a.currentBundle() + "/n0-1", groupAgentBundleKey: a.currentBundle()}}
-		if _, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, record, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
+		if tc.refusedBefore {
+			if _, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, record, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		aliasTried := false
 		cs.PrependReactor("create", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
@@ -676,10 +689,16 @@ func TestCaptureGroup_SettledRefusalWithAnUnwrittenAliasIsRetried(t *testing.T) 
 		a.log = lg
 		retry := (&criuAutoRestorer{a: a}).captureGroup(ctx, leader, "", 1)
 		if !aliasTried {
-			t.Fatalf("aliasFails=%v: no alias was written: the leader never reached the settled branch (record %s, bundle %q)\n%s", aliasFails, key, a.currentBundle(), logs.String())
+			t.Fatalf("%+v: no alias was written: the leader never reached the refusal (record %s, bundle %q)\n%s", tc, key, a.currentBundle(), logs.String())
 		}
-		if retry != aliasFails {
-			t.Errorf("aliasFails=%v: captureGroup retry=%v, want %v\n%s", aliasFails, retry, aliasFails, logs.String())
+		if retry {
+			t.Errorf("%+v: the refused leader is held (retry)\n%s", tc, logs.String())
+		}
+		if aliasFails && !strings.Contains(logs.String(), "refusal's alias") {
+			t.Errorf("%+v: the alias error was not logged\n%s", tc, logs.String())
+		}
+		if d := getRecord(t, a, criuGroupConfigMapName(key)); !isRefusal(d) || !refusedIn(d, "fn-uid", a.currentBundle()) {
+			t.Errorf("%+v: the refusal is not written: %v", tc, d)
 		}
 	}
 }
