@@ -5,11 +5,13 @@ package nscapture
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // End to end over a fake cluster, the same code path for every shape:
@@ -22,6 +24,19 @@ import (
 // (deploy salt) against rec, and returns the placeholders it made.
 func redeploy(t *testing.T, s *Sessions, sh shape, ns, salt string, rec Record) []corev1.Pod {
 	t.Helper()
+	// The deploy's controllers exist, with as many pods as it creates:
+	// the restore reads their /scale again.
+	if fs, ok := s.Scale.(*fakeScale); ok {
+		fs.mu.Lock()
+		n := map[string]int32{}
+		for _, p := range sh.pods(ns, salt) {
+			if ref := metav1.GetControllerOf(&p); ref != nil {
+				n[ref.Name]++
+			}
+		}
+		maps.Copy(fs.replicas, n)
+		fs.mu.Unlock()
+	}
 	var live []corev1.Pod
 	for i, p := range sh.pods(ns, salt) {
 		sub := submitted(p, ns)

@@ -699,6 +699,17 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 // count of its members. A controller that does not exist yet is pending,
 // not a mismatch.
 func (s *Sessions) scaleMismatch(ctx context.Context, pod *corev1.Pod, slot Slot, expected int) (string, error) {
+	why, err := s.scaleMismatchStrict(ctx, pod, slot, expected)
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	return why, err
+}
+
+// scaleMismatchStrict is scaleMismatch with a controller that does not
+// exist an error (apierrors.IsNotFound): at the restore, placeholders
+// whose controller is gone have no count to match.
+func (s *Sessions) scaleMismatchStrict(ctx context.Context, pod *corev1.Pod, slot Slot, expected int) (string, error) {
 	ref := metav1.GetControllerOf(pod)
 	if ref == nil || s.Scale == nil {
 		return "", errors.New("no controller or no /scale reader")
@@ -708,9 +719,6 @@ func (s *Sessions) scaleMismatch(ctx context.Context, pod *corev1.Pod, slot Slot
 		return "", fmt.Errorf("no /scale configured for %s/%s", slot.Group, slot.Kind)
 	}
 	n, err := s.Scale.Replicas(ctx, pod.Namespace, ref.APIVersion, res, ref.Name)
-	if apierrors.IsNotFound(err) {
-		return "", nil
-	}
 	if err != nil {
 		return "", err
 	}
@@ -736,7 +744,7 @@ func (s *Sessions) scaleChanged(ctx context.Context, rec Record, ph []*corev1.Po
 			continue
 		}
 		seen[k] = true
-		why, err := s.scaleMismatch(ctx, p, slot, rec.Controllers[k])
+		why, err := s.scaleMismatchStrict(ctx, p, slot, rec.Controllers[k])
 		if err != nil {
 			return fmt.Sprintf("pod %s: cannot read its controller's /scale before the restore: %v", p.Name, err)
 		}

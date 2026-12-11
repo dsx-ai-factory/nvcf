@@ -948,3 +948,18 @@ func TestDriveRechecksScaleBeforeTheRestore(t *testing.T) {
 		t.Fatalf("%s %q %v; restored %v: a restore ran for a controller scaled since admission", out, detail, err, eng.restored)
 	}
 }
+
+// A controller deleted while its placeholders still run has no count to
+// match: the restore-time /scale check fails closed, unlike admission's,
+// where a controller not created yet is pending.
+func TestDriveRestoreScaleCheckFailsClosedOnAMissingController(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	b.scale.mu.Lock()
+	delete(b.scale.replicas, "worker")
+	b.scale.mu.Unlock()
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if out != OutcomeCold || len(eng.restored) != 0 {
+		t.Fatalf("%s %q %v; restored %v: a restore ran for a controller that is gone", out, detail, err, eng.restored)
+	}
+}
