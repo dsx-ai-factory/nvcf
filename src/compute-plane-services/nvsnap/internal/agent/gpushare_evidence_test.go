@@ -165,6 +165,9 @@ func TestDescribeProbe(t *testing.T) {
 			ProbeHandler: corev1.ProbeHandler{GRPC: &corev1.GRPCAction{Port: 9000}}},
 		"startup exec initialDelay=0s period=0s timeout=0s failureThreshold=0": {
 			ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"secret-token"}}}},
+		// An HTTP probe keeps its path only: its query and fragment go.
+		"startup http /health:8000 initialDelay=0s period=0s timeout=0s failureThreshold=0": {
+			ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health?token=t0k&sig=s1g#frag", Port: intstr.FromInt32(8000)}}},
 	} {
 		if got := describeProbe("startup", p); got != want {
 			t.Errorf("describeProbe = %q, want %q", got, want)
