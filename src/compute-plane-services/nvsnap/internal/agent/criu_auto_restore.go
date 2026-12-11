@@ -233,6 +233,11 @@ func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	return true
 }
 
+// errRestoreUnsettled marks a pod that runs a GPU process while the
+// marker of a restore an earlier run of the agent started into it is
+// still there: that restore may have failed part way.
+var errRestoreUnsettled = errors.New("an unfinished restore's marker names the pod")
+
 // errCheckpointUnavailable marks a restore that did not run: the
 // checkpoint could not be brought to the node. It says nothing about the
 // checkpoint itself.
@@ -350,6 +355,13 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		if err != nil && !errors.Is(err, errNotPlaceholder) {
 			return err
 		}
+		// A GPU process in the pod is no proof that an earlier run's
+		// restore finished: one that stopped mid-restore leaves its marker
+		// (capture_marker.go), and recovery decides the pod's fate. No
+		// route, record or mark until the marker is settled.
+		if err != nil && c.a.restoreUnsettled(uid) {
+			return fmt.Errorf("%w: %w", errRestoreUnsettled, err) // checked before errNotPlaceholder
+		}
 		// Restored, with no route to it when this fails: the pod is
 		// deleted and its replacement restores again; the capture is not
 		// at fault.
@@ -384,6 +396,11 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	}
 	if ctx.Err() != nil {
 		return // the agent stops; the next one restores the pod
+	}
+	if errors.Is(err, errRestoreUnsettled) {
+		log.WithError(err).Warn("CRIU auto-restore: an earlier run of the agent did not finish its restore into this pod; no route is published and it is not marked restored until that restore's marker is settled")
+		c.attempted.Delete(uid) // tried again on a later event
+		return
 	}
 	if errors.Is(err, errIdentityRefused) {
 		// Nothing restored, nothing held against the capture.

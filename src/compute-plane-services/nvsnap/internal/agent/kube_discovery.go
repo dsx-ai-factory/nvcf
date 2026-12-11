@@ -44,6 +44,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/sirupsen/logrus"
 	"net"
@@ -181,23 +182,41 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 		out.Objects = append(out.Objects, workerRegistration{Suffix: strings.TrimPrefix(o.GetName(), pod.Name), Controller: controller, Spec: raw})
 	}
 	if len(out.Objects) == 0 {
-		return out, fmt.Errorf("pod %s owns no DynamoWorkerMetadata: it has not registered", pod.Name)
+		return out, fmt.Errorf("pod %s owns no DynamoWorkerMetadata: %w", pod.Name, errNotRegistered)
 	}
 	return out, nil
 }
 
+// errNotRegistered marks a rank that owns no registration.
+var errNotRegistered = errors.New("it has not registered")
+
 // recordRegistrations reads every Kubernetes-discovery rank's
 // registrations into data, a group record's capture outcome.
+//
+// A follower (a rank past the first) that owns none is recorded with none
+// when the leader (rank 0) registered and is Ready through a readiness
+// probe: the leader serves for the whole engine, its other nodes' ranks
+// included, so a follower that has not registered by then registers
+// nothing of its own (a multi-node engine's other nodes). Its restore
+// writes none. Any other rank that owns none refuses the capture.
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
+	leaderServes := false
 	for i, r := range ranks {
 		if !kubeDiscoveryRank(r) {
 			continue
 		}
 		regs, err := a.registrationsOf(ctx, r)
+		if errors.Is(err, errNotRegistered) && i > 0 && leaderServes {
+			regs.Objects, err = []workerRegistration{}, nil
+		}
 		if err != nil {
 			return nil, err
+		}
+		if i == 0 {
+			_, probed := readinessWindow(r)
+			leaderServes = probed && len(regs.Objects) > 0
 		}
 		b, err := json.Marshal(regs)
 		if err != nil {
@@ -248,6 +267,13 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		var regs rankRegistrations
 		if err := json.Unmarshal([]byte(v), &regs); err != nil {
 			return nil, fmt.Errorf("rank %d: registrations: %w", i, err)
+		}
+		if len(regs.Objects) == 0 {
+			// A follower that registers nothing (recordRegistrations).
+			if i == 0 {
+				return nil, fmt.Errorf("rank 0 (%s): the capture kept no registration", p.Name)
+			}
+			continue
 		}
 		ip := p.Status.PodIP
 		if net.ParseIP(ip).To4() == nil {

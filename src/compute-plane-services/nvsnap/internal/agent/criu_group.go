@@ -2393,18 +2393,31 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
-			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log)
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
 		id := leader.Annotations[webhook.CRIURestoreAnnotation]
 		took, now := time.Since(t0), time.Now()
+		// The group record before the marks, as a lone restore's: the
+		// restored-pod watch finds a group rank only through the record
+		// (restoredBy), so a rank marked restored without it would keep
+		// its route after its engine died. A record that cannot be
+		// written ends the instance instead: its registrations go first,
+		// then its pods, which restore again; the capture is not at fault.
+		named := false
 		if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
-			// The pods this restore made: the restored-pod watch acts on a
-			// rank only when its group record names it.
 			changed := recordRestored(d, id, strings.Join(uids, ","))
+			named = recordOf(d, id)
 			return recordRestoreHistory(d, id, now, took, ranks[0].UID) || changed
-		}); uerr != nil && !apierrors.IsNotFound(uerr) {
-			log.WithError(uerr).Warn("CRIU group restore: cannot record the restored pods; their engines are not watched")
+		}); uerr != nil || !named {
+			if uerr == nil {
+				uerr = fmt.Errorf("the group record is not this capture's (%s)", id)
+			}
+			a.unregisterRestoredPods(context.WithoutCancel(ctx), ranks)
+			c.failGroup(ctx, leader, key, false, fmt.Errorf("cannot record the restored pods, so their engines would not be watched: %w", uerr), log)
+			return
+		}
+		for _, p := range ranks {
+			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log)
 		}
 		return
 	}
