@@ -367,7 +367,10 @@ impl RegistrationSession {
     ) -> Result<SessionEvent, RegistrationError> {
         let idle_sleep = async {
             match idle_deadline {
-                Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
+                Some((timeout, deadline)) => {
+                    tokio::time::sleep_until(deadline).await;
+                    timeout
+                }
                 None => std::future::pending().await,
             }
         };
@@ -380,10 +383,7 @@ impl RegistrationSession {
                 return Ok(SessionEvent::ReverseTunnelLost);
             }
             next = stream.next() => next,
-            _ = idle_sleep => {
-                let (timeout, _) = idle_deadline.expect("idle sleep completes only with a deadline");
-                return Err(RegistrationError::IdleTimeout(timeout));
-            }
+            timeout = idle_sleep => return Err(RegistrationError::IdleTimeout(timeout)),
         };
         received_registration_update(next).map(SessionEvent::Update)
     }

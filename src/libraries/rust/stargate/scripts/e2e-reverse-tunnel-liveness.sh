@@ -373,8 +373,8 @@ run_case() {
         fail "stargate_reverse_tunnel_closes_total should be $((close_count + 1)), got $(tunnel_close_count)"
     echo "PASS: stargate removed pylon-b from routing and counted one tunnel close"
 
-    # The closed tunnel fails fast, and Stargate retries on pylon-a, so every
-    # request must be a complete stream from pylon-a.
+    # pylon-b is out of routing, so every request must be a complete stream
+    # from pylon-a.
     local index served results=() all_a=1
     for index in $(seq 1 6); do
         served=$(chat_request "frozen-${index}")

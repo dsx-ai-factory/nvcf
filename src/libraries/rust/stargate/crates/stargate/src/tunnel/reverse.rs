@@ -82,7 +82,8 @@ pub(super) fn spawn_reverse_connection_cleanup(
                 .tunnel_connections()
                 .remove_connection(closed_id)
             {
-                // Stargate closes tunnels itself only at shutdown or teardown.
+                // Count only closes by the peer or by timeout: shutdown, a dropped handle,
+                // and an h3 close after a peer protocol error all report LocallyClosed.
                 if !matches!(reason, ConnectionError::LocallyClosed) {
                     closes.inc();
                 }

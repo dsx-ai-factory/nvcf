@@ -75,7 +75,10 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
   of the Stargate connection, not the original pylon failure.
 - `stargate_reverse_tunnel_closes_total` counts installed reverse tunnels that
   closed by peer close or timeout while their registration held them. It does
-  not count a tunnel that Stargate closes itself, such as at shutdown.
+  not count a tunnel that Stargate closes itself: at shutdown, when it drops
+  the tunnel, or when the HTTP/3 layer of an `http3` tunnel closes it after a
+  protocol error from the pylon. Stargate still removes the pylon from routing
+  in that last case.
 
 ## Kubernetes
 
@@ -116,10 +119,9 @@ pylon to router and router to Stargate, in Raw QUIC and WebTransport modes.
 It sends a keep-alive after `--relay-keep-alive-ms` (default `5000`) without
 other traffic and closes a leg that stays silent for `--relay-idle-timeout-ms`
 (default `15000`). When one leg closes, the router closes the other, and
-Stargate removes that connection from the pylon's tunnel set. Closing the
-tunnel does not remove the pylon from routing: it stops receiving requests
-after a later registration update marks its reverse tunnel disconnected, or
-when its registration ends. A pylon that still answers QUIC but stalls
+Stargate removes that connection from the pylon's tunnel set and removes the
+pylon from routing at once. The pylon's update after it reconnects restores
+its routes. A pylon that still answers QUIC but stalls
 requests keeps its tunnel. QUIC uses the lower idle timeout of the two peers,
 so the bound holds for pylon and Stargate releases that keep the 30 s QUIC
 library default.

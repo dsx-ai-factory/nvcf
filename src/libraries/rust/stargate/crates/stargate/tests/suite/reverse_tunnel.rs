@@ -676,9 +676,14 @@ fn gathered_metrics(handle: &StargateHandle) -> String {
     String::from_utf8(buffer).expect("metrics must be utf8")
 }
 
-async fn wait_for_metric_line(handle: &StargateHandle, expected: &str, timeout: Duration) {
+async fn wait_for_metric_line(
+    label: &str,
+    handle: &StargateHandle,
+    expected: &str,
+    timeout: Duration,
+) {
     wait_until(
-        &format!("metrics containing {expected:?}"),
+        &format!("{label}: metrics containing {expected:?}"),
         timeout,
         Duration::from_millis(20),
         || async {
@@ -701,8 +706,9 @@ fn active_count_line(model: &str, count: usize) -> String {
 /// registration stream stays open, and come back when the tunnel reconnects.
 #[tokio::test]
 async fn reverse_tunnel_close_removes_instance_until_tunnel_reconnects() {
-    // Removal must not wait for the next update or the registration idle timeout.
-    const REMOVAL_TIMEOUT: Duration = Duration::from_secs(1);
+    // Removal must not wait for the next update or the registration idle timeout;
+    // Base keeps the route for the 10 s connect timeout or longer.
+    const REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
     // (label, update queued right after the close)
     for (label, update_at_close) in [("silent registration", false), ("update at close", true)] {
         let model = "rt-close-model";
@@ -724,6 +730,7 @@ async fn reverse_tunnel_close_removes_instance_until_tunnel_reconnects() {
         )
         .await;
         wait_for_metric_line(
+            label,
             &stargate.handle,
             &active_count_line(model, 2),
             ROUTING_TIMEOUT,
@@ -735,12 +742,14 @@ async fn reverse_tunnel_close_removes_instance_until_tunnel_reconnects() {
             closing.queue_update().await;
         }
         wait_for_metric_line(
+            label,
             &stargate.handle,
             &active_count_line(model, 1),
             REMOVAL_TIMEOUT,
         )
         .await;
         wait_for_metric_line(
+            label,
             &stargate.handle,
             "stargate_reverse_tunnel_closes_total 1",
             REMOVAL_TIMEOUT,
@@ -757,6 +766,12 @@ async fn reverse_tunnel_close_removes_instance_until_tunnel_reconnects() {
                 "{label}: request {request} must avoid the closed instance"
             );
         }
+        // A request that picked the closed instance would also end as 200 after a failover.
+        let metrics = gathered_metrics(&stargate.handle);
+        assert!(
+            !metrics.contains(r#"reason="connect_failover""#),
+            "{label}: no request may try the closed instance:\n{metrics}"
+        );
 
         closing.connect_tunnel().await;
         let seen = wait_for_inference_server_ids(
@@ -811,7 +826,8 @@ async fn reverse_tunnel_close_keeps_registration_idle_deadline() {
         "a silent registration must not be acknowledged again: {ended:?}"
     );
     assert!(
-        elapsed < IDLE_TIMEOUT + Duration::from_secs(1),
+        elapsed >= IDLE_TIMEOUT - Duration::from_millis(500)
+            && elapsed < IDLE_TIMEOUT + Duration::from_secs(1),
         "registration ended {elapsed:?} after its last update; idle timeout is {IDLE_TIMEOUT:?}"
     );
     drop(instance);
