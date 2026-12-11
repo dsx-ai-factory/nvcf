@@ -51,6 +51,30 @@ SPDX-License-Identifier: Apache-2.0
 
 #define MAX_ACC 8
 
+/* Write a log line to stderr. A dead stderr (a pipe whose reader has gone)
+ * must never end the process: the write raises SIGPIPE on this thread, and
+ * its default action kills. SIGPIPE is blocked on this thread only, around
+ * the write; the one the write raised is taken back with a zero-timeout
+ * sigtimedwait, unless one was pending before (the application's, which
+ * stays). The application's disposition, every other thread's mask, and
+ * errno are left as they were. */
+static void log_write(const char *b, size_t n)
+{
+    int e = errno;
+    sigset_t pipe_sig, old, pend;
+    sigemptyset(&pipe_sig);
+    sigaddset(&pipe_sig, SIGPIPE);
+    int masked = pthread_sigmask(SIG_BLOCK, &pipe_sig, &old) == 0;
+    int had = !masked || sigpending(&pend) != 0 || sigismember(&pend, SIGPIPE);
+    ssize_t w = write(2, b, n);
+    if (w < 0 && errno == EPIPE && !had) {
+        static const struct timespec now = { 0, 0 };
+        while (sigtimedwait(&pipe_sig, NULL, &now) < 0 && errno == EINTR) {}
+    }
+    if (masked) pthread_sigmask(SIG_SETMASK, &old, NULL);
+    errno = e;
+}
+
 static void logf_(const char *fmt, ...)
 {
     char buf[512];
@@ -61,7 +85,7 @@ static void logf_(const char *fmt, ...)
     va_end(ap);
     if (off > (int)sizeof(buf) - 2) off = sizeof(buf) - 2;
     buf[off++] = '\n';
-    ssize_t __attribute__((unused)) w = write(2, buf, off);
+    log_write(buf, off);
 }
 
 /* ── Real symbols ─────────────────────────────────────────────────────── */
@@ -69,11 +93,13 @@ static void logf_(const char *fmt, ...)
 typedef void *(*dlsym_fn)(void *, const char *);
 static dlsym_fn real_dlsym_fn;
 
-/* glibc's dlsym (ours is exported over it). Each attempt goes to a local
- * and only the one found is published, whole: an attempt that finds
- * nothing (glibc before 2.34 has no GLIBC_2.34 dlsym) is never seen by
- * another thread, which a dlsym call there would call and crash on. First
- * callers that race all find, and store, the same address. No lock. */
+/* glibc's dlsym (ours is exported over it), read atomically by every
+ * caller. No lock and no pthread_once: a caller that waited on another
+ * thread's lookup could deadlock, since dlvsym takes the loader lock, which
+ * a constructor calling our dlsym already holds. Racing first callers each
+ * look it up and store the same address. Each attempt goes to a local and
+ * only the one found is stored, so no caller ever gets a NULL that a later
+ * attempt replaces (glibc before 2.34 has no GLIBC_2.34 dlsym). */
 static dlsym_fn real_dlsym(void)
 {
     dlsym_fn f = __atomic_load_n(&real_dlsym_fn, __ATOMIC_ACQUIRE);
@@ -354,6 +380,7 @@ struct lmap {
     int app_rel;  /* the app released its handle (the mapping keeps the memory) */
     int ours;     /* re-created by "load" (see struct xdrop): the shim releases h at unmap */
     int fresh;    /* created after the checkpoint: exports as is (see replace_alloc) */
+    int host;     /* created at CU_MEM_LOCATION_TYPE_HOST (see hostcs) */
 };
 /* A local allocation the shim replaced (see replace_alloc): the app's
  * handle stands for the new one. Also a handle value of ours that the app
@@ -397,6 +424,16 @@ VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
  * until cuMemCreate hands out its value for a new allocation (see
  * xd_eligible). */
 VEC(CUmemGenericAllocationHandle, retained);
+/* Driver handles of allocations created at CU_MEM_LOCATION_TYPE_HOST. The
+ * driver reports such an allocation as HOST_NUMA node 0, like one created
+ * there: only this record tells "load" which it may create at HOST again
+ * (see xdrop_load_all). w_map copies it into the lmap, which outlives the
+ * app's handle. A mark belongs to the allocation, not to one reference: a
+ * release may drop only a reference the app retained, and references are
+ * not counted (as retained). So it stays until the value is handed out
+ * for a new allocation, and cuMemCreate (w_mem_create) or "load" marks it
+ * anew. */
+VEC(CUmemGenericAllocationHandle, hostcs);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
 struct valloc {
@@ -474,6 +511,7 @@ struct xdrop {
     struct valloc sv;  /* contents, as for a valloc */
     CUmemGenericAllocationHandle nh;  /* "load": the new one */
     int numa;  /* host memory on the NUMA node of the GPU it is copied through (sv.dev): that node, else -1 */
+    int host;  /* the app created it at CU_MEM_LOCATION_TYPE_HOST (lmap.host) */
 };
 VEC(struct xdrop, xdrops);
 static unsigned long long next_id = 1;
@@ -513,6 +551,20 @@ static int find_imp(CUmemGenericAllocationHandle h)
     for (int i = 0; i < n_imps; i++)
         if (!imps[i].app_released && imps[i].app_h == h) return i;
     return -1;
+}
+
+/* Forget driver handle h in hostcs; mark it again when host (mu held). A
+ * freed handle's value is reused, so each creation sets it anew. */
+static void host_mark(CUmemGenericAllocationHandle h, int host)
+{
+    for (int i = n_hostcs - 1; i >= 0; i--) if (hostcs[i] == h) DEL(hostcs, i);
+    if (host) PUSH(hostcs, h);
+}
+
+static int host_marked(CUmemGenericAllocationHandle h)
+{
+    for (int i = 0; i < n_hostcs; i++) if (hostcs[i] == h) return 1;
+    return 0;
 }
 
 /* The live handle for a local allocation handle of the app (mu held). */
@@ -705,6 +757,11 @@ static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHa
 static CUresult valloc_drop(struct valloc *v);
 static CUresult valloc_restore(struct valloc *v);
 static CUresult xdrop_save_all(int *nx, size_t *nb);
+static const char *xd_why_not(int k);
+/* Eligible allocations xdrop_save_all left by location (last "release"):
+ * HOST or HOST_NUMA_CURRENT, and HOST_NUMA that no device maps. */
+static int xd_left_host, xd_left_numa;
+static size_t xd_left_host_b, xd_left_numa_b;
 static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n);
 static void stage_put(void);
 #define STAGE_SIZE (64UL << 20)
@@ -1340,39 +1397,63 @@ static int ibv_devices(void)
 #ifndef GPUSHARE_PROC_SELF
 #define GPUSHARE_PROC_SELF "/proc/self"  /* the host tests name one that is not there */
 #endif
+/* DEVX (mlx5dv) event and command channels: anonymous files a device
+ * context makes. Counted, and named in a refusal, but alone they refuse
+ * nothing: UCX's IB transport (NIXL) keeps one, and the nixl pause
+ * releases what it holds. */
+#ifndef GPUSHARE_DEVX_EVENT
+#define GPUSHARE_DEVX_EVENT "anon_inode:[devx_async_event]"
+#endif
+#ifndef GPUSHARE_DEVX_CMD
+#define GPUSHARE_DEVX_CMD "anon_inode:[devx_async_cmd]"
+#endif
 
 /* RDMA device files this process has open (and verbs event files), and
- * mappings of devices: the dump fails on any. nccl: leave out NCCL's own,
+ * mappings of devices: the dump fails on any; and its DEVX channel files
+ * (devx, if not NULL). nccl: leave out NCCL's own,
  * which libnvsnap_ibv holds and "release" closes (nvsnap_ibv_fds): its open
  * files, and mappings of the devices they are, which cannot be told from
  * another user's. Another user's open file still counts, even on one of
  * those devices. A mapping another user left of one of them after closing
  * its file (rdma-core unmaps at close) is not seen here: the dump fails on
  * it, and the capture rolls back as for any failed dump. */
-enum { RDMA_MAX_OWN = 64 };
 
-/* NCCL's files (nvsnap_ibv_fds) in own; 0 when there are none, or more
- * than fit (cannot tell: count them all). */
-static int nccl_rdma_fds(int *own)
+/* NCCL's files (nvsnap_ibv_fds) in *own (malloc'd; the caller frees it),
+ * as many as there are: two per device NCCL and the plugins on
+ * libnvsnap_ibv opened, tens of NICs and more. 0 when there are none, or
+ * when the list kept growing while it was read (cannot tell: count them
+ * all). */
+static int nccl_rdma_fds(int **own)
 {
+    *own = NULL;
     if (ibv_devices() <= 0 || !ibv.fds) return 0;
-    int n = ibv.fds(own, RDMA_MAX_OWN);
-    return n < 0 || n > RDMA_MAX_OWN ? 0 : n;
+    for (int cap = 64, tries = 0; tries < 4; tries++) {
+        int *a = malloc(cap * sizeof(int));
+        if (!a) return 0;
+        int n = ibv.fds(a, cap);
+        if (n <= 0) { free(a); return 0; }
+        if (n <= cap) { *own = a; return n; }
+        free(a);
+        cap = 2 * n;
+    }
+    return 0;
 }
 
 /* rdma_files with the files in own[n_own] left out. -1 (errno set) when
  * the file table or the mappings could not be read through, or a listed
  * file could not be looked at (other than one closed meanwhile): the
  * counts then prove nothing. */
-static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
+static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_own)
 {
-    enum { MAX_OWN = RDMA_MAX_OWN };
     static const size_t dl = sizeof(GPUSHARE_RDMA_DIR) - 1;
-    int n_devs = 0;
-    char devs[MAX_OWN][128], p[300], l[256];
+    int n_devs = 0, dx = 0;
+    char (*devs)[128] = NULL, p[300], l[256];
     *open = *mapped = 0;
+    if (devx) *devx = 0;
+    /* NCCL's devices: no more than its files. */
+    if (n_own > 0 && !(devs = malloc(n_own * sizeof(*devs)))) return -1;
     DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
-    if (!d) return -1;
+    if (!d) { free(devs); return -1; }
     errno = 0;
     for (struct dirent *e; (e = readdir(d)); errno = 0) {
         if (e->d_name[0] == '.') continue;  /* "." and ".." */
@@ -1383,10 +1464,12 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
         if (k <= 0) {
             int err = k < 0 ? errno : EIO;
             closedir(d);
+            free(devs);
             errno = err;
             return -1;
         }
         l[k] = 0;
+        if (!strcmp(l, GPUSHARE_DEVX_EVENT) || !strcmp(l, GPUSHARE_DEVX_CMD)) { dx++; continue; }
         int dev = !strncmp(l, GPUSHARE_RDMA_DIR, dl);
         if (!dev && strcmp(l, GPUSHARE_RDMA_EVENT)) continue;
         int fd = atoi(e->d_name), mine = 0;
@@ -1395,13 +1478,13 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
         if (!dev) continue;
         int seen = (size_t)k >= sizeof(devs[0]);  /* too long to keep: its mappings count */
         for (int i = 0; !seen && i < n_devs; i++) seen = !strcmp(devs[i], l);
-        if (!seen && n_devs < MAX_OWN) memcpy(devs[n_devs++], l, k + 1);
+        if (!seen && n_devs < n_own) memcpy(devs[n_devs++], l, k + 1);
     }
     int e = errno;
     closedir(d);
-    if (e) { errno = e; return -1; }
+    if (e) { free(devs); errno = e; return -1; }
     FILE *f = fopen(GPUSHARE_PROC_SELF "/maps", "re");
-    if (!f) return -1;
+    if (!f) { free(devs); return -1; }
     while (fgets(p, sizeof(p), f)) {
         char *s = strstr(p, " " GPUSHARE_RDMA_DIR);
         if (!s) continue;
@@ -1412,29 +1495,55 @@ static int rdma_scan(int *open, int *mapped, const int *own, int n_own)
     }
     int bad = ferror(f);
     fclose(f);
+    free(devs);
+    if (devx) *devx = dx;
     return bad ? (errno = EIO, -1) : 0;
 }
 
 /* -1 (errno set) when the scan could not finish: see rdma_scan. */
-static int rdma_files(int *open, int *mapped, int nccl)
+static int rdma_files(int *open, int *mapped, int *devx, int nccl)
 {
-    int own[RDMA_MAX_OWN], again[RDMA_MAX_OWN];
-    int n = nccl ? nccl_rdma_fds(own) : 0;
-    if (rdma_scan(open, mapped, own, n) < 0) return -1;
+    int *own = NULL, *again = NULL;
+    int n = nccl ? nccl_rdma_fds(&own) : 0, r = rdma_scan(open, mapped, devx, own, n);
     /* NCCL opened or closed a device meanwhile: a number in the list may
      * have gone to another user. Count them all. */
-    if (n && (nccl_rdma_fds(again) != n || memcmp(own, again, n * sizeof(int))))
-        return rdma_scan(open, mapped, own, 0);
-    return 0;
+    if (!r && n && (nccl_rdma_fds(&again) != n || memcmp(own, again, n * sizeof(int))))
+        r = rdma_scan(open, mapped, devx, own, 0);
+    free(own);
+    free(again);
+    return r;
 }
+
+/* nvsnap_rdma_users.c: the objects that link libibverbs; NCCL GIN or RMA
+ * in use, or a net plugin holding RDMA (outside the state lock: they
+ * resolve addresses); NIC doorbells registered for GPU access (the state
+ * lock held). Reply set, 1. */
+static void rdma_owners(char *out, size_t n);
+static int nccl_refuse(char *reply, size_t n);
+static int doorbells_refuse(char *reply, size_t n);
+/* GIN or RMA plugin contexts, or DEVX objects made through dlsym, live or
+ * under way (no address resolved: the state lock may be held). Reply set,
+ * 1. */
+static int gin_refuse(char *reply, size_t n);
 
 /* Hold launches, drain GPU work, and check that "release" can drop every
  * shared mapping. Separate from "release" so that a busy or refusing
  * process leaves every process's mappings untouched. */
 static void do_quiesce(char *reply, size_t n)
 {
+    /* What no release can take back is refused before anything stops: the
+     * workload runs on as it was. Named before the state lock is taken:
+     * naming takes the loader's lock. */
+    char gin[GPUSHARE_REPLY_MAX], who[1024];
+    int gin_refused = nccl_refuse(gin, sizeof(gin));
+    rdma_owners(who, sizeof(who));
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
     if (refuse_doomed(reply, n)) return;
+    if (gin_refused || doorbells_refuse(gin, sizeof(gin))) {
+        snprintf(reply, n, "%s", gin);
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     /* Busy: GPU work waits on work a gated thread has not launched yet
      * (e.g. a peer's NCCL kernel). Reopen the gate; the tool retries. If
      * "hold" held the launches, hold them again instead: the tool is
@@ -1458,7 +1567,11 @@ static void do_quiesce(char *reply, size_t n)
         pthread_mutex_unlock(&mu);
         return;
     }
+    /* From here no GIN or RMA plugin context and no DEVX object is made
+     * until the gates open (nvsnap_rdma_users.c): one made or under way
+     * since the check above refuses now, while the workload can run on. */
     reply[0] = 0;
+    gin_refuse(reply, n);
     for (int i = 0; i < n_imps; i++) {
         if (!imps[i].peer && !imps[i].released && imp_live(i)) resolve_import(&imps[i]);
         /* A multicast object the app joins is tracked as one (imp_to_mc):
@@ -1494,13 +1607,16 @@ static void do_quiesce(char *reply, size_t n)
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
-    int ro, rm;
-    if (!reply[0] && rdma_files(&ro, &rm, 1) < 0)
+    int ro, rm, rx;
+    if (!reply[0] && rdma_files(&ro, &rm, &rx, 1) < 0)
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA a dump cannot save was not "
                  "looked for", strerror(errno));
-    else if (!reply[0] && (ro || rm))
-        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped, outside NCCL's verbs library: CRIU "
-                 "cannot dump them", ro, rm);
+    else if (!reply[0] && (ro || rm)) {
+        char dx[48] = "";
+        if (rx) snprintf(dx, sizeof(dx), ", %d DEVX event file(s)", rx);
+        snprintf(reply, n, "err %d RDMA device file(s) open, %d mapped%s, outside NCCL's verbs library%s%s%s: CRIU "
+                 "cannot dump them", ro, rm, dx, who[0] ? " (" : "", who, who[0] ? ")" : "");
+    }
     /* NCCL's sends complete while every peer still has its queue pairs. */
     char fq[200];
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
@@ -1548,11 +1664,62 @@ static int void_export_copies(void)
     return nv;
 }
 
+/* The last "release" refused before it changed anything, as "err not
+ * quiesced" does: its lease stands. */
+static int release_untouched;
+
 /* args "<store> <ckpt-dir> [cache]": save the cuMemAlloc allocations to a
  * chunk store (see valloc_drop), with a copy in the node cache; NULL: to
  * host memory. */
+/* After a successful "release": one line on what the driver checkpoint
+ * still takes from this process (mu held). Counts are n/MiB. "maps" are
+ * this process's mappings of NVIDIA device files, which include memory
+ * the shim never sees (the driver's own, managed, pinned). */
+static void log_left_to_driver(void)
+{
+    static const char *why[] = { "offset", "multi", "valloc", "retained" };
+    int nw[4] = { 0 }, ndev = 0, nm[3] = { 0 };
+    size_t bw[4] = { 0 }, bm[3] = { 0 };
+    unsigned long long pres = 0, pused = 0, gres = 0;
+    for (int k = 0; k < n_lmaps; k++) {
+        const char *w = xd_why_not(k);
+        for (int i = 0; w && i < 4; i++)
+            if (!strcmp(w, why[i])) nw[i]++, bw[i] += lmaps[k].size;
+    }
+    CU(cuDeviceGetCount, &ndev);
+    for (int d = 0; d < ndev && d < MAX_DEV; d++) {
+        CUmemoryPool pl[2] = { 0 };
+        cuuint64_t v;
+        CU(cuDeviceGetDefaultMemPool, &pl[0], d);
+        CU(cuDeviceGetMemPool, &pl[1], d);
+        for (int i = 0; i < 2; i++) {
+            if (!pl[i] || (i && pl[1] == pl[0])) continue;
+            if (CU(cuMemPoolGetAttribute, pl[i], CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, &v) == CUDA_SUCCESS) pres += v;
+            if (CU(cuMemPoolGetAttribute, pl[i], CU_MEMPOOL_ATTR_USED_MEM_CURRENT, &v) == CUDA_SUCCESS) pused += v;
+        }
+        if (CU(cuDeviceGetGraphMemAttribute, d, CU_GRAPH_MEM_ATTR_RESERVED_MEM_CURRENT, &v) == CUDA_SUCCESS) gres += v;
+    }
+    FILE *f = fopen("/proc/self/maps", "re");
+    char line[512];
+    while (f && fgets(line, sizeof(line), f)) {
+        unsigned long a, b;
+        char *p = strstr(line, " /dev/nvidia");
+        if (!p || sscanf(line, "%lx-%lx", &a, &b) != 2) continue;
+        int i = !strncmp(p + 1, "/dev/nvidiactl", 14) ? 0 : !strncmp(p + 1, "/dev/nvidia-uvm", 15) ? 1 : 2;
+        nm[i]++, bm[i] += b - a;
+    }
+    if (f) fclose(f);
+    logf_("left to driver: app cuMem offset=%d/%zu multi=%d/%zu valloc=%d/%zu retained=%d/%zu host=%d/%zu "
+          "numa-unmapped=%d/%zu; pools reserved=%llu used=%llu; graph-mem=%llu; "
+          "maps nvidiactl=%d/%zu nvidia-uvm=%d/%zu nvidiaN=%d/%zu (MiB)",
+          nw[0], bw[0] >> 20, nw[1], bw[1] >> 20, nw[2], bw[2] >> 20, nw[3], bw[3] >> 20, xd_left_host,
+          xd_left_host_b >> 20, xd_left_numa, xd_left_numa_b >> 20, pres >> 20, pused >> 20, gres >> 20,
+          nm[0], bm[0] >> 20, nm[1], bm[1] >> 20, nm[2], bm[2] >> 20);
+}
+
 static void do_release(char *reply, size_t n, const char *args)
 {
+    release_untouched = 0;
     if (lock_ctl()) {
         snprintf(reply, n, "err busy (state lock)");
         /* After the fence, the other ranks release now: this one, which
@@ -1570,6 +1737,14 @@ static void do_release(char *reply, size_t n, const char *args)
     if (refuse_doomed(reply, n)) return;
     if (!gated) {
         snprintf(reply, n, "err not quiesced");
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    /* A GIN or RMA plugin context or DEVX object: none is made while the
+     * process is quiesced, and one under way refused the "quiesce"; checked
+     * again before anything goes. */
+    if (gin_refuse(reply, n)) {
+        release_untouched = 1;
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -1718,6 +1893,7 @@ static void do_release(char *reply, size_t n, const char *args)
         n_evs = 0;
         pthread_mutex_unlock(&imex_mu);
     }
+    if (r == CUDA_SUCCESS) log_left_to_driver();
     pop_ctx(dev);
     if (r == CUDA_SUCCESS)
         snprintf(reply, n, "ok released %d mapping(s), %d multicast object(s), %d host buffer(s), "
@@ -2568,7 +2744,7 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
         if (k > 0) out[k] = 0;
         else if (r) snprintf(out, sizeof(out), "err Python raised (see stderr)");
     }
-    int scanned = rdma_files(&fds, &maps, 1) == 0;
+    int scanned = rdma_files(&fds, &maps, NULL, 1) == 0;
     /* RDMA left after a pause (UCX outside ModelExpress, say) fails the
      * dump: fail the pause instead. NCCL's is left to "release". A scan
      * that could not finish proves nothing: that fails it too. */
@@ -2660,9 +2836,10 @@ static const char nixl_py[] =
     "        d, own, devs, n, m = '" GPUSHARE_RDMA_DIR "', set(), set(), 0, 0\n"
     "        def nccl_fds():\n"
     "            try:\n"
-    "                a = (ctypes.c_int * 64)()\n"
-    "                k = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds(a, 64)\n"
-    "                return list(a[:k]) if 0 <= k <= 64 else []\n"
+    "                f = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds\n"
+    "                a = (ctypes.c_int * (2 * max(f(None, 0), 32)))()\n"
+    "                k = f(a, len(a))\n"
+    "                return list(a[:k]) if 0 <= k <= len(a) else []\n"
     "            except (OSError, AttributeError):\n"
     "                return []\n"
     "        first = nccl_fds() if skip else []\n"
@@ -2797,11 +2974,11 @@ static const char nixl_py[] =
     "        return True, ('resumed as engine %s, side channel %s:%s, %d request(s) prefilled here'\n"
     "                      % (new_id or kc.engine_id, s.side_channel_host, s.side_channel_port, n))\n"
     "\n"
-    "    # Restored into another pod, only UCX 1.21 and 1.22 read their routes again (see\n"
+    "    # Restored into another pod, only UCX 1.21 to 1.23 read their routes again (see\n"
     "    # ucs_netlink_route_exists in gpushare.c): refuse the pause for another.\n"
     "    def ucx_ok():\n"
-    "        if op == 'pause' and ucx and not ucx.startswith(('1.21.', '1.22.')):\n"
-    "            raise RuntimeError('UCX %s is not 1.21 or 1.22: restored into another pod, it would keep the old '\n"
+    "        if op == 'pause' and ucx and not ucx.startswith(('1.21.', '1.22.', '1.23.')):\n"
+    "            raise RuntimeError('UCX %s is not 1.21, 1.22 or 1.23: restored into another pod, it would keep the old '\n"
     "                               'pod\\'s routes, and NIXL would reach no peer' % ucx)\n"
     "        return ', UCX ' + ucx if op == 'pause' and ucx else ''\n"
     "\n"
@@ -2928,7 +3105,7 @@ static void serve(int s)
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
-     * (busy state lock, not quiesced): reopening the gates over memory that
+     * (busy state lock, not quiesced, a GIN or RMA context): reopening the gates over memory that
      * may be partly released could corrupt it. "resume" ends it once it
      * reopened the gates, or ("resume hold") left them for "open"; "open"
      * only once it opened them ("ok not held" opened nothing). If one fails
@@ -2936,7 +3113,7 @@ static void serve(int s)
      * "lease" and "resume hold lease" took their lease above, before
      * answering. */
     if (((!strcmp(buf, "release") || !strncmp(buf, "release ", 8)) && strcmp(rep, "err busy (state lock)") &&
-         strcmp(rep, "err not quiesced")) ||
+         strcmp(rep, "err not quiesced") && !release_untouched) ||
              (!strncmp(buf, "resume", 6) && strcmp(buf, "resume hold lease") && !strncmp(rep, "ok", 2)) ||
              (!strcmp(buf, "open") && !strcmp(rep, "ok opened"))) {
         lease_end();
@@ -3072,14 +3249,17 @@ static int find_exporter(const char *req, int fd, unsigned long long *key, int *
  * in UCX 1.22) and never again. A process restored into another pod keeps
  * the old pod's table, in which the new pod's interfaces have no routes, so
  * UCX finds no device that reaches anything (NIXL: NIXL_ERR_BACKEND). UCX's
- * RoCE transport calls the three functions below in libucs through the
+ * RoCE and TCP transports call the functions below in libucs through the
  * dynamic linker, so they are defined here: while the process is in the
  * network namespace it was in at the first call (when UCX read its table),
  * they call UCX's; in another one, they read the routes again on each call
  * and match them as UCX does: every table (policy rules, as in pods whose
  * RoCE interfaces have their own tables, are ignored), longest prefix on the
- * interface. Only for UCX 1.21 and 1.22, whose signatures these are; other
- * versions keep UCX's table. */
+ * interface. Only for UCX 1.21, 1.22 and 1.23, whose signatures these are;
+ * other versions keep UCX's table. 1.23 replaced ucs_netlink_is_best_route
+ * with ucs_netlink_route_matches (a relaxed mode that accepts any route
+ * but a default one) and added ucs_netlink_foreach_route; the others are
+ * unchanged. */
 
 struct ucx_find { const char *stem; char path[512]; };
 
@@ -3124,12 +3304,13 @@ static int ucx_loaded(void)
     return 1;
 }
 
-/* UCX 1.21 and 1.22: ucs_netlink_route_exists and ucs_netlink_is_best_route
- * are the same in both (1.22 adds ucs_netlink_get_local_route_ndev_index,
- * which 1.21's transports never call). */
+/* UCX 1.21 to 1.23: ucs_netlink_route_exists is the same in all three
+ * (1.22 adds ucs_netlink_get_local_route_ndev_index, which 1.21's
+ * transports never call; 1.23 replaces ucs_netlink_is_best_route, see
+ * above). */
 static int ucx_routes_known(void)
 {
-    return ucx_loaded() && ucx_ver[0] == 1 && (ucx_ver[1] == 21 || ucx_ver[1] == 22);
+    return ucx_loaded() && ucx_ver[0] == 1 && ucx_ver[1] >= 21 && ucx_ver[1] <= 23;
 }
 
 static unsigned long first_netns;
@@ -3148,7 +3329,7 @@ static int kernel_routes(void)
     int k = ucx_routes_known();
     if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST)) {
         if (k) logf_("network namespace changed since UCX read its routes: UCX route checks read the routes again");
-        else logf_("network namespace changed since UCX read its routes, but UCX %u.%u.%u is not 1.21 or 1.22: "
+        else logf_("network namespace changed since UCX read its routes, but UCX %u.%u.%u is not 1.21, 1.22 or 1.23: "
                    "UCX keeps the old routes, and RoCE peers may look unreachable", ucx_ver[0], ucx_ver[1], ucx_ver[2]);
     }
     return k;
@@ -3168,14 +3349,18 @@ static int rt_dump(int fam, void (*each)(const struct rt *, void *), void *arg)
     struct { struct nlmsghdr h; struct rtmsg r; } req = {
         { NLMSG_LENGTH(sizeof(struct rtmsg)), RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 1, 0 },
         { .rtm_family = (unsigned char)fam } };
-    char buf[16384] __attribute__((aligned(8)));
+    /* On the heap: UCX looks routes up on its threads, whose stack may be
+     * only a few KiB. No room: no routes read (-1), as a failed socket. */
+    enum { RT_BUF = 16384 };
+    char *buf = malloc(RT_BUF);
     struct timeval tv = { 1, 0 };
+    if (!buf) return -1;
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), k = 0, done = 0, intr = 0;
-    if (fd < 0) return -1;
+    if (fd < 0) { free(buf); return -1; }
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     if (send(fd, &req, req.h.nlmsg_len, 0) != (ssize_t)req.h.nlmsg_len) done = 1, k = -1;
     while (!done) {
-        ssize_t got = recv(fd, buf, sizeof(buf), 0);
+        ssize_t got = recv(fd, buf, RT_BUF, 0);
         int left = (int)got;
         if (got <= 0) { k = -1; break; }
         for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
@@ -3200,41 +3385,51 @@ static int rt_dump(int fam, void (*each)(const struct rt *, void *), void *arg)
         }
     }
     close(fd);
+    free(buf);
     return k >= 0 && intr ? RT_DUMP_INTR : k;
 }
 
-struct rt_match { const unsigned char *a; int bits, oif, type, best, dev; };
+struct rt_match { const unsigned char *a; int bits, oif, type, best, dev, all; };
 
+/* Of the routes of type TYPE (any when 0) that hold the address: the
+ * longest prefix out of interface OIF (any when < 0) in BEST, its
+ * interface in DEV, and the longest out of any interface in ALL. */
 static void rt_match(const struct rt *e, void *arg)
 {
     struct rt_match *q = arg;
     int full = e->len / 8, rem = e->len % 8;
-    if ((q->oif >= 0 && e->oif != q->oif) || (q->type && e->type != q->type) || e->len > q->bits || e->len <= q->best)
-        return;
+    if ((q->type && e->type != q->type) || e->len > q->bits || (e->len <= q->best && e->len <= q->all)) return;
     if (memcmp(q->a, e->dst, full) || (rem && ((q->a[full] ^ e->dst[full]) & (0xff << (8 - rem)) & 0xff))) return;
-    q->best = e->len;
-    q->dev = e->oif;
+    if (e->len > q->all) q->all = e->len;
+    if ((q->oif < 0 || e->oif == q->oif) && e->len > q->best) {
+        q->best = e->len;
+        q->dev = e->oif;
+    }
 }
 
 /* The longest prefix among the routes that hold SA, out of interface OIF
- * (any when < 0) and of type TYPE (any when 0); its interface in *DEV.
- * -1 if none, or if every dump was interrupted (read up to 3 times: a
- * partial one could miss the longer prefix and name the wrong interface). */
-static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev)
+ * (any when < 0) and of type TYPE (any when 0); its interface in *DEV, and
+ * in *ALL (when not NULL) the longest out of any interface, from the same
+ * dump (two dumps could each see different tables). -1 if none, or if
+ * every dump was interrupted (read up to 3 times: a partial one could miss
+ * the longer prefix and name the wrong interface). */
+static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev, int *all)
 {
     struct rt_match q = {
         sa->sa_family == AF_INET ? (const unsigned char *)&((const struct sockaddr_in *)sa)->sin_addr
         : sa->sa_family == AF_INET6 ? (const unsigned char *)&((const struct sockaddr_in6 *)sa)->sin6_addr
         : NULL,
-        sa->sa_family == AF_INET ? 32 : 128, oif, type, -1, -1 };
+        sa->sa_family == AF_INET ? 32 : 128, oif, type, -1, -1, -1 };
+    if (all) *all = -1;
     if (!q.a) return -1;
     int k = RT_DUMP_INTR;
     for (int i = 0; i < 3 && k == RT_DUMP_INTR; i++) {
-        q.best = q.dev = -1;
+        q.best = q.dev = q.all = -1;
         k = rt_dump(sa->sa_family, rt_match, &q);
     }
     if (k < 0) return -1;
     if (q.best >= 0) *dev = q.dev;
+    if (all) *all = q.all;
     return q.best;
 }
 
@@ -3246,7 +3441,7 @@ int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int
         if (!real) real = (int (*)(int, const struct sockaddr *, int *))ucx_sym("libucs", __func__);
         return real ? real(if_index, sa_remote, netmask_len_p) : 0;
     }
-    len = rt_len(sa_remote, if_index, 0, &dev);
+    len = rt_len(sa_remote, if_index, 0, &dev, NULL);
     if (netmask_len_p) *netmask_len_p = len;
     return len > -1;
 }
@@ -3259,8 +3454,77 @@ int ucs_netlink_is_best_route(int if_index, const struct sockaddr *sa_remote)
         if (!real) real = (int (*)(int, const struct sockaddr *))ucx_sym("libucs", __func__);
         return real ? real(if_index, sa_remote) : 0;
     }
-    len = rt_len(sa_remote, if_index, 0, &dev);
-    return len > -1 && rt_len(sa_remote, -1, 0, &dev) == len;
+    int all;
+    len = rt_len(sa_remote, if_index, 0, &dev, &all);
+    return len > -1 && all == len;
+}
+
+/* UCX 1.23: ROUTE_CHECK 1 (UCS_NETLINK_ROUTE_CHECK_RELAXED) accepts any
+ * route to SA_REMOTE out of IF_INDEX but a default one; otherwise, and for
+ * a default route, only the longest prefix among every interface's. */
+int ucs_netlink_route_matches(int if_index, const struct sockaddr *sa_remote, int route_check)
+{
+    static int (*real)(int, const struct sockaddr *, int);
+    int len, dev;
+    if (!kernel_routes()) {
+        if (!real) real = (int (*)(int, const struct sockaddr *, int))ucx_sym("libucs", __func__);
+        return real ? real(if_index, sa_remote, route_check) : 0;
+    }
+    int all;
+    len = rt_len(sa_remote, if_index, 0, &dev, &all);
+    if (len < 0) return 0;
+    if (route_check == 1 && len > 0) return 1;
+    return all == len;
+}
+
+struct rt_list { int oif, n, cap; struct rt *v; };
+
+static void rt_keep(const struct rt *e, void *arg)
+{
+    struct rt_list *l = arg;
+    if (e->oif != l->oif || l->n < 0) return;
+    if (l->n == l->cap) {
+        struct rt *v = realloc(l->v, (size_t)(l->cap ? l->cap * 2 : 16) * sizeof(*v));
+        if (!v) { l->n = -1; return; }
+        l->v = v, l->cap = l->cap ? l->cap * 2 : 16;
+    }
+    l->v[l->n++] = *e;
+}
+
+/* UCX 1.23: CB for each route out of IF_INDEX, IPv4 then IPv6, from every
+ * table: with its destination (the family's zero address for a default
+ * route), prefix length and type. Read in full first (up to 3 times, as
+ * rt_len): an interrupted or failed dump calls CB for no route. */
+void ucs_netlink_foreach_route(int if_index, void (*cb)(const struct sockaddr *, unsigned, uint8_t, void *),
+                               void *arg)
+{
+    static void (*real)(int, void (*)(const struct sockaddr *, unsigned, uint8_t, void *), void *);
+    if (!kernel_routes()) {
+        if (!real)
+            real = (void (*)(int, void (*)(const struct sockaddr *, unsigned, uint8_t, void *), void *))ucx_sym(
+                "libucs", __func__);
+        if (real) real(if_index, cb, arg);
+        return;
+    }
+    struct rt_list l = { if_index, 0, 0, NULL };
+    static const int fams[] = { AF_INET, AF_INET6 };
+    for (int f = 0; f < 2 && l.n >= 0; f++) {
+        int start = l.n, k = RT_DUMP_INTR;
+        for (int i = 0; i < 3 && k == RT_DUMP_INTR; i++) {
+            l.n = start;
+            k = rt_dump(fams[f], rt_keep, &l);
+        }
+        if (k < 0) l.n = -1;
+    }
+    for (int i = 0; i < l.n; i++) {
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
+        ss.ss_family = (sa_family_t)l.v[i].family;
+        if (l.v[i].family == AF_INET) memcpy(&((struct sockaddr_in *)&ss)->sin_addr, l.v[i].dst, 4);
+        else memcpy(&((struct sockaddr_in6 *)&ss)->sin6_addr, l.v[i].dst, 16);
+        cb((const struct sockaddr *)&ss, (unsigned)l.v[i].len, (uint8_t)l.v[i].type, arg);
+    }
+    free(l.v);
 }
 
 int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
@@ -3271,7 +3535,7 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
         if (!real) real = (int (*)(const struct sockaddr *))ucx_sym("libucs", __func__);
         return real ? real(sa_remote) : -1;
     }
-    return rt_len(sa_remote, -1, RTN_LOCAL, &dev) > -1 ? dev : -1;
+    return rt_len(sa_remote, -1, RTN_LOCAL, &dev, NULL) > -1 ? dev : -1;
 }
 
 /* ── Wrappers ─────────────────────────────────────────────────────────── */
@@ -3391,7 +3655,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         if (i >= 0) PUSH(maps, ((struct map){ .va = va, .size = size, .offset = off, .imp = i }));
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
         else {
-            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off }));
+            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off, .host = host_marked(h) }));
             for (int j = 0; j < n_exps; j++) if (exps[j].h == h && !exps[j].id) { exps[j].id = xreg_id(va, 0); exps[j].h = 0; }
             for (int j = 0; j < n_fexps; j++) if (fexps[j].h == h && !fexps[j].id) { fexps[j].id = xreg_id(va, 0); fexps[j].h = 0; }
         }
@@ -3448,6 +3712,8 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
     for (int j = n_fexps - 1; i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
+    /* The HOST mark stays (see hostcs): this may be one of several
+     * references (cuMemRetainAllocationHandle), and they are not counted. */
     CUresult r = REAL(r_release, "cuMemRelease")(h);
     pthread_mutex_unlock(&mu);
     return r;
@@ -3579,10 +3845,25 @@ static CUmemAllocationProp valloc_prop(CUdevice dev)
     return p;
 }
 
-static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
+/* Whether code at addr is UCX's own (libucs, libuct and its modules,
+ * libucp, libucm; any copy, e.g. NIXL's bundled libuct-<hash>.so). */
+static int ucx_code(void *addr)
+{
+    Dl_info di;
+    if (!addr || !dladdr(addr, &di) || !di.dli_fname) return 0;
+    const char *b = strrchr(di.dli_fname, '/');
+    b = b ? b + 1 : di.dli_fname;
+    return !strncmp(b, "libuc", 5) && strchr("stpm", b[5]) && (b[6] == '-' || b[6] == '.' || b[6] == '_');
+}
+
+/* UCX's own GPU memory (its rc_gda channel pools, staging buffers) stays
+ * cuMemAlloc memory: UCX sets CU_POINTER_ATTRIBUTE_SYNC_MEMOPS on it, which
+ * cuMem allocations do not support, and UCX frees it when it is released
+ * (nvsnap_ucx.c, "release"), so nothing of it is left to save. */
+static CUresult w_alloc_at(CUdeviceptr *dptr, size_t size, void *caller)
 {
     CUdevice dev;
-    if (size < VMM_MIN || CU(cuCtxGetDevice, &dev) != CUDA_SUCCESS)
+    if (size < VMM_MIN || ucx_code(caller) || CU(cuCtxGetDevice, &dev) != CUDA_SUCCESS)
         return REAL(r_alloc, "cuMemAlloc_v2")(dptr, size);
     CUmemAllocationProp p = valloc_prop(dev);
     size_t gran = 0;
@@ -3613,6 +3894,11 @@ free_va:
 free_h:
     REAL(r_release, "cuMemRelease")(h);
     return r;
+}
+
+static CUresult w_alloc(CUdeviceptr *dptr, size_t size)
+{
+    return w_alloc_at(dptr, size, __builtin_return_address(0));
 }
 
 /* On Grace (driver 610) the checkpoint of a TP worker fails (OUT_OF_MEMORY)
@@ -3897,25 +4183,30 @@ static CUresult valloc_load(struct valloc *v)
  * (cuMemRetainAllocationHandle) is left to the driver: a reference the app
  * still holds would keep the old memory past "release", and handle
  * references are not counted here. */
-static int xd_eligible(int k)
+/* NULL when lmaps[k] is eligible, else why not (the "left to driver" line's names). */
+static const char *xd_why_not(int k)
 {
     const struct lmap *l = &lmaps[k];
-    if (l->off) return 0;
+    if (l->off) return "offset";
     for (int j = 0; j < n_lmaps; j++)
-        if (j != k && lmaps[j].h == l->h) return 0;
+        if (j != k && lmaps[j].h == l->h) return "multi";
     for (int j = 0; j < n_vallocs; j++)
-        if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return 0;
+        if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return "valloc";
     for (int x = 0; x < n_xregs; x++)
-        if (xregs[x].va == l->va && !xregs[x].h) return 1;  /* shared */
+        if (xregs[x].va == l->va && !xregs[x].h) return NULL;  /* shared */
     for (int j = 0; j < n_retained; j++)
-        if (retained[j] == l->h) return 0;
-    return 1;
+        if (retained[j] == l->h) return "retained";
+    return NULL;
 }
+
+static int xd_eligible(int k) { return !xd_why_not(k); }
 
 /* "release": save and free them (mu held). */
 static CUresult xdrop_save_all(int *nx, size_t *nb)
 {
     CUresult r = CUDA_SUCCESS;
+    xd_left_host = xd_left_numa = 0;
+    xd_left_host_b = xd_left_numa_b = 0;
     for (int k = 0; r == CUDA_SUCCESS && k < n_lmaps; k++) {
         if (!xd_eligible(k)) continue;
         struct lmap *l = &lmaps[k];
@@ -3925,13 +4216,17 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         x.size = l->size;
         x.old = l->h;
         x.app_rel = l->app_rel;
+        x.host = l->host;
         CUmemGenericAllocationHandle rh;  /* the app's handle may be released */
         if ((r = CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)l->va)) != CUDA_SUCCESS) break;
         r = CU(cuMemGetAllocationPropertiesFromHandle, &x.prop, rh);
         REAL(r_release, "cuMemRelease")(rh);
         if (r != CUDA_SUCCESS) break;
         int host = x.prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA;
-        if (x.prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE && !host) continue;
+        if (x.prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE && !host) {
+            xd_left_host++, xd_left_host_b += l->size;
+            continue;
+        }
         int ndev = 0;
         CU(cuDeviceGetCount, &ndev);
         x.sv.dev = host ? -1 : x.prop.location.id;
@@ -3947,7 +4242,10 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
             unsigned long long f = CU_MEM_ACCESS_FLAGS_PROT_NONE;
             if (CU(cuMemGetAccess, &f, &x.prop.location, l->va) == CUDA_SUCCESS && f != CU_MEM_ACCESS_FLAGS_PROT_NONE)
                 x.acc[x.na++] = (CUmemAccessDesc){ x.prop.location, (CUmemAccess_flags)f };
-            if (x.sv.dev < 0) continue;
+            if (x.sv.dev < 0) {
+                xd_left_numa++, xd_left_numa_b += l->size;
+                continue;
+            }
         }
         if (host) {
             int dn = dev_numa(x.sv.dev);
@@ -3967,6 +4265,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         if (dev < 0) { r = CUDA_ERROR_INVALID_CONTEXT; break; }
         r = valloc_save(&x.sv);
         pop_ctx(dev);
+        if (x.sv.dropped && x.sv.h) host_mark(x.sv.h, 0);  /* released: x.host keeps it */
         if (r != CUDA_SUCCESS && !x.sv.dropped) break;
         PUSH(xdrops, x);  /* dropped, also when its handle's release failed: "load" maps it again */
         (*nx)++;
@@ -4012,6 +4311,23 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             p.requestedHandleTypes &= ~CU_MEM_HANDLE_TYPE_FABRIC;  /* see "IMEX channel" */
             r = REAL(r_mem_create, "cuMemCreate")(&nh, x->size, &p, 0);
         }
+        if (r == CUDA_ERROR_INVALID_VALUE && p.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA && x->host) {
+            /* The driver reports an allocation created at
+             * CU_MEM_LOCATION_TYPE_HOST as HOST_NUMA (node 0 on 610), and
+             * those properties create nothing: create it at HOST again.
+             * Only such a one: one created at HOST_NUMA node N is created
+             * there or not at all (the error names the node), never moved
+             * to another node silently. */
+            CUmemAllocationProp hp = p;
+            hp.location.type = CU_MEM_LOCATION_TYPE_HOST;
+            hp.location.id = 0;
+            if ((r = REAL(r_mem_create, "cuMemCreate")(&nh, x->size, &hp, 0)) == CUDA_SUCCESS) {
+                logf_("shared host allocation %#llx+%zu: HOST_NUMA node %d does not create it; created at HOST",
+                      (unsigned long long)x->va, x->size, p.location.id);
+                x->prop = p = hp;
+                x->numa = -1;
+            }
+        }
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
             mapped = 1;
@@ -4047,11 +4363,15 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             for (int a = 0, o = 0; a < x->na && o < (int)sizeof(accs) - 12; a++)
                 o += snprintf(accs + o, sizeof(accs) - o, "%s%d:%d/%d", a ? "," : "", (int)x->acc[a].location.type,
                               x->acc[a].location.id, (int)x->acc[a].flags);
-            snprintf(reply, n, "err load shared allocation %#llx+%zu (%s on device %d, handle types %#x, access [%s]): %s",
-                     (unsigned long long)x->va, x->size, step, p.location.id, (unsigned)p.requestedHandleTypes, accs, errstr(r));
+            snprintf(reply, n, "err load shared allocation %#llx+%zu (%s on %s %d, handle types %#x, access [%s]): %s",
+                     (unsigned long long)x->va, x->size, step,
+                     p.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA ? "host NUMA node"
+                     : p.location.type == CU_MEM_LOCATION_TYPE_HOST ? "host" : "device",
+                     p.location.id, (unsigned)p.requestedHandleTypes, accs, errstr(r));
             break;
         }
         x->nh = nh;
+        host_mark(nh, x->host);  /* a remap of it is still one created at HOST */
         for (int l = 0; l < n_lmaps; l++)  /* by VA: unambiguous */
             if (lmaps[l].va == x->va && lmaps[l].size == x->size) {
                 lmaps[l].h = nh;
@@ -4279,6 +4599,7 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
     for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
+    host_mark(*h, p->location.type == CU_MEM_LOCATION_TYPE_HOST);
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;
@@ -4746,7 +5067,9 @@ EXPORT(CUresult, cuMemImportFromShareableHandle, w_import, (CUmemGenericAllocati
 EXPORT(CUresult, cuMemExportToShareableHandle, w_export, (void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType t, unsigned long long f), (sh, h, t, f))
 EXPORT(CUresult, cuMemRetainAllocationHandle, w_retain, (CUmemGenericAllocationHandle *h, void *a), (h, a))
 EXPORT(CUresult, cuMemGetAllocationPropertiesFromHandle, w_props, (CUmemAllocationProp *p, CUmemGenericAllocationHandle h), (p, h))
-EXPORT(CUresult, cuMemAlloc_v2, w_alloc, (CUdeviceptr *p, size_t s), (p, s))
+/* Its own caller: UCX links libcuda and calls this one (see w_alloc_at). */
+CUresult cuMemAlloc_v2_export(CUdeviceptr *p, size_t s) __asm__("cuMemAlloc_v2") __attribute__((visibility("default")));
+CUresult cuMemAlloc_v2_export(CUdeviceptr *p, size_t s) { return w_alloc_at(p, s, __builtin_return_address(0)); }
 EXPORT(CUresult, cuMemFree_v2, w_free, (CUdeviceptr p), (p))
 EXPORT(CUresult, cuIpcGetMemHandle, w_ipc_get, (CUipcMemHandle *h, CUdeviceptr p), (h, p))
 EXPORT(CUresult, cuIpcOpenMemHandle_v2, w_ipc_open, (CUdeviceptr *p, CUipcMemHandle h, unsigned f), (p, h, f))
@@ -4767,6 +5090,9 @@ EXPORT(CUresult, cuCtxEnablePeerAccess, w_peer_on, (CUcontext c, unsigned f), (c
 EXPORT(CUresult, cuCtxDisablePeerAccess, w_peer_off, (CUcontext c), (c))
 EXPORT(CUresult, cuGetProcAddress_v2, w_gpa2, (const char *s, void **p, int v, cuuint64_t f, CUdriverProcAddressQueryResult *q), (s, p, v, f, q))
 
+static void *nccl_sym(void *handle, const char *name, void *real);
+static void nccl_miss(void *handle, const char *name);
+
 /* glibc resolves RTLD_NEXT relative to the object that calls its dlsym, so
  * that lookup is a tail call (-O2; musttail where the compiler has it): our
  * caller's, not ours. A library after this one asking for the next
@@ -4780,8 +5106,194 @@ void *dlsym(void *handle, const char *name)
         void *real = next(handle, name);
         return real ? wrapper_for(name, real, 0, 0) : NULL;
     }
+    /* NCCL's plugin tables, and the DEVX functions its DOCA layer looks up
+     * in libmlx5 (nvsnap_rdma_users.c). Only from a handle: the default
+     * scope is the caller's. */
+    if (handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
+        (!strncmp(name, "nccl", 4) || !strncmp(name, "mlx5dv_devx_obj_", 16))) {
+        void *real = next(handle, name);
+        if (!real) nccl_miss(handle, name);
+        return real ? nccl_sym(handle, name, real) : NULL;
+    }
 #if __has_attribute(musttail)
     __attribute__((musttail))
 #endif
     return next(handle, name);
 }
+
+/* ── NCCL's verbs library, for an NCCL without NCCL_IBVERBS_LIB ────────
+ * NCCL reads NCCL_IBVERBS_LIB from 2.30.7 (src/misc/ibvsymbols.cc); an
+ * older one dlopens "libibverbs.so", then "libibverbs.so.1", and its RDMA
+ * devices stay outside libnvsnap_ibv, so "quiesce" refuses the capture.
+ * With the variable naming libnvsnap_ibv.so (the webhook's
+ * webhook.gpushareIBV), NCCL's own dlopen of either name gets that
+ * library, as a newer NCCL would load it.
+ *
+ * Only NCCL's: the dlopen comes from code in an object that defines
+ * ncclGetVersion. libnvsnap_ibv exports only the verbs NCCL looks up, at
+ * the versions NCCL asks for (nvsnap_ibv.map); another user (PyTorch's
+ * TensorPipe looks up ibv_create_srq) would lose its RDMA, and the
+ * library's own dlopen of the real verbs would get itself back. Only a
+ * local load: a global one would hand its verbs to every library loaded
+ * after it (UCX). A library that links libibverbs (DT_NEEDED: UCX's
+ * libuct_ib, an NCCL net plugin) is loaded by ld.so, not by dlopen, and
+ * keeps the real verbs; its devices are its own files.
+ *
+ * Fails open: when the library cannot be loaded, the call goes on as NCCL
+ * made it, and NCCL gets the system's verbs ("quiesce" refuses, as
+ * without this). Takes no state lock (mu) and makes no driver call. */
+typedef void *(*dlopen_fn)(const char *, int);
+static dlopen_fn glibc_dlopen_fn, next_dlopen_fn;
+
+/* glibc's dlopen, for this library's own loads and lookups: a dlopen
+ * interposer after this library does not see them. */
+static dlopen_fn glibc_dlopen(void)
+{
+    dlopen_fn f = __atomic_load_n(&glibc_dlopen_fn, __ATOMIC_ACQUIRE);
+    if (f) return f;
+    f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.34");
+    if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.2.5");  /* x86_64 */
+    if (!f) f = (dlopen_fn)dlvsym(RTLD_NEXT, "dlopen", "GLIBC_2.17");   /* aarch64 */
+    dlsym_fn d = f ? NULL : real_dlsym();
+    if (d) f = (dlopen_fn)d(RTLD_NEXT, "dlopen");
+    if (f) __atomic_store_n(&glibc_dlopen_fn, f, __ATOMIC_RELEASE);
+    return f;
+}
+
+/* The next dlopen after this library, for the calls it hands on: looked up
+ * unversioned, as the program's own call was bound, so a preload after this
+ * one that hooks dlopen without a version still gets every call (dlvsym's
+ * GLIBC_2.34 skips such a definition and goes straight to glibc's).
+ * noinline: dlopen below must make no indirect call but its tail call. */
+static __attribute__((noinline)) dlopen_fn next_dlopen(void)
+{
+    dlopen_fn f = __atomic_load_n(&next_dlopen_fn, __ATOMIC_ACQUIRE);
+    if (f) return f;
+    dlsym_fn d = real_dlsym();
+    f = d ? (dlopen_fn)d(RTLD_NEXT, "dlopen") : NULL;
+    if (!f) f = glibc_dlopen();
+    if (f) __atomic_store_n(&next_dlopen_fn, f, __ATOMIC_RELEASE);
+    return f;
+}
+
+/* A dlopen handle for the object with the code at addr, if that object
+ * defines ncclGetVersion itself (not only through a library it links);
+ * NULL otherwise. Release it with dlclose. The handle comes from dlopen
+ * (RTLD_NOLOAD; the main program's from dlopen(NULL)), never the object's
+ * link_map: ld.so builds no search list for one it loaded at startup
+ * (DT_NEEDED), and dlsym on that link_map crashes. */
+static void *nccl_object(const void *addr)
+{
+    Dl_info ci, si;
+    struct link_map *lm = NULL;
+    dlopen_fn g = glibc_dlopen();
+    if (!g || !dladdr1(addr, &ci, (void **)&lm, RTLD_DL_LINKMAP) || !lm) return NULL;
+    void *h = g(lm->l_name && *lm->l_name ? lm->l_name : NULL, RTLD_LAZY | RTLD_NOLOAD);
+    if (!h) return NULL;
+    void *s = real_dlsym()(h, "ncclGetVersion");
+    if (s && dladdr(s, &si) && si.dli_fbase == ci.dli_fbase) return h;
+    dlclose(h);
+    return NULL;
+}
+
+/* The library name as the object h would load it: from h's own search path
+ * first (DT_RPATH, LD_LIBRARY_PATH, DT_RUNPATH, in the order ld.so searches
+ * them; dlinfo lists them), then from the cache and the system directories,
+ * as any caller. A plain dlopen here searches this library's path and can
+ * load another copy: the distro's verbs over NCCL's private one. */
+static void *load_as(void *h, const char *name)
+{
+    dlopen_fn g = glibc_dlopen();
+    if (!g) return NULL;
+    Dl_serinfo sz;
+    if (!strchr(name, '/') && !dlinfo(h, RTLD_DI_SERINFOSIZE, &sz) && sz.dls_size >= sizeof(Dl_serinfo)) {
+        Dl_serinfo *si = malloc(sz.dls_size);
+        if (si) {
+            si->dls_size = sz.dls_size;
+            si->dls_cnt = sz.dls_cnt;
+            if (!dlinfo(h, RTLD_DI_SERINFO, si))
+                for (unsigned i = 0; i < si->dls_cnt; i++) {
+                    char p[4096];
+                    if (si->dls_serpath[i].dls_flags & LA_SER_DEFAULT) continue;  /* after the cache */
+                    if (snprintf(p, sizeof(p), "%s/%s", si->dls_serpath[i].dls_name, name) >= (int)sizeof(p) ||
+                        access(p, F_OK))
+                        continue;
+                    void *r = g(p, RTLD_NOW | RTLD_LOCAL);
+                    if (r) { free(si); return r; }  /* else on, as ld.so skips a file it cannot load */
+                }
+            free(si);
+        }
+    }
+    return g(name, RTLD_NOW | RTLD_LOCAL);
+}
+
+/* libnvsnap_ibv for NCCL's dlopen of the system's verbs (file, mode), from
+ * code at caller; NULL to leave the call as it was. */
+static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, const void *caller)
+{
+    if (!file || (strcmp(file, "libibverbs.so") && strcmp(file, "libibverbs.so.1")) ||
+        (mode & (RTLD_NOLOAD | RTLD_GLOBAL)))
+        return NULL;
+    /* A path only (the webhook sets one): a bare name would be searched
+     * from this library's RUNPATH, not NCCL's, and could load another file. */
+    const char *lib = getenv("NCCL_IBVERBS_LIB"), *base = lib ? strrchr(lib, '/') : NULL;
+    if (!base || strcmp(base + 1, "libnvsnap_ibv.so")) return NULL;
+    void *nccl = nccl_object(caller);
+    dlopen_fn next = next_dlopen(), g = glibc_dlopen();
+    if (!nccl || !next || !g) {
+        if (nccl) dlclose(nccl);
+        return NULL;
+    }
+    /* libnvsnap_ibv loads the real verbs by name from its own search path
+     * (no RUNPATH; nvsnap_ibv.c load_real). Load the copy NCCL would have
+     * loaded first: a loaded soname is matched before any path is searched,
+     * so libnvsnap_ibv gets it; kept for libnvsnap_ibv when it loads,
+     * released when it does not, so NCCL's own call then finds what it
+     * would have. */
+    const char *real = getenv("NVSNAP_IBV_REAL_LIB");
+    if (!real || !*real) real = "libibverbs.so.1";
+    void *backend = load_as(nccl, real);
+    const char *err = backend ? NULL : dlerror();
+    if (!backend) {
+        logf_("NCCL's dlopen of %s: %s cannot load the real verbs (%s); NCCL keeps the system's verbs", file, lib,
+              err ? err : "?");
+        dlclose(nccl);
+        return NULL;
+    }
+    dlclose(nccl);
+    /* What libnvsnap_ibv's own dlopen of that name will get (its search
+     * path is this library's): if not the copy NCCL's path found, it would
+     * wrap other verbs than NCCL would have used. */
+    void *same = g(real, RTLD_LAZY | RTLD_NOLOAD);
+    if (same) dlclose(same);
+    if (same != backend) {
+        logf_("NCCL's dlopen of %s: %s cannot load the real verbs NCCL's search path finds (%s); NCCL keeps the "
+              "system's verbs", file, lib, real);
+        dlclose(backend);
+        return NULL;
+    }
+    void *h = next(lib, mode);
+    if (h) {
+        logf_("NCCL's dlopen of %s: loaded %s (NCCL_IBVERBS_LIB)", file, lib);
+        return h;
+    }
+    logf_("NCCL's dlopen of %s: cannot load %s (%s); NCCL keeps the system's verbs", file, lib, dlerror());
+    dlclose(backend);
+    return NULL;
+}
+
+/* glibc's dlopen searches the caller's RUNPATH and namespace, so the call
+ * it is left to is a tail call (as dlsym above): the caller's, not ours. */
+void *dlopen(const char *file, int mode)
+{
+    void *h = ibv_redirect(file, mode, __builtin_return_address(0));
+    if (h) return h;
+#if __has_attribute(musttail)
+    __attribute__((musttail))
+#endif
+    return next_dlopen()(file, mode);
+}
+
+/* What holds RDMA outside libnvsnap_ibv, and NCCL's GIN and net plugins
+ * (one translation unit with this file). */
+#include "nvsnap_rdma_users.c"

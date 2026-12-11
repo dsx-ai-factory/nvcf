@@ -37,6 +37,51 @@ import (
 
 const openBaoTestCertPEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 
+func TestRootTokenRejectsEmptyAndMalformedSecretPayloads(t *testing.T) {
+	for _, tc := range []struct{ name, payload, want string }{
+		{"empty", "", "empty root token retrieved"},
+		{"invalid base64", "!", "failed to decode root token"},
+		{"empty decoded token", "IA==", "empty root token after decoding"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\nprintf '%s' '"+tc.payload+"'\n"), 0o700))
+			client := NewClient(&Config{OpenBaoSecretName: "fixture", OpenBaoNamespace: "fixture"}, nil)
+			got, err := client.getOpenBaoRootToken()
+			require.ErrorContains(t, err, tc.want)
+			assert.Empty(t, got)
+		})
+	}
+}
+
+func TestPKIReaderDefaultsNilContextAndRejectsMalformedStatus(t *testing.T) {
+	calls := 0
+	got, err := readPKICertificatePEM(nil, 1, 0, func(ctx context.Context) (pkiCertificateHTTPResponse, error) {
+		calls++
+		require.NotNil(t, ctx)
+		return pkiCertificateHTTPResponse{StatusCode: 200, Body: openBaoTestCertPEM}, nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, openBaoTestCertPEM, got)
+	assert.Equal(t, 1, calls)
+	_, err = pkiCertificateHTTPResponseFromOutput(curlHTTPStatusMarker + "invalid")
+	require.ErrorContains(t, err, "parse OpenBao PKI HTTP status")
+}
+
+func TestKubectlOutputRetainsBodyBeforeDeletionAndMetadataOnly(t *testing.T) {
+	client := NewClient(&Config{}, nil)
+	assert.Equal(t, `{"fixture":true}`, client.filterKubectlOutput(`{"fixture":true}pod "fixture" deleted`))
+	marker := curlHTTPStatusMarker + "200"
+	assert.Equal(t, marker, client.filterKubectlOutput("pod \"fixture\" deleted\n"+marker))
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\nprintf '%s' '{\"fixture\":true}'\n"), 0o700))
+	got, err := client.executeKubectlRun(nil, "fixture", []string{"echo", "fixture"})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"fixture":true}`, got)
+}
+
 func TestRootCAPEMFromOpenBaoResponseAcceptsJSONCertificate(t *testing.T) {
 	body, err := json.Marshal(map[string]any{
 		"data": map[string]string{"certificate": openBaoTestCertPEM},
@@ -683,5 +728,94 @@ func TestGenerateUserJWTTokenWithSubjectHandlesResponses(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(argList[payloadIndex]), &payload))
 			assert.Equal(t, subject, payload["sub"])
 		})
+	}
+}
+
+func TestTokenGenerationUsesOnlyKubectlFixtures(t *testing.T) {
+	// The fixture must never consume a mounted production service-account token.
+	_, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount/token")
+	if err == nil {
+		t.Skip("token generation reads a fixed service-account path; do not read a runner-mounted credential")
+	}
+	require.ErrorIs(t, err, os.ErrNotExist)
+	for _, mode := range []string{"admin root", "admin jwt", "user jwt", "secret failure", "auth failure", "sign failure"} {
+		t.Run(mode, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			token := "fixture-jwt"
+			if mode == "admin root" {
+				token = "s.fixture"
+			}
+			script := "#!/bin/sh\ncase \"$*\" in\n*'get secret'*) "
+			if mode == "secret failure" {
+				script += "exit 7"
+			} else {
+				script += "printf '%s' '" + base64.StdEncoding.EncodeToString([]byte(token)) + "'"
+			}
+			script += ";;\n*openbao-auth*) "
+			if mode == "auth failure" {
+				script += "exit 7"
+			} else {
+				script += "printf '%s' '{\"auth\":{\"client_token\":\"s.fixture\"}}'"
+			}
+			script += ";;\n*) "
+			if mode == "sign failure" {
+				script += "exit 7"
+			} else {
+				script += "printf '%s' '{\"data\":{\"token\":\"signed-fixture\"}}'"
+			}
+			script += ";;\nesac\n"
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "kubectl"), []byte(script), 0700))
+			c := NewClient(&Config{Debug: true, OpenBaoURL: "http://fixture.invalid", OpenBaoSecretName: "fixture"}, nil)
+			var got string
+			var expiry time.Time
+			if mode == "user jwt" {
+				got, expiry, err = c.GenerateUserToken(context.Background(), "fixture-user")
+			} else {
+				got, expiry, err = c.GenerateAdminToken(context.Background())
+			}
+			if strings.Contains(mode, "failure") {
+				require.Error(t, err)
+				require.Empty(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "signed-fixture", got)
+				require.WithinDuration(t, time.Now().Add(24*time.Hour), expiry, 5*time.Second)
+			}
+			if mode == "secret failure" || mode == "auth failure" || mode == "sign failure" {
+				_, _, err = c.GenerateUserToken(context.Background(), "fixture-user")
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestReadPKICertificateRetryBoundaries(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, kind := range []string{"missing status", "http error", "bad json", "no attempts"} {
+		calls := 0
+		read := func(context.Context) (pkiCertificateHTTPResponse, error) {
+			calls++
+			switch kind {
+			case "missing status":
+				return pkiCertificateHTTPResponse{}, errPKICertificateHTTPStatusMissing
+			case "http error":
+				return pkiCertificateHTTPResponse{StatusCode: 503, Body: `{"errors":["unavailable"]}`}, nil
+			default:
+				return pkiCertificateHTTPResponse{StatusCode: 200, Body: "{"}, nil
+			}
+		}
+		attempts := 2
+		if kind == "no attempts" {
+			attempts = 0
+		}
+		_, err := readPKICertificatePEM(cancelled, attempts, time.Hour, read)
+		require.Error(t, err)
+		if attempts > 0 {
+			require.Equal(t, 1, calls)
+		} else {
+			require.Zero(t, calls)
+		}
 	}
 }

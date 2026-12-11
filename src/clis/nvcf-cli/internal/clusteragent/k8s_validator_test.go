@@ -25,6 +25,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -41,7 +42,76 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
+
+func TestDeploymentValidationPreservesBackendAndRequestListErrors(t *testing.T) {
+	for _, resource := range []string{"nvcfbackends", "icmsrequests"} {
+		t.Run(resource, func(t *testing.T) {
+			v := newFakeValidator(nil, []runtime.Object{validatorBackend("system", "Healthy", 0, 0)}, nil)
+			cause := errors.New("fixture list failure")
+			calls := 0
+			v.dc.(*dynamicfake.FakeDynamicClient).PrependReactor("list", resource, func(k8stesting.Action) (bool, runtime.Object, error) { calls++; return true, nil, cause })
+			got, err := v.ValidateDeployment(context.Background(), "function", "version", ValidateOptions{BackendNS: testBackendNS})
+			if got != nil || !errors.Is(err, cause) {
+				t.Fatalf("validation = %v, error = %v, want wrapped list failure", got, err)
+			}
+			if calls != 1 {
+				t.Fatalf("injected list calls = %d, want 1", calls)
+			}
+		})
+	}
+}
+
+func TestNVCAReadyReplicasDoNotHideFailedVersionProbe(t *testing.T) {
+	v := newFakeValidator(http.DefaultClient, nil, []runtime.Object{validatorNVCADeploy("system", 1, 1)})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got := v.checkNVCAReachable(ctx, &clusterContext{systemNS: "system"}, ValidateOptions{NVCAURL: "http://probe.example.invalid"})
+	if got.Status != CheckFailed || !strings.Contains(got.Message, "GET /version failed") || !strings.Contains(got.Message, "context canceled") {
+		t.Fatalf("check = %+v, want cancelled version probe failure", got)
+	}
+}
+
+func TestPodReadinessFailsWhenNoFunctionInstancesExist(t *testing.T) {
+	got := checkPodReadiness(context.Background(), k8sfake.NewSimpleClientset(), nil, "fixture", nil)
+	if got.Status != CheckFailed || got.Message != "no instances running for this function version" {
+		t.Fatalf("check = %+v", got)
+	}
+}
+
+func TestPodSeverityRejectsImagePullAndRepeatedWaiting(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status corev1.ContainerStatus
+		init   bool
+		want   string
+	}{
+		{name: "init pull failure", init: true, status: corev1.ContainerStatus{Name: "init", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull", Message: "fixture denied"}}}, want: "ErrImagePull"},
+		{name: "container pull backoff", status: corev1.ContainerStatus{Name: "worker", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}, want: "ImagePullBackOff"},
+		{name: "last waiting state", status: corev1.ContainerStatus{Name: "worker", RestartCount: podReadinessRestartThreshold, LastTerminationState: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}, want: "last state: CrashLoopBackOff"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{}
+			if tc.init {
+				pod.Status.InitContainerStatuses = []corev1.ContainerStatus{tc.status}
+			} else {
+				pod.Status.ContainerStatuses = []corev1.ContainerStatus{tc.status}
+			}
+			message, severity := podReadinessSeverity(pod)
+			if severity != podSeverityFailed || !strings.Contains(message, tc.want) {
+				t.Fatalf("severity = %v, message = %q, want failed containing %q", severity, message, tc.want)
+			}
+		})
+	}
+}
+
+func TestCleanContainerExitWithoutReadyConditionIsNotExempt(t *testing.T) {
+	container := corev1.ContainerStatus{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{StartedAt: metav1.NewTime(time.Now().Add(-time.Minute)), ExitCode: 0}}}
+	if exitedCleanlyAfterPodReady(corev1.PodStatus{}, container) {
+		t.Fatal("missing Ready condition must not qualify as a clean post-readiness exit")
+	}
+}
 
 func newFakeValidator(httpCli *http.Client, dynObjs, k8sObjs []runtime.Object) *k8sValidator {
 	scheme := runtime.NewScheme()
@@ -714,5 +784,318 @@ func TestValidateDeploymentNotFound(t *testing.T) {
 	)
 	if _, err := v.ValidateDeployment(context.Background(), "missing", "", ValidateOptions{BackendNS: testBackendNS}); err == nil {
 		t.Fatal("expected error for a function with no scheduled request")
+	}
+}
+
+func TestCheckPodReadinessMiniServiceResolutionFailures(t *testing.T) {
+	ctx := context.Background()
+	instance := []Instance{{ID: "inst-a", Type: "MiniService"}}
+
+	tests := []struct {
+		name           string
+		dynamicObjects []runtime.Object
+		k8sObjects     []runtime.Object
+		wantMessage    string
+	}{
+		{
+			name:        "MiniService lookup failure",
+			wantMessage: "pod not found",
+		},
+		{
+			name:        "namespace has wrong type",
+			wantMessage: "spec.namespace",
+		},
+		{
+			name: "namespace missing",
+			dynamicObjects: []runtime.Object{&unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": miniServiceGVR.GroupVersion().String(),
+				"kind":       "MiniService",
+				"metadata":   map[string]interface{}{"name": "inst-a"},
+				"spec":       map[string]interface{}{},
+			}}},
+			wantMessage: "has no spec.namespace",
+		},
+		{
+			name: "utils Pod missing",
+			dynamicObjects: []runtime.Object{&unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": miniServiceGVR.GroupVersion().String(),
+				"kind":       "MiniService",
+				"metadata":   map[string]interface{}{"name": "inst-a"},
+				"spec":       map[string]interface{}{"namespace": "ms-inst-a-ns"},
+			}}},
+			wantMessage: "pod not found",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v := newFakeValidator(nil, tt.dynamicObjects, tt.k8sObjects)
+			if tt.name == "namespace has wrong type" {
+				namespaceValue := interface{}(42)
+				v.dc.(*dynamicfake.FakeDynamicClient).PrependReactor("get", "miniservices", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, &unstructured.Unstructured{Object: map[string]interface{}{
+						"apiVersion": "nvca.nvidia.io/v1alpha1",
+						"kind":       "MiniService",
+						"metadata":   map[string]interface{}{"name": "inst-a"},
+						"spec":       map[string]interface{}{"namespace": namespaceValue},
+					}}, nil
+				})
+			}
+			got := checkPodReadiness(ctx, v.cs, v.dc, testRequestsNS, instance)
+			if got.Status != CheckFailed {
+				t.Fatalf("status = %s, want %s (message: %s)", got.Status, CheckFailed, got.Message)
+			}
+			if !strings.Contains(got.Message, tt.wantMessage) {
+				t.Errorf("message = %q, want it to contain %q", got.Message, tt.wantMessage)
+			}
+		})
+	}
+}
+
+type validatorRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f validatorRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestK8sValidatorAdditionalBranches(t *testing.T) {
+	ctx := context.Background()
+	backend := validatorBackend(testSystemNS, "Degraded", 0, 0)
+	cc := &clusterContext{backend: backend.Object, systemNS: testSystemNS}
+
+	t.Run("constructor and unknown check", func(t *testing.T) {
+		v := newFakeValidator(nil, nil, nil)
+		got := NewK8sValidator(v.cs, v.dc, nil)
+		if _, ok := got.(*k8sValidator); !ok {
+			t.Fatalf("NewK8sValidator returned %T", got)
+		}
+		if res := v.runClusterCheck(ctx, "future-check", cc, ValidateOptions{}); res.Status != CheckSkipped || res.Message != "unknown check" {
+			t.Errorf("unknown check = %+v", res)
+		}
+	})
+
+	t.Run("NVCA API failures", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			objects []runtime.Object
+			reactor string
+			want    string
+		}{
+			{"deployment read failure", nil, "deployments", "failed to read NVCA deployment"},
+			{"HTTP non-2xx", []runtime.Object{validatorNVCADeploy(testSystemNS, 1, 1)}, "", "returned 503"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				v := newFakeValidator(nil, nil, tt.objects)
+				if tt.reactor != "" {
+					v.cs.(*k8sfake.Clientset).PrependReactor("get", tt.reactor, func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("read denied") })
+				}
+				probeURL := "http://probe.invalid"
+				if tt.name == "HTTP non-2xx" {
+					s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path != "/version" {
+							t.Errorf("path = %s", r.URL.Path)
+						}
+						w.WriteHeader(503)
+					}))
+					defer s.Close()
+					v.httpCli = s.Client()
+					probeURL = s.URL
+				}
+				got := v.checkNVCAReachable(ctx, cc, ValidateOptions{NVCAURL: probeURL})
+				if got.Status != CheckFailed || !strings.Contains(got.Message, tt.want) {
+					t.Errorf("check = %+v, want failed containing %q", got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("GPU list failure and zero capacity", func(t *testing.T) {
+		v := newFakeValidator(nil, nil, nil)
+		v.cs.(*k8sfake.Clientset).PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("forbidden") })
+		if got := v.checkGPUCapacity(ctx, cc); got.Status != CheckFailed || !strings.Contains(got.Message, "failed to list nodes") {
+			t.Errorf("list error = %+v", got)
+		}
+		v = newFakeValidator(nil, nil, nil)
+		if got := v.checkGPUCapacity(ctx, cc); got.Status != CheckSkipped {
+			t.Errorf("empty capacity = %+v", got)
+		}
+	})
+
+	t.Run("NATS probes and CR warning", func(t *testing.T) {
+		for _, tt := range []struct {
+			name    string
+			status  int
+			fail    bool
+			want    CheckStatus
+			message string
+		}{{"success", 204, false, CheckPassed, "/livez OK"}, {"non-2xx", 502, false, CheckFailed, "returned 502"}, {"transport", 0, true, CheckFailed, "GET /livez failed"}} {
+			t.Run(tt.name, func(t *testing.T) {
+				cli := &http.Client{Transport: validatorRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path != "/livez" {
+						t.Errorf("path = %s", r.URL.Path)
+					}
+					if tt.fail {
+						return nil, errors.New("offline")
+					}
+					return &http.Response{StatusCode: tt.status, Body: http.NoBody, Header: make(http.Header)}, nil
+				})}
+				v := newFakeValidator(cli, nil, nil)
+				got := v.checkNATSHealth(ctx, cc, ValidateOptions{NVCAURL: "http://probe"})
+				if got.Status != tt.want || !strings.Contains(got.Message, tt.message) {
+					t.Errorf("check = %+v", got)
+				}
+			})
+		}
+		if got := newFakeValidator(nil, nil, nil).checkNATSHealth(ctx, cc, ValidateOptions{}); got.Status != CheckWarning {
+			t.Errorf("CR-derived result = %+v", got)
+		}
+	})
+
+	t.Run("secret list failures and empty results", func(t *testing.T) {
+		for _, check := range []struct {
+			name  string
+			run   func(*k8sValidator) CheckResult
+			empty CheckStatus
+		}{
+			{CheckPullSecret, func(v *k8sValidator) CheckResult { return v.checkPullSecret(ctx, cc) }, CheckWarning},
+			{CheckTLSCert, func(v *k8sValidator) CheckResult { return v.checkTLSCert(ctx, cc) }, CheckSkipped},
+		} {
+			v := newFakeValidator(nil, nil, nil)
+			v.cs.(*k8sfake.Clientset).PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, errors.New("denied") })
+			if got := check.run(v); got.Status != CheckFailed || !strings.Contains(got.Message, "failed to list secrets") {
+				t.Errorf("%s list failure = %+v", check.name, got)
+			}
+			if got := check.run(newFakeValidator(nil, nil, nil)); got.Status != check.empty {
+				t.Errorf("%s empty = %+v", check.name, got)
+			}
+		}
+		v := newFakeValidator(nil, nil, []runtime.Object{&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: testSystemNS, Name: "invalid"}, Type: corev1.SecretTypeTLS, Data: map[string][]byte{corev1.TLSCertKey: []byte("bad")}}})
+		if got := v.checkTLSCert(ctx, cc); got.Status != CheckFailed || !strings.Contains(got.Message, "invalid") {
+			t.Errorf("invalid TLS = %+v", got)
+		}
+	})
+
+	t.Run("HTTP probe errors", func(t *testing.T) {
+		v := newFakeValidator(&http.Client{}, nil, nil)
+		if _, err := v.httpProbe(ctx, "://bad", "/livez"); err == nil {
+			t.Fatal("expected invalid URL error")
+		}
+		v.httpCli = &http.Client{Transport: validatorRoundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })}
+		if _, err := v.httpProbe(ctx, "http://probe", "/livez"); err == nil {
+			t.Fatal("expected transport error")
+		}
+	})
+}
+
+func TestK8sValidatorDeploymentAndValueHelperBranches(t *testing.T) {
+	ctx := context.Background()
+	backend := validatorBackend(testSystemNS, agentStatusHealthy, 8, 1)
+	other := icmsWithInstances(testRequestsNS, "a", "fn", "old", statusCompleted, map[string]string{"x": "Running"})
+	match := icmsWithInstances(testRequestsNS, "b", "fn", "new", statusCompleted, map[string]string{"y": "Running"})
+	for _, tt := range []struct {
+		name, version string
+		objs          []runtime.Object
+		want          string
+	}{
+		{"skip earlier nonmatch", "new", []runtime.Object{backend, other, match}, ""},
+		{"version mismatch", "missing", []runtime.Object{backend, match}, "version missing"},
+		{"no version", "", []runtime.Object{backend}, "function fn"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v := newFakeValidator(nil, tt.objs, nil)
+			_, err := v.ValidateDeployment(ctx, "fn", tt.version, ValidateOptions{BackendNS: testBackendNS})
+			if tt.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("error = %v, want %q", err, tt.want)
+			}
+		})
+	}
+
+	unknown := icmsWithInstances(testRequestsNS, "r", "fn", "v", statusCompleted, nil)
+	unstructured.SetNestedMap(unknown.Object, map[string]interface{}{"i": map[string]interface{}{"id": "i", "type": "Future", "status": "Unknown"}}, "status", "instances")
+	got := checkPodReadiness(ctx, newFakeValidator(nil, nil, nil).cs, nil, testRequestsNS, extractInstances(unknown.Object))
+	if got.Status != CheckFailed || !strings.Contains(got.Message, "unhealthy") {
+		t.Errorf("unknown unhealthy type = %+v", got)
+	}
+	got = checkPodReadiness(ctx, newFakeValidator(nil, nil, []runtime.Object{&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "i", Namespace: testRequestsNS}}}).cs, nil, testRequestsNS, []Instance{{ID: "i"}})
+	if got.Status != CheckWarning || !strings.Contains(got.Message, "Ready=") {
+		t.Errorf("no Ready condition = %+v", got)
+	}
+	failed := icmsWithInstances(testRequestsNS, "r", "fn", "v", statusFailed, nil)
+	if got = checkQueueHealth(failed.Object, nil); got.Status != CheckFailed {
+		t.Errorf("failed queue phase = %+v", got)
+	}
+
+	for _, data := range [][]byte{nil, []byte("{"), []byte(`{"auths":{}}`)} {
+		if err := validateDockerConfigJSON(data); err == nil {
+			t.Errorf("validateDockerConfigJSON(%q) succeeded", data)
+		}
+	}
+	for _, data := range [][]byte{nil, []byte("not pem"), pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("ignored")}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("invalid")})} {
+		if _, err := parseLeafCertificate(data); err == nil {
+			t.Errorf("parseLeafCertificate(%q) succeeded", data)
+		}
+	}
+	for _, status := range []string{"ERROR", "failed", "terminating", "unknown"} {
+		if !instanceUnhealthy(Instance{Status: status}) {
+			t.Errorf("instance status %q not unhealthy", status)
+		}
+	}
+	if pluralize(1, "instance") != "1 instance" || pluralize(2, "instance") != "2 instances" || orUnknown("") != "unknown" {
+		t.Fatal("pluralize/orUnknown returned unexpected values")
+	}
+}
+
+func TestInspectorStringMapPreservesMixedMetadataValues(t *testing.T) {
+	values := stringMap(map[string]interface{}{"metadata": map[string]interface{}{"labels": map[string]interface{}{"string": "fixture", "number": int64(3), "boolean": true}}}, "metadata", "labels")
+	if values["string"] != "fixture" || values["number"] != "3" || values["boolean"] != "true" {
+		t.Fatalf("unexpected metadata labels: %+v", values)
+	}
+	if stringMap(nil, "absent") != nil {
+		t.Error("missing map must remain absent")
+	}
+}
+
+func TestGPUUtilizationWarningThreshold(t *testing.T) {
+	for _, row := range []struct {
+		name                string
+		capacity, allocated int64
+		explicitZero        bool
+		wantUsageEntries    int
+		want                CheckStatus
+	}{
+		{name: "missing usage", want: CheckSkipped},
+		{name: "zero capacity", explicitZero: true, wantUsageEntries: 1, want: CheckSkipped},
+		{name: "at warning threshold", capacity: 100, allocated: 90, wantUsageEntries: 1, want: CheckPassed},
+		{name: "above warning threshold", capacity: 100, allocated: 91, wantUsageEntries: 1, want: CheckWarning},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			backend := validatorBackend("fixture", "Ready", row.capacity, row.allocated)
+			if row.explicitZero {
+				backend.Object["status"].(map[string]interface{})["gpuUsage"] = map[string]interface{}{
+					"A100": map[string]interface{}{"capacity": int64(0), "allocated": int64(0)},
+				}
+			}
+			if entries := extractGPUUsage(backend.Object); len(entries) != row.wantUsageEntries {
+				t.Fatalf("GPU usage entries = %v, want %d", entries, row.wantUsageEntries)
+			}
+			result := checkGPUUtilization(backend.Object)
+			if result.Status != row.want {
+				t.Errorf("capacity=%d allocated=%d status=%s want=%s", row.capacity, row.allocated, result.Status, row.want)
+			}
+		})
+	}
+}
+
+func TestDeploymentValidationIgnoresUnrelatedFunctionRequests(t *testing.T) {
+	validator := newFakeValidator(nil, []runtime.Object{validatorBackend(testSystemNS, agentStatusHealthy, 8, 5), icmsWithInstances(testRequestsNS, "unrelated", "other-function", "v1", statusCompleted, nil)}, nil)
+	result, err := validator.ValidateDeployment(context.Background(), "requested-function", "v1", ValidateOptions{BackendNS: testBackendNS})
+	if err == nil || !strings.Contains(err.Error(), "no scheduled function found for function requested-function version v1") {
+		t.Fatalf("error=%v, want missing requested deployment", err)
+	}
+	if result != nil {
+		t.Fatal("unrelated deployment must not satisfy the requested function")
 	}
 }

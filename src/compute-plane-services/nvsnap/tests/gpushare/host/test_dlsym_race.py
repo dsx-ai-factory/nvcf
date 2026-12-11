@@ -94,7 +94,7 @@ int main(int argc, char **argv)
     pthread_create(&t, NULL, loop, NULL);
     if (warm) while (!__atomic_load_n(&started, __ATOMIC_SEQ_CST)) {}
     int n_open = 0, n_mapped = 0;
-    int r = rdma_files(&n_open, &n_mapped, 1);  /* the first pause's RDMA check */
+    int r = rdma_files(&n_open, &n_mapped, NULL, 1);  /* the first pause's RDMA check */
     /* Keep the loop going past the check's resolve. */
     struct timespec ts = { 0, 5000000 };
     nanosleep(&ts, NULL);

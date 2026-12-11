@@ -125,6 +125,21 @@ agent:
   # when another pod has that address. docs/design/RESTORE-POD-ADDRESS.md.
   restoreCapturedAddress: false
 
+  # Identity restore (docs/design/IDENTITY-RESTORE.md). A Dynamo worker that
+  # registers in an etcd shared with other workers (several workers behind
+  # one frontend) is refused capture today. With this on, it is captured
+  # alone, its companions excluded, and restored as its own captured
+  # identity: its etcd lease is granted again with the same ID, its keys
+  # rewritten to the new pod address, before the process runs. A restore
+  # whose identity is still held starts cold. Kubernetes discovery stays
+  # refused. Turning it off makes such captures start cold.
+  # Requires an agent image built from the change that adds the
+  # --identity-restore flag, or later: the default image.tag above predates
+  # it, and an agent without the flag exits at start (crash loop on every
+  # node). Set agent.image.tag to such a build before enabling.
+  identityRestore:
+    enabled: false
+
   # Namespace label naming the tenant a namespace belongs to: a label your
   # platform stamps with the account or tenant id, one namespace users
   # cannot edit (NVCF: nca-id). Captures and caches are shared only between
@@ -558,12 +573,22 @@ agent:
     # decision (every alert is "info" until then). A cluster whose
     # collector evaluates no PrometheusRules (an OpenTelemetry collector,
     # deploy/stacks/observability) gets no NvSnap alerts from this: load
-    # files/prometheus-rules.yaml into its rule evaluator instead.
+    # files/prometheus-rules.yaml and files/prometheus-rules-health.yaml
+    # into its rule evaluator instead.
     prometheusRule:
       enabled: auto
       namespace: monitoring
       labels:
         release: prometheus-agent
+      # The health alerts (files/prometheus-rules-health.yaml: harm to
+      # workloads, no CRIU capture in 24 h, missing harm or record series,
+      # long capture holds) always render with these rules, as a second
+      # PrometheusRule, nvsnap-health, with the same namespace and labels.
+      # Their severity and routing are placeholders (<SRE: severity>) for
+      # NVCF SRE to set. NvsnapHarmMetricMissing fires when agents are
+      # scraped but none exports nvsnap_harm_events_total (every agent runs
+      # a bundle without it); in a mixed fleet, one agent exporting it keeps
+      # the alert quiet.
     # A Grafana dashboard of the history, as a ConfigMap labelled for the
     # Grafana dashboard sidecar (grafana_dashboard: "1").
     dashboard:
@@ -571,7 +596,7 @@ agent:
       labels: {}
 
   # Rails tier of the restore fetch: a node that lacks a checkpoint copies
-  # it from nodes that hold it over their RDMA NICs with bedrock-peer,
+  # it from nodes that hold it over their RDMA NICs with nvstor-peer,
   # before the shared-filesystem, L2 and HTTP peer tiers. Each node taking
   # part gets one rails pod, in the release namespace, deleted once no copy
   # needs it: it serves the node's checkpoints to every copy from it and
@@ -582,8 +607,10 @@ agent:
   # See internal/agent/rails_fetch.go.
   rails:
     enabled: false
-    # bedrock-peer image, pinned by digest.
-    image: nvcr.io/0651155215864979/ncp-dev/bedrock-peer@sha256:5246153dbda46047c1986444bfc7a329ccfb300bb4d9d1af7a031bcd2a2c190f
+    # nvstor-peer image, pinned by digest: built from
+    # src/compute-plane-services/nvstor/crates/nvstor-peer (its Dockerfile),
+    # v0.2.0-396bb1e8a, linux/amd64 + linux/arm64.
+    image: nvcr.io/0544956542906249/nvcf-production/nvstor-peer@sha256:c7e3ae055e4105fa3918277fe03ea3151ef15206679c066c647d9de03e06c125
     # DeviceClass of the RDMA NICs; the claim takes every one on the node.
     deviceClass: roce.networking.k8s.aws
     # Shared secret both ends present. Leave empty to have the chart
@@ -616,9 +643,44 @@ agent:
     # whose NICs are a device-plugin resource the workers take whole, with
     # the physical functions left on the host (the workers hold virtual
     # functions): the copy shares the ports with the workers' traffic.
+    # "resource": the device-plugin resource `nicResource`, requested as a
+    # worker requests it, unprivileged, on the pod's own virtual functions
+    # (an OCI GB300 cluster: nvidia.com/mlnxnics through the SR-IOV
+    # attachment network-operator/sriov-net). A rails pod takes only NICs
+    # no pod on its node requests, so it never holds one a worker already
+    # has; a node with none free gets no rails pod and the copy goes to
+    # the next tier at once. While it runs, a worker scheduled to its node
+    # finds those NICs taken. See docs/design/RAILS-FETCH-CONCURRENCY.md,
+    # 2.2.
     nicMode: claim
-    # bedrock-peer --devices: all, netns, or comma-separated RDMA device
-    # names. Empty: all when claiming, netns on host NICs.
+    # With nicMode=resource only (the chart refuses it otherwise).
+    nicResource:
+      # Extended resource of the NICs, e.g. nvidia.com/mlnxnics.
+      name: ""
+      # Most NICs one rails pod requests; it takes the free ones, at least 1.
+      count: 4
+      # Network attachment (namespace/name) named once per NIC in the
+      # pod's k8s.v1.cni.cncf.io/networks annotation, as the workers name
+      # it. Empty: no annotation.
+      network: ""
+    # With nicMode=resource (and agent.hostPID), copies always run over
+    # the NICs pods already hold first; there is no switch. The restoring
+    # pod's own NICs fetch, and a running pod of the checkpoint's tenant
+    # scope on a source node serves only that checkpoint, on its rail
+    # address, for the copy's time. The agent starts nvstor-peer in those
+    # pods' network namespaces, from a rails-tools container (this image)
+    # added to the agent pod. A source with no such pod falls back to the
+    # rails pods, then HTTP. See docs/design/RAILS-FETCH-CONCURRENCY.md,
+    # 2.3.
+    # Over pods' NICs: the servers and copies one node runs over pods' NICs at
+    # once. Each registers about 2 GiB in the agent's cgroup (a server 512
+    # MiB a rail plus about 115 MB a fetcher; a copy 34 slots of 16 MiB a
+    # rail), so the defaults take under 10 GiB of agent.resources.limits.
+    # Empty: 2 each.
+    podServeMax: ""
+    podFetchMax: ""
+    # nvstor-peer --devices: all, netns, or comma-separated RDMA device
+    # names. Empty: all when claiming, netns on host or device-plugin NICs.
     devices: ""
 
 # ─── NvSnap Server (REST API + UI) ───────────────────────────────────────
