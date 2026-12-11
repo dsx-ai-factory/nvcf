@@ -210,15 +210,39 @@ type nilErr struct{ msg string }
 
 func (e *nilErr) Error() string { return e.msg }
 
-// A typed-nil error or Stringer in a field does not panic the logger.
+// A typed-nil error in a field does not panic the logger, whatever its
+// formatter: the JSON formatter calls Error itself on an error it is given.
+// An error is logged as its redacted text.
 func TestValueTypedNil(t *testing.T) {
-	var e *nilErr
-	l := logrus.New()
-	var buf bytes.Buffer
-	l.SetOutput(&buf)
-	Install(l)
-	l.WithField("err", e).WithError(e).Info("x")
-	if !strings.Contains(buf.String(), "PANIC") && !strings.Contains(buf.String(), "nil") {
-		t.Errorf("out %s", buf.String())
+	for name, f := range map[string]logrus.Formatter{
+		"text": &logrus.TextFormatter{DisableColors: true},
+		"json": &logrus.JSONFormatter{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var e *nilErr
+			l := logrus.New()
+			var buf bytes.Buffer
+			l.SetOutput(&buf)
+			l.SetFormatter(f)
+			Install(l)
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("logging a typed-nil error panicked: %v", r)
+					}
+				}()
+				l.WithField("field", e).WithError(e).Info("x")
+			}()
+			// JSON escapes < and >.
+			if out := strings.ReplaceAll(strings.ReplaceAll(buf.String(), `\u003c`, "<"), `\u003e`, ">"); strings.Count(out, "<nil>") != 2 {
+				t.Errorf("a typed-nil error is not logged as <nil>: %s", buf.String())
+			}
+		})
+	}
+	if got := Value(errors.New("open " + fake("https://h/p?sig=", "abc"))); got != "open https://h/p?[REDACTED]" {
+		t.Errorf("Value(error) = %#v, want its redacted text", got)
+	}
+	if got := Value(errors.New("plain")); got != "plain" {
+		t.Errorf("Value(error) = %#v, want its text", got)
 	}
 }
