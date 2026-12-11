@@ -993,27 +993,27 @@ func treeSignature(root string) (string, error) {
 // asked again once the copy is done; an error from it, or a tree that
 // changed while it was copied, keeps nothing; nil asks nothing more.
 func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
+	// The capture it replaces goes, its ready marker first: a marker that
+	// stays keeps the capture it names, and nothing is captured.
+	if err := a.withdrawCachedirReady(id); err != nil {
+		return cachedirManifest{}, fmt.Errorf("withdraw the ready marker: %w", err)
+	}
 	man, err := a.copyCachedirCapture(src, id, safe)
 	if err != nil {
-		// Nothing of a refused or failed capture stays on the node, its
-		// ready marker first: a seeding pod never reads a capture going.
+		// Nothing of a refused or failed capture stays on the node.
 		dir := filepath.Join(a.config.CheckpointDir, id)
-		_ = a.withdrawCachedirReady(id)
 		_ = os.RemoveAll(filepath.Join(dir, webhook.FallbackCaptureTree))
 		_ = os.Remove(filepath.Join(dir, "."+cachedirManifestFile+".tmp"))
 	}
 	return man, err
 }
 
-// copyCachedirCapture is writeCachedirCapture but for the removal of what
-// it copied when it fails.
+// copyCachedirCapture is writeCachedirCapture but for the withdrawal of
+// the ready marker before it and the removal of what it copied when it
+// fails.
 func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
-	// The capture it replaces goes, its ready marker first.
-	if err := a.withdrawCachedirReady(id); err != nil {
-		return cachedirManifest{}, err
-	}
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
 	if err := os.RemoveAll(tree); err != nil {
 		return cachedirManifest{}, err

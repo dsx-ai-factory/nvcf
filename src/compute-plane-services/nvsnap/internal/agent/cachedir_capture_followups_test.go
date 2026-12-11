@@ -75,3 +75,44 @@ func TestCachedirCaptureRetriesWhenAnEntryVanishes(t *testing.T) {
 		t.Error("the capture of a changing tree is servable")
 	}
 }
+
+// A ready marker that cannot be withdrawn keeps the capture it marks: the
+// re-capture stops before it removes anything, so the marker never names
+// a capture that is gone.
+func TestCachedirRecaptureKeepsCaptureWhenMarkerStays(t *testing.T) {
+	a := bundleAgent(t)
+	src := cacheTree(t)
+	id := webhook.FallbackCaptureID("k", 0)
+	if _, err := a.writeCachedirCapture(src, id, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A marker os.Remove cannot remove: a non-empty directory in its place.
+	if err := os.MkdirAll(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile, "x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.writeCachedirCapture(src, id, nil); err == nil {
+		t.Fatal("re-captured while the ready marker could not be withdrawn")
+	}
+	if !cachedirCaptureComplete(filepath.Join(a.config.CheckpointDir, id)) {
+		t.Error("the capture the marker still names was removed")
+	}
+}
+
+// The module cache beside the captured subtree is never captured.
+func TestCachedirCaptureSkipsModulesCache(t *testing.T) {
+	a := bundleAgent(t)
+	src := cacheTree(t)
+	plant(t, filepath.Join(src, "hf_modules", "transformers_modules", "m.py"), "module")
+	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range man.Files {
+		if strings.HasPrefix(f.Path, "hf_modules") {
+			t.Errorf("captured %s", f.Path)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID("k", 0), webhook.FallbackCaptureTree, "hf_modules")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the module cache is in the capture, or cannot be checked: %v", err)
+	}
+}

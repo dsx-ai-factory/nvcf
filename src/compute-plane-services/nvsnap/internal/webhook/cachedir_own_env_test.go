@@ -2,6 +2,8 @@ package webhook
 
 import (
 	"context"
+	"path"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -53,6 +55,12 @@ func TestCachedir_WebhookOwnEnvNeverDenied(t *testing.T) {
 			m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: FallbackCaptureID("k", 0)}, true)
 			return admit(t, m, onLanding(pod))
 		}},
+		"model volume, HF_HOME on the landing, CRIU fallback, read-only root filesystem": {modules: true, admit: func(t *testing.T) *corev1.Pod {
+			m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: FallbackCaptureID("k", 0)}, true)
+			ro := true
+			pod.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{ReadOnlyRootFilesystem: &ro}
+			return admit(t, m, onLanding(pod))
+		}},
 		// The branch alone, as the review reproduced it: the model mounted
 		// where HF_HOME is pinned, so HF_HOME itself is not a hit.
 		"model volume, HF_HOME pinned, CRIU fallback": {modules: true, admit: func(t *testing.T) *corev1.Pod {
@@ -71,12 +79,55 @@ func TestCachedir_WebhookOwnEnvNeverDenied(t *testing.T) {
 			if volumeNamed(pod, cacheDirVolumeName) == nil {
 				t.Fatalf("no cachedir given: the path under test was not taken")
 			}
-			if got := fbEnv(pod.Spec.Containers[0])["HF_MODULES_CACHE"]; tc.modules && got == "" {
+			got := fbEnv(pod.Spec.Containers[0])["HF_MODULES_CACHE"]
+			if tc.modules && got == "" {
 				t.Fatalf("HF_MODULES_CACHE not set: the path under test was not taken (env %v)", fbEnv(pod.Spec.Containers[0]))
+			}
+			// A pod with a read-only root filesystem writes only to its
+			// volumes: the module cache is on a writable one.
+			if got != "" && !onWritableMount(pod.Spec.Containers[0], got) {
+				t.Errorf("HF_MODULES_CACHE=%s is on the root filesystem, read-only for a pod with readOnlyRootFilesystem (mounts %v)", got, pod.Spec.Containers[0].VolumeMounts)
 			}
 			if denied := CachedirEnvDenied(pod); len(denied) > 0 {
 				t.Errorf("the webhook's own env is refused by the capture: %v", denied)
 			}
 		})
+	}
+}
+
+// onWritableMount reports whether p is on a volume c mounts writable: the
+// deepest mount holding it is not read-only.
+func onWritableMount(c corev1.Container, p string) bool {
+	p = path.Clean(p)
+	var deepest *corev1.VolumeMount
+	for i := range c.VolumeMounts {
+		mp := path.Clean(c.VolumeMounts[i].MountPath)
+		if (p == mp || strings.HasPrefix(p, mp+"/")) && (deepest == nil || len(mp) >= len(path.Clean(deepest.MountPath))) {
+			deepest = &c.VolumeMounts[i]
+		}
+	}
+	return deepest != nil && !deepest.ReadOnly
+}
+
+// HF_MODULES_CACHE, a name nvsnap sets, may point at its own place in the
+// cachedir beside the captured subtree: the capture never reads it. Any
+// other name there, or the module cache inside the captured subtree, is
+// refused as before.
+func TestCachedirJudge_ModulesCacheBesideTheCapture(t *testing.T) {
+	mounts := []corev1.VolumeMount{{Name: cacheDirVolumeName, MountPath: "/opt/nvsnap"}}
+	for _, tc := range []struct {
+		env    corev1.EnvVar
+		denied bool
+	}{
+		{corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: "/opt/nvsnap/hf_modules"}, false},
+		{corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: "/opt/nvsnap/hf_modules/x"}, false},
+		{corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: "/opt/nvsnap/cache/hf_modules"}, true},
+		{corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: "/opt/nvsnap/hf_modules2"}, true},
+		{corev1.EnvVar{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/hf_modules/token"}, true},
+		{corev1.EnvVar{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/hf_modules"}, true},
+	} {
+		if got := CachedirJudge(mounts, []corev1.EnvVar{tc.env}, ""); (len(got) > 0) != tc.denied {
+			t.Errorf("%s=%s: denials %v, want denied %v", tc.env.Name, tc.env.Value, got, tc.denied)
+		}
 	}
 }

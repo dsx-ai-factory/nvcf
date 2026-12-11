@@ -141,6 +141,13 @@ var CachedirCompileDirs = map[string]string{
 	"VLLM_CACHE_ROOT": "cache/.cache/vllm", "CUDA_CACHE_PATH": "cache/.nv/ComputeCache",
 }
 
+// CachedirScratchDirs are places in the cachedir beside its captured
+// subtree, by the env name nvsnap points there: writable whatever the
+// pod's root filesystem, and never captured nor seeded (the capture reads
+// only CachedirCompileDirs). Transformers' module cache, which must leave
+// a read-only model landing, is one.
+var CachedirScratchDirs = map[string]string{"HF_MODULES_CACHE": "hf_modules"}
+
 // cacheEnvSafe reports whether e, resolved under root, may be set: HOME
 // never; a path in the cachedir outside its model subtree only for a
 // compile cache at its own place.
@@ -157,11 +164,12 @@ func cacheEnvSafe(e corev1.EnvVar, root string) bool {
 
 // cachedirPathSafe reports whether env name may point at rel, a path in
 // the cachedir volume: in the model subtree (never captured nor seeded),
-// or a compile cache at its own place.
+// a compile cache at its own place, or a scratch place of its own (never
+// captured nor seeded).
 func cachedirPathSafe(name, rel string) bool {
 	under := func(rel, d string) bool { return rel == d || strings.HasPrefix(rel, d+"/") }
-	d := CachedirCompileDirs[name]
-	return under(rel, "model") || d != "" && under(rel, d)
+	d, s := CachedirCompileDirs[name], CachedirScratchDirs[name]
+	return under(rel, "model") || d != "" && under(rel, d) || s != "" && under(rel, s)
 }
 
 // expandEnvRefs expands s as the kubelet expands a container's env value:
