@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -589,5 +590,96 @@ func TestRefusalLostWriteReplyAndReadbackObservedOnce(t *testing.T) {
 	}
 	if events != 1 {
 		t.Errorf("%s events: %d, want 1", eventCaptureRefused, events)
+	}
+}
+
+// A later leader of an instance whose configuration is already refused in
+// its namespace reaches captureGroup's settled branch, which writes the
+// refusal's aliases (one per member configuration). While an alias write
+// fails, the leader is not settled: settled, its companion's next pod
+// could follow an older alias to a record that restores, where the
+// refusal says fall back. Once the aliases are written, it settles.
+func TestCaptureGroup_SettledRefusalWithAnUnwrittenAliasIsRetried(t *testing.T) {
+	for _, aliasFails := range []bool{true, false} {
+		saved := groupWarmupWait
+		groupWarmupWait = 0
+		t.Cleanup(func() { groupWarmupWait = saved })
+		isController := true
+		a, cs := fallbackAgent(t)
+		a.specCacheURI = func(*corev1.Pod) (string, bool) { return "cache://companion", true }
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "/fn/engine-0/") {
+				_ = json.NewEncoder(w).Encode([]string{"10.9.9.7"}) // the rank talks to its etcd
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]string{})
+		}))
+		defer srv.Close()
+		_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.config.ListenAddr = ":" + port
+		ctx := context.Background()
+		node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-1"},
+			Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "127.0.0.1"}},
+				Allocatable: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")}}}
+		if _, err := cs.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		agent := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-g", Namespace: a.criuFailedNamespace(), Labels: map[string]string{"app": "nvsnap-agent"}},
+			Spec: corev1.PodSpec{NodeName: "gpu-1"}}
+		if _, err := cs.CoreV1().Pods(agent.Namespace).Create(ctx, agent, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		leader := withLibrary(admittedPod(0, 1, time.Second))
+		leader.Spec.NodeName = "gpu-1"
+		leader.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "engine", UID: "sts", Controller: &isController}}
+		etcd := ready(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "etcd", Namespace: "fn",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "etcd", UID: "rs-etcd", Controller: &isController}}},
+			Spec:   corev1.PodSpec{NodeName: "gpu-1", Containers: []corev1.Container{{Name: "etcd", Image: "etcd"}}},
+			Status: corev1.PodStatus{PodIP: "10.9.9.7"}})
+		for _, p := range []*corev1.Pod{leader, etcd} {
+			if _, err := cs.CoreV1().Pods("fn").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		one := int32(1)
+		sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "engine", Namespace: "fn", UID: "sts"}, Spec: appsv1.StatefulSetSpec{Replicas: &one}}
+		if _, err := cs.AppsV1().StatefulSets("fn").Create(ctx, sts, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		a.seedDrivers()
+		// The configuration is refused in this namespace under this bundle.
+		key := criuGroupKeyDriver(instanceConfigURIOf([]string{criuURI(leader), "cache://companion"}), "", a.clusterDriver(ctx).Major())
+		record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key), Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}},
+			Data: map[string]string{"state": criuGroupStateFailed, "reason": preflightRefusalPrefix + "etcd: MPTCP", "captures": "0", "size": "2",
+				refusalKeyPrefix + "fn-uid": a.currentBundle() + "/n0-1", groupAgentBundleKey: a.currentBundle()}}
+		if _, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, record, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		aliasTried := false
+		cs.PrependReactor("create", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+			cm, ok := act.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+			if !ok || cm.Data["state"] != criuGroupStateAlias {
+				return false, nil, nil
+			}
+			aliasTried = true
+			if aliasFails {
+				return true, nil, apierrors.NewServerTimeout(corev1.Resource("configmaps"), "create", 1)
+			}
+			return false, nil, nil
+		})
+		var logs strings.Builder
+		lg := logrus.New()
+		lg.SetOutput(&logs)
+		a.log = lg
+		retry := (&criuAutoRestorer{a: a}).captureGroup(ctx, leader, "", 1)
+		if !aliasTried {
+			t.Fatalf("aliasFails=%v: no alias was written: the leader never reached the settled branch (record %s, bundle %q)\n%s", aliasFails, key, a.currentBundle(), logs.String())
+		}
+		if retry != aliasFails {
+			t.Errorf("aliasFails=%v: captureGroup retry=%v, want %v\n%s", aliasFails, retry, aliasFails, logs.String())
+		}
 	}
 }
