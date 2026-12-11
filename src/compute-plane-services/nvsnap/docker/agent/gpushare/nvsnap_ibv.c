@@ -230,6 +230,16 @@ static struct vcq **cqs; static int n_cqs;
 static struct vqp **qps; static int n_qps;
 static int unsupported;  /* an object this library cannot re-create */
 
+/* A provider object the library made for itself (a number it could not
+ * use) and could not destroy: no handle to it is kept, so no suspend can
+ * destroy it, and its number stays taken on the device. The process is
+ * not capturable from then on (the fence refuses); NCCL goes on. */
+static void stranded(const char *what)
+{
+    logf_("a %s this library made and rejected could not be destroyed: this process cannot be checkpointed", what);
+    __atomic_store_n(&unsupported, 1, __ATOMIC_SEQ_CST);
+}
+
 static void drop(void **arr, int *n, void *x)
 {
     for (int i = 0; i < *n; i++)
@@ -751,17 +761,18 @@ static int key_used(struct u32map *m, uint32_t k)
  * releases those. NULL with EAGAIN after FRESH_TRIES. Inside the gate. */
 #define REG_FRESH(p, call) ({                                                                     \
         struct ibv_mr *h_[FRESH_TRIES], *x_ = (call);                                             \
-        int nh_ = 0, t_ = 0;                                                                      \
+        int nh_ = 0, t_ = 0, e_ = x_ ? 0 : errno;                                                 \
         while (x_) {                                                                              \
             dev_scan((p)->c);                                                                     \
             pthread_mutex_lock(&omu); t_ = rkey_taken((p)->c, x_->rkey); pthread_mutex_unlock(&omu); \
             if (!t_) break;                                                                       \
-            if (nh_ == FRESH_TRIES) { R.dereg_mr(x_); x_ = NULL; break; }                         \
-            h_[nh_++] = x_; x_ = (call);                                                          \
+            if (nh_ == FRESH_TRIES) { if (R.dereg_mr(x_)) stranded("registration"); x_ = NULL; e_ = EAGAIN; break; } \
+            h_[nh_++] = x_;                                                                       \
+            if (!(x_ = (call))) e_ = errno;  /* the provider's reason, not a collision */          \
         }                                                                                         \
-        for (int i_ = 0; i_ < nh_; i_++) R.dereg_mr(h_[i_]);                                      \
-        if (t_ && !x_) logf_("a registration kept getting rkeys peers translate (%d tries): refused", FRESH_TRIES), \
-                       errno = EAGAIN;                                                            \
+        for (int i_ = 0; i_ < nh_; i_++) if (R.dereg_mr(h_[i_])) stranded("registration");      \
+        if (e_ == EAGAIN) logf_("a registration kept getting rkeys peers translate (%d tries): refused", FRESH_TRIES); \
+        if (!x_) errno = e_;                                                                      \
         x_; })
 
 static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int access, uint64_t iova,
@@ -887,22 +898,23 @@ EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *
     a.recv_cq = ((struct vcq *)ia->recv_cq)->real;
     struct ibv_qp *r = R.create_qp(p->real, &a), *held[FRESH_TRIES];
     /* Again while its number is one peers translate (qpn_taken), holding
-     * the taken ones so the provider cannot hand them back. */
-    int nh = 0, taken = 0;
+     * the taken ones so the provider cannot hand them back. err: why there
+     * is none, the provider's errno unless every try collided. */
+    int nh = 0, err = r ? 0 : errno;
     while (r) {
         dev_scan(p->c);
         pthread_mutex_lock(&omu);
-        taken = qpn_taken(p->c, r->qp_num);
+        int taken = qpn_taken(p->c, r->qp_num);
         pthread_mutex_unlock(&omu);
         if (!taken) break;
-        if (nh == FRESH_TRIES) { R.destroy_qp(r); r = NULL; break; }
+        if (nh == FRESH_TRIES) { if (R.destroy_qp(r)) stranded("queue pair"); r = NULL; err = EAGAIN; break; }
         held[nh++] = r;
-        r = R.create_qp(p->real, &a);
+        if (!(r = R.create_qp(p->real, &a))) err = errno;
     }
-    for (int i = 0; i < nh; i++) R.destroy_qp(held[i]);
-    if (taken && !r) {
-        logf_("a queue pair kept getting numbers peers translate (%d tries): refused", FRESH_TRIES);
-        errno = EAGAIN;
+    for (int i = 0; i < nh; i++) if (R.destroy_qp(held[i])) stranded("queue pair");
+    if (!r) {
+        if (err == EAGAIN) logf_("a queue pair kept getting numbers peers translate (%d tries): refused", FRESH_TRIES);
+        errno = err;
         leave();
         return NULL;
     }
@@ -969,20 +981,29 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
             /* Once, from NCCL's index: two entries may have swapped (3 -> 4, 4 -> 3).
              * An entry no queue pair used at the restore is looked for now;
              * none of its address family and type here fails the connection. */
-            int none = 0;
+            /* The provider is asked without omu (a query that stalls must
+             * not hold up a fence's stop_calls): a copy is resolved, and
+             * published only if the entry is still the stale one copied. */
+            int none = 0, at = -1;
+            struct vgid e;
             pthread_mutex_lock(&omu);
-            for (int g = 0; g < c->n_gids; g++)
-                if (c->gids[g].port == port && c->gids[g].index == a->ah_attr.grh.sgid_index) {
-                    struct vgid *e = &c->gids[g];
-                    if (e->stale && c->real && pick_gid(c, e)) {
-                        none = 1;
-                        logf_("%s port %d: no GID of the address family and type (%s) index %d had: connection refused",
-                              c->dev.name, port, gid_type_name(e->type), e->index);
-                    }
-                    t.ah_attr.grh.sgid_index = e->cur_index;
-                    break;
-                }
+            for (int g = 0; g < c->n_gids && at < 0; g++)
+                if (c->gids[g].port == port && c->gids[g].index == a->ah_attr.grh.sgid_index) e = c->gids[g], at = g;
             pthread_mutex_unlock(&omu);
+            if (at >= 0 && e.stale && c->real) {
+                if (pick_gid(c, &e)) {
+                    none = 1;
+                    logf_("%s port %d: no GID of the address family and type (%s) index %d had: connection refused",
+                          c->dev.name, port, gid_type_name(e.type), e.index);
+                } else {
+                    pthread_mutex_lock(&omu);
+                    struct vgid *x = at < c->n_gids ? &c->gids[at] : NULL;
+                    if (x && x->stale && x->port == e.port && x->index == e.index)
+                        x->cur = e.cur, x->cur_index = e.cur_index, x->stale = 0;
+                    pthread_mutex_unlock(&omu);
+                }
+            }
+            if (at >= 0) t.ah_attr.grh.sgid_index = e.cur_index;
             if (none) {
                 leave();
                 return EINVAL;

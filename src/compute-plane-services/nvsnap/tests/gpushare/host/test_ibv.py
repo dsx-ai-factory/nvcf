@@ -151,6 +151,9 @@ void fake_err_opcode(int on) { err_opcode = on; }       /* failed completions ca
 void fake_next_lkey(uint32_t k) { next_lkey = k; }
 void fake_next_rkey(uint32_t k) { next_rkey = k; }  /* the next registration's rkey */
 void fake_next_qpn(uint32_t n) { next_qpn = n; }    /* the next queue pair's number */
+static int create_fail = -1;  /* the create (queue pair or registration) after this many fails, ENOMEM */
+void fake_create_fail(int after) { create_fail = after; }
+static int create_fails(void) { if (create_fail < 0 || create_fail--) return 0; errno = ENOMEM; return 1; }
 void fake_raise_qp_event(struct ibv_qp *q) { event_qp = (struct fqp *)q; }
 int fake_async_calls(void) { return async_calls; }
 int fake_live_pds(void) { return live_pds; }
@@ -304,13 +307,23 @@ static void gid_at(struct ibv_context *c, int p, int i, union ibv_gid *g)
 {
     memset(g, 0, sizeof(*g));
     if (i < 0 || i >= 16) return;
-    if (!gkind[i]) { g->raw[0] = 0xfe; g->raw[1] = 0x80; g->raw[14] = di(c); g->raw[15] = i; }
+    /* A link-local entry changes with a move too (another NIC's MAC), and
+     * never equals an IPv4 one (gid_of). */
+    if (!gkind[i]) { g->raw[0] = 0xfe; g->raw[1] = 0x80; g->raw[12] = (uint8_t)epoch; g->raw[14] = di(c); g->raw[15] = i; }
     else gid_of(epoch, di(c), g);
     if (p == 2) g->raw[13] = 2;
 }
+static int gid_block, gid_in;
+void fake_gid_block(int on) { __atomic_store_n(&gid_block, on, __ATOMIC_SEQ_CST); }  /* GID queries stay in the provider */
+int fake_gid_in(void) { return __atomic_load_n(&gid_in, __ATOMIC_SEQ_CST); }
 int ibv_query_gid(struct ibv_context *c, uint8_t p, int i, union ibv_gid *g)
 {
     gid_queries++;
+    if (__atomic_load_n(&gid_block, __ATOMIC_SEQ_CST)) {
+        __atomic_add_fetch(&gid_in, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&gid_block, __ATOMIC_SEQ_CST)) usleep(1000);
+        __atomic_sub_fetch(&gid_in, 1, __ATOMIC_SEQ_CST);
+    }
     if (p < 1 || p > nports || (p == gfail_port && i == gfail_index)) return -1;
     gid_at(c, p, i, g);
     return 0;
@@ -347,6 +360,7 @@ int ibv_dealloc_pd(struct ibv_pd *p)
 struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int access)
 {
     (void)access;
+    if (create_fails()) return NULL;
     struct fmr *m = calloc(1, sizeof(*m));
     m->m.pd = pd; m->m.context = pd->context; m->m.addr = addr; m->m.length = len;
     int d = di(pd->context);
@@ -372,6 +386,7 @@ int ibv_destroy_cq(struct ibv_cq *c)
 }
 struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
 {
+    if (create_fails()) return NULL;
     struct fqp *q = calloc(1, sizeof(*q));
     q->q.context = pd->context; q->q.pd = pd; q->q.send_cq = a->send_cq; q->q.recv_cq = a->recv_cq;
     q->q.qp_num = 100 + 1000 * epoch + counter[di(pd->context)]++; q->q.state = IBV_QPS_RESET; q->q.qp_type = a->qp_type;
@@ -625,7 +640,8 @@ static int probe_broadcast(pthread_cond_t *c)
 
 #define FK(ret, name, ...) static ret (*name)(__VA_ARGS__)
 FK(void, fake_move, void); FK(void, fake_port_block, int); FK(void, fake_fail_marker, int);
-FK(void, fake_next_rkey, uint32_t); FK(void, fake_next_qpn, uint32_t);
+FK(void, fake_next_rkey, uint32_t); FK(void, fake_next_qpn, uint32_t); FK(void, fake_create_fail, int);
+FK(void, fake_gid_block, int); FK(int, fake_gid_in, void);
 FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
 FK(void, fake_modify_block, int); FK(int, fake_modify_in, void); FK(void, fake_fail_dereg, int);
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
@@ -636,7 +652,7 @@ FK(void, fake_recv_hold, void); FK(int, fake_recv_in, void); FK(void, fake_recv_
 static void fakes(void)
 {
 #define G(name) *(void **)&name = dlsym(real_lib, #name); if (!name) { printf("no %s\n", #name); exit(2); }
-    G(fake_next_rkey); G(fake_next_qpn);
+    G(fake_next_rkey); G(fake_next_qpn); G(fake_create_fail); G(fake_gid_block); G(fake_gid_in);
     G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_err_opcode);
     G(fake_modify_block); G(fake_modify_in); G(fake_fail_dereg);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
@@ -1083,7 +1099,7 @@ int main(int argc, char **argv)
         printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
         return 0;
     }
-    if (!strcmp(c, "dualport") || !strcmp(c, "aliases") || !strcmp(c, "scanfail")) {
+    if (!strcmp(c, "dualport") || !strcmp(c, "aliases") || !strcmp(c, "scanfail") || !strcmp(c, "otherdev")) {
         /* As firstgid: nothing read through the library; another process
          * (token 77) had queue pair 4242 and rkey 424242 under old GID A,
          * and peers translate them to it. This process then makes its first
@@ -1096,7 +1112,9 @@ int main(int argc, char **argv)
          * GID on no NIC here.
          * scanfail: A and its new GID are on no NIC here, but one entry of
          * port 2's GID table cannot be read: whether A is this NIC's
-         * cannot be told. */
+         * cannot be told.
+         * otherdev (control): A maps to the other NIC's port 1 address,
+         * not this one's: this process keeps both first numbers. */
         up(0);
         fake_ports(2);
         struct vctx *vc = (struct vctx *)ctx;
@@ -1107,8 +1125,18 @@ int main(int argc, char **argv)
         int dual = !strcmp(c, "dualport"), alias = !strcmp(c, "aliases");
         if (!strcmp(c, "scanfail")) fake_gid_fail(2, 5);
         char a[33], b[33], path[] = "/tmp/ibvmapXXXXXX";
+        union ibv_gid gother;
+        if (!strcmp(c, "otherdev")) {
+            int nd = 0;
+            struct ibv_device **dl = R.get_device_list(&nd);
+            struct ibv_context *o = NULL;
+            for (int i = 0; dl && i < nd && !o; i++)
+                if (strcmp(R.get_device_name(dl[i]), vc->dev.name)) o = R.open_device(dl[i]);
+            if (!o || R.query_gid(o, 1, 3, &gother)) return printf("no other device\n"), 1;
+            if (!memcmp(gother.raw, g1.raw, 16)) return printf("devices share a GID\n"), 1;
+        }
         hex16(dual ? &g2 : &far1, a);
-        hex16(dual ? &g2 : alias ? &g1 : &far1, b);
+        hex16(dual ? &g2 : alias ? &g1 : !strcmp(c, "otherdev") ? &gother : &far1, b);
         FILE *f = fdopen(mkstemp(path), "w");
         fprintf(f, "ibvp:%s:1 %s:1\nibvn:%s:77 1\nibvk:%s:424242 5\nibvq:%s:4242:77 6\n", a, b, a, a, a);
         fclose(f);
@@ -1213,12 +1241,62 @@ int main(int argc, char **argv)
             printf("rollback=%d\n", nvsnap_ibv_connect("/nonexistent/ibvmap", rep, sizeof(rep)));
         struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
                                        .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        /* "strand": the rejected candidates cannot be destroyed; "enomem":
+         * the provider fails the retry out of memory. */
+        int strand = argc > 2 && !strcmp(argv[2], "strand"), enomem = argc > 2 && !strcmp(argv[2], "enomem");
+        if (strand) fake_fail_destroy(1);
+        if (enomem) fake_create_fail(1);
         fake_next_qpn(4242);
+        errno = 0;
         struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        int qerr = errno;
+        if (strand) fake_fail_dereg(1);
+        if (enomem) fake_create_fail(1);
         fake_next_rkey(424242);
         static char b3[64];
+        errno = 0;
         struct ibv_mr *m3 = ibv_reg_mr(pd, b3, sizeof(b3), IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+        int merr = errno;
         printf("qp=%d qpn_free=%d mr=%d rkey_free=%d\n", qc != NULL, qc && qc->qp_num != 4242, m3 != NULL, m3 && m3->rkey != 424242);
+        if (enomem) printf("qp_errno=%s mr_errno=%s\n", qerr == ENOMEM ? "ENOMEM" : qerr == EAGAIN ? "EAGAIN" : "other",
+                           merr == ENOMEM ? "ENOMEM" : merr == EAGAIN ? "EAGAIN" : "other");
+        if (strand) {
+            int f = nvsnap_ibv_fence(rep, sizeof(rep));
+            printf("fence=%d\nfence_reply: %s\n", f, rep);
+            nvsnap_ibv_open();
+        }
+        return 0;
+    }
+    if (!strcmp(c, "lazyblock")) {
+        /* Review: after a restore NCCL connects a new queue pair from a GID
+         * entry no queue pair used at the restore (index 4, stale): the
+         * lookup asks the provider, which stalls. A fence meanwhile must
+         * still time out its drain and answer, not wait on the lookup. */
+        up(1);
+        union ibv_gid g4;
+        if (ibv_query_gid(ctx, 1, 4, &g4)) return printf("query 4 failed\n"), 1;
+        if (cycle()) return 1;
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia), *qd = ibv_create_qp(pd, &ia);
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        ibv_modify_qp(qd, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        rtr_qp = qc; rtr_dest = qd->qp_num;
+        fake_gid_block(1);
+        pthread_create(&t, NULL, rtr_t, NULL);
+        for (int i = 0; i < 5000 && !fake_gid_in(); i++) usleep(1000);
+        int in = fake_gid_in();
+        fence_rc = 99;
+        pthread_create(&t2, NULL, fence_t, NULL);
+        int done = 0;
+        for (int i = 0; i < 8000 && !(done = __atomic_load_n(&fence_rc, __ATOMIC_SEQ_CST) != 99); i++) usleep(1000);
+        printf("gid_in=%d fence_done=%d\n", in, done);
+        fflush(stdout);
+        fake_gid_block(0);
+        pthread_join(t2, NULL);
+        pthread_join(t, NULL);
+        nvsnap_ibv_open();
         return 0;
     }
     if (!strcmp(c, "rkeycollide")) {
@@ -2035,7 +2113,8 @@ int main(int argc, char **argv)
         }
         free(buf);
         int k2 = reconnect();
-        printf("rows_qc=%d port0=%d fresh0=%d rows_qa=%d ports=%d connect=%d\n", rows_qc, port0, fresh0, rows_qa, ports, k2);
+        printf("rows_qc=%d port0=%d fresh0=%d rows_qa=%d ports=%d connect=%d moved0=%d\n", rows_qc, port0, fresh0, rows_qa,
+               ports, k2, hexnow0[0] && strcmp(hex0, hexnow0) != 0);
         return 0;
     }
     if (!strcmp(c, "forktoken")) {
@@ -2667,6 +2746,14 @@ class Ibv(unittest.TestCase):
         self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
                          "a GID table read that failed let a new object take a reserved number")
 
+    def test_reservations_on_another_nic_leave_this_nics_numbers_alone(self):
+        # Control for the reservation scan: numbers reserved only under the
+        # other NIC's GID. Without the scan every reservation would look
+        # local, and this NIC would reject its first numbers.
+        out = self.probe("otherdev")
+        self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "0", "1", "0"),
+                         "a reservation on another NIC made this one reject its numbers: " + self.probe_stdout)
+
     def test_lid_addressed_peer_is_found_under_the_row_holding_its_queue_pair(self):
         out = self.probe("lidrow")
         self.assertEqual((out["setup"], out["cycle"]), ("0", "0"), self.probe_stdout)
@@ -2683,6 +2770,29 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["rollback"], "0", self.probe_stdout)
         self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"),
                          "after a remap that could not read its exchange, a new object got a number peers translate")
+
+    def test_fence_is_not_held_by_a_stalled_gid_lookup_at_connect(self):
+        # Review: the connect's lookup of a stale GID entry asked the
+        # provider while holding the object lock; a fence then waited on
+        # that lock before its 2 s drain timer started, without end.
+        out = self.probe("lazyblock")
+        self.assertEqual(out["gid_in"], "1", "the connect never reached the provider's GID query: " + self.probe_stdout)
+        self.assertEqual(out["fence_done"], "1", "the fence waited on a stalled GID lookup: " + self.probe_stdout)
+
+    def test_rejected_number_that_cannot_be_destroyed_refuses_the_checkpoint(self):
+        # Review: the provider refused to destroy a queue pair (and a
+        # registration) rejected for a number peers translate; its only
+        # handle was dropped and the capture went on.
+        out = self.probe("othercollide", "strand")
+        self.assertEqual((out["qp"], out["qpn_free"], out["mr"], out["rkey_free"]), ("1", "1", "1", "1"), self.probe_stdout)
+        self.assertNotEqual(out["fence"], "0", "a capture went on past a rejected object it could not destroy")
+
+    def test_provider_error_on_a_retry_is_kept(self):
+        # Review: one colliding candidate, then the provider fails out of
+        # memory: NCCL must see ENOMEM, not EAGAIN (every try collided).
+        out = self.probe("othercollide", "enomem")
+        self.assertEqual((out["qp"], out["mr"]), ("0", "0"), self.probe_stdout)
+        self.assertEqual((out["qp_errno"], out["mr_errno"]), ("ENOMEM", "ENOMEM"), self.probe_stdout)
 
     def test_queue_pairs_at_init_on_both_ends_at_the_capture_reach_each_other(self):
         out = self.probe("initpair")
@@ -2968,6 +3078,9 @@ class Ibv(unittest.TestCase):
     def test_exchange_sends_connected_queue_pairs_and_ports_an_init_queue_pair_may_use(self):
         out = self.probe("mapnoav")
         self.assertEqual(out["rows_qc"], "0", "a queue pair row for a queue pair without an RTR address: %s" % out)
+        # The entry's GID differs before and after the move, so a row with
+        # the old one cannot pass as fresh.
+        self.assertEqual(out["moved0"], "1", out)
         self.assertEqual((out["port0"], out["fresh0"]), ("1", "1"),
                          "the GID an INIT queue pair may connect from went without a port row, or with its GID from before: %s"
                          % out)

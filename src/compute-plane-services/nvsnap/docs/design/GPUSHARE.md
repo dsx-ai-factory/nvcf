@@ -492,11 +492,12 @@ library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
   calls run again (`nvsnap_ibv_open`). The peer numbers come from this
   restore's exchange only, never an earlier one's.
   - A `remap` with no queue pair to reconnect (none re-created since NCCL's
-    calls last ran) reconnects nothing and returns success. It still reads
-    the numbers to avoid (below). With NCCL's calls held, and no live queue
-    pair translating through the current peer table, it also takes the
-    exchange as the peer table, with the checks below. Otherwise it leaves
-    the peer table alone.
+    calls last ran) reconnects nothing. It still reads the numbers to
+    avoid (below). With NCCL's calls held, and no live queue pair
+    translating through the current peer table, it also takes the
+    exchange as the peer table, and succeeds only if that exchange opens
+    and passes the checks below; otherwise it refuses. In every other case
+    it leaves the peer table alone and returns success.
   - A `remap` that reconnects queue pairs checks the exchange for every
     queue pair of this restore before it changes any (`nvsnap_ibv_connect`,
     `peer_attr`). That includes queue pairs an earlier try already brought
