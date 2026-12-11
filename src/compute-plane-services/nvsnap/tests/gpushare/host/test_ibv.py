@@ -63,6 +63,7 @@ FAKE = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -240,9 +241,12 @@ const char *ibv_get_device_name(struct ibv_device *d) { return d->name; }
 struct ibv_context *ibv_open_device(struct ibv_device *d)
 {
     struct ibv_context *c = calloc(1, sizeof(*c));
-    /* A device file of its own, as rdma-core's (/dev/null here). */
-    c->device = d; c->cmd_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    c->async_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    /* A device file of its own, as rdma-core's: /dev/null here, or the
+     * file FAKE_UVERBS names, with a timerfd for its event file
+     * (test_rdma_fd_reuse.py). */
+    const char *u = getenv("FAKE_UVERBS");
+    c->device = d; c->cmd_fd = open(u ? u : "/dev/null", O_RDONLY | O_CLOEXEC);
+    c->async_fd = u ? timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC) : open("/dev/null", O_RDONLY | O_CLOEXEC);
     c->ops.poll_cq = poll_cq; c->ops.post_send = post_send; c->ops.post_recv = post_recv;
     open_ctxs++;
     sysfs_sync();
@@ -250,8 +254,11 @@ struct ibv_context *ibv_open_device(struct ibv_device *d)
 }
 /* As the kernel: what is left of the device's objects goes with it. The
  * context is not freed: a queue pair left over may still point at it. */
+static int fail_close;
+void fake_fail_close(int n) { fail_close = n; }  /* the next n device closes fail, closing nothing */
 int ibv_close_device(struct ibv_context *c)
 {
+    if (fail_close && fail_close--) { errno = EIO; return -1; }
     for (int i = 0; i < n_qps; i++) if (qps[i]->q.context == c) qps[i]->live = 0;
     for (int i = 0; i < n_mrs; i++) if (mrs[i]->m.context == c) mrs[i]->live = 0;
     close(c->cmd_fd); close(c->async_fd); open_ctxs--;
@@ -473,9 +480,10 @@ int main(int argc, char **argv)
         char rep[256];
         /* Round 1 as gpushare does it: fence at "quiesce", then "release". */
         if (round == 1 && fence(rep, sizeof(rep))) { printf("fence: %s\n", rep); return 1; }
-        /* NCCL's device files, which the pause checks leave to the suspend. */
-        int fv[8], one, nf = fds(fv, 8), cut = fds(&one, 1), dn = 0;
-        for (int i = 0; i < nf && i < 8; i++) {
+        /* NCCL's device files, and the library's copies of them, which the
+         * pause checks leave to the suspend. */
+        int fv[16], one, nf = fds(fv, 16), cut = fds(&one, 1), dn = 0;
+        for (int i = 0; i < nf && i < 16; i++) {
             char p[64], t[64] = "";
             snprintf(p, sizeof(p), "/proc/self/fd/%d", fv[i]);
             ssize_t k = readlink(p, t, sizeof(t) - 1);
@@ -583,7 +591,7 @@ static int probe_broadcast(pthread_cond_t *c)
 
 #define FK(ret, name, ...) static ret (*name)(__VA_ARGS__)
 FK(void, fake_move, void); FK(void, fake_port_block, int); FK(void, fake_fail_marker, int);
-FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
+FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_fail_close, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
 FK(int, fake_qp_state, struct ibv_qp *); FK(int, fake_qp_receives, struct ibv_qp *); FK(int, fake_port_in, void);
 FK(void, fake_gid, int, int); FK(void, fake_gid_ex_fail, int); FK(int, fake_qp_sgid, struct ibv_qp *); FK(void, fake_ib, int); FK(int, fake_gid_queries, void);
@@ -591,7 +599,7 @@ FK(void, fake_recv_hold, void); FK(int, fake_recv_in, void); FK(void, fake_recv_
 static void fakes(void)
 {
 #define G(name) *(void **)&name = dlsym(real_lib, #name); if (!name) { printf("no %s\n", #name); exit(2); }
-    G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_err_opcode);
+    G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_fail_close); G(fake_err_opcode);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
     G(fake_qp_receives); G(fake_port_in); G(fake_gid); G(fake_gid_ex_fail); G(fake_qp_sgid); G(fake_ib); G(fake_gid_queries);
     G(fake_recv_hold); G(fake_recv_in); G(fake_recv_go); G(fake_sends);
@@ -1690,6 +1698,16 @@ int main(int argc, char **argv)
                after_refusal, after_open, __atomic_load_n(&sent, __ATOMIC_SEQ_CST), doomed_q ? doomed_q() : -1);
         return 0;  /* a held send stays blocked */
     }
+    if (!strcmp(c, "closefail")) {
+        /* The release destroys every object, then the device will not
+         * close: it cannot be restored or released again. */
+        up(1);
+        fake_fail_close(1);
+        int s = nvsnap_ibv_suspend(rep, sizeof(rep));
+        nvsnap_ibv_open();
+        printf("suspend=%d doomed=%d held=%d\n", s, nvsnap_ibv_doomed(), !!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST));
+        return 0;
+    }
     if (!strcmp(c, "destroyfail")) {
         /* The release cannot destroy one queue pair (qa); its peer (qb) is
          * destroyed. After the restore, qa must reach the new qb. */
@@ -1960,17 +1978,18 @@ class Ibv(unittest.TestCase):
         # The fake verbs, whatever NVSNAP_IBV_REAL_LIB the caller has.
         p = subprocess.run([os.path.join(self.tmp, "app"), os.path.join(self.tmp, "libnvsnap_ibv.so")],
                            capture_output=True, text=True, timeout=60,
-                           env=dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake))
+                           env={**{k: v for k, v in os.environ.items() if k != "FAKE_UVERBS"},
+                                "LD_LIBRARY_PATH": self.tmp, "NVSNAP_IBV_REAL_LIB": self.fake})
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         rounds = [dict(kv.split("=", 1) for kv in l.split() if "=" in kv) for l in p.stdout.splitlines()]
         for r in (0, 1):  # two checkpoints in a row
             sus = [x for x in rounds if x.get("round") == str(r) and "open_after_suspend" in x][0]
             self.assertEqual(sus["open_after_suspend"], "0", p.stdout)
-            # Each open device's command and event files, all of them even
-            # past max; none once closed.
+            # Each open device's command and event files and the library's
+            # copy of each, all of them even past max; none once closed.
             fd = [x for x in rounds if x.get("round") == str(r) and "fds" in x][0]
             self.assertEqual((fd["fds"], fd["fds_cut"], fd["fds_devnull"], fd["fds_after_suspend"]),
-                             ("4", "4", "4", "0"), p.stdout)
+                             ("8", "8", "8", "0"), p.stdout)
         self.assertIn("same_numbers=1", p.stdout)  # two NICs, the same keys and queue pair numbers
         done = [x for x in rounds if "held" in x]
         self.assertEqual(len(done), 4, p.stdout + p.stderr)  # 2 rounds x 2 devices
@@ -2419,6 +2438,14 @@ class Ibv(unittest.TestCase):
         self.assertIn("remap failed; pids left SIGSTOPped", res)
         self.assertRegex(res, r"err the verbs exchange has no queue pair row for the peer of queue pair \d+ "
                               r"\(peer qpn %s\)" % first_q.split()[0].split(":")[2])
+
+    def test_device_that_will_not_close_after_release_dooms_the_process(self):
+        # Before, the release failed with the objects destroyed and the
+        # device still open, and nothing kept the process from running on
+        # (and every later capture refused). Now it is held for good.
+        out = self.probe("closefail")
+        self.assertNotEqual(out["suspend"], "0", out)
+        self.assertEqual((out["doomed"], out["held"]), ("1", "1"), out)
 
     def test_queue_pair_left_by_a_failed_destroy_reaches_its_new_peer(self):
         out = self.probe("destroyfail")

@@ -581,7 +581,67 @@ KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
 (`nvsnap_ibv_fds`), and mappings of those devices: another user's open file
-still fails the pause, even on one of NCCL's devices. A mapping of one of
+still fails the pause, even on one of NCCL's devices. The library names a
+number only while it is still the open file NCCL opened there (it holds a
+copy of each and compares them): a number NCCL's file had, reused by
+another file, fails the pause. The copy is a number too: the library uses
+or closes it only while it can prove it is still the copy it made
+(`nvsnap_ibv.c` `pin_ours`), and otherwise leaves the number open.
+
+How a copy is proven (`pin_files`, `pin_ours`, `same_open`): by `kcmp`
+only. `fstat` (`st_dev`, `st_ino`, type, `st_rdev`) proves nothing alone:
+the verbs event file is an anonymous inode that every epoll, eventfd and
+timerfd on the host shares, and every open of a device has the same inode.
+
+- The library makes a copy (`F_DUPFD_CLOEXEC` of NCCL's file, never at 0,
+  1 or 2) only when `kcmp` proves it at once. With `kcmp` denied it makes
+  none, so none can be left unproven and leak; NCCL's files are then not
+  listed, and every capture refuses (below).
+- A number is the copy while it is still close-on-exec (`dup` and `dup2`
+  clear the flag, so the app's own dup of NCCL's file at the copy's number
+  is not the copy; a `dup3(O_CLOEXEC)` is not told apart), its `fstat`
+  matches the record, and `kcmp` says NCCL's number is the same open file.
+  Only then is it listed, or closed at `ibv_close_device`. Otherwise it is
+  left open and forgotten, never closed.
+- **Taint.** A copy that cannot be proven at `ibv_close_device`, or one of
+  NCCL's numbers found not NCCL's file at `quiesce` or "release", taints
+  the process for its life: the list is `-1`, and every later pause and
+  `quiesce` refuses, named `fd-identity-unavailable`, even after NCCL has
+  closed or reopened its devices. Proof once lost is not regained, because
+  the app may hold a file the library took for its own. `nixl-pause` asks
+  every worker for the list before it stops anything, so a tainted worker
+  refuses the pause while the engine keeps its id.
+- The proof holds when it is made: an app thread that closes and reuses a
+  number between the check and the library's `close` is not excluded (no
+  process can lock its own fd table against its threads).
+- **Known limit: `MSG_CMSG_CLOEXEC`.** An app that frees NCCL's number and
+  the copy's (`close_range`) and receives another process's verbs file into
+  both, one open file, by `SCM_RIGHTS` with `MSG_CMSG_CLOEXEC`, cannot be
+  told from NCCL's: the copy is close-on-exec and `kcmp` matches. Without
+  `MSG_CMSG_CLOEXEC` the copy's number is not close-on-exec, and `quiesce`
+  refuses. With it, "release" closes both received files. Its check after
+  NCCL's verbs closed (`do_release`) then finds the RDMA NCCL's devices
+  left (its own file or mapping) and dooms the process, which is replaced,
+  instead of running on or being dumped with it. This is pinned by
+  `test_rdma_fd_reuse.py` `test_known_limit_peer_files_received_cloexec`.
+
+`quiesce` (`nvsnap_ibv_fence`) and "release"
+(`nvsnap_ibv_suspend`) both refuse, before anything is fenced or
+destroyed, when one of NCCL's numbers is not NCCL's file any more
+(`foreign_files`): a refusal at "release" after the fence holds NCCL's
+calls for good, so `quiesce` catches it first. The list of NCCL's files in
+`gpushare.c` (`nccl_rdma_fds`) and in `nixl-pause`'s workers is as long as
+the library's, however many devices.
+`kcmp` also tells this process's exported
+memory fds apart. Where a seccomp profile denies it (RuntimeDefault without
+`CAP_SYS_PTRACE`), they refuse before anything is released, named
+`fd-identity-unavailable` (the agent's `fd_identity` reason), instead of
+going by number (`gpushare.c` `fd_identity_refusal`): a pause (`do_py`)
+when NCCL has RDMA devices open, and `quiesce` (`do_quiesce`) when NCCL
+has RDMA devices open, the process has exports, or a denial was already
+seen. With none of these, a denied `kcmp` blocks nothing. On clusters
+whose kubelet runs pods unconfined (`seccompDefault` off), `kcmp` works, and
+this refusal is the rare path. A mapping of one of
 NCCL's devices that another user left after closing its file cannot be told
 from NCCL's; rdma-core unmaps at close, so none is expected, and the dump
 would fail on it and roll the workload back. The check stays at the pause,

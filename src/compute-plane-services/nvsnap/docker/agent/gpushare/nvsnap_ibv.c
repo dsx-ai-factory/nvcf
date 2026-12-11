@@ -37,8 +37,10 @@
 #include <cuda.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <infiniband/verbs.h>
 #include <limits.h>
+#include <linux/kcmp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -48,6 +50,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -167,6 +171,12 @@ struct vctx {
     struct ibv_device dev;          /* a copy: NCCL reads its name */
     struct ibv_context *real;
     unsigned gen;                   /* changes whenever real does */
+    /* Copies (dup) of real's command and event files, held while real is
+     * open: a number is NCCL's file only while kcmp says it is still the
+     * open file these hold (nvsnap_ibv_fds). -1: none (see pin_files).
+     * pin_st: the file each was when made. */
+    int pin[2];
+    struct stat pin_st[2];
     int wake;                       /* eventfd: wakes the async event wait */
     struct vgid *gids; int n_gids;
     struct vport *ports; int n_ports;
@@ -226,6 +236,101 @@ static void drop(void **arr, int *n, void *x)
 {
     for (int i = 0; i < *n; i++)
         if (arr[i] == x) { arr[i] = arr[--*n]; return; }
+}
+
+
+/* 1 when fd is still the file pin holds: the same open file, not only the
+ * same number (closed behind the library and reused, it is another); 0
+ * when not (or one is closed). A kcmp the process may not make (a seccomp
+ * profile, say) proves nothing: -1, and said once. */
+static int same_file(int fd, int pin)
+{
+    static int said;
+    if (fd < 0 || pin < 0) return 0;
+    pid_t me = getpid();
+    long r = syscall(SYS_kcmp, me, me, KCMP_FILE, fd, pin);
+    if (r >= 0 || errno == EBADF) return r == 0;
+    if (!__atomic_exchange_n(&said, 1, __ATOMIC_SEQ_CST))
+        logf_("fd-identity-unavailable: kcmp: %s: NCCL's RDMA files cannot be told from another user's; "
+              "the capture checks count them", strerror(errno));
+    return -1;
+}
+
+/* 1 when fd is the file st was: the same st_dev, st_ino, type and, for a
+ * device, st_rdev. The event file is an anonymous inode every epoll,
+ * eventfd and timerfd shares, so this alone never proves a copy ours. */
+static int same_record(int fd, const struct stat *st)
+{
+    struct stat now;
+    return fd >= 0 && !syscall(SYS_fstat, fd, &now) && now.st_dev == st->st_dev && now.st_ino == st->st_ino &&
+           (now.st_mode & S_IFMT) == (st->st_mode & S_IFMT) && now.st_rdev == st->st_rdev;
+}
+
+/* A copy of NCCL's file this library could not prove its own once
+ * (unpin_files), or one of NCCL's numbers found not NCCL's file
+ * (foreign_files): from then on no capture of this process goes ahead
+ * (foreign_files, nvsnap_ibv_fds), for its life. Proof once lost is never
+ * regained: the app may hold a file the library took for its own. */
+static int tainted;
+
+/* Hold a copy of each file c->real has open (see vctx.pin), proven by kcmp
+ * as it is made. Without one (EMFILE; or kcmp denied, when no copy is made
+ * at all, so none can be left unproven and leak), that file is never
+ * listed as NCCL's: the pauses and the quiesce count it, and refuse. */
+static void pin_files(struct vctx *c)
+{
+    int fd[2] = { c->real->cmd_fd, c->real->async_fd };
+    for (int j = 0; j < 2; j++) {
+        struct stat st = { 0 };
+        /* Never 0, 1 or 2: in a process that closed them, a copy there
+         * would take the shim's log (stderr) and the app's dup2 onto them. */
+        c->pin[j] = fd[j] < 0 ? -1 : fcntl(fd[j], F_DUPFD_CLOEXEC, 3);
+        if (c->pin[j] >= 0 && (fstat(c->pin[j], &st) || same_file(fd[j], c->pin[j]) != 1))
+            close(c->pin[j]), c->pin[j] = -1;  /* just made: ours */
+        if (fd[j] >= 0 && c->pin[j] < 0)
+            logf_("%s: no proven copy of file %d (fd table full, or kcmp denied): the capture checks will count it",
+                  c->dev.name, fd[j]);
+        c->pin_st[j] = st;
+    }
+}
+
+/* 1 when fd is the open file c->pin[j] holds, by kcmp, not only the same
+ * number or inode. */
+static int same_open(struct vctx *c, int j, int fd)
+{
+    return same_record(fd, &c->pin_st[j]) && same_file(fd, c->pin[j]) == 1;
+}
+
+/* 1 while c->pin[j] is still the copy pin_files made and NCCL's number is
+ * still the open file it holds (invariant 9): the app may have closed
+ * either and got the number back for its own file (an epoll, another
+ * open of the device, a dup). The copy is close-on-exec (dup and dup2
+ * clear it, so the app's dup of NCCL's file at the copy's number is not
+ * the copy), its record matches, and kcmp says NCCL's number is the same
+ * open file. Unproven is not ours (invariant 8; the copy is left open). */
+static int pin_ours(struct vctx *c, int j)
+{
+    int fd = c->real ? (j ? c->real->async_fd : c->real->cmd_fd) : -1;
+    int fl = c->pin[j] < 0 ? -1 : (int)syscall(SYS_fcntl, c->pin[j], F_GETFD);
+    return fl >= 0 && (fl & FD_CLOEXEC) && same_record(c->pin[j], &c->pin_st[j]) && same_open(c, j, fd);
+}
+
+/* Before real's files are closed (pin_ours compares with them): the
+ * copies go, so the device closes with them. A copy that is not ours any
+ * more is forgotten, never closed (invariant 8): the number is the app's. */
+static void unpin_files(struct vctx *c)
+{
+    for (int j = 0; j < 2; j++) {
+        if (c->pin[j] < 0) continue;
+        if (pin_ours(c, j)) close(c->pin[j]);
+        else {
+            __atomic_store_n(&tainted, 1, __ATOMIC_SEQ_CST);
+            logf_("%s: file %d is not this library's copy of NCCL's file any more (closed and reused behind it), "
+                  "or cannot be proven its copy (kcmp denied): left open; no capture of this process goes ahead",
+                  c->dev.name, c->pin[j]);
+        }
+        c->pin[j] = -1;
+    }
 }
 
 /* ── the data path gate ───────────────────────────────────────────────── */
@@ -399,6 +504,7 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
     }
     c->real = r;
     c->dev = *dev;
+    pin_files(c);
     c->v.device = &c->dev;
     c->v.cmd_fd = -1;
     c->v.async_fd = -1;
@@ -426,6 +532,7 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
     pthread_mutex_lock(&omu);
     drop((void **)ctxs, &n_ctxs, c);
     pthread_mutex_unlock(&omu);
+    unpin_files(c);
     int r = c->real ? R.close_device(c->real) : 0;
     leave();
     if (c->wake >= 0) close(c->wake);
@@ -1378,6 +1485,7 @@ static int untracked(char *reply, size_t n)
  * can post the last write of a send whose kernel has finished). Held, it
  * is posted after the restore, on the new queue pair. Whatever lets the
  * process run again without a release calls nvsnap_ibv_open. */
+static int foreign_files(char *reply, size_t n);
 EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
 {
     if (doomed()) {
@@ -1388,11 +1496,37 @@ EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
     if (r < 0) return r;
     pthread_mutex_lock(&omu);
     r = untracked(reply, n);
+    /* "release" refuses on these (foreign_files), and after a fence a
+     * refused release holds NCCL's calls for good: refuse here instead,
+     * where the calls open again (invariants 7, 9). */
+    if (r == 0) r = foreign_files(reply, n);
     if (r == 0) r = fence(reply, n, 1);
     __atomic_store_n(&fenced, r == 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&omu);
     if (r < 0) reopen();
     return r;
+}
+
+/* Closing NCCL's devices closes the files at their numbers (rdma-core
+ * closes cmd_fd and async_fd): refuse, before anything is destroyed, when
+ * a number is not NCCL's file any more, or cannot be told (omu held;
+ * invariants 8, 9). */
+static int foreign_files(char *reply, size_t n)
+{
+    int bad = 0;
+    for (int i = 0; i < n_ctxs; i++) {
+        struct vctx *c = ctxs[i];
+        int fd[2] = { c->real ? c->real->cmd_fd : -1, c->real ? c->real->async_fd : -1 };
+        for (int j = 0; j < 2; j++) bad += fd[j] >= 0 && !pin_ours(c, j);
+    }
+    if (bad)
+        snprintf(reply, n, "err %d of NCCL's RDMA file number(s) are not NCCL's file any more, or cannot be told "
+                 "(closed and reused behind NCCL's verbs library, or kcmp denied): nothing released", bad);
+    else if (__atomic_load_n(&tainted, __ATOMIC_SEQ_CST))
+        snprintf(reply, n, "err fd-identity-unavailable: NCCL's RDMA files were replaced behind its verbs library "
+                 "once: this process is never captured (nothing released)");
+    if (bad) __atomic_store_n(&tainted, 1, __ATOMIC_SEQ_CST);
+    return bad || __atomic_load_n(&tainted, __ATOMIC_SEQ_CST) ? -1 : 0;
 }
 
 /* Destroy every real object (gpushare "release", after quiesce). After
@@ -1416,20 +1550,20 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
         return -1;
     }
     pthread_mutex_lock(&omu);
-    if (untracked(reply, n) < 0 || fence(reply, n, !fenced) < 0) {
+    if (untracked(reply, n) < 0 || foreign_files(reply, n) < 0 || fence(reply, n, !fenced) < 0) {
         pthread_mutex_unlock(&omu);
         release_refused();
         return -1;
     }
     __atomic_store_n(&fenced, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&released, 1, __ATOMIC_SEQ_CST);
-    int bad = 0;
+    int bad = 0, unclosed = 0;
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
     for (int i = 0; i < n_mrs; i++) if (R.dereg_mr(mrs[i]->real)) bad++; else mrs[i]->real = NULL;
     for (int i = 0; i < n_pds; i++) if (R.dealloc_pd(pds[i]->real)) bad++; else pds[i]->real = NULL;
     for (int i = 0; i < n_ctxs; i++)
-        if (R.close_device(ctxs[i]->real)) bad++;
+        if (unpin_files(ctxs[i]), R.close_device(ctxs[i]->real)) bad++, unclosed++;
         else ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
     /* An object whose destroy failed went with its device when the device
      * closed (the kernel destroys what is left of a closed device): its
@@ -1443,6 +1577,13 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; bad && i < n_pds; i++) if (pds[i]->real && !pds[i]->c->real) pds[i]->real = NULL;
     int nq = n_qps, nm = n_mrs, nc = n_ctxs;
     pthread_mutex_unlock(&omu);
+    /* A device that would not close keeps its handle (a restore skips it)
+     * after its objects went: NCCL's verbs cannot run on it again, nor
+     * can it be released again. Fail closed: held for good, the process
+     * is replaced (invariant 5; see doom). */
+    if (unclosed && doom())
+        logf_("release: %d RDMA device(s) did not close after their objects were destroyed: NCCL's verbs calls stay "
+              "held for good; the process cannot run again", unclosed);
     if (bad) { snprintf(reply, n, "err %d verbs object(s) could not be destroyed", bad); return -1; }
     snprintf(reply, n, "ok released %d device(s), %d queue pair(s), %d memory registration(s)", nc, nq, nm);
     return 0;
@@ -1572,6 +1713,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             bad = 1;
             break;
         }
+        pin_files(c);
         __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
         /* NCCL reads many GID entries to choose one (some empty); only the
          * ones a queue pair uses must exist again, and only those are
@@ -1590,6 +1732,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 bad = 1;
             }
         if (bad) {
+            unpin_files(c);
             R.close_device(c->real);
             c->real = NULL;
             __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
@@ -2107,18 +2250,32 @@ EXPORT int nvsnap_ibv_doom_if_fenced(void)
 }
 
 /* The files NCCL's open devices hold (each real context's command and
- * event file), at most max of them in fds; returns how many there are.
- * gpushare's "mx" and "nixl" pauses leave these to nvsnap_ibv_suspend,
- * which closes them, instead of failing on them. */
+ * event file, and this library's copy of each), at most max of them in
+ * fds; returns how many there are. gpushare's "mx" and "nixl" pauses and
+ * its quiesce leave these to nvsnap_ibv_suspend, which closes them,
+ * instead of failing on them. A number is listed only while it is still
+ * the file the context opened there, and its copy is still the one this
+ * library made (pin_ours): one closed behind this library and reused by
+ * another file (another verbs device, say), or a copy whose number the app
+ * got back for its own file, is left out, so the checks count it and
+ * refuse. fds may be NULL with max 0, to ask how many. -1 once tainted:
+ * no list may be taken for NCCL's. */
 EXPORT int nvsnap_ibv_fds(int *fds, int max)
 {
     int k = 0;
+    if (__atomic_load_n(&tainted, __ATOMIC_SEQ_CST)) return -1;
     pthread_mutex_lock(&omu);
     for (int i = 0; i < n_ctxs; i++) {
-        struct ibv_context *r = ctxs[i]->real;
-        if (!r) continue;
-        if (r->cmd_fd >= 0) { if (k < max) fds[k] = r->cmd_fd; k++; }
-        if (r->async_fd >= 0) { if (k < max) fds[k] = r->async_fd; k++; }
+        struct vctx *c = ctxs[i];
+        if (!c->real) continue;
+        int fd[2] = { c->real->cmd_fd, c->real->async_fd };
+        for (int j = 0; j < 2; j++) {
+            if (!pin_ours(c, j)) continue;
+            if (k < max) fds[k] = fd[j];
+            k++;
+            if (k < max) fds[k] = c->pin[j];
+            k++;
+        }
     }
     pthread_mutex_unlock(&omu);
     return k;

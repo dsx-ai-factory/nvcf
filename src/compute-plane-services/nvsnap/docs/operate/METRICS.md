@@ -99,6 +99,7 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 | `mptcp`, `rdma`, `gpushare`, `fetch`, `timeout`, `criu`, `other` | nvsnap or the platform | the step that failed |
 | `no_agent` | platform | a companion runs on a node with no nvsnap agent |
 | `bundle_unavailable` | platform | the node could not get the bundle version the checkpoint recorded ([VERSIONED-NODE-BUNDLE.md](../design/VERSIONED-NODE-BUNDLE.md)) |
+| `fd_identity` | platform (pod seccomp) | the GPU tool refused before anything was released: the workload's process may not call `kcmp` (a seccomp profile such as RuntimeDefault denies it), so NCCL's RDMA files and exported memory fds cannot be told from other files at the same numbers; the workload runs on |
 | `host_memory` | workload limits | the GPU tool refused: the checkpoint copy would not fit in the container's memory; the workload runs on |
 | `workload_exited` | workload (not alerted) | the workload's process ended during the capture |
 | `no_gpu_process` | workload (not alerted) | a pod of a multi-node instance had nothing on the GPU |
