@@ -315,7 +315,7 @@ func TestSessionReplaceIsTheRestorersOnly(t *testing.T) {
 	if n, moved, err := b.s.Replace(ctx, "sr-new", b.rec.Key, "a", []int{1}, []string{"uid-1"}, "collision", MaxReplacements); err != nil || moved || n != 0 {
 		t.Fatalf("pending session replaced: %d %v %v", n, moved, err)
 	}
-	if ok, err := b.s.BeginRestore(ctx, "sr-new", "a", nil); !ok || err != nil {
+	if ok, err := b.s.BeginRestore(ctx, "sr-new", seenSession(t, b, "sr-new"), "a"); !ok || err != nil {
 		t.Fatalf("begin %v %v", ok, err)
 	}
 	if _, moved, _ := b.s.Replace(ctx, "sr-new", b.rec.Key, "b", []int{1}, []string{"uid-1"}, "collision", MaxReplacements); moved {
@@ -335,11 +335,13 @@ func TestSessionReplaceIsTheRestorersOnly(t *testing.T) {
 	// A driver whose view of the session predates the Replace (no pods
 	// being replaced) does not start a restore; one that saw them does,
 	// and clears them.
-	if ok, _ := b.s.BeginRestore(ctx, "sr-new", "c", nil); ok {
+	stale := *s
+	stale.Replacing = nil
+	if ok, _ := b.s.BeginRestore(ctx, "sr-new", &stale, "c"); ok {
 		t.Fatal("a stale view started a restore into the pods being replaced")
 	}
 	defer func() {
-		if ok, _ := b.s.BeginRestore(ctx, "sr-new", "c", []string{"uid-1"}); !ok {
+		if ok, _ := b.s.BeginRestore(ctx, "sr-new", s, "c"); !ok {
 			t.Error("the restore did not start once the replaced pods were seen gone")
 		}
 		if s, _ := b.s.Get(ctx, "sr-new"); len(s.Replacing) != 0 {
@@ -366,7 +368,7 @@ func TestSessionReplaceIsTheRestorersOnly(t *testing.T) {
 func TestDriveDoesNotRestoreWhileAReplacedPlaceholderLives(t *testing.T) {
 	b, d, eng, pods := collisionBed(t)
 	ctx := context.Background()
-	if ok, err := b.s.BeginRestore(ctx, "sr-new", "gone-driver", nil); !ok || err != nil {
+	if ok, err := b.s.BeginRestore(ctx, "sr-new", seenSession(t, b, "sr-new"), "gone-driver"); !ok || err != nil {
 		t.Fatal(ok, err)
 	}
 	victim := (*pods)[1]
@@ -894,5 +896,55 @@ func TestDriveRechecksIdleExpiryAtTheFlip(t *testing.T) {
 	s, _ := b.s.Get(context.Background(), "sr-new")
 	if s.State != SessionPending || len(eng.deleted) != 0 || out == OutcomeCold {
 		t.Fatalf("%s %q %v; session %s (%s), deleted %v: a stale idle view ended a session admission had advanced", out, detail, err, s.State, s.Reason, eng.deleted)
+	}
+}
+
+// A driver that read its session, then saw the namespace's session reset
+// for another record or claim before it began the restore, does not move
+// the new session to restoring or restore into it with what it read.
+func TestDriveBeginRestoreIsFencedOnTheSessionItRead(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	calls := 0
+	d.Pods = func(context.Context, string) ([]corev1.Pod, error) {
+		calls++
+		if calls == 2 {
+			if err := b.s.Reset(context.Background(), "sr-new", "ns2-newer", "claim-new"); err != nil {
+				t.Errorf("reset: %v", err)
+			}
+		}
+		return *pods, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	out, detail, err := d.Drive(ctx, "sr-new", b.rec)
+	s, _ := b.s.Get(context.Background(), "sr-new")
+	if len(eng.restored) != 0 || s.State != SessionPending || s.Record != "ns2-newer" {
+		t.Fatalf("%s %q %v; session %s of %s, restored %v: a superseded driver began a restore", out, detail, err, s.State, s.Record, eng.restored)
+	}
+}
+
+// seenSession is namespace ns's session as a driver reads it.
+func seenSession(t *testing.T, b *sessionBed, ns string) *Session {
+	t.Helper()
+	s, err := b.s.Get(context.Background(), ns)
+	if err != nil || s == nil {
+		t.Fatalf("session %v %v", s, err)
+	}
+	return s
+}
+
+// A controller scaled after its pods were admitted no longer matches the
+// capture: the driver reads /scale again before it restores and ends the
+// session cold instead of restoring a shape the capture does not have.
+func TestDriveRechecksScaleBeforeTheRestore(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	b.scale.mu.Lock()
+	b.scale.replicas["worker"] = 3
+	b.scale.mu.Unlock()
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if out != OutcomeCold || len(eng.restored) != 0 || !strings.Contains(detail, "wants 3 pods, the capture has 2") {
+		t.Fatalf("%s %q %v; restored %v: a restore ran for a controller scaled since admission", out, detail, err, eng.restored)
 	}
 }

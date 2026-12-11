@@ -206,14 +206,22 @@ func TestNSDriveUsesTheView(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	view, _, _ := b.rec.For("b")
+	scale := viewScale{}
 	for i, id := range view.Checkpoints {
-		if _, err := b.kc.CoreV1().Pods("b").Create(ctx, b.placeholder("b", "ph-"+id, strconv.Itoa(i), id, id == "ck-w"), metav1.CreateOptions{}); err != nil {
+		p := b.placeholder("b", "ph-"+id, strconv.Itoa(i), id, id == "ck-w")
+		// Its controller, as admission found it: the driver reads its
+		// /scale again before the restore.
+		s := view.Slots[i]
+		ctrl := true
+		p.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: s.Kind, Name: s.Name, Controller: &ctrl}}
+		scale[s.Name] = int32(view.Controllers[s.ControllerKey()])
+		if _, err := b.kc.CoreV1().Pods("b").Create(ctx, p, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	b.holdInstance(t, "b")
 	cfg := nscapture.DefaultConfig()
-	n := &nsCapture{a: b.a, c: b.c, cfg: cfg, sessions: &nscapture.Sessions{Client: b.kc, Namespace: b.a.criuFailedNamespace(), Config: cfg}}
+	n := &nsCapture{a: b.a, c: b.c, cfg: cfg, sessions: &nscapture.Sessions{Client: b.kc, Namespace: b.a.criuFailedNamespace(), Config: cfg, Scale: scale}}
 	if err := n.sessions.Reset(ctx, "b", b.rec.Key, "claim-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -984,4 +992,11 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 			}
 		})
 	}
+}
+
+// viewScale answers /scale reads with each controller's count, by name.
+type viewScale map[string]int32
+
+func (v viewScale) Replicas(_ context.Context, _, _, _, name string) (int32, error) {
+	return v[name], nil
 }

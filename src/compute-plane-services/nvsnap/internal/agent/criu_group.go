@@ -2169,7 +2169,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
-			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, log)
+			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, log)
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
 		id := leader.Annotations[webhook.CRIURestoreAnnotation]

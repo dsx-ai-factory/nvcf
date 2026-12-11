@@ -1584,10 +1584,22 @@ func (n *nsCapture) unfilledElsewhere(ctx context.Context, key, ns string, rec n
 // namespace ns once ns's restore session for it has ended cold
 // (coldVerifyFailed). It reports whether this call failed it.
 func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *logrus.Entry) bool {
+	failed, _ := n.resolveColdVerifyErr(ctx, key, ns, log)
+	return failed
+}
+
+// resolveColdVerifyErr is resolveColdVerify, with err set when whether the
+// verify restore ended cold could not be decided or written (the session
+// or the record could not be read or written): the caller must not take
+// that for "no cold outcome".
+func (n *nsCapture) resolveColdVerifyErr(ctx context.Context, key, ns string, log *logrus.Entry) (bool, error) {
 	ctx = context.WithoutCancel(ctx)
 	sess, err := n.sessions.Get(ctx, ns)
-	if err != nil || sess == nil {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if sess == nil {
+		return false, nil
 	}
 	failed := false
 	var captures, state string
@@ -1600,8 +1612,9 @@ func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.WithError(err).Warn("namespace restore: cannot fail the capture whose verify restore ended cold; trying again")
+			return false, err
 		}
-		return false
+		return false, nil
 	}
 	switch {
 	case failed && state == criuGroupStateAbandoned:
@@ -1612,7 +1625,7 @@ func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *
 		log.WithFields(logrus.Fields{"reason": sess.Reason, "captures": captures, "maxCaptures": criuGroupMaxCaptures}).
 			Warn("namespace restore: the verify restore ended cold; the capture failed, and a later warm instance captures again while attempts remain")
 	}
-	return failed
+	return failed, nil
 }
 
 // coldVerifyFailed marks v2 record d of key restore-failed when its verify
@@ -1761,7 +1774,7 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	}
 	uids := make([]string, 0, len(ph))
 	for _, p := range ph {
-		a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, e.log)
+		a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, e.log)
 		uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 	}
 	e.recordRestoredPods(context.WithoutCancel(ctx), rec.Key, ph[0].Annotations[webhook.CRIURestoreAnnotation], uids, time.Since(t0), ph[0].UID)

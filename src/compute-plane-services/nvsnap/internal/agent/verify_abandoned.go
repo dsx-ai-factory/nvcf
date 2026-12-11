@@ -192,9 +192,13 @@ func (c *criuAutoRestorer) resolveAbandonedVerifies(ctx context.Context, now tim
 		ns := r.Data["sourceNamespace"]
 		if _, v2 := r.Data[nscapture.SchemaVersionKey]; v2 {
 			// A verify restore that ended cold failed, wherever its
-			// namespace is now.
-			if n != nil && n.resolveColdVerify(ctx, key, ns, logrus.NewEntry(c.a.log)) {
-				continue
+			// namespace is now. Not decided (a read or write failed): the
+			// next sweep decides, rather than abandoning a capture that
+			// may have failed, which would give its attempt back.
+			if n != nil {
+				if failed, err := n.resolveColdVerifyErr(ctx, key, ns, logrus.NewEntry(c.a.log)); failed || err != nil {
+					continue
+				}
 			}
 		}
 		c.abandonVerify(ctx, key, ns, r.Data["startedAt"], now)

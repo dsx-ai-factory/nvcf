@@ -16,6 +16,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -31,25 +32,65 @@ import (
 // has "ColdStarted".
 const restoredConditionReason = "Restored"
 
-// setRestoredCondition sets pod's webhook.CRIURestoredCondition True.
-func (a *Agent) setRestoredCondition(ctx context.Context, ns, pod string) error {
-	return a.setRestoredConditionReason(ctx, ns, pod, restoredConditionReason, "the agent restored the checkpoint into the pod")
+// setRestoredCondition sets pod's webhook.CRIURestoredCondition True, on
+// the pod of UID uid only.
+func (a *Agent) setRestoredCondition(ctx context.Context, ns, pod string, uid types.UID) error {
+	return a.setRestoredConditionReason(ctx, ns, pod, uid, restoredConditionReason, "the agent restored the checkpoint into the pod")
 }
 
 // setRestoredConditionReason sets pod's webhook.CRIURestoredCondition True
-// with reason and message.
-func (a *Agent) setRestoredConditionReason(ctx context.Context, ns, pod, reason, message string) error {
-	patch, err := json.Marshal(map[string]any{"status": map[string]any{"conditions": []corev1.PodCondition{{
+// with reason and message, on the pod of UID uid only (patchPodUID). A pod
+// gone or replaced is no error: nothing is set.
+func (a *Agent) setRestoredConditionReason(ctx context.Context, ns, pod string, uid types.UID, reason, message string) error {
+	patch := map[string]any{"status": map[string]any{"conditions": []corev1.PodCondition{{
 		Type:               webhook.CRIURestoredCondition,
 		Status:             corev1.ConditionTrue,
 		Reason:             reason,
 		Message:            message,
 		LastTransitionTime: metav1.NewTime(time.Now()),
-	}}}})
+	}}}}
+	err := a.patchPodUID(ctx, ns, pod, uid, types.StrategicMergePatchType, patch, "status")
+	if errors.Is(err, errPlaceholderReplaced) {
+		return nil
+	}
+	return err
+}
+
+// patchPodUID patches pod ns/name (subresource, "" for none) only while it
+// is the pod of UID uid: it is read first, and the patch carries uid,
+// which the API server holds immutable, so a pod replaced between the
+// read and the write is refused too. A pod of another UID is
+// errPlaceholderReplaced; one gone is no error. An empty uid patches by
+// name alone.
+func (a *Agent) patchPodUID(ctx context.Context, ns, name string, uid types.UID, pt types.PatchType, patch map[string]any, subresource string) error {
+	pods := a.kubeClient.CoreV1().Pods(ns)
+	if uid != "" {
+		cur, err := pods.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cur.UID != uid {
+			return errPlaceholderReplaced
+		}
+		md, _ := patch["metadata"].(map[string]any)
+		if md == nil {
+			md = map[string]any{}
+			patch["metadata"] = md
+		}
+		md["uid"] = string(uid)
+	}
+	b, err := json.Marshal(patch)
 	if err != nil {
 		return err
 	}
-	_, err = a.kubeClient.CoreV1().Pods(ns).Patch(ctx, pod, types.StrategicMergePatchType, patch, metav1.PatchOptions{}, "status")
+	var subs []string
+	if subresource != "" {
+		subs = []string{subresource}
+	}
+	_, err = pods.Patch(ctx, name, pt, b, metav1.PatchOptions{}, subs...)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -95,7 +136,7 @@ func (c *criuAutoRestorer) considerRestoredCondition(ctx context.Context, pod *c
 		if coldStarted(pod) {
 			// Started cold in place after a failed restore: the workload's
 			// own readiness probe decides.
-			if err := c.a.setRestoredConditionReason(ctx, pod.Namespace, pod.Name, "ColdStarted",
+			if err := c.a.setRestoredConditionReason(ctx, pod.Namespace, pod.Name, pod.UID, "ColdStarted",
 				"the restore failed; the workload started cold in place and its own readiness probe decides"); err != nil {
 				log.WithError(err).Warn("cold start: cannot set the pod's restored condition; its readiness waits for its next event")
 			}
@@ -109,7 +150,7 @@ func (c *criuAutoRestorer) considerRestoredCondition(ctx context.Context, pod *c
 		if !ok {
 			return // marked restored, but not by a restore of this agent's records
 		}
-		if err := c.a.setRestoredCondition(ctx, pod.Namespace, pod.Name); err != nil {
+		if err := c.a.setRestoredCondition(ctx, pod.Namespace, pod.Name, pod.UID); err != nil {
 			log.WithError(err).Warn("CRIU restore: cannot set the pod's restored condition; its readiness waits for its next event")
 			return
 		}

@@ -562,7 +562,12 @@ cannot serve again.
      one reset for another record or claim since, and an expiry only if
      the session is still past its wait as written, so a claim or progress
      recorded after the read keeps it (the `transientWait` bound in all
-     still ends it).
+     still ends it). Moving it to `restoring` is fenced the same way
+     (`BeginRestore`). Right before the restore, the driver reads each
+     controller's `/scale` again: one scaled since admission ends the
+     session cold. A restore marks the placeholders it restored into by
+     UID (`patchPodUID`), so a same-name replacement is never marked
+     restored.
      Timeout or a failed restore flips the session to `cold` once; claimed placeholders are deleted and their
      replacements start cold. The decision is stored on the session, so it
      never loops. One failure replaces instead, as in v1

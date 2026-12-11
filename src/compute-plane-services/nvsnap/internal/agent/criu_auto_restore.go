@@ -367,7 +367,7 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
 		c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, time.Since(t0), log)
 		c.recordLoneRestore(ctx, ns, pod, id, container, log)
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)
+		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, log)
 		took, now := time.Since(t0), time.Now()
 		record(func(d map[string]string) bool {
 			changed := recordRestored(d, id, string(uid)+"/"+container)
@@ -391,7 +391,7 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// Restored already (by this agent before a restart, which kept its
 		// record), or a pod that runs its own workload: leave it be.
 		log.WithError(err).Warn("CRIU auto-restore: the pod already runs its workload; not restoring, not deleting")
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, log)
+		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, log)
 		return
 	}
 	outcome := metrics.RestoreFailed
@@ -597,13 +597,19 @@ func (c *criuAutoRestorer) recordLoneRestore(ctx context.Context, ns, pod, id, c
 // condition makes the pod Ready, and the pod's start is recorded from the
 // first event that shows it Ready (observePodReady), which must already
 // say the pod was restored. A condition that fails here is set on the
-// pod's next event, from the annotation.
-func (a *Agent) markRestored(ctx context.Context, ns, pod string, log *logrus.Entry) {
-	patch := fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, webhook.CRIURestoredAnnotation, time.Now().UTC().Format(time.RFC3339))
-	if _, err := a.kubeClient.CoreV1().Pods(ns).Patch(ctx, pod, types.MergePatchType, []byte(patch), metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+// pod's next event, from the annotation. Both writes are bound to uid, the
+// pod restored into (patchPodUID): a replacement of the same name is not
+// marked.
+func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, log *logrus.Entry) {
+	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: time.Now().UTC().Format(time.RFC3339)}}}
+	if err := a.patchPodUID(ctx, ns, pod, uid, types.MergePatchType, patch, ""); err != nil {
+		if errors.Is(err, errPlaceholderReplaced) {
+			log.WithField("uid", uid).Info("CRIU restore: the pod restored into was replaced; its replacement is not marked restored")
+			return
+		}
 		log.WithError(err).Warn("CRIU restore: could not mark the pod restored; an agent restart may try it again")
 	}
-	if err := a.setRestoredCondition(ctx, ns, pod); err != nil {
+	if err := a.setRestoredCondition(ctx, ns, pod, uid); err != nil {
 		log.WithError(err).Warn("CRIU restore: could not set the pod's restored condition; the agent sets it on the pod's next event")
 	}
 }

@@ -366,7 +366,7 @@ func (s *Sessions) FlipColdSeen(ctx context.Context, ns string, seen *Session, w
 	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		flipped = false
 		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
-		if err != nil || cur.State != seen.State || cur.Record != seen.Record || cur.Claim != seen.Claim || !cur.CreatedAt.Equal(seen.CreatedAt) {
+		if err != nil || cur.State != seen.State || !sameSession(cur, seen) {
 			return false, nil
 		}
 		if expired && s.ExpiredWhy(cur) == "" {
@@ -380,6 +380,12 @@ func (s *Sessions) FlipColdSeen(ctx context.Context, ns string, seen *Session, w
 		return false, nil
 	}
 	return flipped, err
+}
+
+// sameSession reports whether cur is the session seen was read from: the
+// same record, claim and creation (not reset since).
+func sameSession(cur, seen *Session) bool {
+	return cur.Record == seen.Record && cur.Claim == seen.Claim && cur.CreatedAt.Equal(seen.CreatedAt)
 }
 
 // CreateCold opens namespace ns's session for record's claim claim
@@ -466,12 +472,18 @@ const (
 // when the placeholders being replaced are not replacing, the ones the
 // caller saw on the session (Session.Replacing) and found gone: a driver
 // that read the session before a Replace does not start a restore into
-// the pods it replaces. It clears them.
-func (s *Sessions) BeginRestore(ctx context.Context, ns, restorer string, replacing []string) (bool, error) {
+// the pods it replaces. It clears them. seen is the session as the
+// driver read it: a session reset since (another record, claim or
+// creation, sameSession) is not this driver's to start.
+func (s *Sessions) BeginRestore(ctx context.Context, ns string, seen *Session, restorer string) (bool, error) {
+	if seen == nil {
+		return false, nil
+	}
 	moved := false
 	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		moved = false
-		if d["state"] != SessionPending || d[replacingKey] != strings.Join(replacing, ",") {
+		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
+		if err != nil || cur.State != SessionPending || !sameSession(cur, seen) || d[replacingKey] != strings.Join(seen.Replacing, ",") {
 			return false, nil
 		}
 		d["state"], d["decidedAt"], d[restorerKey] = SessionRestoring, s.now().UTC().Format(time.RFC3339Nano), restorer
@@ -706,6 +718,33 @@ func (s *Sessions) scaleMismatch(ctx context.Context, pod *corev1.Pod, slot Slot
 		return fmt.Sprintf("%s %s wants %d pods, the capture has %d", slot.Kind, ref.Name, n, expected), nil
 	}
 	return "", nil
+}
+
+// scaleChanged says why placeholders ph (by slot of rec) no longer match
+// the capture's controllers: a controller's /scale now differs from
+// rec.Controllers, or cannot be read. "" when every one matches. Each
+// controller is read once.
+func (s *Sessions) scaleChanged(ctx context.Context, rec Record, ph []*corev1.Pod) string {
+	seen := map[string]bool{}
+	for i, p := range ph {
+		if i >= len(rec.Slots) || p == nil {
+			continue
+		}
+		slot := rec.Slots[i]
+		k := slot.ControllerKey()
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		why, err := s.scaleMismatch(ctx, p, slot, rec.Controllers[k])
+		if err != nil {
+			return fmt.Sprintf("pod %s: cannot read its controller's /scale before the restore: %v", p.Name, err)
+		}
+		if why != "" {
+			return "before the restore: " + why
+		}
+	}
+	return ""
 }
 
 // heldSlots are the slots of record key that a live placeholder in the

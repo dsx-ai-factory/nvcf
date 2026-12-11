@@ -59,7 +59,7 @@ func TestMarkRestored_SetsTheCondition(t *testing.T) {
 	if _, err := kc.CoreV1().Pods("tenant").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	c.a.markRestored(ctx, "tenant", "p", logrus.NewEntry(logrus.New()))
+	c.a.markRestored(ctx, "tenant", "p", pod.UID, logrus.NewEntry(logrus.New()))
 	got, err := kc.CoreV1().Pods("tenant").Get(ctx, "p", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +77,7 @@ func TestMarkRestored_SetsTheCondition(t *testing.T) {
 	if got.Annotations[webhook.CRIURestoredAnnotation] == "" {
 		t.Error("the pod is not marked restored")
 	}
-	if err := c.a.setRestoredCondition(ctx, "tenant", "gone"); err != nil {
+	if err := c.a.setRestoredCondition(ctx, "tenant", "gone", "uid-gone"); err != nil {
 		t.Errorf("a deleted pod is no error: %v", err)
 	}
 }
@@ -92,7 +92,7 @@ func TestMarkRestored_AnnotatesBeforeTheCondition(t *testing.T) {
 		t.Fatal(err)
 	}
 	kc.ClearActions()
-	c.a.markRestored(ctx, "tenant", "p", logrus.NewEntry(logrus.New()))
+	c.a.markRestored(ctx, "tenant", "p", "", logrus.NewEntry(logrus.New()))
 	var order []string
 	for _, act := range kc.Actions() {
 		if act.GetVerb() == "patch" {
@@ -147,5 +147,35 @@ func TestConsiderRestoredCondition(t *testing.T) {
 	}
 	if conditionSet(t, c, ungated) {
 		t.Error("a pod admitted without the gate got the condition")
+	}
+}
+
+// A restore marks the pod it restored into, by UID: a replacement of the
+// same name (the placeholder deleted during or right after the restore)
+// gets neither the restored annotation nor the condition, so it is not
+// made Ready with no engine restored into it.
+func TestMarkRestored_OnlyThePodRestoredInto(t *testing.T) {
+	c, kc := trustFixture(t)
+	ctx := context.Background()
+	pod := gatedPlaceholder("p", false)
+	pod.UID = "uid-replacement"
+	if _, err := kc.CoreV1().Pods("tenant").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.a.markRestored(ctx, "tenant", "p", "uid-restored", logrus.NewEntry(logrus.New()))
+	if err := c.a.setRestoredCondition(ctx, "tenant", "p", "uid-restored"); err != nil {
+		t.Errorf("a replaced pod is no error: %v", err)
+	}
+	got, err := kc.CoreV1().Pods("tenant").Get(ctx, "p", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restoredConditionTrue(got) || got.Annotations[webhook.CRIURestoredAnnotation] != "" || got.UID != "uid-replacement" {
+		t.Fatalf("a same-name replacement was marked restored: uid %s, annotations %v, conditions %v", got.UID, got.Annotations, got.Status.Conditions)
+	}
+	// The control: the pod restored into.
+	c.a.markRestored(ctx, "tenant", "p", "uid-replacement", logrus.NewEntry(logrus.New()))
+	if got, _ := kc.CoreV1().Pods("tenant").Get(ctx, "p", metav1.GetOptions{}); !restoredConditionTrue(got) || got.Annotations[webhook.CRIURestoredAnnotation] == "" {
+		t.Fatalf("the pod restored into was not marked: %v %v", got.Annotations, got.Status.Conditions)
 	}
 }

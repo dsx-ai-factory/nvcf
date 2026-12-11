@@ -1722,3 +1722,44 @@ func TestBoundRecapture_OncePerBuildAcrossARollout(t *testing.T) {
 		t.Fatalf("B took the record over for a second bound recapture: %v", claimed.Data)
 	}
 }
+
+// A verify restore that ended cold in a namespace since gone is a failure.
+// When the sweep cannot write that failure (a transient API error), it
+// does not abandon the capture instead, which would give the attempt back;
+// the next sweep writes the failure.
+func TestSweepDefersAbandonWhenTheColdOutcomeCannotBeWritten(t *testing.T) {
+	b := newAbandonBed(t, "GB300-cold-write")
+	ctx := context.Background()
+	key := b.key()
+	b.namespace(t, "sr-c", time.Now().Add(-time.Hour))
+	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-c",
+		"captures": strconv.Itoa(criuGroupMaxCaptures), "startedAt": rfc(time.Now().Add(-time.Minute))})
+	if err := b.n.sessions.Reset(ctx, "sr-c", key, bedClaim); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.n.sessions.FlipCold(ctx, "sr-c", "the restored engine never served"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.c.a.kubeClient.CoreV1().Namespaces().Delete(ctx, "sr-c", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	b.c.a.nsCapture = b.n
+	b.c.a.nsCaptureOnce.Do(func() {})
+	kc := b.c.a.kubeClient.(*fake.Clientset)
+	failed := false
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if cm, _ := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap); failed || cm == nil || cm.Name != criuGroupConfigMapName(key) {
+			return false, nil, nil
+		}
+		failed = true
+		return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+	})
+	b.c.resolveAbandonedVerifies(ctx, time.Now())
+	if d := b.get(t, key); !failed || d["state"] != criuGroupStateVerifying || d[groupAbandonedCapturesKey] != "" {
+		t.Fatalf("with the failure's write refused, the sweep abandoned the capture (write failed %v): %v", failed, d)
+	}
+	b.c.resolveAbandonedVerifies(ctx, time.Now())
+	if d := b.get(t, key); d["state"] != criuGroupStateRestoreFailed || d[groupAbandonedCapturesKey] != "" {
+		t.Fatalf("the next sweep did not write the failure: %v", d)
+	}
+}

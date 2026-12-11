@@ -260,8 +260,16 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			}
 			continue
 		}
+		// The controllers as they are now, not as admission read them: one
+		// scaled since no longer has the capture's shape.
+		if why := d.Sessions.scaleChanged(ctx, rec, ph); why != "" {
+			if out, detail, done, err := d.coldSeen(ctx, ns, rec, sess, why, false); done {
+				return out, detail, err
+			}
+			continue
+		}
 		restorer := newRestorer()
-		moved, err := d.Sessions.BeginRestore(ctx, ns, restorer, sess.Replacing)
+		moved, err := d.Sessions.BeginRestore(ctx, ns, sess, restorer)
 		if err != nil {
 			return "", "", err
 		}
