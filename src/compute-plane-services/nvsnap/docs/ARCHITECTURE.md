@@ -381,15 +381,17 @@ is a group record: a ConfigMap naming every member's checkpoint
    model card file URLs, and fields such as an SGLang prefill worker's
    `bootstrap_host` (addresses compared parsed, so every form matches). A
    pod's DNS name, which spells its address with dashes
-   (`10-0-0-5.<ns>.pod.<domain>`), moves the same way. Addresses that are
+   (`10-0-0-5.<ns>.pod.<domain>`), moves the same way, and where a peer
+   connects it counts as the pod's address (`podDNSAddr`); any other name
+   there is still refused. Addresses that are
    URL-encoded or in JSON keys are neither moved nor refused. A
    registration that would still name a captured address, any other
    address, or another host in a transport or a model card file URL, is
    not written, and the instance starts again (`movePodAddresses`,
-   `foreignAddress`, `addressTokens`, `dashedTokens`, `endpointHost`). Anything before
+   `foreignAddress`, `addressTokens`, `dashedTokens`, `podDNSAddr`, `endpointHost`). Anything before
    a port, or in a URL's host, is a host whatever its spelling (a name
    starting with a digit, a malformed name, an empty host): only the pod's
-   own address passes, and one parser decides it for capture and restore.
+   own address, or its own DNS name, passes, and one parser decides it for capture and restore.
    A capture
    refuses a registration that names, in any string, an address other than
    its pod's, or serves at a host other than its pod's address. Text that

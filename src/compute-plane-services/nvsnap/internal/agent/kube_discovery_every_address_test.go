@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -257,5 +258,101 @@ func TestAddressTokensLinear(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("addressTokens took more than 5s on a 400 kB run of colons")
+	}
+}
+
+// A pod's own DNS name where a peer connects (a transport, a model card
+// file path) is the pod's address: the capture keeps it and the restore
+// moves it. Another pod's, or a name that is not a pod's, is refused.
+func TestPodDNSNameWhereAPeerConnects(t *testing.T) {
+	own, to := []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"}
+	transport := func(s string) json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": s}})
+		return b
+	}
+	path := func(s string) json.RawMessage {
+		b, _ := json.Marshal(map[string]any{"model_card": map[string]any{"extra_files": []any{map[string]any{"path": s}}}})
+		return b
+	}
+	pathOf := func(v map[string]any) string {
+		return v["model_card"].(map[string]any)["extra_files"].([]any)[0].(map[string]any)["path"].(string)
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"tcp://10-0-0-5.a.pod.cluster.local:8998", "tcp://10-0-1-5.a.pod.cluster.local:8998"},
+		{"10-0-0-5.a.pod.cluster.local:8998", "10-0-1-5.a.pod.cluster.local:8998"},
+		{"http://fd00--5.a.pod.cluster.local:8998/x", "http://fd00--7.a.pod.cluster.local:8998/x"},
+	} {
+		if other := foreignAddress(transport(tc.in), own); other != "" {
+			t.Errorf("capture refused the pod's own transport %q as %q", tc.in, other)
+		}
+		got, err := movePodAddresses(transport(tc.in), own, to)
+		if err != nil {
+			t.Errorf("restore refused the transport %q: %v", tc.in, err)
+		} else if s := got["transport"].(map[string]any)["tcp"].(string); s != tc.want {
+			t.Errorf("transport %q moved to %q, want %q", tc.in, s, tc.want)
+		}
+	}
+	in, want := "http://10-0-0-5.a.pod.cluster.local:9090/v1/metadata/qwen/tokenizer.json", "http://10-0-1-5.a.pod.cluster.local:9090/v1/metadata/qwen/tokenizer.json"
+	if other := foreignAddress(path(in), own); other != "" {
+		t.Errorf("capture refused the pod's own path %q as %q", in, other)
+	}
+	if got, err := movePodAddresses(path(in), own, to); err != nil {
+		t.Errorf("restore refused the path %q: %v", in, err)
+	} else if s := pathOf(got); s != want {
+		t.Errorf("path moved to %q, want %q", s, want)
+	}
+	for _, s := range []string{
+		"tcp://10-0-0-9.a.pod.cluster.local:8998",   // another pod
+		"tcp://10-0-0-5.a.svc.cluster.local:8998",   // not a pod's name
+		"tcp://10-0-0-5.example.com:8998",           // not a pod's name
+		"tcp://worker-0.a.svc.cluster.local:8998",   // a name
+		"tcp://x10-0-0-5.a.pod.cluster.local:8998",  // not a dashed address
+		"tcp://10-0-0-5-x.a.pod.cluster.local:8998", // not a dashed address
+	} {
+		if other := foreignAddress(transport(s), own); other == "" {
+			t.Errorf("capture kept %q", s)
+		}
+		if other := foreignAddress(path("http://"+strings.TrimPrefix(s, "tcp://")+"/x"), own); other == "" {
+			t.Errorf("capture kept the path for %q", s)
+		}
+		if _, err := movePodAddresses(transport(s), own, to); err == nil {
+			t.Errorf("restore wrote %q", s)
+		}
+	}
+}
+
+// Many pod DNS names in one string are scanned in linear time.
+func TestPodAddressesLinearInDashedNames(t *testing.T) {
+	long := strings.Repeat("10-0-0-5.a.pod.cluster.local ", 200000)
+	done := make(chan []endpoint, 1)
+	go func() { done <- podAddresses(long) }()
+	select {
+	case got := <-done:
+		if len(got) != 200000 {
+			t.Errorf("%d addresses, want 200000", len(got))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("podAddresses took more than 5s on 200000 pod DNS names")
+	}
+}
+
+// Where an address and a dashed name overlap, the address is taken; the
+// rest stay in order.
+func TestPodAddressesOverlapKeepsTheAddress(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want []string
+	}{
+		{"10-0-0-5.a.pod 10.0.0.6 10-0-0-7.b.pod", []string{"10.0.0.5", "10.0.0.6", "10.0.0.7"}},
+		{"10.0.0.6-0-0-7.a.pod", []string{"10.0.0.6"}}, // the dashed label starts inside the address
+		{"10.0.0.6 10-0-0-5.", []string{"10.0.0.6", "10.0.0.5"}},
+	} {
+		var got []string
+		for _, e := range podAddresses(tc.in) {
+			got = append(got, e.addr.String())
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("podAddresses(%q) = %v, want %v", tc.in, got, tc.want)
+		}
 	}
 }

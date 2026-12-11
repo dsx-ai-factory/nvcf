@@ -514,6 +514,11 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 			return s // a name elsewhere is not where a peer connects
 		}
 		h, ok := endpointHost(s, transport)
+		if ok && h.kind == hostName {
+			if a, pod := podDNSAddr(s[h.start:h.end]); pod {
+				h.kind, h.addr = hostAddr, a // the pod's DNS name: judged as its address
+			}
+		}
 		switch {
 		case !ok:
 		case h.kind != hostAddr:
@@ -589,16 +594,42 @@ func addressTokens(s string) []endpoint {
 
 // podAddresses returns the addresses s names, in order and not
 // overlapping: whole addresses (addressTokens) and pods' DNS names
-// (dashedTokens).
+// (dashedTokens); where the two overlap, the whole address is taken.
+// Both lists are in order and each is free of overlaps, so one pass
+// merges them.
 func podAddresses(s string) []endpoint {
-	out := addressTokens(s)
-	for _, d := range dashedTokens(s) {
-		if !slices.ContainsFunc(out, func(e endpoint) bool { return d.start < e.end && e.start < d.end }) {
-			out = append(out, d)
-		}
+	addrs, dashed := addressTokens(s), dashedTokens(s)
+	if len(dashed) == 0 {
+		return addrs
 	}
-	slices.SortFunc(out, func(a, b endpoint) int { return a.start - b.start })
-	return out
+	out := make([]endpoint, 0, len(addrs)+len(dashed))
+	i := 0
+	for _, d := range dashed {
+		for i < len(addrs) && addrs[i].end <= d.start {
+			out = append(out, addrs[i])
+			i++
+		}
+		if i < len(addrs) && addrs[i].start < d.end {
+			continue // overlaps a whole address, which is taken
+		}
+		out = append(out, d)
+	}
+	return append(out, addrs[i:]...)
+}
+
+// podDNSAddr is the address a pod's DNS name spells
+// (<address with dashes>.<namespace>.pod[.<domain>]), which resolves to
+// that pod. pod is false for any other name.
+func podDNSAddr(host string) (a netip.Addr, pod bool) {
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	if len(labels) < 3 || !strings.EqualFold(labels[2], "pod") {
+		return netip.Addr{}, false
+	}
+	d := dashedTokens(labels[0] + ".")
+	if len(d) != 1 || d[0].start != 0 || d[0].end != len(labels[0]) {
+		return netip.Addr{}, false
+	}
+	return d[0].addr, true
 }
 
 // dashedTokens returns the addresses s spells as a pod's DNS name does:
