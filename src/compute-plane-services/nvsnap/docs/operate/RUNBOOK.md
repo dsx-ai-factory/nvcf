@@ -181,9 +181,11 @@ A checkpoint cannot save RDMA state, so a pod whose NCCL uses InfiniBand or RoCE
   `envFrom` that could set it. The annotation `nvsnap.io/gpushare-ibv: "true"` sets `NCCL_IBVERBS_LIB` in the pod's
   env, over the image's value and over `envFrom`.
 - **Image sets its own:** with NCCL 2.30.7 or later (the first that reads `NCCL_IBVERBS_LIB`), a process whose image
-  sets it keeps that library, and a capture of it is refused when its NCCL holds RDMA devices; the preflight finding
-  names the library ("its NCCL_IBVERBS_LIB names ..."). An older NCCL ignores the variable and loads a default verbs
-  name, which the shim wraps: the image's value then refuses nothing. To capture it, annotate the pod
+  sets it to a library other than a default verbs name (`libibverbs.so`, `libibverbs.so.1`) keeps that library, and
+  a capture of it is refused when its NCCL holds RDMA devices; the preflight finding names the library ("its
+  NCCL_IBVERBS_LIB names ..."). A default name, or an older NCCL (which ignores the variable and loads a default
+  name), is wrapped only where admission set `NVSNAP_IBV_LIB` (not, for example, when an unprefixed `envFrom` could
+  set the variable): then the image's value refuses nothing. To capture it, annotate the pod
   `nvsnap.io/gpushare-ibv: "true"` (the workload owner's choice: NCCL then loads `libnvsnap_ibv.so` over the
   system's verbs, not the image's library). The annotation does not override a `NCCL_IBVERBS_LIB` the container's
   `env` sets or `webhook.debugEnv` sets for the pod: remove or change that value too.
