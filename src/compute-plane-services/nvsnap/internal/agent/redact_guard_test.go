@@ -10,8 +10,13 @@ package agent
 //   - evidence on a group record: putEvidence (it takes a redact.Record);
 //   - a group record's failure text (reason, failure, stall, ...):
 //     recordText, the only bound by groupReasonMax;
-//   - Kubernetes events: Agent.event;
-//   - the agent's log: newAgentLogger, which New must use.
+//   - Kubernetes events: Agent.event, the only user of its recorder; an
+//     event created directly carries a message redact.String made;
+//   - the agent's log: newAgentLogger, which New must use; no logger is
+//     built with logrus.New, and cmd/agent's main makes the standard
+//     logger redact before it logs;
+//   - HTTP error replies: every server's Handler is redactErrors(...);
+//   - a ConfigMap patch carries metadata only (its data is a record's).
 
 import (
 	"go/ast"
@@ -27,8 +32,35 @@ import (
 )
 
 // recordTextKeys are the group record's free-text keys written as string
-// literals.
-var recordTextKeys = map[string]bool{"reason": true, "previousReason": true, "lastStall": true}
+// literals; recordTextConsts, those written by a constant's name.
+var (
+	recordTextKeys   = map[string]bool{"reason": true, "previousReason": true, "lastStall": true}
+	recordTextConsts = map[string]string{"groupGPUShareFailureKey": "gpushareFailure", "groupLastRestoreFailureKey": "lastRestoreFailure"}
+)
+
+// recordKey is a record key's name, when it is one of the free-text keys
+// (a literal or a constant); and whether it is an evidence key.
+func recordKey(e ast.Expr) (text string, evidence string) {
+	switch k := e.(type) {
+	case *ast.Ident:
+		if strings.HasSuffix(k.Name, "EvidenceKey") {
+			return "", k.Name
+		}
+		return recordTextConsts[k.Name], ""
+	case *ast.BasicLit:
+		if k.Kind != token.STRING {
+			return "", ""
+		}
+		key, _ := strconv.Unquote(k.Value)
+		if strings.HasSuffix(key, "Evidence") {
+			return "", k.Value
+		}
+		if recordTextKeys[key] {
+			return key, ""
+		}
+	}
+	return "", ""
+}
 
 // redactGuardViolations lists where files write a sink around its writer.
 func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
@@ -44,6 +76,7 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 			}
 			name := fn.Name.Name
 			recordLiterals := recordMapLiterals(fn.Body)
+			configMapClients := assignedFrom(fn.Body, func(e ast.Expr) bool { return isSelectorCall(e, "ConfigMaps") })
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.AssignStmt:
@@ -52,15 +85,11 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 						if !ok {
 							continue
 						}
-						if id, ok := ix.Index.(*ast.Ident); ok && strings.HasSuffix(id.Name, "EvidenceKey") && name != "putEvidence" {
-							bad(x, "evidence written outside putEvidence: "+id.Name)
+						key, evidence := recordKey(ix.Index)
+						if evidence != "" && name != "putEvidence" {
+							bad(x, "evidence written outside putEvidence: "+evidence)
 						}
-						lit, ok := ix.Index.(*ast.BasicLit)
-						if !ok || lit.Kind != token.STRING {
-							continue
-						}
-						key, _ := strconv.Unquote(lit.Value)
-						if m, ok := ix.X.(*ast.Ident); !recordTextKeys[key] || (ok && m.Name == "fields") {
+						if m, ok := ix.X.(*ast.Ident); key == "" || (ok && m.Name == "fields") {
 							continue // fields: logrus.Fields, redacted by the logger
 						}
 						rhs := x.Rhs[0]
@@ -74,6 +103,9 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 						}
 					}
 				case *ast.CompositeLit:
+					if sel, ok := x.Type.(*ast.SelectorExpr); ok && isIdent(sel.X, "http") && sel.Sel.Name == "Server" && !handlerRedacts(x) {
+						bad(x, "HTTP server whose error replies are not redacted (Handler: redactErrors(...))")
+					}
 					// A record's Data built at once, as a map literal: its
 					// free-text keys and evidence keys.
 					if !recordLiterals[x] {
@@ -84,14 +116,11 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 						if !ok {
 							continue
 						}
-						if id, ok := kv.Key.(*ast.Ident); ok && strings.HasSuffix(id.Name, "EvidenceKey") {
-							bad(kv, "evidence written outside putEvidence: "+id.Name)
+						key, evidence := recordKey(kv.Key)
+						if evidence != "" {
+							bad(kv, "evidence written outside putEvidence: "+evidence)
 						}
-						lit, ok := kv.Key.(*ast.BasicLit)
-						if !ok || lit.Kind != token.STRING {
-							continue
-						}
-						if key, _ := strconv.Unquote(lit.Value); recordTextKeys[key] && !isCallTo(kv.Value, "recordText") {
+						if key != "" && !isCallTo(kv.Value, "recordText") {
 							if _, lit := kv.Value.(*ast.BasicLit); !lit {
 								bad(kv, "record text "+key+" initialized without recordText")
 							}
@@ -104,19 +133,29 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 					if isCallTo(x, "truncate") && len(x.Args) == 2 && !isIdent(x.Args[1], "groupReasonMax") && !redactingHeads[name] {
 						bad(x, "text cut before it is redacted: truncate outside "+strings.Join(slices.Sorted(maps.Keys(redactingHeads)), ", "))
 					}
-					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && strings.Contains(sel.Sel.Name, "Event") {
-						if inner, ok := sel.X.(*ast.SelectorExpr); ok && inner.Sel.Name == "events" && name != "event" {
-							bad(x, "Kubernetes event recorded outside Agent.event")
+					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "logrus") && sel.Sel.Name == "New" {
+						bad(x, "logger built without redact: logrus.New (use redact.NewLogger)")
+					}
+					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Create" || sel.Sel.Name == "Update" || sel.Sel.Name == "Patch") {
+						if inner, ok := sel.X.(*ast.CallExpr); ok && isSelectorCall(inner, "Events") && !eventMessagesRedacted(fn.Body) {
+							bad(x, "Kubernetes event created without redacting its message (redact.String)")
+						}
+						if sel.Sel.Name == "Patch" && len(x.Args) > 3 && (isSelectorCall(sel.X, "ConfigMaps") || configMapClients[identName(sel.X)]) && !metadataOnly(fn.Body, x.Args[3]) {
+							bad(x, "ConfigMap patched with more than its metadata")
 						}
 					}
-					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "logrus") && sel.Sel.Name == "New" && name == "New" {
-						bad(x, "New builds its logger without newAgentLogger")
+				case *ast.SelectorExpr:
+					if x.Sel.Name == "events" && name != "event" {
+						bad(x, "Kubernetes event recorder used outside Agent.event")
 					}
 				}
 				return true
 			})
 			if name == "New" && fn.Recv == nil && !agentLogFromFactory(fn.Body) {
 				bad(fn, "New does not give the Agent (its log field) the logger newAgentLogger built")
+			}
+			if name == "main" && fn.Recv == nil && !(callsSelector(fn.Body, "redact", "Install") && callsSelector(fn.Body, "logrus", "StandardLogger")) {
+				bad(fn, "main does not make the standard logger redact (redact.Install(logrus.StandardLogger()))")
 			}
 			if name == "newAgentLogger" && !callsSelector(fn.Body, "redact", "NewLogger") {
 				bad(fn, "newAgentLogger does not use redact.NewLogger")
@@ -158,6 +197,140 @@ func callsRedactingHelper(body ast.Node, name string) bool {
 	for _, h := range []string{"redactLines", "redactHead", "lastBytes"} {
 		if h != name && calls(body, h) {
 			return true
+		}
+	}
+	return false
+}
+
+// isSelectorCall is whether e calls a method named name: x.Name(...).
+func isSelectorCall(e ast.Expr, name string) bool {
+	c, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := c.Fun.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == name
+}
+
+func identName(e ast.Expr) string {
+	if id, ok := e.(*ast.Ident); ok {
+		return id.Name
+	}
+	return ""
+}
+
+// assignedFrom is the variables of body assigned only from expressions
+// from accepts.
+func assignedFrom(body ast.Node, from func(ast.Expr) bool) map[string]bool {
+	ok, other := map[string]bool{}, map[string]bool{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		as, isAs := n.(*ast.AssignStmt)
+		if !isAs {
+			return true
+		}
+		for i, l := range as.Lhs {
+			id, isID := l.(*ast.Ident)
+			if !isID {
+				continue
+			}
+			switch {
+			case len(as.Rhs) == len(as.Lhs) && from(as.Rhs[i]):
+				ok[id.Name] = true
+			case len(as.Rhs) == 1 && i == 0 && from(as.Rhs[0]):
+				ok[id.Name] = true // v, err := f()
+			default:
+				other[id.Name] = true
+			}
+		}
+		return true
+	})
+	for k := range other {
+		delete(ok, k)
+	}
+	return ok
+}
+
+// eventMessagesRedacted is whether every Message: of body's literals is
+// redact.String(...), or a variable only ever assigned that or a cut of
+// itself; and there is one.
+func eventMessagesRedacted(body ast.Node) bool {
+	var redacted func(ast.Expr) bool
+	vars := map[string]bool{}
+	redacted = func(e ast.Expr) bool {
+		if c, ok := e.(*ast.CallExpr); ok {
+			if sel, ok := c.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "redact") && sel.Sel.Name == "String" {
+				return true
+			}
+		}
+		if sl, ok := e.(*ast.SliceExpr); ok {
+			return vars[identName(sl.X)]
+		}
+		return false
+	}
+	// From every variable assigned redact.String(...) at all, drop those
+	// also assigned anything else, until none is: a cut of a variable is
+	// redacted when the variable is.
+	ast.Inspect(body, func(n ast.Node) bool {
+		if as, ok := n.(*ast.AssignStmt); ok && len(as.Lhs) == len(as.Rhs) {
+			for i, l := range as.Lhs {
+				if name := identName(l); name != "" && redacted(as.Rhs[i]) {
+					vars[name] = true
+				}
+			}
+		}
+		return true
+	})
+	for {
+		next := assignedFrom(body, redacted)
+		if len(next) == len(vars) {
+			break
+		}
+		vars = next
+	}
+	found, all := false, true
+	ast.Inspect(body, func(n ast.Node) bool {
+		if kv, ok := n.(*ast.KeyValueExpr); ok && isIdent(kv.Key, "Message") {
+			found = true
+			all = all && (redacted(kv.Value) || vars[identName(kv.Value)])
+		}
+		return true
+	})
+	return found && all
+}
+
+// metadataOnly is whether payload is a variable body assigns only from
+// json.Marshal of a map literal whose one key is "metadata".
+func metadataOnly(body ast.Node, payload ast.Expr) bool {
+	name := identName(payload)
+	return name != "" && assignedFrom(body, func(e ast.Expr) bool {
+		c, ok := e.(*ast.CallExpr)
+		if !ok || len(c.Args) != 1 {
+			return false
+		}
+		if sel, ok := c.Fun.(*ast.SelectorExpr); !ok || !isIdent(sel.X, "json") || sel.Sel.Name != "Marshal" {
+			return false
+		}
+		m, ok := c.Args[0].(*ast.CompositeLit)
+		if !ok || len(m.Elts) == 0 {
+			return false
+		}
+		for _, el := range m.Elts {
+			kv, ok := el.(*ast.KeyValueExpr)
+			lit, isLit := kv.Key.(*ast.BasicLit)
+			if !ok || !isLit || lit.Value != `"metadata"` {
+				return false
+			}
+		}
+		return true
+	})[name]
+}
+
+// handlerRedacts is whether an http.Server literal's Handler is
+// redactErrors(...).
+func handlerRedacts(cl *ast.CompositeLit) bool {
+	for _, el := range cl.Elts {
+		if kv, ok := el.(*ast.KeyValueExpr); ok && isIdent(kv.Key, "Handler") {
+			return isCallTo(kv.Value, "redactErrors")
 		}
 	}
 	return false
@@ -282,6 +455,12 @@ func TestRedactGuard_AgentWritesSinksThroughRedact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The agent's binary: its own loggers, before the Agent exists.
+	cmd, err := filepath.Glob("../../cmd/agent/*.go")
+	if err != nil || len(cmd) == 0 {
+		t.Fatalf("cmd/agent's sources are not here (%v): the guard must scan them", err)
+	}
+	paths = append(paths, cmd...)
 	var files []*ast.File
 	sawNew := false
 	for _, p := range paths {
@@ -333,6 +512,31 @@ func fine(cm *ConfigMap, err error) (map[string]string, logrus.Fields) {
 func boundOutput(s string) string { return s }
 func readTail(r io.Reader, max int) ([]byte, error) { return nil, nil }
 func marker(s string) string { return truncate(s, 64) }
+func more(d map[string]string, a *Agent, s string, kc kubernetes.Interface) {
+	d[groupGPUShareFailureKey] = s
+	d["gpushareEvidence"] = s
+	r := a.events
+	_ = logrus.NewEntry(logrus.New())
+	ev := &corev1.Event{Message: s}
+	_, _ = kc.CoreV1().Events("default").Create(ctx, ev, metav1.CreateOptions{})
+	cms := kc.CoreV1().ConfigMaps("ns")
+	patch, _ := json.Marshal(map[string]any{"data": map[string]string{"reason": s}})
+	_, _ = cms.Patch(ctx, "n", types.MergePatchType, patch, metav1.PatchOptions{})
+	_ = &http.Server{Handler: mux}
+	data := map[string]string{groupLastRestoreFailureKey: s}
+}
+func fineToo(kc kubernetes.Interface, s string, data map[string]string) {
+	m := redact.String(s)
+	if len(m) > 10 {
+		m = m[:10]
+	}
+	_, _ = kc.CoreV1().Events("default").Create(ctx, &corev1.Event{Message: m}, metav1.CreateOptions{})
+	patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"labels": nil}})
+	_, _ = kc.CoreV1().ConfigMaps("ns").Patch(ctx, "n", types.MergePatchType, patch, metav1.PatchOptions{})
+	_ = &http.Server{Handler: redactErrors(mux)}
+	data[groupGPUShareFailureKey] = recordText(s)
+}
+func main() {}
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "bypass.go", src, 0)
@@ -345,8 +549,9 @@ func marker(s string) string { return truncate(s, 64) }
 		"bypass.go:4:2: record text reason written without recordText",
 		"bypass.go:5:2: record text lastStall written without recordText",
 		"bypass.go:5:36: record text bounded without recordText",
-		"bypass.go:6:2: Kubernetes event recorded outside Agent.event",
-		"New builds its logger without newAgentLogger",
+		"bypass.go:6:2: Kubernetes event recorder used outside Agent.event",
+		"bypass.go:11:18: logger built without redact: logrus.New (use redact.NewLogger)",
+		"bypass.go:12:29: logger built without redact: logrus.New (use redact.NewLogger)",
 		"New does not give the Agent (its log field) the logger newAgentLogger built",
 		"bypass.go:15:30: record text reason initialized without recordText",
 		"bypass.go:15:72: evidence written outside putEvidence",
@@ -356,12 +561,21 @@ func marker(s string) string { return truncate(s, 64) }
 		"readTail keeps the partial line it cut: it does not call fromLineStart",
 		"text cut before it is redacted: truncate outside recordText, redactHead, truncateMiddle",
 		"newAgentLogger does not make the standard logger redact (redact.Install(logrus.StandardLogger()))",
+		"bypass.go:26:2: record text gpushareFailure written without recordText",
+		"bypass.go:27:2: evidence written outside putEvidence: \"gpushareEvidence\"",
+		"bypass.go:28:7: Kubernetes event recorder used outside Agent.event",
+		"bypass.go:29:22: logger built without redact: logrus.New (use redact.NewLogger)",
+		"bypass.go:31:9: Kubernetes event created without redacting its message (redact.String)",
+		"bypass.go:34:9: ConfigMap patched with more than its metadata",
+		"bypass.go:35:7: HTTP server whose error replies are not redacted (Handler: redactErrors(...))",
+		"bypass.go:36:28: record text lastRestoreFailure initialized without recordText",
+		"main does not make the standard logger redact (redact.Install(logrus.StandardLogger()))",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("guard missed %q; got:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n") + 1; n != 15 {
-		t.Errorf("guard reported %d violations, want 15 (fields and literals and recordText are allowed):\n%s", n, got)
+	if n := strings.Count(got, "\n") + 1; n != 25 {
+		t.Errorf("guard reported %d violations, want 25 (fields, literals, recordText and fineToo are allowed):\n%s", n, got)
 	}
 }

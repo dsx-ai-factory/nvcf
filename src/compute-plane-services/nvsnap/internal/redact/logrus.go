@@ -5,6 +5,7 @@ package redact
 
 import (
 	"fmt"
+	"regexp"
 
 	"github.com/sirupsen/logrus"
 )
@@ -32,6 +33,11 @@ func Install(l *logrus.Logger) {
 	}
 }
 
+// secretField is a field key that names a secret (password, hfToken,
+// api_key): its value is replaced whatever it is. Not key, overlayKey or
+// max_tokens, which name no secret.
+var secretFieldRE = regexp.MustCompile(`(?i)(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|credentials?|authorization|cookies?|signature|api_?keys?|access_?keys?|private_?keys?|secret_?keys?)$`)
+
 // hook redacts an entry in place. logrus hands hooks and the formatter a
 // copy of the entry (Entry.Dup), with its own Data, so the caller's entry
 // keeps its fields.
@@ -43,15 +49,19 @@ func (hook) Fire(e *logrus.Entry) error {
 	e.Message = String(e.Message)
 	data := make(logrus.Fields, len(e.Data))
 	for k, v := range e.Data {
+		if v != nil && secretFieldRE.MatchString(k) {
+			data[k] = Mark
+			continue
+		}
 		data[k] = Value(v)
 	}
 	e.Data = data
 	return nil
 }
 
-// Value is v, redacted: a string or text redacted; an error always its
-// redacted text, since a formatter given the error would call Error on it
-// (a typed-nil one panics); a Stringer or anything else replaced by its
+// Value is v, redacted: a string, text or []byte redacted (a []byte as
+// its text); an error always its redacted text, since a formatter given
+// the error would call Error on it (a typed-nil one panics); a Stringer or anything else replaced by its
 // redacted text only when redaction changes it (so a field keeps its type
 // unless it held a secret). Numbers and booleans are as they are. Its text
 // is fmt.Sprint's, which recovers from a typed-nil receiver's panic in
@@ -64,6 +74,8 @@ func Value(v any) any {
 		return x
 	case string:
 		return String(x)
+	case []byte:
+		return String(string(x))
 	case error:
 		return String(fmt.Sprint(x))
 	case []string:

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,7 +37,9 @@ func RecordDataFSBlockedEvent(ctx context.Context, kc kubernetes.Interface, node
 	if node == "" {
 		return errors.New("no node name (NODE_NAME unset)")
 	}
-	msg := fmt.Sprintf("nvsnap-agent will not run (%s): %s", v.Result, v.Reason)
+	// Redacted (internal/redact), then cut: the reason names paths and
+	// can carry what a mount's options held.
+	msg := redact.String(fmt.Sprintf("nvsnap-agent will not run (%s): %s", v.Result, v.Reason))
 	if len(msg) > dataFSEventMessageMax {
 		msg = msg[:dataFSEventMessageMax]
 	}
