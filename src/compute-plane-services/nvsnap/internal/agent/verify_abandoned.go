@@ -23,6 +23,10 @@ package agent
 // restore that ended cold while its namespace existed is a failure
 // (resolveColdVerify), counted as one, whenever the namespace goes.
 //
+// A v2 capture being verified whose namespace lives but that nothing can
+// verify (a failed write, or an agent stopped between two writes) is
+// ended restore-failed by the same sweep (resolveOrphanedVerify).
+//
 // The node reaper (reapNode) ends every such record in one sweep; a claim
 // of the record (claimGroupRecord) ends it first too, and admission and
 // the capture's checks (groupRecaptures) read it as ended before either
@@ -144,17 +148,27 @@ func (c *criuAutoRestorer) resolveAbandonedVerifies(ctx context.Context, now tim
 		c.a.log.WithError(err).Warn("CRIU capture: cannot list the group records to find abandoned verifications; trying on the next sweep")
 		return
 	}
+	c.retryRefusals(ctx)
+	n := c.a.namespaceCapture()
 	for i := range records.Items {
 		r := &records.Items[i]
 		key, ok := strings.CutPrefix(r.Name, criuGroupConfigMapPrefix)
-		if !ok || !c.verifyEnded(ctx, r.Data) {
+		if !ok {
+			continue
+		}
+		if !c.verifyEnded(ctx, r.Data) {
+			// Its namespace lives: ended only when nothing can verify it
+			// any more (resolveOrphanedVerify).
+			if _, v2 := r.Data[nscapture.SchemaVersionKey]; v2 && n != nil && r.Data["state"] == criuGroupStateVerifying {
+				n.resolveOrphanedVerify(ctx, key, r.Data, now, logrus.NewEntry(c.a.log))
+			}
 			continue
 		}
 		ns := r.Data["sourceNamespace"]
 		if _, v2 := r.Data[nscapture.SchemaVersionKey]; v2 {
 			// A verify restore that ended cold failed, wherever its
 			// namespace is now.
-			if n := c.a.namespaceCapture(); n != nil && n.resolveColdVerify(ctx, key, ns, logrus.NewEntry(c.a.log)) {
+			if n != nil && n.resolveColdVerify(ctx, key, ns, logrus.NewEntry(c.a.log)) {
 				continue
 			}
 		}

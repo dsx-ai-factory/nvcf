@@ -290,7 +290,13 @@ and why; once the cause is fixed, delete the record to capture the configuration
 A `verifying` record whose namespace has ended (deleted, or created again under the same name) becomes `abandoned`, a
 final state, in the same sweep. It does not block the configuration's next capture: abandoned captures are not
 spent attempts. The exception is a verify restore that ended cold while its namespace still existed: the record becomes
-`restore-failed`, not `abandoned`, and the capture spends an attempt like any failed capture. A configuration abandoned 3 times starts cold until its record retires as `idle`; to capture it
+`restore-failed`, not `abandoned`, and the capture spends an attempt like any failed capture.
+
+A `verifying` record whose namespace still exists but that nothing can verify any more is ended `restore-failed` by
+the same sweep, 70 min after its claim: its namespace has no restore session, or only an older capture's (the agent
+stopped, or a write failed, between publishing the record and opening the session), or the session is `restored` but
+the record has no `restoredPods`. Warning `nothing can verify the capture`. A structural refusal whose write failed is
+written again by the sweep, as the refusal, by the agent that found it. A configuration abandoned 3 times starts cold until its record retires as `idle`; to capture it
 sooner, delete the record.
 
 ## Rails fetch on device-plugin NICs (`agent.rails.nicMode: resource`)

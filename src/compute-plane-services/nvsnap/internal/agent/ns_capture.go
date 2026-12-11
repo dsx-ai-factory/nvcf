@@ -912,7 +912,92 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec ns
 		written = true
 		return true
 	})
+	if failure != nil && failure.Class() == nscapture.Structural {
+		if err != nil {
+			// Kept for the recovery sweep to write again as the refusal
+			// (retryRefusals): left capturing, the claim would go stale
+			// and the configuration be captured again as an ordinary
+			// attempt, freezing its next instance for a known refusal.
+			e.n.c.pendingRefusals.Store(key, func(ctx context.Context) error {
+				if _, err := e.CommitRecord(ctx, key, started, rec, failure); err != nil && !apierrors.IsNotFound(err) {
+					return err
+				}
+				e.n.c.pendingRefusals.Delete(key) // written, taken over, or the record is gone
+				return nil
+			})
+		} else {
+			e.n.c.pendingRefusals.Delete(key)
+		}
+	}
 	return written, err
+}
+
+// retryRefusals writes again each structural refusal whose commit failed
+// (nsEngine.CommitRecord), until it is written or its claim was taken
+// over. One kept only in this agent's memory is lost with the agent: its
+// claim then goes stale and is captured again.
+func (c *criuAutoRestorer) retryRefusals(ctx context.Context) {
+	c.pendingRefusals.Range(func(k, v any) bool {
+		if err := v.(func(context.Context) error)(ctx); err != nil {
+			c.a.log.WithError(err).WithField("record", k).Warn("namespace capture: cannot write a structural refusal; trying on the next sweep")
+		}
+		return true
+	})
+}
+
+// verifyOrphanAfter is how long after its claim a capture being verified
+// may have no session of its own: past the time a capture can still be
+// committing (criuGroupCaptureTimeout), as a stale claim is.
+const verifyOrphanAfter = criuGroupCaptureTimeout + 10*time.Minute
+
+// verifyOrphaned says why v2 record d of key, a capture being verified in
+// its own namespace, can no longer be verified, given its namespace's
+// session sess (nil: none): "" when it still can. A failed write, or an
+// agent stopped between two writes, leaves one: published verifying with
+// no session opened (none, or an older capture's), or restored with its
+// pods unrecorded (verification reads only those).
+func verifyOrphaned(d map[string]string, key string, sess *nscapture.Session, now time.Time) string {
+	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateVerifying || d["sourceNamespace"] == "" {
+		return ""
+	}
+	started, err := time.Parse(time.RFC3339, d["startedAt"])
+	if err != nil || now.Sub(started) <= verifyOrphanAfter {
+		return ""
+	}
+	switch {
+	case sess == nil:
+		return "its namespace has no restore session"
+	case sess.Record != key || sess.CreatedAt.Before(started):
+		return "its namespace's restore session is another capture's"
+	case sess.State == nscapture.SessionRestored && d[groupRestoredPodsKey] == "":
+		return "its verify restore's pods were not recorded"
+	}
+	return ""
+}
+
+// resolveOrphanedVerify ends record key, read as d, when nothing can
+// verify it (verifyOrphaned): restore-failed, so the configuration is
+// captured again while attempts remain, rather than left verifying and
+// refusing its other namespaces until its own ends.
+func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map[string]string, now time.Time, log *logrus.Entry) {
+	ctx = context.WithoutCancel(ctx)
+	sess, err := n.sessions.Get(ctx, d["sourceNamespace"])
+	if err != nil || verifyOrphaned(d, key, sess, now) == "" {
+		return
+	}
+	var why string
+	if err := n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		why = verifyOrphaned(d, key, sess, now)
+		return why != "" && endCapture(d, d["startedAt"], "nothing can verify the capture: "+why)
+	}); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end a capture nothing can verify; trying on the next sweep")
+		}
+		return
+	}
+	if why != "" {
+		log.WithFields(logrus.Fields{"record": key, "reason": why}).Warn("namespace restore: nothing can verify the capture; it failed, and a later warm instance captures again while attempts remain")
+	}
 }
 
 func (e *nsEngine) EndCapture(ctx context.Context, key, started, why string) {

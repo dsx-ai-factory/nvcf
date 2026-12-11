@@ -102,6 +102,9 @@ type criuAutoRestorer struct {
 	goneSince   sync.Map // restored pod UID -> when its engine was first seen gone
 	verdicts    sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
 	seenReady   sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
+	// pendingRefusals: group key -> a structural refusal whose commit
+	// failed, written again by the recovery sweep (retryRefusals).
+	pendingRefusals sync.Map
 	// captureDecided: leader pod UID -> struct{}: whether its instance is
 	// captured is settled (captured, failed or refused), so it is not
 	// held out of service for it (capture_hold.go).
