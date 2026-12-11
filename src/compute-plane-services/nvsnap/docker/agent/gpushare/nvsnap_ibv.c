@@ -1617,6 +1617,13 @@ static const char *reopen_name(struct vctx *c, const struct devname *now, int n_
                                char *reply, size_t n)
 {
     if (!by_pos) return c->cap;
+    /* Fewer devices than at the release: the allocation shrank, whatever
+     * this device's position (and before any order is compared). */
+    if (n_now < n_cap_devs) {
+        snprintf(reply, n, "err RDMA device %s is not here, and this process has %d RDMA device(s) where it had %d",
+                 c->cap, n_now, n_cap_devs);
+        return NULL;
+    }
     if (basis == ORDER_NONE || cap_basis == ORDER_NONE) {
         snprintf(reply, n, "err RDMA device %s is not here, and the PCI order of this process's devices is not known "
                  "(sysfs gave some an address and not others): cannot match it by position", c->cap);
@@ -1631,9 +1638,6 @@ static const char *reopen_name(struct vctx *c, const struct devname *now, int n_
     for (int p = 0; p < n_cap_devs; p++)
         if (!strcmp(cap_devs[p].name, c->cap)) {
             if (p < n_now) return now[p].name;
-            snprintf(reply, n, "err RDMA device %s is not here, and this process has %d RDMA device(s) where it had %d",
-                     c->cap, n_now, n_cap_devs);
-            return NULL;
         }
     snprintf(reply, n, "err RDMA device %s is not here", c->cap);
     return NULL;
@@ -1698,8 +1702,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
      * (or before the first) and never closed: nothing to restore, it
      * neither chooses the mapping nor is checked against it. */
     for (int i = 0; i < n_ctxs; i++) by_pos |= ctxs[i]->cap[0] && !(l && find_dev(l, nd, ctxs[i]->cap));
-    by_pos |= by_pos_kept;
-    if (by_pos) by_pos_kept = 1;
+    by_pos |= by_pos_kept;  /* set once a device was opened by position (below) */
     if (by_pos && l) n_now = dev_order(l, nd, now, &basis);
     /* A device an earlier attempt opened must still be the one at its
      * position: the devices changed between the attempts otherwise. */
@@ -1750,6 +1753,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
             break;
         }
+        if (by_pos) by_pos_kept = 1;  /* this device stays open where its position put it */
         for (int k = 0; k < c->n_ports && !bad; k++) {
             struct ibv_port_attr pa;
             if (!R.query_port(c->real, c->ports[k].port, (struct _compat_ibv_port_attr *)&pa)) c->ports[k].cur_lid = pa.lid;

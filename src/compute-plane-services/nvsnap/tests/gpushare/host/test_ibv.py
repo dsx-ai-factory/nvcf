@@ -543,6 +543,16 @@ int main(int argc, char **argv)
         move();
         if (round == 0 && !strcmp(pod, "renamed")) nics("nicB", "nicA", 2);
         if (round == 0 && !strcmp(pod, "fewer")) nics("nicB", "nicA", 1);
+        if (round == 0 && !strcmp(pod, "none")) nics("nicB", "nicA", 0);
+        if (round == 0 && !strcmp(pod, "early")) {
+            /* fake0 is missing for the first attempt, which opens nothing
+             * (the release's order is not known: no match by position); it
+             * is back for the retry, which must then match by name. */
+            nics("fake1", "nicC", 2);
+            int r = restore(rep, sizeof(rep));
+            printf("round=0 first: %d %s\n", r, rep);
+            nics("fake0", "fake1", 2);
+        }
         if (round == 0 && (!strcmp(pod, "kept") || !strcmp(pod, "returned"))) {
             nics("fake1", "nicC", 2);
             fail_open("nicC");
@@ -1025,6 +1035,23 @@ int main(int argc, char **argv)
         n = cq->context->ops.poll_cq(cq, 16, wc);
         for (int i = 0; i < n; i++) k += wc[i].wr_id == MARKER;
         printf("fence=%d fence_again=%d markers_to_nccl=%d\n", r, again, k);
+        return 0;
+    }
+    if (!strcmp(c, "onefewer")) {
+        /* Review: the release saw two NICs (fake0, fake1) and the process
+         * opened only fake0; the replacement has one NIC (nicB). fake0's
+         * position is below the new count, yet the allocation is smaller:
+         * the restore must refuse, naming both counts. */
+        int nd;
+        struct ibv_device **l = ibv_get_device_list(&nd);
+        fakes();
+        if (nd != 2 || !ibv_open_device(l[0])) return printf("setup\n"), 1;
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        void (*nics)(const char *, const char *, int) = dlsym(real_lib, "fake_nics");
+        nics("nicB", "nicA", 1);
+        int r = nvsnap_ibv_restore(rep, sizeof(rep));
+        printf("restore=%d\nreply: %s\n", r, rep);
         return 0;
     }
     if (!strcmp(c, "manymoves")) {
@@ -2261,8 +2288,35 @@ class Ibv(unittest.TestCase):
     def test_restore_with_fewer_nics_fails(self):
         p = self.app("fewer")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("restore: err RDMA device fake1 is not here, and this process has 1 RDMA device(s) where it had 2",
+        self.assertIn("restore: err RDMA device fake0 is not here, and this process has 1 RDMA device(s) where it had 2",
                       p.stdout)
+
+    def test_restore_on_a_smaller_allocation_fails_even_for_an_early_position(self):
+        # Review: only fake0 (position 0) was open; one NIC is left, so
+        # position 0 exists, but the allocation shrank from 2 to 1.
+        out = self.probe("onefewer")
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err RDMA device fake0 is not here, and this process has 1 RDMA device(s) where it had 2",
+                      self.probe_stdout)
+
+    def test_restore_with_no_nics_names_the_counts(self):
+        # Review: with no NIC left the reply named an ordering mismatch.
+        p = self.app("none")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("this process has 0 RDMA device(s) where it had 2", p.stdout)
+
+    def test_retry_after_an_attempt_that_opened_nothing_matches_by_name(self):
+        # Review: an attempt that failed before opening any device still
+        # kept the match by position; with the release's order unknown,
+        # every retry then failed though every captured name was back.
+        self.no_pci = "fake0"
+        try:
+            p = self.app("early")
+        finally:
+            self.no_pci = None
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device fake0 is not here, and the PCI order", p.stdout)
+        self.assertIn("round=0 restored: ok re-created 4 queue pair(s)\n", p.stdout)
 
     def probe(self, case, how=None, **env):
         e = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake)
