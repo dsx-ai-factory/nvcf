@@ -145,7 +145,10 @@ records: an agent restarted after a data root change, forward or back, takes up 
 
 The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
-is read back after the append to check the block.
+is read back after the append to check the block. A kubelet rewrite around the append (its truncate before it, its
+write at offset 0 after) can cut the block, leaving its tail after kubelet's lines; the block is appended again from a
+fresh read, in the same call or at the keeper's next check. The tail stays, as another writer's lines; a tail that names a
+restored name with another address is a collision, reported and left as it is.
 
 A name the plan cannot place fails the group restore before any member restores: a name two captured pods claim, or
 a member captured without names beside members with them.

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -522,7 +523,10 @@ func resolveFirst(hosts, name string) string {
 			line = line[:i]
 		}
 		f := strings.Fields(line)
-		for _, n := range f[min(1, len(f)):] {
+		if len(f) < 2 || net.ParseIP(f[0]) == nil {
+			continue // neither resolver takes a line without an address
+		}
+		for _, n := range f[1:] {
 			if strings.EqualFold(n, name) {
 				return f[0]
 			}
@@ -541,7 +545,10 @@ func resolveAll(hosts, name string) []string {
 			line = line[:i]
 		}
 		f := strings.Fields(line)
-		for _, n := range f[min(1, len(f)):] {
+		if len(f) < 2 || net.ParseIP(f[0]) == nil {
+			continue // neither resolver takes a line without an address
+		}
+		for _, n := range f[1:] {
 			if strings.EqualFold(n, name) && !slices.Contains(out, f[0]) {
 				out = append(out, f[0])
 			}
@@ -843,5 +850,104 @@ func TestHostAliasRecordsAfterTheRootChanged(t *testing.T) {
 				return strings.Contains(string(b), "10.1.0.10\tldr-0\n")
 			}, "names kept by the agent after the root change")
 		})
+	}
+}
+
+// kubelet's rewrite (open with O_TRUNC, then one write at offset 0) can
+// land around the restore's append: the append goes onto the emptied
+// file, and kubelet's write then covers its first bytes, leaving the tail
+// of the block after kubelet's lines. That partial block is repaired by
+// the same call or the next one (one keeper tick), append-only: every name
+// then resolves to its restored peer alone, and kubelet's lines stay.
+func TestEnsureHostAliases_RepairsABlockKubeletsRewriteCut(t *testing.T) {
+	long := strings.TrimSuffix(strings.Repeat(strings.Repeat("a", 60)+".", 5), ".")
+	aliases := []hostAlias{
+		{IP: "10.1.0.10", Names: []string{long, "ldr-0"}},
+		{IP: "10.1.0.11", Names: []string{"wkr-0"}},
+		{IP: "10.1.0.12", Names: []string{"wkr-1"}},
+	}
+	whole, err := withHostAliases([]byte(kubeletHosts), aliases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := whole[len(kubeletHosts):]
+	if len(block) <= len(kubeletHosts) || len(kubeletHosts) <= len(hostsBlockBegin)+len("10.1.0.10\t") {
+		t.Fatalf("setup: kubelet's write must end inside the long name (%d, %d)", len(kubeletHosts), len(block))
+	}
+	check := func(t *testing.T, p string) {
+		t.Helper()
+		b, _ := os.ReadFile(p)
+		s := string(b)
+		if !strings.HasPrefix(s, kubeletHosts) || !strings.Contains(s, string(block)) {
+			t.Fatalf("not repaired to kubelet's lines and the whole block:\n%s", s)
+		}
+		for _, a := range aliases {
+			for _, n := range a.Names {
+				if got := resolveFirst(s, n); got != a.IP {
+					t.Errorf("glibc first match for %s: %q, want %s", n, got, a.IP)
+				}
+				if got := resolveAll(s, n); !reflect.DeepEqual(got, []string{a.IP}) {
+					t.Errorf("getaddrinfo/Go for %s: %v, want %s alone", n, got, a.IP)
+				}
+			}
+		}
+	}
+
+	t.Run("cut within the call", func(t *testing.T) {
+		base := t.TempDir()
+		p := fakeHostsProc(t, base, 77, kubeletHosts, 1)
+		once := false
+		testHostsHooks.Store(&hostsHooks{pid: 77,
+			beforeWrite: func() {
+				if !once {
+					_ = os.Truncate(p, 0) // kubelet's open(O_TRUNC)
+				}
+			},
+			afterWrite: func() {
+				if once {
+					return
+				}
+				once = true
+				f, err := os.OpenFile(p, os.O_WRONLY, 0) // kubelet's write, at offset 0
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = f.WriteAt([]byte(kubeletHosts), 0)
+				_ = f.Close()
+			}})
+		t.Cleanup(func() { testHostsHooks.Store(nil) })
+		_ = ensureHostAliases(base, 77, aliases)
+		testHostsHooks.Store(nil)
+		if err := ensureHostAliases(base, 77, aliases); err != nil {
+			t.Fatalf("next tick: %v", err)
+		}
+		check(t, p)
+	})
+
+	t.Run("cut after the read-back", func(t *testing.T) {
+		base := t.TempDir()
+		cut := kubeletHosts + string(block[len(kubeletHosts):])
+		p := fakeHostsProc(t, base, 78, cut, 1)
+		if err := ensureHostAliases(base, 78, aliases); err != nil {
+			t.Fatalf("one tick: %v", err)
+		}
+		check(t, p)
+	})
+}
+
+// A cut that leaves a line naming a restored name with a wrong address (a
+// digit of the address covered) cannot be repaired by appending: refused
+// and reported, the file left as it is.
+func TestEnsureHostAliases_RefusesACutThatMisnamesAPeer(t *testing.T) {
+	base := t.TempDir()
+	cut := kubeletHosts + "0.1.0.10\tldr-0\n" + hostsBlockEnd + "\n"
+	p := fakeHostsProc(t, base, 79, cut, 1)
+	err := ensureHostAliases(base, 79, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}})
+	if err == nil || !strings.Contains(err.Error(), "ldr-0") {
+		t.Errorf("a misnamed peer: %v, want an error naming ldr-0", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != cut {
+		t.Errorf("file changed:\n%s", b)
 	}
 }

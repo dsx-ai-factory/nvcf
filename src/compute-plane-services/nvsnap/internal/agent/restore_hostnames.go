@@ -307,9 +307,12 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 				at = len(outside)
 			}
 			in = true
-		case isLine(l, hostsBlockEnd):
+		case in && isLine(l, hostsBlockEnd):
 			in = false
 		case !in:
+			// An end line outside a block is what a kubelet rewrite
+			// left of an earlier block (ensureHostAliases): another
+			// writer's line now, kept like any other.
 			outside = append(outside, l)
 		}
 	}
@@ -401,6 +404,7 @@ type hostsHooks struct {
 	pid         int
 	read        func(cur []byte)
 	beforeWrite func()
+	afterWrite  func()
 }
 
 var testHostsHooks atomic.Pointer[hostsHooks]
@@ -419,8 +423,13 @@ var errHostsChanging = errors.New("being rewritten")
 // (an empty file, no kubelet header) is never written on; it is tried
 // again, a bounded number of times. kubelet writes a pod's file (a few
 // hundred bytes) in one write(2), so a read sees it empty or whole. After
-// the append the file is read back and must hold the block as wanted. A
-// collision (withHostAliases) writes nothing.
+// the append the file is read back and must be kubelet's with the whole
+// block as wanted; otherwise (a kubelet rewrite cut the block) the block
+// is appended again from a fresh read, and the next call (keeper tick)
+// repairs a cut that lands after the read-back the same way. The tail of
+// a cut block stays (it is not the restore's to remove); one that names a
+// restored name with another address is a collision: reported, never
+// written over. A collision (withHostAliases) writes nothing.
 func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
 	var n int
@@ -455,12 +464,26 @@ func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 		if err := appendHostsFile(procBase, pid, want[len(cur):]); err != nil {
 			return fmt.Errorf("write %s: %w", p, err)
 		}
+		if h := testHostsHooks.Load(); h != nil && h.pid == pid && h.afterWrite != nil {
+			h.afterWrite()
+		}
+		// Read back: a kubelet rewrite around the append (its truncate
+		// before it, its write at offset 0 after) leaves the file empty
+		// but for the block, or kubelet's lines and the block's tail.
+		// Either is repaired from a fresh read, by appending again.
 		now, err := readHostsFile(procBase, pid)
 		if err != nil {
 			return fmt.Errorf("read back %s: %w", p, err)
 		}
-		if again, err := withHostAliases(now, aliases); err != nil || !bytes.Equal(again, now) {
-			return fmt.Errorf("%s: %w: the block is not as written on reading it back", p, errHostsChanging)
+		if !bytes.HasPrefix(now, []byte(kubeletHostsHeader)) {
+			continue
+		}
+		again, err := withHostAliases(now, aliases)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if !bytes.Equal(again, now) {
+			continue
 		}
 		return nil
 	}
