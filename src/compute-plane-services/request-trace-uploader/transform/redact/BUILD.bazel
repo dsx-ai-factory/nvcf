@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "redact",
     srcs = [
+        "keep.go",
         "redact.go",
         "scan.go",
     ],
@@ -19,7 +20,10 @@ alias(
 
 go_test(
     name = "redact_test",
-    srcs = ["redact_test.go"],
+    srcs = [
+        "keep_test.go",
+        "redact_test.go",
+    ],
     data = glob(["testdata/**"]),
     embed = [":redact"],
     deps = ["//src/compute-plane-services/request-trace-uploader/transform/jsonvalue"],

@@ -322,6 +322,7 @@ fn record_proxy_attempt_start(
     chosen: &RoutedInferenceServerSnapshot,
 ) {
     info!(
+        request_id = %run.request.request_inputs.request_id,
         routing_key = ?run.request.request_inputs.target.routing_key,
         model_id = %run.model_id(),
         input_tokens = run.request.request_inputs.input_tokens,
@@ -619,10 +620,11 @@ mod tests {
     use super::super::request::{ProxyRequestInputs, parse_proxy_request_inputs};
     use super::super::retry::ReplayableRequestBody;
     use super::super::run::PreparedProxyRequest;
-    use super::super::test_support::test_proxy_app_state;
+    use super::super::test_support::{CapturedLogs, test_proxy_app_state};
     use crate::load_balancer::LoadBalancerCandidateChoice;
     use crate::routing_state::{
-        RegistrationIdentity, RoutingTargetKey, StargateState, test_registration_generation,
+        RegistrationIdentity, RoutedClusterSnapshot, RoutingTargetKey, RoutingTargetSnapshot,
+        StargateState, test_registration_generation,
     };
 
     fn chat_request_inputs(target: RoutingTargetKey) -> ProxyRequestInputs {
@@ -633,6 +635,86 @@ mod tests {
         let mut inputs = parse_proxy_request_inputs(&headers).unwrap();
         inputs.target = target;
         inputs
+    }
+
+    fn test_attempt_backend() -> RoutedInferenceServerSnapshot {
+        RoutedInferenceServerSnapshot {
+            registration: test_registration_generation(RegistrationIdentity {
+                inference_server_id: "backend-a".to_string(),
+                cluster_id: "cluster-a".to_string(),
+                inference_server_url: "quic://127.0.0.1:5000".to_string(),
+                routing_key: None,
+                reverse_tunnel: false,
+            }),
+            cluster_id: "cluster-a".to_string(),
+            inference_server_id: "backend-a".to_string(),
+            inference_server_url: "quic://127.0.0.1:5000".to_string(),
+            stats: ModelStats::default(),
+            rtt: Duration::from_millis(1),
+            snapshot_updated_at: Instant::now(),
+            update_received_at: Instant::now(),
+            status: InferenceServerStatus::Active,
+            reverse_tunnel: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_attempt_start_logs_request_id_at_info() {
+        let app = test_proxy_app_state();
+        let target = RoutingTargetKey::new(None, "model-a");
+        let resolution = app
+            .lb_router
+            .resolve_algorithm_override(&target.model_id, None)
+            .unwrap();
+        let chosen = test_attempt_backend();
+        let selected = SelectedClusterRun::new(
+            RoutingTargetSnapshot::for_test(vec![RoutedClusterSnapshot {
+                cluster_id: chosen.cluster_id.clone(),
+                stats: chosen.stats.clone(),
+                rtt: chosen.rtt,
+                snapshot_updated_at: chosen.snapshot_updated_at,
+                status: chosen.status,
+                active_backend_count: 1,
+            }]),
+            resolution.selection(LoadBalancerCandidateChoice::with_rank_depth_1(0)),
+            0,
+        );
+        let request = PreparedProxyRequest {
+            lb_resolution: resolution,
+            request_inputs: chat_request_inputs(target),
+            endpoint_name: "chat_completions",
+            method: Method::POST,
+            path_and_query: "/v1/chat/completions".to_string(),
+            forwarded_headers: HeaderMap::new(),
+            retry_deadline: None,
+            request_start: Instant::now(),
+            replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
+                .unwrap(),
+        };
+        let run = ProxyRequestRun::new(&app, request);
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            record_proxy_attempt_start(&run, &selected, &chosen);
+        });
+
+        let output = logs.contents();
+        assert!(
+            output.lines().any(|line| {
+                line.contains("INFO")
+                    && line.contains("proxying request")
+                    && line
+                        .split_whitespace()
+                        .any(|field| field == "request_id=req-1")
+            }),
+            "expected the proxy attempt INFO event to include request_id=req-1, got {output}"
+        );
     }
 
     #[test]
@@ -889,24 +971,7 @@ mod tests {
         };
         let mut run = ProxyRequestRun::new(app, request);
         run.attempt_counters.has_non_overload_retry = has_non_overload_retry;
-        let chosen = RoutedInferenceServerSnapshot {
-            registration: test_registration_generation(RegistrationIdentity {
-                inference_server_id: "backend-a".to_string(),
-                cluster_id: "cluster-a".to_string(),
-                inference_server_url: "quic://127.0.0.1:5000".to_string(),
-                routing_key: None,
-                reverse_tunnel: false,
-            }),
-            cluster_id: "cluster-a".to_string(),
-            inference_server_id: "backend-a".to_string(),
-            inference_server_url: "quic://127.0.0.1:5000".to_string(),
-            stats: ModelStats::default(),
-            rtt: Duration::from_millis(1),
-            snapshot_updated_at: Instant::now(),
-            update_received_at: Instant::now(),
-            status: InferenceServerStatus::Active,
-            reverse_tunnel: false,
-        };
+        let chosen = test_attempt_backend();
         finish_attempt(
             &run,
             &chosen,
