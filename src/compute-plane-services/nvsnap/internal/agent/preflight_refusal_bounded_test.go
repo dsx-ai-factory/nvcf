@@ -114,6 +114,14 @@ func TestRefusalUnderAnUnknownBundleIsSettled(t *testing.T) {
 	if again, err := c.groupRecaptures(ctx, d, pfrNew); err != nil || !again {
 		t.Errorf("another namespace is not preflighted: %v %v", again, err)
 	}
+	// Admission agrees: the refused namespace falls back to the cachedir,
+	// another namespace is admitted for CRIU.
+	if fb, ok := a.criuFallbackFor(ctx, pfrOld, "cache://cfg", 0, ""); !ok || fb.Reason != criuGroupStateFailed {
+		t.Errorf("the refused namespace does not fall back under the unknown bundle: %+v %v", fb, ok)
+	}
+	if fb, ok := a.criuFallbackFor(ctx, pfrNew, "cache://cfg", 0, ""); ok {
+		t.Errorf("another namespace falls back on the refusal: %+v", fb)
+	}
 }
 
 // A capture's claim abandoned at the attempt limit falls back as a failed

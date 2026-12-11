@@ -127,7 +127,8 @@ restarted after an agent upgrade, RDMA devices released, a companion opted in) o
 A refusal is of the namespace it refused, told by the namespace's UID, and of the bundle that refused it: the
 record holds `refused.<namespace UID>=<bundle>/<write token>` for each namespace refused, the bundle being the one it
 was last refused under (`refusedIn`, `refusalRetries`, `isRefusal` in `criu_fallback.go`). An agent whose bundle is
-unknown (`""`) refuses under that bundle, and its refusal settles the namespace for it like any other. What the preflight found may belong to one deployment only: a companion admitted by an older
+unknown (`""`) refuses under that bundle, and its refusal settles the namespace for it like any other: the namespace
+is not preflighted again there, and falls back. What the preflight found may belong to one deployment only: a companion admitted by an older
 webhook, before it injected `GODEBUG=multipathtcp=0`, holds MPTCP sockets that the same companion admitted after the
 fix does not. A namespace deleted and recreated under its old name has a new UID, so it is decided afresh.
 

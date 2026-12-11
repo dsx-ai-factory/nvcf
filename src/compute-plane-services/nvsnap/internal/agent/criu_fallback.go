@@ -127,16 +127,16 @@ func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string
 	default:
 		return ""
 	}
-	if bundle == "" {
-		return ""
-	}
+	// A refusal first: an unknown bundle ("") is a bundle like any other
+	// for it (refusedIn), so its namespace falls back as its capture is
+	// settled (groupRecaptures).
 	if isRefusal(d) {
 		if nsUID != "" && refusalRetries(d, nsUID, bundle) {
 			return ""
 		}
 		return d["state"]
 	}
-	if criuGroupRecaptures(d, now, bundle) {
+	if bundle == "" || criuGroupRecaptures(d, now, bundle) {
 		return ""
 	}
 	return d["state"]
