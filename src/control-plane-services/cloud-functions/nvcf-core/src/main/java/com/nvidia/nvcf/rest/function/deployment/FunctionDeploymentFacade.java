@@ -135,19 +135,19 @@ public class FunctionDeploymentFacade {
     }
 
     public UpdateGpuSpecificationResponse updateGpuSpecification(
+            String callerNcaId,
             FunctionDeploymentEntity deploymentEntity,
             UUID gpuSpecificationId,
             UpdateGpuSpecificationRequest updateGpuSpecRequest,
             HttpServletRequest httpServletRequest,
             Authentication authentication) {
         var payloadBuilder = auditEventPayloadBuilder(httpServletRequest, authentication);
-        var ncaId = deploymentEntity.getNcaId();
         var dto = gpuSpecificationService.updateGpuSpecification(
                 deploymentEntity,
                 gpuSpecificationId,
                 updateGpuSpecRequest,
                 payloadBuilder,
-                function -> privateFunctionMatch(ncaId, authentication, function));
+                function -> privateFunctionMatch(callerNcaId, authentication, function));
         return new UpdateGpuSpecificationResponse(dto);
     }
 

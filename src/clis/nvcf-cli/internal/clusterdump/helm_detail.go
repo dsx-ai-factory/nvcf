@@ -93,28 +93,50 @@ func redactValues(v map[string]interface{}, opts DumpOptions) map[string]interfa
 	if v == nil || !opts.redactSecrets() {
 		return v
 	}
-	if m, ok := redactValueTree("", v).(map[string]interface{}); ok {
+	if m, ok := redactValueTree("", false, v).(map[string]interface{}); ok {
 		return m
 	}
 	return v
 }
 
-func redactValueTree(key string, val interface{}) interface{} {
+func isEnvPair(m map[string]interface{}) bool {
+	name, hasName := m["name"].(string)
+	_, hasValue := m["value"]
+	return hasName && hasValue && sensitiveKeyRe.MatchString(name)
+}
+
+func redactValueTree(key string, sensitive bool, val interface{}) interface{} {
+	// If the key itself is sensitive, everything below it is sensitive.
+	if !sensitive && sensitiveKeyRe.MatchString(key) {
+		sensitive = true
+	}
+
 	switch t := val.(type) {
 	case map[string]interface{}:
+		if !sensitive && isEnvPair(t) {
+			m := make(map[string]interface{}, len(t))
+			for k, v := range t {
+				if k == "value" {
+					m[k] = redactValueTree(k, true, v)
+				} else {
+					m[k] = redactValueTree(k, sensitive, v)
+				}
+			}
+			return m
+		}
 		m := make(map[string]interface{}, len(t))
 		for k, v := range t {
-			m[k] = redactValueTree(k, v)
+			m[k] = redactValueTree(k, sensitive, v)
 		}
 		return m
 	case []interface{}:
 		s := make([]interface{}, len(t))
 		for i, v := range t {
-			s[i] = redactValueTree(key, v)
+			s[i] = redactValueTree(key, sensitive, v)
 		}
 		return s
 	case string:
-		if sensitiveKeyRe.MatchString(key) {
+		if sensitive {
 			return maskValue(t)
 		}
 		return t
