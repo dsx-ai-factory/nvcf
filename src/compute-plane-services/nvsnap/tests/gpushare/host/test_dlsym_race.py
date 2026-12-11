@@ -78,7 +78,7 @@ static void *loop(void *arg)
     __atomic_store_n(&started, 1, __ATOMIC_SEQ_CST);
     while (!__atomic_load_n(&done, __ATOMIC_SEQ_CST)) {
         if (dlsym(RTLD_DEFAULT, "setenv") != (void *)setenv) bad++;
-        calls++;
+        __atomic_add_fetch(&calls, 1, __ATOMIC_SEQ_CST);
     }
     return NULL;
 }
@@ -98,6 +98,9 @@ int main(int argc, char **argv)
     /* Keep the loop going past the check's resolve. */
     struct timespec ts = { 0, 5000000 };
     nanosleep(&ts, NULL);
+    /* Stop only after the loop has completed a lookup: a descheduled
+     * worker must not exit with calls=0 when resolution is correct. */
+    while (!__atomic_load_n(&calls, __ATOMIC_SEQ_CST)) sched_yield();
     __atomic_store_n(&done, 1, __ATOMIC_SEQ_CST);
     pthread_join(t, NULL);
     printf("check=%d resolved=%d calls_ok=%d bad=%ld\n", r, ibv.count != NULL, calls > 0, bad);
