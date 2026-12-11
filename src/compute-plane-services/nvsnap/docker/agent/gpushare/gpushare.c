@@ -568,19 +568,45 @@ static void rtn_new(CUmemGenericAllocationHandle h)
     for (int i = n_rtns - 1; i >= 0; i--) if (rtns[i].h == h) DEL(rtns, i);
 }
 
+/* A process on this node that resolved one of our export ids over the
+ * control socket (whose, whosefab, export, live): it may map the
+ * allocation. Once the id dies here (dead), that process may hold the
+ * last reference, and its "release" would lose the bytes, so "quiesce"
+ * asks it ("maps") and refuses while it may still map it (xpeer_refusal).
+ * An importer on another node never asks: see GPUSHARE.md, Requirements
+ * and limits. (mu held for all.) */
+struct xpeer { unsigned long long id; int pid; int dead; };
+VEC(struct xpeer, xpeers);
+
+static void xpeer_add(unsigned long long id, int s)
+{
+    struct ucred c;
+    socklen_t l = sizeof(c);
+    if (!id || getsockopt(s, SOL_SOCKET, SO_PEERCRED, &c, &l) != 0 || c.pid <= 0 || c.pid == getpid()) return;
+    for (int i = 0; i < n_xpeers; i++) if (xpeers[i].id == id && xpeers[i].pid == c.pid) return;
+    PUSH(xpeers, ((struct xpeer){ id, c.pid, 0 }));
+}
+
+/* xregs[x] dies: its id is never live here again. */
+static void xreg_del(int x)
+{
+    for (int i = 0; i < n_xpeers; i++) if (xpeers[i].id == xregs[x].id) xpeers[i].dead = 1;
+    DEL(xregs, x);
+}
+
 /* The app let go of h, unmapped (mu held): unless it may hold a retain of
  * it, it holds no reference, and an unmapped id of it dies. */
 static void xreg_dead(CUmemGenericAllocationHandle h)
 {
     for (int x = n_xregs - 1; !rtn_held(h) && x >= 0; x--)
-        if (xregs[x].changed == h) DEL(xregs, x);
+        if (xregs[x].changed == h) xreg_del(x);
 }
 
 /* The allocation at [va, va+size) is going away (mu held). */
 static void xreg_kill(CUdeviceptr va, size_t size)
 {
     for (int i = n_xregs - 1; i >= 0; i--)
-        if (xregs[i].va >= va && xregs[i].va < va + size) DEL(xregs, i);
+        if (xregs[i].va >= va && xregs[i].va < va + size) xreg_del(i);
 }
 
 /* Control thread: app threads may be frozen while holding mu. */
@@ -1772,6 +1798,26 @@ static void do_quiesce(char *reply, size_t n)
                      strstr(rep, "busy") ? "busy (" : "", (unsigned long long)imps[i].app_h, imps[i].peer,
                      rep[0] ? rep : "no reply", imps[i].key);
     }
+    /* An export this process freed under a peer's import (xpeers): asked
+     * here, where processes quiesce one at a time, so a peer that
+     * quiesced earlier (the one whose release would drop the last copy)
+     * answers at once. Refused before any rank releases. */
+    for (int i = n_xpeers - 1; !reply[0] && i >= 0; i--) {
+        char req[64], rep[32] = "";
+        if (!xpeers[i].dead) continue;
+        snprintf(req, sizeof(req), "maps %d %llu", (int)getpid(), xpeers[i].id);
+        int r = request(xpeers[i].pid, req, -1, rep, sizeof(rep), NULL);
+        if ((r == 0 && !strcmp(rep, "no")) || (r < 0 && kill(xpeers[i].pid, 0) < 0 && errno == ESRCH)) {
+            DEL(xpeers, i);
+            continue;
+        }
+        if (r == 0 && !strcmp(rep, "yes"))
+            snprintf(reply, n, "err export id %llu was freed by this process while pid %d still maps it: its bytes "
+                     "would be lost at release", xpeers[i].id, xpeers[i].pid);
+        else
+            snprintf(reply, n, "err busy (export id %llu was freed by this process; pid %d, which may still map it, "
+                     "answers \"%.20s\")", xpeers[i].id, xpeers[i].pid, rep[0] ? rep : "no reply");
+    }
     for (int i = 0; !reply[0] && i < n_mcbinds; i++) {
         struct mcbind *b = &mcbinds[i];
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
@@ -2740,8 +2786,24 @@ static void do_live(unsigned long long id, int s)
     if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
     int ok = id_live(id);
     for (int m = 0; !ok && m < n_mcs; m++) ok = mcs[m].creator && mcs[m].key == id && !mcs[m].dead;
+    if (ok) xpeer_add(id, s);
     pthread_mutex_unlock(&mu);
     msg_send(s, ok ? "ok" : "err gone", -1);
+}
+
+/* "maps PID ID": process PID freed its export ID; does this process
+ * still map (or hold) its import of it? */
+static void do_maps(const char *args, int s)
+{
+    int pid = 0;
+    unsigned long long id = 0;
+    if (sscanf(args, "%d %llu", &pid, &id) != 2) { msg_send(s, "err usage", -1); return; }
+    if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
+    int yes = 0;
+    for (int i = 0; !yes && i < n_imps; i++)
+        yes = imps[i].peer == pid && imps[i].key == id && !imps[i].released && imp_live(i);
+    pthread_mutex_unlock(&mu);
+    msg_send(s, yes ? "yes" : "no", -1);
 }
 
 static void do_export(unsigned long long id, int fab, int s)
@@ -2752,6 +2814,7 @@ static void do_export(unsigned long long id, int fab, int s)
     int dev = push_any_ctx();
     CUresult r = export_id(id, fab, &fd, &fh);
     pop_ctx(dev);
+    if (r == CUDA_SUCCESS) xpeer_add(id, s);
     pthread_mutex_unlock(&mu);
     if (r == CUDA_ERROR_NOT_FOUND) msg_send(s, "err gone", -1);
     else send_export(s, r, fab, fd, &fh, "");
@@ -2766,6 +2829,7 @@ static void do_whose(int fd, int s)
     for (int i = 0; i < n_exps; i++)
         if (exps[i].id && syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, fd) == 0) {
             snprintf(rep, sizeof(rep), "ok %llu%s", exps[i].id, exps[i].mc ? " mc" : "");
+            xpeer_add(exps[i].id, s);
             break;
         }
     pthread_mutex_unlock(&mu);
@@ -2782,6 +2846,7 @@ static void do_whosefab(const char *hex, int s)
     for (int i = 0; i < n_fexps; i++)
         if (fexps[i].id && !memcmp(fexps[i].fh.data, fh.data, sizeof(fh.data))) {
             snprintf(rep, sizeof(rep), "ok %llu%s", fexps[i].id, fexps[i].mc ? " mc" : "");
+            xpeer_add(fexps[i].id, s);
             break;
         }
     pthread_mutex_unlock(&mu);
@@ -3391,6 +3456,7 @@ static void serve(int s)
     else if (!strncmp(buf, "whosefab ", 9)) do_whosefab(buf + 9, s);
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
     else if (!strncmp(buf, "live ", 5)) do_live(strtoull(buf + 5, NULL, 10), s);
+    else if (!strncmp(buf, "maps ", 5)) do_maps(buf + 5, s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
      * (busy state lock, not quiesced, a GIN or RMA context, an export it
@@ -5137,7 +5203,7 @@ static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const C
     pthread_mutex_lock(&mu);
     /* A new allocation: the value's old one was freed. */
     rtn_new(*h);
-    for (int x = n_xregs - 1; x >= 0; x--) if (xregs[x].changed == *h) DEL(xregs, x);
+    for (int x = n_xregs - 1; x >= 0; x--) if (xregs[x].changed == *h) xreg_del(x);
     host_mark(*h, p->location.type == CU_MEM_LOCATION_TYPE_HOST);
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));

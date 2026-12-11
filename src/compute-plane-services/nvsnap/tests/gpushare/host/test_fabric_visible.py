@@ -754,7 +754,7 @@ int main(int argc, char **argv)
         waitpid(k, NULL, 0);
         return rc;
     }
-    if (!strcmp(c, "peerfree_late") || !strcmp(c, "peerkeep_late")) {
+    if (!strcmp(c, "peerfree_late") || !strcmp(c, "peerkeep_late") || !strcmp(c, "peerdrop_late")) {
         /* The 13th review: another process exports an allocation as a
          * fabric handle; this one imports and maps it, and keeps it. This
          * one quiesces; then the exporter's app unmaps and releases its
@@ -767,7 +767,7 @@ int main(int argc, char **argv)
          * the exporter keeps its allocation, and the remap must succeed
          * and read it. The allocation's bytes are shared memory, so the
          * import here reads what the exporter's process wrote. */
-        int keep = !strcmp(c, "peerkeep_late");
+        int keep = !strcmp(c, "peerkeep_late"), drop = !strcmp(c, "peerdrop_late");
         int up[2], down[2];
         CUmemFabricHandle fh;
         unsigned char *shm = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -786,7 +786,10 @@ int main(int argc, char **argv)
                 _exit(1);
             if (!keep && (w_unmap(0x10000000, SZ) || w_release(h))) _exit(1);
             do_quiesce(rep, sizeof(rep));
-            if (strncmp(rep, "ok", 2) || write(up[1], "d", 1) != 1) _exit(1);
+            if (strncmp(rep, "ok", 2)) gate_open();  /* refused: the tool rolls back */
+            char out[256] = "";
+            snprintf(out, sizeof(out), "%s", rep[0] ? rep : "ok");
+            if (write(up[1], out, sizeof(out)) != sizeof(out)) _exit(1);
             sleep(60);
             _exit(0);
         }
@@ -800,8 +803,24 @@ int main(int argc, char **argv)
         if (!rc && ek >= 1 && ek <= 16) stub_mem[ek] = shm;  /* the stub's NH */
         if (!rc) {
             printf("peer_resolved=%d\n", n_imps == 1 && imps[0].peer == k);
+            /* "peerdrop_late": this import goes first, so no one maps the
+             * exporter's allocation when it frees it. */
+            if (drop && (w_unmap(0x50000000, SZ) || w_release(ih))) rc = 6;
             quiesce();
-            if (write(down[1], "x", 1) != 1 || read(up[0], &b, 1) != 1) rc = 5;
+            char xr[256];
+            if (write(down[1], "x", 1) != 1 || read(up[0], xr, sizeof(xr)) != sizeof(xr)) rc = 5;
+            else {
+                b = !strncmp(xr, "ok", 2);
+                for (char *q = xr; *q; q++) if (*q == ' ') *q = '_';
+                printf("exporter_quiesce=%s\n", xr);
+            }
+        }
+        if (!rc && !b) {
+            /* The exporter refused before any rank released: the tool
+             * rolls back, and this import still reads the original bytes. */
+            gate_open();
+            printf("rolled_back=1 readable=%d\n", stub_imp_read(0x50000000) == 0x5a);
+            rc = -1;
         }
         if (!rc) {
             do_release(rep, sizeof(rep), NULL);
@@ -815,6 +834,58 @@ int main(int argc, char **argv)
             int down_ = 0;
             for (int j = 0; j < n_maps; j++) down_ += maps[j].down;
             printf("mapped=%d readable=%d\n", n_maps > 0 && !down_, stub_imp_read(0x50000000) == 0x5a);
+        }
+        kill(k, SIGKILL);
+        waitpid(k, NULL, 0);
+        return rc < 0 ? 0 : rc;
+    }
+    if (!strcmp(c, "peermutual")) {
+        /* Two processes import each other's fabric export. This one
+         * quiesces; the other frees its export (this import keeps the
+         * memory) and quiesces: it asks this one, which answers while it
+         * holds its own importer records. No deadlock, and a refusal. */
+        int up[2], down[2];
+        CUmemFabricHandle fp, fc;
+        if (pipe(up) || pipe(down)) return 3;
+        CUmemGenericAllocationHandle hp = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x20000000);
+        if (w_export(&fp, hp, CU_MEM_HANDLE_TYPE_FABRIC, 0)) return 3;
+        start_ctl();
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]), close(down[1]);
+            CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000), ih = 0;
+            char b, rep[512], out[256] = "";
+            if (w_export(&fc, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || write(up[1], &fc, sizeof(fc)) != sizeof(fc) ||
+                w_import(&ih, &fp, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x60000000, SZ, 0, ih, 0) ||
+                read(down[0], &b, 1) != 1 || w_unmap(0x10000000, SZ) || w_release(h))
+                _exit(1);
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            do_quiesce(rep, sizeof(rep));
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+            for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+            snprintf(out, sizeof(out), "%ld %s", ms, rep[0] ? rep : "ok");
+            if (write(up[1], out, sizeof(out)) != sizeof(out)) _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]), close(down[0]);
+        CUmemGenericAllocationHandle ih = 0;
+        char xr[256];
+        int rc = 0;
+        if (read(up[0], &fc, sizeof(fc)) != sizeof(fc)) rc = 4;
+        else if (w_import(&ih, &fc, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) rc = 3;
+        if (!rc) {
+            quiesce();
+            long ms = -1;
+            char r[200] = "";
+            if (write(down[1], "x", 1) != 1 || read(up[0], xr, sizeof(xr)) != sizeof(xr) ||
+                sscanf(xr, "%ld %199s", &ms, r) != 2)
+                rc = 5;
+            else
+                printf("exporter_ms=%ld exporter_quiesce=%s\n", ms, r);
         }
         kill(k, SIGKILL);
         waitpid(k, NULL, 0);
@@ -1078,20 +1149,35 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["quiesces"][1].startswith("err import of handle "), out)
         self.assertIn('answers "err gone"', out["quiesces"][1])
 
-    def test_peer_exporter_freed_after_this_process_quiesced_never_restores_unmapped(self):
-        # 13th review: the exporter's app frees its last mapping and handle
-        # after this process quiesced, while this import stays mapped.
-        # Before, the exporter answered "gone" and this remap reported
-        # success with the import left unmapped: a silent loss of live GPU
-        # memory. A successful remap must leave the import mapped and
-        # reading the exporter's data; otherwise remap must fail, and the
-        # restore ends in a cold start.
+    def test_peer_exporter_freed_after_this_process_quiesced_refuses_before_release(self):
+        # 13th/14th review: the exporter's app frees its last mapping and
+        # handle after this process quiesced, while this import stays
+        # mapped. Before, both ranks released and loaded, and remap found
+        # the loss only after the last copy was gone. Now the exporter's own
+        # quiesce asks this importer ("maps") and refuses, before either
+        # rank releases; after the rollback this import reads its bytes.
         out = self.probe("peerfree_late")
         self.assertEqual((out["peer_resolved"], out["quiesce"]), ("1", "ok quiesced"), out)
-        self.assertTrue(out["release"].startswith("ok released") and out["load"].startswith("ok loaded"), out)
-        self.assertEqual(out["remap_ok"], "0", out)
-        self.assertIn("its_exporter_freed_its_last_reference_while_this_process_still_held_or_mapped_it",
-                      out["remap_reply"], out)
+        self.assertTrue(out.get("exporter_quiesce", "").startswith("err_export_id_"), out)
+        self.assertIn("still_maps_it", out["exporter_quiesce"], out)
+        self.assertEqual((out.get("rolled_back"), out.get("readable")), ("1", "1"), out)
+        self.assertNotIn("release", out, out)  # nothing released
+
+    def test_peer_importer_gone_before_the_exporter_frees_quiesces(self):
+        # Control: this process drops its import before the exporter frees
+        # its allocation; the exporter asks, hears "no", and quiesces.
+        out = self.probe("peerdrop_late")
+        self.assertEqual(out["peer_resolved"], "1", out)
+        self.assertEqual(out.get("exporter_quiesce"), "ok_quiesced", out)
+
+    def test_mutual_importers_refuse_a_late_free_without_deadlock(self):
+        # Each process imports the other's export; the second to quiesce
+        # freed its export under this one's import. Its question to this
+        # (quiesced) process is answered at once: a refusal, not a timeout.
+        out = self.probe("peermutual")
+        self.assertTrue(out.get("exporter_quiesce", "").startswith("err_export_id_"), out)
+        self.assertIn("still_maps_it", out["exporter_quiesce"], out)
+        self.assertLess(int(out["exporter_ms"]), 2000, out)
 
     def test_peer_exporter_kept_after_this_process_quiesced_remaps_and_reads(self):
         # Control for the test above: the exporter keeps its allocation, so

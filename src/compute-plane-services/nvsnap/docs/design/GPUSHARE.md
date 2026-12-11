@@ -726,13 +726,27 @@ rollback.
   any reply but `ok` refuses, as `busy` if the peer is busy. `release`
   repeats the local checks (`shared_refusal`: the shim's records and each
   import's own state) before it changes anything, since the app may map
-  memory after `quiesce`; it does not ask peers `live` again. So a peer
-  can still free its last reference to an export after this process's
-  `quiesce`: this import keeps that memory alive, but the exporter has
-  nothing to save for it. `remap` then refuses (`err import of id N from
-  pid P: its exporter freed its last reference while this process still
-  mapped it`) and the restore fails, ending in a cold start; it never
-  answers `ok` with the mapping left empty. Only a CUDA IPC open
+  memory after `quiesce`; it does not ask peers `live` again (ranks
+  release in parallel, and importers of each other would wait on each
+  other). A peer can still free its last reference to an export after
+  this process's `quiesce`: this import then keeps that memory alive, and
+  the exporter has nothing to save for it. So the exporter remembers each
+  process on this node that resolved one of its ids (`whose`,
+  `whosefab`, `export`, `live`). Once such an id dies, the exporter's own
+  `quiesce` asks each of those processes `maps <pid> <id>`. Processes
+  quiesce one at a time, so one that quiesced earlier answers at once. A
+  `yes` refuses (`err export id N was freed by this process while pid P
+  still maps it`), before any rank releases, and the rollback leaves this
+  import as it was. Any other answer but `no` refuses as `busy`. A `no`,
+  or a process that exited, clears the record.
+  - Known limit: an importer on another node never contacts the exporter,
+    so a late free under a cross-node import cannot be seen at `quiesce`.
+    The backstop is `remap`, which refuses (`err import of id N from pid
+    P: its exporter freed its last reference while this process still
+    mapped it`). The restore fails and ends in a cold start; it never
+    answers `ok` with the mapping left empty or wrong. Refusing every
+    freed fabric export instead would break NCCL's IMEX probe (it exports
+    a fabric handle, then frees it) on every multi-node job. Only a CUDA IPC open
   (`cuIpcOpenMemHandle`) of freed memory is left reserved and unmapped,
   as CUDA leaves it undefined. `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
