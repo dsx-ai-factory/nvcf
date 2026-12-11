@@ -4003,10 +4003,13 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
             rtn_moved(lmaps[i].h);
             /* An id names its allocation, never an address (invariant 9),
              * and is never moved: see struct xreg. Released by the app
-             * already, the allocation goes with its mapping (xreg_dead). */
+             * already, the allocation goes with its last mapping
+             * (xreg_dead): another mapping of it keeps it, and its id. */
             for (int x = n_xregs - 1; x >= 0; x--)
                 if (xregs[x].va == lmaps[i].va && !xregs[x].h) xregs[x].va = 0, xregs[x].changed = lmaps[i].h;
-            if (lmaps[i].app_rel) xreg_dead(lmaps[i].h);
+            int other = 0;
+            for (int j = 0; j < n_lmaps; j++) other |= j != i && lmaps[j].h == lmaps[i].h;
+            if (lmaps[i].app_rel && !other) xreg_dead(lmaps[i].h);
             DEL(lmaps, i);
         }
     for (int i = n_rets - 1; i >= 0; i--)

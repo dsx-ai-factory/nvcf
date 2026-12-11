@@ -524,6 +524,39 @@ int main(int argc, char **argv)
         printf("quiesced=%c release_refused=%d closed_after_exit=%d\n", b, rel == 'r', lgate.closed | mgate.closed);
         return 0;
     }
+    if (!strcmp(c, "lease_untouched")) {
+        /* An export unmapped while still referenced, before the tool
+         * comes: the tool (a child here) holds the launches and sends
+         * "release", refused before anything changed ("err shared
+         * allocation ... unmapped"). It then exits without a rollback: its
+         * lease must still reopen the gates. No app call in between, so no
+         * gate can hold one. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+        CUmemFabricHandle fh;
+        if (w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || w_unmap(0x10000000, SZ)) return 3;
+        start_ctl();
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]);
+            char rep[512] = "", r2[512] = "";
+            int held = request(getppid(), "hold", -1, rep, sizeof(rep), NULL) == 0 && !strcmp(rep, "ok held");
+            request(getppid(), "release", -1, r2, sizeof(r2), NULL);
+            int refused = !strncmp(r2, "err shared allocation (id 1) was unmapped", 41);
+            if (write(up[1], held ? "1" : "0", 1) != 1 || write(up[1], refused ? "r" : "x", 1) != 1)
+                _exit(1);
+            _exit(0);
+        }
+        close(up[1]);
+        char b = 0, rel = 0;
+        if (read(up[0], &b, 1) != 1 || read(up[0], &rel, 1) != 1) return 4;
+        waitpid(k, NULL, 0);
+        for (int i = 0; i < 300 && (lgate.closed | mgate.closed); i++) usleep(10000);
+        printf("held=%c release_refused=%d closed_after_exit=%d\n", b, rel == 'r', lgate.closed | mgate.closed);
+        return 0;
+    }
     if (!strcmp(c, "moved") || !strcmp(c, "moved_mapfirst") || !strcmp(c, "unmapped") || !strcmp(c, "tempref") ||
         !strcmp(c, "relretain")) {
         /* Hostile app: exports an allocation as a fabric handle, imports
@@ -1147,6 +1180,13 @@ class FabricVisible(unittest.TestCase):
             self.assertEqual((out["quiesced"], out["release_refused"], out["closed_after_exit"]), ("1", "0", "1"), out)
             return
         self.assertEqual((out["quiesced"], out["release_refused"]), ("1", "1"), out)
+        self.assertEqual(out["closed_after_exit"], "0", "the gates stayed closed after the tool exited: %s" % out)
+
+    def test_release_refused_untouched_by_the_control_socket_keeps_the_lease(self):
+        # Review: the alias case above may never reach an untouched
+        # refusal (a memory gate holds the map). This one always does.
+        out = self.probe("lease_untouched")
+        self.assertEqual((out["held"], out["release_refused"]), ("1", "1"), out)
         self.assertEqual(out["closed_after_exit"], "0", "the gates stayed closed after the tool exited: %s" % out)
 
     def test_singly_mapped_fabric_export_quiesces(self):

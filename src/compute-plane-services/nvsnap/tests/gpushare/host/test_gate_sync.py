@@ -1033,6 +1033,38 @@ int main(int argc, char **argv)
         printf("over_released=%d\n", stub_over_released);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "twomaps")) {
+        /* Review: mapped at A and B, exported through A, released by the
+         * app, then unmapped at A: the allocation lives on at B, so its id
+         * must stay (changed) until B is unmapped too. */
+        stub_map_ok = 1;
+        const CUdeviceptr a = 0x100000, b = 0x400000;
+        const size_t sz = 2 << 20;
+        CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                  .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+        CUmemGenericAllocationHandle h = 0;
+        if (w_mem_create(&h, sz, &p, 0) || w_map(a, sz, 0, h, 0) || w_map(b, sz, 0, h, 0)) {
+            printf("setup_failed=1\n"); return 3;
+        }
+        pthread_mutex_lock(&mu);
+        xreg_id(a, 0);  /* exported through A */
+        pthread_mutex_unlock(&mu);
+        w_release(h);
+        w_unmap(a, sz);
+        int kept = 0;
+        pthread_mutex_lock(&mu);
+        for (int x = 0; x < n_xregs; x++) kept += xregs[x].changed != 0;
+        char why[256] = "";
+        shared_refusal(why, sizeof(why));
+        pthread_mutex_unlock(&mu);
+        w_unmap(b, sz);
+        int left = 0;
+        pthread_mutex_lock(&mu);
+        for (int x = 0; x < n_xregs; x++) left += xregs[x].changed != 0;
+        pthread_mutex_unlock(&mu);
+        printf("kept=%d refused=%d left=%d\n", kept, !strncmp(why, "err shared allocation", 21), left);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "relretry")) {
         /* After the first "release" a retain hands the app a reserved
          * value (swaps translates it). The driver refuses the app's first
@@ -1465,6 +1497,14 @@ class GateSync(unittest.TestCase):
                          "the save check admitted an allocation whose retained handle the driver still held: %s" % out)
         self.assertEqual(out["check_during_retain"], "0", out)
         self.assertEqual(out["held"], "1", out)
+
+    def test_changed_id_stays_while_another_mapping_of_the_allocation_remains(self):
+        # Review: unmapping one of two mappings of a released allocation
+        # deleted its export id, though B still maps it: quiesce no longer
+        # refused, and a peer asking for the id got NOT_FOUND.
+        out = self.probe("twomaps")
+        self.assertEqual((out.get("kept"), out.get("refused")), ("1", "1"), out)
+        self.assertEqual(out.get("left"), "0", out)  # gone with the last mapping
 
     def test_retain_across_unmap_and_remap_keeps_who_holds_the_handle(self):
         # The app released its own handle, retained one, unmapped, mapped the
