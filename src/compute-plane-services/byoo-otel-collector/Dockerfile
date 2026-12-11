@@ -58,7 +58,7 @@ RUN cd otelcol && \
 ### enough: it has no libc6 or zlib1g, and keeps the nvs user, CA
 ### certificates, and tzdata.
 ####
-FROM nvcr.io/nvidia/distroless/static:v4.1.5 AS byoo-otel-collector
+FROM nvcr.io/nvidia/distroless/static:v4.2.3 AS byoo-otel-collector
 
 WORKDIR /app
 
