@@ -97,6 +97,8 @@ go_test(
         "auth_span_redaction_test.go",
         "body_limit_test.go",
         "chat_stream_failure_test.go",
+        "chat_stream_keepalive_test.go",
+        "chat_stream_usage_test.go",
         "decision_backend_error_test.go",
         "decision_body_test.go",
         "decision_error_test.go",

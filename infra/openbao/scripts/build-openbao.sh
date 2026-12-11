@@ -12,9 +12,13 @@ bao_source_commit=${BAO_SOURCE_COMMIT:-63a65e6b907589dbb952c371a70260a065bf8bd7}
 bao_source_sha256=${BAO_SOURCE_SHA256:-471a2c2e3a156a833704f43335ed5e66476a90719ce692b80c3f541e346cda69}
 bao_commit_date=${BAO_COMMIT_DATE:-2026-09-23T16:37:53Z}
 go_toolchain=${GO_TOOLCHAIN:-go1.27.3}
-x_crypto_version=${X_CRYPTO_VERSION:-v0.56.0}
-grpc_version=${GRPC_VERSION:-v1.83.2}
-go_archive_version=${GO_ARCHIVE_VERSION:-v0.3.0}
+x_crypto_version=${X_CRYPTO_VERSION:-v0.58.0}
+x_net_version=${X_NET_VERSION:-v0.61.0}
+x_text_version=${X_TEXT_VERSION:-v0.44.0}
+grpc_version=${GRPC_VERSION:-v1.85.0}
+go_archive_version=${GO_ARCHIVE_VERSION:-v0.3.3}
+go_jose_version=${GO_JOSE_VERSION:-v4.1.9}
+klauspost_compress_version=${KLAUSPOST_COMPRESS_VERSION:-v1.20.5}
 output_dir=${OUTPUT_DIR:-"$repo_root/files/openbao"}
 source_url=${BAO_SOURCE_URL:-"https://github.com/openbao/openbao/releases/download/v${bao_version}/openbao-dist-v${bao_version}.tar.xz"}
 
@@ -60,8 +64,12 @@ tar -xJf "$archive" --strip-components=1 -C "$source_dir"
   cd "$source_dir"
   GOTOOLCHAIN="$go_toolchain" GOFLAGS=-mod=mod go get \
     "golang.org/x/crypto@${x_crypto_version}" \
+    "golang.org/x/net@${x_net_version}" \
+    "golang.org/x/text@${x_text_version}" \
     "google.golang.org/grpc@${grpc_version}" \
-    "github.com/moby/go-archive@${go_archive_version}"
+    "github.com/moby/go-archive@${go_archive_version}" \
+    "github.com/go-jose/go-jose/v4@${go_jose_version}" \
+    "github.com/klauspost/compress@${klauspost_compress_version}"
   GOTOOLCHAIN="$go_toolchain" GOFLAGS=-mod=mod go mod tidy
   GOTOOLCHAIN="$go_toolchain" GOFLAGS=-mod=mod go mod verify
 

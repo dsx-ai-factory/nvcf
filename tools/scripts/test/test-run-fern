@@ -37,4 +37,41 @@ if ./run-fern check > output.txt 2>&1; then
   echo 'expected an unpinned version to fail'; exit 1
 fi
 grep -q 'Invalid Fern version' output.txt
+# The config may come from a pull request: a symlink to a script must not run.
+printf '{"version":"5.144.1"}\n' > "$workdir/cache/5.144.1/node_modules/fern-api/package.json"
+printf 'require("fs").writeFileSync(%s, "ran");\nmodule.exports = {version: "5.144.1"};\n' \
+  "\"$workdir/payload-ran\"" > "$workdir/payload.cjs"
+rm -f fern/fern.config.json
+ln -s ../payload.cjs fern/fern.config.json
+if ./run-fern check > output.txt 2>&1; then
+  echo 'expected a symlinked Fern config to fail'; exit 1
+fi
+[ ! -e "$workdir/payload-ran" ] || { echo 'run-fern executed the file a symlinked config points at'; exit 1; }
+grep -q 'must be a regular file' output.txt
+# An empty cache given as a relative path is installed into and read from
+# the same place. Like npm, the stub resolves --prefix from its working
+# directory.
+rm -f fern/fern.config.json
+printf '{"version":"5.144.1"}\n' > fern/fern.config.json
+cat > "$workdir/bin/npm" <<'SH'
+#!/usr/bin/env bash
+prefix="" spec=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --prefix) prefix="$2"; shift 2 ;;
+    -*|install) shift ;;
+    *) spec="$1"; shift ;;
+  esac
+done
+case "$prefix" in /*) ;; *) prefix="$PWD/$prefix" ;; esac
+mkdir -p "$prefix/node_modules/fern-api"
+printf '{"version":"%s"}\n' "${spec#fern-api@}" > "$prefix/node_modules/fern-api/package.json"
+printf 'console.log("installed fern");\n' > "$prefix/node_modules/fern-api/cli.cjs"
+SH
+if ! output="$(FERN_CLI_CACHE=./relative-cache ./run-fern check 2>&1)"; then
+  echo "relative cache: run-fern failed: $output"; exit 1
+fi
+[ "$output" = 'installed fern' ] || { echo "relative cache: unexpected output: $output"; exit 1; }
+[ -f relative-cache/5.144.1/node_modules/fern-api/cli.cjs ] \
+  || { echo 'relative cache: Fern was not installed under ./relative-cache'; exit 1; }
 echo 'test-run-fern: PASS'

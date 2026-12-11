@@ -70,9 +70,10 @@ func (d dirBackend) Status(_ context.Context, id string) (backend.Status, error)
 
 func (d dirBackend) Capabilities() backend.Capabilities {
 	return backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   cmp.Or(d.batchFiles, 16),
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          cmp.Or(d.batchFiles, 16),
 	}
 }
 
@@ -105,12 +106,25 @@ func copyFile(from, to string) error {
 // landedRequests counts, per request id, how often a record landed.
 func landedRequests(t *testing.T, root string) map[string]int {
 	t.Helper()
+	return committedRequests(t, root, nil)
+}
+
+func committedRequests(t *testing.T, root string, skipJobs map[string]bool) map[string]int {
+	t.Helper()
 	counts := map[string]int{}
 	files, err := filepath.Glob(filepath.Join(root, "*", "*.jsonl.gz"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, file := range files {
+		if skipJobs[filepath.Base(filepath.Dir(file))] {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(filepath.Dir(file), "landed")); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
 		for _, line := range readGzipLines(t, file) {
 			var record struct {
 				Request struct {
@@ -124,6 +138,20 @@ func landedRequests(t *testing.T, root string) map[string]int {
 		}
 	}
 	return counts
+}
+
+func TestLandedRequestsIgnoresUncommittedJobs(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "partial")
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "f.jsonl.gz"), []byte("unfinished gzip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := landedRequests(t, root); len(got) != 0 {
+		t.Fatalf("uncommitted records: %v", got)
+	}
 }
 
 // A crash right after a run that exports reopened a segment a dry run had
@@ -260,9 +288,7 @@ func TestACrashAfterAnEvictionIsRecordedLeavesNoTransports(t *testing.T) {
 // crashPoint is a named point a crash test stops the child at.
 type crashPoint struct {
 	name string
-	// mayRepeat reports that a crash at this point can land the same
-	// records twice: the job committed but its id was never saved, so
-	// the restart cannot tell and submits again (accepted, counted).
+	// Single-lane fixtures may replay a commit at the submitted point.
 	mayRepeat bool
 }
 
@@ -319,11 +345,11 @@ func TestACrashWhilePreparingInParallelLosesAndDoubleDeletesNothing(t *testing.T
 }
 
 // crashAtEveryPoint kills child at each point, restarts an uploader with env
-// on the same spool, and checks that every request landed once (or more,
-// where the point allows it), that every closed source was deleted, and
+// on the same spool. Every request must land, every closed source must be
+// deleted, and only commits without saved receipts may replay. It also checks
 // that the segment the writer still owns was left alone. With lanes, the
 // uploader writes to each of them through dualDirBackend, and every request
-// must land once in each.
+// must land in each.
 func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[string]string, lanes []backend.Destination, segments ...[]string) {
 	t.Helper()
 	requests := []string{"active"}
@@ -336,8 +362,11 @@ func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[
 		t.Run(point.name, func(t *testing.T) {
 			landing := t.TempDir()
 			spool, closed := spoolWith(t, segments...)
-			result := uploadertest.RunCrash(t, child, point.name,
-				envCrashSpool+"="+spool.Dir, envCrashLanding+"="+landing)
+			childEnv := []string{envCrashSpool + "=" + spool.Dir, envCrashLanding + "=" + landing}
+			for key, value := range env {
+				childEnv = append(childEnv, key+"="+value)
+			}
+			result := uploadertest.RunCrash(t, child, point.name, childEnv...)
 			if !result.Killed || result.Point != point.name {
 				t.Fatalf("child was not killed at %s:\n%s", point.name, result.Output)
 			}
@@ -356,6 +385,24 @@ func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[
 					roots = append(roots, filepath.Join(landing, string(lane)))
 				}
 			}
+			// A sibling may commit without saving its receipt at any crash
+			// point. Only those exact jobs can legitimately replay; jobs with
+			// durable receipts must never be sent again.
+			saved := map[string]bool{}
+			for _, b := range journalBatches(t, spool) {
+				if b.Receipt != nil {
+					saved[b.Receipt.ID] = true
+				}
+			}
+			replayable := map[string]map[string]int{}
+			for _, root := range roots {
+				for id, count := range committedRequests(t, root, nil) {
+					if count > 1 {
+						t.Fatalf("request %s landed %d times in %s before restart", id, count, filepath.Base(root))
+					}
+				}
+				replayable[root] = committedRequests(t, root, saved)
+			}
 			restarted := newUploader(t, spool, client, service.Options{}, env)
 			for range 2 {
 				if err := restarted.Pass(context.Background()); err != nil {
@@ -372,7 +419,7 @@ func crashAtEveryPoint(t *testing.T, child string, points []crashPoint, env map[
 					switch n := landed[id]; {
 					case n == 0:
 						t.Errorf("request %s was lost in %s", id, filepath.Base(root))
-					case n > 1 && !point.mayRepeat:
+					case n > 1+replayable[root][id]:
 						t.Errorf("request %s landed %d times in %s", id, n, filepath.Base(root))
 					}
 				}
@@ -441,7 +488,7 @@ func TestCrashChildRunsTheDualPipeline(t *testing.T) {
 	}
 	spool := &uploadertest.Spool{Dir: os.Getenv(envCrashSpool), Prefix: config.DefaultSegmentPrefix}
 	client := dualDirBackend{dirBackend{root: os.Getenv(envCrashLanding)}}
-	uploader := newUploader(t, spool, client, service.Options{Point: uploadertest.CrashPoint}, nil)
+	uploader := newUploader(t, spool, client, service.Options{Point: uploadertest.CrashPoint}, map[string]string{config.EnvLaneConcurrency: os.Getenv(config.EnvLaneConcurrency)})
 	if err := uploader.Pass(context.Background()); err != nil {
 		t.Fatalf("Pass() error = %v", err)
 	}
@@ -450,15 +497,19 @@ func TestCrashChildRunsTheDualPipeline(t *testing.T) {
 // A crash at any point while a segment goes to two destinations, such as
 // after one destination's job and before the other's, loses nothing: the
 // restart resumes from the journal and every request reaches each
-// destination once.
+// destination; only commits without a saved receipt may replay.
 func TestACrashWhileWritingTwoDestinationsLosesAndDoubleDeletesNothing(t *testing.T) {
 	if uploadertest.CrashChild() {
 		t.Skip("runs only in the parent")
 	}
-	crashAtEveryPoint(t, "TestCrashChildRunsTheDualPipeline", pipelinePoints, nil, dualLanes,
-		[]string{uploadertest.RequestEnd("a", 1), uploadertest.RequestEnd("b", 2)},
-		[]string{uploadertest.RequestEnd("c", 3)},
-	)
+	for _, concurrency := range []string{"1", "2"} {
+		t.Run("lanes-"+concurrency, func(t *testing.T) {
+			crashAtEveryPoint(t, "TestCrashChildRunsTheDualPipeline", pipelinePoints, map[string]string{config.EnvLaneConcurrency: concurrency}, dualLanes,
+				[]string{uploadertest.RequestEnd("a", 1), uploadertest.RequestEnd("b", 2)},
+				[]string{uploadertest.RequestEnd("c", 3)},
+			)
+		})
+	}
 }
 
 // refusingPrimaryDirBackend is dualDirBackend whose primary destination
@@ -622,6 +673,201 @@ func TestACrashAfterSubmitIsNotResubmittedWhenAmbiguousSubmitsAreRetained(t *tes
 	for _, b := range journalBatches(t, spool) {
 		if b.NextRetryAt.Before(time.Now().Add(365 * 24 * time.Hour)) {
 			t.Fatalf("retained batch state %s retries at %v, want it parked for an operator", b.State, b.NextRetryAt)
+		}
+	}
+}
+
+// A crash after a release is recorded and before its request is removed
+// sends the work once: the restart finds the batch released, leaves it, and
+// removes the request.
+func TestACrashAfterAReleaseIsRecordedSendsTheWorkOnce(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in the parent")
+	}
+	landing := t.TempDir()
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	uploader, _, stranded := strandOne(t, spool, newMetrics(t))
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RequestRelease(stateDir(spool), false, []string{stranded}); err != nil {
+		t.Fatalf("RequestRelease() error = %v", err)
+	}
+
+	result := uploadertest.RunCrash(t, "TestCrashChildRunsThePipeline", service.PointStrandedReleased,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+landing)
+	if !result.Killed || result.Point != service.PointStrandedReleased {
+		t.Fatalf("child was not killed at %s:\n%s", service.PointStrandedReleased, result.Output)
+	}
+	if left := releaseRequests(t, spool); len(left) != 1 {
+		t.Fatalf("release requests after the crash = %d, want the request kept", len(left))
+	}
+
+	restarted := newUploader(t, spool, dirBackend{root: landing}, service.Options{}, nil)
+	for range 3 {
+		if err := restarted.Pass(context.Background()); err != nil {
+			t.Fatalf("Pass() after restart error = %v", err)
+		}
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := landedRequests(t, landing)["a"]; n != 1 {
+		t.Errorf("request a landed %d times after the release, want once", n)
+	}
+	if !gone(closed[0]) {
+		t.Error("source kept after its upload")
+	}
+	if left := releaseRequests(t, spool); len(left) != 0 {
+		t.Errorf("release requests left = %d, want the request removed", len(left))
+	}
+}
+
+// A request for every stranded batch is fixed to the batches stranded when
+// it is first applied, before any is released. Applied again after a crash
+// or a failed release, it never reaches a batch stranded later, such as a
+// replacement of one it released.
+func TestARequestForAllStrandedBatchesIsFixedBeforeAnyRelease(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in the parent")
+	}
+	landing := t.TempDir()
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	uploader, _, stranded := strandOne(t, spool, newMetrics(t))
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RequestRelease(stateDir(spool), true, nil); err != nil {
+		t.Fatalf("RequestRelease(all) error = %v", err)
+	}
+
+	result := uploadertest.RunCrash(t, "TestCrashChildRunsThePipeline", service.PointReleaseResolved,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+landing)
+	if !result.Killed || result.Point != service.PointReleaseResolved {
+		t.Fatalf("child was not killed at %s:\n%s", service.PointReleaseResolved, result.Output)
+	}
+	left := releaseRequests(t, spool)
+	if len(left) != 1 {
+		t.Fatalf("release requests after the crash = %d, want 1", len(left))
+	}
+	data, err := os.ReadFile(left[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		All     bool     `json:"all"`
+		Batches []string `json:"batches"`
+	}
+	if err := json.Unmarshal(data, &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.All || !slices.Equal(req.Batches, []string{stranded}) {
+		t.Fatalf("request after the crash = %s, want it fixed to %q", data, stranded)
+	}
+	if got := batchesIn(t, spool, journal.StateStranded); got != 1 {
+		t.Fatalf("stranded batches = %d after the crash, want none released yet", got)
+	}
+
+	restarted := newUploader(t, spool, dirBackend{root: landing}, service.Options{}, nil)
+	for range 3 {
+		if err := restarted.Pass(context.Background()); err != nil {
+			t.Fatalf("Pass() after restart error = %v", err)
+		}
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := landedRequests(t, landing)["a"]; n != 1 {
+		t.Errorf("request a landed %d times, want once", n)
+	}
+	if !gone(closed[0]) {
+		t.Error("source kept after its upload")
+	}
+	if left := releaseRequests(t, spool); len(left) != 0 {
+		t.Errorf("release requests left = %d, want the request removed", len(left))
+	}
+}
+
+// A request for all stranded batches is fixed even when none is stranded,
+// so a later strand is never released by it.
+func TestARequestForAllIsFixedWhenNothingIsStranded(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in the parent")
+	}
+	spool, _ := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	if _, err := service.RequestRelease(stateDir(spool), true, nil); err != nil {
+		t.Fatalf("RequestRelease(all) error = %v", err)
+	}
+	result := uploadertest.RunCrash(t, "TestCrashChildRunsThePipeline", service.PointReleaseResolved,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+t.TempDir())
+	if !result.Killed || result.Point != service.PointReleaseResolved {
+		t.Fatalf("child was not killed at %s:\n%s", service.PointReleaseResolved, result.Output)
+	}
+	left := releaseRequests(t, spool)
+	if len(left) != 1 {
+		t.Fatalf("release requests after the crash = %d, want 1", len(left))
+	}
+	data, err := os.ReadFile(left[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req map[string]any
+	if err := json.Unmarshal(data, &req); err != nil {
+		t.Fatal(err)
+	}
+	if req["all"] == true || len(asAny(req["batches"])) != 0 {
+		t.Fatalf("request after the crash = %s, want it fixed to no batches", data)
+	}
+}
+
+func asAny(v any) []any {
+	s, _ := v.([]any)
+	return s
+}
+
+func TestCrashChildAutomaticallyReleases(t *testing.T) {
+	if !uploadertest.CrashChild() {
+		t.Skip("runs only as a crash child")
+	}
+	spool := &uploadertest.Spool{Dir: os.Getenv(envCrashSpool), Prefix: config.DefaultSegmentPrefix}
+	uploader := newUploader(t, spool, dirBackend{root: os.Getenv(envCrashLanding)}, service.Options{
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) }, Point: uploadertest.CrashPoint,
+	}, nil, func(c *config.Config) { n := 3; c.StrandedAutoReleases = &n; c.StrandedAutoReleaseWait = time.Hour })
+	if err := uploader.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAutoReleaseCrashAfterRecordedRelease(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in parent")
+	}
+	landing := t.TempDir()
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	uploader, _, stranded := strandOne(t, spool, newMetrics(t))
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result := uploadertest.RunCrash(t, "TestCrashChildAutomaticallyReleases", service.PointAutoReleased,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+landing)
+	if !result.Killed || result.Point != service.PointAutoReleased {
+		t.Fatalf("automatic release crash point not reached:\n%s", result.Output)
+	}
+	restarted := newUploader(t, spool, dirBackend{root: landing}, service.Options{}, nil)
+	for range 3 {
+		if err := restarted.Pass(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if landedRequests(t, landing)["a"] != 1 || !gone(closed[0]) {
+		t.Fatal("released work did not land exactly once after restart")
+	}
+	for _, b := range journalBatches(t, spool) {
+		if b.ID == stranded && b.State != journal.StateReleased {
+			t.Fatal("released state lost")
 		}
 	}
 }
