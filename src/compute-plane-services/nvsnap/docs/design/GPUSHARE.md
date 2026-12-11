@@ -697,18 +697,23 @@ rollback.
   not `busy`, so the tool does not retry it), and the process runs on
   untouched (`fabric_path` in `gpushare.c`). On either path, `quiesce` also
   refuses memory exported as a fabric handle that `release` cannot save
-  (device memory no GPU has access to) or that `load` could not copy into a
-  new allocation, such as one mapped at two addresses or host memory no GPU
-  maps (`err fabric handle export of allocation 0x... (id N) cannot be
-  exported again at load: mapped at 2 addresses`; `fabric_refusal` in
-  `gpushare.c`). An export's id names the allocation mapped at an address
+  or that `load` could not copy into a new allocation. `release` copies
+  device memory in its own GPU's context, so the GPU the allocation is on
+  must have access to its mapping; access from another GPU alone does not
+  count (`err fabric handle export of allocation 0x... (id N) cannot be
+  saved at release: its GPU 0 has no access to it`; `owner_access` in
+  `gpushare.c`). `load` cannot copy one mapped at two addresses or host
+  memory no GPU maps (`err fabric handle export of allocation 0x... (id N)
+  cannot be exported again at load: mapped at 2 addresses`). Both checks
+  are in `shared_refusal` in `gpushare.c`. An export's id names the allocation mapped at an address
   and is never moved to another address or allocation (`shared_refusal` in
   `gpushare.c`): an exported mapping the app unmaps refuses every later
   `quiesce` (`err shared allocation (id N) was unmapped while still
   referenced`) until the app releases that allocation, which retires the
   id; the workload then runs on untouched (cold start). A retain of it
   whose release could not be paired (`struct rtn`, unproven) keeps the id
-  until `cuMemCreate` hands out that handle value again: until then every
+  until `cuMemCreate` (the app's, or one `load` makes, `rtn_new`) hands out
+  that handle value again: until then every
   `quiesce` refuses, possibly for the life of the process. Each `quiesce`
   also refuses a shared mapping whose allocation the driver does not
   report at its address, and an allocation the app retained with

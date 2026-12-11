@@ -503,7 +503,9 @@ int main(int argc, char **argv)
         int up[2], down[2];
         if (pipe(up) || pipe(down)) return 3;
         pid_t k = fork();
+        if (k < 0) return 3;
         if (!k) {
+            close(up[0]), close(down[1]);
             char b, rep[512] = "", r2[512] = "";
             int ok = request(getppid(), "hold", -1, rep, sizeof(rep), NULL) == 0 && !strcmp(rep, "ok held") &&
                      request(getppid(), "quiesce", -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok quiesced");
@@ -512,6 +514,7 @@ int main(int argc, char **argv)
             if (write(up[1], strstr(rep, "mapped at 2 addresses") ? "r" : "x", 1) != 1) _exit(1);
             _exit(0);
         }
+        close(up[1]), close(down[0]);  /* a child that exits early reads as EOF here, not a hang */
         char b = 0, rel = 0;
         if (read(up[0], &b, 1) != 1) return 4;
         late("map", h);  /* held until the gates open, where a memory gate holds it */
@@ -626,7 +629,13 @@ int main(int argc, char **argv)
         /* quiesce must not answer before that retain is recorded. */
         pthread_t q;
         pthread_create(&q, NULL, quiesce_thread, NULL);
-        usleep(300000);
+        /* Handshake: quiesce is waiting for the state lock the retain
+         * holds (glibc marks a contended mutex 2), not merely late. */
+        int contended = 0;
+        for (int i = 0; i < 1500 && !(contended = __atomic_load_n(&mu.__data.__lock, __ATOMIC_SEQ_CST) == 2); i++)
+            usleep(1000);
+        printf("contended=%d\n", contended);
+        usleep(50000);
         printf("answered_in_flight=%d\n", __atomic_load_n(&quiesce_answered, __ATOMIC_SEQ_CST));
         __atomic_store_n(&stub_in_retain, 0, __ATOMIC_SEQ_CST);
         pthread_join(t, NULL);
@@ -712,28 +721,37 @@ int main(int argc, char **argv)
         waitpid(k, NULL, 0);
         return rc;
     }
-    if (!strcmp(c, "peerfree_late")) {
+    if (!strcmp(c, "peerfree_late") || !strcmp(c, "peerkeep_late")) {
         /* The 13th review: another process exports an allocation as a
          * fabric handle; this one imports and maps it, and keeps it. Both
          * quiesce; then the exporter's app unmaps and releases its last
          * mapping and handle (this import keeps the memory alive). Then
          * this process releases, loads and remaps. A remap that answers
          * "ok" must leave the import mapped and reading the exporter's
-         * data; one that cannot must fail. */
+         * data; one that cannot must fail. "peerkeep_late", the control:
+         * the exporter keeps its allocation, and the remap must succeed
+         * and read it. The allocation's bytes are shared memory, so the
+         * import here reads what the exporter's process wrote. */
+        int keep = !strcmp(c, "peerkeep_late");
         int up[2], down[2];
         CUmemFabricHandle fh;
-        if (pipe(up) || pipe(down)) return 3;
+        unsigned char *shm = mmap(NULL, SZ, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+        if (shm == MAP_FAILED || pipe(up) || pipe(down)) return 3;
         pid_t k = fork();
         if (k < 0) return 3;
         if (!k) {
             close(up[0]), close(down[1]);
             CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+            memcpy(shm, stub_mem[h], SZ);
+            free(stub_mem[h]);
+            stub_mem[h] = shm;
             char b, rep[512];
             if (w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || write(up[1], &fh, sizeof(fh)) != sizeof(fh) ||
                 read(down[0], &b, 1) != 1)
                 _exit(1);
             do_quiesce(rep, sizeof(rep));
-            if (strncmp(rep, "ok", 2) || w_unmap(0x10000000, SZ) || w_release(h) || write(up[1], "d", 1) != 1)
+            if (strncmp(rep, "ok", 2) || (!keep && (w_unmap(0x10000000, SZ) || w_release(h))) ||
+                write(up[1], "d", 1) != 1)
                 _exit(1);
             sleep(60);
             _exit(0);
@@ -744,7 +762,10 @@ int main(int argc, char **argv)
         int rc = 0;
         if (read(up[0], &fh, sizeof(fh)) != sizeof(fh)) rc = 4;
         else if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) rc = 3;
+        int ek = ((unsigned char *)&fh)[0] - 0x40;  /* the exporter's allocation (see the stub's import) */
+        if (!rc && ek >= 1 && ek <= 16) stub_mem[ek] = shm;  /* the stub's NH */
         if (!rc) {
+            printf("peer_resolved=%d\n", n_imps == 1 && imps[0].peer == k);
             quiesce();
             if (write(down[1], "x", 1) != 1 || read(up[0], &b, 1) != 1) rc = 5;
         }
@@ -755,6 +776,8 @@ int main(int argc, char **argv)
             printf("load=%s\n", rep);
             do_remap(rep, sizeof(rep), NULL);
             printf("remap_ok=%d\n", !strncmp(rep, "ok", 2));
+            for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+            printf("remap_reply=%s\n", rep);
             int down_ = 0;
             for (int j = 0; j < n_maps; j++) down_ += maps[j].down;
             printf("mapped=%d readable=%d\n", n_maps > 0 && !down_, stub_imp_read(0x50000000) == 0x5a);
@@ -1030,10 +1053,18 @@ class FabricVisible(unittest.TestCase):
         # reading the exporter's data; otherwise remap must fail, and the
         # restore ends in a cold start.
         out = self.probe("peerfree_late")
-        self.assertEqual(out["quiesce"], "ok quiesced", out)
-        if out["remap_ok"] == "1":
-            self.assertEqual((out["mapped"], out["readable"]), ("1", "1"),
-                             "remap reported success with the import unmapped or unreadable: %s" % out)
+        self.assertEqual((out["peer_resolved"], out["quiesce"]), ("1", "ok quiesced"), out)
+        self.assertTrue(out["release"].startswith("ok released") and out["load"].startswith("ok loaded"), out)
+        self.assertEqual(out["remap_ok"], "0", out)
+        self.assertIn("its_exporter_freed_its_last_reference_while_this_process_still_held_or_mapped_it",
+                      out["remap_reply"], out)
+
+    def test_peer_exporter_kept_after_both_quiesced_remaps_and_reads(self):
+        # Control for the test above: the exporter keeps its allocation, so
+        # the remap succeeds, and the import reads the exporter's bytes.
+        out = self.probe("peerkeep_late")
+        self.assertEqual((out["peer_resolved"], out["quiesce"]), ("1", "ok quiesced"), out)
+        self.assertEqual((out["remap_ok"], out["mapped"], out["readable"]), ("1", "1", "1"), out)
 
     def test_retained_reference_held_refuses(self):
         # The app holds a second reference to its export (a retain it
@@ -1050,7 +1081,8 @@ class FabricVisible(unittest.TestCase):
         # runs. Quiesce must not answer until it is recorded, and then
         # refuses the open retain. Before, quiesce passed without it.
         out = self.probe("retaininflight")
-        self.assertEqual((out["export"], out["in_driver"]), ("0", "1"), out)
+        self.assertEqual((out["export"], out["in_driver"], out["contended"]), ("0", "1", "1"),
+                         "quiesce never waited for the lock the in-flight retain holds: %s" % out)
         self.assertEqual(out["answered_in_flight"], "0",
                          "quiesce answered while a retain was between the driver and its record: %s" % out)
         self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) holds a reference the app retained "
