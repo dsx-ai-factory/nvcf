@@ -581,3 +581,41 @@ func TestFailedRunLogIsThePodsOwn(t *testing.T) {
 		})
 	}
 }
+
+// A log tail whose window starts inside a secret-named array or object
+// keeps that value's entries without its key: the first failed run's log
+// drops that head (#3975 round 15).
+func TestRedactSinks_TailStartsInsideASecretValue(t *testing.T) {
+	head := synth("    \"", "swordfish0123", "\",\n    \"", "marlin4567", "\"\n  ]\n}\n")
+	a, buf, _ := sinkAgent(t, head+markLog+"\nfinal line\n")
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := a.kubeClient.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, pod)
+	if out := buf.String(); strings.Contains(out, "swordfish0123") || strings.Contains(out, "marlin4567") || !strings.Contains(out, markLog) {
+		t.Errorf("the tail kept a secret value's entries without its key, or lost its end:\n%s", out)
+	}
+	if got := lastBytes(head+"final line\n", 1<<10); strings.Contains(got, "swordfish") || !strings.Contains(got, "final line") {
+		t.Errorf("lastBytes = %q", got)
+	}
+}
+
+// An informational status before an error does not let the error's body
+// pass unredacted.
+func TestRedactSinks_HTTPErrorAfterInformational(t *testing.T) {
+	secret := synth("https://h/p?sig=", "INFOSIGsynth0123")
+	h := redactErrors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "failed: "+secret)
+	}))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	if strings.Contains(rr.Body.String(), "INFOSIGsynth0123") || !strings.Contains(rr.Body.String(), "failed") {
+		t.Errorf("error reply after 103: %q", rr.Body.String())
+	}
+}

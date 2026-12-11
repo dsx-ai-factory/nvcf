@@ -204,8 +204,10 @@ func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, lo
 
 // logFailedRunTail logs, as msg, the end of container's failed run's log: the
 // workload's own output, kept in the agent's log (and its retention) only,
-// never on the record. It is redacted before it is cut (a cut could split
-// a secret past recognition), and again by the agent's logger.
+// never on the record. lastBytes cuts it at a line, drops a head the
+// read's window left inside a structured value, and redacts what it keeps
+// (a cut could split a secret past recognition); the agent's logger
+// redacts it again.
 func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string) {
 	lctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
 	defer cancel()
@@ -337,13 +339,18 @@ func recordText(s string) string {
 
 // lastBytes is the end of s, at most n bytes, redacted, marked when cut.
 // A cut starts at a line (fromLineStart), so that no secret's end is kept
-// without its key, and only what it keeps is redacted: s can be
-// megabytes. Redaction can lengthen it: what is then longer than n is cut
-// again, safely now.
+// without its key; and a head inside an array or object whose key the cut,
+// or the log read's window, left out is dropped (redact.DropOrphanHead),
+// so that no secret's entries are kept without it. Only what it keeps is
+// redacted: s can be megabytes. Redaction can lengthen it: what is then
+// longer than n is cut again, safely now.
 func lastBytes(s string, n int) string {
 	cut := len(s) > n
 	if cut {
 		s = fromLineStart(s[len(s)-n-1:])
+	}
+	if d := redact.DropOrphanHead(s); len(d) < len(s) {
+		s, cut = d, true
 	}
 	s = redact.String(s)
 	if len(s) > n {

@@ -27,7 +27,7 @@ func TestProviderRedactsSpans(t *testing.T) {
 	err := errors.New("fetch " + secret)
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
-	span.SetAttributes(attribute.String("url", secret), attribute.Int("n", 3))
+	span.SetAttributes(attribute.String("url", secret), attribute.StringSlice("urls", []string{"ok", secret}), attribute.Int("n", 3))
 	span.End()
 	if err := tp.ForceFlush(context.Background()); err != nil {
 		t.Fatal(err)

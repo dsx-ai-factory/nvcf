@@ -191,12 +191,20 @@ func (s redactedSpan) Events() []sdktrace.Event {
 	return events
 }
 
-// redactAttributes is kvs with their string values redacted.
+// redactAttributes is kvs with their string and string-slice values
+// redacted.
 func redactAttributes(kvs []attribute.KeyValue) []attribute.KeyValue {
 	out := make([]attribute.KeyValue, len(kvs))
 	for i, kv := range kvs {
-		if kv.Value.Type() == attribute.STRING {
+		switch kv.Value.Type() {
+		case attribute.STRING:
 			kv.Value = attribute.StringValue(redact.String(kv.Value.AsString()))
+		case attribute.STRINGSLICE:
+			ss := slices.Clone(kv.Value.AsStringSlice())
+			for j := range ss {
+				ss[j] = redact.String(ss[j])
+			}
+			kv.Value = attribute.StringSliceValue(ss)
 		}
 		out[i] = kv
 	}

@@ -43,6 +43,8 @@ func main() {
 	// too, from the first: a flag's or a subcommand's error can name a
 	// signed URL or a token.
 	redact.Install(logrus.StandardLogger())
+	// The flag parser writes its errors (an invalid value, whole) itself.
+	flag.CommandLine.SetOutput(redact.Writer(os.Stderr))
 
 	// Subcommand dispatch: the per-capture writer Job invokes the agent
 	// binary with one of these names. Both flow through runCaptureWrite,

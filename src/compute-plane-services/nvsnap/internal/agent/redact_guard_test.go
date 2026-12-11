@@ -165,6 +165,12 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 			if name == "main" && fn.Recv == nil && !(callsSelector(fn.Body, "redact", "Install") && callsSelector(fn.Body, "logrus", "StandardLogger")) {
 				bad(fn, "main does not make the standard logger redact (redact.Install(logrus.StandardLogger()))")
 			}
+			if name == "main" && fn.Recv == nil && !(callsSelector(fn.Body, "redact", "Writer") && countCalls(fn.Body, "SetOutput") > 0) {
+				bad(fn, "main does not redact the flag parser's output (flag.CommandLine.SetOutput(redact.Writer(...)))")
+			}
+			if name == "lastBytes" && !callsSelector(fn.Body, "redact", "DropOrphanHead") {
+				bad(fn, "lastBytes keeps a head inside a value whose key the cut left out: it does not call redact.DropOrphanHead")
+			}
 			if name == "newAgentLogger" && !callsSelector(fn.Body, "redact", "NewLogger") {
 				bad(fn, "newAgentLogger does not use redact.NewLogger")
 			}
@@ -563,6 +569,7 @@ func fineToo(kc kubernetes.Interface, s string, data map[string]string) {
 func main() {}
 func readPodLogs(kc kubernetes.Interface) { _ = kc.CoreV1().Pods("n").GetLogs("p", nil) }
 func tail(kc kubernetes.Interface) { _ = kc.CoreV1().Pods("n").GetLogs("p", nil) }
+func lastBytes(s string, n int) string { return fromLineStart(s) }
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "bypass.go", src, 0)
@@ -598,12 +605,15 @@ func tail(kc kubernetes.Interface) { _ = kc.CoreV1().Pods("n").GetLogs("p", nil)
 		"main does not make the standard logger redact (redact.Install(logrus.StandardLogger()))",
 		"readPodLogs does not check the pod's UID before and after its read (samePod)",
 		"bypass.go:51:42: pod log read outside readPodLogs, which checks it is the pod's own",
+		"main does not redact the flag parser's output (flag.CommandLine.SetOutput(redact.Writer(...)))",
+		"lastBytes cuts text without redacting it first",
+		"lastBytes keeps a head inside a value whose key the cut left out: it does not call redact.DropOrphanHead",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("guard missed %q; got:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n") + 1; n != 27 {
-		t.Errorf("guard reported %d violations, want 27 (fields, literals, recordText and fineToo are allowed):\n%s", n, got)
+	if n := strings.Count(got, "\n") + 1; n != 30 {
+		t.Errorf("guard reported %d violations, want 30 (fields, literals, recordText and fineToo are allowed):\n%s", n, got)
 	}
 }
