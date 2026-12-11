@@ -1476,3 +1476,52 @@ func TestOrphanedVerifyWithNoSessionIsFencedOnTheSessionAtTheWrite(t *testing.T)
 		t.Fatalf("the session admission opened is %+v (%v), want it pending", sess, err)
 	}
 }
+
+// The sweep finds no session for an orphaned verification and opens one
+// cold for it; in between, the record ended by another path and a newer
+// capture of the configuration claimed and committed it (verifying, its
+// session not reset yet). The cold session, created after the newer claim,
+// reads as that capture's own (coldVerifyFailed): it must neither fail the
+// newer verification nor be left for a later sweep to fail it with. The
+// sweep reads the record again after the session's creation and, on
+// another claim, takes the session back.
+func TestOrphanedVerifyWithNoSessionLeavesANewerClaimOfTheRecordAlone(t *testing.T) {
+	now := time.Now()
+	b := newAbandonBed(t, "GB300-orphan-404-reclaim")
+	ctx := context.Background()
+	key := b.key()
+	b.namespace(t, "sr-a", now.Add(-3*time.Hour))
+	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+		"startedAt": now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)})
+	newer := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	kc := b.c.a.kubeClient.(*fake.Clientset)
+	reclaimed := false
+	kc.PrependReactor("create", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cm := a.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		if reclaimed || cm.Name != nscapture.SessionName("sr-a") || cm.Data["state"] != nscapture.SessionCold {
+			return false, nil, nil
+		}
+		reclaimed = true
+		gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+		obj, err := kc.Tracker().Get(gvr, b.c.a.criuFailedNamespace(), criuGroupConfigMapName(key))
+		if err != nil {
+			return true, nil, err
+		}
+		rec := obj.(*corev1.ConfigMap).DeepCopy()
+		rec.Data["startedAt"], rec.Data["captures"] = newer, "2"
+		if err := kc.Tracker().Update(gvr, rec, rec.Namespace); err != nil {
+			return true, nil, err
+		}
+		return false, nil, nil // the cold session is created as asked
+	})
+	b.c.resolveAbandonedVerifies(ctx, now)
+	if !reclaimed {
+		t.Fatal("the sweep never opened a cold session: the test proves nothing")
+	}
+	if d := b.get(t, key); d["state"] != criuGroupStateVerifying || d["startedAt"] != newer {
+		t.Fatalf("the newer capture's verification was failed by the sweep's cold session: %v", d)
+	}
+	if sess, err := b.n.sessions.Get(ctx, "sr-a"); err != nil || (sess != nil && sess.State == nscapture.SessionCold && sess.Record == key) {
+		t.Fatalf("the sweep left its cold session %+v (%v) for the newer capture's key; a later sweep fails that capture with it", sess, err)
+	}
+}

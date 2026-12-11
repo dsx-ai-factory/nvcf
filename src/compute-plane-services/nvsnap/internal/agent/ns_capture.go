@@ -1029,13 +1029,32 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 		// No session at the lookup: fenced on the session's creation. A
 		// cold one opened for the capture fails it as any whose verify
 		// restore ended cold; one admission opened since keeps it.
-		created, err := n.sessions.CreateCold(ctx, d["sourceNamespace"], key, "nothing can verify the capture: "+verifyOrphaned(d, key, nil, "", now))
+		ns := d["sourceNamespace"]
+		created, rv, err := n.sessions.CreateCold(ctx, ns, key, "nothing can verify the capture: "+verifyOrphaned(d, key, nil, "", now))
 		if err != nil {
 			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end a capture nothing can verify; trying on the next sweep")
 			return
 		}
-		if created {
-			n.resolveColdVerify(ctx, key, d["sourceNamespace"], log)
+		if !created {
+			return
+		}
+		// The record read again after the session's creation: still this
+		// claim, a later one starts after the session and coldVerifyFailed
+		// leaves it alone. Another claim (the record ended and was claimed
+		// again since the sweep's read) may predate the session, which
+		// would read as that capture's own: taken back, unless written
+		// since (its capture's Reset).
+		same := false
+		err = n.c.updateGroupRecord(ctx, key, func(fresh map[string]string) bool {
+			same = fresh["startedAt"] == d["startedAt"]
+			return false
+		})
+		if err == nil && same {
+			n.resolveColdVerify(ctx, key, ns, log)
+			return
+		}
+		if err := n.sessions.DeleteIfUnchanged(ctx, ns, rv); err != nil {
+			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot take back the cold session opened for a capture that was claimed again; its next capture's reset replaces it")
 		}
 		return
 	}
