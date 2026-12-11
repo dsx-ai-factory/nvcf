@@ -430,9 +430,9 @@ func toolFailures(out string) string {
 	parts := make([]string, 0, len(order)+1)
 	for _, l := range order {
 		n := count[l]
-		// Its head only: a line can be megabytes, too much to redact. A head
-		// keeps a secret's key with whatever of its value it keeps.
-		l = redact.String(truncate(l, toolFailureLineMax))
+		// Its head only (redactHead): a line can be megabytes, too much to
+		// redact whole.
+		l = redactHead(l, toolFailureLineMax)
 		if n > 1 {
 			l += fmt.Sprintf(" (%d times)", n)
 		}
@@ -756,6 +756,23 @@ func lastLines(s string, n int) string {
 // megabytes, too much to redact whole.
 func redactLines(lines []string) []string {
 	return strings.Split(redact.String(strings.Join(lines, "\n")), "\n")
+}
+
+// redactHeadMargin is how far past its cut redactHead redacts: a secret
+// the cut splits is redacted whole when it ends within it.
+const redactHeadMargin = 4 << 10
+
+// redactHead is s's first n bytes, redacted. It redacts s up to
+// redactHeadMargin past the cut before it cuts, so that the cut cannot
+// split a secret past recognition (a shaped token cut below its pattern's
+// length, a quoted value cut before its close); only that window is
+// redacted, s can be megabytes. A quoted value still open at the window's
+// end is redacted to it (internal/redact).
+func redactHead(s string, n int) string {
+	if len(s) > n+redactHeadMargin {
+		s = s[:n+redactHeadMargin]
+	}
+	return truncate(redact.String(s), n)
 }
 
 // fromLineStart is b from the first line that starts in it, "" when none

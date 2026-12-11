@@ -59,6 +59,10 @@ func TestString(t *testing.T) {
 		// Its value's own escaped quotes and backslashes stay inside it.
 		fake(`{"msg":"{\"password\":\"`, `alpha\\\"bravo charlie\"}"}`): `{"msg":"{\"password\":\"[REDACTED]\"}"}`,
 		fake(`{"m":"{\"token\":\"`, `al\\\\\",\"n\":1}"}`):              `{"m":"{\"token\":\"[REDACTED]\",\"n\":1}"}`,
+		// A quoted value a cut left unclosed is redacted to its line's end.
+		fake(`failed password="`, "alpha bravo charlie"): `failed password="[REDACTED]"`,
+		fake("x token='", "alpha bravo\nnext"):           "x token='[REDACTED]'\nnext",
+		fake(`{"m":"{\"secret\":\"`, "alpha bravo"):      `{"m":"{\"secret\":\"[REDACTED]\"`,
 		// An unquoted value keeps going past a backslash.
 		fake("password=", `alpha\bravo next`): "password=[REDACTED] next",
 		fake("token=", `a\\b`):                "token=[REDACTED]",

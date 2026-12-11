@@ -391,3 +391,52 @@ func TestRedactSinks_BoundOutputOneLongLine(t *testing.T) {
 		t.Errorf("the end of a credential reached the tool's error")
 	}
 }
+
+// toolFailures reports each failure line's head only (toolFailureLineMax).
+// The head is redacted with a window past the cut first (redactHead), so a
+// secret the cut splits, a shaped token or a quoted value whose close it
+// drops, is redacted whole rather than kept in part.
+func TestRedactSinks_ToolFailureLineCutInsideASecret(t *testing.T) {
+	key := synth("sk-", "Zq9LmT4vRw2Xs8Kp7AbCdEf")
+	quoted := synth("alpha bravo ", strings.Repeat("charlie ", 300))
+	out := strings.Join([]string{
+		"failed " + strings.Repeat(".", toolFailureLineMax-len("failed ")-10) + " " + key + " tail",
+		"cannot open: password=\"" + quoted + "\"",
+	}, "\n")
+	got := toolFailures(out)
+	for _, m := range []string{key[:9], "bravo", "charlie"} {
+		if strings.Contains(got, m) {
+			t.Errorf("a secret's part %q reached the failure summary: …%q", m, got[max(0, len(got)-160):])
+		}
+	}
+	if !strings.Contains(got, "cannot open") {
+		t.Errorf("the failure summary lost a failure: %q", got[:min(len(got), 160)])
+	}
+}
+
+// The package's own logrus calls (logrus.WithField) and every component
+// that falls back to logrus.StandardLogger write the agent's log too: the
+// agent's logger factory makes the standard logger redact as well.
+func TestRedactSinks_StandardLogger(t *testing.T) {
+	std := logrus.StandardLogger()
+	var buf bytes.Buffer
+	out := std.Out
+	std.SetOutput(&buf)
+	t.Cleanup(func() { std.SetOutput(out) })
+	_ = newAgentLogger()
+	_ = newAgentLogger() // twice: the hook is installed once
+	secret := synth("Zq9", "LmT4vRw2Xs8Kp")
+	logrus.WithField("marker", "token="+secret).Warn("x https://h/p?sig=" + secret)
+	if strings.Contains(buf.String(), secret) {
+		t.Errorf("the standard logger wrote a secret: %s", buf.String())
+	}
+	n := 0
+	for _, h := range std.Hooks[logrus.WarnLevel] {
+		if fmt.Sprintf("%T", h) == "redact.hook" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("the standard logger has %d redaction hooks, want 1", n)
+	}
+}

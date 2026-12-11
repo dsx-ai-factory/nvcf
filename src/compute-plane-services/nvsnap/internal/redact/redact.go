@@ -65,9 +65,11 @@ var patterns = []struct {
 	// JSON string, \"…\" after a key quoted \"…\".
 	// The nested value is read token by token, so that its own escaped
 	// quotes (\\\") and backslashes (\\\\) do not close it.
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*\\"`), "${1}\\\"" + Mark + "\\\""},
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)"(?:[^"\\\r\n]|\\.)*"`), "${1}\"" + Mark + "\""},
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)'(?:[^'\\\r\n]|\\.)*'`), "${1}'" + Mark + "'"},
+	// A value a cut left unclosed (its closing quote cut off) is redacted
+	// to its line's end.
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:\\"|$)`), "${1}\\\"" + Mark + "\\\""},
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)"(?:[^"\\\r\n]|\\.)*(?:"|$)`), "${1}\"" + Mark + "\""},
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)'(?:[^'\\\r\n]|\\.)*(?:'|$)`), "${1}'" + Mark + "'"},
 	// A key that names a secret, then its value: HF_TOKEN=…, "password": …,
 	// sig=…, AccountKey=…; not max_tokens=…, whose key does not end in one.
 	// The value ends at an escaped quote (\" closes a nested one); any other

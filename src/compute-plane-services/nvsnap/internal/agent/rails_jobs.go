@@ -149,7 +149,7 @@ func (a *Agent) waitRailsJob(ctx context.Context, pod string, j railsJob, timeou
 			res, perr := parseFetchOutput(exit, string(out), "")
 			if perr != nil {
 				if log, _ := os.ReadFile(j.path(".log")); len(log) > 0 {
-					perr = fmt.Errorf("%w; log: %s", perr, truncate(strings.TrimSpace(string(log)), 400))
+					perr = fmt.Errorf("%w; log: %s", perr, redactHead(strings.TrimSpace(string(log)), 400))
 				}
 			}
 			return res, perr
