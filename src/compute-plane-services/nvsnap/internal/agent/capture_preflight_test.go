@@ -303,6 +303,44 @@ func TestRDMAFindingsIBVLibWarns(t *testing.T) {
 	}
 }
 
+// A process whose environment names its own NCCL_IBVERBS_LIB (its image
+// set one, so the preloaded library did not point NCCL at libnvsnap_ibv.so)
+// blocks with that reason named: nvsnap never replaces a workload's verbs
+// library. A process that names libnvsnap_ibv.so, names none, or whose
+// environment cannot be read blocks with the plain reason.
+func TestRDMAFindingsNamesTheWorkloadsVerbsLib(t *testing.T) {
+	proc := t.TempDir()
+	env := map[int]string{
+		41: "PATH=/usr/bin\x00NCCL_IBVERBS_LIB=/opt/vendor/lib/libibverbs.so.1\x00NVSNAP_IBV_LIB=/nvsnap/libnvsnap_ibv.so\x00",
+		42: "NCCL_IBVERBS_LIB=/nvsnap/libnvsnap_ibv.so\x00",
+		43: "PATH=/usr/bin\x00",
+	}
+	for _, pid := range []int{41, 42, 43, 44} {
+		fakeRDMAProc(t, proc, pid, "VllmWorker", nil, "")
+		if e, ok := env[pid]; ok {
+			if err := os.WriteFile(filepath.Join(proc, fmt.Sprint(pid), "environ"), []byte(e), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fs := rdmaFindings(proc, "w-0", "main", map[int][]string{
+		41: {"/dev/infiniband/uverbs0"}, 42: {"/dev/infiniband/uverbs0"},
+		43: {"/dev/infiniband/uverbs0"}, 44: {"/dev/infiniband/uverbs0"},
+	})
+	if b := blocking(fs); len(b) != 4 {
+		t.Fatalf("want 4 blocking findings: %+v", fs)
+	}
+	const named = "NCCL_IBVERBS_LIB names /opt/vendor/lib/libibverbs.so.1"
+	if !strings.Contains(fs[0].Detail, named) {
+		t.Errorf("process 41: detail does not name the workload's verbs library: %s", fs[0].Detail)
+	}
+	for _, f := range fs[1:] {
+		if strings.Contains(f.Detail, "NCCL_IBVERBS_LIB") {
+			t.Errorf("process %d: %s", f.PID, f.Detail)
+		}
+	}
+}
+
 // The host checks of a container block its capture when one of its
 // processes holds an RDMA device, and only then; the other checks still
 // report.
