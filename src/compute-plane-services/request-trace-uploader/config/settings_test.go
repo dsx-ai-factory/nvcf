@@ -199,8 +199,9 @@ func TestStrictModeAcceptsExactlyTheDocumentedSettings(t *testing.T) {
 	want := []string{
 		EnvAttemptTimeout, EnvAuditPrefix, EnvAuthMaxBackoff, EnvBackend,
 		EnvBatchMaxBytes, EnvBatchMaxSegments, EnvCreateBurst,
-		EnvCreatesPerMinute, EnvDebugVerbosity, EnvDrainTimeout,
-		EnvHealthAddr, EnvMaxJobAge, EnvMaxRetries,
+		EnvCreatesPerMinute, EnvDebugVerbosity, EnvDrainMinWait, EnvDrainQuiet,
+		EnvDrainTimeout,
+		EnvHealthAddr, EnvLaneConcurrency, EnvMaxJobAge, EnvMaxRetries,
 		EnvObjectStoreBucket, EnvObjectStoreDryRun, EnvObjectStoreEndpoint,
 		EnvObjectStoreKeyPrefix, EnvObjectStorePathStyle, EnvObjectStoreRegion,
 		EnvObjectStoreResponseTimeout,
@@ -214,6 +215,7 @@ func TestStrictModeAcceptsExactlyTheDocumentedSettings(t *testing.T) {
 		EnvSpoolBudgetBytes, EnvSpoolCheckInterval, EnvSpoolEvictionPolicy,
 		EnvSpoolHighWatermark, EnvSpoolLowWatermark, EnvSpoolMinFreeBytes,
 		EnvStateDir, EnvStatusInterval, EnvSuppressHeaderless,
+		EnvStrandedAutoReleases, EnvStrandedAutoReleaseWait,
 		EnvSuppressionRules, EnvSuppressionStrict, EnvSuppressNCAHeaders,
 		EnvSuppressNCAIDs, EnvUnconfirmedResends,
 	}

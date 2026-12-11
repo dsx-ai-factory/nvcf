@@ -4,7 +4,7 @@ If you are interested in contributing to NVCF, your contributions will fall into
 
 1. You want to report a bug, feature idea, or documentation issue
    - File an [issue](https://github.com/dsx-ai-factory/nvcf/issues/new/choose) describing what you encountered or what you want to see changed.
-   - The NVCF team will evaluate and triage issues. Maintainers assign labels and priority. If you believe an issue needs priority attention, comment on the issue to notify the team.
+   - The NVCF team will evaluate and triage issues. Maintainers assign labels and the Priority issue field. If you believe an issue needs priority attention, comment on the issue to notify the team.
 2. You want to propose a new feature and implement it
    - File a [feature issue](https://github.com/dsx-ai-factory/nvcf/issues/new/choose) describing your intended feature, and we shall discuss the design and implementation there.
    - Once we agree that the plan looks good, go ahead and implement it, using the code contributions guide below.

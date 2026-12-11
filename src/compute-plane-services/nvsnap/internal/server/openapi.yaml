@@ -579,11 +579,13 @@ paths:
         ### Protocol details
 
         - Max client message size: 4096 bytes.
-        - Server-initiated WebSocket Ping every 54s; client must respond
-          with Pong within 60s or the server closes the connection.
+        - Server-initiated WebSocket Ping every 54s; the server closes
+          the connection if the Pong does not arrive within 6s.
+        - A client message over the size limit closes the connection
+          with status 1009 (message too big).
         - Send buffer per client: 256 messages — slow consumers drop
           excess broadcasts rather than block the hub.
-        - `CheckOrigin` is currently permissive (any origin). Do not
+        - Origin checking is currently permissive (any origin). Do not
           rely on this — production deployments may add an origin
           allow-list without an API bump.
       responses:

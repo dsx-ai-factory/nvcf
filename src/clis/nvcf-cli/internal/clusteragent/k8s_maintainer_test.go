@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"slices"
 	"strings"
 	"testing"
@@ -45,6 +47,86 @@ const (
 	testClusterID  = "cluster-uuid-1"
 	testCluster    = "edge-1"
 )
+
+func TestMaintenanceChecksPreserveBackendReadFailures(t *testing.T) {
+	m, dc, _ := newFakeMaintainer([]runtime.Object{backendObj(testBackendNS, testClusterID, testCluster, testSystemNS, testRequestsNS)}, nil)
+	cause := errors.New("fixture backend read denied")
+	calls := 0
+	dc.PrependReactor("list", "nvcfbackends", func(k8stesting.Action) (bool, runtime.Object, error) {
+		calls++
+		if calls == 3 {
+			return true, nil, cause
+		}
+		return false, nil, nil
+	})
+	_, err := m.Drain(context.Background(), DrainOptions{BackendNS: testBackendNS, DryRun: true})
+	require.ErrorIs(t, err, cause)
+	assert.Equal(t, 3, calls)
+	dc.PrependReactor("list", "nvcfbackends", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	require.ErrorIs(t, m.checkMaintenanceConflict(context.Background(), testBackendNS, true), cause)
+}
+
+func TestKillFunctionRejectsNegativeTimeoutAndMissingVersion(t *testing.T) {
+	m, _, _ := newFakeMaintainer([]runtime.Object{backendObj(testBackendNS, testClusterID, testCluster, testSystemNS, testRequestsNS)}, nil)
+	_, err := m.KillFunction(context.Background(), "function", "version", KillOptions{BackendNS: testBackendNS, Timeout: -time.Second})
+	require.ErrorContains(t, err, "--timeout must not be negative")
+	_, err = m.KillFunction(context.Background(), "function", "version", KillOptions{BackendNS: testBackendNS, DryRun: true})
+	require.ErrorContains(t, err, "no scheduled function found for function function version version")
+}
+
+func TestRequestDeletionHandlesConcurrentAbsenceAndFinalizerReadFailure(t *testing.T) {
+	m, dc, _ := newFakeMaintainer(nil, nil)
+	timedOut, err := m.deleteICMSRequest(context.Background(), testRequestsNS, "missing", false, time.Second)
+	require.NoError(t, err)
+	assert.False(t, timedOut)
+	cause := errors.New("fixture finalizer read denied")
+	dc.PrependReactor("get", "icmsrequests", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, cause })
+	_, err = m.deleteICMSRequest(context.Background(), testRequestsNS, "missing", true, time.Second)
+	require.ErrorIs(t, err, cause)
+	assert.Len(t, dc.Actions(), 2, "failed finalizer read must not issue a delete")
+}
+
+func TestWaitForRequestDeletionDistinguishesCancellationAndLocalDeadline(t *testing.T) {
+	for _, mode := range []string{"cancel during get", "deadline during get", "cancel before polling"} {
+		t.Run(mode, func(t *testing.T) {
+			m, dc, _ := newFakeMaintainer(nil, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			timeout := time.Hour
+			if mode == "deadline during get" {
+				timeout = -time.Second
+			}
+			dc.PrependReactor("get", "icmsrequests", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if mode == "deadline during get" {
+					return true, nil, context.DeadlineExceeded
+				}
+				cancel()
+				if mode == "cancel during get" {
+					return true, nil, context.Canceled
+				}
+				return true, icmsRequestWithFinalizers(testRequestsNS, "fixture", "function", "version"), nil
+			})
+			timedOut, err := m.waitForICMSRequestGone(ctx, testRequestsNS, "fixture", timeout)
+			if mode == "deadline during get" {
+				require.NoError(t, err)
+				assert.True(t, timedOut)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+				assert.False(t, timedOut)
+			}
+			assert.Len(t, dc.Actions(), 1)
+		})
+	}
+}
+
+func TestMaintenanceFlagDoesNotMatchOtherYAMLSections(t *testing.T) {
+	input := "featureFlags:\n  - OtherFlag\nnextSection:\n  - CordonAndDrain\n"
+	assert.False(t, configHasFeatureFlag(input, "CordonAndDrain"))
+	got := addFeatureFlagToConfig(input, "CordonAndDrain")
+	assert.Contains(t, got, "featureFlags:\n  - CordonAndDrain\n  - OtherFlag")
+	assert.True(t, configHasFeatureFlag(got, "CordonAndDrain"))
+	assert.Contains(t, got, "nextSection:\n  - CordonAndDrain")
+}
 
 func newFakeMaintainer(dynObjs, k8sObjs []runtime.Object) (*k8sMaintainer, *dynamicfake.FakeDynamicClient, *k8sfake.Clientset) {
 	scheme := runtime.NewScheme()
@@ -1315,5 +1397,190 @@ func TestResolveClusterAppliesNamespaceDefaults(t *testing.T) {
 	}
 	if target.ClusterID != testClusterID || target.ClusterName != testCluster {
 		t.Errorf("identity = %s/%s, want %s/%s", target.ClusterID, target.ClusterName, testClusterID, testCluster)
+	}
+}
+
+func TestGetAgentConfigReadErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		configMap *corev1.ConfigMap
+		getErr    error
+		wantError string
+	}{
+		{
+			name:      "not found",
+			wantError: "agent-config ConfigMap not found in namespace " + testSystemNS,
+		},
+		{
+			name:      "forbidden",
+			getErr:    apierrors.NewForbidden(corev1.Resource("configmaps"), agentConfigConfigMapName, errors.New("denied")),
+			wantError: "not permitted to read the agent-config ConfigMap in namespace " + testSystemNS,
+		},
+		{
+			name:      "generic read error",
+			getErr:    errors.New("temporary API failure"),
+			wantError: "failed to read agent-config ConfigMap in namespace " + testSystemNS,
+		},
+		{
+			name:      "missing config key",
+			configMap: &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: agentConfigConfigMapName, Namespace: testSystemNS}},
+			wantError: "agent-config ConfigMap " + testSystemNS + "/" + agentConfigConfigMapName + " is missing the \"config.yaml\" key",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var k8sObjs []runtime.Object
+			if tt.configMap != nil {
+				k8sObjs = append(k8sObjs, tt.configMap)
+			}
+			m, _, cs := newFakeMaintainer(nil, k8sObjs)
+			if tt.getErr != nil {
+				getErr := tt.getErr
+				cs.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, getErr
+				})
+			}
+
+			cm, config, err := m.getAgentConfig(context.Background(), testSystemNS)
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("error = %v, want context containing %q", err, tt.wantError)
+			}
+			if cm != nil || config != "" {
+				t.Errorf("getAgentConfig returned ConfigMap/config = %v/%q, want nil/empty on error", cm, config)
+			}
+		})
+	}
+}
+
+func TestMaintenanceMalformedCRDAndReadFailures(t *testing.T) {
+	ctx := context.Background()
+	for _, label := range []ClusterTarget{{ClusterName: "name"}, {ClusterID: "id"}, {}} {
+		if clusterLabel(&label) == "" {
+			t.Fatal("missing cluster label")
+		}
+	}
+	for _, mode := range []string{"list failure", "bad overrides", "bad base flags", "dry no change", "patch failure", "request list failure"} {
+		t.Run(mode, func(t *testing.T) {
+			obj := defaultBackend()
+			if mode == "bad overrides" {
+				obj.Object["spec"].(map[string]interface{})["overrides"] = map[string]interface{}{"featureGate": map[string]interface{}{"values": "bad"}}
+			}
+			if mode == "bad base flags" {
+				obj.Object["spec"].(map[string]interface{})["featureGate"] = map[string]interface{}{"values": "bad"}
+			}
+			m, dc, _ := newFakeMaintainer([]runtime.Object{obj}, nil)
+			failure := errors.New("fixture failure")
+			updateCalls := 0
+			if mode == "list failure" || mode == "request list failure" {
+				resource := "nvcfbackends"
+				if mode == "request list failure" {
+					resource = "icmsrequests"
+				}
+				dc.PrependReactor("list", resource, func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, failure })
+			}
+			if mode == "patch failure" {
+				dc.PrependReactor("update", "nvcfbackends", func(k8stesting.Action) (bool, runtime.Object, error) {
+					updateCalls++
+					return true, nil, failure
+				})
+			}
+			switch mode {
+			case "bad overrides":
+				if _, err := m.nvcfBackendHasMaintenanceFlag(ctx, testBackendNS); err == nil {
+					t.Fatal("expected override error")
+				}
+				if _, err := m.patchMaintenanceFeatureFlag(ctx, testBackendNS, true); err == nil {
+					t.Fatal("expected patch error")
+				}
+			case "bad base flags":
+				if err := m.checkMaintenanceConflict(ctx, testBackendNS, true); err == nil {
+					t.Fatal("expected base flag error")
+				}
+			case "dry no change":
+				r, err := m.Undrain(ctx, DrainOptions{BackendNS: testBackendNS, DryRun: true})
+				if err != nil || r.ConfigChanged {
+					t.Fatalf("result=%+v error=%v", r, err)
+				}
+			case "request list failure":
+				if _, err := m.KillAll(ctx, KillOptions{BackendNS: testBackendNS}); err == nil {
+					t.Fatal("expected request error")
+				}
+				if _, err := m.KillFunction(ctx, "f", "v", KillOptions{BackendNS: testBackendNS}); err == nil {
+					t.Fatal("expected request error")
+				}
+			default:
+				_, err := m.Drain(ctx, DrainOptions{BackendNS: testBackendNS})
+				if err == nil {
+					t.Fatal("expected drain error")
+				}
+				if mode == "patch failure" {
+					if !errors.Is(err, failure) {
+						t.Fatalf("Drain error = %v, want the injected update failure", err)
+					}
+					recordedUpdates := 0
+					for _, action := range dc.Actions() {
+						if action.GetVerb() == "update" && action.GetResource().Resource == "nvcfbackends" && action.GetNamespace() == testBackendNS {
+							recordedUpdates++
+						}
+					}
+					if updateCalls != 1 || recordedUpdates != 1 {
+						t.Fatalf("backend update calls = %d, recorded = %d; want one injected update", updateCalls, recordedUpdates)
+					}
+				}
+				if mode == "list failure" {
+					if _, err := m.KillAll(ctx, KillOptions{BackendNS: testBackendNS}); err == nil {
+						t.Fatal("expected resolution error")
+					}
+					if _, err := m.KillFunction(ctx, "f", "v", KillOptions{BackendNS: testBackendNS}); err == nil {
+						t.Fatal("expected resolution error")
+					}
+					if _, err := m.nvcfBackendHasMaintenanceFlag(ctx, testBackendNS); err == nil {
+						t.Fatal("expected missing backend")
+					}
+					if _, err := m.patchMaintenanceFeatureFlag(ctx, testBackendNS, true); err == nil {
+						t.Fatal("expected missing backend")
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestInstanceEvictionAndFinalizerMissingObjects(t *testing.T) {
+	ctx := context.Background()
+	m, dc, _ := newFakeMaintainer(nil, nil)
+	for _, status := range []map[string]interface{}{nil, {}, {"bad": "not an instance"}, {"pod": map[string]interface{}{"instanceType": "Pod"}}} {
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{"metadata": map[string]interface{}{"name": "gone"}}}
+		if status != nil {
+			_ = unstructured.SetNestedMap(obj.Object, status, "status", "instances")
+		}
+		err := m.evictInstances(ctx, testRequestsNS, obj)
+		if _, bad := status["bad"]; bad {
+			if err == nil {
+				t.Fatal("expected malformed record error")
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.stripFinalizers(ctx, testRequestsNS, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	dc.PrependReactor("get", "icmsrequests", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("fixture forbidden")
+	})
+	if err := m.stripFinalizers(ctx, testRequestsNS, "gone"); err == nil {
+		t.Fatal("expected get error")
+	}
+}
+
+func TestMaintenanceRolloutCancellationInterruptsPolling(t *testing.T) {
+	maintainer, _, _ := newFakeMaintainer([]runtime.Object{defaultBackend()}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := maintainer.waitForMaintenanceRollout(ctx, testBackendNS, "fixture-system", time.Hour, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error=%v, want context cancellation", err)
 	}
 }

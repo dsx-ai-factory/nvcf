@@ -20,13 +20,14 @@ documented in [values.yaml](values.yaml); what the components do is in
 | `agent-token-secret.yaml` | The agent API token | `agent.auth.enabled` |
 | `agent-servicemonitor.yaml` | Agent scrape config | `agent.enabled` and `agent.metrics.serviceMonitor.enabled` (`auto`: when the ServiceMonitor CRD exists) |
 | `prometheus-rules.yaml` | Agent alert rules | `agent.enabled` and `agent.metrics.prometheusRule.enabled` (`auto`: when the PrometheusRule CRD exists) |
+| `prometheus-rules.yaml` (`nvsnap-health`) | Agent health alerts (`files/prometheus-rules-health.yaml`) | as above |
 | `server.yaml` | The server Deployment, Service, RBAC and, with `server.persistence.enabled`, the catalog PVC and its mount | `server.enabled` |
 | `nvsnapfunction-crd.yaml` | The `NvsnapFunction` CRD and a ClusterRole for it | `server.enabled` |
 | `webhook.yaml` | The webhook Service, certificate and, with `webhook.inject`, the MutatingWebhookConfiguration | `webhook.enabled` |
 | `ephemeral-container-policy.yaml` | A ValidatingAdmissionPolicy that keeps ephemeral containers off nvsnap volumes | `webhook.enabled` and `webhook.ephemeralContainerPolicy.enabled` |
 | `cachedir-env-configmap.yaml` | The cachedir environment template the webhook reads | `agent.podCacheDir` set |
 | `network-policy-restore-pods.yaml` | Lets restore pods in `agent.l2.restoreNamespaces` reach the server, and the agent under `webhook.restorePrepStrategy: init-container` (see [below](#init-container-restores-in-namespaces-that-deny-egress)) | `webhook.enabled` and that list set |
-| `rails.yaml` | The shared secret of the rails fetch tier, and its RDMA claim template unless `agent.rails.nicMode: host` | `agent.rails.enabled` |
+| `rails.yaml` | The shared secret of the rails fetch tier, and its RDMA claim template when `agent.rails.nicMode: claim` | `agent.rails.enabled` |
 | `grafana-dashboard.yaml` | Overview dashboard ConfigMap from `files/` | `grafana.enabled` |
 | `grafana-dashboard-history.yaml` | History dashboard ConfigMap from `files/` | `agent.metrics.dashboard.enabled` |
 | `post-install-smoke.yaml` | The post-install health probe Job | `postInstallSmoke.enabled` |
