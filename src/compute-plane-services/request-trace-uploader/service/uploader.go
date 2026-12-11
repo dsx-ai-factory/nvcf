@@ -783,8 +783,12 @@ func (discardMetrics) Add(string, float64, telemetry.Labels)     {}
 func (discardMetrics) Set(string, float64, telemetry.Labels)     {}
 func (discardMetrics) Observe(string, float64, telemetry.Labels) {}
 
+// pointDrainLockAttempt lets tests observe entry before the shared drain lock.
+const pointDrainLockAttempt = "drain-lock-attempt"
+
 // beginDrain marks the shutdown boundary.
 func (u *Uploader) beginDrain() {
+	u.point(pointDrainLockAttempt)
 	u.drainMu.Lock()
 	defer u.drainMu.Unlock()
 	u.draining.Store(true)

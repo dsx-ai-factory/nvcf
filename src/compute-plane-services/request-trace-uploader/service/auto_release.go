@@ -91,6 +91,7 @@ func (u *Uploader) autoRelease(b journal.Batch, status backend.Status, now time.
 	}
 	// Run takes this same lock to begin drain. A release already writing
 	// finishes before that boundary; one arriving afterward cannot free work.
+	u.point(pointDrainLockAttempt)
 	u.drainMu.Lock()
 	defer u.drainMu.Unlock()
 	if u.draining.Load() {

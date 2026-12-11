@@ -162,6 +162,12 @@ func TestAutoReleaseDrainSerializesRelease(t *testing.T) {
 			f := newAutoFixture(t, 1)
 			b := f.seed(1, autoUnconfirmed())
 			f.at(b.UpdatedAt.Add(f.u.cfg.StrandedAutoReleaseWait))
+			entered := make(chan struct{})
+			f.u.point = func(name string) {
+				if name == pointDrainLockAttempt {
+					close(entered)
+				}
+			}
 			f.u.drainMu.Lock()
 			done := make(chan struct{})
 			go func() {
@@ -172,6 +178,13 @@ func TestAutoReleaseDrainSerializesRelease(t *testing.T) {
 					_ = f.u.autoRelease(b, backend.StatusFailed, f.now())
 				}
 			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Error("operation did not reach the shared drain lock")
+			}
+			// Entry is observed above. This bounded window checks non-completion,
+			// rather than assuming the goroutine has started after a delay.
 			select {
 			case <-done:
 				t.Error("operation bypassed the shared drain lock")
