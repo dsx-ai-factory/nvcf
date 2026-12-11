@@ -2786,6 +2786,9 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
     if (*op == 'p' && !scanned && !strncmp(out, "ok ", 3))
         snprintf(reply, n, "err cannot read this process's open files (%s): RDMA device files were not looked "
                  "for (%s)", strerror(errno), out + 3);
+    else if (*op == 'p' && (fds || maps) && rdma_list_changed && !strncmp(out, "ok ", 3))
+        /* A count of a scan that never held still: as quiesce's. */
+        snprintf(reply, n, "err busy (NCCL RDMA files changed during the scan)");
     else if (*op == 'p' && (fds || maps) && !strncmp(out, "ok ", 3))
         snprintf(reply, n, "err %d RDMA device file(s) still open, %d mapped (%s): CRIU cannot dump them",
                  fds, maps, out + 3);

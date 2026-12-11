@@ -222,7 +222,8 @@ int main(int argc, char **argv)
     printf("scanned=%d pause_open=%d pause_mapped=%d\n", scanned, o, m);
     char rep[GPUSHARE_REPLY_MAX];
     do_py(rep, sizeof(rep), mx_py, sizeof(mx_py), "mx", "pause", "");
-    printf("mx_pause_ok=%d\n", !strncmp(rep, "ok", 2));
+    printf("mx_pause_ok=%d mx_pause_busy=%d mx_pause_rdma=%d\n", !strncmp(rep, "ok", 2), !strncmp(rep, "err busy", 8),
+           strstr(rep, "RDMA device file(s) still open") != NULL);
     do_quiesce(rep, sizeof(rep));
     int q = !strcmp(rep, "ok quiesced");
     printf("quiesce_ok=%d quiesce_busy=%d quiesce_rdma=%d\n", q, !strncmp(rep, "err busy", 8),
@@ -440,6 +441,15 @@ class RdmaNCCL(unittest.TestCase):
         self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "1", "0"), out)
         out = self.probe("foreignfd")
         self.assertEqual((out["quiesce_ok"], out["quiesce_busy"], out["quiesce_rdma"]), ("0", "0", "1"), out)
+
+    def test_a_list_that_changes_during_the_pause_check_is_busy_not_named(self):
+        # Review: the pause's check of the process's files read the count
+        # of a scan that never held still as RDMA held, and failed the
+        # pause with the named reply. As quiesce: busy, never named.
+        out = self.probe("owned", FLIP="1")
+        self.assertEqual((out["mx_pause_ok"], out["mx_pause_busy"], out["mx_pause_rdma"]), ("0", "1", "0"), out)
+        out = self.probe("foreignfd")
+        self.assertEqual((out["mx_pause_ok"], out["mx_pause_busy"], out["mx_pause_rdma"]), ("0", "0", "1"), out)
 
     def test_nccls_first_context_opened_during_the_scan_is_not_foreign(self):
         # NCCL had no RDMA when the scan first looked at its list, and
