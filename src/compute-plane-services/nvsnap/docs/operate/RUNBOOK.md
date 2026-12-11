@@ -312,9 +312,10 @@ nvsnap record shows an entry there unused. Remove an entry by hand only after th
 
 1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system rollout status ds/nvsnap-agent` must
    report the rollout complete, and the node's agent pod (`kubectl -n nvsnap-system get pod -o wide`) must mount the
-   new checkpoint directory:
+   checkpoint directory the chart now configures (`<dataRoot>/checkpoints`, or `agent.hostPaths.checkpoints` when that
+   is set and so stayed where it was):
    `kubectl -n nvsnap-system get pod <agent pod> -o jsonpath='{.spec.volumes[?(@.name=="checkpoints")].hostPath.path}'`
-   prints the new path, not the old one. Then compare every data path of that pod with the old directories:
+   prints that path. Then compare every data path of that pod with the old directories:
    `kubectl -n nvsnap-system get pod <agent pod> -o jsonpath='{range .spec.volumes[*]}{.name} {.hostPath.path}{"\n"}{end}'`.
    Apart from `host-root`, `nvsnap-records` and `previous-checkpoints-*`, these are its data directories
    (checkpoints, cache, staging, overlays, models, model cache): keep any old directory that is one of them, contains
@@ -328,9 +329,10 @@ nvsnap record shows an entry there unused. Remove an entry by hand only after th
    unchanged. If any component of the path is a symlink, keep the entry. The cleanup script does not check this for
    you: it marks only entries that are themselves symlinks.
 3. **Hold new users of the old paths, then confirm no pod names or uses the entry.** Until step 4 finishes, nothing may
-   start with a hostPath on the old directory: scale to zero, or do not apply, every workload whose pod template names
-   it, including restore placeholders written for the old default (the examples under `deploy/k8s/workloads` mount
-   `/var/lib/containerd/nvsnap-checkpoints`). Checks that pass once do not cover a pod that starts before the `rm`.
+   start with a hostPath on the old directory or on a symlink that resolves into it: scale to zero, or do not apply,
+   every such workload, including restore placeholders written for the old default (the examples under
+   `deploy/k8s/workloads` mount `/var/lib/containerd/nvsnap-checkpoints`). Checks that pass once do not cover a pod
+   that starts before the `rm`: repeat the symlink search below immediately before step 4.
    - Pod specs, Pending pods included:
      `kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} {.status.phase} {.spec.volumes[*].hostPath.path}{"\n"}{end}'`.
      Read the whole list; do not filter it by the entry's path, which hides a hostPath on a parent such as
