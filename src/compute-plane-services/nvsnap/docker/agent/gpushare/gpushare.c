@@ -3685,7 +3685,7 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
     return r;
 }
 
-static CUresult w_release(CUmemGenericAllocationHandle h)
+static CUresult mem_release(CUmemGenericAllocationHandle h)
 {
     pthread_mutex_lock(&mu);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1;
@@ -3713,6 +3713,16 @@ static CUresult w_release(CUmemGenericAllocationHandle h)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
     CUresult r = REAL(r_release, "cuMemRelease")(h);
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_map: the release of an open retain can make an
+ * allocation "plan" left out eligible, and "release" would copy it. */
+static CUresult w_release(CUmemGenericAllocationHandle h)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_release(h);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -4285,9 +4295,8 @@ static int release_frees(CUmemGenericAllocationHandle h)
  * The allocations are chosen under mu; their properties are read after mu
  * is dropped, so no driver call is made under it here (the shim's locking
  * rule, #3990). "plan" follows "quiesce", so the memory gate holds the
- * app's maps, unmaps, retains and allocations meanwhile; a cuMemRelease
- * can only drop a reference, which never keeps a counted allocation
- * resident. */
+ * app's maps, unmaps, retains, releases, exports and allocations
+ * meanwhile. */
 struct plan_item { CUdeviceptr va; size_t size; int device; int saved; int frees; };
 static void do_plan(char *reply, size_t n)
 {
@@ -4295,9 +4304,12 @@ static void do_plan(char *reply, size_t n)
     struct plan_item *it = calloc((size_t)n_vallocs + 2 * (size_t)n_lmaps + 1, sizeof(*it));
     if (!it) { pthread_mutex_unlock(&mu); snprintf(reply, n, "err busy (no memory)"); return; }
     int ni = 0;
+    unsigned long long b = 0, hb = 0;
     for (int i = 0; i < n_vallocs; i++) {
         const struct valloc *v = &vallocs[i];
-        if (!v->dropped && release_frees(v->h)) it[ni++] = (struct plan_item){ v->va, v->size, 1, 0, 1 };  /* device */
+        if (v->dropped) continue;
+        if (release_frees(v->h)) it[ni++] = (struct plan_item){ v->va, v->size, 1, 0, 1 };  /* device */
+        else hb += v->size;  /* valloc_drop copies it all the same; the app's reference keeps the backing */
     }
     for (int k = 0; k < n_lmaps; k++) {
         const struct lmap *l = &lmaps[k];
@@ -4310,7 +4322,6 @@ static void do_plan(char *reply, size_t n)
         if (xd_eligible(k))
             it[ni++] = (struct plan_item){ lmaps[k].va, lmaps[k].size, 0, 1, release_frees(lmaps[k].h) };
     pthread_mutex_unlock(&mu);
-    unsigned long long b = 0, hb = 0;
     for (int i = 0; i < ni; i++) {
         if (!it[i].device) {
             CUmemGenericAllocationHandle rh;

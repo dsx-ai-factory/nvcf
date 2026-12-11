@@ -321,6 +321,13 @@ static void *gated_mapper(void *arg)
     return arg;
 }
 static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
+static int released_done;
+static void *releaser(void *arg)
+{
+    (void)w_release(7);
+    __atomic_store_n(&released_done, 1, __ATOMIC_SEQ_CST);
+    return arg;
+}
 static void *exporter(void *arg)
 {
     int fd = -1;
@@ -643,6 +650,19 @@ int main(int argc, char **argv)
         printf("allocated_after_open=%d\n", stub_allocs);
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "releasegate")) {
+        /* The release of an open retain can make an allocation "plan"
+         * left out eligible: held like a mapping. */
+        mgate.closed = 1;
+        pthread_t t;
+        pthread_create(&t, NULL, releaser, NULL);
+        wait_waiting(&mgate, 1);
+        printf("released_while_closed=%d\n", __atomic_load_n(&released_done, __ATOMIC_SEQ_CST));
+        gate_open();
+        pthread_join(t, NULL);
+        printf("released_after_open=%d\n", released_done);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "exportgate")) {
         /* An export registers the allocation as shared, which can make it
          * eligible after "plan" left it out: held like a mapping. */
@@ -800,9 +820,10 @@ int main(int argc, char **argv)
         CUmemGenericAllocationHandle orh;
         if (w_retain(&orh, (void *)(uintptr_t)va[0])) { printf("setup_failed=ours_retain\n"); return 3; }
         char rep[64];
-        unsigned long long b = 0;
+        unsigned long long b = 0, hb = 0;
         do_plan(rep, sizeof(rep));
-        printf("plan=%llu\n", sscanf(rep, "ok plan %llu", &b) == 1 ? b : ~0ULL);
+        printf("plan=%llu\n", sscanf(rep, "ok plan %llu %llu", &b, &hb) >= 1 ? b : ~0ULL);
+        printf("host=%llu\n", hb);
         return 0;
     }
     if (argc > 2 && !strcmp(argv[1], "plan_alias")) {
@@ -1251,6 +1272,14 @@ class GateSync(unittest.TestCase):
         self.assertEqual(out["mapped_after_open"], "3", out)
         self.assertEqual(out["inflight_after"], "0", "a mapping call left the memory gate held")
 
+    def test_releases_wait_at_the_memory_gate(self):
+        p = subprocess.run([os.path.join(self.tmp, "probe"), "releasegate"], capture_output=True, text=True, timeout=60)
+        self.assertNotIn("no_waiter=1", p.stdout, "cuMemRelease passed the closed memory gate: the release of an "
+                         "open retain after plan could make an allocation release copies uncounted")
+        out = dict(kv.split("=", 1) for kv in p.stdout.split() if "=" in kv)
+        self.assertEqual(out.get("released_while_closed"), "0", p.stdout + p.stderr)
+        self.assertEqual(out.get("released_after_open"), "1", p.stdout + p.stderr)
+
     def test_exports_wait_at_the_memory_gate(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "exportgate"], capture_output=True, text=True, timeout=60)
         self.assertNotIn("no_waiter=1", p.stdout, "cuMemExportToShareableHandle passed the closed memory gate: "
@@ -1303,6 +1332,11 @@ class GateSync(unittest.TestCase):
         # reference the app released, and the re-created one not retained.
         self.assertEqual(out.get("plan"), str(3 * (2 << 20)),
                          "plan counted a shim allocation the app still holds a reference to: " + repr(out))
+        # Host copies: release copies the held valloc too (valloc_drop) while
+        # the app's reference keeps its backing, and the retained re-created
+        # one is saved with its backing kept: both go to host memory.
+        self.assertEqual(out.get("host"), str(2 * (2 << 20)),
+                         "plan left out the host copy of a retained valloc: " + repr(out))
 
     def test_plan_counts_an_aliased_allocation_by_its_backing(self):
         # Third-pass review P1: a retained allocation mapped at a second

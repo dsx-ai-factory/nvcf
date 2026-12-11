@@ -681,7 +681,8 @@ rollback.
   copies, managed-memory prefetches and stream-ordered allocations. From
   `quiesce` until `release` or `resume`, synchronous `cuMemAlloc` and
   `cuMemCreate`, and `cuMemMap`, `cuMemUnmap`,
-  `cuMemRetainAllocationHandle` and `cuMemExportToShareableHandle` (each
+  `cuMemRetainAllocationHandle`, `cuMemRelease` and
+  `cuMemExportToShareableHandle` (each
   can change which allocations `release` may drop) are held too, so the
   memory plan stays true while the nodes vote. The shim's control thread
   is never held. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
