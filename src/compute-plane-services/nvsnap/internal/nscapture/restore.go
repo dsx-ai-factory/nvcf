@@ -159,7 +159,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 				continue
 			}
 			if why := d.Sessions.ExpiredWhy(sess); why != "" {
-				if out, detail, done, err := d.cold(ctx, ns, rec, SessionRestoring, why); done {
+				if out, detail, done, err := d.coldSeen(ctx, ns, rec, sess, why, true); done {
 					return out, detail, err
 				}
 				continue
@@ -214,7 +214,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			if sess.Replacements > 0 {
 				why += fmt.Sprintf("; the restore had replaced placeholders %d times, last: %s", sess.Replacements, sess.ReplacedWhy)
 			}
-			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, why); done {
+			if out, detail, done, err := d.coldSeen(ctx, ns, rec, sess, why, true); done {
 				if err == nil && out == OutcomeCold && d.Unfilled != nil {
 					d.Unfilled(context.WithoutCancel(ctx), ns, rec, detail)
 				}
@@ -239,7 +239,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		}
 		ph, waiting, perr := Placeholders(pods, rec, d.Engine.Running)
 		if perr != nil {
-			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, perr.Error()); done {
+			if out, detail, done, err := d.coldSeen(ctx, ns, rec, sess, perr.Error(), false); done {
 				return out, detail, err
 			}
 			continue
@@ -255,7 +255,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		// restore into a pod whose cold-started containers read another
 		// one: cold, never restored (nor, in the verify restore, verified).
 		if why := IdentityDrift(rec, ns, d.Sessions.Config.IdentityValues, ph); why != "" {
-			if out, detail, done, err := d.cold(ctx, ns, rec, SessionPending, "admission identity drift: "+why); done {
+			if out, detail, done, err := d.coldSeen(ctx, ns, rec, sess, "admission identity drift: "+why, false); done {
 				return out, detail, err
 			}
 			continue
@@ -307,6 +307,22 @@ func (d *RestoreDriver) sleep(ctx context.Context, t time.Duration) error {
 // restore): nothing is deleted, and the session is read again.
 func (d *RestoreDriver) cold(ctx context.Context, ns string, rec Record, from, why string) (outcome, detail string, done bool, err error) {
 	flipped, err := d.Sessions.FlipColdFrom(context.WithoutCancel(ctx), ns, from, why)
+	if err != nil {
+		return "", "", true, err
+	}
+	if !flipped {
+		return "", "", false, nil
+	}
+	d.deletePlaceholders(ctx, ns, rec)
+	return OutcomeCold, why, true, nil
+}
+
+// coldSeen is cold for a decision taken on seen, the session as the
+// driver read it: only while the session is still seen's, in its state
+// (Sessions.FlipColdSeen), and, with expired, still past its wait as
+// written (admission's claims and the driver's progress since keep it).
+func (d *RestoreDriver) coldSeen(ctx context.Context, ns string, rec Record, seen *Session, why string, expired bool) (outcome, detail string, done bool, err error) {
+	flipped, err := d.Sessions.FlipColdSeen(context.WithoutCancel(ctx), ns, seen, why, expired)
 	if err != nil {
 		return "", "", true, err
 	}

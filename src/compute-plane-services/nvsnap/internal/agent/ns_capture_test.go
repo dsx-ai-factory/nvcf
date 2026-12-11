@@ -463,6 +463,10 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 				if moved, err := n.sessions.Mark(ctx, ns, nscapture.SessionPending, nscapture.SessionRestoring); !moved || err != nil {
 					t.Fatalf("mark %v %v", moved, err)
 				}
+				// Left restoring past its bound by a driver that
+				// stopped: the driver's effect is to end it.
+				later := time.Now().Add(n.cfg.RestoreTimeout + n.cfg.RestoreWait + time.Hour)
+				n.sessions.Now = func() time.Time { return later }
 			}
 			ph := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w-1", Namespace: ns, UID: "u-w-1",
 				Annotations: map[string]string{nscapture.SessionAnnotation: key, nscapture.SlotAnnotation: "1",
@@ -472,15 +476,33 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 				t.Fatal(err)
 			}
 			n.considerPlaceholder(ctx, ph)
+			// The driver's effect, not its bookkeeping: pending, it
+			// records what the restore waits on; restoring past its
+			// bound, it ends the session cold.
 			deadline := time.Now().Add(5 * time.Second)
 			for {
-				driven := false
-				n.driving.Range(func(any, any) bool { driven = true; return false })
-				if driven {
-					return
+				sess, err := n.sessions.Get(ctx, ns)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if (state == nscapture.SessionPending && !sess.ProgressAt.IsZero()) ||
+					(state == nscapture.SessionRestoring && sess.State == nscapture.SessionCold) {
+					break
 				}
 				if time.Now().After(deadline) {
-					t.Fatal("no driver for a session whose slot 0 placeholder is absent")
+					t.Fatalf("no driver for a session whose slot 0 placeholder is absent: session %+v", sess)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel()
+			for deadline = time.Now().Add(5 * time.Second); ; {
+				driving := false
+				n.driving.Range(func(any, any) bool { driving = true; return false })
+				if !driving {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the driver did not exit once cancelled")
 				}
 				time.Sleep(10 * time.Millisecond)
 			}

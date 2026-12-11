@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -1464,7 +1466,7 @@ func TestOrphanedVerifyWithNoSessionIsFencedOnTheSessionAtTheWrite(t *testing.T)
 		// right after.
 		opened = true
 		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: nscapture.SessionName("sr-a"), Namespace: b.c.a.criuFailedNamespace()},
-			Data: map[string]string{"namespace": "sr-a", "record": key, "state": nscapture.SessionPending,
+			Data: map[string]string{"namespace": "sr-a", "record": key, "state": nscapture.SessionPending, "claim": bedClaim,
 				"createdAt": time.Now().UTC().Format(time.RFC3339Nano)}}
 		if err := kc.Tracker().Add(cm); err != nil {
 			return true, nil, err
@@ -1478,8 +1480,8 @@ func TestOrphanedVerifyWithNoSessionIsFencedOnTheSessionAtTheWrite(t *testing.T)
 	if d := b.get(t, key); d["state"] != criuGroupStateVerifying {
 		t.Fatalf("a session opened after the sweep's 404 lookup did not keep the verification: %v", d)
 	}
-	if sess, err := b.n.sessions.Get(ctx, "sr-a"); err != nil || sess == nil || sess.State != nscapture.SessionPending {
-		t.Fatalf("the session admission opened is %+v (%v), want it pending", sess, err)
+	if sess, err := b.n.sessions.Get(ctx, "sr-a"); err != nil || sess == nil || sess.State != nscapture.SessionPending || sess.Claim != bedClaim {
+		t.Fatalf("the session admission opened is %+v (%v), want it pending, of the verified claim", sess, err)
 	}
 }
 
@@ -1570,5 +1572,153 @@ func TestSweepColdSessionOfAnOlderClaimNeverFailsANewerOne(t *testing.T) {
 				t.Fatalf("a cold session of the newer claim was made from the older claim's: %+v", sess)
 			}
 		})
+	}
+}
+
+// Admission refuses a capture being verified when its namespace cannot be
+// read: it cannot tell the namespace is still the capture's own, not a
+// same-named replacement, so the pod starts cold (v1: no group restore;
+// v2: an error, which admission takes for a cold start). The control,
+// with the read answered, restores from the capture in its own namespace.
+func TestAdmission_VerifyingRecordRefusedWhenNamespaceUnreadable(t *testing.T) {
+	b := newAbandonBed(t, "GB300-ns-unreadable")
+	ctx := context.Background()
+	key := b.key()
+	started := time.Now().Add(-30 * time.Minute)
+	b.namespace(t, "sr-u", started.Add(-time.Hour))
+	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-u",
+		"captures": "1", "startedAt": rfc(started)})
+	b.record(t, "k-v1-unreadable", false, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-u",
+		"captures": "1", "startedAt": rfc(started), "nodes": "n0", "checkpoints": "ck-0"})
+	labels := map[string]string{"function-version-id": b.fv}
+
+	// The control: the namespace reads, and is the capture's own.
+	if _, found, err := b.n.record(ctx, "sr-u", labels); !found || err != nil {
+		t.Fatalf("control: v2 admission in the capture's own namespace = found %v, err %v; want the capture", found, err)
+	}
+	if _, ok := b.c.a.lookupCRIUGroup(ctx, "k-v1-unreadable"); !ok {
+		t.Fatal("control: v1 admission in the capture's own namespace does not find the capture")
+	}
+
+	kc := b.c.a.kubeClient.(*fake.Clientset)
+	kc.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+	})
+	if _, found, err := b.n.record(ctx, "sr-u", labels); err == nil {
+		t.Errorf("v2 admission with the namespace unreadable = found %v, err nil; want an error (cold start)", found)
+	}
+	if _, ok := b.c.a.lookupCRIUGroup(ctx, "k-v1-unreadable"); ok {
+		t.Error("v1 admission with the namespace unreadable restores from an unverified capture")
+	}
+}
+
+// A restore into another namespace that ended unfilled counts against the
+// capture it restored from, not one that replaced it in the record
+// meanwhile: the replacement's failure budget is its own. A view that
+// left slot 0 out (Record.For) still names the capture.
+func TestUnfilledElsewhere_CountsOnlyAgainstTheCaptureRestored(t *testing.T) {
+	b := newAbandonBed(t, "GB300-unfilled")
+	ctx := context.Background()
+	key := b.key()
+	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "captures": "2", "namespace": "sr-src"})
+	if err := b.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		d["size"], d["checkpoint.0"], d["checkpoint.1"], d["node.1"] = "2", "ck-B0", "ck-B1", "n1"
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	log := quietEntry()
+
+	b.n.unfilledElsewhere(ctx, key, "sr-other", nscapture.Record{Namespace: "sr-src", Checkpoints: []string{"ck-A0"}}, "a slot never ran", log)
+	if d := b.get(t, key); d[groupRestoreFailuresKey] != "" || d["state"] != criuGroupStateComplete {
+		t.Fatalf("a restore of the replaced capture was counted against its replacement: %v", d)
+	}
+
+	// The control: a view of the current capture without its slot 0.
+	b.n.unfilledElsewhere(ctx, key, "sr-other", nscapture.Record{Namespace: "sr-src", Checkpoints: []string{"ck-B1"}}, "a slot never ran", log)
+	if d := b.get(t, key); d[groupRestoreFailuresKey] != "1" {
+		t.Fatalf("a restore of the current capture was not counted: %v", d)
+	}
+}
+
+// A driver whose record does not restore here ends only a session of
+// that record: one reset for a newer record since keeps its restore. The
+// control: the driver's own pending session ends cold.
+func TestDrive_UnusableRecordEndsOnlyItsOwnSession(t *testing.T) {
+	b := newAbandonBed(t, "GB300-drive-own")
+	ctx := context.Background()
+	if err := b.n.sessions.Reset(ctx, "sr-d", "ns2-newer", "claim-new"); err != nil {
+		t.Fatal(err)
+	}
+	b.n.drive(ctx, leaderIn("sr-d"), "ns2-gone")
+	if sess, _ := b.n.sessions.Get(ctx, "sr-d"); sess.State != nscapture.SessionPending {
+		t.Fatalf("an old driver ended the session of a newer record: %s (%s)", sess.State, sess.Reason)
+	}
+
+	if err := b.n.sessions.Reset(ctx, "sr-d", "ns2-gone", "claim-old"); err != nil {
+		t.Fatal(err)
+	}
+	b.n.drive(ctx, leaderIn("sr-d"), "ns2-gone")
+	if sess, _ := b.n.sessions.Get(ctx, "sr-d"); sess.State != nscapture.SessionCold {
+		t.Fatalf("the driver's own pending session is %s, want cold", sess.State)
+	}
+}
+
+// An A/B rollout: a bound capture of an ended namespace is captured again
+// once per build, not once per change of build. B recaptures A's bound
+// capture, A then recaptures B's (A's first retry), and B does not hold
+// another instance for a second retry of its own.
+func TestBoundRecapture_OncePerBuildAcrossARollout(t *testing.T) {
+	b := newAbandonBed(t, "GB300-bound-ab")
+	ctx := context.Background()
+	key := b.key()
+	root := t.TempDir()
+	for _, v := range []string{"v-a", "v-b"} {
+		if err := os.MkdirAll(filepath.Join(root, "versions", v), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.c.a.config.Webhook.HostBundleRoot = root
+	use := func(v string) {
+		if err := os.WriteFile(filepath.Join(root, "current-bundle"), []byte(v), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := time.Now().Add(-time.Hour)
+	// commit is a claimed recapture completing bound to an ended
+	// namespace: what the commit keeps of the claim (nsKeptKeys), and
+	// the capture.
+	commit := func(claimed *corev1.ConfigMap) {
+		d := map[string]string{}
+		for _, k := range nsKeptKeys {
+			if v, ok := claimed.Data[k]; ok {
+				d[k] = v
+			}
+		}
+		d["state"], d["namespace"], d["boundNamespace"], d[nscapture.ServicesKey] = criuGroupStateComplete, "sr-gone", "sr-gone", "none"
+		d["startedAt"] = rfc(started)
+		b.record(t, key, true, d)
+	}
+	b.record(t, key, true, map[string]string{"state": criuGroupStateComplete, "namespace": "sr-gone", nscapture.ServicesKey: "none",
+		"boundNamespace": "sr-gone", "captures": "1", "startedAt": rfc(started), groupAgentBundleKey: "v-a"})
+
+	use("v-b")
+	claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+	if err != nil || claimed == nil {
+		t.Fatalf("B's first recapture of A's bound capture: %v, %v", claimed, err)
+	}
+	commit(claimed)
+	use("v-a")
+	claimed, err = b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+	if err != nil || claimed == nil {
+		t.Fatalf("A's first recapture of B's bound capture: %v, %v", claimed, err)
+	}
+	commit(claimed)
+	use("v-b")
+	if b.c.boundToEndedNamespace(ctx, b.get(t, key)) {
+		t.Fatalf("B recaptures a bound capture a second time: %v", b.get(t, key))
+	}
+	if claimed, _ := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1); claimed != nil {
+		t.Fatalf("B took the record over for a second bound recapture: %v", claimed.Data)
 	}
 }

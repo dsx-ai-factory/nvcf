@@ -63,6 +63,26 @@ var racyQuiesceReplies = []*regexp.Regexp{
 	regexp.MustCompile(`^\d+ RDMA device file\(s\) open, \d+ mapped`),
 }
 
+// scanChurnReply is the shim's busy reply when NCCL's list of its own RDMA
+// files changed through every scan: a moment's, not what the process
+// holds, and not a refusal of any kind (nsScanChurnKey). Any verb's reply
+// (the quiesce's, a pause's).
+var scanChurnReply = regexp.MustCompile(`pid=\d+ [a-z-]+: err busy \(NCCL RDMA files changed`)
+
+// scanChurned reports a group checkpoint's failure, by member, in which a
+// member's shim answered busy for scan churn (scanChurnReply), and no
+// member was left needing replacement (sourceMustBeReplacedText).
+func scanChurned(members []GroupMemberResult) bool {
+	churn := false
+	for _, m := range members {
+		if sourceMustBeReplacedText(m.Error) {
+			return false
+		}
+		churn = churn || scanChurnReply.MatchString(m.Error)
+	}
+	return churn
+}
+
 // racyQuiesceKind names refusal r's racy reply (racyQuiesceReplies), ""
 // when r is not one: the same kind on two attempts in a row is stable.
 func racyQuiesceKind(r *nscapture.Refusal) string {
@@ -77,29 +97,60 @@ func racyQuiesceKind(r *nscapture.Refusal) string {
 	return ""
 }
 
-// structuralQuiesceReply returns the first reply in member error s that
-// is a structural quiesce refusal, "" when there is none.
+// structuralQuiesceReply returns the reply in member error s that is a
+// structural quiesce refusal, "" when there is none: the first definitive
+// one, else the first racy one (racyQuiesceReplies).
 func structuralQuiesceReply(s string) string {
+	reply, _ := structuralQuiesceReplyRacy(s)
+	return reply
+}
+
+// structuralQuiesceReplyRacy is structuralQuiesceReply, and whether the
+// reply is racy.
+func structuralQuiesceReplyRacy(s string) (string, bool) {
+	first, firstRacy := "", false
 	for _, m := range quiesceReply.FindAllStringSubmatch(s, -1) {
 		reply := strings.TrimSpace(m[1])
 		for _, re := range structuralQuiesceReplies {
-			if re.MatchString(reply) {
-				return reply
+			if !re.MatchString(reply) {
+				continue
 			}
+			racy := isRacyQuiesceReply(reply)
+			if !racy {
+				return reply, false
+			}
+			if first == "" {
+				first, firstRacy = reply, true
+			}
+			break
 		}
 	}
-	return ""
+	return first, firstRacy
+}
+
+// isRacyQuiesceReply reports whether reply is one of racyQuiesceReplies.
+func isRacyQuiesceReply(reply string) bool {
+	for _, re := range racyQuiesceReplies {
+		if re.MatchString(reply) {
+			return true
+		}
+	}
+	return false
 }
 
 // quiesceRefusal is a group checkpoint's failure, by member, as a
-// structural quiesce refusal (nscapture.ReasonQuiesceRefused): the first
-// member whose quiesce the shim refused by name, naming what holds it
-// first (the function status keeps 300 bytes) and the member. nil when no
-// member's error is one, or when any member was left needing replacement
-// (sourceMustBeReplacedText): that is not a refusal that froze nothing.
-// The caller also requires that the checkpoint did not stop the members.
+// structural quiesce refusal (nscapture.ReasonQuiesceRefused): a member
+// whose quiesce the shim refused by name, naming what holds it first (the
+// function status keeps 300 bytes) and the member. A definitive refusal
+// outranks a racy one (racyQuiesceReplies) whatever the member order, so
+// the attempt's class does not depend on it; among equals, the first
+// member's. nil when no member's error is one, or when any member was left
+// needing replacement (sourceMustBeReplacedText): that is not a refusal
+// that froze nothing. The caller also requires that the checkpoint did not
+// stop the members.
 func quiesceRefusal(members []GroupMemberResult) *nscapture.Refusal {
 	var r *nscapture.Refusal
+	racy := false
 	for _, m := range members {
 		if m.Error == "" {
 			continue
@@ -107,8 +158,10 @@ func quiesceRefusal(members []GroupMemberResult) *nscapture.Refusal {
 		if sourceMustBeReplacedText(m.Error) {
 			return nil
 		}
-		if reply := structuralQuiesceReply(m.Error); reply != "" && r == nil {
+		reply, replyRacy := structuralQuiesceReplyRacy(m.Error)
+		if reply != "" && (r == nil || (racy && !replyRacy)) {
 			r = &nscapture.Refusal{Reason: nscapture.ReasonQuiesceRefused, Detail: reply + " (pod " + m.Namespace + "/" + m.PodName + ")"}
+			racy = replyRacy
 		}
 	}
 	return r

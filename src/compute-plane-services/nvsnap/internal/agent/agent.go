@@ -80,9 +80,11 @@ type Config struct {
 	// (restore_address.go).
 	RestoreCapturedAddress bool
 
-	// NamespaceCapture is namespace capture v2: a function namespace's
-	// pods captured and restored as one unit, with no controller or engine
-	// branches (docs/design/NAMESPACE-CAPTURE-V2.md). Off: none of it runs.
+	// NamespaceCapture configures namespace capture v2: a function
+	// namespace's pods captured and restored as one unit, with no
+	// controller or engine branches (docs/design/NAMESPACE-CAPTURE-V2.md).
+	// It does not switch v2 on or off: a namespace whose labels carry a
+	// function scope (nscapture.Config.ScopeLabels) is v2's.
 	NamespaceCapture NamespaceCaptureConfig
 	// IdentityRestore captures a Dynamo worker that registers in a shared
 	// etcd alone, with its etcd identity, and restores it as that identity

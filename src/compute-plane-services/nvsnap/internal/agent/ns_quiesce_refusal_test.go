@@ -512,3 +512,35 @@ func TestNSOtherBundleFailureIsNotTheAgentBundles(t *testing.T) {
 		}
 	}
 }
+
+// A definitive structural reply outranks a racy one (racyQuiesceReplies),
+// whatever the member order and within one member's error: the refusal
+// is sticky and names the definitive reply. With only racy replies, the
+// first is kept.
+func TestQuiesceRefusalPrefersADefinitiveReply(t *testing.T) {
+	const racy = "2 RDMA device file(s) open, 1 mapped, outside NCCL's verbs library (libmlx5.so): CRIU cannot dump them"
+	const ipc = "1 CUDA IPC import(s) of memory not allocated through libnvsnap_gpushare (cuMemAlloc >= 2 MiB) cannot be restored"
+	member := func(reply string) string {
+		return "500 Internal Server Error: gpushare suspend: nvsnap-gpu-suspend suspend: exit status 1: pid=7 quiesce: err " + reply + " (command: nvsnap-gpu-suspend suspend 7)"
+	}
+	for _, order := range [][2]string{{racy, ipc}, {ipc, racy}} {
+		r := quiesceRefusal([]GroupMemberResult{
+			{Namespace: "sr-a", PodName: "decode-0", Error: member(order[0])},
+			{Namespace: "sr-a", PodName: "decode-1", Error: member(order[1])},
+		})
+		if r == nil || !strings.HasPrefix(r.Detail, ipc) || racyQuiesceKind(r) != "" {
+			t.Errorf("members %q then %q: refusal %+v, want the CUDA IPC reply, not racy", order[0], order[1], r)
+		}
+	}
+	one := "pid=1 quiesce: err " + racy + " | pid=2 quiesce: err " + ipc
+	if r := quiesceRefusal([]GroupMemberResult{{Namespace: "sr-a", PodName: "decode-0", Error: one}}); r == nil || !strings.HasPrefix(r.Detail, ipc) {
+		t.Errorf("one member with both replies: refusal %+v, want the CUDA IPC reply", r)
+	}
+	r := quiesceRefusal([]GroupMemberResult{
+		{Namespace: "sr-a", PodName: "decode-0", Error: member(racy)},
+		{Namespace: "sr-a", PodName: "decode-1", Error: member(racy)},
+	})
+	if r == nil || r.Detail != racy+" (pod sr-a/decode-0)" || racyQuiesceKind(r) == "" {
+		t.Errorf("racy replies only: refusal %+v, want the first, racy", r)
+	}
+}

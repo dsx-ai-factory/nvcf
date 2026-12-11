@@ -270,6 +270,10 @@ func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) er
 // claimKey is the session key naming the record claim it was opened for.
 const claimKey = "claim"
 
+// claimPodKey is the session key naming the pod that reserved slot i at
+// admission, when it had a name (a StatefulSet's pods do).
+func claimPodKey(i int) string { return "claimPod." + strconv.Itoa(i) }
+
 func (s *Sessions) newSessionCM(ns, record, claim string) *corev1.ConfigMap {
 	d := map[string]string{"namespace": ns, "record": record, "state": SessionPending,
 		"createdAt": s.now().UTC().Format(time.RFC3339Nano)}
@@ -333,6 +337,39 @@ func (s *Sessions) FlipColdFrom(ctx context.Context, ns, from, why string) (bool
 			return false, nil
 		}
 		if from != "" && d["state"] != from {
+			return false, nil
+		}
+		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)
+		flipped = true
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return flipped, err
+}
+
+// FlipColdSeen ends namespace ns's session as cold with why, only while,
+// as it is at the write, it is still the session seen was read from (the
+// same record, claim and creation: not reset since) in seen's state,
+// pending or restoring: a decision taken on seen does not end a session
+// reset for another record or claim, or moved on, since. With expired,
+// the session must also still be past its wait (ExpiredWhy) as written:
+// progress its driver recorded since keeps it, while RestoreLimit, counted
+// from its creation, still ends it. It reports whether this call flipped
+// it.
+func (s *Sessions) FlipColdSeen(ctx context.Context, ns string, seen *Session, why string, expired bool) (bool, error) {
+	if seen == nil || (seen.State != SessionPending && seen.State != SessionRestoring) {
+		return false, nil
+	}
+	flipped := false
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		flipped = false
+		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
+		if err != nil || cur.State != seen.State || cur.Record != seen.Record || cur.Claim != seen.Claim || !cur.CreatedAt.Equal(seen.CreatedAt) {
+			return false, nil
+		}
+		if expired && s.ExpiredWhy(cur) == "" {
 			return false, nil
 		}
 		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)
@@ -475,6 +512,7 @@ func (s *Sessions) Replace(ctx context.Context, ns, record, restorer string, slo
 		d[replacingKey], d[replacedWhyKey] = strings.Join(uids, ","), truncate(why, 2048)
 		for _, i := range slots {
 			delete(d, "claim."+strconv.Itoa(i))
+			delete(d, claimPodKey(i))
 		}
 		moved = true
 		return true, nil
@@ -538,14 +576,32 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 	if sess.State != SessionPending {
 		return cold("the namespace's restore session is %s (%s)", sess.State, sess.Reason), nil
 	}
+	// flip ends the session admission read (sess) cold: not one reset
+	// or decided since (FlipColdSeen).
 	flip := func(why string) (Admission, error) {
-		if _, err := s.FlipColdFrom(ctx, ns, SessionPending, why); err != nil {
+		if _, err := s.FlipColdSeen(ctx, ns, sess, why, false); err != nil {
 			return cold("%s; the session could not be marked cold: %v", why, err), err
 		}
 		return cold("%s", why), nil
 	}
 	if why := s.ExpiredWhy(sess); why != "" {
-		return flip(withWaiting(why, sess.Waiting))
+		why = withWaiting(why, sess.Waiting)
+		flipped, err := s.FlipColdSeen(ctx, ns, sess, why, true)
+		if err != nil {
+			return cold("%s; the session could not be marked cold: %v", why, err), err
+		}
+		if flipped {
+			return cold("%s", why), nil
+		}
+		// The session changed since admission read it: its driver saw a
+		// placeholder advance, or it was decided or reset. Admitted
+		// against it as it is now, if it still waits for this record.
+		if sess, err = s.Get(ctx, ns); err != nil || sess == nil {
+			return cold("cannot read the namespace's restore session again: %v", err), err
+		}
+		if sess.Record != rec.Key || sess.State != SessionPending || s.ExpiredWhy(sess) != "" {
+			return cold("the namespace's restore session changed while it was read: %s for record %s (%s)", sess.State, sess.Record, sess.Reason), nil
+		}
 	}
 	slot, err := s.Config.SlotOfSubmitted(pod)
 	if err != nil {
@@ -593,10 +649,22 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 			if held[i] {
 				continue
 			}
-			if at, err := time.Parse(time.RFC3339Nano, d["claim."+strconv.Itoa(i)]); err == nil && now.Sub(at) < ClaimTTL {
+			// A reservation younger than ClaimTTL holds its slot until its
+			// pod exists, except against a pod of the same name: a name is
+			// free for a new pod only once the reserving one is gone (a
+			// StatefulSet replacement of a placeholder deleted before it
+			// ran).
+			reservedBy := d[claimPodKey(i)]
+			if at, err := time.Parse(time.RFC3339Nano, d["claim."+strconv.Itoa(i)]); err == nil && now.Sub(at) < ClaimTTL &&
+				(pod.Name == "" || reservedBy != pod.Name) {
 				continue
 			}
 			d["claim."+strconv.Itoa(i)] = now.UTC().Format(time.RFC3339Nano)
+			if pod.Name != "" {
+				d[claimPodKey(i)] = pod.Name
+			} else {
+				delete(d, claimPodKey(i))
+			}
 			claimed = i
 			return true, nil
 		}

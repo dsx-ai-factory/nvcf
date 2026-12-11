@@ -95,15 +95,40 @@ func (c *criuAutoRestorer) verifyEnded(ctx context.Context, d map[string]string)
 	return c.namespaceEnded(ctx, ns, started)
 }
 
+// verifyEndedForAdmission is verifyEnded for admission, which must not
+// restore from a capture being verified unless its namespace is known to
+// be the capture's own: err is the namespace read's failure, and the
+// caller starts the pod cold. A same-named replacement namespace would
+// otherwise restore its predecessor's unverified capture.
+func (c *criuAutoRestorer) verifyEndedForAdmission(ctx context.Context, d map[string]string) (bool, error) {
+	ns := d["sourceNamespace"]
+	if d["state"] != criuGroupStateVerifying || ns == "" {
+		return false, nil
+	}
+	started, _ := time.Parse(time.RFC3339, d["startedAt"])
+	return c.namespaceEndedErr(ctx, ns, started)
+}
+
 // namespaceEnded reports a namespace that is gone or being deleted
 // (goneOrDeleting), or was created after since: another namespace of the
-// same name. A zero since checks only that it is gone.
+// same name. A zero since checks only that it is gone. A failed read is
+// not ended.
 func (c *criuAutoRestorer) namespaceEnded(ctx context.Context, name string, since time.Time) bool {
+	ended, _ := c.namespaceEndedErr(ctx, name, since)
+	return ended
+}
+
+// namespaceEndedErr is namespaceEnded with the read's error, other than
+// NotFound, which is ended.
+func (c *criuAutoRestorer) namespaceEndedErr(ctx context.Context, name string, since time.Time) (bool, error) {
 	ns, err := c.a.kubeClient.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
 	if goneOrDeleting(ns, err) {
-		return true
+		return true, nil
 	}
-	return err == nil && !since.IsZero() && ns.CreationTimestamp.After(since)
+	if err != nil {
+		return false, err
+	}
+	return !since.IsZero() && ns.CreationTimestamp.After(since), nil
 }
 
 // abandoned is record data d as it reads once its ended verification is

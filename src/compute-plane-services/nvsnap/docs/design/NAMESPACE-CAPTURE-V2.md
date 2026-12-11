@@ -68,8 +68,11 @@ resource name of each controller kind's `/scale`.
    run), hold the GPU members, hold the other members, close every
    connection to a non-member, dump all, post-dump barrier, delete all,
    restore all from the capture. The restore is also the capture's
-   verification. Any failure before the dump completes: every member is
-   released and serves cold; nothing is half captured.
+   verification. Any failure before the members stop: every member is
+   released and serves on; nothing is half captured. A failure after
+   they stop, before every dump completes, deletes every member (some may
+   be frozen, never resumed, and cannot serve again), and their
+   replacements start cold ([No harm after the dump](#no-harm-after-the-dump)).
 5. **Slot.** A member restores into the slot of its direct controller,
    the fingerprint of its spec as submitted, and its index from the
    controller's labels. Pods with no index are an interchangeable pool.
@@ -391,9 +394,8 @@ owns a member, directly or through the controllers it runs them by:
 It is never read from pod creation times. A pod replaced while the rest
 run (evicted, its node lost, deleted by an operator, crashed and
 recreated) is created after the others are Ready without any controller
-waiting on them; on a test cluster (2026-12-08) such a replacement made a timing rule
-dump a 19-member instance it then would not restore, and nvsnap deleted
-every member.
+waiting on them: a timing rule would read it as an ordered start, dump an
+instance it then would not restore, and delete every member.
 
 Known misses:
 
@@ -528,7 +530,12 @@ cannot serve again.
   1. The first member admitted in a namespace whose function version has a
      usable record creates the session (state `pending`).
   2. Each admitted member claims a matching unclaimed slot and is admitted
-     as that slot's placeholder.
+     as that slot's placeholder. A claim holds its slot for `ClaimTTL`
+     (2 min) until its pod exists, except against a pod of the same name
+     (`claimPod.<slot>`): a name is free only once the pod that claimed
+     the slot is gone, so a StatefulSet's replacement of a placeholder
+     deleted before it ran takes its slot
+     (`TestSessionReplacementTakesItsPredecessorsReservation`).
   3. Each controller's `/scale` replicas are compared with the record's
      count for it. A mismatch flips the session to `cold`; a controller
      not created yet is pending, not a mismatch.
@@ -550,8 +557,13 @@ cannot serve again.
      restarts does not advance. A driver's first look counts as a step (it
      did not see what came before). A driver logs what it waits on
      (pod, init or container, phase) at each step and every minute, and
-     the cold reason names it. Timeout or a failed restore flips the
-     session to `cold` once; claimed placeholders are deleted and their
+     the cold reason names it. Every decision to end the session is
+     fenced on the session it was taken on (`Sessions.FlipColdSeen`): not
+     one reset for another record or claim since, and an expiry only if
+     the session is still past its wait as written, so a claim or progress
+     recorded after the read keeps it (the `transientWait` bound in all
+     still ends it).
+     Timeout or a failed restore flips the session to `cold` once; claimed placeholders are deleted and their
      replacements start cold. The decision is stored on the session, so it
      never loops. One failure replaces instead, as in v1
      (`replaceColliding`): a placeholder that got the address another
@@ -908,7 +920,11 @@ cannot serve again.
   gets that address is reached by the name.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
-  restores only into its own namespace. Multi-pod Grove gangs stay bound
+  restores only into its own namespace. Once that namespace ends, a build
+  other than the one that bound it captures the configuration again, each
+  build once (`boundRecaptures` lists them), so builds of a rollout do not
+  take the record back and forth
+  (`TestBoundRecapture_OncePerBuildAcrossARollout`). Multi-pod Grove gangs stay bound
   when a member holds a name the restore cannot follow: a name captured
   without the host names that would let it follow the restored pods
   (`namesFollow`).
@@ -1066,7 +1082,11 @@ that add one label or annotation with different values are a bug:
   after the capture's `startedAt`) is `abandoned`: neither a failure nor a
   success. Admission holds the configuration's next instance for a
   capture, in any namespace, a same-named one included, and its capture
-  takes the record over with the abandoned attempt not spent. Each node
+  takes the record over with the abandoned attempt not spent. Admission
+  that cannot read a `verifying` capture's namespace does not restore
+  from it: the pod starts cold, since a same-named replacement cannot be
+  told from the captured namespace
+  (`TestAdmission_VerifyingRecordRefusedWhenNamespaceUnreadable`). Each node
   sweep (10 min) ends every such record; a claim ends it first if the sweep
   has not. A verify restore that ended cold while its namespace existed
   is `restore-failed` and counts, whenever the namespace goes
@@ -1229,7 +1249,13 @@ rather than blocked as "the record is failed" until a third bundle.
   the next attempt run under the same bundle while attempts remain; the
   same refusal on that attempt is recorded structural as below, and any
   other outcome drops the key
-  (`TestNSRacyQuiesceRefusalIsStickyOnlyWhenItRepeats`).
+  (`TestNSRacyQuiesceRefusalIsStickyOnlyWhenItRepeats`). A definitive
+  structural reply from any member outranks a racy one, whatever the
+  member order (`TestQuiesceRefusalPrefersADefinitiveReply`). The busy
+  reply for NCCL's list changing through every scan (GPUSHARE.md) is no
+  refusal: a failed capture whose record keeps `scanChurn`, tried again
+  under the same bundle while attempts remain
+  (`TestNSScanChurnIsRetriedUnderTheSameBundle`).
 
 Recorded:
 

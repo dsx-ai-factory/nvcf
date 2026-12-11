@@ -865,3 +865,34 @@ func TestDriveProgressPastTheLimitEndsTheWaitOnThatLook(t *testing.T) {
 		t.Fatalf("progress recorded at %s past the limit, before the session ended", s.ProgressAt)
 	}
 }
+
+// A driver that read its pending session past its idle wait does not end
+// it once admission claimed a slot since (a replacement pod admitted):
+// the expiry is decided again on the session as written.
+func TestDriveRechecksIdleExpiryAtTheFlip(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	*pods = (*pods)[:2] // slot 2 not running yet: the driver waits
+	calls := 0
+	d.Pods = func(context.Context, string) ([]corev1.Pod, error) {
+		calls++
+		if calls == 2 {
+			b.advance(b.s.Config.RestoreWait + time.Second)
+			at := b.clock().UTC().Format(time.RFC3339Nano)
+			if err := b.s.update(context.Background(), "sr-new", func(d map[string]string) (bool, error) {
+				d["claim.2"] = at
+				return true, nil
+			}); err != nil {
+				t.Errorf("claim: %v", err)
+			}
+		}
+		return *pods, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	out, detail, err := d.Drive(ctx, "sr-new", b.rec)
+	s, _ := b.s.Get(context.Background(), "sr-new")
+	if s.State != SessionPending || len(eng.deleted) != 0 || out == OutcomeCold {
+		t.Fatalf("%s %q %v; session %s (%s), deleted %v: a stale idle view ended a session admission had advanced", out, detail, err, s.State, s.Reason, eng.deleted)
+	}
+}
