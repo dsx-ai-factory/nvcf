@@ -79,6 +79,8 @@ open_busy = len(sys.argv) > 2 and sys.argv[2] == "openbusy"
 # A library whose NCCL release refused after the fence: it answers every
 # command that would let it run again with an error (gpushare.c, DOOMED_REPLY).
 doomed = len(sys.argv) > 2 and sys.argv[2] == "doomed"
+# A library whose "release" fails before the fence: it runs on as before.
+release_fails = len(sys.argv) > 2 and sys.argv[2] == "releasefails"
 DOOMED = "err this process refused its RDMA release after its peers were fenced; it cannot run again (replace it)"
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
@@ -96,6 +98,8 @@ def serve():
         if doomed and verb == "release":
             refused = True
             rep = "err NCCL has not acknowledged 1 async event(s) of a queue pair or completion queue"
+        elif release_fails and verb == "release":
+            rep = "err cannot save GPU memory (stub)"
         elif refused and verb in ("resume", "open", "hold", "quiesce"):
             rep = DOOMED
         elif cmd == "hold":
