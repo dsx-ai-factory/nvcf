@@ -216,9 +216,7 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 	// read.
 	opts := failedRunLogOptions(pod, container)
 	want, _ := containerRestartCount(pod, container)
-	read := func() ([]byte, error) {
-		return a.kubeClient.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).DoRaw(lctx)
-	}
+	read := func() ([]byte, error) { return a.readPodLogs(lctx, pod, opts) }
 	b, err := read()
 	l := log.WithField("container", container)
 	if err != nil {
@@ -244,6 +242,38 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 		l = l.WithField("logRun", "unverified: the container restarted during the read; this tail may be a later run's")
 	}
 	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn(msg)
+}
+
+// readPodLogs reads a container's log, pod's own: a log is read by the
+// pod's name, and the pod under that name can be a replacement (a
+// StatefulSet's, a restore's) by then, or become one during the read. A
+// replacement's log, a healthy run's output, is not pod's: the pod's UID
+// is checked before the read and after it. (redact_guard_test.go fails on
+// any other reader of a pod's log.)
+func (a *Agent) readPodLogs(ctx context.Context, pod *corev1.Pod, opts *corev1.PodLogOptions) ([]byte, error) {
+	if err := a.samePod(ctx, pod); err != nil {
+		return nil, err
+	}
+	b, err := a.kubeClient.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).DoRaw(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.samePod(ctx, pod); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// samePod is nil when the pod named as pod is is still pod (its UID).
+func (a *Agent) samePod(ctx context.Context, pod *corev1.Pod) error {
+	live, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read the pod back: %w", err)
+	}
+	if live.UID != pod.UID {
+		return fmt.Errorf("the pod was replaced under its name (UID %s, now %s): its log is not this run's", pod.UID, live.UID)
+	}
+	return nil
 }
 
 // containerRestartCount is container's restart count in pod's status.

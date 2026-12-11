@@ -28,6 +28,7 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -35,6 +36,7 @@ import (
 	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	fakerest "k8s.io/client-go/rest/fake"
+	k8stesting "k8s.io/client-go/testing"
 	k8sevents "k8s.io/client-go/tools/record"
 )
 
@@ -537,4 +539,45 @@ func TestRedactSinks_DataFSBlockedEvent(t *testing.T) {
 		}
 		assertNoSecret(t, "node event", list.Items[0].Message, markCaller)
 	})
+}
+
+// A log is read by its pod's name. A pod replaced under that name (a
+// StatefulSet's, a restore's), before the read or during it, has another
+// UID: its log is the replacement's, a healthy run's output, and is not
+// taken for the failed pod's.
+func TestFailedRunLogIsThePodsOwn(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		t.Run(map[bool]string{false: "replaced before the read", true: "replaced during the read"}[during], func(t *testing.T) {
+			a, cs := fallbackAgent(t)
+			const replacement = "nvsnap-marker-replacement-output"
+			a.kubeClient = plantedLogs{Interface: cs, body: replacement + "\n"}
+			var buf bytes.Buffer
+			a.log = sinkLogger(&buf)
+			ctx := context.Background()
+			pod := withLibrary(crashing(enginePod(0), 1, 1))
+			pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+			if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			newer := pod.DeepCopy()
+			newer.UID = "uid-replacement"
+			gets := 0
+			cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if gets++; during && gets == 1 {
+					return true, pod.DeepCopy(), nil
+				}
+				return true, newer.DeepCopy(), nil
+			})
+			(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
+			if gets == 0 {
+				t.Fatal("the pod was never read back: its UID was not checked")
+			}
+			if strings.Contains(buf.String(), replacement) {
+				t.Errorf("the replacement's log was taken for the failed pod's:\n%s", buf.String())
+			}
+			if !strings.Contains(buf.String(), "replaced") {
+				t.Errorf("the agent log does not say why the failed run's log is missing:\n%s", buf.String())
+			}
+		})
+	}
 }

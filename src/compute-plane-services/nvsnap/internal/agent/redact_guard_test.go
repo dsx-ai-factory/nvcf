@@ -16,7 +16,9 @@ package agent
 //     built with logrus.New, and cmd/agent's main makes the standard
 //     logger redact before it logs;
 //   - HTTP error replies: every server's Handler is redactErrors(...);
-//   - a ConfigMap patch carries metadata only (its data is a record's).
+//   - a ConfigMap patch carries metadata only (its data is a record's);
+//   - a pod's log is read by readPodLogs only, which checks the pod's UID
+//     before and after the read (a replacement's log is not the pod's).
 
 import (
 	"go/ast"
@@ -133,6 +135,9 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 					if isCallTo(x, "truncate") && len(x.Args) == 2 && !isIdent(x.Args[1], "groupReasonMax") && !redactingHeads[name] {
 						bad(x, "text cut before it is redacted: truncate outside "+strings.Join(slices.Sorted(maps.Keys(redactingHeads)), ", "))
 					}
+					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "GetLogs" && name != "readPodLogs" {
+						bad(x, "pod log read outside readPodLogs, which checks it is the pod's own")
+					}
 					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "logrus") && sel.Sel.Name == "New" {
 						bad(x, "logger built without redact: logrus.New (use redact.NewLogger)")
 					}
@@ -153,6 +158,9 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 			})
 			if name == "New" && fn.Recv == nil && !agentLogFromFactory(fn.Body) {
 				bad(fn, "New does not give the Agent (its log field) the logger newAgentLogger built")
+			}
+			if name == "readPodLogs" && countCalls(fn.Body, "samePod") < 2 {
+				bad(fn, "readPodLogs does not check the pod's UID before and after its read (samePod)")
 			}
 			if name == "main" && fn.Recv == nil && !(callsSelector(fn.Body, "redact", "Install") && callsSelector(fn.Body, "logrus", "StandardLogger")) {
 				bad(fn, "main does not make the standard logger redact (redact.Install(logrus.StandardLogger()))")
@@ -424,6 +432,22 @@ func agentLogFromFactory(body ast.Node) bool {
 	return found && ok
 }
 
+// countCalls is how many calls body makes to name, as f(...) or x.f(...).
+func countCalls(body ast.Node, name string) int {
+	n := 0
+	ast.Inspect(body, func(node ast.Node) bool {
+		if c, ok := node.(*ast.CallExpr); ok {
+			if isIdent(c.Fun, name) {
+				n++
+			} else if sel, ok := c.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == name {
+				n++
+			}
+		}
+		return true
+	})
+	return n
+}
+
 func calls(body ast.Node, name string) bool {
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -537,6 +561,8 @@ func fineToo(kc kubernetes.Interface, s string, data map[string]string) {
 	data[groupGPUShareFailureKey] = recordText(s)
 }
 func main() {}
+func readPodLogs(kc kubernetes.Interface) { _ = kc.CoreV1().Pods("n").GetLogs("p", nil) }
+func tail(kc kubernetes.Interface) { _ = kc.CoreV1().Pods("n").GetLogs("p", nil) }
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "bypass.go", src, 0)
@@ -570,12 +596,14 @@ func main() {}
 		"bypass.go:35:7: HTTP server whose error replies are not redacted (Handler: redactErrors(...))",
 		"bypass.go:36:28: record text lastRestoreFailure initialized without recordText",
 		"main does not make the standard logger redact (redact.Install(logrus.StandardLogger()))",
+		"readPodLogs does not check the pod's UID before and after its read (samePod)",
+		"bypass.go:51:42: pod log read outside readPodLogs, which checks it is the pod's own",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("guard missed %q; got:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n") + 1; n != 25 {
-		t.Errorf("guard reported %d violations, want 25 (fields, literals, recordText and fineToo are allowed):\n%s", n, got)
+	if n := strings.Count(got, "\n") + 1; n != 27 {
+		t.Errorf("guard reported %d violations, want 27 (fields, literals, recordText and fineToo are allowed):\n%s", n, got)
 	}
 }
