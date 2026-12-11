@@ -747,3 +747,39 @@ func TestIntegrationShutdownDuringInvocationHold(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"held":false}`, string(b))
 }
+
+// TestInvocationHold_StaleHeldOnReadOnlyMountReadinessMatchesPull restarts a
+// worker over an earlier run's held:true on a state volume that is now
+// read-only, where the cleanup can neither change the file nor stat it
+// (stat fails while readiness can still open and read it). Whatever the
+// hold file then says, the worker passes the hold point without holding,
+// and readiness must agree with the pull: a pulling worker is never
+// reported held.
+func TestInvocationHold_StaleHeldOnReadOnlyMountReadinessMatchesPull(t *testing.T) {
+	for name, deadline := range map[string]func(f *holdFixture){
+		"hold requested": func(f *holdFixture) { f.setDeadline(t, rfc3339(time.Now().Add(time.Hour))) },
+		"hold passed":    func(f *holdFixture) { f.setDeadline(t, rfc3339(time.Now().Add(-time.Minute))) },
+		"no hold file":   func(f *holdFixture) { require.NoError(t, os.Remove(f.holdFile)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHoldFixture(t, 10*time.Millisecond)
+			f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+			require.NoError(t, os.WriteFile(f.stateFile, []byte(`{"held":true}`), 0o644)) // the earlier run's
+			real := stateOps.Load()
+			stateOps.Store(&stateFileOps{
+				write:  func(string, any) error { return fs.ErrPermission },
+				remove: func(string) error { return fs.ErrPermission },
+				stat:   func(string) (os.FileInfo, error) { return nil, fs.ErrPermission },
+			})
+			t.Cleanup(func() { stateOps.Store(real) })
+			f.restart(10 * time.Millisecond)
+			deadline(f)
+			done := f.startWaitChan(t)
+			require.Eventually(t, func() bool { return !pullBlocked(t, done, 0) }, 2*time.Second, 10*time.Millisecond,
+				"the worker never passed the hold point")
+			s, ok := f.state(t)
+			require.True(t, ok && s.Held, "the stale held:true must still be on disk for this case")
+			f.requireReadinessMatchesPull(t, done, false, "pulling over a stale held:true")
+		})
+	}
+}

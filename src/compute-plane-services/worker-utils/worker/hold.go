@@ -66,12 +66,15 @@ const (
 //     is an optimization, and a failure falls back to normal behavior.
 //   - On release wait writes held:false before the pull starts; if that
 //     fails it removes the file.
-//   - Readiness reads the file on every probe. A missing or unreadable file
-//     means not held.
-//   - A held:true this process cannot clean up (a stale file from an earlier
-//     run that the constructor cannot remove, or this run's file after a
-//     release that can neither overwrite nor remove it) is recorded in
-//     ignored, and readiness treats exactly that file as not held.
+//   - Readiness reads the file on every probe until the worker passes the
+//     hold point. A missing or unreadable file means not held.
+//   - Once wait returns the worker pulls, so readiness never reports it held
+//     again, whatever the file still says: a held:true this process could
+//     not clean up (a read-only volume that also fails the stat) cannot
+//     withhold readiness from a pulling worker.
+//   - Before the hold point, a stale held:true from an earlier run that the
+//     constructor cannot remove is recorded in ignored, and readiness treats
+//     exactly that file as not held.
 //
 // When holdFile does not exist the hold is a no-op: no wait, no state file
 // (a stale one from an earlier run is removed), and readiness is unchanged.
@@ -86,9 +89,9 @@ type invocationHold struct {
 	// makes readiness more open: readiness ignores that exact file (same
 	// inode, size and mtime); a newly written state file is a new inode.
 	ignored atomic.Pointer[os.FileInfo]
-	// published is the held:true file this process wrote. discardState
-	// ignores it when the state file can no longer be stat'ed.
-	published atomic.Pointer[os.FileInfo]
+	// passed is set when wait returns: the worker pulls from then on, and
+	// readiness no longer reads the state file.
+	passed atomic.Bool
 }
 
 // stateFileOps change the state file. Tests swap them to fail the way a
@@ -161,8 +164,12 @@ func (h *invocationHold) deadline() (time.Time, bool) {
 	return d, true
 }
 
-// held reports whether the state file records the worker as held.
+// held reports whether the worker is held: before the hold point, as the
+// state file records it.
 func (h *invocationHold) held() bool {
+	if h.passed.Load() {
+		return false
+	}
 	f, err := os.Open(h.stateFile)
 	if err != nil {
 		return false
@@ -199,8 +206,10 @@ func (h *invocationHold) readyHandler(next http.Handler) http.Handler {
 
 // wait blocks while a hold is in force, re-reading the hold file every
 // interval. It returns nil when the hold ends or there is none, and
-// ctx.Err() if ctx ends first.
+// ctx.Err() if ctx ends first. However it returns, the worker has passed
+// the hold point: readiness no longer reports it held.
 func (h *invocationHold) wait(ctx context.Context) error {
+	defer h.passed.Store(true)
 	if _, err := os.Stat(h.holdFile); err != nil {
 		// No hold file: the platform agent is not present, or it removed
 		// the deadline. Remove any state an earlier, killed run left.
@@ -220,9 +229,6 @@ func (h *invocationHold) wait(ctx context.Context) error {
 		h.log().Warn("invocation hold: not holding, the held state could not be recorded",
 			zap.Time("deadline", deadline), zap.String("state_file", h.stateFile), zap.Error(err))
 		return nil
-	}
-	if fi, err := stateOps.Load().stat(h.stateFile); err == nil {
-		h.published.Store(&fi)
 	}
 	utilsMetrics.HoldActiveGauge.Set(1)
 	h.log().Info("invocation hold: waiting before pulling work",
@@ -281,11 +287,6 @@ func (h *invocationHold) discardState() {
 		zap.String("file", h.stateFile), zap.Error(err))
 	if fi, err := stateOps.Load().stat(h.stateFile); err == nil {
 		h.ignored.Store(&fi)
-	} else if p := h.published.Load(); p != nil {
-		// No access to the file: it is still the held:true this process
-		// published, since every later write failed. A later atomic
-		// replacement is a new inode and is honored.
-		h.ignored.Store(p)
 	}
 }
 
