@@ -268,6 +268,6 @@ const (
 	StatusFailed Status = "failed"
 	// StatusNotFound means the backend has no record of the job, for
 	// example because the record expired. The outcome cannot be read any
-	// more, so the job is kept for an operator.
+	// more, so the job is stranded until an automatic or operator release.
 	StatusNotFound Status = "not_found"
 )

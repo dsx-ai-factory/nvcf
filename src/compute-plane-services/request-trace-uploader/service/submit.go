@@ -103,7 +103,7 @@ func (u *Uploader) fullBatcher() (*batch.Batcher, error) {
 // prepare its segment again. A release that failed earlier is retried first.
 func (u *Uploader) submitBatches(ctx context.Context, batcher *batch.Batcher, flush bool) error {
 	u.retryUnsentReleases()
-	now := time.Now()
+	now := u.now()
 	var batches []batch.Batch
 	var errs []error
 	for _, seg := range u.store.Segments() {

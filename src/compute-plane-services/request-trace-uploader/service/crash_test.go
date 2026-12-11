@@ -773,3 +773,50 @@ func asAny(v any) []any {
 	s, _ := v.([]any)
 	return s
 }
+
+func TestCrashChildAutomaticallyReleases(t *testing.T) {
+	if !uploadertest.CrashChild() {
+		t.Skip("runs only as a crash child")
+	}
+	spool := &uploadertest.Spool{Dir: os.Getenv(envCrashSpool), Prefix: config.DefaultSegmentPrefix}
+	uploader := newUploader(t, spool, dirBackend{root: os.Getenv(envCrashLanding)}, service.Options{
+		Now: func() time.Time { return time.Now().Add(2 * time.Hour) }, Point: uploadertest.CrashPoint,
+	}, nil, func(c *config.Config) { n := 3; c.StrandedAutoReleases = &n; c.StrandedAutoReleaseWait = time.Hour })
+	if err := uploader.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAutoReleaseCrashAfterRecordedRelease(t *testing.T) {
+	if uploadertest.CrashChild() {
+		t.Skip("runs only in parent")
+	}
+	landing := t.TempDir()
+	spool, closed := spoolWith(t, []string{uploadertest.RequestEnd("a", 1)})
+	uploader, _, stranded := strandOne(t, spool, newMetrics(t))
+	if err := uploader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result := uploadertest.RunCrash(t, "TestCrashChildAutomaticallyReleases", service.PointAutoReleased,
+		envCrashSpool+"="+spool.Dir, envCrashLanding+"="+landing)
+	if !result.Killed || result.Point != service.PointAutoReleased {
+		t.Fatalf("automatic release crash point not reached:\n%s", result.Output)
+	}
+	restarted := newUploader(t, spool, dirBackend{root: landing}, service.Options{}, nil)
+	for range 3 {
+		if err := restarted.Pass(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if landedRequests(t, landing)["a"] != 1 || !gone(closed[0]) {
+		t.Fatal("released work did not land exactly once after restart")
+	}
+	for _, b := range journalBatches(t, spool) {
+		if b.ID == stranded && b.State != journal.StateReleased {
+			t.Fatal("released state lost")
+		}
+	}
+}

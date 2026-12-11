@@ -215,6 +215,7 @@ func TestStrictModeAcceptsExactlyTheDocumentedSettings(t *testing.T) {
 		EnvSpoolBudgetBytes, EnvSpoolCheckInterval, EnvSpoolEvictionPolicy,
 		EnvSpoolHighWatermark, EnvSpoolLowWatermark, EnvSpoolMinFreeBytes,
 		EnvStateDir, EnvStatusInterval, EnvSuppressHeaderless,
+		EnvStrandedAutoReleases, EnvStrandedAutoReleaseWait,
 		EnvSuppressionRules, EnvSuppressionStrict, EnvSuppressNCAHeaders,
 		EnvSuppressNCAIDs, EnvUnconfirmedResends,
 	}

@@ -83,8 +83,10 @@ volume, so every step survives a restart.
    names no destination and counts against every destination: after an
    upgrade, a segment sent again to one destination is stranded, not sent
    again, when a job for another destination fails this way, and an
-   operator can release it. A status the core does not know is counted in
-   `job_status_unknown` and polled again until the max job age.
+   operator can release it. Stranded jobs also get bounded automatic
+   releases after a wait when a fresh status is failed or not found; see
+   [Stranded jobs](#stranded-jobs). A status the core does not know is counted
+   in `job_status_unknown` and polled again until the max job age.
 6. Cleanup: after success, transports are deleted, the source is re-hashed
    if its size or modification time changed, and only then deleted. A source
    name that no longer holds a regular file is kept. A backend that does not
@@ -272,10 +274,20 @@ Rate, errors and duration of the export path:
   vary. Missing telemetry needs a separate alert. This signal observes
   waiting data and does not upload the active file.
 
+- `jobs_auto_released` (`status`): counts only successful automatic release
+  calls, once per batch. A release with failed member writes is not counted,
+  even when settlement or recovery later finishes it. `failed` and `not_found`
+  both start at zero. The OTLP name is `dynamo.request_trace.jobs_auto_released`.
+- `jobs_stranded_needs_operator`: batches still stranded more than the
+  automatic-release wait plus one hour from their strand time. It starts
+  at zero and is recomputed from the journal. Eligible batches waiting for
+  admission get a further one-hour grace period; see below. The OTLP name is
+  `dynamo.request_trace.jobs_stranded_needs_operator`. Alert above zero
+  for 15 minutes; see [Stranded jobs](#stranded-jobs).
 - `oldest_job_age` (`status`), seconds: the age, from its submit, of the
   oldest job with an id: `submitted` for a job still waiting for an
-  outcome, `stranded` for a job kept for an operator. Each is zero when
-  there is none, and both are set from the first poll at startup. A
+  outcome, `stranded` for a job awaiting release or a late success. Each is
+  zero when there is none, and both are set from the first poll at startup. A
   `submitted` age well past the pending job limit, or any `stranded` age,
   names a stuck job that `oldest_pending_age` shows only as rising. A
   stranded job's failed status is not counted again in `uploads` on each
@@ -377,11 +389,71 @@ fixed, so an `OTEL_BSP_*` or `OTEL_BLRP_*` variable cannot change them.
 
 ## Stranded jobs
 
-A stranded job is kept with its segments and polled less often; the
-uploader never sends its work again by itself. Three things show one: a
-WARN line with the whole batch id (the journal file name under
-`batches/`), a rise in `jobs_stranded`, and a nonzero
-`oldest_job_age{status="stranded"}`.
+A stranded job stays pinned with its segments. It is polled every 30
+minutes. It also gets a status read when its automatic-release wait ends,
+unless drain, a hold or pacing blocks admission. By default, after one hour
+from the durable strand time, a fresh `failed` or `not_found` status can
+release it for another send. Pending, unreadable and unknown statuses do
+not release it. A late success still confirms it.
+
+Automatic release uses the existing per-destination resend count. Every
+member must have a count at most `STRANDED_AUTO_RELEASES` (default 3).
+For a nonzero setting N, this allows up to N + 1 resends per segment and
+destination in total. With N = 3, a job resent once automatically before
+its first strand gets three automatic releases. A job stranded directly
+with resend count zero gets four. Direct strands include immediate
+`not_found`, unreadable or unknown status past `MAX_JOB_AGE`, and pending
+past `MAX_JOB_AGE` when the pending job limit is off.
+
+Operator releases and legacy resends use the same allowance and can leave
+fewer automatic tries. Operator releases can exceed the automatic limit.
+Each release increments every member's count, and each member is then sent
+as a solo job. The count and the wait survive restart without a journal
+schema change. Set
+`REQUEST_TRACE_UPLOADER_STRANDED_AUTO_RELEASES=0` for the earlier behavior.
+
+This bounds automatic releases, not total jobs or duplicates. An uncertain
+create with no receipt can still resubmit without consuming this allowance.
+Earlier receipts are no longer polled after release. An earlier pending
+job may land later, and a failed upload may already have landed. Use batch
+and segment identities to join receipts and identify duplicates.
+
+Release transitions are limited per uploader to
+`REQUEST_TRACE_UPLOADER_CREATES_PER_MINUTE` member segments in a rolling
+minute. A batch of M members uses M slots. An empty window admits one whole
+batch even if M exceeds the budget; other batches wait for room. A deferred
+batch stays stranded and is tried on the next poll. Both backend-wide and
+destination holds block release. Every unblock makes one fresh status read,
+and releases only if that read is eligible. Reads taken before the block are
+not reused. A pending, unreadable or unknown result returns to the normal
+30-minute status cadence; blocked work does not cause a status call every
+round. A failed release write waits 30 minutes before another attempt. This
+does not reserve create capacity. Released segments compete with fresh work
+and may be evicted by the disk guard or given up on a held destination
+before submission, counted by the existing loss counters. Batches already
+past the wait on upgrade are eligible at the first poll, subject to this
+pace. No automatic release occurs during drain; the next start can release
+it.
+
+A WARN strand line reports whether automatic release remains possible.
+Release lines carry the whole batch id, segment count and resend count,
+with no job id. Each visible release counts once in `submits_ambiguous`,
+even if member writes need settlement. `jobs_auto_released` counts once
+per batch only when the release call succeeds.
+
+Alert on `jobs_stranded_needs_operator > 0` for 15 minutes. The gauge counts
+batches still stranded more than the configured wait plus one hour after
+their strand time, including exhausted allowance, pending or unreadable
+status, and release-write failures. Eligible batches waiting for admission
+get one hour from when the batch is first seen past its wait, regardless of
+its status at that time. This lets an old backlog drain at the configured
+pace after upgrade without immediately alerting. Any ineligible status read
+revokes the exemption. Once the batch is past the gauge cutoff, an
+ineligible read ends the exemption for good; later eligible reads cannot
+hide it again. Subsequent polls do not extend the grace period. The grace
+period is local to the process and starts again after restart. The gauge
+clears when those batches leave Stranded. `oldest_job_age` still measures
+time since submission; it is not the automatic-release alert clock.
 
 To send a stranded batch's work once more, run the `release-stranded`
 command of the uploader binary in the uploader container. It reads the
@@ -547,6 +619,18 @@ Optional, with defaults:
   is kept and polled less often. A job still pending reaches the pending job
   limit first and is handled there; only with that limit off is a pending
   job stranded at the max job age.
+- `REQUEST_TRACE_UPLOADER_STRANDED_AUTO_RELEASES`: default `3`, from `0`
+  to `10`; `0` disables automatic releases. A nonzero N allows automatic
+  release while the per-destination resend count is at most N, for up to
+  N + 1 resends in total. At the default, a job with one earlier resend gets
+  three automatic releases; a direct strand with count zero gets four.
+  Existing resend history consumes the allowance; see
+  [Stranded jobs](#stranded-jobs).
+- `REQUEST_TRACE_UPLOADER_STRANDED_AUTO_RELEASE_WAIT`: default `1h`, from
+  `1m` to `24h`, measured from the batch's strand time. A duration needs
+  a unit. Invalid values for either setting stop startup. Both names need
+  uploader 0.1.7 or later; older images reject unknown settings. Charts with
+  a fixed environment list use the defaults until they forward these names.
 - `REQUEST_TRACE_UPLOADER_PENDING_JOB_LIMIT`: how long a job may stay pending
   before it is treated as a job that may have landed: its work is sent again
   once as a new job, counted in `submits_ambiguous`, and a job whose work was
