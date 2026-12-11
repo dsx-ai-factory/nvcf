@@ -154,7 +154,11 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
   fd the shim holds; `st_dev` and `st_ino` are not enough, because reopening
   the same device gives the same pair. If identity can't be proven, treat it
   as not ours. The application may have closed it, and the kernel or driver
-  may have reused the number for something else.
+  may have reused the number for something else. A check proves identity
+  only at the moment it runs: if application threads can still close or
+  reuse the number before the action completes, the check is not enough.
+  Act through an fd the shim holds (its own dup), or act only while the
+  application cannot run, so the number cannot be reused in between.
 - **10.** What the application has seen is the application's. Once it has polled a
   completion or a call has returned to it, the buffer, work request and
   result belong to the application. Restore never replays, reposts or
