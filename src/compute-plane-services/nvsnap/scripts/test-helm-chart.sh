@@ -359,4 +359,12 @@ for bad in "${RES[*]} --set agent.rails.port=65530"; do
 done
 pass "rails NIC modes render, and bad NIC values fail the render"
 
+# The driver pod remounts its root under /run/nvidia on every start: the
+# agent's view of it must follow (HostToContainer), or an agent started
+# before a driver restart finds no nvidia-smi or libcuda there.
+AGENT_DS=$(awk '/^kind: DaemonSet/{d=1} /^---/{d=0} d' <<<"$RENDER")
+grep -A3 'mountPath: /host/run/nvidia$' <<<"$AGENT_DS" | grep -q 'mountPropagation: HostToContainer' \
+  || fail "the agent's /host/run/nvidia mount does not follow host remounts (mountPropagation: HostToContainer)"
+pass "the agent sees driver-pod remounts under /host/run/nvidia"
+
 echo "OK — all helm chart checks passed"
