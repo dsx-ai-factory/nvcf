@@ -149,9 +149,12 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
   application-owned GPU state, under the gating and failure handling that
   document describes.
 - **9.** A number is not an identity. Before acting on a recorded fd, handle or
-  pointer, check that it still names the same object (for an fd, `st_dev`
-  and `st_ino`). The application may have closed it, and the kernel or
-  driver may have reused the number for something else.
+  pointer, check that it still names the same object. For an fd that means
+  the same open file description, proven with `kcmp(KCMP_FILE)` against an
+  fd the shim holds; `st_dev` and `st_ino` are not enough, because reopening
+  the same device gives the same pair. If identity can't be proven, treat it
+  as not ours. The application may have closed it, and the kernel or driver
+  may have reused the number for something else.
 - **10.** What the application has seen is the application's. Once it has polled a
   completion or a call has returned to it, the buffer, work request and
   result belong to the application. Restore never replays, reposts or
