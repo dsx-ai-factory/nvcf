@@ -1196,6 +1196,16 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 				panic(err)
 			}
 		}, "", criuGroupStateRestoreFailed},
+		{"an older capture's cold session", old, func(b *abandonBed, key string) {
+			b.n.sessions.Now = func() time.Time { return old.Add(-time.Hour) }
+			defer func() { b.n.sessions.Now = nil }()
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.FlipCold(context.Background(), "sr-a", "an older capture's restore ended cold"); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateRestoreFailed},
 		{"restored pods unrecorded and end failed", old, func(b *abandonBed, key string) {
 			ctx := context.Background()
 			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
@@ -1219,6 +1229,37 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 				panic(fmt.Sprint(ok, err))
 			}
 		}, "u0/main", criuGroupStateVerifying},
+		{"pending session of this capture expired", old, func(b *abandonBed, key string) {
+			// The agent stopped after the session reset and before the
+			// members were deleted: they run on, nothing is admitted.
+			b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
+			defer func() { b.n.sessions.Now = nil }()
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+				panic(err)
+			}
+		}, "", criuGroupStateRestoreFailed},
+		{"restoring session of this capture expired", old, func(b *abandonBed, key string) {
+			// The restored pods and the session's move to restored were
+			// both unrecorded: the session stays restoring past its bound.
+			ctx := context.Background()
+			b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
+			defer func() { b.n.sessions.Now = nil }()
+			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestoring); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateRestoreFailed},
+		{"restoring session of this capture within its bound", old, func(b *abandonBed, key string) {
+			ctx := context.Background()
+			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestoring); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateVerifying},
 		{"too young to be orphaned", now.Add(-5 * time.Minute), nil, "", criuGroupStateVerifying},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1279,5 +1320,118 @@ func TestStructuralRefusalThatFailsToPersistIsWrittenAgainAsARefusal(t *testing.
 	d := b.get(t, key)
 	if d["state"] != criuGroupStateFailed || d[nsRefusalClassKey] != string(nscapture.Structural) || d["captures"] != "0" {
 		t.Fatalf("after the recovery sweep the record is not the structural refusal with its attempt given back: %v", d)
+	}
+}
+
+// The sweep decides on a session it read; a driver may renew that session
+// (progress) or begin its restore before the sweep writes. The end of a
+// capture whose session expired is fenced on the session as it is at the
+// write: a session renewed, or moved to restoring, since the read is not
+// failed by it, and the capture stays verifying.
+func TestOrphanedVerifyExpiryIsFencedOnTheSessionAtTheWrite(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-2 * time.Hour)
+	for _, tc := range []struct {
+		name  string
+		renew func(d map[string]string)
+	}{
+		{"progress renewed", func(d map[string]string) { d["progressAt"] = time.Now().UTC().Format(time.RFC3339Nano) }},
+		{"restore begun", func(d map[string]string) {
+			d["state"], d["decidedAt"] = nscapture.SessionRestoring, time.Now().UTC().Format(time.RFC3339Nano)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-orphan-fence-"+strings.ReplaceAll(tc.name, " ", "-"))
+			ctx := context.Background()
+			key := b.key()
+			b.namespace(t, "sr-a", now.Add(-3*time.Hour))
+			b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+				"startedAt": old.UTC().Format(time.RFC3339)})
+			// Idle past RestoreWait, within RestoreLimit: expired only by
+			// its idleness, which a renewal lifts.
+			b.n.sessions.Now = func() time.Time { return now.Add(-20 * time.Minute) }
+			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				t.Fatal(err)
+			}
+			b.n.sessions.Now = nil
+			kc := b.c.a.kubeClient.(*fake.Clientset)
+			sessionGets, renewed := 0, false
+			renew := func(a k8stesting.Action) error {
+				if renewed {
+					return nil
+				}
+				renewed = true
+				obj, err := kc.Tracker().Get(a.GetResource(), b.c.a.criuFailedNamespace(), nscapture.SessionName("sr-a"))
+				if err != nil {
+					return err
+				}
+				cm := obj.(*corev1.ConfigMap).DeepCopy()
+				tc.renew(cm.Data)
+				return kc.Tracker().Update(a.GetResource(), cm, b.c.a.criuFailedNamespace())
+			}
+			// The renewal lands at the first step after the sweep's read of
+			// the session: a later read of it, or the record's write.
+			kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if a.(k8stesting.GetAction).GetName() == nscapture.SessionName("sr-a") {
+					if sessionGets++; sessionGets == 2 {
+						return false, nil, renew(a)
+					}
+				}
+				return false, nil, nil
+			})
+			kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				if cm, _ := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap); cm != nil && cm.Name == criuGroupConfigMapName(key) {
+					return false, nil, renew(a)
+				}
+				return false, nil, nil
+			})
+			b.c.resolveAbandonedVerifies(ctx, now)
+			if !renewed {
+				t.Fatal("the session was not renewed between the sweep's read and its write: the test proves nothing")
+			}
+			if d := b.get(t, key); d["state"] != criuGroupStateVerifying {
+				t.Fatalf("a session renewed after the sweep's read failed its capture: %v", d)
+			}
+		})
+	}
+}
+
+// The sweep flips a capture's expired session cold, then fails the
+// capture (resolveColdVerify). When that record write fails, the session
+// is cold and no longer expired: the next sweep still fails the capture
+// from its cold session, rather than leave it verifying.
+func TestOrphanedVerifyColdSessionIsResolvedByTheNextSweep(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-2 * time.Hour)
+	b := newAbandonBed(t, "GB300-orphan-cold-retry")
+	ctx := context.Background()
+	key := b.key()
+	b.namespace(t, "sr-a", now.Add(-3*time.Hour))
+	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+		"startedAt": old.UTC().Format(time.RFC3339)})
+	b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
+	if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+		t.Fatal(err)
+	}
+	b.n.sessions.Now = nil
+	kc := b.c.a.kubeClient.(*fake.Clientset)
+	failed := false
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if cm, _ := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap); failed || cm == nil || cm.Name != criuGroupConfigMapName(key) {
+			return false, nil, nil
+		}
+		failed = true
+		return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+	})
+	b.c.resolveAbandonedVerifies(ctx, now)
+	if sess, err := b.n.sessions.Get(ctx, "sr-a"); err != nil || sess == nil || sess.State != nscapture.SessionCold || !failed {
+		t.Fatalf("the first sweep did not flip the session cold and fail the record write (session %+v, err %v, write failed %v): the test proves nothing", sess, err, failed)
+	}
+	if d := b.get(t, key); d["state"] != criuGroupStateVerifying {
+		t.Fatalf("the record changed although its write failed: %v", d)
+	}
+	b.c.resolveAbandonedVerifies(ctx, now.Add(10*time.Minute))
+	if d := b.get(t, key); d["state"] != criuGroupStateRestoreFailed {
+		t.Fatalf("the next sweep left the capture %q with its session cold: nothing else ends it: %v", d["state"], d)
 	}
 }

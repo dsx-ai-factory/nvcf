@@ -961,11 +961,15 @@ const verifyOrphanAfter = criuGroupCaptureTimeout + 10*time.Minute
 
 // verifyOrphaned says why v2 record d of key, a capture being verified in
 // its own namespace, can no longer be verified, given its namespace's
-// session sess (nil: none): "" when it still can. A failed write, or an
-// agent stopped between two writes, leaves one: published verifying with
-// no session opened (none, or an older capture's), or restored with its
-// pods unrecorded (verification reads only those).
-func verifyOrphaned(d map[string]string, key string, sess *nscapture.Session, now time.Time) string {
+// session sess (nil: none) and why that session is past its wait
+// (Sessions.ExpiredWhy, "" when it is not): "" when it still can. A
+// failed write, or an agent stopped between two writes, leaves one:
+// published verifying with no session opened (none, or an older
+// capture's); its session pending or restoring past its wait with no
+// pods recorded (the members ran on, or the restore's writes were lost;
+// nothing admitted drives it); or restored with its pods unrecorded
+// (verification reads only those).
+func verifyOrphaned(d map[string]string, key string, sess *nscapture.Session, expired string, now time.Time) string {
 	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateVerifying || d["sourceNamespace"] == "" {
 		return ""
 	}
@@ -978,8 +982,12 @@ func verifyOrphaned(d map[string]string, key string, sess *nscapture.Session, no
 		return "its namespace has no restore session"
 	case sess.Record != key || sess.CreatedAt.Before(started):
 		return "its namespace's restore session is another capture's"
-	case sess.State == nscapture.SessionRestored && d[groupRestoredPodsKey] == "":
+	case d[groupRestoredPodsKey] != "":
+		return ""
+	case sess.State == nscapture.SessionRestored:
 		return "its verify restore's pods were not recorded"
+	case expired != "":
+		return "its restore session is " + sess.State + " past its wait: " + expired
 	}
 	return ""
 }
@@ -991,12 +999,44 @@ func verifyOrphaned(d map[string]string, key string, sess *nscapture.Session, no
 func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map[string]string, now time.Time, log *logrus.Entry) {
 	ctx = context.WithoutCancel(ctx)
 	sess, err := n.sessions.Get(ctx, d["sourceNamespace"])
-	if err != nil || verifyOrphaned(d, key, sess, now) == "" {
+	if err != nil {
+		return
+	}
+	started, _ := time.Parse(time.RFC3339, d["startedAt"])
+	if sess != nil && sess.State == nscapture.SessionCold && sess.Record == key && !sess.CreatedAt.Before(started) {
+		// Its own verify restore ended cold (or the sweep flipped its
+		// expired session cold and the record write failed): failed as
+		// such, each sweep until written. An older capture's cold session
+		// is not its own: that is the orphan case below.
+		n.resolveColdVerify(ctx, key, d["sourceNamespace"], log)
+		return
+	}
+	expired := ""
+	if sess != nil {
+		expired = n.sessions.ExpiredWhy(sess)
+	}
+	if verifyOrphaned(d, key, sess, expired, now) == "" {
+		return
+	}
+	if expired != "" && sess.Record == key && !sess.CreatedAt.Before(started) && d[groupRestoredPodsKey] == "" &&
+		(sess.State == nscapture.SessionPending || sess.State == nscapture.SessionRestoring) {
+		// Its own session expired: fenced on the session as it is at the
+		// write (a driver may have renewed it, or begun its restore, since
+		// the read). Flipped cold, the capture fails as any whose verify
+		// restore ended cold (resolveColdVerify).
+		why, err := n.sessions.FlipColdIfExpired(ctx, d["sourceNamespace"], key, started)
+		if err != nil {
+			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end the expired restore session of a capture being verified; trying on the next sweep")
+			return
+		}
+		if why != "" {
+			n.resolveColdVerify(ctx, key, d["sourceNamespace"], log)
+		}
 		return
 	}
 	var why string
 	if err := n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		why = verifyOrphaned(d, key, sess, now)
+		why = verifyOrphaned(d, key, sess, expired, now)
 		return why != "" && endCapture(d, d["startedAt"], "nothing can verify the capture: "+why)
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {

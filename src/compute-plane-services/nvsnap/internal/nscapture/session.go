@@ -331,6 +331,35 @@ func (s *Sessions) FlipColdFrom(ctx context.Context, ns, from, why string) (bool
 	return flipped, err
 }
 
+// FlipColdIfExpired ends namespace ns's session as cold when, as it is at
+// the write, it is record's, created no earlier than since, pending or
+// restoring, and past its wait (ExpiredWhy). It returns why it flipped it,
+// "" when it did not: a decision taken on an earlier read is fenced on the
+// session as it is now (a driver that renewed it, or began its restore,
+// keeps it).
+func (s *Sessions) FlipColdIfExpired(ctx context.Context, ns, record string, since time.Time) (string, error) {
+	why := ""
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		why = ""
+		sess, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
+		if err != nil || sess.Record != record || sess.CreatedAt.Before(since) {
+			return false, nil
+		}
+		if why = s.ExpiredWhy(sess); why == "" {
+			return false, nil
+		}
+		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate("the restore session expired: "+why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return why, nil
+}
+
 // Mark moves namespace ns's session from one state to another; false when
 // it was not in from (another agent decided first).
 func (s *Sessions) Mark(ctx context.Context, ns, from, to string) (bool, error) {
