@@ -442,17 +442,21 @@ VEC(struct map, maps);
 VEC(struct lmap, lmaps);
 VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
 /* Driver handles the app has retained (cuMemRetainAllocationHandle), kept
- * across unmap and remap: references are not counted, so one stays marked
- * until cuMemCreate hands out its value for a new allocation (see
- * xd_eligible). */
-VEC(CUmemGenericAllocationHandle, retained);
+ * until cuMemCreate hands out the value for a new allocation. References
+ * are never counted (the driver's count cannot be read): open from a
+ * retain to the release of that value; unproven once another retain, or a
+ * map or unmap of the allocation, came while one was open. A retain and
+ * its release with nothing between (NCCL and UCX register an export so)
+ * leave the app's reference as it was (see xd_why_not). */
+struct rtn { CUmemGenericAllocationHandle h; int open, unproven; };
+VEC(struct rtn, rtns);
 /* Driver handles of allocations created at CU_MEM_LOCATION_TYPE_HOST. The
  * driver reports such an allocation as HOST_NUMA node 0, like one created
  * there: only this record tells "load" which it may create at HOST again
  * (see xdrop_load_all). w_map copies it into the lmap, which outlives the
  * app's handle. A mark belongs to the allocation, not to one reference: a
  * release may drop only a reference the app retained, and references are
- * not counted (as retained). So it stays until the value is handed out
+ * not counted (see struct rtn). So it stays until the value is handed out
  * for a new allocation, and cuMemCreate (w_mem_create) or "load" marks it
  * anew. */
 VEC(CUmemGenericAllocationHandle, hostcs);
@@ -547,6 +551,35 @@ static unsigned long long xreg_id(CUdeviceptr va, CUmemGenericAllocationHandle h
         if (xregs[i].va == va) return xregs[i].id;
     PUSH(xregs, ((struct xreg){ next_id, va, h }));
     return next_id++;
+}
+
+static struct rtn *rtn_of(CUmemGenericAllocationHandle h)
+{
+    for (int i = 0; i < n_rtns; i++)
+        if (rtns[i].h == h) return &rtns[i];
+    return NULL;
+}
+
+/* The app may hold a retained reference to h: one open, or one whose
+ * release could not be paired with its retain. Unsure counts as held. */
+static int rtn_held(CUmemGenericAllocationHandle h)
+{
+    const struct rtn *t = rtn_of(h);
+    return t && (t->open || t->unproven);
+}
+
+/* A map or unmap of h: an open retain cannot be paired any more. */
+static void rtn_moved(CUmemGenericAllocationHandle h)
+{
+    struct rtn *t = rtn_of(h);
+    if (t && t->open) t->unproven = 1;
+}
+
+/* cuMemCreate handed out h: a new allocation, whatever the value's old one
+ * had (mu held). */
+static void rtn_new(CUmemGenericAllocationHandle h)
+{
+    for (int i = n_rtns - 1; i >= 0; i--) if (rtns[i].h == h) DEL(rtns, i);
 }
 
 /* The allocation at [va, va+size) is going away (mu held). */
@@ -886,6 +919,7 @@ static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHa
 static CUresult valloc_drop(struct valloc *v);
 static CUresult valloc_restore(struct valloc *v);
 static CUresult xdrop_save_all(int *nx, size_t *nb);
+static void do_plan(char *reply, size_t n);
 static const char *xd_why_not(int k);
 /* Eligible allocations xdrop_save_all left by location (last "release"):
  * HOST or HOST_NUMA_CURRENT, and HOST_NUMA that no device maps. */
@@ -1128,7 +1162,8 @@ static int n_legacy;  /* imports through the driver's own CUDA IPC */
 
 /* Two gates hold the app's CUDA calls during a checkpoint. "quiesce" closes
  * the launch gate (kernels, graphs) and drains the GPU, then closes the
- * memory gate (copies, memsets, stream memory operations) and drains again.
+ * memory gate (copies, memsets, stream memory operations, allocations) and
+ * drains again.
  * Copies wait for the drain to finish before they are held: NCCL's proxy
  * thread issues copies that its kernels in flight need to complete. */
 struct gate { int closed, inflight, waiting, pass; };
@@ -1137,8 +1172,19 @@ static pthread_mutex_t gate_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
 #define gated (lgate.closed)
 
+/* Set on the control thread (ctl_main), the thread that opens the gates: a
+ * CUDA call it makes through a wrapper never waits at one. The memory gate
+ * holds cuMemRetainAllocationHandle and allocations from "quiesce" until
+ * "resume", and a library the control thread drives at "load" (UCX's
+ * memory registration retains handles) would otherwise wait for good. */
+static __thread int ctl_thread;
+
 static void gate_enter(struct gate *g)
 {
+    if (ctl_thread) {  /* counted, so gate_exit stays paired */
+        __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
+        return;
+    }
     for (;;) {
         __atomic_add_fetch(&g->inflight, 1, __ATOMIC_SEQ_CST);
         if (!__atomic_load_n(&g->closed, __ATOMIC_SEQ_CST)) return;
@@ -1688,26 +1734,18 @@ static void do_quiesce(char *reply, size_t n)
     lgate.closed = 1;
     lgate.pass = mgate.pass = 0;
     pthread_mutex_unlock(&gate_mu);
-    int busy = gate_close(&lgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0;
-    if (!busy) {
-        /* A call in the memory gate takes mu after entering it (see
-         * "Locking"): wait for it without mu. The control thread runs one
-         * command at a time, so nothing else of ours runs meanwhile. */
-        pthread_mutex_unlock(&mu);
-        busy = gate_close(&mgate, 2000) < 0;
-        if (lock_ctl()) {
-            if (holding) hold_launches();
-            else gate_open();
-            snprintf(reply, n, "err busy (state lock)");
-            return;
-        }
-        busy = busy || timed_sync(2000, &r, 1) < 0;
-    }
-    if (busy) {
+    /* Drain without the state lock: a call already past the memory gate
+     * (w_map, w_alloc, ...) takes it, and gate_close waits for that call.
+     * Only this thread runs commands, so nothing else opens the gates or
+     * steps a launch meanwhile; what the calls draining now change is read
+     * below, once the lock is taken again with both gates closed. */
+    pthread_mutex_unlock(&mu);
+    int busy = gate_close(&lgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0 ||
+               gate_close(&mgate, 2000) < 0 || timed_sync(2000, &r, 1) < 0;
+    if (busy || lock_ctl()) {
         if (holding) hold_launches();
         else gate_open();
-        snprintf(reply, n, "err busy (GPU work did not drain)");
-        pthread_mutex_unlock(&mu);
+        snprintf(reply, n, busy ? "err busy (GPU work did not drain)" : "err busy (state lock)");
         return;
     }
     /* From here no GIN or RMA plugin context and no DEVX object is made
@@ -2535,6 +2573,7 @@ static CUresult replace_alloc(int k)
         r = REAL(r_mem_create, "cuMemCreate")(&nh, l->size, &p, 0);
     }
     if (r != CUDA_SUCCESS) goto out;
+    rtn_new(nh);
     if ((r = CU(cuMemAddressReserve, &tmp, l->size, 0, 0, 0)) == CUDA_SUCCESS &&
         (r = REAL(r_map, "cuMemMap")(tmp, l->size, 0, nh, 0)) == CUDA_SUCCESS) {
         if ((r = REAL(r_set_access, "cuMemSetAccess")(tmp, l->size, &own, 1)) == CUDA_SUCCESS &&
@@ -2556,6 +2595,10 @@ static CUresult replace_alloc(int k)
     if (r != CUDA_SUCCESS) { REAL(r_release, "cuMemRelease")(nh); goto out; }
     REAL(r_release, "cuMemRelease")(old);
     l->h = nh;
+    /* The app's retains of old are now of nh (its values stand for nh,
+     * below), so "plan" sees what the app may still hold. */
+    struct rtn *t = rtn_of(old);
+    if (t) t->h = nh;
     for (int j = 0; j < n_mcbinds; j++)
         if (mcbinds[j].memh == old) mcbinds[j].memh = nh;
     /* The app's values for old now stand for nh; unless only retained
@@ -3227,6 +3270,7 @@ static void serve(int s)
         msg_send(s, rep, -1);
     }
     else if (!strcmp(buf, "poll")) { do_poll(rep, sizeof(rep), 0); msg_send(s, rep, -1); }
+    else if (!strcmp(buf, "plan")) { do_plan(rep, sizeof(rep)); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "step")) { do_poll(rep, sizeof(rep), 1); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "release")) { do_release(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "release ", 8)) { do_release(rep, sizeof(rep), buf + 8); msg_send(s, rep, -1); }
@@ -3333,6 +3377,7 @@ static pid_t ctl_pid;  /* pid the control thread was started for */
 static void *ctl_main(void *arg)
 {
     wc_thread_init();
+    ctl_thread = 1;
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
         int r = poll(p, 2, expiry_pid ? 1000 : -1);
@@ -3708,7 +3753,7 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
 
 /* Driver calls under mu. The app-thread wrappers below call these with mu
  * held; none waits for another thread, process or device that needs mu:
- *   - w_release, cuMemRelease: the driver frees the handle. For a multicast
+ *   - mem_release, cuMemRelease: the driver frees the handle. For a multicast
  *     object whose team request is still with the fabric manager, RM waits
  *     for the fabric manager's answer (_memMulticastFabricDescriptorFree in
  *     open-gpu-kernel-modules: "to mimic a synchronous op"); the fabric
@@ -3716,7 +3761,11 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
  *     the table updates before it must be atomic with it: once the driver
  *     frees the handle, its value can go to a new allocation, which those
  *     updates would then hit.
- *   - w_unmap, cuMemRelease of an allocation "load" re-created (lmap.ours):
+ *   - mem_retain, cuMemRetainAllocationHandle: takes a reference to this
+ *     process's own mapping; under mu so that a reference the driver
+ *     accepted is recorded before a release of it or the save check
+ *     (xd_eligible) runs.
+ *   - mem_unmap, cuMemRelease of an allocation "load" re-created (lmap.ours):
  *     this process's own memory, never imported or multicast.
  *   - w_host_alloc, w_host_reg, w_host_unreg, w_free_host:
  *     cuMemHostRegister and cuMemHostUnregister pin and unpin this
@@ -3725,7 +3774,7 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
  *     for its cuMemAlloc memory and CUDA IPC mappings (never multicast).
  * w_map (cuMemMap), w_mc_add (cuMulticastAddDevice), mc_bind
  * (cuMulticastBind*) and w_mc_unbind (cuMulticastUnbind) call the driver
- * without mu; w_export, w_import, w_retain, w_set_access, w_props, w_alloc,
+ * without mu; mem_export, w_import, w_set_access, w_props, w_alloc,
  * w_free, w_ipc_*, w_mem_create and w_mc_create already did.
  *
  * The control thread's commands take mu with a 2 s timeout (lock_ctl) and
@@ -3735,8 +3784,8 @@ int ucs_netlink_get_local_route_ndev_index(const struct sockaddr *sa_remote)
  * part is served by the peers' control threads (requests time out), and the
  * tool sends "remap" to every process before "resume" to any. */
 
-static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
-                         unsigned long long flags)
+static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
+                           unsigned long long flags)
 {
     pthread_mutex_lock(&mu);
     int mc = find_mc(h);
@@ -3785,6 +3834,18 @@ static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocati
         }
         pthread_mutex_unlock(&mu);
     }
+    return r;
+}
+
+/* In the memory gate, as w_map: an export registers the allocation as
+ * shared, which can make it eligible after "plan" counted it as not. The
+ * control thread's own exports pass (gate_enter). */
+static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
+                         unsigned long long flags)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_export(sh, h, type, flags);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -3844,11 +3905,19 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
  * process's proxy thread (cuMemExportToShareableHandle: w_export, which
  * needs mu). So the map runs without mu, in the memory gate (see
  * "Locking"); struct pend says what other threads do meanwhile. */
+/* The app's cuMemMap, cuMemUnmap and cuMemRetainAllocationHandle wait in
+ * the memory gate, as its allocations do (see w_alloc): each can change
+ * which of its allocations "release" may save and free (xd_eligible). A
+ * second mapping of a handle, an unmap that keeps the handle, or a retained
+ * handle would leave memory "plan" counted as freed in place, after the
+ * nodes voted on that plan. The gate is entered before mu, never with it
+ * held; the shim's own calls use REAL and never wait here. */
 static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAllocationHandle h,
                       unsigned long long flags)
 {
     CUmemGenericAllocationHandle app = h;
     gate_enter(&mgate);
+    __typeof__(r_map) map = REAL(r_map, "cuMemMap");  /* before mu, as mem_release */
     pthread_mutex_lock(&mu);
     vop_begin(va, size);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1, local = i < 0 && m < 0;
@@ -3858,7 +3927,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
     unsigned long long id = next_pend++;
     PUSH(pends, ((struct pend){ id, app, h, i, m, 0, 0 }));
     pthread_mutex_unlock(&mu);
-    CUresult r = REAL(r_map, "cuMemMap")(va, size, off, h, flags);
+    CUresult r = map ? map(va, size, off, h, flags) : CUDA_ERROR_NOT_FOUND;
     pthread_mutex_lock(&mu);
     int p = 0;
     while (pends[p].id != id) p++;
@@ -3873,7 +3942,12 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
         if (i >= 0) PUSH(maps, ((struct map){ .va = va, .size = size, .offset = off, .imp = i }));
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
         else if (local) {
-            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off, .app_rel = app_rel, .host = host_marked(h) }));
+            /* Released while this map was in the driver (app_rel), or as
+             * another mapping of h says. */
+            int rel = app_rel;
+            for (int j = 0; j < n_lmaps; j++) if (lmaps[j].h == h) rel |= lmaps[j].app_rel;
+            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off, .app_rel = rel, .host = host_marked(h) }));
+            rtn_moved(h);
             /* rel exports are of the allocation this map saw released. */
             for (int j = 0; j < n_exps; j++)
                 if (exps[j].h == h && !exps[j].id && exps[j].rel == app_rel) {
@@ -3904,8 +3978,9 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
     return r;
 }
 
-static CUresult w_unmap(CUdeviceptr va, size_t size)
+static CUresult mem_unmap(CUdeviceptr va, size_t size)
 {
+    __typeof__(r_release) rel = REAL(r_release, "cuMemRelease");  /* before mu, as mem_release */
     pthread_mutex_lock(&mu);
     vop_begin(va, size);
     pthread_mutex_unlock(&mu);
@@ -3922,7 +3997,8 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
         if (mcmaps[i].va >= va && mcmaps[i].va < va + size) DEL(mcmaps, i);
     for (int i = n_lmaps - 1; i >= 0; i--)
         if (lmaps[i].va >= va && lmaps[i].va < va + size) {
-            if (lmaps[i].ours) REAL(r_release, "cuMemRelease")(lmaps[i].h);
+            if (lmaps[i].ours && rel) rel(lmaps[i].h);
+            rtn_moved(lmaps[i].h);
             DEL(lmaps, i);
         }
     for (int i = n_rets - 1; i >= 0; i--)
@@ -3941,43 +4017,85 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
     return r;
 }
 
-static CUresult w_release(CUmemGenericAllocationHandle h)
+/* In the memory gate, as w_map. */
+static CUresult w_unmap(CUdeviceptr va, size_t size)
 {
+    gate_enter(&mgate);
+    CUresult r = mem_unmap(va, size);
+    gate_exit(&mgate);
+    return r;
+}
+
+static CUresult mem_release(CUmemGenericAllocationHandle h)
+{
+    /* Resolved before mu: a first lookup may dlopen libcuda (the loader
+     * lock), and a thread in a constructor holding that lock may wait for
+     * mu. */
+    __typeof__(r_release) rel = REAL(r_release, "cuMemRelease");
     pthread_mutex_lock(&mu);
-    int i = find_imp(h), m = i < 0 ? find_mc(h) : -1;
-    if (i >= 0) { h = imps[i].cur_h; imps[i].app_released = 1; }
+    /* What the release changes is recorded only once the driver took it: a
+     * refused release leaves every record as it was, so a retry is
+     * translated and paired the same way (a reserved app value never
+     * reaches the driver as itself). */
+    int i = find_imp(h), m = i < 0 ? find_mc(h) : -1, sw = -1;
+    CUmemGenericAllocationHandle app_h = h;
+    if (i >= 0) h = imps[i].cur_h;
+    if (m >= 0) h = mcs[m].cur_h;
+    for (int j = 0; i < 0 && m < 0 && j < n_swaps && sw < 0; j++)  /* as own_h */
+        if (swaps[j].app_h == app_h) sw = j, h = swaps[j].cur_h;
+    /* The release of an open retain: the app's own reference stays. */
+    struct rtn *t = i < 0 && m < 0 ? rtn_of(h) : NULL;
+    int paired = t && t->open;
+    /* The HOST mark stays (see hostcs): this may be one of several
+     * references (cuMemRetainAllocationHandle), and they are not counted. */
+    CUresult r = rel ? rel(h) : CUDA_ERROR_NOT_FOUND;
+    if (r != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+    if (i >= 0) imps[i].app_released = 1;
     if (i >= 0 && imps[i].ufd && !imp_live(i)) { close(imps[i].ufd); imps[i].ufd = 0; }  /* pins the exporter's memory */
-    if (m >= 0) { h = mcs[m].cur_h; mcs[m].app_released = 1; }
-    for (int j = n_swaps - 1; i < 0 && m < 0 && j >= 0; j--)
-        if (swaps[j].app_h == h) { h = swaps[j].cur_h; DEL(swaps, j); }
-    for (int j = 0; i < 0 && m < 0 && j < n_mcbinds; j++)
+    if (m >= 0) mcs[m].app_released = 1;
+    if (sw >= 0) DEL(swaps, sw);
+    if (paired) t->open = 0;
+    for (int j = 0; !paired && i < 0 && m < 0 && j < n_mcbinds; j++)
         if (mcbinds[j].memh == h) mcbinds[j].memh_released = 1;
-    for (int j = 0; i < 0 && m < 0 && j < n_lmaps; j++)
-        if (lmaps[j].h == h) lmaps[j].app_rel = 1;
+    /* Not paired: the app's own reference. Its value may stand for a
+     * handle "load" re-created (ours, see swaps): then this release took
+     * the shim's reference, and neither the unmap nor the next "release"
+     * may release it again. */
+    for (int j = 0; !paired && i < 0 && m < 0 && j < n_lmaps; j++)
+        if (lmaps[j].h == h) lmaps[j].app_rel = 1, lmaps[j].ours = 0;
     /* A bind of it in the driver records its mcbind later, released. */
-    for (int k = 0; i < 0 && m < 0 && k < n_pends; k++)
+    for (int k = 0; !paired && i < 0 && m < 0 && k < n_pends; k++)
         if (pends[k].bind && pends[k].h == h) pends[k].app_rel = 1;
     /* A map of it in the driver records its lmap later (see struct pend). */
     int pending = 0;
-    for (int k = 0; i < 0 && m < 0 && k < n_pends; k++)
+    for (int k = 0; !paired && i < 0 && m < 0 && k < n_pends; k++)
         if (pends[k].imp < 0 && pends[k].mc < 0 && !pends[k].bind && pends[k].h == h) pending = pends[k].app_rel = 1;
     /* Exported, never mapped: forget it before the handle value is reused;
      * unless a map is in the driver, which gives it its id or forgets it. */
-    for (int j = n_exps - 1; i < 0 && m < 0 && j >= 0; j--)
+    for (int j = n_exps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
         if (!exps[j].id && exps[j].h == h) {
             if (pending) exps[j].rel = 1;
             else { close(exps[j].fd); DEL(exps, j); }
         }
-    for (int j = n_fexps - 1; i < 0 && m < 0 && j >= 0; j--)
+    for (int j = n_fexps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) {
             if (pending) fexps[j].rel = 1;
             else DEL(fexps, j);
         }
-    /* The HOST mark stays (see hostcs): this may be one of several
-     * references (cuMemRetainAllocationHandle), and they are not counted.
-     * Under mu (see "Driver calls under mu"). */
-    CUresult r = REAL(r_release, "cuMemRelease")(h);
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_map: the release of an open retain can make an
+ * allocation "plan" left out eligible, and "release" would copy it. */
+static CUresult w_release(CUmemGenericAllocationHandle h)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_release(h);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -4017,27 +4135,44 @@ static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc 
 static __typeof__(&cuMemRetainAllocationHandle) r_retain;
 
 /* Remember which VA a retained handle came from (see do_export). */
-static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
+static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
 {
-    CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
-    if (r != CUDA_SUCCESS) return r;
-    CUdeviceptr a = (CUdeviceptr)addr, base = a;
+    /* The driver call runs under mu, as w_release's: a reference the
+     * driver has accepted is recorded before a release of the same handle
+     * or the save check (xd_eligible) can run. */
+    __typeof__(r_retain) ret = REAL(r_retain, "cuMemRetainAllocationHandle");  /* before mu, as mem_release */
     pthread_mutex_lock(&mu);
+    CUresult r = ret ? ret(h, addr) : CUDA_ERROR_NOT_FOUND;
+    if (r != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&mu);
+        return r;
+    }
+    CUdeviceptr a = (CUdeviceptr)addr, base = a;
     for (int i = 0; i < n_lmaps; i++)
         if (a >= lmaps[i].va && a < lmaps[i].va + lmaps[i].size) base = lmaps[i].va;
     int i = 0;
     while (i < n_rets && rets[i].h != *h) i++;
     if (i == n_rets) PUSH(rets, ((struct lmap){ .va = base, .h = *h }));
     else rets[i].va = base;
-    int k = 0;
-    while (k < n_retained && retained[k] != *h) k++;
-    if (k == n_retained) PUSH(retained, *h);
+    struct rtn *t = rtn_of(*h);
+    if (!t) PUSH(rtns, ((struct rtn){ *h, 1, 0 }));
+    else t->unproven |= t->open, t->open = 1;
     CUmemGenericAllocationHandle v = app_value(*h);
     /* Retained between a partial load and its retry: *h is already this
      * load's (see xdrop_load_all), not to be translated again. */
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, n_xdrops > 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_map: a retained handle makes the allocation
+ * ineligible for "release" (xd_eligible). */
+static CUresult w_retain(CUmemGenericAllocationHandle *h, void *addr)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_retain(h, addr);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -4122,7 +4257,7 @@ static int ucx_code(void *addr)
  * cuMemAlloc memory: UCX sets CU_POINTER_ATTRIBUTE_SYNC_MEMOPS on it, which
  * cuMem allocations do not support, and UCX frees it when it is released
  * (nvsnap_ucx.c, "release"), so nothing of it is left to save. */
-static CUresult w_alloc_at(CUdeviceptr *dptr, size_t size, void *caller)
+static CUresult alloc_sync(CUdeviceptr *dptr, size_t size, void *caller)
 {
     CUdevice dev;
     if (size < VMM_MIN || ucx_code(caller) || CU(cuCtxGetDevice, &dev) != CUDA_SUCCESS)
@@ -4144,6 +4279,7 @@ static CUresult w_alloc_at(CUdeviceptr *dptr, size_t size, void *caller)
     pthread_mutex_unlock(&mu);
     if ((r = REAL(r_set_access, "cuMemSetAccess")(va, size, a, na)) != CUDA_SUCCESS) goto unmap;
     pthread_mutex_lock(&mu);
+    rtn_new(h);
     PUSH(vallocs, ((struct valloc){ va, size, h, dev, 0, NULL, NULL }));
     pthread_mutex_unlock(&mu);
     start_ctl();  /* "release" must save it (valloc_drop) */
@@ -4155,6 +4291,23 @@ free_va:
     CU(cuMemAddressFree, va, size);
 free_h:
     REAL(r_release, "cuMemRelease")(h);
+    return r;
+}
+
+/* Synchronous allocations wait in the memory gate, as stream-ordered ones
+ * do: from a "quiesce" until "release" or "resume", the GPU memory a
+ * process holds must stay what "plan" measured, or the checkpoint copies
+ * more than the tool approved, after peer nodes voted on it (see
+ * plan_guard in nvsnap-gpu-suspend.c). One already past the gate when
+ * "quiesce" closes it is waited for, bookkeeping included, so "plan" and
+ * "release" see it. UCX's own allocations wait too (they stay cuMemAlloc
+ * memory, see alloc_sync, but are GPU memory all the same). The shim's own
+ * allocations call the driver directly and never wait here. */
+static CUresult w_alloc_at(CUdeviceptr *dptr, size_t size, void *caller)
+{
+    gate_enter(&mgate);
+    CUresult r = alloc_sync(dptr, size, caller);
+    gate_exit(&mgate);
     return r;
 }
 
@@ -4408,6 +4561,7 @@ static CUresult valloc_load(struct valloc *v)
     CUmemGenericAllocationHandle h;
     CUresult r = CU(cuMemCreate, &h, v->size, &p, 0);
     if (r != CUDA_SUCCESS) return r;
+    rtn_new(h);
     CUmemAccessDesc a[MAX_DEV + 1];
     int na = valloc_access(v->dev, a);
     if ((r = REAL(r_map, "cuMemMap")(v->va, v->size, 0, h, 0)) == CUDA_SUCCESS &&
@@ -4441,27 +4595,133 @@ static CUresult valloc_load(struct valloc *v)
 /* lmaps[k] is an allocation the app created, shared or not, mapped once
  * from offset 0 (mu held); the driver maps an allocation only whole
  * (cuMemMap of part of one: NOT_SUPPORTED on 610). One the app shares with
- * nobody and has retained a handle of
- * (cuMemRetainAllocationHandle) is left to the driver: a reference the app
- * still holds would keep the old memory past "release", and handle
- * references are not counted here. */
+ * nobody and holds a reference to besides the one "release" drops (a
+ * handle from cuMemRetainAllocationHandle not released yet) is left to the
+ * driver: that reference would keep the old memory past "release". A
+ * shared one is saved with a retain open (its old backing stays resident).
+ * One with a retain unproven (struct rtn) is left to the driver, shared or
+ * not: the app may hold a handle "load" would not translate. One
+ * whose retained handles were released again is saved: UCX (cuda_copy's
+ * memory type check, cuda_ipc) and NCCL (buffer registration) retain and
+ * release at once, on the KV cache too. */
 /* NULL when lmaps[k] is eligible, else why not (the "left to driver" line's names). */
 static const char *xd_why_not(int k)
 {
     const struct lmap *l = &lmaps[k];
     if (l->off) return "offset";
+    /* Another live mapping of the same allocation (another lmap, or the
+     * cuMemAlloc mapping it aliases through a retained handle) would keep
+     * the backing, and see none of what "load" restores: never dropped. */
     for (int j = 0; j < n_lmaps; j++)
         if (j != k && lmaps[j].h == l->h) return "multi";
     for (int j = 0; j < n_vallocs; j++)
+        if (!vallocs[j].dropped && vallocs[j].h == l->h) return "valloc";
+    for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return "valloc";
-    for (int x = 0; x < n_xregs; x++)
-        if (xregs[x].va == l->va && !xregs[x].h) return NULL;  /* shared */
-    for (int j = 0; j < n_retained; j++)
-        if (retained[j] == l->h) return "retained";
-    return NULL;
+    /* A retain the app may still hold, open or unproven, shared or not:
+     * "load" gives back one reference and translates the values it knows,
+     * so the retained handle would name the old memory, or share the
+     * replacement's one reference with the create handle. Left to the
+     * driver (a peer's re-import of a shared one then fails, never a
+     * wrong copy). */
+    return rtn_held(l->h) ? "retained" : NULL;
 }
 
 static int xd_eligible(int k) { return !xd_why_not(k); }
+
+/* Does "release" free the physical allocation whose driver handle is h
+ * (mu held)? Counted by allocation, never by address: an allocation can be
+ * mapped at several addresses (an alias through a retained handle) and
+ * referenced by several handles. Its backing is freed only when "release"
+ * drops every live mapping of it and every reference to it:
+ *   - mappings: the shim's own cuMemAlloc mapping (valloc) and each of the
+ *     app's mappings of it (lmaps). "release" drops a valloc (valloc_drop)
+ *     and the lmaps it finds eligible (xd_eligible);
+ *   - references: "release" drops the shim's (a valloc's, or an lmap
+ *     "load" re-created: ours) and the app's cuMemCreate one of an eligible
+ *     lmap the app has not released (see xdrop_save_all). References are
+ *     never counted: a retain the app may still hold (rtn_held, also one
+ *     whose release could not be paired with it) keeps the backing.
+ * Anything left, or unsure, keeps the backing resident, so "plan" must not
+ * credit it: at worst memory is left in place, never a wrong copy.
+ * Imports, of the app's own exports too, are not counted: "release"
+ * unmaps and releases every one (do_release) before the allocations. */
+static int release_frees(CUmemGenericAllocationHandle h)
+{
+    int nmap = 0, nmap_dropped = 0;
+    for (int i = 0; i < n_vallocs; i++)
+        if (!vallocs[i].dropped && vallocs[i].h == h) nmap++, nmap_dropped++;
+    for (int k = 0; k < n_lmaps; k++)
+        if (lmaps[k].h == h) nmap++, nmap_dropped += xd_eligible(k);
+    return nmap && nmap == nmap_dropped && !rtn_held(h);
+}
+
+/* "plan": the GPU memory "release" would save and free, without doing it:
+ * each physical allocation it frees (release_frees), counted once, if it
+ * is device memory. The tool subtracts it from what NVML says the process
+ * holds, to tell before any process releases whether the driver
+ * checkpoint will fit in host memory. Second number: what "release"
+ * copies (every allocation it saves, xd_eligible) that no GPU memory it
+ * frees pays for: each HOST_NUMA one, whether a GPU has access now or not
+ * (the app may grant it after "plan"), and each device one whose backing
+ * stays resident (a retained reference: release_frees). Without a store
+ * those copies go to host memory on top of the driver checkpoint, so the
+ * tool adds them (invariants 5, 11: a release must not run out of memory
+ * part way; counted from above, never below).
+ * The allocations are chosen under mu; their properties are read after mu
+ * is dropped, so no driver call is made under it here (the shim's locking
+ * rule, #3990). "plan" follows "quiesce", so the memory gate holds the
+ * app's maps, unmaps, retains, releases, exports and allocations
+ * meanwhile. */
+struct plan_item { CUdeviceptr va; size_t size; int device; int saved; int frees; };
+static void do_plan(char *reply, size_t n)
+{
+    if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
+    struct plan_item *it = calloc((size_t)n_vallocs + 2 * (size_t)n_lmaps + 1, sizeof(*it));
+    if (!it) { pthread_mutex_unlock(&mu); snprintf(reply, n, "err busy (no memory)"); return; }
+    int ni = 0;
+    unsigned long long b = 0, hb = 0;
+    for (int i = 0; i < n_vallocs; i++) {
+        const struct valloc *v = &vallocs[i];
+        if (v->dropped) continue;
+        if (release_frees(v->h)) it[ni++] = (struct plan_item){ v->va, v->size, 1, 0, 1 };  /* device */
+        else hb += v->size;  /* valloc_drop copies it all the same; the app's reference keeps the backing */
+    }
+    for (int k = 0; k < n_lmaps; k++) {
+        const struct lmap *l = &lmaps[k];
+        int seen = 0;  /* each allocation once, by handle */
+        for (int i = 0; !seen && i < n_vallocs; i++) seen = !vallocs[i].dropped && vallocs[i].h == l->h;
+        for (int j = 0; !seen && j < k; j++) seen = lmaps[j].h == l->h;
+        if (!seen && release_frees(l->h)) it[ni++] = (struct plan_item){ l->va, l->size, 0, 0, 1 };
+    }
+    for (int k = 0; k < n_lmaps; k++)  /* what xdrop_save_all copies */
+        if (xd_eligible(k))
+            it[ni++] = (struct plan_item){ lmaps[k].va, lmaps[k].size, 0, 1, release_frees(lmaps[k].h) };
+    pthread_mutex_unlock(&mu);
+    int unknown = 0;
+    for (int i = 0; !unknown && i < ni; i++) {
+        if (!it[i].device) {
+            CUmemGenericAllocationHandle rh;
+            CUmemAllocationProp prop;
+            /* Unknown is not 0: "release" may read it and copy it (busy:
+             * the tool quiesces again, never releases on this plan). */
+            if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)it[i].va) != CUDA_SUCCESS) { unknown = 1; continue; }
+            CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &prop, rh);
+            REAL(r_release, "cuMemRelease")(rh);
+            if (r != CUDA_SUCCESS) { unknown = 1; continue; }
+            int host = prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA;
+            if (it[i].saved) {
+                if (host || (prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE && !it[i].frees)) hb += it[i].size;
+                continue;
+            }
+            if (prop.location.type != CU_MEM_LOCATION_TYPE_DEVICE) continue;
+        }
+        b += it[i].size;
+    }
+    free(it);
+    if (unknown) snprintf(reply, n, "err busy (allocation properties unreadable)");
+    else snprintf(reply, n, "ok plan %llu %llu", b, hb);
+}
 
 /* "release": save and free them (mu held). */
 static CUresult xdrop_save_all(int *nx, size_t *nb)
@@ -4477,7 +4737,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         x.va = l->va;
         x.size = l->size;
         x.old = l->h;
-        x.app_rel = l->app_rel;
+        x.app_rel = l->app_rel;  /* shared memory is saved with an open retain, never an unproven one */
         x.host = l->host;
         CUmemGenericAllocationHandle rh;  /* the app's handle may be released */
         if ((r = CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)l->va)) != CUDA_SUCCESS) break;
@@ -4522,7 +4782,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         /* Drop the app's reference (its handle then stands for the new
          * allocation, see swaps) or ours; one the app released already
          * goes with the unmap. */
-        x.sv.h = (l->ours || !l->app_rel) ? l->h : 0;
+        x.sv.h = (l->ours || !x.app_rel) ? l->h : 0;
         int dev = push_dev_ctx(x.sv.dev);
         if (dev < 0) { r = CUDA_ERROR_INVALID_CONTEXT; break; }
         r = valloc_save(&x.sv);
@@ -4590,6 +4850,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
                 x->numa = -1;
             }
         }
+        if (r == CUDA_SUCCESS) rtn_new(nh);
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
             mapped = 1;
@@ -4844,8 +5105,8 @@ static CUresult w_dev_attr(int *v, CUdevice_attribute a, CUdevice dev)
  * exported as a POSIX fd: a restored process may not use fabric handles,
  * and its peers re-import it as an fd instead (see refetch). */
 
-static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
-                             unsigned long long flags)
+static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
+                           unsigned long long flags)
 {
     if ((p->requestedHandleTypes & CU_MEM_HANDLE_TYPE_FABRIC) && fabric_hidden()) return CUDA_ERROR_NOT_PERMITTED;
     CUmemAllocationProp q = *p;
@@ -4860,12 +5121,22 @@ static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const
     }
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
-    for (int i = n_retained - 1; i >= 0; i--) if (retained[i] == *h) DEL(retained, i);  /* a new allocation */
+    rtn_new(*h);
     host_mark(*h, p->location.type == CU_MEM_LOCATION_TYPE_HOST);
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;
     pthread_mutex_unlock(&mu);
+    return r;
+}
+
+/* In the memory gate, as w_alloc. */
+static CUresult w_mem_create(CUmemGenericAllocationHandle *h, size_t size, const CUmemAllocationProp *p,
+                             unsigned long long flags)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_create(h, size, p, flags);
+    gate_exit(&mgate);
     return r;
 }
 
