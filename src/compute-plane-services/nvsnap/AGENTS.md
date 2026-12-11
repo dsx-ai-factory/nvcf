@@ -159,7 +159,13 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
   reuse the number before the action completes, the check is not enough.
   The shim's own duplicate is no safer: it lives in the same fd table, so
   the application can close it (for example with `close_range`) and reuse
-  its number. So any fd action with an effect that cannot be taken back
+  its number. If the application closes both numbers and reuses them for
+  one new file, `kcmp` matches, but the file is not ours. So the reference
+  that `kcmp` compares against must be one the application could not
+  have closed at any time since the shim took it, for example a copy
+  held outside the application's fd table. If the only reference is in
+  the shared table, identity is not proven: treat the fd as not ours.
+  Any fd action with an effect that cannot be taken back
   (a write, close, `dup2`/`dup3` over a number, `mmap`, an ioctl that
   changes state) runs only while no application thread can run. A check
   made after the action is not protection: the bytes or the close have
