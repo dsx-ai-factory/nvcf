@@ -41,20 +41,25 @@ A change is breaking when an existing install cannot take it as an ordinary
 upgrade. Examples include a one-way data or schema migration, a new major
 version of a pinned chart or service, and a removed or renamed setting.
 
-For a breaking change, compare `VERSION` with the stack's last stable release:
+For a breaking change, compare `VERSION` with the highest major the stack has
+already released or cut. Count both stable tags and release branches: a train
+can be cut before its first stable tag exists, and `main` has already moved
+to that train's next minor by then.
 
 ```bash
 stack=self-managed   # or nvcf-compute-plane, observability
-git fetch --tags origin
-git tag -l "deploy/stacks/$stack/v*" --sort=-v:refname \
-  | grep -E '/v[0-9]+\.[0-9]+\.[0-9]+$' | head -1   # last stable release
-cat "deploy/stacks/$stack/VERSION"                  # next train
+{ git ls-remote --tags --refs origin "deploy/stacks/$stack/v*" \
+    | grep -E '/v[0-9]+\.[0-9]+\.[0-9]+$'
+  git ls-remote --heads origin "release-deploy/stacks/$stack/v*"
+} | sed -E 's|.*/v([0-9]+)\..*|\1|' | sort -n | tail -1   # highest cut major
+cat "deploy/stacks/$stack/VERSION"                       # next train
 ```
 
-- If the major in `VERSION` is already higher than the last release's major,
-  an earlier change already bumped it. Leave `VERSION` alone.
-- Otherwise, set `VERSION` to the next major (`X+1.0.0`, where `X` is the
-  last release's major) in the same pull request.
+- If the major in `VERSION` is higher than the highest cut major, an earlier
+  change already bumped it. Leave `VERSION` alone.
+- Otherwise, set `VERSION` to the next major (`M+1.0.0`, where `M` is the
+  highest cut major) in the same pull request. For example, with a `v2.0`
+  branch cut and `VERSION` at `2.1.0`, set `VERSION` to `3.0.0`.
 
 When you review a breaking stack change, run the same check.
 
