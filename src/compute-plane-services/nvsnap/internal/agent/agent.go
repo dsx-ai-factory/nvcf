@@ -516,7 +516,12 @@ type Agent struct {
 // (internal/redact) before any hook or the formatter sees it: a log field
 // can hold a workload's log, or an error naming a signed URL.
 // (redact_guard_test.go fails when New builds its logger otherwise.)
+//
+// The standard logger redacts too: the package's own logrus calls
+// (logrus.WithField) and the components that fall back to
+// logrus.StandardLogger write the same log.
 func newAgentLogger() *logrus.Logger {
+	redact.Install(logrus.StandardLogger())
 	log := redact.NewLogger()
 	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
 	return log

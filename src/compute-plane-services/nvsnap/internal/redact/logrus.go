@@ -18,14 +18,16 @@ func NewLogger() *logrus.Logger {
 }
 
 // Install makes l redact every entry: its message and every field, errors
-// included. Call it before adding any other hook: hooks run in the order
-// they were added, and every one after it sees the entry redacted.
+// included. Its hook runs first, before every other hook, which sees the
+// entry redacted. Installed again, l still has the one hook.
 func Install(l *logrus.Logger) {
 	hooks := make(logrus.LevelHooks)
 	hooks.Add(hook{})
 	for lvl, hs := range l.ReplaceHooks(hooks) {
 		for _, h := range hs {
-			hooks[lvl] = append(hooks[lvl], h)
+			if _, ok := h.(hook); !ok {
+				hooks[lvl] = append(hooks[lvl], h)
+			}
 		}
 	}
 }
