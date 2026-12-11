@@ -19,6 +19,8 @@ import (
 	"github.com/gorilla/mux"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -88,14 +90,14 @@ func TestHostile_PeerAPIWithholdsWhatTheReaderRefuses(t *testing.T) {
 			a := bundleAgent(t)
 			id := webhook.FallbackCaptureID("k", 0)
 			writeCapture(t, a, id, tc.manifest, tc.files)
-			if code, body := peerGet(a.checkpointManifestHandler, id, ""); code == http.StatusOK && strings.Contains(body, ".netrc") {
-				t.Errorf("manifest request lists the credential: %d %s", code, body)
+			if code, body := peerGet(a.checkpointManifestHandler, id, ""); code != http.StatusNotFound {
+				t.Errorf("manifest request: %d %s, want 404", code, body)
 			}
-			if code, body := peerGet(a.listCheckpointFilesHandler, id, filepath.Dir(filepath.Join(webhook.FallbackCaptureTree, tc.planted))); code == http.StatusOK && strings.Contains(body, ".netrc") {
-				t.Errorf("listing request shows the credential: %d %s", code, body)
+			if code, body := peerGet(a.listCheckpointFilesHandler, id, filepath.Dir(filepath.Join(webhook.FallbackCaptureTree, tc.planted))); code != http.StatusNotFound {
+				t.Errorf("listing request: %d %s, want 404", code, body)
 			}
-			if code, body := peerGet(a.readCheckpointFileHandler, id, filepath.Join(webhook.FallbackCaptureTree, tc.planted)); code == http.StatusOK || strings.Contains(body, "NETRC-SECRET") {
-				t.Errorf("file request serves the credential: %d %q", code, body)
+			if code, body := peerGet(a.readCheckpointFileHandler, id, filepath.Join(webhook.FallbackCaptureTree, tc.planted)); code != http.StatusNotFound || strings.Contains(body, "NETRC-SECRET") {
+				t.Errorf("file request: %d %q, want 404", code, body)
 			}
 			if localCheckpointComplete(a.config.CheckpointDir, id) {
 				t.Error("the capture counts as whole on this node (rails and EnsureLocal serve it)")
@@ -112,6 +114,21 @@ func TestHostile_PeerAPIWithholdsWhatTheReaderRefuses(t *testing.T) {
 	}
 	if code, body := peerGet(a.checkpointManifestHandler, id, ""); code != http.StatusOK || !strings.Contains(body, "cache/torchinductor/k.py") || !strings.Contains(body, webhook.FallbackManifestFile) {
 		t.Errorf("a valid capture's manifest: %d %s", code, body)
+	}
+	if code, body := peerGet(a.listCheckpointFilesHandler, id, filepath.Join(webhook.FallbackCaptureTree, "cache", "torchinductor")); code != http.StatusOK || !strings.Contains(body, "k.py") {
+		t.Errorf("a valid capture's listing: %d %s", code, body)
+	}
+	// A capture whose tree loses a listed file after it was served is no
+	// longer served: the manifest and listing are judged on the tree as
+	// it is at the request, not as it was.
+	if err := os.Remove(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := peerGet(a.checkpointManifestHandler, id, ""); code != http.StatusNotFound {
+		t.Errorf("an incomplete capture's manifest: %d %s, want 404", code, body)
+	}
+	if code, body := peerGet(a.listCheckpointFilesHandler, id, filepath.Join(webhook.FallbackCaptureTree, "cache")); code != http.StatusNotFound {
+		t.Errorf("an incomplete capture's listing: %d %s, want 404", code, body)
 	}
 }
 
@@ -182,16 +199,29 @@ func captureHostile(t *testing.T, pod *corev1.Pod) string {
 func secretsIn(t *testing.T, root string) []string {
 	t.Helper()
 	var found []string
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			found = append(found, p+" (not a regular file)") // a link or device the capture must not hold
 			return nil
 		}
 		b, err := os.ReadFile(p) //nolint:gosec // the test's own temp tree
-		if err == nil && (bytes.Contains(b, []byte("NETRC-SECRET")) || bytes.Contains(b, []byte("TOKEN-SECRET"))) {
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(b, []byte("NETRC-SECRET")) || bytes.Contains(b, []byte("TOKEN-SECRET")) {
 			found = append(found, p)
 		}
 		return nil
 	})
+	if _, serr := os.Lstat(root); err != nil && !errors.Is(serr, fs.ErrNotExist) { // a refused capture has no directory
+		t.Fatalf("cannot inspect %s for credentials: %v", root, err)
+	}
 	return found
 }
 
@@ -224,6 +254,7 @@ func fakeProcs(t *testing.T, pod *corev1.Pod, procs ...[]string) string {
 	addFakeProc(t, root, "2", podCgroup(pod, "sandbox"), []string{"HOME=/opt/nvsnap"})                        // the pause container
 	for i, env := range procs {
 		addFakeProc(t, root, strconv.Itoa(100+i), podCgroup(pod, mainCtr), env)
+		mountCachedir(t, root, strconv.Itoa(100+i), pod)
 	}
 	return root
 }
@@ -524,6 +555,7 @@ func TestHostile_CaptureStopsWhenAProcessGainsCredentialEnv(t *testing.T) {
 	beforeCachedirWalk = func() {
 		addFakeProc(t, procs, "200", "0::/kubepods.slice/kubepods-pod"+strings.ReplaceAll(string(pod.UID), "-", "_")+".slice/cri-containerd-"+mainCtr+".scope\n",
 			[]string{"NETRC=/opt/nvsnap/cache/torchinductor/.netrc"})
+		mountCachedir(t, procs, "200", pod)
 	}
 	a, _ := fallbackAgent(t)
 	ctx := context.Background()
@@ -583,7 +615,9 @@ func TestHostile_CaptureJudgesARestartedContainer(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			pod := hostilePod(t, nil, func(vol string) {
-				plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
+				if tc.refused { // a credential only where the capture must refuse
+					plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
+				}
 			})
 			procs := fakeProcs(t, pod) // the engine's first container is gone
 			addFakeProc(t, procs, "400", podCgroup(pod, restarted), tc.env)
@@ -604,11 +638,14 @@ func TestHostile_CaptureJudgesARestartedContainer(t *testing.T) {
 				t.Fatal(err)
 			}
 			dir := filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1))
-			if found := secretsIn(t, a.config.CheckpointDir); len(found) > 0 && tc.refused {
+			if found := secretsIn(t, a.config.CheckpointDir); len(found) > 0 {
 				t.Errorf("captured a credential: %v", found)
 			}
 			if _, verr := validCachedirCapture(dir); (verr == nil) == tc.refused {
 				t.Errorf("capture valid %v, want refused %v", verr == nil, tc.refused)
+			}
+			if b, err := os.ReadFile(filepath.Join(dir, webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))); !tc.refused && string(b) != "kernel" { //nolint:gosec // test temp
+				t.Errorf("the compile cache was not captured: %q %v", b, err)
 			}
 		})
 	}
@@ -719,5 +756,86 @@ func TestHostile_CaptureJudgesEachContainer(t *testing.T) {
 				t.Errorf("capture valid %v, want refused %v", verr == nil, tc.refused)
 			}
 		})
+	}
+}
+
+// A process is judged by the mounts it really has: a mount of a cachedir
+// subtree the spec does not name (a subPathExpr, say) at the subtree its
+// mountinfo shows, and a path on another filesystem lying over the
+// cachedir as not in it.
+func TestHostile_CaptureJudgesTheMountedSubtree(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	for name, tc := range map[string]struct {
+		mountinfo func(src string) string
+		env       []string
+		lay       func(t *testing.T, vol string)
+		refused   bool
+	}{
+		"a compile-cache subtree, a model path through it": {
+			mountinfo: func(src string) string {
+				return "1 0 8:1 / / rw - overlay overlay rw\n2 1 8:2 " + src + "/cache/torchinductor /x rw - ext4 /dev/sda1 rw\n"
+			},
+			env: []string{"NETRC=/x/model/.netrc"},
+			lay: func(t *testing.T, vol string) {
+				plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/model/.netrc")), hostileNetrc)
+			},
+			refused: true,
+		},
+		"another filesystem over the cache": {
+			mountinfo: func(src string) string {
+				return "1 0 8:1 / / rw - overlay overlay rw\n2 1 8:2 " + src + " /opt/nvsnap rw - ext4 /dev/sda1 rw\n" +
+					"3 2 0:9 / /opt/nvsnap/cache/torchinductor/secrets ro - tmpfs tmpfs ro\n"
+			},
+			env: []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "HF_TOKEN_PATH=/opt/nvsnap/cache/torchinductor/secrets/token"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := hostilePod(t, nil, func(vol string) {
+				if tc.lay != nil {
+					tc.lay(t, vol)
+				}
+			})
+			procs := fakeProcs(t, pod)
+			addFakeProc(t, procs, "100", podCgroup(pod, mainCtr), tc.env)
+			plant(t, filepath.Join(procs, "100", "mountinfo"), tc.mountinfo("/var/lib/kubelet/pods/"+string(pod.UID)+"/volumes/kubernetes.io~empty-dir/"+webhook.CacheDirVolumeName))
+			a, dir, err := runCapture(t, pod)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if found := secretsIn(t, a.config.CheckpointDir); len(found) > 0 {
+				t.Errorf("captured a credential: %v", found)
+			}
+			if _, verr := validCachedirCapture(dir); (verr == nil) == tc.refused {
+				t.Errorf("capture valid %v (%v), want refused %v", verr == nil, verr, tc.refused)
+			}
+		})
+	}
+}
+
+// A pod the API cannot be asked about now is not captured, and the
+// capture is tried again on a later event; a pod that is gone is not.
+func TestHostile_CaptureRetriesWhenThePodCannotBeRead(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	pod := hostilePod(t, nil, func(string) {})
+	fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
+	a, cs := fallbackAgent(t)
+	servePod(t, a, pod)
+	cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API is down")
+	})
+	ctx := context.Background()
+	key := fnKey(t, a)
+	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod)
+	if err == nil || !again {
+		t.Errorf("capture with the API down: err %v, again %v; want an error and again", err, again)
+	}
+	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1))); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("captured with the API down: %v", err)
 	}
 }

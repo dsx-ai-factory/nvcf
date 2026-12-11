@@ -65,23 +65,30 @@ func TestV1CachedirCapture_NoCredentials(t *testing.T) {
 	}
 }
 
-// A capture written before this fix (no format, whole HOME tree) is not
-// served, even though its files are all there.
+// A capture written before this fix (no format) is not served, even when
+// every file it holds is a compile cache the current format allows: the
+// format alone decides.
 func TestV1LegacyCapture_NotServed(t *testing.T) {
-	dir := t.TempDir()
-	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
-	if err := os.MkdirAll(filepath.Join(tree, "cache"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tree, "cache", ".netrc"), []byte("machine hub login u password p"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := json.Marshal(map[string]any{"files": []map[string]any{{"path": "cache/.netrc", "size": 30}}})
-	if err := os.WriteFile(filepath.Join(dir, webhook.FallbackManifestFile), b, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := completeCachedirCapture(dir); err == nil {
-		t.Error("a capture from before the fix, which may hold credentials, is served")
+	for _, format := range []string{"", cachedirFormat} {
+		dir := t.TempDir()
+		tree := filepath.Join(dir, webhook.FallbackCaptureTree)
+		if err := os.MkdirAll(filepath.Join(tree, "cache", "torchinductor"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tree, "cache", "torchinductor", "k.py"), []byte("kernel"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		man := map[string]any{"files": []map[string]any{{"path": "cache/torchinductor/k.py", "size": 6}}}
+		if format != "" {
+			man["format"] = format
+		}
+		b, _ := json.Marshal(man)
+		if err := os.WriteFile(filepath.Join(dir, webhook.FallbackManifestFile), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := completeCachedirCapture(dir); (err == nil) != (format != "") {
+			t.Errorf("format %q: served %v (%v), want served only with the format", format, err == nil, err)
+		}
 	}
 }
 

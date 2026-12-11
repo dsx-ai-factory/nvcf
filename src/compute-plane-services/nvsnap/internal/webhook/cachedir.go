@@ -169,23 +169,30 @@ func cachedirPathSafe(name, rel string) bool {
 // an undefined name included, stays as written.
 func expandEnvRefs(s string, defined map[string]string) string {
 	var b strings.Builder
+	unclosed := false // no ')' after this point: no reference can close
 	for i := 0; i < len(s); i++ {
 		if s[i] != '$' || i+1 == len(s) {
 			b.WriteByte(s[i])
 			continue
 		}
-		switch end := strings.IndexByte(s[i+1:], ')'); {
+		switch {
 		case s[i+1] == '$':
 			b.WriteByte('$')
 			i++
-		case s[i+1] == '(' && end > 0:
-			ref := s[i : i+2+end]
+		case s[i+1] == '(' && !unclosed:
+			end := strings.IndexByte(s[i+2:], ')')
+			if end < 0 {
+				unclosed = true
+				b.WriteByte('$')
+				continue
+			}
+			ref := s[i : i+3+end]
 			if v, ok := defined[ref[2:len(ref)-1]]; ok {
 				b.WriteString(v)
 			} else {
 				b.WriteString(ref)
 			}
-			i += 1 + end
+			i += 2 + end
 		default:
 			b.WriteByte('$')
 		}
@@ -208,14 +215,13 @@ type CachedirDenial struct{ Name, Path string }
 // A value from a reference (valueFrom, envFrom: a Secret, a ConfigMap, a
 // pod field) is not known here and is not judged, nor what refers to it;
 // the capture judges the values the processes run with
-// (CachedirJudge, agent cachedirProcessDenials).
+// (CachedirJudge, agent cachedirDenials).
 func CachedirEnvDenied(pod *corev1.Pod) []CachedirDenial {
 	var out []CachedirDenial
 	cs := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
 	for i := range cs {
 		c := &cs[i]
-		mounts := CachedirMounts(c)
-		if len(mounts) == 0 {
+		if len(CachedirMounts(c)) == 0 {
 			continue
 		}
 		defined := map[string]string{}
@@ -229,7 +235,7 @@ func CachedirEnvDenied(pod *corev1.Pod) []CachedirDenial {
 			defined[e.Name] = v
 			env = append(env, corev1.EnvVar{Name: e.Name, Value: v})
 		}
-		out = append(out, CachedirJudge(mounts, env, expandEnvRefs(c.WorkingDir, defined))...)
+		out = append(out, CachedirJudge(c.VolumeMounts, env, expandEnvRefs(c.WorkingDir, defined))...)
 	}
 	return out
 }
@@ -245,43 +251,76 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 	return mounts
 }
 
-// CachedirJudge is the one rule, at admission and at capture: each env
-// value (a path list split) and the working directory of a container with
-// mounts of the cachedir volume, as set, that lands in the volume other
-// than where cachedirPathSafe allows.
+// CachedirJudge is the one rule, at admission and at capture: the value
+// each env name ends with (a path list, split) and the working directory
+// (one path) of a container, given all of its mounts, that lands in the
+// cachedir volume other than where cachedirPathSafe allows. A path lands
+// on the deepest mount holding it, at that mount's subtree: its subPath,
+// or its subPathExpr expanded from the env as the kubelet expands it. A
+// path on a cachedir mount whose subtree cannot be resolved denies.
 func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string) []CachedirDenial {
-	var out []CachedirDenial
-	judge := func(name, value string) {
-		for _, p := range filepath.SplitList(value) {
-			if rel, ok := inCachedirVolume(mounts, p); ok && !cachedirPathSafe(name, rel) {
-				out = append(out, CachedirDenial{Name: name, Path: rel})
+	final, order := map[string]string{}, []string{}
+	for _, e := range env {
+		if _, ok := final[e.Name]; !ok {
+			order = append(order, e.Name)
+		}
+		final[e.Name] = e.Value
+	}
+	resolved := make([]corev1.VolumeMount, len(mounts))
+	for i, vm := range mounts {
+		resolved[i] = vm
+		if vm.SubPathExpr != "" {
+			resolved[i].SubPath, resolved[i].SubPathExpr = expandEnvRefs(vm.SubPathExpr, final), ""
+			if strings.Contains(resolved[i].SubPath, "$(") {
+				resolved[i].SubPathExpr = vm.SubPathExpr // unresolved
 			}
 		}
 	}
-	for _, e := range env {
-		judge(e.Name, e.Value)
+	var out []CachedirDenial
+	judge := func(name, p string) {
+		rel, in, known := inCachedirVolume(resolved, p)
+		switch {
+		case !known:
+			out = append(out, CachedirDenial{Name: name, Path: "(subtree unresolved)"})
+		case in && !cachedirPathSafe(name, rel):
+			out = append(out, CachedirDenial{Name: name, Path: rel})
+		}
+	}
+	for _, n := range order {
+		for _, p := range filepath.SplitList(final[n]) {
+			judge(n, p)
+		}
 	}
 	judge("workingDir", workingDir)
 	return out
 }
 
-// inCachedirVolume maps p, a path in a container, to its path in the
-// cachedir volume through the deepest of mounts holding it.
-func inCachedirVolume(mounts []corev1.VolumeMount, p string) (string, bool) {
+// inCachedirVolume maps p, an absolute path in a container, to its path
+// in the cachedir volume (slash-separated) when the deepest of mounts
+// holding it, the last of equals, is of the cachedir volume; known is
+// false when that mount's subtree is unresolved.
+func inCachedirVolume(mounts []corev1.VolumeMount, p string) (rel string, in, known bool) {
 	if !filepath.IsAbs(p) {
-		return "", false
+		return "", false, true
 	}
 	p = filepath.Clean(p)
-	best, rel := -1, ""
-	for _, vm := range mounts {
-		mp := filepath.Clean(vm.MountPath)
-		r, err := filepath.Rel(mp, p)
-		if err != nil || r == ".." || strings.HasPrefix(r, "../") || len(mp) <= best {
+	var deepest *corev1.VolumeMount
+	var r string
+	for i := range mounts {
+		mp := filepath.Clean(mounts[i].MountPath)
+		d, err := filepath.Rel(mp, p)
+		if err != nil || d == ".." || strings.HasPrefix(d, "../") || deepest != nil && len(mp) < len(filepath.Clean(deepest.MountPath)) {
 			continue
 		}
-		best, rel = len(mp), filepath.ToSlash(filepath.Join(vm.SubPath, r))
+		deepest, r = &mounts[i], d
 	}
-	return rel, best >= 0
+	switch {
+	case deepest == nil || deepest.Name != cacheDirVolumeName:
+		return "", false, true
+	case deepest.SubPathExpr != "":
+		return "", true, false
+	}
+	return filepath.ToSlash(filepath.Join(deepest.SubPath, r)), true, true
 }
 
 // parseCacheEnvTemplate parses `NAME=value` lines (blank lines and lines
@@ -535,12 +574,21 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 		}
 	}
 
-	envs := m.cacheEnvFor(m.CacheDir+"/cache", m.CacheDir+"/model")
-	// Judged as the pod will run: its env, then the cachedir's, appended.
+	var envs []corev1.EnvVar // what the patch sets: the template less what the pod keeps
+	for _, e := range m.cacheEnvFor(m.CacheDir+"/cache", m.CacheDir+"/model") {
+		if !keep[e.Name] {
+			envs = append(envs, e)
+		}
+	}
+	subdirs := m.cacheDirSubdirMounts(&main)
+	// Judged as the pod will run: its env and mounts, then the patch's.
 	probe := pod.DeepCopy()
 	pc := &probe.Spec.Containers[m.MainContainer]
 	pc.Env = append(pc.Env, envs...)
 	pc.VolumeMounts = append(pc.VolumeMounts, corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir})
+	for _, p := range subdirs {
+		pc.VolumeMounts = append(pc.VolumeMounts, p.Value.(corev1.VolumeMount)) //nolint:forcetypeassert // cacheDirSubdirMounts adds mounts
+	}
 	if denied := CachedirEnvDenied(probe); len(denied) > 0 {
 		names := make([]string, 0, len(denied))
 		for _, d := range denied {
@@ -582,12 +630,9 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 		Value: corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir},
 	})
 	for _, e := range envs {
-		if keep[e.Name] {
-			continue
-		}
 		patches = append(patches, appendEnv(m.MainContainer, e))
 	}
-	patches = append(patches, m.cacheDirSubdirMounts(&main)...)
+	patches = append(patches, subdirs...)
 	return patches
 }
 

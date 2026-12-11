@@ -820,7 +820,9 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.Info("CRIU fallback: the cachedir is still changing; capturing on a later event")
 		return true, err
 	}
-	if denied := c.a.cachedirDenials(ctx, pod); len(denied) > 0 {
+	if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
+		return true, derr
+	} else if len(denied) > 0 {
 		log.WithField("env", denialNames(denied)).Warn("CRIU fallback: the pod points env into the cachedir where a credential may be kept; not capturing it")
 		return false, nil
 	}
@@ -831,7 +833,9 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
 	man, err := c.a.writeCachedirCapture(src, id, func() error {
-		if denied := c.a.cachedirDenials(ctx, pod); len(denied) > 0 {
+		if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
+			return derr
+		} else if len(denied) > 0 {
 			return fmt.Errorf("a process of the pod now points %v into the cachedir; nothing is captured", denialNames(denied))
 		}
 		return nil
@@ -844,7 +848,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, false); endErr != nil {
 			log.WithError(endErr).Warn("CRIU fallback: cannot release the rank")
 		}
-		return errors.Is(err, errCachedirChanged), err
+		return errors.Is(err, errCachedirChanged) || errors.Is(err, errCachedirRetry), err
 	}
 	if c.a.config.CatalogURL != "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -1064,34 +1068,45 @@ func procRootForCachedir() string {
 }
 
 // cachedirDenials judges the pod's cachedir env (webhook.CachedirJudge):
-// as the spec sets it, and as each process of a container mounting the
-// cachedir runs with it, already expanded (Secret, ConfigMap and pod-field
-// values included) with its working directory, against that container's
-// own mounts. Container IDs are read from the API at each call, so a
-// container restarted since the pod was read is placed by its new ID.
-// What cannot be judged denies: the pod unreadable or replaced, a process
-// the agent cannot read, a process of the pod in no container the API
-// names that sees the cachedir (the sandbox does not), and a container
-// mounting the cachedir with a value the spec does not hold (valueFrom,
-// envFrom) and no process seen, an init container that has run included.
-func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) []webhook.CachedirDenial {
+// as the spec sets it, and as each process of the pod that has the
+// cachedir mounted runs with it, already expanded (Secret, ConfigMap and
+// pod-field values included) with its working directory, against the
+// mounts the process really has (its mountinfo: each mount's subtree,
+// subPath and subPathExpr resolved, and what lies over the cachedir).
+// Container IDs are read from the API at each call, so a container
+// restarted since the pod was read is placed by its new ID.
+//
+// What cannot be judged denies: the pod gone or replaced, the cachedir on
+// a medium its mounts cannot be told apart on, a process the agent cannot
+// read, a process of the pod in no container the API names that sees the
+// cachedir (the sandbox does not), and a container mounting the cachedir
+// with a value the spec does not hold (valueFrom, envFrom) and no process
+// seen, an init container that has run included. A pod the API cannot be
+// asked about now is errCachedirRetry: neither judged nor denied.
+func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) ([]webhook.CachedirDenial, error) {
 	out := webhook.CachedirEnvDenied(pod)
-	mounts, unseen := map[string][]corev1.VolumeMount{}, map[string]bool{}
+	unseen := map[string]bool{}
 	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for i := range cs {
 			c := &cs[i]
-			if m := webhook.CachedirMounts(c); len(m) > 0 {
-				mounts[c.Name] = m
+			if len(webhook.CachedirMounts(c)) > 0 {
 				unseen[c.Name] = len(c.EnvFrom) > 0 || slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.ValueFrom != nil })
 			}
 		}
 	}
-	if len(mounts) == 0 {
-		return out
+	if len(unseen) == 0 {
+		return out, nil
+	}
+	vol := slices.IndexFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == webhook.CacheDirVolumeName })
+	if vol < 0 || pod.Spec.Volumes[vol].EmptyDir == nil || pod.Spec.Volumes[vol].EmptyDir.Medium != corev1.StorageMediumDefault {
+		return append(out, webhook.CachedirDenial{Name: "(the cachedir's mounts cannot be told apart)", Path: "."}), nil
 	}
 	live, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
-	if err != nil || live.UID != pod.UID {
-		return append(out, webhook.CachedirDenial{Name: "(the pod's containers unreadable)", Path: "."})
+	switch {
+	case apierrors.IsNotFound(err) || err == nil && live.UID != pod.UID:
+		return append(out, webhook.CachedirDenial{Name: "(the pod is gone or replaced)", Path: "."}), nil
+	case err != nil:
+		return nil, fmt.Errorf("%w: read the pod's containers: %w", errCachedirRetry, err)
 	}
 	ids := map[string]string{} // container id: name
 	sts := slices.Concat(live.Status.InitContainerStatuses, live.Status.ContainerStatuses)
@@ -1103,7 +1118,7 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) []webhook.
 	base := procRootForCachedir()
 	ents, err := os.ReadDir(base)
 	if err != nil {
-		return append(out, webhook.CachedirDenial{Name: "(processes unreadable)", Path: "."})
+		return append(out, webhook.CachedirDenial{Name: "(processes unreadable)", Path: "."}), nil
 	}
 	uid := string(pod.UID)
 	marks := []string{"pod" + uid, "pod" + strings.ReplaceAll(uid, "-", "_")}
@@ -1122,20 +1137,23 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) []webhook.
 				name = n
 			}
 		}
-		if name == "" {
-			if sees, err := seesCachedir(dir, pod); err != nil || sees {
-				out = append(out, webhook.CachedirDenial{Name: "(a process of a container the pod does not name)", Path: "."})
-			}
-			continue // the sandbox
-		}
-		m, ok := mounts[name]
-		if !ok {
-			continue // a container without the cachedir
+		mounts, sees, err := processMounts(dir, uid)
+		switch {
+		case ended(err):
+			continue
+		case err != nil:
+			out = append(out, webhook.CachedirDenial{Name: "(a process of the pod unreadable)", Path: "."})
+			continue
+		case !sees:
+			continue // the sandbox, or a container without the cachedir
+		case name == "":
+			out = append(out, webhook.CachedirDenial{Name: "(a process of a container the pod does not name)", Path: "."})
+			continue
 		}
 		environ, eerr := os.ReadFile(filepath.Join(dir, "environ")) //nolint:gosec // a /proc entry of the node
 		cwd, cerr := os.Readlink(filepath.Join(dir, "cwd"))
-		if errors.Is(eerr, fs.ErrNotExist) || errors.Is(cerr, fs.ErrNotExist) || errors.Is(eerr, syscall.ESRCH) || errors.Is(cerr, syscall.ESRCH) {
-			continue // ended
+		if ended(eerr) || ended(cerr) {
+			continue
 		}
 		if eerr != nil || cerr != nil {
 			out = append(out, webhook.CachedirDenial{Name: "(a process of " + name + " unreadable)", Path: "."})
@@ -1148,37 +1166,45 @@ func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) []webhook.
 			}
 		}
 		unseen[name] = false
-		out = append(out, webhook.CachedirJudge(m, env, cwd)...)
+		out = append(out, webhook.CachedirJudge(mounts, env, cwd)...)
 	}
 	for name, u := range unseen {
 		if u {
 			out = append(out, webhook.CachedirDenial{Name: "(" + name + ": env from references, no process seen)", Path: "."})
 		}
 	}
-	return out
+	return out, nil
 }
 
-// seesCachedir reports whether the process at dir (a /proc entry) has
-// pod's cachedir mounted: a mount whose source is the volume's directory,
-// or one under it (a subPath). A volume whose mounts cannot be told apart
-// (an emptyDir not on the node's disk) is seen by every process; a process
-// that has ended sees nothing.
-func seesCachedir(dir string, pod *corev1.Pod) (bool, error) {
-	vol := slices.IndexFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == webhook.CacheDirVolumeName })
-	if vol < 0 || pod.Spec.Volumes[vol].EmptyDir == nil || pod.Spec.Volumes[vol].EmptyDir.Medium != corev1.StorageMediumDefault {
-		return true, nil
-	}
+// errCachedirRetry is a judgment that could not be made now (the API did
+// not answer): the capture is not kept, and is tried on a later event.
+var errCachedirRetry = errors.New("cannot judge the cachedir now")
+
+// ended reports an error reading a /proc entry of a process that is gone.
+func ended(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+// processMounts returns the mounts of the process at dir (a /proc entry),
+// from its mountinfo, as the container sees them: a mount of the cachedir
+// of the pod with uid (its source the volume's directory or one under it)
+// as the cachedir volume at its subtree, and every other mount as another
+// volume, so the deepest mount holding a path decides where it lands.
+// sees reports a mount of the cachedir.
+func processMounts(dir, uid string) (mounts []corev1.VolumeMount, sees bool, err error) {
 	b, err := os.ReadFile(filepath.Join(dir, "mountinfo")) //nolint:gosec // a /proc entry of the node
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-		return false, nil
-	}
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	want := "/" + string(pod.UID) + "/volumes/kubernetes.io~empty-dir/" + webhook.CacheDirVolumeName
-	return slices.ContainsFunc(parseMountinfo(string(b)), func(e mountinfoEntry) bool {
-		return strings.HasSuffix(e.Root, want) || strings.Contains(e.Root, want+"/")
-	}), nil
+	want := "/" + uid + "/volumes/kubernetes.io~empty-dir/" + webhook.CacheDirVolumeName
+	for _, e := range parseMountinfo(string(b)) {
+		vm := corev1.VolumeMount{Name: "(other)", MountPath: e.MountPoint}
+		if _, sub, ok := strings.Cut(e.Root+"/", want+"/"); ok {
+			vm.Name, vm.SubPath, sees = webhook.CacheDirVolumeName, strings.TrimSuffix(sub, "/"), true
+		}
+		mounts = append(mounts, vm)
+	}
+	return mounts, sees, nil
 }
 
 // denialNames are the env names of denied, never their values.
@@ -1424,7 +1450,9 @@ type cachedirServeSet struct {
 // (validCachedirCapture), which is not served at all. Of a valid one, it
 // is the manifest, the files it lists and the directories on the way to
 // them. cachedir is false for a checkpoint that is not a cachedir capture.
-func (a *Agent) cachedirServed(id string) (serves func(rel string, dir bool) bool, cachedir bool) {
+// The set is kept by the manifest's identity; fresh judges the tree again
+// (a listed file removed without a new manifest is seen only so).
+func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, dir bool) bool, cachedir bool) {
 	if !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
 		return nil, false
 	}
@@ -1434,7 +1462,7 @@ func (a *Agent) cachedirServed(id string) (serves func(rel string, dir bool) boo
 		return nil, true
 	}
 	set, ok := cachedirServeSets.Load(dir)
-	if s, _ := set.(cachedirServeSet); !ok || s.manifest != inodeOf(fi) || !s.mtime.Equal(fi.ModTime()) {
+	if s, _ := set.(cachedirServeSet); fresh || !ok || s.manifest != inodeOf(fi) || !s.mtime.Equal(fi.ModTime()) {
 		man, err := validCachedirCapture(dir)
 		if err != nil {
 			cachedirServeSets.Delete(dir)

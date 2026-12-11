@@ -1,7 +1,11 @@
 package webhook
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 )
@@ -49,5 +53,109 @@ func TestHostile_AdmissionExpandsEnvBeforeJudging(t *testing.T) {
 				t.Errorf("cachedir injected %v, want %v", p != nil, tc.inject)
 			}
 		})
+	}
+}
+
+// Admission judges each path where it really lands: the deepest of all of
+// the container's mounts decides (a claim over part of the cachedir is
+// not the cachedir), the working directory is one path, and only the
+// value each name ends with is judged, including what an earlier value
+// gave a later reference.
+func TestHostile_AdmissionJudgesWhereEachPathLands(t *testing.T) {
+	claim := corev1.Volume{Name: "own", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "c"}}}
+	for name, tc := range map[string]struct {
+		env    []corev1.EnvVar
+		dir    string
+		mount  string // the pod's own claim, mounted here
+		inject bool
+	}{
+		"a claim over the cache holds the path": {env: []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/token"}}, mount: "/opt/nvsnap/cache", inject: true},
+		"the cache under the claim's sibling":   {env: []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/token"}}, mount: "/opt/nvsnap/other"},
+		"a working directory with a colon":      {dir: "/tmp/a:/opt/nvsnap/cache", inject: true},
+		"a value the template replaces":         {env: []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/nvsnap/cache/hf"}}, inject: true},
+		"a reference to a replaced value": {env: []corev1.EnvVar{{Name: "X", Value: "/opt/nvsnap/cache/hf"},
+			{Name: "NETRC", Value: "$(X)/.netrc"}, {Name: "X", Value: "/tmp"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &Mutator{CacheDir: "/opt/nvsnap", MainContainer: 0}
+			pod := cacheDirPod()
+			pod.Spec.Containers[0].Env = tc.env
+			pod.Spec.Containers[0].WorkingDir = tc.dir
+			if tc.mount != "" {
+				pod.Spec.Volumes = []corev1.Volume{claim}
+				pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "own", MountPath: tc.mount}}
+			}
+			if p := m.cacheDirCapturePatches(pod); (p != nil) != tc.inject {
+				t.Errorf("cachedir injected %v, want %v", p != nil, tc.inject)
+			}
+		})
+	}
+}
+
+// The probe admission judges is the env the patch sets: a variable the
+// workload keeps (its model path on its own claim) is not the template's
+// in the probe either, so a later template entry referring to it expands
+// as it will in the pod.
+func TestHostile_AdmissionProbeKeepsWhatThePatchKeeps(t *testing.T) {
+	tmpl := filepath.Join(t.TempDir(), "env")
+	if err := os.WriteFile(tmpl, []byte("HF_HOME={model}\nMODEL_INDEX=$(HF_HOME)2\nTORCHINDUCTOR_CACHE_DIR={cache}/torchinductor\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := &Mutator{CacheDir: "/opt/nvsnap", MainContainer: 0, CacheEnvFile: tmpl}
+	pod := cacheDirPod()
+	pod.Spec.Volumes = []corev1.Volume{{Name: "models", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "m"}}}}
+	main := &pod.Spec.Containers[0]
+	main.VolumeMounts = []corev1.VolumeMount{{Name: "models", MountPath: "/opt/models"}}
+	main.Env = []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/models"}}
+	keep := m.ownModelEnv(pod, main)
+	if !keep["HF_HOME"] {
+		t.Fatalf("HF_HOME on the claim not kept: %v", keep)
+	}
+	if p := m.cacheDirPatchesKeeping(pod, keep); p == nil {
+		t.Error("refused the cachedir for a value the pod will not have (MODEL_INDEX=/opt/nvsnap/model2)")
+	}
+}
+
+// A mount whose subtree comes from the env (subPathExpr) is judged at the
+// subtree the env gives it, and a subtree that cannot be resolved denies.
+func TestHostile_JudgeResolvesSubPathExpr(t *testing.T) {
+	at := func(expr string) []corev1.VolumeMount {
+		return []corev1.VolumeMount{{Name: cacheDirVolumeName, MountPath: "/x", SubPathExpr: expr}}
+	}
+	for name, tc := range map[string]struct {
+		mounts []corev1.VolumeMount
+		env    []corev1.EnvVar
+		denied bool
+	}{
+		"model path through a compile-cache subtree": {mounts: at("$(S)"),
+			env: []corev1.EnvVar{{Name: "S", Value: "cache/torchinductor"}, {Name: "NETRC", Value: "/x/model/.netrc"}}, denied: true},
+		"compile cache through its subtree": {mounts: at("$(S)"),
+			env: []corev1.EnvVar{{Name: "S", Value: "cache"}, {Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/x/torchinductor"}}},
+		"subtree from a value not known": {mounts: at("$(S)"),
+			env: []corev1.EnvVar{{Name: "HF_HOME", Value: "/x/hub"}}, denied: true},
+		"model through its subtree": {mounts: at("model/$(S)"),
+			env: []corev1.EnvVar{{Name: "S", Value: "a"}, {Name: "HF_HOME", Value: "/x/hub"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := CachedirJudge(tc.mounts, tc.env, ""); (len(got) > 0) != tc.denied {
+				t.Errorf("denials %v, want denied %v", got, tc.denied)
+			}
+		})
+	}
+}
+
+// Expanding a value is linear in its length: escaped dollars with no
+// closing parenthesis do not rescan the rest of the value.
+func TestHostile_ExpandEnvRefsIsLinear(t *testing.T) {
+	s := strings.Repeat("$$", 1<<20) + "$(A"
+	done := make(chan string, 1)
+	go func() { done <- expandEnvRefs(s, map[string]string{"A": "a"}) }()
+	select {
+	case got := <-done:
+		if want := strings.Repeat("$", 1<<20) + "$(A"; got != want {
+			t.Errorf("expanded to %d bytes, want %d", len(got), len(want))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expanding 2 MiB of escaped dollars took over 5s")
 	}
 }
