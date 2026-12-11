@@ -993,10 +993,12 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 	if err != nil {
 		return
 	}
-	if sess != nil && sess.State == nscapture.SessionCold && sess.Record == key {
-		// Its verify restore ended cold (or the sweep flipped its expired
-		// session cold and the record write failed): failed as such,
-		// each sweep until written (coldVerifyFailed checks the capture).
+	started, _ := time.Parse(time.RFC3339, d["startedAt"])
+	if sess != nil && sess.State == nscapture.SessionCold && sess.Record == key && !sess.CreatedAt.Before(started) {
+		// Its own verify restore ended cold (or the sweep flipped its
+		// expired session cold and the record write failed): failed as
+		// such, each sweep until written. An older capture's cold session
+		// is not its own: that is the orphan case below.
 		n.resolveColdVerify(ctx, key, d["sourceNamespace"], log)
 		return
 	}
@@ -1007,7 +1009,6 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 	if verifyOrphaned(d, key, sess, expired, now) == "" {
 		return
 	}
-	started, _ := time.Parse(time.RFC3339, d["startedAt"])
 	if expired != "" && sess.Record == key && !sess.CreatedAt.Before(started) && d[groupRestoredPodsKey] == "" &&
 		(sess.State == nscapture.SessionPending || sess.State == nscapture.SessionRestoring) {
 		// Its own session expired: fenced on the session as it is at the

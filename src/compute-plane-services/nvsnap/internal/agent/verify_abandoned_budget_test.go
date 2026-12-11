@@ -1196,6 +1196,16 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 				panic(err)
 			}
 		}, "", criuGroupStateRestoreFailed},
+		{"an older capture's cold session", old, func(b *abandonBed, key string) {
+			b.n.sessions.Now = func() time.Time { return old.Add(-time.Hour) }
+			defer func() { b.n.sessions.Now = nil }()
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.FlipCold(context.Background(), "sr-a", "an older capture's restore ended cold"); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateRestoreFailed},
 		{"restored pods unrecorded and end failed", old, func(b *abandonBed, key string) {
 			ctx := context.Background()
 			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
