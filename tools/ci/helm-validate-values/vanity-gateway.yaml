@@ -10,11 +10,14 @@ vanityGateway:
     v2config:
       openai:
         host: api.example.com
+        # A non-route key under openai, so the schema keeps accepting it.
+        modelDiscoveryFormat: minimal
         chatCompletions:
           meta_llama-3_3-70b:
             modelName: meta/llama-3.3-70b
             functionID: 00000000-0000-0000-0000-000000000001
             functionType: LLM
+            overrideName: meta/llama-3.3-70b
             customHeaders:
               X-Provider-Feature: enabled
         decisions:

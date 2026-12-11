@@ -42,25 +42,29 @@ Use the resulting key as `Authorization: Bearer <key>` when calling ICMS.
 ICMS caches successful key evaluations for one minute. If API Keys is
 unavailable, it can reuse a previously validated result for the same key for
 up to 60 minutes. Rejected keys are not cached. Revocations can therefore take
-up to one minute to take effect during normal operation and up to 60 minutes
-during an API Keys outage.
+up to one minute to take effect during normal operation and up to 60 minutes,
+plus the one-minute cache, during an API Keys outage.
+
+Set `icms.api-keys.outage-fallback-max-age` (for example `10m`) to shorten the
+outage window. It defaults to `60m`.
 
 ## Permissions
 
 ICMS maps policy scopes to `apikey:<scope>` authorities. Controllers check
-the matching authority. Existing service-level validation also applies to
-API-key callers. ICMS does not impose new API-key-only account or resource
-checks on these routes.
+the matching authority. Account cluster-management routes also require the
+path account to match the key's evaluated `ncaId`. Existing service-level
+validation also applies to API-key callers. Other routes retain their existing
+account and resource behavior.
 
-| ICMS operation | Scopes | Existing identity behavior |
+| ICMS operation | Scopes | Identity behavior |
 | --- | --- | --- |
 | Account GPU, region, cluster name, attribute, and instance-type queries | Matching `gpu_listing`, `regions_listing`, `clusters_listing`, `attributes_listing`, or `instance_types` | Uses the path account |
 | Account availability and GPU usage | `gpu-usage` or `spot-gpu-usage` | Uses the path account and optional deployment |
 | Cluster-group listing | `cluster_listing` | Uses the path account |
-| Create a cluster | `cluster-management` | Uses the path account |
-| List clusters | `read:cluster-management` or `cluster-management` | Uses the path account |
-| Read a cluster | `read:cluster-management` or `cluster-management` | Uses the path account and cluster |
-| Update or delete a cluster | `cluster-management` | Uses the path account and cluster |
+| Create a cluster | `cluster-management` | Requires the path account to match the key's `ncaId` |
+| List clusters and versions | `read:cluster-management` or `cluster-management` | Requires the path account to match the key's `ncaId` |
+| Read a cluster | `read:cluster-management` or `cluster-management` | Requires the path account to match the key's `ncaId` |
+| Update or delete a cluster | `cluster-management` | Requires the path account to match the key's `ncaId` |
 | Create an instance request | `instance-request` | Customer is the key's `ownerId` |
 | Read or terminate instances under a workload | `instance-request` | Uses the path account and workload |
 | Terminate one instance by ID | `instance-request` | Uses the path account and instance |

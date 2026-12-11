@@ -8,6 +8,7 @@ Run from the repository root:
 
 ```sh
 sh infra/openbao/scripts/test-semver.sh
+sh infra/openbao/tests/verify-openbao-test.sh
 sh infra/openbao/scripts/test-runtime-packages.sh
 sh infra/openbao/tests/verify-runtime-ca-test.sh
 python3 -B -m unittest discover -s infra/openbao/tests
@@ -27,7 +28,10 @@ rebuilding the old source changes the stored catalog digest. Compare the
 legacy plugin executable hash with the published image before claiming catalog
 compatibility. Keep chart configuration and migration defaults aligned with
 the image. Bump the target catalog version when changing its source or build
-inputs.
+inputs. When the bumped target was already published, move it to
+`JWT_PLUGIN_PREVIOUS_VERSION` and pin `JWT_PREVIOUS_IMAGE` to the digest of
+the image that published it. Compare previous plugin bytes with
+`PREVIOUS_IMAGE` in `scripts/test-runtime-packages.sh`.
 
 The live lifecycle BDD uses `tests/Dockerfile` and
 `tests/bdd/features/openbao-jwt-plugin-lifecycle.feature`. See

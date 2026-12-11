@@ -19,6 +19,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +43,123 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAPIKeyValidationPropagatesIssuerTransportFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		validate func(*client.Config, string) error
+	}{
+		{name: "function", validate: validateAPIKey},
+		{name: "task", validate: validateNVCTAPIKey},
+		{name: "event ledger", validate: validateEventLedgerAPIKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/v1/introspect", r.URL.Path)
+				connection, _, err := w.(http.Hijacker).Hijack()
+				if !assert.NoError(t, err) {
+					return
+				}
+				_ = connection.Close()
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("api_keys_service_url", server.URL)
+			t.Setenv("api_keys_host", "")
+			err := tc.validate(&client.Config{}, "nvapi-fixture")
+			require.ErrorContains(t, err, "API key validation failed")
+			assert.ErrorIs(t, err, io.EOF)
+			assert.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
+func TestEventLedgerAPIKeyValidationRejectsForbiddenAudience(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		assert.Equal(t, "/v1/introspect", r.URL.Path)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("api_keys_service_url", server.URL)
+	t.Setenv("api_keys_host", "")
+	require.ErrorContains(t, validateEventLedgerAPIKey(&client.Config{}, "nvapi-fixture"), "not allowed")
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+func TestDeleteAllAPIKeysContinuesAfterIndividualFailure(t *testing.T) {
+	var paths []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/first") {
+			http.Error(w, "fixture delete denied", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	c := apikeys.NewClient(&apikeys.Config{ServiceURL: server.URL, JWTToken: "fixture-admin-token"})
+	count := deleteAllKeys(context.Background(), c, []apikeys.APIKey{{ID: "first"}, {ID: "second"}}, "fixture")
+	assert.Equal(t, 1, count)
+	mu.Lock()
+	actual := append([]string(nil), paths...)
+	mu.Unlock()
+	assert.Equal(t, []string{"DELETE /v1/keys/first", "DELETE /v1/keys/second"}, actual)
+}
+
+func TestGeneratedScopedKeysSurviveStatePersistenceProblems(t *testing.T) {
+	for _, service := range []string{"task", "event-ledger"} {
+		for _, mode := range []string{"corrupt existing state", "blocked save"} {
+			t.Run(service+"/"+mode, func(t *testing.T) {
+				var calls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "/v1/keys", r.URL.Path)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, `{"value":"nvapi-fixture-generated"}`)
+				}))
+				t.Cleanup(server.Close)
+				isolateViperConfig(t)
+				configureAdminTest(t, "http://control.example.invalid")
+				resetApikeyFlags(t)
+				oldJSON := jsonOutput
+				jsonOutput = false
+				t.Cleanup(func() { jsonOutput = oldJSON })
+				t.Setenv("api_keys_service_url", server.URL)
+				t.Setenv("api_keys_host", "")
+				t.Setenv("API_KEYS_OWNER_ID", "fixture-owner")
+				apikeyFor, apikeyExpiresIn, apikeyValidate, apikeyScopes = service, "1h", false, nil
+				require.NoError(t, SaveStateForCurrentCommand())
+				files, err := filepath.Glob(filepath.Join(os.Getenv("HOME"), ".nvcf-cli*.state"))
+				require.NoError(t, err)
+				require.Len(t, files, 1)
+				if mode == "blocked save" {
+					require.NoError(t, os.Mkdir(files[0]+".tmp", 0o700))
+				} else {
+					require.NoError(t, os.WriteFile(files[0], []byte("{"), 0o600))
+				}
+				var runErr error
+				output := captureStdout(t, func() { runErr = runAPIKeyGenerate(nil, nil) })
+				require.NoError(t, runErr)
+				assert.Contains(t, output, "nvapi-fixture-generated")
+				if service == "task" {
+					assert.Equal(t, "nvapi-fixture-generated", GetCurrentState().NVCTAPIKey)
+				} else {
+					assert.Equal(t, "nvapi-fixture-generated", GetCurrentState().EventLedgerAPIKey)
+				}
+				assert.Equal(t, int32(1), calls.Load())
+			})
+		}
+	}
+}
 
 // --- parseExtendedDuration ---------------------------------------------------
 
@@ -68,6 +188,24 @@ func TestParseExtendedDuration(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestParseExtendedDurationInvalidDayAndWeekNumbers(t *testing.T) {
+	cases := []struct {
+		input       string
+		wantContext string
+	}{
+		{input: "xd", wantContext: "invalid number of days"},
+		{input: "xw", wantContext: "invalid number of weeks"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.input, func(t *testing.T) {
+			_, err := parseExtendedDuration(tc.input)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantContext)
 		})
 	}
 }
@@ -257,6 +395,44 @@ func TestApikeyGenerate_BothKeys(t *testing.T) {
 	require.Len(t, *issuers, 3, "expected three key generation calls (function + task + event-ledger)")
 	assert.Contains(t, *issuers, "nvcf-api", "should generate function key via NVCF issuer")
 	assert.Contains(t, *issuers, "nvct-api", "should generate task key via NVCT issuer")
+}
+
+func TestApikeyGenerate_IssuerErrors(t *testing.T) {
+	cases := []struct {
+		name          string
+		service       string
+		issuer        string
+		wrapper       string
+	}{
+		{name: "function", service: "function", issuer: "nvcf-api", wrapper: "failed to generate function API key"},
+		{name: "task", service: "task", issuer: "nvct-api", wrapper: "failed to generate task API key"},
+		{name: "event ledger", service: "event-ledger", issuer: "nvcf-api", wrapper: "failed to generate Event Ledger API key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetApikeyFlags(t)
+			var issuers []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/keys" {
+					issuers = append(issuers, r.Header.Get("Key-Issuer-Service"))
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(srv.Close)
+			configureApikeyTest(t, srv.URL)
+
+			apikeyFor = tc.service
+			apikeyExpiresIn = "1h"
+
+			err := runAPIKeyGenerate(nil, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wrapper)
+			require.Len(t, issuers, 1, "expected exactly one key generation request")
+			assert.Equal(t, tc.issuer, issuers[0])
+		})
+	}
 }
 
 // --- list / delete / clear-all cover NVCT task keys (NVBug 6417533) -----------
@@ -812,6 +988,86 @@ func captureGenerateJSON(t *testing.T) map[string]interface{} {
 	return out
 }
 
+func TestApikeyGenerate_EmptyKeyAndValidationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		service string
+		wantErr string
+	}{
+		{service: "function", wantErr: "API key value not found in response"},
+		{service: "task", wantErr: "API key value not found in response"},
+		{service: "event-ledger", wantErr: "API key value not found in response"},
+	} {
+		t.Run("empty_"+tc.service, func(t *testing.T) {
+			resetApikeyFlags(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/keys" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"value":""}`))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(srv.Close)
+			configureApikeyTest(t, srv.URL)
+			apikeyFor = tc.service
+			apikeyExpiresIn = "1h"
+
+			err := runAPIKeyGenerate(nil, nil)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+
+	t.Run("validation_failure_is_reported_in_json", func(t *testing.T) {
+		resetApikeyFlags(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/keys":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"value":"nvapi-generated-key"}`))
+			case "/v1/introspect":
+				w.WriteHeader(http.StatusForbidden)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		configureApikeyTest(t, srv.URL)
+		apikeyFor = "function"
+		apikeyExpiresIn = "1h"
+		apikeyValidate = true
+
+		oldJSONOutput := jsonOutput
+		oldStdout := os.Stdout
+		jsonOutput = true
+		logging.SetJSONOutput(true)
+		t.Cleanup(func() {
+			jsonOutput = oldJSONOutput
+			logging.SetJSONOutput(false)
+			os.Stdout = oldStdout
+		})
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		os.Stdout = w
+		require.NoError(t, runAPIKeyGenerate(nil, nil))
+		require.NoError(t, w.Close())
+		os.Stdout = oldStdout
+		var output bytes.Buffer
+		_, err = io.Copy(&output, r)
+		require.NoError(t, err)
+
+		var result map[string]interface{}
+		require.NoError(t, json.Unmarshal(output.Bytes(), &result))
+		keys := result["keys"].([]interface{})
+		require.Len(t, keys, 1)
+		key := keys[0].(map[string]interface{})
+		assert.Equal(t, false, key["validated"])
+		assert.Contains(t, key["validationError"], "not allowed")
+	})
+}
+
 // captureListJSON runs runListAPIKeys in JSON mode and returns the parsed
 // stdout object.
 func captureListJSON(t *testing.T) map[string]interface{} {
@@ -952,4 +1208,376 @@ func TestApikeyShow_ListsAllSavedKeys(t *testing.T) {
 		got[k.Service] = k.APIKey
 	}
 	assert.Equal(t, map[string]string{"function": "nvapi-fn", "task": "nvapi-task", "event-ledger": "nvapi-el"}, got)
+}
+
+func TestApikeyShowAndClearBranches(t *testing.T) {
+	resetApikeyFlags(t)
+	srv, _, _ := fakeAPIKeysServer(t)
+	configureApikeyTest(t, srv.URL)
+
+	oldJSONOutput, oldStdout := jsonOutput, os.Stdout
+	t.Cleanup(func() {
+		jsonOutput = oldJSONOutput
+		os.Stdout = oldStdout
+		clearForce = false
+	})
+
+	cases := []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "display expiration states", run: func(t *testing.T) {
+		jsonOutput = false
+		past := time.Now().Add(-time.Hour).Truncate(time.Second)
+		future := time.Now().Add(time.Hour).Truncate(time.Second)
+		sm := GetStateManagerForCurrentCommand()
+		sm.SetTokens("admin-token", "function-key", time.Time{}, time.Time{})
+		sm.SetNVCTAPIKey("task-key", past)
+		sm.SetEventLedgerAPIKey("event-ledger-key", future)
+		require.NoError(t, SaveStateForCurrentCommand())
+
+		reader, writer, err := os.Pipe()
+		require.NoError(t, err)
+		os.Stdout = writer
+		runErr := runShowAPIKey(nil, nil)
+		require.NoError(t, writer.Close())
+		os.Stdout = oldStdout
+		require.NoError(t, runErr)
+		var output bytes.Buffer
+		_, err = io.Copy(&output, reader)
+		require.NoError(t, err)
+		text := output.String()
+		assert.Contains(t, text, "function key: function-key")
+		assert.Contains(t, text, "task key: task-key")
+		assert.Contains(t, text, "event-ledger key: event-ledger-key")
+		assert.Contains(t, text, "(EXPIRED)")
+		assert.Contains(t, text, future.Format("2006-01-02 15:04:05 MST"))
+		assert.NotContains(t, text, "function-key\n  Expires:")
+		}},
+
+		{name: "empty state JSON", run: func(t *testing.T) {
+		jsonOutput = true
+		sm := GetStateManagerForCurrentCommand()
+		sm.SetTokens("admin-token", "", time.Time{}, time.Time{})
+		sm.ClearNVCTAPIKey()
+		sm.ClearEventLedgerAPIKey()
+		require.NoError(t, SaveStateForCurrentCommand())
+
+		reader, writer, err := os.Pipe()
+		require.NoError(t, err)
+		os.Stdout = writer
+		runErr := runShowAPIKey(nil, nil)
+		require.NoError(t, writer.Close())
+		os.Stdout = oldStdout
+		require.NoError(t, runErr)
+		var output bytes.Buffer
+		_, err = io.Copy(&output, reader)
+		require.NoError(t, err)
+		var result map[string]interface{}
+		require.NoError(t, json.Unmarshal(output.Bytes(), &result))
+		assert.Equal(t, false, result["hasKey"])
+		}},
+
+		{name: "cancel clear", run: func(t *testing.T) {
+		jsonOutput = false
+		clearForce = false
+		seedSavedAPIKeys(t)
+		oldStdin := os.Stdin
+		input, err := os.CreateTemp(t.TempDir(), "confirmation")
+		require.NoError(t, err)
+		_, err = input.WriteString("n\n")
+		require.NoError(t, err)
+		_, err = input.Seek(0, 0)
+		require.NoError(t, err)
+		os.Stdin = input
+		t.Cleanup(func() {
+			os.Stdin = oldStdin
+			_ = input.Close()
+		})
+
+		require.NoError(t, runClearAPIKey(nil, nil))
+		st := GetCurrentState()
+		assert.Equal(t, "nvapi-fn", st.APIKey)
+		assert.Equal(t, "nvapi-task", st.NVCTAPIKey)
+		assert.Equal(t, "nvapi-el", st.EventLedgerAPIKey)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, tc.run)
+	}
+}
+
+func TestGetConfigValueWithDefaultPriority(t *testing.T) {
+	const key = "NVCF_CLI_TEST_CONFIG_PRIORITY"
+
+	t.Cleanup(func() { viper.Reset() })
+
+	cases := []struct {
+		name         string
+		envValue     string
+		viperValue   string
+		setViper     bool
+		defaultValue string
+		want         string
+	}{
+		{
+			name:         "environment wins",
+			envValue:     "environment-value",
+			viperValue:   "viper-value",
+			setViper:     true,
+			defaultValue: "default-value",
+			want:         "environment-value",
+		},
+		{
+			name:         "empty environment uses Viper",
+			envValue:     "",
+			viperValue:   "viper-value",
+			setViper:     true,
+			defaultValue: "default-value",
+			want:         "viper-value",
+		},
+		{
+			name:         "default when unset",
+			envValue:     "",
+			defaultValue: "default-value",
+			want:         "default-value",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Setenv(key, tc.envValue)
+			if tc.setViper {
+				viper.Set(key, tc.viperValue)
+			}
+
+			assert.Equal(t, tc.want, getConfigValueWithDefault(key, tc.defaultValue))
+		})
+	}
+}
+
+func TestApikeyList_IssuerErrors(t *testing.T) {
+	cases := []struct {
+		name        string
+		serviceID   string
+		wantError   string
+		wantLookups []string
+	}{
+		{
+			name:        "function",
+			serviceID:   "nvcf-test-service-id",
+			wantError:   "failed to list function API keys",
+			wantLookups: []string{"nvcf-test-service-id"},
+		},
+		{
+			name:        "task",
+			serviceID:   "nvct-test-service-id",
+			wantError:   "failed to list task API keys",
+			wantLookups: []string{"nvcf-test-service-id", "nvct-test-service-id"},
+		},
+		{
+			name:        "event ledger",
+			serviceID:   "event-ledger-test-service-id",
+			wantError:   "failed to list Event Ledger API keys",
+			wantLookups: []string{"nvcf-test-service-id", "nvct-test-service-id", "event-ledger-test-service-id"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var lookups []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				serviceID := r.Header.Get("Key-Issuer-Id")
+				lookups = append(lookups, serviceID)
+				if serviceID == tc.serviceID {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"keys":[]}`))
+			}))
+			t.Cleanup(srv.Close)
+			configureApikeyTest(t, srv.URL)
+
+			err := runListAPIKeys(nil, nil)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantError)
+			assert.Equal(t, tc.wantLookups, lookups)
+		})
+	}
+}
+
+func TestApikeyList_HumanOutputBoundaries(t *testing.T) {
+	t.Run("truncates long descriptions", func(t *testing.T) {
+		srv, _ := fakeAPIKeysListServer(t, []string{"fn-1"}, nil, nil)
+		configureApikeyTest(t, srv.URL)
+		t.Setenv("API_KEYS_ISSUER_SERVICE", "a-description-that-is-longer-than-twenty-eight-characters")
+
+		oldJSONOutput, oldStdout := jsonOutput, os.Stdout
+		jsonOutput = false
+		r, w, err := os.Pipe()
+		require.NoError(t, err)
+		os.Stdout = w
+		t.Cleanup(func() {
+			jsonOutput = oldJSONOutput
+			os.Stdout = oldStdout
+			_ = r.Close()
+			_ = w.Close()
+		})
+
+		require.NoError(t, runListAPIKeys(nil, nil))
+		require.NoError(t, w.Close())
+		os.Stdout = oldStdout
+		var output bytes.Buffer
+		_, err = io.Copy(&output, r)
+		require.NoError(t, err)
+		assert.Contains(t, output.String(), "a-description-that-is-lon...")
+	})
+
+	t.Run("empty list succeeds", func(t *testing.T) {
+		srv, _ := fakeAPIKeysListServer(t, nil, nil, nil)
+		configureApikeyTest(t, srv.URL)
+		oldJSONOutput := jsonOutput
+		jsonOutput = false
+		t.Cleanup(func() { jsonOutput = oldJSONOutput })
+		require.NoError(t, runListAPIKeys(nil, nil))
+	})
+}
+
+func TestPromptForConfirmationBoundaries(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{name: "lowercase yes", input: "y\n", want: true},
+		{name: "trimmed case insensitive yes", input: " YES \n", want: true},
+		{name: "no", input: "n\n", want: false},
+		{name: "EOF", input: "", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			oldStdin := os.Stdin
+			input, writer, err := os.Pipe()
+			require.NoError(t, err)
+			_, err = io.WriteString(writer, tc.input)
+			require.NoError(t, err)
+			require.NoError(t, writer.Close())
+			os.Stdin = input
+			t.Cleanup(func() {
+				os.Stdin = oldStdin
+				_ = input.Close()
+			})
+
+			assert.Equal(t, tc.want, promptForConfirmation("Continue?"))
+		})
+	}
+}
+
+func TestApikeyClearAll_CancelWithAllIssuers(t *testing.T) {
+	srv, rec := fakeAPIKeysListServer(t, []string{"fn-1"}, []string{"task-1"}, []string{"el-1"})
+	configureApikeyTest(t, srv.URL)
+
+	oldClearForce := clearForce
+	clearForce = false
+	t.Cleanup(func() { clearForce = oldClearForce })
+
+	oldStdin := os.Stdin
+	input, writer, err := os.Pipe()
+	require.NoError(t, err)
+	_, err = io.WriteString(writer, "n\n")
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	os.Stdin = input
+	t.Cleanup(func() {
+		os.Stdin = oldStdin
+		_ = input.Close()
+	})
+
+	require.NoError(t, runClearAllAPIKeys(nil, nil))
+	assert.Empty(t, rec.deletedIDs)
+}
+
+func TestAPIKeyMutationConfirmationsAndLocalFailures(t *testing.T) {
+	for _, action := range []string{"delete", "revoke", "clear saved", "clear all"} {
+		for _, mode := range []string{"confirm", "decline", "server failure", "json"} {
+			t.Run(action+"/"+mode, func(t *testing.T) {
+				resetApikeyFlags(t)
+				var deletes atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+					if request.Method == http.MethodDelete {
+						deletes.Add(1)
+					}
+					if mode == "server failure" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					if request.Method == "DELETE" {
+						w.WriteHeader(http.StatusNoContent)
+						return
+					}
+					_, _ = io.WriteString(w, `{"keys":[{"id":"fixture-key","description":"fixture","status":"ACTIVE"}]}`)
+				}))
+				defer server.Close()
+				configureAdminTest(t, server.URL)
+				configureApikeyTest(t, server.URL)
+				previousJSON, previousClear, previousDelete := jsonOutput, clearForce, deleteForce
+				t.Cleanup(func() { jsonOutput, clearForce, deleteForce = previousJSON, previousClear, previousDelete })
+				jsonOutput, clearForce, deleteForce = mode == "json", mode == "json", mode == "json"
+				logging.SetJSONOutput(jsonOutput)
+				t.Cleanup(func() { logging.SetJSONOutput(previousJSON) })
+				sm := GetStateManagerForCurrentCommand()
+				sm.GetState().APIKey = "fixture-saved-key"
+				require.NoError(t, SaveStateForCurrentCommand())
+				oldInput := os.Stdin
+				reader, writer, err := os.Pipe()
+				require.NoError(t, err)
+				answer := "yes\n"
+				if mode == "decline" {
+					answer = "no\n"
+				}
+				_, err = writer.WriteString(answer)
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+				os.Stdin = reader
+				t.Cleanup(func() { os.Stdin = oldInput; _ = reader.Close() })
+				var runErr error
+				output := captureStdout(t, func() {
+					switch action {
+					case "delete":
+						runErr = runDeleteAPIKey(nil, []string{"fixture-key"})
+					case "revoke":
+						runErr = runRevokeAPIKey(nil, []string{"fixture-key"})
+					case "clear saved":
+						runErr = runClearAPIKey(nil, nil)
+					case "clear all":
+						runErr = runClearAllAPIKeys(nil, nil)
+					}
+				})
+				if mode == "server failure" && action != "clear saved" {
+					require.Error(t, runErr)
+				} else {
+					require.NoError(t, runErr)
+				}
+				wantDeletes := int32(0)
+				if action == "delete" || action == "revoke" {
+					if mode != "decline" {
+						wantDeletes = 1
+					}
+				} else if action == "clear all" && mode != "decline" && mode != "server failure" {
+					wantDeletes = 3
+				}
+				assert.Equal(t, wantDeletes, deletes.Load(), "confirmation must control actual DELETE requests")
+				if mode == "json" {
+					require.True(t, json.Valid([]byte(output)), output)
+				}
+				if action == "clear saved" || (action == "clear all" && mode != "server failure") {
+					require.NoError(t, LoadStateForCurrentCommand())
+					assert.Equal(t, mode == "decline", GetCurrentState().APIKey != "")
+				}
+			})
+		}
+	}
 }

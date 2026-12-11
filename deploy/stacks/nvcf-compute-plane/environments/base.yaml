@@ -143,6 +143,12 @@ global:
       #   ...
       #   -----END CERTIFICATE-----
       workerCallbackCaPem: ""
+      # Environment overrides for function workloads, passed to the NVCA chart
+      # as agent.functionEnvOverrides. Each value must be a string, number, or
+      # bool; NVCA receives it as text. Quote a value to pass it unchanged. Only
+      # function pods created after the change receive it.
+      # functionEnvOverrides:
+      #   PYLON_READINESS_GATE: "false"
 
   # =============================================================================
   # Node Selector / Toleration Overlays
@@ -165,6 +171,12 @@ observability:
 # =============================================================================
 # Optional Add-on Operators
 # =============================================================================
+# Add-on images: override registry and repository for a private or
+# disconnected registry. An image without a tag here uses the tag its chart
+# pins for the release version in helmfile.d/01-dependencies.yaml.gotmpl, so
+# the version lives in one place; set tag only to run a different version. An
+# image with a tag here requires it, so an empty tag cannot fall back to a
+# chart default.
 addons:
 
   # MNNVL topology-aware scheduling (disabled by default). Enable on
@@ -194,6 +206,13 @@ addons:
   kaiScheduler:
     enabled: false
     # replicaCount: 2
+    # The KAI chart has one image setting for all its images: repository is a
+    # path prefix, and the chart appends a fixed name per component (operator,
+    # scheduler, binder, helm-hooks and others). Its tag defaults to the chart
+    # appVersion.
+    image:
+      registry: ghcr.io
+      repository: kai-scheduler/kai-scheduler
 
   # Grove topology-aware scheduling operator (disabled by default).
   # topologyAwareScheduling.enabled is driven by addons.topologyAwareScheduling
@@ -202,15 +221,39 @@ addons:
   groveOperator:
     enabled: false
     network: {}
+    # Both tags default to the tag prefilled in the Grove chart values.
+    image:
+      registry: ghcr.io
+      repository: ai-dynamo/grove/grove-operator
+    crdInstallerImage:
+      registry: ghcr.io
+      repository: ai-dynamo/grove/grove-install-crds
 
   # Dynamo inference framework scheduling operator (disabled by default).
   # When enabled, NVCA also gets the DynamoOperatorSupport feature gate.
   dynamoOperator:
     enabled: false
+    # The operator tag defaults to the tag prefilled in the Dynamo chart values.
+    image:
+      registry: nvcr.io
+      repository: nvidia/ai-dynamo/kubernetes-operator
+    # The chart takes this image as one string, so the tag is required here.
+    grovePreflightImage:
+      registry: docker.io
+      repository: library/python
+      tag: 3.12-slim
     nats:
+      # Official upstream NATS server image. This key predates the other
+      # add-on image keys and keeps its tag, which equals the Dynamo chart
+      # default.
       image:
-        # Official upstream NATS server image. Override these fields for a
-        # private or disconnected registry.
         registry: docker.io
         repository: library/nats
         tag: 2.10.21-alpine
+      # Keep this tag equal to the reloader tag in the NVCF NATS chart
+      # (deploy/helm/nats): the release inventory merger rejects different
+      # versions of the same image. tests/nats-reloader-alignment.sh checks it.
+      reloaderImage:
+        registry: docker.io
+        repository: natsio/nats-server-config-reloader
+        tag: "0.25.0"

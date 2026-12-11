@@ -41,6 +41,10 @@ type GroupRestoreMember struct {
 	CheckpointID         string `json:"checkpointId"`
 	PlaceholderNamespace string `json:"placeholderNamespace"`
 	PlaceholderPodName   string `json:"placeholderPodName"`
+	// PlaceholderUID, when set, is the placeholder the restore was set up
+	// for (its identity's lease registered at its address): a pod
+	// recreated under the name since is not restored into.
+	PlaceholderUID string `json:"placeholderUid,omitempty"`
 	// PlaceholderContainerName and ReservePIDs as in RestoreRequest.
 	PlaceholderContainerName string `json:"placeholderContainerName,omitempty"`
 	ReservePIDs              bool   `json:"reservePids,omitempty"`
@@ -308,12 +312,16 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 				PlaceholderNamespace:     m.PlaceholderNamespace,
 				PlaceholderPodName:       m.PlaceholderPodName,
 				PlaceholderContainerName: m.PlaceholderContainerName,
-				ReservePIDs:              m.ReservePIDs,
-				GPUShareFabricSession:    res.Session,
-				InetAddrMap:              addrMap,
-				HostAliases:              aliases,
-				GroupRestoreSpanMS:       rankSpan(entries[i].Group, groupSpan),
-				GroupRestoreSpanLearned:  spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
+				// Bound to the pod the restore was set up for: one
+				// replaced under the same name since awaitTargetPods
+				// saw it is refused before anything is restored.
+				PlaceholderPodUID:       m.PlaceholderUID,
+				ReservePIDs:             m.ReservePIDs,
+				GPUShareFabricSession:   res.Session,
+				InetAddrMap:             addrMap,
+				HostAliases:             aliases,
+				GroupRestoreSpanMS:      rankSpan(entries[i].Group, groupSpan),
+				GroupRestoreSpanLearned: spanLearned && rankSpan(entries[i].Group, groupSpan) > 0,
 			})
 			mu.Lock()
 			defer mu.Unlock()
@@ -505,6 +513,10 @@ func (a *Agent) awaitTargetPods(ctx context.Context, members []GroupRestoreMembe
 			pod, err := a.kubeClient.CoreV1().Pods(m.PlaceholderNamespace).Get(ctx, m.PlaceholderPodName, metav1.GetOptions{})
 			if err != nil {
 				return nil, nil, fmt.Errorf("target pod %s/%s: %w", m.PlaceholderNamespace, m.PlaceholderPodName, err)
+			}
+			if m.PlaceholderUID != "" && string(pod.UID) != m.PlaceholderUID {
+				return nil, nil, fmt.Errorf("target pod %s/%s was replaced since the restore was set up for it (uid %s, not %s)",
+					m.PlaceholderNamespace, m.PlaceholderPodName, pod.UID, m.PlaceholderUID)
 			}
 			if pod.Status.PodIP == "" || pod.Spec.NodeName == "" {
 				missing = m.PlaceholderNamespace + "/" + m.PlaceholderPodName

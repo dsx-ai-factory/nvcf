@@ -69,12 +69,18 @@ the selected function/model and estimated prompt size, including
 `x-routing-key`, `x-model`, `x-input-tokens`, and `x-token-estimate`.
 On every route it removes `Authorization`, `X-Api-Key`, `Proxy-Authorization`,
 and `Cookie`, because caller credentials authorize NVCF, not the model server.
+It also removes client copies of the Stargate control headers
+`x-input-tokens`, `x-token-estimate`, `x-max-wait-ms`, `x-request-slo-ms`,
+`x-cache-affinity-key`, and every `x-stargate-*` header. It always sets its own
+token estimate; outside the decision routes, a zero estimate is sent as `0`. It
+sets its own affinity key when the request has a session.
 
 For OpenAI-compatible multi-turn stickiness, chat completions and responses
-accept `prompt_cache_key` and return the selected session value in
+accept `prompt_cache_key` and return the selected session value, trimmed, in
 `x-multi-turn-session-id`. Clients can send the same `prompt_cache_key` or
 persist the response header and send it on later requests for the same
-conversation. The gateway preserves the raw body field for the model backend.
+conversation, in the header or in a body field; both give the same affinity
+key. The gateway preserves the raw body field for the model backend.
 It forwards only a SHA-256-derived value in the internal
 `x-cache-affinity-key` header to Stargate.
 
@@ -109,11 +115,10 @@ streams depends on the request it receives.
   server, with these exceptions. `Authorization`, `X-Api-Key`,
   `Proxy-Authorization`, and `Cookie` are removed, because caller credentials
   authorize NVCF, not the model server. Client copies of the Stargate control
-  headers `x-input-tokens`, `x-token-estimate`, `x-max-wait-ms`,
-  `x-request-slo-ms`, and `x-cache-affinity-key` are removed; the gateway
-  always sends `x-input-tokens` and `x-token-estimate` as the estimate, at
-  least `1`. `Accept-Encoding` is set to `identity` so the gateway can read
-  the reported usage.
+  headers are removed, as on every route. The gateway always sends
+  `x-input-tokens` and `x-token-estimate` as the estimate, at least `1`.
+  `Accept-Encoding` is set to `identity` so the gateway can read the reported
+  usage.
 - The gateway holds the whole request body in memory and reads it a few
   times. Images make these bodies large; size
   `NVCF_GATEWAY_MAX_REQUEST_BODY_BYTES` (default 50 MiB) against the pod
@@ -328,6 +333,15 @@ Useful overrides:
 - `OTEL_METRICS_EXPORTER=otlp|none` to enable metric export
 
 ## Metrics
+
+`llm_api_gateway_caller_request_ids_replaced_total` counts caller request IDs
+replaced by this gateway, with `reason="too_long"` or
+`reason="invalid_character"`. Both series start at zero. Missing and empty IDs
+generate UUIDs without incrementing the counter. Valid IDs are retained and do
+not increment it. When Vanity replaces an ID, LLM accepts the generated UUID;
+only Vanity counts that replacement. Direct requests to LLM are counted there.
+Only the first `X-Request-Id` header value is checked. This counter has no
+`function_id` label.
 
 Request-facing metrics include a `function_id` label. The value comes from the
 request routing key. Requests without a function, such as health checks, use

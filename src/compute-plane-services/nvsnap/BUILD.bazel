@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 load("@gazelle//:def.bzl", "gazelle")
+load("@rules_pkg//pkg:mappings.bzl", "pkg_files")
+load("@rules_pkg//pkg:tar.bzl", "pkg_tar")
 load("//rules/oci:defs.bzl", "go_oci_image")
 
 # Gazelle directives -- Go import prefix matches go.mod.
@@ -48,6 +50,22 @@ gazelle(
 # ============================================================================
 # Image lanes
 # ============================================================================
+# Third-party notices shipped with the agent binary, at the same path as
+# docker/agent/Dockerfile installs them.
+pkg_files(
+    name = "notice_files",
+    srcs = ["NOTICE"],
+    prefix = "/usr/share/doc/nvsnap",
+    visibility = ["//visibility:private"],
+)
+
+pkg_tar(
+    name = "notice_layer",
+    srcs = [":notice_files"],
+    extension = "tar.gz",
+    visibility = ["//visibility:private"],
+)
+
 # nvsnap-agent: packages the Go binary.
 # Today's image is binary-only on distroless/static; criu integration
 # (the criu-builder stage in docker/Dockerfile.agent) is a follow-up.
@@ -56,6 +74,7 @@ go_oci_image(
     base = "@distroless_static",
     binary = "//src/compute-plane-services/nvsnap/cmd/agent",
     entrypoint = ["/agent"],
+    extra_layers = [":notice_layer"],
     registry = "nvcr.io/0651155215864979/ncp-dev/nvsnap-agent",
 )
 

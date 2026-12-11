@@ -35,7 +35,7 @@ import tools.jackson.databind.node.StringNode;
 // Unit tests for the dedicated registry credential secret cache in EssService.
 class EssServiceRegistryCredentialCacheTest {
 
-    private static final String CACHE_NAME = "nvctRegistryCredentialSecrets";
+    private static final String REGISTRY_CREDENTIAL_SECRETS_CACHE = "nvctRegistryCredentialSecrets";
     private static final String NCA_ID = "test-nca-id";
     private static final UUID REGISTRY_CREDENTIAL_ID =
             UUID.fromString("11111111-0000-0000-0000-000000000001");
@@ -48,7 +48,8 @@ class EssServiceRegistryCredentialCacheTest {
     void setUp() {
         essClient = Mockito.mock(EssClient.class);
         meterRegistry = new SimpleMeterRegistry();
-        essService = new EssService(essClient, Duration.ofMinutes(5), 3072L, meterRegistry);
+        essService = new EssService(essClient, Duration.ofMinutes(5), 3072L,
+                                    Duration.ofMinutes(5), 10000L, meterRegistry);
     }
 
     @Test
@@ -90,7 +91,8 @@ class EssServiceRegistryCredentialCacheTest {
         essService.getRegistryCredentialSecret(NCA_ID, REGISTRY_CREDENTIAL_ID);
 
         assertThat(meterRegistry.getMeters())
-                .anyMatch(meter -> CACHE_NAME.equals(meter.getId().getTag("cache")));
+                .anyMatch(meter -> REGISTRY_CREDENTIAL_SECRETS_CACHE.equals(
+                        meter.getId().getTag("cache")));
     }
 
     private static Map<String, JsonNode> secretResponse(String name, String value) {

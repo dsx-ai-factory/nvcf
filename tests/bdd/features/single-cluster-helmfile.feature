@@ -32,6 +32,7 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
         | global.image.repository         | ${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM} |
       And I prepare self-managed secrets file "deploy/stacks/self-managed/secrets/local-bdd-secrets.yaml" from template "deploy/stacks/self-managed/secrets/secrets.yaml.template" using the current NGC registry credential
 
+    @capacity-install
     Scenario: Operator validates the authored Helmfile environment renders
       When I successfully run command "make -C deploy/stacks/self-managed template HELMFILE_ENV=local-bdd"
 
@@ -66,7 +67,7 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
         | nvca-operator    |
         | cert-manager     |
 
-    @llm-gateway
+    @llm-gateway @capacity-install
     Scenario: Operator installs the control plane through the local Helmfile environment
       When I successfully run command "make -C deploy/stacks/self-managed install HELMFILE_ENV=local-bdd"
 
@@ -127,7 +128,7 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
       # pull secrets, and Helmfile control-plane releases. The
       # @nvca-registration scenario is not a standalone tag target.
 
-    @nvca-registration
+    @nvca-registration @capacity-install
     Scenario: Operator registers the local cluster and installs the NVCA operator
       Given I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
 
@@ -329,7 +330,7 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
     # This scenario intentionally has no Background. It depends on the
     # earlier control-plane install and NVCA registration scenario in
     # this feature run, and is not a standalone tag target.
-    @function-lifecycle
+    @function-lifecycle @capacity-install
     Scenario: Operator invokes the Load Tester Supreme sample function through default and vanity endpoints
       Given I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
 
@@ -393,6 +394,48 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
       # Remove the deployment: the local sizing cannot hold every
       # scenario's deployment at once.
       And I successfully undeploy the function selected by NVCF CLI
+
+    # This focused check requires an explicitly built candidate image. It fills
+    # the four simulated GPUs with independent min=max=1 functions, verifies a
+    # fresh occupied heartbeat, then deletes one worker with five-second grace.
+    @capacity-recovery
+    Scenario Outline: Operator recovers a worker using <discovery_mode> discovery with no spare capacity
+      Given environment variable "CAPACITY_NVCA_AGENT_VERSION" is set
+      And I prepare Helmfile environment "local-bdd" for stack "nvcf-compute-plane" from fixture "tests/bdd/fixtures/nvcf-compute-plane-local-bdd.yaml" with values:
+        | global.imagePullSecrets[0].name            | nvcr-pull-secret                         |
+        | global.helm.sources.repository            | ${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}       |
+        | global.image.repository                   | ${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}       |
+        | global.nvcaOperator.selfManaged.nvcaVersion | ${CAPACITY_NVCA_AGENT_VERSION} |
+        | global.nvcaOperator.selfManaged.featureGateValues[2] | <discovery_gate> |
+      When I successfully run command:
+        """
+        python3 -c 'import base64,pathlib; print(base64.b64encode(pathlib.Path("${REPO_ROOT}/tests/bdd/fixtures/capacity-gpus.json").read_bytes()).decode())'
+        """
+      And I export command output to environment variable "BDD_CAPACITY_GPU_CONFIG"
+      And I update yaml file "deploy/stacks/nvcf-compute-plane/registration/ncp-local-register-values.yaml" with keys:
+        | selfManaged.gpuManualInstanceConfigB64 | ${BDD_CAPACITY_GPU_CONFIG} |
+      And I set yaml file "deploy/stacks/nvcf-compute-plane/registration/ncp-local-register-values.yaml" key "worker.staticGPUCapacity" to:
+        """
+        <static_capacity>
+        """
+      When I successfully run command:
+        """
+        ${NVCF_CLI} --config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml init
+        """
+      When I successfully run command:
+        """
+        make -C deploy/stacks/nvcf-compute-plane install CLUSTER_NAME=ncp-local HELMFILE_ENV=local-bdd NVCF_CLI=${NVCF_CLI} NVCF_CLI_CONFIG=${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml
+        """
+      When I successfully run command:
+        """
+        python3 ${REPO_ROOT}/tests/bdd/scripts/check_capacity_recovery.py --cli ${NVCF_CLI} --cli-config ${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml --state-file ${HOME}/.nvcf-cli.nvcf-cli-local.state --context k3d-ncp-local --backend ncp-local --agent-version ${CAPACITY_NVCA_AGENT_VERSION} --discovery-mode <discovery_mode> --image nvcr.io/${SAMPLE_NGC_ORG}/${SAMPLE_NGC_TEAM}/load_tester_supreme:0.0.8 --gpu H100 --instance-type NCP.GPU.H100_1x --region us-west-1 --account nvcf-default --api-url http://127.0.0.1:8080 --icms-host sis.localhost --expected-capacity 4 --publication-timeout 60 --recovery-timeout 180 --output-dir ${REPO_ROOT}/tests/bdd/out
+        """
+      Then the command output should contain "capacity recovery passed"
+
+      Examples:
+        | discovery_mode | discovery_gate       | static_capacity |
+        | dynamic        | DynamicGPUDiscovery  | 0               |
+        | static         | -DynamicGPUDiscovery | 4               |
 
     @function-lifecycle @helm-function
     Scenario: Operator sees a Helm function without resource limits fail
@@ -956,6 +999,150 @@ Feature: Install a local single-cluster NVCF stack with Helmfile
       Then the HTTP status should be 200
       And the HTTP response JSON field "choices.0.message.content.model" should equal "bdd-request-body"
       And the HTTP response JSON field "choices.0.message.content.messages.0.content" should equal "bdd-late-${BDD_REQUEST_BODY_PADDING}"
+
+    # A model request above the 64 MiB buffered limit set in the Background
+    # and below the streamed limit set here reaches the model server unchanged
+    # through invocation and the worker when model and stream come first. The
+    # same body with them last is rejected with the buffered limit after the
+    # gateway reads the routing prefix. The echo sample answers with the byte
+    # count and SHA-256 of the body it received (X-Load-Tester-Body-Digest),
+    # because its echo reply is capped at 1 MiB, and its own body limit is
+    # raised for the test. Needs a Vanity Gateway chart with
+    # maxStreamedRequestSizeBytes, a gateway image with the streamed limit
+    # (VANITY_GATEWAY_IMAGE_TAG, because the pinned chart's default image
+    # predates it), and an echo sample with the body controls
+    # (LOAD_TESTER_MAX_REQUEST_BYTES and the digest header). The key and the
+    # image tag stay set for later scenarios until suite teardown restores the
+    # environment file. Depends on the earlier install and registration
+    # scenarios.
+    @vanity-request-body
+    Scenario: Vanity Gateway forwards a model request above the buffered limit when its routing fields come first
+      Given environment variable "SAMPLE_LLM_ECHO_IMAGE" is set
+      And environment variable "VANITY_GATEWAY_IMAGE_TAG" is set
+      And I use NVCF CLI config "${REPO_ROOT}/tests/bdd/fixtures/nvcf-cli-local.yaml"
+
+      When I successfully create function "bdd-vanity-streamed-limit" from image "${SAMPLE_LLM_ECHO_IMAGE}" with CLI options:
+        | option           | value                                   |
+        | --inference-url  | /v1/chat/completions                    |
+        | --inference-port | 8000                                    |
+        | --health-uri     | /health                                 |
+        | --health-port    | 8000                                    |
+        | --health-timeout | PT30S                                   |
+        | --container-env  | LOAD_TESTER_MAX_REQUEST_BYTES=134217728 |
+        | --container-env  | LOAD_TESTER_READ_TIMEOUT_MS=600000      |
+      And I export the function selected by NVCF CLI to environment variables "BDD_STREAMED_LIMIT_FUNCTION_ID" and "BDD_STREAMED_LIMIT_VERSION_ID"
+      And function "${BDD_STREAMED_LIMIT_FUNCTION_ID}" version "${BDD_STREAMED_LIMIT_VERSION_ID}" is deleted at scenario teardown
+      And function "${BDD_STREAMED_LIMIT_FUNCTION_ID}" version "${BDD_STREAMED_LIMIT_VERSION_ID}" is undeployed at scenario teardown
+      And I successfully deploy the function selected by NVCF CLI with options:
+        | option          | value           |
+        | --gpu           | H100            |
+        | --instance-type | NCP.GPU.H100_1x |
+        | --backend       | ncp-local       |
+        | --regions       | us-west-1       |
+        | --min-instances | 1               |
+        | --max-instances | 1               |
+        | --timeout       | 900             |
+      And I successfully generate a function API key with CLI options:
+        | option        | value                                                               |
+        | --description | bdd-vanity-streamed-limit                                           |
+        | --scopes      | invoke_function,list_functions,queue_details,list_functions_details |
+
+      When I successfully invoke the function selected by NVCF CLI over HTTP with timeout "120" seconds and poll duration "5" seconds:
+        """
+        {"model":"bdd-streamed-limit","x_load_tester_echo":true,"messages":[{"role":"user","content":"bdd-streamed-limit-ready"}]}
+        """
+      Then the command output should contain "bdd-streamed-limit-ready"
+
+      When I set yaml file "deploy/stacks/self-managed/environments/local-bdd.yaml" key "addons.vanityGateway.config.maxStreamedRequestSizeBytes" to:
+        """
+        134217728
+        """
+      And I set yaml file "deploy/stacks/self-managed/environments/local-bdd.yaml" key "addons.vanityGateway.image.tag" to:
+        """
+        "${VANITY_GATEWAY_IMAGE_TAG}"
+        """
+      And I set yaml file "deploy/stacks/self-managed/environments/local-bdd.yaml" key "addons.vanityGateway.mappingConfig.v2config.openai" to:
+        """
+        host: vanity-openai.localhost:8080
+        chatCompletions:
+          bdd_streamed_limit:
+            modelName: bdd-streamed-limit
+            functionID: ${BDD_STREAMED_LIMIT_FUNCTION_ID}
+            functionVersionID: ${BDD_STREAMED_LIMIT_VERSION_ID}
+            usePexec: false
+        """
+      And I set yaml file "deploy/stacks/self-managed/environments/local-bdd.yaml" key "ingress.gatewayApi.routes.vanityGateway.hostnames" to:
+        """
+        - vanity.localhost
+        - vanity-openai.localhost
+        """
+      When I successfully run command "k3d kubeconfig merge ncp-local --output ${REPO_ROOT}/tests/bdd/out/ncp-local-vanity-kubeconfig.yaml --overwrite --kubeconfig-switch-context=false"
+      And I successfully run command "make -C deploy/stacks/self-managed apply HELMFILE_ENV=local-bdd HELMFILE_SELECTOR=name=ingress KUBECONFIG_FILE=${REPO_ROOT}/tests/bdd/out/ncp-local-vanity-kubeconfig.yaml"
+      And I successfully run command "make -C deploy/stacks/self-managed apply HELMFILE_ENV=local-bdd HELMFILE_SELECTOR=name=vanity-gateway KUBECONFIG_FILE=${REPO_ROOT}/tests/bdd/out/ncp-local-vanity-kubeconfig.yaml"
+      And I successfully run command "kubectl --context k3d-ncp-local rollout restart deployment/vanity-gateway --namespace nvcf"
+      Then deployment "vanity-gateway" in namespace "nvcf" using context "k3d-ncp-local" should complete rollout within "5m"
+      # The old pod keeps serving with the previous mapping during its 70 s
+      # preStop, so wait until only the new pod is left.
+      And I poll command for up to 360 seconds until output contains "vanity-gateway pods: 1.":
+        """
+        /bin/bash -c 'echo "vanity-gateway pods: $(kubectl --context k3d-ncp-local get pods -n nvcf -l app.kubernetes.io/instance=vanity-gateway --no-headers | wc -l | tr -d " ")."'
+        """
+      And Kubernetes resource "httproute/vanity-gateway" in namespace "envoy-gateway-system" using context "k3d-ncp-local" should contain:
+        """
+        spec:
+          hostnames:
+            - vanity.localhost
+            - vanity-openai.localhost
+        """
+      And these Gateway API routes should be accepted and resolved using context "k3d-ncp-local" within "2m":
+        | kind      | name           | namespace            | parent    |
+        | HTTPRoute | vanity-gateway | envoy-gateway-system | shared-gw |
+
+      # Confirm the gateway runs the selected image and the operator's
+      # 128 MiB streamed limit reaches its environment.
+      When I run command "kubectl --context k3d-ncp-local get deployment/vanity-gateway -n nvcf -o jsonpath={.spec.template.spec.containers[0].image}"
+      Then the command exit code should be 0
+      And the command output should contain ":${VANITY_GATEWAY_IMAGE_TAG}"
+      When I run command "kubectl --context k3d-ncp-local get configmap/vanity-gateway-env -n nvcf -o jsonpath={.data.MAX_STREAMED_REQUEST_SIZE_BYTES}"
+      Then the command exit code should be 0
+      And the command output should contain "134217728"
+
+      # Two bodies of exactly 80 MiB (83886080 bytes), too large for an
+      # environment variable, with model and stream first and last. They go
+      # to a fixed path in the suite output directory, so a failed run leaves
+      # one pair that the next run overwrites.
+      When I successfully run command:
+        """
+        /bin/bash -c 'set -euo pipefail; dir=${REPO_ROOT}/tests/bdd/out/vanity-streamed-body; mkdir -p "$dir"; for order in first last; do if [ "$order" = first ]; then prefix="{\"model\":\"bdd-streamed-limit\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\""; suffix="\"}]}"; else prefix="{\"messages\":[{\"role\":\"user\",\"content\":\""; suffix="\"}],\"model\":\"bdd-streamed-limit\",\"stream\":false}"; fi; { printf "%s" "$prefix"; head -c $((83886080 - ${#prefix} - ${#suffix})) /dev/zero | tr "\0" a; printf "%s" "$suffix"; } > "$dir/fields-$order.json"; done; echo "$dir"'
+        """
+      And I export command output to environment variable "BDD_STREAMED_BODY_DIR"
+      When I successfully run command:
+        """
+        /bin/bash -c 'set -euo pipefail; f=${BDD_STREAMED_BODY_DIR}/fields-first.json; if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi | cut -d " " -f 1'
+        """
+      And I export command output to environment variable "BDD_STREAMED_BODY_SHA256"
+
+      # model and stream first: forwarded as it arrives, within the streamed limit.
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      And the HTTP request header "X-Load-Tester-Body-Digest" is "true"
+      When I send a "POST" request to "http://vanity-openai.localhost:8080/v1/chat/completions" with timeout 600 seconds and body from file "${BDD_STREAMED_BODY_DIR}/fields-first.json"
+      Then the HTTP status should be 200
+      And the HTTP response JSON field "object" should equal "load_tester.body_digest"
+      And the HTTP response JSON field "complete" should equal "true"
+      And the HTTP response JSON field "bytes" should be at least 83886080
+      And the HTTP response JSON field "bytes" should be less than 83886081
+      And the HTTP response JSON field "sha256" should equal "${BDD_STREAMED_BODY_SHA256}"
+
+      # model and stream last: read in full, so the 64 MiB buffered limit applies.
+      Given the HTTP request header "Authorization" is the NVCF CLI function API key with prefix "Bearer "
+      And the HTTP request header "Content-Type" is "application/json"
+      When I send a "POST" request to "http://vanity-openai.localhost:8080/v1/chat/completions" with timeout 600 seconds and body from file "${BDD_STREAMED_BODY_DIR}/fields-last.json"
+      Then the HTTP status should be 400
+      And the HTTP response header "NVCF-Error-Source" should equal "gateway_rejected"
+      And the HTTP response body should contain "Please make sure your payload is below 67108864 bytes"
+
+      When I successfully run command "rm -rf ${BDD_STREAMED_BODY_DIR}"
 
     # Proves the serve path the @llm-gateway scenario only installs:
     # LLM-type functions route through llm-api-gateway and

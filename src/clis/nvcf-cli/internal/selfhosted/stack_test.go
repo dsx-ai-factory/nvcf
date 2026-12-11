@@ -23,11 +23,33 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStackResolversPreserveUnavailableCacheDirectory(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	_, err := resolveGit(context.Background(), "file:///fixture", "")
+	require.ErrorContains(t, err, "resolving cache dir")
+	_, err = ResolveStack(context.Background(), StackOptions{Source: "oci://registry.example.invalid/stack:v1"})
+	require.ErrorContains(t, err, "resolving cache dir")
+	assert.Empty(t, ExtractedOCIStack("oci://registry.example.invalid/stack:v1"))
+}
+
+func TestGitStackResolverPreservesBlockedParentCache(t *testing.T) {
+	cache := filepath.Join(t.TempDir(), "blocked-cache")
+	require.NoError(t, os.WriteFile(cache, []byte("fixture"), 0o600))
+	_, err := resolveGit(context.Background(), "file:///fixture", cache)
+	require.Error(t, err)
+	var pathErr *os.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "mkdir", pathErr.Op)
+}
 
 func TestResolveStack_LocalPath_HappyPath(t *testing.T) {
 	dir := t.TempDir()
@@ -234,20 +256,130 @@ func TestResolveGit_ClonesShallowToCache(t *testing.T) {
 }
 
 // TestResolveStack_GitURI_DispatchesToGitResolver verifies that git@ URIs
-// dispatch to resolveGit (not resolveLocal or resolveOCI). The clone will
-// fail (nonexistent repo), but the error must come from the git path.
+// dispatch to resolveGit (not resolveLocal or resolveOCI).
+//
+// A fake git on PATH stands in for the real one. Real git would open an SSH
+// connection to the host in the URI, and on a machine without that host in
+// known_hosts ssh asks the host-key question on the terminal and blocks go
+// test until answered. Git config from the environment can also rewrite the
+// URL to HTTPS and reach the network another way. The fake records its
+// arguments and fails, so no git config, git version, or network is involved.
 func TestResolveStack_GitURI_DispatchesToGitResolver(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not on PATH")
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fake git")
 	}
-	_, err := ResolveStack(context.Background(), StackOptions{
-		Source: "git@github.com:nonexistent/nonexistent.git",
+	bin := t.TempDir()
+	argsFile := filepath.Join(bin, "args")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\nexit 128\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", bin)
+
+	const uri = "git@github.com:nonexistent/nonexistent.git"
+	cache := t.TempDir()
+	_, err := ResolveStack(context.Background(), StackOptions{Source: uri, CacheDir: cache})
+	require.Error(t, err)
+	// The resolveGit clone error names the git command, so the call went
+	// through the git path, not local-path Stat or OCI.
+	assert.Contains(t, err.Error(), "git [clone ")
+
+	recorded, err := os.ReadFile(argsFile)
+	require.NoError(t, err, "fake git was not run")
+	args := strings.Split(strings.TrimSuffix(string(recorded), "\n"), "\n")
+	require.Len(t, args, 4, "git %q", args)
+	assert.Equal(t, []string{"clone", "--depth=1", uri}, args[:3])
+	assert.Equal(t, cache, filepath.Dir(args[3]))
+}
+
+func TestResolveOCIWithLocalCommandFixtures(t *testing.T) {
+	for _, mode := range []string{"success", "manifest", "invalid", "blob", "tar", "sentinel"} {
+		t.Run(mode, func(t *testing.T) {
+			bin := t.TempDir()
+			calls := filepath.Join(t.TempDir(), "calls")
+			t.Setenv("CLI_UT_OCI_MODE", mode)
+			t.Setenv("CLI_UT_OCI_CALLS", calls)
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "oras"), []byte(`#!/bin/sh
+echo "$1 $2" >> "$CLI_UT_OCI_CALLS"
+if [ "$1" = manifest ]; then
+  [ "$CLI_UT_OCI_MODE" = manifest ] && { echo manifest-failed >&2; exit 1; }
+  [ "$CLI_UT_OCI_MODE" = invalid ] && { echo '{'; exit 0; }
+  echo '{"layers":[{"mediaType":"application/gzip","digest":"sha256:fixture"}]}'
+else
+  [ "$CLI_UT_OCI_MODE" = blob ] && { echo blob-failed >&2; exit 1; }
+  printf fixture > "$4"
+fi
+`), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "tar"), []byte(`#!/bin/sh
+[ "$CLI_UT_OCI_MODE" = tar ] && { echo tar-failed >&2; exit 1; }
+if [ "$CLI_UT_OCI_MODE" = sentinel ]; then
+  /bin/mkdir "$4/.extraction-complete"
+else
+  printf fixture > "$4/extracted.txt"
+fi
+`), 0o755))
+			ref := "oci://registry.example.test/stack:fixture"
+			cache := t.TempDir()
+			got, err := resolveOCI(context.Background(), ref, cache)
+			if mode != "success" {
+				require.Error(t, err)
+				want := map[string]string{"manifest": "oras manifest fetch", "invalid": "parsing manifest", "blob": "oras blob fetch", "tar": "extracting", "sentinel": "writing extraction sentinel"}[mode]
+				assert.ErrorContains(t, err, want)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "oci", got.Source)
+			assert.Equal(t, ref, got.OCIRef)
+			data, err := os.ReadFile(filepath.Join(got.Path, "extracted.txt"))
+			require.NoError(t, err)
+			assert.Equal(t, "fixture", string(data))
+			first, err := os.ReadFile(calls)
+			require.NoError(t, err)
+			again, err := resolveOCI(context.Background(), ref, cache)
+			require.NoError(t, err)
+			assert.Equal(t, got, again)
+			second, err := os.ReadFile(calls)
+			require.NoError(t, err)
+			assert.Equal(t, first, second, "cached artifacts must not be fetched again")
+		})
+	}
+	t.Run("cache parent is a file", func(t *testing.T) {
+		parent := filepath.Join(t.TempDir(), "file")
+		require.NoError(t, os.WriteFile(parent, nil, 0o600))
+		_, err := resolveOCI(context.Background(), "oci://fixture", parent)
+		assert.ErrorContains(t, err, "creating cache dir")
 	})
-	// Test expects the resolver to be called and to fail at the git clone
-	// stage (since the URL doesn't exist). The point is to verify dispatch,
-	// not network reachability.
-	assert.Error(t, err)
-	// A sentinel substring from the resolveGit error format so we know it
-	// went through the git path, not local-path Stat or OCI.
-	assert.Contains(t, err.Error(), "git ")
+	t.Run("temporary directory unavailable", func(t *testing.T) {
+		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "absent"))
+		_, err := resolveOCI(context.Background(), "oci://fixture", t.TempDir())
+		require.Error(t, err)
+	})
+}
+
+func TestResolveGitLocalCommandFailuresAndCache(t *testing.T) {
+	for _, mode := range []string{"success", "clone failure", "missing content", "sentinel failure"} {
+		t.Run(mode, func(t *testing.T) {
+			bin := t.TempDir()
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CLI_UT_GIT_MODE", mode)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(`#!/bin/sh
+[ "$1" = -C ] && exit 1
+[ "$CLI_UT_GIT_MODE" = "clone failure" ] && exit 1
+for arg do destination="$arg"; done
+/bin/mkdir -p "$destination"
+if [ "$CLI_UT_GIT_MODE" != "missing content" ]; then /bin/mkdir "$destination/helmfile.d"; fi
+if [ "$CLI_UT_GIT_MODE" = "sentinel failure" ]; then /bin/mkdir "$destination/.extraction-complete"; fi
+`), 0o755))
+			t.Setenv("XDG_CACHE_HOME", t.TempDir())
+			got, err := resolveGit(context.Background(), "https://example.test/stack.git@fixture", "")
+			if mode != "success" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "git", got.Source)
+			cached, err := resolveGit(context.Background(), "https://example.test/stack.git@fixture", "")
+			require.NoError(t, err, "an offline fetch must retain the verified cache")
+			assert.Equal(t, got.Path, cached.Path)
+		})
+	}
 }

@@ -1419,6 +1419,7 @@ func TestIsContainerInRestartLoopWorkerThreshold(t *testing.T) {
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: common.UtilsContainerName}}},
 		Status:     corev1.PodStatus{StartTime: startTime},
 	}
+	helmLLMUtilsPod := newHelmLLMUtilsPod(t, nil)
 	helmUtilsPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: common.UtilsPodName, Namespace: "sr-helm-fn"},
 		Spec: corev1.PodSpec{
@@ -1457,6 +1458,9 @@ func TestIsContainerInRestartLoopWorkerThreshold(t *testing.T) {
 		{name: "lowered threshold fails the worker at one restart", pod: containerFunctionPod, container: common.UtilsContainerName, threshold: 1, restarts: 1, want: true},
 		{name: "raised threshold applies to the LLM worker", pod: llmWorkerPod, container: function.LLMWorkerContainerName, threshold: 5, restarts: 4, want: false},
 		{name: "raised threshold applies to the Helm utils Pod worker", pod: helmUtilsPod, container: common.UtilsContainerName, threshold: 5, restarts: 4, want: false},
+		{name: "raised threshold applies to the LLM worker in the Helm utils Pod", pod: helmLLMUtilsPod, container: function.LLMWorkerContainerName, threshold: 5, restarts: 4, want: false},
+		{name: "raised threshold fails the LLM worker in the Helm utils Pod at its limit", pod: helmLLMUtilsPod, container: function.LLMWorkerContainerName, threshold: 5, restarts: 5, want: true},
+		{name: "LLM credential manager in the Helm utils Pod keeps three", pod: helmLLMUtilsPod, container: llmCredentialManagerContainerName, threshold: 5, restarts: 3, want: true},
 		{name: "ESS sidecar in the Helm utils Pod keeps three", pod: helmUtilsPod, container: common.ESSContainerName, threshold: 5, restarts: 3, want: true},
 		{name: "init container in the Helm utils Pod keeps three", pod: helmUtilsPod, container: common.InitContainerName, threshold: 5, restarts: 3, want: true},
 		{name: "inference container keeps three with a raised worker threshold", pod: containerFunctionPod, container: "inference", threshold: 5, restarts: 3, want: true},
@@ -1901,6 +1905,26 @@ func newWorkerRestartScorePod(t *testing.T, score *WorkerRestartScore, statuses 
 	return pod
 }
 
+// llmCredentialManagerContainerName is the credential sidecar next to llm-worker in LLM function Pods.
+const llmCredentialManagerContainerName = "llm-credential-manager"
+
+// newHelmLLMUtilsPod returns the static "utils" Pod of a Helm LLM function, where llm-worker takes the place of the
+// utils container.
+func newHelmLLMUtilsPod(t *testing.T, score *WorkerRestartScore, statuses ...corev1.ContainerStatus) *corev1.Pod {
+	t.Helper()
+	pod := newWorkerRestartScorePod(t, score, statuses...)
+	pod.Name = common.UtilsPodName
+	pod.Namespace = "sr-helm-fn"
+	pod.Spec = corev1.PodSpec{
+		InitContainers: []corev1.Container{{Name: common.InitContainerName}},
+		Containers: []corev1.Container{
+			{Name: function.LLMWorkerContainerName, Env: []corev1.EnvVar{{Name: InstanceIDEnvKey, Value: "instance-1"}}},
+			{Name: llmCredentialManagerContainerName},
+		},
+	}
+	return pod
+}
+
 func crashLoopingContainer(name string, restarts int32) corev1.ContainerStatus {
 	return corev1.ContainerStatus{
 		Name:         name,
@@ -1984,6 +2008,18 @@ func TestIsContainerInRestartLoopWorkerRestartScore(t *testing.T) {
 		pod := newWorkerRestartScorePod(t, &WorkerRestartScore{Score: 0, RestartCount: 5, RecordedAt: now})
 		timeConfig := (&TimeConfig{WorkerContainerRestartCountToFailInstance: 5, CountAllWorkerRestarts: true}).Complete()
 		assert.True(t, IsContainerInRestartLoop(pod, crashLoopingContainer(utils, 5), timeConfig))
+	})
+
+	t.Run("recorded score decays for the LLM worker in the Helm utils Pod", func(t *testing.T) {
+		pod := newHelmLLMUtilsPod(t, &WorkerRestartScore{Score: 2, RestartCount: 3, RecordedAt: now.Add(-2 * time.Hour)})
+		timeConfig := (&TimeConfig{}).Complete()
+		assert.False(t, IsContainerInRestartLoop(pod, crashLoopingContainer(function.LLMWorkerContainerName, 3), timeConfig))
+	})
+
+	t.Run("count all restarts applies to the LLM worker in the Helm utils Pod", func(t *testing.T) {
+		pod := newHelmLLMUtilsPod(t, &WorkerRestartScore{Score: 0, RestartCount: 2, RecordedAt: now})
+		timeConfig := (&TimeConfig{WorkerContainerRestartCountToFailInstance: 2, CountAllWorkerRestarts: true}).Complete()
+		assert.True(t, IsContainerInRestartLoop(pod, crashLoopingContainer(function.LLMWorkerContainerName, 2), timeConfig))
 	})
 }
 
@@ -2087,6 +2123,23 @@ func TestWorkerRestartScoreToRecord(t *testing.T) {
 	t.Run("count all restarts records nothing", func(t *testing.T) {
 		pod := newWorkerRestartScorePod(t, nil, running(utils, 4))
 		_, ok := WorkerRestartScoreToRecord(pod, now, (&TimeConfig{CountAllWorkerRestarts: true}).Complete())
+		assert.False(t, ok)
+	})
+
+	t.Run("LLM worker restart in the Helm utils Pod is recorded", func(t *testing.T) {
+		pod := newHelmLLMUtilsPod(t, nil, running(llmCredentialManagerContainerName, 0), running(function.LLMWorkerContainerName, 1))
+		value, ok := WorkerRestartScoreToRecord(pod, now, (&TimeConfig{}).Complete())
+		require.True(t, ok)
+		var got WorkerRestartScore
+		require.NoError(t, json.Unmarshal([]byte(value), &got))
+		assert.InDelta(t, 1, got.Score, 0.001)
+		assert.Equal(t, int32(1), got.RestartCount)
+		assert.True(t, now.Equal(got.RecordedAt))
+	})
+
+	t.Run("LLM credential manager restarts in the Helm utils Pod are ignored", func(t *testing.T) {
+		pod := newHelmLLMUtilsPod(t, nil, running(llmCredentialManagerContainerName, 4), running(function.LLMWorkerContainerName, 0))
+		_, ok := WorkerRestartScoreToRecord(pod, now, (&TimeConfig{}).Complete())
 		assert.False(t, ok)
 	})
 }

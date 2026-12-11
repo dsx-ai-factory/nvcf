@@ -137,7 +137,7 @@ struct Args {
     /// Maximum approximate prompt units used by the calibration load ramp
     #[arg(long, default_value_t = 4096, value_name = "N")]
     calibration_prompt_units: usize,
-    /// Maximum concurrent requests used during calibration
+    /// Maximum concurrent requests used during calibration, and the number of warm-up requests sent at once in each warm-up round
     #[arg(long, default_value_t = 4, value_name = "N")]
     calibration_max_concurrency: usize,
     /// Timeout for canary requests in milliseconds. A canary that times out or gets an overload reply while requests for any model name on this Pylon make progress does not mark the model unavailable; this assumes the names share workers, as aliases do
@@ -151,6 +151,15 @@ struct Args {
         value_name = "MS"
     )]
     bringup_calibration_timeout_ms: Option<u64>,
+    /// Total time in milliseconds for the unmeasured warm-up rounds sent before a model's calibration ramp. Slow rounds repeat, at most 4, until one completes within one request's share of the first calibration step's limit, so a slow first request on a new engine does not end the first measured step. A warm-up that gets an error or does not finish in time is logged and the ramp runs
+    #[arg(
+        long,
+        env = "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",
+        default_value_t = 60_000,
+        value_parser = clap::value_parser!(u64).range(1..),
+        value_name = "MS"
+    )]
+    bringup_warmup_timeout_ms: u64,
     /// Upstream HTTP path to poll for KV-cache stats. Omit to disable KV metric polling
     #[arg(long, value_name = "PATH")]
     kv_cache_stats_path: Option<String>,
@@ -578,6 +587,10 @@ mod tests {
                 "bringup_calibration_timeout_ms",
                 "PYLON_BRINGUP_CALIBRATION_TIMEOUT_MS",
             ),
+            (
+                "bringup_warmup_timeout_ms",
+                "PYLON_BRINGUP_WARMUP_TIMEOUT_MS",
+            ),
         ] {
             let argument = command
                 .get_arguments()
@@ -619,6 +632,7 @@ mod tests {
         assert!(!args.do_calibration);
         assert_eq!(args.bringup_calibration_timeout_ms, None);
         assert!(try_parse_argv(&["--bringup-calibration-timeout-ms", "0"]).is_err());
+        assert!(try_parse_argv(&["--bringup-warmup-timeout-ms", "0"]).is_err());
     }
 
     #[test]

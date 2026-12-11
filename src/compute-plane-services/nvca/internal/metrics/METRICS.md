@@ -409,7 +409,7 @@ look / recommended action" is the first debugging step for a cluster manager.
 | `create_container_error` | Kubelet reports CreateContainerError / CreateContainerConfigError; the container spec cannot be realized. Not zero-initialized, so it only appears once observed. | Cluster manager | Check pod events for the exact message. Typical causes: a referenced ConfigMap/Secret or volume mount is missing, or an invalid device/runtime request on the node. |
 | `no_capacity` | Pod stays Pending and unscheduled past `PodScheduledThreshold` (no node with the requested GPU/resources). | Cluster manager | Confirm GPU nodes of the requested type are Ready and have free capacity. Check taints, node selectors, and the scheduler (`SchedulerWorkloadCount`). Scale the node pool or free workers. |
 | `admission_error` | The API server rejects the pod at admission (webhook/quota/policy denial). | Cluster manager | Read the admission rejection in pod events. Check admission webhooks, ResourceQuota, LimitRange, and PodSecurity/network policies in the target namespace. |
-| `shared_storage` | The miniservice/helm workload fails provisioning or mounting shared (SMB/read) storage. | Cluster manager | Verify the SMB CSI driver is healthy and the share/credentials are valid. Check PVC and pod events for mount errors. |
+| `shared_storage` | The miniservice/helm workload fails provisioning or mounting shared (SMB/read) storage, or the `nvcf-smb-server` pod is deleted, stops, or stays not ready for more than 5 minutes after storage was ready. | Cluster manager | Verify the SMB CSI driver is healthy and the share/credentials are valid. Check PVC and pod events for mount errors. Check the StorageRequest `SMBServerReady` condition and `SMBServerNotReady` events for the SMB container's last exit code. |
 | `persistent_storage` | Internal persistent-storage (PVC) provisioning or attach fails. | Cluster manager | Check the storage class, provisioner health, and PVC binding state. Look for attach/detach errors in pod and PV events. |
 | `degraded_worker` | A Running pod is detected unhealthy/degraded by `IsPodDegraded` (for example a GPU/node fault) after start. | Cluster manager | Inspect node health and GPU state (XID errors, NVLink). Cordon and remediate the node. If `autoPurgeDegradedWorkers` is off, the workload is left for manual handling. |
 | `not_found` | The expected pod/miniservice for an active request no longer exists (deleted out from under NVCA). | Cluster manager | Usually a manual delete or an external controller/GC removed the workload. Correlate with `nvca_orphaned_resource_cleanup_total` and cluster audit logs. |
@@ -469,7 +469,7 @@ sum(rate(nvca_workload_result_total[5m])) > 0.1
 **Labels:**
 
 - `operation` - The upstream operation type. One of:
-  - `heartbeat` — periodic health status update sent to ICMS (`PutHealthStatus`)
+  - `heartbeat` — health status update sent to ICMS (`PutHealthStatus`), from either the periodic timer or a released-capacity check
   - `register` — initial cluster registration with ICMS (`Register`)
   - `credentials` — queue credential fetch from ICMS (`GetCreds`)
   - `jwks-push` — projected-SA-token JWKS rotation push to ICMS (`PUT /v1/nvca/clusters/{id}/jwks`); self-hosted PSAT-mode only
@@ -477,6 +477,12 @@ sum(rate(nvca_workload_result_total[5m])) > 0.1
 - `http_status` - HTTP status code as a string: `"200"` on success, the numeric code (e.g. `"401"`, `"503"`) for HTTP errors, or `"0"` for non-HTTP errors (network failures, context cancellations, etc.)
 
 **Zero-initialized:** Yes — all 8 combinations (4 operations × success/200 and failure/0) are pre-initialized to 0 on startup.
+
+An unchanged-capacity check does not send an upstream request and does not
+increment this counter. Heartbeat event-processing latency includes these no-op
+checks as well as publications; use upstream client metrics to measure requests.
+Published-heartbeat info logs include `heartbeat_trigger=periodic` or
+`heartbeat_trigger=capacity` to distinguish the two sources.
 
 **Usage:**
 

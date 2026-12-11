@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "k8s",
@@ -29,4 +29,10 @@ go_library(
         "@io_k8s_client_go//rest",
         "@io_k8s_client_go//tools/clientcmd",
     ],
+)
+
+go_test(
+    name = "k8s_test",
+    srcs = ["client_test.go"],
+    embed = [":k8s"],
 )

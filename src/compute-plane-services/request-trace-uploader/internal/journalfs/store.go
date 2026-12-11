@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"sync"
 	"time"
@@ -223,6 +224,17 @@ func (s *Store) Segment(id string) (journal.Segment, bool) {
 	return copySegment(seg), true
 }
 
+// SegmentResendsTo reads a destination resend count without copying the segment.
+func (s *Store) SegmentResendsTo(id, destination string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seg, ok := s.segments[id]
+	if !ok {
+		return 0, false
+	}
+	return seg.ResendsTo(destination), true
+}
+
 // Segments returns copies of every segment entry, ordered by prefix and
 // index.
 func (s *Store) Segments() []journal.Segment {
@@ -252,6 +264,19 @@ func (s *Store) BeginPrepare(id string) error {
 		}
 		seg.PrepareStartedAt = s.now()
 		return nil
+	})
+}
+
+// AbortPrepare sends a Preparing segment back to Discovered. It is for a
+// prepare that stopped before recording anything, so the segment is read
+// again later and waits like any segment not read yet.
+func (s *Store) AbortPrepare(id string) error {
+	return s.updateSegment(id, func(seg *journal.Segment) error {
+		if seg.State != journal.StatePreparing {
+			return fmt.Errorf("%w: segment %s is %s, not preparing", journal.ErrInvalidTransition, shortID(id), seg.State)
+		}
+		seg.PrepareStartedAt = time.Time{}
+		return transition(seg, journal.StateDiscovered)
 	})
 }
 
@@ -424,6 +449,7 @@ func copySegment(seg *journal.Segment) journal.Segment {
 			out.Destinations[name] = &d
 		}
 	}
+	out.DestinationResends = maps.Clone(seg.DestinationResends)
 	return out
 }
 

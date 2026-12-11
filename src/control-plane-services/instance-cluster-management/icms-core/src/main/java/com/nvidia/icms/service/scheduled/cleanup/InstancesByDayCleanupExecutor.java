@@ -72,6 +72,38 @@ public class InstancesByDayCleanupExecutor implements
     }
 
     @Override
+    public boolean hasMainRecordsForDay(Instant day) {
+        return instanceV2Repository.getInstanceV2Repo()
+                .findInstanceIdsByCreationBucket(day).iterator().hasNext();
+    }
+
+    @Override
+    public void cleanupRecordsFromMainTable(Instant day) {
+        var page = new SliceResult<InstanceV2Entity>(null,
+                icmsConfigurationProperties.getDatabaseCleanupDbPageSize());
+        do {
+            page = new SliceResult<>(instanceV2Repository.getInstanceV2Repo()
+                    .findInstancesByCreationBucketPaged(day, page.generateCassandraPageRequest()),
+                    page.getLimit());
+            page.getResult().forEach(this::cleanupInstance);
+        } while (page.hasNextData());
+    }
+
+    private void cleanupInstance(InstanceV2Entity instance) {
+        Optional<InstanceRequestV2Entity> request =
+                instanceRequestV2Repository.findRequestById(instance.getRequestId());
+        if (request.isEmpty()) {
+            log.info("InstancesByDayCleanupExecutor : RequestId {} InstanceId {}: terminating instance because request does not exist.",
+                    instance.getRequestId(), instance.getInstanceId());
+            instanceV2Repository.delete(instance, true);
+        } else {
+            log.info("InstancesByDayCleanupExecutor : RequestId {} InstanceId {}: terminating instance due to age.",
+                    instance.getRequestId(), instance.getInstanceId());
+            expiredInstanceTerminateService.terminateExpiredInstances(List.of(instance));
+        }
+    }
+
+    @Override
     public void cleanupRecordsByDay(Instant day) {
         SliceResult<InstanceByDayEntity> entities = new SliceResult<>(null,
                                                                                   icmsConfigurationProperties.getDatabaseCleanupDbPageSize());
