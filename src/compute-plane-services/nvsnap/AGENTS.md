@@ -143,12 +143,11 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
   asks for exactly that: an output such as the `wc` array of `ibv_poll_cq` or
   the pointer `cuMemAlloc` returns through, or a release such as the free
   behind the application's `cuMemFree`. Nothing the application did not ask
-  for is ever changed. The one exception is the checkpoint itself: between a
-  successful `quiesce` and the matching `load`, the checkpoint steps described
-  in `docs/design/GPUSHARE.md` may save, replace or free application-owned GPU
-  state. While they do, the application's CUDA calls stay gated, and a process
-  whose state is not fully restored stays stopped until a retry restores it or
-  it is doomed.
+  for is ever changed. The one exception is the checkpoint itself: from
+  `quiesce` until the process resumes, the checkpoint steps in
+  `docs/design/GPUSHARE.md` may save, replace, free and recreate
+  application-owned GPU state, under the gating and failure handling that
+  document describes.
 - **9.** A number is not an identity. Before acting on a recorded fd, handle or
   pointer, check that it still names the same object (for an fd, `st_dev`
   and `st_ino`). The application may have closed it, and the kernel or
