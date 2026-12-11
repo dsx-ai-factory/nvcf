@@ -243,7 +243,7 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 	if !ok || now != want {
 		l = l.WithField("logRun", "unverified: the container restarted during the read; this tail may be a later run's")
 	}
-	l.WithField("logTail", lastBytes(redact.String(string(b)), gpushareLogTailMax)).Warn(msg)
+	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn(msg)
 }
 
 // containerRestartCount is container's restart count in pod's status.
@@ -305,12 +305,17 @@ func recordText(s string) string {
 	return truncate(redact.String(s), groupReasonMax)
 }
 
-// lastBytes is the end of s, at most n bytes, marked when cut. s is
-// redacted first, as truncateMiddle's is.
+// lastBytes is the end of s, at most n bytes, redacted, marked when cut.
+// A cut starts at a line (fromLineStart), so that no secret's end is kept
+// without its key, and only what it keeps is redacted: s can be
+// megabytes. What redaction leaves longer than n is cut again, safely now.
 func lastBytes(s string, n int) string {
-	s = redact.String(s)
 	if len(s) <= n {
-		return s
+		return redact.String(s)
 	}
-	return "… " + s[len(s)-n:]
+	s = redact.String(fromLineStart(s[len(s)-n:]))
+	if len(s) > n {
+		s = s[len(s)-n:]
+	}
+	return "… " + s
 }

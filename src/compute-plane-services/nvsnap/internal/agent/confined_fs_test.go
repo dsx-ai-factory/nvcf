@@ -166,6 +166,15 @@ func TestConfinedDirReadTail(t *testing.T) {
 	if b, err := d.readTail("restore.log", 1<<20); err != nil || len(b) != 118 {
 		t.Errorf("whole log: %d bytes, %v", len(b), err)
 	}
+	// A cut inside a line drops that line's end: it can be a secret whose
+	// key the cut left behind, which nothing can redact.
+	part := "x token=" + "SECRETVALUE1234\nRestoring FAILED.\n"
+	if err := os.WriteFile(filepath.Join(dir, "cut.log"), []byte(part), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := d.readTail("cut.log", int64(len("1234\nRestoring FAILED.\n"))); err != nil || string(b) != "Restoring FAILED.\n" {
+		t.Errorf("tail cut inside a line = %q, %v; want the next whole line", b, err)
+	}
 	if err := syscall.Mkfifo(filepath.Join(dir, "fifo"), 0o644); err != nil {
 		t.Fatal(err)
 	}

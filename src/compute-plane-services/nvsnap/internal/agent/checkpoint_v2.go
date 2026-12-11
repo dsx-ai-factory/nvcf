@@ -879,10 +879,11 @@ func tailOfFile(path string, n int) string {
 }
 
 // tailOfText is tailOfFile on a log's content.
+//
+// The lines kept are redacted (redactLines) before they are joined: the
+// join can hide a secret from the redactor. Only they are: content can be
+// a megabyte.
 func tailOfText(content string, n int) string {
-	// Redacted first (internal/redact): the join below can hide a secret
-	// from the redactor, such as a private key's body lines.
-	content = redact.String(content)
 	lines := strings.Split(strings.TrimSpace(content), "\n")
 	// CRIU's first errors name the cause; the tail is how it gave up
 	// ("Unfreezing tasks", "Dumping FAILED"). Report both.
@@ -901,8 +902,11 @@ func tailOfText(content string, n int) string {
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	tail := strings.Join(lines, " | ")
+	tail := strings.Join(redactLines(lines), " | ")
 	if len(first) > 0 {
+		for i := range first {
+			first[i] = redact.String(first[i])
+		}
 		return "first errors: " + strings.Join(first, " | ") + " ... " + tail
 	}
 	return tail
