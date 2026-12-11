@@ -171,6 +171,8 @@ func RegisterAgent() {
 			AgentAuthTotal,
 		)
 		prometheus.MustRegister(lifecycleCollectors...)
+		prometheus.MustRegister(healthCollectors...)
+		seedHealth()
 		prometheus.MustRegister(IdentityRestoreDecisions)
 		for _, d := range IdentityDecisions {
 			IdentityRestoreDecisions.WithLabelValues(d)
