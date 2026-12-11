@@ -303,8 +303,9 @@ async fn watch_stargate_endpoint(
     }
 }
 
-fn watch_deadline(idle_timeout: Option<Duration>) -> Option<Instant> {
-    idle_timeout.map(|idle_timeout| Instant::now() + idle_timeout)
+/// A timeout too large to represent as an instant waits without a bound.
+pub(super) fn watch_deadline(idle_timeout: Option<Duration>) -> Option<Instant> {
+    idle_timeout.and_then(|idle_timeout| Instant::now().checked_add(idle_timeout))
 }
 
 /// Returns `None` when the deadline passes before the future completes.

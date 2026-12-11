@@ -1873,16 +1873,14 @@ async fn silent_watch_reconnects_after_the_idle_timeout_and_keeps_its_routers() 
             (delay, watch_response(&["router-1:50071"], &[]))
         })
         .collect();
+    let reconnect = Arc::new(Notify::new());
     let mut server = ScriptedWatchServer::spawn(vec![
         ScriptedWatch {
             gate: None,
             snapshots: heartbeats,
             end: ScriptedWatchEnd::Silent,
         },
-        ScriptedWatch::sends(
-            vec![watch_response(&["router-2:50071"], &[])],
-            ScriptedWatchEnd::Silent,
-        ),
+        ScriptedWatch::gated(&reconnect, vec![watch_response(&["router-2:50071"], &[])]),
     ])
     .await;
     let metrics = PylonMetrics::new().expect("metrics should build");
@@ -1907,11 +1905,18 @@ async fn silent_watch_reconnects_after_the_idle_timeout_and_keeps_its_routers() 
         &["router-1:50071"],
         "a timed-out watch should keep its routers until the new watch sends a snapshot",
     );
+    // Release within the idle timeout so the reconnect does not time out too.
+    reconnect.notify_one();
     discovery.wait_for_routers(&["router-2:50071"]).await;
     assert_metrics(&metrics, &["pylon_watch_stargates_timeouts_total 1"]);
 
     discovery.stop().await;
     server.shutdown().await;
+}
+
+#[test]
+fn watch_idle_timeout_too_large_for_an_instant_waits_without_a_bound() {
+    assert_eq!(watch_deadline(Some(Duration::MAX)), None);
 }
 
 #[tokio::test]
