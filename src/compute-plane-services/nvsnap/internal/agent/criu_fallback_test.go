@@ -651,7 +651,7 @@ func TestRecordRefusal(t *testing.T) {
 	log := logrus.NewEntry(logrus.New())
 	leader := ready(enginePod(0))
 	refuse := func(why string) {
-		if err := c.recordRefusal(context.Background(), key, fnScope(t, a), 0, []string{"cache://cfg"}, 1, leader, why, log); err != nil {
+		if err := c.recordRefusal(context.Background(), key, fnScope(t, a), 0, []string{"cache://cfg"}, 1, leader, "fn-uid", why, log); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -681,7 +681,7 @@ func TestRecordRefusalLeavesAnotherCapture(t *testing.T) {
 	a2, _ := fallbackAgent(t, record(criuGroupConfigMapName(key), map[string]string{
 		"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), groupAgentBundleKey: fbBundle}))
 	c := &criuAutoRestorer{a: a2}
-	if err := c.recordRefusal(context.Background(), key, fnScope(t, a2), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "preflight: x", logrus.NewEntry(logrus.New())); err != nil {
+	if err := c.recordRefusal(context.Background(), key, fnScope(t, a2), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "fn-uid", "preflight: x", logrus.NewEntry(logrus.New())); err != nil {
 		t.Errorf("another agent's capture taken for an error: %v", err)
 	}
 	if d := getRecord(t, a2, criuGroupConfigMapName(key)); d["state"] != criuGroupStateCapturing {
@@ -698,7 +698,7 @@ func TestRecordRefusalWithCompanionFallsBack(t *testing.T) {
 	scope := fnScope(t, a)
 	uris := []string{"cache://cfg", "cache://kv"}
 	key := criuGroupKey(instanceConfigURIOf(uris), scope)
-	if err := c.recordRefusal(context.Background(), key, scope, 0, uris, 1, ready(enginePod(0)), "preflight: kv-0: MPTCP", logrus.NewEntry(logrus.New())); err != nil {
+	if err := c.recordRefusal(context.Background(), key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", logrus.NewEntry(logrus.New())); err != nil {
 		t.Fatal(err)
 	}
 	if d := getRecord(t, a, criuGroupConfigMapName(key)); d["state"] != criuGroupStateFailed {

@@ -120,7 +120,7 @@ frozen, the refusal spends no capture attempt (the claim's count is given back).
 restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture.
 
 A refusal is of the namespace it refused, told by the namespace's UID, and of the bundle that refused it: the
-record holds `refused.<namespace UID>=<bundle>` for each namespace refused (`refusedIn`, `isRefusal` in
+record holds `refused.<namespace UID>=<bundle>/<write token>` for each namespace refused (`refusedIn`, `isRefusal` in
 `criu_fallback.go`). What the preflight found may belong to one deployment only: a companion admitted by an older
 webhook, before it injected `GODEBUG=multipathtcp=0`, holds MPTCP sockets that the same companion admitted after the
 fix does not. A namespace deleted and recreated under its old name has a new UID, so it is decided afresh.
@@ -147,6 +147,15 @@ refusal or one of its aliases cannot be written, the capture is left to be tried
 unwritten refusal would leave the configuration admitted for CRIU and not falling back. The retry finds a refusal
 already written and writes only what is missing. In the webhook, a namespace whose UID cannot be read is not taken
 for another: it falls back on the record (the cachedir always serves).
+
+The refusal is of the namespace the preflight ran in: its UID is read before the preflight, and the refusal is written
+under that UID only if the namespace still has it. A namespace deleted, or recreated under its name, while the
+preflight ran gets no refusal; its own instance is preflighted. A write whose reply is lost (an ambiguous error) may
+have committed: the record is read again, and a refusal there carrying this agent's write token is its own, so it is
+observed once (the `CaptureRefused` count and the `NvsnapCaptureRefused` event) and the leader settles. The token
+stays the same across tries until the refusal is observed, so a later try recognises an earlier one's write. If the
+re-read fails too, the leader is retried; a retry that the record check ends before the refusal is reached does not
+observe it (the record already makes the namespace fall back).
 
 ### 2.6 A workload that fails under the gpushare library
 

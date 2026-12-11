@@ -142,7 +142,8 @@ func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
 
 // refusalKeyPrefix keys, on a record of a preflight refusal, each
 // namespace the preflight refused: refused.<namespace UID> = the agent
-// bundle it was refused under. A refusal is of a namespace (by UID, so a
+// bundle it was refused under, "/", and the token of the agent's write
+// (recordRefusal: how it knows a write whose reply was lost for its own). A refusal is of a namespace (by UID, so a
 // namespace recreated under its old name is a new one) and a bundle: once
 // recorded, a namespace is not preflighted again under that bundle, and
 // one namespace's refusal does not displace another's.
@@ -160,7 +161,13 @@ func isRefusal(d map[string]string) bool {
 // keyed by namespace UID refuses none: each namespace is preflighted
 // again, once.
 func refusedIn(d map[string]string, nsUID, bundle string) bool {
-	return nsUID != "" && bundle != "" && d[refusalKeyPrefix+nsUID] == bundle
+	return nsUID != "" && bundle != "" && refusalBundle(d[refusalKeyPrefix+nsUID]) == bundle
+}
+
+// refusalBundle is the bundle of a refused.<UID> value: before its token.
+func refusalBundle(v string) string {
+	b, _, _ := strings.Cut(v, "/")
+	return b
 }
 
 // namespaceUID is the UID of namespace ns, read from the API server and

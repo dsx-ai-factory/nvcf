@@ -929,6 +929,14 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		log.WithError(serr).Info("CRIU group capture: waiting for the node agents to settle")
 		return true
 	}
+	// The namespace the preflight runs in, by its UID read now: a refusal
+	// is written for that namespace only (recordRefusal), not for one
+	// recreated under its name while the preflight runs.
+	nsUID, uerr := a.namespaceUID(ctx, leader.Namespace)
+	if uerr != nil {
+		log.WithError(uerr).Info("CRIU group capture: cannot read the namespace; tried again")
+		return true
+	}
 	// Everything that would fail the capture, found before it is claimed:
 	// a capture that fails stops the instance and uses an attempt.
 	findings := a.capturePreflight(withCaptureIntent(ctx), ranks, companions, companionContainers, log)
@@ -947,7 +955,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		}
 		log.WithField("blocking", len(b)).Warn("CRIU group capture: skipped; the preflight found what would fail it")
 		if why := configurationRefusal(b); why != "" {
-			if rerr := c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, why, log); rerr != nil {
+			if rerr := c.recordRefusal(ctx, key, scope, drv, uris, len(ranks), leader, nsUID, why, log); rerr != nil {
 				// Nothing is settled: unrecorded, the refusal would leave
 				// the configuration admitted for CRIU in this namespace,
 				// not falling back, and the leader decided for good.
@@ -1634,54 +1642,82 @@ func processConfigChanged(data map[string]string, members []*corev1.Pod, ranks i
 // instance with companions is keyed by all its members, its pods by their
 // own configuration.
 //
+// nsUID is the UID of leader's namespace read before the preflight ran:
+// the refusal is written for that namespace only. One deleted or recreated
+// under the same name since is another namespace, whose own instance is
+// preflighted; nothing is written then.
+//
 // err when the refusal, or an alias of it, is not written: the caller
 // settles nothing and tries again, which finds the refusal already
-// recorded and writes what is missing.
-func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string, drv int, uris []string, ranks int, leader *corev1.Pod, why string, log *logrus.Entry) error {
-	uid, err := c.a.namespaceUID(ctx, leader.Namespace)
-	if err != nil {
+// recorded and writes what is missing. A write whose reply was lost (an
+// ambiguous error) may have committed: the record is read again, and a
+// refusal found there with this agent's token is this agent's, observed
+// once (its metric and event) as one whose reply came back.
+func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string, drv int, uris []string, ranks int, leader *corev1.Pod, nsUID, why string, log *logrus.Entry) error {
+	now, err := c.a.namespaceUID(ctx, leader.Namespace)
+	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
+	if now != nsUID {
+		log.WithFields(logrus.Fields{"preflighted": nsUID, "now": now}).
+			Info("CRIU group capture: the namespace was deleted or recreated during the preflight; its refusal is not recorded, and a namespace of that name now is preflighted on its own")
+		return nil
+	}
 	bundle := c.a.currentBundle()
+	// This agent's token for the refusal, the same on every try until the
+	// refusal is observed, so a try whose reply was lost is recognised.
+	pending := "refusal/" + key + "/" + nsUID
+	t, _ := c.attempted.LoadOrStore(pending, bundle+"/"+c.a.config.NodeName+"-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+	token := t.(string)
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	record, err := c.takeGroupRecord(ctx, key, drv, leader, len(uris), func(d, prev map[string]string) {
 		if isRefusal(prev) {
 			// Other namespaces' refusals under this bundle; those of an
 			// older bundle are over (it tries CRIU again).
 			for k, v := range prev {
-				if strings.HasPrefix(k, refusalKeyPrefix) && v == bundle {
+				if strings.HasPrefix(k, refusalKeyPrefix) && refusalBundle(v) == bundle {
 					d[k] = v
 				}
 			}
 		}
-		d[refusalKeyPrefix+uid] = bundle
+		d[refusalKeyPrefix+nsUID] = token
 		d["state"], d["reason"] = criuGroupStateFailed, truncate(why, groupReasonMax)
 		if n, _ := strconv.Atoi(d["captures"]); n > 0 {
 			d["captures"] = strconv.Itoa(n - 1)
 		}
 	})
 	if err != nil {
-		return err
+		cur, gerr := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+		if gerr != nil || cur.Data[refusalKeyPrefix+nsUID] != token {
+			return err
+		}
+		record = cur // committed; its reply was lost
 	}
 	if record == nil {
 		// Not taken: the record refuses this namespace already (an earlier
-		// try whose alias write failed, or another agent of it), another
-		// namespace's refusal was written at the same moment, or another
-		// agent's capture holds the record.
-		cur, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+		// try whose alias write failed or whose reply was lost, or another
+		// agent of it), another namespace's refusal was written at the same
+		// moment, or another agent's capture holds the record.
+		cur, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 		if err != nil {
 			return err
 		}
-		if !refusedIn(cur.Data, uid, bundle) {
+		if !refusedIn(cur.Data, nsUID, bundle) {
 			if isRefusal(cur.Data) {
 				return errors.New("another namespace's refusal was recorded at the same moment")
 			}
+			c.attempted.CompareAndDelete(pending, token)
 			return nil // another agent captures it
 		}
+		if cur.Data[refusalKeyPrefix+nsUID] == token {
+			record = cur
+		} else {
+			c.attempted.CompareAndDelete(pending, token) // another agent's refusal
+		}
 	}
-	if record != nil {
-		// Observed once, when the refusal is written: before the aliases,
-		// whose write may fail and be retried (the retry finds the record
-		// written, record nil, and observes nothing again).
+	if record != nil && c.attempted.CompareAndDelete(pending, token) {
+		// Observed once, when the refusal is known written: before the
+		// aliases, whose write may fail and be retried.
 		log.Warn("CRIU group capture: recorded as refused; the configuration falls back in this namespace under this agent version, and any other namespace of it is preflighted again")
 		c.observeRefusal(ctx, key, leader, ranks, why, log)
 	}

@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	k8sevents "k8s.io/client-go/tools/record"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
@@ -46,8 +47,11 @@ type refusalBed struct {
 
 	mu         sync.Mutex
 	preflights map[string]int // host preflights asked, by namespace
-	leaders    map[string]*corev1.Pod
-	serial     int
+	// onPreflight, when set, runs while a member's host preflight is
+	// outstanding (before its node agent answers).
+	onPreflight func(ns string)
+	leaders     map[string]*corev1.Pod
+	serial      int
 }
 
 func newRefusalBed(t *testing.T, namespaces ...string) *refusalBed {
@@ -66,7 +70,11 @@ func newRefusalBed(t *testing.T, namespaces ...string) *refusalBed {
 		ns, pod, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, prefix), "/")
 		b.mu.Lock()
 		b.preflights[ns]++
+		hook := b.onPreflight
 		b.mu.Unlock()
+		if hook != nil {
+			hook(ns)
+		}
 		_ = json.NewEncoder(w).Encode([]PreflightFinding{{Pod: pod, Container: r.URL.Query().Get("container"), Severity: preflightBlock,
 			Check: "socket", Detail: "process 7 (nats-server) holds MPTCP sockets"}})
 	}))
@@ -99,21 +107,36 @@ func newRefusalBed(t *testing.T, namespaces ...string) *refusalBed {
 // UID of its own.
 func (b *refusalBed) createNamespace(ns string) {
 	b.t.Helper()
-	b.serial++
-	n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: types.UID(ns + "-uid-" + strconv.Itoa(b.serial)),
-		Labels: map[string]string{"function-version-id": "pfr-version"}}}
-	if _, err := b.cs.CoreV1().Namespaces().Create(context.Background(), n, metav1.CreateOptions{}); err != nil {
+	if err := b.tryCreateNamespace(ns); err != nil {
 		b.t.Fatal(err)
 	}
+}
+
+func (b *refusalBed) tryCreateNamespace(ns string) error {
+	b.mu.Lock()
+	b.serial++
+	uid := types.UID(ns + "-uid-" + strconv.Itoa(b.serial))
+	b.mu.Unlock()
+	n := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns, UID: uid,
+		Labels: map[string]string{"function-version-id": "pfr-version"}}}
+	_, err := b.cs.CoreV1().Namespaces().Create(context.Background(), n, metav1.CreateOptions{})
+	return err
 }
 
 // recreateNamespace deletes ns and creates it again under its old name.
 func (b *refusalBed) recreateNamespace(ns string) {
 	b.t.Helper()
-	if err := b.cs.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{}); err != nil {
+	if err := b.tryRecreateNamespace(ns); err != nil {
 		b.t.Fatal(err)
 	}
-	b.createNamespace(ns)
+}
+
+// tryRecreateNamespace is recreateNamespace, safe off the test goroutine.
+func (b *refusalBed) tryRecreateNamespace(ns string) error {
+	if err := b.cs.CoreV1().Namespaces().Delete(context.Background(), ns, metav1.DeleteOptions{}); err != nil {
+		return err
+	}
+	return b.tryCreateNamespace(ns)
 }
 
 // newLeader replaces ns's one-pod instance with a new, Ready one.
@@ -125,7 +148,9 @@ func (b *refusalBed) newLeader(ns string) *corev1.Pod {
 			b.t.Fatal(err)
 		}
 	}
+	b.mu.Lock()
 	b.serial++
+	b.mu.Unlock()
 	p := withLibrary(admittedPod(0, 1, time.Second))
 	p.Namespace = ns
 	p.UID = types.UID(ns + "-pod-" + strconv.Itoa(b.serial))
@@ -343,14 +368,109 @@ func TestRefusalObservedOnceWhenAnAliasWriteFails(t *testing.T) {
 	// The alias is the configuration's own key in another scope: written
 	// beside the instance's record.
 	uris := []string{"cache://cfg"}
-	_ = c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), "preflight: kv-0: MPTCP", log)
+	_ = c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), pfrOldUID, "preflight: kv-0: MPTCP", log)
 	if !aliasFailed {
 		t.Fatal("no alias write was tried")
 	}
-	if err := c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), "preflight: kv-0: MPTCP", log); err != nil {
+	if err := c.recordRefusal(context.Background(), key, "", 0, uris, 1, leaderIn(pfrOld), pfrOldUID, "preflight: kv-0: MPTCP", log); err != nil {
 		t.Fatalf("the retry did not write the alias: %v", err)
 	}
 	if got := strings.Count(logs.String(), "outcome="+metrics.CaptureRefused); got != 1 {
 		t.Errorf("the refusal was observed %d times, want once\n%s", got, logs.String())
+	}
+}
+
+// A namespace recreated under its old name while its predecessor's
+// preflight is outstanding is not given the predecessor's refusal: the
+// refusal is of the namespace the preflight ran in, by the UID read
+// before it, so the new namespace is decided afresh.
+func TestRefusalNamespaceRecreatedDuringPreflight(t *testing.T) {
+	b := newRefusalBed(t, pfrOld)
+	var once sync.Once
+	b.onPreflight = func(ns string) {
+		once.Do(func() {
+			if err := b.tryRecreateNamespace(ns); err != nil {
+				t.Errorf("recreating %s: %v", ns, err)
+			}
+		})
+	}
+	if !b.deliver(b.newLeader(pfrOld)) {
+		t.Fatal("the capture was left to be tried again")
+	}
+	if b.fallsBack(pfrOld) {
+		t.Error("the namespace recreated during the preflight falls back on its predecessor's refusal")
+	}
+	b.mu.Lock()
+	b.onPreflight = nil
+	b.mu.Unlock()
+	if !b.deliver(b.newLeader(pfrOld)) {
+		t.Fatal("the recreated namespace's capture was left to be tried again")
+	}
+	if n := b.preflighted(pfrOld); n != 2 {
+		t.Errorf("preflights %d, want 2: the recreated namespace's instance gets its own check", n)
+	}
+	if !b.fallsBack(pfrOld) {
+		t.Error("the recreated namespace does not fall back on its own refusal")
+	}
+}
+
+// A refusal whose write committed but whose reply was lost (an
+// ambiguous write error) is tried again, and the retry finds it written:
+// the configuration falls back, and the refusal is observed once, its
+// NvsnapCaptureRefused event and refused-capture summary included.
+func TestRefusalLostWriteReplyObservedOnce(t *testing.T) {
+	b := newRefusalBed(t, pfrOld)
+	ctx := context.Background()
+	scope, err := b.a.criuGroupScope(ctx, pfrOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	lg := logrus.New()
+	lg.SetOutput(&logs)
+	b.a.log = lg
+	rec := k8sevents.NewFakeRecorder(16)
+	b.a.events = rec
+	leader := b.newLeader(pfrOld)
+	name := criuGroupConfigMapName(criuGroupKeyDriver(criuURI(leader), scope, b.a.keyDriver(ctx)))
+	dropped := false
+	b.cs.PrependReactor("create", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		cm, ok := act.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		if !ok || cm.Name != name || dropped {
+			return false, nil, nil
+		}
+		dropped = true
+		// Committed; the reply is lost.
+		committed := cm.DeepCopy()
+		committed.Namespace = act.GetNamespace()
+		if err := b.cs.Tracker().Create(corev1.SchemeGroupVersion.WithResource("configmaps"), committed, committed.Namespace); err != nil {
+			t.Errorf("committing the record: %v", err)
+		}
+		return true, nil, apierrors.NewServerTimeout(corev1.Resource("configmaps"), "create", 1)
+	})
+	settled := b.deliver(leader)
+	if cm, err := b.cs.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, name, metav1.GetOptions{}); err != nil || !strings.HasPrefix(cm.Data["reason"], preflightRefusalPrefix) {
+		t.Fatalf("the dropped reply's write did not commit: %v %v", cm, err)
+	}
+	if !dropped {
+		t.Fatal("the record's create was never tried: the preflight did not refuse")
+	}
+	if !settled && !b.deliver(leader) {
+		t.Fatal("the retried capture was not settled")
+	}
+	if !b.fallsBack(pfrOld) {
+		t.Error("the committed refusal does not make the namespace fall back")
+	}
+	if got := strings.Count(logs.String(), "outcome="+metrics.CaptureRefused); got != 1 {
+		t.Errorf("refused-capture summaries: %d, want 1\n%s", got, logs.String())
+	}
+	events := 0
+	for len(rec.Events) > 0 {
+		if strings.Contains(<-rec.Events, eventCaptureRefused) {
+			events++
+		}
+	}
+	if events != 1 {
+		t.Errorf("%s events: %d, want 1", eventCaptureRefused, events)
 	}
 }
