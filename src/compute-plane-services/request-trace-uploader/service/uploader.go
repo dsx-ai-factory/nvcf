@@ -592,7 +592,8 @@ func (u *Uploader) Run(ctx context.Context) error {
 	}
 
 	u.health.SetReady(false)
-	u.beginDrain()
+	// Arm the shutdown budgets before waiting for an automatic release's
+	// journal writes to leave the locked drain boundary.
 	drainBegan := time.Now()
 	stopBy = drainBegan.Add(u.cfg.DrainTimeout)
 	drainTimer := time.AfterFunc(u.cfg.DrainTimeout, stopWork)
@@ -600,6 +601,9 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// A cancel, as in the quiet wait, so a cut-off create is interrupted.
 	scanCutoff := time.AfterFunc(u.cfg.DrainTimeout-u.cfg.DrainQuiet, stopScanWork)
 	defer scanCutoff.Stop()
+	listenerCtx, stopListener := context.WithTimeout(work, min(u.cfg.DrainTimeout/2, u.cfg.DrainTimeout-u.cfg.DrainQuiet))
+	defer stopListener()
+	u.beginDrain()
 	close(stopScan)
 	// The extension stops taking requests now. It stops beside the quiet
 	// wait, not after it, so the wait does not hold it back. Its requests
@@ -607,8 +611,6 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// they wrote is read. The listener stops by half the drain timeout, and no
 	// later than the wait's cutoff, so the flush and delivery keep
 	// the rest. Its ungated paths stay served until Run returns.
-	listenerCtx, stopListener := context.WithTimeout(work, min(u.cfg.DrainTimeout/2, u.cfg.DrainTimeout-u.cfg.DrainQuiet))
-	defer stopListener()
 	extDone := u.stopExtension(listenerCtx, work, stopGated, endFlushLoop)
 	scanLoop.Wait()
 	stopPollLoop := func() {

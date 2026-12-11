@@ -53,6 +53,94 @@ func newInternalUploader(t *testing.T, spool *uploadertest.Spool, client backend
 	return u
 }
 
+type drainContextBackend struct {
+	*backendtest.Fake
+	submitting chan context.Context
+}
+
+func (b *drainContextBackend) Submit(ctx context.Context, _ backend.SubmitRequest) (string, error) {
+	b.submitting <- ctx
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+type drainContextTask struct {
+	hookTask
+	flushing chan context.Context
+}
+
+func (s *drainContextTask) Flush(ctx context.Context) error {
+	s.flushing <- ctx
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRunArmsDrainDeadlinesBeforeWaitingForRelease(t *testing.T) {
+	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("closed", 1)).Bytes())
+	spool.Roll(uploadertest.NewSegment().Member(uploadertest.RequestEnd("active", 2)).Bytes())
+	fake := &drainContextBackend{Fake: backendtest.NewFake(), submitting: make(chan context.Context, 1)}
+	task := &drainContextTask{flushing: make(chan context.Context, 1)}
+	u := newInternalUploader(t, spool, fake)
+	u.cfg.HealthAddr = "127.0.0.1:0"
+	u.cfg.DrainTimeout = 200 * time.Millisecond
+	u.cfg.DrainQuiet = 100 * time.Millisecond
+	u.ext.Spool = task
+	attempted := make(chan struct{}, 1)
+	u.point = func(name string) {
+		if name == pointDrainLockAttempt {
+			attempted <- struct{}{}
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- u.Run(ctx) }()
+	// Join Run before the fixture closes its journal, including on failure.
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Run: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Run did not finish after releasing the drain lock")
+		}
+	}()
+	waitContext := func(ch <-chan context.Context) context.Context {
+		t.Helper()
+		select {
+		case ctx := <-ch:
+			return ctx
+		case <-time.After(5 * time.Second):
+			t.Fatal("background work did not start")
+			return nil
+		}
+	}
+	scanning := waitContext(fake.submitting)
+	periodic := waitContext(task.flushing)
+	// Model ReleaseStranded holding the boundary across a journal write.
+	u.drainMu.Lock()
+	defer u.drainMu.Unlock()
+	cancel()
+	select {
+	case <-attempted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not attempt the drain lock")
+	}
+	for _, work := range []struct {
+		name string
+		ctx  context.Context
+	}{{"scan cutoff", scanning}, {"drain timeout", periodic}} {
+		select {
+		case <-work.ctx.Done():
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s was not armed while shutdown waited for the drain lock", work.name)
+		}
+	}
+}
+
 func TestDrainTakesClosedWorkBeyondThePrepareAheadBound(t *testing.T) {
 	spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
 	for range 21 {
