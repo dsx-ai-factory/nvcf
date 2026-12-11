@@ -437,6 +437,14 @@ The `VERSION` file in the stack directory names the train the next
 branch cut will open. On `main` it is the only thing that moves, and it
 moves through the pull request `branch-cut` generates.
 
+A branch cut always bumps the minor, and a breaking `!` commit or pull
+request title does not change a stack's version. To release a stack major,
+the pull request that makes the breaking change compares `VERSION` with the
+stack's last stable tag. If `VERSION`'s major is not already higher, the
+pull request sets `VERSION` to the next major (`X+1.0.0`). The next branch cut
+then opens `vX+1.0`. Later breaking changes for the same train leave
+`VERSION` alone.
+
 ### Cutting a train
 
 `workflow_dispatch` on `release-tags` with `operation=branch-cut` and

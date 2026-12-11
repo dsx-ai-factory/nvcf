@@ -23,6 +23,44 @@ resource.
 - Keep a dependency in the stack that installs or creates it.
 - Follow the nearest nested `AGENTS.md` when it adds stack-specific guidance.
 
+## Stack Versions
+
+A stack's version comes only from the `VERSION` file in its directory, not
+from commit or pull request titles. The stacks never run semantic-release, so
+a breaking `!` title such as `feat(stack)!:` does not make a major release.
+
+- A branch cut releases the train named in `VERSION` and opens a pull request
+  that bumps `VERSION` on `main` to the next minor (`X.Y+1.0`). Release
+  branches only add patches.
+- Nothing bumps a stack's major automatically. Without a `VERSION` change, a
+  breaking change ships in the next minor train.
+
+### Breaking stack changes
+
+A change is breaking when an existing install cannot take it as an ordinary
+upgrade. Examples include a one-way data or schema migration, a new major
+version of a pinned chart or service, and a removed or renamed setting.
+
+For a breaking change, compare `VERSION` with the stack's last stable release:
+
+```bash
+stack=self-managed   # or nvcf-compute-plane, observability
+git fetch --tags origin
+git tag -l "deploy/stacks/$stack/v*" --sort=-v:refname \
+  | grep -E '/v[0-9]+\.[0-9]+\.[0-9]+$' | head -1   # last stable release
+cat "deploy/stacks/$stack/VERSION"                  # next train
+```
+
+- If the major in `VERSION` is already higher than the last release's major,
+  an earlier change already bumped it. Leave `VERSION` alone.
+- Otherwise, set `VERSION` to the next major (`X+1.0.0`, where `X` is the
+  last release's major) in the same pull request.
+
+When you review a breaking stack change, run the same check.
+
+See "Release branches" in
+[`docs/dev/github-release-process.md`](../../docs/dev/github-release-process.md).
+
 ## Dependency Changes
 
 For every dependency change:
