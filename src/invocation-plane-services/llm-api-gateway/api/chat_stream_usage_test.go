@@ -38,13 +38,13 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/requestctx"
 )
 
-// usageStreamFixture runs one streaming chat request with 4 input and 6 output
-// tokens committed, and returns the client's SSE body and the net limiter charge.
 type usageStreamFixture struct {
 	streamOptions *models.ChatCompletionStreamOptions
 	provider      provider.InferenceProvider
 }
 
+// run sends one streaming chat request with 4 input and 6 output tokens committed,
+// and returns the client's SSE body and the net limiter charge.
 func (f usageStreamFixture) run(t *testing.T) (string, int64) {
 	t.Helper()
 
@@ -99,12 +99,28 @@ func clientDataLines(body string) []string {
 	return lines
 }
 
-func rawChunkEvent(t *testing.T, raw string) provider.StreamEvent {
+// chunkJSON returns an OpenAI chat chunk with the fixed envelope and the given members.
+func chunkJSON(members string) string {
+	return `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m",` + members + `}`
+}
+
+func usageJSON(completion int) string {
+	return `"usage":{"prompt_tokens":4,"completion_tokens":` + strconv.Itoa(completion) +
+		`,"total_tokens":` + strconv.Itoa(4+completion) + `}`
+}
+
+const contentChoicesJSON = `"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]`
+
+func rawChunkEvents(t *testing.T, raws ...string) []provider.StreamEvent {
 	t.Helper()
 
-	var chunk models.ChatCompletionChunk
-	require.NoError(t, json.Unmarshal([]byte(raw), &chunk))
-	return provider.StreamEvent{Chunk: &chunk, Raw: json.RawMessage(raw)}
+	events := make([]provider.StreamEvent, 0, len(raws))
+	for _, raw := range raws {
+		var chunk models.ChatCompletionChunk
+		require.NoError(t, json.Unmarshal([]byte(raw), &chunk))
+		events = append(events, provider.StreamEvent{Chunk: &chunk, Raw: json.RawMessage(raw)})
+	}
+	return events
 }
 
 // The fake backend follows the OpenAI contract: it adds "usage": null to each
@@ -131,17 +147,15 @@ func TestStreamChatCompletion_AnyUsageOptIn_ChargesBackendUsage(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 					t.Errorf("decode upstream request: %v", err)
 				}
-				includeUsage := body.StreamOptions != nil && ptr.Deref(body.StreamOptions.IncludeUsage)
-				usageNull := ""
-				if includeUsage {
-					usageNull = `,"usage":null`
+				isUsageRequested := body.StreamOptions != nil && ptr.Deref(body.StreamOptions.IncludeUsage)
+				content := `"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"length"}]`
+				if isUsageRequested {
+					content += `,"usage":null`
 				}
 				w.Header().Set(echo.HeaderContentType, "text/event-stream")
-				_, _ = io.WriteString(w, `data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"m",`+
-					`"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"length"}]`+usageNull+"}\n\n")
-				if includeUsage {
-					_, _ = io.WriteString(w, `data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"m",`+
-						`"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}`+"\n\n")
+				_, _ = io.WriteString(w, "data: "+chunkJSON(content)+"\n\n")
+				if isUsageRequested {
+					_, _ = io.WriteString(w, "data: "+chunkJSON(`"choices":[],`+usageJSON(3))+"\n\n")
 				}
 				_, _ = io.WriteString(w, "data: [DONE]\n\n")
 			}))
@@ -162,13 +176,13 @@ func TestStreamChatCompletion_AnyUsageOptIn_ChargesBackendUsage(t *testing.T) {
 func TestStreamChatCompletion_UsageOptIn_DecidesClientUsage(t *testing.T) {
 	t.Parallel()
 
-	const (
-		content        = `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"usage":null}`
-		contentNoUsage = `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}`
-		running        = `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}`
-		usageOnly      = `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}`
-		usageExtension = `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7},"nvext":{"worker_id":"w-1"}}`
-		extensionOnly  = `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"nvext":{"worker_id":"w-1"}}`
+	var (
+		content        = chunkJSON(contentChoicesJSON + `,"usage":null`)
+		contentNoUsage = chunkJSON(contentChoicesJSON)
+		running        = chunkJSON(contentChoicesJSON + "," + usageJSON(1))
+		usageOnly      = chunkJSON(`"choices":[],` + usageJSON(3))
+		usageExtension = chunkJSON(`"choices":[],` + usageJSON(3) + `,"nvext":{"worker_id":"w-1"}`)
+		extensionOnly  = chunkJSON(`"choices":[],"nvext":{"worker_id":"w-1"}`)
 	)
 	optIn := &models.ChatCompletionStreamOptions{IncludeUsage: ptr.To(true)}
 
@@ -188,13 +202,9 @@ func TestStreamChatCompletion_UsageOptIn_DecidesClientUsage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			events := make([]provider.StreamEvent, 0, len(tc.chunks))
-			for _, chunk := range tc.chunks {
-				events = append(events, rawChunkEvent(t, chunk))
-			}
 			body, net := usageStreamFixture{
 				streamOptions: tc.streamOptions,
-				provider:      &stubStreamProvider{events: events},
+				provider:      &stubStreamProvider{events: rawChunkEvents(t, tc.chunks...)},
 			}.run(t)
 
 			got := clientDataLines(body)
@@ -231,33 +241,30 @@ func TestStreamChatCompletion_TypedChunks_HideUsageWithoutOptIn(t *testing.T) {
 	require.Equal(t, int64(7), net, "4 input + 3 reported output tokens")
 }
 
-// Running usage (continuous_usage_stats) grows with each chunk, so the last one counts.
+// Running usage (continuous_usage_stats) grows with each chunk, so the last one
+// counts; a stream that does not complete keeps the release.
 func TestStreamChatCompletion_RunningUsage_ChargesLastUsage(t *testing.T) {
 	t.Parallel()
 
-	running := func(completion uint32) string {
-		return `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m",` +
-			`"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}],` +
-			`"usage":{"prompt_tokens":4,"completion_tokens":` + strconv.FormatUint(uint64(completion), 10) +
-			`,"total_tokens":` + strconv.FormatUint(uint64(4+completion), 10) + `}}`
-	}
-	const final = `{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[],` +
-		`"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}`
+	running := func(completion int) string { return chunkJSON(contentChoicesJSON + "," + usageJSON(completion)) }
+	final := chunkJSON(`"choices":[],` + usageJSON(3))
 
 	for _, tc := range []struct {
-		name    string
-		chunks  []string
-		wantNet int64
+		name     string
+		events   []provider.StreamEvent
+		canceled bool
+		wantNet  int64
 	}{
-		{"final usage chunk", []string{running(1), running(2), running(3), final}, 7},
-		{"no final usage chunk", []string{running(1), running(2)}, 6},
+		{"final usage chunk", rawChunkEvents(t, running(1), running(2), running(3), final), false, 7},
+		{"no final usage chunk", rawChunkEvents(t, running(1), running(2)), false, 6},
+		{"canceled after running usage", rawChunkEvents(t, running(1), running(2)), true, 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			events := make([]provider.StreamEvent, 0, len(tc.chunks))
-			for _, chunk := range tc.chunks {
-				events = append(events, rawChunkEvent(t, chunk))
+			events := tc.events
+			if tc.canceled {
+				events = append(events, provider.StreamEvent{Err: context.Canceled})
 			}
 			_, net := usageStreamFixture{
 				streamOptions: &models.ChatCompletionStreamOptions{IncludeUsage: ptr.To(true)},

@@ -218,7 +218,7 @@ func (h *OpenAIChatHandlers) streamChatCompletionWithSender(
 		return err
 	}
 
-	hideUsage := !clientRequestedUsage(request)
+	shouldHideUsage := !hasClientUsageOptIn(request)
 	interval := h.streamHeartbeatInterval()
 	var heartbeat *time.Ticker
 	var heartbeatCh <-chan time.Time
@@ -261,7 +261,7 @@ func (h *OpenAIChatHandlers) streamChatCompletionWithSender(
 			continue
 		}
 
-		payload, err := clientChatChunkPayload(event, responseModel, hideUsage)
+		payload, err := clientChatChunkPayload(event, responseModel, shouldHideUsage)
 		if err != nil {
 			return err
 		}
@@ -392,20 +392,25 @@ func (h *OpenAIChatHandlers) wrapStreamForFinalization(
 			if chunk := event.Chunk; chunk != nil && usageHasTokenCounts(chunk.Usage) {
 				usage := *chunk.Usage
 				lastUsage = &usage
-				// Running usage (continuous_usage_stats) rides on content chunks and grows;
-				// the final usage chunk has no choices.
-				if len(chunk.Choices) == 0 {
+				// Running usage (continuous_usage_stats) rides on content chunks and grows,
+				// so only the final usage chunk or a completed stream settles it.
+				if isUsageOnlyChunk(chunk) {
 					h.finalizeStreamUsage(observation, lastUsage)
 				}
 			}
 
 			wrapped <- event
 		}
+		if streamStatus != "completed" {
+			return
+		}
 		switch {
 		case lastUsage != nil:
 			h.finalizeStreamUsage(observation, lastUsage)
-		case streamStatus == "completed" && firstTokenRecorded:
-			telemetry.Logger(observation.ctx).Warn().Msg("Chat stream completed without usage; releasing output reservation")
+		case firstTokenRecorded:
+			telemetry.Logger(observation.ctx).Warn().
+				Str("function_id", functionID).
+				Msg("Chat stream completed without usage; releasing output reservation")
 		}
 	}()
 
@@ -439,15 +444,20 @@ func (h *OpenAIChatHandlers) observeStreamEvent(obs streamObservation, event pro
 	return streamStatus, hasStatus
 }
 
-// clientRequestedUsage reports whether the client opted in to usage chunks; the
+// hasClientUsageOptIn reports whether the client asked for usage chunks; the
 // gateway requests them upstream for every stream.
-func clientRequestedUsage(request *provider.NormalizedRequest) bool {
+func hasClientUsageOptIn(request *provider.NormalizedRequest) bool {
 	return request != nil && request.ChatRequest != nil && request.ChatRequest.StreamOptions != nil &&
 		ptr.Deref(request.ChatRequest.StreamOptions.IncludeUsage)
 }
 
-// chatChunkEnvelopeFields carry no content of their own: a chunk left with only
-// these and empty choices after usage removal is not relayed.
+// isUsageOnlyChunk reports the final usage chunk of an OpenAI stream.
+func isUsageOnlyChunk(chunk *models.ChatCompletionChunk) bool {
+	return chunk.Usage != nil && len(chunk.Choices) == 0
+}
+
+// chatChunkEnvelopeFields carry no content of their own: a usage-only chunk
+// with no other members is not relayed to a client that did not opt in.
 var chatChunkEnvelopeFields = map[string]bool{
 	"id": true, "object": true, "created": true, "model": true,
 	"system_fingerprint": true, "service_tier": true, "choices": true,
@@ -455,13 +465,13 @@ var chatChunkEnvelopeFields = map[string]bool{
 
 // clientChatChunkPayload relays the upstream chunk bytes so fields the gateway
 // does not model reach the client. Model is rewritten, matching
-// setChunkResponseModel. With hideUsage, usage is removed, and a nil payload
-// means the chunk carried nothing else and is not relayed.
-func clientChatChunkPayload(event provider.StreamEvent, responseModel string, hideUsage bool) ([]byte, error) {
+// setChunkResponseModel. With shouldHideUsage, usage is removed, and a nil
+// payload means the chunk carried nothing else and is not relayed.
+func clientChatChunkPayload(event provider.StreamEvent, responseModel string, shouldHideUsage bool) ([]byte, error) {
 	if len(event.Raw) == 0 {
 		chunk := *event.Chunk
-		if hideUsage {
-			if chunk.Usage != nil && len(chunk.Choices) == 0 {
+		if shouldHideUsage {
+			if isUsageOnlyChunk(&chunk) {
 				return nil, nil
 			}
 			chunk.Usage = nil
@@ -472,7 +482,7 @@ func clientChatChunkPayload(event provider.StreamEvent, responseModel string, hi
 		}
 		return payload, nil
 	}
-	if responseModel == "" && !hideUsage {
+	if responseModel == "" && !shouldHideUsage {
 		return event.Raw, nil
 	}
 
@@ -480,11 +490,11 @@ func clientChatChunkPayload(event provider.StreamEvent, responseModel string, hi
 	if err := json.Unmarshal(event.Raw, &chunk); err != nil {
 		return nil, fmt.Errorf("decode chat chunk: %w", err)
 	}
-	if _, hasUsage := chunk["usage"]; hideUsage && hasUsage {
-		delete(chunk, "usage")
-		if hasOnlyEnvelopeFields(chunk) {
+	if shouldHideUsage {
+		if isUsageOnlyChunk(event.Chunk) && hasOnlyEnvelopeFields(chunk) {
 			return nil, nil
 		}
+		delete(chunk, "usage")
 	}
 	if responseModel != "" {
 		model, err := json.Marshal(responseModel)
@@ -542,14 +552,8 @@ func recordFirstTokenIfNeeded(
 }
 
 func hasOnlyEnvelopeFields(chunk map[string]json.RawMessage) bool {
-	var choices []json.RawMessage
-	if raw := chunk["choices"]; len(raw) > 0 {
-		if err := json.Unmarshal(raw, &choices); err != nil || len(choices) > 0 {
-			return false
-		}
-	}
 	for key := range chunk {
-		if !chatChunkEnvelopeFields[key] {
+		if key != "usage" && !chatChunkEnvelopeFields[key] {
 			return false
 		}
 	}
