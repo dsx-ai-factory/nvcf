@@ -355,12 +355,15 @@ func TestLogFailedRunTail_RereadsAfterARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := logReads(t, cs, 1)
+	// Each run's log is its own: the tail logged must be the reread's.
+	a.kubeClient = plantedLogs{Interface: cs, body: "the-current-run-tail", previous: "the-previous-run-tail"}
 	a.logFailedRunTail(ctx, pod, "engine", logrus.NewEntry(l), "tail")
 	if len(*reads) != 2 || (*reads)[0].Previous || !(*reads)[1].Previous {
 		t.Fatalf("reads %+v, want current then previous", *reads)
 	}
-	if strings.Contains(agentLog.String(), "unverified") || !strings.Contains(agentLog.String(), "fake logs") {
-		t.Errorf("agent log:\n%s", agentLog.String())
+	if strings.Contains(agentLog.String(), "unverified") || !strings.Contains(agentLog.String(), "the-previous-run-tail") ||
+		strings.Contains(agentLog.String(), "the-current-run-tail") {
+		t.Errorf("want the previous run's tail only; agent log:\n%s", agentLog.String())
 	}
 }
 

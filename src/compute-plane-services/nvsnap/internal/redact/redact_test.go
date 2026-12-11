@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -123,30 +124,46 @@ func TestInstall(t *testing.T) {
 			seen := &captureHook{}
 			l.AddHook(seen)
 			Install(l)
-			e := l.WithField("url", secret)
-			e.WithError(errors.New(secret)).WithField("list", []string{secret}).WithField("n", 3).Warn("msg " + secret)
+			err := errors.New(secret)
+			e := l.WithField("url", secret).WithError(err).WithField("list", []string{secret}).WithField("n", 3)
+			e.Warn("msg " + secret)
+			if !seen.ran {
+				t.Fatal("the hook added before Install did not run")
+			}
 			if strings.Contains(buf.String(), "SIGVALUE") || strings.Contains(seen.got, "SIGVALUE") {
 				t.Errorf("leaked: out %s; hook %s", buf.String(), seen.got)
+			}
+			for _, k := range []string{"url", logrus.ErrorKey, "list"} {
+				if !strings.Contains(seen.fields[k], "https://h/p?[REDACTED]") {
+					t.Errorf("the hook saw field %s as %q", k, seen.fields[k])
+				}
 			}
 			if !strings.Contains(buf.String(), "https://h/p?[REDACTED]") || !strings.Contains(buf.String(), "3") {
 				t.Errorf("out %s", buf.String())
 			}
-			if e.Data["url"] != secret {
-				t.Error("Install changed the caller's entry")
+			if e.Data["url"] != secret || e.Data[logrus.ErrorKey] != err || e.Data["list"].([]string)[0] != secret {
+				t.Error("logging changed the caller's entry")
 			}
 		})
 	}
 }
 
-type captureHook struct{ got string }
+// captureHook keeps what a hook sees of an entry: every field as text.
+type captureHook struct {
+	ran    bool
+	got    string
+	fields map[string]string
+}
 
 func (*captureHook) Levels() []logrus.Level { return logrus.AllLevels }
 func (h *captureHook) Fire(e *logrus.Entry) error {
+	h.ran = true
 	h.got += e.Message
-	for _, v := range e.Data {
-		if s, ok := v.(string); ok {
-			h.got += s
-		}
+	h.fields = map[string]string{}
+	for k, v := range e.Data {
+		s := fmt.Sprint(v)
+		h.fields[k] = s
+		h.got += s
 	}
 	return nil
 }
