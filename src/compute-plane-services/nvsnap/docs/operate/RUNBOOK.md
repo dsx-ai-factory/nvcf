@@ -283,7 +283,7 @@ Not an alert. **Means:** `nvsnap_agent_data_fs_check{result="on_image_fs"}` (or 
 pod is running but not ready. The agent found an nvsnap data directory on the container runtime's image filesystem, a
 filesystem separate from the kubelet's. It starts no capture or restore: its node's pods are not captured or restored,
 and the webhook Service does not route to it. It still recovers what an earlier run left, when records of it exist: it
-thaws pods held for a capture and deletes the pods whose records prove a restart cut their dump short, for their controllers to replace ([Node data paths](INSTALL.md#node-data-paths)).
+thaws pods held for a capture and deletes the pods a dump cut short by a restart left not Ready (or marked for disposal), for their controllers to replace ([Node data paths](INSTALL.md#node-data-paths)).
 
 - **Seen without a running agent:** a blocked agent starts no capture or restore, but it logs the refusal at error at startup, serves
   `nvsnap_agent_data_fs_check` on its `/metrics`, and records a Warning event `NvsnapDataOnImageFS` on its node

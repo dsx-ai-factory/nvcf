@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -468,5 +469,175 @@ func TestRecoverySparesAPodWhoseMarkerCreationFailed(t *testing.T) {
 				t.Errorf("recovery deleted a healthy pod whose dump never started: %v", err)
 			}
 		})
+	}
+}
+
+// servingPod is a healthy source: Ready, with a readiness probe that
+// would have failed had the dump left it stopped.
+func servingPod(name string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, UID: types.UID(markerUID)},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "engine", ReadinessProbe: &corev1.Probe{
+			ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health"}},
+			PeriodSeconds: 10, FailureThreshold: 3, TimeoutSeconds: 1,
+		}}}},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+	}
+}
+
+// restartAfterTheProbeWindow runs recovery as the next run of the agent:
+// once, then again after the pod's readiness probe would have failed.
+func restartAfterTheProbeWindow(t *testing.T, cfg Config, cs *fake.Clientset) {
+	t.Helper()
+	clock := time.Now()
+	prev := markerNow
+	t.Cleanup(func() { markerNow = prev })
+	markerNow = func() time.Time { return clock }
+	a := &Agent{config: cfg, kubeClient: cs}
+	log := logrus.NewEntry(logrus.New())
+	a.recoverInterruptedSourcesOnce(t.Context(), log)
+	clock = clock.Add(time.Hour)
+	if !a.recoverInterruptedSourcesOnce(t.Context(), log) {
+		t.Error("recovery did not settle the marker after the probe window")
+	}
+}
+
+// 13th pass: a good capture whose every completion write fails (ENOSPC)
+// leaves every copy saying capturing. That is no proof the dump was cut
+// short: the serving source survives the restart.
+func TestRecoverySparesAServingPodWhenEveryCompletionWriteFails(t *testing.T) {
+	state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+	cfg := Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+	a := &Agent{config: cfg}
+	done, err := a.markCapturing(captureMarker{Namespace: "ns", Pod: "healthy", UID: markerUID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevW := writeMarkerFile
+	t.Cleanup(func() { writeMarkerFile = prevW })
+	writeMarkerFile = func(string, []byte) error { return syscall.ENOSPC }
+	done() // the capture succeeded; the pod keeps running
+	writeMarkerFile = prevW
+	for _, p := range a.recordPaths(captureMarkers, markerUID+".json") {
+		if b, err := os.ReadFile(p); err != nil || !strings.Contains(string(b), `"state":"capturing"`) {
+			t.Fatalf("%s does not say capturing, so the test proves nothing: %q %v", p, b, err)
+		}
+	}
+	cs := fake.NewClientset(servingPod("healthy"))
+	restartAfterTheProbeWindow(t, cfg, cs)
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "healthy", metav1.GetOptions{}); err != nil {
+		t.Errorf("recovery deleted a serving pod whose capture had ended: %v", err)
+	}
+}
+
+// 13th pass: the only copy that says done is lost (its directory gone
+// or unmounted); every copy left says capturing. The serving source
+// survives the restart.
+func TestRecoverySparesAServingPodWhoseOnlyDoneCopyIsGone(t *testing.T) {
+	state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+	cfg := Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+	a := &Agent{config: cfg}
+	done, err := a.markCapturing(captureMarker{Namespace: "ns", Pod: "healthy", UID: markerUID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := a.recordPaths(captureMarkers, markerUID+".json")
+	only := paths[1]
+	prevW := writeMarkerFile
+	t.Cleanup(func() { writeMarkerFile = prevW })
+	writeMarkerFile = func(p string, b []byte) error {
+		if p != only {
+			return syscall.ENOSPC
+		}
+		return prevW(p, b)
+	}
+	done()
+	writeMarkerFile = prevW
+	if err := os.RemoveAll(filepath.Dir(only)); err != nil { // the done mirror is lost
+		t.Fatal(err)
+	}
+	cs := fake.NewClientset(servingPod("healthy"))
+	restartAfterTheProbeWindow(t, cfg, cs)
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "healthy", metav1.GetOptions{}); err != nil {
+		t.Errorf("recovery deleted a serving pod whose done copy was lost: %v", err)
+	}
+}
+
+// The positive proofs: a pod that reads not Ready under a capturing
+// marker of an earlier run in this boot, or a marker its restore turned
+// to dispose (a placeholder that may read Ready yet serves nothing), is
+// deleted. A Ready pod without a readiness probe gives no proof, and a
+// Ready pod within its probe window is not judged yet.
+func TestRecoveryDeletesOnlyOnProof(t *testing.T) {
+	notReady := servingPod("p")
+	notReady.Status.Conditions[0].Status = corev1.ConditionFalse
+	noProbe := servingPod("p")
+	noProbe.Spec.Containers[0].ReadinessProbe = nil
+	for name, tc := range map[string]struct {
+		state      string
+		pod        *corev1.Pod
+		advance    bool
+		deleted    bool
+		settledNow bool
+	}{
+		"capturing, not Ready":          {markerCapturing, notReady, false, true, true},
+		"dispose, Ready":                {markerDispose, servingPod("p"), false, true, true},
+		"capturing, Ready, no probe":    {markerCapturing, noProbe, false, false, true},
+		"capturing, Ready, in window":   {markerCapturing, servingPod("p"), false, false, false},
+		"capturing, Ready, past window": {markerCapturing, servingPod("p"), true, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := Config{CheckpointDir: t.TempDir(), RecordDir: t.TempDir()}
+			b, _ := json.Marshal(captureMarker{Namespace: "ns", Pod: "p", UID: markerUID, State: tc.state, Boot: bootID(), Epoch: "an-earlier-run"})
+			a := &Agent{config: cfg}
+			for _, p := range a.recordPaths(captureMarkers, markerUID+".json") {
+				if err := writeRecordFile(p, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			clock := time.Now()
+			prev := markerNow
+			t.Cleanup(func() { markerNow = prev })
+			markerNow = func() time.Time { return clock }
+			cs := fake.NewClientset(tc.pod)
+			a.kubeClient = cs
+			log := logrus.NewEntry(logrus.New())
+			settled := a.recoverInterruptedSourcesOnce(t.Context(), log)
+			if tc.advance {
+				clock = clock.Add(time.Hour)
+				settled = a.recoverInterruptedSourcesOnce(t.Context(), log)
+			}
+			if settled != tc.settledNow {
+				t.Errorf("settled = %v, want %v", settled, tc.settledNow)
+			}
+			_, err := cs.CoreV1().Pods("ns").Get(t.Context(), "p", metav1.GetOptions{})
+			if gone := err != nil; gone != tc.deleted {
+				t.Errorf("deleted = %v, want %v (%v)", gone, tc.deleted, err)
+			}
+		})
+	}
+}
+
+// A restore that leaves a placeholder serving nothing (it may read Ready)
+// marks it for disposal; should the agent stop before disposing of it,
+// the next run deletes it though it reads Ready.
+func TestRecoveryReplacesAPlaceholderMarkedForDisposal(t *testing.T) {
+	cfg := Config{CheckpointDir: t.TempDir(), RecordDir: t.TempDir()}
+	a := &Agent{config: cfg}
+	if _, err := a.markCapturing(captureMarker{Namespace: "ns", Pod: "p", UID: markerUID}); err != nil {
+		t.Fatal(err)
+	}
+	a.markDisposal(markerUID) // restoredNotServing; the agent stops before the disposal
+	for _, p := range a.recordPaths(captureMarkers, markerUID+".json") {
+		if b, err := os.ReadFile(p); err != nil || !strings.Contains(string(b), `"state":"dispose"`) {
+			t.Fatalf("%s not marked for disposal: %q %v", p, b, err)
+		}
+	}
+	cs := fake.NewClientset(servingPod("p"))
+	if !(&Agent{config: cfg, kubeClient: cs}).recoverInterruptedSourcesOnce(t.Context(), logrus.NewEntry(logrus.New())) {
+		t.Error("recovery did not settle the marker")
+	}
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "p", metav1.GetOptions{}); err == nil {
+		t.Error("a placeholder marked for disposal was not replaced")
 	}
 }

@@ -13,7 +13,11 @@ package agent
 // record (recovery_records.go) that no data root change can hide; and so does each restore, which changes its
 // placeholder from the CRIU restore until the GPU resume. A marker that
 // outlives the agent's run names a pod the agent may have left stopped or
-// half restored: the next run deletes it, so its controller replaces it. A group capture also recovers through its
+// half restored. It is no proof by itself (a capture whose end could not
+// be written leaves it too): the next run deletes the pod, for its
+// controller to replace, only when the pod reads not Ready, or when this
+// agent marked it for disposal; a pod that stays Ready through its
+// readiness probe window, or has no probe, is left and reported. A group capture also recovers through its
 // record (criu_group_recover.go); the marker covers each member's own part
 // and a single pod's capture.
 
@@ -31,6 +35,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -54,6 +59,10 @@ const (
 	// markerPending: being created; no dump has started.
 	markerPending   = "pending"
 	markerCapturing = "capturing"
+	// markerDispose: the agent found the pod serves nothing (a restore
+	// whose engine takes no requests) and hands it to its disposal; a
+	// later run replaces it should this one stop first.
+	markerDispose = "dispose"
 	// markerDone: the dump ended (the pod settled, or reported to the
 	// caller). Written into every copy before they are unlinked, so a
 	// copy whose unlink fails says done, never capturing.
@@ -194,7 +203,7 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 	a.markers.mu.Lock()
 	defer a.markers.mu.Unlock()
 	var m captureMarker
-	interrupted := true
+	interrupted, dispose := true, false
 	var evidenceCopies, capturingCopies []string
 	for _, p := range paths {
 		var c captureMarker
@@ -217,12 +226,13 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 			return true // a capture of this run, in flight: not ours to judge
 		}
 		m = c
-		if c.State == markerCapturing {
+		if c.State == markerCapturing || c.State == markerDispose {
 			capturingCopies = append(capturingCopies, p)
+			dispose = dispose || c.State == markerDispose
 		} else {
 			evidenceCopies = append(evidenceCopies, p) // done, pending or unknown: evidence against capturing
 		}
-		interrupted = interrupted && c.State == markerCapturing && c.Boot != "" && c.Boot == bootID()
+		interrupted = interrupted && (c.State == markerCapturing || c.State == markerDispose) && c.Boot != "" && c.Boot == bootID()
 	}
 	if len(capturingCopies)+len(evidenceCopies) == 0 {
 		return true
@@ -254,13 +264,50 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 	if a.kubeClient == nil {
 		return false
 	}
-	uid := types.UID(m.UID)
 	dctx, cancel := context.WithTimeout(ctx, markerDeleteTimeout)
 	defer cancel()
+	// A marker cannot prove the dump was cut short: a capture whose end
+	// could not be written (a full disk) leaves it saying capturing too.
+	// The proof is the pod's: it reads not Ready, or this agent marked it
+	// for disposal. A Ready pod is left once its readiness probe had the
+	// time to fail; one without a probe gives no proof and is left.
+	if !dispose {
+		pod, err := a.kubeClient.CoreV1().Pods(m.Namespace).Get(dctx, m.Pod, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return removeAll()
+		case err != nil:
+			fl.WithError(err).Warn("capture marker: cannot read the pod yet; retrying")
+			return false
+		case string(pod.UID) != m.UID:
+			return removeAll() // replaced already
+		}
+		if ready, known := podReadyCondition(pod); !known || ready {
+			window, probed := readinessWindow(pod)
+			if !probed {
+				fl.Warn("capture marker: a capture may have been interrupted, but the pod has no readiness probe to prove it stopped; leaving the pod (check it serves)")
+				return removeAll()
+			}
+			if a.markers.seen == nil {
+				a.markers.seen = map[string]time.Time{}
+			}
+			first, ok := a.markers.seen[name]
+			if !ok {
+				first = markerNow()
+				a.markers.seen[name] = first
+			}
+			if markerNow().Before(first.Add(window)) {
+				return false // its probe has not had the time to fail yet
+			}
+			fl.Info("capture marker: the pod stayed Ready through its readiness probe window; its capture ended or did not stop it, leaving the pod")
+			return removeAll()
+		}
+	}
+	uid := types.UID(m.UID)
 	err := a.kubeClient.CoreV1().Pods(m.Namespace).Delete(dctx, m.Pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
 	switch {
 	case err == nil:
-		fl.Error("a capture was interrupted by this agent's restart and may have left the workload stopped; deleted its pod, which its controller replaces")
+		fl.Error("a capture was interrupted by this agent's restart and left the pod not serving; deleted it, for its controller to replace")
 	case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
 		// Gone, or replaced already: nothing left to recover.
 	default:
@@ -282,6 +329,72 @@ var (
 	readMarkerDir   = os.ReadDir
 	writeMarkerFile = writeRecordFile
 )
+
+// markerNow is the clock of the readiness wait; a hook for tests.
+var markerNow = time.Now
+
+// readinessSlack covers the kubelet's report of a failed probe; chosen,
+// not measured.
+const readinessSlack = 10 * time.Second
+
+// podReadyCondition reads the pod's Ready condition (known: present).
+func podReadyCondition(p *corev1.Pod) (ready, known bool) {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue, true
+		}
+	}
+	return false, false
+}
+
+// readinessWindow is the longest time any of the pod's readiness probes
+// takes to fail a stopped container (period x failures + timeout, with
+// the kubelet's defaults), plus readinessSlack; probed is false when no
+// container has one.
+func readinessWindow(p *corev1.Pod) (window time.Duration, probed bool) {
+	or := func(v, def int32) time.Duration {
+		if v <= 0 {
+			v = def
+		}
+		return time.Duration(v) * time.Second
+	}
+	for _, c := range p.Spec.Containers {
+		pr := c.ReadinessProbe
+		if pr == nil {
+			continue
+		}
+		probed = true
+		failures := pr.FailureThreshold
+		if failures <= 0 {
+			failures = 3
+		}
+		window = max(window, or(pr.PeriodSeconds, 10)*time.Duration(failures)+or(pr.TimeoutSeconds, 1))
+	}
+	return window + readinessSlack, probed
+}
+
+// markDisposal turns the marker of this run's restore into pod uid to
+// dispose: the placeholder serves nothing, and should this run stop
+// before it is disposed of, the next replaces it whether or not it reads
+// Ready. Best effort: a copy not rewritten leaves the readiness proof.
+func (a *Agent) markDisposal(uid string) {
+	if !validPodUID.MatchString(uid) {
+		return
+	}
+	a.markers.mu.Lock()
+	defer a.markers.mu.Unlock()
+	for _, p := range a.recordPaths(captureMarkers, uid+".json") {
+		var c captureMarker
+		b, err := readMarkerFile(p)
+		if err != nil || json.Unmarshal(b, &c) != nil || c.Epoch != a.markerEpoch() || c.State != markerCapturing {
+			continue
+		}
+		c.State = markerDispose
+		if nb, err := json.Marshal(c); err == nil {
+			_ = writeMarkerFile(p, nb)
+		}
+	}
+}
 
 // markerDeleteTimeout bounds the delete of an interrupted capture's pod,
 // which holds the marker lock: a delete the API server never answers

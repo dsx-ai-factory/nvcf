@@ -44,6 +44,15 @@ func TestMarkCapturing(t *testing.T) {
 	}
 }
 
+// stoppedPod is a source an interrupted dump left serving nothing: its
+// readiness probe failed.
+func stoppedPod(name, uid string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name, UID: types.UID(uid)},
+		Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}},
+	}
+}
+
 // At start, the pod of each surviving marker is deleted, bound to its
 // uid; a pod gone or replaced is left alone; every handled marker goes.
 func TestRecoverInterruptedSources(t *testing.T) {
@@ -60,7 +69,7 @@ func TestRecoverInterruptedSources(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(a.captureMarkerDir(), "junk.json"), []byte("{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "stopped", UID: types.UID(markerUID)}})
+	cs := fake.NewClientset(stoppedPod("stopped", markerUID))
 	var preconditions []string
 	cs.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		d := action.(k8stesting.DeleteActionImpl)
@@ -74,7 +83,7 @@ func TestRecoverInterruptedSources(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "stopped", metav1.GetOptions{}); err == nil {
 		t.Error("the stopped source's pod was not deleted")
 	}
-	if len(preconditions) != 2 || preconditions[0] == preconditions[1] {
+	if len(preconditions) != 1 || preconditions[0] != "stopped="+markerUID { // the gone pod is read, not deleted
 		t.Errorf("deletes not bound to the pods' uids: %v", preconditions)
 	}
 	if ents, _ := os.ReadDir(a.captureMarkerDir()); len(ents) != 0 {
@@ -161,7 +170,7 @@ func TestRecoverInterruptedSourcesRetries(t *testing.T) {
 	if _, err := a.markCapturing(captureMarker{Namespace: "ns", Pod: "stopped", UID: markerUID}); err != nil {
 		t.Fatal(err)
 	}
-	cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "stopped", UID: types.UID(markerUID)}})
+	cs := fake.NewClientset(stoppedPod("stopped", markerUID))
 	fails := 2
 	cs.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		if fails > 0 {
@@ -211,7 +220,7 @@ func TestRecoverInterruptedSourcesAfterTheRootChanged(t *testing.T) {
 			if _, err := dumping.markCapturing(interrupted); err != nil { // the dump never ends
 				t.Fatal(err)
 			}
-			cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "gpu-0", UID: types.UID(markerUID)}})
+			cs := fake.NewClientset(stoppedPod("gpu-0", markerUID))
 			var deleted []string
 			cs.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 				d := action.(k8stesting.DeleteActionImpl)

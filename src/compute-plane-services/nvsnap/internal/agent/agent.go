@@ -346,6 +346,8 @@ type Agent struct {
 		mu    sync.Mutex
 		once  sync.Once
 		epoch string
+		// seen: when this run first judged each marker by its pod.
+		seen map[string]time.Time
 	}
 
 	// identityDisabledSeen holds the identity records admission found

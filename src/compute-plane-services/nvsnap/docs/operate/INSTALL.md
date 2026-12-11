@@ -303,11 +303,14 @@ of what a restart may cut short, so that the next run of the agent finishes
 or undoes it:
 
 - pods frozen for a capture (thawed);
-- a dump that stopped a pod (the pod is deleted, for its controller to
-  replace, only when the record proves the dump was cut short: written in
-  this boot by an earlier run of the agent, and every copy marked
-  capturing, none pending or done; any other record leaves the pod, and a
-  copy that cannot be read or listed holds the decision until it can);
+- a dump that stopped a pod. The record alone proves nothing (a capture
+  whose end could not be written, on a full disk, leaves it too). The pod
+  is deleted, for its controller to replace, only when the record was
+  written in this boot by an earlier run of the agent, says capturing on
+  every copy, and the pod reads not Ready (or the agent had marked it for
+  disposal). A pod that stays Ready through its readiness probe window,
+  or has no readiness probe, is left and logged; any other record leaves
+  the pod; a copy that cannot be read or listed holds the decision;
 - what it restored into each pod (a placeholder whose engine died is disposed of).
 
 The records are kept in `/run/nvsnap` on the host, outside every data root.
