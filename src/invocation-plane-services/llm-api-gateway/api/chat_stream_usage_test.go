@@ -123,8 +123,37 @@ func rawChunkEvents(t *testing.T, raws ...string) []provider.StreamEvent {
 	return events
 }
 
-// The fake backend follows the OpenAI contract: it adds "usage": null to each
-// chunk and a final usage chunk only when the request sets include_usage.
+// newOpenAIUsageProvider returns a Stargate provider whose fake backend follows the
+// OpenAI contract: it adds "usage": null to each chunk and a final usage chunk
+// with 4 prompt and 3 completion tokens only when the request sets include_usage.
+func newOpenAIUsageProvider(t *testing.T) provider.InferenceProvider {
+	t.Helper()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			StreamOptions *models.ChatCompletionStreamOptions `json:"stream_options"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode upstream request: %v", err)
+		}
+		isUsageRequested := body.StreamOptions != nil && ptr.Deref(body.StreamOptions.IncludeUsage)
+		content := `"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"length"}]`
+		if isUsageRequested {
+			content += `,"usage":null`
+		}
+		w.Header().Set(echo.HeaderContentType, "text/event-stream")
+		_, _ = io.WriteString(w, "data: "+chunkJSON(content)+"\n\n")
+		if isUsageRequested {
+			_, _ = io.WriteString(w, "data: "+chunkJSON(`"choices":[],`+usageJSON(3))+"\n\n")
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+	stargate, err := provider.NewStargateProvider(config.StargateConfig{URL: upstream.URL})
+	require.NoError(t, err)
+	return stargate
+}
+
 func TestStreamChatCompletion_AnyUsageOptIn_ChargesBackendUsage(t *testing.T) {
 	t.Parallel()
 
@@ -140,30 +169,7 @@ func TestStreamChatCompletion_AnyUsageOptIn_ChargesBackendUsage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var body struct {
-					StreamOptions *models.ChatCompletionStreamOptions `json:"stream_options"`
-				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					t.Errorf("decode upstream request: %v", err)
-				}
-				isUsageRequested := body.StreamOptions != nil && ptr.Deref(body.StreamOptions.IncludeUsage)
-				content := `"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"length"}]`
-				if isUsageRequested {
-					content += `,"usage":null`
-				}
-				w.Header().Set(echo.HeaderContentType, "text/event-stream")
-				_, _ = io.WriteString(w, "data: "+chunkJSON(content)+"\n\n")
-				if isUsageRequested {
-					_, _ = io.WriteString(w, "data: "+chunkJSON(`"choices":[],`+usageJSON(3))+"\n\n")
-				}
-				_, _ = io.WriteString(w, "data: [DONE]\n\n")
-			}))
-			t.Cleanup(upstream.Close)
-			stargate, err := provider.NewStargateProvider(config.StargateConfig{URL: upstream.URL})
-			require.NoError(t, err)
-
-			body, net := usageStreamFixture{streamOptions: tc.streamOptions, provider: stargate}.run(t)
+			body, net := usageStreamFixture{streamOptions: tc.streamOptions, provider: newOpenAIUsageProvider(t)}.run(t)
 
 			require.Equal(t, int64(7), net, "4 input + 3 reported output tokens")
 			require.Equal(t, tc.wantClientUsage, strings.Contains(body, `"usage"`), body)
@@ -177,10 +183,7 @@ func TestStreamChatCompletion_AnyUsageOptIn_ChargesBackendUsage(t *testing.T) {
 func TestStreamChatCompletion_WithoutUsageOptIn_RecordsBackendUsage(t *testing.T) {
 	reader := installDecisionMetricReader(t)
 
-	usageOnly := chunkJSON(`"choices":[],` + usageJSON(3))
-	body, _ := usageStreamFixture{
-		provider: &stubStreamProvider{events: rawChunkEvents(t, chunkJSON(contentChoicesJSON), usageOnly)},
-	}.run(t)
+	body, _ := usageStreamFixture{provider: newOpenAIUsageProvider(t)}.run(t)
 
 	require.NotContains(t, body, `"usage"`)
 	streamLabel := map[string]string{"stream": "true"}
