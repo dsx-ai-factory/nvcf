@@ -35,8 +35,8 @@ package agent
 // has done already.
 //
 // Both ends fail closed. A rank whose registration cannot be read, or
-// whose transports or URLs name an address other than its pod's, is not
-// captured. A restore whose registrations cannot be written does not run:
+// whose transports or model card files name an address other than its
+// pod's, is not captured. A restore whose registrations cannot be written does not run:
 // its pods start cold, rather than run ready with no route to them.
 
 import (
@@ -90,7 +90,8 @@ var registrationRetry = struct{ first, most, total time.Duration }{time.Second, 
 
 // registrationAttemptTimeout bounds one attempt of that write, a create
 // and, for an object written already, a get and an update: three API
-// round trips of a few KiB, each normally milliseconds. Its callers'
+// round trips of a few KiB, each normally milliseconds. It bounds, too, a
+// rank's checks before the restore (registrationsFree). Its callers'
 // contexts carry no deadline (the restore ran; the write must not end with
 // it) and the clients set no request timeout, so without it one call to an
 // API server that does not answer holds the restore, and the pod's mark or
@@ -249,25 +250,42 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		if err := json.Unmarshal([]byte(v), &regs); err != nil {
 			return nil, fmt.Errorf("rank %d: registrations: %w", i, err)
 		}
-		if err := a.instanceIDsFree(ctx, p, regs); err != nil {
-			return nil, fmt.Errorf("rank %d: %w", i, err)
-		}
 		ip := p.Status.PodIP
 		if net.ParseIP(ip).To4() == nil {
 			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
+		var rank []pendingRegistration
 		for _, o := range regs.Objects {
 			spec, err := movePodAddresses(o.Spec, append([]string{regs.PodIP}, regs.PodIPs...), podIPsOf(p))
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
-			if err := a.registrationNameFree(ctx, p, p.Name+o.Suffix); err != nil {
-				return nil, err
-			}
-			later = append(later, pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
+			rank = append(rank, pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
 		}
+		if err := a.registrationsFree(ctx, p, regs, rank); err != nil {
+			return nil, fmt.Errorf("rank %d: %w", i, err)
+		}
+		later = append(later, rank...)
 	}
 	return later, nil
+}
+
+// registrationsFree claims a rank's instance IDs and checks the names its
+// registrations take, within registrationAttemptTimeout: the caller's
+// context has no deadline, and a call to an API server that does not
+// answer must fail the restore before it runs, not hold it.
+func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankRegistrations, rank []pendingRegistration) error {
+	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+	defer cancel()
+	if err := a.instanceIDsFree(ctx, p, regs); err != nil {
+		return err
+	}
+	for _, r := range rank {
+		if err := a.registrationNameFree(ctx, p, r.name); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // writeRestoredRegistrations writes the registrations writeRegistrations
@@ -413,7 +431,10 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 		}
 	}
 	from := parseAddrs(old)
-	walkStrings(v, false, func(s string, transport bool) string {
+	walkStrings(v, false, "", func(s string, transport, path bool) string {
+		if !transport && !path {
+			return s
+		}
 		h, ok := endpointHost(s, transport)
 		if !ok || h.kind != hostAddr || !slices.Contains(from, h.addr) {
 			return s
@@ -464,8 +485,8 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 	}
 	own := parseAddrs(ips)
 	other := ""
-	walkStrings(v, false, func(s string, transport bool) string {
-		if other != "" {
+	walkStrings(v, false, "", func(s string, transport, path bool) string {
+		if other != "" || !transport && !path {
 			return s
 		}
 		h, ok := endpointHost(s, transport)
@@ -601,21 +622,23 @@ func isPort(s string) bool {
 var hostNameRe = regexp.MustCompile(`^[A-Za-z][-A-Za-z0-9.]*$`)
 
 // walkStrings replaces, in place, every string of v with f's result; f
-// learns whether the string is under a "transport" key.
-func walkStrings(v any, in bool, f func(s string, transport bool) string) any {
+// learns whether the string is under a "transport" key, and whether its
+// key is "path" (a model card file, which a frontend fetches). Other
+// strings, such as names, are not where a peer connects.
+func walkStrings(v any, in bool, key string, f func(s string, transport, path bool) string) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, e := range t {
-			t[k] = walkStrings(e, in || k == "transport", f)
+			t[k] = walkStrings(e, in || k == "transport", k, f)
 		}
 		return t
 	case []any:
 		for i, e := range t {
-			t[i] = walkStrings(e, in, f)
+			t[i] = walkStrings(e, in, key, f)
 		}
 		return t
 	case string:
-		return f(t, in)
+		return f(t, in, key == "path")
 	case json.Number:
 		// As an unstructured object holds numbers.
 		if i, err := t.Int64(); err == nil {

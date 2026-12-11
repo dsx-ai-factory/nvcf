@@ -102,7 +102,7 @@ writes them in this order:
 1. **Before the restore**, nothing is written: a placeholder can look ready
    before its engine is restored (a sidecar may answer its probe). Each
    rank's captured registration is moved to its placeholder's addresses
-   (the hosts of its URLs and transports only) and its instance IDs are
+   (the hosts of its transports and model card files only) and its instance IDs are
    claimed. A registration that would still name another host stops the
    restore (`writeRegistrations`).
 2. **After the restore succeeded**, the registrations are written,

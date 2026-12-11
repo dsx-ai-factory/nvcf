@@ -364,8 +364,8 @@ is a group record: a ConfigMap naming every member's checkpoint
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
    gets its captured `DynamoWorkerMetadata` back, owned by its placeholder.
-   Only where a peer connects moves: the host of each URL and of each
-   transport becomes the placeholder's address of the same family
+   Only where a peer connects moves: the host of each transport and of each
+   model card file URL becomes the placeholder's address of the same family
    (addresses compared parsed, so every form matches). Paths, query strings
    and other text keep the captured text. A registration that would still
    name another host is not written, and the instance starts again

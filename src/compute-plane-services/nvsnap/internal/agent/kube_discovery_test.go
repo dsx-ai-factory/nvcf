@@ -498,12 +498,12 @@ func TestDeleteRegistrationsPreconditionUID(t *testing.T) {
 
 func TestForeignAddressURLHostWithoutPort(t *testing.T) {
 	spec := workerSpec("10.0.0.1")
-	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": "http://worker-old/tokenizer.json"}
+	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": map[string]any{"hf_tokenizer_json": map[string]any{"path": "http://worker-old/tokenizer.json"}}}
 	raw, _ := json.Marshal(spec)
 	if got := foreignAddress(raw, []string{"10.0.0.1"}); got == "" {
 		t.Error("a URL naming another host without a port passed")
 	}
-	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": "http://10.0.0.1/tokenizer.json"}
+	spec["data"].(map[string]any)["model_card"] = map[string]any{"tokenizer": map[string]any{"hf_tokenizer_json": map[string]any{"path": "http://10.0.0.1/tokenizer.json"}}}
 	raw, _ = json.Marshal(spec)
 	if got := foreignAddress(raw, []string{"10.0.0.1"}); got != "" {
 		t.Errorf("own address without a port flagged: %s", got)
@@ -743,6 +743,32 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	}
 }
 
+// A URL in a field a peer does not fetch from, such as a model name, is
+// left as it is: only transports and the model card's file paths move.
+func TestMovePodAddressesLeavesURLShapedNames(t *testing.T) {
+	spec := workerSpec("10.0.0.5")
+	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
+	card["display_name"] = "http://[fd00::5]/model"
+	raw, _ := json.Marshal(spec)
+	got, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(got)
+	if !strings.Contains(string(b), `"display_name":"http://[fd00::5]/model"`) {
+		t.Errorf("the model name changed: %s", b)
+	}
+	if !strings.Contains(string(b), `"path":"http://10.0.1.5:9090/`) {
+		t.Errorf("the model card's file did not move: %s", b)
+	}
+	// Nor does such a name stop the restore.
+	card["display_name"] = "http://worker-old/model"
+	raw, _ = json.Marshal(spec)
+	if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err != nil {
+		t.Errorf("a URL-shaped model name stopped the restore: %v", err)
+	}
+}
+
 // Text a peer does not connect to, such as a model card's display name,
 // is left as it is: only transports and URLs are moved.
 func TestMovePodAddressesLeavesOtherText(t *testing.T) {
@@ -839,9 +865,17 @@ func TestWriteRegistrationsMovesOnlyAURLHost(t *testing.T) {
 	}
 	u := files[0].(map[string]any)["path"].(string)
 	if want := fmt.Sprintf("http://127.0.0.1:%d%s", port, path); u != want {
-		t.Errorf("tokenizer URL %q, want %q", u, want)
+		t.Fatalf("tokenizer URL %q, want %q", u, want)
 	}
-	resp, err := http.Get(u)
+	// The URL is the fixture's own (checked above): fetch that, with a
+	// deadline, never a host the code under test returned.
+	fctx, fcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer fcancel()
+	req, err := http.NewRequestWithContext(fctx, http.MethodGet, srv.URL+path, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -967,6 +1001,7 @@ func TestWriteRestoredRegistrationsFailsClosed(t *testing.T) {
 type deadlineDyn struct {
 	dynamic.Interface
 	stall     string
+	stallGet  string // a get of it waits as the create of stall does
 	mu        sync.Mutex
 	unbounded []string
 	creates   int
@@ -1020,7 +1055,13 @@ func (r deadlineResource) Create(ctx context.Context, obj *unstructured.Unstruct
 }
 
 func (r deadlineResource) Get(ctx context.Context, name string, o metav1.GetOptions, sub ...string) (*unstructured.Unstructured, error) {
-	r.bounded(ctx, "get "+name)
+	if !r.bounded(ctx, "get "+name) && name == r.d.stallGet {
+		return nil, errors.New("unbounded call")
+	}
+	if name == r.d.stallGet {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return r.ResourceInterface.Get(ctx, name, o, sub...)
 }
 
@@ -1037,6 +1078,34 @@ func (r deadlineResource) List(ctx context.Context, o metav1.ListOptions) (*unst
 func (r deadlineResource) Delete(ctx context.Context, name string, o metav1.DeleteOptions, sub ...string) error {
 	r.bounded(ctx, "delete "+name)
 	return r.ResourceInterface.Delete(ctx, name, o, sub...)
+}
+
+// The checks made before the restore (the name a registration takes, the
+// instance IDs) have a deadline: a call to an API server that does not
+// answer fails the preparation, and the restore does not run, instead of
+// holding the group forever.
+func TestWriteRegistrationsBoundsThePreflight(t *testing.T) {
+	old := registrationAttemptTimeout
+	registrationAttemptTimeout = 20 * time.Millisecond
+	defer func() { registrationAttemptTimeout = old }()
+	ctx := context.Background()
+	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dyn := &deadlineDyn{Interface: fakeDyn(), stallGet: "wkr-new"}
+	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+	start := time.Now()
+	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")}); err == nil {
+		t.Error("a stalled check before the restore passed")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("the check took %s", d)
+	}
+	if len(dyn.unbounded) != 0 {
+		t.Errorf("calls with no deadline: %v", dyn.unbounded)
+	}
 }
 
 // Every API call that publishes a restored rank's registrations, or removes
@@ -1222,10 +1291,12 @@ func TestRestoreGroup_PublishesRegistrationsAfterTheRestore(t *testing.T) {
 		ran, leaderDuring, followerDuring = true, registered("kimi-0"), registered("kimi-1")
 		return &GroupRestoreResult{}, nil
 	}
-	followerAtMark := map[string]bool{}
+	// Both ranks' registrations, when each rank is marked restored.
+	bothAtMark := map[string]bool{}
 	kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
-		if act.GetSubresource() == "" {
-			followerAtMark[act.(k8stesting.PatchAction).GetName()] = registered("kimi-1")
+		pa := act.(k8stesting.PatchAction)
+		if strings.Contains(string(pa.GetPatch()), webhook.CRIURestoredAnnotation) {
+			bothAtMark[pa.GetName()] = registered("kimi-0") && registered("kimi-1")
 		}
 		return false, nil, nil
 	})
@@ -1247,11 +1318,11 @@ func TestRestoreGroup_PublishesRegistrationsAfterTheRestore(t *testing.T) {
 		t.Error("the unprobed follower has no registration after the restore")
 	}
 	for _, name := range []string{"kimi-0", "kimi-1"} {
-		at, marked := followerAtMark[name]
+		at, marked := bothAtMark[name]
 		if !marked {
 			t.Errorf("%s was not marked restored", name)
 		} else if !at {
-			t.Errorf("%s was marked restored before the follower's registration was written", name)
+			t.Errorf("%s was marked restored before both ranks' registrations were written", name)
 		}
 	}
 }
