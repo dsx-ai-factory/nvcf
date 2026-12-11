@@ -51,7 +51,7 @@ never allocates GPU memory itself, as vLLM's engine core at TP > 1 does not;
 | Command | Who | What it does |
 | --- | --- | --- |
 | `quiesce` | all pids, before any release | Holds launches, copies, memsets and stream memory operations; drains the GPU; checks that everything shared can be released. |
-| `release` | all pids at once | Unmaps imported memory and multicast objects, unregisters host memory, saves the shim's cuMem allocations and the app's shared cuMem allocations to host memory or a chunk store, and frees them. |
+| `release` | all pids at once | Unmaps imported memory and multicast objects, unregisters host memory, saves the shim's cuMem allocations and the app's shared cuMem allocations to host memory or a chunk store, and frees them. Each process then logs what it leaves to the driver checkpoint (`left to driver:`, `log_left_to_driver` in `docker/agent/gpushare/gpushare.c`): the app's cuMem mappings it did not save (a count and their mapped MiB, so one allocation mapped twice counts twice), by reason (`offset`, `multi`, `valloc`, `retained`, `host`, `numa-unmapped`), stream-ordered pool and graph memory, and its mappings of `/dev/nvidia*` files. |
 | *(driver)* | | `cuCheckpointProcessLock` / `Checkpoint`, in parallel. |
 | `load` | all pids at once, after restore | Re-creates the saved allocations at the same addresses, with the same properties and access. |
 | `remap` | each pid | Re-imports peers' memory and rebuilds multicast objects. |
@@ -427,6 +427,31 @@ at `libnvsnap_ibv.so` from the node bundle. A value the pod sets itself in
 annotation `"true"`. A container that mounts anything but the selected node
 bundle at `/nvsnap` gets no path: a library that is not there would turn
 NCCL's RDMA off (`gpusharePatches`).
+NCCL reads `NCCL_IBVERBS_LIB` from 2.30.7. An older NCCL dlopens
+`libibverbs.so`, then `libibverbs.so.1`, by name; the preload library sends
+that dlopen to the library the variable names, when it is a path to
+`libnvsnap_ibv.so`, as the webhook sets it (`gpushare.c`, `ibv_redirect`). A bare
+name is left alone: it would be searched from the preload library's `RUNPATH`, not
+NCCL's.
+
+- Only NCCL's call: one from code in an object that defines
+  `ncclGetVersion`, loading locally. `libnvsnap_ibv.so` exports only the verbs
+  NCCL looks up, so any other user (PyTorch's TensorPipe looks up
+  `ibv_create_srq`) keeps the system's verbs, and so does the library's own
+  dlopen of them. A global load would hand its verbs to every library loaded
+  after it, so it is left alone too.
+- When the library cannot be loaded, or the real verbs cannot be loaded from
+  the library's own search path (a copy only NCCL's `RUNPATH` finds), the call
+  goes on as NCCL made it: NCCL runs on the system's verbs and `quiesce`
+  refuses the capture, as without the redirect.
+- Every other dlopen goes on to glibc's as a tail call, so glibc still
+  searches its caller's `RUNPATH` (`scripts/check-gpushare-tailcall.sh`).
+- A library linked against `libibverbs` (`DT_NEEDED`: UCX's `libuct_ib`, an
+  NCCL net plugin) is loaded by `ld.so`, not by `dlopen`, and keeps the
+  system's verbs. Its device files are its own, never NCCL's, so the UCX
+  release and `libnvsnap_ibv` never close the same file; whatever it still
+  holds makes `quiesce` refuse.
+
 The workload keeps its transport: NCCL still runs over RDMA. NCCL then loads its verbs from that
 library (`docker/agent/gpushare/nvsnap_ibv.c`), and:
 
@@ -549,10 +574,72 @@ where NCCL reads it. For each GID a queue pair uses (only those), `load`
 uses the entry at the index NCCL used if it still matches, otherwise the
 first matching index on the port, and refuses the restore when none matches
 or the type could not be told (a RoCE version that differs from the peer's
-would not connect). Other users of verbs in the process (UCX, NIXL) are not
-covered: their devices still fail the dump, which rolls the workload back,
-unless they release them first. ModelExpress (`mx-pause`) and vLLM's NIXL
-KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
+would not connect). Other users of verbs in the process (an NCCL net
+plugin such as Spectrum-X's, UCX, NIXL) are not covered: their devices
+still fail the dump, which rolls the workload back, unless they release
+them first. `quiesce` refuses RDMA left outside libnvsnap_ibv and names the
+loaded objects that link libibverbs, for example `err 8 RDMA device file(s)
+open, 0 mapped, outside NCCL's verbs library (objects linking libibverbs:
+/opt/nixl/lib/libuct_ib.so): CRIU cannot dump them`. gpushare defines no
+verbs function: a process can load several copies of libibverbs (NIXL
+bundles its own), and each user must reach its own. DEVX (mlx5dv) channel
+files are counted in that message, but alone they refuse nothing (UCX's IB
+transport keeps one).
+
+NCCL GIN, RMA and net plugins (`docker/agent/gpushare/nvsnap_rdma_users.c`)
+are refused at the start of `quiesce`, before any gate closes, so the
+workload runs on unchanged and the capture rolls back cold. gpushare sees
+them through the lookups NCCL makes with `dlsym` on a handle, and hands
+back only functions that call the ones asked for:
+
+- GIN and RMA contexts of a plugin: NCCL names each table
+  `ncclGinPlugin_vN` or `ncclRmaPlugin_vN` (NCCL 2.31 looks GIN v14 and v13
+  up, and RMA v15, v14 and v13). A lookup of a version gpushare knows gets
+  a copy of the plugin's table whose entries call the plugin's current ones
+  (an entry the plugin fills in later appears at the next call, and as
+  each call returns: NCCL calls `devices` straight after `init`, which may
+  fill it in); `createContext` and `destroyContext` also count live
+  contexts, and one under way counts. One table looked up at two versions
+  gets a copy for each. `err NCCL GIN is in use (2 device context(s),
+  plugin SPCX_GIN, type GDAKI): GPU kernels hold NIC queues and doorbells
+  that no release can take back`. An `ncclRmaPlugin_v*` table, and
+  `ncclGinPlugin_v13` looked up after `ncclRmaPlugin_v13` is not found
+  (NCCL 2.31 `rma_v13.cc`), count as RMA: `err NCCL RMA is in use (...)`.
+  Any other version of either name (a later NCCL's), or more tables than
+  slots, is handed out unchanged and refuses every capture: `err NCCL RMA
+  plugin X (ncclRmaPlugin_v16) is loaded and its contexts are not counted:
+  RMA use cannot be ruled out`. Once `quiesce` has drained (the memory gate
+  closed), a `createContext` waits, before it reaches the plugin, until the
+  gates open again (`resume`, or a refusal): no context is made while the
+  process is quiesced or released. One under way when the gate closed
+  refuses that `quiesce`, and `release` checks again before anything goes.
+- GIN of NCCL's own GDAKI backend: its DOCA layer dlopens libmlx5 and looks
+  up `mlx5dv_devx_obj_create`/`_destroy`; its queue pairs and completion
+  queues are DEVX objects, and nothing else in NCCL makes them. gpushare
+  counts the live objects made from libnccl, until libmlx5 has destroyed
+  them (one whose destroy failed stays counted): `err NCCL GIN is in use (N
+  DEVX object(s), plugin NCCL built-in, type GDAKI): ...`. They live until
+  NCCL tears GIN down, whatever made the connections (a device
+  communicator, a symmetric window). As for a plugin's `createContext`, a
+  create through these waits while the process is quiesced or released,
+  and `release` refuses any such object live or under way (`err N DEVX
+  object(s) made through dlsym are live or being made ...`) before
+  anything goes. NCCL's GIN proxy backend
+  (host-initiated, over NCCL's own verbs) has no such signal and is not
+  refused.
+- NIC doorbells registered for GPU access (`CU_MEMHOSTREGISTER_IOMEMORY`
+  over a mapping of an RDMA device, as DOCA exports a queue pair's
+  doorbell): `err N NIC doorbell page(s) registered for GPU access ...`.
+- Net plugins: a lookup of `ncclNetPlugin_v*` or `ncclCollNetPlugin_v*`
+  records the plugin's name and object. A plugin that links libibverbs,
+  with RDMA files left outside libnvsnap_ibv: `err NCCL net plugin SPCX
+  holds RDMA (12 device file(s), 72 DEVX event file(s)): not releasable
+  yet` (the counts are the process's, outside NCCL's verbs library).
+
+The agent's preflight names a loaded `libnccl-net*` library in its RDMA
+warning; GIN is not visible from there.
+ModelExpress (`mx-pause`) and vLLM's NIXL
+KV connector (`nixl-pause`) release theirs before `quiesce`, while NCCL still holds its
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
 (`nvsnap_ibv_fds`), and mappings of those devices: another user's open file

@@ -15,6 +15,7 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/format"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/journal"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/telemetry"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/transform"
 )
 
@@ -92,7 +93,21 @@ func (p *preparePool) recordOldest() {
 	<-job.done
 	p.window = p.window[1:]
 	defer job.span.End()
-	if err := p.u.finishPrepare(job); err != nil {
+	err := p.u.finishPrepare(job)
+	if hold := heldOnly(err); hold != nil {
+		// Not a failure: the segment waits as unread, so a later pass reads
+		// it again and the disk guard may evict it meanwhile.
+		job.span.SetAttributes(attrStatus("held"))
+		p.u.metrics.Add(telemetry.SegmentsHeld, 1, nil)
+		slog.Info("holding request trace segment for media decisions", "segment", job.item.Index, "hold_seconds", int64(hold.For/time.Second))
+		if err := p.u.store.AbortPrepare(job.seg.ID); err != nil {
+			failSpan(job.span, "error", "")
+			slog.Error("return held request trace segment to unread", "segment", job.item.Index, "error", safeError(err))
+			p.errs = append(p.errs, err)
+		}
+		return
+	}
+	if err != nil {
 		failSpan(job.span, "error", "")
 		slog.Error("prepare request trace segment", "segment", job.item.Index, "error", safeError(err))
 		p.errs = append(p.errs, err)
@@ -127,8 +142,31 @@ func (u *Uploader) runPrepare(ctx context.Context, job *prepareJob) {
 	}
 	job.writer = writer
 	job.rejects = transform.NewRejectFile(u.quarantine.RejectsDir())
+	if u.draining.Load() {
+		ctx = transform.WithDraining(ctx)
+	}
 	job.result, err = u.preparer.Prepare(ctx, job.item.Path, writer, job.rejects)
 	if err != nil {
 		job.err = errors.Join(fmt.Errorf("prepare segment: %w", err), job.rejects.Discard())
 	}
+}
+
+// heldOnly returns the hold when err is a media hold and nothing else
+// failed with it.
+func heldOnly(err error) *transform.HoldError {
+	switch e := err.(type) {
+	case *transform.HoldError:
+		return e
+	case interface{ Unwrap() []error }:
+		var hold *transform.HoldError
+		for _, inner := range e.Unwrap() {
+			if hold = heldOnly(inner); hold == nil {
+				return nil
+			}
+		}
+		return hold
+	case interface{ Unwrap() error }:
+		return heldOnly(e.Unwrap())
+	}
+	return nil
 }
