@@ -36,11 +36,11 @@ var structuralQuiesceReplies = []*regexp.Regexp{
 	// process's epoll sets cannot be read": a read that failed.
 	regexp.MustCompile(`^UCX cannot be released: (?:.+ calls \S+, which this library does not handle|a UCX (?:context|worker) |UCX memory was mapped )`),
 	regexp.MustCompile(`^UCX's GPU-device API is in use`),
-	// NCCL GIN (GDAKI), RMA, a GIN plugin whose contexts are not counted,
+	// NCCL GIN (GDAKI), RMA, a GIN or RMA plugin whose contexts are not counted,
 	// DEVX objects of NCCL or of another library, NIC doorbells mapped
 	// for the GPU, a net plugin's RDMA.
 	regexp.MustCompile(`^NCCL (?:GIN|RMA) is in use`),
-	regexp.MustCompile(`^NCCL GIN plugin .+ is loaded and its contexts are not counted`),
+	regexp.MustCompile(`^NCCL (?:GIN|RMA) plugin .+ is loaded and its contexts are not counted`),
 	regexp.MustCompile(`^DEVX objects made through dlsym are not all counted`),
 	regexp.MustCompile(`^NCCL net plugin .+ holds RDMA`),
 	regexp.MustCompile(`^\d+ DEVX object\(s\) made by .+ are live`),

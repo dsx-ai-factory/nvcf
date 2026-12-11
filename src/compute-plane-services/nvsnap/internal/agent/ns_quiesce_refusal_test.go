@@ -229,6 +229,7 @@ func TestQuiesceRefusalClasses(t *testing.T) {
 		{"NCCL GIN is in use (2 device context(s), plugin libnccl-net.so, type GDAKI): GPU kernels hold NIC queues and doorbells that no release can take back", true},
 		{"NCCL RMA is in use (1 context(s), plugin built-in): not releasable yet", true},
 		{"NCCL GIN plugin libnccl-net-x.so is loaded and its contexts are not counted: GIN use cannot be ruled out", true},
+		{"NCCL RMA plugin libnccl-net-x.so is loaded and its contexts are not counted: RMA use cannot be ruled out", true},
 		{"DEVX objects made through dlsym are not all counted: GIN use cannot be ruled out", true},
 		{"NCCL net plugin libnccl-net-aws.so holds RDMA (2 device file(s), 0 DEVX event file(s)): not releasable yet", true},
 		{"3 DEVX object(s) made by /usr/lib/libfoo.so are live: not releasable yet", true},
@@ -308,7 +309,7 @@ func TestStructuralQuiesceRepliesAreTheShims(t *testing.T) {
 		{`"err UCX cannot be released: %s calls %s, which this library does not handle"`, "nvsnap_ucx.c"},
 		{`"err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "`, "ucx_dev_live"},
 		{`"err NCCL GIN is in use (`, "nvsnap_rdma_users.c"},
-		{`"err NCCL GIN plugin %s is loaded and its contexts are not counted: GIN use cannot be ruled out"`, "nvsnap_rdma_users.c"},
+		{`"err NCCL %s plugin %s is loaded and its contexts are not counted: %s use cannot be ruled out"`, "nvsnap_rdma_users.c"},
 		{`"err DEVX objects made through dlsym are not all counted: GIN use cannot be ruled out"`, "nvsnap_rdma_users.c"},
 		{`"err NCCL net plugin %s holds RDMA (`, "nvsnap_rdma_users.c"},
 		{`"err %d DEVX object(s) made by %s%s are live: not releasable yet"`, "nvsnap_rdma_users.c"},
@@ -335,8 +336,6 @@ func TestStructuralQuiesceRepliesAreTheShims(t *testing.T) {
 	// transient.
 	for _, p := range []struct{ lit, owner string }{
 		{`"err busy (NCCL RDMA files changed during the scan)"`, "gpushare.c"},
-		{`"err busy (no memory to list the DEVX objects)"`, "nvsnap_rdma_users.c"},
-		{`"err a DEVX object was made with no memory left to count it: GIN use cannot be ruled out"`, "nvsnap_rdma_users.c"},
 	} {
 		lit := p.lit
 		if reply := structuralQuiesceReply("pid=1 quiesce: " + strings.Trim(lit, `"`)); reply != "" {

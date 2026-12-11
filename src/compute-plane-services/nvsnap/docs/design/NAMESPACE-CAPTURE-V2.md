@@ -1193,7 +1193,7 @@ rather than blocked as "the record is failed" until a third bundle.
   UCX PML from HPC-X calling `ucp_worker_flush_nb`; a UCX context, worker
   or memory mapping made with options the shim does not handle); UCX's
   GPU-device API in use; NCCL GIN or GDAKI (`NCCL GIN is in use`, `NCCL
-  GIN plugin ... not counted`, `DEVX objects made through dlsym are not
+  GIN or RMA plugin ... not counted`, `DEVX objects made through dlsym are not
   all counted`, `NIC doorbell page(s) registered for GPU access`); NCCL
   RMA; RDMA held by an NCCL net plugin, by DEVX objects of another
   library, or by device files outside NCCL's verbs library; CUDA IPC
@@ -1205,10 +1205,10 @@ rather than blocked as "the record is failed" until a third bundle.
   agent does not know. The shim answers a moment's state with its own
   transient reply, never with a structural one: NCCL's RDMA files
   changing during the quiesce's scan is `busy (NCCL RDMA files changed
-  during the scan)`, no memory to list the DEVX objects is `busy (no
-  memory to list the DEVX objects)`, and a DEVX object made with no
-  memory left to count it is `a DEVX object was made with no memory left
-  to count it: ...`. These stay `capture-failed` as before: the record
+  during the scan)`. One exception: a DEVX object made with no memory
+  left to count it makes the shim refuse the process for good with `DEVX
+  objects made through dlsym are not all counted`, which reads
+  structural. Transient replies stay `capture-failed` as before: the record
   `failed`, the attempt counted, captured again under the existing rule
   (`criuGroupRecaptures`: another node bundle, attempts left). A reply
   reworded in the shim therefore falls back to transient: it costs at

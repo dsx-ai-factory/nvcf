@@ -305,6 +305,55 @@ func TestRDMAFindingsIBVLibWarns(t *testing.T) {
 	}
 }
 
+// DEVX channel files do not block, through the production scan
+// (processFindings): a vLLM worker whose NIXL (UCX's IB transport) keeps
+// one, beside NCCL's verbs through libnvsnap_ibv.so, warns as before,
+// naming only its device file; a process that holds nothing but a DEVX
+// channel, with no libnvsnap_ibv.so, has no RDMA finding at all. A loaded
+// NCCL net plugin is named in the warning.
+func TestRDMAFindingsDEVXDoesNotBlock(t *testing.T) {
+	stubSocketProtocols(t, func(int, int) (int, error) { return unix.IPPROTO_TCP, nil })
+	proc := t.TempDir()
+	fakeRDMAProc(t, proc, 41, "VLLM::Worker_DP", map[string]string{
+		"3": "/dev/infiniband/uverbs0",
+		"4": "anon_inode:[devx_async_event]",
+		"5": "anon_inode:[infinibandevent]",
+	}, `7f0000002000-7f0000003000 r-xp 00000000 103:01 78 /opt/nvsnap/bin/libnvsnap_ibv.so
+7f0000003000-7f0000004000 r-xp 00000000 103:01 79 /usr/lib/python3/site-packages/nixl_cu12.libs/libuct_ib.so.0
+`)
+	fakeRDMAProc(t, proc, 42, "trtllm-serve", map[string]string{"3": "/dev/infiniband/uverbs1"},
+		`7f0000002000-7f0000003000 r-xp 00000000 103:01 78 /opt/nvsnap/bin/libnvsnap_ibv.so
+7f0000003000-7f0000004000 r-xp 00000000 103:01 80 /opt/hpcx/nccl_spcx/lib/libnccl-net-spcx.so
+`)
+	fakeRDMAProc(t, proc, 43, "nixl-agent", map[string]string{
+		"3": "anon_inode:[devx_async_event]",
+		"4": "anon_inode:[devx_async_cmd]",
+	}, "7f0000003000-7f0000004000 r-xp 00000000 103:01 79 /usr/lib/libuct_ib.so.0\n")
+	var fs []PreflightFinding
+	for _, f := range processFindings(proc, []int{41, 42, 43}, "w-0", "main", 1<<40) {
+		if f.Check == "rdma" {
+			fs = append(fs, f)
+		}
+	}
+	if b := blocking(fs); len(b) != 0 || len(fs) != 2 {
+		t.Fatalf("want 2 rdma warnings (processes 41, 42) and no block: %+v", fs)
+	}
+	for _, f := range fs {
+		if f.PID == 43 {
+			t.Errorf("a process holding only DEVX channel files has an RDMA finding: %+v", f)
+		}
+	}
+	if !strings.Contains(fs[0].Detail, "holds RDMA devices /dev/infiniband/uverbs0 through") {
+		t.Errorf("process 41's devices are not only its device file: %s", fs[0].Detail)
+	}
+	if strings.Contains(fs[0].Detail, "net plugin") {
+		t.Errorf("a plugin named for a process without one: %s", fs[0].Detail)
+	}
+	if !strings.Contains(fs[1].Detail, "NCCL net plugin libnccl-net-spcx.so is loaded") {
+		t.Errorf("plugin not named: %s", fs[1].Detail)
+	}
+}
+
 // The host checks of a container block its capture when one of its
 // processes holds an RDMA device, and only then; the other checks still
 // report.
