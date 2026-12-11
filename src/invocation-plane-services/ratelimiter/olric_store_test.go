@@ -26,18 +26,18 @@ import (
 	"github.com/ulule/limiter/v3"
 )
 
-// fakePutCall records a single call made to fakeDMap.Put.
+// fakePutCall records a single call made to ttlFakeDMap.Put.
 type fakePutCall struct {
 	key        string
 	value      interface{}
 	numOptions int
 }
 
-// fakeDMap is a minimal olric.DMap test double. Store.Get and Store.Reset
+// ttlFakeDMap is a minimal olric.DMap test double. Store.Get and Store.Reset
 // only ever call Put, Get and Delete, so every other method panics if
 // called - an unexpected dependency on them should fail the test loudly
 // rather than silently return a zero value.
-type fakeDMap struct {
+type ttlFakeDMap struct {
 	getResult *olric.GetResponse
 	getErr    error
 
@@ -45,43 +45,43 @@ type fakeDMap struct {
 	putErr   error
 }
 
-var _ olric.DMap = (*fakeDMap)(nil)
+var _ olric.DMap = (*ttlFakeDMap)(nil)
 
-func (f *fakeDMap) Name() string { return "test" }
+func (f *ttlFakeDMap) Name() string { return "test" }
 
-func (f *fakeDMap) Put(_ context.Context, key string, value interface{}, options ...olric.PutOption) error {
+func (f *ttlFakeDMap) Put(_ context.Context, key string, value interface{}, options ...olric.PutOption) error {
 	f.putCalls = append(f.putCalls, fakePutCall{key: key, value: value, numOptions: len(options)})
 	return f.putErr
 }
 
-func (f *fakeDMap) Get(context.Context, string) (*olric.GetResponse, error) {
+func (f *ttlFakeDMap) Get(context.Context, string) (*olric.GetResponse, error) {
 	return f.getResult, f.getErr
 }
 
-func (f *fakeDMap) Delete(context.Context, ...string) (int, error) { panic("not implemented") }
-func (f *fakeDMap) Incr(context.Context, string, int) (int, error) { panic("not implemented") }
-func (f *fakeDMap) Decr(context.Context, string, int) (int, error) { panic("not implemented") }
-func (f *fakeDMap) GetPut(context.Context, string, interface{}) (*olric.GetResponse, error) {
+func (f *ttlFakeDMap) Delete(context.Context, ...string) (int, error) { panic("not implemented") }
+func (f *ttlFakeDMap) Incr(context.Context, string, int) (int, error) { panic("not implemented") }
+func (f *ttlFakeDMap) Decr(context.Context, string, int) (int, error) { panic("not implemented") }
+func (f *ttlFakeDMap) GetPut(context.Context, string, interface{}) (*olric.GetResponse, error) {
 	panic("not implemented")
 }
-func (f *fakeDMap) IncrByFloat(context.Context, string, float64) (float64, error) {
+func (f *ttlFakeDMap) IncrByFloat(context.Context, string, float64) (float64, error) {
 	panic("not implemented")
 }
-func (f *fakeDMap) Expire(context.Context, string, time.Duration) error { panic("not implemented") }
-func (f *fakeDMap) Lock(context.Context, string, time.Duration) (olric.LockContext, error) {
+func (f *ttlFakeDMap) Expire(context.Context, string, time.Duration) error { panic("not implemented") }
+func (f *ttlFakeDMap) Lock(context.Context, string, time.Duration) (olric.LockContext, error) {
 	panic("not implemented")
 }
-func (f *fakeDMap) LockWithTimeout(context.Context, string, time.Duration, time.Duration) (olric.LockContext, error) {
+func (f *ttlFakeDMap) LockWithTimeout(context.Context, string, time.Duration, time.Duration) (olric.LockContext, error) {
 	panic("not implemented")
 }
-func (f *fakeDMap) Scan(context.Context, ...olric.ScanOption) (olric.Iterator, error) {
+func (f *ttlFakeDMap) Scan(context.Context, ...olric.ScanOption) (olric.Iterator, error) {
 	panic("not implemented")
 }
-func (f *fakeDMap) Destroy(context.Context) error { panic("not implemented") }
-func (f *fakeDMap) Pipeline(...olric.PipelineOption) (*olric.DMapPipeline, error) {
+func (f *ttlFakeDMap) Destroy(context.Context) error { panic("not implemented") }
+func (f *ttlFakeDMap) Pipeline(...olric.PipelineOption) (*olric.DMapPipeline, error) {
 	panic("not implemented")
 }
-func (f *fakeDMap) Close(context.Context) error { panic("not implemented") }
+func (f *ttlFakeDMap) Close(context.Context) error { panic("not implemented") }
 
 // TestGet_NewKey_SetsTTLOnCreatingWrite is the core regression test for
 // #1571: a brand-new key (dmap.Get returns ErrKeyNotFound) must be created
@@ -90,7 +90,7 @@ func (f *fakeDMap) Close(context.Context) error { panic("not implemented") }
 // second, separate Put - which is exactly the gap that produced immortal
 // keys.
 func TestGet_NewKey_SetsTTLOnCreatingWrite(t *testing.T) {
-	f := &fakeDMap{getErr: olric.ErrKeyNotFound}
+	f := &ttlFakeDMap{getErr: olric.ErrKeyNotFound}
 	store := &Store{Prefix: "test", dmap: f}
 
 	if _, err := store.Get(context.Background(), "user-1", limiter.Rate{Period: time.Second, Limit: 10}); err != nil {
@@ -113,7 +113,7 @@ func TestGet_NewKey_SetsTTLOnCreatingWrite(t *testing.T) {
 // one Put, but with no TTL option, matching what the code did before #1571
 // for this specific case.
 func TestGet_NewKey_UnboundedTier_NoTTLOption(t *testing.T) {
-	f := &fakeDMap{getErr: olric.ErrKeyNotFound}
+	f := &ttlFakeDMap{getErr: olric.ErrKeyNotFound}
 	store := &Store{Prefix: "test", dmap: f}
 
 	if _, err := store.Get(context.Background(), "user-1", limiter.Rate{Period: 0, Limit: 10}); err != nil {
@@ -134,7 +134,7 @@ func TestGet_NewKey_UnboundedTier_NoTTLOption(t *testing.T) {
 // also carry the TTL on the same write, or the key goes immortal exactly
 // like the new-key case above.
 func TestGet_ExpiredKey_ResetGetsTTLOnSameWrite(t *testing.T) {
-	f := &fakeDMap{} // getResult == nil, getErr == nil: key exists but expired/untimed
+	f := &ttlFakeDMap{} // getResult == nil, getErr == nil: key exists but expired/untimed
 	store := &Store{Prefix: "test", dmap: f}
 
 	if _, err := store.Get(context.Background(), "user-1", limiter.Rate{Period: time.Second, Limit: 10}); err != nil {
@@ -149,7 +149,7 @@ func TestGet_ExpiredKey_ResetGetsTTLOnSameWrite(t *testing.T) {
 	}
 }
 
-func (f *fakeDMap) CompareAndSwap(context.Context, string, []byte, interface{}, ...olric.PutOption) (bool, *olric.GetResponse, error) {
+func (f *ttlFakeDMap) CompareAndSwap(context.Context, string, []byte, interface{}, ...olric.PutOption) (bool, *olric.GetResponse, error) {
 	panic("not implemented")
 }
 
@@ -162,7 +162,7 @@ func (f *fakeDMap) CompareAndSwap(context.Context, string, []byte, interface{}, 
 // cannot occur from config today, but Store.Get itself accepts any
 // limiter.Rate.
 func TestGet_NewKey_SubMillisecondPeriod_TTLRoundedUp(t *testing.T) {
-	f := &fakeDMap{getErr: olric.ErrKeyNotFound}
+	f := &ttlFakeDMap{getErr: olric.ErrKeyNotFound}
 	store := &Store{Prefix: "test", dmap: f}
 
 	if _, err := store.Get(context.Background(), "user-1", limiter.Rate{Period: 500 * time.Microsecond, Limit: 10}); err != nil {
