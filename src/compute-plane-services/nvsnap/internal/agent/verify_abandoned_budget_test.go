@@ -1385,3 +1385,43 @@ func TestOrphanedVerifyExpiryIsFencedOnTheSessionAtTheWrite(t *testing.T) {
 		})
 	}
 }
+
+// The sweep flips a capture's expired session cold, then fails the
+// capture (resolveColdVerify). When that record write fails, the session
+// is cold and no longer expired: the next sweep still fails the capture
+// from its cold session, rather than leave it verifying.
+func TestOrphanedVerifyColdSessionIsResolvedByTheNextSweep(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-2 * time.Hour)
+	b := newAbandonBed(t, "GB300-orphan-cold-retry")
+	ctx := context.Background()
+	key := b.key()
+	b.namespace(t, "sr-a", now.Add(-3*time.Hour))
+	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+		"startedAt": old.UTC().Format(time.RFC3339)})
+	b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
+	if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+		t.Fatal(err)
+	}
+	b.n.sessions.Now = nil
+	kc := b.c.a.kubeClient.(*fake.Clientset)
+	failed := false
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if cm, _ := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap); failed || cm == nil || cm.Name != criuGroupConfigMapName(key) {
+			return false, nil, nil
+		}
+		failed = true
+		return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+	})
+	b.c.resolveAbandonedVerifies(ctx, now)
+	if sess, err := b.n.sessions.Get(ctx, "sr-a"); err != nil || sess == nil || sess.State != nscapture.SessionCold || !failed {
+		t.Fatalf("the first sweep did not flip the session cold and fail the record write (session %+v, err %v, write failed %v): the test proves nothing", sess, err, failed)
+	}
+	if d := b.get(t, key); d["state"] != criuGroupStateVerifying {
+		t.Fatalf("the record changed although its write failed: %v", d)
+	}
+	b.c.resolveAbandonedVerifies(ctx, now.Add(10*time.Minute))
+	if d := b.get(t, key); d["state"] != criuGroupStateRestoreFailed {
+		t.Fatalf("the next sweep left the capture %q with its session cold: nothing else ends it: %v", d["state"], d)
+	}
+}

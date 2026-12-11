@@ -993,6 +993,13 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 	if err != nil {
 		return
 	}
+	if sess != nil && sess.State == nscapture.SessionCold && sess.Record == key {
+		// Its verify restore ended cold (or the sweep flipped its expired
+		// session cold and the record write failed): failed as such,
+		// each sweep until written (coldVerifyFailed checks the capture).
+		n.resolveColdVerify(ctx, key, d["sourceNamespace"], log)
+		return
+	}
 	expired := ""
 	if sess != nil {
 		expired = n.sessions.ExpiredWhy(sess)
