@@ -106,6 +106,7 @@ go_test(
         "ns_capture_test.go",
         "ns_dependence_test.go",
         "ns_quiesce_refusal_test.go",
+        "nscold_hostile_test.go",
         "placeholder_model_cache_test.go",
         "process_config_test.go",
         "reader_steps_test.go",

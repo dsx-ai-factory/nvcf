@@ -230,6 +230,7 @@ go_test(
         "criu_fallback_ninth_regress_test.go",
         "criu_fallback_nscold_allow_test.go",
         "criu_fallback_nscold_cr_test.go",
+        "criu_fallback_nscold_hostile_test.go",
         "criu_fallback_nscold_review_test.go",
         "criu_fallback_nscold_test.go",
         "criu_fallback_pin_test.go",
