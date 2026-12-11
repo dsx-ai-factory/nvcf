@@ -25,6 +25,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -903,6 +904,19 @@ func treeSignature(root string) (string, error) {
 // asked again once the copy is done; an error from it, or a tree that
 // changed while it was copied, keeps nothing; nil asks nothing more.
 func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
+	man, err := a.copyCachedirCapture(src, id, safe)
+	if err != nil {
+		// Nothing of a refused or failed capture stays on the node.
+		dir := filepath.Join(a.config.CheckpointDir, id)
+		_ = os.RemoveAll(filepath.Join(dir, webhook.FallbackCaptureTree))
+		_ = os.Remove(filepath.Join(dir, "."+cachedirManifestFile+".tmp"))
+	}
+	return man, err
+}
+
+// copyCachedirCapture is writeCachedirCapture but for the removal of what
+// it copied when it fails.
+func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
@@ -1050,20 +1064,34 @@ func procRootForCachedir() string {
 }
 
 // cachedirDenials judges the pod's cachedir env (webhook.CachedirJudge):
-// as the spec sets it, and as every process of the pod runs with it,
-// already expanded, Secret, ConfigMap and pod-field values included,
-// with its working directory. A process the agent cannot read cannot be
-// judged, and denies.
+// as the spec sets it, and as each process of a container mounting the
+// cachedir runs with it, already expanded (Secret, ConfigMap and pod-field
+// values included) with its working directory, against that container's
+// own mounts. What cannot be judged denies: a process the agent cannot
+// read, and a container mounting the cachedir with a value the spec does
+// not hold (valueFrom, envFrom) and no process seen, an init container
+// that has run included.
 func (a *Agent) cachedirDenials(pod *corev1.Pod) []webhook.CachedirDenial {
 	out := webhook.CachedirEnvDenied(pod)
-	var mounts []corev1.VolumeMount
+	mounts, unseen := map[string][]corev1.VolumeMount{}, map[string]bool{}
 	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for i := range cs {
-			mounts = append(mounts, webhook.CachedirMounts(&cs[i])...)
+			c := &cs[i]
+			if m := webhook.CachedirMounts(c); len(m) > 0 {
+				mounts[c.Name] = m
+				unseen[c.Name] = len(c.EnvFrom) > 0 || slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.ValueFrom != nil })
+			}
 		}
 	}
 	if len(mounts) == 0 {
 		return out
+	}
+	ids := map[string]string{} // container id: name
+	sts := slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses)
+	for i := range sts {
+		if _, id, ok := strings.Cut(sts[i].ContainerID, "://"); ok && id != "" {
+			ids[id] = sts[i].Name
+		}
 	}
 	base := procRootForCachedir()
 	ents, err := os.ReadDir(base)
@@ -1081,13 +1109,23 @@ func (a *Agent) cachedirDenials(pod *corev1.Pod) []webhook.CachedirDenial {
 		if err != nil || !strings.Contains(string(cg), marks[0]) && !strings.Contains(string(cg), marks[1]) {
 			continue // another pod's, or gone
 		}
+		name := ""
+		for id, n := range ids {
+			if strings.Contains(string(cg), id) {
+				name = n
+			}
+		}
+		m, ok := mounts[name]
+		if !ok {
+			continue // the sandbox, or a container without the cachedir
+		}
 		environ, eerr := os.ReadFile(filepath.Join(dir, "environ")) //nolint:gosec // a /proc entry of the node
 		cwd, cerr := os.Readlink(filepath.Join(dir, "cwd"))
 		if errors.Is(eerr, fs.ErrNotExist) || errors.Is(cerr, fs.ErrNotExist) || errors.Is(eerr, syscall.ESRCH) || errors.Is(cerr, syscall.ESRCH) {
 			continue // ended
 		}
 		if eerr != nil || cerr != nil {
-			out = append(out, webhook.CachedirDenial{Name: "(process " + e.Name() + " unreadable)", Path: "."})
+			out = append(out, webhook.CachedirDenial{Name: "(a process of " + name + " unreadable)", Path: "."})
 			continue
 		}
 		var env []corev1.EnvVar
@@ -1096,7 +1134,13 @@ func (a *Agent) cachedirDenials(pod *corev1.Pod) []webhook.CachedirDenial {
 				env = append(env, corev1.EnvVar{Name: k, Value: v})
 			}
 		}
-		out = append(out, webhook.CachedirJudge(mounts, env, cwd)...)
+		unseen[name] = false
+		out = append(out, webhook.CachedirJudge(m, env, cwd)...)
+	}
+	for name, u := range unseen {
+		if u {
+			out = append(out, webhook.CachedirDenial{Name: "(" + name + ": env from references, no process seen)", Path: "."})
+		}
 	}
 	return out
 }
