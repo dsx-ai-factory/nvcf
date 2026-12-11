@@ -296,18 +296,30 @@ func TestRecoveryKeepsDoneEvidenceWhileACopySaysCapturing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stuckDir := filepath.Dir(a.recordPaths(captureMarkers, markerUID+".json")[2])
-	if err := os.Chmod(stuckDir, 0o500); err != nil {
-		t.Fatal(err)
+	stuck := a.recordPaths(captureMarkers, markerUID+".json")[2]
+	readOnly := true // the copy's directory, until access returns
+	prevW, prevR := writeMarkerFile, removeRecordFile
+	t.Cleanup(func() { writeMarkerFile, removeRecordFile = prevW, prevR })
+	writeMarkerFile = func(p string, b []byte) error {
+		if readOnly && p == stuck {
+			return os.ErrPermission
+		}
+		return prevW(p, b)
 	}
-	t.Cleanup(func() { _ = os.Chmod(stuckDir, 0o700) })
+	removeRecordFile = func(p string) error {
+		if readOnly && p == stuck {
+			return os.ErrPermission
+		}
+		return prevR(p)
+	}
 	done() // the capture succeeded; the pod keeps running
 	cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "healthy", UID: types.UID(markerUID)}})
 	log := logrus.NewEntry(logrus.New())
 	(&Agent{config: cfg, kubeClient: cs}).recoverInterruptedSourcesOnce(t.Context(), log) // still read-only
-	if err := os.Chmod(stuckDir, 0o700); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(stuck); err != nil {
+		t.Fatalf("the stuck copy is gone, so the test proves nothing: %v", err)
 	}
+	readOnly = false
 	(&Agent{config: cfg, kubeClient: cs}).recoverInterruptedSourcesOnce(t.Context(), log) // access back
 	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "healthy", metav1.GetOptions{}); err != nil {
 		t.Errorf("recovery deleted a healthy pod whose capture had ended: %v", err)
@@ -319,17 +331,25 @@ func TestRecoveryKeepsDoneEvidenceWhileACopySaysCapturing(t *testing.T) {
 // retries; it does not judge from the capturing copy alone.
 func TestRecoveryDefersWhenAMarkerCopyCannotBeRead(t *testing.T) {
 	for name, hide := range map[string]func(t *testing.T, doneCopy string){
-		"unreadable copy": func(t *testing.T, p string) {
-			if err := os.Chmod(p, 0); err != nil {
-				t.Fatal(err)
+		"unreadable copy": func(t *testing.T, doneCopy string) {
+			prev := readMarkerFile
+			t.Cleanup(func() { readMarkerFile = prev })
+			readMarkerFile = func(p string) ([]byte, error) {
+				if p == doneCopy {
+					return nil, os.ErrPermission
+				}
+				return prev(p)
 			}
-			t.Cleanup(func() { _ = os.Chmod(p, 0o600) })
 		},
-		"unlistable directory": func(t *testing.T, p string) {
-			if err := os.Chmod(filepath.Dir(p), 0o300); err != nil {
-				t.Fatal(err)
+		"unlistable directory": func(t *testing.T, doneCopy string) {
+			prev := readMarkerDir
+			t.Cleanup(func() { readMarkerDir = prev })
+			readMarkerDir = func(d string) ([]os.DirEntry, error) {
+				if d == filepath.Dir(doneCopy) {
+					return nil, os.ErrPermission
+				}
+				return prev(d)
 			}
-			t.Cleanup(func() { _ = os.Chmod(filepath.Dir(p), 0o700) })
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

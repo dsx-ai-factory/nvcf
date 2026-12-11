@@ -118,7 +118,7 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 		defer a.markers.mu.Unlock()
 		allDone := true
 		for _, p := range paths {
-			if writeRecordFile(p, doneB) != nil {
+			if writeMarkerFile(p, doneB) != nil {
 				allDone = false
 			}
 		}
@@ -151,7 +151,7 @@ func (a *Agent) recoverInterruptedSourcesOnce(ctx context.Context, log *logrus.E
 	copies := map[string][]string{}
 	var names []string
 	for _, dir := range a.recordDirs(captureMarkers) {
-		entries, err := os.ReadDir(dir)
+		entries, err := readMarkerDir(dir)
 		markersScanned(dir)
 		if os.IsNotExist(err) {
 			continue
@@ -192,7 +192,7 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 	var doneCopies, otherCopies []string
 	for _, p := range paths {
 		var c captureMarker
-		b, err := os.ReadFile(p)
+		b, err := readMarkerFile(p)
 		if os.IsNotExist(err) {
 			continue // gone since the scan: its capture ended
 		}
@@ -269,6 +269,14 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 
 // removeRecordFile removes a record file; a hook for tests.
 var removeRecordFile = os.Remove
+
+// Marker file access; hooks for tests (which may run as root, where
+// permissions do not make a read or write fail).
+var (
+	readMarkerFile  = os.ReadFile
+	readMarkerDir   = os.ReadDir
+	writeMarkerFile = writeRecordFile
+)
 
 // markerDeleteTimeout bounds the delete of an interrupted capture's pod,
 // which holds the marker lock: a delete the API server never answers
