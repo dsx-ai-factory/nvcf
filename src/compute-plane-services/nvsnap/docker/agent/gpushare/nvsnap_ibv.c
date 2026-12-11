@@ -201,6 +201,7 @@ struct vqp {
     int markers;     /* fence writes posted and not completed yet (omu, or the gate closed) */
     int fence_wait;  /* the current fence waits for this one's markers */
     int failed;      /* a completion failed: which receives finished is unknown */
+    int no_addr;     /* at RTR, but its GID or LID could not be read: the exchange cannot name it */
     int slot;
     int fresh;  /* re-created by a restore: 1 needs RTR and RTS, 2 RTS */
     /* The peer "connect" moved it to RTR with in this restore, kept at RTS
@@ -449,11 +450,10 @@ static struct vport *port_of(struct vctx *c, uint8_t port)
     return &c->ports[c->n_ports - 1];
 }
 
-/* NCCL sends its peers the LID and GID it reads once: keep showing those. */
-EXPORT int (ibv_query_port)(struct ibv_context *ctx, uint8_t port, struct _compat_ibv_port_attr *attr)
+/* NCCL sends its peers the LID and GID it reads once: keep showing those.
+ * Inside the gate (the caller's enter). */
+static int port_read(struct vctx *c, uint8_t port, struct _compat_ibv_port_attr *attr)
 {
-    struct vctx *c = (struct vctx *)ctx;
-    enter();
     int r = R.query_port(c->real, port, attr);
     if (!r) {
         struct ibv_port_attr *a = (struct ibv_port_attr *)attr;
@@ -463,6 +463,13 @@ EXPORT int (ibv_query_port)(struct ibv_context *ctx, uint8_t port, struct _compa
         a->lid = p->old_lid;
         pthread_mutex_unlock(&omu);
     }
+    return r;
+}
+
+EXPORT int (ibv_query_port)(struct ibv_context *ctx, uint8_t port, struct _compat_ibv_port_attr *attr)
+{
+    enter();
+    int r = port_read((struct vctx *)ctx, port, attr);
     leave();
     return r;
 }
@@ -538,29 +545,42 @@ static int dev_order(struct ibv_device **l, int nd, struct devname *o, int *basi
     return n;
 }
 
+static int gid_cached(struct vctx *c, uint8_t port, int index, union ibv_gid *gid)
+{
+    int found = 0;
+    pthread_mutex_lock(&omu);
+    for (int i = 0; i < c->n_gids && !found; i++)
+        if (c->gids[i].port == port && c->gids[i].index == index) *gid = c->gids[i].old, found = 1;
+    pthread_mutex_unlock(&omu);
+    return found;
+}
+
+/* Reads and records an entry NCCL has not read yet. Inside the gate (the
+ * caller's enter). */
+static int gid_read(struct vctx *c, uint8_t port, int index, union ibv_gid *gid)
+{
+    if (gid_cached(c, port, index, gid)) return 0;
+    int r = R.query_gid(c->real, port, index, gid);
+    if (r) return r;
+    /* Its type too: a restore must use an entry of the same type, or the
+     * queue pair's RoCE version differs from its peer's. */
+    struct vgid g = { .port = port, .index = index, .old = *gid, .cur = *gid, .cur_index = index,
+                      .type = gid_type(c, port, index) };
+    pthread_mutex_lock(&omu);
+    for (int i = 0; i < c->n_gids; i++)  /* another thread recorded it meanwhile */
+        if (c->gids[i].port == port && c->gids[i].index == index) { *gid = c->gids[i].old; pthread_mutex_unlock(&omu); return 0; }
+    PUSHP(c->gids, c->n_gids, g);
+    pthread_mutex_unlock(&omu);
+    return 0;
+}
+
 EXPORT int ibv_query_gid(struct ibv_context *ctx, uint8_t port, int index, union ibv_gid *gid)
 {
     struct vctx *c = (struct vctx *)ctx;
-    pthread_mutex_lock(&omu);
-    for (int i = 0; i < c->n_gids; i++)
-        if (c->gids[i].port == port && c->gids[i].index == index) {
-            *gid = c->gids[i].old;
-            pthread_mutex_unlock(&omu);
-            return 0;
-        }
-    pthread_mutex_unlock(&omu);
+    if (gid_cached(c, port, index, gid)) return 0;
     enter();
-    int r = R.query_gid(c->real, port, index, gid);
-    /* Its type too: a restore must use an entry of the same type, or the
-     * queue pair's RoCE version differs from its peer's. */
-    int type = r ? -1 : gid_type(c, port, index);
+    int r = gid_read(c, port, index, gid);
     leave();
-    if (!r) {
-        struct vgid g = { .port = port, .index = index, .old = *gid, .cur = *gid, .cur_index = index, .type = type };
-        pthread_mutex_lock(&omu);
-        PUSHP(c->gids, c->n_gids, g);
-        pthread_mutex_unlock(&omu);
-    }
     return r;
 }
 
@@ -786,16 +806,23 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
         q->fresh = 0, q->rtr.set = 0;
         pthread_mutex_unlock(&omu);
     }
-    leave();
-    if (!r && k == 1) {  /* the port's GID identifies this queue pair to its peer's exchange */
+    if (!r && k == 1) {
+        /* The port's GID and LID identify this queue pair to its peer's
+         * exchange. Read in the same counted call as the move to RTR, so a
+         * fence that accepts the queue pair finds its address recorded; one
+         * that cannot be read makes the queue pair refuse the capture. */
         struct vctx *c = q->pd->c;
         int port = q->mask[0] & IBV_QP_PORT ? q->attr[0].port_num : 1;
         int idx = a->ah_attr.is_global ? a->ah_attr.grh.sgid_index : 0;
         union ibv_gid g;
-        ibv_query_gid(&c->v, port, idx, &g);
         struct ibv_port_attr pa;
-        (ibv_query_port)(&c->v, port, (struct _compat_ibv_port_attr *)&pa);
+        int e = gid_read(c, port, idx, &g);
+        if (!e) e = port_read(c, port, (struct _compat_ibv_port_attr *)&pa);
+        if (e) logf_("queue pair %u: its port %d address (GID index %d, LID) could not be read (%s): this process "
+                     "cannot be checkpointed while it lives", q->v.qp_num, port, idx, strerror(e));
+        __atomic_store_n(&q->no_addr, e != 0, __ATOMIC_SEQ_CST);
     }
+    leave();
     return r;
 }
 
@@ -1411,8 +1438,8 @@ static int stop_calls(char *reply, size_t n)
 }
 
 /* Queue pairs whose state this library cannot save (omu held, after
- * stop_calls): one with a failed completion (see seen_wc), or one it could
- * not track; or an object it cannot re-create, recorded by a call that was
+ * stop_calls): one with a failed completion (see seen_wc), one it could
+ * not track, or one whose address could not be read at RTR; or an object it cannot re-create, recorded by a call that was
  * already in progress when stop_calls checked (a receive with too many
  * scatter entries, kept cut short). */
 static int untracked(char *reply, size_t n)
@@ -1421,12 +1448,18 @@ static int untracked(char *reply, size_t n)
         snprintf(reply, n, "err NCCL uses a verbs object this library cannot re-create (see the log)");
         return -1;
     }
-    for (int i = 0; i < n_qps; i++)
+    for (int i = 0; i < n_qps; i++) {
         if (__atomic_load_n(&qps[i]->failed, __ATOMIC_SEQ_CST) || qps[i]->slot < 0) {
             snprintf(reply, n, "err queue pair %u %s: its outstanding receives are not known", qps[i]->v.qp_num,
                      qps[i]->slot < 0 ? "is not tracked (too many created)" : "had a failed completion");
             return -1;
         }
+        if (__atomic_load_n(&qps[i]->no_addr, __ATOMIC_SEQ_CST)) {
+            snprintf(reply, n, "err queue pair %u: its port address could not be read when it was connected",
+                     qps[i]->v.qp_num);
+            return -1;
+        }
+    }
     return 0;
 }
 
