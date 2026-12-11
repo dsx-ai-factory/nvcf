@@ -557,10 +557,13 @@ two points, and the two have different results:
   completion (which of its receives finished is unknown) make `quiesce`
   and `release` refuse. `release` also refuses on an async event of a
   queue pair or completion queue that NCCL does not acknowledge within
-  2 s (the provider cannot destroy the object before). So does any object
-  the library could not record for lack of memory (`not capturable:
+  2 s (the provider cannot destroy the object before). So does any verbs
+  object the library could not record for lack of memory (`not capturable:
   shim_oom`; NCCL's call went through; a device context it could not
-  record still counts, so gpushare fences). An async event whose record
+  record still counts, so gpushare fences). A DEVX object made through
+  `dlsym` that could not be recorded refuses instead with `err busy (no
+  memory to record a DEVX object made through dlsym): GIN use cannot be
+  ruled out for the life of this process`. An async event whose record
   cannot be stored uses one of 64 spare records, so NCCL still gets the
   shadow object; past those it gets the real object, and the process is
   marked. A refusal at

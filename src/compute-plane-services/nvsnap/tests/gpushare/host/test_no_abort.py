@@ -55,12 +55,14 @@ controls.)
 """
 
 import os
+import select
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -68,6 +70,19 @@ SRC = os.environ.get("GPUSHARE_SRC") or os.path.normpath(os.path.join(HERE, "../
 CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
 IBV_INC = os.environ.get("IBV_INC", "/usr/include")
 sys.path.insert(0, HERE)
+
+# cuMemGetAllocationPropertiesFromHandle, typed from the cuda.h the shim
+# is built with: it writes the caller's CUmemAllocationProp and no more.
+STUB_PROP = r"""
+#include <cuda.h>
+CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *p, CUmemGenericAllocationHandle h)
+{
+    (void)h;
+    *p = (CUmemAllocationProp){ .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                                .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = 0 } };
+    return CUDA_SUCCESS;
+}
+"""
 
 # A driver that succeeds, hands out distinct handles and counts what it
 # was asked to create and free.
@@ -110,8 +125,6 @@ CUresult cuMemMap(H va, size_t s, size_t o, H h, unsigned long long f) { (void)v
 CUresult cuMemUnmap(H va, size_t s) { (void)va; (void)s; stub_unmaps++; return 0; }
 CUresult cuMemSetAccess(H va, size_t s, const void *d, size_t n) { (void)va; (void)s; (void)d; (void)n; return 0; }
 CUresult cuMemGetAccess(unsigned long long *f, const void *l, H va) { (void)l; (void)va; *f = 3; return 0; }
-/* CUmemAllocationProp: type (PINNED = 1), then location { type (DEVICE = 1), id }. */
-CUresult cuMemGetAllocationPropertiesFromHandle(int *p, H h) { (void)h; memset(p, 0, 64); p[0] = 1; p[2] = 1; p[3] = 0; return 0; }
 CUresult cuMemcpyDtoH_v2(void *d, H s, size_t n) { (void)s; memset(d, 0, n); return 0; }
 CUresult cuMemcpyHtoD_v2(H d, const void *s, size_t n) { (void)d; (void)s; (void)n; return 0; }
 CUresult cuMemcpyDtoD_v2(H d, H s, size_t n) { (void)d; (void)s; (void)n; return 0; }
@@ -309,6 +322,21 @@ int main(int argc, char **argv)
         printf("r=%d releases=%d\n", r, stub_releases);
         return 0;
     }
+    if (!strcmp(c, "verifyoom")) {
+        /* NVSNAP_GPUSHARE_VERIFY=1: quiesce's verify log registers every
+         * mapping of the app's own memory; no memory for that record must
+         * refuse this quiesce, not answer ok. */
+        CUmemGenericAllocationHandle h;
+        CUdeviceptr va = 0x7e0000000000ULL;
+        if (w_mem_create(&h, 2 << 20, &prop, 0) || w_map(va, 2 << 20, 0, h, 0)) return 3;
+        setenv("NVSNAP_GPUSHARE_VERIFY", "1", 1);
+        int before = untracked;
+        fail_realloc = 1;
+        do_quiesce(rep, sizeof(rep));
+        fail_realloc = 0;
+        printf("before=%d untracked=%d quiesce=%s closed=%d%d\n", before, untracked, word(rep), lgate.closed, mgate.closed);
+        return 0;
+    }
     if (!strcmp(c, "xdrop")) {
         /* An allocation of the app, mapped: "release" saves and frees it. */
         CUmemGenericAllocationHandle h;
@@ -370,12 +398,24 @@ int main(int argc, char **argv)
         lmaps[0].fresh = 0;  /* pre-checkpoint */
         CUmemGenericAllocationHandle before = lmaps[0].h;
         int creates = stub_creates;
-        int oom = argv[2] && !strcmp(argv[2], "oom");
+        int freed = argv[2] && !strcmp(argv[2], "freed");  /* unmapped: its id is gone, nothing to export */
+        if (freed && (w_unmap(va, 2 << 20) || n_lmaps)) return 3;
+        int oom = argv[2] && (!strcmp(argv[2], "oom") || freed);
+        if (argv[2] && !strcmp(argv[2], "swapfull")) {
+            /* The app's value already stands for this allocation (a swap,
+             * not retained): replace_alloc moves that swap and appends
+             * none, so a full swap table must not stop it. Room for the
+             * export's listing; the swap table exactly full. */
+            if (RESERVE(pubs, 1)) return 3;
+            PUSH(swaps, ((struct swap){ before + 0x777, before, 0, 0 }));
+            while (n_swaps < cap_swaps) PUSH(swaps, ((struct swap){ 1, 1, 0, 0 }));
+            oom = 1;
+        }
         rep[0] = 0;
         fail_realloc = oom;
         do_load(rep, sizeof(rep), NULL);
         fail_realloc = 0;
-        printf("replaced=%d same_handle=%d pubs=%d reply=%s\n", stub_creates - creates, lmaps[0].h == before, n_pubs,
+        printf("replaced=%d same_handle=%d pubs=%d reply=%s\n", stub_creates - creates, n_lmaps && lmaps[0].h == before, n_pubs,
                strstr(rep, "out of memory") ? "oom" : !strncmp(rep, "ok", 2) ? "ok" : rep);
         return 0;
     }
@@ -610,11 +650,10 @@ int main(int argc, char **argv)
         int f = nvsnap_ibv_fence(rep, sizeof(rep));
         fail_realloc = 0;
         struct ibv_wc wc[8];
-        int got = 0, mine = 0;
+        int mine = 0;
         for (int t = 0; t < 4; t++) {
             int k = cq->context->ops.poll_cq(cq, 8, wc);
             for (int i = 0; i < k; i++) mine += wc[i].wr_id == 7;
-            got += k > 0 ? k : 0;
         }
         printf("fence=%d reply=%s kept=%d\n", f, strstr(rep, "out of memory") ? "oom" : rep, mine);
         return 0;
@@ -666,9 +705,23 @@ APP = r"""
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+/* Which thread runs backtrace(), whose first call loads the unwinder
+ * (dlopen: the loader lock): never the app's thread that holds the shim's
+ * lock while it records an allocation it has no memory for. */
+static long main_tid;
+static int bt_main, bt_other;
+int backtrace(void **b, int n)
+{
+    static int (*real)(void **, int);
+    if (!real) real = (int (*)(void **, int))dlsym(RTLD_NEXT, "backtrace");
+    __atomic_add_fetch(syscall(SYS_gettid) == main_tid ? &bt_main : &bt_other, 1, __ATOMIC_SEQ_CST);
+    return real ? real(b, n) : 0;
+}
 int main(void)
 {
+    main_tid = syscall(SYS_gettid);
     void *h = dlopen("libcuda.so.1", RTLD_NOW);
     int (*reg)(void *, size_t, unsigned) = h ? (int (*)(void *, size_t, unsigned))dlsym(h, "cuMemHostRegister_v2") : NULL;
     if (!reg) { printf("no cuMemHostRegister_v2\n"); return 2; }
@@ -676,7 +729,8 @@ int main(void)
     setenv("NVSNAP_TEST_FAIL_REALLOC", "1", 1);
     int r = reg(buf, sizeof(buf), 0);
     unsetenv("NVSNAP_TEST_FAIL_REALLOC");
-    printf("reg=%d\nready\n", r);
+    for (int i = 0; i < 500 && !__atomic_load_n(&bt_other, __ATOMIC_SEQ_CST); i++) usleep(10000);
+    printf("reg=%d bt_main=%d bt_other=%d\nready\n", r, bt_main, __atomic_load_n(&bt_other, __ATOMIC_SEQ_CST));
     fflush(stdout);
     sleep(60);
     return 0;
@@ -738,6 +792,25 @@ def cc(*args):
     subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", *args], check=True)
 
 
+def read_lines(p, n, timeout):
+    """Up to n lines of p's stdout, all within one deadline: a child that
+    hangs before it writes them costs the deadline, then cleanup kills it."""
+    end, buf, lines = time.monotonic() + timeout, b"", []
+    fd = p.stdout.fileno()
+    while len(lines) < n:
+        left = end - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            break
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf += chunk
+        while b"\n" in buf and len(lines) < n:
+            line, buf = buf.split(b"\n", 1)
+            lines.append(line.decode().strip())
+    return lines
+
+
 class NoAbort(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -745,13 +818,14 @@ class NoAbort(unittest.TestCase):
             raise unittest.SkipTest("needs gcc and cuda.h (CUDA_INC)")
         cls.ibv = os.path.exists(os.path.join(IBV_INC, "infiniband/verbs.h"))
         cls.tmp = t = tempfile.mkdtemp()
-        sources = {"stub.c": STUB, "gprobe.c": GPROBE, "inject.h": INJECT, "app.c": APP, "smi.c": SMI,
+        sources = {"stub.c": STUB, "stubprop.c": STUB_PROP, "gprobe.c": GPROBE, "inject.h": INJECT, "app.c": APP, "smi.c": SMI,
                    "fakeioctl.c": FAKE_IOCTL}
         for name, text in sources.items():
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname,libcuda.so.1", "-o", os.path.join(t, "libcuda.so.1"),
-                        os.path.join(t, "stub.c")], check=True)
+        subprocess.run(["gcc", "-shared", "-fPIC", "-Wl,-soname,libcuda.so.1", "-I", CUDA_INC, "-o",
+                        os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c"), os.path.join(t, "stubprop.c")],
+                       check=True)
         cc("-Wno-unused-function", "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(t, "gprobe"),
            os.path.join(t, "gprobe.c"), "-L", t, "-l:libcuda.so.1", "-ldl", "-lpthread")
         # The library as the agent image builds it, and the same with an
@@ -762,7 +836,7 @@ class NoAbort(unittest.TestCase):
         cc("-fpatchable-function-entry=4", "-fPIC", "-shared", "-include", os.path.join(t, "inject.h"), "-I", SRC,
            "-I", CUDA_INC, "-o", os.path.join(t, "inject", "libnvsnap_gpushare.so"), os.path.join(SRC, "gpushare.c"),
            "-ldl", "-lpthread")
-        cc("-o", os.path.join(t, "app"), os.path.join(t, "app.c"), "-ldl")
+        cc("-rdynamic", "-o", os.path.join(t, "app"), os.path.join(t, "app.c"), "-ldl")
         cc("-o", os.path.join(t, "smi"), os.path.join(t, "smi.c"), "-ldl")
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libfakeioctl.so"),
                         os.path.join(t, "fakeioctl.c")], check=True)
@@ -805,6 +879,13 @@ static char rep[256];""", 1)
         return kv, p.stdout + p.stderr
 
     # ── libnvsnap_gpushare ──────────────────────────────────────────────
+
+    def test_quiesce_whose_verify_log_cannot_record_refuses(self):
+        # Review: the verify log's record failed after the untracked check,
+        # and quiesce still answered ok.
+        kv, out = self.run_probe("gprobe", "verifyoom")
+        self.assertEqual((kv.get("before"), kv.get("untracked")), ("0", "1"), out)
+        self.assertEqual((kv.get("quiesce"), kv.get("closed")), ("shim_oom", "00"), out)
 
     def test_control_quiesces(self):
         kv, out = self.run_probe("gprobe", "control")
@@ -893,6 +974,18 @@ static char rep[256];""", 1)
         kv, out = self.run_probe("gprobe", "fabload", "oom")
         self.assertEqual((kv.get("replaced"), kv.get("same_handle"), kv.get("pubs"), kv.get("reply")),
                          ("0", "1", "0", "oom"), out)
+
+    def test_load_replaces_memory_whose_swap_moves_with_a_full_swap_table(self):
+        # Review: replace_alloc reserved a swap it would not append.
+        kv, out = self.run_probe("gprobe", "fabload", "swapfull")
+        self.assertEqual((kv.get("replaced"), kv.get("pubs"), kv.get("reply")), ("1", "1", "ok"), out)
+
+    def test_load_skips_a_freed_fabric_export_without_reserving(self):
+        # Review: an export whose allocation was unmapped (its id gone) took
+        # a publication slot first, so load failed with no room for an
+        # export it then skips.
+        kv, out = self.run_probe("gprobe", "fabload", "freed")
+        self.assertEqual((kv.get("replaced"), kv.get("pubs"), kv.get("reply")), ("0", "0", "ok"), out)
 
     def test_load_of_an_allocation_the_app_released_needs_no_swap(self):
         kv, out = self.run_probe("gprobe", "load", "rel")
@@ -986,13 +1079,18 @@ static char rep[256];""", 1)
         self.addCleanup(p.kill)
         self.addCleanup(p.stderr.close)
         self.addCleanup(p.stdout.close)
-        lines = [p.stdout.readline().strip() for _ in range(2)]
-        if p.poll() is not None or lines[-1] != "ready":
+        lines = read_lines(p, 2, 30)
+        if p.poll() is not None or lines[-1:] != ["ready"]:
             p.wait(timeout=10)
             self.fail("app: exit %s (%s), out %s, err %s" % (
                 p.returncode, signal.Signals(-p.returncode).name if p.returncode and p.returncode < 0 else "",
                 lines, p.stderr.read()))
-        self.assertEqual(lines[0], "reg=0")
+        kv = dict(w.split("=", 1) for w in lines[0].split())
+        self.assertEqual(kv["reg"], "0", lines)
+        # Review: the first unrecordable call started the control socket,
+        # and with it the fault handler's unwinder, under the shim's lock.
+        self.assertEqual(kv["bt_main"], "0", "the unwinder was loaded on the app's thread: %s" % lines)
+        self.assertNotEqual(kv["bt_other"], "0", "no fault handler was installed: %s" % lines)
         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         s.settimeout(10)
         s.connect("\0nvsnap-gpushare.%d" % p.pid)
@@ -1001,6 +1099,20 @@ static char rep[256];""", 1)
         s.close()
         self.assertTrue(reply.startswith("err not capturable: shim_oom"), reply)
         self.assertIsNone(p.poll())  # still running
+
+    def test_readiness_read_has_a_deadline(self):
+        # Review: a child that never wrote "ready" blocked the test forever.
+        p = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(30)"], stdout=subprocess.PIPE)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.addCleanup(p.stdout.close)
+        t0 = time.monotonic()
+        self.assertEqual(read_lines(p, 2, 1), [])
+        self.assertLess(time.monotonic() - t0, 5)
+        q = subprocess.Popen([sys.executable, "-I", "-c", "print('a'); print('ready')"], stdout=subprocess.PIPE)
+        self.addCleanup(q.wait)
+        self.addCleanup(q.stdout.close)
+        self.assertEqual(read_lines(q, 2, 10), ["a", "ready"])
 
     def preload(self, argv, *extra):
         libs = [os.path.join(self.tmp, "libnvsnap_gpushare.so"), *extra]

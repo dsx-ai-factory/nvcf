@@ -1652,6 +1652,12 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
+    /* The verify log registers mappings (xreg_id): a record it has no
+     * memory for refuses now, before the verbs are fenced. */
+    if (!reply[0]) {
+        verify_log("quiesce");
+        refuse_untracked(reply, n);
+    }
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -1675,7 +1681,6 @@ static void do_quiesce(char *reply, size_t n)
     }
     if (reply[0]) gate_open();
     else {
-        verify_log("quiesce");
         snprintf(reply, n, "ok quiesced");
         ibv_fenced_here = ibv_devices() > 0;
     }
@@ -2100,6 +2105,11 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
             if (xregs[x].id == fexps[i].id && !xregs[x].h)
                 for (int l = 0; k < 0 && l < n_lmaps; l++)
                     if (lmaps[l].va == xregs[x].va) k = l;
+        /* Freed (no registry entry): export_id would skip it (NOT_FOUND),
+         * so it needs no slot. */
+        int live = fexps[i].mc;
+        for (int x = 0; !live && x < n_xregs; x++) live = xregs[x].id == fexps[i].id;
+        if (!live) continue;
         /* Before the memory is replaced: an export it could not list would
          * never reach the importers. */
         if (RESERVE(pubs, 1)) {
@@ -2437,8 +2447,11 @@ static CUresult replace_alloc(int k)
     CUmemAllocationProp p;
     for (int j = 0; j < n_lmaps; j++)
         if (j != k && lmaps[j].h == old) return CUDA_ERROR_NOT_SUPPORTED;
-    /* The app's handle for old must stand for nh (below): room first. */
-    if (RESERVE(swaps, 1)) return CUDA_ERROR_OUT_OF_MEMORY;
+    /* The app's handle for old must stand for nh (below): room first,
+     * unless a swap of the app's own value moves instead (held). */
+    int moves = 0;
+    for (int j = 0; j < n_swaps; j++) moves |= swaps[j].cur_h == old && !swaps[j].ret;
+    if (!moves && RESERVE(swaps, 1)) return CUDA_ERROR_OUT_OF_MEMORY;
     CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &p, old);
     if (r != CUDA_SUCCESS) return r;
     if (l->off || p.location.type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_NOT_SUPPORTED;
@@ -3255,9 +3268,15 @@ static void install_fault_handler(void)
 static int listen_fd = -1;
 static pid_t ctl_pid;  /* pid the control thread was started for */
 
+/* The fault handler is installed by the first control thread, never by the
+ * thread that starts it: start_ctl may run under mu (mark_untracked), and
+ * the handler's first backtrace() loads the unwinder (dlopen: the loader
+ * lock), which a constructor waiting for mu may hold. */
+static int fault_handler_due;
 static void *ctl_main(void *arg)
 {
     wc_thread_init();
+    if (__atomic_exchange_n(&fault_handler_due, 0, __ATOMIC_SEQ_CST)) install_fault_handler();
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
         int r = poll(p, 2, expiry_pid ? 1000 : -1);
@@ -3283,10 +3302,11 @@ static void start_ctl(void)
         if (listen_fd >= 0) close(listen_fd);  /* inherited across fork */
         listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
         pthread_t t;
+        static int handled;  /* the fault handler: once per process image */
+        if (!handled) handled = 1, __atomic_store_n(&fault_handler_due, 1, __ATOMIC_SEQ_CST);
         if (listen_fd >= 0 && bind(listen_fd, (struct sockaddr *)&a, len) == 0 &&
             listen(listen_fd, 16) == 0 && pthread_create(&t, NULL, ctl_main, NULL) == 0) {
             pthread_detach(t);
-            if (!ctl_pid) install_fault_handler();
             ctl_pid = getpid();
         } else {
             logf_("control socket: %s", strerror(errno));
