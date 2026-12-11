@@ -301,6 +301,7 @@ the previous agent captures them from its own directory.
 **Interrupted captures across a move or rollback.** The agent keeps records
 of what a restart may cut short, so that the next run of the agent finishes
 or undoes it:
+
 - pods frozen for a capture (thawed);
 - a dump that stopped a pod (the pod is deleted, for its controller to replace);
 - what it restored into each pod (a placeholder whose engine died is disposed of).

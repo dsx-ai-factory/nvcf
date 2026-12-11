@@ -281,10 +281,11 @@ node. `record retirement: the checkpoint disk is still short` means everything l
 
 Not an alert. **Means:** `nvsnap_agent_data_fs_check{result="on_image_fs"}` (or `unknown`) is 1 on an agent, and its
 pod is running but not ready. The agent found an nvsnap data directory on the container runtime's image filesystem, a
-filesystem separate from the kubelet's, and runs nothing: its node's pods are not captured or restored, and the webhook
-Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
+filesystem separate from the kubelet's. It starts no capture or restore: its node's pods are not captured or restored,
+and the webhook Service does not route to it. It still recovers what an earlier run left, when records of it exist: it
+thaws pods held for a capture and deletes the pods whose dump a restart cut short, for their controllers to replace ([Node data paths](INSTALL.md#node-data-paths)).
 
-- **Seen without a running agent:** a blocked agent runs nothing, but it logs the refusal at error at startup, serves
+- **Seen without a running agent:** a blocked agent starts no capture or restore, but it logs the refusal at error at startup, serves
   `nvsnap_agent_data_fs_check` on its `/metrics`, and records a Warning event `NvsnapDataOnImageFS` on its node
   (`kubectl get events -n default --field-selector reason=NvsnapDataOnImageFS`, or `kubectl describe node <node>`).
   `on_image_fs_allowed` and `unknown_allowed` mean the agent runs only because of `agent.allowDataOnImageFs`.
@@ -299,8 +300,9 @@ Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
   a separate image filesystem; check the layout ([Before choosing agent.dataRoot](INSTALL.md#before-choosing-agentdataroot-required-per-cluster)).
 - **`unknown`:** a data directory or the image storage could not be read; the log names it.
 - **Dev setup only:** `agent.allowDataOnImageFs=true` lets the agent run anyway.
-- **After moving `agent.dataRoot` (or the checkpoint directory):** every existing capture record restores cold once,
-  because its checkpoint is at the old path. The old directories are left behind, not migrated, and hold their full
+- **After the checkpoint directory changes:** every existing capture record restores cold once, because its checkpoint
+  is at the old path. Moving `agent.dataRoot` changes it, unless `agent.hostPaths.checkpoints` is set; then only a
+  change of that key does, and the other data directories move without this cost. The old directories are left behind, not migrated, and hold their full
   size on the old filesystem until removed by hand ([Old data directories after a move](#old-data-directories-after-a-move)).
 
 ## Old data directories after a move
@@ -308,8 +310,12 @@ Service does not route to it ([Node data paths](INSTALL.md#node-data-paths)).
 `scripts/nvsnap-data-cleanup.sh` lists each entry of the old directories with its size, and removes nothing: no
 nvsnap record shows an entry there unused. Remove an entry by hand only after these checks.
 
-1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system get pod -o wide` shows the agent on
-   the node. The agent still mounts each earlier checkpoint directory (the previous chart default and
+1. **Confirm the node's agent runs at the new paths.** `kubectl -n nvsnap-system rollout status ds/nvsnap-agent` must
+   report the rollout complete, and the node's agent pod (`kubectl -n nvsnap-system get pod -o wide`) must mount the
+   new checkpoint directory:
+   `kubectl -n nvsnap-system get pod <agent pod> -o jsonpath='{.spec.volumes[?(@.name=="checkpoints")].hostPath.path}'`
+   prints the new path, not the old one. An agent still at the old path uses the old directory: keep all of it. The
+   agent also mounts each earlier checkpoint directory (the previous chart default and
    `agent.previousCheckpointDirs`) for its recovery records: keep that directory itself and its `.pod-holds`,
    `.capturing` and `.restored`, and remove only other entries.
 2. **Reject symlinked paths.** In a node shell
@@ -325,8 +331,16 @@ nvsnap record shows an entry there unused. Remove an entry by hand only after th
      parent of it, or a path inside it. Also search for any symlink that points into the old directory. The nvsnap
      agent's own pods (namespace `nvsnap-system`) do not count: they mount the host's `/` and each earlier checkpoint
      directory for their own use, and step 1 covers what they keep there.
-   - Mounts held now: `grep -F '<path>' /host/proc/*/mountinfo`, again setting aside the nvsnap agent's own mounts of
-     `/` and of the earlier checkpoint directories.
+   - Mounts held now, by filesystem rather than by name (a bind mount of the entry, or of a parent, under another
+     name does not show the old path). Find the filesystem holding the entry and the entry's path inside it:
+     `findmnt -n -o MAJ:MIN,FSROOT,TARGET -T /host<path>`; the path inside it is FSROOT joined with the part of
+     `/host<path>` below TARGET. List every mount of that filesystem on the node:
+     `awk -v d=<MAJ:MIN> '$3 == d {print FILENAME, $4, $5}' /host/proc/[0-9]*/mountinfo | sort -u`. The second
+     column is the path inside the filesystem each mount shows. Keep the entry while any of them is that path, a
+     parent of it other than the filesystem's root `/`, or inside it. Mounts of the whole filesystem (`/`, as the
+     nvsnap agent and node monitoring agents mount the host) and the agent's mounts of the earlier checkpoint
+     directories do not by themselves show use; the pod checks above cover pods that reach the entry through them.
+     If you cannot tell, keep it.
    - Pods on the node that started before the move: wait until they are gone.
 4. **Measure, then remove it.** Run `du -sh /host<path>`, then `rm -rf --one-file-system /host<path>`. Never remove an
    old directory whose agent has not moved, or the runtime storage around it.
