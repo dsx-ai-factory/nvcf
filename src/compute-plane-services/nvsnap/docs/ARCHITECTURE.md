@@ -312,7 +312,14 @@ the capture before anything is frozen, each finding naming the process:
   its instance falls back to the cachedir. Support is tracked in
   [#2926](https://github.com/dsx-ai-factory/nvcf/issues/2926) (`socketScan`).
 
-A refused instance keeps running and later instances of it start cold.
+A refused instance keeps running. A refusal is of a namespace, by its UID, and of the agent bundle that refused
+it: while the record holds that pair, later instances in that namespace fall back to the cachedir
+(`criuFallbackReason`): they restore a cachedir capture once one is complete, and start cold until then. A refusal
+froze nothing, so any other namespace of the configuration (a later deployment, or the same name recreated) is
+preflighted again. A refusal recorded there (`configurationRefusal`: today an MPTCP socket block) is added to the
+record beside the earlier ones; any other block only skips that capture and records nothing. So once a namespace's
+refusal is recorded, its later instances are not preflighted again under that bundle; a block that records nothing
+leaves the next instance to be preflighted. A new bundle, with attempts left, tries CRIU again everywhere (design/CRIU-CAPTURE-FALLBACK.md 2.5).
 
 Companions are captured with the ranks: the pods of the namespace without GPUs
 that the ranks hold TCP connections to (an etcd, a NATS), directly or through a

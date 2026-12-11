@@ -299,6 +299,8 @@ go_test(
         "pidns_capture_test.go",
         "pidns_subtree_test.go",
         "pod_hold_test.go",
+        "preflight_refusal_identity_test.go",
+        "preflight_refusal_test.go",
         "prewarm_test.go",
         "rails_fetch_test.go",
         "rails_jobs_test.go",

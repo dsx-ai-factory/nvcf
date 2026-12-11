@@ -34,7 +34,7 @@ func fallbackAgent(t *testing.T, objs ...corev1.ConfigMap) (*Agent, *fake.Client
 	if err := os.WriteFile(filepath.Join(a.bundleRoot(), "current-bundle"), []byte(fbBundle+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cs := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn"}})
+	cs := fake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "fn", UID: "fn-uid"}})
 	for i := range objs {
 		objs[i].Namespace = a.criuFailedNamespace()
 		if _, err := cs.CoreV1().ConfigMaps(objs[i].Namespace).Create(context.Background(), &objs[i], metav1.CreateOptions{}); err != nil {
@@ -127,7 +127,7 @@ func TestCRIUFallbackReason(t *testing.T) {
 		"verifying":                             {map[string]string{"state": "verifying", "sourceNamespace": "fn"}, fbBundle, ""},
 		"library failed, no captures left, new": {map[string]string{"state": "gpushare-failed", "captures": "3", groupAgentBundleKey: "old"}, fbBundle, "gpushare-failed"},
 	} {
-		if got := criuFallbackReason(c.d, now, c.bundle); got != c.want {
+		if got := criuFallbackReason(c.d, now, c.bundle, ""); got != c.want {
 			t.Errorf("%s: got %q, want %q", name, got, c.want)
 		}
 	}
@@ -220,7 +220,7 @@ func TestClearGPUShare(t *testing.T) {
 	// Created by the mark: what is left is a configuration CRIU does not
 	// capture under this bundle, with the library.
 	d = map[string]string{"state": "gpushare-failed", groupAgentBundleKey: fbBundle}
-	if !clearGPUShare(d, fbBundle, "exit 1") || d["state"] != "failed" || criuFallbackReason(d, time.Now(), fbBundle) != "failed" {
+	if !clearGPUShare(d, fbBundle, "exit 1") || d["state"] != "failed" || criuFallbackReason(d, time.Now(), fbBundle, "") != "failed" {
 		t.Fatalf("clear a record the mark made: %v", d)
 	}
 	if markGPUShare(d, fbBundle, "exit 1", time.Now()) {
@@ -642,8 +642,10 @@ func TestConfigurationRefusal(t *testing.T) {
 }
 
 // A refusal of every capture is recorded as a failed capture of the
-// current bundle: the configuration falls back, is not claimed again
-// under this bundle, and a new bundle tries CRIU again.
+// current bundle that spent no attempt: the configuration falls back in
+// the refused namespace, is not claimed again there under this bundle,
+// and a new bundle tries CRIU again (preflight_refusal_test.go: a later
+// deployment does too).
 func TestRecordRefusal(t *testing.T) {
 	a, _ := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
@@ -651,19 +653,21 @@ func TestRecordRefusal(t *testing.T) {
 	log := logrus.NewEntry(logrus.New())
 	leader := ready(enginePod(0))
 	refuse := func(why string) {
-		c.recordRefusal(context.Background(), key, fnScope(t, a), 0, []string{"cache://cfg"}, 1, leader, why, log)
+		if err := c.recordRefusal(context.Background(), key, fnScope(t, a), 0, []string{"cache://cfg"}, 1, leader, "fn-uid", why, log); err != nil {
+			t.Fatal(err)
+		}
 	}
 	refuse("preflight: engine-0: MPTCP")
 	d := getRecord(t, a, criuGroupConfigMapName(key))
-	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: engine-0: MPTCP" || d["captures"] != "1" || d[groupAgentBundleKey] != fbBundle {
+	if d["state"] != criuGroupStateFailed || d["reason"] != "preflight: engine-0: MPTCP" || d["captures"] != "0" || d[groupAgentBundleKey] != fbBundle {
 		t.Fatalf("record %v", d)
 	}
-	if got := criuFallbackReason(d, time.Now(), fbBundle); got != criuGroupStateFailed {
+	if got := criuFallbackReason(d, time.Now(), fbBundle, "fn-uid"); got != criuGroupStateFailed {
 		t.Errorf("fallback reason %q, want failed", got)
 	}
 	// Under this bundle the record is not claimed again.
 	refuse("preflight: again")
-	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: engine-0: MPTCP" || again["captures"] != "1" {
+	if again := getRecord(t, a, criuGroupConfigMapName(key)); again["reason"] != "preflight: engine-0: MPTCP" || again["captures"] != "0" {
 		t.Errorf("refusal recorded twice under one bundle: %v", again)
 	}
 	// A new bundle may try CRIU again: the record is claimed for it.
@@ -679,7 +683,9 @@ func TestRecordRefusalLeavesAnotherCapture(t *testing.T) {
 	a2, _ := fallbackAgent(t, record(criuGroupConfigMapName(key), map[string]string{
 		"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), groupAgentBundleKey: fbBundle}))
 	c := &criuAutoRestorer{a: a2}
-	c.recordRefusal(context.Background(), key, fnScope(t, a2), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "preflight: x", logrus.NewEntry(logrus.New()))
+	if err := c.recordRefusal(context.Background(), key, fnScope(t, a2), 0, []string{"cache://cfg"}, 1, ready(enginePod(0)), "fn-uid", "preflight: x", logrus.NewEntry(logrus.New())); err != nil {
+		t.Errorf("another agent's capture taken for an error: %v", err)
+	}
 	if d := getRecord(t, a2, criuGroupConfigMapName(key)); d["state"] != criuGroupStateCapturing {
 		t.Errorf("another agent's capture was overwritten: %v", d)
 	}
@@ -694,7 +700,9 @@ func TestRecordRefusalWithCompanionFallsBack(t *testing.T) {
 	scope := fnScope(t, a)
 	uris := []string{"cache://cfg", "cache://kv"}
 	key := criuGroupKey(instanceConfigURIOf(uris), scope)
-	c.recordRefusal(context.Background(), key, scope, 0, uris, 1, ready(enginePod(0)), "preflight: kv-0: MPTCP", logrus.NewEntry(logrus.New()))
+	if err := c.recordRefusal(context.Background(), key, scope, 0, uris, 1, ready(enginePod(0)), "fn-uid", "preflight: kv-0: MPTCP", logrus.NewEntry(logrus.New())); err != nil {
+		t.Fatal(err)
+	}
 	if d := getRecord(t, a, criuGroupConfigMapName(key)); d["state"] != criuGroupStateFailed {
 		t.Fatalf("instance record %v", d)
 	}
