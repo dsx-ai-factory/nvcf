@@ -156,7 +156,7 @@ class ResultLine(unittest.TestCase):
         return p.pid
 
     def tool_run(self, *args, fail="", state=0, env=None):
-        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL=fail, STUB_STATE=str(state), **(env or {}))
+        env = {**os.environ, "LD_LIBRARY_PATH": self.tmp, "STUB_FAIL": fail, "STUB_STATE": str(state), **(env or {})}
         return subprocess.run([self.tool, *args], env=env, capture_output=True, text=True, timeout=60)
 
     def result(self, p, verb, outcome, source, cls=None):
@@ -280,6 +280,37 @@ class ResultLine(unittest.TestCase):
             os.kill(self.pid, signal.SIGCONT)
         self.assertIn("is SIGSTOPped", p.stderr)
         self.result(p, "state", "failed", "suspended", "state")
+
+    def test_state_whose_cuda_cannot_load_is_never_resumed(self):
+        # Review: a "state" whose CUDA checkpoint API failed to load
+        # reported refused/resumed/cuda, though the pid may be stopped.
+        old = tempfile.mkdtemp(dir=self.tmp)  # a driver without the checkpoint API
+        with open(os.path.join(old, "stub.c"), "w") as f:
+            f.write("int cuInit(unsigned f) { (void)f; return 0; }\n")
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(old, "libcuda.so.1"),
+                        os.path.join(old, "stub.c")], check=True)
+        os.kill(self.pid, signal.SIGSTOP)
+        try:
+            p = self.tool_run("state", str(self.pid), env={"LD_LIBRARY_PATH": old, "STUB_TID_SELF": "1"})
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.assertIn("CUDA Checkpoint API not available", p.stderr)
+        self.result(p, "state", "refused", "unknown", "cuda")
+
+    def test_suspend_with_a_rejected_state_directory_is_unknown(self):
+        # Review: a state directory that fails its check (mode 0755) hides
+        # any holder record, so whether the pid is suspended is not known;
+        # the suspend reported refused/resumed/state.
+        d = os.path.join(tempfile.mkdtemp(dir=self.tmp), "sd")
+        tool = os.path.join(os.path.dirname(d), "nvsnap-gpu-suspend")
+        subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, '-DSTATE_DIR="%s"' % d,
+                        "-o", tool, os.path.join(SRC, "nvsnap-gpu-suspend.c"), "-ldl", "-lpthread"], check=True)
+        os.mkdir(d, 0o700)
+        os.chmod(d, 0o755)
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0")
+        p = subprocess.run([tool, "suspend", str(self.pid)], env=env, capture_output=True, text=True, timeout=60)
+        self.assertIn("refusing to use it", p.stderr)
+        self.result(p, "suspend", "refused", "unknown", "state")
 
     def test_failed_lock_whose_rollback_fails(self):
         p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")

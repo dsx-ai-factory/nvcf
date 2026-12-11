@@ -258,8 +258,9 @@ static const char *ok_source(void)
 static const char *fail_source(void)
 {
     static const char *const susp[] = {"resume", "open", "full-restore", "stop", "mx-resume", "nixl-resume", NULL};
-    static const char *const untouched[] = {"state", "gpus", "cache-prefetch", "cache-gc", "mx-pause", "nixl-pause",
-                                            "", NULL};
+    /* Not "state": a state that could not be read is not known (the pid
+     * may be stopped), whatever step failed. */
+    static const char *const untouched[] = {"gpus", "cache-prefetch", "cache-gc", "mx-pause", "nixl-pause", "", NULL};
     return verb_is(susp) ? "suspended" : verb_is(untouched) ? "resumed" : "unknown";
 }
 
@@ -1292,7 +1293,9 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
 
 /* ── suspend / resume ─────────────────────────────────────────────────── */
 
+#ifndef STATE_DIR /* tests build with their own */
 #define STATE_DIR "/tmp/nvsnap-gpu-suspend"
+#endif
 
 /* The state directory has a predictable path in /tmp, where another user
  * could create it first and plant symlinks for this tool (often root) to
@@ -2463,7 +2466,9 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
     char log[256], path[256];
     int fds[2];
 
-    if (state_dir() < 0) { set_result("refused", "resumed", "state"); return -1; }
+    /* Without the state directory no holder record can be read: whether
+     * the pid is already suspended is not known. */
+    if (state_dir() < 0) { set_result("refused", "unknown", "state"); return -1; }
     state_path(path, sizeof(path), pids[0], "holder");
     if (state_exists(path)) {
         fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[0], path);

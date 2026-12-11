@@ -140,7 +140,9 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   - `suspended`: CUDA-checkpointed, frozen or stopped for CRIU, so it serves nothing;
   - `locked`: CUDA-locked;
   - `exited`: a pid is gone;
-  - `unknown`.
+  - `unknown`: the tool cannot tell, for example when the state directory
+    fails its check (a holder record cannot be read), or when `state`
+    cannot query the pid.
   After a success, `suspend`, `stop`, `full-save` and `checkpoint` report
   `suspended`, `lock` and `restore` report `locked`, and every other verb
   reports `resumed`.
