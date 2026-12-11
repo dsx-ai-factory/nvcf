@@ -308,14 +308,19 @@ func recordText(s string) string {
 // lastBytes is the end of s, at most n bytes, redacted, marked when cut.
 // A cut starts at a line (fromLineStart), so that no secret's end is kept
 // without its key, and only what it keeps is redacted: s can be
-// megabytes. What redaction leaves longer than n is cut again, safely now.
+// megabytes. Redaction can lengthen it: what is then longer than n is cut
+// again, safely now.
 func lastBytes(s string, n int) string {
-	if len(s) <= n {
-		return redact.String(s)
+	cut := len(s) > n
+	if cut {
+		s = fromLineStart(s[len(s)-n-1:])
 	}
-	s = redact.String(fromLineStart(s[len(s)-n:]))
+	s = redact.String(s)
 	if len(s) > n {
-		s = s[len(s)-n:]
+		s, cut = s[len(s)-n:], true
 	}
-	return "… " + s
+	if cut {
+		return "… " + s
+	}
+	return s
 }

@@ -376,3 +376,18 @@ func TestRedactSinks_LastBytesCutsAtALine(t *testing.T) {
 		t.Errorf("lastBytes = %q, want the next whole line only", got)
 	}
 }
+
+// A tool's output of one line longer than toolOutputMax has no line start
+// to cut at: the end of the line, a credential's end without its key, is
+// dropped, not kept.
+func TestRedactSinks_BoundOutputOneLongLine(t *testing.T) {
+	secret := synth("Zq9", "LmT4vRw2Xs8", "Kp7Ab")
+	out := "x " + strings.Repeat(".", toolOutputMax) + " token=" + secret + " failed"
+	got := boundOutput(out)
+	if strings.Contains(got, secret[3:]) {
+		t.Errorf("the end of a credential reached the bounded output: …%q", got[max(0, len(got)-60):])
+	}
+	if te := (&toolError{args: []string{"suspend"}, err: errors.New("exit status 1"), out: got}); strings.Contains(te.Error(), secret[3:]) {
+		t.Errorf("the end of a credential reached the tool's error")
+	}
+}
