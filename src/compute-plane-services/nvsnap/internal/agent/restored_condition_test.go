@@ -5,12 +5,14 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -173,8 +175,23 @@ func TestMarkRestored_OnlyThePodRestoredInto(t *testing.T) {
 	if restoredConditionTrue(got) || got.Annotations[webhook.CRIURestoredAnnotation] != "" || got.UID != "uid-replacement" {
 		t.Fatalf("a same-name replacement was marked restored: uid %s, annotations %v, conditions %v", got.UID, got.Annotations, got.Status.Conditions)
 	}
-	// The control: the pod restored into.
+	// The control: the pod restored into. Both writes carry its UID, which
+	// the API server holds immutable: a pod replaced between the read and
+	// the write is refused there.
+	kc.ClearActions()
 	c.a.markRestored(ctx, "tenant", "p", "uid-replacement", logrus.NewEntry(logrus.New()))
+	patches := 0
+	for _, act := range kc.Actions() {
+		if pa, ok := act.(k8stesting.PatchAction); ok {
+			patches++
+			if !strings.Contains(string(pa.GetPatch()), `"uid":"uid-replacement"`) {
+				t.Errorf("%s patch carries no UID precondition: %s", pa.GetSubresource(), pa.GetPatch())
+			}
+		}
+	}
+	if patches != 2 {
+		t.Errorf("%d patches, want the annotation's and the condition's", patches)
+	}
 	if got, _ := kc.CoreV1().Pods("tenant").Get(ctx, "p", metav1.GetOptions{}); !restoredConditionTrue(got) || got.Annotations[webhook.CRIURestoredAnnotation] == "" {
 		t.Fatalf("the pod restored into was not marked: %v %v", got.Annotations, got.Status.Conditions)
 	}
