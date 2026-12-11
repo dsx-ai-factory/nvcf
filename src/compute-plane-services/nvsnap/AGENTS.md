@@ -159,10 +159,14 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
   reuse the number before the action completes, the check is not enough.
   The shim's own duplicate is no safer: it lives in the same fd table, so
   the application can close it (for example with `close_range`) and reuse
-  its number. Either act only while no application thread can run, or
-  re-prove the identity of every fd the action uses, the shim's own
-  included, after the action and treat any mismatch as a failure of that
-  step (invariant 11), never as success.
+  its number. So any fd action with an effect that cannot be taken back
+  (a write, close, `dup2`/`dup3` over a number, `mmap`, an ioctl that
+  changes state) runs only while no application thread can run. A check
+  made after the action is not protection: the bytes or the close have
+  already happened. Re-proving identity afterwards is acceptable only for
+  actions with no effect outside the shim, such as reading shim-owned
+  state, and a mismatch there is a failure of that step (invariant 11),
+  never success.
 - **10.** What the application has seen is the application's. Once it has polled a
   completion or a call has returned to it, the buffer, work request and
   result belong to the application. Restore never replays, reposts or
