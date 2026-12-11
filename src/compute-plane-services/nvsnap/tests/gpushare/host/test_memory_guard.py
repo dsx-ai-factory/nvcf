@@ -45,6 +45,7 @@ Run: python3 -I tests/gpushare/host/test_memory_guard.py
 (CUDA_INC names the directory with cuda.h and nvml.h; default /usr/local/cuda/include.)
 """
 
+import itertools
 import os
 import shutil
 import subprocess
@@ -56,7 +57,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from test_sync_open import CUDA_INC, RANK, SRC, STUB, Driver  # noqa: E402
+from test_sync_open import CUDA_INC, RANK, SRC, STUB, Driver, write_atomic  # noqa: E402
 
 GIB = 1 << 30
 
@@ -101,44 +102,43 @@ class RetryOnce(Driver):
         while not self.stop.is_set():
             out = self.read("out")  # as Driver: a node that went on gets its fabric map back
             if out is not None and not handed:
-                with open(os.path.join(self.fabric, "in"), "w") as f:
-                    f.write(out)
+                write_atomic(os.path.join(self.fabric, "in"), out)
                 handed = True
             q = self.read("q")
             if q:
                 attempt = q.split()[0]
                 if first is None:
                     first = attempt
-                    with open(os.path.join(self.fabric, "d"), "w") as f:
-                        f.write("%s retry\n" % attempt)
+                    write_atomic(os.path.join(self.fabric, "d"), "%s retry\n" % attempt)
                 elif attempt != first:
-                    with open(os.path.join(self.fabric, "d"), "w") as f:
-                        f.write("%s go\n" % attempt)
+                    write_atomic(os.path.join(self.fabric, "d"), "%s go\n" % attempt)
             time.sleep(0.02)
 
 
-class GrowOnGo(threading.Thread):
-    """Beside a Driver: once DIR/d says "go", the process allocates MiB
-    more GPU memory through a path the shim does not hold (cuMemAllocPitch
-    on a Blackwell GPU took 128 MiB after a zero-byte plan): NVML's figure
-    grows (NVML_STUB_GROWN), after the plan and before release."""
+class GrowDriver(Driver):
+    """A Driver that, before it answers the quiesce vote "go", has the
+    process allocate MiB more GPU memory through a path the shim does not
+    hold (cuMemAllocPitch on a Blackwell GPU took 128 MiB after a
+    zero-byte plan): NVML's figure grows (NVML_STUB_GROWN) after the plan
+    and before release, whenever the holder acts on "go"."""
 
     def __init__(self, fabric, grown, mib):
-        super().__init__(daemon=True)
-        self.fabric, self.grown, self.mib = fabric, grown, mib
-        self.stop = threading.Event()
+        super().__init__(fabric, None)
+        self.grown, self.mib = grown, mib
 
     def run(self):
+        voted = handed = False
         while not self.stop.is_set():
-            try:
-                with open(os.path.join(self.fabric, "d")) as f:
-                    if f.read().split()[1:] == ["go"]:
-                        with open(self.grown, "w") as g:
-                            g.write("%d\n" % self.mib)
-                        return
-            except (OSError, IndexError):
-                pass
-            time.sleep(0.005)
+            q = self.read("q")
+            if q and not voted:
+                write_atomic(self.grown, "%d\n" % self.mib)
+                write_atomic(os.path.join(self.fabric, "d"), "%s go\n" % q.split()[0])
+                voted = True
+            out = self.read("out")
+            if out is not None and not handed:
+                write_atomic(os.path.join(self.fabric, "in"), out)
+                handed = True
+            time.sleep(0.02)
 
 
 class MemoryGuard(unittest.TestCase):
@@ -275,7 +275,8 @@ class MemoryGuard(unittest.TestCase):
 
     def serve(self, name, values):
         """Make the rank's cgroup file name a FIFO that answers each read
-        with the next of values, as a file the kernel changes between reads."""
+        with the next of values, as a file the kernel changes between reads,
+        then with the last one (the file settles)."""
         with open("/proc/%d/cgroup" % self.pid) as f:
             path = os.path.join(self.cg + [l.strip()[3:] for l in f if l.startswith("0::")][0], name)
         os.unlink(path)
@@ -287,7 +288,7 @@ class MemoryGuard(unittest.TestCase):
         # read then waits for a writer that has gone. Once a reader has this
         # FIFO open, a fresh one replaces it at the path, for the next read.
         def feed():
-            for v in values:
+            for v in itertools.chain(values, itertools.repeat(values[-1])):
                 with open(path, "w") as f:
                     staging = "%s.%s" % (path, os.urandom(8).hex())
                     os.mkfifo(staging)
@@ -419,7 +420,12 @@ class MemoryGuard(unittest.TestCase):
         self.assertIn("memory plan: pid %d is busy; quiescing again" % self.pid, s.stdout)
         self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
         self.assertIn("nothing released", s.stdout)
-        self.assertNotIn("release", [c.split(" ")[0] for c in self.commands()])
+        verbs = [c.split(" ")[0] for c in self.commands()]
+        self.assertNotIn("release", verbs)
+        # The busy plan led to a fresh quiesce before the next plan.
+        plans = [i for i, v in enumerate(verbs) if v == "plan"]
+        self.assertGreaterEqual(len(plans), 2, verbs)
+        self.assertIn("quiesce", verbs[plans[0] + 1:plans[1]], verbs)
 
     def test_plan_is_checked_again_after_a_retried_vote(self):
         # Round 1: release would save 9 GiB of 10, so it fits; the driver
@@ -482,10 +488,9 @@ class MemoryGuard(unittest.TestCase):
         fabric = tempfile.mkdtemp(dir=self.tmp)
         with open(os.path.join(fabric, "members"), "w") as f:
             f.write("2\n")
-        driver, grow = Driver(fabric, None), GrowOnGo(fabric, self.log + ".grown", 9216)
-        for t in (driver, grow):
-            t.start()
-            self.addCleanup(t.stop.set)
+        driver = GrowDriver(fabric, self.log + ".grown", 9216)
+        driver.start()
+        self.addCleanup(driver.stop.set)
         s = self.tool_run(1024, "--timeout-ms", "10000", "--fabric-map", fabric, "suspend")
         if s.returncode == 0:
             self.tool_run(10240, "resume")

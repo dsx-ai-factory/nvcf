@@ -1750,18 +1750,23 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
 static int host_room(int pid, long long *room, long long *cache)
 {
     /* No read sees cache and usage at one moment: cache, usage, cache,
-     * usage, and the smaller cache with the larger usage counted. Cache that
-     * grows, is reclaimed, or is reclaimed and refilled between the reads
-     * then makes the headroom err low, never high. */
-    long long max = cg_read(pid, "memory.max", NULL);
-    long long lru = cg_read(pid, "memory.stat", "active_file+inactive_file");
-    long long cur = cg_read(pid, "memory.current", NULL);
-    long long lru2 = cg_read(pid, "memory.stat", "active_file+inactive_file");
-    long long cur2 = cg_read(pid, "memory.current", NULL);
-    if (cur2 > cur) cur = cur2;
+     * usage. The cache counts only from a sample where both cache reads
+     * and both usage reads agree: reclaimed and refilled between the
+     * reads, it could be credited while usage no longer shows it
+     * reclaimable. A few tries; with no agreeing sample no cache is room
+     * and the larger usage counts. The headroom errs low, never high. */
+    long long max = cg_read(pid, "memory.max", NULL), lru = -1, cur = -1, lru2 = -1, cur2 = -1;
+    for (int t = 0; t < 8; t++) {
+        lru = cg_read(pid, "memory.stat", "active_file+inactive_file");
+        cur = cg_read(pid, "memory.current", NULL);
+        lru2 = cg_read(pid, "memory.stat", "active_file+inactive_file");
+        cur2 = cg_read(pid, "memory.current", NULL);
+        if (lru == lru2 && cur == cur2) break;
+    }
     if (max == -1) return 1;
     if (max < 0 || cur < 0) return -1;
-    *cache = lru >= 0 && lru2 >= 0 ? (lru < lru2 ? lru : lru2) : 0;
+    *cache = lru >= 0 && lru == lru2 && cur == cur2 ? lru : 0;
+    if (cur2 > cur) cur = cur2;
     *room = max - cur + *cache;
     return 0;
 }
@@ -1784,8 +1789,9 @@ static int plan_guard(const int *pids, int n)
 {
     char why[128] = "", rep[GPUSHARE_REPLY_MAX];
     long long held = gpu_held(pids, n, why, sizeof(why)), saves = 0, hsaves = 0, room = 0, cache = 0;
-    if (held < 0) { printf("memory plan: %s; checked after release\n", why); return 0; }
-    int unknown = 0;  /* every pid is asked: a busy one after an unknown answer still gives -2 */
+    /* Without NVML's figure every pid is still asked: a busy one means no
+     * release on this quiesce. */
+    int unknown = held < 0;  /* every pid is asked: a busy one after an unknown answer still gives -2 */
     for (int i = 0; i < n; i++) {
         int r = ctl_rep(pids[i], "plan", rep, sizeof(rep), 1);
         unsigned long long b = 0, hb = 0;
@@ -1802,6 +1808,7 @@ static int plan_guard(const int *pids, int n)
         saves += (long long)b;
         hsaves += (long long)hb;
     }
+    if (held < 0) { printf("memory plan: %s; checked after release\n", why); return 0; }
     if (unknown) return 0;
     /* Without --store, release copies the host allocations it saves into
      * host memory before it frees them, as it does GPU memory: count both. */

@@ -776,8 +776,11 @@ rollback.
   allocation between them pair up and leave it saved (`struct rtn` in
   `gpushare.c`). UCX (its memory type check, `cuda_ipc`) and NCCL (buffer
   registration) do this on the memory they touch, the KV cache included.
-  A retain still open leaves an unshared allocation to the driver; a shared
-  one is still saved, and its old backing stays resident. A retain whose
+  A retain still open leaves the allocation to the driver, shared or not:
+  `load` gives back one reference and translates only the values it
+  knows, so the retained handle would name the old memory or share one
+  reference with the create handle (a peer's re-import of a shared one
+  then fails, never a wrong copy). A retain whose
   release cannot be paired with it (a second retain, or a map or unmap,
   came between) leaves the allocation to the driver, shared or not
   (`xd_why_not`), until a `cuMemCreate` hands out its handle again: when
@@ -793,7 +796,8 @@ rollback.
   stream memory operations made through the CUDA runtime or the driver's
   entry-point lookup (as PyTorch, NCCL and vLLM do), including batched
   copies, managed-memory prefetches and stream-ordered allocations. From
-  `quiesce` until `release` or `resume`, synchronous `cuMemAlloc` and
+  `quiesce` until `resume` (or `open` after `resume hold`; a successful
+  `release` leaves them held), synchronous `cuMemAlloc` and
   `cuMemCreate`, and `cuMemMap`, `cuMemUnmap`,
   `cuMemRetainAllocationHandle`, `cuMemRelease` and
   `cuMemExportToShareableHandle` (each
@@ -820,8 +824,10 @@ rollback.
   before it OOM-kills: the file LRU pages, `memory.stat` `active_file` +
   `inactive_file` (tmpfs pages are on the anon LRUs and mlocked ones on the
   unevictable LRU, so neither counts).
-  If it does not fit with a 2 GiB margin, `suspend` unlocks and rolls back,
-  with no driver checkpoint, and exits non-zero with `refused: the checkpoint would copy N MiB of
+  If it does not fit with a 2 GiB margin, `suspend` refuses with no driver
+  checkpoint: it unlocks and rolls back, except in a multi-node session
+  without `--memory-vote` (below), where it stays released and locked and
+  asks to be replaced. It exits non-zero with `refused: the checkpoint would copy N MiB of
   GPU memory into host memory, over the container's M MiB headroom (less a
   2048 MiB margin)`. Otherwise it prints `memory guard: checkpoint copies N
   MiB into host memory; ...`. Without NVML's per-process figures (also when

@@ -3724,12 +3724,13 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
                       unsigned long long flags)
 {
     gate_enter(&mgate);
+    __typeof__(r_map) map = REAL(r_map, "cuMemMap");  /* before mu, as mem_release */
     pthread_mutex_lock(&mu);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1;
     if (i >= 0) h = imps[i].cur_h;
     if (m >= 0) h = mcs[m].cur_h;
     if (i < 0 && m < 0) h = own_h(h);
-    CUresult r = REAL(r_map, "cuMemMap")(va, size, off, h, flags);
+    CUresult r = map ? map(va, size, off, h, flags) : CUDA_ERROR_NOT_FOUND;
     if (r == CUDA_SUCCESS) {
         if (i >= 0) PUSH(maps, ((struct map){ .va = va, .size = size, .offset = off, .imp = i }));
         else if (m >= 0) PUSH(mcmaps, ((struct map){ .va = va, .size = size, .offset = off, .imp = m }));
@@ -3754,6 +3755,7 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
 {
     CUresult r = REAL(r_unmap, "cuMemUnmap")(va, size);
     if (r != CUDA_SUCCESS) return r;
+    __typeof__(r_release) rel = REAL(r_release, "cuMemRelease");  /* before mu, as mem_release */
     pthread_mutex_lock(&mu);
     for (int i = n_maps - 1; i >= 0; i--)
         if (maps[i].va >= va && maps[i].va < va + size) DEL(maps, i);
@@ -3761,7 +3763,7 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
         if (mcmaps[i].va >= va && mcmaps[i].va < va + size) DEL(mcmaps, i);
     for (int i = n_lmaps - 1; i >= 0; i--)
         if (lmaps[i].va >= va && lmaps[i].va < va + size) {
-            if (lmaps[i].ours) REAL(r_release, "cuMemRelease")(lmaps[i].h);
+            if (lmaps[i].ours && rel) rel(lmaps[i].h);
             rtn_moved(lmaps[i].h);
             DEL(lmaps, i);
         }
@@ -3791,6 +3793,10 @@ static CUresult w_unmap(CUdeviceptr va, size_t size)
 
 static CUresult mem_release(CUmemGenericAllocationHandle h)
 {
+    /* Resolved before mu: a first lookup may dlopen libcuda (the loader
+     * lock), and a thread in a constructor holding that lock may wait for
+     * mu. */
+    __typeof__(r_release) rel = REAL(r_release, "cuMemRelease");
     pthread_mutex_lock(&mu);
     int i = find_imp(h), m = i < 0 ? find_mc(h) : -1;
     if (i >= 0) { h = imps[i].cur_h; imps[i].app_released = 1; }
@@ -3817,7 +3823,10 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
     /* The HOST mark stays (see hostcs): this may be one of several
      * references (cuMemRetainAllocationHandle), and they are not counted. */
-    CUresult r = REAL(r_release, "cuMemRelease")(h);
+    CUresult r = rel ? rel(h) : CUDA_ERROR_NOT_FOUND;
+    /* A release the driver refused may not have consumed the reference:
+     * the retain stays open (held is the safe answer). */
+    if (paired && r != CUDA_SUCCESS) t->open = 1;
     pthread_mutex_unlock(&mu);
     return r;
 }
@@ -3873,8 +3882,9 @@ static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
     /* The driver call runs under mu, as w_release's: a reference the
      * driver has accepted is recorded before a release of the same handle
      * or the save check (xd_eligible) can run. */
+    __typeof__(r_retain) ret = REAL(r_retain, "cuMemRetainAllocationHandle");  /* before mu, as mem_release */
     pthread_mutex_lock(&mu);
-    CUresult r = REAL(r_retain, "cuMemRetainAllocationHandle")(h, addr);
+    CUresult r = ret ? ret(h, addr) : CUDA_ERROR_NOT_FOUND;
     if (r != CUDA_SUCCESS) {
         pthread_mutex_unlock(&mu);
         return r;
@@ -4350,10 +4360,12 @@ static const char *xd_why_not(int k)
         if (!vallocs[j].dropped && vallocs[j].h == l->h) return "valloc";
     for (int j = 0; j < n_vallocs; j++)
         if (l->va >= vallocs[j].va && l->va < vallocs[j].va + vallocs[j].size) return "valloc";
-    const struct rtn *t = rtn_of(l->h);
-    if (t && t->unproven) return "retained";  /* the app may hold a handle load would not translate */
-    for (int x = 0; x < n_xregs; x++)
-        if (xregs[x].va == l->va && !xregs[x].h) return NULL;  /* shared */
+    /* A retain the app may still hold, open or unproven, shared or not:
+     * "load" gives back one reference and translates the values it knows,
+     * so the retained handle would name the old memory, or share the
+     * replacement's one reference with the create handle. Left to the
+     * driver (a peer's re-import of a shared one then fails, never a
+     * wrong copy). */
     return rtn_held(l->h) ? "retained" : NULL;
 }
 
@@ -4428,14 +4440,17 @@ static void do_plan(char *reply, size_t n)
         if (xd_eligible(k))
             it[ni++] = (struct plan_item){ lmaps[k].va, lmaps[k].size, 0, 1, release_frees(lmaps[k].h) };
     pthread_mutex_unlock(&mu);
-    for (int i = 0; i < ni; i++) {
+    int unknown = 0;
+    for (int i = 0; !unknown && i < ni; i++) {
         if (!it[i].device) {
             CUmemGenericAllocationHandle rh;
             CUmemAllocationProp prop;
-            if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)it[i].va) != CUDA_SUCCESS) continue;
+            /* Unknown is not 0: "release" may read it and copy it (busy:
+             * the tool quiesces again, never releases on this plan). */
+            if (CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)it[i].va) != CUDA_SUCCESS) { unknown = 1; continue; }
             CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &prop, rh);
             REAL(r_release, "cuMemRelease")(rh);
-            if (r != CUDA_SUCCESS) continue;
+            if (r != CUDA_SUCCESS) { unknown = 1; continue; }
             int host = prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA;
             if (it[i].saved) {
                 if (host || (prop.location.type == CU_MEM_LOCATION_TYPE_DEVICE && !it[i].frees)) hb += it[i].size;
@@ -4446,7 +4461,8 @@ static void do_plan(char *reply, size_t n)
         b += it[i].size;
     }
     free(it);
-    snprintf(reply, n, "ok plan %llu %llu", b, hb);
+    if (unknown) snprintf(reply, n, "err busy (allocation properties unreadable)");
+    else snprintf(reply, n, "ok plan %llu %llu", b, hb);
 }
 
 /* "release": save and free them (mu held). */

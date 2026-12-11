@@ -155,8 +155,9 @@ CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c
 /* Device memory: CUmemAllocationProp's location.type (the probe checks
  * the offset) is CU_MEM_LOCATION_TYPE_DEVICE. */
 unsigned long long stub_numa_h;  /* this handle is HOST_NUMA memory (location.type 3) */
+int stub_props_fail;  /* the property query fails (CUDA_ERROR_INVALID_VALUE) */
 CUresult cuMemGetAllocationPropertiesFromHandle(int *p, unsigned long long h)
-{ memset(p, 0, 4 * sizeof(int)); p[2] = h && h == stub_numa_h ? 3 : 1; return 0; }
+{ if (stub_props_fail) return 1; memset(p, 0, 4 * sizeof(int)); p[2] = h && h == stub_numa_h ? 3 : 1; return 0; }
 int stub_batches;
 CUresult cuMemcpyBatchAsync(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
 CUresult cuMemcpyBatchAsync_v2(void) { __atomic_add_fetch(&stub_batches, 1, __ATOMIC_SEQ_CST); return 0; }
@@ -322,9 +323,11 @@ static void *gated_mapper(void *arg)
 }
 static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
 static int released_done;
+/* cuMemRelease as an app gets it: through the lookup the shim answers. */
+static CUresult (*looked_up_release)(unsigned long long);
 static void *releaser(void *arg)
 {
-    (void)w_release(7);
+    (void)looked_up_release(7);
     __atomic_store_n(&released_done, 1, __ATOMIC_SEQ_CST);
     return arg;
 }
@@ -653,6 +656,11 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "releasegate")) {
         /* The release of an open retain can make an allocation "plan"
          * left out eligible: held like a mapping. */
+        /* the driver's function, as cuGetProcAddress or dlsym on libcuda
+         * finds it, handed to the shim's lookup */
+        void *drv = cuda_sym("cuMemRelease");
+        looked_up_release = (CUresult (*)(unsigned long long))wrapper_for("cuMemRelease", drv, 0, 0);
+        printf("release_wrapped=%d\n", drv && (void *)looked_up_release != drv);
         mgate.closed = 1;
         pthread_t t;
         pthread_create(&t, NULL, releaser, NULL);
@@ -755,16 +763,16 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc > 1 && (!strcmp(argv[1], "plan_numa") || !strcmp(argv[1], "plan_numa_ret") ||
-                     !strcmp(argv[1], "plan_numa_late"))) {
+                     !strcmp(argv[1], "plan_numa_late") || !strcmp(argv[1], "plan_numa_unread"))) {
         /* One shared device allocation and one shared HOST_NUMA one a GPU
          * maps: "release" saves both. The host one is not GPU memory, but
          * without a store release copies it into host memory: plan's
          * second number. plan_numa_ret: the app also holds a retained
-         * reference to the host one (release still copies it, and frees
-         * nothing); plan_numa_late: no GPU has access to it when "plan"
+         * reference to the host one (release leaves it to the driver: no
+         * copy, nothing freed); plan_numa_late: no GPU has access to it when "plan"
          * runs, and the app grants it after. */
         extern unsigned long long stub_numa_h;
-        extern int stub_noaccess;
+        extern int stub_noaccess, stub_props_fail;
         stub_map_ok = 1;
         const size_t sz = 2 << 20;
         for (int i = 0; i < 2; i++) {
@@ -779,9 +787,11 @@ int main(int argc, char **argv)
             if (i && !strcmp(argv[1], "plan_numa_ret") && w_retain(&rh, (void *)(uintptr_t)va)) return 3;
         }
         stub_noaccess = !strcmp(argv[1], "plan_numa_late");
+        stub_props_fail = !strcmp(argv[1], "plan_numa_unread");
         char rep[64];
         do_plan(rep, sizeof(rep));
-        stub_noaccess = 0;
+        stub_noaccess = stub_props_fail = 0;
+        printf("busy=%d\n", !strncmp(rep, "err busy", 8));
         unsigned long long b = 0, hb = 0;
         int got = sscanf(rep, "ok plan %llu %llu", &b, &hb);
         printf("plan=%llu host=%llu\n", got >= 1 ? b : ~0ULL, got == 2 ? hb : ~0ULL);
@@ -811,11 +821,20 @@ int main(int argc, char **argv)
         CUdeviceptr va[2] = { 0x30000000ULL, 0x30400000ULL };
         for (int i = 0; i < 2; i++) {
             if (w_mem_create(&h[i], sz, &p, 0) || w_map(va[i], sz, 0, h[i], 0)) { printf("setup_failed=ours\n"); return 3; }
+            /* the app released its create reference before the save, so
+             * "load" left the replacement to the shim: app_rel and ours */
+            if (w_release(h[i])) { printf("setup_failed=app_release\n"); return 3; }
             pthread_mutex_lock(&mu);
             xreg_id(va[i], 0);  /* exported */
+            int seen = 0;
             for (int k = 0; k < n_lmaps; k++)
-                if (lmaps[k].va == va[i]) lmaps[k].ours = 1;
+                if (lmaps[k].va == va[i]) {
+                    if (!lmaps[k].app_rel) { pthread_mutex_unlock(&mu); printf("setup_failed=app_rel\n"); return 3; }
+                    lmaps[k].ours = 1;  /* as load: ours = app_rel */
+                    seen++;
+                }
             pthread_mutex_unlock(&mu);
+            if (seen != 1) { printf("setup_failed=lmap\n"); return 3; }
         }
         CUmemGenericAllocationHandle orh;
         if (w_retain(&orh, (void *)(uintptr_t)va[0])) { printf("setup_failed=ours_retain\n"); return 3; }
@@ -1277,6 +1296,8 @@ class GateSync(unittest.TestCase):
         self.assertNotIn("no_waiter=1", p.stdout, "cuMemRelease passed the closed memory gate: the release of an "
                          "open retain after plan could make an allocation release copies uncounted")
         out = dict(kv.split("=", 1) for kv in p.stdout.split() if "=" in kv)
+        self.assertEqual(out.get("release_wrapped"), "1", "a cuMemRelease lookup returned the driver's "
+                         "function, which no gate holds: " + p.stdout + p.stderr)
         self.assertEqual(out.get("released_while_closed"), "0", p.stdout + p.stderr)
         self.assertEqual(out.get("released_after_open"), "1", p.stdout + p.stderr)
 
@@ -1316,15 +1337,26 @@ class GateSync(unittest.TestCase):
         out = self.probe("plan_numa")
         self.assertEqual((out.get("plan"), out.get("host")), (str(2 << 20), str(2 << 20)), repr(out))
 
+    def test_plan_with_unreadable_allocation_properties_is_busy(self):
+        # Review: the property query of an eligible allocation fails at
+        # "plan" (counted 0 bytes) and succeeds at "release", which then
+        # copies a HOST_NUMA allocation the plan never counted. Unknown is
+        # not 0: busy, so the tool quiesces again (invariant 5).
+        out = self.probe("plan_numa_unread")
+        self.assertEqual(out.get("busy"), "1", "plan answered with an allocation it could not size: %r" % out)
+
     def test_plan_counts_host_allocations_release_copies_even_if_retained_or_unmapped_yet(self):
-        # A shared HOST_NUMA allocation the app also holds a retained
-        # reference to: release still copies it (and frees nothing), so the
-        # plan's host part must count it; before, it planned 0 bytes and
-        # release ran out of host memory. And one no GPU had access to when
-        # "plan" ran, granted after: counted as well (invariants 5, 11).
-        for case in ("plan_numa_ret", "plan_numa_late"):
+        # A shared HOST_NUMA allocation no GPU had access to when "plan"
+        # ran, granted after: release copies it, so the plan's host part
+        # counts it (invariants 5, 11). One the app also holds a retained
+        # reference to stays with the driver (load could not give the
+        # retained handle back): release neither copies nor frees it, and
+        # the plan counts nothing for it; the post-lock guard counts what
+        # the driver checkpoint copies.
+        for case, host in (("plan_numa_late", 2 << 20), ("plan_numa_ret", 0)):
             out = self.probe(case)
-            self.assertEqual(out.get("host"), str(2 << 20), "%s: %r" % (case, out))
+            self.assertEqual(out.get("host"), str(host), "%s: %r" % (case, out))
+            self.assertEqual(out.get("plan"), str(2 << 20), "%s: %r" % (case, out))
 
     def test_plan_counts_only_what_release_frees_of_shim_allocations(self):
         out = self.probe("plan_shim")
@@ -1332,11 +1364,12 @@ class GateSync(unittest.TestCase):
         # reference the app released, and the re-created one not retained.
         self.assertEqual(out.get("plan"), str(3 * (2 << 20)),
                          "plan counted a shim allocation the app still holds a reference to: " + repr(out))
-        # Host copies: release copies the held valloc too (valloc_drop) while
-        # the app's reference keeps its backing, and the retained re-created
-        # one is saved with its backing kept: both go to host memory.
-        self.assertEqual(out.get("host"), str(2 * (2 << 20)),
-                         "plan left out the host copy of a retained valloc: " + repr(out))
+        # Host copies: release copies the held valloc (valloc_drop) while
+        # the app's reference keeps its backing. The re-created one the app
+        # retained stays with the driver (a held retain), no copy.
+        self.assertEqual(out.get("host"), str(2 << 20),
+                         "plan left out the host copy of a retained valloc, or counted a retained one release "
+                         "leaves to the driver: " + repr(out))
 
     def test_plan_counts_an_aliased_allocation_by_its_backing(self):
         # Third-pass review P1: a retained allocation mapped at a second
