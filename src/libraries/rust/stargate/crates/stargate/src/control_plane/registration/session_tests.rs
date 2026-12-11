@@ -534,7 +534,10 @@ async fn identity_change_during_hung_health_probe_rejects_at_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_timeout_counts_from_last_received_update() {
-    let idle_timeout = Duration::from_millis(300);
+    // Ten heartbeat intervals, so a test or session task that a busy runner
+    // stalls does not end the registration between two heartbeats.
+    let idle_timeout = Duration::from_secs(1);
+    let heartbeat_interval = Duration::from_millis(100);
     let mut server = GatedHealthServer::start().await;
     let state = Arc::new(StargateState::default());
     let identity = direct_identity("idle-during-probe", &server.url);
@@ -547,12 +550,13 @@ async fn idle_timeout_counts_from_last_received_update() {
         EnsureConnectedResult::Connected
     ));
 
-    let stream = RegistrationStream::run(session, update.clone(), Some(idle_timeout));
+    let mut stream = RegistrationStream::run(session, update.clone(), Some(idle_timeout));
     server.wait_for_health_probe().await;
-    // Heartbeats keep the registration while its probe hangs.
-    for _ in 0..6 {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    // Heartbeats keep the registration while its probe hangs, for longer than
+    // the idle timeout. The first goes out as soon as the probe arrives.
+    for _ in 0..15 {
         stream.send(update.clone());
+        tokio::time::sleep(heartbeat_interval).await;
     }
     assert_eq!(
         state
@@ -563,7 +567,9 @@ async fn idle_timeout_counts_from_last_received_update() {
         "updates inside the idle timeout should keep the registration"
     );
 
-    // Silence longer than the idle timeout ends it although the probe still hangs.
+    // Silence longer than the idle timeout ends it although the probe still
+    // hangs. It counts from the last heartbeat the session read.
+    stream.wait_until_read(15).await;
     assert!(
         removed_within(
             &state,
