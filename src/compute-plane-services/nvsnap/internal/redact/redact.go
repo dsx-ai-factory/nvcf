@@ -63,13 +63,16 @@ var patterns = []struct {
 	// A key that names a secret, then its quoted value, whole: "…" or '…',
 	// escaped characters (\" in JSON) included; and, in JSON nested in a
 	// JSON string, \"…\" after a key quoted \"…\".
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)\\"[^\r\n]*?\\"`), "${1}\\\"" + Mark + "\\\""},
+	// The nested value is read token by token, so that its own escaped
+	// quotes (\\\") and backslashes (\\\\) do not close it.
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*\\"`), "${1}\\\"" + Mark + "\\\""},
 	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)"(?:[^"\\\r\n]|\\.)*"`), "${1}\"" + Mark + "\""},
 	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)'(?:[^'\\\r\n]|\\.)*'`), "${1}'" + Mark + "'"},
 	// A key that names a secret, then its value: HF_TOKEN=…, "password": …,
 	// sig=…, AccountKey=…; not max_tokens=…, whose key does not end in one.
-	// The value ends at a backslash: an escaped quote closes it.
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*\\?["']?)[^\s"',;&}\\]+`), "${1}" + Mark},
+	// The value ends at an escaped quote (\" closes a nested one); any other
+	// backslash is part of it.
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*\\?["']?)(?:[^\s"',;&}\\]|\\[^\s"'])+`), "${1}" + Mark},
 	// A command-line flag that names a secret, then its value: --token …
 	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + secretKeys + `\s+)[^\s-]\S*`), "${1}" + Mark},
 	// Tokens by their shape: NGC, Hugging Face, GitHub, GitLab, Slack, AWS

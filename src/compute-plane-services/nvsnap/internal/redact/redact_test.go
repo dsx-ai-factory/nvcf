@@ -56,6 +56,12 @@ func TestString(t *testing.T) {
 		fake(`{"msg":"body {\"password\": \"`, `x y\"}"}`):    `{"msg":"body {\"password\": \"[REDACTED]\"}"}`,
 		fake(`{"msg":"{\"api_key\":\"`, `k1\",\"n\":1}"}`):    `{"msg":"{\"api_key\":\"[REDACTED]\",\"n\":1}"}`,
 		fake(`{"m":"{\"Authorization\": \"Bearer `, `t\"}"}`): `{"m":"{\"Authorization\": [REDACTED]`,
+		// Its value's own escaped quotes and backslashes stay inside it.
+		fake(`{"msg":"{\"password\":\"`, `alpha\\\"bravo charlie\"}"}`): `{"msg":"{\"password\":\"[REDACTED]\"}"}`,
+		fake(`{"m":"{\"token\":\"`, `al\\\\\",\"n\":1}"}`):              `{"m":"{\"token\":\"[REDACTED]\",\"n\":1}"}`,
+		// An unquoted value keeps going past a backslash.
+		fake("password=", `alpha\bravo next`): "password=[REDACTED] next",
+		fake("token=", `a\\b`):                "token=[REDACTED]",
 		// What an inference engine logs is left as it is.
 		"max_num_batched_tokens=8192 max_tokens: 512":     "max_num_batched_tokens=8192 max_tokens: 512",
 		"RuntimeError: CUDA error: out of memory":         "RuntimeError: CUDA error: out of memory",
