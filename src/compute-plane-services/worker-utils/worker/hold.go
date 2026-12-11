@@ -86,6 +86,9 @@ type invocationHold struct {
 	// makes readiness more open: readiness ignores that exact file (same
 	// inode, size and mtime); a newly written state file is a new inode.
 	ignored atomic.Pointer[os.FileInfo]
+	// published is the held:true file this process wrote. discardState
+	// ignores it when the state file can no longer be stat'ed.
+	published atomic.Pointer[os.FileInfo]
 }
 
 // stateFileOps change the state file. Tests swap them to fail the way a
@@ -93,11 +96,12 @@ type invocationHold struct {
 type stateFileOps struct {
 	write  func(path string, v any) error
 	remove func(path string) error
+	stat   func(path string) (os.FileInfo, error)
 }
 
 var stateOps = func() *atomic.Pointer[stateFileOps] {
 	p := new(atomic.Pointer[stateFileOps])
-	p.Store(&stateFileOps{write: writeFileAtomic, remove: os.Remove})
+	p.Store(&stateFileOps{write: writeFileAtomic, remove: os.Remove, stat: os.Stat})
 	return p
 }()
 
@@ -217,6 +221,9 @@ func (h *invocationHold) wait(ctx context.Context) error {
 			zap.Time("deadline", deadline), zap.String("state_file", h.stateFile), zap.Error(err))
 		return nil
 	}
+	if fi, err := stateOps.Load().stat(h.stateFile); err == nil {
+		h.published.Store(&fi)
+	}
 	utilsMetrics.HoldActiveGauge.Set(1)
 	h.log().Info("invocation hold: waiting before pulling work",
 		zap.Time("deadline", deadline),
@@ -272,8 +279,13 @@ func (h *invocationHold) discardState() {
 	}
 	h.log().Error("invocation hold: failed to remove state; readiness ignores it",
 		zap.String("file", h.stateFile), zap.Error(err))
-	if fi, err := os.Stat(h.stateFile); err == nil {
+	if fi, err := stateOps.Load().stat(h.stateFile); err == nil {
 		h.ignored.Store(&fi)
+	} else if p := h.published.Load(); p != nil {
+		// No access to the file: it is still the held:true this process
+		// published, since every later write failed. A later atomic
+		// replacement is a new inode and is honored.
+		h.ignored.Store(p)
 	}
 }
 

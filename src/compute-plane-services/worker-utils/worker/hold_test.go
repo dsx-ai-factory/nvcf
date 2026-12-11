@@ -377,6 +377,7 @@ func failStateChanges(t *testing.T) (restore func()) {
 	stateOps.Store(&stateFileOps{
 		write:  func(string, any) error { return fs.ErrPermission },
 		remove: func(string) error { return fs.ErrPermission },
+		stat:   real.stat,
 	})
 	restore = func() { stateOps.Store(real) }
 	t.Cleanup(restore)
@@ -428,6 +429,31 @@ func TestInvocationHold_ReadinessMatchesPullWhenStateCannotBeWritten(t *testing.
 		assert.Equal(t, http.StatusOK, f.readyStatus(), "a stale held:true from an earlier run must not withhold readiness")
 		f.requireReadinessMatchesPull(t, f.startWaitChan(t), false, "restarted, deadline gone")
 		requireStillHeld(t, killed, 0)
+	})
+
+	t.Run("release can neither change nor stat held:true, then access recovers", func(t *testing.T) {
+		f := newHoldFixture(t, 10*time.Millisecond)
+		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
+		done := f.startWaitChan(t)
+		f.requireReadinessMatchesPull(t, done, true, "held")
+
+		// The state directory loses search permission: every write,
+		// removal and stat of the state file fails.
+		real := stateOps.Load()
+		stateOps.Store(&stateFileOps{
+			write:  func(string, any) error { return fs.ErrPermission },
+			remove: func(string) error { return fs.ErrPermission },
+			stat:   func(string) (os.FileInfo, error) { return nil, fs.ErrPermission },
+		})
+		t.Cleanup(func() { stateOps.Store(real) })
+		require.NoError(t, os.Remove(f.holdFile))
+		require.Eventually(t, func() bool { return !pullBlocked(t, done, 0) }, 2*time.Second, 10*time.Millisecond)
+
+		// Access recovers; the held:true file is still there.
+		stateOps.Store(real)
+		s, ok := f.state(t)
+		require.True(t, ok && s.Held, "the held:true file must still be on disk for this case")
+		f.requireReadinessMatchesPull(t, done, false, "released, access recovered")
 	})
 
 	t.Run("an ignored stale file does not hide a new hold", func(t *testing.T) {
