@@ -31,12 +31,14 @@ func TestHostile_AdmissionExpandsEnvBeforeJudging(t *testing.T) {
 		"escaped reference":               {env: []corev1.EnvVar{torch, {Name: "HF_TOKEN_PATH", Value: "$$(TORCHINDUCTOR_CACHE_DIR)/token"}}, inject: true},
 		"compile cache at its place":      {env: []corev1.EnvVar{torch}, inject: true},
 		"model path":                      {env: []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/nvsnap/model"}}, inject: true},
-		// A value admission cannot see may be a credential path: cold.
-		"value from a ConfigMap":   {env: []corev1.EnvVar{{Name: "HF_HOME", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "k"}}}}},
-		"value from a Secret":      {env: []corev1.EnvVar{{Name: "NETRC", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}}}},
-		"value from an annotation": {env: []corev1.EnvVar{{Name: "HF_HOME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.annotations['p']"}}}}},
-		"envFrom":                  {from: []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{}}}},
-		"pod name":                 {env: []corev1.EnvVar{{Name: "POD", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}, {Name: "LOGS", Value: "/logs/$(POD)"}}, inject: true},
+		// A value admission cannot see is judged by the capture, from the
+		// process's own env: the pod is given the cachedir.
+		"HF_TOKEN_PATH from a Secret": {env: []corev1.EnvVar{torch, {Name: "HF_TOKEN_PATH", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}}}, inject: true},
+		"NGC_API_KEY from a Secret":   {env: []corev1.EnvVar{{Name: "NGC_API_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}}}, inject: true},
+		"value from a ConfigMap":      {env: []corev1.EnvVar{{Name: "HF_HOME", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "k"}}}}, inject: true},
+		"reference to a Secret value": {env: []corev1.EnvVar{{Name: "D", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "k"}}}, {Name: "HF_TOKEN_PATH", Value: "$(D)/token"}}, inject: true},
+		"envFrom":                     {from: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{}}}, inject: true},
+		"pod name":                    {env: []corev1.EnvVar{{Name: "POD", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}, {Name: "LOGS", Value: "/logs/$(POD)"}}, inject: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			pod := cacheDirPod()

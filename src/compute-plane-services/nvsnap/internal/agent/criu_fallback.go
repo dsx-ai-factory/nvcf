@@ -819,13 +819,22 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.Info("CRIU fallback: the cachedir is still changing; capturing on a later event")
 		return true, err
 	}
+	if denied := c.a.cachedirDenials(pod); len(denied) > 0 {
+		log.WithField("env", denialNames(denied)).Warn("CRIU fallback: the pod points env into the cachedir where a credential may be kept; not capturing it")
+		return false, nil
+	}
 	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now())
 	if err != nil || !ok {
 		return false, err
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
-	man, err := c.a.writeCachedirCapture(src, id, webhook.CachedirEnvDenied(pod))
+	man, err := c.a.writeCachedirCapture(src, id, func() error {
+		if denied := c.a.cachedirDenials(pod); len(denied) > 0 {
+			return fmt.Errorf("a process of the pod now points %v into the cachedir; nothing is captured", denialNames(denied))
+		}
+		return nil
+	})
 	if err == nil {
 		err = c.a.markCachedirReady(id)
 	}
@@ -890,10 +899,10 @@ func treeSignature(root string) (string, error) {
 // serve; the seed makes them in the pod's own cachedir.
 //
 // What it holds is decided by identity, not by name: no file with more
-// than one link (it may be a credential anywhere in the volume), and
-// nothing that is, or is under, a path of denied
-// (webhook.CachedirEnvDenied), however it is reached.
-func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirManifest, error) {
+// than one link (it may be a credential anywhere in the volume). safe is
+// asked again once the copy is done; an error from it, or a tree that
+// changed while it was copied, keeps nothing; nil asks nothing more.
+func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
@@ -905,36 +914,11 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 		return cachedirManifest{}, err
 	}
 	defer func() { _ = root.Close() }()
-	// The tree must not change from here until the copy is done: a denied
-	// path resolved now could lead elsewhere by the time it is walked.
+	// The tree must not change from here until the copy is done: what
+	// was judged safe before it is what is copied.
 	before, err := treeState(src)
 	if err != nil {
 		return cachedirManifest{}, err
-	}
-	// Refused by path, as written and as resolved (a file replaced since
-	// is still refused), and by identity (a hard link, or another way
-	// there).
-	refused, refusedPaths := map[inode]bool{}, []string{}
-	for _, rel := range denied {
-		resolved, rerr := resolveInVolume(root, rel)
-		if errors.Is(rerr, errOutsideVolume) {
-			continue // nothing of the volume
-		}
-		if rerr != nil {
-			return cachedirManifest{}, fmt.Errorf("cannot tell what %s is in the cachedir, so nothing is captured: %w", rel, rerr)
-		}
-		refusedPaths = append(refusedPaths, path.Clean(rel), resolved)
-		if fi, serr := root.Stat(resolved); serr == nil {
-			refused[inodeOf(fi)] = true
-		}
-	}
-	underRefused := func(rel string) bool {
-		for _, d := range refusedPaths {
-			if d == "." || rel == d || strings.HasPrefix(rel, d+"/") {
-				return true
-			}
-		}
-		return false
 	}
 	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
 	beforeCachedirWalk()
@@ -951,12 +935,6 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 		info, err := root.Lstat(rel)
 		if err != nil {
 			return err
-		}
-		if refused[inodeOf(info)] || underRefused(rel) {
-			if info.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
 		}
 		dst := filepath.Join(tree, filepath.FromSlash(rel))
 		switch {
@@ -975,7 +953,7 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 			man.Links[rel] = target
 			return nil
 		case info.Mode().IsRegular():
-			n, err := copyConfinedFile(root, rel, dst, info, refused)
+			n, err := copyConfinedFile(root, rel, dst, info)
 			if err != nil {
 				return err
 			}
@@ -995,6 +973,11 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 	}
 	if after, serr := treeState(src); serr != nil || !maps.Equal(after, before) {
 		return cachedirManifest{}, errors.Join(errCachedirChanged, serr)
+	}
+	if safe != nil {
+		if serr := safe(); serr != nil {
+			return cachedirManifest{}, serr
+		}
 	}
 	b, err := json.Marshal(man)
 	if err != nil {
@@ -1052,46 +1035,79 @@ var errCachedirChanged = errors.New("the cachedir changed while it was captured"
 // the walk; a test hook.
 var beforeCachedirWalk = func() {}
 
-// errOutsideVolume is a path that leaves the cachedir volume.
-var errOutsideVolume = errors.New("outside the cachedir volume")
+// cachedirProcRoot lists the node's processes; "" is the host's /proc
+// (/host/proc when the agent mounts it there). A variable for tests.
+var cachedirProcRoot = ""
 
-// resolveInVolume resolves rel in the volume at root as the container
-// resolves it, following relative symbolic links; a missing component
-// ends it, the rest joined as written. An absolute link is resolved by
-// the container through its mounts, which are not known here: an error.
-func resolveInVolume(root *os.Root, rel string) (string, error) {
-	parts, done := strings.Split(path.Clean(rel), "/"), "."
-	for hops := 0; len(parts) > 0; {
-		next := path.Join(done, parts[0])
-		parts = parts[1:]
-		if next == ".." || strings.HasPrefix(next, "../") {
-			return "", errOutsideVolume
+func procRootForCachedir() string {
+	if cachedirProcRoot != "" {
+		return cachedirProcRoot
+	}
+	if _, err := os.Stat("/host/proc"); err == nil {
+		return "/host/proc"
+	}
+	return "/proc"
+}
+
+// cachedirDenials judges the pod's cachedir env (webhook.CachedirJudge):
+// as the spec sets it, and as every process of the pod runs with it,
+// already expanded, Secret, ConfigMap and pod-field values included,
+// with its working directory. A process the agent cannot read cannot be
+// judged, and denies.
+func (a *Agent) cachedirDenials(pod *corev1.Pod) []webhook.CachedirDenial {
+	out := webhook.CachedirEnvDenied(pod)
+	var mounts []corev1.VolumeMount
+	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range cs {
+			mounts = append(mounts, webhook.CachedirMounts(&cs[i])...)
 		}
-		fi, err := root.Lstat(next)
-		if errors.Is(err, fs.ErrNotExist) {
-			return path.Join(append([]string{next}, parts...)...), nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if fi.Mode()&fs.ModeSymlink == 0 {
-			done = next
+	}
+	if len(mounts) == 0 {
+		return out
+	}
+	base := procRootForCachedir()
+	ents, err := os.ReadDir(base)
+	if err != nil {
+		return append(out, webhook.CachedirDenial{Name: "(processes unreadable)", Path: "."})
+	}
+	uid := string(pod.UID)
+	marks := []string{"pod" + uid, "pod" + strings.ReplaceAll(uid, "-", "_")}
+	for _, e := range ents {
+		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		hops++
-		if hops > 40 {
-			return "", fmt.Errorf("%s: too many links", rel)
+		dir := filepath.Join(base, e.Name())
+		cg, err := os.ReadFile(filepath.Join(dir, "cgroup")) //nolint:gosec // a /proc entry of the node
+		if err != nil || !strings.Contains(string(cg), marks[0]) && !strings.Contains(string(cg), marks[1]) {
+			continue // another pod's, or gone
 		}
-		target, err := root.Readlink(next)
-		if err != nil {
-			return "", err
+		environ, eerr := os.ReadFile(filepath.Join(dir, "environ")) //nolint:gosec // a /proc entry of the node
+		cwd, cerr := os.Readlink(filepath.Join(dir, "cwd"))
+		if errors.Is(eerr, fs.ErrNotExist) || errors.Is(cerr, fs.ErrNotExist) || errors.Is(eerr, syscall.ESRCH) || errors.Is(cerr, syscall.ESRCH) {
+			continue // ended
 		}
-		if path.IsAbs(target) {
-			return "", fmt.Errorf("%s links to the absolute path %s", next, target)
+		if eerr != nil || cerr != nil {
+			out = append(out, webhook.CachedirDenial{Name: "(process " + e.Name() + " unreadable)", Path: "."})
+			continue
 		}
-		parts = append(strings.Split(target, "/"), parts...)
+		var env []corev1.EnvVar
+		for _, kv := range strings.Split(string(environ), "\x00") {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				env = append(env, corev1.EnvVar{Name: k, Value: v})
+			}
+		}
+		out = append(out, webhook.CachedirJudge(mounts, env, cwd)...)
 	}
-	return done, nil
+	return out
+}
+
+// denialNames are the env names of denied, never their values.
+func denialNames(denied []webhook.CachedirDenial) []string {
+	names := make([]string, 0, len(denied))
+	for _, d := range denied {
+		names = append(names, d.Name)
+	}
+	return names
 }
 
 // inode is a file's identity on the node.
@@ -1107,8 +1123,8 @@ func inodeOf(fi os.FileInfo) inode {
 
 // copyConfinedFile copies rel, opened through root without blocking on
 // anything but a regular file, to dst; it returns the bytes copied, -1
-// when what was opened is not a regular file of one link, or is refused.
-func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo, refused map[inode]bool) (int64, error) {
+// when what was opened is not a regular file of one link.
+func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, error) {
 	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return 0, err
@@ -1118,7 +1134,7 @@ func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo, refused 
 	if err != nil {
 		return -1, err
 	}
-	if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || !ok || sys.Nlink != 1 || refused[inodeOf(st)] {
+	if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || !ok || sys.Nlink != 1 {
 		return -1, nil
 	}
 	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())

@@ -192,76 +192,76 @@ func expandEnvRefs(s string, defined map[string]string) string {
 	return b.String()
 }
 
-// CachedirEnvDenied returns the paths in the cachedir volume, relative to
-// it and slash-separated, that a container of pod mounting the volume
-// points at through its env, as the kubelet sets it (each value expanded
-// against the entries before it, a path list split), or its working
-// directory, other than those cachedirPathSafe allows. A credential an
-// engine keeps at such a path would otherwise be captured and seeded into
-// pods of other namespaces: admission gives no cachedir to a pod with
-// one, and the capture leaves out what is there.
+// CachedirDenial is an env var (or the working directory, "workingDir")
+// that points into the cachedir volume where a credential may be kept:
+// Path is in the volume, relative to it and slash-separated.
+type CachedirDenial struct{ Name, Path string }
+
+// CachedirEnvDenied judges, with CachedirJudge, the env of each container
+// of pod mounting the cachedir volume as the kubelet will set it (each
+// value expanded against the entries before it) and its working
+// directory. A credential an engine keeps at a denied path would be
+// captured and seeded into pods of other namespaces: admission gives no
+// cachedir to a pod with one.
 //
-// A value admission cannot know (envFrom, or valueFrom other than
-// envValueKnown) may be such a path: the container denies the whole
-// volume ("."), so the pod starts cold.
-func CachedirEnvDenied(pod *corev1.Pod) []string {
-	var out []string
+// A value from a reference (valueFrom, envFrom: a Secret, a ConfigMap, a
+// pod field) is not known here and is not judged, nor what refers to it;
+// the capture judges the values the processes run with
+// (CachedirJudge, agent cachedirProcessDenials).
+func CachedirEnvDenied(pod *corev1.Pod) []CachedirDenial {
+	var out []CachedirDenial
 	cs := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
 	for i := range cs {
 		c := &cs[i]
-		var mounts []corev1.VolumeMount
-		for _, vm := range c.VolumeMounts {
-			if vm.Name == cacheDirVolumeName {
-				mounts = append(mounts, vm)
-			}
-		}
+		mounts := CachedirMounts(c)
 		if len(mounts) == 0 {
 			continue
 		}
-		if len(c.EnvFrom) > 0 {
-			out = append(out, ".")
-			continue
-		}
-		judge := func(name, value string) {
-			for _, p := range filepath.SplitList(value) {
-				if rel, ok := inCachedirVolume(mounts, p); ok && !cachedirPathSafe(name, rel) {
-					out = append(out, rel)
-				}
-			}
-		}
 		defined := map[string]string{}
+		env := make([]corev1.EnvVar, 0, len(c.Env))
 		for _, e := range c.Env {
 			if e.ValueFrom != nil {
-				if !envValueKnown(e.ValueFrom) {
-					out = append(out, ".")
-				}
-				defined[e.Name] = "_" // a name, never a path
+				delete(defined, e.Name) // unknown: a reference to it stays as written
 				continue
 			}
 			v := expandEnvRefs(e.Value, defined)
 			defined[e.Name] = v
-			judge(e.Name, v)
+			env = append(env, corev1.EnvVar{Name: e.Name, Value: v})
 		}
-		judge("", expandEnvRefs(c.WorkingDir, defined))
+		out = append(out, CachedirJudge(mounts, env, expandEnvRefs(c.WorkingDir, defined))...)
 	}
 	return out
 }
 
-// envValueKnown reports a valueFrom whose value is never a path: a
-// resource quantity, or a fixed pod field (a name, uid or address).
-func envValueKnown(src *corev1.EnvVarSource) bool {
-	if src.ResourceFieldRef != nil {
-		return true
+// CachedirMounts returns c's mounts of the cachedir volume.
+func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
+	var mounts []corev1.VolumeMount
+	for _, vm := range c.VolumeMounts {
+		if vm.Name == cacheDirVolumeName {
+			mounts = append(mounts, vm)
+		}
 	}
-	if src.FieldRef == nil {
-		return false
+	return mounts
+}
+
+// CachedirJudge is the one rule, at admission and at capture: each env
+// value (a path list split) and the working directory of a container with
+// mounts of the cachedir volume, as set, that lands in the volume other
+// than where cachedirPathSafe allows.
+func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string) []CachedirDenial {
+	var out []CachedirDenial
+	judge := func(name, value string) {
+		for _, p := range filepath.SplitList(value) {
+			if rel, ok := inCachedirVolume(mounts, p); ok && !cachedirPathSafe(name, rel) {
+				out = append(out, CachedirDenial{Name: name, Path: rel})
+			}
+		}
 	}
-	switch src.FieldRef.FieldPath {
-	case "metadata.name", "metadata.namespace", "metadata.uid", "spec.nodeName", "spec.serviceAccountName",
-		"status.hostIP", "status.hostIPs", "status.podIP", "status.podIPs":
-		return true
+	for _, e := range env {
+		judge(e.Name, e.Value)
 	}
-	return false
+	judge("workingDir", workingDir)
+	return out
 }
 
 // inCachedirVolume maps p, a path in a container, to its path in the
@@ -442,7 +442,11 @@ func (m *Mutator) cacheDirPatches(pod *corev1.Pod) []PatchOp {
 	pc.Env = append(pc.Env, envs...)
 	pc.VolumeMounts = append(pc.VolumeMounts, corev1.VolumeMount{Name: cacheDirVolumeName, MountPath: m.CacheDir})
 	if denied := CachedirEnvDenied(probe); len(denied) > 0 {
-		m.logger().WithFields(map[string]any{"pod": pod.Namespace + "/" + pod.Name, "paths": denied}).
+		names := make([]string, 0, len(denied))
+		for _, d := range denied {
+			names = append(names, d.Name)
+		}
+		m.logger().WithFields(map[string]any{"pod": pod.Namespace + "/" + pod.Name, "env": names}).
 			Warn("cachedir: the pod points env into the cache other than a compile cache at its place; not injecting the cachedir")
 		return nil
 	}

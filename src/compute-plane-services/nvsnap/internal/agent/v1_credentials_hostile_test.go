@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -138,6 +139,22 @@ func hostilePod(t *testing.T, env []corev1.EnvVar, lay func(vol string)) *corev1
 	return pod
 }
 
+// procEnv is the env a process of a pod with spec env runs with, when
+// the spec sets every value itself.
+func procEnv(env []corev1.EnvVar) []string {
+	out := make([]string, 0, len(env))
+	defined := map[string]string{}
+	for _, e := range env {
+		v := e.Value
+		for k, d := range defined {
+			v = strings.ReplaceAll(v, "$("+k+")", d)
+		}
+		defined[e.Name] = v
+		out = append(out, e.Name+"="+v)
+	}
+	return out
+}
+
 // captureHostile runs the real capture of pod's rank and returns the
 // capture directory.
 func captureHostile(t *testing.T, pod *corev1.Pod) string {
@@ -186,18 +203,60 @@ func plant(t *testing.T, p, body string) {
 	}
 }
 
+// fakeProcs makes a /proc of pod's processes, each with the env and
+// working directory given (cachedirProcRoot), and returns it.
+func fakeProcs(t *testing.T, pod *corev1.Pod, procs ...[]string) string {
+	t.Helper()
+	root := t.TempDir()
+	cachedirProcRoot = root
+	addFakeProc(t, root, "1", "0::/kubepods/besteffort/podother/c\n", nil) // another pod's
+	for i, env := range procs {
+		addFakeProc(t, root, strconv.Itoa(100+i), "0::/kubepods/burstable/pod"+string(pod.UID)+"/c\n", env)
+	}
+	return root
+}
+
+// addFakeProc adds process pid to a fake /proc: its cgroup, its env
+// ("K=V"), and its working directory, /.
+func addFakeProc(t *testing.T, root, pid, cgroup string, env []string) {
+	t.Helper()
+	dir := filepath.Join(root, pid)
+	plant(t, filepath.Join(dir, "cgroup"), cgroup)
+	plant(t, filepath.Join(dir, "environ"), strings.Join(env, "\x00"))
+	if err := os.Symlink("/", filepath.Join(dir, "cwd")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // hostileCases are cachedirs that put a credential inside an allowed
-// compile cache.
+// compile cache. env is the pod spec's, proc what its process runs with
+// (the spec's own when nil); refused is a capture that keeps nothing.
 var hostileCases = map[string]struct {
-	env []corev1.EnvVar
-	lay func(t *testing.T, vol string)
+	env     []corev1.EnvVar
+	proc    []string
+	lay     func(t *testing.T, vol string)
+	refused bool
 }{
+	"HF_TOKEN_PATH from a Secret, into a compile cache": {
+		env:  []corev1.EnvVar{{Name: "HF_TOKEN_PATH", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "path"}}}},
+		proc: []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "HF_TOKEN_PATH=/opt/nvsnap/cache/torchinductor/token"},
+		lay: func(t *testing.T, vol string) {
+			plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
+		},
+		refused: true,
+	},
+	"NGC_API_KEY from a Secret": {
+		env:  []corev1.EnvVar{{Name: "NGC_API_KEY", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{Key: "key"}}}},
+		proc: []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "NGC_API_KEY=nvapi-not-a-path"},
+		lay:  func(*testing.T, string) {},
+	},
 	"HF_TOKEN_PATH through an ordered $(VAR) reference": {
 		env: []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"},
 			{Name: "HF_TOKEN_PATH", Value: "$(TORCHINDUCTOR_CACHE_DIR)/token"}},
 		lay: func(t *testing.T, vol string) {
 			plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
 		},
+		refused: true,
 	},
 	"HF_HOME directory through a reference": {
 		env: []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"},
@@ -205,6 +264,7 @@ var hostileCases = map[string]struct {
 		lay: func(t *testing.T, vol string) {
 			plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/hf/token")), hostileToken)
 		},
+		refused: true,
 	},
 	"credential path reached through a symbolic link": {
 		env: []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/torchinductor/via/token"}},
@@ -214,6 +274,7 @@ var hostileCases = map[string]struct {
 				t.Fatal(err)
 			}
 		},
+		refused: true,
 	},
 	"hard link to an excluded .netrc": {
 		lay: func(t *testing.T, vol string) {
@@ -229,15 +290,24 @@ var hostileCases = map[string]struct {
 // var points at (after the kubelet's $(VAR) expansion), nor under such a
 // directory, nor reached through a link, nor a hard link of any file.
 func TestHostile_CaptureRefusesCredentialsInsideCompileCaches(t *testing.T) {
-	defer func(r string) { cachedirPodsRoot = r }(cachedirPodsRoot)
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
 	for name, tc := range hostileCases {
 		t.Run(name, func(t *testing.T) {
 			pod := hostilePod(t, tc.env, func(vol string) { tc.lay(t, vol) })
+			proc := tc.proc
+			if proc == nil {
+				proc = procEnv(tc.env)
+			}
+			fakeProcs(t, pod, proc)
 			dir := captureHostile(t, pod)
 			if found := secretsIn(t, dir); len(found) > 0 {
 				t.Errorf("the capture holds a credential: %v", found)
 			}
-			if _, err := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))); err != nil {
+			_, err := os.Stat(filepath.Join(dir, webhook.FallbackManifestFile))
+			if tc.refused != errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("capture kept %v, want refused %v", err == nil, tc.refused)
+			}
+			if _, err := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))); !tc.refused && err != nil {
 				t.Errorf("the compile cache was not captured: %v", err)
 			}
 		})
@@ -255,10 +325,15 @@ func TestHostile_SeedHelperInstallsNoCredential(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), gobin, "build", "-o", helper, "../../cmd/nvsnap-helper").CombinedOutput(); err != nil { //nolint:gosec // the test's own build
 		t.Fatalf("build the seed helper: %v\n%s", err, out)
 	}
-	defer func(r string) { cachedirPodsRoot = r }(cachedirPodsRoot)
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
 	for name, tc := range hostileCases {
 		t.Run(name, func(t *testing.T) {
 			pod := hostilePod(t, tc.env, func(vol string) { tc.lay(t, vol) })
+			proc := tc.proc
+			if proc == nil {
+				proc = procEnv(tc.env)
+			}
+			fakeProcs(t, pod, proc)
 			dir := captureHostile(t, pod)
 			to := filepath.Join(t.TempDir(), "nvsnap")
 			out, err := exec.CommandContext(t.Context(), helper, "seed", "--from", filepath.Join(dir, webhook.FallbackCaptureTree), "--to", to, //nolint:gosec // the test's own helper
@@ -269,7 +344,7 @@ func TestHostile_SeedHelperInstallsNoCredential(t *testing.T) {
 			if found := secretsIn(t, to); len(found) > 0 {
 				t.Errorf("the seed installed a credential: %v\n%s", found, out)
 			}
-			if b, err := os.ReadFile(filepath.Join(to, filepath.FromSlash("cache/torchinductor/k.py"))); err != nil || string(b) != "kernel" { //nolint:gosec // test temp
+			if b, err := os.ReadFile(filepath.Join(to, filepath.FromSlash("cache/torchinductor/k.py"))); !tc.refused && (err != nil || string(b) != "kernel") { //nolint:gosec // test temp
 				t.Errorf("the seed did not install the compile cache: %q %v\n%s", b, err, out)
 			}
 		})
@@ -298,66 +373,6 @@ func TestHostile_ReaperRetiresFormatlessCapture(t *testing.T) {
 	}
 }
 
-// A credential path the agent cannot resolve as the container does (an
-// absolute link, resolved through the container's mounts) stops the
-// capture: the pod starts cold rather than risk the credential.
-func TestHostile_CaptureStopsOnUnresolvableCredentialPath(t *testing.T) {
-	defer func(r string) { cachedirPodsRoot = r }(cachedirPodsRoot)
-	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
-	cachedirWarmup, cachedirSettle = 0, 0
-	pod := hostilePod(t, []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/torchinductor/via/token"}}, func(vol string) {
-		plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/real/token")), hostileToken)
-		if err := os.Symlink("/opt/nvsnap/cache/torchinductor/real", filepath.Join(vol, filepath.FromSlash("cache/torchinductor/via"))); err != nil {
-			t.Fatal(err)
-		}
-	})
-	a, _ := fallbackAgent(t)
-	ctx := context.Background()
-	key := fnKey(t, a)
-	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
-	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err == nil {
-		t.Error("captured with a credential path it cannot resolve")
-	}
-	if found := secretsIn(t, a.config.CheckpointDir); len(found) > 0 {
-		t.Errorf("the credential was captured: %v", found)
-	}
-	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] == cachedirComplete {
-		t.Errorf("the rank is recorded complete: %v", d)
-	}
-}
-
-// resolveInVolume resolves as the container does, within the volume.
-func TestResolveInVolume(t *testing.T) {
-	vol := t.TempDir()
-	plant(t, filepath.Join(vol, "a", "real", "f"), "x")
-	for link, target := range map[string]string{"a/rel": "real", "a/up": "../a/real", "a/abs": "/a/real", "a/out": "../../x", "a/loop": "loop"} {
-		if err := os.Symlink(target, filepath.Join(vol, filepath.FromSlash(link))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	root, err := os.OpenRoot(vol)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = root.Close() }()
-	for rel, want := range map[string]string{"a/rel/f": "a/real/f", "a/up/f": "a/real/f", "a/rel/missing/f": "a/real/missing/f", ".": ".", "a/real": "a/real"} {
-		if got, err := resolveInVolume(root, rel); err != nil || got != want {
-			t.Errorf("%s: %q %v, want %q", rel, got, err, want)
-		}
-	}
-	if _, err := resolveInVolume(root, "a/out/f"); !errors.Is(err, errOutsideVolume) {
-		t.Errorf("a link out of the volume: %v", err)
-	}
-	for _, rel := range []string{"a/abs/f", "a/loop/f"} {
-		if _, err := resolveInVolume(root, rel); err == nil || errors.Is(err, errOutsideVolume) {
-			t.Errorf("%s resolved: %v", rel, err)
-		}
-	}
-}
-
 // A denied path re-pointed while the capture runs (its link retargeted
 // to a credential made after the paths were resolved) stops the capture:
 // a tree that changed while it was taken is not kept, and is tried again.
@@ -367,7 +382,7 @@ func TestHostile_CaptureStopsWhenDeniedPathMovesDuringWalk(t *testing.T) {
 	defer func(h func()) { beforeCachedirWalk = h }(beforeCachedirWalk)
 	cachedirWarmup, cachedirSettle = 0, 0
 	var vol string
-	pod := hostilePod(t, []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/torchinductor/via/token"}}, func(v string) {
+	pod := hostilePod(t, nil, func(v string) {
 		vol = v
 		if err := os.MkdirAll(filepath.Join(v, filepath.FromSlash("cache/torchinductor/realA")), 0o755); err != nil {
 			t.Fatal(err)
@@ -417,7 +432,7 @@ func TestHostile_CaptureStopsOnSameShapeRetarget(t *testing.T) {
 	defer func(h func()) { beforeCachedirWalk = h }(beforeCachedirWalk)
 	cachedirWarmup, cachedirSettle = 0, 0
 	var vol string
-	pod := hostilePod(t, []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/torchinductor/via/token"}}, func(v string) {
+	pod := hostilePod(t, nil, func(v string) {
 		vol = v
 		plant(t, filepath.Join(v, filepath.FromSlash("cache/torchinductor/realA/token")), hostileToken)
 		plant(t, filepath.Join(v, filepath.FromSlash("cache/torchinductor/realB/token")), hostileToken)
@@ -450,5 +465,37 @@ func TestHostile_CaptureStopsOnSameShapeRetarget(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1), webhook.FallbackManifestFile)); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a manifest was written, or cannot be checked: %v", err)
+	}
+}
+
+// A process of the pod started during the capture with a credential path
+// into the cachedir (its env judged again once the copy is done) keeps
+// the capture from being kept.
+func TestHostile_CaptureStopsWhenAProcessGainsCredentialEnv(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	defer func(h func()) { beforeCachedirWalk = h }(beforeCachedirWalk)
+	cachedirWarmup, cachedirSettle = 0, 0
+	pod := hostilePod(t, nil, func(string) {})
+	procs := fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
+	beforeCachedirWalk = func() {
+		addFakeProc(t, procs, "200", "0::/kubepods.slice/kubepods-pod"+strings.ReplaceAll(string(pod.UID), "-", "_")+".slice/c\n",
+			[]string{"NETRC=/opt/nvsnap/cache/torchinductor/.netrc"})
+	}
+	a, _ := fallbackAgent(t)
+	ctx := context.Background()
+	key := fnKey(t, a)
+	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err == nil {
+		t.Error("kept a capture while a process pointed a credential into the cachedir")
+	}
+	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1), webhook.FallbackManifestFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a manifest was written, or cannot be checked: %v", err)
+	}
+	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] == cachedirComplete {
+		t.Errorf("the rank is recorded complete: %v", d)
 	}
 }
