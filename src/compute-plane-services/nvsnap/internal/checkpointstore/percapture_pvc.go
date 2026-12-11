@@ -702,7 +702,7 @@ func (b *PerCapturePVCBackend) createRWXPVC(ctx context.Context, ns, name, hash 
 	if getErr != nil {
 		return nil, fmt.Errorf("rwx PVC %s/%s exists but Get failed: %w", ns, name, getErr)
 	}
-	if why := b.foreignWriterPVC(existing, hash); why != "" {
+	if why := b.foreignWriterPVC(existing, hash, sizeBytes); why != "" {
 		return nil, fmt.Errorf("rwx PVC %s/%s exists but is not this capture's writer (%s); refusing to copy into it", ns, name, why)
 	}
 	return existing, nil
@@ -714,7 +714,7 @@ const writerHashAnnotation = "nvsnap.io/capture-hash"
 // foreignWriterPVC returns why pvc, found under the writer name of hash,
 // is not the writer PVC this backend makes for hash, or "". The name
 // alone proves nothing: the capture's namespace is its tenant's to write.
-func (b *PerCapturePVCBackend) foreignWriterPVC(pvc *corev1.PersistentVolumeClaim, hash string) string {
+func (b *PerCapturePVCBackend) foreignWriterPVC(pvc *corev1.PersistentVolumeClaim, hash string, sizeBytes int64) string {
 	switch {
 	case pvc.Labels["app.kubernetes.io/managed-by"] != "nvsnap" || pvc.Labels["nvsnap.io/role"] != "writer":
 		return "not labelled as an nvsnap writer"
