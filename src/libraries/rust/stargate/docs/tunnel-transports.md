@@ -75,9 +75,9 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
   of the Stargate connection, not the original pylon failure.
 - `stargate_reverse_tunnel_closes_total` counts installed reverse tunnels that
   closed by peer close or timeout while their registration held them. It does
-  not count a tunnel that Stargate closes itself: at shutdown, when it drops
-  the tunnel, or when the HTTP/3 layer of an `http3` tunnel closes it after a
-  protocol error from the pylon. Stargate still removes the pylon from routing
+  not count a tunnel that Stargate closes itself: at shutdown, or when the
+  HTTP/3 layer of an `http3` tunnel closes it after a protocol error from the
+  pylon. Stargate still removes the pylon from routing
   in that last case.
 
 ## Kubernetes

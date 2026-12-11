@@ -707,7 +707,8 @@ fn active_count_line(model: &str, count: usize) -> String {
 #[tokio::test]
 async fn reverse_tunnel_close_removes_instance_until_tunnel_reconnects() {
     // Removal must not wait for the next update or the registration idle timeout;
-    // Base keeps the route for the 10 s connect timeout or longer.
+    // without the removal at close, the route stays for the reverse connect
+    // timeout (10 s here) or longer.
     const REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
     // (label, update queued right after the close)
     for (label, update_at_close) in [("silent registration", false), ("update at close", true)] {
