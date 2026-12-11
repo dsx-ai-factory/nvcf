@@ -1219,6 +1219,37 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 				panic(fmt.Sprint(ok, err))
 			}
 		}, "u0/main", criuGroupStateVerifying},
+		{"pending session of this capture expired", old, func(b *abandonBed, key string) {
+			// The agent stopped after the session reset and before the
+			// members were deleted: they run on, nothing is admitted.
+			b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
+			defer func() { b.n.sessions.Now = nil }()
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+				panic(err)
+			}
+		}, "", criuGroupStateRestoreFailed},
+		{"restoring session of this capture expired", old, func(b *abandonBed, key string) {
+			// The restored pods and the session's move to restored were
+			// both unrecorded: the session stays restoring past its bound.
+			ctx := context.Background()
+			b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
+			defer func() { b.n.sessions.Now = nil }()
+			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestoring); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateRestoreFailed},
+		{"restoring session of this capture within its bound", old, func(b *abandonBed, key string) {
+			ctx := context.Background()
+			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestoring); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateVerifying},
 		{"too young to be orphaned", now.Add(-5 * time.Minute), nil, "", criuGroupStateVerifying},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
