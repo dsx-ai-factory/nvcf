@@ -749,7 +749,8 @@ rollback.
   process (its start time in `/proc/<pid>/stat` differs from the one
   recorded). Looking an import's exporter up works the same way in
   reverse: a process on this node that answers `whose` or `whosefab` with
-  `err busy` may be the exporter, so the import is not taken for another
+  `err busy`, or that is alive (not gone, not a zombie) and gives no
+  reply, may be the exporter, so the import is not taken for another
   node's memory; `quiesce` refuses it as `busy` (`err busy (a process on
   this node did not say whether it exported import of handle N)`).
   - Known limit: an importer on another node never contacts the exporter,

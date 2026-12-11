@@ -3631,13 +3631,18 @@ static int find_exporter(const char *req, int fd, unsigned long long *key, int *
         if (strncmp(p + 1, name, strlen(name)) || (p[1 + strlen(name)] != '\n' && p[1 + strlen(name)] != 0))
             continue;
         rep[0] = 0;  /* a failed request leaves it as it was */
-        if (request(pid, req, fd, rep, sizeof(rep), NULL) == 0 && !strncmp(rep, "ok ", 3)) {
+        int rq = request(pid, req, fd, rep, sizeof(rep), NULL);
+        char st = 0;
+        unsigned long long start;
+        if (rq == 0 && !strncmp(rep, "ok ", 3)) {
             char *end;
             *key = strtoull(rep + 3, &end, 10);
             *mc = !strcmp(end, " mc");
             found = pid;
-        } else if (busy && !strncmp(rep, "err busy", 8)) {
+        } else if (busy && rq == 0 && !strncmp(rep, "err busy", 8)) {
             *busy = 1;  /* not "not ours": it could not look */
+        } else if (busy && rq < 0 && proc_start(pid, &st, &start) != -1 && st != 'Z' && st != 'X') {
+            *busy = 1;  /* a live process that did not answer (or unreadable /proc): unsure, not "not ours" */
         }
     }
     fclose(fp);

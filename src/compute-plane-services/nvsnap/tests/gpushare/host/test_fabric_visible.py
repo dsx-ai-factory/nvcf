@@ -1040,6 +1040,39 @@ int main(int argc, char **argv)
         printf("remap=%s\n", rep);
         return 0;
     }
+    if (!strcmp(c, "silent_exporter")) {
+        /* Review of #3996: a live process on this node listens on a
+         * gpushare control socket but answers nothing (it accepts and
+         * closes). It may be the exporter: its silence is not "not ours",
+         * and on the fabric path the import must not pass as another
+         * node's memory. */
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]);
+            struct sockaddr_un a;
+            socklen_t len = sock_addr(getpid(), &a);
+            int l = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            if (l < 0 || bind(l, (struct sockaddr *)&a, len) || listen(l, 16)) _exit(1);
+            if (write(up[1], "1", 1) != 1) _exit(1);
+            for (;;) { int s = accept(l, NULL, NULL); if (s >= 0) close(s); }
+        }
+        close(up[1]);
+        char b;
+        if (read(up[0], &b, 1) != 1) return 4;
+        CUmemFabricHandle fh;
+        memset(&fh, 0x7e, sizeof(fh));
+        CUmemGenericAllocationHandle ih = 0;
+        if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) return 3;
+        printf("peer=%d\n", n_imps ? imps[0].peer : -1);
+        quiesce();
+        gate_open();
+        kill(k, SIGKILL);
+        waitpid(k, NULL, 0);
+        return 0;
+    }
     return 2;
 }
 """
@@ -1287,6 +1320,16 @@ class FabricVisible(unittest.TestCase):
     def test_ipc_open_whose_exporter_freed_it_fails_the_remap(self):
         out = self.probe("ipc_gone")
         self.assertTrue(out["remap"].startswith("err_import_of_id_77_from_pid_"), out)
+
+    def test_silent_live_possible_exporter_refuses(self):
+        # A live local process that gives no reply to "whosefab" is unsure,
+        # not "not ours": quiesce refuses (cold start), never passes the
+        # import as another node's memory.
+        out = self.probe("silent_exporter", fabric="1")
+        self.assertEqual(out["peer"], "0", out)
+        self.assertTrue(out["quiesce"].startswith("err busy (a process on this node did not say whether it exported "
+                                                  "import of handle"), out)
+        self.assertEqual(out["gates_closed"], "0", out)
 
     def test_live_request_logs_no_stale_reply(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "livelog"], capture_output=True, text=True, timeout=60)
