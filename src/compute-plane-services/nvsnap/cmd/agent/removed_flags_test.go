@@ -58,6 +58,10 @@ func TestMain_AcceptsRemovedFlags(t *testing.T) {
 		if code != 0 {
 			t.Errorf("%v: agent exited %d, want 0 (flag parsing):\n%s", args, code, out)
 		}
+		// -h printed the usage, so main reached flag.Parse (not an early return).
+		if !strings.Contains(string(out), "webhook-gpushare-ibv") {
+			t.Errorf("%v: no usage naming the removed flag; main did not parse the flags:\n%s", args, out)
+		}
 	}
 }
 

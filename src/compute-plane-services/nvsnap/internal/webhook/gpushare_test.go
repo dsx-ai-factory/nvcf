@@ -607,21 +607,25 @@ func TestGPUSharePatches_IBVEnvFrom(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name, prefix, annotation string
-		want                     bool
+		want                     string // the variable that carries the path, "" for none
 	}{
-		{"default, envFrom may set it", "", "", false},
-		{"default, envFrom prefix NCCL_", "NCCL_", "", false},
-		{"default, envFrom prefix cannot form it", "APP_", "", true},
-		{"annotated true, envFrom may set it", "", "true", true},
-		{"annotated false", "APP_", "false", false},
+		{"default, envFrom may set it", "", "", ""},
+		{"default, envFrom prefix NCCL_", "NCCL_", "", ""},
+		{"default, envFrom prefix cannot form it", "APP_", "", gpushareIBVLibEnv},
+		{"annotated true, envFrom may set it", "", "true", ncclIBVerbsLibEnv},
+		{"annotated false", "APP_", "false", ""},
 	} {
 		pod := withEnvFrom(tc.prefix)
 		if tc.annotation != "" {
 			pod.Annotations[GPUShareIBVAnnotation] = tc.annotation
 		}
 		got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
-		if e := ibvLibEnv(got.Spec.Containers[1]); (e != nil) != tc.want {
-			t.Errorf("%s: %+v, want set=%v", tc.name, e, tc.want)
+		e := ibvLibEnv(got.Spec.Containers[1])
+		if tc.want == "" && e != nil {
+			t.Errorf("%s: %s=%q, want none", tc.name, e.Name, e.Value)
+		}
+		if tc.want != "" && (e == nil || e.Name != tc.want || e.Value != GPUShareIBVLibPath) {
+			t.Errorf("%s: %+v, want %s=%s", tc.name, e, tc.want, GPUShareIBVLibPath)
 		}
 	}
 }
@@ -656,8 +660,8 @@ func TestGPUSharePatches_IBVNeedsTheBundle(t *testing.T) {
 	}
 	pod := other(m.bundleDir(m.BundleID))
 	got := applyPatches(t, pod, m.gpusharePatches(context.Background(), pod))
-	if e := ibvLibEnv(got.Spec.Containers[1]); e == nil || e.Value != GPUShareIBVLibPath {
-		t.Errorf("the current bundle at %s: %+v, want %s", nvsnapToolsMountPath, e, GPUShareIBVLibPath)
+	if e := ibvLibEnv(got.Spec.Containers[1]); e == nil || e.Name != gpushareIBVLibEnv || e.Value != GPUShareIBVLibPath {
+		t.Errorf("the current bundle at %s: %+v, want %s=%s", nvsnapToolsMountPath, e, gpushareIBVLibEnv, GPUShareIBVLibPath)
 	}
 	// A directory inside the current bundle is not its root.
 	for name, set := range map[string]func(*corev1.VolumeMount){

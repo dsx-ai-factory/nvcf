@@ -415,7 +415,7 @@ func ownIBVerbsLib(procBase string, pid int) string {
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	b, err := io.ReadAll(io.LimitReader(f, maxEnvironBytes))
 	if err != nil {
 		return ""
