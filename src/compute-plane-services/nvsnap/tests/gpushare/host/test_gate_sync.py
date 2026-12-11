@@ -1501,9 +1501,11 @@ class GateSync(unittest.TestCase):
     def test_changed_id_stays_while_another_mapping_of_the_allocation_remains(self):
         # Review: unmapping one of two mappings of a released allocation
         # deleted its export id, though B still maps it: quiesce no longer
-        # refused, and a peer asking for the id got NOT_FOUND.
+        # refused, and a peer asking for the id got NOT_FOUND. Nobody
+        # resolved the id and no fabric handle of it exists, so the kept
+        # id does not refuse (the mapping at B keeps the memory).
         out = self.probe("twomaps")
-        self.assertEqual((out.get("kept"), out.get("refused")), ("1", "1"), out)
+        self.assertEqual((out.get("kept"), out.get("refused")), ("1", "0"), out)
         self.assertEqual(out.get("left"), "0", out)  # gone with the last mapping
 
     def test_retain_across_unmap_and_remap_keeps_who_holds_the_handle(self):

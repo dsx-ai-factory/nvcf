@@ -360,6 +360,9 @@ struct imp {
      * not restorable as an import (see do_quiesce). Kept so that every
      * later "quiesce" refuses too, not only the one that found it. */
     int mc;
+    /* Not found, but a process on this node answered busy when asked: it
+     * may be the exporter, so the import is not taken for another node's. */
+    int unsure;
 };
 
 /* A mapping of an imported allocation. */
@@ -368,7 +371,6 @@ struct map {
     size_t size, offset;
     int imp;
     int ipc;  /* opened by w_ipc_open: we own the VA reservation */
-    int gone; /* exporter freed it before checkpoint: left unmapped */
     int down; /* unmapped by "release" */
     CUmemAccessDesc acc[MAX_ACC];
     int nacc;
@@ -411,7 +413,9 @@ struct xreg {
     /* The app unmapped it (va 0): the id is never moved to another mapping,
      * and is never exported again. It dies once the app lets go of changed,
      * the allocation's handle (xreg_dead), or cuMemCreate hands the value
-     * out again; until then every "quiesce" refuses (shared_refusal). */
+     * out again; until then "quiesce" refuses while a peer that resolved
+     * the id still maps it (xpeers), or a fabric handle of it exists
+     * (another node's importer cannot be asked; shared_refusal). */
     CUmemGenericAllocationHandle changed;
 };
 
@@ -572,19 +576,47 @@ static void rtn_new(CUmemGenericAllocationHandle h)
  * control socket (whose, whosefab, export, live): it may map the
  * allocation. Once the id dies here (dead), that process may hold the
  * last reference, and its "release" would lose the bytes, so "quiesce"
- * asks it ("maps") and refuses while it may still map it (xpeer_refusal).
- * An importer on another node never asks: see GPUSHARE.md, Requirements
- * and limits. (mu held for all.) */
-struct xpeer { unsigned long long id; int pid; int dead; };
+ * asks it ("maps") and refuses while it may still map it. So it does
+ * while the app holds the id's allocation unmapped (changed): the id is
+ * never exported again, so a peer that maps it could not import it again
+ * after a restore. start: the process's start time (/proc/PID/stat), so
+ * that another process given the pid later, or the peer exited and not
+ * yet reaped (it maps nothing), is not asked. An importer on another node
+ * never asks: see GPUSHARE.md, Requirements and limits. (mu held for all.) */
+struct xpeer { unsigned long long id; int pid; int dead; unsigned long long start; };
 VEC(struct xpeer, xpeers);
+
+/* pid's state letter and start time; -1 when it has no /proc entry (it
+ * is gone, reaped), -2 when the entry cannot be read for another reason.
+ * The state is the thread-group leader's: 'Z' with other threads still
+ * running (the main thread exited alone) is reported as 'R'. */
+static int proc_start(int pid, char *state, unsigned long long *start)
+{
+    int threads = 0;
+    char path[32], line[1024];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE *f = fopen(path, "re");
+    if (!f) return errno == ENOENT || errno == ESRCH ? -1 : -2;
+    int ok = fgets(line, sizeof(line), f) != NULL;
+    fclose(f);
+    char *p = ok ? strrchr(line, ')') : NULL;  /* the name may hold spaces and parentheses */
+    if (!p || sscanf(p + 1, " %c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %d %*d %llu",
+                     state, &threads, start) != 3)
+        return -2;
+    if (*state == 'Z' && threads > 1) *state = 'R';
+    return 0;
+}
 
 static void xpeer_add(unsigned long long id, int s)
 {
     struct ucred c;
     socklen_t l = sizeof(c);
+    char st;
+    unsigned long long start = 0;
     if (!id || getsockopt(s, SOL_SOCKET, SO_PEERCRED, &c, &l) != 0 || c.pid <= 0 || c.pid == getpid()) return;
     for (int i = 0; i < n_xpeers; i++) if (xpeers[i].id == id && xpeers[i].pid == c.pid) return;
-    PUSH(xpeers, ((struct xpeer){ id, c.pid, 0 }));
+    if (proc_start(c.pid, &st, &start) < 0) start = 0;  /* unknown: asked as before */
+    PUSH(xpeers, ((struct xpeer){ id, c.pid, 0, start }));
 }
 
 /* xregs[x] dies: its id is never live here again. */
@@ -1189,7 +1221,7 @@ static int imp_live(int i)
     return 0;
 }
 
-static int find_exporter(const char *req, int fd, unsigned long long *key, int *mc);
+static int find_exporter(const char *req, int fd, unsigned long long *key, int *mc, int *busy);
 
 /* Look up the exporter of an import made before the exporter registered it
  * (mu held: the peers' replies do not need it, and the tool asks one
@@ -1201,9 +1233,9 @@ static void resolve_import(struct imp *im)
     if (im->fab) {
         char req[16 + 2 * sizeof(im->fh.data)] = "whosefab ";
         hex_encode(im->fh.data, sizeof(im->fh.data), req + 9);
-        im->peer = find_exporter(req, -1, &key, &mc);
+        im->peer = find_exporter(req, -1, &key, &mc, &im->unsure);
     } else if (im->ufd) {
-        im->peer = find_exporter("whose", im->ufd, &key, &mc);
+        im->peer = find_exporter("whose", im->ufd, &key, &mc, &im->unsure);
     }
     if (!im->peer) return;
     im->key = key;
@@ -1218,7 +1250,7 @@ static void resolve_mc(struct mcobj *m)
 {
     unsigned long long key = 0;
     int mc = 0;
-    m->peer = find_exporter("whose", m->ufd, &key, &mc);
+    m->peer = find_exporter("whose", m->ufd, &key, &mc, NULL);
     if (!m->peer) return;
     m->key = key;
     close(m->ufd);
@@ -1291,7 +1323,7 @@ static int scan_shared(const char *phase, int own, int log, size_t *bytes)
     uint64_t h;
     for (int j = 0; j < n_maps; j++) {
         const struct map *m = &maps[j];
-        if (m->down || m->gone) continue;
+        if (m->down) continue;
         const struct imp *im = &imps[m->imp];
         if (dev_hash(m->va, m->size, &h) < 0) { logf_("verify %s imp va=%#llx: unreadable", phase, (unsigned long long)m->va); continue; }
         nr++, *bytes += m->size;
@@ -1301,7 +1333,8 @@ static int scan_shared(const char *phase, int own, int log, size_t *bytes)
     }
     for (int j = 0; own && j < n_lmaps; j++) {
         const struct lmap *l = &lmaps[j];
-        unsigned long long fh = 0, id = xreg_id(l->va, l->h);
+        unsigned long long fh = 0, id = 0;
+        for (int x = 0; !id && x < n_xregs; x++) if (xregs[x].va == l->va) id = xregs[x].id;  /* never registers */
         for (int k = 0; k < n_fexps; k++) if (fexps[k].h == l->h) fh = fh_prefix(&fexps[k].fh);
         if (!id && !fh) continue;  /* not shared */
         if (dev_hash(l->va, l->size, &h) < 0) { logf_("verify %s own va=%#llx: unreadable", phase, (unsigned long long)l->va); continue; }
@@ -1657,10 +1690,16 @@ static void shared_refusal(char *reply, size_t n)
     int remote_ok = fabric_path();
     /* Not asked of the driver: a handle the app may have freed is never
      * passed to it (see export_id). */
+    /* Unmapped while the app holds it (changed): the driver's checkpoint
+     * keeps the memory, but the id is never exported again. A local
+     * importer is asked at "quiesce" (xpeers); one on another node, of a
+     * fabric handle of it, cannot be, so that refuses here. */
     for (int x = 0; !reply[0] && x < n_xregs; x++)
-        if (xregs[x].changed)
-            snprintf(reply, n, "err shared allocation (id %llu) was unmapped while still referenced: it cannot be "
-                     "saved or exported again (cold start)", xregs[x].id);
+        for (int k = 0; xregs[x].changed && !reply[0] && k < n_fexps; k++)
+            if (fexps[k].id == xregs[x].id)
+                snprintf(reply, n, "err shared allocation (id %llu) was unmapped while still referenced: a fabric "
+                         "handle of it may be mapped on another node, which cannot be asked, and it cannot be "
+                         "exported again (cold start)", xregs[x].id);
     for (int k = 0; !reply[0] && k < n_lmaps; k++) {
         const struct rtn *t = rtn_of(lmaps[k].h);
         CUmemGenericAllocationHandle rh = 0;
@@ -1690,6 +1729,9 @@ static void shared_refusal(char *reply, size_t n)
         else if (imps[i].peer == getpid() && !imps[i].mc && !id_live(imps[i].key))
             snprintf(reply, n, "err import of handle %llu: this process's export (id %llu) was freed or unmapped",
                      (unsigned long long)imps[i].app_h, imps[i].key);
+        else if (!imps[i].peer && imps[i].unsure)
+            snprintf(reply, n, "err busy (a process on this node did not say whether it exported import of handle "
+                     "%llu)", (unsigned long long)imps[i].app_h);
         else if (!imps[i].peer && !(imps[i].fab && remote_ok))
             snprintf(reply, n, imps[i].fab ? "err fabric handle import of handle %llu has no exporter on this node "
                      "(memory of another node), and without NVSNAP_GPUSHARE_FABRIC=1 (the fabric path) no session "
@@ -1803,20 +1845,34 @@ static void do_quiesce(char *reply, size_t n)
      * quiesced earlier (the one whose release would drop the last copy)
      * answers at once. Refused before any rank releases. */
     for (int i = n_xpeers - 1; !reply[0] && i >= 0; i--) {
-        char req[64], rep[32] = "";
-        if (!xpeers[i].dead) continue;
+        char req[64], rep[32] = "", st = 0;
+        unsigned long long start = 0;
+        int changed = 0;
+        for (int x = 0; x < n_xregs; x++) changed |= xregs[x].id == xpeers[i].id && xregs[x].changed;
+        if (!xpeers[i].dead && !changed) continue;
+        /* Gone, exited (a zombie maps nothing), or the pid is another
+         * process's now: it maps nothing of ours. */
+        int ps = proc_start(xpeers[i].pid, &st, &start);
+        if (ps == -1 || (ps == 0 && (st == 'Z' || st == 'X' || (xpeers[i].start && start != xpeers[i].start)))) {
+            DEL(xpeers, i);
+            continue;
+        }
         snprintf(req, sizeof(req), "maps %d %llu", (int)getpid(), xpeers[i].id);
         int r = request(xpeers[i].pid, req, -1, rep, sizeof(rep), NULL);
         if ((r == 0 && !strcmp(rep, "no")) || (r < 0 && kill(xpeers[i].pid, 0) < 0 && errno == ESRCH)) {
             DEL(xpeers, i);
             continue;
         }
-        if (r == 0 && !strcmp(rep, "yes"))
+        if (r == 0 && !strcmp(rep, "yes") && !xpeers[i].dead)
+            snprintf(reply, n, "err shared allocation (id %llu) was unmapped while still referenced and pid %d still "
+                     "maps it: it cannot be exported to it again (cold start)", xpeers[i].id, xpeers[i].pid);
+        else if (r == 0 && !strcmp(rep, "yes"))
             snprintf(reply, n, "err export id %llu was freed by this process while pid %d still maps it: its bytes "
                      "would be lost at release", xpeers[i].id, xpeers[i].pid);
         else
-            snprintf(reply, n, "err busy (export id %llu was freed by this process; pid %d, which may still map it, "
-                     "answers \"%.20s\")", xpeers[i].id, xpeers[i].pid, rep[0] ? rep : "no reply");
+            snprintf(reply, n, "err busy (export id %llu was %s by this process; pid %d, which may still map it, "
+                     "answers \"%.20s\")", xpeers[i].id, xpeers[i].dead ? "freed" : "unmapped", xpeers[i].pid,
+                     rep[0] ? rep : "no reply");
     }
     for (int i = 0; !reply[0] && i < n_mcbinds; i++) {
         struct mcbind *b = &mcbinds[i];
@@ -2025,7 +2081,7 @@ static void do_release(char *reply, size_t n, const char *args)
     int dev = push_any_ctx();
     int nm = 0, nmc = 0;
     for (int i = 0; r == CUDA_SUCCESS && i < n_maps; i++)
-        if (!maps[i].gone && !maps[i].down) {
+        if (!maps[i].down) {
             what = "unmap import";
             if ((r = REAL(r_unmap, "cuMemUnmap")(maps[i].va, maps[i].size)) == CUDA_SUCCESS) maps[i].down = 1;
             nm++;
@@ -2363,7 +2419,7 @@ static CUresult remote_fetch(CUmemFabricHandle *fh, CUmemGenericAllocationHandle
 static void do_remap(char *reply, size_t n, const char *fabmap_path)
 {
     char rep[256] = "no reply";
-    int nm = 0, ngone = 0, nh = 0;
+    int nm = 0, nh = 0;
     size_t hb = 0;
     CUresult r = CUDA_SUCCESS;
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
@@ -2409,32 +2465,19 @@ static void do_remap(char *reply, size_t n, const char *fabmap_path)
                          : remote_fetch(&im->fh, &h, rep, sizeof(rep));
         *(im->peer > 0 ? &tl : &tr) += secs() - t;
         t = secs();
-        int ipc = 0;  /* mapped, and only by CUDA IPC opens (w_ipc_open) */
-        for (int j = 0; j < n_maps; j++)
-            if (maps[j].imp == i) ipc = ipc >= 0 && maps[j].ipc ? 1 : -1;
-        ipc = ipc > 0;
-        if (r != CUDA_SUCCESS && !strncmp(rep, "err gone", 8) && !ipc) {
-            /* A cuMem import (fd or fabric handle) holds its own reference:
-             * the memory outlived the exporter's last mapping and handle
-             * and was live, readable, when "release" dropped it here. The
-             * exporter saved nothing for it, so nothing can give it back.
-             * Refuse: a restore that answered "ok" would leave the app's
-             * mapping empty (13th review). The restore fails and the pod
-             * starts cold. */
+        if (r != CUDA_SUCCESS && !strncmp(rep, "err gone", 8)) {
+            /* An import (an fd or fabric handle, or a CUDA IPC open, which
+             * is one) holds its own reference: the memory outlived the
+             * exporter's last mapping and handle and was live, readable,
+             * when "release" dropped it here. The exporter saved nothing
+             * for it, so nothing can give it back. Refuse: a restore that
+             * answered "ok" would leave the app's mapping empty (13th
+             * review). "quiesce" refuses this on this node first (the
+             * exporter's "maps", the importer's "live"); the restore fails
+             * and the pod starts cold. */
             snprintf(reply, n, "err import of id %llu from pid %d: its exporter freed its last reference while this "
                      "process still held or mapped it; the memory cannot be given back", im->key, im->peer);
             goto out;
-        }
-        if (r != CUDA_SUCCESS && !strncmp(rep, "err gone", 8)) {
-            /* A CUDA IPC open whose exporter freed the memory: undefined
-             * after the exporter's cuMemFree, as CUDA documents. Keep the
-             * VA reserved and unmapped. */
-            for (int j = 0; j < n_maps; j++)
-                if (maps[j].imp == i) { maps[j].gone = 1; maps[j].down = 0; ngone++; }
-            im->released = 0;
-            im->app_released = 1;
-            r = CUDA_SUCCESS;
-            continue;
         }
         if (r != CUDA_SUCCESS && strncmp(rep, "ok", 2)) {
             snprintf(reply, n, "err export of id %llu from pid %d: %.160s", im->key, im->peer, rep);
@@ -2468,7 +2511,7 @@ static void do_remap(char *reply, size_t n, const char *fabmap_path)
      * it: the handle is still held, map it again. */
     for (int j = 0; r == CUDA_SUCCESS && j < n_maps; j++) {
         struct map *m = &maps[j];
-        if (!m->down || m->gone || imps[m->imp].released) continue;
+        if (!m->down || imps[m->imp].released) continue;
         r = REAL(r_map, "cuMemMap")(m->va, m->size, m->offset, imps[m->imp].cur_h, 0);
         if (r == CUDA_SUCCESS && m->nacc) r = REAL(r_set_access, "cuMemSetAccess")(m->va, m->size, m->acc, m->nacc);
         if (r != CUDA_SUCCESS) {
@@ -2513,9 +2556,9 @@ static void do_remap(char *reply, size_t n, const char *fabmap_path)
         m->own = m->app_released;
     }
     tmc = secs() - t;
-    snprintf(reply, n, "ok remapped %d mapping(s), %d freed by their exporter, %d multicast object(s), "
+    snprintf(reply, n, "ok remapped %d mapping(s), %d multicast object(s), "
              "%d host buffer(s) in %.2fs: host register %.2fs (%zu MiB; prefault %.1fs, waited %.1fs), "
-             "import %.2fs here + %.2fs remote, map %.2fs, multicast %.2fs", nm, ngone, nmc, nh, secs() - t0, th,
+             "import %.2fs here + %.2fs remote, map %.2fs, multicast %.2fs", nm, nmc, nh, secs() - t0, th,
              hb >> 20, tpr, tpf, tl, tr, tm, tmc);
     if (ibv_devices() > 0 && ibv.connect(fabmap_path, rep, sizeof(rep)) < 0)
         snprintf(reply, n, "%.*s", (int)n - 1, rep);
@@ -3568,10 +3611,11 @@ static void start_ctl(void)
  * (req "whosefab <hex>") a fabric handle. Only processes on this node are
  * asked: memory shared across nodes (multi-node NVLink) is not tracked, so
  * its checkpoint is refused. */
-static int find_exporter(const char *req, int fd, unsigned long long *key, int *mc)
+static int find_exporter(const char *req, int fd, unsigned long long *key, int *mc, int *busy)
 {
     char line[512], rep[64], name[64];
     int me = getpid(), found = 0;
+    if (busy) *busy = 0;
     FILE *fp = fopen("/proc/net/unix", "r");
     if (!fp) return 0;
     while (!found && fgets(line, sizeof(line), fp)) {
@@ -3586,14 +3630,18 @@ static int find_exporter(const char *req, int fd, unsigned long long *key, int *
         snprintf(name, sizeof(name), GPUSHARE_SOCK_FMT, pid);
         if (strncmp(p + 1, name, strlen(name)) || (p[1 + strlen(name)] != '\n' && p[1 + strlen(name)] != 0))
             continue;
+        rep[0] = 0;  /* a failed request leaves it as it was */
         if (request(pid, req, fd, rep, sizeof(rep), NULL) == 0 && !strncmp(rep, "ok ", 3)) {
             char *end;
             *key = strtoull(rep + 3, &end, 10);
             *mc = !strcmp(end, " mc");
             found = pid;
+        } else if (busy && !strncmp(rep, "err busy", 8)) {
+            *busy = 1;  /* not "not ours": it could not look */
         }
     }
     fclose(fp);
+    if (found && busy) *busy = 0;
     return found;
 }
 
@@ -3990,19 +4038,19 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     if (r != CUDA_SUCCESS || (type != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR && !fab)) return r;
     start_ctl();
     unsigned long long key = 0;
-    int mc = 0, peer = self_export(os, fab, &key, &mc);
+    int mc = 0, busy = 0, peer = self_export(os, fab, &key, &mc);
     if (peer) {
         /* our own export (NCCL probes IMEX this way) */
     } else if (fab) {
         char req[16 + 2 * sizeof(((CUmemFabricHandle *)0)->data)] = "whosefab ";
         hex_encode(((CUmemFabricHandle *)os)->data, sizeof(((CUmemFabricHandle *)os)->data), req + 9);
-        peer = find_exporter(req, -1, &key, &mc);
+        peer = find_exporter(req, -1, &key, &mc, &busy);
         if (getenv("NVSNAP_GPUSHARE_DEBUG")) logf_("fabric import h=%llu peer=%d %.32s", (unsigned long long)*h, peer, req + 9);
     } else {
-        peer = find_exporter("whose", (int)(uintptr_t)os, &key, &mc);
+        peer = find_exporter("whose", (int)(uintptr_t)os, &key, &mc, &busy);
     }
     /* Not found: looked up again at "quiesce" (see struct imp). */
-    struct imp im = { .app_h = *h, .cur_h = *h, .peer = peer, .key = key, .fab = fab };
+    struct imp im = { .app_h = *h, .cur_h = *h, .peer = peer, .key = key, .fab = fab, .unsure = busy };
     if (!peer && fab) im.fh = *(CUmemFabricHandle *)os;
     if (!peer && !fab) im.ufd = fcntl((int)(uintptr_t)os, F_DUPFD_CLOEXEC, 3);
     if (im.ufd < 0) im.ufd = 0;
@@ -5136,15 +5184,10 @@ release:
 static CUresult w_ipc_close(CUdeviceptr va)
 {
     size_t size = 0;
-    int gone = 0;
     pthread_mutex_lock(&mu);
     for (int i = n_maps - 1; i >= 0; i--)
-        if (maps[i].ipc && maps[i].va == va) {
-            size = maps[i].size;
-            if ((gone = maps[i].gone)) DEL(maps, i);
-        }
+        if (maps[i].ipc && maps[i].va == va) size = maps[i].size;
     pthread_mutex_unlock(&mu);
-    if (gone) return CU(cuMemAddressFree, va, size);
     if (!size) {
         CUresult r = REAL(r_ipc_close, "cuIpcCloseMemHandle")(va);
         if (r == CUDA_SUCCESS) __atomic_sub_fetch(&n_legacy, 1, __ATOMIC_SEQ_CST);
@@ -5420,7 +5463,7 @@ static CUresult peer_access(CUcontext peer, int on)
             r = REAL(r_set_access, "cuMemSetAccess")(vallocs[i].va, vallocs[i].size, &a, 1);
     for (int i = 0; r == CUDA_SUCCESS && i < n_maps; i++) {
         struct map *m = &maps[i];
-        if (!m->ipc || m->gone || m->acc[0].location.id != owner) continue;
+        if (!m->ipc || m->acc[0].location.id != owner) continue;
         acc_merge(m, &a, 1);
         if (!imps[m->imp].released) r = REAL(r_set_access, "cuMemSetAccess")(m->va, m->size, &a, 1);
     }

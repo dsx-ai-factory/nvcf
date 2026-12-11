@@ -707,14 +707,20 @@ rollback.
   cannot be exported again at load: mapped at 2 addresses`). Both checks
   are in `shared_refusal` in `gpushare.c`. An export's id names the allocation mapped at an address
   and is never moved to another address or allocation (`shared_refusal` in
-  `gpushare.c`): an exported mapping the app unmaps refuses every later
-  `quiesce` (`err shared allocation (id N) was unmapped while still
-  referenced`) until the app releases that allocation, which retires the
-  id; the workload then runs on untouched (cold start). A retain of it
-  whose release could not be paired (`struct rtn`, unproven) keeps the id
-  until `cuMemCreate` (the app's, or one `load` makes, `rtn_new`) hands out
-  that handle value again: until then every
-  `quiesce` refuses, possibly for the life of the process. Each `quiesce`
+  `gpushare.c`): an exported mapping the app unmaps while it still holds
+  the allocation is never exported again. The driver's checkpoint keeps
+  the held memory, so `quiesce` refuses only when that matters: when a
+  process on this node that resolved the id still maps it (asked `maps`,
+  as below: `err shared allocation (id N) was unmapped while still
+  referenced and pid P still maps it`), or when a fabric handle of it
+  exists, whose importers on other nodes cannot be asked (`err shared
+  allocation (id N) was unmapped while still referenced: a fabric handle
+  of it may be mapped on another node`). With no importer, or every one
+  answering `no`, `quiesce` passes. The workload of a refused one runs on
+  untouched (cold start). The id retires when the app releases that
+  allocation; a retain of it whose release could not be paired (`struct
+  rtn`, unproven) keeps it until `cuMemCreate` (the app's, or one `load`
+  makes, `rtn_new`) hands out that handle value again. Each `quiesce`
   also refuses a shared mapping whose allocation the driver does not
   report at its address, and an allocation the app retained with
   `cuMemRetainAllocationHandle` and has not released (`struct rtn`; a
@@ -737,8 +743,15 @@ rollback.
   quiesce one at a time, so one that quiesced earlier answers at once. A
   `yes` refuses (`err export id N was freed by this process while pid P
   still maps it`), before any rank releases, and the rollback leaves this
-  import as it was. Any other answer but `no` refuses as `busy`. A `no`,
-  or a process that exited, clears the record.
+  import as it was. Any other answer but `no` refuses as `busy`. A `no`
+  clears the record, and so does a process that is gone, exited but not
+  yet reaped (a zombie maps nothing), or whose pid now names another
+  process (its start time in `/proc/<pid>/stat` differs from the one
+  recorded). Looking an import's exporter up works the same way in
+  reverse: a process on this node that answers `whose` or `whosefab` with
+  `err busy` may be the exporter, so the import is not taken for another
+  node's memory; `quiesce` refuses it as `busy` (`err busy (a process on
+  this node did not say whether it exported import of handle N)`).
   - Known limit: an importer on another node never contacts the exporter,
     so a late free under a cross-node import cannot be seen at `quiesce`.
     The backstop is `remap`, which refuses (`err import of id N from pid
@@ -746,9 +759,10 @@ rollback.
     mapped it`). The restore fails and ends in a cold start; it never
     answers `ok` with the mapping left empty or wrong. Refusing every
     freed fabric export instead would break NCCL's IMEX probe (it exports
-    a fabric handle, then frees it) on every multi-node job. Only a CUDA IPC open
-  (`cuIpcOpenMemHandle`) of freed memory is left reserved and unmapped,
-  as CUDA leaves it undefined. `load` replaces only memory that a
+    a fabric handle, then frees it) on every multi-node job. A CUDA IPC
+  open (`cuIpcOpenMemHandle`) is an import too: its exporter's late free
+  refuses at `quiesce` as above, and `remap` refuses it with the same
+  error rather than leave it reserved and unmapped. `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
   After a `release` that refused or failed, the tool's rollback `load`
   re-creates only what that `release` saved and freed. When exporting

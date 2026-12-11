@@ -602,9 +602,9 @@ int main(int argc, char **argv)
         printf("load=%s\n", rep);
         do_remap(rep, sizeof(rep), NULL);
         printf("remap=%s\n", rep);
-        int gone = 0, down = 0;
-        for (int j = 0; j < n_maps; j++) gone += maps[j].gone, down += maps[j].down;
-        printf("import_maps=%d gone=%d down=%d sentinel=%d\n", n_maps, gone, down, stub_imp_read(0x50000000) == 0x5a);
+        int down = 0;
+        for (int j = 0; j < n_maps; j++) down += maps[j].down;
+        printf("import_maps=%d down=%d sentinel=%d\n", n_maps, down, stub_imp_read(0x50000000) == 0x5a);
         return 0;
     }
     if (!strcmp(c, "coherent") || !strcmp(c, "reuse")) {
@@ -639,9 +639,7 @@ int main(int argc, char **argv)
             printf("remap%d=%d\n", cycle, !strncmp(rep, "ok", 2));
             gate_open();
         }
-        int gone = 0;
-        for (int j = 0; j < n_maps; j++) gone += maps[j].gone;
-        printf("gone=%d a=%d b=%d", gone, stub_imp_read(0x50000000), two ? stub_imp_read(0x58000000) : -1);
+        printf("a=%d b=%d", stub_imp_read(0x50000000), two ? stub_imp_read(0x58000000) : -1);
         unsigned char v[4] = { 0x77, 0x77, 0x77, 0x77 };
         if (w_map(0x60000000, SZ, 0, h, 0) != CUDA_SUCCESS || cuMemcpyHtoD_v2(0x60000000, v, sizeof(v))) exit(3);
         printf(" after_write=%d b_after=%d\n", stub_imp_read(0x50000000), two ? stub_imp_read(0x58000000) : -1);
@@ -902,6 +900,146 @@ int main(int argc, char **argv)
         untouched(1);
         return 0;
     }
+    if (!strcmp(c, "changed_alone") || !strcmp(c, "changed_peer") || !strcmp(c, "changed_peer_no")) {
+        /* Review of #3996 (P2): an export (an fd, id 1) the app unmapped
+         * but still holds. "changed_alone": no process ever asked for
+         * it; "changed_peer": a peer resolved it ("live") and still maps
+         * its import; "changed_peer_no": a peer resolved it and maps
+         * nothing of it now. Only the peer that maps it refuses: the
+         * driver's checkpoint keeps memory the app holds unmapped. */
+        int peer = strcmp(c, "changed_alone") != 0, maps_it = !strcmp(c, "changed_peer");
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(0x10000000, 0);  /* exported as an fd */
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        int up[2];
+        pid_t k = 0;
+        if (pipe(up)) return 3;
+        if (peer && (k = fork()) < 0) return 3;
+        if (peer && !k) {
+            close(up[0]);
+            start_ctl();
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = 0;
+            if (maps_it) {
+                PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = id, .app_released = 1 }));
+                PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0 }));
+            }
+            pthread_mutex_unlock(&mu);
+            char rep[64] = "";
+            snprintf(rep, sizeof(rep), "live %llu", id);
+            char r2[64] = "";
+            int ok = request(getppid(), rep, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
+            if (write(up[1], ok ? "1" : "0", 1) != 1) _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]);
+        char b = '1';
+        if (peer && read(up[0], &b, 1) != 1) return 4;
+        if (w_unmap(0x10000000, SZ)) return 3;  /* the app keeps h */
+        int changed = 0;
+        for (int x = 0; x < n_xregs; x++) changed += xregs[x].changed == h;
+        printf("resolved=%c changed=%d peer=%d\n", b, changed, (int)k);
+        quiesce();
+        gate_open();
+        printf("xpeers_left=%d\n", n_xpeers);
+        if (k) { kill(k, SIGKILL); waitpid(k, NULL, 0); }
+        return 0;
+    }
+    if (!strcmp(c, "zombie_peer")) {
+        /* Review of #3996 (P3): a peer that resolved our export and then
+         * exited, not yet reaped (a zombie: it maps nothing), must not
+         * leave every later quiesce busy. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(0x10000000, 0);
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            char rq[64], r2[64] = "";
+            snprintf(rq, sizeof(rq), "live %llu", id);
+            _exit(request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok") ? 0 : 1);
+        }
+        char path[64], st = 0;
+        snprintf(path, sizeof(path), "/proc/%d/stat", (int)k);
+        for (int i = 0; i < 1000 && st != 'Z'; i++) {
+            FILE *f = fopen(path, "r");
+            char line[512] = "";
+            if (f) { if (!fgets(line, sizeof(line), f)) line[0] = 0; fclose(f); }
+            char *q = strrchr(line, ')');
+            st = q && q[1] ? q[2] : 0;
+            if (st != 'Z') usleep(10000);
+        }
+        printf("zombie=%d recorded=%d\n", st == 'Z', n_xpeers);
+        if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;  /* freed: the id dies */
+        quiesce();
+        gate_open();
+        printf("xpeers_left=%d\n", n_xpeers);
+        waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "busy_exporter")) {
+        /* Review of #3996 (P2): another process on this node is asked
+         * whether it exported a fabric handle and answers "err busy" (its
+         * state lock is held). Its answer is not "not ours": the import
+         * must not be taken for memory of another node. */
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]);
+            start_ctl();
+            pthread_mutex_lock(&mu);  /* held: its control thread answers "err busy" */
+            if (write(up[1], "1", 1) != 1) _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]);
+        char b;
+        if (read(up[0], &b, 1) != 1) return 4;
+        CUmemFabricHandle fh;
+        memset(&fh, 0x7e, sizeof(fh));
+        CUmemGenericAllocationHandle ih = 0;
+        if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) return 3;
+        printf("peer=%d\n", n_imps ? imps[0].peer : -1);
+        quiesce();
+        gate_open();
+        kill(k, SIGKILL);
+        waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "verify_noreg")) {
+        /* Review of #3996 (P3): NVSNAP_GPUSHARE_VERIFY=1 logs shared
+         * allocations at quiesce; it must not register an allocation
+         * nobody exported (a record with h set, which every check skips). */
+        alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        quiesce();
+        gate_open();
+        printf("xregs=%d\n", n_xregs);
+        return 0;
+    }
+    if (!strcmp(c, "ipc_gone")) {
+        /* Review of #3996 (P3): a CUDA IPC open (w_ipc_open) released at
+         * "release" whose exporter answers "err gone" at "remap". Quiesce
+         * refuses that case first (the exporter's "maps", the importer's
+         * "live"); a remap that meets it anyway must fail, never leave
+         * the mapping reserved and empty and answer ok. */
+        pthread_mutex_lock(&mu);
+        PUSH(imps, ((struct imp){ .app_h = 300, .cur_h = 300, .peer = getpid(), .key = 77, .app_released = 1,
+                                  .released = 1 }));
+        PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .ipc = 1, .down = 1 }));
+        pthread_mutex_unlock(&mu);
+        char rep[512];
+        do_remap(rep, sizeof(rep), NULL);
+        for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+        printf("remap=%s\n", rep);
+        return 0;
+    }
     return 2;
 }
 """
@@ -1096,6 +1234,60 @@ class FabricVisible(unittest.TestCase):
                          "a changed export was reported gone: a rollback would leave its import unmapped: %s" % out)
         self.assertEqual(out["refetch_export_err"], "1", out)
 
+    def test_changed_export_nobody_asked_for_quiesces(self):
+        # Review (P2): an fd export the app unmapped but still holds, which
+        # no process ever resolved, refused every quiesce for as long as
+        # the app held it. The driver's checkpoint keeps the memory.
+        out = self.probe("changed_alone")
+        self.assertEqual(out["changed"], "1", out)
+        self.assertEqual((out["quiesce"], out["gates_closed"]), ("ok quiesced", "1"), out)
+
+    def test_changed_export_a_peer_no_longer_maps_quiesces(self):
+        out = self.probe("changed_peer_no")
+        self.assertEqual((out["resolved"], out["changed"]), ("1", "1"), out)
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual(out["xpeers_left"], "0", out)
+
+    def test_changed_export_a_peer_still_maps_refuses(self):
+        out = self.probe("changed_peer")
+        self.assertEqual((out["resolved"], out["changed"]), ("1", "1"), out)
+        self.assertEqual(out["quiesce"], "err shared allocation (id 1) was unmapped while still referenced and pid %s "
+                         "still maps it: it cannot be exported to it again (cold start)" % out["peer"], out)
+        self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_changed_fabric_export_refuses_for_importers_on_other_nodes(self):
+        # A fabric export may be mapped on another node, which never asks.
+        out = self.probe("unmapped")
+        self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) was unmapped while still referenced: "
+                                                  "a fabric handle of it may be mapped on another node"), out)
+
+    def test_zombie_importer_does_not_keep_quiesce_busy(self):
+        # Review (P3): an exited, unreaped peer was asked "maps", got no
+        # reply, and was not ESRCH: every quiesce answered busy.
+        out = self.probe("zombie_peer")
+        self.assertEqual((out["zombie"], out["recorded"]), ("1", "1"), out)
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual(out["xpeers_left"], "0", out)
+
+    def test_busy_answer_from_a_possible_exporter_refuses(self):
+        # Review (P2): a local process that answered "err busy" to
+        # "whosefab" was read as "not ours", and on the fabric path the
+        # import passed as memory of another node.
+        out = self.probe("busy_exporter", fabric="1")
+        self.assertEqual(out["peer"], "0", out)
+        self.assertTrue(out["quiesce"].startswith("err busy (a process on this node did not say whether it exported "
+                                                  "import of handle"), out)
+        self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_verify_mode_registers_no_allocation(self):
+        out = self.probe("verify_noreg", stub_env={"NVSNAP_GPUSHARE_VERIFY": "1"})
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual(out["xregs"], "0", out)
+
+    def test_ipc_open_whose_exporter_freed_it_fails_the_remap(self):
+        out = self.probe("ipc_gone")
+        self.assertTrue(out["remap"].startswith("err_import_of_id_77_from_pid_"), out)
+
     def test_live_request_logs_no_stale_reply(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "livelog"], capture_output=True, text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1112,7 +1304,7 @@ class FabricVisible(unittest.TestCase):
         # stale data (tenth pass).
         out = self.probe("coherent")
         self.assertEqual((out["quiesce"], out["release0"], out["load0"], out["remap0"]), ("ok quiesced", "1", "1", "1"), out)
-        self.assertEqual((out["gone"], out["a"]), ("0", str(0x5a)), out)
+        self.assertEqual(out["a"], str(0x5a), out)
         self.assertEqual(out["after_write"], str(0x77), "the app's handle and its import name different memory: %s" % out)
 
     def test_handle_values_reused_across_two_checkpoints(self):
@@ -1125,7 +1317,7 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["quiesces"], ["ok quiesced", "ok quiesced"], out)
         for c in "01":
             self.assertEqual((out["release" + c], out["load" + c], out["remap" + c]), ("1", "1", "1"), out)
-        self.assertEqual((out["gone"], out["a"], out["b"]), ("0", str(0x5a), str(0x6b)), out)
+        self.assertEqual((out["a"], out["b"]), (str(0x5a), str(0x6b)), out)
         self.assertEqual((out["after_write"], out["b_after"]), (str(0x77), str(0x6b)), out)
 
     def test_exporters_last_reference_released_under_its_import_refuses(self):
