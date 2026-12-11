@@ -305,16 +305,18 @@ or undoes it:
 - pods frozen for a capture (thawed);
 - a dump that stopped a pod. The record alone proves nothing (a capture
   whose end could not be written, on a full disk, leaves it too). The pod
-  is deleted, for its controller to replace, only when the record was
-  written in this boot by an earlier run of the agent, says capturing on
-  every copy, and the pod's containers read not ready (its
-  `ContainersReady` condition is False: their own readiness probes fail;
-  readiness gates do not count), or when the agent had marked it for
-  disposal. That reading decides alone: a pod whose containers fail their
-  probes for another reason at that moment is deleted too. A pod whose
-  containers stay ready through their readiness probe window, or that has
-  no readiness probe, is left and logged; any other record leaves the
-  pod; a copy that cannot be read or listed holds the decision;
+  is deleted, for its controller to replace, only when every readable
+  copy of its record was written in this boot by an earlier run of the
+  agent and says capturing or dispose, and then either a copy says
+  dispose (the agent had found a restored placeholder serving nothing) or
+  the pod's `ContainersReady` condition is False. That condition decides
+  alone: it is False whenever a container is not ready, for a failed
+  readiness probe or any other reason, with or without a probe. A pod
+  whose containers read ready is left, and logged: once their readiness
+  probe window has passed, or at once when no container has a readiness
+  probe. A record from an earlier boot, one that says done or pending, or
+  an older agent's, leaves the pod; a copy that cannot be read or listed
+  holds the decision, and the pod is left meanwhile;
 - what it restored into each pod (a placeholder whose engine died is disposed of).
 
 The records are kept in `/run/nvsnap` on the host, outside every data root.
