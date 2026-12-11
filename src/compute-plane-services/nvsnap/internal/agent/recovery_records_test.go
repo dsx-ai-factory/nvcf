@@ -4,9 +4,12 @@
 package agent
 
 import (
+	"encoding/json"
 	"os"
 
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 
@@ -179,5 +182,99 @@ func TestRecoveryLeavesRecordsBeingWritten(t *testing.T) {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("a record being written was removed: %s", p)
 		}
+	}
+}
+
+// Twelfth pass: recovery deletes a pod only on proof of an interrupted
+// capture of that pod. A capture that starts while recovery runs (its
+// marker written into a mirror recovery has not read yet) is in flight,
+// not interrupted: its pod survives.
+func TestRecoverySparesACaptureStartedDuringIt(t *testing.T) {
+	state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+	a := &Agent{config: Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}}
+	live := captureMarker{Namespace: "ns", Pod: "live", UID: markerUID}
+	cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "live", UID: types.UID(markerUID)}})
+	a.kubeClient = cs
+	first := a.recordDirs(captureMarkers)[0]
+	prev := markersScanned
+	t.Cleanup(func() { markersScanned = prev })
+	markersScanned = func(dir string) {
+		if dir == first {
+			if _, err := a.markCapturing(live); err != nil { // a capture starts now
+				t.Error(err)
+			}
+		}
+	}
+	a.recoverInterruptedSourcesOnce(t.Context(), logrus.NewEntry(logrus.New()))
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "live", metav1.GetOptions{}); err != nil {
+		t.Errorf("recovery deleted the pod of a capture in flight: %v", err)
+	}
+}
+
+// Twelfth pass: a leave-running capture ends well, but one copy of its
+// marker cannot be unlinked. After write access returns and the agent
+// restarts, the healthy pod survives: the marker says the capture is done.
+func TestRecoverySparesAPodWhoseMarkerUnlinkFailed(t *testing.T) {
+	state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+	cfg := Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+	a := &Agent{config: cfg}
+	healthy := captureMarker{Namespace: "ns", Pod: "healthy", UID: markerUID}
+	done, err := a.markCapturing(healthy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stuck := a.recordPaths(captureMarkers, markerUID+".json")[1]
+	prev := removeRecordFile
+	t.Cleanup(func() { removeRecordFile = prev })
+	removeRecordFile = func(p string) error {
+		if p == stuck {
+			return os.ErrPermission // this copy's unlink fails
+		}
+		return prev(p)
+	}
+	done() // the capture succeeded; the pod keeps running
+	removeRecordFile = prev
+	if _, err := os.Stat(stuck); err != nil {
+		t.Fatalf("the failed unlink left no copy, so the test proves nothing: %v", err)
+	}
+	cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "healthy", UID: types.UID(markerUID)}})
+	restarted := &Agent{config: cfg, kubeClient: cs}
+	restarted.recoverInterruptedSourcesOnce(t.Context(), logrus.NewEntry(logrus.New()))
+	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "healthy", metav1.GetOptions{}); err != nil {
+		t.Errorf("recovery deleted a healthy pod whose capture had ended: %v", err)
+	}
+}
+
+// No proof, no delete: a marker from another boot (the node restarted;
+// its pods restarted with it), or one without a state (an older agent's,
+// which cannot tell an unlink that failed after a good capture), leaves
+// the pod and goes.
+func TestRecoveryLeavesThePodWithoutProof(t *testing.T) {
+	for name, m := range map[string]captureMarker{
+		"another boot":     {Namespace: "ns", Pod: "p", UID: markerUID, State: markerCapturing, Boot: "an-earlier-boot", Epoch: "old"},
+		"an older agent's": {Namespace: "ns", Pod: "p", UID: markerUID},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := &Agent{config: Config{CheckpointDir: t.TempDir(), RecordDir: t.TempDir()}}
+			b, _ := json.Marshal(m)
+			for _, p := range a.recordPaths(captureMarkers, markerUID+".json") {
+				if err := writeRecordFile(p, b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "p", UID: types.UID(markerUID)}})
+			a.kubeClient = cs
+			if !a.recoverInterruptedSourcesOnce(t.Context(), logrus.NewEntry(logrus.New())) {
+				t.Error("recovery did not settle the marker")
+			}
+			if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "p", metav1.GetOptions{}); err != nil {
+				t.Errorf("deleted without proof: %v", err)
+			}
+			for _, p := range a.recordPaths(captureMarkers, markerUID+".json") {
+				if _, err := os.Stat(p); err == nil {
+					t.Errorf("marker left: %s", p)
+				}
+			}
+		})
 	}
 }

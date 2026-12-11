@@ -69,7 +69,7 @@ func TestRecoverInterruptedSources(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	a.kubeClient = cs
+	a = &Agent{config: a.config, kubeClient: cs} // the next run of the agent
 	a.recoverInterruptedSources(t.Context(), log)
 	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "stopped", metav1.GetOptions{}); err == nil {
 		t.Error("the stopped source's pod was not deleted")
@@ -170,7 +170,7 @@ func TestRecoverInterruptedSourcesRetries(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	a.kubeClient = cs
+	a = &Agent{config: a.config, kubeClient: cs} // the next run of the agent
 	a.recoverInterruptedSources(t.Context(), logrus.NewEntry(logrus.New()))
 	if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "stopped", metav1.GetOptions{}); err == nil {
 		t.Error("the pod was not deleted after the API came back")

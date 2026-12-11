@@ -19,11 +19,14 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,11 +36,46 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// captureMarker names the pod a dump in progress stopped.
+// captureMarker names the pod a dump in progress stopped, and says
+// whether it is still in progress. Recovery deletes the pod only on proof
+// that the dump was cut short: State markerCapturing, written in this boot
+// (Boot) by an earlier run of the agent (Epoch). Anything else leaves the
+// pod: a healthy pod deleted is worse than a stopped one reported.
 type captureMarker struct {
 	Namespace string `json:"namespace"`
 	Pod       string `json:"pod"`
 	UID       string `json:"uid"`
+	State     string `json:"state,omitempty"`
+	Boot      string `json:"boot,omitempty"`
+	Epoch     string `json:"epoch,omitempty"`
+}
+
+const (
+	markerCapturing = "capturing"
+	// markerDone: the dump ended (the pod settled, or reported to the
+	// caller). Written into every copy before they are unlinked, so a
+	// copy whose unlink fails says done, never capturing.
+	markerDone = "done"
+)
+
+// bootID names the node's current boot; a hook for tests.
+var bootID = func() string {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// markerEpoch names this run of the agent: a marker it wrote is in flight,
+// never interrupted.
+func (a *Agent) markerEpoch() string {
+	a.markers.once.Do(func() {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		a.markers.epoch = hex.EncodeToString(b[:])
+	})
+	return a.markers.epoch
 }
 
 // validPodUID is the shape of a pod uid, which names the marker's file.
@@ -52,6 +90,7 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 	if !validPodUID.MatchString(m.UID) {
 		return nil, fmt.Errorf("capture marker: invalid pod uid %q", m.UID)
 	}
+	m.State, m.Boot, m.Epoch = markerCapturing, bootID(), a.markerEpoch()
 	b, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
@@ -59,18 +98,31 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 	// Every copy, or no dump: a marker an agent rolled back to cannot see
 	// would leave the pod stopped.
 	paths := a.recordPaths(captureMarkers, m.UID+".json")
-	removeAll := func() {
-		for _, p := range paths {
-			_ = os.Remove(p)
-		}
-	}
+	a.markers.mu.Lock()
+	defer a.markers.mu.Unlock()
 	for _, p := range paths {
 		if err := writeRecordFile(p, b); err != nil {
-			removeAll()
+			for _, q := range paths {
+				_ = removeRecordFile(q)
+			}
 			return nil, fmt.Errorf("capture marker: %w", err)
 		}
 	}
-	return removeAll, nil
+	// The end: each copy says done first, then goes. A copy that cannot
+	// be unlinked still says done, so no later run takes the pod for
+	// stopped.
+	m.State = markerDone
+	doneB, _ := json.Marshal(m)
+	return func() {
+		a.markers.mu.Lock()
+		defer a.markers.mu.Unlock()
+		for _, p := range paths {
+			_ = writeRecordFile(p, doneB)
+		}
+		for _, p := range paths {
+			_ = removeRecordFile(p)
+		}
+	}, nil
 }
 
 // recoverInterruptedSources deletes the pods an earlier run of the agent
@@ -86,52 +138,106 @@ func (a *Agent) recoverInterruptedSources(ctx context.Context, log *logrus.Entry
 // recoverInterruptedSourcesOnce is one pass of recoverInterruptedSources;
 // it reports whether every marker was handled.
 func (a *Agent) recoverInterruptedSourcesOnce(ctx context.Context, log *logrus.Entry) bool {
-	done := true
-	handled := map[string]bool{}
+	// Read every copy of every marker first, then decide per pod.
+	copies := map[string][]string{}
+	var names []string
 	for _, dir := range a.recordDirs(captureMarkers) {
 		entries, err := os.ReadDir(dir)
+		markersScanned(dir)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
-			if handled[e.Name()] || isRecordTemp(e.Name()) {
-				continue // a copy read already, or a marker being written
+			if isRecordTemp(e.Name()) {
+				continue // a marker being written
 			}
-			p := filepath.Join(dir, e.Name())
-			var m captureMarker
-			b, rerr := os.ReadFile(p)
-			if rerr != nil || json.Unmarshal(b, &m) != nil || !validPodUID.MatchString(m.UID) || m.UID+".json" != e.Name() {
-				// Only this copy: another may still read.
-				log.WithField("marker", p).Warn("capture marker: unreadable; removing it")
-				_ = os.Remove(p)
-				continue
+			if copies[e.Name()] == nil {
+				names = append(names, e.Name())
 			}
-			handled[e.Name()] = true
-			if a.kubeClient == nil {
-				done = false
-				continue
-			}
-			uid := types.UID(m.UID)
-			err := a.kubeClient.CoreV1().Pods(m.Namespace).Delete(ctx, m.Pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
-			fl := log.WithField("pod", m.Namespace+"/"+m.Pod)
-			switch {
-			case err == nil:
-				fl.Error("a capture was interrupted by this agent's restart and may have left the workload stopped; deleted its pod, which its controller replaces")
-			case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
-				// Gone, or replaced already: nothing left to recover.
-			default:
-				fl.WithError(err).Warn("capture marker: cannot delete the pod of an interrupted capture yet; retrying")
-				done = false
-				continue
-			}
-			for _, c := range a.recordPaths(captureMarkers, e.Name()) {
-				_ = os.Remove(c)
-			}
-			_ = os.Remove(p)
+			copies[e.Name()] = append(copies[e.Name()], filepath.Join(dir, e.Name()))
+		}
+	}
+	done := true
+	for _, name := range names {
+		if !a.recoverMarker(ctx, name, copies[name], log) {
+			done = false
 		}
 	}
 	return done
 }
+
+// recoverMarker handles one marker, every copy of it, under the marker
+// lock: a capture cannot start or end on that pod meanwhile. It deletes
+// the pod only when every copy that reads proves an interrupted dump of
+// that pod uid; it reports whether the marker is settled.
+func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, log *logrus.Entry) bool {
+	a.markers.mu.Lock()
+	defer a.markers.mu.Unlock()
+	var m captureMarker
+	read, interrupted := 0, true
+	for _, p := range paths {
+		var c captureMarker
+		b, err := os.ReadFile(p)
+		if os.IsNotExist(err) {
+			continue // gone since the scan: its capture ended
+		}
+		if err != nil || json.Unmarshal(b, &c) != nil || !validPodUID.MatchString(c.UID) || c.UID+".json" != name {
+			log.WithField("marker", p).Warn("capture marker: unreadable; removing it")
+			_ = removeRecordFile(p)
+			continue
+		}
+		if c.Epoch == a.markerEpoch() {
+			return true // a capture of this run, in flight: not ours to judge
+		}
+		read++
+		m = c
+		interrupted = interrupted && c.State == markerCapturing && c.Boot != "" && c.Boot == bootID()
+	}
+	if read == 0 {
+		return true
+	}
+	removeAll := func() {
+		for _, p := range a.recordPaths(captureMarkers, name) {
+			_ = removeRecordFile(p)
+		}
+		for _, p := range paths {
+			_ = removeRecordFile(p)
+		}
+	}
+	fl := log.WithField("pod", m.Namespace+"/"+m.Pod)
+	if !interrupted {
+		if m.State != markerDone {
+			// No proof (an older agent's marker, or another boot's):
+			// leave the pod, and say so.
+			fl.Warn("capture marker: cannot prove the capture was interrupted in this boot; leaving the pod (check it serves)")
+		}
+		removeAll()
+		return true
+	}
+	if a.kubeClient == nil {
+		return false
+	}
+	uid := types.UID(m.UID)
+	err := a.kubeClient.CoreV1().Pods(m.Namespace).Delete(ctx, m.Pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}})
+	switch {
+	case err == nil:
+		fl.Error("a capture was interrupted by this agent's restart and may have left the workload stopped; deleted its pod, which its controller replaces")
+	case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
+		// Gone, or replaced already: nothing left to recover.
+	default:
+		fl.WithError(err).Warn("capture marker: cannot delete the pod of an interrupted capture yet; retrying")
+		return false
+	}
+	removeAll()
+	return true
+}
+
+// removeRecordFile removes a record file; a hook for tests.
+var removeRecordFile = os.Remove
+
+// markersScanned runs after recovery has read one marker directory; a
+// hook for tests.
+var markersScanned = func(dir string) {}
 
 // recoverRetry paces the recovery of what an earlier run left: it goes on
 // until done, for as long as the agent runs.

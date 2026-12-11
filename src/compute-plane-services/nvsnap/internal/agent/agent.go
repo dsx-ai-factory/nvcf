@@ -340,6 +340,14 @@ const DefaultWriterPullSecret = "nvsnap-agent-pull" //nolint:gosec // secret nam
 
 // Agent is the NVSNAP node agent
 type Agent struct {
+	// markers serializes capture markers between a capture's start and
+	// end and startup recovery (capture_marker.go); epoch names this run.
+	markers struct {
+		mu    sync.Mutex
+		once  sync.Once
+		epoch string
+	}
+
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
 	identityDisabledSeen sync.Map
