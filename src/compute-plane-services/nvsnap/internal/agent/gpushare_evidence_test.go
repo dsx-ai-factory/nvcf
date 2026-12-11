@@ -826,10 +826,19 @@ func TestRecordLogTail_KeepsTheEndOfALongWindow(t *testing.T) {
 }
 
 func TestReadTail(t *testing.T) {
-	src := strings.Repeat("a", 100<<10) + "THE END"
+	src := strings.Repeat("a", 100<<10) + "\nTHE END"
 	got, err := readTail(strings.NewReader(src), 1<<10)
-	if err != nil || len(got) != 1<<10 || !strings.HasSuffix(string(got), "THE END") {
+	if err != nil || string(got) != "THE END" {
 		t.Errorf("readTail = %d bytes ending %q, %v", len(got), got[max(0, len(got)-10):], err)
+	}
+	// Inside one line there is no line start: nothing of it is kept.
+	if got, _ := readTail(strings.NewReader(strings.Repeat("a", 100<<10)+"token="+"Zq9LmT4vRw2"), 1<<10); len(got) != 0 {
+		t.Errorf("readTail inside one line = %d bytes, want none", len(got))
+	}
+	// A cut exactly at a line's start keeps that line.
+	edge := "old\nFATAL: engine died\ncleanup\n"
+	if got, _ := readTail(strings.NewReader(edge), len("FATAL: engine died\ncleanup\n")); string(got) != "FATAL: engine died\ncleanup\n" {
+		t.Errorf("readTail cut at a line's start = %q, want that line kept", got)
 	}
 	if got, _ := readTail(strings.NewReader("short"), 1<<10); string(got) != "short" {
 		t.Errorf("readTail = %q", got)

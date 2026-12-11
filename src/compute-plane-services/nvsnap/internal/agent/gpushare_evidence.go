@@ -239,7 +239,7 @@ func (e gpushareEvidence) encode() redact.Record {
 			e.EventsDropped++
 		case longest >= 0:
 			t := &e.LogTails[longest]
-			t.Lines = t.Lines.Map(func(s string) string { return lastBytes(strings.TrimPrefix(s, cutMark), len(s)/2) })
+			t.Lines = cutText(t.Lines, len(t.Lines.String())/2)
 		case !e.bounded:
 			e.bounded = true
 			cut := func(s string) string { return truncateMiddle(s, gpushareEvidenceFieldMax) }
@@ -539,15 +539,29 @@ func (a *Agent) recordLogTail(ctx context.Context, pod *corev1.Pod, container st
 }
 
 // boundLogTail is the end of log as the record keeps it: its last
-// gpushareRecordLogLines lines, redacted together (redactLines), within
-// gpushareRecordLogMax bytes. Only the lines kept are redacted: a log read
-// can be megabytes. log starts at a line (readTail cuts at one).
+// gpushareRecordLogLines lines within gpushareRecordLogMax bytes, cut and
+// redacted by lastBytes, which redacts only what it keeps: a log read can
+// be megabytes. log starts at a line (readTail cuts at one).
 func boundLogTail(log string) string {
 	lines := strings.Split(strings.TrimRight(log, "\n"), "\n")
 	if len(lines) > gpushareRecordLogLines {
 		lines = lines[len(lines)-gpushareRecordLogLines:]
 	}
-	return lastBytes(strings.Join(redactLines(lines), "\n"), gpushareRecordLogMax-len(cutMark))
+	return lastBytes(strings.Join(lines, "\n"), gpushareRecordLogMax-len(cutMark))
+}
+
+// cutText is t's end, at most n bytes past a cut mark it already leads
+// with, marked when cut. t is redacted, so it is cut anywhere (at a rune
+// boundary): no secret is left in it for a cut to hide; Map redacts what
+// is kept again all the same.
+func cutText(t redact.Text, n int) redact.Text {
+	return t.Map(func(s string) string {
+		s = strings.TrimPrefix(s, cutMark)
+		if len(s) <= n {
+			return s
+		}
+		return cutMark + s[runeStartFrom(s, len(s)-n):]
+	})
 }
 
 // readPodLogs reads a container's log (podLogs in tests), keeping its
@@ -571,20 +585,18 @@ func (a *Agent) readPodLogs(ctx context.Context, pod *corev1.Pod, opts *corev1.P
 }
 
 // readTail reads r to its end, keeping its last max bytes; from a line's
-// start when it cut r (fromLineStart).
+// start when it cut r (fromLineStart, given the byte before the cut too).
 func readTail(r io.Reader, max int) ([]byte, error) {
-	buf := make([]byte, 0, min(max, 64<<10))
+	buf := make([]byte, 0, min(max+1, 64<<10))
 	chunk := make([]byte, 32<<10)
-	cut := false
 	for {
 		n, err := r.Read(chunk)
 		buf = append(buf, chunk[:n]...)
-		if len(buf) > max {
-			buf = append(buf[:0], buf[len(buf)-max:]...)
-			cut = true
+		if len(buf) > max+1 {
+			buf = append(buf[:0], buf[len(buf)-max-1:]...)
 		}
 		if err != nil {
-			if cut {
+			if len(buf) > max {
 				buf = fromLineStart(buf)
 			}
 			if err == io.EOF {

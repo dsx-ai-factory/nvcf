@@ -116,7 +116,7 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 			if name == "newAgentLogger" && !callsSelector(fn.Body, "redact", "NewLogger") {
 				bad(fn, "newAgentLogger does not use redact.NewLogger")
 			}
-			if tailCutters[name] && fn.Recv == nil && !callsSelector(fn.Body, "redact", "String") && (name == "redactLines" || !calls(fn.Body, "redactLines")) {
+			if tailCutters[name] && fn.Recv == nil && !callsSelector(fn.Body, "redact", "String") && (name == "redactLines" || !calls(fn.Body, "redactLines")) && (name == "lastBytes" || !calls(fn.Body, "lastBytes")) {
 				bad(fn, name+" cuts text without redacting it first")
 			}
 			if byteCutters[name] && !calls(fn.Body, "fromLineStart") {
