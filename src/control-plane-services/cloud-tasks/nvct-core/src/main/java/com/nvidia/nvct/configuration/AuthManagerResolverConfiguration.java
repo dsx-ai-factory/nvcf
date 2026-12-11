@@ -24,6 +24,7 @@ import com.nvidia.nvct.service.apikeys.ApiKeysService;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.Instant;
 import java.util.Collections;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
@@ -36,7 +37,9 @@ import org.springframework.security.authentication.AuthenticationManagerResolver
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.oauth2.core.OAuth2AccessToken;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
 import org.springframework.security.oauth2.jose.jws.SignatureAlgorithm;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
@@ -57,6 +60,7 @@ public class AuthManagerResolverConfiguration {
     private final String issuerUri;
     private final String jwkSetUri;
     private final SignatureAlgorithm jwsAlgorithm;
+    private final String audience;
     private final TrustedJwtIssuerProperties trustedIssuerProperties;
 
 
@@ -65,11 +69,13 @@ public class AuthManagerResolverConfiguration {
             @Value("${spring.security.oauth2.resourceserver.jwt.jws-algorithms}") String jwsAlgorithm,
             @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}") String issuerUri,
             @Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri}") String jwkSetUri,
+            @Value("${nvct.notary.audiences.nvct}") String audience,
             TrustedJwtIssuerProperties trustedIssuerProperties) {
         this.apiKeysService = apiKeysService;
         this.issuerUri = issuerUri;
         this.jwkSetUri = jwkSetUri;
         this.jwsAlgorithm = SignatureAlgorithm.valueOf(jwsAlgorithm); // Fail-fast if invalid.
+        this.audience = audience;
         this.trustedIssuerProperties = trustedIssuerProperties;
     }
 
@@ -135,7 +141,12 @@ public class AuthManagerResolverConfiguration {
                 .withJwkSetUri(jwkSet)
                 .jwsAlgorithm(jwsAlgorithm)
                 .build();
-        decoder.setJwtValidator(JwtValidators.createDefaultWithIssuer(issuer));
+        var audienceValidator = new JwtClaimValidator<List<String>>("aud",
+                aud -> aud != null && aud.contains(audience));
+        var validator = new DelegatingOAuth2TokenValidator<>(
+                JwtValidators.createDefaultWithIssuer(issuer),
+                audienceValidator);
+        decoder.setJwtValidator(validator);
         return decoder;
     }
 

@@ -57,7 +57,7 @@ class JwtAuthManagerConfigurationTest {
 
     private final ApiKeysService apiKeysService = mock(ApiKeysService.class);
     private final JwtAuthManagerConfiguration jwtAuthManagerConfiguration =
-            new JwtAuthManagerConfiguration(PRIMARY_ISS, PRIMARY_JWKS, "ES256");
+            new JwtAuthManagerConfiguration(PRIMARY_ISS, PRIMARY_JWKS, "ES256", "nvcf-api");
 
     @BeforeAll
     static void generateSigningKey() throws Exception {
@@ -129,7 +129,7 @@ class JwtAuthManagerConfigurationTest {
     @Test
     void rejectsAnInvalidSignatureAlgorithm() {
         assertThatThrownBy(() ->
-                new JwtAuthManagerConfiguration(PRIMARY_ISS, PRIMARY_JWKS, "NOT_AN_ALGORITHM"))
+                new JwtAuthManagerConfiguration(PRIMARY_ISS, PRIMARY_JWKS, "NOT_AN_ALGORITHM", "nvcf-api"))
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
@@ -153,7 +153,7 @@ class JwtAuthManagerConfigurationTest {
         try {
             var jwt = new SignedJWT(
                     new JWSHeader.Builder(JWSAlgorithm.ES256).keyID(signingKey.getKeyID()).build(),
-                    new JWTClaimsSet.Builder().issuer(issuer).subject("someone").build());
+                    new JWTClaimsSet.Builder().issuer(issuer).subject("someone").audience("nvcf-api").build());
             jwt.sign(new ECDSASigner(signingKey));
             return jwt.serialize();
         } catch (Exception e) {
