@@ -704,14 +704,14 @@ rollback.
     `DIR/out` and waits for `DIR/in` (all nodes' `out` files concatenated) to
     re-import from at `remap`. The driver must remove `DIR/out` and `DIR/in`
     before `resume`, or a stale list from the previous cycle is merged.
-  - Memory vote (`suspend --memory-vote MS`): after `release`, each node
-    writes `DIR/m`, `<attempt> fit|refuse|unknown <need MiB> <headroom MiB>`
+  - Memory vote (`suspend --memory-vote MS`): after `release` and the lock
+    (see Memory guard), each node writes `DIR/m`, `<attempt> fit|refuse|unknown <need MiB> <headroom MiB>`
     (`<attempt>` is the quiesce attempt that got `go`; headroom `-1`: no
     limit, `-2` with `unknown`: NVML or the limit cannot be read), and waits
     for `DIR/md`, `<attempt> go` or `<attempt> abort`. The driver answers
     once every node has voted: `abort` if any voted `refuse` (how it counts
     `unknown` is its choice), else `go`, the same verdict to every node. On
-    `abort` every node prints a `refused:` line and rolls back: `load`, the
+    `abort` every node prints a `refused:` line and rolls back: unlock, `load`, the
     handle exchange, `remap`, then its launches stay held until every node
     has resumed (`DIR/resumed` and `DIR/o`, as `--sync-open`), or `MS`, so
     no node runs multicast work before another has bound it. Every node
@@ -719,7 +719,7 @@ rollback.
     released nothing): it writes an empty `DIR/out` and `DIR/resumed`, so
     the driver's merge and open never wait on it. The driver
     must keep serving the exchange and sync-open after an `abort`.
-    - A node whose `release` fails votes `<attempt> refuse -1 -2` at once
+    - A node whose `release` or lock fails votes `<attempt> refuse -1 -2` at once
       (no figures), so the driver aborts the other nodes instead of leaving
       them to their deadline, and rolls back with them as on `abort`. It sends
     one verdict per attempt to every node and never changes it. (The agent
@@ -742,8 +742,7 @@ rollback.
     - Still no verdict: the node neither rolls back nor checkpoints, since
       another node may have been told `go`. That node has released for
       good, so this node's `remap` would wait on handles that never come.
-      It stays released with its launches held (`release` ended their
-      lease) and exits with `refused: no memory vote verdict, and this
+      It stays released and locked and exits with `refused: no memory vote verdict, and this
       node's vote may have counted toward a "go" another node took` and
       `suspend failed and so did the rollback`. A failed rollback prints the
       same line. The agent reads that line as a source left suspended
@@ -811,14 +810,18 @@ rollback.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
   the pod's memory limit for it.
 - Memory guard: after `release`, the driver checkpoint copies the GPU memory
-  the processes still hold into their host memory. `suspend` reads that
-  from NVML and compares it with the container's cgroup v2 headroom:
+  the processes still hold into their host memory. Once the processes are
+  locked (no CUDA call of theirs runs until the unlock), `suspend` reads that
+  from NVML. Measured any earlier, an allocation through a path the shim
+  does not hold (see Held calls: `cuMemAllocPitch`, managed memory, arrays,
+  a module load) could land after the figure, made after the memory plan's
+  vote or between `release` and the lock. It compares the figure with the container's cgroup v2 headroom:
   `memory.max` less `memory.current`, plus the page cache the kernel drops
   before it OOM-kills: the file LRU pages, `memory.stat` `active_file` +
   `inactive_file` (tmpfs pages are on the anon LRUs and mlocked ones on the
   unevictable LRU, so neither counts).
-  If it does not fit with a 2 GiB margin, `suspend` rolls back before the
-  lock and exits non-zero with `refused: the checkpoint would copy N MiB of
+  If it does not fit with a 2 GiB margin, `suspend` unlocks and rolls back,
+  with no driver checkpoint, and exits non-zero with `refused: the checkpoint would copy N MiB of
   GPU memory into host memory, over the container's M MiB headroom (less a
   2048 MiB margin)`. Otherwise it prints `memory guard: checkpoint copies N
   MiB into host memory; ...`. Without NVML's per-process figures (also when
@@ -826,13 +829,17 @@ rollback.
   says `memory guard: ...; not checked` and goes on.
   With `--fabric-map` and `--memory-vote`, the nodes vote (see the memory
   vote above) and one refusal rolls every node back. Without
-  `--memory-vote`, it refuses only when the session has one GPU member,
-  which whoever drives the session writes to `DIR/members` (a group
-  capture's only GPU pod): its rollback waits on no peer. With more members,
-  or no `DIR/members`, it reports an overrun (`...; not refused in a
-  --fabric-map session of ...`) and goes on: by then this node, and maybe its
-  peers, have released, and a rollback would wait on handles that peers
-  which suspended never send.
+  `--memory-vote` it refuses too, never checkpoints into an OOM-kill. A
+  session of one GPU member, which whoever drives the session writes to
+  `DIR/members` (a group capture's only GPU pod), rolls back as on one
+  node: its rollback waits on no peer. With more members, or no
+  `DIR/members`, the other nodes were not asked and go on, so a rollback
+  would wait on handles they never send: the node neither checkpoints nor
+  rolls back, stays released and locked, and prints `suspend failed and so
+  did the rollback`. The agent reads that line as a source left suspended
+  (`gpushare.go` `suspendRollbackFailed`) and replaces the group's pods,
+  which start cold. The vote had passed, so the group capture fails as on
+  a failed lock or checkpoint after `go`.
 - Memory plan, the same check before any process releases: once the
   processes are quiesced, and before this node votes `ok`, `suspend` asks
   each for what `release` would save (`plan`: its `cuMemAlloc` allocations
@@ -849,8 +856,11 @@ rollback.
   result with the same headroom, after every successful `quiesce` (a
   retried vote lets the processes allocate between attempts). From that
   `quiesce` until `release`, the shim holds the processes' allocations,
-  mappings and handle retains (see Held calls), so the figure still holds when
-  `release` starts, however long the vote takes. If it
+  mappings and handle retains through the calls it wraps (see Held calls),
+  so for those the figure still holds when `release` starts, however long
+  the vote takes. The plan is the cheap early refusal, not the last word:
+  an allocation through a path the shim does not hold can still land after
+  it, and the memory guard after the lock counts it. If it
   does not fit, `suspend` exits non-zero with `refused: the checkpoint would
   copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
   released` (`... kept in host memory by release (no --store)` without one).
@@ -869,8 +879,9 @@ rollback.
   locked, so every node goes on running. Otherwise it prints `memory plan:
   checkpoint will copy N MiB ...`. With a library that does not answer
   `plan` (an older one), or no NVML figure or limit, the check falls to the
-  guard after `release`. That guard stays as the backstop when `plan`
-  under-counts.
+  guard after `release` and the lock. That guard stays as the backstop when
+  `plan` under-counts, and for what the processes allocate after the plan
+  through a path the shim does not hold.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.

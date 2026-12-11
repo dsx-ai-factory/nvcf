@@ -58,7 +58,23 @@ enum { RUNNING = 0, LOCKED = 1, CHECKPOINTED = 2 };  /* CUprocessState */
 static int state = RUNNING;
 CUresult cuInit(unsigned f) { (void)f; return 0; }
 CUresult cuGetErrorName(CUresult r, const char **s) { *s = r ? "stub error" : "CUDA_SUCCESS"; return 0; }
-CUresult cuCheckpointProcessLock(int pid, void *a) { (void)pid; (void)a; state = LOCKED; return 0; }
+char *getenv(const char *);
+typedef struct FILE FILE;
+FILE *fopen(const char *, const char *);
+int fprintf(FILE *, const char *, ...);
+int fclose(FILE *);
+/* STUB_GROW_AT_LOCK=MIB: an allocation the process made through a path the
+ * shim does not hold (cuMemAllocPitch, say) completes just before the lock
+ * takes effect: NVML's figure grows by MIB (written to NVML_STUB_GROWN). */
+CUresult cuCheckpointProcessLock(int pid, void *a)
+{
+    (void)pid; (void)a;
+    const char *mib = getenv("STUB_GROW_AT_LOCK"), *to = getenv("NVML_STUB_GROWN");
+    FILE *f = mib && to ? fopen(to, "w") : 0;
+    if (f) fprintf(f, "%s\n", mib), fclose(f);
+    state = LOCKED;
+    return 0;
+}
 CUresult cuCheckpointProcessCheckpoint(int pid, void *a) { (void)pid; (void)a; state = CHECKPOINTED; return 0; }
 CUresult cuCheckpointProcessRestore(int pid, void *a) { (void)pid; (void)a; state = LOCKED; return 0; }
 CUresult cuCheckpointProcessUnlock(int pid, void *a) { (void)pid; (void)a; state = RUNNING; return 0; }

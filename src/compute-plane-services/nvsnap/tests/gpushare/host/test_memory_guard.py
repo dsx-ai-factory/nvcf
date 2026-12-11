@@ -6,15 +6,17 @@
 After "release", the driver checkpoint copies the GPU memory the processes
 still hold into their host memory. When that is more than the container's
 memory limit leaves (less a 2 GiB margin), the copy gets the container
-OOM-killed, so the tool refuses before the lock: it rolls back (the
-workload runs as before) and says "refused: the checkpoint would copy ...".
+OOM-killed, so the tool refuses once the processes are locked, before the
+checkpoint: it rolls back (the workload runs as before) and says "refused:
+the checkpoint would copy ...".
 
 No GPU: the fake rank of test_sync_open answers the control socket, a stub
 libnvidia-ml.so.1 reports the rank's GPU memory, and the tool is built to
 read its cgroup files from a directory the test writes. The test checks that
 
-  * a checkpoint over the headroom is refused, after release and before any
-    lock, and the rank is loaded, remapped and resumed again;
+  * a checkpoint over the headroom is refused, after release and the lock
+    and before any checkpoint, and the rank is unlocked, loaded, remapped
+    and resumed again;
   * one that fits goes on, and the tool says how much it copies;
   * when NVML does not report the memory, the guard says it did not check
     and the suspend goes on;
@@ -25,10 +27,14 @@ read its cgroup files from a directory the test writes. The test checks that
   * cache and usage read at different moments make the headroom err low:
     cache reclaimed and refilled between the reads is not counted as room;
   * NVML listing none of the pids (another pid namespace) is unknown, not 0;
-  * with --fabric-map it reports and does not refuse when the session has
-    more members, or does not say (DIR/members): a rollback after the
-    release would wait on peer handles that peers which suspended never
-    send; a session of one member refuses as on one node;
+  * the guard after release measures once the processes are locked, so an
+    allocation through a path the shim does not hold (cuMemAllocPitch),
+    made after the vote or landing just before the lock, is counted;
+  * with --fabric-map it refuses too: a session of one member rolls back as
+    on one node; with more members, or none said (DIR/members), and no
+    --memory-vote, it neither checkpoints nor rolls back (a rollback would
+    wait on peer handles that peers which suspended never send) and asks
+    to be replaced;
   * before any release ("plan"): GPU memory held less what release saves
     over the headroom is refused with nothing released, in a --fabric-map
     session of any size too, after a "busy" vote; one that fits goes on;
@@ -111,6 +117,30 @@ class RetryOnce(Driver):
             time.sleep(0.02)
 
 
+class GrowOnGo(threading.Thread):
+    """Beside a Driver: once DIR/d says "go", the process allocates MiB
+    more GPU memory through a path the shim does not hold (cuMemAllocPitch
+    on a Blackwell GPU took 128 MiB after a zero-byte plan): NVML's figure
+    grows (NVML_STUB_GROWN), after the plan and before release."""
+
+    def __init__(self, fabric, grown, mib):
+        super().__init__(daemon=True)
+        self.fabric, self.grown, self.mib = fabric, grown, mib
+        self.stop = threading.Event()
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                with open(os.path.join(self.fabric, "d")) as f:
+                    if f.read().split()[1:] == ["go"]:
+                        with open(self.grown, "w") as g:
+                            g.write("%d\n" % self.mib)
+                        return
+            except (OSError, IndexError):
+                pass
+            time.sleep(0.005)
+
+
 class MemoryGuard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -171,9 +201,9 @@ class MemoryGuard(unittest.TestCase):
             f.write("anon %d\nfile %d\nkernel 0\nshmem %d\nfile_mapped 0\nactive_file %d\ninactive_file %d\n"
                     "unevictable %d\n" % (current - file, file, shmem, lru // 2, lru - lru // 2, unevictable))
 
-    def tool_run(self, mib, *args, nvml_pid=None):
+    def tool_run(self, mib, *args, nvml_pid=None, env=None):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVML_STUB_PID=str(nvml_pid or self.pid), NVML_STUB_MIB=str(mib),
-                   NVML_STUB_FREED=self.log + ".freed")
+                   NVML_STUB_FREED=self.log + ".freed", NVML_STUB_GROWN=self.log + ".grown", **(env or {}))
         return subprocess.run([self.tool, *args, str(self.pid)], env=env, capture_output=True, text=True, timeout=60)
 
     def commands(self):
@@ -199,7 +229,9 @@ class MemoryGuard(unittest.TestCase):
         s = self.refused(10240)
         self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory, over the "
                       "container's 7168 MiB headroom (less a 2048 MiB margin)", s.stdout)
-        self.assertNotIn("lock=", s.stdout)
+        # Measured once locked (no allocation can land after it), then unlocked.
+        self.assertNotIn("checkpoint=", s.stdout)
+        self.assertIn("unlock=CUDA_SUCCESS", s.stdout)
         # Rolled back: the rank runs as before.
         cmds = [c.split(" ")[0] for c in self.commands()]
         after = [c for c in cmds[cmds.index("release") + 1:] if c in ("load", "remap", "resume")]
@@ -297,15 +329,20 @@ class MemoryGuard(unittest.TestCase):
             self.tool_run(10240, "resume")
         return s
 
-    def test_a_multi_node_suspend_is_not_refused(self):
-        for members, who in ((2, "2 members"), (None, "no member count (members)")):
+    def test_a_multi_node_suspend_over_the_headroom_is_refused_and_not_rolled_back(self):
+        """Without --memory-vote the other nodes were not asked and go on:
+        no checkpoint (the copy would get the container OOM-killed), no
+        rollback (its remap would wait on handles they never send), and the
+        line the agent reads as a source left suspended (replace it)."""
+        for members in (2, None):
+            self.start_rank()
             s = self.fabric_suspend(members)
-            self.assertEqual(s.returncode, 0, s.stdout + s.stderr)
-            self.assertIn("memory guard: the checkpoint copies 10240 MiB of GPU memory into host memory, over the "
-                          "container's 7168 MiB headroom (less a 2048 MiB margin); not refused in a --fabric-map "
-                          "session of %s" % who, s.stdout)
-            self.assertNotIn("refused:", s.stdout)
-            self.assertIn("checkpoint=", s.stdout)
+            self.assertNotEqual(s.returncode, 0, s.stdout)
+            self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory", s.stdout)
+            self.assertNotIn("checkpoint=", s.stdout)
+            self.assertIn("suspend failed and so did the rollback", s.stdout)  # gpushare.go suspendRollbackFailed
+            cmds = [c.split(" ")[0] for c in self.commands()]
+            self.assertEqual([c for c in cmds[cmds.index("release") + 1:] if c in ("load", "remap", "resume")], [])
 
     def test_a_one_member_fabric_session_is_refused(self):
         # A group capture's only GPU pod: its rollback waits on no peer.
@@ -313,7 +350,8 @@ class MemoryGuard(unittest.TestCase):
         if s.returncode == 0:
             self.fail("not refused:\n" + s.stdout)
         self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
-        self.assertNotIn("lock=", s.stdout)
+        self.assertNotIn("checkpoint=", s.stdout)
+        self.assertIn("unlock=CUDA_SUCCESS", s.stdout)
 
     def store(self):
         """--store and --ckpt-dir: release saves to a chunk store, not host memory."""
@@ -433,6 +471,44 @@ class MemoryGuard(unittest.TestCase):
             run("resume")
         self.assertIn("memory plan: pid %d is busy; quiescing again" % busy, s.stdout,
                       "a busy pid after an older library was never asked for its plan:\n" + s.stdout)
+
+    def test_an_allocation_after_the_vote_is_counted_before_the_checkpoint(self):
+        """The 13th review's sequence: every node votes on a zero-byte plan
+        that fits, then the process allocates through an allocator the shim
+        does not hold, before release. The checkpoint would now copy more
+        than the headroom: the suspend must refuse, never checkpoint."""
+        self.start_rank("plan=0")
+        self.limit(8 * GIB, 1 * GIB)
+        fabric = tempfile.mkdtemp(dir=self.tmp)
+        with open(os.path.join(fabric, "members"), "w") as f:
+            f.write("2\n")
+        driver, grow = Driver(fabric, None), GrowOnGo(fabric, self.log + ".grown", 9216)
+        for t in (driver, grow):
+            t.start()
+            self.addCleanup(t.stop.set)
+        s = self.tool_run(1024, "--timeout-ms", "10000", "--fabric-map", fabric, "suspend")
+        if s.returncode == 0:
+            self.tool_run(10240, "resume")
+        self.assertIn("memory plan: checkpoint will copy 1024 MiB", s.stdout)  # the vote passed
+        self.assertNotEqual(s.returncode, 0, s.stdout)
+        self.assertNotIn("checkpoint=", s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory", s.stdout)
+
+    def test_an_allocation_that_lands_before_the_lock_is_counted(self):
+        """One node: an allocation the shim does not hold completes between
+        release and the lock. The guard must see it: it measures once the
+        processes are locked, then rolls back (unlock, load, remap, resume)."""
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.tool_run(1024, "suspend", env={"STUB_GROW_AT_LOCK": "9216"})
+        if s.returncode == 0:
+            self.tool_run(10240, "resume")
+        self.assertNotEqual(s.returncode, 0, s.stdout)
+        self.assertNotIn("checkpoint=", s.stdout)
+        self.assertIn("refused: the checkpoint would copy 10240 MiB of GPU memory into host memory", s.stdout)
+        self.assertIn("unlock=CUDA_SUCCESS", s.stdout)
+        cmds = [c.split(" ")[0] for c in self.commands()]
+        after = [c for c in cmds[cmds.index("release") + 1:] if c in ("load", "remap", "resume")]
+        self.assertEqual(after, ["load", "remap", "resume"], cmds)
 
     def test_a_library_without_plan_is_checked_after_release(self):
         self.limit(8 * GIB, 1 * GIB)

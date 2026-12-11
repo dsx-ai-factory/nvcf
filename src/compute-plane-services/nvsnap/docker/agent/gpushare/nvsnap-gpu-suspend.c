@@ -1728,10 +1728,10 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
     return sum;
 }
 
-/* After "release": the driver checkpoint copies the GPU memory the pids
- * still hold into their host memory. Refuse (-1) if that would not fit in
- * the container's memory limit, less GUARD_MARGIN: the copy would get the
- * container OOM-killed. The headroom counts the page cache the kernel
+/* After "release", once the pids are locked: the driver checkpoint copies
+ * the GPU memory the pids still hold into their host memory. Refuse (-1)
+ * if that would not fit in the container's memory limit, less
+ * GUARD_MARGIN: the copy would get the container OOM-killed. The headroom counts the page cache the kernel
  * reclaims before it OOM-kills, or a container near its limit with cache
  * (the store's writes, model files) is refused for nothing: the file LRU
  * pages, memory.stat active_file + inactive_file. tmpfs pages sit on the
@@ -1740,13 +1740,10 @@ static long long gpu_held(const int *pids, int n, char *why, size_t wl)
  * Without NVML or a cgroup v2 limit it cannot tell, says so and lets the
  * suspend go on (0).
  *
- * With --fabric-map and more than one member, or a session that does not
- * say how many (DIR/members), it reports and does not refuse: this node
- * has released, its peers may have too, and rolling back would wait on
- * peer handles that peers which suspended never send. Refusing a
- * multi-node suspend needs a decision before any node releases. A session
- * of one member (a group capture's only GPU pod) refuses as on one node:
- * its rollback waits on no peer. The pids are one container's. */
+ * It refuses in a --fabric-map session too; holder decides how far to roll
+ * back (without --memory-vote, only a session of one member, DIR/members,
+ * rolls back: other nodes were not asked and go on). The pids are one
+ * container's. */
 /* The container's host memory headroom for pid: limit less usage plus
  * the page cache the kernel reclaims first (see memory_guard). 0 with
  * *room and *cache set, 1 if there is no limit, -1 if none is readable. */
@@ -1868,22 +1865,13 @@ static int memory_guard(const int *pids, int n)
                need >> 20, room >> 20, cache >> 20);
         return 0;
     }
-    int members = fabric_dir ? fabric_members() : 1;
-    if (members != 1) {
-        char who[48];
-        if (members > 1) snprintf(who, sizeof(who), "%d members", members);
-        else snprintf(who, sizeof(who), "no member count (members)");
-        printf("memory guard: the checkpoint copies %lld MiB of GPU memory into host memory, over the container's "
-               "%lld MiB headroom (less a %lld MiB margin); not refused in a --fabric-map session of %s\n",
-               need >> 20, room >> 20, GUARD_MARGIN >> 20, who);
-        return 0;
-    }
     refused_line(&g);
     return -1;
 }
 
 /* --memory-vote: the guard across the nodes of a --fabric-map session.
- * Every node has released by now, so a refusal must stop all of them:
+ * Every node has released and locked by now, so a refusal must stop all
+ * of them:
  * each writes its measured figures to DIR/m, "<attempt> fit|refuse|unknown
  * <need MiB> <headroom MiB>" (headroom -1: no limit; unknown: NVML or the
  * limit cannot be read), and waits for DIR/md, written by whoever drives
@@ -2017,14 +2005,15 @@ static int memory_vote(const int *pids, int n, int attempt, double deadline, str
  * what names the failure ("suspend refused", "suspend failed"). Returns 0
  * if the workload runs as before. A failure prints the line the agent
  * reads as a source left suspended (gpushare.go, suspendRollbackFailed). */
-static int memory_rollback(const int *pids, int n, int shared, const char *what)
+static int memory_rollback(const int *pids, int n, int shared, int locked, const char *what)
 {
     sync_gate = 1;
     sync_open_ms = memory_vote_ms;
-    int r = remap_all(pids, n);
+    int stuck = locked && rollback(pids, n);  /* a process left locked cannot run */
+    int r = remap_all(pids, n);  /* even so: the other nodes wait for this node's list */
     if (r >= 0) r = open_synced(pids, n);
-    int bad = shared && r < 0;
-    if (r < 0 && !shared)
+    int bad = stuck || (shared && r < 0);
+    if (r < 0 && !bad)
         fprintf(stderr, "no process here released GPU memory, so the workload runs; the handle exchange or "
                 "sync-open with the other nodes failed (above)\n");
     if (bad) fprintf(stderr, "%s; suspend failed and so did the rollback: the "
@@ -2033,7 +2022,8 @@ static int memory_rollback(const int *pids, int n, int shared, const char *what)
     return bad ? -1 : 0;
 }
 
-/* A node that cannot take part in the memory vote (its "release" failed)
+/* A node that cannot take part in the memory vote (its "release" or its
+ * lock failed)
  * votes "refuse" for attempt, with unknown figures, so that the driver
  * aborts the others at once instead of leaving them to their deadline.
  * Returns -1 if the vote cannot be written: the others then give up at
@@ -2160,22 +2150,36 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
              * them (handle list and resumed marker), as on an abort. */
             printf("release failed (above): voting refuse, so that every node of the session rolls back\n");
             mvote_refuse(vote_attempt);
-            memory_rollback(pids, n, shared, "suspend failed");
+            memory_rollback(pids, n, shared, 0, "suspend failed");
         } else undo(pids, n, 0, shared);
         goto out;
     }
+    if (lock_all(pids, n, timeout_ms) < 0) {
+        if (memory_vote_ms) {  /* as a failed release: the others wait for this node's vote */
+            printf("lock failed (above): voting refuse, so that every node of the session rolls back\n");
+            mvote_refuse(vote_attempt);
+            memory_rollback(pids, n, shared, 1, "suspend failed");
+        } else undo(pids, n, 1, shared);
+        goto out;
+    }
+    /* The memory guard measures only now: locked, the processes make no
+     * CUDA call until the unlock, so NVML's figure is what the driver
+     * checkpoint copies. Measured before the lock, an allocation through a
+     * path the shim does not hold (cuMemAllocPitch, managed memory, arrays,
+     * a module load) could land after it, and the plan before release
+     * cannot hold those either. */
     if (memory_vote_ms) {
         struct guard g;
         int v = memory_vote(pids, n, vote_attempt, now_ms() + timeout_ms, &g);
         if (v == MVOTE_UNDECIDED) {
             /* Not rolled back: a node told "go" has released for good, and
-             * this one's remap would wait on its handles. The launches stay
-             * held (release ended their lease) until the agent replaces the
-             * group, which the line below asks for (suspendRollbackFailed). */
+             * this one's remap would wait on its handles. The processes stay
+             * released and locked until the agent replaces the group, which
+             * the line below asks for (suspendRollbackFailed). */
             printf("refused: no memory vote verdict, and this node's vote may have counted toward a \"go\" another "
                    "node took: neither checkpointed nor rolled back\n");
             fprintf(stderr, "suspend failed and so did the rollback: not attempted after a memory vote with no "
-                    "verdict; the workload stays released with its launches held (replace it)\n");
+                    "verdict; the workload stays released and locked (replace it)\n");
             goto out;
         }
         if (v != 1) {
@@ -2183,14 +2187,21 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
             else if (v == 0) printf("refused: the memory vote was aborted: another node refused (its checkpoint would not "
                                     "fit in its host memory, or it had no verdict in time)\n");
             else printf("refused: no memory vote verdict by the deadline (%s)\n", mvote_why);
-            memory_rollback(pids, n, shared, "suspend refused");
+            memory_rollback(pids, n, shared, 1, "suspend refused");
             goto out;
         }
     } else if (memory_guard(pids, n) < 0) {
-        undo(pids, n, 0, shared);
-        goto out;
-    }
-    if (lock_all(pids, n, timeout_ms) < 0) {
+        if (fabric_dir && shared && fabric_members() != 1) {
+            /* No memory vote: the other nodes were not asked and go on to
+             * checkpoint, so this node's remap would wait on handles they
+             * never send (with nothing released here, undo only unlocks). Neither checkpoint (the copy would get the
+             * container OOM-killed) nor roll back: the processes stay
+             * released and locked, and the line below asks the agent to
+             * replace them (suspendRollbackFailed). */
+            fprintf(stderr, "suspend failed and so did the rollback: not attempted in a --fabric-map session of "
+                    "other nodes without --memory-vote; the workload stays released and locked (replace it)\n");
+            goto out;
+        }
         undo(pids, n, 1, shared);
         goto out;
     }
@@ -2611,8 +2622,8 @@ static void usage(const char *prog)
         "--hold-gate: (resume after CRIU restore) thaw with GPU launches held until open\n"
         "--sync-open MS: (resume after stop, with --fabric-map) hold the GPU launches,\n"
         "         write DIR/resumed and open on DIR/o, or anyway after MS\n"
-        "--memory-vote MS: (suspend, with --fabric-map) after release, vote on host memory\n"
-        "         in DIR/m (the driver claims it as DIR/mc) and wait for DIR/md; on abort\n"
+        "--memory-vote MS: (suspend, with --fabric-map) after release and the lock, vote on\n"
+        "         host memory in DIR/m (the driver claims it as DIR/mc) and wait for DIR/md; on abort\n"
         "         roll back with the launches held until every node resumed\n"
         "         (DIR/resumed, DIR/o), or anyway after MS\n"
         "--clock-at NS: (resume after CRIU restore) thaw once the pids' CLOCK_MONOTONIC\n"
