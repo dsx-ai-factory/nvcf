@@ -317,8 +317,9 @@ nvsnap record shows an entry there unused. Remove an entry by hand only after th
    `kubectl -n nvsnap-system get pod <agent pod> -o jsonpath='{.spec.volumes[?(@.name=="checkpoints")].hostPath.path}'`
    prints that path. Then compare every data path of that pod with the old directories:
    `kubectl -n nvsnap-system get pod <agent pod> -o jsonpath='{range .spec.volumes[*]}{.name} {.hostPath.path}{"\n"}{end}'`.
-   Apart from `host-root`, `nvsnap-records` and `previous-checkpoints-*`, these are its data directories
-   (checkpoints, cache, staging, overlays, models, model cache): keep any old directory that is one of them, contains
+   Its data directories are the volumes `checkpoints`, `nvsnap-cache`, `nvsnap-staging`, `nvsnap-overlays`,
+   `nvsnap-models` and `nvsnap-model-cache`; the others (the host's `/`, the runtime storage and socket, recovery
+   records, earlier checkpoint directories) are not data. Keep any old directory that is one of those six, contains
    one, or lies inside one (a per-path key such as `agent.hostPaths.nvsnapCache` can still name an old directory). The
    agent also mounts each earlier checkpoint directory (the previous chart default and
    `agent.previousCheckpointDirs`) for its recovery records: keep that directory itself and its `.pod-holds`,
