@@ -46,6 +46,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <link.h>
 #include <linux/kcmp.h>
@@ -1814,7 +1815,8 @@ static __thread int ux_keep_fd = -1, ux_keep_with = -1;
  * which no hook in this library sees, and a restore re-creates the entries
  * through CRIU's own calls. kcmp(KCMP_EPOLL_TFD) tells an entry on the file
  * at the number from one left for another file that had the number; where
- * the kernel refuses kcmp, an entry for the number is taken as the file's. */
+ * the kernel refuses kcmp, the entries cannot be known (a number is not an
+ * identity): the release refuses, and a rebuild fails. */
 static int ux_is_epoll(int fd)
 {
     char p[64], l[64];
@@ -1827,10 +1829,9 @@ static int ux_is_epoll(int fd)
 
 /* The entries on the file now at fd, in every epoll set of the process,
  * in *out (malloc'ed; *n of them). -1 (errno set) when /proc cannot be
- * read: the entries cannot be known. */
-static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n)
+ * read or kcmp is refused (*kcmp set): the entries cannot be known. */
+static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n, int *kcmp)
 {
-    static int said_kcmp;
     *out = NULL;
     *n = 0;
     DIR *d = opendir(GPUSHARE_PROC_SELF "/fd");
@@ -1858,9 +1859,12 @@ static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n)
             struct kcmp_epoll_slot slot = { (unsigned)epfd, (unsigned)tfd, toff++ };
             long same = syscall(SYS_kcmp, me, me, KCMP_EPOLL_TFD, fd, (unsigned long)&slot);
             if (same > 0) continue;  /* another file's, left from when it had the number */
-            if (same < 0 && !said_kcmp++)
-                ux_ulog("kcmp(KCMP_EPOLL_TFD): %s: epoll entries for a worker's event fd number are taken as its file's",
-                        strerror(errno));
+            if (same < 0 && (errno == ENOENT || errno == EBADF)) continue;  /* removed or closed meanwhile */
+            if (same < 0) {
+                err = errno;
+                *kcmp = 1;
+                break;
+            }
             if (*n == cap) {
                 cap = cap ? 2 * cap : 4;
                 struct ux_epreg *t = realloc(*out, cap * sizeof(*t));
@@ -1887,14 +1891,14 @@ static int ux_epoll_entries(int fd, struct ux_epreg **out, int *n)
 }
 
 /* The entries on the files now at each of fds[0..nf), as above, in one list. */
-static int ux_epoll_entries_of(const int *fds, int nf, struct ux_epreg **out, int *n)
+static int ux_epoll_entries_of(const int *fds, int nf, struct ux_epreg **out, int *n, int *kcmp)
 {
     *out = NULL;
     *n = 0;
     for (int i = 0; i < nf; i++) {
         struct ux_epreg *e, *t = NULL;
         int k;
-        if (ux_epoll_entries(fds[i], &e, &k) < 0) goto fail;
+        if (ux_epoll_entries(fds[i], &e, &k, kcmp) < 0) goto fail;
         if (k && !(t = realloc(*out, (*n + k) * sizeof(*t)))) {
             free(e);
             errno = ENOMEM;
@@ -1917,9 +1921,10 @@ fail:
  * through a dup belongs to the file, not to the number efd, so a rebuild
  * that moved only efd to the new worker's file would leave the dup on the
  * old one, which nothing signals again: each dup is moved with efd. In
- * *out (malloc'ed; *n of them); -1 (errno set) when kcmp is refused (a
- * seccomp profile without it): the dups cannot be told from other files. */
-static int ux_fd_aliases(int fd, int skip, int **out, int *n)
+ * *out (malloc'ed; *n of them); -1 (errno set) when /proc cannot be read
+ * or kcmp is refused (*kcmp set: a seccomp profile without it): the dups
+ * cannot be told from other files, and nothing may be moved. */
+static int ux_fd_aliases(int fd, int skip, int **out, int *n, int *kcmp)
 {
     *out = NULL;
     *n = 0;
@@ -1935,6 +1940,7 @@ static int ux_fd_aliases(int fd, int skip, int **out, int *n)
         if (same < 0 && errno == EBADF) continue;  /* closed meanwhile */
         if (same < 0) {
             err = errno;
+            *kcmp = 1;
             break;
         }
         if (same) continue;
@@ -1959,6 +1965,15 @@ static int ux_fd_aliases(int fd, int skip, int **out, int *n)
     return 0;
 }
 
+/* Whether a and b are one open file: 1 yes, 0 no, -1 (errno set) when it
+ * cannot be proven (kcmp refused, either closed). */
+static int ux_same_file(int a, int b)
+{
+    pid_t me = getpid();
+    long r = syscall(SYS_kcmp, me, me, KCMP_FILE, a, b);
+    return r < 0 ? -1 : r == 0;
+}
+
 /* efd and its aliases, in one malloc'ed list of 1 + n_alias. */
 static int *ux_efd_numbers(int efd, const int *alias, int n_alias)
 {
@@ -1969,12 +1984,15 @@ static int *ux_efd_numbers(int efd, const int *alias, int n_alias)
     return v;
 }
 
-static void ux_said_kcmp_file(void)
+/* The file at from, at the app's number to, with the close-on-exec flag
+ * the number has (dup2 clears it: a later exec would inherit the file).
+ * -1 (errno set) when to is not open: nothing is put at a number the app
+ * does not hold. */
+static int ux_dup2_keep_flags(int from, int to)
 {
-    static int said;
-    if (!said++)
-        ux_ulog("kcmp(KCMP_FILE): %s: dups the app made of a worker's event fd cannot be found, and keep the old "
-                "file after a rebuild", strerror(errno));
+    int fl = fcntl(to, F_GETFD);
+    if (fl < 0 || dup2(from, to) < 0) return -1;
+    return fcntl(to, F_SETFD, fl);
 }
 
 /* Add the entries again on the files now at their numbers. One whose set
@@ -1994,7 +2012,7 @@ API int close(int fd)
 {
     static int (*real_close)(int);
     if (!real_close) *(void **)&real_close = dlsym(RTLD_NEXT, "close");
-    if (fd >= 0 && fd == ux_keep_fd) return dup2(ux_keep_with, fd) < 0 ? -1 : 0;
+    if (fd >= 0 && fd == ux_keep_fd) return ux_dup2_keep_flags(ux_keep_with, fd) < 0 ? -1 : 0;
     return real_close(fd);
 }
 
@@ -2145,13 +2163,34 @@ int nvsnap_ucx_release(char *reply, size_t n)
         o->u.w.epr = NULL;
         o->u.w.n_epr = 0;
         free(o->u.w.alias);
-        if (ux_fd_aliases(o->u.w.efd, o->u.w.real_efd, &o->u.w.alias, &o->u.w.n_alias) < 0) ux_said_kcmp_file();
+        o->u.w.alias = NULL;
+        o->u.w.n_alias = 0;
+        int kcmp = 0;
+        /* The app's number (a dup of UCX's after a rebuild) must still be
+         * UCX's file: one the app closed may be another file of its own. */
+        int same = o->u.w.efd == o->u.w.real_efd ? 1 : ux_same_file(o->u.w.efd, o->u.w.real_efd);
+        if (same <= 0) {
+            snprintf(reply, n, "err UCX cannot be released: the app's number %d for a UCX worker's event fd %s",
+                     o->u.w.efd, same < 0 ? "cannot be proven to be the worker's file (kcmp(KCMP_FILE) refused or "
+                                            "closed)" : "is another file now");
+            pthread_mutex_unlock(&ux_mu);
+            return -1;
+        }
+        if (ux_fd_aliases(o->u.w.efd, o->u.w.real_efd, &o->u.w.alias, &o->u.w.n_alias, &kcmp) < 0) {
+            snprintf(reply, n, "err UCX cannot be released: %s%s: the app's dups of a UCX worker's event fd cannot "
+                     "be found, and would stop waking after a rebuild", kcmp ? "kcmp(KCMP_FILE): " : "/proc/self/fd: ",
+                     strerror(errno));
+            pthread_mutex_unlock(&ux_mu);
+            return -1;
+        }
         int *nums = ux_efd_numbers(o->u.w.efd, o->u.w.alias, o->u.w.n_alias);
-        int r = nums ? ux_epoll_entries_of(nums, 1 + o->u.w.n_alias, &o->u.w.epr, &o->u.w.n_epr) : (errno = ENOMEM, -1);
+        int r = nums ? ux_epoll_entries_of(nums, 1 + o->u.w.n_alias, &o->u.w.epr, &o->u.w.n_epr, &kcmp)
+                     : (errno = ENOMEM, -1);
         free(nums);
         if (r < 0) {
-            snprintf(reply, n, "err UCX cannot be released: this process's epoll sets cannot be read (%s): the "
-                     "app's watch on a UCX worker's event fd would be lost", strerror(errno));
+            snprintf(reply, n, "err UCX cannot be released: this process's epoll sets cannot be read (%s%s): the "
+                     "app's watch on a UCX worker's event fd would be lost", kcmp ? "kcmp(KCMP_EPOLL_TFD): " : "",
+                     strerror(errno));
             pthread_mutex_unlock(&ux_mu);
             return -1;
         }
@@ -2192,8 +2231,8 @@ int nvsnap_ucx_release(char *reply, size_t n)
          * dup of UCX's (after a rebuild), else when UCX closes it. */
         if (o->u.w.efd >= 0) {
             o->u.w.placeholder = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-            for (int i = 0; i < o->u.w.n_alias; i++) dup2(o->u.w.placeholder, o->u.w.alias[i]);  /* the app's dups */
-            if (o->u.w.real_efd != o->u.w.efd) dup2(o->u.w.placeholder, o->u.w.efd);
+            for (int i = 0; i < o->u.w.n_alias; i++) ux_dup2_keep_flags(o->u.w.placeholder, o->u.w.alias[i]);  /* the app's dups */
+            if (o->u.w.real_efd != o->u.w.efd) ux_dup2_keep_flags(o->u.w.placeholder, o->u.w.efd);
             else ux_keep_fd = o->u.w.efd, ux_keep_with = o->u.w.placeholder;
         }
         o->lib->worker_destroy(o->real);
@@ -2246,38 +2285,46 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
     if (s == UCS_OK && o->u.w.efd >= 0) {
         int fd;
         if ((s = o->lib->worker_get_efd(o->real, &fd)) == UCS_OK) {
-            /* The app's epoll entries on the stand-in, as they are now: made
-             * at the release, by the app while released (by any call), or by
-             * CRIU's restore. If they cannot be read, the release's. */
             /* The app's dups of the stand-in, as they are now: those the
              * release moved to it, and any the app made while released
-             * (one it closed is gone). If they cannot be found, the
-             * release's. */
-            int *al, nal;
-            if (o->u.w.placeholder >= 0 && ux_fd_aliases(o->u.w.placeholder, o->u.w.efd, &al, &nal) == 0) {
-                free(o->u.w.alias);
-                o->u.w.alias = al;
-                o->u.w.n_alias = nal;
-            } else if (o->u.w.placeholder >= 0) {
-                ux_said_kcmp_file();
-            }
-            struct ux_epreg *now;
-            int nn, *nums = ux_efd_numbers(o->u.w.efd, o->u.w.alias, o->u.w.n_alias);
-            if (nums && ux_epoll_entries_of(nums, 1 + o->u.w.n_alias, &now, &nn) == 0) {
-                free(o->u.w.epr);
-                o->u.w.epr = now;
-                o->u.w.n_epr = nn;
-            } else {
-                ux_ulog("epoll sets cannot be read (%s): watching worker event fd %d again as at the release",
-                        strerror(errno), o->u.w.efd);
+             * (one it closed is gone, and its number may be another file
+             * of the app's now). Then the app's epoll entries on the
+             * stand-in, as they are now: made at the release, by the app
+             * while released (by any call), or by CRIU's restore. If either
+             * cannot be known (kcmp refused, /proc unreadable), a number is
+             * not proven to be the app's dup or watch: nothing is moved,
+             * and the rebuild fails rather than dup2 over a file the app
+             * owns or report a watch that does not wake. */
+            int *al = NULL, nal = 0, kcmp = 0;
+            struct ux_epreg *now = NULL;
+            int nn = 0, *nums = NULL;
+            int same = o->u.w.placeholder < 0 ? (errno = EBADF, -1) : ux_same_file(o->u.w.efd, o->u.w.placeholder);
+            if (same <= 0 || ux_fd_aliases(o->u.w.placeholder, o->u.w.efd, &al, &nal, &kcmp) < 0 ||
+                !(nums = ux_efd_numbers(o->u.w.efd, al, nal)) ||
+                ux_epoll_entries_of(nums, 1 + nal, &now, &nn, &kcmp) < 0) {
+                int e = errno;
+                if (!same)
+                    ux_ulog("worker event fd %d: the app's number is another file now: left alone", o->u.w.efd);
+                else
+                    ux_ulog("worker event fd %d: %s%s: the app's number, dups and epoll watches of it cannot be proven",
+                            o->u.w.efd, kcmp || same < 0 ? "kcmp: " : "", strerror(e));
+                free(al);
+                free(nums);
+                return UCS_ERR_IO_ERROR;  /* as any failed step here: UCX work keeps waiting */
             }
             free(nums);
+            free(o->u.w.alias);
+            o->u.w.alias = al;
+            o->u.w.n_alias = nal;
+            free(o->u.w.epr);
+            o->u.w.epr = now;
+            o->u.w.n_epr = nn;
             uint64_t wake = 1;
             if (o->u.w.placeholder >= 0 && write(o->u.w.placeholder, &wake, sizeof(wake)) < 0) {}  /* wake a poll */
             o->u.w.real_efd = fd;
-            if (fd != o->u.w.efd && dup2(fd, o->u.w.efd) < 0) s = UCS_ERR_IO_ERROR;
+            if (fd != o->u.w.efd && ux_dup2_keep_flags(fd, o->u.w.efd) < 0) s = UCS_ERR_IO_ERROR;
             for (int i = 0; s == UCS_OK && i < o->u.w.n_alias; i++)
-                if (o->u.w.alias[i] != fd && dup2(fd, o->u.w.alias[i]) < 0) s = UCS_ERR_IO_ERROR;
+                if (o->u.w.alias[i] != fd && ux_dup2_keep_flags(fd, o->u.w.alias[i]) < 0) s = UCS_ERR_IO_ERROR;
             if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
             o->u.w.placeholder = -1;
             /* UCX keeps polling fd; the app polls efd and its dups: the same
