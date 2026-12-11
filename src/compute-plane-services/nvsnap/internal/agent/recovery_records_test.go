@@ -49,9 +49,10 @@ var notRecoveryRecords = map[string]string{
 // rootChangeTests drive each kind of recovery record across a checkpoint
 // root change, forward and back. A kind without one fails.
 var rootChangeTests = map[recordKind]func(*testing.T){
-	podHoldRecords: TestRollbackToTheOldRootThawsEveryHold,
-	captureMarkers: TestRecoverInterruptedSourcesAfterTheRootChanged,
-	restoreRecords: TestRestoreRecordsAfterTheRootChanged,
+	podHoldRecords:   TestRollbackToTheOldRootThawsEveryHold,
+	captureMarkers:   TestRecoverInterruptedSourcesAfterTheRootChanged,
+	restoreRecords:   TestRestoreRecordsAfterTheRootChanged,
+	hostAliasRecords: TestHostAliasRecordsAfterTheRootChanged,
 }
 
 func TestRecoveryRecordsOutliveARootChange(t *testing.T) {

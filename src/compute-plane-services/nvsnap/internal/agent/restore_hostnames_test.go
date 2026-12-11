@@ -482,14 +482,21 @@ func TestEnsureHostAliases_RetriesARewriteAndRefusesAnotherFile(t *testing.T) {
 	base := t.TempDir()
 	p := fakeHostsProc(t, base, 42, "", 1)
 	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"x"}}}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		time.Sleep(50 * time.Millisecond)
-		_ = os.WriteFile(p, []byte(kubeletHosts), 0o644)
-	}()
+	// kubelet's write lands right after the first read, which saw the
+	// file empty: the retry, not the order of goroutines, finds it.
+	var reads []int
+	testHostsHooks.Store(&hostsHooks{pid: 42, read: func(cur []byte) {
+		reads = append(reads, len(cur))
+		if len(reads) == 1 {
+			_ = os.WriteFile(p, []byte(kubeletHosts), 0o644)
+		}
+	}})
+	t.Cleanup(func() { testHostsHooks.Store(nil) })
 	err := ensureHostAliases(base, 42, aliases)
-	<-done
+	testHostsHooks.Store(nil)
+	if len(reads) < 2 || reads[0] != 0 {
+		t.Fatalf("reads %v: want an empty read, then another", reads)
+	}
 	want := kubeletHosts + hostsBlockBegin + "\n10.0.0.9\tx\n" + hostsBlockEnd + "\n"
 	if b, _ := os.ReadFile(p); err != nil || string(b) != want {
 		t.Fatalf("after kubelet's write landed: %q (%v), want %q", b, err, want)
@@ -716,5 +723,125 @@ func TestCapturedHostNames_EmptyFileMidRewriteIsAnError(t *testing.T) {
 	fakeHostsProc(t, base, 42, "", 1)
 	if got, err := capturedHostNames(base, 42, "10.245.21.34"); err == nil {
 		t.Errorf("empty hosts file: names %v, want an error", got)
+	}
+}
+
+// A sidecar's line added between the restore's look at the file and its
+// write is kept: the restore never writes over what it did not read.
+func TestEnsureHostAliases_KeepsALineAddedBeforeTheWrite(t *testing.T) {
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 42, kubeletHosts, 1)
+	before, _ := os.Stat(p)
+	const sidecar = "10.9.9.9\tmesh-peer\n"
+	testHostsHooks.Store(&hostsHooks{pid: 42, beforeWrite: func() {
+		f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = f.WriteString(sidecar)
+		_ = f.Close()
+	}})
+	t.Cleanup(func() { testHostsHooks.Store(nil) })
+	if err := ensureHostAliases(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	if !strings.Contains(string(b), sidecar) {
+		t.Errorf("the sidecar's line added before the write was lost:\n%s", b)
+	}
+	if got := resolveAll(string(b), "ldr-0"); !reflect.DeepEqual(got, []string{"10.0.0.9"}) {
+		t.Errorf("ldr-0 -> %v\n%s", got, b)
+	}
+	if after, _ := os.Stat(p); !os.SameFile(before, after) {
+		t.Error("hosts file replaced: a bind mount would keep the old inode")
+	}
+}
+
+// A block of the restore's that is there but not as wanted is never
+// rewritten (a rewrite could drop another writer's line): refused.
+func TestEnsureHostAliases_RefusesToRewriteADifferentBlock(t *testing.T) {
+	base := t.TempDir()
+	cur := kubeletHosts + hostsBlockBegin + "\n10.0.0.8\tldr-0\n" + hostsBlockEnd + "\n10.9.9.9 after\n"
+	p := fakeHostsProc(t, base, 42, cur, 1)
+	if err := ensureHostAliases(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}); err == nil {
+		t.Error("a different block rewritten, want a refusal")
+	}
+	if b, _ := os.ReadFile(p); string(b) != cur {
+		t.Errorf("file changed:\n%s", b)
+	}
+}
+
+// Names match without case in the group plan as in both resolvers.
+func TestGroupHostAliases_NameCaseVariantsAreOneName(t *testing.T) {
+	if _, err := groupHostAliases([][]string{{"Peer"}, {"peer"}}, []string{"10.0.0.1", "10.0.0.2"}); err == nil {
+		t.Error("one name in two cases at two addresses: accepted, want ambiguous")
+	}
+	got, err := groupHostAliases([][]string{{"Peer", "peer"}}, []string{"10.0.0.1"})
+	if err != nil || len(got) != 1 || len(got[0].Names) != 1 {
+		t.Errorf("case variants on one pod: %v (%v), want one name", got, err)
+	}
+}
+
+// Go's resolver drops a trailing dot: "a.b." and "a.b" are one name.
+func TestWithHostAliases_TrailingDotIsTheSameName(t *testing.T) {
+	for _, tc := range []struct{ dest, captured string }{
+		{"ldr-0.g.ns.svc.cluster.local.", "ldr-0.g.ns.svc.cluster.local"},
+		{"ldr-0.g.ns.svc.cluster.local", "ldr-0.g.ns.svc.cluster.local."},
+	} {
+		hosts := kubeletHosts + "10.7.7.7 " + tc.dest + "\n"
+		if _, err := withHostAliases([]byte(hosts), []hostAlias{{IP: "10.0.0.9", Names: []string{tc.captured}}}); err == nil {
+			t.Errorf("dest %q, captured %q: no collision", tc.dest, tc.captured)
+		}
+	}
+}
+
+// A block that would take the file past the read bound is refused: the
+// keeper could never read the file back.
+func TestWithHostAliases_OutputWithinTheReadBound(t *testing.T) {
+	hosts := kubeletHosts + "# " + strings.Repeat("y", maxHostsBytes-len(kubeletHosts)-4) + "\n"
+	if len(hosts) > maxHostsBytes {
+		t.Fatalf("setup: %d bytes", len(hosts))
+	}
+	if out, err := withHostAliases([]byte(hosts), []hostAlias{{IP: "10.0.0.9", Names: []string{"n"}}}); err == nil {
+		t.Errorf("%d bytes out, over the %d-byte bound: want an error", len(out), maxHostsBytes)
+	}
+}
+
+// Host-alias records outlive a data root change, forward and back: the
+// agent after it takes up the keeping.
+func TestHostAliasRecordsAfterTheRootChanged(t *testing.T) {
+	old := hostAliasKeepInterval
+	hostAliasKeepInterval = 10 * time.Millisecond
+	t.Cleanup(func() { hostAliasKeepInterval = old })
+	for _, tc := range []struct {
+		name          string
+		before, after func(state, r1, r2 string) Config
+	}{
+		{"older agent, then a new root", func(_, r1, _ string) Config { return Config{CheckpointDir: r1} },
+			func(state, r1, r2 string) Config {
+				return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+			}},
+		{"rolled back to the old root and image", func(state, r1, r2 string) Config {
+			return Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+		}, func(_, r1, _ string) Config { return Config{CheckpointDir: r1} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+			base := t.TempDir()
+			p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+			t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+			before := &Agent{config: tc.before(state, r1, r2)}
+			if err := before.writeHostAliasRecord(hostAliasRecord{PID: 4242, Start: 777,
+				Aliases: []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}}); err != nil {
+				t.Fatal(err)
+			}
+			after := &Agent{config: tc.after(state, r1, r2)}
+			after.recoverHostAliasKeepers(base, quietFabricLog())
+			waitHostsCond(t, func() bool {
+				b, _ := os.ReadFile(p)
+				return strings.Contains(string(b), "10.1.0.10\tldr-0\n")
+			}, "names kept by the agent after the root change")
+		})
 	}
 }

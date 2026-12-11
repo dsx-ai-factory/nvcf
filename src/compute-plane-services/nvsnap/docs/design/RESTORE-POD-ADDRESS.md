@@ -137,8 +137,15 @@ gets the same guards, except for the fallback above.
 
 Scope: `internal/agent/restore_hostnames.go`. A group capture records each pod's own names (kubelet's `/etc/hosts`
 line for the pod address). A group restore writes every captured name, with the new address of the pod that holds its
-rank, into each placeholder's `/etc/hosts` as one marked block, before the processes resume, and keeps the block there
-when kubelet rewrites the file.
+rank, into each placeholder's `/etc/hosts` as one marked block (`ensureHostAliases`), before the processes resume.
+kubelet rewrites the file whenever a container of the pod starts, which drops the block; the keeper
+(`runHostAliasKeeper`) checks the file every `hostAliasKeepInterval` (1 s) and appends the block again. A lookup between
+kubelet's rewrite and the keeper's next check can miss the names. The keeper's records (`hostAliasRecords`) are recovery
+records: an agent restarted after a data root change, forward or back, takes up the keeping.
+
+The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
+a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
+is read back after the append to check the block.
 
 A name the plan cannot place fails the group restore before any member restores: a name two captured pods claim, or
 a member captured without names beside members with them.
@@ -148,7 +155,8 @@ a sidecar's) gives a captured name another address, that member's restore fails.
 first line naming it and `getaddrinfo` and Go every line's address, so no line the restore writes makes the restored
 peer the only answer. The restore writes nothing (no partial block), records nothing, and fails with the colliding names
 as its reason (`hostNameCollision`). The pod then falls back to its cachedir or a cold start. A name the destination
-gives the same address is no collision. Names are matched without case.
+gives the same address is no collision. Names are matched as both resolvers match them: without case and without a
+trailing dot (`hostNameKey`); the group plan matches them the same way.
 
 After a successful restore, a collision a sidecar adds is logged by the keeper, which then leaves the file as it is; it
 never writes a partial block.

@@ -46,6 +46,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -121,17 +122,19 @@ func readHostsFile(procBase string, pid int) ([]byte, error) {
 	return d.readFile("hosts", maxHostsBytes)
 }
 
-// rewriteHostsFile writes b over the /etc/hosts of process pid, in place:
+// appendHostsFile appends b to the /etc/hosts of process pid, in place:
 // the file is kubelet's, bind-mounted into the container, so it keeps its
-// inode. Confined to the process's root; a name that is not a regular file
-// is refused without blocking on it.
-func rewriteHostsFile(procBase string, pid int, b []byte) error {
+// inode. It never truncates and never writes over a byte already there, so
+// a line another writer added at any time stays. Confined to the process's
+// root; a name that is not a regular file is refused without blocking on
+// it.
+func appendHostsFile(procBase string, pid int, b []byte) error {
 	d, err := openWorkloadDir(procBase, pid, "/etc")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = d.Close() }()
-	f, err := d.root.OpenFile("hosts", os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+	f, err := d.root.OpenFile("hosts", os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
 		return err
 	}
@@ -144,11 +147,7 @@ func rewriteHostsFile(procBase string, pid int, b []byte) error {
 		_ = f.Close()
 		return fmt.Errorf("%s/hosts: not a regular file", d.host)
 	}
-	if _, err := f.WriteAt(b, 0); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Truncate(int64(len(b))); err != nil {
+	if _, err := f.Write(b); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -212,6 +211,10 @@ func captureHostNames(procBase string, pid int, podIP string, req CheckpointRequ
 	return nil, nil
 }
 
+// hostNameKey is the form under which both resolvers match a hosts-file
+// name: without case, and without a trailing dot (Go drops it).
+func hostNameKey(n string) string { return strings.TrimSuffix(strings.ToLower(n), ".") }
+
 // hostAlias is one /etc/hosts line a restore writes.
 type hostAlias struct {
 	IP    string   `json:"ip"`
@@ -244,13 +247,13 @@ func groupHostAliases(names [][]string, newIPs []string) ([]hostAlias, error) {
 		}
 		var keep []string
 		for _, n := range ns {
-			if o, ok := owner[n]; ok {
+			if o, ok := owner[hostNameKey(n)]; ok {
 				if o != newIPs[i] {
 					return nil, fmt.Errorf("name %s belongs to two captured pods (%s, %s)", n, o, newIPs[i])
 				}
 				continue
 			}
-			owner[n] = newIPs[i]
+			owner[hostNameKey(n)] = newIPs[i]
 			keep = append(keep, n)
 		}
 		if len(keep) > 0 {
@@ -282,7 +285,8 @@ func (e *hostNameCollision) Error() string {
 // resolver every line's address (getaddrinfo then sorts them by RFC 6724),
 // so no place in the file makes the restored peer's address the only answer
 // in each, and a block without the name is a partial one. Names are matched
-// without case, as both resolvers match them.
+// as both resolvers match them (hostNameKey). A result over maxHostsBytes
+// is refused: the file could not be read back.
 func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 	if len(hosts) > maxHostsBytes {
 		// Writing back what was read would truncate the file.
@@ -328,7 +332,7 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 			continue // neither resolver takes the line
 		}
 		for _, n := range f[1:] {
-			other[strings.ToLower(n)] = append(other[strings.ToLower(n)], ip)
+			other[hostNameKey(n)] = append(other[hostNameKey(n)], ip)
 		}
 	}
 	var block strings.Builder
@@ -342,7 +346,7 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 			if n == "" || strings.ContainsAny(n, " \t\r\n#") {
 				return nil, fmt.Errorf("host name %q", n)
 			}
-			if slices.ContainsFunc(other[strings.ToLower(n)], func(o net.IP) bool { return !o.Equal(ip) }) {
+			if slices.ContainsFunc(other[hostNameKey(n)], func(o net.IP) bool { return !o.Equal(ip) }) {
 				collide = append(collide, n)
 			}
 		}
@@ -374,6 +378,9 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 		}
 		put()
 	}
+	if b.Len() > maxHostsBytes {
+		return nil, fmt.Errorf("/etc/hosts with the restore's names: over %d bytes", maxHostsBytes)
+	}
 	return b.Bytes(), nil
 }
 
@@ -387,6 +394,17 @@ const kubeletHostsHeader = "# Kubernetes-managed hosts file"
 // restore's read and its write).
 const kubeletHostsReadTries = 10
 
+// Test seams in ensureHostAliases: each read of the file of pid, and the
+// moment before the write (unset outside tests). Atomic: keepers of other
+// tests' placeholders run beside the test setting them.
+type hostsHooks struct {
+	pid         int
+	read        func(cur []byte)
+	beforeWrite func()
+}
+
+var testHostsHooks atomic.Pointer[hostsHooks]
+
 // errHostsChanging is a hosts file another writer is changing: it is left
 // alone, and tried again.
 var errHostsChanging = errors.New("being rewritten")
@@ -394,12 +412,15 @@ var errHostsChanging = errors.New("being rewritten")
 // ensureHostAliases puts the aliases' block into the placeholder's
 // /etc/hosts, on the file as it is now: nothing but the block is ever
 // written (withHostAliases), and nothing at all when the block is already
-// as wanted. A read within a kubelet rewrite (an empty file, no kubelet
-// header) is never written on; nor is a file that changed between the
-// read and the write (re-read just before it): each is tried again, a
-// bounded number of times. kubelet writes a pod's file (a few hundred
-// bytes) in one write(2), so a read sees it empty or whole. A collision
-// (withHostAliases) writes nothing.
+// as wanted. The block is only ever appended (appendHostsFile): a write
+// over the file could drop a line another writer added after the read,
+// so a block that is there but not as wanted (or not at the end of what
+// was read) is refused, never rewritten. A read within a kubelet rewrite
+// (an empty file, no kubelet header) is never written on; it is tried
+// again, a bounded number of times. kubelet writes a pod's file (a few
+// hundred bytes) in one write(2), so a read sees it empty or whole. After
+// the append the file is read back and must hold the block as wanted. A
+// collision (withHostAliases) writes nothing.
 func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 	p := fmt.Sprintf("%s/%d/root/etc/hosts", procBase, pid)
 	var n int
@@ -410,6 +431,9 @@ func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 		cur, err := readHostsFile(procBase, pid)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", p, err)
+		}
+		if h := testHostsHooks.Load(); h != nil && h.pid == pid && h.read != nil {
+			h.read(cur)
 		}
 		n = len(cur)
 		if !bytes.HasPrefix(cur, []byte(kubeletHostsHeader)) {
@@ -422,11 +446,21 @@ func ensureHostAliases(procBase string, pid int, aliases []hostAlias) error {
 		if bytes.Equal(cur, want) {
 			return nil
 		}
-		if now, err := readHostsFile(procBase, pid); err != nil || !bytes.Equal(now, cur) {
-			continue
+		if !bytes.HasPrefix(want, cur) {
+			return fmt.Errorf("%s: holds an nvsnap block other than this restore's; not rewritten (a rewrite could drop another writer's line)", p)
 		}
-		if err := rewriteHostsFile(procBase, pid, want); err != nil {
+		if h := testHostsHooks.Load(); h != nil && h.pid == pid && h.beforeWrite != nil {
+			h.beforeWrite()
+		}
+		if err := appendHostsFile(procBase, pid, want[len(cur):]); err != nil {
 			return fmt.Errorf("write %s: %w", p, err)
+		}
+		now, err := readHostsFile(procBase, pid)
+		if err != nil {
+			return fmt.Errorf("read back %s: %w", p, err)
+		}
+		if again, err := withHostAliases(now, aliases); err != nil || !bytes.Equal(again, now) {
+			return fmt.Errorf("%s: %w: the block is not as written on reading it back", p, errHostsChanging)
 		}
 		return nil
 	}
@@ -453,9 +487,9 @@ type hostAliasKeeper struct {
 	running map[string]*hostAliasRecord // by record key: what to keep
 }
 
-func (a *Agent) hostAliasRecordDir() string {
-	return filepath.Join(a.config.CheckpointDir, ".host-aliases")
-}
+// hostAliasRecordDir is where this run records its kept placeholders (a
+// recovery record: hostAliasRecords).
+func (a *Agent) hostAliasRecordDir() string { return a.recordDirs(hostAliasRecords)[0] }
 
 func hostAliasKey(pid int, start uint64) string {
 	return strconv.Itoa(pid) + "-" + strconv.FormatUint(start, 10)
@@ -485,15 +519,21 @@ func (a *Agent) pointRestoredHostNames(procBase string, pid int, aliases []hostA
 	return nil
 }
 
+// writeHostAliasRecord writes rec under every directory of its kind
+// (recordPaths): a data root change, forward or back, keeps it readable.
 func (a *Agent) writeHostAliasRecord(rec hostAliasRecord) error {
-	if err := os.MkdirAll(a.hostAliasRecordDir(), 0o755); err != nil {
-		return err
-	}
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(a.hostAliasRecordDir(), hostAliasKey(rec.PID, rec.Start)+".json"), b, 0o644)
+	return writeRecordCopies(a.recordPaths(hostAliasRecords, hostAliasKey(rec.PID, rec.Start)+".json"), b, 0o755, 0o644)
+}
+
+// dropHostAliasRecord removes every copy of the record of key.
+func (a *Agent) dropHostAliasRecord(key string) {
+	for _, p := range a.recordPaths(hostAliasRecords, key+".json") {
+		_ = os.Remove(p)
+	}
 }
 
 // keepHostAliases starts keeping rec's aliases, or hands the latest ones to
@@ -525,7 +565,7 @@ func (a *Agent) runHostAliasKeeper(procBase string, pid int, start uint64, key s
 		k.mu.Lock()
 		delete(k.running, key)
 		k.mu.Unlock()
-		_ = os.Remove(filepath.Join(a.hostAliasRecordDir(), key+".json"))
+		a.dropHostAliasRecord(key)
 	}()
 	t := time.NewTicker(every)
 	defer t.Stop()
@@ -550,19 +590,30 @@ func (a *Agent) runHostAliasKeeper(procBase string, pid int, start uint64, key s
 }
 
 // recoverHostAliasKeepers takes up the keeping an earlier run of the agent
-// did, for the placeholders still running; the others' records go.
+// did, for the placeholders still running, from every directory of the
+// records (recordDirs: a data root change hides none); the others' records
+// go. A record being written is left alone.
 func (a *Agent) recoverHostAliasKeepers(procBase string, log *logrus.Entry) {
-	dir, err := openConfinedDir(a.hostAliasRecordDir())
+	for _, d := range a.recordDirs(hostAliasRecords) {
+		a.recoverHostAliasKeepersIn(procBase, d, log)
+	}
+}
+
+func (a *Agent) recoverHostAliasKeepersIn(procBase, recDir string, log *logrus.Entry) {
+	dir, err := openConfinedDir(recDir)
 	if err != nil {
 		return
 	}
 	defer func() { _ = dir.Close() }()
-	entries, err := os.ReadDir(a.hostAliasRecordDir())
+	entries, err := os.ReadDir(recDir)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		p := filepath.Join(a.hostAliasRecordDir(), e.Name())
+		if isRecordTemp(e.Name()) {
+			continue
+		}
+		p := filepath.Join(recDir, e.Name())
 		var rec hostAliasRecord
 		b, err := dir.readFile(e.Name(), maxHostsBytes)
 		if err != nil || json.Unmarshal(b, &rec) != nil || rec.PID <= 0 || rec.Start == 0 ||
