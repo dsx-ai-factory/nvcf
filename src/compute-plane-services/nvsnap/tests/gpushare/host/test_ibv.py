@@ -122,7 +122,7 @@ int fake_gid_queries(void) { return gid_queries; }  /* GID table reads, either c
 void fake_move(void) { epoch++; counter[0] = 0; counter[1] = 50; }
 
 /* Knobs for the white-box cases (test_ibv.py PROBE). */
-static int port_block, port_in, fail_marker, fail_init, fail_destroy, err_opcode, async_calls, live_pds;
+static int port_block, port_in, fail_marker, fail_init, fail_destroy, fail_dereg, err_opcode, async_calls, live_pds;
 static uint32_t next_lkey;
 static struct fqp *event_qp;
 /* on: a port query stays in the provider until it is turned off. */
@@ -137,6 +137,7 @@ void fake_recv_go(void) { __atomic_store_n(&recv_go, 1, __ATOMIC_SEQ_CST); }
 void fake_fail_marker(int nth) { fail_marker = nth; }   /* the nth fence write's post fails */
 void fake_fail_init(int n) { fail_init = n; }           /* the next n moves to INIT fail */
 void fake_fail_destroy(int n) { fail_destroy = n; }     /* the next n queue pair destroys fail */
+void fake_fail_dereg(int n) { fail_dereg = n; }         /* the next n deregistrations fail */
 void fake_err_opcode(int on) { err_opcode = on; }       /* failed completions carry a receive's opcode */
 void fake_next_lkey(uint32_t k) { next_lkey = k; }
 void fake_raise_qp_event(struct ibv_qp *q) { event_qp = (struct fqp *)q; }
@@ -312,7 +313,14 @@ int ibv_query_pkey(struct ibv_context *c, uint8_t p, int i, __be16 *k) { (void)c
 int ibv_query_qp(struct ibv_qp *q, struct ibv_qp_attr *a, int m, struct ibv_qp_init_attr *ia)
 { (void)q; (void)a; (void)m; (void)ia; return 0; }
 struct ibv_pd *ibv_alloc_pd(struct ibv_context *c) { struct ibv_pd *p = calloc(1, sizeof(*p)); p->context = c; live_pds++; return p; }
-int ibv_dealloc_pd(struct ibv_pd *p) { free(p); live_pds--; return 0; }
+/* As the kernel: a protection domain, or a completion queue, still in use by
+ * a live object is not destroyed (EBUSY). */
+int ibv_dealloc_pd(struct ibv_pd *p)
+{
+    for (int i = 0; i < n_qps; i++) if (qps[i]->live && qps[i]->q.pd == p) return EBUSY;
+    for (int i = 0; i < n_mrs; i++) if (mrs[i]->live && mrs[i]->m.pd == p) return EBUSY;
+    free(p); live_pds--; return 0;
+}
 struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int access)
 {
     (void)access;
@@ -325,7 +333,7 @@ struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int acces
     mrs[n_mrs++] = m;
     return &m->m;
 }
-int ibv_dereg_mr(struct ibv_mr *m) { ((struct fmr *)m)->live = 0; return 0; }
+int ibv_dereg_mr(struct ibv_mr *m) { if (fail_dereg && fail_dereg--) return EBUSY; ((struct fmr *)m)->live = 0; return 0; }
 struct ibv_cq *ibv_create_cq(struct ibv_context *c, int cqe, void *x, struct ibv_comp_channel *ch, int v)
 {
     (void)ch; (void)v;
@@ -333,7 +341,11 @@ struct ibv_cq *ibv_create_cq(struct ibv_context *c, int cqe, void *x, struct ibv
     q->c.context = c; q->c.cqe = cqe; q->c.cq_context = x; q->live = 1;
     return &q->c;
 }
-int ibv_destroy_cq(struct ibv_cq *c) { ((struct fcq *)c)->live = 0; return 0; }
+int ibv_destroy_cq(struct ibv_cq *c)
+{
+    for (int i = 0; i < n_qps; i++) if (qps[i]->live && (qps[i]->q.send_cq == c || qps[i]->q.recv_cq == c)) return EBUSY;
+    ((struct fcq *)c)->live = 0; return 0;
+}
 struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
 {
     struct fqp *q = calloc(1, sizeof(*q));
@@ -583,7 +595,7 @@ static int probe_broadcast(pthread_cond_t *c)
 
 #define FK(ret, name, ...) static ret (*name)(__VA_ARGS__)
 FK(void, fake_move, void); FK(void, fake_port_block, int); FK(void, fake_fail_marker, int);
-FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
+FK(void, fake_fail_init, int); FK(void, fake_fail_destroy, int); FK(void, fake_fail_dereg, int); FK(void, fake_err_opcode, int); FK(void, fake_next_lkey, uint32_t);
 FK(void, fake_raise_qp_event, struct ibv_qp *); FK(int, fake_async_calls, void); FK(int, fake_live_pds, void);
 FK(int, fake_qp_state, struct ibv_qp *); FK(int, fake_qp_receives, struct ibv_qp *); FK(int, fake_port_in, void);
 FK(void, fake_gid, int, int); FK(void, fake_gid_ex_fail, int); FK(int, fake_qp_sgid, struct ibv_qp *); FK(void, fake_ib, int); FK(int, fake_gid_queries, void);
@@ -591,7 +603,7 @@ FK(void, fake_recv_hold, void); FK(int, fake_recv_in, void); FK(void, fake_recv_
 static void fakes(void)
 {
 #define G(name) *(void **)&name = dlsym(real_lib, #name); if (!name) { printf("no %s\n", #name); exit(2); }
-    G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_err_opcode);
+    G(fake_move); G(fake_port_block); G(fake_fail_marker); G(fake_fail_init); G(fake_fail_destroy); G(fake_fail_dereg); G(fake_err_opcode);
     G(fake_next_lkey); G(fake_raise_qp_event); G(fake_async_calls); G(fake_live_pds); G(fake_qp_state);
     G(fake_qp_receives); G(fake_port_in); G(fake_gid); G(fake_gid_ex_fail); G(fake_qp_sgid); G(fake_ib); G(fake_gid_queries);
     G(fake_recv_hold); G(fake_recv_in); G(fake_recv_go); G(fake_sends);
@@ -945,6 +957,35 @@ int main(int argc, char **argv)
         n = cq->context->ops.poll_cq(cq, 16, wc);
         for (int i = 0; i < n; i++) k += wc[i].wr_id == MARKER;
         printf("fence=%d fence_again=%d markers_to_nccl=%d\n", r, again, k);
+        return 0;
+    }
+    if (!strcmp(c, "refusedestroy")) {
+        /* The provider refuses each destroy once: the completion queue and
+         * the protection domain while queue pairs use them, the queue pair
+         * and the registration by a knob. Each object must stay tracked
+         * (and the queue pair keep its receives), so NCCL can destroy it
+         * later and a suspend still sees it; then every destroy succeeds. */
+        up(1);
+        struct ibv_recv_wr rw = { .wr_id = 5 }, *rb;
+        qa->context->ops.post_recv(qa, &rw, &rb);
+#define TRACKED(arr, n, o) ({ int f_ = 0; for (int i_ = 0; i_ < (n); i_++) f_ |= (void *)(arr)[i_] == (void *)(o); f_; })
+        int rcq = ibv_destroy_cq(cq), rpd = ibv_dealloc_pd(pd);
+        fake_fail_destroy(1); int rqp = ibv_destroy_qp(qa);
+        fake_fail_dereg(1); int rmr = ibv_dereg_mr(mr);
+        struct vqp *va = (struct vqp *)qa;
+        int slot_kept = va->slot < 0 || __atomic_load_n(&qslots[va->slot / QCHUNK][va->slot % QCHUNK], __ATOMIC_SEQ_CST) == va;
+        printf("refused=%d%d%d%d tracked=%d%d%d%d qp_slot=%d qp_receives=%d\n", rcq != 0, rpd != 0, rqp != 0, rmr != 0,
+               TRACKED(cqs, n_cqs, cq), TRACKED(pds, n_pds, pd), TRACKED(qps, n_qps, qa), TRACKED(mrs, n_mrs, mr),
+               slot_kept, va->n_recvs);
+        fflush(stdout);
+        /* One statement each: the operands of | are not sequenced, and a
+         * completion queue or domain still in use is refused. */
+        int again = ibv_destroy_qp(qa);
+        again |= ibv_destroy_qp(qb);
+        again |= ibv_dereg_mr(mr);
+        again |= ibv_destroy_cq(cq);
+        again |= ibv_dealloc_pd(pd);
+        printf("again=%d left=%d%d%d%d\n", again, n_cqs, n_pds, n_qps, n_mrs);
         return 0;
     }
     if (!strcmp(c, "dupwrid")) {
@@ -2037,6 +2078,13 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["fence"], "0", out)
         self.assertEqual(out["fence_again"], "0", out)
         self.assertEqual(out["markers_to_nccl"], "0", "a fence write's completion went to NCCL")
+
+    def test_refused_destroy_keeps_the_object_tracked(self):
+        out = self.probe("refusedestroy")
+        self.assertEqual(out["refused"], "1111", out)
+        self.assertEqual((out["tracked"], out["qp_slot"], out["qp_receives"]), ("1111", "1", "1"),
+                         "a destroy the provider refused dropped the object's tracking (cq, pd, qp, mr)")
+        self.assertEqual((out["again"], out["left"]), ("0", "0000"), self.probe_stdout)
 
     def test_rejected_receive_keeps_an_older_one_with_the_same_wr_id(self):
         out = self.probe("dupwrid")

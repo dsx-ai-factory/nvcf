@@ -574,10 +574,72 @@ where NCCL reads it. For each GID a queue pair uses (only those), `load`
 uses the entry at the index NCCL used if it still matches, otherwise the
 first matching index on the port, and refuses the restore when none matches
 or the type could not be told (a RoCE version that differs from the peer's
-would not connect). Other users of verbs in the process (UCX, NIXL) are not
-covered: their devices still fail the dump, which rolls the workload back,
-unless they release them first. ModelExpress (`mx-pause`) and vLLM's NIXL
-KV connector (`nixl-pause`) do, before `quiesce`, while NCCL still holds its
+would not connect). Other users of verbs in the process (an NCCL net
+plugin such as Spectrum-X's, UCX, NIXL) are not covered: their devices
+still fail the dump, which rolls the workload back, unless they release
+them first. `quiesce` refuses RDMA left outside libnvsnap_ibv and names the
+loaded objects that link libibverbs, for example `err 8 RDMA device file(s)
+open, 0 mapped, outside NCCL's verbs library (objects linking libibverbs:
+/opt/nixl/lib/libuct_ib.so): CRIU cannot dump them`. gpushare defines no
+verbs function: a process can load several copies of libibverbs (NIXL
+bundles its own), and each user must reach its own. DEVX (mlx5dv) channel
+files are counted in that message, but alone they refuse nothing (UCX's IB
+transport keeps one).
+
+NCCL GIN, RMA and net plugins (`docker/agent/gpushare/nvsnap_rdma_users.c`)
+are refused at the start of `quiesce`, before any gate closes, so the
+workload runs on unchanged and the capture rolls back cold. gpushare sees
+them through the lookups NCCL makes with `dlsym` on a handle, and hands
+back only functions that call the ones asked for:
+
+- GIN and RMA contexts of a plugin: NCCL names each table
+  `ncclGinPlugin_vN` or `ncclRmaPlugin_vN` (NCCL 2.31 looks GIN v14 and v13
+  up, and RMA v15, v14 and v13). A lookup of a version gpushare knows gets
+  a copy of the plugin's table whose entries call the plugin's current ones
+  (an entry the plugin fills in later appears at the next call, and as
+  each call returns: NCCL calls `devices` straight after `init`, which may
+  fill it in); `createContext` and `destroyContext` also count live
+  contexts, and one under way counts. One table looked up at two versions
+  gets a copy for each. `err NCCL GIN is in use (2 device context(s),
+  plugin SPCX_GIN, type GDAKI): GPU kernels hold NIC queues and doorbells
+  that no release can take back`. An `ncclRmaPlugin_v*` table, and
+  `ncclGinPlugin_v13` looked up after `ncclRmaPlugin_v13` is not found
+  (NCCL 2.31 `rma_v13.cc`), count as RMA: `err NCCL RMA is in use (...)`.
+  Any other version of either name (a later NCCL's), or more tables than
+  slots, is handed out unchanged and refuses every capture: `err NCCL RMA
+  plugin X (ncclRmaPlugin_v16) is loaded and its contexts are not counted:
+  RMA use cannot be ruled out`. Once `quiesce` has drained (the memory gate
+  closed), a `createContext` waits, before it reaches the plugin, until the
+  gates open again (`resume`, or a refusal): no context is made while the
+  process is quiesced or released. One under way when the gate closed
+  refuses that `quiesce`, and `release` checks again before anything goes.
+- GIN of NCCL's own GDAKI backend: its DOCA layer dlopens libmlx5 and looks
+  up `mlx5dv_devx_obj_create`/`_destroy`; its queue pairs and completion
+  queues are DEVX objects, and nothing else in NCCL makes them. gpushare
+  counts the live objects made from libnccl, until libmlx5 has destroyed
+  them (one whose destroy failed stays counted): `err NCCL GIN is in use (N
+  DEVX object(s), plugin NCCL built-in, type GDAKI): ...`. They live until
+  NCCL tears GIN down, whatever made the connections (a device
+  communicator, a symmetric window). As for a plugin's `createContext`, a
+  create through these waits while the process is quiesced or released,
+  and `release` refuses any such object live or under way (`err N DEVX
+  object(s) made through dlsym are live or being made ...`) before
+  anything goes. NCCL's GIN proxy backend
+  (host-initiated, over NCCL's own verbs) has no such signal and is not
+  refused.
+- NIC doorbells registered for GPU access (`CU_MEMHOSTREGISTER_IOMEMORY`
+  over a mapping of an RDMA device, as DOCA exports a queue pair's
+  doorbell): `err N NIC doorbell page(s) registered for GPU access ...`.
+- Net plugins: a lookup of `ncclNetPlugin_v*` or `ncclCollNetPlugin_v*`
+  records the plugin's name and object. A plugin that links libibverbs,
+  with RDMA files left outside libnvsnap_ibv: `err NCCL net plugin SPCX
+  holds RDMA (12 device file(s), 72 DEVX event file(s)): not releasable
+  yet` (the counts are the process's, outside NCCL's verbs library).
+
+The agent's preflight names a loaded `libnccl-net*` library in its RDMA
+warning; GIN is not visible from there.
+ModelExpress (`mx-pause`) and vLLM's NIXL
+KV connector (`nixl-pause`) release theirs before `quiesce`, while NCCL still holds its
 devices. Their checks that no RDMA is left (device files, verbs event files
 and device mappings) skip NCCL's files, which the library names
 (`nvsnap_ibv_fds`), and mappings of those devices: another user's open file
@@ -696,6 +758,59 @@ rollback.
     `DIR/out` and waits for `DIR/in` (all nodes' `out` files concatenated) to
     re-import from at `remap`. The driver must remove `DIR/out` and `DIR/in`
     before `resume`, or a stale list from the previous cycle is merged.
+  - Memory vote (`suspend --memory-vote MS`): after `release`, each node
+    writes `DIR/m`, `<attempt> fit|refuse|unknown <need MiB> <headroom MiB>`
+    (`<attempt>` is the quiesce attempt that got `go`; headroom `-1`: no
+    limit, `-2` with `unknown`: NVML or the limit cannot be read), and waits
+    for `DIR/md`, `<attempt> go` or `<attempt> abort`. The driver answers
+    once every node has voted: `abort` if any voted `refuse` (how it counts
+    `unknown` is its choice), else `go`, the same verdict to every node. On
+    `abort` every node prints a `refused:` line and rolls back: `load`, the
+    handle exchange, `remap`, then its launches stay held until every node
+    has resumed (`DIR/resumed` and `DIR/o`, as `--sync-open`), or `MS`, so
+    no node runs multicast work before another has bound it. Every node
+    takes part, even one with no process that has a control socket (it
+    released nothing): it writes an empty `DIR/out` and `DIR/resumed`, so
+    the driver's merge and open never wait on it. The driver
+    must keep serving the exchange and sync-open after an `abort`.
+    - A node whose `release` fails votes `<attempt> refuse -1 -2` at once
+      (no figures), so the driver aborts the other nodes instead of leaving
+      them to their deadline, and rolls back with them as on `abort`. It sends
+    one verdict per attempt to every node and never changes it. (The agent
+    does not drive the memory vote yet: this is the contract it must meet.)
+    - Claiming a vote: the driver counts only a vote it has claimed, by
+      renaming `DIR/m` to `DIR/mc` (an atomic step on the node's
+      filesystem, so the node's agent does it) and reading `DIR/mc`. A
+      `refuse` that appears in `DIR/m` later is claimed the same way, and
+      means `abort`.
+    - No verdict by `--timeout-ms`: a node that voted `fit` or `unknown`
+      tries to take its vote back by removing `DIR/m`. Exactly one of the
+      removal and the driver's claim succeeds. If the removal succeeds, the
+      driver never read the vote and cannot send `go` to any node for this
+      attempt: the node writes `refuse` to `DIR/m`, which aborts the other
+      nodes, and rolls back (`refused: no memory vote verdict by the deadline
+      (this node took its vote back before the driver read it, ...)`). If
+      the removal fails (the driver claimed the vote, or `DIR/m` cannot be
+      removed), the vote may count toward a `go`. The node then waits
+      another `MS` for the verdict and follows it.
+    - Still no verdict: the node neither rolls back nor checkpoints, since
+      another node may have been told `go`. That node has released for
+      good, so this node's `remap` would wait on handles that never come.
+      It stays released with its launches held (`release` ended their
+      lease) and exits with `refused: no memory vote verdict, and this
+      node's vote may have counted toward a "go" another node took` and
+      `suspend failed and so did the rollback`. A failed rollback prints the
+      same line. The agent reads that line as a source left suspended
+      (`gpushare.go` `suspendRollbackFailed`) and replaces every pod of the
+      group, which ends the hold. This case needs a driver that stops
+      answering mid-vote.
+    - A node that voted `refuse` gives up at `--timeout-ms`: no driver sends
+      `go` over a `refuse`.
+
+    So a node rolls back only on `abort`, or when it has shown that no node
+    can be told `go`. A node told `go` checkpoints. No two nodes of an
+    attempt act on different verdicts. A usage over the limit (cgroup v2
+    allows it for a while) is headroom 0, not "no limit".
 - Scope: exporters on the same node are found among the processes in the
   same pid namespace.
 - The app's own cuMem allocations: the driver checkpoint copies any it is
@@ -742,14 +857,15 @@ rollback.
   MiB into host memory; ...`. Without NVML's per-process figures (also when
   NVML lists none of the pids: another pid namespace) or a readable limit it
   says `memory guard: ...; not checked` and goes on.
-  With `--fabric-map` it refuses only when the session has one GPU member,
+  With `--fabric-map` and `--memory-vote`, the nodes vote (see the memory
+  vote above) and one refusal rolls every node back. Without
+  `--memory-vote`, it refuses only when the session has one GPU member,
   which whoever drives the session writes to `DIR/members` (a group
   capture's only GPU pod): its rollback waits on no peer. With more members,
   or no `DIR/members`, it reports an overrun (`...; not refused in a
   --fabric-map session of ...`) and goes on: by then this node, and maybe its
   peers, have released, and a rollback would wait on handles that peers
-  which suspended never send. Refusing a multi-node suspend needs a decision
-  before any node releases.
+  which suspended never send.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.
