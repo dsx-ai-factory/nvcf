@@ -88,6 +88,19 @@ type invocationHold struct {
 	ignored atomic.Pointer[os.FileInfo]
 }
 
+// stateFileOps change the state file. Tests swap them to fail the way a
+// read-only volume does, which a chmod cannot do for root.
+type stateFileOps struct {
+	write  func(path string, v any) error
+	remove func(path string) error
+}
+
+var stateOps = func() *atomic.Pointer[stateFileOps] {
+	p := new(atomic.Pointer[stateFileOps])
+	p.Store(&stateFileOps{write: writeFileAtomic, remove: os.Remove})
+	return p
+}()
+
 // errNoStateDir means the state directory does not exist: the agent is not
 // present, nothing is written, and the worker does not hold.
 var errNoStateDir = errors.New("invocation hold: state directory does not exist")
@@ -253,7 +266,7 @@ func (h *invocationHold) release() {
 // discardState removes the state file. A missing file is not an error. If
 // the file cannot be removed, readiness ignores it from now on.
 func (h *invocationHold) discardState() {
-	err := os.Remove(h.stateFile)
+	err := stateOps.Load().remove(h.stateFile)
 	if err == nil || errors.Is(err, os.ErrNotExist) {
 		return
 	}
@@ -288,7 +301,7 @@ func (h *invocationHold) writeState(s holdState) error {
 		}
 		return errNoStateDir
 	}
-	if err := writeFileAtomic(h.stateFile, s); err != nil {
+	if err := stateOps.Load().write(h.stateFile, s); err != nil {
 		h.log().Warn("invocation hold: failed to write state", zap.String("file", h.stateFile), zap.Error(err))
 		return err
 	}

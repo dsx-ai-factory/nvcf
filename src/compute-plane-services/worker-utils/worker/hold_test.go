@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -367,12 +368,19 @@ func (f *holdFixture) requireReadinessMatchesPull(t *testing.T, done chan error,
 	require.Equal(t, wantBlocked, blocked, "%s: pull blocked", step)
 }
 
-// readOnlyDir makes dir read-only (no file can be created, replaced or
-// removed in it) until test cleanup.
-func readOnlyDir(t *testing.T, dir string) {
+// failStateChanges makes every write and removal of the state file fail
+// with a permission error, as on a read-only volume, until the returned
+// function or test cleanup restores them.
+func failStateChanges(t *testing.T) (restore func()) {
 	t.Helper()
-	require.NoError(t, os.Chmod(dir, 0o555))
-	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	real := stateOps.Load()
+	stateOps.Store(&stateFileOps{
+		write:  func(string, any) error { return fs.ErrPermission },
+		remove: func(string) error { return fs.ErrPermission },
+	})
+	restore = func() { stateOps.Store(real) }
+	t.Cleanup(restore)
+	return restore
 }
 
 // TestInvocationHold_ReadinessMatchesPullWhenStateCannotBeWritten covers
@@ -391,7 +399,7 @@ func TestInvocationHold_ReadinessMatchesPullWhenStateCannotBeWritten(t *testing.
 
 	t.Run("held:true cannot be written", func(t *testing.T) {
 		f := newHoldFixture(t, 10*time.Millisecond)
-		readOnlyDir(t, filepath.Dir(f.stateFile))
+		failStateChanges(t)
 		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
 		f.requireReadinessMatchesPull(t, f.startWaitChan(t), false, "hold with an unwritable state")
 	})
@@ -401,7 +409,7 @@ func TestInvocationHold_ReadinessMatchesPullWhenStateCannotBeWritten(t *testing.
 		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
 		done := f.startWaitChan(t)
 		f.requireReadinessMatchesPull(t, done, true, "held")
-		readOnlyDir(t, filepath.Dir(f.stateFile))
+		failStateChanges(t)
 		require.NoError(t, os.Remove(f.holdFile))
 		require.Eventually(t, func() bool { return !pullBlocked(t, done, 0) }, 2*time.Second, 10*time.Millisecond)
 		f.requireReadinessMatchesPull(t, done, false, "released, state directory read-only")
@@ -414,7 +422,7 @@ func TestInvocationHold_ReadinessMatchesPullWhenStateCannotBeWritten(t *testing.
 		require.Eventually(t, func() bool { s, ok := f.state(t); return ok && s.Held },
 			2*time.Second, 5*time.Millisecond, "first worker never reported held")
 		require.NoError(t, os.Remove(f.holdFile))
-		readOnlyDir(t, filepath.Dir(f.stateFile))
+		failStateChanges(t)
 
 		f.restart(10 * time.Millisecond)
 		assert.Equal(t, http.StatusOK, f.readyStatus(), "a stale held:true from an earlier run must not withhold readiness")
@@ -424,11 +432,10 @@ func TestInvocationHold_ReadinessMatchesPullWhenStateCannotBeWritten(t *testing.
 
 	t.Run("an ignored stale file does not hide a new hold", func(t *testing.T) {
 		f := newHoldFixture(t, 10*time.Millisecond)
-		stateDir := filepath.Dir(f.stateFile)
 		require.NoError(t, os.WriteFile(f.stateFile, []byte(`{"held":true}`), 0o644))
-		require.NoError(t, os.Chmod(stateDir, 0o555))
+		restore := failStateChanges(t)
 		f.restart(10 * time.Millisecond)
-		require.NoError(t, os.Chmod(stateDir, 0o755))
+		restore()
 		assert.Equal(t, http.StatusOK, f.readyStatus(), "stale held:true ignored")
 
 		f.setDeadline(t, rfc3339(time.Now().Add(time.Hour)))
