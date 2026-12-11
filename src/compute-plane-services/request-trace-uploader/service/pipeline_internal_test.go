@@ -6,6 +6,8 @@ package service
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -138,6 +140,119 @@ func TestRunArmsDrainDeadlinesBeforeWaitingForRelease(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Errorf("%s was not armed while shutdown waited for the drain lock", work.name)
 		}
+	}
+}
+
+func TestRunCutsOffExtensionBeforeWaitingForRelease(t *testing.T) {
+	for _, mode := range []struct {
+		name    string
+		ungated []string
+	}{{"gated only", nil}, {"with ungated paths", []string{"/callback"}}} {
+		t.Run(mode.name, func(t *testing.T) {
+			spool := uploadertest.NewSpool(t, config.DefaultSegmentPrefix)
+			task := &drainContextTask{flushing: make(chan context.Context, 1)}
+			u := newInternalUploader(t, spool, backendtest.NewFake())
+			u.cfg.HealthAddr = "127.0.0.1:0"
+			u.cfg.DrainTimeout = 200 * time.Millisecond
+			u.cfg.DrainQuiet = 100 * time.Millisecond
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			requestStarted := make(chan context.Context, 1)
+			u.extraLn = listener
+			u.ext = Extension{Addr: listener.Addr().String(), Spool: task, UngatedPaths: mode.ungated, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/callback" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				requestStarted <- r.Context()
+				<-r.Context().Done()
+			})}
+			attempted := make(chan struct{}, 1)
+			u.point = func(name string) {
+				if name == pointDrainLockAttempt {
+					attempted <- struct{}{}
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- u.Run(ctx) }()
+			defer func() {
+				cancel()
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Errorf("Run: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("Run did not finish after releasing the drain lock")
+				}
+			}()
+			// The periodic flush starts after readiness and admission are set.
+			select {
+			case <-task.flushing:
+			case <-time.After(5 * time.Second):
+				t.Fatal("periodic flush did not start")
+			}
+			requestCtx, cancelRequest := context.WithCancel(context.Background())
+			request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, "http://"+listener.Addr().String()+"/hook", nil)
+			if err != nil {
+				cancelRequest()
+				t.Fatal(err)
+			}
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+			posted := make(chan struct{})
+			go func() {
+				defer close(posted)
+				if resp, err := client.Do(request); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			defer func() {
+				cancelRequest()
+				select {
+				case <-posted:
+				case <-time.After(5 * time.Second):
+					t.Error("extension client did not finish")
+				}
+			}()
+			var handlerCtx context.Context
+			select {
+			case handlerCtx = <-requestStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("gated request did not start")
+			}
+			u.drainMu.Lock()
+			defer u.drainMu.Unlock()
+			cancel()
+			select {
+			case <-attempted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown did not attempt the drain lock")
+			}
+			// No client timeout or cancellation can satisfy this assertion.
+			// The watchdog allows scheduling slack around the 100 ms listener
+			// deadline, but the release lock remains held throughout the wait.
+			select {
+			case <-handlerCtx.Done():
+			case <-time.After(5 * time.Second):
+				t.Error("gated request was not cut off while shutdown waited for the drain lock")
+			}
+			if len(mode.ungated) > 0 {
+				callbackClient := &http.Client{Timeout: 5 * time.Second}
+				resp, err := callbackClient.Get("http://" + listener.Addr().String() + "/callback")
+				if err != nil {
+					t.Fatalf("ungated request: %v", err)
+				}
+				_ = resp.Body.Close()
+				callbackClient.CloseIdleConnections()
+				if resp.StatusCode != http.StatusNoContent {
+					t.Errorf("ungated status = %d, want 204 while Run holds the spool", resp.StatusCode)
+				}
+			}
+		})
 	}
 }
 

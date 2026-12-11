@@ -603,7 +603,6 @@ func (u *Uploader) Run(ctx context.Context) error {
 	defer scanCutoff.Stop()
 	listenerCtx, stopListener := context.WithTimeout(work, min(u.cfg.DrainTimeout/2, u.cfg.DrainTimeout-u.cfg.DrainQuiet))
 	defer stopListener()
-	u.beginDrain()
 	close(stopScan)
 	// The extension stops taking requests now. It stops beside the quiet
 	// wait, not after it, so the wait does not hold it back. Its requests
@@ -611,7 +610,10 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// they wrote is read. The listener stops by half the drain timeout, and no
 	// later than the wait's cutoff, so the flush and delivery keep
 	// the rest. Its ungated paths stay served until Run returns.
+	// Start the cutoff before waiting on the release lock: the listener
+	// context alone does not cancel in-flight extension request contexts.
 	extDone := u.stopExtension(listenerCtx, work, stopGated, endFlushLoop)
+	u.beginDrain()
 	scanLoop.Wait()
 	stopPollLoop := func() {
 		stopPollWork()
