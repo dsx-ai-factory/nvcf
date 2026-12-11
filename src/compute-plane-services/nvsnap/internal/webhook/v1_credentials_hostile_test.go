@@ -72,7 +72,9 @@ func TestHostile_AdmissionJudgesWhereEachPathLands(t *testing.T) {
 		"a claim over the cache holds the path": {env: []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/token"}}, mount: "/opt/nvsnap/cache", inject: true},
 		"the cache under the claim's sibling":   {env: []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/token"}}, mount: "/opt/nvsnap/other"},
 		"a working directory with a colon":      {dir: "/tmp/a:/opt/nvsnap/cache", inject: true},
-		"a value the template replaces":         {env: []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/nvsnap/cache/hf"}}, inject: true},
+		// The kubelet passes the working directory to the runtime as written.
+		"a working directory with a reference": {env: []corev1.EnvVar{{Name: "D", Value: "nvsnap/cache"}}, dir: "/opt/$(D)", inject: true},
+		"a value the template replaces":        {env: []corev1.EnvVar{{Name: "HF_HOME", Value: "/opt/nvsnap/cache/hf"}}, inject: true},
 		"a reference to a replaced value": {env: []corev1.EnvVar{{Name: "X", Value: "/opt/nvsnap/cache/hf"},
 			{Name: "NETRC", Value: "$(X)/.netrc"}, {Name: "X", Value: "/tmp"}}},
 	} {
@@ -111,8 +113,18 @@ func TestHostile_AdmissionProbeKeepsWhatThePatchKeeps(t *testing.T) {
 	if !keep["HF_HOME"] {
 		t.Fatalf("HF_HOME on the claim not kept: %v", keep)
 	}
-	if p := m.cacheDirPatchesKeeping(pod, keep); p == nil {
-		t.Error("refused the cachedir for a value the pod will not have (MODEL_INDEX=/opt/nvsnap/model2)")
+	p := m.cacheDirPatchesKeeping(pod, keep)
+	if p == nil {
+		t.Fatal("refused the cachedir for a value the pod will not have (MODEL_INDEX=/opt/nvsnap/model2)")
+	}
+	added := map[string]bool{}
+	for _, op := range p {
+		if e, ok := op.Value.(corev1.EnvVar); ok && op.Op == "add" {
+			added[e.Name] = true
+		}
+	}
+	if added["HF_HOME"] || !added["MODEL_INDEX"] {
+		t.Errorf("the patch sets %v; want MODEL_INDEX and not HF_HOME (the pod keeps its own)", added)
 	}
 }
 
@@ -135,9 +147,19 @@ func TestHostile_JudgeResolvesSubPathExpr(t *testing.T) {
 			env: []corev1.EnvVar{{Name: "HF_HOME", Value: "/x/hub"}}, denied: true},
 		"model through its subtree": {mounts: at("model/$(S)"),
 			env: []corev1.EnvVar{{Name: "S", Value: "a"}, {Name: "HF_HOME", Value: "/x/hub"}}},
+		// $$ is a literal $: the subtree is model/$(S), resolved.
+		"an escaped reference in the subtree": {mounts: at("model/$$(S)"),
+			env: []corev1.EnvVar{{Name: "HF_HOME", Value: "/x/hub"}}},
+		// The last binding of S is a reference admission cannot read: the
+		// earlier S=model does not decide the subtree.
+		"a subtree from a binding a reference replaced": {mounts: at("$(S)"),
+			env: []corev1.EnvVar{{Name: "S", Value: "model"}, {Name: "S", ValueFrom: &corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{Key: "s"}}},
+				{Name: "HF_HOME", Value: "/x/hub"}}, denied: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := CachedirJudge(tc.mounts, tc.env, ""); (len(got) > 0) != tc.denied {
+			pod := cacheDirPod() // judged as admission judges a pod: env as written
+			pod.Spec.Containers[0].VolumeMounts, pod.Spec.Containers[0].Env = tc.mounts, tc.env
+			if got := CachedirEnvDenied(pod); (len(got) > 0) != tc.denied {
 				t.Errorf("denials %v, want denied %v", got, tc.denied)
 			}
 		})

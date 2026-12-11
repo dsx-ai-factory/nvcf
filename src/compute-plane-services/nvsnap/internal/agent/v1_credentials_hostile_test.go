@@ -17,6 +17,11 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace/noop"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -839,3 +844,71 @@ func TestHostile_CaptureRetriesWhenThePodCannotBeRead(t *testing.T) {
 		t.Errorf("captured with the API down: %v", err)
 	}
 }
+
+// Each peer endpoint that starts a fetch (the manifest and the listing)
+// judges the tree as it is at its own request: with the serve set primed
+// by a file request, a listed file removed since is not advertised.
+func TestHostile_PeerManifestAndListingJudgeTheTreeNow(t *testing.T) {
+	for name, call := range map[string]func(a *Agent, id string) (int, string){
+		"manifest": func(a *Agent, id string) (int, string) { return peerGet(a.checkpointManifestHandler, id, "") },
+		"listing": func(a *Agent, id string) (int, string) {
+			return peerGet(a.listCheckpointFilesHandler, id, filepath.Join(webhook.FallbackCaptureTree, "cache"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := bundleAgent(t)
+			id := webhook.FallbackCaptureID("fresh-"+name, 0)
+			writeCapture(t, a, id, `{"format":"compile-caches","files":[{"path":"cache/torchinductor/k.py","size":6}]}`,
+				map[string]string{"cache/torchinductor/k.py": "kernel"})
+			kernel := filepath.Join(webhook.FallbackCaptureTree, filepath.FromSlash("cache/torchinductor/k.py"))
+			if code, body := peerGet(a.readCheckpointFileHandler, id, kernel); code != http.StatusOK {
+				t.Fatalf("priming file request: %d %s", code, body)
+			}
+			if err := os.Remove(filepath.Join(a.config.CheckpointDir, id, kernel)); err != nil {
+				t.Fatal(err)
+			}
+			if code, body := call(a, id); code != http.StatusNotFound {
+				t.Errorf("%s of a capture that lost a listed file: %d %s, want 404", name, code, body)
+			}
+		})
+	}
+}
+
+// A peer request refused for a cachedir capture the receiving side would
+// refuse is logged and traced with the checkpoint, apart from any other
+// not-found.
+func TestHostile_PeerRefusalIsLoggedAndTraced(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	defer otel.SetTracerProvider(noop.NewTracerProvider())
+	a := bundleAgent(t)
+	logs := &entries{}
+	a.log.AddHook(logs)
+	id := webhook.FallbackCaptureID("refused", 0)
+	writeCapture(t, a, id, `{"files":[{"path":"cache/.netrc","size":42}]}`, map[string]string{"cache/.netrc": hostileNetrc})
+	if code, _ := peerGet(a.checkpointManifestHandler, id, ""); code != http.StatusNotFound {
+		t.Fatalf("manifest of a formatless capture: %d, want 404", code)
+	}
+	logged := false
+	for _, e := range logs.all {
+		logged = logged || e.Data["checkpoint"] == id
+	}
+	if !logged {
+		t.Error("the refusal left no log entry naming the checkpoint")
+	}
+	traced := false
+	for _, s := range rec.Ended() {
+		for _, kv := range s.Attributes() {
+			traced = traced || s.Name() == peerCachedirRefusedSpan && string(kv.Key) == "nvsnap.checkpoint" && kv.Value.AsString() == id
+		}
+	}
+	if !traced {
+		t.Errorf("no %s span naming the checkpoint", peerCachedirRefusedSpan)
+	}
+}
+
+// entries is a logrus hook that keeps every entry.
+type entries struct{ all []*logrus.Entry }
+
+func (*entries) Levels() []logrus.Level       { return logrus.AllLevels }
+func (h *entries) Fire(e *logrus.Entry) error { h.all = append(h.all, e); return nil }

@@ -168,7 +168,15 @@ func cachedirPathSafe(name, rel string) bool {
 // $(NAME) of a name in defined is its value, $$ is $, and anything else,
 // an undefined name included, stays as written.
 func expandEnvRefs(s string, defined map[string]string) string {
+	out, _ := expandEnv(s, defined)
+	return out
+}
+
+// expandEnv is expandEnvRefs, and whether s refers to a name not in
+// defined (an escaped $$( is not a reference).
+func expandEnv(s string, defined map[string]string) (string, bool) {
 	var b strings.Builder
+	missing := false
 	unclosed := false // no ')' after this point: no reference can close
 	for i := 0; i < len(s); i++ {
 		if s[i] != '$' || i+1 == len(s) {
@@ -191,13 +199,14 @@ func expandEnvRefs(s string, defined map[string]string) string {
 				b.WriteString(v)
 			} else {
 				b.WriteString(ref)
+				missing = true
 			}
 			i += 2 + end
 		default:
 			b.WriteByte('$')
 		}
 	}
-	return b.String()
+	return b.String(), missing
 }
 
 // CachedirDenial is an env var (or the working directory, "workingDir")
@@ -229,13 +238,15 @@ func CachedirEnvDenied(pod *corev1.Pod) []CachedirDenial {
 		for _, e := range c.Env {
 			if e.ValueFrom != nil {
 				delete(defined, e.Name) // unknown: a reference to it stays as written
+				env = append(env, corev1.EnvVar{Name: e.Name, ValueFrom: e.ValueFrom})
 				continue
 			}
 			v := expandEnvRefs(e.Value, defined)
 			defined[e.Name] = v
 			env = append(env, corev1.EnvVar{Name: e.Name, Value: v})
 		}
-		out = append(out, CachedirJudge(c.VolumeMounts, env, expandEnvRefs(c.WorkingDir, defined))...)
+		// The kubelet passes the working directory to the runtime as written.
+		out = append(out, CachedirJudge(c.VolumeMounts, env, c.WorkingDir)...)
 	}
 	return out
 }
@@ -257,21 +268,30 @@ func CachedirMounts(c *corev1.Container) []corev1.VolumeMount {
 // cachedir volume other than where cachedirPathSafe allows. A path lands
 // on the deepest mount holding it, at that mount's subtree: its subPath,
 // or its subPathExpr expanded from the env as the kubelet expands it. A
-// path on a cachedir mount whose subtree cannot be resolved denies.
+// path on a cachedir mount whose subtree cannot be resolved (it refers to
+// a name whose last binding is not known: ValueFrom, or none) denies. A
+// binding with ValueFrom is a value not known here, and is not judged.
 func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir string) []CachedirDenial {
-	final, order := map[string]string{}, []string{}
+	final, order := map[string]corev1.EnvVar{}, []string{}
 	for _, e := range env {
 		if _, ok := final[e.Name]; !ok {
 			order = append(order, e.Name)
 		}
-		final[e.Name] = e.Value
+		final[e.Name] = e
+	}
+	known := map[string]string{} // final bindings whose value is known
+	for n, e := range final {
+		if e.ValueFrom == nil {
+			known[n] = e.Value
+		}
 	}
 	resolved := make([]corev1.VolumeMount, len(mounts))
 	for i, vm := range mounts {
 		resolved[i] = vm
 		if vm.SubPathExpr != "" {
-			resolved[i].SubPath, resolved[i].SubPathExpr = expandEnvRefs(vm.SubPathExpr, final), ""
-			if strings.Contains(resolved[i].SubPath, "$(") {
+			sub, missing := expandEnv(vm.SubPathExpr, known)
+			resolved[i].SubPath, resolved[i].SubPathExpr = sub, ""
+			if missing {
 				resolved[i].SubPathExpr = vm.SubPathExpr // unresolved
 			}
 		}
@@ -287,7 +307,10 @@ func CachedirJudge(mounts []corev1.VolumeMount, env []corev1.EnvVar, workingDir 
 		}
 	}
 	for _, n := range order {
-		for _, p := range filepath.SplitList(final[n]) {
+		if final[n].ValueFrom != nil {
+			continue // not known here; the capture judges the process's value
+		}
+		for _, p := range filepath.SplitList(final[n].Value) {
 			judge(n, p)
 		}
 	}
