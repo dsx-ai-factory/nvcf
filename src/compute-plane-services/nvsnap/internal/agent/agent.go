@@ -833,7 +833,7 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	a.server = &http.Server{
 		Addr:              a.config.ListenAddr,
-		Handler:           router,
+		Handler:           redactErrors(router),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

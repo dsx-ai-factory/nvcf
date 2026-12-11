@@ -320,14 +320,14 @@ func TestConsiderGPUShareFailure_KeepsBoundedLogTails(t *testing.T) {
 
 // A previous run with an empty log falls back to the current run's.
 func TestRecordLogTail_EmptyPreviousReadsCurrent(t *testing.T) {
-	a, _ := fallbackAgent(t)
+	a, cs := fallbackAgent(t)
 	a.podLogs = func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
 		if o.Previous {
 			return nil, nil
 		}
 		return []byte("current run: CUDA error\n"), nil
 	}
-	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	tail := a.recordLogTail(context.Background(), createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137))), "engine")
 	if tail.Run.String() != "current" || tail.Lines.String() != "current run: CUDA error" || tail.Error.String() != "" {
 		t.Errorf("tail %+v", tail)
 	}
@@ -812,14 +812,14 @@ func serverLogs(log string) func(context.Context, string, string, *corev1.PodLog
 // A 50-line window larger than the read bound keeps its end, where the
 // fatal error is, in the record and in the agent's log.
 func TestRecordLogTail_KeepsTheEndOfALongWindow(t *testing.T) {
-	a, _ := fallbackAgent(t)
+	a, cs := fallbackAgent(t)
 	var b strings.Builder
 	for i := 0; i < 60; i++ {
 		fmt.Fprintf(&b, "line %d %s\n", i, strings.Repeat("x", 200<<10))
 	}
 	b.WriteString("FATAL: CUDA error: an illegal memory access\n")
 	a.podLogs = serverLogs(b.String())
-	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	tail := a.recordLogTail(context.Background(), createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137))), "engine")
 	if !strings.HasSuffix(tail.Lines.String(), "FATAL: CUDA error: an illegal memory access") || len(tail.Lines.String()) > gpushareRecordLogMax {
 		t.Errorf("tail of %d bytes ends %q", len(tail.Lines.String()), tail.Lines.String()[max(0, len(tail.Lines.String())-60):])
 	}
@@ -873,14 +873,15 @@ func TestBoundLogTail_RedactsOnlyWhatItKeeps(t *testing.T) {
 // A previous run with an empty log and a current run whose read fails
 // leave the current run's error.
 func TestRecordLogTail_KeepsTheCurrentRunsError(t *testing.T) {
-	a, _ := fallbackAgent(t)
+	a, cs := fallbackAgent(t)
+	pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
 	a.podLogs = func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
 		if o.Previous {
 			return nil, nil
 		}
 		return nil, errors.New("container not found")
 	}
-	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	tail := a.recordLogTail(context.Background(), pod, "engine")
 	if tail.Run.String() != "current" || !strings.Contains(tail.Error.String(), "current run: container not found") {
 		t.Errorf("tail %+v", tail)
 	}
@@ -890,10 +891,20 @@ func TestRecordLogTail_KeepsTheCurrentRunsError(t *testing.T) {
 		}
 		return nil, errors.New("container not found")
 	}
-	tail = a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
+	tail = a.recordLogTail(context.Background(), pod, "engine")
 	if !strings.Contains(tail.Error.String(), "previous run: previous terminated container not found") || !strings.Contains(tail.Error.String(), "current run: container not found") {
 		t.Errorf("tail %+v", tail)
 	}
+}
+
+// createdPod is pod, created in cs: a log is read only of a pod the API
+// server still has (readPodLogs checks its UID).
+func createdPod(t *testing.T, cs *fake.Clientset, pod *corev1.Pod) *corev1.Pod {
+	t.Helper()
+	if _, err := cs.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return pod
 }
 
 // withBudget sets failureEvidenceBudget for a test.

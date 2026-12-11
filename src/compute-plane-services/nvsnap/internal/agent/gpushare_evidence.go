@@ -564,24 +564,43 @@ func cutText(t redact.Text, n int) redact.Text {
 	})
 }
 
-// readPodLogs reads a container's log (podLogs in tests), keeping its
-// last max bytes. The server's LimitBytes would keep the first ones, and
-// cut the end of the window, where a failure says why: the end is kept
-// here instead, as the log streams.
+// readPodLogs reads a container's log (podLogs in tests), pod's own,
+// keeping its last max bytes. The server's LimitBytes would keep the first
+// ones, and cut the end of the window, where a failure says why: the end
+// is kept here instead, as the log streams.
+//
+// A log is read by the pod's name, and the pod under that name can be a
+// replacement (a StatefulSet's, a restore's) by then, or become one during
+// the read. A replacement's log, a healthy run's output, is not pod's: the
+// pod's UID is checked before the read and after it. (redact_guard_test.go
+// fails on any other reader of a pod's log.)
 func (a *Agent) readPodLogs(ctx context.Context, pod *corev1.Pod, opts *corev1.PodLogOptions, max int) ([]byte, error) {
-	if a.podLogs != nil {
-		b, err := a.podLogs(ctx, pod.Namespace, pod.Name, opts)
+	read := func() ([]byte, error) {
+		if a.podLogs != nil {
+			b, err := a.podLogs(ctx, pod.Namespace, pod.Name, opts)
+			if err != nil {
+				return nil, err
+			}
+			return readTail(bytes.NewReader(b), max)
+		}
+		rc, err := a.kubeClient.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).Stream(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return readTail(bytes.NewReader(b), max)
+		defer func() { _ = rc.Close() }()
+		return readTail(rc, max)
 	}
-	rc, err := a.kubeClient.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts).Stream(ctx)
+	if err := a.samePod(ctx, pod); err != nil {
+		return nil, err
+	}
+	b, err := read()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rc.Close() }()
-	return readTail(rc, max)
+	if err := a.samePod(ctx, pod); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 // readTail reads r to its end, keeping its last max bytes; from a line's
@@ -647,6 +666,18 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 		l = l.WithField("logRun", "unverified: the container restarted during the read; this tail may be a later run's")
 	}
 	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn(msg)
+}
+
+// samePod is nil when the pod named as pod is is still pod (its UID).
+func (a *Agent) samePod(ctx context.Context, pod *corev1.Pod) error {
+	live, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("read the pod back: %w", err)
+	}
+	if live.UID != pod.UID {
+		return fmt.Errorf("the pod was replaced under its name (UID %s, now %s): its log is not this run's", pod.UID, live.UID)
+	}
+	return nil
 }
 
 // containerRestartCount is container's restart count in pod's status.

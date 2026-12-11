@@ -55,7 +55,7 @@ func TestString(t *testing.T) {
 		// JSON nested in a JSON string: the key's quote is escaped.
 		fake(`{"msg":"body {\"password\": \"`, `x y\"}"}`):    `{"msg":"body {\"password\": \"[REDACTED]\"}"}`,
 		fake(`{"msg":"{\"api_key\":\"`, `k1\",\"n\":1}"}`):    `{"msg":"{\"api_key\":\"[REDACTED]\",\"n\":1}"}`,
-		fake(`{"m":"{\"Authorization\": \"Bearer `, `t\"}"}`): `{"m":"{\"Authorization\": [REDACTED]`,
+		fake(`{"m":"{\"Authorization\": \"Bearer `, `t\"}"}`): `{"m":"{\"Authorization\": \"[REDACTED]\"}"}`,
 		// Its value's own escaped quotes and backslashes stay inside it.
 		fake(`{"msg":"{\"password\":\"`, `alpha\\\"bravo charlie\"}"}`): `{"msg":"{\"password\":\"[REDACTED]\"}"}`,
 		fake(`{"m":"{\"token\":\"`, `al\\\\\",\"n\":1}"}`):              `{"m":"{\"token\":\"[REDACTED]\",\"n\":1}"}`,
@@ -70,6 +70,70 @@ func TestString(t *testing.T) {
 		// An unquoted value keeps going past a backslash.
 		fake("password=", `alpha\bravo next`): "password=[REDACTED] next",
 		fake("token=", `a\\b`):                "token=[REDACTED]",
+		// Every value under a key that names a secret: an array, an object,
+		// across lines; plural keys too (not max_tokens).
+		fake(`{"keys":["`, "sk-abcdefghij0123456789", `"],"n":1}`):          `{"keys":[REDACTED],"n":1}`,
+		fake(`{"credentials":{"user":"u","pw":"`, `alpha"},"n":1}`):         `{"credentials":[REDACTED],"n":1}`,
+		fake(`{"auth":["Bearer `, `x"]}`):                                   `{"auth":[REDACTED]}`,
+		fake("\"secrets\": [\n  \"", "alpha\",\n  \"bravo\"\n],\n\"n\": 1"): "\"secrets\": [REDACTED],\n\"n\": 1",
+		fake(`{"m":"{\"passwords\":[\"`, `a]b\",\"c\"],\"n\":1}"}`):         `{"m":"{\"passwords\":[REDACTED],\"n\":1}"}`,
+		fake("token: [", "alpha, bravo]"):                                   "token: [REDACTED]",
+		fake("password: [", "alpha bravo"):                                  "password: [REDACTED]",
+		`{"max_tokens":[1,2],"tokens":{"n":3}}`:                             `{"max_tokens":[1,2],"tokens":{"n":3}}`,
+		fake(`["Bearer `, `abc123def456"]`):                                 `["Bearer [REDACTED]"]`,
+		// Opaque tokens by shape, with no key.
+		fake(`["AIza`, "SyA0123456789abcdefghijklmnopqrstuv", `"]`):         `["[REDACTED]"]`,
+		fake("ya29.", "a0AfB_byC0123456789abcdef"):                          "[REDACTED]",
+		fake("sk_live_", "0123456789abcdefABCD"):                            "[REDACTED]",
+		fake("rk_test_", "0123456789abcdefABCD"):                            "[REDACTED]",
+		fake("npm_", "0123456789abcdefghijABCDEFGHIJ012345"):                "[REDACTED]",
+		fake("pypi-", "AgEIcHlwaS5vcmcCJDAxMjM0NTY3ODlhYmNkZWZhYmNkZWY"):    "[REDACTED]",
+		fake("SG.", "0123456789abcdefABCD", ".", "0123456789abcdefABCDxyz"): "[REDACTED]",
+		fake("hvs.", "CAESIJ0123456789abcdefABCD"):                          "[REDACTED]",
+		fake("dop_v1_", strings.Repeat("0a", 32)):                           "[REDACTED]",
+		fake("xoxe.xoxp-", "1-0123456789abcdef"):                            "[REDACTED]",
+		// Key bodies at the widths other tools wrap them (OpenSSH 70, MIME
+		// 76), and runs of shorter base64 lines.
+		fake(strings.Repeat("QUJD", 17), "Ab\nnext"):                              "[REDACTED]\nnext",
+		fake(strings.Repeat("QUJD", 19), "\nnext"):                                "[REDACTED]\nnext",
+		fake(strings.Repeat("QUJD", 11), "\n", strings.Repeat("RUZH", 11), "\nx"): "[REDACTED]\n[REDACTED]\nx",
+		"0123456789abcdef0123456789abcdef01234567\nx":                             "0123456789abcdef0123456789abcdef01234567\nx",
+		// PGP keys.
+		fake("-----BEGIN PGP PRIVATE KEY", " BLOCK-----\nlQ\n-----END PGP PRIVATE KEY BLOCK-----\nx"): "[REDACTED]\nx",
+		fake("QUJD\n=Ab1c\n", "-----END PGP PRIVATE KEY BLOCK-----"):                                  "QUJD\n[REDACTED]\n-----END PGP PRIVATE KEY BLOCK-----",
+		// YAML block scalars.
+		fake("password: |\n  alpha\n  bravo\n", "next: 1"):         "password: [REDACTED]\nnext: 1",
+		fake("  token: >-\n    alpha\n\n    bravo\n", "  next: 1"): "  token: [REDACTED]\n  next: 1",
+		// Space- or tab-separated environment dumps.
+		fake("AWS_SECRET_ACCESS_KEY ", "wJalrXUtnFEMI"): "AWS_SECRET_ACCESS_KEY [REDACTED]",
+		fake("DB_PASSWORD\t", "hunter2x\tn"):            "DB_PASSWORD\t[REDACTED]\tn",
+		// pass= keys; not bypass=.
+		fake("pass=", "hunter2x"):    "pass=[REDACTED]",
+		fake("db_pass: ", "hunter2"): "db_pass: [REDACTED]",
+		"bypass=true compass=n":      "bypass=true compass=n",
+		// URL-encoded keys and values.
+		fake("body=user%3Du%26password%3D", "hunter2%26x%3D1"):   "body=user%3Du%26password%3D[REDACTED]%26x%3D1",
+		fake("q=%22api_key%22%3A%22", "abc123%22%2C%22n%22%3A1"): "q=%22api_key%22%3A%22[REDACTED]%22%2C%22n%22%3A1",
+		// Ruby hashes.
+		fake(`{"api_key"=>"`, `abc123", "n"=>1}`): `{"api_key"=>"[REDACTED]", "n"=>1}`,
+		// A docker config.
+		fake(".dockerconfigjson: ", "eyJhdXRocyI6e30="): ".dockerconfigjson: [REDACTED]",
+		fake(`{"auths":{"r.io":{"auth":"`, `dTpw"}}}`):  `{"auths":[REDACTED]}`,
+		// Flags whose value starts with a dash; docker login -p.
+		fake("run --token -", "abc123 --port 8"):            "run --token [REDACTED] --port 8",
+		fake("docker login -u bob -p ", "hunter2x reg.io"):  "docker login -u bob -p [REDACTED] reg.io",
+		fake("docker login --password=", "hunter2x reg.io"): "docker login --password=[REDACTED] reg.io",
+		// Userinfo with a slash in it.
+		fake("https://u:", "pa/ss@host.example/p"): "https://[REDACTED]@host.example/p",
+		"https://host.example:8443/a@b":            "https://host.example:8443/a@b",
+		"https://registry.example/v2/@scope/pkg":   "https://registry.example/v2/@scope/pkg",
+		// Not over-redacted: an Authorization or Cookie value ends at " | "
+		// or its closing quote; Basic needs a credential's shape.
+		fake("Authorization: Bearer ", "abc | next=1"):               "Authorization: [REDACTED] | next=1",
+		fake(`{"Authorization": "Bearer `, `abc", "level": "info"}`): `{"Authorization": "[REDACTED]", "level": "info"}`,
+		fake(`{"h":"Cookie: a=`, `1; b=2", "level": "info"}`):        `{"h":"Cookie: [REDACTED]", "level": "info"}`,
+		"run basic health check":                                     "run basic health check",
+		fake("basic ", "YWxhZGRpbjpvcGVuc2VzYW1l"):                   "basic [REDACTED]",
 		// What an inference engine logs is left as it is.
 		"max_num_batched_tokens=8192 max_tokens: 512":     "max_num_batched_tokens=8192 max_tokens: 512",
 		"RuntimeError: CUDA error: out of memory":         "RuntimeError: CUDA error: out of memory",
@@ -252,5 +316,32 @@ func TestValueTypedNil(t *testing.T) {
 	}
 	if got := Value(errors.New("plain")); got != "plain" {
 		t.Errorf("Value(error) = %#v, want its text", got)
+	}
+}
+
+// A field whose key names a secret is redacted whatever its value; a
+// []byte field is redacted as text; a field that only mentions a key
+// (key, overlayKey, max_tokens) keeps its value.
+func TestInstallSecretFieldsAndBytes(t *testing.T) {
+	var buf bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&buf)
+	l.SetFormatter(&logrus.JSONFormatter{})
+	Install(l)
+	l.WithFields(logrus.Fields{
+		"password": "plainword", "hfToken": "plainhf", "api_key": 4242,
+		"body": []byte(fake("token=", "BYTESECRET")),
+		"key":  "cachekey1", "overlayKey": "ovk", "max_tokens": 512,
+	}).Info("x")
+	out := buf.String()
+	for _, leak := range []string{"plainword", "plainhf", "4242", "BYTESECRET"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("logged %s: %s", leak, out)
+		}
+	}
+	for _, kept := range []string{`"body":"token=[REDACTED]"`, `"key":"cachekey1"`, `"overlayKey":"ovk"`, `"max_tokens":512`} {
+		if !strings.Contains(out, kept) {
+			t.Errorf("lost %s: %s", kept, out)
+		}
 	}
 }

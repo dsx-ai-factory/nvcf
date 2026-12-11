@@ -35,9 +35,15 @@ import (
 	"k8s.io/client-go/rest"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/agent"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 )
 
 func main() {
+	// Every log line is redacted (internal/redact), the standard logger's
+	// too, from the first: a flag's or a subcommand's error can name a
+	// signed URL or a token.
+	redact.Install(logrus.StandardLogger())
+
 	// Subcommand dispatch: the per-capture writer Job invokes the agent
 	// binary with one of these names. Both flow through runCaptureWrite,
 	// which dispatches per-source by Kind (rootfs → treecopy.Copier;
@@ -68,7 +74,7 @@ func main() {
 			}
 			return
 		case "capture-write", "capture-copy":
-			log := logrus.New()
+			log := redact.NewLogger()
 			log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -412,7 +418,7 @@ func main() {
 		}
 	}
 
-	log := logrus.New()
+	log := redact.NewLogger()
 	log.SetFormatter(&logrus.TextFormatter{FullTimestamp: true})
 	// v0.0.88 instrumentation: confirm at boot whether prewarm is enabled.
 	log.WithField("prewarm", config.Prewarm).Info("nvsnap-agent config: page-cache prewarm")

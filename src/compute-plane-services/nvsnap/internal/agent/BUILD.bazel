@@ -97,6 +97,7 @@ go_library(
         "record_identity.go",
         "record_retire.go",
         "recovery_records.go",
+        "redact_http.go",
         "replay_mounts.go",
         "replication.go",
         "replication_poll.go",
@@ -359,6 +360,7 @@ go_test(
     ],
     data = glob(["testdata/**"]) + [
         ":go_srcs",
+        "//src/compute-plane-services/nvsnap/cmd/agent:go_srcs",
         "//src/compute-plane-services/nvsnap/cmd/nvsnap-helper",
         "//src/compute-plane-services/nvsnap/cmd/nvsnap-idle:c/nvsnap-idle.c",
         "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules.test.yaml",

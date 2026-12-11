@@ -584,7 +584,7 @@ func dataFSBlockedHandler(v DataFSVerdict) http.Handler {
 
 // ServeDataFSBlocked serves a blocked agent on addr until ctx ends.
 func ServeDataFSBlocked(ctx context.Context, addr string, v DataFSVerdict) error {
-	srv := &http.Server{Addr: addr, Handler: dataFSBlockedHandler(v), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: redactErrors(dataFSBlockedHandler(v)), ReadHeaderTimeout: 10 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
 	select {
