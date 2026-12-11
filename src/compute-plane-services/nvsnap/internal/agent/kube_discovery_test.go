@@ -60,7 +60,7 @@ func workerSpec(ip string) map[string]any {
 		}},
 		"model_cards": map[string]any{"qwen/backend/generate/1c4c": map[string]any{
 			"card_json": map[string]any{
-				"display_name": "Qwen 1.2.3.4",
+				"display_name": "Qwen 1.2.3",
 				"extra_files":  []any{map[string]any{"path": "http://" + ip + ":9090/v1/metadata/qwen/tokenizer.json"}},
 			},
 		}},
@@ -102,8 +102,8 @@ func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
 		{"110.0.0.1:80", "110.0.0.1:80"},                     // a longer address
 		{"10.0.0.1.5", "10.0.0.1.5"},                         // not an address
 		{"a10.0.0.1", "a10.0.0.1"},                           // not a host
-		{"10.0.0.1:80/10.0.0.1/x", "10.9.9.9:80/10.0.0.1/x"}, // the host only, not the path
-		{"http://10.0.0.1:9/v1/10.0.0.1/t?h=10.0.0.1", "http://10.9.9.9:9/v1/10.0.0.1/t?h=10.0.0.1"},
+		{"10.0.0.1:80/10.0.0.1/x", "10.9.9.9:80/10.9.9.9/x"}, // every whole address, the path's too
+		{"http://10.0.0.1:9/v1/10.0.0.1/t?h=10.0.0.1", "http://10.9.9.9:9/v1/10.9.9.9/t?h=10.9.9.9"},
 	} {
 		// The other addresses are the destination's too: only what moves is
 		// at issue here, not what foreignAddress refuses.
@@ -111,7 +111,7 @@ func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
 			t.Errorf("moved %q = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got := moveIn(t, "[fd00:0::5]:1/fd00::5", []string{"fd00::5"}, []string{"fd00:1::7"}); got != "[fd00:1::7]:1/fd00::5" {
+	if got := moveIn(t, "[fd00:0::5]:1/fd00::5", []string{"fd00::5"}, []string{"fd00:1::7"}); got != "[fd00:1::7]:1/fd00:1::7" {
 		t.Errorf("moved IPv6 = %q", got)
 	}
 }
@@ -173,7 +173,7 @@ func TestMovePodAddresses(t *testing.T) {
 	// The model card's files are fetched from the worker's system port by
 	// a frontend that has not loaded the model.
 	for _, want := range []string{`"tcp":"10.9.9.9:44325/1c4c47d2f1de51/generate"`, `"endpoint":"tcp://10.9.9.9:34203"`,
-		`"path":"http://10.9.9.9:9090/v1/metadata/qwen/tokenizer.json"`, `"display_name":"Qwen 1.2.3.4"`} {
+		`"path":"http://10.9.9.9:9090/v1/metadata/qwen/tokenizer.json"`, `"display_name":"Qwen 1.2.3"`} {
 		if !strings.Contains(s, want) {
 			t.Errorf("spec lacks %s: %s", want, s)
 		}
@@ -744,9 +744,11 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	}
 }
 
-// A URL in a field a peer does not fetch from, such as a model name, is
-// left as it is: only transports and the model card's file paths move.
-func TestMovePodAddressesLeavesURLShapedNames(t *testing.T) {
+// A URL in a field a peer does not fetch from, such as a model name, moves
+// too: a captured address is moved wherever it stands. A URL naming
+// another host, in any field, stops the restore: the restore cannot tell
+// a name from where a peer connects.
+func TestMovePodAddressesURLShapedNames(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 	card["display_name"] = "http://[fd00::5]/model"
@@ -756,23 +758,23 @@ func TestMovePodAddressesLeavesURLShapedNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(got)
-	if !strings.Contains(string(b), `"display_name":"http://[fd00::5]/model"`) {
-		t.Errorf("the model name changed: %s", b)
+	if !strings.Contains(string(b), `"display_name":"http://[fd00::7]/model"`) {
+		t.Errorf("the model name kept the captured address: %s", b)
 	}
 	if !strings.Contains(string(b), `"path":"http://10.0.1.5:9090/`) {
 		t.Errorf("the model card's file did not move: %s", b)
 	}
-	// Nor does such a name stop the restore.
 	card["display_name"] = "http://worker-old/model"
 	raw, _ = json.Marshal(spec)
-	if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err != nil {
-		t.Errorf("a URL-shaped model name stopped the restore: %v", err)
+	if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err == nil {
+		t.Error("a URL naming another host was restored")
 	}
 }
 
 // Text a peer does not connect to, such as a model card's display name,
-// is left as it is: only transports and URLs are moved.
-func TestMovePodAddressesLeavesOtherText(t *testing.T) {
+// has the captured address moved too: a worker may publish its address
+// under any key (an SGLang prefill worker's bootstrap host).
+func TestMovePodAddressesMovesOtherText(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 	card["display_name"] = "Worker [fd00::5] 10.0.0.5"
@@ -782,8 +784,8 @@ func TestMovePodAddressesLeavesOtherText(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(got)
-	if !strings.Contains(string(b), `"display_name":"Worker [fd00::5] 10.0.0.5"`) {
-		t.Errorf("the display name changed: %s", b)
+	if !strings.Contains(string(b), `"display_name":"Worker [fd00::7] 10.0.1.5"`) {
+		t.Errorf("the display name kept the captured address: %s", b)
 	}
 	if !strings.Contains(string(b), `"tcp":"10.0.1.5:44325`) {
 		t.Errorf("the transport did not move: %s", b)
@@ -824,14 +826,14 @@ func TestWriteRegistrationsAlwaysWaitsForTheRestore(t *testing.T) {
 	}
 }
 
-// A model card's tokenizer URL keeps its path: only its host moves. The
-// old address in the path (an opaque segment) is left as it is, and the
-// rewritten URL is fetched from the destination.
-func TestWriteRegistrationsMovesOnlyAURLHost(t *testing.T) {
+// A model card's tokenizer URL names the destination wherever it named the
+// captured pod, its path included, and the rewritten URL is fetched from
+// the destination.
+func TestWriteRegistrationsMovesTheWholeURL(t *testing.T) {
 	ctx := context.Background()
-	const path = "/v1/metadata/10.0.0.5/tokenizer.json"
+	const path, moved = "/v1/metadata/10.0.0.5/tokenizer.json", "/v1/metadata/127.0.0.1/tokenizer.json"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != path {
+		if r.URL.Path != moved {
 			http.NotFound(w, r)
 			return
 		}
@@ -865,14 +867,14 @@ func TestWriteRegistrationsMovesOnlyAURLHost(t *testing.T) {
 		t.Fatalf("extra_files: %v", files)
 	}
 	u := files[0].(map[string]any)["path"].(string)
-	if want := fmt.Sprintf("http://127.0.0.1:%d%s", port, path); u != want {
+	if want := fmt.Sprintf("http://127.0.0.1:%d%s", port, moved); u != want {
 		t.Fatalf("tokenizer URL %q, want %q", u, want)
 	}
 	// The URL is the fixture's own (checked above): fetch that, with a
 	// deadline, never a host the code under test returned.
 	fctx, fcancel := context.WithTimeout(ctx, 5*time.Second)
 	defer fcancel()
-	req, err := http.NewRequestWithContext(fctx, http.MethodGet, srv.URL+path, http.NoBody)
+	req, err := http.NewRequestWithContext(fctx, http.MethodGet, srv.URL+moved, http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}

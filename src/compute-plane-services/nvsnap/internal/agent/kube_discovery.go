@@ -18,12 +18,13 @@ package agent
 // objects and the rank's address (registrationsOf); the restore writes
 // them again for the placeholder pod it restores into, named after it,
 // owned by it, with the captured address replaced by the placeholder's
-// where a peer connects (writeRegistrations, endpointHost): the host of
-// the endpoints' transports, and of the URLs of the model card's files on
-// the worker's system port, from which a frontend that has not loaded the
-// model yet fetches its tokenizer. Their paths keep the captured text. The worker's instance
-// IDs in the objects stay those it was captured with: the restored
-// process answers to them.
+// wherever it stands as a whole address in any string (writeRegistrations,
+// movePodAddresses): the endpoints' transports, the URLs of the model
+// card's files on the worker's system port, from which a frontend that has
+// not loaded the model yet fetches its tokenizer, and any other field a
+// worker publishes its address in, such as an SGLang prefill worker's
+// bootstrap host. The worker's instance IDs in the objects stay those it
+// was captured with: the restored process answers to them.
 //
 // They are written only once the restore succeeded, whatever holds the
 // rank's readiness: a placeholder can look ready before its engine is
@@ -35,8 +36,9 @@ package agent
 // has done already.
 //
 // Both ends fail closed. A rank whose registration cannot be read, or
-// whose transports or model card files name an address other than its
-// pod's, is not captured. A restore whose registrations cannot be written does not run:
+// names, in any string, an address other than its pod's (or a host other
+// than its pod's where a peer connects), is not captured; a restore that
+// would leave a captured address in place does not write it. A restore whose registrations cannot be written does not run:
 // its pods start cold, rather than run ready with no route to them.
 
 import (
@@ -403,15 +405,16 @@ func podIPsOf(pod *corev1.Pod) []string {
 
 // movePodAddresses returns spec (JSON) with the captured pod's addresses
 // (old) replaced by the placeholder's address of the same family (new)
-// where a peer connects, and only there: the host of a URL, or the host
-// of a transport (endpointHost). A path, a query string or other text
-// keeps the captured text, even where it names the old address.
-// Addresses are compared parsed and unmapped, so every form matches; an
-// IPv4-mapped IPv6 host keeps its form. It fails when the result would
-// still name a host that is not the placeholder's address
-// (foreignAddress): one of a family the placeholder has no address of,
-// one the capture did not know to move, or a name. Such a registration is
-// not written: it would route to the captured pod's address.
+// wherever one stands as a whole address in a string (addressTokens):
+// where a peer connects (a transport, a URL's host), and anywhere else a
+// worker publishes its address, such as an SGLang prefill worker's
+// bootstrap host. Addresses are compared parsed and unmapped, so every
+// form matches; an IPv4-mapped IPv6 address keeps its form. It fails when
+// the result would still name a host that is not the placeholder's
+// address (foreignAddress): a captured address of a family the
+// placeholder has no address of, one the capture did not know to move,
+// or a name where a peer connects. Such a registration is not written: it
+// would route to the captured pod.
 func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, error) {
 	// Numbers decoded exactly: instance IDs are integers of up to 53 bits.
 	d := json.NewDecoder(bytes.NewReader(spec))
@@ -430,33 +433,40 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 		}
 	}
 	from := parseAddrs(old)
-	walkStrings(v, false, "", func(s string, transport, path bool) string {
-		if !transport && !path {
+	walkStrings(v, false, func(s string, _ bool) string {
+		var b strings.Builder
+		last, moved := 0, false
+		for _, h := range addressTokens(s) {
+			if !slices.Contains(from, h.addr) {
+				continue
+			}
+			to := v6
+			if h.addr.Is4() {
+				to = v4
+			}
+			if !to.IsValid() {
+				continue // left as it is: foreignAddress refuses it
+			}
+			text := to.String()
+			if h.mapped {
+				text = netip.AddrFrom16(to.As16()).String()
+			}
+			b.WriteString(s[last:h.start])
+			b.WriteString(text)
+			last, moved = h.end, true
+		}
+		if !moved {
 			return s
 		}
-		h, ok := endpointHost(s, transport)
-		if !ok || h.kind != hostAddr || !slices.Contains(from, h.addr) {
-			return s
-		}
-		to := v6
-		if h.addr.Is4() {
-			to = v4
-		}
-		if !to.IsValid() {
-			return s // left as it is: foreignAddress refuses it
-		}
-		text := to.String()
-		if h.mapped {
-			text = netip.AddrFrom16(to.As16()).String()
-		}
-		return s[:h.start] + text + s[h.end:]
+		b.WriteString(s[last:])
+		return b.String()
 	})
 	moved, err := json.Marshal(v)
 	if err != nil {
 		return nil, fmt.Errorf("registration spec: %w", err)
 	}
 	if other := foreignAddress(moved, new); other != "" {
-		return nil, fmt.Errorf("the registration would serve at %s, not at the placeholder's addresses %v", other, new)
+		return nil, fmt.Errorf("the registration would name %s, not the placeholder's addresses %v", other, new)
 	}
 	return v, nil
 }
@@ -473,10 +483,14 @@ func parseAddrs(ips []string) []netip.Addr {
 	return out
 }
 
-// foreignAddress returns the host, other than an address of ips, that
-// spec names where a peer connects (endpointHost): another address, a
-// name, or a host it cannot tell, such as an IPv6 address with its port
-// and no brackets. "" when there is none.
+// foreignAddress returns what spec names, in any string, that is not an
+// address of ips: an address standing as a whole address
+// (addressTokens), or a host where a peer connects (endpointHost: a
+// URL's host, or a transport's) that is another address, a name, or a
+// host it cannot tell, such as an IPv6 address with its port and no
+// brackets. "" when there is none. Every string is judged: a restore moves
+// only the pod's addresses, and a worker may publish its address under
+// any key.
 func foreignAddress(spec json.RawMessage, ips []string) string {
 	var v any
 	if err := json.Unmarshal(spec, &v); err != nil {
@@ -484,9 +498,15 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 	}
 	own := parseAddrs(ips)
 	other := ""
-	walkStrings(v, false, "", func(s string, transport, path bool) string {
-		if other != "" || !transport && !path {
+	walkStrings(v, false, func(s string, transport bool) string {
+		if other != "" {
 			return s
+		}
+		for _, h := range addressTokens(s) {
+			if !slices.Contains(own, h.addr) {
+				other = s[h.start:h.end]
+				return s
+			}
 		}
 		h, ok := endpointHost(s, transport)
 		switch {
@@ -499,6 +519,73 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 		return s
 	})
 	return other
+}
+
+// addressTokens returns the addresses that stand whole in s: a run of hex
+// digits, dots and colons, not part of a word, that is an IPv4 or IPv6
+// address (10.0.0.1 is not part of 10.0.0.12, 1.10.0.0.1 or worker10.0.0.1;
+// a sentence's final dot is not the address's), or that is one followed by
+// its port (10.0.0.1:80, an unbracketed fd00::5:44325 whose last group
+// cannot be an address's) or by a colon. An IPv6 address does not start
+// with a colon unless it is IPv4-mapped (::ffff:10.0.0.1), so that text
+// such as ::1 or a colon-separated word is no address; the unspecified
+// address is none.
+func addressTokens(s string) []endpoint {
+	var out []endpoint
+	for i := 0; i < len(s); {
+		if !addrChar(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && addrChar(s[j]) {
+			j++
+		}
+		start, end := i, j
+		i = j
+		if (start > 0 && wordChar(s[start-1])) || (end < len(s) && wordChar(s[end])) {
+			continue
+		}
+		for end > start && s[end-1] == '.' {
+			end--
+		}
+		if h, ok := tokenAddr(start, s[start:end]); ok {
+			out = append(out, h)
+			continue
+		}
+		// An address followed by its port, or by a colon alone.
+		if k := strings.LastIndexByte(s[start:end], ':'); k > 0 && (k == end-start-1 || isPort(s[start+k+1:end])) {
+			if h, ok := tokenAddr(start, s[start:start+k]); ok {
+				out = append(out, h)
+			}
+		}
+	}
+	return out
+}
+
+// tokenAddr is the address t, at offset start, when addressTokens counts
+// it as one.
+func tokenAddr(start int, t string) (endpoint, bool) {
+	h, ok := addrAt(start, t)
+	if !ok || h.addr.IsUnspecified() {
+		return endpoint{}, false
+	}
+	if strings.Contains(t, ":") && !h.mapped && (t[0] == ':' || (t[len(t)-1] == ':' && !strings.HasSuffix(t, "::"))) {
+		return endpoint{}, false
+	}
+	return h, true
+}
+
+// addrChar reports whether c can be part of an address: a hex digit, a
+// dot or a colon.
+func addrChar(c byte) bool {
+	return c == '.' || c == ':' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// wordChar reports whether c, next to a run of address characters, makes
+// it part of a word: a letter past f, or an underscore.
+func wordChar(c byte) bool {
+	return c == '_' || (c >= 'g' && c <= 'z') || (c >= 'G' && c <= 'Z')
 }
 
 // hostKind is what endpointHost found where a peer connects.
@@ -667,23 +754,21 @@ func isPort(s string) bool {
 var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
 
 // walkStrings replaces, in place, every string of v with f's result; f
-// learns whether the string is under a "transport" key, and whether its
-// key is "path" (a model card file, which a frontend fetches). Other
-// strings, such as names, are not where a peer connects.
-func walkStrings(v any, in bool, key string, f func(s string, transport, path bool) string) any {
+// learns whether the string is under a "transport" key.
+func walkStrings(v any, in bool, f func(s string, transport bool) string) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, e := range t {
-			t[k] = walkStrings(e, in || k == "transport", k, f)
+			t[k] = walkStrings(e, in || k == "transport", f)
 		}
 		return t
 	case []any:
 		for i, e := range t {
-			t[i] = walkStrings(e, in, key, f)
+			t[i] = walkStrings(e, in, f)
 		}
 		return t
 	case string:
-		return f(t, in, key == "path")
+		return f(t, in)
 	case json.Number:
 		// As an unstructured object holds numbers.
 		if i, err := t.Int64(); err == nil {
