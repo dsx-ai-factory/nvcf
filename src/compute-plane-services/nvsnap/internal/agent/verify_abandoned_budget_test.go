@@ -1166,3 +1166,118 @@ func TestNSRestoreEndsAVerificationWhoseRestoredPodsCannotBeRecorded(t *testing.
 		})
 	}
 }
+
+// A capture being verified in a namespace that still exists, which
+// nothing can verify any more because a write failed or an agent stopped
+// between two writes, is ended by the recovery sweep (restore-failed,
+// captured again while attempts remain) once it is past the time a
+// capture can still be committing. Each crash point leaves one of these:
+// the record published verifying before its session was opened (the
+// agent stopped between the two); the session reset and the end both
+// failed (an older capture's session, or none, is left); the verify
+// restore's pods were not recorded and the end failed too (the session is
+// restored, the record has no restored pods). A record whose verification
+// can still run is left alone.
+func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-2 * time.Hour)
+	for _, tc := range []struct {
+		name    string
+		started time.Time
+		session func(b *abandonBed, key string) // nil: no session
+		pods    string
+		want    string
+	}{
+		{"published before its session", old, nil, "", criuGroupStateRestoreFailed},
+		{"session reset and end both failed", old, func(b *abandonBed, key string) {
+			b.n.sessions.Now = func() time.Time { return old.Add(-time.Hour) } // an older capture's session
+			defer func() { b.n.sessions.Now = nil }()
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+				panic(err)
+			}
+		}, "", criuGroupStateRestoreFailed},
+		{"restored pods unrecorded and end failed", old, func(b *abandonBed, key string) {
+			ctx := context.Background()
+			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestored); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateRestoreFailed},
+		{"session of this capture still pending", old, func(b *abandonBed, key string) {
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+				panic(err)
+			}
+		}, "", criuGroupStateVerifying},
+		{"restored with its pods recorded", old, func(b *abandonBed, key string) {
+			ctx := context.Background()
+			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestored); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "u0/main", criuGroupStateVerifying},
+		{"too young to be orphaned", now.Add(-5 * time.Minute), nil, "", criuGroupStateVerifying},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-orphan-"+strings.ReplaceAll(tc.name, " ", "-"))
+			ctx := context.Background()
+			key := b.key()
+			b.namespace(t, "sr-a", now.Add(-3*time.Hour))
+			d := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+				"startedAt": tc.started.UTC().Format(time.RFC3339)}
+			if tc.pods != "" {
+				d[groupRestoredPodsKey] = tc.pods
+			}
+			b.record(t, key, true, d)
+			if tc.session != nil {
+				tc.session(b, key)
+			}
+			b.c.resolveAbandonedVerifies(ctx, now)
+			if got := b.get(t, key); got["state"] != tc.want {
+				t.Fatalf("record is %q after the recovery sweep, want %q: %v", got["state"], tc.want, got)
+			}
+		})
+	}
+}
+
+// A structural refusal found after the claim (a quiesce refused by name)
+// is committed over the claim, sticky, with the attempt given back. When
+// that write fails, the recovery sweep writes it again as the refusal; it
+// is not left capturing until stale and then captured again as an
+// ordinary attempt (freezing the next instance for a known refusal).
+func TestStructuralRefusalThatFailsToPersistIsWrittenAgainAsARefusal(t *testing.T) {
+	b := newAbandonBed(t, "GB300-refusal-persist")
+	ctx := context.Background()
+	key := b.key()
+	b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
+	plan := &nscapture.Plan{Namespace: "sr-new", Scope: "function-version/" + b.fv,
+		Members: []nscapture.Member{{Pod: leaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
+	ok, started, err := b.e.ClaimRecord(ctx, key, plan)
+	if err != nil || !ok {
+		t.Fatalf("claim = %v, %v", ok, err)
+	}
+	kc := b.c.a.kubeClient.(*fake.Clientset)
+	failed := false
+	kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if failed {
+			return false, nil, nil
+		}
+		failed = true
+		return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+	})
+	q := &nscapture.Refusal{Reason: nscapture.ReasonQuiesceRefused, Detail: "a process holds a device the dump cannot save"}
+	if _, err := b.e.CommitRecord(ctx, key, started, nscapture.Record{Key: key, State: nscapture.StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, q); err == nil {
+		t.Fatal("the commit did not fail: the test proves nothing")
+	}
+	if d := b.get(t, key); d["state"] != criuGroupStateCapturing {
+		t.Fatalf("the failed commit changed the record: %v", d)
+	}
+	b.c.resolveAbandonedVerifies(ctx, time.Now())
+	d := b.get(t, key)
+	if d["state"] != criuGroupStateFailed || d[nsRefusalClassKey] != string(nscapture.Structural) || d["captures"] != "0" {
+		t.Fatalf("after the recovery sweep the record is not the structural refusal with its attempt given back: %v", d)
+	}
+}
