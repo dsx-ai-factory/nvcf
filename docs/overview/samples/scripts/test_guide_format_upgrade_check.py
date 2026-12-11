@@ -91,6 +91,8 @@ class UpgradeGuideFormatChecks(unittest.TestCase):
                     self.assertTrue(condition, "'Done when' needs a condition before the next label")
                     manual = [n for n, label in labels if label == "Manual"]
                     self.assertTrue(all(n > done[0] for n in manual), "'Manual' comes after 'Done when'")
+                    self.assertEqual([], stage.labels_next_to_lists(),
+                                     "a label next to a list joins that list; put a paragraph between them")
 
     def test_overview_keeps_the_recovery_condition(self):
         self.assertEqual("Before", glance.recovery_cell("Before the recovery boundary."))
@@ -99,6 +101,18 @@ class UpgradeGuideFormatChecks(unittest.TestCase):
                          glance.recovery_cell("Crosses the recovery boundary, unless X ran; this stage is then after it. More."))
         self.assertEqual("Crosses, unless [3. Expand](#3-expand) ran",
                          glance.recovery_cell("Crosses the recovery boundary, unless [3. Expand](#3-expand) ran. More."))
+
+    def test_a_label_next_to_a_list_is_reported(self):
+        page = "\n".join([
+            "## 1. First", "", "- Do:", "", "- a step", "", "Text.", "", "```bash", "- not a list", "```", "",
+            "- Done when:", "", "It works.", "", "- Manual: the output.", "",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "guide.md")
+            path.write_text(page)
+            section = glance.read_page(path)[1]
+        self.assertEqual([(3, "Do"), (13, "Done when"), (17, "Manual")], section.labels())
+        self.assertEqual([3], section.labels_next_to_lists())
 
     def test_headings_inside_fenced_blocks_do_not_count(self):
         page = "\n".join([

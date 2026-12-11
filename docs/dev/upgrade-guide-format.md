@@ -31,15 +31,15 @@ not use the format. A conditional stage stays at its place in the procedure.
 | If it fails | Investigate each failed job before you continue. Do not disable hooks. |
 | Recovery | Crosses the recovery boundary. The migrations add columns, and a rollback does not remove them. |
 
-Do:
+- Do:
 
 (the explanation and the commands of the stage)
 
-Done when:
+- Done when:
 
 (the completion condition that the guide states)
 
-Manual: the `nodetool status` and `get jobs` output.
+- Manual: the `nodetool status` and `get jobs` output.
 ````
 
 The stage table comes first under the heading. Its rows:
@@ -54,10 +54,13 @@ The stage table comes first under the heading. Its rows:
 The recovery boundary is the first stage that a return to the previous
 packages does not undo. No stage after it is before it.
 
-`Do:` and `Done when:` are lines of their own. `Do:` holds the explanation and
-the commands. `Done when:` holds the condition that completes the stage. Add a
-`Manual:` line after it only when a person reads output to decide, and name
-that output.
+`- Do:` and `- Done when:` are list items of their own, with a blank line
+before and after. `Do:` holds the explanation and the commands. `Done when:`
+holds the condition that completes the stage. Add a `- Manual:` item after it
+only when a person reads output to decide, and name that output. Keep the
+stage content outside the list item, so the command blocks keep their
+indentation. Do not put a label next to another list: Markdown joins the two
+lists. Put a paragraph between them.
 
 ## Rules
 

@@ -32,8 +32,9 @@ GLANCE_HEADER = (
     "| --- | --- | --- | --- |",
 )
 PROCEDURE = re.compile(r"^\d+\. ")
-# Do: and Done when: are lines of their own; a Manual: line starts with its label.
-STAGE_LABEL = re.compile(r"^(?:(Do|Done when):|(Manual): .*)$")
+# Each label is a list item of its own; a Manual: item holds its text on the same line.
+STAGE_LABEL = re.compile(r"^- (?:(Do|Done when):|(Manual): .*)$")
+LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
 HEADING = re.compile(r"^(#{1,6}) (.*\S)\s*$")
 FENCE = re.compile(r"^(`{3,}|~{3,})")
 
@@ -61,6 +62,21 @@ class Section:
             match = STAGE_LABEL.match(text)
             if match:
                 found.append((number, match.group(1) or match.group(2)))
+        return found
+
+    def labels_next_to_lists(self):
+        """Label lines whose nearest non-blank neighbor is a list item.
+
+        Markdown joins such a label to that list, so the list renders differently.
+        """
+        body = [(number, text, fenced) for number, text, fenced in self.body if text.strip()]
+        found = []
+        for index, (number, text, fenced) in enumerate(body):
+            if fenced or not STAGE_LABEL.match(text.strip()):
+                continue
+            neighbors = body[index - 1:index] + body[index + 1:index + 2]
+            if any(not n_fenced and LIST_ITEM.match(n_text) for _, n_text, n_fenced in neighbors):
+                found.append(number)
         return found
 
     def has_command_block(self):
