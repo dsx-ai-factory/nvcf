@@ -341,3 +341,44 @@ func TestAutoReleaseCadenceReadClearsPendingDeferral(t *testing.T) {
 	f.batch(b.ID, journal.StateStranded)
 	assertAutoReleaseStatusCalls(t, f, 2)
 }
+
+// A delayed spool observation must publish before the newer observation that
+// sees a revoked exemption, so the operator gauge ends at the newer value.
+func TestJobAgeObservationPublishesSnapshotsInOrder(t *testing.T) {
+	f := newAutoFixture(t, 1)
+	b := f.seed(1, autoUnconfirmed())
+	f.at(b.UpdatedAt.Add(24 * time.Hour))
+	f.u.releaseGaugeReady = true
+	f.u.releaseExemptUntil[b.ID] = f.now().Add(time.Hour)
+	snapshot, resume := make(chan struct{}), make(chan struct{})
+	var observations atomic.Int32
+	f.u.point = func(name string) {
+		if name == pointJobAgeSnapshot && observations.Add(1) == 1 {
+			close(snapshot)
+			<-resume
+		}
+	}
+	olderDone := make(chan struct{})
+	go func() { f.u.observeJobAges(f.now()); close(olderDone) }()
+	<-snapshot
+	// Polling can revoke an exemption while the spool observer is paused.
+	f.u.stateMu.Lock()
+	delete(f.u.releaseExemptUntil, b.ID)
+	f.u.stateMu.Unlock()
+	newerDone := make(chan struct{})
+	go func() { f.u.observeJobAges(f.now()); close(newerDone) }()
+	select {
+	case <-newerDone:
+		t.Error("newer observation published before the older snapshot completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(resume)
+	for _, done := range []chan struct{}{olderDone, newerDone} {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("age observation stuck")
+		}
+	}
+	f.metric(telemetry.JobsStrandedNeedsOperator, nil, 1)
+}

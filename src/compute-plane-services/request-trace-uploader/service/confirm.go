@@ -97,6 +97,8 @@ const pointJobAgeSnapshot = "job-age-snapshot"
 // and for stranded jobs, each zero when there is none, so a
 // stuck job shows by itself and not only as a rising oldest_pending_age.
 func (u *Uploader) observeJobAges(now time.Time) {
+	u.jobAgesMu.Lock()
+	defer u.jobAgesMu.Unlock()
 	u.stateMu.Lock()
 	ready := u.releaseGaugeReady
 	exemptUntil := maps.Clone(u.releaseExemptUntil)

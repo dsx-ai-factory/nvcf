@@ -202,6 +202,8 @@ type Uploader struct {
 	// uploadsMu keeps the in-flight count and gauge observations ordered.
 	uploadsMu       sync.Mutex
 	uploadsInFlight int
+	// jobAgesMu serializes each age snapshot through gauge publication.
+	jobAgesMu sync.Mutex
 	// stateMu guards the maps below, which several stages share.
 	stateMu    sync.Mutex
 	solo       map[string]bool
