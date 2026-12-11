@@ -357,6 +357,9 @@ type Agent struct {
 	// leavingIgnored holds the leaving listings admission ignored and
 	// logged (leavingPod), so each is logged once.
 	leavingIgnored sync.Map
+	// recordNotUsedSeen holds the group records admission found and did
+	// not use, with why, each logged once (recordNotUsed).
+	recordNotUsedSeen sync.Map
 
 	// fabricSessions maps a multi-node gpushare session's pod key to its
 	// directory on this node (see gpushare_fabric.go).
