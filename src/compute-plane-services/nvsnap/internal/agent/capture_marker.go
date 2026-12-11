@@ -51,6 +51,8 @@ type captureMarker struct {
 }
 
 const (
+	// markerPending: being created; no dump has started.
+	markerPending   = "pending"
 	markerCapturing = "capturing"
 	// markerDone: the dump ended (the pod settled, or reported to the
 	// caller). Written into every copy before they are unlinked, so a
@@ -90,32 +92,23 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 	if !validPodUID.MatchString(m.UID) {
 		return nil, fmt.Errorf("capture marker: invalid pod uid %q", m.UID)
 	}
-	m.State, m.Boot, m.Epoch = markerCapturing, bootID(), a.markerEpoch()
-	b, err := json.Marshal(m)
-	if err != nil {
-		return nil, err
+	m.Boot, m.Epoch = bootID(), a.markerEpoch()
+	enc := func(state string) []byte {
+		m.State = state
+		b, _ := json.Marshal(m)
+		return b
 	}
+	pendingB, capturingB, doneB := enc(markerPending), enc(markerCapturing), enc(markerDone)
 	// Every copy, or no dump: a marker an agent rolled back to cannot see
 	// would leave the pod stopped.
 	paths := a.recordPaths(captureMarkers, m.UID+".json")
 	a.markers.mu.Lock()
 	defer a.markers.mu.Unlock()
-	for _, p := range paths {
-		if err := writeRecordFile(p, b); err != nil {
-			for _, q := range paths {
-				_ = removeRecordFile(q)
-			}
-			return nil, fmt.Errorf("capture marker: %w", err)
-		}
-	}
-	// The end: each copy says done first, then goes. A copy that cannot
-	// be unlinked still says done, so no later run takes the pod for
-	// stopped.
-	m.State = markerDone
-	doneB, _ := json.Marshal(m)
-	return func() {
-		a.markers.mu.Lock()
-		defer a.markers.mu.Unlock()
+	// end retires the marker: every copy says done first, and the copies
+	// go only when every one does. A copy that cannot be rewritten keeps
+	// its last content; the done copies stay beside it as evidence, and
+	// the next run's recovery removes it first, then them.
+	end := func() {
 		allDone := true
 		for _, p := range paths {
 			if writeMarkerFile(p, doneB) != nil {
@@ -123,14 +116,27 @@ func (a *Agent) markCapturing(m captureMarker) (func(), error) {
 			}
 		}
 		if !allDone {
-			// A copy may still say capturing: keep the done copies as
-			// evidence; the next run's recovery removes the capturing
-			// copy first, then them.
 			return
 		}
 		for _, p := range paths {
 			_ = removeRecordFile(p)
 		}
+	}
+	// Two steps, so that a failure at any write leaves a copy that does
+	// not say capturing (a failed write keeps the old content): every
+	// copy says pending, then each says capturing.
+	for _, state := range [][]byte{pendingB, capturingB} {
+		for _, p := range paths {
+			if err := writeMarkerFile(p, state); err != nil {
+				end()
+				return nil, fmt.Errorf("capture marker: %w", err)
+			}
+		}
+	}
+	return func() {
+		a.markers.mu.Lock()
+		defer a.markers.mu.Unlock()
+		end()
 	}, nil
 }
 
@@ -188,8 +194,8 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 	a.markers.mu.Lock()
 	defer a.markers.mu.Unlock()
 	var m captureMarker
-	read, interrupted := 0, true
-	var doneCopies, otherCopies []string
+	interrupted := true
+	var evidenceCopies, capturingCopies []string
 	for _, p := range paths {
 		var c captureMarker
 		b, err := readMarkerFile(p)
@@ -204,42 +210,41 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 		if json.Unmarshal(b, &c) != nil || !validPodUID.MatchString(c.UID) || c.UID+".json" != name {
 			log.WithField("marker", p).Warn("capture marker: unparseable copy; no proof, so the pod is left")
 			interrupted = false
-			otherCopies = append(otherCopies, p)
+			evidenceCopies = append(evidenceCopies, p)
 			continue
 		}
 		if c.Epoch == a.markerEpoch() {
 			return true // a capture of this run, in flight: not ours to judge
 		}
-		read++
 		m = c
-		if c.State == markerDone {
-			doneCopies = append(doneCopies, p)
+		if c.State == markerCapturing {
+			capturingCopies = append(capturingCopies, p)
 		} else {
-			otherCopies = append(otherCopies, p)
+			evidenceCopies = append(evidenceCopies, p) // done, pending or unknown: evidence against capturing
 		}
 		interrupted = interrupted && c.State == markerCapturing && c.Boot != "" && c.Boot == bootID()
 	}
-	if read == 0 && len(otherCopies) == 0 {
+	if len(capturingCopies)+len(evidenceCopies) == 0 {
 		return true
 	}
-	// removeAll removes every copy but a done one first; the done copies
-	// go only once no other copy is left, so a copy that says capturing
-	// never outlives the evidence against it.
+	// removeAll removes the copies that say capturing first; the others
+	// (done, pending, unparseable) go only once those are gone, so a copy
+	// that says capturing never outlives the evidence against it.
 	removeAll := func() bool {
-		for _, p := range otherCopies {
+		for _, p := range capturingCopies {
 			if err := removeRecordFile(p); err != nil && !os.IsNotExist(err) {
-				log.WithError(err).WithField("marker", p).Warn("capture marker: cannot remove a copy yet; keeping the done copies, retrying")
+				log.WithError(err).WithField("marker", p).Warn("capture marker: cannot remove a copy yet; keeping the other copies, retrying")
 				return false
 			}
 		}
-		for _, p := range doneCopies {
+		for _, p := range evidenceCopies {
 			_ = removeRecordFile(p)
 		}
 		return true
 	}
 	fl := log.WithField("pod", m.Namespace+"/"+m.Pod)
 	if !interrupted {
-		if m.State != markerDone {
+		if m.State != markerDone && m.State != markerPending {
 			// No proof (an older agent's marker, or another boot's):
 			// leave the pod, and say so.
 			fl.Warn("capture marker: cannot prove the capture was interrupted in this boot; leaving the pod (check it serves)")

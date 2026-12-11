@@ -421,3 +421,52 @@ func TestRecoveryDeleteHasADeadline(t *testing.T) {
 		t.Fatal("recovery still waits on a delete the API server never answers")
 	}
 }
+
+// A marker that cannot be created on every copy means no dump. If a copy
+// was written and then its directory turned read-only (its rewrite and
+// its unlink fail), what is left must not prove an interrupted dump: the
+// healthy pod survives a restart in the same boot.
+func TestRecoverySparesAPodWhoseMarkerCreationFailed(t *testing.T) {
+	for name, failsAt := range map[string]int{
+		"a copy's first write fails":  1, // copy 1 never written
+		"a copy's second write fails": 2, // copy 1 written once, then read-only
+	} {
+		t.Run(name, func(t *testing.T) {
+			state, r1, r2 := t.TempDir(), t.TempDir(), t.TempDir()
+			cfg := Config{CheckpointDir: r2, RecordDir: state, PreviousCheckpointDirs: []string{r1}}
+			a := &Agent{config: cfg}
+			paths := a.recordPaths(captureMarkers, markerUID+".json")
+			writes := map[string]int{}
+			prevW, prevR := writeMarkerFile, removeRecordFile
+			t.Cleanup(func() { writeMarkerFile, removeRecordFile = prevW, prevR })
+			writeMarkerFile = func(p string, b []byte) error {
+				writes[p]++
+				switch {
+				case p == paths[1] && writes[p] >= failsAt:
+					return os.ErrPermission
+				case p == paths[0] && writes[p] > 1: // read-only after its first write
+					return os.ErrPermission
+				}
+				return prevW(p, b)
+			}
+			removeRecordFile = func(p string) error {
+				if p == paths[0] {
+					return os.ErrPermission
+				}
+				return prevR(p)
+			}
+			if _, err := a.markCapturing(captureMarker{Namespace: "ns", Pod: "healthy", UID: markerUID}); err == nil {
+				t.Fatal("marker creation succeeded; the test proves nothing")
+			}
+			if _, err := os.Stat(paths[0]); err != nil {
+				t.Fatalf("no residue left, so the test proves nothing: %v", err)
+			}
+			writeMarkerFile, removeRecordFile = prevW, prevR // access returns
+			cs := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "healthy", UID: types.UID(markerUID)}})
+			(&Agent{config: cfg, kubeClient: cs}).recoverInterruptedSourcesOnce(t.Context(), logrus.NewEntry(logrus.New()))
+			if _, err := cs.CoreV1().Pods("ns").Get(t.Context(), "healthy", metav1.GetOptions{}); err != nil {
+				t.Errorf("recovery deleted a healthy pod whose dump never started: %v", err)
+			}
+		})
+	}
+}
