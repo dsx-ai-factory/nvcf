@@ -1094,13 +1094,17 @@ async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
     // B's tunnel is connected, so the background check, which runs every
     // second, soon has a ready RTT for B. From then on B's updates do not
     // probe inline, so that check is the one that sees the failure. Probe
-    // counts cannot tell the two callers apart, so wait it out.
+    // counts cannot tell the two callers apart, so wait it out: at least
+    // 3 s and two more answers.
     let answered = backend_b.answered.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(
-        backend_b.answered.load(Ordering::SeqCst) >= answered + 2,
-        "Stargate should keep checking B's /health"
-    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while backend_b.answered.load(Ordering::SeqCst) < answered + 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Stargate should keep checking B's /health");
     backend_b.stall.store(true, Ordering::SeqCst);
     // B's next update probes inline, and the background check probes again.
     for _ in 0..2 {
@@ -1111,10 +1115,12 @@ async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
     }
 
     let stop = Arc::new(AtomicBool::new(false));
+    let served_by_b = Arc::new(AtomicU64::new(0));
     let workers: Vec<_> = (0..16)
         .map(|worker| {
             let stargate = stargate.clone();
             let stop = stop.clone();
+            let served_by_b = served_by_b.clone();
             tokio::spawn(async move {
                 let mut results = Vec::new();
                 let mut sent = 0;
@@ -1133,6 +1139,12 @@ async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
                         (status, instance, resp.text().await.unwrap_or_default())
                     })
                     .await;
+                    if let Ok((status, instance, _)) = &response
+                        && *status == StatusCode::OK
+                        && instance.as_deref() == Some(INSTANCE_B)
+                    {
+                        served_by_b.fetch_add(1, Ordering::SeqCst);
+                    }
                     results.push((request_id, started, response));
                 }
                 results
@@ -1140,7 +1152,14 @@ async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
         })
         .collect();
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Drain B only once it has served a request while its probe hangs.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while served_by_b.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("B should stay routed while its probe hangs");
     let shutdown_started = tokio::time::Instant::now();
     let shutdown = tokio::spawn(async move { reg_b.shutdown().await });
     // Past Pylon's accept window, and far short of the 30 s probe timeout.
@@ -1149,7 +1168,6 @@ async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
 
     let mut sent = 0;
     let mut failures = Vec::new();
-    let mut served_by_b_before_shutdown = 0;
     let mut served_by_b_late = Vec::new();
     for worker in workers {
         for (request_id, started, response) in worker.await.unwrap() {
@@ -1168,19 +1186,13 @@ async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
             if status != StatusCode::OK || !completed {
                 failures.push(format!("{request_id}: {status} {body}"));
             }
-            if instance.as_deref() == Some(INSTANCE_B) {
-                if started < shutdown_started {
-                    served_by_b_before_shutdown += 1;
-                } else if started >= shutdown_started + Duration::from_secs(1) {
-                    served_by_b_late.push(request_id);
-                }
+            if instance.as_deref() == Some(INSTANCE_B)
+                && started >= shutdown_started + Duration::from_secs(1)
+            {
+                served_by_b_late.push(request_id);
             }
         }
     }
-    assert!(
-        served_by_b_before_shutdown > 0,
-        "B should stay routed while its probe hangs"
-    );
     assert!(
         failures.is_empty(),
         "{} of {sent} requests failed while B drained: {:?}",
