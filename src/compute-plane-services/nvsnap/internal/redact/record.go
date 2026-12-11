@@ -4,6 +4,7 @@
 package redact
 
 import (
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -21,12 +22,17 @@ func (r Record) String() string { return r.s }
 // Empty is whether there is no document.
 func (r Record) Empty() bool { return r.s == "" }
 
-var textType = reflect.TypeOf(Text{})
+var (
+	textType          = reflect.TypeOf(Text{})
+	jsonMarshalerType = reflect.TypeOf((*json.Marshaler)(nil)).Elem()
+	textMarshalerType = reflect.TypeOf((*encoding.TextMarshaler)(nil)).Elem()
+)
 
 // JSON is v as a Record. It refuses a v whose type can hold a string that
 // is not a Text (a string field, element or map value; an interface,
-// whose dynamic type is not known): every string a Record holds has been
-// through String.
+// whose dynamic type is not known; bytes, which encode as a string; a
+// type with its own JSON or text encoding): every string a Record holds
+// has been through String.
 func JSON(v any) (Record, error) {
 	if err := onlyText(reflect.TypeOf(v), nil); err != nil {
 		return Record{}, err
@@ -52,10 +58,19 @@ func onlyText(t reflect.Type, seen []reflect.Type) error {
 		}
 	}
 	seen = append(seen, t)
+	if t.Kind() != reflect.Pointer && (t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType) ||
+		reflect.PointerTo(t).Implements(jsonMarshalerType) || reflect.PointerTo(t).Implements(textMarshalerType)) {
+		return fmt.Errorf("redact: %s encodes itself, unredacted; use redact.Text", t)
+	}
 	switch t.Kind() {
 	case reflect.String, reflect.Interface:
 		return fmt.Errorf("redact: %s can hold unredacted text; use redact.Text", t)
-	case reflect.Pointer, reflect.Slice, reflect.Array:
+	case reflect.Slice, reflect.Array:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return fmt.Errorf("redact: %s encodes as an unredacted string; use redact.Text", t)
+		}
+		return onlyText(t.Elem(), seen)
+	case reflect.Pointer:
 		return onlyText(t.Elem(), seen)
 	case reflect.Map:
 		if t.Key().Kind() == reflect.String && t.Key() != textType {

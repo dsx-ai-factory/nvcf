@@ -50,21 +50,26 @@ var patterns = []struct {
 	// A private key, to its end or the text's.
 	{regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`), Mark},
 	// A PEM body line (64 base64 characters alone), as of a private key
-	// whose BEGIN line a log's tail cut off.
+	// whose BEGIN line a log's tail cut off; and the key's last, shorter
+	// body line, before its END line.
 	{regexp.MustCompile(`(?m)^[A-Za-z0-9+/]{64}\r?$`), Mark},
+	{regexp.MustCompile(`(?m)^[A-Za-z0-9+/]{1,63}={0,2}(\r?\n-----END [A-Z0-9 ]*PRIVATE KEY-----)`), Mark + "${1}"},
 	// An Authorization header: its whole value, whatever its scheme.
-	{regexp.MustCompile(`(?im)\b((?:proxy-)?authorization["']?\s*[:=]\s*)[^\r\n]+`), "${1}" + Mark},
+	{regexp.MustCompile(`(?im)\b((?:proxy-)?authorization\\?["']?\s*[:=]\s*)[^\r\n]+`), "${1}" + Mark},
 	// An HTTP credential, however short: "Bearer <token>", "Basic <base64>".
 	{regexp.MustCompile(`(?i)\b((?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]+`), "${1}" + Mark},
 	// A Cookie or Set-Cookie header: every cookie in it, to the line's end.
 	{regexp.MustCompile(`(?im)\b((?:set-)?cookie\s*:\s*)[^\r\n]+`), "${1}" + Mark},
 	// A key that names a secret, then its quoted value, whole: "…" or '…',
-	// escaped characters (\" in JSON) included.
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `["']?\s*[:=]\s*)"(?:[^"\\\r\n]|\\.)*"`), "${1}\"" + Mark + "\""},
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `["']?\s*[:=]\s*)'(?:[^'\\\r\n]|\\.)*'`), "${1}'" + Mark + "'"},
+	// escaped characters (\" in JSON) included; and, in JSON nested in a
+	// JSON string, \"…\" after a key quoted \"…\".
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)\\"[^\r\n]*?\\"`), "${1}\\\"" + Mark + "\\\""},
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)"(?:[^"\\\r\n]|\\.)*"`), "${1}\"" + Mark + "\""},
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*)'(?:[^'\\\r\n]|\\.)*'`), "${1}'" + Mark + "'"},
 	// A key that names a secret, then its value: HF_TOKEN=…, "password": …,
 	// sig=…, AccountKey=…; not max_tokens=…, whose key does not end in one.
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `["']?\s*[:=]\s*["']?)[^\s"',;&}]+`), "${1}" + Mark},
+	// The value ends at a backslash: an escaped quote closes it.
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?\s*[:=]\s*\\?["']?)[^\s"',;&}\\]+`), "${1}" + Mark},
 	// A command-line flag that names a secret, then its value: --token …
 	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + secretKeys + `\s+)[^\s-]\S*`), "${1}" + Mark},
 	// Tokens by their shape: NGC, Hugging Face, GitHub, GitLab, Slack, AWS

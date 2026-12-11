@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sirupsen/logrus"
 )
@@ -47,6 +48,13 @@ func TestString(t *testing.T) {
 		fake("jwt eyJ", "hbGciOiJIUzI1NiJ9", ".eyJ", "zdWIiOiIxIn0", ".abcdefghijklmnop"):  "jwt [REDACTED]",
 		fake("aws ", "AKIA", "ABCDEFGHIJKLMNOP", " key"):                                   "aws [REDACTED] key",
 		fake("-----BEGIN RSA PRIVATE", " KEY-----\nMII\n-----END RSA PRIVATE KEY-----\nx"): "[REDACTED]\nx",
+		// A tail that starts inside a key: its last, short body line too.
+		fake("AAAAB3NzaC1yc2EAAAADAQABAAABAQC7vbqajDhA8rQpjrDDK0yWv9fVtIxhW7zZ\n", "Ym9keTI=\n-----END RSA PRIVATE KEY-----"): "[REDACTED]\n[REDACTED]\n-----END RSA PRIVATE KEY-----",
+		"step 12/40 done\n-----END CERTIFICATE-----": "step 12/40 done\n-----END CERTIFICATE-----",
+		// JSON nested in a JSON string: the key's quote is escaped.
+		fake(`{"msg":"body {\"password\": \"`, `x y\"}"}`):    `{"msg":"body {\"password\": \"[REDACTED]\"}"}`,
+		fake(`{"msg":"{\"api_key\":\"`, `k1\",\"n\":1}"}`):    `{"msg":"{\"api_key\":\"[REDACTED]\",\"n\":1}"}`,
+		fake(`{"m":"{\"Authorization\": \"Bearer `, `t\"}"}`): `{"m":"{\"Authorization\": [REDACTED]`,
 		// What an inference engine logs is left as it is.
 		"max_num_batched_tokens=8192 max_tokens: 512":     "max_num_batched_tokens=8192 max_tokens: 512",
 		"RuntimeError: CUDA error: out of memory":         "RuntimeError: CUDA error: out of memory",
@@ -158,6 +166,10 @@ func TestJSON(t *testing.T) {
 	}
 	type nested struct{ In []struct{ S string } }
 	for _, v := range []any{
+		struct{ B []byte }{},
+		struct{ B [4]byte }{},
+		struct{ R json.RawMessage }{},
+		struct{ T *time.Time }{},
 		struct{ S string }{"s"},
 		struct{ S []string }{},
 		struct{ S map[string]Text }{},
@@ -168,5 +180,22 @@ func TestJSON(t *testing.T) {
 		if _, err := JSON(v); err == nil {
 			t.Errorf("JSON(%T) accepted a plain string", v)
 		}
+	}
+}
+
+type nilErr struct{ msg string }
+
+func (e *nilErr) Error() string { return e.msg }
+
+// A typed-nil error or Stringer in a field does not panic the logger.
+func TestValueTypedNil(t *testing.T) {
+	var e *nilErr
+	l := logrus.New()
+	var buf bytes.Buffer
+	l.SetOutput(&buf)
+	Install(l)
+	l.WithField("err", e).WithError(e).Info("x")
+	if !strings.Contains(buf.String(), "PANIC") && !strings.Contains(buf.String(), "nil") {
+		t.Errorf("out %s", buf.String())
 	}
 }
