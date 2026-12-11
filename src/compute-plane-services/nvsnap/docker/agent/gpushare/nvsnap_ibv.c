@@ -591,16 +591,22 @@ EXPORT struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
     return p ? &p->v : NULL;
 }
 
+/* The destroy wrappers drop an object's tracking only once the provider has
+ * destroyed it. A refused destroy (EBUSY: a queue pair still uses the CQ or
+ * PD) leaves the object as it was, so NCCL can destroy it later and a
+ * suspend still sees it. Inside the gate, so no suspend runs in between. */
 EXPORT int ibv_dealloc_pd(struct ibv_pd *pd)
 {
     struct vpd *p = (struct vpd *)pd;
     enter();
-    pthread_mutex_lock(&omu);
-    drop((void **)pds, &n_pds, p);
-    pthread_mutex_unlock(&omu);
     int r = p->real ? R.dealloc_pd(p->real) : 0;
+    if (!r) {
+        pthread_mutex_lock(&omu);
+        drop((void **)pds, &n_pds, p);
+        pthread_mutex_unlock(&omu);
+    }
     leave();
-    free(p);
+    if (!r) free(p);
     return r;
 }
 
@@ -677,12 +683,14 @@ EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
 {
     struct vmr *m = (struct vmr *)mr;
     enter();
-    pthread_mutex_lock(&omu);
-    drop((void **)mrs, &n_mrs, m);
-    pthread_mutex_unlock(&omu);
     int r = m->real ? R.dereg_mr(m->real) : 0;
+    if (!r) {
+        pthread_mutex_lock(&omu);
+        drop((void **)mrs, &n_mrs, m);
+        pthread_mutex_unlock(&omu);
+    }
     leave();
-    free(m);
+    if (!r) free(m);
     return r;
 }
 
@@ -713,12 +721,14 @@ EXPORT int ibv_destroy_cq(struct ibv_cq *cq)
 {
     struct vcq *q = (struct vcq *)cq;
     enter();
-    pthread_mutex_lock(&omu);
-    drop((void **)cqs, &n_cqs, q);
-    pthread_mutex_unlock(&omu);
     int r = q->real ? R.destroy_cq(q->real) : 0;
+    if (!r) {
+        pthread_mutex_lock(&omu);
+        drop((void **)cqs, &n_cqs, q);
+        pthread_mutex_unlock(&omu);
+    }
     leave();
-    free(q->held); free(q);
+    if (!r) free(q->held), free(q);
     return r;
 }
 
@@ -799,12 +809,15 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *qp)
 {
     struct vqp *q = (struct vqp *)qp;
     enter();
-    pthread_mutex_lock(&omu);
-    drop((void **)qps, &n_qps, q);
-    if (q->slot >= 0) __atomic_store_n(&qslots[q->slot / QCHUNK][q->slot % QCHUNK], NULL, __ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&omu);
     int r = q->real ? R.destroy_qp(q->real) : 0;
+    if (!r) {
+        pthread_mutex_lock(&omu);
+        drop((void **)qps, &n_qps, q);
+        if (q->slot >= 0) __atomic_store_n(&qslots[q->slot / QCHUNK][q->slot % QCHUNK], NULL, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&omu);
+    }
     leave();
+    if (r) return r;
     pthread_mutex_lock(&q->rmu);
     free(q->recvs);  /* the shadow itself is kept: a poll may still be reading it */
     q->recvs = NULL, q->n_recvs = q->cap_recvs = 0;
