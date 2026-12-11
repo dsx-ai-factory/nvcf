@@ -58,6 +58,14 @@ struct RegistrationSession {
     registration: RunningRegistration,
     tunnel: RegistrationTunnel,
     health_check: HealthCheckHandle,
+    /// The last applied update depended on the reverse tunnel being connected.
+    reverse_routed: bool,
+}
+
+enum SessionEvent {
+    Update(ReceivedRegistrationUpdate),
+    ReverseTunnelLost,
+    Stop,
 }
 
 enum ApplyUpdateOutcome {
@@ -157,6 +165,12 @@ async fn next_registration_update(
         }
     };
 
+    received_registration_update(next).map(Some)
+}
+
+fn received_registration_update(
+    next: Option<Result<InferenceServerRegistration, Status>>,
+) -> Result<ReceivedRegistrationUpdate, RegistrationError> {
     let update = match next {
         None => return Err(RegistrationError::StreamClosed),
         Some(Err(status)) => return Err(RegistrationError::StreamRead(status)),
@@ -172,10 +186,10 @@ async fn next_registration_update(
         model_ids = ?sorted_model_ids(&update),
         "received inference servers update"
     );
-    Ok(Some(ReceivedRegistrationUpdate {
+    Ok(ReceivedRegistrationUpdate {
         update,
         received_at,
-    }))
+    })
 }
 
 struct ReceivedRegistrationUpdate {
@@ -295,6 +309,7 @@ impl RegistrationSession {
             registration,
             tunnel,
             health_check,
+            reverse_routed: false,
         })
     }
 
@@ -306,7 +321,7 @@ impl RegistrationSession {
         idle_timeout: Option<Duration>,
         stop: &CancellationToken,
     ) {
-        let outcome = loop {
+        let outcome = 'session: loop {
             match self.apply_update(&received, stop).await {
                 Ok(ApplyUpdateOutcome::Ack(ack)) => {
                     if !send_registration_response(responses, stop, Ok(ack)).await {
@@ -324,13 +339,79 @@ impl RegistrationSession {
                     break Err(RegistrationError::UpdateRejected(status));
                 }
             }
-            match next_registration_update(stream, idle_timeout, stop).await {
-                Ok(Some(next_update)) => received = next_update,
-                Ok(None) => break Ok(()),
-                Err(error) => break Err(error),
+            // The idle timeout counts from the last update; tunnel events must not restart it.
+            let idle_deadline =
+                idle_timeout.map(|timeout| (timeout, tokio::time::Instant::now() + timeout));
+            loop {
+                match self.next_event(stream, idle_deadline, stop).await {
+                    Ok(SessionEvent::Update(next_update)) => {
+                        received = next_update;
+                        break;
+                    }
+                    Ok(SessionEvent::ReverseTunnelLost) => {
+                        self.remove_routes_after_tunnel_loss(&received).await;
+                    }
+                    Ok(SessionEvent::Stop) => break 'session Ok(()),
+                    Err(error) => break 'session Err(error),
+                }
             }
         };
         self.close(outcome).await;
+    }
+
+    async fn next_event(
+        &mut self,
+        stream: &mut (impl Stream<Item = Result<InferenceServerRegistration, Status>> + Unpin),
+        idle_deadline: Option<(Duration, tokio::time::Instant)>,
+        stop: &CancellationToken,
+    ) -> Result<SessionEvent, RegistrationError> {
+        let idle_sleep = async {
+            match idle_deadline {
+                Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        // Shutdown wins, then a lost tunnel, so a queued update cannot keep a
+        // dead instance routable.
+        let next = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(SessionEvent::Stop),
+            _ = self.tunnel.reverse_connection_lost(), if self.reverse_routed => {
+                return Ok(SessionEvent::ReverseTunnelLost);
+            }
+            next = stream.next() => next,
+            _ = idle_sleep => {
+                let (timeout, _) = idle_deadline.expect("idle sleep completes only with a deadline");
+                return Err(RegistrationError::IdleTimeout(timeout));
+            }
+        };
+        received_registration_update(next).map(SessionEvent::Update)
+    }
+
+    /// Removes a reverse instance whose tunnel is gone; a reconnect and the
+    /// next update restore it.
+    async fn remove_routes_after_tunnel_loss(&mut self, received: &ReceivedRegistrationUpdate) {
+        if !self.reverse_routed || self.tunnel.has_healthy_connection() {
+            return;
+        }
+        self.state
+            .apply_received_registration_update(
+                &self.registration,
+                &received.update,
+                false,
+                None,
+                received.received_at,
+            )
+            .await;
+        self.reverse_routed = false;
+        let identity = self.registration.identity();
+        warn!(
+            inference_server_id = %identity.inference_server_id,
+            cluster_id = %identity.cluster_id,
+            routing_key = ?identity.routing_key,
+            model_ids = ?sorted_model_ids(&received.update),
+            "reverse tunnel closed; removed from routing"
+        );
     }
 
     async fn apply_update(
@@ -345,6 +426,8 @@ impl RegistrationSession {
         if let Some(status) = validate_running_update(self.registration.identity(), update) {
             return Err(status);
         }
+        // Remove before waiting for a reconnect, which can take the connect timeout.
+        self.remove_routes_after_tunnel_loss(received).await;
         let connection = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(ApplyUpdateOutcome::Shutdown),
@@ -386,6 +469,7 @@ impl RegistrationSession {
                 *received_at,
             )
             .await;
+        self.reverse_routed = self.registration.identity().reverse_tunnel && reverse_connected;
 
         Ok(ApplyUpdateOutcome::Ack(build_registration_ack(
             &self.connection,

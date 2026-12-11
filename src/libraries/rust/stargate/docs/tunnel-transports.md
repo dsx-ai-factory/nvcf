@@ -66,6 +66,16 @@ QUIC listener. Use `reverse` where pylon must dial a Stargate reverse listener.
   router and pylon applies, so the router notices a pylon that disappears
   without closing its tunnel after about 15 to 20 s, then closes its Stargate
   connection. See the router liveness paragraph under Kubernetes.
+- When an installed reverse tunnel closes, Stargate removes its pylon from
+  routing at once and logs `reverse tunnel closed; removed from routing`. It
+  does not wait for the next registration update or the registration idle
+  timeout. The pylon's registration stays open, and the pylon's update after
+  it reconnects restores its routes. The close handler's warn log carries the
+  close reason. Behind `stargate-k8s-router`, the reason is the router's close
+  of the Stargate connection, not the original pylon failure.
+- `stargate_reverse_tunnel_closes_total` counts installed reverse tunnels that
+  closed by peer close or timeout while their registration held them. It does
+  not count a tunnel that Stargate closes itself, such as at shutdown.
 
 ## Kubernetes
 

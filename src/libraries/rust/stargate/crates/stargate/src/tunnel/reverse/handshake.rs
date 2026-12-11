@@ -20,6 +20,7 @@ use quinn::{Connection, SendStream};
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
+use crate::metrics::StargateMetrics;
 use crate::routing_state::StargateState;
 use crate::tunnel::QuicHttpProxy;
 
@@ -30,6 +31,7 @@ pub(super) async fn handle_reverse_handshake(
     proxy: &QuicHttpProxy,
     state: &StargateState,
     task_tracker: &TaskTracker,
+    metrics: &StargateMetrics,
 ) -> Result<()> {
     let (mut quinn_send, mut quinn_recv) = connection
         .accept_bi()
@@ -140,6 +142,7 @@ pub(super) async fn handle_reverse_handshake(
         registration,
         connection,
         ReverseConnectionCleanupKind::Tunnel,
+        metrics,
     );
 
     Ok(())
