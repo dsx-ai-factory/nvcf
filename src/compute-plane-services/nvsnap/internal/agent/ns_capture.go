@@ -42,6 +42,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
@@ -730,18 +731,30 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 		return false, "", err
 	}
 	started := rec.Data["startedAt"]
-	e.key, e.priorRacy = key, rec.Data[nsRacyRefusalKey]
 	// Read as v2 from the claim on: a v1 reader refuses it.
+	marked := false
 	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		marked = false
 		if d["startedAt"] != started {
 			return false
 		}
 		d[nscapture.SchemaVersionKey] = nscapture.SchemaVersion
 		delete(d, nsRefusalClassKey)
 		delete(d, nsRefusedStickyKey)
+		marked = true
 		return true
 	})
-	return true, started, err
+	if err != nil {
+		// Claimed but unmarked: ended now, not left capturing (and
+		// blocking the configuration) until it is stale.
+		e.EndCapture(context.WithoutCancel(ctx), key, started, "the capture could not mark its record: "+err.Error())
+		return false, "", err
+	}
+	if !marked {
+		return false, "", nil // another capture took the record between the writes
+	}
+	e.key, e.priorRacy = key, rec.Data[nsRacyRefusalKey]
+	return true, started, nil
 }
 
 // nsCaptureTimeout bounds a namespace's group checkpoint, as v1's.
@@ -1037,7 +1050,9 @@ func (e *nsEngine) ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, 
 // MarkCapturing marks the held edge pods as being captured
 // (holdForCapture): their hold then lasts the capture's timeout from now.
 func (e *nsEngine) MarkCapturing(ctx context.Context, edge []*corev1.Pod) (string, error) {
-	if serving, err := e.n.c.holdForCapture(ctx, edge, e.log); serving != "" || err != nil {
+	// The hold starts feed v1's captured-hold metric
+	// (nvsnap_capture_hold_seconds); namespace captures do not report it yet.
+	if serving, _, err := e.n.c.holdForCapture(ctx, edge, e.log); serving != "" || err != nil {
 		return serving, err
 	}
 	return e.ungatedServing(ctx, edge)
@@ -1548,17 +1563,32 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 		a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, e.log)
 		uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 	}
-	id := ph[0].Annotations[webhook.CRIURestoreAnnotation]
-	took, now := time.Since(t0), time.Now()
-	if err := c.updateGroupRecord(context.WithoutCancel(ctx), rec.Key, func(d map[string]string) bool {
-		// The pods this restore made: verification watches them
-		// (restored_verify.go).
-		changed := recordRestored(d, id, strings.Join(uids, ","))
-		return recordRestoreHistory(d, id, now, took, ph[0].UID) || changed
-	}); err != nil && !apierrors.IsNotFound(err) {
-		e.log.WithError(err).Warn("namespace restore: cannot record the restored pods; their capture is not verified")
-	}
+	e.recordRestoredPods(context.WithoutCancel(ctx), rec.Key, ph[0].Annotations[webhook.CRIURestoreAnnotation], uids, time.Since(t0), ph[0].UID)
 	return nil
+}
+
+// recordRestoredPods records on the record of key the pods restore id
+// made (verification watches them, restored_verify.go) and the restore's
+// history. When that write fails, a capture of id still being verified
+// is ended (restore-failed): with its restored pods unrecorded it is never
+// verified, and left verifying it refuses every other namespace of the
+// configuration until its own ends.
+func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, took time.Duration, uid types.UID) {
+	now := time.Now()
+	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		changed := recordRestored(d, id, strings.Join(uids, ","))
+		return recordRestoreHistory(d, id, now, took, uid) || changed
+	})
+	if err == nil || apierrors.IsNotFound(err) {
+		return
+	}
+	e.log.WithError(err).Warn("namespace restore: cannot record the restored pods; a capture being verified by this restore is ended")
+	why := "its verify restore's pods could not be recorded, so it cannot be verified: " + err.Error()
+	if err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		return recordOf(d, id) && d["state"] == criuGroupStateVerifying && endCapture(d, d["startedAt"], why)
+	}); err != nil && !apierrors.IsNotFound(err) {
+		e.log.WithError(err).WithField("record", key).Error("namespace restore: cannot end a capture whose verification cannot run; it stays verifying until its namespace ends")
+	}
 }
 
 // writeNamespaceRegistrations writes, for each GPU member's placeholder of

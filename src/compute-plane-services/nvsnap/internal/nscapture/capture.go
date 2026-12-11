@@ -593,6 +593,17 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		}
 	}
 	DecideNamespace(&rec, plan.Members, ns, results, clients, refs)
+	// The Services once more, now that the members are dumped: one added
+	// after the second read, while they still ran, may be a name a member
+	// holds that the record does not name. A change, or a read that fails,
+	// binds the capture to its namespace (it restores only there).
+	if rec.BoundNamespace == "" {
+		if _, _, lastSvcs, err := c.Engine.Read(ctx, ns); err != nil {
+			rec.BoundNamespace, rec.BoundBy = ns, "the namespace's Services could not be read again after the dump: "+err.Error()
+		} else if was, is := strings.Join(rec.Services, ","), strings.Join(RecordedServices(lastSvcs), ","); was != is {
+			rec.BoundNamespace, rec.BoundBy = ns, fmt.Sprintf("the namespace's Services changed while the members ran (%q, after the dump %q)", was, is)
+		}
+	}
 	for i, m := range plan.Members {
 		rec.Checkpoints = append(rec.Checkpoints, results[i].CheckpointID)
 		rec.Nodes = append(rec.Nodes, m.Pod.Spec.NodeName)

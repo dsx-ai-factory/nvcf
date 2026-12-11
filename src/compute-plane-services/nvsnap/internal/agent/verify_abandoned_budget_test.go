@@ -13,6 +13,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -125,6 +126,48 @@ func TestAbandonedVerify_NewInstanceCapturesAtLastAttempt(t *testing.T) {
 			}
 			if claimed.Data["captures"] != strconv.Itoa(criuGroupMaxCaptures+1) || claimed.Data[groupAbandonedCapturesKey] != "1" {
 				t.Errorf("record = %v, want captures %d with 1 abandoned", claimed.Data, criuGroupMaxCaptures+1)
+			}
+		})
+	}
+}
+
+// A claim that finds a verification ended with its namespace abandons it
+// first, so the attempt is given back and the abandonment counted. When
+// that write fails (a transient API error), the claim does not take the
+// record over anyway: that would spend the attempt the abandonment gives
+// back, and leave the abandonment uncounted. It leaves the record for the
+// next attempt or sweep, which abandons it and then claims it.
+func TestAbandonedVerify_ClaimWaitsWhenTheAbandonWriteFails(t *testing.T) {
+	for _, v2 := range []bool{true, false} {
+		t.Run(fmt.Sprintf("v2=%v", v2), func(t *testing.T) {
+			b := newAbandonBed(t, fmt.Sprintf("GB300-abandon-write-%v", v2))
+			ctx := context.Background()
+			key := b.key()
+			b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
+			b.record(t, key, v2, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-old",
+				"captures": "1", "startedAt": "2026-12-01T09:30:00Z"})
+			kc := b.c.a.kubeClient.(*fake.Clientset)
+			failed := false
+			kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if failed {
+					return false, nil, nil
+				}
+				failed = true
+				return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+			})
+			claimed, err := b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+			if err != nil || claimed != nil {
+				t.Fatalf("claim with the abandon write failed = %v, %v; want no claim", claimed, err)
+			}
+			if d := b.get(t, key); d["state"] != criuGroupStateVerifying || d["captures"] != "1" || d[groupAbandonedCapturesKey] != "" {
+				t.Fatalf("the record changed although its abandonment was not written: %v", d)
+			}
+			claimed, err = b.c.claimGroupRecord(ctx, key, 0, leaderIn("sr-new"), 1)
+			if err != nil || claimed == nil {
+				t.Fatalf("claim once the write succeeds = %v, %v; want the record taken over", claimed, err)
+			}
+			if claimed.Data["captures"] != "2" || claimed.Data[groupAbandonedCapturesKey] != "1" {
+				t.Errorf("record = %v, want captures 2 with 1 abandoned", claimed.Data)
 			}
 		})
 	}
@@ -400,7 +443,7 @@ func TestAbandonedVerify_V1CommitKeepsTheAbandonedCount(t *testing.T) {
 			data[k] = v
 		}
 		data["state"], data["sourceNamespace"], data["checkpoint.0"], data["node.0"] = criuGroupStateVerifying, ns, "ck-"+ns, "n0"
-		b.c.commitCapture(ctx, key, claimed.Data["startedAt"], data, nil, false, func() {}, quietEntry())
+		b.c.commitCapture(ctx, key, claimed.Data["startedAt"], data, nil, nil, false, func() {}, quietEntry())
 		if got := b.get(t, key)[groupAbandonedCapturesKey]; got != claimed.Data[groupAbandonedCapturesKey] {
 			t.Fatalf("%s: the commit changed abandonedCaptures from %q to %q", ns, claimed.Data[groupAbandonedCapturesKey], got)
 		}
@@ -592,7 +635,7 @@ func TestOlderRuleRecapture_OncePerRuleWhateverTheBudget(t *testing.T) {
 	}
 
 	// It succeeds: the record is of the current rule, its rule kept.
-	ok, started, err = b.e.ClaimRecord(ctx, key, plan)
+	ok, _, err = b.e.ClaimRecord(ctx, key, plan)
 	if ok || err != nil {
 		t.Fatalf("a failed rule recapture with its budget spent was claimed again: %v %v", ok, err)
 	}
@@ -1032,5 +1075,94 @@ func TestOlderRuleRecapture_ForgetPodClearsLapsed(t *testing.T) {
 		if _, ok := b.n.lapsed.Load(pod.UID); ok {
 			t.Fatalf("tombstone %v: a deleted pod's lapsed entry was kept", tombstone)
 		}
+	}
+}
+
+// ClaimRecord claims the record, then marks it v2. When the mark cannot
+// be written, the claim is ended (restore-failed, captured again while
+// attempts remain) rather than left capturing without its mark until it
+// is stale; and when the record no longer carries this claim (another
+// capture took it between the two writes), the claim is not reported.
+func TestNSClaimRecordEndsAClaimItCannotMark(t *testing.T) {
+	plan := func(b *abandonBed) *nscapture.Plan {
+		return &nscapture.Plan{Namespace: "sr-new", Scope: "function-version/" + b.fv,
+			Members: []nscapture.Member{{Pod: leaderIn("sr-new"), Slot: slotOf(t), GPU: true}}}
+	}
+	t.Run("mark write fails", func(t *testing.T) {
+		b := newAbandonBed(t, "GB300-claim-mark-fails")
+		ctx := context.Background()
+		key := b.key()
+		b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
+		kc := b.c.a.kubeClient.(*fake.Clientset)
+		failed := false
+		kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failed {
+				return false, nil, nil
+			}
+			failed = true
+			return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+		})
+		ok, _, err := b.e.ClaimRecord(ctx, key, plan(b))
+		if ok || err == nil {
+			t.Fatalf("claim with its mark unwritten = %v, %v; want not claimed, with the error", ok, err)
+		}
+		if d := b.get(t, key); d["state"] != criuGroupStateRestoreFailed {
+			t.Fatalf("the unmarked claim stays %q: it blocks the configuration until it is stale: %v", d["state"], d)
+		}
+	})
+	t.Run("record taken between the writes", func(t *testing.T) {
+		b := newAbandonBed(t, "GB300-claim-taken")
+		ctx := context.Background()
+		key := b.key()
+		b.namespace(t, "sr-new", time.Now().Add(-time.Hour))
+		kc := b.c.a.kubeClient.(*fake.Clientset)
+		kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if a.(k8stesting.GetAction).GetName() != criuGroupConfigMapName(key) {
+				return false, nil, nil
+			}
+			obj, err := kc.Tracker().Get(a.GetResource(), a.GetNamespace(), criuGroupConfigMapName(key))
+			if err != nil {
+				return true, nil, err
+			}
+			cm := obj.(*corev1.ConfigMap).DeepCopy()
+			cm.Data["startedAt"] = "2000-01-01T00:00:00Z" // another capture's claim
+			return true, cm, nil
+		})
+		if ok, _, err := b.e.ClaimRecord(ctx, key, plan(b)); ok || err != nil {
+			t.Fatalf("claim of a record another capture took = %v, %v; want not claimed", ok, err)
+		}
+	})
+}
+
+// A restore records the pods it made; verification reads only them. When
+// that write fails (a transient API error), a capture still being
+// verified is ended (restore-failed, captured again while attempts
+// remain): left verifying, it is never verified and refuses every other
+// namespace of the configuration until its own namespace ends. A complete
+// record is left complete: its later restores are not what verifies it.
+func TestNSRestoreEndsAVerificationWhoseRestoredPodsCannotBeRecorded(t *testing.T) {
+	for _, tc := range []struct{ state, want string }{
+		{criuGroupStateVerifying, criuGroupStateRestoreFailed},
+		{criuGroupStateComplete, criuGroupStateComplete},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-restored-pods-"+tc.state)
+			key := b.key()
+			b.record(t, key, true, map[string]string{"state": tc.state, "sourceNamespace": "sr-a", "captures": "1",
+				"startedAt": time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)})
+			kc := b.c.a.kubeClient.(*fake.Clientset)
+			failed := false
+			kc.PrependReactor("update", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if failed {
+					return false, nil, nil
+				}
+				failed = true
+				return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
+			})
+			(&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0")
+			if d := b.get(t, key); d["state"] != tc.want {
+				t.Fatalf("record is %q after the restored pods could not be recorded, want %q: %v", d["state"], tc.want, d)
+			}
+		})
 	}
 }

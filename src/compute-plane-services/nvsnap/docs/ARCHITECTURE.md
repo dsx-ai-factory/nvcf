@@ -437,8 +437,10 @@ is a group record: a ConfigMap naming every member's checkpoint
    Limits:
    - a process that kept a captured cluster address with no socket open
      to it reaches whatever holds that address when it connects;
-   - a Service created after the attempt's second read of the namespace
-     is not recorded;
+   - a Service created after the attempt's second read of the namespace,
+     while the members still run, is not recorded; the capture reads the
+     Services again after the dump, and a change (or a failed read) binds
+     it to its namespace;
    - a Service deleted and created again after the restore gets an address
      the names do not follow.
    - a headless Service's names are the restore's own pods it selects at

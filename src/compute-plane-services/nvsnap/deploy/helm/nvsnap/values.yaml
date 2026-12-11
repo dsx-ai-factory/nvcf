@@ -605,12 +605,22 @@ agent:
     # decision (every alert is "info" until then). A cluster whose
     # collector evaluates no PrometheusRules (an OpenTelemetry collector,
     # deploy/stacks/observability) gets no NvSnap alerts from this: load
-    # files/prometheus-rules.yaml into its rule evaluator instead.
+    # files/prometheus-rules.yaml and files/prometheus-rules-health.yaml
+    # into its rule evaluator instead.
     prometheusRule:
       enabled: auto
       namespace: monitoring
       labels:
         release: prometheus-agent
+      # The health alerts (files/prometheus-rules-health.yaml: harm to
+      # workloads, no CRIU capture in 24 h, missing harm or record series,
+      # long capture holds) always render with these rules, as a second
+      # PrometheusRule, nvsnap-health, with the same namespace and labels.
+      # Their severity and routing are placeholders (<SRE: severity>) for
+      # NVCF SRE to set. NvsnapHarmMetricMissing fires when agents are
+      # scraped but none exports nvsnap_harm_events_total (every agent runs
+      # a bundle without it); in a mixed fleet, one agent exporting it keeps
+      # the alert quiet.
     # A Grafana dashboard of the history, as a ConfigMap labelled for the
     # Grafana dashboard sidecar (grafana_dashboard: "1").
     dashboard:

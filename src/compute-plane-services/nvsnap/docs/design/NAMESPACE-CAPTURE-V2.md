@@ -5,9 +5,10 @@ SPDX-License-Identifier: Apache-2.0
 
 # Namespace capture v2: the namespace is the unit
 
-Status: built behind `agent.namespaceCapture` (default off), not yet run
-on a GPU cluster. The v1 group capture path is unchanged with the flag
-off. Code: `internal/nscapture` (every decision), `internal/agent/ns_capture.go`
+Status: always on for CRIU deployments (`captureMethod: criu`): admission
+takes a namespace through v2, with no switch to turn it off; the
+deployed version gates it. `agent.namespaceCapture` only tunes it (edge
+and exclude selectors, hold and wait limits). Code: `internal/nscapture` (every decision), `internal/agent/ns_capture.go`
 (the capture and restore drivers), `internal/agent/ns_worker_hold.go` (the
 worker hold's lease and state file), `internal/webhook/ns_capture.go`
 (admission). End-to-end tests over a fake cluster:
@@ -607,10 +608,7 @@ cannot serve again.
      restore ends the session the same way: while the capture is being
      verified (the capture fails), and also for a later restore of a
      verified capture (it keeps its failure budget), so a namespace never
-     sits NotReady behind a hung restore (`considerVerify`). v2 adds no
-     `/etc/hosts` aliases (addresses are rewritten at the IP layer), so a
-     sidecar restart that rewrites `/etc/hosts` changes nothing it relies
-     on.
+     sits NotReady behind a hung restore (`considerVerify`).
 - **Namespace dependence, per member.** A redeploy of a function always
   gets a new namespace, so most restores are into a namespace other than
   the captured one. A restored process keeps what it read of its
@@ -829,7 +827,10 @@ cannot serve again.
   elsewhere by name (`TestCrossNamespaceServicesRefuseAnExternalNameService`). The Services must be the same at the
   attempt's second read of the namespace, before any member is held, or
   the attempt is refused and tried again
-  (`TestCaptureServiceAddedMidAttemptAborts`). A restore into another
+  (`TestCaptureServiceAddedMidAttemptAborts`); and the same once more
+  after the dump, or the capture is bound to its namespace, restored only
+  there (`TestCaptureServiceAddedAfterTheSecondReadBindsTheCapture`). A
+  restore into another
   namespace points each one at the same-named Service there, before
   anything is restored: its names (`<svc>.<captured ns>`, `.svc`,
   `.svc.<domain>`) in every restored pod's `/etc/hosts`, as the captured
@@ -884,7 +885,8 @@ cannot serve again.
   without a new capture (`SpendRuleRecapture`) (`TestRecordWithoutServicesRestoresOnlyIntoItsNamespace`,
   `TestRecordFromBeforeExternalNameServicesRestoresOnlyIntoItsNamespace`). Known
   limits: a Service created after the attempt's second read (seconds
-  before the dump) is not recorded; a name of a Service that does not
+  before the dump) is not recorded, and binds the capture to its
+  namespace; a name of a Service that does not
   exist at capture is not followed; a cluster address is as stable as its
   Service, so a Service deleted and created again after the restore gets
   another address that the restored names do not follow; a headless
@@ -896,9 +898,10 @@ cannot serve again.
   gets that address is reached by the name.
 
   A bound capture (`boundNamespace`, `boundBy` says which member and why)
-  restores only into its own namespace. Multi-pod Grove gangs stay bound:
-  their headless service names the leader of the gang, and the `/etc/hosts`
-  aliases that follow it (#3769) exist only for v1 groups.
+  restores only into its own namespace. Multi-pod Grove gangs stay bound
+  when a member holds a name the restore cannot follow: a name captured
+  without the host names that would let it follow the restored pods
+  (`namesFollow`).
 
   A complete record written before this rule has no `namespace`. It
   restores nowhere (`Record.Restorable`), and its configuration is
