@@ -117,6 +117,7 @@ func TestV1LegacyRank_CapturedAgain(t *testing.T) {
 	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 1, ""); !ok || fb.Reason != "failed" || fb.Capture != "" {
 		t.Errorf("want the fallback without the legacy rank's capture: %+v %v", fb, ok)
 	}
+	servePod(t, a, pod)
 	if retry, err := c.captureFallbackRank(ctx, pod); err != nil || retry {
 		t.Fatalf("capture: %v retry %v", err, retry)
 	}

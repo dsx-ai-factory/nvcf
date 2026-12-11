@@ -820,7 +820,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		log.Info("CRIU fallback: the cachedir is still changing; capturing on a later event")
 		return true, err
 	}
-	if denied := c.a.cachedirDenials(pod); len(denied) > 0 {
+	if denied := c.a.cachedirDenials(ctx, pod); len(denied) > 0 {
 		log.WithField("env", denialNames(denied)).Warn("CRIU fallback: the pod points env into the cachedir where a credential may be kept; not capturing it")
 		return false, nil
 	}
@@ -831,7 +831,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
 	man, err := c.a.writeCachedirCapture(src, id, func() error {
-		if denied := c.a.cachedirDenials(pod); len(denied) > 0 {
+		if denied := c.a.cachedirDenials(ctx, pod); len(denied) > 0 {
 			return fmt.Errorf("a process of the pod now points %v into the cachedir; nothing is captured", denialNames(denied))
 		}
 		return nil
@@ -1067,11 +1067,14 @@ func procRootForCachedir() string {
 // as the spec sets it, and as each process of a container mounting the
 // cachedir runs with it, already expanded (Secret, ConfigMap and pod-field
 // values included) with its working directory, against that container's
-// own mounts. What cannot be judged denies: a process the agent cannot
-// read, and a container mounting the cachedir with a value the spec does
-// not hold (valueFrom, envFrom) and no process seen, an init container
-// that has run included.
-func (a *Agent) cachedirDenials(pod *corev1.Pod) []webhook.CachedirDenial {
+// own mounts. Container IDs are read from the API at each call, so a
+// container restarted since the pod was read is placed by its new ID.
+// What cannot be judged denies: the pod unreadable or replaced, a process
+// the agent cannot read, a process of the pod in no container the API
+// names that sees the cachedir (the sandbox does not), and a container
+// mounting the cachedir with a value the spec does not hold (valueFrom,
+// envFrom) and no process seen, an init container that has run included.
+func (a *Agent) cachedirDenials(ctx context.Context, pod *corev1.Pod) []webhook.CachedirDenial {
 	out := webhook.CachedirEnvDenied(pod)
 	mounts, unseen := map[string][]corev1.VolumeMount{}, map[string]bool{}
 	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
@@ -1086,8 +1089,12 @@ func (a *Agent) cachedirDenials(pod *corev1.Pod) []webhook.CachedirDenial {
 	if len(mounts) == 0 {
 		return out
 	}
+	live, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if err != nil || live.UID != pod.UID {
+		return append(out, webhook.CachedirDenial{Name: "(the pod's containers unreadable)", Path: "."})
+	}
 	ids := map[string]string{} // container id: name
-	sts := slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses)
+	sts := slices.Concat(live.Status.InitContainerStatuses, live.Status.ContainerStatuses)
 	for i := range sts {
 		if _, id, ok := strings.Cut(sts[i].ContainerID, "://"); ok && id != "" {
 			ids[id] = sts[i].Name
@@ -1115,9 +1122,15 @@ func (a *Agent) cachedirDenials(pod *corev1.Pod) []webhook.CachedirDenial {
 				name = n
 			}
 		}
+		if name == "" {
+			if sees, err := seesCachedir(dir, pod); err != nil || sees {
+				out = append(out, webhook.CachedirDenial{Name: "(a process of a container the pod does not name)", Path: "."})
+			}
+			continue // the sandbox
+		}
 		m, ok := mounts[name]
 		if !ok {
-			continue // the sandbox, or a container without the cachedir
+			continue // a container without the cachedir
 		}
 		environ, eerr := os.ReadFile(filepath.Join(dir, "environ")) //nolint:gosec // a /proc entry of the node
 		cwd, cerr := os.Readlink(filepath.Join(dir, "cwd"))
@@ -1143,6 +1156,29 @@ func (a *Agent) cachedirDenials(pod *corev1.Pod) []webhook.CachedirDenial {
 		}
 	}
 	return out
+}
+
+// seesCachedir reports whether the process at dir (a /proc entry) has
+// pod's cachedir mounted: a mount whose source is the volume's directory,
+// or one under it (a subPath). A volume whose mounts cannot be told apart
+// (an emptyDir not on the node's disk) is seen by every process; a process
+// that has ended sees nothing.
+func seesCachedir(dir string, pod *corev1.Pod) (bool, error) {
+	vol := slices.IndexFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == webhook.CacheDirVolumeName })
+	if vol < 0 || pod.Spec.Volumes[vol].EmptyDir == nil || pod.Spec.Volumes[vol].EmptyDir.Medium != corev1.StorageMediumDefault {
+		return true, nil
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "mountinfo")) //nolint:gosec // a /proc entry of the node
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	want := "/" + string(pod.UID) + "/volumes/kubernetes.io~empty-dir/" + webhook.CacheDirVolumeName
+	return slices.ContainsFunc(parseMountinfo(string(b)), func(e mountinfoEntry) bool {
+		return strings.HasSuffix(e.Root, want) || strings.Contains(e.Root, want+"/")
+	}), nil
 }
 
 // denialNames are the env names of denied, never their values.

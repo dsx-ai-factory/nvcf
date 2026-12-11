@@ -503,6 +503,7 @@ func TestCaptureFallbackRank(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
+	servePod(t, a, pod)
 	if retry, err := c.captureFallbackRank(ctx, pod); err != nil || retry {
 		t.Fatalf("capture: %v retry %v", err, retry)
 	}

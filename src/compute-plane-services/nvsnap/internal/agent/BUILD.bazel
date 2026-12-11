@@ -346,6 +346,7 @@ go_test(
     ],
     data = glob(["testdata/**"]) + [
         ":go_srcs",
+        "//src/compute-plane-services/nvsnap/cmd/nvsnap-helper",
         "//src/compute-plane-services/nvsnap/cmd/nvsnap-idle:c/nvsnap-idle.c",
         "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules.test.yaml",
         "//src/compute-plane-services/nvsnap/deploy:helm/nvsnap/files/prometheus-rules.yaml",
@@ -360,6 +361,7 @@ go_test(
         "//src/compute-plane-services/nvsnap/internal/webhook:go_srcs",
     ],  # keep
     embed = [":agent"],
+    env = {"NVSNAP_HELPER_RLOCATION": "$(rlocationpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [
         "//src/compute-plane-services/nvsnap/internal/capturehold",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",

@@ -169,6 +169,7 @@ func captureHostile(t *testing.T, pod *corev1.Pod) string {
 	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	servePod(t, a, pod)
 	c := &criuAutoRestorer{a: a}
 	if retry, err := c.captureFallbackRank(ctx, pod); err != nil || retry {
 		t.Fatalf("capture: %v retry %v", err, retry)
@@ -234,6 +235,7 @@ func addFakeProc(t *testing.T, root, pid, cgroup string, env []string) {
 	dir := filepath.Join(root, pid)
 	plant(t, filepath.Join(dir, "cgroup"), cgroup)
 	plant(t, filepath.Join(dir, "environ"), strings.Join(env, "\x00"))
+	plant(t, filepath.Join(dir, "mountinfo"), "1 0 8:1 / / rw - overlay overlay rw\n") // no cachedir, as the sandbox
 	if err := os.Symlink("/", filepath.Join(dir, "cwd")); err != nil {
 		t.Fatal(err)
 	}
@@ -330,14 +332,7 @@ func TestHostile_CaptureRefusesCredentialsInsideCompileCaches(t *testing.T) {
 // The bytes the real seed helper installs into a pod from a capture hold
 // no credential.
 func TestHostile_SeedHelperInstallsNoCredential(t *testing.T) {
-	gobin, err := exec.LookPath("go")
-	if err != nil {
-		t.Skip("no go toolchain to build the seed helper")
-	}
-	helper := filepath.Join(t.TempDir(), "nvsnap-helper")
-	if out, err := exec.CommandContext(t.Context(), gobin, "build", "-o", helper, "../../cmd/nvsnap-helper").CombinedOutput(); err != nil { //nolint:gosec // the test's own build
-		t.Fatalf("build the seed helper: %v\n%s", err, out)
-	}
+	helper := seedHelper(t)
 	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
 	for name, tc := range hostileCases {
 		t.Run(name, func(t *testing.T) {
@@ -362,6 +357,29 @@ func TestHostile_SeedHelperInstallsNoCredential(t *testing.T) {
 			}
 		})
 	}
+}
+
+// seedHelper is the real nvsnap-helper binary: under bazel the one the
+// test's data dependency built, otherwise built here with the go toolchain.
+// It never skips: a test that skips under CI checks nothing.
+func seedHelper(t *testing.T) string {
+	t.Helper()
+	if loc := os.Getenv("NVSNAP_HELPER_RLOCATION"); loc != "" {
+		helper := filepath.Join(os.Getenv("TEST_SRCDIR"), filepath.FromSlash(loc))
+		if _, err := os.Stat(helper); err != nil { //nolint:gosec // the test's own runfile
+			t.Fatalf("the seed helper bazel built: %v", err)
+		}
+		return helper
+	}
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("no go toolchain to build the seed helper: %v", err)
+	}
+	helper := filepath.Join(t.TempDir(), "nvsnap-helper")
+	if out, err := exec.CommandContext(t.Context(), gobin, "build", "-o", helper, "../../cmd/nvsnap-helper").CombinedOutput(); err != nil { //nolint:gosec // the test's own build
+		t.Fatalf("build the seed helper: %v\n%s", err, out)
+	}
+	return helper
 }
 
 // A formatless capture leaves the node at the next sweep even while its
@@ -423,6 +441,7 @@ func TestHostile_CaptureStopsWhenDeniedPathMovesDuringWalk(t *testing.T) {
 	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	servePod(t, a, pod)
 	again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod)
 	if err == nil || !again {
 		t.Errorf("capture of a tree that changed: err %v, again %v", err, again)
@@ -480,6 +499,7 @@ func TestHostile_CaptureStopsOnSameShapeRetarget(t *testing.T) {
 	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	servePod(t, a, pod)
 	if again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err == nil || !again {
 		t.Errorf("capture of a retargeted tree: err %v, again %v", err, again)
 	}
@@ -512,6 +532,7 @@ func TestHostile_CaptureStopsWhenAProcessGainsCredentialEnv(t *testing.T) {
 	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	servePod(t, a, pod)
 	if _, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err == nil {
 		t.Error("kept a capture while a process pointed a credential into the cachedir")
 	}
@@ -520,6 +541,109 @@ func TestHostile_CaptureStopsWhenAProcessGainsCredentialEnv(t *testing.T) {
 	}
 	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] == cachedirComplete {
 		t.Errorf("the rank is recorded complete: %v", d)
+	}
+}
+
+// servePod puts pod in the agent's API, as the capture reads it back.
+func servePod(t *testing.T, a *Agent, pod *corev1.Pod) {
+	t.Helper()
+	if _, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// mountCachedir gives fake process pid the mount of pod's cachedir at
+// /opt/nvsnap, as a container mounting it sees it.
+func mountCachedir(t *testing.T, root, pid string, pod *corev1.Pod) {
+	t.Helper()
+	plant(t, filepath.Join(root, pid, "mountinfo"), "1 0 8:1 / / rw - overlay overlay rw\n"+
+		"2 1 8:2 /var/lib/kubelet/pods/"+string(pod.UID)+"/volumes/kubernetes.io~empty-dir/"+webhook.CacheDirVolumeName+" /opt/nvsnap rw - ext4 /dev/sda1 rw\n")
+}
+
+// A container restarted after the pod was read runs under a container ID
+// the read did not hold: its process is still judged, and one the capture
+// cannot place in a container refuses it if it sees the cachedir.
+func TestHostile_CaptureJudgesARestartedContainer(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	const restarted = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	token := []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor", "HF_TOKEN_PATH=/opt/nvsnap/cache/torchinductor/token"}
+	for name, tc := range map[string]struct {
+		status  string // the engine's container ID in the API at capture
+		env     []string
+		sees    bool // the restarted process sees the cachedir
+		refused bool
+	}{
+		"restarted, the API holds the new ID":       {status: restarted, env: token, sees: true, refused: true},
+		"restarted, the API still holds the old ID": {status: mainCtr, env: token, sees: true, refused: true},
+		"unknown container that sees the cachedir":  {status: mainCtr, env: []string{"PATH=/usr/bin"}, sees: true, refused: true},
+		"unknown container without the cachedir":    {status: mainCtr, env: token, sees: false},
+		"restarted, new ID, clean env":              {status: restarted, env: []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"}, sees: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := hostilePod(t, nil, func(vol string) {
+				plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/token")), hostileToken)
+			})
+			procs := fakeProcs(t, pod) // the engine's first container is gone
+			addFakeProc(t, procs, "400", podCgroup(pod, restarted), tc.env)
+			if tc.sees {
+				mountCachedir(t, procs, "400", pod)
+			}
+			live := pod.DeepCopy()
+			live.Status.ContainerStatuses[0].ContainerID = "containerd://" + tc.status
+			a, _ := fallbackAgent(t)
+			servePod(t, a, live)
+			ctx := context.Background()
+			key := fnKey(t, a)
+			r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+			if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1))
+			if found := secretsIn(t, a.config.CheckpointDir); len(found) > 0 && tc.refused {
+				t.Errorf("captured a credential: %v", found)
+			}
+			if _, verr := validCachedirCapture(dir); (verr == nil) == tc.refused {
+				t.Errorf("capture valid %v, want refused %v", verr == nil, tc.refused)
+			}
+		})
+	}
+}
+
+// A pod whose containers the capture cannot read back, gone or replaced
+// by another of its name, is not captured.
+func TestHostile_CaptureRefusesAPodItCannotReadBack(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	for name, served := range map[string]func(pod *corev1.Pod) *corev1.Pod{
+		"gone":     func(*corev1.Pod) *corev1.Pod { return nil },
+		"replaced": func(pod *corev1.Pod) *corev1.Pod { p := pod.DeepCopy(); p.UID = "uid-replacement"; return p },
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := hostilePod(t, nil, func(string) {})
+			fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
+			a, _ := fallbackAgent(t)
+			if p := served(pod); p != nil {
+				servePod(t, a, p)
+			}
+			ctx := context.Background()
+			key := fnKey(t, a)
+			r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+			if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1))); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("captured a pod it could not read back: %v", err)
+			}
+		})
 	}
 }
 
@@ -536,6 +660,7 @@ func runCapture(t *testing.T, pod *corev1.Pod) (*Agent, string, error) {
 	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}
+	servePod(t, a, pod)
 	_, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod)
 	return a, filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1)), err
 }
