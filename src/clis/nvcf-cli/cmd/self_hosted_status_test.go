@@ -20,15 +20,60 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
+	"nvcf-cli/internal/client"
+	"nvcf-cli/internal/selfhosted/status"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"nvcf-cli/internal/selfhosted/progress"
 )
+
+type failingStatusCollector struct {
+	cause error
+	calls int
+}
+
+func (c *failingStatusCollector) Collect(context.Context, progress.EventSink) error {
+	c.calls++
+	return c.cause
+}
+
+type lifecycleStatusSink struct {
+	recordingSink
+	starts, closes int
+}
+
+func (s *lifecycleStatusSink) Start()       { s.starts++ }
+func (s *lifecycleStatusSink) Close() error { s.closes++; return nil }
+
+func TestStatusLoopStartsAndClosesRendererWhenCollectionFails(t *testing.T) {
+	for _, watch := range []bool{false, true} {
+		name := "once"
+		if watch {
+			name = "watch"
+		}
+		t.Run(name, func(t *testing.T) {
+			cause := errors.New("fixture status collection failed")
+			collector := &failingStatusCollector{cause: cause}
+			sink := &lifecycleStatusSink{}
+			require.ErrorIs(t, runStatusLoop(context.Background(), collector, sink, watch, time.Second), cause)
+			assert.Equal(t, 1, collector.calls)
+			assert.Equal(t, 1, sink.starts)
+			assert.Equal(t, 1, sink.closes)
+		})
+	}
+}
 
 // resetStatusFlags restores status command flag vars between tests.
 func resetStatusFlags(t *testing.T) {
@@ -186,4 +231,111 @@ func TestStatusCmd_RendererSelection(t *testing.T) {
 	output := buf.String()
 	// Fat composed snapshot: components array should appear inside the snapshot object.
 	assert.Contains(t, output, `"components"`, "composed snapshot should include components array")
+}
+
+func TestSelfHostedStatusCommandLocalCollector(t *testing.T) {
+	for _, mode := range []string{"json", "plain", "accessible", "default", "factory error"} {
+		t.Run(mode, func(t *testing.T) {
+			resetStatusFlags(t)
+			selfHostedJSON, selfHostedPlain, selfHostedAccessible = mode == "json", mode == "plain", mode == "accessible"
+			t.Setenv("CLUSTER_NAME", "fixture-cluster")
+			t.Setenv("NCA_ID", "")
+			statusClusterName, statusNCAID = "", ""
+			previous := newStatusCollector
+			t.Cleanup(func() { newStatusCollector = previous })
+			fc := &fakeCollector{}
+			newStatusCollector = func(clusterName, ncaID, _ string) (StatusCollector, error) {
+				assert.Equal(t, "fixture-cluster", clusterName)
+				assert.Equal(t, "nvcf-default", ncaID)
+				if mode == "factory error" {
+					return nil, errors.New("fixture collector unavailable")
+				}
+				return fc, nil
+			}
+			command := &cobra.Command{}
+			command.SetContext(context.Background())
+			var out bytes.Buffer
+			command.SetErr(&out)
+			err := runSelfHostedStatus(command, nil)
+			if mode == "factory error" {
+				assert.ErrorContains(t, err, "fixture collector unavailable")
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, 1, fc.collectCount())
+				assert.NotEmpty(t, out.String())
+			}
+		})
+	}
+}
+
+func TestVersionCommandBuildAndRuntimeMetadata(t *testing.T) {
+	previous := GoVersion
+	t.Cleanup(func() { GoVersion = previous })
+	for _, version := range []string{"", "unknown", "go-fixture-version"} {
+		GoVersion = version
+		output := captureStdout(t, func() { runVersion(&cobra.Command{}, nil) })
+		assert.Contains(t, output, "Version:     "+Version)
+		assert.Contains(t, output, "Git Commit:  "+GitCommit)
+		assert.Contains(t, output, "Platform:    "+Platform)
+		expected := version
+		if expected == "" || expected == "unknown" {
+			expected = runtime.Version()
+		}
+		assert.Contains(t, output, "Go Version:  "+expected)
+	}
+}
+
+func TestDefaultStatusCollectorFactoryLocalConfiguration(t *testing.T) {
+	previousControl, previousCompute := selfHostedControlPlaneContext, selfHostedComputePlaneContext
+	t.Cleanup(func() {
+		selfHostedControlPlaneContext, selfHostedComputePlaneContext = previousControl, previousCompute
+	})
+	config := filepath.Join(t.TempDir(), "kubeconfig")
+	require.NoError(t, os.WriteFile(config, []byte("apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: https://127.0.0.1:1\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n"), 0o600))
+	t.Setenv("KUBECONFIG", config)
+	configureAdminTest(t, "http://127.0.0.1:1")
+	selfHostedControlPlaneContext, selfHostedComputePlaneContext = "fixture", "fixture"
+	got, err := newStatusCollector("cluster", "account", "http://127.0.0.1:1")
+	require.NoError(t, err)
+	concrete := got.(*status.Collector)
+	require.NotNil(t, concrete.ControlPlaneKube)
+	require.NotNil(t, concrete.ComputePlaneKube)
+	require.NoError(t, concrete.SIS.(*client.Client).Close())
+	selfHostedComputePlaneContext = "missing"
+	_, err = newStatusCollector("cluster", "account", "")
+	require.ErrorContains(t, err, "compute-plane")
+	selfHostedControlPlaneContext = "missing"
+	_, err = newStatusCollector("cluster", "account", "")
+	require.ErrorContains(t, err, "control-plane")
+}
+
+func TestDefaultStatusCollectorRejectsSISConfigurationBeforeRequests(t *testing.T) {
+	for _, mode := range []string{"missing authentication", "malformed gRPC target"} {
+		t.Run(mode, func(t *testing.T) {
+			isolateViperConfig(t)
+			configureAdminTest(t, "http://127.0.0.1:1")
+			previousControl, previousCompute := selfHostedControlPlaneContext, selfHostedComputePlaneContext
+			t.Cleanup(func() {
+				selfHostedControlPlaneContext, selfHostedComputePlaneContext = previousControl, previousCompute
+			})
+			config := filepath.Join(t.TempDir(), "kubeconfig")
+			require.NoError(t, os.WriteFile(config, []byte("apiVersion: v1\nkind: Config\nclusters:\n- name: fixture\n  cluster:\n    server: http://127.0.0.1:1\ncontexts:\n- name: fixture\n  context:\n    cluster: fixture\n    user: fixture\ncurrent-context: fixture\nusers:\n- name: fixture\n  user: {}\n"), 0o600))
+			t.Setenv("KUBECONFIG", config)
+			selfHostedControlPlaneContext, selfHostedComputePlaneContext = "fixture", ""
+			want := "load client config:"
+			if mode == "missing authentication" {
+				for _, key := range []string{"token", "api_key", "oauth2_client_id", "oauth2_client_secret", "oauth2_token_endpoint"} {
+					viper.Set(key, "")
+					t.Setenv("NVCF_"+strings.ToUpper(key), "")
+				}
+			} else {
+				viper.Set("grpc_url", "%")
+				t.Setenv("NVCF_GRPC_URL", "%")
+				want = "build SIS client:"
+			}
+			collector, err := newStatusCollector("cluster", "account", "")
+			require.ErrorContains(t, err, want)
+			assert.Nil(t, collector)
+		})
+	}
 }

@@ -31,10 +31,15 @@ import static com.nvidia.icms.util.audit.AuditUtils.AUDIT_STATE_KEY;
 import static com.nvidia.icms.util.audit.AuditUtils.AUDIT_SUMMARY_KEY;
 import static com.nvidia.icms.util.audit.AuditUtils.AUDIT_TYPE_KEY;
 
+import com.datastax.oss.driver.api.core.AllNodesFailedException;
+import com.datastax.oss.driver.api.core.servererrors.CASWriteUnknownException;
+import com.datastax.oss.driver.api.core.servererrors.DefaultWriteType;
+import com.datastax.oss.driver.api.core.servererrors.WriteTimeoutException;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.PreConditionFailedException;
 import com.nvidia.icms.errors.IcmsBadRequestException;
 import com.nvidia.icms.errors.IcmsConflictException;
+import com.nvidia.icms.errors.IcmsInternalServerException;
 import com.nvidia.icms.errors.IcmsNotFoundException;
 import com.nvidia.icms.inbound.rest.model.ClientRequestDataModel;
 import com.nvidia.icms.inbound.rest.model.CloudProvider;
@@ -137,6 +142,7 @@ public class InternalInstanceService {
         logIncomingRequest(requestId, clientId, updateRequest, "Initial request");
 
         validateCapacityType(updateRequest);
+        validateInstanceCount(updateRequest);
 
         // 1. "requestId" must be valid
         // 2. Existing request in DB must be in "open" state else error
@@ -607,7 +613,8 @@ public class InternalInstanceService {
         int alreadyAllocated = getAlreadyAllocated(sqsMessageEntities);
         int instanceCountInUpdateRequest = updateRequest.getInstanceCount() != null
                 ? updateRequest.getInstanceCount() : 0;
-        int totalWithIncomingAckInstances = alreadyAllocated + instanceCountInUpdateRequest;
+        // Saturate instead of wrapping so an oversized count cannot slip under the capacity.
+        long totalWithIncomingAckInstances = (long) alreadyAllocated + instanceCountInUpdateRequest;
         log.debug("Request update for pending fulfilment with {} id, {} message batchId, "
                           + "{} totalWithIncomingAckInstances, {} totalRequestedCapacity",
                   instanceRequestEntity.getRequestId(), updateRequest.getMessageBatchId(),
@@ -632,14 +639,16 @@ public class InternalInstanceService {
         // is preserved on the row (so we can surface TERMINATED placeholders) but
         // they no longer hold allocated capacity, so a retry from another batch
         // must be allowed through.
-        return sqsMessageEntities
+        long allocated = sqsMessageEntities
                 .stream()
                 .filter(e -> e.getStatus() != SpotRequestStatusCode.CANNOT_FULFILL
                         && e.getStatus() != SpotRequestStatusCode.SCHEDULE_EXPIRED)
                 .map(SqsMessageEntity::getAcknowledgedInstances)
                 .filter(Objects::nonNull)
-                .mapToInt(i -> i)
+                // Rows stored before negative counts were rejected must not lower the total.
+                .mapToLong(i -> Math.max(0, i))
                 .sum();
+        return (int) Math.min(Integer.MAX_VALUE, allocated);
     }
 
     private void updateStateInDbAndSendEvent(
@@ -728,25 +737,64 @@ public class InternalInstanceService {
             InstanceRequestV2Entity instanceRequestEntity,
             SpotInstanceRequestStatusUpdateRequest updateRequest,
             CloudProvider cloudProvider) {
+        Optional<SqsMessageEntity> claimedBatch;
         try {
             // Copies sent to multiple queues share a logical batch ID. The conditional insert
             // chooses one zone even when separate ICMS pods read the batch before it is claimed.
             sqsMessageRepository.insert(entity);
+            return;
         } catch (IcmsConflictException conflict) {
-            Optional<SqsMessageEntity> claimedBatch =
-                    sqsMessageRepository.findByRequestIdAndMessageBatchId(
-                            entity.getKey().getRequestId(), entity.getKey().getMessageBatchId());
-            if (claimedBatch.isPresent()
-                    && Objects.equals(claimedBatch.get().getZone(), entity.getZone())) {
-                return;
+            claimedBatch = sqsMessageRepository.findByRequestIdAndMessageBatchId(
+                    entity.getKey().getRequestId(), entity.getKey().getMessageBatchId());
+        } catch (IcmsInternalServerException failure) {
+            if (!hasUncertainCasResult(failure)) {
+                throw failure;
             }
-
-            String errorMessage = String.format(MSG_ALREADY_ACK,
-                    entity.getKey().getMessageBatchId(), entity.getZone());
-            sendPreConditionFailedTelemetryEvent(instanceRequestEntity, entity.getZone(),
-                    updateRequest, errorMessage, cloudProvider, null);
-            throw new PreConditionFailedException(errorMessage);
+            try {
+                // A serial read settles pending conditional writes before resolving ownership.
+                claimedBatch = sqsMessageRepository.findClaimByRequestIdAndMessageBatchId(
+                        entity.getKey().getRequestId(), entity.getKey().getMessageBatchId());
+            } catch (RuntimeException recoveryFailure) {
+                failure.addSuppressed(recoveryFailure);
+                throw failure;
+            }
+            if (claimedBatch.isEmpty()) {
+                // No proven owner: let the caller retry instead of abandoning an unclaimed batch.
+                throw failure;
+            }
+            log.warn("Resolved uncertain SQS batch claim, requestId {} messageBatchId {} "
+                            + "clusterId {} ownerClusterId {} ncaId {} functionId {}",
+                    entity.getKey().getRequestId(), entity.getKey().getMessageBatchId(),
+                    entity.getZone(), claimedBatch.get().getZone(),
+                    instanceRequestEntity.getNcaId(), instanceRequestEntity.getFunctionId());
         }
+        if (claimedBatch.isPresent()
+                && Objects.equals(claimedBatch.get().getZone(), entity.getZone())) {
+            return;
+        }
+
+        String errorMessage = String.format(MSG_ALREADY_ACK,
+                entity.getKey().getMessageBatchId(), entity.getZone());
+        sendPreConditionFailedTelemetryEvent(instanceRequestEntity, entity.getZone(),
+                updateRequest, errorMessage, cloudProvider, null);
+        throw new PreConditionFailedException(errorMessage);
+    }
+
+    private static boolean hasUncertainCasResult(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof CASWriteUnknownException
+                    || cause instanceof WriteTimeoutException timeout
+                    && timeout.getWriteType() == DefaultWriteType.CAS) {
+                return true;
+            }
+            if (cause instanceof AllNodesFailedException allNodesFailed
+                    && allNodesFailed.getAllErrors().values().stream()
+                            .flatMap(List::stream)
+                            .anyMatch(InternalInstanceService::hasUncertainCasResult)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void sendPreConditionFailedTelemetryEvent(
@@ -887,6 +935,15 @@ public class InternalInstanceService {
                 && updateRequest.getReservationId() == null) {
 
             String errMsg = "ReservationId must be provided for capacityType: [RESERVED, RESERVED_BACKUP]";
+            log.error(errMsg);
+            throw new IcmsBadRequestException(errMsg);
+        }
+    }
+
+    private void validateInstanceCount(SpotInstanceRequestStatusUpdateRequest updateRequest) {
+        Integer instanceCount = updateRequest.getInstanceCount();
+        if (instanceCount != null && instanceCount < 0) {
+            String errMsg = "'instanceCount' must not be negative";
             log.error(errMsg);
             throw new IcmsBadRequestException(errMsg);
         }

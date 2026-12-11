@@ -61,7 +61,7 @@ RUN make -C /src/gpushare CUDA_INC=/cuda/include && \
 # --build-context criu-src=<dir> (scripts/build-agent.sh).
 FROM ubuntu:22.04 AS criu-fetch
 ARG NVSNAP_CRIU_REPO=https://github.com/balajinvda/criu.git
-ARG NVSNAP_CRIU_REF=95b7728d05a17f68454fcb880b5de3fa09b76b93
+ARG NVSNAP_CRIU_REF=27fddf7030a77516e873be55c02401cb94ccc44b
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 RUN git init -q /criu-src && \
     git -C /criu-src fetch --depth 1 "$NVSNAP_CRIU_REPO" "$NVSNAP_CRIU_REF" && \
@@ -327,6 +327,9 @@ ARG APP_VERSION=dev
 RUN echo "${APP_VERSION}" > /criu-bundle/BUNDLE_VERSION
 # Keeps restore placeholders and staging pods alive, from the node bundle.
 COPY --from=idle-builder /bin/nvsnap-idle /criu-bundle/nvsnap-idle
+
+# Third-party notices for the binaries above.
+COPY NOTICE /usr/share/doc/nvsnap/NOTICE
 
 # Bundle staging script: the agent DaemonSet's nvsnap-bundle-stage init
 # container runs it to copy /criu-bundle/. onto a node hostPath that the
