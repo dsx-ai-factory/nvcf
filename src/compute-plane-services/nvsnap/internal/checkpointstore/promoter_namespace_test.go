@@ -29,11 +29,14 @@ const xnsHash = "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabc
 func promotedSharedFixture() *fake.Clientset {
 	sc := "nvmesh-sc"
 	primary := &corev1.PersistentVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "pv-primary", Labels: map[string]string{"nvsnap.io/role": "writer"}},
+		ObjectMeta: metav1.ObjectMeta{Name: "pv-primary", Labels: map[string]string{"nvsnap.io/role": "writer"},
+			Annotations: map[string]string{annProvisionedBy: "nvmesh-csi.excelero.com"}},
 		Spec: corev1.PersistentVolumeSpec{
 			Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("96Gi")},
 			PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimRetain,
 			PersistentVolumeSource:        corev1.PersistentVolumeSource{CSI: &corev1.CSIPersistentVolumeSource{Driver: "nvmesh-csi.excelero.com", VolumeHandle: "nvmesh-vol:proj:capture-ns"}},
+			// provisioned for the capture's writer claim
+			ClaimRef: &corev1.ObjectReference{Kind: "PersistentVolumeClaim", Namespace: "capture-ns", Name: "rwx-" + ShortHash(xnsHash)},
 		},
 	}
 	sec := primary.DeepCopy()

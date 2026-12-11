@@ -19,22 +19,63 @@ package selfhosted
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"nvcf-cli/internal/client"
 	"nvcf-cli/internal/selfhosted/controlplaneprofile"
+	"nvcf-cli/internal/state"
 
 	"k8s.io/client-go/rest"
 )
+
+func TestClusterClientWrappersAndMalformedGRPCTarget(t *testing.T) {
+	previous := viper.GetViper()
+	previousState := state.DefaultStateManager
+	viper.Reset()
+	t.Setenv("HOME", t.TempDir())
+	state.DefaultStateManager = state.NewStateManager()
+	t.Cleanup(func() { *viper.GetViper() = *previous; state.DefaultStateManager = previousState })
+	for _, key := range []string{"NVCF_TOKEN", "NVCF_API_KEY", "NVCF_OAUTH2_CLIENT_ID", "NVCF_OAUTH2_CLIENT_SECRET", "NVCF_OAUTH2_TOKEN_ENDPOINT", "NVCF_GRPC_URL", "NVCF_BASE_GRPC_URL"} {
+		t.Setenv(key, "")
+	}
+	viper.Set("token", "fixture-configured")
+	viper.Set("base_http_url", "http://api.example.invalid")
+	viper.Set("grpc_url", "127.0.0.1:1")
+	for _, override := range []string{"", "fixture-override"} {
+		var c ClusterClient
+		var err error
+		if override == "" {
+			c, err = NewClusterClient("")
+		} else {
+			c, err = NewClusterClientWithToken("http://sis.example.invalid", override)
+		}
+		require.NoError(t, err)
+		adapter := c.(*clusterClientAdapter)
+		if override == "" {
+			assert.Equal(t, "http://api.example.invalid", adapter.sisURL)
+		} else {
+			assert.Equal(t, override, adapter.cfg.Token)
+		}
+		require.NoError(t, adapter.Close())
+	}
+	viper.Set("grpc_url", "%")
+	c, err := NewClusterClient("")
+	require.Nil(t, c)
+	require.ErrorContains(t, err, "failed to create client")
+	assert.ErrorContains(t, err, "invalid URL escape")
+}
 
 type fakeClusterClient struct {
 	registerCalls int
@@ -232,6 +273,129 @@ func TestClusterClientAdapter_DeleteCluster_EmptyClientIDFailsLoud(t *testing.T)
 	assert.False(t, requested, "no HTTP request should be issued when ClientID is empty")
 }
 
+func TestClusterClientAdapter_DeletePathsAndIDResolution(t *testing.T) {
+	tests := []struct {
+		name       string
+		ncaID      string
+		listStatus int
+		listBody   string
+		deleteCode map[string]int
+		wantCount  int
+		wantErr    string
+		wantNCA    string
+	}{
+		{name: "fallback and matching rows", listBody: `[{"clusterName":"else","clusterId":"other"},{"clusterName":"wanted","clusterId":"by-name"},{"clusterName":"else","clusterId":"wanted"}]`, deleteCode: map[string]int{"by-name": http.StatusNoContent, "wanted": http.StatusNoContent}, wantCount: 2, wantNCA: "nca"},
+		{name: "empty id after deletion", ncaID: "explicit", listBody: `[{"clusterName":"wanted","clusterId":"ok"},{"clusterName":"wanted","clusterId":""}]`, deleteCode: map[string]int{"ok": http.StatusNoContent}, wantCount: 1, wantErr: "empty cluster ID", wantNCA: "explicit"},
+		{name: "not found ignored", listBody: `[{"clusterName":"wanted","clusterId":"gone"}]`, deleteCode: map[string]int{"gone": http.StatusNotFound}, wantNCA: "nca"},
+		{name: "delete error preserves count", listBody: `[{"clusterName":"wanted","clusterId":"ok"},{"clusterName":"wanted","clusterId":"bad"}]`, deleteCode: map[string]int{"ok": http.StatusNoContent, "bad": http.StatusInternalServerError}, wantCount: 1, wantErr: "delete cluster", wantNCA: "nca"},
+		{name: "list error", listStatus: http.StatusInternalServerError, listBody: "failed", wantErr: "list clusters", wantNCA: "nca"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &client.Config{AuthType: client.AuthTypeBearer, Token: "token", ClientID: "nca", BaseHTTPURL: "", BaseGRPCURL: "localhost:1", DefaultTimeout: time.Second}
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/accounts/"+tc.wantNCA+"/clusters" && !strings.HasPrefix(r.URL.Path, "/v1/accounts/"+tc.wantNCA+"/clusters/") {
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+				if r.Method == http.MethodGet {
+					if tc.listStatus != 0 && tc.listStatus != http.StatusOK {
+						http.Error(w, tc.listBody, tc.listStatus)
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(tc.listBody))
+					return
+				}
+				if r.Method != http.MethodDelete {
+					t.Errorf("unexpected method %s", r.Method)
+					http.Error(w, "bad method", http.StatusMethodNotAllowed)
+					return
+				}
+				id := strings.TrimPrefix(r.URL.Path, "/v1/accounts/"+tc.wantNCA+"/clusters/")
+				code := tc.deleteCode[id]
+				if code == 0 {
+					code = http.StatusNoContent
+				}
+				w.WriteHeader(code)
+			}))
+			defer server.Close()
+			cfg.BaseHTTPURL = server.URL
+			inner, err := client.NewClient(cfg)
+			require.NoError(t, err)
+			defer inner.Close()
+			adapter := &clusterClientAdapter{inner: inner, sisURL: server.URL, cfg: cfg}
+			count, err := adapter.DeleteClusterByName(context.Background(), tc.ncaID, "wanted")
+			assert.Equal(t, tc.wantCount, count)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.wantErr)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		status  int
+		wantErr string
+	}{
+		{name: "success", status: http.StatusNoContent},
+		{name: "not found", status: http.StatusNotFound},
+		{name: "other error", status: http.StatusInternalServerError, wantErr: "delete cluster cl"},
+	} {
+		t.Run("DeleteCluster "+tc.name, func(t *testing.T) {
+			called := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				called = true
+				assert.Equal(t, http.MethodDelete, r.Method)
+				assert.Equal(t, "/v1/accounts/nca/clusters/cl", r.URL.Path)
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			cfg := &client.Config{AuthType: client.AuthTypeBearer, Token: "token", ClientID: "nca", BaseHTTPURL: server.URL, BaseGRPCURL: "localhost:1", DefaultTimeout: time.Second}
+			inner, err := client.NewClient(cfg)
+			require.NoError(t, err)
+			defer inner.Close()
+			adapter := &clusterClientAdapter{inner: inner, sisURL: server.URL, cfg: cfg}
+			if tc.wantErr == "" {
+				require.NoError(t, adapter.DeleteCluster(context.Background(), "cl"))
+			} else {
+				assert.ErrorContains(t, adapter.DeleteCluster(context.Background(), "cl"), tc.wantErr)
+			}
+			assert.True(t, called)
+		})
+	}
+	// Empty ID is a no-op, and the empty ClientID guard avoids a request.
+	cfg := &client.Config{AuthType: client.AuthTypeBearer, Token: "token", BaseGRPCURL: "localhost:1", DefaultTimeout: time.Second}
+	var requested bool
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { requested = true }))
+	defer server.Close()
+	cfg.BaseHTTPURL = server.URL
+	inner, err := client.NewClient(cfg)
+	require.NoError(t, err)
+	defer inner.Close()
+	adapter := &clusterClientAdapter{inner: inner, sisURL: server.URL, cfg: cfg}
+	require.NoError(t, adapter.DeleteCluster(context.Background(), ""))
+	err = adapter.DeleteCluster(context.Background(), "cl")
+	assert.ErrorContains(t, err, "NCA ID")
+	assert.False(t, requested)
+
+	for _, tc := range []struct {
+		name               string
+		response           client.RegisterClusterResponse
+		groupID, clusterID string
+	}{
+		{name: "nested", response: client.RegisterClusterResponse{ClusterGroup: client.ClusterGroup{ID: "nested-group", Clusters: []client.Cluster{{ID: "nested-cluster"}}}}, groupID: "nested-group", clusterID: "nested-cluster"},
+		{name: "flat fallback", response: client.RegisterClusterResponse{ClusterGroupID: "flat-group", ClusterID: "flat-cluster"}, groupID: "flat-group", clusterID: "flat-cluster"},
+	} {
+		t.Run("resolve IDs "+tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.groupID, resolveClusterGroupID(&tc.response))
+			assert.Equal(t, tc.clusterID, resolveClusterID(&tc.response))
+		})
+	}
+}
+
 // TestLoadKubeConfigFn_SeamIsReplaceable verifies that loadKubeConfigFn is a
 // package-level variable that callers can replace in tests without touching a
 // real kubeconfig file.
@@ -334,4 +498,94 @@ func TestNewClusterClient_HitsRealSIS(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.NotEmpty(t, got.ClusterID)
+}
+
+func TestClusterClientConstructorsUseConfiguredLocalEndpoint(t *testing.T) {
+	previous := viper.AllSettings()
+	viper.Reset()
+	t.Cleanup(func() {
+		viper.Reset()
+		for key, value := range previous {
+			viper.Set(key, value)
+		}
+	})
+	t.Setenv("HOME", t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "Bearer fixture-override", r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer server.Close()
+	viper.Set("token", "fixture-configured")
+	viper.Set("base_http_url", server.URL)
+	viper.Set("base_grpc_url", server.Listener.Addr().String())
+	c, err := NewClusterClientWithTokenAndTrust("", "fixture-override", &tls.Config{MinVersion: tls.VersionTLS12})
+	require.NoError(t, err)
+	adapter := c.(*clusterClientAdapter)
+	defer adapter.Close()
+	assert.Equal(t, server.URL, adapter.sisURL)
+	assert.Equal(t, "fixture-override", adapter.cfg.Token)
+	count, err := adapter.DeleteClusterByName(context.Background(), "", "absent")
+	require.NoError(t, err)
+	assert.Zero(t, count)
+	trusted, err := NewClusterClientWithTrust(server.URL, nil)
+	require.NoError(t, err)
+	assert.NoError(t, trusted.(*clusterClientAdapter).Close())
+	viper.Set("token", "")
+	viper.Set("api_key", "")
+	_, err = NewClusterClientWithTokenAndTrust(server.URL, "fixture-override", nil)
+	require.Error(t, err, "configuration errors must be returned")
+}
+
+func TestRegistrationFallbackAccountAndExistingClusterFailures(t *testing.T) {
+	for _, mode := range []string{"register error", "list error", "JWKS error"} {
+		t.Run(mode, func(t *testing.T) {
+			calls := []string{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				calls = append(calls, req.Method)
+				switch req.Method {
+				case http.MethodPost:
+					assert.Equal(t, "/v1/accounts/fixture-nca/clusters", req.URL.Path)
+					if mode == "register error" {
+						http.Error(w, "fixture registration unavailable", 503)
+					} else {
+						http.Error(w, "already exists", 409)
+					}
+				case http.MethodGet:
+					if mode == "list error" {
+						http.Error(w, "fixture list unavailable", 503)
+					} else {
+						_, _ = w.Write([]byte(`[{"clusterName":"fixture-cluster","clusterId":"existing","clusterGroupId":"group"}]`))
+					}
+				case http.MethodPut:
+					http.Error(w, "fixture JWKS unavailable", 503)
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+					w.WriteHeader(500)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			cfg := &client.Config{AuthType: client.AuthTypeBearer, Token: "fixture-token", ClientID: "fixture-nca", BaseHTTPURL: srv.URL, BaseGRPCURL: "127.0.0.1:1", DefaultTimeout: time.Second}
+			inner, err := client.NewClient(cfg)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, inner.Close()) })
+			adapter := &clusterClientAdapter{inner: inner, sisURL: srv.URL, cfg: cfg}
+			got, err := adapter.RegisterCluster(context.Background(), RegisterRequest{ClusterName: "fixture-cluster", JWKS: `{"keys":[]}`})
+			require.Nil(t, got)
+			require.ErrorContains(t, err, "503")
+			want := []string{"POST"}
+			if mode == "list error" {
+				want = append(want, "GET")
+			}
+			if mode == "JWKS error" {
+				want = append(want, "GET", "PUT")
+			}
+			assert.Equal(t, want, calls)
+		})
+	}
+}
+func TestCurrentKubeContextRejectsMalformedConfiguration(t *testing.T) {
+	path := t.TempDir() + "/config"
+	require.NoError(t, os.WriteFile(path, []byte("not: [yaml"), 0600))
+	t.Setenv("KUBECONFIG", path)
+	assert.Empty(t, currentKubeContextName())
 }

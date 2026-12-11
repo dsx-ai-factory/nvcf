@@ -31,6 +31,24 @@ import (
 	"nvcf-cli/internal/selfhosted/auth"
 )
 
+func TestProbeRejectsMalformedIssuerAfterFetchingJWKS(t *testing.T) {
+	paths := []string{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			_ = json.NewEncoder(w).Encode(map[string]string{"issuer": "%", "jwks_uri": "/keys"})
+		} else {
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{"kid": "fixture"}}})
+		}
+	}))
+	t.Cleanup(server.Close)
+	got, err := auth.ProbeWithClient(context.Background(), server.URL, server.Client())
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "invalid URL escape")
+	assert.Equal(t, []string{"/.well-known/openid-configuration", "/keys"}, paths)
+}
+
 // TestProbe_Success verifies that ProbeWithClient correctly fetches OIDC +
 // JWKS metadata and constructs a Fingerprint with the expected fields.
 func TestProbe_Success(t *testing.T) {
@@ -221,4 +239,44 @@ func TestCache_Valid(t *testing.T) {
 	// Nil cache
 	var nilC *auth.Cache
 	assert.False(t, nilC.Valid(now, fp), "nil cache should not be valid")
+}
+
+func TestFingerprintHashAndProbeFailures(t *testing.T) {
+	first := &auth.Fingerprint{IssuerURL: "https://issuer.example.test", JWKSKid: "key-1", APIKeysEndpoint: "https://keys.example.test"}
+	hash := first.Hash()
+	assert.Len(t, hash, 12)
+	assert.Equal(t, hash, first.Hash())
+	changed := *first
+	changed.JWKSKid = "key-2"
+	assert.NotEqual(t, hash, changed.Hash())
+	for _, mode := range []string{"invalid URL", "cancelled", "not found", "invalid JWKS"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				if mode == "cancelled" {
+					t.Error("cancelled probe reached server")
+				}
+				if mode == "not found" {
+					w.WriteHeader(404)
+					return
+				}
+				if request.URL.Path == "/.well-known/openid-configuration" {
+					_ = json.NewEncoder(w).Encode(map[string]string{"issuer": "https://issuer.example.test", "jwks_uri": "/jwks"})
+					return
+				}
+				_, _ = w.Write([]byte("{"))
+			}))
+			defer server.Close()
+			base := server.URL
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "invalid URL" {
+				base = "://invalid"
+			}
+			if mode == "cancelled" {
+				cancel()
+			}
+			_, err := auth.ProbeWithClient(ctx, base, server.Client())
+			require.Error(t, err)
+		})
+	}
 }

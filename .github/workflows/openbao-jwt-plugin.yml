@@ -61,6 +61,10 @@ jobs:
         working-directory: infra/openbao
         run: scripts/test-semver.sh
 
+      - name: Test server dependency floors
+        working-directory: infra/openbao
+        run: sh tests/verify-openbao-test.sh
+
   build-test:
     name: build and test
     runs-on: ubuntu-latest

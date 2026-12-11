@@ -18,10 +18,13 @@ import (
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -65,23 +68,23 @@ func TestConsiderGPUShareFailure_KeepsTheEvidence(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &e); err != nil {
 		t.Fatalf("evidence %q: %v", raw, err)
 	}
-	if e.Pod != "fn/engine-0" || e.Container != "engine" || e.RestartCount != 2 {
-		t.Errorf("evidence names %s %s restarts %d", e.Pod, e.Container, e.RestartCount)
+	if e.Pod.String() != "fn/engine-0" || e.Container.String() != "engine" || e.RestartCount != 2 {
+		t.Errorf("evidence names %s %s restarts %d", e.Pod.String(), e.Container.String(), e.RestartCount)
 	}
-	if !strings.Contains(e.LastState, "reason Error, exit code 137") {
-		t.Errorf("lastState %q", e.LastState)
+	if !strings.Contains(e.LastState.String(), "reason Error, exit code 137") {
+		t.Errorf("lastState %q", e.LastState.String())
 	}
-	if len(e.Probes) != 1 || e.Probes[0] != "liveness http /health:8000 initialDelay=0s period=10s timeout=1s failureThreshold=3" {
+	if len(e.Probes) != 1 || e.Probes[0].String() != "liveness http /health:8000 initialDelay=0s period=10s timeout=1s failureThreshold=3" {
 		t.Errorf("probes %q", e.Probes)
 	}
 	if e.GracePeriodS == nil || *e.GracePeriodS != 30 {
 		t.Errorf("grace period %v", e.GracePeriodS)
 	}
-	if len(e.Events) != 1 || !strings.Contains(e.Events[0], "Killing spec.containers{engine}: Container engine failed liveness probe") {
+	if len(e.Events) != 1 || !strings.Contains(e.Events[0].String(), "Killing spec.containers{engine}: Container engine failed liveness probe") {
 		t.Errorf("events %q", e.Events)
 	}
 	// The fake clientset answers every log read with "fake logs".
-	if len(e.LogTails) != 1 || e.LogTails[0].Container != "engine" || e.LogTails[0].Run != "previous" || e.LogTails[0].Lines != "fake logs" {
+	if len(e.LogTails) != 1 || e.LogTails[0].Container.String() != "engine" || e.LogTails[0].Run.String() != "previous" || e.LogTails[0].Lines.String() != "fake logs" {
 		t.Errorf("log tails %+v", e.LogTails)
 	}
 	if !strings.Contains(agentLog.String(), "the end of the failed run's log") || !strings.Contains(agentLog.String(), "fake logs") {
@@ -126,22 +129,22 @@ func TestGPUShareEvidence_Bounded(t *testing.T) {
 	if len(e.Events) != gpushareEvidenceEvents || e.EventsDropped != 50-gpushareEvidenceEvents {
 		t.Fatalf("kept %d events, dropped %d", len(e.Events), e.EventsDropped)
 	}
-	if !strings.Contains(e.Events[0], " R30") || !strings.Contains(e.Events[len(e.Events)-1], " R49") {
-		t.Errorf("kept %q … %q, want R30 … R49", e.Events[0], e.Events[len(e.Events)-1])
+	if !strings.Contains(e.Events[0].String(), " R30") || !strings.Contains(e.Events[len(e.Events)-1].String(), " R49") {
+		t.Errorf("kept %q … %q, want R30 … R49", e.Events[0].String(), e.Events[len(e.Events)-1].String())
 	}
 	for _, line := range e.Events {
-		if len(line) > gpushareEventMessageMax+64 {
-			t.Fatalf("event line of %d bytes", len(line))
+		if len(line.String()) > gpushareEventMessageMax+64 {
+			t.Fatalf("event line of %d bytes", len(line.String()))
 		}
 	}
 
 	// Past the byte bound, the oldest events go first.
-	big := gpushareEvidence{Pod: "fn/p", Container: "c"}
+	big := gpushareEvidence{Pod: redact.Of("fn/p"), Container: redact.Of("c")}
 	n := 2 * gpushareEvidenceMax / 200
 	for i := 0; i < n; i++ {
-		big.Events = append(big.Events, fmt.Sprintf("E%03d %s", i, strings.Repeat("x", 200)))
+		big.Events = append(big.Events, redact.Of(fmt.Sprintf("E%03d %s", i, strings.Repeat("x", 200))))
 	}
-	s := big.encode()
+	s := big.encode().String()
 	if len(s) > gpushareEvidenceMax {
 		t.Fatalf("encoded %d bytes, max %d", len(s), gpushareEvidenceMax)
 	}
@@ -149,8 +152,8 @@ func TestGPUShareEvidence_Bounded(t *testing.T) {
 	if err := json.Unmarshal([]byte(s), &back); err != nil {
 		t.Fatal(err)
 	}
-	if last := fmt.Sprintf("E%03d", n-1); back.EventsDropped == 0 || !strings.HasPrefix(back.Events[len(back.Events)-1], last) {
-		t.Errorf("dropped %d, last %q", back.EventsDropped, back.Events[len(back.Events)-1][:4])
+	if last := fmt.Sprintf("E%03d", n-1); back.EventsDropped == 0 || !strings.HasPrefix(back.Events[len(back.Events)-1].String(), last) {
+		t.Errorf("dropped %d, last %q", back.EventsDropped, back.Events[len(back.Events)-1].String()[:4])
 	}
 }
 
@@ -178,7 +181,7 @@ func TestGPUShareEvidence_OversizedEscapedProbeStaysValidJSON(t *testing.T) {
 		LivenessProbe: &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 			Path: "/" + strings.Repeat("<&>", 20000), Port: intstr.FromInt(8000)}}},
 	}}}}
-	enc := newGPUShareEvidence(pod, "inference", &corev1.ContainerStateTerminated{ExitCode: 137}, nil).encode()
+	enc := newGPUShareEvidence(pod, "inference", &corev1.ContainerStateTerminated{ExitCode: 137}, nil).encode().String()
 	if enc == "" || len(enc) > gpushareEvidenceMax {
 		t.Fatalf("encoded %d bytes, want 1..%d", len(enc), gpushareEvidenceMax)
 	}
@@ -186,7 +189,7 @@ func TestGPUShareEvidence_OversizedEscapedProbeStaysValidJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(enc), &back); err != nil {
 		t.Fatalf("not valid JSON: %v", err)
 	}
-	if back.Pod != "fn/p" || len(back.Probes) != 1 {
+	if back.Pod.String() != "fn/p" || len(back.Probes) != 1 {
 		t.Errorf("decoded %+v", back)
 	}
 }
@@ -288,18 +291,18 @@ func TestConsiderGPUShareFailure_KeepsBoundedLogTails(t *testing.T) {
 	}
 	var names []string
 	for _, tail := range e.LogTails {
-		names = append(names, tail.Container)
-		if len(tail.Lines) > gpushareRecordLogMax {
-			t.Errorf("%s: %d bytes of log, max %d", tail.Container, len(tail.Lines), gpushareRecordLogMax)
+		names = append(names, tail.Container.String())
+		if len(tail.Lines.String()) > gpushareRecordLogMax {
+			t.Errorf("%s: %d bytes of log, max %d", tail.Container.String(), len(tail.Lines.String()), gpushareRecordLogMax)
 		}
-		if n := strings.Count(tail.Lines, "\n") + 1; n > gpushareRecordLogLines {
-			t.Errorf("%s: %d lines of log, max %d", tail.Container, n, gpushareRecordLogLines)
+		if n := strings.Count(tail.Lines.String(), "\n") + 1; n > gpushareRecordLogLines {
+			t.Errorf("%s: %d lines of log, max %d", tail.Container.String(), n, gpushareRecordLogLines)
 		}
-		if !strings.HasSuffix(tail.Lines, tail.Container+" line 499 "+strings.Repeat("x", 300)) {
-			t.Errorf("%s: the log's end is not kept: …%q", tail.Container, tail.Lines[max(0, len(tail.Lines)-40):])
+		if !strings.HasSuffix(tail.Lines.String(), tail.Container.String()+" line 499 "+strings.Repeat("x", 300)) {
+			t.Errorf("%s: the log's end is not kept: …%q", tail.Container.String(), tail.Lines.String()[max(0, len(tail.Lines.String())-40):])
 		}
-		if tail.Run != "previous" || tail.Error != "" {
-			t.Errorf("%s: run %q error %q", tail.Container, tail.Run, tail.Error)
+		if tail.Run.String() != "previous" || tail.Error.String() != "" {
+			t.Errorf("%s: run %q error %q", tail.Container.String(), tail.Run.String(), tail.Error.String())
 		}
 	}
 	if strings.Join(names, ",") != "engine,sidecar-a,sidecar-b" {
@@ -322,7 +325,7 @@ func TestRecordLogTail_EmptyPreviousReadsCurrent(t *testing.T) {
 		return []byte("current run: CUDA error\n"), nil
 	}
 	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
-	if tail.Run != "current" || tail.Lines != "current run: CUDA error" || tail.Error != "" {
+	if tail.Run.String() != "current" || tail.Lines.String() != "current run: CUDA error" || tail.Error.String() != "" {
 		t.Errorf("tail %+v", tail)
 	}
 }
@@ -338,10 +341,10 @@ func TestConsiderGPUShareFailure_LogReadFailureStillWritesRecord(t *testing.T) {
 	(&criuAutoRestorer{a: a}).considerFallback(context.Background(), pod)
 
 	e, _ := recordEvidence(t, a)
-	if e.Container != "engine" || !strings.Contains(e.LastState, "exit code 137") {
+	if e.Container.String() != "engine" || !strings.Contains(e.LastState.String(), "exit code 137") {
 		t.Errorf("evidence %+v", e)
 	}
-	if len(e.LogTails) != 1 || e.LogTails[0].Lines != "" || !strings.Contains(e.LogTails[0].Error, "not found") {
+	if len(e.LogTails) != 1 || e.LogTails[0].Lines.String() != "" || !strings.Contains(e.LogTails[0].Error.String(), "not found") {
 		t.Errorf("log tails %+v", e.LogTails)
 	}
 }
@@ -367,7 +370,7 @@ func TestConsiderGPUShareFailure_RedactsTheLogTail(t *testing.T) {
 	if strings.Contains(agentLog.String(), token) || !strings.Contains(agentLog.String(), "HF_TOKEN=[REDACTED]") {
 		t.Errorf("the agent's log tail is not redacted:\n%s", agentLog.String())
 	}
-	if len(e.LogTails) != 1 || e.LogTails[0].Lines != "env: HF_TOKEN=[REDACTED]\nRuntimeError: CUDA error" {
+	if len(e.LogTails) != 1 || e.LogTails[0].Lines.String() != "env: HF_TOKEN=[REDACTED]\nRuntimeError: CUDA error" {
 		t.Errorf("log tails %+v", e.LogTails)
 	}
 }
@@ -378,15 +381,15 @@ func TestRedactSecrets(t *testing.T) {
 		"NGC_API_KEY=" + fakeSecret("nvapi-", "AbCdEfGhIjKlMnOpQrStUvWxYz012345"): "NGC_API_KEY=[REDACTED]",
 		`{"password": "hunter2", "user": "me"}`:                                   `{"password": "[REDACTED]", "user": "me"}`,
 		"api-key: s3cr3tvalue":                                                    "api-key: [REDACTED]",
-		"Authorization: Bearer abcdef0123456789":                                  "Authorization: [REDACTED] [REDACTED]",
+		"Authorization: Bearer abcdef0123456789":                                  "Authorization: [REDACTED]",
 		"calling with bearer abcdef0123456789xyz":                                 "calling with bearer [REDACTED]",
 		// Short HTTP credentials, whole.
-		"Authorization: Bearer abc123": "Authorization: [REDACTED] [REDACTED]",
+		"Authorization: Bearer abc123": "Authorization: [REDACTED]",
 		"auth Basic abc123 sent":       "auth Basic [REDACTED] sent",
 		// A quoted value with an escaped quote in it, whole.
 		`{"password":"alpha\"BETA12345","user":"me"}`:                                      `{"password":"[REDACTED]","user":"me"}`,
 		`password='alpha\'BETA12345' next`:                                                 `password='[REDACTED]' next`,
-		fakeSecret("fetch https", "://user:", "pa55", "word", "@registry.example.com/v2/"): fakeSecret("fetch https", "://user:", redacted, "@registry.example.com/v2/"),
+		fakeSecret("fetch https", "://user:", "pa55", "word", "@registry.example.com/v2/"): fakeSecret("fetch https", "://", redact.Mark, "@registry.example.com/v2/"),
 		// A Cookie header, every cookie in it.
 		"Cookie: route=node1; sessionid=opaque-session-value": "Cookie: [REDACTED]",
 		"set-cookie: sid=abc, Path=/; HttpOnly":               "set-cookie: [REDACTED]",
@@ -404,8 +407,8 @@ func TestRedactSecrets(t *testing.T) {
 		"RuntimeError: CUDA error: out of memory":         "RuntimeError: CUDA error: out of memory",
 		"INFO 12-03 10:00:00 Loading weights took 41.2 s": "INFO 12-03 10:00:00 Loading weights took 41.2 s",
 	} {
-		if got := redactSecrets(in); got != want {
-			t.Errorf("redactSecrets(%q) = %q, want %q", in, got, want)
+		if got := redact.String(in); got != want {
+			t.Errorf("redact.String(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -419,14 +422,14 @@ func TestGPUShareEvidence_RedactsTerminationAndEvents(t *testing.T) {
 	pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = "HF_TOKEN=" + secret + "\nRuntimeError: CUDA error"
 	evs := []corev1.Event{{Reason: "Failed", Message: "exec failed: HF_TOKEN=" + secret}}
 	e := newGPUShareEvidence(pod, "engine", pod.Status.ContainerStatuses[0].LastTerminationState.Terminated, evs)
-	raw := e.encode()
+	raw := e.encode().String()
 	if strings.Contains(raw, secret) {
 		t.Errorf("the evidence keeps the secret: %s", raw)
 	}
-	if !strings.Contains(e.LastState, "HF_TOKEN=[REDACTED]") || !strings.Contains(e.LastState, "RuntimeError: CUDA error") {
-		t.Errorf("last state %q", e.LastState)
+	if !strings.Contains(e.LastState.String(), "HF_TOKEN=[REDACTED]") || !strings.Contains(e.LastState.String(), "RuntimeError: CUDA error") {
+		t.Errorf("last state %q", e.LastState.String())
 	}
-	if len(e.Events) != 1 || !strings.HasSuffix(e.Events[0], "exec failed: HF_TOKEN=[REDACTED]") {
+	if len(e.Events) != 1 || !strings.HasSuffix(e.Events[0].String(), "exec failed: HF_TOKEN=[REDACTED]") {
 		t.Errorf("events %q", e.Events)
 	}
 }
@@ -449,7 +452,7 @@ func TestGPUShareEvidence_DropsPolicyEvents(t *testing.T) {
 	if e.PolicyEventsDropped != 100 || e.EventsDropped != 0 {
 		t.Errorf("dropped %d policy events and %d others, want 100 and 0", e.PolicyEventsDropped, e.EventsDropped)
 	}
-	if len(e.Events) != 3 || !strings.Contains(e.Events[0], " Scheduled") || !strings.Contains(e.Events[2], " BackOff") {
+	if len(e.Events) != 3 || !strings.Contains(e.Events[0].String(), " Scheduled") || !strings.Contains(e.Events[2].String(), " BackOff") {
 		t.Errorf("events %q", e.Events)
 	}
 }
@@ -459,12 +462,12 @@ func TestGPUShareEvidence_DropsPolicyEvents(t *testing.T) {
 // last kept.
 func TestGPUShareEvidence_EscapedLogTailsStayBounded(t *testing.T) {
 	ctl := strings.Repeat("\x01", gpushareRecordLogMax) // 6 bytes each in JSON
-	e := gpushareEvidence{Pod: "fn/p", Container: "engine", LogTails: []containerLogTail{
-		{Container: "engine", Lines: "start " + ctl + " engine end"},
-		{Container: "a", Lines: ctl + " a end"},
-		{Container: "b", Lines: ctl + " b end"},
+	e := gpushareEvidence{Pod: redact.Of("fn/p"), Container: redact.Of("engine"), LogTails: []containerLogTail{
+		{Container: redact.Of("engine"), Lines: redact.Of("start " + ctl + " engine end")},
+		{Container: redact.Of("a"), Lines: redact.Of(ctl + " a end")},
+		{Container: redact.Of("b"), Lines: redact.Of(ctl + " b end")},
 	}}
-	enc := e.encode()
+	enc := e.encode().String()
 	if enc == "" || len(enc) > gpushareEvidenceMax {
 		t.Fatalf("encoded %d bytes, want 1..%d", len(enc), gpushareEvidenceMax)
 	}
@@ -472,10 +475,10 @@ func TestGPUShareEvidence_EscapedLogTailsStayBounded(t *testing.T) {
 	if err := json.Unmarshal([]byte(enc), &back); err != nil {
 		t.Fatalf("not valid JSON: %v", err)
 	}
-	if len(back.LogTails) == 0 || back.LogTails[0].Container != "engine" || !strings.HasSuffix(back.LogTails[0].Lines, " engine end") {
+	if len(back.LogTails) == 0 || back.LogTails[0].Container.String() != "engine" || !strings.HasSuffix(back.LogTails[0].Lines.String(), " engine end") {
 		t.Errorf("the GPU container's log end is not kept: %d tails", len(back.LogTails))
 	}
-	if len(e.LogTails[0].Lines) != len("start "+ctl+" engine end") {
+	if len(e.LogTails[0].Lines.String()) != len("start "+ctl+" engine end") {
 		t.Error("encode cut the caller's log tails")
 	}
 }
@@ -533,18 +536,18 @@ func checkEvidence(t *testing.T, what, raw, secret string, wantTails ...string) 
 	if err := json.Unmarshal([]byte(raw), &e); err != nil {
 		t.Fatalf("%s: evidence %q: %v", what, raw, err)
 	}
-	if e.PolicyEventsDropped != 30 || len(e.Events) == 0 || !strings.Contains(e.Events[0], " BackOff") || strings.Contains(strings.Join(e.Events, "\n"), gpusharePolicyEventReason) {
+	if e.PolicyEventsDropped != 30 || len(e.Events) == 0 || !strings.Contains(e.Events[0].String(), " BackOff") || strings.Contains(fmt.Sprint(e.Events), gpusharePolicyEventReason) {
 		t.Errorf("%s: events %q, %d policy events dropped; want the BackOff first, no policy event, 30 dropped", what, e.Events, e.PolicyEventsDropped)
 	}
 	var got []string
 	for _, tail := range e.LogTails {
-		pod := tail.Pod
+		pod := tail.Pod.String()
 		if pod == "" {
-			_, pod, _ = strings.Cut(e.Pod, "/")
+			_, pod, _ = strings.Cut(e.Pod.String(), "/")
 		}
-		got = append(got, pod+"/"+tail.Container)
-		if !strings.HasPrefix(tail.Lines, pod+"/"+tail.Container+" ran\nHF_TOKEN=[REDACTED]") {
-			t.Errorf("%s: tail of %s/%s: %q", what, pod, tail.Container, tail.Lines)
+		got = append(got, pod+"/"+tail.Container.String())
+		if !strings.HasPrefix(tail.Lines.String(), pod+"/"+tail.Container.String()+" ran\nHF_TOKEN=[REDACTED]") {
+			t.Errorf("%s: tail of %s/%s: %q", what, pod, tail.Container.String(), tail.Lines.String())
 		}
 	}
 	if strings.Join(got, ",") != strings.Join(wantTails, ",") {
@@ -669,10 +672,10 @@ func TestCaptureFailed_ReadsTheLeadersCurrentStatus(t *testing.T) {
 	if err := json.Unmarshal([]byte(data[groupCaptureEvidenceKey]), &e); err != nil {
 		t.Fatalf("evidence %q: %v", data[groupCaptureEvidenceKey], err)
 	}
-	if e.RestartCount != 1 || !strings.Contains(e.LastState, "exit code 137") {
-		t.Errorf("restarts %d, last state %q: want the exit during the checkpoint", e.RestartCount, e.LastState)
+	if e.RestartCount != 1 || !strings.Contains(e.LastState.String(), "exit code 137") {
+		t.Errorf("restarts %d, last state %q: want the exit during the checkpoint", e.RestartCount, e.LastState.String())
 	}
-	if len(e.LogTails) != 1 || e.LogTails[0].Run != "previous" {
+	if len(e.LogTails) != 1 || e.LogTails[0].Run.String() != "previous" {
 		t.Errorf("log tails %+v, want the failed run's", e.LogTails)
 	}
 }
@@ -702,8 +705,8 @@ func TestCaptureFailed_RefreshedReadyPodKeepsTheFailure(t *testing.T) {
 	if err := json.Unmarshal([]byte(data[groupCaptureEvidenceKey]), &e); err != nil {
 		t.Fatalf("evidence %q: %v", data[groupCaptureEvidenceKey], err)
 	}
-	if e.RestartCount != 1 || !strings.Contains(e.LastState, "exit code 137") {
-		t.Errorf("restarts %d, last state %q: want the failed run's termination", e.RestartCount, e.LastState)
+	if e.RestartCount != 1 || !strings.Contains(e.LastState.String(), "exit code 137") {
+		t.Errorf("restarts %d, last state %q: want the failed run's termination", e.RestartCount, e.LastState.String())
 	}
 }
 
@@ -814,8 +817,8 @@ func TestRecordLogTail_KeepsTheEndOfALongWindow(t *testing.T) {
 	b.WriteString("FATAL: CUDA error: an illegal memory access\n")
 	a.podLogs = serverLogs(b.String())
 	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
-	if !strings.HasSuffix(tail.Lines, "FATAL: CUDA error: an illegal memory access") || len(tail.Lines) > gpushareRecordLogMax {
-		t.Errorf("tail of %d bytes ends %q", len(tail.Lines), tail.Lines[max(0, len(tail.Lines)-60):])
+	if !strings.HasSuffix(tail.Lines.String(), "FATAL: CUDA error: an illegal memory access") || len(tail.Lines.String()) > gpushareRecordLogMax {
+		t.Errorf("tail of %d bytes ends %q", len(tail.Lines.String()), tail.Lines.String()[max(0, len(tail.Lines.String())-60):])
 	}
 }
 
@@ -841,7 +844,7 @@ func TestRecordLogTail_KeepsTheCurrentRunsError(t *testing.T) {
 		return nil, errors.New("container not found")
 	}
 	tail := a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
-	if tail.Run != "current" || !strings.Contains(tail.Error, "current run: container not found") {
+	if tail.Run.String() != "current" || !strings.Contains(tail.Error.String(), "current run: container not found") {
 		t.Errorf("tail %+v", tail)
 	}
 	a.podLogs = func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
@@ -851,7 +854,7 @@ func TestRecordLogTail_KeepsTheCurrentRunsError(t *testing.T) {
 		return nil, errors.New("container not found")
 	}
 	tail = a.recordLogTail(context.Background(), withLibrary(crashing(enginePod(0), 2, 137)), "engine")
-	if !strings.Contains(tail.Error, "previous run: previous terminated container not found") || !strings.Contains(tail.Error, "current run: container not found") {
+	if !strings.Contains(tail.Error.String(), "previous run: previous terminated container not found") || !strings.Contains(tail.Error.String(), "current run: container not found") {
 		t.Errorf("tail %+v", tail)
 	}
 }
@@ -914,7 +917,7 @@ func TestFailGroup_EvidenceBudgetHoldsWhenLogReadsHang(t *testing.T) {
 		t.Fatalf("log tails %+v", e.LogTails)
 	}
 	for _, tail := range e.LogTails {
-		if !strings.Contains(tail.Error, "deadline exceeded") {
+		if !strings.Contains(tail.Error.String(), "deadline exceeded") {
 			t.Errorf("tail %+v, want the budget's deadline", tail)
 		}
 	}
@@ -947,7 +950,7 @@ func TestFailGroup_EvidenceReadsContainersInParallel(t *testing.T) {
 		t.Fatalf("log tails %+v", e.LogTails)
 	}
 	for _, tail := range e.LogTails {
-		if tail.Error != "" || tail.Lines == "" {
+		if tail.Error.String() != "" || tail.Lines.String() == "" {
 			t.Errorf("tail %+v, want every log read within the budget", tail)
 		}
 	}
@@ -956,5 +959,192 @@ func TestFailGroup_EvidenceReadsContainersInParallel(t *testing.T) {
 func TestFailureEvidenceBudget(t *testing.T) {
 	if failureEvidenceBudget != 5*time.Second {
 		t.Errorf("budget %s, want 5s", failureEvidenceBudget)
+	}
+}
+
+// The first failed run under the library is the one that says why: by the
+// time the pod is replaced the kubelet keeps only the last run's log, and
+// in a gang that run often fails only because a peer restarted. Its log
+// tail goes to the agent's log at the first failure, once per pod.
+func TestConsiderGPUShareFailure_LogsTheFirstFailedRun(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, pod)
+	c.considerFallback(ctx, pod) // the pod's next event: not logged again
+	if n := strings.Count(agentLog.String(), "the first failed run's log under the library"); n != 1 {
+		t.Fatalf("first failed run logged %d times, want 1:\n%s", n, agentLog.String())
+	}
+	if !strings.Contains(agentLog.String(), "fake logs") {
+		t.Errorf("no log tail:\n%s", agentLog.String())
+	}
+	if cm, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(fnKey(t, a)), metav1.GetOptions{}); err == nil && cm.Data[groupGPUShareEvidenceKey] != "" {
+		t.Error("one failure marked the configuration")
+	}
+	if _, err := cs.CoreV1().Pods("fn").Get(ctx, pod.Name, metav1.GetOptions{}); err != nil {
+		t.Errorf("one failure replaced the pod: %v", err)
+	}
+}
+
+// A pod without the library is not the library's: its first failure is
+// not logged.
+func TestConsiderGPUShareFailure_NoFirstRunLogWithoutTheLibrary(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	pod := crashing(enginePod(0), 1, 1)
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, pod)
+	if strings.Contains(agentLog.String(), "first failed run") {
+		t.Errorf("logged a pod without the library:\n%s", agentLog.String())
+	}
+}
+
+// The first failed run is the first run that failed, not the first
+// restart: a run that failed after one that exited zero is still the first
+// failure. Any second failure is not.
+func TestFirstFailedRun(t *testing.T) {
+	failed := &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}
+	exitedZero := &corev1.ContainerStateTerminated{ExitCode: 0, Reason: "Completed"}
+	waiting := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+	for name, tc := range map[string]struct {
+		restarts  int32
+		last, cur *corev1.ContainerStateTerminated
+		want      bool
+	}{
+		"failed once, restarted":              {1, failed, nil, true},
+		"failed once, not restarted":          {0, nil, failed, true},
+		"failed after a run that exited zero": {1, exitedZero, failed, true},
+		"failed twice":                        {1, failed, failed, false},
+		"failed after two restarts":           {2, failed, nil, false},
+		"failed after an unknown earlier run": {1, nil, failed, false},
+		"failed third run after a zero exit":  {2, exitedZero, failed, false},
+		"only exited zero":                    {1, exitedZero, nil, false},
+	} {
+		pod := enginePod(0)
+		st := corev1.ContainerStatus{Name: "engine", RestartCount: tc.restarts, State: waiting}
+		if tc.last != nil {
+			st.LastTerminationState = corev1.ContainerState{Terminated: tc.last}
+		}
+		if tc.cur != nil {
+			st.State = corev1.ContainerState{Terminated: tc.cur}
+		}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{st}
+		if _, _, got := firstFailedRun(pod); got != tc.want {
+			t.Errorf("%s: firstFailedRun = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// logReads records the options of every log read on cs and, on the first
+// one, sets the engine container's restart count to restartTo (when >= 0):
+// the kubelet restarting it while the agent reads.
+func logReads(t *testing.T, cs *fake.Clientset, restartTo int32) *[]corev1.PodLogOptions {
+	t.Helper()
+	var reads []corev1.PodLogOptions
+	cs.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		ga, ok := action.(k8stesting.GenericAction)
+		if !ok || action.GetSubresource() != "log" {
+			return false, nil, nil
+		}
+		reads = append(reads, *ga.GetValue().(*corev1.PodLogOptions))
+		if len(reads) == 1 && restartTo >= 0 {
+			gvr := corev1.SchemeGroupVersion.WithResource("pods")
+			obj, err := cs.Tracker().Get(gvr, "fn", "engine-0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := obj.(*corev1.Pod).DeepCopy()
+			p.Status.ContainerStatuses[0].RestartCount = restartTo
+			p.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+			if err := cs.Tracker().Update(gvr, p, "fn"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil, nil
+	})
+	return &reads
+}
+
+// A log read names no run. When the failed run was the current one and the
+// container restarts during the read, that run is now the previous one: it
+// is read again, so the tail logged is the run's the pod showed.
+func TestLogFailedRunTail_RereadsAfterARestart(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	ctx := context.Background()
+	pod := enginePod(0)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reads := logReads(t, cs, 1)
+	a.logFailedRunTail(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	if len(*reads) != 2 || (*reads)[0].Previous || !(*reads)[1].Previous {
+		t.Fatalf("reads %+v, want current then previous", *reads)
+	}
+	if strings.Contains(agentLog.String(), "unverified") || !strings.Contains(agentLog.String(), "fake logs") {
+		t.Errorf("agent log:\n%s", agentLog.String())
+	}
+}
+
+// When the run read cannot be the one the pod showed (it was the previous
+// run and the container restarted again), the tail says so.
+func TestLogFailedRunTail_FlagsALaterRun(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	ctx := context.Background()
+	pod := crashing(enginePod(0), 1, 1)
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reads := logReads(t, cs, 2)
+	a.logFailedRunTail(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	if len(*reads) != 1 || !(*reads)[0].Previous {
+		t.Fatalf("reads %+v, want one of the previous run", *reads)
+	}
+	if !strings.Contains(agentLog.String(), "may be a later run") {
+		t.Errorf("a later run's tail not flagged:\n%s", agentLog.String())
+	}
+}
+
+// With no restart during the read, the tail is logged once and unflagged.
+func TestLogFailedRunTail_NoRestartReadsOnce(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	ctx := context.Background()
+	pod := crashing(enginePod(0), 1, 1)
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reads := logReads(t, cs, -1)
+	a.logFailedRunTail(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	if len(*reads) != 1 || strings.Contains(agentLog.String(), "unverified") {
+		t.Errorf("reads %+v, agent log:\n%s", *reads, agentLog.String())
 	}
 }

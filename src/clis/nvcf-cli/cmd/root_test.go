@@ -18,9 +18,12 @@ limitations under the License.
 package cmd
 
 import (
+	"context"
 	"encoding/json"
+	"flag"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -31,6 +34,82 @@ import (
 
 	"github.com/spf13/viper"
 )
+
+func TestAdminCommandIsRegisteredInEnabledProcess(t *testing.T) {
+	if os.Getenv("NVCF_UT_ADMIN_REGISTRATION") == "1" {
+		command, _, err := rootCmd.Find([]string{"admin"})
+		if err != nil || command != adminCmd {
+			t.Fatalf("admin registration: command=%v,error=%v", command, err)
+		}
+		os.Exit(0)
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "-test.run=^TestAdminCommandIsRegisteredInEnabledProcess$")
+	command.Env = append(os.Environ(), "NVCF_CLI_ENABLE_ADMIN=1", "NVCF_UT_ADMIN_REGISTRATION=1")
+	if dir := flag.Lookup("test.gocoverdir"); dir != nil && dir.Value.String() != "" {
+		command.Env = append(command.Env, "GOCOVERDIR="+dir.Value.String())
+	}
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("admin registration child: %v; output=%s", err, output)
+	}
+	if ctx.Err() != nil {
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestInitConfigReportsMissingHomeInIsolatedProcess(t *testing.T) {
+	if os.Getenv("NVCF_UT_ROOT_MISSING_HOME") == "1" {
+		cfgFile = ""
+		viper.Reset()
+		if err := os.Unsetenv("HOME"); err != nil {
+			t.Fatal(err)
+		}
+		initConfig()
+		t.Fatal("initConfig returned without a home directory")
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "-test.run=^TestInitConfigReportsMissingHomeInIsolatedProcess$")
+	command.Env = append(os.Environ(), "NVCF_UT_ROOT_MISSING_HOME=1")
+	if dir := flag.Lookup("test.gocoverdir"); dir != nil && dir.Value.String() != "" {
+		command.Env = append(command.Env, "GOCOVERDIR="+dir.Value.String())
+	}
+	output, err := command.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatal(ctx.Err())
+	}
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+		t.Fatalf("child error=%v; output=%s", err, output)
+	}
+	if !strings.Contains(string(output), "Error finding home directory") {
+		t.Fatalf("missing home diagnostic: %s", output)
+	}
+}
+
+func TestConfigNameAndUnresolvedHomePath(t *testing.T) {
+	isolateViperConfig(t)
+	previous := cfgFile
+	t.Cleanup(func() { cfgFile = previous })
+	t.Setenv("HOME", "")
+	path := "~/fixture.yaml"
+	if got := resolveConfigFilePath(path); got != path {
+		t.Fatalf("path=%q,want %q", got, path)
+	}
+	cfgFile = filepath.Join(t.TempDir(), "fixture.yaml")
+	if got := GetCurrentConfigName(); got != cfgFile {
+		t.Fatalf("config=%q,want %q", got, cfgFile)
+	}
+}
 
 func TestResolveConfigFilePathHandlesCommonPathForms(t *testing.T) {
 	home := t.TempDir()

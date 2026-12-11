@@ -24,6 +24,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -87,7 +88,10 @@ func (a *Agent) event(obj k8sruntime.Object, warning bool, reason, format string
 	if warning {
 		kind = corev1.EventTypeWarning
 	}
-	a.events.Eventf(obj, kind, reason, format, args...)
+	// The one writer of the agent's events: their text is redacted
+	// (internal/redact), as an error formatted into one can name a signed
+	// URL. (redact_guard_test.go fails on any other.)
+	a.events.Event(obj, kind, reason, redact.String(fmt.Sprintf(format, args...)))
 }
 
 // nodeGPU returns the GPU product of node, from its labels; "" when it
@@ -181,7 +185,7 @@ func (c *criuAutoRestorer) observeGroupCapture(ctx context.Context, key string, 
 		"gpu": gpu, "seconds": int(d.Seconds()), "bundle": c.a.currentBundle()}
 	if err != nil {
 		outcome, reason = metrics.CaptureFailed, metrics.Reason(err.Error())
-		fields["reason"], fields["error"] = reason, truncate(err.Error(), groupReasonMax)
+		fields["reason"], fields["error"] = reason, recordText(err.Error())
 	} else {
 		metrics.ObserveCapturePhase(metrics.MethodCRIU, "group", gpu, ranks, d)
 	}
@@ -189,7 +193,7 @@ func (c *criuAutoRestorer) observeGroupCapture(ctx context.Context, key string, 
 	fields["outcome"] = outcome
 	log.WithFields(fields).Info(captureSummary)
 	if err != nil {
-		c.a.podEvent(leader, true, eventCaptureFailed, "instance capture of %d ranks failed: %s", ranks, truncate(err.Error(), groupReasonMax))
+		c.a.podEvent(leader, true, eventCaptureFailed, "instance capture of %d ranks failed: %s", ranks, recordText(err.Error()))
 	} else {
 		c.a.podEvent(leader, false, eventCaptured, "instance of %d ranks captured in %s; its restore verifies it", ranks, d.Round(time.Second))
 	}
@@ -200,9 +204,10 @@ func (c *criuAutoRestorer) observeRefusal(ctx context.Context, key string, leade
 	gpu := c.a.podGPU(ctx, leader)
 	reason := metrics.Reason(why)
 	metrics.ObserveCapture(metrics.MethodCRIU, metrics.CaptureRefused, reason, gpu, ranks)
+	metrics.CountNotCapturable(why)
 	log.WithFields(logrus.Fields{"criuGroup": key, "method": metrics.MethodCRIU, "outcome": metrics.CaptureRefused,
-		"reason": reason, "ranks": ranks, "gpu": gpu, "bundle": c.a.currentBundle(), "error": truncate(why, groupReasonMax)}).Info(captureSummary)
-	c.a.podEvent(leader, true, eventCaptureRefused, "the configuration cannot be captured: %s", truncate(why, groupReasonMax))
+		"reason": reason, "ranks": ranks, "gpu": gpu, "bundle": c.a.currentBundle(), "error": recordText(why)}).Info(captureSummary)
+	c.a.podEvent(leader, true, eventCaptureRefused, "the configuration cannot be captured: %s", recordText(why))
 }
 
 // observeVerify records whether a capture's restored pods served, and the
@@ -233,6 +238,7 @@ func (c *criuAutoRestorer) observeGPUShareFailed(ctx context.Context, pod *corev
 	gpu := c.a.podGPU(ctx, pod)
 	ranks := podRanks(pod)
 	metrics.ObserveCapture(metrics.MethodCRIU, metrics.CaptureGPUShareFailed, "gpushare", gpu, ranks)
+	metrics.CountHarm(metrics.HarmGPUShareFailed)
 	log.WithFields(logrus.Fields{"method": metrics.MethodCRIU, "outcome": metrics.CaptureGPUShareFailed,
 		"ranks": ranks, "gpu": gpu, "bundle": c.a.currentBundle()}).Info(captureSummary)
 }
@@ -245,7 +251,7 @@ func (c *criuAutoRestorer) observeCachedirCapture(ctx context.Context, pod *core
 	fields := logrus.Fields{"method": metrics.MethodCachedir, "ranks": ranks, "gpu": gpu, "seconds": int(d.Seconds())}
 	if err != nil {
 		outcome, reason = metrics.CaptureFailed, metrics.Reason(err.Error())
-		fields["reason"], fields["error"] = reason, truncate(err.Error(), groupReasonMax)
+		fields["reason"], fields["error"] = reason, recordText(err.Error())
 	} else {
 		metrics.ObserveCapturePhase(metrics.MethodCachedir, "rank", gpu, ranks, d)
 		metrics.ObserveCaptureBytes(metrics.MethodCachedir, "cachedir", gpu, bytes)
@@ -265,7 +271,7 @@ func (c *criuAutoRestorer) observeRestore(key string, pod *corev1.Pod, gpu strin
 		"gpu": gpu, "seconds": int(d.Seconds()), "bundle": c.a.currentBundle()}
 	if err != nil {
 		reason = metrics.Reason(err.Error())
-		fields["reason"], fields["error"] = reason, truncate(err.Error(), groupReasonMax)
+		fields["reason"], fields["error"] = reason, recordText(err.Error())
 	}
 	if outcome == metrics.RestoreRestored && d > 0 {
 		metrics.ObserveRestorePhase(metrics.MethodCRIU, "group", gpu, ranks, d)
@@ -276,9 +282,9 @@ func (c *criuAutoRestorer) observeRestore(key string, pod *corev1.Pod, gpu strin
 	case metrics.RestoreRestored:
 		c.a.podEvent(pod, false, eventRestored, "restored %d ranks from their capture in %s", ranks, d.Round(time.Millisecond))
 	case metrics.RestoreFailed:
-		c.a.podEvent(pod, true, eventRestoreFailed, "restore failed: %s", truncate(err.Error(), groupReasonMax))
+		c.a.podEvent(pod, true, eventRestoreFailed, "restore failed: %s", recordText(err.Error()))
 	default:
-		c.a.podEvent(pod, true, eventRestoreFailed, "restore did not run; the pods are replaced to try again: %s", truncate(err.Error(), groupReasonMax))
+		c.a.podEvent(pod, true, eventRestoreFailed, "restore did not run; the pods are replaced to try again: %s", recordText(err.Error()))
 	}
 }
 

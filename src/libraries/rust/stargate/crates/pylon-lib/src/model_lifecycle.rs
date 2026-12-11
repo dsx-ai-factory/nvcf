@@ -135,7 +135,7 @@ pub async fn start_model_lifecycle(
     stats_collector: &StatsCollectorHandle,
     metrics: Option<Arc<PylonMetrics>>,
 ) -> Result<ModelLifecycleHandle, ModelLifecycleError> {
-    let http_client = reqwest::Client::new();
+    let http_client = crate::upstream_url::upstream_http_client();
     Url::parse(&config.upstream_http_base_url).map_err(ModelDiscoveryError::from)?;
     wait_for_upstream_health(&http_client, &config).await?;
     let desired = match &config.source {
@@ -1479,6 +1479,63 @@ mod tests {
         ));
 
         stats.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn startup_health_check_refuses_cross_origin_redirects() {
+        let other = TestHttpServer::spawn(
+            Router::new()
+                .route("/health", get(|| async { "ok" }))
+                .route("/v1/health/ready", get(|| async { "ok" })),
+        )
+        .await;
+        let other_origin = other.as_str().to_string();
+        let upstream =
+            TestHttpServer::spawn(Router::new().fallback(move |uri: axum::http::Uri| {
+                let target = format!("{other_origin}{}", uri.path());
+                async move { axum::response::Redirect::temporary(&target) }
+            }))
+            .await;
+        let stats_config = StatsCollectorConfig::default();
+        let (runtime_state, observations) = PylonRuntimeState::observed(
+            InferenceServerStatus::Active,
+            &[],
+            stats_config.observation_channel_capacity,
+            None,
+        );
+        let stats = start_stats_collector(stats_config, observations, runtime_state.clone());
+
+        let result = start_model_lifecycle(
+            ModelLifecycleConfig {
+                upstream_http_base_url: upstream.as_str().to_string(),
+                source: ModelSource::Static(BTreeSet::from(["model-a".to_string()])),
+                initialization: ModelInitialization::ConfiguredInputTps { input_tps: 123.0 },
+                bringup: BringupConfig {
+                    active_canary_interval: Duration::ZERO,
+                    ..BringupConfig::default()
+                },
+                health_paths: UpstreamHealthPaths::default(),
+                readiness_gate: None,
+                startup_health_wait: Duration::ZERO,
+            },
+            runtime_state.clone(),
+            &stats,
+            None,
+        )
+        .await;
+
+        let Err(error) = result else {
+            panic!("a health check redirected to another origin must not pass");
+        };
+        assert!(matches!(
+            error,
+            ModelLifecycleError::Bringup(BringupError::UnhealthyUpstream)
+        ));
+        assert!(runtime_state.advertised_model_ids().is_empty());
+
+        stats.shutdown().await;
+        upstream.shutdown().await;
+        other.shutdown().await;
     }
 
     #[tokio::test]
