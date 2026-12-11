@@ -380,6 +380,7 @@ struct lmap {
     int app_rel;  /* the app released its handle (the mapping keeps the memory) */
     int ours;     /* re-created by "load" (see struct xdrop): the shim releases h at unmap */
     int fresh;    /* created after the checkpoint: exports as is (see replace_alloc) */
+    int host;     /* created at CU_MEM_LOCATION_TYPE_HOST (see hostcs) */
 };
 /* A local allocation the shim replaced (see replace_alloc): the app's
  * handle stands for the new one. Also a handle value of ours that the app
@@ -427,6 +428,16 @@ VEC(struct lmap, rets);  /* handles from cuMemRetainAllocationHandle */
  * leave the app's reference as it was (see xd_why_not). */
 struct rtn { CUmemGenericAllocationHandle h; int open, unproven; };
 VEC(struct rtn, rtns);
+/* Driver handles of allocations created at CU_MEM_LOCATION_TYPE_HOST. The
+ * driver reports such an allocation as HOST_NUMA node 0, like one created
+ * there: only this record tells "load" which it may create at HOST again
+ * (see xdrop_load_all). w_map copies it into the lmap, which outlives the
+ * app's handle. A mark belongs to the allocation, not to one reference: a
+ * release may drop only a reference the app retained, and references are
+ * not counted (see struct rtn). So it stays until the value is handed out
+ * for a new allocation, and cuMemCreate (w_mem_create) or "load" marks it
+ * anew. */
+VEC(CUmemGenericAllocationHandle, hostcs);
 VEC(struct swap, swaps);
 /* cuMemAlloc backed by cuMem (see "CUDA IPC on cuMem"). */
 struct valloc {
@@ -504,6 +515,7 @@ struct xdrop {
     struct valloc sv;  /* contents, as for a valloc */
     CUmemGenericAllocationHandle nh;  /* "load": the new one */
     int numa;  /* host memory on the NUMA node of the GPU it is copied through (sv.dev): that node, else -1 */
+    int host;  /* the app created it at CU_MEM_LOCATION_TYPE_HOST (lmap.host) */
 };
 VEC(struct xdrop, xdrops);
 static unsigned long long next_id = 1;
@@ -572,6 +584,20 @@ static int find_imp(CUmemGenericAllocationHandle h)
     for (int i = 0; i < n_imps; i++)
         if (!imps[i].app_released && imps[i].app_h == h) return i;
     return -1;
+}
+
+/* Forget driver handle h in hostcs; mark it again when host (mu held). A
+ * freed handle's value is reused, so each creation sets it anew. */
+static void host_mark(CUmemGenericAllocationHandle h, int host)
+{
+    for (int i = n_hostcs - 1; i >= 0; i--) if (hostcs[i] == h) DEL(hostcs, i);
+    if (host) PUSH(hostcs, h);
+}
+
+static int host_marked(CUmemGenericAllocationHandle h)
+{
+    for (int i = 0; i < n_hostcs; i++) if (hostcs[i] == h) return 1;
+    return 0;
 }
 
 /* The live handle for a local allocation handle of the app (mu held). */
@@ -3309,14 +3335,18 @@ static int rt_dump(int fam, void (*each)(const struct rt *, void *), void *arg)
     struct { struct nlmsghdr h; struct rtmsg r; } req = {
         { NLMSG_LENGTH(sizeof(struct rtmsg)), RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, 1, 0 },
         { .rtm_family = (unsigned char)fam } };
-    char buf[16384] __attribute__((aligned(8)));
+    /* On the heap: UCX looks routes up on its threads, whose stack may be
+     * only a few KiB. No room: no routes read (-1), as a failed socket. */
+    enum { RT_BUF = 16384 };
+    char *buf = malloc(RT_BUF);
     struct timeval tv = { 1, 0 };
+    if (!buf) return -1;
     int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE), k = 0, done = 0, intr = 0;
-    if (fd < 0) return -1;
+    if (fd < 0) { free(buf); return -1; }
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     if (send(fd, &req, req.h.nlmsg_len, 0) != (ssize_t)req.h.nlmsg_len) done = 1, k = -1;
     while (!done) {
-        ssize_t got = recv(fd, buf, sizeof(buf), 0);
+        ssize_t got = recv(fd, buf, RT_BUF, 0);
         int left = (int)got;
         if (got <= 0) { k = -1; break; }
         for (struct nlmsghdr *h = (struct nlmsghdr *)buf; NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
@@ -3341,6 +3371,7 @@ static int rt_dump(int fam, void (*each)(const struct rt *, void *), void *arg)
         }
     }
     close(fd);
+    free(buf);
     return k >= 0 && intr ? RT_DUMP_INTR : k;
 }
 
@@ -3634,7 +3665,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
              * says. */
             int rel = 0;
             for (int j = 0; j < n_lmaps; j++) if (lmaps[j].h == h) rel |= lmaps[j].app_rel;
-            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off, .app_rel = rel }));
+            PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off, .app_rel = rel, .host = host_marked(h) }));
             rtn_moved(h);
             for (int j = 0; j < n_exps; j++) if (exps[j].h == h && !exps[j].id) { exps[j].id = xreg_id(va, 0); exps[j].h = 0; }
             for (int j = 0; j < n_fexps; j++) if (fexps[j].h == h && !fexps[j].id) { fexps[j].id = xreg_id(va, 0); fexps[j].h = 0; }
@@ -3711,6 +3742,8 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
     for (int j = n_fexps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
+    /* The HOST mark stays (see hostcs): this may be one of several
+     * references (cuMemRetainAllocationHandle), and they are not counted. */
     CUresult r = REAL(r_release, "cuMemRelease")(h);
     pthread_mutex_unlock(&mu);
     return r;
@@ -4358,6 +4391,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         x.size = l->size;
         x.old = l->h;
         x.app_rel = l->app_rel;  /* shared memory is saved with an open retain, never an unproven one */
+        x.host = l->host;
         CUmemGenericAllocationHandle rh;  /* the app's handle may be released */
         if ((r = CU(cuMemRetainAllocationHandle, &rh, (void *)(uintptr_t)l->va)) != CUDA_SUCCESS) break;
         r = CU(cuMemGetAllocationPropertiesFromHandle, &x.prop, rh);
@@ -4406,6 +4440,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         if (dev < 0) { r = CUDA_ERROR_INVALID_CONTEXT; break; }
         r = valloc_save(&x.sv);
         pop_ctx(dev);
+        if (x.sv.dropped && x.sv.h) host_mark(x.sv.h, 0);  /* released: x.host keeps it */
         if (r != CUDA_SUCCESS && !x.sv.dropped) break;
         PUSH(xdrops, x);  /* dropped, also when its handle's release failed: "load" maps it again */
         (*nx)++;
@@ -4451,6 +4486,23 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             p.requestedHandleTypes &= ~CU_MEM_HANDLE_TYPE_FABRIC;  /* see "IMEX channel" */
             r = REAL(r_mem_create, "cuMemCreate")(&nh, x->size, &p, 0);
         }
+        if (r == CUDA_ERROR_INVALID_VALUE && p.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA && x->host) {
+            /* The driver reports an allocation created at
+             * CU_MEM_LOCATION_TYPE_HOST as HOST_NUMA (node 0 on 610), and
+             * those properties create nothing: create it at HOST again.
+             * Only such a one: one created at HOST_NUMA node N is created
+             * there or not at all (the error names the node), never moved
+             * to another node silently. */
+            CUmemAllocationProp hp = p;
+            hp.location.type = CU_MEM_LOCATION_TYPE_HOST;
+            hp.location.id = 0;
+            if ((r = REAL(r_mem_create, "cuMemCreate")(&nh, x->size, &hp, 0)) == CUDA_SUCCESS) {
+                logf_("shared host allocation %#llx+%zu: HOST_NUMA node %d does not create it; created at HOST",
+                      (unsigned long long)x->va, x->size, p.location.id);
+                x->prop = p = hp;
+                x->numa = -1;
+            }
+        }
         if (r == CUDA_SUCCESS) rtn_new(nh);
         int mapped = 0;
         if (r == CUDA_SUCCESS && (step = "cuMemMap", r = REAL(r_map, "cuMemMap")(x->va, x->size, 0, nh, 0)) == CUDA_SUCCESS) {
@@ -4487,11 +4539,15 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
             for (int a = 0, o = 0; a < x->na && o < (int)sizeof(accs) - 12; a++)
                 o += snprintf(accs + o, sizeof(accs) - o, "%s%d:%d/%d", a ? "," : "", (int)x->acc[a].location.type,
                               x->acc[a].location.id, (int)x->acc[a].flags);
-            snprintf(reply, n, "err load shared allocation %#llx+%zu (%s on device %d, handle types %#x, access [%s]): %s",
-                     (unsigned long long)x->va, x->size, step, p.location.id, (unsigned)p.requestedHandleTypes, accs, errstr(r));
+            snprintf(reply, n, "err load shared allocation %#llx+%zu (%s on %s %d, handle types %#x, access [%s]): %s",
+                     (unsigned long long)x->va, x->size, step,
+                     p.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA ? "host NUMA node"
+                     : p.location.type == CU_MEM_LOCATION_TYPE_HOST ? "host" : "device",
+                     p.location.id, (unsigned)p.requestedHandleTypes, accs, errstr(r));
             break;
         }
         x->nh = nh;
+        host_mark(nh, x->host);  /* a remap of it is still one created at HOST */
         for (int l = 0; l < n_lmaps; l++)  /* by VA: unambiguous */
             if (lmaps[l].va == x->va && lmaps[l].size == x->size) {
                 lmaps[l].h = nh;
@@ -4719,6 +4775,7 @@ static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const C
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
     rtn_new(*h);
+    host_mark(*h, p->location.type == CU_MEM_LOCATION_TYPE_HOST);
     CUmemGenericAllocationHandle v = app_value(*h);
     if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
     *h = v;

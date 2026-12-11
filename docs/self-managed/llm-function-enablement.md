@@ -81,11 +81,18 @@ the removal order and its exceptions, refer to
 [Instance removal](../overview/helm-functions.md#instance-removal).
 
 A new worker registers with `llm-request-router` at a fixed 100 input tokens
-per second. To start it at a measured rate instead, set
-`PYLON_DO_CALIBRATION: "true"` in `agent.functionEnvOverrides` of the
-`nvca-operator` chart values. `pylon` then measures each model's input rate
-before it registers. Older `pylon` versions ignore this variable and start at
-100. A model whose calibration fails starts at 100 and logs a warning.
+per second. With calibration on, `pylon` first measures each model's input
+rate. A model whose calibration fails starts at 100 and logs a warning. `pylon`
+before 0.31.0 ignores the setting.
+
+To choose for one function, set `llmInvocationConfig.inputRateCalibration` to
+`{"enabled": true}` or `{"enabled": false}` in the function API. The value
+applies to all versions and to instances requested after the change. A request
+that sends `llmInvocationConfig` without `inputRateCalibration` clears it. To
+choose for all LLM functions on a cluster, set `PYLON_DO_CALIBRATION` in
+`agent.functionEnvOverrides` of the `nvca-operator` chart values. The cluster
+value wins.
+
 The measurement adds about 5 to 15 seconds per model name to worker startup,
 and the warm-up below adds more on a new engine. Unless `PYLON_READINESS_GATE`
 is on, the worker pod can be Ready during that time. If the function has no
