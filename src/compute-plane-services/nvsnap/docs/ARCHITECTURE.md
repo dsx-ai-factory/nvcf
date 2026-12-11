@@ -107,41 +107,6 @@ value `agent.captureMethod`; the chart passes it to the agent as
   cachedir capture watcher and no election (`internal/webhook/model_volume.go`
   `criuModelEnvPatches`; `internal/agent/criu_auto_restore.go` `criuIsDefault`
   gates the rest). The model volume, when enabled, still shares the model.
-  The exception is a pod that falls back (`nvsnap.io/fallback-reason`): a
-  configuration CRIU gave up on (v1 reasons), and a GPU pod namespace
-  capture admits cold although its function version has a record
-  (`ns-cold`). It gets the cachedir decoration, its rank's capture and a
-  seed (`internal/webhook/criu_fallback.go` `criuFallback`,
-  `internal/webhook/cachedir.go` `fallbackCacheDirPatches`,
-  `internal/agent/criu_fallback.go` `captureFallbackRank`). An `ns-cold`
-  pod gets only the pure compile-cache variables (`nsColdEnv`:
-  `TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, `VLLM_CACHE_ROOT`,
-  `CUDA_CACHE_PATH`), each only at the subtree its capture holds, never `HOME`, `HF_HOME`, `NIM_CACHE_PATH` or another
-  model or data path, which the webhook cannot see in the image's ENV; a
-  name the pod sets itself is not added. Its capture holds only the
-  matching subtrees (`nsColdAllowed`), at most `nsColdMaxBytes` (16 GiB, a
-  placeholder until measured) per rank, and records a generation
-  (`gen.<n>` in the record and in the manifest). The pod waits for that
-  generation's marker (`ready-<gen>`), which the agent writes only once the
-  node's copy is that generation: any other copy, or one in v1's format, is
-  emptied and fetched again (`readyCachedirGen`); a request for a
-  generation the record no longer names changes nothing. A fetched tree
-  must hold exactly what its manifest lists, each file matching the
-  manifest's sha256 and each entry with a recorded owner and mode; a
-  source (peer, rails, shared tier) whose copy does not is skipped and the
-  next one tried, and the node advertises itself only once its copy
-  verifies (`internal/agent/cascade_fetch.go` `withFetchCheck`). A capture
-  with no compile cache yet is not published (the rank stays open). The
-  seed reads the manifest once, copies into a staging directory in the
-  pod's cachedir, checks every file's sha256 against that manifest and
-  the `ready-<gen>` marker after the copy, and only then moves the tree
-  into place with the manifest's links; otherwise the cachedir is left
-  empty and the engine starts cold. Where the init is retried (restart
-  policy not `Never`, `--fail-once`) the helper first exits non-zero,
-  once: the retry finds the failure recorded and the engine starts cold
-  (`cmd/nvsnap-helper` `seedGeneration`). Freeing a rank for disk is recorded (`freeing`),
-  and a crash part way is finished on the agent's next reap
-  (`internal/agent/record_retire.go` `recoverNSColdFreeing`).
 
 | Condition | What runs | Enforcing code |
 |---|---|---|

@@ -74,7 +74,6 @@ where the files column says.
 | `nvsnap.io/election-id` | `ElectionIDAnnotation` (internal/election/election.go) | On the leader pod is the id the webhook minted at admission and used as the Lease holder. |
 | `nvsnap.io/exclude` | `ExcludeLabel` (internal/nscapture/config.go) | Is the label a pod opts out of namespace capture with. |
 | `nvsnap.io/fallback-capture` | `FallbackCaptureAnnotation` (internal/webhook/criu_fallback.go) | Names the cachedir capture a fallback pod is seeded from; the agent on its node fetches it. |
-| `nvsnap.io/fallback-generation` | `FallbackGenerationAnnotation` (internal/webhook/criu_fallback.go) | Names, on a FallbackNSCold pod seeded from a capture, the generation of the capture it waits for. |
 | `nvsnap.io/fallback-reason` | `FallbackReasonAnnotation` (internal/webhook/criu_fallback.go) | Is the group record state that made the pod fall back; the agent captures the cachedir of a pod that carries it. |
 | `nvsnap.io/feeds` | `feedsAnnotation` (internal/agent/model_cache_flight.go) | FeedsAnnotation, on the Lease, maps each streaming pod's identity to the identity it streams from, so no source feeds more than maxFeeds. |
 | `nvsnap.io/function-id` | `LabelFunction` (internal/fnstatus/fnstatus.go) |  |

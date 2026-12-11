@@ -210,7 +210,8 @@ func TestSeed_Links(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(to, "model", "snapshots", "w")); err != nil || string(b) != "weights" {
 		t.Errorf("link: %q %v", b, err)
 	}
-	if err := makeLinks(map[string]string{"../../out": "/etc"}, to); err == nil {
+	_ = os.WriteFile(man, []byte(`{"links":{"../../out":"/etc"}}`), 0o644)
+	if err := makeLinks(man, to); err == nil {
 		t.Error("a link outside the cachedir was made")
 	}
 }

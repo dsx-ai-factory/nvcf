@@ -110,10 +110,7 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 | `gpu_xid`, `resume_stalled` | nvsnap | a leave-running capture broke its workload (in the error and log only, not in the capture outcomes) |
 
 `fallback` and `cold` admissions carry their reason: the configuration's state (`failed`, `restore-failed`,
-`gpushare-failed`), `driver`, `ns-cold` (a GPU pod of a namespace-captured function admitted cold
-although its function version has a record, a capture or a structural refusal: `internal/webhook/ns_capture.go`
-`nsRecord`; the label says the pod got the cachedir fallback, not that a capture exists, `internal/webhook/mutate.go`
-`Mutate`), `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
+`gpushare-failed`), `driver`, `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
 `config-changed`, `prepare-failed`, `model-unavailable`.
 
 **Health series start at zero.** `nvsnap_harm_events_total`, `nvsnap_not_capturable_total` and

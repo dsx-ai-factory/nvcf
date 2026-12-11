@@ -16,25 +16,19 @@ package agent
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"github.com/sirupsen/logrus"
-	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -74,26 +68,6 @@ const (
 	cachedirRecordPrefix = "nvsnap-cachedir-"
 	cachedirCapturing    = "capturing"
 	cachedirComplete     = "complete"
-	// cachedirOversize is a rank whose capture would pass nsColdMaxBytes:
-	// nothing is copied, and the rank is not tried again while the record
-	// stays.
-	cachedirOversize = "oversize"
-	// cachedirOwnerPrefix names, on a cachedir record, who claimed a
-	// rank (owner.<n>): cachedirOwnerNSCold for the cachedir of a GPU pod
-	// namespace capture admitted cold, which no group record backs; none
-	// for a v1 fallback. Per rank: ranks of one key may be captured under
-	// either. The reaper keeps a record with a young cold namespace rank
-	// for idleRecordAge (retirableCachedirCaptures).
-	cachedirOwnerPrefix = "owner."
-	// cachedirGenPrefix names a complete FallbackNSCold rank's generation
-	// (gen.<n>), also in its manifest: a node's copy seeds a pod only when
-	// it is the generation the record names, and the pod waits for that
-	// generation's marker (webhook.FallbackReadyGenFile).
-	cachedirGenPrefix = "gen."
-	// cachedirFreeing is a rank whose node is removing its capture for
-	// disk (freeNSColdCaptures): never offered, claimed only once stale.
-	cachedirFreeing     = "freeing"
-	cachedirOwnerNSCold = webhook.FallbackNSCold
 	// cachedirCaptureStale is how long a rank may be capturing before
 	// another pod of it may take it over.
 	cachedirCaptureStale = 30 * time.Minute
@@ -112,135 +86,9 @@ var (
 	cachedirWarmup   = 60 * time.Second
 	cachedirSettle   = 20 * time.Second
 	cachedirPodsRoot = "/host/var/lib/kubelet/pods"
-	// nsColdMaxBytes bounds what one rank's FallbackNSCold capture may
-	// write, checked before the claim and again while copying. Fixed, not
-	// a setting: 16 GiB is a placeholder until the gate measures real
-	// compile-cache sizes.
-	nsColdMaxBytes int64 = 16 << 30
 )
 
 func cachedirRecordName(key string) string { return cachedirRecordPrefix + key }
-
-// errCachedirOversize is a FallbackNSCold capture past nsColdMaxBytes.
-var errCachedirOversize = errors.New("the cachedir is larger than a cold namespace's capture may be")
-
-// cachedirLimits are what a capture leaves out and may write. The zero
-// value is the v1 capture: the whole cachedir, with no cap.
-type cachedirLimits struct {
-	// nsCold is a FallbackNSCold capture: it holds the compile caches
-	// only (nsColdAllowed), with every entry's owner and mode.
-	nsCold bool
-	// maxBytes caps the bytes copied; 0 for no cap.
-	maxBytes int64
-	// gen is a FallbackNSCold capture's generation, written in its
-	// manifest.
-	gen string
-}
-
-// nsColdAllowed are the subtrees of a cachedir, relative to its root, a
-// FallbackNSCold capture holds: the compile caches the default template
-// points a cold namespace pod at (webhook nsColdEnv:
-// TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR, VLLM_CACHE_ROOT,
-// CUDA_CACHE_PATH). Nothing else: a capture seeds pods of other
-// namespaces running the same function version, so dotfiles and
-// credentials (.netrc, .ssh, the Hugging Face token), the model and the
-// Hugging Face cache stay out. Such a pod keeps its own HOME, so the
-// caches engines keep under HOME (DeepGEMM, FlashInfer) are not in the
-// cachedir. A template that moves a cache elsewhere captures less, never
-// more.
-var nsColdAllowed = []string{
-	"cache/torchinductor",
-	"cache/.triton/cache",
-	"cache/.cache/vllm",
-	"cache/.nv/ComputeCache",
-}
-
-// nsColdAllows reports whether a cold namespace capture holds rel, a
-// slash path relative to the cachedir: anything in an nsColdAllowed
-// subtree, and, when dir, a directory on the way to one (the cachedir
-// itself included), without its other contents.
-func nsColdAllows(rel string, dir bool) bool {
-	rel = path.Clean(rel)
-	if rel == "." {
-		return dir
-	}
-	for _, p := range nsColdAllowed {
-		if rel == p || strings.HasPrefix(rel, p+"/") || (dir && strings.HasPrefix(p, rel+"/")) {
-			return true
-		}
-	}
-	return false
-}
-
-// cachedirLimitsFor are the limits of a capture of pod's rank: a
-// FallbackNSCold pod's holds the compile caches only and is capped; v1's
-// are none.
-func cachedirLimitsFor(pod *corev1.Pod) cachedirLimits {
-	if pod.Annotations[webhook.FallbackReasonAnnotation] != webhook.FallbackNSCold {
-		return cachedirLimits{}
-	}
-	return cachedirLimits{nsCold: true, maxBytes: nsColdMaxBytes}
-}
-
-// cachedirRankCapture returns the complete cachedir capture of rank
-// ordinal of the configuration whose group record key is key, and the
-// bytes it recorded; "" when the rank has none. One read: the record.
-func (a *Agent) cachedirRankCapture(ctx context.Context, key string, ordinal int) (id string, bytes int64, err error) {
-	r, err := a.cachedirRank(ctx, key, ordinal)
-	return r.id, r.bytes, err
-}
-
-// cachedirRankInfo is what a record says of one rank.
-type cachedirRankInfo struct {
-	id    string // the complete capture; "" for none
-	bytes int64
-	owner string // cachedirOwnerPrefix
-	gen   string // cachedirGenPrefix
-}
-
-// cachedirRank is cachedirRankCapture with the rank's owner and
-// generation.
-func (a *Agent) cachedirRank(ctx context.Context, key string, ordinal int) (cachedirRankInfo, error) {
-	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if err != nil {
-		return cachedirRankInfo{}, err
-	}
-	n := strconv.Itoa(ordinal)
-	r := cachedirRankInfo{owner: rec.Data[cachedirOwnerPrefix+n], gen: rec.Data[cachedirGenPrefix+n]}
-	if rec.Data["rank."+n] != cachedirComplete {
-		return r, nil
-	}
-	r.bytes, _ = strconv.ParseInt(rec.Data["bytes."+n], 10, 64)
-	r.id = webhook.FallbackCaptureID(key, ordinal)
-	return r, nil
-}
-
-// cachedirSeedFor is the webhook's seed lookup for a GPU pod namespace
-// capture admitted cold (webhook.Mutator.CachedirSeed): the complete
-// capture of the pod's rank under its configuration's key, and its bytes.
-// ok is false when the namespace's scope cannot be read, so the pod is
-// admitted plainly; a record that cannot be read gives no capture, so the
-// pod gets the cachedir without a seed. Only a capture made under the
-// cold namespace rules seeds, with the generation it recorded: one a v1
-// fallback of the same key made holds the whole cachedir, model included,
-// one past nsColdMaxBytes would outlast the seed's deadline, and one with
-// no generation could not be told from an earlier one on a node.
-func (a *Agent) cachedirSeedFor(ctx context.Context, ns, uri string, ordinal int) (webhook.CachedirSeed, bool) {
-	scope, err := a.criuGroupScope(ctx, ns)
-	if err != nil {
-		a.log.WithError(err).WithField("namespace", ns).Warn("CRIU fallback: cannot read the namespace's scope; the cold pod gets no cachedir")
-		return webhook.CachedirSeed{}, false
-	}
-	key := criuGroupKeyDriver(uri, scope, a.keyDriver(ctx))
-	r, err := a.cachedirRank(ctx, key, ordinal)
-	if err != nil && !apierrors.IsNotFound(err) {
-		a.log.WithError(err).WithField("criuGroup", key).Warn("CRIU fallback: cannot read the cachedir record; the cold pod is not seeded")
-	}
-	if r.id == "" || r.owner != cachedirOwnerNSCold || r.bytes > nsColdMaxBytes || !webhook.ValidFallbackGen(r.gen) {
-		return webhook.CachedirSeed{}, true
-	}
-	return webhook.CachedirSeed{Capture: r.id, Bytes: r.bytes, Gen: r.gen}, true
-}
 
 // criuFallbackReason is the reason a configuration falls back, from its
 // group record, for an agent of node bundle version bundle; "" when it
@@ -309,8 +157,9 @@ func (a *Agent) criuFallbackFor(ctx context.Context, ns, uri string, ordinal int
 		return webhook.CRIUFallback{}, false
 	}
 	fb := webhook.CRIUFallback{Reason: reason}
-	if id, _, err := a.cachedirRankCapture(ctx, key, ordinal); err == nil {
-		fb.Capture = id
+	rec, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+	if err == nil && rec.Data["rank."+strconv.Itoa(ordinal)] == cachedirComplete {
+		fb.Capture = webhook.FallbackCaptureID(key, ordinal)
 	}
 	return fb, true
 }
@@ -787,53 +636,26 @@ type cachedirManifest struct {
 	Files []cachedirFile    `json:"files"`
 	Dirs  []string          `json:"dirs,omitempty"`
 	Links map[string]string `json:"links,omitempty"`
-	// Modes are the owner and mode of every entry of a FallbackNSCold
-	// capture, "." included: a fetch applies them, so the seed copies
-	// them as the engine left them (--keep-owners).
-	Modes map[string]cachedirMode `json:"modes,omitempty"`
-	// Gen is a FallbackNSCold capture's generation, also recorded on its
-	// rank (gen.<n>): a node's copy seeds only the generation the record
-	// names.
-	Gen   string    `json:"gen,omitempty"`
-	Bytes int64     `json:"bytes"`
-	Node  string    `json:"node,omitempty"`
-	At    time.Time `json:"capturedAt"`
-}
-
-// cachedirMode is an entry's owner and full mode in the pod's cachedir.
-type cachedirMode struct {
-	Mode uint32 `json:"mode"`
-	UID  int    `json:"uid"`
-	GID  int    `json:"gid"`
+	Bytes int64             `json:"bytes"`
+	Node  string            `json:"node,omitempty"`
+	At    time.Time         `json:"capturedAt"`
 }
 
 type cachedirFile struct {
 	Path string `json:"path"`
 	Size int64  `json:"size"`
-	// Sha256 is the content's, hex: a cold namespace capture's copy is
-	// checked against it, byte for byte, before it is marked ready or
-	// seeded (the seed helper checks it too).
-	Sha256 string `json:"sha256,omitempty"`
 }
 
 // claimCachedirRank makes this node the capturer of rank ordinal of key's
 // cachedir: it creates the record or takes the rank over when nobody
 // captured it or its capture went stale. False when another node holds or
-// completed it, or the rank is oversize. A non-empty owner is written on
-// the rank (cachedirOwnerPrefix); a v1 claim clears it.
-func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time, owner string) (bool, error) {
+// completed it.
+func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
 	claim := func(d map[string]string) {
 		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
 		delete(d, "bytes."+n)
-		delete(d, cachedirGenPrefix+n)
-		delete(d, "freeingAt."+n)
-		if owner != "" {
-			d[cachedirOwnerPrefix+n] = owner
-		} else {
-			delete(d, cachedirOwnerPrefix+n)
-		}
 	}
 	d := map[string]string{}
 	claim(d)
@@ -855,16 +677,11 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 		rec.Data = map[string]string{}
 	}
 	switch rec.Data["rank."+n] {
-	case cachedirComplete, cachedirOversize:
+	case cachedirComplete:
 		return false, nil
 	case cachedirCapturing:
 		started, err := time.Parse(time.RFC3339, rec.Data["startedAt."+n])
 		if err == nil && now.Sub(started) < cachedirCaptureStale {
-			return false, nil
-		}
-	case cachedirFreeing:
-		at, err := time.Parse(time.RFC3339, rec.Data["freeingAt."+n])
-		if err == nil && now.Sub(at) < cachedirCaptureStale {
 			return false, nil
 		}
 	}
@@ -880,17 +697,8 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 }
 
 // endCachedirRank records the end of this node's capture of rank ordinal:
-// end is cachedirComplete or cachedirOversize, with its bytes, or "" to
-// release the rank for another pod to capture. An oversize rank keeps its
-// node and start, so the record is kept (retirableCachedirCaptures) and
-// the rank is not tried again while it is.
-func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, end string) error {
-	return c.endCachedirRankGen(ctx, key, ordinal, bytes, end, "")
-}
-
-// endCachedirRankGen is endCachedirRank recording the capture's
-// generation (cachedirGenPrefix) with a complete end.
-func (c *criuAutoRestorer) endCachedirRankGen(ctx context.Context, key string, ordinal int, bytes int64, end, gen string) error {
+// complete with its bytes, or released for another pod to capture.
+func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, ok bool) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -901,17 +709,12 @@ func (c *criuAutoRestorer) endCachedirRankGen(ctx context.Context, key string, o
 		if rec.Data["rank."+n] != cachedirCapturing || rec.Data["node."+n] != c.a.config.NodeName {
 			return nil // taken over
 		}
-		if end != "" {
-			rec.Data["rank."+n], rec.Data["bytes."+n] = end, strconv.FormatInt(bytes, 10)
-			if gen != "" {
-				rec.Data[cachedirGenPrefix+n] = gen
-			}
+		if ok {
+			rec.Data["rank."+n], rec.Data["bytes."+n] = cachedirComplete, strconv.FormatInt(bytes, 10)
 		} else {
 			delete(rec.Data, "rank."+n)
 			delete(rec.Data, "node."+n)
 			delete(rec.Data, "startedAt."+n)
-			delete(rec.Data, cachedirOwnerPrefix+n)
-			delete(rec.Data, cachedirGenPrefix+n)
 		}
 		_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
 		return err
@@ -978,8 +781,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}
-	lim := cachedirLimitsFor(pod)
-	before, _, err := treeSignatureOf(src, lim)
+	before, err := treeSignature(src)
 	if err != nil {
 		return true, err
 	}
@@ -988,58 +790,23 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	case <-ctx.Done():
 		return false, ctx.Err()
 	}
-	after, size, err := treeSignatureOf(src, lim)
-	if err != nil || after != before {
+	if after, err := treeSignature(src); err != nil || after != before {
 		log.Info("CRIU fallback: the cachedir is still changing; capturing on a later event")
 		return true, err
 	}
-	owner := ""
-	if lim.nsCold {
-		owner = cachedirOwnerNSCold
-	}
-	id := webhook.FallbackCaptureID(key, ordinal)
-	// Claim to record under the capture's lock: a pod's readyCachedirGen
-	// or a disk freeing of this capture cannot interleave with a new
-	// generation's write and publication.
-	defer lockCachedirCapture(id)()
-	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now(), owner)
+	ok, err := c.claimCachedirRank(ctx, key, ordinal, time.Now())
 	if err != nil || !ok {
 		return false, err
 	}
-	if lim.maxBytes > 0 && size > lim.maxBytes {
-		// Checked before anything is copied: the rank ends oversize.
-		log.WithFields(logrus.Fields{"bytes": size, "max": lim.maxBytes}).Warn("CRIU fallback: the cachedir is larger than a cold namespace's capture may be; not capturing the rank")
-		return false, c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, size, cachedirOversize)
-	}
-	if lim.nsCold {
-		if lim.gen, err = newCachedirGen(); err != nil {
-			_ = c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "")
-			return false, err
-		}
-	}
+	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
-	man, err := c.a.writeCachedirCapture(src, id, lim)
-	if errors.Is(err, errCachedirOversize) {
-		log.WithFields(logrus.Fields{"bytes": man.Bytes, "max": lim.maxBytes}).Warn("CRIU fallback: the cachedir grew past a cold namespace's cap while copied; not capturing the rank")
-		return false, c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, cachedirOversize)
-	}
-	if err == nil && lim.nsCold && len(man.Files) == 0 {
-		// Nothing compiled yet (an engine may compile on its first
-		// request): an empty generation would be every later pod's seed.
-		// The rank stays open for a later pod.
-		log.Info("CRIU fallback: the cold namespace cachedir has no compile cache yet; capturing on a later pod")
-		rmErr := os.RemoveAll(filepath.Join(c.a.config.CheckpointDir, id))
-		return false, errors.Join(rmErr, c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, ""))
-	}
+	man, err := c.a.writeCachedirCapture(src, id)
 	if err == nil {
 		err = c.a.markCachedirReady(id)
 	}
-	if err == nil && lim.gen != "" {
-		err = c.a.markCachedirReadyGen(id, lim.gen)
-	}
 	if err != nil {
 		c.observeCachedirCapture(ctx, pod, 0, err, time.Since(start), log)
-		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, ""); endErr != nil {
+		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, false); endErr != nil {
 			log.WithError(endErr).Warn("CRIU fallback: cannot release the rank")
 		}
 		return false, err
@@ -1053,7 +820,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		}
 		cancel()
 	}
-	if err := c.endCachedirRankGen(context.WithoutCancel(ctx), key, ordinal, man.Bytes, cachedirComplete, lim.gen); err != nil {
+	if err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, true); err != nil {
 		return false, fmt.Errorf("record the rank complete: %w", err)
 	}
 	log.WithFields(logrus.Fields{"capture": id, "bytes": man.Bytes, "files": len(man.Files), "elapsed": time.Since(start).Round(time.Millisecond)}).
@@ -1065,38 +832,14 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 // treeSignature summarizes a tree for the settle check: its entries, bytes
 // and latest modification.
 func treeSignature(root string) (string, error) {
-	s, _, err := treeSignatureOf(root, cachedirLimits{})
-	return s, err
-}
-
-// treeSignatureOf is treeSignature of what a capture under lim reads, with
-// its bytes.
-func treeSignatureOf(root string, lim cachedirLimits) (sig string, size int64, err error) {
 	var files, bytes, latest int64
-	err = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		// A missing or unreadable root is an error, whatever the filter.
-		if p == root && err != nil {
-			return err
-		}
-		if lim.nsCold {
-			if rel, rerr := filepath.Rel(root, p); rerr == nil && !nsColdAllows(filepath.ToSlash(rel), d != nil && d.IsDir()) {
-				if d != nil && d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-		}
+	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		info, err := d.Info()
 		if err != nil {
 			return err
-		}
-		// A cold namespace capture skips a file of several hard links;
-		// it counts neither toward the cap nor the signature.
-		if lim.nsCold && info.Mode().IsRegular() && multiplyLinked(info) {
-			return nil
 		}
 		files++
 		if info.Mode().IsRegular() {
@@ -1107,7 +850,7 @@ func treeSignatureOf(root string, lim cachedirLimits) (sig string, size int64, e
 		}
 		return nil
 	})
-	return fmt.Sprintf("%d/%d/%d", files, bytes, latest), bytes, err
+	return fmt.Sprintf("%d/%d/%d", files, bytes, latest), err
 }
 
 // writeCachedirCapture copies the cachedir at src into capture id under
@@ -1117,20 +860,9 @@ func treeSignatureOf(root string, lim cachedirLimits) (sig string, size int64, e
 // path resolves outside it. Its symbolic links are recorded in the
 // manifest only, never made in the checkpoint directory, which the peers
 // serve; the seed makes them in the pod's own cachedir.
-//
-// The ready marker goes first: a seed on this node then waits for the
-// rewrite rather than copy a torn tree. Under lim, the model is left out
-// and a copy past the cap stops, removes the capture and returns
-// errCachedirOversize with the bytes it reached.
-//
-// A FallbackNSCold capture (lim.nsCold) holds the nsColdAllowed subtrees
-// only, and records every entry's owner and mode in the manifest.
-func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cachedirManifest, error) {
+func (a *Agent) writeCachedirCapture(src, id string) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
-	if err := a.removeCachedirMarkers(id); err != nil {
-		return cachedirManifest{}, fmt.Errorf("remove the ready markers before the rewrite: %w", err)
-	}
 	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
 	if err := os.RemoveAll(tree); err != nil {
 		return cachedirManifest{}, err
@@ -1141,19 +873,7 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 	}
 	defer func() { _ = root.Close() }()
 	man := cachedirManifest{Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
-	if lim.nsCold {
-		man.Modes, man.Gen = map[string]cachedirMode{}, lim.gen
-	}
-	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
-		if rel == "." && walkErr != nil {
-			return walkErr
-		}
-		if lim.nsCold && !nsColdAllows(rel, d != nil && d.IsDir()) {
-			if d != nil && d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
+	err = fs.WalkDir(root.FS(), ".", func(rel string, _ fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -1178,61 +898,21 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 			man.Links[rel] = target
 			return nil
 		case info.Mode().IsRegular():
-			if cachedirBeforeCopy != nil {
-				cachedirBeforeCopy(rel)
-			}
-			if lim.nsCold && multiplyLinked(info) {
-				return nil // skipped (copyConfinedFile): not counted either
-			}
-			limit := int64(-1)
-			if lim.maxBytes > 0 {
-				if man.Bytes+info.Size() > lim.maxBytes {
-					man.Bytes += info.Size()
-					return errCachedirOversize
-				}
-				limit = lim.maxBytes - man.Bytes
-			}
-			n, opened, err := copyConfinedFile(root, rel, dst, limit, lim.nsCold)
-			if errors.Is(err, errCachedirOversize) {
-				man.Bytes += n
-				return err
-			}
+			n, err := copyConfinedFile(root, rel, dst, info)
 			if err != nil {
 				return err
 			}
 			if n < 0 {
 				return nil // no longer a regular file
 			}
-			f := cachedirFile{Path: rel, Size: n}
-			if lim.nsCold { // v1 checks sizes: no second pass over a model
-				if f.Sha256, err = fileSha256(dst); err != nil {
-					return err
-				}
-			}
-			man.Files = append(man.Files, f)
+			man.Files = append(man.Files, cachedirFile{Path: rel, Size: n})
 			man.Bytes += n
-			// The owner and mode of the file the bytes came from, not of
-			// the one the walk saw: it may have been replaced since.
-			info = opened
 		default:
 			return nil // sockets, fifos: nothing an engine reads back
 		}
 		keepOwner(dst, info)
-		if man.Modes != nil {
-			if st, ok := info.Sys().(*syscall.Stat_t); ok {
-				man.Modes[rel] = cachedirMode{Mode: st.Mode & 0o7777, UID: int(st.Uid), GID: int(st.Gid)}
-				// The full mode, setgid and sticky included, as a fetch
-				// gives it (keepOwner keeps the permission bits only).
-				_ = syscall.Chmod(dst, st.Mode&0o7777)
-			}
-		}
 		return nil
 	})
-	if errors.Is(err, errCachedirOversize) {
-		_ = os.RemoveAll(dir)
-		_ = os.RemoveAll(a.cachedirReadyDir(id))
-		return cachedirManifest{Bytes: man.Bytes}, err
-	}
 	if err != nil {
 		return cachedirManifest{}, err
 	}
@@ -1247,94 +927,27 @@ func (a *Agent) writeCachedirCapture(src, id string, lim cachedirLimits) (cached
 	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
 }
 
-// cachedirBeforeCopy, when set, is called with each regular file's path
-// between the walk's lstat and its copy. For tests.
-var cachedirBeforeCopy func(rel string)
-
 // copyConfinedFile copies rel, opened through root without blocking on
 // anything but a regular file, to dst; it returns the bytes copied, -1
-// when rel is no longer a regular file. With limit >= 0, a file that grew
-// past limit bytes stops the copy with errCachedirOversize.
-//
-// With noLinks (a FallbackNSCold capture) no part of rel may be a
-// symbolic link when it is opened (openat2 RESOLVE_NO_SYMLINKS, so a link
-// swapped in after the walk read the entry fails the copy), and a file
-// with more than one hard link is skipped (-1): either could put HOME's
-// credentials under an allowlisted name.
-func copyConfinedFile(root *os.Root, rel, dst string, limit int64, noLinks bool) (n int64, opened os.FileInfo, err error) {
-	var in *os.File
-	if noLinks {
-		in, err = openNoLinks(root.Name(), rel)
-	} else {
-		in, err = root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
-	}
+// when rel is no longer a regular file.
+func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, error) {
+	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
-		return 0, nil, err
+		return 0, err
 	}
 	defer func() { _ = in.Close() }()
-	st, serr := in.Stat()
-	if serr != nil || !st.Mode().IsRegular() {
-		return -1, nil, serr
+	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() {
+		return -1, err
 	}
-	if noLinks && multiplyLinked(st) {
-		return -1, nil, nil
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	if err != nil {
+		return 0, err
 	}
-	out, oerr := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, st.Mode().Perm())
-	if oerr != nil {
-		return 0, nil, oerr
-	}
-	var r io.Reader = in
-	if limit >= 0 {
-		r = io.LimitReader(in, limit+1)
-	}
-	n, err = io.Copy(out, r)
+	n, err := io.Copy(out, in)
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil && limit >= 0 && n > limit {
-		err = errCachedirOversize
-	}
-	return n, st, err
-}
-
-// fileSha256 is p's content's sha256, hex; p is opened without following
-// a link.
-func fileSha256(p string) (string, error) {
-	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// multiplyLinked reports a regular file with more than one hard link, or
-// whose link count cannot be read.
-func multiplyLinked(info os.FileInfo) bool {
-	sys, ok := info.Sys().(*syscall.Stat_t)
-	return !ok || sys.Nlink != 1
-}
-
-// openNoLinks opens rel under dir for reading, without blocking, with no
-// symbolic link anywhere in rel and nothing outside dir.
-func openNoLinks(dir, rel string) (*os.File, error) {
-	d, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = unix.Close(d) }()
-	fd, err := unix.Openat2(d, rel, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open %s without links: %w", rel, err)
-	}
-	return os.NewFile(uintptr(fd), filepath.Join(dir, rel)), nil
+	return n, err
 }
 
 // keepOwner gives dst the owner and mode src had; best effort, as the seed
@@ -1362,24 +975,10 @@ func readCachedirManifest(dir string) (cachedirManifest, error) {
 // completeCachedirCapture checks capture dir against its manifest, and
 // makes the directories a fetch does not carry. Its links are the seed's
 // to make.
-//
-// For a FallbackNSCold pod (lim.nsCold) the capture must hold nothing
-// outside nsColdAllowed, links and modes included, and must record its
-// entries' modes; a fetch gives every entry the owner and mode recorded,
-// so the seed (--keep-owners) copies none of them wider than the engine
-// left them.
-func completeCachedirCapture(dir string, lim cachedirLimits) error {
+func completeCachedirCapture(dir string) error {
 	man, err := readCachedirManifest(dir)
 	if err != nil {
 		return err
-	}
-	// A manifest with modes is a cold namespace capture's, whichever pod
-	// fetches it: a later cold pod on this node is seeded from this copy.
-	cold := lim.nsCold || man.Modes != nil
-	if cold {
-		if err := nsColdManifestAllowed(man); err != nil {
-			return err
-		}
 	}
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
 	for _, f := range man.Files {
@@ -1391,17 +990,8 @@ func completeCachedirCapture(dir string, lim cachedirLimits) error {
 		if err != nil {
 			return err
 		}
-		if !fi.Mode().IsRegular() {
-			return fmt.Errorf("%s: mode %v", f.Path, fi.Mode())
-		}
-		// A cold capture's bytes are checked, not its sizes: a peer may
-		// have served one generation's manifest and another's file.
-		if cold {
-			if sum, err := fileSha256(p); err != nil || sum != f.Sha256 {
-				return errors.Join(fmt.Errorf("%s does not match the capture's sha256", f.Path), err)
-			}
-		} else if fi.Size() != f.Size {
-			return fmt.Errorf("%s: %d bytes, the capture has %d", f.Path, fi.Size(), f.Size)
+		if !fi.Mode().IsRegular() || fi.Size() != f.Size {
+			return fmt.Errorf("%s: %d bytes of mode %v, the capture has %d", f.Path, fi.Size(), fi.Mode(), f.Size)
 		}
 	}
 	for _, d := range man.Dirs {
@@ -1413,161 +1003,12 @@ func completeCachedirCapture(dir string, lim cachedirLimits) error {
 			return err
 		}
 	}
-	if cold {
-		if err := nsColdTreeMatches(tree, man); err != nil {
-			return err
-		}
-		return applyCachedirModes(tree, man.Modes)
-	}
-	return nil
-}
-
-// nsColdTreeMatches refuses a cold namespace capture's tree that holds
-// anything its manifest does not list with a recorded owner and mode: the
-// seed copies the whole tree, and a peer serves what is on its disk.
-// Only regular files the manifest lists and directories with a mode may
-// be there; links live in the manifest only.
-func nsColdTreeMatches(tree string, man cachedirManifest) error {
-	if _, ok := man.Modes["."]; !ok {
-		return errors.New("a cold namespace capture without its root's mode")
-	}
-	files := make(map[string]bool, len(man.Files))
-	for _, f := range man.Files {
-		files[f.Path] = true
-		if _, ok := man.Modes[f.Path]; !ok {
-			return fmt.Errorf("a cold namespace capture lists %q without its mode", f.Path)
-		}
-	}
-	return filepath.WalkDir(tree, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(tree, p)
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		_, moded := man.Modes[rel]
-		switch {
-		case d.IsDir() && moded:
-			return nil
-		case d.Type().IsRegular() && files[rel]:
-			return nil
-		}
-		return fmt.Errorf("a cold namespace capture's tree holds %q (%v), which its manifest does not list", rel, d.Type())
-	})
-}
-
-// nsColdManifestAllowed refuses a cold namespace capture's manifest that
-// names anything outside nsColdAllowed, or records no modes.
-func nsColdManifestAllowed(man cachedirManifest) error {
-	if man.Modes == nil {
-		return errors.New("a cold namespace capture without its entries' modes")
-	}
-	outside := func(what, rel string) error {
-		return fmt.Errorf("a cold namespace capture holds %s %q, outside its compile caches", what, rel)
-	}
-	for _, f := range man.Files {
-		if !nsColdAllows(f.Path, false) {
-			return outside("file", f.Path)
-		}
-	}
-	for _, d := range man.Dirs {
-		if !nsColdAllows(d, true) {
-			return outside("directory", d)
-		}
-	}
-	for rel := range man.Links {
-		if !nsColdAllows(rel, false) {
-			return outside("link", rel)
-		}
-	}
-	for rel := range man.Modes {
-		if !nsColdAllows(rel, true) {
-			return outside("mode of", rel)
-		}
-	}
-	return nil
-}
-
-// applyCachedirModes gives every entry of tree that modes names, tree
-// itself for ".", the owner and then the mode recorded (a chown clears
-// setuid and setgid). An entry that is missing or a link fails it.
-func applyCachedirModes(tree string, modes map[string]cachedirMode) error {
-	for rel, m := range modes {
-		p := tree
-		if path.Clean(rel) != "." {
-			var err error
-			if p, err = joinWithinRoot(tree, rel); err != nil {
-				return err
-			}
-		}
-		fi, err := os.Lstat(p)
-		if err != nil {
-			return err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%s: a link where the capture has an entry", rel)
-		}
-		if err := os.Lchown(p, m.UID, m.GID); err != nil {
-			return err
-		}
-		if err := syscall.Chmod(p, m.Mode&0o7777); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
 // cachedirReadyDir is the per-capture directory a seeding pod mounts.
 func (a *Agent) cachedirReadyDir(id string) string {
 	return filepath.Join(a.config.CheckpointDir, webhook.FallbackReadySubdir, id)
-}
-
-// newCachedirGen is a new capture generation: 32 random hex digits.
-func newCachedirGen() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
-}
-
-// removeCachedirMarkers removes every ready marker of capture id on this
-// node, v1's and each generation's; the directory stays, as seeding pods
-// mount it. A marker it cannot remove is an error: the capture must not
-// change under it. No directory, or no marker, is no error.
-func (a *Agent) removeCachedirMarkers(id string) error {
-	dir := a.cachedirReadyDir(id)
-	ents, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, e := range ents {
-		if n := e.Name(); n == webhook.FallbackReadyFile || strings.HasPrefix(n, webhook.FallbackReadyFile+"-") {
-			if err := os.Remove(filepath.Join(dir, n)); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// markCachedirReadyGen tells the cold namespace pods seeded from
-// generation gen of capture id on this node that this node's copy is that
-// generation, whole.
-func (a *Agent) markCachedirReadyGen(id, gen string) error {
-	if !webhook.ValidFallbackGen(gen) {
-		return fmt.Errorf("generation %q", gen)
-	}
-	dir := a.cachedirReadyDir(id)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, webhook.FallbackReadyGenFile(gen)), nil, 0o644)
 }
 
 // markCachedirReady tells the pods seeded from capture id on this node
@@ -1596,28 +1037,12 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 		log.WithError(err).Warn("CRIU fallback: the pod names a capture that is not its own rank's; not fetching it")
 		return
 	}
-	if pod.Annotations[webhook.FallbackReasonAnnotation] == webhook.FallbackNSCold {
-		gen := pod.Annotations[webhook.FallbackGenerationAnnotation]
-		if !webhook.ValidFallbackGen(gen) {
-			log.Warn("CRIU fallback: a cold namespace pod names no valid capture generation; not fetching")
-			return
-		}
-		go func() {
-			start := time.Now()
-			if err := c.a.readyCachedirGen(ctx, key, ordinal, id, gen); err != nil {
-				log.WithError(err).WithField("generation", gen).Warn("CRIU fallback: cannot have the capture's generation on this node; the pod starts without it")
-				return
-			}
-			log.WithFields(logrus.Fields{"generation": gen, "elapsed": time.Since(start).Round(time.Millisecond)}).Info("CRIU fallback: the capture's generation is on this node")
-		}()
-		return
-	}
 	if _, err := os.Stat(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
 		return
 	}
 	go func() {
 		start := time.Now()
-		if err := c.a.fetchCachedirCapture(ctx, id, cachedirLimitsFor(pod)); err != nil {
+		if err := c.a.fetchCachedirCapture(ctx, id); err != nil {
 			log.WithError(err).Warn("CRIU fallback: cannot bring the capture to this node; the pod starts without it")
 			return
 		}
@@ -1627,111 +1052,14 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 
 // fetchCachedirCapture fetches capture id like a checkpoint, checks it
 // against its manifest and marks it ready.
-// cachedirFetch brings capture id to this node; a variable for tests.
-var cachedirFetch = func(ctx context.Context, a *Agent, id string) error { return a.EnsureLocal(ctx, id) }
-
-func (a *Agent) fetchCachedirCapture(ctx context.Context, id string, lim cachedirLimits) error {
-	if err := cachedirFetch(ctx, a, id); err != nil {
+func (a *Agent) fetchCachedirCapture(ctx context.Context, id string) error {
+	if err := a.EnsureLocal(ctx, id); err != nil {
 		return err
 	}
-	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id), lim); err != nil {
+	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
 		return fmt.Errorf("the fetched capture is not whole: %w", err)
 	}
 	return a.markCachedirReady(id)
-}
-
-// cachedirGenLocks serializes, per capture, what changes a capture's
-// copy or markers on this node for cold namespace pods: readyCachedirGen
-// and the disk freeing (record_retire.go).
-var cachedirGenLocks sync.Map
-
-// lockCachedirCapture takes capture id's lock; the returned func releases
-// it.
-func lockCachedirCapture(id string) func() {
-	mu, _ := cachedirGenLocks.LoadOrStore(id, &sync.Mutex{})
-	mu.(*sync.Mutex).Lock()
-	return mu.(*sync.Mutex).Unlock
-}
-
-// errCachedirGenObsolete: the record no longer names the generation a pod
-// was admitted for.
-var errCachedirGenObsolete = errors.New("the record no longer names this generation")
-
-// readyCachedirGen makes this node's copy of capture id (rank ordinal of
-// key) generation gen, checked whole and against the cold namespace
-// allowlist, and marks that generation ready. A request for a generation
-// the record no longer names changes nothing: a newer generation's copy
-// stays. A copy of another generation, or of none (v1's format), is
-// emptied first, its markers before it, and the capture fetched again; a
-// fetch that brings another generation marks nothing.
-func (a *Agent) readyCachedirGen(ctx context.Context, key string, ordinal int, id, gen string) error {
-	defer lockCachedirCapture(id)()
-	marker := filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyGenFile(gen))
-	if _, err := os.Stat(marker); err == nil {
-		return nil
-	}
-	r, rerr := a.cachedirRank(ctx, key, ordinal)
-	if rerr != nil {
-		return rerr
-	}
-	if r.id != id || r.gen != gen {
-		return errCachedirGenObsolete
-	}
-	dir := filepath.Join(a.config.CheckpointDir, id)
-	lim := cachedirLimits{nsCold: true}
-	if man, merr := readCachedirManifest(dir); merr == nil && man.Gen == gen && completeCachedirCapture(dir, lim) == nil {
-		return a.markCachedirReadyGen(id, gen)
-	}
-	// A cancelled rails fetch that may still write here keeps the
-	// directory as it is; EnsureLocal would refuse the fetch anyway.
-	if a.railsFetchStillRunning(ctx, id) {
-		return fmt.Errorf("capture %s: %w", id, errRailsFetchRunning)
-	}
-	if err := a.removeCachedirMarkers(id); err != nil {
-		return err
-	}
-	// Emptied, not removed: a seeding pod may have the directory mounted
-	// already (hostPath), and would not see a new one at its path.
-	if err := emptyDir(dir); err != nil {
-		return err
-	}
-	// Each source's copy is checked before the fetch takes it (and this
-	// node advertises it); a source whose copy fails is skipped.
-	check := func(d string) error {
-		err := completeCachedirCapture(d, lim)
-		if man, merr := readCachedirManifest(d); err == nil && merr == nil && man.Gen != gen {
-			err = fmt.Errorf("the fetched capture is generation %q, not %q", man.Gen, gen)
-		}
-		if err != nil {
-			_ = emptyDir(d) // its directories too: they are not the next source's
-		}
-		return err
-	}
-	if err := cachedirFetch(withFetchCheck(ctx, check), a, id); err != nil {
-		return err
-	}
-	if err := check(dir); err != nil {
-		return fmt.Errorf("the fetched capture: %w", err)
-	}
-	return a.markCachedirReadyGen(id, gen)
-}
-
-// emptyDir removes everything in dir, keeping dir; a missing dir is
-// empty.
-func emptyDir(dir string) error {
-	ents, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, e := range ents {
-		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // cachedirCaptureComplete reports a cachedir capture whose manifest is in

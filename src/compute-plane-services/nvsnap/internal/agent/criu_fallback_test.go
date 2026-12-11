@@ -333,29 +333,29 @@ func TestClaimCachedirRank(t *testing.T) {
 	c := &criuAutoRestorer{a: a}
 	ctx := context.Background()
 	now := time.Now()
-	if ok, err := c.claimCachedirRank(ctx, "k", 0, now, ""); err != nil || !ok {
+	if ok, err := c.claimCachedirRank(ctx, "k", 0, now); err != nil || !ok {
 		t.Fatalf("first claim: %v %v", ok, err)
 	}
-	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now, ""); ok {
+	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now); ok {
 		t.Fatal("a rank being captured was claimed again")
 	}
-	if ok, err := c.claimCachedirRank(ctx, "k", 1, now, ""); err != nil || !ok {
+	if ok, err := c.claimCachedirRank(ctx, "k", 1, now); err != nil || !ok {
 		t.Fatalf("another rank: %v %v", ok, err)
 	}
-	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(cachedirCaptureStale+time.Minute), ""); !ok {
+	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(cachedirCaptureStale+time.Minute)); !ok {
 		t.Fatal("a stale capture was not taken over")
 	}
-	if err := c.endCachedirRank(ctx, "k", 0, 42, cachedirComplete); err != nil {
+	if err := c.endCachedirRank(ctx, "k", 0, 42, true); err != nil {
 		t.Fatal(err)
 	}
 	d := getRecord(t, a, cachedirRecordName("k"))
 	if d["rank.0"] != "complete" || d["bytes.0"] != "42" || d["node.0"] != "n0" {
 		t.Fatalf("record %v", d)
 	}
-	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(time.Hour), ""); ok {
+	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(time.Hour)); ok {
 		t.Fatal("a complete rank was claimed")
 	}
-	if err := c.endCachedirRank(ctx, "k", 1, 0, ""); err != nil {
+	if err := c.endCachedirRank(ctx, "k", 1, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	if d := getRecord(t, a, cachedirRecordName("k")); d["rank.1"] != "" {
@@ -393,7 +393,7 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 	a := bundleAgent(t)
 	src := cacheTree(t)
 	id := webhook.FallbackCaptureID("k", 0)
-	man, err := a.writeCachedirCapture(src, id, cachedirLimits{})
+	man, err := a.writeCachedirCapture(src, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +424,7 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := completeCachedirCapture(fetched, cachedirLimits{}); err != nil {
+	if err := completeCachedirCapture(fetched); err != nil {
 		t.Fatal(err)
 	}
 	// Links live in the manifest only, never in the directory the peers
@@ -441,7 +441,7 @@ func TestCachedirCaptureRoundTrip(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fetched, webhook.FallbackCaptureTree, "cache", "inductor", "a.py"), []byte("c"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := completeCachedirCapture(fetched, cachedirLimits{}); err == nil {
+	if err := completeCachedirCapture(fetched); err == nil {
 		t.Fatal("a truncated capture passed")
 	}
 }
@@ -456,7 +456,7 @@ func TestCompleteCachedirCaptureConfined(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, cachedirManifestFile), []byte(man), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := completeCachedirCapture(dir, cachedirLimits{}); err == nil {
+		if err := completeCachedirCapture(dir); err == nil {
 			t.Errorf("%s: a path out of the tree was used", man)
 		}
 	}
@@ -474,7 +474,7 @@ func TestCachedirCaptureDoesNotFollowLinks(t *testing.T) {
 	if err := os.Symlink(secret, filepath.Join(src, "steal")); err != nil {
 		t.Fatal(err)
 	}
-	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0), cachedirLimits{})
+	man, err := a.writeCachedirCapture(src, webhook.FallbackCaptureID("k", 0))
 	if err != nil {
 		t.Fatal(err)
 	}

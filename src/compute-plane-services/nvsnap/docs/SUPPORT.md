@@ -41,7 +41,6 @@ caches are captured, and the engine starts again with them.
 | ModelExpress | Not tested; refused in the same pod as NIXL | |
 | NCCL over InfiniBand or RoCE | On request | `webhook.gpushareIBV`, or `nvsnap.io/gpushare-ibv: "true"` per pod |
 | Any configuration checkpoint/restore cannot serve (a failed capture or restore, an engine that does not start under gpushare, drivers too old) | Works: falls back to cachedir, with the limits below | nothing |
-| A GPU pod of a namespace-captured function that starts cold although its function version has a capture (refused, blocked, no restore session, left out of a restore elsewhere) | Falls back to cachedir (`fallback-reason=ns-cold`): only the four compile-cache variables are set (never `HOME` or a model path), the matching subtrees only are captured (`nsColdAllowed`), under a per-rank cap (16 GiB until measured), seeded only from the generation the record names, every file checked against its sha256 and moved into place whole or not at all, with owners and modes kept; env the pod sets itself wins; the model downloads again. CPU members start as before | nothing |
 
 A StatefulSet of Dynamo workers with no multi-node flag is not one engine: each replica is its own instance.
 
@@ -109,7 +108,6 @@ What to search the agent log for. Each refusal leaves the workload running.
 | `hostNetwork`, refused | none, and no test covers the check | `dumpPIDNamespace`, `internal/agent/pidns_capture.go` |
 | NCCL over RDMA | no run records NCCL's transport | `rdmaFindings`, `internal/agent/capture_preflight.go` |
 | Fallback to cachedir | conformance scenarios `mptcp1` and `libfail1` | `criuFallbackReason`, `internal/agent/criu_fallback.go`; [CRIU-CAPTURE-FALLBACK.md](design/CRIU-CAPTURE-FALLBACK.md) |
-| Cold namespace pods on cachedir | unit tests only; not yet run on a cluster | `criuFallback`, `internal/webhook/criu_fallback.go`; `cachedirSeedFor`, `cachedirLimitsFor`, `internal/agent/criu_fallback.go` |
 | cachedir on H100 | [HELM-CHART-CACHE-2026-09.md](results/HELM-CHART-CACHE-2026-09.md) | `cacheDirCapturePatchesFor`, `internal/webhook/cachedir.go` |
 | Drivers | group records with `driver: "610"` in [KIMI-K3-GB300-2026-11.md](results/KIMI-K3-GB300-2026-11.md) | `clusterDriver.Gate`, `internal/agent/driver_gate.go` |
 | Node model cache | [KIMI-K3-GB300-2026-11.md](results/KIMI-K3-GB300-2026-11.md) section 1 | [node-model-cache.md](design/node-model-cache.md) |
