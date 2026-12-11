@@ -108,17 +108,19 @@ func (d *confinedDir) readTail(name string, maxBytes int64) ([]byte, error) {
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s: not a regular file", path.Join(d.host, name))
 	}
-	off := st.Size() - maxBytes
-	if off > 0 {
-		if _, err := f.Seek(off, io.SeekStart); err != nil {
+	if off := st.Size() - maxBytes; off > 0 {
+		// With the byte before the cut: fromLineStart needs it to know
+		// whether a line starts where the tail does.
+		if _, err := f.Seek(off-1, io.SeekStart); err != nil {
 			return nil, err
 		}
+		b, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		return fromLineStart(b), nil
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err == nil && off > 0 {
-		b = fromLineStart(b)
-	}
-	return b, err
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 // exists reports whether name exists, without following a symlink there.

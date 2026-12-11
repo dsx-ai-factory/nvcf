@@ -366,7 +366,7 @@ func boundOutput(s string) string {
 	if len(s) <= toolOutputMax {
 		return s
 	}
-	return "…\n" + fromLineStart(s[len(s)-toolOutputMax:])
+	return "…\n" + fromLineStart(s[len(s)-toolOutputMax-1:])
 }
 
 // toolVerb is the tool's command among args: the first that is not a flag
@@ -395,6 +395,9 @@ var toolFailureLine = regexp.MustCompile(`^pid=\d+ [^:]+: err |failed|cannot |ro
 
 // bareBase64 is a line of base64 alone, long enough to be a key's.
 var bareBase64 = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
+
+// toolFailureLineMax bounds each failure line toolFailures reports.
+const toolFailureLineMax = 1 << 10
 
 // toolFailureMax bounds the distinct failure lines toolFailures reports.
 const toolFailureMax = 8
@@ -427,7 +430,9 @@ func toolFailures(out string) string {
 	parts := make([]string, 0, len(order)+1)
 	for _, l := range order {
 		n := count[l]
-		l = redact.String(l)
+		// Its head only: a line can be megabytes, too much to redact. A head
+		// keeps a secret's key with whatever of its value it keeps.
+		l = redact.String(truncate(l, toolFailureLineMax))
 		if n > 1 {
 			l += fmt.Sprintf(" (%d times)", n)
 		}
@@ -753,20 +758,19 @@ func redactLines(lines []string) []string {
 	return strings.Split(redact.String(strings.Join(lines, "\n")), "\n")
 }
 
-// fromLineStart is b from its second line when it has one. b was cut from
-// the end of a log, so its first line can be the end of a line whose start
-// (a secret's key) the cut left behind, which nothing could redact. A
-// single line is kept as it is: it is all there is to say why.
+// fromLineStart is b from the first line that starts in it, "" when none
+// does. b is a log's end as cut from it, with the byte before the cut
+// (b[0]): a line starts in b only after a newline. What comes before one
+// is the end of a line whose start (a secret's key) the cut left behind,
+// which nothing could redact, so it is dropped, a window inside one line
+// whole.
 func fromLineStart[T ~string | ~[]byte](b T) T {
 	for i := 0; i < len(b); i++ {
 		if b[i] == '\n' {
-			if i+1 < len(b) {
-				return b[i+1:]
-			}
-			return b
+			return b[i+1:]
 		}
 	}
-	return b
+	return b[len(b):]
 }
 
 // gpushareRestoreMounts returns the extra volumeMounts and volumes (YAML,

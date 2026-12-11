@@ -259,8 +259,20 @@ func TestLastBytes(t *testing.T) {
 	if got := lastBytes("abc", 5); got != "abc" {
 		t.Errorf("lastBytes short = %q", got)
 	}
-	if got := lastBytes("Traceback… ValueError: boom", 16); got != "… ValueError: boom" {
+	if got := lastBytes("Traceback…\nValueError: boom", 16); got != "… ValueError: boom" {
 		t.Errorf("lastBytes = %q, want the end kept", got)
+	}
+	// A cut exactly at a line's start keeps that line.
+	if got := lastBytes("old\nFATAL: engine died\ncleanup\n", len("FATAL: engine died\ncleanup\n")); got != "… FATAL: engine died\ncleanup\n" {
+		t.Errorf("lastBytes cut at a line's start = %q, want that line kept", got)
+	}
+	// Inside one line there is no line start: nothing of it is kept.
+	if got := lastBytes("x token="+"SECRETVALUE1234", 6); got != "… " {
+		t.Errorf("lastBytes inside one line = %q, want only the cut mark", got)
+	}
+	// Redaction can lengthen what is kept; the bound holds after it.
+	if got := lastBytes("k token="+"ab", 10); len(got) > 10+len("… ") || strings.Contains(got, "token=ab") {
+		t.Errorf("lastBytes = %q (%d bytes), want at most 10 bytes and the mark, redacted", got, len(got))
 	}
 }
 
