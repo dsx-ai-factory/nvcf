@@ -92,6 +92,21 @@ static void logf_(const char *fmt, ...)
 
 typedef void *(*dlsym_fn)(void *, const char *);
 static dlsym_fn real_dlsym_fn;
+/* Device memory lists live, plus creates under way: one count, so one load
+ * sees a create and the list it makes. See ucp_device_local_mem_list_create. */
+static int ucx_dev_live;
+
+/* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU kernels
+ * hold NIC handles that no release can take back. 1 (reply set) while a
+ * device memory list is live. */
+static int ucx_dev_refused(char *reply, size_t n)
+{
+    int dl = __atomic_load_n(&ucx_dev_live, __ATOMIC_SEQ_CST);
+    if (dl <= 0) return 0;
+    snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
+             "handles that no release can take back", dl);
+    return 1;
+}
 
 /* glibc's dlsym (ours is exported over it), read atomically by every
  * caller. No lock and no pthread_once: a caller that waited on another
@@ -1602,9 +1617,18 @@ static void do_quiesce(char *reply, size_t n)
      * once quiesce has drained (one already let through counts as
      * inflight, and gate_close waits for it). */
     pthread_mutex_lock(&gate_mu);
-    lgate.closed = 1;
+    __atomic_store_n(&lgate.closed, 1, __ATOMIC_SEQ_CST); /* pairs with ucx_dev_enter */
     lgate.pass = mgate.pass = 0;
     pthread_mutex_unlock(&gate_mu);
+    /* UCX device lists: checked once the launch gate is closed, which is
+     * also what holds new creates (ucx_dev_enter), so a create counts
+     * either here or after "resume". */
+    if (ucx_dev_refused(reply, n)) {
+        if (holding) hold_launches();
+        else gate_open();
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     /* Drain without the state lock: a call already past the memory gate
      * (w_map, w_alloc, ...) takes it, and gate_close waits for that call.
      * Only this thread runs commands, so nothing else opens the gates or
@@ -3503,6 +3527,146 @@ static int rt_len(const struct sockaddr *sa, int oif, int type, int *dev, int *a
     if (q.best >= 0) *dev = q.dev;
     if (all) *all = q.all;
     return q.best;
+}
+
+/* ── UCX's GPU-device API ──────────────────────────────────────────────
+ *
+ * ucp_device_{local,remote}_mem_list_create hand GPU kernels NIC handles:
+ * the GPU posts work to the NIC itself. No release can take those back from
+ * kernels that may run, so a process with a list live is refused at
+ * "quiesce", with this reason. (Its RDMA files would fail the RDMA check
+ * there anyway, but not say why.) vLLM uses the API with
+ * --all2all-backend nixl_ep. The lists are counted, not wrapped: a create
+ * goes on to the caller's own UCX (NIXL bundles one and loads it
+ * RTLD_LOCAL; see ucx_dev_real), and a release to the copy that made the
+ * list. Prototypes as in
+ * UCX's ucp/api/device/ucp_host.h, with the handle types opaque. */
+/* Every loaded libucp that exports name, but this library: how many
+ * (up to 2), the first in *one. */
+struct ucx_copies { const char *name; void *self, *one; int n; };
+
+static int ucx_copies_cb(struct dl_phdr_info *info, size_t size, void *arg)
+{
+    struct ucx_copies *c = arg;
+    const char *b = strrchr(info->dlpi_name, '/');
+    void *h, *p;
+    (void)size;
+    b = b ? b + 1 : info->dlpi_name;
+    if (strncmp(b, "libucp", 6) || (b[6] != '-' && b[6] != '.')) return 0;
+    if (!(h = dlopen(info->dlpi_name, RTLD_LAZY | RTLD_NOLOAD))) return 0;
+    p = real_dlsym()(h, c->name);
+    dlclose(h);
+    if (p && p != c->self && p != c->one) {
+        if (!c->n) c->one = p;
+        c->n++;
+    }
+    return c->n > 1;
+}
+
+/* The UCX function name that a call from caller means: in the caller's
+ * scope (NIXL's UCX plugin, which loads its own UCX copy RTLD_LOCAL), else
+ * the loaded libucp's when only one copy exports it. A tail call shows the
+ * plugin's caller instead; with two copies loaded that cannot be told, and
+ * no copy is guessed (NULL). */
+static void *ucx_dev_real(void *caller, const char *name, void *self)
+{
+    Dl_info di;
+    void *h, *p = NULL;
+    if (dladdr(caller, &di) && di.dli_fname && (h = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD))) {
+        p = real_dlsym()(h, name);
+        dlclose(h);
+    }
+    if (p && p != self) return p;
+    struct ucx_copies c = { name, self, NULL, 0 };
+    dl_iterate_phdr(ucx_copies_cb, &c);
+    if (c.n == 1) return c.one;
+    if (c.n > 1) logf_("%s: called from outside any UCX copy's scope with %d+ loaded: not guessing which", name, c.n);
+    return NULL;
+}
+
+/* The release of the UCX copy that defines fn (one of its functions). */
+static void *ucx_dev_owner_release(void *fn)
+{
+    Dl_info di;
+    void *h, *p = NULL;
+    if (dladdr(fn, &di) && di.dli_fname && (h = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD))) {
+        p = real_dlsym()(h, "ucp_device_mem_list_release");
+        dlclose(h);
+    }
+    return p;
+}
+
+/* The lists counted: each handle with the release of the copy that made
+ * it, so that its release reaches that copy and only then counts. */
+struct ucx_dev_list { void *h; void (*release)(void *); };
+VEC(struct ucx_dev_list, ucx_dev_tab);
+static pthread_mutex_t ucx_dev_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* A create counts as live from its start (a "quiesce" that runs meanwhile
+ * refuses), and waits while launches are held: a list made after a
+ * "quiesce" passed would be live through the checkpoint. Not through the
+ * launch gate's own entry, whose "step" permits pace the catch-up. */
+static void ucx_dev_enter(void)
+{
+    for (;;) {
+        __atomic_add_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST)) return;
+        __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&gate_mu);
+        while (lgate.closed) pthread_cond_wait(&gate_cv, &gate_mu);
+        pthread_mutex_unlock(&gate_mu);
+    }
+}
+
+/* ucs_status_t is a packed enum: one byte, UCS_OK 0, UCS_ERR_NO_ELEM -12. */
+#define UCX_DEV_CREATE(fn)                                                                        \
+    int8_t fn(const void *params, void *mem_list_h) __attribute__((visibility("default")));       \
+    int8_t fn(const void *params, void *mem_list_h)                                               \
+    {                                                                                             \
+        int8_t (*real)(const void *, void *) =                                                    \
+            (int8_t (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, (void *)fn); \
+        if (!real) return -12;                                                                    \
+        start_ctl(); /* "quiesce" must reach it to refuse */                                      \
+        ucx_dev_enter();                                                                          \
+        int8_t r = real(params, mem_list_h);                                                      \
+        if (r == 0 && mem_list_h) {                                                               \
+            pthread_mutex_lock(&ucx_dev_mu);                                                      \
+            PUSH(ucx_dev_tab, ((struct ucx_dev_list){ *(void **)mem_list_h,                       \
+                 (void (*)(void *))ucx_dev_owner_release((void *)real) }));                       \
+            pthread_mutex_unlock(&ucx_dev_mu);                                                    \
+        } else                                                                                    \
+            __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST); /* no list: not live */      \
+        return r;                                                                                 \
+    }
+UCX_DEV_CREATE(ucp_device_local_mem_list_create)
+UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
+
+/* A counted list goes to the copy that made it, and stops counting only
+ * once that release has returned (a "quiesce" meanwhile refuses). One whose
+ * copy is unknown is not passed anywhere: it stays counted, and the capture
+ * keeps being refused. Any other goes to the caller's copy, as without
+ * this library. */
+void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("default")));
+void ucp_device_mem_list_release(void *mem_list_h)
+{
+    void (*owner)(void *) = NULL;
+    int counted = 0;
+    pthread_mutex_lock(&ucx_dev_mu);
+    for (int i = 0; mem_list_h && !counted && i < n_ucx_dev_tab; i++)
+        if (ucx_dev_tab[i].h == mem_list_h) {
+            counted = 1, owner = ucx_dev_tab[i].release;
+            if (owner) DEL(ucx_dev_tab, i); /* gone before its handle can be reused; still counted */
+        }
+    pthread_mutex_unlock(&ucx_dev_mu);
+    if (counted && !owner) {
+        logf_("ucp_device_mem_list_release(%p): the UCX copy that made it is unknown: not released", mem_list_h);
+        return;
+    }
+    if (!counted) owner = (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
+                                                          (void *)ucp_device_mem_list_release);
+    if (owner) owner(mem_list_h);
+    if (!counted) return;
+    __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
 }
 
 int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int *netmask_len_p)
