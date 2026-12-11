@@ -65,6 +65,16 @@ type Config struct {
 	// own tenant.
 	TenantLabel   string
 	CheckpointDir string
+	// RecordDir holds the records startup recovery reads (recoveryRecords:
+	// pod holds, capture markers), in a directory no data root change can
+	// move or hide (the chart mounts the host's /run/nvsnap). Empty keeps
+	// them under CheckpointDir only, where agents before it kept them.
+	RecordDir string
+	// PreviousCheckpointDirs are earlier checkpoint directories, as the
+	// agent sees them (read-write mounts). Each record is also written
+	// there, for an agent rolled back to one of them, and recovery reads
+	// them.
+	PreviousCheckpointDirs []string
 	// CRIUGhostLimit bounds, in bytes, the contents of one deleted file a
 	// dump saves (criu --ghost-limit); 0 is defaultGhostLimit.
 	CRIUGhostLimit int64
@@ -330,6 +340,16 @@ const DefaultWriterPullSecret = "nvsnap-agent-pull" //nolint:gosec // secret nam
 
 // Agent is the NVSNAP node agent
 type Agent struct {
+	// markers serializes capture markers between a capture's start and
+	// end and startup recovery (capture_marker.go); epoch names this run.
+	markers struct {
+		mu    sync.Mutex
+		once  sync.Once
+		epoch string
+		// seen: when this run first judged each marker by its pod.
+		seen map[string]time.Time
+	}
+
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
 	identityDisabledSeen sync.Map
@@ -682,6 +702,10 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	// API routes
 	router.HandleFunc("/health", a.healthHandler).Methods("GET")
+	// Readiness: a running agent is ready. An agent whose data is on the
+	// image filesystem never gets here; it serves ServeDataFSBlocked,
+	// whose /ready fails (data_fs_guard.go).
+	router.HandleFunc("/ready", readyHandler).Methods("GET")
 	router.HandleFunc("/v1/checkpoint", a.checkpointHandler).Methods("POST")
 	// Multi-node gpushare: a group checkpoint drives one fabric session; the
 	// fabric routes serve this node's pods in a session to that driver.
@@ -1398,8 +1422,12 @@ func (a *Agent) modelHostRoot() string {
 	if a.config.ModelVolume.HostRoot != "" {
 		return a.config.ModelVolume.HostRoot
 	}
-	return "/var/lib/containerd/nvsnap-models"
+	return defaultModelVolumeHostRoot
 }
+
+// defaultModelVolumeHostRoot is the model volume bind root when
+// --model-volume-host-root is unset (the chart always sets it).
+const defaultModelVolumeHostRoot = "/var/lib/containerd/nvsnap-models"
 
 // modelVolumeTenantLabel is the tenant label model volumes are scoped by:
 // the model volume's own when set, else the agent's, so one setting
