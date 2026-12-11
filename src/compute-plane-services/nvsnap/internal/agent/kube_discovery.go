@@ -436,7 +436,7 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 	walkStrings(v, false, "", func(s string, _, _ bool) string {
 		var b strings.Builder
 		last, moved := 0, false
-		for _, h := range addressTokens(s) {
+		for _, h := range podAddresses(s) {
 			if !slices.Contains(from, h.addr) {
 				continue
 			}
@@ -448,7 +448,10 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 				continue // left as it is: foreignAddress refuses it
 			}
 			text := to.String()
-			if h.mapped {
+			switch {
+			case h.dashed:
+				text = strings.NewReplacer(".", "-", ":", "-").Replace(text)
+			case h.mapped:
 				text = netip.AddrFrom16(to.As16()).String()
 			}
 			b.WriteString(s[last:h.start])
@@ -501,7 +504,7 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 		if other != "" {
 			return s
 		}
-		for _, h := range addressTokens(s) {
+		for _, h := range podAddresses(s) {
 			if !slices.Contains(own, h.addr) {
 				other = s[h.start:h.end]
 				return s
@@ -553,12 +556,13 @@ func addressTokens(s string) []endpoint {
 			end--
 		}
 		// Piece bounds: the run's ends and its single colons.
-		lefts, rights := []int{start}, []int{end}
+		lefts, rights := []int{start}, []int{}
 		for k := start; k < end; k++ {
 			if s[k] == ':' {
 				lefts, rights = append(lefts, k+1), append(rights, k)
 			}
 		}
+		rights = append(rights, end) // in order
 		afterWord := start > 0 && wordChar(s[start-1])
 		next := start // pieces before it are taken
 		for _, l := range lefts {
@@ -566,9 +570,9 @@ func addressTokens(s string) []endpoint {
 				continue
 			}
 			best, ok := endpoint{}, false
-			for _, r := range rights {
-				if r <= l {
-					continue
+			for _, r := range rights[sort.SearchInts(rights, l+1):] {
+				if r-l > maxAddrText {
+					break // no longer piece is an address: the scan stays linear
 				}
 				if h, good := tokenAddr(l, s[l:r]); good && (!ok || r > best.end) {
 					best, ok = h, true
@@ -582,6 +586,72 @@ func addressTokens(s string) []endpoint {
 	}
 	return out
 }
+
+// podAddresses returns the addresses s names, in order and not
+// overlapping: whole addresses (addressTokens) and pods' DNS names
+// (dashedTokens).
+func podAddresses(s string) []endpoint {
+	out := addressTokens(s)
+	for _, d := range dashedTokens(s) {
+		if !slices.ContainsFunc(out, func(e endpoint) bool { return d.start < e.end && e.start < d.end }) {
+			out = append(out, d)
+		}
+	}
+	slices.SortFunc(out, func(a, b endpoint) int { return a.start - b.start })
+	return out
+}
+
+// dashedTokens returns the addresses s spells as a pod's DNS name does:
+// the first label of a name (10-0-0-5.ns.pod.cluster.local, or
+// fd00--5.ns.pod.cluster.local for fd00::5), which resolves to the pod
+// of that address. The label stands whole (not part of a longer label)
+// and is followed by a dot; it is an IPv4 address with its dots as
+// dashes, or an IPv6 address with its colons as dashes.
+func dashedTokens(s string) []endpoint {
+	var out []endpoint
+	for i := 0; i < len(s); {
+		if !dashChar(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && dashChar(s[j]) {
+			j++
+		}
+		start, end := i, j
+		i = j
+		if (start > 0 && (labelChar(s[start-1]))) || end >= len(s) || s[end] != '.' || !strings.Contains(s[start:end], "-") {
+			continue
+		}
+		label := s[start:end]
+		text := strings.ReplaceAll(label, "-", ":")
+		if strings.Count(label, "-") == 3 && !strings.ContainsAny(label, "abcdefABCDEF") {
+			text = strings.ReplaceAll(label, "-", ".")
+		}
+		a, err := netip.ParseAddr(text)
+		if err != nil || a.IsUnspecified() || a.Is4In6() {
+			continue
+		}
+		out = append(out, endpoint{start: start, end: end, kind: hostAddr, addr: a, dashed: true})
+	}
+	return out
+}
+
+// dashChar reports whether c can be part of a dashed address: a hex
+// digit or a dash.
+func dashChar(c byte) bool {
+	return c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// labelChar reports whether c, before a dashed address, makes it part of
+// a longer DNS label.
+func labelChar(c byte) bool {
+	return c == '_' || (c >= 'g' && c <= 'z') || (c >= 'G' && c <= 'Z')
+}
+
+// maxAddrText is the longest text of an address addressTokens takes: an
+// IPv6 address with an embedded IPv4 address, written in full.
+const maxAddrText = len("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255")
 
 // tokenAddr is the address t, at offset start, when addressTokens counts
 // it as one.
@@ -625,6 +695,9 @@ type endpoint struct {
 	// IPv4 address, and mapped is set.
 	addr   netip.Addr
 	mapped bool
+	// dashed: the address as a pod's DNS name spells it, its dots and
+	// colons as dashes (dashedTokens).
+	dashed bool
 }
 
 // endpointHost returns the host s names where a peer connects: the host of

@@ -201,3 +201,61 @@ func TestRestoreGroup_MovesAnSGLangPrefillBootstrapHost(t *testing.T) {
 		}
 	}
 }
+
+// A pod's DNS name spells its address with dashes (10-0-0-5.ns.pod.<domain>,
+// fd00--5.ns.pod.<domain>): it resolves to the captured pod. The restore
+// moves it to the placeholder's dashed address; one it cannot move, or
+// another pod's, is refused, at capture and at restore.
+func TestMovePodAddressesMovesADashedPodName(t *testing.T) {
+	from, to := []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"}
+	for _, tc := range []struct{ in, want string }{
+		{"10-0-0-5.a.pod.cluster.local", "10-0-1-5.a.pod.cluster.local"},
+		{"http://10-0-0-5.a.pod.cluster.local:8998/x", "http://10-0-1-5.a.pod.cluster.local:8998/x"},
+		{"fd00--5.a.pod.cluster.local", "fd00--7.a.pod.cluster.local"},
+		{"10-0-0-5.svc-a.a.svc.cluster.local:1", "10-0-1-5.svc-a.a.svc.cluster.local:1"},
+		{"2026-12-11", "2026-12-11"},           // a date, no DNS name
+		{"x10-0-0-5.a.pod", "x10-0-0-5.a.pod"}, // part of a label
+	} {
+		raw, _ := json.Marshal(map[string]any{"bootstrap_host": tc.in})
+		got, err := movePodAddresses(raw, from, to)
+		if err != nil {
+			t.Errorf("%q: %v", tc.in, err)
+			continue
+		}
+		if s := got["bootstrap_host"].(string); s != tc.want {
+			t.Errorf("moved %q = %q, want %q", tc.in, s, tc.want)
+		}
+	}
+	// No IPv6 address on the placeholder: the dashed IPv6 name is refused.
+	raw, _ := json.Marshal(map[string]any{"bootstrap_host": "fd00--5.a.pod.cluster.local"})
+	if _, err := movePodAddresses(raw, from, []string{"10.0.1.5"}); err == nil {
+		t.Error("a dashed IPv6 pod name with no IPv6 destination was restored")
+	}
+	// The capture refuses another pod's dashed name.
+	for _, s := range []string{"10-0-0-9.a.pod.cluster.local", "http://10-0-0-9.a.pod.cluster.local:8998"} {
+		b, _ := json.Marshal(map[string]any{"bootstrap_host": s})
+		if other := foreignAddress(b, []string{"10.0.0.5"}); other == "" {
+			t.Errorf("%q passed the capture", s)
+		}
+	}
+	raw, _ = json.Marshal(map[string]any{"bootstrap_host": "10-0-0-5.a.pod.cluster.local"})
+	if other := foreignAddress(raw, []string{"10.0.0.5"}); other != "" {
+		t.Errorf("the pod's own dashed name refused as %q", other)
+	}
+}
+
+// The scan of a string stays linear: a run of many colons is not tried
+// piece pair by piece pair.
+func TestAddressTokensLinear(t *testing.T) {
+	long := strings.Repeat(":", 400000) + "10.0.0.5"
+	done := make(chan []endpoint, 1)
+	go func() { done <- addressTokens(long) }()
+	select {
+	case got := <-done:
+		if len(got) != 1 || got[0].addr.String() != "10.0.0.5" {
+			t.Errorf("%d tokens, want 10.0.0.5 only", len(got))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("addressTokens took more than 5s on a 400 kB run of colons")
+	}
+}
