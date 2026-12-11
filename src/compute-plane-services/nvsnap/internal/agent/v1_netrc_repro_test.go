@@ -106,12 +106,16 @@ func TestV1LegacyRank_CapturedAgain(t *testing.T) {
 	}
 	ctx := context.Background()
 	key := fnKey(t, a)
-	legacy := record(cachedirRecordName(key), map[string]string{"rank.1": cachedirComplete, "node.1": "elsewhere"})
-	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &legacy, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
+	for _, r := range []corev1.ConfigMap{
+		record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle}),
+		record(cachedirRecordName(key), map[string]string{"rank.1": cachedirComplete, "node.1": "elsewhere"}),
+	} {
+		if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if fb, _ := a.criuFallbackFor(ctx, "fn", "cache://cfg", 1, ""); fb.Capture != "" {
-		t.Errorf("a legacy rank is named to the webhook: %+v", fb)
+	if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 1, ""); !ok || fb.Reason != "failed" || fb.Capture != "" {
+		t.Errorf("want the fallback without the legacy rank's capture: %+v %v", fb, ok)
 	}
 	if retry, err := c.captureFallbackRank(ctx, pod); err != nil || retry {
 		t.Fatalf("capture: %v retry %v", err, retry)

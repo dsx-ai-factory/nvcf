@@ -28,22 +28,29 @@ func TestV1Seed_LegacyCaptureNotSeeded(t *testing.T) {
 
 // No seed widens a file's mode to writable by others.
 func TestV1Seed_NeverWritableByOthers(t *testing.T) {
-	for _, keep := range []bool{true, false} {
+	for _, tc := range []struct {
+		keep bool
+		mode os.FileMode
+	}{{true, 0o600}, {false, 0o600}, {false, 0o666}} {
+		keep := tc.keep
 		from, to := t.TempDir(), filepath.Join(t.TempDir(), "c")
 		if err := os.MkdirAll(filepath.Join(from, "cache", "torchinductor"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(from, "cache", "torchinductor", "k.py"), []byte("k"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(from, "cache", "torchinductor", "k.py"), []byte("k"), tc.mode); err != nil {
 			t.Fatal(err)
 		}
 		args := []string{"--from", from, "--to", to, "--label", "modes"}
 		if keep {
 			args = append(args, "--keep-owners")
 		}
+		if err := os.Chmod(filepath.Join(from, "cache", "torchinductor", "k.py"), tc.mode); err != nil {
+			t.Fatal(err)
+		}
 		seedCmd(args)
 		fi, err := os.Stat(filepath.Join(to, "cache", "torchinductor", "k.py"))
 		if err != nil || fi.Mode().Perm()&0o022 != 0 || keep && fi.Mode().Perm() != 0o600 {
-			t.Errorf("keep-owners %v: seeded mode %v (source 0600), %v", keep, fi.Mode(), err)
+			t.Errorf("keep-owners %v: seeded mode %v (source %v), %v", keep, fi.Mode(), tc.mode, err)
 		}
 	}
 }

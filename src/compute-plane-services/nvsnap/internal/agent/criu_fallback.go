@@ -634,14 +634,11 @@ func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle,
 	return cleared, err
 }
 
-// cachedirAllowed are the cachedir subtrees a capture holds: the compile
-// caches the webhook points the engine at. Nothing else is captured.
-var cachedirAllowed = []string{"cache/torchinductor", "cache/.triton/cache", "cache/.cache/vllm", "cache/.nv/ComputeCache"}
-
 // cachedirAllows reports whether rel (slash-separated, under the
-// cachedir) is in a compile cache or, for a directory, on the way to one.
+// cachedir) is in a compile cache (webhook.CachedirCompileDirs, the only
+// subtrees a capture holds) or, for a directory, on the way to one.
 func cachedirAllows(rel string, dir bool) bool {
-	for _, a := range cachedirAllowed {
+	for _, a := range webhook.CachedirCompileDirs {
 		if rel == a || strings.HasPrefix(rel, a+"/") || (dir && (rel == "." || strings.HasPrefix(a, rel+"/"))) {
 			return true
 		}

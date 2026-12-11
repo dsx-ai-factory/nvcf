@@ -445,7 +445,7 @@ func openToAll(root string) {
 		}
 		// Readable by any user, never writable by others: a directory is
 		// opened so the engine can add and replace entries in it.
-		m := info.Mode().Perm() | 0o444
+		m := info.Mode().Perm()&^0o022 | 0o444
 		if d.IsDir() {
 			m |= 0o777
 		} else if info.Mode().Perm()&0o111 != 0 {

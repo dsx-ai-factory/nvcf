@@ -102,7 +102,7 @@ type cacheEnvEntry struct{ Name, Value string }
 // admission — we silently fall back to this.
 //
 //   - cache subtree (<root>/cache): writable, seed-copied at restore.
-//     Only the compile caches point here (cacheEnvSafe), never HOME: a
+//     Only the compile caches point here (CachedirCompileDirs), never HOME: a
 //     pod's HOME holds its credentials, and the cache is seeded into
 //     pods of other namespaces.
 //   - model (<root>/model): large + read-only safe, RO-mounted, never
@@ -128,21 +128,31 @@ func defaultCacheEnvTemplate() []cacheEnvEntry {
 	}
 }
 
-// cacheEnvCompile are the names a template may point into the cache
-// ({cache} or {root}): the compile caches. HOME, and any other home,
-// config or data path, never is: an engine or its user keeps credentials
-// there (.netrc, .ssh, .aws, .config, the Hugging Face token), and the
-// cache is captured and seeded into pods of other namespaces.
-var cacheEnvCompile = map[string]bool{
-	"TORCHINDUCTOR_CACHE_DIR": true, "TRITON_CACHE_DIR": true, "VLLM_CACHE_ROOT": true, "CUDA_CACHE_PATH": true,
+// CachedirCompileDirs are the compile caches by env name, each at its
+// place under the cachedir: the only names an env template may point into
+// the cachedir outside its model subtree, and the only subtrees the CRIU
+// fallback captures. HOME, and any other home, config or data path, never
+// points there: an engine or its user keeps credentials there (.netrc,
+// .ssh, .aws, .config, the Hugging Face token), and the cache is captured
+// and seeded into pods of other namespaces.
+var CachedirCompileDirs = map[string]string{
+	"TORCHINDUCTOR_CACHE_DIR": "cache/torchinductor", "TRITON_CACHE_DIR": "cache/.triton/cache",
+	"VLLM_CACHE_ROOT": "cache/.cache/vllm", "CUDA_CACHE_PATH": "cache/.nv/ComputeCache",
 }
 
-// cacheEnvSafe reports whether template entry e may be set.
-func cacheEnvSafe(e cacheEnvEntry) bool {
+// cacheEnvSafe reports whether e, resolved under root, may be set: HOME
+// never; a path in the cachedir outside its model subtree only for a
+// compile cache at its own place.
+func cacheEnvSafe(e corev1.EnvVar, root string) bool {
 	if e.Name == "HOME" {
 		return false
 	}
-	return cacheEnvCompile[e.Name] || !strings.Contains(e.Value, "{cache}") && !strings.Contains(e.Value, "{root}")
+	rel, err := filepath.Rel(root, e.Value)
+	if !filepath.IsAbs(e.Value) || err != nil || rel == ".." || strings.HasPrefix(rel, "../") || rel == "model" || strings.HasPrefix(rel, "model/") {
+		return true
+	}
+	d := CachedirCompileDirs[e.Name]
+	return d != "" && (rel == d || strings.HasPrefix(rel, d+"/"))
 }
 
 // parseCacheEnvTemplate parses `NAME=value` lines (blank lines and lines
@@ -203,15 +213,15 @@ func (m *Mutator) cacheEnvVars(root string) []corev1.EnvVar {
 			}
 		}
 	}
-	kept := tmpl[:0:0]
-	for _, e := range tmpl {
-		if cacheEnvSafe(e) {
+	var kept []corev1.EnvVar
+	for _, e := range resolveCacheEnv(tmpl, root) {
+		if cacheEnvSafe(e, root) {
 			kept = append(kept, e)
 		} else {
-			m.logger().WithField("name", e.Name).Warn("cachedir: the env template points a variable that is not a compile cache into the cache; not setting it")
+			m.logger().WithField("name", e.Name).Warn("cachedir: the env template points a variable into the cache other than a compile cache at its place; not setting it")
 		}
 	}
-	return resolveCacheEnv(kept, root)
+	return kept
 }
 
 // sortedEnvVars converts a stamped CacheEnv map into a name-sorted env
