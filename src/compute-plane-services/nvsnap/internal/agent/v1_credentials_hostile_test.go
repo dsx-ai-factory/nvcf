@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -294,5 +295,65 @@ func TestHostile_ReaperRetiresFormatlessCapture(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] != legacy {
 		t.Errorf("retired %v, want only the formatless %s", got, legacy)
+	}
+}
+
+// A credential path the agent cannot resolve as the container does (an
+// absolute link, resolved through the container's mounts) stops the
+// capture: the pod starts cold rather than risk the credential.
+func TestHostile_CaptureStopsOnUnresolvableCredentialPath(t *testing.T) {
+	defer func(r string) { cachedirPodsRoot = r }(cachedirPodsRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	pod := hostilePod(t, []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/torchinductor/via/token"}}, func(vol string) {
+		plant(t, filepath.Join(vol, filepath.FromSlash("cache/torchinductor/real/token")), hostileToken)
+		if err := os.Symlink("/opt/nvsnap/cache/torchinductor/real", filepath.Join(vol, filepath.FromSlash("cache/torchinductor/via"))); err != nil {
+			t.Fatal(err)
+		}
+	})
+	a, _ := fallbackAgent(t)
+	ctx := context.Background()
+	key := fnKey(t, a)
+	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err == nil {
+		t.Error("captured with a credential path it cannot resolve")
+	}
+	if found := secretsIn(t, a.config.CheckpointDir); len(found) > 0 {
+		t.Errorf("the credential was captured: %v", found)
+	}
+	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] == cachedirComplete {
+		t.Errorf("the rank is recorded complete: %v", d)
+	}
+}
+
+// resolveInVolume resolves as the container does, within the volume.
+func TestResolveInVolume(t *testing.T) {
+	vol := t.TempDir()
+	plant(t, filepath.Join(vol, "a", "real", "f"), "x")
+	for link, target := range map[string]string{"a/rel": "real", "a/up": "../a/real", "a/abs": "/a/real", "a/out": "../../x", "a/loop": "loop"} {
+		if err := os.Symlink(target, filepath.Join(vol, filepath.FromSlash(link))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(vol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	for rel, want := range map[string]string{"a/rel/f": "a/real/f", "a/up/f": "a/real/f", "a/rel/missing/f": "a/real/missing/f", ".": ".", "a/real": "a/real"} {
+		if got, err := resolveInVolume(root, rel); err != nil || got != want {
+			t.Errorf("%s: %q %v, want %q", rel, got, err, want)
+		}
+	}
+	if _, err := resolveInVolume(root, "a/out/f"); !errors.Is(err, errOutsideVolume) {
+		t.Errorf("a link out of the volume: %v", err)
+	}
+	for _, rel := range []string{"a/abs/f", "a/loop/f"} {
+		if _, err := resolveInVolume(root, rel); err == nil || errors.Is(err, errOutsideVolume) {
+			t.Errorf("%s resolved: %v", rel, err)
+		}
 	}
 }

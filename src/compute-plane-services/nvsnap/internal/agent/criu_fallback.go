@@ -901,11 +901,30 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 		return cachedirManifest{}, err
 	}
 	defer func() { _ = root.Close() }()
-	refused := map[inode]bool{}
+	// Refused by path, as written and as resolved (a file replaced since
+	// is still refused), and by identity (a hard link, or another way
+	// there).
+	refused, refusedPaths := map[inode]bool{}, []string{}
 	for _, rel := range denied {
-		if fi, serr := root.Stat(rel); serr == nil {
+		resolved, rerr := resolveInVolume(root, rel)
+		if errors.Is(rerr, errOutsideVolume) {
+			continue // nothing of the volume
+		}
+		if rerr != nil {
+			return cachedirManifest{}, fmt.Errorf("cannot tell what %s is in the cachedir, so nothing is captured: %w", rel, rerr)
+		}
+		refusedPaths = append(refusedPaths, path.Clean(rel), resolved)
+		if fi, serr := root.Stat(resolved); serr == nil {
 			refused[inodeOf(fi)] = true
 		}
+	}
+	underRefused := func(rel string) bool {
+		for _, d := range refusedPaths {
+			if d == "." || rel == d || strings.HasPrefix(rel, d+"/") {
+				return true
+			}
+		}
+		return false
 	}
 	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
@@ -922,7 +941,7 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 		if err != nil {
 			return err
 		}
-		if refused[inodeOf(info)] {
+		if refused[inodeOf(info)] || underRefused(rel) {
 			if info.IsDir() {
 				return fs.SkipDir
 			}
@@ -972,6 +991,48 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 		return cachedirManifest{}, err
 	}
 	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
+}
+
+// errOutsideVolume is a path that leaves the cachedir volume.
+var errOutsideVolume = errors.New("outside the cachedir volume")
+
+// resolveInVolume resolves rel in the volume at root as the container
+// resolves it, following relative symbolic links; a missing component
+// ends it, the rest joined as written. An absolute link is resolved by
+// the container through its mounts, which are not known here: an error.
+func resolveInVolume(root *os.Root, rel string) (string, error) {
+	parts, done := strings.Split(path.Clean(rel), "/"), "."
+	for hops := 0; len(parts) > 0; {
+		next := path.Join(done, parts[0])
+		parts = parts[1:]
+		if next == ".." || strings.HasPrefix(next, "../") {
+			return "", errOutsideVolume
+		}
+		fi, err := root.Lstat(next)
+		if errors.Is(err, fs.ErrNotExist) {
+			return path.Join(append([]string{next}, parts...)...), nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if fi.Mode()&fs.ModeSymlink == 0 {
+			done = next
+			continue
+		}
+		hops++
+		if hops > 40 {
+			return "", fmt.Errorf("%s: too many links", rel)
+		}
+		target, err := root.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if path.IsAbs(target) {
+			return "", fmt.Errorf("%s links to the absolute path %s", next, target)
+		}
+		parts = append(strings.Split(target, "/"), parts...)
+	}
+	return done, nil
 }
 
 // inode is a file's identity on the node.

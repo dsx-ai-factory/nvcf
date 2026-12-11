@@ -201,9 +201,9 @@ func expandEnvRefs(s string, defined map[string]string) string {
 // pods of other namespaces: admission gives no cachedir to a pod with
 // one, and the capture leaves out what is there.
 //
-// A value from a reference (valueFrom, envFrom) is not known here and is
-// not judged; a file at it is still left out of a capture when it has
-// more than one link, or is outside the compile caches.
+// A value admission cannot know (envFrom, or valueFrom other than
+// envValueKnown) may be such a path: the container denies the whole
+// volume ("."), so the pod starts cold.
 func CachedirEnvDenied(pod *corev1.Pod) []string {
 	var out []string
 	cs := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
@@ -218,6 +218,10 @@ func CachedirEnvDenied(pod *corev1.Pod) []string {
 		if len(mounts) == 0 {
 			continue
 		}
+		if len(c.EnvFrom) > 0 {
+			out = append(out, ".")
+			continue
+		}
 		judge := func(name, value string) {
 			for _, p := range filepath.SplitList(value) {
 				if rel, ok := inCachedirVolume(mounts, p); ok && !cachedirPathSafe(name, rel) {
@@ -228,7 +232,10 @@ func CachedirEnvDenied(pod *corev1.Pod) []string {
 		defined := map[string]string{}
 		for _, e := range c.Env {
 			if e.ValueFrom != nil {
-				delete(defined, e.Name)
+				if !envValueKnown(e.ValueFrom) {
+					out = append(out, ".")
+				}
+				defined[e.Name] = "_" // a name, never a path
 				continue
 			}
 			v := expandEnvRefs(e.Value, defined)
@@ -238,6 +245,23 @@ func CachedirEnvDenied(pod *corev1.Pod) []string {
 		judge("", expandEnvRefs(c.WorkingDir, defined))
 	}
 	return out
+}
+
+// envValueKnown reports a valueFrom whose value is never a path: a
+// resource quantity, or a fixed pod field (a name, uid or address).
+func envValueKnown(src *corev1.EnvVarSource) bool {
+	if src.ResourceFieldRef != nil {
+		return true
+	}
+	if src.FieldRef == nil {
+		return false
+	}
+	switch src.FieldRef.FieldPath {
+	case "metadata.name", "metadata.namespace", "metadata.uid", "spec.nodeName", "spec.serviceAccountName",
+		"status.hostIP", "status.hostIPs", "status.podIP", "status.podIPs":
+		return true
+	}
+	return false
 }
 
 // inCachedirVolume maps p, a path in a container, to its path in the
