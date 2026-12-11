@@ -20,6 +20,7 @@ Status: built, behind `agent.restoreCapturedAddress` (default off); section 7 li
 - [5. A with reuse guards](#5-a-with-reuse-guards)
 - [6. Verification](#6-verification)
 - [7. Before default on, and later](#7-before-default-on-and-later)
+- [8. Captured names follow the new pods](#8-captured-names-follow-the-new-pods)
 <!-- /toc -->
 
 ## 1. Problem
@@ -131,3 +132,23 @@ gets the same guards, except for the fallback above.
   same for IPv6; detection of such a conflict (logged with the pod).
 - The cause is upstream: NCCL binds lazily created listeners to the address it read at startup. Binding them to the
   wildcard, or re-reading the address, would remove the need for the alias.
+
+## 8. Captured names follow the new pods
+
+Scope: `internal/agent/restore_hostnames.go`. A group capture records each pod's own names (kubelet's `/etc/hosts`
+line for the pod address). A group restore writes every captured name, with the new address of the pod that holds its
+rank, into each placeholder's `/etc/hosts` as one marked block, before the processes resume, and keeps the block there
+when kubelet rewrites the file.
+
+A name the plan cannot place fails the group restore before any member restores: a name two captured pods claim, or
+a member captured without names beside members with them.
+
+**Collision with the destination.** When a line the destination pod already has (kubelet's, a `hostAliases` entry,
+a sidecar's) gives a captured name another address, that member's restore fails. glibc's `gethostbyname` returns the
+first line naming it and `getaddrinfo` and Go every line's address, so no line the restore writes makes the restored
+peer the only answer. The restore writes nothing (no partial block), records nothing, and fails with the colliding names
+as its reason (`hostNameCollision`). The pod then falls back to its cachedir or a cold start. A name the destination
+gives the same address is no collision. Names are matched without case.
+
+After a successful restore, a collision a sidecar adds is logged by the keeper, which then leaves the file as it is; it
+never writes a partial block.

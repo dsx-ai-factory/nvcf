@@ -123,7 +123,7 @@ func TestGroupHostAliases(t *testing.T) {
 
 func TestWithHostAliases_KeepsKubeletsLinesAndReplacesItsOwnBlock(t *testing.T) {
 	a1 := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0.dsv-0.old.svc.cluster.local", "ldr-0"}}}
-	out, _, err := withHostAliases([]byte(kubeletHosts), a1)
+	out, err := withHostAliases([]byte(kubeletHosts), a1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestWithHostAliases_KeepsKubeletsLinesAndReplacesItsOwnBlock(t *testing.T) 
 	}
 	// A second restore of the same pod replaces the block, not appends.
 	a2 := []hostAlias{{IP: "10.0.0.7", Names: []string{"ldr-0.dsv-0.old.svc.cluster.local"}}}
-	out2, _, err := withHostAliases(out, a2)
+	out2, err := withHostAliases(out, a2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,14 +144,14 @@ func TestWithHostAliases_KeepsKubeletsLinesAndReplacesItsOwnBlock(t *testing.T) 
 		t.Errorf("block not replaced:\n%s", out2)
 	}
 	// No aliases removes the block.
-	out3, _, err := withHostAliases(out2, nil)
+	out3, err := withHostAliases(out2, nil)
 	if err != nil || string(out3) != kubeletHosts {
 		t.Errorf("block not removed (%v):\n%s", err, out3)
 	}
-	if _, _, err := withHostAliases([]byte(kubeletHosts+hostsBlockBegin+"\n10.0.0.1 x\n"), a1); err == nil {
+	if _, err := withHostAliases([]byte(kubeletHosts+hostsBlockBegin+"\n10.0.0.1 x\n"), a1); err == nil {
 		t.Error("unterminated block: no error")
 	}
-	if _, _, err := withHostAliases([]byte(kubeletHosts), []hostAlias{{IP: "10.0.0.1", Names: []string{"a b"}}}); err == nil {
+	if _, err := withHostAliases([]byte(kubeletHosts), []hostAlias{{IP: "10.0.0.1", Names: []string{"a b"}}}); err == nil {
 		t.Error("name with a space: no error")
 	}
 }
@@ -168,7 +168,7 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	}
 	before, _ := os.Stat(p)
 	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0.dsv-0.old.svc.cluster.local"}}}
-	if _, err := ensureHostAliases(base, 7, aliases); err != nil {
+	if err := ensureHostAliases(base, 7, aliases); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.Stat(p)
@@ -179,7 +179,7 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	if !strings.Contains(string(b), "10.0.0.9\tldr-0.dsv-0.old.svc.cluster.local") {
 		t.Errorf("not written:\n%s", b)
 	}
-	if _, err := ensureHostAliases(base, 8, aliases); err == nil {
+	if err := ensureHostAliases(base, 8, aliases); err == nil {
 		t.Error("missing placeholder hosts file: no error (the restore must fail, not run with stale names)")
 	}
 	if err := (&Agent{}).pointRestoredHostNames(base, 8, nil, quietFabricLog()); err != nil {
@@ -237,7 +237,7 @@ func TestHostsFileReads_AreBounded(t *testing.T) {
 		t.Errorf("4 MiB hosts file: names %v, want an error", got)
 	}
 	aliases := []hostAlias{{IP: "10.0.0.9", Names: []string{"ldr-0"}}}
-	if _, err := ensureHostAliases(base, 42, aliases); err == nil {
+	if err := ensureHostAliases(base, 42, aliases); err == nil {
 		t.Error("4 MiB hosts file: restore wrote it, want an error")
 	}
 	if b, _ := os.ReadFile(p); string(b) != huge {
@@ -259,7 +259,7 @@ func TestHostsFile_LongLineNeitherTruncatesNorHidesNames(t *testing.T) {
 	}
 	base := t.TempDir()
 	p := fakeHostsProc(t, base, 42, hosts, 1)
-	if _, err := ensureHostAliases(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err != nil {
+	if err := ensureHostAliases(base, 42, []hostAlias{{IP: "10.0.0.9", Names: []string{"old-ldr"}}}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(p)
@@ -267,7 +267,7 @@ func TestHostsFile_LongLineNeitherTruncatesNorHidesNames(t *testing.T) {
 		t.Errorf("rewritten file lost lines after the long one (%d bytes, want > %d)", len(b), len(hosts))
 	}
 	// A line longer than the whole bound: refused, never written back cut.
-	if out, _, err := withHostAliases([]byte("# x\n"+strings.Repeat("y", maxHostsBytes+2)+"\n10.0.0.1 z\n"),
+	if out, err := withHostAliases([]byte("# x\n"+strings.Repeat("y", maxHostsBytes+2)+"\n10.0.0.1 z\n"),
 		[]hostAlias{{IP: "10.0.0.9", Names: []string{"n"}}}); err == nil {
 		t.Errorf("line over the bound: %d bytes back, want an error", len(out))
 	}
@@ -488,7 +488,7 @@ func TestEnsureHostAliases_RetriesARewriteAndRefusesAnotherFile(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 		_ = os.WriteFile(p, []byte(kubeletHosts), 0o644)
 	}()
-	_, err := ensureHostAliases(base, 42, aliases)
+	err := ensureHostAliases(base, 42, aliases)
 	<-done
 	want := kubeletHosts + hostsBlockBegin + "\n10.0.0.9\tx\n" + hostsBlockEnd + "\n"
 	if b, _ := os.ReadFile(p); err != nil || string(b) != want {
@@ -498,7 +498,7 @@ func TestEnsureHostAliases_RetriesARewriteAndRefusesAnotherFile(t *testing.T) {
 	if err := os.WriteFile(p, []byte(other), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ensureHostAliases(base, 42, aliases); err == nil {
+	if err := ensureHostAliases(base, 42, aliases); err == nil {
 		t.Error("a file without kubelet's header written on")
 	}
 	if b, _ := os.ReadFile(p); string(b) != other {
@@ -545,97 +545,128 @@ func resolveAll(hosts, name string) []string {
 
 // A destination pod's own lines (kubelet's, a hostAliases entry, a
 // sidecar's) may name a captured name with another address. glibc returns
-// the first match and getaddrinfo and Go return every match, so the
-// restore's line cannot win both: that name is refused (left out of the
-// block, logged), and every name the block does hold resolves to the
-// restored peer alone, in both resolvers.
-func TestWithHostAliases_DestinationCollisionResolvesToTheRestoredPeerOrIsRefused(t *testing.T) {
+// the first match and getaddrinfo and Go return every match, so no line the
+// restore writes makes the restored peer the only answer. The restore fails:
+// it writes nothing (no partial block), records nothing, keeps nothing, and
+// its error names every colliding name. The pod then falls back (cachedir or
+// a cold start).
+func TestPointRestoredHostNames_DestinationCollisionFailsTheRestore(t *testing.T) {
 	dest := kubeletHosts + "# Entries added by HostAliases.\n10.7.7.7\tLDR-0\tmetrics\n"
 	aliases := []hostAlias{
 		{IP: "10.1.0.10", Names: []string{"ldr-0.g-0.old.svc.cluster.local", "ldr-0"}},
 		{IP: "10.1.0.11", Names: []string{"metrics", "wkr-0"}},
-		// The destination's own line for this pod, same address: no collision.
-		{IP: "10.245.21.34", Names: []string{"dsv-0-decode-0-decode-ldr-0"}},
 	}
 	base := t.TempDir()
 	p := fakeHostsProc(t, base, 4242, dest, 777)
 	a := hostNamesTestAgent(t, base, 4242)
-	l, logged := logrustest.NewNullLogger()
-	if err := a.pointRestoredHostNames(base, 4242, aliases, logrus.NewEntry(l)); err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
-	out, _ := os.ReadFile(p)
-	s := string(out)
-	if !strings.HasPrefix(s, dest) {
-		t.Errorf("the destination's lines changed:\n%s", s)
+	err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog())
+	if err == nil {
+		t.Fatal("a captured name the destination gives another address: restore went on, want it to fail")
 	}
-	refused := []string{"ldr-0", "metrics"}
-	for _, n := range refused {
-		found := false
-		for _, e := range logged.AllEntries() {
-			found = found || strings.Contains(fmt.Sprint(e.Data["refused"]), n)
-		}
-		if !found {
-			t.Errorf("refused name %s not logged", n)
+	for _, n := range []string{"ldr-0", "metrics"} {
+		if !strings.Contains(err.Error(), n) {
+			t.Errorf("error does not name the colliding name %s: %v", n, err)
 		}
 	}
-	for _, a := range aliases {
-		for _, n := range a.Names {
-			if slices.Contains(refused, n) {
-				continue
-			}
-			if got := resolveFirst(s, n); got != a.IP {
-				t.Errorf("glibc first match for %s: %s, want the restored peer %s", n, got, a.IP)
-			}
-			if got := resolveAll(s, n); !reflect.DeepEqual(got, []string{a.IP}) {
-				t.Errorf("getaddrinfo/Go for %s: %v, want the restored peer %s alone", n, got, a.IP)
-			}
-		}
+	if b, _ := os.ReadFile(p); string(b) != dest {
+		t.Errorf("the placeholder's /etc/hosts was written on a collision:\n%s", b)
 	}
-	block := s[strings.Index(s, hostsBlockBegin):]
-	for _, n := range refused {
-		if resolveFirst(block, n) != "" {
-			t.Errorf("refused name %s is in the block:\n%s", n, block)
-		}
+	if ents, _ := os.ReadDir(a.hostAliasRecordDir()); len(ents) != 0 {
+		t.Errorf("a failed restore left %d keeper records", len(ents))
+	}
+	a.hostAliases.mu.Lock()
+	kept := len(a.hostAliases.running)
+	a.hostAliases.mu.Unlock()
+	if kept != 0 {
+		t.Errorf("a failed restore left %d keepers running", kept)
 	}
 }
 
-// The wiring: the restore and the keeper refuse a colliding name, also one
-// a sidecar adds after the restore, and log it.
-func TestHostAliasKeeper_RefusesANameTheDestinationLaterClaims(t *testing.T) {
+// The destination's own line for the restored pod itself (same address) is
+// no collision, and a name matched without case is one.
+func TestPointRestoredHostNames_SameAddressIsNoCollision(t *testing.T) {
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
+	a := hostNamesTestAgent(t, base, 4242)
+	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+	aliases := []hostAlias{
+		{IP: "10.1.0.10", Names: []string{"ldr-0"}},
+		{IP: "10.245.21.34", Names: []string{"DSV-0-decode-0-decode-ldr-0"}},
+	}
+	if err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog()); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(p)
+	for _, al := range aliases {
+		for _, n := range al.Names {
+			if got := resolveFirst(string(b), n); !strings.EqualFold(got, al.IP) {
+				t.Errorf("glibc first match for %s: %s, want %s", n, got, al.IP)
+			}
+			if got := resolveAll(string(b), n); !reflect.DeepEqual(got, []string{al.IP}) {
+				t.Errorf("getaddrinfo/Go for %s: %v, want %s alone", n, got, al.IP)
+			}
+		}
+	}
+	other := kubeletHosts + "10.9.9.9 dsv-0-DECODE-0-decode-ldr-0\n"
+	fakeHostsProc(t, base, 4343, other, 1)
+	t.Cleanup(func() { setFakeStart(t, base, 4343, 2) })
+	if err := a.pointRestoredHostNames(base, 4343, aliases, quietFabricLog()); err == nil {
+		t.Error("a name another line gives another address, in other case: written, want a collision")
+	}
+}
+
+// The wiring: Restore itself fails on a collision, with the collision as
+// its reason, before anything else of the restore runs.
+func TestRestore_DestinationCollisionIsTheFailureReason(t *testing.T) {
+	base := t.TempDir()
+	dest := kubeletHosts + "10.7.7.7\tldr-0\n"
+	p := fakeHostsProc(t, base, 4242, dest, 777)
+	a := hostNamesTestAgent(t, base, 4242)
+	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
+	err := restoreIntoFakePlaceholder(t, a, 4242, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0", "wkr-0"}}})
+	if err == nil || strings.Contains(err.Error(), "test-not-run") || !strings.Contains(err.Error(), "ldr-0") {
+		t.Fatalf("restore: %v, want it to fail on the collision of ldr-0", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != dest {
+		t.Errorf("the placeholder's /etc/hosts was written on a collision:\n%s", b)
+	}
+}
+
+// After the restore, a sidecar may claim a restored name for another
+// address. The keeper never writes a partial block: it leaves the file as
+// it is and says which name collides.
+func TestHostAliasKeeper_WritesNoPartialBlockOnALaterCollision(t *testing.T) {
 	old := hostAliasKeepInterval
 	hostAliasKeepInterval = 10 * time.Millisecond
 	t.Cleanup(func() { hostAliasKeepInterval = old })
 	base := t.TempDir()
-	p := fakeHostsProc(t, base, 4242, kubeletHosts+"10.7.7.7\tldr-0\n", 777)
+	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
 	a := hostNamesTestAgent(t, base, 4242)
+	l, logged := logrustest.NewNullLogger()
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0", "wkr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, 4242, aliases, logrus.NewEntry(l)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
-	b, _ := os.ReadFile(p)
-	if got := resolveAll(string(b), "ldr-0"); !reflect.DeepEqual(got, []string{"10.7.7.7"}) {
-		t.Errorf("a colliding name was written: ldr-0 -> %v\n%s", got, b)
-	}
-	if got := resolveAll(string(b), "wkr-0"); !reflect.DeepEqual(got, []string{"10.1.0.10"}) {
-		t.Errorf("wkr-0 -> %v\n%s", got, b)
-	}
-	// A sidecar claims wkr-0 for another address after the restore.
 	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, _ = f.WriteString("10.8.8.8 WKR-0\n")
 	_ = f.Close()
+	want, _ := os.ReadFile(p)
 	waitHostsCond(t, func() bool {
-		b, _ := os.ReadFile(p)
-		return !strings.Contains(string(b), "10.1.0.10")
-	}, "the keeper drops a name the destination now claims")
-	b, _ = os.ReadFile(p)
-	if !strings.HasSuffix(string(b), "10.8.8.8 WKR-0\n") {
-		t.Errorf("the sidecar's line was changed:\n%s", b)
+		for _, e := range logged.AllEntries() {
+			if e.Level == logrus.WarnLevel && e.Data[logrus.ErrorKey] != nil && strings.Contains(fmt.Sprint(e.Data[logrus.ErrorKey]), "wkr-0") {
+				return true
+			}
+		}
+		return false
+	}, "the keeper says wkr-0 collides")
+	time.Sleep(10 * hostAliasKeepInterval)
+	if b, _ := os.ReadFile(p); string(b) != string(want) {
+		t.Errorf("the keeper rewrote the file on a collision:\n%s\nwant:\n%s", b, want)
 	}
 }
 
