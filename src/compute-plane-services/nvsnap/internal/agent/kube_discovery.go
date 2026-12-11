@@ -18,22 +18,21 @@ package agent
 // objects and the rank's address (registrationsOf); the restore writes
 // them again for the placeholder pod it restores into, named after it,
 // owned by it, with the captured address replaced by the placeholder's
-// wherever the objects name it (writeRegistrations): the endpoints'
-// transports, and the URLs of the model card's files on the worker's
-// system port, from which a frontend that has not loaded the model yet
-// fetches its tokenizer. The worker's instance
+// where a peer connects (writeRegistrations, endpointHost): the host of
+// the endpoints' transports, and of the URLs of the model card's files on
+// the worker's system port, from which a frontend that has not loaded the
+// model yet fetches its tokenizer. Their paths keep the captured text. The worker's instance
 // IDs in the objects stay those it was captured with: the restored
 // process answers to them.
 //
-// When they are written depends on what holds the rank's readiness: a
-// placeholder whose GPU container has no readiness probe gets them only
-// once the restore succeeded, so nothing routes to it
-// (readyOnlyOnceRestored, of the placeholder's own spec). A frontend joins an object that appears after its
-// container is ready, so a late write only delays the route. The
-// restored process does not need its object meanwhile: Dynamo writes
-// it when it registers, which a restored process has done already.
-// Agents that know only the first key find no registration for such a
-// rank and start it cold, as they would have refused its capture.
+// They are written only once the restore succeeded, whatever holds the
+// rank's readiness: a placeholder can look ready before its engine is
+// restored (a sidecar may answer its GPU container's probe on the shared
+// pod network), and nothing may route to it meanwhile. A frontend joins
+// an object that appears after its container is ready, so a late write
+// only delays the route. The restored process does not need its object
+// meanwhile: Dynamo writes it when it registers, which a restored process
+// has done already.
 //
 // Both ends fail closed. A rank whose registration cannot be read, or
 // whose transports or URLs name an address other than its pod's, is not
@@ -71,13 +70,11 @@ import (
 var dynamoWorkerMetadata = schema.GroupVersionResource{Group: "nvidia.com", Version: "v1alpha1", Resource: "dynamoworkermetadatas"}
 
 // kubeRegistrationKey in a group record holds rank i's registrations
-// (rankRegistrations, JSON), written before its restore.
+// (rankRegistrations, JSON).
 const kubeRegistrationKey = "kubeRegistrations.%d"
 
-// kubeRegistrationAfterRestoreKey holds instead the registrations of a
-// captured rank whose GPU container had no readiness probe
-// (readyOnlyOnceRestored). The key is the capture's; when a restore writes
-// them is the placeholder's (writeRegistrations).
+// kubeRegistrationAfterRestoreKey is read as kubeRegistrationKey: earlier
+// captures kept some ranks' registrations under it. No capture writes it.
 const kubeRegistrationAfterRestoreKey = "kubeRegistrationsAfterRestore.%d"
 
 // isKubeRegistrationKey reports whether k is a rank's registrations in a
@@ -189,26 +186,6 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 	return out, nil
 }
 
-// readyOnlyOnceRestored fails for a rank a frontend could route to before
-// its restore runs, were its registration written then: one whose GPU
-// container has no readiness probe. A frontend reads a worker's readiness
-// by its own discovery mode, which the worker's spec does not tell; in
-// container mode it takes the container's own readiness, which nvsnap's
-// readiness gate does not reach, and an unprobed container is ready while
-// it is still a placeholder. A probed one is held by its probe, and in pod
-// mode the gate holds the pod: writing such a rank's registration after
-// its restore (kubeRegistrationAfterRestoreKey) only delays a route that
-// waits for the restore anyway.
-func readyOnlyOnceRestored(pod *corev1.Pod) error {
-	name := gpuContainer(pod)
-	for _, c := range pod.Spec.Containers {
-		if c.Name == name && c.ReadinessProbe == nil {
-			return fmt.Errorf("container %s of pod %s has no readiness probe: a frontend could route to it before its restore", name, pod.Name)
-		}
-	}
-	return nil
-}
-
 // recordRegistrations reads every Kubernetes-discovery rank's
 // registrations into data, a group record's capture outcome.
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
@@ -229,11 +206,7 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		if total += len(b); total > kubeRegistrationBudget {
 			return nil, fmt.Errorf("the ranks' registrations take more than %d bytes", kubeRegistrationBudget)
 		}
-		key := kubeRegistrationKey
-		if readyOnlyOnceRestored(r) != nil {
-			key = kubeRegistrationAfterRestoreKey
-		}
-		data[fmt.Sprintf(key, i)] = string(b)
+		data[fmt.Sprintf(kubeRegistrationKey, i)] = string(b)
 	}
 	return data, nil
 }
@@ -247,12 +220,12 @@ type pendingRegistration struct {
 	spec       map[string]any
 }
 
-// writeRegistrations writes, for every rank of a group restore, the
+// writeRegistrations prepares, for every rank of a group restore, the
 // registrations its capture kept (record, the group record's data), as
-// the placeholder pod's. Those of a rank a frontend could route to while
-// it is a placeholder are not written: they are returned, checked and
-// their instance IDs claimed, for writeRestoredRegistrations once the
-// restore succeeded.
+// the placeholder pod's: it checks them, moves them to the placeholder's
+// addresses and claims their instance IDs, and returns them for
+// writeRestoredRegistrations once the restore succeeded. None is written
+// before: a placeholder can look ready while its engine is not restored.
 func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	var later []pendingRegistration
 	for i, p := range ranks {
@@ -263,11 +236,6 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			}
 			v = w
 		}
-		// Whether a frontend could route to the placeholder before its
-		// restore is the placeholder's own spec, not the captured pod's:
-		// a rollout may drop a readiness probe or change the discovery
-		// mode without changing what is restored.
-		after := readyOnlyOnceRestored(p) != nil
 		if v == "" {
 			if kubeDiscoveryRank(p) {
 				return nil, fmt.Errorf("rank %d (%s) registers through Kubernetes, and its capture kept no registration", i, p.Name)
@@ -293,13 +261,10 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
-			if after {
-				later = append(later, pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
-				continue
-			}
-			if err := a.applyRegistration(ctx, p, p.Name+o.Suffix, o.Controller, spec); err != nil {
+			if err := a.registrationNameFree(ctx, p, p.Name+o.Suffix); err != nil {
 				return nil, err
 			}
+			later = append(later, pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
 		}
 	}
 	return later, nil
@@ -385,6 +350,25 @@ func (a *Agent) applyRegistration(ctx context.Context, pod *corev1.Pod, name str
 	return nil
 }
 
+// registrationNameFree fails when another pod's DynamoWorkerMetadata has
+// the name a restored rank's registration takes, so the restore does not
+// run only to find, once it succeeded, that it cannot be routed to.
+func (a *Agent) registrationNameFree(ctx context.Context, pod *corev1.Pod, name string) error {
+	cur, err := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(pod.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get DynamoWorkerMetadata %s/%s: %w", pod.Namespace, name, err)
+	}
+	for _, r := range cur.GetOwnerReferences() {
+		if r.UID == pod.UID {
+			return nil
+		}
+	}
+	return fmt.Errorf("DynamoWorkerMetadata %s/%s exists and is not the placeholder's", pod.Namespace, name)
+}
+
 // podIPsOf returns the pod's addresses: status.podIPs, and status.podIP
 // when it is not among them.
 func podIPsOf(pod *corev1.Pod) []string {
@@ -400,17 +384,17 @@ func podIPsOf(pod *corev1.Pod) []string {
 	return out
 }
 
-// movePodAddresses returns spec (JSON) with each address of the captured
-// pod (old) replaced by the placeholder's address of the same family
-// (new). Addresses are compared as parsed addresses (addressTokens), so
-// every form matches: IPv4, IPv6 in any notation, an IPv4-mapped IPv6
-// address (which keeps its form, ::ffff: and the placeholder's IPv4
-// address), bracketed or not. It fails when the result would still
-// advertise an address that is not the placeholder's where a peer
-// connects (foreignAddress): one of a family the placeholder has no
-// address of, or one the capture did not know to move. Such a
-// registration is not written: it would route to the captured pod's
-// address.
+// movePodAddresses returns spec (JSON) with the captured pod's addresses
+// (old) replaced by the placeholder's address of the same family (new)
+// where a peer connects, and only there: the host of a URL, or the host
+// of a transport (endpointHost). A path, a query string or other text
+// keeps the captured text, even where it names the old address.
+// Addresses are compared parsed and unmapped, so every form matches; an
+// IPv4-mapped IPv6 host keeps its form. It fails when the result would
+// still name a host that is not the placeholder's address
+// (foreignAddress): one of a family the placeholder has no address of,
+// one the capture did not know to move, or a name. Such a registration is
+// not written: it would route to the captured pod's address.
 func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, error) {
 	// Numbers decoded exactly: instance IDs are integers of up to 53 bits.
 	d := json.NewDecoder(bytes.NewReader(spec))
@@ -430,32 +414,22 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 	}
 	from := parseAddrs(old)
 	walkStrings(v, false, func(s string, transport bool) string {
-		if !transport && !strings.Contains(s, "://") {
-			return s // text no peer connects to, such as a display name
+		h, ok := endpointHost(s, transport)
+		if !ok || h.kind != hostAddr || !slices.Contains(from, h.addr) {
+			return s
 		}
-		var b strings.Builder
-		last := 0
-		for _, t := range addressTokens(s) {
-			if t.unparsed || !slices.Contains(from, t.addr) {
-				continue
-			}
-			to := v6
-			if t.addr.Is4() {
-				to = v4
-			}
-			if !to.IsValid() {
-				continue // left as it is: foreignAddress refuses it
-			}
-			b.WriteString(s[last:t.start])
-			if t.mapped {
-				b.WriteString(netip.AddrFrom16(to.As16()).String())
-			} else {
-				b.WriteString(to.String())
-			}
-			last = t.end
+		to := v6
+		if h.addr.Is4() {
+			to = v4
 		}
-		b.WriteString(s[last:])
-		return b.String()
+		if !to.IsValid() {
+			return s // left as it is: foreignAddress refuses it
+		}
+		text := to.String()
+		if h.mapped {
+			text = netip.AddrFrom16(to.As16()).String()
+		}
+		return s[:h.start] + text + s[h.end:]
 	})
 	moved, err := json.Marshal(v)
 	if err != nil {
@@ -479,12 +453,10 @@ func parseAddrs(ips []string) []netip.Addr {
 	return out
 }
 
-// foreignAddress returns an address other than ips that spec names where
-// a peer would connect to it: an address (addressTokens, compared as
-// parsed addresses), or a host name, in a string under a "transport" key,
-// or in a URL. A run that looks like an IPv6 address but does not parse
-// as one (an address with its port and no brackets) is foreign too: the
-// restore cannot tell what to replace. "" when there is none.
+// foreignAddress returns the host, other than an address of ips, that
+// spec names where a peer connects (endpointHost): another address, a
+// name, or a host it cannot tell, such as an IPv6 address with its port
+// and no brackets. "" when there is none.
 func foreignAddress(spec json.RawMessage, ips []string) string {
 	var v any
 	if err := json.Unmarshal(spec, &v); err != nil {
@@ -493,123 +465,140 @@ func foreignAddress(spec json.RawMessage, ips []string) string {
 	own := parseAddrs(ips)
 	other := ""
 	walkStrings(v, false, func(s string, transport bool) string {
-		if other != "" || (!transport && !strings.Contains(s, "://")) {
+		if other != "" {
 			return s
 		}
-		toks := addressTokens(s)
-		if strings.Contains(s, "://") {
-			// A URL's host, with or without a port: a name the restore
-			// cannot move.
-			if u, err := url.Parse(s); err == nil {
-				if h := u.Hostname(); h != "" {
-					if _, perr := netip.ParseAddr(h); perr != nil {
-						other = s
-						return s
-					}
-				}
-			}
-		}
-		if len(toks) == 0 && hostPort.MatchString(s) {
-			// A host named, not addressed: the restore cannot move it.
+		h, ok := endpointHost(s, transport)
+		switch {
+		case !ok:
+		case h.kind != hostAddr:
 			other = s
-			return s
-		}
-		for _, t := range toks {
-			if t.unparsed || !slices.Contains(own, t.addr) {
-				other = s[t.start:t.end]
-				return s
-			}
+		case !slices.Contains(own, h.addr):
+			other = s[h.start:h.end]
 		}
 		return s
 	})
 	return other
 }
 
-// addrToken is an address addressTokens found in a string, at
-// [start, end).
-type addrToken struct {
+// hostKind is what endpointHost found where a peer connects.
+type hostKind int
+
+const (
+	hostAddr    hostKind = iota // an address
+	hostName                    // a host name, which a restore cannot move
+	hostUnclear                 // a host it cannot tell
+)
+
+// endpoint is the host endpointHost found in a string, at [start, end).
+type endpoint struct {
 	start, end int
+	kind       hostKind
 	// addr is the address, unmapped: an IPv4-mapped IPv6 address is its
 	// IPv4 address, and mapped is set.
 	addr   netip.Addr
 	mapped bool
-	// unparsed is a run that looks like an IPv6 address (it holds "::")
-	// but does not parse as one, such as an address with its port and no
-	// brackets.
-	unparsed bool
 }
 
-// addressTokens returns the addresses written in s, in order and not
-// overlapping. Each longest run of hex digits, colons and dots is one
-// candidate. One with a colon, not part of a longer run of letters and
-// digits, is an IPv6 address when it parses as one (in any notation,
-// IPv4-mapped included), or unparsed when it holds "::"; otherwise, and
-// for a run with no colon, the dotted-quad IPv4 addresses in it that are
-// not part of a longer run of digits and dots are (10.0.0.1 in
-// 10.0.0.1:80 and in a10.0.0.1, not in 10.0.0.12 nor 10.0.0.1.5).
-func addressTokens(s string) []addrToken {
-	var out []addrToken
-	for i := 0; i < len(s); {
-		if !isAddrChar(s[i]) {
-			i++
-			continue
-		}
-		j := i
-		for j < len(s) && isAddrChar(s[j]) {
-			j++
-		}
-		run := s[i:j]
-		bounded := (i == 0 || !isWordChar(s[i-1])) && (j == len(s) || !isWordChar(s[j]))
-		if strings.Contains(run, ":") && bounded {
-			if a, err := netip.ParseAddr(run); err == nil {
-				out = append(out, addrToken{start: i, end: j, addr: a.Unmap(), mapped: a.Is4In6()})
-				i = j
-				continue
+// endpointHost returns the host s names where a peer connects: the host of
+// a URL (scheme://[userinfo@]host[:port]), or, for a string under a
+// "transport" key, its leading host before any '/' ([IPv6], an address,
+// or host:port). ok is false when s names none.
+func endpointHost(s string, transport bool) (endpoint, bool) {
+	if i := strings.Index(s, "://"); i > 0 {
+		if u, err := url.Parse(s); err == nil && u.Host != "" {
+			start := i + 3
+			end := len(s)
+			if j := strings.IndexAny(s[start:], "/?#"); j >= 0 {
+				end = start + j
 			}
-			if strings.Contains(run, "::") {
-				out = append(out, addrToken{start: i, end: j, unparsed: true})
+			auth := s[start:end]
+			if at := strings.LastIndexByte(auth, '@'); at >= 0 {
+				start, auth = start+at+1, auth[at+1:]
+			}
+			if h, ok := hostIn(start, auth); ok {
+				return h, true
+			}
+			return endpoint{start: start, end: start + len(auth), kind: hostName}, true
+		}
+	}
+	if !transport {
+		return endpoint{}, false
+	}
+	lead := s
+	if j := strings.IndexByte(s, '/'); j >= 0 {
+		lead = s[:j]
+	}
+	return hostIn(0, lead)
+}
+
+// hostIn classifies hp, a host with or without a port at offset start.
+func hostIn(start int, hp string) (endpoint, bool) {
+	if strings.HasPrefix(hp, "[") {
+		if j := strings.IndexByte(hp, ']'); j > 0 {
+			if h, ok := addrAt(start+1, hp[1:j]); ok {
+				return h, true
 			}
 		}
-		out = append(out, ipv4In(s, i, j)...)
-		i = j
+		return endpoint{start: start, end: start + len(hp), kind: hostUnclear}, true
 	}
-	return out
-}
-
-// ipv4In returns the dotted-quad IPv4 addresses in s[i:j] that are not
-// part of a longer run of digits and dots.
-func ipv4In(s string, i, j int) []addrToken {
-	var out []addrToken
-	for k := i; k < j; {
-		if !isDigitOrDot(s[k]) {
-			k++
-			continue
-		}
-		l := k
-		for l < j && isDigitOrDot(s[l]) {
-			l++
-		}
-		if a, err := netip.ParseAddr(s[k:l]); err == nil && a.Is4() {
-			out = append(out, addrToken{start: k, end: l, addr: a})
-		}
-		k = l
+	if h, ok := addrAt(start, hp); ok {
+		return h, true
 	}
-	return out
+	if k := strings.LastIndexByte(hp, ':'); k > 0 && isPort(hp[k+1:]) {
+		host := hp[:k]
+		if strings.Contains(host, ":") && ipv6Like(host) {
+			// An IPv6 address with its port and no brackets.
+			return endpoint{start: start, end: start + len(hp), kind: hostUnclear}, true
+		}
+		if h, ok := addrAt(start, host); ok {
+			return h, true
+		}
+		if hostNameRe.MatchString(host) {
+			return endpoint{start: start, end: start + k, kind: hostName}, true
+		}
+	}
+	if strings.Contains(hp, "::") && ipv6Like(hp) {
+		return endpoint{start: start, end: start + len(hp), kind: hostUnclear}, true
+	}
+	return endpoint{}, false
 }
 
-func isAddrChar(c byte) bool {
-	return c == ':' || c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+// ipv6Like reports whether s is made of what an IPv6 address is: hex
+// digits, colons and dots.
+func ipv6Like(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c != ':' && c != '.' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
-func isWordChar(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+// addrAt is the address h at offset start, when h is one.
+func addrAt(start int, h string) (endpoint, bool) {
+	a, err := netip.ParseAddr(h)
+	if err != nil {
+		return endpoint{}, false
+	}
+	return endpoint{start: start, end: start + len(h), kind: hostAddr, addr: a.Unmap(), mapped: a.Is4In6()}, true
 }
 
-func isDigitOrDot(c byte) bool { return c == '.' || (c >= '0' && c <= '9') }
+func isPort(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
 
-// hostPort matches a host name with a port, as a transport or URL names a
-// peer by name.
-var hostPort = regexp.MustCompile(`(^|//)[A-Za-z][-A-Za-z0-9.]*:[0-9]+`)
+// hostNameRe matches a host name, as a transport names a peer by name.
+var hostNameRe = regexp.MustCompile(`^[A-Za-z][-A-Za-z0-9.]*$`)
 
 // walkStrings replaces, in place, every string of v with f's result; f
 // learns whether the string is under a "transport" key.
@@ -863,10 +852,9 @@ func (a *Agent) deleteRegistrationsOf(ctx context.Context, pods []*corev1.Pod) e
 }
 
 // unregisterRestored removes, best effort, the registration of a restored
-// pod whose engine died, ahead of the pod's deletion: a frontend takes a
-// container without a readiness probe as ready with no engine in it
-// (readyOnlyOnceRestored), and the objects outlive their pod until the
-// garbage collector removes them.
+// pod whose engine died, ahead of the pod's deletion: a frontend may take
+// its container as ready with no engine in it, and the objects outlive
+// their pod until the garbage collector removes them.
 func (a *Agent) unregisterRestored(ctx context.Context, pod *corev1.Pod) {
 	a.unregisterRestoredPods(ctx, []*corev1.Pod{pod})
 }

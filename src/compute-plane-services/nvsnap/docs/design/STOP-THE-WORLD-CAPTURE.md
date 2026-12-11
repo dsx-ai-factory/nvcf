@@ -99,14 +99,13 @@ Dynamo workers on Kubernetes discovery are routed to by their
 DynamoWorkerMetadata objects (`internal/agent/kube_discovery.go`). A restore
 writes them in this order:
 
-1. **Before the restore**, each rank's captured registration is written with
-   its placeholder's addresses, each family's for the captured pod's address
-   of that family (IPv4, IPv6). A registration that would still name another
-   address is not written, deferred or not, and the restore does not run.
-   A rank whose placeholder's GPU container has no readiness probe is the
-   exception (`readyOnlyOnceRestored`): a frontend could route to the
-   placeholder, so its registration waits.
-2. **After the restore succeeded**, those deferred registrations are written,
+1. **Before the restore**, nothing is written: a placeholder can look ready
+   before its engine is restored (a sidecar may answer its probe). Each
+   rank's captured registration is moved to its placeholder's addresses
+   (the hosts of its URLs and transports only) and its instance IDs are
+   claimed. A registration that would still name another host stops the
+   restore (`writeRegistrations`).
+2. **After the restore succeeded**, the registrations are written,
    all within one budget (`registrationRetry.total`, 30 s). If one cannot be
    written, `writeRestoredRegistrations` returns an error, and the restore
    is handled as one that did not run (`errCheckpointUnavailable` for a

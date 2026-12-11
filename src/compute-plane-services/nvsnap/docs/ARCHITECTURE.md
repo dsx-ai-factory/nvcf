@@ -363,21 +363,19 @@ is a group record: a ConfigMap naming every member's checkpoint
 3. A member whose new address collides with an old one is replaced
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
-   gets its captured `DynamoWorkerMetadata` back, owned by its placeholder and
-   moved to its addresses: each captured pod address, IPv4 or IPv6, becomes
-   the placeholder's address of the same family. Addresses are compared
-   parsed, so every written form matches (IPv4-mapped IPv6 included). A registration that would
-   still name another address where a peer connects (a family the
-   placeholder has no address of, or an address the capture did not know)
-   is not written, and the instance starts again (`movePodAddresses`,
-   `foreignAddress`). A capture refuses a registration that serves at an
-   address other than its pod's. When the placeholder's GPU container has no
-   readiness probe, the registration is written only once the restore
-   succeeded (its instance IDs are claimed before): a frontend in container
-   discovery mode takes the container's own readiness, which the readiness
-   gate does not reach. That is decided from the placeholder's spec
-   (`readyOnlyOnceRestored`). A write that still fails after 30 s fails the
-   restore (`internal/agent/kube_discovery.go` `writeRegistrations`,
+   gets its captured `DynamoWorkerMetadata` back, owned by its placeholder.
+   Only where a peer connects moves: the host of each URL and of each
+   transport becomes the placeholder's address of the same family
+   (addresses compared parsed, so every form matches). Paths, query strings
+   and other text keep the captured text. A registration that would still
+   name another host is not written, and the instance starts again
+   (`movePodAddresses`, `foreignAddress`, `endpointHost`). A capture
+   refuses a registration that serves at a host other than its pod's
+   address. Every registration is written only once the restore succeeded
+   (its instance IDs are claimed, and its name checked, before): a
+   placeholder can look ready before its engine is restored. A write that
+   still fails after 30 s fails the restore
+   (`internal/agent/kube_discovery.go` `writeRegistrations`,
    `writeRestoredRegistrations`, `unregisterRestored`).
 4. A restored GPU rank of a group of more than one pod is held at teardown:
    its placeholder, once its own workload has exited, stays until every rank

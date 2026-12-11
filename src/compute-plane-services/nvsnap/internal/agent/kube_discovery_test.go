@@ -11,7 +11,9 @@ import (
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	k8stesting "k8s.io/client-go/testing"
-	"reflect"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,11 +98,12 @@ func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"10.0.0.1:80/x", "10.9.9.9:80/x"},
 		{"tcp://10.0.0.1:5", "tcp://10.9.9.9:5"},
-		{"10.0.0.12:80", "10.0.0.12:80"}, // a longer address
-		{"110.0.0.1:80", "110.0.0.1:80"}, // a longer address
-		{"10.0.0.1.5", "10.0.0.1.5"},     // not an address
-		{"a10.0.0.1", "a10.9.9.9"},       // a letter bounds it
-		{"10.0.0.1,10.0.0.1", "10.9.9.9,10.9.9.9"},
+		{"10.0.0.12:80", "10.0.0.12:80"},                     // a longer address
+		{"110.0.0.1:80", "110.0.0.1:80"},                     // a longer address
+		{"10.0.0.1.5", "10.0.0.1.5"},                         // not an address
+		{"a10.0.0.1", "a10.0.0.1"},                           // not a host
+		{"10.0.0.1:80/10.0.0.1/x", "10.9.9.9:80/10.0.0.1/x"}, // the host only, not the path
+		{"http://10.0.0.1:9/v1/10.0.0.1/t?h=10.0.0.1", "http://10.9.9.9:9/v1/10.0.0.1/t?h=10.0.0.1"},
 	} {
 		// The other addresses are the destination's too: only what moves is
 		// at issue here, not what foreignAddress refuses.
@@ -108,40 +111,52 @@ func TestMovePodAddressesWholeAddressOnly(t *testing.T) {
 			t.Errorf("moved %q = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got := moveIn(t, "[fd00:0::5]:1 [fd00::50]:2 fd00::5", []string{"fd00::5"}, []string{"fd00:1::7", "fd00::50"}); got != "[fd00:1::7]:1 [fd00::50]:2 fd00:1::7" {
+	if got := moveIn(t, "[fd00:0::5]:1/fd00::5", []string{"fd00::5"}, []string{"fd00:1::7"}); got != "[fd00:1::7]:1/fd00::5" {
 		t.Errorf("moved IPv6 = %q", got)
 	}
 }
 
-// An address is found in any of its forms: IPv4, IPv6 bracketed with a
-// port or alone, IPv4-mapped; one written with its port and no brackets
-// is reported unparsed, as the restore cannot tell what to replace; a time
-// of day, a version and a longer run of digits and dots are not addresses.
-func TestAddressTokens(t *testing.T) {
-	for in, want := range map[string][]string{
-		"tcp://10.0.0.1:5/1.2.3/4.5.6.7.8 and 192.168.1.20": {"10.0.0.1", "192.168.1.20"},
-		"[fd00:0::5]:44325/x":                               {"fd00::5"},
-		"tcp://[fd00::5]:1":                                 {"fd00::5"},
-		"fd00::5:44325/x":                                   {"unparsed fd00::5:44325"},
-		"at 12:34:56":                                       nil,
-		"10.0.0.5:9090":                                     {"10.0.0.5"},
-		"node::ffff:10.0.0.5":                               {"10.0.0.5"},
-		"::ffff:10.0.0.5":                                   {"mapped 10.0.0.5"},
-		"[::ffff:a00:5]:1":                                  {"mapped 10.0.0.5"},
+// The host a peer connects to is found in a URL (its host only) or at the
+// head of a transport string: an address in any of its forms, a name, or
+// a host that cannot be told (an IPv6 address with its port and no
+// brackets). Other text names none.
+func TestEndpointHost(t *testing.T) {
+	for _, tc := range []struct {
+		in        string
+		transport bool
+		want      string
+	}{
+		{"tcp://10.0.0.1:5/1.2.3/4.5.6.7.8", false, "10.0.0.1"},
+		{"http://10.0.0.5:9/v1/10.0.0.6/x?h=10.0.0.7", false, "10.0.0.5"},
+		{"http://u@10.0.0.5/x", false, "10.0.0.5"},
+		{"[fd00:0::5]:44325/x", true, "fd00::5"},
+		{"tcp://[fd00::5]:1", false, "fd00::5"},
+		{"fd00::5:44325/x", true, "unclear"},
+		{"at 12:34:56", true, "none"},
+		{"10.0.0.5:9090", true, "10.0.0.5"},
+		{"10.0.0.5:9090", false, "none"},
+		{"::ffff:10.0.0.5", true, "mapped 10.0.0.5"},
+		{"[::ffff:a00:5]:1", true, "mapped 10.0.0.5"},
+		{"worker-old:44325/x", true, "name"},
+		{"http://worker-old/tokenizer.json", false, "name"},
+		{"Zmq", true, "none"},
+		{"Worker [fd00::5]", false, "none"},
 	} {
-		var got []string
-		for _, tk := range addressTokens(in) {
-			switch {
-			case tk.unparsed:
-				got = append(got, "unparsed "+in[tk.start:tk.end])
-			case tk.mapped:
-				got = append(got, "mapped "+tk.addr.String())
-			default:
-				got = append(got, tk.addr.String())
-			}
+		h, ok := endpointHost(tc.in, tc.transport)
+		got := "none"
+		switch {
+		case !ok:
+		case h.kind == hostName:
+			got = "name"
+		case h.kind == hostUnclear:
+			got = "unclear"
+		case h.mapped:
+			got = "mapped " + h.addr.String()
+		default:
+			got = h.addr.String()
 		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("addressTokens(%q) = %q, want %q", in, got, want)
+		if got != tc.want {
+			t.Errorf("endpointHost(%q, %v) = %s, want %s", tc.in, tc.transport, got, tc.want)
 		}
 	}
 }
@@ -266,9 +281,16 @@ func TestWriteRegistrations(t *testing.T) {
 		t.Fatal(err)
 	}
 	dyn := fakeDyn()
-	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset()}
+	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	placeholder := kubeRank("b", "w-new", "u-new", "10.0.0.2", "kubernetes")
-	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err != nil {
+	write := func() error {
+		later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder})
+		if err != nil {
+			return err
+		}
+		return dst.writeRestoredRegistrations(ctx, later)
+	}
+	if err := write(); err != nil {
 		t.Fatal(err)
 	}
 	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "w-new", metav1.GetOptions{})
@@ -284,7 +306,7 @@ func TestWriteRegistrations(t *testing.T) {
 		t.Errorf("transports not moved to the placeholder's address: %s", b)
 	}
 	// Driven again: the placeholder's own object is overwritten.
-	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder}); err != nil {
+	if err := write(); err != nil {
 		t.Errorf("second write: %v", err)
 	}
 }
@@ -497,10 +519,10 @@ func containerModeRank(ns, name, uid, ip string) *corev1.Pod {
 	return p
 }
 
-// A container-mode rank without a readiness probe is captured (it used to
-// be refused), its registration kept under the after-restore key; one
-// with a probe, and a pod-mode rank, keep the key written before.
-func TestRecordRegistrationsKeysByReadiness(t *testing.T) {
+// Every Kubernetes-discovery rank is captured under one key, probed or
+// not, in either mode; the key earlier captures used for some ranks is
+// still read, for its instance IDs too (identity pool).
+func TestRecordRegistrationsOneKey(t *testing.T) {
 	ctx := context.Background()
 	a := &Agent{dynClient: fakeDyn(
 		workerCR("a", "w0", "w0", "u0", true, workerSpec("10.0.0.1")),
@@ -517,26 +539,20 @@ func TestRecordRegistrationsKeysByReadiness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("a container-mode rank without a readiness probe refused: %v", err)
 	}
-	for k, want := range map[string]bool{
-		fmt.Sprintf(kubeRegistrationKey, 0): true, fmt.Sprintf(kubeRegistrationKey, 1): true,
-		fmt.Sprintf(kubeRegistrationAfterRestoreKey, 2): true,
-		fmt.Sprintf(kubeRegistrationKey, 2):             false,
-		fmt.Sprintf(kubeRegistrationAfterRestoreKey, 0): false, fmt.Sprintf(kubeRegistrationAfterRestoreKey, 1): false,
-	} {
-		if got := data[k] != ""; got != want {
-			t.Errorf("key %s present = %v, want %v (keys %v)", k, got, want, data)
+	for i := 0; i < 3; i++ {
+		if data[fmt.Sprintf(kubeRegistrationKey, i)] == "" || data[fmt.Sprintf(kubeRegistrationAfterRestoreKey, i)] != "" {
+			t.Errorf("rank %d: keys %v, want kubeRegistrations.%d only", i, data, i)
 		}
 	}
-	// Both keys name the record's instance IDs (identity pool).
-	if ids := recordInstanceIDs(map[string]string{fmt.Sprintf(kubeRegistrationAfterRestoreKey, 2): data[fmt.Sprintf(kubeRegistrationAfterRestoreKey, 2)]}); len(ids) != 1 {
-		t.Errorf("instance IDs of an after-restore registration: %v", ids)
+	if ids := recordInstanceIDs(map[string]string{fmt.Sprintf(kubeRegistrationAfterRestoreKey, 2): data[fmt.Sprintf(kubeRegistrationKey, 2)]}); len(ids) != 1 {
+		t.Errorf("instance IDs under the earlier key: %v", ids)
 	}
 }
 
-// Nothing routes to a container-mode placeholder without a readiness
-// probe: its registration is not written before the restore, only checked
-// and its instance IDs claimed; it is written once the restore succeeded.
-func TestWriteRegistrationsDefersUnprobedContainerMode(t *testing.T) {
+// Nothing routes to a placeholder before its restore, probed or not: each
+// rank's registration is only checked and its instance IDs claimed before
+// the restore, and written once the restore succeeded.
+func TestWriteRegistrationsClaimsBeforeWritesAfter(t *testing.T) {
 	ctx := context.Background()
 	src := &Agent{dynClient: fakeDyn(
 		workerCR("a", "lead-old", "lead-old", "u-l", true, workerSpec("10.0.0.1")),
@@ -550,10 +566,10 @@ func TestWriteRegistrationsDefersUnprobedContainerMode(t *testing.T) {
 	}
 	// Rank 1 is another instance ID, as each pod of a gang is.
 	var r1 rankRegistrations
-	_ = json.Unmarshal([]byte(record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, 1)]), &r1)
+	_ = json.Unmarshal([]byte(record[fmt.Sprintf(kubeRegistrationKey, 1)]), &r1)
 	r1.Objects[0].Spec = json.RawMessage(strings.Replace(string(r1.Objects[0].Spec), "7965170713353809", "1111", 1))
 	b, _ := json.Marshal(r1)
-	record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, 1)] = string(b)
+	record[fmt.Sprintf(kubeRegistrationKey, 1)] = string(b)
 
 	dyn := fakeDyn()
 	kc := k8sfake.NewSimpleClientset()
@@ -566,13 +582,12 @@ func TestWriteRegistrationsDefersUnprobedContainerMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "lead-new", metav1.GetOptions{}); err != nil {
-		t.Errorf("the probed rank's registration is not written before the restore: %v", err)
+	for _, name := range []string{"lead-new", "wkr-new"} {
+		if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Errorf("%s's registration exists before its restore (err %v): a frontend routes to its placeholder", name, err)
+		}
 	}
-	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
-		t.Errorf("the unprobed rank's registration exists before its restore (err %v): a frontend routes to its placeholder", err)
-	}
-	if len(later) != 1 || later[0].name != "wkr-new" {
+	if len(later) != 2 || later[0].name != "lead-new" || later[1].name != "wkr-new" {
 		t.Fatalf("left for after the restore: %+v", later)
 	}
 	// Its instance ID is claimed already: a second replica is refused
@@ -630,9 +645,6 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 			record, err := src.recordRegistrations(ctx, []*corev1.Pod{dualStack(containerModeRank("a", "wkr-old", "u-w", "10.0.0.5"), "fd00::5")})
 			if err != nil {
 				t.Fatal(err)
-			}
-			if record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, 0)] == "" {
-				t.Fatalf("the unprobed follower's registration is not deferred: %v", record)
 			}
 			dyn := fakeDyn()
 			dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
@@ -731,34 +743,6 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	}
 }
 
-// A registration waits for the restore whenever the placeholder's GPU
-// container has no readiness probe, whatever discovery mode the
-// placeholder declares or however it is set: a frontend reads readiness
-// by its own mode, which the placeholder's environment does not tell. A
-// probed one is held by its probe, and is written before.
-func TestReadyOnlyOnceRestoredIsTheProbe(t *testing.T) {
-	for _, env := range [][]corev1.EnvVar{
-		nil,
-		{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "pod"}},
-		{{Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"}},
-		{{Name: "MODE", Value: "container"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "$(MODE)"}},
-		{{Name: "DYN_KUBE_DISCOVERY_MODE", ValueFrom: &corev1.EnvVarSource{}}},
-	} {
-		for _, probed := range []bool{false, true} {
-			p := kubeRank("a", "w", "u", "10.0.0.5", "kubernetes")
-			p.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "dyn"}}}}
-			p.Spec.Containers[0].Resources.Limits = corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}
-			p.Spec.Containers[0].Env = append(p.Spec.Containers[0].Env, env...)
-			if probed {
-				p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
-			}
-			if got := readyOnlyOnceRestored(p) != nil; got != !probed {
-				t.Errorf("env %v, probed %v: deferred = %v, want %v", env, probed, got, !probed)
-			}
-		}
-	}
-}
-
 // Text a peer does not connect to, such as a model card's display name,
 // is left as it is: only transports and URLs are moved.
 func TestMovePodAddressesLeavesOtherText(t *testing.T) {
@@ -779,6 +763,94 @@ func TestMovePodAddressesLeavesOtherText(t *testing.T) {
 	}
 }
 
+// A restored worker's registration waits for its restore, whatever holds
+// its readiness: a sidecar may answer the GPU container's readiness probe
+// on the shared pod network while the engine is not restored.
+func TestWriteRegistrationsAlwaysWaitsForTheRestore(t *testing.T) {
+	ctx := context.Background()
+	srcPod := containerModeRank("a", "wkr-old", "u-w", "10.0.0.5")
+	srcPod.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
+	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+	record, err := src.recordRegistrations(ctx, []*corev1.Pod{srcPod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The placeholder has the configured probe, and a sidecar answers it:
+	// the container reports ready before the restore.
+	ph := containerModeRank("b", "wkr-new", "u-W", "10.0.1.5")
+	ph.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
+	ph.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: ph.Spec.Containers[0].Name, Ready: true}}
+	dyn := fakeDyn()
+	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("the registration exists before the restore (err %v): a frontend routes to the placeholder", err)
+	}
+	if err := dst.writeRestoredRegistrations(ctx, later); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); err != nil {
+		t.Errorf("not written once the restore completed: %v", err)
+	}
+}
+
+// A model card's tokenizer URL keeps its path: only its host moves. The
+// old address in the path (an opaque segment) is left as it is, and the
+// rewritten URL is fetched from the destination.
+func TestWriteRegistrationsMovesOnlyAURLHost(t *testing.T) {
+	ctx := context.Background()
+	const path = "/v1/metadata/10.0.0.5/tokenizer.json"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	spec := workerSpec("10.0.0.5")
+	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
+	card["extra_files"] = []any{map[string]any{"path": fmt.Sprintf("http://10.0.0.5:%d%s", port, path)}}
+	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dyn := fakeDyn()
+	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "127.0.0.1", "kubernetes")})
+	if err == nil {
+		err = dst.writeRestoredRegistrations(ctx, later)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, _, _ := unstructured.NestedSlice(got.Object, "spec", "data", "model_cards", "qwen/backend/generate/1c4c", "card_json", "extra_files")
+	if len(files) != 1 {
+		t.Fatalf("extra_files: %v", files)
+	}
+	u := files[0].(map[string]any)["path"].(string)
+	if want := fmt.Sprintf("http://127.0.0.1:%d%s", port, path); u != want {
+		t.Errorf("tokenizer URL %q, want %q", u, want)
+	}
+	resp, err := http.Get(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("fetching the rewritten tokenizer URL: %s", resp.Status)
+	}
+}
+
 // A registration naming the pod's IPv4 address as an IPv4-mapped IPv6
 // address ([::ffff:a00:5]) advertises the destination pod's address after
 // the restore, never the captured pod's.
@@ -795,7 +867,11 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 	}
 	dyn := fakeDyn()
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-	if _, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")}); err != nil {
+	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")})
+	if err == nil {
+		err = dst.writeRestoredRegistrations(ctx, later)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{})
@@ -1086,11 +1162,11 @@ func workerSpecID(ip string, id int64) map[string]any {
 }
 
 // A group restore of a probed leader and an unprobed follower, both in
-// container discovery mode: the leader is registered before the restore,
-// the follower only after it, and before any rank is marked restored, so
-// no frontend routes to the follower's placeholder, and no rank is marked
-// with no route to the follower.
-func TestRestoreGroup_PublishesAnUnprobedFollowerAfterTheRestore(t *testing.T) {
+// container discovery mode: neither is registered before the restore, so
+// no frontend routes to a placeholder whatever answers its probe; both are
+// registered after it, and before any rank is marked restored, so no rank
+// is marked with no route to it.
+func TestRestoreGroup_PublishesRegistrationsAfterTheRestore(t *testing.T) {
 	noServiceAccount(t)
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
@@ -1161,8 +1237,11 @@ func TestRestoreGroup_PublishesAnUnprobedFollowerAfterTheRestore(t *testing.T) {
 	if !ran {
 		t.Fatal("the group restore did not run")
 	}
-	if !leaderDuring || followerDuring {
-		t.Errorf("during the restore: leader registered %v, follower registered %v; want true, false", leaderDuring, followerDuring)
+	if leaderDuring || followerDuring {
+		t.Errorf("during the restore: leader registered %v, follower registered %v; want neither", leaderDuring, followerDuring)
+	}
+	if !registered("kimi-0") {
+		t.Error("the leader has no registration after the restore")
 	}
 	if !registered("kimi-1") {
 		t.Error("the unprobed follower has no registration after the restore")
