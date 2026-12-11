@@ -553,6 +553,24 @@ int main(int argc, char **argv)
             printf("round=0 first: %d %s\n", r, rep);
             nics("fake0", "fake1", 2);
         }
+        if (round == 0 && !strcmp(pod, "emptyfirst")) {
+            /* Pass 14: the first enumeration finds no device at all; the
+             * retry finds both names, in the reverse PCI order. Nothing
+             * opened, so nothing may be latched: the retry matches by name. */
+            nics("fake0", "fake1", 0);
+            int r = restore(rep, sizeof(rep));
+            printf("round=0 first: %d %s\n", r, rep);
+            nics("fake0", "fake1", 2);
+            /* Their PCI addresses swapped: by position each would open the
+             * other's rail. */
+            char l[2][512];
+            const char *root = getenv("FAKE_NIC_ROOT");
+            for (int i = 0; i < 2; i++) {
+                snprintf(l[i], sizeof(l[i]), "%s/fake%d/device", root, i);
+                unlink(l[i]);
+                if (symlink(i ? "../../../0000:1a:00.1" : "../../../0000:2a:00.1", l[i])) return 1;
+            }
+        }
         if (round == 0 && (!strcmp(pod, "kept") || !strcmp(pod, "returned"))) {
             nics("fake1", "nicC", 2);
             fail_open("nicC");
@@ -2317,6 +2335,15 @@ class Ibv(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("round=0 first: -1 err RDMA device fake0 is not here, and the PCI order", p.stdout)
         self.assertIn("round=0 restored: ok re-created 4 queue pair(s)\n", p.stdout)
+
+    def test_retry_after_an_empty_enumeration_matches_by_name(self):
+        # Pass 14: an empty first enumeration latched the match by
+        # position, and the retry swapped the two named rails.
+        p = self.app("emptyfirst")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device fake0 is not here, and this process has 0 RDMA device(s) "
+                      "where it had 2", p.stdout)
+        self.assertIn("round=0 restored: ok re-created 4 queue pair(s)\n", p.stdout)  # no substitution
 
     def probe(self, case, how=None, **env):
         e = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake)
