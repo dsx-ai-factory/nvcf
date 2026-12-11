@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -21,7 +22,13 @@ import (
 // and its string attributes. A signed URL in an error is cut to its path.
 func TestProviderRedactsSpans(t *testing.T) {
 	exp := tracetest.NewInMemoryExporter()
-	tp := newProvider(exp, resource.Empty())
+	res := resource.NewSchemaless(attribute.String("service.name", "nvsnap-agent"), attribute.String("deploy.url", "https://h/r?sig="+strings.Join([]string{"RESSIG", "synth0123"}, "")))
+	tp := newProvider(exp, res)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = tp.Shutdown(ctx)
+	})
 	secret := "https://h/b.tar?sig=" + strings.Join([]string{"SPANSIG", "synth0123"}, "")
 	_, span := tp.Tracer(TracerName).Start(context.Background(), "fetch")
 	err := errors.New("fetch " + secret)
@@ -36,8 +43,8 @@ func TestProviderRedactsSpans(t *testing.T) {
 	if len(spans) != 1 {
 		t.Fatalf("%d spans exported, want 1", len(spans))
 	}
-	out := fmt.Sprintf("%+v", spans[0])
-	if strings.Contains(out, "SPANSIG") {
+	out := fmt.Sprintf("%+v %v", spans[0], spans[0].Resource.Attributes())
+	if strings.Contains(out, "SPANSIG") || strings.Contains(out, "RESSIG") || !strings.Contains(out, "nvsnap-agent") {
 		t.Errorf("a span left with a secret: %s", out)
 	}
 	if !strings.Contains(spans[0].Status.Description, "https://h/b.tar?[REDACTED]") || len(spans[0].Events) != 1 {

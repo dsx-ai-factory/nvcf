@@ -208,7 +208,10 @@ func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, lo
 // read's window left inside a structured value, and redacts what it keeps
 // (a cut could split a secret past recognition); the agent's logger
 // redacts it again.
-func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string) {
+//
+// It reports whether it logged the tail: false when the log could not be
+// read.
+func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string) bool {
 	lctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
 	defer cancel()
 	lctx, span := tracing.Tracer().Start(lctx, "gpushare.evidence.log_tail", trace.WithSpanKind(trace.SpanKindClient))
@@ -225,7 +228,7 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "read the failed run's log")
 		l.WithError(err).Info("gpushare: cannot read the failed run's log")
-		return
+		return false
 	}
 	// A log read names no run, only the current or the previous one when
 	// the kubelet serves it. It is of the run the pod showed only if the
@@ -244,6 +247,7 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 		l = l.WithField("logRun", "unverified: the container restarted during the read; this tail may be a later run's")
 	}
 	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn(msg)
+	return true
 }
 
 // readPodLogs reads a container's log, pod's own: a log is read by the

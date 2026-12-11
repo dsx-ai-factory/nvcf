@@ -48,6 +48,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 )
 
 // Results of the data filesystem check, the result label of
@@ -564,6 +565,13 @@ func readyHandler(w http.ResponseWriter, _ *http.Request) {
 // nvsnap-server's agent health check reads; liveness is a TCP check, so the
 // pod stays up, not ready, instead of restarting in a loop.
 func dataFSBlockedHandler(v DataFSVerdict) http.Handler {
+	// Its paths and reason are redacted before it is encoded, so that its
+	// body stays JSON when redactErrors redacts it again.
+	v.Reason, v.ImageStorage = redact.String(v.Reason), redact.String(v.ImageStorage)
+	v.OnImage = slices.Clone(v.OnImage)
+	for i := range v.OnImage {
+		v.OnImage[i].Name, v.OnImage[i].Path = redact.String(v.OnImage[i].Name), redact.String(v.OnImage[i].Path)
+	}
 	body, _ := json.Marshal(v)
 	blocked := func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

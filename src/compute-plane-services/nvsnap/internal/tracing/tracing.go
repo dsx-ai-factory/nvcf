@@ -109,7 +109,9 @@ func newProvider(exporter sdktrace.SpanExporter, res *resource.Resource) *sdktra
 		sdktrace.WithBatcher(redactingExporter{exporter},
 			sdktrace.WithBatchTimeout(5*time.Second),
 		),
-		sdktrace.WithResource(res),
+		// Its attributes (OTEL_RESOURCE_ATTRIBUTES among them) are
+		// exported with every span: redacted too.
+		sdktrace.WithResource(resource.NewWithAttributes(res.SchemaURL(), redactAttributes(res.Attributes())...)),
 		// AlwaysSample for now — checkpoint/restore are infrequent
 		// enough that we want every trace. Move to ParentBased +
 		// TraceIDRatio if span volume becomes a concern.

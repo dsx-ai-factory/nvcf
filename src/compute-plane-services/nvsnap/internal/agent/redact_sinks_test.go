@@ -15,6 +15,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/sirupsen/logrus"
@@ -124,6 +126,7 @@ func assertNoSecret(t *testing.T, sink, out string, markers ...string) {
 type plantedLogs struct {
 	kubernetes.Interface
 	body, previous string
+	onRead         func() // when set, called as a log read starts
 }
 
 func (p plantedLogs) CoreV1() typedcorev1.CoreV1Interface {
@@ -147,6 +150,9 @@ type plantedPods struct {
 
 func (p plantedPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.Request {
 	_ = p.PodInterface.GetLogs(name, opts) // the fake's reactors still see the read
+	if p.p.onRead != nil {
+		p.p.onRead()
+	}
 	body := p.p.body
 	if opts.Previous && p.p.previous != "" {
 		body = p.p.previous
@@ -541,6 +547,22 @@ func TestRedactSinks_DataFSBlockedEvent(t *testing.T) {
 	})
 }
 
+// The node event's message, cut to the API's limit after redaction, is
+// valid UTF-8 whatever the cut falls on.
+func TestDataFSBlockedEventCutsAtARune(t *testing.T) {
+	for _, pad := range []string{"", "x"} {
+		kc := k8sfake.NewSimpleClientset()
+		v := DataFSVerdict{Result: DataFSUnknown, Reason: pad + strings.Repeat("é", dataFSEventMessageMax)}
+		if err := RecordDataFSBlockedEvent(context.Background(), kc, "node-a", v); err != nil {
+			t.Fatal(err)
+		}
+		list, _ := kc.CoreV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
+		if m := list.Items[0].Message; !utf8.ValidString(m) || len(m) > dataFSEventMessageMax {
+			t.Errorf("pad %q: message of %d bytes, valid UTF-8 %v", pad, len(m), utf8.ValidString(m))
+		}
+	}
+}
+
 // A log is read by its pod's name. A pod replaced under that name (a
 // StatefulSet's, a restore's), before the read or during it, has another
 // UID: its log is the replacement's, a healthy run's output, and is not
@@ -550,7 +572,10 @@ func TestFailedRunLogIsThePodsOwn(t *testing.T) {
 		t.Run(map[bool]string{false: "replaced before the read", true: "replaced during the read"}[during], func(t *testing.T) {
 			a, cs := fallbackAgent(t)
 			const replacement = "nvsnap-marker-replacement-output"
-			a.kubeClient = plantedLogs{Interface: cs, body: replacement + "\n"}
+			// During: the pod is replaced once its log read has started, so a
+			// check moved before the read would let the read pass.
+			read := false
+			a.kubeClient = plantedLogs{Interface: cs, body: replacement + "\n", onRead: func() { read = true }}
 			var buf bytes.Buffer
 			a.log = sinkLogger(&buf)
 			ctx := context.Background()
@@ -563,7 +588,7 @@ func TestFailedRunLogIsThePodsOwn(t *testing.T) {
 			newer.UID = "uid-replacement"
 			gets := 0
 			cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-				if gets++; during && gets == 1 {
+				if gets++; during && !read {
 					return true, pod.DeepCopy(), nil
 				}
 				return true, newer.DeepCopy(), nil
@@ -571,6 +596,9 @@ func TestFailedRunLogIsThePodsOwn(t *testing.T) {
 			(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
 			if gets == 0 {
 				t.Fatal("the pod was never read back: its UID was not checked")
+			}
+			if during && !read {
+				t.Fatal("the log was never read: this case does not replace the pod during a read")
 			}
 			if strings.Contains(buf.String(), replacement) {
 				t.Errorf("the replacement's log was taken for the failed pod's:\n%s", buf.String())
@@ -617,5 +645,56 @@ func TestRedactSinks_HTTPErrorAfterInformational(t *testing.T) {
 	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
 	if strings.Contains(rr.Body.String(), "INFOSIGsynth0123") || !strings.Contains(rr.Body.String(), "failed") {
 		t.Errorf("error reply after 103: %q", rr.Body.String())
+	}
+}
+
+// A first failed run's log that could not be read is tried again on the
+// pod's next event: it is logged once per pod once it is read.
+func TestFirstFailedRunLogRetriedAfterAFailedRead(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	a.kubeClient = plantedLogs{Interface: cs, body: markLog + "\n"}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	fail := true
+	cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if fail {
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	c := &criuAutoRestorer{a: a}
+	c.considerFallback(ctx, pod)
+	if strings.Contains(buf.String(), markLog) {
+		t.Fatalf("logged a tail it could not read:\n%s", buf.String())
+	}
+	fail = false
+	c.considerFallback(ctx, pod)
+	c.considerFallback(ctx, pod)
+	if n := strings.Count(buf.String(), markLog); n != 1 {
+		t.Errorf("the first failed run's tail was logged %d times after a failed read, want 1:\n%s", n, buf.String())
+	}
+}
+
+// A blocked agent's 503 body stays a JSON verdict after redaction: its
+// fields are redacted before it is encoded, so the redactor finds no
+// block to run past the JSON's end.
+func TestDataFSBlockedReplyStaysJSON(t *testing.T) {
+	key := "-----BEGIN RSA " + "PRIVATE KEY-----"
+	v := DataFSVerdict{Result: DataFSUnknown, Reason: "stat /data/" + key + " failed", ImageStorage: "/var/lib/" + key,
+		OnImage: []DataDir{{Name: "cache", Path: "/data/" + key}}}
+	rr := httptest.NewRecorder()
+	redactErrors(dataFSBlockedHandler(v)).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	var got DataFSVerdict
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil || rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("503 body is not a verdict (%v): %s", err, rr.Body.String())
+	}
+	if strings.Contains(rr.Body.String(), "BEGIN RSA") || got.Result != DataFSUnknown {
+		t.Errorf("verdict %+v", got)
 	}
 }
