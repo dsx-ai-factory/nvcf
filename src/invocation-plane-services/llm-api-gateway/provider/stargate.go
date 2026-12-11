@@ -635,9 +635,9 @@ func outboundChatRequest(
 ) *models.ChatCompletionRequest {
 	outbound := *request.ChatRequest
 	outbound.Stream = ptr.To(stream)
-	if stream && !ptr.Deref(request.ChatRequest.Stream) {
-		// Complete uses upstream streaming internally, including when the client omitted stream.
-		// Request usage chunks so token finalization can use the aggregated response usage.
+	if stream {
+		// Token finalization and usage metrics need the usage chunk, which OpenAI streams send
+		// only on request. The chat stream handler hides it from a client that did not opt in.
 		streamOptions := models.ChatCompletionStreamOptions{}
 		if request.ChatRequest.StreamOptions != nil {
 			streamOptions = *request.ChatRequest.StreamOptions
@@ -681,7 +681,7 @@ func outboundChatRequestBody(request *NormalizedRequest, stream bool) ([]byte, e
 		}
 	}
 
-	streamOptions, err := outboundStreamOptions(clientStreamOptions, outbound.StreamOptions, request, stream)
+	streamOptions, err := outboundStreamOptions(clientStreamOptions, outbound.StreamOptions, stream)
 	if err != nil {
 		return nil, err
 	}
@@ -702,16 +702,14 @@ func outboundChatRequestBody(request *NormalizedRequest, stream bool) ([]byte, e
 	return body, nil
 }
 
-// outboundStreamOptions keeps the client's stream_options object and only adds
-// include_usage when Complete forces upstream streaming.
+// outboundStreamOptions keeps the client's stream_options members and sets
+// include_usage for an upstream stream.
 func outboundStreamOptions(
 	client json.RawMessage,
 	outbound *models.ChatCompletionStreamOptions,
-	request *NormalizedRequest,
 	stream bool,
 ) (json.RawMessage, error) {
-	forcedUsage := stream && !ptr.Deref(request.ChatRequest.Stream) && outbound != nil
-	if !forcedUsage {
+	if !stream || outbound == nil {
 		return client, nil
 	}
 
