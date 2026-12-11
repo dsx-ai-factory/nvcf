@@ -157,8 +157,12 @@ Every shim change keeps these, as well as 1–7 above. Cite them by number.
   may have reused the number for something else. A check proves identity
   only at the moment it runs: if application threads can still close or
   reuse the number before the action completes, the check is not enough.
-  Act through an fd the shim holds (its own dup), or act only while the
-  application cannot run, so the number cannot be reused in between.
+  The shim's own duplicate is no safer: it lives in the same fd table, so
+  the application can close it (for example with `close_range`) and reuse
+  its number. Either act only while no application thread can run, or
+  re-prove the identity of every fd the action uses, the shim's own
+  included, after the action and treat any mismatch as a failure of that
+  step (invariant 11), never as success.
 - **10.** What the application has seen is the application's. Once it has polled a
   completion or a call has returned to it, the buffer, work request and
   result belong to the application. Restore never replays, reposts or
