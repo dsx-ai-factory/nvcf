@@ -527,6 +527,30 @@ int main(int argc, char **argv)
         printf("get=%d as_shadow=%d unacked=%d destroy=%d marked=%d\n", r, as_shadow, un, d, unsupported);
         return 0;
     }
+    if (!strcmp(c, "untracked_event")) {
+        /* 13th review: a queue pair and a completion queue whose records
+         * fail, then an async event on the queue pair. NCCL must get the
+         * object it created, never the provider's, and can then use it. */
+        if (up()) return 3;
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = IBV_QPT_RC,
+                                       .cap = { .max_send_wr = 4, .max_recv_wr = 4, .max_send_sge = 1, .max_recv_sge = 1 } };
+        fail_realloc = 1;
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        struct ibv_cq *cc = ibv_create_cq(ctx, 16, NULL, NULL, 0);
+        fail_realloc = 0;
+        if (!qc || !cc) return 3;
+        struct ibv_async_event ev;
+        fakes_raise(((struct vqp *)qc)->real);
+        int r = ibv_get_async_event(ctx, &ev);
+        int qp_shadow = ev.element.qp == qc;
+        printf("get=%d qp_shadow=%d\n", r, qp_shadow);
+        fflush(stdout);
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        int m = ibv_modify_qp(ev.element.qp, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        ibv_ack_async_event(&ev);
+        printf("modify=%d destroy=%d\n", m, ibv_destroy_qp(qc));
+        return 0;
+    }
     if (!strcmp(c, "events")) {
         /* More events outstanding than spare records. */
         if (up()) return 3;
@@ -905,6 +929,15 @@ static char rep[256];""", 1)
         self.assertEqual((kv.get("get"), kv.get("as_shadow"), kv.get("unacked")), ("0", "1", "0"), out)
         # Nothing was lost: the process stays capturable.
         self.assertEqual((kv.get("destroy"), kv.get("marked")), ("0", "0"), out)
+
+    def test_ibv_event_on_an_unrecorded_queue_pair_is_its_shadow(self):
+        # 13th review: the queue pair's record failed (out of memory), and
+        # an async event then handed NCCL the provider's queue pair; its
+        # ibv_modify_qp crashed the worker.
+        self.needs_ibv()
+        kv, out = self.run_probe("iprobe", "untracked_event")
+        self.assertEqual((kv.get("get"), kv.get("qp_shadow")), ("0", "1"), out)
+        self.assertEqual((kv.get("modify"), kv.get("destroy")), ("0", "0"), out)
 
     def test_ibv_events_beyond_the_spare_records_refuse(self):
         self.needs_ibv()

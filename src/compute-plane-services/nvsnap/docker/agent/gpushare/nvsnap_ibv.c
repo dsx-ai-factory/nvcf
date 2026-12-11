@@ -714,6 +714,7 @@ EXPORT struct ibv_cq *ibv_create_cq(struct ibv_context *ctx, int cqe, void *cq_c
     struct ibv_cq *r = R.create_cq(c->real, cqe, cq_context, NULL, vec);
     struct vcq *q = r ? calloc(1, sizeof(*q)) : NULL;
     if (q) {
+        r->cq_context = &q->v;  /* an async event names its shadow through it (see event_obj) */
         q->c = c; q->real = r; q->comp_vector = vec;
         q->v.context = ctx; q->v.cq_context = cq_context; q->v.cqe = r->cqe; q->v.handle = r->handle;
         pthread_mutex_init(&q->v.mutex, NULL);
@@ -762,6 +763,7 @@ EXPORT struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *
         return NULL;
     }
     ia->cap = a.cap;
+    r->qp_context = &q->v;  /* an async event names its shadow through it (see event_obj) */
     q->pd = p; q->real = r; q->init = *ia; q->remote = -1;
     pthread_mutex_init(&q->rmu, NULL);
     q->v = *r;
@@ -940,11 +942,11 @@ EXPORT int ibv_get_async_event(struct ibv_context *ctx, struct ibv_async_event *
         int cq;
         void **obj = r ? NULL : event_obj(ev, &cq);
         if (obj) {
+            /* Through the real object's own context field, which holds its
+             * shadow: also one whose record failed (out of memory), which
+             * no list has. NCCL never gets the provider's object. */
             void *real = *obj;
-            pthread_mutex_lock(&omu);
-            for (int i = 0; cq && i < n_cqs; i++) if (cqs[i]->real == real) { *obj = &cqs[i]->v; break; }
-            for (int i = 0; !cq && i < n_qps; i++) if (qps[i]->real == real) { *obj = &qps[i]->v; break; }
-            pthread_mutex_unlock(&omu);
+            *obj = cq ? ((struct ibv_cq *)real)->cq_context : ((struct ibv_qp *)real)->qp_context;
             if (*obj != real) {
                 struct unacked u = { *obj, real };
                 pthread_mutex_lock(&amu);
@@ -1771,7 +1773,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     }
     for (int i = 0; i < n_cqs && !bad; i++) {
         struct vcq *q = cqs[i];
-        if (!q->real && !(q->real = R.create_cq(q->c->real, q->v.cqe, q->v.cq_context, NULL, q->comp_vector))) {
+        if (!q->real && !(q->real = R.create_cq(q->c->real, q->v.cqe, &q->v, NULL, q->comp_vector))) {
             snprintf(reply, n, "err create_cq: %s", strerror(errno));
             bad = 1;
         }
@@ -1783,6 +1785,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             struct ibv_qp_init_attr a = q->init;
             a.send_cq = ((struct vcq *)q->init.send_cq)->real;
             a.recv_cq = ((struct vcq *)q->init.recv_cq)->real;
+            a.qp_context = &q->v;  /* as at ibv_create_qp */
             q->fresh = 1, q->rtr.set = 0;
             if (!(q->real = R.create_qp(q->pd->real, &a))) {
                 snprintf(reply, n, "err create_qp: %s", strerror(errno));
