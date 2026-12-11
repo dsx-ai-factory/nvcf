@@ -282,3 +282,25 @@ func TestClosedStoreRefusesEveryWrite(t *testing.T) {
 	store = h.open()
 	mustState(t, store, ids[0], journal.StatePrepared)
 }
+
+// A prepare that stopped before writing anything returns the segment to
+// Discovered, so it is read again later and counts as waiting to be read.
+func TestAbortPrepareReturnsAPreparingSegmentToDiscovered(t *testing.T) {
+	h := newHarness(t)
+	store := h.open()
+	id := discover(t, store, h.writeSegment(1, "held"))
+	if err := store.AbortPrepare(id); !errors.Is(err, journal.ErrInvalidTransition) {
+		t.Fatalf("AbortPrepare of a discovered segment error = %v, want ErrInvalidTransition", err)
+	}
+	if err := store.BeginPrepare(id); err != nil {
+		t.Fatalf("BeginPrepare: %v", err)
+	}
+	if err := store.AbortPrepare(id); err != nil {
+		t.Fatalf("AbortPrepare: %v", err)
+	}
+	if seg := mustState(t, store, id, journal.StateDiscovered); !seg.PrepareStartedAt.IsZero() {
+		t.Fatalf("PrepareStartedAt = %v, want cleared", seg.PrepareStartedAt)
+	}
+	store.Close()
+	mustState(t, h.open(), id, journal.StateDiscovered)
+}

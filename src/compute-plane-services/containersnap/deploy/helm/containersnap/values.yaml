@@ -1,0 +1,204 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Default values for containersnap.
+# This file is interpreted as YAML by Helm and rendered into the
+# templates under templates/.
+
+# --- Image -----------------------------------------------------------
+image:
+  # The installer image: contains the containersnapd binary, mkfs.erofs, the
+  # install-on-host script, and the containerd configuration check.
+  # Used by the DaemonSet's initContainer.
+  # Built from deploy/installer/Dockerfile (linux/amd64 and linux/arm64);
+  # set this to the registry you push it to.
+  repository: registry.example.com/containersnap-installer
+  tag: ""           # empty → uses Chart.appVersion
+  pullPolicy: IfNotPresent
+
+  # The watchdog container's image: anything that idles. The pod only has
+  # to stay Ready so a rolling update re-runs the installer.
+  watchdog:
+    repository: registry.k8s.io/pause
+    tag: "3.10"
+    pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# --- Discovery -------------------------------------------------------
+# Pick exactly one of:
+#   discovery.db.url              — etcd-backed, for operators who already
+#                                   run etcd.
+#   discovery.mesh.seedPeers      — DB-less mesh (HRW + gossip). No external
+#                                   service. Bootstrap with a few static
+#                                   peers; gossip takes over from there.
+#                                   See docs/ARCHITECTURE.md §6.
+#   discovery.registry.url        — client for an external HTTP registry
+#                                   server; this repository ships none
+#                                   (docs/ARCHITECTURE.md §6).
+#   discovery.peer                — single static peer (testing)
+# If none are set, nodes serve erofs images but never adopt from peers.
+discovery:
+  db:
+    backend: etcd
+    # Comma-separated etcd endpoints, e.g.
+    #   etcd-0.etcd.svc:2379,etcd-1.etcd.svc:2379,etcd-2.etcd.svc:2379
+    url: ""
+    # `user:password` if the etcd cluster has auth enabled.
+    token: ""            # plain-text; or use tokenSecretName below
+    tokenSecretName: ""  # opt-in; mounts secret 'token' key as env var instead of plain
+  mesh:
+    # When non-empty, containersnapd runs with --db-backend=mesh. Bootstrap
+    # peers (`host:port` where port is mesh-mode's gRPC port). Once
+    # any one seed responds, gossip takes over; the seeds are no
+    # longer special. Comma-separated for multiple.
+    #   Example: 10.0.0.1:9881,10.0.0.2:9881
+    seedPeers: ""
+    # gRPC port the mesh server listens on. Chosen adjacent to the
+    # HTTP port (9880) so an operator can reason about both
+    # listeners together.
+    port: 9881
+  registry:
+    url: ""        # an external registry server; none ships with containersnap
+  peer: ""         # e.g. 10.0.0.10
+
+# --- Containersnap configuration ------------------------------------------
+allowRefs: "docker.io/,nvcr.io/"  # comma-separated image-prefix allow-list
+httpPort: 9880
+# The pull trigger, on 127.0.0.1 only; listed first in each allowRefs
+# registry's hosts.toml. Free on the node's loopback.
+triggerPort: 19891
+
+# BitTorrent peer-wire port for erofs swarming on large clusters.
+# 0 (default) = disabled; erofs transfer uses HTTP only. Set to a port
+# (e.g. 9882, adjacent to httpPort/mesh port) to let nodes swarm erofs
+# pieces from ALL peers that hold a chain instead of downloading from
+# one. Every piece is SHA-256-verified on arrival, and any BT failure
+# falls back to the HTTP path automatically — enabling this never
+# blocks adoption. All nodes must use the same value.
+btPort: 0
+
+# Disk cap on the erofs images under hostPaths.containersnapState, in bytes.
+# Default: 107374182400 (100 GiB). Holds ~5–10 typical AI inference images
+# (vLLM/SGLang/NGC PyTorch are 10–30 GB each). When the cap is exceeded,
+# containersnapd evicts least-recently-used erofs images.
+# Set to 0 for unbounded (NOT recommended in production — observed to fill
+# modest node disks during sustained benchmarks).
+erofsCacheCapBytes: 107374182400
+
+# --- Mode -----------------------------------------------------------
+# Neither mode restarts, reloads or reconfigures containerd.
+# See docs/operate/containerd.md.
+#
+# `install` (default) — on each node: check containerd's configuration
+#                        allows containersnapd (CRI registry config_path
+#                        set, overlayfs snapshotter), install containersnapd
+#                        and (re)start it. A node whose containerd does not
+#                        qualify keeps its init container failing, with the
+#                        reason in its log; nothing on it changes.
+# `revert`             — on each node: stop containersnapd, take the pull
+#                        trigger out of the hosts.toml files, turn every
+#                        injected layer into plain files in its containerd
+#                        snapshot, then remove containersnapd. Images and
+#                        running containers are kept.
+#
+# Uninstall:
+#   helm upgrade containersnap chart --reuse-values --set mode=revert
+#   kubectl rollout status ds/containersnap -n containersnap --timeout=30m
+#   helm uninstall containersnap -n containersnap
+#
+# Both are idempotent: a revert that stopped part way (disk floor, a
+# missing erofs image) leaves containersnapd running and is run again.
+mode: install
+
+# --- DaemonSet placement --------------------------------------------
+# By default we run on every node (including control-plane) because
+# containersnap needs to live wherever containerd does. Override here for
+# selective rollouts.
+nodeSelector: {}
+tolerations:
+  # Control-plane taints — containersnap belongs there too.
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+  - key: node-role.kubernetes.io/master
+    operator: Exists
+    effect: NoSchedule
+  # Common GPU taints — H100/A100/L4/etc. node pools usually have one
+  # of these. Including them by default avoids the "DS won't schedule
+  # on GPU nodes" surprise.
+  - key: nvidia.com/gpu
+    operator: Exists
+    effect: NoSchedule
+  - key: nvidia.com/mig
+    operator: Exists
+    effect: NoSchedule
+affinity: {}
+
+# --- Resources -------------------------------------------------------
+# The installer init container is one-shot; the watchdog main container
+# is idle. These limits are deliberately small.
+resources:
+  initContainer:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits:   { cpu: 200m, memory: 256Mi }
+  watchdog:
+    requests: { cpu: 10m, memory: 16Mi }
+    limits:   { cpu: 100m, memory: 64Mi }
+
+# --- Priority + scheduling ------------------------------------------
+# Default empty: no priority class. We previously defaulted to
+# `system-node-critical`, but that's a quota-restricted class in many
+# clusters (GKE rejects it in user namespaces unless quota is granted),
+# and on freshly-provisioned clusters this caused our DS to silently
+# never schedule.
+#
+# For production deployments where containersnap should survive node pressure,
+# set this explicitly to a class your cluster admits (e.g.
+# `system-node-critical` for clusters that allow it in non-kube-system).
+# Metrics, alerts and dashboard. containersnapd serves Prometheus text at
+# http://<node>:<httpPort>/metrics; see docs/operate/observe.md.
+metrics:
+  serviceMonitor:
+    # Rendered only where the ServiceMonitor CRD exists.
+    enabled: true
+    interval: 30s
+    # Labels your Prometheus's serviceMonitorSelector matches, e.g.
+    #   release: kube-prometheus-stack
+    labels: {}
+  prometheusRule:
+    # Rendered only where the PrometheusRule CRD exists. All rules are
+    # severity warning.
+    enabled: true
+    # Labels your Prometheus's ruleSelector matches.
+    labels: {}
+  dashboard:
+    # A ConfigMap for the Grafana dashboard sidecar.
+    enabled: false
+    namespace: ""   # empty: the release namespace
+    labels:
+      grafana_dashboard: "1"
+
+priorityClassName: ""
+
+# --- Host paths ------------------------------------------------------
+# The directories the initContainer writes on the host.
+# Override only if your distro puts these somewhere else.
+hostPaths:
+  bin: /usr/local/bin
+  systemd: /etc/systemd/system
+  # containersnapd's data root: erofs images and its records. Put it on
+  # fast local disk; containersnapd creates it.
+  containersnapState: /var/lib/containersnap

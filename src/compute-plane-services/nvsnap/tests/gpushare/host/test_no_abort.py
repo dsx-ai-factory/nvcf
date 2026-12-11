@@ -30,7 +30,9 @@ fake verbs of test_ibv. The test checks that, out of memory,
   * "release" saves no allocation it could not record, "load" creates
     none, and "remap" fails on a fabric map that cannot be read whole
     (each through its command handler);
-  * NCCL's verbs objects are created and used as without the library; an
+  * NCCL's verbs objects are created and used as without the library,
+    except a receive that cannot be recorded, which is refused whole
+    (ENOMEM); an
     async event reaches NCCL as its shadow (a spare record), or as the
     real object once the spares run out, and every ack reaches the real
     object; a context that cannot be recorded still counts, so gpushare
@@ -890,7 +892,9 @@ static char rep[256];""", 1)
     def test_ibv_objects_work_unrecorded_and_fence_refuses(self):
         self.needs_ibv()
         kv, out = self.run_probe("iprobe", "create")
-        self.assertEqual((kv.get("up"), kv.get("post_recv"), kv.get("post_send")), ("0", "0", "0"), out)
+        # A receive that cannot be recorded is refused whole (ENOMEM, as the
+        # provider out of memory), never posted unrecorded (main, #3838).
+        self.assertEqual((kv.get("up"), kv.get("post_recv"), kv.get("post_send")), ("0", "12", "0"), out)
         self.assertEqual(kv.get("polled"), "1", out)  # the write completed, as without the library
         self.assertEqual((kv.get("fence"), kv.get("reply"), kv.get("query_after")), ("-1", "shim_oom", "0"), out)
 

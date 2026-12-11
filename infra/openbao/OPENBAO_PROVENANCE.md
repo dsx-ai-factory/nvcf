@@ -28,16 +28,20 @@ The source build enforces these module and toolchain floors before compiling
 the server:
 
 - Go 1.27.3
-- `golang.org/x/crypto v0.56.0`
-- `google.golang.org/grpc v1.83.2`
-- `github.com/moby/go-archive v0.3.0`
+- `golang.org/x/crypto v0.58.0`
+- `golang.org/x/net v0.61.0`
+- `golang.org/x/text v0.44.0`
+- `google.golang.org/grpc v1.85.0`
+- `github.com/moby/go-archive v0.3.3`
+- `github.com/go-jose/go-jose/v4 v4.1.9`
+- `github.com/klauspost/compress v1.20.5`
 
 Go minimal version selection also updates the transitive modules required by
 those versions. The build runs `go mod tidy` and `go mod verify`, then compiles
 with the upstream `ui` build tag and release version metadata.
 
-`scripts/verify-openbao.sh` asserts both target architectures and the three
-dependency floors against the module metadata embedded in each binary.
+`scripts/verify-openbao.sh` asserts both target architectures and each
+module floor against the module metadata embedded in each binary.
 The final image requires Alpine `ca-certificates` and
 `ca-certificates-bundle` 20261020-r0 or newer. Run
 `scripts/test-runtime-packages.sh` with `RUNTIME_IMAGE` to verify the installed

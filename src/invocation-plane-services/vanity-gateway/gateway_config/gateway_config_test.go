@@ -80,6 +80,27 @@ func TestGatewayConfigValidateRejectsVanityHostMatchingOpenAIHost(t *testing.T) 
 	assert.ErrorContains(t, err, `vanity.example.host "api.example.com" conflicts with openai.host`)
 }
 
+func TestGatewayConfigValidateOverrideName(t *testing.T) {
+	const uuidID = "00000000-0000-0000-0000-000000000001"
+	model := func(functionID string, functionType FunctionType) map[string]ModelFunctionDetails {
+		return map[string]ModelFunctionDetails{"llm": {ModelName: "meta/llama", FunctionID: functionID, FunctionType: functionType, OverrideName: "llama"}}
+	}
+
+	cfg := &GatewayConfig{}
+	cfg.OpenAI.ChatCompletions = model(uuidID, FunctionTypeLLM)
+	require.NoError(t, cfg.Validate())
+
+	cfg.OpenAI.ChatCompletions = model("llm", FunctionTypeLLM)
+	assert.ErrorContains(t, cfg.Validate(), `openai.chatCompletions.llm: functionID "llm" must be a UUID when overrideName is set`)
+
+	cfg.OpenAI.ChatCompletions = model(uuidID, FunctionTypeDefault)
+	assert.ErrorContains(t, cfg.Validate(), `openai.chatCompletions.llm: overrideName is only supported for functionType "LLM" in openai sections`)
+
+	cfg.OpenAI.ChatCompletions = nil
+	cfg.AnthropicMessages = model(uuidID, FunctionTypeLLM)
+	assert.ErrorContains(t, cfg.Validate(), `anthropicMessages.llm: overrideName is only supported`)
+}
+
 func TestGatewayConfigValidateAcceptsOpenAIShadowDefaults(t *testing.T) {
 	cfg := &GatewayConfig{}
 	cfg.OpenAI.ChatCompletions = map[string]ModelFunctionDetails{
@@ -2057,4 +2078,30 @@ func TestDecisionSectionsRejectTooManyRequestsMessage(t *testing.T) {
 			require.ErrorContains(t, llmModelConfig(section, entry).Validate(), "tooManyRequestsMessage is unsupported")
 		})
 	}
+}
+
+func TestOverloadAs429OnlyOnLLMChatCompletions(t *testing.T) {
+	entry := llmModel()
+	entry.OverloadAs429 = true
+	require.NoError(t, llmModelConfig("chatCompletions", entry).Validate())
+	for _, section := range []string{"responses", "embeddings", "anthropicMessages", "decisions", "typesafeSystemOne"} {
+		t.Run(section, func(t *testing.T) {
+			require.ErrorContains(t, llmModelConfig(section, entry).Validate(), "overloadAs429 is only supported")
+		})
+	}
+	t.Run("not LLM", func(t *testing.T) {
+		entry := entry
+		entry.FunctionType = FunctionTypeDefault
+		require.ErrorContains(t, llmModelConfig("chatCompletions", entry).Validate(), "overloadAs429 is only supported")
+	})
+	t.Run("vanity path", func(t *testing.T) {
+		cfg := &GatewayConfig{}
+		cfg.Vanity = map[string]VanityEntry{
+			"example": {
+				Host:  "ai.example.com",
+				Paths: map[string]PathFunctionDetails{"sample": {Path: "/v1/example/infer", FunctionID: "func-id", OverloadAs429: true}},
+			},
+		}
+		require.ErrorContains(t, cfg.Validate(), "overloadAs429 is unsupported for vanity routes")
+	})
 }
