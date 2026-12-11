@@ -42,7 +42,9 @@ that would change them. The test checks that
     driver hands the same handle values out again after a checkpoint;
     the exporter's last reference released under its own import refuses,
     an import whose peer exporter answers "live <id>" with anything but
-    ok refuses, and an unmap or import after "quiesce" is refused at
+    ok refuses; when the peer exporter frees its last reference after
+    both quiesced, remap either gives the import back readable or fails,
+    never "ok" with the mapping empty; and an unmap or import after "quiesce" is refused at
     "release" with a rollback that loads;
   * a process with no fabric use quiesces as before.
 
@@ -710,6 +712,57 @@ int main(int argc, char **argv)
         waitpid(k, NULL, 0);
         return rc;
     }
+    if (!strcmp(c, "peerfree_late")) {
+        /* The 13th review: another process exports an allocation as a
+         * fabric handle; this one imports and maps it, and keeps it. Both
+         * quiesce; then the exporter's app unmaps and releases its last
+         * mapping and handle (this import keeps the memory alive). Then
+         * this process releases, loads and remaps. A remap that answers
+         * "ok" must leave the import mapped and reading the exporter's
+         * data; one that cannot must fail. */
+        int up[2], down[2];
+        CUmemFabricHandle fh;
+        if (pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]), close(down[1]);
+            CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+            char b, rep[512];
+            if (w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || write(up[1], &fh, sizeof(fh)) != sizeof(fh) ||
+                read(down[0], &b, 1) != 1)
+                _exit(1);
+            do_quiesce(rep, sizeof(rep));
+            if (strncmp(rep, "ok", 2) || w_unmap(0x10000000, SZ) || w_release(h) || write(up[1], "d", 1) != 1)
+                _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]), close(down[0]);
+        CUmemGenericAllocationHandle ih = 0;
+        char b, rep[512];
+        int rc = 0;
+        if (read(up[0], &fh, sizeof(fh)) != sizeof(fh)) rc = 4;
+        else if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) rc = 3;
+        if (!rc) {
+            quiesce();
+            if (write(down[1], "x", 1) != 1 || read(up[0], &b, 1) != 1) rc = 5;
+        }
+        if (!rc) {
+            do_release(rep, sizeof(rep), NULL);
+            printf("release=%s\n", rep[0] ? rep : "ok");
+            do_load(rep, sizeof(rep), NULL);
+            printf("load=%s\n", rep);
+            do_remap(rep, sizeof(rep), NULL);
+            printf("remap_ok=%d\n", !strncmp(rep, "ok", 2));
+            int down_ = 0;
+            for (int j = 0; j < n_maps; j++) down_ += maps[j].down;
+            printf("mapped=%d readable=%d\n", n_maps > 0 && !down_, stub_imp_read(0x50000000) == 0x5a);
+        }
+        kill(k, SIGKILL);
+        waitpid(k, NULL, 0);
+        return rc;
+    }
     if (!strcmp(c, "import")) {
         CUmemFabricHandle fh;
         memset(&fh, 0x7e, sizeof(fh));
@@ -967,6 +1020,20 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["quiesces"][0], "ok quiesced", out)
         self.assertTrue(out["quiesces"][1].startswith("err import of handle "), out)
         self.assertIn('answers "err gone"', out["quiesces"][1])
+
+    def test_peer_exporter_freed_after_both_quiesced_never_restores_unmapped(self):
+        # 13th review: the exporter's app frees its last mapping and handle
+        # after both processes quiesced, while this import stays mapped.
+        # Before, the exporter answered "gone" and this remap reported
+        # success with the import left unmapped: a silent loss of live GPU
+        # memory. A successful remap must leave the import mapped and
+        # reading the exporter's data; otherwise remap must fail, and the
+        # restore ends in a cold start.
+        out = self.probe("peerfree_late")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        if out["remap_ok"] == "1":
+            self.assertEqual((out["mapped"], out["readable"]), ("1", "1"),
+                             "remap reported success with the import unmapped or unreadable: %s" % out)
 
     def test_retained_reference_held_refuses(self):
         # The app holds a second reference to its export (a retain it

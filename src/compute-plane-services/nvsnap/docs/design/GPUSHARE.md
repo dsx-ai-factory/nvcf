@@ -659,7 +659,15 @@ rollback.
   any reply but `ok` refuses, as `busy` if the peer is busy. `release`
   repeats the local checks (`shared_refusal`: the shim's records and each
   import's own state) before it changes anything, since the app may map
-  memory after `quiesce`; it does not ask peers `live` again. `load` replaces only memory that a
+  memory after `quiesce`; it does not ask peers `live` again. So a peer
+  can still free its last reference to an export after this process's
+  `quiesce`: this import keeps that memory alive, but the exporter has
+  nothing to save for it. `remap` then refuses (`err import of id N from
+  pid P: its exporter freed its last reference while this process still
+  mapped it`) and the restore fails, ending in a cold start; it never
+  answers `ok` with the mapping left empty. Only a CUDA IPC open
+  (`cuIpcOpenMemHandle`) of freed memory is left reserved and unmapped,
+  as CUDA leaves it undefined. `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
   After a `release` that refused or failed, the tool's rollback `load`
   re-creates only what that `release` saved and freed. When exporting

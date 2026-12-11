@@ -2269,10 +2269,26 @@ static void do_remap(char *reply, size_t n, const char *fabmap_path)
                          : remote_fetch(&im->fh, &h, rep, sizeof(rep));
         *(im->peer > 0 ? &tl : &tr) += secs() - t;
         t = secs();
+        int ipc = 0;  /* mapped, and only by CUDA IPC opens (w_ipc_open) */
+        for (int j = 0; j < n_maps; j++)
+            if (maps[j].imp == i) ipc = ipc >= 0 && maps[j].ipc ? 1 : -1;
+        ipc = ipc > 0;
+        if (r != CUDA_SUCCESS && !strncmp(rep, "err gone", 8) && !ipc) {
+            /* A cuMem import (fd or fabric handle) holds its own reference:
+             * the memory outlived the exporter's last mapping and handle
+             * and was live, readable, when "release" dropped it here. The
+             * exporter saved nothing for it, so nothing can give it back.
+             * Refuse: a restore that answered "ok" would leave the app's
+             * mapping empty (13th review). The restore fails and the pod
+             * starts cold. */
+            snprintf(reply, n, "err import of id %llu from pid %d: its exporter freed its last reference while this "
+                     "process still held or mapped it; the memory cannot be given back", im->key, im->peer);
+            goto out;
+        }
         if (r != CUDA_SUCCESS && !strncmp(rep, "err gone", 8)) {
-            /* The exporter freed it: like CUDA IPC after the exporter's
-             * cuMemFree, the memory is undefined. Keep the VA reserved
-             * and unmapped. */
+            /* A CUDA IPC open whose exporter freed the memory: undefined
+             * after the exporter's cuMemFree, as CUDA documents. Keep the
+             * VA reserved and unmapped. */
             for (int j = 0; j < n_maps; j++)
                 if (maps[j].imp == i) { maps[j].gone = 1; maps[j].down = 0; ngone++; }
             im->released = 0;
