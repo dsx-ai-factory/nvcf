@@ -397,13 +397,58 @@ func TestHostile_CaptureStopsWhenDeniedPathMovesDuringWalk(t *testing.T) {
 	if err == nil || !again {
 		t.Errorf("capture of a tree that changed: err %v, again %v", err, again)
 	}
-	if found := secretsIn(t, filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1), webhook.FallbackManifestFile)); len(found) > 0 {
-		t.Errorf("a manifest was written: %v", found)
+	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1), webhook.FallbackManifestFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a manifest was written, or cannot be checked: %v", err)
 	}
 	if cachedirCaptureComplete(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1))) {
 		t.Error("the capture of a changed tree is servable")
 	}
 	if d := getRecord(t, a, cachedirRecordName(key)); d["rank.1"] == cachedirComplete {
 		t.Errorf("the rank is recorded complete: %v", d)
+	}
+}
+
+// The same retarget onto a credential already in place, with the entry
+// count and bytes unchanged and a future modification time elsewhere in
+// the tree (which a single latest time would hide), stops the capture.
+func TestHostile_CaptureStopsOnSameShapeRetarget(t *testing.T) {
+	defer func(r string) { cachedirPodsRoot = r }(cachedirPodsRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	defer func(h func()) { beforeCachedirWalk = h }(beforeCachedirWalk)
+	cachedirWarmup, cachedirSettle = 0, 0
+	var vol string
+	pod := hostilePod(t, []corev1.EnvVar{{Name: "HF_TOKEN_PATH", Value: "/opt/nvsnap/cache/torchinductor/via/token"}}, func(v string) {
+		vol = v
+		plant(t, filepath.Join(v, filepath.FromSlash("cache/torchinductor/realA/token")), hostileToken)
+		plant(t, filepath.Join(v, filepath.FromSlash("cache/torchinductor/realB/token")), hostileToken)
+		if err := os.Symlink("realA", filepath.Join(v, filepath.FromSlash("cache/torchinductor/via"))); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(24 * time.Hour)
+		if err := os.Chtimes(filepath.Join(v, filepath.FromSlash("cache/torchinductor/k.py")), future, future); err != nil {
+			t.Fatal(err)
+		}
+	})
+	beforeCachedirWalk = func() {
+		via := filepath.Join(vol, filepath.FromSlash("cache/torchinductor/via"))
+		if err := os.Remove(via); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("realB", via); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, _ := fallbackAgent(t)
+	ctx := context.Background()
+	key := fnKey(t, a)
+	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err == nil || !again {
+		t.Errorf("capture of a retargeted tree: err %v, again %v", err, again)
+	}
+	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, webhook.FallbackCaptureID(key, 1), webhook.FallbackManifestFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a manifest was written, or cannot be checked: %v", err)
 	}
 }

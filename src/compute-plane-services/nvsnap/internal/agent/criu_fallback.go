@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -853,10 +854,8 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	return false, nil
 }
 
-// treeSignature summarizes a tree for the settle check, and for the
-// capture's check that the tree did not change while it was taken: its
-// entries, bytes and latest modification or status change (which no
-// process can set back).
+// treeSignature summarizes a tree for the settle check: its entries,
+// bytes and latest modification or status change.
 func treeSignature(root string) (string, error) {
 	var files, bytes, latest int64
 	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
@@ -908,7 +907,7 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 	defer func() { _ = root.Close() }()
 	// The tree must not change from here until the copy is done: a denied
 	// path resolved now could lead elsewhere by the time it is walked.
-	before, err := treeSignature(src)
+	before, err := treeState(src)
 	if err != nil {
 		return cachedirManifest{}, err
 	}
@@ -994,7 +993,7 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 	if err != nil {
 		return cachedirManifest{}, err
 	}
-	if after, serr := treeSignature(src); serr != nil || after != before {
+	if after, serr := treeState(src); serr != nil || !maps.Equal(after, before) {
 		return cachedirManifest{}, errors.Join(errCachedirChanged, serr)
 	}
 	b, err := json.Marshal(man)
@@ -1006,6 +1005,43 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 		return cachedirManifest{}, err
 	}
 	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
+}
+
+// entryState is what treeState records of one entry: any change to it
+// (replaced, retargeted, written, renamed over) changes the record.
+type entryState struct {
+	id           inode
+	mode         fs.FileMode
+	size         int64
+	mtime, ctime int64
+	target       string
+}
+
+// treeState records every entry of the tree at root by path, for the
+// capture's check that the tree did not change while it was taken.
+func treeState(root string) (map[string]entryState, error) {
+	out := map[string]entryState{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		e := entryState{id: inodeOf(info), mode: info.Mode(), size: info.Size(), mtime: info.ModTime().UnixNano()}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			e.ctime = st.Ctim.Nano()
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			if e.target, err = os.Readlink(p); err != nil {
+				return err
+			}
+		}
+		out[p] = e
+		return nil
+	})
+	return out, err
 }
 
 // errCachedirChanged is a cachedir that changed while it was captured:
