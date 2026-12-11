@@ -512,6 +512,7 @@ static const char *gpu_map_file;
 static const char *store_dir, *ckpt_dir, *cache_dir, *fabric_dir;
 static int hold_gate;  /* --hold-gate */
 static unsigned sync_open_ms;  /* --sync-open */
+static unsigned memory_vote_ms;  /* --memory-vote: the rollback's sync-open wait */
 static int sync_gate;  /* resume_unheld, with --sync-open: hold, then open_synced */
 static int held_fallback;  /* resume_held: processes resumed without the hold (see there) */
 static long long clock_at = -1;  /* --clock-at, ns */
@@ -1825,15 +1826,44 @@ static int plan_guard(const int *pids, int n)
     return -1;
 }
 
+/* What the guard measured: need is the bytes the driver checkpoint would
+ * copy, room the container's headroom (0 when usage is at or over the
+ * limit, which cgroup v2 allows for a while), unlimited set when there is
+ * no limit; known 0 (with why) when either cannot be told. */
+struct guard { long long need, room, cache; int known, unlimited; char why[128]; };
+
+static void memory_measure(const int *pids, int n, struct guard *g)
+{
+    memset(g, 0, sizeof(*g));
+    g->need = gpu_held(pids, n, g->why, sizeof(g->why));
+    if (g->need < 0) return;
+    int h = host_room(pids[0], &g->room, &g->cache);
+    if (h == 1) { g->unlimited = g->known = 1; return; }
+    if (h < 0) { snprintf(g->why, sizeof(g->why), "no cgroup v2 memory limit readable for pid %d", pids[0]); return; }
+    if (g->room < 0) g->room = 0;
+    g->known = 1;
+}
+
+/* 1 if the measured copy does not fit, with the margin. */
+static int guard_over(const struct guard *g)
+{
+    return g->known && !g->unlimited && g->need + GUARD_MARGIN > g->room;
+}
+
+static void refused_line(const struct guard *g)
+{
+    printf("refused: the checkpoint would copy %lld MiB of GPU memory into host memory, over the container's "
+           "%lld MiB headroom (less a %lld MiB margin)\n", g->need >> 20, g->room >> 20, GUARD_MARGIN >> 20);
+}
+
 static int memory_guard(const int *pids, int n)
 {
-    char why[128] = "";
-    long long need = gpu_held(pids, n, why, sizeof(why)), room = 0, cache = 0;
-    int h = host_room(pids[0], &room, &cache);
-    if (need < 0) { printf("memory guard: %s; not checked\n", why); return 0; }
-    if (h == 1) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
-    if (h < 0) { printf("memory guard: no cgroup v2 memory limit readable for pid %d; not checked\n", pids[0]); return 0; }
-    if (need + GUARD_MARGIN <= room) {
+    struct guard g;
+    memory_measure(pids, n, &g);
+    long long need = g.need, room = g.room, cache = g.cache;
+    if (!g.known) { printf("memory guard: %s; not checked\n", g.why); return 0; }
+    if (g.unlimited) { printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit\n", need >> 20); return 0; }
+    if (!guard_over(&g)) {
         printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache)\n",
                need >> 20, room >> 20, cache >> 20);
         return 0;
@@ -1848,9 +1878,176 @@ static int memory_guard(const int *pids, int n)
                need >> 20, room >> 20, GUARD_MARGIN >> 20, who);
         return 0;
     }
-    printf("refused: the checkpoint would copy %lld MiB of GPU memory into host memory, over the container's "
-           "%lld MiB headroom (less a %lld MiB margin)\n", need >> 20, room >> 20, GUARD_MARGIN >> 20);
+    refused_line(&g);
     return -1;
+}
+
+/* --memory-vote: the guard across the nodes of a --fabric-map session.
+ * Every node has released by now, so a refusal must stop all of them:
+ * each writes its measured figures to DIR/m, "<attempt> fit|refuse|unknown
+ * <need MiB> <headroom MiB>" (headroom -1: no limit; unknown: NVML or the
+ * limit cannot be read), and waits for DIR/md, written by whoever drives
+ * the nodes once every node has: "<attempt> go" if none refused, else
+ * "<attempt> abort". attempt is the quiesce attempt that got "go". The
+ * driver sends one verdict per attempt to every node and never changes it.
+ *
+ * The driver counts only a vote it has claimed: it renames DIR/m to
+ * DIR/mc (on the node's filesystem, an atomic step) and reads DIR/mc. A
+ * node that voted "fit" or "unknown" and has no verdict by deadline tries
+ * to take its vote back by removing DIR/m. One of the two wins:
+ *   - the removal succeeds: the driver never read this vote, so it cannot
+ *     send "go" to any node for this attempt. The node writes "refuse" to
+ *     DIR/m (so that the driver aborts the others at once) and rolls back.
+ *   - the removal fails (the driver claimed the vote, or DIR/m cannot be
+ *     removed): the vote may count toward a "go". The node waits another
+ *     memory_vote_ms for the verdict and follows it. With none, it neither
+ *     rolls back nor goes on, since another node may have been told "go":
+ *     it stays released with its launches held (MVOTE_UNDECIDED), and the
+ *     agent replaces the group.
+ * A node that voted "refuse" gives up at deadline: no driver sends "go" over
+ * a "refuse". So a node rolls back only on "abort" or when no node can be
+ * told "go", and a node told "go" checkpoints: no two nodes of an attempt
+ * act on different outcomes. Returns 1 for go, 0 for abort, -1 with no
+ * verdict and no "go" possible (roll back), MVOTE_UNDECIDED with no verdict
+ * and a "go" possible. */
+#define MVOTE_UNDECIDED (-2)
+static int write_mvote(int dfd, const char *line)
+{
+    unlinkat(dfd, "m.tmp", 0);
+    int fd = openat(dfd, "m.tmp", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    int len = (int)strlen(line), ok = fd >= 0 && write(fd, line, len) == len;
+    if (fd >= 0 && close(fd) != 0) ok = 0;
+    if (!ok || renameat(dfd, "m.tmp", dfd, "m") != 0) {
+        fprintf(stderr, "%s/m: %s\n", fabric_dir, strerror(errno));
+        unlinkat(dfd, "m.tmp", 0);
+        return -1;
+    }
+    return 0;
+}
+
+/* How memory_vote ended without a verdict, for holder's "refused:" line. */
+static const char *mvote_why = "";
+
+static int memory_vote(const int *pids, int n, int attempt, double deadline, struct guard *g)
+{
+    char line[160], v[16];
+    memory_measure(pids, n, g);
+    const char *mine = !g->known ? "unknown" : guard_over(g) ? "refuse" : "fit";
+    if (!g->known) printf("memory guard: %s; voting unknown\n", g->why);
+    else if (g->unlimited) printf("memory guard: checkpoint copies %lld MiB into host memory; no memory limit; voting fit\n", g->need >> 20);
+    else printf("memory guard: checkpoint copies %lld MiB into host memory; %lld MiB headroom (%lld MiB of it page cache); "
+                "voting %s\n", g->need >> 20, g->room >> 20, g->cache >> 20, mine);
+    int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) { fprintf(stderr, "%s: %s\n", fabric_dir, strerror(errno)); mvote_why = "no vote written"; return -1; }
+    snprintf(line, sizeof(line), "%d %s %lld %lld\n", attempt, mine, g->need < 0 ? -1 : g->need >> 20,
+             !g->known ? -2 : g->unlimited ? -1 : g->room >> 20);
+    int r = -2, counted = 0;
+    if (write_mvote(dfd, line) < 0) r = -1, mvote_why = "no vote written";  /* no vote: nothing to count */
+    while (r == -2) {
+        /* A regular file only, read without blocking: the directory is the
+         * workload's, which could put a FIFO there. */
+        int fd = openat(dfd, "md", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), a = -1;
+        struct stat st;
+        if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) close(fd), fd = -1;
+        if (fd >= 0) {
+            ssize_t got = read(fd, line, sizeof(line) - 1);
+            close(fd);
+            line[got > 0 ? got : 0] = 0;
+            if (sscanf(line, "%d %15s", &a, v) == 2 && a == attempt && (!strcmp(v, "go") || !strcmp(v, "abort"))) {
+                r = !strcmp(v, "go");
+                if (r && counted)
+                    printf("memory vote: \"go\" for attempt %d came after the deadline: going on\n", attempt);
+                break;
+            }
+        }
+        if (now_ms() >= deadline) {
+            if (counted) {
+                fprintf(stderr, "no verdict in %s/md for attempt %d, and this node's vote may count toward a \"go\"\n",
+                        fabric_dir, attempt);
+                r = MVOTE_UNDECIDED;
+                break;
+            }
+            if (!strcmp(mine, "refuse")) {
+                fprintf(stderr, "no verdict in %s/md for attempt %d by the deadline\n", fabric_dir, attempt);
+                mvote_why = "this node voted refuse, so no node can be told \"go\"";
+                r = -1;
+                break;
+            }
+            /* Take the vote back before the driver claims it (DIR/mc). */
+            if (unlinkat(dfd, "m", 0) == 0) {
+                snprintf(line, sizeof(line), "%d refuse %lld %lld\n", attempt, g->need < 0 ? -1 : g->need >> 20,
+                         !g->known ? -2 : g->unlimited ? -1 : g->room >> 20);
+                if (write_mvote(dfd, line) < 0)
+                    fprintf(stderr, "%s/m: cannot write \"refuse\" (above); the other nodes give up at their own "
+                            "deadline\n", fabric_dir);
+                printf("memory vote: no verdict for attempt %d by the deadline: vote taken back before the driver "
+                       "read it\n", attempt);
+                mvote_why = "this node took its vote back before the driver read it, so no node can be told \"go\"";
+                r = -1;
+                break;
+            }
+            int e = errno;
+            if (e == ENOENT)
+                printf("memory vote: no verdict for attempt %d by the deadline, and the driver has read this node's "
+                       "vote: waiting up to %u ms for its verdict\n", attempt, memory_vote_ms);
+            else
+                printf("memory vote: no verdict for attempt %d by the deadline, and the vote cannot be taken back "
+                       "(%s/m: %s): waiting up to %u ms for the driver's verdict\n", attempt, fabric_dir, strerror(e),
+                       memory_vote_ms);
+            counted = 1;
+            deadline = now_ms() + memory_vote_ms;
+        }
+        usleep(100000);
+    }
+    close(dfd);
+    return r;
+}
+
+/* After a memory vote's "abort": every node rolls back. Their resumes
+ * re-bind multicast memory across the nodes, so this node's launches stay
+ * held until every node has resumed (sync-open, DIR/resumed and DIR/o),
+ * or memory_vote_ms. Every node writes its handle list (DIR/out) and its
+ * resumed marker, even one that released nothing (no process with a
+ * control socket: an empty list), as its resume after a checkpoint does:
+ * the driver merges every node's list before any node gets DIR/in, and
+ * opens only once every node has resumed, so a node that skipped them
+ * would leave its peers' rollback waiting with their launches held. Such
+ * a node's workload runs whatever the exchange does: its failure is the
+ * peers' (they wait for the list, bounded), not a rollback failure here.
+ * what names the failure ("suspend refused", "suspend failed"). Returns 0
+ * if the workload runs as before. A failure prints the line the agent
+ * reads as a source left suspended (gpushare.go, suspendRollbackFailed). */
+static int memory_rollback(const int *pids, int n, int shared, const char *what)
+{
+    sync_gate = 1;
+    sync_open_ms = memory_vote_ms;
+    int r = remap_all(pids, n);
+    if (r >= 0) r = open_synced(pids, n);
+    int bad = shared && r < 0;
+    if (r < 0 && !shared)
+        fprintf(stderr, "no process here released GPU memory, so the workload runs; the handle exchange or "
+                "sync-open with the other nodes failed (above)\n");
+    if (bad) fprintf(stderr, "%s; suspend failed and so did the rollback: the "
+                     "workload may be stuck (errors above)\n", what);
+    else fprintf(stderr, "%s; rolled back, the workload runs as before\n", what);
+    return bad ? -1 : 0;
+}
+
+/* A node that cannot take part in the memory vote (its "release" failed)
+ * votes "refuse" for attempt, with unknown figures, so that the driver
+ * aborts the others at once instead of leaving them to their deadline.
+ * Returns -1 if the vote cannot be written: the others then give up at
+ * their own deadline. */
+static int mvote_refuse(int attempt)
+{
+    char line[64];
+    int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    snprintf(line, sizeof(line), "%d refuse -1 -2\n", attempt);
+    int r = dfd < 0 ? -1 : write_mvote(dfd, line);
+    if (dfd < 0) fprintf(stderr, "%s: %s\n", fabric_dir, strerror(errno));
+    if (dfd >= 0) close(dfd);
+    if (r < 0) fprintf(stderr, "cannot vote \"refuse\" (above); the other nodes give up at their own deadline\n");
+    return r;
 }
 
 static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
@@ -1871,11 +2068,22 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
      * library without "hold" quiesces one process at a time: busy reopens
      * and retries. */
     int shared = 0;
-    if (fabric_dir) {  /* a previous suspend's votes */
-        snprintf(path, sizeof(path), "%s/q", fabric_dir);
-        unlink(path);
-        snprintf(path, sizeof(path), "%s/d", fabric_dir);
-        unlink(path);
+    if (fabric_dir) {  /* a previous suspend's votes, relative to DIR: a path of any length */
+        static const char *const stale[] = { "q", "d", "m", "md", "mc" };
+        int dfd = open(fabric_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd < 0) { fprintf(stderr, "%s: %s\n", fabric_dir, strerror(errno)); goto out; }
+        for (size_t i = 0; i < sizeof(stale) / sizeof(stale[0]); i++) {
+            /* A memory vote or verdict left over would be read as this
+             * suspend's (attempts start at 0 again): no vote without
+             * removing it. */
+            if (unlinkat(dfd, stale[i], 0) != 0 && errno != ENOENT && memory_vote_ms && stale[i][0] == 'm') {
+                fprintf(stderr, "%s/%s: %s: a previous memory vote file cannot be removed\n", fabric_dir, stale[i],
+                        strerror(errno));
+                close(dfd);
+                goto out;
+            }
+        }
+        close(dfd);
     }
     /* The deadline is wall-clock time: an attempt takes far longer than its
      * 250 ms pause (a busy pid waits up to 2 s to drain, a catch-up up to
@@ -1887,7 +2095,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     /* --timeout-ms 0 waits forever, on one node only: main refuses it with
      * --fabric-map. */
     double deadline = timeout_ms ? now_ms() + timeout_ms + (fabric_dir ? 60000 : 0) : 1e300;
-    int catchup = 1, holding = 0, nudge = 0;
+    int catchup = 1, holding = 0, nudge = 0, vote_attempt = 0;
     for (int tries = 0;; tries++) {
         int r = -3;
         if (catchup) {
@@ -1924,7 +2132,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         if (fabric_dir) {  /* every node must be quiesced before any releases */
             int v = node_vote(tries, r >= 0, deadline);
             if (v < 0) { resume_all(pids, n); goto out; }
-            if (v == 1) { shared = r > 0; break; }
+            if (v == 1) { shared = r > 0; vote_attempt = tries; break; }
             if (holding && (tries + 1) % HOLD_ROUNDS) nudge = r >= 0;  /* keep holding: catch up */
             else {
                 if (r >= 0 || holding) resume_all(pids, n);
@@ -1946,10 +2154,39 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     if (store_dir) snprintf(release, sizeof(release), "release %s %s%s%s", store_dir, ckpt_dir,
                             cache_dir ? " " : "", cache_dir ? cache_dir : "");
     if (shared && ctl_all_par(pids, n, release) < 0) {
-        undo(pids, n, 0, shared);
+        if (memory_vote_ms) {
+            /* The other nodes have released and wait for this node's
+             * vote: refuse, so that they are aborted, and roll back with
+             * them (handle list and resumed marker), as on an abort. */
+            printf("release failed (above): voting refuse, so that every node of the session rolls back\n");
+            mvote_refuse(vote_attempt);
+            memory_rollback(pids, n, shared, "suspend failed");
+        } else undo(pids, n, 0, shared);
         goto out;
     }
-    if (memory_guard(pids, n) < 0) {
+    if (memory_vote_ms) {
+        struct guard g;
+        int v = memory_vote(pids, n, vote_attempt, now_ms() + timeout_ms, &g);
+        if (v == MVOTE_UNDECIDED) {
+            /* Not rolled back: a node told "go" has released for good, and
+             * this one's remap would wait on its handles. The launches stay
+             * held (release ended their lease) until the agent replaces the
+             * group, which the line below asks for (suspendRollbackFailed). */
+            printf("refused: no memory vote verdict, and this node's vote may have counted toward a \"go\" another "
+                   "node took: neither checkpointed nor rolled back\n");
+            fprintf(stderr, "suspend failed and so did the rollback: not attempted after a memory vote with no "
+                    "verdict; the workload stays released with its launches held (replace it)\n");
+            goto out;
+        }
+        if (v != 1) {
+            if (guard_over(&g)) refused_line(&g);
+            else if (v == 0) printf("refused: the memory vote was aborted: another node refused (its checkpoint would not "
+                                    "fit in its host memory, or it had no verdict in time)\n");
+            else printf("refused: no memory vote verdict by the deadline (%s)\n", mvote_why);
+            memory_rollback(pids, n, shared, "suspend refused");
+            goto out;
+        }
+    } else if (memory_guard(pids, n) < 0) {
         undo(pids, n, 0, shared);
         goto out;
     }
@@ -2374,6 +2611,10 @@ static void usage(const char *prog)
         "--hold-gate: (resume after CRIU restore) thaw with GPU launches held until open\n"
         "--sync-open MS: (resume after stop, with --fabric-map) hold the GPU launches,\n"
         "         write DIR/resumed and open on DIR/o, or anyway after MS\n"
+        "--memory-vote MS: (suspend, with --fabric-map) after release, vote on host memory\n"
+        "         in DIR/m (the driver claims it as DIR/mc) and wait for DIR/md; on abort\n"
+        "         roll back with the launches held until every node resumed\n"
+        "         (DIR/resumed, DIR/o), or anyway after MS\n"
         "--clock-at NS: (resume after CRIU restore) thaw once the pids' CLOCK_MONOTONIC\n"
         "         reaches NS, the value CRIU dumped\n"
         "Cache:   cache-prefetch STORE CKPT-DIR CACHE | cache-gc CACHE MAX-GiB\n"
@@ -2418,6 +2659,16 @@ int main(int argc, char **argv)
             }
             sync_open_ms = (unsigned)v;
         }
+        else if (strcmp(argv[argi], "--memory-vote") == 0) {
+            char *end;
+            errno = 0;
+            unsigned long v = strtoul(argv[argi + 1], &end, 10);
+            if (errno || end == argv[argi + 1] || *end || argv[argi + 1][0] == '-' || v == 0 || v > 86400000UL) {
+                fprintf(stderr, "--memory-vote needs a number of milliseconds above 0, not %s\n", argv[argi + 1]);
+                return 1;
+            }
+            memory_vote_ms = (unsigned)v;
+        }
         else if (strcmp(argv[argi], "--libcuda") == 0)
             libcuda_path = argv[argi + 1];
         else if (strcmp(argv[argi], "--host") == 0)
@@ -2446,6 +2697,11 @@ int main(int argc, char **argv)
     }
     if (sync_open_ms && hold_gate) {
         fprintf(stderr, "--sync-open does not go with --hold-gate\n");
+        return 1;
+    }
+    /* The memory vote is a fabric session's, and only suspend releases. */
+    if (memory_vote_ms && (!fabric_dir || argi >= argc || strcmp(argv[argi], "suspend"))) {
+        fprintf(stderr, "--memory-vote goes with --fabric-map and suspend\n");
         return 1;
     }
     if (sync_open_ms && (argi >= argc || strcmp(argv[argi], "resume"))) {

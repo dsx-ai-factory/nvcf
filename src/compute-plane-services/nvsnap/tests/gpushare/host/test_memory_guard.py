@@ -72,9 +72,14 @@ nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(nvmlDevice_t d, unsigned *n
     unsigned long long freed = 0;
     FILE *f = getenv("NVML_STUB_FREED") ? fopen(getenv("NVML_STUB_FREED"), "r") : NULL;
     if (f) { if (fscanf(f, "%llu", &freed) != 1) freed = 0; fclose(f); }
+    /* MiB the process allocated through a path the shim does not hold
+     * (cuMemAllocPitch, say) since the test wrote NVML_STUB_GROWN. */
+    unsigned long long grown = 0;
+    f = getenv("NVML_STUB_GROWN") ? fopen(getenv("NVML_STUB_GROWN"), "r") : NULL;
+    if (f) { if (fscanf(f, "%llu", &grown) != 1) grown = 0; fclose(f); }
     memset(&p[0], 0, sizeof(p[0]));
     p[0].pid = atoi(getenv("NVML_STUB_PID"));
-    p[0].usedGpuMemory = !strcmp(mib, "na") ? NVML_VALUE_NOT_AVAILABLE : (strtoull(mib, NULL, 10) - freed) << 20;
+    p[0].usedGpuMemory = !strcmp(mib, "na") ? NVML_VALUE_NOT_AVAILABLE : (strtoull(mib, NULL, 10) - freed + grown) << 20;
     *n = 1;
     return NVML_SUCCESS;
 }
