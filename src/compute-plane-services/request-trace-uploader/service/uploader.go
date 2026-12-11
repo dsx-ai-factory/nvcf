@@ -467,19 +467,15 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// finish and save its job id; the drain timeout bounds it.
 	work, stopWork := context.WithCancel(context.WithoutCancel(ctx))
 	defer stopWork()
-	// The scan loop stops when the drain starts. Polling and the spool
-	// check keep running while the drain waits for a quiet spool, so an
-	// export that finishes frees its space, and stop before the final pass.
-	// Their work runs on rest, which ends with the wait, so a poll still
-	// running then does not use the final pass's time.
-	// A scan in progress at SIGTERM runs on scanning, which ends at the
-	// wait's cutoff, one quiet window before the drain timeout, so a create
-	// it started and that stalls cannot use the final pass's time.
-	stopScan, stopRest := make(chan struct{}), make(chan struct{})
+	// The scan loop stops when the drain starts. Background polling ends
+	// with the quiet wait; the drain then polls on the status interval.
+	// The spool check keeps running throughout delivery. A scan in flight
+	// is canceled at the quiet cutoff so stalled calls leave delivery time.
+	stopScan, stopPoll := make(chan struct{}), make(chan struct{})
 	scanning, stopScanWork := context.WithCancel(work)
 	defer stopScanWork()
-	rest, stopRestWork := context.WithCancel(work)
-	defer stopRestWork()
+	polling, stopPollWork := context.WithCancel(work)
+	defer stopPollWork()
 	// Polling runs on the status interval, apart from scans, so a slow
 	// submit never holds back the confirmation of jobs already created.
 	// It also runs once when the first scan has submitted what it found.
@@ -489,7 +485,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	// and has its own context, which ends once the listener has stopped, so
 	// a periodic flush stuck on slow I/O does not take the final flush's
 	// time.
-	var flushLoop, scanLoop, restLoops sync.WaitGroup
+	var flushLoop, scanLoop, pollLoop, spoolLoop sync.WaitGroup
 	periodic, stopPeriodic := context.WithCancel(work)
 	defer stopPeriodic()
 	endFlushLoop := func() {
@@ -504,20 +500,21 @@ func (u *Uploader) Run(ctx context.Context) error {
 		}()
 	}
 	scanLoop.Add(1)
-	restLoops.Add(2)
+	pollLoop.Add(1)
+	spoolLoop.Add(1)
 	go func() {
 		defer scanLoop.Done()
 		u.loop(scanning, stopScan, u.cfg.ScanInterval, u.scan, nil, func() { close(scanned) })
 	}()
 	go func() {
-		defer restLoops.Done()
-		u.loop(rest, stopRest, u.pollInterval(), u.Poll, scanned, nil)
+		defer pollLoop.Done()
+		u.loop(polling, stopPoll, u.pollInterval(), u.Poll, scanned, nil)
 	}()
 	// The spool check runs on its own interval, so a long prepare or submit
 	// never delays it.
 	go func() {
-		defer restLoops.Done()
-		u.loop(rest, stopRest, u.spoolCheckInterval(), func(ctx context.Context) error {
+		defer spoolLoop.Done()
+		u.loop(work, nil, u.spoolCheckInterval(), func(ctx context.Context) error {
 			u.reportUptime(readyAt)
 			// Job ages come from the journal, so they keep moving while a
 			// poll round waits on slow status calls.
@@ -530,7 +527,7 @@ func (u *Uploader) Run(ctx context.Context) error {
 	case <-ctx.Done():
 	case err := <-serveErr:
 		close(stopScan)
-		close(stopRest)
+		close(stopPoll)
 		stopWork()
 		flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -538,7 +535,8 @@ func (u *Uploader) Run(ctx context.Context) error {
 		defer stopListener()
 		extDone := u.stopExtension(listenerCtx, flushCtx, stopGated, endFlushLoop)
 		scanLoop.Wait()
-		restLoops.Wait()
+		pollLoop.Wait()
+		spoolLoop.Wait()
 		<-extDone
 		return fmt.Errorf("serve uploader health checks: %w", err)
 	}
@@ -549,30 +547,34 @@ func (u *Uploader) Run(ctx context.Context) error {
 	stopBy = drainBegan.Add(u.cfg.DrainTimeout)
 	drainTimer := time.AfterFunc(u.cfg.DrainTimeout, stopWork)
 	defer drainTimer.Stop()
-	// A cancel, as in the wait, so a create cut off here is interrupted.
+	// A cancel, as in the quiet wait, so a cut-off create is interrupted.
 	scanCutoff := time.AfterFunc(u.cfg.DrainTimeout-u.cfg.DrainQuiet, stopScanWork)
 	defer scanCutoff.Stop()
 	close(stopScan)
 	// The extension stops taking requests now. It stops beside the quiet
 	// wait, not after it, so the wait does not hold it back. Its requests
-	// finish and its last flush lands before the final intake, so what they
-	// wrote is read. The listener stops by half the drain timeout, and no
-	// later than the wait's cutoff, so the flush and the final pass keep
+	// finish and its last flush lands before the drain may finish, so what
+	// they wrote is read. The listener stops by half the drain timeout, and no
+	// later than the wait's cutoff, so the flush and delivery keep
 	// the rest. Its ungated paths stay served until Run returns.
 	listenerCtx, stopListener := context.WithTimeout(work, min(u.cfg.DrainTimeout/2, u.cfg.DrainTimeout-u.cfg.DrainQuiet))
 	defer stopListener()
 	extDone := u.stopExtension(listenerCtx, work, stopGated, endFlushLoop)
 	scanLoop.Wait()
-	u.awaitQuiet(work, drainBegan)
-	stopRestWork()
-	close(stopRest)
-	restLoops.Wait()
-	<-extDone
-	stopListener()
-	if err := u.drain(work); err != nil && work.Err() == nil {
+	stopPollLoop := func() {
+		stopPollWork()
+		close(stopPoll)
+		pollLoop.Wait()
+	}
+	if err := u.drain(work, drainBegan, extDone, stopPollLoop); err != nil && work.Err() == nil {
 		slog.Warn("drain request trace uploads", "error", safeError(err))
 	}
-	slog.Info("request trace uploader stopped", "drain_cut_short", work.Err() != nil)
+	cutShort := work.Err() != nil
+	stopWork()
+	spoolLoop.Wait()
+	<-extDone
+	stopListener()
+	slog.Info("request trace uploader stopped", "drain_cut_short", cutShort)
 	return nil
 }
 
@@ -703,7 +705,7 @@ func (u *Uploader) openSpool(ctx context.Context) error {
 	if plan.PreparesReset > 0 || plan.BackendResets > 0 {
 		slog.Info("recovered the journal", "prepares_reset", plan.PreparesReset, "backend_resets", plan.BackendResets)
 	}
-	if err := u.reprepareStale(); err != nil {
+	if err := u.reprepareStale(ctx); err != nil {
 		return fmt.Errorf("discard transports prepared under another policy: %w", err)
 	}
 	u.cleaner = cleanup.New(cleanupJournal{store: store, point: u.point}, spoolIndex{dir: u.cfg.SourceDir, sides: u.ext.SidePrefixes}, cleanup.Options{Counter: counterFor(u.metrics)})
