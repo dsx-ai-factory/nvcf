@@ -6,6 +6,7 @@ go_library(
         "intake.go",
         "scan.go",
         "segment.go",
+        "sidewriter.go",
     ],
     importpath = "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/request-trace-uploader/segment",
     visibility = ["//visibility:public"],
@@ -14,8 +15,10 @@ go_library(
 go_test(
     name = "segment_test",
     srcs = [
+        "family_test.go",
         "intake_test.go",
         "segment_test.go",
+        "sidewriter_test.go",
     ],
     embed = [":segment"],
 )

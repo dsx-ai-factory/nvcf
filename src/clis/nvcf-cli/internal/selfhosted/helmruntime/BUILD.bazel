@@ -13,12 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "helmruntime",
     srcs = ["runtime.go"],
     importpath = "nvcf-cli/internal/selfhosted/helmruntime",
     visibility = ["//src/clis/nvcf-cli:__subpackages__"],
+    deps = ["@com_github_masterminds_semver_v3//:semver"],
+)
+
+go_test(
+    name = "helmruntime_test",
+    srcs = ["runtime_test.go"],
+    embed = [":helmruntime"],
     deps = ["@com_github_masterminds_semver_v3//:semver"],
 )

@@ -22,10 +22,10 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
-// fakeBedrockPeer is a stand-in for bedrock-peer: "serve" runs until killed,
+// fakeNvstorPeer is a stand-in for nvstor-peer: "serve" runs until killed,
 // "fetch" records its arguments and prints a result line, or, with a
 // source of "hang", waits to be stopped.
-const fakeBedrockPeer = `#!/bin/sh
+const fakeNvstorPeer = `#!/bin/sh
 case "$1" in
 serve) exec sleep 600 ;;
 fetch)
@@ -37,7 +37,7 @@ fetch)
   ;;
 esac`
 
-// The rails pod's real script, run with a stand-in bedrock-peer: a job
+// The rails pod's real script, run with a stand-in nvstor-peer: a job
 // handed over through the jobs directory runs beside the server with its
 // arguments intact, its result comes back through the files the agent
 // reads, and a cancelled job is stopped while the server keeps running.
@@ -50,7 +50,7 @@ func TestRailsPodScript(t *testing.T) {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(bin, "bedrock-peer"), []byte(fakeBedrockPeer), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "nvstor-peer"), []byte(fakeNvstorPeer), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	ckpt := filepath.Join(dir, "ckpt")
@@ -58,7 +58,7 @@ func TestRailsPodScript(t *testing.T) {
 	argsFile := filepath.Join(dir, "fetch-args")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", railsPodScript(jobs), "bedrock-peer", "serve", "--root", ckpt)
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", railsPodScript(jobs), "nvstor-peer", "serve", "--root", ckpt)
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+argsFile)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -84,7 +84,7 @@ func TestRailsPodScript(t *testing.T) {
 	}
 	got, _ := os.ReadFile(argsFile)
 	if strings.TrimSpace(string(got)) != strings.Join(args[1:], "\n") {
-		t.Errorf("bedrock-peer got arguments %q, want %q", got, args[1:])
+		t.Errorf("nvstor-peer got arguments %q, want %q", got, args[1:])
 	}
 	j.remove()
 

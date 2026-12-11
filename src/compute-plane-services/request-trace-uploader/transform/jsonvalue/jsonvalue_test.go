@@ -262,3 +262,53 @@ func TestDecodeRejectsARepeatedKey(t *testing.T) {
 		t.Errorf("Decode() error = %v, want the same key in different objects accepted", err)
 	}
 }
+
+// Delete removes a key as Python's dict.pop does: later keys keep their
+// order, a key set again goes last, and lookups past the index size agree.
+func TestDeleteRemovesAKeyAndKeepsTheOrderOfTheRest(t *testing.T) {
+	value, err := Decode([]byte(`{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value.Get("j") == nil {
+		t.Fatal("lookup before Delete failed")
+	}
+	value.Delete("b")
+	value.Delete("missing")
+	if value.Has("b") {
+		t.Fatal("Has(b) after Delete")
+	}
+	if got, ok := value.Get("j").IntDigits(); !ok || got != "10" {
+		t.Fatalf("Get(j) after Delete = %v", value.Get("j"))
+	}
+	value.Set("b", NewInt(20))
+	if got := string(Encode(value)); got != `{"a":1,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10,"b":20}` {
+		t.Fatalf("Encode() = %s", got)
+	}
+}
+
+// ASCIILen is the length Python's json.dumps gives with its default
+// ensure_ascii: other characters become \uXXXX, astral ones a surrogate
+// pair. Numbers are counted as written.
+func TestASCIILenCountsAsPythonEnsureASCII(t *testing.T) {
+	cases := []struct {
+		json string
+		want int
+	}{
+		{`{"a":"b"}`, 9},
+		{"{\"a\":\"\u00e9\"}", 14},     // one BMP character is six
+		{"{\"a\":\"\U0001F600\"}", 20}, // an astral one is a surrogate pair
+		{`{"a":"\n\u0001"}`, 16},       // \n stays two characters, \u0001 six
+		{`{"a":"\u007f"}`, 14},         // DEL is ASCII but escaped too
+		{`["\ud800"]`, 10},             // a lone surrogate is escaped either way
+	}
+	for _, tc := range cases {
+		value, err := Decode([]byte(tc.json))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := ASCIILen(Encode(value)); got != tc.want {
+			t.Errorf("ASCIILen(%s) = %d, want %d (encoded %s)", tc.json, got, tc.want, Encode(value))
+		}
+	}
+}
