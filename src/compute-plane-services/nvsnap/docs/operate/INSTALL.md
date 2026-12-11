@@ -314,9 +314,10 @@ or undoes it:
   readiness probe or any other reason, with or without a probe. Under a
   record with no dispose copy, a pod whose containers read ready is left,
   and logged: once their readiness probe window has passed, or at once
-  when no container has a readiness probe. A record from an earlier boot, one that says done or pending, or
-  an older agent's, leaves the pod; a copy that cannot be read or listed
-  holds the decision, and the pod is left meanwhile;
+  when no container has a readiness probe. A record from an earlier
+  boot, one that says done or pending, or an older agent's, leaves the
+  pod; a copy that cannot be read or listed holds the decision, and the
+  pod is left meanwhile;
 - what it restored into each pod (a placeholder whose engine died is disposed of).
 
 The records are kept in `/run/nvsnap` on the host, outside every data root.
