@@ -104,15 +104,18 @@ func cachedirRecordName(key string) string { return cachedirRecordPrefix + key }
 // the namespace of UID nsUID; "" when it does not. A capture or restore
 // that failed, or a workload that does not start under the library, falls
 // back once CRIU will not try it again under this bundle: a new bundle
-// gets one more try.
+// gets one more try while attempts remain (criuGroupMaxCaptures); once
+// they are spent, it falls back under every bundle.
 //
 // A preflight refusal froze nothing, and what it found may be of one
 // deployment only (a companion admitted before a webhook fix): it falls
-// back only in the namespaces it refused under this bundle (refusedIn).
-// A pod of any other namespace, a later deployment of the configuration
-// or its namespace recreated under the same name, is admitted for CRIU,
-// and its instance's capture runs the preflight again. An unknown nsUID
-// ("", the namespace could not be read) is not another namespace.
+// back only in the namespaces whose refusal is settled (refusalRetries:
+// refused under this bundle, or under another with no attempt left). A
+// pod of any other namespace, a later deployment of the configuration or
+// its namespace recreated under the same name, is admitted for CRIU, and
+// its instance's capture runs the preflight again. An unknown nsUID ("",
+// the namespace could not be read) is not another namespace: it falls
+// back.
 func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string) string {
 	switch d["state"] {
 	case criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed:
@@ -124,10 +127,16 @@ func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string
 	default:
 		return ""
 	}
-	if bundle == "" || criuGroupRecaptures(d, now, bundle) {
-		return ""
+	// A refusal first: an unknown bundle ("") is a bundle like any other
+	// for it (refusedIn), so its namespace falls back as its capture is
+	// settled (groupRecaptures).
+	if isRefusal(d) {
+		if nsUID != "" && refusalRetries(d, nsUID, bundle) {
+			return ""
+		}
+		return d["state"]
 	}
-	if isRefusal(d) && nsUID != "" && !refusedIn(d, nsUID, bundle) {
+	if bundle == "" || criuGroupRecaptures(d, now, bundle) {
 		return ""
 	}
 	return d["state"]
@@ -139,7 +148,8 @@ func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string
 // remain), and its capture may have failed where nothing wrote the
 // failure (its pods deleted, its agent restarted): the claim expires as a
 // failed capture, so the configuration falls back rather than start cold
-// for good (invariant 7).
+// for good (invariant 7). As a failed capture with no attempt left, it
+// does so under every bundle: a new bundle has no attempt to try.
 func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
 	n, _ := strconv.Atoi(d["captures"])
 	if n < criuGroupMaxCaptures {
@@ -151,11 +161,13 @@ func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
 
 // refusalKeyPrefix keys, on a record of a preflight refusal, each
 // namespace the preflight refused: refused.<namespace UID> = the agent
-// bundle it was refused under, "/", and the token of the agent's write
-// (recordRefusal: how it knows a write whose reply was lost for its own). A refusal is of a namespace (by UID, so a
-// namespace recreated under its old name is a new one) and a bundle: once
-// recorded, a namespace is not preflighted again under that bundle, and
-// one namespace's refusal does not displace another's.
+// bundle it was last refused under, "/", and the token of the agent's
+// write (recordRefusal: how it knows a write whose reply was lost for its
+// own). A refusal is of a namespace (by UID, so a namespace recreated
+// under its old name is a new one): once recorded, a namespace is not
+// preflighted again under that bundle, under another bundle only while
+// attempts remain (refusalRetries), and one namespace's refusal, of
+// whatever bundle, does not displace another's.
 const refusalKeyPrefix = "refused."
 
 // isRefusal reports a record of a preflight refusal (recordRefusal: state
@@ -166,11 +178,33 @@ func isRefusal(d map[string]string) bool {
 }
 
 // refusedIn reports whether refusal record d refuses the namespace of UID
-// nsUID under agent bundle bundle. A record written before refusals were
-// keyed by namespace UID refuses none: each namespace is preflighted
-// again, once.
+// nsUID under agent bundle bundle, an unknown bundle ("") included: it is
+// a bundle like any other, so a refusal under it settles its namespace
+// there. A record written before refusals were keyed by namespace UID
+// refuses none.
 func refusedIn(d map[string]string, nsUID, bundle string) bool {
-	return nsUID != "" && bundle != "" && refusalBundle(d[refusalKeyPrefix+nsUID]) == bundle
+	v := d[refusalKeyPrefix+nsUID]
+	return nsUID != "" && v != "" && refusalBundle(v) == bundle
+}
+
+// refusalRetries reports whether refusal record d lets an agent of bundle
+// preflight an instance of the namespace of UID nsUID again. A namespace
+// it never refused is preflighted, whatever attempts are left: a refusal
+// froze nothing, and what it found may be of one deployment only. One it
+// refused under this bundle is not (refusedIn). One it refused under
+// another bundle is, while attempts remain (criuGroupMaxCaptures): each
+// refusal of a namespace already refused spends one (recordRefusal), so
+// agents of two bundles during a rollout preflight it a bounded number of
+// times, not on every pod for good.
+func refusalRetries(d map[string]string, nsUID, bundle string) bool {
+	if d[refusalKeyPrefix+nsUID] == "" {
+		return true
+	}
+	if refusedIn(d, nsUID, bundle) {
+		return false
+	}
+	n, _ := strconv.Atoi(d["captures"])
+	return n < criuGroupMaxCaptures
 }
 
 // refusalBundle is the bundle of a refused.<UID> value: before its token.
