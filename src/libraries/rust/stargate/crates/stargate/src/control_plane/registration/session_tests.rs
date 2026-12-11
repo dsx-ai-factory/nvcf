@@ -16,10 +16,12 @@
 //! Registration stream handling while an update is still being applied.
 
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::routing::get;
+use futures::Stream;
 use stargate_proto::pb::{
     InferenceServerAck, InferenceServerModelRegistration, InferenceServerRegistration,
     InferenceServerStatus, ModelStats,
@@ -28,7 +30,6 @@ use stargate_runtime::OwnedTask;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
@@ -253,10 +254,33 @@ impl GatedHealthServer {
     }
 }
 
+/// Serves `updates` as a registration stream. Each time the session asks for
+/// an update, `read` is set to how many it has read so far, so the test knows
+/// the session has received those.
+fn counted_updates(
+    mut updates: mpsc::UnboundedReceiver<UpdateResult>,
+    read: watch::Sender<usize>,
+) -> impl Stream<Item = UpdateResult> + Unpin {
+    let mut count = 0;
+    futures::stream::poll_fn(move |cx| {
+        read.send_if_modified(|read| {
+            let changed = *read != count;
+            *read = count;
+            changed
+        });
+        let next = updates.poll_recv(cx);
+        if matches!(next, Poll::Ready(Some(_))) {
+            count += 1;
+        }
+        next
+    })
+}
+
 /// Drives a registration stream that the test writes to and whose
 /// acknowledgements it reads.
 struct RegistrationStream {
     updates: Option<mpsc::UnboundedSender<UpdateResult>>,
+    updates_read: watch::Receiver<usize>,
     acks: flume::Receiver<AckResult>,
     processor: JoinHandle<()>,
     stop: CancellationToken,
@@ -270,12 +294,13 @@ impl RegistrationStream {
         idle_timeout: Option<Duration>,
     ) -> Self {
         let (updates, updates_rx) = mpsc::unbounded_channel();
+        let (read_tx, updates_read) = watch::channel(0);
         let (acks_tx, acks) = flume::bounded(16);
         let stop = CancellationToken::new();
         let processor = tokio::spawn({
             let stop = stop.clone();
             async move {
-                let mut stream = UnboundedReceiverStream::new(updates_rx);
+                let mut stream = counted_updates(updates_rx, read_tx);
                 let first = ReceivedRegistrationUpdate {
                     update: first,
                     received_at: Instant::now(),
@@ -287,6 +312,7 @@ impl RegistrationStream {
         });
         Self {
             updates: Some(updates),
+            updates_read,
             acks,
             processor,
             stop,
@@ -304,10 +330,11 @@ impl RegistrationStream {
         updates
             .send(Ok(first))
             .expect("stream receiver should be open");
+        let (read_tx, updates_read) = watch::channel(0);
         let (acks_tx, acks) = flume::bounded(ack_capacity);
         let stop = CancellationToken::new();
         let processor = tokio::spawn(process_registration_stream(
-            UnboundedReceiverStream::new(updates_rx),
+            counted_updates(updates_rx, read_tx),
             state,
             connection,
             acks_tx,
@@ -317,10 +344,23 @@ impl RegistrationStream {
         ));
         Self {
             updates: Some(updates),
+            updates_read,
             acks,
             processor,
             stop,
         }
+    }
+
+    /// Waits until the session has read `count` updates from the stream and
+    /// asked for the next one.
+    async fn wait_until_read(&mut self, count: usize) {
+        tokio::time::timeout(
+            SETUP_TIMEOUT,
+            self.updates_read.wait_for(|&read| read >= count),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the session should read {count} updates"))
+        .expect("the session should keep reading the stream");
     }
 
     fn send(&self, update: InferenceServerRegistration) {
@@ -429,11 +469,11 @@ async fn updates_during_slow_health_probe_apply_latest_with_its_receipt_time() {
     let mut stream = RegistrationStream::run(session, first, None);
     server.wait_for_health_probe().await;
     stream.send(registration(&identity, &[(model, Active, 2)]));
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    stream.wait_until_read(1).await;
     let latest_sent_at = Instant::now();
     stream.send(registration(&identity, &[(model, Active, 3)]));
-    // Leave time to read both updates while the probe is still waiting.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Both updates are read while the probe still waits.
+    stream.wait_until_read(2).await;
     let probe_answered_at = Instant::now();
     server.open_health();
 
@@ -499,7 +539,13 @@ async fn idle_timeout_counts_from_last_received_update() {
     let state = Arc::new(StargateState::default());
     let identity = direct_identity("idle-during-probe", &server.url);
     let update = registration(&identity, &[("model-idle-during-probe", Active, 0)]);
-    let session = start_routed_session(&state, &update, connection(None)).await;
+    let mut session = start_routed_session(&state, &update, connection(None)).await;
+    // Connect before the first update arrives, so a slow QUIC and TLS
+    // handshake does not count against the idle timeout.
+    assert!(matches!(
+        session.tunnel.ensure_connected().await,
+        EnsureConnectedResult::Connected
+    ));
 
     let stream = RegistrationStream::run(session, update.clone(), Some(idle_timeout));
     server.wait_for_health_probe().await;
