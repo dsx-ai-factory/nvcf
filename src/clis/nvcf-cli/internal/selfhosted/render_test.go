@@ -262,3 +262,12 @@ func TestRender_NoKubeContextOmitsFlag(t *testing.T) {
 	assert.NotContains(t, stdout.String(), "--kube-context",
 		"no --kube-context flag should be emitted when KubeContext is empty")
 }
+
+func TestRenderSelectorIsPassedAsTwoDistinctArguments(t *testing.T) {
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "helmfile"), []byte("#!/bin/sh\nprintf '%s\n' \"$@\"\n"), 0700))
+	t.Setenv("PATH", bin)
+	var output bytes.Buffer
+	require.NoError(t, Render(RenderOptions{StackPath: t.TempDir(), Env: "local", Selector: "name=fixture", Stdout: &output, Stderr: &output}))
+	assert.Contains(t, output.String(), "-l\nname=fixture\n")
+}

@@ -19,11 +19,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/internal/observability/logging"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/dsx-ai-factory/nvcf/src/control-plane-services/event-ledger/common/core/types"
@@ -120,4 +122,22 @@ func filterInstancesByEvent(instances []types.Instance, eventFilter map[string]s
 	)
 
 	return filteredInstances
+}
+
+// errRouteIdentityMismatch reports a write whose body names a different
+// function version or instance than the authorized route.
+var errRouteIdentityMismatch = errors.New("event identity does not match the request path")
+
+// matchRouteIdentity requires the function version and instance named in a
+// write body to equal the route variables. Route authorization covers only the
+// path, so persisting different body identifiers would bypass it.
+func matchRouteIdentity(vars map[string]string, functionVersionID uuid.UUID, instanceID string) error {
+	pathVersionID, err := uuid.Parse(vars["functionVersionId"])
+	if err != nil || pathVersionID != functionVersionID {
+		return errRouteIdentityMismatch
+	}
+	if vars["instanceId"] == "" || vars["instanceId"] != instanceID {
+		return errRouteIdentityMismatch
+	}
+	return nil
 }

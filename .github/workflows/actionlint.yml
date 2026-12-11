@@ -13,10 +13,22 @@ on:
     branches: [main, 'release-**', 'release/**']
     paths:
       - ".github/workflows/**"
+      - ".github/actions/**"
+      - "tools/ci/check-workflow-expressions"
+      - "tools/ci/test-check-workflow-expressions"
+      - "tools/ci/test-codeql-fork-metadata"
+      - "tools/ci/check-service-path"
+      - "tools/ci/test-check-service-path"
   pull_request:
     branches: [main, 'release-**', 'release/**']
     paths:
       - ".github/workflows/**"
+      - ".github/actions/**"
+      - "tools/ci/check-workflow-expressions"
+      - "tools/ci/test-check-workflow-expressions"
+      - "tools/ci/test-codeql-fork-metadata"
+      - "tools/ci/check-service-path"
+      - "tools/ci/test-check-service-path"
 
 concurrency:
   group: actionlint-${{ github.ref }}
@@ -56,3 +68,14 @@ jobs:
         run: |
           set -euo pipefail
           "${RUNNER_TEMP}/actionlint" -color
+
+      - name: Check run scripts for expanded caller-chosen values
+        # actionlint does not treat release tag names or dispatch inputs as
+        # untrusted. This also runs the checker's own tests.
+        run: bash tools/ci/test-check-workflow-expressions
+
+      - name: Check CodeQL fork comment routing
+        run: bash tools/ci/test-codeql-fork-metadata
+
+      - name: Check the image push service path validator
+        run: bash tools/ci/test-check-service-path

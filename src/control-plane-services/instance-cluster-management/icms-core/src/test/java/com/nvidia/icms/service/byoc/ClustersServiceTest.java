@@ -34,10 +34,7 @@ import com.nvidia.icms.inbound.rest.model.byoc.InstanceTypeUsageEnum;
 import com.nvidia.icms.inbound.rest.model.byoc.NodeTypeEnum;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
 import com.nvidia.icms.outbound.cassandra.byoc.NvcaClusterRepository;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterByGroupIdAndIdKey;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClustersByAuthorizedAccountsEntity;
-import com.nvidia.icms.outbound.cassandra.byoc.entity.ClustersByAuthorizedAccountsKey;
+import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.GpuV5Udt;
 import com.nvidia.icms.outbound.cassandra.byoc.entity.InstanceTypeV5Udt;
 import com.nvidia.icms.service.InstanceServiceHelper;
@@ -349,20 +346,11 @@ class ClustersServiceTest {
                 .instanceTypes(Set.of(
                         nativeInstanceType(name, 0), nativeInstanceType(name, 1)))
                 .build()).collect(Collectors.toSet());
-        List<ClustersByAuthorizedAccountsEntity> authorizedClusters = List.of(clusterIds).stream()
-                .map(id -> ClustersByAuthorizedAccountsEntity.builder()
-                        .key(new ClustersByAuthorizedAccountsKey(requestingNcaId, id))
+        List<ClusterEntity> clusters = List.of(clusterIds).stream()
+                .map(id -> ClusterEntity.builder()
+                        .clusterId(id)
                         .clusterName(id)
                         .clusterGroupId(BYOC_GROUP_ID)
-                        .clusterGroupName(BYOC_GROUP_NAME)
-                        .ncaId(requestingNcaId)
-                        .authorizedNcaIds(Set.of(requestingNcaId))
-                        .gpusV5(gpus).build())
-                .toList();
-        List<ClusterByGroupIdAndIdEntity> readyClusters = List.of(clusterIds).stream()
-                .map(id -> ClusterByGroupIdAndIdEntity.builder()
-                        .key(new ClusterByGroupIdAndIdKey(BYOC_GROUP_ID, id))
-                        .clusterName(id)
                         .clusterGroupName(BYOC_GROUP_NAME)
                         .clusterStatus(ClusterStatusEnum.READY)
                         .ncaId(requestingNcaId)
@@ -370,9 +358,9 @@ class ClustersServiceTest {
                         .gpusV5(gpus).build())
                 .toList();
         when(nvcaClusterRepository.getAllClustersInAuthorizedAccount(requestingNcaId))
-                .thenReturn(authorizedClusters);
+                .thenReturn(clusters);
         when(clusterRepository.getClustersFromClusterGroup(BYOC_GROUP_ID))
-                .thenReturn(readyClusters);
+                .thenReturn(clusters);
     }
 
     private static InstanceTypeV5Udt nativeInstanceType(String gpuName, int index) {

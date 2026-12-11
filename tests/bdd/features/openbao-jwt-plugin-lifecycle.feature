@@ -135,3 +135,86 @@ Feature: OpenBao JWT plugin versions preserve signing through upgrade and rollba
     Then the command exit code should be 2
     When I run command "docker exec ${OPENBAO_JWT_TEST_CONTAINER} bash /test/runtime-bao.sh bao plugin info secret vault-plugin-secrets-jwt"
     Then the command exit code should be 2
+
+  Scenario: Upgrade mounts from the previous target, roll back to it, and retire it later
+    Given environment variable "OPENBAO_JWT_PREVIOUS_CONTAINER" is set
+    When I successfully run command "docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-server.sh init previous"
+    # The previous release declared the previous version as its target. The
+    # bridge check uses the candidate plugin directory before any restart.
+    And I successfully run command:
+      """
+      docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh bash -ec '
+        JWT_VERSIONS_FILE=/test/previous-versions.env jwt-plugin-lifecycle wait-ready
+        . /openbao/jwt-plugin-versions.env
+        bao secrets enable -path=jwt -plugin-version="$JWT_PLUGIN_PREVIOUS_VERSION" vault-plugin-secrets-jwt
+        bao write jwt/config key_ttl=1h jwt_ttl=30s
+        bao write jwt/roles/test issuer=previous.example.com
+        token=$(bao write -force -field=token jwt/sign/test)
+        /test/jwtverify "$token" "$BAO_ADDR/v1/jwt/jwks" | jq -e ".iss == \"previous.example.com\""
+        curl -sf "$BAO_ADDR/v1/jwt/jwks" | jq -S . > /tmp/nvcf-jwt-runtime/original-jwks.json
+        JWT_PLUGIN_DIR=/tmp/nvcf-jwt-runtime/bridge/plugins jwt-plugin-lifecycle bridge-preflight
+      '
+      """
+    And I successfully run command "docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-server.sh restart bridge"
+    And I successfully run command:
+      """
+      docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh bash -ec '
+        jwt-plugin-lifecycle wait-ready
+        jwt-plugin-lifecycle deployment-preflight
+        token=$(bao write -force -field=token jwt/sign/test)
+        /test/jwtverify "$token" "$BAO_ADDR/v1/jwt/jwks" | jq -e ".iss == \"previous.example.com\""
+        curl -sf "$BAO_ADDR/v1/jwt/jwks" | jq -S . | cmp - /tmp/nvcf-jwt-runtime/original-jwks.json
+        jwt-plugin-lifecycle upgrade
+      '
+      """
+    # Tune alone must not claim that the running backend changed.
+    When I run command "docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh jwt-plugin-lifecycle verify"
+    Then the command exit code should be 1
+    When I successfully run command:
+      """
+      docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh bash -ec '
+        bao plugin reload -plugin vault-plugin-secrets-jwt
+        jwt-plugin-lifecycle verify
+        token=$(bao write -force -field=token jwt/sign/test)
+        /test/jwtverify "$token" "$BAO_ADDR/v1/jwt/jwks" | jq -e ".iss == \"previous.example.com\""
+        jwt-plugin-lifecycle rollback-previous
+        bao plugin reload -plugin vault-plugin-secrets-jwt
+        . /openbao/jwt-plugin-versions.env
+        jwt-plugin-lifecycle status | jq -e --arg previous "$JWT_PLUGIN_PREVIOUS_VERSION" ". | length > 0 and all(.[]; .value.plugin_version == \$previous and .value.running_plugin_version == \$previous)"
+        token=$(bao write -force -field=token jwt/sign/test)
+        /test/jwtverify "$token" "$BAO_ADDR/v1/jwt/jwks" | jq -e ".iss == \"previous.example.com\""
+        curl -sf "$BAO_ADDR/v1/jwt/jwks" | jq -S . | cmp - /tmp/nvcf-jwt-runtime/original-jwks.json
+      '
+      """
+    When I run command "docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh jwt-plugin-lifecycle check-cleanup"
+    Then the command exit code should be 1
+    When I successfully run command:
+      """
+      docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh bash -ec '
+        jwt-plugin-lifecycle upgrade
+        bao plugin reload -plugin vault-plugin-secrets-jwt
+        jwt-plugin-lifecycle verify
+      '
+      """
+    # Retaining the previous binary must block catalog retirement.
+    When I run command "docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh jwt-plugin-lifecycle cleanup"
+    Then the command exit code should be 1
+    When I successfully run command "docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-server.sh restart target-only"
+    And I successfully run command:
+      """
+      docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh bash -ec '
+        jwt-plugin-lifecycle verify
+        jwt-plugin-lifecycle cleanup
+        token=$(bao write -force -field=token jwt/sign/test)
+        /test/jwtverify "$token" "$BAO_ADDR/v1/jwt/jwks" | jq -e ".iss == \"previous.example.com\""
+        curl -sf "$BAO_ADDR/v1/jwt/jwks" | jq -S . | cmp - /tmp/nvcf-jwt-runtime/original-jwks.json
+      '
+      """
+    When I run command:
+      """
+      docker exec ${OPENBAO_JWT_PREVIOUS_CONTAINER} bash /test/runtime-bao.sh bash -ec '
+        . /openbao/jwt-plugin-versions.env
+        bao plugin info -version="$JWT_PLUGIN_PREVIOUS_VERSION" secret vault-plugin-secrets-jwt
+      '
+      """
+    Then the command exit code should be 2
