@@ -177,6 +177,11 @@ func capturedHostNames(procBase string, pid int, podIP string) ([]string, error)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", p, err)
 	}
+	if len(b) == 0 {
+		// Read between kubelet's truncate and its write: the names
+		// cannot be known.
+		return nil, fmt.Errorf("%s: empty (read within a kubelet rewrite?)", p)
+	}
 	if bytes.HasPrefix(b, []byte(kubeletHostNetworkHostsHeader)) {
 		return nil, nil
 	}

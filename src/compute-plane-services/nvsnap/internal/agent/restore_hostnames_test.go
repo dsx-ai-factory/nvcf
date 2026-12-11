@@ -676,3 +676,14 @@ func TestHostAliasKeeper_KeepsASidecarsLaterAddition(t *testing.T) {
 	}
 	waitHostsCond(t, func() bool { b, _ := os.ReadFile(p); return string(b) == rewritten+block }, "block put back after the sidecar's line")
 }
+
+// kubelet's rewrite truncates the file, then writes it: a capture's read in
+// between sees an empty file. That is not a pod without names: the capture
+// cannot say what the pod's names are.
+func TestCapturedHostNames_EmptyFileMidRewriteIsAnError(t *testing.T) {
+	base := t.TempDir()
+	fakeHostsProc(t, base, 42, "", 1)
+	if got, err := capturedHostNames(base, 42, "10.245.21.34"); err == nil {
+		t.Errorf("empty hosts file: names %v, want an error", got)
+	}
+}
