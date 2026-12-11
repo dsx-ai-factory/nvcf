@@ -833,7 +833,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, false); endErr != nil {
 			log.WithError(endErr).Warn("CRIU fallback: cannot release the rank")
 		}
-		return false, err
+		return errors.Is(err, errCachedirChanged), err
 	}
 	if c.a.config.CatalogURL != "" {
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -853,8 +853,10 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	return false, nil
 }
 
-// treeSignature summarizes a tree for the settle check: its entries, bytes
-// and latest modification.
+// treeSignature summarizes a tree for the settle check, and for the
+// capture's check that the tree did not change while it was taken: its
+// entries, bytes and latest modification or status change (which no
+// process can set back).
 func treeSignature(root string) (string, error) {
 	var files, bytes, latest int64
 	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
@@ -871,6 +873,9 @@ func treeSignature(root string) (string, error) {
 		}
 		if t := info.ModTime().UnixNano(); t > latest {
 			latest = t
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Ctim.Nano() > latest {
+			latest = st.Ctim.Nano()
 		}
 		return nil
 	})
@@ -901,6 +906,12 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 		return cachedirManifest{}, err
 	}
 	defer func() { _ = root.Close() }()
+	// The tree must not change from here until the copy is done: a denied
+	// path resolved now could lead elsewhere by the time it is walked.
+	before, err := treeSignature(src)
+	if err != nil {
+		return cachedirManifest{}, err
+	}
 	// Refused by path, as written and as resolved (a file replaced since
 	// is still refused), and by identity (a hard link, or another way
 	// there).
@@ -927,6 +938,7 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 		return false
 	}
 	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
+	beforeCachedirWalk()
 	err = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
 		if dir := d != nil && d.IsDir(); !cachedirAllows(rel, dir) {
 			if dir {
@@ -982,6 +994,9 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 	if err != nil {
 		return cachedirManifest{}, err
 	}
+	if after, serr := treeSignature(src); serr != nil || after != before {
+		return cachedirManifest{}, errors.Join(errCachedirChanged, serr)
+	}
 	b, err := json.Marshal(man)
 	if err != nil {
 		return cachedirManifest{}, err
@@ -992,6 +1007,14 @@ func (a *Agent) writeCachedirCapture(src, id string, denied []string) (cachedirM
 	}
 	return man, os.Rename(tmp, filepath.Join(dir, cachedirManifestFile))
 }
+
+// errCachedirChanged is a cachedir that changed while it was captured:
+// nothing is captured, and a later event tries again.
+var errCachedirChanged = errors.New("the cachedir changed while it was captured")
+
+// beforeCachedirWalk runs between the resolution of the denied paths and
+// the walk; a test hook.
+var beforeCachedirWalk = func() {}
 
 // errOutsideVolume is a path that leaves the cachedir volume.
 var errOutsideVolume = errors.New("outside the cachedir volume")
