@@ -358,12 +358,15 @@ func (e *toolError) Unwrap() error { return e.err }
 // toolOutputMax bounds the output a toolError keeps.
 const toolOutputMax = 4 << 20
 
-// boundOutput keeps the end of s when it is longer than toolOutputMax.
+// boundOutput keeps the end of s when it is longer than toolOutputMax,
+// from a line's start (fromLineStart), so that what reads it (lastLines,
+// toolFailures) redacts whole lines. The cut is marked on a line of its
+// own: in front of a line, it would hide that line from the redactor.
 func boundOutput(s string) string {
 	if len(s) <= toolOutputMax {
 		return s
 	}
-	return "… " + s[len(s)-toolOutputMax:]
+	return "…\n" + fromLineStart(s[len(s)-toolOutputMax:])
 }
 
 // toolVerb is the tool's command among args: the first that is not a flag
@@ -390,21 +393,25 @@ var toolBoolFlags = map[string]bool{"--hold-gate": true}
 // own account of one.
 var toolFailureLine = regexp.MustCompile(`^pid=\d+ [^:]+: err |failed|cannot |rolling back`)
 
+// bareBase64 is a line of base64 alone, long enough to be a key's.
+var bareBase64 = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
+
 // toolFailureMax bounds the distinct failure lines toolFailures reports.
 const toolFailureMax = 8
 
 // toolFailures is every distinct failure line of out, in the order first
 // printed, each with how many times it was (a quiesce retried every 250 ms
 // prints the same busy reply hundreds of times); "" when there is none.
+//
+// Only the lines reported are redacted (internal/redact), each on its own:
+// out can be megabytes. A line of base64 alone is not reported: it is a
+// private key's body line as likely as anything, and says nothing.
 func toolFailures(out string) string {
-	// Redacted first (internal/redact), as lastLines: the lines kept are
-	// joined, which can hide a secret from the redactor.
-	out = redact.String(out)
 	var order []string
 	count := map[string]int{}
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimSpace(l)
-		if l == "" || !toolFailureLine.MatchString(l) {
+		if l == "" || !toolFailureLine.MatchString(l) || bareBase64.MatchString(l) {
 			continue
 		}
 		if count[l] == 0 {
@@ -419,7 +426,9 @@ func toolFailures(out string) string {
 	}
 	parts := make([]string, 0, len(order)+1)
 	for _, l := range order {
-		if n := count[l]; n > 1 {
+		n := count[l]
+		l = redact.String(l)
+		if n > 1 {
 			l += fmt.Sprintf(" (%d times)", n)
 		}
 		parts = append(parts, l)
@@ -726,16 +735,38 @@ func intsToStrings(v []int) []string {
 	return out
 }
 
-// lastLines is s's last n lines, joined by " | ". s is redacted first
-// (internal/redact): the join can hide a secret from the redactor, such as
-// a private key's body lines, recognized only one per line.
+// lastLines is s's last n lines, redacted (redactLines), joined by " | ".
 func lastLines(s string, n int) string {
-	s = redact.String(s)
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	return strings.Join(lines, " | ")
+	return strings.Join(redactLines(lines), " | ")
+}
+
+// redactLines is lines redacted (internal/redact) together, as the text
+// they were, before anything joins them on one line: joined, a secret
+// recognized one line at a time (a private key's body) no longer is. Only
+// the lines kept are redacted: the text they are kept from can be
+// megabytes, too much to redact whole.
+func redactLines(lines []string) []string {
+	return strings.Split(redact.String(strings.Join(lines, "\n")), "\n")
+}
+
+// fromLineStart is b from its second line when it has one. b was cut from
+// the end of a log, so its first line can be the end of a line whose start
+// (a secret's key) the cut left behind, which nothing could redact. A
+// single line is kept as it is: it is all there is to say why.
+func fromLineStart[T ~string | ~[]byte](b T) T {
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\n' {
+			if i+1 < len(b) {
+				return b[i+1:]
+			}
+			return b
+		}
+	}
+	return b
 }
 
 // gpushareRestoreMounts returns the extra volumeMounts and volumes (YAML,

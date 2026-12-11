@@ -627,7 +627,7 @@ func (a *Agent) logFailedRunTail(ctx context.Context, pod *corev1.Pod, container
 	if !ok || now != want {
 		l = l.WithField("logRun", "unverified: the container restarted during the read; this tail may be a later run's")
 	}
-	l.WithField("logTail", lastBytes(redact.String(string(b)), gpushareLogTailMax)).Warn(msg)
+	l.WithField("logTail", lastBytes(string(b), gpushareLogTailMax)).Warn(msg)
 }
 
 // containerRestartCount is container's restart count in pod's status.
@@ -689,19 +689,27 @@ func recordText(s string) string {
 	return truncate(redact.String(s), groupReasonMax)
 }
 
-// lastBytes is the end of s, at most n bytes, marked when cut; the cut
-// moves forward to a rune boundary, never splitting one. s is redacted
-// first, as truncateMiddle's is.
+// lastBytes is the end of s, at most n bytes, redacted, marked when cut.
+// A cut starts at a line (fromLineStart), so that no secret's end is kept
+// without its key, and only what it keeps is redacted: s can be
+// megabytes. What redaction leaves longer than n is cut again, safely now.
+// Each cut moves forward to a rune boundary, never splitting one.
 func lastBytes(s string, n int) string {
-	s = redact.String(s)
 	if len(s) <= n {
-		return s
+		return redact.String(s)
 	}
-	from := len(s) - n
+	s = redact.String(fromLineStart(s[runeStartFrom(s, len(s)-n):]))
+	return cutMark + s[runeStartFrom(s, len(s)-n):]
+}
+
+// runeStartFrom is the first rune boundary of s at or after from (from at
+// least 0).
+func runeStartFrom(s string, from int) int {
+	from = max(from, 0)
 	for from < len(s) && !utf8.RuneStart(s[from]) {
 		from++
 	}
-	return cutMark + s[from:]
+	return from
 }
 
 // cutMark leads what lastBytes cut.

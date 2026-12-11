@@ -94,7 +94,7 @@ func (d *confinedDir) readFile(name string, limit int64) ([]byte, error) {
 }
 
 // readTail reads the last max bytes of name, a regular file, without
-// blocking on it.
+// blocking on it; from a line's start when it cut the file (fromLineStart).
 func (d *confinedDir) readTail(name string, maxBytes int64) ([]byte, error) {
 	f, err := d.root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
@@ -108,12 +108,17 @@ func (d *confinedDir) readTail(name string, maxBytes int64) ([]byte, error) {
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s: not a regular file", path.Join(d.host, name))
 	}
-	if off := st.Size() - maxBytes; off > 0 {
+	off := st.Size() - maxBytes
+	if off > 0 {
 		if _, err := f.Seek(off, io.SeekStart); err != nil {
 			return nil, err
 		}
 	}
-	return io.ReadAll(io.LimitReader(f, maxBytes))
+	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
+	if err == nil && off > 0 {
+		b = fromLineStart(b)
+	}
+	return b, err
 }
 
 // exists reports whether name exists, without following a symlink there.

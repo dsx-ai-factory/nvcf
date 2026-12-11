@@ -116,8 +116,11 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 			if name == "newAgentLogger" && !callsSelector(fn.Body, "redact", "NewLogger") {
 				bad(fn, "newAgentLogger does not use redact.NewLogger")
 			}
-			if tailCutters[name] && fn.Recv == nil && !callsSelector(fn.Body, "redact", "String") {
+			if tailCutters[name] && fn.Recv == nil && !callsSelector(fn.Body, "redact", "String") && (name == "redactLines" || !calls(fn.Body, "redactLines")) {
 				bad(fn, name+" cuts text without redacting it first")
+			}
+			if byteCutters[name] && !calls(fn.Body, "fromLineStart") {
+				bad(fn, name+" keeps the partial line it cut: it does not call fromLineStart")
 			}
 		}
 	}
@@ -127,7 +130,13 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 // tailCutters cut text that reaches a sink (a tool's or CRIU's output
 // tail, a record's middle. Each redacts before it cuts, since a cut (or the
 // join of the lines it keeps) can hide a secret from the redactor.
-var tailCutters = map[string]bool{"lastLines": true, "tailOfText": true, "toolFailures": true, "boundLogTail": true, "lastBytes": true, "truncateMiddle": true}
+var tailCutters = map[string]bool{"lastLines": true, "tailOfText": true, "toolFailures": true, "redactLines": true, "boundLogTail": true, "lastBytes": true, "truncateMiddle": true}
+
+// byteCutters keep a log's or a tool's output's last bytes, so their first
+// line can be the end of one whose start (a secret's key) they cut off:
+// each drops that line (fromLineStart), so that the redactor sees whole
+// lines only.
+var byteCutters = map[string]bool{"readTail": true, "boundOutput": true, "lastBytes": true}
 
 func isIdent(e ast.Expr, name string) bool {
 	id, ok := e.(*ast.Ident)
@@ -296,6 +305,8 @@ func fine(cm *ConfigMap, err error) (map[string]string, logrus.Fields) {
 	_ = &ConfigMap{Data: data}
 	return map[string]string{"reason": err.Error()}, logrus.Fields{"reason": err.Error()}
 }
+func boundOutput(s string) string { return s }
+func readTail(r io.Reader, max int) ([]byte, error) { return nil, nil }
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "bypass.go", src, 0)
@@ -315,12 +326,14 @@ func fine(cm *ConfigMap, err error) (map[string]string, logrus.Fields) {
 		"bypass.go:15:72: evidence written outside putEvidence",
 		"newAgentLogger does not use redact.NewLogger",
 		"lastLines cuts text without redacting it first",
+		"boundOutput keeps the partial line it cut: it does not call fromLineStart",
+		"readTail keeps the partial line it cut: it does not call fromLineStart",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("guard missed %q; got:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n") + 1; n != 11 {
-		t.Errorf("guard reported %d violations, want 11 (fields and literals and recordText are allowed):\n%s", n, got)
+	if n := strings.Count(got, "\n") + 1; n != 13 {
+		t.Errorf("guard reported %d violations, want 13 (fields and literals and recordText are allowed):\n%s", n, got)
 	}
 }

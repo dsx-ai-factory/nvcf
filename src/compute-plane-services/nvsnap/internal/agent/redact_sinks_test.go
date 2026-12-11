@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -368,5 +369,70 @@ func TestRedactSinks_ToolAndCRIUOutputTails(t *testing.T) {
 		if !strings.Contains(got, "restore failed") {
 			t.Errorf("%s: the tail lost what failed: %s", sink, got)
 		}
+	}
+}
+
+// boundOutput keeps the last toolOutputMax bytes of a tool's output for
+// its error. A cut just past a private key's BEGIN line kept a part of a
+// body line as its first line, behind "… ", where the redactor no longer
+// recognized it; toolFailures then reported that line, as it says
+// "failed". The cut now starts at a line, and what is kept is redacted.
+func TestRedactSinks_BoundOutputCutInsideAKey(t *testing.T) {
+	first := synth("QUJDq7Zk", "failed", strings.Repeat("W3nB", 12), "xy")
+	rest := []string{synth("kT9xLm2Pq8Rv", strings.Repeat("y8Hc", 13)), synth("c2hv", "cnRMYXN0TGluZQ==")}
+	head := "step 0 ok\n-----BEGIN RSA " + "PRIVATE KEY-----\n"
+	core := first + "\n" + strings.Join(rest, "\n") + "\n-----END RSA " + "PRIVATE KEY-----\n"
+	const into = 5 // bytes of the first body line the cut drops
+	end := "restore failed\n"
+	need := toolOutputMax + into - len(core) - len(end) // the padding between them
+	var pad strings.Builder
+	for i := 0; pad.Len()+32 < need; i++ {
+		fmt.Fprintf(&pad, "step %d ok\n", i)
+	}
+	pad.WriteString(strings.Repeat(".", need-pad.Len()-1) + "\n")
+	out := head + core + pad.String() + end
+	if kept := out[len(out)-toolOutputMax:]; !strings.HasPrefix(kept, first[into:]) {
+		t.Fatalf("the cut is not %d bytes into the key's first body line", into)
+	}
+	if len(first) != 64 || !strings.Contains(first[into:], "failed") {
+		t.Fatalf("the key's first body line is not a whole one with failed past the cut: %q", first)
+	}
+	start := time.Now()
+	te := &toolError{args: []string{"suspend"}, err: errors.New("exit status 1"), out: boundOutput(out)}
+	msg := te.Error()
+	// Only what is kept is redacted: a whole 4 MiB output takes seconds.
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("a 4 MiB tool output took %v to bound and describe", d)
+	}
+	got := redact.String(recordText(msg))
+	for _, m := range append([]string{first[into:], first[into+10:]}, rest...) {
+		if strings.Contains(got, m) {
+			t.Errorf("a private key's body reached the tool's error: %s", got)
+		}
+	}
+	if !strings.Contains(msg, "restore failed") {
+		t.Errorf("the error lost what failed: %s", msg)
+	}
+}
+
+// lastBytes keeps a log's end for the agent log and the record. It cuts
+// at a line, so that no secret's end is kept without its key, and redacts
+// only what it keeps: a log read can be megabytes.
+func TestRedactSinks_LastBytesCutsAtALine(t *testing.T) {
+	secret := synth("Zq9", "LmT4vRw2Xs8", "Kp")
+	var b strings.Builder
+	for i := 0; b.Len() < gpushareLogTailReadMax; i++ {
+		fmt.Fprintf(&b, "step %d ok\n", i)
+	}
+	b.WriteString("worker: token=" + secret + "\nfinal line\n")
+	in := b.String()
+	n := len(secret[3:] + "\nfinal line\n") // the cut is inside the secret
+	start := time.Now()
+	got := lastBytes(in, n)
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("lastBytes of a %d-byte log took %v", len(in), d)
+	}
+	if strings.Contains(got, secret[3:]) || !strings.Contains(got, "final line") {
+		t.Errorf("lastBytes = %q, want the next whole line only", got)
 	}
 }
