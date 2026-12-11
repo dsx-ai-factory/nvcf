@@ -19,6 +19,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace/noop"
@@ -899,11 +900,12 @@ func TestHostile_PeerRefusalIsLoggedAndTraced(t *testing.T) {
 	traced := false
 	for _, s := range rec.Ended() {
 		for _, kv := range s.Attributes() {
-			traced = traced || s.Name() == peerCachedirRefusedSpan && string(kv.Key) == "nvsnap.checkpoint" && kv.Value.AsString() == id
+			traced = traced || s.Name() == peerCachedirRefusedSpan && string(kv.Key) == "nvsnap.checkpoint" && kv.Value.AsString() == id &&
+				s.Status().Code == codes.Error
 		}
 	}
 	if !traced {
-		t.Errorf("no %s span naming the checkpoint", peerCachedirRefusedSpan)
+		t.Errorf("no %s span naming the checkpoint with an error status", peerCachedirRefusedSpan)
 	}
 }
 

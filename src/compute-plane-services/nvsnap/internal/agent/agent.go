@@ -41,6 +41,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
@@ -1306,6 +1307,7 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 	case serves == nil:
 		_, span := tracing.Tracer().Start(r.Context(), peerCachedirRefusedSpan,
 			trace.WithAttributes(attribute.String("nvsnap.checkpoint", id), attribute.String("nvsnap.peer_route", r.URL.Path)))
+		span.SetStatus(codes.Error, "cachedir capture refused")
 		span.End()
 		a.log.WithFields(logrus.Fields{"checkpoint": id, "route": r.URL.Path}).
 			Info("peer API: not serving a cachedir capture the receiving side would refuse (invalid or incomplete)")
