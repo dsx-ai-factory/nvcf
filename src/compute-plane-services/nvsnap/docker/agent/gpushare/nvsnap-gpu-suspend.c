@@ -753,7 +753,13 @@ static int rollback(const int *pids, int n)
             if (do_restore(pids[i]) < 0) { bad++; continue; }
             s = CU_PROCESS_STATE_LOCKED;
         }
-        if (s == CU_PROCESS_STATE_LOCKED && do_unlock(pids[i]) < 0) bad++;
+        if (s == CU_PROCESS_STATE_LOCKED && do_unlock(pids[i]) < 0) { bad++; continue; }
+        /* RUNNING is checked, not assumed: a process the driver left
+         * FAILED (or any state not undone above) does not run as before. */
+        if (get_state(pids[i], &s) < 0 || s != CU_PROCESS_STATE_RUNNING) {
+            if (s == CU_PROCESS_STATE_FAILED) fprintf(stderr, "pid %d: CUDA state FAILED; it cannot run again\n", pids[i]);
+            bad++;
+        }
     }
     return bad;
 }
@@ -2903,6 +2909,12 @@ static int run(int argc, char **argv)
                 CUprocessState s;
                 r = get_state(pids[i], &s);
                 if (r == 0) printf("pid=%d state=%s\n", pids[i], state_name(s));
+                /* FAILED: an uncorrectable error; the process cannot run
+                 * again. A failure, never "ok". */
+                if (r == 0 && s == CU_PROCESS_STATE_FAILED) {
+                    set_result("failed", "unknown", "cuda");
+                    r = -1;
+                }
                 /* The least running pid's state: suspended, then locked. */
                 if (r == 0 && s == CU_PROCESS_STATE_CHECKPOINTED) res_ok_source = "suspended";
                 else if (r == 0 && s == CU_PROCESS_STATE_LOCKED && !res_ok_source) res_ok_source = "locked";

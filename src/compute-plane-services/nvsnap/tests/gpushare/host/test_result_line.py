@@ -58,13 +58,14 @@ STUB = r"""
 #include <stdlib.h>
 #include <string.h>
 typedef int CUresult;
-enum { RUNNING = 0, LOCKED = 1, CHECKPOINTED = 2 };  /* CUprocessState */
+enum { RUNNING = 0, LOCKED = 1, CHECKPOINTED = 2, FAILED = 3 };  /* CUprocessState */
 static int state = RUNNING;
 __attribute__((constructor)) static void init(void) { const char *s = getenv("STUB_STATE"); if (s) state = atoi(s); }
 static int fails(const char *step) { const char *f = getenv("STUB_FAIL"); return f && strstr(f, step); }
 CUresult cuInit(unsigned f) { (void)f; return 0; }
 CUresult cuGetErrorName(CUresult r, const char **s) { *s = r ? "stub error" : "CUDA_SUCCESS"; return 0; }
-CUresult cuCheckpointProcessLock(int pid, void *a) { (void)pid; (void)a; state = LOCKED; return fails("lock") ? 1 : 0; }
+CUresult cuCheckpointProcessLock(int pid, void *a)
+{ (void)pid; (void)a; if (fails("lockdead")) { state = FAILED; return 1; } state = LOCKED; return fails("lock") ? 1 : 0; }
 CUresult cuCheckpointProcessCheckpoint(int pid, void *a)
 { (void)pid; (void)a; if (fails("checkpoint")) return 1; state = CHECKPOINTED; return 0; }
 CUresult cuCheckpointProcessRestore(int pid, void *a)
@@ -243,6 +244,21 @@ class ResultLine(unittest.TestCase):
         p = self.tool_run("suspend", str(pid))
         self.result(p, "suspend", "failed", "unknown", "quiesce")
         self.assertIn("did not resume", p.stdout + p.stderr)  # the holder logs to stdout
+
+    def test_lock_that_leaves_cuda_failed_is_never_resumed(self):
+        # 13th review: the lock left the process's CUDA state FAILED (an
+        # uncorrectable error); the rollback found nothing LOCKED or
+        # CHECKPOINTED to undo and labelled the source "resumed".
+        p = self.tool_run("suspend", str(self.pid), fail="lockdead")
+        fields = self.result(p, "suspend", "failed", "suspended", "rollback")
+        self.assertNotEqual(fields["source"], "resumed", p.stdout + p.stderr)
+        self.assertIn("suspend failed and so did the rollback", p.stdout + p.stderr)
+
+    def test_state_of_a_failed_cuda_process_is_a_failure(self):
+        # 13th review: "state" printed FAILED and exited 0 with "ok".
+        p = self.tool_run("state", str(self.pid), state=3)
+        self.assertIn("state=FAILED", p.stdout)
+        self.result(p, "state", "failed", "unknown", "cuda")
 
     def test_failed_lock_whose_rollback_fails(self):
         p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")
