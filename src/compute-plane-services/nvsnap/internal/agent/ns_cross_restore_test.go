@@ -914,8 +914,10 @@ func TestNSRestoreElsewhereRefusesASourceServiceAtAnotherCapturedVIP(t *testing.
 // when that write fails, the capture being verified is ended
 // (restore-failed) rather than left verifying with nothing to verify it.
 func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(fmt.Sprintf("write fails=%v", fail), func(t *testing.T) {
+	// mode: "" the write succeeds; "fails" it fails; "reply lost" it is
+	// committed and its reply lost (the update errors after it landed).
+	for _, mode := range []string{"", "fails", "reply lost"} {
+		t.Run(fmt.Sprintf("write %q", mode), func(t *testing.T) {
 			b := newCrossBed(t)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -949,7 +951,7 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 				}
 				ph = append(ph, p)
 			}
-			if fail {
+			if mode != "" {
 				failed := false
 				b.kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
 					cm, _ := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
@@ -957,6 +959,11 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 						return false, nil, nil
 					}
 					failed = true
+					if mode == "reply lost" {
+						if err := b.kc.Tracker().Update(a.GetResource(), cm, a.GetNamespace()); err != nil {
+							return true, nil, err
+						}
+					}
 					return true, nil, apierrors.NewServiceUnavailable("the API server is unavailable")
 				})
 			}
@@ -969,9 +976,9 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 				t.Fatal(err)
 			}
 			switch d := cm.Data; {
-			case fail && d["state"] != criuGroupStateRestoreFailed:
+			case mode == "fails" && d["state"] != criuGroupStateRestoreFailed:
 				t.Fatalf("its restored pods unrecorded, the capture is still %q: nothing verifies it: %v", d["state"], d)
-			case !fail && (d["state"] != criuGroupStateVerifying || d[groupRestoredPodsKey] == ""):
+			case mode != "fails" && (d["state"] != criuGroupStateVerifying || d[groupRestoredPodsKey] == ""):
 				t.Fatalf("the restore did not record its pods for verification: %v", d)
 			}
 		})

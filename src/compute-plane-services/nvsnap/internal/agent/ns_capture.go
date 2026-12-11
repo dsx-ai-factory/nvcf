@@ -1690,9 +1690,9 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 // verified, and left verifying it refuses every other namespace of the
 // configuration until its own ends.
 func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, took time.Duration, uid types.UID) {
-	now := time.Now()
+	now, pods := time.Now(), strings.Join(uids, ",")
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		changed := recordRestored(d, id, strings.Join(uids, ","))
+		changed := recordRestored(d, id, pods)
 		return recordRestoreHistory(d, id, now, took, uid) || changed
 	})
 	if err == nil || apierrors.IsNotFound(err) {
@@ -1701,7 +1701,9 @@ func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string
 	e.log.WithError(err).Warn("namespace restore: cannot record the restored pods; a capture being verified by this restore is ended")
 	why := "its verify restore's pods could not be recorded, so it cannot be verified: " + err.Error()
 	if err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		return recordOf(d, id) && d["state"] == criuGroupStateVerifying && endCapture(d, d["startedAt"], why)
+		// Read again: the write may have landed with only its reply lost,
+		// and then the pods are recorded and verification runs.
+		return recordOf(d, id) && d["state"] == criuGroupStateVerifying && d[groupRestoredPodsKey] != pods && endCapture(d, d["startedAt"], why)
 	}); err != nil && !apierrors.IsNotFound(err) {
 		e.log.WithError(err).WithField("record", key).Error("namespace restore: cannot end a capture whose verification cannot run; it stays verifying until its namespace ends")
 	}
