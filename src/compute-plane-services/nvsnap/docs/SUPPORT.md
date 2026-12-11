@@ -50,13 +50,15 @@ frontend can still route to that rank. The agent acts when it sees the container
 Otherwise it acts when it has seen only the placeholder left, with no GPU process, on two looks at least a minute apart.
 It then removes the rank's registration, best effort, before it deletes the pod (`considerRestored`,
 `restoredEngineGone`, `internal/agent/restored_watch.go`). A readiness probe on the container closes that window.
-A group restore whose record cannot name its restored pods removes their registrations and deletes them, so no rank
-is marked restored without that watch (`restoreGroup`, `internal/agent/criu_group.go`). After an agent restart, a pod
-whose earlier restore left its marker gets no registration and no restored mark until recovery settles the marker
+A group restore names its ranks in the group record (`watchedPods`, kept across replicas' restores) before it marks
+them restored; when it cannot, it removes their registrations and deletes them (`restoreGroup`,
+`internal/agent/criu_group.go`). After an agent restart, nothing of a lone restore runs into a pod whose earlier
+restore left its marker until recovery settles the marker; a marker that outlives recovery's 24 h replaces the pod
 (`errRestoreUnsettled`, `internal/agent/criu_auto_restore.go`).
 
 A multi-node gang on Kubernetes discovery is captured when its followers own no registration, provided its leader
-registered and is Ready through a readiness probe: the followers register nothing, and their restore writes none
+registered and its Dynamo container is Ready through a readiness probe, and the followers' have none: the followers
+register nothing, and their restore writes none
 (`recordRegistrations`, `internal/agent/kube_discovery.go`). Without a probed, registered leader the gang is not
 captured.
 

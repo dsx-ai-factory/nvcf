@@ -137,4 +137,17 @@ func TestWriteRegistrationsFollowerWithoutARegistration(t *testing.T) {
 	if _, err := src.recordRegistrations(ctx, []*corev1.Pod{unprobed, gangRank("w-1", "10.0.0.6", "1")}); err == nil {
 		t.Error("an unregistered follower of an unprobed leader was captured")
 	}
+	// A probe on a sidecar does not say the engine serves.
+	sidecar := gangRank("w-0", "10.0.0.5", "0")
+	sidecar.Spec.Containers = append(sidecar.Spec.Containers, corev1.Container{Name: "proxy", ReadinessProbe: &corev1.Probe{}})
+	if _, err := src.recordRegistrations(ctx, []*corev1.Pod{sidecar, gangRank("w-1", "10.0.0.6", "1")}); err == nil {
+		t.Error("an unregistered follower was captured on a sidecar's probe")
+	}
+	// A follower whose engine has its own readiness probe serves on its
+	// own: one that has not registered has not registered yet.
+	probedFollower := gangRank("w-1", "10.0.0.6", "1")
+	probedFollower.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
+	if _, err := src.recordRegistrations(ctx, []*corev1.Pod{leader, probedFollower}); err == nil {
+		t.Error("an unregistered follower with its own readiness probe was captured")
+	}
 }

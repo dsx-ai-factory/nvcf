@@ -233,10 +233,14 @@ func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	return true
 }
 
-// errRestoreUnsettled marks a pod that runs a GPU process while the
-// marker of a restore an earlier run of the agent started into it is
-// still there: that restore may have failed part way.
+// errRestoreUnsettled marks a pod named by the marker of a restore an
+// earlier run of the agent started into it and did not finish: it may be
+// half restored, even when it runs a GPU process.
 var errRestoreUnsettled = errors.New("an unfinished restore's marker names the pod")
+
+// unsettledKey is where restore notes when it first found pod uid's
+// marker unsettled.
+func unsettledKey(uid types.UID) string { return "unsettled/" + string(uid) }
 
 // errCheckpointUnavailable marks a restore that did not run: the
 // checkpoint could not be brought to the node. It says nothing about the
@@ -287,6 +291,20 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	// When the restore returned: the restored mark's time.
 	var finished time.Time
 	err := func() error {
+		// A marker of a restore an earlier run of the agent did not finish
+		// (capture_marker.go): the placeholder may be half restored, and
+		// recovery decides its fate. Nothing of a restore runs meanwhile
+		// (no claim, identity or registration); past recovery's own
+		// budget the pod is replaced as a restore that did not run.
+		if a.restoreUnsettled(uid) {
+			first, _ := c.attempted.LoadOrStore(unsettledKey(uid), time.Now())
+			if time.Since(first.(time.Time)) > recoverRetry.total {
+				c.attempted.Delete(unsettledKey(uid))
+				return fmt.Errorf("%w: an unfinished restore's marker outlived recovery", errCheckpointUnavailable)
+			}
+			return errRestoreUnsettled
+		}
+		c.attempted.Delete(unsettledKey(uid))
 		if why := c.driverMismatch(rctx, groupKey); why != "" {
 			// Not run, and not held against the capture: the replacement is
 			// admitted under the cluster's drivers as they are now.
@@ -354,13 +372,6 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// ends every retry.
 		if err != nil && !errors.Is(err, errNotPlaceholder) {
 			return err
-		}
-		// A GPU process in the pod is no proof that an earlier run's
-		// restore finished: one that stopped mid-restore leaves its marker
-		// (capture_marker.go), and recovery decides the pod's fate. No
-		// route, record or mark until the marker is settled.
-		if err != nil && c.a.restoreUnsettled(uid) {
-			return fmt.Errorf("%w: %w", errRestoreUnsettled, err) // checked before errNotPlaceholder
 		}
 		// Restored, with no route to it when this fails: the pod is
 		// deleted and its replacement restores again; the capture is not

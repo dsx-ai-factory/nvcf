@@ -187,6 +187,21 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 	return out, nil
 }
 
+// dynamoProbed reports whether a container of pod that runs a Dynamo
+// component (it names a Dynamo namespace) has a readiness probe: its
+// readiness says the engine serves, not a sidecar.
+func dynamoProbed(pod *corev1.Pod) bool {
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		for _, e := range c.Env {
+			if e.Name == "DYN_NAMESPACE" && e.Value != "" && c.ReadinessProbe != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // errNotRegistered marks a rank that owns no registration.
 var errNotRegistered = errors.New("it has not registered")
 
@@ -194,11 +209,12 @@ var errNotRegistered = errors.New("it has not registered")
 // registrations into data, a group record's capture outcome.
 //
 // A follower (a rank past the first) that owns none is recorded with none
-// when the leader (rank 0) registered and is Ready through a readiness
-// probe: the leader serves for the whole engine, its other nodes' ranks
-// included, so a follower that has not registered by then registers
-// nothing of its own (a multi-node engine's other nodes). Its restore
-// writes none. Any other rank that owns none refuses the capture.
+// when the leader (rank 0) registered and its Dynamo container is Ready
+// through a readiness probe, and the follower's has none: the leader
+// serves for the whole engine, its other nodes' ranks included, so an
+// unprobed follower that has not registered by then registers nothing of
+// its own (a multi-node engine's other nodes). Its restore writes none.
+// Any other rank that owns none refuses the capture.
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
@@ -208,15 +224,14 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 			continue
 		}
 		regs, err := a.registrationsOf(ctx, r)
-		if errors.Is(err, errNotRegistered) && i > 0 && leaderServes {
+		if errors.Is(err, errNotRegistered) && i > 0 && leaderServes && !dynamoProbed(r) {
 			regs.Objects, err = []workerRegistration{}, nil
 		}
 		if err != nil {
 			return nil, err
 		}
 		if i == 0 {
-			_, probed := readinessWindow(r)
-			leaderServes = probed && len(regs.Objects) > 0
+			leaderServes = dynamoProbed(r) && len(regs.Objects) > 0
 		}
 		b, err := json.Marshal(regs)
 		if err != nil {

@@ -2389,8 +2389,6 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", werr), log)
 			return
 		}
-		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
-		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
@@ -2407,6 +2405,9 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
 			changed := recordRestored(d, id, strings.Join(uids, ","))
 			named = recordOf(d, id)
+			if named {
+				changed = recordWatched(d, uids) || changed
+			}
 			return recordRestoreHistory(d, id, now, took, ranks[0].UID) || changed
 		}); uerr != nil || !named {
 			if uerr == nil {
@@ -2416,6 +2417,8 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			c.failGroup(ctx, leader, key, false, fmt.Errorf("cannot record the restored pods, so their engines would not be watched: %w", uerr), log)
 			return
 		}
+		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
+		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		for _, p := range ranks {
 			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log)
 		}
@@ -2529,12 +2532,48 @@ func (c *criuAutoRestorer) groupRestoredContainer(ctx context.Context, key strin
 		}
 		return "", err
 	}
-	for _, e := range strings.Split(cm.Data[groupRestoredPodsKey], ",") {
-		if u, container, ok := strings.Cut(e, "/"); ok && u == string(uid) && container != "" {
-			return container, nil
+	for _, k := range []string{groupRestoredPodsKey, groupWatchedPodsKey} {
+		for _, e := range strings.Split(cm.Data[k], ",") {
+			if u, container, ok := strings.Cut(e, "/"); ok && u == string(uid) && container != "" {
+				return container, nil
+			}
 		}
 	}
 	return "", nil
+}
+
+// groupWatchedPodsKey in a group record lists every rank its group
+// restores made (uid/container, comma-separated, oldest first), for the
+// restored-pod watch: restoredPods names only the last restore's, and
+// replicas of one configuration restore from one record. It keeps the
+// last groupWatchedPodsMax.
+const groupWatchedPodsKey = "watchedPods"
+
+// groupWatchedPodsMax bounds groupWatchedPodsKey: some 60 bytes each, of
+// the record's 1 MiB. A rank older than that is no longer watched.
+const groupWatchedPodsMax = 1024
+
+// recordWatched adds pods (uid/container) to group record d's watched
+// ranks.
+func recordWatched(d map[string]string, pods []string) bool {
+	var all []string
+	if v := d[groupWatchedPodsKey]; v != "" {
+		all = strings.Split(v, ",")
+	}
+	for _, p := range pods {
+		if !slices.Contains(all, p) {
+			all = append(all, p)
+		}
+	}
+	if n := len(all) - groupWatchedPodsMax; n > 0 {
+		all = all[n:]
+	}
+	v := strings.Join(all, ",")
+	if d[groupWatchedPodsKey] == v {
+		return false
+	}
+	d[groupWatchedPodsKey] = v
+	return true
 }
 
 // failGroup ends a group restore that did not succeed: it deletes every

@@ -207,7 +207,9 @@ func TestCRIUAutoRestore_NoRouteToAnUnfinishedRestore(t *testing.T) {
 	a.config.CheckpointDir = t.TempDir()
 	writeRestoreMarker(t, a, "sr-1", "fn-0", "u1")
 	prev := restoreForRequest
+	ran := 0
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		ran++
 		return nil, fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errNotPlaceholder)
 	}
 	t.Cleanup(func() { restoreForRequest = prev })
@@ -215,6 +217,15 @@ func TestCRIUAutoRestore_NoRouteToAnUnfinishedRestore(t *testing.T) {
 	c.attempted.Store(types.UID("u1"), struct{}{})
 
 	c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "k1", true)
+
+	// Nothing of the restore runs (no identity keeper, no instance ID
+	// claim, no restore) while the marker is unsettled.
+	if ran != 0 {
+		t.Errorf("the restore ran %d time(s) while the marker was unsettled", ran)
+	}
+	if cms, _ := kc.CoreV1().ConfigMaps("sr-1").List(ctx, metav1.ListOptions{}); len(cms.Items) != 0 {
+		t.Errorf("%d instance ID claims made while the marker was unsettled", len(cms.Items))
+	}
 
 	if _, gerr := dyn.Resource(dynamoWorkerMetadata).Namespace("sr-1").Get(ctx, "fn-0", metav1.GetOptions{}); !apierrors.IsNotFound(gerr) {
 		t.Errorf("a registration was written for a restore that may have failed (get: %v)", gerr)
@@ -244,5 +255,65 @@ func TestCRIUAutoRestore_NoRouteToAnUnfinishedRestore(t *testing.T) {
 	}
 	if p, _ := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{}); p.Annotations[webhook.CRIURestoredAnnotation] == "" {
 		t.Error("not marked restored once the marker settled")
+	}
+}
+
+// A marker that recovery never settles does not hold the pod for ever:
+// past recovery's own budget, the pod is deleted for its controller to
+// replace, as a restore that did not run.
+func TestCRIUAutoRestore_UnsettledMarkerExpires(t *testing.T) {
+	ctx := context.Background()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "fn-0", UID: "u1",
+		Annotations: map[string]string{webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoreContainerAnnotation: "main"}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}}
+	kc := k8sfake.NewSimpleClientset(pod)
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+	writeRestoreMarker(t, a, "sr-1", "fn-0", "u1")
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		t.Error("the restore ran while the marker was unsettled")
+		return nil, errNotPlaceholder
+	}
+	t.Cleanup(func() { restoreForRequest = prev })
+	c := a.criuRestorer()
+	c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
+	if _, err := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{}); err != nil {
+		t.Fatalf("deleted at once: %v", err)
+	}
+	// First seen longer ago than recovery tries.
+	c.attempted.Store(unsettledKey("u1"), time.Now().Add(-recoverRetry.total-time.Minute))
+	c.restore(ctx, "sr-1", "fn-0", "u1", "abc__20261008-101010", "main", "", false)
+	if _, err := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the pod is still held past recovery's budget (get: %v)", err)
+	}
+}
+
+// Replicas of one configuration restore from one capture and share its
+// group record: a later replica's restore keeps the earlier replica's
+// ranks watched.
+func TestRestoreGroup_AnotherReplicaKeepsRanksWatched(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	// Another replica's restore of the same capture.
+	if err := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool {
+		return recordRestored(d, "c0", "other-0/engine,other-1/engine")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	follower, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
+	if err != nil || follower.Annotations[webhook.CRIURestoredAnnotation] == "" {
+		t.Fatalf("the follower is not marked restored (%v)", err)
+	}
+	if ref, ok, rerr := c.restoredBy(ctx, follower); rerr != nil || !ok || ref.container != "engine" {
+		t.Errorf("restoredBy = %+v, %v, %v after another replica's restore; want the follower still watched", ref, ok, rerr)
 	}
 }
