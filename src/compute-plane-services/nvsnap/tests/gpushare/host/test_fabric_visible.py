@@ -723,9 +723,11 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "peerfree_late") || !strcmp(c, "peerkeep_late")) {
         /* The 13th review: another process exports an allocation as a
-         * fabric handle; this one imports and maps it, and keeps it. Both
-         * quiesce; then the exporter's app unmaps and releases its last
-         * mapping and handle (this import keeps the memory alive). Then
+         * fabric handle; this one imports and maps it, and keeps it. This
+         * one quiesces; then the exporter's app unmaps and releases its
+         * last mapping and handle (this import keeps the memory alive), and
+         * the exporter quiesces: once a process has quiesced, its app's
+         * unmap and release wait at its memory gate until it resumes. Then
          * this process releases, loads and remaps. A remap that answers
          * "ok" must leave the import mapped and reading the exporter's
          * data; one that cannot must fail. "peerkeep_late", the control:
@@ -749,10 +751,9 @@ int main(int argc, char **argv)
             if (w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || write(up[1], &fh, sizeof(fh)) != sizeof(fh) ||
                 read(down[0], &b, 1) != 1)
                 _exit(1);
+            if (!keep && (w_unmap(0x10000000, SZ) || w_release(h))) _exit(1);
             do_quiesce(rep, sizeof(rep));
-            if (strncmp(rep, "ok", 2) || (!keep && (w_unmap(0x10000000, SZ) || w_release(h))) ||
-                write(up[1], "d", 1) != 1)
-                _exit(1);
+            if (strncmp(rep, "ok", 2) || write(up[1], "d", 1) != 1) _exit(1);
             sleep(60);
             _exit(0);
         }
@@ -1044,9 +1045,9 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["quiesces"][1].startswith("err import of handle "), out)
         self.assertIn('answers "err gone"', out["quiesces"][1])
 
-    def test_peer_exporter_freed_after_both_quiesced_never_restores_unmapped(self):
+    def test_peer_exporter_freed_after_this_process_quiesced_never_restores_unmapped(self):
         # 13th review: the exporter's app frees its last mapping and handle
-        # after both processes quiesced, while this import stays mapped.
+        # after this process quiesced, while this import stays mapped.
         # Before, the exporter answered "gone" and this remap reported
         # success with the import left unmapped: a silent loss of live GPU
         # memory. A successful remap must leave the import mapped and
@@ -1059,7 +1060,7 @@ class FabricVisible(unittest.TestCase):
         self.assertIn("its_exporter_freed_its_last_reference_while_this_process_still_held_or_mapped_it",
                       out["remap_reply"], out)
 
-    def test_peer_exporter_kept_after_both_quiesced_remaps_and_reads(self):
+    def test_peer_exporter_kept_after_this_process_quiesced_remaps_and_reads(self):
         # Control for the test above: the exporter keeps its allocation, so
         # the remap succeeds, and the import reads the exporter's bytes.
         out = self.probe("peerkeep_late")
