@@ -396,7 +396,7 @@ func TestSessionResetAndMark(t *testing.T) {
 	if ok, _ := b.s.FlipCold(ctx, "sr-a", "again"); ok {
 		t.Fatal("a decided session flips once")
 	}
-	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
+	if err := b.s.Reset(ctx, "sr-a", b.rec.Key, "claim-1"); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := b.s.Get(ctx, "sr-a"); s.State != SessionPending || len(s.Claims) != 0 {
@@ -422,7 +422,7 @@ func TestSessionResetAndMark(t *testing.T) {
 func TestSessionMembersDeleted(t *testing.T) {
 	ctx := context.Background()
 	b := newSessionBed(t, shapes[0])
-	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
+	if err := b.s.Reset(ctx, "sr-a", b.rec.Key, "claim-1"); err != nil {
 		t.Fatal(err)
 	}
 	first := b.now
@@ -452,7 +452,7 @@ func TestSessionMembersDeleted(t *testing.T) {
 		t.Fatal("a replacement of members deleted with no session open was admitted to restore")
 	}
 	// A reset (the next capture) starts the session afresh.
-	if err := b.s.Reset(ctx, "sr-a", b.rec.Key); err != nil {
+	if err := b.s.Reset(ctx, "sr-a", b.rec.Key, "claim-1"); err != nil {
 		t.Fatal(err)
 	}
 	if s, _ := b.s.Get(ctx, "sr-a"); !s.MembersDeletedAt.IsZero() {

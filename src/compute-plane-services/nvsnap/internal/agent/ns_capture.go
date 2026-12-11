@@ -721,12 +721,12 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 	if err != nil || rec == nil {
 		return false, "", err
 	}
-	started := rec.Data["startedAt"]
+	claim := rec.Data[nsClaimKey]
 	// Read as v2 from the claim on: a v1 reader refuses it.
 	marked := false
 	err = c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		marked = false
-		if d["startedAt"] != started {
+		if d[nsClaimKey] != claim {
 			return false
 		}
 		d[nscapture.SchemaVersionKey] = nscapture.SchemaVersion
@@ -738,14 +738,14 @@ func (e *nsEngine) ClaimRecord(ctx context.Context, key string, plan *nscapture.
 	if err != nil {
 		// Claimed but unmarked: ended now, not left capturing (and
 		// blocking the configuration) until it is stale.
-		e.EndCapture(context.WithoutCancel(ctx), key, started, "the capture could not mark its record: "+err.Error())
+		e.EndCapture(context.WithoutCancel(ctx), key, claim, "the capture could not mark its record: "+err.Error())
 		return false, "", err
 	}
 	if !marked {
 		return false, "", nil // another capture took the record between the writes
 	}
 	e.key, e.priorRacy = key, rec.Data[nsRacyRefusalKey]
-	return true, started, nil
+	return true, claim, nil
 }
 
 // nsCaptureTimeout bounds a namespace's group checkpoint, as v1's.
@@ -858,9 +858,9 @@ func membersBundle(plan *nscapture.Plan, bundle string) (string, bool) {
 // nsKeptKeys are the record keys a commit keeps from the claim: the
 // attempts (captures, and those abandoned, which do not spend one) among
 // them.
-var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", "source", groupAgentBundleKey, recordDriverKey, "previousReason", nscapture.RuleRecaptureKey, nsRefusedStickiesKey}
+var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", nsClaimKey, "source", groupAgentBundleKey, recordDriverKey, "previousReason", nscapture.RuleRecaptureKey, nsRefusedStickiesKey}
 
-func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec nscapture.Record, failure *nscapture.Refusal) (bool, error) {
+func (e *nsEngine) CommitRecord(ctx context.Context, key, claim string, rec nscapture.Record, failure *nscapture.Refusal) (bool, error) {
 	written := false
 	gpushare := false
 	for i, g := range rec.GPU {
@@ -869,7 +869,7 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec ns
 	rec.GPUShare = gpushare
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		written = false
-		if d["state"] != criuGroupStateCapturing || d["startedAt"] != started {
+		if d["state"] != criuGroupStateCapturing || d[nsClaimKey] != claim {
 			return false // another capture took the record over
 		}
 		kept := map[string]string{}
@@ -919,7 +919,7 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, started string, rec ns
 			// and the configuration be captured again as an ordinary
 			// attempt, freezing its next instance for a known refusal.
 			e.n.c.pendingRefusals.Store(key, func(ctx context.Context) error {
-				if _, err := e.CommitRecord(ctx, key, started, rec, failure); err != nil && !apierrors.IsNotFound(err) {
+				if _, err := e.CommitRecord(ctx, key, claim, rec, failure); err != nil && !apierrors.IsNotFound(err) {
 					return err
 				}
 				e.n.c.pendingRefusals.Delete(key) // written, taken over, or the record is gone
@@ -950,6 +950,20 @@ func (c *criuAutoRestorer) retryRefusals(ctx context.Context) {
 // committing (criuGroupCaptureTimeout), as a stale claim is.
 const verifyOrphanAfter = criuGroupCaptureTimeout + 10*time.Minute
 
+// nsClaimKey is the record key naming its current claim: a fresh ID each
+// time it is claimed (claimGroupRecord). A capture's writes, and the
+// restore session it opens (Sessions.Reset), carry it, so nothing done
+// for one claim is read as another's: a claim's startedAt is only to the
+// second, and a session's creation time says nothing of which claim it
+// was opened for.
+const nsClaimKey = "claim"
+
+// ownSession reports whether sess is the restore session opened for
+// record d's current claim of key.
+func ownSession(d map[string]string, key string, sess *nscapture.Session) bool {
+	return sess != nil && sess.Record == key && sess.Claim != "" && sess.Claim == d[nsClaimKey]
+}
+
 // verifyOrphaned says why v2 record d of key, a capture being verified in
 // its own namespace, can no longer be verified, given its namespace's
 // session sess (nil: none) and why that session is past its wait
@@ -971,7 +985,7 @@ func verifyOrphaned(d map[string]string, key string, sess *nscapture.Session, ex
 	switch {
 	case sess == nil:
 		return "its namespace has no restore session"
-	case sess.Record != key || sess.CreatedAt.Before(started):
+	case !ownSession(d, key, sess):
 		return "its namespace's restore session is another capture's"
 	case d[groupRestoredPodsKey] != "":
 		return ""
@@ -993,12 +1007,12 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 	if err != nil {
 		return
 	}
-	started, _ := time.Parse(time.RFC3339, d["startedAt"])
-	if sess != nil && sess.State == nscapture.SessionCold && sess.Record == key && !sess.CreatedAt.Before(started) {
+	if sess != nil && sess.State == nscapture.SessionCold && ownSession(d, key, sess) {
 		// Its own verify restore ended cold (or the sweep flipped its
-		// expired session cold and the record write failed): failed as
-		// such, each sweep until written. An older capture's cold session
-		// is not its own: that is the orphan case below.
+		// expired session cold, or opened it cold, and the record write
+		// failed): failed as such, each sweep until written. Another
+		// claim's cold session is not its own: that is the orphan case
+		// below.
 		n.resolveColdVerify(ctx, key, d["sourceNamespace"], log)
 		return
 	}
@@ -1009,13 +1023,13 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 	if verifyOrphaned(d, key, sess, expired, now) == "" {
 		return
 	}
-	if expired != "" && sess.Record == key && !sess.CreatedAt.Before(started) && d[groupRestoredPodsKey] == "" &&
+	if expired != "" && ownSession(d, key, sess) && d[groupRestoredPodsKey] == "" &&
 		(sess.State == nscapture.SessionPending || sess.State == nscapture.SessionRestoring) {
 		// Its own session expired: fenced on the session as it is at the
 		// write (a driver may have renewed it, or begun its restore, since
 		// the read). Flipped cold, the capture fails as any whose verify
 		// restore ended cold (resolveColdVerify).
-		why, err := n.sessions.FlipColdIfExpired(ctx, d["sourceNamespace"], key, started)
+		why, err := n.sessions.FlipColdIfExpired(ctx, d["sourceNamespace"], key, d[nsClaimKey])
 		if err != nil {
 			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end the expired restore session of a capture being verified; trying on the next sweep")
 			return
@@ -1027,34 +1041,21 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 	}
 	if sess == nil {
 		// No session at the lookup: fenced on the session's creation. A
-		// cold one opened for the capture fails it as any whose verify
-		// restore ended cold; one admission opened since keeps it.
+		// cold one opened for the claim read fails that claim as any
+		// whose verify restore ended cold; one admission or the capture
+		// opened since keeps it. The session is the read claim's alone:
+		// if the record was claimed again since the read (or the create
+		// landed with its reply lost, and a later sweep finds it), it
+		// decides nothing for the newer claim (ownSession), whose own
+		// Reset replaces it.
 		ns := d["sourceNamespace"]
-		created, rv, err := n.sessions.CreateCold(ctx, ns, key, "nothing can verify the capture: "+verifyOrphaned(d, key, nil, "", now))
+		created, err := n.sessions.CreateCold(ctx, ns, key, d[nsClaimKey], "nothing can verify the capture: "+verifyOrphaned(d, key, nil, "", now))
 		if err != nil {
 			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end a capture nothing can verify; trying on the next sweep")
 			return
 		}
-		if !created {
-			return
-		}
-		// The record read again after the session's creation: still this
-		// claim, a later one starts after the session and coldVerifyFailed
-		// leaves it alone. Another claim (the record ended and was claimed
-		// again since the sweep's read) may predate the session, which
-		// would read as that capture's own: taken back, unless written
-		// since (its capture's Reset).
-		same := false
-		err = n.c.updateGroupRecord(ctx, key, func(fresh map[string]string) bool {
-			same = fresh["startedAt"] == d["startedAt"]
-			return false
-		})
-		if err == nil && same {
+		if created {
 			n.resolveColdVerify(ctx, key, ns, log)
-			return
-		}
-		if err := n.sessions.DeleteIfUnchanged(ctx, ns, rv); err != nil {
-			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot take back the cold session opened for a capture that was claimed again; its next capture's reset replaces it")
 		}
 		return
 	}
@@ -1067,11 +1068,11 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 		if err != nil || fresh == nil {
 			return false // gone since: the next sweep fences its absence
 		}
-		if fresh.Record == key && !fresh.CreatedAt.Before(started) && fresh.State != nscapture.SessionRestored {
+		if ownSession(d, key, fresh) && fresh.State != nscapture.SessionRestored {
 			return false // its own session now: the fenced paths above decide, next sweep
 		}
 		why = verifyOrphaned(d, key, fresh, n.sessions.ExpiredWhy(fresh), now)
-		return why != "" && endCapture(d, d["startedAt"], "nothing can verify the capture: "+why)
+		return why != "" && endCapture(d, d[nsClaimKey], "nothing can verify the capture: "+why)
 	}); err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.WithError(err).WithField("record", key).Warn("namespace restore: cannot end a capture nothing can verify; trying on the next sweep")
@@ -1083,9 +1084,9 @@ func (n *nsCapture) resolveOrphanedVerify(ctx context.Context, key string, d map
 	}
 }
 
-func (e *nsEngine) EndCapture(ctx context.Context, key, started, why string) {
+func (e *nsEngine) EndCapture(ctx context.Context, key, claim, why string) {
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		return endCapture(d, started, why)
+		return endCapture(d, claim, why)
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		e.log.WithError(err).WithField("record", key).Error("namespace capture: cannot end a capture that will not be restored; its record may block later captures")
@@ -1093,10 +1094,10 @@ func (e *nsEngine) EndCapture(ctx context.Context, key, started, why string) {
 }
 
 // endCapture ends record d restore-failed with why when it is still the
-// capture claimed at started and capturing or verifying. A record of
-// another capture is left as it is.
-func endCapture(d map[string]string, started, why string) bool {
-	if d["startedAt"] != started || (d["state"] != criuGroupStateCapturing && d["state"] != criuGroupStateVerifying) {
+// capture of claim claim and capturing or verifying. A record of another
+// claim is left as it is.
+func endCapture(d map[string]string, claim, why string) bool {
+	if d[nsClaimKey] != claim || (d["state"] != criuGroupStateCapturing && d["state"] != criuGroupStateVerifying) {
 		return false
 	}
 	d["state"], d["reason"] = criuGroupStateRestoreFailed, truncate(why, groupReasonMax)
@@ -1159,8 +1160,8 @@ func (e *nsEngine) ServiceAddrs(ctx context.Context, plan *nscapture.Plan) strin
 	return e.n.a.instanceServiceAliases(ctx, plan.Pods())
 }
 
-func (e *nsEngine) ResetSession(ctx context.Context, ns, key string) error {
-	return e.n.sessions.Reset(ctx, ns, key)
+func (e *nsEngine) ResetSession(ctx context.Context, ns, key, claim string) error {
+	return e.n.sessions.Reset(ctx, ns, key, claim)
 }
 
 func (e *nsEngine) DeleteMembers(ctx context.Context, d nscapture.Deletion, pods []*corev1.Pod) {
@@ -1578,16 +1579,15 @@ func (n *nsCapture) resolveColdVerify(ctx context.Context, key, ns string, log *
 // then captured again by its next warm instance while it has attempts left
 // (criuGroupRecaptures), and never past criuGroupMaxCaptures, so a restore
 // that always ends cold cannot loop. Only a session of this capture
-// counts: one opened at or after the record's claim; a cold session left
-// from an earlier capture of the namespace, not reset yet, says nothing of
-// this one.
+// counts: one opened for the record's current claim (ownSession); a cold
+// session left from an earlier claim of the record, however recent, says
+// nothing of this one.
 func coldVerifyFailed(d map[string]string, key string, sess *nscapture.Session) bool {
 	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateVerifying || sess == nil ||
 		sess.State != nscapture.SessionCold || sess.Record != key || d["sourceNamespace"] == "" || sess.Namespace != d["sourceNamespace"] {
 		return false
 	}
-	started, err := time.Parse(time.RFC3339, d["startedAt"])
-	if err != nil || sess.CreatedAt.Before(started) {
+	if !ownSession(d, key, sess) {
 		return false
 	}
 	if nscapture.OlderRuleSlots(d) && strings.Contains(sess.Reason, nscapture.OlderRuleMismatch) {
@@ -1746,7 +1746,7 @@ func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string
 	if err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		// Read again: the write may have landed with only its reply lost,
 		// and then the pods are recorded and verification runs.
-		return recordOf(d, id) && d["state"] == criuGroupStateVerifying && d[groupRestoredPodsKey] != pods && endCapture(d, d["startedAt"], why)
+		return recordOf(d, id) && d["state"] == criuGroupStateVerifying && d[groupRestoredPodsKey] != pods && endCapture(d, d[nsClaimKey], why)
 	}); err != nil && !apierrors.IsNotFound(err) {
 		e.log.WithError(err).WithField("record", key).Error("namespace restore: cannot end a capture whose verification cannot run; it stays verifying until its namespace ends")
 	}

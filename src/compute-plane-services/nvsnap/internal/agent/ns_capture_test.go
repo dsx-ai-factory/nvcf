@@ -383,17 +383,18 @@ func TestColdVerifyFailsTheCapture(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.staleCold {
-				if err := n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				// An earlier claim's session, however recent: not this
+				// claim's.
+				if err := n.sessions.Reset(ctx, "sr-a", key, "claim-0"); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := n.sessions.FlipCold(ctx, "sr-a", "an earlier capture's restore"); err != nil {
 					t.Fatal(err)
 				}
-				time.Sleep(1100 * time.Millisecond) // the record's startedAt has a second's precision
 			}
 			d := map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateVerifying,
 				"sourceNamespace": "sr-a", "size": "1", "checkpoint.0": "ck-0", "slot.0": "x", "captures": tc.captures,
-				"startedAt": time.Now().UTC().Format(time.RFC3339)}
+				"startedAt": time.Now().UTC().Format(time.RFC3339), nsClaimKey: "claim-1"}
 			if _, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Create(ctx, &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key)}, Data: d}, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
@@ -401,7 +402,7 @@ func TestColdVerifyFailsTheCapture(t *testing.T) {
 			if !tc.staleCold {
 				// The capture opens the session after its record; the
 				// restore's wait runs out.
-				if err := n.sessions.Reset(ctx, "sr-a", key); err != nil {
+				if err := n.sessions.Reset(ctx, "sr-a", key, "claim-1"); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := n.sessions.FlipCold(ctx, "sr-a", "no placeholder advanced for 10m0s; waiting on: slot 4 pod frontend-0: init download-ngc-model (1 of 1) running"); err != nil {
@@ -660,7 +661,7 @@ func TestUnfilledRestoreElsewhereCountsAgainstTheCapture(t *testing.T) {
 				return cm.Data
 			}
 			for i := 0; i < criuGroupMaxRestoreFailures; i++ {
-				if err := n.sessions.Reset(ctx, tc.ns, key); err != nil {
+				if err := n.sessions.Reset(ctx, tc.ns, key, "claim-1"); err != nil {
 					t.Fatal(err)
 				}
 				n.drive(ctx, leader, key)
@@ -687,8 +688,8 @@ func TestUnfilledRestoreElsewhereCountsAgainstTheCapture(t *testing.T) {
 // verifying, restore-failed: captured again within its attempts.
 func TestEndCapture(t *testing.T) {
 	for _, tc := range []struct {
-		name, state, started string
-		ended                bool
+		name, state, claim string
+		ended              bool
 	}{
 		{"verifying, this claim", criuGroupStateVerifying, "s1", true},
 		{"capturing, this claim", criuGroupStateCapturing, "s1", true},
@@ -696,7 +697,7 @@ func TestEndCapture(t *testing.T) {
 		{"complete", criuGroupStateComplete, "s1", false},
 		{"failed", criuGroupStateFailed, "s1", false},
 	} {
-		d := map[string]string{"state": tc.state, "startedAt": tc.started, "captures": "1"}
+		d := map[string]string{"state": tc.state, nsClaimKey: tc.claim, "captures": "1"}
 		if got := endCapture(d, "s1", "no session"); got != tc.ended {
 			t.Errorf("%s: ended %v", tc.name, got)
 		}
@@ -772,9 +773,9 @@ func TestColdVerifyOfOlderRuleSlotsGivesTheAttemptBack(t *testing.T) {
 		return map[string]string{nscapture.SchemaVersionKey: nscapture.SchemaVersion, "state": criuGroupStateVerifying,
 			"sourceNamespace": "sr-a", "namespace": "sr-a", nscapture.ServicesKey: "none", "startedAt": started.UTC().Format(time.RFC3339),
 			"captures": strconv.Itoa(criuGroupMaxCaptures), "size": "1", "slot.0": "apps/StatefulSet/w/" + fp + "/0",
-			"checkpoint.0": "ck-0", "node.0": "n0"}
+			"checkpoint.0": "ck-0", "node.0": "n0", nsClaimKey: "claim-1"}
 	}
-	sess := &nscapture.Session{Namespace: "sr-a", Record: "k", State: nscapture.SessionCold, CreatedAt: time.Now(),
+	sess := &nscapture.Session{Namespace: "sr-a", Record: "k", Claim: "claim-1", State: nscapture.SessionCold, CreatedAt: time.Now(),
 		Reason: "pod w-0: no slot of the capture matches apps/StatefulSet/w/n1-0a/0: " + nscapture.OlderRuleMismatch + " (now n1), which no pod admitted now matches"}
 
 	d := verifying("01b2b0956e538ebe")

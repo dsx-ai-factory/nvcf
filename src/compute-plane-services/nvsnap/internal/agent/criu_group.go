@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"slices"
 	"strconv"
 	"strings"
@@ -1437,7 +1438,7 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	data := map[string]string{"state": criuGroupStateCapturing, "size": strconv.Itoa(size), "captures": "1",
 		"source": leader.Namespace + "/" + leader.Name, "startedAt": time.Now().UTC().Format(time.RFC3339),
-		groupAgentBundleKey: c.a.currentBundle()}
+		groupAgentBundleKey: c.a.currentBundle(), nsClaimKey: string(uuid.NewUUID())}
 	if drv > 0 {
 		// The driver its key was made with (driver_gate.go).
 		data[recordDriverKey] = strconv.Itoa(drv)

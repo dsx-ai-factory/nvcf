@@ -63,7 +63,7 @@ func TestDriveRecordReadErrors(t *testing.T) {
 			}
 			cfg := nscapture.DefaultConfig()
 			n := &nsCapture{a: a, cfg: cfg, sessions: &nscapture.Sessions{Client: kc, Namespace: a.criuFailedNamespace(), Config: cfg}}
-			if err := n.sessions.Reset(ctx, "sr-a", key); err != nil {
+			if err := n.sessions.Reset(ctx, "sr-a", key, "claim-1"); err != nil {
 				t.Fatal(err)
 			}
 			if tc.restoring {

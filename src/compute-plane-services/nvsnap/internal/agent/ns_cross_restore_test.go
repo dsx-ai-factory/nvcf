@@ -214,7 +214,7 @@ func TestNSDriveUsesTheView(t *testing.T) {
 	b.holdInstance(t, "b")
 	cfg := nscapture.DefaultConfig()
 	n := &nsCapture{a: b.a, c: b.c, cfg: cfg, sessions: &nscapture.Sessions{Client: b.kc, Namespace: b.a.criuFailedNamespace(), Config: cfg}}
-	if err := n.sessions.Reset(ctx, "b", b.rec.Key); err != nil {
+	if err := n.sessions.Reset(ctx, "b", b.rec.Key, "claim-1"); err != nil {
 		t.Fatal(err)
 	}
 	n.drive(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "ph-ck-etcd"}}, b.rec.Key)

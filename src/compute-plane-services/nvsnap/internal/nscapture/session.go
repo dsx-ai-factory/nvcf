@@ -75,6 +75,12 @@ type Session struct {
 	Record    string
 	State     string
 	Reason    string
+	// Claim identifies the claim of Record the session was opened for (the
+	// record's claim ID; Reset, CreateCold): a session of an older claim
+	// of the same record is never a newer claim's, however close in time
+	// the two are. "" for a session opened for no claim (admission's
+	// Begin, MembersDeleted), which is no claim's own.
+	Claim     string
 	CreatedAt time.Time
 	// DecidedAt is when the session last changed state (Mark, FlipCold);
 	// zero for never.
@@ -110,7 +116,7 @@ func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("session %s: createdAt %q", cm.Name, d["createdAt"])
 	}
-	s := &Session{Namespace: d["namespace"], Record: d["record"], State: d["state"], Reason: d["reason"], CreatedAt: at, Claims: map[int]time.Time{},
+	s := &Session{Namespace: d["namespace"], Record: d["record"], Claim: d[claimKey], State: d["state"], Reason: d["reason"], CreatedAt: at, Claims: map[int]time.Time{},
 		Waiting: d["waiting"], Restorer: d[restorerKey]}
 	s.Replacements, _ = strconv.Atoi(d[replacementsKey])
 	if v := d[replacingKey]; v != "" {
@@ -179,7 +185,7 @@ func (s *Sessions) Get(ctx context.Context, ns string) (*Session, error) {
 // when there is none. Two admissions that race create one: the loser
 // reads the winner's.
 func (s *Sessions) Begin(ctx context.Context, ns, record string) (*Session, error) {
-	cm := s.newSessionCM(ns, record)
+	cm := s.newSessionCM(ns, record, "")
 	_, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
 	if err != nil && !apierrors.IsAlreadyExists(err) {
 		return nil, err
@@ -187,12 +193,13 @@ func (s *Sessions) Begin(ctx context.Context, ns, record string) (*Session, erro
 	return s.Get(ctx, ns)
 }
 
-// Reset starts namespace ns's session afresh, pending for record: the
-// captured namespace, whose members are deleted next, restores from its
-// own capture to verify it, whatever an earlier session there decided.
-func (s *Sessions) Reset(ctx context.Context, ns, record string) error {
+// Reset starts namespace ns's session afresh, pending for record's claim
+// claim: the captured namespace, whose members are deleted next, restores
+// from its own capture to verify it, whatever an earlier session there
+// decided.
+func (s *Sessions) Reset(ctx context.Context, ns, record, claim string) error {
 	cms := s.Client.CoreV1().ConfigMaps(s.Namespace)
-	cm := s.newSessionCM(ns, record)
+	cm := s.newSessionCM(ns, record, claim)
 	_, err := cms.Create(ctx, cm, metav1.CreateOptions{})
 	if !apierrors.IsAlreadyExists(err) {
 		return err
@@ -250,7 +257,7 @@ func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) er
 		if why == "" {
 			why = "nvsnap deleted the namespace's members with no restore session for them"
 		}
-		cm := s.newSessionCM(ns, d.Record)
+		cm := s.newSessionCM(ns, d.Record, "")
 		cm.Data["state"], cm.Data["reason"], cm.Data["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), at
 		mark(cm.Data)
 		_, err = s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
@@ -260,12 +267,19 @@ func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) er
 	}
 }
 
-func (s *Sessions) newSessionCM(ns, record string) *corev1.ConfigMap {
+// claimKey is the session key naming the record claim it was opened for.
+const claimKey = "claim"
+
+func (s *Sessions) newSessionCM(ns, record, claim string) *corev1.ConfigMap {
+	d := map[string]string{"namespace": ns, "record": record, "state": SessionPending,
+		"createdAt": s.now().UTC().Format(time.RFC3339Nano)}
+	if claim != "" {
+		d[claimKey] = claim
+	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns), Namespace: s.Namespace,
 			Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap", "nvsnap.io/ns-session": "true"}},
-		Data: map[string]string{"namespace": ns, "record": record, "state": SessionPending,
-			"createdAt": s.now().UTC().Format(time.RFC3339Nano)},
+		Data: d,
 	}
 }
 
@@ -331,48 +345,36 @@ func (s *Sessions) FlipColdFrom(ctx context.Context, ns, from, why string) (bool
 	return flipped, err
 }
 
-// CreateCold opens namespace ns's session for record already cold, with
-// why, when it has none: a decision taken on a lookup that found no
-// session is fenced on the session's creation (one opened since, by
-// admission, keeps it). It reports whether this call created it, and the
-// created session's resource version (for DeleteIfUnchanged).
-func (s *Sessions) CreateCold(ctx context.Context, ns, record, why string) (bool, string, error) {
-	cm := s.newSessionCM(ns, record)
+// CreateCold opens namespace ns's session for record's claim claim
+// already cold, with why, when it has none: a decision taken on a lookup
+// that found no session is fenced on the session's creation (one opened
+// since, by admission or the capture's Reset, keeps it). The session
+// counts only for that claim (Session.Claim), so one whose creation
+// outlives the claim (the record claimed again before the create landed,
+// or its reply lost) decides nothing for a later claim. It reports whether
+// this call created it.
+func (s *Sessions) CreateCold(ctx context.Context, ns, record, claim, why string) (bool, error) {
+	cm := s.newSessionCM(ns, record, claim)
 	cm.Data["state"], cm.Data["reason"], cm.Data["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), cm.Data["createdAt"]
-	created, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
+	_, err := s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
 	if apierrors.IsAlreadyExists(err) {
-		return false, "", nil
+		return false, nil
 	}
-	if err != nil {
-		return false, "", err
-	}
-	return true, created.ResourceVersion, nil
-}
-
-// DeleteIfUnchanged deletes namespace ns's session when it is still at
-// resource version rv: a session written since (a capture's Reset, an
-// admission's claim) is left as it is. Gone or changed is no error.
-func (s *Sessions) DeleteIfUnchanged(ctx context.Context, ns, rv string) error {
-	err := s.Client.CoreV1().ConfigMaps(s.Namespace).Delete(ctx, SessionName(ns),
-		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
-	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
-		return nil
-	}
-	return err
+	return err == nil, err
 }
 
 // FlipColdIfExpired ends namespace ns's session as cold when, as it is at
-// the write, it is record's, created no earlier than since, pending or
+// the write, it is of record's claim claim, pending or
 // restoring, and past its wait (ExpiredWhy). It returns why it flipped it,
 // "" when it did not: a decision taken on an earlier read is fenced on the
 // session as it is now (a driver that renewed it, or began its restore,
 // keeps it).
-func (s *Sessions) FlipColdIfExpired(ctx context.Context, ns, record string, since time.Time) (string, error) {
+func (s *Sessions) FlipColdIfExpired(ctx context.Context, ns, record, claim string) (string, error) {
 	why := ""
 	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		why = ""
 		sess, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
-		if err != nil || sess.Record != record || sess.CreatedAt.Before(since) {
+		if err != nil || sess.Record != record || claim == "" || sess.Claim != claim {
 			return false, nil
 		}
 		if why = s.ExpiredWhy(sess); why == "" {

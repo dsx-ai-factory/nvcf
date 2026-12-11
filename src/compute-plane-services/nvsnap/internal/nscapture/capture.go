@@ -71,33 +71,35 @@ type CaptureEngine interface {
 	// that carries it: the namespace is decided.
 	ReleaseWorkers(ctx context.Context, ns string) error
 	// ClaimRecord claims record key for this capture; false when another
-	// capture holds it. started identifies the claim.
-	ClaimRecord(ctx context.Context, key string, plan *Plan) (claimed bool, started string, err error)
+	// capture holds it. claim is the claim's ID: unique to this claim of
+	// the record, whoever claims it again and however soon.
+	ClaimRecord(ctx context.Context, key string, plan *Plan) (claimed bool, claim string, err error)
 	// Checkpoint dumps every member as one group, every member's
 	// connections to addresses outside plan.Addrs closed after the hold;
 	// stopped reports a failed checkpoint that got as far as stopping
 	// the namespace.
 	Checkpoint(ctx context.Context, plan *Plan) (results []MemberResult, stopped bool, err error)
-	// CommitRecord writes rec over record key, claimed at started; false
+	// CommitRecord writes rec over record key, of claim claim; false
 	// when another capture took it over.
-	CommitRecord(ctx context.Context, key, started string, rec Record, failure *Refusal) (bool, error)
+	CommitRecord(ctx context.Context, key, claim string, rec Record, failure *Refusal) (bool, error)
 	// RecordRefusal records a structural refusal under sticky.
 	RecordRefusal(ctx context.Context, key, sticky string, r *Refusal) error
 	// ServiceAddrs are the members' single-backend Service addresses,
 	// read while they serve.
 	ServiceAddrs(ctx context.Context, plan *Plan) string
-	// ResetSession opens namespace ns's restore session for record key.
-	ResetSession(ctx context.Context, ns, key string) error
+	// ResetSession opens namespace ns's restore session for record key's
+	// claim claim: only that claim's verification reads it as its own.
+	ResetSession(ctx context.Context, ns, key, claim string) error
 	// DeleteMembers deletes the members' pods, each bound to its UID,
 	// first recording the deletion d on their namespace's session
 	// (Sessions.MembersDeleted).
 	DeleteMembers(ctx context.Context, d Deletion, pods []*corev1.Pod)
-	// EndCapture ends record key, claimed at started, restore-failed with
+	// EndCapture ends record key, of claim claim, restore-failed with
 	// why when it is still this capture's and capturing or verifying: no
 	// restore will verify it, and a verifying record with no session
 	// would block the configuration's later captures. It is captured
 	// again within its attempts. A failure is logged.
-	EndCapture(ctx context.Context, key, started, why string)
+	EndCapture(ctx context.Context, key, claim, why string)
 	// ReleaseEdge lets the edge pods serve; never one marked as being
 	// captured (MarkCapturing), read fresh: its capture unmarks it first.
 	ReleaseEdge(ctx context.Context, edge []*corev1.Pod, reason, message string)
@@ -504,7 +506,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		return c.with(res, c.refuseOrWait(ctx, key, plan.Edge, r, warmAt))
 	}
-	claimed, started, err := c.Engine.ClaimRecord(ctx, key, plan)
+	claimed, claim, err := c.Engine.ClaimRecord(ctx, key, plan)
 	if err != nil {
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		res.Outcome, res.Detail = CaptureWait, "cannot claim the record: "+err.Error()
@@ -529,7 +531,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		// failed capture: committed over the claim with the refusal
 		// (the engine keys it sticky and gives the attempt back), so the
 		// configuration's later instances are neither held nor frozen.
-		_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, q)
+		_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, claim, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, q)
 		c.Engine.UnmarkCapturing(context.WithoutCancel(ctx), plan.Edge)
 		c.Engine.ReleaseEdge(ctx, plan.Edge, "NotCaptured", q.Error())
 		res.Outcome, res.Refusal, res.Detail = CaptureRefused, q, q.Error()
@@ -550,7 +552,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 	}
 	if f != nil {
 		if f.Reason == ReasonCaptureFailed {
-			_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, f)
+			_, _ = c.Engine.CommitRecord(context.WithoutCancel(ctx), key, claim, Record{Key: key, State: StateFailed, Scope: plan.Scope, Slots: plan.Slots()}, f)
 		}
 		// Otherwise (member-changed) nothing is committed: the record is
 		// left capturing, and a later attempt takes it over once its
@@ -629,7 +631,7 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		failure = refuse(ReasonCaptureFailed, "captured, no restore offered: %s", why)
 		rec.State, rec.SourceNamespace = StateFailed, ""
 	}
-	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, started, rec, failure)
+	written, err := c.Engine.CommitRecord(context.WithoutCancel(ctx), key, claim, rec, failure)
 	var notRestored string
 	// endRecord: the record may stand verifying (a commit that failed
 	// after its write landed, or one with no session), which nothing
@@ -644,13 +646,13 @@ func (c *Capturer) decide(ctx context.Context, ns string, nsLabels map[string]st
 		notRestored = failure.Error()
 	default:
 		// Before the delete: the replacements are admitted against it.
-		if err := c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key); err != nil {
+		if err := c.Engine.ResetSession(context.WithoutCancel(ctx), ns, key, claim); err != nil {
 			notRestored, endRecord = "the capture could not open the restore session: "+err.Error(), true
 		}
 	}
 	if notRestored != "" {
 		if endRecord {
-			c.Engine.EndCapture(context.WithoutCancel(ctx), key, started, notRestored)
+			c.Engine.EndCapture(context.WithoutCancel(ctx), key, claim, notRestored)
 		}
 		return c.captureNotRestored(ctx, res, plan, notRestored)
 	}

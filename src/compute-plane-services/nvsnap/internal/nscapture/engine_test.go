@@ -309,7 +309,7 @@ func (e *fakeEngine) RecordRefusal(_ context.Context, _, _ string, r *Refusal) e
 
 func (e *fakeEngine) ServiceAddrs(context.Context, *Plan) string { return "" }
 
-func (e *fakeEngine) ResetSession(ctx context.Context, ns, key string) error {
+func (e *fakeEngine) ResetSession(ctx context.Context, ns, key, claim string) error {
 	e.resets = append(e.resets, ns)
 	if e.resetErr != nil {
 		return e.resetErr
@@ -317,7 +317,7 @@ func (e *fakeEngine) ResetSession(ctx context.Context, ns, key string) error {
 	if e.sessions == nil {
 		return nil
 	}
-	return e.sessions.Reset(ctx, ns, key)
+	return e.sessions.Reset(ctx, ns, key, claim)
 }
 
 // DeleteMembers deletes the pods; a test recreates them as their

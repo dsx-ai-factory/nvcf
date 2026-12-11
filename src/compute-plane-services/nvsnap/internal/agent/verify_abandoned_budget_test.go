@@ -59,12 +59,18 @@ func (b *abandonBed) namespace(t *testing.T, name string, created time.Time) {
 	}
 }
 
+// bedClaim is the claim ID record gives a v2 record that names none.
+const bedClaim = "claim-1"
+
 // record writes record key: a v2 one when v2, else v1.
 func (b *abandonBed) record(t *testing.T, key string, v2 bool, d map[string]string) {
 	t.Helper()
 	d["size"], d["node.0"], d["checkpoint.0"] = "1", "n0", "ck-0"
 	if v2 {
 		d[nscapture.SchemaVersionKey], d["slot.0"] = nscapture.SchemaVersion, "apps/StatefulSet/engine/"+nscapture.FingerprintRule+"-fp/0"
+		if _, ok := d[nsClaimKey]; !ok {
+			d[nsClaimKey] = bedClaim
+		}
 	}
 	cms := b.c.a.kubeClient.CoreV1().ConfigMaps(b.c.a.criuFailedNamespace())
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(key),
@@ -231,7 +237,7 @@ func TestAbandonedVerify_RealFailureStillCounts(t *testing.T) {
 	b.namespace(t, "sr-c", time.Now().Add(-time.Hour))
 	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-c",
 		"captures": strconv.Itoa(criuGroupMaxCaptures), "startedAt": rfc(time.Now().Add(-time.Minute))})
-	if err := b.n.sessions.Reset(ctx, "sr-c", key); err != nil {
+	if err := b.n.sessions.Reset(ctx, "sr-c", key, bedClaim); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.n.sessions.FlipCold(ctx, "sr-c", "the restored engine never served"); err != nil {
@@ -406,7 +412,7 @@ func TestAbandonedVerify_V2CommitKeepsTheAbandonedCount(t *testing.T) {
 	}
 	// The third capture's verify restore ends cold: a real failure.
 	capture("sr-f")
-	if err := b.n.sessions.Reset(ctx, "sr-f", key); err != nil {
+	if err := b.n.sessions.Reset(ctx, "sr-f", key, b.get(t, key)[nsClaimKey]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.n.sessions.FlipCold(ctx, "sr-f", "the restored engine never served"); err != nil {
@@ -1125,7 +1131,7 @@ func TestNSClaimRecordEndsAClaimItCannotMark(t *testing.T) {
 				return true, nil, err
 			}
 			cm := obj.(*corev1.ConfigMap).DeepCopy()
-			cm.Data["startedAt"] = "2000-01-01T00:00:00Z" // another capture's claim
+			cm.Data[nsClaimKey] = "another-claim" // another capture's claim
 			return true, cm, nil
 		})
 		if ok, _, err := b.e.ClaimRecord(ctx, key, plan(b)); ok || err != nil {
@@ -1192,14 +1198,14 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 		{"session reset and end both failed", old, func(b *abandonBed, key string) {
 			b.n.sessions.Now = func() time.Time { return old.Add(-time.Hour) } // an older capture's session
 			defer func() { b.n.sessions.Now = nil }()
-			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key, "claim-0"); err != nil {
 				panic(err)
 			}
 		}, "", criuGroupStateRestoreFailed},
 		{"an older capture's cold session", old, func(b *abandonBed, key string) {
 			b.n.sessions.Now = func() time.Time { return old.Add(-time.Hour) }
 			defer func() { b.n.sessions.Now = nil }()
-			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key, "claim-0"); err != nil {
 				panic(err)
 			}
 			if ok, err := b.n.sessions.FlipCold(context.Background(), "sr-a", "an older capture's restore ended cold"); !ok || err != nil {
@@ -1208,7 +1214,7 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 		}, "", criuGroupStateRestoreFailed},
 		{"restored pods unrecorded and end failed", old, func(b *abandonBed, key string) {
 			ctx := context.Background()
-			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
 				panic(err)
 			}
 			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestored); !ok || err != nil {
@@ -1216,13 +1222,13 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 			}
 		}, "", criuGroupStateRestoreFailed},
 		{"session of this capture still pending", old, func(b *abandonBed, key string) {
-			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key, bedClaim); err != nil {
 				panic(err)
 			}
 		}, "", criuGroupStateVerifying},
 		{"restored with its pods recorded", old, func(b *abandonBed, key string) {
 			ctx := context.Background()
-			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
 				panic(err)
 			}
 			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestored); !ok || err != nil {
@@ -1234,7 +1240,7 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 			// members were deleted: they run on, nothing is admitted.
 			b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
 			defer func() { b.n.sessions.Now = nil }()
-			if err := b.n.sessions.Reset(context.Background(), "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(context.Background(), "sr-a", key, bedClaim); err != nil {
 				panic(err)
 			}
 		}, "", criuGroupStateRestoreFailed},
@@ -1244,7 +1250,7 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 			ctx := context.Background()
 			b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
 			defer func() { b.n.sessions.Now = nil }()
-			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
 				panic(err)
 			}
 			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestoring); !ok || err != nil {
@@ -1253,7 +1259,7 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 		}, "", criuGroupStateRestoreFailed},
 		{"restoring session of this capture within its bound", old, func(b *abandonBed, key string) {
 			ctx := context.Background()
-			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
 				panic(err)
 			}
 			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestoring); !ok || err != nil {
@@ -1350,7 +1356,7 @@ func TestOrphanedVerifyExpiryIsFencedOnTheSessionAtTheWrite(t *testing.T) {
 			// Idle past RestoreWait, within RestoreLimit: expired only by
 			// its idleness, which a renewal lifts.
 			b.n.sessions.Now = func() time.Time { return now.Add(-20 * time.Minute) }
-			if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+			if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
 				t.Fatal(err)
 			}
 			b.n.sessions.Now = nil
@@ -1410,7 +1416,7 @@ func TestOrphanedVerifyColdSessionIsResolvedByTheNextSweep(t *testing.T) {
 	b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
 		"startedAt": old.UTC().Format(time.RFC3339)})
 	b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
-	if err := b.n.sessions.Reset(ctx, "sr-a", key); err != nil {
+	if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
 		t.Fatal(err)
 	}
 	b.n.sessions.Now = nil
@@ -1477,89 +1483,92 @@ func TestOrphanedVerifyWithNoSessionIsFencedOnTheSessionAtTheWrite(t *testing.T)
 	}
 }
 
-// The sweep finds no session for an orphaned verification and opens one
-// cold for it; in between, the record ended by another path and a newer
-// capture of the configuration claimed and committed it (verifying, its
-// session not reset yet). The cold session, created after the newer claim,
-// reads as that capture's own (coldVerifyFailed): it must neither fail the
-// newer verification nor be left for a later sweep to fail it with. The
-// sweep reads the record again after the session's creation and, on
-// another claim, takes the session back, unless the newer capture reset
-// it first: the delete carries the cold session's resource version, which
-// the fake client here enforces as the API server does, so the reset
-// session survives (an unconditional delete fails the "reset" case).
-func TestOrphanedVerifyWithNoSessionLeavesANewerClaimOfTheRecordAlone(t *testing.T) {
-	for _, reset := range []bool{false, true} {
-		now := time.Now()
-		b := newAbandonBed(t, "GB300-orphan-404-reclaim")
-		ctx := context.Background()
-		key := b.key()
-		b.namespace(t, "sr-a", now.Add(-3*time.Hour))
-		b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
-			"startedAt": now.Add(-2 * time.Hour).UTC().Format(time.RFC3339)})
-		newer := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
-		kc := b.c.a.kubeClient.(*fake.Clientset)
-		gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
-		reclaimed, deleted := false, false
-		kc.PrependReactor("create", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
-			cm := a.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
-			if reclaimed || cm.Name != nscapture.SessionName("sr-a") || cm.Data["state"] != nscapture.SessionCold {
-				return false, nil, nil
-			}
-			reclaimed = true
-			obj, err := kc.Tracker().Get(gvr, b.c.a.criuFailedNamespace(), criuGroupConfigMapName(key))
-			if err != nil {
-				return true, nil, err
-			}
-			rec := obj.(*corev1.ConfigMap).DeepCopy()
-			rec.Data["startedAt"], rec.Data["captures"] = newer, "2"
-			if err := kc.Tracker().Update(gvr, rec, rec.Namespace); err != nil {
-				return true, nil, err
-			}
-			cm.ResourceVersion = "1"
-			return false, nil, nil // the cold session is created as asked
-		})
-		kc.PrependReactor("delete", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
-			del := a.(k8stesting.DeleteActionImpl)
-			if del.Name != nscapture.SessionName("sr-a") {
-				return false, nil, nil
-			}
-			deleted = true
-			obj, err := kc.Tracker().Get(gvr, del.Namespace, del.Name)
-			if err != nil {
-				return true, nil, err
-			}
-			cur := obj.(*corev1.ConfigMap).DeepCopy()
-			if reset {
-				// The newer capture's Reset lands first: pending again,
-				// for its claim.
-				cur.Data = map[string]string{"namespace": "sr-a", "record": key, "state": nscapture.SessionPending,
-					"createdAt": time.Now().UTC().Format(time.RFC3339Nano)}
-				cur.ResourceVersion = "2"
-				if err := kc.Tracker().Update(gvr, cur, cur.Namespace); err != nil {
+// TestSweepColdSessionOfAnOlderClaimNeverFailsANewerOne: the sweep finds a
+// verification with no session and opens one cold for it, but the record
+// was claimed again (and committed, verifying) between its read and that
+// create. The cold session, created after the newer claim started, read as
+// that claim's own: with the create's reply lost the sweep returned on the
+// error, and the next sweep failed the newer claim with it. A session is
+// tied to the claim it was opened for (Session.Claim): an older claim's
+// session never counts as a newer claim's, however the writes interleave,
+// and the newer capture's own Reset replaces it.
+func TestSweepColdSessionOfAnOlderClaimNeverFailsANewerOne(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		lostReply, reset bool
+	}{
+		{name: "create reply received"},
+		{name: "create reply lost", lostReply: true},
+		{name: "create reply received, newer capture resets", reset: true},
+		{name: "create reply lost, newer capture resets", lostReply: true, reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			b := newAbandonBed(t, "GB300-orphan-claim-gen")
+			ctx := context.Background()
+			key := b.key()
+			b.namespace(t, "sr-a", now.Add(-3*time.Hour))
+			b.record(t, key, true, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-a", "captures": "1",
+				"startedAt": now.Add(-2 * time.Hour).UTC().Format(time.RFC3339), nsClaimKey: "claim-old"})
+			newer := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+			kc := b.c.a.kubeClient.(*fake.Clientset)
+			gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+			reclaimed := false
+			kc.PrependReactor("create", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				cm := a.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+				if reclaimed || cm.Name != nscapture.SessionName("sr-a") || cm.Data["state"] != nscapture.SessionCold {
+					return false, nil, nil
+				}
+				reclaimed = true
+				// The record is claimed again (and verifying again) after
+				// the sweep's read, before its create lands.
+				obj, err := kc.Tracker().Get(gvr, b.c.a.criuFailedNamespace(), criuGroupConfigMapName(key))
+				if err != nil {
 					return true, nil, err
 				}
+				rec := obj.(*corev1.ConfigMap).DeepCopy()
+				rec.Data["startedAt"], rec.Data["captures"], rec.Data[nsClaimKey] = newer, "2", "claim-new"
+				if err := kc.Tracker().Update(gvr, rec, rec.Namespace); err != nil {
+					return true, nil, err
+				}
+				if !tc.lostReply {
+					return false, nil, nil
+				}
+				// The create commits; its reply is lost.
+				cm = cm.DeepCopy()
+				cm.Namespace = b.c.a.criuFailedNamespace()
+				if err := kc.Tracker().Create(gvr, cm, cm.Namespace); err != nil {
+					return true, nil, err
+				}
+				return true, nil, apierrors.NewTimeoutError("the create's reply was lost", 1)
+			})
+			b.c.resolveAbandonedVerifies(ctx, now)
+			if !reclaimed {
+				t.Fatal("the sweep never opened a cold session: the test proves nothing")
 			}
-			if p := del.DeleteOptions.Preconditions; p != nil && p.ResourceVersion != nil && *p.ResourceVersion != cur.ResourceVersion {
-				return true, nil, apierrors.NewConflict(gvr.GroupResource(), del.Name, fmt.Errorf("resource version %s, precondition %s", cur.ResourceVersion, *p.ResourceVersion))
+			if sess, err := b.n.sessions.Get(ctx, "sr-a"); err != nil || sess == nil || sess.Claim != "claim-old" {
+				t.Fatalf("the sweep's cold session is %+v (%v), want the older claim's", sess, err)
 			}
-			return false, nil, nil
+			if tc.reset {
+				if err := b.n.sessions.Reset(ctx, "sr-a", key, "claim-new"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < 3; i++ {
+				b.c.resolveAbandonedVerifies(ctx, now)
+			}
+			if d := b.get(t, key); d["state"] != criuGroupStateVerifying || d[nsClaimKey] != "claim-new" {
+				t.Fatalf("the newer claim's verification was failed by the older claim's cold session: %v", d)
+			}
+			sess, err := b.n.sessions.Get(ctx, "sr-a")
+			switch {
+			case err != nil:
+				t.Fatal(err)
+			case tc.reset && (sess == nil || sess.State != nscapture.SessionPending || sess.Claim != "claim-new"):
+				t.Fatalf("the newer capture's reset session is %+v", sess)
+			case sess != nil && sess.State == nscapture.SessionCold && sess.Claim == "claim-new":
+				t.Fatalf("a cold session of the newer claim was made from the older claim's: %+v", sess)
+			}
 		})
-		b.c.resolveAbandonedVerifies(ctx, now)
-		if !reclaimed || !deleted {
-			t.Fatalf("reset=%v: the sweep opened a cold session %v, took it back %v: the test proves nothing", reset, reclaimed, deleted)
-		}
-		if d := b.get(t, key); d["state"] != criuGroupStateVerifying || d["startedAt"] != newer {
-			t.Fatalf("reset=%v: the newer capture's verification was failed by the sweep's cold session: %v", reset, d)
-		}
-		sess, err := b.n.sessions.Get(ctx, "sr-a")
-		switch {
-		case err != nil:
-			t.Fatal(err)
-		case reset && (sess == nil || sess.State != nscapture.SessionPending):
-			t.Fatalf("the newer capture's reset session is %+v; the sweep's take-back removed it", sess)
-		case !reset && sess != nil:
-			t.Fatalf("the sweep left its cold session %+v for the newer capture's key; a later sweep fails that capture with it", sess)
-		}
 	}
 }

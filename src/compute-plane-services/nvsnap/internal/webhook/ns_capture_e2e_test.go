@@ -79,8 +79,8 @@ func (e *e2eEngine) RecordRefusal(context.Context, string, string, *nscapture.Re
 	return nil
 }
 func (e *e2eEngine) ServiceAddrs(context.Context, *nscapture.Plan) string { return "" }
-func (e *e2eEngine) ResetSession(ctx context.Context, ns, key string) error {
-	return e.b.m.NamespaceCapture.Sessions.Reset(ctx, ns, key)
+func (e *e2eEngine) ResetSession(ctx context.Context, ns, key, claim string) error {
+	return e.b.m.NamespaceCapture.Sessions.Reset(ctx, ns, key, claim)
 }
 func (e *e2eEngine) DeleteMembers(ctx context.Context, d nscapture.Deletion, pods []*corev1.Pod) {
 	if len(pods) > 0 {
