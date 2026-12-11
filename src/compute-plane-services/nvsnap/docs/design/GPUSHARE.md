@@ -587,9 +587,13 @@ files are counted in that message, but alone they refuse nothing (UCX's IB
 transport keeps one). Namespace capture reads that refusal as a property
 of the workload (NAMESPACE-CAPTURE-V2.md, "Refusals at the quiesce").
 When NCCL opens or closes a device while `quiesce` scans the process's
-files, every file is counted, NCCL's too, and `quiesce` answers `err busy
-(NCCL RDMA files changed during the scan)` instead (the tool tries again;
-the agent reads it as transient).
+files, `quiesce` scans again, up to eight times (`RDMA_SCAN_TRIES`); a
+scan during which NCCL's list held still is read as usual. Only when NCCL's
+list changed during all eight does `quiesce` count every file, NCCL's too,
+and answer `err busy (NCCL RDMA files changed during the scan)` rather
+than the RDMA refusal. Namespace capture reads that reply as a failed
+capture, never a refusal, and the same bundle captures the configuration
+again while attempts remain (`scanChurn` on the record).
 
 NCCL GIN, RMA and net plugins (`docker/agent/gpushare/nvsnap_rdma_users.c`)
 are refused at the start of `quiesce`, before any gate closes, so the

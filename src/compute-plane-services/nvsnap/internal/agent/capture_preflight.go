@@ -477,35 +477,47 @@ const ucxLibPrefix = "libucp"
 // it releases UCX: a file's symbols do not change.
 var shimUCXCache sync.Map
 
-// shimReleasesUCX reports whether the shim file at path exports UCX's
-// calls (ucp_init_version, ucp_worker_create): one that does stands
-// between the app and its UCX, and its quiesce releases UCX's RDMA. A
+// shimReleasesUCX reports whether the open shim file f exports UCX's calls
+// (ucp_init_version, ucp_worker_create): one that does stands between the
+// app and its UCX, and its quiesce releases UCX's RDMA. The symbols are
+// read from f itself, the file openMappedShim matched to the mapping. A
 // variable for tests.
-var shimReleasesUCX = func(path string) bool {
-	st, err := os.Stat(path)
+var shimReleasesUCX = func(f *os.File) bool {
+	st, err := f.Stat()
 	if err != nil {
 		return false
 	}
-	key := path
+	key := ""
 	if s, ok := st.Sys().(*syscall.Stat_t); ok {
 		key = fmt.Sprintf("%d:%d:%d:%d", s.Dev, s.Ino, st.Size(), st.ModTime().UnixNano())
+		if v, ok := shimUCXCache.Load(key); ok {
+			return v.(bool)
+		}
 	}
-	if v, ok := shimUCXCache.Load(key); ok {
-		return v.(bool)
+	ok := readerExports(f, "ucp_init_version", "ucp_worker_create")
+	if key != "" {
+		shimUCXCache.Store(key, ok)
 	}
-	ok := elfExports(path, "ucp_init_version", "ucp_worker_create")
-	shimUCXCache.Store(key, ok)
 	return ok
 }
 
 // elfExports reports whether the ELF file at path defines every one of
 // syms in its dynamic symbol table.
 func elfExports(path string, syms ...string) bool {
-	f, err := elf.Open(path)
+	f, err := os.Open(path) //nolint:gosec // a library the agent inspects, never runs
 	if err != nil {
 		return false
 	}
 	defer func() { _ = f.Close() }()
+	return readerExports(f, syms...)
+}
+
+// readerExports is elfExports of an ELF file open as r.
+func readerExports(r io.ReaderAt, syms ...string) bool {
+	f, err := elf.NewFile(r)
+	if err != nil {
+		return false
+	}
 	dyn, err := f.DynamicSymbols()
 	if err != nil {
 		return false
@@ -522,26 +534,64 @@ func elfExports(path string, syms ...string) bool {
 	return len(want) == 0
 }
 
-// mappedShimFile is the file the process pid has mapped as the shim, as
-// the agent can open it: the mapping itself (map_files, the file the
-// process loaded even when replaced since), else its path in the
-// process's root. "" when the process does not map the shim.
-func mappedShimFile(procBase string, pid int) string {
+// openMappedShim opens the file process pid has mapped as the shim: the
+// mapping itself (map_files, the file the process loaded even when
+// replaced since), else its path in the process's root. Either is used
+// only when it is the mapped file, its device and inode those maps shows:
+// a shim replaced at the path since the process loaded it is another
+// file, whose exports say nothing of what the process runs. nil when the
+// process does not map the shim, or no file can be told to be the one it
+// maps.
+func openMappedShim(procBase string, pid int) *os.File {
 	b, err := os.ReadFile(filepath.Join(procBase, strconv.Itoa(pid), "maps"))
 	if err != nil {
-		return ""
+		return nil
 	}
 	for _, line := range strings.Split(string(b), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 6 || filepath.Base(f[5]) != gpushareLibName {
 			continue
 		}
-		if p := filepath.Join(procBase, strconv.Itoa(pid), "map_files", f[0]); fileExists(p) {
-			return p
+		for _, p := range []string{
+			filepath.Join(procBase, strconv.Itoa(pid), "map_files", f[0]),
+			filepath.Join(procBase, strconv.Itoa(pid), "root", strings.TrimPrefix(f[5], "/")),
+		} {
+			fh, err := os.Open(p) //nolint:gosec // the process's own mapping, read, never run
+			if err != nil {
+				continue
+			}
+			if isMappedFile(fh, f[3], f[4]) {
+				return fh
+			}
+			_ = fh.Close()
 		}
-		return filepath.Join(procBase, strconv.Itoa(pid), "root", strings.TrimPrefix(f[5], "/"))
+		return nil
 	}
-	return ""
+	return nil
+}
+
+// isMappedFile reports whether open file fh is the file a maps line names
+// by device dev ("major:minor", hex) and inode ino.
+func isMappedFile(fh *os.File, dev, ino string) bool {
+	var st unix.Stat_t
+	if err := unix.Fstat(int(fh.Fd()), &st); err != nil {
+		return false
+	}
+	majS, minS, ok := strings.Cut(dev, ":")
+	if !ok {
+		return false
+	}
+	maj, err1 := strconv.ParseUint(majS, 16, 32)
+	minor, err2 := strconv.ParseUint(minS, 16, 32)
+	n, err3 := strconv.ParseUint(ino, 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return false
+	}
+	d := uint64(st.Dev) //nolint:unconvert // Dev's type differs by arch
+	if uint64(unix.Major(d)) != maj || uint64(unix.Minor(d)) != minor {
+		return false
+	}
+	return uint64(st.Ino) == n //nolint:unconvert // Ino's type differs by arch
 }
 
 // mapsUCX reports whether process pid has UCX's protocol library loaded.
@@ -574,8 +624,11 @@ func ucxReleasable(procBase string, sessionHostPID int) map[int]bool {
 		if !shim || !gpu || !mapsUCX(procBase, pid) {
 			continue
 		}
-		if lib := mappedShimFile(procBase, pid); lib != "" && shimReleasesUCX(lib) {
-			out[pid] = true
+		if lib := openMappedShim(procBase, pid); lib != nil {
+			if shimReleasesUCX(lib) {
+				out[pid] = true
+			}
+			_ = lib.Close()
 		}
 	}
 	return out

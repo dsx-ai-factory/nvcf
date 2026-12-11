@@ -253,8 +253,8 @@ func TestSessionConcurrentAdmissions(t *testing.T) {
 			t.Fatalf("slot %d admitted %d times", s, n)
 		}
 	}
-	if restored > 2 {
-		t.Fatalf("%d restores for a pool of 2", restored)
+	if restored != 2 || len(got) != 2 {
+		t.Fatalf("%d restores into slots %v for a pool of 2: want both slots admitted, once each", restored, got)
 	}
 	// Six pods for a pool of two: the third flips the session cold.
 	if sess, _ := b.s.Get(ctx, "sr-new"); sess.State != SessionCold {
@@ -564,5 +564,108 @@ func TestAdmitSaysWhenTheCaptureIsOfAnOlderFingerprintRule(t *testing.T) {
 	p.Spec.Containers[0].Image = "registry.example/engine:9.9"
 	if a, _ := b.s.Admit(context.Background(), p, b.rec, nil); a.Restore || strings.Contains(a.Reason, "older") || !strings.Contains(a.Reason, "no slot") {
 		t.Fatalf("%+v", a)
+	}
+}
+
+// progressAtFlip makes the restore driver record progress on namespace
+// ns's session right after admission read it (Begin), before admission's
+// write: the get after that read lands the progress first.
+func progressAtFlip(b *sessionBed, ns string) {
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	gets := 0
+	b.kc.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() != SessionName(ns) {
+			return false, nil, nil
+		}
+		if gets++; gets != 2 {
+			return false, nil, nil
+		}
+		obj, err := b.kc.Tracker().Get(gvr, "nvsnap-system", SessionName(ns))
+		if err != nil {
+			return false, nil, nil
+		}
+		cm := obj.(*corev1.ConfigMap).DeepCopy()
+		cm.Data["progressAt"] = b.clock().UTC().Format(time.RFC3339Nano)
+		n, _ := strconv.Atoi(cm.ResourceVersion)
+		cm.ResourceVersion = strconv.Itoa(n + 1)
+		_ = b.kc.Tracker().Update(gvr, cm, "nvsnap-system")
+		return false, nil, nil
+	})
+}
+
+// Admission that read a session past its idle wait does not end it once
+// its driver has recorded progress since: the expiry is decided again on
+// the session as written. The absolute limit still ends it, however it
+// advances.
+func TestAdmitRechecksIdleExpiryAtTheFlip(t *testing.T) {
+	ctx := context.Background()
+	pods := shapes[0].pods("sr-new", "9")
+
+	b := newSessionBed(t, shapes[0])
+	if a, _ := b.s.Admit(ctx, submitted(pods[0], "sr-late"), b.rec, nil); !a.Restore {
+		t.Fatal(a.Reason)
+	}
+	b.advance(b.s.Config.RestoreWait + time.Second)
+	progressAtFlip(b, "sr-late")
+	a, err := b.s.Admit(ctx, submitted(pods[1], "sr-late"), b.rec, nil)
+	if sess, _ := b.s.Get(ctx, "sr-late"); sess.State != SessionPending {
+		t.Fatalf("a session that advanced after admission read it was ended: %s (%s)", sess.State, sess.Reason)
+	}
+	if err != nil || !a.Restore {
+		t.Fatalf("the pod of a session that advanced was not admitted: %+v %v", a, err)
+	}
+
+	// The control: past RestoreLimit, progress does not keep it.
+	b = newSessionBed(t, shapes[0])
+	if a, _ := b.s.Admit(ctx, submitted(pods[0], "sr-limit"), b.rec, nil); !a.Restore {
+		t.Fatal(a.Reason)
+	}
+	b.advance(b.s.Config.RestoreLimit() + time.Second)
+	progressAtFlip(b, "sr-limit")
+	if a, _ := b.s.Admit(ctx, submitted(pods[1], "sr-limit"), b.rec, nil); a.Restore {
+		t.Fatal("a session past its absolute limit admitted a pod")
+	}
+	if sess, _ := b.s.Get(ctx, "sr-limit"); sess.State != SessionCold {
+		t.Fatalf("a session past its absolute limit is %s", sess.State)
+	}
+}
+
+// A StatefulSet placeholder that starts terminating seconds after its
+// admission is replaced by a pod of the same name, for the same slot: the
+// replacement takes its predecessor's reservation rather than ending the
+// whole session cold as if the namespace ran too many pods (a pod's name
+// is free again only once its predecessor is gone). A different pod is
+// still kept out by the reservation while its TTL runs.
+func TestSessionReplacementTakesItsPredecessorsReservation(t *testing.T) {
+	ctx := context.Background()
+	b := newSessionBed(t, shapes[0])
+	w0 := shapes[0].pods("sr-new", "9")[0]
+	a1, err := b.s.Admit(ctx, submitted(w0, "sr-new"), b.rec, nil)
+	if err != nil || !a1.Restore {
+		t.Fatalf("first: %+v %v", a1, err)
+	}
+	gone := admitted(submitted(w0, "sr-new"), b.rec.Key, a1.Slot, w0.Name)
+	gone.DeletionTimestamp = &metav1.Time{Time: b.clock()}
+	b.advance(10 * time.Second)
+
+	// Another pod for the same slot (no name yet): the reservation holds.
+	other := submitted(w0, "sr-new")
+	other.Name = "worker-0-dup"
+	if a, _ := b.s.Admit(ctx, other, b.rec, []corev1.Pod{gone}); a.Restore {
+		t.Fatalf("another pod took a reserved slot: %+v", a)
+	}
+
+	b = newSessionBed(t, shapes[0])
+	a1, err = b.s.Admit(ctx, submitted(w0, "sr-new"), b.rec, nil)
+	if err != nil || !a1.Restore {
+		t.Fatalf("first: %+v %v", a1, err)
+	}
+	b.advance(10 * time.Second)
+	a2, err := b.s.Admit(ctx, submitted(w0, "sr-new"), b.rec, []corev1.Pod{gone})
+	if err != nil || !a2.Restore || a2.Slot != a1.Slot {
+		t.Fatalf("the replacement of a terminating placeholder: %+v %v, want slot %d", a2, err, a1.Slot)
+	}
+	if sess, _ := b.s.Get(ctx, "sr-new"); sess.State != SessionPending {
+		t.Fatalf("session %s (%s), want pending", sess.State, sess.Reason)
 	}
 }

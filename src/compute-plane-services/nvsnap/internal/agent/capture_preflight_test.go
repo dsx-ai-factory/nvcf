@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -502,7 +503,7 @@ func ucxShim(t *testing.T, base string, pid int, exports bool) {
 		t.Fatal(err)
 	}
 	old := shimReleasesUCX
-	shimReleasesUCX = func(p string) bool { b, _ := os.ReadFile(p); return string(b) == "ucx" }
+	shimReleasesUCX = func(f *os.File) bool { b, _ := io.ReadAll(f); return string(b) == "ucx" }
 	t.Cleanup(func() { shimReleasesUCX = old })
 }
 
@@ -539,6 +540,7 @@ func TestReleaseFindings_ShimReleasesUCX(t *testing.T) {
 			fakeGPUProc(t, base, 5100, 2, 5000, maps, nil)
 			for _, pid := range []int{5000, 5100} {
 				ucxShim(t, base, pid, tc.exports)
+				setMapsIdentity(t, base, pid, testShim)
 			}
 			rdma := rdmaFindings(base, "w", "engine", map[int][]string{tc.rdmaPID: {"/dev/infiniband/uverbs4", "/dev/infiniband/uverbs5"}})
 			// The cluster leaves nixl-pause off; the pod asked for it.
@@ -572,7 +574,13 @@ func TestElfExports(t *testing.T) {
 	base := t.TempDir()
 	fakeGPUProc(t, base, 5100, 2, 5000, []string{testShim}, nil)
 	ucxShim(t, base, 5100, true)
-	lib := mappedShimFile(base, 5100)
+	setMapsIdentity(t, base, 5100, testShim)
+	fh := openMappedShim(base, 5100)
+	if fh == nil {
+		t.Fatal("the mapped shim was not found")
+	}
+	lib := fh.Name()
+	_ = fh.Close()
 	if !elfExports(lib, "ucp_init_version", "ucp_worker_create") {
 		t.Errorf("%s: UCX's calls not found", lib)
 	}
@@ -590,7 +598,64 @@ func TestElfExports(t *testing.T) {
 	if elfExports(imp, "ucp_init_version") {
 		t.Error("an imported call counted as exported")
 	}
-	if elfExports(filepath.Join(base, "missing.so"), "ucp_init_version") || mappedShimFile(base, 4242) != "" {
+	if elfExports(filepath.Join(base, "missing.so"), "ucp_init_version") || openMappedShim(base, 4242) != nil {
 		t.Error("a missing file or process exports something")
+	}
+}
+
+// setMapsIdentity writes, on process pid's maps line for path, the device
+// and inode of path's file in the process's root, as the kernel shows the
+// mapped file's.
+func setMapsIdentity(t *testing.T, base string, pid int, path string) {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Stat(filepath.Join(base, fmt.Sprint(pid), "root", strings.TrimPrefix(path, "/")), &st); err != nil {
+		t.Fatal(err)
+	}
+	mp := filepath.Join(base, fmt.Sprint(pid), "maps")
+	b, err := os.ReadFile(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(b), "\n")
+	for i, l := range lines {
+		f := strings.Fields(l)
+		if len(f) >= 6 && f[5] == path {
+			f[3], f[4] = fmt.Sprintf("%02x:%02x", unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev))), fmt.Sprint(st.Ino) //nolint:unconvert // Dev's type differs by arch
+			lines[i] = strings.Join(f, " ")
+		}
+	}
+	if err := os.WriteFile(mp, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Without map_files, the shim's path in the process's root stands for the
+// mapping only when it is the same file (device and inode, as maps shows
+// them). A shim replaced since the process loaded it (another inode at
+// the path) does not downgrade the process's RDMA: it may not be what the
+// process runs. The control: the same file releases it.
+func TestReleaseFindings_ReplacedShimKeepsTheRDMABlock(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("no C compiler")
+	}
+	for _, same := range []bool{true, false} {
+		t.Run(fmt.Sprintf("same-file=%v", same), func(t *testing.T) {
+			base := t.TempDir()
+			fakeGPUProc(t, base, 5000, 1, 5000, []string{testShim}, nil)
+			fakeGPUProc(t, base, 5100, 2, 5000, []string{testShim, "/dev/nvidia1", "/usr/lib/libucp.so.0"}, nil)
+			for _, pid := range []int{5000, 5100} {
+				ucxShim(t, base, pid, true)
+			}
+			if same {
+				setMapsIdentity(t, base, 5100, testShim)
+			}
+			rdma := rdmaFindings(base, "w", "engine", map[int][]string{5100: {"/dev/infiniband/uverbs4"}})
+			a := &Agent{config: Config{Webhook: WebhookConfig{NIXLPause: false}}, kubeClient: fake.NewSimpleClientset(nixlPod(true, true))}
+			fs := a.releaseFindings(context.Background(), rdma, ucxToolText, base, 5000, "ns", "w", "engine")
+			if got := preflightBlocked(fs, "rdma"); got == same {
+				t.Fatalf("same file %v: rdma blocks %v: %+v", same, got, fs)
+			}
+		})
 	}
 }

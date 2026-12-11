@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -164,5 +165,35 @@ func TestNSNamedQuiesceRefusalIsStickyAtOnce(t *testing.T) {
 	}
 	if d := b.data(); d[nsRefusalClassKey] != string(nscapture.Structural) {
 		t.Fatalf("a named refusal is not recorded: %v", d)
+	}
+}
+
+// scanChurnMemberError is a GPU member's failure whose quiesce found
+// NCCL's list of its RDMA files changing through every scan: busy, a
+// moment's, not what the process holds.
+const scanChurnMemberError = "gpushare suspend: nvsnap-gpu-suspend suspend: exit status 1: " +
+	"pid=1 quiesce: err busy (NCCL RDMA files changed during the scan) | pid=1 resume: ok resumed"
+
+// A quiesce busy because NCCL's RDMA files changed through every scan is a
+// failed capture that the same bundle tries again, within the attempts:
+// never a refusal of the configuration, however often it repeats, and
+// never past criuGroupMaxCaptures.
+func TestNSScanChurnIsRetriedUnderTheSameBundle(t *testing.T) {
+	b := newNSAttemptBed(t, scanChurnMemberError)
+	bundle := b.a.currentBundle()
+	for i := 1; i <= criuGroupMaxCaptures; i++ {
+		_, err := b.attempt()
+		var r *nscapture.Refusal
+		if errors.As(err, &r) && r.Class() == nscapture.Structural {
+			t.Fatalf("attempt %d: scan churn was classed structural: %v", i, err)
+		}
+		d := b.data()
+		if d[nsRefusalClassKey] != "" {
+			t.Fatalf("attempt %d: scan churn was recorded as the configuration's: %v", i, d)
+		}
+		want := i < criuGroupMaxCaptures
+		if got := criuGroupRecaptures(d, time.Now(), bundle); got != want {
+			t.Fatalf("attempt %d: same-bundle recapture %v, want %v: %v", i, got, want, d)
+		}
 	}
 }

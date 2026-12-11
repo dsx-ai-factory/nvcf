@@ -357,7 +357,7 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 		if !a.identityRecordVisible(target, cm.Data) {
 			return webhook.CRIUGroup{}, false
 		}
-		if a.criuRestorer().verifyEnded(ctx, cm.Data) {
+		if a.verifyNotAdmitted(ctx, target, cm.Data) {
 			return webhook.CRIUGroup{}, false
 		}
 		g, ok := parseCRIUGroup(target, cm.Data)
@@ -367,9 +367,7 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 		g.Slots = slots
 		return g, ok
 	}
-	if a.criuRestorer().verifyEnded(ctx, cm.Data) {
-		// Its verification ended with its namespace (verify_abandoned.go):
-		// a same-named namespace is another instance.
+	if a.verifyNotAdmitted(ctx, key, cm.Data) {
 		return webhook.CRIUGroup{}, false
 	}
 	g, ok := parseCRIUGroup(key, cm.Data)
@@ -377,6 +375,19 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 		a.recordNotUsed(key, cm.Data)
 	}
 	return g, ok
+}
+
+// verifyNotAdmitted reports a capture being verified that admission does
+// not restore from: its verification ended with its namespace
+// (verify_abandoned.go), so a same-named namespace is another instance,
+// or its namespace cannot be read, so that is not known.
+func (a *Agent) verifyNotAdmitted(ctx context.Context, key string, d map[string]string) bool {
+	ended, err := a.criuRestorer().verifyEndedForAdmission(ctx, d)
+	if err != nil {
+		a.log.WithError(err).WithFields(logrus.Fields{"criuGroup": key, "namespace": d["sourceNamespace"]}).
+			Warn("CRIU group restore: cannot read the namespace of the capture being verified; cold start")
+	}
+	return ended || err != nil
 }
 
 // recordNotUsed logs, once per record and reason, why a complete group
@@ -1381,6 +1392,12 @@ func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) b
 		if left && data[nsRacyRefusalKey] != "" {
 			return true
 		}
+		// A shim busy with NCCL's RDMA files changing through every scan
+		// (nsScanChurnKey): a moment's, tried again under the same
+		// bundle, within the attempts, and never a refusal.
+		if left && data[nsScanChurnKey] != "" {
+			return true
+		}
 		return left && data[groupAgentBundleKey] != bundle
 	case criuGroupStateRestoreFailed, criuGroupStateAbandoned:
 		return left
@@ -1446,11 +1463,29 @@ func (c *criuAutoRestorer) boundToEndedNamespace(ctx context.Context, d map[stri
 	// is no other build: it would read every record as another's.
 	cur, rec := c.a.currentBundle(), d[groupAgentBundleKey]
 	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateComplete || bound == "" ||
-		cur == "" || rec == "" || rec == cur || !captureBudgetLeft(d, true) {
+		cur == "" || rec == "" || rec == cur || !captureBudgetLeft(d, true) || slices.Contains(boundRecaptureBundles(d), cur) {
 		return false
 	}
 	started, _ := time.Parse(time.RFC3339, d["startedAt"])
 	return c.namespaceEnded(ctx, bound, started)
+}
+
+// boundRecapturesKey, in record data, lists the builds (bundles) that
+// captured the configuration again as a bound capture of an ended
+// namespace (boundToEndedNamespace): each does so once, so an A/B rollout
+// does not take the record back and forth.
+const boundRecapturesKey = "boundRecaptures"
+
+// boundRecapturesMax bounds boundRecapturesKey: the oldest go first.
+const boundRecapturesMax = 16
+
+// boundRecaptureBundles are the builds record data d lists as having
+// captured it again as a bound capture (boundRecapturesKey).
+func boundRecaptureBundles(d map[string]string) []string {
+	if d[boundRecapturesKey] == "" {
+		return nil
+	}
+	return strings.Split(d[boundRecapturesKey], ",")
 }
 
 // goneOrDeleting reports a namespace read as ns, err that does not exist
@@ -1511,6 +1546,7 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 		}
 	}
 	replace := false
+	boundRecapture := c.boundToEndedNamespace(ctx, prev.Data)
 	if !c.groupRecaptures(ctx, prev.Data) && !c.a.structuralRefusalLifted(key, prev.Data) {
 		for _, f := range replaceIf {
 			replace = replace || (replaceableRecord(prev.Data, time.Now()) && f(prev.Data))
@@ -1531,6 +1567,20 @@ func (c *criuAutoRestorer) claimGroupRecord(ctx context.Context, key string, drv
 	// tries the configuration once (refusedStickies).
 	if !replace {
 		keepRefusedStickies(data, refusedStickies(prev.Data))
+	}
+	// The builds that captured it again as a bound capture, this one too
+	// when it does now: each once (boundToEndedNamespace).
+	if !replace {
+		bs := boundRecaptureBundles(prev.Data)
+		if boundRecapture {
+			bs = append(bs, c.a.currentBundle())
+		}
+		if len(bs) > boundRecapturesMax {
+			bs = bs[len(bs)-boundRecapturesMax:]
+		}
+		if len(bs) > 0 {
+			data[boundRecapturesKey] = strings.Join(bs, ",")
+		}
 	}
 	// A capture of an older rule's record is that rule's one recapture.
 	if r := prev.Data[nscapture.RuleRecaptureKey]; r != "" && !replace {

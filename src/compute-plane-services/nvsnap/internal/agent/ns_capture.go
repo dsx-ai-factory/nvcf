@@ -425,7 +425,17 @@ type nsEngine struct {
 	// refused that way for the first time, is what CommitRecord records
 	// for the next attempt to compare.
 	key, priorRacy, racyRefusal string
+	// scanChurn is set by a Checkpoint that failed because a member's
+	// shim answered busy for scan churn (scanChurned): CommitRecord
+	// records nsScanChurnKey.
+	scanChurn bool
 }
+
+// nsScanChurnKey, in a failed record's data, says the capture failed on
+// scan churn (scanChurned): tried again under the same bundle within the
+// attempts (criuGroupRecaptures), never a refusal. Any other outcome of
+// the next attempt drops it (CommitRecord keeps only nsKeptKeys).
+const nsScanChurnKey = "scanChurn"
 
 // nsRacyRefusalKey, in record data, is the last attempt's racy quiesce
 // refusal (racyQuiesceKind, under the sticky key it was found under): the
@@ -787,6 +797,10 @@ func (e *nsEngine) Checkpoint(ctx context.Context, plan *nscapture.Plan) ([]nsca
 				e.log.WithError(err).WithField("reason", r.Error()).Warn("namespace capture: a member's quiesce was refused by name for what its code holds; the configuration is refused until nvsnap or the function version changes")
 				return nil, false, r
 			}
+			if scanChurned(res.Members) {
+				e.scanChurn = true
+				e.log.WithError(err).Warn("namespace capture: a member's shim was busy, NCCL's RDMA files changing through every scan; a failed capture, tried again under this bundle while attempts remain")
+			}
 		}
 		return nil, stopped, err
 	}
@@ -858,7 +872,7 @@ func membersBundle(plan *nscapture.Plan, bundle string) (string, bool) {
 // nsKeptKeys are the record keys a commit keeps from the claim: the
 // attempts (captures, and those abandoned, which do not spend one) among
 // them.
-var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", nsClaimKey, "source", groupAgentBundleKey, recordDriverKey, "previousReason", nscapture.RuleRecaptureKey, nsRefusedStickiesKey}
+var nsKeptKeys = []string{"captures", groupAbandonedCapturesKey, "startedAt", nsClaimKey, "source", groupAgentBundleKey, recordDriverKey, "previousReason", nscapture.RuleRecaptureKey, nsRefusedStickiesKey, boundRecapturesKey}
 
 func (e *nsEngine) CommitRecord(ctx context.Context, key, claim string, rec nscapture.Record, failure *nscapture.Refusal) (bool, error) {
 	written := false
@@ -890,6 +904,9 @@ func (e *nsEngine) CommitRecord(ctx context.Context, key, claim string, rec nsca
 		}
 		if failure != nil && e.racyRefusal != "" {
 			d[nsRacyRefusalKey] = e.racyRefusal
+		}
+		if failure != nil && failure.Class() != nscapture.Structural && e.scanChurn {
+			d[nsScanChurnKey] = "true"
 		}
 		if failure != nil && failure.Class() != nscapture.Structural && e.failedUnder != nil {
 			// The members' shim failed, not this agent bundle's: recorded
@@ -1460,14 +1477,23 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 		// can restore from it. Only a pending session is ended: a restore
 		// already started is its driver's to decide.
 		log.WithError(err).WithField("reason", why).Warn("namespace restore: the capture does not restore here; a pending session starts cold")
+		// Only a session of this record, as read here and still so at the
+		// write (FlipColdSeen): one reset for a newer record since is not
+		// this driver's to end.
 		bg := context.WithoutCancel(ctx)
-		_, _ = n.sessions.FlipColdFrom(bg, leader.Namespace, nscapture.SessionPending, why)
-		// A restore past its bound (its driver stopped) would otherwise
-		// wait for a driver that never comes: no driver runs without
-		// the record.
-		if sess, gerr := n.sessions.Get(bg, leader.Namespace); gerr == nil && sess != nil && sess.State == nscapture.SessionRestoring && sess.Record == key {
+		sess, gerr := n.sessions.Get(bg, leader.Namespace)
+		if gerr != nil || sess == nil || sess.Record != key {
+			return
+		}
+		switch sess.State {
+		case nscapture.SessionPending:
+			_, _ = n.sessions.FlipColdSeen(bg, leader.Namespace, sess, why, false)
+		case nscapture.SessionRestoring:
+			// A restore past its bound (its driver stopped) would
+			// otherwise wait for a driver that never comes: no driver
+			// runs without the record.
 			if exp := n.sessions.ExpiredWhy(sess); exp != "" {
-				_, _ = n.sessions.FlipColdFrom(bg, leader.Namespace, nscapture.SessionRestoring, why+"; "+exp)
+				_, _ = n.sessions.FlipColdSeen(bg, leader.Namespace, sess, why+"; "+exp, true)
 			}
 		}
 		return
@@ -1523,16 +1549,32 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 // row, and its configuration is captured again within its attempts, never
 // past them. A restore into the captured namespace is the verify
 // restore's (resolveColdVerify), or one whose controllers already exist.
+// It counts only against the capture rec restored from (any of its
+// checkpoints, recordOf): a capture that replaced it in the record since
+// has a failure budget of its own.
 func (n *nsCapture) unfilledElsewhere(ctx context.Context, key, ns string, rec nscapture.Record, why string, log *logrus.Entry) {
 	if ns == rec.Namespace || rec.Namespace == "" {
 		return
 	}
+	id := ""
+	for _, c := range rec.Checkpoints {
+		if c != "" {
+			id = c
+			break
+		}
+	}
 	cause := fmt.Errorf("a restore into namespace %s ended cold: %s", ns, why)
+	counted := false
 	err := n.c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
-		return d["state"] == criuGroupStateComplete && recordFailure(d, d["checkpoint.0"], true, cause)
+		counted = d["state"] == criuGroupStateComplete && recordFailure(d, id, true, cause)
+		return counted
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
 		log.WithError(err).Warn("namespace restore: cannot count a restore that ended cold against the capture")
+		return
+	}
+	if !counted {
+		log.WithError(cause).Info("namespace restore: not counted; the record holds another capture now, or none usable")
 		return
 	}
 	log.WithError(cause).Warn("namespace restore: counted against the capture; it is captured again after repeated failures")
@@ -2025,7 +2067,13 @@ func (n *nsCapture) record(ctx context.Context, ns string, nsLabels map[string]s
 		// skipped nor restored (Record.Refused); its pods start cold.
 		return nscapture.Record{Key: key, Scope: scope, State: nscapture.StateFailed, Refused: why}, true, nil
 	}
-	if n.c.verifyEnded(ctx, cm.Data) {
+	ended, err := n.c.verifyEndedForAdmission(ctx, cm.Data)
+	if err != nil {
+		// Whether the namespace is still the capture's own is not known:
+		// the pod starts cold.
+		return nscapture.Record{}, false, fmt.Errorf("read the namespace of the capture being verified: %w", err)
+	}
+	if ended {
 		// Its verification ended with its namespace (verify_abandoned.go):
 		// it restores nowhere, a same-named namespace included, and the
 		// namespace is admitted as one without a capture, held for it.
