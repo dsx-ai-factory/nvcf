@@ -110,6 +110,9 @@ func mustCIDR(s string) *net.IPNet {
 	return n
 }
 
+// closeExternalTCP is closeExternalTCPInNS; a variable for tests.
+var closeExternalTCP = closeExternalTCPInNS
+
 // closeExternalTCPInNS destroys the TCP_ESTABLISHED sockets of the
 // network namespace of pidInNS whose peer satisfies isExternalPeer.
 // Returns the number destroyed and an error only when the namespace

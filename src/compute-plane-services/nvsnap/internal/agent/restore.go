@@ -405,6 +405,7 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 	var placeholderInfo *containerd.ContainerInfo
 	joinNs := make(map[string]string)
 	placeholderMntnsPID := 0
+	var placeholderStart uint64
 
 	if req.PlaceholderPodName != "" && req.PlaceholderNamespace != "" {
 		log.Info("Looking for placeholder container to restore into")
@@ -415,6 +416,13 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		}
 		if err := placeholderOfPod(placeholderInfo, req.PlaceholderPodUID); err != nil {
 			return nil, err
+		}
+		// The placeholder as found: its start time tells it from a later
+		// process given its pid, for the names written into it.
+		if len(req.HostAliases) > 0 {
+			if placeholderStart, err = procStartTime(hostNamesProcBase(), int(placeholderInfo.PID)); err != nil {
+				return nil, fmt.Errorf("restore: the placeholder's start time: %w", err)
+			}
 		}
 		log = log.WithFields(logrus.Fields{
 			"placeholderId":  placeholderInfo.ID[:12],
@@ -455,10 +463,11 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		req.InetAddrMap = a.restoreSourceAddress(ctx, placeholderMntnsPID, req.PlaceholderNamespace, req.PlaceholderPodName,
 			metadata.SourcePodIP, req.InetAddrMap, log)
 
-		// The captured instance's names lead to the new pods. A restore
-		// that cannot write them would leave the processes reaching the
+		// The captured instance's names lead to the new pods, and stay
+		// there when kubelet rewrites the pod's /etc/hosts. A restore that
+		// cannot write them would leave the processes reaching the
 		// captured instance by name, so it fails instead.
-		if err := writeRestoredHostNames(hostProcBase(), placeholderMntnsPID, req.HostAliases); err != nil {
+		if err := a.pointRestoredHostNames(hostNamesProcBase(), placeholderMntnsPID, placeholderStart, req.HostAliases, log); err != nil {
 			return nil, fmt.Errorf("restore: point the captured instance's names at the new pods: %w", err)
 		}
 		if len(req.HostAliases) > 0 {

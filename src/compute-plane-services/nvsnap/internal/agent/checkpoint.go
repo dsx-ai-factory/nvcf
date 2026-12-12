@@ -747,6 +747,18 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		}
 	}
 
+	// Refused before anything is frozen or closed (the external TCP close
+	// below destroys the workload's connections): CRIU cannot dump a
+	// process whose main thread exited while its other threads run. After
+	// the rootfs redirect, which does not run CRIU.
+	pids, perr := containerPIDs(hostProcBase(), int(containerInfo.PID))
+	if perr != nil {
+		return nil, fmt.Errorf("cannot list the container's processes to check them for CRIU: %w", perr)
+	}
+	if pid := mainThreadExited(hostProcBase(), pids); pid != 0 {
+		return nil, fmt.Errorf("process %d: %s", pid, mainThreadExitedText)
+	}
+
 	// Step 2: Find GPU processes
 	_, gpuDiscoverSpan := tracing.Tracer().Start(ctx, "checkpoint.discover_gpu_pids")
 	var gpuPIDs []int
@@ -868,16 +880,9 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	}
 	// The pod's own DNS names (restore_hostnames.go), read while the
 	// process is alive, for a group restore to point at the new pods.
-	hostNames, herr := capturedHostNames(hostProcBase(), int(containerInfo.PID), podIP)
-	if herr != nil {
-		if req.GPUShareFabricSession != "" || req.GroupSession != "" {
-			// A group restore points every member's names at the new
-			// pods; a member whose names are unknown would keep resolving
-			// to this pod. Not captured rather than restored so.
-			return nil, fmt.Errorf("group capture of %s/%s: host names: %w", req.Namespace, req.PodName, herr)
-		}
-		// A lone restore writes no names.
-		log.WithError(herr).Warn("Could not read the pod's host names")
+	hostNames, err := captureHostNames(hostNamesProcBase(), int(containerInfo.PID), podIP, req, log)
+	if err != nil {
+		return nil, err
 	}
 	if podIP != "" {
 		log.WithFields(logrus.Fields{"podIP": podIP, "hostNames": hostNames}).Info("Captured pod IP for restore compatibility")
@@ -935,7 +940,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// TCPStore at the dump-time pod IP) stays captured and restores
 	// fine via the loopback alias. The workload reconnects after
 	// restore exactly as it would after any pod restart.
-	if destroyed, err := closeExternalTCPInNS(int(containerInfo.PID), log); err != nil {
+	if destroyed, err := closeExternalTCP(int(containerInfo.PID), log); err != nil {
 		log.WithError(err).Warn("Pre-checkpoint external-TCP close failed; continuing — restore may abort with EADDRNOTAVAIL if external peers were captured")
 	} else if destroyed > 0 {
 		log.WithField("count", destroyed).Info("Dropped external TCP_ESTABLISHED pre-checkpoint (nvsnap#187)")

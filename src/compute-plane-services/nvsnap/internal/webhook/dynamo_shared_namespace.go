@@ -186,6 +186,17 @@ func (m *Mutator) asAdmitted(ctx context.Context, pod *corev1.Pod) *corev1.Pod {
 // restore points the captured instance's names, the leader's under the
 // headless service among them, at the new pods (agent
 // restore_hostnames.go).
+// It can only for pod-network pods: a host-network pod's /etc/hosts is
+// the node's, so no names are captured and the leader's name keeps naming
+// the captured instance. A host-network pod of a multi-pod group is not
+// exempt.
 func kubeDiscoveryExempt(pod *corev1.Pod, c *corev1.Container, name string) bool {
-	return kubeDiscoveryComponent(pod) && nscapture.RestoreNeutral(c, name)
+	if !kubeDiscoveryComponent(pod) || !nscapture.RestoreNeutral(c, name) {
+		return false
+	}
+	if name == "GROVE_HEADLESS_SERVICE" && pod.Spec.HostNetwork {
+		v, _ := envValue(c, groveScalingGroupSizeEnv)
+		return v == "" || v == "1"
+	}
+	return true
 }
