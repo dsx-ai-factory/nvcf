@@ -134,7 +134,7 @@ func TestSessionPods(t *testing.T) {
 		pod("cold", "", nil),
 		pod("deleting", "ns2-a", func(p *corev1.Pod) { p.DeletionTimestamp = &now }),
 		pod("done", "ns2-a", func(p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }),
-	}, "ns2-a")
+	}, "ns2-a", "")
 	var names []string
 	for _, p := range got {
 		names = append(names, p.Name)

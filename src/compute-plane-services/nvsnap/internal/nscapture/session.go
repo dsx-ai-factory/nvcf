@@ -56,7 +56,35 @@ const (
 	// SlotAnnotation is the slot, by index in the record, a placeholder
 	// holds in its namespace's restore session.
 	SlotAnnotation = "nvsnap.io/ns-slot"
+	// SessionIDAnnotation is the session, by SessionID, a placeholder was
+	// admitted under: what a restore that failed after it ran ends is that
+	// session's pods, never those of a session opened since for a newer
+	// capture of the same record.
+	SessionIDAnnotation = "nvsnap.io/ns-session-id"
 )
+
+// SessionID names session s among every session of its namespace: its
+// record, its claim and when it was opened (sameSession).
+func SessionID(s *Session) string {
+	if s == nil {
+		return ""
+	}
+	return sessionID(s.Record, s.Claim, s.CreatedAt)
+}
+
+func sessionID(record, claim string, createdAt time.Time) string {
+	return record + "/" + claim + "@" + createdAt.UTC().Format(time.RFC3339Nano)
+}
+
+// sessionIDOf is SessionID of the session whose data is d; "" when d does
+// not say when it was opened.
+func sessionIDOf(d map[string]string) string {
+	at, err := time.Parse(time.RFC3339Nano, d["createdAt"])
+	if err != nil {
+		return ""
+	}
+	return sessionID(d["record"], d[claimKey], at)
+}
 
 // SessionConfigMapPrefix names a namespace's session ConfigMap, kept in
 // nvsnap's own namespace (a tenant cannot write it).
@@ -221,6 +249,10 @@ const membersDeletedKey = "membersDeletedAt"
 type Deletion struct {
 	// Record is the capture the members belong to.
 	Record string
+	// Session, when set, is the session (SessionID) the members were
+	// admitted under: the deletion is recorded on the namespace's session
+	// only while it is that one, never on one opened since.
+	Session string
 	// Why, for a namespace with no session, says why none is open: the
 	// reason of the cold session MembersDeleted then creates.
 	Why string
@@ -262,6 +294,9 @@ func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) er
 	at := s.now().UTC().Format(time.RFC3339Nano)
 	mark := func(m map[string]string) bool {
 		changed := false
+		if d.Session != "" && sessionIDOf(m) != d.Session {
+			return false
+		}
 		if m[membersDeletedKey] == "" {
 			m[membersDeletedKey], changed = at, true
 		}
@@ -278,7 +313,7 @@ func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) er
 		}
 		cm := s.newSessionCM(ns, d.Record, "")
 		cm.Data["state"], cm.Data["reason"], cm.Data["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), at
-		mark(cm.Data)
+		cm.Data[membersDeletedKey] = at
 		_, err = s.Client.CoreV1().ConfigMaps(s.Namespace).Create(ctx, cm, metav1.CreateOptions{})
 		if !apierrors.IsAlreadyExists(err) || attempt >= 3 {
 			return err
@@ -627,6 +662,8 @@ type Admission struct {
 	// into the record's slots).
 	Restore bool
 	Slot    int
+	// Session is the session (SessionID) the slot was claimed in.
+	Session string
 	// Reason is why the pod starts cold.
 	Reason string
 }
@@ -720,12 +757,13 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 		return flip(why)
 	}
 	held := heldSlots(live, rec.Key)
-	claimed := -1
+	claimed, claimedIn := -1, ""
 	err = s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		claimed = -1
 		if d["state"] != SessionPending || d["record"] != rec.Key {
 			return false, nil
 		}
+		claimedIn = sessionIDOf(d)
 		now := s.now()
 		for _, i := range candidates {
 			if held[i] {
@@ -762,7 +800,7 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 		}
 		return flip(fmt.Sprintf("pod %s: every slot of %s is held; the namespace runs more pods than the capture", podName(pod), slot))
 	}
-	return Admission{Restore: true, Slot: claimed}, nil
+	return Admission{Restore: true, Slot: claimed, Session: claimedIn}, nil
 }
 
 // scaleMismatch compares the pod's controller's /scale with the capture's
@@ -806,7 +844,10 @@ func (s *Sessions) scaleMismatchStrict(ctx context.Context, pod *corev1.Pod, slo
 // scaleChanged says why placeholders ph (by slot of rec) no longer match
 // the capture's controllers: a controller's /scale now differs from
 // rec.Controllers, the controller is gone, or it has no /scale to read
-// (errNoScale). "" when every one matches. Each controller is read once.
+// (errNoScale). "" when every one matches. Each placeholder's own
+// controller is read, once: revisions that share a controller key
+// (StableName: a Deployment's ReplicaSets) are separate controllers, each
+// compared with the capture's count, as admission compares each pod's.
 // Any other failed read (throttled, a timeout, the API server
 // unavailable) decides nothing: it is err, and the caller reads again.
 func (s *Sessions) scaleChanged(ctx context.Context, rec Record, ph []*corev1.Pod) (string, error) {
@@ -817,10 +858,14 @@ func (s *Sessions) scaleChanged(ctx context.Context, rec Record, ph []*corev1.Po
 		}
 		slot := rec.Slots[i]
 		k := slot.ControllerKey()
-		if seen[k] {
+		owner := k
+		if ref := metav1.GetControllerOf(p); ref != nil {
+			owner += "|" + ref.APIVersion + "/" + ref.Kind + "/" + ref.Name
+		}
+		if seen[owner] {
 			continue
 		}
-		seen[k] = true
+		seen[owner] = true
 		why, err := s.scaleMismatchStrict(ctx, p, slot, rec.Controllers[k])
 		if apierrors.IsNotFound(err) || errors.Is(err, errNoScale) {
 			return fmt.Sprintf("pod %s: cannot read its controller's /scale before the restore: %v", p.Name, err), nil

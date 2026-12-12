@@ -401,7 +401,11 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			changed := recordRestored(d, id, string(uid)+"/"+container)
 			return recordRestoreHistory(d, id, now, took, uid) || changed
 		})
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, finished, log)
+		if merr := a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, finished, log); merr != nil {
+			// Restored, and never Ready unmarked: disposed of as a
+			// restore that failed, so its replacement restores again.
+			a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+		}
 		return
 	}
 	if ctx.Err() != nil {
@@ -446,7 +450,9 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		if recorded {
 			at = rec.At
 		}
-		a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, at, log)
+		if merr := a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, at, log); merr != nil {
+			a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+		}
 		return
 	}
 	outcome := metrics.RestoreFailed
@@ -646,32 +652,56 @@ func (c *criuAutoRestorer) recordLoneRestore(ctx context.Context, ns, pod, id, c
 	}
 }
 
+// markRestoredRetry bounds the retries of markRestored's annotation write:
+// as long as a group record write (groupRecordRetry).
+var markRestoredRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, time.Minute}
+
 // markRestored annotates restored placeholder ns/pod, pod uid, so a
 // restarted agent does not restore into it again (and, refused, delete
 // it), and lets its readiness pass (restored_condition.go). The annotation
-// comes first: the condition makes the pod Ready, and the pod's start is
-// recorded from the first event that shows it Ready (observePodReady),
-// which must already say the pod was restored. A condition that fails
-// here is set on the pod's next event, from the annotation. Both writes
-// are bound to uid (patchPodUID): a pod replaced since the restore ran is
-// not marked, and is left to its own restore. The annotation holds at,
-// when the restore finished, which the restored-pod watch compares a
-// container restart with (restoredEngineGone): a restart while the
-// restore's bookkeeping ran is after the restore.
-func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) {
-	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: at.UTC().Format(time.RFC3339)}}}
-	switch err := a.patchPodUID(ctx, ns, pod, uid, types.MergePatchType, patch, ""); {
+// comes first, and the condition only once it landed: the condition makes
+// the pod Ready, the pod's start is recorded from the first event that
+// shows it Ready (observePodReady), which must already say the pod was
+// restored, and the condition reconciler sets the condition from the
+// annotation alone. A write that may pass (retriableAPIError) is tried
+// again within markRestoredRetry. One that never lands is returned, with
+// the condition not set: the pod never serves unmarked, and the caller
+// disposes of it as a restore that failed. A condition that fails after
+// the annotation is set on the pod's next event, from the annotation.
+// Both writes are bound to uid (patchPodUID): a pod replaced since the
+// restore ran is not marked, and is left to its own restore (nil). The
+// annotation holds at, when the restore finished, which the restored-pod
+// watch compares a container restart with (restoredEngineGone): a restart
+// while the restore's bookkeeping ran is after the restore.
+func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
+	stamp := at.UTC().Format(time.RFC3339)
+	var err error
+	rerr := retryUntil(ctx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
+		patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: stamp}}}
+		err = a.patchPodUID(ctx, ns, pod, uid, types.MergePatchType, patch, "")
+		if err != nil && retriableAPIError(err) && !errors.Is(err, errPlaceholderReplaced) && !apierrors.IsConflict(err) {
+			log.WithError(err).Info("CRIU restore: cannot mark the pod restored yet; trying again")
+			return false, err
+		}
+		return true, nil
+	})
+	if rerr != nil {
+		err = rerr
+	}
+	switch {
 	case errors.Is(err, errPlaceholderReplaced) || apierrors.IsConflict(err) || apierrors.IsInvalid(err):
 		// Replaced before the read, or between the read and the write
 		// (the API server refuses the patch's uid).
 		log.WithError(err).WithField("uid", uid).Info("CRIU restore: the pod restored into was replaced; its replacement is not marked restored")
-		return
+		return nil
 	case err != nil:
-		log.WithError(err).Warn("CRIU restore: could not mark the pod restored; an agent restart may try it again")
+		log.WithError(err).Error("CRIU restore: could not mark the pod restored; its restored condition is not set")
+		return fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, err)
 	}
 	if err := a.setRestoredCondition(ctx, ns, pod, uid); err != nil {
 		log.WithError(err).Warn("CRIU restore: could not set the pod's restored condition; the agent sets it on the pod's next event")
 	}
+	return nil
 }
 
 // considerReservePIDs raises the next pid of a restore placeholder's pid

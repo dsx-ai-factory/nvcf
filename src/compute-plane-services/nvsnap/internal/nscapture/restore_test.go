@@ -1145,3 +1145,103 @@ func TestDriveRetriesAThrottledScaleRead(t *testing.T) {
 		t.Fatalf("%s %q %v; %d restores, %d deletes: one 429 ended the restore", out, detail, err, restores, deletes)
 	}
 }
+
+// A driver restores only from the session it started under: a session
+// opened again for a newer capture of the same record (Reset) restores
+// that capture's checkpoints, which the driver's record does not hold.
+// The driver stops, and the record is read again by the next one.
+func TestDriveStopsWhenTheSessionIsOpenedAgain(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	looks := 0
+	d.Pods = func(context.Context, string) ([]corev1.Pod, error) {
+		if looks++; looks == 1 {
+			if err := b.s.Reset(context.Background(), "sr-new", b.rec.Key, "claim-newer"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return *pods, nil
+	}
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	restores, deletes := eng.counts()
+	if err != nil || out != OutcomeElsewhere || restores != 0 || deletes != 0 {
+		t.Fatalf("%s %q %v; %d restores, %d deletes: the driver restored a newer session from its older record", out, detail, err, restores, deletes)
+	}
+	if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionPending || s.Claim != "claim-newer" {
+		t.Fatalf("the newer session is %s for claim %q", s.State, s.Claim)
+	}
+}
+
+// The restored pods are recorded whichever driver marks the session
+// restored: a second driver that finds every placeholder restored marks
+// the session before the restoring one does, and the restoring one then
+// finds it moved. Neither may leave the record without its pods.
+func TestDriveRecordsTheRestoredPodsWhenAnotherDriverMarksTheSession(t *testing.T) {
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, "sr-new", pods)
+	other := &fakeRestorer{done: map[string]bool{}}
+	od := &RestoreDriver{Sessions: b.s, Engine: other, Poll: time.Millisecond,
+		Pods: func(context.Context, string) ([]corev1.Pod, error) { return *pods, nil }}
+	eng.onRestore = func() {
+		for _, p := range *pods {
+			other.done[p.Name] = true
+		}
+		if out, detail, err := od.Drive(context.Background(), "sr-new", b.rec); err != nil || out != OutcomeRestored {
+			t.Errorf("the other driver: %s %q %v", out, detail, err)
+		}
+	}
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if err != nil || out != OutcomeRestored {
+		t.Fatalf("%s %q %v", out, detail, err)
+	}
+	if eng.recorded+other.recorded == 0 {
+		t.Fatal("the session is restored and no driver recorded its pods")
+	}
+}
+
+// Every placeholder's own controller is checked before the restore, not
+// one per controller key: two ReplicaSet revisions of one Deployment
+// share the key (StableName), and the second one's count is the one that
+// changed.
+func TestDriveChecksTheScaleOfEveryOwner(t *testing.T) {
+	b := newSessionBed(t, shapes[2])
+	pods := &[]corev1.Pod{}
+	eng := &fakeRestorer{}
+	d := &RestoreDriver{Sessions: b.s, Engine: eng, Poll: time.Millisecond,
+		Pods: func(context.Context, string) ([]corev1.Pod, error) { return *pods, nil }}
+	for _, p := range shapes[2].pods("sr-new", "9") {
+		ref := metav1.GetControllerOf(&p)
+		slot := mustSlot(t, b.s.Config, &p)
+		b.scale.replicas[ref.Name] = int32(b.rec.Controllers[slot.ControllerKey()])
+	}
+	admitAll2 := func() {
+		for i, p := range shapes[2].pods("sr-new", "9") {
+			sub := submitted(p, "sr-new")
+			a, err := b.s.Admit(context.Background(), sub, b.rec, *pods)
+			if err != nil || !a.Restore {
+				t.Fatalf("admit %d: %+v %v", i, a, err)
+			}
+			*pods = append(*pods, admitted(sub, b.rec.Key, a.Slot, p.Name))
+		}
+	}
+	admitAll2()
+	// The second frontend placeholder belongs to a newer revision, scaled
+	// to one pod: the capture has two.
+	moved := false
+	for i := range *pods {
+		p := &(*pods)[i]
+		if strings.HasPrefix(p.Name, "frontend-") && !moved && p.Name != (*pods)[0].Name {
+			p.OwnerReferences[0].Name = "frontend-6e9a9"
+			p.Labels["pod-template-hash"] = "6e9a9"
+			moved = true
+		}
+	}
+	if !moved || !strings.HasPrefix((*pods)[0].Name, "frontend-") {
+		t.Fatalf("fixture: no second frontend placeholder in %v", *pods)
+	}
+	b.scale.replicas["frontend-6e9a9"] = 1
+	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+	if restores, _ := eng.counts(); out != OutcomeCold || restores != 0 || !strings.Contains(detail, "frontend-6e9a9") {
+		t.Fatalf("%s %q %v; %d restores: a revision whose count differs from the capture's was not read", out, detail, err, restores)
+	}
+}

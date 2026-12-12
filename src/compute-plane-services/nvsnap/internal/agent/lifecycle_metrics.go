@@ -317,6 +317,20 @@ func recordRestoreHistory(d map[string]string, id string, at time.Time, took tim
 	return true
 }
 
+// restoreHistoryHas reports whether record data d's restore history has an
+// entry of the restore led by leader (recordRestoreHistory).
+func restoreHistoryHas(d map[string]string, leader types.UID) bool {
+	if leader == "" {
+		return false
+	}
+	for _, e := range strings.Fields(d[groupRestoresKey]) {
+		if strings.HasSuffix(e, "="+string(leader)) {
+			return true
+		}
+	}
+	return false
+}
+
 // rankTimes are the phases of one rank's capture or restore on its node.
 // A capture's snapshot adds to them from CRIU's post-dump action.
 type rankTimes struct {

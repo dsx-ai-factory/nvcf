@@ -110,6 +110,12 @@ type RestoreDriver struct {
 	// owns says, right before each write it makes, whether the session
 	// is still the one that driver ended (Sessions.Owns).
 	Unfilled func(ctx context.Context, ns string, rec Record, why string, owns func(context.Context) (bool, error))
+	// Session, when set, is the namespace's session as read before rec
+	// was. The driver restores only within the session it started under
+	// (this one, or the first it reads): a session opened since, for a
+	// newer capture of the same record (Reset), restores that capture's
+	// checkpoints, which rec does not hold.
+	Session *Session
 }
 
 // Drive runs namespace ns's restore from rec. It is run by the agent of
@@ -135,6 +141,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 	prog := newProgress()
 	var reported, worked time.Time
 	lastOn := "\x00"
+	bound := d.Session
 	for first := true; ; first = false {
 		sess, err := d.Sessions.Get(ctx, ns)
 		if err != nil {
@@ -142,6 +149,14 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		}
 		if sess == nil || sess.Record != rec.Key {
 			return OutcomeElsewhere, "no session for this record", nil
+		}
+		if bound == nil {
+			bound = sess
+		}
+		if !sameSession(sess, bound) {
+			// Its state, progress and replacements change within a
+			// session; another session is another capture's.
+			return OutcomeElsewhere, "the session was opened again since this driver read the record; the next driver reads it again", nil
 		}
 		switch sess.State {
 		case SessionCold:
@@ -156,12 +171,19 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			if err != nil {
 				return "", "", err
 			}
-			if d.allRestored(pods, rec) {
+			if ph := d.restoredBySlot(pods, rec); ph != nil {
 				moved, err := d.Sessions.EndRestore(ctx, ns, sess, SessionRestored, "")
 				if err != nil {
 					return "", "", err
 				}
 				if moved {
+					// The pods are recorded by whichever driver marks the
+					// session: the restoring one may find it marked already.
+					done := *sess
+					done.State = SessionRestored
+					d.Engine.RecordRestored(context.WithoutCancel(ctx), rec, ph, 0, func(ctx context.Context) (bool, error) {
+						return d.Sessions.Owns(ctx, ns, &done, SessionRestored)
+					})
 					return OutcomeRestored, "every slot's placeholder was restored; the session is marked now", nil
 				}
 				continue
@@ -319,14 +341,18 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		if err != nil {
 			return OutcomeRestored, "restored; the session could not be marked: " + err.Error(), nil
 		}
-		if !moved {
-			return OutcomeRestored, "restored; the session had moved on to a newer attempt, left as it is", nil
-		}
+		// Recorded whether this driver marked the session or another one
+		// marked it for this attempt (every placeholder restored, above):
+		// each write is fenced on the session being this attempt's,
+		// restored (Owns), so a newer attempt's record is never written.
 		done := mine
 		done.State = SessionRestored
 		d.Engine.RecordRestored(context.WithoutCancel(ctx), rec, ph, time.Since(t0), func(ctx context.Context) (bool, error) {
 			return d.Sessions.Owns(ctx, ns, &done, SessionRestored)
 		})
+		if !moved {
+			return OutcomeRestored, "restored; the session was marked by another driver, or had moved on to a newer attempt", nil
+		}
 		return OutcomeRestored, "", nil
 	}
 }
@@ -457,25 +483,24 @@ func newRestorer() string {
 	return hex.EncodeToString(b)
 }
 
-// allRestored reports whether every slot of rec has a live placeholder
-// among pods whose restore was recorded (RestoreEngine.Restored).
-func (d *RestoreDriver) allRestored(pods []corev1.Pod, rec Record) bool {
-	done := make([]bool, len(rec.Slots))
+// restoredBySlot returns, by slot of rec, a live placeholder among pods
+// whose restore was recorded (RestoreEngine.Restored); nil unless every
+// slot has one.
+func (d *RestoreDriver) restoredBySlot(pods []corev1.Pod, rec Record) []*corev1.Pod {
+	done := make([]*corev1.Pod, len(rec.Slots))
 	for i := range pods {
 		p := &pods[i]
 		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key || !d.Engine.Restored(p) {
 			continue
 		}
 		if n, err := strconv.Atoi(p.Annotations[SlotAnnotation]); err == nil && n >= 0 && n < len(done) {
-			done[n] = true
+			done[n] = p
 		}
 	}
-	for _, ok := range done {
-		if !ok {
-			return false
-		}
+	if len(done) == 0 || slices.Contains(done, nil) {
+		return nil
 	}
-	return len(done) > 0
+	return done
 }
 
 // deletePlaceholders deletes the live placeholders of decided, a cold

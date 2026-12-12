@@ -1440,8 +1440,16 @@ var nsRecordReadBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time
 // drive runs the restore of leader's namespace from record key.
 func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 	log := n.a.log.WithFields(logrus.Fields{"namespace": leader.Namespace, "record": key})
+	// The session before the record: a capture commits its record before
+	// it opens the session again (ResetSession), so the record read next
+	// is at least as new as this session's, and the driver restores only
+	// within this session (RestoreDriver.Session).
+	opened, err := n.sessions.Get(ctx, leader.Namespace)
+	if err != nil {
+		log.WithError(err).Warn("namespace restore: cannot read the session; the next look at a placeholder drives it again")
+		return
+	}
 	var cm *corev1.ConfigMap
-	var err error
 	for i := 0; ; i++ {
 		cm, err = n.a.kubeClient.CoreV1().ConfigMaps(n.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
 		if err == nil || apierrors.IsNotFound(err) {
@@ -1499,7 +1507,7 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 		}
 		return
 	}
-	d := &nscapture.RestoreDriver{Sessions: n.sessions, Engine: &nsRestoreEngine{n: n, log: log},
+	d := &nscapture.RestoreDriver{Sessions: n.sessions, Engine: &nsRestoreEngine{n: n, log: log}, Session: opened,
 		Pods: func(ctx context.Context, ns string) ([]corev1.Pod, error) {
 			l, err := n.a.kubeClient.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {
@@ -1781,8 +1789,12 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	}
 	// Each mark is bound to the UID of a pod this restore restored into
 	// (patchPodUID): it says what those pods are, and touches no other.
+	// One that cannot be written fails the restore: the pod would never
+	// be Ready, and the driver ends the attempt cold (coldMine).
 	for _, p := range ph {
-		a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, e.log)
+		if err := a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, e.log); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1821,8 +1833,14 @@ func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string
 		if lost = !stillOwns(); lost {
 			return false
 		}
+		// Recorded by whichever driver marked the session, and by the
+		// restoring one too: once per restore. A history entry is the
+		// restoring driver's, which knows how long it took.
 		changed := recordRestored(d, id, pods)
-		return recordRestoreHistory(d, id, now, took, uid) || changed
+		if took > 0 && !restoreHistoryHas(d, uid) {
+			changed = recordRestoreHistory(d, id, now, took, uid) || changed
+		}
+		return changed
 	})
 	if lost {
 		e.log.WithField("record", key).Warn("namespace restore: a newer attempt has the namespace; this restore's pods are not recorded")
@@ -2012,9 +2030,12 @@ func agentUnreachable(err error) bool {
 
 // endNamespaceRestore ends a namespace restore whose engine died in pod:
 // the failure is recorded on v2 record key (blocking the capture once it
-// is out of failures to spare, recordFailure) and every pod the session
-// restored or still holds as a placeholder is deleted, bound to its UID.
-// The replacements start cold: the session is no longer pending.
+// is out of failures to spare, recordFailure) and every pod admitted under
+// pod's session (nscapture.SessionIDAnnotation), restored or still a
+// placeholder, is deleted, bound to its UID. The replacements start cold:
+// the session is no longer pending. A session opened since for a newer
+// capture of the same record is not this restore's: neither its pods nor
+// the session itself are touched (Deletion.Session).
 func (c *criuAutoRestorer) endNamespaceRestore(ctx context.Context, pod *corev1.Pod, key string, cause error, log *logrus.Entry) {
 	ctx = context.WithoutCancel(ctx)
 	id := pod.Annotations[webhook.CRIURestoreAnnotation]
@@ -2039,9 +2060,10 @@ func (c *criuAutoRestorer) endNamespaceRestore(ctx context.Context, pod *corev1.
 		log.WithError(err).Error("namespace restore: cannot list the namespace's pods")
 		return
 	}
-	victims := sessionPods(pods.Items, key)
-	if n := c.a.namespaceCapture(); n != nil && len(victims) > 0 {
-		n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Why: "the namespace's restore failed: " + cause.Error()}, log)
+	session := pod.Annotations[nscapture.SessionIDAnnotation]
+	victims := sessionPods(pods.Items, key, session)
+	if n := c.a.namespaceCapture(); n != nil && len(victims) > 0 && session != "" {
+		n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Session: session, Why: "the namespace's restore failed: " + cause.Error()}, log)
 	}
 	for _, p := range victims {
 		if err := c.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID); err != nil {
@@ -2051,12 +2073,13 @@ func (c *criuAutoRestorer) endNamespaceRestore(ctx context.Context, pod *corev1.
 }
 
 // sessionPods are the live pods admitted by the restore session of v2
-// record key.
-func sessionPods(pods []corev1.Pod, key string) []*corev1.Pod {
+// record key whose SessionID is session.
+func sessionPods(pods []corev1.Pod, key, session string) []*corev1.Pod {
 	var out []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil || nscapture.Terminal(p) || p.Annotations[nscapture.SessionAnnotation] != key {
+		if p.DeletionTimestamp != nil || nscapture.Terminal(p) || p.Annotations[nscapture.SessionAnnotation] != key ||
+			p.Annotations[nscapture.SessionIDAnnotation] != session {
 			continue
 		}
 		out = append(out, p)

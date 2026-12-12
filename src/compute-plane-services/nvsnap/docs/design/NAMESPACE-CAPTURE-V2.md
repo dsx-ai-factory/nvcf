@@ -302,8 +302,9 @@ These cases still refuse or wait, as before:
      namespace) that may restore here (`Record.Restorable`) and has no
      blocked checkpoint, ask the restore session for a slot; given one,
      admit the pod as that slot's placeholder (the v1 placeholder,
-     annotated `nvsnap.io/criu-group`, `nvsnap.io/ns-session` and
-     `nvsnap.io/ns-slot`; a GPU member also gets its model landing and
+     annotated `nvsnap.io/criu-group`, `nvsnap.io/ns-session`,
+     `nvsnap.io/ns-slot` and `nvsnap.io/ns-session-id`, the session the
+     slot was claimed in: record, claim and creation; a GPU member also gets its model landing and
      process configuration). A placeholder that cannot be prepared ends
      the session cold;
   3. with a capture that does not restore here, start cold, not held;
@@ -581,7 +582,23 @@ cannot serve again.
      marks and registrations are bound to the UIDs of the pods the attempt
      restored into. A restore marks the placeholders it restored into by
      UID (`patchPodUID`), so a same-name replacement is never marked
-     restored.
+     restored. The restored condition, which lets the pod serve, is set
+     only once the annotation landed; a mark that may pass is tried again
+     for up to a minute, and one that never lands fails the restore,
+     which ends cold. The restored pods are recorded by whichever driver
+     moves the session to `restored`: a driver that finds every
+     placeholder restored may mark it before the restoring one does; the
+     record write is idempotent and its history entry the restoring
+     driver's. A driver restores only within the session it started
+     under: the agent reads the session before the record (a capture
+     commits its record before it opens the session again), and a driver
+     that finds the session opened again since stops; the next one reads
+     the record again. A restore that fails after it ran
+     (`endNamespaceRestore`) deletes only the pods admitted under its own
+     session (`nvsnap.io/ns-session-id`) and records the deletion only on
+     that session. The `/scale` check reads each placeholder's own
+     controller: two revisions of one Deployment share a controller key,
+     and each is compared with the capture's count.
      Timeout or a failed restore flips the session to `cold` once; claimed placeholders are deleted and their
      replacements start cold. The decision is stored on the session, so it
      never loops. One failure replaces instead, as in v1
@@ -1028,7 +1045,7 @@ not in this list:
 
 | Difference | Why |
 |---|---|
-| `criu-restore`, `criu-restore-container`, `criu-group*`, `ns-session`, `ns-slot` annotations; `criu-group` label | name the checkpoint, group, session and slot the agent restores |
+| `criu-restore`, `criu-restore-container`, `criu-group*`, `ns-session`, `ns-slot`, `ns-session-id` annotations; `criu-group` label | name the checkpoint, group, session and slot the agent restores |
 | the restored container's command and args | it idles under `nvsnap-idle`, with its own argv to start cold in place |
 | the restored container's liveness and startup probes | removed: they would kill it before the restore |
 | `nvsnap-criu-checkpoints`, `nvsnap-restore-work` volumes and mounts | the checkpoint's images and the restore's work directory |

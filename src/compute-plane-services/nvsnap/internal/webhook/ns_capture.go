@@ -249,7 +249,7 @@ func (m *Mutator) nsPlaceholder(ctx context.Context, pod *corev1.Pod, rec nscapt
 		log.WithError(err).WithField("reason", a.Reason).Info("namespace capture: cold start")
 		return nil
 	}
-	cp, err := m.nsPlaceholderPatches(ctx, pod, rec, a.Slot)
+	cp, err := m.nsPlaceholderPatches(ctx, pod, rec, a.Slot, a.Session)
 	if err != nil {
 		// The slot is claimed and will not be restored: the session ends
 		// cold, once, rather than wait for it.
@@ -264,12 +264,13 @@ func (m *Mutator) nsPlaceholder(ctx context.Context, pod *corev1.Pod, rec nscapt
 	return cp
 }
 
-// nsPlaceholderPatches are the patches of the placeholder of slot i: the
-// v1 placeholder, annotated with its record, session and slot, skipping
+// nsPlaceholderPatches are the patches of the placeholder of slot i,
+// claimed in session (nscapture.SessionID): the v1 placeholder, annotated
+// with its record, session and slot, skipping
 // the setup that fills only the capture's unused volumes; a GPU member
 // also gets the model landing and process configuration its captured pod
 // had.
-func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec nscapture.Record, i int) ([]PatchOp, error) {
+func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec nscapture.Record, i int, session string) ([]PatchOp, error) {
 	gpu := i < len(rec.GPU) && rec.GPU[i]
 	man := checkpointstore.Manifest{SourcePodMeta: map[string]string{}}
 	if rec.GPUShare && gpu {
@@ -297,6 +298,7 @@ func (m *Mutator) nsPlaceholderPatches(ctx context.Context, pod *corev1.Pod, rec
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(CRIUGroupAnnotation), Value: rec.Key},
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(nscapture.SessionAnnotation), Value: rec.Key},
 		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(nscapture.SlotAnnotation), Value: strconv.Itoa(i)},
+		PatchOp{Op: "add", Path: "/metadata/annotations/" + jsonPointerEscape(nscapture.SessionIDAnnotation), Value: session},
 	)
 	cp = append(cp, newMetaPatcher(pod).label(CRIUGroupLabel, rec.Key)...)
 	if !gpu {

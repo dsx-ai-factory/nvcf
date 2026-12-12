@@ -349,6 +349,7 @@ go_test(
         "restore_group_hold_test.go",
         "restore_handler_test.go",
         "restore_hostnames_test.go",
+        "restore_mark_fence_test.go",
         "restore_prep_http_test.go",
         "restore_prep_test.go",
         "restore_scope_test.go",

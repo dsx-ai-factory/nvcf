@@ -177,7 +177,7 @@ var placeholderMechanics = []struct {
 	entry *regexp.Regexp
 	why   string
 }{
-	{regexp.MustCompile(`^/metadata/annotations/nvsnap\.io~1(criu-restore|criu-group|criu-group-ordinal|criu-group-size|criu-group-companion|ns-session|ns-slot|criu-restore-container)$`),
+	{regexp.MustCompile(`^/metadata/annotations/nvsnap\.io~1(criu-restore|criu-group|criu-group-ordinal|criu-group-size|criu-group-companion|ns-session|ns-session-id|ns-slot|criu-restore-container)$`),
 		"names the checkpoint, group, session and slot the agent restores into the pod"},
 	{regexp.MustCompile(`^/metadata/labels/nvsnap\.io~1criu-group$`), "nvsnap-server's watch of a restore's pods"},
 	{regexp.MustCompile(`^/metadata/annotations/nvsnap\.io~1(cache-ordinal|cache-group-size)$`),

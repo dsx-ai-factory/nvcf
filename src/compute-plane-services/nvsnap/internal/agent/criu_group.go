@@ -2503,13 +2503,19 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", werr), log)
 			return
 		}
-		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
-		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
-			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log)
+			if merr := a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log); merr != nil {
+				// Restored, and never Ready unmarked: its pods are
+				// deleted and their replacements restore again; the
+				// capture is not at fault.
+				c.failGroup(ctx, leader, key, false, merr, log)
+				return
+			}
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
+		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
+		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		id := leader.Annotations[webhook.CRIURestoreAnnotation]
 		took, now := time.Since(t0), time.Now()
 		if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
