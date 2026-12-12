@@ -20,7 +20,7 @@ type orderEngine struct {
 	inside func() error
 }
 
-func (e *orderEngine) Complete(ctx context.Context, rec Record, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
+func (e *orderEngine) Complete(ctx context.Context, rec Record, ph []*corev1.Pod, at time.Time, owns func(context.Context) (bool, error)) error {
 	var s []string
 	for _, p := range ph {
 		s = append(s, p.Annotations[SlotAnnotation])
@@ -31,7 +31,7 @@ func (e *orderEngine) Complete(ctx context.Context, rec Record, ph []*corev1.Pod
 			return err
 		}
 	}
-	return e.fakeRestorer.Complete(ctx, rec, ph, owns)
+	return e.fakeRestorer.Complete(ctx, rec, ph, at, owns)
 }
 
 // leaveRestoredUncompleted drives ns to restored, its Complete failing

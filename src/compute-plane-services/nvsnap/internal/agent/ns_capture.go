@@ -1905,7 +1905,7 @@ var errLostSession = errors.New("the session is no longer this restore's")
 // bounds end a restored session. A mark that cannot be written leaves the
 // pod unable to serve: an error, on which the driver ends the session
 // cold and deletes the pods.
-func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
+func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, restoredAt time.Time, owns func(context.Context) (bool, error)) error {
 	a := e.n.a
 	still := func() error {
 		ok, err := owns(ctx)
@@ -1940,7 +1940,13 @@ func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph
 	if err := a.writeRestoredRegistrationsWhile(ctx, later, still); err != nil {
 		return fmt.Errorf("registrations: %w", err)
 	}
+	// When this engine ran the restore, when it finished; otherwise when
+	// the session became restored, so a container restart between then
+	// and now is seen by the restored-pod watch as one after the restore.
 	finished := e.finished
+	if finished.IsZero() {
+		finished = restoredAt
+	}
 	if finished.IsZero() {
 		finished = time.Now()
 	}

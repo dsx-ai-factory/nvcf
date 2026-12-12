@@ -278,7 +278,7 @@ func (s *Sessions) MarkCompleted(ctx context.Context, ns string, done *Session) 
 		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
 		// Past its bound the session is no longer completed (ExpiredWhy):
 		// it ends cold, as a driver that finds it so ends it.
-		if err != nil || !owned(cur, done, SessionRestored) || d[completedKey] != "" || s.ExpiredWhy(cur) != "" {
+		if err != nil || !owned(cur, done, RestoredUncompleted) || s.ExpiredWhy(cur) != "" {
 			return false, nil
 		}
 		d[completedKey] = s.now().UTC().Format(time.RFC3339Nano)
@@ -488,6 +488,41 @@ func (s *Sessions) FlipColdSeen(ctx context.Context, ns string, seen *Session, w
 	return flipped && err == nil, err
 }
 
+// ExpireStranded ends cold every session past its bound (ExpiredWhy),
+// each by FlipColdSeen on the session as listed, still expired at the
+// write. A driver runs from a placeholder; a session left with none (a
+// restored one whose pods are gone, a pending one no placeholder reached)
+// is ended here, by the agents' periodic sweep, so every state has a
+// bounded exit. A completed session never expires. It returns how many
+// it ended.
+func (s *Sessions) ExpireStranded(ctx context.Context) (int, error) {
+	l, err := s.Client.CoreV1().ConfigMaps(s.Namespace).List(ctx, metav1.ListOptions{LabelSelector: "nvsnap.io/ns-session=true"})
+	if err != nil {
+		return 0, err
+	}
+	ended := 0
+	var errs []error
+	for i := range l.Items {
+		sess, err := sessionFrom(&l.Items[i])
+		if err != nil {
+			continue
+		}
+		why := s.ExpiredWhy(sess)
+		if why == "" {
+			continue
+		}
+		flipped, err := s.FlipColdSeen(ctx, sess.Namespace, sess, "no driver ended it: "+why, true)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if flipped {
+			ended++
+		}
+	}
+	return ended, errors.Join(errs...)
+}
+
 // sameSession reports whether cur is the session seen was read from: the
 // same record, claim and creation (not reset since).
 func sameSession(cur, seen *Session) bool {
@@ -499,8 +534,17 @@ func sameSession(cur, seen *Session) bool {
 // session no restore began in). A session reset, or ended and opened
 // again, for a newer attempt is never an older attempt's.
 func owned(cur, mine *Session, state string) bool {
+	if state == RestoredUncompleted {
+		return owned(cur, mine, SessionRestored) && cur.CompletedAt.IsZero()
+	}
 	return cur != nil && mine != nil && cur.State == state && sameSession(cur, mine) && cur.Restorer == mine.Restorer
 }
+
+// RestoredUncompleted is, for Owns and owned, a restored session not yet
+// completed (CompletedAt zero): the state every write that makes a
+// restore serve, or undoes it, is fenced on. A completed session serves,
+// and no such write touches it.
+const RestoredUncompleted = "restored, not completed"
 
 // Owns reports whether namespace ns's session, as it is now, is still the
 // attempt mine, in state (owned). What an attempt writes or deletes
@@ -610,7 +654,7 @@ func (s *Sessions) EndRestored(ctx context.Context, ns string, done *Session, wh
 		moved = false
 		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
 		// A completed session serves: it is never rolled back.
-		if err != nil || !owned(cur, done, SessionRestored) || d[completedKey] != "" {
+		if err != nil || !owned(cur, done, RestoredUncompleted) {
 			return false, nil
 		}
 		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)

@@ -203,6 +203,16 @@ func (c *criuAutoRestorer) resolveAbandonedVerifies(ctx context.Context, now tim
 		}
 		c.abandonVerify(ctx, key, ns, r.Data["startedAt"], now)
 	}
+	if n != nil {
+		// Last, after each record's own handling: a restore session no
+		// placeholder drives any more ends past its bound here
+		// (nscapture.Sessions.ExpireStranded).
+		if ended, err := n.sessions.ExpireStranded(ctx); err != nil {
+			c.a.log.WithError(err).Warn("namespace restore: cannot end every stranded restore session; trying on the next sweep")
+		} else if ended > 0 {
+			c.a.log.WithField("sessions", ended).Info("namespace restore: ended restore sessions no driver ended, past their bound")
+		}
+	}
 }
 
 // abandonVerify abandons the capture of record key started at started,

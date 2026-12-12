@@ -315,6 +315,7 @@ go_test(
         "ns_quiesce_racy_test.go",
         "ns_quiesce_refusal_test.go",
         "ns_registrations_test.go",
+        "ns_restore_completed_fence_test.go",
         "ns_restore_drive_test.go",
         "ns_restore_review_test.go",
         "ns_restore_slot_order_test.go",

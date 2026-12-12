@@ -584,14 +584,21 @@ cannot serve again.
      UID (`patchPodUID`), so a same-name replacement is never marked
      restored. The registrations and restored marks are written only
      after `EndRestore` made the session the attempt's `restored`
-     (`Engine.Complete`), each preceded by `Owns`: nothing but the
-     attempt moves a restored session on, so no stale attempt marks a pod
-     or writes a registration. The restored condition, which lets the pod
+     (`Engine.Complete`), each preceded by `Owns` of the session still
+     `restored` and not completed (`RestoredUncompleted`; `owns`,
+     `still()`, `ownsRetrying`, `MarkCompleted` and `EndRestored` all use
+     it): once any driver completed the session, no other driver's
+     Complete writes again, so no stale attempt marks a pod or writes a
+     registration. A Complete never removes registrations itself, even
+     when its own writes fail: they may be another driver's, of a
+     completed, serving session. The restored condition, which lets the pod
      serve, is set only once the annotation landed; a mark that may pass
      is tried again for up to a minute. A Complete that fails for a reason
      that may not pass ends the session cold first (`EndRestored`,
-     compare-and-swap, refused once the session is completed), then
-     deletes its pods, restored ones too: completion and rollback each
+     compare-and-swap, refused once the session is completed), then,
+     only after that write landed and fenced on the session being cold,
+     deletes its pods, restored ones too, and with them the registrations
+     they own (owner references): completion and rollback each
      land by one compare-and-swap on the session, and whichever lands
      second changes nothing. One that may pass (a 429, a 5xx, its
      deadline: `RestoreWait`/2, and no later than the session's bound)
@@ -631,14 +638,18 @@ cannot serve again.
      capture (`Reset`). The agent prepares the registrations again from
      the record and the pods; each write, registration or mark, is fenced
      on the session and bound to the pod's UID, the same writes each
-     time. It then records `completedAt`
+     time. The mark records when the restore finished: the restoring
+     driver's own time, or for any other driver the session's `decidedAt`
+     (when it became `restored`), never the time of the later write. It then records `completedAt`
      (`MarkCompleted`, compare-and-swap on the session and its
      `restorer`, read back and retried when its reply is lost); the pods
      are recorded by the driver that completed it. Every placeholder's
      agent drives such a session, from a placeholder already marked
      restored too. Past `RestoreWait` after its decision, one still not
      completed is ended cold by any driver (a driver whose record is gone
-     too), and a completion that comes later is refused, and its pods, restored ones
+     too), or, when no placeholder is left to run a driver, by the agents'
+     periodic sweep (`ExpireStranded`, every session past its bound, after
+     each record's own handling), and a completion that comes later is refused, and its pods, restored ones
      too, are deleted; a completed one is never touched. Every session
      state thus has an exit that does not need the attempt that entered
      it, bounded in time. A placeholder of another session of the record

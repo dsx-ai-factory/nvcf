@@ -33,14 +33,20 @@ type RestoreEngine interface {
 	Restore(ctx context.Context, rec Record, placeholders []*corev1.Pod) error
 	// Complete makes the placeholders a restore restored into serve (the
 	// agent writes their registrations, then marks them restored), once
-	// the session says the restore is this attempt's, restored
-	// (Sessions.EndRestore), which nothing but this attempt moves on from.
-	// owns is checked right before each write. Any driver may call it for
-	// a restored session, more than once: the writes are the same. An
+	// the session is restored and not completed (Sessions.EndRestore).
+	// owns (RestoredUncompleted) is checked right before each write. Any
+	// driver may call it for such a session, more than once: the writes
+	// are the same. It never undoes what it wrote: a failure returns an
+	// error, and undoing is the driver's rollback (the session ends cold
+	// first, then the pods, which own the registrations, are deleted). An
 	// error that may pass (TransientAPIError, a deadline) leaves the
-	// session restored for the next driver; any other leaves them unable
-	// to serve: the driver ends the session cold and deletes them.
-	Complete(ctx context.Context, rec Record, placeholders []*corev1.Pod, owns func(context.Context) (bool, error)) error
+	// session restored for the next driver; any other makes the driver
+	// roll back.
+	//
+	// restoredAt is when the session became restored (its DecidedAt):
+	// the restored marks' time when this engine did not run the restore
+	// itself, so a container restart since is seen as one after it.
+	Complete(ctx context.Context, rec Record, placeholders []*corev1.Pod, restoredAt time.Time, owns func(context.Context) (bool, error)) error
 	// Delete deletes a placeholder that will not be restored, bound to
 	// its UID; its controller replaces it, and the replacement is
 	// admitted cold by the session.
@@ -402,7 +408,7 @@ func (d *RestoreDriver) finish(ctx context.Context, ns string, rec Record, mine 
 	done, cold := *mine, *mine
 	done.State, cold.State = SessionRestored, SessionCold
 	switch {
-	case owned(cur, &done, SessionRestored):
+	case owned(cur, &done, RestoredUncompleted):
 		return d.complete(ctx, ns, rec, cur, ph, took)
 	case owned(cur, &cold, SessionCold):
 		// Its pods, restored ones too, are deleted by every driver, and
@@ -426,7 +432,9 @@ func (d *RestoreDriver) finish(ctx context.Context, ns string, rec Record, mine 
 // cold (Sessions.EndRestored).
 func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, done *Session, ph []*corev1.Pod, took time.Duration) (outcome, detail string, err error) {
 	bg := context.WithoutCancel(ctx)
-	owns := d.ownsRetrying(ns, done, SessionRestored)
+	// Restored and not completed: once any driver completed the session,
+	// none of this one's writes lands on it.
+	owns := d.ownsRetrying(ns, done, RestoredUncompleted)
 	// Within the session's bound (ExpiredWhy): a completion past it is
 	// refused (MarkCompleted), and the session ends cold.
 	limit := min(d.Sessions.Config.RestoreWait/2, done.DecidedAt.Add(d.Sessions.Config.RestoreWait).Sub(d.Sessions.now()))
@@ -434,7 +442,7 @@ func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, don
 		return "", "", errors.New("restored, and past its bound before it could be completed; the next driver ends it cold")
 	}
 	cctx, cancel := context.WithTimeout(bg, limit)
-	cerr := d.Engine.Complete(cctx, rec, ph, owns)
+	cerr := d.Engine.Complete(cctx, rec, ph, done.DecidedAt, owns)
 	cancel()
 	if cerr == nil {
 		completed, mine, err := d.markCompleted(ctx, ns, done)
@@ -445,7 +453,7 @@ func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, don
 			return OutcomeElsewhere, "restored; the session moved on before its completion was recorded", nil
 		}
 		if mine {
-			d.Engine.RecordRestored(bg, rec, ph, took, owns)
+			d.Engine.RecordRestored(bg, rec, ph, took, d.ownsRetrying(ns, done, SessionRestored))
 		}
 		return OutcomeRestored, "", nil
 	}

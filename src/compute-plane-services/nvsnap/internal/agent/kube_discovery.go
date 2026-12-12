@@ -311,8 +311,11 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 
 // writeRestoredRegistrationsWhile is writeRestoredRegistrations with
 // still, when set, checked right before each registration's write: once
-// it fails, nothing more is written, and nothing written is removed (the
-// pods are no longer this restore's to change); its error is returned.
+// it fails, nothing more is written; its error is returned. With still
+// set, a failure never removes registrations: they may be another
+// driver's, of a completed, serving restore (a namespace restore's
+// Complete). Undoing them is the namespace restore's rollback: its
+// session ends cold first, then its pods, which own them, are deleted.
 func (a *Agent) writeRestoredRegistrationsWhile(ctx context.Context, regs []pendingRegistration, still func() error) error {
 	if len(regs) == 0 {
 		return nil
@@ -339,6 +342,9 @@ func (a *Agent) writeRestoredRegistrationsWhile(ctx context.Context, regs []pend
 	}
 	if last == nil {
 		return nil
+	}
+	if still != nil {
+		return fmt.Errorf("write the restored ranks' registrations: %w", last)
 	}
 	pods := make([]*corev1.Pod, 0, len(regs))
 	for _, r := range regs {

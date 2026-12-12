@@ -20,7 +20,7 @@ func TestNSRestoreCompleteRegistersEachSlotsOwnPod(t *testing.T) {
 	listOrder := []*corev1.Pod{ph[2], ph[0], ph[1]}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Complete(ctx, view, listOrder, func(context.Context) (bool, error) { return true, nil })
+	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Complete(ctx, view, listOrder, time.Time{}, func(context.Context) (bool, error) { return true, nil })
 	l, lerr := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").List(ctx, metav1.ListOptions{})
 	if lerr != nil {
 		t.Fatal(lerr)

@@ -92,7 +92,7 @@ func (f *fakeRestorer) RecordRestored(ctx context.Context, _ Record, _ []*corev1
 	}
 }
 
-func (f *fakeRestorer) Complete(ctx context.Context, _ Record, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
+func (f *fakeRestorer) Complete(ctx context.Context, _ Record, ph []*corev1.Pod, _ time.Time, owns func(context.Context) (bool, error)) error {
 	ok, err := owns(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
