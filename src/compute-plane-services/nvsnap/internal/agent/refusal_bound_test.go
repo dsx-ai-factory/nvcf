@@ -111,9 +111,15 @@ func TestRefusalRecordAtTheBoundFailsClosed(t *testing.T) {
 	a, key := refusalAgent(t, full)
 	sizeLimitKube(a.kubeClient.(*fake.Clientset))
 	c := &criuAutoRestorer{a: a}
-	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, preflightRefusalPrefix+"kv-0: MPTCP", logrus.NewEntry(logrus.New()))
+	var logs strings.Builder
+	lg := logrus.New()
+	lg.SetOutput(&logs)
+	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, preflightRefusalPrefix+"kv-0: MPTCP", logrus.NewEntry(lg))
 	if err != nil && !errors.Is(err, errRefusalAliasUnwritten) {
 		t.Fatalf("recordRefusal = %v: the leader is never settled", err)
+	}
+	if n := strings.Count(logs.String(), "the refusal record is full"); n != 1 {
+		t.Errorf("logged the full record %d times, want once:\n%s", n, logs.String())
 	}
 	d := boundRecord(t, a, key)
 	if n := dataBytes(d); n > configMapLimit {

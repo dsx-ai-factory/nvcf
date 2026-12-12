@@ -1886,6 +1886,7 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 	t, _ := c.attempted.LoadOrStore(pending, bundle+"/"+c.a.config.NodeName+"-"+strconv.FormatInt(time.Now().UnixNano(), 36))
 	token := t.(string)
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	markedFull := false // this write marked the record full (refusalsFull)
 	record, err := c.takeGroupRecord(ctx, key, drv, leader, len(uris), func(d, prev map[string]string) {
 		refusedBefore := false
 		if isRefusal(prev) {
@@ -1913,7 +1914,9 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 				}
 			}
 		}
+		markedFull = false
 		if refusalsFull(d) {
+			markedFull = prev[refusalsFullKey] != bundle
 			d[refusalsFullKey] = bundle
 		}
 		d[refusalKeyPrefix+nsUID] = token
@@ -1961,6 +1964,10 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 			c.attempted.CompareAndDelete(pending, token)
 			return nil // another agent captures it
 		}
+	}
+	if record != nil && markedFull && record.Data[refusalsFullKey] == bundle {
+		log.WithFields(logrus.Fields{"criuGroup": key, "bundle": bundle, "entries": refusalEntriesMax}).
+			Warn("CRIU group capture: the refusal record is full; every namespace of the configuration falls back under this agent bundle until the record is deleted or another bundle's agents run")
 	}
 	if record != nil && c.attempted.CompareAndDelete(pending, token) {
 		// Observed once, when the refusal is known written: before the

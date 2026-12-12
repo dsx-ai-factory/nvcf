@@ -222,6 +222,11 @@ count as captures.
 refusal's text. No outcomes at all: check that the chart's `captureMethod` is `criu`, and the agents' logs for
 `CRIU group capture: skipped`.
 
+A refusal record holds at most 2048 namespaces' refusals. When it is full, the agent logs warning `the refusal record is
+full`, and every namespace of that configuration falls back under that agent bundle. To clear it, delete the record
+named in the line's `criuGroup` field: `kubectl -n nvsnap-system delete cm nvsnap-criu-group-<key>`. The next capture
+preflights again.
+
 ## NvsnapRecordsMissing
 
 **Means:** an agent leads the capture-record inventory (`nvsnap_inventory_leader == 1`) but exports no
