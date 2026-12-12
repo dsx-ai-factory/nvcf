@@ -1234,6 +1234,10 @@ func (a *Agent) listCheckpointFilesHandler(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "failed to read directory", http.StatusNotFound)
 		return
 	}
+	if real, rerr := filepath.EvalSymlinks(targetDir); rerr != nil || !servesResolved(serves, checkpointDir, real, true) {
+		http.Error(w, "failed to read directory", http.StatusNotFound)
+		return
+	}
 
 	entries, err := os.ReadDir(targetDir)
 	if err != nil {
@@ -1374,6 +1378,24 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 	return serves, true
 }
 
+// servesResolved reports whether serves allows real, a path with its links
+// resolved, under checkpoint directory root (resolved too): a path outside
+// it, or one that cannot be told, is not served.
+func servesResolved(serves func(rel string, dir bool) bool, root, real string, dir bool) bool {
+	if serves == nil {
+		return false
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return serves(filepath.ToSlash(rel), dir)
+}
+
 // ensureLocalHandler runs EnsureLocal synchronously and returns once
 // the checkpoint dir is materialized on this node (or all tiers
 // failed). The restore caller polls /v1/checkpoints/{id}/files to
@@ -1435,9 +1457,11 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
-	if serves, ok := a.peerServes(w, r, id, false); !ok {
+	serves, ok := a.peerServes(w, r, id, false)
+	if !ok {
 		return
-	} else if !serves(filepath.ToSlash(relPath), false) {
+	}
+	if !serves(filepath.ToSlash(relPath), false) {
 		http.Error(w, "file not found", http.StatusNotFound)
 		return
 	}
@@ -1454,6 +1478,13 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// What a link leads to is served only if it is served itself: a
+	// listed path that is a link must not hand out a file the serving
+	// rules leave out (a private one the manifest does not list).
+	if !servesResolved(serves, checkpointDir, targetFile, false) {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
 	info, err := os.Stat(targetFile)
 	if err != nil {
 		http.Error(w, "file not found", http.StatusNotFound)
