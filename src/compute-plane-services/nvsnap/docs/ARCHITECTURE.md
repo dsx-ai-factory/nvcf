@@ -491,7 +491,14 @@ is a group record: a ConfigMap naming every member's checkpoint
    list in a peer field (`etcd-0.etcd:2379,etcd-1.etcd:2379`, split at
    commas and white space; a part whose host cannot be told is refused),
    any URL's host, and a whole value that is `name:port` outside a name
-   field (a model name such as `llama3:70` is a name).
+   field (a model name such as `llama3:70` is a name). Beyond those,
+   every value of any field is scanned whole (`namespaceLocalAnywhere`):
+   split at commas, semicolons and white space, each part's URL structure
+   (scheme, user, port, path, query, fragment) taken off, a part left as
+   a clean name of two to four labels is judged as above; a part that
+   does not split cleanly (`--endpoints=etcd-0.etcd:2379`) is refused
+   when one of its dotted names holds a known Service or the subdomain as
+   a label after its first, or when the Services are not known.
    `<service>.<another namespace>`, a public name whose last label is no
    Service, a name of five labels or more, and one with a trailing dot
    resolve alike in every namespace and pass; `<service>.<the capture

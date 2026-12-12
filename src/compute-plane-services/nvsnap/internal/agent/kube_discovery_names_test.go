@@ -29,7 +29,8 @@ func runtimeDataHost(t *testing.T, v map[string]any) string {
 // node's name, refuses the capture; other names pass.
 func TestRegistrationNamesFollowThePod(t *testing.T) {
 	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "w-0", Subdomain: "grp", Namespace: "ns1", Node: "node-a",
-		TargetHeadless: []string{"grp"}} // the restore namespace has the subdomain's headless Service
+		TargetHeadless: []string{"grp"}, // the restore namespace has the subdomain's headless Service
+		Services:       []string{"grp"}, ServicesListed: true}
 	for _, tc := range []struct {
 		name string
 		to   podIdentity

@@ -875,6 +875,10 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 				other = h
 				return s
 			}
+			if h := namespaceLocalAnywhere(s, own, place); h != "" {
+				other = h
+				return s
+			}
 		}
 		if at.role() == roleName {
 			other = judgeName(s, ownIPs, own, place)
@@ -946,6 +950,13 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 			host = h
 		}
 	}
+	return localName(host, own, place)
+}
+
+// localName is host when it resolves through place's namespace (own's
+// names by the target namespace's headless Services, any other by
+// namespaceLocal), else "".
+func localName(host string, own, place podIdentity) string {
 	if kind, ok := own.nameKind(host); ok {
 		// The placeholder's own name: its bare hostname (dotted or not,
 		// /etc/hosts) and its pod DNS name resolve anywhere;
@@ -962,6 +973,73 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 		return ""
 	}
 	return host
+}
+
+// namespaceLocalAnywhere scans a whole value of any field for a name
+// that resolves through place's namespace, wherever it sits: the value
+// is split at ',', ';' and white space, and each part's URL structure
+// (scheme://, user@, :port, /path, ?query, #fragment) taken off. A part
+// left as a clean name of two to four labels is judged by localName. A
+// part that does not split cleanly (other characters around its host)
+// is refused when one of its dotted names holds a known Service, or the
+// subdomain, as a label after its first, or when the Services are not
+// known (fail closed). One-label names are left to namespaceLocalHost:
+// outside a host's place a lone word is not a host.
+func namespaceLocalAnywhere(s string, own, place podIdentity) string {
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) }) {
+		host, clean := partHost(part)
+		if clean {
+			if strings.Contains(host, ".") {
+				if h := localName(host, own, place); h != "" {
+					return h
+				}
+			}
+			continue
+		}
+		for _, chunk := range strings.FieldsFunc(part, func(r rune) bool { return r != '.' && r != '_' && !isDNSLabelRune(r) }) {
+			labels := strings.Split(strings.Trim(chunk, "."), ".")
+			for _, l := range labels[1:] {
+				if !place.ServicesListed || strings.EqualFold(l, place.Subdomain) ||
+					slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(l, svc) }) {
+					return chunk
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// partHost takes a URL's structure off part (scheme://, user@, /path,
+// ?query, #fragment, :port) and reports whether what is left is a clean
+// name: DNS label characters and dots only. A bracketed IPv6 address is
+// clean and never a name.
+func partHost(part string) (string, bool) {
+	h := part
+	if _, rest, ok := strings.Cut(h, "://"); ok {
+		h = rest
+	}
+	if i := strings.IndexAny(h, "/?#"); i >= 0 {
+		h = h[:i]
+	}
+	if i := strings.LastIndexByte(h, '@'); i >= 0 {
+		h = h[i+1:]
+	}
+	if strings.HasPrefix(h, "[") {
+		return "", strings.HasSuffix(h, "]") || strings.Contains(h, "]:")
+	}
+	if host, port, err := net.SplitHostPort(h); err == nil && port != "" && strings.Trim(port, "0123456789") == "" {
+		h = host
+	}
+	for _, r := range h {
+		if r != '.' && r != '_' && !isDNSLabelRune(r) {
+			return h, false
+		}
+	}
+	return h, true
+}
+
+func isDNSLabelRune(r rune) bool {
+	return r < 0x80 && strings.ContainsRune(dnsLabelChars, r)
 }
 
 // namespaceLocalInList is namespaceLocalHost for each part of a peer

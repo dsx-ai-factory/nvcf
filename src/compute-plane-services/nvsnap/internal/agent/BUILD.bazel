@@ -295,6 +295,7 @@ go_test(
         "kube_discovery_corpus_test.go",
         "kube_discovery_crossns_test.go",
         "kube_discovery_every_address_test.go",
+        "kube_discovery_host_lists_test.go",
         "kube_discovery_host_test.go",
         "kube_discovery_hostile_test.go",
         "kube_discovery_keyaware_test.go",
