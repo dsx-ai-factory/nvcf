@@ -158,8 +158,18 @@ static unsigned long long next_va = 0x40000000ULL;
 CUresult cuMemAddressReserve(unsigned long long *va, size_t n, size_t al, unsigned long long a, unsigned long long f)
 { (void)al; (void)a; (void)f; *va = __atomic_fetch_add(&next_va, n + (2 << 20), __ATOMIC_SEQ_CST); return 0; }
 int stub_access;  /* cuMemSetAccess calls */
+int stub_access_us, stub_access_now, stub_access_max;  /* each call's time in the driver; calls in it, most at once */
 CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c)
-{ (void)va; (void)n; (void)d; (void)c; __atomic_add_fetch(&stub_access, 1, __ATOMIC_SEQ_CST); return 0; }
+{
+    (void)va; (void)n; (void)d; (void)c;
+    __atomic_add_fetch(&stub_access, 1, __ATOMIC_SEQ_CST);
+    int now = __atomic_add_fetch(&stub_access_now, 1, __ATOMIC_SEQ_CST), m;
+    while ((m = __atomic_load_n(&stub_access_max, __ATOMIC_SEQ_CST)) < now &&
+           !__atomic_compare_exchange_n(&stub_access_max, &m, now, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    if (stub_access_us) usleep(stub_access_us);
+    __atomic_sub_fetch(&stub_access_now, 1, __ATOMIC_SEQ_CST);
+    return 0;
+}
 /* Device memory: CUmemAllocationProp's location.type (the probe checks
  * the offset) is CU_MEM_LOCATION_TYPE_DEVICE. */
 unsigned long long stub_numa_h;  /* this handle is HOST_NUMA memory (location.type 3) */
@@ -266,7 +276,7 @@ static void *creator(void *arg)
     return arg;
 }
 
-extern int stub_maps, stub_map_ok, stub_refs[512], stub_over_released, stub_access;
+extern int stub_maps, stub_map_ok, stub_refs[512], stub_over_released, stub_access, stub_access_us, stub_access_max;
 extern unsigned long long stub_over_h;
 /* "release" then "load" of the app's shared allocations, as do_release and
  * do_load run them (mu held; "release" turns on handle virtualization). */
@@ -728,6 +738,19 @@ int main(int argc, char **argv)
         pthread_join(t, NULL);
         printf("access_after_open=%d\n", __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST) - base);
         printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "accessrace")) {
+        /* Two app threads change access at once: each driver call and its
+         * bookkeeping (acc_merge) must be one step, or the driver can end
+         * on one thread's access while the record keeps the other's, and
+         * "remap" replays the wrong one. */
+        stub_access_us = 200000;
+        pthread_t t[2];
+        for (int i = 0; i < 2; i++) pthread_create(&t[i], NULL, accessor, NULL);
+        for (int i = 0; i < 2; i++) pthread_join(t[i], NULL);
+        printf("access_calls=%d\n", __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST));
+        printf("access_at_once=%d\n", __atomic_load_n(&stub_access_max, __ATOMIC_SEQ_CST));
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "mapquiesce")) {
@@ -1388,6 +1411,14 @@ class GateSync(unittest.TestCase):
         self.assertEqual(out["access_while_closed"], "0", "cuMemSetAccess passed the closed memory gate")
         self.assertEqual(out["access_after_open"], "1", out)
         self.assertEqual(out["inflight_after"], "0", "an access change left the memory gate held")
+
+    def test_app_access_changes_do_not_overlap(self):
+        # CodeRabbit (#3996, DMGDn): the driver call ran outside mu, so two
+        # app threads' calls could finish in one order and their bookkeeping
+        # commit in the other.
+        out = self.probe("accessrace")
+        self.assertEqual(out["access_calls"], "2", out)
+        self.assertEqual(out["access_at_once"], "1", "two app cuMemSetAccess calls were in the driver at once")
 
     def test_releases_wait_at_the_memory_gate(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "releasegate"], capture_output=True, text=True, timeout=60)

@@ -2348,6 +2348,12 @@ static void do_release(char *reply, size_t n, const char *args)
             r = maps[i].dead ? dead_unmap(&maps[i]) : REAL(r_unmap, "cuMemUnmap")(maps[i].va, maps[i].size);
             if (r == CUDA_SUCCESS) maps[i].down = 1, maps[i].dead = 0;
             nm++;
+        } else if (maps[i].gone) {
+            /* Down, but a failed dead_map or dead_unmap left granules of
+             * the dead allocation mapped there: unmap them before it is
+             * released below. A failure fails "release". */
+            what = "unmap what is left of a stale CUDA IPC mapping";
+            if ((r = dead_unmap(&maps[i])) == CUDA_SUCCESS) maps[i].dead = 0;
         }
     /* Nothing maps the dead allocations now (see dead_map): ours, never
      * the app's, so the checkpoint must not hold them. */
@@ -4567,19 +4573,22 @@ static void acc_merge(struct map *m, const CUmemAccessDesc *d, size_t n)
  * the owning GPU has access to what "release" copies (owner_access), and
  * an access the app takes away after that would leave the copy reading
  * memory it cannot. The shim's own access changes (remap, load) call the
- * driver directly and are not held. */
+ * driver directly and are not held. The driver call runs under mu, with
+ * its bookkeeping: two app threads' changes then land in the driver and
+ * in acc in the same order, so "remap" replays the driver's last one. */
 static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc *d, size_t n)
 {
+    __typeof__(r_set_access) set = REAL(r_set_access, "cuMemSetAccess");  /* before mu, as mem_retain */
     gate_enter(&mgate);
-    CUresult r = REAL(r_set_access, "cuMemSetAccess")(va, size, d, n);
+    pthread_mutex_lock(&mu);
+    CUresult r = set ? set(va, size, d, n) : CUDA_ERROR_NOT_FOUND;
     if (r == CUDA_SUCCESS) {
-        pthread_mutex_lock(&mu);
         for (int i = 0; i < n_maps; i++)
             if (maps[i].va >= va && maps[i].va < va + size) acc_merge(&maps[i], d, n);
         for (int i = 0; i < n_mcmaps; i++)
             if (mcmaps[i].va >= va && mcmaps[i].va < va + size) acc_merge(&mcmaps[i], d, n);
-        pthread_mutex_unlock(&mu);
     }
+    pthread_mutex_unlock(&mu);
     gate_exit(&mgate);
     return r;
 }
@@ -5570,7 +5579,10 @@ static CUresult w_ipc_close(CUdeviceptr va)
      * while this waited may have put the dead allocation over the range
      * (dead_map), one mapping per granule, or taken it away. Dead: unmap
      * this range only; the dead allocation stays, for other ranges, until
-     * "release" or exit. */
+     * "release" or exit. The record goes only once the reservation is
+     * freed: a failed free keeps it with every granule gone, so a retried
+     * close frees it again instead of taking the driver's own close. */
+    __typeof__(&cuMemAddressFree) afree = (__typeof__(&cuMemAddressFree))cuda_sym("cuMemAddressFree");  /* before mu */
     CU(cuCtxSynchronize);
     gate_enter(&mgate);
     pthread_mutex_lock(&mu);
@@ -5580,15 +5592,23 @@ static CUresult w_ipc_close(CUdeviceptr va)
     if (i >= 0 && maps[i].dead) {
         size = maps[i].size;
         if ((r = dead_unmap(&maps[i])) == CUDA_SUCCESS) {
-            DEL(maps, i);
-            imps_forget();
-            imps_trim();
+            if ((r = afree ? afree(va, size) : CUDA_ERROR_NOT_FOUND) == CUDA_SUCCESS) {
+                DEL(maps, i);
+                imps_forget();
+                imps_trim();
+            } else {  /* unmapped, not freed: every granule is gone */
+                size_t ng = maps[i].size / maps[i].dead;
+                if (!(maps[i].gone = malloc(ng))) { logf_("out of memory"); abort(); }  /* as PUSH */
+                memset(maps[i].gone, 1, ng);
+                maps[i].down = 1;
+            }
         }
         pthread_mutex_unlock(&mu);
-    } else {
-        pthread_mutex_unlock(&mu);
-        r = mem_unmap(va, size);
+        gate_exit(&mgate);
+        return r;
     }
+    pthread_mutex_unlock(&mu);
+    r = mem_unmap(va, size);
     gate_exit(&mgate);
     return r == CUDA_SUCCESS ? CU(cuMemAddressFree, va, size) : r;
 }

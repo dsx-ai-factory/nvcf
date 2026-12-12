@@ -300,7 +300,26 @@ CUresult cuMemAddressReserve(CUdeviceptr *va, size_t s, size_t a, CUdeviceptr f,
     *va = 0x70000000;
     return 0;
 }
-CUresult cuMemAddressFree(CUdeviceptr va, size_t s) { (void)va; (void)s; return 0; }
+/* The driver's own close: no range this stub opens is one (the shim's
+ * CUDA IPC opens are cuMem mappings), so it refuses. */
+CUresult cuIpcCloseMemHandle(CUdeviceptr va) { (void)va; return CUDA_ERROR_INVALID_VALUE; }
+/* STUB_AFREE_FAIL_ONCE: the first address free at that address (hex)
+ * fails. stub_afrees: the address frees that succeeded there. */
+static int stub_afree_failed;
+int stub_afrees;
+CUresult cuMemAddressFree(CUdeviceptr va, size_t s)
+{
+    (void)s;
+    const char *bad = getenv("STUB_AFREE_FAIL_ONCE");
+    if (bad && strtoull(bad, NULL, 16) == va) {
+        if (!stub_afree_failed) {
+            stub_afree_failed = 1;
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        stub_afrees++;
+    }
+    return 0;
+}
 /* STUB_DTOH_FAIL: the copy out of the allocation mapped at that address
  * (hex) fails, as a GPU fault would. */
 CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr va, size_t n)
@@ -336,7 +355,7 @@ extern unsigned char *stub_mem[];
 int stub_imp_read(CUdeviceptr va);
 CUmemGenericAllocationHandle stub_h_at(CUdeviceptr va, size_t s);
 int stub_read(CUdeviceptr va, size_t s);
-extern int stub_creates, stub_unmaps, stub_releases, stub_retains;
+extern int stub_creates, stub_unmaps, stub_releases, stub_retains, stub_afrees;
 extern unsigned stub_last_types;
 
 #define SZ (2u << 20)
@@ -1283,14 +1302,14 @@ int main(int argc, char **argv)
             if (!strncmp(rep, "ok", 2)) {
                 int c0 = stub_creates;
                 pthread_t closer;
+                int closer_waited = 0;  /* the close was seen waiting in the memory gate */
                 if (getenv("IPC_CLOSE_DURING")) {  /* the app closes it while the checkpoint holds the gate */
                     pthread_create(&closer, NULL, ipc_closer, NULL);
-                    for (int w = 0; w < 5000; w++) {
+                    for (int w = 0; w < 5000 && !closer_waited; w++) {
                         pthread_mutex_lock(&gate_mu);
-                        int waiting = mgate.waiting;
+                        closer_waited = mgate.waiting > 0;
                         pthread_mutex_unlock(&gate_mu);
-                        if (waiting) break;
-                        usleep(1000);
+                        if (!closer_waited) usleep(1000);
                     }
                 }
                 do_release(rep, sizeof(rep), NULL);
@@ -1320,8 +1339,8 @@ int main(int argc, char **argv)
                     pthread_join(closer, NULL);
                     int left = 0;
                     for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
-                    snprintf(t, sizeof(t), " close_during=%d left_after_close_during=%d n_maps_after=%d",
-                             (int)ipc_close_r, left, n_maps);
+                    snprintf(t, sizeof(t), " closer_waited=%d close_during=%d left_after_close_during=%d n_maps_after=%d",
+                             closer_waited, (int)ipc_close_r, left, n_maps);
                     strcat(out, t);
                     dh = 0;  /* closed: no second checkpoint of it */
                 }
@@ -1335,6 +1354,31 @@ int main(int argc, char **argv)
                     snprintf(t, sizeof(t), " remap_retry_ok=%d close=%d left_after_close=%d n_maps=%d",
                              !strncmp(rr, "ok", 2), (int)cr, left, n_maps);
                     strcat(out, t);
+                }
+                if (getenv("IPC_CLOSE_TWICE") && !strncmp(rep, "ok", 2)) {  /* "resume", then a close, retried */
+                    gate_open();
+                    CUresult c1 = w_ipc_close(0x50000000);
+                    int kept = n_maps;
+                    CUresult c2 = w_ipc_close(0x50000000);
+                    int left = 0;
+                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
+                    snprintf(t, sizeof(t), " close1=%d maps_after_close1=%d close2=%d afrees=%d left_after_closes=%d "
+                             "maps_after_closes=%d", (int)c1, kept, (int)c2, stub_afrees, left, n_maps);
+                    strcat(out, t);
+                    dh = 0;
+                }
+                if (getenv("IPC_FAILED_REMAP_RELEASE")) {  /* the remap failed part way: the rollback's release */
+                    int rel0 = stub_releases;
+                    do_release(rep, sizeof(rep), NULL);
+                    int left = 0;
+                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
+                    int dead_held = 0;
+                    for (int d = 0; d < MAX_DEV; d++) dead_held += dead_h[d] != 0;
+                    snprintf(t, sizeof(t), " release_after_failed_remap_ok=%d left_after_release=%d dead_held=%d "
+                             "released_after_failed_remap=%d", !strncmp(rep, "ok", 2), left, dead_held,
+                             stub_releases - rel0);
+                    strcat(out, t);
+                    dh = 0;
                 }
                 if (dh) {  /* each granule reads the dead allocation, with GPU 0's access */
                     stub_mem[dh][0] = 0x3c;
@@ -2214,13 +2258,39 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["remap_retry_ok"], "0", out)
         self.assertEqual((out["close"], out["left_after_close"], out["n_maps"]), ("0", "0", "0"), out)
 
+    def test_release_after_a_failed_dead_map_unmaps_the_granule_left(self):
+        # CodeRabbit (#3996, DMGDl): the failed remap leaves one granule of
+        # the dead allocation mapped (gone). "release" skipped the range (it
+        # is down) and released the dead allocation under that granule.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_MAP_FAIL_VA="0x50100000",
+                            STUB_MAP_FAIL_NTH="1", STUB_UNMAP_FAIL_ONCE="0x50080000", IPC_FAILED_REMAP_RELEASE="1")
+        self.assertEqual((out["mapped5"], out["maps_down"]), ("1", "1"), out)  # as the test above
+        self.assertEqual(out["release_after_failed_remap_ok"], "1", out)
+        self.assertEqual((out["left_after_release"], out["dead_held"]), ("0", "0"), out)
+
+    def test_failed_address_free_of_a_dead_range_is_retried(self):
+        # CodeRabbit (#3996, DMGDr): the close dropped the record before the
+        # address free; when the free failed, a retried close found no record
+        # and took the driver's legacy close, so the reservation stayed.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_AFREE_FAIL_ONCE="0x50000000",
+                            IPC_CLOSE_TWICE="1")
+        self.assertTrue(out["remap"].startswith("ok"), out)
+        self.assertNotEqual(out["close1"], "0", out)
+        self.assertEqual(out["maps_after_close1"], "1", out)
+        self.assertEqual((out["close2"], out["afrees"]), ("0", "1"), out)
+        self.assertEqual((out["left_after_closes"], out["maps_after_closes"]), ("0", "0"), out)
+
     def test_close_waiting_through_a_checkpoint_unmaps_the_dead_granules(self):
         # CodeRabbit (#3996): the app's close chose the whole-range unmap
         # before waiting in the memory gate; the checkpoint then put the
         # dead allocation over the range, one mapping per granule. The
         # choice is now made in the gate.
         out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), IPC_CLOSE_DURING="1")
+        # The close waited in the gate through release and remap (CodeRabbit,
+        # DMGDy: a close that started late would pass the checks below).
+        self.assertEqual(out["closer_waited"], "1", out)
         self.assertTrue(out["remap"].startswith("ok"), out)
+        self.assertEqual((out["mapped5"], out["dead5"]), ("4", "4"), out)  # before the gate opens
         self.assertEqual((out["close_during"], out["left_after_close_during"], out["n_maps_after"]), ("0", "0", "0"),
                          out)
 
