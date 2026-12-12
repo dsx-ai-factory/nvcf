@@ -309,6 +309,7 @@ func (h *ResponsesHandlers) relayNativeResponsesStream(
 	if stream.terminal != nil {
 		h.recordNativeResponsesProviderTime(c, start, true)
 	}
+	h.recordNativeResponsesStreamTimes(c, start, stream, err)
 	h.finalizeNativeResponsesUsage(c, request, stream.terminal, true)
 	// A client that went away is not an upstream failure. A failed write can
 	// come before net/http cancels the request context, so check both.
@@ -489,6 +490,8 @@ type nativeResponsesStream struct {
 	// upstreamError is an error event that came before any terminal event. It
 	// ends the stream, and its message goes into the gateway's response.failed.
 	upstreamError *provider.UpstreamStreamError
+	// firstOutput is when the first output event (any `*.delta`) arrived.
+	firstOutput time.Time
 }
 
 // failureCause joins a read error with the upstream error event, if any, for the request log.
@@ -527,6 +530,9 @@ func (s *nativeResponsesStream) observeEvent(eventType string, event nativeRespo
 	}
 	if eventType == openairesponses.EventTypeResponseCreated && len(event.Response) > 0 {
 		s.createdResponse = event.Response
+	}
+	if s.firstOutput.IsZero() && strings.HasSuffix(eventType, ".delta") {
+		s.firstOutput = time.Now()
 	}
 	if terminal := nativeResponsesTerminalFromEvent(eventType, event); terminal != nil {
 		s.terminal = terminal
@@ -718,6 +724,39 @@ func (h *ResponsesHandlers) recordNativeResponsesProviderTime(
 		attribute.String("stream", boolLabel(stream)),
 		telemetry.FunctionIDAttribute(requestFunctionID(c)),
 	)
+}
+
+// recordNativeResponsesStreamTimes records the stream histograms that chat and
+// Messages streams record. A stream with no output event records no first token.
+func (h *ResponsesHandlers) recordNativeResponsesStreamTimes(
+	c *GatewayContext,
+	start time.Time,
+	stream nativeResponsesStream,
+	readErr error,
+) {
+	ctx := c.UserContext()
+	functionID := telemetry.FunctionIDAttribute(requestFunctionID(c))
+	status := "success"
+	if readErr != nil || stream.terminal == nil {
+		status = "error"
+	}
+	telemetry.RecordWithContext(
+		ctx,
+		h.handlers.observability.streamDuration,
+		time.Since(start).Seconds(),
+		attribute.String("endpoint", responsesEndpointPath),
+		attribute.String("status", status),
+		functionID,
+	)
+	if !stream.firstOutput.IsZero() {
+		telemetry.RecordWithContext(
+			ctx,
+			h.handlers.observability.streamFirstToken,
+			stream.firstOutput.Sub(start).Seconds(),
+			attribute.String("endpoint", responsesEndpointPath),
+			functionID,
+		)
+	}
 }
 
 func chatUsageFromResponses(usage *openairesponses.ResponseUsage) *models.ChatCompletionUsage {

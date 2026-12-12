@@ -1,0 +1,141 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package api
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	echo "github.com/labstack/echo/v4"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+
+	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
+)
+
+func TestCreateResponseStream_FirstOutputEvent_RecordsStreamHistograms(t *testing.T) {
+	const created = "event: response.created\n" +
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","created_at":1,"model":"company-name/model-name","output":[]}}` + "\n\n"
+	const completed = "event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","status":"completed","created_at":1,"model":"company-name/model-name","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}` + "\n\n"
+
+	tests := []struct {
+		name           string
+		firstEvent     string
+		wantFirstToken bool
+	}{
+		{
+			name: "text first",
+			firstEvent: "event: response.output_text.delta\n" +
+				`data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hi"}` + "\n\n",
+			wantFirstToken: true,
+		},
+		{
+			name: "reasoning first",
+			firstEvent: "event: response.reasoning_summary_text.delta\n" +
+				`data: {"type":"response.reasoning_summary_text.delta","sequence_number":1,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"think"}` + "\n\n",
+			wantFirstToken: true,
+		},
+		{
+			name: "function call first",
+			firstEvent: "event: response.function_call_arguments.delta\n" +
+				`data: {"type":"response.function_call_arguments.delta","sequence_number":1,"item_id":"fc_1","output_index":0,"delta":"{\"a\""}` + "\n\n",
+			wantFirstToken: true,
+		},
+		// A stream with no output event has no first token.
+		{name: "no output", firstEvent: "", wantFirstToken: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			previous := otel.GetMeterProvider()
+			otel.SetMeterProvider(meterProvider)
+			t.Cleanup(func() {
+				otel.SetMeterProvider(previous)
+				_ = meterProvider.Shutdown(context.Background())
+			})
+
+			handlers := NewHandlers(config.Default(), &stubResponsesProvider{
+				proxyHeader: http.Header{echo.HeaderContentType: []string{"text/event-stream"}},
+				proxyBody:   created + tt.firstEvent + completed,
+			}, nil)
+			e := echo.New()
+			e.Use(NewContextMiddleware(config.Default()))
+			handlers.AsResponsesHandlers().RegisterRoutes(e.Group(""))
+			req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+				strings.NewReader(`{"model":"fn-chat/company-name/model-name","input":"hello","stream":true}`))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+			}
+
+			metrics := collectMetrics(t, reader)
+			assertMetricHasAttributes(t, metrics, "llm_api_gateway_stream_duration_seconds",
+				map[string]string{"endpoint": "/v1/responses", "status": "success", "function_id": "fn-chat"})
+			firstToken := map[string]string{"endpoint": "/v1/responses", "function_id": "fn-chat"}
+			if tt.wantFirstToken {
+				assertMetricHasAttributes(t, metrics, "llm_api_gateway_stream_first_token_seconds", firstToken)
+				return
+			}
+			for _, metric := range metrics {
+				if metric.Name == "llm_api_gateway_stream_first_token_seconds" &&
+					metricDataHasAttributes(metric.Data, firstToken) {
+					t.Fatalf("first token recorded for a stream with no output event: %#v", metric.Data)
+				}
+			}
+		})
+	}
+}
+
+func TestCreateResponse_NonStream_RecordsNoStreamHistograms(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previous := otel.GetMeterProvider()
+	otel.SetMeterProvider(meterProvider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		_ = meterProvider.Shutdown(context.Background())
+	})
+
+	handlers := NewHandlers(config.Default(), &stubResponsesProvider{}, nil)
+	e := echo.New()
+	e.Use(NewContextMiddleware(config.Default()))
+	handlers.AsResponsesHandlers().RegisterRoutes(e.Group(""))
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses",
+		strings.NewReader(`{"model":"fn-chat/company-name/model-name","input":"hello"}`))
+	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	for _, metric := range collectMetrics(t, reader) {
+		switch metric.Name {
+		case "llm_api_gateway_stream_first_token_seconds", "llm_api_gateway_stream_duration_seconds":
+			t.Fatalf("non-stream request recorded %s: %#v", metric.Name, metric.Data)
+		}
+	}
+}
