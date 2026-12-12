@@ -4,16 +4,20 @@
 
 """Check that removing a Helm function instance stops its utils pod first.
 
-Runs the removal command given after "--" and watches the instance namespace.
+Watches the pods of the instance namespace, runs the removal command given
+after "--", and reads the pod events in the order the API server sent them.
 The utils pod runs the worker that sends requests to the chart, so a chart pod
-may be asked to stop only after the utils pod has stopped: it is gone, or the
-kubelet has deleted it again with grace period 0 because its containers exited.
+may be asked to stop only after the utils pod has stopped: it is deleted, or
+the kubelet has deleted it again with grace period 0 because its containers
+exited.
 """
 
 import argparse
 import json
+import queue
 import subprocess
 import sys
+import threading
 import time
 
 UTILS_POD = "utils"
@@ -27,81 +31,122 @@ def is_chart_pod(pod):
     return metadata["name"] not in NVCA_PODS and not metadata.get("annotations", {}).get(NVCA_INFRA_ANNOTATION)
 
 
-def has_stopped(pod):
-    metadata = pod["metadata"]
-    return "deletionTimestamp" in metadata and metadata.get("deletionGracePeriodSeconds") == 0
+def is_stopping(event, pod):
+    return event == "DELETED" or "deletionTimestamp" in pod["metadata"]
+
+
+def has_stopped(event, pod):
+    return event == "DELETED" or (is_stopping(event, pod) and pod["metadata"].get("deletionGracePeriodSeconds") == 0)
 
 
 class RemovalOrder:
-    """Follows the pods of one instance namespace across polls."""
+    """Follows the pod events of one instance namespace."""
 
     def __init__(self):
-        self.chart_pods = set()
+        self.utils_seen = False
         self.utils_stopped_at = None
         self.chart_stopped_at = None
-        self.removed = False
+        self.chart_pods = set()
+        self.chart_gone = set()
 
-    def observe(self, elapsed, pods):
-        """Records one poll and returns an error if a chart pod stopped first."""
-        utils = next((p for p in pods if p["metadata"]["name"] == UTILS_POD), None)
-        charts = {p["metadata"]["name"]: p for p in pods if is_chart_pod(p)}
-        stopping = sorted(name for name, pod in charts.items() if "deletionTimestamp" in pod["metadata"])
-        stopping += sorted(self.chart_pods - charts.keys())
-        self.chart_pods |= charts.keys()
-        utils_running = utils is not None and not has_stopped(utils)
-        if stopping and utils_running:
-            return f"chart pods {', '.join(stopping)} were asked to stop while the utils pod was running"
-        if not utils_running and self.utils_stopped_at is None:
-            self.utils_stopped_at = elapsed
-        if stopping and self.chart_stopped_at is None:
-            self.chart_stopped_at = elapsed
-        self.removed = utils is None and not charts
+    def observe(self, elapsed, event, pod):
+        """Records one watch event and returns an error if a chart pod stops first."""
+        name = pod["metadata"]["name"]
+        if name == UTILS_POD:
+            self.utils_seen = True
+            if self.utils_stopped_at is None and has_stopped(event, pod):
+                self.utils_stopped_at = elapsed
+        elif is_chart_pod(pod):
+            self.chart_pods.add(name)
+            if event == "DELETED":
+                self.chart_gone.add(name)
+            if is_stopping(event, pod):
+                if self.utils_stopped_at is None:
+                    return f"chart pod {name} was asked to stop while the utils pod was running"
+                if self.chart_stopped_at is None:
+                    self.chart_stopped_at = elapsed
         return None
 
+    @property
+    def removed(self):
+        return self.utils_stopped_at is not None and bool(self.chart_pods) and self.chart_pods <= self.chart_gone
 
-def kubectl_pods(context, *args):
-    result = subprocess.run(["kubectl", "--context", context, "get", "pods", *args, "-o", "json"],
-                            capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        print(f"kubectl get pods failed: {result.stderr.strip()}", file=sys.stderr)
-        return None
-    return json.loads(result.stdout)["items"]
+
+def read_events(stream, events):
+    """Queues each event of a kubectl JSON watch, then None when the watch ends."""
+    decoder, buffer = json.JSONDecoder(), ""
+    for line in stream:
+        buffer += line
+        if not line.rstrip().endswith("}"):
+            continue
+        try:
+            event, _ = decoder.raw_decode(buffer.strip())
+        except json.JSONDecodeError:
+            continue
+        events.put((event.get("type"), event.get("object")))
+        buffer = ""
+    events.put(None)
+
+
+def next_event(events, deadline):
+    try:
+        item = events.get(timeout=max(deadline - time.monotonic(), 0))
+    except queue.Empty:
+        sys.exit("the instance was not removed before the timeout")
+    if item is None:
+        sys.exit("the pod watch ended before the instance was removed")
+    if item[0] not in ("ADDED", "MODIFIED", "DELETED"):
+        sys.exit(f"the pod watch failed with a {item[0]} event")
+    return item
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
     parser.add_argument("--function-id", required=True)
-    parser.add_argument("--timeout", type=float, required=True, help="seconds to wait for the removal")
-    parser.add_argument("--interval", type=float, default=0.5, help="seconds between polls")
+    parser.add_argument("--timeout", type=float, required=True, help="seconds the whole check may take")
     parser.add_argument("removal", nargs="+", help="the removal command, after --")
     args = parser.parse_args()
+    deadline = time.monotonic() + args.timeout
+    kubectl = ["kubectl", "--context", args.context, "get", "pods"]
 
-    utils = [p for p in kubectl_pods(args.context, "--all-namespaces", "--selector", f"function-id={args.function_id}") or []
-             if p["metadata"]["name"] == UTILS_POD]
+    lookup = subprocess.run([*kubectl, "--all-namespaces", "--selector", f"function-id={args.function_id}", "-o", "json"],
+                            capture_output=True, text=True, timeout=args.timeout, check=False)
+    if lookup.returncode != 0:
+        sys.exit(f"kubectl get pods failed: {lookup.stderr.strip()}")
+    utils = [p for p in json.loads(lookup.stdout)["items"] if p["metadata"]["name"] == UTILS_POD]
     if len(utils) != 1:
         sys.exit(f"want one utils pod for function {args.function_id}, found {len(utils)}")
     namespace = utils[0]["metadata"]["namespace"]
-    order = RemovalOrder()
-    pods = kubectl_pods(args.context, "--namespace", namespace)
-    if pods is None or order.observe(0, pods) or order.utils_stopped_at is not None or not order.chart_pods:
-        sys.exit(f"want a running utils pod and chart pods in {namespace} before the removal")
 
-    start = time.monotonic()
-    removal = subprocess.run(args.removal, check=False)
-    if removal.returncode != 0:
-        sys.exit(f"removal command failed with exit code {removal.returncode}")
-    while not order.removed:
-        elapsed = time.monotonic() - start
-        if elapsed > args.timeout:
-            sys.exit(f"the instance in {namespace} was not removed within {args.timeout:g}s")
-        time.sleep(args.interval)
-        pods = kubectl_pods(args.context, "--namespace", namespace)
-        error = pods is not None and order.observe(time.monotonic() - start, pods)
-        if error:
-            sys.exit(error)
+    watch = subprocess.Popen([*kubectl, "--namespace", namespace, "--watch", "--output-watch-events", "-o", "json"],
+                             stdout=subprocess.PIPE, text=True)
+    events = queue.Queue()
+    threading.Thread(target=read_events, args=(watch.stdout, events), daemon=True).start()
+    try:
+        order = RemovalOrder()
+        while not (order.utils_seen and order.chart_pods):
+            event, pod = next_event(events, deadline)
+            order.observe(0, event, pod)
+            if is_stopping(event, pod) and (is_chart_pod(pod) or pod["metadata"]["name"] == UTILS_POD):
+                sys.exit(f"want a running utils pod and chart pods in {namespace} before the removal")
+        start = time.monotonic()
+        try:
+            removal = subprocess.run(args.removal, timeout=max(deadline - start, 0), check=False)
+        except subprocess.TimeoutExpired:
+            sys.exit("the removal command did not finish before the timeout")
+        if removal.returncode != 0:
+            sys.exit(f"removal command failed with exit code {removal.returncode}")
+        while not order.removed:
+            event, pod = next_event(events, deadline)
+            error = order.observe(time.monotonic() - start, event, pod)
+            if error:
+                sys.exit(error)
+    finally:
+        watch.kill()
+        watch.wait()
 
-    print(f"utils pod in {namespace} stopped by +{order.utils_stopped_at:.1f}s, "
+    print(f"utils pod in {namespace} stopped at +{order.utils_stopped_at:.1f}s, "
           f"chart pods {', '.join(sorted(order.chart_pods))} from +{order.chart_stopped_at:.1f}s")
     print("removal order: the utils pod stopped before the chart pods")
 
