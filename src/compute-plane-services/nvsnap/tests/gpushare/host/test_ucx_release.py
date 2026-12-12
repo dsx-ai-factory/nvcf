@@ -136,6 +136,9 @@ int stub_uaf;       /* calls on a destroyed object */
 int stub_efd = -1;  /* the live worker's event fd */
 int stub_fail_ep_create;  /* the next n ucp_ep_create calls fail (UCS_ERR_UNREACHABLE) */
 int stub_signals;  /* ucp_worker_signal calls that reached UCX */
+int stub_fail_mem_map;  /* the next n ucp_mem_map calls fail (UCS_ERR_NO_MEMORY) */
+int stub_fail_rkey_pack;  /* the next n ucp_rkey_pack calls fail (UCS_ERR_NO_MEMORY) */
+int stub_huge_address;  /* ucp_worker_query reports an address no malloc can hold */
 int stub_cancels;  /* ucp_request_cancel calls that reached UCX on a live worker */
 
 static struct o *mk(int kind)
@@ -231,7 +234,8 @@ ucs_status_t ucp_worker_query(ucp_worker_h w, ucp_worker_attr_t *a)
 {
     if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
     if (a->field_mask & UCP_WORKER_ATTR_FIELD_ADDRESS)
-        a->address = (ucp_address_t *)stamp(w), a->address_length = sizeof(struct stamp);
+        a->address = (ucp_address_t *)stamp(w),
+        a->address_length = stub_huge_address ? (size_t)1 << 62 : sizeof(struct stamp);
     return UCS_OK;
 }
 /* A request with a send callback completes at the next progress, which
@@ -303,6 +307,7 @@ ucs_status_t ucp_mem_map(ucp_context_h x, const ucp_mem_map_params_t *p, ucp_mem
 {
     CUmemGenericAllocationHandle h;
     if (!ok(x, 1)) return UCS_ERR_INVALID_PARAM;
+    if (stub_fail_mem_map > 0) { stub_fail_mem_map--; return UCS_ERR_NO_MEMORY; }
     cuMemRetainAllocationHandle(&h, p->address);
     *m = (ucp_mem_h)mk(4);
     return UCS_OK;
@@ -315,6 +320,7 @@ int stub_rkey_len;
 ucs_status_t ucp_rkey_pack(ucp_context_h x, ucp_mem_h m, void **b, size_t *n)
 {
     if (!ok(x, 1) || !ok(m, 4)) return UCS_ERR_INVALID_PARAM;
+    if (stub_fail_rkey_pack > 0) { stub_fail_rkey_pack--; return UCS_ERR_NO_MEMORY; }
     size_t len = stub_rkey_len > (int)sizeof(struct stamp) ? (size_t)stub_rkey_len : sizeof(struct stamp);
     unsigned char *p = malloc(len);
     void *s = stamp(m);
@@ -706,6 +712,9 @@ int plugin(char c, char *out, size_t n)
         if (s) fprintf(stderr, "first init:  %s\nlatest init: %s\n", first_init, stub_init);
     }
     else if (c == '#') { extern int stub_inits; s = stub_inits; }  /* inits that reached UCX */
+    else if (c == '7') { extern int stub_fail_mem_map; stub_fail_mem_map = 1; }  /* the next memory map fails */
+    else if (c == '8') { extern int stub_fail_rkey_pack; stub_fail_rkey_pack = 1; }  /* the next rkey pack fails */
+    else if (c == '9') { extern int stub_huge_address; stub_huge_address = 1; }  /* worker addresses no malloc holds */
     else if (c == 'g') {                                            /* a get on the endpoint 'O' made */
         ucp_request_param_t p = { .op_attr_mask = UCP_OP_ATTR_FIELD_MEMH, .memh = memh };
         ucs_status_ptr_t r = ucp_get_nbx(ep2, buf, 8, 0, rkey2, &p);
@@ -1134,6 +1143,50 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(rep.startswith("err"), rep)
         # (the failed rebuild leaves what it made held, as any failed step: UCX work keeps waiting)
         self.assertEqual(self.do("t"), "0 live=1,1,0,0,0,0 uaf=0", "the app's pipe was replaced")
+
+    def assert_poisoned_load(self, fail, after_first):
+        """A rebuild that fails part way (fail: the plugin command that
+        makes a step of it fail) leaves UCX half made again: the load says
+        the process must be replaced, every later load and resume refuses
+        at once, and nothing (a remap with a map included) makes anything (no second ucp_init into
+        the live context, no map over the live handle, no worker over a
+        closed stand-in)."""
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("#"), "1 live=1,1,1,1,1,0 uaf=0")  # ucp_init calls
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do(fail), "0 live=0,0,0,0,0,0 uaf=0")
+        rep = self.ctl("load")
+        self.assertTrue(rep.startswith("err UCX could not be made again (") and rep.endswith(
+            "it is half made again and never rebuilt: the process must be replaced"), rep)
+        self.assertEqual(self.do("s"), "0 " + after_first, "what the failed rebuild made")
+        for cmd in ("load", "resume", "load"):
+            rep = self.ctl(cmd)
+            self.assertIn("err UCX could not be made again before (see the log): it is half made again and never "
+                          "rebuilt: the process must be replaced", rep, cmd)
+            self.assertEqual(self.do("#"), "2 " + after_first, "%s made UCX objects on half a UCX" % cmd)
+        # A remap with the peers' map (here this process's own) revives no
+        # endpoint on half a UCX.
+        m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+        self.assertTrue(self.ctl("fabmap " + m).startswith("ok"))
+        rep = self.ctl("remap " + m)
+        self.assertIn("the process must be replaced", rep)
+        self.assertEqual(self.do("#"), "2 " + after_first, "remap made UCX objects on half a UCX")
+
+    def test_a_rebuild_whose_memory_map_fails_refuses_every_retry(self):
+        # Review of #4188: a retry ran ucp_init into the live context again
+        # (a leak), failed with EBADF on the worker whose stand-in the first
+        # rebuild closed, and would map memory over the live handle.
+        self.assert_poisoned_load("7", "live=1,1,0,0,0,0 uaf=0")
+
+    def test_a_rebuild_whose_rkey_pack_fails_refuses_every_retry(self):
+        self.assert_poisoned_load("8", "live=1,1,0,1,0,0 uaf=0")
+
+    def test_a_worker_address_no_malloc_can_hold_fails_the_rebuild_cleanly(self):
+        # ux_refresh_blobs copied into malloc's result unchecked: a crash.
+        self.assert_poisoned_load("9", "live=1,1,0,1,0,0 uaf=0")
+        self.assertIsNone(self.w.poll(), "the process died")
 
     def test_an_event_fd_number_the_app_reused_refuses_the_release_and_is_left_alone(self):
         # After a rebuild the app's event fd number is a dup of UCX's file.

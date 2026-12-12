@@ -27,7 +27,10 @@ processes over stopped and exits), resume. The test checks that
     (no node is left with its launches held), and the resume says so ("GPU launches let through before every node
     resumed");
   * without --sync-open the resume is as before: plain "resume", no
-    marker, no wait.
+    marker, no wait;
+  * a "load" whose reply says the process must be replaced (a UCX rebuild
+    that failed part way, nvsnap_ucx.c) fails the resume, by itself or
+    through the holder, without asking for a re-run.
 
 The fake rank must let the holder ptrace it: it allows any tracer
 (PR_SET_PTRACER), which Yama's ptrace_scope 1 honours; under scope 2 or 3
@@ -97,6 +100,10 @@ open_busy = len(sys.argv) > 2 and sys.argv[2] == "openbusy"
 doomed = len(sys.argv) > 2 and sys.argv[2] == "doomed"
 # A library whose "release" fails before the fence: it runs on as before.
 release_fails = len(sys.argv) > 2 and sys.argv[2] == "releasefails"
+# A library whose UCX rebuild failed part way: every "load" refuses (nvsnap_ucx.c).
+ucx_poisoned = len(sys.argv) > 2 and sys.argv[2] == "ucxpoisoned"
+UCX_POISONED = ("err UCX could not be made again (memory map: status -4): it is half made again and never rebuilt: "
+                "the process must be replaced")
 DOOMED = "err this process refused its RDMA release after its peers were fenced; it cannot run again (replace it)"
 # A library with "plan": "release" would save this many MiB (plan=N); without it, "plan" is unknown.
 # plan=N,M,...: the first "plan" answers N, the next M, and so on (the last
@@ -122,6 +129,8 @@ def serve():
         if doomed and verb == "release":
             refused = True
             rep = "err NCCL has not acknowledged 1 async event(s) of a queue pair or completion queue"
+        elif ucx_poisoned and verb == "load":
+            rep = UCX_POISONED
         elif release_fails and verb == "release":
             rep = "err cannot save GPU memory (stub)"
         elif refused and verb in ("resume", "open", "hold", "quiesce"):
@@ -456,6 +465,31 @@ class SyncOpen(unittest.TestCase):
         self.assertNotEqual(s.returncode, 0, out)
         self.assertIn("suspend failed and so did the rollback", out)
         self.assertIn("cannot run again", out)
+
+    def test_a_process_that_must_be_replaced_is_not_resumed_again(self):
+        # Review of #4188: a load that leaves UCX half made again cannot be
+        # retried; the resume must not tell the agent to re-run it.
+        self.start_rank("ucxpoisoned")
+        s = self.tool_run("--timeout-ms", "10000", "suspend", str(self.pid))
+        self.assertEqual(s.returncode, 0, "suspend failed:\n" + s.stdout + s.stderr)
+        holder = int(s.stdout.split("holder pid=")[1].split()[0])
+        self.addCleanup(self.kill_holder, holder)
+        # Through the holder.
+        r = self.tool_run("resume", str(self.pid), timeout=120)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("holder reported failure; pids stay frozen + CHECKPOINTED: the restore failed for good (a "
+                      "process must be replaced, above): replace the workload, do not re-run resume", out)
+        self.assertNotIn("(retry)", out)
+        # And by itself, after the holder hands the process over stopped.
+        st = self.tool_run("stop", str(self.pid))
+        self.assertEqual(st.returncode, 0, "stop failed:\n" + st.stdout + st.stderr)
+        r = self.tool_run("resume", str(self.pid), timeout=120)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("remap failed; pids left SIGSTOPped: the restore failed for good (a process must be replaced, "
+                      "above): replace the workload, do not re-run resume", out)
+        self.assertNotIn("re-run resume)", out)
 
     def test_sync_open_usage_is_checked(self):
         for args, want in ((["--sync-open", "1000", "resume"], "--sync-open goes with --fabric-map"),

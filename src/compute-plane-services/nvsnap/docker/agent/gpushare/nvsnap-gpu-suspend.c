@@ -517,6 +517,13 @@ static unsigned sync_open_ms;  /* --sync-open */
 static unsigned memory_vote_ms;  /* --memory-vote: the rollback's sync-open wait */
 static int sync_gate;  /* resume_unheld, with --sync-open: hold, then open_synced */
 static int held_fallback;  /* resume_held: processes resumed without the hold (see there) */
+/* A process replied that it must be replaced (its UCX was half made again
+ * by a failed load, nvsnap_ucx.c): no resume can bring it back, so the
+ * failure says so instead of asking for a re-run. Set by any ctl thread. */
+static int must_replace;
+#define MUST_REPLACE "must be replaced"
+#define REPLACE_NOTE ": the restore failed for good (a process " MUST_REPLACE ", above): replace the workload, " \
+                     "do not re-run resume"
 static long long clock_at = -1;  /* --clock-at, ns */
 static int resume_held(const int *pids, int n);
 
@@ -866,6 +873,7 @@ static int ctl_rep_ms(int pid, const char *cmd, char *out, size_t outlen, int qu
     }
     close(s);
     if (!quiet || strncmp(rep, "ok", 2)) printf("pid=%d %s: %s\n", pid, cmd, rep);
+    if (strncmp(rep, "ok", 2) && strstr(rep, MUST_REPLACE)) __atomic_store_n(&must_replace, 1, __ATOMIC_SEQ_CST);
     if (out) snprintf(out, outlen, "%s", rep);
     if (timed_out) return -4;
     if (!strncmp(rep, "err busy", 8)) return -2;
@@ -1339,10 +1347,12 @@ static int resume_unheld(const int *pids, int n)
     if (full_restore(pids, n) < 0) goto out;
     if (remap_all(pids, n) < 0) {
         /* Restored and unlocked, but shared mappings are missing: running
-         * would fault on them. Stay frozen; re-run resume. */
+         * would fault on them. Stay frozen; re-run resume (unless a
+         * process must be replaced: then no re-run can help). */
         for (int i = 0; i < n; i++) kill(pids[i], SIGSTOP);
         thaw_all(fz, n);
-        fprintf(stderr, "remap failed; pids left SIGSTOPped\n");
+        fprintf(stderr, "remap failed; pids left SIGSTOPped%s\n",
+                __atomic_load_n(&must_replace, __ATOMIC_SEQ_CST) ? REPLACE_NOTE : "");
         free(fz);
         return -1;
     }
@@ -1363,7 +1373,8 @@ out:
         /* Do not let CHECKPOINTED threads run: leave them stopped. */
         for (int i = 0; i < n; i++) kill(pids[i], SIGSTOP);
         thaw_all(fz, n);
-        fprintf(stderr, "resume failed; pids left SIGSTOPped (re-run resume)\n");
+        fprintf(stderr, "resume failed; pids left SIGSTOPped%s\n",
+                __atomic_load_n(&must_replace, __ATOMIC_SEQ_CST) ? REPLACE_NOTE : " (re-run resume)");
     }
     free(fz);
     return rc;
@@ -2292,7 +2303,7 @@ out:;
         printf("resume requested (signal %d)\n", sig);
         if (full_restore(pids, n) == 0 && remap_all(pids, n) >= 0) break;
         /* Stay frozen: a thawed CHECKPOINTED process would crash. */
-        write_file(result, "fail\n");
+        write_file(result, __atomic_load_n(&must_replace, __ATOMIC_SEQ_CST) ? "fail replace\n" : "fail\n");
     }
     thaw_all(fz, n);
     printf("thawed all pids\n");
@@ -2404,7 +2415,8 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s)
     cat_file(log, log_off);
     state_unlink(result);
     if (strncmp(buf, "ok", 2) != 0) {
-        fprintf(stderr, "holder reported failure; pids stay frozen + CHECKPOINTED (retry)\n");
+        fprintf(stderr, "holder reported failure; pids stay frozen + CHECKPOINTED%s\n",
+                !strncmp(buf, "fail replace", 12) ? REPLACE_NOTE : " (retry)");
         return -1;
     }
     return 0;

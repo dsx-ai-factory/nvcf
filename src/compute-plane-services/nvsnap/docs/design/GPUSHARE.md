@@ -934,6 +934,14 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   entries made by a raw system call (as Go's runtime makes them), while
   released, or by CRIU's restore. When the epoll sets cannot be read,
   `release` refuses.
+- **A rebuild that fails part way:** what it made again is live beside
+  what it did not, and a worker's stand-in event fd may be closed, so no
+  rebuild is tried again. `load` fails with `err UCX could not be made
+  again (...): ... the process must be replaced`; from then on every
+  `load`, `resume` and `remap` refuses at once and makes nothing (no
+  second `ucp_init` into a live context, no map over a live handle). UCX
+  work stays held. The tool's resume then says to replace the workload,
+  not to re-run resume.
 - **Clone semantics:** endpoints and rkeys from before are not made again
   unless a rebind revives them (below).
   Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or

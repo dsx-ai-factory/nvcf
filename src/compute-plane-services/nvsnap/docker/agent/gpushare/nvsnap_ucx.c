@@ -691,6 +691,15 @@ static struct ux_obj *ux_new_obj(enum ux_kind ux_kind, void *real, struct ux_ucp
 /* ---- The gate: new work waits while released. ------------------------- */
 
 static int ux_released;          /* 1 from the release until the rebuild */
+/* A rebuild failed part way (nvsnap_ucx_rebuild): what it made again is
+ * live beside what it did not, a worker's stand-in event fd is closed, and
+ * nothing tells the two apart. For good: every later rebuild, load or
+ * revive refuses and touches nothing (no second ucp_init into a live
+ * context, no map over a live handle), UCX work keeps waiting, and the
+ * process must be replaced. Set under ux_mu. */
+static int ux_poisoned;
+#define UX_POISONED_ERR "err UCX could not be made again before (see the log): it is half made again and never " \
+                        "rebuilt: the process must be replaced"
 static int ux_closed;            /* new work waits */
 static int ux_inflight;          /* calls inside UCX */
 static int ux_outstanding;       /* UCX-allocated requests not yet freed */
@@ -2354,15 +2363,15 @@ static ucs_status_t ux_refresh_blobs(struct ux_obj *o)
         if (b->type == 'A') {
             ucp_worker_attr_t a = { .field_mask = UCP_WORKER_ATTR_FIELD_ADDRESS };
             if ((s = o->lib->worker_query(o->real, &a)) != UCS_OK) break;
-            b->cur = malloc(a.address_length);
-            memcpy(b->cur, a.address, b->cur_len = a.address_length);
+            if ((b->cur = malloc(a.address_length))) memcpy(b->cur, a.address, b->cur_len = a.address_length);
+            else s = UCS_ERR_NO_MEMORY;
             o->lib->worker_release_address(o->real, a.address);
         } else {
             void *buf;
             size_t len;
             if ((s = o->lib->rkey_pack(o->parent->real, o->real, &buf, &len)) != UCS_OK) break;
-            b->cur = malloc(len);
-            memcpy(b->cur, buf, b->cur_len = len);
+            if ((b->cur = malloc(len))) memcpy(b->cur, buf, b->cur_len = len);
+            else s = UCS_ERR_NO_MEMORY;
             o->lib->rkey_buffer_release(buf);
         }
     }
@@ -2371,11 +2380,20 @@ static ucs_status_t ux_refresh_blobs(struct ux_obj *o)
 
 int nvsnap_ucx_rebuild(char *reply, size_t n, int hold)
 {
+    if (__atomic_load_n(&ux_poisoned, __ATOMIC_SEQ_CST)) {
+        snprintf(reply, n, "%s", UX_POISONED_ERR);
+        return -1;
+    }
     if (!ux_released) {
         if (!hold) nvsnap_ucx_open();  /* "resume" without a release, or without a rebind */
         return 0;
     }
     pthread_mutex_lock(&ux_mu);
+    if (ux_poisoned) {  /* a rebuild racing the one that failed */
+        pthread_mutex_unlock(&ux_mu);
+        snprintf(reply, n, "%s", UX_POISONED_ERR);
+        return -1;
+    }
     ucs_status_t s = UCS_OK;
     int nc = 0, nw = 0, nm = 0;
     const char *what = "";
@@ -2395,10 +2413,14 @@ int nvsnap_ucx_rebuild(char *reply, size_t n, int hold)
         else if (s != UCS_OK) what = "memory map";
     for (int k = 0; s == UCS_OK && k < ux_n_objs; k++)
         if ((s = ux_refresh_blobs(ux_objs[k])) != UCS_OK) what = "address or rkey";
+    /* Nothing can run on half a UCX, nor can it be made again: new work
+     * keeps waiting, for good (ux_poisoned). No undo is tried: what was
+     * made cannot be told from what was not. */
+    if (s != UCS_OK) __atomic_store_n(&ux_poisoned, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&ux_mu);
     if (s != UCS_OK) {
-        /* Nothing can run on half a UCX: new work keeps waiting. */
-        snprintf(reply, n, "err UCX could not be made again (%s: status %d)", what, (int)s);
+        snprintf(reply, n, "err UCX could not be made again (%s: status %d): it is half made again and never "
+                 "rebuilt: the process must be replaced", what, (int)s);
         return -1;
     }
     __atomic_add_fetch(&ux_generation, 1, __ATOMIC_SEQ_CST);
@@ -2603,6 +2625,11 @@ int nvsnap_ucx_revive(char *reply, size_t n)
 {
     int ne = 0, nk = 0, bad = 0;
     pthread_mutex_lock(&ux_mu);
+    if (ux_poisoned) {  /* no endpoint on half a UCX */
+        pthread_mutex_unlock(&ux_mu);
+        snprintf(reply, n, "%s", UX_POISONED_ERR);
+        return -1;
+    }
     for (int k = 0; k < ux_n_objs; k++) {
         struct ux_obj *o = ux_objs[k];
         if (o->kind != K_EP || !o->dead || !o->u.e.revivable || !o->parent || !o->parent->real) continue;

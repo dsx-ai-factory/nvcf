@@ -82,16 +82,35 @@ static void log_write(const char *b, size_t n)
     errno = e;
 }
 
+/* 1 on the thread holding omu (the object lists' lock, below), from
+ * omu_lock to omu_unlock_log. */
+static __thread int omu_mine;
+
+/* Lines logged while omu is held: queued here and written once omu is
+ * released (omu_unlock_log), so a stalled stderr reader never stalls a
+ * call holding omu (invariant 12), whatever the code that logs. Guarded
+ * by omu. A line that does not fit is dropped and counted. */
+static char logq_buf[4096];
+static size_t logq_n;
+static int logq_dropped;
+
+/* Every log line of this library: written now, or, on the thread holding
+ * omu, queued until it is released. */
 static void logf_(const char *fmt, ...)
 {
     char b[512];
     va_list ap;
+    int e = errno;
     va_start(ap, fmt);
     int n = snprintf(b, sizeof(b), "[nvsnap-ibv %d] ", getpid());
     vsnprintf(b + n, sizeof(b) - n - 1, fmt, ap);
     va_end(ap);
     strcat(b, "\n");
-    log_write(b, strlen(b));
+    size_t k = strlen(b);
+    if (!omu_mine) log_write(b, k);
+    else if (logq_n + k > sizeof(logq_buf)) logq_dropped++;
+    else memcpy(logq_buf + logq_n, b, k), logq_n += k;
+    errno = e;
 }
 
 /* ── the real verbs ───────────────────────────────────────────────────── */
@@ -241,45 +260,35 @@ struct vqp {
 
 static pthread_mutex_t omu = PTHREAD_MUTEX_INITIALIZER;  /* object lists */
 
-/* Log lines of the restore and its undo, which run holding omu: queued
- * here (logq, under omu) and written once omu is released (omu_unlock_log),
- * so a stalled stderr reader never stalls a call holding omu (invariant
- * 12). A line that does not fit is dropped and counted. */
-static char logq_buf[4096];
-static size_t logq_n;
-static int logq_dropped;
+/* The restore's and the undo's name for logf_, which queues on the
+ * thread holding omu. */
+#define logq logf_
 
-static void logq(const char *fmt, ...)
+/* Every holder of omu takes it here and releases it with omu_unlock_log
+ * (a host test checks the source holds no other lock or unlock of it). */
+static void omu_lock(void)
 {
-    char b[512];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = snprintf(b, sizeof(b), "[nvsnap-ibv %d] ", getpid());
-    vsnprintf(b + n, sizeof(b) - n - 1, fmt, ap);
-    va_end(ap);
-    strcat(b, "\n");
-    size_t k = strlen(b);
-    if (logq_n + k > sizeof(logq_buf)) {
-        logq_dropped++;
-        return;
-    }
-    memcpy(logq_buf + logq_n, b, k);
-    logq_n += k;
+    pthread_mutex_lock(&omu);
+    omu_mine = 1;
 }
 
-/* Release omu, then write what logq queued (copied first: another
- * holder of omu may queue more meanwhile). */
+/* Release omu, then write what was queued while it was held (copied
+ * first: another holder of omu may queue more meanwhile). errno is kept:
+ * callers release omu on their way out with the reason set. */
 static void omu_unlock_log(void)
 {
     char out[sizeof(logq_buf)];
+    int e = errno;
     size_t k = logq_n;
     int dropped = logq_dropped;
-    memcpy(out, logq_buf, k);
+    if (k) memcpy(out, logq_buf, k);
     logq_n = 0;
     logq_dropped = 0;
+    omu_mine = 0;
     pthread_mutex_unlock(&omu);
     if (k) log_write(out, k);
-    if (dropped) logf_("%d log line(s) of the restore dropped (no room)", dropped);
+    if (dropped) logf_("%d log line(s) dropped (logged while the object lock was held; no room)", dropped);
+    errno = e;
 }
 static struct vctx **ctxs; static int n_ctxs;
 static struct vpd **pds; static int n_pds;
@@ -585,10 +594,10 @@ static int gid_zero(const union ibv_gid *g) { return !memcmp(g->raw, (uint8_t[16
  * fails part way is not kept (on_dev then cannot tell, see there). */
 static void dev_scan(struct vctx *c)
 {
-    pthread_mutex_lock(&omu);
+    omu_lock();
     unsigned gen = c->gen, ep = avoid_epoch;
     int need = n_avoid && (c->devg_gen != gen + 1 || c->devg_epoch != ep);
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     if (!need) return;
     union ibv_gid *l = NULL;
     int nl = 0, ok = 0;
@@ -610,13 +619,13 @@ static void dev_scan(struct vctx *c)
             }
         }
     }
-    pthread_mutex_lock(&omu);
+    omu_lock();
     if (ok && c->gen == gen && avoid_epoch == ep) {
         free(c->devg);
         c->devg = l, c->n_devg = nl, c->devg_gen = gen + 1, c->devg_epoch = ep;
         l = NULL;
     }
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     free(l);
     if (!ok) {
         static int said;
@@ -747,9 +756,9 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
     c->v.ops.post_recv = w_post_recv;
     c->v.ops.post_srq_recv = w_post_srq_recv;
     c->wake = wake;
-    pthread_mutex_lock(&omu);
+    omu_lock();
     PUSHP(ctxs, n_ctxs, c);
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     leave();
     return &c->v;
 }
@@ -760,9 +769,9 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
 {
     struct vctx *c = (struct vctx *)ctx;
     enter();
-    pthread_mutex_lock(&omu);
+    omu_lock();
     drop((void **)ctxs, &n_ctxs, c);
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     unpin_files(c);
     int r = c->real ? R.close_device(c->real) : 0;
     leave();
@@ -791,11 +800,11 @@ static int port_read(struct vctx *c, uint8_t port, struct _compat_ibv_port_attr 
     int r = R.query_port(c->real, port, attr);
     if (!r) {
         struct ibv_port_attr *a = (struct ibv_port_attr *)attr;
-        pthread_mutex_lock(&omu);
+        omu_lock();
         struct vport *p = port_of(c, port);
         if (!p->queried) p->queried = 1, p->old_lid = p->cur_lid = a->lid, p->link_layer = a->link_layer;
         a->lid = p->old_lid;
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
     }
     return r;
 }
@@ -902,7 +911,7 @@ EXPORT void nvsnap_ibv_gpus(int n, const char (*ids)[32])
 {
     char l[400] = "";
     size_t o = 0;
-    pthread_mutex_lock(&omu);
+    omu_lock();
     gpus_told = 1;
     n_gpu_bus = n < 0 || n > NVSNAP_IBV_MAX_GPUS || (n && !ids) ? -1 : n;
     for (int j = 0; j < n_gpu_bus; j++) {
@@ -917,7 +926,7 @@ EXPORT void nvsnap_ibv_gpus(int n, const char (*ids)[32])
         for (int i = 0; i < j && !dup; i++) dup = !strcasecmp(gpu_bus[i], gpu_bus[j]);
     if (dup) n_gpu_bus = -1;
     int k = n_gpu_bus;
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     if (k > 0) logf_("the GPUs' PCI bus IDs now, by device ordinal (from nvsnap-gpu-suspend): %s", l);
     else logf_("the GPUs' PCI bus IDs now are %s: no RDMA device is matched by position",
                dup ? "not known (two devices were told the same one)"
@@ -995,10 +1004,10 @@ static int dev_order(struct ibv_device **l, int nd, struct devname *o, int *basi
 static int gid_cached(struct vctx *c, uint8_t port, int index, union ibv_gid *gid)
 {
     int found = 0;
-    pthread_mutex_lock(&omu);
+    omu_lock();
     for (int i = 0; i < c->n_gids && !found; i++)
         if (c->gids[i].port == port && c->gids[i].index == index) *gid = c->gids[i].old, found = 1;
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     return found;
 }
 
@@ -1013,11 +1022,11 @@ static int gid_read(struct vctx *c, uint8_t port, int index, union ibv_gid *gid)
      * queue pair's RoCE version differs from its peer's. */
     struct vgid g = { .port = port, .index = index, .old = *gid, .cur = *gid, .cur_index = index,
                       .type = gid_type(c, port, index) };
-    pthread_mutex_lock(&omu);
+    omu_lock();
     for (int i = 0; i < c->n_gids; i++)  /* another thread recorded it meanwhile */
-        if (c->gids[i].port == port && c->gids[i].index == index) { *gid = c->gids[i].old; pthread_mutex_unlock(&omu); return 0; }
+        if (c->gids[i].port == port && c->gids[i].index == index) { *gid = c->gids[i].old; omu_unlock_log(); return 0; }
     PUSHP(c->gids, c->n_gids, g);
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     return 0;
 }
 
@@ -1051,9 +1060,9 @@ EXPORT struct ibv_pd *ibv_alloc_pd(struct ibv_context *ctx)
     struct vpd *p = r ? calloc(1, sizeof(*p)) : NULL;
     if (p) {
         p->c = c; p->real = r; p->v.context = ctx; p->v.handle = r->handle;
-        pthread_mutex_lock(&omu);
+        omu_lock();
         PUSHP(pds, n_pds, p);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
     } else if (r) {
         R.dealloc_pd(r), errno = ENOMEM;
     }
@@ -1071,9 +1080,9 @@ EXPORT int ibv_dealloc_pd(struct ibv_pd *pd)
     enter();
     int r = p->real ? R.dealloc_pd(p->real) : 0;
     if (!r) {
-        pthread_mutex_lock(&omu);
+        omu_lock();
         drop((void **)pds, &n_pds, p);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
     }
     leave();
     if (!r) free(p);
@@ -1100,7 +1109,7 @@ static int key_used(struct u32map *m, uint32_t k)
         int nh_ = 0, t_ = 0, e_ = x_ ? 0 : errno;                                                 \
         while (x_) {                                                                              \
             dev_scan((p)->c);                                                                     \
-            pthread_mutex_lock(&omu); t_ = rkey_taken((p)->c, x_->rkey); pthread_mutex_unlock(&omu); \
+            omu_lock(); t_ = rkey_taken((p)->c, x_->rkey); omu_unlock_log(); \
             if (!t_) break;                                                                       \
             if (nh_ == FRESH_TRIES) { if (R.dereg_mr(x_)) stranded("registration"); x_ = NULL; e_ = EAGAIN; break; } \
             h_[nh_++] = x_;                                                                       \
@@ -1127,9 +1136,9 @@ static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int acce
     m->dmabuf_off = off; m->dmabuf_size = dsize;
     m->v = *r;
     m->v.context = &p->c->v; m->v.pd = &p->v; m->v.addr = addr; m->v.length = len;
-    pthread_mutex_lock(&omu);
+    omu_lock();
     if (rkey_taken(p->c, r->rkey)) {  /* checked and recorded under one omu hold */
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
         free(m);
         if (R.dereg_mr(r)) stranded("registration");
         mr_raced = 1;
@@ -1144,7 +1153,7 @@ static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int acce
         map_put(lk, m->v.lkey, r->lkey);
     }
     PUSHP(mrs, n_mrs, m);
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     return &m->v;
 }
 
@@ -1196,9 +1205,9 @@ EXPORT int ibv_dereg_mr(struct ibv_mr *mr)
     enter();
     int r = m->real ? R.dereg_mr(m->real) : 0;
     if (!r) {
-        pthread_mutex_lock(&omu);
+        omu_lock();
         drop((void **)mrs, &n_mrs, m);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
     }
     leave();
     if (!r) free(m);
@@ -1218,9 +1227,9 @@ EXPORT struct ibv_cq *ibv_create_cq(struct ibv_context *ctx, int cqe, void *cq_c
         q->v.context = ctx; q->v.cq_context = cq_context; q->v.cqe = r->cqe; q->v.handle = r->handle;
         pthread_mutex_init(&q->v.mutex, NULL);
         pthread_cond_init(&q->v.cond, NULL);
-        pthread_mutex_lock(&omu);
+        omu_lock();
         PUSHP(cqs, n_cqs, q);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
     } else if (r) {
         R.destroy_cq(r), errno = ENOMEM;
     }
@@ -1234,9 +1243,9 @@ EXPORT int ibv_destroy_cq(struct ibv_cq *cq)
     enter();
     int r = q->real ? R.destroy_cq(q->real) : 0;
     if (!r) {
-        pthread_mutex_lock(&omu);
+        omu_lock();
         drop((void **)cqs, &n_cqs, q);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
     }
     leave();
     if (!r) free(q->held), free(q);
@@ -1263,9 +1272,9 @@ again:;
     int nh = 0, err = r ? 0 : errno;
     while (r) {
         dev_scan(p->c);
-        pthread_mutex_lock(&omu);
+        omu_lock();
         int taken = qpn_taken(p->c, r->qp_num);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
         if (!taken) break;
         if (nh == FRESH_TRIES) { if (R.destroy_qp(r)) stranded("queue pair"); r = NULL; err = EAGAIN; break; }
         held[nh++] = r;
@@ -1292,9 +1301,9 @@ again:;
     q->v.qp_context = ia->qp_context;
     pthread_mutex_init(&q->v.mutex, NULL);
     pthread_cond_init(&q->v.cond, NULL);
-    pthread_mutex_lock(&omu);
+    omu_lock();
     if (qpn_taken(p->c, r->qp_num)) {  /* reserved since the check: checked and recorded under one omu hold */
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
         pthread_mutex_destroy(&q->rmu), pthread_mutex_destroy(&q->v.mutex), pthread_cond_destroy(&q->v.cond);
         free(q);
         if (R.destroy_qp(r)) stranded("queue pair");
@@ -1309,7 +1318,7 @@ again:;
     if (q->slot < 0) logf_("queue pair %u: no slot left to track its receives: this process cannot be checkpointed", r->qp_num);
     map_put(&q->pd->c->qpn_v, r->qp_num, r->qp_num);
     if (q->slot >= 0) map_put(&q->pd->c->qpn_slot, r->qp_num, q->slot);
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     leave();
     return &q->v;
 }
@@ -1357,21 +1366,21 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
              * published only if the entry is still the stale one copied. */
             int none = 0, at = -1;
             struct vgid e;
-            pthread_mutex_lock(&omu);
+            omu_lock();
             for (int g = 0; g < c->n_gids && at < 0; g++)
                 if (c->gids[g].port == port && c->gids[g].index == a->ah_attr.grh.sgid_index) e = c->gids[g], at = g;
-            pthread_mutex_unlock(&omu);
+            omu_unlock_log();
             if (at >= 0 && e.stale && c->real) {
                 if (pick_gid(c, &e)) {
                     none = 1;
                     logf_("%s port %d: no GID of the address family and type (%s) index %d had: connection refused",
                           c->cur, port, gid_type_name(e.type), e.index);
                 } else {
-                    pthread_mutex_lock(&omu);
+                    omu_lock();
                     struct vgid *x = at < c->n_gids ? &c->gids[at] : NULL;
                     if (x && x->stale && x->port == e.port && x->index == e.index)
                         x->cur = e.cur, x->cur_index = e.cur_index, x->stale = 0;
-                    pthread_mutex_unlock(&omu);
+                    omu_unlock_log();
                 }
             }
             if (at >= 0) t.ah_attr.grh.sgid_index = e.cur_index;
@@ -1419,9 +1428,9 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
         __atomic_store_n(&q->no_addr, e != 0, __ATOMIC_SEQ_CST);
     }
     if (!r && k >= 1) {  /* NCCL connected it itself (it was not connected at the capture): not for "connect" */
-        pthread_mutex_lock(&omu);
+        omu_lock();
         q->fresh = 0, q->rtr.set = 0;
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
     }
     if (!r && k == 1) {
         /* The port's GID and LID identify this queue pair to its peer's
@@ -1458,10 +1467,10 @@ EXPORT int ibv_destroy_qp(struct ibv_qp *qp)
     enter();
     int r = q->real ? R.destroy_qp(q->real) : 0;
     if (!r) {
-        pthread_mutex_lock(&omu);
+        omu_lock();
         drop((void **)qps, &n_qps, q);
         if (q->slot >= 0) __atomic_store_n(&qslots[q->slot / QCHUNK][q->slot % QCHUNK], NULL, __ATOMIC_SEQ_CST);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
     }
     leave();
     if (r) return r;
@@ -1549,10 +1558,10 @@ EXPORT int ibv_get_async_event(struct ibv_context *ctx, struct ibv_async_event *
         void **obj = r ? NULL : event_obj(ev, &cq);
         if (obj) {
             void *real = *obj;
-            pthread_mutex_lock(&omu);
+            omu_lock();
             for (int i = 0; cq && i < n_cqs; i++) if (cqs[i]->real == real) { *obj = &cqs[i]->v; break; }
             for (int i = 0; !cq && i < n_qps; i++) if (qps[i]->real == real) { *obj = &qps[i]->v; break; }
-            pthread_mutex_unlock(&omu);
+            omu_unlock_log();
             if (*obj != real) {
                 struct unacked u = { *obj, real };
                 pthread_mutex_lock(&amu);
@@ -1967,11 +1976,11 @@ static void reopen(void)
      * a release refused before the remap finished), and every record stays
      * for the retry. Else this restore's connect is done: forget them.
      * Callers do not hold omu. */
-    pthread_mutex_lock(&omu);
+    omu_lock();
     int pending = 0;
     for (int i = 0; i < n_qps; i++) pending += needs_connect(qps[i]);
     for (int i = 0; i < n_qps && !pending; i++) qps[i]->rtr.set = 0;
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     if (pending) {
         logf_("%d queue pair(s) not reconnected yet: NCCL's calls stay held", pending);
         return;
@@ -2036,9 +2045,9 @@ static int stop_calls(char *reply, size_t n)
         return -1;
     }
     __atomic_fetch_or(&suspended, G_HELD, __ATOMIC_SEQ_CST);
-    pthread_mutex_lock(&omu);
+    omu_lock();
     for (int i = 0; i < n_ctxs; i++) { uint64_t one = 1; ssize_t __attribute__((unused)) w = write(ctxs[i]->wake, &one, sizeof(one)); }
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     double t0 = now_s();
     while (__atomic_load_n(&inflight, __ATOMIC_SEQ_CST)) {
         NVSNAP_IBV_WAITING_HOOK();
@@ -2102,7 +2111,7 @@ EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
     }
     int r = stop_calls(reply, n);
     if (r < 0) return r;
-    pthread_mutex_lock(&omu);
+    omu_lock();
     r = untracked(reply, n);
     /* "release" refuses on these (foreign_files), and after a fence a
      * refused release holds NCCL's calls for good: refuse here instead,
@@ -2110,7 +2119,7 @@ EXPORT int nvsnap_ibv_fence(char *reply, size_t n)
     if (r == 0) r = foreign_files(reply, n);
     if (r == 0) r = fence(reply, n, 1);
     __atomic_store_n(&fenced, r == 0, __ATOMIC_SEQ_CST);
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     if (r < 0) reopen();
     return r;
 }
@@ -2158,9 +2167,9 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
         return -1;
     }
     topo_syms();  /* before omu: a lookup takes the loader lock */
-    pthread_mutex_lock(&omu);
+    omu_lock();
     if (untracked(reply, n) < 0 || foreign_files(reply, n) < 0 || fence(reply, n, !fenced) < 0) {
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
         release_refused();
         return -1;
     }
@@ -2196,7 +2205,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; bad && i < n_mrs; i++) if (mrs[i]->real && !mrs[i]->pd->c->real) mrs[i]->real = NULL;
     for (int i = 0; bad && i < n_pds; i++) if (pds[i]->real && !pds[i]->c->real) pds[i]->real = NULL;
     int nq = n_qps, nm = n_mrs, nc = n_ctxs;
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     /* A device that would not close keeps its handle (a restore skips it)
      * after its objects went: NCCL's verbs cannot run on it again, nor
      * can it be released again. Fail closed: held for good, the process
@@ -2534,7 +2543,7 @@ static void undo_attempt(const unsigned char *mine)
 EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
 {
     topo_syms();  /* before omu: a lookup takes the loader lock */
-    pthread_mutex_lock(&omu);
+    omu_lock();
     /* An earlier attempt left objects it could not destroy (undo_attempt).
      * No release can follow (the objects stay released until a load
      * succeeds), so this holds for the process's life. */
@@ -2828,7 +2837,7 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
 {
     char a[33], b[33];
     int lines = 0;
-    pthread_mutex_lock(&omu);
+    omu_lock();
     if (!map_token || map_token_pid != getpid()) {  /* a forked child gets its own */
         struct timespec t;
         clock_gettime(CLOCK_MONOTONIC, &t);
@@ -2867,7 +2876,7 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
                 logf_("exchange refused: GID %s (entries %d and %d of port %d) is at two addresses after the restore", a,
                       sent[j].e->index, sent[k].e->index, sent[j].e->port);
                 free(sent);
-                pthread_mutex_unlock(&omu);
+                omu_unlock_log();
                 return -1;
             }
     for (int j = 0; j < n_sent; j++) {
@@ -2910,7 +2919,7 @@ EXPORT int nvsnap_ibv_map(FILE *fp)
         }
     }
     free(sent);
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     return lines;
 }
 
@@ -3195,7 +3204,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
     for (double t0 = now_s(); __atomic_load_n(&suspended, __ATOMIC_SEQ_CST) &&
                               __atomic_load_n(&inflight, __ATOMIC_SEQ_CST) && now_s() - t0 < 2;)
         usleep(1000);
-    pthread_mutex_lock(&omu);
+    omu_lock();
     struct avoid_set *n_av = NULL;
     int nn_av = 0;
     int avoid_ok = !avoid_read(path, &n_av, &nn_av);
@@ -3209,7 +3218,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
      * mapping is left alone. */
     if (!want && (!held || reading)) {
         avoid_take(avoid_ok, 0, n_av, nn_av);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
         snprintf(reply, n, "ok reconnected 0 queue pair(s)");
         return 0;
     }
@@ -3218,7 +3227,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
      * queue pair waits here). */
     if (!__atomic_load_n(&suspended, __ATOMIC_SEQ_CST) || __atomic_load_n(&inflight, __ATOMIC_SEQ_CST)) {
         avoid_take(avoid_ok, 0, n_av, nn_av);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
         snprintf(reply, n, "err NCCL's verbs calls are not held (or one is in progress): cannot reconnect %d queue pair(s)",
                  want);
         return -1;
@@ -3335,7 +3344,7 @@ EXPORT int nvsnap_ibv_connect(const char *path, char *reply, size_t n)
         q->fresh = 0;
         nq++;
     }
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     if (bad) return -1;
     if (nq) __atomic_store_n(&translated, 1, __ATOMIC_SEQ_CST);
     snprintf(reply, n, "ok reconnected %d queue pair(s)", nq);
@@ -3354,14 +3363,14 @@ EXPORT void nvsnap_ibv_open(void)
         return;
     }
     NVSNAP_IBV_OPEN_HOOK();
-    pthread_mutex_lock(&omu);
+    omu_lock();
     int gone = __atomic_load_n(&released, __ATOMIC_SEQ_CST), pending = 0;
     for (int i = 0; i < n_qps; i++) pending += needs_connect(qps[i]);  /* re-created, not reconnected yet */
     if (!gone && !pending) {
         __atomic_store_n(&fenced, 0, __ATOMIC_SEQ_CST);
         for (int i = 0; i < n_qps; i++) qps[i]->rtr.set = 0;  /* NCCL runs on them: this restore's connect is done */
     }
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     if (gone) { logf_("open: NCCL's verbs objects are not re-created: its calls stay held"); return; }
     if (pending) { logf_("open: %d queue pair(s) not reconnected yet: NCCL's calls stay held", pending); return; }
     reopen();  /* not if a doom came after the check above */
@@ -3397,7 +3406,7 @@ EXPORT int nvsnap_ibv_fds(int *fds, int max)
 {
     int k = 0;
     if (__atomic_load_n(&tainted, __ATOMIC_SEQ_CST)) return -1;
-    pthread_mutex_lock(&omu);
+    omu_lock();
     for (int i = 0; i < n_ctxs; i++) {
         struct vctx *c = ctxs[i];
         if (!c->real) continue;
@@ -3410,7 +3419,7 @@ EXPORT int nvsnap_ibv_fds(int *fds, int max)
             k++;
         }
     }
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     return k;
 }
 
@@ -3418,8 +3427,8 @@ EXPORT int nvsnap_ibv_fds(int *fds, int max)
  * connects no queue pair: one node, NVLink only). */
 EXPORT int nvsnap_ibv_count(void)
 {
-    pthread_mutex_lock(&omu);
+    omu_lock();
     int r = n_ctxs;
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     return r;
 }

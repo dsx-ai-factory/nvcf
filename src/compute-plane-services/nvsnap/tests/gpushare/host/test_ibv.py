@@ -952,6 +952,21 @@ static void *probe_realloc(void *p, size_t n) { return __atomic_load_n(&fail_all
 #define malloc(n) probe_malloc(n)
 #define realloc(p, n) probe_realloc(p, n)
 #include "nvsnap_ibv.c"
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+static void deny_kcmp(void)
+{
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kcmp, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { sizeof(f) / sizeof(f[0]), f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) exit(9);
+}
 
 /* logstall: a restore on its own thread. */
 static char stall_rep[512];
@@ -962,6 +977,44 @@ static void *stall_restore(void *x)
     stall_r = nvsnap_ibv_restore(stall_rep, sizeof(stall_rep));
     __atomic_store_n(&stall_done, 1, __ATOMIC_SEQ_CST);
     return NULL;
+}
+
+/* suspstallkcmp: a release on its own thread. */
+static void *stall_suspend(void *x)
+{
+    (void)x;
+    stall_r = nvsnap_ibv_suspend(stall_rep, sizeof(stall_rep));
+    __atomic_store_n(&stall_done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
+
+/* Run fn on a thread with stderr a full pipe nobody reads; report whether
+ * omu was free while it waited on its log write, then drain the pipe. */
+static int stall_run(void *(*fn)(void *))
+{
+    static char junk[65536];
+    int pf[2], saved = dup(2);
+    if (saved < 0 || pipe2(pf, O_CLOEXEC)) return printf("setup3\n"), 1;
+    fcntl(pf[1], F_SETFL, O_NONBLOCK);
+    while (write(pf[1], junk, sizeof(junk)) > 0) {}
+    fcntl(pf[1], F_SETFL, 0);
+    dup2(pf[1], 2);
+    pthread_t t;
+    if (pthread_create(&t, NULL, fn, NULL)) return printf("setup4\n"), 1;
+    usleep(300000);
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 2;
+    int omu_free = pthread_mutex_timedlock(&omu, &dl) == 0;
+    if (omu_free) pthread_mutex_unlock(&omu);
+    int stalled = !__atomic_load_n(&stall_done, __ATOMIC_SEQ_CST);
+    fcntl(pf[0], F_SETFL, O_NONBLOCK);
+    while (!__atomic_load_n(&stall_done, __ATOMIC_SEQ_CST))
+        if (read(pf[0], junk, sizeof(junk)) <= 0) usleep(1000);
+    pthread_join(t, NULL);
+    dup2(saved, 2);
+    printf("omu_free=%d stalled=%d first=%d\nfirst_reply: %s\n", omu_free, stalled, stall_r, stall_rep);
+    return 0;
 }
 
 /* Before each restore, gpushare's "load" passes the GPUs' bus IDs as the
@@ -1508,7 +1561,7 @@ int main(int argc, char **argv)
         void (*knob)(int) = NULL;
         struct ibv_context *cx[2];
         int with_mr = !strcmp(how, "leftover") || !strcmp(how, "heldobjs") || !strncmp(how, "leakundo", 8) ||
-                      !strcmp(how, "logstall") ||
+                      !strncmp(how, "logstall", 8) ||
                       !strncmp(how, "leakheld", 8);
         static char mrbuf[2][4096];
         for (int d = 0; d < 2; d++) {
@@ -1528,7 +1581,7 @@ int main(int argc, char **argv)
                 return printf("setup\n"), 1;
         }
         int held = !strcmp(how, "closefail") || !strcmp(how, "heldobjs") || !strncmp(how, "leakundo", 8) ||
-                   !strcmp(how, "logstall") ||
+                   !strncmp(how, "logstall", 8) ||
                    !strcmp(how, "dupheld") || !strncmp(how, "allheld", 7) || !strcmp(how, "heldoneguid") ||
                    !strncmp(how, "leakheld", 8);
         if (!strncmp(how, "leakheld", 8)) {
@@ -1540,6 +1593,13 @@ int main(int argc, char **argv)
             ((void (*)(int))dlsym(real_lib, "fake_fail_destroy"))(1);
             ((void (*)(int))dlsym(real_lib, "fake_fail_dereg"))(1);
         }
+        if (!strcmp(how, "suspstallkcmp")) {
+            /* Copies proven at open, then kcmp denied: the release's
+             * file check (under omu) cannot prove them and logs so,
+             * with stderr a full pipe nobody reads. */
+            deny_kcmp();
+            return stall_run(stall_suspend);
+        }
         if (nvsnap_ibv_suspend(rep, sizeof(rep)) && !held) return printf("suspend: %s\n", rep), 1;
         fake_move();
         int r1 = 0;
@@ -1548,36 +1608,15 @@ int main(int argc, char **argv)
             r1 = nvsnap_ibv_restore(rep, sizeof(rep));
             printf("first=%d\nfirst_reply: %s\n", r1, rep);
         }
-        if (!strcmp(how, "logstall")) {
+        if (!strncmp(how, "logstall", 8)) {
+            if (!strcmp(how, "logstallkcmp")) deny_kcmp();
             /* leakundoq's attempt, on a thread, with stderr a full pipe
              * nobody reads: its undo logs a failed destroy. omu must be
              * free while that log write waits; the attempt replies once
              * the pipe is read. */
             ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(1);
             ((void (*)(int))dlsym(real_lib, "fake_fail_destroy"))(1);
-            static char junk[65536];
-            int pf[2], saved = dup(2);
-            if (saved < 0 || pipe2(pf, O_CLOEXEC)) return printf("setup3\n"), 1;
-            fcntl(pf[1], F_SETFL, O_NONBLOCK);
-            while (write(pf[1], junk, sizeof(junk)) > 0) {}
-            fcntl(pf[1], F_SETFL, 0);
-            dup2(pf[1], 2);
-            pthread_t t;
-            if (pthread_create(&t, NULL, stall_restore, NULL)) return printf("setup4\n"), 1;
-            usleep(300000);
-            struct timespec dl;
-            clock_gettime(CLOCK_REALTIME, &dl);
-            dl.tv_sec += 2;
-            int omu_free = pthread_mutex_timedlock(&omu, &dl) == 0;
-            if (omu_free) pthread_mutex_unlock(&omu);
-            int stalled = !__atomic_load_n(&stall_done, __ATOMIC_SEQ_CST);
-            fcntl(pf[0], F_SETFL, O_NONBLOCK);
-            while (!__atomic_load_n(&stall_done, __ATOMIC_SEQ_CST))
-                if (read(pf[0], junk, sizeof(junk)) <= 0) usleep(1000);
-            pthread_join(t, NULL);
-            dup2(saved, 2);
-            printf("omu_free=%d stalled=%d first=%d\nfirst_reply: %s\n", omu_free, stalled, stall_r, stall_rep);
-            return 0;
+            return stall_run(stall_restore);
         }
         if (!strncmp(how, "leakheld", 8)) {
             ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(how[8] == 'q' ? 0 : 1);
@@ -3780,6 +3819,35 @@ class Ibv(unittest.TestCase):
         self.assertEqual((out["stalled"], out["omu_free"]), ("1", "1"), self.probe_stdout)
         self.assertNotEqual(out["first"], "0", self.probe_stdout)
         self.assertIn("first_reply: err queue pair ", self.probe_stdout)
+
+    def test_restore_pin_files_never_logs_under_omu_when_kcmp_is_denied(self):
+        # Review of #4188: pin_files (from #4132) logs with logf_ from inside
+        # the restore, which holds omu. kcmp denied (RuntimeDefault seccomp)
+        # makes every reopened device log "no proven copy".
+        out = self.probe("attempts", "logstallkcmp")
+        self.assertEqual((out["stalled"], out["omu_free"]), ("1", "1"), self.probe_stdout)
+
+    def test_release_never_logs_under_omu_when_kcmp_is_denied(self):
+        # Review of #4188: the release's file check (foreign_files, under
+        # omu) logs "fd-identity-unavailable" once when kcmp is denied
+        # after the copies were proven at open.
+        out = self.probe("attempts", "suspstallkcmp")
+        self.assertEqual((out["stalled"], out["omu_free"]), ("1", "1"), self.probe_stdout)
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertIn("first_reply: err ", self.probe_stdout)
+        self.assertIn("kcmp denied", self.probe_stdout)
+
+    def test_every_holder_of_omu_releases_it_through_omu_unlock_log(self):
+        # Invariant 12: logf_ queues on the thread holding omu only if
+        # omu_lock marked it, and the queue is written only by
+        # omu_unlock_log. Any other lock or unlock of omu would log to
+        # stderr while holding it, or leave lines queued.
+        with open(os.path.join(SRC, "nvsnap_ibv.c")) as f:
+            src = f.read()
+        self.assertEqual(len(re.findall(r"pthread_mutex_lock\(&omu\)", src)), 1)
+        self.assertEqual(len(re.findall(r"pthread_mutex_unlock\(&omu\)", src)), 1)
+        self.assertNotRegex(src, r"pthread_mutex_(timed|try)lock\(&omu|pthread_cond_\w*wait\([^)]*&omu")
+        self.assertNotRegex(src, r"(?<!static void )\blog_write\((?!out, k\)|b, k\))")
 
     def test_undo_that_destroys_everything_lets_the_retry_load(self):
         out = self.probe("attempts", "leakundo0")
