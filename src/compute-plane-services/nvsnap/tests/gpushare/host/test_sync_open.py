@@ -472,10 +472,13 @@ class SyncOpen(unittest.TestCase):
                            (["--fabric-map", self.fabric, "--sync-open", "0", "resume"],
                             "--sync-open needs a number of milliseconds above 0")):
             r = self.tool_run(*args, str(self.pid))
-            # Refused (exit 10): nothing was touched (test_result_line).
+            # Refused (exit 10), with the source where the verb leaves the
+            # workload, not "resumed" (test_result_line): a resume's pid is
+            # suspended, a suspend's is not known.
             self.assertEqual(r.returncode, 10, "%s: %s" % (args, r.stdout + r.stderr))
             self.assertIn(want, r.stderr, args)
-            self.assertIn('"outcome":"refused","source":"resumed","class":"usage"}', r.stderr.splitlines()[-1], args)
+            src = "suspended" if args[-1] == "resume" else "unknown"
+            self.assertIn('"outcome":"refused","source":"%s","class":"usage"}' % src, r.stderr.splitlines()[-1], args)
 
 
 if __name__ == "__main__":

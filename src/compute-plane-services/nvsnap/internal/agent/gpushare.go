@@ -293,7 +293,7 @@ func runTool(cmd *exec.Cmd, args []string) (string, error) {
 			// The result line, when the tool prints one, decides the
 			// outcome; without it (a tool that predates it) the exit
 			// status and the text do, as before.
-			res, st, why := checkToolResult(errOut.String(), err)
+			res, st, why := checkToolResult(errOut.String(), err, args...)
 			if err == nil && (st == resultMalformed || st == resultValid && res.Outcome != resultOK) {
 				err = fmt.Errorf("%w: %s", errToolResult, cmp.Or(why, "outcome "+res.Outcome))
 			}

@@ -278,8 +278,11 @@ static int finish_result(int rc)
 {
     if (rc == 0) set_result("ok", ok_source(), res_unsynced ? "unsynced" : "none");
     else if (!res_outcome || !strcmp(res_outcome, "ok")) {
+        /* A usage refusal touched nothing, but the workload is where this
+         * verb finds it: "resumed" only for a verb that never leaves it
+         * elsewhere (fail_source). */
         if (res_started) set_result("failed", fail_source(), "error");
-        else set_result("refused", "resumed", "usage");
+        else set_result("refused", fail_source(), "usage");
     }
     /* A pid that is gone: whatever this run did, nothing is left to resume. */
     for (int i = 0; rc != 0 && i < res_n; i++)
@@ -1352,6 +1355,66 @@ static void state_unlink(const char *name)
     if (d >= 0) unlinkat(d, name, 0);
 }
 
+/* pid's start time (/proc/PID/stat field 22): 0, or -1 when it cannot be
+ * read. With the pid, it names one process: a pid number is reused. */
+static int pid_start(int pid, unsigned long long *start)
+{
+    char path[64], buf[1024];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE *fp = fopen(path, "re");
+    if (!fp) return -1;
+    char *p = fgets(buf, sizeof(buf), fp) ? strrchr(buf, ')') : NULL;
+    fclose(fp);
+    /* After the command: state (field 3) ... starttime (field 22). */
+    return p && sscanf(p + 1, " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu",
+                       start) == 1 ? 0 : -1;
+}
+
+/* 1 if pid's main thread is stopped: SIGSTOPped (T, after stop) or
+ * stopped by a tracer (t, a holder's freeze); 0 if not; -1 if unreadable. */
+static int pid_frozen(int pid)
+{
+    char path[64], buf[512];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE *fp = fopen(path, "re");
+    if (!fp) return -1;
+    char *p = fgets(buf, sizeof(buf), fp) ? strrchr(buf, ')') : NULL;
+    fclose(fp);
+    if (!p || p[1] != ' ' || !p[2]) return -1;
+    return p[2] == 'T' || p[2] == 't';
+}
+
+/* pid's holder marker, "<holder pid> <holder start> <pid's start>":
+ * 1 if there is one for this process, with *holder and *hstart (0 if the
+ * marker cannot be read: it still counts); 0 if none, or one an earlier
+ * process with the same pid number left (its start time differs: a
+ * restarted container's /tmp), which is removed: nothing of this process
+ * is suspended. A start time that was not known (0) proves nothing. */
+static int marker_get(int pid, int *holder, unsigned long long *hstart)
+{
+    char path[256];
+    state_path(path, sizeof(path), pid, "holder");
+    *holder = 0;
+    *hstart = 0;
+    if (!state_exists(path)) return 0;
+    FILE *fp = state_fopen(path);
+    unsigned long long tstart = 0, now = 0;
+    int h = 0, got = fp ? fscanf(fp, "%d %llu %llu", &h, hstart, &tstart) : 0;
+    if (fp) fclose(fp);
+    if (got != 3) {
+        *hstart = 0;
+        return 1;
+    }
+    if (tstart && pid_start(pid, &now) == 0 && now != tstart) {
+        fprintf(stderr, "pid=%d: the holder marker is an earlier process's (start %llu, now %llu): removed\n", pid,
+                tstart, now);
+        state_unlink(path);
+        return 0;
+    }
+    *holder = h;
+    return 1;
+}
+
 static void write_file(const char *name, const char *text)
 {
     int fd = state_open(name, O_WRONLY | O_CREAT | O_TRUNC);
@@ -2190,34 +2253,36 @@ static int mvote_refuse(int attempt)
     return r;
 }
 
-/* 1 if every pid runs (its /proc state is neither stopped nor dead): a
- * step that failed before touching them may then report "resumed". A
- * pid stopped after "stop", or one that cannot be read, is not known to
- * serve: 0, and the step reports "unknown". */
-static int pids_running(const int *pids, int n)
-{
-    for (int i = 0; i < n; i++) {
-        char p[64], st[512];
-        snprintf(p, sizeof(p), "/proc/%d/stat", pids[i]);
-        FILE *f = fopen(p, "re");
-        if (!f) return 0;
-        int ok = fgets(st, sizeof(st), f) != NULL;
-        fclose(f);
-        const char *e = ok ? strrchr(st, ')') : NULL;  /* the state follows the command's closing parenthesis */
-        if (!e || e[1] != ' ' || strchr("TtZXx", e[2])) return 0;
-    }
-    return 1;
-}
-
 static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
 {
     struct frozen *fz = calloc(n, sizeof(*fz));
-    char path[256], buf[32];
+    char path[256], buf[80];
     int ok = 0;
 
-    if (load_api(pids, n) < 0) {
-        set_result("refused", pids_running(pids, n) ? "resumed" : "unknown", "cuda");
-        goto out;
+    /* Not "resumed": without the API the pids' CUDA state cannot be read,
+     * and a pid can be CHECKPOINTED with no marker (after full-save) or
+     * stopped (after stop). */
+    if (load_api(pids, n) < 0) { set_result("refused", "unknown", "cuda"); goto out; }
+    /* Each pid must run, before anything is asked of it: one CUDA
+     * CHECKPOINTED with no marker (after full-save), LOCKED, or stopped
+     * (after stop) is not suspended again, and no failure below could say
+     * "resumed" for it. */
+    for (int i = 0; i < n; i++) {
+        CUprocessState s = CU_PROCESS_STATE_RUNNING;
+        int r = get_state(pids[i], &s), fr = pid_frozen(pids[i]);
+        if (r == -1 || (r == 0 && s == CU_PROCESS_STATE_FAILED) || fr < 0) {
+            fprintf(stderr, "pid=%d: its state cannot be read (CUDA %s): not suspended\n", pids[i],
+                    r == 0 ? state_name(s) : "unknown");
+            set_result("refused", "unknown", fr < 0 && r == 0 && s != CU_PROCESS_STATE_FAILED ? "state" : "cuda");
+            goto out;
+        }
+        if (r == -2 || fr || s != CU_PROCESS_STATE_RUNNING) {
+            fprintf(stderr, "pid=%d does not run (CUDA %s%s): not suspended again\n", pids[i],
+                    r == 0 ? state_name(s) : "unknown", r == -2 || fr ? ", stopped" : "");
+            set_result("refused", r == 0 && !fr && s == CU_PROCESS_STATE_LOCKED ? "locked" : "suspended",
+                       "already-suspended");
+            goto out;
+        }
     }
     /* A quiesce that fails resumes every pid (resume_all); a pid whose
      * resume failed (unresumed, from the last resume_all) stays held. */
@@ -2420,8 +2485,13 @@ out:;
     sigaddset(&set, SIGINT);
     sigprocmask(SIG_BLOCK, &set, NULL);
 
-    snprintf(buf, sizeof(buf), "%d\n", ok ? (int)getpid() : 0);
+    /* The marker names this holder and the pid by their start times as
+     * well (marker_get, signal_holder): pid numbers are reused. */
+    unsigned long long me = 0, ts = 0;
+    if (ok && pid_start(getpid(), &me) < 0) me = 0;
     for (int i = 0; ok && i < n; i++) {
+        if (pid_start(pids[i], &ts) < 0) ts = 0;
+        snprintf(buf, sizeof(buf), "%d %llu %llu\n", (int)getpid(), me, ts);
         state_path(path, sizeof(path), pids[i], "holder");
         write_file(path, buf);
     }
@@ -2491,18 +2561,24 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
     /* Without the state directory no holder record can be read: whether
      * the pid is already suspended is not known. */
     if (state_dir() < 0) { set_result("refused", "unknown", "state"); return -1; }
-    state_path(path, sizeof(path), pids[0], "holder");
     /* Never cleared here: the holder removes the marker only after a
      * completed resume or stop, so a marker still there means neither
      * completed, whether or not its holder is alive. The pid cannot be
-     * proven resumed: refused, and the agent replaces the pod. */
-    if (state_exists(path)) {
-        fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[0], path);
+     * proven resumed: refused, and the agent replaces the pod. Any pid's
+     * marker, not only the first's. */
+    for (int i = 0; i < n; i++) {
+        int h;
+        unsigned long long hs;
+        if (!marker_get(pids[i], &h, &hs)) continue;
+        state_path(path, sizeof(path), pids[i], "holder");
+        fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[i], path);
         set_result("refused", "suspended", "already-suspended");
         return -1;
     }
     state_path(log, sizeof(log), pids[0], "log");
-    set_result("refused", pids_running(pids, n) ? "resumed" : "unknown", "internal");
+    /* Until the holder has read the pids' state, it is not known: a pid
+     * can be CHECKPOINTED with no marker (full-save) or stopped (stop). */
+    set_result("refused", "unknown", "internal");
     if (pipe(fds) != 0) return -1;
 
     /* Fork before any CUDA call: CUDA is not usable across fork(). */
@@ -2546,9 +2622,19 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s);
 
 static int resume(const int *pids, int n, unsigned timeout_s)
 {
-    char hp[256];
-    state_path(hp, sizeof(hp), pids[0], "holder");
-    if (state_exists(hp)) {
+    int h;
+    unsigned long long hs;
+    /* The holder is found through the first pid's marker (it wrote one
+     * per pid); a marker on another pid alone is not a group this run
+     * can resume through its holder, nor one it may take for unheld. */
+    for (int i = 1; i < n; i++)
+        if (marker_get(pids[i], &h, &hs) && !marker_get(pids[0], &h, &hs)) {
+            fprintf(stderr, "pid=%d has a holder marker and pid=%d none: not the group its holder froze\n", pids[i],
+                    pids[0]);
+            set_result("refused", "unknown", "holder");
+            return -1;
+        }
+    if (marker_get(pids[0], &h, &hs)) {
         if (hold_gate) printf("--hold-gate: not for an in-place resume; launches go through at once\n");
         if (clock_at >= 0) printf("--clock-at: not for an in-place resume; ignored\n");
         /* The stop failed after the suspend: the holder resumes and opens
@@ -2566,16 +2652,16 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s)
     state_path(result, sizeof(result), pids[0], "result");
     state_path(log, sizeof(log), pids[0], "log");
 
-    FILE *fp = state_fopen(path);
-    if (!fp) {
+    int holder_pid = 0;
+    unsigned long long hstart = 0, now = 0;
+    if (!marker_get(pids[0], &holder_pid, &hstart)) {
         fprintf(stderr, "pid=%d is not suspended (no " STATE_DIR "/%s)\n", pids[0], path);
         set_result("refused", "unknown", "holder");
         return -1;
     }
-    int holder_pid = 0;
-    if (fscanf(fp, "%d", &holder_pid) != 1) holder_pid = 0;
-    fclose(fp);
-    if (holder_pid <= 0 || kill(holder_pid, 0) != 0) {
+    /* The holder by pid and start time: its pid number may name another
+     * process now, which must not be signalled. */
+    if (holder_pid <= 0 || !hstart || pid_start(holder_pid, &now) < 0 || now != hstart) {
         /* The marker stays (see suspend): what the holder left the pids
          * in is not known, and no later run may take them for resumed. */
         fprintf(stderr, "holder for pid=%d is gone; pids are no longer frozen, state unknown (marker kept)\n", pids[0]);
@@ -2593,7 +2679,7 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s)
         usleep(100000);
     }
     char buf[16] = "";
-    fp = state_fopen(result);
+    FILE *fp = state_fopen(result);
     if (fp) { if (!fgets(buf, sizeof(buf), fp)) buf[0] = 0; fclose(fp); }
     cat_file(log, log_off);
     state_unlink(result);
@@ -2859,6 +2945,19 @@ static int run(int argc, char **argv)
     unsigned timeout_ms = 10000;
     int argi = 1;
 
+    /* The verb first, as the loop below finds it: a usage refusal in the
+     * options reports where this verb leaves the workload (finish_result). */
+    static const char *const valued[] = {"--timeout-ms", "--clock-at", "--gpu-map", "--store", "--ckpt-dir", "--cache",
+                                         "--fabric-map", "--sync-open", "--memory-vote", "--libcuda", "--host", NULL};
+    for (int i = 1; i < argc; i++) {
+        int known = 0;
+        for (int k = 0; valued[k] && !known; k++) known = !strcmp(argv[i], valued[k]);
+        if (i + 1 < argc && !strcmp(argv[i], "--hold-gate")) continue;
+        if (i + 1 < argc && known) { i++; continue; }
+        res_verb = res_pick(argv[i], res_verbs, "");  /* an unknown option ends the options, as below */
+        break;
+    }
+
     while (argi + 1 < argc && strncmp(argv[argi], "--", 2) == 0) {
         if (strcmp(argv[argi], "--hold-gate") == 0) {
             hold_gate = 1;
@@ -2961,7 +3060,7 @@ static int run(int argc, char **argv)
         for (int i = 0; i < n; i++) { uuid_str(&u[i], str); fprintf(out, "%s\n", str); }
         return fclose(out) == 0 ? 0 : 1;
     }
-    if (argc - argi < 2) { usage(argv[0]); set_result("refused", "resumed", "usage"); return 1; }
+    if (argc - argi < 2) { usage(argv[0]); set_result("refused", fail_source(), "usage"); return 1; }
 
     const char *action = argv[argi++];
     int n = argc - argi;
@@ -2970,7 +3069,7 @@ static int run(int argc, char **argv)
         if (parse_pid(argv[argi + i], &pids[i]) < 0) {
             fprintf(stderr, "Invalid pid: %s\n", argv[argi + i]);
             free(pids);
-            set_result("refused", "resumed", "usage");
+            set_result("refused", fail_source(), "usage");
             return 1;
         }
     }
@@ -3008,7 +3107,7 @@ static int run(int argc, char **argv)
         if (mx_host && pause) {
             fprintf(stderr, "--host goes with %.*s-resume\n", kind, action);
             free(pids);
-            set_result("refused", "resumed", "usage");
+            set_result("refused", fail_source(), "usage");
             return 1;
         }
         snprintf(cmd, sizeof(cmd), "%.*s %s%s%s", kind, action, pause ? "pause" : "resume",
@@ -3063,6 +3162,15 @@ static int run(int argc, char **argv)
                     set_result("failed", "unknown", "cuda");
                     r = -1;
                 }
+                /* CUDA RUNNING but stopped (SIGSTOP, a holder's freeze) or
+                 * held (a marker): it serves nothing. */
+                int h, fr = r == 0 ? pid_frozen(pids[i]) : 0;
+                unsigned long long hs;
+                if (r == 0 && fr < 0) {
+                    set_result("failed", "unknown", "state");
+                    r = -1;
+                }
+                if (r == 0 && (fr || marker_get(pids[i], &h, &hs))) res_ok_source = "suspended";
                 /* The least running pid's state: suspended, then locked. */
                 if (r == 0 && s == CU_PROCESS_STATE_CHECKPOINTED) res_ok_source = "suspended";
                 else if (r == 0 && s == CU_PROCESS_STATE_LOCKED && !res_ok_source) res_ok_source = "locked";
@@ -3079,7 +3187,7 @@ static int run(int argc, char **argv)
         fprintf(stderr, "Unknown action: %s\n", action);
         usage(argv[0]);
         free(pids);
-        set_result("refused", "resumed", "usage");
+        set_result("refused", fail_source(), "usage");
         return 1;
     }
 

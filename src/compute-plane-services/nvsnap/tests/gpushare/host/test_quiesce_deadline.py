@@ -49,8 +49,16 @@ STUB_FN(cuCheckpointProcessCheckpoint)
 STUB_FN(cuCheckpointProcessRestore)
 STUB_FN(cuCheckpointProcessUnlock)
 /* The suspend must fail after the quiesce (the fake ranks cannot be
- * checkpointed): fail here, explicitly. */
-CUresult cuCheckpointProcessGetState(int pid, int *state) { (void)pid; *state = 0; return 999; }
+ * checkpointed): fail here, explicitly. A pid's first read (the holder's
+ * entry check, before the quiesce) says RUNNING; every later one fails. */
+CUresult cuCheckpointProcessGetState(int pid, int *state)
+{
+    static int seen[64], n_seen;
+    *state = 0;
+    for (int i = 0; i < n_seen; i++) if (seen[i] == pid) return 999;
+    if (n_seen < 64) seen[n_seen++] = pid;
+    return 0;
+}
 STUB_FN(cuCheckpointProcessGetRestoreThreadId)
 """
 

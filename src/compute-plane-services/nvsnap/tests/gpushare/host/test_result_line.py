@@ -106,6 +106,12 @@ while True:
     c.close()
 """
 
+def start_time(pid):
+    """pid's start time (/proc/PID/stat field 22, clock ticks since boot)."""
+    with open("/proc/%d/stat" % pid) as f:
+        return int(f.read().rsplit(")", 1)[1].split()[19])
+
+
 EXIT = {("ok", None): 0, ("refused", None): 10, ("failed", "resumed"): 20, ("failed", "other"): 30}
 
 
@@ -204,15 +210,73 @@ class ResultLine(unittest.TestCase):
     # refused
 
     def test_usage_error_is_refused(self):
+        # Review of #3985 (P1-b): a usage refusal touches nothing, but it
+        # says where the workload is only for a verb that never leaves it
+        # elsewhere; a suspend's pid may already be suspended.
         p = self.tool_run("--sync-open", "5", "suspend", str(self.pid))
-        self.result(p, "suspend", "refused", "resumed", "usage")
+        self.result(p, "suspend", "refused", "unknown", "usage")
         self.assertIn("--sync-open goes with --fabric-map", p.stderr)
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                self.assertEqual(f.read(), "", "the rank was asked something")
+
+    def test_usage_error_says_where_the_verb_leaves_the_workload(self):
+        # Review of #3985 (P1-b): every usage refusal said "resumed", so a
+        # resume refused for its options (after stop: SIGSTOPped and
+        # CHECKPOINTED) told the agent the workload served.
+        want = {"resume": "suspended", "open": "suspended", "stop": "suspended", "full-restore": "suspended",
+                "mx-resume": "suspended", "nixl-resume": "suspended", "unlock": "unknown", "state": "unknown",
+                "lock": "unknown", "mx-pause": "resumed", "nixl-pause": "resumed"}
+        for verb, source in want.items():
+            p = self.tool_run("--sync-open", "5", verb, str(self.pid))
+            self.result(p, verb, "refused", source, "usage")
+            p = self.tool_run(verb, "not-a-pid")
+            self.result(p, verb, "refused", source, "usage")
+            # Refused while the options are still being read.
+            p = self.tool_run("--memory-vote", "x", verb, str(self.pid))
+            self.result(p, verb, "refused", source, "usage")
         if os.path.exists(self.log):
             with open(self.log) as f:
                 self.assertEqual(f.read(), "", "the rank was asked something")
 
     def test_unknown_action_is_refused(self):
         self.result(self.tool_run("frobnicate", str(self.pid)), "", "refused", "resumed", "usage")
+
+    def test_suspend_of_a_pid_that_is_not_running_is_refused(self):
+        # Review of #3985 (P1-a): the holder never read the CUDA state, so
+        # a CHECKPOINTED pid (after full-save, no marker) whose quiesce
+        # failed was reported failed/resumed/quiesce. Checked first now,
+        # before anything is asked.
+        pid = self.other_rank("resumes")
+        self.result(self.tool_run("suspend", str(pid), state=2), "suspend", "refused", "suspended",
+                    "already-suspended")
+        self.result(self.tool_run("suspend", str(self.pid), state=1), "suspend", "refused", "locked",
+                    "already-suspended")
+        self.result(self.tool_run("suspend", str(self.pid), state=3), "suspend", "refused", "unknown", "cuda")
+        self.result(self.tool_run("suspend", str(self.pid), fail="getstate"), "suspend", "refused", "unknown", "cuda")
+        # SIGSTOPped, CUDA RUNNING, no marker (after stop): it serves nothing.
+        os.kill(self.pid, signal.SIGSTOP)
+        try:
+            p = self.tool_run("suspend", str(self.pid))
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.result(p, "suspend", "refused", "suspended", "already-suspended")
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                self.assertEqual(f.read(), "", "the rank was asked something")
+
+    def test_state_of_a_frozen_or_held_running_pid_is_suspended(self):
+        # Review of #3985 (P2-b): CUDA RUNNING but SIGSTOPped (the restore
+        # thread runs) or with a holder marker: it serves nothing.
+        os.kill(self.pid, signal.SIGSTOP)
+        try:
+            p = self.tool_run("state", str(self.pid))
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.result(p, "state", "ok", "suspended", "none")
+        tool, d = self.own_state_dir_tool()
+        self.stale_holder(d)
+        self.result(self.run_tool(tool, "state", str(self.pid)), "state", "ok", "suspended", "none")
 
     def test_second_suspend_is_refused(self):
         self.result(self.suspend(), "suspend", "ok", "suspended")
@@ -321,9 +385,25 @@ class ResultLine(unittest.TestCase):
         finally:
             os.kill(self.pid, signal.SIGCONT)
         self.result(p, "suspend", "refused", "unknown", "cuda")
-        # A running pid is left as it was: resumed.
+        # Running is no proof either: CUDA state cannot be read (CodeRabbit,
+        # DMzNe: a pid can be CHECKPOINTED with no marker, after full-save).
         self.result(self.tool_run("suspend", str(self.pid), env={"LD_LIBRARY_PATH": old}), "suspend", "refused",
-                    "resumed", "cuda")
+                    "unknown", "cuda")
+
+    def test_suspend_after_full_save_that_cannot_fork_its_holder_is_unknown(self):
+        # CodeRabbit (#3985, DMzNe): full-save leaves the pid CHECKPOINTED and
+        # running, with no marker; a suspend whose pipe failed said resumed.
+        # fork() fails (this user's process limit), with fds to spare: the
+        # pid's /proc state reads "running".
+        if os.geteuid() == 0:
+            self.skipTest("root is not held to RLIMIT_NPROC")
+        self.result(self.tool_run("full-save", str(self.pid)), "full-save", "ok", "suspended")
+        def no_fork():
+            resource.setrlimit(resource.RLIMIT_NPROC, (1, 1))
+        env = {**os.environ, "LD_LIBRARY_PATH": self.tmp, "STUB_FAIL": "", "STUB_STATE": "2"}
+        p = subprocess.run([self.tool, "suspend", str(self.pid)], env=env, capture_output=True, text=True,
+                           timeout=60, preexec_fn=no_fork)
+        self.result(p, "suspend", "refused", "unknown", "internal")
 
     def test_suspend_of_a_stopped_pid_that_cannot_fork_its_holder_is_unknown(self):
         # CodeRabbit (#3985, DLwZw): a suspend that failed before its holder
@@ -368,11 +448,17 @@ class ResultLine(unittest.TestCase):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE=str(state))
         return subprocess.run([tool, *args], env=env, capture_output=True, text=True, timeout=60)
 
-    def stale_holder(self, d):
-        gone = subprocess.Popen(["true"])
-        gone.wait()
+    def stale_holder(self, d, holder=None, holder_start=1, target_start=None):
+        """A marker for self.pid: its holder pid (default: one that is gone)
+        and start time, and the target's start time (default: self.pid's)."""
+        if holder is None:
+            gone = subprocess.Popen(["true"])
+            gone.wait()
+            holder = gone.pid
+        if target_start is None:
+            target_start = start_time(self.pid)
         with open(os.path.join(d, "%d.holder" % self.pid), "w") as f:
-            f.write("%d\n" % gone.pid)
+            f.write("%d %d %d\n" % (holder, holder_start, target_start))
 
     def marker(self, d):
         return os.path.exists(os.path.join(d, "%d.holder" % self.pid))
@@ -389,6 +475,39 @@ class ResultLine(unittest.TestCase):
             p = self.run_tool(tool, "suspend", str(self.pid), state=state)
             self.result(p, "suspend", "refused", "suspended", "already-suspended")
             self.assertTrue(self.marker(d), state)
+
+    def test_suspend_of_any_pid_with_a_marker_is_refused(self):
+        # Review of #3985 (P2-a): only pids[0]'s marker was checked.
+        tool, d = self.own_state_dir_tool()
+        other = self.other_rank("resumes")
+        self.stale_holder(d)  # self.pid, second in the list
+        p = self.run_tool(tool, "suspend", str(other), str(self.pid))
+        self.result(p, "suspend", "refused", "suspended", "already-suspended")
+        self.assertTrue(self.marker(d))
+
+    def test_marker_of_an_earlier_incarnation_is_not_ours(self):
+        # Review of #3985 (P2-c, invariant 2): the marker survives a
+        # container restart in its /tmp; a pid of the new container with
+        # the same number is another process (its start time differs), so
+        # nothing of it is suspended.
+        tool, d = self.own_state_dir_tool()
+        self.stale_holder(d, target_start=start_time(self.pid) + 1)
+        p = self.run_tool(tool, "suspend", str(self.pid))
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        self.result(p, "suspend", "ok", "suspended", "none")
+
+    def test_resume_never_signals_a_reused_holder_pid(self):
+        # Review of #3985 (P2-c): the holder is gone and its pid now names
+        # another process (start time differs); kill() would signal it.
+        tool, d = self.own_state_dir_tool()
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.stale_holder(d, holder=other.pid, holder_start=start_time(other.pid) + 1)
+        p = self.run_tool(tool, "resume", str(self.pid))
+        self.result(p, "resume", "failed", "unknown", "holder")
+        self.assertIsNone(other.poll(), "the process at the holder's old pid was signalled")
+        self.assertTrue(self.marker(d))
 
     def test_holder_marker_of_a_stopped_pid_stays_suspended(self):
         tool, d = self.own_state_dir_tool()

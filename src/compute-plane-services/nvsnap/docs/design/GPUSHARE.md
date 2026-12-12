@@ -146,18 +146,44 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   After a success, `suspend`, `stop`, `full-save` and `checkpoint` report
   `suspended`, and `lock` and `restore` report `locked`. `state` reports
   what it saw across its pids: `suspended` if any pid is CUDA
-  CHECKPOINTED, else `locked` if any is LOCKED, else `resumed`. Every
-  other verb reports `resumed` (`ok_source` in `nvsnap-gpu-suspend.c`).
-- A `suspend` that fails before it touches the pids (its CUDA API cannot
-  load, or its holder cannot be started) reports `resumed` only if every
-  pid runs (`pids_running`: `/proc/<pid>/stat` readable and not stopped or
-  dead). A pid stopped after `stop` gives `unknown`.
+  CHECKPOINTED, or CUDA RUNNING but stopped (SIGSTOP, a holder's freeze)
+  or held (a holder marker); else `locked` if any is LOCKED; else
+  `resumed`. Every other verb reports `resumed` (`ok_source` in
+  `nvsnap-gpu-suspend.c`).
+- A usage refusal touches nothing. Its `source` is where its verb finds
+  the workload (`fail_source`): `suspended` for `resume`, `open`, `stop`,
+  `full-restore`, `mx-resume` and `nixl-resume`; `resumed` only for
+  verbs that never leave it elsewhere (`gpus`, `cache-*`, `mx-pause`,
+  `nixl-pause`, an unknown verb); `unknown` for the rest (`suspend` too:
+  its pid may already be suspended).
+- A `suspend` holder reads every pid's state before it asks anything.
+  A pid that is CUDA CHECKPOINTED (after `full-save`, with no marker),
+  LOCKED, or stopped (after `stop`) is refused as `suspended` (or
+  `locked`)/`already-suspended`; a state it cannot read is refused as
+  `unknown`. So no later failure of the suspend reports `resumed` for a
+  pid that was not running.
+- A `suspend` that fails before its holder has read the pids' CUDA state
+  (the CUDA API cannot load, or the holder cannot be started) reports
+  `unknown`: a pid can be CHECKPOINTED with no marker (after `full-save`)
+  or stopped (after `stop`), and neither shows in `/proc`.
 - A holder marker is removed only by its holder, after a completed resume
   or stop. A marker still there means neither completed, whether or not
-  its holder is alive, so no run clears it. A `suspend` of such a pid is
-  refused as `suspended`/`already-suspended`. A `resume` whose holder is
-  gone fails as `unknown`/`holder` and keeps the marker. Either way the
-  agent replaces the pod.
+  its holder is alive, so no run clears it. A `suspend` of a group in
+  which any pid has one is refused as `suspended`/`already-suspended`. A
+  `resume` whose holder is gone fails as `unknown`/`holder` and keeps the
+  marker. Either way the agent replaces the pod.
+- The marker (`STATE_DIR/<pid>.holder`) records
+  `<holder pid> <holder start time> <pid's start time>`, start times
+  from `/proc/<pid>/stat`. Pid numbers are reused, and the state
+  directory (the container's `/tmp`) can outlive a container restart:
+  - a marker whose pid's start time differs is an earlier process's.
+    Nothing of this process is suspended: the marker is removed and does
+    not count;
+  - a holder whose start time differs (or that is gone) is never
+    signalled: `resume` and `stop` fail as `unknown`/`holder`.
+- Known gap: the holder waits for its resume or stop signal with no
+  deadline. A holder whose agent never comes back keeps the pids frozen
+  until the pod is deleted.
 - `class` names the step that decided the outcome, for example `memory`,
   `quiesce`, `lock`, `rollback`, `restore` or `usage`. It is `none` on
   success, or `unsynced` for a `--sync-open` resume that let launches through

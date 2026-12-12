@@ -67,6 +67,33 @@ var (
 	}
 )
 
+// toolValuedOptions are the tool's options that take a value; --hold-gate
+// takes none. The tool's verb follows its options (run in
+// nvsnap-gpu-suspend.c), and an option it does not know ends them.
+var toolValuedOptions = map[string]bool{
+	"--timeout-ms": true, "--clock-at": true, "--gpu-map": true, "--store": true, "--ckpt-dir": true, "--cache": true,
+	"--fabric-map": true, "--sync-open": true, "--memory-vote": true, "--libcuda": true, "--host": true,
+}
+
+// resultVerb is the verb a run of the tool with args prints in its result
+// line, as the tool finds it: "" for one it does not know. known is false
+// for a verb this agent does not know, which is not checked.
+func resultVerb(args []string) (verb string, known bool) {
+	for i := 0; i < len(args); i++ {
+		if i+1 < len(args) && (args[i] == "--hold-gate" || toolValuedOptions[args[i]]) {
+			if args[i] != "--hold-gate" {
+				i++
+			}
+			continue
+		}
+		if _, ok := okSources[args[i]]; ok || args[i] == "state" {
+			return args[i], true
+		}
+		return "", strings.HasPrefix(args[i], "--")
+	}
+	return "", false
+}
+
 // resultState is what a run's output says about its result line.
 type resultState int
 
@@ -120,8 +147,14 @@ func parseToolResult(out string) (r toolResult, st resultState, why string) {
 // against how the run ended (runErr): a line whose exit status is not the
 // run's is not trusted. A run that did not exit on its own (killed) keeps
 // its line as printed; suspendFailure decides on the kill first.
-func checkToolResult(stderr string, runErr error) (toolResult, resultState, string) {
+func checkToolResult(stderr string, runErr error, args ...string) (toolResult, resultState, string) {
 	r, st, why := parseToolResult(stderr)
+	// The line must be this run's: one of another verb (a log the tool
+	// copied, a wrapper's) says nothing about where this run left the
+	// workload.
+	if verb, known := resultVerb(args); st == resultValid && known && r.Verb != verb {
+		return toolResult{}, resultMalformed, fmt.Sprintf("result line of the verb %q from a run of %q", r.Verb, verb)
+	}
 	if st == resultAbsent {
 		// Only a tool that prints the line exits 10, 20 or 30: without the
 		// line, its outcome was lost, not left to the text.

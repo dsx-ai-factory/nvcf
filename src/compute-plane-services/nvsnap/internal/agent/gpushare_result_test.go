@@ -18,7 +18,12 @@ import (
 // runTool: it prints stderr and exits with code.
 func runFakeTool(t *testing.T, stderr string, code int) (string, error) {
 	t.Helper()
-	args := []string{"suspend", "7"}
+	return runFakeToolArgs(t, []string{"suspend", "7"}, stderr, code)
+}
+
+// runFakeToolArgs is runFakeTool for a run of the tool with args.
+func runFakeToolArgs(t *testing.T, args []string, stderr string, code int) (string, error) {
+	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "sh", "-c", `printf '%s' "$1" >&2; exit "$2"`, //nolint:gosec // a fixed script of this test
 		"tool", stderr, strconv.Itoa(code))
 	return runTool(cmd, args)
@@ -174,6 +179,15 @@ func TestToolResult_OKSourceFollowsTheVerb(t *testing.T) {
 		verbLine("unlock", "ok", "locked"),
 		verbLine("full-restore", "ok", "unknown"),
 		verbLine("mx-resume", "ok", "exited"),
+		// Review of #3985 (P3): every verb the agent runs is checked.
+		verbLine("open", "ok", "suspended"),
+		verbLine("mx-pause", "ok", "suspended"),
+		verbLine("nixl-pause", "ok", "locked"),
+		verbLine("nixl-resume", "ok", "suspended"),
+		verbLine("gpus", "ok", "unknown"),
+		verbLine("cache-prefetch", "ok", "suspended"),
+		verbLine("cache-gc", "ok", "locked"),
+		verbLine("checkpoint", "ok", "locked"),
 	}
 	for _, line := range bad {
 		if _, st, why := checkToolResult(line, nil); st != resultMalformed {
@@ -205,6 +219,32 @@ func TestToolResult_OKSourceFollowsTheVerb(t *testing.T) {
 	// And the agent never reads a suspend's ok/resumed as a success.
 	if ok, replace, err := suspendLeftSource(t, verbLine("suspend", "ok", "resumed"), 0); ok || !replace {
 		t.Errorf("suspend ok/resumed: ok=%v replace=%v (%v), want a failure that replaces the source", ok, replace, err)
+	}
+}
+
+// Review of #3985 (P3): the line must be the run's own verb. A line of
+// another verb (a wrapper's, a copied log's) says nothing about this run.
+func TestToolResult_LineOfAnotherVerbIsNotTrusted(t *testing.T) {
+	for _, c := range []struct {
+		args  []string
+		line  string
+		code  int
+		trust bool
+	}{
+		{[]string{"resume", "7"}, verbLine("suspend", "ok", "suspended"), 0, false},
+		{[]string{"--timeout-ms", "5", "--hold-gate", "resume", "7"}, verbLine("open", "ok", "resumed"), 0, false},
+		{[]string{"--timeout-ms", "5", "--hold-gate", "resume", "7"}, verbLine("resume", "ok", "resumed"), 0, true},
+		{[]string{"stop", "7"}, verbLine("resume", "failed", "resumed"), 20, false},
+		{[]string{"stop", "7"}, verbLine("stop", "failed", "suspended"), 30, true},
+		// An unknown option ends the options: the tool's verb is then "".
+		{[]string{"--frob", "x", "resume", "7"}, verbLine("", "refused", "resumed"), 10, true},
+	} {
+		_, err := runFakeToolArgs(t, c.args, c.line, c.code)
+		var te *toolError
+		trusted := err == nil || errors.As(err, &te) && te.resultState == resultValid
+		if trusted != c.trust {
+			t.Errorf("args %v, line %q: trusted=%v (%v), want %v", c.args, c.line, trusted, err, c.trust)
+		}
 	}
 }
 
