@@ -1715,9 +1715,24 @@ int main(int argc, char **argv)
          * loaded cannot be told: its start time was unreadable when the
          * control thread recorded it (0), or is now. */
         start_ctl();
-        if (!strcmp(getenv("WHY"), "recorded")) __atomic_store_n(&self_start_unread, 1, __ATOMIC_SEQ_CST);
-        else probe_proc_fail = getpid(), probe_proc_fail_n = 1;
+        const char *why = getenv("WHY");
         char rep[512];
+        if (!strcmp(why, "recorded") || !strcmp(why, "recovered")) {
+            /* As start_ctl leaves it when its read fails. */
+            __atomic_store_n(&self_start, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&self_start_unread, 1, __ATOMIC_SEQ_CST);
+        } else probe_proc_fail = getpid(), probe_proc_fail_n = 1;
+        if (!strcmp(why, "recovered")) {
+            /* CodeRabbit (c3bbe6bbe): a later "load" whose read works
+             * installs the baseline; the records' start times are still
+             * made unknown (no baseline: it may be a restore). */
+            pthread_mutex_lock(&mu);
+            xpeer_put(7001, 4242, 100);
+            pthread_mutex_unlock(&mu);
+            do_load(rep, sizeof(rep), NULL);
+            printf("load=%s\nxpeer_start=%llu\n", rep[0] ? "done" : "none", n_xpeers ? xpeers[0].start : 99ULL);
+            n_xpeers = 0;  /* a made-up peer: not for the quiesce below */
+        }
         do_quiesce(rep, sizeof(rep));
         for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
         printf("quiesce=%s\n", rep[0] ? rep : "ok");
@@ -2854,6 +2869,14 @@ class FabricVisible(unittest.TestCase):
         for why in ("recorded", "now"):
             out = self.probe("load_guard", stub_env={"WHY": why})
             self.assertTrue(out["quiesce"].startswith("err_this_process's_start_time_cannot_be_read"), (why, out))
+
+    def test_quiesce_is_allowed_again_after_a_load_reads_its_start_time(self):
+        # CodeRabbit (#3996 at c3bbe6bbe): with the start-up read failed,
+        # "load" never read the start time again, so quiesce refused for
+        # good even once /proc read fine.
+        out = self.probe("load_guard", stub_env={"WHY": "recovered"})
+        self.assertTrue(out["quiesce"].startswith("ok"), out)
+        self.assertEqual(out["xpeer_start"], "0", out)
 
     def test_a_record_never_takes_another_known_start_time(self):
         # Review of 7a8ded97e: two known start times for one id and pid are

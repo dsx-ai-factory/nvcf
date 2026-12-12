@@ -792,7 +792,9 @@ rollback.
   (this process's own start time changed, or cannot be read) makes every
   recorded one unknown: asked, never cleared unasked. A `quiesce` before
   that `load` (this process's start time differs from the one it
-  recorded, or either cannot be read) refuses. A record never takes
+  recorded, or either cannot be read) refuses. Each `load` reads this
+  process's start time again, so one unread at start-up is recorded by
+  the next `load` that can read it. A record never takes
   another known start time: one id resolved by two processes at one pid
   is two records. A record with an unknown start time whose pid passes
   to a process without a control socket keeps `quiesce` busy until that

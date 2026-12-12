@@ -2749,8 +2749,11 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
     char st;
     unsigned long long now = 0;
     unsigned long long was = __atomic_load_n(&self_start, __ATOMIC_SEQ_CST);
-    if (!was || proc_start(getpid(), &st, &now) != 0 || now != was)
-    {
+    /* Read every time, even with no baseline (its read at start failed):
+     * a read that works now installs one, so quiesce is not refused for
+     * good after a transient failure. */
+    if (proc_start(getpid(), &st, &now) != 0) now = 0;
+    if (!was || !now || now != was) {
         /* Every record that carries a peer's start time. */
         for (int i = 0; i < n_xpeers; i++) xpeers[i].start = 0;
         for (int i = 0; i < n_xanys; i++) xanys[i].start = 0;
