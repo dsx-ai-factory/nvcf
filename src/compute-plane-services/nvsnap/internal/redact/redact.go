@@ -173,7 +173,13 @@ var base64RunRE = regexp.MustCompile(`(?m)^(?:[A-Za-z0-9+/]{40,}={0,2}\r?\n)+[A-
 
 // blockScalar is a YAML block scalar (|, >-, ...) under a key that names
 // a secret: its value is the more indented lines that follow.
-var blockScalarRE = regexp.MustCompile(`(?im)(?:^|\r)(([ \t]*)((?:[^\r\n]*?(?:[^\w\r\n.-]|\\[nrt]))?)((?:-[ \t]+)?)["']?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*(\r\n|\r|\n|$)`)
+var blockScalarRE = regexp.MustCompile(`(?im)(?:^|\r)(([ \t]*)((?:[^\r\n]*?(?:[^\w\r\n.-]|\\[nrt]))?)((?:-[ \t]+)?)["']?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*` + yamlHeaderComment + `[ \t]*(\r\n|\r|\n|$)`)
+
+// yamlHeaderComment is a comment a YAML block scalar's header may end in
+// (password: | # note): a "#", to its line's end. YAML wants a space
+// before it; a "#" glued to the indicator (|#x) is taken as one too, so
+// the lines after it are redacted rather than left.
+const yamlHeaderComment = `(?:[ \t]*#[^\r\n]*)?`
 
 // escBlockScalar is a YAML block scalar under a key that names a secret,
 // in text whose line breaks are escaped (secret: |\n  v\n  more): its

@@ -667,10 +667,21 @@ func TestRedactSinks_HTTPErrorAfterInformational(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = io.WriteString(w, "failed: "+secret)
 	}))
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
-	if strings.Contains(rr.Body.String(), "INFOSIGsynth0123") || !strings.Contains(rr.Body.String(), "failed") {
-		t.Errorf("error reply after 103: %q", rr.Body.String())
+	// A real server and client: a ResponseRecorder records only the first
+	// status (the 103), so it could not see the final one.
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusInternalServerError || strings.Contains(string(body), "INFOSIGsynth0123") || !strings.Contains(string(body), "failed") {
+		t.Errorf("error reply after 103: %d %q; want 500, redacted", resp.StatusCode, body)
 	}
 }
 

@@ -1202,7 +1202,8 @@ func TestFabricSession_OpenOverHTTP(t *testing.T) {
 	old := logrus.StandardLogger().ReplaceHooks(make(logrus.LevelHooks))
 	defer logrus.StandardLogger().ReplaceHooks(old)
 	logrus.AddHook(hook)
-	if err := os.WriteFile(filepath.Join(dir, "resumed"), []byte("x y z\n"), 0o644); err != nil {
+	// The marker is the workload's text: none of it is logged.
+	if err := os.WriteFile(filepath.Join(dir, "resumed"), []byte("patient reports QzMarkerText chest pain\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for range 3 {
@@ -1213,12 +1214,23 @@ func TestFabricSession_OpenOverHTTP(t *testing.T) {
 	if got := hook.sessions(); len(got) != 1 || !strings.HasSuffix(got[0], "s1") {
 		t.Errorf("malformed marker logged for sessions %q; want once, naming the session", got)
 	}
+	if hook.logged("QzMarkerText") || hook.logged("patient") {
+		t.Error("the malformed-marker warning logs the workload's text")
+	}
 }
 
 // markerWarnings records the session of each malformed-marker warning.
 type markerWarnings struct {
 	mu   sync.Mutex
 	seen []string
+	text []string // each warning's message and fields
+}
+
+// logged is whether any warning's message or fields hold x.
+func (h *markerWarnings) logged(x string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.ContainsFunc(h.text, func(t string) bool { return strings.Contains(t, x) })
 }
 
 func (h *markerWarnings) Levels() []logrus.Level { return []logrus.Level{logrus.WarnLevel} }
@@ -1227,6 +1239,7 @@ func (h *markerWarnings) Fire(e *logrus.Entry) error {
 	if strings.Contains(e.Message, "malformed resumed marker") {
 		h.mu.Lock()
 		h.seen = append(h.seen, fmt.Sprint(e.Data["session"]))
+		h.text = append(h.text, fmt.Sprint(e.Message, e.Data))
 		h.mu.Unlock()
 	}
 	return nil

@@ -433,12 +433,13 @@ func readFabricState(s *fabricSessionDir) (fabricState, error) {
 	if b, err := s.read("resumed", fabricSmallLimit); err == nil {
 		// The directory is the workload's to write: a marker that is not
 		// a token is no report (the tool writes one by rename), and the
-		// rest of the state is still served.
+		// rest of the state is still served. The marker is the workload's
+		// text, so only its length is logged (tenant_text.go).
 		if tok := strings.TrimSpace(string(b)); fabricOpenTokenRe.MatchString(tok) {
 			st.Resumed = tok
 		} else {
 			if s.warnedMarker.CompareAndSwap(false, true) {
-				logrus.WithFields(logrus.Fields{"session": s.name, "marker": redactHead(tok, 64)}).
+				logrus.WithFields(logrus.Fields{"session": s.name, "markerBytes": len(tok)}).
 					Warn("gpushare fabric: malformed resumed marker; not counted as resumed")
 			}
 		}

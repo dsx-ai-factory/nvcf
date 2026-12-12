@@ -31,7 +31,10 @@ func boundaryPrefix(r *rand.Rand) string {
 
 // boundaryFields are a record's credential fields, %s its opaque value.
 var boundaryFields = []string{"password: %s", "password=%s", "api_key: %s", "token=%s", `"api_key": "%s"`, `"password":"%s"`,
-	"secret='%s'", "client_secret=%s", "--token %s", "Authorization: Bearer %s", "GITHUB_TOKEN=%s", "sig=%s", `\"token\": \"%s\"`}
+	"secret='%s'", "client_secret=%s", "--token %s", "Authorization: Bearer %s", "GITHUB_TOKEN=%s", "sig=%s", `\"token\": \"%s\"`,
+	// YAML block scalars, a comment on the header among them.
+	"password: |\n  %s\n", "password: | # the db password\n  %s\n", "api_key: >-  # folded\n    %s\n", "token: |2+ #c\r\n  %s\r\n",
+	`secret: | # escaped\n  %s\n`}
 
 // boundaryRecord is a record of two credential fields, separated by
 // sep, and their values.
@@ -185,6 +188,53 @@ func TestWithSpansKeepsPreAndPost(t *testing.T) {
 	} {
 		if got, want := withSpans(u, spans), "/k"+Mark+`"`+" tail"; got != want {
 			t.Errorf("withSpans(%q, %v) = %q; want %q", u, spans, got, want)
+		}
+	}
+}
+
+// A YAML block scalar's header may carry a comment (password: | # note):
+// its indented lines are still its value (review: block scalar header
+// comment).
+func TestStringBlockScalarHeaderComment(t *testing.T) {
+	for _, in := range []string{
+		"password: | # the db password\n  QzYamlBody01\nnext: ok",
+		"password: |-  # strip\n  QzYamlBody01\n  QzYamlBody02\nnext: ok",
+		"  api_key: >+2 #c\r\n    QzYamlBody01\r\nnext: ok",
+		"- secret: > # folded\n    QzYamlBody01\n",
+		"cfg: x password: | # note\n  QzYamlBody01\n",
+		`token: | # escaped\n  QzYamlBody01\n  QzYamlBody02\nnext: ok`,
+		`secret: >- #c\r\n  QzYamlBody01`,
+		`password: | # c\n  QzYamlBody01 QzYamlBody02\n`,
+		`password: |-   # c\n    QzYamlBody01\n    QzYamlBody02`,
+	} {
+		out := String(in)
+		if strings.Contains(out, "QzYaml") {
+			t.Errorf("String(%q) = %q", in, out)
+		}
+		// With real line breaks the next key is kept; with escaped ones
+		// the escaped form's value runs on (a known limit, as without a
+		// comment).
+		if strings.Contains(in, "\nnext: ok") && !strings.Contains(out, "next: ok") {
+			t.Errorf("String(%q) = %q; want the next key kept", in, out)
+		}
+	}
+	// A "#" glued to the indicator is taken as a comment too: the lines
+	// after it are redacted, and the next key kept.
+	if out := String("password: |#x\n  QzYamlGlued\nplain: line"); strings.Contains(out, "QzYaml") || !strings.Contains(out, "plain: line") {
+		t.Errorf("String = %q", out)
+	}
+}
+
+// A fragment b608d2518's redactor rewrites ("#" to "?") does not turn the
+// second stage off: the review's case, and its control without the
+// fragment (review: second-stage redaction and a delimiter rewrite).
+func TestStringFragmentRewriteKeepsSecondStage(t *testing.T) {
+	for _, in := range []string{
+		`https://h.example/p#note password: abc\ntoken: QzDemoValue9`,
+		`https://h.example/p password: abc\ntoken: QzDemoValue9`,
+	} {
+		if out := String(in); strings.Contains(out, "QzDemo") {
+			t.Errorf("String(%q) = %q", in, out)
 		}
 	}
 }
