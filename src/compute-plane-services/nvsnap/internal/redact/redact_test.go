@@ -130,9 +130,12 @@ func TestString(t *testing.T) {
 		"https://registry.example/v2/@scope/pkg":   "https://registry.example/v2/@scope/pkg",
 		// A YAML block under a quoted key; a quoted flag value, whole; a
 		// nested Authorization value with an escaped quote inside it.
-		fake("\"password\": |\n  alpha\n  bravo\n", "next: 1"):                    "\"password\": [REDACTED]\nnext: 1",
-		fake("run --password '", "alpha bravo' --port 8"):                         "run --password '[REDACTED]' --port 8",
-		fake(`run --token "`, `alpha \" bravo" --port 8`):                         `run --token "[REDACTED]" --port 8`,
+		fake("\"password\": |\n  alpha\n  bravo\n", "next: 1"): "\"password\": [REDACTED]\nnext: 1",
+		fake("run --password '", "alpha bravo' --port 8"):      "run --password '[REDACTED]' --port 8",
+		fake(`run --token "`, `alpha \" bravo" --port 8`):      `run --token "[REDACTED]" --port 8`,
+		// A quoted flag value a cut left with a lone backslash last.
+		fake(`run --password "`, `alpha bravo\`):                                  `run --password "[REDACTED]"`,
+		fake(`run --password '`, `alpha bravo\`):                                  `run --password '[REDACTED]'`,
 		fake(`{"m":"{\"Authorization\":\"Bearer `, `alpha\\\"bravo charlie\"}"}`): `{"m":"{\"Authorization\":\"[REDACTED]\"}"}`,
 		// Not over-redacted: an Authorization or Cookie value ends at " | "
 		// or its closing quote; Basic needs a credential's shape.

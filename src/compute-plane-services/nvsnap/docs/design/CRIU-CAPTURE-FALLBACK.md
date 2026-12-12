@@ -191,8 +191,9 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    probes, then the log scans, the GPU container's last. Captures and restores that fail keep the same evidence of
    their instance (`captureEvidence`, `restoreEvidence`; see the runbook's "Failure evidence on the record");
 2. before it deletes the pod, logs in its own log where the failed run's log is (namespace, pod, UID, container,
-   restart count, run) and the failure signatures it shows; and, at the first failure under the library, the same of
-   that run;
+   restart count, run) and the failure signatures it shows (`logFailedRunSignatures`; the run is chosen by
+   `failedRunLog` and read by `scanFailedRun`, `gpushare_evidence.go`); and, at the first failure under the library,
+   the same of that run (`logFirstFailedRun`, `criu_fallback.go`);
 3. deletes the pod (UID precondition), so its replacement is admitted again and gets 2.2. A pod no controller
    recreates is left as it is; its configuration's next pods still get 2.2.
 

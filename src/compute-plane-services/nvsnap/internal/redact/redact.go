@@ -137,9 +137,11 @@ var patterns = []struct {
 	// The same, URL-encoded: password%3D…, %22api_key%22%3A%22…%22.
 	{regexp.MustCompile(`(?i)([\w.%-]*` + secretKeys + `(?:%22|%27)?%3[ad](?:%22|%27|%20)*)(?:[^\s&"'%]|%(?:[013-9a-f][0-9a-f]|2[013-57-9a-f]))+`), "${1}" + Mark},
 	// A command-line flag that names a secret, then its value: --token …
-	// (a value may start with one dash); and docker login -p ….
-	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)"(?:[^"\\\r\n]|\\.)*(?:"|$)`), "${1}\"" + Mark + "\""},
-	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)'(?:[^'\\\r\n]|\\.)*(?:'|$)`), "${1}'" + Mark + "'"},
+	// (a value may start with one dash); and docker login -p …. A quoted
+	// value a cut left unclosed is redacted to its line's end, a lone
+	// backslash the cut left last included.
+	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)"(?:[^"\\\r\n]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\""},
+	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)'(?:[^'\\\r\n]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'"},
 	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + secretKeys + `\s+)(?:[^\s"'-]|-[^\s-])\S*`), "${1}" + Mark},
 	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))\S+`), "${1}" + Mark},
 	// Tokens by their shape: NGC, Hugging Face, GitHub, GitLab, Slack, AWS
