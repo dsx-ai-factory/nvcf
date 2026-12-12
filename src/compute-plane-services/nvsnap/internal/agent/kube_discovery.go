@@ -828,14 +828,35 @@ func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place 
 // aside) and any name of place's but its bare hostname is refused.
 func judgeText(s string, ownIPs []netip.Addr, own, place podIdentity) string {
 	// Percent-encoded text (a URL's path or query) is judged decoded too:
-	// a%2F10.0.0.5%2Fb names the address.
-	if strings.Contains(s, "%") {
-		if u, err := url.PathUnescape(s); err == nil && u != s {
-			if o := judgeText(u, ownIPs, own, place); o != "" {
-				return o
-			}
+	// a%2F10.0.0.5%2Fb names the address. Decoding stops after
+	// maxPercentDecodes levels, so the cost does not grow with the depth;
+	// text still encoded past them cannot be judged and is refused.
+	texts := []string{s}
+	for d := s; strings.Contains(d, "%"); {
+		u, err := url.PathUnescape(d)
+		if err != nil || u == d {
+			break
+		}
+		if len(texts) > maxPercentDecodes {
+			return s
+		}
+		texts = append(texts, u)
+		d = u
+	}
+	for _, t := range texts {
+		if o := judgePlainText(t, own, place); o != "" {
+			return o
 		}
 	}
+	return ""
+}
+
+// maxPercentDecodes is how many levels of percent encoding judgeText
+// decodes. A URL carries one, an encoded URL inside one two.
+const maxPercentDecodes = 3
+
+// judgePlainText is judgeText for text as it stands, undecoded.
+func judgePlainText(s string, own, place podIdentity) string {
 	for _, h := range podAddresses(s) {
 		if !h.addr.IsLoopback() {
 			return s[h.start:h.end]
@@ -1452,7 +1473,8 @@ const (
 	roleName
 )
 
-// nameKeys are the keys of roleName fields, outside a transport.
+// nameKeys are the keys of roleName fields, outside a transport (inside
+// one, only its kind is a name).
 var nameKeys = map[string]bool{
 	"display_name": true, "name": true, "model": true, "model_name": true, "served_model_name": true,
 	"slug": true, "source_path": true, "namespace": true, "component": true, "endpoint": true,
@@ -1462,6 +1484,8 @@ var nameKeys = map[string]bool{
 // role is the role of the field.
 func (f regField) role() fieldRole {
 	switch {
+	case f.transport && f.key == "kind":
+		return roleName // Dynamo's transport discriminator (Zmq), never a host
 	case f.transport || f.key == "bootstrap_host" || f.parent == "router_hint_source_control_endpoints":
 		return rolePeer
 	case nameKeys[f.key]:

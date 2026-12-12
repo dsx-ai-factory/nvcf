@@ -399,7 +399,9 @@ is a group record: a ConfigMap naming every member's checkpoint
    else moves: a URL's path, query and fragment, a transport's path, JSON
    keys and other text keep the captured text, which the restored process
    still serves and answers to; a path is judged as text, percent-decoded
-   too, as a second endpoint may hide in it. A pod, its Dynamo namespace and its model
+   too (up to three levels; text encoded deeper is refused), as a second
+   endpoint may hide in it. A transport's `kind` (`Zmq`) is a name, never
+   a host. A pod, its Dynamo namespace and its model
    may share one name: restored under a new hostname, the tokenizer URL's
    path, the endpoint key and the namespace published under it still
    agree. A bare hostname outside a host is a word no peer resolves, and

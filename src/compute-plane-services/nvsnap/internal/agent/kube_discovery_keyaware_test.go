@@ -5,7 +5,10 @@ package agent
 
 import (
 	"encoding/json"
+	"net/netip"
+	"strings"
 	"testing"
+	"time"
 )
 
 var (
@@ -120,5 +123,51 @@ func TestPercentEncodedAddressInAPath(t *testing.T) {
 		if _, err := movePod(in, keyOld, keyNew); err == nil {
 			t.Errorf("%q: restored", s)
 		}
+	}
+}
+
+// A transport's kind is Dynamo's discriminator, not a host: it stays when
+// the pod's hostname spells it, while the transport's endpoint still moves.
+func TestTransportKindIsNotAHost(t *testing.T) {
+	oldID := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "zmq", Subdomain: "workers", Namespace: "ns1"}
+	newID := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "zmq-1", Subdomain: "workers", Namespace: "ns1"}
+	in := `{"transport":{"kind":"Zmq","config":{"endpoint":"tcp://zmq:1"}}}`
+	if other := foreignHost(json.RawMessage(in), oldID); other != "" {
+		t.Fatalf("capture refused %q", other)
+	}
+	got, err := movePod(json.RawMessage(in), oldID, newID)
+	if err != nil {
+		t.Fatalf("restore refused: %v", err)
+	}
+	b, _ := json.Marshal(got)
+	if want := `{"transport":{"config":{"endpoint":"tcp://zmq-1:1"},"kind":"Zmq"}}`; string(b) != want {
+		t.Errorf("got %s, want %s", b, want)
+	}
+}
+
+// Nested percent encoding costs a bounded number of decodes: a value
+// encoded deeper than judgeText decodes is refused (it cannot be judged),
+// in time that does not grow with the depth.
+func TestNestedPercentEncodingIsBounded(t *testing.T) {
+	ownIPs := []netip.Addr{netip.MustParseAddr("10.0.0.5")}
+	// Up to three levels are decoded and judged.
+	if o := judgeText("a%252F10%252E0%252E0%252E5", ownIPs, keyOld, keyOld); o == "" {
+		t.Errorf("two levels: address not seen")
+	}
+	for _, s := range []string{"a%2Fb%2Fc", "a%252Fb", "a%25252Fb"} {
+		if o := judgeText(s, ownIPs, keyOld, keyOld); o != "" {
+			t.Errorf("%q, no address: refused %q", s, o)
+		}
+	}
+	deep := "%" + strings.Repeat("25", 60000) + "41"
+	done := make(chan string, 1)
+	go func() { done <- judgeText(deep, ownIPs, keyOld, keyOld) }()
+	select {
+	case o := <-done:
+		if o == "" {
+			t.Errorf("deep nesting: accepted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("deep nesting: judgeText still running after 5s")
 	}
 }
