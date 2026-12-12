@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -111,12 +112,13 @@ const preflightRefusalPrefix = "preflight: "
 // program itself, so every pod of the configuration holds one. The other
 // blocks can clear: a pod restarted after an agent upgrade (bundle, a
 // read-only ghost file), RDMA devices released, an operator opting a
-// companion in (liveness). A program whose main thread exits while its
-// other threads serve (mainThreadExited) does so in every pod too.
+// companion in (liveness), a process seen while it exits
+// (mainThreadExited: a sample of the process's state, never proof about
+// the configuration).
 func configurationRefusal(fs []PreflightFinding) string {
 	var why []string
 	for _, f := range fs {
-		if f.Severity == preflightBlock && (f.Check == "socket" || f.Check == mainThreadCheck) {
+		if f.Severity == preflightBlock && f.Check == "socket" {
 			why = append(why, f.Pod+": "+f.Detail)
 		}
 	}
@@ -719,16 +721,131 @@ const mainThreadExitedText = "the process's main thread exited; CRIU cannot dump
 
 // mainThreadExited returns the first of pids whose main thread exited
 // while other threads of it run: Linux shows its thread-group leader a
-// zombie (or dead) counting more than one thread. 0 when there is none. A
-// process whose stat cannot be read is left to the other checks.
+// zombie (or dead) counting more than one thread, one of which is live
+// and not exiting. 0 when there is none. A process in exit_group(2) shows
+// the same leader until its last thread has torn it down, but every live
+// thread of it is exiting: in exit (PF_EXITING), or with the SIGKILL
+// exit_group sent it pending (seen 2026-12-12 on a Go process: threads
+// running, SigPnd 0x100, before PF_EXITING). It is not counted. A process
+// whose stat cannot be read is left to the other checks. The answer is a
+// sample: it blocks this capture only (configurationRefusal).
 func mainThreadExited(procBase string, pids []int) int {
 	for _, pid := range pids {
-		st, err := readProcStat(procBase, pid)
-		if err == nil && (st.state == 'Z' || st.state == 'X') && st.threads > 1 {
-			return pid
+		// Twice, mainThreadRecheck apart: a thread of an exiting process
+		// is seen neither killed nor in exit for an instant (between
+		// taking its SIGKILL and entering exit); a main thread that exited
+		// while others serve stays so.
+		if leaderExitedWithServingThread(procBase, pid) {
+			time.Sleep(mainThreadRecheck)
+			if leaderExitedWithServingThread(procBase, pid) {
+				return pid
+			}
 		}
 	}
 	return 0
+}
+
+// mainThreadRecheck is how long mainThreadExited waits before it looks
+// again at a process it found with its main thread exited.
+const mainThreadRecheck = 50 * time.Millisecond
+
+// leaderExitedWithServingThread is one look at process pid: its leader a
+// zombie (or dead) counting more than one thread, one of them serving.
+func leaderExitedWithServingThread(procBase string, pid int) bool {
+	st, err := readProcStat(procBase, pid)
+	return err == nil && (st.state == 'Z' || st.state == 'X') && st.threads > 1 && hasServingThread(procBase, pid)
+}
+
+// pfExiting is PF_EXITING, the flag (stat field 9) of a task in exit.
+const pfExiting = 0x4
+
+// sigkillBit is SIGKILL's bit in /proc/<pid>/task/<tid>/status's pending
+// signal masks.
+const sigkillBit = 1 << (9 - 1)
+
+// hasServingThread reports whether a thread of process pid other than its
+// leader is live and not exiting. A task list that cannot be read counts
+// as one: the capture is not tried on a process it could not read.
+func hasServingThread(procBase string, pid int) bool {
+	dir := filepath.Join(procBase, strconv.Itoa(pid), "task")
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return true
+	}
+	for _, n := range names {
+		if n.Name() == strconv.Itoa(pid) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, n.Name(), "stat"))
+		if err != nil {
+			continue // the thread has ended since the listing
+		}
+		state, flags, ok := taskStateFlags(b)
+		if !ok {
+			return true
+		}
+		if state == 'Z' || state == 'X' || flags&pfExiting != 0 {
+			continue
+		}
+		killed, err := sigkillPending(filepath.Join(dir, n.Name(), "status"))
+		if err != nil && errors.Is(err, fs.ErrNotExist) {
+			continue // the thread has ended since its stat was read
+		}
+		if err != nil || !killed {
+			return true
+		}
+	}
+	return false
+}
+
+// sigkillPending reports whether the task whose status is at path has a
+// SIGKILL pending, to it (SigPnd) or to its process (ShdPnd).
+func sigkillPending(path string) (bool, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	seen := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		for _, key := range []string{"SigPnd:", "ShdPnd:"} {
+			v, ok := strings.CutPrefix(line, key)
+			if !ok {
+				continue
+			}
+			mask, err := strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+			if err != nil {
+				return false, fmt.Errorf("%s: %s %w", path, key, err)
+			}
+			if mask&sigkillBit != 0 {
+				return true, nil
+			}
+			seen++
+		}
+	}
+	if seen != 2 {
+		return false, fmt.Errorf("%s: no pending signal masks", path)
+	}
+	return false, nil
+}
+
+// taskStateFlags returns the state (field 3) and flags (field 9) of a
+// task's stat.
+func taskStateFlags(b []byte) (byte, uint64, bool) {
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0, 0, false
+	}
+	f := strings.Fields(s[i+1:])
+	const stateField, flagsField = 0, 9 - 3
+	if len(f) <= flagsField || f[stateField] == "" {
+		return 0, 0, false
+	}
+	flags, err := strconv.ParseUint(f[flagsField], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return f[stateField][0], flags, true
 }
 
 // containerPIDs returns the processes of the container whose init is host

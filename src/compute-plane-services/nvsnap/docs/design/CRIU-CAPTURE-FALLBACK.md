@@ -124,13 +124,15 @@ socket (it reads every socket's protocol through `pidfd_getfd`, on a duplicate i
 the instance is not frozen for a capture these would fail. Not guaranteed: when no socket's protocol can be read, the
 preflight only warns (`socketScan.findings`), and an undetected MPTCP socket still fails the dump after the freeze. Capturing such processes is tracked in #2926.
 
-A block every pod of the configuration would hit (an MPTCP socket, or a process whose main thread exited while its
-other threads run: `the process's main thread exited; CRIU cannot dump it`) is recorded as a failed capture of
+A block every pod of the configuration would hit (an MPTCP socket) is recorded as a failed capture of
 the current bundle (`configurationRefusal` in `internal/agent/capture_preflight.go`, `recordRefusal` in
 `criu_group.go`), with `reason` starting with `preflight:` and `source` naming the refused leader. As nothing was
 frozen, a namespace's first refusal spends no capture attempt (the claim's count is given back); a namespace refused
 again, under another bundle, spends one (below). Blocks that can clear (a pod
-restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture.
+restarted after an agent upgrade, RDMA devices released, a companion opted in) only skip the capture. So does a
+process whose main thread exited while its other threads run (`the process's main thread exited; CRIU cannot dump
+it`): the check samples a process's state, and a process in exit_group(2) looks the same for a moment, so it never
+becomes a refusal of the namespace.
 
 A refusal is of the namespace it refused, told by the namespace's UID, and of the bundle that refused it: the
 record holds `refused.<namespace UID>=<bundle>/<write token>` for each namespace refused, the bundle being the one it

@@ -222,6 +222,7 @@ go_test(
         "capture_disk_test.go",
         "capture_hold_test.go",
         "capture_leader_exited_test.go",
+        "capture_main_thread_review_test.go",
         "capture_main_thread_test.go",
         "capture_marker_test.go",
         "capture_preflight_test.go",
