@@ -19,10 +19,20 @@ use futures::FutureExt as _;
 use nvcf_invocation_service::profiling::pprof_server;
 use nvcf_invocation_service::telemetry;
 use nvcf_invocation_service::{
-    app::app, metrics, secrets::secret_provider::SecretFileWatcher, settings,
+    app::app_with_worker_streams, metrics, secrets::secret_provider::SecretFileWatcher, settings,
     worker_tls::TlsListener,
 };
 use std::{collections::HashMap, future::IntoFuture, net::SocketAddr, sync::Arc, time::Duration};
+
+/// Time for Kubernetes to stop sending new connections after SIGTERM.
+const ENDPOINT_REMOVAL_DELAY: Duration = Duration::from_secs(10);
+
+async fn stop_signal(sigterm: &mut tokio::signal::unix::Signal) -> &'static str {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = sigterm.recv() => "SIGTERM",
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -92,7 +102,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Starting {}...", &project_name);
     tracing::warn!("App settings are: {:?}", config);
 
-    let app = app(config, secrets).await?;
+    let (app, worker_streams) = app_with_worker_streams(config, secrets).await?;
 
     // Start pprof server on a separate port when jemalloc and profiling features are enabled
     #[cfg(all(feature = "jemalloc", feature = "profiling"))]
@@ -106,9 +116,29 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("Started pprof server on port {}", pprof_port);
     }
 
-    let quit_sig = async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::warn!("Caught Ctrl+C! Initiating graceful shutdown.");
+    // Kubernetes sends SIGTERM while it removes the pod from Service endpoints,
+    // so keep serving while that spreads. Graceful shutdown stops accepting
+    // connections, but workers call back on new connections, so then keep
+    // serving until no invocation is in flight. A second signal skips the wait.
+    // The pod's termination grace period caps it.
+    let quit_sig = async move {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install the SIGTERM handler");
+        let caught = stop_signal(&mut sigterm).await;
+        tracing::info!(
+            signal = caught,
+            "Caught stop signal. Serving until no invocation is in flight."
+        );
+        tokio::select! {
+            _ = async {
+                tokio::time::sleep(ENDPOINT_REMOVAL_DELAY).await;
+                worker_streams.wait_for_idle().await;
+            } => tracing::info!("No invocations in flight. Initiating graceful shutdown."),
+            caught = stop_signal(&mut sigterm) => tracing::warn!(
+                signal = caught,
+                "Caught a second stop signal. Initiating graceful shutdown now."
+            ),
+        }
     }
     .shared();
 
