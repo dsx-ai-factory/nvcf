@@ -57,6 +57,7 @@ go_test(
         "release_test.go",
         "restore_review_test.go",
         "restore_session_test.go",
+        "restore_slot_order_test.go",
         "restore_test.go",
         "scale_test.go",
         "session_test.go",

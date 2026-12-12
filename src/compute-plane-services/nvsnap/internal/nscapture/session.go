@@ -134,6 +134,10 @@ type Session struct {
 	// (MarkCompleted); zero for not yet. A restored session without it
 	// past RestoreWait ends cold (ExpiredWhy).
 	CompletedAt time.Time
+	// Restored are the UIDs of the pods the restore restored into, by
+	// slot, recorded as the session moved to restored (EndRestore): a
+	// driver that completes the session completes exactly these.
+	Restored []string
 	// Restorer names the driver that moved the session to restoring
 	// (BeginRestore); only it may move the session back (Replace).
 	Restorer string
@@ -172,6 +176,9 @@ func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
 	}
 	if t, err := time.Parse(time.RFC3339Nano, d[completedKey]); err == nil {
 		s.CompletedAt = t
+	}
+	if v := d[restoredPodsKey]; v != "" {
+		s.Restored = strings.Split(v, ",")
 	}
 	for k, v := range d {
 		if !strings.HasPrefix(k, "claim.") {
@@ -257,6 +264,10 @@ func (s *Sessions) Reset(ctx context.Context, ns, record, claim string) error {
 // completedKey is the session key MarkCompleted writes.
 const completedKey = "completedAt"
 
+// restoredPodsKey is the session key EndRestore writes the restored
+// cohort's pod UIDs to (Session.Restored).
+const restoredPodsKey = "restoredPods"
+
 // MarkCompleted records on attempt done's restored session that its pods
 // serve, only while the session is still done's (owned). It reports
 // whether this call wrote it.
@@ -265,7 +276,9 @@ func (s *Sessions) MarkCompleted(ctx context.Context, ns string, done *Session) 
 	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		moved = false
 		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
-		if err != nil || !owned(cur, done, SessionRestored) || d[completedKey] != "" {
+		// Past its bound the session is no longer completed (ExpiredWhy):
+		// it ends cold, as a driver that finds it so ends it.
+		if err != nil || !owned(cur, done, SessionRestored) || d[completedKey] != "" || s.ExpiredWhy(cur) != "" {
 			return false, nil
 		}
 		d[completedKey] = s.now().UTC().Format(time.RFC3339Nano)
@@ -554,7 +567,9 @@ func (s *Sessions) FlipColdIfExpired(ctx context.Context, ns, record, claim stri
 // creation, sameSession) and restoring for mine's restorer
 // (BeginRestore). A restore that outlived its session (expired and ended
 // meanwhile, a newer attempt begun under the same record) decides
-// nothing of the newer one. It reports whether this call moved it.
+// nothing of the newer one. Moving to restored records mine.Restored, the
+// restored cohort (Session.Restored). It reports whether this call moved
+// it.
 func (s *Sessions) EndRestore(ctx context.Context, ns string, mine *Session, to, why string) (bool, error) {
 	if mine == nil || mine.State != SessionRestoring {
 		return false, nil
@@ -573,6 +588,8 @@ func (s *Sessions) EndRestore(ctx context.Context, ns string, mine *Session, to,
 		case SessionPending:
 			// Its restore never ran: no attempt holds it.
 			delete(d, restorerKey)
+		case SessionRestored:
+			d[restoredPodsKey] = strings.Join(mine.Restored, ",")
 		}
 		moved = true
 		return true, nil
@@ -584,14 +601,16 @@ func (s *Sessions) EndRestore(ctx context.Context, ns string, mine *Session, to,
 }
 
 // EndRestored ends attempt done's restored session cold with why, only
-// while it is still done's (owned): its restore ran, and its pods cannot
-// serve. It reports whether this call moved it.
+// while it is still done's (owned) and not completed: its restore ran,
+// and its pods cannot serve. A completed session is never rolled back. It
+// reports whether this call moved it.
 func (s *Sessions) EndRestored(ctx context.Context, ns string, done *Session, why string) (bool, error) {
 	moved := false
 	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		moved = false
 		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
-		if err != nil || !owned(cur, done, SessionRestored) {
+		// A completed session serves: it is never rolled back.
+		if err != nil || !owned(cur, done, SessionRestored) || d[completedKey] != "" {
 			return false, nil
 		}
 		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)

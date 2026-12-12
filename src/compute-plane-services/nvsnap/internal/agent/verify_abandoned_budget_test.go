@@ -1852,3 +1852,42 @@ func errWriteRefused() error {
 
 // ownsAlways is an owns check of an attempt that still has its namespace.
 func ownsAlways(context.Context) (bool, error) { return true, nil }
+
+// A driver whose record does not restore here ends a restored session
+// nobody completed once it is past its bound; a completed one is left.
+func TestDrive_UnusableRecordExpiresAnUncompletedRestoredSession(t *testing.T) {
+	for _, completed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("completed=%v", completed), func(t *testing.T) {
+			b := newAbandonBed(t, "GB300-drive-restored")
+			ctx := context.Background()
+			if err := b.n.sessions.Reset(ctx, "sr-d", "ns2-gone", "claim-old"); err != nil {
+				t.Fatal(err)
+			}
+			sess, _ := b.n.sessions.Get(ctx, "sr-d")
+			if moved, err := b.n.sessions.BeginRestore(ctx, "sr-d", sess, "stopped"); !moved || err != nil {
+				t.Fatalf("begin %v %v", moved, err)
+			}
+			mine := *sess
+			mine.State, mine.Restorer = nscapture.SessionRestoring, "stopped"
+			if moved, err := b.n.sessions.EndRestore(ctx, "sr-d", &mine, nscapture.SessionRestored, ""); !moved || err != nil {
+				t.Fatalf("end %v %v", moved, err)
+			}
+			if completed {
+				mine.State = nscapture.SessionRestored
+				if moved, err := b.n.sessions.MarkCompleted(ctx, "sr-d", &mine); !moved || err != nil {
+					t.Fatalf("complete %v %v", moved, err)
+				}
+			}
+			later := time.Now().Add(b.n.cfg.RestoreWait + time.Hour)
+			b.n.sessions.Now = func() time.Time { return later }
+			b.n.drive(ctx, stsLeaderIn("sr-d"), "ns2-gone")
+			want := nscapture.SessionCold
+			if completed {
+				want = nscapture.SessionRestored
+			}
+			if s, _ := b.n.sessions.Get(ctx, "sr-d"); s.State != want {
+				t.Fatalf("session %s (%s), want %s", s.State, s.Reason, want)
+			}
+		})
+	}
+}

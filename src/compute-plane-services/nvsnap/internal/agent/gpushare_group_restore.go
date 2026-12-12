@@ -218,7 +218,16 @@ func planGroupRestoreMin(entries []groupRestoreEntry, min int, part groupPart) (
 }
 
 // groupRestore drives a group restore. See the file comment.
-func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *logrus.Entry) (*GroupRestoreResult, error) {
+func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *logrus.Entry) (_ *GroupRestoreResult, err error) {
+	// Until the members' restores start, nothing is restored: an error
+	// then says so (errBeforeRestore), and one that may pass can be tried
+	// again.
+	started := false
+	defer func() {
+		if err != nil && !started {
+			err = &errBeforeRestore{err: err}
+		}
+	}()
 	minMembers := req.minMembers
 	if minMembers == 0 {
 		minMembers = 2
@@ -330,6 +339,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if err != nil {
 		return nil, fmt.Errorf("group restore: %w", err)
 	}
+	started = true
 
 	// c-e. Restore every pod and unlock them together. The GPU ranks go
 	// first: each reloads its GPU memory (exchanging handle lists with the
@@ -681,6 +691,13 @@ func fetchRestoreClockInput(ctx context.Context, client *http.Client, base, id s
 // members that are not companions) and, when a rank has no span of its own
 // on its node, the cluster's learned span for the ranks' shape. 0 without
 // a GPU rank.
+// errBeforeRestore is a group restore's error from before any member's
+// restore started: nothing was restored.
+type errBeforeRestore struct{ err error }
+
+func (e *errBeforeRestore) Error() string { return e.err.Error() }
+func (e *errBeforeRestore) Unwrap() error { return e.err }
+
 func (a *Agent) groupRestoreClockBudget(ctx context.Context, entries []groupRestoreEntry, clockIn []rankClockInput, metas []*CheckpointMetadata, log *logrus.Entry) (time.Duration, error) {
 	var ranks []rankClockInput
 	var rankMetas []*CheckpointMetadata

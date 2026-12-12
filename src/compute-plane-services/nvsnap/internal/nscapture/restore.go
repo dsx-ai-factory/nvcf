@@ -206,11 +206,17 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			if err != nil {
 				return "", "", err
 			}
-			var ph []*corev1.Pod
+			var live []*corev1.Pod
 			for i := range pods {
 				if p := &pods[i]; p.Annotations[SessionAnnotation] == rec.Key && p.DeletionTimestamp == nil && !Terminal(p) {
-					ph = append(ph, p)
+					live = append(live, p)
 				}
+			}
+			// Exactly the cohort restored, by UID: one missing or
+			// replaced (or none recorded) is no restore of the capture.
+			ph, missing := cohort(live, sess.Restored)
+			if missing != "" {
+				return d.rollback(ctx, ns, sess, live, "the restored session cannot be completed: "+missing)
 			}
 			return d.complete(ctx, ns, rec, sess, ph, 0)
 		default:
@@ -378,12 +384,17 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 //
 //   - mine's, restored: completed (complete).
 //   - mine's, ended cold meanwhile (past its bound, by another driver):
-//     its pods are deleted, each by UID, restored ones too.
+//     nothing more; every driver that reads the session cold deletes its
+//     pods, each by UID, restored ones too.
 //   - a newer attempt's: nothing is written or deleted.
 //   - unreadable: an error. A restored session is completed by the next
 //     driver, or ended cold past its bound; a restoring one ends cold
 //     past its bound; a cold session's pods are deleted by every driver.
 func (d *RestoreDriver) finish(ctx context.Context, ns string, rec Record, mine *Session, ph []*corev1.Pod, took time.Duration) (outcome, detail string, err error) {
+	mine.Restored = mine.Restored[:0]
+	for _, p := range ph {
+		mine.Restored = append(mine.Restored, string(p.UID))
+	}
 	cur, err := d.endRestored(ctx, ns, mine)
 	if err != nil {
 		return "", "", fmt.Errorf("the restore ran, and its session could not be marked or read; the next driver completes it, or its bound ends it: %w", err)
@@ -394,7 +405,8 @@ func (d *RestoreDriver) finish(ctx context.Context, ns string, rec Record, mine 
 	case owned(cur, &done, SessionRestored):
 		return d.complete(ctx, ns, rec, cur, ph, took)
 	case owned(cur, &cold, SessionCold):
-		d.deleteOwned(context.WithoutCancel(ctx), ns, &cold, ph)
+		// Its pods, restored ones too, are deleted by every driver, and
+		// every placeholder's agent, that reads the session cold.
 		return OutcomeCold, "the restore ran after its session ended cold: " + cur.Reason, nil
 	default:
 		return OutcomeElsewhere, "restored; the session had moved on to a newer attempt, left as it is", nil
@@ -415,7 +427,13 @@ func (d *RestoreDriver) finish(ctx context.Context, ns string, rec Record, mine 
 func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, done *Session, ph []*corev1.Pod, took time.Duration) (outcome, detail string, err error) {
 	bg := context.WithoutCancel(ctx)
 	owns := d.ownsRetrying(ns, done, SessionRestored)
-	cctx, cancel := context.WithTimeout(bg, d.Sessions.Config.RestoreWait/2)
+	// Within the session's bound (ExpiredWhy): a completion past it is
+	// refused (MarkCompleted), and the session ends cold.
+	limit := min(d.Sessions.Config.RestoreWait/2, done.DecidedAt.Add(d.Sessions.Config.RestoreWait).Sub(d.Sessions.now()))
+	if limit <= 0 {
+		return "", "", errors.New("restored, and past its bound before it could be completed; the next driver ends it cold")
+	}
+	cctx, cancel := context.WithTimeout(bg, limit)
 	cerr := d.Engine.Complete(cctx, rec, ph, owns)
 	cancel()
 	if cerr == nil {
@@ -434,21 +452,82 @@ func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, don
 	if TransientAPIError(cerr) || errors.Is(cerr, context.DeadlineExceeded) {
 		return "", "", fmt.Errorf("restored, and its pods could not be made to serve yet; the next driver completes it, or its bound ends it cold: %w", cerr)
 	}
-	// Its pods first, restored ones too, while the session is still
-	// done's: a session write that fails then leaves no restored pod
-	// beside cold replacements (a restored session admits replacements
-	// cold).
-	why := "the restore ran, but its pods cannot serve: " + cerr.Error()
-	d.deleteOwned(bg, ns, done, ph)
-	if _, err := d.Sessions.EndRestored(bg, ns, done, why); err != nil {
-		return OutcomeCold, why + "; the session could not be marked cold: " + err.Error(), nil
+	return d.rollback(ctx, ns, done, ph, "the restore ran, but its pods cannot serve: "+cerr.Error())
+}
+
+// rollback ends done, a restored session not completed, cold with why
+// (Sessions.EndRestored: compare-and-swap, never a completed session),
+// and only then deletes its pods ph, restored ones too, each by UID while
+// the session is still done's, cold (deleteOwned). Completion and
+// rollback are one compare-and-swap on the session each: whichever lands
+// first wins, and the other changes nothing. A delete that fails is tried
+// again by every driver, and every placeholder's agent, that reads the
+// session cold.
+func (d *RestoreDriver) rollback(ctx context.Context, ns string, done *Session, ph []*corev1.Pod, why string) (outcome, detail string, err error) {
+	bg := context.WithoutCancel(ctx)
+	moved, err := d.Sessions.EndRestored(bg, ns, done, why)
+	if err != nil {
+		return "", "", fmt.Errorf("%s; the session could not be ended cold, its bound ends it: %w", why, err)
 	}
+	if !moved {
+		return OutcomeElsewhere, "restored; the session was completed or moved on before it could end cold, left as it is", nil
+	}
+	cold := *done
+	cold.State = SessionCold
+	d.deleteOwned(bg, ns, &cold, ph)
 	return OutcomeCold, why, nil
 }
 
-// ownsRetrying is Sessions.Owns of s in state, read again a few times
-// while it fails for a reason that may pass (TransientAPIError): only a
-// definite answer, or a read that keeps failing, is returned.
+// cohort returns the pods of live whose UIDs are uids, by slot: the pod
+// of uids[i] must hold slot i (SlotAnnotation) and be the only live pod
+// of that slot. Otherwise it says what does not match (none recorded, one
+// missing or replaced, out of its slot, a slot held twice).
+func cohort(live []*corev1.Pod, uids []string) ([]*corev1.Pod, string) {
+	if len(uids) == 0 {
+		return nil, "no restored pods were recorded on it"
+	}
+	byUID := map[string]*corev1.Pod{}
+	bySlot := map[string]int{}
+	for _, p := range live {
+		byUID[string(p.UID)] = p
+		bySlot[p.Annotations[SlotAnnotation]]++
+	}
+	out := make([]*corev1.Pod, 0, len(uids))
+	for i, u := range uids {
+		p := byUID[u]
+		if u == "" || p == nil {
+			return nil, fmt.Sprintf("the pod restored into slot %d (uid %s) is gone or was replaced", i, u)
+		}
+		slot := strconv.Itoa(i)
+		if p.Annotations[SlotAnnotation] != slot {
+			return nil, fmt.Sprintf("pod %s, recorded for slot %d, holds slot %q", p.Name, i, p.Annotations[SlotAnnotation])
+		}
+		if bySlot[slot] != 1 {
+			return nil, fmt.Sprintf("slot %d has %d live pods", i, bySlot[slot])
+		}
+		out = append(out, p)
+	}
+	return out, ""
+}
+
+// SessionCallTimeout bounds each session read or write of the completion
+// path, so its retries stay bounded in time.
+const SessionCallTimeout = 15 * time.Second
+
+// withCallDeadline runs call with ctx bounded by SessionCallTimeout.
+func withCallDeadline(ctx context.Context, call func(context.Context)) {
+	cctx, cancel := context.WithTimeout(ctx, SessionCallTimeout)
+	defer cancel()
+	call(cctx)
+}
+
+// ownsRetrying is Sessions.Owns of s in state, each read bounded by
+// SessionCallTimeout. A read that fails for a reason that may pass
+// (TransientAPIError, its own deadline) is made again, up to 4 reads; the
+// fourth's error is returned. A read that fails for any other reason is
+// returned at once. Only a read that answers, yes or no, is an ownership
+// result; on an error Complete stops and the session stays restored for
+// the next driver.
 func (d *RestoreDriver) ownsRetrying(ns string, s *Session, state string) func(context.Context) (bool, error) {
 	return func(ctx context.Context) (bool, error) {
 		wait := d.Poll
@@ -456,7 +535,12 @@ func (d *RestoreDriver) ownsRetrying(ns string, s *Session, state string) func(c
 			wait = time.Second
 		}
 		for attempt := 1; ; attempt++ {
-			ok, err := d.Sessions.Owns(ctx, ns, s, state)
+			var ok bool
+			var err error
+			withCallDeadline(ctx, func(cctx context.Context) { ok, err = d.Sessions.Owns(cctx, ns, s, state) })
+			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				err = fmt.Errorf("%w: %w", ErrTransient, err) // this read's own deadline
+			}
 			if err == nil || !TransientAPIError(err) || attempt == 4 {
 				return ok, err
 			}
@@ -483,12 +567,15 @@ func (d *RestoreDriver) markCompleted(ctx context.Context, ns string, done *Sess
 	}
 	tried := false
 	for attempt := 1; ; attempt++ {
-		moved, err := d.Sessions.MarkCompleted(bg, ns, done)
+		var moved bool
+		var err, gerr error
+		var cur *Session
+		withCallDeadline(bg, func(ctx context.Context) { moved, err = d.Sessions.MarkCompleted(ctx, ns, done) })
 		if moved {
 			return true, true, nil
 		}
 		tried = tried || err != nil
-		cur, gerr := d.Sessions.Get(bg, ns)
+		withCallDeadline(bg, func(ctx context.Context) { cur, gerr = d.Sessions.Get(ctx, ns) })
 		if gerr == nil && owned(cur, done, SessionRestored) && !cur.CompletedAt.IsZero() {
 			return true, tried, nil
 		}
@@ -521,8 +608,12 @@ func (d *RestoreDriver) endRestored(ctx context.Context, ns string, mine *Sessio
 		wait = 5 * time.Second
 	}
 	for attempt := 1; ; attempt++ {
-		_, eerr := d.Sessions.EndRestore(bg, ns, mine, SessionRestored, "")
-		cur, err := d.Sessions.Get(bg, ns)
+		var eerr, err error
+		var cur *Session
+		withCallDeadline(bg, func(ctx context.Context) {
+			_, eerr = d.Sessions.EndRestore(ctx, ns, mine, SessionRestored, "")
+		})
+		withCallDeadline(bg, func(ctx context.Context) { cur, err = d.Sessions.Get(ctx, ns) })
 		if err == nil && !owned(cur, mine, SessionRestoring) {
 			return cur, nil
 		}

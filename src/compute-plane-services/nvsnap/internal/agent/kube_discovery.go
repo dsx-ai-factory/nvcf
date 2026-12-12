@@ -306,6 +306,14 @@ func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankR
 // registrationRetry.total, every attempt included; the removal has its own
 // (deleteRegistrationsOf).
 func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRegistration) error {
+	return a.writeRestoredRegistrationsWhile(ctx, regs, nil)
+}
+
+// writeRestoredRegistrationsWhile is writeRestoredRegistrations with
+// still, when set, checked right before each registration's write: once
+// it fails, nothing more is written, and nothing written is removed (the
+// pods are no longer this restore's to change); its error is returned.
+func (a *Agent) writeRestoredRegistrationsWhile(ctx context.Context, regs []pendingRegistration, still func() error) error {
 	if len(regs) == 0 {
 		return nil
 	}
@@ -313,6 +321,11 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 	defer ocancel()
 	var last error
 	for _, r := range regs {
+		if still != nil {
+			if err := still(); err != nil {
+				return err
+			}
+		}
 		err := retryUntil(octx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
 			actx, cancel := context.WithTimeout(octx, registrationAttemptTimeout)
 			defer cancel()

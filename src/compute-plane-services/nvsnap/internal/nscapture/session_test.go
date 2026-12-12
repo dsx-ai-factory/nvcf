@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -183,6 +184,9 @@ func admitted(p *corev1.Pod, key string, slot int, name string) corev1.Pod {
 	q := p.DeepCopy()
 	if q.Name == "" {
 		q.Name = name
+	}
+	if q.UID == "" {
+		q.UID = types.UID("uid-" + q.Name) // as the API server gives every pod
 	}
 	q.Annotations[SessionAnnotation] = key
 	q.Annotations[SlotAnnotation] = strconv.Itoa(slot)

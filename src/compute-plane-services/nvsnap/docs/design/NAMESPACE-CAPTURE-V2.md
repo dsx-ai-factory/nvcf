@@ -589,12 +589,21 @@ cannot serve again.
      or writes a registration. The restored condition, which lets the pod
      serve, is set only once the annotation landed; a mark that may pass
      is tried again for up to a minute. A Complete that fails for a reason
-     that may not pass deletes the session's pods, restored ones too,
-     then ends the session cold (`EndRestored`); one that may pass (a 429,
-     a 5xx, its deadline of `RestoreWait`/2) leaves the session restored
-     for the next driver. `Complete`'s session reads are retried while
-     they fail for a reason that may pass: only a definite "not this
-     session's" stops it. An attempt whose session was ended cold while it
+     that may not pass ends the session cold first (`EndRestored`,
+     compare-and-swap, refused once the session is completed), then
+     deletes its pods, restored ones too: completion and rollback each
+     land by one compare-and-swap on the session, and whichever lands
+     second changes nothing. One that may pass (a 429, a 5xx, its
+     deadline: `RestoreWait`/2, and no later than the session's bound)
+     leaves the session restored for the next driver. Each of
+     `Complete`'s session reads is bounded (`SessionCallTimeout`); a read
+     that fails for a reason that may pass is made again, up to four
+     reads, and the fourth's error stops `Complete`; a read that fails
+     for any other reason stops it at once. Only a read that answers, yes
+     or no, is an ownership result; on an error the session stays
+     restored for the next driver. A group restore that fails before any
+     member's restore started (a throttled target pod read) is an error
+     that may pass, tried again within the wait. An attempt whose session was ended cold while it
      restored (past its bound) deletes its own pods, restored ones too,
      by UID. The checks before the restore only read: one that fails for
      a reason that may pass (429, 5xx, a timeout, a reset connection) is
@@ -609,16 +618,27 @@ cannot serve again.
      `restored`; a write of it that fails is read back and tried again a
      few times, and a session that cannot be read is never reported
      restored. `Complete` is the session's, not the attempt's: any driver
-     that finds the session `restored` without `completedAt` runs it (the
-     agent prepares the registrations again from the record and the
-     pods; each write is fenced on the session and bound to the pod's
-     UID, the same writes each time), then records `completedAt`
+     that finds the session `restored` without `completedAt` runs it for
+     exactly the cohort restored: `EndRestore` records the restored pods'
+     UIDs by slot on the session (`restoredPods`); the driver completes
+     only when each recorded pod is live, holds the slot it was recorded
+     for and is that slot's only live pod, and passes them in slot order
+     (the agent's `Complete` orders them by slot again and refuses
+     anything but one pod per slot: its registrations are the record's by
+     slot index). A pod missing, replaced or out of its slot, a slot held
+     twice, or no cohort recorded, ends the session cold instead, its pods
+     deleted. A completed session is moved on by nothing but a new
+     capture (`Reset`). The agent prepares the registrations again from
+     the record and the pods; each write, registration or mark, is fenced
+     on the session and bound to the pod's UID, the same writes each
+     time. It then records `completedAt`
      (`MarkCompleted`, compare-and-swap on the session and its
      `restorer`, read back and retried when its reply is lost); the pods
      are recorded by the driver that completed it. Every placeholder's
      agent drives such a session, from a placeholder already marked
      restored too. Past `RestoreWait` after its decision, one still not
-     completed is ended cold by any driver, and its pods, restored ones
+     completed is ended cold by any driver (a driver whose record is gone
+     too), and a completion that comes later is refused, and its pods, restored ones
      too, are deleted; a completed one is never touched. Every session
      state thus has an exit that does not need the attempt that entered
      it, bounded in time. A placeholder of another session of the record

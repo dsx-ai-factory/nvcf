@@ -1521,10 +1521,12 @@ func (n *nsCapture) drive(ctx context.Context, leader *corev1.Pod, key string) {
 		switch sess.State {
 		case nscapture.SessionPending:
 			_, _ = n.sessions.FlipColdSeen(bg, leader.Namespace, sess, why, false)
-		case nscapture.SessionRestoring:
-			// A restore past its bound (its driver stopped) would
+		case nscapture.SessionRestoring, nscapture.SessionRestored:
+			// A restore past its bound (its driver stopped), or a
+			// restored session nobody completed past its bound, would
 			// otherwise wait for a driver that never comes: no driver
-			// runs without the record.
+			// runs without the record. A completed session is never
+			// expired (ExpiredWhy).
 			if exp := n.sessions.ExpiredWhy(sess); exp != "" {
 				_, _ = n.sessions.FlipColdSeen(bg, leader.Namespace, sess, why+"; "+exp, true)
 			}
@@ -1844,17 +1846,51 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	rctx, cancel := context.WithTimeout(ctx, e.n.cfg.RestoreTimeout)
 	defer cancel()
 	if _, err := a.groupRestore(rctx, req, e.log); err != nil {
-		// Placeholders that got addresses other members had at capture:
-		// nothing was restored; the driver replaces them, as a v1 group
-		// restore does (replaceColliding).
-		if ac := new(addressCollision); errors.As(err, &ac) {
-			return &nscapture.ReplacePlaceholders{Pods: ac.Pods, Cause: err}
-		}
 		e.log.WithError(err).Warn("namespace restore: the restore failed")
-		return &restoreRan{msg: err.Error()}
+		return nsRestoreError(callDeadlineTransient(ctx, err))
 	}
 	e.finished = time.Now()
 	return nil
+}
+
+// nsRestoreError is what the driver is told of a group restore's error
+// err. Placeholders that got addresses other members had at capture:
+// nothing was restored; the driver replaces them, as a v1 group restore
+// does (replaceColliding). An error from before any member's restore
+// started (errBeforeRestore) is returned as it is, so one that may pass
+// is tried again. Any other is a restore that ran (restoreRan), never
+// tried again.
+func nsRestoreError(err error) error {
+	if ac := new(addressCollision); errors.As(err, &ac) {
+		return &nscapture.ReplacePlaceholders{Pods: ac.Pods, Cause: err}
+	}
+	if b := new(errBeforeRestore); errors.As(err, &b) {
+		return err
+	}
+	return &restoreRan{msg: err.Error()}
+}
+
+// inSlotOrder returns ph ordered by slot (nscapture.SlotAnnotation): one
+// pod for each of rec's slots, or an error naming what is missing or
+// held twice.
+func inSlotOrder(rec nscapture.Record, ph []*corev1.Pod) ([]*corev1.Pod, error) {
+	out := make([]*corev1.Pod, len(rec.Slots))
+	for _, p := range ph {
+		i, err := strconv.Atoi(p.Annotations[nscapture.SlotAnnotation])
+		if err != nil || i < 0 || i >= len(out) {
+			return nil, fmt.Errorf("pod %s holds slot %q, which the capture does not have", p.Name, p.Annotations[nscapture.SlotAnnotation])
+		}
+		if out[i] != nil {
+			return nil, fmt.Errorf("pods %s and %s both hold slot %d", out[i].Name, p.Name, i)
+		}
+		out[i] = p
+	}
+	for i, p := range out {
+		if p == nil {
+			return nil, fmt.Errorf("no pod holds slot %d", i)
+		}
+	}
+	return out, nil
 }
 
 // errLostSession is a Complete that stopped because the session is no
@@ -1884,6 +1920,13 @@ func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph
 	if err := still(); err != nil {
 		return err
 	}
+	// By slot: the registrations are the record's by slot index
+	// (writeNamespaceRegistrations), so the pods must be too, one per
+	// slot.
+	ph, err := inSlotOrder(rec, ph)
+	if err != nil {
+		return err
+	}
 	// Prepared again from the record and the pods: Complete is the
 	// session's, run by whichever driver finds it restored, and writes the
 	// same registrations each time.
@@ -1894,7 +1937,7 @@ func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph
 	if err := still(); err != nil {
 		return err
 	}
-	if err := a.writeRestoredRegistrations(ctx, later); err != nil {
+	if err := a.writeRestoredRegistrationsWhile(ctx, later, still); err != nil {
 		return fmt.Errorf("registrations: %w", err)
 	}
 	finished := e.finished

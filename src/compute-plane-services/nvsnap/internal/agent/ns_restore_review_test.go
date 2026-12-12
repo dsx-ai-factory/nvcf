@@ -120,12 +120,13 @@ func TestNSRestoreCompleteChecksTheSessionBeforeEachMark(t *testing.T) {
 	p0, p1 := gatedPlaceholder("p0", false), gatedPlaceholder("p1", false)
 	p0.Namespace, p1.Namespace = "fn", "fn"
 	p1.UID = "uid-p1"
+	p0.Annotations[nscapture.SlotAnnotation], p1.Annotations[nscapture.SlotAnnotation] = "0", "1"
 	kc := fake.NewSimpleClientset(p0, p1)
 	e := &nsRestoreEngine{n: &nsCapture{a: &Agent{kubeClient: kc, log: logrus.New()}}, log: quietEntry()}
 	reads := 0
 	// Two reads before the registrations, one before each mark: the
 	// session is lost after the first mark.
-	err := e.Complete(ctx, nscapture.Record{}, []*corev1.Pod{p0, p1}, func(context.Context) (bool, error) {
+	err := e.Complete(ctx, nscapture.Record{Slots: make([]nscapture.Slot, 2)}, []*corev1.Pod{p0, p1}, func(context.Context) (bool, error) {
 		reads++
 		return reads <= 3, nil
 	})
@@ -223,5 +224,54 @@ func TestCallDeadlineIsTransientOnlyWhileTheCallerLives(t *testing.T) {
 	}
 	if nscapture.TransientAPIError(callDeadlineTransient(context.Background(), errors.New("refused"))) {
 		t.Fatal("a refusal reads as transient")
+	}
+}
+
+// A group restore that fails before any member restore started (a
+// throttled target pod read) is an error that may pass: nothing was
+// restored, and the driver tries again within the session's wait. One
+// after a member restore started never is (restoreRan).
+func TestGroupRestoreFailureBeforeAnyRestoreMayPass(t *testing.T) {
+	kc := fake.NewSimpleClientset()
+	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewTooManyRequests("slow down", 1)
+	})
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	req := GroupRestoreRequest{Members: []GroupRestoreMember{{CheckpointID: "ck-0", PlaceholderNamespace: "fn", PlaceholderPodName: "p0"}}, minMembers: 1}
+	_, err := a.groupRestore(context.Background(), req, quietEntry())
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if got := nsRestoreError(err); !nscapture.TransientAPIError(got) {
+		t.Fatalf("a throttled read before any restore reads as a restore that ran: %v", got)
+	}
+	if got := nsRestoreError(errors.New("member 0: restore failed")); nscapture.TransientAPIError(got) {
+		t.Fatalf("a failure of a restore that ran reads as transient: %v", got)
+	}
+}
+
+// Each restored registration is preceded by its own session check: once
+// the session is lost partway, the registrations after are not written.
+func TestRestoredRegistrationsCheckTheSessionBeforeEachWrite(t *testing.T) {
+	ctx := context.Background()
+	dyn := fakeDyn()
+	a := &Agent{dynClient: dyn, kubeClient: fake.NewSimpleClientset(), log: logrus.New()}
+	p0, p1 := containerModeRank("b", "w0", "u0", "10.0.1.4"), containerModeRank("b", "w1", "u1", "10.0.1.5")
+	regs := []pendingRegistration{{pod: p0, name: "w0", controller: true, spec: workerSpec("10.0.1.4")}, {pod: p1, name: "w1", controller: true, spec: workerSpec("10.0.1.5")}}
+	checks := 0
+	err := a.writeRestoredRegistrationsWhile(ctx, regs, func() error {
+		if checks++; checks > 1 {
+			return errLostSession
+		}
+		return nil
+	})
+	if !errors.Is(err, errLostSession) {
+		t.Fatalf("write: %v", err)
+	}
+	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "w0", metav1.GetOptions{}); err != nil {
+		t.Fatalf("the first registration, written while the session was the attempt's: %v", err)
+	}
+	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "w1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a registration written after the session was lost (err %v)", err)
 	}
 }

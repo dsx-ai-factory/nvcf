@@ -1225,7 +1225,7 @@ func TestDriveRestoredButNeverCompletedIsCompletedByTheNextDriver(t *testing.T) 
 	const ns = "sr-new"
 	b, d, eng, pods := driverBed(t)
 	admitAll(t, b, ns, pods)
-	restoredUncompleted(t, b, ns)
+	restoredUncompleted(t, b, ns, *pods)
 	out, detail, err := d.Drive(context.Background(), ns, b.rec)
 	s, _ := b.s.Get(context.Background(), ns)
 	if _, deletes := eng.counts(); err != nil || out != OutcomeRestored || eng.completed != 1 || eng.recorded != 1 || deletes != 0 || s.CompletedAt.IsZero() {
@@ -1239,7 +1239,7 @@ func TestDriveRestoredButNeverCompletedEndsColdPastItsBound(t *testing.T) {
 	const ns = "sr-new"
 	b, d, eng, pods := driverBed(t)
 	admitAll(t, b, ns, pods)
-	restoredUncompleted(t, b, ns)
+	restoredUncompleted(t, b, ns, *pods)
 	for i := range *pods {
 		(*pods)[i].Annotations["nvsnap.io/criu-restored"] = "marked"
 	}
@@ -1269,14 +1269,34 @@ func TestDriveTransientCompleteFailureLeavesItForTheNextDriver(t *testing.T) {
 	}
 }
 
-func restoredUncompleted(t *testing.T, b *sessionBed, ns string) {
+// restoredUncompleted moves ns's session to restored by an attempt that
+// then stopped, its restored cohort the pods of pods, by slot.
+func restoredUncompleted(t *testing.T, b *sessionBed, ns string, pods []corev1.Pod) {
+	t.Helper()
+	restoredUncompletedAs(t, b, ns, slotUIDs(pods))
+}
+
+// slotUIDs are the UIDs of pods ordered by their slot.
+func slotUIDs(pods []corev1.Pod) []string {
+	out := make([]string, len(pods))
+	for _, p := range pods {
+		if i, err := strconv.Atoi(p.Annotations[SlotAnnotation]); err == nil && i < len(out) {
+			out[i] = string(p.UID)
+		}
+	}
+	return out
+}
+
+// restoredUncompletedAs is restoredUncompleted with the cohort recorded
+// as uids.
+func restoredUncompletedAs(t *testing.T, b *sessionBed, ns string, uids []string) {
 	t.Helper()
 	sess := seenSession(t, b, ns)
 	if moved, err := b.s.BeginRestore(context.Background(), ns, sess, "stopped"); !moved || err != nil {
 		t.Fatalf("begin %v %v", moved, err)
 	}
 	mine := *sess
-	mine.State, mine.Restorer = SessionRestoring, "stopped"
+	mine.State, mine.Restorer, mine.Restored = SessionRestoring, "stopped", uids
 	if moved, err := b.s.EndRestore(context.Background(), ns, &mine, SessionRestored, ""); !moved || err != nil {
 		t.Fatalf("end %v %v", moved, err)
 	}

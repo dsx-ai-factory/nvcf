@@ -317,6 +317,7 @@ go_test(
         "ns_registrations_test.go",
         "ns_restore_drive_test.go",
         "ns_restore_review_test.go",
+        "ns_restore_slot_order_test.go",
         "ns_worker_hold_test.go",
         "nsenter_fd_test.go",
         "nvidia_smi_test.go",

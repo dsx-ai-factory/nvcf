@@ -186,30 +186,38 @@ func TestTransientAPIError(t *testing.T) {
 	}
 }
 
-// A Complete that fails deletes the attempt's pods, restored ones too,
-// even when the session cannot then be marked cold: no restored pod is
-// left beside cold replacements.
-func TestDriveCompleteFailureDeletesItsPodsWhenTheSessionWriteFails(t *testing.T) {
+// A Complete that fails for good, whose session then cannot be ended
+// cold, deletes nothing yet (the session is ended first, so a completion
+// by another driver is never rolled back): it returns an error, the
+// session stays restored, and past its bound the next driver ends it cold
+// and deletes every pod of it, the restored one too.
+func TestDriveCompleteFailureWhenTheSessionWriteFailsEndsColdPastItsBound(t *testing.T) {
 	const ns = "sr-new"
 	b, d, eng, pods := driverBed(t)
 	admitAll(t, b, ns, pods)
 	eng.done = map[string]bool{(*pods)[0].Name: true}
 	eng.completeErr = errors.New("mark pod restored: forbidden")
-	failing := false
+	failing, fail := false, true
 	b.kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
 		cm, _ := act.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
 		if cm != nil && cm.Data["state"] == SessionRestored {
 			failing = true // restored: the next state write fails
 			return false, nil, nil
 		}
-		if failing && cm != nil && cm.Data["state"] == SessionCold {
+		if fail && failing && cm != nil && cm.Data["state"] == SessionCold {
 			return true, nil, apierrors.NewServiceUnavailable("etcd")
 		}
 		return false, nil, nil
 	})
-	out, detail, _ := d.Drive(context.Background(), ns, b.rec)
-	if _, deletes := eng.counts(); deletes != len(*pods) {
-		t.Fatalf("%s %q; %d of %d deleted: a restored pod is left when the session write fails", out, detail, deletes, len(*pods))
+	out, detail, err := d.Drive(context.Background(), ns, b.rec)
+	if _, deletes := eng.counts(); err == nil || out != "" || deletes != 0 || seenSession(t, b, ns).State != SessionRestored {
+		t.Fatalf("%s %q %v; %d deleted", out, detail, err, deletes)
+	}
+	fail = false
+	b.advance(b.s.Config.RestoreWait + time.Minute)
+	out, detail, err = d.Drive(context.Background(), ns, b.rec)
+	if _, deletes := eng.counts(); err != nil || out != OutcomeCold || deletes != len(*pods) {
+		t.Fatalf("past its bound: %s %q %v; %d of %d deleted", out, detail, err, deletes, len(*pods))
 	}
 }
 
@@ -446,5 +454,101 @@ func TestAdmitClaimsOnlyInTheSessionItRead(t *testing.T) {
 		if strings.HasPrefix(k, "claim.") {
 			t.Fatalf("the newer session got a slot claimed from the earlier session's read: %v", cm.Data)
 		}
+	}
+}
+
+// A driver that completes a restored session another attempt restored
+// completes only that attempt's cohort: the exact pods restored, by UID.
+// One missing, replaced, or none recorded ends the session cold, and the
+// session's pods are deleted; nothing is marked.
+func TestRecoveryCompletesOnlyTheRestoredCohort(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(pods *[]corev1.Pod) []string // returns the recorded cohort
+	}{
+		{"one missing", func(pods *[]corev1.Pod) []string {
+			cohort := slotUIDs(*pods)
+			*pods = (*pods)[1:]
+			return cohort
+		}},
+		{"one replaced", func(pods *[]corev1.Pod) []string {
+			cohort := slotUIDs(*pods)
+			(*pods)[0].UID = "uid-replacement"
+			return cohort
+		}},
+		{"none recorded", func(pods *[]corev1.Pod) []string { return nil }},
+		{"an extra live pod in a slot", func(pods *[]corev1.Pod) []string {
+			cohort := slotUIDs(*pods)
+			extra := *(*pods)[0].DeepCopy()
+			extra.Name, extra.UID = "extra", "uid-extra"
+			*pods = append(*pods, extra)
+			return cohort
+		}},
+		{"recorded out of slot order", func(pods *[]corev1.Pod) []string {
+			cohort := slotUIDs(*pods)
+			cohort[0], cohort[1] = cohort[1], cohort[0]
+			return cohort
+		}},
+		// A slot recorded with no UID matches no pod, not one whose UID
+		// is unset too.
+		{"one slot's UID empty", func(pods *[]corev1.Pod) []string {
+			for i := range *pods {
+				if (*pods)[i].Annotations[SlotAnnotation] == "0" {
+					(*pods)[i].UID = ""
+				}
+			}
+			return slotUIDs(*pods)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const ns = "sr-new"
+			b, d, eng, pods := driverBed(t)
+			admitAll(t, b, ns, pods)
+			restoredUncompletedAs(t, b, ns, tc.change(pods))
+			out, detail, err := d.Drive(context.Background(), ns, b.rec)
+			s, _ := b.s.Get(context.Background(), ns)
+			if err != nil || out != OutcomeCold || s.State != SessionCold || eng.completed != 0 || len(eng.deleted) != len(*pods) {
+				t.Fatalf("%s %q %v; session %s; completed %d, deleted %v", out, detail, err, s.State, eng.completed, eng.deleted)
+			}
+		})
+	}
+}
+
+// A Complete that fails for good after another driver completed the
+// session deletes nothing and leaves the session restored and completed.
+func TestRollbackLeavesACompletedSessionAlone(t *testing.T) {
+	const ns = "sr-new"
+	ctx := context.Background()
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, ns, pods)
+	restoredUncompleted(t, b, ns, *pods)
+	sess := seenSession(t, b, ns)
+	if moved, err := b.s.MarkCompleted(ctx, ns, sess); !moved || err != nil {
+		t.Fatalf("the other driver's completion: %v %v", moved, err)
+	}
+	eng.completeErr = errors.New("mark pod restored: forbidden")
+	var ph []*corev1.Pod
+	for i := range *pods {
+		ph = append(ph, &(*pods)[i])
+	}
+	out, detail, err := d.complete(ctx, ns, b.rec, sess, ph, 0)
+	s := seenSession(t, b, ns)
+	if err != nil || out != OutcomeElsewhere || len(eng.deleted) != 0 || s.State != SessionRestored || s.CompletedAt.IsZero() {
+		t.Fatalf("%s %q %v; deleted %v; session %s completed %v", out, detail, err, eng.deleted, s.State, s.CompletedAt)
+	}
+}
+
+// A completion that comes past the session's bound is refused: the
+// session ends cold instead (ExpiredWhy), as a late FlipColdSeen would.
+func TestMarkCompletedRefusesAnExpiredSession(t *testing.T) {
+	const ns = "sr-new"
+	ctx := context.Background()
+	b, _, _, pods := driverBed(t)
+	admitAll(t, b, ns, pods)
+	restoredUncompleted(t, b, ns, *pods)
+	sess := seenSession(t, b, ns)
+	b.advance(b.s.Config.RestoreWait + time.Minute)
+	if moved, err := b.s.MarkCompleted(ctx, ns, sess); moved || err != nil {
+		t.Fatalf("an expired session was completed: %v %v", moved, err)
 	}
 }
