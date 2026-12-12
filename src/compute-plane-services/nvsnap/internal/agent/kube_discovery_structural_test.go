@@ -60,7 +60,7 @@ func TestRestoreMovesOnlyThePodsHost(t *testing.T) {
 				t.Fatal(err)
 			}
 			dyn := fakeDyn()
-			dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+			dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(service(ns, "grp", "None")), log: logrus.New()}
 			ph := kubeRank(ns, "qwen-new", "u-Q", "127.0.0.1", "kubernetes")
 			ph.Spec.Subdomain = "grp"
 			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})

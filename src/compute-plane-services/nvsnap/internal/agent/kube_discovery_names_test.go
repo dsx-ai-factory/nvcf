@@ -28,7 +28,8 @@ func runtimeDataHost(t *testing.T, v map[string]any) string {
 // namespace and all. Another name carrying the old namespace, or the old
 // node's name, refuses the capture; other names pass.
 func TestRegistrationNamesFollowThePod(t *testing.T) {
-	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "w-0", Subdomain: "grp", Namespace: "ns1", Node: "node-a"}
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "w-0", Subdomain: "grp", Namespace: "ns1", Node: "node-a",
+		TargetServices: []string{"grp"}} // the restore namespace has the subdomain's Service
 	for _, tc := range []struct {
 		name string
 		to   podIdentity

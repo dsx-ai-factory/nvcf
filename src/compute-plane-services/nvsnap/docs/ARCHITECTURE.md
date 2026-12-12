@@ -467,24 +467,31 @@ is a group record: a ConfigMap naming every member's checkpoint
    never publishes a host that resolves differently there than at capture
    (`namespaceLocalHost`). A pod's resolver searches its own namespace
    first, so a namespace-local name is one label (a Service; `localhost`
-   and kubelet's other `/etc/hosts` names aside) or two whose second is the
-   pod's subdomain or a Service of its namespace (a pod of that Service,
-   `etcd-0.etcd`; CoreDNS answers such a name for a headless and a
-   ClusterIP Service alike). Capture lists the namespace's Services once
+   and kubelet's other `/etc/hosts` names aside), two whose second is the
+   pod's subdomain, or two to four whose last is a Service of its
+   namespace: CoreDNS reads the labels before the Service as a pod's
+   hostname (`etcd-0.etcd`), a port and a protocol (`http.tcp.web`,
+   `_http._tcp.web`), or all three, for a headless and a ClusterIP
+   Service alike. Capture lists the namespace's Services once
    and keeps their names, ExternalName ones aside, once per namespace in
    the record (`kubeServices.<namespace>`). The restore also lists the
-   placeholder namespace's Services once: a two-label name whose second
-   label is one of them resolves there to a pod of that Service
-   (`nats.dynamo-system` where that namespace has a Service
-   `dynamo-system`), and is refused too. When either list failed, the
-   capture's does not fit the registration budget, or it is missing, every
-   two-label name counts as namespace-local. Such a name, with
-   or without a port, moves only when it is one of the pod's own names.
-   Any other is refused, and the instance falls back. This covers a peer
-   field's host in any form (portless included), any URL's host, and a
-   whole value that is `name:port` outside a name field (a model name such
-   as `llama3:70` is a name). `<service>.<another namespace>`, a public
-   name, a name of three labels or more, and one with a trailing dot
+   placeholder namespace's Services once: a name whose last label is one
+   of them resolves there through that Service (`nats.dynamo-system`
+   where that namespace has a Service `dynamo-system`), and is refused
+   too. When either list failed, the capture's does not fit the
+   registration budget, or it is missing, every name of two to four
+   labels counts as namespace-local. Such a name, with or without a port,
+   is refused, and the instance falls back. The pod's own
+   `<hostname>.<subdomain>` names move, and only when the placeholder's
+   namespace has a Service named after the subdomain; without one, or
+   when its Services are not known, they are refused too. This covers a
+   peer field's host in any form (portless included), each host of a
+   list in a peer field (`etcd-0.etcd:2379,etcd-1.etcd:2379`, split at
+   commas and white space; a part whose host cannot be told is refused),
+   any URL's host, and a whole value that is `name:port` outside a name
+   field (a model name such as `llama3:70` is a name).
+   `<service>.<another namespace>`, a public name whose last label is no
+   Service, a name of five labels or more, and one with a trailing dot
    resolve alike in every namespace and pass; `<service>.<the capture
    namespace>` is refused at capture. A same-namespace restore is
    unaffected. A

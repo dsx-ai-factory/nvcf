@@ -385,7 +385,7 @@ func TestWriteRegistrationsMovesThePodsNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	dyn := fakeDyn()
-	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(service("b", "grp", "None")), log: logrus.New()}
 	ph := kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")
 	ph.Spec.Subdomain, ph.Spec.NodeName = "grp", "node-b"
 	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})

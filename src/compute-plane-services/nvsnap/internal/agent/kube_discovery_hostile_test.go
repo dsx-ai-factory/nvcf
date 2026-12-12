@@ -17,7 +17,8 @@ import (
 // query, SRV names) and
 // records without a namespace are follow-ups, not asserted here.
 func TestCrossNamespaceHostileRows(t *testing.T) {
-	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1", ServicesListed: true}
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1", ServicesListed: true,
+		TargetServices: []string{"workers"}} // the restore namespace has the subdomain's Service
 	sameNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns1"}
 	otherNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns2"}
 	capture := func(in string) bool { return foreignHost(json.RawMessage(in), old) == "" }

@@ -16,7 +16,8 @@ import (
 // without a port. In the same namespace such a name resolves as at
 // capture and passes.
 func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
-	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1", Services: []string{"etcd"}, ServicesListed: true}
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1", Services: []string{"etcd"}, ServicesListed: true,
+		TargetServices: []string{"workers"}} // the restore namespace has the subdomain's Service
 	sameNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns1"}
 	otherNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns2"}
 	local := []string{
@@ -118,7 +119,16 @@ func TestNamespaceLocalLabels(t *testing.T) {
 		{"gateway.", unlisted, false},
 		{".etcd", listed, false},
 		{"", unlisted, false},
-		{"a.b.c", unlisted, false},
+		{"a.b.c", unlisted, true}, // unknown Services: may be <port>.<protocol>.<service>
+		{"a.b.c.d", unlisted, true},
+		{"a.b.c.d.e", unlisted, false},
+		{"http.tcp.etcd", listed, true},
+		{"_http._tcp.etcd", listed, true},
+		{"x.pin._zone.etcd", listed, true},
+		{"y.x.pin._zone.etcd", listed, false},
+		{"http.tcp.workers", listed, false}, // the subdomain is no Service here
+		{"api.example.com", listed, false},
+		{"_x.etcd_", listed, false},
 	} {
 		if got := namespaceLocal(c.host, c.place); got != c.want {
 			t.Errorf("namespaceLocal(%q, listed=%v) = %v, want %v", c.host, c.place.ServicesListed, got, c.want)

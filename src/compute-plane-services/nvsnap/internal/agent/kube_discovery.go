@@ -58,6 +58,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -172,7 +173,7 @@ func (a *Agent) namespaceServices(ctx context.Context, ns string) (names []strin
 	list, err := a.kubeClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		if a.log != nil {
-			a.log.WithError(err).WithField("namespace", ns).Warn("Kubernetes discovery: the namespace's Services could not be listed; a restore into another namespace refuses every two-label host")
+			a.log.WithError(err).WithField("namespace", ns).Warn("Kubernetes discovery: the namespace's Services could not be listed; a restore into another namespace refuses every host of two to four labels")
 		}
 		return nil, false
 	}
@@ -254,7 +255,7 @@ func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRe
 // Services of their namespaces, once per namespace (kubeServicesKey).
 // The registrations must fit kubeRegistrationBudget; a namespace's
 // Services that do not fit what is left are not kept, and its restore
-// into another namespace then refuses every two-label host.
+// into another namespace then refuses every host of two to four labels.
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
@@ -290,7 +291,7 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		}
 		if total+len(b) > kubeRegistrationBudget {
 			if a.log != nil {
-				a.log.WithField("namespace", ns).WithField("services", len(names)).Warn("Kubernetes discovery: the namespace's Services do not fit the record; a restore into another namespace refuses every two-label host")
+				a.log.WithField("namespace", ns).WithField("services", len(names)).Warn("Kubernetes discovery: the namespace's Services do not fit the record; a restore into another namespace refuses every host of two to four labels")
 			}
 			continue
 		}
@@ -352,10 +353,12 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			old.ServicesListed = true
 		}
 		if to := p.Namespace; !strings.EqualFold(to, old.Namespace) {
-			// A two-label name whose second label is a Service of the
-			// placeholder's namespace resolves there to a pod of that
-			// Service (namespaceLocal): judged as the capture
-			// namespace's, and refused when they are not known.
+			// A name whose last label is a Service of the placeholder's
+			// namespace resolves there through that Service
+			// (namespaceLocal): judged as the capture namespace's, and
+			// refused when they are not known. The placeholder's own
+			// <hostname>.<subdomain> needs its subdomain's Service there
+			// (TargetServices).
 			t, seen := targets[to]
 			if !seen {
 				t.names, t.ok = a.namespaceServices(ctx, to)
@@ -363,6 +366,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			}
 			old.Services = append(slices.Clip(old.Services), t.names...)
 			old.ServicesListed = old.ServicesListed && t.ok
+			old.TargetServices = t.names
 		}
 		var rank []pendingRegistration
 		for _, o := range regs.Objects {
@@ -861,6 +865,10 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 				other = h
 				return s
 			}
+			if h := namespaceLocalInList(s, at, own, place); h != "" {
+				other = h
+				return s
+			}
 		}
 		if at.role() == roleName {
 			other = judgeName(s, ownIPs, own, place)
@@ -899,7 +907,9 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 }
 
 // namespaceLocalHost returns the host of s, standing at at, when it is a
-// namespace-local name (namespaceLocal) other than one of own's names: in
+// namespace-local name (namespaceLocal), or one of own's
+// <hostname>.<subdomain> names where the target namespace has no Service
+// named after the subdomain (or its Services are not known): in
 // a peer field, its host in any form, a port or path after it or not; in
 // any field, a URL's host (an ambiguous URL's too), or a whole value that
 // is name:port. The fallbacks read only a value in which no host was
@@ -930,10 +940,45 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 			host = h
 		}
 	}
-	if !namespaceLocal(host, place) || own.ownName(host) {
+	if kind, ok := own.nameKind(host); ok {
+		// The placeholder's own name: its bare hostname and its pod DNS
+		// name resolve anywhere; <hostname>.<subdomain>[...] only through
+		// a Service of the target namespace named after the subdomain,
+		// refused when there is none or they are not known.
+		if kind == 'h' && strings.Contains(strings.TrimSuffix(host, "."), ".") &&
+			!slices.ContainsFunc(place.TargetServices, func(svc string) bool { return strings.EqualFold(svc, own.Subdomain) }) {
+			return host
+		}
+		return ""
+	}
+	if !namespaceLocal(host, place) {
 		return ""
 	}
 	return host
+}
+
+// namespaceLocalInList is namespaceLocalHost for each part of a peer
+// field that holds a list of hosts (split at commas and white space,
+// etcd-0.etcd:2379,etcd-1.etcd:2379): the first namespace-local part, or
+// a part whose host cannot be told, which is refused too (fail closed).
+// "" for a value of one part, which namespaceLocalHost judged whole.
+func namespaceLocalInList(s string, at regField, own, place podIdentity) string {
+	if at.role() != rolePeer {
+		return ""
+	}
+	parts := strings.FieldsFunc(s, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+	if len(parts) < 2 {
+		return ""
+	}
+	for _, part := range parts {
+		if h := namespaceLocalHost(part, at, own, place); h != "" {
+			return h
+		}
+		if hp := fieldHost(part, at, own, place); !hp.ok || hp.host.kind == hostUnclear {
+			return part
+		}
+	}
+	return ""
 }
 
 // namespaceLocal reports whether host is a DNS name that place's pod
@@ -942,38 +987,55 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 // so that is:
 //   - one label: a Service of the namespace. localhost and the other
 //     names kubelet writes into every pod's /etc/hosts are exempt.
-//   - two labels whose second is place's subdomain or one of its
-//     namespace's Services at capture, or of the restore's namespace
-//     (ExternalName aside; writeRegistrations merges both): a pod of
-//     that Service (<hostname>.<service>), headless or ClusterIP, here or
-//     there. When those Services are not known, every two-label name.
+//   - two to four labels whose last is one of the Services of place's
+//     namespace at capture or of the restore's namespace (ExternalName
+//     aside; writeRegistrations merges both), headless or ClusterIP:
+//     CoreDNS reads the labels before it as a pod's hostname
+//     (<hostname>.<service>), a port and a protocol (http.tcp.web,
+//     _http._tcp.web), or all three (x.pin._zone.web). Two labels whose
+//     second is place's subdomain too. When those Services are not
+//     known, every name of two to four labels (fail closed).
 //
-// Any other two-label name (<service>.<another namespace>, a public
-// name), a name of three labels or more, and one with a trailing dot
-// resolve the same in every namespace. <service>.<place's namespace> is
-// refused at capture already (placeName).
+// Any other name of two to four labels (<service>.<another namespace>, a
+// public name such as api.example.com), a name of five labels or more,
+// and one with a trailing dot resolve the same in every namespace.
+// <service>.<place's namespace> is refused at capture already
+// (placeName).
 func namespaceLocal(host string, place podIdentity) bool {
 	labels := strings.Split(host, ".")
-	if len(labels) > 2 || etcHostsNames[strings.ToLower(host)] {
+	if len(labels) > maxServiceNameLabels || etcHostsNames[strings.ToLower(host)] {
 		return false
 	}
 	if strings.Trim(host, "0123456789.") == "" {
 		return false // all digits: an address form (10.5), not a name
 	}
-	for _, l := range labels {
+	for i, l := range labels {
 		// A label may be all digits: spec.hostname "0" is 0.<service>.
-		if l == "" || strings.Trim(l, dnsLabelChars) != "" {
+		// A port or protocol label may start with _ (_http._tcp.web).
+		chars := dnsLabelChars
+		if i < len(labels)-1 {
+			chars += "_"
+		}
+		if l == "" || strings.Trim(l, chars) != "" {
 			return false // empty (a trailing dot) or no DNS label
 		}
 	}
-	if len(labels) == 2 {
-		// Unknown Services: any two-label name may be a pod of one, and
-		// is taken as namespace-local (fail closed).
-		return !place.ServicesListed || strings.EqualFold(labels[1], place.Subdomain) ||
-			slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(labels[1], svc) })
+	if len(labels) == 1 {
+		return true
 	}
-	return true
+	// Unknown Services: any such name may be a Service's, and is taken
+	// as namespace-local (fail closed).
+	last := labels[len(labels)-1]
+	return !place.ServicesListed || (len(labels) == 2 && strings.EqualFold(last, place.Subdomain)) ||
+		slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(last, svc) })
 }
+
+// maxServiceNameLabels is the most labels a name resolved through a
+// namespace's Services has: CoreDNS reads up to three labels before the
+// Service (<endpoint>.<port>.<protocol>.<service>, its parseRequest)
+// once the resolver appends <namespace>.svc.<zone> (ndots:5 searches it
+// first).
+const maxServiceNameLabels = 4
 
 // etcHostsNames are the names kubelet writes into every pod's /etc/hosts
 // besides the pod's own: they resolve alike in every namespace.
@@ -1157,6 +1219,12 @@ type podIdentity struct {
 	// (namespaceLocal).
 	Services       []string
 	ServicesListed bool
+	// TargetServices are the Services of the namespace a restore writes
+	// into, when it is another (writeRegistrations); nil when they are
+	// not known. The placeholder's own <hostname>.<subdomain> resolves
+	// there only through a Service named after its subdomain
+	// (namespaceLocalHost).
+	TargetServices []string
 }
 
 // podIdentityOf is pod's podIdentity.

@@ -299,6 +299,8 @@ go_test(
         "kube_discovery_keyaware_test.go",
         "kube_discovery_names_test.go",
         "kube_discovery_namescan_test.go",
+        "kube_discovery_scan_units_test.go",
+        "kube_discovery_service_names_test.go",
         "kube_discovery_services_test.go",
         "kube_discovery_structural_test.go",
         "kube_discovery_test.go",
