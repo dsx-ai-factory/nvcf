@@ -48,7 +48,7 @@ cargo_toml_env_vars(
 
 # build.rs writes build metadata via the `built` crate (git2 feature). The
 # git-commit fields resolve to None under the Bazel sandbox (no .git in the
-# action tree); src/main.rs already tolerates that with `.unwrap_or("unknown")`.
+# action tree); src/main.rs takes the commit from the version_env stamp first.
 cargo_build_script(
     name = "build_script",
     edition = "2024",

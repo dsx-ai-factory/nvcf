@@ -592,10 +592,6 @@ func consumeNativeResponsesSSE(
 		}
 		firstOutput := stream.firstOutput
 		stream.observe(eventBlock.Bytes())
-		if stream.terminal == nil {
-			// The cut-off block is dropped, so it is not the client's first output.
-			stream.firstOutput = firstOutput
-		}
 		if stream.terminal != nil {
 			if !bytes.HasSuffix(eventBlock.Bytes(), []byte("\n")) {
 				eventBlock.WriteByte('\n')
@@ -603,6 +599,8 @@ func consumeNativeResponsesSSE(
 			eventBlock.WriteByte('\n')
 			return stream, stream.relay(writer, eventBlock.Bytes())
 		}
+		// The cut-off block is dropped, so it is not the client's first output.
+		stream.firstOutput = firstOutput
 	}
 	return stream, nil
 }

@@ -17,13 +17,17 @@ def main() -> int:
     if set(stamped) != {"PYLON_BUILD_VERSION", "PYLON_BUILD_COMMIT"}:
         raise ValueError(f"unexpected version keys: {sorted(stamped)}")
     # Pylon has no --version output, so check that the binary carries both
-    # values; a binary that reads the wrong variable name would not contain them.
+    # values. A non-release version (mr-<commit>) also holds the commit, so
+    # look for the commit with the version removed.
+    version = stamped["PYLON_BUILD_VERSION"]
+    commit = stamped["PYLON_BUILD_COMMIT"]
+    if not version or not commit:
+        raise ValueError(f"empty stamp values: {stamped}")
     binary = binary_path.read_bytes()
-    for key, value in stamped.items():
-        if not value:
-            raise ValueError(f"{key} is empty")
-        if value.encode() not in binary:
-            raise AssertionError(f"binary does not contain {key}={value!r}")
+    if version.encode() not in binary:
+        raise AssertionError(f"binary does not contain PYLON_BUILD_VERSION={version!r}")
+    if commit.encode() not in binary.replace(version.encode(), b""):
+        raise AssertionError(f"binary does not contain PYLON_BUILD_COMMIT={commit!r}")
     return 0
 
 
