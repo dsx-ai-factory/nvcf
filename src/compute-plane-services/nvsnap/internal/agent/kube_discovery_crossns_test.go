@@ -9,11 +9,12 @@ import (
 )
 
 // A restore into another namespace never publishes a host that resolves
-// differently there than at capture. A namespace-local name (one or two
-// labels: a Service name, <name>.<namespace>, <hostname>.<subdomain>) in
-// a host position moves only when it is the pod's own; any other refuses
-// the restore (the function falls back), with or without a port. In the
-// same namespace such a name resolves as at capture and passes.
+// differently there than at capture. A namespace-local name (one label:
+// a Service; two whose second is the pod's subdomain: a pod of its
+// headless Service) in a host position moves only when it is the pod's
+// own; any other refuses the restore (the function falls back), with or
+// without a port. In the same namespace such a name resolves as at
+// capture and passes.
 func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1"}
 	sameNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns1"}
@@ -26,17 +27,16 @@ func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 		`{"bootstrap_host":"gateway:8998"}`,
 		`{"bootstrap_host":"gateway:"}`,
 		`{"bootstrap_host":"gateway:http"}`,
-		`{"bootstrap_host":"prefill-0.prefill"}`,
+		`{"bootstrap_host":"prefill-0.workers"}`,
+		`{"url":"http://worker-3.Workers:8000/x"}`,
 		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"gateway:1"}}}`,
 		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"tcp://gateway:1"}}}`,
 		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"gateway/x"}}}`,
 		`{"url":"http://gateway:8000/x"}`,
 		`{"url":"http://gateway/x"}`,
-		`{"url":"http://Gateway.Shared/x"}`,
 		`{"url":"http://gateway:9/%zz"}`,
 		`{"note":"gateway:3000"}`,
 		`{"note":" gateway:3000 "}`,
-		`{"endpoint":"gateway:3000"}`,
 		`{"model":"http://gateway:8000/v1"}`,
 	}
 	for _, in := range local {
@@ -65,6 +65,11 @@ func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 		{`{"bootstrap_host":"gateway."}`, `{"bootstrap_host":"gateway."}`},
 		{`{"display_name":"gateway","note":"gateway"}`, `{"display_name":"gateway","note":"gateway"}`},
 		{`{"model":"llama:70b"}`, `{"model":"llama:70b"}`},
+		// Two labels resolve alike everywhere unless the second is the
+		// pod's subdomain; a name key's name:digits is a model name.
+		{`{"url":"http://Gateway.Shared/x"}`, `{"url":"http://Gateway.Shared/x"}`},
+		{`{"bootstrap_host":"prefill-0.prefill"}`, `{"bootstrap_host":"prefill-0.prefill"}`},
+		{`{"endpoint":"gateway:3000"}`, `{"endpoint":"gateway:3000"}`},
 		{`{"note":"12:30"}`, `{"note":"12:30"}`},
 		{`{"model":"meta/llama:3"}`, `{"model":"meta/llama:3"}`},
 		{`{"note":"llama_3:8"}`, `{"note":"llama_3:8"}`},
