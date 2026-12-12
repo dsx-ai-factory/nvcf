@@ -17,6 +17,7 @@ go_test(
     name = "redact_test",
     timeout = "long",
     srcs = [
+        "redact_hint_test.go",
         "redact_oracle_test.go",
         "redact_property_test.go",
         "redact_stages_test.go",

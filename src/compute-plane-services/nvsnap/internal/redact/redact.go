@@ -50,11 +50,9 @@
 // password:), and that key's value is found too. A text with no key in
 // it (extraHint) is left to b608d2518's redactor.
 //
-// extra redacts a text over 64 KiB head and tail, 32 KiB each at most,
-// and the bytes between are left out, with the line each cut went
-// through and, after the tail's cut, the rest of what spans lines that
-// was open there (tailStart). b608d2518's redactor still runs over the
-// whole text, in linear time.
+// Both run over the whole text, whatever its length, in linear time: no
+// part of a text is redacted apart from the rest, as a value's key may be
+// anywhere before it. Nothing is left out.
 //
 // TestStringProperties holds String to this over generated texts (their
 // quoted secrets holding separators): no planted secret is left, String
@@ -73,8 +71,7 @@
 // of them; a quoted value after a key that holds that key's own quoted
 // value (pass: '--api-key 'v') ends at the inner quote; what
 // b608d2518's redactor takes past a value (a sequence entry's YAML block
-// and the key after it) stays taken; and a long text's middle is left
-// out. A text with a key in it costs about three times what it cost
+// and the key after it) stays taken. A text with a key in it costs about three times what it cost
 // b608d2518's redactor alone (BenchmarkString), as its redactor runs
 // again to know String is done.
 package redact
@@ -84,7 +81,6 @@ import (
 	"io"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 )
 
@@ -532,6 +528,12 @@ func redactValue(v string) string {
 	return b.String() + v[end:]
 }
 
+// isKeyAt is whether v holds a key at i (startKeyRE) that is a key of its
+// own, not letters glued to one (keyAt).
+func isKeyAt(v string, i int) bool {
+	return i < len(v) && startKeyRE.MatchString(v[i:]) && keyAt(v, i) == i
+}
+
 // values replaces the value in each match of re (from group 1's end to
 // the match's end) by redactValue, unless keep says to keep it: a value
 // that ran on into the next keys (password=abc/token: v, the value cut at
@@ -547,12 +549,23 @@ func values(s string, re *regexp.Regexp, keep func(v string) bool) string {
 			return b.String()
 		}
 		valStart, end := pos+m[3], pos+m[1]
-		if v := s[valStart:end]; startKeyRE.MatchString(v) && keyAt(v, 0) == 0 {
+		if v := s[valStart:end]; isKeyAt(v, 0) {
 			// The "value" is a key (pass:\nMY_PASSWORD_FILE={…}), not
 			// letters glued to one (abcpassword:): it is left for its
-			// own pattern, searched again from it.
-			b.WriteString(s[pos:valStart])
-			pos = valStart
+			// own pattern, searched again from it. Keys glued key to key
+			// (password=token=…) are stepped over to the last of them at
+			// once: searched again from each, the value each one's match
+			// runs to (the rest of the run) would be read once per key.
+			off := 0
+			for {
+				k := startKeyRE.FindStringIndex(v[off:])
+				if k == nil || k[1] == 0 || !isKeyAt(v, off+k[1]) {
+					break
+				}
+				off += k[1]
+			}
+			b.WriteString(s[pos : valStart+off])
+			pos = valStart + off
 			continue
 		}
 		if keep != nil && keep(s[valStart:end]) {
@@ -615,20 +628,16 @@ const stagePasses = 16
 // not either.
 //
 // When b608String's output is not u with spans replaced (one of its
-// rules writes a character u does not have there) or u is over maxLen,
-// step is extra of b608String's output: what extra does only replaces,
+// rules writes a character u does not have there), step is extra of b608String's output: what extra does only replaces,
 // so that holds too.
 func step(s string) string {
 	b := b608String(s)
 	u := b608ansiRE.ReplaceAllString(s, "")
-	if len(u) > maxLen {
-		return extra(b)
-	}
 	spans, ok := spansOf(u, b)
 	if !ok {
 		return extra(b)
 	}
-	if e := extraWhole(u); e != u {
+	if e := extra(u); e != u {
 		more, ok := spansOf(u, e)
 		if !ok {
 			return extra(b)
@@ -693,18 +702,12 @@ func withSpans(u string, spans []span) string {
 // cut at a line break would split (beforeSegments); then the text is cut
 // into segments at its line breaks, real (\n, \r\n, \r) or escaped
 // (the two characters \n, \r, \r\n), each segment is redacted alone
-// (segment), and the separators are put back as they were. A text over
-// maxLen is capped; one with no key in it (extraHintRE) is returned as
-// it is.
+// (segment), and the separators are put back as they were. It runs over
+// the whole text, whatever its length: no part of a text is redacted
+// apart from the rest (a value's key may be anywhere before it), and its
+// time is linear (TestStringRedactsALongTextWhole). A text with no key in it
+// (extraHint) is returned as it is.
 func extra(s string) string {
-	if len(s) > maxLen {
-		return capped(s)
-	}
-	return extraWhole(s)
-}
-
-// extraWhole is extra of a text of maxLen bytes at most.
-func extraWhole(s string) string {
 	if !extraHint(s) {
 		return s
 	}
@@ -719,46 +722,79 @@ func extraWhole(s string) string {
 // extraHintRE is what extra has to find something in: a key that names a
 // secret, then its separator (=, :, =>, %3D, %3A), past a quote; a
 // compound environment name and its separator; NAME_THAT_NAMES_A_SECRET
-// and a space; a flag that names a secret; docker login; Bearer or
-// Basic before a line break (b608d2518 takes the credential after a
-// space); or an escape (\n, \r, \t), which may stand between a
-// key and its separator. A text with none of them ("signal 0", "passed",
+// and any space (a line break, \f); a flag that names a secret; docker
+// login; Bearer or Basic, then a space; or an escape (\n, \r, \t),
+// which may stand between a key and its separator. A text with none of them ("signal 0", "passed",
 // "max_tokens=8") is returned as b608d2518 left it, at the cost of this
 // one match.
-var extraHintRE = regexp.MustCompile(`(?i)` + secretKeys + `\\?["']?\s*(?:=>|` + sepChar + `)` +
+var extraHintRE = regexp.MustCompile(`(?i)` + secretKeys + `\\?["']?\s*(?:%2[27])?(?:=>|` + sepChar + `)` +
 	`|` + secretEnvWords + `(?:_[a-z0-9]+)+[ \t]*` + sepChar +
-	`|_(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|keys?|credentials?|auth|sig|signature|sas|pass)[ \t]` +
+	`|_(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|keys?|credentials?|auth|sig|signature|sas|pass)\s` +
 	`|-` + `[\w-]*` + secretKeys + `(?:[\s=]|$)` +
-	`|\b(?:bearer|basic)[ \t]*[\r\n]|docker[ \t]+login|\\[nrt]`)
+	`|\b(?:bearer|basic)\s|docker[ \t]+login|\\[nrt]`)
 
 // hintWords are the words extraHintRE's matches hold one of (as a
 // letter of a key may be its Unicode fold, ſ or K, a text with a byte
 // over 0x7f is matched whatever it holds).
 var hintWords = []string{"token", "secret", "pass", "pwd", "key", "credential", "auth", "cookie", "sig", "sas", "docker", "bearer", "basic"}
 
-// extraHint is whether extraHintRE matches s: a text of ASCII with none
-// of hintWords and no backslash is not matched against it.
+// extraHint is whether extra's pass (redactPass) may find anything in s;
+// when it is false, redactPass(s) is s (TestExtraHintGuardsItsPass,
+// FuzzExtraHintGuardsItsPass). It is true for a text with what one of
+// the pass's rules needs that has no key: an escape, a private key's
+// line (-----), a run of 40 base64 characters, a token's prefix (ghp_,
+// AKIA, eyJ, ...), a URL's or a path's (://, @, ? or # after a /);
+// otherwise it is extraHintRE's match, which a text of ASCII with none of
+// hintWords is not matched against.
 func extraHint(s string) bool {
-	if !strings.Contains(s, `\`) {
-		ascii := true
-		for i := 0; i < len(s) && ascii; i++ {
-			ascii = s[i] < 0x80
+	if strings.Contains(s, `\`) || strings.Contains(s, "-----") || strings.Contains(s, "://") || strings.Contains(s, "@") ||
+		strings.Contains(s, "/") && strings.ContainsAny(s, "?#") || hasBase64Run(s, 40) {
+		return true
+	}
+	for _, p := range tokenPrefixes {
+		if strings.Contains(s, p) {
+			return true
 		}
-		if ascii {
-			low := strings.ToLower(s)
-			found := false
-			for _, w := range hintWords {
-				if strings.Contains(low, w) {
-					found = true
-					break
-				}
+	}
+	ascii := true
+	for i := 0; i < len(s) && ascii; i++ {
+		ascii = s[i] < 0x80
+	}
+	if ascii {
+		low := strings.ToLower(s)
+		found := false
+		for _, w := range hintWords {
+			if strings.Contains(low, w) {
+				found = true
+				break
 			}
-			if !found {
-				return false
-			}
+		}
+		if !found {
+			return false
 		}
 	}
 	return extraHintRE.MatchString(s)
+}
+
+// tokenPrefixes are the prefixes of the token shapes patterns' last
+// finds: a text with none of them has none of those tokens.
+var tokenPrefixes = []string{"nvapi-", "hf_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "xox", "AKIA", "ASIA",
+	"sk-", "sk_live_", "sk_test_", "rk_live_", "rk_test_", "AIza", "ya29.", "npm_", "pypi-", "SG.", "hvs.", "dop_v1_", "eyJ"}
+
+// hasBase64Run is whether s holds n base64 characters in a row.
+func hasBase64Run(s string, n int) bool {
+	run := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' {
+			if run++; run >= n {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
 }
 
 // redactPass is one pass of extra over a text with no terminal escapes.
@@ -768,190 +804,6 @@ func redactPass(s string) string {
 	// its segment's end; it is to its line's end (envLineRE), as String
 	// of the result would take it.
 	return envLineRE.ReplaceAllString(s, "${1}"+Mark)
-}
-
-// maxLen is the longest text extra redacts whole; of a longer one it
-// keeps a head and a tail of capHalf bytes each, at most, redacted, and
-// says how many bytes it left out between them (capped). b608String,
-// before it, has redacted the whole text.
-const (
-	maxLen  = 64 << 10
-	capHalf = 32<<10 - 64
-)
-
-// capped is a text longer than maxLen, redacted by extra: its head and
-// its tail, each redacted alone, with how many bytes were left out between
-// them. The head ends at its last line break (else its last space), and
-// the tail starts after a line break (tailStart): the line the cut went
-// through is left out, and so is the rest of what spans lines (a YAML
-// block, a private key, an array or an object) that was open at the cut.
-// What is left out is never written: a time and an output bounded
-// whatever the text's length, and the result is under maxLen.
-func capped(s string) string {
-	head := s[:capHalf]
-	if k := strings.LastIndexAny(head, "\r\n"); k >= 0 {
-		head = head[:k+1]
-	} else if k := strings.LastIndexAny(head, " \t"); k >= 0 {
-		head = head[:k+1]
-	} else {
-		head = ""
-	}
-	tail := s[tailStart(s, len(s)-capHalf):]
-	omitted := len(s) - len(head) - len(tail)
-	return extraWhole(head) + "[" + strconv.Itoa(omitted) + " bytes omitted]" + extraWhole(tail)
-}
-
-// tailStart is where capped's tail starts, at from or after it: after the
-// first line break at or after from, then past every line of what spans
-// lines that was open there (openSpan); len(s) when no line break is
-// left. It fails closed: a value whose key is left out is left out too.
-func tailStart(s string, from int) int {
-	if from > 0 && s[from-1] != '\n' && s[from-1] != '\r' {
-		k := strings.IndexAny(s[from:], "\r\n")
-		if k < 0 {
-			return len(s)
-		}
-		from += k
-	}
-	for from < len(s) && (s[from] == '\r' || s[from] == '\n') {
-		from++
-	}
-	for {
-		next := openSpan(s, from)
-		if next == from {
-			return from
-		}
-		from = next
-	}
-}
-
-// pemBeginRE and pemEndRE are a PEM block's first and last lines.
-var (
-	pemBeginRE = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*-----`)
-	pemEndRE   = regexp.MustCompile(`-----END [A-Z0-9 ]*-----`)
-)
-
-// blockOpenRE is a line that opens what continues on the more indented
-// lines after it: one ending in a YAML block scalar's indicator (|, >-,
-// ...), whatever its key. One ending in a key that names a secret
-// (trailingKeyRE: password:, --token) opens one too.
-var blockOpenRE = regexp.MustCompile(`[|>][-+0-9]*[ \t]*\r?$`)
-
-// openSpan is where the text after s[:from] stops being part of what
-// spans lines and was open at from: a PEM block (to its END line), an
-// array or an object under a key (to its close), or an indented block
-// after a line that opens one (blockOpenRE, trailingKeyRE; to its first
-// line no more indented than that line). It is from when nothing is open there, and
-// len(s) when what is open is not closed.
-func openSpan(s string, from int) int {
-	pre := s[:from]
-	// A PEM block.
-	if b := pemBeginRE.FindAllStringIndex(pre, -1); b != nil {
-		last := b[len(b)-1][1]
-		if !pemEndRE.MatchString(pre[last:]) {
-			e := pemEndRE.FindStringIndex(s[from:])
-			if e == nil {
-				return len(s)
-			}
-			return lineEnd(s, from+e[1])
-		}
-	}
-	// An array or an object under a key, closed after from.
-	if depth := keyedDepth(pre); depth > 0 {
-		for j := from; j < len(s); j++ {
-			switch s[j] {
-			case '[', '{':
-				depth++
-			case ']', '}':
-				depth--
-			}
-			if depth == 0 {
-				return lineEnd(s, j+1)
-			}
-		}
-		return len(s)
-	}
-	// An indented block after the line that opens it.
-	if indent(s[from:]) > 0 {
-		minIndent := indent(s[from:])
-		for end := from; end > 0; {
-			start := strings.LastIndexAny(s[:end-1], "\r\n") + 1
-			line := s[start : end-1]
-			end = start
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-			in := indent(line)
-			if in >= minIndent {
-				continue
-			}
-			if blockOpenRE.MatchString(line) || trailingKeyRE.MatchString(strings.TrimRight(line, "\r")) {
-				// Open: drop the lines more indented than it.
-				for j := from; j < len(s); {
-					k := lineEnd(s, j)
-					if l := strings.TrimRight(s[j:k], "\r\n"); strings.TrimSpace(l) != "" && indent(l) <= in {
-						return j
-					}
-					j = k
-				}
-				return len(s)
-			}
-			if in == 0 {
-				break
-			}
-			minIndent = in
-		}
-	}
-	return from
-}
-
-// keyedDepth is how many brackets and braces are open at s's end from
-// the first one open there that a key opened (structuredRE): 0 when none
-// is.
-func keyedDepth(s string) int {
-	keyed := map[int]bool{}
-	for _, m := range structuredRE.FindAllStringSubmatchIndex(s, -1) {
-		keyed[m[2]] = true
-	}
-	if len(keyed) == 0 {
-		return 0
-	}
-	var stack []bool
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '[', '{':
-			stack = append(stack, keyed[i])
-		case ']', '}':
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
-		}
-	}
-	for i, k := range stack {
-		if k {
-			return len(stack) - i
-		}
-	}
-	return 0
-}
-
-// indent is how many spaces and tabs s starts with.
-func indent(s string) int {
-	return len(s) - len(strings.TrimLeft(s, " \t"))
-}
-
-// lineEnd is the index after the line break that ends the line at i, or
-// len(s).
-func lineEnd(s string, i int) int {
-	k := strings.IndexAny(s[i:], "\r\n")
-	if k < 0 {
-		return len(s)
-	}
-	i += k
-	if strings.HasPrefix(s[i:], "\r\n") {
-		return i + 2
-	}
-	return i + 1
 }
 
 // keyHintRE is a word every key, flag, header and variable name extra

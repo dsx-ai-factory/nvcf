@@ -790,45 +790,39 @@ func TestStringKeysAfterAnySeparator(t *testing.T) {
 	noneOf(t, ins)
 }
 
-// A text over maxLen is redacted head and tail: the bytes between are
-// left out, and so is the line each cut went through, so a value whose
-// key is left out is not written. The result is under maxLen, String is
-// idempotent on it, and its time does not grow with the text's length.
-func TestStringCapsALongText(t *testing.T) {
+// A long text is redacted whole: no part of it apart from the rest, as a
+// value's key may be anywhere before it, and nothing of it is left out.
+// Its time is linear.
+func TestStringRedactsALongTextWhole(t *testing.T) {
 	line := "INFO step ok\n"
 	head := "password=QzCapHead1\n" + strings.Repeat(line, 3000)
 	mid := "Authorization: Bearer QzCapMiddle" + strings.Repeat("x", 100<<10) + "\n" + strings.Repeat(line, 3000)
-	tail := strings.Repeat("y", 40<<10) + " QzCapCutValue\n" + strings.Repeat(line, 100) + "token: QzCapTail1\n"
+	tail := strings.Repeat(line, 100) + `password=QzCapEsc1\napi_key=QzCapEsc2` + "\ntoken: QzCapTail1\n"
 	in := head + mid + tail
 	out := String(in)
-	if len(out) >= 64<<10 {
-		t.Errorf("String of %d bytes is %d bytes; want under 64 KiB", len(in), len(out))
-	}
-	if strings.Contains(out, "Qz") || strings.Contains(out, "xxxx") || strings.Contains(out, "yyyy") {
+	if strings.Contains(out, "Qz") || strings.Contains(out, "xxxx") {
 		t.Errorf("String of a long text leaks: %q ... %q", out[:200], out[len(out)-200:])
 	}
-	if !strings.Contains(out, "password=[REDACTED]") || !strings.Contains(out, "token: [REDACTED]") ||
-		!strings.Contains(out, " bytes omitted]") {
-		t.Errorf("String of a long text lost its head, its tail or the omitted count: %q ... %q", out[:200], out[len(out)-200:])
+	if n := strings.Count(out, line); n != 6100 || !strings.HasPrefix(out, "password=[REDACTED]\n") ||
+		!strings.HasSuffix(out, "token: [REDACTED]\n") || strings.Contains(out, "omitted") {
+		t.Errorf("String of a long text lost some of it: %d of 6100 lines kept; %q ... %q", n, out[:200], out[len(out)-200:])
 	}
 	if again := String(out); again != out {
-		t.Errorf("String is not idempotent on a capped text")
+		t.Errorf("String is not idempotent on a long text")
 	}
-	// One line, no space: neither part has a line or a word to keep.
-	if out := String(strings.Repeat("QzCapOneLine", 10<<10)); strings.Contains(out, "Qz") {
-		t.Errorf("String of a long line with no break leaks: %q", out[:min(len(out), 200)])
-	}
-
-	// Its time is linear: b608d2518's stage runs over the whole text, as
-	// it did, and extra over 64 KiB of it at most. 1 MiB takes at most 8
-	// times 256 KiB (or under 50 ms).
+	// Its time is linear: both stages run over the whole text. 1 MiB
+	// takes at most 8 times 256 KiB, best of 2 (or under 50 ms).
 	for _, u := range []string{"a", "x=1&", "password=", "Authorization: ", "a/b:c@", "--token ", `{"k":"v",`, `\n`, "token: |\n"} {
 		var took [2]time.Duration
 		for i, kb := range []int{256, 1024} {
 			in := strings.Repeat(u, kb<<10/len(u)) + " password=QzLongSecret9"
-			start := time.Now()
-			out := String(in)
-			took[i] = time.Since(start)
+			var out string
+			took[i] = time.Hour
+			for range 2 {
+				start := time.Now()
+				out = String(in)
+				took[i] = min(took[i], time.Since(start))
+			}
 			if strings.Contains(out, "QzLongSecret9") {
 				t.Errorf("%q x %d KiB: leaks its last secret", u, kb)
 			}

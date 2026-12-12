@@ -509,8 +509,9 @@ func (r *runLogReads) logBest(log *logrus.Entry, container, msg string) bool {
 //
 // It reports whether it is done: the log was read whole, to its end, it
 // is the run's (verified, not a later run's), and it was logged. A read
-// cut short (a reset stream, the budget), empty (the kubelet may not have
-// it yet), failed or unverified is not: a caller can read again, and
+// cut short (a reset stream, the budget, the byte bound: Cut), empty
+// (the kubelet may not have it yet), failed or unverified is not: a
+// caller can read again, and
 // nothing is logged as the run's until then, because the crash's line is
 // often past the cut. A part read of the run is kept in reads. On the
 // last try (last), or once ctx is done, the best part read is logged at
@@ -529,7 +530,9 @@ func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, con
 		span.SetStatus(codes.Error, "read the failed run's log")
 	}
 	ours := s.Lines > 0 && !s.Pointer.Unverified
-	if ours && s.Err.Empty() {
+	// Whole: read to the log's end. A read cut at its byte bound is a part
+	// (the crash's line is past the cut), however it ended.
+	if ours && s.Err.Empty() && !s.Cut {
 		l.Warn(msg)
 		return true
 	}
@@ -539,6 +542,8 @@ func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, con
 	switch {
 	case s.Pointer.Unverified:
 		l.Info("gpushare: the log read may be a later run's; it is read again later")
+	case s.Cut:
+		l.Info("gpushare: the failed run's log was cut at its byte bound; it is kept as a part, read again later")
 	case s.Lines > 0:
 		l.Info("gpushare: the failed run's log was cut short; it is read again later")
 	case !s.Err.Empty():

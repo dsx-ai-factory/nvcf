@@ -1719,3 +1719,25 @@ func TestRecordLogScanTakesAWholeReadOfAsManyLines(t *testing.T) {
 		t.Errorf("reads %d, error %q; want the second, whole read, with no error", reads, s.Err)
 	}
 }
+
+// A record's log scan cut at its byte bound, the crash's line past the
+// cut, stays marked partial in the record: "cut" is in its JSON, and the
+// signatures past the cut are not claimed.
+func TestRecordLogScanCutStaysPartial(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := recordLogTestPod(t, cs)
+	line := strings.Repeat("y", tenantLineMax-1) + "\n"
+	body := strings.Repeat(line, tenantLogBytes/len(line)+2) + oomLine + "\n"
+	a.kubeClient = plantedLogs{Interface: cs, body: body, previous: body}
+	s := a.recordLogScan(context.Background(), pod, "engine")
+	if !s.Cut || strings.Contains(fmt.Sprint(s.Signatures), "cuda.oom") {
+		t.Fatalf("scan cut %v, signatures %v: want cut, without the line past the cut", s.Cut, s.Signatures)
+	}
+	j, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(j), `"cut":true`) {
+		t.Errorf("the record's scan %s does not say it was cut", j)
+	}
+}
