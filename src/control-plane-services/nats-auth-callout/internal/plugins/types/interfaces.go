@@ -26,3 +26,11 @@ type AuthPlugin interface {
 	// Authenticate validates the authentication request and returns auth result.
 	Authenticate(ctx context.Context, request *Request) (*Result, error)
 }
+
+// AccountBinder is implemented by plugins that take the NATS account from the
+// client request. BindsAccount reports whether the plugin checks that account
+// against the authenticated identity. The plugin manager refuses to share an
+// unbound plugin configuration across more than one account.
+type AccountBinder interface {
+	BindsAccount() bool
+}

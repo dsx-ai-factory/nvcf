@@ -126,10 +126,39 @@ func (r *Router) prometheusMiddleware() gin.HandlerFunc {
 		// record request duration and count
 		duration := time.Since(start).Seconds()
 		status := strconv.Itoa(c.Writer.Status())
-		method := c.Request.Method
+		route := metricsRouteLabel(c)
+		method := metricsMethodLabel(c.Request.Method)
 
-		DurationHistogram.WithLabelValues(path, method, status).Observe(duration)
-		RequestCounter.WithLabelValues(path, method, status).Inc()
+		DurationHistogram.WithLabelValues(route, method, status).Observe(duration)
+		RequestCounter.WithLabelValues(route, method, status).Inc()
+	}
+}
+
+// unmatchedRouteLabel is the metrics path label for requests that match no
+// registered route, so unknown paths share one series.
+const unmatchedRouteLabel = "unmatched"
+
+// otherMethodLabel is the metrics method label for non-standard HTTP methods.
+const otherMethodLabel = "OTHER"
+
+// metricsRouteLabel returns the registered route template for the request,
+// or unmatchedRouteLabel when no route matched.
+func metricsRouteLabel(c *gin.Context) string {
+	if route := c.FullPath(); route != "" {
+		return route
+	}
+	return unmatchedRouteLabel
+}
+
+// metricsMethodLabel bounds the method label to the standard HTTP methods.
+func metricsMethodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodConnect,
+		http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return otherMethodLabel
 	}
 }
 
