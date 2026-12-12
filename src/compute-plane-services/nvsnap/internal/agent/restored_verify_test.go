@@ -139,7 +139,9 @@ func TestConsiderVerify_NotYetServed(t *testing.T) {
 // a failed restore and its pods are deleted.
 func TestConsiderVerify_NeverServedFails(t *testing.T) {
 	c, kc, leader := verifyFixture(t, time.Now().Add(-restoredServeDeadline-time.Minute), time.Time{})
-	c.considerVerify(context.Background(), leader, restoredRef{container: "engine", group: "k1"})
+	// The ranks as the watch's read of the record gives them (restoredBy).
+	ref := restoredRef{container: "engine", group: "k1", ranks: map[types.UID]bool{"kimi-0": true, "kimi-1": true}}
+	c.considerVerify(context.Background(), leader, ref)
 	d := groupRecord(t, kc)
 	if d["state"] != criuGroupStateRestoreFailed || !strings.Contains(d["reason"], "never served") {
 		t.Errorf("record = %v, want a failed restore that never served", d)

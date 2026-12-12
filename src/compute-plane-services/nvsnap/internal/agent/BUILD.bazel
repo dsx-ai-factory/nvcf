@@ -332,6 +332,7 @@ go_test(
         "restore_v2_pidguard_test.go",
         "restore_v2_test.go",
         "restored_condition_test.go",
+        "restored_rank_ownership_test.go",
         "restored_rank_review_test.go",
         "restored_rank_watched_test.go",
         "restored_stacks_test.go",

@@ -642,6 +642,12 @@ func (c *criuAutoRestorer) restoreWithoutBundle(ctx context.Context, pod *corev1
 		// cold; unblocked, their replacements restore again, within the
 		// group's stalls. Every rank short of the version gets here; one
 		// ends the group.
+		// Only while the pod is still the one this event was about: one
+		// replaced since is its replacement's, decided on its own events.
+		if alive, aerr := leaderAlive(ctx, c.a.kubeClient, pod.Namespace, string(pod.UID)); aerr != nil || !alive {
+			log.WithError(aerr).WithField("live", alive).Warn("CRIU group restore: the placeholder is gone, replaced or cannot be read; not ending its instance")
+			return
+		}
 		if !c.claimGroupEnd(ctx, key, instanceIdentity(pod), time.Now(), log) {
 			log.WithError(cause).Warn("CRIU group restore cannot run: a placeholder's bundle version is unavailable; another rank's agent ends the instance")
 			return

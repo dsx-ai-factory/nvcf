@@ -1354,7 +1354,8 @@ func TestFailRestoredGroupRemovesRegistrationsOnce(t *testing.T) {
 	a.config.CheckpointDir = t.TempDir()
 	dyn.ClearActions()
 
-	a.criuRestorer().failRestored(ctx, r0, restoredRef{checkpoint: "abc__20261008-101010", group: "k1"}, errors.New("the restored engine is gone"))
+	ref := restoredRef{checkpoint: "abc__20261008-101010", group: "k1", ranks: map[types.UID]bool{"u0": true, "u1": true}}
+	a.criuRestorer().failRestored(ctx, r0, ref, errors.New("the restored engine is gone"))
 
 	lists := 0
 	for _, act := range dyn.Actions() {
