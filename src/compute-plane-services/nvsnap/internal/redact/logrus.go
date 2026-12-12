@@ -115,8 +115,11 @@ func Value(v any) any {
 	return fmt.Sprintf("[REDACTED: %T]", v)
 }
 
-// secretKeyRE is a map key that names a secret (secretKeys at its end).
-var secretKeyRE = regexp.MustCompile(`(?i)^[\w.-]*` + secretKeys + `$`)
+// secretKeyRE is a map key that names a secret: secretKeys at its end,
+// or a secret word inside it, then more of the name (DB_PASSWORD_ENC,
+// SECRET_KEY_BASE, db.password.file). As in secretKeys, "tokens" is not
+// one: max_tokens_per_s stays.
+var secretKeyRE = regexp.MustCompile(`(?i)^(?:[\w.-]*` + secretKeys + `|(?:[\w.-]*[_.-])?(?:secrets?|passwords?|passwd|token|api_?keys?|private_?keys?|credentials?)[_.-][\w.-]+)$`)
 
 // scalarMapOut is scalar map m as a map of strings, each key and value
 // redacted, and the value of each key that names a secret replaced whole:

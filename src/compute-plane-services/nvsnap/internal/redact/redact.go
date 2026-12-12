@@ -78,6 +78,19 @@ var secretEnvNameWhole = []struct {
 	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)[\[{][^\r\n]*`), "${1}" + Mark},
 }
 
+// replaceWhole is s with each secretEnvNameWhole match replaced, except a
+// value that is already Mark (to its end or a space): it is not read as
+// an array again, so what follows it stays and String is idempotent.
+func replaceWhole(re *regexp.Regexp, with, s string) string {
+	return re.ReplaceAllStringFunc(s, func(m string) string {
+		sub := re.FindStringSubmatchIndex(m)
+		if v := m[sub[3]:]; strings.HasPrefix(v, Mark) && (len(v) == len(Mark) || v[len(Mark)] == ' ' || v[len(Mark)] == '\t') {
+			return m
+		}
+		return re.ReplaceAllString(m, with)
+	})
+}
+
 // secretEnvWords are the secret words secretEnvName finds inside a name.
 const secretEnvWords = `(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)`
 
@@ -182,7 +195,7 @@ func String(s string) string {
 	s = userinfoRE.ReplaceAllString(s, "${1}"+Mark+"@")
 	s = slashedUserinfos(s)
 	for _, p := range secretEnvNameWhole {
-		s = p.re.ReplaceAllString(s, p.with)
+		s = replaceWhole(p.re, p.with, s)
 	}
 	s = secretEnvNameRE.ReplaceAllString(s, "${1}"+Mark)
 	s = urlRE.ReplaceAllStringFunc(s, allowURL)
@@ -436,25 +449,31 @@ func allowURL(u string) string {
 	return scheme + authority + tail
 }
 
-// userinfoSpan is the part of a URL, with a scheme or none
-// (//user:pa/ss@host/p), that can hold its userinfo: after the "//",
-// everything to a space, a quote or an angle bracket. A "\" is in it, so
-// a password holding a "/" and a "\" is found; only the userinfo is
-// replaced, and urlRE still ends a URL's query at a "\".
-var userinfoSpanRE = regexp.MustCompile(`(?i)(?:\b[a-z][a-z0-9+.-]*:|^|[^\w:/])//([^\s"'<>\x60]+)`)
-
 // slashedUserinfos is s with the userinfo of each URL whose password
 // holds a "/" (slashedUserinfo) replaced; userinfoRE covers a password
-// without one.
+// without one. Each "//" not after a word character or a "/" starts a
+// URL, with a scheme or none (//user:pa/ss@host/p), even inside a span
+// that held no userinfo. Its span (userinfoSpan) runs to a space, a
+// quote, an angle bracket or an escaped line break; any other "\" is in
+// it, so a password holding a "/" and a "\" is found. Only the userinfo
+// is replaced: urlRE still ends a URL's query at a "\".
 func slashedUserinfos(s string) string {
 	var b strings.Builder
 	last := 0
-	for _, m := range userinfoSpanRE.FindAllStringSubmatchIndex(s, -1) {
-		rest := s[m[2]:m[3]]
-		if at := slashedUserinfo(rest); at >= 0 {
-			b.WriteString(s[last:m[2]])
+	for i := 0; ; {
+		j := strings.Index(s[i:], "//")
+		if j < 0 {
+			break
+		}
+		start := i + j + 2
+		i = i + j + 1
+		if start-2 < last || (start > 2 && (s[start-3] == '/' || isWordByte(s[start-3]))) {
+			continue
+		}
+		if at := slashedUserinfo(userinfoSpan(s[start:])); at >= 0 {
+			b.WriteString(s[last:start])
 			b.WriteString(Mark)
-			last = m[2] + at
+			last = start + at
 		}
 	}
 	if last == 0 {
@@ -464,12 +483,35 @@ func slashedUserinfos(s string) string {
 	return b.String()
 }
 
-// slashedUserinfo is where the "@" ends a userinfo with an unencoded "/"
-// in its password (user:pa/ss@host, user:a/b?c@host), or -1: the last
+// userinfoSpan is rest to its first space, quote, angle bracket or
+// escaped line break (\n, \r): a key on the next line of escaped text is
+// not a password's.
+func userinfoSpan(rest string) string {
+	for k := 0; k < len(rest); k++ {
+		switch c := rest[k]; c {
+		case ' ', '\t', '\n', '\f', '\r', '"', '\'', '<', '>', '`':
+			return rest[:k]
+		case '\\':
+			if k+1 < len(rest) && (rest[k+1] == 'n' || rest[k+1] == 'r') {
+				return rest[:k]
+			}
+		}
+	}
+	return rest
+}
+
+// isWordByte is whether c is a regexp word character (\w).
+func isWordByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+// slashedUserinfo is where a userinfo with an unencoded "/" in its
+// password ends (user:pa/ss@host, user:a/b?c@host), or -1: at the last
 // "@", after a ":" that comes before the first "/" and is not a port's.
 // The "@" is looked for past a "?" or "#" too: before the userinfo ends,
-// they are the password's. An "@" in a query after such a userinfo
-// replaces more than the userinfo, never less.
+// they are the password's. When an "@" comes before the first "?" or "#"
+// as well, either may end the userinfo, so it ends at rest's end: more
+// than the userinfo is replaced, never less.
 func slashedUserinfo(rest string) int {
 	at := strings.LastIndex(rest, "@")
 	if at < 0 {
@@ -482,6 +524,10 @@ func slashedUserinfo(rest string) int {
 	}
 	if port := pre[colon+1 : slash]; port != "" && strings.Trim(port, "0123456789") == "" {
 		return -1
+	}
+	// What follows the last "@" could be a query value's rest, not a host.
+	if q := strings.IndexAny(rest, "?#"); q >= 0 && q < at && strings.IndexByte(rest[:q], '@') >= 0 {
+		return len(rest)
 	}
 	return at
 }
