@@ -600,6 +600,10 @@ func (c *criuAutoRestorer) considerGroupCapture(ctx context.Context, pod *corev1
 	if pod.Annotations[webhook.FallbackReasonAnnotation] != "" {
 		// Admitted to fall back (criu_fallback.go): its cachedir is
 		// captured instead, and a CRIU placeholder would not have it.
+		// A leader still writes the aliases its instance's refusal
+		// lacks: no later leader reaches captureGroup once the refusal
+		// stands.
+		c.repairRefusalAliases(ctx, pod)
 		return false
 	}
 	if !c.mayCaptureInstance(pod) {
@@ -1898,6 +1902,12 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 		}
 		d[refusalKeyPrefix+nsUID] = token
 		d["state"], d["reason"] = criuGroupStateFailed, truncate(why, groupReasonMax)
+		// In the same write as the refusal: what its aliases are, so a
+		// later leader that falls back writes any that is missing
+		// (repairRefusalAliases).
+		if plan := encodeAliasPlan(scope, drv, uris, ranks); plan != "" {
+			d[refusalAliasPlanKey] = plan
+		}
 		// A namespace's first refusal froze nothing: the attempt is given
 		// back. Its refusal again, under another bundle, spends it, so
 		// bundles that alternate re-preflight it a bounded number of times
@@ -1946,6 +1956,104 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 		return fmt.Errorf("%w: %w", errRefusalAliasUnwritten, err)
 	}
 	return nil
+}
+
+// refusalAliasPlanKey in a refusal record holds what its aliases are
+// (encodeAliasPlan): written with the refusal, so the aliases converge
+// whichever leader writes them.
+const refusalAliasPlanKey = "aliasPlan"
+
+// aliasPlan is what groupAliases needs to write a record's aliases.
+type aliasPlan struct {
+	Scope  string   `json:"scope"`
+	Driver int      `json:"driver"`
+	URIs   []string `json:"uris"`
+	Ranks  int      `json:"ranks"`
+}
+
+// encodeAliasPlan is the plan of an instance's aliases, "" when it has no
+// members.
+func encodeAliasPlan(scope string, drv int, uris []string, ranks int) string {
+	if len(uris) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(aliasPlan{Scope: scope, Driver: drv, URIs: uris, Ranks: ranks})
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// repairRefusalAliases writes the aliases a refusal of pod's instance
+// lacks, when pod, admitted to fall back, is its instance's leader (rank
+// 0): the record is found as admission found it, by pod's own
+// configuration, through its alias when it has one. A refusal's aliases
+// are written once it is (recordRefusal) and by any later leader that
+// reaches captureGroup; once the refusal stands every later leader falls
+// back and never does, so a companion whose alias write failed would
+// stay without its refusal for good. Tried on each of the leader's
+// events until the aliases are known written (then not again for that
+// pod); groupAliases leaves an alias that leads to another record.
+func (c *criuAutoRestorer) repairRefusalAliases(ctx context.Context, pod *corev1.Pod) {
+	if pod.DeletionTimestamp != nil || pod.Annotations[webhook.CRIURestoreAnnotation] != "" {
+		return
+	}
+	uri := criuURI(pod)
+	if o, _, isRank := podRank(pod, modelvolume.CacheOrdinalAnnotation, modelvolume.CacheGroupSizeAnnotation); uri == "" || !isRank || o != 0 {
+		return
+	}
+	done := "alias-repair/" + string(pod.UID)
+	if _, busy := c.attempted.LoadOrStore(done, struct{}{}); busy {
+		return
+	}
+	log := c.a.log.WithField("pod", pod.Namespace+"/"+pod.Name)
+	ok, err := c.repairRefusalAliasesOnce(ctx, pod, uri, log)
+	if err != nil || !ok {
+		if err != nil {
+			log.WithError(err).Info("CRIU group capture: cannot write a refusal's missing aliases yet; tried again on the pod's next event")
+		}
+		c.attempted.Delete(done)
+	}
+}
+
+// repairRefusalAliasesOnce is one try of repairRefusalAliases. ok: the
+// aliases are written, or there is nothing to write (no refusal, no plan).
+func (c *criuAutoRestorer) repairRefusalAliasesOnce(ctx context.Context, pod *corev1.Pod, uri string, log *logrus.Entry) (ok bool, err error) {
+	scope, err := c.a.criuGroupScope(ctx, pod.Namespace)
+	if err != nil {
+		return false, err
+	}
+	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+	key := criuGroupKeyDriver(uri, scope, c.a.keyDriver(ctx))
+	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if cm.Data["state"] == criuGroupStateAlias {
+		key = cm.Data["alias"]
+		if key == "" {
+			return true, nil
+		}
+		if cm, err = cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); apierrors.IsNotFound(err) {
+			return true, nil
+		} else if err != nil {
+			return false, err
+		}
+	}
+	if !isRefusal(cm.Data) || cm.Data[refusalAliasPlanKey] == "" {
+		return true, nil
+	}
+	var plan aliasPlan
+	if json.Unmarshal([]byte(cm.Data[refusalAliasPlanKey]), &plan) != nil || len(plan.URIs) == 0 {
+		return true, nil
+	}
+	if err := c.groupAliases(ctx, key, plan.Scope, plan.Driver, plan.URIs, plan.Ranks, log); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // errRefusalAliasUnwritten is recordRefusal's error when the refusal is
