@@ -786,14 +786,45 @@ func redactHead(s string, n int) string {
 // or what separates a key from its value or one field from the next.
 const headWordSeps = " \t\r\n\v\f\"'`,;&=:()[]{}<>|"
 
-// headWordCut is r cut to at most n bytes, without the word the cut
-// splits: r[:n] when r[n] starts a word or ends one, else r[:n] to its
-// last word separator (nothing when it has none).
+// headWordCut is r cut to at most n bytes (r is longer): r[:n] when the
+// cut splits no word (r[n] or r[n-1] separates words). A word it splits
+// that could be a credential (any but letters of one case: digits, mixed
+// case, symbols, a path or a token) is dropped whole and Mark put in its
+// place, as much of it as fits, so no prefix of a token the redactor did
+// not know whole is kept; a plain word is cut at n. It is empty only for
+// an empty r[:n].
 func headWordCut(r string, n int) string {
 	if strings.IndexByte(headWordSeps, r[n]) >= 0 || strings.IndexByte(headWordSeps, r[n-1]) >= 0 {
 		return r[:n]
 	}
-	return r[:strings.LastIndexAny(r[:n], headWordSeps)+1]
+	k := strings.LastIndexAny(r[:n], headWordSeps) + 1
+	if plainWord(r[k:n]) {
+		return r[:n]
+	}
+	if k+len(redact.Mark) <= n {
+		return r[:k] + redact.Mark
+	}
+	if k > 0 {
+		return r[:k]
+	}
+	return redact.Mark[:n]
+}
+
+// plainWord is whether w is letters of one case only: prose, no
+// credential's shape.
+func plainWord(w string) bool {
+	lower, upper := false, false
+	for i := 0; i < len(w); i++ {
+		switch c := w[i]; {
+		case c >= 'a' && c <= 'z':
+			lower = true
+		case c >= 'A' && c <= 'Z':
+			upper = true
+		default:
+			return false
+		}
+	}
+	return !(lower && upper)
 }
 
 // quotedOutputMax bounds a failed tool's output (tar's stderr, CRIU's)
@@ -823,8 +854,22 @@ func (w *headWriter) Write(p []byte) (int, error) {
 }
 
 // quote is what an error quotes of the output: its head, redacted.
-func (w *headWriter) quote() string {
-	return redactHead(strings.TrimSpace(string(w.b)), quotedOutputMax)
+func (w *headWriter) quote() string { return quoteOutput(w.b) }
+
+// quoteOutput is what an error or a log quotes of a tool's output b
+// (bounded where it was collected, toolOutput): its head, redacted.
+func quoteOutput(b []byte) string {
+	return redactHead(strings.TrimSpace(string(b)), quotedOutputMax)
+}
+
+// runBounded runs cmd with its output (stdout and stderr, as
+// CombinedOutput) collected through toolOutput: bounded, for an error to
+// quote (headWriter.quote). guard_tool_output_test.go fails on a
+// CombinedOutput in this package.
+func runBounded(cmd *exec.Cmd) (*headWriter, error) {
+	out := toolOutput()
+	cmd.Stdout, cmd.Stderr = out, out
+	return out, cmd.Run()
 }
 
 // fromLineStart is b from the first line that starts in it, "" when none

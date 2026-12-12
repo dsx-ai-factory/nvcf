@@ -582,3 +582,26 @@ func TestRedactHeadDropsATokenItsCutSplits(t *testing.T) {
 		t.Errorf("redactHead cut at a word's end = %q; want %q", got, "alpha bravo")
 	}
 }
+
+// redactHead never returns empty for a non-empty text: a head with no word
+// separator is cut at n when it is a plain word, and when it could be a
+// credential (a path, digits, mixed case) it gives the marker, never a
+// prefix of the run.
+func TestRedactHeadNeverEmpty(t *testing.T) {
+	if got := redactHead(strings.Repeat("a", 100), 64); got != strings.Repeat("a", 64) {
+		t.Errorf("redactHead(100 x 'a', 64) = %q; want 64 x 'a'", got)
+	}
+	if got := recordText("/var/lib/nvsnap/" + strings.Repeat("d/", 20000) + "x: no such file"); got == "" || strings.Contains(got, "/var/lib") {
+		t.Errorf("recordText of a 40 KB path error = %q; want the marker, not the path", got)
+	}
+	tok := "QzTok" + strings.Repeat("9aB", 100)
+	mixed := "QzTok" + strings.Repeat("wXyZ", 80) // letters only, mixed case
+	for _, s := range []string{tok, "x=" + tok, strings.Repeat("a", 30) + tok, mixed} {
+		for _, n := range []int{1, 3, 8, 16, 64} {
+			got := redactHead(s, n)
+			if got == "" || len(got) > n || strings.Contains(got, "QzTok") || strings.Contains(got, "9aB") || strings.Contains(got, "wXyZ") {
+				t.Errorf("redactHead(%q..., %d) = %q", s[:12], n, got)
+			}
+		}
+	}
+}

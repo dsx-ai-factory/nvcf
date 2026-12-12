@@ -259,7 +259,7 @@ func parseFetchOutput(exit int, out, reason string) (*railsFetchResult, error) {
 		if res.Error != nil {
 			msg = *res.Error
 		}
-		return nil, fmt.Errorf("nvstor-peer fetch exited %d (%s): %s", exit, kind, msg)
+		return nil, fmt.Errorf("nvstor-peer fetch exited %d (%s): %s", exit, kind, redactHead(msg, quotedOutputMax))
 	}
 	return &res, nil
 }

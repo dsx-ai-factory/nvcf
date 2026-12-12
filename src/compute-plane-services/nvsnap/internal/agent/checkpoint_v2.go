@@ -50,6 +50,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -211,7 +212,8 @@ func runDump(ctx context.Context, deadline time.Duration, env []string, name str
 	defer cancel()
 	cmd := exec.CommandContext(dctx, name, args...) //nolint:gosec // nsenter and CRIU, with arguments the agent builds
 	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	w, err := runBounded(cmd)
+	out := w.b
 	if err != nil && dctx.Err() != nil {
 		return out, fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, deadline, err)
 	}
@@ -870,10 +872,31 @@ func nsPidOf(procBase string, pid int) (int, error) {
 	return 0, fmt.Errorf("no NSpid line for %d", pid)
 }
 
+// tailOfFileWindow is how much of a log's end tailOfFile reads: a log can
+// be gigabytes, and only its last lines are quoted.
+const tailOfFileWindow = 64 << 10
+
+// tailOfFile is tailOfText of the last tailOfFileWindow bytes of the file
+// at path, from the first line that starts in them (fromLineStart).
 func tailOfFile(path string, n int) string {
-	b, err := os.ReadFile(path)
+	f, err := os.Open(path) //nolint:gosec // logs the agent's own tools wrote
 	if err != nil {
 		return "(no " + filepath.Base(path) + ")"
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		return "(no " + filepath.Base(path) + ")"
+	}
+	from := max(0, st.Size()-tailOfFileWindow-1)
+	b := make([]byte, st.Size()-from)
+	k, err := f.ReadAt(b, from)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "(no " + filepath.Base(path) + ")"
+	}
+	b = b[:k]
+	if from > 0 {
+		b = fromLineStart(b)
 	}
 	return tailOfText(string(b), n)
 }

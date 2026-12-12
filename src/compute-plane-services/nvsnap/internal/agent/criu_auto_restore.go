@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"os/exec"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -685,8 +684,8 @@ func (c *criuAutoRestorer) considerReservePIDs(ctx context.Context, pod *corev1.
 	}
 	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(rctx, "nsenter", criuReservePIDArgs(int(info.PID))...).CombinedOutput(); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
-		log.WithError(err).WithField("output", strings.TrimSpace(string(out))).Warn("CRIU restore: cannot raise the placeholder's next pid")
+	if out, err := runBounded(exec.CommandContext(rctx, "nsenter", criuReservePIDArgs(int(info.PID))...)); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
+		log.WithError(err).WithField("output", out.quote()).Warn("CRIU restore: cannot raise the placeholder's next pid")
 		c.attempted.Delete("reserve-pids/" + string(pod.UID))
 		return
 	}

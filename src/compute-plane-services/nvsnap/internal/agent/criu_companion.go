@@ -570,7 +570,7 @@ func fetchPeers(ctx context.Context, base, ns, pod, container string, both bool)
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, fmt.Errorf("%s: %s", resp.Status, quoteOutput(b))
 	}
 	var ips []string
 	return ips, json.Unmarshal(b, &ips)

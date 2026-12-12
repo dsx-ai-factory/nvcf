@@ -134,13 +134,12 @@ func addSourcePodIPToPlaceholderLo(placeholderPID int, podIP string) error {
 	netnsPath := fmt.Sprintf("/proc/%d/ns/net", placeholderPID)
 	cmd := exec.Command("nsenter", "--net="+netnsPath, "--", //nolint:gosec // args are internally constructed (PIDs/paths), not user input
 		"ip", "addr", "add", podIP+"/"+prefix, "dev", "lo")
-	out, err := cmd.CombinedOutput()
+	out, err := runBounded(cmd)
 	if err != nil {
-		s := string(out)
 		// Idempotent: already-added is fine if a previous restore set it up.
-		if !strings.Contains(s, "File exists") {
+		if !strings.Contains(string(out.b), "File exists") {
 			return fmt.Errorf("ip addr add %s/%s dev lo (netns of %d): %w (%s)",
-				podIP, prefix, placeholderPID, err, s)
+				podIP, prefix, placeholderPID, err, out.quote())
 		}
 	}
 	return nil
@@ -418,8 +417,8 @@ func (a *Agent) Restore(ctx context.Context, req RestoreRequest) (*RestoreResult
 		})
 		log.Info("Found placeholder container")
 		if req.ReservePIDs {
-			if out, err := exec.CommandContext(ctx, "nsenter", criuReservePIDArgs(int(placeholderInfo.PID))...).CombinedOutput(); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
-				return nil, fmt.Errorf("reserve the pid range: %w (%s)", err, strings.TrimSpace(string(out)))
+			if out, err := runBounded(exec.CommandContext(ctx, "nsenter", criuReservePIDArgs(int(placeholderInfo.PID))...)); err != nil { //nolint:gosec // fixed command; the pid comes from the runtime
+				return nil, fmt.Errorf("reserve the pid range: %w (%s)", err, out.quote())
 			}
 		}
 

@@ -6,8 +6,11 @@ package redact
 import (
 	"fmt"
 	"math/rand"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 )
 
 // boundarySeps are the separators between a prefix and a record, and
@@ -34,7 +37,11 @@ var boundaryFields = []string{"password: %s", "password=%s", "api_key: %s", "tok
 	"secret='%s'", "client_secret=%s", "--token %s", "Authorization: Bearer %s", "GITHUB_TOKEN=%s", "sig=%s", `\"token\": \"%s\"`,
 	// YAML block scalars, a comment on the header among them.
 	"password: |\n  %s\n", "password: | # the db password\n  %s\n", "api_key: >-  # folded\n    %s\n", "token: |2+ #c\r\n  %s\r\n",
-	`secret: | # escaped\n  %s\n`}
+	`secret: | # escaped\n  %s\n`,
+	// JSON escaped twice or more, and a key after an escaped break or tab;
+	// each value after a space, so a value cut at one is caught.
+	`{\\\"password\\\":\\\"w %s\\\"}`, `\\\"client_secret\\\": %s`, `\\\\\\\"token\\\\\\\": \\\\\\\"w %s\\\\\\\"`,
+	`\npass: 'w %s'`, `\tpass: "w %s"`, `\rpass => "w;%s"`}
 
 // boundaryRecord is a record of two credential fields, separated by
 // sep, and their values.
@@ -235,6 +242,148 @@ func TestStringFragmentRewriteKeepsSecondStage(t *testing.T) {
 	} {
 		if out := String(in); strings.Contains(out, "QzDemo") {
 			t.Errorf("String(%q) = %q", in, out)
+		}
+	}
+}
+
+// Quotes escaped more than once (JSON in a JSON string in a JSON string,
+// %q of an error that quotes JSON), and a key right after an escaped
+// break or tab: each value is redacted to its closing quote (review,
+// pass k: F1, F2).
+func TestStringEscapedQuotesAndEscapedKeyBoundaries(t *testing.T) {
+	for _, in := range []string{
+		`{\\\"password\\\":\\\"QzLeakF1a\\\"}`,
+		`{"a":"{\\\"token\\\":\\\"QzLeakF1b\\\"}"}`,
+		`\\\"client_secret\\\": QzLeakF1c`,
+		`{\\\"password\\\":\\\"QzLeakF1d with spaces QzLeakF1e\\\"}`,
+		`x \\\\\\\"secret\\\\\\\": \\\\\\\"QzLeakF1f g QzLeakF1h\\\\\\\" y`,
+		`\\\"api_key\\\": \\\"QzLeakF1i unclosed QzLeakF1j`,
+		`config: "user: admin\npass: 'QzLeakF2a correct horse QzLeakF2b'"`,
+		`\tpass: "QzLeakF2c QzLeakF2d"`,
+		`\npass => "QzLeakF2e;QzLeakF2f"`,
+		`\rpass: 'QzLeakF2g}QzLeakF2h'`,
+	} {
+		if out := String(in); strings.Contains(out, "QzLeak") {
+			t.Errorf("String(%q) = %q", in, out)
+		}
+	}
+	// A word that holds "pass" is no key: the escape is the boundary, not
+	// any letter.
+	for _, in := range []string{`\nbypass: fine`, `compass: north`, `\tpassed: 3 checks`} {
+		if out := String(in); out != in {
+			t.Errorf("String(%q) = %q; want it kept", in, out)
+		}
+	}
+}
+
+// bestOf is the least time of n calls of f on s.
+func bestOf(n int, f func(string) string, s string) time.Duration {
+	best := time.Duration(1 << 62)
+	for i := 0; i < n; i++ {
+		runtime.GC()
+		t0 := time.Now()
+		f(s)
+		best = min(best, time.Since(t0))
+	}
+	return best
+}
+
+// rewriteFamilies are texts where b608d2518's redactor writes bytes the
+// text did not have, at every line: an unclosed quote, a fragment, and
+// both with a bare path's query (review, pass k: F9).
+var rewriteFamilies = map[string]string{
+	`token="`:      "token=\"abc\n",
+	"s3-fragment":  "s3://b/k#frag\n",
+	`token='x/p?q`: "token='x\n/p?q\n",
+}
+
+// TestB608SpansIsLinear holds b608Spans to one forward pass: 4 times the
+// text costs about 2 to 5 times as long, and at most 8 here, for a
+// loaded host (a search per piece to the text's end costs 16 times). The texts are 1 and 4 MiB, past the caches
+// either way; b608d2518's output of each is its output of a block,
+// repeated (which the block's own lines make so; checked at 64 KiB).
+func TestB608SpansIsLinear(t *testing.T) {
+	for name, unit := range rewriteFamilies {
+		block := strings.Repeat(unit, 64)
+		ref := b608String(block)
+		if mid := strings.Repeat(block, (64<<10)/len(block)); b608String(mid) != strings.Repeat(ref, (64<<10)/len(block)) {
+			t.Fatalf("%s: b608d2518's output of the block repeated is not its output of the repeat", name)
+		}
+		g := func(n int) (string, string) {
+			k := n / len(block)
+			return strings.Repeat(block, k), strings.Repeat(ref, k)
+		}
+		u1, b1 := g(1 << 20)
+		u4, b4 := g(4 << 20)
+		align := func(u, b string) func(string) string {
+			return func(string) string {
+				if _, ok := b608Spans(u, b); !ok {
+					t.Fatalf("%s: not aligned", name)
+				}
+				return ""
+			}
+		}
+		// The collector is off while it is timed: its pauses, not the
+		// pass, were most of the spread between runs.
+		gc := debug.SetGCPercent(-1)
+		small, large := bestOf(7, align(u1, b1), ""), bestOf(7, align(u4, b4), "")
+		debug.SetGCPercent(gc)
+		t.Logf("%s: b608Spans %v at 1 MiB, %v at 4 MiB (%.1fx)", name, small, large, float64(large)/float64(small))
+		if large > 8*small {
+			t.Errorf("%s: b608Spans %v at 1 MiB, %v at 4 MiB (%.1fx)", name, small, large, float64(large)/float64(small))
+		}
+	}
+}
+
+// TestStringIsLinearOnRewrites holds String linear on the same texts: 4
+// times the text costs about 3.5 to 4 times as long, at most 6 here, for
+// a loaded host (a quadratic alignment cost 8 to 10 times).
+func TestStringIsLinearOnRewrites(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing")
+	}
+	for name, unit := range rewriteFamilies {
+		small := bestOf(3, String, strings.Repeat(unit, (32<<10)/len(unit)))
+		large := bestOf(3, String, strings.Repeat(unit, (128<<10)/len(unit)))
+		t.Logf("%s: %v at 32 KiB, %v at 128 KiB (%.1fx)", name, small, large, float64(large)/float64(small))
+		if large > 6*small {
+			t.Errorf("%s: String %v at 32 KiB, %v at 128 KiB (%.1fx)", name, small, large, float64(large)/float64(small))
+		}
+	}
+}
+
+// A value reopened after an escaped closing quote that ends in a key
+// (\\\"Qz1 password=\\\") is replaced from its first byte: beforeSegments
+// writes the rule's escaped opening quote once and no byte of the value,
+// even where a later stage would hide that byte again.
+func TestBeforeSegmentsReopensEscapedValueWhole(t *testing.T) {
+	for _, s := range []string{
+		`{\\\"password\\\":\\\"Qz1 password=\\\"QzSecond rest`,
+		`{\\\"password\\\":\\\"Qz1 token: \\\" QzSecond rest`,
+		`x=\\\"a\\\" token=\\\"Qz1 secret=\\\"QzSecond`,
+	} {
+		got := beforeSegments(s)
+		if strings.Contains(got, "Q") || !strings.Contains(got, Mark) {
+			t.Errorf("beforeSegments(%s) = %s", s, got)
+		}
+	}
+}
+
+// The quote that opens an unclosed value at a text's last Mark is one
+// b608d2518 also writes after that Mark (token='\r\n -> token='[R]'\r\n):
+// the last piece's longest form claims it, and the middle piece that
+// needs it does not align unless the shorter form is tried.
+func TestB608SpansEndQuoteAlsoOpens(t *testing.T) {
+	for _, s := range []string{
+		"Authorization: \"--password \"token='\r\n\\npass: 'w QzV0';\\npass: 'w QzV1'",
+		"x=\"atoken='--token 'upstreamAuthorization: \"\n\\rpass => \"w;QzV0\"",
+		"/p?qx='atoken='\r\n\\tpass: \"w QzV0\"",
+	} {
+		if _, ok := b608Spans(s, b608String(s)); !ok {
+			t.Errorf("b608Spans does not align b608String(%q) = %q", s, b608String(s))
+		}
+		if strings.Contains(String(s), "QzV") {
+			t.Errorf("String(%q) = %q", s, String(s))
 		}
 	}
 }

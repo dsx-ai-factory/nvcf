@@ -219,7 +219,8 @@ func (a *Agent) runSubtreeDump(ctx context.Context, procBase string, hostPID int
 	cmd.Env = env
 	cmd.ExtraFiles = files
 	killGroupOnCancel(cmd)
-	out, err := cmd.CombinedOutput()
+	w, err := runBounded(cmd)
+	out := w.b
 	if err != nil && dctx.Err() != nil {
 		return out, fmt.Errorf("%w (after %s): %w", errSourceLeftLocked, pidNSDumpDeadline, err)
 	}

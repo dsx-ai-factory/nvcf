@@ -541,7 +541,7 @@ func ensureLocalOn(ctx context.Context, client *http.Client, base, id string) er
 	b, _ := io.ReadAll(io.LimitReader(eresp.Body, 512))
 	_ = eresp.Body.Close()
 	if eresp.StatusCode != http.StatusNoContent && eresp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ensure-local: %s: %s", eresp.Status, strings.TrimSpace(string(b)))
+		return fmt.Errorf("ensure-local: %s: %s", eresp.Status, quoteOutput(b))
 	}
 	return nil
 }
@@ -629,7 +629,7 @@ func postRestore(ctx context.Context, client *http.Client, base string, req Rest
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, gpuFaultFromHeader(resp.Header.Get(gpuFaultHeader), fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b))))
+		return nil, gpuFaultFromHeader(resp.Header.Get(gpuFaultHeader), fmt.Errorf("%s: %s", resp.Status, quoteOutput(b)))
 	}
 	var r RestoreResult
 	if err := json.Unmarshal(b, &r); err != nil {

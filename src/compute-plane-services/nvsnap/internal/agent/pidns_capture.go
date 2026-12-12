@@ -868,7 +868,7 @@ func (a *Agent) dumpPIDNamespace(ctx context.Context, procBase string, hostPID i
 	}
 	if err != nil {
 		return false, fmt.Errorf("criu-v2 pid-namespace dump: %w (output: %s; dump.log tail: %s)", err,
-			strings.TrimSpace(string(out)), tailOfFile(filepath.Join(checkpointDir, "dump.log"), 6))
+			quoteOutput(out), tailOfFile(filepath.Join(checkpointDir, "dump.log"), 6))
 	}
 	return pidNSDumpDone(checkpointDir, pidNSMarkerName(hooks.NIXLFence), pidNSCapture{Mounts: mounts, GPUMounts: gpuMounts, UnixListeners: listeners,
 		StdoutPipe: stdout, StderrPipe: stderr, Subtree: subtree, RootNSPID: rootNSPIDOf(subtree, nsPID)})

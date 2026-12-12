@@ -1315,7 +1315,7 @@ func serveExitError(cmd *exec.Cmd, stderr string) error {
 		status = cmd.ProcessState.String()
 	}
 	if why := strings.TrimSpace(lastLine(stderr)); why != "" {
-		return fmt.Errorf("nvstor-peer serve exited before listening (%s): %s", status, why)
+		return fmt.Errorf("nvstor-peer serve exited before listening (%s): %s", status, redactHead(why, quotedOutputMax))
 	}
 	return fmt.Errorf("nvstor-peer serve exited before listening (%s), nothing on stderr", status)
 }
@@ -1467,11 +1467,11 @@ func requestPodServe(ctx context.Context, client *http.Client, base, id string, 
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return "", fmt.Errorf("%s: %s", resp.Status, quoteOutput(b))
 	}
 	var out podServeResponse
 	if err := json.Unmarshal(b, &out); err != nil || out.Address == "" {
-		return "", fmt.Errorf("no server address in %q", strings.TrimSpace(string(b)))
+		return "", fmt.Errorf("no server address in %q", quoteOutput(b))
 	}
 	if _, _, err := net.SplitHostPort(out.Address); err != nil {
 		return "", fmt.Errorf("server address %q: %w", out.Address, err)

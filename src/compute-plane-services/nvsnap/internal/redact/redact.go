@@ -114,7 +114,7 @@ var barePathRE = regexp.MustCompile(`(^|[\s"'(=:,\[])(/[^\s?#"'<>\x60\\]*)[?#][^
 
 // secretKeys is how a key that names a secret ends: singular or plural
 // (keys, secrets, passwords; not tokens, so max_tokens stays).
-const secretKeys = `(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|keys?|credentials?|authorization|auths?|cookies?|sig|signature|sas|dockerconfigjson|dockercfg|(?:\b|_)pass)`
+const secretKeys = `(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|keys?|credentials?|authorization|auths?|cookies?|sig|signature|sas|dockerconfigjson|dockercfg|(?:\b|_|\\[nrt])pass)`
 
 // sep is what separates a key from its value: = or :, or Ruby's =>.
 const sep = `\s*(?:=>|` + sepChar + `)\s*`
@@ -173,7 +173,7 @@ var base64RunRE = regexp.MustCompile(`(?m)^(?:[A-Za-z0-9+/]{40,}={0,2}\r?\n)+[A-
 
 // blockScalar is a YAML block scalar (|, >-, ...) under a key that names
 // a secret: its value is the more indented lines that follow.
-var blockScalarRE = regexp.MustCompile(`(?im)(?:^|\r)(([ \t]*)((?:[^\r\n]*?(?:[^\w\r\n.-]|\\[nrt]))?)((?:-[ \t]+)?)["']?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*` + yamlHeaderComment + `[ \t]*(\r\n|\r|\n|$)`)
+var blockScalarRE = regexp.MustCompile(`(?im)(?:^|\r)(([ \t]*)((?:[^\r\n]*?(?:[^\w\r\n.-]|\\[nrt]))?)((?:-[ \t]+)?)["']?[\w.-]*` + secretKeys + `\\*["']?[ \t]*:[ \t]*)[|>][-+0-9]*` + yamlHeaderComment + `[ \t]*(\r\n|\r|\n|$)`)
 
 // yamlHeaderComment is a comment a YAML block scalar's header may end in
 // (password: | # note): a "#", to its line's end. YAML wants a space
@@ -185,15 +185,15 @@ const yamlHeaderComment = `(?:[ \t]*#[^\r\n]*)?`
 // in text whose line breaks are escaped (secret: |\n  v\n  more): its
 // value is the indented lines that follow, each after an escaped line
 // break.
-var escBlockScalarRE = regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*[|>][-+0-9]*[ \t]*)(?:(?:\\r\\n|\\n|\\r)[ \t]+(?:[^\\\r\n]|\\[^nr\r\n])*)+`)
+var escBlockScalarRE = regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\*["']?[ \t]*:[ \t]*[|>][-+0-9]*[ \t]*)(?:(?:\\r\\n|\\n|\\r)[ \t]+(?:[^\\\r\n]|\\[^nr\r\n])*)+`)
 
 // structured is a key that names a secret, then an array or an object:
 // its whole value is replaced, however it nests or wraps.
-var structuredRE = regexp.MustCompile(`(?i)[\w.-]*` + secretKeys + `\\?["']?` + sep + `([\[{])`)
+var structuredRE = regexp.MustCompile(`(?i)[\w.-]*` + secretKeys + `\\*["']?` + sep + `([\[{])`)
 
 // header is an Authorization or Cookie header's name: its value is
 // replaced to its closing quote, " | " or its line's end (headerValue).
-var headerRE = regexp.MustCompile(`(?im)\b(?:(?:proxy-)?authorization\\?["']?[ \t]*(?:[:=]|%3[ad])[ \t]*|(?:set-)?cookie[ \t]*:[ \t]*)`)
+var headerRE = regexp.MustCompile(`(?im)\b(?:(?:proxy-)?authorization\\*["']?[ \t]*(?:[:=]|%3[ad])[ \t]*|(?:set-)?cookie[ \t]*:[ \t]*)`)
 
 // basic is an HTTP Basic credential; it is replaced only when it has a
 // credential's shape (tokenLike), so "basic health check" stays.
@@ -228,7 +228,7 @@ var patterns = []struct {
 // compound environment name (DB_PASSWORD_ENC=), a flag that names a
 // secret, and docker login's -p.
 const (
-	keySepGap    = `[\w.-]*` + secretKeys + `\\?["']?` + gap + `(?:=>|` + sepChar + `)` + gap
+	keySepGap    = `[\w.-]*` + secretKeys + `\\*["']?` + gap + `(?:=>|` + sepChar + `)` + gap
 	envWholeKey  = envLeft + `(?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+(?:[ \t]|\\t)*` + sepChar + gap
 	flagKey      = flagLeft + `-?[\w-]*` + secretKeys
 	dockerPassKy = `docker[ \t]+login\b[^\r\n]*?(?:[\s\v\x00\x{85}\x{2028}\x{2029}]|\\[nrt])(?:-p|--password)`
@@ -246,6 +246,27 @@ const (
 	sqValue = `'(?:[^'\\\r\n]|\\.)*(?:(')|\\?(\r?)$)`
 	ndValue = `\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:(\\")|\\?(\r?)$)`
 )
+
+// mdValue is a quoted value whose quotes are escaped more than once
+// (\\\"…\\\": JSON in a JSON string in a JSON string, or %q of an error
+// that quotes JSON): its opening run of backslashes and quote is in its
+// rule's group 1; it is closed by any run of them before a quote (group
+// 2), whatever runs of them are inside; unclosed, it runs to its line's
+// end. ndValue reads one level of escape; this one, any.
+const mdValue = `(?:[^"'\\\r\n]|\\+[^"'\\\r\n])*(?:(\\+["'])|\\*(\r?)$)`
+
+// escapedQuotedRules replace, before quotedRules, a value whose opening
+// quote has a run of backslashes before it (\\\"password\\\":\\\"v w\\\"),
+// after each key of quotedRules. The key's own closing quote may be
+// escaped any number of times too (keySepGap's \\*).
+var escapedQuotedRules = func() []*regexp.Regexp {
+	var rules []*regexp.Regexp
+	for _, key := range []string{envWholeKey, `(?i:` + keySepGap + `)`, `(?i:` + flagKey + `(?:(?:\s|\\[nrt])+|=` + gap + `))`,
+		`(?i:` + dockerPassKy + `(?:(?:[ \t]|\\t)+|=))`} {
+		rules = append(rules, regexp.MustCompile(`(?m)(`+key+`\\+["'])`+mdValue))
+	}
+	return rules
+}()
 
 // quotedRules replace a quoted value after a key that names a secret,
 // whole, before the text is cut into segments: a quoted value may hold
@@ -293,7 +314,7 @@ var breakRules = []struct {
 	re   *regexp.Regexp
 	keep func(v string) bool
 }{
-	{regexp.MustCompile(`(?i)(` + `[\w.-]*` + secretKeys + `\\?["']?(?:[ \t]|\\t)*(?:=>|` + sepChar + `)` + breakGap + `)` + unquoted), nil},
+	{regexp.MustCompile(`(?i)(` + `[\w.-]*` + secretKeys + `\\*["']?(?:[ \t]|\\t)*(?:=>|` + sepChar + `)` + breakGap + `)` + unquoted), nil},
 	{regexp.MustCompile(`(` + envLeft + `(?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+(?:[ \t]|\\t)*` + sepChar + breakGap + `)` + unquoted), nil},
 	{regexp.MustCompile(`(?i)(` + flagKey + breakGap + `)(?:[^\s"'\\-]|-[^\s-])(?:[^\s"'\\]|\\[^\s"'nrt])*`), nil},
 	{regexp.MustCompile(`(?i)(\bbearer` + breakGap + `)[A-Za-z0-9._~+/=-]+`), nil},
@@ -337,7 +358,10 @@ func quotedValues(s string, re *regexp.Regexp, with string, keyed bool) string {
 				eol = pos + m[3] + k
 			}
 			open := s[pos+m[3] : pos+m[3]+1]
-			if open == `\` {
+			switch {
+			case strings.IndexByte(`"'`, s[pos+m[3]-1]) >= 0:
+				open = "" // the rule's group 1 holds its opening quote
+			case open == `\`:
 				open = `\"`
 			}
 			b.WriteString(s[pos:pos+m[3]] + open + Mark)
@@ -385,7 +409,7 @@ var escRules = []struct {
 	re   *regexp.Regexp
 	keep func(v string) bool
 }{
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?` + sep + `(?:\\?["'])?)` + escValue), nil},
+	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\*["']?` + sep + `(?:\\*["'])?)` + escValue), nil},
 	{regexp.MustCompile(`(?i)(` + flagKey + `\s+)(?:[^\s"'\\-]|-[^\s-])` + escValue), nil},
 	{regexp.MustCompile(`(` + envLeft + `[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)[ \t]+)[^\s=:"'\\]` + escValue), func(v string) bool { return !tokenLike(v) }},
 }
@@ -409,6 +433,13 @@ func beforeSegments(s string) string {
 	low := strings.ToLower(s)
 	quoted, underscore := strings.ContainsAny(s, `"'`), strings.Contains(s, "_")
 	dash, docker := strings.Contains(s, "-"), strings.Contains(low, "docker")
+	// One escape before a quote is quotedRules' (ndValue); these read
+	// two or more, so they run only on text that holds a doubled one.
+	if strings.Contains(s, `\\"`) || strings.Contains(s, `\\'`) {
+		for i, r := range escapedQuotedRules {
+			s = quotedValues(s, r, "${1}"+Mark+"${2}${3}", i == 1)
+		}
+	}
 	for i, r := range quotedRules {
 		if quoted && (i >= 3 || underscore) && (i < 6 || dash) && (i < 9 || docker) {
 			s = quotedValues(s, r.re, r.with, i >= 3 && i < 3+keyedQuotedRules)
@@ -442,14 +473,14 @@ var envSecretRE = regexp.MustCompile(`(` + envLeft + `[A-Z0-9]+(?:_[A-Z0-9]+)*_(
 // "password": …, sig=…, AccountKey=…; not max_tokens=…, whose key does
 // not end in one. The value ends at an escaped quote (\" closes a nested
 // one); any other backslash is part of it (values).
-var keyValueRE = regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?` + sep + `(?:\\?["'])?)(?:[^\s"',;&}\\]|\\[^\s"'])+`)
+var keyValueRE = regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\*["']?` + sep + `(?:\\*["'])?)(?:[^\s"',;&}\\]|\\[^\s"'])+`)
 
 // trailingKeyRE is what ends a text when a value, a header's value, a
 // URL's query or a userinfo span ran on into the next key (abc/token: v,
 // ?y=1;Proxy-Authorization: v): a key that names a secret and its
 // separator, a flag that names one, a NAME_THAT_NAMES_A_SECRET, Bearer,
 // Basic or docker (of docker login), then any spaces.
-var trailingKeyRE = regexp.MustCompile(`(?i:(?:[\w.-]*` + secretKeys + `\\?["']?\s*(?:=>|` + sepChar + `)|--?[\w-]*` + secretKeys + `|\b(?:bearer|basic)|docker)\s*$)` +
+var trailingKeyRE = regexp.MustCompile(`(?i:(?:[\w.-]*` + secretKeys + `\\*["']?\s*(?:=>|` + sepChar + `)|--?[\w-]*` + secretKeys + `|\b(?:bearer|basic)|docker)\s*$)` +
 	`|` + envLeft + `(?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*` + sepChar + `\s*$` +
 	`|` + envLeft + `[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)\s*$`)
 
@@ -459,7 +490,7 @@ var trailingKeyRE = regexp.MustCompile(`(?i:(?:[\w.-]*` + secretKeys + `\\?["']?
 // and its value (--password=v{[docker login -p v, password%3Dv{,--api-key
 // 'v'). Group 1 is the key.
 // innerKey is the alternation of innerKeyRE's keys.
-var innerKey = `(?i:[\w.-]*` + secretKeys + `\\?["']?\s*(?:=>|[:=]|%3[ad])|--?[\w-]*` + secretKeys + `[\s=]|(?:bearer|basic)\s|docker[ \t]+login\b)|\b(?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*` + sepChar + `|\b[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)[ \t]`
+var innerKey = `(?i:[\w.-]*` + secretKeys + `\\*["']?\s*(?:=>|[:=]|%3[ad])|--?[\w-]*` + secretKeys + `[\s=]|(?:bearer|basic)\s|docker[ \t]+login\b)|\b(?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*` + sepChar + `|\b[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)[ \t]`
 
 // startKeyRE is one of innerKey's keys at the start of a text.
 var startKeyRE = regexp.MustCompile(`^(?:` + innerKey + `)`)
@@ -484,7 +515,7 @@ func cutTrailing(v string) int {
 
 // wordKeyRE is a key that names a secret and its separator, at the start
 // of the text: its secret word is group 1.
-var wordKeyRE = regexp.MustCompile(`(?i)^[\w.-]*(` + secretKeys + `)\\?["']?\s*(?:=>|[:=]|%3[ad])`)
+var wordKeyRE = regexp.MustCompile(`(?i)^[\w.-]*(` + secretKeys + `)\\*["']?\s*(?:=>|[:=]|%3[ad])`)
 
 // keyAt is where a value that ran into the key at v[k] is cut: at the
 // key's secret word (the "key" of x-api-key:), as the letters before it
@@ -731,42 +762,57 @@ func b608Spans(u, out string) (spans []span, ok bool) {
 		return nil, out == u
 	}
 	last := len(pieces) - 1
-	spans = make([]span, last)
-	var first, end piece
-	okFirst, okEnd := false, false
-	for _, v := range b608Variants(pieces[0], false, true) {
-		if strings.HasPrefix(u, v.s) {
-			first, okFirst = v, true
-			break
+	// The first and last pieces are tried longest first; a longer one
+	// can claim a byte a middle piece needs (the opening quote of
+	// token='\r\n, which b608String also wrote after the Mark), so the
+	// next is tried when the middle does not align. There are at most 2
+	// and 4 of them: the pass stays linear.
+	for _, first := range b608Variants(pieces[0], false, true) {
+		if !strings.HasPrefix(u, first.s) {
+			continue
+		}
+		for _, end := range b608Variants(pieces[last], true, false) {
+			if !strings.HasSuffix(u, end.s) || len(first.s)+len(end.s) > len(u) {
+				continue
+			}
+			if spans, ok := b608Middle(u, pieces, first, end); ok {
+				return spans, true
+			}
 		}
 	}
-	for _, v := range b608Variants(pieces[last], true, false) {
-		if strings.HasSuffix(u, v.s) && len(first.s)+len(v.s) <= len(u) {
-			end, okEnd = v, true
-			break
-		}
-	}
-	if !okFirst || !okEnd {
-		return nil, false
-	}
+	return nil, false
+}
+
+// b608Middle is b608Spans with its first and last pieces chosen.
+func b608Middle(u string, pieces []string, first, end piece) ([]span, bool) {
+	last := len(pieces) - 1
+	spans := make([]span, last)
 	spans[0].pre = first.trail
 	spans[last-1].post = end.lead
 	pos, limit := len(first.s), len(u)-len(end.s)
 	for i := 1; i < last; i++ {
-		at, best := -1, piece{}
-		for _, v := range b608Variants(pieces[i], true, true) {
-			k := strings.Index(u[pos:limit], v.s)
-			if k >= 0 && (at < 0 || k+len(v.s) < at+len(best.s)) {
-				at, best = k, v
-			}
-		}
-		if at < 0 {
+		// One forward search a piece, from where the last one ended: its
+		// core (the piece without the bytes b608String may have written
+		// at its ends) is found first; every variant holds the core, so
+		// none ends before it does. Its lead is then kept when u holds it
+		// just before the core (the longer, on a tie). A variant u does
+		// not hold is never searched for to the text's end, so the pass
+		// is linear in u (TestB608SpansIsLinear).
+		vs := b608Variants(pieces[i], true, true)
+		core := vs[len(vs)-1]
+		k := strings.Index(u[pos:limit], core.s)
+		if k < 0 {
 			return nil, false
 		}
-		spans[i-1].start, spans[i-1].end = pos, pos+at
-		spans[i-1].post = best.lead
-		spans[i].pre = best.trail
-		pos += at + len(best.s)
+		at := pos + k
+		lead := core.lead
+		if lead != "" && at-len(lead) >= pos && u[at-len(lead):at] == lead {
+			at, lead = at-len(lead), ""
+		}
+		spans[i-1].start, spans[i-1].end = pos, at
+		spans[i-1].post = lead
+		spans[i].pre = core.trail
+		pos = pos + k + len(core.s)
 	}
 	spans[last-1].start, spans[last-1].end = pos, limit
 	return spans, true
@@ -863,7 +909,7 @@ func extra(s string) string {
 // which may stand between a key and its separator. A text with none of them ("signal 0", "passed",
 // "max_tokens=8") is returned as b608d2518 left it, at the cost of this
 // one match.
-var extraHintRE = regexp.MustCompile(`(?i)` + secretKeys + `\\?["']?\s*(?:%2[27])?(?:=>|` + sepChar + `)` +
+var extraHintRE = regexp.MustCompile(`(?i)` + secretKeys + `\\*["']?\s*(?:%2[27])?(?:=>|` + sepChar + `)` +
 	`|` + secretEnvWords + `(?:_[a-z0-9]+)+[ \t]*` + sepChar +
 	`|_(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|keys?|credentials?|auth|sig|signature|sas|pass)\s` +
 	`|-` + `[\w-]*` + secretKeys + `(?:[\s=]|$)` +

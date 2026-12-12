@@ -361,10 +361,10 @@ func netUnlock(ctx context.Context, hostPID int, imagesDir string, log *logrus.E
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	t0 := time.Now()
-	out, err := exec.CommandContext(cctx, "nsenter", netUnlockArgs(hostPID, imagesDir)...).CombinedOutput() //nolint:gosec // fixed binary; args are a pid and a path built here
+	out, err := runBounded(exec.CommandContext(cctx, "nsenter", netUnlockArgs(hostPID, imagesDir)...)) //nolint:gosec // fixed binary; args are a pid and a path built here
 	if err != nil {
 		return fmt.Errorf("criu net-unlock: %w (output: %s; net-unlock.log tail: %s)", err,
-			strings.TrimSpace(string(out)), tailOfFile(filepath.Join(imagesDir, "net-unlock.log"), 6))
+			out.quote(), tailOfFile(filepath.Join(imagesDir, "net-unlock.log"), 6))
 	}
 	log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("group restore: network unlocked")
 	return nil
@@ -1048,7 +1048,7 @@ func (m *httpFabricMember) State(ctx context.Context) (fabricState, bool, error)
 	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return st, false, fmt.Errorf("state %s: %s: %s", m.Name(), resp.Status, strings.TrimSpace(string(b)))
+		return st, false, fmt.Errorf("state %s: %s: %s", m.Name(), resp.Status, quoteOutput(b))
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
 		return st, false, err
@@ -1070,7 +1070,7 @@ func (m *httpFabricMember) send(ctx context.Context, u string, body []byte) erro
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s: %s: %s", m.Name(), resp.Status, strings.TrimSpace(string(b)))
+		return fmt.Errorf("%s: %s: %s", m.Name(), resp.Status, quoteOutput(b))
 	}
 	return nil
 }
@@ -1338,7 +1338,7 @@ func postCheckpoint(ctx context.Context, client *http.Client, base string, req C
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, fmt.Errorf("%s: %s", resp.Status, quoteOutput(b))
 	}
 	var r CheckpointResult
 	if err := json.Unmarshal(b, &r); err != nil {

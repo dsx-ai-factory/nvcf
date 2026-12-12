@@ -293,9 +293,9 @@ func nsenterIptables(pid int, tool string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), iptablesStepTimeout)
 	defer cancel()
 	netns := "--net=" + hostProcBase() + "/" + strconv.Itoa(pid) + "/ns/net"
-	out, err := exec.CommandContext(ctx, "nsenter", append([]string{netns, "--", tool, "-w"}, args...)...).CombinedOutput() //nolint:gosec // fixed tool; addresses parsed as IPs
+	out, err := runBounded(exec.CommandContext(ctx, "nsenter", append([]string{netns, "--", tool, "-w"}, args...)...)) //nolint:gosec // fixed tool; addresses parsed as IPs
 	if err != nil {
-		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w (%s)", err, out.quote())
 	}
 	return nil
 }
@@ -305,9 +305,9 @@ func nsenterRun(pid int, argv ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), iptablesStepTimeout)
 	defer cancel()
 	netns := "--net=" + hostProcBase() + "/" + strconv.Itoa(pid) + "/ns/net"
-	out, err := exec.CommandContext(ctx, "nsenter", append([]string{netns, "--"}, argv...)...).CombinedOutput() //nolint:gosec // fixed commands; addresses parsed as IPs
+	out, err := runBounded(exec.CommandContext(ctx, "nsenter", append([]string{netns, "--"}, argv...)...)) //nolint:gosec // fixed commands; addresses parsed as IPs
 	if err != nil {
-		return fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w (%s)", err, out.quote())
 	}
 	return nil
 }

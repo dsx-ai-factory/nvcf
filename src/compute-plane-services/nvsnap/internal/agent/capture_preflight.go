@@ -689,7 +689,7 @@ func (a *Agent) fetchHostPreflight(ctx context.Context, pod *corev1.Pod, contain
 	defer func() { _ = resp.Body.Close() }()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, fmt.Errorf("%s: %s", resp.Status, quoteOutput(b))
 	}
 	var fs []PreflightFinding
 	if err := json.Unmarshal(b, &fs); err != nil {
