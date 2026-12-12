@@ -7,8 +7,9 @@ package agent
 // (#3975 round 17) is planted again, alone, in each channel a workload
 // writes: its log (both runs), its termination message, its pod's events
 // (allowlisted reasons included) and its probes. The failure paths that
-// read them run for real: the first failed run under the library, the
-// failed start that marks its configuration and replaces the pod, and the
+// read them run for real: the first failed run under the library, a
+// failed capture's and a failed restore's evidence of the pod, the failed
+// start that marks its configuration and replaces the pod, and the
 // kubelet's kill. No sink (the agent's log, the group record, the events
 // the agent records, its spans) may hold the secret; each must hold what
 // nvsnap derives instead (a catalogue signature, the event's reason, the
@@ -17,10 +18,13 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -225,9 +229,25 @@ func TestTenantText_ReachesNoSink(t *testing.T) {
 					first := pod.DeepCopy()
 					first.Status.ContainerStatuses[0].RestartCount = 1
 					c.logFirstFailedRun(ctx, first)
+					// The same pod's evidence as a failed capture and a failed
+					// restore keep it, before the failed start replaces it.
+					log := logrus.NewEntry(a.log)
+					capture := map[string]string{"state": criuGroupStateCapturing}
+					c.captureFailed(ctx, capture, []*corev1.Pod{pod}, errors.New("criu dump: exit status 1"), log)
+					restore := a.podEvidence(ctx, pod.Namespace, pod.Name, pod.UID, log)
 					c.considerFallback(ctx, pod)
 					sinks := tenantSinks{log: &buf, rec: fr, spans: rec}.dump(t, a, planted)
 					sinks["spans"] = spanText(rec.Ended()[before:])
+					sinks["capture evidence"] = capture[groupCaptureEvidenceKey]
+					sinks["capture reason"] = capture["reason"]
+					sinks["restore evidence"] = restore.String()
+					for _, ev := range []string{"capture evidence", "restore evidence"} {
+						for _, w := range ch.want {
+							if !strings.Contains(sinks[ev], w) {
+								t.Errorf("the %s lacks %q, what nvsnap derives from the %s: %s", ev, w, ch.name, sinks[ev])
+							}
+						}
+					}
 					if !strings.Contains(sinks["group record"], groupGPUShareEvidenceKey) || !strings.Contains(sinks["agent log"], "first failed run") {
 						t.Fatalf("the failure paths did not run:\nrecord: %s\nlog: %s", sinks["group record"], sinks["agent log"])
 					}
@@ -266,4 +286,55 @@ func spanText(spans []sdktrace.ReadOnlySpan) string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// A failed start whose failed run is the container's current one (the
+// kubelet has not restarted it): the evidence and the agent's log scan
+// the current run's log, not the previous one's, and neither keeps its
+// text.
+func TestTenantText_CurrentRunReachesNoSink(t *testing.T) {
+	secret := fakeSecret("hf_", "currentrunsecretcurrent0042")
+	a, cs := fallbackAgent(t)
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+		ExitCode: 1, Reason: "Error", ContainerID: "containerd://c2"}}
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	var (
+		mu                    sync.Mutex // the evidence reads in parallel
+		current, previousRead int
+	)
+	a.kubeClient = plantedLogs{Interface: cs, body: "HF_TOKEN=" + secret + "\n" + oomLine + "\n", previous: "previous run: Segmentation fault\n",
+		failAfter: func(o *corev1.PodLogOptions) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if o.Previous {
+				previousRead++
+			} else {
+				current++
+			}
+			return nil
+		}}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
+	e, raw := recordEvidence(t, a)
+	if len(e.LogScans) == 0 || e.LogScans[0].Pointer.Run != runCurrent || !strings.Contains(formatSignatures(e.LogScans[0].Signatures), "cuda.oom") ||
+		strings.Contains(formatSignatures(e.LogScans[0].Signatures), "proc.segfault") {
+		t.Errorf("evidence scans %+v, want the current run's", e.LogScans)
+	}
+	if !strings.Contains(buf.String(), "logRun=current") || strings.Contains(buf.String(), "proc.segfault") {
+		t.Errorf("the agent log does not name the current run's scan:\n%s", buf.String())
+	}
+	if previousRead != 0 || current == 0 {
+		t.Errorf("%d previous and %d current log reads, want the current run's only", previousRead, current)
+	}
+	for sink, text := range map[string]string{"group record": raw, "agent log": buf.String()} {
+		if strings.Contains(text, secret) || strings.Contains(text, "HF_TOKEN") {
+			t.Errorf("%s keeps the current run's log text", sink)
+		}
+	}
 }

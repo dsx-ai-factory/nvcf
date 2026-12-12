@@ -584,7 +584,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 		return
 	}
 	if without {
-		cleared, err := c.clearGPUShareFailed(ctx, key, bundle, failure)
+		cleared, err := c.clearGPUShareFailed(ctx, key, bundle, failure, c.a.gpushareFailureEvidence(ctx, pod, log))
 		switch {
 		case err != nil:
 			retryLater()
@@ -594,7 +594,11 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 		}
 		return
 	}
-	evidence := c.a.gpushareFailureEvidence(ctx, pod, log)
+	// The evidence, and the agent's own scan of the log below, are read
+	// within one failureEvidenceBudget: the pod is replaced only after.
+	ectx, ecancel := context.WithTimeout(ctx, failureEvidenceBudget)
+	defer ecancel()
+	evidence := c.a.gpushareFailureEvidence(ectx, pod, log)
 	marked, err := c.markGPUShareFailed(ctx, key, bundle, failure, evidence, pod, ordinal)
 	if err != nil {
 		retryLater()
@@ -617,17 +621,16 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	// Its logs go with it: where the failed run's was and what it showed,
 	// into the agent's.
 	// Read whole, or as much as gpushareFirstLogTries reads, a delay
-	// apart, get within one evidence budget: the pod, and its log, are
-	// gone next, and the pod informer's handler waits.
-	ectx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
+	// apart, get within the same budget: the pod, and its log, are gone
+	// next, and the pod informer's handler waits. None is tried once the
+	// evidence spent it.
 	var reads runLogReads
-	for try := 1; !c.a.logFailedRunSignatures(ectx, pod, gpuContainer(pod), log, "gpushare: the failed run's log, before the pod is replaced", &reads, try >= gpushareFirstLogTries); try++ {
+	for try := 1; ectx.Err() == nil && !c.a.logFailedRunSignatures(ectx, pod, gpuContainer(pod), log, "gpushare: the failed run's log, before the pod is replaced", &reads, try >= gpushareFirstLogTries); try++ {
 		select {
 		case <-ectx.Done():
 		case <-time.After(gpushareFirstLogDelay):
 		}
 	}
-	cancel()
 	if err := c.a.deletePodRetrying(ctx, pod.Namespace, pod.Name, pod.UID); err != nil {
 		log.WithError(err).Warn("gpushare: cannot delete the pod; its replacement will be admitted without the library")
 	}
@@ -719,8 +722,9 @@ func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle, 
 }
 
 // clearGPUShareFailed clears the mark of bundle on the group record of key
-// (its instance's through an alias).
-func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle, failure string) (bool, error) {
+// (its instance's through an alias), keeping the failed pod's evidence
+// (gpushare_evidence.go) beside the one the mark kept.
+func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle, failure string, evidence redact.Record) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	target := key
 	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
@@ -736,6 +740,9 @@ func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle,
 	cleared := false
 	err = c.updateGroupRecord(ctx, target, func(d map[string]string) bool {
 		cleared = clearGPUShare(d, bundle, failure)
+		if cleared {
+			putEvidence(d, groupFallbackEvidenceKey, evidence)
+		}
 		return cleared
 	})
 	if apierrors.IsNotFound(err) {
@@ -1675,7 +1682,7 @@ type firstRunRead struct {
 // read is bounded by the evidence budget, so a stalled API server cannot
 // hold the pod informer's handler.
 func (r *firstRunRead) gone(ctx context.Context, a *Agent) bool {
-	ctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
+	ctx, cancel := context.WithTimeout(ctx, failureEvidenceBudget)
 	defer cancel()
 	was, _ := containerRestartCount(r.pod, r.container)
 	now, ok := a.liveRestartCount(ctx, r.pod, r.container)

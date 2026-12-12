@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -108,6 +109,29 @@ func assertNoSecret(t *testing.T, sink, out string, markers ...string) {
 	for _, m := range markers {
 		if !strings.Contains(out, m) {
 			t.Errorf("%s: %s never reached this sink (path did not run, or the source is no longer read)", sink, m)
+		}
+	}
+	for _, s := range plantedSecrets() {
+		if strings.Contains(out, s.marker) {
+			t.Errorf("%s leaks the %s (%s)", sink, s.name, s.marker)
+		}
+	}
+	if strings.Contains(out, probeToken) {
+		t.Errorf("%s leaks the probe URL's token", sink)
+	}
+}
+
+// assertNoTenantText fails when out, a sink the workload's text reaches
+// no more (tenant_text.go), is empty (its path did not run) or holds any
+// of markers, a planted secret or the probe URL's token.
+func assertNoTenantText(t *testing.T, sink, out string, markers ...string) {
+	t.Helper()
+	if out == "" {
+		t.Errorf("%s: empty (its path did not run)", sink)
+	}
+	for _, m := range markers {
+		if strings.Contains(out, m) {
+			t.Errorf("%s keeps tenant text (%s)", sink, m)
 		}
 	}
 	for _, s := range plantedSecrets() {
@@ -266,6 +290,73 @@ func TestRedactSinks_AgentLogFieldsAndErrors(t *testing.T) {
 		a.log.WithField("url", planted(markCaller, s)).WithError(errors.New(planted(markEvent, s))).Warn("fetch failed: " + planted(markTermination, s))
 		a.log.WithFields(logrus.Fields{"tails": []string{planted(markLog, s)}, "body": []byte(planted(markLog, s))}).Info("tails")
 		assertNoSecret(t, "agent log", buf.String(), markCaller, markEvent, markTermination, markLog)
+	})
+}
+
+// #3982: a failed capture keeps its members' evidence (captureEvidence)
+// and its error (reason) on the record. The error can name a signed URL;
+// the evidence holds none of the workload's text: its log, termination
+// message and probe path keep their signatures and shapes only.
+func TestRedactSinks_CaptureEvidence(t *testing.T) {
+	eachSecret(t, func(t *testing.T, s plantedSecret) {
+		a, buf, rec := sinkAgent(t, planted(markLog, s))
+		c := &criuAutoRestorer{a: a}
+		ctx := context.Background()
+		pod := withLibrary(crashing(enginePod(0), 2, 137))
+		pod.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = planted(markTermination, s)
+		pod.Spec.Containers[0].ReadinessProbe = &corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health?token=" + probeToken, Port: intstr.FromInt32(8000)}},
+		}
+		if _, err := a.kubeClient.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		data := map[string]string{}
+		c.captureFailed(ctx, data, []*corev1.Pod{pod}, errors.New("upload failed: "+planted(markCaller, s)), logrus.NewEntry(a.log))
+		assertNoSecret(t, "capture reason", data["reason"], markCaller)
+		assertNoTenantText(t, "capture evidence", data[groupCaptureEvidenceKey], markTermination, markLog)
+		assertNoSecret(t, "agent log", buf.String(), markCaller)
+		if e := recorded(rec); e != "" {
+			t.Errorf("a failed capture recorded an event (this test must then check it): %s", e)
+		}
+	})
+}
+
+// #3982: a failed group restore writes its error (reason) and its pods'
+// evidence (restoreEvidence) on the instance's record, through failGroup,
+// the production call site; the record is read back from the ConfigMap.
+func TestRedactSinks_RestoreFailureRecord(t *testing.T) {
+	eachSecret(t, func(t *testing.T, s plantedSecret) {
+		c, kc, _ := groupFixture(t)
+		leader := failedMembers(t, kc)
+		c.a.kubeClient = plantedLogs{Interface: kc, body: planted(markLog, s)}
+		var buf bytes.Buffer
+		c.a.log = sinkLogger(&buf)
+		rec := k8sevents.NewFakeRecorder(64)
+		c.a.events = rec
+		c.failGroup(context.Background(), leader, "k1", true, errors.New("criu restore: fetch "+planted(markCaller, s)), logrus.NewEntry(c.a.log))
+		cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A verified capture keeps its state; the failure goes to its last
+		// restore failure.
+		assertNoSecret(t, "restore failure", cm.Data[groupLastRestoreFailureKey], markCaller)
+		assertNoTenantText(t, "restore evidence", cm.Data[groupRestoreEvidenceKey], markLog)
+		// Every ConfigMap the failure wrote, in any namespace.
+		list, err := kc.CoreV1().ConfigMaps("").List(context.Background(), metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all strings.Builder
+		for _, m := range list.Items {
+			for k, v := range m.Data {
+				all.WriteString(m.Namespace + "/" + m.Name + "/" + k + "=" + v + "\n")
+			}
+		}
+		assertNoSecret(t, "every ConfigMap", all.String(), markCaller)
+		assertNoTenantText(t, "every ConfigMap", all.String(), markLog)
+		assertNoSecret(t, "agent log", buf.String(), markCaller)
+		assertNoSecret(t, "events", recorded(rec), markCaller)
 	})
 }
 
@@ -516,6 +607,57 @@ func TestFailedRunLogIsThePodsOwn(t *testing.T) {
 	}
 }
 
+// #3982 P2: a failed pod's evidence on the record held its healthy
+// replacement's log once the pod was replaced under the same name. Its
+// logs are scanned only while the pod is the same pod (its UID): the
+// record keeps why the scan is missing instead.
+func TestFailureEvidenceIsThePodsOwn(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		t.Run(map[bool]string{false: "replaced before collection", true: "replaced during the read"}[during], func(t *testing.T) {
+			a, cs := fallbackAgent(t)
+			replacement := oomLine // its signature, cuda.oom, must not reach the failed pod's evidence
+			// During: the pod is replaced once a log read has started, so a
+			// check moved before the read would let the read pass.
+			read := false
+			a.kubeClient = plantedLogs{Interface: cs, body: replacement + "\n", onRead: func() { read = true }}
+			var buf bytes.Buffer
+			a.log = sinkLogger(&buf)
+			ctx := context.Background()
+			now := time.Now()
+			pod := withLibrary(crashing(enginePod(0), 2, 137))
+			term := pod.Status.ContainerStatuses[0].LastTerminationState.Terminated
+			term.StartedAt, term.FinishedAt = metav1.NewTime(now.Add(-time.Minute)), metav1.NewTime(now)
+			pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+			if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			newer := pod.DeepCopy()
+			newer.UID = "uid-replacement"
+			gets := 0
+			cs.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if gets++; during && !read {
+					return true, pod.DeepCopy(), nil
+				}
+				return true, newer.DeepCopy(), nil
+			})
+			(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
+			if during && !read {
+				t.Fatal("no log was read: this case does not replace the pod during a read")
+			}
+			records := allRecords(t, a)
+			if !strings.Contains(records, groupGPUShareEvidenceKey) {
+				t.Fatalf("no evidence on the record:\n%s", records)
+			}
+			if strings.Contains(records, "cuda.oom") || strings.Contains(buf.String(), "cuda.oom") {
+				t.Errorf("the replacement's log was taken for the failed pod's:\nrecords: %s\nlog: %s", records, buf.String())
+			}
+			if !strings.Contains(records, "replaced") {
+				t.Errorf("the record does not say why the log scan is missing:\n%s", records)
+			}
+		})
+	}
+}
+
 // An informational status before an error does not let the error's body
 // pass unredacted.
 func TestRedactSinks_HTTPErrorAfterInformational(t *testing.T) {
@@ -740,6 +882,7 @@ func TestFirstFailedRunLogGivesUpOnceItsLogIsGone(t *testing.T) {
 // and an unknown count is not gone.
 func TestFirstRunReadGoneIsBounded(t *testing.T) {
 	a, cs := fallbackAgent(t)
+	withBudget(t, 200*time.Millisecond)
 	pod := withLibrary(crashing(enginePod(0), 1, 1))
 	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -748,15 +891,15 @@ func TestFirstRunReadGoneIsBounded(t *testing.T) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(3 * gpushareEvidenceTimeout):
+		case <-time.After(30 * failureEvidenceBudget):
 			return errors.New("stalled read answered late")
 		}
 	}}
 	r := &firstRunRead{pod: pod, container: "engine"}
 	start := time.Now()
 	gone := r.gone(context.Background(), a)
-	if took := time.Since(start); gone || took > gpushareEvidenceTimeout+2*time.Second {
-		t.Errorf("gone %v after %s; want false within %s", gone, took, gpushareEvidenceTimeout)
+	if took := time.Since(start); gone || took > failureEvidenceBudget+2*time.Second {
+		t.Errorf("gone %v after %s; want false within %s", gone, took, failureEvidenceBudget)
 	}
 }
 
@@ -988,10 +1131,12 @@ func TestFailedRunLogBeforeReplaceTriesAreBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
-	if len(at) != gpushareFirstLogTries {
-		t.Fatalf("read the log %d times, want %d:\n%s", len(at), gpushareFirstLogTries, buf.String())
+	// The record's evidence reads it first (recordLogScan, its own tries),
+	// then the agent's own scan.
+	if len(at) != 2*gpushareFirstLogTries {
+		t.Fatalf("read the log %d times, want %d:\n%s", len(at), 2*gpushareFirstLogTries, buf.String())
 	}
-	for i := 1; i < len(at); i++ {
+	for i := gpushareFirstLogTries + 1; i < len(at); i++ {
 		if d := at[i].Sub(at[i-1]); d < gpushareFirstLogDelay {
 			t.Errorf("read %d came %s after the one before; want at least %s", i+1, d, gpushareFirstLogDelay)
 		}
@@ -1009,24 +1154,19 @@ func TestFailedRunLogBeforeReplaceTriesAreBounded(t *testing.T) {
 
 // All the reads of a failed run's log before its pod is replaced share one
 // evidence budget: a stalled log endpoint holds the pod informer's handler
-// for gpushareEvidenceTimeout, not that once per try, and no read is
-// tried once it is spent.
+// for failureEvidenceBudget, not that once per try, and the agent's own
+// reads are not tried once the record's evidence spent it.
 func TestFailedRunLogBeforeReplaceSharesOneBudget(t *testing.T) {
 	a, cs := fallbackAgent(t)
-	reads, late := 0, 0
+	reads := 0
 	a.kubeClient = plantedLogs{Interface: cs,
 		read: func(ctx context.Context, _, _ string, _ *corev1.PodLogOptions) ([]byte, error) {
 			reads++
 			<-ctx.Done()
 			return nil, ctx.Err()
-		},
-		get: func(ctx context.Context) error {
-			if ctx.Err() != nil {
-				late++
-			}
-			return ctx.Err()
 		}}
-	a.log = sinkLogger(&bytes.Buffer{})
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
 	ctx := context.Background()
 	pod := withLibrary(crashing(enginePod(0), 2, 137))
 	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
@@ -1035,11 +1175,12 @@ func TestFailedRunLogBeforeReplaceSharesOneBudget(t *testing.T) {
 	}
 	start := time.Now()
 	(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
-	if took := time.Since(start); took > gpushareEvidenceTimeout+2*time.Second {
-		t.Errorf("considerFallback held the handler %s; want at most about %s", took, gpushareEvidenceTimeout)
+	if took := time.Since(start); took > failureEvidenceBudget+2*time.Second {
+		t.Errorf("considerFallback held the handler %s; want at most about %s", took, failureEvidenceBudget)
 	}
-	if reads != 1 || late != 0 {
-		t.Errorf("read the log %d times, the pod %d times after the budget was spent; want 1 and 0", reads, late)
+	if n := strings.Count(buf.String(), "the failed run's log, before the pod is replaced") +
+		strings.Count(buf.String(), "cannot read the failed run's log"); reads != 1 || n != 0 {
+		t.Errorf("read the log %d times, the agent's own scan logged %d times; want 1 and 0:\n%s", reads, n, buf.String())
 	}
 	if _, err := cs.CoreV1().Pods("fn").Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
 		t.Errorf("the pod was not replaced after its log reads ran out of budget")

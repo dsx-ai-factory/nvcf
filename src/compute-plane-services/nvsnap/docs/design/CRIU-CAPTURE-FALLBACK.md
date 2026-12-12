@@ -176,8 +176,22 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    termination (reason, exit code, the failure signatures of the container's termination message, and for a SIGKILL
    that was not an OOM kill the kubelet's account from the pod's events, such as a failed liveness probe), creating
    the record if needed. A usable record (a complete CRIU capture) is left alone. The mark keeps `gpushareEvidence`
-   too: the last termination with its times, the shapes of the container's probes and its grace period, and the
-   pod's last 20 events, within 16 KiB (`gpushare_evidence.go`);
+   too, within 16 KiB (`gpushare_evidence.go`): the last termination with its times, the shapes of the container's
+   probes and its grace period, the pod's last 20 events (Kyverno `PolicyViolation` events are left out first and
+   only counted, in `policyEventsDropped`, so they cannot push out the kubelet's and the scheduler's), and
+   `logScans`: of at most 3 containers (the lead's GPU container always, failed or not, then containers that failed,
+   then other pods' GPU containers), where the failed run's log is (namespace, pod, UID, container, restart count,
+   run) and the failure signatures it shows, never a line of it. The current run is read when it has terminated with
+   a failure, else the previous run, or the current one when the previous run's read gave no lines, and each scan's
+   `run` says which: a `previous` scan of a container that did not fail, or a `current` scan of one running again, is not the
+   failure. A container that restarted during the read has its scan marked `unverified`. A read cut short (a reset
+   stream) or failed is read again, within the budget, up to 3 reads; short of a whole read, the one with the most
+   lines is kept. A read that fails leaves its
+   `error`, an events read that fails leaves `eventsError`, and the record is written anyway. All the reads (events
+   and logs, in parallel, and the agent's own log scan in step 2) share one 5 s budget, so a hung read delays the
+   pod's replacement by 5 s at most. When the evidence is still too large, the oldest events go first, then the
+   probes, then the log scans, the GPU container's last. Captures and restores that fail keep the same evidence of
+   their instance (`captureEvidence`, `restoreEvidence`; see the runbook's "Failure evidence on the record");
 2. before it deletes the pod, logs in its own log where the failed run's log is (namespace, pod, UID, container,
    restart count, run) and the failure signatures it shows (`logFailedRunSignatures`; the run is chosen by
    `failedRunLog` and read by `scanFailedRun`, `gpushare_evidence.go`); and, at the first failure under the library,
@@ -195,6 +209,8 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
 - A workload that fails for its own reason is also marked. When a pod of a marked configuration, admitted without the
   library, fails twice the same way, the mark is cleared and the next pod gets the library again. This also undoes a
   wrong mark from an agent restarted between a pod's Ready and two crashes ("not seen Ready" is the agent's memory).
+  The record then also keeps that pod's evidence as `fallbackEvidence` (same shape and bounds as `gpushareEvidence`),
+  beside the mark's.
 - The mark is per bundle version: a new agent version gives the library one more try.
 - `criuGroupRecaptures` treats `gpushare-failed` like `failed`: no CRIU capture under the same bundle.
 

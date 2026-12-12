@@ -1122,8 +1122,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	results, stopped, err := c.checkpointInstance(cctx, ranks, companions, companionContainers, log)
 	data := record.Data
 	if err != nil {
-		log.WithError(err).Error("CRIU group capture failed; this configuration starts fresh")
-		data["state"], data["reason"] = criuGroupStateFailed, recordText(err.Error())
+		c.captureFailed(context.WithoutCancel(ctx), data, members, err, log)
 	} else {
 		// The dump stopped the instance for good. Its replacements restore
 		// from the capture, which verifies it: until then, only they may.
@@ -1175,6 +1174,15 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		go c.a.spreadSmallCheckpoints(context.WithoutCancel(ctx), results, nodes, log)
 	}, log)
 	return false
+}
+
+// captureFailed records on a capture's record data that the capture of
+// members (the leader first) failed with err, with their evidence
+// (gpushare_evidence.go): the capture leaves them stopped or replaced.
+func (c *criuAutoRestorer) captureFailed(ctx context.Context, data map[string]string, members []*corev1.Pod, err error, log *logrus.Entry) {
+	log.WithError(err).Error("CRIU group capture failed; this configuration starts fresh")
+	data["state"], data["reason"] = criuGroupStateFailed, recordText(err.Error())
+	putEvidence(data, groupCaptureEvidenceKey, c.a.podsFailureEvidence(ctx, members, log))
 }
 
 // commitCapture writes data, a capture's outcome, over group record key,
@@ -2597,15 +2605,21 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	if !mayRecord {
 		log.WithError(rerr).WithField("reason", why).Warn("CRIU group restore: not recording the failure on a group record the pod may not act under")
 	}
+	// What the failure leaves on the record outlives the pods, deleted
+	// below, their namespace and this agent's log (gpushare_evidence.go).
+	var evidence redact.Record
+	if mayRecord {
+		evidence = c.a.podsFailureEvidence(ctx, append([]*corev1.Pod{leader}, members...), log)
+	}
 	switch fault := onFaultyGPU(cause); {
 	case restoreFailed && fault != nil:
 		log.WithError(cause).Warn("CRIU group restore failed on a faulty GPU; it is not counted against the capture, and its pods are deleted so their replacements restore again")
 		if !mayRecord {
 			break
 		}
-		if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		if err := c.updateGroupRecord(ctx, key, withRestoreEvidence(evidence, func(d map[string]string) bool {
 			return recordGPUFault(d, leaderID, fault)
-		}); err != nil && !apierrors.IsNotFound(err) {
+		})); err != nil && !apierrors.IsNotFound(err) {
 			log.WithError(err).Warn("CRIU group restore: cannot update the group record")
 		}
 	case !restoreFailed:
@@ -2613,12 +2627,12 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 		if !mayRecord {
 			break
 		}
-		if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		if err := c.updateGroupRecord(ctx, key, withRestoreEvidence(evidence, func(d map[string]string) bool {
 			return recordFailure(d, leaderID, false, cause)
-		}); err != nil && !apierrors.IsNotFound(err) {
+		})); err != nil && !apierrors.IsNotFound(err) {
 			log.WithError(err).Warn("CRIU group restore: cannot update the group record")
 		}
-	case !mayRecord || c.failedRestoreBlocks(ctx, key, leaderID, cause, log):
+	case !mayRecord || c.failedRestoreBlocks(ctx, key, leaderID, cause, evidence, log):
 		// Without a record it may act under, a failed restore blocks the
 		// pods' own checkpoints, as when the record cannot be read.
 		log.WithError(cause).Error("CRIU group restore failed; blocking its checkpoints and deleting its pods so their replacements start fresh")
@@ -2649,22 +2663,23 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 }
 
 // failedRestoreBlocks records on group record key that a restore of
-// checkpoint id ran and failed, and reports whether its checkpoints are to
+// checkpoint id ran and failed, with its evidence (none: "", any earlier
+// one kept), and reports whether its checkpoints are to
 // be blocked: always but for a verified capture of this record that has
 // failures to spare. When the record cannot be read or updated, they are.
-func (c *criuAutoRestorer) failedRestoreBlocks(ctx context.Context, key, id string, cause error, log *logrus.Entry) bool {
+func (c *criuAutoRestorer) failedRestoreBlocks(ctx context.Context, key, id string, cause error, evidence redact.Record, log *logrus.Entry) bool {
 	if key == "" {
 		return true
 	}
 	blocked := true
-	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+	err := c.updateGroupRecord(ctx, key, withRestoreEvidence(evidence, func(d map[string]string) bool {
 		blocked = true
 		if !recordFailure(d, id, true, cause) {
 			return false
 		}
 		blocked = d["state"] == criuGroupStateRestoreFailed
 		return true
-	})
+	}))
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.WithError(err).Warn("CRIU restore: cannot update the group record")

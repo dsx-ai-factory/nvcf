@@ -329,6 +329,9 @@ func (e ourError) String() string               { return e.t.String() }
 func (e ourError) Empty() bool                  { return e.t.Empty() }
 func (e ourError) MarshalJSON() ([]byte, error) { return e.t.MarshalJSON() }
 
+// UnmarshalJSON reads a record's error back, redacting it again.
+func (e *ourError) UnmarshalJSON(b []byte) error { return e.t.UnmarshalJSON(b) }
+
 // logPointer is where a human reads a run's log: kubectl logs -n
 // Namespace Pod -c Container [--previous], while the pod is UID.
 type logPointer struct {
