@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -588,7 +589,14 @@ func seedStaged(before seedSource, from, to, marker, manifest string, exact bool
 		done()
 		return "cannot write the journal: " + err.Error()
 	}
-	if err := j.run(to, exact); err != nil {
+	if made, err := j.run(to, exact); err != nil {
+		if made == 0 {
+			// No step was made: nothing to undo. The copy, the aside
+			// and the journal (in the aside) go; the destination is as
+			// it was.
+			done()
+			return "cannot move the copy into place: " + err.Error()
+		}
 		if uerr := j.undo(to); uerr != nil {
 			// The journal stays, and with it everything set aside: the
 			// next seed undoes the move before anything is removed.
@@ -721,11 +729,93 @@ func openBeneath(root string) (*beneath, error) {
 
 func (b *beneath) close() { _ = unix.Close(b.fd) }
 
-// open opens rel under the root (flags as open(2)).
+// openat2 is unix.Openat2; tests make it fail as a kernel or seccomp
+// profile without it does.
+var openat2 = unix.Openat2
+
+// openat2Missing: openat2 failed with ENOSYS or EPERM once.
+var openat2Missing atomic.Bool
+
+// open opens rel under the root (flags as open(2)). Where openat2 is
+// missing (ENOSYS: a kernel before 5.6) or denied (ENOSYS or EPERM: a
+// seccomp profile), found once per process, rel is walked instead.
 func (b *beneath) open(rel string, flags int) (int, error) {
-	fd, err := unix.Openat2(b.fd, rel, &unix.OpenHow{Flags: uint64(flags | unix.O_CLOEXEC), Resolve: beneathResolve})
+	if !openat2Missing.Load() {
+		fd, err := openat2(b.fd, rel, &unix.OpenHow{Flags: uint64(flags | unix.O_CLOEXEC), Resolve: beneathResolve})
+		if err == nil {
+			return fd, nil
+		}
+		if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EPERM) {
+			return -1, &fs.PathError{Op: "openat2", Path: rel, Err: err}
+		}
+		openat2Missing.Store(true)
+	}
+	fd, err := b.walk(rel, flags)
 	if err != nil {
-		return -1, &fs.PathError{Op: "openat2", Path: rel, Err: err}
+		return -1, &fs.PathError{Op: "openat", Path: rel, Err: err}
+	}
+	return fd, nil
+}
+
+// walk opens rel one component at a time from the root, each directory
+// with openat O_NOFOLLOW, as openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS
+// resolves it: a link anywhere on the way, the last component included,
+// is refused with ELOOP, and ".." with EXDEV (journal paths are clean
+// and have none).
+func (b *beneath) walk(rel string, flags int) (int, error) {
+	if rel == "." {
+		// The root itself: a directory (openBeneath), never a link.
+		return unix.Openat(b.fd, ".", flags|unix.O_CLOEXEC, 0)
+	}
+	parts := strings.Split(rel, "/")
+	dir := b.fd
+	defer func() {
+		if dir != b.fd {
+			_ = unix.Close(dir)
+		}
+	}()
+	for i, c := range parts {
+		if c == "" || c == "." || c == ".." {
+			return -1, unix.EXDEV
+		}
+		if i == len(parts)-1 {
+			return noLinkAt(dir, c, flags)
+		}
+		next, err := noLinkAt(dir, c, unix.O_PATH|unix.O_DIRECTORY)
+		if err != nil {
+			return -1, err
+		}
+		if dir != b.fd {
+			_ = unix.Close(dir)
+		}
+		dir = next
+	}
+	return -1, unix.EINVAL // not reached: rel has a last component
+}
+
+// noLinkAt opens name in dir without following it: a link is ELOOP,
+// whatever the flags (O_PATH|O_NOFOLLOW would open the link itself,
+// O_DIRECTORY|O_NOFOLLOW would say ENOTDIR).
+func noLinkAt(dir int, name string, flags int) (int, error) {
+	isLink := func() bool {
+		var st unix.Stat_t
+		return unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK
+	}
+	fd, err := unix.Openat(dir, name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if (errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)) && isLink() {
+			return -1, unix.ELOOP
+		}
+		return -1, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		_ = unix.Close(fd)
+		return -1, unix.ELOOP
 	}
 	return fd, nil
 }
@@ -824,35 +914,39 @@ func (b *beneath) setOwnerMode(rel string, uid, gid int, mode uint32, setMode, e
 }
 
 // run makes the steps in order, every path resolved under root without
-// following a link (beneath).
-func (j *seedJournal) run(root string, exact bool) error {
+// following a link (beneath), and returns how many it made: a change
+// counts once it is tried (it may be part made), a rename once it is
+// made.
+func (j *seedJournal) run(root string, exact bool) (made int, err error) {
 	b, err := openBeneath(root)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer b.close()
 	for _, s := range j.Steps {
 		if s.Meta != nil {
 			st, err := b.lstat(s.Src)
 			if err != nil {
-				return err
+				return made, err
 			}
+			made++
 			if err := b.setOwnerMode(s.To, int(st.Uid), int(st.Gid), st.Mode, exact, exact); err != nil && exact {
-				return err
+				return made, err
 			}
 			continue
 		}
 		if err := beforeSeedRename(filepath.Join(root, s.From), filepath.Join(root, s.To)); err != nil {
-			return err
+			return made, err
 		}
 		if err := b.mkdirAll(filepath.Dir(s.To), 0o700); err != nil {
-			return err
+			return made, err
 		}
 		if err := b.rename(s.From, s.To); err != nil {
-			return err
+			return made, err
 		}
+		made++
 	}
-	return nil
+	return made, nil
 }
 
 // check refuses a journal any of whose steps would be resolved through a

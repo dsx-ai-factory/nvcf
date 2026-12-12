@@ -30,9 +30,13 @@ go_test(
         "seed_crash_test.go",
         "seed_kill_test.go",
         "seed_move_test.go",
+        "seed_openat2_test.go",
         "seed_whole_test.go",
         "v1_netrc_repro_test.go",
     ],
     embed = [":nvsnap-helper_lib"],
-    deps = ["//src/compute-plane-services/nvsnap/internal/modelcache"],
+    deps = [
+        "//src/compute-plane-services/nvsnap/internal/modelcache",
+        "@org_golang_x_sys//unix",
+    ],
 )
