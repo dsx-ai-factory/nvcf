@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -632,5 +634,230 @@ func TestBeginAttempt_FullRecordRetryRelistsPods(t *testing.T) {
 	}
 	if err != nil || !ok {
 		t.Errorf("beginAttempt = %v, %v; want registered", ok, err)
+	}
+}
+
+// publishFixture is a kube-discovery group restore whose restore succeeds,
+// with every route Create and every pod patch counted. supersede runs on
+// the route Create (create) or restored-mark patch (mark) numbered at,
+// from 1, before that write goes through: another restore of the instance
+// starts then (the reviewer's pass-16 scenario).
+type publishFixture struct {
+	c       *criuAutoRestorer
+	kc      *k8sfake.Clientset
+	leader  *corev1.Pod
+	creates []string
+	marks   []string
+	deletes map[string]int
+}
+
+func newPublishFixture(t *testing.T, onCreate, onMark func(n int)) *publishFixture {
+	t.Helper()
+	c, kc, leader, dyn := kubeGroupRestoreFixture(t)
+	f := &publishFixture{c: c, kc: kc, leader: leader, deletes: map[string]int{}}
+	dyn.PrependReactor("create", "dynamoworkermetadatas", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		f.creates = append(f.creates, act.(k8stesting.CreateAction).GetObject().(metav1.Object).GetName())
+		if onCreate != nil {
+			onCreate(len(f.creates))
+		}
+		return false, nil, nil
+	})
+	kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if p := act.(k8stesting.PatchAction); strings.Contains(string(p.GetPatch()), webhook.CRIURestoredAnnotation) {
+			f.marks = append(f.marks, p.GetName())
+			if onMark != nil {
+				onMark(len(f.marks))
+			}
+		}
+		return false, nil, nil
+	})
+	kc.PrependReactor("delete", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		f.deletes[act.(k8stesting.DeleteAction).GetName()]++
+		return false, nil, nil
+	})
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		return &GroupRestoreResult{}, nil
+	}
+	return f
+}
+
+// supersede starts another restore of f's instance, driven by a new
+// leader: f's own leader is no longer its driver.
+func (f *publishFixture) supersede(t *testing.T) *corev1.Pod {
+	t.Helper()
+	b := f.leader.DeepCopy()
+	b.Name, b.UID, b.ResourceVersion = "kimi-0b", "b-kimi-0", ""
+	// Through the tracker: this runs inside the client's reactors.
+	if err := f.kc.Tracker().Add(b); err != nil {
+		t.Error(err)
+	}
+	startAttempt(t, f.kc, b)
+	return b
+}
+
+func (f *publishFixture) run(t *testing.T) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	f.c.restoreGroup(ctx, f.leader, "k1", 2)
+}
+
+// routesLeft lists the DynamoWorkerMetadata objects in the restore's
+// namespace.
+func (f *publishFixture) routesLeft(t *testing.T) []string {
+	t.Helper()
+	l, err := f.c.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("fn").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]string, 0, len(l.Items))
+	for _, o := range l.Items {
+		out = append(out, o.GetName())
+	}
+	return out
+}
+
+// The fixture publishes more than one route and marks both ranks when
+// nothing supersedes it: the tests below would otherwise prove nothing.
+func TestRestoreGroup_PublishFixturePublishesEveryRouteAndMark(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	f.run(t)
+	if len(f.creates) < 2 || len(f.marks) != 2 || len(f.routesLeft(t)) != len(f.creates) {
+		t.Fatalf("creates=%v marks=%v routes=%v: want at least two routes and both ranks marked", f.creates, f.marks, f.routesLeft(t))
+	}
+}
+
+// Pass-16 review (f16b3e41a): another restore of the instance takes over
+// during the first route Create, after this restore wrote the group
+// record. This restore publishes no later route, marks no rank restored,
+// and withdraws the route it wrote; its ranks are the rollout's (no
+// delete), and the newer attempt keeps the instance.
+func TestRestoreGroup_SupersededDuringTheFirstRouteCreatePublishesNothingMore(t *testing.T) {
+	var f *publishFixture
+	var b *corev1.Pod
+	f = newPublishFixture(t, func(n int) {
+		if n == 1 {
+			b = f.supersede(t)
+		}
+	}, nil)
+	f.run(t)
+	if len(f.creates) != 1 {
+		t.Errorf("creates=%v: a superseded restore published a later route", f.creates)
+	}
+	if len(f.marks) != 0 {
+		t.Errorf("marks=%v: a superseded restore marked a rank restored", f.marks)
+	}
+	if r := f.routesLeft(t); len(r) != 0 {
+		t.Errorf("routes=%v: the superseded restore's route was not withdrawn", r)
+	}
+	if len(f.deletes) != 0 {
+		t.Errorf("deletes=%v: a superseded restore deleted pods", f.deletes)
+	}
+	if _, driver, _ := parseAttempt(groupData(t, f.kc)[groupAttemptKey(f.leader)]); b == nil || driver != b.UID {
+		t.Errorf("attempt driver=%s: the newer attempt lost the instance", driver)
+	}
+}
+
+// Superseded during the last route Create: every route was written, and
+// the check before the first mark finds the restore superseded. No rank is marked
+// and the routes are withdrawn.
+func TestRestoreGroup_SupersededDuringTheLastRouteCreateMarksNothing(t *testing.T) {
+	total := len(func() []string {
+		f := newPublishFixture(t, nil, nil)
+		f.run(t)
+		return f.creates
+	}())
+	var f *publishFixture
+	f = newPublishFixture(t, func(n int) {
+		if n == total {
+			f.supersede(t)
+		}
+	}, nil)
+	f.run(t)
+	if len(f.creates) != total {
+		t.Fatalf("creates=%v: want all %d routes written before the takeover", f.creates, total)
+	}
+	if len(f.marks) != 0 {
+		t.Errorf("marks=%v: a superseded restore marked a rank restored", f.marks)
+	}
+	if r := f.routesLeft(t); len(r) != 0 {
+		t.Errorf("routes=%v: the superseded restore's routes were not withdrawn", r)
+	}
+	if len(f.deletes) != 0 {
+		t.Errorf("deletes=%v: a superseded restore deleted pods", f.deletes)
+	}
+}
+
+// Superseded during the leader's restored mark: the follower is not
+// marked, and the routes are withdrawn.
+func TestRestoreGroup_SupersededDuringTheFirstMarkMarksNoFollower(t *testing.T) {
+	var f *publishFixture
+	f = newPublishFixture(t, nil, func(n int) {
+		if n == 1 {
+			f.supersede(t)
+		}
+	})
+	f.run(t)
+	if len(f.marks) != 1 {
+		t.Errorf("marks=%v: a superseded restore marked its follower restored", f.marks)
+	}
+	if r := f.routesLeft(t); len(r) != 0 {
+		t.Errorf("routes=%v: the superseded restore's routes were not withdrawn", r)
+	}
+	if len(f.deletes) != 0 {
+		t.Errorf("deletes=%v: a superseded restore deleted pods", f.deletes)
+	}
+}
+
+// The record cannot be read during the route writes: whether the restore
+// is still the instance's cannot be told. It publishes nothing more,
+// withdraws its route and ends its own ranks, which restore again.
+func TestRestoreGroup_UnreadableRecordDuringTheRoutesPublishesNothingMore(t *testing.T) {
+	var f *publishFixture
+	f = newPublishFixture(t, func(n int) {
+		if n == 1 {
+			f.kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+			})
+		}
+	}, nil)
+	f.run(t)
+	if len(f.creates) != 1 {
+		t.Errorf("creates=%v: a restore that cannot tell it is current published a later route", f.creates)
+	}
+	if len(f.marks) != 0 {
+		t.Errorf("marks=%v: a restore that cannot tell it is current marked a rank restored", f.marks)
+	}
+	if r := f.routesLeft(t); len(r) != 0 {
+		t.Errorf("routes=%v: the route was not withdrawn", r)
+	}
+	if f.deletes["kimi-0"] == 0 || f.deletes["kimi-1"] == 0 {
+		t.Errorf("deletes=%v: want the restore's own ranks ended", f.deletes)
+	}
+}
+
+// The record cannot be read during the leader's restored mark: the
+// follower is not marked, the routes are withdrawn and the restore's own
+// ranks end.
+func TestRestoreGroup_UnreadableRecordDuringTheMarksMarksNoFollower(t *testing.T) {
+	var broken atomic.Bool
+	f := newPublishFixture(t, nil, func(n int) { broken.Store(true) })
+	f.kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if broken.Load() {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	f.run(t)
+	if len(f.marks) != 1 {
+		t.Errorf("marks=%v: a restore that cannot tell it is current marked its follower restored", f.marks)
+	}
+	if r := f.routesLeft(t); len(r) != 0 {
+		t.Errorf("routes=%v: the routes were not withdrawn", r)
+	}
+	if f.deletes["kimi-0"] == 0 || f.deletes["kimi-1"] == 0 {
+		t.Errorf("deletes=%v: want the restore's own ranks ended", f.deletes)
 	}
 }

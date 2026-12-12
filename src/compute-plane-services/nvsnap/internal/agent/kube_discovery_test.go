@@ -289,7 +289,7 @@ func TestWriteRegistrations(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return dst.writeRestoredRegistrations(ctx, later)
+		return dst.writeRestoredRegistrations(ctx, later, nil)
 	}
 	if err := write(); err != nil {
 		t.Fatal(err)
@@ -596,7 +596,7 @@ func TestWriteRegistrationsClaimsBeforeWritesAfter(t *testing.T) {
 	if _, err := kc.CoreV1().ConfigMaps("b").Get(ctx, instanceClaimPrefix+"1111", metav1.GetOptions{}); err != nil {
 		t.Errorf("the unprobed rank's instance ID is not claimed before the restore: %v", err)
 	}
-	if err := dst.writeRestoredRegistrations(ctx, later); err != nil {
+	if err = dst.writeRestoredRegistrations(ctx, later, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{})
@@ -655,7 +655,7 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 			}
 			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
 			if err == nil {
-				err = dst.writeRestoredRegistrations(ctx, later)
+				err = dst.writeRestoredRegistrations(ctx, later, nil)
 			}
 			got, gerr := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{})
 			if tc.dstV6 == "" {
@@ -734,7 +734,7 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 			if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 				t.Fatalf("the registration exists before the restore (err %v): a frontend routes to the placeholder", err)
 			}
-			if err := dst.writeRestoredRegistrations(ctx, later); err != nil {
+			if err := dst.writeRestoredRegistrations(ctx, later, nil); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); err != nil {
@@ -816,7 +816,7 @@ func TestWriteRegistrationsAlwaysWaitsForTheRestore(t *testing.T) {
 	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the registration exists before the restore (err %v): a frontend routes to the placeholder", err)
 	}
-	if err := dst.writeRestoredRegistrations(ctx, later); err != nil {
+	if err := dst.writeRestoredRegistrations(ctx, later, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{}); err != nil {
@@ -851,7 +851,7 @@ func TestWriteRegistrationsMovesOnlyAURLHost(t *testing.T) {
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "127.0.0.1", "kubernetes")})
 	if err == nil {
-		err = dst.writeRestoredRegistrations(ctx, later)
+		err = dst.writeRestoredRegistrations(ctx, later, nil)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -904,7 +904,7 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
 	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")})
 	if err == nil {
-		err = dst.writeRestoredRegistrations(ctx, later)
+		err = dst.writeRestoredRegistrations(ctx, later, nil)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -983,7 +983,7 @@ func TestWriteRestoredRegistrationsFailsClosed(t *testing.T) {
 	ph := containerModeRank("b", "w", "u", "10.0.1.5")
 	spec := workerSpec("10.0.1.5")
 	regs := []pendingRegistration{{pod: ph, name: "w", controller: true, spec: spec}, {pod: ph, name: "w-b", spec: spec}}
-	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(ctx, regs)
+	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(ctx, regs, nil)
 	if err == nil {
 		t.Fatal("a failed write after the restore passed")
 	}
@@ -1134,7 +1134,7 @@ func TestWriteRestoredRegistrationsBoundsEveryCall(t *testing.T) {
 	ph := containerModeRank("b", "w", "u", "10.0.1.5")
 	spec := workerSpec("10.0.1.5")
 	regs := []pendingRegistration{{pod: ph, name: "w", controller: true, spec: spec}, {pod: ph, name: "w-b", spec: spec}}
-	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(ctx, regs)
+	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(ctx, regs, nil)
 	if err == nil {
 		t.Fatal("a stalled write after the restore passed")
 	}
@@ -1175,7 +1175,7 @@ func TestWriteRestoredRegistrationsOneBudget(t *testing.T) {
 		regs = append(regs, pendingRegistration{pod: ph, name: ph.Name, controller: true, spec: workerSpec("10.0.1.5")})
 	}
 	start := time.Now()
-	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(context.Background(), regs)
+	err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(context.Background(), regs, nil)
 	took := time.Since(start)
 	if err == nil {
 		t.Errorf("publication took %s, past its %s budget, and passed", took.Round(time.Millisecond), registrationRetry.total)
@@ -1205,7 +1205,7 @@ func TestWriteRestoredRegistrationsRollbackListsOnce(t *testing.T) {
 		regs = append(regs, pendingRegistration{pod: ph, name: ph.Name, controller: true, spec: workerSpec("10.0.1.5")})
 	}
 	dyn.ClearActions()
-	if err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(context.Background(), regs); err == nil {
+	if err := (&Agent{dynClient: dyn, log: logrus.New()}).writeRestoredRegistrations(context.Background(), regs, nil); err == nil {
 		t.Fatal("a failed publication passed")
 	}
 	lists := 0

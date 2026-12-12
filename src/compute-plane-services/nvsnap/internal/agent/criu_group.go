@@ -2542,19 +2542,46 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("cannot record the restored pods, so their engines would not be watched: %w", uerr), log)
 			return
 		}
-		// The routes only now, to ranks the record watches.
-		if werr := a.writeRestoredRegistrations(context.WithoutCancel(ctx), later); werr != nil {
+		// The routes only now, to ranks the record watches, then the
+		// marks. Each is fenced at its write: the record is read again
+		// just before it (attemptStillCurrent). The first read that finds
+		// another restore of the instance started, or cannot tell,
+		// publishes nothing more, and the routes this restore wrote are
+		// withdrawn, as a superseded success's above.
+		wctx := context.WithoutCancel(ctx)
+		current := func(fctx context.Context) error { return c.attemptStillCurrent(fctx, key, leader) }
+		unpublish := func(err error, marked bool) {
+			a.unregisterRestoredPods(wctx, ranks)
+			if errors.Is(err, errAttemptSuperseded) {
+				// Its ranks are the rollout's to delete.
+				log.WithError(err).Warn("CRIU group restore: another restore of the instance started while this one published; publishing nothing more")
+				return
+			}
 			// Restored, with no route to it: its pods are deleted and
 			// their replacements restore again; the capture is not at
-			// fault.
-			c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("registrations: %w", werr), log)
+			// fault. A rank marked already is among them (includeRestored),
+			// or it would run on with no route and nothing to end it.
+			err = fmt.Errorf("registrations: %w", err)
+			if !marked {
+				c.failRanks(ctx, leader, key, ranks, false, err, log)
+				return
+			}
+			c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreNotRun, err, 0, log)
+			c.endGroup(ctx, leader, key, false, true, ownedUIDs(append([]*corev1.Pod{leader}, ranks...)), err, log)
+		}
+		if werr := a.writeRestoredRegistrations(wctx, later, current); werr != nil {
+			unpublish(werr, false)
 			return
+		}
+		for i, p := range ranks {
+			if ferr := current(wctx); ferr != nil {
+				unpublish(ferr, i > 0)
+				return
+			}
+			a.markRestored(wctx, p.Namespace, p.Name, p.UID, finished, log)
 		}
 		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
 		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
-		for _, p := range ranks {
-			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log)
-		}
 		return
 	}
 	if ctx.Err() != nil && !errors.As(err, new(*groupRestoreFailure)) {
@@ -2907,6 +2934,30 @@ const groupAttemptsMax = 256
 // errAttemptsFull: the record holds groupAttemptsMax attempt entries of
 // restores whose pods are all still there.
 var errAttemptsFull = errors.New("the group record holds the attempts of too many running instances")
+
+// errAttemptSuperseded: another restore of the instance started since this
+// one did (attemptCurrent).
+var errAttemptSuperseded = errors.New("another restore of the instance started since")
+
+// attemptStillCurrent reads group record key and reports whether leader's
+// restore is still its instance's current attempt: nil when it is,
+// errAttemptSuperseded when another restore started since, and any other
+// error when it cannot be told (the record cannot be read, or is gone).
+// Called just before each write the restore publishes.
+func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, leader *corev1.Pod) error {
+	k := groupAttemptKey(leader)
+	stale := false
+	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		stale = !attemptCurrent(d[k], leader.UID, false)
+		return false // read only
+	}); err != nil {
+		return fmt.Errorf("cannot tell whether this restore is still the instance's: %w", err)
+	}
+	if stale {
+		return errAttemptSuperseded
+	}
+	return nil
+}
 
 // groupAttemptKey is the record key of pod's instance's restore attempt:
 // the same for every rank of the instance (instanceIdentity). The replicas

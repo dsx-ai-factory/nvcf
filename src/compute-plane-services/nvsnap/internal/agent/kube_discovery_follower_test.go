@@ -115,7 +115,7 @@ func TestWriteRegistrationsFollowerWithoutARegistration(t *testing.T) {
 	ph[0].UID, ph[1].UID = types.UID("n-0-uid"), types.UID("n-1-uid")
 	later, err := dst.writeRegistrations(ctx, data, ph)
 	if err == nil {
-		err = dst.writeRestoredRegistrations(ctx, later)
+		err = dst.writeRestoredRegistrations(ctx, later, nil)
 	}
 	if err != nil {
 		t.Fatal(err)

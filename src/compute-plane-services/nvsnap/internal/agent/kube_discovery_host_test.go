@@ -150,7 +150,7 @@ func TestWriteRegistrationsRefusesADigitLeadingNameAcrossNamespaces(t *testing.T
 			placeholder := kubeRank("b", "0w-new", "u-new", "10.0.1.2", "kubernetes")
 			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder})
 			if err == nil {
-				err = dst.writeRestoredRegistrations(ctx, later)
+				err = dst.writeRestoredRegistrations(ctx, later, nil)
 				t.Errorf("restored a registration naming %q into namespace b (write: %v)", h, err)
 			}
 			got, gerr := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "0w-new", metav1.GetOptions{})

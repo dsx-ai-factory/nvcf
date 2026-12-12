@@ -359,7 +359,12 @@ func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankR
 // routes to some of them meanwhile. The writes share one budget,
 // registrationRetry.total, every attempt included; the removal has its own
 // (deleteRegistrationsOf).
-func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRegistration) error {
+//
+// fence, when not nil, is called just before each write: its first error
+// stops the writes, and what was written is removed
+// as for a failed write (a group restore another one superseded publishes
+// nothing more; attemptStillCurrent).
+func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRegistration, fence func(context.Context) error) error {
 	if len(regs) == 0 {
 		return nil
 	}
@@ -367,13 +372,19 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 	defer ocancel()
 	var last error
 	for _, r := range regs {
+		var fenced error
 		err := retryUntil(octx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
+			if fence != nil {
+				if fenced = fence(octx); fenced != nil {
+					return true, nil
+				}
+			}
 			actx, cancel := context.WithTimeout(octx, registrationAttemptTimeout)
 			defer cancel()
 			err := a.applyRegistration(actx, r.pod, r.name, r.controller, r.spec)
 			return err == nil, err
 		})
-		if err != nil {
+		if err = cmp.Or(fenced, err); err != nil {
 			last = err
 			break
 		}

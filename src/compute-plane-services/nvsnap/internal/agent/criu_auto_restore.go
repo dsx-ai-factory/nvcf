@@ -379,7 +379,7 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// Restored, with no route to it when this fails: the pod is
 		// deleted and its replacement restores again; the capture is not
 		// at fault.
-		if werr := a.writeRestoredRegistrations(context.WithoutCancel(rctx), laterRegs); werr != nil {
+		if werr := a.writeRestoredRegistrations(context.WithoutCancel(rctx), laterRegs, nil); werr != nil {
 			return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
 		}
 		return err
