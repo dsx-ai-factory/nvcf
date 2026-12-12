@@ -979,10 +979,14 @@ static unsigned long sync_gen;  /* launch_gen when the running sync started */
 
 static void wc_thread_init(void);
 
+static pid_t sync_tid;  /* the running sync thread (one at a time), 0 none: "tids" */
+
 static void *sync_main(void *arg)
 {
-    wc_thread_init();  /* named GPUSHARE_THREAD: the tool must not freeze it */
+    wc_thread_init();  /* the tool must not freeze it: "tids" names it */
+    __atomic_store_n(&sync_tid, (pid_t)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
     CUresult r = sync_all();
+    __atomic_store_n(&sync_tid, 0, __ATOMIC_SEQ_CST);  /* before it exits: its tid is not reused before */
     pthread_mutex_lock(&sync_mu);
     sync_res = r;
     sync_running = 0;
@@ -1093,6 +1097,7 @@ static pid_t ktid(void) { return (pid_t)syscall(SYS_gettid); }
 struct kref { int slot; char kind; /* 'e' an export, 'r' a verbs file */ };
 VEC(struct kref, krefs);           /* the keeper's references: klmu */
 VEC(int, kdups);                   /* KS_DOWN: the dups "release" left to "void" (control thread) */
+static int down_kept;              /* KS_DOWN: an export was kept by a dup (keeper_health refuses) */
 /* kmu: one handoff at a time over H (app threads; the control thread
  * waits at most 2 s, as a frozen app thread may hold it). klmu: krefs,
  * taken only by the keeper and the control thread, which are never
@@ -1545,6 +1550,13 @@ static int keeper_health(char *why, size_t n)
 {
     int k = kget();
     if (k == KS_BROKEN) { snprintf(why, n, "broken (see the log)"); return -1; }
+    /* No keeper, and an export kept only by a dup in the app's own fd
+     * table: the app can close that dup and reuse its number, so nothing
+     * proves which of its fds are the export's. Refused, not voided. */
+    if (k == KS_DOWN && __atomic_load_n(&down_kept, __ATOMIC_SEQ_CST)) {
+        snprintf(why, n, "down (an export is kept only by a dup in the app's fd table, which proves nothing)");
+        return -1;
+    }
     if (k != KS_UP) return 0;
     const char *bad = NULL;
     char m[32] = "", q[32];
@@ -1581,6 +1593,7 @@ static void keep_atfork_child(void)
     keep_st = 0;
     kcmp_state = 0;
     void_armed = 0;
+    down_kept = 0;
     pthread_mutex_init(&ksmu, NULL);  /* another thread may have held it */
     kstate = KS_NONE;
     n_krefs = n_rrefs = 0;
@@ -1609,39 +1622,61 @@ static int each_entry(const char *path, void (*fn)(const char *, int, void *), v
     return n < 0 ? -1 : 0;
 }
 
-/* Every thread of this process but this one, the keeper, the library's
- * (GPUSHARE_THREAD) and the driver's restore thread is stopped by the
- * tool's ptrace freeze ('t'). */
+/* Every thread of this process but this one (the control thread), the
+ * keeper, a running sync and the driver's restore thread is stopped by the
+ * tool's ptrace freeze ('t'). Told by tid, never by name: an app thread
+ * may take the library's names. A thread whose state cannot be read is
+ * neither stopped nor gone: unproven (st '?'), so "void" refuses. Only
+ * ENOENT or ESRCH say it exited. */
 struct frz { int rtid, bad, tid; char st; };
 static void frozen_one(const char *name, int dirfd, void *arg)
 {
     struct frz *f = arg;
     int tid = atoi(name);
     if (f->bad || tid <= 0 || tid == (int)ktid() || tid == __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) ||
-        tid == f->rtid)
+        tid == __atomic_load_n(&sync_tid, __ATOMIC_SEQ_CST) || tid == f->rtid)
         return;
     char p[48], b[512];
     snprintf(p, sizeof(p), "%s/stat", name);
     int fd = openat(dirfd, p, O_RDONLY | O_CLOEXEC);
     ssize_t k = fd < 0 ? -1 : read(fd, b, sizeof(b) - 1);
+    int e = errno;
     if (fd >= 0) close(fd);
-    if (k <= 0) return;  /* exited */
-    b[k] = 0;
-    char *o = strchr(b, '('), *c = strrchr(b, ')');
-    if (!o || !c || c[1] != ' ') return;
-    *c = 0;
-    if (!strcmp(o + 1, GPUSHARE_THREAD) || !strcmp(o + 1, GPUSHARE_KEEPER_THREAD)) return;
+    if (k < 0 && (e == ENOENT || e == ESRCH)) return;  /* exited */
+    char *c = NULL;
+    if (k > 0) {
+        b[k] = 0;
+        c = strrchr(b, ')');
+    }
+    if (!c || c[1] != ' ' || !c[2]) { f->bad = 1, f->tid = tid, f->st = '?'; return; }
     if (c[2] != 't') f->bad = 1, f->tid = tid, f->st = c[2];
 }
 
+/* "tids": the library's own threads, which the tool's freeze leaves
+ * running, each as role:tid:start time (/proc stat field 22): c, the
+ * control thread; k, the keeper; s, a running sync. The tool tells them by
+ * tid and start time, never by name. */
+static void do_tids(char *reply, size_t n)
+{
+    pid_t t[3] = { ktid(), __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST), __atomic_load_n(&sync_tid, __ATOMIC_SEQ_CST) };
+    const char role[3] = { 'c', 'k', 's' };
+    int k = snprintf(reply, n, "ok tids");
+    for (int i = 0; i < 3 && k > 0 && (size_t)k < n; i++) {
+        unsigned long long st = t[i] ? task_start(t[i]) : 0;
+        if (st) k += snprintf(reply + k, n - k, " %c:%d:%llu", role[i], (int)t[i], st);
+    }
+}
+
 /* The app's copies of its exports, pointed at /dev/null. */
-struct vd { int nul, dir, nv, unproven; pid_t kt; };
+struct vd { int nul, nv, unproven; pid_t kt; };
 static void void_one(const char *name, int dirfd, void *arg)
 {
     struct vd *v = arg;
     int fd = atoi(name), fl;
     (void)dirfd;
-    if (v->unproven || fd == v->nul || fd == v->dir || fd == kh_s || fd == kc_s) return;
+    /* The library's own sockets, by identity: their numbers may have been
+     * closed and taken by a copy of an export. */
+    if (v->unproven || fd == v->nul || sock_is(fd, kh_ino) || sock_is(fd, kc_ino)) return;
     int same = 0;
     for (int i = 0; !same && i < n_krefs; i++) {
         if (krefs[i].kind != 'e') continue;
@@ -1681,7 +1716,7 @@ static void do_void(char *reply, size_t n, const char *arg)
     }
     pid_t kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
     int state = __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST);
-    struct vd v = { open("/dev/null", O_RDWR | O_CLOEXEC), -1, 0, 0, kt };
+    struct vd v = { open("/dev/null", O_RDWR | O_CLOEXEC), 0, 0, kt };
     if (v.nul < 0) { snprintf(reply, n, "err /dev/null: %s", strerror(errno)); return; }
     /* kcmp denied at the keeper's start: nothing is compared with its
      * references (none voided, as before). No handoff runs while the fd
@@ -3791,6 +3826,7 @@ static void serve(int s)
     }
     else if (!strcmp(buf, "poll")) { do_poll(rep, sizeof(rep), 0); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "plan")) { do_plan(rep, sizeof(rep)); msg_send(s, rep, -1); }
+    else if (!strcmp(buf, "tids")) { do_tids(rep, sizeof(rep)); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "step")) { do_poll(rep, sizeof(rep), 1); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "release")) { do_release(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "void") || !strncmp(buf, "void ", 5)) {
@@ -4291,6 +4327,7 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
         int slot = keep_fd(*(int *)sh, 'e', &gen, &down);
         int fd = slot < 0 && down ? fcntl(*(int *)sh, F_DUPFD_CLOEXEC, 0) : -1;
         if (slot < 0 && down && fd < 0) kset(KS_BROKEN, "no keeper, and an export could not be dup'd");
+        if (slot < 0 && down && fd >= 0) __atomic_store_n(&down_kept, 1, __ATOMIC_SEQ_CST);
         CUdeviceptr va = 0;
         pthread_mutex_lock(&mu);
         if (mc >= 0) {

@@ -107,6 +107,12 @@ plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswi
 plan = plans[0] if plans else None
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
+def tids_reply(*roles):  # the shim's "tids": role:tid:start time of the threads it keeps running
+    out = []
+    for r, t in roles:
+        with open("/proc/self/task/%d/stat" % t) as f:
+            out.append("%s:%d:%s" % (r, t, f.read().rsplit(")", 1)[1].split()[19]))
+    return "ok tids " + " ".join(out)
 s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 s.bind("\0nvsnap-gpushare.%d" % os.getpid())
 s.listen(16)
@@ -128,6 +134,8 @@ def serve():
             rep = DOOMED
         elif cmd == "hold":
             rep = "ok held"
+        elif cmd == "tids":
+            rep = tids_reply(("c", threading.get_native_id()))
         elif cmd == "plan" and plan is not None:
             plan = plans.pop(0) if len(plans) > 1 else plans[0]
             dev, _, hst = plan.partition(":")

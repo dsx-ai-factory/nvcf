@@ -41,6 +41,7 @@ Run: python3 -I tests/gpushare/host/test_fd_identity.py
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -169,8 +170,15 @@ static int deny_kcmp(void)
     return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
 }
 
+/* by_name: the freeze leaves running every thread with one of the
+ * library's names, as the tool did before it asked "tids" (pass 16). */
+static int by_name;
+/* skip_tid: a thread the freeze leaves running, as one the tool missed. */
+static int skip_tid;
+
 /* cmd to this process's control thread with every app thread frozen (as
- * the tool does: not the library's threads), from a child. */
+ * the tool does: not the library's threads, told by "tids"; by their
+ * names with by_name or a library without "tids"), from a child. */
 static int frozen_request(const char *cmd, char *rep, size_t n)
 {
     int p[2];
@@ -179,8 +187,15 @@ static int frozen_request(const char *cmd, char *rep, size_t n)
     pid_t parent = getpid(), k = fork();
     if (k < 0) return -1;
     if (!k) {
-        int tids[64], nt = 0;
+        int tids[64], nt = 0, own[4], no = 0, asked = 0;
         char path[64], r[512] = "";
+        if (!by_name && request(parent, "tids", -1, r, sizeof(r), NULL) == 0 && !strncmp(r, "ok tids", 7)) {
+            asked = 1;
+            char *t = r + 7;
+            int w;
+            for (int x; no < 4 && sscanf(t, " %*c:%d:%*u%n", &x, &w) == 1; t += w) own[no++] = x;
+        }
+        r[0] = 0;
         snprintf(path, sizeof(path), "/proc/%d/task", parent);
         DIR *d = opendir(path);
         for (struct dirent *e; d && (e = readdir(d));) {
@@ -190,7 +205,10 @@ static int frozen_request(const char *cmd, char *rep, size_t n)
             FILE *f = tid > 0 ? fopen(cp, "r") : NULL;
             if (f && fgets(c, sizeof(c), f)) c[strcspn(c, "\n")] = 0;
             if (f) fclose(f);
-            if (tid <= 0 || !strcmp(c, GPUSHARE_THREAD) || !strcmp(c, GPUSHARE_KEEPER_THREAD) || nt == 64) continue;
+            int mine = 0;
+            for (int i = 0; i < no; i++) mine |= own[i] == tid;
+            if (tid <= 0 || nt == 64 || tid == skip_tid || (asked ? mine : !strcmp(c, GPUSHARE_THREAD) || !strcmp(c, GPUSHARE_KEEPER_THREAD)))
+                continue;
             if (ptrace(PTRACE_SEIZE, tid, 0, 0) || ptrace(PTRACE_INTERRUPT, tid, 0, 0)) _exit(3);
             int st;
             waitpid(tid, &st, __WALL);
@@ -228,6 +246,24 @@ static void void_now(char *rep, size_t n)
 #endif
 }
 static void sp(char *s) { for (; *s; s++) if (*s == ' ') *s = '_'; }
+
+/* An app thread, running (skip_tid: its tid). */
+static void *plain_main(void *x)
+{
+    __atomic_store_n(&skip_tid, (int)syscall(SYS_gettid), __ATOMIC_SEQ_CST);
+    for (;;) usleep(1000);
+    return x;
+}
+
+/* An app thread with the control thread's name, running. */
+static int namesake_up;
+static void *namesake_main(void *x)
+{
+    prctl(PR_SET_NAME, GPUSHARE_THREAD);
+    __atomic_store_n(&namesake_up, 1, __ATOMIC_SEQ_CST);
+    for (;;) usleep(1000);
+    return x;
+}
 
 /* The keeper's state by name ("?" in a build before the states). */
 static const char *kst(void)
@@ -477,6 +513,92 @@ int main(int argc, char **argv)
         printf("later=%s keepers=%d whose=%s\n", kst(), threads_named(GPUSHARE_KEEPER_THREAD), rep);
         return 0;
     }
+    if (!strcmp(c, "namesake")) {
+        /* Pass 16: an app thread takes the control thread's name. A freeze
+         * that goes by name leaves it running; "void" must refuse, before it
+         * replaces anything. */
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        pthread_t t;
+        if (pthread_create(&t, NULL, namesake_main, NULL)) return 3;
+        while (!__atomic_load_n(&namesake_up, __ATOMIC_SEQ_CST)) usleep(1000);
+        by_name = 1;
+        void_now(rep, sizeof(rep)); sp(rep);
+        printf("void=%s copy_voided=%d\n", rep, is(a, "/dev/null"));
+        return 0;
+    }
+    if (!strcmp(c, "namesaketids")) {
+        /* The same thread, frozen as the tool now does (by "tids"). */
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        pthread_t t;
+        if (pthread_create(&t, NULL, namesake_main, NULL)) return 3;
+        while (!__atomic_load_n(&namesake_up, __ATOMIC_SEQ_CST)) usleep(1000);
+        void_now(rep, sizeof(rep)); sp(rep);
+        printf("void=%s copy_voided=%d\n", rep, is(a, "/dev/null"));
+        return 0;
+    }
+    if (!strcmp(c, "statdenied")) {
+        /* Pass 16: a seccomp filter denies openat relative to a directory
+         * fd (procfs task/<tid>/stat, as the frozen check reads it). A
+         * thread whose state cannot be read is not frozen, nor gone. */
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        pthread_t t;
+        if (pthread_create(&t, NULL, plain_main, NULL)) return 3;  /* an app thread the freeze misses */
+        while (!__atomic_load_n(&skip_tid, __ATOMIC_SEQ_CST)) usleep(1000);
+        struct sock_filter f[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_openat, 0, 4),
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)AT_FDCWD, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog fp = { 7, f };
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER,
+                                                          SECCOMP_FILTER_FLAG_TSYNC, &fp))
+            return 3;
+        void_now(rep, sizeof(rep)); sp(rep);
+        printf("void=%s copy_voided=%d\n", rep, is(a, "/dev/null"));
+        return 0;
+    }
+    if (!strcmp(c, "sockreuse")) {
+        /* Pass 16: the app closes H's number and a copy of its export takes
+         * it. A "void" that succeeds leaves no copy of the export open. */
+        int a = exp_fd(7);
+        if (a < 0 || kh_s < 0) return 3;
+        int n = kh_s;
+        close(n);
+        if (dup2(a, n) != n) return 3;
+        void_now(rep, sizeof(rep)); sp(rep);
+        printf("void=%s live=%d\n", rep, !is(a, "/dev/null") + !is(n, "/dev/null"));
+        return 0;
+    }
+    if (!strcmp(c, "fdpressure")) {
+        /* Pass 16: two free numbers at the first export (the export takes
+         * one; the keeper's sockets do not fit), then room again before the
+         * checkpoint. A "void" that succeeds leaves no copy open. */
+        start_ctl();
+        struct rlimit fold, few;
+        getrlimit(RLIMIT_NOFILE, &fold);
+        few = fold;
+        int seen = 0, lim = 0;
+        for (int i = 0; i < 4096 && seen < 2; i++) if (fcntl(i, F_GETFD) < 0) seen++, lim = i + 1;
+        few.rlim_cur = (rlim_t)lim;
+        if (seen < 2 || setrlimit(RLIMIT_NOFILE, &few)) return 3;
+        int a = exp_fd(7);
+        setrlimit(RLIMIT_NOFILE, &fold);
+        if (a < 0) return 3;
+        probe_void(r2, sizeof(r2));
+        request(getpid(), "quiesce", -1, rep, sizeof(rep), NULL); sp(rep);
+        printf("kstate=%s probe=%s quiesce=%s\n", kst(), r2, rep);
+        request(getpid(), "resume", -1, rep, sizeof(rep), NULL);
+        void_now(rep, sizeof(rep)); sp(rep);
+        printf("void=%s live=%d\n", rep, !is(a, "/dev/null"));
+        return 0;
+    }
     if (!strcmp(c, "nothread")) {
         /* pthread_create fails for the keeper (no thread may be made). */
         struct rlimit old, none = { 0, 0 };
@@ -687,18 +809,42 @@ opts = sys.argv[2:]
 libc = ctypes.CDLL(None, use_errno=True)
 if "noptrace" not in opts:
     libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
+keeper_tid = []
 if "keeper" in opts:
     def keep():
         libc.prctl(15, b"nvsnap-gs-keep", 0, 0, 0)
+        keeper_tid.append(threading.get_native_id())
         while True:
             time.sleep(1)
     threading.Thread(target=keep, daemon=True).start()
+# "namesake": an app thread with the control thread's name; it writes to
+# its own pipe while the tool runs, so a freeze that skips it shows.
+# "stalestart": "tids" also names it as a keeper, with another start time
+# (as a library thread whose tid the app's thread reused would show).
+namesake_tid = []
+if "namesake" in opts:
+    def namesake():
+        namesake_tid.append(threading.get_native_id())
+        libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)
+        while True:
+            time.sleep(0.01)
+    threading.Thread(target=namesake, daemon=True).start()
+def tids_reply(*roles):  # the shim's "tids": role:tid:start time of the threads it keeps running
+    out = []
+    for r, t in roles:
+        with open("/proc/self/task/%d/stat" % t) as f:
+            out.append("%s:%d:%s" % (r, t, f.read().rsplit(")", 1)[1].split()[19]))
+    return "ok tids " + " ".join(out)
+
 s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 s.bind("\0nvsnap-gpushare.%d" % os.getpid())
 s.listen(16)
-def state():
-    with open("/proc/self/task/%d/stat" % os.getpid()) as f:
-        return f.read().rsplit(")", 1)[1].split()[0]
+def tstate(t):
+    try:
+        with open("/proc/self/task/%d/stat" % t) as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+    except FileNotFoundError:
+        return None
 released = False
 def serve():
     global released
@@ -708,12 +854,20 @@ def serve():
         cmd = c.recv(4096).rstrip(b"\0").decode()
         verb = cmd.split(" ")[0]
         extra = ""
-        if verb == "void" and "novoid" in opts:  # a library without "void"
+        if cmd == "tids":
+            rep = tids_reply(("c", threading.get_native_id()), *[("k", t) for t in keeper_tid])
+            if "stalestart" in opts and namesake_tid:
+                t = namesake_tid[0]
+                rep += " k:%d:%d" % (t, int(tids_reply(("k", t)).rsplit(":", 1)[1]) + 1)
+        elif verb == "void" and "novoid" in opts:  # a library without "void"
             rep = "err unknown command"
         elif verb == "void" and "brokenkeeper" in opts:  # its keeper cannot be relied on
             rep = "err keeper broken (see the log): the app's copies of its exports cannot be told"
         elif verb == "void":
-            frozen = state() == "t"
+            # As the shim: every thread but its own (this one, the keeper)
+            # stopped, told by tid.
+            own = {threading.get_native_id()} | set(keeper_tid)
+            frozen = all(tstate(t) in ("t", None) for t in map(int, os.listdir("/proc/self/task")) if t not in own)
             extra = " frozen=%d" % frozen
             # As the shim: with no release since the last "void" it changes
             # nothing; after one it refuses to void unfrozen.
@@ -879,9 +1033,10 @@ class FdIdentity(unittest.TestCase):
         self.assertEqual(out["keepers"], "0", "the late keeper stayed: %s" % out)
         self.assertEqual(out["eof"], "1", "the late keeper kept copies of the app's sockets: %s" % out)
         self.assertEqual(out["whose"], "ok_101", out)
-        self.assertEqual(out["probe"], "ok_not_released", out)
-        self.assertTrue(out["void"].startswith("ok"), out)
-        self.assertEqual(out["after"], "none", out)
+        # Pass 16: no keeper, and the export kept only by a dup: refused.
+        self.assertTrue(out["probe"].startswith("err_keeper_down"), out)
+        self.assertTrue(out["void"].startswith("err_keeper_down"), out)
+        self.assertEqual(out["after"], "down", out)
 
     def test_keeper_ready_after_its_creator_gave_up_exits_and_changes_nothing(self):
         out = self.probe("latekeeper", LATE_KEEPER="1")
@@ -891,15 +1046,82 @@ class FdIdentity(unittest.TestCase):
         self.assertEqual(out["keepers"], "0", out)
         self.assertEqual(out["whose"], "ok_101", out)
 
-    def test_no_keeper_thread_falls_back_to_a_dup(self):
+    def test_no_keeper_thread_falls_back_to_a_dup_and_refuses_the_checkpoint(self):
+        # Pass 16: no keeper must never mean an export whose copies cannot
+        # be proven. The dup in the app's table still answers "whose", but
+        # nothing it proves lets "void" replace a number: refused before any
+        # release (the probe), and at "void" itself.
         out = self.probe("nothread")
         self.assertEqual(out["kstate"], "down", out)
         self.assertEqual(out["shim_dup"], "1", out)
         self.assertEqual(out["keepers"], "0", out)
         self.assertEqual(out["whose"], "ok_101", out)
-        self.assertEqual(out["probe"], "ok_not_released", out)
-        self.assertTrue(out["void"].startswith("ok"), out)
-        self.assertEqual(out["after"], "none", out)
+        self.assertTrue(out["probe"].startswith("err_keeper_down"), out)
+        self.assertTrue(out["void"].startswith("err_keeper_down"), out)
+        self.assertEqual(out["after"], "down", out)
+
+    # Pass 16 (#4181): "void" succeeds only when every reference it replaces
+    # is proven the export's at the point of use and the app is proven
+    # frozen; anything unproven refuses.
+
+    def test_app_thread_with_the_control_threads_name_is_not_taken_for_it(self):
+        out = self.probe("namesake")
+        self.assertTrue(out["void"].startswith("err_not_frozen_(thread_"), out)
+        self.assertEqual(out["copy_voided"], "0", out)
+
+    def test_app_thread_with_the_control_threads_name_is_frozen_by_tid(self):
+        out = self.probe("namesaketids")
+        self.assertTrue(out["void"].startswith("ok_1_fd(s)"), out)
+        self.assertEqual(out["copy_voided"], "1", out)
+
+    def test_thread_whose_state_cannot_be_read_is_not_frozen(self):
+        out = self.probe("statdenied")
+        self.assertTrue(out["void"].startswith("err_not_frozen_(thread_"), out)
+        self.assertIn("state_?)", out["void"], out)
+        self.assertEqual(out["copy_voided"], "0", out)
+
+    def test_export_copy_on_the_handoff_sockets_number_is_never_left_open(self):
+        out = self.probe("sockreuse")
+        if out["void"].startswith("ok"):
+            self.assertEqual(out["live"], "0", out)
+        else:
+            self.assertTrue(out["void"].startswith("err_keeper"), out)
+
+    def test_descriptor_pressure_at_the_first_export_refuses_rather_than_lose_it(self):
+        out = self.probe("fdpressure")
+        self.assertEqual(out["kstate"], "down", out)
+        self.assertTrue(out["probe"].startswith("err_keeper_down"), out)
+        self.assertTrue(out["quiesce"].startswith("err_keeper_down"), out)
+        if out["void"].startswith("ok"):
+            self.assertEqual(out["live"], "0", out)
+
+    def test_tool_freezes_an_app_thread_with_the_library_name(self):
+        pid, log = self.rank("namesake")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 0, out)
+        voids = self.after_release(self.cmds(log))
+        self.assertTrue(voids and voids[0].endswith("frozen=1"), self.cmds(log))
+
+    def test_tool_freezes_a_thread_the_library_names_with_another_start_time(self):
+        # A tid alone is not a thread: one the library named that exited and
+        # whose number the app's thread took has another start time.
+        pid, log = self.rank("namesake", "stalestart")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 0, out)
+        voids = self.after_release(self.cmds(log))
+        self.assertTrue(voids and voids[0].endswith("frozen=1"), self.cmds(log))
+
+    def test_tool_resume_refuses_an_app_thread_with_the_library_name(self):
+        pid, log = self.rank("namesake")
+        os.kill(pid, signal.SIGSTOP)
+        self.addCleanup(os.kill, pid, signal.SIGCONT)
+        p = subprocess.run([self.tool, "--timeout-ms", "10000", "resume", str(pid)], capture_output=True, text=True,
+                           timeout=60, env=dict(os.environ, LD_LIBRARY_PATH=os.path.join(self.tmp, "tool")))
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn("carries libnvsnap_gpushare's name but is not one of its threads", out)
 
     def test_no_keeper_and_no_dup_is_broken_and_refuses(self):
         out = self.probe("nodup")

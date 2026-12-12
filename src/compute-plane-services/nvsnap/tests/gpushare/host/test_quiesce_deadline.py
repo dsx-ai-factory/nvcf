@@ -105,6 +105,12 @@ role, state, steps = sys.argv[1], sys.argv[2], int(sys.argv[3])
 # holder's freeze skips it, so "void" is answered (no app thread to stop).
 ctypes.CDLL(None).prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME
 log = open(state + "." + role + ".log", "a")
+def tids_reply(*roles):  # the shim's "tids": role:tid:start time of the threads it keeps running
+    out = []
+    for r, t in roles:
+        with open("/proc/self/task/%d/stat" % t) as f:
+            out.append("%s:%d:%s" % (r, t, f.read().rsplit(")", 1)[1].split()[19]))
+    return "ok tids " + " ".join(out)
 def stepped():
     try:
         with open(state) as f:
@@ -132,6 +138,8 @@ while True:
         rep = "err broken"
     elif cmd == "hold":
         rep = "ok held"
+    elif cmd == "tids":
+        rep = tids_reply(("c", os.getpid()))
     elif cmd == "poll":
         rep = ("ok idle 3" if role == "behind" else "ok idle 0") if idle else "ok busy"
     elif cmd == "step":
