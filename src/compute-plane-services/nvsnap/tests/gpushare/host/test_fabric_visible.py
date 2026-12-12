@@ -259,6 +259,11 @@ CUresult cuMemUnmap(CUdeviceptr va, size_t s)
         stub_unmap_failed = 1;
         return CUDA_ERROR_INVALID_VALUE;
     }
+    /* STUB_UNMAP_FAIL_VA, STUB_UNMAP_FAIL_NTH: the nth unmap at that
+     * address (hex) fails too. */
+    static int unmaps_there;
+    const char *uv = getenv("STUB_UNMAP_FAIL_VA"), *un = getenv("STUB_UNMAP_FAIL_NTH");
+    if (uv && un && strtoull(uv, NULL, 16) == va && ++unmaps_there == atoi(un)) return CUDA_ERROR_INVALID_VALUE;
     int live = 0, was = 0;
     for (int i = 0; i < stub_nmlog; i++) {  /* a logged mapping there: only its exact range */
         if (stub_mlog_va[i] == va && stub_mlog_s[i] != s) return CUDA_ERROR_INVALID_VALUE;
@@ -285,8 +290,13 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle h)
     if (getenv("STUB_REUSE") && h >= 1 && h <= NH && --stub_refs[h] == 0) stub_free[stub_nfree++] = (int)h;
     return 0;
 }
+/* STUB_SETACC_FAIL_VA, STUB_SETACC_FAIL_NTH: the nth access change at
+ * that address (hex) fails. */
 CUresult cuMemSetAccess(CUdeviceptr va, size_t s, const CUmemAccessDesc *d, size_t n)
 {
+    static int setacc_there;
+    const char *av = getenv("STUB_SETACC_FAIL_VA"), *an = getenv("STUB_SETACC_FAIL_NTH");
+    if (av && an && strtoull(av, NULL, 16) == va && ++setacc_there == atoi(an)) return CUDA_ERROR_INVALID_VALUE;
     int rw = 0;
     for (size_t i = 0; i < n; i++)
         rw |= d[i].location.type == CU_MEM_LOCATION_TYPE_DEVICE && d[i].location.id == 0 &&
@@ -309,8 +319,11 @@ static int stub_afree_failed;
 int stub_afrees;
 CUresult cuMemAddressFree(CUdeviceptr va, size_t s)
 {
-    (void)s;
     const char *bad = getenv("STUB_AFREE_FAIL_ONCE");
+    /* STUB_AFREE_STRICT: as the driver, refuse to free a reservation
+     * that still has a mapping in it. */
+    for (int i = 0; getenv("STUB_AFREE_STRICT") && i < stub_nmlog; i++)
+        if (stub_mlog_va[i] && stub_mlog_va[i] >= va && stub_mlog_va[i] < va + s) return CUDA_ERROR_INVALID_VALUE;
     if (bad && strtoull(bad, NULL, 16) == va) {
         if (!stub_afree_failed) {
             stub_afree_failed = 1;
@@ -1457,6 +1470,65 @@ int main(int argc, char **argv)
         kill(k, SIGKILL); waitpid(k, NULL, 0);
         return 0;
     }
+    if (!strcmp(c, "xpeer_churn")) {
+        /* Pass 15 (P2): one long-lived importer opens and closes 4,097
+         * of this process's exports, which this process then frees. The
+         * importer records (id, pid) filled at 4,096 and the next was
+         * lost for good: every later "quiesce" refused, though the
+         * importer maps none of them. CHURN_KEEP=N: the importer still
+         * maps the Nth (0-based), which quiesce must refuse: one folded
+         * at the overflow (5), or the one recorded after it (4096). */
+        int nid = 4097, keep = getenv("CHURN_KEEP") ? atoi(getenv("CHURN_KEEP")) : -1;
+        unsigned long long *ids = calloc(nid, sizeof(*ids));
+        pthread_mutex_lock(&mu);
+        for (int i = 0; i < nid; i++) ids[i] = xreg_id(0x100000000ULL + (CUdeviceptr)i * SZ, 0);
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        int up[2], down[2];
+        if (!ids || pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]); close(down[1]);
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            start_ctl();
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = n_vallocs = 0;
+            if (keep >= 0 && keep < nid) {
+                PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = ids[keep],
+                                          .app_released = 1 }));
+                PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .nacc = 1, .acc = { rw_on(0) } }));
+            }
+            pthread_mutex_unlock(&mu);
+            int ok = 0;
+            for (int i = 0; i < nid; i++) {
+                char rq[64], r2[64] = "";
+                snprintf(rq, sizeof(rq), "live %llu", ids[i]);
+                ok += request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
+            }
+            char b;
+            if (write(up[1], ok == nid ? "1" : "0", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
+            _exit(0);
+        }
+        close(up[1]); close(down[0]);
+        char b = 0;
+        if (read(up[0], &b, 1) != 1) return 4;
+        pthread_mutex_lock(&mu);
+        while (n_xregs) xreg_del(n_xregs - 1);  /* this process frees them all */
+        pthread_mutex_unlock(&mu);
+        char rep[512];
+        do_quiesce(rep, sizeof(rep));
+        for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+        printf("asked=%c quiesce1=%s\n", b, rep[0] ? rep : "ok");
+        gate_open();
+        do_quiesce(rep, sizeof(rep));  /* recomputed, never latched */
+        for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+        printf("quiesce2=%s\n", rep[0] ? rep : "ok");
+        gate_open();
+        if (write(down[1], "x", 1) != 1) return 5;
+        waitpid(k, NULL, 0);
+        return 0;
+    }
     if (!strcmp(c, "rev_restart_start") || !strcmp(c, "rev_restart_ctl")) {
         /* Review of #3996: an importer resolved our fd export (id 1) and still maps
          * it. A CRIU restore keeps every pid but changes what
@@ -1749,8 +1821,9 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "xpeers_full")) {
-        /* More importers than the table holds: the ones not recorded can
-         * never be asked, so every quiesce refuses from then on. */
+        /* More records than the table holds: they are folded into one per
+         * process, which quiesce asks ("ids"). The process here (the test
+         * runner) is live and answers nothing, so it may map them: refused. */
         CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
         (void)h;
 #ifdef XPEER_MAX
@@ -1760,7 +1833,7 @@ int main(int argc, char **argv)
         for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(1000 + i, getppid(), 0);
         pthread_mutex_unlock(&mu);
 #endif
-        printf("recorded=%d\n", n_xpeers);
+        printf("recorded=%d folded=%d\n", n_xpeers, n_xanys);
         quiesce();
         gate_open();
         return 0;
@@ -1768,10 +1841,10 @@ int main(int argc, char **argv)
     if (!strcmp(c, "xpeers_full_stale") || !strcmp(c, "xpeers_full_restored")) {
         /* Review of #3996 (P3): a full table of records whose processes
          * are gone ("stale": a pid that exited and was reaped) is pruned
-         * before a new record is refused, so nothing latches.
-         * "restored": a live process whose start time differs, as every
-         * one does after a restore before "load": never pruned (a start
-         * time is compared only at quiesce), so the table latches. */
+         * before anything is folded. "restored": a live process whose start
+         * time differs, as every one does after a restore before "load":
+         * never pruned (a start time is compared only at quiesce), so its
+         * records are folded, not dropped. */
         int restored = !strcmp(c, "xpeers_full_restored");
         char st;
         unsigned long long real = 0;
@@ -1786,7 +1859,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < XPEER_MAX; i++) xpeer_put(1000 + i, restored ? getppid() : gone, restored ? real + 1 : 0);
         int full = n_xpeers;
         xpeer_put(id, getppid(), real);
-        printf("full=%d recorded=%d lost=%d\n", full, n_xpeers, xpeers_lost);
+        printf("full=%d recorded=%d folded=%d\n", full, n_xpeers, n_xanys);
         pthread_mutex_unlock(&mu);
         quiesce();
         gate_open();
@@ -2245,6 +2318,21 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["remap2_ok"] == "0", out)
         self.assertEqual((out["close2"], out["left_after_close2"], out["maps_after_close2"]), ("0", "0", "0"), out)
 
+    def test_granule_whose_map_back_and_cleanup_unmap_fail_is_not_gone(self):
+        # Pass 15 (P2): at the second release the third granule will not
+        # unmap; mapping the first back works, its access fails, and the
+        # cleanup unmap of it fails too. It was recorded as gone (not
+        # mapped): the app's close skipped it, and the driver refused the
+        # address free under that mapping. A granule is gone only once
+        # its unmap succeeded.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_UNMAP_FAIL_ONCE="0x50100000",
+                            STUB_SETACC_FAIL_VA="0x50000000", STUB_SETACC_FAIL_NTH="2",
+                            STUB_UNMAP_FAIL_VA="0x50000000", STUB_UNMAP_FAIL_NTH="3", STUB_AFREE_STRICT="1",
+                            IPC_CLOSE_AFTER="1")
+        self.assertEqual(out["release2_ok"], "0", out)
+        self.assertEqual(out["remap2_ok"], "0", out)
+        self.assertEqual((out["close2"], out["left_after_close2"], out["maps_after_close2"]), ("0", "0", "0"), out)
+
     def test_granule_left_by_a_failed_dead_map_is_recorded(self):
         # CodeRabbit (#3996): the third granule fails to map and the
         # second will not unmap in the cleanup. Before, nothing recorded
@@ -2267,6 +2355,25 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual((out["mapped5"], out["maps_down"]), ("1", "1"), out)  # as the test above
         self.assertEqual(out["release_after_failed_remap_ok"], "1", out)
         self.assertEqual((out["left_after_release"], out["dead_held"]), ("0", "0"), out)
+
+    def test_importer_churn_past_the_record_table_does_not_refuse(self):
+        # Pass 15 (P2): 4,097 exports opened and closed by one live
+        # importer, then freed here. The importer maps none: quiesce
+        # passes, every time (no latched refusal).
+        out = self.probe("xpeer_churn")
+        self.assertEqual(out["asked"], "1", out)
+        self.assertTrue(out["quiesce1"].startswith("ok"), out)
+        self.assertTrue(out["quiesce2"].startswith("ok"), out)
+
+    def test_importer_churn_past_the_record_table_still_finds_a_mapping(self):
+        # The same, but the importer still maps one of the freed exports:
+        # one whose record the overflow folded, or the one recorded after
+        # the overflow. Both refused, every time.
+        for keep in ("5", "4096"):
+            out = self.probe("xpeer_churn", stub_env={"CHURN_KEEP": keep})
+            self.assertEqual(out["asked"], "1", out)
+            for q in ("quiesce1", "quiesce2"):
+                self.assertIn("was_freed_by_this_process_while_pid", out[q], "keep %s: %s" % (keep, out))
 
     def test_failed_address_free_of_a_dead_range_is_retried(self):
         # CodeRabbit (#3996, DMGDr): the close dropped the record before the
@@ -2385,23 +2492,28 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["leader_zombie"], "1", out)
         self.assertTrue(out["quiesce"].startswith("err export id 1 was freed by this process while pid "), out)
 
-    def test_importer_table_full_refuses_every_quiesce(self):
+    def test_full_importer_table_folds_and_asks_the_process(self):
+        # Pass 15 (P2): a full table no longer latches a refusal. Its
+        # records are folded into one per process, which quiesce asks; a
+        # live one that cannot answer may map them: refused.
         out = self.probe("xpeers_full")
-        self.assertEqual(out["recorded"], "4096", out)
-        self.assertTrue(out["quiesce"].startswith("err export importers were not all recorded"), out)
+        self.assertEqual((out["recorded"], out["folded"]), ("1", "1"), out)
+        self.assertTrue(out["quiesce"].startswith("err busy (pid %d, which may map exports" % os.getpid()), out)
         self.assertEqual(out["gates_closed"], "0", out)
 
     def test_full_importer_table_prunes_gone_processes_first(self):
         out = self.probe("xpeers_full_stale")
-        self.assertEqual((out["full"], out["recorded"], out["lost"]), ("4096", "1", "0"), out)
+        self.assertEqual((out["full"], out["recorded"], out["folded"]), ("4096", "1", "0"), out)
         self.assertEqual(out["quiesce"], "ok quiesced", out)
 
     def test_full_importer_table_never_prunes_a_live_process_by_start_time(self):
         # Re-review: after a restore and before "load", every live importer's
         # start time differs; the prune must not drop it unasked.
         out = self.probe("xpeers_full_restored")
-        self.assertEqual((out["full"], out["recorded"], out["lost"]), ("4096", "4096", "1"), out)
-        self.assertTrue(out["quiesce"].startswith("err export importers were not all recorded"), out)
+        self.assertEqual((out["full"], out["recorded"], out["folded"]), ("4096", "1", "1"), out)
+        # At quiesce (as for every record) a start time that differs is
+        # another process: the folded record is dropped there, not before.
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
 
     def test_live_request_logs_no_stale_reply(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "livelog"], capture_output=True, text=True, timeout=60)

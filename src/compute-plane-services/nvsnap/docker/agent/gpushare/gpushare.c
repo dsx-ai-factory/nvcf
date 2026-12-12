@@ -653,11 +653,25 @@ static int ipc_freed_has(unsigned long long id)
     return 0;
 }
 
-/* At most this many records: one that cannot be kept (full, or out of
- * memory) latches xpeers_lost, and every later "quiesce" refuses, since
- * that importer could never be asked (invariant 12). */
+/* At most this many records. When full (after dropping those of
+ * processes that are gone), or out of memory, the records are folded into
+ * one per process (xanys): that process may map any export of ours, and
+ * "quiesce" asks it which ("ids") and records those again. Nothing is
+ * lost, so nothing latches a refusal: a long-lived importer that opens
+ * and closes many exports is asked once, then has no records left
+ * (invariant 12). */
 #define XPEER_MAX 4096
-static int xpeers_lost;
+struct xany { int pid; unsigned long long start; };
+VEC(struct xany, xanys);
+/* The largest "ids" reply: more ids than fit refuse ("err many"). */
+#define XANY_REPLY 32768
+
+static void xany_add(int pid, unsigned long long start)
+{
+    for (int i = 0; i < n_xanys; i++)
+        if (xanys[i].pid == pid && xanys[i].start == start) return;
+    PUSH(xanys, ((struct xany){ pid, start }));
+}
 
 /* Record (or refresh) that pid resolved id; start 0 = unknown (asked,
  * never cleared unasked). An id already gone here (a fabric handle record
@@ -668,14 +682,15 @@ static int xpeers_lost;
  * only at quiesce, never at the prune: before "load" a restored, live
  * importer's start time differs too (see do_load). Unreadable counts
  * as there (asked). */
-static int xpeer_gone(int i, int by_start)
+static int pid_gone(int pid, unsigned long long was, int by_start)
 {
     char st = 0;
     unsigned long long start = 0;
-    int ps = proc_start(xpeers[i].pid, &st, &start);
-    return ps == -1 ||
-           (ps == 0 && (st == 'Z' || st == 'X' || (by_start && xpeers[i].start && start != xpeers[i].start)));
+    int ps = proc_start(pid, &st, &start);
+    return ps == -1 || (ps == 0 && (st == 'Z' || st == 'X' || (by_start && was && start != was)));
 }
+
+static int xpeer_gone(int i, int by_start) { return pid_gone(xpeers[i].pid, xpeers[i].start, by_start); }
 
 static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
 {
@@ -691,12 +706,15 @@ static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
     if (n_xpeers >= XPEER_MAX)  /* full: first drop the records of processes that are gone */
         for (int i = n_xpeers - 1; i >= 0; i--)
             if (xpeer_gone(i, 0)) DEL(xpeers, i);
+    if (n_xpeers >= XPEER_MAX) {  /* still full: one record per process (xanys) */
+        logf_("export importers: %d records folded into one per process (asked at quiesce)", n_xpeers);
+        for (int i = 0; i < n_xpeers; i++) xany_add(xpeers[i].pid, xpeers[i].start);
+        n_xpeers = 0;
+    }
     if (n_xpeers == cap_xpeers) {
-        void *p = n_xpeers < XPEER_MAX ? realloc(xpeers, (cap_xpeers ? 2 * cap_xpeers : 16) * sizeof(*xpeers)) : NULL;
-        if (!p) {
-            if (!xpeers_lost) logf_("export importers: record of pid %d for id %llu lost (table %s)", pid, id,
-                                    n_xpeers < XPEER_MAX ? "out of memory" : "full");
-            xpeers_lost = 1;
+        void *p = realloc(xpeers, (cap_xpeers ? 2 * cap_xpeers : 16) * sizeof(*xpeers));
+        if (!p) {  /* out of memory: this one as a folded record */
+            xany_add(pid, start);
             return;
         }
         xpeers = p;
@@ -1370,18 +1388,21 @@ static CUresult dead_unmap(struct map *m)
     for (; o < m->size; o += g)
         if ((r = REAL(r_unmap, "cuMemUnmap")(m->va + o, g)) != CUDA_SUCCESS) break;
     if (r == CUDA_SUCCESS) return r;
-    for (size_t b = 0; b < o; b += g)
-        if (REAL(r_map, "cuMemMap")(m->va + b, g, 0, dead_h[m->dead_dev], 0) != CUDA_SUCCESS ||
-            REAL(r_set_access, "cuMemSetAccess")(m->va + b, g, m->acc, m->nacc) != CUDA_SUCCESS) {
-            logf_("stale CUDA IPC mapping %#llx+%zu: granule %#llx neither unmaps nor maps back", (unsigned long long)m->va,
-                  m->size, (unsigned long long)(m->va + b));
-            /* [b, o) is unmapped now (a granule whose access failed is unmapped first). */
-            if (b < o) REAL(r_unmap, "cuMemUnmap")(m->va + b, g);
-            if (!(m->gone = calloc(ng, 1))) { logf_("out of memory"); abort(); }  /* as PUSH */
-            for (size_t k = b / g; k < o / g; k++) m->gone[k] = 1;
-            m->down = 1;
-            break;
-        }
+    for (size_t b = 0; b < o; b += g) {
+        int mapped = REAL(r_map, "cuMemMap")(m->va + b, g, 0, dead_h[m->dead_dev], 0) == CUDA_SUCCESS;
+        if (mapped && REAL(r_set_access, "cuMemSetAccess")(m->va + b, g, m->acc, m->nacc) == CUDA_SUCCESS) continue;
+        logf_("stale CUDA IPC mapping %#llx+%zu: granule %#llx neither unmaps nor maps back", (unsigned long long)m->va,
+              m->size, (unsigned long long)(m->va + b));
+        /* (b, o) is unmapped. Granule b is gone only if it is unmapped:
+         * its map failed, or it unmaps now after its access failed. One
+         * still mapped stays recorded, so close and "release" unmap it
+         * (a reservation with a mapping in it cannot be freed). */
+        int b_gone = !mapped || REAL(r_unmap, "cuMemUnmap")(m->va + b, g) == CUDA_SUCCESS;
+        if (!(m->gone = calloc(ng, 1))) { logf_("out of memory"); abort(); }  /* as PUSH */
+        for (size_t k = b / g + !b_gone; k < o / g; k++) m->gone[k] = 1;
+        m->down = 1;
+        break;
+    }
     return r;
 }
 
@@ -2100,9 +2121,37 @@ static void do_quiesce(char *reply, size_t n)
      * here, where processes quiesce one at a time, so a peer that
      * quiesced earlier (the one whose release would drop the last copy)
      * answers at once. Refused before any rank releases. */
-    if (!reply[0] && xpeers_lost)
-        snprintf(reply, n, "err export importers were not all recorded (table full or out of memory): one may map "
-                 "an export this process frees, and cannot be asked (cold start)");
+    /* Folded records (xanys) first: each process says which of our ids
+     * it still maps, and those are recorded again (and asked below). */
+    for (int i = n_xanys - 1; !reply[0] && i >= 0; i--) {
+        struct xany a = xanys[i];
+        if (pid_gone(a.pid, a.start, 1)) {
+            DEL(xanys, i);
+            continue;
+        }
+        char req[32];
+        static char rep[XANY_REPLY];
+        rep[0] = 0;
+        snprintf(req, sizeof(req), "ids %d", (int)getpid());
+        int r = request(a.pid, req, -1, rep, sizeof(rep), NULL);
+        if (r < 0 && kill(a.pid, 0) < 0 && errno == ESRCH) {
+            DEL(xanys, i);
+            continue;
+        }
+        if (r < 0 || strncmp(rep, "ids", 3) || (rep[3] && rep[3] != ' ')) {
+            snprintf(reply, n, "err busy (pid %d, which may map exports of this process, answers \"%.20s\" when "
+                     "asked which)", a.pid, r < 0 ? "no reply" : rep);
+            break;
+        }
+        DEL(xanys, i);
+        char *q = rep + 3, *e;
+        for (unsigned long long id; (id = strtoull(q, &e, 10)) || e != q; q = e) xpeer_put(id, a.pid, a.start);
+    }
+    /* Folded again (a process still maps more ids than the table holds):
+     * not asked, so not proven. */
+    if (!reply[0] && n_xanys)
+        snprintf(reply, n, "err %d process(es) map more exports of this process than can be recorded (%d): "
+                 "cold start", n_xanys, XPEER_MAX);
     for (int i = n_xpeers - 1; !reply[0] && i >= 0; i--) {
         char req[64], rep[32] = "";
         int changed = 0;
@@ -3146,6 +3195,22 @@ static void do_live(unsigned long long id, int s)
     msg_send(s, ok ? "ok" : freed ? "err freed ipc" : "err gone", -1);
 }
 
+/* "ids PID": which ids of process PID's exports does this process still
+ * map (or hold)? As "maps", for every id at once. */
+static void do_ids(const char *args, int s)
+{
+    int pid = 0;
+    if (sscanf(args, "%d", &pid) != 1) { msg_send(s, "err usage", -1); return; }
+    static char rep[XANY_REPLY];
+    size_t at = (size_t)snprintf(rep, sizeof(rep), "ids");
+    if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
+    for (int i = 0; at < sizeof(rep) && i < n_imps; i++)
+        if (imps[i].peer == pid && imps[i].key && !imps[i].released && imp_live(i))
+            at += (size_t)snprintf(rep + at, sizeof(rep) - at, " %llu", imps[i].key);
+    pthread_mutex_unlock(&mu);
+    msg_send(s, at < sizeof(rep) ? rep : "err many", -1);
+}
+
 /* "maps PID ID": process PID freed its export ID; does this process
  * still map (or hold) its import of it? */
 static void do_maps(const char *args, int s)
@@ -3818,6 +3883,7 @@ static void serve(int s)
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
     else if (!strncmp(buf, "live ", 5)) do_live(strtoull(buf + 5, NULL, 10), s);
     else if (!strncmp(buf, "maps ", 5)) do_maps(buf + 5, s);
+    else if (!strncmp(buf, "ids ", 4)) do_ids(buf + 4, s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
      * (busy state lock, not quiesced, a GIN or RMA context, an export it

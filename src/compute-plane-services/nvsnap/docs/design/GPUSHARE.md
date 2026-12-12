@@ -756,9 +756,14 @@ rollback.
   `whosefab`, `export`, `live`), at most 4096 of them. A full table first
   drops the records of processes that are gone or exited (never by start
   time: before `load`, a restored, live importer's start time differs
-  too); one it still cannot keep (full, or out of memory) makes every later `quiesce`
-  refuse (`err export
-  importers were not all recorded`). Its own frees after its `quiesce`
+  too). If it is still full, or out of memory, its records are folded
+  into one per process. That process may map any of its ids, so
+  `quiesce` asks it `ids <pid>` (the ids of this process it still maps)
+  and records those again, to be asked as below. Nothing is dropped and
+  no refusal is latched: a long-lived importer that opens and closes
+  many exports is asked once. A process that does not answer refuses as
+  `busy`; one that still maps more ids than the table holds refuses.
+  Its own frees after its `quiesce`
   (`cuMemFree`, as `cuMemUnmap`) wait in the memory gate until the gates
   open again. Once such an id dies, the exporter's own
   `quiesce` asks each of those processes `maps <pid> <id>`. Processes
