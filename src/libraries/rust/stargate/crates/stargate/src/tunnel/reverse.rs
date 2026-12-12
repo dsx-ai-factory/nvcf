@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use quinn::{Connection, Endpoint, EndpointConfig};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, info, info_span, warn};
 
@@ -134,6 +135,7 @@ impl QuicHttpProxy {
         self: &Arc<Self>,
         state: Arc<StargateState>,
         tasks: CriticalTaskGroup,
+        close_tunnels: CancellationToken,
         forwarding: Option<Arc<dyn ForwardingResolver>>,
         socket: std::net::UdpSocket,
         metrics: Arc<StargateMetrics>,
@@ -180,6 +182,7 @@ impl QuicHttpProxy {
             .context("build relay endpoints")?,
         );
 
+        let mut reload_stopped = None;
         if let Some(reloader) = self.config.server_identity_reloader.clone() {
             let status = metrics.tls_identity();
             status.set_validity(reloader.current_validity());
@@ -196,7 +199,11 @@ impl QuicHttpProxy {
                 poll_interval: self.config.tls_reload_interval,
                 status,
             };
+            let reload_done = CancellationToken::new();
+            let reload_done_guard = reload_done.clone().drop_guard();
+            reload_stopped = Some(reload_done);
             tasks.spawn_critical("reverse tunnel TLS reload", move |stop| async move {
+                let _reload_done = reload_done_guard;
                 reload
                     .run(stop, move |outcome| {
                         metrics.tls_reloads_total(outcome).inc();
@@ -218,11 +225,12 @@ impl QuicHttpProxy {
         let listener_span = info_span!("reverse_tunnel_listener", addr = %bound_addr);
         tasks.spawn_critical("reverse tunnel listener", move |stop| {
             async move {
-                loop {
+                let stopped_by_shutdown = loop {
                     tokio::select! {
-                        _ = stop.cancelled() => break,
+                        biased;
+                        _ = stop.cancelled() => break true,
                         incoming = endpoint.accept() => {
-                            let Some(incoming) = incoming else { break };
+                            let Some(incoming) = incoming else { break false };
                             let dispatch = dispatch.clone();
                             let connection_span = info_span!("reverse_tunnel_connection", port = dispatch.listen_port);
                             listener_tasks.spawn(async move {
@@ -232,6 +240,23 @@ impl QuicHttpProxy {
                             }.instrument(connection_span));
                         }
                     }
+                };
+                if stopped_by_shutdown && !close_tunnels.is_cancelled() {
+                    endpoint.set_server_config(None);
+                    info!(
+                        active_connections = endpoint.open_connections(),
+                        "reverse tunnel listener stopped accepting new connections; draining active tunnels"
+                    );
+                    if let Some(reload_done) = reload_stopped {
+                        tokio::select! {
+                            biased;
+                            _ = close_tunnels.cancelled() => {}
+                            _ = reload_done.cancelled() => {
+                                endpoint.set_server_config(None);
+                            }
+                        }
+                    }
+                    close_tunnels.cancelled().await;
                 }
                 endpoint.close(0u32.into(), b"shutdown");
                 Ok(())

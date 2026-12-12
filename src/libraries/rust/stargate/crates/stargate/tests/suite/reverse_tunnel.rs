@@ -1212,3 +1212,273 @@ async fn reverse_backend_drain_during_hung_health_probe_fails_no_requests() {
     reg_a.stop();
     Arc::into_inner(stargate).unwrap().shutdown().await;
 }
+
+/// Chat backend that streams an initial SSE chunk immediately when `hold` is set,
+/// then pauses before emitting the remaining chunk and `[DONE]` until `release`.
+struct HeldStreamingBackend {
+    addr: SocketAddr,
+    hold: Arc<AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+async fn start_held_streaming_backend(model: &str) -> HeldStreamingBackend {
+    let hold = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let model = model.to_string();
+    let handler_hold = hold.clone();
+    let handler_release = release.clone();
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(
+                move |axum::Json(_req): axum::Json<crate::common::ChatRequest>| {
+                    let held = handler_hold.load(Ordering::SeqCst);
+                    let release = handler_release.clone();
+                    let model = model.clone();
+                    async move {
+                        let stream = async_stream::stream! {
+                            yield Ok::<_, std::convert::Infallible>(
+                                axum::response::sse::Event::default().data(
+                                    serde_json::json!({
+                                        "id": "chunk-1",
+                                        "object": "chat.completion.chunk",
+                                        "model": model,
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {"role": "assistant", "content": "Hello"},
+                                            "finish_reason": null,
+                                        }],
+                                    })
+                                    .to_string(),
+                                ),
+                            );
+                            if held {
+                                release.notified().await;
+                            }
+                            yield Ok(
+                                axum::response::sse::Event::default().data(
+                                    serde_json::json!({
+                                        "id": "chunk-1",
+                                        "object": "chat.completion.chunk",
+                                        "model": model,
+                                        "choices": [{
+                                            "index": 0,
+                                            "delta": {"content": " world!"},
+                                            "finish_reason": "stop",
+                                        }],
+                                    })
+                                    .to_string(),
+                                ),
+                            );
+                            yield Ok(axum::response::sse::Event::default().data("[DONE]"));
+                        };
+                        axum::response::sse::Sse::new(stream).into_response()
+                    }
+                },
+            ),
+        )
+        .route("/health", get(|| async { "ok" }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    HeldStreamingBackend {
+        addr,
+        hold,
+        release,
+    }
+}
+
+/// Regression (#4184): a draining Stargate router closed its reverse tunnel
+/// endpoint immediately when `begin_shutdown` fired, cutting in-flight
+/// streaming requests instead of keeping reverse tunnels open until the
+/// HTTP proxy finishes draining or the drain timeout expires.
+#[tokio::test]
+async fn reverse_router_shutdown_drains_in_flight_stream_until_drain_timeout() {
+    struct Case {
+        name: &'static str,
+        drain_timeout: Duration,
+        release_after: Duration,
+        completes_within_timeout: bool,
+    }
+    let cases = [
+        // Longer than Pylon's 5 s task shutdown timeout when the router closes
+        // its gRPC registration stream on shutdown.
+        Case {
+            name: "in-flight stream finishes within drain timeout",
+            drain_timeout: Duration::from_secs(15),
+            release_after: Duration::from_secs(6),
+            completes_within_timeout: true,
+        },
+        Case {
+            name: "drain timeout shorter than in-flight stream",
+            drain_timeout: Duration::from_secs(1),
+            release_after: Duration::from_secs(4),
+            completes_within_timeout: false,
+        },
+    ];
+
+    for case in cases {
+        let name = case.name;
+        let stargate = ReverseStargate::start("test-sg-rt-router-drain").await;
+        let backend = start_held_streaming_backend("rt-router-drain-model").await;
+        let mut reg = stargate.register_backend(
+            "rt-router-drain-inst",
+            backend.addr,
+            "rt-router-drain-model",
+        );
+        stargate.wait_for_routing("rt-router-drain-model").await;
+        backend.hold.store(true, Ordering::SeqCst);
+
+        let mut resp = stargate
+            .post_streaming_chat("rt-router-drain-model", "req-rt-router-drain")
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{name}");
+
+        // Wait until the first SSE chunk has arrived so the response is
+        // actively streaming over the reverse tunnel when shutdown starts.
+        let first_chunk = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+            .await
+            .expect("first SSE chunk should arrive within 5s")
+            .expect("first SSE chunk should succeed")
+            .expect("first SSE chunk should be present");
+        let mut body = String::from_utf8(first_chunk.to_vec()).expect("valid utf-8 chunk");
+        assert!(
+            body.contains("Hello"),
+            "{name}: expected initial chunk content, got: {body:?}"
+        );
+
+        let stream_task = tokio::spawn(async move {
+            let mut rest = Vec::new();
+            while let Some(chunk) = resp.chunk().await? {
+                rest.extend_from_slice(&chunk);
+            }
+            Ok::<String, reqwest::Error>(String::from_utf8(rest).expect("valid utf-8 body"))
+        });
+
+        let reverse_addr = stargate.reverse_addr;
+        let handle = stargate.handle;
+        let shutdown = tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            handle.begin_shutdown();
+            let completed = handle.wait_for_shutdown(case.drain_timeout).await;
+            (started.elapsed(), completed)
+        });
+
+        // Give shutdown a moment to enter draining mode, then verify new reverse
+        // tunnel connections are refused while existing tunnels keep draining.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut new_tunnel_cfg = ReverseQuicTunnelConfig::new(
+            format!("localhost:{}", reverse_addr.port()),
+            "rt-router-drain-new".to_string(),
+            format!("http://{}", backend.addr),
+        );
+        new_tunnel_cfg.quic_insecure = true;
+        let connect_res = tokio::time::timeout(
+            Duration::from_millis(400),
+            start_reverse_quic_tunnel(new_tunnel_cfg),
+        )
+        .await;
+        assert!(
+            !matches!(connect_res, Ok(Ok(_))),
+            "{name}: draining router must not accept new reverse tunnel connections"
+        );
+
+        let release = backend.release.clone();
+        let release_after = case.release_after;
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(release_after).await;
+            release.notify_one();
+        });
+
+        let (shutdown_took, completed) = shutdown.await.unwrap();
+        if case.completes_within_timeout {
+            assert!(
+                completed,
+                "{name}: router shutdown should complete cleanly after stream finishes (took {shutdown_took:?})"
+            );
+            assert!(
+                shutdown_took >= case.release_after,
+                "{name}: router should wait for the in-flight stream before completing shutdown (took {shutdown_took:?})"
+            );
+            let rest = stream_task
+                .await
+                .unwrap()
+                .expect("in-flight streaming response should complete without error");
+            body.push_str(&rest);
+            let events = parse_sse_events(&body).expect("response should be valid SSE");
+            assert_sse_done(&events);
+            assert_eq!(
+                chat_completion_contents(&events),
+                vec!["Hello", " world!"],
+                "{name}: full streamed content should arrive"
+            );
+        } else {
+            assert!(
+                !completed,
+                "{name}: router shutdown should time out when stream outlives drain timeout (took {shutdown_took:?})"
+            );
+            assert!(
+                shutdown_took < case.drain_timeout + Duration::from_secs(1),
+                "{name}: router shutdown should stop waiting at drain timeout (took {shutdown_took:?})"
+            );
+            // Once drain timeout expires, the router closes its reverse tunnels,
+            // cutting the in-flight stream before the backend releases it.
+            let stream_outcome = tokio::time::timeout(Duration::from_secs(2), stream_task)
+                .await
+                .expect("stream should terminate promptly after drain timeout expires")
+                .unwrap();
+            let completed_cleanly = match stream_outcome {
+                Ok(rest) => {
+                    body.push_str(&rest);
+                    parse_sse_events(&body).is_ok_and(|events| {
+                        events
+                            .last()
+                            .is_some_and(|event| event.data.trim() == "[DONE]")
+                    })
+                }
+                Err(_) => false,
+            };
+            assert!(
+                !completed_cleanly,
+                "{name}: stream outliving drain timeout should be cut off when timeout expires"
+            );
+        }
+
+        releaser.abort();
+        reg.stop();
+    }
+}
+
+/// Regression (#4184): keeping reverse tunnels open while draining in-flight
+/// HTTP proxy requests must not delay router shutdown when connected reverse
+/// tunnels are idle.
+#[tokio::test]
+async fn reverse_router_shutdown_with_idle_tunnel_completes_promptly() {
+    let stargate = ReverseStargate::start("test-sg-rt-idle-shutdown").await;
+    let backend_addr = start_dummy_backend("rt-idle-shutdown-model").await;
+    let mut reg = stargate.register_backend(
+        "rt-idle-shutdown-inst",
+        backend_addr,
+        "rt-idle-shutdown-model",
+    );
+    stargate.wait_for_routing("rt-idle-shutdown-model").await;
+
+    let started = tokio::time::Instant::now();
+    stargate.handle.begin_shutdown();
+    assert!(
+        stargate
+            .handle
+            .wait_for_shutdown(Duration::from_secs(5))
+            .await,
+        "router with an idle reverse tunnel should finish shutting down cleanly"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "idle router shutdown should complete promptly, took {:?}",
+        started.elapsed()
+    );
+
+    reg.stop();
+}
