@@ -2248,7 +2248,19 @@ func placeholderWaitError(pods []corev1.Pod, leader *corev1.Pod, key string, wai
 func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod, key string, size int) {
 	a := c.a
 	log := a.log.WithFields(logrus.Fields{"criuGroup": key, "pod": leader.Namespace + "/" + leader.Name, "size": size})
-	if ok, err := c.beginAttempt(ctx, key, leader); err != nil || !ok {
+	ok, err := c.beginAttempt(ctx, key, leader)
+	if !errors.Is(err, errAttemptsFull) {
+		c.attemptsFullSince.Delete(leader.UID)
+	} else if first, _ := c.attemptsFullSince.LoadOrStore(leader.UID, time.Now()); time.Since(first.(time.Time)) > groupPlaceholderWait {
+		// A record full of running instances' attempts may stay so: after
+		// the placeholder wait, the instance ends as a node refusal, so
+		// the configuration starts cold for the hold rather than waiting
+		// without end.
+		c.attemptsFullSince.Delete(leader.UID)
+		c.failGroup(ctx, leader, key, false, fmt.Errorf("%w; waited %s", errAttemptsFull, groupPlaceholderWait), log)
+		return
+	}
+	if err != nil || !ok {
 		// Another live leader drives the instance's restore, or the
 		// record cannot be read: the leader's next event asks again.
 		log.WithError(err).WithField("held", err == nil).Info("CRIU group restore: not starting; trying again on the leader's next event")
@@ -2897,9 +2909,16 @@ const groupAttemptsMax = 256
 var errAttemptsFull = errors.New("the group record holds the attempts of too many running instances")
 
 // groupAttemptKey is the record key of pod's instance's restore attempt:
-// the same for every rank of the instance (instanceIdentity).
+// the same for every rank of the instance (instanceIdentity). The replicas
+// of a Deployment share their ReplicaSet but are each an instance of one
+// pod (instanceRanks), so theirs is keyed by the pod: one replica's
+// restore never holds another's.
 func groupAttemptKey(pod *corev1.Pod) string {
-	sum := sha256.Sum256([]byte(pod.Namespace + "\x00" + instanceIdentity(pod)))
+	id := instanceIdentity(pod)
+	if o := metav1.GetControllerOf(pod); o != nil && o.Kind == "ReplicaSet" && strings.HasPrefix(id, "owner:") {
+		id = "pod:" + string(pod.UID)
+	}
+	sum := sha256.Sum256([]byte(pod.Namespace + "\x00" + id))
 	return groupAttemptPrefix + hex.EncodeToString(sum[:8])
 }
 
@@ -3277,7 +3296,7 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		return true
 	}
 	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) || errors.Is(cause, errWatchedPodsFull) || errors.Is(cause, errPeerAgentUnanswered) ||
-		errors.Is(cause, errRestoreUnsettled) {
+		errors.Is(cause, errRestoreUnsettled) || errors.Is(cause, errAttemptsFull) {
 		n, _ := strconv.Atoi(d[groupNodeRefusalsKey])
 		d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
 		d[groupLastNodeRefusalAtKey] = time.Now().UTC().Format(time.RFC3339)
