@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -1629,4 +1630,20 @@ func boolToFloat(b bool) float64 {
 		return 1
 	}
 	return 0
+}
+
+// BoundedImageRegistry maps an unbounded registry string parsed from user input
+// to a bounded set to prevent cardinality exhaustion in Prometheus metrics.
+func BoundedImageRegistry(reg string) string {
+	reg = strings.ToLower(reg)
+	switch {
+	case strings.HasSuffix(reg, "nvcr.io"): return "nvcr.io"
+	case reg == "docker.io" || reg == "registry-1.docker.io": return "docker.io"
+	case reg == "ghcr.io": return "ghcr.io"
+	case reg == "quay.io": return "quay.io"
+	case strings.HasSuffix(reg, "amazonaws.com"): return "ecr"
+	case strings.HasSuffix(reg, "pkg.dev") || strings.HasSuffix(reg, "gcr.io"): return "gcr"
+	case strings.HasSuffix(reg, "azurecr.io"): return "acr"
+	default: return "other"
+	}
 }
