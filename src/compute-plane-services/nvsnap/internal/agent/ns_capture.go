@@ -2083,6 +2083,24 @@ func (a *Agent) writeNamespaceRegistrations(ctx context.Context, rec nscapture.R
 	// has none kept fails the restore (writeRegistrations) rather than
 	// restore unroutable.
 	data := map[string]string{}
+	// The captured namespace's Services (ExternalName aside), as a group
+	// record's kubeServices: a restore into another namespace judges the
+	// names that resolve through them (namespaceLocal). Not recorded:
+	// none kept, and every such name is refused (fail closed).
+	if rec.ServicesRecorded && rec.Namespace != "" {
+		names := []string{}
+		for _, s := range rec.Services {
+			name, kind, _ := strings.Cut(s, "=")
+			if kind != nscapture.ExternalNameService {
+				names = append(names, name)
+			}
+		}
+		b, err := json.Marshal(names)
+		if err != nil {
+			return nil, err
+		}
+		data[fmt.Sprintf(kubeServicesKey, rec.Namespace)] = string(b)
+	}
 	var ranks []*corev1.Pod
 	for i, p := range ph {
 		if i >= len(rec.GPU) || !rec.GPU[i] {
