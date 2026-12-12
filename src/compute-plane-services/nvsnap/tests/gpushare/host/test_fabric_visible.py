@@ -63,6 +63,7 @@ SRC = os.path.normpath(os.path.join(HERE, "../../../docker/agent/gpushare"))
 CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
 
 STUB = r"""
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -155,7 +156,9 @@ int stub_imp_read(CUdeviceptr va)
 CUresult cuMemExportToShareableHandle(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType t,
                                       unsigned long long f)
 {
-    (void)t; (void)f;
+    (void)f;
+    /* An fd export: a real fd (the peer receives it over the socket). */
+    if (t == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) return (*(int *)sh = open("/dev/null", O_RDONLY | O_CLOEXEC)) < 0;
     memset(sh, 0x40 + (int)h, sizeof(CUmemFabricHandle));
     return 0;
 }
@@ -194,9 +197,28 @@ CUresult cuMemGetAccess(unsigned long long *f, const CUmemLocation *l, CUdevicep
          ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE;
     return 0;
 }
+/* Every mapping: stub_h_at(va) is the handle mapped at exactly va (0:
+ * none), for mappings made one granule at a time. */
+static CUdeviceptr stub_mlog_va[1024];
+static CUmemGenericAllocationHandle stub_mlog_h[1024];
+static int stub_nmlog;
+CUmemGenericAllocationHandle stub_h_at(CUdeviceptr va)
+{
+    for (int i = stub_nmlog - 1; i >= 0; i--)
+        if (stub_mlog_va[i] == va) return stub_mlog_h[i];
+    return 0;
+}
+/* STUB_GRAN: the allocation granularity (default 2 MiB). */
+CUresult cuMemGetAllocationGranularity(size_t *g, const CUmemAllocationProp *p, CUmemAllocationGranularity_flags o)
+{
+    (void)p; (void)o;
+    *g = getenv("STUB_GRAN") ? strtoull(getenv("STUB_GRAN"), NULL, 0) : (2u << 20);
+    return 0;
+}
 CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
 {
     (void)s; (void)o; (void)f;
+    if (stub_nmlog < 1024) stub_mlog_va[stub_nmlog] = va, stub_mlog_h[stub_nmlog++] = h;
     if (h >= 200 && h <= 200 + NH && stub_nimp < 64) stub_imp_va[stub_nimp] = va, stub_imp_k[stub_nimp++] = h - 200;
     if (h >= 1 && h <= NH && !stub_va[h]) stub_va[h] = va;
     else if (h >= 1 && h <= NH && stub_va[h] != va && !stub_va2[h]) stub_va2[h] = va;
@@ -207,6 +229,8 @@ CUresult cuMemUnmap(CUdeviceptr va, size_t s)
     (void)s;
     for (int i = 0; i < stub_nimp; i++)
         if (stub_imp_va[i] == va) stub_imp_va[i] = 0;
+    for (int i = 0; i < stub_nmlog; i++)
+        if (stub_mlog_va[i] == va) stub_mlog_va[i] = 0;
     for (int i = 1; i <= NH; i++) {
         if (stub_va[i] == va) stub_va[i] = 0;
         if (stub_va2[i] == va) stub_va2[i] = 0;
@@ -265,6 +289,7 @@ PROBE = r"""
 
 extern unsigned char *stub_mem[];
 int stub_imp_read(CUdeviceptr va);
+CUmemGenericAllocationHandle stub_h_at(CUdeviceptr va);
 extern int stub_creates, stub_unmaps, stub_releases, stub_retains;
 extern unsigned stub_last_types;
 
@@ -1076,15 +1101,22 @@ int main(int argc, char **argv)
         waitpid(k, NULL, 0);
         return 0;
     }
-    if (!strcmp(c, "ipc_stale_cache")) {
-        /* UCX's cuda_ipc cache: an importer opened this process's
-         * allocation by CUDA IPC (a released import, mapped, ipc), and
-         * keeps the mapping cached after this process frees the
-         * allocation; it never touches it again. Both processes then
-         * quiesce. */
+    if (!strcmp(c, "ipc_dead")) {
+        /* UCX's cuda_ipc cache: a peer opened this process's allocation
+         * by CUDA IPC and keeps the mapping cached after this process
+         * frees it, never touching it again (Option B, struct imp,
+         * dead_ipc). IPC_FREE: how this process lets go of it, "free"
+         * (cuMemFree: proven), "unmap" (unmap and release: not proven),
+         * "none" (it stays live). IPC_MAPS: the peer's mappings of its
+         * import, "ipc", "two" (two CUDA IPC opens of it), "cumem" (a
+         * cuMem mapping), "mixed" (one of each). The peer then quiesces,
+         * releases and remaps, and with "two" closes the first range. */
+        const char *how = getenv("IPC_FREE"), *maps_kind = getenv("IPC_MAPS");
         CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
         pthread_mutex_lock(&mu);
-        unsigned long long id = xreg_id(0x10000000, 0);
+        PUSH(vallocs, ((struct valloc){ 0x10000000, SZ, h, 0, 0, NULL, NULL }));
+        n_lmaps = 0;
+        unsigned long long id = xreg_id(0x10000000, h);  /* cuIpcGetMemHandle's id */
         pthread_mutex_unlock(&mu);
         start_ctl();
         int up[2], down[2];
@@ -1095,34 +1127,100 @@ int main(int argc, char **argv)
             close(up[0]); close(down[1]);
             start_ctl();
             pthread_mutex_lock(&mu);
-            n_imps = n_maps = n_lmaps = n_xregs = 0;
+            n_imps = n_maps = n_lmaps = n_xregs = n_vallocs = 0;
             PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = id, .app_released = 1 }));
-            PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .ipc = 1 }));
+            struct map m = { .va = 0x50000000, .size = SZ, .imp = 0, .ipc = strcmp(maps_kind, "cumem") != 0,
+                             .nacc = 1, .acc = { rw_on(0) } };
+            PUSH(maps, m);
+            if (!strcmp(maps_kind, "two") || !strcmp(maps_kind, "mixed")) {
+                m.va = 0x60000000;
+                m.ipc = !strcmp(maps_kind, "two");
+                PUSH(maps, m);
+            }
             pthread_mutex_unlock(&mu);
-            char rq[64], r2[64] = "", b, rep[512];
+            char rq[64], r2[64] = "", b, rep[512], out[1024] = "", t[512];
             snprintf(rq, sizeof(rq), "live %llu", id);
             int ok = request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
             if (write(up[1], ok ? "1" : "0", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
-            do_quiesce(rep, sizeof(rep));  /* after the exporter freed it */
-            if (strncmp(rep, "ok", 2)) gate_open();
-            char out[256] = "";
-            snprintf(out, sizeof(out), "%s", rep[0] ? rep : "ok");
+            do_quiesce(rep, sizeof(rep));  /* after the exporter let go of it */
+            for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+            snprintf(out, sizeof(out), "importer_quiesce=%s", rep[0] ? rep : "ok");
+            if (!strncmp(rep, "ok", 2)) {
+                int c0 = stub_creates;
+                do_release(rep, sizeof(rep), NULL);
+                snprintf(t, sizeof(t), " release_ok=%d", !strncmp(rep, "ok", 2));
+                strcat(out, t);
+                do_remap(rep, sizeof(rep), NULL);
+                for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+                /* Each range, granule by granule (STUB_GRAN): what is
+                 * mapped there. dead: all of it the dead allocation. */
+                size_t g = getenv("STUB_GRAN") ? strtoull(getenv("STUB_GRAN"), NULL, 0) : SZ;
+                int mapped5 = 0, dead5 = 0, mapped6 = 0, dead6 = 0;
+                /* The dead allocation: one this process created, at remap. */
+                CUmemGenericAllocationHandle dh = stub_h_at(0x50000000);
+                if (dh < (CUmemGenericAllocationHandle)c0 + 1 || dh > 16) dh = 0;
+                for (size_t o = 0; o < SZ; o += g) {
+                    CUmemGenericAllocationHandle a = stub_h_at(0x50000000 + o), b6 = stub_h_at(0x60000000 + o);
+                    mapped5 += a != 0, dead5 += a && a == dh;
+                    mapped6 += b6 != 0, dead6 += b6 && b6 == dh;
+                }
+                int down5 = 0;
+                for (int j = 0; j < n_maps; j++) down5 += maps[j].down;
+                snprintf(t, sizeof(t), " remap=%s granules=%d mapped5=%d dead5=%d mapped6=%d dead6=%d maps_down=%d "
+                         "dead_created=%d", rep, (int)(SZ / g), mapped5, dead5, mapped6, dead6, down5, stub_creates - c0);
+                strcat(out, t);
+                if (dh) {  /* the dead page reads what it holds */
+                    stub_mem[dh][0] = 0x3c;
+                    snprintf(t, sizeof(t), " dead_reads=%d", stub_mem[stub_h_at(0x50000000)][0] == 0x3c);
+                    strcat(out, t);
+                }
+                if (!strcmp(maps_kind, "ipc") && dh) {
+                    /* A second checkpoint: "release" unmaps the dead
+                     * allocation and releases it (ours, not the app's);
+                     * "remap" creates it again. */
+                    int rel0 = stub_releases, c1 = stub_creates, left = 0;
+                    do_release(rep, sizeof(rep), NULL);
+                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o) != 0;
+                    snprintf(t, sizeof(t), " release2_ok=%d left_after_release2=%d released2=%d", !strncmp(rep, "ok", 2),
+                             left, stub_releases - rel0);
+                    strcat(out, t);
+                    do_remap(rep, sizeof(rep), NULL);
+                    left = 0;
+                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o) != 0;
+                    snprintf(t, sizeof(t), " remap2_ok=%d mapped_after_remap2=%d created2=%d", !strncmp(rep, "ok", 2),
+                             left, stub_creates - c1);
+                    strcat(out, t);
+                }
+                if (!strcmp(maps_kind, "two") && !strncmp(rep, "ok", 2)) {
+                    gate_open();  /* "resume": the app's close waits in the memory gate until then */
+                    int rel0 = stub_releases;
+                    CUresult cr = w_ipc_close(0x50000000);
+                    int left5 = 0, kept6 = 0;
+                    for (size_t o = 0; o < SZ; o += g) {
+                        left5 += stub_h_at(0x50000000 + o) != 0;
+                        kept6 += stub_h_at(0x60000000 + o) == dh;
+                    }
+                    snprintf(t, sizeof(t), " close=%d left5=%d kept6=%d dead_released=%d n_maps=%d", (int)cr, left5,
+                             kept6, stub_releases - rel0, n_maps);
+                    strcat(out, t);
+                }
+            }
             if (write(up[1], out, sizeof(out)) != sizeof(out)) _exit(1);
             sleep(60);
             _exit(0);
         }
         close(up[1]); close(down[0]);
-        char b = 0, iq[256] = "";
+        char b = 0, iq[1024] = "";
         if (read(up[0], &b, 1) != 1) return 4;
-        if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;  /* freed; the cache keeps its mapping */
+        if (!strcmp(how, "free") && w_free(0x10000000)) return 3;
+        if (!strcmp(how, "unmap") && (w_unmap(0x10000000, SZ) || w_release(h))) return 3;
         char rep[512];
         do_quiesce(rep, sizeof(rep));
         for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
         printf("resolved=%c exporter_quiesce=%s\n", b, rep[0] ? rep : "ok");
-        gate_open();
+        gate_open();  /* the peer's refetch of a live one needs this process's control thread, not its gates */
         if (write(down[1], "x", 1) != 1 || read(up[0], iq, sizeof(iq)) != sizeof(iq)) return 5;
-        for (char *q = iq; *q; q++) if (*q == ' ') *q = '_';
-        printf("importer_quiesce=%s\n", iq);
+        printf("%s\n", iq);
         kill(k, SIGKILL); waitpid(k, NULL, 0);
         return 0;
     }
@@ -1695,11 +1793,77 @@ class FabricVisible(unittest.TestCase):
                                                   "import of handle"), out)
         self.assertEqual(out["gates_closed"], "0", out)
 
-    def test_ucx_ipc_cache_of_freed_memory(self):
-        # Evidence only (see the review): what quiesce does when UCX's
-        # cuda_ipc cache keeps a mapping of memory its exporter freed.
-        out = self.probe("ipc_stale_cache")
-        print("IPC_STALE", out.get("exporter_quiesce"), out.get("importer_quiesce"))
+    def ipc_dead(self, free, maps, **env):
+        e = {"IPC_FREE": free, "IPC_MAPS": maps}
+        e.update(env)
+        out = self.probe("ipc_dead", stub_env=e)
+        self.assertEqual(out["resolved"], "1", out)
+        return out
+
+    def test_stale_ipc_mapping_of_freed_memory_gets_the_dead_allocation(self):
+        # Option B: UCX's cuda_ipc cache keeps a CUDA IPC mapping of memory
+        # its exporter freed through cuMemFree. Both sides quiesce; the
+        # importer's remap maps the dead allocation over every granule,
+        # and the range reads it.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10))
+        self.assertTrue(out["exporter_quiesce"].startswith("ok"), out)
+        self.assertTrue(out["importer_quiesce"].startswith("ok"), out)
+        self.assertEqual(out["release_ok"], "1", out)
+        self.assertTrue(out["remap"].startswith("ok"), out)
+        self.assertEqual((out["granules"], out["mapped5"], out["dead5"]), ("4", "4", "4"), out)
+        self.assertEqual((out["maps_down"], out["dead_created"], out["dead_reads"]), ("0", "1", "1"), out)
+        # The next checkpoint: release drops it (the one release), remap makes it again.
+        self.assertEqual((out["release2_ok"], out["left_after_release2"], out["released2"]), ("1", "0", "1"), out)
+        self.assertEqual((out["remap2_ok"], out["mapped_after_remap2"], out["created2"]), ("1", "4", "1"), out)
+
+    def test_live_ipc_import_is_unaffected(self):
+        out = self.ipc_dead("none", "ipc")
+        self.assertTrue(out["exporter_quiesce"].startswith("ok"), out)
+        self.assertTrue(out["importer_quiesce"].startswith("ok"), out)
+        self.assertTrue(out["remap"].startswith("ok"), out)
+        # Remapped to the exporter's fresh export (an fd import), not the dead allocation.
+        self.assertEqual((out["dead5"], out["dead_created"], out["mapped5"]), ("0", "0", "1"), out)
+        self.assertNotIn("dead_reads", out)
+
+    def test_cumem_import_of_freed_memory_still_refuses(self):
+        # Not every mapping is a CUDA IPC open: not proven, refused on
+        # both sides.
+        for maps in ("cumem", "mixed"):
+            out = self.ipc_dead("free", maps)
+            self.assertTrue(out["exporter_quiesce"].startswith("err_export_id_"), (maps, out))
+            self.assertIn("was_freed_by_this_process_while_pid", out["exporter_quiesce"], (maps, out))
+            self.assertTrue(out["importer_quiesce"].startswith("err_import_of_handle_999"), (maps, out))
+            self.assertIn("err_freed_ipc", out["importer_quiesce"], (maps, out))
+            self.assertNotIn("remap", out)
+
+    def test_ipc_import_of_memory_not_freed_through_cumemfree_still_refuses(self):
+        # Unmapped and released rather than freed: not proven.
+        out = self.ipc_dead("unmap", "ipc")
+        self.assertTrue(out["exporter_quiesce"].startswith("err_export_id_"), out)
+        self.assertIn("err_gone", out["importer_quiesce"], out)
+        self.assertNotIn("remap", out)
+
+    def test_closing_a_stale_range_unmaps_only_it(self):
+        out = self.ipc_dead("free", "two", STUB_GRAN=str(512 << 10))
+        self.assertTrue(out["remap"].startswith("ok"), out)
+        self.assertEqual((out["dead5"], out["dead6"]), ("4", "4"), out)
+        self.assertEqual((out["close"], out["left5"], out["kept6"]), ("0", "0", "4"), out)
+        self.assertEqual((out["dead_released"], out["n_maps"]), ("0", "1"), out)
+
+    def test_dead_allocation_out_of_memory_fails_the_remap(self):
+        # The exporter's allocation is the only one the GPU holds: the
+        # dead allocation cannot be created. Nothing is left mapped.
+        out = self.ipc_dead("free", "ipc", STUB_MAX_CREATES="1")
+        self.assertTrue(out["importer_quiesce"].startswith("ok"), out)
+        self.assertTrue(out["remap"].startswith("err_remap_stale_CUDA_IPC_mapping_0x50000000+2097152:_create_the_dead_"
+                                                "allocation"), out)
+        self.assertEqual((out["mapped5"], out["maps_down"], out["dead_created"]), ("0", "1", "0"), out)
+
+    def test_stale_range_that_is_not_whole_granules_fails_the_remap(self):
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(3 << 20))
+        self.assertTrue(out["remap"].startswith("err_remap_stale_CUDA_IPC_mapping_0x50000000+2097152:_not_whole_"
+                                                "granules"), out)
+        self.assertEqual((out["mapped5"], out["maps_down"], out["dead_created"]), ("0", "1", "0"), out)
 
     def test_restore_does_not_clear_a_peer_that_asks_again(self):
         # Review (P1): a restore changes every start time. A peer that asks

@@ -738,7 +738,11 @@ rollback.
   this process's `quiesce`: this import then keeps that memory alive, and
   the exporter has nothing to save for it. So the exporter remembers each
   process on this node that resolved one of its ids (`whose`,
-  `whosefab`, `export`, `live`). Once such an id dies, the exporter's own
+  `whosefab`, `export`, `live`), at most 4096 of them: one it cannot keep
+  (full, or out of memory) makes every later `quiesce` refuse (`err export
+  importers were not all recorded`). Its own frees after its `quiesce`
+  (`cuMemFree`, as `cuMemUnmap`) wait in the memory gate until the gates
+  open again. Once such an id dies, the exporter's own
   `quiesce` asks each of those processes `maps <pid> <id>`. Processes
   quiesce one at a time, so one that quiesced earlier answers at once. A
   `yes` refuses (`err export id N was freed by this process while pid P
@@ -763,7 +767,26 @@ rollback.
     a fabric handle, then frees it) on every multi-node job. A CUDA IPC
   open (`cuIpcOpenMemHandle`) is an import too: its exporter's late free
   refuses at `quiesce` as above, and `remap` refuses it with the same
-  error rather than leave it reserved and unmapped. `load` replaces only memory that a
+  error rather than leave it reserved and unmapped.
+  - Stale CUDA IPC mapping: UCX's `cuda_ipc` cache keeps a CUDA IPC
+    mapping after the exporter frees the memory, and never touches it
+    again; CUDA leaves such a range undefined. It does not refuse when
+    both are proven: the exporter freed the allocation through
+    `cuMemFree` (it records the id, `ipc_freed`, and answers `live` with
+    `err freed ipc`, and asks `maps <pid> <id> ipc`), and every mapping
+    of the import is a CUDA IPC open (the importer answers `ipc`, not
+    `yes`). Anything else refuses as above: a cuMem mapping of the
+    import, or memory unmapped and released rather than freed, or an id
+    the bounded record (4096) could not keep. At `remap` the importer maps
+    the dead allocation there instead: one granule per device, created at
+    the device's minimum granularity, mapped over each granule of the
+    range with the range's access. A range that is not whole granules
+    refuses, and so does a failure to create or map it (out of memory):
+    `remap` fails, nothing of it stays mapped there, and the restore
+    ends in a cold start. The app's later `cuIpcCloseMemHandle` unmaps
+    only that range; the dead allocation stays for other ranges until
+    `release` (which unmaps and releases it, so no checkpoint holds it)
+    or exit. `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
   After a `release` that refused or failed, the tool's rollback `load`
   re-creates only what that `release` saved and freed. When exporting

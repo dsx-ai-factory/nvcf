@@ -363,6 +363,11 @@ struct imp {
     /* Not found, but a process on this node answered busy when asked: it
      * may be the exporter, so the import is not taken for another node's. */
     int unsure;
+    /* Mapped only by CUDA IPC opens, and its exporter proved it freed the
+     * allocation through cuMemFree (ipc_freed there). CUDA leaves such a
+     * mapping undefined, as UCX's cuda_ipc cache keeps it: "remap" maps
+     * the dead allocation there instead of the memory, which is gone. */
+    int dead_ipc;
 };
 
 /* A mapping of an imported allocation. */
@@ -372,6 +377,9 @@ struct map {
     int imp;
     int ipc;  /* opened by w_ipc_open: we own the VA reservation */
     int down; /* unmapped by "release" */
+    /* ipc, of a dead_ipc import: the granule of the dead allocation
+     * (dead_map) mapped over it, one mapping per granule; 0: none. */
+    size_t dead;
     CUmemAccessDesc acc[MAX_ACC];
     int nacc;
 };
@@ -604,6 +612,19 @@ static int proc_start(int pid, char *state, unsigned long long *start)
                      state, &threads, start) != 3)
         return -2;
     if (*state == 'Z' && threads > 1) *state = 'R';
+    return 0;
+}
+
+/* Ids of allocations this process exported by CUDA IPC (vallocs) and the
+ * app freed through cuMemFree (mem_free): the proof an importer's CUDA IPC
+ * mapping of one is a stale one, which CUDA leaves undefined (struct imp,
+ * dead_ipc). Bounded: one not recorded is not proven, and refuses. */
+#define IPC_FREED_MAX 4096
+static unsigned long long ipc_freed[IPC_FREED_MAX];
+static int n_ipc_freed;
+static int ipc_freed_has(unsigned long long id)
+{
+    for (int i = 0; i < n_ipc_freed; i++) if (ipc_freed[i] == id) return 1;
     return 0;
 }
 
@@ -1264,6 +1285,91 @@ static int imp_live(int i)
 
 static int find_exporter(const char *req, int fd, unsigned long long *key, int *mc, int *busy);
 
+/* Is import i mapped, and only by CUDA IPC opens (mu held)? */
+static int imp_ipc_only(int i)
+{
+    int n = 0;
+    for (int j = 0; j < n_maps; j++)
+        if (maps[j].imp == i) { if (!maps[j].ipc) return 0; n++; }
+    return n > 0;
+}
+
+/* The dead allocation: one granule per device, mapped over every granule
+ * of a stale CUDA IPC mapping (struct imp, dead_ipc) at "remap". Reads
+ * there return what it holds and writes land in it: CUDA leaves the
+ * range undefined once its exporter frees the memory. Released at
+ * "release", once nothing maps it; created again at "remap". */
+static CUmemGenericAllocationHandle dead_h[MAX_DEV];
+static size_t dead_gran[MAX_DEV];
+
+/* Unmap the dead allocation's granules over [va, va + size). */
+static CUresult dead_unmap(CUdeviceptr va, size_t size, size_t gran)
+{
+    CUresult r = CUDA_SUCCESS, e;
+    for (size_t o = 0; o < size; o += gran)
+        if ((e = REAL(r_unmap, "cuMemUnmap")(va + o, gran)) != CUDA_SUCCESS && r == CUDA_SUCCESS) r = e;
+    return r;
+}
+
+/* Map the dead allocation over all of m (mu held), with m's access. All
+ * or nothing: on any failure nothing of it stays mapped there, m stays
+ * down, and the reply says why ("remap" fails: invariant 11). A range
+ * that is not whole granules is refused. */
+static CUresult dead_map(struct map *m, char *reply, size_t n)
+{
+    int dev = m->nacc > 0 && m->acc[0].location.type == CU_MEM_LOCATION_TYPE_DEVICE ? m->acc[0].location.id : -1;
+    if (dev < 0 || dev >= MAX_DEV) {
+        snprintf(reply, n, "err remap stale CUDA IPC mapping %#llx+%zu: no device to map the dead allocation on",
+                 (unsigned long long)m->va, m->size);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    CUmemAllocationProp p = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
+                              .location = { .type = CU_MEM_LOCATION_TYPE_DEVICE, .id = dev } };
+    CUresult r = CUDA_SUCCESS, e;
+    const char *what = "granularity";
+    if (!dead_gran[dev]) {
+        r = CU(cuMemGetAllocationGranularity, &dead_gran[dev], &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+        if (r != CUDA_SUCCESS || !dead_gran[dev]) {
+            dead_gran[dev] = 0;
+            r = r != CUDA_SUCCESS ? r : CUDA_ERROR_INVALID_VALUE;
+            goto fail;
+        }
+    }
+    size_t g = dead_gran[dev], o = 0;
+    if (!m->size || m->va % g || m->size % g) {
+        snprintf(reply, n, "err remap stale CUDA IPC mapping %#llx+%zu: not whole granules of %zu bytes",
+                 (unsigned long long)m->va, m->size, g);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    what = "create the dead allocation";
+    if (!dead_h[dev] && (r = CU(cuMemCreate, &dead_h[dev], g, &p, 0)) != CUDA_SUCCESS) {
+        dead_h[dev] = 0;
+        goto fail;
+    }
+    while (r == CUDA_SUCCESS && o < m->size) {
+        what = "map the dead allocation";
+        if ((r = REAL(r_map, "cuMemMap")(m->va + o, g, 0, dead_h[dev], 0)) != CUDA_SUCCESS) break;
+        what = "set access";
+        if ((e = REAL(r_set_access, "cuMemSetAccess")(m->va + o, g, m->acc, m->nacc)) != CUDA_SUCCESS) {
+            REAL(r_unmap, "cuMemUnmap")(m->va + o, g);
+            r = e;
+            break;
+        }
+        o += g;
+    }
+    if (r != CUDA_SUCCESS) {
+        dead_unmap(m->va, o, g);
+        goto fail;
+    }
+    m->down = 0;
+    m->dead = g;
+    return CUDA_SUCCESS;
+fail:
+    snprintf(reply, n, "err remap stale CUDA IPC mapping %#llx+%zu: %s: %s", (unsigned long long)m->va, m->size,
+             what, errstr(r));
+    return r;
+}
+
 /* Look up the exporter of an import made before the exporter registered it
  * (mu held: the peers' replies do not need it, and the tool asks one
  * process at a time). */
@@ -1876,7 +1982,12 @@ static void do_quiesce(char *reply, size_t n)
         char req[48], rep[64] = "";
         if (imps[i].released || !imp_live(i) || imps[i].peer <= 0 || imps[i].peer == getpid() || imps[i].mc) continue;
         snprintf(req, sizeof(req), "live %llu", imps[i].key);
-        if (request(imps[i].peer, req, -1, rep, sizeof(rep), NULL) < 0 || strcmp(rep, "ok"))
+        int rq = request(imps[i].peer, req, -1, rep, sizeof(rep), NULL);
+        if (rq == 0 && !strcmp(rep, "err freed ipc") && imp_ipc_only(i)) {
+            imps[i].dead_ipc = 1;  /* a stale CUDA IPC mapping (struct imp) */
+            continue;
+        }
+        if (rq < 0 || strcmp(rep, "ok"))
             snprintf(reply, n, "err %simport of handle %llu: its exporter (pid %d) answers \"%.40s\" for id %llu",
                      strstr(rep, "busy") ? "busy (" : "", (unsigned long long)imps[i].app_h, imps[i].peer,
                      rep[0] ? rep : "no reply", imps[i].key);
@@ -1901,9 +2012,14 @@ static void do_quiesce(char *reply, size_t n)
             DEL(xpeers, i);
             continue;
         }
-        snprintf(req, sizeof(req), "maps %d %llu", (int)getpid(), xpeers[i].id);
+        int ipc = xpeers[i].dead && ipc_freed_has(xpeers[i].id);
+        snprintf(req, sizeof(req), "maps %d %llu%s", (int)getpid(), xpeers[i].id, ipc ? " ipc" : "");
         int r = request(xpeers[i].pid, req, -1, rep, sizeof(rep), NULL);
-        if ((r == 0 && !strcmp(rep, "no")) || (r < 0 && kill(xpeers[i].pid, 0) < 0 && errno == ESRCH)) {
+        /* "ipc": its only mappings are CUDA IPC opens of memory freed
+         * through cuMemFree, which it now maps to the dead allocation at
+         * "remap" (struct imp, dead_ipc): nothing of ours is lost. */
+        if ((r == 0 && (!strcmp(rep, "no") || (ipc && !strcmp(rep, "ipc")))) ||
+            (r < 0 && kill(xpeers[i].pid, 0) < 0 && errno == ESRCH)) {
             DEL(xpeers, i);
             continue;
         }
@@ -2127,8 +2243,17 @@ static void do_release(char *reply, size_t n, const char *args)
     for (int i = 0; r == CUDA_SUCCESS && i < n_maps; i++)
         if (!maps[i].down) {
             what = "unmap import";
-            if ((r = REAL(r_unmap, "cuMemUnmap")(maps[i].va, maps[i].size)) == CUDA_SUCCESS) maps[i].down = 1;
+            r = maps[i].dead ? dead_unmap(maps[i].va, maps[i].size, maps[i].dead)
+                             : REAL(r_unmap, "cuMemUnmap")(maps[i].va, maps[i].size);
+            if (r == CUDA_SUCCESS) maps[i].down = 1, maps[i].dead = 0;
             nm++;
+        }
+    /* Nothing maps the dead allocations now (see dead_map): ours, never
+     * the app's, so the checkpoint must not hold them. */
+    for (int d = 0; r == CUDA_SUCCESS && d < MAX_DEV; d++)
+        if (dead_h[d]) {
+            what = "release the dead allocation";
+            if ((r = REAL(r_release, "cuMemRelease")(dead_h[d])) == CUDA_SUCCESS) dead_h[d] = 0;
         }
     for (int i = 0; i < n_mcs; i++) {
         if (mcs[i].ufd) close(mcs[i].ufd);  /* as below */
@@ -2505,6 +2630,24 @@ static void do_remap(char *reply, size_t n, const char *fabmap_path)
         int mapped = 0;
         for (int j = 0; j < n_maps; j++) mapped |= maps[j].imp == i;
         if (im->app_released && !mapped) { im->released = 0; continue; }  /* nothing to restore */
+        if (im->dead_ipc) {
+            /* A stale CUDA IPC mapping (struct imp): its memory is gone,
+             * the dead allocation goes there. Proven again: CUDA IPC
+             * opens only. */
+            if (!imp_ipc_only(i)) {
+                snprintf(reply, n, "err import of id %llu from pid %d: freed by its exporter and mapped other than "
+                         "by CUDA IPC", im->key, im->peer);
+                r = CUDA_ERROR_INVALID_VALUE;
+                goto out;
+            }
+            for (int j = 0; j < n_maps; j++) {
+                if (maps[j].imp != i || !maps[j].down) continue;
+                if ((r = dead_map(&maps[j], reply, n)) != CUDA_SUCCESS) goto out;
+                nm++;
+            }
+            im->released = 0;
+            continue;
+        }
         CUmemGenericAllocationHandle h;
         const char *what = "import";
         t = secs();
@@ -2559,6 +2702,11 @@ static void do_remap(char *reply, size_t n, const char *fabmap_path)
     for (int j = 0; r == CUDA_SUCCESS && j < n_maps; j++) {
         struct map *m = &maps[j];
         if (!m->down || imps[m->imp].released) continue;
+        if (imps[m->imp].dead_ipc) {
+            if ((r = dead_map(m, reply, n)) != CUDA_SUCCESS) goto out;
+            nm++;
+            continue;
+        }
         r = REAL(r_map, "cuMemMap")(m->va, m->size, m->offset, imps[m->imp].cur_h, 0);
         if (r == CUDA_SUCCESS && m->nacc) r = REAL(r_set_access, "cuMemSetAccess")(m->va, m->size, m->acc, m->nacc);
         if (r != CUDA_SUCCESS) {
@@ -2877,23 +3025,30 @@ static void do_live(unsigned long long id, int s)
     int ok = id_live(id);
     for (int m = 0; !ok && m < n_mcs; m++) ok = mcs[m].creator && mcs[m].key == id && !mcs[m].dead;
     if (ok) xpeer_add(id, s);
+    int freed = !ok && ipc_freed_has(id);
     pthread_mutex_unlock(&mu);
-    msg_send(s, ok ? "ok" : "err gone", -1);
+    msg_send(s, ok ? "ok" : freed ? "err freed ipc" : "err gone", -1);
 }
 
 /* "maps PID ID": process PID freed its export ID; does this process
  * still map (or hold) its import of it? */
 static void do_maps(const char *args, int s)
 {
-    int pid = 0;
+    int pid = 0, at = 0;
     unsigned long long id = 0;
-    if (sscanf(args, "%d %llu", &pid, &id) != 2) { msg_send(s, "err usage", -1); return; }
+    if (sscanf(args, "%d %llu%n", &pid, &id, &at) != 2) { msg_send(s, "err usage", -1); return; }
+    int ipc = !strcmp(args + at, " ipc");  /* the exporter proved it freed id through cuMemFree */
     if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
-    int yes = 0;
-    for (int i = 0; !yes && i < n_imps; i++)
-        yes = imps[i].peer == pid && imps[i].key == id && !imps[i].released && imp_live(i);
+    int yes = 0, stale = 1;
+    for (int i = 0; i < n_imps; i++)
+        if (imps[i].peer == pid && imps[i].key == id && !imps[i].released && imp_live(i)) {
+            yes = 1;
+            stale &= ipc && imp_ipc_only(i);
+        }
+    for (int i = 0; yes && stale && i < n_imps; i++)
+        if (imps[i].peer == pid && imps[i].key == id && !imps[i].released && imp_live(i)) imps[i].dead_ipc = 1;
     pthread_mutex_unlock(&mu);
-    msg_send(s, yes ? "yes" : "no", -1);
+    msg_send(s, !yes ? "no" : stale ? "ipc" : "yes", -1);
 }
 
 static void do_export(unsigned long long id, int fab, int s)
@@ -4157,6 +4312,18 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
     return r;
 }
 
+/* Forget imports the app released that are no longer mapped (mu held).
+ * Imports are referenced by index from maps, so only trailing ones go. */
+static void imps_trim(void)
+{
+    while (n_imps && imps[n_imps - 1].app_released) {
+        int used = 0;
+        for (int j = 0; j < n_maps; j++) used |= maps[j].imp == n_imps - 1;
+        if (used) break;
+        n_imps--;
+    }
+}
+
 static CUresult mem_unmap(CUdeviceptr va, size_t size)
 {
     CUresult r = REAL(r_unmap, "cuMemUnmap")(va, size);
@@ -4185,14 +4352,7 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
     for (int i = n_rets - 1; i >= 0; i--)
         if (rets[i].va >= va && rets[i].va < va + size) DEL(rets, i);
     xreg_kill(va, size);
-    /* Forget imports the app released that are no longer mapped. Imports
-     * are referenced by index from maps, so only trailing ones go. */
-    while (n_imps && imps[n_imps - 1].app_released) {
-        int used = 0;
-        for (int j = 0; j < n_maps; j++) used |= maps[j].imp == n_imps - 1;
-        if (used) break;
-        n_imps--;
-    }
+    imps_trim();
     pthread_mutex_unlock(&mu);
     return r;
 }
@@ -5147,6 +5307,9 @@ static CUresult mem_free(CUdeviceptr va)
     }
     struct valloc v = vallocs[i];
     DEL(vallocs, i);
+    for (int x = 0; x < n_xregs; x++)  /* exported by CUDA IPC (w_ipc_get registers vallocs with h) */
+        if (xregs[x].va == v.va && xregs[x].h == v.h && n_ipc_freed < IPC_FREED_MAX && !ipc_freed_has(xregs[x].id))
+            ipc_freed[n_ipc_freed++] = xregs[x].id;
     xreg_kill(v.va, v.size);
     pthread_mutex_unlock(&mu);
     CU(cuCtxSynchronize);  /* cuMemFree waits for work using it; cuMemUnmap does not */
@@ -5252,11 +5415,32 @@ release:
 
 static CUresult w_ipc_close(CUdeviceptr va)
 {
-    size_t size = 0;
+    size_t size = 0, dead = 0;
     pthread_mutex_lock(&mu);
     for (int i = n_maps - 1; i >= 0; i--)
-        if (maps[i].ipc && maps[i].va == va) size = maps[i].size;
+        if (maps[i].ipc && maps[i].va == va) size = maps[i].size, dead = maps[i].dead;
     pthread_mutex_unlock(&mu);
+    if (dead) {
+        /* The dead allocation is mapped there, one mapping per granule
+         * (dead_map): unmap this range only. The dead allocation stays,
+         * for other ranges, until "release" or exit. In the memory gate,
+         * as w_unmap. */
+        CU(cuCtxSynchronize);
+        gate_enter(&mgate);
+        pthread_mutex_lock(&mu);
+        int i = n_maps - 1;
+        while (i >= 0 && !(maps[i].ipc && maps[i].va == va && maps[i].dead)) i--;
+        CUresult r = i < 0 ? CUDA_SUCCESS : dead_unmap(va, maps[i].size, maps[i].dead);
+        if (i >= 0 && r == CUDA_SUCCESS) {
+            DEL(maps, i);
+            imps_trim();
+        }
+        pthread_mutex_unlock(&mu);
+        gate_exit(&mgate);
+        if (i >= 0) return r == CUDA_SUCCESS ? CU(cuMemAddressFree, va, size) : r;
+        /* A checkpoint ran while this waited in the gate: closed as any
+         * other CUDA IPC mapping below. */
+    }
     if (!size) {
         CUresult r = REAL(r_ipc_close, "cuIpcCloseMemHandle")(va);
         if (r == CUDA_SUCCESS) __atomic_sub_fetch(&n_legacy, 1, __ATOMIC_SEQ_CST);
