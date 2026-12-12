@@ -30,6 +30,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -389,10 +390,14 @@ struct lmap {
  * loaded: cur_h is already a handle of this "load" (see xdrop_load_all). */
 struct swap { CUmemGenericAllocationHandle app_h, cur_h; int ret; int loaded; };
 
-/* An fd this process exported (dup kept until "release", to identify it).
- * id 0: the handle h was not mapped yet; w_map assigns the id (NCCL exports
- * symmetric buffers before mapping them). */
-struct exp { int fd; unsigned long long id; int mc; /* a multicast object */ CUmemGenericAllocationHandle h; };
+/* An fd this process exported. Its reference is slot in the keeper's own
+ * fd table (gen: that keeper's), never a number in the app's (invariant
+ * 9); -1: none. fd: a dup in the app's table, only where no keeper can be
+ * made (keeper_down, as before). id 0: the handle h was not mapped yet;
+ * w_map assigns the id (NCCL exports symmetric buffers before mapping
+ * them). */
+struct exp { int fd; unsigned long long id; int mc; /* a multicast object */ CUmemGenericAllocationHandle h;
+             int slot; unsigned gen; };
 /* A fabric handle this process exported (IMEX): importers identify us by
  * its bytes. Stale after a checkpoint, so dropped by "release". */
 struct fexp { CUmemFabricHandle fh; unsigned long long id; int mc; CUmemGenericAllocationHandle h; };
@@ -1050,6 +1055,462 @@ static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
  * memory registration retains handles) would otherwise wait for good. */
 static __thread int ctl_thread;
 
+/* ── fd identity: the keeper (invariant 9) ────────────────────────────── *
+ * The shim tells "this fd is that export" (void, whose, self-import) and
+ * "this number is still NCCL's verbs file" (rdma_scan) with kcmp against a
+ * reference to the file. A reference in the fd table the app shares can be
+ * closed and its number reused by the app. So the references are kept by
+ * a thread with an fd table of its own (GPUSHARE_KEEPER_THREAD): an app
+ * thread hands each one over a socketpair (H) with SCM_RIGHTS, and the
+ * keeper answers with its number there (the slot). Any thread compares
+ * with kcmp(its tid, the keeper's tid, KCMP_FILE, fd, slot). Only the
+ * keeper closes a reference; "void" (frozen, after a release) points the
+ * app's copies at /dev/null and tells the keeper over C to drop them all
+ * and exit, before the checkpoint: CRIU records one fd table per process.
+ *
+ * kcmp is probed when the keeper starts. Denied there (a seccomp profile
+ * without it): nothing is voided and NCCL's numbers are skipped by number,
+ * as before (fd-identity-unverified); an export compares as not ours. One
+ * that worked and errors later: unproven, refused. No keeper can be made
+ * (no close_range or unshare): the references are dups in the app's table,
+ * as before (keeper_down). */
+#ifndef CLOSE_RANGE_UNSHARE
+#define CLOSE_RANGE_UNSHARE (1U << 1)
+#endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+#define GPUSHARE_FD_KEEPER 1
+/* The calling thread's id (glibc before 2.30 has no gettid()). */
+static pid_t ktid(void) { return (pid_t)syscall(SYS_gettid); }
+struct kref { int slot; char kind; /* 'e' an export, 'r' a verbs file */ };
+VEC(struct kref, krefs);           /* the keeper's references: klmu */
+VEC(int, kdups);                   /* keeper_down: the dups "release" left to "void" (control thread) */
+/* kmu: one handoff at a time over H (app threads; the control thread
+ * waits at most 2 s, as a frozen app thread may hold it). klmu: krefs,
+ * taken only by the keeper and the control thread, which are never
+ * frozen, for list operations only. */
+static pthread_mutex_t kmu = PTHREAD_MUTEX_INITIALIZER, klmu = PTHREAD_MUTEX_INITIALIZER;
+static int kh_s = -1, kc_s = -1;   /* H's and C's ends in the app's table */
+static ino_t kh_ino, kc_ino;
+static pthread_t keep_thr;
+static pid_t keep_tid;             /* 0: no keeper */
+static unsigned keep_gen;          /* bumped at each keeper's start */
+static unsigned keep_seq;          /* handoff requests over H */
+static int kcmp_state;             /* 1: kcmp worked at this keeper's start; -1: denied there */
+static int kcmp_errno;
+static int keeper_down;            /* no keeper can be made here */
+static int void_armed;             /* a "release" succeeded since the last "void" */
+
+struct ld64 { unsigned long long ino; long long off; unsigned short reclen; unsigned char type; char name[]; };
+
+/* fd is still the socket of inode ino (the app could have put another
+ * file at its number). */
+static int sock_is(int fd, ino_t ino)
+{
+    struct stat st;
+    return fd >= 0 && fstat(fd, &st) == 0 && S_ISSOCK(st.st_mode) && st.st_ino == ino;
+}
+
+/* In the keeper: a fd table of its own holding only a and b. */
+static int keep_unshare(int a, int b)
+{
+    int lo = a < b ? a : b, hi = a < b ? b : a;
+    if (syscall(SYS_close_range, (unsigned)hi + 1, ~0U, CLOSE_RANGE_UNSHARE) == 0) {
+        if (lo > 0) syscall(SYS_close_range, 0U, (unsigned)lo - 1, 0);
+        if (hi > lo + 1) syscall(SYS_close_range, (unsigned)lo + 1, (unsigned)hi - 1, 0);
+        return 0;
+    }
+    if (unshare(CLONE_FILES)) return -1;  /* before 5.9: needs CAP_SYS_ADMIN under RuntimeDefault */
+    for (int closed = 1; closed;) {  /* closing while listing may skip entries: until a pass closes none */
+        closed = 0;
+        int d = open("/proc/thread-self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (d < 0) return -1;
+        char buf[4096];
+        long n;
+        while ((n = syscall(SYS_getdents64, d, buf, sizeof(buf))) > 0)
+            for (long o = 0; o < n;) {
+                struct ld64 *e = (struct ld64 *)(buf + o);
+                o += e->reclen;
+                int fd = atoi(e->name);
+                if (e->name[0] != '.' && fd != a && fd != b && fd != d) close(fd), closed = 1;
+            }
+        close(d);
+        if (n < 0) return -1;
+    }
+    return 0;
+}
+
+static void kref_close_all(void)
+{
+    pthread_mutex_lock(&klmu);
+    for (int i = 0; i < n_krefs; i++) close(krefs[i].slot);
+    n_krefs = 0;
+    pthread_mutex_unlock(&klmu);
+}
+
+/* The keeper. H: "k<kind> <seq>" with an fd: kept, answered "<seq>
+ * <slot>"; "d <seq> <slot>": that one closed, "<seq> ok". C: "drop":
+ * every one closed, "ok", and the keeper exits. Every signal is blocked
+ * (set by its creator), so none meant for the app lands here. */
+static void *keeper_main(void *arg)
+{
+    int kh = ((int *)arg)[0], kc = ((int *)arg)[1];
+    prctl(PR_SET_NAME, GPUSHARE_KEEPER_THREAD);
+    if (keep_unshare(kh, kc)) {
+        msg_send(kc, "err", -1);
+        return NULL;
+    }
+    char m[64];
+    snprintf(m, sizeof(m), "ready %d", (int)ktid());
+    if (msg_send(kc, m, -1)) return NULL;
+    for (;;) {
+        struct pollfd p[2] = { { kh, POLLIN, 0 }, { kc, POLLIN, 0 } };
+        /* The syscall, not poll(): this library's poll() looks the real one
+         * up with dlsym on its first call, which waits for the loader lock.
+         * A thread inside dlopen holds it (the first handoff can come from a
+         * library's constructor), and every handoff would time out. */
+        if (syscall(SYS_ppoll, p, 2, NULL, NULL, 0) < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (p[1].revents) {
+            int fd = -1;
+            if (msg_recv(kc, m, sizeof(m), &fd)) break;  /* C's other end closed */
+            if (fd >= 0) close(fd);
+            if (!strcmp(m, "drop")) {
+                kref_close_all();
+                msg_send(kc, "ok", -1);
+                break;
+            }
+        }
+        if (p[0].revents) {
+            int fd = -1;
+            unsigned seq = 0, slot = 0;
+            if (msg_recv(kh, m, sizeof(m), &fd)) { kh = -1; continue; }  /* H's other end closed: C still drops */
+            char r[48] = "err";
+            if (m[0] == 'k' && fd >= 0 && sscanf(m + 2, "%u", &seq) == 1) {
+                pthread_mutex_lock(&klmu);
+                PUSH(krefs, ((struct kref){ fd, m[1] }));
+                pthread_mutex_unlock(&klmu);
+                snprintf(r, sizeof(r), "%u %d", seq, fd);
+                fd = -1;
+            } else if (m[0] == 'd' && sscanf(m + 1, "%u %u", &seq, &slot) == 2) {
+                pthread_mutex_lock(&klmu);
+                for (int i = 0; i < n_krefs; i++)
+                    if (krefs[i].slot == (int)slot) { close(krefs[i].slot); DEL(krefs, i); break; }
+                pthread_mutex_unlock(&klmu);
+                snprintf(r, sizeof(r), "%u ok", seq);
+            }
+            if (fd >= 0) close(fd);
+            msg_send(kh, r, -1);
+        }
+    }
+    kref_close_all();
+    return NULL;
+}
+
+static void keep_atfork_register(void);
+
+/* A keeper, started if there is none (kmu held). 0, or -1 if none can be. */
+static int keeper_start(void)
+{
+    static pthread_once_t atfork = PTHREAD_ONCE_INIT;
+    static int args[2];
+    if (__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST)) return 0;
+    if (keeper_down) return -1;
+    int h[2], c[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, h)) return -1;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, c)) { close(h[0]); close(h[1]); return -1; }
+    struct timeval tv = { 2, 0 };
+    setsockopt(h[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(c[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    args[0] = h[1], args[1] = c[1];
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);  /* inherited: the keeper never takes a signal */
+    pthread_t t;
+    int r = pthread_create(&t, NULL, keeper_main, args);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    char m[64] = "";
+    int tid = 0;
+    if (r || msg_recv(c[0], m, sizeof(m), NULL) || sscanf(m, "ready %d", &tid) != 1 || tid <= 0) {
+        if (!r) pthread_detach(t);
+        keeper_down = !r && !strcmp(m, "err");  /* no close_range, no unshare: never here */
+        logf_("fd identity: no keeper (%s): exported fds are identified by dups in the app's fd table, as before",
+              r ? strerror(r) : m[0] ? "close_range and unshare refused" : "no answer");
+        close(h[0]); close(h[1]); close(c[0]); close(c[1]);
+        return -1;
+    }
+    close(h[1]);  /* the keeper holds its own copies */
+    close(c[1]);
+    struct stat st;
+    kh_ino = fstat(h[0], &st) == 0 ? st.st_ino : 0;
+    kc_ino = fstat(c[0], &st) == 0 ? st.st_ino : 0;
+    kh_s = h[0], kc_s = c[0], keep_thr = t;
+    /* Two different files: 0..3 if kcmp works here, -1 if it is denied. */
+    long k = syscall(SYS_kcmp, ktid(), (pid_t)tid, KCMP_FILE, h[0], h[1]);
+    kcmp_errno = k < 0 ? errno : 0;
+    __atomic_store_n(&kcmp_state, k < 0 ? -1 : 1, __ATOMIC_SEQ_CST);
+    if (k < 0) logf_("fd-identity-unverified: kcmp: %s: export copies are left at release and NCCL's verbs files "
+                     "are told by number, as before", strerror(kcmp_errno));
+    __atomic_add_fetch(&keep_gen, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&keep_tid, tid, __ATOMIC_SEQ_CST);
+    pthread_once(&atfork, keep_atfork_register);
+    return 0;
+}
+
+/* kmu: app threads wait; the control thread at most 2 s. */
+static int kmu_lock(void)
+{
+    if (!ctl_thread) return pthread_mutex_lock(&kmu);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 2;
+    return pthread_mutex_timedlock(&kmu, &ts);
+}
+
+/* One request over H (kmu held): the reply to this seq, in r. */
+static int keep_req(const char *req, int fd, unsigned seq, char *r, size_t n)
+{
+    if (!sock_is(kh_s, kh_ino) || msg_send(kh_s, req, fd)) return -1;
+    for (int i = 0; i < 4; i++) {  /* a late reply to an earlier request that timed out is skipped */
+        unsigned got;
+        if (msg_recv(kh_s, r, n, NULL)) return -1;
+        if (sscanf(r, "%u", &got) == 1 && got == seq) return 0;
+    }
+    return -1;
+}
+
+/* Hand fd to the keeper: its slot there (gen: the keeper's), or -1 (no
+ * reference: it is never told to be ours). */
+static int keep_fd(int fd, char kind, unsigned *gen)
+{
+    int slot = -1;
+    *gen = 0;
+    if (fd < 0 || kmu_lock()) return -1;
+    if (keeper_start() == 0) {
+        char q[32], r[48];
+        unsigned seq = ++keep_seq;
+        snprintf(q, sizeof(q), "k%c %u", kind, seq);
+        if (keep_req(q, fd, seq, r, sizeof(r)) == 0 && sscanf(r, "%*u %d", &slot) != 1) slot = -1;
+        *gen = __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST);
+    }
+    pthread_mutex_unlock(&kmu);
+    return slot;
+}
+
+/* The keeper closes slot (of keeper gen), if that keeper is still there. */
+static void keep_drop(int slot, unsigned gen)
+{
+    if (slot < 0 || kmu_lock()) return;
+    if (__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) && gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST)) {
+        char q[32], r[48];
+        unsigned seq = ++keep_seq;
+        snprintf(q, sizeof(q), "d%u %d", seq, slot);
+        keep_req(q, -1, seq, r, sizeof(r));
+    }
+    pthread_mutex_unlock(&kmu);
+}
+
+/* Is fd (in this process's table) the file at slot (keeper gen)? 1 yes,
+ * 0 no (also: no such reference, or kcmp denied at the keeper's start),
+ * -1 unproven (kcmp worked there and errs now). */
+static int kref_same(int fd, int slot, unsigned gen)
+{
+    pid_t kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
+    if (slot < 0 || !kt || gen != __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST)) return 0;
+    long r = syscall(SYS_kcmp, ktid(), kt, KCMP_FILE, fd, slot);
+    if (r == 0) return 1;
+    if (r > 0) return 0;
+    return __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == 1 ? -1 : 0;
+}
+
+/* NCCL's verbs files, handed over as libnvsnap_ibv opens them (rmu). */
+struct rref { int fd, slot; unsigned gen; };
+VEC(struct rref, rrefs);
+static pthread_mutex_t rmu = PTHREAD_MUTEX_INITIALIZER;
+
+/* libnvsnap_ibv: fd is a verbs file of a context it opened (open 1), or
+ * is about to close (0). */
+__attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int open)
+{
+    if (fd < 0) return;
+    unsigned gen = 0;
+    int slot = open ? keep_fd(fd, 'r', &gen) : -1, old = -1;
+    unsigned ogen = 0;
+    pthread_mutex_lock(&rmu);
+    for (int i = 0; i < n_rrefs; i++)
+        if (rrefs[i].fd == fd) { old = rrefs[i].slot, ogen = rrefs[i].gen; DEL(rrefs, i); break; }
+    if (open) PUSH(rrefs, ((struct rref){ fd, slot, gen }));
+    pthread_mutex_unlock(&rmu);
+    keep_drop(old, ogen);
+}
+
+/* Is NCCL's number fd still the file handed over when it opened? With no
+ * keeper, or kcmp denied at its start: yes (told by number, as before). */
+static int rref_ok(int fd)
+{
+    if (!__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) || __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) != 1) return 1;
+    int slot = -1;
+    unsigned gen = 0;
+    pthread_mutex_lock(&rmu);
+    for (int i = 0; i < n_rrefs; i++) if (rrefs[i].fd == fd) slot = rrefs[i].slot, gen = rrefs[i].gen;
+    pthread_mutex_unlock(&rmu);
+    return kref_same(fd, slot, gen) == 1;
+}
+
+/* Is fd export i? 1, 0, or -1 (unproven): see kref_same. keeper_down: the
+ * dup in the app's table, as before (an error is "different"). */
+static int exp_same(int i, int fd)
+{
+    if (exps[i].slot >= 0) return kref_same(fd, exps[i].slot, exps[i].gen);
+    pid_t me = getpid();
+    return exps[i].fd >= 0 && syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, fd) == 0;
+}
+
+/* A fork child has no keeper: the parent's slots are not its references.
+ * Runs in the child while it has one thread. */
+static void keep_atfork_child(void)
+{
+    if (sock_is(kh_s, kh_ino)) close(kh_s);
+    if (sock_is(kc_s, kc_ino)) close(kc_s);
+    kh_s = kc_s = -1;
+    __atomic_store_n(&keep_tid, 0, __ATOMIC_SEQ_CST);
+    kcmp_state = 0;
+    void_armed = 0;
+    n_krefs = n_rrefs = 0;
+    for (int i = 0; i < n_exps; i++) exps[i].slot = -1;
+    pthread_mutex_init(&kmu, NULL);
+    pthread_mutex_init(&klmu, NULL);
+    pthread_mutex_init(&rmu, NULL);
+}
+static void keep_atfork_register(void) { pthread_atfork(NULL, NULL, keep_atfork_child); }
+
+/* Each entry of directory path (getdents64: no malloc, as threads that
+ * may hold the allocator's lock are frozen): fn(name, arg); 0, or -1. */
+static int each_entry(const char *path, void (*fn)(const char *, int, void *), void *arg)
+{
+    int d = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (d < 0) return -1;
+    char buf[4096];
+    long n;
+    while ((n = syscall(SYS_getdents64, d, buf, sizeof(buf))) > 0)
+        for (long o = 0; o < n;) {
+            struct ld64 *e = (struct ld64 *)(buf + o);
+            o += e->reclen;
+            if (e->name[0] != '.') fn(e->name, d, arg);
+        }
+    close(d);
+    return n < 0 ? -1 : 0;
+}
+
+/* Every thread of this process but this one, the keeper, the library's
+ * (GPUSHARE_THREAD) and the driver's restore thread is stopped by the
+ * tool's ptrace freeze ('t'). */
+struct frz { int rtid, bad, tid; char st; };
+static void frozen_one(const char *name, int dirfd, void *arg)
+{
+    struct frz *f = arg;
+    int tid = atoi(name);
+    if (f->bad || tid <= 0 || tid == (int)ktid() || tid == __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) ||
+        tid == f->rtid)
+        return;
+    char p[48], b[512];
+    snprintf(p, sizeof(p), "%s/stat", name);
+    int fd = openat(dirfd, p, O_RDONLY | O_CLOEXEC);
+    ssize_t k = fd < 0 ? -1 : read(fd, b, sizeof(b) - 1);
+    if (fd >= 0) close(fd);
+    if (k <= 0) return;  /* exited */
+    b[k] = 0;
+    char *o = strchr(b, '('), *c = strrchr(b, ')');
+    if (!o || !c || c[1] != ' ') return;
+    *c = 0;
+    if (!strcmp(o + 1, GPUSHARE_THREAD) || !strcmp(o + 1, GPUSHARE_KEEPER_THREAD)) return;
+    if (c[2] != 't') f->bad = 1, f->tid = tid, f->st = c[2];
+}
+
+/* The app's copies of its exports, pointed at /dev/null. */
+struct vd { int nul, dir, nv, unproven; pid_t kt; };
+static void void_one(const char *name, int dirfd, void *arg)
+{
+    struct vd *v = arg;
+    int fd = atoi(name), fl;
+    (void)dirfd;
+    if (v->unproven || fd == v->nul || fd == v->dir || fd == kh_s || fd == kc_s) return;
+    int same = 0;
+    for (int i = 0; !same && i < n_krefs; i++) {
+        if (krefs[i].kind != 'e') continue;
+        long r = syscall(SYS_kcmp, ktid(), v->kt, KCMP_FILE, fd, krefs[i].slot);
+        if (r < 0 && errno != EBADF) { v->unproven = 1; return; }  /* EBADF: fd closed meanwhile */
+        same = r == 0;
+    }
+    pid_t me = getpid();
+    for (int i = 0; !same && i < n_kdups; i++)  /* keeper_down: as before (an error is "different") */
+        same = fd != kdups[i] && syscall(SYS_kcmp, me, me, KCMP_FILE, kdups[i], fd) == 0;
+    if (!same) return;
+    if ((fl = fcntl(fd, F_GETFD)) >= 0 && dup3(v->nul, fd, fl & FD_CLOEXEC ? O_CLOEXEC : 0) >= 0) v->nv++;
+    else v->unproven = 2;
+}
+
+/* "void [restore tid]", sent by the tool after a successful "release",
+ * with the app's threads frozen: the app's copies of its exported fds
+ * pinned the memory "release" freed, and CRIU cannot dump them. Then the
+ * keeper drops every reference and exits. Takes neither mu nor kmu: a
+ * frozen app thread may hold them. */
+static void do_void(char *reply, size_t n, const char *arg)
+{
+    if (!__atomic_load_n(&void_armed, __ATOMIC_SEQ_CST)) { snprintf(reply, n, "ok not released"); return; }
+    struct frz f = { arg ? atoi(arg) : 0, 0, 0, 0 };
+    if (each_entry("/proc/self/task", frozen_one, &f) || f.bad) {
+        snprintf(reply, n, f.bad ? "err not frozen (thread %d is in state %c)" : "err not frozen (threads unreadable)",
+                 f.tid, f.st);
+        return;
+    }
+    pid_t kt = __atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST);
+    int state = __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST);
+    struct vd v = { open("/dev/null", O_RDWR | O_CLOEXEC), -1, 0, 0, kt };
+    if (v.nul < 0) { snprintf(reply, n, "err /dev/null: %s", strerror(errno)); return; }
+    /* kcmp denied at the keeper's start: nothing is compared with its
+     * references (none voided, as before). */
+    pthread_mutex_lock(&klmu);
+    int saved = n_krefs;
+    if (!kt || state != 1) n_krefs = 0;
+    int r = each_entry("/proc/thread-self/fd", void_one, &v);
+    n_krefs = saved;
+    pthread_mutex_unlock(&klmu);
+    close(v.nul);
+    if (r || v.unproven) {
+        snprintf(reply, n, "err fd-identity-unproven (%s): the app's copies of its exports cannot be told",
+                 r ? "its fd table could not be read" : v.unproven == 2 ? "one could not be pointed at /dev/null"
+                 : "kcmp failed after it worked");
+        return;
+    }
+    for (int i = 0; i < n_kdups; i++) close(kdups[i]);
+    n_kdups = 0;
+    if (kt) {
+        char m[16] = "";
+        int ok = sock_is(kc_s, kc_ino) && msg_send(kc_s, "drop", -1) == 0 && msg_recv(kc_s, m, sizeof(m), NULL) == 0 &&
+                 !strcmp(m, "ok");
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_sec += 2;
+        if (!ok || pthread_timedjoin_np(keep_thr, NULL, &ts)) {
+            snprintf(reply, n, "err keeper (it did not drop its references and exit within 2 s)");
+            return;
+        }
+        __atomic_store_n(&keep_tid, 0, __ATOMIC_SEQ_CST);
+        if (sock_is(kh_s, kh_ino)) close(kh_s);
+        if (sock_is(kc_s, kc_ino)) close(kc_s);
+        kh_s = kc_s = -1;
+        __atomic_store_n(&kcmp_state, 0, __ATOMIC_SEQ_CST);
+    }
+    __atomic_store_n(&void_armed, 0, __ATOMIC_SEQ_CST);
+    int k = snprintf(reply, n, "ok %d fd(s) the app kept of its exports pointed at /dev/null", v.nv);
+    if (kt && state == -1 && k > 0 && (size_t)k < n)
+        snprintf(reply + k, n - k, "; fd-identity-unverified (kcmp: %s): none voided, as before", strerror(kcmp_errno));
+}
+
 static void gate_enter(struct gate *g)
 {
     if (ctl_thread) {  /* counted, so gate_exit stays paired */
@@ -1520,6 +1981,7 @@ static int rdma_scan(int *open, int *mapped, int *devx, const int *own, int n_ow
         if (!dev && strcmp(l, GPUSHARE_RDMA_EVENT)) continue;
         int fd = atoi(e->d_name), mine = 0;
         for (int i = 0; !mine && i < n_own; i++) mine = own[i] == fd;
+        mine = mine && rref_ok(fd);  /* the number is NCCL's: is the file still? (invariant 9) */
         if (!mine) { (*open)++; continue; }
         if (!dev) continue;
         int seen = (size_t)k >= sizeof(devs[0]);  /* too long to keep: its mappings count */
@@ -1687,33 +2149,6 @@ static double secs(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec / 1e9;
-}
-
-/* Point the app's own copies of the fds it exported at /dev/null (mu
- * held, before our dups in exps are closed). Apps can keep them: FlashInfer
- * sends its export to itself and closes neither copy. They pin the
- * pre-checkpoint memory and CRIU cannot dump them. The fd numbers stay
- * valid, for the app to close. Returns how many, or -1. */
-static int void_export_copies(void)
-{
-    DIR *d = opendir("/proc/self/fd");
-    int nul = open("/dev/null", O_RDWR | O_CLOEXEC), nv = 0;
-    pid_t me = getpid();
-    struct dirent *e;
-    if (!d || nul < 0) nv = -1;
-    while (nv >= 0 && (e = readdir(d))) {
-        int fd = atoi(e->d_name), fl;
-        if (e->d_name[0] == '.' || fd == dirfd(d) || fd == nul) continue;
-        for (int i = 0; i < n_exps; i++) {
-            if (fd == exps[i].fd || syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, fd) != 0) continue;
-            if ((fl = fcntl(fd, F_GETFD)) < 0 || dup3(nul, fd, fl & FD_CLOEXEC ? O_CLOEXEC : 0) < 0) nv = -1;
-            else nv++;
-            break;
-        }
-    }
-    if (d) closedir(d);
-    if (nul >= 0) close(nul);
-    return nv;
 }
 
 /* The last "release" refused before it changed anything, as "err not
@@ -1929,16 +2364,14 @@ static void do_release(char *reply, size_t n, const char *args)
         if (r == CUDA_SUCCESS) r = REAL(r_host_unreg, "cuMemHostUnregister")(hregs[i].p);
         if (r == CUDA_SUCCESS) hregs[i].down = 1;
     }
-    /* Exported fds pin the pre-checkpoint memory: drop them, once nothing
-     * is left to roll back. */
-    int nv = 0;
-    if (r == CUDA_SUCCESS && (nv = void_export_copies()) < 0) {
-        what = "point exported fds at /dev/null";
-        r = CUDA_ERROR_OPERATING_SYSTEM;
-    }
-    if (nv > 0) logf_("pointed %d fd(s) the app kept of its exports at /dev/null", nv);
-    for (int i = 0; r == CUDA_SUCCESS && i < n_exps; i++) close(exps[i].fd);
+    /* Exported fds pin the pre-checkpoint memory: the app's copies are
+     * pointed at /dev/null by "void", which the tool sends next with the
+     * app's threads frozen (invariant 9); the references stay with the
+     * keeper until then (keeper_down: the dups, kept for "void"). */
+    for (int i = 0; r == CUDA_SUCCESS && i < n_exps; i++)
+        if (exps[i].fd >= 0) PUSH(kdups, exps[i].fd);
     if (r == CUDA_SUCCESS) n_exps = n_pubs = 0;
+    if (r == CUDA_SUCCESS) __atomic_store_n(&void_armed, 1, __ATOMIC_SEQ_CST);
     if (r == CUDA_SUCCESS) {  /* our import events (see ioctl): CRIU cannot dump them */
         pthread_mutex_lock(&imex_mu);
         for (int i = 0; i < n_evs; i++) close(evs[i].fd);
@@ -2540,13 +2973,15 @@ static void do_export(unsigned long long id, int fab, int s)
 static void do_whose(int fd, int s)
 {
     char rep[64] = "err not ours";
-    pid_t me = getpid();
     if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
-    for (int i = 0; i < n_exps; i++)
-        if (exps[i].id && syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, fd) == 0) {
+    for (int i = 0; i < n_exps; i++) {
+        int same = exps[i].id ? exp_same(i, fd) : 0;
+        if (same < 0) { snprintf(rep, sizeof(rep), "err unproven"); break; }  /* the importer: unresolved */
+        if (same) {
             snprintf(rep, sizeof(rep), "ok %llu%s", exps[i].id, exps[i].mc ? " mc" : "");
             break;
         }
+    }
     pthread_mutex_unlock(&mu);
     msg_send(s, rep, -1);
 }
@@ -3134,6 +3569,10 @@ static void serve(int s)
     else if (!strcmp(buf, "plan")) { do_plan(rep, sizeof(rep)); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "step")) { do_poll(rep, sizeof(rep), 1); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "release")) { do_release(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
+    else if (!strcmp(buf, "void") || !strncmp(buf, "void ", 5)) {
+        do_void(rep, sizeof(rep), buf[4] ? buf + 5 : NULL);
+        msg_send(s, rep, -1);
+    }
     else if (!strncmp(buf, "release ", 8)) { do_release(rep, sizeof(rep), buf + 8); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "numa ", 5)) { do_numa(rep, sizeof(rep), buf + 5); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "load")) { do_load(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
@@ -3622,22 +4061,28 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
     CUresult r = REAL(r_export, "cuMemExportToShareableHandle")(sh, h, type, flags);
     if (r == CUDA_SUCCESS && type == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR) {
         start_ctl();
-        int fd = fcntl(*(int *)sh, F_DUPFD_CLOEXEC, 0);
+        /* Its reference, kept by the keeper (before mu: see kmu). */
+        unsigned gen = 0;
+        int slot = keep_fd(*(int *)sh, 'e', &gen);
+        int fd = slot < 0 && keeper_down ? fcntl(*(int *)sh, F_DUPFD_CLOEXEC, 0) : -1;
         CUdeviceptr va = 0;
         pthread_mutex_lock(&mu);
         if (mc >= 0) {
             /* Ids are per creator: a re-export by an importer stays
              * unregistered, so its importers' checkpoint is refused. */
-            if (fd >= 0 && mcs[mc].creator) PUSH(exps, ((struct exp){ fd, mcs[mc].key, 1, 0 }));
-            else if (fd >= 0) close(fd);
+            int keep = mcs[mc].creator && (slot >= 0 || fd >= 0);
+            if (keep) PUSH(exps, ((struct exp){ .fd = fd, .id = mcs[mc].key, .mc = 1, .slot = slot, .gen = gen }));
             pthread_mutex_unlock(&mu);
+            if (!keep && fd >= 0) close(fd);
+            if (!keep) keep_drop(slot, gen);
             return r;
         }
         for (int i = 0; !va && i < n_lmaps; i++) if (lmaps[i].h == h) va = lmaps[i].va;
         for (int i = 0; !va && i < n_rets; i++) if (rets[i].h == h) va = rets[i].va;
         /* Not mapped yet: registered when it is (w_map). Until then importers
          * find no exporter, and checkpoint is refused. */
-        if (fd >= 0) PUSH(exps, ((struct exp){ fd, va ? xreg_id(va, 0) : 0, 0, va ? 0 : h }));
+        if (slot >= 0 || fd >= 0)
+            PUSH(exps, ((struct exp){ .fd = fd, .id = va ? xreg_id(va, 0) : 0, .h = va ? 0 : h, .slot = slot, .gen = gen }));
         pthread_mutex_unlock(&mu);
     } else if (r == CUDA_SUCCESS && type == CU_MEM_HANDLE_TYPE_FABRIC) {
         start_ctl();
@@ -3687,10 +4132,11 @@ static int self_export(void *os, int fab, unsigned long long *key, int *mc)
         if (fexps[i].id && !memcmp(fexps[i].fh.data, ((CUmemFabricHandle *)os)->data, sizeof(fexps[i].fh.data))) {
             *key = fexps[i].id; *mc = fexps[i].mc; found = me;
         }
-    for (int i = 0; !fab && !found && i < n_exps; i++)
-        if (exps[i].id && syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, (int)(uintptr_t)os) == 0) {
-            *key = exps[i].id; *mc = exps[i].mc; found = me;
-        }
+    for (int i = 0; !fab && !found && i < n_exps; i++) {
+        int same = exps[i].id ? exp_same(i, (int)(uintptr_t)os) : 0;
+        if (same < 0) break;  /* unproven: not ours (unresolved, refused at quiesce) */
+        if (same) { *key = exps[i].id; *mc = exps[i].mc; found = me; }
+    }
     pthread_mutex_unlock(&mu);
     return found;
 }
@@ -3844,12 +4290,22 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
      * may release it again. */
     for (int j = 0; !paired && i < 0 && m < 0 && j < n_lmaps; j++)
         if (lmaps[j].h == h) lmaps[j].app_rel = 1, lmaps[j].ours = 0;
-    /* Exported, never mapped: forget it before the handle value is reused. */
+    /* Exported, never mapped: forget it before the handle value is reused.
+     * Its reference is the keeper's to close (after mu: see kmu); only a
+     * keeper_down dup is a number of ours in the app's table. */
+    struct exp *drop = n_exps ? malloc(n_exps * sizeof(*drop)) : NULL;
+    int nd = 0;
     for (int j = n_exps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
-        if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
+        if (!exps[j].id && exps[j].h == h) {
+            if (exps[j].slot >= 0 && drop) drop[nd++] = exps[j];  /* no memory: the keeper holds it until "void" */
+            if (exps[j].fd >= 0) close(exps[j].fd);
+            DEL(exps, j);
+        }
     for (int j = n_fexps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
         if (!fexps[j].id && fexps[j].h == h) DEL(fexps, j);
     pthread_mutex_unlock(&mu);
+    for (int j = 0; j < nd; j++) keep_drop(drop[j].slot, drop[j].gen);
+    free(drop);
     return r;
 }
 

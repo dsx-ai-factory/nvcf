@@ -112,5 +112,9 @@ SPDX-License-Identifier: Apache-2.0
 #define GPUSHARE_REPLY_MAX 4096
 /* Control thread name (/proc/<pid>/task/<tid>/comm): must not be frozen. */
 #define GPUSHARE_THREAD "nvsnap-gpushare"
+/* The keeper thread (its own fd table: the references that identify this
+ * process's exported fds): must not be frozen, and must be gone before a
+ * checkpoint (CRIU records one fd table per process). */
+#define GPUSHARE_KEEPER_THREAD "nvsnap-gs-keep"
 
 #endif
