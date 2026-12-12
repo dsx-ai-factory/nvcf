@@ -23,10 +23,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	echo "github.com/labstack/echo/v4"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/config"
 )
@@ -145,5 +147,42 @@ func TestCreateResponse_NonStream_RecordsNoStreamHistograms(t *testing.T) {
 		case "llm_api_gateway_stream_first_token_seconds", "llm_api_gateway_stream_duration_seconds":
 			t.Fatalf("non-stream request recorded %s: %#v", metric.Name, metric.Data)
 		}
+	}
+}
+
+func TestRecordNativeResponsesStreamTimes_FirstTokenIsTimeToFirstOutput(t *testing.T) {
+	reader := sdkmetric.NewManualReader()
+	meterProvider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	previous := otel.GetMeterProvider()
+	otel.SetMeterProvider(meterProvider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		_ = meterProvider.Shutdown(context.Background())
+	})
+
+	handlers := NewHandlers(config.Default(), &stubResponsesProvider{}, nil).AsResponsesHandlers()
+	c := NewGatewayContext(echo.New().NewContext(
+		httptest.NewRequest(http.MethodPost, "/v1/responses", nil), httptest.NewRecorder()))
+	start := time.Now().Add(-time.Second)
+	stream := nativeResponsesStream{
+		terminal:    &nativeResponsesTerminal{},
+		firstOutput: start.Add(250 * time.Millisecond),
+	}
+
+	handlers.recordNativeResponsesStreamTimes(c, start, stream, nil)
+
+	sums := map[string]float64{}
+	for _, metric := range collectMetrics(t, reader) {
+		histogram, ok := metric.Data.(metricdata.Histogram[float64])
+		if !ok || len(histogram.DataPoints) != 1 || histogram.DataPoints[0].Count != 1 {
+			continue
+		}
+		sums[metric.Name] = histogram.DataPoints[0].Sum
+	}
+	if got := sums["llm_api_gateway_stream_first_token_seconds"]; got != 0.25 {
+		t.Fatalf("first token = %v s, want 0.25 s (sums %v)", got, sums)
+	}
+	if got := sums["llm_api_gateway_stream_duration_seconds"]; got < 1 {
+		t.Fatalf("stream duration = %v s, want at least 1 s (sums %v)", got, sums)
 	}
 }
