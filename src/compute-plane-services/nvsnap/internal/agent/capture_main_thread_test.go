@@ -23,6 +23,7 @@ import (
 // dumped by CRIU: the direct capture refuses it with that reason before it
 // drops the workload's external connections (or freezes anything).
 func TestCheckpoint_MainThreadExitedIsRefusedBeforeTheTCPClose(t *testing.T) {
+	ownCgroupAsContainer(t)
 	pid := startLeaderExitedHelper(t)
 	closed := false
 	defer func(f func(int, *logrus.Entry) (int, error)) { closeExternalTCP = f }(closeExternalTCP)
@@ -135,6 +136,7 @@ func TestTmpfsUsed_FIFOHasNoSideEffect(t *testing.T) {
 // The refusal reads every process of the container, not only its init: a
 // workload whose main thread exited may run under a shell or an init.
 func TestContainerPIDs_FindsAProcessBesideTheInit(t *testing.T) {
+	ownCgroupAsContainer(t)
 	pid := startLeaderExitedHelper(t)
 	if _, err := processCgroup("/proc", os.Getpid()); err != nil {
 		t.Skipf("no cgroup v2 here: %v", err)
@@ -203,4 +205,13 @@ func TestMainThreadExited_FakeProcThreadStates(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ownCgroupAsContainer takes a process's own cgroup as its container's:
+// the test's processes run outside any pod cgroup.
+func ownCgroupAsContainer(t *testing.T) {
+	t.Helper()
+	saved := resolveContainerCgroup
+	t.Cleanup(func() { resolveContainerCgroup = saved })
+	resolveContainerCgroup = func(cg string) (string, error) { return cg, nil }
 }

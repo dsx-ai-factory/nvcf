@@ -96,38 +96,47 @@ func containerCgroupOf(procBase string, pid int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return containerCgroup(cg), nil
+	return resolveContainerCgroup(cg)
 }
+
+// resolveContainerCgroup is containerCgroup; tests that run real processes
+// outside any pod take the process's own cgroup instead.
+var resolveContainerCgroup = containerCgroup
 
 // containerCgroup returns the cgroup of the container a process in cgroup
 // cg belongs to: the child of the pod cgroup on cg's path
-// (/kubepods/<qos>/pod<uid>/<container>, or
-// /kubepods.slice/kubepods-<qos>-pod<uid>.slice/<runtime>-<id>.scope). A
-// process may sit in a leaf below it: cgroup v2 allows no process in a
+// (/kubepods/<qos>/pod<uid>/<container>,
+// /kubepods.slice/kubepods-<qos>-pod<uid>.slice/<runtime>-<id>.scope, or,
+// under a systemd cgroup root such as /kubelet,
+// /kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-<qos>-pod<uid>.slice/...).
+// A process may sit in a leaf below it: cgroup v2 allows no process in a
 // cgroup that delegates controllers to its children, so an init moves
 // itself into <container>/init and its workers run in sibling leaves.
 // Every process of the container is below the container cgroup, and only
-// those: the one CRIU dumps, checks read, and a hold freezes. cg as it is
-// when no pod cgroup under a kubepods cgroup is on its path.
-func containerCgroup(cg string) string {
+// those: the one CRIU dumps, checks read, and a hold freezes. An error
+// when cg has no pod cgroup under a kubepods cgroup, or none below it:
+// the walk would miss processes, so the caller fails closed.
+func containerCgroup(cg string) (string, error) {
 	parts := strings.Split(strings.Trim(cg, "/"), "/")
 	underKubepods := false
 	for i, p := range parts {
-		if strings.HasPrefix(p, "kubepods") && !podCgroupName(p) {
-			underKubepods = true
-			continue
+		if podCgroupName(p) {
+			if underKubepods && i+1 < len(parts) {
+				return "/" + strings.Join(parts[:i+2], "/"), nil
+			}
+			break
 		}
-		if underKubepods && podCgroupName(p) && i+1 < len(parts) {
-			return "/" + strings.Join(parts[:i+2], "/")
+		if strings.HasPrefix(p, "kubepods") || strings.Contains(p, "-kubepods") {
+			underKubepods = true
 		}
 	}
-	return cg
+	return "", fmt.Errorf("cgroup %s: no container cgroup below a pod cgroup under kubepods", cg)
 }
 
 // podCgroupName reports whether cgroup name c is a pod cgroup's: pod<uid>
-// (cgroupfs) or kubepods-<qos>-pod<uid>.slice (systemd).
+// (cgroupfs) or <prefix>kubepods[-<qos>]-pod<uid>.slice (systemd).
 func podCgroupName(c string) bool {
-	return strings.HasPrefix(c, "pod") || strings.Contains(c, "-pod")
+	return strings.HasPrefix(c, "pod") || strings.Contains(c, "kubepods") && strings.Contains(c, "-pod") && strings.HasSuffix(c, ".slice")
 }
 
 // podHoldDirs returns the cgroups to freeze to hold the pod whose

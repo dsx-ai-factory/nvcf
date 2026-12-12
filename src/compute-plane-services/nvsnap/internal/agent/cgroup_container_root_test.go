@@ -47,22 +47,27 @@ func TestContainerPIDs_InitInALeafIncludesSiblingWorkers(t *testing.T) {
 }
 
 // containerCgroup on the kubelet's layouts: the child of the pod cgroup,
-// whatever leaf below it the process sits in; a path with no pod cgroup
-// under kubepods as it is.
+// whatever leaf below it the process sits in, under a systemd cgroup
+// root too (kubelet-kubepods-*); a path with no pod cgroup under
+// kubepods, or none below it, is an error (the walk fails closed).
 func TestContainerCgroup(t *testing.T) {
 	for _, c := range []struct{ in, want string }{
 		{"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1a2b.slice/cri-containerd-abc.scope", "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1a2b.slice/cri-containerd-abc.scope"},
 		{"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1a2b.slice/cri-containerd-abc.scope/init", "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod1a2b.slice/cri-containerd-abc.scope"},
+		{"/kubepods.slice/kubepods-pod1a2b.slice/cri-containerd-abc.scope/init", "/kubepods.slice/kubepods-pod1a2b.slice/cri-containerd-abc.scope"},
+		{"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable-pod1a2b.slice/cri-containerd-abc.scope/init", "/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice/kubelet-kubepods-burstable-pod1a2b.slice/cri-containerd-abc.scope"},
 		{"/kubepods/besteffort/pod1a2b/abc/workers/w1", "/kubepods/besteffort/pod1a2b/abc"},
 		{"/kubepods/pod1a2b/abc/pod-like-leaf", "/kubepods/pod1a2b/abc"},
 		{"/kubepods.slice/pod1/cri-ctr/init", "/kubepods.slice/pod1/cri-ctr"},
-		{"/system.slice/containerd.service", "/system.slice/containerd.service"},
-		{"/kubepods/pod1a2b", "/kubepods/pod1a2b"},
-		{"/user.slice/pod1/x", "/user.slice/pod1/x"},
-		{"/user.slice/pod1/x/y", "/user.slice/pod1/x/y"},
+		{"/system.slice/containerd.service", ""},
+		{"/kubepods/pod1a2b", ""},
+		{"/user.slice/pod1/x", ""},
+		{"/user.slice/pod1/x/y", ""},
+		{"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-burstable.slice", ""},
 	} {
-		if got := containerCgroup(c.in); got != c.want {
-			t.Errorf("containerCgroup(%q) = %q, want %q", c.in, got, c.want)
+		got, err := containerCgroup(c.in)
+		if got != c.want || (err == nil) != (c.want != "") {
+			t.Errorf("containerCgroup(%q) = %q, %v; want %q", c.in, got, err, c.want)
 		}
 	}
 }
@@ -103,5 +108,23 @@ func TestHoldPod_InitInALeafHoldsThePodsContainers(t *testing.T) {
 		if got := frozenState(t, filepath.Join(root, d)); got != want {
 			t.Errorf("%s: freeze=%s, want %s", d, got, want)
 		}
+	}
+}
+
+// gpushareOutsideSession fails closed: a container whose cgroup or
+// processes cannot be read may hold a GPU process outside the session.
+func TestGpushareOutsideSession_FailsClosedWithoutTheContainersProcesses(t *testing.T) {
+	proc := t.TempDir()
+	if err := gpushareOutsideSession(proc, 4242); err == nil {
+		t.Error("no cgroup for the init: passed")
+	}
+	if err := os.MkdirAll(filepath.Join(proc, "4242"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proc, "4242", "cgroup"), []byte("0::/user.slice/x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := gpushareOutsideSession(proc, 4242); err == nil {
+		t.Error("an init outside any pod cgroup: passed")
 	}
 }
