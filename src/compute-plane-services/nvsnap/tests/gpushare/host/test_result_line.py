@@ -138,6 +138,32 @@ def want_exit(outcome, source):
     return EXIT[(outcome, None)]
 
 
+# TOOL_HOOK for the tests: at the point named $HOOK_AT, write $HOOK_TEXT
+# to $HOOK_FILE (a marker or a result in the tool's state directory), then
+# sleep $HOOK_SLEEP_MS.
+HOOK_H = r"""
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static void test_hook(const char *at, int pid)
+{
+    const char *w = getenv("HOOK_AT"), *f = getenv("HOOK_FILE"), *t = getenv("HOOK_TEXT");
+    const char *ms = getenv("HOOK_SLEEP_MS");
+    (void)pid;
+    if (!w || strcmp(w, at)) return;
+    if (f && t) {
+        FILE *o = fopen(f, "w");
+        if (o) fputs(t, o), fclose(o);
+    }
+    if (ms) usleep((useconds_t)atoi(ms) * 1000);
+}
+"""
+
+
 class ResultLine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -461,14 +487,52 @@ class ResultLine(unittest.TestCase):
         self.assertIn("refusing to use it", p.stderr)
         self.result(p, "suspend", "refused", "unknown", "state")
 
-    def own_state_dir_tool(self):
-        """A tool built with its own state directory (mode 0700), and it."""
+    def own_state_dir_tool(self, hook=False):
+        """A tool built with its own state directory (mode 0700), and it.
+        hook: with TOOL_HOOK writing $HOOK_TEXT to $HOOK_FILE at $HOOK_AT."""
         d = os.path.join(tempfile.mkdtemp(dir=self.tmp), "sd")
         os.mkdir(d, 0o700)
         tool = os.path.join(os.path.dirname(d), "nvsnap-gpu-suspend")
+        extra = []
+        if hook:
+            h = os.path.join(os.path.dirname(d), "hook.h")
+            with open(h, "w") as f:
+                f.write(HOOK_H)
+            extra = ["-include", h, "-DTOOL_HOOK(n,p)=test_hook(n,p)"]
         subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", SRC, "-I", CUDA_INC, '-DSTATE_DIR="%s"' % d,
-                        "-o", tool, os.path.join(SRC, "nvsnap-gpu-suspend.c"), "-ldl", "-lpthread"], check=True)
+                        *extra, "-o", tool, os.path.join(SRC, "nvsnap-gpu-suspend.c"), "-ldl", "-lpthread"],
+                       check=True)
+        # Runs before setUp's cleanups: a holder a failing test leaves
+        # behind traces the rank, which its parent could then never reap.
+        self.addCleanup(self.kill_holders, tool, d)
         return tool, d
+
+    def kill_holders(self, tool, d):
+        for name in os.listdir(d):
+            if not name.endswith(".holder"):
+                continue
+            try:
+                with open(os.path.join(d, name)) as f:
+                    pid = int(f.read().split()[0])
+                with open("/proc/%d/cmdline" % pid, "rb") as f:
+                    if f.read().split(b"\0")[0] == tool.encode():
+                        os.kill(pid, signal.SIGKILL)
+            except (OSError, ValueError, IndexError):
+                pass
+
+    def hook_run(self, tool, at, path, text, *args, state=0, sleep_ms=None):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE=str(state), HOOK_AT=at)
+        if path is not None:
+            env.update(HOOK_FILE=path, HOOK_TEXT=text)
+        if sleep_ms is not None:
+            env["HOOK_SLEEP_MS"] = str(sleep_ms)
+        # Files, not pipes: a holder the run leaves behind keeps its copies
+        # open, and a timeout must end the test, not wait for them.
+        with tempfile.TemporaryFile("w+") as o, tempfile.TemporaryFile("w+") as e:
+            r = subprocess.run([tool, *args], env=env, stdout=o, stderr=e, text=True, timeout=30)
+            o.seek(0)
+            e.seek(0)
+            return subprocess.CompletedProcess(r.args, r.returncode, o.read(), e.read())
 
     def run_tool(self, tool, *args, state=0):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE=str(state))
@@ -604,6 +668,12 @@ class ResultLine(unittest.TestCase):
         # The holder keeps the lock while it holds; a resume goes through it.
         self.assertFalse(self.lock_free(d, self.pid))
         self.result(self.run_tool(tool, "resume", str(self.pid)), "resume", "ok", "resumed", "none")
+        # The holder lets the lock go before it writes its result (bounded
+        # poll all the same: the holder exits just after).
+        for _ in range(500):
+            if self.lock_free(d, self.pid):
+                break
+            time.sleep(0.01)
         self.assertTrue(self.lock_free(d, self.pid))
 
     def test_run_lock_goes_with_a_holder_that_is_killed(self):
@@ -622,6 +692,91 @@ class ResultLine(unittest.TestCase):
         os.kill(self.pid, signal.SIGCONT)  # the freeze went with the holder; the marker stays
         self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "refused", "suspended",
                     "already-suspended")
+
+    def test_held_pid_refuses_every_verb_that_changes_it_as_busy(self):
+        # Review of #3985 (L4a, L4c): the holder keeps the run lock for the
+        # whole hold; full-save and restore are refused too, not only lock
+        # and unlock.
+        tool, d = self.own_state_dir_tool()
+        self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "ok", "suspended", "none")
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        for verb in ("full-save", "full-restore", "lock", "checkpoint", "restore", "unlock"):
+            self.result(self.run_tool(tool, verb, str(self.pid)), verb, "refused", "unknown", "busy")
+        self.result(self.run_tool(tool, "resume", str(self.pid)), "resume", "ok", "resumed", "none")
+
+    def test_marker_written_while_suspend_takes_the_lock_refuses(self):
+        # Review of #3985 (L6): the markers are checked again under the run
+        # lock: one written between the first check and the lock (another
+        # holder's) refuses the suspend, and the rank is asked nothing.
+        tool, d = self.own_state_dir_tool(hook=True)
+        path = os.path.join(d, "%d.holder" % self.pid)
+        p = self.hook_run(tool, "locked", path, "1 1 0\n", "suspend", str(self.pid))
+        self.result(p, "suspend", "refused", "suspended", "already-suspended")
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                self.assertEqual(f.read(), "", "the rank was asked something")
+
+    def test_resume_never_signals_a_holder_other_than_the_one_it_checked(self):
+        # CodeRabbit (#3985, DPisN): between the group's check and the
+        # signal, pids[0]'s marker names another holder (here a sleeper,
+        # which SIGUSR1 or SIGUSR2 would kill): refused, and it is not
+        # signalled. Both resume and stop.
+        tool, d = self.own_state_dir_tool(hook=True)
+        self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "ok", "suspended", "none")
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        path = os.path.join(d, "%d.holder" % self.pid)
+        with open(path) as f:
+            mine = f.read()
+        other = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        text = "%d %d %d\n" % (other.pid, start_time(other.pid), start_time(self.pid))
+        for verb in ("resume", "stop"):
+            try:
+                p = self.hook_run(tool, "checked", path, text, verb, str(self.pid))
+            finally:
+                with open(path, "w") as f:
+                    f.write(mine)
+            self.assertIsNone(other.poll(), "the other holder was signalled")
+            self.result(p, verb, "refused", "unknown", "holder")
+            self.assertIn("holder changed since its group was checked", p.stderr)
+        self.result(self.run_tool(tool, "resume", str(self.pid)), "resume", "ok", "resumed", "none")
+
+    def test_resume_takes_only_its_own_requests_result(self):
+        # Review of #3985: a late result of another request (a stop's "ok",
+        # or here a "fail") in the result file is not this resume's: the
+        # holder writes the request's id back, and only that one counts.
+        tool, d = self.own_state_dir_tool(hook=True)
+        self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "ok", "suspended", "none")
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        result = os.path.join(d, "%d.result" % self.pid)
+        p = self.hook_run(tool, "send", result, "fail 1\n", "resume", str(self.pid))
+        self.result(p, "resume", "ok", "resumed", "none")
+
+    def test_holder_lets_the_run_lock_go_before_it_reports(self):
+        # CodeRabbit (#3985, DPisO): once resume or stop has its result, the
+        # pid's run lock is free, so the agent's next verb is not refused as
+        # busy. The holder (it inherits the suspend's environment) sleeps
+        # after its report: had it reported first, the lock would still be
+        # held when the verb returns.
+        tool, d = self.own_state_dir_tool(hook=True)
+        for verb, source in (("resume", "resumed"), ("stop", "suspended")):
+            p = self.hook_run(tool, "reported", None, None, "suspend", str(self.pid), sleep_ms=3000)
+            self.result(p, "suspend", "ok", "suspended", "none")
+            try:
+                self.result(self.run_tool(tool, verb, str(self.pid)), verb, "ok", source)
+                self.assertTrue(self.lock_free(d, self.pid), "%s returned with the run lock held" % verb)
+            finally:
+                if verb == "stop":
+                    os.kill(self.pid, signal.SIGCONT)
+            time.sleep(3.5)
+
+    def test_a_pid_given_twice_is_refused(self):
+        # Review of #3985 (L8): one run lock and one marker per pid; a pid
+        # twice would be acted on twice.
+        p = self.tool_run("suspend", str(self.pid), str(self.pid))
+        self.result(p, "suspend", "refused", "unknown", "usage")
+        self.assertIn("is given twice", p.stderr)
 
     def test_run_lock_goes_with_a_holder_that_dies_before_its_report(self):
         tool, d = self.own_state_dir_tool()

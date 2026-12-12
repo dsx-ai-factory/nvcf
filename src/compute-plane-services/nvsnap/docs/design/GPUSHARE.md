@@ -191,10 +191,19 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   whole suspend and hold; it goes when the last process holding it
   exits, a killed one too. A run that finds it held is refused as
   `unknown`/`busy`: another run is changing that pid. `state`, `stop`,
-  `open` and a `resume` through its holder do not take it. (A marker is
-  written only once a suspend succeeded, so before this a second
-  suspend started meanwhile found none, and its rollback unlocked what
-  the first had locked.)
+  `open`, `mx-pause`, `mx-resume`, `nixl-pause`, `nixl-resume` and a
+  `resume` through its holder do not take it. The holder lets the lock go
+  before it writes the result of its last `resume` or `stop`, so a run
+  the caller starts on reading it is not refused as busy. A pid given
+  twice is refused as `usage`. (A marker is written only once a suspend
+  succeeded, so before this a second suspend started meanwhile found
+  none, and its rollback unlocked what the first had locked.)
+- `resume` and `stop` through a holder signal only the holder they
+  checked: every pid's marker names it (pid and start time), and it is
+  still the one `pids[0]`'s marker names when the signal goes, or the run
+  is refused as `unknown`/`holder`. Each request carries an id
+  (`sigqueue`), which the holder writes back with its result; a result
+  with another id (a late reply to an earlier request) is not taken.
 - Known gap: the holder waits for its resume or stop signal with no
   deadline. A holder whose agent never comes back keeps the pids frozen
   until the pod is deleted.
