@@ -39,7 +39,8 @@ import (
 )
 
 const (
-	// restoreClaimAnnotation is "<phase> <attempt token>".
+	// restoreClaimAnnotation is a group restore attempt's claim on a pod it
+	// chose ("claimed") or restores into ("restoring"), with its token.
 	restoreClaimAnnotation = "nvsnap.io/criu-restore-claim"
 	claimChosen            = "claimed"
 	claimRestoring         = "restoring"
@@ -94,9 +95,9 @@ func (a *Agent) patchClaim(ctx context.Context, p *corev1.Pod, value *string) (*
 }
 
 // claimRanks writes phase under token on every rank, in place: each rank
-// becomes the pod as written. Each write is bound to the pod as read just
-// before it (UID and resourceVersion), and read again on a conflict (the
-// kubelet writes the pod's status). A rank that was replaced, or whose
+// becomes the pod as written. Each write is bound to the pod as the
+// attempt last read or wrote it (UID and resourceVersion), and the pod is
+// read again only on a conflict (the kubelet writes the pod's status). A rank that was replaced, or whose
 // claim forbids it, fails the claim: claimChosen never takes over another
 // attempt's restoring claim; claimRestoring needs the rank still chosen
 // under token. The ranks claimed before a failure keep their claim, which
@@ -104,10 +105,13 @@ func (a *Agent) patchClaim(ctx context.Context, p *corev1.Pod, value *string) (*
 func (c *criuAutoRestorer) claimRanks(ctx context.Context, ranks []*corev1.Pod, phase, token string) error {
 	v := phase + " " + token
 	for i, p := range ranks {
+		cur := p
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			cur, err := c.a.kubeClient.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{})
-			if err != nil {
-				return err
+			if cur == nil {
+				var err error
+				if cur, err = c.a.kubeClient.CoreV1().Pods(p.Namespace).Get(ctx, p.Name, metav1.GetOptions{}); err != nil {
+					return err
+				}
 			}
 			if cur.UID != p.UID {
 				return fmt.Errorf("replaced since it was chosen")
@@ -121,6 +125,7 @@ func (c *criuAutoRestorer) claimRanks(ctx context.Context, ranks []*corev1.Pod, 
 			}
 			np, err := c.a.patchClaim(ctx, cur, &v)
 			if err != nil {
+				cur = nil // read it again
 				return err
 			}
 			ranks[i] = np

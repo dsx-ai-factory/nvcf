@@ -157,6 +157,30 @@ func TestRestoreClaim_ARankChangedSinceItWasChosenStopsTheRestore(t *testing.T) 
 	}
 }
 
+// A rank whose status the kubelet wrote between the choice and the
+// restoring claim (a conflict, no claim change) is read again and claimed:
+// the restore runs.
+func TestRestoreClaim_AStatusWriteBetweenTheClaimsIsReadAgain(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	rvPatchKube(t, f.kc)
+	ran := false
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		ran = true
+		return &GroupRestoreResult{}, nil
+	}
+	saved := groupDriverCheck
+	t.Cleanup(func() { groupDriverCheck = saved })
+	groupDriverCheck = func(*criuAutoRestorer, context.Context, string, []*corev1.Pod) string {
+		p := trackedPod(t, f.kc, "kimi-1")
+		setClaim(t, f.kc, "kimi-1", p.Annotations[restoreClaimAnnotation])
+		return ""
+	}
+	f.run(t)
+	if !ran {
+		t.Error("a status write between the claims stopped the restore")
+	}
+}
+
 // P1-1. Superseded during the leader's mark: the newer attempt lists the
 // pods and records the follower (restored by this attempt, not marked) as
 // its rank. The follower carries this attempt's restoring claim: never a
@@ -514,6 +538,7 @@ func TestRestoreClaim_UnclaimReleasesOnlyItsOwnChosenClaim(t *testing.T) {
 // rank still chosen under its token.
 func TestRestoreClaim_ClaimRanksRefusesWhatIsNotItsToClaim(t *testing.T) {
 	f := newPublishFixture(t, nil, nil)
+	uidPatchKube(f.kc)
 	ctx := context.Background()
 	const mine = "fn/kimi-0@2026-12-12T00:00:00Z#a"
 	for _, tc := range []struct {
