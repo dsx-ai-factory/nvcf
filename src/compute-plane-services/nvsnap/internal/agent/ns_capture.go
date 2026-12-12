@@ -2028,9 +2028,11 @@ func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string
 	case lost:
 		e.log.WithField("record", key).Warn("namespace restore: the session is no longer this restore's to complete; its pods are not recorded")
 		return nil
-	case err == nil || apierrors.IsNotFound(err):
+	case err == nil:
 		return nil
 	}
+	// A record gone is a failed write too: the session is not completed
+	// without its pods on the record.
 	return fmt.Errorf("record the restored pods: %w", err)
 }
 

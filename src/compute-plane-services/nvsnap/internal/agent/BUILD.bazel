@@ -317,6 +317,7 @@ go_test(
         "ns_registrations_test.go",
         "ns_restore_completed_fence_test.go",
         "ns_restore_drive_test.go",
+        "ns_restore_retry_fence_test.go",
         "ns_restore_review_test.go",
         "ns_restore_slot_order_test.go",
         "ns_worker_hold_test.go",

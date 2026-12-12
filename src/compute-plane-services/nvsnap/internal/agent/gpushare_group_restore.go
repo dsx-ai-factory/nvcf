@@ -217,6 +217,28 @@ func planGroupRestoreMin(entries []groupRestoreEntry, min int, part groupPart) (
 	return strings.Join(pairs, ","), nil
 }
 
+// fetchFailure is the failure of a group restore's pre-restore fetches
+// errs (nil when none failed). A fetch cancelled because another failed
+// (cancelFetches) says nothing of its own, so while ctx, the caller's,
+// lives, those cancellations are left out and the failures that caused
+// them decide: a throttled fetch stays one that may pass. Once ctx is
+// done, every error is kept, and the cancellation is never one that may
+// pass.
+func fetchFailure(ctx context.Context, errs []error) error {
+	if ctx.Err() == nil {
+		var own []error
+		for _, e := range errs {
+			if e != nil && !errors.Is(e, context.Canceled) {
+				own = append(own, e)
+			}
+		}
+		if len(own) > 0 {
+			return errors.Join(own...)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // groupRestore drives a group restore. See the file comment.
 func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *logrus.Entry) (_ *GroupRestoreResult, err error) {
 	// Until the members' restores start, nothing is restored: an error
@@ -309,7 +331,7 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 		}(i, m)
 	}
 	fetches.Wait()
-	if err := errors.Join(fetchErrs...); err != nil {
+	if err := fetchFailure(ctx, fetchErrs); err != nil {
 		return nil, err
 	}
 	addrMap, err := planGroupRestoreMin(entries, minMembers, req.group)

@@ -20,17 +20,24 @@ func TestNSRestoreCompleteRegistersEachSlotsOwnPod(t *testing.T) {
 	listOrder := []*corev1.Pod{ph[2], ph[0], ph[1]}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	err := (&nsRestoreEngine{n: n, log: quietEntry()}).Complete(ctx, view, listOrder, time.Time{}, func(context.Context) (bool, error) { return true, nil })
-	l, lerr := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").List(ctx, metav1.ListOptions{})
-	if lerr != nil {
-		t.Fatal(lerr)
+	if err := (&nsRestoreEngine{n: n, log: quietEntry()}).Complete(ctx, view, listOrder, time.Time{}, func(context.Context) (bool, error) { return true, nil }); err != nil {
+		t.Fatalf("Complete: %v", err)
 	}
-	for _, o := range l.Items {
-		for _, r := range o.GetOwnerReferences() {
-			if r.Name != ph[2].Name {
-				t.Errorf("registration %s is owned by %s, not the GPU worker %s (Complete err %v)", o.GetName(), r.Name, ph[2].Name, err)
-			}
+	l, err := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fixture keeps one registration, the GPU worker's (slot 2).
+	if len(l.Items) != 1 {
+		t.Fatalf("%d registrations, want the worker's one", len(l.Items))
+	}
+	var owner *metav1.OwnerReference
+	for _, r := range l.Items[0].GetOwnerReferences() {
+		if r.Controller != nil && *r.Controller {
+			owner = &r
 		}
 	}
-	t.Logf("Complete: %v; %d registrations", err, len(l.Items))
+	if owner == nil || owner.Name != ph[2].Name || owner.UID != ph[2].UID {
+		t.Fatalf("registration %s is controlled by %+v, not the GPU worker %s (%s)", l.Items[0].GetName(), owner, ph[2].Name, ph[2].UID)
+	}
 }

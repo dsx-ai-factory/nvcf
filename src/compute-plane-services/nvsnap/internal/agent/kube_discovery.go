@@ -310,8 +310,10 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 }
 
 // writeRestoredRegistrationsWhile is writeRestoredRegistrations with
-// still, when set, checked right before each registration's write: once
-// it fails, nothing more is written; its error is returned. With still
+// still, when set, checked right before each attempt of each
+// registration's write, retries included: once it fails, nothing more is
+// written or retried; its error is returned, and nothing is removed (as
+// below). With still
 // set, a failure never removes registrations: they may be another
 // driver's, of a completed, serving restore (a namespace restore's
 // Complete). Undoing them is the namespace restore's rollback: its
@@ -324,17 +326,21 @@ func (a *Agent) writeRestoredRegistrationsWhile(ctx context.Context, regs []pend
 	defer ocancel()
 	var last error
 	for _, r := range regs {
-		if still != nil {
-			if err := still(); err != nil {
-				return err
-			}
-		}
+		var lost error
 		err := retryUntil(octx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
+			if still != nil {
+				if lost = still(); lost != nil {
+					return true, nil // no attempt, and no retry
+				}
+			}
 			actx, cancel := context.WithTimeout(octx, registrationAttemptTimeout)
 			defer cancel()
 			err := a.applyRegistration(actx, r.pod, r.name, r.controller, r.spec)
 			return err == nil, err
 		})
+		if lost != nil {
+			return lost
+		}
 		if err != nil {
 			last = err
 			break
