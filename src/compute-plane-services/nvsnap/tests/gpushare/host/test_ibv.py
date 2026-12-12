@@ -92,6 +92,7 @@ CKPT_STUB = "\n".join(l for l in CKPT_STUB.splitlines()
                       if not l.startswith(("CUresult cuInit", "CUresult cuGetErrorName")))
 
 FAKE = r"""
+#include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <infiniband/verbs.h>
@@ -346,18 +347,43 @@ void ibv_ack_async_event(struct ibv_async_event *e)
 {
     if (e->event_type == IBV_EVENT_QP_FATAL) __atomic_sub_fetch(&((struct fqp *)e->element.qp)->unacked, 1, __ATOMIC_SEQ_CST);
 }
+/* Each NIC's node GUID goes with the device, not its name; one_guid: both
+ * NICs report fake0's (as one device would). */
+static int one_guid;
+void fake_one_guid(int on) { one_guid = on; }
+static __be64 guid_of(const struct ibv_device *d) { return htobe64(0x1000 + (d == &dev1 && !one_guid)); }
+__be64 ibv_get_device_guid(struct ibv_device *d) { return guid_of(d); }
 int ibv_query_device(struct ibv_context *c, struct ibv_device_attr *a)
-{ (void)c; memset(a, 0, sizeof(*a)); a->phys_port_cnt = (uint8_t)port_count_knob; return qdev_fail ? EIO : 0; }
+{
+    memset(a, 0, sizeof(*a));
+    a->phys_port_cnt = (uint8_t)port_count_knob;
+    a->node_guid = guid_of(c->device);
+    return qdev_fail ? EIO : 0;
+}
+/* Port knobs for the restore's checks: lid_add moves every LID; fail_only
+ * fails the queries of that port alone; flap: each device's first port
+ * query from now is ACTIVE, every later one DOWN, and each answer has a LID
+ * of its own (1 + epoch + 100 * the query's number). port_queries counts. */
+static int lid_add, fail_only, flap, flap_n[2], port_queries;
+void fake_lid_add(int k) { lid_add = k; }
+void fake_port_fail_only(int p) { fail_only = p; }
+void fake_port_flap(int on) { flap = on; flap_n[0] = flap_n[1] = 0; }
+int fake_port_queries(void) { return port_queries; }
 int (ibv_query_port)(struct ibv_context *c, uint8_t p, struct _compat_ibv_port_attr *a)
 {
-    (void)c; (void)p;
     __atomic_add_fetch(&port_in, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&port_block, __ATOMIC_SEQ_CST)) usleep(1000);
     __atomic_sub_fetch(&port_in, 1, __ATOMIC_SEQ_CST);
-    if (port_fail) return EIO;
+    __atomic_add_fetch(&port_queries, 1, __ATOMIC_SEQ_CST);
+    if (port_fail || (fail_only && p == fail_only)) return EIO;
     struct ibv_port_attr *x = (struct ibv_port_attr *)a;
     memset(x, 0, sizeof(*x));
-    x->state = port_state_knob ? (enum ibv_port_state)port_state_knob : IBV_PORT_ACTIVE; x->lid = 1 + epoch; x->link_layer = ib_link ? IBV_LINK_LAYER_INFINIBAND : IBV_LINK_LAYER_ETHERNET;
+    x->state = port_state_knob ? (enum ibv_port_state)port_state_knob : IBV_PORT_ACTIVE; x->lid = 1 + epoch + lid_add; x->link_layer = ib_link ? IBV_LINK_LAYER_INFINIBAND : IBV_LINK_LAYER_ETHERNET;
+    if (flap) {
+        int k = ++flap_n[di(c)];
+        x->lid = (uint16_t)(1 + epoch + 100 * k);
+        if (k > 1) x->state = IBV_PORT_DOWN;
+    }
     return 0;
 }
 /* static: the probe exports its own ibv_query_gid (the library's). */
@@ -467,7 +493,7 @@ const char *ibv_event_type_str(enum ibv_event_type e) { (void)e; return "event";
 FAKE_MAP = r"""
 IBVERBS_1.1 {
   global:
-    ibv_get_device_list; ibv_free_device_list; ibv_get_device_name; ibv_open_device;
+    ibv_get_device_list; ibv_free_device_list; ibv_get_device_name; ibv_get_device_guid; ibv_open_device;
     ibv_close_device; ibv_get_async_event; ibv_ack_async_event; ibv_query_device;
     ibv_query_port; ibv_query_gid; ibv_query_pkey; ibv_query_qp; ibv_alloc_pd;
     ibv_dealloc_pd; ibv_reg_mr; ibv_dereg_mr; ibv_create_cq; ibv_destroy_cq;
@@ -1262,6 +1288,80 @@ int main(int argc, char **argv)
         else nics("mlx5_2", "mlx5_3", 2);
         int r = nvsnap_ibv_restore(rep, sizeof(rep));
         printf("restore=%d\nreply: %s\n", r, rep);
+        return 0;
+    }
+    if (!strcmp(c, "attempts")) {
+        /* CodeRabbit on #3935: what a restore attempt publishes for a used
+         * port comes from one checked query, in this attempt, on the
+         * device the context holds. Both NICs carry a queue pair at INIT on
+         * port 1; NCCL also read port 2, which no queue pair uses. argv[2]:
+         * rename: the first attempt opens fake0 on fake1 (by position) and
+         * fails on nicC; then the two NICs swap names, so the name at
+         * fake0's position is the other NIC. lid: the same first attempt,
+         * then every LID changes. flap: each port is ACTIVE at its first
+         * query and DOWN after, with a LID per answer. down: port 1 is DOWN,
+         * by name. unusedeio: port 2 fails its query. oneguid: both NICs
+         * report one node GUID. */
+        const char *how = argc > 2 ? argv[2] : "";
+        int nd;
+        struct ibv_device **l = ibv_get_device_list(&nd);
+        fakes();
+        void (*nics)(const char *, const char *, int) = dlsym(real_lib, "fake_nics");
+        void (*fopen_)(const char *) = dlsym(real_lib, "fake_fail_open");
+        void (*knob)(int) = NULL;
+        struct ibv_context *cx[2];
+        for (int d = 0; d < 2; d++) {
+            cx[d] = nd == 2 ? ibv_open_device(l[d]) : NULL;
+            struct ibv_pd *p2 = cx[d] ? ibv_alloc_pd(cx[d]) : NULL;
+            struct ibv_cq *q2 = cx[d] ? ibv_create_cq(cx[d], 8, NULL, NULL, 0) : NULL;
+            struct ibv_qp_init_attr ia = { .send_cq = q2, .recv_cq = q2, .qp_type = IBV_QPT_RC,
+                                           .cap = { .max_send_wr = 4, .max_recv_wr = 4, .max_send_sge = 1, .max_recv_sge = 1 } };
+            struct ibv_qp *qx = p2 && q2 ? ibv_create_qp(p2, &ia) : NULL;
+            struct ibv_port_attr pa;
+            struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1 };
+            if (!qx || (ibv_query_port)(cx[d], 1, (struct _compat_ibv_port_attr *)&pa) ||
+                (ibv_query_port)(cx[d], 2, (struct _compat_ibv_port_attr *)&pa) ||
+                ibv_modify_qp(qx, &x, IBV_QP_STATE | IBV_QP_PORT))
+                return printf("setup\n"), 1;
+        }
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        int r1 = 0;
+        if (!strcmp(how, "rename") || !strcmp(how, "lid")) {
+            nics("fake1", "nicC", 2);
+            fopen_("nicC");
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+            if (!strcmp(how, "rename")) nics("nicC", "fake1", 2);
+            else ((void (*)(int))dlsym(real_lib, "fake_lid_add"))(7);
+        }
+        if (!strcmp(how, "flap") || !strcmp(how, "oneguid")) nics("nicB", "nicA", 2);
+        if (!strcmp(how, "flap")) knob = dlsym(real_lib, "fake_port_flap");
+        if (!strcmp(how, "down")) knob = dlsym(real_lib, "fake_port_state");
+        if (!strcmp(how, "unusedeio")) knob = dlsym(real_lib, "fake_port_fail_only");
+        if (!strcmp(how, "oneguid")) knob = dlsym(real_lib, "fake_one_guid");
+        /* The LID a port has now, before any knob (flap counts queries). */
+        struct ibv_port_attr now;
+        struct ibv_device **l2 = R.get_device_list(&nd);
+        struct ibv_context *any = l2 && nd ? R.open_device(l2[0]) : NULL;
+        if (!any || R.query_port(any, 1, (struct _compat_ibv_port_attr *)&now)) return printf("setup2\n"), 1;
+        R.close_device(any);
+        if (knob) knob(!strcmp(how, "down") ? IBV_PORT_DOWN : !strcmp(how, "unusedeio") ? 2 : 1);
+        int (*queries)(void) = dlsym(real_lib, "fake_port_queries");
+        int q0 = queries();
+        int r = nvsnap_ibv_restore(rep, sizeof(rep));
+        int used_queries = queries() - q0;
+        /* What the map would publish for each context's port 1. */
+        int stale = 0, first = 0, nports = 0;
+        for (int i = 0; i < n_ctxs; i++)
+            for (int k = 0; k < ctxs[i]->n_ports; k++)
+                if (ctxs[i]->ports[k].port == 1 && ctxs[i]->real) {
+                    nports++;
+                    stale += ctxs[i]->ports[k].cur_lid != now.lid;
+                    first += ctxs[i]->ports[k].cur_lid == now.lid + 100;
+                }
+        printf("restore=%d port_queries=%d ports=%d lid_stale=%d lid_first=%d\nreply: %s\n", r, used_queries, nports,
+               stale, first, rep);
         return 0;
     }
     if (!strcmp(c, "posrollback")) {
@@ -2665,6 +2765,48 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["restore"], "0", self.probe_stdout)
         self.assertIn("reply: err RDMA device fake1 is not here, and this process has 2 RDMA device(s) where it had 1",
                       self.probe_stdout)
+
+    # CodeRabbit on #3935: one checked query per used port per attempt, on
+    # the device the context holds.
+
+    def test_retry_refuses_a_kept_device_whose_name_now_names_another_nic(self):
+        out = self.probe("attempts", "rename", FAKE_NIC_ROOT=self.nic_root())
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err RDMA device fake0 was opened on fake1 by an earlier attempt of this restore, and the "
+                      "device at its position (named fake1) is not the one it holds (node GUID): the devices changed "
+                      "between attempts", self.probe_stdout)
+
+    def test_retry_publishes_the_lid_a_kept_device_has_now(self):
+        out = self.probe("attempts", "lid", FAKE_NIC_ROOT=self.nic_root())
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertEqual(out["ports"], "2", self.probe_stdout)
+        self.assertEqual(out["lid_stale"], "0", self.probe_stdout)
+
+    def test_state_and_lid_come_from_one_query(self):
+        # ACTIVE at the first query, DOWN after: the LID published is the
+        # one the ACTIVE answer gave, and each used port is queried once.
+        out = self.probe("attempts", "flap", FAKE_NIC_ROOT=self.nic_root())
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertEqual(out["ports"], "2", self.probe_stdout)
+        self.assertEqual(out["lid_first"], "2", self.probe_stdout)
+        self.assertEqual(out["port_queries"], "2", self.probe_stdout)
+
+    def test_used_port_down_is_refused_by_name_too(self):
+        out = self.probe("attempts", "down")
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err fake0 port 1: not ACTIVE", self.probe_stdout)
+
+    def test_an_unused_port_that_fails_its_query_does_not_fail_the_load(self):
+        out = self.probe("attempts", "unusedeio")
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertEqual(out["lid_stale"], "0", self.probe_stdout)
+
+    def test_two_rails_on_one_device_are_refused(self):
+        out = self.probe("attempts", "oneguid", FAKE_NIC_ROOT=self.nic_root())
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err RDMA devices fake0 and fake1 are both on ", self.probe_stdout)
 
     def test_rollback_load_after_a_positional_restore_checks_nothing_it_did_not_reopen(self):
         # CodeRabbit on #3935: a refused release closes nothing; its

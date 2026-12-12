@@ -97,6 +97,7 @@ static struct {
     struct ibv_device **(*get_device_list)(int *);
     void (*free_device_list)(struct ibv_device **);
     const char *(*get_device_name)(struct ibv_device *);
+    __be64 (*get_device_guid)(struct ibv_device *);
     struct ibv_context *(*open_device)(struct ibv_device *);
     int (*close_device)(struct ibv_context *);
     int (*get_async_event)(struct ibv_context *, struct ibv_async_event *);
@@ -133,7 +134,7 @@ static void load_real(void)
     real_lib = dlopen(p && *p ? p : "libibverbs.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!real_lib) { logf_("cannot load the real verbs: %s", dlerror()); return; }
 #define L(f, v) (*(void **)&R.f = dlvsym(real_lib, "ibv_" #f, v))
-    L(get_device_list, V11); L(free_device_list, V11); L(get_device_name, V11);
+    L(get_device_list, V11); L(free_device_list, V11); L(get_device_name, V11); L(get_device_guid, V11);
     L(open_device, V11); L(close_device, V11); L(get_async_event, V11); L(ack_async_event, V11);
     L(query_device, V11); L(query_port, V11); L(query_gid, V11); L(query_pkey, V11);
     L(query_qp, V11); L(alloc_pd, V11); L(dealloc_pd, V11); L(reg_mr, V11);
@@ -1841,15 +1842,20 @@ static int port_used(struct vctx *c, uint8_t port)
     return 0;
 }
 
-/* A device matched by position must look as the captured one did: the
- * same port count, and each port a queue pair uses ACTIVE with the link
- * layer recorded when it was first used (at the queue pair's INIT, or when
- * NCCL queried it). Every used port has that record: the INIT reads it, or
- * its queue pair refuses the capture (no_addr). 0 when it does. */
-static int pos_ports_bad(struct vctx *c, char *reply, size_t n)
+/* The ports of a device a restore attempt holds, checked by this attempt
+ * (a retry checks again a device an earlier one opened). Each port a queue
+ * pair uses gets one ibv_query_port on the context held, and all that is
+ * published for it comes from that one answer: ACTIVE, the link layer
+ * recorded when it was first used (at the queue pair's INIT, or when NCCL
+ * queried it; every used port has that record: the INIT reads it, or its
+ * queue pair refuses the capture, no_addr), and the LID then stored. A used
+ * port that cannot be queried refuses; ports no queue pair uses are not
+ * queried (nothing of theirs is published). Matched by position, the device
+ * must also have the port count recorded at the release. 0 when it passes. */
+static int ports_check(struct vctx *c, int by_pos, char *reply, size_t n)
 {
     struct ibv_device_attr da;
-    if (c->cap_nports < 0 || R.query_device(c->real, &da) || da.phys_port_cnt != c->cap_nports) {
+    if (by_pos && (c->cap_nports < 0 || R.query_device(c->real, &da) || da.phys_port_cnt != c->cap_nports)) {
         snprintf(reply, n, "err RDMA device %s in place of %s: not the same port count (%d at the release): cannot "
                  "match it by position", c->cur, c->cap, c->cap_nports);
         return -1;
@@ -1864,12 +1870,25 @@ static int pos_ports_bad(struct vctx *c, char *reply, size_t n)
             return -1;
         }
         if (pa.state != IBV_PORT_ACTIVE || pa.link_layer != pt->link_layer) {
-            snprintf(reply, n, "err RDMA device %s port %d in place of %s: %s: cannot match it by position", c->cur,
-                     pt->port, c->cap, pa.state != IBV_PORT_ACTIVE ? "not ACTIVE" : "another link layer");
+            const char *why = pa.state != IBV_PORT_ACTIVE ? "not ACTIVE" : "another link layer";
+            if (by_pos)
+                snprintf(reply, n, "err RDMA device %s port %d in place of %s: %s: cannot match it by position", c->cur,
+                         pt->port, c->cap, why);
+            else
+                snprintf(reply, n, "err %s port %d: %s", c->cur, pt->port,
+                         pa.state != IBV_PORT_ACTIVE ? "not ACTIVE" : "another link layer than when NCCL first used it");
             return -1;
         }
+        pt->cur_lid = pa.lid;
     }
     return 0;
+}
+
+/* The node GUID of the device context x holds (0 if it cannot be read). */
+static __be64 held_guid(struct ibv_context *x)
+{
+    struct ibv_device_attr da;
+    return x && !R.query_device(x, &da) ? da.node_guid : 0;
 }
 
 /* After the restore the same GID index may hold another kind of address,
@@ -1921,7 +1940,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
 {
     topo_syms();  /* before omu: a lookup takes the loader lock */
     pthread_mutex_lock(&omu);
-    int nd = 0, bad = 0, by_pos = 0, n_now = 0, moved = 0, omitted = 0, basis = ORDER_NONE, gpus = -1;
+    int nd = 0, bad = 0, by_pos = 0, n_now = 0, opened = 0, moved = 0, omitted = 0, basis = ORDER_NONE, gpus = -1;
     char moves[256] = "";
     static struct devname now[NVSNAP_IBV_MAX_DEVS];
     struct ibv_device **l = n_ctxs ? R.get_device_list(&nd) : NULL;
@@ -1950,8 +1969,21 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             snprintf(reply, n, "err RDMA device %s was opened on %s by an earlier attempt of this restore, and %s is at "
                      "its position now: the devices changed between attempts", c->cap, c->cur, name);
             bad = 1;
-        } else if (pos_ports_bad(c, reply, n)) {
-            bad = 1;  /* opened by name, by an attempt that did not match by position */
+        } else {
+            /* The name is no identity: renamed between the attempts, the
+             * name at the position may be another device than the one held
+             * (and two rails would end up on one NIC). The device itself,
+             * through the context held, must be the one there. */
+            struct ibv_device *d = l ? find_dev(l, nd, name) : NULL;
+            __be64 g = held_guid(c->real);
+            if (!d || !R.get_device_guid || !g || g != R.get_device_guid(d)) {
+                snprintf(reply, n, "err RDMA device %s was opened on %s by an earlier attempt of this restore, and the "
+                         "device at its position (named %s) is not the one it holds (node GUID): the devices changed "
+                         "between attempts", c->cap, c->cur, name);
+                bad = 1;
+            } else if (ports_check(c, 1, reply, n)) {
+                bad = 1;  /* also one opened by name, by an attempt that did not match by position */
+            }
         }
     }
     for (int i = 0; i < n_ctxs && !bad; i++) {
@@ -1968,20 +2000,9 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         if (strcmp(name, c->cap))
             logf_("RDMA device %s is not here: %s, at the same position among this process's devices, in its place", c->cap, name);
         __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
-        /* Ports, before the GIDs. A port that cannot be queried fails the
-         * restore: its old LID must never be published as its new one. */
-        if (by_pos && pos_ports_bad(c, reply, n)) bad = 1;
-        for (int k = 0; k < c->n_ports && !bad; k++) {
-            struct ibv_port_attr pa;
-            struct vport *pt = &c->ports[k];
-            int qe = R.query_port(c->real, pt->port, (struct _compat_ibv_port_attr *)&pa);
-            if (qe) {
-                snprintf(reply, n, "err %s port %d: query_port: %s", c->cur, pt->port, strerror(qe > 0 ? qe : errno));
-                bad = 1;
-            } else {
-                pt->cur_lid = pa.lid;
-            }
-        }
+        /* Ports, before the GIDs: its old LID must never be published as
+         * its new one (ports_check). */
+        if (ports_check(c, by_pos, reply, n)) bad = 1;
         /* NCCL reads many GID entries to choose one (some empty); only the
          * ones a queue pair uses must exist again, and only those are
          * looked for (map and connect read no other). A device that fails
@@ -2005,7 +2026,23 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             break;
         }
         if (by_pos) by_pos_kept = 1;  /* this device stays open where its position put it */
+        opened++;
     }
+    /* Two captured devices are never one device now: their rails would
+     * share a NIC. By the device each context holds (node GUID), not its
+     * name; checked when this attempt opened or kept one (a rollback "load"
+     * that reopened nothing checks nothing). */
+    for (int i = 0; i < n_ctxs && !bad && (opened || (by_pos && again)); i++)
+        for (int j = i + 1; j < n_ctxs && !bad; j++) {
+            struct vctx *x = ctxs[i], *y = ctxs[j];
+            if (!x->real || !y->real || !x->cap[0] || !y->cap[0] || !strcmp(x->cap, y->cap)) continue;
+            __be64 gx = held_guid(x->real);
+            if (gx && gx == held_guid(y->real)) {
+                snprintf(reply, n, "err RDMA devices %s and %s are both on %s now (one node GUID): two rails on one NIC",
+                         x->cap, y->cap, x->cur);
+                bad = 1;
+            }
+        }
     if (l) R.free_device_list(l);
     for (int i = 0; i < n_pds && !bad; i++)
         if (!pds[i]->real && !(pds[i]->real = R.alloc_pd(pds[i]->c->real))) {
