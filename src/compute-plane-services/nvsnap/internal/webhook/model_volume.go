@@ -875,6 +875,9 @@ func (m *Mutator) cacheDirVolumeOnly(pod *corev1.Pod, main *corev1.Container) []
 			return nil
 		}
 	}
+	if podHasVolume(pod, cacheDirVolumeName) {
+		return nil // the pod's own volume of that name: a second is invalid
+	}
 	patches := []PatchOp{}
 	if pod.Spec.Volumes == nil {
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes", Value: []any{}})

@@ -58,6 +58,7 @@ import (
 	_ "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime/crio" // register CRI-O factory
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tenant"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // Config holds agent configuration
@@ -1059,7 +1060,14 @@ func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "checkpoint kept: "+why, http.StatusConflict)
 		return
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	// A cachedir capture goes under its directory lock, its ready marker
+	// first (cachedir_fetch.go).
+	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		if _, err := a.retireCachedirCapture(id, nil); err != nil {
+			http.Error(w, fmt.Sprintf("failed to delete: %v", err), http.StatusInternalServerError)
+			return
+		}
+	} else if err := os.RemoveAll(dir); err != nil {
 		http.Error(w, fmt.Sprintf("failed to delete: %v", err), http.StatusInternalServerError)
 		return
 	}

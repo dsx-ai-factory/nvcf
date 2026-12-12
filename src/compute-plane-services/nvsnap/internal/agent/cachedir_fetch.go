@@ -1,0 +1,251 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+// Who may change a cachedir capture's directory on a node
+// (<CheckpointDir>/<id>) and its ready marker
+// (<CheckpointDir>/.cachedir-ready/<id>/ready):
+//
+//   - one actor at a time, holding the capture's directory lock
+//     (lockCachedirDir): the writer (captureCachedir), the installer of a
+//     fetch (installStagedCachedir), and the retirement of a capture
+//     (retireCachedirCapture). Each changes the directory only under it.
+//   - a fetch writes only into a staging directory of its own
+//     (<CheckpointDir>/.cachedir-staging/<id>.<random>/<id>), which no
+//     other actor touches while the fetch runs, and which it removes on
+//     every return. Its install moves the staged tree and manifest into
+//     the capture's directory with rename, under the lock.
+//   - the ready marker is written only by publishCachedirLocked, under the
+//     lock, after the directory is checked to hold every file its manifest
+//     lists at its listed size, and nothing else (validCachedirCapture).
+//     A directory that fails the check loses its marker.
+//
+// Every state has a bounded exit: a staging directory goes with its fetch,
+// or with the reaper's sweep once no fetch of this agent owns it and it is
+// older than cachedirStagingStale (an agent that stopped mid-fetch); an
+// unpublished directory is published, or replaced, by the next fetch or
+// capture of it, or retired by the reaper (checkpoint_reaper.go).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+)
+
+const (
+	// cachedirStagingDirName holds, under the checkpoint directory, the
+	// staging directories of the cachedir fetches. A name with a leading
+	// dot is never a checkpoint id (validPathSegment): it is neither
+	// served nor listed.
+	cachedirStagingDirName = ".cachedir-staging"
+)
+
+// cachedirStagingStale is the age past which a staging directory that no
+// fetch of this agent owns is removed. A variable for tests.
+var cachedirStagingStale = time.Hour
+
+// cachedirDirLocks holds, by capture id, the lock of the capture's
+// directory and ready marker.
+var cachedirDirLocks sync.Map // capture id -> *sync.Mutex
+
+func lockCachedirDir(id string) func() {
+	m, _ := cachedirDirLocks.LoadOrStore(id, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// cachedirStagingOwned holds the staging directories a fetch of this
+// agent owns now; the sweep leaves them.
+var cachedirStagingOwned sync.Map // path -> struct{}
+
+// publishCachedirLocked marks capture id ready on this node, once its
+// directory holds every file its manifest lists, at its size
+// (completeCachedirCapture). A directory that does not loses its marker.
+// The caller holds lockCachedirDir(id).
+func (a *Agent) publishCachedirLocked(id string) error {
+	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+		if werr := a.withdrawCachedirReady(id); werr != nil {
+			return errors.Join(fmt.Errorf("capture %s is not whole: %w", id, err), werr)
+		}
+		return fmt.Errorf("capture %s is not whole; not marking it ready: %w", id, err)
+	}
+	dir := a.cachedirReadyDir(id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, webhook.FallbackReadyFile), nil, 0o644)
+}
+
+// captureCachedir writes the cachedir at src as capture id
+// (writeCachedirCaptureLocked) and marks it ready, as one actor: under
+// the capture's directory lock. A capture that is not whole when it
+// would be marked is removed: it is the writer's own.
+func (a *Agent) captureCachedir(src, id string, safe func() error) (cachedirManifest, error) {
+	defer lockCachedirDir(id)()
+	man, err := a.writeCachedirCaptureLocked(src, id, safe)
+	if err != nil {
+		return man, err
+	}
+	if err := a.publishCachedirLocked(id); err != nil {
+		dropCachedirContent(filepath.Join(a.config.CheckpointDir, id))
+		return cachedirManifest{}, err
+	}
+	return man, nil
+}
+
+// dropCachedirContent removes what a writer or an installer puts in a
+// capture's directory: the manifest first (it makes the directory a
+// capture), then the tree. The directory stays: a pod on this node may
+// mount it. The caller holds the capture's directory lock and has
+// withdrawn its ready marker.
+func dropCachedirContent(dir string) {
+	_ = os.Remove(filepath.Join(dir, cachedirManifestFile))
+	_ = os.Remove(filepath.Join(dir, "."+cachedirManifestFile+".tmp"))
+	_ = os.RemoveAll(filepath.Join(dir, webhook.FallbackCaptureTree))
+}
+
+// publishHeldCachedir publishes capture id from what this node holds, if
+// it holds it whole; done reports that it does. A ready marker of a
+// capture that is not whole is withdrawn, and nothing else is changed:
+// what is in the directory is left for the installer or the reaper.
+func (a *Agent) publishHeldCachedir(id string) (done bool, err error) {
+	defer lockCachedirDir(id)()
+	if _, err := validCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+		if _, serr := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); serr == nil {
+			a.log.WithError(err).WithField("capture", id).Warn("cachedir: withdrawing the ready marker of a capture this node holds that is not whole; fetching it again")
+		}
+		return false, a.withdrawCachedirReady(id)
+	}
+	return true, a.publishCachedirLocked(id)
+}
+
+// ensureCachedirLocal brings capture id to this node and marks it ready:
+// at once when this node holds it whole; otherwise fetched into a staging
+// directory of its own and installed (installStagedCachedir). A fetch
+// that fails removes its staging directory and nothing else.
+func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
+	// One fetch of a capture at a time: the next finds it here.
+	defer lockLocalFetch(id)()
+	if done, err := a.publishHeldCachedir(id); done || err != nil {
+		if done && err == nil && a.config.CatalogURL != "" {
+			// As EnsureLocal's same-node hit: the catalog may have
+			// forgotten this node since an agent restart.
+			_ = a.registerAsPeer(ctx, id)
+		}
+		return err
+	}
+	a.sweepCachedirStaging(time.Now())
+	stagingRoot := filepath.Join(a.config.CheckpointDir, cachedirStagingDirName)
+	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(stagingRoot, id+".")
+	if err != nil {
+		return err
+	}
+	cachedirStagingOwned.Store(stage, struct{}{})
+	defer func() {
+		_ = os.RemoveAll(stage)
+		cachedirStagingOwned.Delete(stage)
+	}()
+	if err := a.ensureLocalIn(ctx, stage, id, false); err != nil {
+		return err
+	}
+	return a.installStagedCachedir(id, filepath.Join(stage, id))
+}
+
+// installStagedCachedir moves the capture staged at staged into capture
+// id's directory and marks it ready, under the capture's directory lock.
+// A capture the directory already holds whole (a writer, or another fetch,
+// came first) is kept and the staged one dropped. The staged capture is
+// checked before anything in the directory changes, and the directory
+// again before it is marked (publishCachedirLocked).
+func (a *Agent) installStagedCachedir(id, staged string) error {
+	defer lockCachedirDir(id)()
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	if _, err := validCachedirCapture(dir); err == nil {
+		return a.publishCachedirLocked(id)
+	}
+	if err := completeCachedirCapture(staged); err != nil {
+		return fmt.Errorf("the fetched capture is not whole: %w", err)
+	}
+	// What the directory holds is not whole and not marked; under the
+	// lock no writer is in it.
+	if err := a.withdrawCachedirReady(id); err != nil {
+		return err
+	}
+	dropCachedirContent(dir)
+	removeRailsEntries(dir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(filepath.Join(staged, webhook.FallbackCaptureTree), filepath.Join(dir, webhook.FallbackCaptureTree)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err // a capture of no files and no directories has no tree
+	}
+	// The manifest last: it makes the directory a capture.
+	if err := os.Rename(filepath.Join(staged, cachedirManifestFile), filepath.Join(dir, cachedirManifestFile)); err != nil {
+		dropCachedirContent(dir)
+		return err
+	}
+	if err := a.publishCachedirLocked(id); err != nil {
+		dropCachedirContent(dir)
+		return err
+	}
+	return nil
+}
+
+// sweepCachedirStaging removes the staging directories no fetch of this
+// agent owns that are older than cachedirStagingStale: those of an agent
+// that stopped mid-fetch.
+func (a *Agent) sweepCachedirStaging(now time.Time) {
+	root := filepath.Join(a.config.CheckpointDir, cachedirStagingDirName)
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		p := filepath.Join(root, e.Name())
+		if _, owned := cachedirStagingOwned.Load(p); owned {
+			continue
+		}
+		if info, err := e.Info(); err != nil || now.Sub(info.ModTime()) < cachedirStagingStale {
+			continue
+		}
+		if err := os.RemoveAll(p); err != nil {
+			a.log.WithError(err).WithField("staging", p).Warn("cachedir: cannot remove an abandoned fetch's staging directory")
+		}
+	}
+}
+
+// retireCachedirCapture removes capture id from this node, under the
+// capture's directory lock: its ready marker first (a marker never names
+// a capture that is gone), then its directory and its ready directory.
+// still is asked again under the lock (a writer may have replaced the
+// capture since it was judged); false keeps it. A marker that cannot be
+// withdrawn keeps the capture.
+func (a *Agent) retireCachedirCapture(id string, still func() bool) (bool, error) {
+	if !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		return false, fmt.Errorf("%s is not a cachedir capture", id)
+	}
+	defer lockCachedirDir(id)()
+	if still != nil && !still() {
+		return false, nil
+	}
+	if err := a.withdrawCachedirReady(id); err != nil {
+		return false, err
+	}
+	if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+		return false, err
+	}
+	return true, os.RemoveAll(a.cachedirReadyDir(id))
+}

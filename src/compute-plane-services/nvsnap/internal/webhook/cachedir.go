@@ -613,11 +613,17 @@ func (m *Mutator) cacheDirPatchesKeeping(pod *corev1.Pod, keep map[string]bool) 
 	main := pod.Spec.Containers[m.MainContainer]
 
 	// Idempotency: if the cache volume/mount is already present (re-admit,
-	// or the workload pre-wired it), don't double-inject.
+	// or the workload pre-wired it), don't double-inject. A volume of the
+	// pod under the cachedir's name is left alone too: the agent finds the
+	// cachedir by that name, and two volumes of one name make the pod
+	// invalid.
 	for _, vm := range main.VolumeMounts {
 		if vm.Name == cacheDirVolumeName || vm.MountPath == m.CacheDir {
 			return nil
 		}
+	}
+	if podHasVolume(pod, cacheDirVolumeName) {
+		return nil
 	}
 
 	var envs []corev1.EnvVar // what the patch sets: the template less what the pod keeps
@@ -786,11 +792,26 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	}
 
 	main := pod.Spec.Containers[m.MainContainer]
+	cacheSub := filepath.Join(m.CacheDir, "cache")
 	for _, vm := range main.VolumeMounts {
 		if vm.Name == cacheDirVolumeName || vm.MountPath == m.CacheDir {
 			return nil, nil // already wired
 		}
+		// The workload mounts its own volume where the restore puts the
+		// writable cache: a second mount there is rejected.
+		if path.Clean(vm.MountPath) == cacheSub {
+			return nil, nil
+		}
 	}
+	// The rox keeps its name (the agent and the seed find the cachedir by
+	// it): a pod that declares a volume of that name is not decorated.
+	if podHasVolume(pod, cacheDirVolumeName) {
+		return nil, nil
+	}
+	// The restore's own emptyDirs take a name no volume of the pod has:
+	// a second volume of one name makes the pod invalid.
+	rwName := freeVolumeName(pod, cacheRWVolumeName)
+	scratchName := freeVolumeName(pod, cacheScratchVolumeName, rwName)
 
 	patches := make([]PatchOp, 0, 11+len(envs))
 	if pod.Spec.Volumes == nil {
@@ -813,11 +834,14 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 
 	// Volumes:
 	//   - roxVol: rox PVC (RO) — the captured cache+model tree.
-	cacheRWVol := corev1.Volume{Name: cacheRWVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
+	cacheRWVol := corev1.Volume{Name: rwName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 	vols := []corev1.Volume{roxVol, cacheRWVol}
 	scratch := m.cacheScratchMounts(&main, envs)
+	for i := range scratch {
+		scratch[i].Name = scratchName
+	}
 	if len(scratch) > 0 {
-		vols = append(vols, corev1.Volume{Name: cacheScratchVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+		vols = append(vols, corev1.Volume{Name: scratchName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 	}
 	for i := range vols {
 		patches = append(patches, PatchOp{Op: "add", Path: "/spec/volumes/-", Value: vols[i]})
@@ -826,10 +850,9 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	// <CacheDir> first (model RO), then the writable emptyDir shadowing
 	// <CacheDir>/cache (the JIT cache, RW). The model under
 	// <CacheDir>/model stays read-only from the rox.
-	cacheSub := filepath.Join(m.CacheDir, "cache")
 	mounts := append([]corev1.VolumeMount{
 		{Name: cacheDirVolumeName, MountPath: m.CacheDir, ReadOnly: true},
-		{Name: cacheRWVolumeName, MountPath: cacheSub},
+		{Name: rwName, MountPath: cacheSub},
 	}, scratch...)
 	for _, vm := range mounts {
 		patches = append(patches, PatchOp{
@@ -851,7 +874,7 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	// volume (70B A/B in docs/results/PREWARM-2026-09.md): the storage profile decides, and
 	// the pod's own NVSNAP_PREWARM=0/1 wins.
 	rox := volumeAt{Volume: cacheDirVolumeName, Path: cacheSeedSrcPath}
-	inits := []corev1.Container{seedStep("nvsnap-seed-cache", &main, rox, "cache", volumeAt{Volume: cacheRWVolumeName, Path: cacheSeedDstPath}, "", "restore cache", rootPosture, false)}
+	inits := []corev1.Container{seedStep("nvsnap-seed-cache", &main, rox, "cache", volumeAt{Volume: rwName, Path: cacheSeedDstPath}, "", "restore cache", rootPosture, false)}
 	if sweep, ok := m.sweepStep("nvsnap-prewarm", &main, rox, rootPosture); ok {
 		inits = append(inits, sweep)
 	}

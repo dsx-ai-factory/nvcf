@@ -1,0 +1,179 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+)
+
+// assertPublishedWhole fails t unless capture id carries a ready marker
+// and its directory holds every file the manifest lists, at its size.
+func assertPublishedWhole(t *testing.T, a *Agent, id string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err != nil {
+		t.Fatalf("capture %s is not marked ready: %v", id, err)
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	man, err := readCachedirManifest(dir)
+	if err != nil {
+		t.Fatalf("capture %s is marked ready without a manifest: %v", id, err)
+	}
+	if len(man.Files) == 0 {
+		t.Fatalf("capture %s lists no files: %+v", id, man)
+	}
+	for _, f := range man.Files {
+		fi, err := os.Stat(filepath.Join(dir, webhook.FallbackCaptureTree, filepath.FromSlash(f.Path)))
+		if err != nil || fi.Size() != f.Size {
+			t.Errorf("capture %s is marked ready, but %s (%d bytes listed) is %v, %v", id, f.Path, f.Size, fi, err)
+		}
+	}
+	if _, err := validCachedirCapture(dir); err != nil {
+		t.Errorf("capture %s is marked ready but not valid: %v", id, err)
+	}
+}
+
+// A pod admitted from the capture a recapture replaces fetches the same
+// capture ID on the writer's node. Its fetch fails (no tier has the
+// capture) while the writer makes its final check of the tree. The
+// failed fetch removes nothing of the writer's, and the writer marks the
+// capture ready only with every file its manifest lists in place.
+func TestCachedirFailedFetchDuringRecaptureNeverPublishesAnEmptyCapture(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	defer func(h func(string)) { onCachedirStateEntry = h }(onCachedirStateEntry)
+	cachedirWarmup, cachedirSettle = 0, 0
+	pod := hostilePod(t, nil, func(vol string) {
+		plant(t, filepath.Join(vol, filepath.FromSlash("cache/.triton/cache/k.so")), "kernel")
+	})
+	fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
+	a, _ := fallbackAgent(t)
+	ctx := context.Background()
+	key := fnKey(t, a)
+	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	servePod(t, a, pod)
+	src, err := cachedirSource(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := webhook.FallbackCaptureID(key, 1)
+
+	// The writer's second pass over the tree is its final check, after the
+	// copy and before the manifest and the ready marker.
+	passes := 0
+	fetched := make(chan []error, 1)
+	onCachedirStateEntry = func(p string) {
+		if p != src {
+			return
+		}
+		if passes++; passes != 2 {
+			return
+		}
+		go func() {
+			fetched <- []error{a.fetchCachedirCapture(ctx, id), a.EnsureLocal(ctx, id)}
+		}()
+		// Let the fetches run to their end, unless they wait for the writer.
+		select {
+		case errs := <-fetched:
+			fetched <- errs
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err != nil || again {
+		t.Fatalf("capture: %v, again %v", err, again)
+	}
+	if passes < 2 {
+		t.Fatalf("the writer checked the tree %d times; the fetch never ran during its final check", passes)
+	}
+	select {
+	case <-fetched:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the fetches never ended")
+	}
+	assertPublishedWhole(t, a, id)
+}
+
+// The ready marker is written only for a capture whose directory holds
+// every file its manifest lists, each at its listed size.
+func TestCachedirReadyMarkerRequiresEveryListedFile(t *testing.T) {
+	for name, damage := range map[string]func(t *testing.T, tree string){
+		"a listed file is gone": func(t *testing.T, tree string) {
+			if err := os.Remove(filepath.Join(tree, "cache", "torchinductor", "a.py")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a listed file has another size": func(t *testing.T, tree string) {
+			if err := os.WriteFile(filepath.Join(tree, "cache", ".triton", "cache", "k.so"), []byte("k"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the whole tree is gone": func(t *testing.T, tree string) {
+			if err := os.RemoveAll(tree); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := bundleAgent(t)
+			id := webhook.FallbackCaptureID("k", 0)
+			if _, err := a.writeCachedirCapture(cacheTree(t), id, nil); err != nil {
+				t.Fatal(err)
+			}
+			damage(t, filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree))
+			if err := a.markCachedirReady(id); err == nil {
+				t.Error("marked ready a capture that does not hold what its manifest lists")
+			}
+			if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the ready marker exists, or cannot be checked: %v", err)
+			}
+		})
+	}
+	a := bundleAgent(t)
+	id := webhook.FallbackCaptureID("k", 0)
+	if _, err := a.writeCachedirCapture(cacheTree(t), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.markCachedirReady(id); err != nil {
+		t.Fatalf("a whole capture is refused: %v", err)
+	}
+	assertPublishedWhole(t, a, id)
+}
+
+// A failed fetch removes nothing in the capture's directory: what is
+// there is a writer's (here, a copy with no manifest yet).
+func TestCachedirFailedFetchKeepsFilesItDidNotWrite(t *testing.T) {
+	a := bundleAgent(t)
+	id := webhook.FallbackCaptureID("k", 0)
+	theirs := filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache", "torchinductor", "a.py")
+	plant(t, theirs, "code")
+	for _, fetch := range []func() error{
+		func() error { return a.fetchCachedirCapture(context.Background(), id) },
+		func() error { return a.EnsureLocal(context.Background(), id) },
+	} {
+		if err := fetch(); err == nil {
+			t.Fatal("a fetch with no source succeeded")
+		}
+		if b, err := os.ReadFile(theirs); err != nil || string(b) != "code" {
+			t.Fatalf("the failed fetch changed a file it did not write: %q, %v", b, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a capture no fetch brought is marked ready: %v", err)
+	}
+	if ents, err := os.ReadDir(filepath.Join(a.config.CheckpointDir, ".cachedir-staging")); err == nil && len(ents) > 0 {
+		t.Errorf("the failed fetches left their staging: %v", ents)
+	}
+}

@@ -627,7 +627,28 @@ type OverlayPreparer interface {
 //   - annotation absent or empty
 //   - annotation is "auto" but Composer is nil (misconfig — fail open)
 //   - resolved hash has no matching capture in the backend (cold start path)
+//
+// A patch that would make the pod invalid (patchedPodProblems: two
+// volumes of one name, two mounts at one path in a container) is an
+// error: the pod is admitted unchanged rather than refused by the API
+// server.
 func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error) {
+	if pod == nil {
+		return nil, nil
+	}
+	admitted := pod.DeepCopy()
+	patches, err := m.mutate(ctx, pod)
+	if err != nil || len(patches) == 0 {
+		return patches, err
+	}
+	if err := patchedPodProblems(admitted, patches); err != nil {
+		return nil, fmt.Errorf("webhook: the patch would make pod %s/%s invalid; not patching it: %w", pod.Namespace, pod.Name, err)
+	}
+	return patches, nil
+}
+
+// mutate is Mutate without the check of the patched pod.
+func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error) {
 	if pod == nil {
 		return nil, nil
 	}
