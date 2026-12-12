@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"os"
@@ -130,6 +131,17 @@ func readHostsFile(procBase string, pid int) ([]byte, error) {
 // more (its pid free, or another process's): nothing of it is written.
 var errPlaceholderGone = errors.New("the placeholder process is gone")
 
+// procLookupErr is err from looking up where under a process's /proc
+// directory: errPlaceholderGone when the process is gone (ENOENT, ESRCH),
+// else the error as it is (no permission, no free descriptor: the process
+// may well run, and nothing is known of it).
+func procLookupErr(where string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+		return fmt.Errorf("%s: %w: %w", where, errPlaceholderGone, err)
+	}
+	return fmt.Errorf("%s: %w", where, err)
+}
+
 // openPlaceholderEtc opens the /etc of placeholder process pid, proven to
 // be the process that started at start (0: whichever runs now), and
 // returns that start. The proof and every later access go through one
@@ -143,19 +155,19 @@ func openPlaceholderEtc(procBase string, pid int, start uint64) (*confinedDir, u
 	procDir := path.Join(procBase, strconv.Itoa(pid))
 	pd, err := os.Open(procDir)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%s: %w: %w", procDir, errPlaceholderGone, err)
+		return nil, 0, procLookupErr(procDir, err)
 	}
 	defer func() { _ = pd.Close() }()
 	pfd := int(pd.Fd())
 	sfd, err := unix.Openat(pfd, "stat", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%s/stat: %w: %w", procDir, errPlaceholderGone, err)
+		return nil, 0, procLookupErr(procDir+"/stat", err)
 	}
 	sf := os.NewFile(uintptr(sfd), procDir+"/stat")
 	b, err := io.ReadAll(io.LimitReader(sf, 4096))
 	_ = sf.Close()
 	if err != nil {
-		return nil, 0, fmt.Errorf("%s/stat: %w: %w", procDir, errPlaceholderGone, err)
+		return nil, 0, procLookupErr(procDir+"/stat", err)
 	}
 	st, err := parseProcStat(b, procDir+"/stat")
 	if err != nil {
@@ -166,7 +178,7 @@ func openPlaceholderEtc(procBase string, pid int, start uint64) (*confinedDir, u
 	}
 	rfd, err := unix.Openat(pfd, "root", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, 0, fmt.Errorf("%s/root: %w: %w", procDir, errPlaceholderGone, err)
+		return nil, 0, procLookupErr(procDir+"/root", err)
 	}
 	defer func() { _ = unix.Close(rfd) }()
 	// os.Root takes a path: the agent's own fd of that root names it.
@@ -605,11 +617,14 @@ func hostAliasKey(pid int, start uint64) string {
 // the file when any container of the pod starts). A captured name the
 // placeholder's own lines give another address fails it, with nothing
 // written, recorded or kept (hostNameCollision).
-func (a *Agent) pointRestoredHostNames(procBase string, pid int, aliases []hostAlias, log *logrus.Entry) error {
+//
+// start is the placeholder's start time when the restore found it: the
+// names go into that process's /etc/hosts or nowhere (openPlaceholderEtc).
+func (a *Agent) pointRestoredHostNames(procBase string, pid int, start uint64, aliases []hostAlias, log *logrus.Entry) error {
 	if len(aliases) == 0 {
 		return nil
 	}
-	start, err := ensureHostAliases(procBase, pid, 0, aliases)
+	start, err := ensureHostAliases(procBase, pid, start, aliases)
 	if err != nil {
 		return err
 	}

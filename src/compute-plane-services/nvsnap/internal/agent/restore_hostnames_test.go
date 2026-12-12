@@ -180,7 +180,7 @@ func TestWriteRestoredHostNames_RewritesInPlace(t *testing.T) {
 	if _, err := ensureHostAliases(base, 8, 0, aliases); err == nil {
 		t.Error("missing placeholder hosts file: no error (the restore must fail, not run with stale names)")
 	}
-	if err := (&Agent{}).pointRestoredHostNames(base, 8, nil, quietFabricLog()); err != nil {
+	if err := (&Agent{}).pointRestoredHostNames(base, 8, 0, nil, quietFabricLog()); err != nil {
 		t.Errorf("nothing to write: %v", err)
 	}
 }
@@ -383,7 +383,7 @@ func TestHostAliasKeeper_EndsWithThePlaceholder(t *testing.T) {
 	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
 	a := hostNamesTestAgent(t, base, 4242)
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog()); err != nil {
 		t.Fatal(err)
 	}
 	rec := filepath.Join(a.hostAliasRecordDir(), "4242-777.json")
@@ -454,7 +454,7 @@ func TestHostAliasKeeper_EmptyReadMidKubeletRewriteWritesNothingUntilKubeletsWri
 	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
 	a := hostNamesTestAgent(t, base, 4242)
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
@@ -573,7 +573,7 @@ func TestPointRestoredHostNames_DestinationCollisionFailsTheRestore(t *testing.T
 	p := fakeHostsProc(t, base, 4242, dest, 777)
 	a := hostNamesTestAgent(t, base, 4242)
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
-	err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog())
+	err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog())
 	if err == nil {
 		t.Fatal("a captured name the destination gives another address: restore went on, want it to fail")
 	}
@@ -607,7 +607,7 @@ func TestPointRestoredHostNames_SameAddressIsNoCollision(t *testing.T) {
 		{IP: "10.1.0.10", Names: []string{"ldr-0"}},
 		{IP: "10.245.21.34", Names: []string{"DSV-0-decode-0-decode-ldr-0"}},
 	}
-	if err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog()); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(p)
@@ -624,7 +624,7 @@ func TestPointRestoredHostNames_SameAddressIsNoCollision(t *testing.T) {
 	other := kubeletHosts + "10.9.9.9 dsv-0-DECODE-0-decode-ldr-0\n"
 	fakeHostsProc(t, base, 4343, other, 1)
 	t.Cleanup(func() { setFakeStart(t, base, 4343, 2) })
-	if err := a.pointRestoredHostNames(base, 4343, aliases, quietFabricLog()); err == nil {
+	if err := a.pointRestoredHostNames(base, 4343, 0, aliases, quietFabricLog()); err == nil {
 		t.Error("a name another line gives another address, in other case: written, want a collision")
 	}
 }
@@ -658,7 +658,7 @@ func TestHostAliasKeeper_WritesNoPartialBlockOnALaterCollision(t *testing.T) {
 	a := hostNamesTestAgent(t, base, 4242)
 	l, logged := logrustest.NewNullLogger()
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0", "wkr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, aliases, logrus.NewEntry(l)); err != nil {
+	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, logrus.NewEntry(l)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
@@ -695,7 +695,7 @@ func TestHostAliasKeeper_KeepsASidecarsLaterAddition(t *testing.T) {
 	p := fakeHostsProc(t, base, 4242, kubeletHosts, 777)
 	a := hostNamesTestAgent(t, base, 4242)
 	aliases := []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}
-	if err := a.pointRestoredHostNames(base, 4242, aliases, quietFabricLog()); err != nil {
+	if err := a.pointRestoredHostNames(base, 4242, 0, aliases, quietFabricLog()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { setFakeStart(t, base, 4242, 778) })
@@ -1058,7 +1058,7 @@ func TestPointRestoredHostNames_PidTakenBeforeTheWriteLeavesTheOtherFileAlone(t 
 		fakeHostsProc(t, base, 4343, other, 999)
 	}})
 	t.Cleanup(func() { testHostsHooks.Store(nil); setFakeStart(t, base, 4343, 1000) })
-	_ = a.pointRestoredHostNames(base, 4343, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}, quietFabricLog())
+	_ = a.pointRestoredHostNames(base, 4343, 0, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}, quietFabricLog())
 	testHostsHooks.Store(nil)
 	if b, _ := os.ReadFile(filepath.Join(base, "4343", "root", "etc", "hosts")); string(b) != other {
 		t.Errorf("another process's /etc/hosts was written:\n%s", b)
@@ -1089,8 +1089,26 @@ func TestRecoverAtStart_TakesUpHostAliasKeeping(t *testing.T) {
 	t.Cleanup(func() { hostAliasKeepInterval = old })
 	base := t.TempDir()
 	p := fakeHostsProc(t, base, 4545, kubeletHosts, 777)
-	t.Cleanup(func() { setFakeStart(t, base, 4545, 778) })
 	a := hostNamesTestAgent(t, base, 4545)
+	// The placeholder ends, and the keeper is gone before the fixture is
+	// removed (cleanups run last-registered first).
+	t.Cleanup(func() {
+		setFakeStart(t, base, 4545, 778)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			a.hostAliases.mu.Lock()
+			n := len(a.hostAliases.running)
+			a.hostAliases.mu.Unlock()
+			if n == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Error("the keeper still runs after the placeholder ended")
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 	if err := a.writeHostAliasRecord(hostAliasRecord{PID: 4545, Start: 777, Aliases: []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -1107,20 +1125,69 @@ func TestRecoverAtStart_TakesUpHostAliasKeeping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls := false
+	// Run recovers before it serves: the call comes before any server
+	// start (a call named Serve or ListenAndServe).
+	var recoverAt, serveAt token.Pos
 	for _, d := range af.Decls {
 		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "Run" && fn.Recv != nil {
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
 				if c, ok := n.(*ast.CallExpr); ok {
-					if s, ok := c.Fun.(*ast.SelectorExpr); ok && s.Sel.Name == "recoverAtStart" {
-						calls = true
+					if s, ok := c.Fun.(*ast.SelectorExpr); ok {
+						switch {
+						case s.Sel.Name == "recoverAtStart" && recoverAt == 0:
+							recoverAt = c.Pos()
+						case strings.HasSuffix(s.Sel.Name, "Serve") && serveAt == 0:
+							serveAt = c.Pos()
+						}
 					}
 				}
 				return true
 			})
 		}
 	}
-	if !calls {
+	if recoverAt == 0 {
 		t.Error("Agent.Run does not call recoverAtStart")
+	}
+	if serveAt == 0 || recoverAt > serveAt {
+		t.Errorf("Agent.Run serves before it recovers (recoverAtStart at %v, serve at %v)", fset.Position(recoverAt), fset.Position(serveAt))
+	}
+}
+
+// A /proc that cannot be inspected for another reason than the process
+// being gone (permission, no free descriptors) is not the placeholder
+// gone: nothing is written, and the error is not errPlaceholderGone (the
+// keeper keeps its record and tries again).
+func TestEnsureHostAliases_UninspectableProcIsNotGone(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4646, kubeletHosts, 777)
+	stat := filepath.Join(base, "4646", "stat")
+	if err := os.Chmod(stat, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(stat, 0o644) })
+	_, err := ensureHostAliases(base, 4646, 777, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}})
+	if err == nil || errors.Is(err, errPlaceholderGone) {
+		t.Errorf("unreadable stat: %v, want an error that is not errPlaceholderGone", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != kubeletHosts {
+		t.Errorf("written:\n%s", b)
+	}
+}
+
+// The restore's first write goes to the placeholder it found (its start
+// time) or nowhere: a later process under the pid is the placeholder gone.
+func TestPointRestoredHostNames_WritesOnlyIntoThePlaceholderFound(t *testing.T) {
+	base := t.TempDir()
+	p := fakeHostsProc(t, base, 4747, kubeletHosts, 999)
+	a := hostNamesTestAgent(t, base, 4747)
+	err := a.pointRestoredHostNames(base, 4747, 777, []hostAlias{{IP: "10.1.0.10", Names: []string{"ldr-0"}}}, quietFabricLog())
+	if !errors.Is(err, errPlaceholderGone) {
+		t.Errorf("another process under the placeholder's pid: %v, want errPlaceholderGone", err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != kubeletHosts {
+		t.Errorf("written:\n%s", b)
 	}
 }
