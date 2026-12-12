@@ -16,7 +16,7 @@ import (
 // without a port. In the same namespace such a name resolves as at
 // capture and passes.
 func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
-	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1"}
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1", Services: []string{"etcd"}, ServicesListed: true}
 	sameNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns1"}
 	otherNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns2"}
 	local := []string{
@@ -28,6 +28,9 @@ func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 		`{"bootstrap_host":"gateway:"}`,
 		`{"bootstrap_host":"gateway:http"}`,
 		`{"bootstrap_host":"prefill-0.workers"}`,
+		`{"bootstrap_host":"etcd-0.etcd:2379"}`, // another headless Service of the namespace
+		`{"url":"http://etcd-1.ETCD:2379/v3"}`,
+		`{"bootstrap_host":"0.etcd:2379"}`, // spec.hostname may be all digits
 		`{"url":"http://worker-3.Workers:8000/x"}`,
 		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"gateway:1"}}}`,
 		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"tcp://gateway:1"}}}`,
@@ -88,6 +91,37 @@ func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 		}
 		if b, _ := json.Marshal(got); string(b) != tc.want {
 			t.Errorf("%s: restored %s, want %s", tc.in, b, tc.want)
+		}
+	}
+}
+
+// namespaceLocal on its own: a label may be all digits (spec.hostname
+// "0"), a whole host of digits is an address form, and a trailing dot is
+// absolute even when the namespace's headless Services are unknown.
+func TestNamespaceLocalLabels(t *testing.T) {
+	listed := podIdentity{Subdomain: "workers", Services: []string{"etcd"}, ServicesListed: true}
+	unlisted := podIdentity{Subdomain: "workers"}
+	for _, c := range []struct {
+		host  string
+		place podIdentity
+		want  bool
+	}{
+		{"0.etcd", listed, true},
+		{"0.workers", listed, true},
+		{"etcd-0.Etcd", listed, true},
+		{"gateway", listed, true},
+		{"nats.dynamo-system", listed, false},
+		{"nats.dynamo-system", unlisted, true},
+		{"10.5", listed, false},
+		{"10.5", unlisted, false},
+		{"8000", unlisted, false},
+		{"gateway.", unlisted, false},
+		{".etcd", listed, false},
+		{"", unlisted, false},
+		{"a.b.c", unlisted, false},
+	} {
+		if got := namespaceLocal(c.host, c.place); got != c.want {
+			t.Errorf("namespaceLocal(%q, listed=%v) = %v, want %v", c.host, c.place.ServicesListed, got, c.want)
 		}
 	}
 }
