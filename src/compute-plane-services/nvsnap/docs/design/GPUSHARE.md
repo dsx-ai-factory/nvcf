@@ -53,7 +53,9 @@ never allocates GPU memory itself, as vLLM's engine core at TP > 1 does not;
 | --- | --- | --- |
 | `quiesce` | all pids, before any release | Holds launches, copies, memsets and stream memory operations; drains the GPU; checks that everything shared can be released. |
 | `release` | all pids at once | Unmaps imported memory and multicast objects, unregisters host memory, saves the shim's cuMem allocations and the app's shared cuMem allocations to host memory or a chunk store, and frees them. Each process then logs what it leaves to the driver checkpoint (`left to driver:`, `log_left_to_driver` in `docker/agent/gpushare/gpushare.c`): the app's cuMem mappings it did not save (a count and their mapped MiB, so one allocation mapped twice counts twice), by reason (`offset`, `multi`, `valloc`, `retained`, `host`, `numa-unmapped`), stream-ordered pool and graph memory, and its mappings of `/dev/nvidia*` files. |
-| *(driver)* | | `cuCheckpointProcessLock` / `Checkpoint`, in parallel. |
+| *(driver)* | | `cuCheckpointProcessLock`, in parallel. |
+| `void` | each pid, frozen, after the lock | Points the fds the app kept of its exports at `/dev/null`, then has the keeper thread drop its references and exit (see Known limits). Refuses unless every app thread is stopped. |
+| *(driver)* | | `cuCheckpointProcessCheckpoint`, in parallel. |
 | `load` | all pids at once, after restore | Re-creates the saved allocations at the same addresses, with the same properties and access. |
 | `remap` | each pid | Re-imports peers' memory and rebuilds multicast objects. |
 | `resume` | each pid | Binds multicast memory and reopens launches. |
@@ -814,9 +816,54 @@ rollback.
   an older driver, or more than one, GPU pods fall back to the cachedir
   (`agent.criuMinDriverMajor`,
   [CRIU-CAPTURE-FALLBACK.md](CRIU-CAPTURE-FALLBACK.md#28-gpu-drivers-criu-cannot-serve-on)).
-- Exported fds the app keeps: after `release`, every fd referring to memory
-  the process exported is pointed at `/dev/null` (numbers stay valid) so CRIU
-  can dump it. Fds received from another process and kept are not covered.
+- Exported fds the app keeps: each export's fd is first handed to a keeper
+  thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
+  or reuse. With the app frozen after `release`, `void` points every fd the
+  app kept that `kcmp(KCMP_FILE)` proves is the same open file as a keeper
+  reference at `/dev/null` (numbers stay valid), so CRIU can dump it; the
+  keeper then exits. `whose`, the exporter's own lookup and
+  `libnvsnap_ibv`'s RDMA files (`nvsnap_gpushare_rdma_fd`) are checked the
+  same way, and a `kcmp` error after it worked is a refusal
+  (`fd-identity-unproven`). Where `kcmp` is denied when the keeper starts
+  (a seccomp profile), the shim keeps its earlier behaviour: no fd is proven
+  the same (as when `kcmp` failed before), NCCL's RDMA files are told by
+  number, nothing is voided, and `void` says `fd-identity-unverified`. If `void` fails, the tool does not roll back (the
+  copies may be half voided) and reports a failed rollback. A failed
+  `release` or lock is voided the same way before its rollback (a pid that
+  cannot be frozen is asked unfrozen, which does only if its own release
+  failed), and the tool refuses to checkpoint a process that still has a
+  keeper thread. Quiesced, before the memory guard, the vote and any
+  `release`, the tool sends each pid an unfrozen `void 0`, which changes
+  nothing with no release pending. Any answer but `ok not released` means
+  the copies cannot be made safe: the tool refuses (a library that answers
+  "unknown command": `refused: ... does not know "void"`) and resumes the
+  workload, so the capture fails and falls back. Fds received from another
+  process and kept are not covered.
+- The keeper's state, logged at each change: `none` (none yet, or `void`
+  dropped it), `up`, `down` or `broken`. Any failure to start it (no
+  thread, no `close_range` or `unshare`, or no answer within 2 s) is
+  `down`: exports are kept as dups in the app's table. A dup there proves
+  nothing (the app can close and reuse its number), so once one export is
+  kept that way, `quiesce`, the `void 0` probe and `void` refuse
+  (`err keeper down ...`) and the capture falls back. A keeper that
+  started late finds its start given up, or sockets that are not the ones
+  made (checked by inode), and exits writing nothing. `broken`: the keeper
+  died, lost a socket, failed a handoff or a `drop`, its thread id has
+  another start time, it does not answer a ping within 500 ms, or a `down`
+  dup failed. `quiesce` and `void` check the keeper first and refuse while
+  it is `broken` (`err keeper ...`), so nothing is released; it stays
+  `broken` until the process restarts (a fork child starts at `none`).
+  `void` skips the shim's own sockets by inode, never by number.
+- The library's own threads are told by thread id, never by name (an app
+  thread may carry the same name). `tids` lists them as
+  `role:tid:start time`: the control thread, the keeper and a running
+  sync. The tool's freeze leaves only those running, at the start time
+  named, and the shim's frozen check skips only those. A thread whose
+  state cannot be read is unproven (`state ?`) and `void` refuses; only
+  ENOENT or ESRCH mean that it exited. A `resume` of SIGSTOPped pids
+  cannot ask `tids` before it lets them run, so it checks each thread it
+  left running for its name against `tids` once the control thread
+  answers, and fails, leaving them stopped, on a mismatch.
 - IMEX and fabric handles. Fabric handles need the process's driver clients
   subscribed to an IMEX channel; a driver restore drops the subscription and
   libcuda does not renew it, so fabric create, import and multicast fail with

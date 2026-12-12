@@ -275,6 +275,13 @@ static int exit_code(void)
 /* Print the result line for a run that returned rc, and return its exit
  * status. rc decides success; the outcome a failure path recorded
  * (set_result) says how it failed. */
+/* Test hook (the host tests define it), nothing in a build; its points
+ * are listed under "suspend / resume". */
+#ifndef TOOL_HOOK
+#define TOOL_HOOK(name, pid) do {} while (0)
+#endif
+
+static void pids_unlock(void);
 static int finish_result(int rc)
 {
     if (rc == 0) set_result("ok", ok_source(), res_unsynced ? "unsynced" : "none");
@@ -288,6 +295,11 @@ static int finish_result(int rc)
     /* A pid that is gone: whatever this run did, nothing is left to resume. */
     for (int i = 0; rc != 0 && i < res_n; i++)
         if (kill(res_pids[i], 0) < 0 && errno == ESRCH) { res_source = "exited"; break; }
+    /* The run lock goes before the result is written: a caller that acts on
+     * the line is never refused as busy by this run. A holder that still
+     * holds the pids keeps the lock through its own copy of the fd. */
+    pids_unlock();
+    TOOL_HOOK("result", res_n ? res_pids[0] : 0);
     fflush(stdout);
     fprintf(stderr, RESULT_LINE "{\"verb\":\"%s\",\"outcome\":\"%s\",\"source\":\"%s\",\"class\":\"%s\"}\n",
             res_verb, res_outcome, res_source, res_class);
@@ -850,10 +862,19 @@ static int full_restore(const int *pids, int n)
 
 /* ── Thread freeze (ptrace) ───────────────────────────────────────────── */
 
+/* The library's own threads in a pid, from its "tids" reply (do_tids in
+ * gpushare.c): role ('c' control, 'k' keeper, 's' sync), tid and start
+ * time. Told by tid and start time, never by name. */
+struct own { int n; char role[4]; int tid[4]; unsigned long long st[4]; };
+
 struct frozen {
     int *tids;
     int *sigs;  /* signal caught while stopping, re-injected on thaw */
     int n, cap;
+    int keep;   /* the CUDA restore thread, left running */
+    struct own own;
+    int asked;  /* own came from the library (else the threads left running are checked later: own_check) */
+    int left[8], n_left;  /* not asked: the threads left running for their name, checked by own_check */
 };
 
 static int frozen_has(const struct frozen *f, int tid)
@@ -863,8 +884,72 @@ static int frozen_has(const struct frozen *f, int tid)
     return 0;
 }
 
-/* 1 if tid is libnvsnap_gpushare's control thread. */
-static int is_ctl_thread(int pid, int tid)
+/* tid's start time in pid (/proc stat field 22): 0 if it is gone
+ * (ENOENT, ESRCH), -1 if it cannot be read otherwise. */
+static long long tid_start(int pid, int tid)
+{
+    char path[64], b[512];
+    snprintf(path, sizeof(path), "/proc/%d/task/%d/stat", pid, tid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t k = fd < 0 ? -1 : read(fd, b, sizeof(b) - 1);
+    int e = errno;
+    if (fd >= 0) close(fd);
+    if (k < 0) return e == ENOENT || e == ESRCH ? 0 : -1;
+    b[k] = 0;
+    char *q = strrchr(b, ')');
+    unsigned long long st;
+    if (!q || sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u %*d %*d %*d %*d %*d %*d %llu", &st) != 1)
+        return -1;
+    return (long long)st;
+}
+
+static int ctl_rep(int pid, const char *cmd, char *out, size_t outlen, int quiet);
+
+/* pid's library's own threads ("tids"). 0, also when pid has no control
+ * socket (none); -1 otherwise (printed). */
+static int own_threads(int pid, struct own *o)
+{
+    char rep[GPUSHARE_REPLY_MAX] = "";
+    memset(o, 0, sizeof(*o));
+    int c = ctl_rep(pid, "tids", rep, sizeof(rep), 1);
+    if (c == 1) return 0;
+    if (c != 0 || strncmp(rep, "ok tids", 7)) {
+        printf("pid=%d's libnvsnap_gpushare did not name its own threads (%s): not frozen\n", pid,
+               rep[0] ? rep : "no answer");
+        return -1;
+    }
+    char *t = rep + 7;
+    for (int k = 0; o->n < 4 && sscanf(t, " %c:%d:%llu%n", &o->role[o->n], &o->tid[o->n], &o->st[o->n], &k) == 3;
+         t += k)
+        o->n++;
+    return 0;
+}
+
+/* 1 if tid is one of the library's own threads: the tid it named, at the
+ * start time it named (a tid reused by an app thread has another). */
+static int is_own(const struct own *o, int pid, int tid)
+{
+    for (int i = 0; i < o->n; i++)
+        if (o->tid[i] == tid && tid_start(pid, tid) == (long long)o->st[i]) return 1;
+    return 0;
+}
+
+/* 1 if pid still has the keeper it named before the freeze (same tid and
+ * start time), or that cannot be read. */
+static int has_keeper(int pid, const struct frozen *f)
+{
+    for (int i = 0; i < f->own.n; i++)
+        if (f->own.role[i] == 'k') {
+            long long st = tid_start(pid, f->own.tid[i]);
+            if (st < 0 || st == (long long)f->own.st[i]) return 1;
+        }
+    return 0;
+}
+
+/* Only for a pid SIGSTOPped (its control thread cannot answer "tids"
+ * before the freeze): 1 if tid carries one of the library's names. The
+ * freeze leaves it running only until own_check. */
+static int named_like_ours(int pid, int tid)
 {
     char path[64], comm[32] = "";
     snprintf(path, sizeof(path), "/proc/%d/task/%d/comm", pid, tid);
@@ -873,14 +958,20 @@ static int is_ctl_thread(int pid, int tid)
     if (!fgets(comm, sizeof(comm), fp)) comm[0] = 0;
     fclose(fp);
     comm[strcspn(comm, "\n")] = 0;
-    return !strcmp(comm, GPUSHARE_THREAD);
+    return !strcmp(comm, GPUSHARE_THREAD) || !strcmp(comm, GPUSHARE_KEEPER_THREAD);
 }
 
 /* Stop every thread of pid except the CUDA restore thread, which the
- * driver needs to run checkpoint/restore inside the process, and the
- * libnvsnap_gpushare control thread, which releases/remaps shared memory. */
-static int freeze_pid(int pid, struct frozen *f)
+ * driver needs to run checkpoint/restore inside the process, and
+ * libnvsnap_gpushare's own threads (control thread, keeper, sync), which
+ * release and remap shared memory. ask: pid's control thread can answer
+ * "tids" (pid is not SIGSTOPped), and its threads are told by tid and
+ * start time; else those left running for their name must pass
+ * own_check once it can. */
+static int freeze_pid(int pid, struct frozen *f, int ask)
 {
+    if (ask && own_threads(pid, &f->own) < 0) return -1;
+    f->asked = ask;
     int keep = -1;
     CUresult r = fn_restore_tid ? fn_restore_tid(pid, &keep) : CUDA_ERROR_NOT_SUPPORTED;
     if (r != CUDA_SUCCESS) {
@@ -899,7 +990,19 @@ static int freeze_pid(int pid, struct frozen *f)
         struct dirent *e;
         while ((e = readdir(d)) != NULL) {
             int tid = atoi(e->d_name);
-            if (tid <= 0 || tid == keep || frozen_has(f, tid) || is_ctl_thread(pid, tid)) continue;
+            if (tid <= 0 || tid == keep || frozen_has(f, tid)) continue;
+            if (ask ? is_own(&f->own, pid, tid) : named_like_ours(pid, tid)) {
+                int seen = 0;
+                for (int i = 0; i < f->n_left; i++) seen |= f->left[i] == tid;
+                if (ask || seen) continue;
+                if (f->n_left == (int)(sizeof(f->left) / sizeof(f->left[0]))) {
+                    fprintf(stderr, "pid=%d: more than %d threads carry libnvsnap_gpushare's names\n", pid, f->n_left);
+                    closedir(d);
+                    return -1;
+                }
+                f->left[f->n_left++] = tid;
+                continue;
+            }
             if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
                 if (errno == ESRCH) continue; /* thread exited */
                 fprintf(stderr, "pid=%d tid=%d ptrace seize: %s "
@@ -925,8 +1028,25 @@ static int freeze_pid(int pid, struct frozen *f)
         }
         closedir(d);
     }
+    f->keep = keep;
     printf("pid=%d froze %d thread(s), restore thread %d left running\n",
            pid, f->n, keep);
+    return 0;
+}
+
+/* After a freeze that was not asked (pid SIGSTOPped), once the control
+ * thread runs: every thread left running for its name must be one the
+ * library names now (tid and start time). -1 otherwise (printed). */
+static int own_check(int pid, struct frozen *f)
+{
+    if (f->asked || !f->n_left) return 0;
+    if (own_threads(pid, &f->own) < 0) return -1;
+    for (int i = 0; i < f->n_left; i++)
+        if (!is_own(&f->own, pid, f->left[i])) {
+            fprintf(stderr, "pid=%d tid=%d carries libnvsnap_gpushare's name but is not one of its threads: it ran "
+                    "unfrozen\n", pid, f->left[i]);
+            return -1;
+        }
     return 0;
 }
 
@@ -1297,16 +1417,14 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
 
 /* ── suspend / resume ─────────────────────────────────────────────────── */
 
-/* Test hook (the host tests define it), nothing in a build: "locked" in
- * suspend between the run lock and the markers' second check; "checked"
- * and "send" in signal_holder, after the caller checked the group and
- * after the old result is gone, before the signal; "reported" in the
- * holder, after it wrote its stop or resume result; "unlink" in the
- * holder, before it removes the markers after a stop or resume; "stale"
- * before an earlier process's marker is removed. */
-#ifndef TOOL_HOOK
-#define TOOL_HOOK(name, pid) do {} while (0)
-#endif
+/* TOOL_HOOK (defined before finish_result): "locked" in suspend between
+ * the run lock and the markers' second check; "checked" and "send" in
+ * signal_holder, after the caller checked the group and after the old
+ * result is gone, before the signal; "reported" in the holder, after it
+ * wrote its stop or resume result; "unlink" in the holder, before it
+ * removes the markers after a stop or resume; "stale" before an earlier
+ * process's marker is removed; "result" in finish_result, after the run
+ * lock is released and before the result line. */
 
 #ifndef STATE_DIR /* tests build with their own */
 #define STATE_DIR "/tmp/nvsnap-gpu-suspend"
@@ -1583,10 +1701,12 @@ static int resume_unheld(const int *pids, int n)
     int rc = -1;
     set_result("failed", "suspended", "freeze");
     for (int i = 0; i < n; i++)
-        if (freeze_pid(pids[i], &fz[i]) < 0) goto out;
+        if (freeze_pid(pids[i], &fz[i], 0) < 0) goto out;
     for (int i = 0; i < n; i++) kill(pids[i], SIGCONT);
     for (int i = 0; i < n; i++)  /* wait for SIGCONT to reach the restore thread */
         for (int t = 0; t < 500 && is_stopped(pids[i]); t++) usleep(10000);
+    for (int i = 0; i < n; i++)
+        if (own_check(pids[i], &fz[i]) < 0) goto out;
     set_result("failed", "suspended", "restore");
     if (full_restore(pids, n) < 0) goto out;
     if (remap_all(pids, n) < 0) {
@@ -1622,6 +1742,74 @@ out:
     free(fz);
     return rc;
 }
+
+/* "void <restore tid>" to pid, whose threads f froze: after a successful
+ * "release" the shim points the app's copies of its exported fds at
+ * /dev/null (they pinned the memory "release" freed, and CRIU cannot dump
+ * them), then its keeper thread drops its references and exits. The shim
+ * refuses unless the app's threads are frozen. 0 if done or if pid has no
+ * control socket; -1 otherwise (printed; void_probe has refused a library
+ * that does not know "void" before any release). */
+static int void_pid(int pid, const struct frozen *f)
+{
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "void %d", f->keep);
+    int r = ctl_rep(pid, cmd, NULL, 0, 0);
+    return r == 0 || r == 1 ? 0 : -1;
+}
+
+/* Quiesced, before the memory guard, the vote and any "release": every
+ * pid's library must know "void" and its keeper must be fit (the shim
+ * checks it: none needed, none possible here, or up and answering), or
+ * the app's copies of its exported fds could not be made safe after the
+ * release. Unarmed (nothing released since the last "void"), the shim
+ * answers "ok not released" and changes nothing. -1 on any other answer
+ * (printed: refused, so the caller falls back to the cache directory). */
+static int void_probe(const int *pids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        char rep[GPUSHARE_REPLY_MAX] = "";
+        int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 1);
+        if (c > 0 || (c == 0 && !strcmp(rep, "ok not released"))) continue;  /* no library, or fit */
+        if (c == -3)
+            printf("refused: pid=%d's libnvsnap_gpushare does not know \"void\", so the app's copies of its "
+                   "exported fds cannot be made safe for a checkpoint; resumed, not captured (replace the pod to "
+                   "load the current library)\n", pids[i]);
+        else
+            printf("refused: pid=%d's \"void\" probe: %s; the app's copies of its exported fds could not be made "
+                   "safe after a release; resumed, not captured\n", pids[i], rep[0] ? rep : "no answer");
+        return -1;
+    }
+    return 0;
+}
+
+/* After a failed "release" or lock, before the rollback: freeze each pid,
+ * "void" it (a pid whose release failed answers "ok not released"),
+ * thaw. A pid that cannot be frozen is asked unfrozen: that does only for
+ * one whose release failed. -1 on the first failure (printed): its
+ * copies may be half voided, so the rollback must not run. */
+static int void_all(const int *pids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        struct frozen f = { 0 };
+        int fr = freeze_pid(pids[i], &f, 1), r = fr < 0 ? -1 : void_pid(pids[i], &f);
+        thaw(&f);
+        if (fr < 0) {
+            /* Cannot freeze it: enough if its own release failed, which
+             * the shim says without touching anything ("ok not released";
+             * it refuses to void unfrozen). */
+            char rep[GPUSHARE_REPLY_MAX] = "";
+            int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 0);
+            r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) ? 0 : -1;
+        }
+        if (r < 0) return -1;
+    }
+    return 0;
+}
+
+#define VOID_FAILED "suspend failed and so did the rollback: \"void\" failed (above), so the app's copies of " \
+                    "its exported fds may be half voided; not rolled back, the workload stays released (and " \
+                    "locked, if it was) (replace it)\n"
 
 /* Holder: runs in the background, owns the ptrace freeze. */
 /* A suspend failed: undo the driver lock or checkpoint (locked), then
@@ -2416,7 +2604,9 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
          * votes "busy", so no "go" counts this node, then gives up: the
          * driver aborts the other nodes (a member that fails ends the
          * session). */
-        int plan = r >= 0 ? plan_guard(pids, n) : 0;
+        /* The "void" probe first: a library that could not void after a
+         * release refuses before the guard measures or this node votes. */
+        int plan = r > 0 && void_probe(pids, n) < 0 ? -1 : r >= 0 ? plan_guard(pids, n) : 0;
         if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
         if (plan == -1) {
             if (fabric_dir) {
@@ -2465,6 +2655,13 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
              * them (handle list and resumed marker), as on an abort. */
             printf("release failed (above): voting refuse, so that every node of the session rolls back\n");
             mvote_refuse(vote_attempt);
+        }
+        /* Every rollback step must succeed for "resumed": a failed "void"
+         * leaves the app's fds half voided, not rolled back (unknown). */
+        if (void_all(pids, n) < 0) {
+            fprintf(stderr, VOID_FAILED);
+            set_result("failed", "unknown", "rollback");
+        } else if (memory_vote_ms) {
             if (memory_rollback(pids, n, shared, 0, "suspend failed") < 0) set_result("failed", "suspended", "rollback");
             else set_result("failed", "resumed", "release");
         } else undo(pids, n, 0, shared, "failed", "release");
@@ -2474,6 +2671,11 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         if (memory_vote_ms) {  /* as a failed release: the others wait for this node's vote */
             printf("lock failed (above): voting refuse, so that every node of the session rolls back\n");
             mvote_refuse(vote_attempt);
+        }
+        if (shared && void_all(pids, n) < 0) {
+            fprintf(stderr, VOID_FAILED);
+            set_result("failed", "unknown", "rollback");
+        } else if (memory_vote_ms) {
             if (memory_rollback(pids, n, shared, 1, "suspend failed") < 0) set_result("failed", "suspended", "rollback");
             else set_result("failed", "resumed", "lock");
         } else undo(pids, n, 1, shared, "failed", "lock");
@@ -2526,7 +2728,31 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
         goto out;
     }
     for (int i = 0; i < n; i++) {
-        if (freeze_pid(pids[i], &fz[i]) < 0) {
+        if (freeze_pid(pids[i], &fz[i], 1) < 0) {
+            thaw_all(fz, n);
+            undo(pids, n, 1, shared, "failed", "freeze");
+            goto out;
+        }
+    }
+    for (int i = 0; shared && i < n; i++) {
+        if (void_pid(pids[i], &fz[i]) < 0) {
+            thaw_all(fz, n);
+            fprintf(stderr, VOID_FAILED);
+            set_result("failed", "unknown", "rollback");
+            goto out;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        /* Its references would pin the freed memory in the checkpoint, and
+         * CRIU cannot dump the keeper's private fd table. */
+        /* "void" joined it, but a joined thread is still listed until it
+         * has fully exited (its fd table goes after the join's wake-up):
+         * wait for that, at most 2 s. */
+        int k = has_keeper(pids[i], &fz[i]);
+        for (int t = 0; k && t < 200; t++) usleep(10000), k = has_keeper(pids[i], &fz[i]);
+        if (k) {
+            printf("pid=%d still has a " GPUSHARE_KEEPER_THREAD " thread after \"void\" (or its threads cannot be "
+                   "listed): not checkpointed\n", pids[i]);
             thaw_all(fz, n);
             undo(pids, n, 1, shared, "failed", "freeze");
             goto out;

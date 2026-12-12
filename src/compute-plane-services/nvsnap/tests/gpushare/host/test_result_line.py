@@ -849,6 +849,26 @@ class ResultLine(unittest.TestCase):
                     os.kill(self.pid, signal.SIGCONT)
             time.sleep(3.5)
 
+    def test_a_failed_suspend_lets_the_run_lock_go_before_its_result(self):
+        # Umbrella E (#4189): whatever the rollback, the run lock is released
+        # before the result line is written, so a caller acting on the line
+        # is never refused as busy. The hook sleeps between the two: had the
+        # line come first, the lock would still be held here.
+        tool, d = self.own_state_dir_tool(hook=True)
+        mark = os.path.join(d, "..", "at-result")
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="lock", STUB_STATE="0", HOOK_AT="result",
+                   HOOK_FILE=mark, HOOK_TEXT="x", HOOK_SLEEP_MS="3000")
+        a = subprocess.Popen([tool, "suspend", str(self.pid)], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        try:
+            self.wait_for(mark)
+            self.assertIsNone(a.poll(), "the run ended before its result line")
+            self.assertTrue(self.lock_free(d, self.pid), "the run lock was held at the result line")
+        finally:
+            out, err = a.communicate(timeout=30)
+        self.result(subprocess.CompletedProcess(a.args, a.returncode, out, err), "suspend", "failed", "resumed",
+                    "lock")
+
     def test_a_pid_given_twice_is_refused(self):
         # Review of #3985 (L8): one run lock and one marker per pid; a pid
         # twice would be acted on twice.

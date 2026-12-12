@@ -107,9 +107,18 @@ while True:
 # ("ahead") is busy until the rank behind ("behind") has let STEPS held
 # launches through; the one behind is drained with launches held.
 RANK = r"""
-import os, socket, sys
+import ctypes, os, socket, sys
 role, state, steps = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# Its one thread serves the socket, as the shim's control thread: the
+# holder's freeze skips it, so "void" is answered (no app thread to stop).
+ctypes.CDLL(None).prctl(15, b"nvsnap-gpushare", 0, 0, 0)  # PR_SET_NAME
 log = open(state + "." + role + ".log", "a")
+def tids_reply(*roles):  # the shim's "tids": role:tid:start time of the threads it keeps running
+    out = []
+    for r, t in roles:
+        with open("/proc/self/task/%d/stat" % t) as f:
+            out.append("%s:%d:%s" % (r, t, f.read().rsplit(")", 1)[1].split()[19]))
+    return "ok tids " + " ".join(out)
 def stepped():
     try:
         with open(state) as f:
@@ -137,6 +146,8 @@ while True:
         rep = "err broken"
     elif cmd == "hold":
         rep = "ok held"
+    elif cmd == "tids":
+        rep = tids_reply(("c", os.getpid()))
     elif cmd == "poll":
         rep = ("ok idle 3" if role == "behind" else "ok idle 0") if idle else "ok busy"
     elif cmd == "step":
@@ -152,7 +163,9 @@ while True:
         rep = "ok quiesced" if idle else "err busy (GPU work did not drain)"
     elif cmd.startswith("resume"):
         rep = "ok resumed"
-    elif cmd.split(" ")[0] in ("release", "load", "remap"):
+    elif cmd == "void 0":
+        rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
+    elif cmd.split(" ")[0] in ("release", "load", "remap", "void"):
         rep = "ok"
     else:
         rep = "err unknown command"
