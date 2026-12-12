@@ -1365,6 +1365,7 @@ async fn watch_discovery_logs_certificate_san_mismatch_and_remains_fail_closed()
 fn watch_response_separates_registration_routers_from_recursive_seeds() {
     let snapshot = watch_endpoint_snapshot_from_response(
         "seed-a",
+        "cluster-a",
         WatchStargatesResponse {
             stargates: vec![stargate_info(
                 "stargate-0",
@@ -1392,6 +1393,7 @@ fn watch_response_separates_registration_routers_from_recursive_seeds() {
 fn watch_response_rejects_non_uri_recursive_seeds() {
     let snapshot = watch_endpoint_snapshot_from_response(
         "seed-a",
+        "cluster-a",
         WatchStargatesResponse {
             stargates: vec![],
             watch_stargate_urls: vec![

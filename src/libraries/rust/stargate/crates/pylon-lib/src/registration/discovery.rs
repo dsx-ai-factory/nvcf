@@ -264,7 +264,11 @@ async fn watch_stargate_endpoint(
                         let update = WatchEndpointUpdate {
                             watch_url: watch_url.clone(),
                             generation,
-                            snapshot: watch_endpoint_snapshot_from_response(&watch_url, response),
+                            snapshot: watch_endpoint_snapshot_from_response(
+                                &watch_url,
+                                &config.cluster_id,
+                                response,
+                            ),
                         };
                         if !send_watch_endpoint_update(&endpoint_updates_tx, update, &stop).await {
                             return;
@@ -371,6 +375,7 @@ pub(super) fn apply_watch_endpoint_update(
 
 pub(super) fn watch_endpoint_snapshot_from_response(
     watch_url: &str,
+    cluster_id: &str,
     response: WatchStargatesResponse,
 ) -> WatchEndpointSnapshot {
     WatchEndpointSnapshot {
@@ -391,6 +396,7 @@ pub(super) fn watch_endpoint_snapshot_from_response(
                     Err(error) => {
                         warn!(
                             source_watch_url = watch_url,
+                            cluster_id,
                             rejected_watch_url_index,
                             %error,
                             "ignoring invalid recursive Stargate Watch URI"
