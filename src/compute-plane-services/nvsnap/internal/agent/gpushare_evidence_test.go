@@ -85,8 +85,8 @@ func TestConsiderGPUShareFailure_KeepsTheEvidence(t *testing.T) {
 		t.Errorf("grace period %v", e.GracePeriodS)
 	}
 	if len(e.Events) != 1 || e.Events[0].Reason != "Killing" || e.Events[0].Container != "engine" ||
-		e.Events[0].Message != "Container engine failed liveness probe, will be restarted" {
-		t.Errorf("events %+v", e.Events)
+		strings.Contains(raw, "will be restarted") {
+		t.Errorf("events %+v, or the record keeps an event's message", e.Events)
 	}
 	// The fake clientset answers every log read with "fake logs".
 	if strings.Contains(raw, "fake logs") {
@@ -142,8 +142,8 @@ func TestGPUShareEvidence_Bounded(t *testing.T) {
 	// Past the byte bound, the oldest events go first.
 	big := gpushareEvidence{Pod: "p", Container: "c"}
 	for i := range 400 {
-		big.Events = append(big.Events, eventShape{At: base.Add(time.Duration(i) * time.Second), Reason: "Pulled",
-			Message: templatedMessage("Container image \"" + strings.Repeat("x", 100) + "\" already present on machine")})
+		big.Events = append(big.Events, eventShape{At: base.Add(time.Duration(i) * time.Second), Reason: "Unhealthy", Type: "Warning",
+			Container: "engine", Signatures: []signature{{"probe.liveness_failed", 1}, {"py.RuntimeError", 3}}})
 	}
 	s := big.encode().String()
 	if s == "" || len(s) > gpushareEvidenceMax {
@@ -415,6 +415,18 @@ func failedPod(t *testing.T, a *Agent, failedSidecars ...string) *corev1.Pod {
 	return pod
 }
 
+// scanPod is a pod whose GPU container failed once, created in cs.
+func scanPod(t *testing.T, cs *fake.Clientset) *corev1.Pod {
+	t.Helper()
+	pod := enginePod(0)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}
+	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return pod
+}
+
 // recordEvidence is the evidence on configuration cache://cfg's record.
 func recordEvidence(t *testing.T, a *Agent) (gpushareEvidence, string) {
 	t.Helper()
@@ -550,8 +562,8 @@ func TestConsiderGPUShareFailure_KeepsNoLogText(t *testing.T) {
 }
 
 // The termination message (the end of the workload's log, under
-// FallbackToLogsOnError) and an event's message that is not its reason's
-// kubelet template keep their signatures only.
+// FallbackToLogsOnError) and an event's message keep their signatures
+// only.
 func TestGPUShareEvidence_KeepsNoTerminationOrEventText(t *testing.T) {
 	secret := fakeSecret("Qz", "terminationsecretterminat03")
 	pod := withLibrary(crashing(enginePod(0), 1, 1))
@@ -565,7 +577,7 @@ func TestGPUShareEvidence_KeepsNoTerminationOrEventText(t *testing.T) {
 	if e.LastState == nil || formatSignatures(e.LastState.Signatures) != "py.RuntimeError x1" {
 		t.Errorf("last state %+v", e.LastState)
 	}
-	if len(e.Events) != 1 || e.Events[0].Reason != "Failed" || e.Events[0].Message != "" {
+	if len(e.Events) != 1 || e.Events[0].Reason != "Failed" {
 		t.Errorf("events %+v", e.Events)
 	}
 }
@@ -1067,21 +1079,32 @@ func TestFailGroup_EvidenceBudgetHoldsWhenLogReadsHang(t *testing.T) {
 	if len(e.LogScans) != gpushareLogScanContainers {
 		t.Fatalf("log scans %+v", e.LogScans)
 	}
+	// A read that started ends at the budget's deadline; one that waited
+	// for a scan slot (tenantLogScans) all the budget is skipped as busy.
+	busy := 0
 	for _, s := range e.LogScans {
-		if !strings.Contains(s.Err.String(), "deadline exceeded") {
-			t.Errorf("scan %+v, want the budget's deadline", s)
+		switch {
+		case strings.Contains(s.Err.String(), "deadline exceeded"):
+		case strings.Contains(s.Err.String(), "scan skipped: busy"):
+			busy++
+		default:
+			t.Errorf("scan %+v, want the budget's deadline or skipped as busy", s)
 		}
+	}
+	if busy > gpushareLogScanContainers-tenantLogScans {
+		t.Errorf("%d scans skipped as busy, want at most %d: the cap's reads run", busy, gpushareLogScanContainers-tenantLogScans)
 	}
 	if left := remainingPods(t, kc); len(left) != 1 {
 		t.Errorf("pods left %v, want the instance's replaced", left)
 	}
 }
 
-// The containers' logs are read in parallel: three slow reads that each
-// fit the budget all fit it together.
+// The containers' logs are read in parallel, as many at once as the
+// agent's scan cap (tenantLogScans): three slow reads that each fit the
+// budget all fit it together.
 func TestFailGroup_EvidenceReadsContainersInParallel(t *testing.T) {
 	// No timing assumption on the reads themselves: each waits at a barrier
-	// that opens once every container's read has started. A serial reader
+	// that opens once the cap's reads have started. A serial reader
 	// never opens it; the watchdog then fails its reads (and releases them).
 	withBudget(t, 30*time.Second)
 	c, kc, _ := groupFixture(t)
@@ -1095,7 +1118,7 @@ func TestFailGroup_EvidenceReadsContainersInParallel(t *testing.T) {
 	withLogs(c.a, func(ctx context.Context, _, pod string, o *corev1.PodLogOptions) ([]byte, error) {
 		mu.Lock()
 		started[pod+"/"+o.Container] = true
-		if len(started) == gpushareLogScanContainers {
+		if len(started) == min(tenantLogScans, gpushareLogScanContainers) {
 			select {
 			case <-open:
 			default:
@@ -1222,5 +1245,227 @@ func TestFailureEvidence_OneSpanCoversItsReads(t *testing.T) {
 				t.Errorf("%s: span %s is not under the evidence span", name, s.Name())
 			}
 		}
+	}
+}
+
+// heldReads answers each log read only once release is closed, and counts
+// the reads in flight and their most.
+type heldReads struct {
+	mu            sync.Mutex
+	inFlight, max int
+	started       chan struct{}
+	release       chan struct{}
+	once          sync.Once
+}
+
+// done answers every read held, and every later one at once.
+func (h *heldReads) done() { h.once.Do(func() { close(h.release) }) }
+
+func newHeldReads() *heldReads {
+	return &heldReads{started: make(chan struct{}, 64), release: make(chan struct{})}
+}
+
+func (h *heldReads) read(ctx context.Context, _, _ string, _ *corev1.PodLogOptions) ([]byte, error) {
+	h.mu.Lock()
+	h.inFlight++
+	h.max = max(h.max, h.inFlight)
+	h.mu.Unlock()
+	h.started <- struct{}{}
+	defer func() {
+		h.mu.Lock()
+		h.inFlight--
+		h.mu.Unlock()
+	}()
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return []byte(oomLine + "\n"), nil
+}
+
+// An agent scans at most tenantLogScans tenant logs at once: a burst of
+// failures queues behind them instead of scanning all at once.
+func TestScanTenantLog_AtMostTwoAtOnce(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := scanPod(t, cs)
+	h := newHeldReads()
+	defer h.done()
+	a.kubeClient = plantedLogs{Interface: cs, read: h.read}
+	const n = 5
+	var wg sync.WaitGroup
+	scans := make([]logScan, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			scans[i] = a.scanTenantLog(context.Background(), pod, "engine", runCurrent)
+		}()
+	}
+	for range tenantLogScans {
+		<-h.started
+	}
+	select {
+	case <-h.started:
+		t.Fatalf("a read past the cap of %d started", tenantLogScans)
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.done()
+	wg.Wait()
+	if h.max != tenantLogScans || tenantLogScans != 2 {
+		t.Errorf("at most %d reads at once, want 2", h.max)
+	}
+	for i, s := range scans {
+		if !s.Err.Empty() || len(s.Signatures) == 0 {
+			t.Errorf("scan %d: %+v, want the log scanned once a slot was free", i, s)
+		}
+	}
+}
+
+// A scan that waits for a slot past its deadline reads nothing and says
+// why.
+func TestScanTenantLog_SkippedWhenBusy(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := scanPod(t, cs)
+	h := newHeldReads()
+	defer h.done()
+	a.kubeClient = plantedLogs{Interface: cs, read: h.read}
+	var wg sync.WaitGroup
+	for range tenantLogScans {
+		wg.Add(1)
+		go func() { defer wg.Done(); a.scanTenantLog(context.Background(), pod, "engine", runCurrent) }()
+	}
+	for range tenantLogScans {
+		<-h.started
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	s := a.scanTenantLog(ctx, pod, "engine", runCurrent)
+	h.done()
+	wg.Wait()
+	if s.Err.String() != "scan skipped: busy" || s.Lines != 0 || h.max != tenantLogScans {
+		t.Errorf("scan %+v, %d reads at once; want it skipped as busy, unread", s, h.max)
+	}
+}
+
+// The first-failure log and the evidence of the same failed run share one
+// scan of its log: the second asks for it and reads nothing.
+func TestLogFailedRunSignatures_OneScanPerRun(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := scanPod(t, cs)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n", onRead: func() { reads++ }}
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	for range 2 {
+		if !a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail") {
+			t.Fatal("not logged")
+		}
+	}
+	if reads != 1 || strings.Count(agentLog.String(), "cuda.oom") != 2 {
+		t.Errorf("%d reads, want 1; agent log:\n%s", reads, agentLog.String())
+	}
+	// A later run of the container is another run: it is read.
+	pod.Status.ContainerStatuses[0].RestartCount = 1
+	if _, err := cs.CoreV1().Pods("fn").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail")
+	if reads < 2 {
+		t.Errorf("%d reads, want a later run read again", reads)
+	}
+}
+
+// A running run's log grows: its scan is not kept.
+func TestScanTenantLog_RunningRunNotKept(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := enginePod(0)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n", onRead: func() { reads++ }}
+	for range 2 {
+		if s := a.scanTenantLog(context.Background(), pod, "engine", runCurrent); !s.Err.Empty() || len(s.Signatures) == 0 {
+			t.Fatalf("scan %+v", s)
+		}
+	}
+	if reads != 2 {
+		t.Errorf("%d reads of a running run, want each read", reads)
+	}
+}
+
+// An empty log is not kept: the kubelet may not have it yet, and the next
+// reader reads it again.
+func TestScanTenantLog_EmptyLogNotKept(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := scanPod(t, cs)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs, read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		reads++
+		if reads == 1 {
+			return nil, nil
+		}
+		return []byte(oomLine + "\n"), nil
+	}}
+	first := a.scanTenantLog(context.Background(), pod, "engine", runCurrent)
+	second := a.scanTenantLog(context.Background(), pod, "engine", runCurrent)
+	if first.Lines != 0 || second.Lines != 1 || reads != 2 {
+		t.Errorf("scans %d then %d lines after %d reads; want an empty log read again", first.Lines, second.Lines, reads)
+	}
+}
+
+// A scan that failed is not kept: the next one reads again.
+func TestLogFailedRunSignatures_FailedScanNotKept(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := scanPod(t, cs)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs, read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		reads++
+		if reads == 1 {
+			return nil, fmt.Errorf("synthetic read failure")
+		}
+		return []byte(oomLine + "\n"), nil
+	}}
+	l := logrus.New()
+	l.SetOutput(&bytes.Buffer{})
+	first := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail")
+	second := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail")
+	if first || !second || reads != 2 {
+		t.Errorf("logged %v then %v after %d reads; want a failed read retried", first, second, reads)
+	}
+}
+
+// A failed start under the library reads its GPU container's failed run
+// once: the record's evidence and the agent's log share the scan.
+func TestConsiderGPUShareFailure_ScansTheFailedRunOnce(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	var (
+		mu    sync.Mutex
+		reads = map[string]int{}
+	)
+	withLogs(a, func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		mu.Lock()
+		reads[fmt.Sprintf("%s previous=%v", o.Container, o.Previous)]++
+		mu.Unlock()
+		return []byte(oomLine + "\n"), nil
+	})
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	pod := failedPod(t, a)
+	(&criuAutoRestorer{a: a}).considerFallback(context.Background(), pod)
+	if e, _ := recordEvidence(t, a); len(e.LogScans) != 1 || formatSignatures(e.LogScans[0].Signatures) == "" {
+		t.Errorf("evidence scans %+v", e.LogScans)
+	}
+	if !strings.Contains(agentLog.String(), "the failed run's log, before the pod is replaced") {
+		t.Errorf("the agent did not log the failed run's scan:\n%s", agentLog.String())
+	}
+	if reads["engine previous=true"] != 1 || len(reads) != 1 {
+		t.Errorf("reads %v, want the failed run's log read once", reads)
 	}
 }

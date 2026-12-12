@@ -70,7 +70,7 @@ var (
 	}
 	// derivedMakers are the only makers of the derived types of
 	// tenant_text.go from a value that is not a constant ("" for none).
-	derivedMakers = map[string]string{"kubeName": "kubeNameOf", "kubeReason": "kubeReasonOf", "templatedMessage": "eventMessage", "sigID": "", "word": ""}
+	derivedMakers = map[string]string{"kubeName": "kubeNameOf", "kubeReason": "kubeReasonOf", "sigID": "", "word": ""}
 )
 
 // recordKey is a record key's name, when it is one of the free-text keys
@@ -166,6 +166,18 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 					if isIdent(x.Type, "ourError") && name != "ourErr" {
 						bad(x, "ourError made outside its constructor ourErr")
 					}
+					// An evidence UID is a pod's own (pod.UID): any other
+					// value, a conversion from text above all, can be tenant
+					// text under a derived type.
+					if isIdent(x.Type, "logPointer") || isIdent(x.Type, "gpushareEvidence") {
+						for _, el := range x.Elts {
+							if kv, ok := el.(*ast.KeyValueExpr); ok && isIdent(kv.Key, "UID") {
+								if sel, ok := ast.Unparen(kv.Value).(*ast.SelectorExpr); !ok || sel.Sel.Name != "UID" {
+									bad(kv.Value, "evidence UID taken from other than a pod's own UID")
+								}
+							}
+						}
+					}
 					if sel, ok := x.Type.(*ast.SelectorExpr); ok && isIdent(sel.X, "http") && sel.Sel.Name == "Server" && !handlerRedacts(x) {
 						bad(x, "HTTP server whose error replies are not redacted (Handler: redactErrors(...))")
 					}
@@ -216,7 +228,7 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 							bad(x, "span named at run time (its name must be a literal or a constant)")
 						}
 					}
-					if id, ok := x.Fun.(*ast.Ident); ok && len(x.Args) == 1 {
+					if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok && len(x.Args) == 1 {
 						maker, derived := derivedMakers[id.Name]
 						_, lit := x.Args[0].(*ast.BasicLit)
 						if derived && !lit && (maker == "" || name != maker) {
@@ -625,6 +637,10 @@ func isArgOf(parents map[ast.Node]ast.Node, e ast.Expr, fn string) bool {
 	return ok && isIdent(c.Fun, fn) && slices.Contains(c.Args, e)
 }
 
+// lineReaders are the bufio.Reader methods scanTenantLog may read a log
+// with: each returns the line, which tenantBytesEscape then tracks.
+var lineReaders = map[string]bool{"ReadSlice": true, "ReadBytes": true, "ReadString": true, "ReadLine": true}
+
 // tenantBytesEscape lists where scanTenantLog's body uses a log's bytes
 // (a line read from it) other than by counting its signatures, or its
 // stream or reader other than to read it.
@@ -686,13 +702,15 @@ func tenantBytesEscape(body ast.Node, parents map[ast.Node]ast.Node) []struct {
 				what string
 			}{id, "a tenant log's stream used other than by bufio and Close"})
 		case "reader":
-			if sel, ok := p.(*ast.SelectorExpr); ok && strings.HasPrefix(sel.Sel.Name, "Read") {
+			// Only the line readers, whose result is tracked as bytes above:
+			// Read, Peek and the like fill a buffer nothing tracks.
+			if sel, ok := p.(*ast.SelectorExpr); ok && lineReaders[sel.Sel.Name] {
 				return true
 			}
 			out = append(out, struct {
 				n    ast.Node
 				what string
-			}{id, "a tenant log's reader used other than to read it"})
+			}{id, "a tenant log's reader used other than to read it by line"})
 		}
 		return true
 	})
@@ -945,7 +963,7 @@ func spans(ctx context.Context, s string) {
 const fineSpan = "fine"
 func forge(s string, ev *corev1.Event) {
 	_ = kubeName(s)
-	_ = templatedMessage(s)
+	_ = (kubeName)(s)
 	_ = sigID(s)
 	_ = word(s)
 	_ = ourError{}
@@ -962,7 +980,14 @@ func scanTenantLog(a *Agent, pod *corev1.Pod) logScan {
 	countSignatures(line, nil)
 	kept = string(line)
 	_ = r
+	var buf [8]byte
+	_, _ = br.Read(buf[:])
 	return logScan{}
+}
+func forgeUID(s string, pod *corev1.Pod) {
+	_ = logPointer{UID: types.UID(s)}
+	_ = gpushareEvidence{Pod: kubeNameOf(s), UID: types.UID("u")}
+	_ = logPointer{UID: pod.UID}
 }
 `
 	fset := token.NewFileSet()
@@ -983,7 +1008,7 @@ func scanTenantLog(a *Agent, pod *corev1.Pod) logScan {
 		"tenant.go:17:2: record text lastGPUFault written without recordText",
 		"tenant.go:20:9: span named at run time (its name must be a literal or a constant)",
 		"tenant.go:26:6: kubeName made outside its constructor kubeNameOf",
-		"tenant.go:27:6: templatedMessage made outside its constructor eventMessage",
+		"tenant.go:27:6: kubeName made outside its constructor kubeNameOf",
 		"tenant.go:28:6: sigID made outside the catalogue",
 		"tenant.go:29:6: word made outside a constant",
 		"tenant.go:30:6: ourError made outside its constructor ourErr",
@@ -991,13 +1016,16 @@ func scanTenantLog(a *Agent, pod *corev1.Pod) logScan {
 		"tenant.go:35:49: pod log read outside scanTenantLog",
 		"tenant.go:42:16: a tenant log's bytes used other than by countSignatures",
 		"tenant.go:43:6: a tenant log's stream used other than by bufio and Close",
+		"tenant.go:45:9: a tenant log's reader used other than to read it by line",
+		"tenant.go:49:22: evidence UID taken from other than a pod's own UID",
+		"tenant.go:50:48: evidence UID taken from other than a pod's own UID",
 		"scanTenantLog does not check the pod's UID before and after its read (samePod)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("guard missed %q; got:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n") + 1; n != 20 {
-		t.Errorf("guard reported %d violations, want 20 (redact.Writer, literals, constants and scanText are allowed):\n%s", n, got)
+	if n := strings.Count(got, "\n") + 1; n != 23 {
+		t.Errorf("guard reported %d violations, want 23 (redact.Writer, literals, constants and scanText are allowed):\n%s", n, got)
 	}
 }

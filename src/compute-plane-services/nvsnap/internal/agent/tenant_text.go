@@ -19,10 +19,9 @@ package agent
 //   - a pointer to the log (logPointer): the pod's namespace, name and
 //     UID, the container, its restart count and the run, so that a human
 //     can read it with kubectl logs;
-//   - of an event, its reason, type, count, times and container; its
-//     message only when its reason is a kubelet one whose message is a
-//     fixed template naming a pod, container, image or node, and the
-//     message matches that template (eventMessage);
+//   - of an event, its reason, type, count, times and container, and the
+//     signatures of its message; never the message, not even a kubelet
+//     template, which quotes an image or container name a tenant chose;
 //   - of a probe, its shape: kind, handler, port and timings (probeShape).
 //
 // scanTenantLog is the only reader of a container's log; the line it reads
@@ -34,6 +33,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -41,6 +41,7 @@ import (
 	"regexp/syntax"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -119,7 +120,7 @@ var failureCatalogue = []sigRule{
 // A group record of them is a redact.Record (tenantRecord).
 var derivedTypes = []reflect.Type{
 	reflect.TypeFor[sigID](), reflect.TypeFor[kubeName](), reflect.TypeFor[kubeReason](), reflect.TypeFor[word](),
-	reflect.TypeFor[templatedMessage](), reflect.TypeFor[types.UID](), reflect.TypeFor[ourError](),
+	reflect.TypeFor[types.UID](), reflect.TypeFor[ourError](),
 }
 
 // tenantRecord is v, made of derived types, as a group record keeps it.
@@ -393,6 +394,9 @@ const (
 	// tenantLineMax bounds a line scanned: a longer one is scanned by its
 	// head.
 	tenantLineMax = 64 << 10
+	// tenantLogScans bounds the tenant logs an agent scans at once; a scan
+	// past them waits for a slot until its deadline, then is skipped.
+	tenantLogScans = 2
 )
 
 // tenantLogOptions reads container's run: its previous run or its current
@@ -402,18 +406,121 @@ func tenantLogOptions(container string, run word) *corev1.PodLogOptions {
 	return &corev1.PodLogOptions{Container: container, Previous: run == runPrevious, TailLines: &lines}
 }
 
+const (
+	// tenantScanKeep is how long a run's scan is kept for its next reader:
+	// the evidence and the agent's log of one failure ask within it.
+	tenantScanKeep = 10 * time.Minute
+	// tenantScanKept bounds the scans kept.
+	tenantScanKept = 256
+)
+
+// errScanBusy: every scan slot stayed taken until the scan's deadline.
+var errScanBusy = errors.New("scan skipped: busy")
+
+// tenantScanState is an agent's tenant log scans: the slots that bound
+// them (tenantLogScans), and the scans kept by run (tenantScanKeep).
+type tenantScanState struct {
+	once  sync.Once
+	slots chan struct{}
+	mu    sync.Mutex
+	kept  map[scanKey]keptScan
+}
+
+// scanKey names a run of a pod's container.
+type scanKey struct {
+	uid          types.UID
+	container    string
+	restartCount int32
+	run          word
+}
+
+type keptScan struct {
+	s  logScan
+	at time.Time
+}
+
+func (t *tenantScanState) init() {
+	t.once.Do(func() {
+		t.slots = make(chan struct{}, tenantLogScans)
+		t.kept = map[scanKey]keptScan{}
+	})
+}
+
+// acquire takes a slot, waiting for one until ctx is done.
+func (t *tenantScanState) acquire(ctx context.Context) error {
+	t.init()
+	select {
+	case t.slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return errScanBusy
+	}
+}
+
+func (t *tenantScanState) release() { <-t.slots }
+
+// get is the scan kept for k, if any.
+func (t *tenantScanState) get(k scanKey, now time.Time) (logScan, bool) {
+	t.init()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e, ok := t.kept[k]
+	if !ok || now.Sub(e.at) > tenantScanKeep {
+		return logScan{}, false
+	}
+	return e.s, true
+}
+
+// keep keeps s for k: only a scan that read a log through, and found
+// lines in it (an empty log may be one the kubelet does not have yet).
+func (t *tenantScanState) keep(k scanKey, s logScan, now time.Time) {
+	if !s.Err.Empty() || s.Lines == 0 {
+		return
+	}
+	t.init()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key, e := range t.kept {
+		if now.Sub(e.at) > tenantScanKeep {
+			delete(t.kept, key)
+		}
+	}
+	if len(t.kept) >= tenantScanKept {
+		clear(t.kept)
+	}
+	t.kept[k] = keptScan{s: s, at: now}
+}
+
 // scanTenantLog reads container's run of pod and keeps its signatures and
 // where it is: the only reader of a container's log. The log is read by
 // the pod's name, and the pod under that name can be a replacement (a
 // StatefulSet's, a restore's) by then or become one during the read: a
 // replacement's log is not pod's, so its UID is checked before the read
-// and after it, and a read of another pod keeps nothing.
+// and after it, and a read of another pod keeps nothing. At most
+// tenantLogScans scans read at once; one that finds no slot free by its
+// deadline is skipped (errScanBusy). A run read through is kept
+// tenantScanKeep, by the pod's UID, the container, its restart count and
+// the run: the evidence and the agent's log of one failure read it once.
 func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container string, run word) logScan {
 	restarts, _ := containerRestartCount(pod, container)
 	s := logScan{Pointer: logPointer{Namespace: kubeNameOf(pod.Namespace), Pod: kubeNameOf(pod.Name), UID: pod.UID,
 		Container: kubeNameOf(container), RestartCount: restarts, Run: run}}
-	if err := a.samePod(ctx, pod); err != nil {
+	if err := a.tenantScans.acquire(ctx); err != nil {
 		s.Err = ourErr(err)
+		return s
+	}
+	defer a.tenantScans.release()
+	live, err := a.samePod(ctx, pod)
+	if err != nil {
+		s.Err = ourErr(err)
+		return s
+	}
+	// The run is named by the live pod's restart count: a run read
+	// through once is not read again (tenantScanKeep).
+	liveRestarts, known := containerRestartCount(live, container)
+	key := scanKey{uid: pod.UID, container: container, restartCount: liveRestarts, run: run}
+	if k, ok := a.tenantScans.get(key, time.Now()); known && ok {
+		s.Signatures, s.Lines, s.LongLines, s.Cut = k.Signatures, k.Lines, k.LongLines, k.Cut
 		return s
 	}
 	r, err := a.kubeClient.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, tenantLogOptions(container, run)).Stream(ctx)
@@ -448,52 +555,41 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 	}
 	s.Cut = !ended
 	_ = r.Close()
-	if err := a.samePod(ctx, pod); err != nil {
+	after, err := a.samePod(ctx, pod)
+	if err != nil {
 		return logScan{Pointer: s.Pointer, Err: ourErr(err)}
 	}
 	s.Signatures = signaturesOf(counts)
+	// Kept only when the container did not restart during the read (the
+	// run read is then the one key names) and the run had ended (a running
+	// one's log grows).
+	if now, ok := containerRestartCount(after, container); known && ok && now == liveRestarts &&
+		(run == runPrevious || runEnded(live, container) && runEnded(after, container)) {
+		a.tenantScans.keep(key, s, time.Now())
+	}
 	return s
 }
 
-// templatedMessage is an event's message that matched its reason's
-// template: kubelet text naming a pod, container, image or node only.
-// eventMessage makes one.
-type templatedMessage string
-
-// eventTemplates are the reasons whose message is kept, each with the
-// only messages it may be. A reason not here keeps no message: Unhealthy
-// and Failed quote the workload (a probe's output, an exec's error), and
-// an unknown reason may.
-var eventTemplates = map[string]*regexp.Regexp{
-	"Scheduled": regexp.MustCompile(`^Successfully assigned [a-z0-9.-]+/[a-z0-9.-]+ to [a-z0-9.-]+$`),
-	"Pulling":   regexp.MustCompile(`^Pulling image "[A-Za-z0-9._/:@-]+"$`),
-	"Pulled": regexp.MustCompile(`^(?:Successfully pulled image "[A-Za-z0-9._/:@-]+" in [0-9.]+[a-zµ]+(?: \([0-9.]+[a-zµ]+ including waiting\))?(?:\. Image size: [0-9]+ bytes\.)?` +
-		`|Container image "[A-Za-z0-9._/:@-]+" already present on machine)$`),
-	"Created": regexp.MustCompile(`^Created container:? [a-z0-9-]+$`),
-	"Started": regexp.MustCompile(`^Started container:? [a-z0-9-]+$`),
-	"Killing": regexp.MustCompile(`^(?:Stopping container [a-z0-9-]+|Container [a-z0-9-]+ (?:failed (?:liveness|startup) probe|definition changed), will be restarted)$`),
-	"BackOff": regexp.MustCompile(`^Back-off (?:restarting failed container [a-z0-9-]+ in pod [a-z0-9.-]+_[a-z0-9.-]+\([0-9a-f-]+\)|pulling image "[A-Za-z0-9._/:@-]+")$`),
-}
-
-// eventMessage is ev's message when its reason is allowlisted and the
-// message is that reason's template; "" otherwise.
-func eventMessage(ev *corev1.Event) templatedMessage {
-	if re := eventTemplates[ev.Reason]; re != nil && re.MatchString(ev.Message) {
-		return templatedMessage(ev.Message)
+// runEnded reports whether container's current run in pod has ended.
+func runEnded(pod *corev1.Pod, container string) bool {
+	for i := range pod.Status.ContainerStatuses {
+		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == container {
+			return cs.State.Terminated != nil
+		}
 	}
-	return ""
+	return false
 }
 
 // eventShape is what nvsnap keeps of a pod's event.
 type eventShape struct {
-	At        time.Time        `json:"at"`
-	Reason    kubeReason       `json:"reason"`
-	Type      kubeReason       `json:"type,omitempty"`
-	Count     int32            `json:"count,omitempty"`
-	Container kubeName         `json:"container,omitempty"`
-	Message   templatedMessage `json:"message,omitempty"`
-	// Signatures are the failures its message shows, when the message is
-	// not kept.
+	At        time.Time  `json:"at"`
+	Reason    kubeReason `json:"reason"`
+	Type      kubeReason `json:"type,omitempty"`
+	Count     int32      `json:"count,omitempty"`
+	Container kubeName   `json:"container,omitempty"`
+	// Signatures are the failures its message shows. The message itself is
+	// never kept: a kubelet template quotes an image or a container name,
+	// and a tenant chooses both.
 	Signatures []signature `json:"signatures,omitempty"`
 }
 
@@ -508,18 +604,13 @@ func eventShapeOf(ev *corev1.Event) eventShape {
 	if m := fieldPathRE.FindStringSubmatch(ev.InvolvedObject.FieldPath); m != nil {
 		e.Container = kubeNameOf(m[1])
 	}
-	if e.Message = eventMessage(ev); e.Message == "" {
-		e.Signatures = scanText(ev.Message)
-	}
+	e.Signatures = scanText(ev.Message)
 	return e
 }
 
 // String is e on one line, for a failure's reason.
 func (e eventShape) String() string {
 	s := string(e.Reason)
-	if e.Message != "" {
-		return s + ": " + string(e.Message)
-	}
 	if len(e.Signatures) > 0 {
 		s += " (" + formatSignatures(e.Signatures) + ")"
 	}

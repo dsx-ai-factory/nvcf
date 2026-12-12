@@ -166,8 +166,8 @@ taking it for the last failure, never as the state of the capture now.
 
 Each is JSON of at most 16 KiB, and holds none of the workload's text (`tenant_text.go`): the lead pod's last failed
 termination (reason, exit code, signal, times, and the failure signatures of its message), its probes' shapes (kind,
-handler, port, timings), its last 20 events (reason, type, count, container; the message only for a kubelet reason
-whose message matches its fixed template; Kyverno `PolicyViolation` events left out and counted in
+handler, port, timings), its last 20 events (reason, type, count, container and the failure signatures of the message,
+never the message; Kyverno `PolicyViolation` events left out and counted in
 `policyEventsDropped`), and `logScans` of up to 3 containers: the lead's GPU container always (failed or not), then
 containers that failed (other pods' GPU containers, then the lead's others), then other pods' GPU containers. Each scan
 names where the log is (`pointer`: namespace, pod, UID, container, restart count, run), how many lines it read, and the

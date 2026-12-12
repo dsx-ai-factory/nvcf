@@ -124,46 +124,42 @@ func TestFailureCatalogue_KeepsOnlyIDs(t *testing.T) {
 	}
 }
 
-// An allowlisted reason keeps its message only when the message is that
-// reason's template: a planted secret in it, or any other text, drops it.
-// Unhealthy, Failed and an unknown reason never keep it.
-func TestEventMessage_OnlyAReasonsTemplate(t *testing.T) {
-	secret := "QzEventSecret0123"
-	for _, tc := range []struct {
-		reason, msg string
-		keep        bool
-	}{
-		{"Scheduled", "Successfully assigned fn/engine-0 to node-a", true},
-		{"Scheduled", "Successfully assigned fn/engine-0 to node-a " + secret, false},
-		{"Pulling", `Pulling image "nvcr.io/nvidia/vllm:25.01"`, true},
-		{"Pulling", `Pulling image "nvcr.io/nvidia/vllm:25.01" token=` + secret, false},
-		{"Pulled", `Successfully pulled image "nvcr.io/nvidia/vllm:25.01" in 1.2s (1.2s including waiting). Image size: 123 bytes.`, true},
-		{"Pulled", `Container image "nvcr.io/nvidia/vllm:25.01" already present on machine`, true},
-		{"Pulled", `Container image "` + secret + `:x@y" present`, false},
-		{"Created", "Created container: engine", true},
-		{"Created", "Created container engine", true},
-		{"Started", "Started container engine", true},
-		{"Started", "Started container engine\n" + secret, false},
-		{"Killing", "Container engine failed liveness probe, will be restarted", true},
-		{"Killing", "Stopping container engine", true},
-		{"Killing", "Container engine failed liveness probe, will be restarted: " + secret, false},
-		{"BackOff", "Back-off restarting failed container engine in pod engine-0_fn(0b7c3a59-1c2d-4e5f-8a9b-0c1d2e3f4a5b)", true},
-		{"BackOff", "Back-off restarting failed container engine " + secret, false},
-		{"Unhealthy", "Liveness probe failed: HTTP probe failed with statuscode: 503", false},
-		{"Failed", "Error: ErrImagePull", false},
-		{"FailedMount", "MountVolume.SetUp failed for volume \"x\"", false},
-		{"SomethingNew", "Started container engine", false},
+// No event keeps its message, whatever its reason: a kubelet template
+// quotes an image name or a container name, and a tenant chooses both
+// (#3975 round 2: an image tagged with a token). An event keeps its
+// reason, type, count, times and container, and the failures its message
+// shows.
+func TestEventShape_KeepsNoMessage(t *testing.T) {
+	for _, msg := range []string{
+		`Pulling image "nvcr.io/org/img:` + synth("nvapi-", "QzSynthAAAAAAAAAAAAAAAAAAAAAAA") + `"`,
+		`Pulling image "` + synth("hf_", "QzSynthAAAAAAAAAAAAAAAAAAAAAAA") + `"`,
+		`Pulling image "admin:` + synth("QzSynth", "PW9") + `@registry.example/x"`,
+		`Container image "` + synth("AKIA", "QZSYNTHAAAAAAAAA") + `" already present on machine`,
+		`Back-off pulling image "` + synth("ghp_", "QzSynthAAAAAAAAAAAAAAAAAAAAAAA") + `"`,
+		"Started container " + synth("qzsynth", "secret0123456789abcdef"),
+		"Successfully assigned fn/engine-0 to " + synth("qzsynth", "node0123"),
+		"Liveness probe failed: password=" + synth("QzSynth", "PW9xyz"),
 	} {
-		ev := &corev1.Event{Reason: tc.reason, Message: tc.msg}
-		got := eventMessage(ev)
-		if (got != "") != tc.keep {
-			t.Errorf("%s %q: kept %q, want kept %v", tc.reason, tc.msg, got, tc.keep)
+		for _, reason := range []string{"Scheduled", "Pulling", "Pulled", "Created", "Started", "Killing", "BackOff", "Unhealthy", "Failed"} {
+			ev := &corev1.Event{Reason: reason, Message: msg, Type: corev1.EventTypeNormal, Count: 2,
+				InvolvedObject: corev1.ObjectReference{FieldPath: "spec.containers{engine}"}}
+			shape := eventShapeOf(ev)
+			rec, err := tenantRecord(shape)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, out := range []string{rec.String(), shape.String()} {
+				if strings.Contains(strings.ToLower(out), "qzsynth") {
+					t.Errorf("%s %q: the event's shape keeps its message: %s", reason, msg, out)
+				}
+			}
+			if shape.Reason != kubeReason(reason) || shape.Count != 2 || shape.Container != "engine" {
+				t.Errorf("%s: shape %+v", reason, shape)
+			}
 		}
-		shape := eventShapeOf(ev)
-		b, _ := json.Marshal(shape)
-		if strings.Contains(string(b), secret) {
-			t.Errorf("%s: the event's shape holds the secret: %s", tc.reason, b)
-		}
+	}
+	if sh := eventShapeOf(&corev1.Event{Reason: "Unhealthy", Message: "Liveness probe failed: HTTP probe failed with statuscode: 503"}); sh.String() != "Unhealthy (probe.liveness_failed x1)" {
+		t.Errorf("Unhealthy shape %q, want its signature", sh.String())
 	}
 }
 

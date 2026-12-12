@@ -775,7 +775,7 @@ func TestConsiderGPUShareFailure_RecordsTheKubeletsKill(t *testing.T) {
 		want     string
 		wantNone bool
 	}{
-		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Killing: Container engine failed liveness probe, will be restarted, after Unhealthy (probe.liveness_failed x1)"},
+		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Killing, after Unhealthy (probe.liveness_failed x1)"},
 		"oom kill":   {reason: "OOMKilled", started: now.Add(-time.Minute), wantNone: true},
 		// The probe killed an earlier run; this run, started after it,
 		// was killed by something else.

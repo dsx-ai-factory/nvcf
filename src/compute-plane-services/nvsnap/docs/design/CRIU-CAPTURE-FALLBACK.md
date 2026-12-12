@@ -211,16 +211,18 @@ only what it derives from them:
 - failure signatures: the IDs of a fixed catalogue in code (`failureCatalogue`: CUDA errors, Xids, NCCL errors,
   Python exception classes, process and environment failures, probe failures), each with how many lines showed it;
 - a pointer to the log, so that it can be read with `kubectl logs` while the pod exists;
-- of an event, its reason, type, count, times and container, and its message only for `Scheduled`, `Pulling`,
-  `Pulled`, `Created`, `Started`, `Killing` and `BackOff`, and only when the message is that reason's kubelet
-  template; any other message (`Unhealthy` and `Failed` quote the workload) keeps its signatures only;
+- of an event, its reason, type, count, times and container, and the signatures of its message; never the message
+  itself, not even a kubelet template (a `Pulling` message carries the image reference, which may hold a token);
 - of a probe, its kind, handler, port and timings.
 
 The log is read (its last 2000 lines, a line scanned by its first 64 KiB; the scan stops at 64 MiB and says the
 read was cut: the server's `LimitBytes` would cut the end, where a failure says why) by `scanTenantLog` only, which
-checks the pod's UID before and after the read; `redact_guard_test.go` fails the build on any other reader, on a
-derived type made outside its constructor, and on a termination's or event's message read outside
-`tenant_text.go`.
+checks the pod's UID before and after the read. An agent scans at most 2 logs at once (`tenantLogScans`); a scan
+that finds no slot by its deadline is skipped and logged as `scan skipped: busy`. The scan of an ended run, read
+through to lines with no restart during the read, is kept 10 minutes by the pod's UID, the container, its live restart count
+and the run, so the evidence and the agent's log of one failure read its log once. `redact_guard_test.go` fails the
+build on any other reader, on a derived type made outside its constructor, and on a termination's or event's
+message read outside `tenant_text.go`.
 
 ### 2.7 The cachedir capture over the nvstor peer
 

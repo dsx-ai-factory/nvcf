@@ -542,8 +542,8 @@ keys and request data.
 A failure's evidence on a group record (section 10) holds none of the
 workload's text: of its logs, termination messages, events and probes it keeps
 failure signatures from a fixed catalogue, where each log is (namespace, pod,
-UID, container, run), an event's message only when it is a kubelet reason's
-fixed template, and a probe's shape (`internal/agent/tenant_text.go`). nvsnap's
+UID, container, run), an event's reason, type, count and container (never its
+message), and a probe's shape (`internal/agent/tenant_text.go`). nvsnap's
 own text (its errors, which can name a signed URL) goes through one redactor
 (`internal/redact`) in every sink: the record, the agent's log, its spans and
 its Kubernetes events. `internal/agent/redact_guard_test.go` fails the build on
