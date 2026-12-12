@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -209,5 +210,241 @@ func TestDriveCompleteFailureDeletesItsPodsWhenTheSessionWriteFails(t *testing.T
 	out, detail, _ := d.Drive(context.Background(), ns, b.rec)
 	if _, deletes := eng.counts(); deletes != len(*pods) {
 		t.Fatalf("%s %q; %d of %d deleted: a restored pod is left when the session write fails", out, detail, deletes, len(*pods))
+	}
+}
+
+// MarkCompleted is fenced: only the attempt that holds the restored
+// session marks it, once; an earlier attempt or a session still
+// restoring is not marked.
+func TestMarkCompletedIsTheRestorersOnly(t *testing.T) {
+	ctx := context.Background()
+	const ns = "sr-new"
+	b, _, _, pods := driverBed(t)
+	admitAll(t, b, ns, pods)
+	sess := seenSession(t, b, ns)
+	if moved, err := b.s.BeginRestore(ctx, ns, sess, "mine"); !moved || err != nil {
+		t.Fatalf("begin %v %v", moved, err)
+	}
+	mine := *sess
+	mine.State, mine.Restorer = SessionRestoring, "mine"
+	if moved, err := b.s.MarkCompleted(ctx, ns, &mine); moved || err != nil {
+		t.Fatalf("a restoring session was marked completed: %v %v", moved, err)
+	}
+	if moved, err := b.s.EndRestore(ctx, ns, &mine, SessionRestored, ""); !moved || err != nil {
+		t.Fatalf("end %v %v", moved, err)
+	}
+	done, other := mine, mine
+	done.State, other.State, other.Restorer = SessionRestored, SessionRestored, "earlier"
+	if moved, err := b.s.MarkCompleted(ctx, ns, &other); moved || err != nil {
+		t.Fatalf("another attempt marked the session completed: %v %v", moved, err)
+	}
+	if moved, err := b.s.MarkCompleted(ctx, ns, &done); !moved || err != nil {
+		t.Fatalf("its own attempt: %v %v", moved, err)
+	}
+	if moved, err := b.s.MarkCompleted(ctx, ns, &done); moved || err != nil {
+		t.Fatalf("marked twice: %v %v", moved, err)
+	}
+}
+
+// failRestoredGets fails, once, the n-th Get of ns's session made once it
+// is restored, with a 429.
+func failRestoredGets(b *sessionBed, ns string, n int) *bool {
+	fired := new(bool)
+	seen := 0
+	b.kc.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		g := act.(k8stesting.GetAction)
+		if g.GetName() != SessionName(ns) || *fired {
+			return false, nil, nil
+		}
+		o, err := b.kc.Tracker().Get(schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}, g.GetNamespace(), g.GetName())
+		if err != nil || o.(*corev1.ConfigMap).Data["state"] != SessionRestored {
+			return false, nil, nil
+		}
+		if seen++; seen == n {
+			*fired = true
+			return true, nil, apierrors.NewTooManyRequests("slow down", 1)
+		}
+		return false, nil, nil
+	})
+	return fired
+}
+
+// One 429 on any session read after EndRestore (the n-th) neither strands
+// the restore (restored, never completed) nor tears it down: it ends
+// restored and completed, its pods kept.
+func TestOneSessionReadAfterEndRestoreNeitherStrandsNorTearsDown(t *testing.T) {
+	for n := 1; n <= 4; n++ {
+		t.Run(fmt.Sprintf("read=%d", n), func(t *testing.T) {
+			const ns = "sr-new"
+			b, d, eng, pods := driverBed(t)
+			admitAll(t, b, ns, pods)
+			fired := failRestoredGets(b, ns, n)
+			out, detail, err := d.Drive(context.Background(), ns, b.rec)
+			s, _ := b.s.Get(context.Background(), ns)
+			_, deletes := eng.counts()
+			if !*fired || err != nil || out != OutcomeRestored || s.State != SessionRestored || s.CompletedAt.IsZero() || deletes != 0 || eng.recorded != 1 {
+				t.Fatalf("fired %v: %s %q %v; session %s completed %v; %d deleted, %d recorded", *fired, out, detail, err, s.State, s.CompletedAt, deletes, eng.recorded)
+			}
+		})
+	}
+}
+
+// restoringBy moves ns's session to restoring for restorer and returns it
+// as that attempt holds it.
+func restoringBy(t *testing.T, b *sessionBed, ns, restorer string) Session {
+	t.Helper()
+	sess := seenSession(t, b, ns)
+	if moved, err := b.s.BeginRestore(context.Background(), ns, sess, restorer); !moved || err != nil {
+		t.Fatalf("begin %v %v", moved, err)
+	}
+	mine := *sess
+	mine.State, mine.Restorer = SessionRestoring, restorer
+	return mine
+}
+
+// Every session write of an attempt is fenced on the attempt: another
+// restorer, or the same restorer in another session, moves nothing.
+func TestSessionWritesAreTheAttemptsOnly(t *testing.T) {
+	ctx := context.Background()
+	const ns = "sr-new"
+	others := func(mine Session) map[string]Session {
+		byRestorer, bySession := mine, mine
+		byRestorer.Restorer = "other"
+		bySession.CreatedAt = bySession.CreatedAt.Add(-time.Hour)
+		return map[string]Session{"another restorer": byRestorer, "another session": bySession}
+	}
+	t.Run("EndRestore", func(t *testing.T) {
+		b, _, _, pods := driverBed(t)
+		admitAll(t, b, ns, pods)
+		mine := restoringBy(t, b, ns, "mine")
+		for name, o := range others(mine) {
+			if moved, err := b.s.EndRestore(ctx, ns, &o, SessionCold, "stale"); moved || err != nil {
+				t.Fatalf("%s: moved %v %v", name, moved, err)
+			}
+		}
+		if s := seenSession(t, b, ns); s.State != SessionRestoring {
+			t.Fatalf("session %s", s.State)
+		}
+	})
+	t.Run("EndRestored", func(t *testing.T) {
+		b, _, _, pods := driverBed(t)
+		admitAll(t, b, ns, pods)
+		mine := restoringBy(t, b, ns, "mine")
+		if moved, err := b.s.EndRestore(ctx, ns, &mine, SessionRestored, ""); !moved || err != nil {
+			t.Fatalf("end %v %v", moved, err)
+		}
+		mine.State = SessionRestored
+		for name, o := range others(mine) {
+			if moved, err := b.s.EndRestored(ctx, ns, &o, "stale"); moved || err != nil {
+				t.Fatalf("%s: moved %v %v", name, moved, err)
+			}
+		}
+		if s := seenSession(t, b, ns); s.State != SessionRestored {
+			t.Fatalf("session %s", s.State)
+		}
+	})
+	t.Run("MembersDeletedOwned", func(t *testing.T) {
+		b, _, _, pods := driverBed(t)
+		admitAll(t, b, ns, pods)
+		mine := restoringBy(t, b, ns, "mine")
+		for name, o := range others(mine) {
+			if err := b.s.MembersDeletedOwned(ctx, ns, &o, SessionRestoring); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+		if s := seenSession(t, b, ns); !s.MembersDeletedAt.IsZero() {
+			t.Fatalf("a stale attempt recorded a deletion at %v", s.MembersDeletedAt)
+		}
+	})
+	t.Run("back to pending clears the restorer", func(t *testing.T) {
+		b, _, _, pods := driverBed(t)
+		admitAll(t, b, ns, pods)
+		mine := restoringBy(t, b, ns, "mine")
+		if moved, err := b.s.EndRestore(ctx, ns, &mine, SessionPending, ""); !moved || err != nil {
+			t.Fatalf("end %v %v", moved, err)
+		}
+		if s := seenSession(t, b, ns); s.State != SessionPending || s.Restorer != "" {
+			t.Fatalf("session %s restorer %q: an attempt that never ran still holds it", s.State, s.Restorer)
+		}
+	})
+}
+
+// A cold session's driver deletes only that session's placeholders, never
+// one admitted under another session of the record.
+func TestDeletePlaceholdersIsTheSessionsOnly(t *testing.T) {
+	const ns = "sr-new"
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, ns, pods)
+	other := *(*pods)[0].DeepCopy()
+	other.Name, other.UID = "other-session", "uid-other-session"
+	other.Annotations[SessionIDAnnotation] = "another/claim@2020-01-01T00:00:00Z"
+	*pods = append(*pods, other)
+	if moved, err := b.s.Mark(context.Background(), ns, SessionPending, SessionCold); !moved || err != nil {
+		t.Fatalf("mark %v %v", moved, err)
+	}
+	out, _, err := d.Drive(context.Background(), ns, b.rec)
+	if err != nil || out != OutcomeCold || len(eng.deleted) != len(*pods)-1 {
+		t.Fatalf("%s %v deleted %v", out, err, eng.deleted)
+	}
+	for _, n := range eng.deleted {
+		if n == other.Name {
+			t.Fatalf("deleted another session's placeholder: %v", eng.deleted)
+		}
+	}
+}
+
+// A slot is claimed only in the session its held slots were read for: a
+// session opened again between the read and the claim gets no claim from
+// the earlier read.
+func TestAdmitClaimsOnlyInTheSessionItRead(t *testing.T) {
+	const ns = "sr-new"
+	ctx := context.Background()
+	b, _, _, _ := driverBed(t)
+	if err := b.s.Reset(ctx, ns, b.rec.Key, "claim-first"); err != nil {
+		t.Fatal(err)
+	}
+	gets, reset := 0, false
+	b.kc.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.(k8stesting.GetAction).GetName() != SessionName(ns) || reset {
+			return false, nil, nil
+		}
+		if gets++; gets == 2 {
+			reset = true
+			// Opened again: a new claim, no slot claimed yet (as Reset
+			// leaves it), written straight to the store.
+			gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+			o, err := b.kc.Tracker().Get(gvr, b.s.Namespace, SessionName(ns))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm := o.(*corev1.ConfigMap).DeepCopy()
+			for k := range cm.Data {
+				if strings.HasPrefix(k, "claim.") || strings.HasPrefix(k, "claimPod.") {
+					delete(cm.Data, k)
+				}
+			}
+			cm.Data[claimKey] = "claim-newer"
+			if err := b.kc.Tracker().Update(gvr, cm, b.s.Namespace); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false, nil, nil
+	})
+	p := shapes[0].pods(ns, "9")[0]
+	_, _ = b.s.Admit(ctx, submitted(p, ns), b.rec, nil)
+	if !reset {
+		t.Fatal("fixture: the session was never opened again mid-admission")
+	}
+	cm, err := b.kc.CoreV1().ConfigMaps(b.s.Namespace).Get(ctx, SessionName(ns), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cm.Data[claimKey] != "claim-newer" {
+		t.Fatalf("fixture: session claim %q", cm.Data[claimKey])
+	}
+	for k := range cm.Data {
+		if strings.HasPrefix(k, "claim.") {
+			t.Fatalf("the newer session got a slot claimed from the earlier session's read: %v", cm.Data)
+		}
 	}
 }

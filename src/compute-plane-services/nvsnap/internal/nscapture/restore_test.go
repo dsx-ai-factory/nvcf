@@ -18,7 +18,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 type fakeRestorer struct {
@@ -80,8 +82,6 @@ func (f *fakeRestorer) Restore(_ context.Context, _ Record, ph []*corev1.Pod) er
 	}
 	return f.err
 }
-
-func (f *fakeRestorer) Restored(p *corev1.Pod) bool { return f.done[p.Name] }
 
 func (f *fakeRestorer) RecordRestored(ctx context.Context, _ Record, _ []*corev1.Pod, _ time.Duration, owns func(context.Context) (bool, error)) {
 	ok, err := owns(ctx)
@@ -794,23 +794,22 @@ func TestDriveStalePendingViewDoesNotEndARestore(t *testing.T) {
 // session was never marked (its driver stopped in between, or the mark
 // failed): the next driver marks it restored, deletes nothing, and never
 // ends it cold, however late it looks.
-func TestDriveRestoringWithEverySlotRestoredIsRestored(t *testing.T) {
+// A restore left restoring past its bound (its driver stopped) ends cold,
+// and every pod of it is deleted, those that carry a restored mark too: a
+// pod serves only once its session is restored and completed.
+func TestDriveRestoringPastItsBoundDeletesEvenMarkedPods(t *testing.T) {
 	b, d, eng, pods := driverBed(t)
 	admitAll(t, b, "sr-new", pods)
 	if moved, err := b.s.Mark(context.Background(), "sr-new", SessionPending, SessionRestoring); !moved || err != nil {
 		t.Fatalf("mark %v %v", moved, err)
 	}
-	eng.done = map[string]bool{}
-	for _, p := range *pods {
-		eng.done[p.Name] = true
+	for i := range *pods {
+		(*pods)[i].Annotations["nvsnap.io/criu-restored"] = "marked"
 	}
 	b.advance(24 * time.Hour)
 	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
-	if err != nil || out != OutcomeRestored || len(eng.deleted) != 0 {
+	if err != nil || out != OutcomeCold || len(eng.deleted) != len(*pods) {
 		t.Fatalf("%s %s %v deleted %v", out, detail, err, eng.deleted)
-	}
-	if s, _ := b.s.Get(context.Background(), "sr-new"); s.State != SessionRestored {
-		t.Fatalf("session %s", s.State)
 	}
 }
 
@@ -1151,6 +1150,10 @@ func TestDriveStaleAttemptLeavesTheNewerOneAlone(t *testing.T) {
 			if recorded != 0 {
 				t.Errorf("the stale attempt recorded its restored pods on the record")
 			}
+			// Its own decision never landed: it reports none.
+			if strings.HasPrefix(tc.name, "failure:") && (out == OutcomeCold || out == OutcomeRestored) {
+				t.Errorf("the stale attempt reported %s %q for the newer attempt's namespace", out, detail)
+			}
 		})
 	}
 }
@@ -1196,30 +1199,133 @@ func TestDriveStopsWhenTheSessionIsOpenedAgain(t *testing.T) {
 	}
 }
 
-// The restored pods are recorded whichever driver marks the session
-// restored: a second driver that finds every placeholder restored marks
-// the session before the restoring one does, and the restoring one then
-// finds it moved. Neither may leave the record without its pods.
-func TestDriveRecordsTheRestoredPodsWhenAnotherDriverMarksTheSession(t *testing.T) {
+// A cold session's pods, restored-marked ones too, are deleted by every
+// driver that reads it: a delete that failed once is tried again.
+func TestDriveColdSessionDeletesItsMarkedPodsAgain(t *testing.T) {
 	b, d, eng, pods := driverBed(t)
 	admitAll(t, b, "sr-new", pods)
-	other := &fakeRestorer{done: map[string]bool{}}
-	od := &RestoreDriver{Sessions: b.s, Engine: other, Poll: time.Millisecond,
-		Pods: func(context.Context, string) ([]corev1.Pod, error) { return *pods, nil }}
-	eng.onRestore = func() {
-		for _, p := range *pods {
-			other.done[p.Name] = true
-		}
-		if out, detail, err := od.Drive(context.Background(), "sr-new", b.rec); err != nil || out != OutcomeRestored {
-			t.Errorf("the other driver: %s %q %v", out, detail, err)
+	for i := range *pods {
+		(*pods)[i].Annotations["nvsnap.io/criu-restored"] = "marked"
+	}
+	if moved, err := b.s.Mark(context.Background(), "sr-new", SessionPending, SessionCold); !moved || err != nil {
+		t.Fatalf("mark %v %v", moved, err)
+	}
+	for run := 1; run <= 2; run++ {
+		out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+		if err != nil || out != OutcomeCold || len(eng.deleted) != run*len(*pods) {
+			t.Fatalf("run %d: %s %s %v deleted %v", run, out, detail, err, eng.deleted)
 		}
 	}
-	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
-	if err != nil || out != OutcomeRestored {
-		t.Fatalf("%s %q %v", out, detail, err)
+}
+
+// A restored session whose pods were never made to serve (its driver
+// stopped between EndRestore and Complete) is completed by the next
+// driver, within RestoreWait of the decision.
+func TestDriveRestoredButNeverCompletedIsCompletedByTheNextDriver(t *testing.T) {
+	const ns = "sr-new"
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, ns, pods)
+	restoredUncompleted(t, b, ns)
+	out, detail, err := d.Drive(context.Background(), ns, b.rec)
+	s, _ := b.s.Get(context.Background(), ns)
+	if _, deletes := eng.counts(); err != nil || out != OutcomeRestored || eng.completed != 1 || eng.recorded != 1 || deletes != 0 || s.CompletedAt.IsZero() {
+		t.Fatalf("%s %q %v; completed %d recorded %d deleted %d; session completed %v", out, detail, err, eng.completed, eng.recorded, deletes, s.CompletedAt)
 	}
-	if eng.recorded+other.recorded == 0 {
-		t.Fatal("the session is restored and no driver recorded its pods")
+}
+
+// Past RestoreWait, a restored session nobody completed ends cold, and
+// every pod of it, restored ones too, is deleted.
+func TestDriveRestoredButNeverCompletedEndsColdPastItsBound(t *testing.T) {
+	const ns = "sr-new"
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, ns, pods)
+	restoredUncompleted(t, b, ns)
+	for i := range *pods {
+		(*pods)[i].Annotations["nvsnap.io/criu-restored"] = "marked"
+	}
+	b.advance(b.s.Config.RestoreWait + time.Minute)
+	out, detail, err := d.Drive(context.Background(), ns, b.rec)
+	if err != nil || out != OutcomeCold || len(eng.deleted) != len(*pods) || eng.completed != 0 {
+		t.Fatalf("past its bound: %s %q %v deleted %v completed %d", out, detail, err, eng.deleted, eng.completed)
+	}
+}
+
+// A Complete that fails for a reason that may pass leaves the session
+// restored, its pods kept: the next driver completes it.
+func TestDriveTransientCompleteFailureLeavesItForTheNextDriver(t *testing.T) {
+	const ns = "sr-new"
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, ns, pods)
+	eng.completeErr = apierrors.NewTooManyRequests("throttled", 1)
+	out, _, err := d.Drive(context.Background(), ns, b.rec)
+	s, _ := b.s.Get(context.Background(), ns)
+	if _, deletes := eng.counts(); err == nil || out != "" || deletes != 0 || s.State != SessionRestored {
+		t.Fatalf("%s %v; %d deleted; session %s", out, err, deletes, s.State)
+	}
+	eng.completeErr = nil
+	out, detail, err := d.Drive(context.Background(), ns, b.rec)
+	if s, _ := b.s.Get(context.Background(), ns); err != nil || out != OutcomeRestored || s.CompletedAt.IsZero() {
+		t.Fatalf("next driver: %s %q %v", out, detail, err)
+	}
+}
+
+func restoredUncompleted(t *testing.T, b *sessionBed, ns string) {
+	t.Helper()
+	sess := seenSession(t, b, ns)
+	if moved, err := b.s.BeginRestore(context.Background(), ns, sess, "stopped"); !moved || err != nil {
+		t.Fatalf("begin %v %v", moved, err)
+	}
+	mine := *sess
+	mine.State, mine.Restorer = SessionRestoring, "stopped"
+	if moved, err := b.s.EndRestore(context.Background(), ns, &mine, SessionRestored, ""); !moved || err != nil {
+		t.Fatalf("end %v %v", moved, err)
+	}
+}
+
+// A completed restored session is done: no driver touches it.
+func TestDriveCompletedSessionIsLeftAlone(t *testing.T) {
+	const ns = "sr-new"
+	b, d, eng, pods := driverBed(t)
+	admitAll(t, b, ns, pods)
+	if out, detail, err := d.Drive(context.Background(), ns, b.rec); err != nil || out != OutcomeRestored {
+		t.Fatalf("restore: %s %q %v", out, detail, err)
+	}
+	b.advance(b.s.Config.RestoreWait + time.Hour)
+	out, detail, err := d.Drive(context.Background(), ns, b.rec)
+	if _, deletes := eng.counts(); err != nil || out != OutcomeElsewhere || deletes != 0 || eng.completed != 1 || eng.recorded != 1 {
+		t.Fatalf("%s %q %v; %d deleted, %d completed, %d recorded", out, detail, err, deletes, eng.completed, eng.recorded)
+	}
+}
+
+// The write that marks the session restored may fail: with its reply lost
+// (it landed), or not landed at all once. Either way the restore is
+// completed, never reported restored with its pods unserved.
+func TestDriveCompletesWhenTheRestoredWriteFails(t *testing.T) {
+	for _, landed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("landed=%v", landed), func(t *testing.T) {
+			const ns = "sr-new"
+			b, d, eng, pods := driverBed(t)
+			admitAll(t, b, ns, pods)
+			failed := false
+			b.kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				cm, _ := act.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+				if failed || cm == nil || cm.Data["state"] != SessionRestored {
+					return false, nil, nil
+				}
+				failed = true
+				if landed {
+					if err := b.kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), cm, cm.Namespace); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return true, nil, apierrors.NewServiceUnavailable("etcd")
+			})
+			out, detail, err := d.Drive(context.Background(), ns, b.rec)
+			s, _ := b.s.Get(context.Background(), ns)
+			if !failed || err != nil || out != OutcomeRestored || eng.completed != 1 || s.State != SessionRestored || s.CompletedAt.IsZero() {
+				t.Fatalf("failed %v: %s %q %v; completed %d, session %s completed %v", failed, out, detail, err, eng.completed, s.State, s.CompletedAt)
+			}
+		})
 	}
 }
 
@@ -1267,5 +1373,38 @@ func TestDriveChecksTheScaleOfEveryOwner(t *testing.T) {
 	out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
 	if restores, _ := eng.counts(); out != OutcomeCold || restores != 0 || !strings.Contains(detail, "frontend-6e9a9") {
 		t.Fatalf("%s %q %v; %d restores: a revision whose count differs from the capture's was not read", out, detail, err, restores)
+	}
+}
+
+// The write that records the completion may fail once (lost reply, or not
+// landed): the restore is still reported restored and recorded, and the
+// session is completed, so its bound never ends serving pods cold.
+func TestDriveCompletesWhenTheCompletedWriteFails(t *testing.T) {
+	for _, landed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("landed=%v", landed), func(t *testing.T) {
+			b, d, eng, pods := driverBed(t)
+			admitAll(t, b, "sr-new", pods)
+			failed := false
+			b.kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+				cm, _ := act.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+				if failed || cm == nil || cm.Data[completedKey] == "" {
+					return false, nil, nil
+				}
+				failed = true
+				if landed {
+					if err := b.kc.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), cm, cm.Namespace); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return true, nil, apierrors.NewTooManyRequests("throttled", 1)
+			})
+			out, detail, err := d.Drive(context.Background(), "sr-new", b.rec)
+			s, _ := b.s.Get(context.Background(), "sr-new")
+			cm, _ := b.kc.CoreV1().ConfigMaps(b.s.Namespace).Get(context.Background(), SessionName("sr-new"), metav1.GetOptions{})
+			t.Logf("%v", cm.Data)
+			if !failed || err != nil || out != OutcomeRestored || eng.recorded != 1 || s.CompletedAt.IsZero() {
+				t.Fatalf("failed %v: %s %q %v; recorded %d, completed %v", failed, out, detail, err, eng.recorded, s.CompletedAt)
+			}
+		})
 	}
 }

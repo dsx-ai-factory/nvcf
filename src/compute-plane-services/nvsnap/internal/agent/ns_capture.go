@@ -1286,34 +1286,58 @@ func (a *Agent) placeholderDeleted(ctx context.Context, pod *corev1.Pod, why str
 }
 
 // considerPlaceholder acts on pod, a placeholder of a namespace's restore
-// session: deleted when the session went cold (its replacement starts
-// cold), and the namespace's restore driven from here while the session
-// is pending or restoring. Every placeholder's agent drives, whatever its
+// session: deleted when its session went cold or is not the namespace's
+// session (its replacement starts cold), and the namespace's restore
+// driven from here while the session is pending, restoring, or restored
+// and not yet completed. Every placeholder's agent drives, whatever its
 // slot: a slot whose placeholder never comes (unschedulable) or an agent
 // that restarted mid-restore leaves the others to decide, within the
-// session's bounds (nscapture.Sessions.ExpiredWhy).
+// session's bounds (nscapture.Sessions.ExpiredWhy). A placeholder marked
+// restored is acted on only for its own session (nscapture.OfSession):
+// deleted when that session ended cold, and driven while it is restored
+// and not completed (a driver that stopped between the marks and the
+// completion); one of any other session is left serving.
 func (n *nsCapture) considerPlaceholder(ctx context.Context, pod *corev1.Pod) {
 	key := pod.Annotations[nscapture.SessionAnnotation]
-	if key == "" || pod.Annotations[webhook.CRIURestoredAnnotation] != "" {
+	if key == "" {
 		return
 	}
 	sess, err := n.sessions.Get(ctx, pod.Namespace)
 	if err != nil {
 		return
 	}
-	if sess != nil && sess.Record == key && sess.State == nscapture.SessionCold {
-		n.resolveColdVerify(ctx, key, pod.Namespace, n.a.log.WithFields(logrus.Fields{"namespace": pod.Namespace, "record": key}))
-	}
-	if sess == nil || sess.Record != key || sess.State == nscapture.SessionCold {
-		n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Why: "a placeholder of record " + key + " was found with no restore session for it"}, logrus.NewEntry(n.a.log))
-		if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
-			n.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": key}).
-				Info("namespace restore: the session is cold; deleting the placeholder, whose replacement starts cold")
+	log := n.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": key})
+	ours := sess != nil && nscapture.OfSession(pod, key, nscapture.SessionID(sess))
+	uncompleted := ours && sess.State == nscapture.SessionRestored && sess.CompletedAt.IsZero()
+	if pod.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		if ours && sess.State == nscapture.SessionCold {
+			n.resolveColdVerify(ctx, key, pod.Namespace, log)
+			n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Session: nscapture.SessionID(sess)}, logrus.NewEntry(n.a.log))
+			if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
+				log.Info("namespace restore: the session of this restored pod ended cold before it was completed; deleting it, its replacement starts cold")
+			}
+			return
 		}
-		return
-	}
-	if sess.State != nscapture.SessionPending && sess.State != nscapture.SessionRestoring {
-		return
+		if !uncompleted {
+			return
+		}
+	} else {
+		if sess != nil && sess.Record == key && sess.State == nscapture.SessionCold {
+			n.resolveColdVerify(ctx, key, pod.Namespace, log)
+		}
+		if !ours || sess.State == nscapture.SessionCold {
+			// Recorded only on the placeholder's own session, never on
+			// one opened since (Deletion.Session).
+			n.membersDeleted(ctx, pod.Namespace, nscapture.Deletion{Record: key, Session: pod.Annotations[nscapture.SessionIDAnnotation],
+				Why: "a placeholder of record " + key + " was found with no restore session for it"}, logrus.NewEntry(n.a.log))
+			if err := n.a.deletePodRetrying(context.WithoutCancel(ctx), pod.Namespace, pod.Name, pod.UID); err == nil {
+				log.Info("namespace restore: the session is cold, or not this placeholder's; deleting the placeholder, whose replacement starts cold")
+			}
+			return
+		}
+		if sess.State != nscapture.SessionPending && sess.State != nscapture.SessionRestoring && !uncompleted {
+			return
+		}
 	}
 	// Driven from as soon as a placeholder is on this node, not once it
 	// runs: the driver watches every placeholder advance, ends a wait that
@@ -1682,10 +1706,9 @@ func coldVerifyFailed(d map[string]string, key string, sess *nscapture.Session) 
 type nsRestoreEngine struct {
 	n   *nsCapture
 	log *logrus.Entry
-	// later and finished are the last Restore's, for Complete: the
-	// registrations left for after it, and when it finished (the restored
-	// marks' time).
-	later    []pendingRegistration
+	// finished is when this engine's Restore finished, the restored
+	// marks' time; zero when another driver (or this agent before a
+	// restart) restored the session, and Complete uses its own time.
 	finished time.Time
 }
 
@@ -1694,14 +1717,10 @@ func (e *nsRestoreEngine) Running(p *corev1.Pod) bool {
 	return running
 }
 
-func (e *nsRestoreEngine) Restored(p *corev1.Pod) bool {
-	return p.Annotations[webhook.CRIURestoredAnnotation] != ""
-}
-
+// Delete deletes p bound to its UID, a restored one too: the driver
+// deletes only pods of a session that is not restored and completed
+// (nscapture.RestoreDriver.deleteOwned), where none may keep running.
 func (e *nsRestoreEngine) Delete(ctx context.Context, p *corev1.Pod) error {
-	if p.Annotations[webhook.CRIURestoredAnnotation] != "" {
-		return nil
-	}
 	return e.n.a.deletePodRetrying(ctx, p.Namespace, p.Name, p.UID)
 }
 
@@ -1717,24 +1736,27 @@ func nsRestoreRequest(rec nscapture.Record, ph []*corev1.Pod) GroupRestoreReques
 	return req
 }
 
-// beforeRestore is what a namespace restore checks and prepares before it
-// runs: it only reads. moves and names are the Services a restore into
-// another namespace leads to the new one; later, the registrations
-// written once the restore succeeded (Complete).
-func (e *nsRestoreEngine) beforeRestore(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) (moves string, names []serviceName, later []pendingRegistration, err error) {
+// beforeRestore is what a namespace restore checks before it runs. moves
+// and names are the Services a restore into another namespace leads to
+// the new one. The registrations written once the restore succeeded
+// (Complete, which prepares them again) are checked here: a restore whose
+// registrations cannot be written is refused before it runs. Its only
+// writes are the instance-ID claims (claimInstanceID), each owned by its
+// placeholder and idempotent.
+func (e *nsRestoreEngine) beforeRestore(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) (moves string, names []serviceName, err error) {
 	a, c := e.n.a, e.n.c
 	// Every placeholder's restore is its own to ask for (restore_trust.go).
 	for _, p := range ph {
 		why, err := c.restoreRefusal(ctx, p)
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, err
 		}
 		if why != "" {
-			return "", nil, nil, fmt.Errorf("placeholder %s: %s", p.Name, why)
+			return "", nil, fmt.Errorf("placeholder %s: %s", p.Name, why)
 		}
 	}
 	if why := c.groupDriverMismatch(ctx, rec.Key, ph); why != "" {
-		return "", nil, nil, fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
+		return "", nil, fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
 	}
 	// Into another namespace, the captured namespace's Services lead to
 	// the new namespace's (restore_services.go), or the restore is
@@ -1744,22 +1766,22 @@ func (e *nsRestoreEngine) beforeRestore(ctx context.Context, rec nscapture.Recor
 		// Service in the cluster (movesCrossTargets).
 		svcs, err := a.kubeClient.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("list the cluster's Services: %w", err)
+			return "", nil, fmt.Errorf("list the cluster's Services: %w", err)
 		}
 		slices, err := a.kubeClient.DiscoveryV1().EndpointSlices(to).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("list the EndpointSlices of %s: %w", to, err)
+			return "", nil, fmt.Errorf("list the EndpointSlices of %s: %w", to, err)
 		}
 		pods, err := a.kubeClient.CoreV1().Pods(to).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("list the pods of %s: %w", to, err)
+			return "", nil, fmt.Errorf("list the pods of %s: %w", to, err)
 		}
 		own := map[string]bool{}
 		for _, p := range ph {
 			own[p.Name] = true
 		}
 		if moves, names, err = crossNamespaceServices(rec.Namespace, to, rec.Services, svcs.Items, slices.Items, pods.Items, own); err != nil {
-			return "", nil, nil, err
+			return "", nil, err
 		}
 	}
 	// Checked before the restore, written after it, as a v1 group
@@ -1767,11 +1789,20 @@ func (e *nsRestoreEngine) beforeRestore(ctx context.Context, rec nscapture.Recor
 	// Kubernetes is routed to only once its registration names its
 	// placeholder and its engine is restored. One that cannot be, the
 	// namespace starts cold rather than restore unreachable.
-	later, err = a.writeNamespaceRegistrations(ctx, rec, ph)
-	if err != nil {
-		return "", nil, nil, fmt.Errorf("registrations: %w", err)
+	if _, err := a.writeNamespaceRegistrations(ctx, rec, ph); err != nil {
+		return "", nil, fmt.Errorf("registrations: %w", err)
 	}
-	return moves, names, later, nil
+	return moves, names, nil
+}
+
+// callDeadlineTransient marks err transient (nscapture.ErrTransient) when
+// it is a deadline of one call (registrationAttemptTimeout), not of ctx,
+// the caller's own: that call may pass when made again.
+func callDeadlineTransient(ctx context.Context, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return fmt.Errorf("%w: %w", nscapture.ErrTransient, err)
+	}
+	return err
 }
 
 // restoreCheckRetry bounds the retries of a namespace restore's checks
@@ -1791,10 +1822,10 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	// and the driver tries the restore again within the session's wait.
 	var moves string
 	var names []serviceName
-	var later []pendingRegistration
 	var err error
 	if rerr := retryUntil(ctx, restoreCheckRetry.first, restoreCheckRetry.most, restoreCheckRetry.total, func() (bool, error) {
-		moves, names, later, err = e.beforeRestore(ctx, rec, ph)
+		moves, names, err = e.beforeRestore(ctx, rec, ph)
+		err = callDeadlineTransient(ctx, err)
 		if nscapture.TransientAPIError(err) {
 			e.log.WithError(err).Info("namespace restore: a check before the restore failed; trying again")
 			return false, err
@@ -1822,7 +1853,7 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 		e.log.WithError(err).Warn("namespace restore: the restore failed")
 		return &restoreRan{msg: err.Error()}
 	}
-	e.later, e.finished = later, time.Now()
+	e.finished = time.Now()
 	return nil
 }
 
@@ -1853,7 +1884,17 @@ func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph
 	if err := still(); err != nil {
 		return err
 	}
-	if err := a.writeRestoredRegistrations(ctx, e.later); err != nil {
+	// Prepared again from the record and the pods: Complete is the
+	// session's, run by whichever driver finds it restored, and writes the
+	// same registrations each time.
+	later, err := a.writeNamespaceRegistrations(ctx, rec, ph)
+	if err != nil {
+		return fmt.Errorf("registrations: %w", err)
+	}
+	if err := still(); err != nil {
+		return err
+	}
+	if err := a.writeRestoredRegistrations(ctx, later); err != nil {
 		return fmt.Errorf("registrations: %w", err)
 	}
 	finished := e.finished
@@ -1905,14 +1946,8 @@ func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string
 		if lost = !stillOwns(); lost {
 			return false
 		}
-		// Recorded by whichever driver marked the session, and by the
-		// restoring one too: once per restore. A history entry is the
-		// restoring driver's, which knows how long it took.
 		changed := recordRestored(d, id, pods)
-		if took > 0 && !restoreHistoryHas(d, uid) {
-			changed = recordRestoreHistory(d, id, now, took, uid) || changed
-		}
-		return changed
+		return recordRestoreHistory(d, id, now, took, uid) || changed
 	})
 	if lost {
 		e.log.WithField("record", key).Warn("namespace restore: a newer attempt has the namespace; this restore's pods are not recorded")

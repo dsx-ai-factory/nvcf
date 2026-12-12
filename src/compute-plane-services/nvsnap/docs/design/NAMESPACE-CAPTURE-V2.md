@@ -588,9 +588,13 @@ cannot serve again.
      attempt moves a restored session on, so no stale attempt marks a pod
      or writes a registration. The restored condition, which lets the pod
      serve, is set only once the annotation landed; a mark that may pass
-     is tried again for up to a minute. A Complete that fails deletes the
-     attempt's pods, restored ones too, then ends the session cold
-     (`EndRestored`). An attempt whose session was ended cold while it
+     is tried again for up to a minute. A Complete that fails for a reason
+     that may not pass deletes the session's pods, restored ones too,
+     then ends the session cold (`EndRestored`); one that may pass (a 429,
+     a 5xx, its deadline of `RestoreWait`/2) leaves the session restored
+     for the next driver. `Complete`'s session reads are retried while
+     they fail for a reason that may pass: only a definite "not this
+     session's" stops it. An attempt whose session was ended cold while it
      restored (past its bound) deletes its own pods, restored ones too,
      by UID. The checks before the restore only read: one that fails for
      a reason that may pass (429, 5xx, a timeout, a reset connection) is
@@ -601,11 +605,27 @@ cannot serve again.
      `nvsnap.io/ns-session-id`) hold no slot of the current one: the
      driver and admission ignore them. A placeholder that cannot be
      prepared at admission ends only the session its slot was claimed in
-     (`FlipColdIn`). The restored pods are recorded by whichever driver
-     moves the session to `restored`: a driver that finds every
-     placeholder restored may mark it before the restoring one does; the
-     record write is idempotent and its history entry the restoring
-     driver's. A driver restores only within the session it started
+     (`FlipColdIn`). Only the restoring driver moves the session to
+     `restored`; a write of it that fails is read back and tried again a
+     few times, and a session that cannot be read is never reported
+     restored. `Complete` is the session's, not the attempt's: any driver
+     that finds the session `restored` without `completedAt` runs it (the
+     agent prepares the registrations again from the record and the
+     pods; each write is fenced on the session and bound to the pod's
+     UID, the same writes each time), then records `completedAt`
+     (`MarkCompleted`, compare-and-swap on the session and its
+     `restorer`, read back and retried when its reply is lost); the pods
+     are recorded by the driver that completed it. Every placeholder's
+     agent drives such a session, from a placeholder already marked
+     restored too. Past `RestoreWait` after its decision, one still not
+     completed is ended cold by any driver, and its pods, restored ones
+     too, are deleted; a completed one is never touched. Every session
+     state thus has an exit that does not need the attempt that entered
+     it, bounded in time. A placeholder of another session of the record
+     is deleted by its agent (by UID; the deletion is recorded only on its
+     own session); a restored pod of another session is left serving. A cold
+     session's pods, restored-marked ones too, are deleted by each driver
+     that reads it, so a delete that failed is tried again. A driver restores only within the session it started
      under: the agent reads the session before the record (a capture
      commits its record before it opens the session again), and a driver
      that finds the session opened again since stops; the next one reads

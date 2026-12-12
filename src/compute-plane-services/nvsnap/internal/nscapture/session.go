@@ -130,6 +130,10 @@ type Session struct {
 	// namespace since the session was reset (MembersDeleted); zero for
 	// never.
 	MembersDeletedAt time.Time
+	// CompletedAt is when a restored session's pods were made to serve
+	// (MarkCompleted); zero for not yet. A restored session without it
+	// past RestoreWait ends cold (ExpiredWhy).
+	CompletedAt time.Time
 	// Restorer names the driver that moved the session to restoring
 	// (BeginRestore); only it may move the session back (Replace).
 	Restorer string
@@ -165,6 +169,9 @@ func sessionFrom(cm *corev1.ConfigMap) (*Session, error) {
 	}
 	if t, err := time.Parse(time.RFC3339Nano, d[membersDeletedKey]); err == nil {
 		s.MembersDeletedAt = t
+	}
+	if t, err := time.Parse(time.RFC3339Nano, d[completedKey]); err == nil {
+		s.CompletedAt = t
 	}
 	for k, v := range d {
 		if !strings.HasPrefix(k, "claim.") {
@@ -247,6 +254,30 @@ func (s *Sessions) Reset(ctx context.Context, ns, record, claim string) error {
 	return err
 }
 
+// completedKey is the session key MarkCompleted writes.
+const completedKey = "completedAt"
+
+// MarkCompleted records on attempt done's restored session that its pods
+// serve, only while the session is still done's (owned). It reports
+// whether this call wrote it.
+func (s *Sessions) MarkCompleted(ctx context.Context, ns string, done *Session) (bool, error) {
+	moved := false
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		moved = false
+		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
+		if err != nil || !owned(cur, done, SessionRestored) || d[completedKey] != "" {
+			return false, nil
+		}
+		d[completedKey] = s.now().UTC().Format(time.RFC3339Nano)
+		moved = true
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return moved && err == nil, err
+}
+
 // membersDeletedKey is the session key MembersDeleted writes.
 const membersDeletedKey = "membersDeletedAt"
 
@@ -277,24 +308,6 @@ type Deletion struct {
 // restored alone is no restore; pending, it would hold that pod for
 // RestoreWait before starting it cold); the namespace's next capture
 // resets it.
-// MembersDeletedOwned is MembersDeleted for the attempt mine, in state:
-// written by compare-and-swap only while the session is still mine's
-// (owned), never on a newer attempt's session, and never creating one.
-func (s *Sessions) MembersDeletedOwned(ctx context.Context, ns string, mine *Session, state string) error {
-	at := s.now().UTC().Format(time.RFC3339Nano)
-	err := s.update(ctx, ns, func(m map[string]string) (bool, error) {
-		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: m})
-		if err != nil || !owned(cur, mine, state) || m[membersDeletedKey] != "" {
-			return false, nil
-		}
-		m[membersDeletedKey] = at
-		return true, nil
-	})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	return err
-}
 
 func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) error {
 	at := s.now().UTC().Format(time.RFC3339Nano)
@@ -325,6 +338,25 @@ func (s *Sessions) MembersDeleted(ctx context.Context, ns string, d Deletion) er
 			return err
 		}
 	}
+}
+
+// MembersDeletedOwned is MembersDeleted for the attempt mine, in state:
+// written by compare-and-swap only while the session is still mine's
+// (owned), never on a newer attempt's session, and never creating one.
+func (s *Sessions) MembersDeletedOwned(ctx context.Context, ns string, mine *Session, state string) error {
+	at := s.now().UTC().Format(time.RFC3339Nano)
+	err := s.update(ctx, ns, func(m map[string]string) (bool, error) {
+		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: m})
+		if err != nil || !owned(cur, mine, state) || m[membersDeletedKey] != "" {
+			return false, nil
+		}
+		m[membersDeletedKey] = at
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // claimKey is the session key naming the record claim it was opened for.
@@ -406,20 +438,21 @@ func (s *Sessions) FlipColdFrom(ctx context.Context, ns, from, why string) (bool
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
-	return flipped, err
+	return flipped && err == nil, err
 }
 
 // FlipColdSeen ends namespace ns's session as cold with why, only while,
 // as it is at the write, it is still the session seen was read from (the
 // same record, claim and creation: not reset since) in seen's state,
-// pending or restoring: a decision taken on seen does not end a session
+// pending or restoring, or, with expired, restored and never completed
+// (CompletedAt): a decision taken on seen does not end a session
 // reset for another record or claim, or moved on, since. With expired,
 // the session must also still be past its wait (ExpiredWhy) as written:
 // progress its driver recorded since keeps it, while RestoreLimit, counted
 // from its creation, still ends it. It reports whether this call flipped
 // it.
 func (s *Sessions) FlipColdSeen(ctx context.Context, ns string, seen *Session, why string, expired bool) (bool, error) {
-	if seen == nil || (seen.State != SessionPending && seen.State != SessionRestoring) {
+	if seen == nil || (seen.State != SessionPending && seen.State != SessionRestoring && (seen.State != SessionRestored || !expired)) {
 		return false, nil
 	}
 	flipped := false
@@ -439,7 +472,7 @@ func (s *Sessions) FlipColdSeen(ctx context.Context, ns string, seen *Session, w
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
-	return flipped, err
+	return flipped && err == nil, err
 }
 
 // sameSession reports whether cur is the session seen was read from: the
@@ -547,7 +580,7 @@ func (s *Sessions) EndRestore(ctx context.Context, ns string, mine *Session, to,
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
-	return moved, err
+	return moved && err == nil, err
 }
 
 // EndRestored ends attempt done's restored session cold with why, only
@@ -568,7 +601,7 @@ func (s *Sessions) EndRestored(ctx context.Context, ns string, done *Session, wh
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
-	return moved, err
+	return moved && err == nil, err
 }
 
 // FlipColdIn ends namespace ns's pending session cold with why, only while
@@ -588,7 +621,7 @@ func (s *Sessions) FlipColdIn(ctx context.Context, ns, id, why string) (bool, er
 	if apierrors.IsNotFound(err) {
 		return false, nil
 	}
-	return flipped, err
+	return flipped && err == nil, err
 }
 
 // Mark moves namespace ns's session from one state to another; false when
@@ -611,7 +644,7 @@ func (s *Sessions) mark(ctx context.Context, ns, from, to string, also func(d ma
 		moved = true
 		return true, nil
 	})
-	return moved, err
+	return moved && err == nil, err
 }
 
 // Session keys of a restore's driver and its replacements.
@@ -647,7 +680,7 @@ func (s *Sessions) BeginRestore(ctx context.Context, ns string, seen *Session, r
 		moved = true
 		return true, nil
 	})
-	return moved, err
+	return moved && err == nil, err
 }
 
 // Replace moves namespace ns's restoring session for record back to
@@ -999,8 +1032,19 @@ func (s *Sessions) Expired(sess *Session) bool {
 // it advances. Restoring: the restore started more than RestoreTimeout
 // and RestoreWait ago, so its driver stopped (an agent restart): no
 // restore runs that long.
+// Restored, not completed: decided more than RestoreWait ago, and no
+// driver made its pods serve.
 func (s *Sessions) ExpiredWhy(sess *Session) string {
 	now := s.now()
+	if sess.State == SessionRestored {
+		if !sess.CompletedAt.IsZero() || sess.DecidedAt.IsZero() {
+			return ""
+		}
+		if since := now.Sub(sess.DecidedAt); since > s.Config.RestoreWait {
+			return fmt.Sprintf("restored %s ago, and its pods were never made to serve (past %s): no driver completed it", since.Round(time.Second), s.Config.RestoreWait)
+		}
+		return ""
+	}
 	if sess.State == SessionRestoring {
 		bound := s.Config.RestoreTimeout + s.Config.RestoreWait
 		started := sess.DecidedAt

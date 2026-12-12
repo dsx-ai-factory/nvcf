@@ -144,19 +144,6 @@ func TestEndNamespaceRestoreLeavesANewerSessionAlone(t *testing.T) {
 	}
 }
 
-// A restore's history entry is found by its leader, so the restore is
-// counted once when both drivers record it.
-func TestRestoreHistoryHas(t *testing.T) {
-	d := map[string]string{"checkpoint.0": "ck"}
-	if restoreHistoryHas(d, "uid-a") {
-		t.Fatal("empty history has an entry")
-	}
-	recordRestoreHistory(d, "ck", time.Now(), time.Minute, "uid-a")
-	if !restoreHistoryHas(d, "uid-a") || restoreHistoryHas(d, "uid-b") || restoreHistoryHas(d, "") {
-		t.Fatalf("history %q", d[groupRestoresKey])
-	}
-}
-
 // A group restore whose second rank cannot be marked deletes every rank
 // of the attempt, the one already marked included: a marked rank left
 // running beside cold replacements would serve a restored engine with no

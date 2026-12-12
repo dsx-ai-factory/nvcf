@@ -432,9 +432,12 @@ func TestColdVerifyFailsTheCapture(t *testing.T) {
 // only slot 0's: with slot 0 never admitted (or never scheduled), slot 1's
 // agent drives, and the session records what it waits on. A session left
 // `restoring` (an agent restart mid-restore) is driven again too, so it
-// ends within its bound instead of leaving placeholders idle.
+// ends within its bound instead of leaving placeholders idle, and so is
+// one left restored and never completed, from a placeholder already
+// marked restored (a driver that stopped between the marks and the
+// completion).
 func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
-	for _, state := range []string{nscapture.SessionPending, nscapture.SessionRestoring} {
+	for _, state := range []string{nscapture.SessionPending, nscapture.SessionRestoring, nscapture.SessionRestored} {
 		t.Run(state, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -468,10 +471,27 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 				later := time.Now().Add(n.cfg.RestoreTimeout + n.cfg.RestoreWait + time.Hour)
 				n.sessions.Now = func() time.Time { return later }
 			}
+			if state == nscapture.SessionRestored {
+				sess, _ := n.sessions.Get(ctx, ns)
+				if moved, err := n.sessions.BeginRestore(ctx, ns, sess, "stopped"); !moved || err != nil {
+					t.Fatalf("begin %v %v", moved, err)
+				}
+				mine := *sess
+				mine.State, mine.Restorer = nscapture.SessionRestoring, "stopped"
+				if moved, err := n.sessions.EndRestore(ctx, ns, &mine, nscapture.SessionRestored, ""); !moved || err != nil {
+					t.Fatalf("end %v %v", moved, err)
+				}
+				later := time.Now().Add(n.cfg.RestoreWait + time.Hour)
+				n.sessions.Now = func() time.Time { return later }
+			}
+			opened, _ := n.sessions.Get(ctx, ns)
 			ph := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w-1", Namespace: ns, UID: "u-w-1",
 				Annotations: map[string]string{nscapture.SessionAnnotation: key, nscapture.SlotAnnotation: "1",
-					webhook.CRIURestoreAnnotation: "ck-1"}},
+					webhook.CRIURestoreAnnotation: "ck-1", nscapture.SessionIDAnnotation: nscapture.SessionID(opened)}},
 				Spec: corev1.PodSpec{NodeName: "node-1"}}
+			if state == nscapture.SessionRestored {
+				ph.Annotations[webhook.CRIURestoredAnnotation] = "ck-1"
+			}
 			if _, err := kc.CoreV1().Pods(ns).Create(ctx, ph, metav1.CreateOptions{}); err != nil {
 				t.Fatal(err)
 			}
@@ -486,7 +506,7 @@ func TestNamespaceRestoreDrivenFromAnySlot(t *testing.T) {
 					t.Fatal(err)
 				}
 				if (state == nscapture.SessionPending && !sess.ProgressAt.IsZero()) ||
-					(state == nscapture.SessionRestoring && sess.State == nscapture.SessionCold) {
+					(state != nscapture.SessionPending && sess.State == nscapture.SessionCold) {
 					break
 				}
 				if time.Now().After(deadline) {
