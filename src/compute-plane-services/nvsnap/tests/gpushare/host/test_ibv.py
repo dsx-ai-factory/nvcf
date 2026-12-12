@@ -914,15 +914,69 @@ static void *reader(void *a)
 /* libnvsnap_gpushare's hook, as the probe's own: which verbs files it
  * holds a reference to now. */
 static int kept_fd[64];
+/* keepomu: calls counted; under_omu, those made with omu held (the hook
+ * waits for libnvsnap_gpushare's keeper and may log). ko_block: the first
+ * handover after it is set blocks on a full stderr pipe, as a keeper start
+ * logging would, until ko_watch has seen whether omu is free meanwhile. */
+static int ko_calls, ko_under, ko_block, ko_in, ko_free, ko_stop, ko_pipe = -1;
 __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int open)
 {
     if (fd >= 0 && fd < 64) kept_fd[fd] = open;
+    __atomic_add_fetch(&ko_calls, 1, __ATOMIC_SEQ_CST);
+    if (pthread_mutex_trylock(&omu)) __atomic_add_fetch(&ko_under, 1, __ATOMIC_SEQ_CST);
+    else pthread_mutex_unlock(&omu);
+    if (open && __atomic_exchange_n(&ko_block, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&ko_in, 1, __ATOMIC_SEQ_CST);
+        if (write(2, "keeper start: blocked on a full stderr\n", 39) < 0) {}
+        __atomic_store_n(&ko_in, 2, __ATOMIC_SEQ_CST);
+    }
+}
+static void *ko_watch(void *x)
+{
+    for (int i = 0; i < 10000 && __atomic_load_n(&ko_in, __ATOMIC_SEQ_CST) != 1; i++) usleep(1000);
+    for (int i = 0; i < 3000 && __atomic_load_n(&ko_in, __ATOMIC_SEQ_CST) == 1; i++) {
+        if (!pthread_mutex_trylock(&omu)) { pthread_mutex_unlock(&omu); ko_free = 1; break; }
+        usleep(1000);
+    }
+    char b[4096];
+    fcntl(ko_pipe, F_SETFL, O_NONBLOCK);
+    while (!__atomic_load_n(&ko_stop, __ATOMIC_SEQ_CST)) if (read(ko_pipe, b, sizeof(b)) <= 0) usleep(1000);
+    return x;
 }
 
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
     pthread_t t, t2;
+    if (!strcmp(c, "keepomu")) {
+        /* Invariant 12: the release and the restore hand verbs files over
+         * to libnvsnap_gpushare (which waits for its keeper, and may start
+         * one and log) only with omu released. The first handover of the
+         * restore blocks on a full stderr pipe: omu must be free then. */
+        up(1);
+        int p[2];
+        char z[4096] = { 0 };
+        if (pipe(p)) return 3;
+        fcntl(p[1], F_SETFL, O_NONBLOCK);
+        while (write(p[1], z, sizeof(z)) > 0) {}
+        fcntl(p[1], F_SETFL, 0);
+        int olderr = dup(2);
+        ko_pipe = p[0];
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        __atomic_store_n(&ko_calls, 0, __ATOMIC_SEQ_CST);
+        int sus_under = __atomic_exchange_n(&ko_under, 0, __ATOMIC_SEQ_CST);
+        dup2(p[1], 2);
+        __atomic_store_n(&ko_block, 1, __ATOMIC_SEQ_CST);
+        pthread_create(&t, NULL, ko_watch, NULL);
+        int r = nvsnap_ibv_restore(rep, sizeof(rep));
+        __atomic_store_n(&ko_stop, 1, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+        dup2(olderr, 2);
+        printf("restore=%d suspend_under_omu=%d restore_calls=%d restore_under_omu=%d blocked=%d "
+               "omu_free_while_blocked=%d\n", r, sus_under, ko_calls, ko_under, ko_in == 2, ko_free);
+        return 0;
+    }
     if (!strcmp(c, "closefail")) {
         /* Review of #4181: a close that fails leaves the device's files
          * open, so their references are kept (handed over again). */
@@ -2090,6 +2144,19 @@ class Ibv(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_handover_never_runs_under_omu(self):
+        # Invariant 12 (review of #4189): the release and the restore hand
+        # verbs files to libnvsnap_gpushare (its keeper: a bounded wait,
+        # a start, a log line) only after omu is released. The restore's
+        # first handover blocks on a full stderr pipe; omu is free then.
+        out = self.probe("keepomu")
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertEqual(out["suspend_under_omu"], "0", self.probe_stdout)
+        self.assertNotEqual(out["restore_calls"], "0", self.probe_stdout)
+        self.assertEqual(out["restore_under_omu"], "0", self.probe_stdout)
+        self.assertEqual(out["blocked"], "1", self.probe_stdout)
+        self.assertEqual(out["omu_free_while_blocked"], "1", self.probe_stdout)
 
     def test_close_that_fails_keeps_the_references_of_the_open_files(self):
         # Review of #4181 (P3): the verbs files stay open when the close

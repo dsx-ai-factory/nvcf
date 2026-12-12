@@ -818,7 +818,16 @@ rollback.
   [CRIU-CAPTURE-FALLBACK.md](CRIU-CAPTURE-FALLBACK.md#28-gpu-drivers-criu-cannot-serve-on)).
 - Exported fds the app keeps: each export's fd is first handed to a keeper
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
-  or reuse. With the app frozen after `release`, `void` points every fd the
+  or reuse. Nothing of the keeper's is ever in the app's fd table: its
+  first act is `close_range(0, ~0, CLOSE_RANGE_UNSHARE)` (or
+  `unshare(CLONE_FILES)` and closing every fd), it opens a pidfd of the
+  process there, and it takes its own copy of each fd with `pidfd_getfd`.
+  App threads ask it in memory (a mutex and condition variables) and wait
+  at most 2 s; the number they hand over is one the shim has not returned
+  to the app yet (an export's fd inside `cuMemExportToShareableHandle`, a
+  verbs file inside `ibv_open_device`, or during `load` with the verbs
+  gate closed). `libnvsnap_ibv` hands its files over only with its object
+  lock released (invariant 12). With the app frozen after `release`, `void` points every fd the
   app kept that `kcmp(KCMP_FILE)` proves is the same open file as a keeper
   reference at `/dev/null` (numbers stay valid), so CRIU can dump it; the
   keeper then exits. `whose`, the exporter's own lookup and
@@ -840,20 +849,17 @@ rollback.
   workload, so the capture fails and falls back. Fds received from another
   process and kept are not covered.
 - The keeper's state, logged at each change: `none` (none yet, or `void`
-  dropped it), `up`, `down` or `broken`. Any failure to start it (no
-  thread, no `close_range` or `unshare`, or no answer within 2 s) is
-  `down`: exports are kept as dups in the app's table. A dup there proves
-  nothing (the app can close and reuse its number), so once one export is
-  kept that way, `quiesce`, the `void 0` probe and `void` refuse
-  (`err keeper down ...`) and the capture falls back. A keeper that
-  started late finds its start given up, or sockets that are not the ones
-  made (checked by inode), and exits writing nothing. `broken`: the keeper
-  died, lost a socket, failed a handoff or a `drop`, its thread id has
-  another start time, it does not answer a ping within 500 ms, or a `down`
-  dup failed. `quiesce` and `void` check the keeper first and refuse while
-  it is `broken` (`err keeper ...`), so nothing is released; it stays
-  `broken` until the process restarts (a fork child starts at `none`).
-  `void` skips the shim's own sockets by inode, never by number.
+  dropped it), `up` or `broken`. Any failure to start it (no thread, no
+  `close_range` or `unshare`, no `pidfd_open` or `pidfd_getfd`, or not up
+  within 2 s) is `broken`: no reference is kept in the app's table instead
+  (a dup there proves nothing: the app can close and reuse its number). A
+  keeper that started late finds its start given up and exits. `broken`
+  also: the keeper failed a handoff or a drop, or did not answer within
+  2 s, its thread id has another start time, or it does not answer a ping
+  within 500 ms. `quiesce`, the `void 0` probe and `void` check the keeper
+  first and refuse while it is `broken` (`err keeper broken ...`), so
+  nothing is released and the capture falls back; it stays `broken` until
+  the process restarts (a fork child starts at `none`).
 - The library's own threads are told by thread id, never by name (an app
   thread may carry the same name). `tids` lists them as
   `role:tid:start time`: the control thread, the keeper and a running

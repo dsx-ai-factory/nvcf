@@ -86,11 +86,35 @@ PROBE = r"""
 #define GPUSHARE_KEEPER_DROP_HOOK() do { if (getenv("SLOW_DROP")) sleep(3); } while (0)
 /* A keeper that has its own table and its sockets checked, then is 3 s
  * late to tell its creator. */
-/* recycle: an app thread closes the keeper's sockets' numbers in the app's
- * table and connects to another process there, while the keeper starts. */
-static void (*started_hook)(int kh);
-#define GPUSHARE_KEEPER_STARTED_HOOK() do { if (getenv("LATE_KEEPER")) sleep(3); if (started_hook) started_hook(kh); } while (0)
+/* recycle: an app thread closes numbers in the app's table and connects to
+ * another process there, while the keeper starts. */
+static void (*started_hook)(void);
+#define GPUSHARE_KEEPER_STARTED_HOOK() do { if (getenv("LATE_KEEPER")) sleep(3); if (started_hook) started_hook(); } while (0)
+/* swaptake: an app thread puts another file on the number the keeper just
+ * copied, before its kcmp check (a thread closing a number it does not own);
+ * the keeper (own table) waits for it. */
+static volatile int take_armed, take_num = -1, take_done;
+#define GPUSHARE_KEEPER_TAKE_HOOK(num) do { if (__atomic_exchange_n(&take_armed, 0, __ATOMIC_SEQ_CST)) { \
+        __atomic_store_n(&take_num, (num), __ATOMIC_SEQ_CST); \
+        for (int i_ = 0; i_ < 1000 && !__atomic_load_n(&take_done, __ATOMIC_SEQ_CST); i_++) usleep(1000); } } while (0)
+/* Review of #4189 (pass 18): an app thread acts at the instant the library
+ * reads a socket cookie (SO_COOKIE, 57) of a number in the app's table:
+ * ckrace puts its own socket on that number (between a check and a send);
+ * ckmade does it to the first one (between socketpair and the cookie
+ * read). A library with nothing of the keeper's in the app's table reads
+ * none: the hooks never fire, and nothing reaches the app's socket. */
+#include <sys/socket.h>
+static volatile int race_armed, race_with = -1, made_armed, made_with = -1, made_fd = -1;
+static int race_getsockopt(int fd, int lv, int on, void *v, socklen_t *l)
+{
+    if (made_armed && lv == SOL_SOCKET && on == 57) { made_armed = 0; made_fd = fd; dup2(made_with, fd); }
+    int r = getsockopt(fd, lv, on, v, l);
+    if (race_armed && lv == SOL_SOCKET && on == 57) { race_armed = 0; dup2(race_with, fd); }
+    return r;
+}
+#define getsockopt race_getsockopt
 #include "gpushare.c"
+#undef getsockopt
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/ptrace.h>
@@ -127,7 +151,7 @@ static int shim_dup(int fd)
         if (i != fd && fcntl(i, F_GETFD) >= 0 && syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, fd, i) == 0) return i;
     return -1;
 }
-static void set_last_id(unsigned long long id) { pthread_mutex_lock(&mu); exps[n_exps - 1].id = id; pthread_mutex_unlock(&mu); }
+static void set_last_id(unsigned long long id) { pthread_mutex_lock(&mu); if (n_exps) exps[n_exps - 1].id = id; pthread_mutex_unlock(&mu); }
 
 static int threads_named(const char *comm)
 {
@@ -156,6 +180,22 @@ static int keeper_tid(void)
     }
     if (d) closedir(d);
     return t;
+}
+
+/* Syscalls a and b fail with EPERM from now on, in every thread (as a
+ * seccomp profile without them). */
+static int deny_two(int a, int b)
+{
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)a, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)b, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = { 5, f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
 }
 
 /* kcmp fails with EPERM from now on, in every thread (as a seccomp
@@ -378,20 +418,34 @@ static int app_hi(int s, int rp, char *cnt, size_t n)
     snprintf(cnt, n, "%d_%d", fds, msgs);
     return ok;
 }
-static volatile int rc_go, rc_done, rc_fd = -1, rc_want = -1;
-/* The keeper's hook: an app thread recycles H's number; wait for it. */
-static void rc_hook(int kh)
+static void *swap_main(void *x)
 {
-    rc_want = kh - 1;  /* H's app end: the number just below the keeper's */
+    for (int i = 0; i < 5000 && __atomic_load_n(&take_num, __ATOMIC_SEQ_CST) < 0; i++) usleep(1000);
+    int n = __atomic_load_n(&take_num, __ATOMIC_SEQ_CST);
+    if (n >= 0 && dup2(*(int *)x, n) == n) __atomic_store_n(&take_done, 1, __ATOMIC_SEQ_CST);
+    return x;
+}
+static volatile int rc_go, rc_done, rc_fd = -1, rc_want = -1;
+/* The highest number open now, plus one. */
+static int above_all(void)
+{
+    int hi = 0;
+    for (int i = 0; i < 1024; i++) if (fcntl(i, F_GETFD) >= 0) hi = i;
+    return hi + 1;
+}
+/* The keeper's hook: an app thread recycles every number above the
+ * export's; wait for it. */
+static void rc_hook(void)
+{
     __atomic_store_n(&rc_go, 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < 5000 && !__atomic_load_n(&rc_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
 }
 static void *rc_main(void *x)
 {
     while (!__atomic_load_n(&rc_go, __ATOMIC_SEQ_CST)) usleep(1000);
-    /* H's and C's ends (four numbers from H's app end) closed, then a
-     * connection to the server takes the lowest: H's app end. */
-    syscall(SYS_close_range, (unsigned)rc_want, (unsigned)rc_want + 3, 0);
+    /* Every number above those open before the export closed (where a
+     * library would keep its own fds), then a connection to the server. */
+    syscall(SYS_close_range, (unsigned)rc_want, ~0U, 0);
     rc_fd = srv_connect("gs-recycle");
     __atomic_store_n(&rc_done, 1, __ATOMIC_SEQ_CST);
     return x;
@@ -655,6 +709,9 @@ int main(int argc, char **argv)
         int rp, l = srv_up("gs-recycle", &rp), s = -1;
         if (l < 0) return 3;
         pthread_t t;
+        /* Above every number open now (the server's, the pipe's; a hole
+         * below may be where the export lands). */
+        rc_want = above_all();
         if (!strcmp(c, "recycle")) {
             if (pthread_create(&t, NULL, rc_main, NULL)) return 3;
             started_hook = rc_hook;
@@ -662,15 +719,12 @@ int main(int argc, char **argv)
             pthread_join(t, NULL);
             started_hook = NULL;
             s = rc_fd;
-            if (a < 0 || s < 0 || s != rc_want) return 3;
+            if (a < 0 || s < 0) return 3;
         } else {
             int a = exp_fd(7);
-            if (a < 0 || kh_s < 0 || strcmp(kst(), "up")) return 3;
-            int n = kh_s;
-            close(n);
+            if (a < 0 || strcmp(kst(), "up")) return 3;
+            syscall(SYS_close_range, (unsigned)rc_want, ~0U, 0);
             if ((s = srv_connect("gs-recycle")) < 0) return 3;
-            if (s != n && (dup2(s, n) != n || close(s))) return 3;
-            s = n;
             if (exp_fd(7) < 0) return 3;
         }
         close(l);
@@ -715,12 +769,11 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "sockreuse")) {
-        /* Pass 16: the app closes H's number and a copy of its export takes
-         * it. A "void" that succeeds leaves no copy of the export open. */
+        /* Pass 16: a copy of the export at a new number (where a library's
+         * own fds would be). A "void" that succeeds leaves none open. */
         int a = exp_fd(7);
-        if (a < 0 || kh_s < 0) return 3;
-        int n = kh_s;
-        close(n);
+        if (a < 0) return 3;
+        int n = above_all();
         if (dup2(a, n) != n) return 3;
         void_now(rep, sizeof(rep)); sp(rep);
         printf("void=%s live=%d\n", rep, !is(a, "/dev/null") + !is(n, "/dev/null"));
@@ -793,14 +846,17 @@ int main(int argc, char **argv)
         printf("a=%d n_exps=%d kstate=%s probe=%s quiesce=%s\n", a, n_exps, kst(), rep, r2);
         return 0;
     }
-    if (!strcmp(c, "closekc") || !strcmp(c, "closekh")) {
-        /* The app closes a number it does not own (C's or H's end), as a
-         * close_range sweep would: the keeper is lost. */
+    if (!strcmp(c, "closerange")) {
+        /* The app closes every number above its export's, as a
+         * close_range sweep would: nothing of the keeper's is there. */
+        int n = above_all();
         int a = exp_fd(7);
         if (a < 0) return 3;
         set_last_id(101);
         printf("before=%s\n", kst());
-        close(c[6] == 'c' ? kc_s : kh_s);
+        /* every number from n up but the export's */
+        if (a > n) syscall(SYS_close_range, (unsigned)n, (unsigned)a - 1, 0);
+        syscall(SYS_close_range, (unsigned)(a >= n ? a + 1 : n), ~0U, 0);
         usleep(300000);
         int before = n_exps, b = exp_fd(8);
         probe_void(rep, sizeof(rep));
@@ -847,8 +903,8 @@ int main(int argc, char **argv)
         printf("void=%s after_void=%s\n", rep, kst());
         if (exp_fd(8) < 0) return 3;
         printf("again=%s\n", kst());
-        close(kc_s);
-        usleep(300000);
+        keep_st++;  /* the keeper's tid now names another thread */
+        probe_void(r2, sizeof(r2));
         printf("lost=%s\n", kst());
         int p[2];
         if (pipe(p)) return 3;
@@ -921,20 +977,97 @@ int main(int argc, char **argv)
         printf("kstate=%s probe=%s probe_secs=%.1f\n", kst(), rep, t1 - t0);
         return 0;
     }
-    if (!strcmp(c, "errseq")) {
-        /* A handoff that came without its fd: answered "<seq> err" at
-         * once, not after the 2 s wait for a reply with the seq. */
+    if (!strcmp(c, "badnum")) {
+        /* A handoff of a number with nothing at it: refused at once (the
+         * keeper's pidfd_getfd fails), not after the 2 s wait. */
         if (exp_fd(7) < 0) return 3;
-        char q[32], r[48] = "";
+        int x = dup(0);
+        if (x < 0) return 3;
+        close(x);
         pthread_mutex_lock(&kmu);
-        unsigned seq = ++keep_seq;
-        snprintf(q, sizeof(q), "ke %u", seq);
         double t0 = secs();
-        int k = keep_req(q, -1, seq, r, sizeof(r));
+        int k = kreq(KQ_H, KQ_KEEP, x, 'e', 2000);
         double t1 = secs();
         pthread_mutex_unlock(&kmu);
-        sp(r);
-        printf("req=%d reply=%s secs=%.2f want=%u_err\n", k, r, t1 - t0, seq);
+        printf("req=%d secs=%.2f\n", k, t1 - t0);
+        return 0;
+    }
+    if (!strcmp(c, "swaptake")) {
+        /* The number handed over is another file by the time the keeper
+         * checks its copy: refused, never kept as the export's. */
+        if (exp_fd(7) < 0) return 3;
+        int p[2];
+        if (pipe(p)) return 3;
+        pthread_t t;
+        if (pthread_create(&t, NULL, swap_main, &p[0])) return 3;
+        take_armed = 1;
+        int before = n_exps, b = exp_fd(8);
+        pthread_join(t, NULL);
+        printf("fired=%d second=%d kept=%d kstate=%s\n", take_done, b >= 0, n_exps - before, kst());
+        return 0;
+    }
+    if (!strcmp(c, "nopidfd") || !strcmp(c, "nogetfd") || !strcmp(c, "nounshare")) {
+        /* Pass 18: no pidfd_getfd (or pidfd_open), or no table of its own
+         * (close_range and unshare): the keeper is never started. Broken,
+         * no dup in the app's table, and the checkpoint is refused. */
+        int bad = !strcmp(c, "nopidfd") ? deny_two(SYS_pidfd_getfd, SYS_pidfd_open)
+                  : !strcmp(c, "nogetfd") ? deny_two(SYS_pidfd_getfd, SYS_pidfd_getfd)
+                                          : deny_two(SYS_close_range, SYS_unshare);
+        if (bad) return 3;
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        probe_void(rep, sizeof(rep));
+        request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("kstate=%s shim_dup=%d keepers=%d n_exps=%d probe=%s quiesce=%s\n", kst(), shim_dup(a) >= 0,
+               threads_named(GPUSHARE_KEEPER_THREAD), n_exps, rep, r2);
+        return 0;
+    }
+    if (!strcmp(c, "nofds")) {
+        /* The first export adds one number to the app's table: its own. */
+        char before[1024] = "", after[1024] = "";
+        for (int i = 0; i < 1024; i++) before[i] = fcntl(i, F_GETFD) >= 0;
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        int extra = 0;
+        for (int i = 0; i < 1024; i++) after[i] = fcntl(i, F_GETFD) >= 0, extra += after[i] && !before[i] && i != a;
+        printf("kstate=%s extra=%d\n", kst(), extra);
+        return 0;
+    }
+    if (!strcmp(c, "ckmade")) {
+        int rp, l = srv_up("gs-ckmade", &rp);
+        if (l < 0) return 3;
+        int s = srv_connect("gs-ckmade");
+        if (s < 0) return 3;
+        made_with = s; made_armed = 1;
+        int a = exp_fd(7);
+        int fired = !made_armed;
+        made_armed = 0;
+        int x = made_fd;
+        int still = x < 0 || (fcntl(x, F_GETFD) >= 0 && syscall(SYS_kcmp, getpid(), getpid(), KCMP_FILE, x, s) == 0);
+        close(l);
+        if (x >= 0 && fcntl(x, F_GETFD) >= 0) close(x);
+        close(s);
+        int fds = 0, msgs = 0;
+        for (char ch; read(rp, &ch, 1) == 1;) fds += ch == 'F', msgs += ch == 'M';
+        printf("fired=%d export=%d app_number_still_its_socket=%d server=%d_%d kstate=%s\n", fired, a >= 0, still,
+               fds, msgs, kst());
+        return 0;
+    }
+    if (!strcmp(c, "ckrace")) {
+        int rp, l = srv_up("gs-ckrace", &rp);
+        if (l < 0) return 3;
+        int a = exp_fd(7);
+        if (a < 0 || strcmp(kst(), "up")) return 3;
+        int s = srv_connect("gs-ckrace");
+        if (s < 0) return 3;
+        race_with = s; race_armed = 1;
+        int b = exp_fd(7);
+        int fired = !race_armed;
+        race_armed = 0;
+        close(l); close(s);
+        int fds = 0, msgs = 0;
+        for (char ch; read(rp, &ch, 1) == 1;) fds += ch == 'F', msgs += ch == 'M';
+        printf("fired=%d second_export=%d server=%d_%d kstate=%s\n", fired, b >= 0, fds, msgs, kst());
         return 0;
     }
     if (!strcmp(c, "midhandoff")) {
@@ -1181,43 +1314,40 @@ class FdIdentity(unittest.TestCase):
         self.assertEqual(out["landed"], "20", out)
         self.assertEqual(out["on_keeper"], "0", out)
 
-    # The keeper's states (none, up, down, broken): review of #4181.
+    # The keeper's states (none, up, broken): review of #4181. Pass 18: a
+    # keeper that cannot start is broken, and nothing stands in for it in
+    # the app's fd table (no dup): the checkpoint is refused.
 
-    def test_keeper_slow_to_start_falls_back_and_never_writes_to_the_apps_numbers(self):
+    def test_keeper_slow_to_start_is_broken_and_never_writes_to_the_apps_numbers(self):
         out = self.probe("slowkeeper", LD_PRELOAD=os.path.join(self.tmp, "libslow.so"))
         self.assertLess(float(out["export_secs"]), 2.8, out)
-        self.assertEqual(out["kstate"], "down", out)
-        self.assertEqual(out["shim_dup"], "1", "no dup stands in for the keeper's reference: %s" % out)
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertEqual(out["shim_dup"], "0", "a dup in the app's table stands in for the keeper: %s" % out)
         self.assertEqual(out["stray_writes"], "0", "the late keeper wrote to the app's sockets: %s" % out)
         self.assertEqual(out["keepers"], "0", "the late keeper stayed: %s" % out)
         self.assertEqual(out["eof"], "1", "the late keeper kept copies of the app's sockets: %s" % out)
-        self.assertEqual(out["whose"], "ok_101", out)
-        # Pass 16: no keeper, and the export kept only by a dup: refused.
-        self.assertTrue(out["probe"].startswith("err_keeper_down"), out)
-        self.assertTrue(out["void"].startswith("err_keeper_down"), out)
-        self.assertEqual(out["after"], "down", out)
+        self.assertTrue(out["probe"].startswith("err_keeper_broken"), out)
+        self.assertTrue(out["void"].startswith("err_keeper_broken"), out)
+        self.assertEqual(out["after"], "broken", out)
 
     def test_keeper_ready_after_its_creator_gave_up_exits_and_changes_nothing(self):
         out = self.probe("latekeeper", LATE_KEEPER="1")
         self.assertLess(float(out["export_secs"]), 2.8, out)
-        self.assertEqual(out["kstate"], "down", out)
-        self.assertEqual(out["later"], "down", out)
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertEqual(out["later"], "broken", out)
         self.assertEqual(out["keepers"], "0", out)
-        self.assertEqual(out["whose"], "ok_101", out)
 
-    def test_no_keeper_thread_falls_back_to_a_dup_and_refuses_the_checkpoint(self):
-        # Pass 16: no keeper must never mean an export whose copies cannot
-        # be proven. The dup in the app's table still answers "whose", but
-        # nothing it proves lets "void" replace a number: refused before any
-        # release (the probe), and at "void" itself.
+    def test_no_keeper_thread_is_broken_and_refuses_the_checkpoint(self):
+        # No keeper must never mean an export whose copies cannot be proven:
+        # no dup is kept in the app's table, and the checkpoint is refused
+        # before any release (the probe), and at "void" itself.
         out = self.probe("nothread")
-        self.assertEqual(out["kstate"], "down", out)
-        self.assertEqual(out["shim_dup"], "1", out)
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertEqual(out["shim_dup"], "0", out)
         self.assertEqual(out["keepers"], "0", out)
-        self.assertEqual(out["whose"], "ok_101", out)
-        self.assertTrue(out["probe"].startswith("err_keeper_down"), out)
-        self.assertTrue(out["void"].startswith("err_keeper_down"), out)
-        self.assertEqual(out["after"], "down", out)
+        self.assertTrue(out["probe"].startswith("err_keeper_broken"), out)
+        self.assertTrue(out["void"].startswith("err_keeper_broken"), out)
+        self.assertEqual(out["after"], "broken", out)
 
     # Pass 16 (#4181): "void" succeeds only when every reference it replaces
     # is proven the export's at the point of use and the app is proven
@@ -1247,18 +1377,66 @@ class FdIdentity(unittest.TestCase):
             self.assertTrue(out["void"].startswith("err_keeper"), out)
 
     def test_handoff_socket_number_recycled_to_another_server_gets_no_export(self):
-        # Pass 17: H's number in the app's table is closed and a connection
-        # to an independent Unix server takes it, while the keeper starts
-        # (the first export) or once it is up. The server receives nothing
-        # from the library (no export, no message: its one message is the
-        # app's "hi"), the app's socket still works, and the keeper is
-        # broken (no export reference is made, by keeper or dup).
+        # Pass 17/18: every number above those open before the export is
+        # closed and a connection to an independent Unix server takes one,
+        # while the keeper starts (the first export) or once it is up. The
+        # server receives nothing from the library (no export, no message: its one
+        # message is the app's "hi"), the app's socket still works, and the
+        # keeper, with nothing in the app's table, is still up.
         for case in ("recycle", "recycleup"):
             with self.subTest(case=case):
                 out = self.probe(case)
                 self.assertEqual(out["server"], "0_1", out)
                 self.assertEqual(out["app_ok"], "1", out)
+                self.assertEqual(out["kstate"], "up", out)
+
+    def test_socket_put_on_a_number_between_check_and_send_gets_no_export(self):
+        # Review of #4189 (pass 18, ckrace): an app thread puts its own
+        # socket on the number the library checks, between the check and
+        # the send. The server gets nothing; the export is kept.
+        out = self.probe("ckrace")
+        self.assertEqual(out["server"], "0_0", out)
+        self.assertEqual(out["second_export"], "1", out)
+        self.assertEqual(out["kstate"], "up", out)
+
+    def test_socket_put_on_a_number_as_it_is_made_gets_nothing_and_stays_open(self):
+        # Review of #4189 (pass 18, ckmade): an app thread puts its own
+        # socket on a number the library just made, before it reads its
+        # cookie. Nothing is sent to it and its number is not closed.
+        out = self.probe("ckmade")
+        self.assertEqual(out["server"], "0_0", out)
+        self.assertEqual(out["app_number_still_its_socket"], "1", out)
+        self.assertEqual(out["export"], "1", out)
+        self.assertEqual(out["kstate"], "up", out)
+
+    def test_no_pidfd_getfd_or_own_table_never_starts_a_keeper(self):
+        # Pass 18: without pidfd_getfd (or pidfd_open), or without a table
+        # of its own (close_range and unshare denied), there is no keeper
+        # and no fallback to the app's table: broken, no dup, refused.
+        for case in ("nopidfd", "nogetfd", "nounshare"):
+            with self.subTest(case=case):
+                out = self.probe(case)
                 self.assertEqual(out["kstate"], "broken", out)
+                self.assertEqual(out["shim_dup"], "0", out)
+                self.assertEqual(out["keepers"], "0", out)
+                self.assertEqual(out["n_exps"], "0", out)
+                self.assertTrue(out["probe"].startswith("err_keeper_broken"), out)
+                self.assertTrue(out["quiesce"].startswith("err_keeper_broken"), out)
+
+    def test_number_swapped_before_the_keepers_check_is_not_kept(self):
+        # Pass 18: where kcmp works, the keeper's copy is checked against
+        # the number handed over; another file there is refused (broken).
+        out = self.probe("swaptake")
+        self.assertEqual(out["fired"], "1", out)
+        self.assertEqual(out["kept"], "0", out)
+        self.assertEqual(out["kstate"], "broken", out)
+
+    def test_keeper_leaves_nothing_in_the_apps_fd_table(self):
+        # Pass 18: the first export (which starts the keeper) adds only the
+        # export's own number to the app's table.
+        out = self.probe("nofds")
+        self.assertEqual(out["kstate"], "up", out)
+        self.assertEqual(out["extra"], "0", out)
 
     def test_one_free_fd_at_tids_never_leaves_the_control_thread_out(self):
         # Pass 17: with one free fd (the tool's connection takes it) the
@@ -1270,13 +1448,15 @@ class FdIdentity(unittest.TestCase):
         self.assertTrue(out["tids"].startswith("err") or "_c:" in out["tids"], out)
         self.assertNotEqual(out["tids"], "ok_tids", out)
 
-    def test_descriptor_pressure_at_the_first_export_refuses_rather_than_lose_it(self):
+    def test_descriptor_pressure_at_the_first_export_still_keeps_it(self):
+        # Pass 18: the keeper's table is its own, so two free numbers in the
+        # app's table are enough: the export is kept and later voided.
         out = self.probe("fdpressure")
-        self.assertEqual(out["kstate"], "down", out)
-        self.assertTrue(out["probe"].startswith("err_keeper_down"), out)
-        self.assertTrue(out["quiesce"].startswith("err_keeper_down"), out)
-        if out["void"].startswith("ok"):
-            self.assertEqual(out["live"], "0", out)
+        self.assertEqual(out["kstate"], "up", out)
+        self.assertFalse(out["probe"].startswith("err"), out)
+        self.assertFalse(out["quiesce"].startswith("err_keeper"), out)
+        self.assertTrue(out["void"].startswith("ok"), out)
+        self.assertEqual(out["live"], "0", out)
 
     def test_tool_freezes_an_app_thread_with_the_library_name(self):
         pid, log = self.rank("namesake")
@@ -1313,22 +1493,17 @@ class FdIdentity(unittest.TestCase):
         self.assertTrue(out["probe"].startswith("err_keeper_broken"), out)
         self.assertTrue(out["quiesce"].startswith("err_keeper_broken"), out)
 
-    def lost_keeper(self, case):
-        out = self.probe(case)
+    def test_app_closing_every_number_leaves_the_keeper_whole(self):
+        # Pass 18: nothing of the keeper's is in the app's table, so a
+        # close_range sweep by the app takes nothing from it.
+        out = self.probe("closerange")
         self.assertEqual(out["before"], "up", out)
-        self.assertEqual(out["keepers"], "0", out)
-        self.assertEqual(out["kstate"], "broken", out)
-        # No reference and no dup for a later export: never relied on.
-        self.assertEqual(out["second_kept"], "0", out)
+        self.assertEqual(out["keepers"], "1", out)
+        self.assertEqual(out["kstate"], "up", out)
+        self.assertEqual(out["second_kept"], "1", out)
         self.assertEqual(out["second_dup"], "0", out)
-        self.assertTrue(out["probe"].startswith("err_keeper"), out)
-        self.assertTrue(out["quiesce"].startswith("err_keeper"), out)
-
-    def test_keeper_that_lost_c_is_broken_and_refuses(self):
-        self.lost_keeper("closekc")
-
-    def test_keeper_that_lost_h_is_broken_and_refuses(self):
-        self.lost_keeper("closekh")
+        self.assertFalse(out["probe"].startswith("err"), out)
+        self.assertFalse(out["quiesce"].startswith("err_keeper"), out)
 
     def test_keeper_tid_with_another_start_time_is_not_the_keeper(self):
         out = self.probe("notkeeper")
@@ -1369,10 +1544,9 @@ class FdIdentity(unittest.TestCase):
         self.assertLess(float(out["probe_secs"]), 1.5, out)
         self.assertEqual(out["kstate"], "broken", out)
 
-    def test_handoff_without_its_fd_fails_at_once(self):
-        out = self.probe("errseq")
-        self.assertEqual(out["req"], "0", out)
-        self.assertEqual(out["reply"], out["want"], out)
+    def test_handoff_of_a_closed_number_fails_at_once(self):
+        out = self.probe("badnum")
+        self.assertEqual(out["req"], "-1", out)
         self.assertLess(float(out["secs"]), 0.5, out)
 
     def test_handoff_stopped_half_way_does_not_hold_void(self):

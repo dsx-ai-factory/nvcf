@@ -424,6 +424,31 @@ static void keep_files(struct ibv_context *r, int open)
     hook(r->async_fd, open);
 }
 
+/* keep_files under omu (suspend, restore): the hook waits for the keeper
+ * (up to 2 s) and may log, so it never runs under omu (invariant 12).
+ * Queued here (omu), run by keep_files_run after omu is released, in the
+ * same call, with the verbs gate still closed: no ibv_close_device runs
+ * meanwhile, so the numbers are still the files queued. */
+struct kfile { struct ibv_context f; int open; };
+static struct kfile *kfq; static int n_kfq;  /* omu */
+static void keep_files_later(struct ibv_context *r, int open)
+{
+    struct kfile k = { .open = open };
+    if (!r) return;
+    k.f.cmd_fd = r->cmd_fd, k.f.async_fd = r->async_fd;
+    if (PUSHP(kfq, n_kfq, k)) lost("verbs files to hand over");
+}
+static void keep_files_run(void)
+{
+    pthread_mutex_lock(&omu);
+    struct kfile *q = kfq;
+    int n = n_kfq;
+    kfq = NULL, n_kfq = 0;
+    pthread_mutex_unlock(&omu);
+    for (int i = 0; i < n; i++) keep_files(&q[i].f, q[i].open);
+    free(q);
+}
+
 EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
 {
     if (!real_ok()) { errno = ENOSYS; return NULL; }
@@ -1591,7 +1616,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
     for (int i = 0; i < n_mrs; i++) if (R.dereg_mr(mrs[i]->real)) bad++; else mrs[i]->real = NULL;
     for (int i = 0; i < n_pds; i++) if (R.dealloc_pd(pds[i]->real)) bad++; else pds[i]->real = NULL;
-    for (int i = 0; i < n_ctxs; i++) keep_files(ctxs[i]->real, 0);
+    for (int i = 0; i < n_ctxs; i++) keep_files_later(ctxs[i]->real, 0);
     for (int i = 0; i < n_ctxs; i++)
         if (R.close_device(ctxs[i]->real)) bad++;
         else ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
@@ -1607,6 +1632,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; bad && i < n_pds; i++) if (pds[i]->real && !pds[i]->c->real) pds[i]->real = NULL;
     int nq = n_qps, nm = n_mrs, nc = n_ctxs;
     pthread_mutex_unlock(&omu);
+    keep_files_run();
     if (bad) { snprintf(reply, n, "err %d verbs object(s) could not be destroyed", bad); return -1; }
     snprintf(reply, n, "ok released %d device(s), %d queue pair(s), %d memory registration(s)", nc, nq, nm);
     return 0;
@@ -1731,7 +1757,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         struct vctx *c = ctxs[i];
         if (c->real) continue;
         struct ibv_device *d = l ? find_dev(l, nd, c->dev.name) : NULL;
-        if (!d || !(c->real = R.open_device(d)) || (keep_files(c->real, 1), 0)) {
+        if (!d || !(c->real = R.open_device(d)) || (keep_files_later(c->real, 1), 0)) {
             snprintf(reply, n, "err RDMA device %s is not here", c->dev.name);
             bad = 1;
             break;
@@ -1754,7 +1780,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 bad = 1;
             }
         if (bad) {
-            keep_files(c->real, 0);
+            keep_files_later(c->real, 0);
             R.close_device(c->real);
             c->real = NULL;
             __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
@@ -1848,6 +1874,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     int nq = n_qps;
     if (!bad) __atomic_store_n(&released, 0, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&omu);
+    keep_files_run();
     if (bad) return -1;
     snprintf(reply, n, "ok re-created %d queue pair(s)", nq);
     return 0;
