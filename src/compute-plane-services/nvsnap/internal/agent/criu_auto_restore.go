@@ -474,10 +474,8 @@ func (a *Agent) criuFailedNamespace() string {
 // markFailed records id in the blocked list.
 func (c *criuAutoRestorer) markFailed(ctx context.Context, id string, cause error) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	reason := time.Now().UTC().Format(time.RFC3339) + " " + cause.Error()
-	if len(reason) > 1024 {
-		reason = reason[:1024]
-	}
+	// The error can name a signed URL: redacted, then bounded to 1 KiB.
+	reason := time.Now().UTC().Format(time.RFC3339) + " " + truncateMiddle(recordText(cause.Error()), 1000)
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		cm, err := cms.Get(ctx, criuRestoreFailedConfigMap, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {

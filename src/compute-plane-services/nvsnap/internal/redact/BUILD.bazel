@@ -16,5 +16,8 @@ go_test(
     name = "redact_test",
     srcs = ["redact_test.go"],
     embed = [":redact"],
-    deps = ["@com_github_sirupsen_logrus//:logrus"],
+    deps = [
+        "@com_github_sirupsen_logrus//:logrus",
+        "@io_k8s_api//core/v1:core",
+    ],
 )

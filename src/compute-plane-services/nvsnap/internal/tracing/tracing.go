@@ -159,7 +159,8 @@ func InjectTraceparent(ctx context.Context) (traceparent, tracestate string) {
 }
 
 // redactingExporter exports spans redacted (internal/redact): their
-// status, attributes and events' attributes. span.RecordError and
+// names, status, attributes, events (names and attributes) and links'
+// attributes; an attribute keyed by a secret's name is replaced whole. span.RecordError and
 // SetStatus(codes.Error, err.Error()) put an error's text there, which can
 // name a signed URL or a token; redacting at export covers every span.
 type redactingExporter struct{ sdktrace.SpanExporter }
@@ -181,6 +182,8 @@ func (s redactedSpan) Status() sdktrace.Status {
 	return st
 }
 
+func (s redactedSpan) Name() string { return redact.String(s.ReadOnlySpan.Name()) }
+
 func (s redactedSpan) Attributes() []attribute.KeyValue {
 	return redactAttributes(s.ReadOnlySpan.Attributes())
 }
@@ -188,9 +191,18 @@ func (s redactedSpan) Attributes() []attribute.KeyValue {
 func (s redactedSpan) Events() []sdktrace.Event {
 	events := slices.Clone(s.ReadOnlySpan.Events())
 	for i := range events {
+		events[i].Name = redact.String(events[i].Name)
 		events[i].Attributes = redactAttributes(events[i].Attributes)
 	}
 	return events
+}
+
+func (s redactedSpan) Links() []sdktrace.Link {
+	links := slices.Clone(s.ReadOnlySpan.Links())
+	for i := range links {
+		links[i].Attributes = redactAttributes(links[i].Attributes)
+	}
+	return links
 }
 
 // redactAttributes is kvs with their string and string-slice values
@@ -198,6 +210,11 @@ func (s redactedSpan) Events() []sdktrace.Event {
 func redactAttributes(kvs []attribute.KeyValue) []attribute.KeyValue {
 	out := make([]attribute.KeyValue, len(kvs))
 	for i, kv := range kvs {
+		if redact.SecretName(string(kv.Key)) {
+			kv.Value = attribute.StringValue(redact.Mark)
+			out[i] = kv
+			continue
+		}
 		switch kv.Value.Type() {
 		case attribute.STRING:
 			kv.Value = attribute.StringValue(redact.String(kv.Value.AsString()))

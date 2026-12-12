@@ -1,33 +1,40 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package redact is the one redactor of text that leaves the agent: a
-// failure's evidence on its group record (a ConfigMap), the agent's log,
-// and the Kubernetes events it records. A workload's log, its termination
-// message, its events and its probes' URLs can carry credentials; so can
-// an error that names a signed URL.
+// Package redact is the one redactor of text nvsnap writes itself that
+// leaves the agent: its errors (which can name a signed URL), its tools'
+// output, a failure's record (a ConfigMap), the agent's log, its spans,
+// its Kubernetes events and its HTTP error replies.
 //
-// String is the redactor. Text is a string that has been through it, and
-// the only kind the evidence record's fields hold. Install puts String on
-// every entry of a logger, before any hook or formatter sees it.
+// Tenant text (a workload's log, its termination message, the output its
+// probes quote into events, its probes' paths and commands) never reaches
+// it, or any sink: no list of credential shapes is complete, so the agent
+// keeps only what it derives from that text (internal/agent's
+// tenant_text.go). This package is defense in depth for nvsnap's own
+// text, not a filter for a workload's.
+//
+// String is the redactor. Text is a string that has been through it.
+// Install puts String on every entry of a logger, before any hook or
+// formatter sees it; a field whose value is a struct, a map of them or a
+// pointer is replaced whole, as its text has no key to find.
 //
 // URLs are allowlisted, not denylisted: a URL keeps its scheme, host,
-// port and path; its userinfo and its whole query and fragment are
-// replaced (a signed URL's signature is in its query: Azure SAS sig=,
-// AWS X-Amz-Signature=, GCS X-Goog-Signature=). In other text, what looks
-// like a credential is replaced: Authorization headers, Bearer and Basic
-// credentials, cookies, a key that names a secret and its whole value
-// (quoted, unquoted, URL-encoded, a YAML block, or an array or object
-// however it nests), an environment variable that names one, a flag that
-// names one, private keys (PEM, OpenSSH, PGP) and their bare body lines,
-// and tokens by their shape (JWTs, NGC, Hugging Face, GitHub, GitLab,
-// Slack, AWS access key IDs, OpenAI, Stripe, Google, npm, PyPI, SendGrid,
-// Vault, DigitalOcean).
+// port and path; its userinfo (whatever its password holds, with any
+// scheme or none) and its whole query and fragment are replaced. In other
+// text, what looks like a credential is replaced: Authorization headers,
+// Bearer and Basic credentials, cookies, a key that names a secret and its
+// whole value (quoted, unquoted, URL-encoded, a YAML block, or an array or
+// object however it nests; one whose close is not found within 4 KiB to
+// the text's end), an environment variable with a secret word in its name,
+// a flag that names one, private keys (PEM, OpenSSH, PGP) and their bare
+// body lines, and tokens by their shape. Terminal escapes are removed
+// first.
 //
 // Known limits: a key ending in "key" names a secret, so a cache key's
-// value (cache_key=…) is replaced too; and a bare line of 60 to 76 base64
+// value (cache_key=…) is replaced too; a bare line of 60 to 76 base64
 // characters is taken for a key's body, so a 64-hex digest alone on its
-// line is replaced.
+// line is replaced; and a credential of no known shape (a bare password, a
+// DSN's, curl -u's) is kept.
 package redact
 
 import (
@@ -43,6 +50,19 @@ const Mark = "[REDACTED]"
 // url matches a URL: a scheme, then everything to a space, a quote or an
 // angle bracket. Its parts are split in allowURL.
 var urlRE = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>\x60\\]+`)
+
+// userinfo is a URL's userinfo, with a scheme of any length or none
+// (//user:pass@host): the user, then the password to the "@", whatever
+// it holds but a space, a quote or a "/" (#, ? and \ included).
+var userinfoRE = regexp.MustCompile(`(?i)((?:\b[a-z][a-z0-9+.-]*:)?//[^\s/?#@:"'<>\\]*:)[^\s/@"'<>]+@`)
+
+// ansi is a terminal escape (a color): removed first, so that a colored
+// key is still a key.
+var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+// secretEnvName is an environment name with a secret word inside it, not
+// only at its end (SECRET_KEY_BASE, DB_PASSWORD_ENC), and its value.
+var secretEnvNameRE = regexp.MustCompile(`\b((?:[A-Z0-9]+_)*(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*["']?)[^\s"']+`)
 
 // barePath matches a path with a query or a fragment and no scheme (an
 // HTTP probe's path, a request line's target): the path is kept.
@@ -139,6 +159,9 @@ func String(s string) string {
 	if s == "" {
 		return s
 	}
+	s = ansiRE.ReplaceAllString(s, "")
+	s = userinfoRE.ReplaceAllString(s, "${1}"+Mark+"@")
+	s = secretEnvNameRE.ReplaceAllString(s, "${1}"+Mark)
 	s = urlRE.ReplaceAllStringFunc(s, allowURL)
 	s = barePathRE.ReplaceAllString(s, "${1}${2}?"+Mark)
 	for _, p := range keyPatterns {
@@ -253,8 +276,8 @@ const closeScanMax = 4 << 10
 
 // closeOf is the end of the array or object that opens at s[i]: past its
 // matching close, brackets in its strings ("…", '…', and \"…\" nested in
-// a JSON string) not counted; unclosed within closeScanMax, its line's
-// end.
+// a JSON string) not counted; unclosed within closeScanMax, the text's
+// end: what follows may still be its entries, so it is redacted whole.
 func closeOf(s string, i int) int {
 	depth, nested := 0, false
 	var quote byte
@@ -287,9 +310,6 @@ func closeOf(s string, i int) int {
 			}
 		}
 	}
-	if k := strings.IndexByte(s[i:], '\n'); k >= 0 {
-		return i + k
-	}
 	return len(s)
 }
 
@@ -299,6 +319,7 @@ func closeOf(s string, i int) int {
 // parameters are quoted, to " | " or its line's end).
 func headerValues(s string) string {
 	var b strings.Builder
+	eol := -1 // the end of the current line in s, once known
 	for {
 		m := headerRE.FindStringIndex(s)
 		if m == nil {
@@ -306,13 +327,18 @@ func headerValues(s string) string {
 		}
 		b.WriteString(s[:m[1]])
 		s = s[m[1]:]
-		line := s
-		if k := strings.IndexAny(s, "\r\n"); k >= 0 {
-			line = s[:k]
+		// The line's end is searched once per line, not once per header:
+		// a line of many headers would make this quadratic.
+		if eol -= m[1]; eol < 0 {
+			eol = len(s)
+			if k := strings.IndexAny(s, "\r\n"); k >= 0 {
+				eol = k
+			}
 		}
-		end, with := headerValue(line)
+		end, with := headerValue(s[:eol])
 		b.WriteString(with)
 		s = s[end:]
+		eol -= end
 	}
 }
 
@@ -351,7 +377,7 @@ func headerValue(line string) (int, string) {
 	if k := strings.Index(line, " | "); k >= 0 {
 		end = k
 	}
-	if !strings.HasPrefix(strings.ToLower(line), "digest ") {
+	if !(len(line) >= 7 && strings.EqualFold(line[:7], "digest ")) {
 		if k := strings.IndexAny(line[:end], `"'`); k >= 0 {
 			end = k
 			if k > 0 && line[k-1] == '\\' {
@@ -457,48 +483,6 @@ func Texts(ss ...string) []Text {
 		out[i] = Of(s)
 	}
 	return out
-}
-
-// orphanScanMax bounds how far into a tail DropOrphanHead looks.
-const orphanScanMax = 16 << 10
-
-// DropOrphanHead is a log tail without a head that lies inside an array
-// or object the cut opened before it: the lines to the last close that
-// has no opener in the tail, within its first orphanScanMax bytes. Such a
-// head's entries can be a secret's values without the key that names
-// them, which String cannot then recognize. Brackets in quoted strings do
-// not count.
-func DropOrphanHead(s string) string {
-	depth, cut := 0, -1
-	var quote byte
-	for j := 0; j < len(s) && j < orphanScanMax; j++ {
-		c := s[j]
-		switch {
-		case quote != 0:
-			if c == '\\' {
-				j++
-			} else if c == quote || c == '\n' {
-				quote = 0
-			}
-		case c == '\\':
-			j++
-		case c == '"' || c == '\'':
-			quote = c
-		case c == '[' || c == '{':
-			depth++
-		case c == ']' || c == '}':
-			if depth--; depth < 0 {
-				depth, cut = 0, j
-			}
-		}
-	}
-	if cut < 0 {
-		return s
-	}
-	if k := strings.IndexByte(s[cut:], '\n'); k >= 0 {
-		return s[cut+k+1:]
-	}
-	return ""
 }
 
 // Writer is w, with what is written through it redacted: for writers that

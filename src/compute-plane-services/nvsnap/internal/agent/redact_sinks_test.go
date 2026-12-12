@@ -31,7 +31,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -127,6 +126,9 @@ type plantedLogs struct {
 	kubernetes.Interface
 	body, previous string
 	onRead         func() // when set, called as a log read starts
+	// read, when set, answers each read in place of body and previous,
+	// under the read's context.
+	read func(ctx context.Context, ns, pod string, opts *corev1.PodLogOptions) ([]byte, error)
 }
 
 func (p plantedLogs) CoreV1() typedcorev1.CoreV1Interface {
@@ -158,7 +160,14 @@ func (p plantedPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.Requ
 		body = p.p.previous
 	}
 	c := &fakerest.RESTClient{
-		Client: fakerest.CreateHTTPClient(func(*http.Request) (*http.Response, error) {
+		Client: fakerest.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+			if p.p.read != nil {
+				b, err := p.p.read(req.Context(), p.ns, name, opts)
+				if err != nil {
+					return nil, err
+				}
+				body = string(b)
+			}
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 		}),
 		NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
@@ -209,112 +218,6 @@ func allRecords(t *testing.T, a *Agent) string {
 		}
 	}
 	return b.String()
-}
-
-// #3975 P1: the first failed run's log tail under the library, logged once
-// per pod, carried a workload's bearer token (and every other secret its
-// log printed) verbatim into the agent's log.
-// The first failure writes the agent's log only: no record, no event.
-func TestRedactSinks_FirstFailedRunLog(t *testing.T) {
-	eachSecret(t, func(t *testing.T, s plantedSecret) {
-		a, buf, rec := sinkAgent(t, planted(markLog, s))
-		c := &criuAutoRestorer{a: a}
-		ctx := context.Background()
-		pod := withLibrary(crashing(enginePod(0), 1, 1))
-		pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
-		if _, err := a.kubeClient.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		c.considerFallback(ctx, pod)
-		if !strings.Contains(buf.String(), "first failed run") {
-			t.Fatalf("the first failed run was not logged:\n%s", buf.String())
-		}
-		assertNoSecret(t, "agent log", buf.String(), markLog)
-		if r, e := allRecords(t, a), recorded(rec); r != "" || e != "" {
-			t.Errorf("the first failure wrote a record or an event (this test must then check them):\nrecords: %s\nevents: %s", r, e)
-		}
-	})
-}
-
-// #3975 P1: a key in a JSON array or object ({"keys":["…"]}) was printed
-// verbatim. A workload prints that JSON on its first crash and again on
-// its second: the agent log of each, and the record the second writes,
-// hold none of it.
-func TestRedactSinks_JSONSecretsAcrossCrashes(t *testing.T) {
-	for _, s := range plantedSecrets()[len(plantedSecrets())-3:] {
-		t.Run(s.name, func(t *testing.T) {
-			a, buf, _ := sinkAgent(t, planted(markLog, s))
-			c := &criuAutoRestorer{a: a}
-			ctx := context.Background()
-			pod := withLibrary(crashing(enginePod(0), 1, 1))
-			pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
-			if _, err := a.kubeClient.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			c.considerFallback(ctx, pod)
-			assertNoSecret(t, "agent log, first crash", buf.String(), markLog)
-			buf.Reset()
-			now := time.Now()
-			pod = withLibrary(crashing(enginePod(0), 2, 1))
-			pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
-			term := pod.Status.ContainerStatuses[0].LastTerminationState.Terminated
-			term.StartedAt, term.FinishedAt = metav1.NewTime(now.Add(-time.Minute)), metav1.NewTime(now)
-			term.Message = planted(markTermination, s)
-			if _, err := a.kubeClient.CoreV1().Pods("fn").Update(ctx, pod, metav1.UpdateOptions{}); err != nil {
-				t.Fatal(err)
-			}
-			c.considerFallback(ctx, pod)
-			assertNoSecret(t, "group record", allRecords(t, a), markTermination)
-			assertNoSecret(t, "agent log, second crash", buf.String(), markLog)
-		})
-	}
-}
-
-// #3982 P1 and P2: a pod replaced after failing under the library. Its
-// evidence (termination message, probes, events, log tails) goes to the
-// group record, and its log tail to the agent's log. A signed URL in the
-// log tail and a token in a readiness probe's URL reached the record.
-func TestRedactSinks_ReplacedPodEvidence(t *testing.T) {
-	eachSecret(t, func(t *testing.T, s plantedSecret) {
-		a, buf, rec := sinkAgent(t, planted(markLog, s))
-		c := &criuAutoRestorer{a: a}
-		ctx := context.Background()
-		now := time.Now()
-		pod := withLibrary(crashing(enginePod(0), 2, 137))
-		term := pod.Status.ContainerStatuses[0].LastTerminationState.Terminated
-		term.StartedAt, term.FinishedAt = metav1.NewTime(now.Add(-time.Minute)), metav1.NewTime(now)
-		term.Message = planted(markTermination, s)
-		pod.Spec.Containers[0].ReadinessProbe = &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/health?token=" + probeToken, Port: intstr.FromInt32(8000)}},
-		}
-		pod.Spec.Containers[0].LivenessProbe = &corev1.Probe{
-			ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/live?sig=" + probeToken + "&sv=1", Port: intstr.FromInt32(8000)}},
-		}
-		pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
-		if _, err := a.kubeClient.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := a.kubeClient.CoreV1().Events("fn").Create(ctx, &corev1.Event{
-			ObjectMeta:     metav1.ObjectMeta{Name: "k", Namespace: "fn"},
-			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Namespace: "fn", Name: "engine-0", UID: "uid-0"},
-			Reason:         "Unhealthy", Message: "Readiness probe failed: " + planted(markEvent, s), LastTimestamp: metav1.NewTime(now),
-		}, metav1.CreateOptions{}); err != nil {
-			t.Fatal(err)
-		}
-		c.considerFallback(ctx, pod)
-		records := allRecords(t, a)
-		if !strings.Contains(records, groupGPUShareEvidenceKey) {
-			t.Fatalf("no evidence on the record:\n%s", records)
-		}
-		if !strings.Contains(records, "/health") || !strings.Contains(records, "/live") {
-			t.Errorf("the record lost the probes' paths:\n%s", records)
-		}
-		assertNoSecret(t, "group record", records, markTermination, markEvent)
-		assertNoSecret(t, "agent log", buf.String(), markLog)
-		if e := recorded(rec); e != "" {
-			t.Errorf("the fallback recorded an event (this test must then check it): %s", e)
-		}
-	})
 }
 
 // Kubernetes events the agent records carry what callers format into
@@ -414,28 +317,6 @@ func TestRedactSinks_BoundOutputCutInsideAKey(t *testing.T) {
 	}
 	if !strings.Contains(msg, "restore failed") {
 		t.Errorf("the error lost what failed: %s", msg)
-	}
-}
-
-// lastBytes keeps a log's end for the agent log and the record. It cuts
-// at a line, so that no secret's end is kept without its key, and redacts
-// only what it keeps: a log read can be megabytes.
-func TestRedactSinks_LastBytesCutsAtALine(t *testing.T) {
-	secret := synth("Zq9", "LmT4vRw2Xs8", "Kp")
-	var b strings.Builder
-	for i := 0; b.Len() < gpushareLogTailReadMax; i++ {
-		fmt.Fprintf(&b, "step %d ok\n", i)
-	}
-	b.WriteString("worker: token=" + secret + "\nfinal line\n")
-	in := b.String()
-	n := len(secret[3:] + "\nfinal line\n") // the cut is inside the secret
-	start := time.Now()
-	got := lastBytes(in, n)
-	if d := time.Since(start); d > 3*time.Second {
-		t.Errorf("lastBytes of a %d-byte log took %v", len(in), d)
-	}
-	if strings.Contains(got, secret[3:]) || !strings.Contains(got, "final line") {
-		t.Errorf("lastBytes = %q, want the next whole line only", got)
 	}
 }
 
@@ -571,11 +452,10 @@ func TestFailedRunLogIsThePodsOwn(t *testing.T) {
 	for _, during := range []bool{false, true} {
 		t.Run(map[bool]string{false: "replaced before the read", true: "replaced during the read"}[during], func(t *testing.T) {
 			a, cs := fallbackAgent(t)
-			const replacement = "nvsnap-marker-replacement-output"
 			// During: the pod is replaced once its log read has started, so a
 			// check moved before the read would let the read pass.
 			read := false
-			a.kubeClient = plantedLogs{Interface: cs, body: replacement + "\n", onRead: func() { read = true }}
+			a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n", onRead: func() { read = true }}
 			var buf bytes.Buffer
 			a.log = sinkLogger(&buf)
 			ctx := context.Background()
@@ -600,35 +480,13 @@ func TestFailedRunLogIsThePodsOwn(t *testing.T) {
 			if during && !read {
 				t.Fatal("the log was never read: this case does not replace the pod during a read")
 			}
-			if strings.Contains(buf.String(), replacement) {
+			if strings.Contains(buf.String(), "cuda.oom") {
 				t.Errorf("the replacement's log was taken for the failed pod's:\n%s", buf.String())
 			}
 			if !strings.Contains(buf.String(), "replaced") {
 				t.Errorf("the agent log does not say why the failed run's log is missing:\n%s", buf.String())
 			}
 		})
-	}
-}
-
-// A log tail whose window starts inside a secret-named array or object
-// keeps that value's entries without its key: the first failed run's log
-// drops that head (#3975 round 15).
-func TestRedactSinks_TailStartsInsideASecretValue(t *testing.T) {
-	head := synth("    \"", "swordfish0123", "\",\n    \"", "marlin4567", "\"\n  ]\n}\n")
-	a, buf, _ := sinkAgent(t, head+markLog+"\nfinal line\n")
-	c := &criuAutoRestorer{a: a}
-	ctx := context.Background()
-	pod := withLibrary(crashing(enginePod(0), 1, 1))
-	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
-	if _, err := a.kubeClient.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	c.considerFallback(ctx, pod)
-	if out := buf.String(); strings.Contains(out, "swordfish0123") || strings.Contains(out, "marlin4567") || !strings.Contains(out, markLog) {
-		t.Errorf("the tail kept a secret value's entries without its key, or lost its end:\n%s", out)
-	}
-	if got := lastBytes(head+"final line\n", 1<<10); strings.Contains(got, "swordfish") || !strings.Contains(got, "final line") {
-		t.Errorf("lastBytes = %q", got)
 	}
 }
 
@@ -652,7 +510,7 @@ func TestRedactSinks_HTTPErrorAfterInformational(t *testing.T) {
 // pod's next event: it is logged once per pod once it is read.
 func TestFirstFailedRunLogRetriedAfterAFailedRead(t *testing.T) {
 	a, cs := fallbackAgent(t)
-	a.kubeClient = plantedLogs{Interface: cs, body: markLog + "\n"}
+	a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n"}
 	var buf bytes.Buffer
 	a.log = sinkLogger(&buf)
 	ctx := context.Background()
@@ -670,14 +528,14 @@ func TestFirstFailedRunLogRetriedAfterAFailedRead(t *testing.T) {
 	})
 	c := &criuAutoRestorer{a: a}
 	c.considerFallback(ctx, pod)
-	if strings.Contains(buf.String(), markLog) {
-		t.Fatalf("logged a tail it could not read:\n%s", buf.String())
+	if strings.Contains(buf.String(), "cuda.oom") {
+		t.Fatalf("logged signatures of a log it could not read:\n%s", buf.String())
 	}
 	fail = false
 	c.considerFallback(ctx, pod)
 	c.considerFallback(ctx, pod)
-	if n := strings.Count(buf.String(), markLog); n != 1 {
-		t.Errorf("the first failed run's tail was logged %d times after a failed read, want 1:\n%s", n, buf.String())
+	if n := strings.Count(buf.String(), "cuda.oom"); n != 1 {
+		t.Errorf("the first failed run was logged %d times after a failed read, want 1:\n%s", n, buf.String())
 	}
 }
 
@@ -697,4 +555,21 @@ func TestDataFSBlockedReplyStaysJSON(t *testing.T) {
 	if strings.Contains(rr.Body.String(), "BEGIN RSA") || got.Result != DataFSUnknown {
 		t.Errorf("verdict %+v", got)
 	}
+}
+
+// A failed checkpoint's reason goes to the failed-checkpoint list (a
+// ConfigMap): its error, which can name a signed URL, is redacted first.
+func TestRedactSinks_FailedCheckpointList(t *testing.T) {
+	eachSecret(t, func(t *testing.T, s plantedSecret) {
+		kc := k8sfake.NewSimpleClientset()
+		a := &Agent{kubeClient: kc, log: sinkLogger(io.Discard)}
+		if err := a.criuRestorer().markFailed(context.Background(), "c1", errors.New("restore failed: "+planted(markCaller, s))); err != nil {
+			t.Fatal(err)
+		}
+		cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuRestoreFailedConfigMap, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoSecret(t, "failed-checkpoint list", cm.Data["c1"], markCaller)
+	})
 }

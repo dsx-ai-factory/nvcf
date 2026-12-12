@@ -404,11 +404,11 @@ func failedStart(pod *corev1.Pod) string {
 	if t == nil || failures < gpushareFailedStarts {
 		return ""
 	}
-	s := fmt.Sprintf("container %s failed %d times; last: %s, exit code %d, signal %d", name, failures, t.Reason, t.ExitCode, t.Signal)
-	// The termination message is the workload's own text: redacted before
-	// it is cut, as a cut can split a secret past recognition.
-	if m := strings.TrimSpace(redact.String(t.Message)); m != "" {
-		s += ": " + truncateMiddle(m, terminationMessageMax)
+	s := fmt.Sprintf("container %s failed %d times; last: %s, exit code %d, signal %d", name, failures, kubeReasonOf(t.Reason), t.ExitCode, t.Signal)
+	// The termination message is the workload's own text: only the
+	// failures it shows are kept (tenant_text.go).
+	if sigs := scanText(t.Message); len(sigs) > 0 {
+		s += "; its termination message shows " + formatSignatures(sigs)
 	}
 	return s
 }
@@ -460,8 +460,9 @@ const killEventSlack = 5 * time.Second
 
 // kubeletKill is why the kubelet killed container of pod in its failed
 // run t, from the pod's events: the "Killing" (e.g. "Container main failed
-// liveness probe, will be restarted") and the probe failure before it
-// ("Liveness probe failed: …") that happened during t, from its start to
+// liveness probe, will be restarted") and the probe failure before it (its
+// signatures only: its message quotes the probe's output; eventShapeOf)
+// that happened during t, from its start to
 // its end (killEventSlack after it); "" when no event of t says so or the
 // events cannot be read. Exit code 137 alone does not tell a probe's kill
 // from any other SIGKILL, and an earlier run's kill is not t's.
@@ -506,9 +507,12 @@ func (a *Agent) kubeletKill(ctx context.Context, pod *corev1.Pod, container stri
 	if killing == nil {
 		return ""
 	}
-	why := "the kubelet: " + killing.Message
+	// Their messages are kept only as tenant_text.go keeps an event's: the
+	// Killing's when it is the kubelet's template, the probe failure's
+	// signatures (its message quotes the probe's output).
+	why := "the kubelet: " + eventShapeOf(killing).String()
 	if unhealthy != nil && !eventTime(unhealthy).After(eventTime(killing)) {
-		why += " (" + unhealthy.Message + ")"
+		why += ", after " + eventShapeOf(unhealthy).String()
 	}
 	return truncateMiddle(why, terminationMessageMax)
 }
@@ -609,8 +613,9 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 		return
 	}
 	log.Warn("gpushare: the pod never started under the library; its configuration falls back to the cachedir without it, and the pod is replaced")
-	// Its logs go with it: the end of the failed run's, into the agent's.
-	c.a.logFailedRunTail(ctx, pod, gpuContainer(pod), log, "gpushare: the end of the failed run's log, before the pod is replaced")
+	// Its logs go with it: where the failed run's was and what it showed,
+	// into the agent's.
+	c.a.logFailedRunSignatures(ctx, pod, gpuContainer(pod), log, "gpushare: the failed run's log, before the pod is replaced")
 	if err := c.a.deletePodRetrying(ctx, pod.Namespace, pod.Name, pod.UID); err != nil {
 		log.WithError(err).Warn("gpushare: cannot delete the pod; its replacement will be admitted without the library")
 	}
@@ -1578,8 +1583,9 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 	}, true
 }
 
-// logFirstFailedRun logs, once per pod, the end of the log of the first
-// run of its GPU container that failed under the library. By the time
+// logFirstFailedRun logs, once per pod, where the log of the first run of
+// its GPU container that failed under the library is, and the failures it
+// shows (logFailedRunSignatures). By the time
 // gpushareFailedStarts runs have failed and the pod is replaced, the
 // kubelet keeps only the last run's log; in a gang that run often fails
 // only because a peer restarted, and the first one says why.
@@ -1594,7 +1600,7 @@ func (c *criuAutoRestorer) logFirstFailedRun(ctx context.Context, pod *corev1.Po
 	}
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
 		"failure": fmt.Sprintf("%s, exit code %d, signal %d", t.Reason, t.ExitCode, t.Signal)})
-	if !c.a.logFailedRunTail(ctx, pod, name, log, "gpushare: the first failed run's log under the library") {
+	if !c.a.logFailedRunSignatures(ctx, pod, name, log, "gpushare: the first failed run's log under the library") {
 		c.attempted.Delete(key) // not read: the pod's next event tries again
 	}
 }

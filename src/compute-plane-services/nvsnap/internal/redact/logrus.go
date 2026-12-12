@@ -5,7 +5,9 @@ package redact
 
 import (
 	"fmt"
+	"reflect"
 	"regexp"
+	"time"
 
 	"github.com/sirupsen/logrus"
 )
@@ -36,7 +38,11 @@ func Install(l *logrus.Logger) {
 // secretField is a field key that names a secret (password, hfToken,
 // api_key): its value is replaced whatever it is. Not key, overlayKey or
 // max_tokens, which name no secret.
-var secretFieldRE = regexp.MustCompile(`(?i)(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|credentials?|authorization|cookies?|signature|api_?keys?|access_?keys?|private_?keys?|secret_?keys?)$`)
+var secretFieldRE = regexp.MustCompile(`(?i)(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|credentials?|auths?|authorization|cookies?|signature|api_?keys?|access_?keys?|private_?keys?|secret_?keys?)$`)
+
+// SecretName is whether a field's or an attribute's name names a secret:
+// its value is replaced whatever it is.
+func SecretName(k string) bool { return secretFieldRE.MatchString(k) }
 
 // hook redacts an entry in place. logrus hands hooks and the formatter a
 // copy of the entry (Entry.Dup), with its own Data, so the caller's entry
@@ -84,9 +90,31 @@ func Value(v any) any {
 			out[i] = String(x[i])
 		}
 		return out
-	default:
+	case time.Time, time.Duration:
+		return v
+	}
+	// A struct, a map, a pointer or a slice of anything but scalars prints
+	// as Go's %v, whose text has no key a pattern can find
+	// ({admin s3cret}): it is replaced whole, by its type.
+	switch k := reflect.TypeOf(v).Kind(); {
+	case k == reflect.String:
+		return String(fmt.Sprint(v))
+	case k == reflect.Bool, k >= reflect.Int && k <= reflect.Complex128:
+		return v
+	case (k == reflect.Slice || k == reflect.Array) && scalarKind(reflect.TypeOf(v).Elem().Kind()),
+		k == reflect.Map && scalarKind(reflect.TypeOf(v).Key().Kind()) && scalarKind(reflect.TypeOf(v).Elem().Kind()):
 		return changed(v, fmt.Sprint(v))
 	}
+	if s, ok := v.(fmt.Stringer); ok && reflect.TypeOf(v).Kind() != reflect.Struct && reflect.TypeOf(v).Kind() != reflect.Pointer {
+		return String(s.String())
+	}
+	return fmt.Sprintf("[REDACTED: %T]", v)
+}
+
+// scalarKind is whether a value of kind k prints as itself: a number, a
+// boolean or a string.
+func scalarKind(k reflect.Kind) bool {
+	return k == reflect.String || k == reflect.Bool || (k >= reflect.Int && k <= reflect.Complex128)
 }
 
 // changed is v, or text redacted when redaction changes it.

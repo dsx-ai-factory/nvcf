@@ -59,19 +59,19 @@ func main() {
 		switch os.Args[1] {
 		case "placeholder-files":
 			if err := placeholderFilesExec(); err != nil {
-				fmt.Fprintln(os.Stderr, "placeholder-files:", err)
+				fmt.Fprintln(redact.Writer(os.Stderr), "placeholder-files:", err)
 				os.Exit(1)
 			}
 			return
 		case "pidns-dump-exec":
 			if err := pidNSDumpExec(os.Args[2:]); err != nil {
-				fmt.Fprintln(os.Stderr, "pidns-dump-exec:", err)
+				fmt.Fprintln(redact.Writer(os.Stderr), "pidns-dump-exec:", err)
 				os.Exit(1)
 			}
 			return
 		case "pidns-restore-exec":
 			if err := pidNSRestoreExec(os.Args[2:]); err != nil {
-				fmt.Fprintln(os.Stderr, "pidns-restore-exec:", err)
+				fmt.Fprintln(redact.Writer(os.Stderr), "pidns-restore-exec:", err)
 				os.Exit(1)
 			}
 			return
@@ -388,7 +388,7 @@ func main() {
 	agent.KubeClientQPS = float32(*kubeQPS)
 	if raw := os.Getenv("NVSNAP_CRIU_CAPTURE_OPT_IN"); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &config.CaptureOptIn); err != nil {
-			fmt.Fprintln(os.Stderr, "NVSNAP_CRIU_CAPTURE_OPT_IN is not a valid opt-in list; ignoring it:", err)
+			fmt.Fprintln(redact.Writer(os.Stderr), "NVSNAP_CRIU_CAPTURE_OPT_IN is not a valid opt-in list; ignoring it:", err)
 			config.CaptureOptIn = nil
 		}
 	}

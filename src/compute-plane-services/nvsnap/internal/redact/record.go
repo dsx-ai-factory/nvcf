@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 )
 
 // Record is a JSON document every string of which is a Text: what a
@@ -33,8 +34,14 @@ var (
 // whose dynamic type is not known; bytes, which encode as a string; a
 // type with its own JSON or text encoding): every string a Record holds
 // has been through String.
-func JSON(v any) (Record, error) {
-	if err := onlyText(reflect.TypeOf(v), nil); err != nil {
+func JSON(v any) (Record, error) { return JSONOf(v) }
+
+// JSONOf is JSON, allowing also the derived types: types whose values
+// are never free or tenant text (constants, validated names, catalogue
+// IDs, a time.Time), which their package's constructors alone make and
+// its tests prove.
+func JSONOf(v any, derived ...reflect.Type) (Record, error) {
+	if err := onlyText(reflect.TypeOf(v), derived, nil); err != nil {
 		return Record{}, err
 	}
 	b, err := json.Marshal(v)
@@ -45,11 +52,11 @@ func JSON(v any) (Record, error) {
 }
 
 // onlyText fails when t can hold a string that is not a Text.
-func onlyText(t reflect.Type, seen []reflect.Type) error {
+func onlyText(t reflect.Type, derived, seen []reflect.Type) error {
 	if t == nil {
 		return fmt.Errorf("redact: nil has no type")
 	}
-	if t == textType {
+	if t == textType || slices.Contains(derived, t) {
 		return nil
 	}
 	for _, s := range seen {
@@ -69,21 +76,21 @@ func onlyText(t reflect.Type, seen []reflect.Type) error {
 		if t.Elem().Kind() == reflect.Uint8 {
 			return fmt.Errorf("redact: %s encodes as an unredacted string; use redact.Text", t)
 		}
-		return onlyText(t.Elem(), seen)
+		return onlyText(t.Elem(), derived, seen)
 	case reflect.Pointer:
-		return onlyText(t.Elem(), seen)
+		return onlyText(t.Elem(), derived, seen)
 	case reflect.Map:
 		if t.Key().Kind() == reflect.String && t.Key() != textType {
 			return fmt.Errorf("redact: map key %s can hold unredacted text", t.Key())
 		}
-		return onlyText(t.Elem(), seen)
+		return onlyText(t.Elem(), derived, seen)
 	case reflect.Struct:
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
 			if !f.IsExported() || f.Tag.Get("json") == "-" {
 				continue // not encoded
 			}
-			if err := onlyText(f.Type, seen); err != nil {
+			if err := onlyText(f.Type, derived, seen); err != nil {
 				return fmt.Errorf("field %s: %w", f.Name, err)
 			}
 		}

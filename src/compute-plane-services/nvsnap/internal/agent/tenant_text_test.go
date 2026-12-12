@@ -1,0 +1,323 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+// catalogueSamples is a line each catalogue row must recognize.
+var catalogueSamples = map[sigID]string{
+	"cuda.oom":                   "torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB",
+	"cuda.illegal_address":       "RuntimeError: CUDA error: an illegal memory access was encountered",
+	"cuda.ecc_uncorrectable":     "CUDA error: uncorrectable ECC error encountered",
+	"cuda.launch_failure":        "CUDA error: unspecified launch failure",
+	"cuda.no_device":             "RuntimeError: no CUDA-capable device is detected",
+	"cuda.driver_too_old":        "CUDA driver version is insufficient for CUDA runtime version",
+	"cuda.not_initialized":       "cuInit failed: CUDA_ERROR_NOT_INITIALIZED",
+	"xid.13":                     "NVRM: Xid (PCI:0000:3b:00): 13, Graphics Exception",
+	"xid.31":                     "NVRM: Xid (PCI:0000:3b:00): 31, pid=1, Ch 00000008, intr 10000000",
+	"xid.43":                     "NVRM: Xid (PCI:0000:3b:00): 43, pid=1, Ch 00000008",
+	"xid.48":                     "NVRM: Xid (PCI:0000:3b:00): 48, An uncorrectable double bit error",
+	"xid.63":                     "NVRM: Xid (PCI:0000:3b:00): 63, Row remapping event",
+	"xid.64":                     "NVRM: Xid (PCI:0000:3b:00): 64, Row remapping failure",
+	"xid.74":                     "NVRM: Xid (PCI:0000:3b:00): 74, NVLink: fatal error",
+	"xid.79":                     "NVRM: Xid (PCI:0000:3b:00): 79, GPU has fallen off the bus.",
+	"xid.94":                     "NVRM: Xid (PCI:0000:3b:00): 94, Contained ECC error",
+	"xid.95":                     "NVRM: Xid (PCI:0000:3b:00): 95, Uncontained ECC error",
+	"nccl.system_error":          "NCCL error in: init.cc:1, unhandled system error (run with NCCL_DEBUG=INFO for details)",
+	"nccl.internal_error":        "ncclInternalError: Internal check failed.",
+	"nccl.unhandled_cuda_error":  "NCCL error in: enqueue.cc:1, unhandled cuda error",
+	"nccl.remote_error":          "NCCL error: remote process exited or there was a network error",
+	"nccl.invalid_usage":         "ncclInvalidUsage: This usually reflects invalid usage of NCCL library.",
+	"nccl.watchdog_timeout":      "[Rank 3] Watchdog caught collective operation timeout: WorkNCCL(SeqNum=1)",
+	"py.RuntimeError":            "RuntimeError: Engine core initialization failed.",
+	"py.torch.OutOfMemoryError":  "torch.cuda.OutOfMemoryError: out of memory",
+	"py.ValueError":              "ValueError: max_model_len is larger than the model's",
+	"py.KeyError":                "KeyError: 'model.layers.0.weight'",
+	"py.ImportError":             "ImportError: cannot import name 'x' from 'y'",
+	"py.ModuleNotFoundError":     "ModuleNotFoundError: No module named 'flash_attn'",
+	"py.AssertionError":          "AssertionError",
+	"py.OSError":                 "OSError: [Errno 28] model not found",
+	"py.FileNotFoundError":       "FileNotFoundError: [Errno 2] No such file",
+	"py.ConnectionError":         "ConnectionError: peer closed",
+	"py.TimeoutError":            "TimeoutError: timed out waiting for workers",
+	"py.EngineDeadError":         "vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue.",
+	"hf.GatedRepoError":          "huggingface_hub.errors.GatedRepoError: 401 Client Error.",
+	"hf.RepositoryNotFoundError": "huggingface_hub.errors.RepositoryNotFoundError: 404 Client Error.",
+	"proc.segfault":              "Segmentation fault (core dumped)",
+	"proc.core_dumped":           "Aborted (core dumped)",
+	"proc.bad_alloc":             "what():  std::bad_alloc",
+	"proc.terminate_called":      "terminate called after throwing an instance of 'c10::Error'",
+	"proc.killed":                "Killed",
+	"env.addr_in_use":            "OSError: [Errno 98] Address already in use",
+	"env.no_space":               "OSError: [Errno 28] No space left on device",
+	"env.permission_denied":      "PermissionError: [Errno 13] Permission denied: '/models'",
+	"env.conn_refused":           "dial tcp 10.0.0.1:2379: connect: connection refused ECONNREFUSED",
+	"probe.liveness_failed":      "Liveness probe failed: HTTP probe failed with statuscode: 503",
+	"probe.readiness_failed":     "Readiness probe failed: Get \"http://10.0.0.1:8000/health\": context deadline exceeded",
+	"probe.startup_failed":       "Startup probe failed: dial tcp 10.0.0.1:8000: connect: connection refused",
+	"probe.errored":              "Liveness probe errored: rpc error: code = Unknown",
+}
+
+// Every catalogue row recognizes its sample, and every row has one.
+func TestFailureCatalogue_EachRowRecognizesItsSample(t *testing.T) {
+	for _, r := range failureCatalogue {
+		sample, ok := catalogueSamples[r.id]
+		if !ok {
+			t.Errorf("row %s has no sample", r.id)
+			continue
+		}
+		if !slices.ContainsFunc(scanText(sample), func(s signature) bool { return s.ID == r.id }) {
+			t.Errorf("row %s does not recognize %q: %v", r.id, sample, scanText(sample))
+		}
+	}
+	if got := scanText("INFO: Started server process\nINFO: all good"); len(got) != 0 {
+		t.Errorf("a clean log has signatures %v", got)
+	}
+	// A Python exception no row names is counted, and only by its ID.
+	if got := scanText("mylib.errors.QuotaExceededError: quota sk-QzOther0123"); len(got) != 1 || got[0] != (signature{pyOther, 1}) {
+		t.Errorf("unknown exception: %v", got)
+	}
+	// Counts are of lines.
+	if got := scanText(strings.Repeat(catalogueSamples["cuda.oom"]+"\n", 3)); len(got) == 0 || got[0] != (signature{"cuda.oom", 3}) {
+		t.Errorf("counts %v", got)
+	}
+}
+
+// Signatures keep nothing of the text but catalogue IDs: every review
+// shape, with a sample beside it, yields IDs and counts only.
+func TestFailureCatalogue_KeepsOnlyIDs(t *testing.T) {
+	ids := map[sigID]bool{pyOther: true}
+	for _, r := range failureCatalogue {
+		ids[r.id] = true
+	}
+	var samples []string
+	for _, sample := range catalogueSamples {
+		samples = append(samples, sample)
+	}
+	for _, shape := range tenantShapes() {
+		{
+			sigs := scanText(shape.in + "\n" + strings.Join(samples, "\n"))
+			b, _ := json.Marshal(sigs)
+			if len(sigs) < len(failureCatalogue) || strings.Contains(string(b), shape.secret) {
+				t.Fatalf("%s: signatures %s hold the secret, or miss a row", shape.name, b)
+			}
+			for _, s := range sigs {
+				if !ids[s.ID] {
+					t.Fatalf("signature %q is not a catalogue ID", s.ID)
+				}
+			}
+		}
+	}
+}
+
+// An allowlisted reason keeps its message only when the message is that
+// reason's template: a planted secret in it, or any other text, drops it.
+// Unhealthy, Failed and an unknown reason never keep it.
+func TestEventMessage_OnlyAReasonsTemplate(t *testing.T) {
+	secret := "QzEventSecret0123"
+	for _, tc := range []struct {
+		reason, msg string
+		keep        bool
+	}{
+		{"Scheduled", "Successfully assigned fn/engine-0 to node-a", true},
+		{"Scheduled", "Successfully assigned fn/engine-0 to node-a " + secret, false},
+		{"Pulling", `Pulling image "nvcr.io/nvidia/vllm:25.01"`, true},
+		{"Pulling", `Pulling image "nvcr.io/nvidia/vllm:25.01" token=` + secret, false},
+		{"Pulled", `Successfully pulled image "nvcr.io/nvidia/vllm:25.01" in 1.2s (1.2s including waiting). Image size: 123 bytes.`, true},
+		{"Pulled", `Container image "nvcr.io/nvidia/vllm:25.01" already present on machine`, true},
+		{"Pulled", `Container image "` + secret + `:x@y" present`, false},
+		{"Created", "Created container: engine", true},
+		{"Created", "Created container engine", true},
+		{"Started", "Started container engine", true},
+		{"Started", "Started container engine\n" + secret, false},
+		{"Killing", "Container engine failed liveness probe, will be restarted", true},
+		{"Killing", "Stopping container engine", true},
+		{"Killing", "Container engine failed liveness probe, will be restarted: " + secret, false},
+		{"BackOff", "Back-off restarting failed container engine in pod engine-0_fn(0b7c3a59-1c2d-4e5f-8a9b-0c1d2e3f4a5b)", true},
+		{"BackOff", "Back-off restarting failed container engine " + secret, false},
+		{"Unhealthy", "Liveness probe failed: HTTP probe failed with statuscode: 503", false},
+		{"Failed", "Error: ErrImagePull", false},
+		{"FailedMount", "MountVolume.SetUp failed for volume \"x\"", false},
+		{"SomethingNew", "Started container engine", false},
+	} {
+		ev := &corev1.Event{Reason: tc.reason, Message: tc.msg}
+		got := eventMessage(ev)
+		if (got != "") != tc.keep {
+			t.Errorf("%s %q: kept %q, want kept %v", tc.reason, tc.msg, got, tc.keep)
+		}
+		shape := eventShapeOf(ev)
+		b, _ := json.Marshal(shape)
+		if strings.Contains(string(b), secret) {
+			t.Errorf("%s: the event's shape holds the secret: %s", tc.reason, b)
+		}
+	}
+}
+
+// A log line longer than the scanner's bound is scanned by its head and
+// skipped; the scan keeps the pointer and the signatures, never the text.
+func TestScanTenantLog_LongLinesAndPointer(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	secret := "QzLongLineSecret0123"
+	body := strings.Repeat("x", 2*tenantLineMax) + " " + secret + "\n" + catalogueSamples["cuda.oom"] + "\n" + secret + "\n"
+	a.kubeClient = plantedLogs{Interface: cs, body: body, previous: body}
+	pod := withLibrary(crashing(enginePod(0), 2, 137))
+	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s := a.scanTenantLog(context.Background(), pod, "engine", runPrevious)
+	want := logPointer{Namespace: "fn", Pod: "engine-0", UID: "uid-0", Container: "engine", RestartCount: 2, Run: runPrevious}
+	if s.Pointer != want || s.Lines != 3 || s.LongLines != 1 || !s.Err.Empty() || len(s.Signatures) == 0 || s.Signatures[0].ID != "cuda.oom" {
+		t.Errorf("scan %+v", s)
+	}
+	b, _ := json.Marshal(s)
+	if strings.Contains(string(b), secret) || strings.Contains(formatSignatures(s.Signatures), secret) {
+		t.Errorf("the scan holds the secret: %s", b)
+	}
+	for k, v := range s.fields() {
+		if str, ok := v.(string); ok && strings.Contains(str, secret) {
+			t.Errorf("field %s holds the secret", k)
+		}
+	}
+}
+
+// Every row has keys, so that a line runs only the patterns it may
+// match (a regexp pass is about 30 MB/s); and a key never hides a match:
+// each row's sample holds one, and so does every match of its pattern in
+// a line of all the samples.
+func TestFailureCatalogue_KeysPrefilterEveryRow(t *testing.T) {
+	var all []string
+	for _, l := range catalogueSamples {
+		all = append(all, l)
+	}
+	joined := []byte(strings.Join(all, " | "))
+	for i := range catalogueRows {
+		r := &catalogueRows[i]
+		if len(r.keys) == 0 {
+			t.Errorf("%s: no keys; every line runs its pattern", r.id)
+			continue
+		}
+		if sample := catalogueSamples[r.id]; sample != "" && !r.mayMatch([]byte(sample)) {
+			t.Errorf("%s: its keys %q miss its sample %q", r.id, r.keys, sample)
+		}
+		for _, m := range r.re.FindAll(joined, -1) {
+			if !r.mayMatch(m) {
+				t.Errorf("%s: match %q holds none of its keys %q", r.id, m, r.keys)
+			}
+		}
+	}
+}
+
+// serverLogs answers a log read as the API server does: the last
+// TailLines lines of log, then at most LimitBytes bytes of their start.
+func serverLogs(log string) func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+	return func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+		lines := strings.SplitAfter(log, "\n")
+		if o.TailLines != nil && int64(len(lines)) > *o.TailLines {
+			lines = lines[int64(len(lines))-*o.TailLines:]
+		}
+		out := strings.Join(lines, "")
+		if o.LimitBytes != nil && int64(len(out)) > *o.LimitBytes {
+			out = out[:*o.LimitBytes]
+		}
+		return []byte(out), nil
+	}
+}
+
+// A window of long lines larger than any byte bound still has its end
+// scanned, where a failure says why: the server's LimitBytes would keep
+// the window's start and cut the end.
+func TestScanTenantLog_ScansTheEndOfALongWindow(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&b, "line %d %s\n", i, strings.Repeat("x", 200<<10))
+	}
+	b.WriteString(catalogueSamples["cuda.illegal_address"] + "\n")
+	a.kubeClient = plantedLogs{Interface: cs, read: serverLogs(b.String())}
+	pod := withLibrary(crashing(enginePod(0), 2, 137))
+	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s := a.scanTenantLog(context.Background(), pod, "engine", runPrevious)
+	if s.Lines != 61 || s.LongLines != 60 || s.Cut || !strings.Contains(formatSignatures(s.Signatures), "cuda.illegal_address x1") {
+		t.Errorf("scan: %d lines, %d long, cut %v, signatures %s; want 61, 60, not cut, cuda.illegal_address x1 among them",
+			s.Lines, s.LongLines, s.Cut, formatSignatures(s.Signatures))
+	}
+}
+
+// A read past tenantLogBytes stops there, and the scan says so.
+func TestScanTenantLog_MarksAReadCutAtItsBound(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	line := strings.Repeat("y", tenantLineMax-1) + "\n"
+	body := strings.Repeat(line, tenantLogBytes/len(line)+2)
+	a.kubeClient = plantedLogs{Interface: cs, body: body, previous: body}
+	pod := withLibrary(crashing(enginePod(0), 2, 137))
+	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if s := a.scanTenantLog(context.Background(), pod, "engine", runPrevious); !s.Cut || !s.Err.Empty() {
+		t.Errorf("scan cut %v, error %q: want cut, no error", s.Cut, s.Err.String())
+	}
+}
+
+// The types that leave tenant_text.go, and the evidence made of them, hold
+// no string but the derived types: the proof, with the guard's rules on
+// their makers, that no tenant text reaches a sink through them.
+func TestTenantTypes_HoldNoFreeText(t *testing.T) {
+	allowed := map[reflect.Type]bool{reflect.TypeFor[time.Time](): true}
+	for _, d := range derivedTypes {
+		allowed[d] = true
+	}
+	var walk func(path string, ty reflect.Type, seen map[reflect.Type]bool)
+	walk = func(path string, ty reflect.Type, seen map[reflect.Type]bool) {
+		if allowed[ty] || seen[ty] {
+			return
+		}
+		seen[ty] = true
+		switch ty.Kind() {
+		case reflect.String, reflect.Interface, reflect.Map, reflect.Func, reflect.Chan, reflect.UnsafePointer:
+			t.Errorf("%s is %s: it could hold tenant text", path, ty)
+		case reflect.Slice, reflect.Array, reflect.Pointer:
+			if ty.Elem().Kind() == reflect.Uint8 {
+				t.Errorf("%s is %s: bytes", path, ty)
+				return
+			}
+			walk(path+"[]", ty.Elem(), seen)
+		case reflect.Struct:
+			for i := range ty.NumField() {
+				walk(path+"."+ty.Field(i).Name, ty.Field(i).Type, seen)
+			}
+		}
+	}
+	for _, ty := range []reflect.Type{reflect.TypeFor[logScan](), reflect.TypeFor[gpushareEvidence](), reflect.TypeFor[eventShape](),
+		reflect.TypeFor[probeShape](), reflect.TypeFor[terminationShape](), reflect.TypeFor[signature]()} {
+		walk(ty.Name(), ty, map[reflect.Type]bool{})
+	}
+	// The derived types are strings: their makers are the guard's business
+	// (derivedMakers); ourError is the one redact.Text, of an error.
+	for _, d := range derivedTypes {
+		if d != reflect.TypeFor[ourError]() && d.Kind() != reflect.String {
+			t.Errorf("derived type %s is not a string type", d)
+		}
+	}
+	if _, err := tenantRecord(struct{ S string }{"x"}); err == nil {
+		t.Error("tenantRecord took a plain string")
+	}
+	if _, err := tenantRecord(gpushareEvidence{UID: types.UID("u")}); err != nil {
+		t.Errorf("tenantRecord refused the evidence: %v", err)
+	}
+}
