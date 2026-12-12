@@ -532,18 +532,22 @@ func mainThreadExited(procBase string, pids []int) int {
 }
 
 // containerPIDs returns the processes of the container whose init is host
-// pid initPID: those of its cgroup, or initPID alone when the cgroup
-// cannot be read.
-func containerPIDs(procBase string, initPID int) []int {
+// pid initPID: those of its cgroup. A cgroup that cannot be read is an
+// error, never the init alone: a check over an incomplete list would pass
+// a process it never read.
+func containerPIDs(procBase string, initPID int) ([]int, error) {
 	cg, err := processCgroup(procBase, initPID)
 	if err != nil {
-		return []int{initPID}
+		return nil, err
 	}
 	pids, err := cgroupPIDs(filepath.Join(cgroupRoot(), cg))
-	if err != nil || len(pids) == 0 {
-		return []int{initPID}
+	if err != nil {
+		return nil, err
 	}
-	return pids
+	if len(pids) == 0 {
+		return nil, fmt.Errorf("cgroup %s lists no process", cg)
+	}
+	return pids, nil
 }
 
 // cgroupPIDs lists the processes of cgroup dir.

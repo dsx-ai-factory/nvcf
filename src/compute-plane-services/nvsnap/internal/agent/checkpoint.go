@@ -687,13 +687,6 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		"image":       containerInfo.Image,
 	})
 
-	// Refused before anything is frozen or closed (the external TCP close
-	// below destroys the workload's connections): CRIU cannot dump a
-	// process whose main thread exited while its other threads run.
-	if pid := mainThreadExited(hostProcBase(), containerPIDs(hostProcBase(), int(containerInfo.PID))); pid != 0 {
-		return nil, fmt.Errorf("process %d: %s", pid, mainThreadExitedText)
-	}
-
 	// Resolve the source container's overlay upperdir AND its mount
 	// table BEFORE the dump, while /proc/<pid>/mountinfo is still
 	// readable. The upperdir directory persists on the host after the
@@ -745,6 +738,18 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 			log.WithFields(logrus.Fields{"requested_path": req.CapturePath, "nvsnap_default_capture_path": os.Getenv("NVSNAP_DEFAULT_CAPTURE_PATH")}).Info("redirecting checkpoint to rootfs capture path")
 			return nil, &BackendRedirectError{Backend: backend}
 		}
+	}
+
+	// Refused before anything is frozen or closed (the external TCP close
+	// below destroys the workload's connections): CRIU cannot dump a
+	// process whose main thread exited while its other threads run. After
+	// the rootfs redirect, which does not run CRIU.
+	pids, perr := containerPIDs(hostProcBase(), int(containerInfo.PID))
+	if perr != nil {
+		return nil, fmt.Errorf("cannot list the container's processes to check them for CRIU: %w", perr)
+	}
+	if pid := mainThreadExited(hostProcBase(), pids); pid != 0 {
+		return nil, fmt.Errorf("process %d: %s", pid, mainThreadExitedText)
 	}
 
 	// Step 2: Find GPU processes

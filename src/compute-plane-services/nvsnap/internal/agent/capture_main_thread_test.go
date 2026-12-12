@@ -4,6 +4,7 @@
 package agent
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -136,7 +137,28 @@ func TestContainerPIDs_FindsAProcessBesideTheInit(t *testing.T) {
 	if _, err := processCgroup("/proc", os.Getpid()); err != nil {
 		t.Skipf("no cgroup v2 here: %v", err)
 	}
-	if pids := containerPIDs("/proc", os.Getpid()); !slices.Contains(pids, pid) {
-		t.Errorf("the processes of this test's cgroup %v lack its child %d", pids, pid)
+	if pids, err := containerPIDs("/proc", os.Getpid()); err != nil || !slices.Contains(pids, pid) {
+		t.Errorf("the processes of this test's cgroup %v (%v) lack its child %d", pids, err, pid)
+	}
+}
+
+// A container whose processes cannot be listed is refused, not checked
+// through its init alone.
+func TestContainerPIDs_UnreadableIsAnError(t *testing.T) {
+	if pids, err := containerPIDs(t.TempDir(), 4242); err == nil {
+		t.Errorf("processes %v of a container whose cgroup cannot be read, want an error", pids)
+	}
+}
+
+// A rootfs capture does not run CRIU: a request for it is redirected, not
+// refused, whatever the process's main thread did.
+func TestCheckpoint_MainThreadExitedRootfsIsRedirected(t *testing.T) {
+	pid := startLeaderExitedHelper(t)
+	t.Setenv("NVSNAP_DISABLE_CUDA", "")
+	a := &Agent{log: logrus.New(), runtime: pidRuntime{pid: uint32(pid), id: "0123456789abcdef0123"}} //nolint:gosec // a test pid
+	_, err := a.Checkpoint(t.Context(), CheckpointRequest{Namespace: "ns", PodName: "p", CapturePath: capturePathRootfs})
+	var redirect *BackendRedirectError
+	if !errors.As(err, &redirect) {
+		t.Errorf("rootfs checkpoint of a process whose main thread exited: %v, want a redirect", err)
 	}
 }

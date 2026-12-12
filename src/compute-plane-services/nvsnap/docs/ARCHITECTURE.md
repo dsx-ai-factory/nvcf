@@ -296,7 +296,7 @@ refuses unless every check passes:
 | Every member passes the preflight (spec and host checks) | `capture_preflight.go` `capturePreflight` |
 | No GPU pod names its own instance in a way a restore would break | `criu_group.go` `identityBlocksCapture` |
 
-The preflight's host checks read every member's processes on its node. Two kinds of state CRIU cannot dump block
+The preflight's host checks read every member's processes on its node. Three things CRIU cannot dump block
 the capture before anything is frozen, each finding naming the process:
 
 - RDMA devices open or mapped (`/dev/infiniband/uverbs*`, `rdma_cm`): CRIU cannot dump them
@@ -319,7 +319,7 @@ A refused instance keeps running. A refusal is of a namespace, by its UID, and o
 it: while the record holds that pair, later instances in that namespace fall back to the cachedir
 (`criuFallbackReason`): they restore a cachedir capture once one is complete, and start cold until then. A refusal
 froze nothing, so any other namespace of the configuration (a later deployment, or the same name recreated) is
-preflighted again. A refusal recorded there (`configurationRefusal`: today an MPTCP socket block) is added to the
+preflighted again. A refusal recorded there (`configurationRefusal`: an MPTCP socket or a main-thread block) is added to the
 record beside the earlier ones; any other block only skips that capture and records nothing. So once a namespace's
 refusal is recorded, its later instances are not preflighted again under that bundle; a block that records nothing
 leaves the next instance to be preflighted. A new bundle, with attempts left, tries CRIU again everywhere (design/CRIU-CAPTURE-FALLBACK.md 2.5).

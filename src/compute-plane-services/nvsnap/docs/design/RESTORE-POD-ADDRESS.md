@@ -153,15 +153,16 @@ proven again after the open). When liveness is not proven either way, the keeper
 long as the placeholder runs.
 
 The capture opens a workload's root through the same lookup (`openProcessRoot`, under `openWorkloadDir`): its
-`/etc/hosts` for the pod's names and its replay mounts (`tarMount`, `emptyDirOver`). A missing root is an error, never
-an empty or skipped mount. The capture does not take a workload whose main thread exited while other threads serve:
+`/etc/hosts` for the pod's names and its replay mounts (`tarMount`, `emptyDirOver`). On a missing root these helpers
+return an error, not an empty mount (the replay-mount snapshot logs that error and leaves the mount out). The capture does not take a workload whose main thread exited while other threads serve:
 CRIU refuses to dump such a process (`Zombies with threads are not supported`, upstream `criu/seize.c`), and many of
 the capture's other reads fail for it (the leader's `mountinfo`, `net/`, `ns/net` and `fd/` fail; its `maps` reads
 empty). Both captures
 refuse it first, before anything is frozen or any connection is closed (`mainThreadExited` in
 `internal/agent/capture_preflight.go`, over every process of the container): the group preflight blocks it as a
 refusal of the configuration (the instance falls back to the cachedir), and the direct capture (`Checkpoint`) returns
-`the process's main thread exited; CRIU cannot dump it`.
+`the process's main thread exited; CRIU cannot dump it` after its rootfs redirect (which runs no CRIU). A container
+whose processes cannot be listed is refused too, not checked through its init alone.
 
 The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
