@@ -1301,7 +1301,9 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len)
  * suspend between the run lock and the markers' second check; "checked"
  * and "send" in signal_holder, after the caller checked the group and
  * after the old result is gone, before the signal; "reported" in the
- * holder, after it wrote its stop or resume result. */
+ * holder, after it wrote its stop or resume result; "unlink" in the
+ * holder, before it removes the markers after a stop or resume; "stale"
+ * before an earlier process's marker is removed. */
 #ifndef TOOL_HOOK
 #define TOOL_HOOK(name, pid) do {} while (0)
 #endif
@@ -1359,10 +1361,14 @@ static int state_exists(const char *name)
     return d >= 0 && faccessat(d, name, F_OK, AT_SYMLINK_NOFOLLOW) == 0;
 }
 
-static void state_unlink(const char *name)
+/* 0 if name is gone from STATE_DIR (also: it was not there), -1 if it
+ * may still be there (printed). */
+static int state_unlink(const char *name)
 {
     int d = state_dir();
-    if (d >= 0) unlinkat(d, name, 0);
+    if (d >= 0 && (unlinkat(d, name, 0) == 0 || errno == ENOENT)) return 0;
+    fprintf(stderr, "cannot remove %s/%s: %s\n", STATE_DIR, name, d < 0 ? "no state directory" : strerror(errno));
+    return -1;
 }
 
 /* pid's start time (/proc/PID/stat field 22): 0, or -1 when it cannot be
@@ -1399,7 +1405,8 @@ static int pid_frozen(int pid)
  * marker cannot be read: it still counts); 0 if none, or one an earlier
  * process with the same pid number left (its start time differs: a
  * restarted container's /tmp), which is removed: nothing of this process
- * is suspended. A start time that was not known (0) proves nothing. */
+ * is suspended. If it cannot be removed it stays, and counts as a marker
+ * that cannot be read (1). A start time that was not known (0) proves nothing. */
 static int marker_get(int pid, int *holder, unsigned long long *hstart)
 {
     char path[256];
@@ -1416,10 +1423,13 @@ static int marker_get(int pid, int *holder, unsigned long long *hstart)
         return 1;
     }
     if (tstart && pid_start(pid, &now) == 0 && now != tstart) {
-        fprintf(stderr, "pid=%d: the holder marker is an earlier process's (start %llu, now %llu): removed\n", pid,
-                tstart, now);
-        state_unlink(path);
-        return 0;
+        TOOL_HOOK("stale", pid);
+        int gone = state_unlink(path) == 0;
+        fprintf(stderr, "pid=%d: the holder marker is an earlier process's (start %llu, now %llu): %s\n", pid, tstart,
+                now, gone ? "removed" : "kept, as a marker that cannot be read");
+        if (gone) return 0;
+        *hstart = 0;
+        return 1;
     }
     *holder = h;
     return 1;
@@ -2586,9 +2596,12 @@ out:;
             int ok_stop = 1;
             for (int i = 0; i < n; i++) ok_stop &= wait_all_stopped(pids[i]) == 0;
             printf("stop: all pids SIGSTOPped, holder exiting (%s)\n", ok_stop ? "ok" : "FAILED");
+            /* A marker that stays would make the pids look held: the
+             * state is not known, never "ok". */
+            TOOL_HOOK("unlink", pids[0]);
             for (int i = 0; i < n; i++) {
                 state_path(path, sizeof(path), pids[i], "holder");
-                state_unlink(path);
+                if (state_unlink(path)) ok_stop = 0;
             }
             pids_unlock();
             snprintf(line, sizeof(line), "%s %u\n", ok_stop ? "ok" : "fail", rid);
@@ -2605,16 +2618,20 @@ out:;
     }
     thaw_all(fz, n);
     printf("thawed all pids\n");
+    /* The pids run now. A marker that stays says they are suspended (a
+     * later status, stop or resume takes them for held): not "ok". */
+    int unlinked = 1;
+    TOOL_HOOK("unlink", pids[0]);
     for (int i = 0; i < n; i++) {
         state_path(path, sizeof(path), pids[i], "holder");
-        state_unlink(path);
+        if (state_unlink(path)) unlinked = 0;
     }
     pids_unlock();
-    snprintf(line, sizeof(line), "ok %u\n", rid);
+    snprintf(line, sizeof(line), "%s %u\n", unlinked ? "ok" : "unknown", rid);
     write_file(result, line);
     TOOL_HOOK("reported", pids[0]);
     free(fz);
-    return 0;
+    return unlinked ? 0 : 1;
 }
 
 static void cat_file(const char *name, long from)
@@ -2815,6 +2832,11 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, u
     }
     cat_file(log, log_off);
     state_unlink(result);
+    if (!strcmp(word, "unknown")) {
+        fprintf(stderr, "holder resumed the pids, but its marker could not be removed: state unknown\n");
+        set_result("failed", "unknown", "holder");
+        return -1;
+    }
     if (strcmp(word, "ok") != 0) {
         fprintf(stderr, "holder reported failure; pids stay frozen + CHECKPOINTED (retry)\n");
         set_result("failed", "suspended", sig == SIGUSR2 ? "holder" : "restore");

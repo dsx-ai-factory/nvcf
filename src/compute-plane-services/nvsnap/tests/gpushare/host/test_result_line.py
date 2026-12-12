@@ -149,6 +149,7 @@ HOOK_H = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 static void test_hook(const char *at, int pid)
 {
     const char *w = getenv("HOOK_AT"), *f = getenv("HOOK_FILE"), *t = getenv("HOOK_TEXT");
@@ -160,6 +161,20 @@ static void test_hook(const char *at, int pid)
         if (o) fputs(t, o), fclose(o);
     }
     if (ms) usleep((useconds_t)atoi(ms) * 1000);
+    /* $HOOK_DIRIFY: that file becomes a directory with an entry, which
+     * unlink cannot remove. */
+    /* $HOOK_UNLINK: that file is gone (someone else removed it). */
+    const char *ul = getenv("HOOK_UNLINK");
+    if (ul) unlink(ul);
+    const char *dz = getenv("HOOK_DIRIFY");
+    if (dz) {
+        char e[4096];
+        unlink(dz);
+        mkdir(dz, 0700);
+        snprintf(e, sizeof(e), "%s/x", dz);
+        FILE *o = fopen(e, "w");
+        if (o) fclose(o);
+    }
 }
 """
 
@@ -741,6 +756,69 @@ class ResultLine(unittest.TestCase):
             self.result(p, verb, "refused", "unknown", "holder")
             self.assertIn("holder changed since its group was checked", p.stderr)
         self.result(self.run_tool(tool, "resume", str(self.pid)), "resume", "ok", "resumed", "none")
+
+    def test_marker_that_cannot_be_removed_is_never_reported_ok(self):
+        # Pass 15/16 (#3985): the holder resumed or stopped the pids, but
+        # its marker stays: a later run would take a running rank for a
+        # suspended one. The state is unknown, never "ok".
+        tool, d = self.own_state_dir_tool(hook=True)
+        marker = os.path.join(d, "%d.holder" % self.pid)
+        for verb in ("resume", "stop"):
+            env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", HOOK_AT="unlink",
+                       HOOK_DIRIFY=marker)
+            s = subprocess.run([tool, "suspend", str(self.pid)], env=env, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, text=True, timeout=30)
+            self.assertEqual(s.returncode, 0, s.stderr)
+            try:
+                p = self.run_tool(tool, verb, str(self.pid))
+                if verb == "resume":
+                    self.result(p, verb, "failed", "unknown", "holder")
+                    self.assertIn("its marker could not be removed: state unknown", p.stderr)
+                else:
+                    self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+            finally:
+                if verb == "stop":
+                    os.kill(self.pid, signal.SIGCONT)
+                shutil.rmtree(marker, ignore_errors=True)
+                for _ in range(100):
+                    if self.lock_free(d, self.pid):
+                        break
+                    time.sleep(0.1)
+
+    def test_marker_already_gone_at_resume_is_ok(self):
+        # Pass 16 (#3985): a marker that is already gone when the holder
+        # removes it is removed (ENOENT): the resume is ok, never unknown.
+        tool, d = self.own_state_dir_tool(hook=True)
+        marker = os.path.join(d, "%d.holder" % self.pid)
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", HOOK_AT="unlink",
+                   HOOK_UNLINK=marker)
+        s = subprocess.run([tool, "suspend", str(self.pid)], env=env, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, text=True, timeout=30)
+        self.assertEqual(s.returncode, 0, s.stderr)
+        p = self.run_tool(tool, "resume", str(self.pid))
+        self.result(p, "resume", "ok", "resumed", "none")
+        self.assertFalse(self.marker(d))
+
+    def test_earlier_processs_marker_that_cannot_be_removed_still_counts(self):
+        # Pass 16 (#3985): a marker an earlier process left is removed; one
+        # that cannot be removed is never taken for gone. It counts, as a
+        # marker that cannot be read.
+        tool, d = self.own_state_dir_tool(hook=True)
+        self.stale_holder(d, target_start=start_time(self.pid) + 1)
+        marker = os.path.join(d, "%d.holder" % self.pid)
+        self.addCleanup(shutil.rmtree, marker, True)
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", HOOK_AT="stale",
+                   HOOK_DIRIFY=marker)
+        p = subprocess.run([tool, "suspend", str(self.pid)], env=env, capture_output=True, text=True, timeout=60)
+        self.result(p, "suspend", "refused", "suspended", "already-suspended")
+        self.assertIn("kept, as a marker that cannot be read", p.stderr)
+        # suspend checks the markers twice, and its second check finds the
+        # directory; "state" reads the marker once: that one verdict counts.
+        shutil.rmtree(marker, True)
+        self.stale_holder(d, target_start=start_time(self.pid) + 1)
+        p = subprocess.run([tool, "state", str(self.pid)], env=env, capture_output=True, text=True, timeout=60)
+        self.result(p, "state", "ok", "suspended", "none")
+        self.assertIn("kept, as a marker that cannot be read", p.stderr)
 
     def test_resume_takes_only_its_own_requests_result(self):
         # Review of #3985: a late result of another request (a stop's "ok",
