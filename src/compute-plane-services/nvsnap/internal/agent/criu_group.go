@@ -1894,11 +1894,27 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 			// (each namespace's own entry says under which bundle it was
 			// refused, and refusalRetries decides on it).
 			for k, v := range prev {
-				if strings.HasPrefix(k, refusalKeyPrefix) {
+				if strings.HasPrefix(k, refusalKeyPrefix) || k == refusalsFullKey {
 					d[k] = v
 				}
 			}
 			refusedBefore = prev[refusalKeyPrefix+nsUID] != ""
+		}
+		// Bounded (refusalsFull). At the bound, the entries of other
+		// bundles go first: kept for every bundle, they grew until the
+		// record could not be written. Still at the bound with this
+		// bundle's own, the record fails closed under this bundle: this
+		// refusal is written, and no other namespace is preflighted
+		// under the bundle to add another.
+		if refusalsFull(d) {
+			for k, v := range d {
+				if (strings.HasPrefix(k, refusalKeyPrefix) || k == refusalsFullKey) && refusalBundle(v) != bundle {
+					delete(d, k)
+				}
+			}
+		}
+		if refusalsFull(d) {
+			d[refusalsFullKey] = bundle
 		}
 		d[refusalKeyPrefix+nsUID] = token
 		d["state"], d["reason"] = criuGroupStateFailed, truncate(why, groupReasonMax)

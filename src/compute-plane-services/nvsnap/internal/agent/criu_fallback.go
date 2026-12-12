@@ -182,6 +182,33 @@ func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
 // whatever bundle, does not displace another's.
 const refusalKeyPrefix = "refused."
 
+// A refusal record holds at most refusalEntriesMax entries and
+// refusalBytesMax of data (recordRefusal). At the bound the entries of
+// other bundles than the writer's go first; still at it, the record is
+// full under the writer's bundle (refusalsFullKey), and every namespace
+// falls back under that bundle rather than be preflighted into a record
+// that cannot take its refusal. An agent of another bundle preflights
+// again; at the bound its refusal drops the full bundle's entries and
+// mark. A ConfigMap holds 1 MiB; an entry is some 130 bytes.
+const (
+	refusalEntriesMax = 2048
+	refusalBytesMax   = 512 << 10
+	refusalsFullKey   = "refusalsFull"
+)
+
+// refusalsFull reports whether refusal record data d holds as many
+// entries, or as much data, as it may.
+func refusalsFull(d map[string]string) bool {
+	n, bytes := 0, 0
+	for k, v := range d {
+		bytes += len(k) + len(v)
+		if strings.HasPrefix(k, refusalKeyPrefix) {
+			n++
+		}
+	}
+	return n >= refusalEntriesMax || bytes >= refusalBytesMax
+}
+
 // isRefusal reports a record of a preflight refusal (recordRefusal: state
 // failed, a reason with preflightRefusalPrefix), as opposed to a capture
 // that failed.
@@ -209,6 +236,9 @@ func refusedIn(d map[string]string, nsUID, bundle string) bool {
 // agents of two bundles during a rollout preflight it a bounded number of
 // times, not on every pod for good.
 func refusalRetries(d map[string]string, nsUID, bundle string) bool {
+	if full, ok := d[refusalsFullKey]; ok && full == bundle {
+		return false // full under this bundle: fails closed (refusalsFull)
+	}
 	if d[refusalKeyPrefix+nsUID] == "" {
 		return true
 	}
