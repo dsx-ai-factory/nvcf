@@ -30,13 +30,11 @@ import com.nvidia.icms.factory.UpdateEntity;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestAction;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestState;
 import com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode;
-import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2ByDayEntity;
-import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2ByDayKey;
 import com.nvidia.icms.outbound.cassandra.request.entity.InstanceRequestV2Entity;
 import com.nvidia.icms.service.LockProviderService;
 import com.nvidia.icms.service.TerminateInstanceService;
 import com.nvidia.icms.service.scheduled.cleanup.DatabaseCleanupTask;
-import com.nvidia.icms.service.scheduled.cleanup.RequestsByDayCleanupExecutor;
+import com.nvidia.icms.service.scheduled.cleanup.RequestsCleanupExecutor;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
 import com.nvidia.icms.util.DbQuery;
 import com.nvidia.icms.util.DbQueryExecutor;
@@ -65,15 +63,12 @@ import org.mockito.Mock;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.domain.Limit;
 
 
 public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
 
     @Autowired
     InstanceRequestV2Repo instanceRequestV2Repo;
-    @Autowired
-    InstanceRequestV2ByDayRepo instanceRequestV2ByDayRepo;
     @Autowired
     TerminateInstanceService terminateInstanceService;
 
@@ -94,7 +89,6 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
     void init() {
         MockitoAnnotations.openMocks(this);
         instanceRequestV2Repository = new InstanceRequestV2Repository(instanceRequestV2Repo,
-                                                              instanceRequestV2ByDayRepo,
                                                               telemetryEventClient,
                                                               icmsConfigurationProperties);
     }
@@ -206,16 +200,12 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
 
         Optional<InstanceRequestV2Entity> instanceRequestV2Entity = instanceRequestV2Repository.instanceRequestV2Repo.findById(
                 requestId);
-        Optional<InstanceRequestV2ByDayEntity> requestByDay = findInstanceRequestV2ByDayEntity(
-                createTime.truncatedTo(ChronoUnit.DAYS),
-                requestId);
 
 
         //assert
         assertInstanceRequestV2Entity(instanceRequestV2Entity, requestId, customer, createTime);
         assertInstanceRequestV2EntityEquals(inserted, instanceRequestV2Entity.get());
 
-        assertInstanceRequestV2ByDayEntity(requestByDay, requestId, createTime);
         assertEquals(SpotInstanceRequestAction.REQUEST_SPOT_INSTANCES,
                      instanceRequestV2Entity.get().getAction());
         assertEquals(SpotInstanceRequestState.ACTIVE, instanceRequestV2Entity.get().getState());
@@ -237,7 +227,7 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
         Instant createTime = TimeUtils.getSameDateTimeOfPreviousMonth(monthOffset);
         String customer = "cust";
 
-        InstanceRequestV2Entity inserted = insertRequestsInDb(requestId, 1, createTime, customer, null).getFirst();
+        insertRequestsInDb(requestId, 1, createTime, customer, null);
         Optional<InstanceRequestV2Entity> instanceRequestV2Entity =  instanceRequestV2Repository.instanceRequestV2Repo.findById(requestId);
 
         // act
@@ -245,12 +235,8 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
 
         instanceRequestV2Entity =  instanceRequestV2Repository.instanceRequestV2Repo.findById(requestId);
 
-        Optional<InstanceRequestV2ByDayEntity> requestByDay = findInstanceRequestV2ByDayEntity(createTime.truncatedTo(ChronoUnit.DAYS),
-                                                                                       requestId);
-
         //assert
         assertTrue(instanceRequestV2Entity.isEmpty());
-        assertTrue(requestByDay.isEmpty());
     }
 
 
@@ -271,20 +257,11 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
 
         Optional<InstanceRequestV2Entity> instanceRequestV2Entity = instanceRequestV2Repository.instanceRequestV2Repo.findById(
                 requestId);
-        Optional<InstanceRequestV2ByDayEntity> requestByDay = findInstanceRequestV2ByDayEntity(
-                createTime.truncatedTo(ChronoUnit.DAYS),
-                requestId);
 
         //assert
         assertTrue(instanceRequestV2Entity.isPresent());
         assertInstanceRequestV2Entity(instanceRequestV2Entity, requestId, customer, createTime);
 
-        assertTrue(requestByDay.isPresent());
-        assertEquals(createTime.truncatedTo(ChronoUnit.DAYS),
-                     requestByDay.get().getKey().getTruncatedTsByDay());
-        assertEquals(requestId, requestByDay.get().getKey().getRequestId());
-        assertEquals(instanceRequestV2Entity.get().getCreateTimeuuid(),
-                      requestByDay.get().getCreateTimeuuid());
         assertEquals(createTime.truncatedTo(ChronoUnit.DAYS),
                 instanceRequestV2Entity.get().getCreationBucket());
     }
@@ -480,11 +457,9 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
 
 
     @Test
-    void findRequestsPerPeriod_creationBucketReads_findRecordsAndSkipDeleted() {
+    void findRequestsPerPeriod_excludesDeletedRequests() {
 
         //Arrange
-        Mockito.when(icmsConfigurationProperties.isCreationBucketReadsEnabled()).thenReturn(true);
-
         List<String> requestIds = RandomFactory.getRandomStringList(5, "requestId");
 
         Instant createTimeNow = Instant.now();
@@ -766,64 +741,37 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
     }
 
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void DatabaseCleanupTask_ok(boolean mainTableReadsEnabled)
-            throws InterruptedException {
+    @Test
+    void databaseCleanupTask_removesExpiredRequestsAndKeepsRecentRequests() {
 
         // Arrange
-        DatabaseCleanupTask<InstanceRequestV2ByDayEntity> task = new DatabaseCleanupTask<>(icmsConfigurationProperties, telemetryEventClient, lockProviderService);
-        RequestsByDayCleanupExecutor executor = new RequestsByDayCleanupExecutor(instanceRequestV2Repository, terminateInstanceService, icmsConfigurationProperties);
+        var task = new DatabaseCleanupTask(icmsConfigurationProperties, telemetryEventClient,
+                lockProviderService);
+        var executor = new RequestsCleanupExecutor(instanceRequestV2Repository,
+                terminateInstanceService, icmsConfigurationProperties);
 
         Mockito.when(icmsConfigurationProperties.isDatabaseCleanupTaskEnabled()).thenReturn(true);
-        Mockito.when(icmsConfigurationProperties.isDatabaseCleanupMainTableReadsEnabled())
-                .thenReturn(mainTableReadsEnabled);
         Mockito.when(icmsConfigurationProperties.getDatabaseCleanupLookupPeriodInDays()).thenReturn(10);
         Mockito.when(icmsConfigurationProperties.getDatabaseRecordsTtlInDays()).thenReturn(3);
         Mockito.when(icmsConfigurationProperties.getDatabaseCleanupLockTtlInSeconds()).thenReturn(15);
         Mockito.when(icmsConfigurationProperties.getDatabaseCleanupDbPageSize()).thenReturn(1); // to test that paging works
 
-        // These records will be deleted before job stats so the entire records for this day will be removed
-        Instant dayDeleted =  Instant.now().truncatedTo(ChronoUnit.DAYS);
-        List<InstanceRequestV2Entity> newRecordsToDelete = insertRequestsInDb("db_cleanup_deleted", 2, dayDeleted, null,null);
-        newRecordsToDelete.forEach(r -> instanceRequestV2Repository.delete(r));
-
         //These records are day that is beyond keep period which is 3 days. All records will be removed by job
         Instant dayExpired =  TimeUtils.getPreviousDate(5);
         List<InstanceRequestV2Entity> newExpiredRecords = insertRequestsInDb("db_cleanup_expired", 2, dayExpired, null, null);
 
-        // A stranded by-day entry has no main record. The new scan must still clear its partition.
-        Instant orphanDay = TimeUtils.getPreviousDate(6);
-        var orphan = new InstanceRequestV2ByDayEntity(
-                new InstanceRequestV2ByDayKey(orphanDay, "db_cleanup_orphan"),
-                TimeUtils.getTimeUuidNow(), false);
-        instanceRequestV2ByDayRepo.update(orphan);
-
         List<InstanceRequestV2Entity> recordsToKeep = insertRequestsInDb("db_cleanup", 2, TimeUtils.getPreviousDate(1), null,null);
 
         //Act
-        //Validate that new record can be created
-        InstanceRequestV2ByDayEntity v = new InstanceRequestV2ByDayEntity( new InstanceRequestV2ByDayKey(Instant.now(), "sdfsds"), UUID.randomUUID(), null);
-
         task.execute(executor, "testJob");
 
         // Assert
         Set<String> requestIds = new HashSet<>();
 
-        newRecordsToDelete.forEach(r -> requestIds.add(r.getRequestId()));
         newExpiredRecords.forEach(r -> requestIds.add(r.getRequestId()));
         List<InstanceRequestV2Entity> requests = instanceRequestV2Repository.findRequestsByIds(requestIds);
 
         assertTrue(requests.isEmpty()); // records should be deleted from Db
-
-        List<InstanceRequestV2ByDayEntity> requestsByDay = instanceRequestV2Repository.instanceRequestV2ByDayRepo.findAllByKeyTruncatedTsByDay(dayDeleted, Limit.unlimited());
-        assertTrue(requestsByDay.isEmpty()); // this table should not have any records for this day
-
-        requestsByDay = instanceRequestV2Repository.instanceRequestV2ByDayRepo.findAllByKeyTruncatedTsByDay(dayExpired, Limit.unlimited());
-        assertTrue(requestsByDay.isEmpty()); // this table should not have any records for this day
-
-        assertTrue(instanceRequestV2ByDayRepo
-                .findAllByKeyTruncatedTsByDay(orphanDay, Limit.unlimited()).isEmpty());
 
         requestIds.clear();
         recordsToKeep.forEach(r -> requestIds.add(r.getRequestId()));
@@ -839,14 +787,4 @@ public class InstanceRequestV2RepositoryTest  extends InstanceRequestTestBase {
     }
 
 
-    private Optional<InstanceRequestV2ByDayEntity> findInstanceRequestV2ByDayEntity(Instant createTime, String requestId)
-    {
-        Optional<InstanceRequestV2ByDayEntity> requestByDay =  instanceRequestV2Repository.instanceRequestV2ByDayRepo.findByKeyTruncatedTsByDayAndKeyRequestId(
-                createTime.truncatedTo(ChronoUnit.DAYS),
-                requestId);
-        if (requestByDay.isPresent() && requestByDay.get().isMarkedAsDeleted()) {
-            requestByDay = Optional.empty();
-        }
-        return requestByDay;
-    }
 }

@@ -28,7 +28,6 @@ import com.nvidia.icms.factory.RandomFactory;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceInternalState;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceRequestState;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceStatus;
-import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByDayEntity;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByZoneEntity;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
 import com.nvidia.icms.service.AppAuditService;
@@ -74,9 +73,6 @@ class InstanceV2RepositoryTest extends InstanceTestBase {
     @Autowired
     private InstanceV2Repo instanceV2Repo;
 
-    @Autowired
-    private InstanceByDayRepo instanceByDayRepo;
-
     private InstancePerZoneRepository instancePerZoneRepository;
 
     @Autowired
@@ -111,7 +107,6 @@ class InstanceV2RepositoryTest extends InstanceTestBase {
                                                                           icmsConfigurationProperties);
 
         instanceV2Repository = new InstanceV2Repository(instanceV2Repo,
-                                                                instanceByDayRepo,
                                                                 instancePerZoneRepository,
                                                                 icmsConfigurationProperties,
                                                                 telemetryEventClient,
@@ -138,13 +133,11 @@ class InstanceV2RepositoryTest extends InstanceTestBase {
         instanceV2Repository.insert(newEntity);
 
         Optional<InstanceV2Entity> instanceV2Entity = instanceV2Repo.findById(instanceId);
-        Optional<InstanceByDayEntity> instanceByDayEntity = instanceByDayRepo.findByKeyTruncatedTsByDayAndKeyInstanceId(createdDate.truncatedTo(ChronoUnit.DAYS), instanceId);
         Optional<InstanceByZoneEntity> instanceByZoneEntity = instancePerZoneRepository.findByZoneAndInstanceId(newEntity.getZone(), instanceId);
 
         //assert
 
         assertInstanceV2Entity(instanceV2Entity, instanceId, requestId, customer, createdDate);
-        assertInstanceByDayEntity(instanceByDayEntity, instanceId, requestId, createdDate);
         assertInstanceByZoneEntity(instanceByZoneEntity, instanceId, requestId, newEntity.getZone());
 
         assertEquals(SpotInstanceInternalState.RUNNING, instanceV2Entity.get().getInstanceStateName());
@@ -153,6 +146,18 @@ class InstanceV2RepositoryTest extends InstanceTestBase {
         assertEquals(createdDate.truncatedTo(ChronoUnit.DAYS),
                 instanceV2Entity.get().getCreationBucket());
 
+    }
+
+    @Test
+    void insertUpdatesExistingInstance() {
+        var instance = createDefaultInstanceV2(null, "request", Instant.now(), "customer", null);
+        instanceV2Repository.insert(instance);
+
+        instance.setInstanceStateName(SpotInstanceInternalState.SHUTTING_DOWN);
+        instanceV2Repository.insert(instance);
+
+        var stored = instanceV2Repo.findById(instance.getInstanceId()).orElseThrow();
+        assertEquals(SpotInstanceInternalState.SHUTTING_DOWN, stored.getInstanceStateName());
     }
 
     @ParameterizedTest
@@ -177,12 +182,9 @@ class InstanceV2RepositoryTest extends InstanceTestBase {
         instanceV2Repository.delete(newEntity, true);
 
         Optional<InstanceV2Entity> instanceV2Entity = instanceV2Repository.findInstanceById(instanceId);
-        Optional<InstanceByDayEntity> instanceByDayEntity = instanceByDayRepo.findByKeyTruncatedTsByDayAndKeyInstanceId(createdDate.truncatedTo(ChronoUnit.DAYS), instanceId);
 
         // Assert
         assertTrue(instanceV2Entity.isEmpty());
-        assertTrue(instanceByDayEntity.isPresent());
-        assertTrue(instanceByDayEntity.get().isMarkedAsDeleted());
 
     }
 
@@ -207,11 +209,11 @@ class InstanceV2RepositoryTest extends InstanceTestBase {
         instanceV2Repository.restore(newEntity);
 
         Optional<InstanceV2Entity> instanceV2Entity = instanceV2Repository.findInstanceById(instanceId);
-        Optional<InstanceByDayEntity> instanceByDayEntity = instanceByDayRepo.findByKeyTruncatedTsByDayAndKeyInstanceId(createdDate.truncatedTo(ChronoUnit.DAYS), instanceId);
 
         //assert
         assertInstanceV2Entity(instanceV2Entity, instanceId, requestId, customer, createdDate);
-        assertInstanceByDayEntity(instanceByDayEntity, instanceId, requestId, createdDate);
+        assertEquals(createdDate.truncatedTo(ChronoUnit.DAYS),
+                instanceV2Entity.orElseThrow().getCreationBucket());
     }
 
     //---------------------------------------------------------------------------------
@@ -981,11 +983,9 @@ class InstanceV2RepositoryTest extends InstanceTestBase {
     }
 
     @Test
-    void findInstanceIdsPerPeriod_creationBucketReads_ok() {
+    void findInstanceIdsPerPeriod_excludesDeletedInstances() {
 
         //arrange
-        Mockito.when(icmsConfigurationProperties.isCreationBucketReadsEnabled()).thenReturn(true);
-
         Instant createDateNow = Instant.now();
         Instant createDateYesterday2 = createDateNow.minus(2, ChronoUnit.DAYS);
         Instant createDateLastMonth = TimeUtils.getSameDateTimeOfPreviousMonth(1);

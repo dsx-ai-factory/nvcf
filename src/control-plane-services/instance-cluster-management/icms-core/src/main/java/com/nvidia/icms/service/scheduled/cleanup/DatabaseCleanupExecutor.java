@@ -16,56 +16,9 @@
  */
 package com.nvidia.icms.service.scheduled.cleanup;
 
-import jakarta.annotation.Nullable;
 import java.time.Instant;
-import org.springframework.data.domain.Pageable;
-import org.springframework.data.domain.Slice;
 
-public interface DatabaseCleanupExecutor<T> {
-
-    /**
-     * Find the first record from DB for that day.
-     *
-     * @param day
-     * @return a first single record (whatever DB driver returns) if exists, or NULL otherwiose
-     */
-    @Nullable
-    T getFirstRecord(Instant day);
-
-    /**
-     * Returns slice (page) or records for provided day. Cursor data and limit are provided inside of "pageable" structure
-     *
-     * @param day
-     * @param pageable
-     * @return Slice structure with result set of records and extra info for pagination
-     */
-    Slice<T> findRecordsPerDay(Instant day, Pageable pageable);
-
-    /**
-     * Validates if record was not marked as deleted and still can be used by checking isMarkedAsDeleted flag (usually)
-     *
-     * @param dbRecord
-     * @return True if record was not marked as deleted
-     */
-    boolean isRecordActive(T dbRecord);
-
-    /**
-     * Delete all records from mapper table for desired day by deleting partition key. Usually used when all records for that day are marked as deleted.
-     *
-     * @param day
-     */
-    void deleteRecordsByDay(Instant day);
-
-    /**
-     * Executes clean up logic (like deleting records from other tables and etc.) for all active
-     * records (not marked as deleted) for that day and then delete records from the table
-     *
-     * @param day
-     */
-    void cleanupRecordsByDay(Instant day);
-
-    /** Returns whether the indexed main table contains records for this day. */
-    boolean hasMainRecordsForDay(Instant day);
+public interface DatabaseCleanupExecutor {
 
     /** Processes records found through the indexed main table for this day. */
     void cleanupRecordsFromMainTable(Instant day);

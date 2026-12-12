@@ -21,7 +21,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 import com.nvidia.icms.integration.IntegrationTest;
-import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByDayEntity;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceByZoneEntity;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
 import com.nvidia.icms.util.TimeUtils;
@@ -88,22 +87,6 @@ public class InstanceTestBase extends IntegrationTest {
         if (createTime != null) {
             assertEquals(createTime.truncatedTo(ChronoUnit.MILLIS),
                          TimeUtils.getInstantFromUuid(instanceV2Entity.get().getCreateTimeuuid()));
-        }
-    }
-
-    void assertInstanceByDayEntity(@NotNull Optional<InstanceByDayEntity> instanceByDayEntity, String instanceId, String requestId, Instant createTime) {
-        assertTrue(instanceByDayEntity.isPresent());
-
-        if (instanceId != null) {
-            assertEquals(instanceId, instanceByDayEntity.get().getKey().getInstanceId());
-        }
-
-        if (createTime != null) {
-            assertEquals(createTime.truncatedTo(ChronoUnit.DAYS), instanceByDayEntity.get().getKey().getTruncatedTsByDay());
-        }
-
-        if (requestId != null) {
-            assertEquals(requestId, instanceByDayEntity.get().getRequestId());
         }
     }
 
