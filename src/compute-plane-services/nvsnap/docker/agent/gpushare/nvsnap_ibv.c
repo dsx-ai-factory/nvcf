@@ -169,6 +169,7 @@ struct vctx {
     char cur[IBV_SYSFS_NAME_MAX];   /* the device real is (or was last) open on */
     char cap[IBV_SYSFS_NAME_MAX];   /* cur at the last release (see cap_devs) */
     int cap_nports;                 /* its port count at the last release, -1 unknown */
+    __be64 guid;                    /* real's node GUID, read once by the restore attempt's duplicate check */
     struct ibv_context *real;
     unsigned gen;                   /* changes whenever real does */
     int wake;                       /* eventfd: wakes the async event wait */
@@ -1880,11 +1881,15 @@ static int ports_check(struct vctx *c, int by_pos, char *reply, size_t n)
     return 0;
 }
 
-/* The node GUID of the device context x holds (0 if it cannot be read). */
-static __be64 held_guid(struct ibv_context *x)
+/* The node GUID of the device context x holds, into *g. -1 (errno set)
+ * when it cannot be read. */
+static int held_guid(struct ibv_context *x, __be64 *g)
 {
     struct ibv_device_attr da;
-    return x && !R.query_device(x, &da) ? da.node_guid : 0;
+    int e = R.query_device(x, &da);
+    if (e) return errno = e, -1;
+    *g = da.node_guid;
+    return 0;
 }
 
 /* After the restore the same GID index may hold another kind of address,
@@ -2047,15 +2052,25 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     /* Two captured devices are never one device now: their rails would
      * share a NIC. By the device each context holds (node GUID), not its
      * name; checked when this attempt opened one (a rollback "load" that
-     * reopened nothing checks nothing). A device whose node GUID cannot be
-     * read (or is 0, as some virtual functions report) is not compared:
-     * this attempt opened it by name or by its position, checked above. */
+     * reopened nothing checks nothing). Each device's GUID is read once, so
+     * every comparison uses one answer; one that cannot be read refuses
+     * (the pod starts cold). A GUID of 0 (as some virtual functions report)
+     * is not compared: this attempt opened it by name or by its position,
+     * checked above. */
+    for (int i = 0; i < n_ctxs && !bad && opened; i++) {
+        struct vctx *c = ctxs[i];
+        if (c->real && c->cap[0] && held_guid(c->real, &c->guid)) {
+            snprintf(reply, n, "err RDMA device %s on %s: its node GUID cannot be read (ibv_query_device: %s): cannot "
+                     "check that no other device NCCL used is on it", c->cap, c->cur, strerror(errno));
+            bad = 1;
+        }
+    }
     for (int i = 0; i < n_ctxs && !bad && opened; i++)
         for (int j = i + 1; j < n_ctxs && !bad; j++) {
             struct vctx *x = ctxs[i], *y = ctxs[j];
             if (!x->real || !y->real || !x->cap[0] || !y->cap[0] || !strcmp(x->cap, y->cap)) continue;
-            __be64 gx = held_guid(x->real);
-            if (gx && gx == held_guid(y->real)) {
+            __be64 gx = x->guid;
+            if (gx && gx == y->guid) {
                 snprintf(reply, n, "err RDMA devices %s and %s are both on %s now (one node GUID): two rails on one NIC",
                          x->cap, y->cap, x->cur);
                 bad = 1;

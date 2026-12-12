@@ -1334,7 +1334,8 @@ int main(int argc, char **argv)
          * left= and fake_left= count what it left open (none).
          * closefail: the release cannot close fake0, which stays open; the
          * rollback's first attempt fails on fake1, and must leave fake0 as
-         * it was (it did not open it). */
+         * it was (it did not open it). qdevfail: by name, the devices'
+         * attributes (node GUID) cannot be read at the restore. */
         const char *how = argc > 2 ? argv[2] : "";
         int nd;
         struct ibv_device **l = ibv_get_device_list(&nd);
@@ -1416,6 +1417,7 @@ int main(int argc, char **argv)
         if (!strcmp(how, "down") || !strcmp(how, "namedown")) knob = dlsym(real_lib, "fake_port_state");
         if (!strcmp(how, "unusedeio")) knob = dlsym(real_lib, "fake_port_fail_only");
         if (!strcmp(how, "oneguid")) knob = dlsym(real_lib, "fake_one_guid");
+        if (!strcmp(how, "qdevfail")) knob = dlsym(real_lib, "fake_qdev_fail");
         /* The LID a port has now, before any knob (flap counts queries). */
         struct ibv_port_attr now;
         struct ibv_device **l2 = R.get_device_list(&nd);
@@ -2859,6 +2861,14 @@ class Ibv(unittest.TestCase):
         self.assertIn("first_reply: err queue pair ", self.probe_stdout)
         self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0"), self.probe_stdout)
         self.assertEqual(out["restore"], "0", self.probe_stdout)
+
+    def test_device_whose_node_guid_cannot_be_read_is_refused(self):
+        # CodeRabbit on #3935 (DRm9i): each GUID is read once per attempt,
+        # and a read that fails refuses rather than skip the comparison.
+        out = self.probe("attempts", "qdevfail")
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err RDMA device fake0 on fake0: its node GUID cannot be read (ibv_query_device: "
+                      "Input/output error): cannot check that no other device NCCL used is on it", self.probe_stdout)
 
     def test_failed_attempt_leaves_a_device_it_did_not_open(self):
         # The release could not close fake0: the rollback's failed attempt
