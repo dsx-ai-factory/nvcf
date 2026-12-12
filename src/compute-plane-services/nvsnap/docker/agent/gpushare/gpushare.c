@@ -1431,6 +1431,58 @@ static struct {
 /* NCCL's RDMA devices open through libnvsnap_ibv (0: none, or not loaded). */
 static int ibv_devices(void);
 
+/* Which open file an fd is, not only its number, is told with kcmp
+ * (KCMP_FILE): NCCL's RDMA files (nvsnap_ibv_fds) and the fds this process
+ * exported (exps). A seccomp profile can deny kcmp (RuntimeDefault does,
+ * without CAP_SYS_PTRACE): then nothing here can be told apart, and every
+ * check that needs it refuses, named (FD_IDENTITY_TEXT), instead of taking
+ * a file on its number alone. kcmp_errno: the first denial, kept. */
+#define FD_IDENTITY_TEXT "fd-identity-unavailable"
+static int kcmp_errno;
+
+/* 1: a and b are the same open file; 0: not (or one is closed); -1: kcmp
+ * was denied (kcmp_errno set). */
+static int same_open_file(int a, int b)
+{
+    pid_t me = getpid();
+    long r = syscall(SYS_kcmp, me, me, KCMP_FILE, a, b);
+    if (r >= 0) return r == 0;
+    if (errno == EBADF) return 0;
+    int e = errno, was = 0;
+    if (__atomic_compare_exchange_n(&kcmp_errno, &was, e, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        logf_(FD_IDENTITY_TEXT ": kcmp: %s: open files cannot be told apart; a capture of this process is refused",
+              strerror(e));
+    errno = e;
+    return -1;
+}
+
+/* libnvsnap_ibv lost proof of NCCL's RDMA files once (its list is -1):
+ * no capture of this process goes ahead, for its life, even once NCCL has
+ * closed every device. */
+static int ibv_tainted(void) { return ibv_devices() >= 0 && ibv.fds && ibv.fds(NULL, 0) < 0; }
+
+/* A capture check that needs kcmp, when it cannot be made, or after
+ * libnvsnap_ibv lost proof (ibv_tainted): 1 and the named refusal in
+ * reply. */
+static int fd_identity_refusal(char *reply, size_t n)
+{
+    if (ibv_tainted()) {
+        snprintf(reply, n, "err " FD_IDENTITY_TEXT " (NCCL's RDMA files were replaced behind its verbs library "
+                 "once): this process is never captured");
+        return 1;
+    }
+    int e = __atomic_load_n(&kcmp_errno, __ATOMIC_SEQ_CST);
+    if (!e) {
+        int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0 && same_open_file(fd, fd) < 0) e = errno;
+        if (fd >= 0) close(fd);
+    }
+    if (!e) return 0;
+    snprintf(reply, n, "err " FD_IDENTITY_TEXT " (kcmp denied: %s; a seccomp profile without it?): NCCL's RDMA files "
+             "and exported memory fds cannot be told from other files at the same numbers", strerror(e));
+    return 1;
+}
+
 /* A "quiesce" leaves NCCL's verbs calls held until "release" (see
  * nvsnap_ibv_fence): every path that lets the app run again without a
  * release lets them run too. Nothing after a release (the library keeps
@@ -1517,7 +1569,9 @@ static int ibv_devices(void)
  * (devx, if not NULL). nccl: leave out NCCL's own,
  * which libnvsnap_ibv holds and "release" closes (nvsnap_ibv_fds): its open
  * files, and mappings of the devices they are, which cannot be told from
- * another user's. Another user's open file still counts, even on one of
+ * another user's. The library lists a number only while it is still the
+ * file NCCL opened there: a number reused by another file counts. Another
+ * user's open file still counts, even on one of
  * those devices. A mapping another user left of one of them after closing
  * its file (rdma-core unmaps at close) is not seen here: the dump fails on
  * it, and the capture rolls back as for any failed dump. */
@@ -1714,6 +1768,11 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
+    /* NCCL's RDMA files and this process's exports are told apart by
+     * kcmp: without it, refuse, named, before anything stops. */
+    if (!reply[0] && (ibv_devices() > 0 || n_exps > 0 || __atomic_load_n(&kcmp_errno, __ATOMIC_SEQ_CST) ||
+                      ibv_tainted()))
+        fd_identity_refusal(reply, n);
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -1756,14 +1815,16 @@ static int void_export_copies(void)
 {
     DIR *d = opendir("/proc/self/fd");
     int nul = open("/dev/null", O_RDWR | O_CLOEXEC), nv = 0;
-    pid_t me = getpid();
     struct dirent *e;
     if (!d || nul < 0) nv = -1;
     while (nv >= 0 && (e = readdir(d))) {
-        int fd = atoi(e->d_name), fl;
+        int fd = atoi(e->d_name), fl, same = 0;
         if (e->d_name[0] == '.' || fd == dirfd(d) || fd == nul) continue;
         for (int i = 0; i < n_exps; i++) {
-            if (fd == exps[i].fd || syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, fd) != 0) continue;
+            /* kcmp denied: a copy cannot be told, so none is left behind
+             * unseen (fails closed: -1). */
+            if (fd == exps[i].fd || !(same = same_open_file(exps[i].fd, fd))) continue;
+            if (same < 0) { nv = -1; break; }
             if ((fl = fcntl(fd, F_GETFD)) < 0 || dup3(nul, fd, fl & FD_CLOEXEC ? O_CLOEXEC : 0) < 0) nv = -1;
             else nv++;
             break;
@@ -1863,11 +1924,25 @@ static void do_release(char *reply, size_t n, const char *args)
         return;
     }
     /* Before any memory goes: NCCL's registrations of it come first. */
-    if (ibv_devices() > 0 && ibv.suspend(reply, n) < 0) {
+    int nccl = ibv_devices() > 0, lo = 0, lm = 0;
+    if (nccl && ibv.suspend(reply, n) < 0) {
         if (ibv.doomed && ibv.doomed()) {
             ibv_doomed_here = 1;
             logf_("release: NCCL's verbs refused after the fence (%s): this process cannot run again", reply);
         }
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    /* rdma-core closed NCCL's numbers. RDMA left now was not NCCL's: a
+     * file the library took for NCCL's (another's open file at both its
+     * number and the library's copy, received close-on-exec) was closed in
+     * its place. NCCL's verbs are gone and cannot run again: fail closed,
+     * for good, before any memory goes (invariant 5; see ibv_doomed_here). */
+    if (nccl && (rdma_files(&lo, &lm, NULL, 0) < 0 || lo || lm)) {
+        ibv_doomed_here = 1;
+        snprintf(reply, n, "err %d RDMA file(s) open, %d mapped after NCCL's verbs closed: a file taken for "
+                 "NCCL's was not; this process cannot run again (replace it)", lo, lm);
+        logf_("release: %s", reply + 4);
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -2603,13 +2678,17 @@ static void do_export(unsigned long long id, int fab, int s)
 static void do_whose(int fd, int s)
 {
     char rep[64] = "err not ours";
-    pid_t me = getpid();
     if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
-    for (int i = 0; i < n_exps; i++)
-        if (exps[i].id && syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, fd) == 0) {
+    for (int i = 0; i < n_exps; i++) {
+        int same = exps[i].id ? same_open_file(exps[i].fd, fd) : 0;
+        /* Cannot tell: neither "ours" nor "not ours" (kcmp_errno is set:
+         * this process's quiesce refuses). */
+        if (same < 0) { snprintf(rep, sizeof(rep), "err " FD_IDENTITY_TEXT); break; }
+        if (same) {
             snprintf(rep, sizeof(rep), "ok %llu%s", exps[i].id, exps[i].mc ? " mc" : "");
             break;
         }
+    }
     pthread_mutex_unlock(&mu);
     msg_send(s, rep, -1);
 }
@@ -2848,6 +2927,9 @@ static void do_py(char *reply, size_t n, const char *src, size_t srclen, const c
                                                     "ABCDEFGHIJKLMNOPQRSTUVWXYZ.:-")])) {
         snprintf(reply, n, "err unknown command"); return;
     }
+    /* NCCL's RDMA, left to "release", is told from other RDMA by kcmp:
+     * without it, refuse before anything is paused. */
+    if (!strcmp(op, "pause") && (ibv_devices() > 0 || ibv_tainted()) && fd_identity_refusal(reply, n)) return;
     if (!is_init || !ensure || !release || !run || !is_init()) {
         snprintf(out, sizeof(out), "ok no Python");
     } else if (__atomic_load_n(&lgate.closed, __ATOMIC_SEQ_CST)) {
@@ -2957,21 +3039,34 @@ static const char nixl_py[] =
     "            c._nvsnap_state = 'released'\n"
     "        return 1\n"
     "\n"
+    "    # NCCL's files through libnvsnap_ibv, however many devices; None when the\n"
+    "    # library cannot list them (it lost proof of one once).\n"
+    "    def nccl_fds():\n"
+    "        import ctypes\n"
+    "        try:\n"
+    "            f = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds\n"
+    "        except (OSError, AttributeError):\n"
+    "            return []\n"
+    "        size = 64\n"
+    "        for _ in range(4):\n"
+    "            a = (ctypes.c_int * size)()\n"
+    "            k = f(a, size)\n"
+    "            if k < 0:\n"
+    "                return None\n"
+    "            if k <= size:\n"
+    "                return list(a[:k])\n"
+    "            size = k + 8\n"
+    "        return None\n"
+    "\n"
+    "    def w_listed(_w):\n"
+    "        return nccl_fds() is not None\n"
+    "\n"
     "    def w_rdma(_w, skip=True):\n"
     "        # As rdma_files: NCCL's own, through libnvsnap_ibv, are left to\n"
     "        # \"release\", which closes them.\n"
-    "        import ctypes\n"
     "        d, own, devs, n, m = '" GPUSHARE_RDMA_DIR "', set(), set(), 0, 0\n"
-    "        def nccl_fds():\n"
-    "            try:\n"
-    "                f = ctypes.CDLL('libnvsnap_ibv.so', mode=os.RTLD_NOLOAD).nvsnap_ibv_fds\n"
-    "                a = (ctypes.c_int * (2 * max(f(None, 0), 32)))()\n"
-    "                k = f(a, len(a))\n"
-    "                return list(a[:k]) if 0 <= k <= len(a) else []\n"
-    "            except (OSError, AttributeError):\n"
-    "                return []\n"
     "        first = nccl_fds() if skip else []\n"
-    "        own = set(first)\n"
+    "        own = set(first or [])\n"
     "        for f in os.listdir('/proc/self/fd'):\n"
     "            try:\n"
     "                t = os.readlink('/proc/self/fd/' + f)\n"
@@ -3147,6 +3242,11 @@ static const char nixl_py[] =
     "            e.scheduler.set_pause_state(PauseState.PAUSED_NEW)\n"
     "\n"
     "        def step(e):\n"
+    "            # The check after the release needs NCCL's files listed: without\n"
+    "            # the list, refuse before anything stops (the engine id stays).\n"
+    "            if not all(e.model_executor.collective_rpc(w_listed)):\n"
+    "                raise RuntimeError('fd-identity-unavailable: NCCL\\'s RDMA files cannot be listed in a '\n"
+    "                                   'worker: nothing released')\n"
     "            busy = e.model_executor.collective_rpc(w_busy)\n"
     "            if any(busy):\n"
     "                return False, busy\n"
@@ -3751,8 +3851,10 @@ static int self_export(void *os, int fab, unsigned long long *key, int *mc)
         if (fexps[i].id && !memcmp(fexps[i].fh.data, ((CUmemFabricHandle *)os)->data, sizeof(fexps[i].fh.data))) {
             *key = fexps[i].id; *mc = fexps[i].mc; found = me;
         }
+    /* kcmp denied: not found here (the peers are asked), and kcmp_errno
+     * makes this process's quiesce refuse. */
     for (int i = 0; !fab && !found && i < n_exps; i++)
-        if (exps[i].id && syscall(SYS_kcmp, me, me, KCMP_FILE, exps[i].fd, (int)(uintptr_t)os) == 0) {
+        if (exps[i].id && same_open_file(exps[i].fd, (int)(uintptr_t)os) > 0) {
             *key = exps[i].id; *mc = exps[i].mc; found = me;
         }
     pthread_mutex_unlock(&mu);
