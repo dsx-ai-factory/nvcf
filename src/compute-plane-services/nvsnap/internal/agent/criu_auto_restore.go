@@ -686,6 +686,17 @@ func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID,
 	return nil
 }
 
+// podUIDChanged reports whether pod ns/name is gone or now has another
+// UID than uid: an Invalid patch bound to uid is a replacement only then.
+// A read that fails is not taken as one (the mark failed).
+func (a *Agent) podUIDChanged(ctx context.Context, ns, name string, uid types.UID) bool {
+	cur, err := a.kubeClient.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	return err == nil && cur.UID != uid
+}
+
 // errRankNotMarked: the pod restored into was replaced or is gone, so it
 // was not marked restored (markRestoredConfirmed).
 var errRankNotMarked = errors.New("the pod restored into was replaced or is gone; it is not marked restored")
@@ -708,6 +719,13 @@ func (a *Agent) markRestoredConfirmed(ctx context.Context, ns, pod string, uid t
 	})
 	if rerr != nil {
 		err = rerr
+	}
+	if apierrors.IsInvalid(err) && !a.podUIDChanged(ctx, ns, pod, uid) {
+		// Invalid for another reason than the uid (the annotations past
+		// their size limit, say): not a replacement, and the pod is not
+		// marked.
+		log.WithError(err).Error("CRIU restore: the restored mark was refused; its restored condition is not set")
+		return fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, err)
 	}
 	switch {
 	case errors.Is(err, errPlaceholderReplaced) || apierrors.IsConflict(err) || apierrors.IsInvalid(err):
