@@ -88,10 +88,27 @@ func (b *backend) pathSignWrite(ctx context.Context, req *logical.Request, d *fr
 		return nil, err
 	}
 
+	var roleAllowedClaimsMap map[string]bool
+	if len(role.AllowedClaims) > 0 {
+		roleAllowedClaimsMap = make(map[string]bool)
+		for _, ac := range role.AllowedClaims {
+			roleAllowedClaimsMap[ac] = true
+		}
+	}
+
 	for claim := range claims {
 		if allowedClaim, ok := config.allowedClaimsMap[claim]; !ok || !allowedClaim {
-			return logical.ErrorResponse("claim %s not permitted", claim), logical.ErrInvalidRequest
+			return logical.ErrorResponse("claim %s not permitted by config", claim), logical.ErrInvalidRequest
 		}
+		if roleAllowedClaimsMap != nil {
+			if allowed, ok := roleAllowedClaimsMap[claim]; !ok || !allowed {
+				return logical.ErrorResponse("claim %s not permitted by role", claim), logical.ErrInvalidRequest
+			}
+		}
+		if _, ok := role.Claims[claim]; ok {
+			return logical.ErrorResponse("claim %s not permitted, already provided by role", claim), logical.ErrInvalidRequest
+		}
+	}
 		if _, ok := role.Claims[claim]; ok {
 			return logical.ErrorResponse("claim %s not permitted, already provided by role", claim), logical.ErrInvalidRequest
 		}
