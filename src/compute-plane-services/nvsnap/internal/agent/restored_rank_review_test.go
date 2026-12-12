@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -737,5 +738,63 @@ func TestRestoreGroup_ExpiredUnsettledMarkerIsNotAStall(t *testing.T) {
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" || !recordUsable(cm.Data) {
 		t.Errorf("stalls=%q nodeRefusals=%q usable=%v: want a node refusal, no stall", cm.Data["stalls"], cm.Data[groupNodeRefusalsKey], recordUsable(cm.Data))
+	}
+}
+
+// The retirement pass reads the records, then another leader adds a
+// watched rank; the pass keeps the record and marks it in use. The mark
+// must not drop the watched entry written after the read.
+func TestRetireRecord_LiveAtMarkKeepsALaterWrite(t *testing.T) {
+	c, kc, isWatched := rev4171Restored(t)
+	ctx := context.Background()
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		obj := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).DeepCopy()
+		cur, err := kc.Tracker().Get(gvr, obj.Namespace, obj.Name)
+		if err != nil {
+			return true, nil, err
+		}
+		have := cur.(*corev1.ConfigMap).ResourceVersion
+		if obj.ResourceVersion != "" && obj.ResourceVersion != have {
+			return true, nil, apierrors.NewConflict(gvr.GroupResource(), obj.Name, fmt.Errorf("rv %s != %s", obj.ResourceVersion, have))
+		}
+		n, _ := strconv.Atoi(have)
+		obj.ResourceVersion = strconv.Itoa(n + 1)
+		return true, obj, kc.Tracker().Update(gvr, obj, obj.Namespace)
+	})
+	if err := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool { d["rvseed"] = "1"; return true }); err != nil {
+		t.Fatal(err)
+	}
+	recs, err := kc.CoreV1().ConfigMaps("nvsnap-system").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uerr := c.updateGroupRecord(ctx, "k1", func(d map[string]string) bool {
+		ch, _ := recordWatched(d, []string{"late-uid/engine"}, nil)
+		return ch
+	}); uerr != nil {
+		t.Fatal(uerr)
+	}
+	c.a.retireIdleRecords(withLivePods(ctx), recs.Items, time.Now().Add(idleRecordAge+time.Hour))
+	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("record gone: %v", err)
+	}
+	if !strings.Contains(cm.Data[groupWatchedPodsKey], "late-uid/engine") {
+		t.Errorf("the liveAt mark dropped a watched entry written after the pass read the record: %q", cm.Data[groupWatchedPodsKey])
+	}
+	if cm.Data[groupLiveAtKey] != "" {
+		t.Errorf("a mark from a stale read was written (liveAt=%q)", cm.Data[groupLiveAtKey])
+	}
+	if !isWatched("") {
+		t.Error("follower unwatched")
+	}
+	// Second pass with a fresh read: the mark lands, and the record is not
+	// a candidate again for idleRecordAge.
+	recs, _ = kc.CoreV1().ConfigMaps("nvsnap-system").List(ctx, metav1.ListOptions{})
+	c.a.retireIdleRecords(withLivePods(ctx), recs.Items, time.Now().Add(idleRecordAge+time.Hour))
+	cm, _ = kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if cm.Data[groupLiveAtKey] == "" || !strings.Contains(cm.Data[groupWatchedPodsKey], "late-uid/engine") {
+		t.Errorf("a fresh pass did not mark the record in use, or dropped an entry: liveAt=%q watched=%q", cm.Data[groupLiveAtKey], cm.Data[groupWatchedPodsKey])
 	}
 }

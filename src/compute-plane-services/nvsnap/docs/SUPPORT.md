@@ -67,7 +67,11 @@ the leader reads its own node's markers and asks each other rank's node's agent 
 `internal/agent/restore_unsettled_http.go`; each answer is logged with `op=restore-unsettled`, the pod UID and the
 result, and the question is the client span `restore.unsettled_query`), and an agent that does not answer (unreachable, or an older
 agent without the endpoint) holds the restore for 3 minutes, about an agent restart; then the restore is refused and
-the instance starts again, counted as a node refusal (`peerAgentAnswerWindow`). A member's agent
+the instance starts again, counted as a node refusal (`peerAgentAnswerWindow`). During an agent rollout, peers still on the
+old agent answer 404, so each group restore spanning them holds 3 minutes and is then refused; after three refusals the
+configuration starts cold for 30 minutes at a time until every node runs the new agent. That is intended: a 404 is no
+proof that a rank's restore settled. A capture refused this way, or for a full watch list or an expired marker, is never
+retired by the stall limit; only the idle and disk rules (`internal/agent/record_retire.go`) remove it. A member's agent
 answers that its pod's restore did not finish rather than that it already runs, which fails the group restore without
 counting against the capture, after its target pods are deleted (`refuseRunningTarget`, `internal/agent/restore_v2.go`).
 
