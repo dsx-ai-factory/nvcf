@@ -14,8 +14,16 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/sirupsen/logrus"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
 // A restore marker is node-local: only a rank's own node's agent knows
@@ -32,23 +40,43 @@ const restoreUnsettledTimeout = 10 * time.Second
 // (restoreUnsettled).
 func (a *Agent) restoreUnsettledHandler(w http.ResponseWriter, r *http.Request) {
 	uid := mux.Vars(r)["pod-uid"]
+	log := a.log.WithFields(logrus.Fields{"op": "restore-unsettled", "podUID": uid, "node": a.config.NodeName, "remote": r.RemoteAddr})
 	if err := validPathSegment("pod-uid", uid); err != nil {
+		log.WithFields(logrus.Fields{"result": "error", "reason": err.Error()}).Warn("restore-unsettled query refused")
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	respondJSON(w, http.StatusOK, map[string]bool{"unsettled": a.restoreUnsettled(types.UID(uid))})
+	unsettled := a.restoreUnsettled(types.UID(uid))
+	if unsettled {
+		log.WithFields(logrus.Fields{"result": "unsettled", "reason": "a restore marker on this node names the pod and is not done"}).Warn("restore-unsettled query answered")
+	} else {
+		log.WithField("result", "settled").Info("restore-unsettled query answered")
+	}
+	respondJSON(w, http.StatusOK, map[string]bool{"unsettled": unsettled})
 }
 
 // getRestoreUnsettled asks the agent at base whether pod uid's restore is
 // unsettled on its node. Any answer but a well-formed 200 is an error:
 // the caller does not take silence for settled.
-func getRestoreUnsettled(ctx context.Context, client *http.Client, base, uid string) (bool, error) {
+func getRestoreUnsettled(ctx context.Context, client *http.Client, base, uid string) (unsettled bool, err error) {
+	ctx, span := tracing.Tracer().Start(ctx, "restore.unsettled_query", trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("nvsnap.pod_uid", uid), attribute.String("nvsnap.peer", base)))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		} else {
+			span.SetAttributes(attribute.Bool("nvsnap.unsettled", unsettled))
+		}
+		span.End()
+	}()
 	ctx, cancel := context.WithTimeout(ctx, restoreUnsettledTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/restore/unsettled/"+url.PathEscape(uid), http.NoBody)
 	if err != nil {
 		return false, err
 	}
+	otel.GetTextMapPropagator().Inject(ctx, propagation.HeaderCarrier(req.Header))
 	resp, err := client.Do(req)
 	if err != nil {
 		return false, err

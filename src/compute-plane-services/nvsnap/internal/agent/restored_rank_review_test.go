@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -12,6 +13,13 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -438,5 +446,58 @@ func TestRestoreUnsettledEndpoint(t *testing.T) {
 	}
 	if _, err := getRestoreUnsettled(ctx, srv.Client(), srv.URL+"/nowhere", "u1"); err == nil {
 		t.Error("a missing endpoint read as settled")
+	}
+}
+
+// The leader's question to a peer agent is a client span whose W3C trace
+// context goes out with the request, and the peer logs every answer.
+func TestRestoreUnsettledQueryIsTracedAndLogged(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	defer otel.SetTracerProvider(noop.NewTracerProvider())
+	prop := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	defer otel.SetTextMapPropagator(prop)
+
+	logger, hook := logtest.NewNullLogger()
+	a := &Agent{log: logger}
+	a.config.CheckpointDir = t.TempDir()
+	a.config.NodeName = "node-b"
+	writeRestoreMarker(t, a, "fn", "kimi-1", "u1")
+	var traceparent string
+	router := mux.NewRouter()
+	router.Use(pathVarGuard)
+	router.HandleFunc("/v1/restore/unsettled/{pod-uid}", func(w http.ResponseWriter, r *http.Request) {
+		traceparent = r.Header.Get("traceparent")
+		a.restoreUnsettledHandler(w, r)
+	}).Methods("GET")
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	if got, err := getRestoreUnsettled(context.Background(), srv.Client(), srv.URL, "u1"); err != nil || !got {
+		t.Fatalf("unsettled=%v err=%v", got, err)
+	}
+	if traceparent == "" {
+		t.Error("the peer query carried no traceparent header")
+	}
+	var span bool
+	for _, s := range rec.Ended() {
+		if s.Name() == "restore.unsettled_query" && s.SpanKind() == trace.SpanKindClient {
+			span = true
+		}
+	}
+	if !span {
+		t.Error("no client span for the peer query")
+	}
+	e := hook.LastEntry()
+	if e == nil || e.Data["podUID"] != "u1" || e.Data["node"] != "node-b" || e.Data["result"] != "unsettled" || e.Data["reason"] == nil {
+		t.Errorf("handler log = %+v, want podUID, node, result=unsettled and a reason", e)
+	}
+	hook.Reset()
+	if _, err := getRestoreUnsettled(context.Background(), srv.Client(), srv.URL, "u2"); err != nil {
+		t.Fatal(err)
+	}
+	if e := hook.LastEntry(); e == nil || e.Data["result"] != "settled" {
+		t.Errorf("handler log for a settled pod = %+v", e)
 	}
 }

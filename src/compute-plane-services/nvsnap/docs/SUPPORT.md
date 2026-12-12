@@ -60,7 +60,9 @@ a lone restore runs into a pod whose earlier restore left its marker until recov
 outlives recovery's 24 h replaces the pod (`errRestoreUnsettled`, `internal/agent/criu_auto_restore.go`). A group
 restore waits the same way, with no registration or identity claim written, while any rank's node holds such a marker:
 the leader reads its own node's markers and asks each other rank's node's agent (`GET /v1/restore/unsettled/{pod-uid}`,
-`internal/agent/restore_unsettled_http.go`), and an agent that does not answer counts as unsettled. A member's agent
+`internal/agent/restore_unsettled_http.go`; each answer is logged with `op=restore-unsettled`, the pod UID and the
+result, and the question is the client span `restore.unsettled_query`), and an agent that does not answer counts as
+unsettled. A member's agent
 answers that its pod's restore did not finish rather than that it already runs, which fails the group restore without
 counting against the capture, after its target pods are deleted (`refuseRunningTarget`, `internal/agent/restore_v2.go`).
 
