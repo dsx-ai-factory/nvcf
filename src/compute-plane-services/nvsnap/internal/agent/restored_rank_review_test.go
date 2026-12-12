@@ -325,8 +325,15 @@ func TestRestoreGroup_WatchedPruneKeepsRanksCommittedAfterTheList(t *testing.T) 
 	}
 	setRecord(t, kc, map[string]string{groupWatchedPodsKey: strings.Join(entries, ",")})
 	cmGVR := corev1.SchemeGroupVersion.WithResource("configmaps")
+	lists := 0
 	kc.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		if a.GetNamespace() != metav1.NamespaceAll {
+			return false, nil, nil
+		}
+		// The first list is the room check before the restore; the
+		// second, the record update's after it.
+		lists++
+		if lists < 2 {
 			return false, nil, nil
 		}
 		// Another leader commits its rank after this list: its pod is
@@ -366,8 +373,9 @@ func TestRestoreGroup_WatchedPruneKeepsRanksCommittedAfterTheList(t *testing.T) 
 
 // A rank on another node whose agent reports its earlier restore
 // unsettled gets no registration, no identity claim, no restore and no
-// mark; nor does any rank while that agent cannot be asked. Asked again
-// once the attempt is released.
+// mark; nor does any rank while that agent cannot be asked, within
+// peerAgentAnswerWindow (TestRestoreGroup_UnansweredPeerRefusesAfterTheWindow
+// covers what follows). Asked again once the attempt is released.
 func TestRestoreGroup_RemoteUnsettledRankGetsNothing(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -499,5 +507,173 @@ func TestRestoreUnsettledQueryIsTracedAndLogged(t *testing.T) {
 	}
 	if e := hook.LastEntry(); e == nil || e.Data["result"] != "settled" {
 		t.Errorf("handler log for a settled pod = %+v", e)
+	}
+}
+
+// A replica restored from a record, running steadily for over a week with
+// no new restore or capture, keeps its watch: idle retirement keeps a
+// record that names a live pod.
+func TestRev4171b_IdleRetirementDropsWatchedRanks(t *testing.T) {
+	c, kc, isWatched := rev4171Restored(t)
+	if !isWatched("") {
+		t.Fatal("not watched after restore")
+	}
+	ctx := context.Background()
+	recs, err := kc.CoreV1().ConfigMaps("nvsnap-system").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.a.retireIdleRecords(ctx, recs.Items, time.Now().Add(idleRecordAge+time.Hour))
+	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{}); err == nil {
+		t.Log("record kept")
+	} else {
+		t.Logf("record retired: %v", err)
+	}
+	if !isWatched("") {
+		t.Error("idle retirement removed the record while its restored follower still runs: the follower is no longer watched")
+	}
+}
+
+// A record full of running ranks: the restore runs whole, then the
+// instance is ended and the failure counts as a stall against the capture.
+func TestRev4171c_FullCapCountsAsStall(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	var entries []string
+	for i := 0; i < groupWatchedPodsMax; i++ {
+		uid := fmt.Sprintf("old-%d", i)
+		entries = append(entries, uid+"/engine")
+		if _, err := kc.CoreV1().Pods("other").Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: uid, Namespace: "other", UID: types.UID(uid)}}, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRecord(t, kc, map[string]string{groupWatchedPodsKey: strings.Join(entries, ",")})
+	ran := false
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		ran = true
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	t.Logf("restore ran=%v stalls=%q lastStall=%.80q", ran, cm.Data["stalls"], cm.Data["lastStall"])
+	if ran {
+		t.Error("the full record was found only after the restore ran: a whole GPU restore is wasted")
+	}
+	if cm.Data["stalls"] != "" {
+		t.Errorf("a full watch list counted as a stall against the capture (stalls=%s); %d of these retire it", cm.Data["stalls"], criuGroupMaxStalls)
+	}
+	if !recordUsable(cm.Data) || cm.Data[groupNodeRefusalsKey] != "1" {
+		t.Errorf("state=%q usable=%v nodeRefusals=%q: want the capture usable and the refusal counted as one", cm.Data["state"], recordUsable(cm.Data), cm.Data[groupNodeRefusalsKey])
+	}
+	if f, _ := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); f != nil && f.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		t.Error("a rank was marked restored")
+	}
+}
+
+// Every record delete (idle, disk) goes through retireRecord: a record
+// whose watched or restored ranks name a pod that still exists is kept,
+// and one whose ranks are all gone is retired.
+func TestRetireRecord_KeepsARecordNamingALivePod(t *testing.T) {
+	kc := k8sfake.NewSimpleClientset()
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	ctx := context.Background()
+	if _, err := kc.CoreV1().Pods("fn").Create(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w", Namespace: "fn", UID: "live-1"}}, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		key  string
+		data map[string]string
+		kept bool
+	}{
+		{"watched", map[string]string{"state": criuGroupStateComplete, groupWatchedPodsKey: "gone-1/engine,live-1/engine"}, true},
+		{"restored", map[string]string{"state": criuGroupStateComplete, groupRestoredPodsKey: "live-1/engine"}, true},
+		{"gone", map[string]string{"state": criuGroupStateComplete, groupWatchedPodsKey: "gone-1/engine", groupRestoredPodsKey: "gone-2/engine"}, false},
+	} {
+		cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+			Name: criuGroupConfigMapName(tc.key), Namespace: "nvsnap-system"}, Data: tc.data}, metav1.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, reason := range []string{retireDisk, retireIdle} {
+			if got := a.retireRecord(ctx, cm, reason, nil); got == tc.kept {
+				t.Errorf("%s/%s: retired=%v, want kept=%v", tc.key, reason, got, tc.kept)
+			}
+			if !tc.kept {
+				break // retired once
+			}
+		}
+		_, gerr := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, cm.Name, metav1.GetOptions{})
+		if tc.kept != (gerr == nil) {
+			t.Errorf("%s: record present=%v, want %v", tc.key, gerr == nil, tc.kept)
+		}
+	}
+}
+
+// A rank's node whose agent cannot be asked (unreachable, or an older
+// agent without the endpoint: 404) holds the group restore only for
+// peerAgentAnswerWindow, about an agent restart. Past it the restore is
+// refused: the pods go and start again, counted as a node refusal, not a
+// stall, and nothing is restored, routed or marked.
+func TestRestoreGroup_UnansweredPeerRefusesAfterTheWindow(t *testing.T) {
+	old := httptest.NewServer(mux.NewRouter()) // an agent without the endpoint
+	defer old.Close()
+	for _, tc := range []struct {
+		name string
+		ask  func(ctx context.Context, uid string) (bool, error)
+	}{
+		{"unreachable", func(context.Context, string) (bool, error) { return false, errors.New("connection refused") }},
+		{"404", func(ctx context.Context, uid string) (bool, error) {
+			return getRestoreUnsettled(ctx, old.Client(), old.URL, uid)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, leader, dyn := kubeGroupRestoreFixture(t)
+			ctx := context.Background()
+			savedAsk, savedWindow := remoteRestoreUnsettled, peerAgentAnswerWindow
+			t.Cleanup(func() { remoteRestoreUnsettled, peerAgentAnswerWindow = savedAsk, savedWindow })
+			remoteRestoreUnsettled = func(ctx context.Context, _ *Agent, node, uid string) (bool, error) {
+				if node == "node-kimi-1" {
+					return tc.ask(ctx, uid)
+				}
+				return false, nil
+			}
+			ran := false
+			saved := restoreInstance
+			t.Cleanup(func() { restoreInstance = saved })
+			restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+				ran = true
+				return &GroupRestoreResult{}, nil
+			}
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+
+			// Within the window: held, tried again later.
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+				t.Fatalf("within the window the rank was ended: %v", err)
+			}
+			// Past it: refused.
+			peerAgentAnswerWindow = 0
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if ran {
+				t.Error("the instance was restored though a rank's node never answered")
+			}
+			for _, n := range []string{"kimi-0", "kimi-1"} {
+				if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("fn").Get(ctx, n, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+					t.Errorf("%s: registration written (get err %v)", n, err)
+				}
+			}
+			if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+				t.Errorf("past the window the instance was not refused: the rank's placeholder is still there (%v)", err)
+			}
+			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+			if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" || !recordUsable(cm.Data) {
+				t.Errorf("stalls=%q nodeRefusals=%q usable=%v: want one node refusal, no stall, the capture kept", cm.Data["stalls"], cm.Data[groupNodeRefusalsKey], recordUsable(cm.Data))
+			}
+		})
 	}
 }

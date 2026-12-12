@@ -32,6 +32,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // groupRestorePodWait bounds the wait for every target pod's IP.
@@ -387,7 +388,14 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if !req.KeepFailedPods {
 		for _, m := range req.Members {
 			name := m.PlaceholderNamespace + "/" + m.PlaceholderPodName
-			if derr := a.kubeClient.CoreV1().Pods(m.PlaceholderNamespace).Delete(context.WithoutCancel(ctx), m.PlaceholderPodName, metav1.DeleteOptions{}); derr != nil {
+			// Only the placeholder the restore was set up for: a replacement
+			// of the same name is not this restore's to delete.
+			opts := metav1.DeleteOptions{}
+			if m.PlaceholderUID != "" {
+				uid := types.UID(m.PlaceholderUID)
+				opts.Preconditions = &metav1.Preconditions{UID: &uid}
+			}
+			if derr := a.kubeClient.CoreV1().Pods(m.PlaceholderNamespace).Delete(context.WithoutCancel(ctx), m.PlaceholderPodName, opts); derr != nil {
 				log.WithError(derr).WithField("pod", name).Warn("group restore: delete target pod after the failure")
 				continue
 			}

@@ -54,15 +54,18 @@ A group restore names its ranks in the group record (`watchedPods`, kept across 
 recapture's takeover of the record) before it writes their registrations and marks them restored; when it cannot, it
 removes their registrations and deletes them (`restoreGroup`, `internal/agent/criu_group.go`). `watchedPods` holds up
 to 1024 ranks: past that, the entries of pods that are gone make room, and a record full of running ranks takes no
-more, so the new instance starts again rather than run unwatched (`recordWatched`). Gone means missing from a pod list
-taken after the entry was read, so an entry another leader adds meanwhile stays. After an agent restart, nothing of
+more: the room is checked before the GPU restore runs, and a full record starts the new instance cold, counted as a
+node refusal and not against the capture (`watchedRoom`, `errWatchedPodsFull`). Gone means missing from a pod list
+taken after the entry was read, so an entry another leader adds meanwhile stays. Record retirement (idle or disk,
+`internal/agent/record_retire.go`) keeps a record whose watched or restored ranks name a pod that still exists. After an agent restart, nothing of
 a lone restore runs into a pod whose earlier restore left its marker until recovery settles the marker; a marker that
 outlives recovery's 24 h replaces the pod (`errRestoreUnsettled`, `internal/agent/criu_auto_restore.go`). A group
 restore waits the same way, with no registration or identity claim written, while any rank's node holds such a marker:
 the leader reads its own node's markers and asks each other rank's node's agent (`GET /v1/restore/unsettled/{pod-uid}`,
 `internal/agent/restore_unsettled_http.go`; each answer is logged with `op=restore-unsettled`, the pod UID and the
-result, and the question is the client span `restore.unsettled_query`), and an agent that does not answer counts as
-unsettled. A member's agent
+result, and the question is the client span `restore.unsettled_query`), and an agent that does not answer (unreachable, or an older
+agent without the endpoint) holds the restore for 3 minutes, about an agent restart; then the restore is refused and
+the instance starts again, counted as a node refusal (`peerAgentAnswerWindow`). A member's agent
 answers that its pod's restore did not finish rather than that it already runs, which fails the group restore without
 counting against the capture, after its target pods are deleted (`refuseRunningTarget`, `internal/agent/restore_v2.go`).
 

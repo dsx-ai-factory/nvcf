@@ -35,6 +35,10 @@ package agent
 // A configuration's identity pool is one unit (recordUnits): idle only
 // when every slot is, retired whole.
 //
+// Neither rule retires a record whose watched or restored ranks name a pod
+// that still exists (recordNamesLivePod): the restored-pod watch finds a
+// group rank only through its record.
+//
 // A delete names the record's resourceVersion, so a record a restore or a
 // capture updated since it was read is kept. A restore already admitted
 // from a retired record still runs: its checkpoint is in use on its node,
@@ -114,8 +118,18 @@ func recordLastUse(r *corev1.ConfigMap) time.Time {
 	return last
 }
 
-// retireRecord deletes record r unless it changed since it was read.
+// retireRecord deletes record r unless it changed since it was read, or
+// it names a rank that still runs.
 func (a *Agent) retireRecord(ctx context.Context, r *corev1.ConfigMap, reason string, fields map[string]any) bool {
+	if live, err := a.recordNamesLivePod(ctx, r.Data); live || err != nil {
+		log := a.log.WithField("record", r.Name).WithField("reason", reason)
+		if err != nil {
+			log.WithError(err).Warn("record retirement: cannot list the pods to tell whether the record's ranks still run; keeping it")
+		} else {
+			log.Info("record retirement: keeping the record; a rank it watches still runs")
+		}
+		return false
+	}
 	rv := r.ResourceVersion
 	err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Delete(ctx, r.Name,
 		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
@@ -134,6 +148,36 @@ func (a *Agent) retireRecord(ctx context.Context, r *corev1.ConfigMap, reason st
 	metrics.CountRecordRetired(reason)
 	log.Info("record retirement: retired the record; the reaper reclaims the checkpoints it named")
 	return true
+}
+
+// recordNamesLivePod reports whether group record data d watches or last
+// restored a pod that exists: the restored-pod watch finds a group rank
+// only through its record (restoredBy), so deleting the record would
+// leave a dead engine's route in place. The pods are listed after the
+// record was read; an entry written since changes the record's
+// resourceVersion, which the delete names.
+func (a *Agent) recordNamesLivePod(ctx context.Context, d map[string]string) (bool, error) {
+	uids := map[string]bool{}
+	for _, k := range []string{groupWatchedPodsKey, groupRestoredPodsKey} {
+		for _, e := range strings.Split(d[k], ",") {
+			if u, _, _ := strings.Cut(e, "/"); u != "" {
+				uids[u] = true
+			}
+		}
+	}
+	if len(uids) == 0 {
+		return false, nil
+	}
+	pods, err := a.kubeClient.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return false, err
+	}
+	for i := range pods.Items {
+		if uids[string(pods.Items[i].UID)] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // recordUnit is the records retired together: a configuration's record,

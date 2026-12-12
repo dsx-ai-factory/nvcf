@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -120,3 +121,19 @@ func (a *Agent) rankRestoreUnsettled(ctx context.Context, p *corev1.Pod) (bool, 
 	}
 	return remoteRestoreUnsettled(ctx, a, p.Spec.NodeName, string(p.UID))
 }
+
+// peerAgentAnswerWindow is how long a group restore waits for a rank's
+// node's agent that does not answer (unreachable, or an older agent
+// without the endpoint) before it refuses the restore: about an agent
+// restart (image pull, start, ready). Past it the instance starts cold, as
+// it would without the check, rather than hold GPU placeholders idle
+// through a long rollout.
+var peerAgentAnswerWindow = 3 * time.Minute
+
+// errPeerAgentUnanswered is a group restore refused because a rank's
+// node's agent did not answer for peerAgentAnswerWindow: a node refusal
+// (recordFailure), not a stall.
+var errPeerAgentUnanswered = errors.New("a rank's node's agent did not answer whether its earlier restore finished")
+
+// unansweredKey keys the first time a rank's node's agent did not answer.
+func unansweredKey(uid types.UID) string { return "unanswered/" + string(uid) }
