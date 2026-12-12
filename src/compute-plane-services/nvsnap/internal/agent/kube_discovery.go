@@ -202,6 +202,30 @@ func dynamoProbed(pod *corev1.Pod) bool {
 	return false
 }
 
+// dynamoServes reports whether pod's Dynamo container is probed
+// (dynamoProbed) and Ready: its own status says so, or, with no status
+// for it, the pod's Ready condition.
+func dynamoServes(pod *corev1.Pod) bool {
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.ReadinessProbe == nil || !slices.ContainsFunc(c.Env, func(e corev1.EnvVar) bool { return e.Name == "DYN_NAMESPACE" && e.Value != "" }) {
+			continue
+		}
+		if j := slices.IndexFunc(pod.Status.ContainerStatuses, func(s corev1.ContainerStatus) bool { return s.Name == c.Name }); j >= 0 {
+			if pod.Status.ContainerStatuses[j].Ready {
+				return true
+			}
+			continue
+		}
+		if slices.ContainsFunc(pod.Status.Conditions, func(pc corev1.PodCondition) bool {
+			return pc.Type == corev1.PodReady && pc.Status == corev1.ConditionTrue
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
 // errNotRegistered marks a rank that owns no registration.
 var errNotRegistered = errors.New("it has not registered")
 
@@ -231,7 +255,7 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 			return nil, err
 		}
 		if i == 0 {
-			leaderServes = dynamoProbed(r) && len(regs.Objects) > 0
+			leaderServes = dynamoServes(r) && len(regs.Objects) > 0
 		}
 		b, err := json.Marshal(regs)
 		if err != nil {

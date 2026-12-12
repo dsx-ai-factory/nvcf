@@ -1207,12 +1207,15 @@ func (c *criuAutoRestorer) commitCapture(ctx context.Context, key, started strin
 		if d["state"] != criuGroupStateCapturing || d["startedAt"] != started {
 			return false // another capture took the record over
 		}
+		old := maps.Clone(d)
 		for k := range d {
 			delete(d, k)
 		}
 		for k, v := range data {
 			d[k] = v
 		}
+		// Ranks earlier restores made still run: still watched.
+		carryWatched(d, old)
 		written = true
 		return true
 	}); uerr != nil {
@@ -1596,6 +1599,10 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 		data["previousReason"] = truncate(prev.Data["reason"], groupReasonMax)
 	}
 	old := prev.Data
+	// The ranks earlier restores made still run, and the restored-pod
+	// watch finds a group rank only through the record: they stay
+	// watched across the takeover, the last restore's among them.
+	carryWatched(data, old)
 	prev.Data = data
 	finish(prev.Data, old)
 	// The resource version makes the takeover a compare-and-swap: of two
@@ -2308,6 +2315,27 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			return
 		}
 	}
+	// A rank whose own earlier restore did not finish (its marker, on this
+	// node, is not done) may be half restored: no route and no restored
+	// mark go to it, and marker recovery settles it first. Its node's
+	// agent refuses the same way (refuseRunningTarget). A marker that
+	// outlives recovery ends the instance, not counted against the
+	// capture.
+	for _, p := range ranks {
+		if !a.restoreUnsettled(p.UID) {
+			c.attempted.Delete(unsettledKey(p.UID))
+			continue
+		}
+		first, _ := c.attempted.LoadOrStore(unsettledKey(p.UID), time.Now())
+		if time.Since(first.(time.Time)) > recoverRetry.total {
+			c.attempted.Delete(unsettledKey(p.UID))
+			c.failGroup(ctx, leader, key, false, fmt.Errorf("%w: rank %s: an unfinished restore's marker outlived recovery", errCheckpointUnavailable, p.Name), log)
+			return
+		}
+		log.WithField("placeholder", p.Name).Warn("CRIU group restore: a rank's earlier restore did not finish; leaving it to marker recovery and trying again on the leader's next event")
+		c.attempted.Delete("restore/" + string(leader.UID))
+		return
+	}
 	// A capture is restored only under the driver it was taken with, on
 	// every rank's node (driver_gate.go). Not run, and not held against the
 	// capture: the replacements are admitted under the drivers as they are
@@ -2382,13 +2410,6 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		return
 	}
 	if err == nil {
-		if werr := a.writeRestoredRegistrations(context.WithoutCancel(ctx), later); werr != nil {
-			// Restored, with no route to it: its pods are deleted and
-			// their replacements restore again; the capture is not at
-			// fault.
-			c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", werr), log)
-			return
-		}
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
@@ -2401,20 +2422,48 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// its route after its engine died. A record that cannot be
 		// written ends the instance instead: its registrations go first,
 		// then its pods, which restore again; the capture is not at fault.
-		named := false
-		if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
-			changed := recordRestored(d, id, strings.Join(uids, ","))
-			named = recordOf(d, id)
-			if named {
-				changed = recordWatched(d, uids) || changed
+		named, full := false, false
+		var live map[string]bool // listed only once the watched ranks are full
+		var uerr error
+		for {
+			full = false
+			uerr = c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
+				changed := recordRestored(d, id, strings.Join(uids, ","))
+				named = recordOf(d, id)
+				if named {
+					w, ok := recordWatched(d, uids, live)
+					if !ok {
+						full = true
+						return false // nothing written: these ranks could not be watched
+					}
+					changed = w || changed
+				}
+				return recordRestoreHistory(d, id, now, took, ranks[0].UID) || changed
+			})
+			if uerr != nil || !full || live != nil {
+				break
 			}
-			return recordRestoreHistory(d, id, now, took, ranks[0].UID) || changed
-		}); uerr != nil || !named {
+			if live, uerr = c.livePodUIDs(context.WithoutCancel(ctx)); uerr != nil {
+				break
+			}
+		}
+		if uerr == nil && full {
+			uerr = fmt.Errorf("the record watches %d running ranks already", groupWatchedPodsMax)
+		}
+		if uerr != nil || !named {
 			if uerr == nil {
 				uerr = fmt.Errorf("the group record is not this capture's (%s)", id)
 			}
 			a.unregisterRestoredPods(context.WithoutCancel(ctx), ranks)
 			c.failGroup(ctx, leader, key, false, fmt.Errorf("cannot record the restored pods, so their engines would not be watched: %w", uerr), log)
+			return
+		}
+		// The routes only now, to ranks the record watches.
+		if werr := a.writeRestoredRegistrations(context.WithoutCancel(ctx), later); werr != nil {
+			// Restored, with no route to it: its pods are deleted and
+			// their replacements restore again; the capture is not at
+			// fault.
+			c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", werr), log)
 			return
 		}
 		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
@@ -2550,12 +2599,33 @@ func (c *criuAutoRestorer) groupRestoredContainer(ctx context.Context, key strin
 const groupWatchedPodsKey = "watchedPods"
 
 // groupWatchedPodsMax bounds groupWatchedPodsKey: some 60 bytes each, of
-// the record's 1 MiB. A rank older than that is no longer watched.
+// the record's 1 MiB. Entries of pods that are gone make room; a record
+// full of running ones takes no more (recordWatched).
 const groupWatchedPodsMax = 1024
 
+// carryWatched keeps, in the new data d of a record taken over or
+// rewritten whole, the ranks the old data watched: its watched ranks and
+// its last restore's, after any d watches already.
+func carryWatched(d, old map[string]string) {
+	var keep []string
+	for _, src := range []string{d[groupWatchedPodsKey], old[groupWatchedPodsKey], old[groupRestoredPodsKey]} {
+		for _, e := range strings.Split(src, ",") {
+			if u, ctr, ok := strings.Cut(e, "/"); ok && u != "" && ctr != "" && !slices.Contains(keep, e) {
+				keep = append(keep, e)
+			}
+		}
+	}
+	if len(keep) > 0 {
+		d[groupWatchedPodsKey] = strings.Join(keep, ",")
+	}
+}
+
 // recordWatched adds pods (uid/container) to group record d's watched
-// ranks.
-func recordWatched(d map[string]string, pods []string) bool {
+// ranks. Past groupWatchedPodsMax it drops the entries of pods that are
+// gone (live: the UIDs of every pod that exists; nil when not listed) and
+// never one that runs: still full, it changes nothing and reports !ok, and
+// the caller does not mark pods it cannot watch.
+func recordWatched(d map[string]string, pods []string, live map[string]bool) (changed, ok bool) {
 	var all []string
 	if v := d[groupWatchedPodsKey]; v != "" {
 		all = strings.Split(v, ",")
@@ -2565,15 +2635,36 @@ func recordWatched(d map[string]string, pods []string) bool {
 			all = append(all, p)
 		}
 	}
-	if n := len(all) - groupWatchedPodsMax; n > 0 {
-		all = all[n:]
+	if len(all) > groupWatchedPodsMax && live != nil {
+		all = slices.DeleteFunc(all, func(e string) bool {
+			u, _, _ := strings.Cut(e, "/")
+			return !live[u] && !slices.Contains(pods, e)
+		})
+	}
+	if len(all) > groupWatchedPodsMax {
+		return false, false
 	}
 	v := strings.Join(all, ",")
 	if d[groupWatchedPodsKey] == v {
-		return false
+		return false, true
 	}
 	d[groupWatchedPodsKey] = v
-	return true
+	return true, true
+}
+
+// livePodUIDs returns the UID of every pod in the cluster, for
+// recordWatched to drop the entries of pods that are gone. The replicas
+// of one configuration may run in several namespaces.
+func (c *criuAutoRestorer) livePodUIDs(ctx context.Context) (map[string]bool, error) {
+	pods, err := c.a.kubeClient.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+	live := make(map[string]bool, len(pods.Items))
+	for i := range pods.Items {
+		live[string(pods.Items[i].UID)] = true
+	}
+	return live, nil
 }
 
 // failGroup ends a group restore that did not succeed: it deletes every

@@ -50,11 +50,16 @@ frontend can still route to that rank. The agent acts when it sees the container
 Otherwise it acts when it has seen only the placeholder left, with no GPU process, on two looks at least a minute apart.
 It then removes the rank's registration, best effort, before it deletes the pod (`considerRestored`,
 `restoredEngineGone`, `internal/agent/restored_watch.go`). A readiness probe on the container closes that window.
-A group restore names its ranks in the group record (`watchedPods`, kept across replicas' restores) before it marks
-them restored; when it cannot, it removes their registrations and deletes them (`restoreGroup`,
-`internal/agent/criu_group.go`). After an agent restart, nothing of a lone restore runs into a pod whose earlier
-restore left its marker until recovery settles the marker; a marker that outlives recovery's 24 h replaces the pod
-(`errRestoreUnsettled`, `internal/agent/criu_auto_restore.go`).
+A group restore names its ranks in the group record (`watchedPods`, kept across replicas' restores and across a
+recapture's takeover of the record) before it writes their registrations and marks them restored; when it cannot, it
+removes their registrations and deletes them (`restoreGroup`, `internal/agent/criu_group.go`). `watchedPods` holds up
+to 1024 ranks: past that, the entries of pods that are gone make room, and a record full of running ranks takes no
+more, so the new instance starts again rather than run unwatched (`recordWatched`). After an agent restart, nothing of
+a lone restore runs into a pod whose earlier restore left its marker until recovery settles the marker; a marker that
+outlives recovery's 24 h replaces the pod (`errRestoreUnsettled`, `internal/agent/criu_auto_restore.go`). A group
+restore waits the same way while its leader's node holds such a marker for a rank, and a member's agent answers that
+its pod's restore did not finish rather than that it already runs, which fails the group restore without counting
+against the capture (`refuseRunningTarget`, `internal/agent/restore_v2.go`).
 
 A multi-node gang on Kubernetes discovery is captured when its followers own no registration, provided its leader
 registered and its Dynamo container is Ready through a readiness probe, and the followers' have none: the followers

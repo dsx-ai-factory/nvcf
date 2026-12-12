@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -374,6 +375,12 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if len(failed) == 0 {
 		return res, nil
 	}
+	if membersUnsettled(res.Members) {
+		// A member runs a GPU process from a restore of it that did not
+		// finish: half restored, maybe. Not counted as restored, nor
+		// against the capture: the instance starts again.
+		return res, fmt.Errorf("%w: %w", errRestoreUnsettled, membersFailed("group restore", res.Session, len(res.Members), failed))
+	}
 	if allRefusedAsRestored(res.Members) {
 		// Every member already runs its restored engine: an agent that
 		// restarted after the restore, before it marked the pods.
@@ -475,6 +482,14 @@ func abortedByAPeer(e string) bool {
 	return strings.Contains(e, "aborted: another pod of the instance failed to restore") ||
 		strings.Contains(e, "the other pods did not finish restoring") ||
 		e == companionNotRestored
+}
+
+// membersUnsettled reports whether a member refused the restore because
+// its pod's earlier restore did not finish (refuseRunningTarget).
+func membersUnsettled(members []GroupRestoreMemberResult) bool {
+	return slices.ContainsFunc(members, func(m GroupRestoreMemberResult) bool {
+		return strings.Contains(m.Error, errRestoreUnsettled.Error())
+	})
 }
 
 // allRefusedAsRestored reports whether every member refused the restore
