@@ -5,11 +5,16 @@ package agent
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // bundleLayouts stage the node bundle so that the agent's bundle is
@@ -114,6 +119,33 @@ func TestSettledRecordHasExactlyOneExit(t *testing.T) {
 			}
 		}
 	}
+	// A library failure (a pod that does not start under the library),
+	// marked by an agent of every bundle, an unknown one included, over no
+	// record or a failed one: it is marked, and the marked record has
+	// exactly one exit for an agent of every bundle. Unmarked, the failure
+	// would leave no record: no fallback, and every pod fails the same way.
+	for _, prior := range []string{"", criuGroupStateFailed, criuGroupStateRestoreFailed} {
+		for n := 0; n <= criuGroupMaxCaptures; n++ {
+			for _, markBundle := range bundles {
+				d := map[string]string{}
+				if prior != "" {
+					d["state"], d["captures"], d[groupAgentBundleKey] = prior, strconv.Itoa(n), "older"
+				}
+				if !markGPUShare(d, markBundle, "exit code 1", time.Now()) {
+					t.Errorf("library failure over %q (%d captures) under bundle %q: not marked", prior, n, markBundle)
+					continue
+				}
+				for _, bundle := range bundles {
+					again := criuGroupRecaptures(d, time.Now(), bundle)
+					falls := criuFallbackReason(d, time.Now(), bundle, "") != ""
+					if again == falls {
+						t.Errorf("library failure over %q (%d captures) marked under %q, agent bundle %q: captured again %v, falls back %v",
+							prior, n, markBundle, bundle, again, falls)
+					}
+				}
+			}
+		}
+	}
 }
 
 // A refusal recorded under the unknown bundle and the claim abandoned at
@@ -130,5 +162,72 @@ func TestUnknownBundleAbandonedClaimAfterRefusalFallsBack(t *testing.T) {
 	}
 	if fb, ok := a.criuFallbackFor(context.Background(), pfrNew, "cache://cfg", 0, ""); !ok {
 		t.Errorf("another namespace: an abandoned claim at the limit has no attempt for its capture either: %+v %v", fb, ok)
+	}
+}
+
+// The reviewer's gap, end to end: on a node whose bundle is unknown, a
+// pod that does not start under the library marks its configuration, so
+// its next pods fall back to the cachedir without the library. A pod
+// admitted without it that fails the same way clears the mark for that
+// bundle, and the unknown bundle does not mark it again; a known bundle
+// still does.
+func TestUnknownBundleLibraryFailureIsMarked(t *testing.T) {
+	for layout, stage := range bundleLayouts {
+		t.Run(layout, func(t *testing.T) {
+			a, cs := fallbackAgent(t)
+			stage(t, a)
+			if b := a.currentBundle(); b != "" {
+				t.Fatalf("bundle %q is known: the test proves nothing", b)
+			}
+			c := &criuAutoRestorer{a: a}
+			ctx := context.Background()
+			pod := withLibrary(crashing(enginePod(0), 2, 1))
+			pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+			if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			c.considerFallback(ctx, pod)
+			key := fnKey(t, a)
+			cm, err := cs.CoreV1().ConfigMaps(a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+			if err != nil || cm.Data["state"] != criuGroupStateGPUShareFailed {
+				t.Fatalf("a failed start under the library is not marked under the unknown bundle: %v %v", cm, err)
+			}
+			if fb, ok := a.criuFallbackFor(ctx, "fn", "cache://cfg", 0, ""); !ok || fb.Reason != webhook.FallbackGPUShareFailed {
+				t.Fatalf("no fallback: %+v %v", fb, ok)
+			}
+			next := crashing(enginePod(0), 2, 1)
+			next.UID = "uid-next"
+			next.Annotations[webhook.FallbackReasonAnnotation] = webhook.FallbackGPUShareFailed
+			c.considerFallback(ctx, next)
+			d := getRecord(t, a, criuGroupConfigMapName(key))
+			if d["state"] != criuGroupStateFailed || d[groupGPUShareClearedKey] == "" {
+				t.Fatalf("not cleared under the unknown bundle: %v", d)
+			}
+			if markGPUShare(maps.Clone(d), "", "exit code 1", time.Now()) {
+				t.Error("marked again under the unknown bundle that cleared it")
+			}
+			if !markGPUShare(maps.Clone(d), fbBundle, "exit code 1", time.Now()) {
+				t.Error("a known bundle does not mark what the unknown bundle cleared")
+			}
+		})
+	}
+}
+
+// An absent clear mark is no bundle's: a record never cleared is marked
+// under the unknown bundle as under a known one, and the unknown bundle's
+// clear is not a known bundle's.
+func TestGPUShareClearedAbsentIsNotTheUnknownBundle(t *testing.T) {
+	d := map[string]string{"state": criuGroupStateFailed, "captures": "1", groupAgentBundleKey: fbBundle}
+	if !markGPUShare(d, "", "exit code 1", time.Now()) {
+		t.Fatalf("never cleared, not marked under the unknown bundle: %v", d)
+	}
+	if !clearGPUShare(d, "", "exit code 1") {
+		t.Fatalf("not cleared under the unknown bundle: %v", d)
+	}
+	if d[groupGPUShareClearedKey] == "" || d[groupGPUShareClearedKey] == fbBundle {
+		t.Errorf("the unknown bundle's clear is recorded as %q", d[groupGPUShareClearedKey])
+	}
+	if markGPUShare(maps.Clone(d), "", "x", time.Now()) {
+		t.Error("marked again under the bundle that cleared it")
 	}
 }
