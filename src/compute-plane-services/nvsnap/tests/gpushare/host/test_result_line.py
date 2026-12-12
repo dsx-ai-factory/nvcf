@@ -321,8 +321,8 @@ class ResultLine(unittest.TestCase):
                         "-o", tool, os.path.join(SRC, "nvsnap-gpu-suspend.c"), "-ldl", "-lpthread"], check=True)
         return tool, d
 
-    def run_tool(self, tool, *args):
-        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0")
+    def run_tool(self, tool, *args, state=0):
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE=str(state))
         return subprocess.run([tool, *args], env=env, capture_output=True, text=True, timeout=60)
 
     def stale_holder(self, d):
@@ -340,7 +340,7 @@ class ResultLine(unittest.TestCase):
         p = self.run_tool(tool, "suspend", str(self.pid))
         self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
         self.result(p, "suspend", "ok", "suspended", "none")
-        self.assertIn("stale", p.stderr)
+        self.assertIn("stale holder marker", p.stdout + p.stderr)
 
     def test_stale_holder_marker_of_a_stopped_pid_stays_suspended(self):
         # Control: the holder is gone but the pid is SIGSTOPped (after
@@ -353,6 +353,17 @@ class ResultLine(unittest.TestCase):
         finally:
             os.kill(self.pid, signal.SIGCONT)
         self.result(p, "suspend", "refused", "suspended", "already-suspended")
+
+    def test_stale_holder_marker_of_a_checkpointed_pid_stays_suspended(self):
+        # The holder was killed while holding: ptrace let go, so the pid
+        # runs, but its CUDA state is still CHECKPOINTED. A gone holder and
+        # a running pid do not prove a resume; the marker stays and the
+        # refusal keeps "suspended".
+        tool, d = self.own_state_dir_tool()
+        self.stale_holder(d)
+        p = self.run_tool(tool, "suspend", str(self.pid), state=2)
+        self.result(p, "suspend", "refused", "suspended", "already-suspended")
+        self.assertTrue(os.path.exists(os.path.join(d, "%d.holder" % self.pid)))
 
     def test_failed_lock_whose_rollback_fails(self):
         p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")

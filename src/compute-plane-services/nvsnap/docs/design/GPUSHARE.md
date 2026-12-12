@@ -146,6 +146,12 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   After a success, `suspend`, `stop`, `full-save` and `checkpoint` report
   `suspended`, `lock` and `restore` report `locked`, and every other verb
   reports `resumed`.
+- A `suspend` of a pid that has a holder marker is refused as
+  `suspended`/`already-suspended`. The one exception is a stale marker: its
+  holder is gone, the pid is not stopped, and the pid's CUDA state is
+  `RUNNING`. Such a marker is removed, and the suspend goes on. A holder
+  killed while holding leaves a running pid that is still CHECKPOINTED, so
+  that marker stays.
 - `class` names the step that decided the outcome, for example `memory`,
   `quiesce`, `lock`, `rollback`, `restore` or `usage`. It is `none` on
   success, or `unsynced` for a `--sync-open` resume that let launches through

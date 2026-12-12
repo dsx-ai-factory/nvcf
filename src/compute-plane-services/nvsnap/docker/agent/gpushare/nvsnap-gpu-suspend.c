@@ -633,6 +633,7 @@ static int probe(void)
 static const char *gpu_map_file;
 static const char *store_dir, *ckpt_dir, *cache_dir, *fabric_dir;
 static int hold_gate;  /* --hold-gate */
+static int stale_marker;  /* suspend: a holder marker whose holder is gone, of a running pid (holder decides) */
 static unsigned sync_open_ms;  /* --sync-open */
 static unsigned memory_vote_ms;  /* --memory-vote: the rollback's sync-open wait */
 static int sync_gate;  /* resume_unheld, with --sync-open: hold, then open_synced */
@@ -2196,7 +2197,23 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     char path[256], buf[32];
     int ok = 0;
 
-    if (load_api(pids, n) < 0) { set_result("refused", "resumed", "cuda"); goto out; }
+    if (load_api(pids, n) < 0) {
+        if (stale_marker) set_result("refused", "suspended", "already-suspended");
+        else set_result("refused", "resumed", "cuda");
+        goto out;
+    }
+    if (stale_marker) {
+        CUprocessState s0;
+        state_path(path, sizeof(path), pids[0], "holder");
+        if (get_state(pids[0], &s0) < 0 || s0 != CU_PROCESS_STATE_RUNNING) {
+            fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists; holder gone, CUDA not RUNNING)\n",
+                    pids[0], path);
+            set_result("refused", "suspended", "already-suspended");
+            goto out;
+        }
+        printf("pid=%d: stale holder marker (" STATE_DIR "/%s; holder gone, pid RUNNING): removed\n", pids[0], path);
+        state_unlink(path);
+    }
     /* A quiesce that fails resumes every pid (resume_all); a pid whose
      * resume failed (unresumed, from the last resume_all) stays held. */
     int unresumed = 0;
@@ -2463,7 +2480,8 @@ static void cat_file(const char *name, long from)
 
 /* A holder marker whose holder is gone, of a pid that is not stopped: 1.
  * Anything not proven stale (a live holder pid, a stopped or unreadable
- * pid, an unreadable marker) counts as suspended. */
+ * pid, an unreadable marker) counts as suspended. This is half the proof:
+ * the holder also requires CUDA state RUNNING (stale_marker). */
 static int holder_is_stale(const char *marker, int pid)
 {
     int holder = 0;
@@ -2491,14 +2509,13 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
      * the pid is already suspended is not known. */
     if (state_dir() < 0) { set_result("refused", "unknown", "state"); return -1; }
     state_path(path, sizeof(path), pids[0], "holder");
-    if (state_exists(path) && holder_is_stale(path, pids[0])) {
-        /* Its holder is gone and the pid runs: a resume thawed it but could
-         * not remove the marker. Not suspended; the marker goes. */
-        fprintf(stderr, "pid=%d: stale holder marker (" STATE_DIR "/%s; holder gone, pid running): removed\n",
-                pids[0], path);
-        state_unlink(path);
-    }
-    if (state_exists(path)) {
+    /* Its holder is gone and the pid runs: a resume may have thawed it but
+     * failed to remove the marker, or the holder was killed while holding
+     * (ptrace let go; CUDA still CHECKPOINTED). Only the holder may call
+     * CUDA (after the fork), so it decides: the marker goes only if the
+     * pid's CUDA state is RUNNING. */
+    stale_marker = state_exists(path) && holder_is_stale(path, pids[0]);
+    if (!stale_marker && state_exists(path)) {
         fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[0], path);
         set_result("refused", "suspended", "already-suspended");
         return -1;
