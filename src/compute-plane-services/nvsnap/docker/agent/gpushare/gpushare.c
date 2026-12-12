@@ -3324,20 +3324,38 @@ static void do_live(unsigned long long id, int s)
     msg_send(s, ok ? "ok" : freed ? "err freed ipc" : "err gone", -1);
 }
 
+static int cmp_ull(const void *a, const void *b)
+{
+    unsigned long long x = *(const unsigned long long *)a, y = *(const unsigned long long *)b;
+    return x < y ? -1 : x > y;
+}
+
 /* "ids PID": which ids of process PID's exports does this process still
- * map (or hold)? As "maps", for every id at once. */
+ * map (or hold)? As "maps", for every id at once. Each id once: many live
+ * imports of one export (aliases of one allocation) are one id, and count
+ * once against XPEER_MAX. */
 static void do_ids(const char *args, int s)
 {
     int pid = 0;
     if (sscanf(args, "%d", &pid) != 1) { msg_send(s, "err usage", -1); return; }
     static char rep[XANY_REPLY];
     size_t at = (size_t)snprintf(rep, sizeof(rep), "ids");
-    int k = 0;
     if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
-    for (int i = 0; k <= XPEER_MAX && i < n_imps; i++)
-        if (imps[i].peer == pid && imps[i].key && !imps[i].released && imp_live(i) && ++k <= XPEER_MAX)
-            at += (size_t)snprintf(rep + at, sizeof(rep) - at, " %llu", imps[i].key);
+    unsigned long long *ids = n_imps ? malloc((size_t)n_imps * sizeof(*ids)) : NULL;
+    if (n_imps && !ids) {
+        pthread_mutex_unlock(&mu);
+        msg_send(s, "err out of memory", -1);  /* not "ids": the exporter refuses (busy) */
+        return;
+    }
+    int m = 0, k = 0;
+    for (int i = 0; i < n_imps; i++)
+        if (imps[i].peer == pid && imps[i].key && !imps[i].released && imp_live(i)) ids[m++] = imps[i].key;
     pthread_mutex_unlock(&mu);
+    if (m) qsort(ids, (size_t)m, sizeof(*ids), cmp_ull);
+    for (int i = 0; k <= XPEER_MAX && i < m; i++)
+        if ((!i || ids[i] != ids[i - 1]) && ++k <= XPEER_MAX)
+            at += (size_t)snprintf(rep + at, sizeof(rep) - at, " %llu", ids[i]);
+    free(ids);
     /* XANY_REPLY holds XPEER_MAX ids: more could never be recorded. */
     msg_send(s, k <= XPEER_MAX && at < sizeof(rep) ? rep : "err many", -1);
 }

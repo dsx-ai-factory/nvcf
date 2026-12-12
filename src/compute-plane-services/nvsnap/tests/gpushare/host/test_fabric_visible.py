@@ -53,6 +53,7 @@ Run: python3 -I tests/gpushare/host/test_fabric_visible.py
 """
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1661,8 +1662,10 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "ids_many")) {
-        /* The importer (a real shim) still maps NIMP of our ids. */
-        int nimp = getenv("NIMP") ? atoi(getenv("NIMP")) : 2000;
+        /* The importer (a real shim) still maps NIMP of our ids; with
+         * $ALIAS, NIMP live imports of one id (aliases of one allocation);
+         * ALIAS=2: of two ids, interleaved (not next to each other). */
+        int nimp = getenv("NIMP") ? atoi(getenv("NIMP")) : 2000, alias = getenv("ALIAS") ? atoi(getenv("ALIAS")) : 0;
         start_ctl();
         int up[2], down[2];
         pid_t parent = getpid();
@@ -1677,7 +1680,7 @@ int main(int argc, char **argv)
             n_imps = n_maps = n_lmaps = n_xregs = n_vallocs = 0;
             for (int i = 0; i < nimp; i++) {
                 PUSH(imps, ((struct imp){ .app_h = 999 + i, .cur_h = 999 + i, .peer = getppid(),
-                                          .key = 10000000000000000000ULL + i }));
+                                          .key = 10000000000000000000ULL + (alias ? i % alias : i) }));
                 PUSH(maps, ((struct map){ .va = 0x50000000 + (CUdeviceptr)i * SZ, .size = SZ, .imp = i, .nacc = 1,
                                           .acc = { rw_on(0) } }));
             }
@@ -2911,6 +2914,23 @@ class FabricVisible(unittest.TestCase):
         self.assertIn("maps more exports of this process than can be recorded", out["quiesce"], out)
         out = self.probe("fold_peer", stub_env={"IDS_REPLY": "err many"})
         self.assertTrue(out["quiesce"].startswith("err pid "), out)
+
+    def test_many_live_imports_of_one_export_are_one_id(self):
+        # Pass 16 (#3996): 4097 live imports of one allocation are one id,
+        # as one import is: recorded again and asked about, never "err
+        # many".
+        one = self.probe("ids_many", stub_env={"NIMP": "1", "ALIAS": "1"})
+        many = self.probe("ids_many", stub_env={"NIMP": "4097", "ALIAS": "1"})
+        self.assertTrue(one["quiesce"].startswith("err export id 10000000000000000000 "), one)
+        # The same outcome; only the importer's pid (a new process) differs.
+        def same(o):
+            return re.sub(r"pid [0-9]+", "pid N", o["quiesce"])
+        self.assertEqual(same(many), same(one), (one, many))
+        self.assertEqual((one["recorded_again"], many["recorded_again"]), ("1", "1"), (one, many))
+        # Aliases of two allocations, interleaved: still two ids.
+        two = self.probe("ids_many", stub_env={"NIMP": "4097", "ALIAS": "2"})
+        self.assertEqual(two["recorded_again"], "2", two)
+        self.assertTrue(two["quiesce"].startswith("err export id 1000000000000000000"), two)
 
     def test_folded_importer_with_most_ids_is_recorded_again(self):
         # 2000 large ids fit one reply (the old 32 KiB reply did not).
