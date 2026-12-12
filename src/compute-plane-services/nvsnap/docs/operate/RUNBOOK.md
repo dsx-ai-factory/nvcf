@@ -18,6 +18,7 @@ assume the chart's default namespace, `nvsnap-system`.
 - [NvsnapRestoreNotRunRepeatedly](#nvsnaprestorenotrunrepeatedly)
 - [NvsnapTeardownKilled](#nvsnapteardownkilled)
 - [NvsnapCaptureFailed](#nvsnapcapturefailed)
+  - [Failure evidence on the record](#failure-evidence-on-the-record)
   - [Leave-running capture failures](#leave-running-capture-failures)
 - [NvsnapInventoryStale](#nvsnapinventorystale)
 - [NvsnapCaptureStuckVerifying](#nvsnapcapturestuckverifying)
@@ -92,7 +93,8 @@ NvsnapWebhookErrors and the API server's `apiserver_admission_webhook_fail_open_
 `rdma`, `mptcp`, `fetch`, `other`.
 
 **Check:** `kubectl get events -A --field-selector reason=NvsnapRestoreFailed` (the message has the error), then
-[follow it](#following-one-capture-or-restore).
+[follow it](#following-one-capture-or-restore). The group record keeps the failed restore's `restoreEvidence` (see
+[Failure evidence on the record](#failure-evidence-on-the-record)); the NvsnapFunction's reason names it.
 
 **Then:** a capture that fails to restore 3 times is given up (`restore-failed`) and the next instance captures anew.
 Restores on GPUs the fault probe flagged do not count ([GPU-FAULT-PROBE.md](../design/GPU-FAULT-PROBE.md)). For
@@ -104,7 +106,8 @@ Restores on GPUs the fault probe flagged do not count ([GPU-FAULT-PROBE.md](../d
 instance's placeholders never all ran. Each try replaces the pods.
 
 **Check:** `fetch`: the dashboard's "Checkpoint fetch to a node" and the restoring agent's summary line. Placeholders:
-`kubectl -n <ns> get pods -o wide` (no free GPUs, a cordoned node).
+`kubectl -n <ns> get pods -o wide` (no free GPUs, a cordoned node). The last one's pods are in the record's
+`restoreEvidence` ([Failure evidence on the record](#failure-evidence-on-the-record)).
 
 ## NvsnapTeardownKilled
 
@@ -129,9 +132,60 @@ until its record is retired, 7 days after its last use. Failures of the workload
    error, each led by what failed. `quiesce: err busy (N times)` means GPU work never drained: requests kept reaching
    the engine during the capture.
 2. The node keeps the failed capture's logs (newest 20), including the GPU tool's whole output:
-   `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`
-3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probes, last 20
-   events). The end of the failed run's log is in the agent's log: search "the end of the failed run's log".
+   `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`.
+   The record keeps the instance's `captureEvidence` ([Failure evidence on the record](#failure-evidence-on-the-record)).
+3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probe shapes,
+   last 20 events, failure signatures). When the pods admitted without the library fail too (`without the library
+   too: …`, state `failed`), the record also keeps `fallbackEvidence`. nvsnap never copies the workload's log: the
+   agent's log says where it is and what it shows (search "the failed run's log"; fields `logPod`, `logUID`,
+   `logContainer`, `logRun`, `logSignatures`; "part of it" when no read of 3 was whole: the best part read is
+   logged, so a signature can be missing; `logReadEarlier=true` then: the run is the one at `logRestartCount`, which
+   may have moved since). Read it while the pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
+
+### Failure evidence on the record
+
+The failures in the table below keep their evidence on the group record (`nvsnap-system/nvsnap-criu-group-<key>`),
+which outlives the function's namespace and the agent's pod. Two failures keep none, as nothing failed in a pod: a
+capture the preflight refused (`criu_group.go` `recordRefusal`) and one whose capturing agent restarted
+(`criu_group_recover.go` `recoverInterruptedCaptures`). The NvsnapFunction's `reason` ends with where it is, e.g.
+`(evidence: nvsnap-criu-group-<key> restoreEvidence)`.
+
+| Key | Written when |
+|---|---|
+| `captureEvidence` | a capture failed |
+| `gpushareEvidence` | pods failed to start under the GPU library (`gpushare-failed`) |
+| `fallbackEvidence` | pods admitted without the library failed too |
+| `restoreEvidence` | the last restore that failed, did not run, or ran on a faulty GPU, of a pod with a group record (a group's, a single-rank group's included); a restore of a checkpoint without one (no `nvsnap.io/criu-group` annotation) has no record to keep it on, and leaves only the agent's log |
+
+`restoreEvidence` is the last such restore's only: a later one, a stall included, replaces it, and a restore that
+serves afterward leaves it in place. A one-pod restore whose pod is gone before its evidence is read
+(`criu_auto_restore.go`, `podEvidence`) records its failure with no evidence, and the earlier restore's
+`restoreEvidence` stays; a group restore, and a restored pod that fails later (`restored_watch.go`), keep the evidence
+of the pods as they last saw them (`currentPods`), so it replaces the earlier one. In either case, compare the
+evidence's `pod`, `uid` and its events' times with the record's `lastRestoreFailure`, `lastStall` or `reason` before
+taking it for the last failure, never as the state of the capture now.
+
+Each is JSON of at most 16 KiB, and holds none of the workload's text (`tenant_text.go`): the lead pod's last failed
+termination (reason, exit code, signal, times, and the failure signatures of its message), its probes' shapes (kind,
+handler, port, timings), its last 20 events (reason, type, count, container and the failure signatures of the message,
+never the message; Kyverno `PolicyViolation` events left out and counted in
+`policyEventsDropped`), and `logScans` of up to 3 containers: the lead's GPU container always (failed or not), then
+containers that failed (other pods' GPU containers, then the lead's others), then other pods' GPU containers. Each scan
+names where the log is (`pointer`: namespace, pod, UID, container, restart count, run), how many lines it read, and the
+failure signatures they show (`cuda.oom`, `xid.79`, `nccl.system_error`, `py.RuntimeError`, …). Its `run` says which
+run it is: `previous` (the run before the current one: the failed run when the container failed, but for a container
+that has not failed, such as the lead's GPU container, a run that may have ended well) or `current` (the running or
+terminated run, read when the previous run's read gave no lines; a previous run read in part keeps its signatures
+and its `error`). A `current` scan of a container that is
+running again is its new run, not the failure; `unverified` marks a container that restarted during the read. A log
+that could not be read leaves its `error`. Read the log itself with kubectl while the pod exists. All of one failure's
+reads run in parallel within 5 s: the failed pods are replaced only after, so a log read that hangs costs a cold start
+at most that (`error: … context deadline exceeded`).
+
+```sh
+kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o json \
+  | jq -r '.data.restoreEvidence | fromjson | .logScans[] | "\(.pointer.pod)/\(.pointer.container) (\(.pointer.run)): \(.signatures // [] | map("\(.id) x\(.count)") | join(", ")) \(.error // "")"'
+```
 
 ### Leave-running capture failures
 

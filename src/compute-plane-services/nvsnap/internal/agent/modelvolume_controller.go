@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tarstream"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 	"github.com/gorilla/mux"
@@ -245,7 +246,7 @@ func (c *ModelVolumeController) log() logrus.FieldLogger {
 	if c.Log != nil {
 		return c.Log
 	}
-	return logrus.NewEntry(logrus.New()).WithField("subsys", "modelvolume")
+	return logrus.NewEntry(redact.NewLogger()).WithField("subsys", "modelvolume")
 }
 
 // handle dispatches one pod event: pending readers on this node.
@@ -1188,7 +1189,7 @@ func (c *ModelVolumeController) holderAttachWith(ctx context.Context, p *modelvo
 	}
 	entry, _ := c.log().(*logrus.Entry)
 	if entry == nil {
-		entry = logrus.NewEntry(logrus.New())
+		entry = logrus.NewEntry(redact.NewLogger())
 	}
 	name := "nvsnap-cache-collect-" + modelvolume.Key(uri) + strings.TrimPrefix(claim, p.Cfg.ClaimName(uri)) + "-" + shortNode(c.NodeName)
 	h := checkpointstore.NewMountHolder(c.Kube, entry, sysNS, name, c.NodeName, claim, pvc.UID, c.HolderImage, c.HostFSRoot, c.HolderPullSecrets)
@@ -1385,7 +1386,7 @@ func (c *ModelVolumeController) copyThroughHolder(ctx context.Context, ns, claim
 	}
 	entry, _ := c.log().(*logrus.Entry)
 	if entry == nil {
-		entry = logrus.NewEntry(logrus.New())
+		entry = logrus.NewEntry(redact.NewLogger())
 	}
 	name := "nvsnap-model-copy-" + strings.TrimPrefix(claim, "nvsnap-model-") + "-" + shortNode(c.NodeName)
 	h := checkpointstore.NewMountHolder(c.Kube, entry, ns, name, c.NodeName, claim, pvc.UID, c.HolderImage, c.HostFSRoot, c.HolderPullSecrets)
@@ -1529,7 +1530,7 @@ func (c *ModelVolumeController) attachWithHolder(ctx context.Context, ns, claim 
 		}
 		entry, _ := c.log().(*logrus.Entry)
 		if entry == nil {
-			entry = logrus.NewEntry(logrus.New())
+			entry = logrus.NewEntry(redact.NewLogger())
 		}
 		name := modelHolderPrefix + strings.TrimPrefix(claim, "nvsnap-model-") + "-" + shortNode(c.NodeName)
 		h = checkpointstore.NewMountHolder(c.Kube, entry, ns, name, c.NodeName, claim, pvc.UID, c.HolderImage, "/host", c.HolderPullSecrets)

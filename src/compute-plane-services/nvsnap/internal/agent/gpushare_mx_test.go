@@ -235,35 +235,6 @@ func TestReleasedByMXPause(t *testing.T) {
 	}
 }
 
-// mx-pause addresses the session's GPU processes under the library; of
-// those, the ones using ModelExpress are pausable. A helper outside the
-// library, a process without GPU state, or one without ModelExpress is not.
-func TestMXPausable(t *testing.T) {
-	base := t.TempDir()
-	mxEnv := []string{"MODEL_EXPRESS_URL=http://mx:8001"}
-	fakeGPUProc(t, base, 5000, 1, 5000, []string{testShim}, nil)                 // API server: no GPU state
-	fakeGPUProc(t, base, 5100, 2, 5000, []string{testShim, "/dev/nvidia0"}, nil) // worker, ModelExpress
-	fakeGPUProc(t, base, 5200, 3, 5000, []string{"/dev/nvidia1"}, nil)           // GPU helper outside the library
-	fakeGPUProc(t, base, 5300, 4, 5000, []string{testShim, "/dev/nvidia2"}, nil) // worker without ModelExpress
-	fakeGPUProc(t, base, 7100, 2, 7000, []string{testShim, "/dev/nvidia3"}, nil) // another session
-	for _, pid := range []int{5000, 5100, 5200, 7100} {
-		fakeMXProc(t, base, pid, mxEnv, []string{"python3"})
-	}
-	got := mxPausable(base, 5000)
-	if len(got) != 1 || !got[5100] {
-		t.Fatalf("mxPausable = %v, want only 5100", got)
-	}
-}
-
-func TestLastBytes(t *testing.T) {
-	if got := lastBytes("abc", 5); got != "abc" {
-		t.Errorf("lastBytes short = %q", got)
-	}
-	if got := lastBytes("Traceback… ValueError: boom", 16); got != "… ValueError: boom" {
-		t.Errorf("lastBytes = %q, want the end kept", got)
-	}
-}
-
 // The capture records that it paused ModelExpress, for its restore.
 func TestGPUShareInfo_ModelExpressRoundTrip(t *testing.T) {
 	for _, gs := range []GPUShareInfo{{PIDs: []int{7}}, {PIDs: []int{7}, ModelExpress: true}} {

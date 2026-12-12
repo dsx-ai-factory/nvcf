@@ -46,6 +46,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -357,12 +358,15 @@ func (e *toolError) Unwrap() error { return e.err }
 // toolOutputMax bounds the output a toolError keeps.
 const toolOutputMax = 4 << 20
 
-// boundOutput keeps the end of s when it is longer than toolOutputMax.
+// boundOutput keeps the end of s when it is longer than toolOutputMax,
+// from a line's start (fromLineStart), so that what reads it (lastLines,
+// toolFailures) redacts whole lines. The cut is marked on a line of its
+// own: in front of a line, it would hide that line from the redactor.
 func boundOutput(s string) string {
 	if len(s) <= toolOutputMax {
 		return s
 	}
-	return "… " + s[len(s)-toolOutputMax:]
+	return "…\n" + fromLineStart(s[len(s)-toolOutputMax-1:])
 }
 
 // toolVerb is the tool's command among args: the first that is not a flag
@@ -389,18 +393,28 @@ var toolBoolFlags = map[string]bool{"--hold-gate": true}
 // own account of one.
 var toolFailureLine = regexp.MustCompile(`^pid=\d+ [^:]+: err |failed|cannot |rolling back`)
 
+// bareBase64 is a line of base64 alone, long enough to be a key's.
+var bareBase64 = regexp.MustCompile(`^[A-Za-z0-9+/]{16,}={0,2}$`)
+
+// toolFailureLineMax bounds each failure line toolFailures reports.
+const toolFailureLineMax = 1 << 10
+
 // toolFailureMax bounds the distinct failure lines toolFailures reports.
 const toolFailureMax = 8
 
 // toolFailures is every distinct failure line of out, in the order first
 // printed, each with how many times it was (a quiesce retried every 250 ms
 // prints the same busy reply hundreds of times); "" when there is none.
+//
+// Only the lines reported are redacted (internal/redact), each on its own:
+// out can be megabytes. A line of base64 alone is not reported: it is a
+// private key's body line as likely as anything, and says nothing.
 func toolFailures(out string) string {
 	var order []string
 	count := map[string]int{}
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimSpace(l)
-		if l == "" || !toolFailureLine.MatchString(l) {
+		if l == "" || !toolFailureLine.MatchString(l) || bareBase64.MatchString(l) {
 			continue
 		}
 		if count[l] == 0 {
@@ -415,7 +429,11 @@ func toolFailures(out string) string {
 	}
 	parts := make([]string, 0, len(order)+1)
 	for _, l := range order {
-		if n := count[l]; n > 1 {
+		n := count[l]
+		// Its head only (redactHead): a line can be megabytes, too much to
+		// redact whole.
+		l = redactHead(l, toolFailureLineMax)
+		if n > 1 {
 			l += fmt.Sprintf(" (%d times)", n)
 		}
 		parts = append(parts, l)
@@ -722,12 +740,54 @@ func intsToStrings(v []int) []string {
 	return out
 }
 
+// lastLines is s's last n lines, redacted (redactLines), joined by " | ".
 func lastLines(s string, n int) string {
 	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	return strings.Join(lines, " | ")
+	return strings.Join(redactLines(lines), " | ")
+}
+
+// redactLines is lines redacted (internal/redact) together, as the text
+// they were, before anything joins them on one line: joined, a secret
+// recognized one line at a time (a private key's body) no longer is. Only
+// the lines kept are redacted: the text they are kept from can be
+// megabytes, too much to redact whole.
+func redactLines(lines []string) []string {
+	return strings.Split(redact.String(strings.Join(lines, "\n")), "\n")
+}
+
+// redactHeadMargin is how far past its cut redactHead redacts: a secret
+// the cut splits is redacted whole when it ends within it.
+const redactHeadMargin = 4 << 10
+
+// redactHead is s's first n bytes, redacted. It redacts s up to
+// redactHeadMargin past the cut before it cuts, so that the cut cannot
+// split a secret past recognition (a shaped token cut below its pattern's
+// length, a quoted value cut before its close); only that window is
+// redacted, s can be megabytes. A quoted value still open at the window's
+// end is redacted to it (internal/redact).
+func redactHead(s string, n int) string {
+	if len(s) > n+redactHeadMargin {
+		s = s[:n+redactHeadMargin]
+	}
+	return truncate(redact.String(s), n)
+}
+
+// fromLineStart is b from the first line that starts in it, "" when none
+// does. b is a log's end as cut from it, with the byte before the cut
+// (b[0]): a line starts in b only after a newline. What comes before one
+// is the end of a line whose start (a secret's key) the cut left behind,
+// which nothing could redact, so it is dropped, a window inside one line
+// whole.
+func fromLineStart[T ~string | ~[]byte](b T) T {
+	for i := 0; i < len(b); i++ {
+		if b[i] == '\n' {
+			return b[i+1:]
+		}
+	}
+	return b[len(b):]
 }
 
 // gpushareRestoreMounts returns the extra volumeMounts and volumes (YAML,
