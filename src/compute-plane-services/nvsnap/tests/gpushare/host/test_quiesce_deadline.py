@@ -49,8 +49,16 @@ STUB_FN(cuCheckpointProcessCheckpoint)
 STUB_FN(cuCheckpointProcessRestore)
 STUB_FN(cuCheckpointProcessUnlock)
 /* The suspend must fail after the quiesce (the fake ranks cannot be
- * checkpointed): fail here, explicitly. */
-CUresult cuCheckpointProcessGetState(int pid, int *state) { (void)pid; *state = 0; return 999; }
+ * checkpointed): fail here, explicitly. A pid's first read (the holder's
+ * entry check, before the quiesce) says RUNNING; every later one fails. */
+CUresult cuCheckpointProcessGetState(int pid, int *state)
+{
+    static int seen[64], n_seen;
+    *state = 0;
+    for (int i = 0; i < n_seen; i++) if (seen[i] == pid) return 999;
+    if (n_seen < 64) seen[n_seen++] = pid;
+    return 0;
+}
 STUB_FN(cuCheckpointProcessGetRestoreThreadId)
 """
 
@@ -206,6 +214,10 @@ class QuiesceDeadline(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("err busy (GPU work did not drain)", p.stdout)
         self.assertIn("not quiesced after", p.stdout)
+        # Every rank was resumed: failed, source resumed (test_result_line).
+        self.assertEqual(p.returncode, 20, p.stdout + p.stderr)
+        self.assertEqual(p.stderr.splitlines()[-1],
+                         'nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"quiesce"}')
 
     def test_fabric_abort_ends_the_suspend(self):
         fabric = tempfile.mkdtemp(dir=self.tmp)
@@ -385,7 +397,7 @@ class Deadlines(QuiesceDeadline):
         fabric = tempfile.mkdtemp(dir=self.tmp)
         p, took = self.run_tool("--timeout-ms", "0", "--fabric-map", fabric, "suspend", str(self.pid),
                                 timeout=30)
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.returncode, 10, p.stdout + p.stderr)  # refused (test_result_line)
         self.assertIn("--fabric-map needs --timeout-ms above 0", p.stderr)
         self.assertEqual(os.listdir(fabric), [])
         self.assertLess(took, 2, p.stdout + p.stderr)
