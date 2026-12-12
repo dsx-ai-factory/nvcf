@@ -242,16 +242,32 @@ func NormalizeNamespace(s, ns string) string {
 	if ns == "" || !strings.Contains(s, ns) {
 		return s
 	}
-	re := NamespacePattern(ns)
-	// Two occurrences separated by one character share it: replace until
-	// none is left.
-	for {
-		t := re.ReplaceAllString(s, "${1}"+NamespaceToken+"${2}")
-		if t == s {
-			return s
-		}
-		s = t
+	// One scan of s, each boundary checked in s itself (the
+	// NamespacePattern rule), so two occurrences that share a separator
+	// are both replaced and the inserted token is never scanned again: a
+	// namespace named after the token's word terminates.
+	word := func(i int) bool {
+		return i >= 0 && i < len(s) && (s[i] >= 'a' && s[i] <= 'z' || s[i] >= '0' && s[i] <= '9')
 	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i+len(ns) <= len(s); {
+		j := strings.Index(s[i:], ns)
+		if j < 0 {
+			break
+		}
+		j += i
+		if !word(j-1) && !word(j+len(ns)) {
+			b.WriteString(s[last:j])
+			b.WriteString(NamespaceToken)
+			last = j + len(ns)
+			i = last
+			continue
+		}
+		i = j + 1
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // Fingerprint hashes a pod spec's containers (init containers too): image,

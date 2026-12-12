@@ -50,6 +50,7 @@ go_test(
         "identity_test.go",
         "leaveout_test.go",
         "namespace_dependence_test.go",
+        "normalize_namespace_test.go",
         "nscapture_test.go",
         "ordered_start_test.go",
         "quiesce_refusal_test.go",
