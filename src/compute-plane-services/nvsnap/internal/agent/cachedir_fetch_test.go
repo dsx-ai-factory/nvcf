@@ -318,11 +318,12 @@ func TestConcurrentSafeCachedirDownloadFinishingAfterTheWriterKeepsTheWritersCap
 	pod := hostilePod(t, nil, func(string) {})
 	fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
 	a, _ := fallbackAgent(t)
-	ctx := context.Background()
+	ctx, cancel := context.WithCancel(context.Background())
 	key := fnKey(t, a)
 	id := webhook.FallbackCaptureID(key, 1)
 	// The peer holds the first file request until the writer has published.
 	reached, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
 	var once sync.Once
 	peer := cachedirPeerVia(t, id, func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -341,8 +342,19 @@ func TestConcurrentSafeCachedirDownloadFinishingAfterTheWriterKeepsTheWritersCap
 		t.Fatal(err)
 	}
 	servePod(t, a, pod)
-	fetched := make(chan error, 1)
-	go func() { fetched <- a.fetchCachedirCapture(ctx, id) }()
+	fetched, done := make(chan error, 1), make(chan struct{})
+	go func() { defer close(done); fetched <- a.fetchCachedirCapture(ctx, id) }()
+	// Registered after the servers, so it runs before they close: no
+	// request stays blocked and the fetch has ended on every exit.
+	t.Cleanup(func() {
+		unblock()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("the fetch did not end after cancel")
+		}
+	})
 	select {
 	case <-reached:
 	case err := <-fetched:
@@ -351,10 +363,9 @@ func TestConcurrentSafeCachedirDownloadFinishingAfterTheWriterKeepsTheWritersCap
 		t.Fatal("the download never started")
 	}
 	if again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err != nil || again {
-		close(release)
 		t.Fatalf("capture: %v, again %v", err, again)
 	}
-	close(release)
+	unblock()
 	select {
 	case err := <-fetched:
 		if err != nil {
