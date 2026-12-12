@@ -1,0 +1,7 @@
+go test fuzz v1
+uint16(88)
+byte('J')
+byte('L')
+byte('l')
+string("pAss:\n")
+string("0")

@@ -567,16 +567,17 @@ func TestStringSlashedUserinfoSpanBoundaries(t *testing.T) {
 	}
 }
 
-// A compound name's unquoted value is replaced to its segment's end, so
-// String is idempotent on it, and a value that already holds the mark
-// does not keep what follows it (API_TOKEN_V2=[REDACTED] v).
+// A compound name's unquoted value is replaced to its line's end, escaped
+// line breaks and all (as b608d2518 did), so String is idempotent on it,
+// and a value that already holds the mark does not keep what follows it
+// (API_TOKEN_V2=[REDACTED] v).
 func TestStringIdempotentOnARedactedCompoundEnvValue(t *testing.T) {
 	for in, want := range map[string]string{
 		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next"):               "DB_PASSWORD_ENC=[REDACTED]",
 		fake("SECRET_KEY_BASE: ", "QzEnvPw9\tnext"):             "SECRET_KEY_BASE: [REDACTED]",
 		fake("API_TOKEN_V2=[REDACTED] ", "QzEnvPw9"):            "API_TOKEN_V2=[REDACTED]",
 		fake("DB_PASSWORD_ENC=[REDACTED],", "QzEnvPw9"):         "DB_PASSWORD_ENC=[REDACTED]",
-		fake(`DB_PASSWORD_ENC=x\nSECRET_KEY_BASE=`, "QzEnvPw9"): `DB_PASSWORD_ENC=[REDACTED]\nSECRET_KEY_BASE=[REDACTED]`,
+		fake(`DB_PASSWORD_ENC=x\nSECRET_KEY_BASE=`, "QzEnvPw9"): `DB_PASSWORD_ENC=[REDACTED]`,
 		fake(`SECRET_KEY_BASE=["a`, `QzEnvPw9"] x`):             "SECRET_KEY_BASE=[REDACTED]",
 	} {
 		got := String(in)
@@ -686,6 +687,148 @@ func TestStringDockerLoginQuotedPassword(t *testing.T) {
 		out := String(in)
 		if strings.Contains(out, "Qz") || strings.Contains(out, " pw ") || !strings.Contains(out, "reg.example") {
 			t.Errorf("String(%q) = %q; want the quoted password replaced and the registry kept", in, out)
+		}
+	}
+}
+
+// noneOf fails t for each of ins whose String output holds a "Qz" marker,
+// or on which String is not idempotent.
+func noneOf(t *testing.T, ins []string) {
+	t.Helper()
+	for _, in := range ins {
+		out := String(in)
+		if strings.Contains(out, "Qz") {
+			t.Errorf("String(%q) = %q; leaks", in, out)
+		}
+		if again := String(out); again != out {
+			t.Errorf("String is not idempotent on %q: %q => %q", in, out, again)
+		}
+	}
+}
+
+// A quoted value after a key is replaced whole, before the text is cut at
+// its escapes: what follows an escaped line break or tab inside it is
+// still the value (#3975 review 3, P1).
+func TestStringQuotedValueHoldsItsSeparators(t *testing.T) {
+	noneOf(t, []string{
+		`{"password":"line1\nQzT01secret"}`,
+		`{"password":"ab\tQzT02secret"}`,
+		`{"api_key":"a\r\nQzT03secret"}`,
+		`DB_PASSWORD="ab\nQzT04secret"`,
+		`DB_PASSWORD_ENC="ab\nQzT05secret"`,
+		`SECRET_KEY_BASE='ab\nQzT05bsecret'`,
+		`run --password "ab\nQzT06secret"`,
+		`run --api-key 'ab\tQzT06bsecret'`,
+		`"credentials":"{\n  \"u\": \"x\",\n  \"p\": \"QzT07secret\"\n}"`,
+		`{"secret":"{\n\"user\":\"a\",\n\"pw\":\"QzT08secret\"}"}`,
+		`token: "QzAAA\nQzBBBsecond"`,
+		`{"password":"a\"QzT39secret"}`,
+		`"{\"token\":\"a\\\"QzT40secret\"}"`,
+		`log: {\"token\":\"ab\\nQzT40bsecret\"}`,
+		`docker login -u x -p "ab\nQzT42secret" r`,
+		`{"Authorization": "Bearer ab\r\nQzT42bsecret"}`,
+		`password: "ab\nQzT42c` + "\r\nnext",
+	})
+}
+
+// A value an escaped line break or tab, or a real line break, puts after
+// its key is still its value; and an unquoted value holding an escape is
+// redacted to a space, as b608d2518 did (#3975 review 3, P2).
+func TestStringValueAfterAnEscapedBreak(t *testing.T) {
+	noneOf(t, []string{
+		`password:\tQzT45secret`,
+		`api_key=\tQzT46secret`,
+		`password:\nQzT50secret`,
+		"password:\n  QzT51secret",
+		`authorization: Basic\nQzT55secretb64==`,
+		`Authorization:\tBearer QzT44secret`,
+		`Bearer\tQzT43secrettoken`,
+		`--token\tQzT48secret`,
+		`--token\nQzT49secret`,
+		`GITHUB_TOKEN\tQzT47secretzzzzzz`,
+		`DB_PASSWORD_ENC=\nQzT47bsecret`,
+		`?x=1&sig=ab\nQzT56secret`,
+		`DB_PASSWORD_ENC=ab\nQzT56bsecret`,
+		`Cookie: a=1;\tsession=QzT54secret`,
+		`secret: |\n  QzT16blockvalue\n  more`,
+	})
+}
+
+// An escaped tab is a space, not a separator, and an escaped backslash is
+// not the start of an escape: a Windows path or a doubled backslash keeps
+// its key with its value (#3975 review 3, P2).
+func TestStringBackslashesAreNotSeparators(t *testing.T) {
+	noneOf(t, []string{
+		`path C:\tmp\token=QzT25secret`,
+		`a\\token: QzT26secret`,
+		`password: abc\\ntoken: QzT24secret`,
+		`x\nonce_token=QzT27secret`,
+		`password: abc\u000atoken: QzT23secret`,
+		`password=abc\ttoken=QzT23bsecret`,
+	})
+}
+
+// A flag, docker login and a key follow any separator: U+2028, U+2029,
+// \v, \f and NUL among them, and a flag any character but a word's (#3975
+// review 3, P2).
+func TestStringKeysAfterAnySeparator(t *testing.T) {
+	var ins []string
+	for _, sep := range []string{"\u2028", "\u2029", "\v", "\f", "\x00", ":", "|", "@", `\`, `\t`, "'"} {
+		ins = append(ins,
+			"password: abc"+sep+"--token QzF1secret",
+			"password: abc"+sep+"docker login -u x -p QzF2secret r",
+			"password: abc"+sep+"token: QzF3secret",
+			"a"+sep+"secret: |\n  QzF4blockvalue\n",
+			"--api-key 'QzF5a'"+sep+"--api-key 'QzF5b'")
+	}
+	ins = append(ins, "x--token QzF6secret", `'--api-key 'QzF7a'--api-key 'QzF7b'`,
+		`SECRET_KEY_BASE='QzF8a'SECRET_KEY_BASE='QzF8b'`, `\nxDB_PASSWORD_ENC=QzF9secret`)
+	noneOf(t, ins)
+}
+
+// A text over maxLen is redacted head and tail: the bytes between are
+// left out, and so is the line each cut went through, so a value whose
+// key is left out is not written. The result is under maxLen, String is
+// idempotent on it, and its time does not grow with the text's length.
+func TestStringCapsALongText(t *testing.T) {
+	line := "INFO step ok\n"
+	head := "password=QzCapHead1\n" + strings.Repeat(line, 3000)
+	mid := "Authorization: Bearer QzCapMiddle" + strings.Repeat("x", 100<<10) + "\n" + strings.Repeat(line, 3000)
+	tail := strings.Repeat("y", 40<<10) + " QzCapCutValue\n" + strings.Repeat(line, 100) + "token: QzCapTail1\n"
+	in := head + mid + tail
+	out := String(in)
+	if len(out) >= 64<<10 {
+		t.Errorf("String of %d bytes is %d bytes; want under 64 KiB", len(in), len(out))
+	}
+	if strings.Contains(out, "Qz") || strings.Contains(out, "xxxx") || strings.Contains(out, "yyyy") {
+		t.Errorf("String of a long text leaks: %q ... %q", out[:200], out[len(out)-200:])
+	}
+	if !strings.Contains(out, "password=[REDACTED]") || !strings.Contains(out, "token: [REDACTED]") ||
+		!strings.Contains(out, " bytes omitted]") {
+		t.Errorf("String of a long text lost its head, its tail or the omitted count: %q ... %q", out[:200], out[len(out)-200:])
+	}
+	if again := String(out); again != out {
+		t.Errorf("String is not idempotent on a capped text")
+	}
+	// One line, no space: neither part has a line or a word to keep.
+	if out := String(strings.Repeat("QzCapOneLine", 10<<10)); strings.Contains(out, "Qz") {
+		t.Errorf("String of a long line with no break leaks: %q", out[:min(len(out), 200)])
+	}
+
+	// Its time: 16 MiB takes at most 4 times 1 MiB (or under 50 ms).
+	for _, u := range []string{"a", "x=1&", "password=", "Authorization: ", "a/b:c@", "--token ", `{"k":"v",`, `\n`, "token: |\n"} {
+		var took [2]time.Duration
+		for i, mb := range []int{1, 16} {
+			in := strings.Repeat(u, mb<<20/len(u)) + " password=QzLongSecret9"
+			start := time.Now()
+			out := String(in)
+			took[i] = time.Since(start)
+			if strings.Contains(out, "QzLongSecret9") {
+				t.Errorf("%q x %d MiB: leaks its last secret", u, mb)
+			}
+		}
+		if took[1] > 4*took[0] && took[1] > 50*time.Millisecond {
+			t.Errorf("%q: %s at 1 MiB, %s at 16 MiB", u, took[0], took[1])
 		}
 	}
 }

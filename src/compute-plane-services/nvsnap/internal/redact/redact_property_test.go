@@ -85,13 +85,46 @@ func leakSecret(r *rand.Rand) string {
 	return string(b)
 }
 
-// leakCase is one generated text and the secrets planted in it.
+// quotedContexts are contexts whose secret is quoted, by their quote:
+// double ("…", JSON's or a shell's), single ('…') or nested (\"…\", JSON
+// in a JSON string). A quoted secret may hold what ends an unquoted one.
+var quotedContexts = map[string][]string{
+	"double": {`{"password":"%s"}`, `{"api_key": "%s", "x":1}`, `token: "%s"`, `export AWS_SECRET_ACCESS_KEY="%s"`,
+		`DB_PASSWORD="%s"`, `DB_PASSWORD_ENC="%s"`, `--client-secret "%s"`, `run --password "%s"`,
+		`docker login -u x -p "%s" r`, `{"Authorization": "Bearer %s"}`, `"authorization":"%s"`,
+		`{"secret": ["%s", "b"]}`, `{"credentials": {"u":"x","p":"%s"}}`, `{"token":"a\"%s"}`, `"password": "%s"`,
+		`"credentials":"{\n  \"p\": \"%s\"\n}"`},
+	"single": {`  api_key: '%s'`, `SECRET_KEY_BASE='%s'`, `--api-key '%s'`, `secret: '%s'`},
+	"nested": {`"{\"password\":\"%s\"}"`, `log: {\"token\":\"%s\"}`, `{\"secret\":\"%s\"}`},
+}
+
+// quotedInner is what a quoted secret may hold between its two halves:
+// escaped line breaks and tabs, escaped quotes, spaces and punctuation.
+var quotedInner = map[string][]string{
+	"double": {`\n`, `\t`, `\r\n`, `\r`, `\"`, " ", `\\`, ", ", "; ", `\u0022`, "'"},
+	"single": {`\n`, `\t`, `\r\n`, " ", `"`, ", ", "; "},
+	"nested": {`\\n`, `\\t`, `\\r\\n`, `\\\"`, " ", ", ", `\n`, `\t`},
+}
+
+// quotedKinds orders quotedContexts' keys, for a fixed seed.
+var quotedKinds = []string{"double", "single", "nested"}
+
+// quotedPlant is a quoted context and its secret of two halves: each is
+// a marker that must be gone.
+func quotedPlant(r *rand.Rand) (string, []string) {
+	kind := quotedKinds[r.Intn(len(quotedKinds))]
+	ctxs, inner := quotedContexts[kind], quotedInner[kind]
+	a, z := leakSecret(r), leakSecret(r)
+	return planted(ctxs[r.Intn(len(ctxs))], a+inner[r.Intn(len(inner))]+z), []string{a, z}
+}
+
+// leakCase is one generated text and the secrets planted in it: a quarter
+// of its contexts quoted, their secrets holding a separator.
 func leakCase(r *rand.Rand) (string, []string) {
 	var b strings.Builder
 	var secrets []string
 	right := ""
 	for k := 1 + r.Intn(4); k > 0; k-- {
-		v := leakSecret(r)
 		sep, left := leakSeparators[r.Intn(len(leakSeparators))], leakLeft[r.Intn(len(leakLeft))]
 		if sep == "" && right == "" && left == "" {
 			sep = " " // a context glued to the last by nothing is out of spec
@@ -99,9 +132,16 @@ func leakCase(r *rand.Rand) (string, []string) {
 		right = leakRight[r.Intn(len(leakRight))]
 		b.WriteString(sep)
 		b.WriteString(left)
-		b.WriteString(planted(leakContexts[r.Intn(len(leakContexts))], v))
+		if r.Intn(4) == 0 {
+			text, vs := quotedPlant(r)
+			b.WriteString(text)
+			secrets = append(secrets, vs...)
+		} else {
+			v := leakSecret(r)
+			b.WriteString(planted(leakContexts[r.Intn(len(leakContexts))], v))
+			secrets = append(secrets, v)
+		}
 		b.WriteString(right)
-		secrets = append(secrets, v)
 	}
 	b.WriteString(leakSeparators[r.Intn(len(leakSeparators))])
 	return b.String(), secrets
@@ -181,23 +221,39 @@ func TestStringProperties(t *testing.T) {
 
 // FuzzStringNoLeak: a planted secret is never left, whatever text comes
 // before and after its context, on lines of their own. Seeded with every
-// context, the review's leaking cases among them.
+// context, the review's leaking cases among them. When quoted is odd, the
+// context is a quoted one (quotedContexts) and its secret holds a
+// separator (quotedInner): an escaped line break or tab, an escaped
+// quote, a space; both its halves must be gone. A text whose added text
+// holds a quote fails only where b608d2518 did not leak (ambiguous).
 func FuzzStringNoLeak(f *testing.F) {
 	for i := range leakContexts {
-		f.Add(uint16(i), uint8(0), uint8(0), "", "")
-		f.Add(uint16(i), uint8(i), uint8(i), "password: abc", "token: def")
+		f.Add(uint16(i), uint8(0), uint8(0), uint8(0), "", "")
+		f.Add(uint16(i), uint8(i), uint8(i), uint8(2*i+1), "password: abc", "token: def")
 	}
-	const v = "QzFuZz9secret"
-	lineBreaks := []string{"\n", "\r\n", "\r", `\n`, `\r\n`, `\r`, `\t`}
-	f.Fuzz(func(t *testing.T, ci uint16, left, right uint8, pre, post string) {
+	const a, z = "QzFuZz9a", "QzFuZz9z"
+	lineBreaks := []string{"\n", "\r\n", "\r", `\n`, `\r\n`, `\r`, `\t`, "\u2028", "\v", "\x00"}
+	f.Fuzz(func(t *testing.T, ci uint16, left, right, quoted uint8, pre, post string) {
 		if strings.Contains(pre+post, "QzFuZz") {
 			return
 		}
-		in := pre + lineBreaks[int(left)%len(lineBreaks)] + leakLeft[int(left)%len(leakLeft)] +
-			planted(leakContexts[int(ci)%len(leakContexts)], v) + leakRight[int(right)%len(leakRight)] +
-			lineBreaks[int(right)%len(lineBreaks)] + post
+		context := planted(leakContexts[int(ci)%len(leakContexts)], a+z)
+		if quoted%2 == 1 {
+			kind := quotedKinds[int(quoted/2)%len(quotedKinds)]
+			ctxs, inner := quotedContexts[kind], quotedInner[kind]
+			context = planted(ctxs[int(ci)%len(ctxs)], a+inner[int(quoted/2)%len(inner)]+z)
+		}
+		in := pre + lineBreaks[int(left)%len(lineBreaks)] + leakLeft[int(left)%len(leakLeft)] + context +
+			leakRight[int(right)%len(leakRight)] + lineBreaks[int(right)%len(lineBreaks)] + post
 		out := String(in)
-		if strings.Contains(out, v) {
+		leaks := func(out string) bool {
+			return strings.Contains(out, a) || (quoted%2 == 1 && strings.Contains(out, z))
+		}
+		// A quote the text before or after opens may hold the context
+		// (pass:" then --api-key 'v"w'): which quote closes what cannot
+		// be told. Such a text fails only where b608d2518 did not leak.
+		ambiguous := strings.ContainsAny(pre+post, `"'`) && leaks(ref608String(in))
+		if leaks(out) && !ambiguous {
 			t.Errorf("leak: %q => %q", in, out)
 		}
 		if again := String(out); again != out {
