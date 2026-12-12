@@ -34,6 +34,7 @@ tests for amd64 and arm64 with warnings as errors.
 - [Use through nvsnap](#use-through-nvsnap)
   - [Workloads that span nodes](#workloads-that-span-nodes)
   - [NCCL over InfiniBand or RoCE](#nccl-over-infiniband-or-roce)
+  - [UCX](#ucx)
 - [Requirements and limits](#requirements-and-limits)
 - [Validation](#validation)
 <!-- /toc -->
