@@ -800,9 +800,9 @@ func TestRetireRecord_LiveAtMarkKeepsALaterWrite(t *testing.T) {
 }
 
 // replaceRanks deletes the named pods of namespace fn and creates
-// same-named replacements with new UIDs (prefix+name), as a rollout does:
+// same-named replacements with new UIDs ("b-"+name), as a rollout does:
 // the replacements are placeholders not yet restored.
-func replaceRanks(t *testing.T, kc *k8sfake.Clientset, prefix string, names ...string) map[string]types.UID {
+func replaceRanks(t *testing.T, kc *k8sfake.Clientset, names ...string) map[string]types.UID {
 	t.Helper()
 	ctx := context.Background()
 	uids := map[string]types.UID{}
@@ -815,7 +815,7 @@ func replaceRanks(t *testing.T, kc *k8sfake.Clientset, prefix string, names ...s
 			t.Fatal(err)
 		}
 		b := p.DeepCopy()
-		b.UID, b.ResourceVersion = types.UID(prefix+n), ""
+		b.UID, b.ResourceVersion = types.UID("b-"+n), ""
 		delete(b.Annotations, webhook.CRIURestoredAnnotation)
 		if _, err := kc.CoreV1().Pods("fn").Create(ctx, b, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
@@ -841,7 +841,7 @@ func TestRestoreGroup_PeerTimeoutSparesReplacedRanks(t *testing.T) {
 	remoteRestoreUnsettled = func(ctx context.Context, _ *Agent, node, uid string) (bool, error) {
 		if node == "node-kimi-1" && b == nil {
 			// The final GET: the rollout replaces both ranks meanwhile.
-			b = replaceRanks(t, kc, "b-", "kimi-0", "kimi-1")
+			b = replaceRanks(t, kc, "kimi-0", "kimi-1")
 			return false, errors.New("context deadline exceeded")
 		}
 		return false, nil
@@ -979,7 +979,7 @@ func TestRestoreGroup_PlaceholderWaitSparesReplacedRanks(t *testing.T) {
 func TestFailRestored_SparesAReplacedRank(t *testing.T) {
 	c, kc, _ := rev4171Restored(t)
 	ctx := context.Background()
-	b := replaceRanks(t, kc, "b-", "kimi-1")
+	b := replaceRanks(t, kc, "kimi-1")
 	r0, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -1010,7 +1010,7 @@ func TestReplaceColliding_SparesAReplacedRank(t *testing.T) {
 		t.Fatal(err)
 	}
 	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1", "frontend-a")
-	b := replaceRanks(t, kc, "b-", "kimi-1", "frontend-a")
+	b := replaceRanks(t, kc, "kimi-1", "frontend-a")
 	// B's companion holds its slot.
 	setRecord(t, kc, map[string]string{claimKey("fn", 4): time.Now().UTC().Format(time.RFC3339Nano)})
 	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1", "fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
@@ -1038,7 +1038,7 @@ func TestRestoreGroup_PeerTimeoutSparesAReplacedFollower(t *testing.T) {
 	var b map[string]types.UID
 	remoteRestoreUnsettled = func(ctx context.Context, _ *Agent, node, uid string) (bool, error) {
 		if node == "node-kimi-1" && b == nil {
-			b = replaceRanks(t, kc, "b-", "kimi-1")
+			b = replaceRanks(t, kc, "kimi-1")
 			return false, errors.New("context deadline exceeded")
 		}
 		return false, nil
