@@ -722,14 +722,14 @@ rollback.
     `DIR/out` and waits for `DIR/in` (all nodes' `out` files concatenated) to
     re-import from at `remap`. The driver must remove `DIR/out` and `DIR/in`
     before `resume`, or a stale list from the previous cycle is merged.
-  - Memory vote (`suspend --memory-vote MS`): after `release`, each node
-    writes `DIR/m`, `<attempt> fit|refuse|unknown <need MiB> <headroom MiB>`
+  - Memory vote (`suspend --memory-vote MS`): after `release` and the lock
+    (see Memory guard), each node writes `DIR/m`, `<attempt> fit|refuse|unknown <need MiB> <headroom MiB>`
     (`<attempt>` is the quiesce attempt that got `go`; headroom `-1`: no
     limit, `-2` with `unknown`: NVML or the limit cannot be read), and waits
     for `DIR/md`, `<attempt> go` or `<attempt> abort`. The driver answers
     once every node has voted: `abort` if any voted `refuse` (how it counts
     `unknown` is its choice), else `go`, the same verdict to every node. On
-    `abort` every node prints a `refused:` line and rolls back: `load`, the
+    `abort` every node prints a `refused:` line and rolls back: unlock, `load`, the
     handle exchange, `remap`, then its launches stay held until every node
     has resumed (`DIR/resumed` and `DIR/o`, as `--sync-open`), or `MS`, so
     no node runs multicast work before another has bound it. Every node
@@ -737,7 +737,7 @@ rollback.
     released nothing): it writes an empty `DIR/out` and `DIR/resumed`, so
     the driver's merge and open never wait on it. The driver
     must keep serving the exchange and sync-open after an `abort`.
-    - A node whose `release` fails votes `<attempt> refuse -1 -2` at once
+    - A node whose `release` or lock fails votes `<attempt> refuse -1 -2` at once
       (no figures), so the driver aborts the other nodes instead of leaving
       them to their deadline, and rolls back with them as on `abort`. It sends
     one verdict per attempt to every node and never changes it. (The agent
@@ -760,8 +760,7 @@ rollback.
     - Still no verdict: the node neither rolls back nor checkpoints, since
       another node may have been told `go`. That node has released for
       good, so this node's `remap` would wait on handles that never come.
-      It stays released with its launches held (`release` ended their
-      lease) and exits with `refused: no memory vote verdict, and this
+      It stays released and locked and exits with `refused: no memory vote verdict, and this
       node's vote may have counted toward a "go" another node took` and
       `suspend failed and so did the rollback`. A failed rollback prints the
       same line. The agent reads that line as a source left suspended
@@ -788,7 +787,22 @@ rollback.
   re-creates it at `load` at the same address with the same properties and
   access. An allocation mapped more than once is left to the driver and is not
   replaced: when a peer's re-import of it fails, the shim returns the error
-  and copies nothing.
+  and copies nothing. So is one the app still holds a handle of from
+  `cuMemRetainAllocationHandle`: that reference would keep the old memory.
+  The shim never counts references (the driver's count cannot be read):
+  a retain and the release of that handle with no map or unmap of the
+  allocation between them pair up and leave it saved (`struct rtn` in
+  `gpushare.c`). UCX (its memory type check, `cuda_ipc`) and NCCL (buffer
+  registration) do this on the memory they touch, the KV cache included.
+  A retain still open leaves the allocation to the driver, shared or not:
+  `load` gives back one reference and translates only the values it
+  knows, so the retained handle would name the old memory or share one
+  reference with the create handle (a peer's re-import of a shared one
+  then fails, never a wrong copy). A retain whose
+  release cannot be paired with it (a second retain, or a map or unmap,
+  came between) leaves the allocation to the driver, shared or not
+  (`xd_why_not`), until a `cuMemCreate` hands out its handle again: when
+  unsure, memory stays in place, never a wrong copy.
 - `hostNetwork`: such pods share abstract socket names. If two run a process
   with the same pid, the second cannot bind its control socket and its
   checkpoint is refused.
@@ -799,23 +813,39 @@ rollback.
 - Held calls: while suspended, the shim holds launches, copies, memsets and
   stream memory operations made through the CUDA runtime or the driver's
   entry-point lookup (as PyTorch, NCCL and vLLM do), including batched
-  copies, managed-memory prefetches and stream-ordered allocations. Not
-  held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
-  `cuLaunchGridAsync`, and calls a program links directly against
-  `libcuda`.
+  copies, managed-memory prefetches and stream-ordered allocations. From
+  `quiesce` until `resume` (or `open` after `resume hold`; a successful
+  `release` leaves them held), synchronous `cuMemAlloc` and
+  `cuMemCreate`, and `cuMemMap`, `cuMemUnmap`,
+  `cuMemRetainAllocationHandle`, `cuMemRelease` and
+  `cuMemExportToShareableHandle` (each
+  can change which allocations `release` may drop) are held too, so the
+  memory plan stays true while the nodes vote. The shim's control thread
+  is never held. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
+  `cuLaunchGridAsync`, allocators the shim does not wrap
+  (`cuMemAllocPitch`, `cuMemAllocManaged`, arrays), and calls that bypass
+  the preload (a `dlopen` of `libcuda` with `RTLD_DEEPBIND`, or a driver
+  entry point the shim does not export). A program linked directly against
+  `libcuda` is held: the preload's exports come first.
 - State files: the tool keeps state in `/tmp/nvsnap-gpu-suspend` and refuses
   to run if it exists and is not owned by its user with mode 0700.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
   the pod's memory limit for it.
 - Memory guard: after `release`, the driver checkpoint copies the GPU memory
-  the processes still hold into their host memory. `suspend` reads that
-  from NVML and compares it with the container's cgroup v2 headroom:
+  the processes still hold into their host memory. Once the processes are
+  locked (no CUDA call of theirs runs until the unlock), `suspend` reads that
+  from NVML. Measured any earlier, an allocation through a path the shim
+  does not hold (see Held calls: `cuMemAllocPitch`, managed memory, arrays,
+  a module load) could land after the figure, made after the memory plan's
+  vote or between `release` and the lock. It compares the figure with the container's cgroup v2 headroom:
   `memory.max` less `memory.current`, plus the page cache the kernel drops
   before it OOM-kills: the file LRU pages, `memory.stat` `active_file` +
   `inactive_file` (tmpfs pages are on the anon LRUs and mlocked ones on the
   unevictable LRU, so neither counts).
-  If it does not fit with a 2 GiB margin, `suspend` rolls back before the
-  lock and exits non-zero with `refused: the checkpoint would copy N MiB of
+  If it does not fit with a 2 GiB margin, `suspend` refuses with no driver
+  checkpoint: it unlocks and rolls back, except in a multi-node session
+  without `--memory-vote` (below), where it stays released and locked and
+  asks to be replaced. It exits non-zero with `refused: the checkpoint would copy N MiB of
   GPU memory into host memory, over the container's M MiB headroom (less a
   2048 MiB margin)`. Otherwise it prints `memory guard: checkpoint copies N
   MiB into host memory; ...`. Without NVML's per-process figures (also when
@@ -823,13 +853,59 @@ rollback.
   says `memory guard: ...; not checked` and goes on.
   With `--fabric-map` and `--memory-vote`, the nodes vote (see the memory
   vote above) and one refusal rolls every node back. Without
-  `--memory-vote`, it refuses only when the session has one GPU member,
-  which whoever drives the session writes to `DIR/members` (a group
-  capture's only GPU pod): its rollback waits on no peer. With more members,
-  or no `DIR/members`, it reports an overrun (`...; not refused in a
-  --fabric-map session of ...`) and goes on: by then this node, and maybe its
-  peers, have released, and a rollback would wait on handles that peers
-  which suspended never send.
+  `--memory-vote` it refuses too, never checkpoints into an OOM-kill. A
+  session of one GPU member, which whoever drives the session writes to
+  `DIR/members` (a group capture's only GPU pod), rolls back as on one
+  node: its rollback waits on no peer. With more members, or no
+  `DIR/members`, the other nodes were not asked and go on, so a rollback
+  would wait on handles they never send: the node neither checkpoints nor
+  rolls back, stays released and locked, and prints `suspend failed and so
+  did the rollback`. The agent reads that line as a source left suspended
+  (`gpushare.go` `suspendRollbackFailed`) and replaces the group's pods,
+  which start cold. The vote had passed, so the group capture fails as on
+  a failed lock or checkpoint after `go`.
+- Memory plan, the same check before any process releases: once the
+  processes are quiesced, and before this node votes `ok`, `suspend` asks
+  each for what `release` would save (`plan`: its `cuMemAlloc` allocations
+  and the app's own device allocations it would free). `plan` counts by
+  physical allocation (driver handle), never by address, and each one once:
+  an allocation counts only when `release` drops every live mapping of it
+  (an alias mapped at a second address through a retained handle keeps it
+  resident) and no retain of it may still be held (one open or not paired,
+  as above, also on a `cuMemAlloc` pointer); `release` drops the
+  reference `cuMemCreate` gave. `plan` reads allocation properties from the driver
+  only after dropping the shim's lock. With `--store` it
+  subtracts that from NVML's figure; without one, `release` keeps what it
+  saves in host memory, so all of NVML's figure counts. It compares the
+  result with the same headroom, after every successful `quiesce` (a
+  retried vote lets the processes allocate between attempts). From that
+  `quiesce` until `release`, the shim holds the processes' allocations,
+  mappings and handle retains through the calls it wraps (see Held calls),
+  so for those the figure still holds when `release` starts, however long
+  the vote takes. The plan is the cheap early refusal, not the last word:
+  an allocation through a path the shim does not hold can still land after
+  it, and the memory guard after the lock counts it. If it
+  does not fit, `suspend` exits non-zero with `refused: the checkpoint would
+  copy N MiB ...: H MiB held, S MiB saved to the store by release; nothing
+  released` (`... kept in host memory by release (no --store)` without one).
+  Without `--store`, what `release` copies into host memory beyond what it
+  frees counts too (`plan`'s second number, `do_plan`). That is every host
+  (`HOST_NUMA`) allocation it saves, whether a GPU has access when `plan`
+  runs or not, since the app may grant it later; NVML does not count these
+  as held. It also includes every device allocation it saves but cannot
+  free, because a reference the app still holds keeps the backing
+  resident (`release_frees`). The plan counts from above, never below.
+  A process too busy to answer `plan` makes the attempt a busy quiesce: it
+  is made again (voting `busy` meanwhile), never followed by `release`.
+  With `--fabric-map`, of any size, it first votes `busy`, so no `go` can
+  count it. It then gives up, and the driver ends the session for the
+  other members as for any member that fails. Nothing has been released or
+  locked, so every node goes on running. Otherwise it prints `memory plan:
+  checkpoint will copy N MiB ...`. With a library that does not answer
+  `plan` (an older one), or no NVML figure or limit, the check falls to the
+  guard after `release` and the lock. That guard stays as the backstop when
+  `plan` under-counts, and for what the processes allocate after the plan
+  through a path the shim does not hold.
 - Store garbage collection is not implemented. A store only grows: delete a
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.
