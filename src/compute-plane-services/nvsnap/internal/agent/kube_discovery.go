@@ -142,16 +142,46 @@ type rankRegistrations struct {
 	// by one of them names the restored pod by its own. Empty in a
 	// record from before they were kept: names are then neither moved
 	// nor judged by them.
-	Hostname  string               `json:"hostname,omitempty"`
-	Subdomain string               `json:"subdomain,omitempty"`
-	Namespace string               `json:"namespace,omitempty"`
-	Node      string               `json:"node,omitempty"`
-	Objects   []workerRegistration `json:"objects"`
+	Hostname  string `json:"hostname,omitempty"`
+	Subdomain string `json:"subdomain,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	Node      string `json:"node,omitempty"`
+	// Services are the headless Services of the pod's namespace at
+	// capture: a pod of one (<hostname>.<service>) resolves through that
+	// namespace (namespaceLocal). ServicesListed is false when the list
+	// failed or was not taken; a restore into another namespace then
+	// takes every two-label name as namespace-local.
+	Services       []string             `json:"services,omitempty"`
+	ServicesListed bool                 `json:"servicesListed,omitempty"`
+	Objects        []workerRegistration `json:"objects"`
 }
 
 // identity is the captured pod's podIdentity.
 func (r rankRegistrations) identity() podIdentity {
-	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node}
+	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node,
+		Services: r.Services, ServicesListed: r.ServicesListed}
+}
+
+// headlessServices lists the names of ns's headless Services
+// (namespaceLocal); ok is false when they could not be listed.
+func (a *Agent) headlessServices(ctx context.Context, ns string) (names []string, ok bool) {
+	if a.kubeClient == nil {
+		return nil, false
+	}
+	list, err := a.kubeClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if a.log != nil {
+			a.log.WithError(err).WithField("namespace", ns).Warn("Kubernetes discovery: the namespace's Services could not be listed; a restore into another namespace refuses every two-label host")
+		}
+		return nil, false
+	}
+	for _, s := range list.Items {
+		if s.Spec.ClusterIP == corev1.ClusterIPNone {
+			names = append(names, s.Name)
+		}
+	}
+	sort.Strings(names)
+	return names, true
 }
 
 // registrationsOf reads the DynamoWorkerMetadata objects pod owns, to
@@ -211,6 +241,11 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
+	type services struct {
+		names []string
+		ok    bool
+	}
+	listed := map[string]services{} // one list per namespace
 	for i, r := range ranks {
 		if !kubeDiscoveryRank(r) {
 			continue
@@ -219,6 +254,12 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		if err != nil {
 			return nil, err
 		}
+		s, seen := listed[r.Namespace]
+		if !seen {
+			s.names, s.ok = a.headlessServices(ctx, r.Namespace)
+			listed[r.Namespace] = s
+		}
+		regs.Services, regs.ServicesListed = s.names, s.ok
 		b, err := json.Marshal(regs)
 		if err != nil {
 			return nil, err
@@ -826,8 +867,10 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 // so that is:
 //   - one label: a Service of the namespace. localhost and the other
 //     names kubelet writes into every pod's /etc/hosts are exempt.
-//   - two labels whose second is place's subdomain: a pod of its own
-//     headless Service (<hostname>.<subdomain>).
+//   - two labels whose second is place's subdomain or one of its
+//     namespace's headless Services at capture: a pod of that Service
+//     (<hostname>.<service>). When those Services are not known, every
+//     two-label name.
 //
 // Any other two-label name (<service>.<another namespace>, a public
 // name), a name of three labels or more, and one with a trailing dot
@@ -844,7 +887,10 @@ func namespaceLocal(host string, place podIdentity) bool {
 		}
 	}
 	if len(labels) == 2 {
-		return strings.EqualFold(labels[1], place.Subdomain)
+		// Unknown headless Services: any two-label name may be a pod of
+		// one, and is taken as namespace-local (fail closed).
+		return !place.ServicesListed || strings.EqualFold(labels[1], place.Subdomain) ||
+			slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(labels[1], svc) })
 	}
 	return true
 }
@@ -1026,6 +1072,10 @@ func judgePlainText(s string, own, place podIdentity) string {
 type podIdentity struct {
 	IPs                                  []string
 	Hostname, Subdomain, Namespace, Node string
+	// Services are the headless Services of its namespace at capture;
+	// ServicesListed is false when they are not known (namespaceLocal).
+	Services       []string
+	ServicesListed bool
 }
 
 // podIdentityOf is pod's podIdentity.

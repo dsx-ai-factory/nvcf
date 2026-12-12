@@ -14,10 +14,10 @@ import (
 // headless Service) is refused, and the instance falls back. Rows that
 // cannot pass at capture stay refused. Known bypasses (WHATWG
 // percent-decoded hosts, host:port/path outside a peer field, URLs in a
-// query, SRV names, headless Services other than the pod's subdomain) and
+// query, SRV names) and
 // records without a namespace are follow-ups, not asserted here.
 func TestCrossNamespaceHostileRows(t *testing.T) {
-	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1"}
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1", ServicesListed: true}
 	sameNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns1"}
 	otherNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns2"}
 	capture := func(in string) bool { return foreignHost(json.RawMessage(in), old) == "" }

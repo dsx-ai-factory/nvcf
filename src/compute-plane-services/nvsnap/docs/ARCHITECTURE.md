@@ -431,7 +431,10 @@ is a group record: a ConfigMap naming every member's checkpoint
    (`namespaceLocalHost`). A pod's resolver searches its own namespace
    first, so a namespace-local name is one label (a Service; `localhost`
    and kubelet's other `/etc/hosts` names aside) or two whose second is the
-   pod's subdomain (a pod of its own headless Service). Such a name, with
+   pod's subdomain or a headless Service of its namespace (a pod of that
+   Service, `etcd-0.etcd`). Capture lists the namespace's Services once and
+   keeps the headless names in the record; when that list failed or is
+   missing, every two-label name counts as namespace-local. Such a name, with
    or without a port, moves only when it is one of the pod's own names.
    Any other is refused, and the instance falls back. This covers a peer
    field's host in any form (portless included), any URL's host, and a

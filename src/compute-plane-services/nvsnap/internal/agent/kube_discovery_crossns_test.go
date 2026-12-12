@@ -16,7 +16,7 @@ import (
 // without a port. In the same namespace such a name resolves as at
 // capture and passes.
 func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
-	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1"}
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1", Services: []string{"etcd"}, ServicesListed: true}
 	sameNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns1"}
 	otherNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns2"}
 	local := []string{
@@ -28,6 +28,8 @@ func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 		`{"bootstrap_host":"gateway:"}`,
 		`{"bootstrap_host":"gateway:http"}`,
 		`{"bootstrap_host":"prefill-0.workers"}`,
+		`{"bootstrap_host":"etcd-0.etcd:2379"}`, // another headless Service of the namespace
+		`{"url":"http://etcd-1.ETCD:2379/v3"}`,
 		`{"url":"http://worker-3.Workers:8000/x"}`,
 		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"gateway:1"}}}`,
 		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"tcp://gateway:1"}}}`,
