@@ -429,6 +429,11 @@ func seedStaged(before seedSource, from, to, marker, manifest string, exact bool
 	if reason := seedProblem(before, marker, manifest, stage, cerr); reason != "" {
 		return reason
 	}
+	// Every rename is known to succeed before the first is made: a move
+	// refused part way would leave part of the capture in place.
+	if err := moveProblem(stage, to); err != nil {
+		return "the copy cannot be moved into place whole: " + err.Error()
+	}
 	if err := moveInto(stage, to, exact); err != nil {
 		return "cannot move the copy into place: " + err.Error()
 	}
@@ -439,6 +444,39 @@ func seedStaged(before seedSource, from, to, marker, manifest string, exact bool
 		}
 	}
 	return ""
+}
+
+// moveProblem reports what keeps moveInto(src, dst) from moving every
+// entry: an entry of dst that is a symbolic link (a rename would write
+// where it points, or replace what the engine placed), a directory where
+// src has something else, or something else where src has a directory.
+// Nothing changes the destination while the seed runs: the engine's
+// containers start after the init containers.
+func moveProblem(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		fi, err := os.Lstat(filepath.Join(dst, rel))
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if d.IsDir() {
+				return fs.SkipDir // renamed whole
+			}
+			return nil
+		case err != nil:
+			return err
+		case fi.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("%s is a symbolic link in the destination", rel)
+		case d.IsDir() != fi.IsDir():
+			return fmt.Errorf("%s is a %s in the copy and not in the destination", rel, map[bool]string{true: "directory", false: "file"}[d.IsDir()])
+		}
+		return nil
+	})
 }
 
 // moveInto renames the entries of src into dst, merging into the
@@ -495,6 +533,38 @@ func makeLinks(manifest, dir string) error {
 	return makeLinksFrom(b, dir)
 }
 
+// mkdirNoLinks makes the directories from root down to p (p under
+// root), refusing any that exists as a symbolic link or not as a
+// directory: what the links point at is never reached through a link
+// the destination already holds.
+func mkdirNoLinks(root, p string) error {
+	rel, err := filepath.Rel(root, p)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return fmt.Errorf("%s is outside %s", p, root)
+	}
+	if rel == "." {
+		return nil
+	}
+	cur := root
+	for _, c := range strings.Split(rel, string(filepath.Separator)) {
+		cur = filepath.Join(cur, c)
+		fi, err := os.Lstat(cur)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if err := os.Mkdir(cur, 0o777); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case fi.Mode()&fs.ModeSymlink != 0:
+			return fmt.Errorf("%s is a symbolic link", cur)
+		case !fi.IsDir():
+			return fmt.Errorf("%s is not a directory", cur)
+		}
+	}
+	return nil
+}
+
 // afterSeedCheck runs in seedCmd once the copy is checked and in place,
 // before the links are made; tests set it.
 var afterSeedCheck = func() {}
@@ -512,8 +582,8 @@ func makeLinksFrom(b []byte, dir string) error {
 		if r, err := filepath.Rel(dir, p); err != nil || r == "." || strings.HasPrefix(r, "..") {
 			return fmt.Errorf("link %q is outside %s", rel, dir)
 		}
-		if err := os.MkdirAll(filepath.Dir(p), 0o777); err != nil {
-			return err
+		if err := mkdirNoLinks(dir, filepath.Dir(p)); err != nil {
+			return fmt.Errorf("link %q: %w", rel, err)
 		}
 		if err := os.Symlink(target, p); err != nil && !os.IsExist(err) {
 			return err
