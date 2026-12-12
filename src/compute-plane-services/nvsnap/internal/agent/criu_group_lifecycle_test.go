@@ -481,7 +481,8 @@ func TestReplaceColliding(t *testing.T) {
 		}
 		return cm.Data
 	}
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-1"}}, log)
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, log)
 	if got := remainingPods(t, kc); !slices.Contains(got, "kimi-0") || slices.Contains(got, "kimi-1") {
 		t.Fatalf("pods left = %v, want the leader without kimi-1", got)
 	}
@@ -489,7 +490,7 @@ func TestReplaceColliding(t *testing.T) {
 		t.Fatalf("record = %v, want one replacement and the capture still complete", d)
 	}
 	for i := 0; i < criuGroupMaxReplacements; i++ {
-		c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-0"}}, log)
+		c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-0"}}, log)
 	}
 	if got := remainingPods(t, kc); slices.Contains(got, "kimi-0") {
 		t.Errorf("pods left = %v after the bound, want the instance gone", got)
@@ -507,7 +508,7 @@ func TestReplaceColliding(t *testing.T) {
 func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
-	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", Annotations: map[string]string{
+	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", UID: "u-fe", Annotations: map[string]string{
 		webhook.CRIUGroupAnnotation: "k1", webhook.CRIUGroupCompanionAnnotation: "true", webhook.CRIUGroupOrdinalAnnotation: "4"}}}
 	if _, err := kc.CoreV1().Pods("fn").Create(ctx, fe, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -521,7 +522,7 @@ func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
+	c.replaceColliding(ctx, leader, "k1", []*corev1.Pod{leader, fe}, &addressCollision{Pods: []string{"fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
 	cm, _ = kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if _, held := cm.Data[claimKey("fn", 4)]; held {
 		t.Error("the replaced companion's slot is still claimed")
@@ -1157,4 +1158,18 @@ func TestLookupCRIUGroup_SaysWhyAStalledRecordIsNotUsed(t *testing.T) {
 	if !strings.Contains(logs.String(), "stalled") {
 		t.Errorf("no reason:\n%s", logs.String())
 	}
+}
+
+// namedPods reads pods names of namespace ns, in that order.
+func namedPods(t *testing.T, kc *fake.Clientset, ns string, names ...string) []*corev1.Pod {
+	t.Helper()
+	out := make([]*corev1.Pod, 0, len(names))
+	for _, n := range names {
+		p, err := kc.CoreV1().Pods(ns).Get(context.Background(), n, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, p)
+	}
+	return out
 }

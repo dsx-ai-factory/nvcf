@@ -1345,7 +1345,10 @@ func restoredGroupRank(name, uid string) *corev1.Pod {
 func TestFailRestoredGroupRemovesRegistrationsOnce(t *testing.T) {
 	ctx := context.Background()
 	r0, r1 := restoredGroupRank("w0", "u0"), restoredGroupRank("w1", "u1")
-	kc := k8sfake.NewSimpleClientset(r0, r1)
+	// The group record names the ranks its restore made (restoredBy).
+	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "nvsnap-system", Name: criuGroupConfigMapName("k1")},
+		Data: map[string]string{groupRestoredPodsKey: "u0/main,u1/main"}}
+	kc := k8sfake.NewSimpleClientset(r0, r1, record)
 	dyn := fakeDyn(workerCR("sr-1", "w0", "w0", "u0", true, workerSpec("10.0.1.5")), workerCR("sr-1", "w1", "w1", "u1", true, workerSpec("10.0.1.6")))
 	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
 	a.config.CheckpointDir = t.TempDir()
@@ -1404,7 +1407,7 @@ func TestEndGroupKeepsAClaimedCompanionsRegistration(t *testing.T) {
 	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
 	a.config.CheckpointDir = t.TempDir()
 
-	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
+	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, map[types.UID]bool{"u0": true, "uc": true}, errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
 
 	if !claimed {
 		t.Fatal("endGroup never listed the pods")

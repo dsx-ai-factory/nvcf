@@ -798,3 +798,267 @@ func TestRetireRecord_LiveAtMarkKeepsALaterWrite(t *testing.T) {
 		t.Errorf("a fresh pass did not mark the record in use, or dropped an entry: liveAt=%q watched=%q", cm.Data[groupLiveAtKey], cm.Data[groupWatchedPodsKey])
 	}
 }
+
+// replaceRanks deletes the named pods of namespace fn and creates
+// same-named replacements with new UIDs (prefix+name), as a rollout does:
+// the replacements are placeholders not yet restored.
+func replaceRanks(t *testing.T, kc *k8sfake.Clientset, prefix string, names ...string) map[string]types.UID {
+	t.Helper()
+	ctx := context.Background()
+	uids := map[string]types.UID{}
+	for _, n := range names {
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := kc.CoreV1().Pods("fn").Delete(ctx, n, metav1.DeleteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		b := p.DeepCopy()
+		b.UID, b.ResourceVersion = types.UID(prefix+n), ""
+		delete(b.Annotations, webhook.CRIURestoredAnnotation)
+		if _, err := kc.CoreV1().Pods("fn").Create(ctx, b, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		uids[n] = b.UID
+	}
+	return uids
+}
+
+// Review pass 15 (P1): cohort A's leader holds the restore for an
+// unanswered peer. During its final peer question a rollout replaces both
+// same-named ranks (cohort B). The question times out and A's restore is
+// refused. A no longer owns the instance: its failure deletes only the
+// pods it targeted (by UID), never B's, and B restores and is routed once
+// its ranks are ready.
+func TestRestoreGroup_PeerTimeoutSparesReplacedRanks(t *testing.T) {
+	c, kc, leader, dyn := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	savedAsk, savedWindow := remoteRestoreUnsettled, peerAgentAnswerWindow
+	t.Cleanup(func() { remoteRestoreUnsettled, peerAgentAnswerWindow = savedAsk, savedWindow })
+	peerAgentAnswerWindow = 0 // the three minutes have run out
+	var b map[string]types.UID
+	remoteRestoreUnsettled = func(ctx context.Context, _ *Agent, node, uid string) (bool, error) {
+		if node == "node-kimi-1" && b == nil {
+			// The final GET: the rollout replaces both ranks meanwhile.
+			b = replaceRanks(t, kc, "b-", "kimi-0", "kimi-1")
+			return false, errors.New("context deadline exceeded")
+		}
+		return false, nil
+	}
+	ran := 0
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(_ *Agent, _ context.Context, req GroupRestoreRequest, _ *logrus.Entry) (*GroupRestoreResult, error) {
+		ran++
+		for _, m := range req.Members {
+			if !strings.HasPrefix(m.PlaceholderUID, "b-") {
+				t.Errorf("B's restore targets %s/%s, not a B pod", m.PlaceholderPodName, m.PlaceholderUID)
+			}
+		}
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	if b == nil {
+		t.Fatal("A's restore never asked the peer")
+	}
+	if ran != 0 {
+		t.Fatal("A's restore ran though its peer never answered")
+	}
+	for n, uid := range b {
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
+		if err != nil || p.UID != uid {
+			t.Fatalf("%s: B's pod %s was deleted by A's failure (get err %v)", n, uid, err)
+		}
+	}
+	// B, once ready, restores and is routed.
+	remoteRestoreUnsettled = func(context.Context, *Agent, string, string) (bool, error) { return false, nil }
+	bLeader, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.restoreGroup(rctx, bLeader, "k1", 2)
+	if ran != 1 {
+		t.Fatalf("B's restore ran %d times, want once", ran)
+	}
+	for n, uid := range b {
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
+		if err != nil || p.UID != uid || p.Annotations[webhook.CRIURestoredAnnotation] == "" {
+			t.Errorf("%s: B's pod not restored and marked (err %v)", n, err)
+		}
+	}
+	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("fn").Get(ctx, "kimi-0", metav1.GetOptions{}); err != nil {
+		t.Errorf("B's leader is not routed: %v", err)
+	}
+}
+
+// uidDeleteKube rejects a pod delete whose UID precondition names another
+// pod than the one under that name, as the API server does.
+func uidDeleteKube(kc *k8sfake.Clientset) {
+	kc.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		d := action.(k8stesting.DeleteAction)
+		pc := d.GetDeleteOptions().Preconditions
+		if pc == nil || pc.UID == nil {
+			return false, nil, nil
+		}
+		o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), d.GetNamespace(), d.GetName())
+		if err != nil {
+			return false, nil, nil
+		}
+		if o.(*corev1.Pod).UID != *pc.UID {
+			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), d.GetName(), errors.New("Precondition failed: UID"))
+		}
+		return false, nil, nil
+	})
+}
+
+// The same class before the ranks are chosen: cohort A's leader waits for
+// its placeholders, and a rollout replaces both ranks meanwhile. A's wait
+// runs out; its leader is gone, so the instance is B's and A's end
+// deletes nothing.
+func TestRestoreGroup_PlaceholderWaitSparesReplacedRanks(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	f, _ := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
+	f.Status.Phase, f.Status.ContainerStatuses = corev1.PodPending, nil // A's follower is not running yet
+	if _, err := kc.CoreV1().Pods("fn").Update(ctx, f, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	savedWait, savedPoll := groupPlaceholderWait, groupPlaceholderPoll
+	t.Cleanup(func() { groupPlaceholderWait, groupPlaceholderPoll = savedWait, savedPoll })
+	groupPlaceholderWait, groupPlaceholderPoll = 30*time.Millisecond, 5*time.Millisecond
+	gvr := corev1.SchemeGroupVersion.WithResource("pods")
+	b := map[string]types.UID{}
+	kc.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		if len(b) > 0 {
+			return false, nil, nil
+		}
+		// The rollout, through the tracker (a reactor holds the client).
+		for _, n := range []string{"kimi-0", "kimi-1"} {
+			o, err := kc.Tracker().Get(gvr, "fn", n)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := o.(*corev1.Pod).DeepCopy()
+			if err := kc.Tracker().Delete(gvr, "fn", n); err != nil {
+				t.Fatal(err)
+			}
+			p.UID, p.ResourceVersion = types.UID("b-"+n), ""
+			if err := kc.Tracker().Add(p); err != nil {
+				t.Fatal(err)
+			}
+			b[n] = p.UID
+		}
+		return false, nil, nil
+	})
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		t.Error("A restored an instance whose leader is gone")
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	if len(b) == 0 {
+		t.Fatal("A never listed the pods")
+	}
+	for n, uid := range b {
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
+		if err != nil || p.UID != uid {
+			t.Errorf("%s: B's pod %s was deleted by A's failed wait (get err %v)", n, uid, err)
+		}
+	}
+}
+
+// A restored group's rank whose engine dies ends the ranks the group's
+// restore made, and only those: a rank a rollout has replaced meanwhile
+// is a new placeholder, its own restore's.
+func TestFailRestored_SparesAReplacedRank(t *testing.T) {
+	c, kc, _ := rev4171Restored(t)
+	ctx := context.Background()
+	b := replaceRanks(t, kc, "b-", "kimi-1")
+	r0, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, ok, err := c.restoredBy(ctx, r0)
+	if err != nil || !ok {
+		t.Fatalf("rank 0 is not watched (%v)", err)
+	}
+	c.failRestored(ctx, r0, ref, errors.New("the restored engine is gone"))
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the dead rank was not ended (%v)", err)
+	}
+	if p, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil || p.UID != b["kimi-1"] {
+		t.Errorf("the replacement rank %s was deleted with the dead instance (get err %v)", b["kimi-1"], err)
+	}
+}
+
+// An address collision replaces only this restore's ranks, by UID: a
+// rank a rollout replaced under the same name since is not deleted, and
+// its companion slot claim is not released.
+func TestReplaceColliding_SparesAReplacedRank(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	uidDeleteKube(kc)
+	ctx := context.Background()
+	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", UID: "u-fe", Annotations: map[string]string{
+		webhook.CRIUGroupAnnotation: "k1", webhook.CRIUGroupCompanionAnnotation: "true", webhook.CRIUGroupOrdinalAnnotation: "4"}}}
+	if _, err := kc.CoreV1().Pods("fn").Create(ctx, fe, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1", "frontend-a")
+	b := replaceRanks(t, kc, "b-", "kimi-1", "frontend-a")
+	// B's companion holds its slot.
+	setRecord(t, kc, map[string]string{claimKey("fn", 4): time.Now().UTC().Format(time.RFC3339Nano)})
+	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1", "fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
+	for _, n := range []string{"kimi-1", "frontend-a"} {
+		if p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil || p.UID != b[n] {
+			t.Errorf("the replacement %s was deleted for A's collision (get err %v)", b[n], err)
+		}
+	}
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if _, held := cm.Data[claimKey("fn", 4)]; !held {
+		t.Error("the replacement companion's slot claim was released for A's collision")
+	}
+}
+
+// A rolling update replaces the highest rank first: during A's final peer
+// question only the follower is replaced. A's leader is still there, so
+// A's failure ends it, and only it: the replacement follower is not one
+// of the ranks A chose.
+func TestRestoreGroup_PeerTimeoutSparesAReplacedFollower(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	savedAsk, savedWindow := remoteRestoreUnsettled, peerAgentAnswerWindow
+	t.Cleanup(func() { remoteRestoreUnsettled, peerAgentAnswerWindow = savedAsk, savedWindow })
+	peerAgentAnswerWindow = 0
+	var b map[string]types.UID
+	remoteRestoreUnsettled = func(ctx context.Context, _ *Agent, node, uid string) (bool, error) {
+		if node == "node-kimi-1" && b == nil {
+			b = replaceRanks(t, kc, "b-", "kimi-1")
+			return false, errors.New("context deadline exceeded")
+		}
+		return false, nil
+	}
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		t.Error("A's restore ran though its peer never answered")
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	if b == nil {
+		t.Fatal("A's restore never asked the peer")
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("A's own leader was not ended (%v)", err)
+	}
+	if p, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil || p.UID != b["kimi-1"] {
+		t.Errorf("the replacement follower %s was deleted by A's failure (get err %v)", b["kimi-1"], err)
+	}
+}

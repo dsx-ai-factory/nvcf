@@ -180,7 +180,16 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 	}
 	cause = c.a.onPodGPUFault(ctx, pod, probedContainer(pod), cause, logrus.NewEntry(c.a.log))
 	if ref.group != "" {
-		c.endGroup(ctx, pod, ref.group, true, true, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
+		// Only the ranks the record says the group's restores made end
+		// with it: a placeholder of the instance admitted since (a rollout
+		// replaced a rank) is its own restore's.
+		log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group})
+		owned, err := c.groupRestoredUIDs(ctx, ref.group)
+		if err != nil {
+			log.WithError(err).Warn("CRIU group restore: cannot read which ranks the group's restores made; ending this pod alone")
+		}
+		owned[pod.UID] = true
+		c.endGroup(ctx, pod, ref.group, true, true, owned, cause, log)
 		return
 	}
 	id := ref.checkpoint
