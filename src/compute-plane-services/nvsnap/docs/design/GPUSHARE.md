@@ -181,7 +181,12 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   directory (the container's `/tmp`) can outlive a container restart:
   - a marker whose pid's start time differs is an earlier process's.
     Nothing of this process is suspended: the marker is removed and does
-    not count;
+    not count. One that cannot be removed still counts, as a marker that
+    cannot be read;
+  - a holder that resumes the pids but cannot remove a marker reports
+    `unknown`, and the tool fails as `unknown`/`holder` (the pids run,
+    but a marker still says they are suspended). A `stop` that cannot
+    remove one reports failure;
   - a holder whose start time differs (or that is gone) is never
     signalled: `resume` and `stop` fail as `unknown`/`holder`.
 - One run at a time per pid: `suspend`, a `resume` with no holder, and
