@@ -540,10 +540,10 @@ oci.pull(
 # request-trace-uploader image. Their binaries are pure Go built with CGO
 # disabled, so they need no libc.
 # Unlike distroless_go, this base ships no libc6 or zlib1g. It keeps the same
-# nvs user (1000:1000), CA certificates, and tzdata. v4.1.5.
+# nvs user (1000:1000), CA certificates, and tzdata. v4.2.3.
 oci.pull(
     name = "nvidia_distroless_static",
-    digest = "sha256:2bfab5f3736a9968ab6a5bc64392d389eedd10ff42c88b36b35d8d256a97dcd1",
+    digest = "sha256:9d5ccf88f5fdfbf81c20f1b8bc9dd4a15d3605a1f31fa97a2aa0a30dc0b232d4",
     image = "nvcr.io/nvidia/distroless/static",
     platforms = [
         "linux/amd64",
