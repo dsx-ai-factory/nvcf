@@ -829,9 +829,13 @@ rollback.
   the asking thread makes a socket inside the shim call, connects to the
   keeper and sends the fd with `SCM_RIGHTS`; the keeper takes only a
   connection from this process (`SO_PEERCRED`) carrying the request's
-  number, and the socket is closed before the call returns. App threads
-  ask it in memory (a mutex and condition variables) and wait at most 2 s;
-  the number they hand over is one the shim has not returned to the app
+  number, and the socket is closed right after the send, before the wait.
+  App threads ask it in memory (a mutex and condition variables). Each
+  request waits at most 2 s for the keeper's answer (the request queue's
+  lock included); an app thread waits without a limit for another app
+  thread's handoff (one at a time), and a first export also waits up to
+  2 s for the keeper to start. A drop given up before the keeper took it
+  is done by the keeper later. The number they hand over is one the shim has not returned to the app
   yet (an export's fd inside `cuMemExportToShareableHandle`, a verbs file
   inside `ibv_open_device`, or during `load` with the verbs gate closed).
   The keeper checks its copy with `kcmp` against the asking thread's
@@ -862,10 +866,11 @@ rollback.
   process and kept are not covered. Accepted limits, all needing an app
   thread that closes a number it does not own: between the number's
   creation in the shim and the keeper's copy, such a thread could close it
-  and put its own file there (with `kcmp` the keeper's check refuses the
-  copy; without `kcmp` it is kept, and the capture says
-  `fd-identity-unverified`); with the socket handoff the per-call socket's
-  number is in the app's table for that call; and a thread's close sweep
+  and put its own file there. The keeper then copies that file, and `kcmp`
+  compares it with itself: it is kept as the export's, undetected (`kcmp`
+  catches only a replacement between the copy and the check). With the
+  socket handoff, the per-call socket's number is in the app's table from
+  its creation until the send, before the wait. A thread's close sweep
   (closing every number) between the export and `pidfd_getfd` loses that
   export (nothing to keep: the copy the app then has is not voided).
 - The keeper's state, logged at each change: `none` (none yet, or `void`

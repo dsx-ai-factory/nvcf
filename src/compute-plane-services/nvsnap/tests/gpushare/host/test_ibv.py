@@ -915,7 +915,7 @@ static void *reader(void *a)
  * holds a reference to now. */
 static int kept_fd[64];
 /* open handovers, and those of a number not open when handed over */
-static int rv_opens, rv_open_closed;
+static int rv_opens, rv_open_closed, rv_drops;
 /* keepomu: calls counted; under_omu, those made with omu held (the hook
  * waits for libnvsnap_gpushare's keeper and may log). ko_block: the first
  * handover after it is set blocks on a full stderr pipe, as a keeper start
@@ -924,7 +924,7 @@ static int ko_calls, ko_under, ko_block, ko_in, ko_free, ko_stop, ko_pipe = -1;
 __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int open)
 {
     if (fd >= 0 && fd < 64) kept_fd[fd] = open;
-    if (open) { rv_opens++; if (fcntl(fd, F_GETFD) < 0) rv_open_closed++; }
+    if (open) { rv_opens++; if (fcntl(fd, F_GETFD) < 0) rv_open_closed++; } else rv_drops++;
     __atomic_add_fetch(&ko_calls, 1, __ATOMIC_SEQ_CST);
     if (pthread_mutex_trylock(&omu)) __atomic_add_fetch(&ko_under, 1, __ATOMIC_SEQ_CST);
     else pthread_mutex_unlock(&omu);
@@ -965,7 +965,9 @@ int main(int argc, char **argv)
         fcntl(p[1], F_SETFL, 0);
         int olderr = dup(2);
         ko_pipe = p[0];
+        int d0 = rv_drops;
         if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        int sus_drops = rv_drops - d0;  /* delivered by the suspend itself, before any restore */
         fake_move();
         __atomic_store_n(&ko_calls, 0, __ATOMIC_SEQ_CST);
         int sus_under = __atomic_exchange_n(&ko_under, 0, __ATOMIC_SEQ_CST);
@@ -977,7 +979,19 @@ int main(int argc, char **argv)
         pthread_join(t, NULL);
         dup2(olderr, 2);
         printf("restore=%d suspend_under_omu=%d restore_calls=%d restore_under_omu=%d blocked=%d "
-               "omu_free_while_blocked=%d\n", r, sus_under, ko_calls, ko_under, ko_in == 2, ko_free);
+               "omu_free_while_blocked=%d suspend_drops=%d\n", r, sus_under, ko_calls, ko_under, ko_in == 2, ko_free,
+               sus_drops);
+        return 0;
+    }
+    if (!strcmp(c, "suspclosefail")) {
+        /* A device whose close fails in the release stays open: the keeper
+         * keeps its references (its files are still told as NCCL's). */
+        up(0);
+        int cmd = ((struct vctx *)ctx)->real->cmd_fd, as = ((struct vctx *)ctx)->real->async_fd;
+        ((void (*)(int))dlsym(real_lib, "fake_close_fail"))(1);
+        int r = nvsnap_ibv_suspend(rep, sizeof(rep));
+        printf("suspend=%d kept_after=%d still_open=%d\n", r, kept_fd[cmd] && kept_fd[as],
+               fcntl(cmd, F_GETFD) >= 0 && fcntl(as, F_GETFD) >= 0);
         return 0;
     }
     if (!strcmp(c, "closefail")) {
@@ -1945,10 +1959,10 @@ int main(int argc, char **argv)
         if (!strcmp(c, "roce_type")) fake_gid(4, 1 + IBV_GID_TYPE_ROCE_V2);
         if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
         fake_move();
-        int q0 = fake_gid_queries();
+        int q0 = fake_gid_queries(), o0 = rv_opens;
         int r = nvsnap_ibv_restore(rep, sizeof(rep));
         printf("restore=%d restore_gid_queries=%d\n", r, fake_gid_queries() - q0);
-        printf("opens=%d open_on_closed_number=%d\n", rv_opens, rv_open_closed);
+        printf("opens=%d open_on_closed_number=%d restore_opens=%d\n", rv_opens, rv_open_closed, rv_opens - o0);
         if (r) {
             printf("restore_error=%s\n", strstr(rep, "did not report") ? "unknown" : strstr(rep, "no GID of") ? "nomatch" : "other");
             fprintf(stderr, "%s\n", rep);
@@ -2184,6 +2198,13 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["restore_under_omu"], "0", self.probe_stdout)
         self.assertEqual(out["blocked"], "1", self.probe_stdout)
         self.assertEqual(out["omu_free_while_blocked"], "1", self.probe_stdout)
+        self.assertEqual(out["suspend_drops"], "2", self.probe_stdout)  # the suspend's own call site delivers them
+
+    def test_release_whose_close_fails_keeps_the_references(self):
+        out = self.probe("suspclosefail")
+        self.assertNotEqual(out["suspend"], "0", self.probe_stdout)
+        self.assertEqual(out["still_open"], "1", self.probe_stdout)
+        self.assertEqual(out["kept_after"], "1", self.probe_stdout)
 
     def test_close_that_fails_keeps_the_references_of_the_open_files(self):
         # Review of #4181 (P3): the verbs files stay open when the close
@@ -2709,6 +2730,7 @@ class Ibv(unittest.TestCase):
         # over as open (its numbers are closed by then, or another
         # thread's): the open and close are cancelled as a pair.
         self.assertEqual(out["open_on_closed_number"], "0", out)
+        self.assertEqual(out["restore_opens"], "0", out)  # nothing handed over as open at all
 
     def test_restore_without_the_captured_gid_type_is_refused(self):
         out = self.probe("roce_unknown")

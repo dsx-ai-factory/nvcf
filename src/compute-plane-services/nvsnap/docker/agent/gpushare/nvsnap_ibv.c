@@ -433,12 +433,14 @@ static void keep_files(struct ibv_context *r, int open)
  * handed over. A queue that could not grow is logged after omu too. */
 struct kfile { struct ibv_context f; int open; };
 static struct kfile *kfq; static int n_kfq, kfq_lost;  /* omu */
-static void keep_files_later(struct ibv_context *r, int open)
+static int keep_files_later(struct ibv_context *r, int open)
 {
     struct kfile k = { .open = open };
-    if (!r) return;
+    if (!r) return 0;
     k.f.cmd_fd = r->cmd_fd, k.f.async_fd = r->async_fd;
-    if (PUSHP(kfq, n_kfq, k)) kfq_lost = 1;
+    if (!PUSHP(kfq, n_kfq, k)) return 0;
+    kfq_lost = 1;
+    return -1;
 }
 static void keep_files_run(void)
 {
@@ -1628,10 +1630,17 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
     for (int i = 0; i < n_mrs; i++) if (R.dereg_mr(mrs[i]->real)) bad++; else mrs[i]->real = NULL;
     for (int i = 0; i < n_pds; i++) if (R.dealloc_pd(pds[i]->real)) bad++; else pds[i]->real = NULL;
-    for (int i = 0; i < n_ctxs; i++) keep_files_later(ctxs[i]->real, 0);
-    for (int i = 0; i < n_ctxs; i++)
+    for (int i = 0; i < n_ctxs; i++) {
+        /* the keeper drops its references only to files that closed (a
+         * device still open keeps them, so they are still told as NCCL's) */
+        struct ibv_context was = { .cmd_fd = -1, .async_fd = -1 };
+        if (ctxs[i]->real) was.cmd_fd = ctxs[i]->real->cmd_fd, was.async_fd = ctxs[i]->real->async_fd;
         if (R.close_device(ctxs[i]->real)) bad++;
-        else ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
+        else {
+            if (ctxs[i]->real) keep_files_later(&was, 0);
+            ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
+        }
+    }
     /* An object whose destroy failed went with its device when the device
      * closed (the kernel destroys what is left of a closed device): its
      * handle is stale. Forget it, so the restore creates it again with the
@@ -1769,7 +1778,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         struct vctx *c = ctxs[i];
         if (c->real) continue;
         struct ibv_device *d = l ? find_dev(l, nd, c->dev.name) : NULL;
-        if (!d || !(c->real = R.open_device(d)) || (keep_files_later(c->real, 1), 0)) {
+        if (!d || !(c->real = R.open_device(d))) {
             snprintf(reply, n, "err RDMA device %s is not here", c->dev.name);
             bad = 1;
             break;
@@ -1791,8 +1800,13 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                              c->dev.name, g->port, gid_type_name(g->type), g->index);
                 bad = 1;
             }
+        /* handed over only once it passed (a device closed again here
+         * was never the keeper's), and only if that can be queued */
+        if (!bad && keep_files_later(c->real, 1)) {
+            snprintf(reply, n, "err %s: out of memory for the handover of its files", c->dev.name);
+            bad = 1;
+        }
         if (bad) {
-            keep_files_later(c->real, 0);
             R.close_device(c->real);
             c->real = NULL;
             __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);

@@ -94,12 +94,14 @@ static void (*started_hook)(void);
  * copied, before its kcmp check (a thread closing a number it does not own);
  * the keeper (own table) waits for it. */
 static volatile int take_armed, take_num = -1, take_done;
-/* abandon: the keeper takes 3 s over one copy (its asker gives up at 2 s). */
-static volatile int slow_take;
+/* abandon: the keeper takes 3 s over one copy (its asker gives up at 2 s);
+ * slow_fired: it had its copy when it began. */
+static volatile int slow_take, slow_fired;
 #define GPUSHARE_KEEPER_TAKE_HOOK(num) do { if (__atomic_exchange_n(&take_armed, 0, __ATOMIC_SEQ_CST)) { \
         __atomic_store_n(&take_num, (num), __ATOMIC_SEQ_CST); \
         for (int i_ = 0; i_ < 1000 && !__atomic_load_n(&take_done, __ATOMIC_SEQ_CST); i_++) usleep(1000); } \
-        if (__atomic_exchange_n(&slow_take, 0, __ATOMIC_SEQ_CST)) sleep(3); } while (0)
+        int st_ = __atomic_exchange_n(&slow_take, 0, __ATOMIC_SEQ_CST); \
+        if (st_) { __atomic_store_n(&slow_fired, 1, __ATOMIC_SEQ_CST); sleep(st_ > 1 ? st_ : 3); } } while (0)
 /* Review of #4189 (pass 18): an app thread acts at the instant the library
  * reads a socket cookie (SO_COOKIE, 57) of a number in the app's table:
  * ckrace puts its own socket on that number (between a check and a send);
@@ -464,19 +466,33 @@ static int above_all(void)
 }
 /* The keeper's hook: an app thread recycles every number above the
  * export's; wait for it. */
+/* kqmuheld: a thread holding the keeper's request lock 3 s, as a keeper
+ * stopped inside it would. */
+static int kh_in;
+static void *kqmu_holder(void *x)
+{
+    pthread_mutex_lock(&kqmu);
+    __atomic_store_n(&kh_in, 1, __ATOMIC_SEQ_CST);
+    sleep(3);
+    pthread_mutex_unlock(&kqmu);
+    return x;
+}
+
 /* leader: an app thread that exports and asks after the main thread
  * exited, then ends the process. */
 static void *leader_main(void *x)
 {
     char rep[512] = "", r2[512] = "";
-    for (int i = 0; i < 2000; i++) {  /* the main thread gone (zombie) */
+    int gone = 0;
+    for (int i = 0; i < 2000 && !gone; i++) {  /* the main thread gone (zombie), seen */
         char p[64], st = 0;
         snprintf(p, sizeof(p), "/proc/self/task/%d/stat", (int)getpid());
         FILE *f = fopen(p, "r");
         if (f) { if (fscanf(f, "%*d (%*[^)]) %c", &st) != 1) st = 0; fclose(f); }
-        if (!f || st == 'Z') break;
-        usleep(1000);
+        gone = f && st == 'Z';
+        if (!gone) usleep(1000);
     }
+    if (!gone) _exit(3);
     int a = exp_fd(7);
     int kept = n_krefs;
     probe_void(rep, sizeof(rep));
@@ -497,8 +513,8 @@ static void *rc_main(void *x)
     while (!__atomic_load_n(&rc_go, __ATOMIC_SEQ_CST)) usleep(1000);
     /* Every number above those open before the export closed (where a
      * library would keep its own fds), then a connection to the server. */
-    syscall(SYS_close_range, (unsigned)rc_want, ~0U, 0);
-    rc_fd = srv_connect("gs-recycle");
+    int swept = syscall(SYS_close_range, (unsigned)rc_want, ~0U, 0) == 0;  /* else the setup fails */
+    rc_fd = swept ? srv_connect("gs-recycle") : -1;
     __atomic_store_n(&rc_done, 1, __ATOMIC_SEQ_CST);
     return x;
 }
@@ -775,7 +791,7 @@ int main(int argc, char **argv)
         } else {
             int a = exp_fd(7);
             if (a < 0 || strcmp(kst(), "up")) return 3;
-            syscall(SYS_close_range, (unsigned)rc_want, ~0U, 0);
+            if (syscall(SYS_close_range, (unsigned)rc_want, ~0U, 0)) return 3;
             if ((s = srv_connect("gs-recycle")) < 0) return 3;
             if (exp_fd(7) < 0) return 3;
         }
@@ -907,8 +923,8 @@ int main(int argc, char **argv)
         set_last_id(101);
         printf("before=%s\n", kst());
         /* every number from n up but the export's */
-        if (a > n) syscall(SYS_close_range, (unsigned)n, (unsigned)a - 1, 0);
-        syscall(SYS_close_range, (unsigned)(a >= n ? a + 1 : n), ~0U, 0);
+        if (a > n && syscall(SYS_close_range, (unsigned)n, (unsigned)a - 1, 0)) return 3;
+        if (syscall(SYS_close_range, (unsigned)(a >= n ? a + 1 : n), ~0U, 0)) return 3;
         usleep(300000);
         int before = n_exps, b = exp_fd(8);
         probe_void(rep, sizeof(rep));
@@ -1094,8 +1110,18 @@ int main(int argc, char **argv)
                   : !strcmp(c, "mx_oldkernel_crio") ? (deny_errno(ENOSYS, 3, old) || deny_errno(EPERM, 1, crio))
                   : -1;
         if (bad) return 3;
+        /* the control thread's first act (a transient fd) is done first */
+        request(getpid(), "tids", -1, r2, sizeof(r2), NULL);
+        r2[0] = 0;
+        char was[1024], now[1024];
+        for (int i = 0; i < 1024; i++) was[i] = fcntl(i, F_GETFD) >= 0;
         int a = exp_fd(7);
         if (a < 0) return 3;
+        int added = 0, other = 0;
+        for (int i = 0; i < 1024; i++) {
+            now[i] = fcntl(i, F_GETFD) >= 0;
+            if (now[i] && !was[i]) added++, other |= i != a;
+        }
         int kept = n_krefs;
         set_last_id(101);
         probe_void(rep, sizeof(rep));
@@ -1103,8 +1129,8 @@ int main(int argc, char **argv)
         const char *ks = kst();  /* before "void", which drops the keeper */
         char r3[512] = "";
         void_now(r3, sizeof(r3)); sp(r3);
-        printf("kstate=%s export=%d kept=%d shim_dup=%d probe=%s quiesce=%s void=%s\n", ks, a >= 0, kept,
-               shim_dup(a) >= 0, rep, r2, r3);
+        printf("kstate=%s export=%d kept=%d added=%d other_added=%d probe=%s quiesce=%s void=%s\n", ks, a >= 0, kept,
+               added, other, rep, r2, r3);
         return 0;
     }
     if (!strcmp(c, "rtdflt")) {
@@ -1189,6 +1215,72 @@ int main(int argc, char **argv)
         if (pthread_create(&t, NULL, leader_main, NULL)) return 3;
         pthread_exit(NULL);
     }
+    if (!strcmp(c, "dropgiveup")) {
+        /* The keeper is busy 5 s over a copy: the handoff (2 s) and then a
+         * drop (2 s, never taken) are given up. When it is free it drops
+         * both: none of its references is left. */
+        if (exp_fd(7) < 0) return 3;
+        int sa = -1;
+        pthread_mutex_lock(&klmu);
+        if (n_krefs == 1) sa = krefs[0].slot;
+        pthread_mutex_unlock(&klmu);
+        if (sa < 0) return 3;
+        unsigned g = __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST);
+        slow_take = 5;
+        int b = exp_fd(8);
+        keep_drop(sa, g);
+        sleep(3);
+        pthread_mutex_lock(&klmu);
+        int left = n_krefs;
+        pthread_mutex_unlock(&klmu);
+        printf("second=%d fired=%d kstate=%s left=%d\n", b >= 0, slow_fired, kst(), left);
+        return 0;
+    }
+    if (!strcmp(c, "stalefds")) {
+        /* Socket handoff. A connection left on the keeper's socket with a
+         * stale request number carries two fds (the write end of a pipe,
+         * twice). The next drop clears it, closing both: the pipe reads
+         * end of file once the app closed its own write end. */
+        static const int nrs[] = { SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 1, nrs) || exp_fd(7) < 0 || !kaddr_len) return 3;
+        int p[2];
+        if (pipe(p)) return 3;
+        int t = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (t < 0 || connect(t, (struct sockaddr *)&kaddr, kaddr_len)) return 3;
+        union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int) * 2)]; } cb;
+        memset(&cb, 0, sizeof(cb));
+        char txt[] = "k 999999";
+        struct iovec iov = { txt, sizeof(txt) };
+        struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb.b, .msg_controllen = sizeof(cb.b) };
+        struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+        h->cmsg_level = SOL_SOCKET, h->cmsg_type = SCM_RIGHTS, h->cmsg_len = CMSG_LEN(sizeof(int) * 2);
+        int two[2] = { p[1], p[1] };
+        memcpy(CMSG_DATA(h), two, sizeof(two));
+        if (sendmsg(t, &m, 0) <= 0) return 3;
+        close(t);
+        close(p[1]);
+        keep_drop(99999, __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST));  /* a drop of nothing, under kmu */
+        fcntl(p[0], F_SETFL, O_NONBLOCK);
+        char x;
+        ssize_t r = -1;
+        for (int i = 0; i < 100 && (r = read(p[0], &x, 1)) < 0; i++) usleep(10000);
+        printf("eof=%d kstate=%s\n", r == 0, kst());
+        return 0;
+    }
+    if (!strcmp(c, "kqmuheld")) {
+        /* The health ping waits at most its 500 ms for the request lock too. */
+        if (exp_fd(7) < 0) return 3;
+        pthread_t t;
+        if (pthread_create(&t, NULL, kqmu_holder, NULL)) return 3;
+        while (!__atomic_load_n(&kh_in, __ATOMIC_SEQ_CST)) usleep(1000);
+        char why[256] = "";
+        double t0 = secs();
+        int h = keeper_health(why, sizeof(why));
+        double t1 = secs();
+        pthread_join(t, NULL);
+        printf("health=%d secs=%.2f\n", h != 0, t1 - t0);
+        return 0;
+    }
     if (!strcmp(c, "abandon")) {
         /* The keeper takes 3 s over a copy; its asker gives up at 2 s
          * (broken). The keeper then drops the reference it took for no
@@ -1197,11 +1289,12 @@ int main(int argc, char **argv)
         int before = n_krefs;
         slow_take = 1;
         int b = exp_fd(8);
+        int fired = __atomic_load_n(&slow_fired, __ATOMIC_SEQ_CST);  /* taken and copied before the asker gave up */
         sleep(2);
         pthread_mutex_lock(&klmu);
         int after = n_krefs;
         pthread_mutex_unlock(&klmu);
-        printf("second=%d kstate=%s left=%d\n", b >= 0, kst(), after - before);
+        printf("second=%d kstate=%s left=%d fired=%d\n", b >= 0, kst(), after - before, fired);
         return 0;
     }
     if (!strcmp(c, "nofds")) {
@@ -1759,7 +1852,7 @@ class FdIdentity(unittest.TestCase):
                 self.assertEqual(out["kstate"], "up", out)
                 self.assertEqual(out["export"], "1", out)
                 self.assertEqual(out["kept"], "1", out)
-                self.assertEqual(out["shim_dup"], "0", out)
+                self.assertEqual((out["added"], out["other_added"]), ("1", "0"), out)  # the export alone
                 self.assertTrue(out["probe"].startswith("ok_not_released"), out)
                 self.assertFalse(out["quiesce"].startswith("err"), out)
                 self.assertTrue(out["void"].startswith("ok"), out)
@@ -1799,9 +1892,26 @@ class FdIdentity(unittest.TestCase):
         self.assertTrue(out["probe"].startswith("ok_not_released"), out)
         self.assertFalse(out["quiesce"].startswith("err"), out)
 
+    def test_drop_given_up_before_the_keeper_took_it_is_done_later(self):
+        out = self.probe("dropgiveup")
+        self.assertEqual(out["fired"], "1", out)
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertEqual(out["left"], "0", out)
+
+    def test_stale_connection_on_the_keepers_socket_is_cleared_with_every_fd(self):
+        out = self.probe("stalefds")
+        self.assertEqual(out["eof"], "1", out)
+        self.assertEqual(out["kstate"], "up", out)
+
+    def test_health_ping_is_bounded_while_the_request_lock_is_held(self):
+        out = self.probe("kqmuheld")
+        self.assertEqual(out["health"], "1", out)
+        self.assertLess(float(out["secs"]), 1.5, out)
+
     def test_reference_taken_for_a_handoff_given_up_is_dropped(self):
         out = self.probe("abandon")
         self.assertEqual(out["kstate"], "broken", out)
+        self.assertEqual(out["fired"], "1", out)
         self.assertEqual(out["left"], "0", out)
 
     def test_handoff_stopped_half_way_does_not_hold_void(self):

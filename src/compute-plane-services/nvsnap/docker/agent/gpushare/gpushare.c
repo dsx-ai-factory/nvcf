@@ -1676,12 +1676,14 @@ static void kref_close_all(void)
  * Two queues of one request each: KQ_H, handoffs and drops from app
  * threads (one at a time: kmu); KQ_C, the control thread's "ping" and
  * "exit". A request is seq; the keeper sets taken, then done with res. The
- * asker waits a bounded time; one that gives up marks it abandoned, and a
- * reference the keeper took for it is dropped (none is left unknown). */
+ * asker waits a bounded time (for kqmu too) and is "waiting" on seq until
+ * it returns: a reference the keeper takes for a handoff nobody waits for
+ * any more is dropped, and a drop given up before the keeper took it is
+ * kept in kdrops for the keeper to do (none is left unknown). */
 enum { KQ_KEEP = 1, KQ_KEEP_S, KQ_DROP, KQ_PING, KQ_EXIT };
 enum { KQ_H, KQ_C };
 #define KR_SOCKET (-3)  /* KQ_KEEP: no pidfd_getfd copy; hand it over the keeper's socket */
-struct kq { int op, num, res; pid_t tid; char kind; unsigned seq, taken, done, abandoned; };
+struct kq { int op, num, res; pid_t tid; char kind; unsigned seq, taken, done, waiting; };
 static struct kq kqs[2];
 static pthread_mutex_t kqmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t kq_work, kq_done;  /* CLOCK_MONOTONIC (kq_init) */
@@ -1695,6 +1697,7 @@ static void kq_init(void)
     pthread_condattr_destroy(&ca);
 }
 static pthread_once_t kq_once = PTHREAD_ONCE_INIT;
+static int kdrops[64], n_kdrops;  /* kqmu: slots whose drop was given up before the keeper took it */
 
 /* The keeper's listening socket's address (abstract, random), for the
  * socket handoff; kaddr_len 0: none. Set before KS_UP. */
@@ -1703,26 +1706,30 @@ static socklen_t kaddr_len;
 static int kmode_p;  /* the keeper's pidfd_getfd works (else every handoff is over its socket) */
 
 /* request op on queue q; its res, or -2 when the keeper did not answer
- * within ms (the request is then withdrawn if not taken yet, and marked
- * abandoned either way). */
+ * within ms, kqmu included (the request is then withdrawn if not taken
+ * yet; a drop withdrawn is left in kdrops for the keeper). */
 static int kreq(int q, int op, int num, char kind, int ms)
 {
-    struct timespec ts;
+    struct timespec ts, rt;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    ts.tv_sec += ms / 1000;
-    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    long add_s = ms / 1000, add_ns = (long)(ms % 1000) * 1000000L;
+    ts.tv_sec += add_s, ts.tv_nsec += add_ns;
+    rt.tv_sec += add_s, rt.tv_nsec += add_ns;
     if (ts.tv_nsec >= 1000000000L) ts.tv_sec++, ts.tv_nsec -= 1000000000L;
-    pthread_mutex_lock(&kqmu);
+    if (rt.tv_nsec >= 1000000000L) rt.tv_sec++, rt.tv_nsec -= 1000000000L;
+    if (pthread_mutex_timedlock(&kqmu, &rt)) return -2;  /* a keeper stopped holding it: no answer */
     struct kq *k = &kqs[q];
     unsigned seq = k->seq + 1;
-    k->op = op, k->num = num, k->kind = kind, k->tid = ktid(), k->seq = seq;
+    k->op = op, k->num = num, k->kind = kind, k->tid = ktid(), k->seq = seq, k->waiting = seq;
     pthread_cond_broadcast(&kq_work);
     while (k->done != seq && pthread_cond_timedwait(&kq_done, &kqmu, &ts) != ETIMEDOUT) {}
     int res = k->done == seq ? k->res : -2;
-    if (res == -2) {
-        if (k->taken != seq) k->op = 0;  /* withdrawn: the keeper takes it and does nothing */
-        k->abandoned = seq;
+    if (res == -2 && k->taken != seq) {
+        k->op = 0;  /* withdrawn: the keeper takes it and does nothing */
+        if (op == KQ_DROP && n_kdrops < (int)(sizeof(kdrops) / sizeof(kdrops[0]))) kdrops[n_kdrops++] = num;
     }
+    k->waiting = 0;  /* a handoff the keeper finishes now has no one to take its slot */
     pthread_mutex_unlock(&kqmu);
     return res;
 }
@@ -1798,6 +1805,53 @@ static int keep_take(int pfd, int num, pid_t tid, char kind)
     return keep_record(g, num, tid, kind);
 }
 
+/* In the keeper: one message from c, with exactly one fd (in *fd, else -1).
+ * Every other fd that came with it is closed: an integer dropped does not
+ * close its file. 0, or -1 (nothing, or not exactly one fd). */
+static int keep_recv(int c, char *buf, size_t n, int *fd)
+{
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int) * 16)]; } cb;
+    struct iovec iov = { buf, n - 1 };
+    struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb.b, .msg_controllen = sizeof(cb.b) };
+    *fd = -1;
+    ssize_t r = recvmsg(c, &m, MSG_CMSG_CLOEXEC);
+    if (r <= 0) return -1;
+    buf[r] = 0;
+    int got = 0;
+    for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
+        if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
+        size_t k = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < k; i++) {
+            int x;
+            memcpy(&x, CMSG_DATA(h) + i * sizeof(int), sizeof(int));
+            if (got++ == 0) *fd = x;
+            else close(x);
+        }
+    }
+    if (got != 1 || (m.msg_flags & MSG_CTRUNC)) {
+        if (*fd >= 0) close(*fd);
+        *fd = -1;
+        return -1;
+    }
+    return 0;
+}
+
+/* In the keeper: close every connection queued on ls now, with what it
+ * carried (a handoff given up before the keeper took it). Only while it
+ * serves a request made under kmu: no asker has a connection queued then. */
+static void keep_drain(int ls)
+{
+    for (int i = 0; ls >= 0 && i < 64; i++) {
+        int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (c < 0) return;
+        char m[32];
+        int fd = -1;
+        keep_recv(c, m, sizeof(m), &fd);
+        if (fd >= 0) close(fd);
+        close(c);
+    }
+}
+
 /* In the keeper: the connection the asker (tid) made to its listening
  * socket ls, with num over SCM_RIGHTS and "k <seq>". Only a connection
  * from this process (SO_PEERCRED) with this seq counts; others (late ones
@@ -1819,7 +1873,7 @@ static int keep_accept(int ls, int num, pid_t tid, char kind, unsigned seq)
         int ours = getsockopt(c, SOL_SOCKET, SO_PEERCRED, &u, &ul) == 0 && u.pid == getpid();
         struct timeval tv = { 1, 0 };
         setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        int ok = ours && msg_recv(c, m, sizeof(m), &fd) == 0 && sscanf(m, "k %u", &got) == 1 && got == seq;
+        int ok = keep_recv(c, m, sizeof(m), &fd) == 0 && ours && sscanf(m, "k %u", &got) == 1 && got == seq;
         close(c);
         if (ok && fd >= 0) return keep_record(fd, num, tid, kind);
         if (fd >= 0) close(fd);
@@ -1855,7 +1909,7 @@ static void *keeper_main(void *arg)
         }
         int n = snprintf(sa.sun_path + 1, sizeof(sa.sun_path) - 1, "nvsnap-gs-keep.%d.%016llx", (int)getpid(), r);
         sl = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
-        ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         if (ls >= 0 && (bind(ls, (struct sockaddr *)&sa, sl) || listen(ls, 16))) close(ls), ls = -1;
         if (pfd < 0 && ls < 0) snprintf(why, sizeof(why), "neither pidfd_getfd nor a socket of its own");
         /* kcmp: works here, or denied (fd-identity-unverified). */
@@ -1888,7 +1942,18 @@ static void *keeper_main(void *arg)
         }
         struct kq r = *k;
         k->taken = r.seq;
+        int dr[64], ndr = n_kdrops;
+        memcpy(dr, kdrops, sizeof(int) * (size_t)ndr);
+        n_kdrops = 0;
         pthread_mutex_unlock(&kqmu);
+        if (ndr) {  /* drops their askers gave up on */
+            pthread_mutex_lock(&klmu);
+            for (int j = 0; j < ndr; j++)
+                for (int i = 0; i < n_krefs; i++)
+                    if (krefs[i].slot == dr[j]) { close(krefs[i].slot); DEL(krefs, i); break; }
+            pthread_mutex_unlock(&klmu);
+        }
+        if (r.op == KQ_KEEP || r.op == KQ_DROP) keep_drain(ls);
         int res = -1;
         if (r.op == KQ_KEEP) res = keep_take(pfd, r.num, r.tid, r.kind);
         else if (r.op == KQ_KEEP_S) res = ls < 0 ? -1 : keep_accept(ls, r.num, r.tid, r.kind, r.seq);
@@ -1907,7 +1972,7 @@ static void *keeper_main(void *arg)
             res = 0;
         }
         pthread_mutex_lock(&kqmu);
-        int gone = k->abandoned == r.seq;  /* its asker gave up: no one will drop what it took */
+        int gone = k->waiting != r.seq;  /* its asker gave up: no one will drop what it took */
         k->res = res, k->done = r.seq;
         pthread_cond_broadcast(&kq_done);
         pthread_mutex_unlock(&kqmu);
@@ -1949,6 +2014,7 @@ static int keeper_start(int probe)
     pthread_condattr_destroy(&ca);
     pthread_mutex_lock(&kqmu);  /* no request is left from a keeper "void" dropped */
     for (int q = 0; q < 2; q++) kqs[q].taken = kqs[q].done = kqs[q].seq;
+    n_kdrops = 0;
     pthread_mutex_unlock(&kqmu);
     sigset_t all, old;
     sigfillset(&all);
@@ -2032,12 +2098,15 @@ static int keep_sock(int fd, char kind)
     unsigned seq = kqs[KQ_H].seq + 1;  /* the seq kreq gives this request */
     pthread_mutex_unlock(&kqmu);
     snprintf(m, sizeof(m), "k %u", seq);
-    int r = -1;
+    int r = -1, sent = 0;
     if (connect(s, (struct sockaddr *)&kaddr, kaddr_len) == 0) {
-        if (msg_send(s, m, fd) == 0) r = kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000);
+        if (msg_send(s, m, fd) == 0) sent = 1;
         else if (errno == EBADF) r = -4;
     }
+    /* closed before the wait: its number is in the app's table only up to
+     * here, and what it sent stays queued for the keeper */
     close(s);
+    if (sent) r = kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000);
     return r;
 }
 
@@ -2158,7 +2227,7 @@ static void keep_atfork_child(void)
     pthread_mutex_init(&kqmu, NULL);
     kq_init();
     memset(kqs, 0, sizeof(kqs));
-    kaddr_len = 0, kmode_p = 0;
+    kaddr_len = 0, kmode_p = 0, n_kdrops = 0;
     kstate = KS_NONE;
     n_krefs = n_rrefs = 0;
     for (int i = 0; i < n_exps; i++) exps[i].slot = -1;
