@@ -301,6 +301,10 @@ func TestPass17_RegistrationFailureSparesARankReplacedDuringIt(t *testing.T) {
 		t.Fatalf("replaced=%v ran=%v: want the registration write to fail before the restore", replaced, ran)
 	}
 	assertReplacementsSurvive(t, kc, dyn, false, "kimi-1")
+	// The leader it still owns is ended: the exit did clean up.
+	if p, err := kc.CoreV1().Pods("fn").Get(context.Background(), "kimi-0", metav1.GetOptions{}); err == nil && p.UID == leader.UID && p.DeletionTimestamp == nil {
+		t.Error("the registration failure left the leader it still owns running")
+	}
 }
 
 // Finding 1, the same class on the exits between choosing the ranks and

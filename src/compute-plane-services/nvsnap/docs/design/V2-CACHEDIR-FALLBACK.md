@@ -1,5 +1,7 @@
 # Cold namespace cachedir
 
+Status: built (`internal/webhook/nscold.go`, `internal/agent/nscold_cachedir.go`).
+
 A GPU pod that namespace capture admits cold, although its function version has a record (refused, blocked, no
 session, or left out of a restore), starts with its compile caches seeded from an earlier pod of the same rank. It
 still starts cold; it compiles less. Anything in the way, or anything unknown, leaves the pod as it would be without
