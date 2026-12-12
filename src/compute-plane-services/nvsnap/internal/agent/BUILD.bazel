@@ -322,6 +322,7 @@ go_test(
         "restore_clock_gpu_test.go",
         "restore_clock_test.go",
         "restore_handler_test.go",
+        "restore_hostnames_leader_test.go",
         "restore_hostnames_test.go",
         "restore_prep_http_test.go",
         "restore_prep_test.go",

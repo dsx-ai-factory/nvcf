@@ -134,7 +134,10 @@ var errPlaceholderGone = errors.New("the placeholder process is gone")
 // procLookupErr is err from looking up where under a process's /proc
 // directory: errPlaceholderGone when the process is gone (ENOENT, ESRCH),
 // else the error as it is (no permission, no free descriptor: the process
-// may well run, and nothing is known of it).
+// may well run, and nothing is known of it). Only for a lookup whose
+// ENOENT is the whole thread group gone (/proc/<pid> itself, its stat):
+// a leader-only entry such as root is ENOENT while other threads run
+// (openRootThroughLiveTask).
 func procLookupErr(where string, err error) error {
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ESRCH) {
 		return fmt.Errorf("%s: %w: %w", where, errPlaceholderGone, err)
@@ -151,6 +154,13 @@ func procLookupErr(where string, err error) error {
 // read or a write (lookups through the handle of an ended process fail).
 // A process that cannot be proven to be the placeholder is
 // errPlaceholderGone: nothing is written.
+//
+// The process is gone only on proof that its whole thread group is
+// (placeholderRuns), never on a sign of its leader thread alone. A leader
+// that exited (pthread_exit) while other threads serve is a zombie whose
+// /proc/<pid>/root is ENOENT (the kernel dropped the leader's fs), yet the
+// process runs: its root is reached through a live thread instead
+// (openRootThroughLiveTask).
 func openPlaceholderEtc(procBase string, pid int, start uint64) (*confinedDir, uint64, error) {
 	procDir := path.Join(procBase, strconv.Itoa(pid))
 	pd, err := os.Open(procDir)
@@ -159,25 +169,19 @@ func openPlaceholderEtc(procBase string, pid int, start uint64) (*confinedDir, u
 	}
 	defer func() { _ = pd.Close() }()
 	pfd := int(pd.Fd())
-	sfd, err := unix.Openat(pfd, "stat", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		return nil, 0, procLookupErr(procDir+"/stat", err)
-	}
-	sf := os.NewFile(uintptr(sfd), procDir+"/stat")
-	b, err := io.ReadAll(io.LimitReader(sf, 4096))
-	_ = sf.Close()
-	if err != nil {
-		return nil, 0, procLookupErr(procDir+"/stat", err)
-	}
-	st, err := parseProcStat(b, procDir+"/stat")
+	st, err := placeholderRuns(pfd, procDir, start)
 	if err != nil {
 		return nil, 0, err
 	}
-	if (start != 0 && st.start != start) || (st.state == 'Z' || st.state == 'X') && st.threads <= 1 {
-		return nil, 0, fmt.Errorf("%s: %w (started at %d, want %d, state %c)", procDir, errPlaceholderGone, st.start, start, st.state)
-	}
 	rfd, err := unix.Openat(pfd, "root", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
+		// The leader's root, not the process's: its leader may have
+		// exited while other threads run.
+		rfd, err = openRootThroughLiveTask(pfd, procDir, pid, st.start)
+		if err != nil {
+			return nil, 0, err
+		}
+	} else if err != nil {
 		return nil, 0, procLookupErr(procDir+"/root", err)
 	}
 	defer func() { _ = unix.Close(rfd) }()
@@ -192,6 +196,129 @@ func openPlaceholderEtc(procBase string, pid int, start uint64) (*confinedDir, u
 		return nil, 0, err
 	}
 	return &confinedDir{root: etc, host: procDir + "/root/etc"}, st.start, nil
+}
+
+// placeholderRuns reads the stat of the process whose /proc directory is
+// pfd and proves it is the process that started at start (0: any) and that
+// it runs: errPlaceholderGone when its pid is free (the handle's lookups
+// fail with ENOENT or ESRCH), it started at another time (another process),
+// or it is a zombie with no thread left (field 20 counts a zombie leader
+// as long as any thread of its group runs).
+func placeholderRuns(pfd int, procDir string, start uint64) (procStat, error) {
+	sfd, err := unix.Openat(pfd, "stat", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return procStat{}, procLookupErr(procDir+"/stat", err)
+	}
+	sf := os.NewFile(uintptr(sfd), procDir+"/stat")
+	b, err := io.ReadAll(io.LimitReader(sf, 4096))
+	_ = sf.Close()
+	if err != nil {
+		return procStat{}, procLookupErr(procDir+"/stat", err)
+	}
+	st, err := parseProcStat(b, procDir+"/stat")
+	if err != nil {
+		return procStat{}, err
+	}
+	if (start != 0 && st.start != start) || (st.state == 'Z' || st.state == 'X') && st.threads <= 1 {
+		return procStat{}, fmt.Errorf("%s: %w (started at %d, want %d, state %c, %d threads)", procDir, errPlaceholderGone, st.start, start, st.state, st.threads)
+	}
+	return st, nil
+}
+
+// openRootThroughLiveTask opens the root of process pid (its /proc
+// directory pfd, proven to have started at start) through one of its
+// threads other than the leader: /proc/<pid>/task/<tid>/root. Every lookup
+// goes through pfd, which the kernel binds to the process (a task
+// directory under it is a thread of its group, or no lookup), and the
+// thread's status must name pid as its thread group. Once the root is
+// open, the process is proven again (placeholderRuns): still the one that
+// started at start, still running. Threads share the root (CLONE_FS), so
+// any live thread's is the process's.
+//
+// No live thread's root opening is not, alone, the process gone: if
+// placeholderRuns still proves it runs (a thread may have ended between
+// the listing and the open), the error is not errPlaceholderGone, and the
+// keeper tries again at its next tick. The keeper ends when the process is
+// proven gone (processEnded, errPlaceholderGone), so this bounds the
+// retries by the placeholder's own lifetime.
+func openRootThroughLiveTask(pfd int, procDir string, pid int, start uint64) (int, error) {
+	notOpened := func(cause error) (int, error) {
+		if _, err := placeholderRuns(pfd, procDir, start); err != nil {
+			return -1, err
+		}
+		return -1, fmt.Errorf("%s: its leader thread has exited and no other thread's root opened (%w); it runs, so it is tried again", procDir, cause)
+	}
+	tfd, err := unix.Openat(pfd, "task", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return notOpened(err)
+	}
+	td := os.NewFile(uintptr(tfd), procDir+"/task")
+	names, err := td.Readdirnames(-1)
+	_ = td.Close()
+	if err != nil {
+		return notOpened(err)
+	}
+	cause := fmt.Errorf("%s/task: no thread but the leader", procDir)
+	for _, n := range names {
+		tid, err := strconv.Atoi(n)
+		if err != nil || tid <= 0 || tid == pid {
+			continue
+		}
+		rfd, err := openTaskRoot(pfd, procDir, pid, n)
+		if err != nil {
+			cause = err
+			continue
+		}
+		if h := testHostsHooks.Load(); h != nil && h.pid == pid && h.taskRootOpened != nil {
+			h.taskRootOpened()
+		}
+		if _, err := placeholderRuns(pfd, procDir, start); err != nil {
+			_ = unix.Close(rfd)
+			return -1, err
+		}
+		return rfd, nil
+	}
+	return notOpened(cause)
+}
+
+// openTaskRoot opens the root of thread tid of process pid, through pfd
+// (the process's /proc directory): the thread's status must name pid as
+// its thread group.
+func openTaskRoot(pfd int, procDir string, pid int, tid string) (int, error) {
+	where := procDir + "/task/" + tid
+	dfd, err := unix.Openat(pfd, "task/"+tid, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, fmt.Errorf("%s: %w", where, err)
+	}
+	defer func() { _ = unix.Close(dfd) }()
+	sfd, err := unix.Openat(dfd, "status", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return -1, fmt.Errorf("%s/status: %w", where, err)
+	}
+	sf := os.NewFile(uintptr(sfd), where+"/status")
+	b, err := io.ReadAll(io.LimitReader(sf, 16384))
+	_ = sf.Close()
+	if err != nil {
+		return -1, fmt.Errorf("%s/status: %w", where, err)
+	}
+	tgid := -1
+	sc := bufio.NewScanner(bytes.NewReader(b))
+	for sc.Scan() {
+		if v, ok := strings.CutPrefix(sc.Text(), "Tgid:"); ok {
+			if tgid, err = strconv.Atoi(strings.TrimSpace(v)); err != nil {
+				tgid = -1
+			}
+			break
+		}
+	}
+	if tgid != pid {
+		return -1, fmt.Errorf("%s: thread group %d, not %d", where, tgid, pid)
+	}
+	rfd, err := unix.Openat(dfd, "root", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("%s/root: %w", where, err)
+	}
+	return rfd, nil
 }
 
 // appendHosts appends b to the hosts file of etc (a placeholder's /etc,
@@ -474,6 +601,9 @@ type hostsHooks struct {
 	read        func(cur []byte)
 	beforeWrite func()
 	afterWrite  func()
+	// taskRootOpened runs once a live thread's root is open, before the
+	// process is proven again (openRootThroughLiveTask).
+	taskRootOpened func()
 }
 
 var testHostsHooks atomic.Pointer[hostsHooks]
