@@ -406,7 +406,9 @@ is a group record: a ConfigMap naming every member's checkpoint
    else moves: a URL's path, query and fragment, a transport's path, JSON
    keys and other text keep the captured text, which the restored process
    still serves and answers to; a path is judged as text, percent-decoded
-   too (up to three levels; text encoded deeper is refused), as a second
+   too (up to three levels; text encoded deeper is refused; a malformed
+   escape such as `%zz` stays literal and the valid ones around it are
+   decoded), as a second
    endpoint may hide in it. A transport's `kind` (`Zmq`) is a name, never
    a host. A pod, its Dynamo namespace and its model
    may share one name: restored under a new hostname, the tokenizer URL's

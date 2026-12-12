@@ -830,11 +830,13 @@ func judgeText(s string, ownIPs []netip.Addr, own, place podIdentity) string {
 	// Percent-encoded text (a URL's path or query) is judged decoded too:
 	// a%2F10.0.0.5%2Fb names the address. Decoding stops after
 	// maxPercentDecodes levels, so the cost does not grow with the depth;
-	// text still encoded past them cannot be judged and is refused.
+	// text still encoded past them cannot be judged and is refused. A
+	// malformed escape (%zz) stays as it is and does not stop the decoding
+	// of the valid ones around it (percentDecode).
 	texts := []string{s}
 	for d := s; strings.Contains(d, "%"); {
-		u, err := url.PathUnescape(d)
-		if err != nil || u == d {
+		u := percentDecode(d)
+		if u == d {
 			break
 		}
 		if len(texts) > maxPercentDecodes {
@@ -849,6 +851,36 @@ func judgeText(s string, ownIPs []netip.Addr, own, place podIdentity) string {
 		}
 	}
 	return ""
+}
+
+// percentDecode decodes every valid %XX escape of s, as url.PathUnescape
+// does, and keeps a malformed one (%zz, a trailing %) as it is, where
+// url.PathUnescape fails on the whole text.
+func percentDecode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]) {
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c >= 'a':
+		return c - 'a' + 10
+	case c >= 'A':
+		return c - 'A' + 10
+	}
+	return c - '0'
 }
 
 // maxPercentDecodes is how many levels of percent encoding judgeText

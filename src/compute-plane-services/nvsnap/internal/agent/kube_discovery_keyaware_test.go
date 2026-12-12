@@ -259,3 +259,21 @@ func TestPeerFieldsWinOverNameKeys(t *testing.T) {
 		}
 	}
 }
+
+// A malformed escape does not stop the decoding: every valid escape around
+// it is decoded and judged, so an encoded address beside %zz is refused,
+// while text with a bare % and no address is not.
+func TestMalformedPercentEscapeStillJudged(t *testing.T) {
+	for _, in := range []string{`{"note":"%zz /10%2e0%2e0%2e5/"}`, `{"path":"http://10.0.0.5:9/a%zz%2F10%2E0%2E0%2E6"}`} {
+		if other := foreignHost(json.RawMessage(in), keyOld); other == "" {
+			t.Errorf("%s: captured", in)
+		}
+		if _, err := movePod(json.RawMessage(in), keyOld, keyNew); err == nil {
+			t.Errorf("%s: restored", in)
+		}
+	}
+	in := `{"note":"50% done, %zz, %4"}`
+	if other := foreignHost(json.RawMessage(in), keyOld); other != "" {
+		t.Errorf("%s: capture refused %q", in, other)
+	}
+}
