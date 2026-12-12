@@ -124,7 +124,7 @@ var base64RunRE = regexp.MustCompile(`(?m)^(?:[A-Za-z0-9+/]{40,}={0,2}\r?\n)+[A-
 
 // blockScalar is a YAML block scalar (|, >-, ...) under a key that names
 // a secret: its value is the more indented lines that follow.
-var blockScalarRE = regexp.MustCompile(`(?im)(?:^|\r)([ \t]*(?:[^\r\n]*?(?:[ \t\[\](){},;"'=]|\\[nrt]))?(?:-[ \t]+)?["']?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*\r?$`)
+var blockScalarRE = regexp.MustCompile(`(?im)(?:^|\r)(([ \t]*)((?:[^\r\n]*?(?:[ \t\[\](){},;"'=]|\\[nrt]))?)((?:-[ \t]+)?)["']?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*(\r\n|\r|\n|$)`)
 
 // structured is a key that names a secret, then an array or an object:
 // its whole value is replaced, however it nests or wraps.
@@ -168,6 +168,8 @@ var patterns = []struct {
 	{regexp.MustCompile(`(?i)((?:^|[\s\[\](){},;"'=])--?[\w-]*` + secretKeys + `\s+)"(?:[^"\\]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\"", false},
 	{regexp.MustCompile(`(?i)((?:^|[\s\[\](){},;"'=])--?[\w-]*` + secretKeys + `\s+)'(?:[^'\\]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'", false},
 	{regexp.MustCompile(`(?i)((?:^|[\s\[\](){},;"'=])--?[\w-]*` + secretKeys + `\s+)(?:[^\s"'-]|-[^\s-])\S*`), "${1}" + Mark, true},
+	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))"(?:[^"\\]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\"", false},
+	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))'(?:[^'\\]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'", false},
 	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))\S+`), "${1}" + Mark, true},
 	// Tokens by their shape: NGC, Hugging Face, GitHub, GitLab, Slack, AWS
 	// access key IDs, OpenAI-style, Stripe, Google API keys and OAuth
@@ -467,8 +469,11 @@ func tokenLike(v string) bool {
 }
 
 // blockScalars replaces the value of each YAML block scalar under a key
-// that names a secret: the lines indented past the key's, blank lines
-// among them, up to the first that is not.
+// that names a secret: the lines indented past the key's column, blank
+// lines among them, up to the first that is not. Lines end in "\n",
+// "\r\n" or a lone "\r". The key's column is past a sequence entry's
+// "- " (- secret: |); a key within a line (text before it) has no column
+// of its own, so its first line is the value's, however deep.
 func blockScalars(s string) string {
 	ms := blockScalarRE.FindAllStringSubmatchIndex(s, -1)
 	if ms == nil {
@@ -481,25 +486,32 @@ func blockScalars(s string) string {
 			continue
 		}
 		key := s[m[2]:m[3]]
-		indent := len(key) - len(strings.TrimLeft(key, " \t"))
+		// Text before the key on its line, but a sequence entry's "- ",
+		// which the key's column is past.
+		prefix := s[m[6]:m[7]] + s[m[8]:m[9]]
+		inLine := prefix != "" && strings.TrimRight(prefix, " \t") != "-"
+		indent := (m[5] - m[4]) + len(prefix)
 		b.WriteString(s[last:m[2]] + key + Mark)
-		end, body := m[1], false
-		for pos := m[1]; pos < len(s) && s[pos] == '\n'; {
-			next := pos + 1
+		end, body := m[10], false // the value ends before its header's line break, at least
+		for pos := m[10]; pos < len(s); {
+			br := lineBreak(s, pos)
+			if br == 0 {
+				break
+			}
+			next := pos + br
 			lineEnd := len(s)
-			if k := strings.IndexByte(s[next:], '\n'); k >= 0 {
+			if k := strings.IndexAny(s[next:], "\r\n"); k >= 0 {
 				lineEnd = next + k
 			}
 			line := s[next:lineEnd]
 			if strings.TrimSpace(line) != "" {
 				in := len(line) - len(strings.TrimLeft(line, " \t"))
-				// The first line is the value's, however deep; a key
-				// within a line has no indent of its own to compare.
-				if !body {
-					body, indent = true, min(indent, in-1)
+				if !body && inLine {
+					indent = min(indent, in-1)
 				} else if in <= indent {
 					break
 				}
+				body = true
 				end = lineEnd
 			}
 			pos = lineEnd
@@ -507,6 +519,22 @@ func blockScalars(s string) string {
 		last = end
 	}
 	return b.String() + s[last:]
+}
+
+// lineBreak is the length of the line break at s[i]: 2 for "\r\n", 1 for
+// "\n" or a lone "\r", 0 for none.
+func lineBreak(s string, i int) int {
+	switch {
+	case i >= len(s):
+		return 0
+	case s[i] == '\n':
+		return 1
+	case s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n':
+		return 2
+	case s[i] == '\r':
+		return 1
+	}
+	return 0
 }
 
 // structuredValues replaces each array or object under a key that names a

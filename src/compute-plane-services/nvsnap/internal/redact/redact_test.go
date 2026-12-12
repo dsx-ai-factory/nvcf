@@ -648,3 +648,44 @@ func TestStringBlockScalarKeyStaysOnItsLine(t *testing.T) {
 		t.Errorf("String(%q) = %q, leaks a block's value", in, out)
 	}
 }
+
+// A YAML block scalar's lines may end in a lone "\r": its body is still
+// replaced.
+func TestStringBlockScalarWithCROnlyLines(t *testing.T) {
+	in := "secret: |\r  QzBlockCR1\r  QzBlockCR2\rmode: fast"
+	out := String(in)
+	if strings.Contains(out, "QzBlockCR") || !strings.Contains(out, "mode: fast") {
+		t.Errorf("String(%q) = %q; want the block replaced and mode kept", in, out)
+	}
+}
+
+// An empty block scalar ends at the next key at its indent: that key is
+// kept. A compact sequence entry's block ends at its key's column, so a
+// sibling key is kept too; a plain key's block, likewise.
+func TestStringBlockScalarKeepsTheNextKey(t *testing.T) {
+	for _, in := range []string{
+		"secret: |\nmode: fast",
+		"- secret: |\n    QzBlockSeq1\n  mode: fast",
+		"secret: |\n  QzBlockPlain1\nmode: fast",
+	} {
+		out := String(in)
+		if strings.Contains(out, "QzBlock") || !strings.Contains(out, "mode: fast") {
+			t.Errorf("String(%q) = %q; want the block replaced and mode kept", in, out)
+		}
+	}
+}
+
+// docker login's quoted password is replaced whole, spaces and all; what
+// follows its closing quote stays.
+func TestStringDockerLoginQuotedPassword(t *testing.T) {
+	for _, in := range []string{
+		`docker login -u x -p "Qz1 pw end" reg.example`,
+		`docker login -u x --password 'Qz2 pw end' reg.example`,
+		`docker login -u x --password="Qz3 pw end" reg.example`,
+	} {
+		out := String(in)
+		if strings.Contains(out, "Qz") || strings.Contains(out, " pw ") || !strings.Contains(out, "reg.example") {
+			t.Errorf("String(%q) = %q; want the quoted password replaced and the registry kept", in, out)
+		}
+	}
+}
