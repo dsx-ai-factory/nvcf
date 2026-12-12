@@ -202,7 +202,10 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
 - A workload that fails for its own reason is also marked. When a pod of a marked configuration, admitted without the
   library, fails twice the same way, the mark is cleared and the next pod gets the library again. This also undoes a
   wrong mark from an agent restarted between a pod's Ready and two crashes ("not seen Ready" is the agent's memory).
-- The mark is per bundle version: a new agent version gives the library one more try.
+- The mark is per bundle version: a new agent version gives the library one more try. An agent whose bundle is unknown
+  (`""`, 2.2) marks under that bundle like any other, so the configuration falls back there. A clear records the
+  unknown bundle as `(unknown)` (`clearedMark`), never as `""`: an absent `gpushareCleared` key is no bundle's, so a
+  record never cleared is not taken for one cleared under the unknown bundle.
 - `criuGroupRecaptures` treats `gpushare-failed` like `failed`: no CRIU capture under the same bundle.
 
 ### 2.7 The cachedir capture over the nvstor peer

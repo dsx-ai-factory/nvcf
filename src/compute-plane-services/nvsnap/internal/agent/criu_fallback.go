@@ -51,7 +51,8 @@ const (
 	// last failed start; groupGPUSharePreviousKey the state it replaced
 	// ("" for a record the mark created); groupGPUShareClearedKey the
 	// bundle under which the mark was cleared, because pods without the
-	// library failed the same way.
+	// library failed the same way (clearedMark: the unknown bundle as
+	// unknownBundleMark, so an absent key is no bundle's).
 	criuGroupStateGPUShareFailed = webhook.FallbackGPUShareFailed
 	groupGPUShareFailureKey      = "gpushareFailure"
 	groupGPUSharePreviousKey     = "gpusharePreviousState"
@@ -606,11 +607,11 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	// A failure to read or write the record is tried again on the pod's
 	// next event.
 	retryLater := func() { c.attempted.Delete(attempt) }
+	// An unknown bundle ("": the legacy tree, or a current-bundle naming
+	// no staged version) is a bundle like any other: its mark makes the
+	// configuration fall back there, and a known bundle tries the library
+	// again (criuGroupRecaptures).
 	bundle := c.a.currentBundle()
-	if bundle == "" {
-		log.Warn("gpushare: a pod failed to start; the node bundle version is unknown, so its configuration is not marked")
-		return
-	}
 	log = log.WithField("criuGroup", key)
 	// A pod on a faulty GPU fails with the library or without it: its
 	// failure says nothing about the library, either way.
@@ -661,7 +662,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 // restore and never start under the library), one being captured, or one
 // whose mark was cleared under bundle, is left alone.
 func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bool {
-	if recordUsable(d) || d[groupGPUShareClearedKey] == bundle {
+	if recordUsable(d) || d[groupGPUShareClearedKey] == clearedMark(bundle) {
 		return false
 	}
 	switch d["state"] {
@@ -686,6 +687,22 @@ func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bo
 	return true
 }
 
+// unknownBundleMark is how a clear (groupGPUShareClearedKey) records the
+// unknown bundle (""): no valid bundle id holds '(' (validBundleID), and
+// an absent key, which reads as "", is then no bundle's. Were it "", a
+// record never cleared would read as cleared under the unknown bundle,
+// and a failed start under the library there would never be marked.
+const unknownBundleMark = "(unknown)"
+
+// clearedMark is the groupGPUShareClearedKey value of a clear under
+// bundle.
+func clearedMark(bundle string) string {
+	if bundle == "" {
+		return unknownBundleMark
+	}
+	return bundle
+}
+
 // clearGPUShare undoes the mark of bundle on d.
 func clearGPUShare(d map[string]string, bundle, failure string) bool {
 	if d["state"] != criuGroupStateGPUShareFailed || d[groupAgentBundleKey] != bundle {
@@ -696,7 +713,7 @@ func clearGPUShare(d map[string]string, bundle, failure string) bool {
 		// The mark made the record: it records nothing else.
 		d["state"] = criuGroupStateFailed
 	}
-	d[groupGPUShareClearedKey] = bundle
+	d[groupGPUShareClearedKey] = clearedMark(bundle)
 	d[groupGPUShareFailureKey] = truncate("without the library too: "+failure, groupReasonMax)
 	delete(d, groupGPUSharePreviousKey)
 	return true
