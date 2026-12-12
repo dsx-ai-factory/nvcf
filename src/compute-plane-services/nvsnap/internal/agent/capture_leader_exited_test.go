@@ -190,6 +190,17 @@ func TestCaptureReads_LeaderExitedWorkerLives(t *testing.T) {
 		}
 	})
 
+	t.Run("tmpfsUsedFileMount", func(t *testing.T) {
+		// A mount point that is a file (a Secret key mounted with subPath).
+		f := filepath.Join(t.TempDir(), "key")
+		if err := os.WriteFile(f, []byte("k"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tmpfsUsed(pid, f); err != nil {
+			t.Errorf("tmpfsUsed of a file mount point: %v", err)
+		}
+	})
+
 	t.Run("podIP", func(t *testing.T) {
 		a := &Agent{log: logrus.New()}
 		want := a.getPodIP(os.Getpid())

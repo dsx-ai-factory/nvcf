@@ -70,13 +70,18 @@ var (
 	tmpfsUsed = func(pid int, mp string) (int64, error) {
 		// Under the container's root as the capture opens it
 		// (openWorkloadDir): through a live thread once the leader has
-		// exited.
-		d, err := openWorkloadDir("/proc", pid, mp)
+		// exited. The mount point may be a directory or a file (a Secret
+		// key mounted with subPath), opened without blocking on it.
+		d, err := openWorkloadDir("/proc", pid, "/")
 		if err != nil {
 			return 0, err
 		}
 		defer func() { _ = d.Close() }()
-		f, err := d.root.Open(".")
+		rel := strings.TrimPrefix(filepath.Clean("/"+mp), "/")
+		if rel == "" {
+			rel = "."
+		}
+		f, err := d.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 		if err != nil {
 			return 0, err
 		}
