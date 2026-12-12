@@ -25,13 +25,19 @@ _WORKSPACE_DEPS = [
 ]
 
 # Stamp the binary build metadata with the same version used for the OCI image
-# tag, even when Bazel is invoked with --nostamp.
+# tag, and the commit, even when Bazel is invoked with --nostamp.
 expand_template(
     name = "version_env",
     out = "version.env",
     stamp = 1,
-    stamp_substitutions = {"{VERSION}": "{{STABLE_VERSION}}"},
-    template = ["STARGATE_BUILD_VERSION={VERSION}"],
+    stamp_substitutions = {
+        "{COMMIT}": "{{STABLE_GIT_COMMIT}}",
+        "{VERSION}": "{{STABLE_VERSION}}",
+    },
+    template = [
+        "STARGATE_BUILD_VERSION={VERSION}",
+        "STARGATE_BUILD_COMMIT={COMMIT}",
+    ],
 )
 
 cargo_toml_env_vars(

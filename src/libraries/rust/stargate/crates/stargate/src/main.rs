@@ -44,6 +44,14 @@ const BUILD_VERSION: &str = match option_env!("STARGATE_BUILD_VERSION") {
         None => "unknown",
     },
 };
+// Bazel stamps the commit; a cargo build takes it from the checkout.
+const BUILD_REVISION: &str = match option_env!("STARGATE_BUILD_COMMIT") {
+    Some(commit) => commit,
+    None => match built_info::GIT_COMMIT_HASH_SHORT {
+        Some(commit) => commit,
+        None => "",
+    },
+};
 const DEFAULT_PROXY_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 fn parse_nonzero_millis(value: &str) -> std::result::Result<u64, String> {
