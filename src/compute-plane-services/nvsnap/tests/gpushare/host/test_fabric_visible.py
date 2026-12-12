@@ -711,8 +711,16 @@ int main(int argc, char **argv)
         printf("export=%d\n", (int)w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0));
         printf("import=%d\n", (int)w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC));
         if (w_map(0x50000000, SZ, 0, ih, 0) != CUDA_SUCCESS) exit(3);
+        /* importretain_unmap (CodeRabbit): the app releases its import
+         * handle first, then retains at the mapping and unmaps it: only
+         * the retained handle keeps the import. _unmap_rel: it releases
+         * that retain too. */
+        int um = !strncmp(c, "importretain_unmap", 18);
+        if (um && w_release(ih) != CUDA_SUCCESS) exit(3);
         printf("retain=%d\n", (int)w_retain(&t, (void *)0x50000000));
-        if (!strcmp(c, "importretain_rel")) w_release(t);  /* released at once (NCCL's registration): still checkpoints */
+        if (um && w_unmap(0x50000000, SZ) != CUDA_SUCCESS) exit(3);
+        if (!strcmp(c, "importretain_rel") || !strcmp(c, "importretain_unmap_rel"))
+            w_release(t);  /* released at once (NCCL's registration): still checkpoints */
         quiesce();
         return 0;
     }
@@ -880,6 +888,12 @@ int main(int argc, char **argv)
         if (k < 0) return 3;
         if (!k) {
             close(up[0]), close(down[1]);
+            /* A process of its own (CodeRabbit): none of the parent's
+             * records, so its import must be resolved by asking it. */
+            pthread_mutex_lock(&mu);
+            n_xregs = n_lmaps = n_fexps = n_exps = n_xpeers = n_imps = n_maps = 0;
+            pthread_mutex_unlock(&mu);
+            start_ctl();
             CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000), ih = 0;
             char b, rep[512], out[256] = "";
             if (w_export(&fc, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || write(up[1], &fc, sizeof(fc)) != sizeof(fc) ||
@@ -892,7 +906,7 @@ int main(int argc, char **argv)
             clock_gettime(CLOCK_MONOTONIC, &t1);
             long ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
             for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
-            snprintf(out, sizeof(out), "%ld %s", ms, rep[0] ? rep : "ok");
+            snprintf(out, sizeof(out), "%ld %s %d", ms, rep[0] ? rep : "ok", n_imps ? imps[0].peer : -1);
             if (write(up[1], out, sizeof(out)) != sizeof(out)) _exit(1);
             sleep(60);
             _exit(0);
@@ -906,12 +920,14 @@ int main(int argc, char **argv)
         if (!rc) {
             quiesce();
             long ms = -1;
+            int cpeer = 0;
             char r[200] = "";
             if (write(down[1], "x", 1) != 1 || read(up[0], xr, sizeof(xr)) != sizeof(xr) ||
-                sscanf(xr, "%ld %199s", &ms, r) != 2)
+                sscanf(xr, "%ld %199s %d", &ms, r, &cpeer) != 3)
                 rc = 5;
-            else
-                printf("exporter_ms=%ld exporter_quiesce=%s\n", ms, r);
+            else  /* each import names the other process */
+                printf("exporter_ms=%ld exporter_quiesce=%s child_import_names_parent=%d parent_import_names_child=%d\n",
+                       ms, r, cpeer == getpid(), n_imps && imps[0].peer == k);
         }
         kill(k, SIGKILL);
         waitpid(k, NULL, 0);
@@ -1051,7 +1067,10 @@ int main(int argc, char **argv)
         printf("xregs=%d\n", n_xregs);
         return 0;
     }
-    if (!strcmp(c, "ipc_gone")) {
+    if (!strcmp(c, "ipc_gone") || !strcmp(c, "fab_gone")) {
+        /* fab_gone (CodeRabbit): the same through a released fabric
+         * import mapped by cuMemMap, not a CUDA IPC open. */
+        int fab = c[0] == 'f';
         /* Review of #3996 (P3): a CUDA IPC open (w_ipc_open) released at
          * "release" whose exporter answers "err gone" at "remap". Quiesce
          * refuses that case first (the exporter's "maps", the importer's
@@ -1059,8 +1078,8 @@ int main(int argc, char **argv)
          * the mapping reserved and empty and answer ok. */
         pthread_mutex_lock(&mu);
         PUSH(imps, ((struct imp){ .app_h = 300, .cur_h = 300, .peer = getpid(), .key = 77, .app_released = 1,
-                                  .released = 1 }));
-        PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .ipc = 1, .down = 1 }));
+                                  .released = 1, .fab = fab }));
+        PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .ipc = !fab, .down = 1 }));
         pthread_mutex_unlock(&mu);
         char rep[512];
         do_remap(rep, sizeof(rep), NULL);
@@ -1780,8 +1799,13 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["xregs"], "0", out)
 
     def test_ipc_open_whose_exporter_freed_it_fails_the_remap(self):
-        out = self.probe("ipc_gone")
-        self.assertTrue(out["remap"].startswith("err_import_of_id_77_from_pid_"), out)
+        # The backstop in do_remap, for a CUDA IPC open and for a fabric
+        # import mapped by cuMemMap (CodeRabbit): the exporter answers
+        # "err gone", and remap fails with the freed-export reason.
+        for case in ("ipc_gone", "fab_gone"):
+            out = self.probe(case)
+            self.assertTrue(out["remap"].startswith("err_import_of_id_77_from_pid_"), (case, out))
+            self.assertIn("its_exporter_freed_its_last_reference", out["remap"], (case, out))
 
     def test_silent_live_possible_exporter_refuses(self):
         # A live local process that gives no reply to "whosefab" is unsure,
@@ -2008,6 +2032,7 @@ class FabricVisible(unittest.TestCase):
         # freed its export under this one's import. Its question to this
         # (quiesced) process is answered at once: a refusal, not a timeout.
         out = self.probe("peermutual")
+        self.assertEqual((out.get("child_import_names_parent"), out.get("parent_import_names_child")), ("1", "1"), out)
         self.assertTrue(out.get("exporter_quiesce", "").startswith("err_export_id_"), out)
         self.assertIn("still_maps_it", out["exporter_quiesce"], out)
         self.assertLess(int(out["exporter_ms"]), 2000, out)
@@ -2052,6 +2077,18 @@ class FabricVisible(unittest.TestCase):
         self.assertIn("holds a reference the app retained", out["quiesce"])
         self.assertEqual(out["gates_closed"], "0", out)
         out = self.probe("importretain_rel")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_import_kept_only_by_a_retained_handle_refuses(self):
+        # CodeRabbit (Major): import handle released, a handle retained at
+        # its mapping, then the mapping unmapped. The retained handle alone
+        # keeps the import: still refused. Released too, it checkpoints.
+        out = self.probe("importretain_unmap")
+        self.assertEqual((out["export"], out["import"], out["retain"]), ("0", "0", "0"), out)
+        self.assertTrue(out["quiesce"].startswith("err import of handle "), out)
+        self.assertIn("holds a reference the app retained", out["quiesce"])
+        self.assertEqual(out["gates_closed"], "0", out)
+        out = self.probe("importretain_unmap_rel")
         self.assertEqual(out["quiesce"], "ok quiesced", out)
 
     def test_unmapped_after_quiesce_refused_and_rollback_loads(self):

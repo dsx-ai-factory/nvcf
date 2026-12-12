@@ -696,16 +696,19 @@ rollback.
   (`err fabric handle import of handle N has no exporter on this node ...`;
   not `busy`, so the tool does not retry it), and the process runs on
   untouched (`fabric_path` in `gpushare.c`). On either path, `quiesce` also
-  refuses memory exported as a fabric handle that `release` cannot save
-  or that `load` could not copy into a new allocation. `release` copies
-  device memory in its own GPU's context, so the GPU the allocation is on
-  must have access to its mapping; access from another GPU alone does not
-  count (`err fabric handle export of allocation 0x... (id N) cannot be
-  saved at release: its GPU 0 has no access to it`; `owner_access` in
-  `gpushare.c`). `load` cannot copy one mapped at two addresses or host
-  memory no GPU maps (`err fabric handle export of allocation 0x... (id N)
-  cannot be exported again at load: mapped at 2 addresses`). Both checks
-  are in `shared_refusal` in `gpushare.c`. An export's id names the allocation mapped at an address
+  checks each fabric export by the path that handles it, and refuses it
+  only when that path would fail (`shared_refusal` in `gpushare.c`):
+  - an export `release` saves (and `load` re-creates, `xdrop_load_all`)
+    refuses when the GPU the device memory is on has no access to its
+    mapping: `release` copies it in that GPU's context, and access from
+    another GPU alone does not count (`err fabric handle export of
+    allocation 0x... (id N) cannot be saved at release: its GPU 0 has no
+    access to it`; `owner_access`);
+  - an export `release` leaves to the checkpoint, which `load` copies into
+    a new allocation, refuses when `load` cannot: mapped at two addresses,
+    or host memory no GPU maps (`err fabric handle export of allocation
+    0x... (id N) cannot be exported again at load: mapped at 2
+    addresses`; `replace_check`). An export's id names the allocation mapped at an address
   and is never moved to another address or allocation (`shared_refusal` in
   `gpushare.c`): an exported mapping the app unmaps while it still holds
   the allocation is never exported again. The driver's checkpoint keeps
@@ -725,14 +728,18 @@ rollback.
   report at its address, and an allocation the app retained with
   `cuMemRetainAllocationHandle` and has not released (`struct rtn`; a
   retain and its paired release cancel, and liveness always comes from
-  the driver, never from a shim count). An import of this process's own
+  the driver, never from a shim count). A handle retained at an import's
+  mapping keeps that import in use even after the app unmaps it and has
+  released its own handle (`imp_live`): `remap` would move the import,
+  not the retained handle, so it refuses too. An import of this process's own
   export that was freed or unmapped refuses (`err import of handle N:
   this process's export (id N) was freed or unmapped`), and an import of
   a peer's export asks that peer (`live <id>` on its control socket);
   any reply but `ok` refuses, as `busy` if the peer is busy. `release`
   repeats the local checks (`shared_refusal`: the shim's records and each
-  import's own state) before it changes anything, since the app may map
-  memory after `quiesce`; it does not ask peers `live` again (ranks
+  import's own state) before it changes anything, since the app may
+  import after `quiesce` (`cuMemImportFromShareableHandle` does not wait
+  in the memory gate; a map, unmap, allocation or free does); it does not ask peers `live` again (ranks
   release in parallel, and importers of each other would wait on each
   other). A peer can still free its last reference to an export after
   this process's `quiesce`: this import then keeps that memory alive, and
@@ -759,9 +766,13 @@ rollback.
   this node did not say whether it exported import of handle N)`).
   - Known limit: an importer on another node never contacts the exporter,
     so a late free under a cross-node import cannot be seen at `quiesce`.
-    The backstop is `remap`, which refuses (`err import of id N from pid
-    P: its exporter freed its last reference while this process still
-    mapped it`). The restore fails and ends in a cold start; it never
+    The backstop is `remap`, which refuses: such an import has no exporter
+    on this node, and the other nodes' fabric map has no new handle for a
+    freed export (`err export of id N from pid 0: err not in the fabric
+    map of the other nodes`). An import from a process on this node whose
+    exporter answers `err gone` refuses as `err import of id N from pid P:
+    its exporter freed its last reference while this process still held
+    or mapped it`. Either way the restore fails and ends in a cold start; it never
     answers `ok` with the mapping left empty or wrong. Refusing every
     freed fabric export instead would break NCCL's IMEX probe (it exports
     a fabric handle, then frees it) on every multi-node job. A CUDA IPC

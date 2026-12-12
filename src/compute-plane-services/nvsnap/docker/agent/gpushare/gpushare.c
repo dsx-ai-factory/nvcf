@@ -1275,10 +1275,11 @@ static int held;  /* "resume hold" left the gates closed for "open" */
 /* ── Control commands ─────────────────────────────────────────────────── */
 
 /* Is the import still in use by the app (mu held)? NCCL imports its own
- * fabric export to probe IMEX, then drops it. */
+ * fabric export to probe IMEX, then drops it. A handle the app retained
+ * at one of its mappings keeps it too, unmapped or not (rtn_held). */
 static int imp_live(int i)
 {
-    if (!imps[i].app_released) return 1;
+    if (!imps[i].app_released || rtn_held(imps[i].cur_h)) return 1;
     for (int j = 0; j < n_maps; j++) if (maps[j].imp == i) return 1;
     return 0;
 }
@@ -4316,7 +4317,7 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
  * Imports are referenced by index from maps, so only trailing ones go. */
 static void imps_trim(void)
 {
-    while (n_imps && imps[n_imps - 1].app_released) {
+    while (n_imps && imps[n_imps - 1].app_released && !rtn_held(imps[n_imps - 1].cur_h)) {
         int used = 0;
         for (int j = 0; j < n_maps; j++) used |= maps[j].imp == n_imps - 1;
         if (used) break;

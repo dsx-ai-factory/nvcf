@@ -1062,7 +1062,8 @@ int main(int argc, char **argv)
         pthread_mutex_lock(&mu);
         for (int x = 0; x < n_xregs; x++) left += xregs[x].changed != 0;
         pthread_mutex_unlock(&mu);
-        printf("kept=%d refused=%d left=%d\n", kept, !strncmp(why, "err shared allocation", 21), left);
+        printf("kept=%d refused=%d any_refusal=%d left=%d\n", kept, !strncmp(why, "err shared allocation", 21), why[0] != 0,
+               left);
         return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "relretry")) {
@@ -1505,7 +1506,7 @@ class GateSync(unittest.TestCase):
         # resolved the id and no fabric handle of it exists, so the kept
         # id does not refuse (the mapping at B keeps the memory).
         out = self.probe("twomaps")
-        self.assertEqual((out.get("kept"), out.get("refused")), ("1", "0"), out)
+        self.assertEqual((out.get("kept"), out.get("refused"), out.get("any_refusal")), ("1", "0", "0"), out)
         self.assertEqual(out.get("left"), "0", out)  # gone with the last mapping
 
     def test_retain_across_unmap_and_remap_keeps_who_holds_the_handle(self):
