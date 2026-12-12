@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -214,5 +215,36 @@ func TestSeedRetryAfterAKillAtTheJournalSeeds(t *testing.T) {
 		if strings.HasPrefix(p, seedStagingPrefix) {
 			t.Errorf("staging left: %s", p)
 		}
+	}
+}
+
+// A refused seed (its capture withdrawn) leaves the destination exactly
+// as it was (its root's mode, its index, what it holds), logs the
+// refusal and never "seeded": the engine starts cold.
+func TestSeedRefusedLeavesTheDestinationAndSaysSo(t *testing.T) {
+	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new"})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"a.py": "old", "idx": "an older index\n"})
+	if err := os.Chmod(dst, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	was := snapshot(t, dst)
+	_ = os.Remove(marker)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest, "--index", "idx"})
+	os.Stdout = stdout
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	if fi, err := os.Stat(dst); err != nil || fi.Mode().Perm() != 0o750 {
+		t.Errorf("the destination's mode: %v, %v; want 0750", fi.Mode().Perm(), err)
+	}
+	sameSnapshot(t, snapshot(t, dst), was)
+	if strings.Contains(string(out), "nvsnap: seeded") || !strings.Contains(string(out), "is not seeded") {
+		t.Errorf("reported: %s", out)
 	}
 }

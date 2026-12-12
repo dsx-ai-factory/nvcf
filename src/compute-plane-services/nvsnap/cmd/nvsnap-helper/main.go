@@ -314,6 +314,18 @@ func seedCmd(args []string) {
 			}
 		}
 	}
+	if verify && *from == "" {
+		// Refused: the destination is left exactly as it is (its root's
+		// mode, its index, what it holds) and the engine starts cold. One
+		// that is not there is made, empty and open, as an empty one is.
+		if _, err := os.Lstat(*to); errors.Is(err, os.ErrNotExist) {
+			if err := os.MkdirAll(*to, 0o777); err == nil {
+				_ = os.Chmod(*to, 0o777)
+			}
+		}
+		fmt.Printf("nvsnap: %s is not seeded; the destination is left as it was and the engine starts without it\n", *label)
+		return
+	}
 	_ = os.MkdirAll(*to, 0o777)
 	if *from != "" && *links != "" {
 		afterSeedCheck()
@@ -323,15 +335,7 @@ func seedCmd(args []string) {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed links:", err)
 		}
 	}
-	switch {
-	case *keepOwners:
-	case verify && *from == "":
-		// Nothing was seeded: what the destination holds is left as it
-		// is; only the destination itself is opened, as an empty one is.
-		if fi, err := os.Stat(*to); err == nil && fi.Mode().Perm() != 0o777 {
-			_ = os.Chmod(*to, 0o777)
-		}
-	default:
+	if !*keepOwners {
 		openToAll(*to)
 	}
 	files := listFiles(*to, *index)

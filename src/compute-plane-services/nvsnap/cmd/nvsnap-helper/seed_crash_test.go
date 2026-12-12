@@ -276,9 +276,7 @@ func TestSeedWithAJournalItCannotRemoveIsNotReported(t *testing.T) {
 	os.Stdout = stdout
 	_ = w.Close()
 	out, _ := io.ReadAll(r)
-	// (The closing "seeded" count line is printed on refusals too:
-	// P3-2, a listed follow-up.)
-	if !strings.Contains(string(out), "is not seeded") {
+	if !strings.Contains(string(out), "is not seeded") || strings.Contains(string(out), "nvsnap: seeded") {
 		t.Errorf("reported: %s", out)
 	}
 	_ = os.Chmod(aside, 0o700)
