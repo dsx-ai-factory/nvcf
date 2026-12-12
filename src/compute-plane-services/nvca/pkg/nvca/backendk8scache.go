@@ -227,6 +227,10 @@ type BackendK8sCache struct {
 	nfClient nodefeatures.Client
 	// Registration instance type cache, since computing may be expensive.
 	regITCache icms.RegistrationInstanceTypeCache
+	// Instance type names that several GPU products publish, as last logged. Registration
+	// GPUs are computed every sync tick, so the warning is logged only when this changes.
+	sharedInstanceTypeNamesMu sync.Mutex
+	sharedInstanceTypeNames   map[types.InstanceName][]string
 
 	infraOverheadGetter enforce.InfraOverheadGetter
 	// Secret mirroring configuration
@@ -1962,6 +1966,7 @@ func (c *BackendK8sCache) GetRegisteredBackendGPUs(ctx context.Context,
 	var (
 		regBackendGPUs = types.BackendGPUs(backendGPUs).ToRegistration(multiNodeWorkloadsEnabled, infraOverhead)
 	)
+	c.warnSharedInstanceTypeNames(ctx, types.BackendGPUs(backendGPUs).SharedInstanceTypeNames())
 	regBackendGPUs, gpuNodeClassifications, err := types.AddInstanceCapacity(ctx, regBackendGPUs, c.nodeLister, c.sharedClusterOn)
 	if err != nil {
 		return nil, err
@@ -1971,6 +1976,26 @@ func (c *BackendK8sCache) GetRegisteredBackendGPUs(ctx context.Context,
 		return nil, err
 	}
 	return regBackendGPUs, nil
+}
+
+// warnSharedInstanceTypeNames warns, when the set changes, about instance type names that
+// several GPU products publish. Only one product's shape is registered for each such name,
+// so nodes of the other products may not fit workloads sized to it.
+func (c *BackendK8sCache) warnSharedInstanceTypeNames(ctx context.Context, shared map[types.InstanceName][]string) {
+	c.sharedInstanceTypeNamesMu.Lock()
+	defer c.sharedInstanceTypeNamesMu.Unlock()
+	if maps.EqualFunc(shared, c.sharedInstanceTypeNames, slices.Equal[[]string]) {
+		return
+	}
+	c.sharedInstanceTypeNames = shared
+	log := core.GetLogger(ctx)
+	for _, name := range slices.Sorted(maps.Keys(shared)) {
+		log.WithFields(logrus.Fields{
+			"instanceType": name,
+			"gpuProducts":  strings.Join(shared[name], ","),
+		}).Warn("GPU products share an instance type name; registering each size once, " +
+			"shaped by one product's nodes, so nodes of the other products may not fit it")
+	}
 }
 
 // overheadRemovedInstanceTypesHint explains, for a registration that ICMS
