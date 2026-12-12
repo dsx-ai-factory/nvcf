@@ -934,7 +934,12 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
 - **`load`**, once GPU memory is back at its addresses: the context,
   workers and their active-message handlers, and memory registrations are
   made again, on the NICs the process now has. New UCX work keeps waiting
-  until `remap` (with the exchange file) or `resume`. A worker's event fd
+  until `remap` (with the exchange file) has completed every step (GPU
+  memory, host registrations, imports, NCCL's connections: on any failure
+  UCX stays held and the remap reports it) or `resume`. A
+  `ucp_worker_signal` while UCX work is held answers `UCS_OK` and is kept:
+  it is sent to the worker live when UCX work runs again, however the
+  capture ended (an aborted quiesce included). A worker's event fd
   keeps its number; an app waiting on it is woken. An epoll entry belongs
   to the file, not the number, so the library reads the entries on a
   worker's event fd from `/proc/self/fdinfo` of every epoll set (checked
@@ -953,7 +958,8 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   no endpoint revived). A bare `remap` (no exchange file) does not read
   UCX's state: its GPU and host steps run, and the `resume` after it
   refuses. UCX work stays held. The tool's resume then says to replace
-  the workload, not to re-run resume.
+  the workload, not to re-run resume. A later capture of the process
+  refuses at `quiesce` with the same error.
 - **Clone semantics:** endpoints and rkeys from before are not made again
   unless a rebind revives them (below).
   Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or
@@ -978,8 +984,12 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   unpack again) fails the `remap` (`err UCX endpoint to a rebound peer
   could not be made again ...`), with UCX work still held; a retry tries
   again. The tool exchanges lists between the pids it drives also when
-  only UCX is in use (`ucx` verb). Processes restored as clones are not in
-  their sources' exchange: their peers outside it keep the sources.
+  only UCX is in use (`ucx` verb). Each `remap` with an exchange replaces
+  the peers' table: a peer an earlier restore mapped but this exchange
+  leaves out stays dead. An exchange that cannot be read whole (a read
+  error) fails the remap before anything is revived. Processes restored as
+  clones are not in their sources' exchange: their peers outside it keep
+  the sources.
   A packed rkey is kept up to 4 KiB to match a peer's map against (its
   length is not given at the unpack; UCX packs a key per memory domain, 320
   bytes and more with several NICs); a longer one stays dead.
@@ -1002,7 +1012,11 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   never touched, and is forgotten with its epoll entries (logged). By
   then endpoints are closed, so the release goes on (a refusal would
   leave half a UCX); every number is proven before anything is destroyed,
-  where a failure does refuse. An app thread outside UCX that replaces a
+  where a failure does refuse. Dups the callbacks made after that are
+  listed again (with their epoll entries) once the endpoints are closed,
+  and move with the event fd; when they cannot be listed, the release
+  fails with UCX half released (`... the process must be replaced`), never
+  `ok`. An app thread outside UCX that replaces a
   number between the `kcmp` and the `dup2` is not excluded (no process
   can lock its own fd table against its threads); the keeper-thread
   design (invariant 9) closes that window.
@@ -1307,7 +1321,12 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   `ucp_device_remote_mem_list_create`; vLLM's `--all2all-backend nixl_ep`):
   GPU kernels hold NIC handles that no release can take back. While any
   device memory list is live, `quiesce` refuses with `err UCX's GPU-device
-  API is in use (N device memory list(s)) ...`, before anything stops. The
+  API is in use (N device memory list(s)) ...`, before anything stops.
+  Once the process has made a list, even with none live, it refuses too
+  (`err UCX's GPU-device API was used ...`): after a rebuild every create
+  fails (its parameters hold UCX handles the library does not map), so a
+  process that makes its lists again after a restore would come back
+  `ok` and then break. The
   library counts the lists and passes each call on to the caller's own UCX
   (NIXL's bundled copy, loaded `RTLD_LOCAL`). Each list is recorded with
   the release of the copy that made it, so its release reaches that copy

@@ -174,6 +174,14 @@ REFUSED = ("err UCX's GPU-device API is in use (2 device memory list(s)): GPU ke
            "release can take back")
 
 
+def USED(made):
+    """quiesce's refusal once the process made lists, none live: after a
+    restore every create fails, so a process that makes its lists again
+    would break."""
+    return ("err UCX's GPU-device API was used (%d device memory list(s) made, none live): a list made again after "
+            "a restore could not be (its parameters hold UCX handles this library does not map)" % made)
+
+
 class UcxDevice(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -252,16 +260,17 @@ class UcxDevice(unittest.TestCase):
         self.assertEqual(self.ctl("quiesce"), REFUSED)
         self.assertEqual(self.ctl("poll").split()[:2], ["ok", "idle"])  # gates as "hold" left them
 
-    def test_released_lists_let_quiesce_pass(self):
+    def test_released_lists_still_refuse_quiesce(self):
+        # Review of #4188: none live, but made once: refused (see USED).
         self.assertEqual(self.worker("c"), "r=0 a=2 b=0")
         self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.ctl("quiesce"), USED(2))
         self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_release_reaches_the_copy_that_made_the_list(self):
         self.assertEqual(self.worker("c"), "r=0 a=2 b=0")
         self.assertEqual(self.worker("x"), "r=0 a=0 b=0")  # B passed A's lists on: A released them
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.ctl("quiesce"), USED(2))  # none live: A's count went down
         self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_create_waits_while_launches_are_held(self):
@@ -274,7 +283,7 @@ class UcxDevice(unittest.TestCase):
         self.send("c")
         self.wait_for(lambda: blocked_in_futex(self.w.pid), "the create to wait at the launch gate")
         self.assertFalse(os.path.exists(self.entered))  # UCX not reached
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.ctl("quiesce"), USED(2))  # the waiting create is not live
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.reply(), "r=0 a=2 b=0")  # made only after "resume"
         self.assertEqual(self.ctl("quiesce"), REFUSED)
@@ -291,7 +300,7 @@ class UcxDevice(unittest.TestCase):
         os.unlink(self.block)
         self.assertEqual(self.reply(), "r=0 a=2 b=0")
         self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.ctl("quiesce"), USED(4))
         self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_list_address_reused_by_another_copy_reaches_its_own_copy(self):
@@ -302,7 +311,7 @@ class UcxDevice(unittest.TestCase):
         self.assertEqual(self.worker("h"), "r=0 a=0 b=0")
         self.assertEqual(self.worker("b"), "r=0 a=0 b=2")
         self.assertEqual(self.worker("y"), "r=0 a=0 b=0", "a release reached another copy")
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.ctl("quiesce"), USED(4))
         self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_list_released_unseen_and_its_address_reused_is_dropped(self):
@@ -313,7 +322,7 @@ class UcxDevice(unittest.TestCase):
         self.assertEqual(self.worker("H"), "r=0 a=0 b=0")
         self.assertEqual(self.worker("b"), "r=0 a=0 b=2")
         self.assertEqual(self.worker("y"), "r=0 a=0 b=0", "a release reached another copy")
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.ctl("quiesce"), USED(4))
         self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_list_made_through_a_copys_handle_refuses_quiesce(self):

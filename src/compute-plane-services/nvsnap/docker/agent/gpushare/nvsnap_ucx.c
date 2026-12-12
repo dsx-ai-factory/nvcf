@@ -245,6 +245,7 @@ struct ux_obj {
             int n_am;
             uint64_t unknown_bits;       /* field_mask bits this library cannot give UCX again */
             int am_overflow;             /* more handlers than am[] keeps */
+            int sig_pending;             /* ucp_worker_signal answered while UCX work was held */
         } w;
         struct {  /* K_EP: what it takes to make it again to a rebound peer */
             ucp_ep_params_t p;
@@ -767,12 +768,15 @@ static void ux_wait_requests(void)
     while (__atomic_load_n(&ux_inflight_req, __ATOMIC_SEQ_CST)) sched_yield();
 }
 
+static void ux_deliver_signals(void);
+
 static void ux_open_gate(void)
 {
     pthread_mutex_lock(&ux_gate_mu);
     __atomic_store_n(&ux_closed, 0, __ATOMIC_SEQ_CST);
     pthread_cond_broadcast(&ux_gate_cv);
     pthread_mutex_unlock(&ux_gate_mu);
+    ux_deliver_signals();
 }
 
 static void ux_track(ucs_status_ptr_t r, const ucp_request_param_t *p)
@@ -1170,9 +1174,40 @@ API ucs_status_ptr_t ucp_worker_flush_nbx(ucp_worker_h worker, const ucp_request
     return r;
 }
 
+/* Signals ucp_worker_signal answered UCS_OK for while UCX work was held:
+ * sent once it runs again, to the worker live then (the same, or the one
+ * a rebuild made at the app's event fd), so an app thread waiting on the
+ * event fd is woken however the capture ended. ux_mu not held. */
+static void ux_deliver_signals(void)
+{
+    pthread_mutex_lock(&ux_mu);
+    for (int k = 0; k < ux_n_objs; k++) {
+        struct ux_obj *o = ux_objs[k];
+        if (o->kind != K_WORKER || !o->u.w.sig_pending || !o->real) continue;
+        o->u.w.sig_pending = 0;
+        o->lib->worker_signal(o->real);
+    }
+    pthread_mutex_unlock(&ux_mu);
+}
+
+/* While UCX work is held: keep the signal for w. 1 when kept with the
+ * gate still closed (ux_open_gate sends it), 0 when the gate opened
+ * meanwhile (the caller signals at once; a kept one then is one extra
+ * wakeup, which the app tolerates as any spurious one). */
+static int ux_keep_signal(void *worker)
+{
+    pthread_mutex_lock(&ux_mu);
+    struct ux_obj *o = ux_find(worker, K_WORKER);
+    if (o) o->u.w.sig_pending = 1;
+    int closed = __atomic_load_n(&ux_closed, __ATOMIC_SEQ_CST) || __atomic_load_n(&ux_released, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&ux_mu);
+    return !o || closed;
+}
+
 API ucs_status_t ucp_worker_signal(ucp_worker_h worker)
 {
-    if (ux_enter(0) < 0) return UCS_OK;
+    while (ux_enter(0) < 0)
+        if (ux_keep_signal(worker)) return UCS_OK;
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
     ucs_status_t s = l ? l->worker_signal(UREAL(o, worker)) : UCS_ERR_NO_ELEM;
@@ -2086,6 +2121,12 @@ static int ux_refuse(char *reply, size_t n, int *contexts)
 
 int nvsnap_ucx_quiesce(char *reply, size_t n, int ms)
 {
+    /* Half made again by a failed rebuild (ux_released may still be 1):
+     * a later capture of this process must not pass as nothing to do. */
+    if (__atomic_load_n(&ux_poisoned, __ATOMIC_SEQ_CST)) {
+        snprintf(reply, n, "%s", UX_POISONED_ERR);
+        return -1;
+    }
     if (ux_released || ux_quiesced) return 0;
     int contexts;
     if (ux_refuse(reply, n, &contexts) < 0) return -1;
@@ -2164,6 +2205,10 @@ static void ux_release_eps(void)
 
 int nvsnap_ucx_release(char *reply, size_t n)
 {
+    if (__atomic_load_n(&ux_poisoned, __ATOMIC_SEQ_CST)) {  /* as in nvsnap_ucx_quiesce: broken for good */
+        snprintf(reply, n, "%s", UX_POISONED_ERR);
+        return -2;
+    }
     if (ux_released) return 0;
     if (!ux_quiesced && nvsnap_ucx_quiesce(reply, n, 2000) < 0) return -1;
     pthread_mutex_lock(&ux_mu);
@@ -2258,6 +2303,37 @@ int nvsnap_ucx_release(char *reply, size_t n)
     pthread_mutex_unlock(&ux_mu);
     ux_release_eps();
     pthread_mutex_lock(&ux_mu);
+    /* The forced closes ran the app's callbacks, which may have made new
+     * dups of a worker's event fd (and epoll entries on them) after the
+     * list above: list them again, so each moves with the event fd. Now
+     * nothing can be refused without leaving half a UCX: a list that
+     * cannot be read marks UCX broken (the process must be replaced),
+     * never an "ok" with a dup left on a file nothing signals again. */
+    for (int k = 0; k < ux_n_objs; k++) {
+        struct ux_obj *o = ux_objs[k];
+        if (o->kind != K_WORKER || !o->real || o->u.w.efd < 0) continue;
+        int kcmp = 0, *alias = NULL, n_alias = 0, n_epr = 0;
+        struct ux_epreg *epr = NULL;
+        int r = ux_fd_aliases(o->u.w.efd, o->u.w.real_efd, &alias, &n_alias, &kcmp);
+        int *nums = r < 0 ? NULL : ux_efd_numbers(o->u.w.efd, alias, n_alias);
+        if (r == 0) r = nums ? ux_epoll_entries_of(nums, 1 + n_alias, &epr, &n_epr, &kcmp) : (errno = ENOMEM, -1);
+        free(nums);
+        if (r < 0) {
+            int e = errno;
+            free(alias);
+            free(epr);
+            __atomic_store_n(&ux_poisoned, 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&ux_mu);
+            snprintf(reply, n, "err UCX release: the app's dups of a worker's event fd cannot be listed again after "
+                     "its endpoints closed (%s): UCX is half released and never rebuilt: the process must be replaced",
+                     strerror(e));
+            return -2;
+        }
+        free(o->u.w.alias);
+        free(o->u.w.epr);
+        o->u.w.alias = alias, o->u.w.n_alias = n_alias;
+        o->u.w.epr = epr, o->u.w.n_epr = n_epr;
+    }
     for (int k = 0; k < ux_n_objs; k++)
         if (ux_objs[k]->kind == K_MEMH && ux_objs[k]->real) {
             ux_objs[k]->lib->mem_unmap(ux_objs[k]->parent->real, ux_objs[k]->real);
@@ -2527,6 +2603,18 @@ static void *ux_unhex(const char *s, size_t n, size_t *len)
     }
     *len = n / 2;
     return b;
+}
+
+/* remap with an exchange: the peers' table is this exchange's alone. An
+ * earlier restore's rows go (a peer not in this exchange stays dead, as
+ * after a first restore); each row's cur stays allocated, as in
+ * nvsnap_ucx_rebind_line: a call in flight may hold it. */
+void nvsnap_ucx_rebind_begin(void)
+{
+    pthread_mutex_lock(&ux_mu);
+    for (int i = 0; i < ux_n_rb; i++) free(ux_rb[i].old);
+    __atomic_store_n(&ux_n_rb, 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&ux_mu);
 }
 
 /* remap: one line of the exchange. A UCX line installs a peer's old -> new

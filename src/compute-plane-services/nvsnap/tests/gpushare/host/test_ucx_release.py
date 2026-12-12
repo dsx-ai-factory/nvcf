@@ -99,7 +99,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from test_rdma_nccl import CUDA_INC, SRC, STUB  # noqa: E402
+from test_rdma_nccl import CUDA_INC, SHIM, SRC, STUB  # noqa: E402
 
 UCP = r"""
 #include <cuda.h>
@@ -474,12 +474,19 @@ static void map_from_cb(void *req, ucs_status_t st, void *data)
  * the endpoint, and (as a careless one might) map new memory. */
 static char app_req[256];
 static int cbx_runs, cbx_status = 1, cbx_close = 1, cbx_map = 1;
-static int cbx_recycle, recycle_w = -1;  /* 'J': the callback also puts a pipe of its own at the dup's number */
+static int cbx_recycle, recycle_w = -1, cbx_newdup;  /* 'J': the callback also puts a pipe of its own at the dup's number */
 static void close_on_cancel(void *req, ucs_status_t st, void *data)
 {
     (void)req; (void)data;
     cbx_runs++;
     int p[2];
+    if (cbx_newdup) {  /* a new dup of the event fd, watched by a new epoll set */
+        struct epoll_event ev = { .events = EPOLLIN, .data.u64 = 7 };
+        if (epfd >= 0) close(epfd);
+        epfd = epoll_create1(EPOLL_CLOEXEC);
+        dupfd = dup(efd);
+        epoll_ctl(epfd, EPOLL_CTL_ADD, dupfd, &ev);
+    }
     if (cbx_recycle && !pipe(p)) {
         close(dupfd);
         if (dup2(p[0], dupfd) == dupfd) close(p[0]);
@@ -740,6 +747,15 @@ int plugin(char c, char *out, size_t n)
         snprintf(path, sizeof(path), "/proc/self/fd/%d", c == 't' ? dupfd : efd);
         ssize_t k = readlink(path, l, sizeof(l) - 1);
         s = k > 0 && (l[k] = 0, !strncmp(l, "pipe:", 5)) ? 0 : 1;
+    }
+    else if (c == '<') cbx_newdup = 1;                            /* the cancel callback makes a new dup (after the release listed them) */
+    else if (c == '>') { struct epoll_event ev = { 0 }; s = 100 + epoll_wait(epfd, &ev, 1, 2000); }  /* wait only */
+    else if (c == '~') {                                            /* signal; does the dup's set wake? */
+        struct epoll_event ev = { 0 };
+        uint64_t v;
+        s = ucp_worker_signal(w);
+        int k = s ? -1 : epoll_wait(epfd, &ev, 1, 2000);
+        s = k == 1 ? (read(dupfd, &v, sizeof(v)) == sizeof(v) ? 0 : 3) : 100 + k;
     }
     else if (c == 'J') cbx_recycle = 1;                           /* the cancel callback recycles the dup's number */
     else if (c == 'N') {                                            /* does the pipe at the dup's number carry data? */
@@ -1037,6 +1053,17 @@ class UcxRelease(unittest.TestCase):
         # The plugin with the importer in its needed closure, two steps down (plugin -> libmid -> libopal).
         cc("-shared", "-fPIC", "-o", os.path.join(t, "plugin-mid.so"), os.path.join(t, "plugin.c"), "-L" + t,
            "-Wl,--no-as-needed", "-l:libmid-x.so", "-l:libucp-x.so", "-Wl,-rpath," + t, "-lpthread")
+        # NCCL's verbs library (gpushare's fake of it), whose "connect", the
+        # last step of a remap, fails with CONNECT_FAIL set.
+        with open(os.path.join(t, "shim.c"), "w") as f:
+            f.write(SHIM.replace(
+                'int nvsnap_ibv_connect(const char *p, char *r, size_t n) { (void)p; snprintf(r, n, "ok"); return 0; }',
+                'int nvsnap_ibv_connect(const char *p, char *r, size_t n)\n{\n    (void)p;\n'
+                '    if (getenv("CONNECT_FAIL")) { snprintf(r, n, "err connect refused"); return -1; }\n'
+                '    snprintf(r, n, "ok");\n    return 0;\n}'))
+        os.mkdir(os.path.join(t, "shim"))
+        cc("-shared", "-fPIC", "-Wl,-soname,libnvsnap_ibv.so", "-o", os.path.join(t, "shim", "libnvsnap_ibv.so"),
+           os.path.join(t, "shim.c"))
         cc("-o", os.path.join(t, "worker"), os.path.join(t, "worker.c"), "-ldl")
         cc("-rdynamic", "-o", os.path.join(t, "worker-race"), os.path.join(t, "worker-race.c"), "-ldl", "-lpthread")
         cc("-fpatchable-function-entry=4", "-shared", "-fPIC", "-DGPUSHARE_RDMA_DIR=\"%s/\"" % ib,
@@ -1048,9 +1075,9 @@ class UcxRelease(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def start(self, plugin="plugin.so", worker="worker", extra=None, stderr=None):
+    def start(self, plugin="plugin.so", worker="worker", extra=None, stderr=None, **more_env):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_IBDEV=self.dev,
-                   LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
+                   LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"), **more_env)
         self.w = subprocess.Popen([os.path.join(self.tmp, worker), os.path.join(self.tmp, plugin),
                                    os.path.join(self.tmp, "libucp-x.so")] +
                                   ([os.path.join(self.tmp, extra)] if extra else []), env=env,
@@ -1246,6 +1273,91 @@ class UcxRelease(unittest.TestCase):
         rep = self.ctl("remap " + m)
         self.assertIn("the process must be replaced", rep)
         self.assertEqual(self.do("#"), "2 " + after_first, "remap made UCX objects on half a UCX")
+
+    def test_a_dup_made_in_a_cancel_callback_moves_with_the_event_fd(self):
+        # Review of #4188: a dup of the worker's event fd made after the
+        # release listed the dups (in the forced close's cancel callback),
+        # watched by a new epoll set. Release, load and resume answered ok,
+        # and the app's watch on that dup never woke again.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("P"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("<"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        rep = self.ctl("release", timeout=10)
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertEqual(self.do("q"), "1 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("~"), "0 live=1,1,0,1,0,0 uaf=0", "restore ok, but the app's dup does not wake")
+
+    def test_a_signal_while_ucx_is_held_is_sent_when_it_runs_again(self):
+        # Review of #4188: ucp_worker_signal while UCX work is held answered
+        # UCS_OK and signalled nothing; a capture that then aborts ("resume"
+        # without a release) never sent it: the app's wait never woke.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("E"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.do("W"), "100 live=1,1,1,1,1,0 uaf=0")  # UCS_OK, no wakeup while held
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do(">"), "101 live=1,1,1,1,1,0 uaf=0", "the signal answered UCS_OK was lost")
+
+    def test_ucx_runs_again_only_after_every_remap_step(self):
+        # Review of #4188: read_fabmap let UCX work run before the GPU
+        # memory, host registrations, imports and NCCL's connections were
+        # back; a later step failing left UCX running in a half restored
+        # process. Here NCCL's connect (the last step) fails: UCX stays held.
+        self.start(extra=os.path.join("shim", "libnvsnap_ibv.so"), IBDIR=os.path.dirname(self.dev), CONNECT_FAIL="1")
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+        self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+        self.assertEqual(self.ctl("remap " + m), "err connect refused")
+        # A put waits at the gate (no reply) until "resume" lets UCX run.
+        self.w.stdin.write("Q\n")
+        self.w.stdin.flush()
+        box = []
+        th = threading.Thread(target=lambda: box.append(self.w.stdout.readline()), daemon=True)
+        th.start()
+        th.join(1.0)
+        self.assertTrue(th.is_alive(), "UCX ran after a failed remap: %r" % box)
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        th.join(30)
+        self.assertEqual(box[0].strip(), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_peer_missing_from_a_later_exchange_stays_dead(self):
+        # Review of #4188: the peers' table was only added to. After a
+        # second restore whose exchange leaves a peer out, its endpoint was
+        # revived from the first restore's row (here a worker destroyed
+        # since: the remap failed). Each exchange is the table alone.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.cycle(rebind=True)
+        self.assertEqual(self.do("Q"), "0 live=1,1,1,1,1,0 uaf=0")  # revived to the peer's new address
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        empty = os.path.join(self.tmp, "empty-%d" % self.w.pid)
+        open(empty, "w").close()
+        rep = self.ctl("remap " + empty)
+        self.assertTrue(rep.startswith("ok"), "an earlier exchange's peer was revived: " + rep)
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("Q"), "-25 live=1,1,0,1,0,0 uaf=0", "a peer outside this exchange came back")
+
+    def test_a_capture_of_half_a_ucx_is_refused_not_passed(self):
+        # Review of #4188: after a failed rebuild UCX stays "released", and
+        # quiesce and release answered as if there was nothing to do: a
+        # second capture of the process passed over half a UCX.
+        self.assert_poisoned_load("7", "live=1,1,0,0,0,0 uaf=0")
+        self.assertIn("the process must be replaced", self.ctl("quiesce"))
+        rep = self.ctl("release")  # refused (not quiesced), never "ok"
+        self.assertTrue(rep.startswith("err"), rep)
 
     def test_a_remap_on_half_a_ucx_never_tries_to_revive_an_endpoint(self):
         # CodeRabbit on #4188: the poisoned-load tests' only endpoint has no

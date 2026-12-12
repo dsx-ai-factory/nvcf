@@ -96,16 +96,28 @@ static dlsym_fn real_dlsym_fn;
 /* Device memory lists live, plus creates under way: one count, so one load
  * sees a create and the list it makes. See ucp_device_local_mem_list_create. */
 static int ucx_dev_live;
+/* Lists this process has made, ever (released ones included). */
+static int ucx_dev_made;
 
 /* UCX's GPU-device API (see ucp_device_local_mem_list_create): GPU kernels
  * hold NIC handles that no release can take back. 1 (reply set) while a
- * device memory list is live. */
+ * device memory list is live, or once the process has made one: after a
+ * rebuild every create fails (its parameters hold handles this library
+ * does not map), so a process that makes its lists again after a restore
+ * (as it made them before) would be restored "ok" and then break. It is
+ * not captured. */
 static int ucx_dev_refused(char *reply, size_t n)
 {
     int dl = __atomic_load_n(&ucx_dev_live, __ATOMIC_SEQ_CST);
-    if (dl <= 0) return 0;
-    snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
-             "handles that no release can take back", dl);
+    int made = __atomic_load_n(&ucx_dev_made, __ATOMIC_SEQ_CST);
+    if (dl <= 0 && !made) return 0;
+    if (dl > 0)
+        snprintf(reply, n, "err UCX's GPU-device API is in use (%d device memory list(s)): GPU kernels hold NIC "
+                 "handles that no release can take back", dl);
+    else
+        snprintf(reply, n, "err UCX's GPU-device API was used (%d device memory list(s) made, none live): a list "
+                 "made again after a restore could not be (its parameters hold UCX handles this library does not "
+                 "map)", made);
     return 1;
 }
 
@@ -1991,10 +2003,12 @@ static void do_release(char *reply, size_t n, const char *args)
     /* UCX's registrations of memory come first too; UCX drained at
      * "quiesce": its release cannot be refused. */
     char uq[320] = "";
-    if (nvsnap_ucx_release(uq, sizeof(uq)) < 0) {
-        /* Every refusal there comes before UCX destroys anything (its
-         * stand-in eventfds are made first): the lease stands. */
-        release_untouched = 1;
+    int ur = nvsnap_ucx_release(uq, sizeof(uq));
+    if (ur < 0) {
+        /* -1: refused before UCX destroyed anything (its stand-in eventfds
+         * are made first): the lease stands. -2: UCX is half released and
+         * broken for good: the lease ends, as after any change. */
+        release_untouched = ur == -1;
         snprintf(reply, n, "%s", uq);
         pthread_mutex_unlock(&mu);
         return;
@@ -2362,6 +2376,7 @@ static int read_fabmap(const char *path, char *reply, size_t n)
     size_t cap = 0;
     if (!fp) { snprintf(reply, n, "err read %.200s: %s", path, strerror(errno)); return -1; }
     n_fmap = 0;
+    nvsnap_ucx_rebind_begin();  /* this exchange's peers only */
     /* A line each: fabric handles here, UCX's addresses and keys (long)
      * to nvsnap_ucx.c; NCCL's verbs rows are libnvsnap_ibv's. */
     int bad = 0;
@@ -2373,13 +2388,15 @@ static int read_fabmap(const char *path, char *reply, size_t n)
                  hex_decode(b, m.cur.data, sizeof(m.cur.data)) == 0)
             PUSH(fmap, m);
     }
+    int rerr = ferror(fp) ? errno : 0;  /* getline stops on a read error as at the end: not a whole exchange */
     free(line);
     fclose(fp);
+    if (rerr) { snprintf(reply, n, "err read %.200s: %s", path, strerror(rerr)); return -1; }
     if (bad) { snprintf(reply, n, "err %.200s: a malformed UCX line", path); return -1; }
     /* Peers' UCX addresses and keys are in: endpoints to them work again.
-     * One that cannot fails the remap, with UCX work still held. */
+     * One that cannot fails the remap, with UCX work still held. UCX work
+     * runs again only once every remap step has succeeded (do_remap). */
     if (nvsnap_ucx_revive(reply, n) < 0) return -1;
-    nvsnap_ucx_open();
     return 0;
 }
 
@@ -2548,6 +2565,11 @@ static void do_remap(char *reply, size_t n, const char *fabmap_path)
              hb >> 20, tpr, tpf, tl, tr, tm, tmc);
     if (ibv_devices() > 0 && ibv.connect(fabmap_path, rep, sizeof(rep)) < 0)
         snprintf(reply, n, "%.*s", (int)n - 1, rep);
+    /* UCX's endpoints were revived from the map (read_fabmap); its work
+     * runs again only now, with the GPU memory, host registrations,
+     * imports and NCCL's connections back. On any failure it stays held,
+     * as the rest of the process, and the remap reports it. */
+    else if (fabmap_path) nvsnap_ucx_open();
 out:
     stage_put();
     pop_ctx(dev);
@@ -3874,6 +3896,7 @@ static void ucx_dev_record(void *h, void (*rel)(void *))
         if (ucx_dev_tab[i].h == h) DEL(ucx_dev_tab, i), i--, stale++;
     PUSH(ucx_dev_tab, ((struct ucx_dev_list){ h, rel }));
     pthread_mutex_unlock(&ucx_dev_mu);
+    __atomic_add_fetch(&ucx_dev_made, 1, __ATOMIC_SEQ_CST);
     if (stale) {
         __atomic_sub_fetch(&ucx_dev_live, stale, __ATOMIC_SEQ_CST);
         logf_("UCX device memory list %p made again: %d earlier list(s) there were released unseen", h, stale);

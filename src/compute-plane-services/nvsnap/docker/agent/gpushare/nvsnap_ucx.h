@@ -23,7 +23,9 @@ NVSNAP_UCX_HIDDEN int nvsnap_ucx_quiesce(char *reply, size_t n, int ms);
 /* Let held UCX work run when no release followed (or no rebind will). */
 NVSNAP_UCX_HIDDEN void nvsnap_ucx_open(void);
 /* "release": destroy every UCX object. 0 with "ok ..." (or nothing to do,
- * reply untouched), -1 with "err ...". */
+ * reply untouched), -1 with "err ..." before anything was destroyed, or
+ * -2 with "err ..." when UCX was left half released (broken for good: the
+ * process must be replaced). */
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_release(char *reply, size_t n);
 /* Make UCX again after a release: 0 or -1, as above. On -1 new UCX work
  * keeps waiting. hold: new UCX work waits on until nvsnap_ucx_open
@@ -36,6 +38,8 @@ NVSNAP_UCX_HIDDEN int nvsnap_ucx_map(FILE *f);
 /* "remap": install one exchange line if it is UCX's (1; -1 malformed; 0
  * not UCX's). A stale address passed to ucp_ep_create, or rkey to
  * ucp_ep_rkey_unpack, is then replaced by the peer's current one. */
+/* Before an exchange's lines: forget the rows of any earlier one. */
+NVSNAP_UCX_HIDDEN void nvsnap_ucx_rebind_begin(void);
 NVSNAP_UCX_HIDDEN int nvsnap_ucx_rebind_line(const char *line);
 /* After peers' maps are in: make dead endpoints again to their peers' new
  * addresses, and their rkeys, under the values the app holds. -1 with
