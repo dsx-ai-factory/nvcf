@@ -255,8 +255,11 @@ struct ibv_context *ibv_open_device(struct ibv_device *d)
 }
 /* As the kernel: what is left of the device's objects goes with it. The
  * context is not freed: a queue pair left over may still point at it. */
+static int close_fail;
+void fake_close_fail(int on) { close_fail = on; }  /* the next close fails, the device stays open */
 int ibv_close_device(struct ibv_context *c)
 {
+    if (close_fail) { close_fail = 0; return EBUSY; }
     for (int i = 0; i < n_qps; i++) if (qps[i]->q.context == c) qps[i]->live = 0;
     for (int i = 0; i < n_mrs; i++) if (mrs[i]->m.context == c) mrs[i]->live = 0;
     close(c->cmd_fd); close(c->async_fd); open_ctxs--;
@@ -545,6 +548,7 @@ int main(int argc, char **argv)
 # verbs; each prints key=value words (see the test_ methods below).
 PROBE = r"""
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <malloc.h>
 #include <poll.h>
 #include <pthread.h>
@@ -907,10 +911,30 @@ static void *reader(void *a)
     return NULL;
 }
 
+/* libnvsnap_gpushare's hook, as the probe's own: which verbs files it
+ * holds a reference to now. */
+static int kept_fd[64];
+__attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int open)
+{
+    if (fd >= 0 && fd < 64) kept_fd[fd] = open;
+}
+
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "";
     pthread_t t, t2;
+    if (!strcmp(c, "closefail")) {
+        /* Review of #4181: a close that fails leaves the device's files
+         * open, so their references are kept (handed over again). */
+        up(0);
+        int cmd = ((struct vctx *)ctx)->real->cmd_fd, as = ((struct vctx *)ctx)->real->async_fd;
+        int opened = kept_fd[cmd] && kept_fd[as];
+        ((void (*)(int))dlsym(real_lib, "fake_close_fail"))(1);
+        int r = ibv_close_device(ctx);
+        printf("opened=%d close=%d kept_after=%d still_open=%d\n", opened, r, kept_fd[cmd] && kept_fd[as],
+               fcntl(cmd, F_GETFD) >= 0 && fcntl(as, F_GETFD) >= 0);
+        return 0;
+    }
     if (!strcmp(c, "maprace")) {
         pthread_create(&t, NULL, reader, NULL);
         for (int it = 0; it < 4000; it++) {
@@ -2066,6 +2090,14 @@ class Ibv(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_close_that_fails_keeps_the_references_of_the_open_files(self):
+        # Review of #4181 (P3): the verbs files stay open when the close
+        # fails, so libnvsnap_gpushare keeps its references to them.
+        out = self.probe("closefail")
+        self.assertEqual((out["opened"], out["close"]), ("1", str(errno.EBUSY)), self.probe_stdout)
+        self.assertEqual(out["still_open"], "1", self.probe_stdout)
+        self.assertEqual(out["kept_after"], "1", self.probe_stdout)
 
     def test_restore_on_another_nic(self):
         # The fake verbs, whatever NVSNAP_IBV_REAL_LIB the caller has.

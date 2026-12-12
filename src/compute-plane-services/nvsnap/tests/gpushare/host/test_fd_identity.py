@@ -79,10 +79,18 @@ STUB = "#define _GNU_SOURCE\n" + GS_STUB.replace(REFUSED_EXPORT, MEMFD_EXPORT.re
 
 PROBE = r"""
 #define _GNU_SOURCE
+#include <stdlib.h>
+#include <unistd.h>
+/* A keeper slow to answer "drop" (after it closed its references). */
+#define GPUSHARE_KEEPER_DROP_HOOK() do { if (getenv("SLOW_DROP")) sleep(3); } while (0)
+/* A keeper that has its own table and its sockets checked, then is 3 s
+ * late to tell its creator. */
+#define GPUSHARE_KEEPER_STARTED_HOOK() do { if (getenv("LATE_KEEPER")) sleep(3); } while (0)
 #include "gpushare.c"
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 #ifndef GPUSHARE_KEEPER_THREAD
@@ -221,6 +229,23 @@ static void void_now(char *rep, size_t n)
 }
 static void sp(char *s) { for (; *s; s++) if (*s == ' ') *s = '_'; }
 
+/* The keeper's state by name ("?" in a build before the states). */
+static const char *kst(void)
+{
+#ifdef NO_KSTATE
+    return "?";
+#else
+    return kstate_name[kget()];
+#endif
+}
+/* "void 0" unfrozen with nothing released: the tool's probe. */
+static void probe_void(char *rep, size_t n)
+{
+    __atomic_store_n(&void_armed, 0, __ATOMIC_SEQ_CST);
+    request(getpid(), "void 0", -1, rep, n, NULL);
+    sp(rep);
+}
+
 /* SigBlk of a thread that blocks every signal it can. */
 static char full_blk[64];
 static void *block_all(void *a)
@@ -238,6 +263,16 @@ static void *block_all(void *a)
 static volatile int usr1_tid;
 static void on_usr1(int s) { (void)s; usr1_tid = gettid(); }
 static void *sleeper(void *a) { for (;;) pause(); return a; }
+#ifndef NO_KSTATE
+static void *hold_klmu(void *a)
+{
+    pthread_mutex_lock(&klmu);
+    __atomic_store_n((int *)a, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n((int *)a, __ATOMIC_SEQ_CST) == 1) usleep(1000);
+    pthread_mutex_unlock(&klmu);
+    return NULL;
+}
+#endif
 #ifdef GPUSHARE_FD_KEEPER
 static void *hold_kmu(void *a) { pthread_mutex_lock(&kmu); __atomic_store_n((int *)a, 1, __ATOMIC_SEQ_CST); pause(); return NULL; }
 #endif
@@ -397,6 +432,234 @@ int main(int argc, char **argv)
                on_keeper);
         return 0;
     }
+    if (!strcmp(c, "slowkeeper")) {
+        /* The keeper is slow to start (LD_PRELOAD delays its prctl 3 s):
+         * given up after 2 s, the export falls back to a dup. The numbers
+         * of H's and C's ends are then the app's; the late keeper must
+         * write nothing to them and keep no copy of the app's files. */
+        double t0 = secs();
+        int a = exp_fd(7);
+        double t1 = secs();
+        if (a < 0) return 3;
+        set_last_id(101);
+        int s1[2], s2[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, s1) || socketpair(AF_UNIX, SOCK_STREAM, 0, s2)) return 3;
+        printf("export_secs=%.1f kstate=%s shim_dup=%d\n", t1 - t0, kst(), shim_dup(a) >= 0);
+        sleep(3);
+        int stray = 0, fds[4] = { s1[0], s1[1], s2[0], s2[1] };
+        for (int i = 0; i < 4; i++) {
+            char b[64];
+            stray += recv(fds[i], b, sizeof(b), MSG_DONTWAIT) > 0;
+        }
+        close(s1[1]); close(s2[1]);
+        struct pollfd p[2] = { { s1[0], POLLIN, 0 }, { s2[0], POLLIN, 0 } };
+        poll(p, 2, 500);
+        request(getpid(), "whose", a, rep, sizeof(rep), NULL); sp(rep);
+        probe_void(r2, sizeof(r2));
+        printf("stray_writes=%d keepers=%d eof=%d whose=%s probe=%s\n", stray, threads_named(GPUSHARE_KEEPER_THREAD),
+               (p[0].revents & (POLLHUP | POLLIN)) && (p[1].revents & (POLLHUP | POLLIN)), rep, r2);
+        void_now(rep, sizeof(rep)); sp(rep);
+        printf("void=%s after=%s\n", rep, kst());
+        return 0;
+    }
+    if (!strcmp(c, "latekeeper")) {
+        /* The keeper is ready only after its creator gave up (2 s): it must
+         * exit, not serve sockets whose other ends are closed, and the
+         * fallback (down) must stay as it is. */
+        double t0 = secs();
+        int a = exp_fd(7);
+        double t1 = secs();
+        if (a < 0) return 3;
+        set_last_id(101);
+        printf("export_secs=%.1f kstate=%s\n", t1 - t0, kst());
+        sleep(3);
+        request(getpid(), "whose", a, rep, sizeof(rep), NULL); sp(rep);
+        printf("later=%s keepers=%d whose=%s\n", kst(), threads_named(GPUSHARE_KEEPER_THREAD), rep);
+        return 0;
+    }
+    if (!strcmp(c, "nothread")) {
+        /* pthread_create fails for the keeper (no thread may be made). */
+        struct rlimit old, none = { 0, 0 };
+        getrlimit(RLIMIT_NPROC, &old);
+        none.rlim_max = old.rlim_max;
+        if (setrlimit(RLIMIT_NPROC, &none)) return 3;
+        int a = exp_fd(7);
+        setrlimit(RLIMIT_NPROC, &old);
+        if (a < 0) return 3;
+        set_last_id(101);
+        request(getpid(), "whose", a, rep, sizeof(rep), NULL); sp(rep);
+        probe_void(r2, sizeof(r2));
+        printf("kstate=%s shim_dup=%d keepers=%d whose=%s probe=%s\n", kst(), shim_dup(a) >= 0,
+               threads_named(GPUSHARE_KEEPER_THREAD), rep, r2);
+        void_now(rep, sizeof(rep)); sp(rep);
+        printf("void=%s after=%s\n", rep, kst());
+        return 0;
+    }
+    if (!strcmp(c, "nodup")) {
+        /* No keeper here, and the dup that stands in for its reference
+         * fails (no fd number left): the app's copy cannot be told. */
+        struct rlimit old, none = { 0, 0 }, few;
+        getrlimit(RLIMIT_NPROC, &old);
+        none.rlim_max = old.rlim_max;
+        getrlimit(RLIMIT_NOFILE, &few);
+        struct rlimit fold = few;
+        int lo = dup(0);  /* the lowest free number: the export takes it, the dup finds none */
+        if (lo < 0) return 3;
+        close(lo);
+        few.rlim_cur = (rlim_t)lo + 1;
+        if (setrlimit(RLIMIT_NPROC, &none) || setrlimit(RLIMIT_NOFILE, &few)) return 3;
+        int a = exp_fd(7);
+        setrlimit(RLIMIT_NOFILE, &fold);
+        setrlimit(RLIMIT_NPROC, &old);
+        probe_void(rep, sizeof(rep));
+        request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("a=%d n_exps=%d kstate=%s probe=%s quiesce=%s\n", a, n_exps, kst(), rep, r2);
+        return 0;
+    }
+    if (!strcmp(c, "closekc") || !strcmp(c, "closekh")) {
+        /* The app closes a number it does not own (C's or H's end), as a
+         * close_range sweep would: the keeper is lost. */
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        set_last_id(101);
+        printf("before=%s\n", kst());
+        close(c[6] == 'c' ? kc_s : kh_s);
+        usleep(300000);
+        int before = n_exps, b = exp_fd(8);
+        probe_void(rep, sizeof(rep));
+        request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("keepers=%d kstate=%s second_kept=%d second_dup=%d probe=%s quiesce=%s\n",
+               threads_named(GPUSHARE_KEEPER_THREAD), kst(), n_exps - before, b >= 0 && shim_dup(b) >= 0, rep, r2);
+        return 0;
+    }
+    if (!strcmp(c, "notkeeper")) {
+        /* The keeper's tid now names another thread (start time differs):
+         * not the keeper; nothing is released. */
+        if (exp_fd(7) < 0) return 3;
+        set_last_id(101);
+#ifndef NO_KSTATE
+        keep_st++;
+#endif
+        probe_void(rep, sizeof(rep));
+        printf("kstate=%s probe=%s\n", kst(), rep);
+        return 0;
+    }
+    if (!strcmp(c, "slowdrop")) {
+        /* The keeper takes 3 s to answer "drop": "void" fails, and the
+         * keeper is not relied on again. */
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        set_last_id(101);
+        printf("before=%s\n", kst());
+        void_now(rep, sizeof(rep)); sp(rep);
+        sleep(2);
+        probe_void(r2, sizeof(r2));
+        printf("void=%s kstate=%s probe=%s\n", rep, kst(), r2);
+        return 0;
+    }
+    if (!strcmp(c, "states")) {
+        /* none -> up at the first export; up -> none at "void"; a fork
+         * child of a broken keeper starts over (none, then up). */
+        printf("start=%s\n", kst());
+        if (exp_fd(7) < 0) return 3;
+        set_last_id(101);
+        printf("export=%s\n", kst());
+        probe_void(rep, sizeof(rep));
+        printf("probe=%s\n", rep);
+        void_now(rep, sizeof(rep)); sp(rep);
+        printf("void=%s after_void=%s\n", rep, kst());
+        if (exp_fd(8) < 0) return 3;
+        printf("again=%s\n", kst());
+        close(kc_s);
+        usleep(300000);
+        printf("lost=%s\n", kst());
+        int p[2];
+        if (pipe(p)) return 3;
+        pid_t k = fork();
+        if (!k) {
+            char o[128];
+            const char *s0 = kst();
+            int e = exp_fd(9);
+            snprintf(o, sizeof(o), "child=%s child_export=%s", s0, e >= 0 ? kst() : "failed");
+            if (write(p[1], o, strlen(o) + 1) < 0) _exit(4);
+            _exit(0);
+        }
+        close(p[1]);
+        waitpid(k, NULL, 0);
+        char o[128] = "";
+        if (read(p[0], o, sizeof(o) - 1) < 0) return 4;
+        printf("%s parent=%s\n", o, kst());
+        return 0;
+    }
+    if (!strcmp(c, "hungkeeper")) {
+        /* The keeper hangs (here: on klmu, which another thread holds) in
+         * the middle of a handoff: the export is not its reference, and the
+         * keeper is not relied on again. */
+        if (exp_fd(7) < 0) return 3;
+        set_last_id(101);
+        int before = n_exps, held = 0;
+#ifndef NO_KSTATE
+        pthread_t t;
+        pthread_create(&t, NULL, hold_klmu, &held);
+        while (!__atomic_load_n(&held, __ATOMIC_SEQ_CST)) usleep(1000);
+#endif
+        double t0 = secs();
+        int b = exp_fd(8);
+        double t1 = secs();
+#ifndef NO_KSTATE
+        __atomic_store_n(&held, 2, __ATOMIC_SEQ_CST);
+        pthread_join(t, NULL);
+#endif
+        probe_void(rep, sizeof(rep));
+        printf("export_secs=%.1f kstate=%s second_kept=%d second_dup=%d probe=%s\n", t1 - t0, kst(),
+               n_exps - before, b >= 0 && shim_dup(b) >= 0, rep);
+        return 0;
+    }
+    if (!strcmp(c, "stuckkeeper")) {
+        /* The keeper thread alone is stopped (a child ptrace-stops it), so
+         * it is the thread it was and its sockets are ours, but it does not
+         * answer: the ping's 500 ms bound refuses. */
+        if (exp_fd(7) < 0) return 3;
+        set_last_id(101);
+        int kt = keeper_tid(), p[2], q[2];
+        if (!kt || pipe(p) || pipe(q)) return 3;
+        prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+        pid_t k = fork();
+        if (!k) {
+            int st;
+            char b = 1;
+            if (ptrace(PTRACE_SEIZE, kt, 0, 0) || ptrace(PTRACE_INTERRUPT, kt, 0, 0)) _exit(3);
+            waitpid(kt, &st, __WALL);
+            if (write(p[1], &b, 1) != 1 || read(q[0], &b, 1) != 1) _exit(4);
+            ptrace(PTRACE_DETACH, kt, 0, 0);
+            _exit(0);
+        }
+        char b;
+        if (read(p[0], &b, 1) != 1) return 4;
+        double t0 = secs();
+        probe_void(rep, sizeof(rep));
+        double t1 = secs();
+        if (write(q[1], &b, 1) != 1) return 4;
+        waitpid(k, NULL, 0);
+        printf("kstate=%s probe=%s probe_secs=%.1f\n", kst(), rep, t1 - t0);
+        return 0;
+    }
+    if (!strcmp(c, "errseq")) {
+        /* A handoff that came without its fd: answered "<seq> err" at
+         * once, not after the 2 s wait for a reply with the seq. */
+        if (exp_fd(7) < 0) return 3;
+        char q[32], r[48] = "";
+        pthread_mutex_lock(&kmu);
+        unsigned seq = ++keep_seq;
+        snprintf(q, sizeof(q), "ke %u", seq);
+        double t0 = secs();
+        int k = keep_req(q, -1, seq, r, sizeof(r));
+        double t1 = secs();
+        pthread_mutex_unlock(&kmu);
+        sp(r);
+        printf("req=%d reply=%s secs=%.2f want=%u_err\n", k, r, t1 - t0, seq);
+        return 0;
+    }
     if (!strcmp(c, "midhandoff")) {
         if (exp_fd(7) < 0) return 3;
 #ifdef GPUSHARE_FD_KEEPER
@@ -447,6 +710,8 @@ def serve():
         extra = ""
         if verb == "void" and "novoid" in opts:  # a library without "void"
             rep = "err unknown command"
+        elif verb == "void" and "brokenkeeper" in opts:  # its keeper cannot be relied on
+            rep = "err keeper broken (see the log): the app's copies of its exports cannot be told"
         elif verb == "void":
             frozen = state() == "t"
             extra = " frozen=%d" % frozen
@@ -475,6 +740,29 @@ while True:
     time.sleep(0.05)
 """
 
+# LD_PRELOAD for the probe: the keeper thread is 3 s slow to start (its
+# prctl naming it), as one blocked on the loader lock or starved would be.
+SLOW_PRCTL = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/prctl.h>
+int prctl(int op, ...)
+{
+    va_list ap;
+    va_start(ap, op);
+    unsigned long a = va_arg(ap, unsigned long), b = va_arg(ap, unsigned long), c = va_arg(ap, unsigned long),
+                  d = va_arg(ap, unsigned long);
+    va_end(ap);
+    static int (*real)(int, ...);
+    if (!real) real = (int (*)(int, ...))dlsym(RTLD_NEXT, "prctl");
+    if (op == PR_SET_NAME && a && !strcmp((const char *)a, "nvsnap-gs-keep")) sleep(3);
+    return real(op, a, b, c, d);
+}
+"""
+
 LOCK_OK = "    state = LOCKED;\n    return 0;\n}"
 assert TOOL_STUB.count(LOCK_OK) == 1
 LOCK_STUB = TOOL_STUB.replace(LOCK_OK, "    if (getenv(\"STUB_LOCK_FAIL\")) return 1;\n" + LOCK_OK)
@@ -493,7 +781,7 @@ class FdIdentity(unittest.TestCase):
             pass
         cls.tmp = tempfile.mkdtemp()
         t = cls.tmp
-        for name, text in (("stub.c", STUB), ("probe.c", PROBE), ("tstub.c", LOCK_STUB)):
+        for name, text in (("stub.c", STUB), ("probe.c", PROBE), ("tstub.c", LOCK_STUB), ("slow.c", SLOW_PRCTL)):
             with open(os.path.join(t, name), "w") as f:
                 f.write(text)
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libcuda.so.1"), os.path.join(t, "stub.c")],
@@ -501,6 +789,8 @@ class FdIdentity(unittest.TestCase):
         subprocess.run(["gcc", "-O2", "-rdynamic", "-I", SRC, "-I", CUDA_INC, "-o", os.path.join(t, "probe"),
                         os.path.join(t, "probe.c"), os.path.join(t, "libcuda.so.1"), "-Wl,-rpath," + t, "-ldl",
                         "-lpthread"], check=True)
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "libslow.so"), os.path.join(t, "slow.c"),
+                        "-ldl"], check=True)
         os.mkdir(os.path.join(t, "tool"))
         subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(t, "tool", "libcuda.so.1"),
                         os.path.join(t, "tstub.c")], check=True)
@@ -512,8 +802,9 @@ class FdIdentity(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def probe(self, case):
-        p = subprocess.run([os.path.join(self.tmp, "probe"), case], capture_output=True, text=True, timeout=60)
+    def probe(self, case, **env):
+        p = subprocess.run([os.path.join(self.tmp, "probe"), case], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, **env))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         out = dict(kv.split("=", 1) for kv in p.stdout.split() if "=" in kv)
         out["stderr"] = p.stderr
@@ -577,6 +868,108 @@ class FdIdentity(unittest.TestCase):
         self.assertEqual(out["landed"], "20", out)
         self.assertEqual(out["on_keeper"], "0", out)
 
+    # The keeper's states (none, up, down, broken): review of #4181.
+
+    def test_keeper_slow_to_start_falls_back_and_never_writes_to_the_apps_numbers(self):
+        out = self.probe("slowkeeper", LD_PRELOAD=os.path.join(self.tmp, "libslow.so"))
+        self.assertLess(float(out["export_secs"]), 2.8, out)
+        self.assertEqual(out["kstate"], "down", out)
+        self.assertEqual(out["shim_dup"], "1", "no dup stands in for the keeper's reference: %s" % out)
+        self.assertEqual(out["stray_writes"], "0", "the late keeper wrote to the app's sockets: %s" % out)
+        self.assertEqual(out["keepers"], "0", "the late keeper stayed: %s" % out)
+        self.assertEqual(out["eof"], "1", "the late keeper kept copies of the app's sockets: %s" % out)
+        self.assertEqual(out["whose"], "ok_101", out)
+        self.assertEqual(out["probe"], "ok_not_released", out)
+        self.assertTrue(out["void"].startswith("ok"), out)
+        self.assertEqual(out["after"], "none", out)
+
+    def test_keeper_ready_after_its_creator_gave_up_exits_and_changes_nothing(self):
+        out = self.probe("latekeeper", LATE_KEEPER="1")
+        self.assertLess(float(out["export_secs"]), 2.8, out)
+        self.assertEqual(out["kstate"], "down", out)
+        self.assertEqual(out["later"], "down", out)
+        self.assertEqual(out["keepers"], "0", out)
+        self.assertEqual(out["whose"], "ok_101", out)
+
+    def test_no_keeper_thread_falls_back_to_a_dup(self):
+        out = self.probe("nothread")
+        self.assertEqual(out["kstate"], "down", out)
+        self.assertEqual(out["shim_dup"], "1", out)
+        self.assertEqual(out["keepers"], "0", out)
+        self.assertEqual(out["whose"], "ok_101", out)
+        self.assertEqual(out["probe"], "ok_not_released", out)
+        self.assertTrue(out["void"].startswith("ok"), out)
+        self.assertEqual(out["after"], "none", out)
+
+    def test_no_keeper_and_no_dup_is_broken_and_refuses(self):
+        out = self.probe("nodup")
+        self.assertNotEqual(out["a"], "-1", "the export itself failed: %s" % out)
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertTrue(out["probe"].startswith("err_keeper_broken"), out)
+        self.assertTrue(out["quiesce"].startswith("err_keeper_broken"), out)
+
+    def lost_keeper(self, case):
+        out = self.probe(case)
+        self.assertEqual(out["before"], "up", out)
+        self.assertEqual(out["keepers"], "0", out)
+        self.assertEqual(out["kstate"], "broken", out)
+        # No reference and no dup for a later export: never relied on.
+        self.assertEqual(out["second_kept"], "0", out)
+        self.assertEqual(out["second_dup"], "0", out)
+        self.assertTrue(out["probe"].startswith("err_keeper"), out)
+        self.assertTrue(out["quiesce"].startswith("err_keeper"), out)
+
+    def test_keeper_that_lost_c_is_broken_and_refuses(self):
+        self.lost_keeper("closekc")
+
+    def test_keeper_that_lost_h_is_broken_and_refuses(self):
+        self.lost_keeper("closekh")
+
+    def test_keeper_tid_with_another_start_time_is_not_the_keeper(self):
+        out = self.probe("notkeeper")
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertTrue(out["probe"].startswith("err_keeper_unhealthy_(the_keeper_thread_is_gone)"), out)
+
+    def test_keeper_slow_to_drop_fails_void_and_stays_broken(self):
+        out = self.probe("slowdrop", SLOW_DROP="1")
+        self.assertEqual(out["before"], "up", out)
+        self.assertTrue(out["void"].startswith("err_keeper"), out)
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertTrue(out["probe"].startswith("err_keeper_broken"), out)
+
+    def test_keeper_state_transitions(self):
+        out = self.probe("states")
+        self.assertEqual(out["start"], "none", out)
+        self.assertEqual(out["export"], "up", out)
+        self.assertEqual(out["probe"], "ok_not_released", out)
+        self.assertTrue(out["void"].startswith("ok"), out)
+        self.assertEqual(out["after_void"], "none", out)
+        self.assertEqual(out["again"], "up", out)
+        self.assertEqual(out["lost"], "broken", out)
+        self.assertEqual(out["child"], "none", out)
+        self.assertEqual(out["child_export"], "up", out)
+        self.assertEqual(out["parent"], "broken", out)
+
+    def test_keeper_hung_in_a_handoff_is_broken_and_refuses(self):
+        out = self.probe("hungkeeper")
+        self.assertLess(float(out["export_secs"]), 3.0, out)
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertEqual(out["second_kept"], "0", out)
+        self.assertEqual(out["second_dup"], "0", out)
+        self.assertTrue(out["probe"].startswith("err_keeper_broken"), out)
+
+    def test_keeper_that_does_not_answer_a_ping_is_broken(self):
+        out = self.probe("stuckkeeper")
+        self.assertTrue(out["probe"].startswith("err_keeper_unhealthy_(no_pong_within_500_ms)"), out)
+        self.assertLess(float(out["probe_secs"]), 1.5, out)
+        self.assertEqual(out["kstate"], "broken", out)
+
+    def test_handoff_without_its_fd_fails_at_once(self):
+        out = self.probe("errseq")
+        self.assertEqual(out["req"], "0", out)
+        self.assertEqual(out["reply"], out["want"], out)
+        self.assertLess(float(out["secs"]), 0.5, out)
+
     def test_handoff_stopped_half_way_does_not_hold_void(self):
         out = self.probe("midhandoff")
         self.assertEqual(out["void_ok"], "1", out)
@@ -639,8 +1032,11 @@ class FdIdentity(unittest.TestCase):
         voids = self.after_release(cmds)
         self.assertEqual(voids, [voids[0]], cmds)
         self.assertTrue(voids[0].endswith("frozen=1"), cmds)
-        # Before the release: the probe that the library knows "void".
+        # Before the release: the probe that the library knows "void", and
+        # before the memory guard's "plan" (the probe comes first).
         self.assertIn("void 0 frozen=0", cmds[:cmds.index(voids[0])], cmds)
+        self.assertIn("plan", cmds, cmds)
+        self.assertLess(cmds.index("void 0 frozen=0"), cmds.index("plan"), cmds)
 
     def test_t10_lock_failure_after_release_voids_frozen_before_the_undo(self):
         pid, log = self.rank()
@@ -677,6 +1073,21 @@ class FdIdentity(unittest.TestCase):
         self.assertFalse([c for c in cmds if c.startswith("release")], cmds)
         self.assertTrue([c for c in cmds if c.startswith("resume")], cmds)
         self.assertNotIn("suspended; holder pid=", out)
+        self.assertNotIn("suspend failed and so did the rollback", out)
+
+    def test_t10_unfit_keeper_is_refused_before_the_guard_vote_and_release(self):
+        # Review of #4181: "void 0" asks the shim whether its keeper is fit;
+        # any answer but "ok not released" refuses while quiesced, before
+        # the memory guard and the vote, and nothing is released.
+        pid, log = self.rank("brokenkeeper")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn("refused: pid=%d's \"void\" probe: err keeper broken" % pid, out)
+        cmds = self.cmds(log)
+        # The guard asks each pid for its "plan": never, once refused.
+        self.assertFalse([c for c in cmds if c.startswith("plan") or c.startswith("release")], cmds)
+        self.assertTrue([c for c in cmds if c.startswith("resume")], cmds)
         self.assertNotIn("suspend failed and so did the rollback", out)
 
     def test_t10_freeze_failure_there_is_a_failed_rollback(self):

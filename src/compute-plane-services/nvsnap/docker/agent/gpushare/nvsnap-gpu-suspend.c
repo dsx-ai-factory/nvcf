@@ -1390,21 +1390,27 @@ static int void_pid(int pid, const struct frozen *f)
     return r == 0 || r == 1 ? 0 : -1;
 }
 
-/* Quiesced, before the vote and any "release": every pid's library must
- * know "void", or the app's copies of its exported fds could not be made
- * safe after the release. Unarmed (nothing released since the last
- * "void"), the shim answers "ok not released" and changes nothing. -1 if
- * a library answers "unknown command" (printed: refused). */
+/* Quiesced, before the memory guard, the vote and any "release": every
+ * pid's library must know "void" and its keeper must be fit (the shim
+ * checks it: none needed, none possible here, or up and answering), or
+ * the app's copies of its exported fds could not be made safe after the
+ * release. Unarmed (nothing released since the last "void"), the shim
+ * answers "ok not released" and changes nothing. -1 on any other answer
+ * (printed: refused, so the caller falls back to the cache directory). */
 static int void_probe(const int *pids, int n)
 {
     for (int i = 0; i < n; i++) {
         char rep[GPUSHARE_REPLY_MAX] = "";
-        if (ctl_rep(pids[i], "void 0", rep, sizeof(rep), 1) == -3) {
+        int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 1);
+        if (c > 0 || (c == 0 && !strcmp(rep, "ok not released"))) continue;  /* no library, or fit */
+        if (c == -3)
             printf("refused: pid=%d's libnvsnap_gpushare does not know \"void\", so the app's copies of its "
                    "exported fds cannot be made safe for a checkpoint; resumed, not captured (replace the pod to "
                    "load the current library)\n", pids[i]);
-            return -1;
-        }
+        else
+            printf("refused: pid=%d's \"void\" probe: %s; the app's copies of its exported fds could not be made "
+                   "safe after a release; resumed, not captured\n", pids[i], rep[0] ? rep : "no answer");
+        return -1;
     }
     return 0;
 }
@@ -2197,8 +2203,9 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
          * votes "busy", so no "go" counts this node, then gives up: the
          * driver aborts the other nodes (a member that fails ends the
          * session). */
-        int plan = r >= 0 ? plan_guard(pids, n) : 0;
-        if (r > 0 && plan == 0 && void_probe(pids, n) < 0) plan = -1;
+        /* The "void" probe first: a library that could not void after a
+         * release refuses before the guard measures or this node votes. */
+        int plan = r > 0 && void_probe(pids, n) < 0 ? -1 : r >= 0 ? plan_guard(pids, n) : 0;
         if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
         if (plan == -1) {
             if (fabric_dir) {

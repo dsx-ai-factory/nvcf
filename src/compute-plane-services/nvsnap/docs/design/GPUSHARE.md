@@ -683,12 +683,25 @@ rollback.
   `release` or lock is voided the same way before its rollback (a pid that
   cannot be frozen is asked unfrozen, which does only if its own release
   failed), and the tool refuses to checkpoint a process that still has a
-  keeper thread. Quiesced, before the vote and any `release`, the tool
-  sends each pid an unfrozen `void 0`, which changes nothing with no
-  release pending. A library that answers "unknown command" cannot make
-  the copies safe: the tool refuses (`refused: ... does not know "void"`)
-  and resumes the workload, so the capture fails and falls back. Fds
-  received from another process and kept are not covered.
+  keeper thread. Quiesced, before the memory guard, the vote and any
+  `release`, the tool sends each pid an unfrozen `void 0`, which changes
+  nothing with no release pending. Any answer but `ok not released` means
+  the copies cannot be made safe: the tool refuses (a library that answers
+  "unknown command": `refused: ... does not know "void"`) and resumes the
+  workload, so the capture fails and falls back. Fds received from another
+  process and kept are not covered.
+- The keeper's state, logged at each change: `none` (none yet, or `void`
+  dropped it), `up`, `down` or `broken`. Any failure to start it (no
+  thread, no `close_range` or `unshare`, or no answer within 2 s) is
+  `down`: exports are kept as dups in the app's table, as before the
+  keeper. A keeper that started late finds its start given up, or sockets
+  that are not the ones made (checked by inode), and exits writing
+  nothing. `broken`: the keeper died, lost a socket, failed a handoff or a
+  `drop`, its thread id has another start time, it does not answer a
+  ping within 500 ms, or a `down` dup failed. `quiesce` and `void` check
+  the keeper first and refuse while it is `broken` (`err keeper ...`), so
+  nothing is released; it stays `broken` until the process restarts (a
+  fork child starts at `none`).
 - IMEX and fabric handles. Fabric handles need the process's driver clients
   subscribed to an IMEX channel; a driver restore drops the subscription and
   libcuda does not renew it, so fabric create, import and multicast fail with

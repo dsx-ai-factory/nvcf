@@ -446,8 +446,12 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
     pthread_mutex_lock(&omu);
     drop((void **)ctxs, &n_ctxs, c);
     pthread_mutex_unlock(&omu);
+    /* Before the close: after it, another thread's context may get the
+     * same numbers. A close that fails leaves the files open: handed over
+     * again, so the keeper's references and the open files stay in step. */
     keep_files(c->real, 0);
     int r = c->real ? R.close_device(c->real) : 0;
+    if (r && c->real) keep_files(c->real, 1);
     leave();
     if (c->wake >= 0) close(c->wake);
     free(c->gids); free(c->ports); free(c);

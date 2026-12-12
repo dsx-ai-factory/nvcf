@@ -153,6 +153,8 @@ def serve():
         elif cmd == "open":
             rep = "ok opened" if held else "ok not held"
             held = False
+        elif cmd == "void 0":
+            rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
         elif verb in ("release", "load", "fabmap", "remap", "void"):
             if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
                 with open(sys.argv[1] + ".freed", "w") as f:

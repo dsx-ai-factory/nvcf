@@ -147,6 +147,8 @@ while True:
         rep = "ok quiesced" if idle else "err busy (GPU work did not drain)"
     elif cmd.startswith("resume"):
         rep = "ok resumed"
+    elif cmd == "void 0":
+        rep = "ok not released"  # the shim's probe answer: unarmed, keeper fit
     elif cmd.split(" ")[0] in ("release", "load", "remap", "void"):
         rep = "ok"
     else:
