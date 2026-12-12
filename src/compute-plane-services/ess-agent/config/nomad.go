@@ -29,7 +29,7 @@ type NomadConfig struct {
 	// AuthUsername and AuthPassword are the HTTP Basic Auth username and
 	// password to use when authenticating with the Nomad API.
 	AuthUsername *string `mapstructure:"auth_username"`
-	AuthPassword *string `mapstructure:"auth_password"`
+	AuthPassword *string `mapstructure:"auth_password" json:"-"`
 
 	// Transport configures the low-level network connection details.
 	Transport *TransportConfig `mapstructure:"transport"`
@@ -190,7 +190,7 @@ func (n *NomadConfig) GoString() string {
 		n.SSL,
 		StringGoString(n.Token),
 		StringGoString(n.AuthUsername),
-		StringGoString(n.AuthPassword),
+		String("[REDACTED]"),
 		n.Transport,
 		n.Retry,
 	)
