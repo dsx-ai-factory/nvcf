@@ -18,19 +18,32 @@ limitations under the License.
 package clusterdump
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // RenderDirectory writes the deep dump as a directory tree rooted at dir. Files
 // are written 0600 because a dump may contain sensitive material even after
 // redaction.
 func RenderDirectory(dir string, d Dump) error {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+
 	return writeDumpTree(d, func(rel string, body []byte) error {
-		full := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		full := filepath.Join(absDir, filepath.FromSlash(rel))
+		cleanFull := filepath.Clean(full)
+
+		if cleanFull != absDir && !strings.HasPrefix(cleanFull, absDir+string(filepath.Separator)) {
+			return fmt.Errorf("path escapes dump directory: %s", rel)
+		}
+
+		if err := os.MkdirAll(filepath.Dir(cleanFull), 0o755); err != nil {
 			return err
 		}
-		return os.WriteFile(full, body, 0o600)
+		return os.WriteFile(cleanFull, body, 0o600)
 	})
 }

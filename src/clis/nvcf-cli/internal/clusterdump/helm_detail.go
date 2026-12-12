@@ -93,35 +93,49 @@ func redactValues(v map[string]interface{}, opts DumpOptions) map[string]interfa
 	if v == nil || !opts.redactSecrets() {
 		return v
 	}
-	if m, ok := redactValueTree("", v).(map[string]interface{}); ok {
+	if m, ok := redactValueTree("", v, false).(map[string]interface{}); ok {
 		return m
 	}
 	return v
 }
 
-func redactValueTree(key string, val interface{}) interface{} {
+func redactValueTree(key string, val interface{}, sensitive bool) interface{} {
+	sensitive = sensitive || sensitiveKeyRe.MatchString(key)
 	switch t := val.(type) {
 	case map[string]interface{}:
 		m := make(map[string]interface{}, len(t))
+		isEnvSensitive := false
+		if nameVal, ok := t["name"].(string); ok && sensitiveKeyRe.MatchString(nameVal) {
+			isEnvSensitive = true
+		}
 		for k, v := range t {
-			m[k] = redactValueTree(k, v)
+			childSensitive := sensitive
+			if isEnvSensitive && (k == "value" || k == "stringData" || k == "data") {
+				childSensitive = true
+			}
+			m[k] = redactValueTree(k, v, childSensitive)
 		}
 		return m
 	case []interface{}:
 		s := make([]interface{}, len(t))
 		for i, v := range t {
-			s[i] = redactValueTree(key, v)
+			s[i] = redactValueTree(key, v, sensitive)
 		}
 		return s
 	case string:
-		if sensitiveKeyRe.MatchString(key) {
+		if sensitive {
 			return maskValue(t)
 		}
 		return t
 	default:
+		if sensitive && val != nil {
+			return maskValue(fmt.Sprint(val))
+		}
 		return val
 	}
 }
+
+
 
 // redactManifest masks Secret data inside a rendered multi-document manifest by
 // reusing redactObject on each Secret document.
