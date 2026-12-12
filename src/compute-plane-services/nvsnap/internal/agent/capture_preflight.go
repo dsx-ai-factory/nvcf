@@ -885,6 +885,12 @@ func cgroupPIDs(dir string) ([]int, error) {
 		if !d.IsDir() {
 			return nil
 		}
+		if path != dir && threadedCgroup(path) {
+			// A threaded cgroup's cgroup.procs is not readable
+			// (EOPNOTSUPP); its processes are listed in its threaded
+			// domain's, an ancestor read already.
+			return fs.SkipDir
+		}
 		b, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
 		if err != nil {
 			if path != dir && errors.Is(err, fs.ErrNotExist) {
@@ -903,6 +909,13 @@ func cgroupPIDs(dir string) ([]int, error) {
 		return nil, err
 	}
 	return pids, nil
+}
+
+// threadedCgroup reports a cgroup v2 directory whose cgroup.type is
+// "threaded". A domain, a threaded domain, or a type not read is not.
+func threadedCgroup(path string) bool {
+	b, err := os.ReadFile(filepath.Join(path, "cgroup.type"))
+	return err == nil && strings.TrimSpace(string(b)) == "threaded"
 }
 
 // deletedFiles adds the deleted regular files process pid holds open or
