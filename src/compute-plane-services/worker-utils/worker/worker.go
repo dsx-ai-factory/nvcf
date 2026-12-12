@@ -72,6 +72,10 @@ const defaultSharedConfigDir = "/config/shared"
 // worker-init (which owns the ESS agent that produces this file).
 const EssTokenFileName = "jwt.token"
 
+// initializeMetrics starts the metrics listener. It is a variable so tests can
+// observe when Run calls it.
+var initializeMetrics = metrics.Initialize
+
 type Config struct {
 	NVCFWorkerToken                     string        `mapstructure:"NVCF_WORKER_TOKEN"`
 	NVCFFqdn                            string        `mapstructure:"NVCF_FQDN_GRPC"`
@@ -119,6 +123,11 @@ type Config struct {
 	V3BackwardsCompatibilityDisabled bool   `mapstructure:"V3_BACKWARDS_COMPATIBILITY_DISABLED"`
 	InferenceServiceName             string `mapstructure:"INFERENCE_SERVICE_NAME"`
 	InferenceNamespace               string `mapstructure:"INFERENCE_NAMESPACE"`
+	// NvsnapHoldFile and NvsnapWorkerStateFile locate the invocation hold
+	// (see hold.go). Empty means the defaults under /var/run/nvsnap. Without
+	// the hold file the worker behaves exactly as before.
+	NvsnapHoldFile        string `mapstructure:"NVSNAP_HOLD_FILE"`
+	NvsnapWorkerStateFile string `mapstructure:"NVSNAP_WORKER_STATE_FILE"`
 }
 
 type NVCFWorker struct {
@@ -134,6 +143,7 @@ type NVCFWorker struct {
 	server                  servers.Server
 	progressMonitor         *progress.Monitor
 	health                  *health.Health
+	hold                    *invocationHold
 	httpProxy               *proxy.HttpProxy
 	sharedProxyClient       httpstream.ProxyClient
 	shutdownCtx             context.Context
@@ -282,6 +292,10 @@ func NewNVCFWorker(ctx context.Context, zapLogger *logs.ZapLogger, config Config
 	}
 
 	shutdownCtx, shutdownCancel := context.WithCancel(ctx)
+	hold := newInvocationHold(config.NvsnapHoldFile, config.NvsnapWorkerStateFile,
+		zap.String("function_id", config.FunctionId),
+		zap.String("function_version_id", config.FunctionVersionId),
+		zap.String("instance_id", config.InstanceId))
 
 	w := &NVCFWorker{
 		globalCtx:               ctx,
@@ -296,6 +310,7 @@ func NewNVCFWorker(ctx context.Context, zapLogger *logs.ZapLogger, config Config
 		baseResponseDir:         baseResponseDir,
 		progressMonitor:         progressMonitor,
 		health:                  h,
+		hold:                    hold,
 		sharedProxyClient:       httpstream.NewProxiedClient(),
 		inFlightCancels:         make(map[string]context.CancelCauseFunc),
 		server: servers.NewGRPCServer(&servers.GRPCConfig{
@@ -347,7 +362,7 @@ func NewNVCFWorker(ctx context.Context, zapLogger *logs.ZapLogger, config Config
 			// only running a healthcheck server
 			servers.WithRegisterServer(func(*grpc.Server) {}),
 			servers.WithHttpHealthEndpoints("/v1/health/live"),
-			servers.WithAdditionalHTTPHandlers(map[string]http.Handler{"/v1/health/ready": h.Handler()}),
+			servers.WithAdditionalHTTPHandlers(map[string]http.Handler{"/v1/health/ready": hold.readyHandler(h.Handler())}),
 		),
 	}
 	return w, nil
@@ -487,6 +502,21 @@ func (w *NVCFWorker) Run(withHttpServer bool) error {
 		return types.NewUserActionableError(err)
 	}
 	zap.L().Info("inference container is ready")
+
+	// Start the metrics listener (:8010) before a possible invocation hold,
+	// so a scrape during the hold sees it. The NATS connection gauges are
+	// registered below, with the rest of the NATS setup.
+	err = initializeMetrics(metrics.NvcfRootNamespace, nil)
+	if err != nil {
+		return types.NewInternalError(err)
+	}
+
+	// Wait out an invocation hold, if any, before the first pull. This is
+	// separate from, and not counted against, INFERENCE_READY_TIMEOUT.
+	if err := w.hold.wait(w.shutdownCtx); err != nil {
+		zap.L().Info("shutting down during invocation hold")
+		return nil
+	}
 	infraMetering.SetStatus(metering.InfraReady)
 
 	connectedCtx, err := w.nvcfClient.ConnectIndefinitely(w.globalCtx)
@@ -523,10 +553,7 @@ func (w *NVCFWorker) Run(withHttpServer bool) error {
 		return types.NewInternalError(err)
 	}
 
-	err = metrics.Initialize(metrics.NvcfRootNamespace, w.nvcfClient.NatsConn)
-	if err != nil {
-		return types.NewInternalError(err)
-	}
+	metrics.RegisterNatsStats(w.nvcfClient.NatsConn)
 
 	nvcfMetrics.WorkerNatsServerGauge.WithLabelValues(w.config.NVCFFqdnNATS).Set(1)
 

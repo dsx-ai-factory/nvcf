@@ -139,6 +139,17 @@ func TestNVCFNatsAccountAbsentStaysEmpty(t *testing.T) {
 	assert.Empty(t, loadWorkerConfig(t).NVCFNatsAccount)
 }
 
+// TestNvsnapHoldPathsBindFromEnvironment checks that the invocation hold
+// paths can be overridden from the environment.
+func TestNvsnapHoldPathsBindFromEnvironment(t *testing.T) {
+	t.Setenv("NVSNAP_HOLD_FILE", "/tmp/hold/hold-invocations")
+	t.Setenv("NVSNAP_WORKER_STATE_FILE", "/tmp/worker/state")
+
+	cfg := loadWorkerConfig(t)
+	assert.Equal(t, "/tmp/hold/hold-invocations", cfg.NvsnapHoldFile)
+	assert.Equal(t, "/tmp/worker/state", cfg.NvsnapWorkerStateFile)
+}
+
 // loadWorkerConfig follows PersistentPreRunE's steps up to worker construction.
 func loadWorkerConfig(t *testing.T) worker.Config {
 	t.Helper()
