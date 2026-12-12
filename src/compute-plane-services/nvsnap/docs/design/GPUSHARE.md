@@ -683,8 +683,11 @@ rollback.
   `release` or lock is voided the same way before its rollback (a pid that
   cannot be frozen is asked unfrozen, which does only if its own release
   failed), and the tool refuses to checkpoint a process that still has a
-  keeper thread. A library from before `void` (it answers "unknown
-  command") voided inside `release` itself: nothing more to do. Fds
+  keeper thread. Quiesced, before the vote and any `release`, the tool
+  sends each pid an unfrozen `void 0`, which changes nothing with no
+  release pending. A library that answers "unknown command" cannot make
+  the copies safe: the tool refuses (`refused: ... does not know "void"`)
+  and resumes the workload, so the capture fails and falls back. Fds
   received from another process and kept are not covered.
 - IMEX and fabric handles. Fabric handles need the process's driver clients
   subscribed to an IMEX channel; a driver restore drops the subscription and

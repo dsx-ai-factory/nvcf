@@ -436,26 +436,34 @@ s.listen(16)
 def state():
     with open("/proc/self/task/%d/stat" % os.getpid()) as f:
         return f.read().rsplit(")", 1)[1].split()[0]
+released = False
 def serve():
+    global released
     libc.prctl(15, b"nvsnap-gpushare", 0, 0, 0)
     while True:
         c, _ = s.accept()
         cmd = c.recv(4096).rstrip(b"\0").decode()
         verb = cmd.split(" ")[0]
         extra = ""
-        if verb == "void":
+        if verb == "void" and "novoid" in opts:  # a library without "void"
+            rep = "err unknown command"
+        elif verb == "void":
             frozen = state() == "t"
             extra = " frozen=%d" % frozen
-            # As the shim after a release: it refuses to void unfrozen.
+            # As the shim: with no release since the last "void" it changes
+            # nothing; after one it refuses to void unfrozen.
             rep = "ok 0 fd(s) pointed at /dev/null" if frozen else "err not frozen (thread %d is in state S)" % os.getpid()
-            if not frozen and "notreleased" in opts:
+            if not frozen and ("notreleased" in opts or not released):
                 rep = "ok not released"
+            elif frozen:
+                released = False
         elif cmd == "quiesce":
             rep = "ok quiesced"
         elif cmd == "poll":
             rep = "ok idle 0"
         elif verb in ("release", "load", "fabmap", "remap", "resume", "open", "hold"):
             rep = "ok"
+            released = released or verb == "release"
         else:
             rep = "err unknown command"
         log.write("%s%s\n" % (cmd, extra)); log.flush()
@@ -609,6 +617,11 @@ class FdIdentity(unittest.TestCase):
         with open(log) as f:
             return [l.rstrip("\n") for l in f]
 
+    def after_release(self, cmds):
+        rel = [i for i, c in enumerate(cmds) if c.startswith("release")]
+        self.assertTrue(rel, cmds)
+        return [c for c in cmds[rel[0]:] if c.startswith("void")]
+
     def test_t9_tool_refuses_to_checkpoint_a_process_with_a_keeper(self):
         pid, log = self.rank("keeper")
         p = self.suspend(pid)
@@ -623,11 +636,11 @@ class FdIdentity(unittest.TestCase):
         out = p.stdout + p.stderr
         self.assertEqual(p.returncode, 0, out)
         cmds = self.cmds(log)
-        voids = [c for c in cmds if c.startswith("void")]
-        self.assertEqual(len(voids), 1, cmds)
+        voids = self.after_release(cmds)
+        self.assertEqual(voids, [voids[0]], cmds)
         self.assertTrue(voids[0].endswith("frozen=1"), cmds)
-        rel = [i for i, c in enumerate(cmds) if c.startswith("release")]
-        self.assertTrue(rel and rel[0] < cmds.index(voids[0]), cmds)
+        # Before the release: the probe that the library knows "void".
+        self.assertIn("void 0 frozen=0", cmds[:cmds.index(voids[0])], cmds)
 
     def test_t10_lock_failure_after_release_voids_frozen_before_the_undo(self):
         pid, log = self.rank()
@@ -635,7 +648,8 @@ class FdIdentity(unittest.TestCase):
         out = p.stdout + p.stderr
         self.assertNotEqual(p.returncode, 0, out)
         cmds = self.cmds(log)
-        voids = [i for i, c in enumerate(cmds) if c.startswith("void")]
+        rel = [i for i, c in enumerate(cmds) if c.startswith("release")]
+        voids = [i for i, c in enumerate(cmds) if c.startswith("void") and rel and i > rel[0]]
         self.assertEqual(len(voids), 1, cmds)
         self.assertTrue(cmds[voids[0]].endswith("frozen=1"), cmds)
         undo = [i for i, c in enumerate(cmds) if c.split(" ")[0] in ("remap", "resume", "load")]
@@ -648,6 +662,21 @@ class FdIdentity(unittest.TestCase):
         out = p.stdout + p.stderr
         self.assertNotEqual(p.returncode, 0, out)
         self.assertIn("rolled back, the workload runs as before", out)
+        self.assertNotIn("suspend failed and so did the rollback", out)
+
+    def test_t10_library_without_void_is_refused_before_any_release(self):
+        # A library that does not know "void" cannot make the app's copies
+        # of its exported fds safe: refused while quiesced, so nothing is
+        # released, and the workload resumes (the capture falls back).
+        pid, log = self.rank("novoid")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn('refused: pid=%d\'s libnvsnap_gpushare does not know "void"' % pid, out)
+        cmds = self.cmds(log)
+        self.assertFalse([c for c in cmds if c.startswith("release")], cmds)
+        self.assertTrue([c for c in cmds if c.startswith("resume")], cmds)
+        self.assertNotIn("suspended; holder pid=", out)
         self.assertNotIn("suspend failed and so did the rollback", out)
 
     def test_t10_freeze_failure_there_is_a_failed_rollback(self):

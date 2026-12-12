@@ -1379,26 +1379,41 @@ out:
  * "release" the shim points the app's copies of its exported fds at
  * /dev/null (they pinned the memory "release" freed, and CRIU cannot dump
  * them), then its keeper thread drops its references and exits. The shim
- * refuses unless the app's threads are frozen. 0 if done, if pid has no
- * control socket, or if its library predates "void"; -1 otherwise
- * (printed). */
+ * refuses unless the app's threads are frozen. 0 if done or if pid has no
+ * control socket; -1 otherwise (printed; void_probe has refused a library
+ * that does not know "void" before any release). */
 static int void_pid(int pid, const struct frozen *f)
 {
     char cmd[32];
     snprintf(cmd, sizeof(cmd), "void %d", f->keep);
     int r = ctl_rep(pid, cmd, NULL, 0, 0);
-    /* -3: a library from before "void", which pointed the copies at
-     * /dev/null inside "release" itself and has no keeper: done. (The pod
-     * runs the library it was started with, so a node's newer tool meets
-     * it until the pod is replaced.) */
-    return r == 0 || r == 1 || r == -3 ? 0 : -1;
+    return r == 0 || r == 1 ? 0 : -1;
+}
+
+/* Quiesced, before the vote and any "release": every pid's library must
+ * know "void", or the app's copies of its exported fds could not be made
+ * safe after the release. Unarmed (nothing released since the last
+ * "void"), the shim answers "ok not released" and changes nothing. -1 if
+ * a library answers "unknown command" (printed: refused). */
+static int void_probe(const int *pids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        char rep[GPUSHARE_REPLY_MAX] = "";
+        if (ctl_rep(pids[i], "void 0", rep, sizeof(rep), 1) == -3) {
+            printf("refused: pid=%d's libnvsnap_gpushare does not know \"void\", so the app's copies of its "
+                   "exported fds cannot be made safe for a checkpoint; resumed, not captured (replace the pod to "
+                   "load the current library)\n", pids[i]);
+            return -1;
+        }
+    }
+    return 0;
 }
 
 /* After a failed "release" or lock, before the rollback: freeze each pid,
  * "void" it (a pid whose release failed answers "ok not released"),
  * thaw. A pid that cannot be frozen is asked unfrozen: that does only for
- * one whose release failed. -1 on the first failure (printed): its copies may be half voided,
- * so the rollback must not run. */
+ * one whose release failed. -1 on the first failure (printed): its
+ * copies may be half voided, so the rollback must not run. */
 static int void_all(const int *pids, int n)
 {
     for (int i = 0; i < n; i++) {
@@ -1411,7 +1426,7 @@ static int void_all(const int *pids, int n)
              * it refuses to void unfrozen). */
             char rep[GPUSHARE_REPLY_MAX] = "";
             int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 0);
-            r = c == 1 || c == -3 || (c == 0 && !strcmp(rep, "ok not released")) ? 0 : -1;
+            r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) ? 0 : -1;
         }
         if (r < 0) return -1;
     }
@@ -2183,6 +2198,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
          * driver aborts the other nodes (a member that fails ends the
          * session). */
         int plan = r >= 0 ? plan_guard(pids, n) : 0;
+        if (r > 0 && plan == 0 && void_probe(pids, n) < 0) plan = -1;
         if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
         if (plan == -1) {
             if (fabric_dir) {
