@@ -10,8 +10,8 @@ import (
 
 // The reviewer's hostile rows for a cross-namespace restore. A host that
 // resolves alike from every namespace restores there; a namespace-local
-// one (a Service of the capture namespace, a pod of the pod's own
-// headless Service) is refused, and the instance falls back. Rows that
+// one (a Service of the capture namespace, a pod name of one of its
+// Services) is refused, and the instance falls back. Rows that
 // cannot pass at capture stay refused. Known bypasses (WHATWG
 // percent-decoded hosts, host:port/path outside a peer field, URLs in a
 // query, SRV names) and

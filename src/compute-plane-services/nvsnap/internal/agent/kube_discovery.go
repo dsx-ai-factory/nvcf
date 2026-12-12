@@ -81,6 +81,12 @@ const kubeRegistrationKey = "kubeRegistrations.%d"
 // captures kept some ranks' registrations under it. No capture writes it.
 const kubeRegistrationAfterRestoreKey = "kubeRegistrationsAfterRestore.%d"
 
+// kubeServicesKey in a group record holds the names of the Services of
+// a namespace of its ranks at capture (JSON list), once per namespace:
+// <hostname>.<service> resolves through that namespace (namespaceLocal).
+// No key, or one that does not parse, means they are not known.
+const kubeServicesKey = "kubeServices.%s"
+
 // isKubeRegistrationKey reports whether k is a rank's registrations in a
 // group record, under either key.
 func isKubeRegistrationKey(k string) bool {
@@ -142,29 +148,24 @@ type rankRegistrations struct {
 	// by one of them names the restored pod by its own. Empty in a
 	// record from before they were kept: names are then neither moved
 	// nor judged by them.
-	Hostname  string `json:"hostname,omitempty"`
-	Subdomain string `json:"subdomain,omitempty"`
-	Namespace string `json:"namespace,omitempty"`
-	Node      string `json:"node,omitempty"`
-	// Services are the headless Services of the pod's namespace at
-	// capture: a pod of one (<hostname>.<service>) resolves through that
-	// namespace (namespaceLocal). ServicesListed is false when the list
-	// failed or was not taken; a restore into another namespace then
-	// takes every two-label name as namespace-local.
-	Services       []string             `json:"services,omitempty"`
-	ServicesListed bool                 `json:"servicesListed,omitempty"`
-	Objects        []workerRegistration `json:"objects"`
+	Hostname  string               `json:"hostname,omitempty"`
+	Subdomain string               `json:"subdomain,omitempty"`
+	Namespace string               `json:"namespace,omitempty"`
+	Node      string               `json:"node,omitempty"`
+	Objects   []workerRegistration `json:"objects"`
 }
 
 // identity is the captured pod's podIdentity.
 func (r rankRegistrations) identity() podIdentity {
-	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node,
-		Services: r.Services, ServicesListed: r.ServicesListed}
+	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node}
 }
 
-// headlessServices lists the names of ns's headless Services
-// (namespaceLocal); ok is false when they could not be listed.
-func (a *Agent) headlessServices(ctx context.Context, ns string) (names []string, ok bool) {
+// namespaceServices lists the names of ns's Services whose pods have
+// names in it (namespaceLocal): every Service but an ExternalName one.
+// CoreDNS answers <hostname>.<service> for a headless Service and for a
+// ClusterIP one alike, for a pod whose subdomain is the Service. ok is
+// false when they could not be listed.
+func (a *Agent) namespaceServices(ctx context.Context, ns string) (names []string, ok bool) {
 	if a.kubeClient == nil {
 		return nil, false
 	}
@@ -175,8 +176,9 @@ func (a *Agent) headlessServices(ctx context.Context, ns string) (names []string
 		}
 		return nil, false
 	}
+	names = []string{}
 	for _, s := range list.Items {
-		if s.Spec.ClusterIP == corev1.ClusterIPNone {
+		if s.Spec.Type != corev1.ServiceTypeExternalName {
 			names = append(names, s.Name)
 		}
 	}
@@ -248,15 +250,15 @@ func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRe
 }
 
 // recordRegistrations reads every Kubernetes-discovery rank's
-// registrations into data, a group record's capture outcome.
+// registrations into data, a group record's capture outcome, and the
+// Services of their namespaces, once per namespace (kubeServicesKey).
+// The registrations must fit kubeRegistrationBudget; a namespace's
+// Services that do not fit what is left are not kept, and its restore
+// into another namespace then refuses every two-label host.
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
-	type services struct {
-		names []string
-		ok    bool
-	}
-	listed := map[string]services{} // one list per namespace
+	var namespaces []string
 	for i, r := range ranks {
 		if !kubeDiscoveryRank(r) {
 			continue
@@ -265,12 +267,9 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		if err != nil {
 			return nil, err
 		}
-		s, seen := listed[r.Namespace]
-		if !seen {
-			s.names, s.ok = a.headlessServices(ctx, r.Namespace)
-			listed[r.Namespace] = s
+		if !slices.Contains(namespaces, r.Namespace) {
+			namespaces = append(namespaces, r.Namespace)
 		}
-		regs.Services, regs.ServicesListed = s.names, s.ok
 		b, err := json.Marshal(regs)
 		if err != nil {
 			return nil, err
@@ -279,6 +278,24 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 			return nil, fmt.Errorf("the ranks' registrations take more than %d bytes", kubeRegistrationBudget)
 		}
 		data[fmt.Sprintf(kubeRegistrationKey, i)] = string(b)
+	}
+	for _, ns := range namespaces {
+		names, ok := a.namespaceServices(ctx, ns)
+		if !ok {
+			continue
+		}
+		b, err := json.Marshal(names)
+		if err != nil {
+			return nil, err
+		}
+		if total+len(b) > kubeRegistrationBudget {
+			if a.log != nil {
+				a.log.WithField("namespace", ns).WithField("services", len(names)).Warn("Kubernetes discovery: the namespace's Services do not fit the record; a restore into another namespace refuses every two-label host")
+			}
+			continue
+		}
+		total += len(b)
+		data[fmt.Sprintf(kubeServicesKey, ns)] = string(b)
 	}
 	return data, nil
 }
@@ -300,6 +317,11 @@ type pendingRegistration struct {
 // before: a placeholder can look ready while its engine is not restored.
 func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	var later []pendingRegistration
+	type services struct {
+		names []string
+		ok    bool
+	}
+	targets := map[string]services{} // one list per placeholder namespace
 	for i, p := range ranks {
 		v := record[fmt.Sprintf(kubeRegistrationKey, i)]
 		if w := record[fmt.Sprintf(kubeRegistrationAfterRestoreKey, i)]; w != "" {
@@ -325,9 +347,26 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		if net.ParseIP(ip).To4() == nil {
 			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
+		old := regs.identity()
+		if v, ok := record[fmt.Sprintf(kubeServicesKey, regs.Namespace)]; ok && json.Unmarshal([]byte(v), &old.Services) == nil {
+			old.ServicesListed = true
+		}
+		if to := p.Namespace; !strings.EqualFold(to, old.Namespace) {
+			// A two-label name whose second label is a Service of the
+			// placeholder's namespace resolves there to a pod of that
+			// Service (namespaceLocal): judged as the capture
+			// namespace's, and refused when they are not known.
+			t, seen := targets[to]
+			if !seen {
+				t.names, t.ok = a.namespaceServices(ctx, to)
+				targets[to] = t
+			}
+			old.Services = append(slices.Clip(old.Services), t.names...)
+			old.ServicesListed = old.ServicesListed && t.ok
+		}
 		var rank []pendingRegistration
 		for _, o := range regs.Objects {
-			spec, err := movePod(o.Spec, regs.identity(), podIdentityOf(p))
+			spec, err := movePod(o.Spec, old, podIdentityOf(p))
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
@@ -904,9 +943,10 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 //   - one label: a Service of the namespace. localhost and the other
 //     names kubelet writes into every pod's /etc/hosts are exempt.
 //   - two labels whose second is place's subdomain or one of its
-//     namespace's headless Services at capture: a pod of that Service
-//     (<hostname>.<service>). When those Services are not known, every
-//     two-label name.
+//     namespace's Services at capture, or of the restore's namespace
+//     (ExternalName aside; writeRegistrations merges both): a pod of
+//     that Service (<hostname>.<service>), headless or ClusterIP, here or
+//     there. When those Services are not known, every two-label name.
 //
 // Any other two-label name (<service>.<another namespace>, a public
 // name), a name of three labels or more, and one with a trailing dot
@@ -927,8 +967,8 @@ func namespaceLocal(host string, place podIdentity) bool {
 		}
 	}
 	if len(labels) == 2 {
-		// Unknown headless Services: any two-label name may be a pod of
-		// one, and is taken as namespace-local (fail closed).
+		// Unknown Services: any two-label name may be a pod of one, and
+		// is taken as namespace-local (fail closed).
 		return !place.ServicesListed || strings.EqualFold(labels[1], place.Subdomain) ||
 			slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(labels[1], svc) })
 	}
@@ -1112,8 +1152,9 @@ func judgePlainText(s string, own, place podIdentity) string {
 type podIdentity struct {
 	IPs                                  []string
 	Hostname, Subdomain, Namespace, Node string
-	// Services are the headless Services of its namespace at capture;
-	// ServicesListed is false when they are not known (namespaceLocal).
+	// Services are the Services of its namespace at capture
+	// (kubeServicesKey); ServicesListed is false when they are not known
+	// (namespaceLocal).
 	Services       []string
 	ServicesListed bool
 }
@@ -1332,7 +1373,18 @@ func nameChar(c byte) bool {
 // is the whole run from a word boundary and starts with "::" (::abcd:1234
 // in a path); the unspecified address is none.
 func addressTokens(s string) []endpoint {
+	out, _ := scanAddresses(s)
+	return out
+}
+
+// scanCost is the work addressTokens did on a text: the bytes its pieces
+// walked and the pieces it parsed (TestAddressTokensLinear).
+type scanCost struct{ steps, parses int }
+
+// scanAddresses is addressTokens, with its cost.
+func scanAddresses(s string) ([]endpoint, scanCost) {
 	var out []endpoint
+	var cost scanCost
 	for i := 0; i < len(s); {
 		if !addrChar(s[i]) {
 			i++
@@ -1355,36 +1407,93 @@ func addressTokens(s string) []endpoint {
 		if end < len(s) && wordChar(s[end]) {
 			continue // part of a word; a dot and a word after it (a file name) is not
 		}
-		// Piece bounds: the run's ends and its single colons.
-		lefts, rights := []int{start}, []int{}
-		for k := start; k < end; k++ {
-			if s[k] == ':' {
-				lefts, rights = append(lefts, k+1), append(rights, k)
-			}
-		}
-		rights = append(rights, end) // in order
+		// A piece starts at the run's start or after a colon, and ends
+		// at a colon or the run's end.
 		afterWord := start > 0 && wordChar(s[start-1])
 		next := start // pieces before it are taken
-		for _, l := range lefts {
-			if l < next || (l == start && afterWord) {
+		for l := start; l < end; l++ {
+			if (l > start && s[l-1] != ':') || l < next || (l == start && afterWord) {
 				continue
 			}
-			best, ok := endpoint{}, false
-			for _, r := range rights[sort.SearchInts(rights, l+1):] {
-				if r-l > maxAddrText {
-					break // no longer piece is an address: the scan stays linear
-				}
-				if h, good := tokenAddr(l, s[l:r], l == start && !afterWord); good && (!ok || r > best.end) {
-					best, ok = h, true
-				}
-			}
-			if ok {
+			if best, ok := longestAddr(s, l, end, l == start && !afterWord, &cost); ok {
 				out = append(out, best)
 				next = best.end
 			}
 		}
 	}
-	return out
+	return out, cost
+}
+
+// longestAddr is the longest piece s[l:r] that is an address
+// (tokenAddr), r a colon of s[l:end] or end. It walks s from l once,
+// at most maxAddrText bytes, and stops where no longer piece can be an
+// address (addrShape): a run of colons costs a few steps per colon, and
+// only a piece shaped as an address is parsed.
+func longestAddr(s string, l, end int, boundary bool, cost *scanCost) (endpoint, bool) {
+	best, ok := endpoint{}, false
+	var sh addrShape
+	for k := l; ; k++ {
+		cost.steps++
+		if (k == end || s[k] == ':') && sh.whole() {
+			cost.parses++
+			if h, good := tokenAddr(l, s[l:k], boundary); good {
+				best, ok = h, true
+			}
+		}
+		if k == end || k-l >= maxAddrText || !sh.add(s[k]) {
+			return best, ok
+		}
+	}
+}
+
+// addrShape is the shape of a text read byte by byte: what every IPv4
+// or IPv6 address (netip.ParseAddr, no zone) has. add reports false once
+// no longer text can be an address for its groups, its "::" or a colon
+// after an IPv4 address; whole
+// whether the text may be one. longestAddr's maxAddrText bounds the rest.
+type addrShape struct {
+	colons, dots, doubles, group int
+	hex, dot                     bool
+	prev                         byte
+}
+
+func (a *addrShape) add(c byte) bool {
+	switch c {
+	case ':':
+		if a.dot {
+			return false // an IPv4 address ends an IPv6 one
+		}
+		if a.prev == ':' {
+			if a.doubles++; a.doubles > 1 {
+				return false // one "::" at most, no ":::"
+			}
+		}
+		a.colons++
+		a.group = 0
+	case '.':
+		a.dots++
+		a.dot, a.group = true, 0
+	default:
+		if a.group++; a.group > 4 {
+			return false // a group is 1-4 hex digits, an octet 1-3
+		}
+		a.hex = true
+	}
+	a.prev = c
+	return true
+}
+
+func (a *addrShape) whole() bool {
+	switch {
+	case !a.hex || (a.dots != 0 && a.dots != 3):
+		return false
+	case a.colons == 0:
+		return a.dots == 3 // IPv4
+	case a.doubles == 1:
+		return true
+	default: // eight groups, the last two an IPv4 address or not
+		return (a.dots == 0 && a.colons == 7) || (a.dots == 3 && a.colons == 6)
+	}
 }
 
 // hexLetters reports whether s is one or more of the letters a-f.

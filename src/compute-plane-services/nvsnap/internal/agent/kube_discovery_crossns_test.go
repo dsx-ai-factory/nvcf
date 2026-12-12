@@ -10,8 +10,8 @@ import (
 
 // A restore into another namespace never publishes a host that resolves
 // differently there than at capture. A namespace-local name (one label:
-// a Service; two whose second is the pod's subdomain: a pod of its
-// headless Service) in a host position moves only when it is the pod's
+// a Service; two whose second is the pod's subdomain or a Service of its
+// namespace at capture: a pod of that Service) in a host position moves only when it is the pod's
 // own; any other refuses the restore (the function falls back), with or
 // without a port. In the same namespace such a name resolves as at
 // capture and passes.
@@ -28,7 +28,7 @@ func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 		`{"bootstrap_host":"gateway:"}`,
 		`{"bootstrap_host":"gateway:http"}`,
 		`{"bootstrap_host":"prefill-0.workers"}`,
-		`{"bootstrap_host":"etcd-0.etcd:2379"}`, // another headless Service of the namespace
+		`{"bootstrap_host":"etcd-0.etcd:2379"}`, // another Service of the namespace
 		`{"url":"http://etcd-1.ETCD:2379/v3"}`,
 		`{"bootstrap_host":"0.etcd:2379"}`, // spec.hostname may be all digits
 		`{"url":"http://worker-3.Workers:8000/x"}`,
@@ -97,7 +97,7 @@ func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 
 // namespaceLocal on its own: a label may be all digits (spec.hostname
 // "0"), a whole host of digits is an address form, and a trailing dot is
-// absolute even when the namespace's headless Services are unknown.
+// absolute even when the namespace's Services are unknown.
 func TestNamespaceLocalLabels(t *testing.T) {
 	listed := podIdentity{Subdomain: "workers", Services: []string{"etcd"}, ServicesListed: true}
 	unlisted := podIdentity{Subdomain: "workers"}

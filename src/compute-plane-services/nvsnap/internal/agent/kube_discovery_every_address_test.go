@@ -253,19 +253,25 @@ func TestMovePodAddressesMovesADashedPodName(t *testing.T) {
 	}
 }
 
-// The scan of a string stays linear: a run of many colons is not tried
-// piece pair by piece pair.
+// The scan of a string stays linear with a small constant: each piece is
+// walked once from its start, and parsed only where shaped as an address
+// (longestAddr). Counted, not timed: at most 4 bytes walked and 1 parse
+// per byte of text, on runs that hold no address or one every few bytes.
+// (Parsing every right bound up to maxAddrText bytes from every colon,
+// as before, was 45 parses per byte of a run of colons.)
 func TestAddressTokensLinear(t *testing.T) {
-	long := strings.Repeat(":", 400000) + "10.0.0.5"
-	done := make(chan []endpoint, 1)
-	go func() { done <- addressTokens(long) }()
-	select {
-	case got := <-done:
-		if len(got) != 1 || got[0].addr.String() != "10.0.0.5" {
-			t.Errorf("%d tokens, want 10.0.0.5 only", len(got))
+	for _, unit := range []string{":", "1:", "1::", "::1::", "ffff:", ":1", "f:f::", "1.1.", "0.0.0.0:", "1:2:3:4:5:6:7:", "::ffff:1.2.3.4:", "1:2:3:4:5:6:1.2.3.4:", "fffff:", "1.1.1.1:1:"} {
+		for _, n := range []int{100000, 400000} {
+			s := strings.Repeat(unit, n/len(unit))
+			_, cost := scanAddresses(s)
+			if cost.steps > 4*len(s) || cost.parses > len(s) {
+				t.Errorf("%q x %d bytes: walked %d bytes and parsed %d pieces, want at most %d and %d", unit, len(s), cost.steps, cost.parses, 4*len(s), len(s))
+			}
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("addressTokens took more than 5s on a 400 kB run of colons")
+	}
+	got := addressTokens(strings.Repeat(":", 400000) + "10.0.0.5")
+	if len(got) != 1 || got[0].addr.String() != "10.0.0.5" {
+		t.Errorf("%d tokens, want 10.0.0.5 only", len(got))
 	}
 }
 
