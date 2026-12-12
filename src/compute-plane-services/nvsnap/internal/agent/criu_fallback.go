@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,6 +42,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -385,7 +387,7 @@ func (c *criuAutoRestorer) considerFallback(ctx context.Context, pod *corev1.Pod
 
 // fallbackAttempts are the attempted-map prefixes of the fallback's work
 // on a pod.
-var fallbackAttempts = []string{"gpushare-start/", "cachedir-capture/", "cachedir-fetch/"}
+var fallbackAttempts = []string{"gpushare-start/", "gpushare-first/", "gpushare-first-tries/", "cachedir-capture/", "cachedir-fetch/"}
 
 // forgetFallback drops what the fallback kept about a deleted pod.
 func (c *criuAutoRestorer) forgetFallback(uid types.UID) {
@@ -403,9 +405,11 @@ func failedStart(pod *corev1.Pod) string {
 	if t == nil || failures < gpushareFailedStarts {
 		return ""
 	}
-	s := fmt.Sprintf("container %s failed %d times; last: %s, exit code %d, signal %d", name, failures, t.Reason, t.ExitCode, t.Signal)
-	if m := strings.TrimSpace(t.Message); m != "" {
-		s += ": " + truncateMiddle(m, terminationMessageMax)
+	s := fmt.Sprintf("container %s failed %d times; last: %s, exit code %d, signal %d", name, failures, kubeReasonOf(t.Reason), t.ExitCode, t.Signal)
+	// The termination message is the workload's own text: only the
+	// failures it shows are kept (tenant_text.go).
+	if sigs := scanText(t.Message); len(sigs) > 0 {
+		s += "; its termination message shows " + formatSignatures(sigs)
 	}
 	return s
 }
@@ -457,8 +461,9 @@ const killEventSlack = 5 * time.Second
 
 // kubeletKill is why the kubelet killed container of pod in its failed
 // run t, from the pod's events: the "Killing" (e.g. "Container main failed
-// liveness probe, will be restarted") and the probe failure before it
-// ("Liveness probe failed: …") that happened during t, from its start to
+// liveness probe, will be restarted") and the probe failure before it (its
+// signatures only: its message quotes the probe's output; eventShapeOf)
+// that happened during t, from its start to
 // its end (killEventSlack after it); "" when no event of t says so or the
 // events cannot be read. Exit code 137 alone does not tell a probe's kill
 // from any other SIGKILL, and an earlier run's kill is not t's.
@@ -503,9 +508,12 @@ func (a *Agent) kubeletKill(ctx context.Context, pod *corev1.Pod, container stri
 	if killing == nil {
 		return ""
 	}
-	why := "the kubelet: " + killing.Message
+	// Their messages are kept only as tenant_text.go keeps an event's: as
+	// signatures (a probe's Killing names the probe's kind; the probe
+	// failure's message quotes the probe's output).
+	why := "the kubelet: " + eventShapeOf(killing).String()
 	if unhealthy != nil && !eventTime(unhealthy).After(eventTime(killing)) {
-		why += " (" + unhealthy.Message + ")"
+		why += ", after " + eventShapeOf(unhealthy).String()
 	}
 	return truncateMiddle(why, terminationMessageMax)
 }
@@ -533,6 +541,7 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	if _, seen := c.seenReady.Load(pod.UID); seen {
 		return
 	}
+	c.logFirstFailedRun(ctx, pod)
 	failure := failedStart(pod)
 	if failure == "" {
 		return
@@ -605,8 +614,20 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 		return
 	}
 	log.Warn("gpushare: the pod never started under the library; its configuration falls back to the cachedir without it, and the pod is replaced")
-	// Its logs go with it: the end of the failed run's, into the agent's.
-	c.a.logFailedRunTail(ctx, pod, gpuContainer(pod), log)
+	// Its logs go with it: where the failed run's was and what it showed,
+	// into the agent's.
+	// Read whole, or as much as gpushareFirstLogTries reads, a delay
+	// apart, get within one evidence budget: the pod, and its log, are
+	// gone next, and the pod informer's handler waits.
+	ectx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
+	var reads runLogReads
+	for try := 1; !c.a.logFailedRunSignatures(ectx, pod, gpuContainer(pod), log, "gpushare: the failed run's log, before the pod is replaced", &reads, try >= gpushareFirstLogTries); try++ {
+		select {
+		case <-ectx.Done():
+		case <-time.After(gpushareFirstLogDelay):
+		}
+	}
+	cancel()
 	if err := c.a.deletePodRetrying(ctx, pod.Namespace, pod.Name, pod.UID); err != nil {
 		log.WithError(err).Warn("gpushare: cannot delete the pod; its replacement will be admitted without the library")
 	}
@@ -625,7 +646,7 @@ func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bo
 		d[groupGPUSharePreviousKey] = d["state"]
 	case criuGroupStateGPUShareFailed:
 		if d[groupAgentBundleKey] == bundle {
-			d[groupGPUShareFailureKey] = truncate(failure, groupReasonMax)
+			d[groupGPUShareFailureKey] = recordText(failure)
 			return true
 		}
 	case criuGroupStateCapturing:
@@ -638,7 +659,7 @@ func markGPUShare(d map[string]string, bundle, failure string, now time.Time) bo
 		return false
 	}
 	d["state"], d[groupAgentBundleKey] = criuGroupStateGPUShareFailed, bundle
-	d[groupGPUShareFailureKey] = truncate(failure, groupReasonMax)
+	d[groupGPUShareFailureKey] = recordText(failure)
 	return true
 }
 
@@ -653,7 +674,7 @@ func clearGPUShare(d map[string]string, bundle, failure string) bool {
 		d["state"] = criuGroupStateFailed
 	}
 	d[groupGPUShareClearedKey] = bundle
-	d[groupGPUShareFailureKey] = truncate("without the library too: "+failure, groupReasonMax)
+	d[groupGPUShareFailureKey] = recordText("without the library too: " + failure)
 	delete(d, groupGPUSharePreviousKey)
 	return true
 }
@@ -662,7 +683,7 @@ func clearGPUShare(d map[string]string, bundle, failure string) bool {
 // through an alias), creating it when there is none, and keeps the failed
 // pod's evidence (gpushare_evidence.go) and process configuration
 // (markFailedConfiguration; pod is rank ordinal) with the mark.
-func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle, failure, evidence string, pod *corev1.Pod, ordinal int) (bool, error) {
+func (c *criuAutoRestorer) markGPUShareFailed(ctx context.Context, key, bundle, failure string, evidence redact.Record, pod *corev1.Pod, ordinal int) (bool, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	target := key
 	if cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{}); err == nil && cm.Data["state"] == criuGroupStateAlias {
@@ -1572,4 +1593,126 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 		}
 		return files[rel]
 	}, true
+}
+
+// gpushareFirstLogTries is how many times logFirstFailedRun reads a
+// first failed run's log that it cannot read whole (a reset stream, an
+// empty or unreadable log) before it logs what it has.
+const gpushareFirstLogTries = 3
+
+// gpushareFirstLogDelay is the wait between reads of a failed run's log
+// before its pod is replaced: an empty or reset read is often the
+// kubelet's lag.
+var gpushareFirstLogDelay = time.Second
+
+// logFirstFailedRun logs, once per pod, where the log of the first run of
+// its GPU container that failed under the library is, and the failures it
+// shows (logFailedRunSignatures). It is done only once that log is read
+// whole and is the run's, or after gpushareFirstLogTries reads, when the
+// best part read is logged. By the time
+// gpushareFailedStarts runs have failed and the pod is replaced, the
+// kubelet keeps only the last run's log; in a gang that run often fails
+// only because a peer restarted, and the first one says why.
+//
+// A read not done stays pending with the pod as that run left it
+// (firstRunRead): when the container fails again before the next
+// notification, the pod no longer shows a first failure, and that run is
+// read from the pod as it was, as the previous run (scanFailedRun). Once
+// the run's log is gone (a later restart), it is given up, and the best
+// part read is logged.
+func (c *criuAutoRestorer) logFirstFailedRun(ctx context.Context, pod *corev1.Pod) {
+	if !c.a.gpushareEnabledFor(pod) {
+		return
+	}
+	pending := "gpushare-first-tries/" + string(pod.UID)
+	r, ok := c.attempted.Load(pending)
+	if !ok {
+		name, t, first := firstFailedRun(pod)
+		if !first {
+			return
+		}
+		r = &firstRunRead{pod: pod.DeepCopy(), container: name, term: t.DeepCopy()}
+	}
+	key := "gpushare-first/" + string(pod.UID)
+	if _, done := c.attempted.LoadOrStore(key, struct{}{}); done {
+		return
+	}
+	r, _ = c.attempted.LoadOrStore(pending, r)
+	run := r.(*firstRunRead)
+	t := run.term
+	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
+		"failure": fmt.Sprintf("%s, exit code %d, signal %d", t.Reason, t.ExitCode, t.Signal)})
+	const msg = "gpushare: the first failed run's log under the library"
+	if run.gone(ctx, c.a) {
+		log.WithField("container", run.container).Info("gpushare: the first failed run's log is gone (the container restarted again); it is not read again")
+		run.reads.logBest(log, run.container, msg)
+		c.attempted.Delete(pending)
+		return
+	}
+	last := run.tries.Add(1) >= gpushareFirstLogTries
+	if !c.a.logFailedRunSignatures(ctx, run.pod, run.container, log, msg, &run.reads, last) {
+		c.attempted.Delete(key) // not read whole: the pod's next event reads it again
+		return
+	}
+	c.attempted.Delete(pending)
+}
+
+// firstRunRead is a first failed run whose log is still to be read: the
+// pod as that run left it, its GPU container and its termination, and the
+// reads so far and the best part they read.
+type firstRunRead struct {
+	pod       *corev1.Pod
+	container string
+	term      *corev1.ContainerStateTerminated
+	tries     atomic.Int32
+	reads     runLogReads
+}
+
+// gone is whether the run's log can no longer be read: the kubelet keeps
+// the current run's and the previous run's, so the run is gone once the
+// container restarted past the previous run (once since, for a previous
+// run; twice, for a current one). An unknown live count is not gone. The
+// read is bounded by the evidence budget, so a stalled API server cannot
+// hold the pod informer's handler.
+func (r *firstRunRead) gone(ctx context.Context, a *Agent) bool {
+	ctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
+	defer cancel()
+	was, _ := containerRestartCount(r.pod, r.container)
+	now, ok := a.liveRestartCount(ctx, r.pod, r.container)
+	if !ok {
+		return false
+	}
+	if failedRunLog(r.pod, r.container) == runCurrent {
+		return now > was+1
+	}
+	return now > was
+}
+
+// firstFailedRun reports whether the failed run lastFailure chose is the
+// GPU container's first failed run. lastFailure counts every restart as a
+// failure, which is right for failedStart's threshold but not here: a
+// current run that failed after exactly one earlier run that exited zero
+// is still the first failure, and its log is still readable.
+func firstFailedRun(pod *corev1.Pod) (name string, t *corev1.ContainerStateTerminated, ok bool) {
+	name, t, failures := lastFailure(pod)
+	if t == nil {
+		return name, nil, false
+	}
+	if failures == 1 {
+		return name, t, true
+	}
+	if failures != 2 {
+		return name, t, false
+	}
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name != name {
+			continue
+		}
+		// Two failures from one restart: the current run failed, and the
+		// one before it is the only earlier run.
+		prev := cs.LastTerminationState.Terminated
+		return name, t, cs.RestartCount == 1 && prev != nil && prev.ExitCode == 0 && prev.Signal == 0
+	}
+	return name, t, false
 }
