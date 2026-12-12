@@ -56,6 +56,7 @@ synchronizer and Pub/Sub metrics under the worker service name.
 | `stargate_routing_selections_total` | `routing_key`, `model`, `algorithm`, `selection` |
 | `stargate_routing_kv_free_token_fallback_selections_total` | `routing_key`, `model`, `algorithm` |
 | `stargate_proxy_retry_exhausted_total` | `routing_key`, `model`, `reason` |
+| `stargate_proxy_ambiguous_delivery_total` | `routing_key`, `model` |
 | `stargate_admission_rejections_total` | `routing_key`, `model`, `reason` |
 | `stargate_quic_connection_evictions_total` | `inference_server_id`, `reason` |
 | `stargate_quic_hot_path_reconnect_total` | `inference_server_id`, `result` |
@@ -63,12 +64,14 @@ synchronizer and Pub/Sub metrics under the worker service name.
 | `stargate_proxy_duration_seconds` | `routing_key`, `model`, `inference_server_id` |
 | `stargate_routing_duration_seconds` | `routing_key`, `model` |
 | `stargate_active_inference_servers` | `routing_key`, `model` |
+| `stargate_build_info` | `version`, `revision` |
 
 ## Stargate Client Sidecar
 
 | Metric | Labels |
 | --- | --- |
 | `target_info` | `service_version`, `service_name`, `commit` |
+| `pylon_build_info` | `version`, `revision` |
 | `stargate_client_requests_inflight` | `model` |
 | `stargate_client_requests_state` | `model`, `state` |
 | `stargate_client_requests_state_input_tokens` | `model`, `state` |
