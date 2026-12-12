@@ -1145,14 +1145,14 @@ func TestNSClaimRecordEndsAClaimItCannotMark(t *testing.T) {
 }
 
 // A restore records the pods it made; verification reads only them. When
-// that write fails (a transient API error), a capture still being
-// verified is ended (restore-failed, captured again while attempts
-// remain): left verifying, it is never verified and refuses every other
-// namespace of the configuration until its own namespace ends. A complete
-// record is left complete: its later restores are not what verifies it.
-func TestNSRestoreEndsAVerificationWhoseRestoredPodsCannotBeRecorded(t *testing.T) {
+// that write fails, the error is returned and the record is left as it
+// is: the driver does not complete the session on it, so the next driver
+// records the pods, or the session's bound ends it cold, which fails a
+// capture being verified (resolveColdVerify). Ending the capture here
+// instead would end one whose session another driver still completes.
+func TestNSRestoreReportsRestoredPodsItCannotRecord(t *testing.T) {
 	for _, tc := range []struct{ state, want string }{
-		{criuGroupStateVerifying, criuGroupStateRestoreFailed},
+		{criuGroupStateVerifying, criuGroupStateVerifying},
 		{criuGroupStateComplete, criuGroupStateComplete},
 	} {
 		t.Run(tc.state, func(t *testing.T) {
@@ -1169,9 +1169,9 @@ func TestNSRestoreEndsAVerificationWhoseRestoredPodsCannotBeRecorded(t *testing.
 				failed = true
 				return true, nil, errWriteRefused()
 			})
-			(&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", func(context.Context) (bool, error) { return true, nil })
-			if d := b.get(t, key); d["state"] != tc.want {
-				t.Fatalf("record is %q after the restored pods could not be recorded, want %q: %v", d["state"], tc.want, d)
+			err := (&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", func(context.Context) (bool, error) { return true, nil })
+			if d := b.get(t, key); err == nil || d["state"] != tc.want || d[groupRestoredPodsKey] != "" {
+				t.Fatalf("err %v, record %q after the restored pods could not be recorded, want an error and %q: %v", err, d["state"], tc.want, d)
 			}
 		})
 	}
@@ -1187,11 +1187,12 @@ func TestNSRestoreRecordsNothingOnceItLostTheNamespace(t *testing.T) {
 		owns      func(context.Context) (bool, error)
 		writeFail bool
 		recorded  bool
+		err       bool
 	}{
-		{"owns: records", func(context.Context) (bool, error) { return true, nil }, false, true},
-		{"lost: success writes nothing", func(context.Context) (bool, error) { return false, nil }, false, false},
-		{"session unreadable: writes nothing", func(context.Context) (bool, error) { return false, errors.New("timeout") }, false, false},
-		{"lost: failure ends nothing", func(context.Context) (bool, error) { return false, nil }, true, false},
+		{"owns: records", func(context.Context) (bool, error) { return true, nil }, false, true, false},
+		{"lost: success writes nothing", func(context.Context) (bool, error) { return false, nil }, false, false, false},
+		{"session unreadable: writes nothing", func(context.Context) (bool, error) { return false, errors.New("timeout") }, false, false, true},
+		{"lost: failure ends nothing", func(context.Context) (bool, error) { return false, nil }, true, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newAbandonBed(t, "GB300-stale-record-"+strings.ReplaceAll(tc.name, " ", "-"))
@@ -1223,7 +1224,10 @@ func TestNSRestoreRecordsNothingOnceItLostTheNamespace(t *testing.T) {
 					return tc.owns(ctx)
 				}
 			}
-			(&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", owns)
+			err := (&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", owns)
+			if (err != nil) != tc.err {
+				t.Fatalf("err %v, want an error: %v", err, tc.err)
+			}
 			after := b.get(t, key)
 			if got := after[groupRestoredPodsKey] != ""; got != tc.recorded {
 				t.Fatalf("restored pods recorded %v, want %v: %v", got, tc.recorded, after)
@@ -1274,8 +1278,36 @@ func TestOrphanedVerifyIsEndedByRecovery(t *testing.T) {
 				panic(fmt.Sprint(ok, err))
 			}
 		}, "", criuGroupStateRestoreFailed},
-		{"restored pods unrecorded and end failed", old, func(b *abandonBed, key string) {
+		{"completed with its restored pods unrecorded", old, func(b *abandonBed, key string) {
 			ctx := context.Background()
+			if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestored); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+			sess, err := b.n.sessions.Get(ctx, "sr-a")
+			if err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.MarkCompleted(ctx, "sr-a", sess); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateRestoreFailed},
+		{"restored, not completed, within its wait: still being completed", old, func(b *abandonBed, key string) {
+			// A driver records the pods before it completes the session.
+			ctx := context.Background()
+			if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
+				panic(err)
+			}
+			if ok, err := b.n.sessions.Mark(ctx, "sr-a", nscapture.SessionPending, nscapture.SessionRestored); !ok || err != nil {
+				panic(fmt.Sprint(ok, err))
+			}
+		}, "", criuGroupStateVerifying},
+		{"restored, not completed, past its wait", old, func(b *abandonBed, key string) {
+			ctx := context.Background()
+			b.n.sessions.Now = func() time.Time { return old.Add(time.Minute) }
+			defer func() { b.n.sessions.Now = nil }()
 			if err := b.n.sessions.Reset(ctx, "sr-a", key, bedClaim); err != nil {
 				panic(err)
 			}

@@ -944,10 +944,12 @@ func TestNSRestoreElsewhereRefusesASourceServiceAtAnotherCapturedVIP(t *testing.
 
 // nsRestoreEngine.Restore end to end, over the group-restore harness (a
 // stub agent per node, gpushare members that report restored): the verify
-// restore of a capture in its own namespace records the pods it made, and
-// when that write fails, the capture being verified is ended
-// (restore-failed) rather than left verifying with nothing to verify it.
-func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
+// restore of a capture in its own namespace records the pods it made. When
+// that write fails, RecordRestored returns the error and changes nothing:
+// the driver then does not complete the session, so the next driver
+// records the pods, or the session's bound ends it cold, which fails the
+// capture being verified (resolveColdVerify).
+func TestNSRestoreRecordsItsPodsOrReportsWhyNot(t *testing.T) {
 	// mode: "" the write succeeds; "fails" it fails; "reply lost" it is
 	// committed and its reply lost (the update errors after it landed).
 	for _, mode := range []string{"", "fails", "reply lost"} {
@@ -1007,18 +1009,18 @@ func TestNSRestoreRecordsItsPodsAndEndsAVerificationWhenItCannot(t *testing.T) {
 			if err := eng.Restore(ctx, view, ph); err != nil {
 				t.Fatalf("restore: %v", err)
 			}
-			// As the driver does once the session is this attempt's
-			// restored (nscapture.Sessions.EndRestore).
-			eng.RecordRestored(ctx, view, ph, time.Minute, ownsAlways)
+			// As the driver does after Complete, before it completes the
+			// session.
+			rerr := eng.RecordRestored(ctx, view, ph, time.Minute, ownsAlways)
 			cm, err := b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(rec.Key), metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
 			}
 			switch d := cm.Data; {
-			case mode == "fails" && d["state"] != criuGroupStateRestoreFailed:
-				t.Fatalf("its restored pods unrecorded, the capture is still %q: nothing verifies it: %v", d["state"], d)
-			case mode != "fails" && (d["state"] != criuGroupStateVerifying || d[groupRestoredPodsKey] == ""):
-				t.Fatalf("the restore did not record its pods for verification: %v", d)
+			case mode == "fails" && (rerr == nil || d["state"] != criuGroupStateVerifying || d[groupRestoredPodsKey] != ""):
+				t.Fatalf("a failed write: err %v, record %v; want the error and the record unchanged", rerr, d)
+			case mode != "fails" && (rerr != nil || d["state"] != criuGroupStateVerifying || d[groupRestoredPodsKey] == ""):
+				t.Fatalf("the restore did not record its pods for verification (err %v): %v", rerr, d)
 			}
 		})
 	}

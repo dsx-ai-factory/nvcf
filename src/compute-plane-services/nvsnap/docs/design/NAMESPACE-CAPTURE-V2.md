@@ -576,9 +576,10 @@ cannot serve again.
      `EndRestore`, `FlipColdSeen`, `BeginRestore`, `Replace`, `Progress`,
      `MembersDeletedOwned`); a placeholder is deleted bound to its UID and
      only while the session, read right before, is still the attempt's
-     (`deleteOwned`); the restored pods go on the record only after
-     `EndRestore` made the session the attempt's `restored`, rechecked on
-     each compare-and-swap try of the record (`RecordRestored`). Restored
+     (`deleteOwned`); the restored pods go on the record only while the
+     session is `restored` and not completed, rechecked on each
+     compare-and-swap try of the record (`RecordRestored`), and before
+     the session is completed. Restored
      marks and registrations are bound to the UIDs of the pods the attempt
      restored into. A restore marks the placeholders it restored into by
      UID (`patchPodUID`), so a same-name replacement is never marked
@@ -597,8 +598,10 @@ cannot serve again.
      that may not pass ends the session cold first (`EndRestored`,
      compare-and-swap, refused once the session is completed), then,
      only after that write landed and fenced on the session being cold,
-     deletes its pods, restored ones too, and with them the registrations
-     they own (owner references): completion and rollback each
+     removes the registrations Complete wrote (`Engine.Unregister`), so
+     traffic stops at once, and deletes its pods, restored ones too; a
+     registration a failed removal left goes with its pod (owner
+     reference): completion and rollback each
      land by one compare-and-swap on the session, and whichever lands
      second changes nothing. One that may pass (a 429, a 5xx, its
      deadline: `RestoreWait`/2, and no later than the session's bound)
@@ -640,10 +643,17 @@ cannot serve again.
      on the session and bound to the pod's UID, the same writes each
      time. The mark records when the restore finished: the restoring
      driver's own time, or for any other driver the session's `decidedAt`
-     (when it became `restored`), never the time of the later write. It then records `completedAt`
-     (`MarkCompleted`, compare-and-swap on the session and its
-     `restorer`, read back and retried when its reply is lost); the pods
-     are recorded by the driver that completed it. Every placeholder's
+     (when it became `restored`), never the time of the later write. It then
+     records the pods on the capture's record (`RecordRestored`: slot
+     order, one history entry per restore, the same write from any
+     driver), and only then `completedAt` (`MarkCompleted`,
+     compare-and-swap on the session and its `restorer`, read back and
+     retried when its reply is lost). A completed session's pods are thus
+     always on the record, wherever a driver stopped; a record write that
+     fails leaves the session uncompleted for the next driver, or its
+     bound. A capture being verified whose session is `restored` and not
+     completed is not orphaned within that bound: its pods are recorded
+     before it completes. Every placeholder's
      agent drives such a session, from a placeholder already marked
      restored too. Past `RestoreWait` after its decision, one still not
      completed is ended cold by any driver (a driver whose record is gone

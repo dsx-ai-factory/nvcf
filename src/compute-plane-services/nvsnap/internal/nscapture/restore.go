@@ -47,16 +47,29 @@ type RestoreEngine interface {
 	// the restored marks' time when this engine did not run the restore
 	// itself, so a container restart since is seen as one after it.
 	Complete(ctx context.Context, rec Record, placeholders []*corev1.Pod, restoredAt time.Time, owns func(context.Context) (bool, error)) error
+	// Unregister removes the registrations Complete wrote for the pods ph
+	// (their DynamoWorkerMetadata), when owns, checked right before, says
+	// the session is still the rollback's, cold: called by a rollback
+	// after its session ended cold, so traffic stops at once rather than
+	// when the pods are deleted and garbage collection removes what they
+	// own. Never for a completed session: EndRestored refuses one.
+	Unregister(ctx context.Context, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error
 	// Delete deletes a placeholder that will not be restored, bound to
 	// its UID; its controller replaces it, and the replacement is
 	// admitted cold by the session.
 	Delete(ctx context.Context, p *corev1.Pod) error
 	// RecordRestored records on the capture's record the placeholders a
-	// restore that took took restored into, once the session says the
-	// restore is this attempt's (Sessions.EndRestore). Every write checks
-	// owns right before it, on each compare-and-swap try of the record: a
-	// newer attempt's session leaves the record as it is.
-	RecordRestored(ctx context.Context, rec Record, placeholders []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error))
+	// restore that took took restored into (verification watches them),
+	// after Complete and before the session is completed
+	// (Sessions.MarkCompleted), so a completed session's pods are always
+	// on the record. Any driver may call it, more than once: the writes
+	// are the same. Every write checks owns (RestoredUncompleted) right
+	// before it, on each compare-and-swap try of the record; once owns
+	// says no, nothing is written and it returns nil (the completion that
+	// follows is refused too). An error is a write that failed: the
+	// session stays restored for the next driver, or its bound ends it
+	// cold.
+	RecordRestored(ctx context.Context, rec Record, placeholders []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error)) error
 }
 
 // ReplacePlaceholders is a restore that did not start because some of its
@@ -420,8 +433,10 @@ func (d *RestoreDriver) finish(ctx context.Context, ns string, rec Record, mine 
 }
 
 // complete makes the pods ph of done, a restored session, serve
-// (Engine.Complete, bounded by RestoreWait/2), records that on the
-// session (markCompleted) and records the pods (Engine.RecordRestored).
+// (Engine.Complete, bounded by RestoreWait/2), records the pods on the
+// capture's record (Engine.RecordRestored), and only then records on the
+// session that they serve (markCompleted): a completed session's pods are
+// on the record, whichever driver completed it and wherever one stopped.
 // Every write is fenced on done (owns, retried while the session cannot
 // be read for a reason that may pass), so any driver may complete a
 // restored session, whichever attempt restored it, and completing it
@@ -443,17 +458,23 @@ func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, don
 	}
 	cctx, cancel := context.WithTimeout(bg, limit)
 	cerr := d.Engine.Complete(cctx, rec, ph, done.DecidedAt, owns)
+	if cerr == nil {
+		// The pods go on the record before the session is completed: a
+		// completed session is never driven again, so a driver that
+		// stops after its completion has already recorded them.
+		if err := d.Engine.RecordRestored(cctx, rec, ph, took, owns); err != nil {
+			cancel()
+			return "", "", fmt.Errorf("restored, and its pods could not be recorded; the next driver completes it, or its bound ends it cold: %w", err)
+		}
+	}
 	cancel()
 	if cerr == nil {
-		completed, mine, err := d.markCompleted(ctx, ns, done)
+		completed, err := d.markCompleted(ctx, ns, done)
 		if err != nil {
 			return "", "", fmt.Errorf("restored, and its completion could not be recorded; the next driver completes it, or its bound ends it cold: %w", err)
 		}
 		if !completed {
 			return OutcomeElsewhere, "restored; the session moved on before its completion was recorded", nil
-		}
-		if mine {
-			d.Engine.RecordRestored(bg, rec, ph, took, d.ownsRetrying(ns, done, SessionRestored))
 		}
 		return OutcomeRestored, "", nil
 	}
@@ -465,8 +486,10 @@ func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, don
 
 // rollback ends done, a restored session not completed, cold with why
 // (Sessions.EndRestored: compare-and-swap, never a completed session),
-// and only then deletes its pods ph, restored ones too, each by UID while
-// the session is still done's, cold (deleteOwned). Completion and
+// and only then removes its pods' registrations (Engine.Unregister) and
+// deletes its pods ph, restored ones too, each by UID, each while the
+// session is still done's, cold (deleteOwned). A registration left by a
+// failed removal goes with its pod (owner reference). Completion and
 // rollback are one compare-and-swap on the session each: whichever lands
 // first wins, and the other changes nothing. A delete that fails is tried
 // again by every driver, and every placeholder's agent, that reads the
@@ -482,6 +505,10 @@ func (d *RestoreDriver) rollback(ctx context.Context, ns string, done *Session, 
 	}
 	cold := *done
 	cold.State = SessionCold
+	ownsCold := func(ctx context.Context) (bool, error) { return d.Sessions.Owns(ctx, ns, &cold, SessionCold) }
+	if err := d.Engine.Unregister(bg, ph, ownsCold); err != nil {
+		d.warn("cannot remove the registrations of the pods being rolled back; they go with the pods", err)
+	}
 	d.deleteOwned(bg, ns, &cold, ph)
 	return OutcomeCold, why, nil
 }
@@ -565,40 +592,37 @@ func (d *RestoreDriver) ownsRetrying(ns string, s *Session, state string) func(c
 // (Sessions.MarkCompleted). A write that failed may have landed (its reply
 // lost): the session is read again, and the write is tried again while the
 // session is still done's and not completed, a few times. completed is
-// whether the session is done's, completed; mine, whether this call
-// completed it (another driver may have).
-func (d *RestoreDriver) markCompleted(ctx context.Context, ns string, done *Session) (completed, mine bool, err error) {
+// whether the session is done's, completed (by this driver or another).
+func (d *RestoreDriver) markCompleted(ctx context.Context, ns string, done *Session) (completed bool, err error) {
 	bg := context.WithoutCancel(ctx)
 	wait := d.Poll
 	if wait == 0 {
 		wait = 5 * time.Second
 	}
-	tried := false
 	for attempt := 1; ; attempt++ {
 		var moved bool
 		var err, gerr error
 		var cur *Session
 		withCallDeadline(bg, func(ctx context.Context) { moved, err = d.Sessions.MarkCompleted(ctx, ns, done) })
 		if moved {
-			return true, true, nil
+			return true, nil
 		}
-		tried = tried || err != nil
 		withCallDeadline(bg, func(ctx context.Context) { cur, gerr = d.Sessions.Get(ctx, ns) })
 		if gerr == nil && owned(cur, done, SessionRestored) && !cur.CompletedAt.IsZero() {
-			return true, tried, nil
+			return true, nil
 		}
 		if gerr == nil && err == nil {
-			return false, false, nil // the session moved on
+			return false, nil // the session moved on
 		}
 		if err == nil {
 			err = gerr
 		}
 		if attempt == 5 {
-			return false, false, err
+			return false, err
 		}
 		d.warn("cannot record the completion; trying again", err)
 		if serr := d.sleep(ctx, wait); serr != nil {
-			return false, false, err
+			return false, err
 		}
 		wait *= 2
 	}

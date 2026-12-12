@@ -46,8 +46,21 @@ type fakeRestorer struct {
 	// onRestore, when set, runs at the start of a restore (outside the
 	// lock): what happens while the restore runs.
 	onRestore func()
-	// recorded counts RecordRestored calls whose owns held.
-	recorded int
+	// recorded counts RecordRestored calls whose owns held; recordedUIDs
+	// are the pods' UIDs the last of them recorded.
+	recorded     int
+	recordedUIDs []string
+	// recordErr, while set, fails RecordRestored's write.
+	recordErr error
+	// unregistered are the pod names Unregister removed registrations
+	// of, while owns held; events, when set, records "unregister" and
+	// "delete" in call order.
+	unregistered []string
+	events       *[]string
+	// completeCalls counts every Complete call, owned or not.
+	completeCalls int
+	// onUnregister, when set, runs as Unregister is called.
+	onUnregister func()
 	// completed counts Complete calls whose owns held; completeErr fails
 	// them.
 	completed   int
@@ -83,16 +96,31 @@ func (f *fakeRestorer) Restore(_ context.Context, _ Record, ph []*corev1.Pod) er
 	return f.err
 }
 
-func (f *fakeRestorer) RecordRestored(ctx context.Context, _ Record, _ []*corev1.Pod, _ time.Duration, owns func(context.Context) (bool, error)) {
+func (f *fakeRestorer) RecordRestored(ctx context.Context, _ Record, ph []*corev1.Pod, _ time.Duration, owns func(context.Context) (bool, error)) error {
 	ok, err := owns(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err == nil && ok {
-		f.recorded++
+	if err != nil {
+		return err
 	}
+	if !ok {
+		return nil
+	}
+	if f.recordErr != nil {
+		return f.recordErr
+	}
+	f.recorded++
+	f.recordedUIDs = f.recordedUIDs[:0]
+	for _, p := range ph {
+		f.recordedUIDs = append(f.recordedUIDs, string(p.UID))
+	}
+	return nil
 }
 
 func (f *fakeRestorer) Complete(ctx context.Context, _ Record, ph []*corev1.Pod, _ time.Time, owns func(context.Context) (bool, error)) error {
+	f.mu.Lock()
+	f.completeCalls++
+	f.mu.Unlock()
 	ok, err := owns(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -112,8 +140,30 @@ func (f *fakeRestorer) Complete(ctx context.Context, _ Record, ph []*corev1.Pod,
 	return nil
 }
 
+func (f *fakeRestorer) Unregister(ctx context.Context, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
+	if f.onUnregister != nil {
+		f.onUnregister()
+	}
+	ok, err := owns(ctx)
+	if err != nil || !ok {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range ph {
+		f.unregistered = append(f.unregistered, p.Name)
+	}
+	if f.events != nil {
+		*f.events = append(*f.events, "unregister")
+	}
+	return nil
+}
+
 func (f *fakeRestorer) Delete(_ context.Context, p *corev1.Pod) error {
 	f.mu.Lock()
+	if f.events != nil {
+		*f.events = append(*f.events, "delete")
+	}
 	f.deleted = append(f.deleted, p.Name)
 	hook := f.onDelete
 	err := f.deleteErr

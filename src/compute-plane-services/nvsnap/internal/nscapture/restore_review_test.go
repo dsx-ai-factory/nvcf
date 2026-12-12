@@ -533,8 +533,8 @@ func TestRollbackLeavesACompletedSessionAlone(t *testing.T) {
 	}
 	out, detail, err := d.complete(ctx, ns, b.rec, sess, ph, 0)
 	s := seenSession(t, b, ns)
-	if err != nil || out != OutcomeElsewhere || len(eng.deleted) != 0 || s.State != SessionRestored || s.CompletedAt.IsZero() {
-		t.Fatalf("%s %q %v; deleted %v; session %s completed %v", out, detail, err, eng.deleted, s.State, s.CompletedAt)
+	if err != nil || out != OutcomeElsewhere || len(eng.deleted) != 0 || len(eng.unregistered) != 0 || s.State != SessionRestored || s.CompletedAt.IsZero() {
+		t.Fatalf("%s %q %v; deleted %v, unregistered %v; session %s completed %v", out, detail, err, eng.deleted, eng.unregistered, s.State, s.CompletedAt)
 	}
 }
 

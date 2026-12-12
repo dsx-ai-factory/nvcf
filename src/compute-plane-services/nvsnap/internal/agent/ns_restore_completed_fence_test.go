@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,5 +112,168 @@ func TestSweepEndsStrandedRestoreSessions(t *testing.T) {
 	}
 	if s, err := b.n.sessions.Get(ctx, "sr-fresh"); err != nil || s.State != nscapture.SessionPending {
 		t.Fatalf("a session within its bound was ended: %+v %v", s, err)
+	}
+}
+
+// A driver that stops right after its completedAt write landed has
+// already put the restored pods on the record: the driver records them
+// before it completes the session, and a completed session is not driven
+// again. Three recovery drives then change nothing, the record holds the
+// pods' UIDs, and verification of the capture is not orphaned. External
+// review pass 15 (P2): on fe8b6d4bb the pods were recorded after the
+// completion, by the completing driver only, and were lost with it.
+func TestNSRestoreADriverThatStopsAfterCompletionLeavesThePodsRecorded(t *testing.T) {
+	b := newCrossBed(t)
+	view, ph, _ := b.collisionBed(t, "10.1.0.6")
+	ctx := context.Background()
+	key, claim := view.Key, "claim-x"
+	cms := b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace())
+	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[nsClaimKey], cm.Data["startedAt"] = claim, time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s := &nscapture.Sessions{Client: b.kc, Namespace: b.a.criuFailedNamespace(), Config: nscapture.DefaultConfig()}
+	if err := s.Reset(ctx, "a", key, claim); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := s.Get(ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uids := make([]string, len(ph))
+	for i, p := range ph {
+		p.Annotations[nscapture.SessionIDAnnotation] = nscapture.SessionID(sess)
+		if _, err := b.kc.CoreV1().Pods("a").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		uids[i] = string(p.UID)
+	}
+	if moved, err := s.BeginRestore(ctx, "a", sess, "stopped"); !moved || err != nil {
+		t.Fatalf("begin %v %v", moved, err)
+	}
+	mine := *sess
+	mine.State, mine.Restorer, mine.Restored = nscapture.SessionRestoring, "stopped", uids
+	if moved, err := s.EndRestore(ctx, "a", &mine, nscapture.SessionRestored, ""); !moved || err != nil {
+		t.Fatalf("end %v %v", moved, err)
+	}
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig(), sessions: s}
+	d := &nscapture.RestoreDriver{Sessions: s, Engine: &nsRestoreEngine{n: n, log: quietEntry()}, Poll: time.Millisecond,
+		Pods: func(ctx context.Context, ns string) ([]corev1.Pod, error) {
+			l, err := b.kc.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			return l.Items, nil
+		}}
+	stopped := errors.New("the driver stopped after its completion landed")
+	died := false
+	b.kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		cm, _ := act.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		if died || cm == nil || cm.Name != nscapture.SessionName("a") || cm.Data["completedAt"] == "" {
+			return false, nil, nil
+		}
+		died = true
+		if err := b.kc.Tracker().Update(act.GetResource(), cm, act.GetNamespace()); err != nil {
+			t.Errorf("land the completion: %v", err)
+		}
+		panic(stopped)
+	})
+	func() {
+		defer func() {
+			if r := recover(); r != nil && r != stopped {
+				panic(r)
+			}
+		}()
+		out, detail, err := d.Drive(ctx, "a", view)
+		t.Fatalf("the driver did not reach its completion: %s %q %v", out, detail, err)
+	}()
+	for i := 0; i < 3; i++ {
+		if out, detail, err := d.Drive(ctx, "a", view); err != nil || out != nscapture.OutcomeElsewhere {
+			t.Fatalf("recovery %d: %s %q %v", i, out, detail, err)
+		}
+	}
+	rd, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range uids {
+		if !strings.Contains(rd.Data[groupRestoredPodsKey], u+"/") {
+			t.Errorf("restored pod %s is not on the record: %q", u, rd.Data[groupRestoredPodsKey])
+		}
+	}
+	final, err := s.Get(ctx, "a")
+	if err != nil || final.CompletedAt.IsZero() {
+		t.Fatalf("session %+v %v: not completed", final, err)
+	}
+	if why := verifyOrphaned(rd.Data, key, final, s.ExpiredWhy(final), time.Now().Add(2*verifyOrphanAfter)); why != "" {
+		t.Fatalf("verification is orphaned: %s", why)
+	}
+}
+
+// Any driver may record a restore, the pods in any order: the record
+// gets the pods in slot order and one history entry, its leader slot 0's
+// pod, however many times it is recorded.
+func TestNSRestoreRecordRestoredIsTheSameFromAnyDriver(t *testing.T) {
+	b := newCrossBed(t)
+	view, ph, _ := b.collisionBed(t, "10.1.0.6")
+	ctx := context.Background()
+	n := &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}
+	e := &nsRestoreEngine{n: n, log: quietEntry()}
+	yes := func(context.Context) (bool, error) { return true, nil }
+	for _, order := range [][]*corev1.Pod{{ph[2], ph[0], ph[1]}, ph, {ph[1], ph[2], ph[0]}} {
+		if err := e.RecordRestored(ctx, view, order, time.Minute, yes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cm, err := b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(view.Key), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	for _, p := range ph {
+		want = append(want, string(p.UID)+"/main")
+	}
+	if got := cm.Data[groupRestoredPodsKey]; got != strings.Join(want, ",") {
+		t.Fatalf("restored pods %q, want slot order %q", got, strings.Join(want, ","))
+	}
+	if h := strings.Fields(cm.Data[groupRestoresKey]); len(h) != 1 || !strings.HasSuffix(h[0], "="+string(ph[0].UID)) {
+		t.Fatalf("history %q: want one entry, led by slot 0's pod %s", cm.Data[groupRestoresKey], ph[0].UID)
+	}
+}
+
+// A rollback's Unregister removes the registrations Complete wrote while
+// the pods still exist, before any garbage collection; one whose session
+// is no longer the rollback's (owns says no) removes nothing. Round-6
+// review.
+func TestNSRestoreUnregisterRemovesTheRegistrationsBeforeThePodsGo(t *testing.T) {
+	for _, owned := range []bool{true, false} {
+		t.Run(map[bool]string{true: "cold, the rollback's", false: "not the rollback's"}[owned], func(t *testing.T) {
+			b := newCrossBed(t)
+			view, ph, _ := b.collisionBed(t, "10.1.0.6")
+			ctx := context.Background()
+			e := &nsRestoreEngine{n: &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}, log: quietEntry()}
+			if err := e.Complete(ctx, view, ph, time.Time{}, func(context.Context) (bool, error) { return true, nil }); err != nil {
+				t.Fatal(err)
+			}
+			api := b.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("a")
+			l, _ := api.List(ctx, metav1.ListOptions{})
+			before := len(l.Items)
+			if err := e.Unregister(ctx, ph, func(context.Context) (bool, error) { return owned, nil }); err != nil {
+				t.Fatal(err)
+			}
+			l, _ = api.List(ctx, metav1.ListOptions{})
+			pods, _ := b.kc.CoreV1().Pods("a").List(ctx, metav1.ListOptions{})
+			want := 0
+			if !owned {
+				want = before
+			}
+			if before == 0 || len(l.Items) != want || len(pods.Items) != len(ph) {
+				t.Fatalf("registrations %d before, %d after (want %d); pods %d of %d", before, len(l.Items), want, len(pods.Items), len(ph))
+			}
+		})
 	}
 }

@@ -994,8 +994,11 @@ func ownSession(d map[string]string, key string, sess *nscapture.Session) bool {
 // published verifying with no session opened (none, or an older
 // capture's); its session pending or restoring past its wait with no
 // pods recorded (the members ran on, or the restore's writes were lost;
-// nothing admitted drives it); or restored with its pods unrecorded
-// (verification reads only those).
+// nothing admitted drives it); restored, not completed, past its wait; or
+// completed with its pods unrecorded (verification reads only those; the
+// driver records them before it completes the session, so only a record
+// rewritten since leaves this). A restored session not yet completed, within
+// its wait, is still being completed: its pods are recorded first.
 func verifyOrphaned(d map[string]string, key string, sess *nscapture.Session, expired string, now time.Time) string {
 	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateVerifying || d["sourceNamespace"] == "" {
 		return ""
@@ -1011,7 +1014,7 @@ func verifyOrphaned(d map[string]string, key string, sess *nscapture.Session, ex
 		return "its namespace's restore session is another capture's"
 	case d[groupRestoredPodsKey] != "":
 		return ""
-	case sess.State == nscapture.SessionRestored:
+	case sess.State == nscapture.SessionRestored && !sess.CompletedAt.IsZero():
 		return "its verify restore's pods were not recorded"
 	case expired != "":
 		return "its restore session is " + sess.State + " past its wait: " + expired
@@ -1961,59 +1964,74 @@ func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph
 	return nil
 }
 
-// RecordRestored is nscapture.RestoreEngine.RecordRestored: the driver
-// calls it once the session says the restore is its attempt's.
-func (e *nsRestoreEngine) RecordRestored(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error)) {
+// Unregister is nscapture.RestoreEngine.Unregister: the registrations
+// owned by the pods ph are removed (deleteRegistrationsOf, bounded), once
+// owns says the session is still the rollback's, cold.
+func (e *nsRestoreEngine) Unregister(ctx context.Context, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
+	ok, err := owns(ctx)
+	if err != nil {
+		return fmt.Errorf("read the restore session: %w", err)
+	}
+	if !ok {
+		return nil
+	}
+	return e.n.a.deleteRegistrationsOf(ctx, ph)
+}
+
+// RecordRestored is nscapture.RestoreEngine.RecordRestored: any driver
+// calls it after Complete and before the session is completed.
+func (e *nsRestoreEngine) RecordRestored(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error)) error {
 	if len(ph) == 0 {
-		return
+		return nil
+	}
+	// In slot order, as Complete took them: whichever driver records the
+	// restore writes the same pods and the same leader (slot 0's pod).
+	ph, err := inSlotOrder(rec, ph)
+	if err != nil {
+		return err
 	}
 	uids := make([]string, 0, len(ph))
 	for _, p := range ph {
 		uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 	}
-	e.recordRestoredPods(ctx, rec.Key, ph[0].Annotations[webhook.CRIURestoreAnnotation], uids, took, ph[0].UID, owns)
+	return e.recordRestoredPods(ctx, rec.Key, ph[0].Annotations[webhook.CRIURestoreAnnotation], uids, took, ph[0].UID, owns)
 }
 
 // recordRestoredPods records on the record of key the pods restore id
 // made (verification watches them, restored_verify.go) and the restore's
-// history. When that write fails, a capture of id still being verified
-// is ended (restore-failed): with its restored pods unrecorded it is never
-// verified, and left verifying it refuses every other namespace of the
-// configuration until its own ends. Both writes are made only while owns
-// says the restore attempt still has the namespace, checked on each
+// history, once per restore (by the leader's UID uid): any driver may
+// record the same restore again. Each write is made only while owns says
+// the session is still restored and not completed, checked on each
 // compare-and-swap try of the record (updateGroupRecord): a newer
 // attempt's record write conflicts with it, and the try that follows sees
-// the newer attempt. A session that cannot be read writes nothing.
-func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, took time.Duration, uid types.UID, owns func(context.Context) (bool, error)) {
+// the newer attempt. Lost (owns says no), it writes nothing and returns
+// nil; a session that cannot be read, or a write that fails, is an error,
+// on which the session is not completed: the next driver records it, or
+// the session's bound ends it cold, which fails a capture being verified
+// (resolveColdVerify).
+func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, took time.Duration, uid types.UID, owns func(context.Context) (bool, error)) error {
 	now, pods := time.Now(), strings.Join(uids, ",")
-	stillOwns := func() bool {
-		ok, err := owns(ctx)
-		return err == nil && ok
-	}
-	lost := false
+	var lost bool
+	var oerr error
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		if lost = !stillOwns(); lost {
+		ok, err := owns(ctx)
+		lost, oerr = err == nil && !ok, err
+		if !ok || err != nil {
 			return false
 		}
 		changed := recordRestored(d, id, pods)
 		return recordRestoreHistory(d, id, now, took, uid) || changed
 	})
-	if lost {
-		e.log.WithField("record", key).Warn("namespace restore: a newer attempt has the namespace; this restore's pods are not recorded")
-		return
+	switch {
+	case oerr != nil:
+		return fmt.Errorf("read the restore session: %w", oerr)
+	case lost:
+		e.log.WithField("record", key).Warn("namespace restore: the session is no longer this restore's to complete; its pods are not recorded")
+		return nil
+	case err == nil || apierrors.IsNotFound(err):
+		return nil
 	}
-	if err == nil || apierrors.IsNotFound(err) {
-		return
-	}
-	e.log.WithError(err).Warn("namespace restore: cannot record the restored pods; a capture being verified by this restore is ended")
-	why := "its verify restore's pods could not be recorded, so it cannot be verified: " + err.Error()
-	if err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		// Read again: the write may have landed with only its reply lost,
-		// and then the pods are recorded and verification runs.
-		return stillOwns() && recordOf(d, id) && d["state"] == criuGroupStateVerifying && d[groupRestoredPodsKey] != pods && endCapture(d, d[nsClaimKey], why)
-	}); err != nil && !apierrors.IsNotFound(err) {
-		e.log.WithError(err).WithField("record", key).Error("namespace restore: cannot end a capture whose verification cannot run; it stays verifying until its namespace ends")
-	}
+	return fmt.Errorf("record the restored pods: %w", err)
 }
 
 // writeNamespaceRegistrations prepares, for each GPU member's placeholder
