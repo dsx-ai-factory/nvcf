@@ -115,6 +115,7 @@ where the files column says.
 | `nvsnap.io/nixl-pause` | `NIXLPauseAnnotation` (internal/webhook/gpushare.go) | Opts a gpushare pod in to nixl-pause when it is "true" and webhook.nixlPause.enabled is on (default off; alone, the annotation does nothing). |
 | `nvsnap.io/ns-fingerprint` | `FingerprintAnnotation` (internal/nscapture/slot.go) | Stamps a member with the fingerprint of its spec as it was submitted, before any admission patch: the capture reads the stamp, since the running pod's spec carries the webhook's patches. |
 | `nvsnap.io/ns-session` | `SessionAnnotation` (internal/nscapture/session.go) | Names the namespace capture record a placeholder was admitted to restore from, through its namespace's restore session. |
+| `nvsnap.io/ns-session-id` | `SessionIDAnnotation` (internal/nscapture/session.go) | Is the session, by SessionID, a placeholder was admitted under: what a restore that failed after it ran ends is that session's pods, never those of a session opened since for a newer capture of the same record. |
 | `nvsnap.io/ns-slot` | `SlotAnnotation` (internal/nscapture/session.go) | Is the slot, by index in the record, a placeholder holds in its namespace's restore session. |
 | `nvsnap.io/path` | `annPath` (internal/server/manifests.go) |  |
 | `nvsnap.io/per-capture` | inline: internal/checkpointstore/percapture_pvc.go, internal/checkpointstore/promoter_shared.go, internal/checkpointstore/promoter_snapshot.go |  |
