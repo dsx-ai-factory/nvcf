@@ -3418,12 +3418,13 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	}
 	if includeRestored {
 		// A restored rank whose container is ready with no engine in it
-		// is routed to while its registration lasts: the other ranks'
-		// registrations go first, with one cleanup; failRestored removed
-		// the failed rank's (leader) already. Not a companion's: another
-		// live leader may claim it after the list above, and keep it
-		// (deleteCompanionUnlessClaimed); its registration goes with it.
-		var ranks []*corev1.Pod
+		// is routed to while its registration lasts: every rank's
+		// registration goes first, with one cleanup, the leader's too
+		// (its delete may fail, and a failed mark or publication ends
+		// here with no failRestored before it). Not a companion's:
+		// another live leader may claim it after the list above, and keep
+		// it (deleteCompanionUnlessClaimed); its registration goes with it.
+		ranks := []*corev1.Pod{leader}
 		for _, p := range members {
 			if p.UID != leader.UID && !isCompanion(p) {
 				ranks = append(ranks, p)
