@@ -230,6 +230,16 @@ func StringCopy(s *string) *string {
 }
 
 // StringGoString returns the value of the string for printing in a string.
+func SecretGoString(s *string) string {
+	if s == nil {
+		return "(*string)(nil)"
+	}
+	if *s == "" {
+		return `""`
+	}
+	return `"<redacted>"`
+}
+
 func StringGoString(s *string) string {
 	if s == nil {
 		return "(*string)(nil)"
