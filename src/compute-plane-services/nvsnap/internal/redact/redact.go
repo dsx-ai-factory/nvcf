@@ -64,6 +64,21 @@ var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 // only at its end (SECRET_KEY_BASE, DB_PASSWORD_ENC), and its value.
 var secretEnvNameRE = regexp.MustCompile(`\b((?:[A-Z0-9]+_)*(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*["']?)[^\s"']+`)
 
+// secretEnvNameWhole is the same name with a value the pattern above would
+// cut short: quoted ("…" or '…', to its closing quote or the line's end)
+// or structured ({…} or […], to the line's end). It is replaced whole.
+var secretEnvNameWhole = []struct {
+	re   *regexp.Regexp
+	with string
+}{
+	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)"(?:[^"\\\r\n]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\""},
+	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)'(?:[^'\\\r\n]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'"},
+	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)[\[{][^\r\n]*`), "${1}" + Mark},
+}
+
+// secretEnvWords are the secret words secretEnvName finds inside a name.
+const secretEnvWords = `(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)`
+
 // barePath matches a path with a query or a fragment and no scheme (an
 // HTTP probe's path, a request line's target): the path is kept.
 var barePathRE = regexp.MustCompile(`(^|[\s"'(=:,\[])(/[^\s?#"'<>\x60\\]*)[?#][^\s"'<>\x60\\]*`)
@@ -163,6 +178,9 @@ func String(s string) string {
 	}
 	s = ansiRE.ReplaceAllString(s, "")
 	s = userinfoRE.ReplaceAllString(s, "${1}"+Mark+"@")
+	for _, p := range secretEnvNameWhole {
+		s = p.re.ReplaceAllString(s, p.with)
+	}
 	s = secretEnvNameRE.ReplaceAllString(s, "${1}"+Mark)
 	s = urlRE.ReplaceAllStringFunc(s, allowURL)
 	s = barePathRE.ReplaceAllString(s, "${1}${2}?"+Mark)
@@ -416,14 +434,13 @@ func allowURL(u string) string {
 }
 
 // slashedUserinfo is where the "@" ends a userinfo with an unencoded "/"
-// in its password (user:pa/ss@host), or -1: an "@" before the query, after
-// a ":" that comes before the first "/" and is not a port's.
+// in its password (user:pa/ss@host, user:a/b?c@host), or -1: the last
+// "@", after a ":" that comes before the first "/" and is not a port's.
+// The "@" is looked for past a "?" or "#" too: before the userinfo ends,
+// they are the password's. An "@" in a query after such a userinfo
+// replaces more than the userinfo, never less.
 func slashedUserinfo(rest string) int {
-	q := strings.IndexAny(rest, "?#")
-	if q < 0 {
-		q = len(rest)
-	}
-	at := strings.LastIndex(rest[:q], "@")
+	at := strings.LastIndex(rest, "@")
 	if at < 0 {
 		return -1
 	}

@@ -459,7 +459,8 @@ func (a *Agent) recordLogScan(ctx context.Context, pod *corev1.Pod, container st
 // logFailedRunSignatures logs, as msg, where container's failed run's log
 // is and the failures it shows (scanTenantLog): never a line of it.
 //
-// It reports whether it logged: false when the log could not be read.
+// It reports whether it logged: false when the log could not be read or
+// was empty (the kubelet may not have it yet), so a caller can try again.
 func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string) bool {
 	// Bounded by failureEvidenceBudget, so a stalled API server cannot hold
 	// the pod informer's handler (the first failed run's path passes its
@@ -473,6 +474,10 @@ func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, con
 	if !s.Err.Empty() && s.Lines == 0 {
 		span.SetStatus(codes.Error, "read the failed run's log")
 		l.WithFields(s.fields()).Info("gpushare: cannot read the failed run's log")
+		return false
+	}
+	if s.Lines == 0 {
+		l.WithFields(s.fields()).Info("gpushare: the failed run's log is empty")
 		return false
 	}
 	l.WithFields(s.fields()).Warn(msg)
