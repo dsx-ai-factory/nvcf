@@ -563,3 +563,23 @@ func TestGroupRestore_ForwardsPlaceholderUID(t *testing.T) {
 		t.Fatalf("restore requests bound to %v; want new-1 to its UID, new-0 to none", got)
 	}
 }
+
+// A member refused because its own earlier restore did not finish: the
+// error stays errRestoreUnsettled, and a caller that did not keep the
+// failed pods still has them deleted, so the peers' locks go with them.
+func TestGroupRestore_UnsettledMemberStillDeletesTheTargetPods(t *testing.T) {
+	h := newGroupRestoreHarness(t, groupCkpts())
+	h.failCkpt = "c1"
+	h.failText = fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errRestoreUnsettled).Error()
+	kc := groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := h.a.groupRestore(ctx, groupRestoreReq(), quietFabricLog())
+	if !errors.Is(err, errRestoreUnsettled) {
+		t.Fatalf("err = %v, want errRestoreUnsettled", err)
+	}
+	pods, _ := kc.CoreV1().Pods("llm").List(ctx, metav1.ListOptions{})
+	if len(pods.Items) != 0 || res == nil || len(res.DeletedPods) != 2 {
+		t.Errorf("%d target pods left; an unsettled member's instance loses its pods as after any failure", len(pods.Items))
+	}
+}

@@ -375,13 +375,8 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if len(failed) == 0 {
 		return res, nil
 	}
-	if membersUnsettled(res.Members) {
-		// A member runs a GPU process from a restore of it that did not
-		// finish: half restored, maybe. Not counted as restored, nor
-		// against the capture: the instance starts again.
-		return res, fmt.Errorf("%w: %w", errRestoreUnsettled, membersFailed("group restore", res.Session, len(res.Members), failed))
-	}
-	if allRefusedAsRestored(res.Members) {
+	unsettled := membersUnsettled(res.Members)
+	if !unsettled && allRefusedAsRestored(res.Members) {
 		// Every member already runs its restored engine: an agent that
 		// restarted after the restore, before it marked the pods.
 		log.Warn("group restore: every member already runs a restored engine; nothing to do")
@@ -398,6 +393,12 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 			}
 			res.DeletedPods = append(res.DeletedPods, name)
 		}
+	}
+	if unsettled {
+		// A member runs a GPU process from a restore of it that did not
+		// finish: half restored, maybe. Not counted as restored, nor
+		// against the capture: the instance starts again.
+		return res, fmt.Errorf("%w: %w", errRestoreUnsettled, membersFailed("group restore", res.Session, len(res.Members), failed))
 	}
 	if nixlResumeUnavailable(res.Members) {
 		// A member's node cannot bring its paused NIXL KV connector back:

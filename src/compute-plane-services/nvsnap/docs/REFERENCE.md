@@ -280,3 +280,4 @@ API is specified in [openapi.yaml](../internal/server/openapi.yaml).
 | `/v1/restore/prep` | POST | `startRestorePrepHandler`: Nvsnap#202: async overlay-prep for nvsnap-mount-prep init container. |
 | `/v1/restore/prep/{pod-uid}` | GET | `statusRestorePrepHandler` |
 | `/v1/restore/prep/{pod-uid}` | DELETE | `cleanupRestorePrepHandler` |
+| `/v1/restore/unsettled/{pod-uid}` | GET | `restoreUnsettledHandler`: A group restore's leader asks each other rank's node whether the rank's earlier restore is unsettled (restore_unsettled_http.go). |

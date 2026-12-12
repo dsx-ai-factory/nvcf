@@ -110,6 +110,7 @@ go_library(
         "restore_scope.go",
         "restore_span_learned.go",
         "restore_trust.go",
+        "restore_unsettled_http.go",
         "restore_v2.go",
         "restored_condition.go",
         "restored_stacks.go",

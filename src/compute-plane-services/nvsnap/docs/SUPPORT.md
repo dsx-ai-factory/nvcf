@@ -54,12 +54,15 @@ A group restore names its ranks in the group record (`watchedPods`, kept across 
 recapture's takeover of the record) before it writes their registrations and marks them restored; when it cannot, it
 removes their registrations and deletes them (`restoreGroup`, `internal/agent/criu_group.go`). `watchedPods` holds up
 to 1024 ranks: past that, the entries of pods that are gone make room, and a record full of running ranks takes no
-more, so the new instance starts again rather than run unwatched (`recordWatched`). After an agent restart, nothing of
+more, so the new instance starts again rather than run unwatched (`recordWatched`). Gone means missing from a pod list
+taken after the entry was read, so an entry another leader adds meanwhile stays. After an agent restart, nothing of
 a lone restore runs into a pod whose earlier restore left its marker until recovery settles the marker; a marker that
 outlives recovery's 24 h replaces the pod (`errRestoreUnsettled`, `internal/agent/criu_auto_restore.go`). A group
-restore waits the same way while its leader's node holds such a marker for a rank, and a member's agent answers that
-its pod's restore did not finish rather than that it already runs, which fails the group restore without counting
-against the capture (`refuseRunningTarget`, `internal/agent/restore_v2.go`).
+restore waits the same way, with no registration or identity claim written, while any rank's node holds such a marker:
+the leader reads its own node's markers and asks each other rank's node's agent (`GET /v1/restore/unsettled/{pod-uid}`,
+`internal/agent/restore_unsettled_http.go`), and an agent that does not answer counts as unsettled. A member's agent
+answers that its pod's restore did not finish rather than that it already runs, which fails the group restore without
+counting against the capture, after its target pods are deleted (`refuseRunningTarget`, `internal/agent/restore_v2.go`).
 
 A multi-node gang on Kubernetes discovery is captured when its followers own no registration, provided its leader
 registered and its Dynamo container is Ready through a readiness probe, and the followers' have none: the followers

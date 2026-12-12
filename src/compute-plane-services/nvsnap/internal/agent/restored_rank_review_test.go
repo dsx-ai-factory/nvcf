@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -299,5 +302,141 @@ func TestEndGroup_ListFailureReleasesTheAttempt(t *testing.T) {
 	c.failGroup(ctx, leader, "k1", false, errors.New("cannot record the restored pods"), c.a.log.WithField("t", 1))
 	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
 		t.Error("the leader's attempt is still held after its cleanup could not list the pods: no later event retries it")
+	}
+}
+
+// Pruning the gone ranks to make room uses a pod list taken after the
+// record was read: an entry another leader commits after that list is
+// not in it, and stays watched.
+func TestRestoreGroup_WatchedPruneKeepsRanksCommittedAfterTheList(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	var entries []string
+	for i := 0; i < groupWatchedPodsMax; i++ {
+		entries = append(entries, fmt.Sprintf("old-%d/engine", i))
+	}
+	setRecord(t, kc, map[string]string{groupWatchedPodsKey: strings.Join(entries, ",")})
+	cmGVR := corev1.SchemeGroupVersion.WithResource("configmaps")
+	kc.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() != metav1.NamespaceAll {
+			return false, nil, nil
+		}
+		// Another leader commits its rank after this list: its pod is
+		// not in it.
+		o, err := kc.Tracker().Get(cmGVR, "nvsnap-system", criuGroupConfigMapName("k1"))
+		if err != nil {
+			t.Error(err)
+			return false, nil, nil
+		}
+		cm := o.(*corev1.ConfigMap).DeepCopy()
+		if !strings.Contains(cm.Data[groupWatchedPodsKey], "late-1/") {
+			cm.Data[groupWatchedPodsKey] += ",late-1/engine"
+			if err := kc.Tracker().Update(cmGVR, cm, "nvsnap-system"); err != nil {
+				t.Error(err)
+			}
+		}
+		return false, nil, nil
+	})
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	w := cm.Data[groupWatchedPodsKey]
+	if !strings.Contains(w, "late-1/engine") {
+		t.Errorf("a rank committed after the pod list was pruned: %.80q", w)
+	}
+	if strings.Contains(w, "old-0/") {
+		t.Errorf("the gone ranks were not pruned: %.80q", w)
+	}
+}
+
+// A rank on another node whose agent reports its earlier restore
+// unsettled gets no registration, no identity claim, no restore and no
+// mark; nor does any rank while that agent cannot be asked. Asked again
+// once the attempt is released.
+func TestRestoreGroup_RemoteUnsettledRankGetsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ask  func(node string) (bool, error)
+	}{
+		{"unsettled", func(node string) (bool, error) { return node == "node-kimi-1", nil }},
+		{"unreachable", func(node string) (bool, error) {
+			if node == "node-kimi-1" {
+				return false, errors.New("connection refused")
+			}
+			return false, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, leader, dyn := kubeGroupRestoreFixture(t)
+			ctx := context.Background()
+			var asked []string
+			savedAsk := remoteRestoreUnsettled
+			t.Cleanup(func() { remoteRestoreUnsettled = savedAsk })
+			remoteRestoreUnsettled = func(_ context.Context, _ *Agent, node, _ string) (bool, error) {
+				asked = append(asked, node)
+				return tc.ask(node)
+			}
+			ran := false
+			saved := restoreInstance
+			t.Cleanup(func() { restoreInstance = saved })
+			restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+				ran = true
+				return &GroupRestoreResult{}, nil
+			}
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			c.restoreGroup(rctx, leader, "k1", 2)
+			if !slices.Contains(asked, "node-kimi-1") {
+				t.Fatalf("the follower's node was not asked (asked %v)", asked)
+			}
+			if ran {
+				t.Error("the instance was restored while a remote rank's restore is unsettled")
+			}
+			for _, n := range []string{"kimi-0", "kimi-1"} {
+				if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("fn").Get(ctx, n, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+					t.Errorf("%s: registration written (get err %v)", n, err)
+				}
+				p, _ := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
+				if p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+					t.Errorf("%s marked restored", n)
+				}
+			}
+			if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+				t.Error("the leader's attempt is held: the restore is never tried again")
+			}
+		})
+	}
+}
+
+// The agent answers whether its node's marker leaves a pod's restore
+// unsettled, and the leader's client reads the answer.
+func TestRestoreUnsettledEndpoint(t *testing.T) {
+	a := &Agent{log: logrus.New()}
+	a.config.CheckpointDir = t.TempDir()
+	writeRestoreMarker(t, a, "fn", "kimi-1", "u1")
+	router := mux.NewRouter()
+	router.Use(pathVarGuard)
+	router.HandleFunc("/v1/restore/unsettled/{pod-uid}", a.restoreUnsettledHandler).Methods("GET")
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+	ctx := context.Background()
+	for uid, want := range map[string]bool{"u1": true, "u2": false} {
+		got, err := getRestoreUnsettled(ctx, srv.Client(), srv.URL, uid)
+		if err != nil || got != want {
+			t.Errorf("%s: unsettled=%v err=%v, want %v", uid, got, err, want)
+		}
+	}
+	if _, err := getRestoreUnsettled(ctx, srv.Client(), srv.URL, "..%2f..%2fetc"); err == nil {
+		t.Error("an invalid UID was answered")
+	}
+	if _, err := getRestoreUnsettled(ctx, srv.Client(), srv.URL+"/nowhere", "u1"); err == nil {
+		t.Error("a missing endpoint read as settled")
 	}
 }
