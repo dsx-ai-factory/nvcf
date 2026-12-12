@@ -20,6 +20,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -141,40 +142,79 @@ func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, lo
 	return newGPUShareEvidence(pod, name, t, evs).encode()
 }
 
+// runLogReads is what the reads of one failed run's log got so far: the
+// best part read, the one with the most lines, of that run (verified).
+type runLogReads struct {
+	mu   sync.Mutex
+	best logScan
+}
+
+// keep keeps s when it is the best part read so far.
+func (r *runLogReads) keep(s logScan) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.Lines > r.best.Lines {
+		r.best = s
+	}
+}
+
+// logBest logs the best part read, as msg, at Warn, and reports whether
+// there was one.
+func (r *runLogReads) logBest(log *logrus.Entry, container, msg string) bool {
+	r.mu.Lock()
+	best := r.best
+	r.mu.Unlock()
+	if best.Lines == 0 {
+		return false
+	}
+	log.WithField("container", container).WithFields(best.fields()).Warn(msg + " (part of it: no read was whole)")
+	return true
+}
+
 // logFailedRunSignatures logs, as msg, where container's failed run's log
 // is and the failures it shows (scanTenantLog): never a line of it.
 //
-// It reports whether it is done: the log was read whole, to its end, and
-// logged. A read cut short (a reset stream, the budget), empty (the
-// kubelet may not have it yet) or failed is not: a caller can read again,
-// and nothing is logged as the run's until then, because the crash's
-// line is often past the cut. On the last try (last), what was read is
-// logged, with its error, and it is done.
-func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string, last bool) bool {
+// It reports whether it is done: the log was read whole, to its end, it
+// is the run's (verified, not a later run's), and it was logged. A read
+// cut short (a reset stream, the budget), empty (the kubelet may not have
+// it yet), failed or unverified is not: a caller can read again, and
+// nothing is logged as the run's until then, because the crash's line is
+// often past the cut. A part read of the run is kept in reads. On the
+// last try (last), or once ctx is done, the best part read is logged at
+// Warn, and it is done.
+func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string, reads *runLogReads, last bool) bool {
 	lctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
 	defer cancel()
 	lctx, span := tracing.Tracer().Start(lctx, "gpushare.evidence.log_scan", trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
 	s := a.scanFailedRun(lctx, pod, container)
 	l := log.WithField("container", container).WithFields(s.fields())
-	if !s.Err.Empty() {
+	if !s.Err.Empty() || s.Pointer.Unverified {
 		span.SetStatus(codes.Error, "read the failed run's log")
 	}
-	switch {
-	case s.Err.Empty() && s.Lines > 0:
+	ours := s.Lines > 0 && !s.Pointer.Unverified
+	if ours && s.Err.Empty() {
 		l.Warn(msg)
 		return true
-	case last && s.Lines > 0:
-		l.Warn(msg + " (part of it: the read was cut short)")
-		return true
-	case !s.Err.Empty() && s.Lines > 0:
+	}
+	if ours {
+		reads.keep(s)
+	}
+	switch {
+	case s.Pointer.Unverified:
+		l.Info("gpushare: the log read may be a later run's; it is read again later")
+	case s.Lines > 0:
 		l.Info("gpushare: the failed run's log was cut short; it is read again later")
 	case !s.Err.Empty():
 		l.Info("gpushare: cannot read the failed run's log")
 	default:
 		l.Info("gpushare: the failed run's log is empty")
 	}
-	return last
+	if !last && ctx.Err() == nil {
+		return false
+	}
+	reads.logBest(log, container, msg)
+	return true
 }
 
 // scanFailedRun scans the log of container's failed run: the run

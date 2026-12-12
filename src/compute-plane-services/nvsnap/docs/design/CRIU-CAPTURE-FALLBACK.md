@@ -181,11 +181,14 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
 2. before it deletes the pod, logs in its own log where the failed run's log is (namespace, pod, UID, container,
    restart count, run) and the failure signatures it shows (`logFailedRunSignatures`; the run is chosen by
    `failedRunLog` and read by `scanFailedRun`, `gpushare_evidence.go`); and, at the first failure under the library,
-   the same of that run (`logFirstFailedRun`, `criu_fallback.go`). A log is logged once it is read whole: a read
-   that is cut short (a reset stream), empty or failed is read again, at most `gpushareFirstLogTries` (3) times, and
-   the last read's part is then logged with its error ("part of it: the read was cut short"). A first failed run
-   still to be read stays pending when the container fails again: it is read as the previous run while the kubelet
-   keeps it, and given up ("is gone") once a later restart drops it;
+   the same of that run (`logFirstFailedRun`, `criu_fallback.go`). A log is logged once it is read whole and is the
+   run's: a read that is cut short (a reset stream), empty, failed or unverified (it may be a later run's) is read
+   again, at most `gpushareFirstLogTries` (3) times. Before the pod is replaced, the reads are
+   `gpushareFirstLogDelay` (1 s) apart, all within one evidence budget (5 s); the first failed run is read again at
+   the pod's next notifications. Short of a whole read, the best part read of the run (the most lines; never an
+   unverified read) is logged at Warn ("part of it: no read was whole"). A first failed run still to be read stays
+   pending when the container fails again: it is read as the previous run while the kubelet keeps it, and given up
+   ("is gone"), its best part logged, once a later restart drops it;
 3. deletes the pod (UID precondition), so its replacement is admitted again and gets 2.2. A pod no controller
    recreates is left as it is; its configuration's next pods still get 2.2.
 
