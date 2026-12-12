@@ -780,7 +780,9 @@ func TestRestoreGroup_SupersededDuringTheLastRouteCreateMarksNothing(t *testing.
 }
 
 // Superseded during the leader's restored mark: the follower is not
-// marked, and the routes are withdrawn.
+// marked, and the routes are withdrawn. Only the rank it marked (the
+// leader) is deleted, by its UID: never the unmarked follower, which is
+// the rollout's, nor the newer leader.
 func TestRestoreGroup_SupersededDuringTheFirstMarkMarksNoFollower(t *testing.T) {
 	var f *publishFixture
 	f = newPublishFixture(t, nil, func(n int) {
@@ -795,8 +797,8 @@ func TestRestoreGroup_SupersededDuringTheFirstMarkMarksNoFollower(t *testing.T) 
 	if r := f.routesLeft(t); len(r) != 0 {
 		t.Errorf("routes=%v: the superseded restore's routes were not withdrawn", r)
 	}
-	if len(f.deletes) != 0 {
-		t.Errorf("deletes=%v: a superseded restore deleted pods", f.deletes)
+	if f.deletes["kimi-1"] != 0 || f.deletes["kimi-0b"] != 0 {
+		t.Errorf("deletes=%v: a superseded restore deleted a pod it did not mark", f.deletes)
 	}
 }
 

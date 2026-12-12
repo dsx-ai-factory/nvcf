@@ -113,3 +113,51 @@ func TestRefusalAliasRepairRetriesUntilWritten(t *testing.T) {
 		t.Fatalf("the companion's alias = %v (%v) after the leader's next event", cm, err)
 	}
 }
+
+// The repair writes only aliases that are missing (review): a companion
+// alias another configuration's record wrote since (the two share the
+// companion's configuration) is left leading there, not repointed on
+// every fallback leader. Its key is forgotten with the pod.
+func TestRefusalAliasRepairLeavesAnotherRecordsAlias(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	c := &criuAutoRestorer{a: a}
+	ctx := context.Background()
+	scope := fnScope(t, a)
+	drv := a.keyDriver(ctx)
+	leader := withLibrary(admittedPod(0, 1, time.Second))
+	uris := []string{criuURI(leader), "cache://companion"}
+	key := criuGroupKeyDriver(instanceConfigURIOf(uris), scope, drv)
+	companionAlias := criuGroupConfigMapName(criuGroupKeyDriver(uris[1], scope, drv))
+	broken := true
+	cs.PrependReactor("create", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		cm, ok := act.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		if ok && broken && cm.Name == companionAlias {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	_ = c.recordRefusal(ctx, key, scope, drv, uris, 1, leader, "fn-uid", preflightRefusalPrefix+"etcd: MPTCP", logrus.NewEntry(logrus.New()))
+	broken = false
+	cms := cs.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	other := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: companionAlias, Namespace: a.criuFailedNamespace()},
+		Data:       map[string]string{"state": criuGroupStateAlias, "alias": "another-configuration", "slot": "1"},
+	}
+	if _, err := cms.Create(ctx, other, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	later := leader.DeepCopy()
+	later.Name, later.UID = "engine-0-later", types.UID("later-uid")
+	later.Annotations[webhook.FallbackReasonAnnotation] = criuGroupStateFailed
+	c.considerGroupCapture(ctx, later)
+	if cm, err := cms.Get(ctx, companionAlias, metav1.GetOptions{}); err != nil || cm.Data["alias"] != "another-configuration" {
+		t.Fatalf("the companion's alias = %v (%v): the repair repointed another record's alias", cm, err)
+	}
+	if _, ok := c.attempted.Load("alias-repair/" + string(later.UID)); !ok {
+		t.Fatal("the repair was not recorded done for the pod")
+	}
+	c.forgetPod(later)
+	if _, ok := c.attempted.Load("alias-repair/" + string(later.UID)); ok {
+		t.Error("the repair's entry outlives its pod")
+	}
+}

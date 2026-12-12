@@ -164,3 +164,38 @@ func TestRefusalRecordStaysBoundedUnderManyNamespaces(t *testing.T) {
 		t.Errorf("record is %d bytes", n)
 	}
 }
+
+// A full record's exit (review): once full, no refusal writes it again, so
+// a week after its last refusal it is an idle final record and the
+// record GC retires it (retireIdleRecords); the configuration's
+// namespaces are preflighted again. Within the week it is kept.
+func TestRefusalRecordFullIsRetiredWhenIdle(t *testing.T) {
+	a, _ := fallbackAgent(t)
+	full := crowdedRefusal(7889, a.currentBundle())
+	a, key := refusalAgent(t, full)
+	c := &criuAutoRestorer{a: a}
+	err := c.recordRefusal(context.Background(), key, "", 0, []string{"cache://cfg"}, 1, leaderIn(pfrOld), pfrOldUID, preflightRefusalPrefix+"kv-0: MPTCP", logrus.NewEntry(logrus.New()))
+	if err != nil && !errors.Is(err, errRefusalAliasUnwritten) {
+		t.Fatal(err)
+	}
+	d := boundRecord(t, a, key)
+	if d[refusalsFullKey] != a.currentBundle() {
+		t.Fatalf("the record is not full: %q", d[refusalsFullKey])
+	}
+	last, err := time.Parse(time.RFC3339, d["startedAt"])
+	if err != nil {
+		t.Fatalf("the full record has no last-use time (startedAt %q): the record GC never retires it", d["startedAt"])
+	}
+	has := func() bool {
+		_, err := a.kubeClient.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName(key), metav1.GetOptions{})
+		return err == nil
+	}
+	a.retireIdleRecords(context.Background(), listRecords(t, a), last.Add(idleRecordAge-time.Hour))
+	if !has() {
+		t.Fatal("a full record was retired within a week of its last refusal")
+	}
+	a.retireIdleRecords(context.Background(), listRecords(t, a), last.Add(idleRecordAge+time.Hour))
+	if has() {
+		t.Fatal("a full record idle for a week was kept: its namespaces fall back for good")
+	}
+}

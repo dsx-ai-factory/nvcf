@@ -7,13 +7,12 @@ package agent
 // by the UIDs it chose them under, never on a fresh list of the instance
 // (finding 1); and a restore is declared restored only if it is still
 // the instance's attempt after its last write, a superseded one
-// withdrawing its routes and its own marks (finding 2).
+// withdrawing its routes and deleting the ranks it marked, by UID
+// (finding 2).
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +23,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
@@ -186,66 +184,13 @@ func TestPass17_RestoreEndSparesARankReplacedDuringIt(t *testing.T) {
 	}
 }
 
-// rvPatchKube applies pod patches as the API server does for what these
-// tests need: each write gives the pod a new resourceVersion, and a patch
-// whose body names another resourceVersion than the pod's is refused
-// (Conflict). The fake clientset alone sets no resourceVersion.
-func rvPatchKube(t *testing.T, kc *k8sfake.Clientset) {
-	gvr := corev1.SchemeGroupVersion.WithResource("pods")
-	n := 1000
-	kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
-		p := act.(k8stesting.PatchAction)
-		o, err := kc.Tracker().Get(gvr, p.GetNamespace(), p.GetName())
-		if err != nil {
-			return true, nil, err
-		}
-		cur := o.(*corev1.Pod)
-		var body struct {
-			Metadata struct {
-				ResourceVersion string `json:"resourceVersion"`
-				UID             string `json:"uid"`
-			} `json:"metadata"`
-		}
-		if err := json.Unmarshal(p.GetPatch(), &body); err != nil {
-			return true, nil, err
-		}
-		if body.Metadata.UID != "" && body.Metadata.UID != string(cur.UID) {
-			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.GetName(), errors.New("Precondition failed: UID"))
-		}
-		if body.Metadata.ResourceVersion != "" && body.Metadata.ResourceVersion != cur.ResourceVersion {
-			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), p.GetName(), errors.New("the object has been modified"))
-		}
-		orig, err := json.Marshal(cur)
-		if err != nil {
-			return true, nil, err
-		}
-		merged, err := strategicpatch.StrategicMergePatch(orig, p.GetPatch(), corev1.Pod{})
-		if err != nil {
-			return true, nil, err
-		}
-		out := &corev1.Pod{}
-		if err := json.Unmarshal(merged, out); err != nil {
-			return true, nil, err
-		}
-		n++
-		out.ResourceVersion = strconv.Itoa(n)
-		if err := kc.Tracker().Update(gvr, out, p.GetNamespace()); err != nil {
-			return true, nil, err
-		}
-		return true, out, nil
-	})
-	// Behind every reactor a test added before it (which count or act on
-	// a patch, then let it through), just ahead of the tracker's own.
-	chain := kc.ReactionChain
-	last := len(chain) - 1
-	kc.ReactionChain = append(append(append([]k8stesting.Reactor{}, chain[1:last]...), chain[0]), chain[last])
-}
-
 // Finding 2: a newer restore takes the instance over during the last
 // rank's restored mark. The older restore is not declared restored: its
-// routes are withdrawn, and so are the marks it wrote (the follower's
-// too), the newer attempt keeps the instance, and no pod is deleted.
-func TestPass17_SupersededDuringTheFinalMarkWithdrawsRoutesAndMarks(t *testing.T) {
+// routes are withdrawn, and the ranks it marked are deleted by the UIDs it
+// marked them under. None is left running a restored engine unmarked,
+// where a newer restore would take it for a placeholder and restore into
+// it again. The newer attempt keeps the instance, and its leader stays.
+func TestPass17_SupersededDuringTheFinalMarkDeletesItsMarkedRanks(t *testing.T) {
 	var f *publishFixture
 	var b *corev1.Pod
 	f = newPublishFixture(t, nil, func(n int) {
@@ -253,31 +198,28 @@ func TestPass17_SupersededDuringTheFinalMarkWithdrawsRoutesAndMarks(t *testing.T
 			b = f.supersede(t, false)
 		}
 	})
-	rvPatchKube(t, f.kc)
+	uidDeleteKube(f.kc)
 	before := groupData(t, f.kc)[groupRestoredPodsKey]
 	f.run(t)
-	// The fixture counts every patch naming the mark: the two marks, then
-	// the withdrawals.
-	if len(f.marks) < 2 || f.marks[0] != "kimi-0" || f.marks[1] != "kimi-1" {
+	if len(f.marks) != 2 || f.marks[0] != "kimi-0" || f.marks[1] != "kimi-1" {
 		t.Fatalf("marks=%v: want the takeover during the follower's mark", f.marks)
 	}
 	if r := f.routesLeft(t); len(r) != 0 {
 		t.Errorf("routes=%v: a superseded restore left its routes published", r)
 	}
 	for _, n := range []string{"kimi-0", "kimi-1"} {
+		if f.deletes[n] == 0 {
+			t.Errorf("%s: a rank the superseded restore marked restored was left running with no route", n)
+		}
 		p, err := f.kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if p.DeletionTimestamp != nil {
-			continue // written since its mark (its delete began): not this restore's to undo
-		}
-		if p.Annotations[webhook.CRIURestoredAnnotation] != "" || restoredConditionTrue(p) {
-			t.Errorf("%s: still marked restored by a superseded restore", n)
+		if err == nil {
+			if _, _, ready := criuRestoreTarget(p); ready {
+				t.Errorf("%s: a pod running the superseded restore's engine is a restore target again", n)
+			}
 		}
 	}
-	if len(f.deletes) != 0 {
-		t.Errorf("deletes=%v: a superseded restore deleted pods", f.deletes)
+	if f.deletes["kimi-0b"] != 0 {
+		t.Errorf("deletes=%v: the newer restore's leader was deleted", f.deletes)
 	}
 	if d := groupData(t, f.kc)[groupRestoredPodsKey]; d != before {
 		t.Errorf("restoredPods=%q: a superseded restore was recorded restored", d)
@@ -287,11 +229,11 @@ func TestPass17_SupersededDuringTheFinalMarkWithdrawsRoutesAndMarks(t *testing.T
 	}
 }
 
-// Finding 2, the fence on the withdrawal: a mark is withdrawn only from
-// the pod as this restore's own write left it (UID and resourceVersion).
-// The newer restore re-marks the follower after the older one's mark;
-// the older one's withdrawal leaves that mark alone.
-func TestPass17_WithdrawalSparesAMarkWrittenSince(t *testing.T) {
+// Finding 2, the fence on that delete: a rank replaced after the older
+// restore marked it (the newer restore restored, routed and marked the
+// replacement) is not deleted: the delete is bound to the UID the older
+// restore marked, and only its own routes are withdrawn.
+func TestPass17_SupersededDeleteSparesARankReplacedSince(t *testing.T) {
 	var f *publishFixture
 	superseded := false
 	f = newPublishFixture(t, nil, func(n int) {
@@ -300,44 +242,31 @@ func TestPass17_WithdrawalSparesAMarkWrittenSince(t *testing.T) {
 			superseded = true
 		}
 	})
-	rvPatchKube(t, f.kc)
+	uidDeleteKube(f.kc)
+	dyn := f.c.a.dynClient.(*dynamicfake.FakeDynamicClient)
 	gvr := corev1.SchemeGroupVersion.WithResource("pods")
-	remarked := false
-	// The older restore's check after its last mark reads the record:
-	// by then the newer restore has marked the follower itself.
+	replaced := false
+	// The older restore's check after its last mark reads the record: by
+	// then the follower it marked has been replaced.
 	f.kc.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
-		if !superseded || remarked || act.(k8stesting.GetAction).GetName() != criuGroupConfigMapName("k1") || len(f.marks) < 2 {
+		if !superseded || replaced || act.(k8stesting.GetAction).GetName() != criuGroupConfigMapName("k1") || len(f.marks) < 2 {
 			return false, nil, nil
 		}
 		o, err := f.kc.Tracker().Get(gvr, "fn", "kimi-1")
-		if err != nil {
-			return false, nil, nil
-		}
-		p := o.(*corev1.Pod).DeepCopy()
-		if p.Annotations[webhook.CRIURestoredAnnotation] == "" {
+		if err != nil || o.(*corev1.Pod).Annotations[webhook.CRIURestoredAnnotation] == "" {
 			return false, nil, nil // the older mark has not landed yet
 		}
-		remarked = true
-		p.Annotations[webhook.CRIURestoredAnnotation] = "by-the-newer-restore"
-		p.ResourceVersion += "-newer"
-		if err := f.kc.Tracker().Update(gvr, p, "fn"); err != nil {
-			t.Fatal(err)
-		}
+		replaced = true
+		replaceInTracker(t, f.kc, dyn, true, "kimi-1")
 		return false, nil, nil
 	})
 	f.run(t)
-	if !remarked {
-		t.Fatal("the newer restore never re-marked the follower")
+	if !replaced {
+		t.Fatal("the follower was never replaced after its mark")
 	}
-	p, err := f.kc.CoreV1().Pods("fn").Get(context.Background(), "kimi-1", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if p.Annotations[webhook.CRIURestoredAnnotation] != "by-the-newer-restore" {
-		t.Errorf("follower mark=%q: the older restore withdrew a mark written since its own", p.Annotations[webhook.CRIURestoredAnnotation])
-	}
-	if r := f.routesLeft(t); len(r) != 0 {
-		t.Errorf("routes=%v: a superseded restore left its routes published", r)
+	assertReplacementsSurvive(t, f.kc, dyn, true, "kimi-1")
+	if f.deletes["kimi-0"] == 0 {
+		t.Error("the leader the superseded restore marked was left running with no route")
 	}
 }
 

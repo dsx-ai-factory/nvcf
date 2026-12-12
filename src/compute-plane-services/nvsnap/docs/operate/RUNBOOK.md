@@ -225,7 +225,8 @@ refusal's text. No outcomes at all: check that the chart's `captureMethod` is `c
 A refusal record holds at most 2048 namespaces' refusals. When it is full, the agent logs warning `the refusal record is
 full`, and every namespace of that configuration falls back under that agent bundle. To clear it, delete the record
 named in the line's `criuGroup` field: `kubectl -n nvsnap-system delete cm nvsnap-criu-group-<key>`. The next capture
-preflights again.
+preflights again. Without that, the record GC retires the record a week after its last refusal, or an agent bundle
+change clears it.
 
 ## NvsnapRecordsMissing
 

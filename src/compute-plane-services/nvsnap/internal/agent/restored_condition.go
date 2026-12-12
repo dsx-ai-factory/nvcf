@@ -42,23 +42,18 @@ func (a *Agent) setRestoredCondition(ctx context.Context, ns, pod string, uid ty
 // with reason and message, on the pod of UID uid only (patchPodUID). A pod
 // gone or replaced is no error: nothing is set.
 func (a *Agent) setRestoredConditionReason(ctx context.Context, ns, pod string, uid types.UID, reason, message string) error {
-	err := a.patchPodUID(ctx, ns, pod, uid, types.StrategicMergePatchType, restoredConditionPatch(corev1.ConditionTrue, reason, message), "status")
-	if errors.Is(err, errPlaceholderReplaced) {
-		return nil
-	}
-	return err
-}
-
-// restoredConditionPatch is a status patch setting
-// webhook.CRIURestoredCondition to status with reason and message.
-func restoredConditionPatch(status corev1.ConditionStatus, reason, message string) map[string]any {
-	return map[string]any{"status": map[string]any{"conditions": []corev1.PodCondition{{
+	patch := map[string]any{"status": map[string]any{"conditions": []corev1.PodCondition{{
 		Type:               webhook.CRIURestoredCondition,
-		Status:             status,
+		Status:             corev1.ConditionTrue,
 		Reason:             reason,
 		Message:            message,
 		LastTransitionTime: metav1.NewTime(time.Now()),
 	}}}}
+	err := a.patchPodUID(ctx, ns, pod, uid, types.StrategicMergePatchType, patch, "status")
+	if errors.Is(err, errPlaceholderReplaced) {
+		return nil
+	}
+	return err
 }
 
 // patchPodUID patches pod ns/name (subresource, "" for none) only while it
@@ -68,34 +63,17 @@ func restoredConditionPatch(status corev1.ConditionStatus, reason, message strin
 // errPlaceholderReplaced; one gone is no error. An empty uid patches by
 // name alone.
 func (a *Agent) patchPodUID(ctx context.Context, ns, name string, uid types.UID, pt types.PatchType, patch map[string]any, subresource string) error {
-	_, err := a.patchPodAt(ctx, ns, name, uid, "", pt, patch, subresource)
-	return err
-}
-
-// errPodChanged: the pod was written since the resourceVersion a
-// patchPodAt was bound to.
-var errPodChanged = errors.New("the pod was written since")
-
-// patchPodAt is patchPodUID that also returns the patched pod (nil when
-// it is gone), and, with rv, patches only while the pod is still at that
-// resourceVersion: the patch carries rv, so a write between the read and
-// the patch is refused by the API server (Conflict), and one before the
-// read is errPodChanged.
-func (a *Agent) patchPodAt(ctx context.Context, ns, name string, uid types.UID, rv string, pt types.PatchType, patch map[string]any, subresource string) (*corev1.Pod, error) {
 	pods := a.kubeClient.CoreV1().Pods(ns)
 	if uid != "" {
 		cur, err := pods.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return nil, nil
+			return nil
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if cur.UID != uid {
-			return nil, errPlaceholderReplaced
-		}
-		if rv != "" && cur.ResourceVersion != rv {
-			return nil, errPodChanged
+			return errPlaceholderReplaced
 		}
 		md, _ := patch["metadata"].(map[string]any)
 		if md == nil {
@@ -103,23 +81,20 @@ func (a *Agent) patchPodAt(ctx context.Context, ns, name string, uid types.UID, 
 			patch["metadata"] = md
 		}
 		md["uid"] = string(uid)
-		if rv != "" {
-			md["resourceVersion"] = rv
-		}
 	}
 	b, err := json.Marshal(patch)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var subs []string
 	if subresource != "" {
 		subs = []string{subresource}
 	}
-	out, err := pods.Patch(ctx, name, pt, b, metav1.PatchOptions{}, subs...)
+	_, err = pods.Patch(ctx, name, pt, b, metav1.PatchOptions{}, subs...)
 	if apierrors.IsNotFound(err) {
-		return nil, nil
+		return nil
 	}
-	return out, err
+	return err
 }
 
 // restoredByCondition reports whether pod's webhook.CRIURestoredCondition

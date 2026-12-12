@@ -680,20 +680,11 @@ var markRestoredRetry = struct{ first, most, total time.Duration }{time.Second, 
 // watch compares a container restart with (restoredEngineGone): a restart
 // while the restore's bookkeeping ran is after the restore.
 func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
-	_, err := a.markRestoredAt(ctx, ns, pod, uid, at, log)
-	return err
-}
-
-// markRestoredAt is markRestored that also returns the pod's
-// resourceVersion as its own last write left it ("" when it marked
-// nothing): the only state unmarkRestored may undo.
-func (a *Agent) markRestoredAt(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) (string, error) {
 	stamp := at.UTC().Format(time.RFC3339)
 	var err error
-	var marked *corev1.Pod
 	rerr := retryUntil(ctx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
 		patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: stamp}}}
-		marked, err = a.patchPodAt(ctx, ns, pod, uid, "", types.MergePatchType, patch, "")
+		err = a.patchPodUID(ctx, ns, pod, uid, types.MergePatchType, patch, "")
 		if err != nil && retriableAPIError(err) && !errors.Is(err, errPlaceholderReplaced) && !apierrors.IsConflict(err) {
 			log.WithError(err).Info("CRIU restore: cannot mark the pod restored yet; trying again")
 			return false, err
@@ -708,55 +699,15 @@ func (a *Agent) markRestoredAt(ctx context.Context, ns, pod string, uid types.UI
 		// Replaced before the read, or between the read and the write
 		// (the API server refuses the patch's uid).
 		log.WithError(err).WithField("uid", uid).Info("CRIU restore: the pod restored into was replaced; its replacement is not marked restored")
-		return "", nil
+		return nil
 	case err != nil:
 		log.WithError(err).Error("CRIU restore: could not mark the pod restored; its restored condition is not set")
-		return "", fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, err)
+		return fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, err)
 	}
-	rv := ""
-	if marked != nil {
-		rv = marked.ResourceVersion
+	if err := a.setRestoredCondition(ctx, ns, pod, uid); err != nil {
+		log.WithError(err).Warn("CRIU restore: could not set the pod's restored condition; the agent sets it on the pod's next event")
 	}
-	cond, cerr := a.patchPodAt(ctx, ns, pod, uid, "", types.StrategicMergePatchType, restoredConditionPatch(corev1.ConditionTrue, restoredConditionReason, "the agent restored the checkpoint into the pod"), "status")
-	switch {
-	case errors.Is(cerr, errPlaceholderReplaced):
-	case cerr != nil:
-		log.WithError(cerr).Warn("CRIU restore: could not set the pod's restored condition; the agent sets it on the pod's next event")
-	case cond != nil:
-		rv = cond.ResourceVersion
-	}
-	return rv, nil
-}
-
-// restoreSupersededReason is the restored condition's reason on a pod
-// whose restore another restore of its instance superseded before it was
-// declared restored (unmarkRestored).
-const restoreSupersededReason = "RestoreSuperseded"
-
-// unmarkRestored withdraws the restored mark markRestoredAt wrote on pod
-// ns/name of UID uid, only while the pod is still at rv, the
-// resourceVersion that write left: its annotation goes, then its restored
-// condition is set False. A pod written since (another restore marked it,
-// or anything else changed it), replaced or gone is left as it is: the
-// mark is no longer this restore's alone to undo.
-func (a *Agent) unmarkRestored(ctx context.Context, ns, name string, uid types.UID, rv string, log *logrus.Entry) {
-	if uid == "" || rv == "" {
-		return
-	}
-	log = log.WithField("pod", ns+"/"+name)
-	patch := map[string]any{"metadata": map[string]any{"annotations": map[string]any{webhook.CRIURestoredAnnotation: nil}}}
-	p, err := a.patchPodAt(ctx, ns, name, uid, rv, types.MergePatchType, patch, "")
-	if err == nil && p != nil {
-		_, err = a.patchPodAt(ctx, ns, name, uid, p.ResourceVersion, types.StrategicMergePatchType,
-			restoredConditionPatch(corev1.ConditionFalse, restoreSupersededReason, "another restore of the instance superseded this one before it was declared restored"), "status")
-	}
-	switch {
-	case err == nil:
-	case errors.Is(err, errPlaceholderReplaced) || errors.Is(err, errPodChanged) || apierrors.IsConflict(err):
-		log.WithError(err).Info("CRIU group restore: the pod was written since this restore marked it; leaving its mark")
-	default:
-		log.WithError(err).Warn("CRIU group restore: cannot withdraw the restored mark of a superseded restore")
-	}
+	return nil
 }
 
 // considerReservePIDs raises the next pid of a restore placeholder's pid

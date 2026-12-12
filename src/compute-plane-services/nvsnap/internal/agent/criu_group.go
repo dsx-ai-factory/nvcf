@@ -1400,6 +1400,14 @@ func (c *criuAutoRestorer) writeGroupAliases(ctx context.Context, key, scope str
 // groupAliases is writeGroupAliases, with the writes that failed (each
 // logged) as its error.
 func (c *criuAutoRestorer) groupAliases(ctx context.Context, key, scope string, drv int, uris []string, ranks int, log *logrus.Entry) error {
+	return c.writeAliases(ctx, key, scope, drv, uris, ranks, false, log)
+}
+
+// writeAliases is groupAliases; onlyMissing writes only the aliases that
+// are not there, leaving every alias already there as it is, even one
+// leading to another record (a companion configuration two instances
+// share).
+func (c *criuAutoRestorer) writeAliases(ctx context.Context, key, scope string, drv int, uris []string, ranks int, onlyMissing bool, log *logrus.Entry) error {
 	var errs []error
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	// A companion is admitted by its own configuration alone: its alias
@@ -1429,6 +1437,9 @@ func (c *criuAutoRestorer) groupAliases(ctx context.Context, key, scope string, 
 			Data:       data,
 		}
 		_, err := cms.Create(ctx, alias, metav1.CreateOptions{})
+		if onlyMissing && apierrors.IsAlreadyExists(err) {
+			continue
+		}
 		if apierrors.IsAlreadyExists(err) {
 			// An alias already there may lead elsewhere (an earlier
 			// instance's record): unread, it is not written.
@@ -1967,7 +1978,7 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 	}
 	if record != nil && markedFull && record.Data[refusalsFullKey] == bundle {
 		log.WithFields(logrus.Fields{"criuGroup": key, "bundle": bundle, "entries": refusalEntriesMax}).
-			Warn("CRIU group capture: the refusal record is full; every namespace of the configuration falls back under this agent bundle until the record is deleted or another bundle's agents run")
+			Warn("CRIU group capture: the refusal record is full; every namespace of the configuration falls back under this agent bundle until the record is deleted, another bundle's agents run, or the record GC retires it a week after its last refusal")
 	}
 	if record != nil && c.attempted.CompareAndDelete(pending, token) {
 		// Observed once, when the refusal is known written: before the
@@ -2016,7 +2027,10 @@ func encodeAliasPlan(scope string, drv int, uris []string, ranks int) string {
 // back and never does, so a companion whose alias write failed would
 // stay without its refusal for good. Tried on each of the leader's
 // events until the aliases are known written (then not again for that
-// pod); groupAliases leaves an alias that leads to another record.
+// pod). Only missing aliases are written: an alias already there, even
+// one leading to another record, is left as it is, so two configurations
+// that share a companion never repoint it at each other. Bounded by
+// groupRecordWriteTimeout, as it runs on the pod's event.
 func (c *criuAutoRestorer) repairRefusalAliases(ctx context.Context, pod *corev1.Pod) {
 	if pod.DeletionTimestamp != nil || pod.Annotations[webhook.CRIURestoreAnnotation] != "" {
 		return
@@ -2030,7 +2044,9 @@ func (c *criuAutoRestorer) repairRefusalAliases(ctx context.Context, pod *corev1
 		return
 	}
 	log := c.a.log.WithField("pod", pod.Namespace+"/"+pod.Name)
-	ok, err := c.repairRefusalAliasesOnce(ctx, pod, uri, log)
+	rctx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+	defer cancel()
+	ok, err := c.repairRefusalAliasesOnce(rctx, pod, uri, log)
 	if err != nil || !ok {
 		if err != nil {
 			log.WithError(err).Info("CRIU group capture: cannot write a refusal's missing aliases yet; tried again on the pod's next event")
@@ -2073,7 +2089,7 @@ func (c *criuAutoRestorer) repairRefusalAliasesOnce(ctx context.Context, pod *co
 	if json.Unmarshal([]byte(cm.Data[refusalAliasPlanKey]), &plan) != nil || len(plan.URIs) == 0 {
 		return true, nil
 	}
-	if err := c.groupAliases(ctx, key, plan.Scope, plan.Driver, plan.URIs, plan.Ranks, log); err != nil {
+	if err := c.writeAliases(ctx, key, plan.Scope, plan.Driver, plan.URIs, plan.Ranks, true, log); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -2738,22 +2754,26 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// restore of the instance started, or cannot tell, publishes
 		// nothing more, and the routes this restore wrote are withdrawn.
 		current := func() error { return c.attemptStillCurrent(wctx, key, leader) }
-		// The marks this restore wrote, each with the resourceVersion its
-		// own write left: a superseded restore withdraws only those
-		// (unmarkRestored), never a mark written since.
-		type mark struct {
-			p  *corev1.Pod
-			rv string
-		}
-		var marks []mark
-		unpublish := func(err error, marked bool) {
+		// The ranks this restore marked restored: superseded, it deletes
+		// them, by UID.
+		var marked []*corev1.Pod
+		unpublish := func(err error, anyMarked bool) {
 			a.unregisterRestoredPods(wctx, ranks)
 			if errors.Is(err, errAttemptSuperseded) {
-				// Its ranks are the rollout's to delete; its marks are
-				// withdrawn, as its routes are.
+				// Its unmarked ranks are the rollout's to delete. A rank
+				// it marked is never a restore target again
+				// (criuRestoreTarget), and its route is gone: left
+				// running it would serve nothing, with nothing to end
+				// it. Each is deleted under the UID this restore marked
+				// it by, so a replacement is never touched, and its
+				// replacement restores again. Withdrawing the mark
+				// instead would make a running restored engine a
+				// placeholder another restore could restore into.
 				log.WithError(err).Warn("CRIU group restore: another restore of the instance started while this one published; publishing nothing more")
-				for _, m := range marks {
-					a.unmarkRestored(wctx, m.p.Namespace, m.p.Name, m.p.UID, m.rv, log)
+				for _, p := range marked {
+					if derr := a.deletePodRetrying(wctx, p.Namespace, p.Name, p.UID); derr != nil {
+						log.WithError(derr).WithField("pod", p.Namespace+"/"+p.Name).Error("CRIU group restore: cannot delete a rank a superseded restore marked restored")
+					}
 				}
 				return
 			}
@@ -2762,7 +2782,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			// fault. A rank marked already is among them (includeRestored),
 			// or it would run on with no route and nothing to end it.
 			err = fmt.Errorf("registrations: %w", err)
-			if !marked {
+			if !anyMarked {
 				c.failRanks(ctx, leader, key, ranks, false, err, log)
 				return
 			}
@@ -2779,7 +2799,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				unpublish(ferr, i > 0)
 				return
 			}
-			rv, merr := a.markRestoredAt(wctx, p.Namespace, p.Name, p.UID, finished, log)
+			merr := a.markRestored(wctx, p.Namespace, p.Name, p.UID, finished, log)
 			if merr != nil {
 				// Restored, and never Ready unmarked: every rank of
 				// the attempt is deleted, the ones already marked too
@@ -2790,12 +2810,12 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				c.endGroup(ctx, leader, key, false, true, owned, merr, log)
 				return
 			}
-			marks = append(marks, mark{p, rv})
+			marked = append(marked, p)
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
 		// Restored only if still the instance's attempt after the last
-		// mark: a restore superseded during it withdraws its routes and
-		// marks, and is not declared restored.
+		// mark: a restore superseded during it withdraws its routes,
+		// deletes the ranks it marked, and is not declared restored.
 		if ferr := current(); ferr != nil {
 			unpublish(ferr, true)
 			return
