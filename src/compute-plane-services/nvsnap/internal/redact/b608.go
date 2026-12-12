@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// This file is a frozen copy of redact.go at b608d2518, the last version
-// before the segment redesign, every top-level name prefixed ref608. It is
-// the regression oracle of TestStringNoRegressionFromB608: a secret it
-// redacts, String must redact too. Do not change it; it is the reference.
+// This file is redact.go as it was at b608d2518, frozen: the first stage
+// of String, run over the whole text before anything else (redact.go's
+// String), so that String redacts everything it did. Every top-level name
+// is prefixed b608; nothing else is changed. Do not change it: a fix
+// belongs in the stage after it (redact.go), which only ever replaces
+// more of what this stage left.
 
 package redact
 
@@ -14,46 +16,46 @@ import (
 )
 
 // Mark replaces what String removes.
-const ref608Mark = "[REDACTED]"
+const b608Mark = "[REDACTED]"
 
 // url matches a URL: a scheme, then everything to a space, a quote or an
 // angle bracket. Its parts are split in allowURL.
-var ref608urlRE = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>\x60\\]+`)
+var b608urlRE = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>\x60\\]+`)
 
 // userinfo is a URL's userinfo, with a scheme of any length or none
 // (//user:pass@host): the user, then the password to the "@", whatever
 // it holds but a space, a quote or a "/" (#, ? and \ included).
-var ref608userinfoRE = regexp.MustCompile(`(?i)((?:\b[a-z][a-z0-9+.-]*:)?//[^\s/?#@:"'<>\\]*:)[^\s/@"'<>]+@`)
+var b608userinfoRE = regexp.MustCompile(`(?i)((?:\b[a-z][a-z0-9+.-]*:)?//[^\s/?#@:"'<>\\]*:)[^\s/@"'<>]+@`)
 
 // ansi is a terminal escape (a color): removed first, so that a colored
 // key is still a key.
-var ref608ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+var b608ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
 // secretEnvName is an environment name with a secret word inside it, not
 // only at its end (SECRET_KEY_BASE, DB_PASSWORD_ENC), and its value.
-var ref608secretEnvNameRE = regexp.MustCompile(`\b((?:[A-Z0-9]+_)*(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*["']?)[^\s"']+`)
+var b608secretEnvNameRE = regexp.MustCompile(`\b((?:[A-Z0-9]+_)*(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*["']?)[^\s"']+`)
 
 // secretEnvNameWhole is the same name with a value the pattern above would
 // cut short: quoted ("…" or '…', to its closing quote or the line's end)
 // or structured ({…} or […], to the line's end). It is replaced whole. A
 // line's end may be CRLF: Go's $ is before the \n only, so the \r is
 // matched and put back (${2}), here and in the quoted patterns below.
-var ref608secretEnvNameWhole = []struct {
+var b608secretEnvNameWhole = []struct {
 	re   *regexp.Regexp
 	with string
 }{
-	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + ref608secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + ref608Mark + "\"" + "${2}"},
-	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + ref608secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + ref608Mark + "'" + "${2}"},
-	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + ref608secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)[\[{][^\r\n]*`), "${1}" + ref608Mark},
+	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + b608secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + b608Mark + "\"" + "${2}"},
+	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + b608secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + b608Mark + "'" + "${2}"},
+	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + b608secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)[\[{][^\r\n]*`), "${1}" + b608Mark},
 }
 
 // replaceWhole is s with each secretEnvNameWhole match replaced, except a
 // value that is already Mark (to its end or a space): it is not read as
 // an array again, so what follows it stays and String is idempotent.
-func ref608replaceWhole(re *regexp.Regexp, with, s string) string {
+func b608replaceWhole(re *regexp.Regexp, with, s string) string {
 	return re.ReplaceAllStringFunc(s, func(m string) string {
 		sub := re.FindStringSubmatchIndex(m)
-		if v := m[sub[3]:]; strings.HasPrefix(v, ref608Mark) && (len(v) == len(ref608Mark) || v[len(ref608Mark)] == ' ' || v[len(ref608Mark)] == '\t') {
+		if v := m[sub[3]:]; strings.HasPrefix(v, b608Mark) && (len(v) == len(b608Mark) || v[len(b608Mark)] == ' ' || v[len(b608Mark)] == '\t') {
 			return m
 		}
 		return re.ReplaceAllString(m, with)
@@ -61,63 +63,63 @@ func ref608replaceWhole(re *regexp.Regexp, with, s string) string {
 }
 
 // secretEnvWords are the secret words secretEnvName finds inside a name.
-const ref608secretEnvWords = `(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)`
+const b608secretEnvWords = `(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)`
 
 // barePath matches a path with a query or a fragment and no scheme (an
 // HTTP probe's path, a request line's target): the path is kept.
-var ref608barePathRE = regexp.MustCompile(`(^|[\s"'(=:,\[])(/[^\s?#"'<>\x60\\]*)[?#][^\s"'<>\x60\\]*`)
+var b608barePathRE = regexp.MustCompile(`(^|[\s"'(=:,\[])(/[^\s?#"'<>\x60\\]*)[?#][^\s"'<>\x60\\]*`)
 
 // secretKeys is how a key that names a secret ends: singular or plural
 // (keys, secrets, passwords; not tokens, so max_tokens stays).
-const ref608secretKeys = `(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|keys?|credentials?|authorization|auths?|cookies?|sig|signature|sas|dockerconfigjson|dockercfg|(?:\b|_)pass)`
+const b608secretKeys = `(?:token|secrets?|passw(?:or)?ds?|passphrase|pwd|keys?|credentials?|authorization|auths?|cookies?|sig|signature|sas|dockerconfigjson|dockercfg|(?:\b|_)pass)`
 
 // sep is what separates a key from its value: = or :, or Ruby's =>.
-const ref608sep = `\s*(?:=>|[:=])\s*`
+const b608sep = `\s*(?:=>|[:=])\s*`
 
 // keyPatterns are private keys and their bodies, replaced before anything
 // else; each keeps its first group, when it has one.
-var ref608keyPatterns = []struct {
+var b608keyPatterns = []struct {
 	re   *regexp.Regexp
 	with string
 }{
 	// A private key (PEM, OpenSSH, PGP), to its end or the text's.
-	{regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)`), ref608Mark},
+	{regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)`), b608Mark},
 	// A key's body line alone, as of a key whose BEGIN line a log's tail
 	// cut off: base64 at the widths tools wrap it (60 to 76: PEM 64,
 	// OpenSSH 70, MIME 76); and the key's last, shorter body line (or a
 	// PGP key's checksum line) before its END line.
-	{regexp.MustCompile(`(?m)^[A-Za-z0-9+/]{60,76}={0,2}\r?$`), ref608Mark},
-	{regexp.MustCompile(`(?m)^=?[A-Za-z0-9+/]{1,63}={0,2}(\r?\n-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)`), ref608Mark + "${1}"},
+	{regexp.MustCompile(`(?m)^[A-Za-z0-9+/]{60,76}={0,2}\r?$`), b608Mark},
+	{regexp.MustCompile(`(?m)^=?[A-Za-z0-9+/]{1,63}={0,2}(\r?\n-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----)`), b608Mark + "${1}"},
 }
 
 // base64Run is two or more base64 lines of 40 characters or more in a
 // row: a key's body at a narrower width. Each line is replaced.
-var ref608base64RunRE = regexp.MustCompile(`(?m)^(?:[A-Za-z0-9+/]{40,}={0,2}\r?\n)+[A-Za-z0-9+/]{40,}={0,2}\r?$`)
+var b608base64RunRE = regexp.MustCompile(`(?m)^(?:[A-Za-z0-9+/]{40,}={0,2}\r?\n)+[A-Za-z0-9+/]{40,}={0,2}\r?$`)
 
 // blockScalar is a YAML block scalar (|, >-, ...) under a key that names
 // a secret: its value is the more indented lines that follow.
-var ref608blockScalarRE = regexp.MustCompile(`(?im)^([ \t]*(?:-[ \t]+)?["']?[\w.-]*` + ref608secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*\r?$`)
+var b608blockScalarRE = regexp.MustCompile(`(?im)^([ \t]*(?:-[ \t]+)?["']?[\w.-]*` + b608secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*\r?$`)
 
 // structured is a key that names a secret, then an array or an object:
 // its whole value is replaced, however it nests or wraps.
-var ref608structuredRE = regexp.MustCompile(`(?i)[\w.-]*` + ref608secretKeys + `\\?["']?` + ref608sep + `([\[{])`)
+var b608structuredRE = regexp.MustCompile(`(?i)[\w.-]*` + b608secretKeys + `\\?["']?` + b608sep + `([\[{])`)
 
 // header is an Authorization or Cookie header's name: its value is
 // replaced to its closing quote, " | " or its line's end (headerValue).
-var ref608headerRE = regexp.MustCompile(`(?im)\b(?:(?:proxy-)?authorization\\?["']?[ \t]*[:=][ \t]*|(?:set-)?cookie[ \t]*:[ \t]*)`)
+var b608headerRE = regexp.MustCompile(`(?im)\b(?:(?:proxy-)?authorization\\?["']?[ \t]*[:=][ \t]*|(?:set-)?cookie[ \t]*:[ \t]*)`)
 
 // basic is an HTTP Basic credential; it is replaced only when it has a
 // credential's shape (tokenLike), so "basic health check" stays.
-var ref608basicRE = regexp.MustCompile(`(?i)\b(basic[ \t]+)([A-Za-z0-9._~+/=-]+)`)
+var b608basicRE = regexp.MustCompile(`(?i)\b(basic[ \t]+)([A-Za-z0-9._~+/=-]+)`)
 
 // patterns are what String replaces last, in order; each keeps its first
 // group, when it has one.
-var ref608patterns = []struct {
+var b608patterns = []struct {
 	re   *regexp.Regexp
 	with string
 }{
 	// An HTTP bearer credential, however short.
-	{regexp.MustCompile(`(?i)\b(bearer[ \t]+)[A-Za-z0-9._~+/=-]+`), "${1}" + ref608Mark},
+	{regexp.MustCompile(`(?i)\b(bearer[ \t]+)[A-Za-z0-9._~+/=-]+`), "${1}" + b608Mark},
 	// A key that names a secret, then its quoted value, whole: "…" or '…',
 	// escaped characters (\" in JSON) included; and, in JSON nested in a
 	// JSON string, \"…\" after a key quoted \"…\".
@@ -125,86 +127,86 @@ var ref608patterns = []struct {
 	// quotes (\\\") and backslashes (\\\\) do not close it.
 	// A value a cut left unclosed (its closing quote cut off) is redacted
 	// to its line's end, a lone backslash the cut left last included.
-	{regexp.MustCompile(`(?im)([\w.-]*` + ref608secretKeys + `\\?["']?` + ref608sep + `)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:\\"|\\?(\r?)$)`), "${1}\\\"" + ref608Mark + "\\\"" + "${2}"},
-	{regexp.MustCompile(`(?im)([\w.-]*` + ref608secretKeys + `\\?["']?` + ref608sep + `)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + ref608Mark + "\"" + "${2}"},
-	{regexp.MustCompile(`(?im)([\w.-]*` + ref608secretKeys + `\\?["']?` + ref608sep + `)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + ref608Mark + "'" + "${2}"},
+	{regexp.MustCompile(`(?im)([\w.-]*` + b608secretKeys + `\\?["']?` + b608sep + `)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:\\"|\\?(\r?)$)`), "${1}\\\"" + b608Mark + "\\\"" + "${2}"},
+	{regexp.MustCompile(`(?im)([\w.-]*` + b608secretKeys + `\\?["']?` + b608sep + `)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + b608Mark + "\"" + "${2}"},
+	{regexp.MustCompile(`(?im)([\w.-]*` + b608secretKeys + `\\?["']?` + b608sep + `)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + b608Mark + "'" + "${2}"},
 	// A key that names a secret, then its value: HF_TOKEN=…, "password": …,
 	// sig=…, AccountKey=…; not max_tokens=…, whose key does not end in one.
 	// The value ends at an escaped quote (\" closes a nested one); any other
 	// backslash is part of it.
-	{regexp.MustCompile(`(?i)([\w.-]*` + ref608secretKeys + `\\?["']?` + ref608sep + `\\?["']?)(?:[^\s"',;&}\\]|\\[^\s"'])+`), "${1}" + ref608Mark},
+	{regexp.MustCompile(`(?i)([\w.-]*` + b608secretKeys + `\\?["']?` + b608sep + `\\?["']?)(?:[^\s"',;&}\\]|\\[^\s"'])+`), "${1}" + b608Mark},
 	// The same, URL-encoded: password%3D…, %22api_key%22%3A%22…%22.
-	{regexp.MustCompile(`(?i)([\w.%-]*` + ref608secretKeys + `(?:%22|%27)?%3[ad](?:%22|%27|%20)*)(?:[^\s&"'%]|%(?:[013-9a-f][0-9a-f]|2[013-57-9a-f]))+`), "${1}" + ref608Mark},
+	{regexp.MustCompile(`(?i)([\w.%-]*` + b608secretKeys + `(?:%22|%27)?%3[ad](?:%22|%27|%20)*)(?:[^\s&"'%]|%(?:[013-9a-f][0-9a-f]|2[013-57-9a-f]))+`), "${1}" + b608Mark},
 	// A command-line flag that names a secret, then its value: --token …
 	// (a value may start with one dash); and docker login -p …. A quoted
 	// value a cut left unclosed is redacted to its line's end, a lone
 	// backslash the cut left last included.
-	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + ref608secretKeys + `\s+)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + ref608Mark + "\"" + "${2}"},
-	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + ref608secretKeys + `\s+)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + ref608Mark + "'" + "${2}"},
-	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + ref608secretKeys + `\s+)(?:[^\s"'-]|-[^\s-])\S*`), "${1}" + ref608Mark},
-	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))\S+`), "${1}" + ref608Mark},
+	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + b608secretKeys + `\s+)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + b608Mark + "\"" + "${2}"},
+	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + b608secretKeys + `\s+)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + b608Mark + "'" + "${2}"},
+	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + b608secretKeys + `\s+)(?:[^\s"'-]|-[^\s-])\S*`), "${1}" + b608Mark},
+	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))\S+`), "${1}" + b608Mark},
 	// Tokens by their shape: NGC, Hugging Face, GitHub, GitLab, Slack, AWS
 	// access key IDs, OpenAI-style, Stripe, Google API keys and OAuth
 	// tokens, npm, PyPI, SendGrid, Vault, DigitalOcean, JWTs.
-	{regexp.MustCompile(`\b(?:nvapi-[\w-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xoxe\.xox\w-[\w-]{10,}|xox[abposre]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[\w-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|AIza[\w-]{35}|ya29\.[\w-]{20,}|npm_[A-Za-z0-9]{36,}|pypi-[\w-]{40,}|SG\.[\w-]{16,}\.[\w-]{16,}|hvs\.[\w-]{20,}|dop_v1_[a-f0-9]{64}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})`), ref608Mark},
+	{regexp.MustCompile(`\b(?:nvapi-[\w-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xoxe\.xox\w-[\w-]{10,}|xox[abposre]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[\w-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|AIza[\w-]{35}|ya29\.[\w-]{20,}|npm_[A-Za-z0-9]{36,}|pypi-[\w-]{40,}|SG\.[\w-]{16,}\.[\w-]{16,}|hvs\.[\w-]{20,}|dop_v1_[a-f0-9]{64}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})`), b608Mark},
 }
 
 // envSecret is a NAME_THAT_NAMES_A_SECRET and its value, separated by
 // spaces or tabs (an environment dump); its value is replaced when it has
 // a credential's shape (tokenLike), so prose naming the variable stays.
-var ref608envSecretRE = regexp.MustCompile(`\b([A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)[ \t]+)([^\s=:]\S*)`)
+var b608envSecretRE = regexp.MustCompile(`\b([A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)[ \t]+)([^\s=:]\S*)`)
 
 // String is s with its URLs cut to scheme, host and path, and anything
 // else that looks like a credential replaced by Mark. It is idempotent.
-func ref608String(s string) string {
+func b608String(s string) string {
 	if s == "" {
 		return s
 	}
-	s = ref608ansiRE.ReplaceAllString(s, "")
-	s = ref608userinfoRE.ReplaceAllString(s, "${1}"+ref608Mark+"@")
-	s = ref608slashedUserinfos(s)
-	for _, p := range ref608secretEnvNameWhole {
-		s = ref608replaceWhole(p.re, p.with, s)
+	s = b608ansiRE.ReplaceAllString(s, "")
+	s = b608userinfoRE.ReplaceAllString(s, "${1}"+b608Mark+"@")
+	s = b608slashedUserinfos(s)
+	for _, p := range b608secretEnvNameWhole {
+		s = b608replaceWhole(p.re, p.with, s)
 	}
-	s = ref608secretEnvNameRE.ReplaceAllString(s, "${1}"+ref608Mark)
-	s = ref608urlRE.ReplaceAllStringFunc(s, ref608allowURL)
-	s = ref608barePathRE.ReplaceAllString(s, "${1}${2}?"+ref608Mark)
-	for _, p := range ref608keyPatterns {
+	s = b608secretEnvNameRE.ReplaceAllString(s, "${1}"+b608Mark)
+	s = b608urlRE.ReplaceAllStringFunc(s, b608allowURL)
+	s = b608barePathRE.ReplaceAllString(s, "${1}${2}?"+b608Mark)
+	for _, p := range b608keyPatterns {
 		s = p.re.ReplaceAllString(s, p.with)
 	}
-	s = ref608base64RunRE.ReplaceAllStringFunc(s, func(run string) string {
+	s = b608base64RunRE.ReplaceAllStringFunc(s, func(run string) string {
 		lines := strings.Split(run, "\n")
 		for i := range lines {
-			lines[i] = ref608Mark
+			lines[i] = b608Mark
 		}
 		return strings.Join(lines, "\n")
 	})
-	s = ref608blockScalars(s)
-	s = ref608structuredValues(s)
-	s = ref608headerValues(s)
-	s = ref608basicRE.ReplaceAllStringFunc(s, func(m string) string {
-		sm := ref608basicRE.FindStringSubmatch(m)
-		if !ref608tokenLike(sm[2]) {
+	s = b608blockScalars(s)
+	s = b608structuredValues(s)
+	s = b608headerValues(s)
+	s = b608basicRE.ReplaceAllStringFunc(s, func(m string) string {
+		sm := b608basicRE.FindStringSubmatch(m)
+		if !b608tokenLike(sm[2]) {
 			return m
 		}
-		return sm[1] + ref608Mark
+		return sm[1] + b608Mark
 	})
-	for _, p := range ref608patterns {
+	for _, p := range b608patterns {
 		s = p.re.ReplaceAllString(s, p.with)
 	}
-	return ref608envSecretRE.ReplaceAllStringFunc(s, func(m string) string {
-		sm := ref608envSecretRE.FindStringSubmatch(m)
-		if !ref608tokenLike(sm[2]) {
+	return b608envSecretRE.ReplaceAllStringFunc(s, func(m string) string {
+		sm := b608envSecretRE.FindStringSubmatch(m)
+		if !b608tokenLike(sm[2]) {
 			return m
 		}
-		return sm[1] + ref608Mark
+		return sm[1] + b608Mark
 	})
 }
 
 // tokenLike is whether v has a credential's shape: long, or with a digit
 // or a symbol, or mixed case; not a word ("health", "requires").
-func ref608tokenLike(v string) bool {
-	if v == ref608Mark {
+func b608tokenLike(v string) bool {
+	if v == b608Mark {
 		return true
 	}
 	upper, lower := false, false
@@ -224,8 +226,8 @@ func ref608tokenLike(v string) bool {
 // blockScalars replaces the value of each YAML block scalar under a key
 // that names a secret: the lines indented past the key's, blank lines
 // among them, up to the first that is not.
-func ref608blockScalars(s string) string {
-	ms := ref608blockScalarRE.FindAllStringSubmatchIndex(s, -1)
+func b608blockScalars(s string) string {
+	ms := b608blockScalarRE.FindAllStringSubmatchIndex(s, -1)
 	if ms == nil {
 		return s
 	}
@@ -237,7 +239,7 @@ func ref608blockScalars(s string) string {
 		}
 		key := s[m[2]:m[3]]
 		indent := len(key) - len(strings.TrimLeft(key, " \t"))
-		b.WriteString(s[last:m[0]] + key + ref608Mark)
+		b.WriteString(s[last:m[0]] + key + b608Mark)
 		end := m[1]
 		for pos := m[1]; pos < len(s) && s[pos] == '\n'; {
 			next := pos + 1
@@ -261,32 +263,32 @@ func ref608blockScalars(s string) string {
 
 // structuredValues replaces each array or object under a key that names a
 // secret, to its matching close (closeOf).
-func ref608structuredValues(s string) string {
+func b608structuredValues(s string) string {
 	var b strings.Builder
 	for {
-		m := ref608structuredRE.FindStringSubmatchIndex(s)
+		m := b608structuredRE.FindStringSubmatchIndex(s)
 		if m == nil {
 			return b.String() + s
 		}
 		open := m[2]
-		end := ref608closeOf(s, open)
-		b.WriteString(s[:open] + ref608Mark)
+		end := b608closeOf(s, open)
+		b.WriteString(s[:open] + b608Mark)
 		s = s[end:]
 	}
 }
 
 // closeScanMax bounds how far closeOf looks for a close, so that many
 // values a cut left unclosed do not make String quadratic.
-const ref608closeScanMax = 4 << 10
+const b608closeScanMax = 4 << 10
 
 // closeOf is the end of the array or object that opens at s[i]: past its
 // matching close, brackets in its strings ("…", '…', and \"…\" nested in
 // a JSON string) not counted; unclosed within closeScanMax, the text's
 // end: what follows may still be its entries, so it is redacted whole.
-func ref608closeOf(s string, i int) int {
+func b608closeOf(s string, i int) int {
 	depth, nested := 0, false
 	var quote byte
-	for j := i; j < len(s) && j-i < ref608closeScanMax; j++ {
+	for j := i; j < len(s) && j-i < b608closeScanMax; j++ {
 		c := s[j]
 		switch {
 		case quote != 0:
@@ -322,11 +324,11 @@ func ref608closeOf(s string, i int) int {
 // quoted one to its closing quote; any other to " | ", a quote that
 // closes what holds the header, or its line's end (a Digest one, whose
 // parameters are quoted, to " | " or its line's end).
-func ref608headerValues(s string) string {
+func b608headerValues(s string) string {
 	var b strings.Builder
 	eol := -1 // the end of the current line in s, once known
 	for {
-		m := ref608headerRE.FindStringIndex(s)
+		m := b608headerRE.FindStringIndex(s)
 		if m == nil {
 			return b.String() + s
 		}
@@ -340,7 +342,7 @@ func ref608headerValues(s string) string {
 				eol = k
 			}
 		}
-		end, with := ref608headerValue(s[:eol])
+		end, with := b608headerValue(s[:eol])
 		b.WriteString(with)
 		s = s[end:]
 		eol -= end
@@ -349,7 +351,7 @@ func ref608headerValues(s string) string {
 
 // headerValue is how much of line a header's value takes, and what
 // replaces it.
-func ref608headerValue(line string) (int, string) {
+func b608headerValue(line string) (int, string) {
 	switch {
 	case line == "":
 		return 0, ""
@@ -361,22 +363,22 @@ func ref608headerValue(line string) (int, string) {
 			case strings.HasPrefix(line[j:], `\\\\`), strings.HasPrefix(line[j:], `\\\"`):
 				j += 4
 			case strings.HasPrefix(line[j:], `\"`):
-				return j + 2, `\"` + ref608Mark + `\"`
+				return j + 2, `\"` + b608Mark + `\"`
 			default:
 				j++
 			}
 		}
-		return len(line), `\"` + ref608Mark + `\"`
+		return len(line), `\"` + b608Mark + `\"`
 	case line[0] == '"' || line[0] == '\'':
 		q := line[:1]
 		for j := 1; j < len(line); j++ {
 			if line[j] == '\\' {
 				j++
 			} else if line[j] == line[0] {
-				return j + 1, q + ref608Mark + q
+				return j + 1, q + b608Mark + q
 			}
 		}
-		return len(line), q + ref608Mark + q
+		return len(line), q + b608Mark + q
 	}
 	end := len(line)
 	if k := strings.Index(line, " | "); k >= 0 {
@@ -393,16 +395,16 @@ func ref608headerValue(line string) (int, string) {
 	if end == 0 {
 		return 0, ""
 	}
-	return end, ref608Mark
+	return end, b608Mark
 }
 
 // allowURL is u with only its scheme, host, port and path: userinfo is
 // replaced, and the query and fragment are replaced whole.
-func ref608allowURL(u string) string {
+func b608allowURL(u string) string {
 	i := strings.Index(u, "://")
 	scheme, rest := u[:i+3], u[i+3:]
-	if at := ref608slashedUserinfo(rest); at >= 0 {
-		rest = ref608Mark + rest[at:]
+	if at := b608slashedUserinfo(rest); at >= 0 {
+		rest = b608Mark + rest[at:]
 	}
 	end := strings.IndexAny(rest, "/?#")
 	if end < 0 {
@@ -410,10 +412,10 @@ func ref608allowURL(u string) string {
 	}
 	authority, tail := rest[:end], rest[end:]
 	if at := strings.LastIndex(authority, "@"); at >= 0 {
-		authority = ref608Mark + "@" + authority[at+1:]
+		authority = b608Mark + "@" + authority[at+1:]
 	}
 	if q := strings.IndexAny(tail, "?#"); q >= 0 {
-		tail = tail[:q] + "?" + ref608Mark
+		tail = tail[:q] + "?" + b608Mark
 	}
 	return scheme + authority + tail
 }
@@ -431,12 +433,12 @@ func ref608allowURL(u string) string {
 // It is one forward pass: each start's span end, last "@", and next ":",
 // "/", "?" or "#" and "@" are found by cursors that only move forward,
 // so a long run of "//" with no delimiter is not rescanned per "//".
-func ref608slashedUserinfos(s string) string {
+func b608slashedUserinfos(s string) string {
 	var b strings.Builder
 	last := 0
-	ends := ref608cursor{s: s, find: ref608spanEnd}
-	colons, slashes := ref608byteCursor(s, ":"), ref608byteCursor(s, "/")
-	queries, ats := ref608byteCursor(s, "?#"), ref608byteCursor(s, "@")
+	ends := b608cursor{s: s, find: b608spanEnd}
+	colons, slashes := b608byteCursor(s, ":"), b608byteCursor(s, "/")
+	queries, ats := b608byteCursor(s, "?#"), b608byteCursor(s, "@")
 	spanStop, spanAt := -1, -1
 	for i := 0; ; {
 		j := strings.Index(s[i:], "//")
@@ -445,7 +447,7 @@ func ref608slashedUserinfos(s string) string {
 		}
 		start := i + j + 2
 		i = i + j + 1
-		if start-2 < last || (start > 2 && (s[start-3] == '/' || ref608isWordByte(s[start-3]))) {
+		if start-2 < last || (start > 2 && (s[start-3] == '/' || b608isWordByte(s[start-3]))) {
 			continue
 		}
 		if end := ends.at(start); end != spanStop {
@@ -471,7 +473,7 @@ func ref608slashedUserinfos(s string) string {
 			at = spanStop
 		}
 		b.WriteString(s[last:start])
-		b.WriteString(ref608Mark)
+		b.WriteString(b608Mark)
 		last = at
 	}
 	if last == 0 {
@@ -484,14 +486,14 @@ func ref608slashedUserinfos(s string) string {
 // cursor finds, for a from that never decreases, the first index at or
 // after from that find reports (len(s) when none); a result still at or
 // after the next from is reused, so all its finds scan s once.
-type ref608cursor struct {
+type b608cursor struct {
 	s       string
 	find    func(s string, from int) int
 	from, r int
 	valid   bool
 }
 
-func (c *ref608cursor) at(from int) int {
+func (c *b608cursor) at(from int) int {
 	if !c.valid || from > c.r {
 		c.from, c.r, c.valid = from, c.find(c.s, from), true
 	}
@@ -499,8 +501,8 @@ func (c *ref608cursor) at(from int) int {
 }
 
 // byteCursor is a cursor to the next byte of set.
-func ref608byteCursor(s, set string) ref608cursor {
-	return ref608cursor{s: s, find: func(s string, from int) int {
+func b608byteCursor(s, set string) b608cursor {
+	return b608cursor{s: s, find: func(s string, from int) int {
 		if k := strings.IndexAny(s[from:], set); k >= 0 {
 			return from + k
 		}
@@ -510,7 +512,7 @@ func ref608byteCursor(s, set string) ref608cursor {
 
 // spanEnd is the end of the userinfo span from from: its first space,
 // quote, angle bracket, backquote or escaped line break (\n, \r).
-func ref608spanEnd(s string, from int) int {
+func b608spanEnd(s string, from int) int {
 	for k := from; k < len(s); k++ {
 		switch s[k] {
 		case ' ', '\t', '\n', '\f', '\r', '"', '\'', '<', '>', '`':
@@ -525,7 +527,7 @@ func ref608spanEnd(s string, from int) int {
 }
 
 // isWordByte is whether c is a regexp word character (\w).
-func ref608isWordByte(c byte) bool {
+func b608isWordByte(c byte) bool {
 	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
@@ -536,7 +538,7 @@ func ref608isWordByte(c byte) bool {
 // they are the password's. When an "@" comes before the first "?" or "#"
 // as well, either may end the userinfo, so it ends at rest's end: more
 // than the userinfo is replaced, never less.
-func ref608slashedUserinfo(rest string) int {
+func b608slashedUserinfo(rest string) int {
 	at := strings.LastIndex(rest, "@")
 	if at < 0 {
 		return -1

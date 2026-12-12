@@ -252,7 +252,7 @@ func FuzzStringNoLeak(f *testing.F) {
 		// A quote the text before or after opens may hold the context
 		// (pass:" then --api-key 'v"w'): which quote closes what cannot
 		// be told. Such a text fails only where b608d2518 did not leak.
-		ambiguous := strings.ContainsAny(pre+post, `"'`) && leaks(ref608String(in))
+		ambiguous := strings.ContainsAny(pre+post, `"'`) && leaks(b608String(in))
 		if leaks(out) && !ambiguous {
 			t.Errorf("leak: %q => %q", in, out)
 		}

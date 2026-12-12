@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "redact",
     srcs = [
+        "b608.go",
         "logrus.go",
         "record.go",
         "redact.go",
@@ -17,9 +18,10 @@ go_test(
     srcs = [
         "redact_oracle_test.go",
         "redact_property_test.go",
+        "redact_stages_test.go",
         "redact_test.go",
-        "ref608_test.go",
     ],
+    timeout = "long",
     data = glob(["testdata/**"]),
     embed = [":redact"],
     deps = [

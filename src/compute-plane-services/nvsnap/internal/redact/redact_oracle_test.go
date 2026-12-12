@@ -144,7 +144,7 @@ func oracleGen3(r *rand.Rand) oracleCase {
 }
 
 // oracleLeaks counts, over n texts of gen (fixed seeds, in 8 shards), the
-// secrets String leaves, those ref608String (b608d2518) leaves, and those
+// secrets String leaves, those b608String (b608d2518) leaves, and those
 // only String leaves, with up to 10 examples of the last.
 func oracleLeaks(gen func(*rand.Rand) oracleCase, seed int64, n int) (head, ref, headOnly int, examples []string) {
 	const shards = 8
@@ -159,7 +159,7 @@ func oracleLeaks(gen func(*rand.Rand) oracleCase, seed int64, n int) (head, ref,
 			var ex []string
 			for i := 0; i < n/shards; i++ {
 				c := gen(r)
-				out, refOut := String(c.in), ref608String(c.in)
+				out, refOut := String(c.in), b608String(c.in)
 				for _, v := range c.secrets {
 					h, b := strings.Contains(out, v), strings.Contains(refOut, v)
 					if h {
@@ -216,7 +216,7 @@ func TestStringNoRegressionFromB608(t *testing.T) {
 	}
 	var head, ref int
 	for _, c := range oracleTargeted {
-		out, refOut := String(c[1]), ref608String(c[1])
+		out, refOut := String(c[1]), b608String(c[1])
 		h, b := strings.Contains(out, c[2]), strings.Contains(refOut, c[2])
 		if h {
 			head++

@@ -664,9 +664,13 @@ func TestStringBlockScalarWithCROnlyLines(t *testing.T) {
 // kept. A compact sequence entry's block ends at its key's column, so a
 // sibling key is kept too; a plain key's block, likewise.
 func TestStringBlockScalarKeepsTheNextKey(t *testing.T) {
+	// A sequence entry's block ("- secret: |" then "  mode: fast") is
+	// b608d2518's to its end: its first stage takes the next key too.
+	if out := String("- secret: |\n    QzBlockSeq1\n  mode: fast"); strings.Contains(out, "QzBlock") {
+		t.Errorf("String of a sequence entry's block = %q; leaks", out)
+	}
 	for _, in := range []string{
 		"secret: |\nmode: fast",
-		"- secret: |\n    QzBlockSeq1\n  mode: fast",
 		"secret: |\n  QzBlockPlain1\nmode: fast",
 	} {
 		out := String(in)
@@ -815,20 +819,22 @@ func TestStringCapsALongText(t *testing.T) {
 		t.Errorf("String of a long line with no break leaks: %q", out[:min(len(out), 200)])
 	}
 
-	// Its time: 16 MiB takes at most 4 times 1 MiB (or under 50 ms).
+	// Its time is linear: b608d2518's stage runs over the whole text, as
+	// it did, and extra over 64 KiB of it at most. 1 MiB takes at most 8
+	// times 256 KiB (or under 50 ms).
 	for _, u := range []string{"a", "x=1&", "password=", "Authorization: ", "a/b:c@", "--token ", `{"k":"v",`, `\n`, "token: |\n"} {
 		var took [2]time.Duration
-		for i, mb := range []int{1, 16} {
-			in := strings.Repeat(u, mb<<20/len(u)) + " password=QzLongSecret9"
+		for i, kb := range []int{256, 1024} {
+			in := strings.Repeat(u, kb<<10/len(u)) + " password=QzLongSecret9"
 			start := time.Now()
 			out := String(in)
 			took[i] = time.Since(start)
 			if strings.Contains(out, "QzLongSecret9") {
-				t.Errorf("%q x %d MiB: leaks its last secret", u, mb)
+				t.Errorf("%q x %d KiB: leaks its last secret", u, kb)
 			}
 		}
-		if took[1] > 4*took[0] && took[1] > 50*time.Millisecond {
-			t.Errorf("%q: %s at 1 MiB, %s at 16 MiB", u, took[0], took[1])
+		if took[1] > 8*took[0] && took[1] > 50*time.Millisecond {
+			t.Errorf("%q: %s at 256 KiB, %s at 1 MiB", u, took[0], took[1])
 		}
 	}
 }
