@@ -55,6 +55,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Assertions;
+import com.nvidia.icms.service.workers.WorkerIdentifierService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -88,6 +89,11 @@ class ClusterTerminateServiceTest {
     @Mock
     NvcaClusterConfigurationRepository nvcaClusterConfigurationRepository;
 
+    @Mock
+
+    private WorkerIdentifierService workerIdentifierService;
+
+
     private ClusterTerminateService clusterTerminateService;
 
     @BeforeEach
@@ -96,7 +102,8 @@ class ClusterTerminateServiceTest {
         clusterTerminateService =
                 new ClusterTerminateService(nvcaClusterRepository, clusterRepository, queueManager,
                                             instanceServiceHelper, auditService, telemetryEventClient,
-                                            nvcaClusterRegistrationService, nvcaClusterConfigurationRepository);
+                                            nvcaClusterRegistrationService, nvcaClusterConfigurationRepository,
+                                            workerIdentifierService);
     }
 
     @Test
@@ -130,6 +137,8 @@ class ClusterTerminateServiceTest {
         verify(instanceServiceHelper).getActiveInstancesFromZone(clusterEntity.getClusterId());
         verify(queueManager).deleteQueue(DUMMY_BYOC_TERMINATION_QUEUE_URL);
         verify(queueManager).deleteQueue(DUMMY_CREATION_QUEUE_URL);
+        // A deregistered cluster can no longer authorize any worker.
+        verify(workerIdentifierService).deleteForClusterQuietly(clusterEntity.getClusterId());
 
     }
 
@@ -425,6 +434,24 @@ class ClusterTerminateServiceTest {
         verify(nvcaClusterConfigurationRepository).deleteByClusterId(clusterEntity.getClusterId());
         verify(nvcaClusterRepository).deleteClusterInfo(clusterEntity);
         verify(auditService).sendAuditEventForClusterEntity(any(), any(), any());
+    }
+
+    @Test
+    void deleteClusterForReconfiguration_groupMoveWithActiveInstances_keepsWorkerIdentifiers() {
+        ClusterEntity clusterEntity = getDummyClusterEntity();
+        ClusterEntity otherCluster = ClusterEntity.builder().clusterId("second-cluster").build();
+        when(clusterRepository.getClustersFromClusterGroup(clusterEntity.getClusterGroupId()))
+                .thenReturn(List.of(clusterEntity, otherCluster));
+        when(instanceServiceHelper.isNatsEnabled()).thenReturn(true);
+
+        clusterTerminateService.deleteClusterForReconfiguration(
+                clusterEntity,
+                clusterEntity.getClusterId(),
+                List.of(DUMMY_RUNNING_INSTANCE_ID),
+                new HashMap<>());
+
+        // The cluster is recreated under the same ID; its running workers must keep verifying.
+        verifyNoInteractions(workerIdentifierService);
     }
 
     @Test

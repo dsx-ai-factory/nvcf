@@ -64,6 +64,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.junit.jupiter.api.Assertions;
+import com.nvidia.icms.service.workers.WorkerIdentifierService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -95,6 +96,9 @@ class ByocTerminateServiceTest {
 
     @Mock
     private ComputePlatformService computePlatformService;
+
+    @Mock
+    private WorkerIdentifierService workerIdentifierService;
 
     @InjectMocks
     private ByocTerminateService byocTerminateService;
@@ -555,5 +559,34 @@ class ByocTerminateServiceTest {
                 TERMINATION_MESSAGE_PREFIX, clusterEntity.getClusterId());
         verify(clusterRepository, times(1)).getClusterInfoByClusterId(DUMMY_ZONE, true);
         verifyNoInteractions(functionDeploymentStagesService);
+    }
+
+    @Test
+    void handleInstancesWithMissingClusterInfo_revokesOnlyAfterTheUpdate() {
+        InstanceV2Entity instance = new InstanceV2Entity();
+        instance.setInstanceId("i-1");
+        instance.setZone(DUMMY_ZONE);
+
+        byocTerminateService.handleInstancesWithMissingClusterInfo(instance);
+
+        var order = org.mockito.Mockito.inOrder(instanceV2Repository, workerIdentifierService);
+        order.verify(instanceV2Repository).update(instance);
+        order.verify(workerIdentifierService).deleteForInstanceQuietly(DUMMY_ZONE, "i-1");
+    }
+
+    @Test
+    void handleInstancesWithMissingClusterInfo_failedUpdate_keepsWorkerIdentifiers() {
+        InstanceV2Entity instance = new InstanceV2Entity();
+        instance.setInstanceId("i-1");
+        instance.setZone(DUMMY_ZONE);
+        doThrow(new RuntimeException("update failed")).when(instanceV2Repository).update(instance);
+
+        try {
+            byocTerminateService.handleInstancesWithMissingClusterInfo(instance);
+        } catch (RuntimeException ignored) {
+            // whether the failure propagates is not what this test checks
+        }
+
+        verifyNoInteractions(workerIdentifierService);
     }
 }

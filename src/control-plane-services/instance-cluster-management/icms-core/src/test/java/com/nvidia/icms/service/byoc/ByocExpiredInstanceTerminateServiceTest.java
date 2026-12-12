@@ -118,6 +118,7 @@ class ByocExpiredInstanceTerminateServiceTest {
         // Cluster should be resolved from DB only once; second instance uses the cache
         verify(byocTerminateService, times(1)).getClusterEntityFromClusterId(ZONE);
         verify(instanceV2Repository, times(2)).update(any());
+        verify(byocTerminateService, times(2)).revokeWorkerIdentifiers(any());
     }
 
     @Test
@@ -136,6 +137,7 @@ class ByocExpiredInstanceTerminateServiceTest {
         verify(instanceV2Repository, never()).update(any());
         verify(expiredInstanceServiceHelper, never()).sendAuditForExpiredInstance(any(), any());
         verify(telemetryEventClient, never()).triggerEvent(any());
+        verify(byocTerminateService, never()).revokeWorkerIdentifiers(any());
     }
 
     // -------------------------------------------------------------------------

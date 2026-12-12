@@ -44,7 +44,9 @@ import static com.nvidia.icms.util.TestUtil.getInstanceUpdateRequestForActiveIns
 import static com.nvidia.icms.util.TestUtil.getInstanceUpdateRequestForActiveInstanceWithReservationId;
 import static com.nvidia.icms.util.TestUtil.getInstanceUpdateRequestForTerminatedState;
 import static com.nvidia.icms.util.TestUtil.getInstanceEntityForRunningInstance;
+import static com.nvidia.icms.util.TestUtil.getTerminatedInstance;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.any;
@@ -58,11 +60,14 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import com.nvidia.icms.inbound.rest.model.workers.WorkerAuth;
+import com.nvidia.icms.inbound.rest.model.workers.WorkerIdentifier;
 import com.nvidia.icms.util.GsonCompatMapper;
 import com.nvidia.icms.configuration.bean.IcmsConfigurationProperties;
 import com.nvidia.icms.errors.PreConditionFailedException;
 import com.nvidia.icms.errors.IcmsBadRequestException;
 import com.nvidia.icms.errors.IcmsConflictException;
+import com.nvidia.icms.errors.IcmsForbiddenException;
 import com.nvidia.icms.errors.IcmsNotFoundException;
 import com.nvidia.icms.inbound.rest.model.ClientRequestDataModel;
 import com.nvidia.icms.inbound.rest.model.CloudProvider;
@@ -74,6 +79,7 @@ import com.nvidia.icms.inbound.rest.model.SpotInstanceStatus;
 import com.nvidia.icms.inbound.rest.model.SpotInstanceStatusUpdateRequest;
 import com.nvidia.icms.inbound.rest.model.SpotRequestStatusCode;
 import com.nvidia.icms.outbound.cassandra.byoc.ClusterRepository;
+import com.nvidia.icms.outbound.cassandra.byoc.entity.ClusterEntity;
 import com.nvidia.icms.outbound.cassandra.instance.InstanceV2Repository;
 import com.nvidia.icms.outbound.cassandra.instance.entity.InstanceV2Entity;
 import com.nvidia.icms.outbound.cassandra.request.InstanceRequestV2Repository;
@@ -95,6 +101,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import org.junit.jupiter.api.AfterEach;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 import java.util.UUID;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Assertions;
@@ -150,6 +159,9 @@ class InstanceUpdateServiceTest {
     @Mock
     IcmsConfigurationProperties icmsConfigurationProperties;
 
+    @Mock
+    com.nvidia.icms.service.workers.WorkerIdentifierService workerIdentifierService;
+
     @Captor
     private ArgumentCaptor<InstanceV2Entity> instanceEntityArgumentCaptor;
 
@@ -168,7 +180,8 @@ class InstanceUpdateServiceTest {
                 functionDeploymentStagesService,
                 clusterRepository,
                 reservationCapacityValidationHelper,
-                icmsConfigurationProperties);
+                icmsConfigurationProperties,
+                workerIdentifierService);
     }
 
     @Test
@@ -2101,5 +2114,398 @@ class InstanceUpdateServiceTest {
         
         // Verify telemetry was sent for instance creation
         verify(telemetryEventClient, times(2)).triggerEvent(Mockito.any());
+    }
+
+    @Test
+    void handleWorkerAuth_withNonTerminalStatusAndWorkerAuth_storesWorkerIdentifiers() {
+        var workerAuth = WorkerAuth.builder()
+                .sub("system:serviceaccount:default:worker-pod")
+                .workerIdentifiers(List.of(
+                        WorkerIdentifier.builder().name("worker-pod").uid("uid-abc").build()))
+                .build();
+        var request = getInstanceUpdateRequestForActiveInstance(RUNNING);
+        request.setWorkerAuth(workerAuth);
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceServiceHelper.parseRequestInfo(any())).thenReturn(getDummyClientRequestModel());
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(any()))
+                .thenReturn(getDummyClientRequestModel().getLaunchSpecification());
+        doNothing().when(instanceV2Repository).insert(any());
+
+        instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                DUMMY_CLUSTER_ID, auditProps);
+
+        var order = Mockito.inOrder(workerIdentifierService, instanceV2Repository);
+        order.verify(workerIdentifierService).validateWorkerAuth(workerAuth);
+        order.verify(instanceV2Repository).insert(any());
+        // A service caller's client ID is not the cluster; the placement zone is.
+        order.verify(workerIdentifierService).storeWorkerIdentifiers(DUMMY_ZONE, DUMMY_INSTANCE_ID,
+                workerAuth);
+        verifyNoMoreInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void ownership_clusterPrincipalRegisteringInstanceOnOtherZone_isForbidden() {
+        authenticateAsCluster();
+        var request = getInstanceUpdateRequestForActiveInstance(RUNNING);
+        request.setWorkerAuth(validWorkerAuth());
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        // Placement keeps the payload zone, which is not the caller's cluster.
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.empty());
+
+        // Otherwise the cluster would own an instance it can never update or terminate.
+        var thrown = assertThrows(IcmsForbiddenException.class, () ->
+                instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                        DUMMY_CLUSTER_ID, auditProps));
+        assertThat(thrown.getMessage()).contains("instance is not placed on the calling cluster");
+        verify(instanceV2Repository, Mockito.never()).insert(any());
+        verifyNoInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void handleWorkerAuth_clusterPrincipalRegisteringOnOwnCluster_storesUnderCallerCluster() {
+        authenticateAsCluster();
+        var workerAuth = validWorkerAuth();
+        var request = getInstanceUpdateRequestForActiveInstance(RUNNING);
+        request.setWorkerAuth(workerAuth);
+        // NVCA sends no zone; placement validation resolves it to the caller's cluster.
+        request.getPlacement().setAvailabilityZone(DUMMY_CLUSTER_ID);
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceServiceHelper.parseRequestInfo(any())).thenReturn(getDummyClientRequestModel());
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(any()))
+                .thenReturn(getDummyClientRequestModel().getLaunchSpecification());
+        doNothing().when(instanceV2Repository).insert(any());
+
+        instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                DUMMY_CLUSTER_ID, auditProps);
+
+        verify(instanceV2Repository).insert(any());
+        verify(workerIdentifierService).storeWorkerIdentifiers(DUMMY_CLUSTER_ID, DUMMY_INSTANCE_ID, workerAuth);
+    }
+
+    @Test
+    void ownership_legacyOAuthClusterUpdatingOwnInstance_usesItsRegisteredClusterId() {
+        authenticateAsCluster();
+        // A legacy OAuth cluster authenticates with its client ID; its cluster ID is derived from it.
+        String oauthClientId = "legacy-oauth-client";
+        var request = getInstanceUpdateRequestForTerminatedState();
+        request.getPlacement().setAvailabilityZone(DUMMY_CLUSTER_ID);
+        var instance = getInstanceEntityForRunningInstance();
+        instance.setZone(DUMMY_CLUSTER_ID);
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(oauthClientId),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(clusterRepository.getClusterInfoByClusterId(oauthClientId, true))
+                .thenReturn(Optional.of(ClusterEntity.builder().clusterId(DUMMY_CLUSTER_ID).build()));
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.of(instance));
+        doNothing().when(instanceV2Repository).update(any());
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(any()))
+                .thenReturn(getDummyClientRequestModel().getLaunchSpecification());
+
+        instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                oauthClientId, auditProps);
+
+        // Keyed by the cluster ID that worker tokens carry, not by the OAuth client ID.
+        verify(workerIdentifierService).deleteWorkerIdentifiers(DUMMY_CLUSTER_ID, DUMMY_INSTANCE_ID);
+    }
+
+    @Test
+    void handleWorkerAuth_invalidWorkerAuth_rejectedBeforeTheUpdateIsPersisted() {
+        var request = getInstanceUpdateRequestForActiveInstance(RUNNING);
+        request.setWorkerAuth(validWorkerAuth());
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        Mockito.doThrow(new IcmsBadRequestException("bad workerAuth"))
+                .when(workerIdentifierService).validateWorkerAuth(any());
+
+        Assertions.assertThrows(IcmsBadRequestException.class, () ->
+                instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                        DUMMY_CLUSTER_ID, auditProps));
+
+        verify(instanceV2Repository, Mockito.never()).insert(any());
+        verify(instanceV2Repository, Mockito.never()).update(any());
+        verify(workerIdentifierService, Mockito.never()).storeWorkerIdentifiers(any(), any(), any());
+    }
+
+    @Test
+    void handleWorkerAuth_withTerminalStatus_deletesWorkerIdentifiers() {
+        var request = getInstanceUpdateRequestForTerminatedState();
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.of(getInstanceEntityForRunningInstance()));
+        doNothing().when(instanceV2Repository).update(any());
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(any()))
+                .thenReturn(getDummyClientRequestModel().getLaunchSpecification());
+
+        instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                DUMMY_CLUSTER_ID, auditProps);
+
+        // The same placement-cluster key the store used, not the service caller's client ID.
+        verify(workerIdentifierService).deleteWorkerIdentifiers(DUMMY_ZONE, DUMMY_INSTANCE_ID);
+        verifyNoMoreInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void handleWorkerAuth_serviceTerminalReportWithOtherPlacement_deletesUnderStoredZone() {
+        var request = getInstanceUpdateRequestForTerminatedState();
+        request.setPlacement(new SpotInstanceStatusUpdateRequest.InstancePlacement("other-zone"));
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        // An already terminated instance skips zone validation, so the report's zone is unchecked.
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.of(getTerminatedInstance(getInstanceEntityForRunningInstance(), null)));
+
+        instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                DUMMY_CLUSTER_ID, auditProps);
+
+        // Removed where they were stored, not under the zone named in the terminal report.
+        verify(workerIdentifierService).deleteWorkerIdentifiers(DUMMY_ZONE, DUMMY_INSTANCE_ID);
+        verifyNoMoreInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void handleWorkerAuth_withNonTerminalStatusAndNoWorkerAuth_doesNotCallWorkerIdentifierService() {
+        var request = getInstanceUpdateRequestForActiveInstance(RUNNING);
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceServiceHelper.parseRequestInfo(any())).thenReturn(getDummyClientRequestModel());
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(any()))
+                .thenReturn(getDummyClientRequestModel().getLaunchSpecification());
+        doNothing().when(instanceV2Repository).insert(any());
+
+        instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                DUMMY_CLUSTER_ID, auditProps);
+
+        verifyNoInteractions(workerIdentifierService);
+    }
+
+    @AfterEach
+    void clearSecurityContext() {
+        SecurityContextHolder.clearContext();
+    }
+
+    private static void authenticateAsCluster() {
+        var auth = new TestingAuthenticationToken("cluster", "n/a", "nvca-cluster");
+        auth.setAuthenticated(true);
+        SecurityContextHolder.getContext().setAuthentication(auth);
+    }
+
+    private static WorkerAuth validWorkerAuth() {
+        return WorkerAuth.builder()
+                .sub("system:serviceaccount:inst-ns:nvcf-worker")
+                .namespace("inst-ns")
+                .saUid("7c1f0b2a-9d4e-4a8c-bb21-0f3e5d6a1c22")
+                .workerIdentifiers(List.of(WorkerIdentifier.builder()
+                        .name("utils").uid("f1e2d3c4-5b6a-7980-1234-aabbccddeeff").build()))
+                .build();
+    }
+
+    @Test
+    void handleWorkerAuth_rejectedUpdate_doesNotStoreIdentifiers() {
+        var request = getInstanceUpdateRequestForActiveInstance(RUNNING);
+        request.setWorkerAuth(validWorkerAuth());
+
+        // OPEN request that is no longer PENDING_FULFILLMENT -> PreConditionFailed
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.FULFILLED)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+
+        assertThrows(PreConditionFailedException.class, () ->
+                instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                        DUMMY_CLUSTER_ID, auditProps));
+
+        // The identities are validated up front, but a rejected update stores nothing.
+        verify(workerIdentifierService).validateWorkerAuth(request.getWorkerAuth());
+        verifyNoMoreInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void ownership_clusterPrincipalUpdatingInstanceOnOtherCluster_isForbidden() {
+        authenticateAsCluster();
+        var request = getInstanceUpdateRequestForTerminatedState();
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.ACTIVE,
+                SpotRequestStatusCode.FULFILLED)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        // Existing instance is placed on DUMMY_ZONE, the caller is DUMMY_CLUSTER_ID.
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.of(getInstanceEntityForRunningInstance()));
+
+        assertThrows(IcmsForbiddenException.class, () ->
+                instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                        DUMMY_CLUSTER_ID, auditProps));
+
+        verify(instanceV2Repository, times(0)).update(any());
+        verifyNoInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void ownership_clusterPrincipalUpdatingInstanceOfOtherRequest_isForbidden() {
+        authenticateAsCluster();
+        var request = getInstanceUpdateRequestForTerminatedState();
+        var instance = getInstanceEntityForRunningInstance();
+        instance.setZone(DUMMY_CLUSTER_ID);
+        instance.setRequestId("some-other-request");
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.ACTIVE,
+                SpotRequestStatusCode.FULFILLED)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.of(instance));
+
+        assertThrows(IcmsForbiddenException.class, () ->
+                instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                        DUMMY_CLUSTER_ID, auditProps));
+        verifyNoInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void ownership_clusterPrincipalUpdatingOwnInstance_isAccepted() {
+        authenticateAsCluster();
+        var request = getInstanceUpdateRequestForTerminatedState();
+        request.getPlacement().setAvailabilityZone(DUMMY_CLUSTER_ID);
+        var instance = getInstanceEntityForRunningInstance();
+        instance.setZone(DUMMY_CLUSTER_ID);
+
+        doReturn(Optional.of(getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT)))
+                .when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.of(instance));
+        doNothing().when(instanceV2Repository).update(any());
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(any()))
+                .thenReturn(getDummyClientRequestModel().getLaunchSpecification());
+
+        instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                DUMMY_CLUSTER_ID, auditProps);
+
+        verify(workerIdentifierService).deleteWorkerIdentifiers(DUMMY_CLUSTER_ID, DUMMY_INSTANCE_ID);
+    }
+
+    @Test
+    void ownership_clusterPrincipalRegisteringInstanceForRequestTargetedElsewhere_isForbidden() {
+        authenticateAsCluster();
+        var request = getInstanceUpdateRequestForActiveInstance(RUNNING);
+        request.setWorkerAuth(validWorkerAuth());
+        // Placed on the caller's own cluster, so only the request-target check can reject it.
+        request.getPlacement().setAvailabilityZone(DUMMY_CLUSTER_ID);
+        var entity = getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT);
+        entity.setClusters(Set.of("some-other-cluster"));
+
+        doReturn(Optional.of(entity)).when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.empty());
+
+        var thrown = assertThrows(IcmsForbiddenException.class, () ->
+                instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                        DUMMY_CLUSTER_ID, auditProps));
+        assertThat(thrown.getMessage()).contains("request is not targeted at the calling cluster");
+        verifyNoInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void ownership_clusterPrincipalSpoofingATargetedClusterAsItsZone_isForbidden() {
+        authenticateAsCluster();
+        var request = getInstanceUpdateRequestForActiveInstance(RUNNING);
+        request.setWorkerAuth(validWorkerAuth());
+        request.getPlacement().setAvailabilityZone("targeted-cluster");
+        var entity = getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT);
+        entity.setClusters(Set.of("targeted-cluster"));
+
+        doReturn(Optional.of(entity)).when(instanceRequestV2Repository).findRequestById(DUMMY_REQUEST_ID);
+        // The placement path returns the caller-supplied zone as the cluster name.
+        when(internalInstanceServiceHelper.validateInstancePlacement(any(), eq(DUMMY_CLUSTER_ID),
+                eq(DUMMY_REQUEST_ID))).thenReturn(getDummyInstancePlacementValidationResponse(
+                request.getPlacement(), CloudProvider.AWS, ResourceProvider.BYOC));
+        when(instanceV2Repository.findInstanceByCustomerAndId(DUMMY_CUSTOMER_1, DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.empty());
+        when(clusterRepository.getClusterInfoByClusterId(DUMMY_CLUSTER_ID, true))
+                .thenReturn(Optional.of(ClusterEntity.builder().clusterId(DUMMY_CLUSTER_ID)
+                        .clusterName("own-cluster").build()));
+
+        // The target check rejects it first; the zone check would also reject the spoofed zone.
+        var thrown = assertThrows(IcmsForbiddenException.class, () ->
+                instanceUpdateService.updateInstanceStatus(DUMMY_REQUEST_ID, DUMMY_INSTANCE_ID, request,
+                        DUMMY_CLUSTER_ID, auditProps));
+        assertThat(thrown.getMessage()).contains("request is not targeted at the calling cluster");
+        verifyNoInteractions(workerIdentifierService);
+    }
+
+    @Test
+    void ownership_clusterPrincipalTargetedByItsRegisteredName_passesTheTargetCheck() {
+        authenticateAsCluster();
+        var entity = getInstanceRequestV2Entity(SpotInstanceRequestState.OPEN,
+                SpotRequestStatusCode.PENDING_FULFILLMENT);
+        entity.setClusters(Set.of("own-cluster"));
+        when(instanceV2Repository.findInstanceByCustomerAndId(entity.getCustomer(), DUMMY_INSTANCE_ID))
+                .thenReturn(Optional.empty());
+        when(clusterRepository.getClusterInfoByClusterId(DUMMY_CLUSTER_ID, true))
+                .thenReturn(Optional.of(ClusterEntity.builder().clusterId(DUMMY_CLUSTER_ID)
+                        .clusterName("own-cluster").build()));
+
+        assertDoesNotThrow(() ->
+                instanceUpdateService.assertCallerOwnsInstance(DUMMY_CLUSTER_ID, entity, DUMMY_INSTANCE_ID,
+                        new SpotInstanceStatusUpdateRequest.InstancePlacement(DUMMY_CLUSTER_ID)));
     }
 }

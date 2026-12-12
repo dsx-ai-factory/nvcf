@@ -34,6 +34,7 @@ import com.nvidia.icms.service.extensions.api.InstanceLifecycleService;
 import com.nvidia.icms.service.platform.ComputePlatformTestFixtures;
 import com.nvidia.icms.service.telemetry.TelemetryEventClient;
 import org.junit.jupiter.api.Assertions;
+import com.nvidia.icms.service.workers.WorkerIdentifierService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -99,6 +100,9 @@ class TerminateInstanceServiceTest {
     @Mock
     private InstanceServiceHelper instanceServiceHelper;
 
+    @Mock
+    private WorkerIdentifierService workerIdentifierService;
+
     private TerminateInstanceService terminateInstanceService;
 
     private Instant dummyInstant;
@@ -112,7 +116,8 @@ class TerminateInstanceServiceTest {
                 icmsConfigurationProperties,
                                                         auditService, telemetryEventClient,
                                                         instanceServiceHelper,
-                                                        ComputePlatformTestFixtures.nonByocComputePlatformService());
+                                                        ComputePlatformTestFixtures.nonByocComputePlatformService(),
+                                                        workerIdentifierService);
     }
 
 
@@ -819,6 +824,43 @@ class TerminateInstanceServiceTest {
                 instanceRequestEntity.getStatusMessage());
         verify(instanceRequestV2Repository).updateRequests(any());
         verify(instanceServiceHelper).getLaunchSpecificationForTelemetry(Mockito.any());
+    }
+
+    @Test
+    void updateRequestStateToClosedFromAsyncTerminateTask_telemetryFails_stillDeletesWorkerIdentifiers() {
+        var instanceRequestEntity = getDummyInstanceRequestEntity(SpotInstanceRequestState.ACTIVE,
+                                                          SpotRequestStatusCode.FULFILLED, "r1",
+                                                          dummyInstant, ResourceProvider.OCI);
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
+                getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID, "r1",
+                        CloudProvider.OCI.toString()).getLaunchSpecification());
+        doThrow(new IllegalStateException("telemetry down")).when(telemetryEventClient).triggerEvent(any());
+
+        Assertions.assertThrows(IllegalStateException.class, () ->
+                terminateInstanceService.updateRequestStateToClosedFromAsyncTerminateTask(instanceRequestEntity));
+
+        verify(instanceRequestV2Repository).updateRequests(any());
+        verify(workerIdentifierService).deleteForRequestQuietly("r1");
+    }
+
+    @Test
+    void terminateInstanceRequests_closedRequestTelemetryFails_stillDeletesWorkerIdentifiers() {
+        var openRequest = getDummyInstanceRequestEntity(SpotInstanceRequestState.OPEN,
+                                                        SpotRequestStatusCode.PENDING_FULFILLMENT, "r1",
+                                                        dummyInstant, ResourceProvider.OCI);
+        when(instanceRequestV2Repository.findRequestByIdAndCustomer("r1", DUMMY_CUSTOMER_ID))
+                .thenReturn(Optional.of(openRequest));
+        when(instanceServiceHelper.getLaunchSpecificationForTelemetry(Mockito.any())).thenReturn(
+                getDummyClientRequestDataModel(DUMMY_NON_BYOC_INSTANCE_TYPE, DUMMY_NON_BYOC_NCA_ID, "r1",
+                        CloudProvider.OCI.toString()).getLaunchSpecification());
+        doThrow(new IllegalStateException("telemetry down")).when(telemetryEventClient).triggerEvent(any());
+
+        Assertions.assertThrows(IllegalStateException.class, () ->
+                terminateInstanceService.terminateInstanceRequests(DUMMY_CUSTOMER_ID, Set.of("r1"),
+                                                                   new HashMap<>()));
+
+        verify(instanceRequestV2Repository).updateRequests(List.of(openRequest));
+        verify(workerIdentifierService).deleteForRequestQuietly("r1");
     }
 
     private TerminateInstancesResponse.TerminatingInstance getTerminateInstanceResponse(
