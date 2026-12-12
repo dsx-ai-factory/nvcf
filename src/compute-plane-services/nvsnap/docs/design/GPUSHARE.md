@@ -216,7 +216,7 @@ node, and their tools must vote on the quiesce and exchange fabric handles
 (`--fabric-map`, under Requirements and limits). nvsnap drives that as a
 fabric session:
 
-1. The webhook turns fabric on for a pod whose engine spans pods (a
+1. The webhook puts a pod on the fabric path when its engine spans pods (a
    multi-node flag, or a group of more than one pod; `--nnodes 1` and
    `--node-rank 0` alone are a single-node engine's, `multiNodeEngineArg`)
    and sets
@@ -679,12 +679,189 @@ rollback.
   Memory shared as fabric handles is copied into a new allocation at `load`
   before it is exported again. Fabric-capable memory still cannot be exported
   as a POSIX fd after a restore, and with an IMEX channel NCCL, PyTorch and
-  FlashInfer create such memory even on one node. So by default the shim
-  hides fabric support (`CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED`
-  reads 0; fabric `cuMemCreate` and `cuMulticastCreate` fail with
-  `NOT_PERMITTED`), and those libraries fall back to POSIX fds.
-  `NVSNAP_GPUSHARE_FABRIC=1` keeps fabric support, which multi-node NVLink
-  needs; fabric-shared memory is then re-imported as fabric handles.
+  FlashInfer create such memory even on one node.
+  The shim never hides fabric support: the workload reads
+  `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED` as the driver reports it,
+  and its fabric `cuMemCreate` and `cuMulticastCreate` reach the driver.
+  (Until 2026-12 the shim hid it unless `NVSNAP_GPUSHARE_FABRIC=1`; TensorRT-LLM
+  then failed its MNNVL handle export with `NOT_PERMITTED` and took a fallback
+  that crashed in warmup, so hiding changed what the workload did.)
+  One pod's fabric use takes the path every pod takes: `load` subscribes
+  again, copies memory shared as fabric handles into a new allocation and
+  exports it again, and peers on the node re-import it (as a fabric handle,
+  else an fd). Memory imported from another node needs the fabric path,
+  `NVSNAP_GPUSHARE_FABRIC=1` (set by the webhook, see "Workloads that span
+  nodes"), whose session exchanges every node's new handles. Off that path,
+  `quiesce` refuses a fabric import whose exporter is not on this node
+  (`err fabric handle import of handle N has no exporter on this node ...`;
+  not `busy`, so the tool does not retry it), and the process runs on
+  untouched (`fabric_path` in `gpushare.c`). On either path, `quiesce` also
+  checks each fabric export by the path that handles it, and refuses it
+  only when that path would fail (`shared_refusal` in `gpushare.c`):
+  - an export `release` saves (and `load` re-creates, `xdrop_load_all`)
+    refuses when the GPU the device memory is on has no access to its
+    mapping: `release` copies it in that GPU's context, and access from
+    another GPU alone does not count (`err fabric handle export of
+    allocation 0x... (id N) cannot be saved at release: its GPU 0 has no
+    access to it`; `owner_access`);
+  - an export `release` leaves to the checkpoint, which `load` copies into
+    a new allocation, refuses when `load` cannot: mapped at two addresses,
+    or host memory no GPU maps (`err fabric handle export of allocation
+    0x... (id N) cannot be exported again at load: mapped at 2
+    addresses`; `replace_check`). An export's id names the allocation mapped at an address
+  and is never moved to another address or allocation (`shared_refusal` in
+  `gpushare.c`): an exported mapping the app unmaps while it still holds
+  the allocation is never exported again. The driver's checkpoint keeps
+  the held memory, so `quiesce` refuses only when that matters: when a
+  process on this node that resolved the id still maps it (asked `maps`,
+  as below: `err shared allocation (id N) was unmapped while still
+  referenced and pid P still maps it`), or when a fabric handle of it
+  exists, whose importers on other nodes cannot be asked (`err shared
+  allocation (id N) was unmapped while still referenced: a fabric handle
+  of it may be mapped on another node`). With no importer, or every one
+  answering `no`, `quiesce` passes. The workload of a refused one runs on
+  untouched (cold start). The id retires when the app releases that
+  allocation (`xreg_dead`), unless the app may hold a retain of it (`struct
+  rtn`: open, or a release that could not be paired). Such an id retires
+  only when the app's own `cuMemCreate` (`w_mem_create`) hands out that
+  handle value again. A handle `load` creates clears only the retain
+  record (`rtn_new`), not the id: after `load` the id can still refuse
+  `quiesce` (cold start). Each `quiesce`
+  also refuses a shared mapping whose allocation the driver does not
+  report at its address, and an allocation the app retained with
+  `cuMemRetainAllocationHandle` and has not released (`struct rtn`; a
+  retain and its paired release cancel, and liveness always comes from
+  the driver, never from a shim count). A handle retained at an import's
+  mapping keeps that import in use even after the app unmaps it and has
+  released its own handle (`imp_live`): `remap` would move the import,
+  not the retained handle, so it refuses too. An import the app released,
+  that is mapped nowhere and whose handle no retain may hold, is done: it
+  forgets its handle value (`imps_forget`, at every unmap, release and new
+  handle), so a value the driver hands out again never brings it back.
+  Every handle the driver hands out (an import, at `remap` too, or a
+  create) starts with no retain record (`rtn_new`). An import of this process's own
+  export that was freed or unmapped refuses (`err import of handle N:
+  this process's export (id N) was freed or unmapped`), and an import of
+  a peer's export asks that peer (`live <id>` on its control socket);
+  any reply but `ok` refuses, as `busy` if the peer is busy. `release`
+  repeats the local checks (`shared_refusal`: the shim's records and each
+  import's own state) before it changes anything, since the app may
+  import after `quiesce` (`cuMemImportFromShareableHandle` does not wait
+  in the memory gate; a map, unmap, allocation or free does); it does not ask peers `live` again (ranks
+  release in parallel, and importers of each other would wait on each
+  other). A peer can still free its last reference to an export after
+  this process's `quiesce`: this import then keeps that memory alive, and
+  the exporter has nothing to save for it. So the exporter remembers each
+  process on this node that resolved one of its ids (`whose`,
+  `whosefab`, `export`, `live`), at most 4096 of them. A full table first
+  drops the records of processes that are gone or exited (never by start
+  time: before `load`, a restored, live importer's start time differs
+  too). If it is still full, or out of memory, its records are folded
+  into one per process. That process may map any of its ids. Once one
+  of this process's ids dies or changes after the fold (or one of its
+  records was of such an id), `quiesce` asks it `ids <pid>` (the ids of
+  this process it still maps) and records those again, with the start
+  time of the process that answered, read then (unknown if unreadable;
+  never the folded one), to be asked as below; a folded process none of whose ids died or changed is not
+  asked, as a record of a live id is not. A folded process is cleared
+  unasked as a record is: gone, exited, or its pid another process's now
+  (start time known and different; a `load` after a restore, when this
+  process's own start time changed or cannot be read, makes every
+  recorded start time unknown, folded ones too; an in-place rollback
+  keeps them). Nothing is dropped
+  and no refusal is latched: a long-lived importer that opens and closes
+  many exports is asked once. A process that does not answer, or answers
+  anything but `ids` and ids, refuses as `busy`, and so does a quiesce
+  whose asks take more than 60 s together. One that maps more ids than
+  the table holds (4096, `err many`), or that folds again as its ids are
+  recorded, refuses (cold start). A record that cannot be kept even
+  folded (out of memory) makes every later `quiesce` refuse; nothing
+  aborts.
+  Its own frees after its `quiesce`
+  (`cuMemFree`, as `cuMemUnmap`) wait in the memory gate until the gates
+  open again. Once such an id dies, the exporter's own
+  `quiesce` asks each of those processes `maps <pid> <id>`. Processes
+  quiesce one at a time, so one that quiesced earlier answers at once. A
+  `yes` refuses (`err export id N was freed by this process while pid P
+  still maps it`), before any rank releases, and the rollback leaves this
+  import as it was. Any other answer but `no` refuses as `busy`. A `no`
+  clears the record, and so does a process that is gone, exited but not
+  yet reaped (a zombie maps nothing), or whose pid now names another
+  process (its start time in `/proc/<pid>/stat` differs from the one
+  recorded). A restore changes every start time, so a `load` after one
+  (this process's own start time changed, or cannot be read) makes every
+  recorded one unknown: asked, never cleared unasked. A `quiesce` before
+  that `load` (this process's start time differs from the one it
+  recorded, or either cannot be read) refuses. Each `load` reads this
+  process's start time again, so one unread at start-up is recorded by
+  the next `load` that can read it. A record never takes
+  another known start time: one id resolved by two processes at one pid
+  is two records. A record with an unknown start time whose pid passes
+  to a process without a control socket keeps `quiesce` busy until that
+  process exits: safe by design (asked, never cleared unasked). An in-place
+  rollback's `load` keeps them. Looking an import's exporter up works the same way in
+  reverse: a process on this node that answers `whose` or `whosefab` with
+  `err busy`, or that is alive (not gone, not a zombie) and gives no
+  reply, may be the exporter, so the import is not taken for another
+  node's memory; `quiesce` refuses it as `busy` (`err busy (a process on
+  this node did not say whether it exported import of handle N)`).
+  - Known limit: an importer on another node never contacts the exporter,
+    so a late free under a cross-node import cannot be seen at `quiesce`.
+    The backstop is `remap`, which refuses: such an import has no exporter
+    on this node, and the other nodes' fabric map has no new handle for a
+    freed export (`err export of id N from pid 0: err not in the fabric
+    map of the other nodes`). An import from a process on this node whose
+    exporter answers `err gone` refuses as `err import of id N from pid P:
+    its exporter freed its last reference while this process still held
+    or mapped it`. Either way the restore fails and ends in a cold start; it never
+    answers `ok` with the mapping left empty or wrong. Refusing every
+    freed fabric export instead would break NCCL's IMEX probe (it exports
+    a fabric handle, then frees it) on every multi-node job. A CUDA IPC
+  open (`cuIpcOpenMemHandle`) is an import too: its exporter's late free
+  refuses at `quiesce` as above, and `remap` refuses it with the same
+  error rather than leave it reserved and unmapped.
+  - Stale CUDA IPC mapping: UCX's `cuda_ipc` cache keeps a CUDA IPC
+    mapping after the exporter frees the memory, and never touches it
+    again; CUDA leaves such a range undefined. It does not refuse when
+    both are proven: the exporter freed the allocation through
+    `cuMemFree` (it records the id, `ipc_freed`, only once the driver
+    unmapped and released the allocation; then it answers `live` with
+    `err freed ipc`, and asks `maps <pid> <id> ipc`), and every mapping
+    of the import is a CUDA IPC open (the importer answers `ipc`, not
+    `yes`). Anything else refuses as above: a cuMem mapping of the
+    import, or memory unmapped and released rather than freed, or an id
+    the bounded record (4096) could not keep. At `remap` the importer maps
+    the dead allocation there instead: one granule per device, created at
+    the device's minimum granularity, mapped over each granule of the
+    range with the range's access. A range that is not whole granules
+    refuses, and so does a failure to create or map it (out of memory):
+    `remap` fails, nothing of it stays mapped there, and the restore
+    ends in a cold start. The app's later `cuIpcCloseMemHandle` unmaps
+    only that range; the dead allocation stays for other ranges until
+    `release` (which unmaps and releases it, so no checkpoint holds it)
+    or exit. Both unmap a range granule by granule, all or nothing: a
+    granule that will not unmap maps back those already unmapped, and the
+    `release` (or close) fails with the range whole; one that cannot be
+    mapped back leaves the range broken: it records which granules are
+    gone, its `remap` refuses it (cold start), and the app's close
+    unmaps only the granules left. Map-back uses the dead allocation of
+    the device the range was mapped from, whatever access the app
+    changed since. A `cuMemFree` whose unmap or release fails returns
+    that error. Known limit: an importer believes a `maps <pid> <id> ipc`
+    request from any process its control socket accepts (root or the
+    same uid), as it believes every other control request; such a
+    process could name another pid and make it map the dead allocation
+    over memory that is still live. (`err freed ipc` is a reply, read
+    only from the socket owned by the exporter's pid.) `load` replaces only memory that a
+  completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
+  After a `release` that refused or failed, the tool's rollback `load`
+  re-creates only what that `release` saved and freed. When exporting
+  again succeeds, it exports every other allocation as it is and
+  allocates nothing for it, so a GPU with no free memory rolls back. The workload then runs on (after an NCCL verbs
+  fence, the rank cannot run again, as for any refused `release`). The
+  annotation
+  `nvsnap.io/gpushare-fabric: "true"` is never needed to keep a workload
+  healthy.
 - Multi-node NVLink: fabric handles change across a restore, and a node must
   not release memory while another node's kernels read it. So
   `nvsnap-gpu-suspend --fabric-map DIR` (on `suspend` and `resume`, on every
@@ -976,7 +1153,8 @@ output before the checkpoint byte for byte.
 In-place suspend and resume, Qwen2.5-7B-Instruct, TP=4: 3 of 3 cycles passed,
 each suspend about 6.5 s and each resume about 5.9 s. The same passed in a pod
 with an IMEX channel (a ComputeDomain), with NCCL NVLS and FlashInfer's
-all-reduce fusion active, both by default and with `NVSNAP_GPUSHARE_FABRIC=1
+all-reduce fusion active, both by default (fabric support was then hidden)
+and with `NVSNAP_GPUSHARE_FABRIC=1
 NCCL_MNNVL_ENABLE=1` (memory and multicast shared as fabric handles, as across
 nodes).
 
