@@ -1671,15 +1671,17 @@ static void kref_close_all(void)
     pthread_mutex_unlock(&klmu);
 }
 
-/* Requests to the keeper are in memory (kqmu), never over an fd: nothing
- * of the keeper's is in the app's fd table, where an app thread could
- * close or replace it. Two queues of one request each: KQ_H, handoffs
- * and drops from app threads (one at a time: kmu); KQ_C, the control
- * thread's "ping" and "exit". A request is seq; the keeper sets taken,
- * then done with res. The asker waits a bounded time. */
-enum { KQ_KEEP = 1, KQ_DROP, KQ_PING, KQ_EXIT };
+/* Requests to the keeper are in memory (kqmu): nothing of the keeper's is
+ * in the app's fd table, where an app thread could close or replace it.
+ * Two queues of one request each: KQ_H, handoffs and drops from app
+ * threads (one at a time: kmu); KQ_C, the control thread's "ping" and
+ * "exit". A request is seq; the keeper sets taken, then done with res. The
+ * asker waits a bounded time; one that gives up marks it abandoned, and a
+ * reference the keeper took for it is dropped (none is left unknown). */
+enum { KQ_KEEP = 1, KQ_KEEP_S, KQ_DROP, KQ_PING, KQ_EXIT };
 enum { KQ_H, KQ_C };
-struct kq { int op, num, res; char kind; unsigned seq, taken, done; };
+#define KR_SOCKET (-3)  /* KQ_KEEP: no pidfd_getfd copy; hand it over the keeper's socket */
+struct kq { int op, num, res; pid_t tid; char kind; unsigned seq, taken, done, abandoned; };
 static struct kq kqs[2];
 static pthread_mutex_t kqmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t kq_work, kq_done;  /* CLOCK_MONOTONIC (kq_init) */
@@ -1694,8 +1696,15 @@ static void kq_init(void)
 }
 static pthread_once_t kq_once = PTHREAD_ONCE_INIT;
 
+/* The keeper's listening socket's address (abstract, random), for the
+ * socket handoff; kaddr_len 0: none. Set before KS_UP. */
+static struct sockaddr_un kaddr;
+static socklen_t kaddr_len;
+static int kmode_p;  /* the keeper's pidfd_getfd works (else every handoff is over its socket) */
+
 /* request op on queue q; its res, or -2 when the keeper did not answer
- * within ms (the request is then withdrawn if not taken yet). */
+ * within ms (the request is then withdrawn if not taken yet, and marked
+ * abandoned either way). */
 static int kreq(int q, int op, int num, char kind, int ms)
 {
     struct timespec ts;
@@ -1706,11 +1715,14 @@ static int kreq(int q, int op, int num, char kind, int ms)
     pthread_mutex_lock(&kqmu);
     struct kq *k = &kqs[q];
     unsigned seq = k->seq + 1;
-    k->op = op, k->num = num, k->kind = kind, k->seq = seq;
+    k->op = op, k->num = num, k->kind = kind, k->tid = ktid(), k->seq = seq;
     pthread_cond_broadcast(&kq_work);
     while (k->done != seq && pthread_cond_timedwait(&kq_done, &kqmu, &ts) != ETIMEDOUT) {}
     int res = k->done == seq ? k->res : -2;
-    if (res == -2 && k->taken != seq) k->op = 0;  /* withdrawn: the keeper takes it and does nothing */
+    if (res == -2) {
+        if (k->taken != seq) k->op = 0;  /* withdrawn: the keeper takes it and does nothing */
+        k->abandoned = seq;
+    }
     pthread_mutex_unlock(&kqmu);
     return res;
 }
@@ -1720,9 +1732,11 @@ static int kreq(int q, int op, int num, char kind, int ms)
  * the creator. probe: the fd the creator is about to hand over, a number
  * it holds (see keep_take). */
 struct kstart {
-    int probe, refs, st, kcmp, kerr;
+    int probe, refs, st, kcmp, kerr, pmode;
     pid_t tid;
     unsigned long long start;
+    struct sockaddr_un addr;
+    socklen_t alen;
     char why[96];
     pthread_mutex_t m;
     pthread_cond_t cv;
@@ -1737,7 +1751,7 @@ static void kstart_unref(struct kstart *a)
 
 /* Test hooks (the host tests define them before including this file):
  * nothing in a build of the library. STARTED: in a new keeper, after it
- * has its own table and its pidfd works, before it tells its creator.
+ * has its own table and a way to take fds, before it tells its creator.
  * DROP: after the keeper dropped its references, before it answers. TAKE:
  * in keep_take, between its copy and the kcmp check (num: the number). */
 #ifndef GPUSHARE_KEEPER_TAKE_HOOK
@@ -1750,21 +1764,13 @@ static void kstart_unref(struct kstart *a)
 #define GPUSHARE_KEEPER_DROP_HOOK() do {} while (0)
 #endif
 
-/* In the keeper: its own copy of the file at number num of the app's
- * table, taken with pidfd_getfd (into this table; the app never sees its
- * number). num is a number the asker holds and has not handed to the app
- * yet (an export's fd before cuMemExportToShareableHandle returns, a
- * verbs file before ibv_open_device returns, or a restore's with the verbs
- * gate closed): no app code knows it, so only a thread closing a number it
- * does not own could change it. kcmp then checks the copy against num
- * (when kcmp works here): another file there is refused. The slot, or -1. */
-static int keep_take(int pfd, int num, char kind)
+/* In the keeper: g, its copy of the file at number num of the asker's
+ * (tid's) table, checked with kcmp against num when kcmp works here
+ * (another file there is refused), then recorded. The slot, or -1. */
+static int keep_record(int g, int num, pid_t tid, char kind)
 {
-    int g = (int)syscall(SYS_pidfd_getfd, pfd, num, 0);  /* O_CLOEXEC set by the kernel */
-    if (g < 0) return -1;
     GPUSHARE_KEEPER_TAKE_HOOK(num);
-    if (__atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == 1 &&
-        syscall(SYS_kcmp, getpid(), ktid(), KCMP_FILE, num, g) != 0) {
+    if (__atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == 1 && syscall(SYS_kcmp, tid, ktid(), KCMP_FILE, num, g) != 0) {
         close(g);
         return -1;
     }
@@ -1775,28 +1781,87 @@ static int keep_take(int pfd, int num, char kind)
     return lost ? -1 : g;
 }
 
-/* The keeper: an empty fd table of its own, a pidfd of this process, then
- * requests from kqs until KQ_EXIT. Every signal is blocked (set by its
- * creator), so none meant for the app lands here. It writes to no fd. */
+/* In the keeper: its own copy of the file at number num, taken with
+ * pidfd_getfd (into this table; the app never sees its number). num is a
+ * number the asker holds and has not handed to the app yet (an export's
+ * fd before cuMemExportToShareableHandle returns, a verbs file before
+ * ibv_open_device returns, or a restore's with the verbs gate closed): no
+ * app code knows it, so only a thread closing a number it does not own
+ * could change it. pidfd_getfd reads the thread-group leader's table: it
+ * fails when that is gone (the main thread exited), when it is denied (a
+ * seccomp profile without CAP_SYS_PTRACE) or when num is closed; then
+ * KR_SOCKET: the asker hands it over the keeper's socket (keep_sock). */
+static int keep_take(int pfd, int num, pid_t tid, char kind)
+{
+    int g = pfd < 0 ? -1 : (int)syscall(SYS_pidfd_getfd, pfd, num, 0);  /* O_CLOEXEC set by the kernel */
+    if (g < 0) return KR_SOCKET;
+    return keep_record(g, num, tid, kind);
+}
+
+/* In the keeper: the connection the asker (tid) made to its listening
+ * socket ls, with num over SCM_RIGHTS and "k <seq>". Only a connection
+ * from this process (SO_PEERCRED) with this seq counts; others (late ones
+ * from requests given up) are closed with what they carried. Waits at most
+ * 1 s. The slot, or -1. */
+static int keep_accept(int ls, int num, pid_t tid, char kind, unsigned seq)
+{
+    for (int tries = 0; tries < 8; tries++) {
+        struct pollfd p = { ls, POLLIN, 0 };
+        struct timespec ts = { 1, 0 };
+        if (syscall(SYS_ppoll, &p, 1, &ts, NULL, 0) <= 0) return -1;
+        int c = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
+        if (c < 0) continue;
+        struct ucred u;
+        socklen_t ul = sizeof(u);
+        char m[32] = "";
+        unsigned got = 0;
+        int fd = -1;
+        int ours = getsockopt(c, SOL_SOCKET, SO_PEERCRED, &u, &ul) == 0 && u.pid == getpid();
+        struct timeval tv = { 1, 0 };
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        int ok = ours && msg_recv(c, m, sizeof(m), &fd) == 0 && sscanf(m, "k %u", &got) == 1 && got == seq;
+        close(c);
+        if (ok && fd >= 0) return keep_record(fd, num, tid, kind);
+        if (fd >= 0) close(fd);
+    }
+    return -1;
+}
+
+/* The keeper: an empty fd table of its own; a pidfd of this process and a
+ * listening socket there (each if it can); then requests from kqs until
+ * KQ_EXIT. Every signal is blocked (set by its creator), so none meant for
+ * the app lands here. It writes to no fd of the app's. */
 static void *keeper_main(void *arg)
 {
     struct kstart *a = arg;
     prctl(PR_SET_NAME, GPUSHARE_KEEPER_THREAD);
     char why[96] = "";
-    int pfd = -1, kc = 1, ke = 0;
+    int pfd = -1, ls = -1, kc = 1, ke = 0;
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    socklen_t sl = 0;
     if (keep_unshare()) snprintf(why, sizeof(why), "close_range and unshare(CLONE_FILES) refused: %s", strerror(errno));
-    else if ((pfd = (int)syscall(SYS_pidfd_open, getpid(), 0)) < 0)
-        snprintf(why, sizeof(why), "pidfd_open: %s", strerror(errno));
     else {
-        int g = (int)syscall(SYS_pidfd_getfd, pfd, a->probe, 0);
-        if (g < 0) snprintf(why, sizeof(why), "pidfd_getfd: %s", strerror(errno));
-        else {
-            /* kcmp: works (the copy is the probe's file) or denied here. */
-            long r = syscall(SYS_kcmp, getpid(), ktid(), KCMP_FILE, a->probe, g);
-            kc = r < 0 ? -1 : 1, ke = r < 0 ? errno : 0;
-            if (r > 0) snprintf(why, sizeof(why), "its probe's copy is another file");
-            close(g);
+        /* pidfd_getfd: the narrowest handoff (nothing in the app's table at
+         * all). Where it is missing or denied, the socket. */
+        pfd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+        int g = pfd < 0 ? -1 : (int)syscall(SYS_pidfd_getfd, pfd, a->probe, 0);
+        if (g >= 0) close(g);
+        else if (pfd >= 0) close(pfd), pfd = -1;
+        unsigned long long r = 0;
+        if (syscall(SYS_getrandom, &r, sizeof(r), 1 /* GRND_NONBLOCK */) != (long)sizeof(r)) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            r = (unsigned long long)ts.tv_nsec ^ ((unsigned long long)ts.tv_sec << 30) ^ (unsigned long long)ktid();
         }
+        int n = snprintf(sa.sun_path + 1, sizeof(sa.sun_path) - 1, "nvsnap-gs-keep.%d.%016llx", (int)getpid(), r);
+        sl = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
+        ls = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (ls >= 0 && (bind(ls, (struct sockaddr *)&sa, sl) || listen(ls, 16))) close(ls), ls = -1;
+        if (pfd < 0 && ls < 0) snprintf(why, sizeof(why), "neither pidfd_getfd nor a socket of its own");
+        /* kcmp: works here, or denied (fd-identity-unverified). */
+        int x = ls >= 0 ? ls : pfd;
+        long k = x < 0 ? -1 : syscall(SYS_kcmp, ktid(), ktid(), KCMP_FILE, x, x);
+        kc = k == 0 ? 1 : -1, ke = k == 0 ? 0 : errno;
     }
     unsigned long long start = why[0] ? 0 : task_start(ktid());  /* its identity, with the tid */
     if (!why[0] && !start) snprintf(why, sizeof(why), "its start time could not be read");
@@ -1804,12 +1869,14 @@ static void *keeper_main(void *arg)
     pthread_mutex_lock(&a->m);
     int go = !why[0] && a->st == 0;
     if (a->st == 0) a->st = go ? 1 : -1;
-    if (go) a->tid = ktid(), a->start = start, a->kcmp = kc, a->kerr = ke;
-    else snprintf(a->why, sizeof(a->why), "%s", why[0] ? why : "given up");
+    if (go) {
+        a->tid = ktid(), a->start = start, a->kcmp = kc, a->kerr = ke, a->pmode = pfd >= 0;
+        if (ls >= 0) a->addr = sa, a->alen = sl;
+    } else snprintf(a->why, sizeof(a->why), "%s", why[0] ? why : "given up");
     pthread_cond_signal(&a->cv);
     pthread_mutex_unlock(&a->m);
     kstart_unref(a);
-    /* Not go: given up, or no table or pidfd of its own. Its table (if it
+    /* Not go: given up, or no table or handoff of its own. Its table (if it
      * got one) goes with the thread. */
     if (!go) return NULL;
     for (;;) {
@@ -1823,7 +1890,8 @@ static void *keeper_main(void *arg)
         k->taken = r.seq;
         pthread_mutex_unlock(&kqmu);
         int res = -1;
-        if (r.op == KQ_KEEP) res = keep_take(pfd, r.num, r.kind);
+        if (r.op == KQ_KEEP) res = keep_take(pfd, r.num, r.tid, r.kind);
+        else if (r.op == KQ_KEEP_S) res = ls < 0 ? -1 : keep_accept(ls, r.num, r.tid, r.kind, r.seq);
         else if (r.op == KQ_DROP) {
             pthread_mutex_lock(&klmu);
             for (int i = 0; i < n_krefs; i++)
@@ -1833,14 +1901,22 @@ static void *keeper_main(void *arg)
         } else if (r.op == KQ_PING) res = 0;
         else if (r.op == KQ_EXIT) {
             kref_close_all();
-            close(pfd);
+            if (pfd >= 0) close(pfd);
+            if (ls >= 0) close(ls);
             GPUSHARE_KEEPER_DROP_HOOK();
             res = 0;
         }
         pthread_mutex_lock(&kqmu);
+        int gone = k->abandoned == r.seq;  /* its asker gave up: no one will drop what it took */
         k->res = res, k->done = r.seq;
         pthread_cond_broadcast(&kq_done);
         pthread_mutex_unlock(&kqmu);
+        if (gone && res >= 0 && (r.op == KQ_KEEP || r.op == KQ_KEEP_S)) {
+            pthread_mutex_lock(&klmu);
+            for (int i = 0; i < n_krefs; i++)
+                if (krefs[i].slot == res) { close(krefs[i].slot); DEL(krefs, i); break; }
+            pthread_mutex_unlock(&klmu);
+        }
         if (r.op == KQ_EXIT) return NULL;
     }
 }
@@ -1849,9 +1925,10 @@ static void keep_atfork_register(void);
 
 /* A keeper, started if there is none (kmu held); probe: see struct
  * kstart. Its state after: KS_UP or KS_BROKEN. Without a thread, an fd
- * table of its own or pidfd_getfd it is never started: KS_BROKEN, and the
- * app's copies of its exports cannot be told (no reference is kept in the
- * app's table instead), so this process is not checkpointed. */
+ * table of its own, or any way to take fds (pidfd_getfd, or a socket of
+ * its own) it is never started: KS_BROKEN, and the app's copies of its
+ * exports cannot be told (no reference is kept in the app's table
+ * instead), so this process is not checkpointed. */
 static int keeper_start(int probe)
 {
     static pthread_once_t atfork = PTHREAD_ONCE_INIT;
@@ -1879,7 +1956,7 @@ static int keeper_start(int probe)
     pthread_t t;
     int r = pthread_create(&t, NULL, keeper_main, a);
     pthread_sigmask(SIG_SETMASK, &old, NULL);
-    int st = -1, kc = 0, ke = 0;
+    int st = -1, kc = 0, ke = 0, pm = 0;
     pid_t tid = 0;
     unsigned long long tstart = 0;
     char why[128] = "";
@@ -1894,7 +1971,10 @@ static int keeper_start(int probe)
         while (a->st == 0 && pthread_cond_timedwait(&a->cv, &a->m, &ts) != ETIMEDOUT) {}
         if (a->st == 0) a->st = -2;  /* given up: a late keeper sees it and exits, writing nothing */
         st = a->st;
-        if (st == 1) tid = a->tid, tstart = a->start, kc = a->kcmp, ke = a->kerr;
+        if (st == 1) {
+            tid = a->tid, tstart = a->start, kc = a->kcmp, ke = a->kerr, pm = a->pmode;
+            kaddr = a->addr, kaddr_len = a->alen;
+        }
         snprintf(why, sizeof(why), "%s", st == -2 ? "it did not start in 2 s" : a->why);
         pthread_mutex_unlock(&a->m);
     }
@@ -1906,11 +1986,13 @@ static int keeper_start(int probe)
         kset(KS_BROKEN, m);
         return KS_BROKEN;
     }
-    keep_thr = t, keep_st = tstart;
+    keep_thr = t, keep_st = tstart, kmode_p = pm;
     kcmp_errno = ke;
     __atomic_store_n(&kcmp_state, kc, __ATOMIC_SEQ_CST);
     if (kc < 0) logf_("fd-identity-unverified: kcmp: %s: export copies are left at release and NCCL's verbs files "
                       "are told by number, as before", strerror(kcmp_errno));
+    if (!pm) logf_("fd identity: no pidfd_getfd here: each fd is handed to the keeper over its own socket, made in "
+                   "the call that hands it over");
     __atomic_add_fetch(&keep_gen, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&keep_tid, tid, __ATOMIC_SEQ_CST);
     kset(KS_UP, NULL);
@@ -1928,19 +2010,54 @@ static int kmu_lock(void)
     return pthread_mutex_timedlock(&kmu, &ts);
 }
 
+/* The socket handoff (kmu held): fd to the keeper's listening socket over
+ * a socket made here and closed before this returns. Its number is in the
+ * app's table only for this call: a thread that closed it and put its own
+ * file there meanwhile (closing a number it does not own) would get the
+ * connection instead. The slot; -1; -2 (no answer in 2 s); or -4: fd is
+ * not open (the app closed it: nothing to keep). */
+static int keep_sock(int fd, char kind)
+{
+    if (!kaddr_len) return -1;
+    /* non-blocking: a full backlog (connections nobody else should make)
+     * fails the handoff at once instead of holding kmu */
+    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (s < 0) return -1;
+    if (s == fd) {  /* fd was free: the app closed it (the socket would be sent as it) */
+        close(s);
+        return -4;
+    }
+    char m[32];
+    pthread_mutex_lock(&kqmu);
+    unsigned seq = kqs[KQ_H].seq + 1;  /* the seq kreq gives this request */
+    pthread_mutex_unlock(&kqmu);
+    snprintf(m, sizeof(m), "k %u", seq);
+    int r = -1;
+    if (connect(s, (struct sockaddr *)&kaddr, kaddr_len) == 0) {
+        if (msg_send(s, m, fd) == 0) r = kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000);
+        else if (errno == EBADF) r = -4;
+    }
+    close(s);
+    return r;
+}
+
 /* Hand fd to the keeper: its slot there (gen: the keeper's), or -1 (no
  * reference: KS_BROKEN after, and nothing is kept in the app's table
- * instead). Waits at most 2 s for the keeper. */
+ * instead; except for an fd the app has closed, which has nothing to
+ * keep). Waits at most 2 s for the keeper (4 s with the socket after a
+ * failed pidfd_getfd). */
 static int keep_fd(int fd, char kind, unsigned *gen)
 {
     int slot = -1;
     *gen = 0;
     if (fd < 0 || kmu_lock()) return -1;
     if (keeper_start(fd) == KS_UP) {
-        slot = kreq(KQ_H, KQ_KEEP, fd, kind, 2000);
+        slot = kmode_p ? kreq(KQ_H, KQ_KEEP, fd, kind, 2000) : KR_SOCKET;
+        if (slot == KR_SOCKET) slot = keep_sock(fd, kind);
         *gen = __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST);
-        if (slot < 0) kset(KS_BROKEN, slot == -2 ? "the keeper did not take a reference within 2 s"
-                                                 : "the keeper could not take a reference (pidfd_getfd or kcmp)");
+        if (slot < 0 && slot != -4)
+            kset(KS_BROKEN, slot == -2 ? "the keeper did not take a reference within 2 s"
+                                       : "the keeper could not take a reference");
         if (slot < 0) slot = -1;
     }
     pthread_mutex_unlock(&kmu);
@@ -2041,6 +2158,7 @@ static void keep_atfork_child(void)
     pthread_mutex_init(&kqmu, NULL);
     kq_init();
     memset(kqs, 0, sizeof(kqs));
+    kaddr_len = 0, kmode_p = 0;
     kstate = KS_NONE;
     n_krefs = n_rrefs = 0;
     for (int i = 0; i < n_exps; i++) exps[i].slot = -1;

@@ -914,6 +914,8 @@ static void *reader(void *a)
 /* libnvsnap_gpushare's hook, as the probe's own: which verbs files it
  * holds a reference to now. */
 static int kept_fd[64];
+/* open handovers, and those of a number not open when handed over */
+static int rv_opens, rv_open_closed;
 /* keepomu: calls counted; under_omu, those made with omu held (the hook
  * waits for libnvsnap_gpushare's keeper and may log). ko_block: the first
  * handover after it is set blocks on a full stderr pipe, as a keeper start
@@ -922,6 +924,7 @@ static int ko_calls, ko_under, ko_block, ko_in, ko_free, ko_stop, ko_pipe = -1;
 __attribute__((visibility("default"))) void nvsnap_gpushare_rdma_fd(int fd, int open)
 {
     if (fd >= 0 && fd < 64) kept_fd[fd] = open;
+    if (open) { rv_opens++; if (fcntl(fd, F_GETFD) < 0) rv_open_closed++; }
     __atomic_add_fetch(&ko_calls, 1, __ATOMIC_SEQ_CST);
     if (pthread_mutex_trylock(&omu)) __atomic_add_fetch(&ko_under, 1, __ATOMIC_SEQ_CST);
     else pthread_mutex_unlock(&omu);
@@ -1945,6 +1948,7 @@ int main(int argc, char **argv)
         int q0 = fake_gid_queries();
         int r = nvsnap_ibv_restore(rep, sizeof(rep));
         printf("restore=%d restore_gid_queries=%d\n", r, fake_gid_queries() - q0);
+        printf("opens=%d open_on_closed_number=%d\n", rv_opens, rv_open_closed);
         if (r) {
             printf("restore_error=%s\n", strstr(rep, "did not report") ? "unknown" : strstr(rep, "no GID of") ? "nomatch" : "other");
             fprintf(stderr, "%s\n", rep);
@@ -1958,6 +1962,25 @@ int main(int argc, char **argv)
         for (int i = 0; i < n; i++) ok += wc[i].wr_id == 11 && wc[i].status == IBV_WC_SUCCESS;
         printf("sgid_a=%d sgid_b=%d completed=%d\n", fake_qp_sgid(((struct vqp *)qa)->real),
                fake_qp_sgid(((struct vqp *)qb)->real), ok);
+        return 0;
+    }
+    if (!strcmp(c, "kfpair")) {
+        /* One restore's queue: device A opened, device B opened and closed
+         * again. Only B's pair is cancelled; A is handed over. */
+        struct ibv_context A, B;
+        memset(&A, 0, sizeof(A)), memset(&B, 0, sizeof(B));
+        A.cmd_fd = open("/dev/null", O_RDONLY), A.async_fd = open("/dev/null", O_RDONLY);
+        B.cmd_fd = open("/dev/null", O_RDONLY), B.async_fd = open("/dev/null", O_RDONLY);
+        if (A.cmd_fd < 0 || A.async_fd < 0 || B.cmd_fd < 0 || B.async_fd < 0) return 1;
+        pthread_mutex_lock(&omu);
+        keep_files_later(&A, 1);
+        keep_files_later(&B, 1);
+        keep_files_later(&B, 0);
+        pthread_mutex_unlock(&omu);
+        int c0 = ko_calls;
+        keep_files_run();
+        printf("a_kept=%d b_kept=%d calls=%d\n", kept_fd[A.cmd_fd] && kept_fd[A.async_fd],
+               kept_fd[B.cmd_fd] || kept_fd[B.async_fd], ko_calls - c0);
         return 0;
     }
     if (!strcmp(c, "noslot")) {
@@ -2144,6 +2167,10 @@ class Ibv(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_only_a_device_opened_and_closed_in_one_call_is_cancelled(self):
+        out = self.probe("kfpair")
+        self.assertEqual((out["a_kept"], out["b_kept"], out["calls"]), ("1", "0", "2"), out)
 
     def test_handover_never_runs_under_omu(self):
         # Invariant 12 (review of #4189): the release and the restore hand
@@ -2678,6 +2705,10 @@ class Ibv(unittest.TestCase):
         out = self.probe("roce_none")
         self.assertNotEqual(out["restore"], "0", "a restore with no GID of the captured RoCE type went on: %s" % out)
         self.assertEqual(out["restore_error"], "nomatch", out)
+        # Pass 19: the device it opened and closed again is never handed
+        # over as open (its numbers are closed by then, or another
+        # thread's): the open and close are cancelled as a pair.
+        self.assertEqual(out["open_on_closed_number"], "0", out)
 
     def test_restore_without_the_captured_gid_type_is_refused(self):
         out = self.probe("roce_unknown")

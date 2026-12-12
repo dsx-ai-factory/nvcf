@@ -820,14 +820,26 @@ rollback.
   thread (`nvsnap-gs-keep`) with its own fd table, which the app cannot close
   or reuse. Nothing of the keeper's is ever in the app's fd table: its
   first act is `close_range(0, ~0, CLOSE_RANGE_UNSHARE)` (or
-  `unshare(CLONE_FILES)` and closing every fd), it opens a pidfd of the
-  process there, and it takes its own copy of each fd with `pidfd_getfd`.
-  App threads ask it in memory (a mutex and condition variables) and wait
-  at most 2 s; the number they hand over is one the shim has not returned
-  to the app yet (an export's fd inside `cuMemExportToShareableHandle`, a
-  verbs file inside `ibv_open_device`, or during `load` with the verbs
-  gate closed). `libnvsnap_ibv` hands its files over only with its object
-  lock released (invariant 12). With the app frozen after `release`, `void` points every fd the
+  `unshare(CLONE_FILES)` and closing every fd), then it opens a pidfd of
+  the process and a listening socket (abstract address, random name)
+  there. It takes its own copy of each fd with `pidfd_getfd` where that
+  works. Where it does not (a seccomp profile without `CAP_SYS_PTRACE`, as
+  containerd's and Docker's RuntimeDefault; a kernel before 5.6; or the
+  main thread has exited, since `pidfd_getfd` reads the leader's table),
+  the asking thread makes a socket inside the shim call, connects to the
+  keeper and sends the fd with `SCM_RIGHTS`; the keeper takes only a
+  connection from this process (`SO_PEERCRED`) carrying the request's
+  number, and the socket is closed before the call returns. App threads
+  ask it in memory (a mutex and condition variables) and wait at most 2 s;
+  the number they hand over is one the shim has not returned to the app
+  yet (an export's fd inside `cuMemExportToShareableHandle`, a verbs file
+  inside `ibv_open_device`, or during `load` with the verbs gate closed).
+  The keeper checks its copy with `kcmp` against the asking thread's
+  table (not the leader's). A number the app has closed is nothing to keep
+  and leaves the keeper `up`. `libnvsnap_ibv` hands its files over only
+  with its object lock released (invariant 12), and a device opened and
+  closed in the same call (a restore that failed its GID check) is not
+  handed over at all. With the app frozen after `release`, `void` points every fd the
   app kept that `kcmp(KCMP_FILE)` proves is the same open file as a keeper
   reference at `/dev/null` (numbers stay valid), so CRIU can dump it; the
   keeper then exits. `whose`, the exporter's own lookup and
@@ -847,15 +859,23 @@ rollback.
   the copies cannot be made safe: the tool refuses (a library that answers
   "unknown command": `refused: ... does not know "void"`) and resumes the
   workload, so the capture fails and falls back. Fds received from another
-  process and kept are not covered.
+  process and kept are not covered. Accepted limits, all needing an app
+  thread that closes a number it does not own: between the number's
+  creation in the shim and the keeper's copy, such a thread could close it
+  and put its own file there (with `kcmp` the keeper's check refuses the
+  copy; without `kcmp` it is kept, and the capture says
+  `fd-identity-unverified`); with the socket handoff the per-call socket's
+  number is in the app's table for that call; and a thread's close sweep
+  (closing every number) between the export and `pidfd_getfd` loses that
+  export (nothing to keep: the copy the app then has is not voided).
 - The keeper's state, logged at each change: `none` (none yet, or `void`
   dropped it), `up` or `broken`. Any failure to start it (no thread, no
-  `close_range` or `unshare`, no `pidfd_open` or `pidfd_getfd`, or not up
+  `close_range` or `unshare`, neither `pidfd_getfd` nor a socket, or not up
   within 2 s) is `broken`: no reference is kept in the app's table instead
   (a dup there proves nothing: the app can close and reuse its number). A
   keeper that started late finds its start given up and exits. `broken`
   also: the keeper failed a handoff or a drop, or did not answer within
-  2 s, its thread id has another start time, or it does not answer a ping
+  2 s (a reference it takes after its asker gave up is dropped), its thread id has another start time, or it does not answer a ping
   within 500 ms. `quiesce`, the `void 0` probe and `void` check the keeper
   first and refuse while it is `broken` (`err keeper broken ...`), so
   nothing is released and the capture falls back; it stays `broken` until

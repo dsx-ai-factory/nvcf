@@ -94,9 +94,12 @@ static void (*started_hook)(void);
  * copied, before its kcmp check (a thread closing a number it does not own);
  * the keeper (own table) waits for it. */
 static volatile int take_armed, take_num = -1, take_done;
+/* abandon: the keeper takes 3 s over one copy (its asker gives up at 2 s). */
+static volatile int slow_take;
 #define GPUSHARE_KEEPER_TAKE_HOOK(num) do { if (__atomic_exchange_n(&take_armed, 0, __ATOMIC_SEQ_CST)) { \
         __atomic_store_n(&take_num, (num), __ATOMIC_SEQ_CST); \
-        for (int i_ = 0; i_ < 1000 && !__atomic_load_n(&take_done, __ATOMIC_SEQ_CST); i_++) usleep(1000); } } while (0)
+        for (int i_ = 0; i_ < 1000 && !__atomic_load_n(&take_done, __ATOMIC_SEQ_CST); i_++) usleep(1000); } \
+        if (__atomic_exchange_n(&slow_take, 0, __ATOMIC_SEQ_CST)) sleep(3); } while (0)
 /* Review of #4189 (pass 18): an app thread acts at the instant the library
  * reads a socket cookie (SO_COOKIE, 57) of a number in the app's table:
  * ckrace puts its own socket on that number (between a check and a send);
@@ -136,6 +139,15 @@ static const char *link_of(int fd)
     return r;
 }
 static int is(int fd, const char *prefix) { return !strncmp(link_of(fd), prefix, strlen(prefix)); }
+/* Is the keeper's slot (in its own table) a file whose path starts so? */
+static int kis(int slot, const char *prefix)
+{
+    char p[96], r[256];
+    snprintf(p, sizeof(p), "/proc/self/task/%d/fd/%d", (int)__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST), slot);
+    ssize_t n = readlink(p, r, sizeof(r) - 1);
+    r[n < 0 ? 0 : n] = 0;
+    return n > 0 && !strncmp(r, prefix, strlen(prefix));
+}
 
 /* An export of handle h: the app's fd. */
 static int exp_fd(CUmemGenericAllocationHandle h)
@@ -194,6 +206,23 @@ static int deny_two(int a, int b)
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     struct sock_fprog p = { 5, f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
+    return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
+}
+
+/* The n syscalls in nrs fail with err from now on, in every thread: a
+ * seccomp profile without them (EPERM), or a kernel without them (ENOSYS). */
+static int deny_errno(int err, int n, const int *nrs)
+{
+    struct sock_filter f[16];
+    int k = 0;
+    if (n < 1 || n > 12) return -1;
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    for (int i = 0; i < n; i++)  /* match: jump to the errno return, n - i lines on */
+        f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)nrs[i], (unsigned char)(n - i), 0);
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (unsigned)err);
+    struct sock_fprog p = { (unsigned short)k, f };
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) return -1;
     return (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &p);
 }
@@ -435,6 +464,29 @@ static int above_all(void)
 }
 /* The keeper's hook: an app thread recycles every number above the
  * export's; wait for it. */
+/* leader: an app thread that exports and asks after the main thread
+ * exited, then ends the process. */
+static void *leader_main(void *x)
+{
+    char rep[512] = "", r2[512] = "";
+    for (int i = 0; i < 2000; i++) {  /* the main thread gone (zombie) */
+        char p[64], st = 0;
+        snprintf(p, sizeof(p), "/proc/self/task/%d/stat", (int)getpid());
+        FILE *f = fopen(p, "r");
+        if (f) { if (fscanf(f, "%*d (%*[^)]) %c", &st) != 1) st = 0; fclose(f); }
+        if (!f || st == 'Z') break;
+        usleep(1000);
+    }
+    int a = exp_fd(7);
+    int kept = n_krefs;
+    probe_void(rep, sizeof(rep));
+    request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
+    printf("export=%d kept=%d kstate=%s probe=%s quiesce=%s\n", a >= 0, kept, kst(), rep, r2);
+    fflush(stdout);
+    _exit(0);
+    return x;
+}
+
 static void rc_hook(void)
 {
     __atomic_store_n(&rc_go, 1, __ATOMIC_SEQ_CST);
@@ -978,18 +1030,24 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "badnum")) {
-        /* A handoff of a number with nothing at it: refused at once (the
-         * keeper's pidfd_getfd fails), not after the 2 s wait. */
+        /* A handoff of a number with nothing at it (the app closed it):
+         * nothing kept, at once (not after the 2 s wait), and the keeper
+         * stays up. */
         if (exp_fd(7) < 0) return 3;
         int x = dup(0);
         if (x < 0) return 3;
         close(x);
-        pthread_mutex_lock(&kmu);
+        unsigned g = 0;
         double t0 = secs();
-        int k = kreq(KQ_H, KQ_KEEP, x, 'e', 2000);
+        int k = keep_fd(x, 'e', &g);
         double t1 = secs();
-        pthread_mutex_unlock(&kmu);
-        printf("req=%d secs=%.2f\n", k, t1 - t0);
+        /* and one with a lower number free (the handoff's socket lands
+         * there, and the send fails) */
+        int lo = dup(0), hi = dup(0);
+        if (lo < 0 || hi < 0 || lo > hi) return 3;
+        close(hi), close(lo);
+        int k2 = keep_fd(hi, 'e', &g);
+        printf("req=%d req2=%d secs=%.2f kstate=%s\n", k, k2, t1 - t0, kst());
         return 0;
     }
     if (!strcmp(c, "swaptake")) {
@@ -1007,9 +1065,10 @@ int main(int argc, char **argv)
         return 0;
     }
     if (!strcmp(c, "nopidfd") || !strcmp(c, "nogetfd") || !strcmp(c, "nounshare")) {
-        /* Pass 18: no pidfd_getfd (or pidfd_open), or no table of its own
-         * (close_range and unshare): the keeper is never started. Broken,
-         * no dup in the app's table, and the checkpoint is refused. */
+        /* No pidfd_getfd (or pidfd_open): the keeper takes each fd over
+         * its socket (pass 19). No table of its own (close_range and
+         * unshare): it is never started; broken, no dup in the app's table,
+         * and the checkpoint is refused (as at 3d7b336b7). */
         int bad = !strcmp(c, "nopidfd") ? deny_two(SYS_pidfd_getfd, SYS_pidfd_open)
                   : !strcmp(c, "nogetfd") ? deny_two(SYS_pidfd_getfd, SYS_pidfd_getfd)
                                           : deny_two(SYS_close_range, SYS_unshare);
@@ -1020,6 +1079,129 @@ int main(int argc, char **argv)
         request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
         printf("kstate=%s shim_dup=%d keepers=%d n_exps=%d probe=%s quiesce=%s\n", kst(), shim_dup(a) >= 0,
                threads_named(GPUSHARE_KEEPER_THREAD), n_exps, rep, r2);
+        return 0;
+    }
+    if (!strncmp(c, "mx_", 3)) {
+        /* Pass 19 matrix: each seccomp profile, capability set and kernel
+         * that captured at 3d7b336b7 still captures; unverified where kcmp
+         * is denied. ENOSYS: a kernel without the call. */
+        static const int crio[] = { SYS_kcmp }, rtd[] = { SYS_kcmp, SYS_pidfd_getfd },
+                         old[] = { SYS_close_range, SYS_pidfd_open, SYS_pidfd_getfd };
+        int bad = !strcmp(c, "mx_unconfined") ? 0
+                  : !strcmp(c, "mx_crio") ? deny_errno(EPERM, 1, crio)
+                  : !strcmp(c, "mx_runtimedefault") ? deny_errno(EPERM, 2, rtd)
+                  : !strcmp(c, "mx_oldkernel") ? deny_errno(ENOSYS, 3, old)
+                  : !strcmp(c, "mx_oldkernel_crio") ? (deny_errno(ENOSYS, 3, old) || deny_errno(EPERM, 1, crio))
+                  : -1;
+        if (bad) return 3;
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        int kept = n_krefs;
+        set_last_id(101);
+        probe_void(rep, sizeof(rep));
+        request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
+        const char *ks = kst();  /* before "void", which drops the keeper */
+        char r3[512] = "";
+        void_now(r3, sizeof(r3)); sp(r3);
+        printf("kstate=%s export=%d kept=%d shim_dup=%d probe=%s quiesce=%s void=%s\n", ks, a >= 0, kept,
+               shim_dup(a) >= 0, rep, r2, r3);
+        return 0;
+    }
+    if (!strcmp(c, "rtdflt")) {
+        /* The reviewer's probe: containerd/Docker RuntimeDefault without
+         * CAP_SYS_PTRACE (kcmp and pidfd_getfd EPERM). */
+        static const int nrs[] = { SYS_kcmp, SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 2, nrs)) return 3;
+        int a = exp_fd(7);
+        if (a < 0) return 3;
+        set_last_id(101);
+        probe_void(rep, sizeof(rep));
+        request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("export=%d probe=%s quiesce=%s kstate=%s\n", a >= 0, rep, r2, kst());
+        return 0;
+    }
+    if (!strcmp(c, "stray_pid") || !strcmp(c, "stray_seq")) {
+        /* Socket handoff (pidfd_getfd denied, kcmp works). Before an
+         * export, a connection to the keeper's address carrying another
+         * file is queued: from another process with the next request's
+         * number (stray_pid), or from this one with a stale number
+         * (stray_seq). The keeper takes the export's, not the stray. */
+        static const int nrs[] = { SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 1, nrs) || exp_fd(7) < 0 || !kaddr_len) return 3;
+        int z = open("/dev/zero", O_RDONLY | O_CLOEXEC), sy[2];
+        if (z < 0 || pipe(sy)) return 3;
+        pthread_mutex_lock(&kqmu);
+        unsigned seq = kqs[KQ_H].seq + 1;
+        pthread_mutex_unlock(&kqmu);
+        char m[32];
+        snprintf(m, sizeof(m), "k %u", !strcmp(c, "stray_pid") ? seq : seq + 1000);
+        pid_t ch = -1;
+        int sk = -1;
+        struct sockaddr_un ka = kaddr;  /* a fork child's shim forgets the keeper */
+        socklen_t kl = kaddr_len;
+        if (!strcmp(c, "stray_pid")) {
+            ch = fork();
+            if (ch < 0) return 3;
+            if (!ch) {
+                int t = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+                char b = connect(t, (struct sockaddr *)&ka, kl) == 0 && msg_send(t, m, z) == 0 ? 'y' : 'n';
+                if (write(sy[1], &b, 1) != 1) _exit(1);
+                pause();
+                _exit(0);
+            }
+        } else {
+            sk = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            char b = connect(sk, (struct sockaddr *)&kaddr, kaddr_len) == 0 && msg_send(sk, m, z) == 0 ? 'y' : 'n';
+            if (write(sy[1], &b, 1) != 1) return 3;
+        }
+        char b = 0;
+        if (read(sy[0], &b, 1) != 1) return 3;
+        int before = n_krefs, e = exp_fd(8);
+        pthread_mutex_lock(&klmu);
+        int zero_kept = 0;
+        for (int i = 0; i < n_krefs; i++) zero_kept |= kis(krefs[i].slot, "/dev/zero");
+        int kept = n_krefs - before;
+        pthread_mutex_unlock(&klmu);
+        if (ch > 0) { kill(ch, SIGKILL); waitpid(ch, NULL, 0); }
+        if (sk >= 0) close(sk);
+        printf("queued=%c export=%d kept=%d zero_kept=%d kstate=%s\n", b, e >= 0, kept, zero_kept, kst());
+        return 0;
+    }
+    if (!strcmp(c, "rdmaclosed")) {
+        /* libnvsnap_ibv's failed restore before pass 19: an "open"
+         * handover of a verbs file the app already closed, then its
+         * "close": nothing to keep, and the keeper stays up. */
+        if (exp_fd(7) < 0) return 3;
+        int x = dup(0);
+        if (x < 0) return 3;
+        close(x);
+        nvsnap_gpushare_rdma_fd(x, 1);
+        nvsnap_gpushare_rdma_fd(x, 0);
+        request(getpid(), "quiesce", -1, r2, sizeof(r2), NULL); sp(r2);
+        printf("kstate=%s quiesce=%s\n", kst(), r2);
+        return 0;
+    }
+    if (!strcmp(c, "leader")) {
+        /* The main thread exits (pthread_exit) before the first export:
+         * pidfd_getfd and kcmp on getpid() read the leader's table, which
+         * is gone. The export is kept all the same. */
+        pthread_t t;
+        if (pthread_create(&t, NULL, leader_main, NULL)) return 3;
+        pthread_exit(NULL);
+    }
+    if (!strcmp(c, "abandon")) {
+        /* The keeper takes 3 s over a copy; its asker gives up at 2 s
+         * (broken). The keeper then drops the reference it took for no
+         * one: none is left. */
+        if (exp_fd(7) < 0) return 3;
+        int before = n_krefs;
+        slow_take = 1;
+        int b = exp_fd(8);
+        sleep(2);
+        pthread_mutex_lock(&klmu);
+        int after = n_krefs;
+        pthread_mutex_unlock(&klmu);
+        printf("second=%d kstate=%s left=%d\n", b >= 0, kst(), after - before);
         return 0;
     }
     if (!strcmp(c, "nofds")) {
@@ -1409,11 +1591,22 @@ class FdIdentity(unittest.TestCase):
         self.assertEqual(out["export"], "1", out)
         self.assertEqual(out["kstate"], "up", out)
 
-    def test_no_pidfd_getfd_or_own_table_never_starts_a_keeper(self):
-        # Pass 18: without pidfd_getfd (or pidfd_open), or without a table
-        # of its own (close_range and unshare denied), there is no keeper
-        # and no fallback to the app's table: broken, no dup, refused.
-        for case in ("nopidfd", "nogetfd", "nounshare"):
+    def test_no_pidfd_getfd_keeps_over_the_socket_and_no_own_table_never_starts_a_keeper(self):
+        # Without pidfd_getfd (or pidfd_open) the keeper takes each fd over
+        # its socket: up, kept, no dup in the app's table (pass 19).
+        for case in ("nopidfd", "nogetfd"):
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertEqual(out["kstate"], "up", out)
+                self.assertEqual(out["shim_dup"], "0", out)
+                self.assertEqual(out["keepers"], "1", out)
+                self.assertEqual(out["n_exps"], "1", out)
+                self.assertTrue(out["probe"].startswith("ok_not_released"), out)
+                self.assertFalse(out["quiesce"].startswith("err"), out)
+        # Without a table of its own (close_range and unshare denied) there
+        # is no keeper and no fallback to the app's table: broken, no dup,
+        # refused (3d7b336b7 refused this too: KS_DOWN).
+        for case in ("nounshare",):
             with self.subTest(case=case):
                 out = self.probe(case)
                 self.assertEqual(out["kstate"], "broken", out)
@@ -1547,7 +1740,69 @@ class FdIdentity(unittest.TestCase):
     def test_handoff_of_a_closed_number_fails_at_once(self):
         out = self.probe("badnum")
         self.assertEqual(out["req"], "-1", out)
+        self.assertEqual(out["req2"], "-1", out)
         self.assertLess(float(out["secs"]), 0.5, out)
+        self.assertEqual(out["kstate"], "up", out)  # the app's own close: not the keeper's failure
+
+    def test_every_profile_and_kernel_that_captured_still_captures(self):
+        # Pass 19 (P1): unconfined; CRI-O (kcmp denied); containerd/Docker
+        # RuntimeDefault without CAP_SYS_PTRACE (kcmp and pidfd_getfd
+        # denied); a kernel without close_range, pidfd_open and pidfd_getfd
+        # (ENOSYS), with and without kcmp. Every row keeps its export in the
+        # keeper (never in the app's table) and captures; unverified exactly
+        # where kcmp is denied.
+        rows = {"mx_unconfined": False, "mx_crio": True, "mx_runtimedefault": True, "mx_oldkernel": False,
+                "mx_oldkernel_crio": True}
+        for case, unverified in rows.items():
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertEqual(out["kstate"], "up", out)
+                self.assertEqual(out["export"], "1", out)
+                self.assertEqual(out["kept"], "1", out)
+                self.assertEqual(out["shim_dup"], "0", out)
+                self.assertTrue(out["probe"].startswith("ok_not_released"), out)
+                self.assertFalse(out["quiesce"].startswith("err"), out)
+                self.assertTrue(out["void"].startswith("ok"), out)
+                self.assertEqual("fd-identity-unverified" in out["void"], unverified, out)
+
+    def test_runtimedefault_without_sys_ptrace_still_captures(self):
+        # The reviewer's probe (pass 19): at 1bb427b95 this was broken.
+        out = self.probe("rtdflt")
+        self.assertEqual(out["export"], "1", out)
+        self.assertEqual(out["kstate"], "up", out)
+        self.assertFalse(out["probe"].startswith("err_keeper_broken"), out)
+        self.assertFalse(out["quiesce"].startswith("err_keeper_broken"), out)
+
+    def test_stray_connection_to_the_keeper_is_never_kept(self):
+        # Socket handoff: a queued connection from another process (with
+        # the right request number) or with a stale number is discarded;
+        # the export's own is kept.
+        for case in ("stray_pid", "stray_seq"):
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertEqual(out["queued"], "y", out)
+                self.assertEqual(out["export"], "1", out)
+                self.assertEqual(out["kept"], "1", out)
+                self.assertEqual(out["zero_kept"], "0", out)
+                self.assertEqual(out["kstate"], "up", out)
+
+    def test_rdma_open_handover_of_a_closed_number_keeps_the_keeper_up(self):
+        out = self.probe("rdmaclosed")
+        self.assertEqual(out["kstate"], "up", out)
+        self.assertFalse(out["quiesce"].startswith("err_keeper"), out)
+
+    def test_export_after_the_main_thread_exited_is_kept(self):
+        out = self.probe("leader")
+        self.assertEqual(out["export"], "1", out)
+        self.assertEqual(out["kept"], "1", out)
+        self.assertEqual(out["kstate"], "up", out)
+        self.assertTrue(out["probe"].startswith("ok_not_released"), out)
+        self.assertFalse(out["quiesce"].startswith("err"), out)
+
+    def test_reference_taken_for_a_handoff_given_up_is_dropped(self):
+        out = self.probe("abandon")
+        self.assertEqual(out["kstate"], "broken", out)
+        self.assertEqual(out["left"], "0", out)
 
     def test_handoff_stopped_half_way_does_not_hold_void(self):
         out = self.probe("midhandoff")

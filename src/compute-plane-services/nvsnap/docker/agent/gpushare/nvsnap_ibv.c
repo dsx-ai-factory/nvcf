@@ -427,25 +427,37 @@ static void keep_files(struct ibv_context *r, int open)
 /* keep_files under omu (suspend, restore): the hook waits for the keeper
  * (up to 2 s) and may log, so it never runs under omu (invariant 12).
  * Queued here (omu), run by keep_files_run after omu is released, in the
- * same call, with the verbs gate still closed: no ibv_close_device runs
- * meanwhile, so the numbers are still the files queued. */
+ * same call, with the verbs gate still closed. A context opened and closed
+ * in the same call (a restore whose device failed its checks) is queued
+ * twice; its numbers are closed by then, so the pair is cancelled, never
+ * handed over. A queue that could not grow is logged after omu too. */
 struct kfile { struct ibv_context f; int open; };
-static struct kfile *kfq; static int n_kfq;  /* omu */
+static struct kfile *kfq; static int n_kfq, kfq_lost;  /* omu */
 static void keep_files_later(struct ibv_context *r, int open)
 {
     struct kfile k = { .open = open };
     if (!r) return;
     k.f.cmd_fd = r->cmd_fd, k.f.async_fd = r->async_fd;
-    if (PUSHP(kfq, n_kfq, k)) lost("verbs files to hand over");
+    if (PUSHP(kfq, n_kfq, k)) kfq_lost = 1;
 }
 static void keep_files_run(void)
 {
     pthread_mutex_lock(&omu);
     struct kfile *q = kfq;
-    int n = n_kfq;
-    kfq = NULL, n_kfq = 0;
+    int n = n_kfq, gone = kfq_lost;
+    kfq = NULL, n_kfq = 0, kfq_lost = 0;
     pthread_mutex_unlock(&omu);
-    for (int i = 0; i < n; i++) keep_files(&q[i].f, q[i].open);
+    if (gone) lost("verbs files to hand over");
+    for (int i = 0; i < n; i++) {
+        if (!q[i].open) continue;
+        for (int j = i + 1; j < n; j++)
+            if (!q[j].open && q[j].f.cmd_fd == q[i].f.cmd_fd && q[j].f.async_fd == q[i].f.async_fd) {
+                q[i].open = q[j].open = -1;  /* opened and closed here: nothing to hand over or drop */
+                break;
+            }
+    }
+    for (int i = 0; i < n; i++)
+        if (q[i].open >= 0) keep_files(&q[i].f, q[i].open);
     free(q);
 }
 
