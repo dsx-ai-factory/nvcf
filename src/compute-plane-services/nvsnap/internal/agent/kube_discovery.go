@@ -164,27 +164,33 @@ func (r rankRegistrations) identity() podIdentity {
 // namespaceServices lists the names of ns's Services whose pods have
 // names in it (namespaceLocal): every Service but an ExternalName one.
 // CoreDNS answers <hostname>.<service> for a headless Service and for a
-// ClusterIP one alike, for a pod whose subdomain is the Service. ok is
-// false when they could not be listed.
-func (a *Agent) namespaceServices(ctx context.Context, ns string) (names []string, ok bool) {
+// ClusterIP one alike, for a pod whose subdomain is the Service.
+// headless are the headless ones among them, the only ones Kubernetes
+// guarantees a pod's <hostname>.<subdomain> name through. ok is false
+// when they could not be listed.
+func (a *Agent) namespaceServices(ctx context.Context, ns string) (names, headless []string, ok bool) {
 	if a.kubeClient == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	list, err := a.kubeClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		if a.log != nil {
 			a.log.WithError(err).WithField("namespace", ns).Warn("Kubernetes discovery: the namespace's Services could not be listed; a restore into another namespace refuses every host of two to four labels")
 		}
-		return nil, false
+		return nil, nil, false
 	}
-	names = []string{}
+	names, headless = []string{}, []string{}
 	for _, s := range list.Items {
 		if s.Spec.Type != corev1.ServiceTypeExternalName {
 			names = append(names, s.Name)
+			if s.Spec.ClusterIP == corev1.ClusterIPNone {
+				headless = append(headless, s.Name)
+			}
 		}
 	}
 	sort.Strings(names)
-	return names, true
+	sort.Strings(headless)
+	return names, headless, true
 }
 
 // registrationsOf reads the DynamoWorkerMetadata objects pod owns, to
@@ -281,7 +287,7 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		data[fmt.Sprintf(kubeRegistrationKey, i)] = string(b)
 	}
 	for _, ns := range namespaces {
-		names, ok := a.namespaceServices(ctx, ns)
+		names, _, ok := a.namespaceServices(ctx, ns)
 		if !ok {
 			continue
 		}
@@ -319,8 +325,8 @@ type pendingRegistration struct {
 func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	var later []pendingRegistration
 	type services struct {
-		names []string
-		ok    bool
+		names, headless []string
+		ok              bool
 	}
 	targets := map[string]services{} // one list per placeholder namespace
 	for i, p := range ranks {
@@ -357,16 +363,16 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			// namespace resolves there through that Service
 			// (namespaceLocal): judged as the capture namespace's, and
 			// refused when they are not known. The placeholder's own
-			// <hostname>.<subdomain> needs its subdomain's Service there
-			// (TargetServices).
+			// <hostname>.<subdomain> needs its subdomain's headless
+			// Service there (TargetHeadless).
 			t, seen := targets[to]
 			if !seen {
-				t.names, t.ok = a.namespaceServices(ctx, to)
+				t.names, t.headless, t.ok = a.namespaceServices(ctx, to)
 				targets[to] = t
 			}
 			old.Services = append(slices.Clip(old.Services), t.names...)
 			old.ServicesListed = old.ServicesListed && t.ok
-			old.TargetServices = t.names
+			old.TargetHeadless = t.headless
 		}
 		var rank []pendingRegistration
 		for _, o := range regs.Objects {
@@ -908,8 +914,8 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 
 // namespaceLocalHost returns the host of s, standing at at, when it is a
 // namespace-local name (namespaceLocal), or one of own's
-// <hostname>.<subdomain> names where the target namespace has no Service
-// named after the subdomain (or its Services are not known): in
+// <hostname>.<subdomain> names where the target namespace has no headless
+// Service named after the subdomain (or its Services are not known): in
 // a peer field, its host in any form, a port or path after it or not; in
 // any field, a URL's host (an ambiguous URL's too), or a whole value that
 // is name:port. The fallbacks read only a value in which no host was
@@ -941,12 +947,13 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 		}
 	}
 	if kind, ok := own.nameKind(host); ok {
-		// The placeholder's own name: its bare hostname and its pod DNS
-		// name resolve anywhere; <hostname>.<subdomain>[...] only through
-		// a Service of the target namespace named after the subdomain,
-		// refused when there is none or they are not known.
-		if kind == 'h' && strings.Contains(strings.TrimSuffix(host, "."), ".") &&
-			!slices.ContainsFunc(place.TargetServices, func(svc string) bool { return strings.EqualFold(svc, own.Subdomain) }) {
+		// The placeholder's own name: its bare hostname (dotted or not,
+		// /etc/hosts) and its pod DNS name resolve anywhere;
+		// <hostname>.<subdomain>[...] only through a headless Service of
+		// the target namespace named after the subdomain, refused when
+		// there is none or they are not known.
+		if kind == 'h' && !own.bareHostname(host) &&
+			!slices.ContainsFunc(place.TargetHeadless, func(svc string) bool { return strings.EqualFold(svc, own.Subdomain) }) {
 			return host
 		}
 		return ""
@@ -1219,12 +1226,12 @@ type podIdentity struct {
 	// (namespaceLocal).
 	Services       []string
 	ServicesListed bool
-	// TargetServices are the Services of the namespace a restore writes
-	// into, when it is another (writeRegistrations); nil when they are
-	// not known. The placeholder's own <hostname>.<subdomain> resolves
-	// there only through a Service named after its subdomain
-	// (namespaceLocalHost).
-	TargetServices []string
+	// TargetHeadless are the headless Services of the namespace a restore
+	// writes into, when it is another (writeRegistrations); nil when they
+	// are not known. The placeholder's own <hostname>.<subdomain> is sure
+	// to resolve there only through a headless Service named after its
+	// subdomain (namespaceLocalHost).
+	TargetHeadless []string
 }
 
 // podIdentityOf is pod's podIdentity.

@@ -483,8 +483,10 @@ is a group record: a ConfigMap naming every member's checkpoint
    labels counts as namespace-local. Such a name, with or without a port,
    is refused, and the instance falls back. The pod's own
    `<hostname>.<subdomain>` names move, and only when the placeholder's
-   namespace has a Service named after the subdomain; without one, or
-   when its Services are not known, they are refused too. This covers a
+   namespace has a headless Service named after the subdomain (the only
+   kind Kubernetes guarantees the name through); without one, or when
+   its Services are not known, they are refused too. Its bare hostname,
+   dotted or not, needs no Service. This covers a
    peer field's host in any form (portless included), each host of a
    list in a peer field (`etcd-0.etcd:2379,etcd-1.etcd:2379`, split at
    commas and white space; a part whose host cannot be told is refused),

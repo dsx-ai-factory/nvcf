@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -93,8 +94,8 @@ func TestNamespaceLocalServiceNameShapes(t *testing.T) {
 
 // The placeholder's own two-label name <hostname>.<subdomain>, and the
 // FQDN it moves to, resolve only when the target namespace has a Service
-// named after the subdomain: without one, the restore is refused; with
-// one, the name moves.
+// named after the subdomain, headless: without one, the restore is
+// refused; with one, the name moves.
 func TestOwnSubdomainNeedsItsServiceInTheTargetNamespace(t *testing.T) {
 	ctx := context.Background()
 	for _, host := range []string{"w-0.sub:5000", "w-0.sub.a.svc.cluster.local:5000"} {
@@ -120,6 +121,12 @@ func TestOwnSubdomainNeedsItsServiceInTheTargetNamespace(t *testing.T) {
 		if _, err := dst.writeRegistrations(ctx, r, []*corev1.Pod{place()}); err == nil {
 			t.Errorf("%s: restored into b whose Services could not be listed", host)
 		}
+		// Only a headless Service is sure to give a pod of the subdomain
+		// a DNS name: a ClusterIP one of that name is refused too.
+		dst = &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(service("b", "sub", "10.96.0.7")), log: logrus.New()}
+		if _, err := dst.writeRegistrations(ctx, r, []*corev1.Pod{place()}); err == nil {
+			t.Errorf("%s: restored into b whose Service sub is not headless", host)
+		}
 		dst = &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(service("b", "sub", "None")), log: logrus.New()}
 		later, err := dst.writeRegistrations(ctx, r, []*corev1.Pod{place()})
 		if err != nil {
@@ -137,4 +144,19 @@ func failServiceList(cs *k8sfake.Clientset) {
 	cs.PrependReactor("list", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("services unavailable")
 	})
+}
+
+// A dotted hostname with no subdomain (spec.hostname worker.v1) is the
+// pod's bare hostname, which /etc/hosts gives it in any namespace: it
+// moves across namespaces with no Service.
+func TestDottedBareHostnameMovesAcrossNamespaces(t *testing.T) {
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker.v1", Namespace: "a"}
+	to := podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "worker.v2", Namespace: "b"}
+	got, err := movePod(json.RawMessage(`{"bootstrap_host":"worker.v1:5000"}`), old, to)
+	if err != nil {
+		t.Fatalf("refused: %v", err)
+	}
+	if h := got["bootstrap_host"]; h != "worker.v2:5000" {
+		t.Errorf("bootstrap_host = %v, want worker.v2:5000", h)
+	}
 }
