@@ -1,0 +1,440 @@
+package agent
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
+)
+
+// startAttempt records on group record k1, as the restore of leader's
+// instance does when it starts, that leader (by UID) drives it: written
+// straight to the record, as another node's agent would.
+func startAttempt(t *testing.T, kc *k8sfake.Clientset, leader *corev1.Pod) {
+	t.Helper()
+	sum := sha256.Sum256([]byte(leader.Namespace + "\x00" + instanceIdentity(leader)))
+	k := "attempt." + hex.EncodeToString(sum[:8])
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	o, err := kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm := o.(*corev1.ConfigMap).DeepCopy()
+	cm.Data[k] = leader.Namespace + "/" + string(leader.UID) + "@" + time.Now().UTC().Format(time.RFC3339)
+	if err := kc.Tracker().Update(gvr, cm, "nvsnap-system"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func groupData(t *testing.T, kc *k8sfake.Clientset) map[string]string {
+	t.Helper()
+	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(context.Background(), criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cm.Data
+}
+
+// Review probe (2dde18031): a restored engine dies while its pod is being
+// deleted. Its restore is still the instance's current one: the failure is
+// recorded (or its checkpoint blocked), and the restore's live rank ends.
+func TestFailRestored_TerminatingDeadPodStillRecordsAndEndsTheRestore(t *testing.T) {
+	c, kc, _ := rev4171Restored(t)
+	ctx := context.Background()
+	r0, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, ok, err := c.restoredBy(ctx, r0)
+	if err != nil || !ok {
+		t.Fatalf("not watched (%v)", err)
+	}
+	before := groupData(t, kc)
+	now := metav1.Now()
+	r0.DeletionTimestamp = &now
+	if _, err := kc.CoreV1().Pods("fn").Update(ctx, r0, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.failRestored(ctx, r0, ref, errors.New("the restored engine is gone: container engine restarted after the restore"))
+	after := groupData(t, kc)
+	blocked := c.Blocked(ctx, after["checkpoint.0"]) || c.Blocked(ctx, after["checkpoint.1"])
+	if !blocked && after[groupRestoreFailuresKey] == before[groupRestoreFailuresKey] && after["state"] == before["state"] {
+		t.Error("a restored engine that died recorded nothing because its pod was terminating")
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the dead restore's live follower keeps running (%v)", err)
+	}
+}
+
+// Review probe (2dde18031), as it happens: the rollout deletes the leader
+// and its replacement's restore starts while this restore counts the
+// collision. The superseded restore counts nothing and replaces nothing.
+func TestReplaceColliding_SupersededAfterTheRead(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	uidDeleteKube(kc)
+	ctx := context.Background()
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	gvr := corev1.SchemeGroupVersion.WithResource("pods")
+	fired := false
+	kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if !fired && a.(k8stesting.GetAction).GetName() == criuGroupConfigMapName("k1") {
+			fired = true
+			_ = kc.Tracker().Delete(gvr, "fn", "kimi-0")
+			b := leader.DeepCopy()
+			b.UID, b.ResourceVersion = "b-kimi-0", ""
+			_ = kc.Tracker().Add(b)
+			startAttempt(t, kc, b)
+		}
+		return false, nil, nil
+	})
+	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	if !fired {
+		t.Fatal("the record was never read")
+	}
+	if d := groupData(t, kc); d["replacements"] != "" {
+		t.Errorf("replacements=%q: a superseded restore counted a replacement", d["replacements"])
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+		t.Errorf("a superseded restore replaced a rank (%v)", err)
+	}
+}
+
+// Every write a restore's end makes is fenced on the instance's current
+// attempt: a superseded restore writes nothing; the current one writes.
+func TestEndGroup_WritesOnlyForTheCurrentAttempt(t *testing.T) {
+	type check func(t *testing.T, c *criuAutoRestorer, kc *k8sfake.Clientset, wrote bool)
+	for _, tc := range []struct {
+		name          string
+		restoreFailed bool
+		cause         error
+		record        map[string]string
+		check         check
+	}{
+		{"not run: a stall", false, errors.New("registrations: boom"), nil,
+			func(t *testing.T, _ *criuAutoRestorer, kc *k8sfake.Clientset, wrote bool) {
+				if got := groupData(t, kc)["stalls"] != ""; got != wrote {
+					t.Errorf("stall counted=%v, want %v", got, wrote)
+				}
+			}},
+		{"failed: checkpoints blocked", true, &groupRestoreFailure{err: errors.New("criu restore: exit status 1")}, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn"},
+			func(t *testing.T, c *criuAutoRestorer, kc *k8sfake.Clientset, wrote bool) {
+				ctx := context.Background()
+				if got := c.Blocked(ctx, "c0") && c.Blocked(ctx, "c1"); got != wrote {
+					t.Errorf("checkpoints blocked=%v, want %v", got, wrote)
+				}
+				if got := groupData(t, kc)["state"] == criuGroupStateRestoreFailed; got != wrote {
+					t.Errorf("capture ended=%v, want %v", got, wrote)
+				}
+			}},
+		{"failed on a faulty GPU: counted apart", true, &gpuFaultError{Faults: []gpuFault{{}}, cause: errors.New("init")}, nil,
+			func(t *testing.T, _ *criuAutoRestorer, kc *k8sfake.Clientset, wrote bool) {
+				if got := groupData(t, kc)[groupGPUFaultsKey] != ""; got != wrote {
+					t.Errorf("GPU fault counted=%v, want %v", got, wrote)
+				}
+			}},
+	} {
+		for _, superseded := range []bool{true, false} {
+			t.Run(tc.name+map[bool]string{true: "/superseded", false: "/current"}[superseded], func(t *testing.T) {
+				c, kc, leader := groupFixture(t)
+				uidDeleteKube(kc)
+				ctx := context.Background()
+				if tc.record != nil {
+					setRecord(t, kc, tc.record)
+				}
+				startAttempt(t, kc, leader)
+				ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+				if superseded {
+					b := replaceRanks(t, kc, "kimi-0", "kimi-1")
+					bl, _ := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{})
+					startAttempt(t, kc, bl)
+					defer func() {
+						for n, uid := range b {
+							if p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil || p.UID != uid {
+								t.Errorf("%s: the current attempt's pod was deleted (%v)", n, err)
+							}
+						}
+					}()
+				}
+				c.failRanks(ctx, leader, "k1", ranks, tc.restoreFailed, tc.cause, logrus.NewEntry(logrus.New()))
+				tc.check(t, c, kc, !superseded)
+			})
+		}
+	}
+}
+
+// The restored-pod watch's end is fenced the same way: a restore of the
+// instance started since (its ranks replaced) makes the dead restore's end
+// write nothing and delete nothing.
+func TestFailRestored_SupersededWritesNothing(t *testing.T) {
+	c, kc, _ := rev4171Restored(t)
+	ctx := context.Background()
+	r0, _ := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{})
+	ref, ok, err := c.restoredBy(ctx, r0)
+	if err != nil || !ok {
+		t.Fatalf("not watched (%v)", err)
+	}
+	before := groupData(t, kc)
+	b := r0.DeepCopy()
+	b.Name, b.UID, b.ResourceVersion = "kimi-0b", "b-kimi-0", ""
+	if _, err := kc.CoreV1().Pods("fn").Create(ctx, b, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	startAttempt(t, kc, b)
+	c.failRestored(ctx, r0, ref, errors.New("the restored engine is gone"))
+	after := groupData(t, kc)
+	if after[groupRestoreFailuresKey] != before[groupRestoreFailuresKey] || after["state"] != before["state"] ||
+		c.Blocked(ctx, after["checkpoint.0"]) || c.Blocked(ctx, after["checkpoint.1"]) {
+		t.Errorf("a superseded restore's end wrote: %v -> %v", before, after)
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+		t.Errorf("a superseded restore's end deleted a rank (%v)", err)
+	}
+}
+
+// A collision of the current attempt is counted and replaces the rank.
+func TestReplaceColliding_CurrentAttemptCounts(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	uidDeleteKube(kc)
+	ctx := context.Background()
+	startAttempt(t, kc, leader)
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	if d := groupData(t, kc); d["replacements"] != "1" {
+		t.Errorf("replacements=%q, want 1", d["replacements"])
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the colliding rank was not replaced (%v)", err)
+	}
+}
+
+// A collision whose record cannot be read counts nothing and replaces
+// nothing; the leader's next event drives the restore again.
+func TestReplaceColliding_UnreadableRecordRetries(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	saved := groupRecordRetry
+	t.Cleanup(func() { groupRecordRetry = saved })
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Millisecond, time.Millisecond, 50*time.Millisecond
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	kc.PrependReactor("get", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.GetAction).GetName() == criuGroupConfigMapName("k1") {
+			return true, nil, apierrors.NewServiceUnavailable("etcd leader change")
+		}
+		return false, nil, nil
+	})
+	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
+	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+		t.Errorf("a rank was replaced with the record unread (%v)", err)
+	}
+	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+		t.Error("the attempt was not released for the leader's next event")
+	}
+}
+
+// A new restore of an instance takes it over from a leader that is gone,
+// and waits while another live leader drives it.
+func TestBeginAttempt(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	other := leader.DeepCopy()
+	other.Name, other.UID, other.ResourceVersion = "kimi-0x", "x-kimi-0", ""
+	if _, err := kc.CoreV1().Pods("fn").Create(ctx, other, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	startAttempt(t, kc, other)
+	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+		t.Error("a restore held by another live leader did not release its attempt to retry")
+	}
+	if err := kc.CoreV1().Pods("fn").Delete(ctx, "kimi-0x", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := c.beginAttempt(ctx, "k1", leader); err != nil || !ok {
+		t.Errorf("beginAttempt = %v, %v over a gone leader; want taken over", ok, err)
+	}
+}
+
+// The shared-companions check after the ranks are chosen ends only those
+// ranks: a placeholder of the instance that is not among them (one admitted
+// while the restore asked its peers) is left to its own restore.
+func TestRestoreGroup_SharedRefusalAfterTheRanksEndsOnlyThem(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	uidDeleteKube(kc)
+	ctx := context.Background()
+	savedAsk := remoteRestoreUnsettled
+	t.Cleanup(func() { remoteRestoreUnsettled = savedAsk })
+	added := false
+	remoteRestoreUnsettled = func(ctx context.Context, _ *Agent, _, _ string) (bool, error) {
+		if added {
+			return false, nil
+		}
+		added = true
+		// The capture had companions; a decode worker of another
+		// controller now runs beside them.
+		setRecord(t, kc, map[string]string{"companion.0": "true"})
+		decode := dynamoWorker("decode-0", "sts-decode")
+		decode.Status.Phase = corev1.PodRunning
+		if _, err := kc.CoreV1().Pods("fn").Create(ctx, &decode, metav1.CreateOptions{}); err != nil {
+			t.Error(err)
+		}
+		f, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
+		if err != nil {
+			t.Error(err)
+			return false, nil
+		}
+		x := f.DeepCopy()
+		x.Name, x.UID, x.ResourceVersion = "kimi-x", "x-kimi", ""
+		delete(x.Annotations, webhook.CRIUGroupOrdinalAnnotation)
+		if _, err := kc.CoreV1().Pods("fn").Create(ctx, x, metav1.CreateOptions{}); err != nil {
+			t.Error(err)
+		}
+		return false, nil
+	}
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		t.Error("restored beside another worker sharing the companions")
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	if !added {
+		t.Fatal("the peers were never asked")
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the refused leader was not ended (%v)", err)
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-x", metav1.GetOptions{}); err != nil {
+		t.Errorf("a placeholder not among the ranks was deleted (%v)", err)
+	}
+}
+
+// A restore whose attempt cannot be recorded when it starts (the record
+// cannot be written) does nothing and lets the leader's next event drive
+// it again.
+func TestRestoreGroup_UnreadableAttemptRetries(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	saved := groupRecordRetry
+	t.Cleanup(func() { groupRecordRetry = saved })
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Millisecond, time.Millisecond, 50*time.Millisecond
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.UpdateAction).GetObject().(metav1.Object).GetName() == criuGroupConfigMapName("k1") {
+			return true, nil, apierrors.NewServiceUnavailable("etcd leader change")
+		}
+		return false, nil, nil
+	})
+	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	if rctx.Err() != nil {
+		t.Error("the restore waited instead of returning")
+	}
+	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+		t.Error("the attempt was not released for the leader's next event")
+	}
+	for _, n := range []string{"kimi-0", "kimi-1"} {
+		if _, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil {
+			t.Errorf("%s deleted with the record unread (%v)", n, err)
+		}
+	}
+}
+
+// A restore's end whose record cannot be read or written does not know
+// whether it is still the instance's current attempt: it writes, blocks
+// and deletes nothing, and lets the leader's next event end it again.
+func TestEndGroup_UnreadableRecordRetries(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	saved := groupRecordRetry
+	t.Cleanup(func() { groupRecordRetry = saved })
+	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Millisecond, time.Millisecond, 50*time.Millisecond
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.UpdateAction).GetObject().(metav1.Object).GetName() == criuGroupConfigMapName("k1") {
+			return true, nil, apierrors.NewServiceUnavailable("etcd leader change")
+		}
+		return false, nil, nil
+	})
+	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
+	c.failRanks(ctx, leader, "k1", ranks, true, &groupRestoreFailure{err: errors.New("criu restore: exit status 1")}, logrus.NewEntry(logrus.New()))
+	if c.Blocked(ctx, "c0") || c.Blocked(ctx, "c1") {
+		t.Error("checkpoints blocked with the record unwritten")
+	}
+	for _, n := range []string{"kimi-0", "kimi-1"} {
+		if _, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil {
+			t.Errorf("%s deleted with the record unwritten (%v)", n, err)
+		}
+	}
+	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+		t.Error("the attempt was not released for the leader's next event")
+	}
+}
+
+// A restore that another one of the instance superseded while it restored
+// does not take the instance back: the newer attempt's entry stays.
+func TestRestoreGroup_SupersededSuccessKeepsTheNewerAttempt(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	b := leader.DeepCopy()
+	b.Name, b.UID, b.ResourceVersion = "kimi-0b", "b-kimi-0", ""
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		if _, err := kc.CoreV1().Pods("fn").Create(ctx, b, metav1.CreateOptions{}); err != nil {
+			t.Error(err)
+		}
+		startAttempt(t, kc, b)
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	_, driver, _, ranks := parseAttempt(groupData(t, kc)[groupAttemptKey(leader)])
+	if driver != b.UID || ranks != nil {
+		t.Errorf("attempt driver=%s ranks=%v: the superseded restore took the instance back", driver, ranks)
+	}
+}
+
+// A restore's end leaves a rank that is already being deleted to that
+// delete, and ends the rest.
+func TestEndGroup_TerminatingRankIsLeftToItsDelete(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	now := metav1.Now()
+	ranks[1].DeletionTimestamp = &now
+	if _, err := kc.CoreV1().Pods("fn").Update(ctx, ranks[1], metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	deletes := map[string]int{}
+	kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		deletes[a.(k8stesting.DeleteAction).GetName()]++
+		return false, nil, nil
+	})
+	c.failRanks(ctx, leader, "k1", ranks, false, errors.New("registrations: boom"), logrus.NewEntry(logrus.New()))
+	if deletes["kimi-1"] != 0 || deletes["kimi-0"] == 0 {
+		t.Errorf("deletes=%v: want the live leader deleted and the terminating rank left", deletes)
+	}
+	if groupData(t, kc)["stalls"] != "1" {
+		t.Error("the stall was not counted")
+	}
+}

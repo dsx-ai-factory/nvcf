@@ -20,16 +20,31 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
-// A restore that ran and failed after a rollout replaced every rank has
-// lost the instance: it blocks no checkpoint, ends no capture and deletes
-// nothing. The replacements restore from the same capture.
+// supersede replaces the instance's ranks, as a rollout does, and starts
+// the replacements' restore: the replaced leader's restore is no longer
+// the instance's current attempt.
+func supersede(t *testing.T, kc *k8sfake.Clientset, names ...string) map[string]types.UID {
+	t.Helper()
+	b := replaceRanks(t, kc, names...)
+	l, err := kc.CoreV1().Pods("fn").Get(context.Background(), names[0], metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startAttempt(t, kc, l)
+	return b
+}
+
+// A restore that ran and failed after a rollout replaced every rank and
+// the replacements' restore started has lost the instance: it blocks no
+// checkpoint, ends no capture and deletes nothing. The replacements
+// restore from the same capture.
 func TestEndGroup_LostOwnershipBlocksNoCheckpoint(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	uidDeleteKube(kc)
 	ctx := context.Background()
-	setRecord(t, kc, map[string]string{"state": criuGroupStateVerifying})
+	setRecord(t, kc, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn"})
 	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
-	b := replaceRanks(t, kc, "kimi-0", "kimi-1")
+	b := supersede(t, kc, "kimi-0", "kimi-1")
 	c.failRanks(ctx, leader, "k1", ranks, true, &groupRestoreFailure{err: errors.New("criu restore: pod terminating")}, logrus.NewEntry(logrus.New()))
 	for n, uid := range b {
 		if p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil || p.UID != uid {
@@ -50,7 +65,7 @@ func TestEndGroup_LostOwnershipCountsNoStall(t *testing.T) {
 	uidDeleteKube(kc)
 	ctx := context.Background()
 	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
-	replaceRanks(t, kc, "kimi-0", "kimi-1")
+	supersede(t, kc, "kimi-0", "kimi-1")
 	c.failRanks(ctx, leader, "k1", ranks, false, errors.New("registrations: boom"), logrus.NewEntry(logrus.New()))
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "" {
@@ -58,9 +73,11 @@ func TestEndGroup_LostOwnershipCountsNoStall(t *testing.T) {
 	}
 }
 
-// A leader being deleted (a rollout's graceful termination) has lost the
-// instance as much as one that is gone.
-func TestEndGroup_TerminatingLeaderOwnsNothing(t *testing.T) {
+// A leader being deleted (a rollout's graceful termination) whose restore
+// no other has superseded still records its failure; a restore that ended
+// before choosing its ranks deletes none of the instance as listed, which
+// may be its replacements'.
+func TestEndGroup_TerminatingLeaderRecordsAndDeletesNothingListed(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
 	now := metav1.Now()
@@ -74,8 +91,8 @@ func TestEndGroup_TerminatingLeaderOwnsNothing(t *testing.T) {
 		t.Errorf("the replacement follower was deleted by a terminating leader's failure (%v)", err)
 	}
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
-	if cm.Data["stalls"] != "" {
-		t.Errorf("stalls=%q: a terminating leader's failure was counted", cm.Data["stalls"])
+	if cm.Data["stalls"] != "1" {
+		t.Errorf("stalls=%q: a terminating leader's failure was not counted; want 1", cm.Data["stalls"])
 	}
 }
 
@@ -193,14 +210,14 @@ func TestFailRestored_TheDeadPodIsAlwaysOwned(t *testing.T) {
 	}
 }
 
-// An address collision of a restore whose leader is gone counts no
-// replacement on the record.
+// An address collision of a restore another one of the instance
+// superseded counts no replacement on the record.
 func TestReplaceColliding_LostOwnershipCountsNothing(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	uidDeleteKube(kc)
 	ctx := context.Background()
 	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
-	replaceRanks(t, kc, "kimi-0", "kimi-1")
+	supersede(t, kc, "kimi-0", "kimi-1")
 	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if cm.Data["replacements"] != "" {
@@ -256,9 +273,9 @@ func TestEnsurePlaceholderBundles_ReplacedRankEndsNothing(t *testing.T) {
 }
 
 // A restore none of whose pods is left to end (every pod of the instance
-// already restored, so none is a placeholder) owns nothing: a stale
-// event's failure counts nothing on the record.
-func TestEndGroup_NoOwnedPodLeftCountsNothing(t *testing.T) {
+// already restored, so none is a placeholder) that is still the current
+// attempt records its failure all the same, and deletes nothing.
+func TestEndGroup_NoPodLeftStillCounts(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
 	for _, p := range namedPods(t, kc, "fn", "kimi-0", "kimi-1") {
@@ -269,8 +286,8 @@ func TestEndGroup_NoOwnedPodLeftCountsNothing(t *testing.T) {
 	}
 	c.failGroup(ctx, leader, "k1", false, errors.New("placeholders not running"), logrus.NewEntry(logrus.New()))
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
-	if cm.Data["stalls"] != "" {
-		t.Errorf("stalls=%q: a failure that owned no pod was counted", cm.Data["stalls"])
+	if cm.Data["stalls"] != "1" {
+		t.Errorf("stalls=%q: the current attempt's failure was not counted; want 1", cm.Data["stalls"])
 	}
 	if got := remainingPods(t, kc); len(got) != 3 {
 		t.Errorf("pods left = %v, want all three", got)

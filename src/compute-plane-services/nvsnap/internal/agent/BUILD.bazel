@@ -320,6 +320,7 @@ go_test(
         "replication_poll_test.go",
         "replication_test.go",
         "restore_address_test.go",
+        "restore_attempt_fence_test.go",
         "restore_clock_gpu_test.go",
         "restore_clock_test.go",
         "restore_handler_test.go",
