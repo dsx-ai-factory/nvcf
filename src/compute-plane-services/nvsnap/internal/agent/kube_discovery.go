@@ -734,7 +734,11 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 	ownIPs := parseAddrs(own.IPs)
 	other := ""
 	walkStrings(v, regField{}, func(s string, at regField) string {
-		if other != "" || at.role() == roleName {
+		if other != "" {
+			return s
+		}
+		if at.role() == roleName {
+			other = judgeName(s, ownIPs, own, place)
 			return s
 		}
 		hp := fieldHost(s, at, own, place)
@@ -820,6 +824,21 @@ func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place 
 		// A host it cannot tell: the whole value is judged as text, so an
 		// address around it (ip:fd00::5) is not missed.
 		return judgeText(s, ownIPs, own, place)
+	}
+	return ""
+}
+
+// judgeName is judgeHosts for a name's value (roleName), which never
+// moves: it is judged as text is (judgeText), and a whole value that is
+// the captured pod's hostname with a port (worker-0:8080, or an empty
+// one) is refused too.
+// The bare hostname alone passes: a model may share the pod's name.
+func judgeName(s string, ownIPs []netip.Addr, own, place podIdentity) string {
+	if o := judgeText(s, ownIPs, own, place); o != "" {
+		return o
+	}
+	if h, p, err := net.SplitHostPort(strings.TrimSpace(s)); err == nil && strings.Trim(p, "0123456789") == "" && place.bareHostname(h) {
+		return h
 	}
 	return ""
 }
@@ -1478,12 +1497,10 @@ var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
 
 // regField is where a string stands in a registration: under a "transport"
 // object or not, below a KV hint's source control endpoints or not, its key
-// (an array's elements stand where the array does), and whether the string
-// is address-shaped (addressShaped).
+// (an array's elements stand where the array does).
 type regField struct {
 	transport, peer bool
 	key             string
-	addrShaped      bool
 }
 
 // hintEndpointsKey holds a KV hint's source control endpoints
@@ -1508,11 +1525,10 @@ const (
 	rolePeer
 	// roleName: a name the restored process answers to or a model's name
 	// (Dynamo's namespace, component, endpoint and topic, a model card's
-	// display and served names, slug and source path, a routing ID), and
-	// not address-shaped. Nothing in it moves or is judged. A name key's
-	// address-shaped value (a URL, an address, a host:port) is roleOther:
-	// a host-looking model name that names the pod is refused, never
-	// renamed.
+	// display and served names, slug and source path, a routing ID, a
+	// transport's kind). Nothing in it moves; it is judged as text is
+	// (judgeName), so the pod's address or qualified name in it, in any
+	// spelling, is refused rather than left stale.
 	roleName
 )
 
@@ -1527,35 +1543,14 @@ var nameKeys = map[string]bool{
 // role is the role of the field.
 func (f regField) role() fieldRole {
 	switch {
-	case f.transport && f.key == "kind" && !f.addrShaped:
+	case f.transport && f.key == "kind":
 		return roleName // Dynamo's transport discriminator (Zmq), never a host
 	case f.transport || f.peer || f.key == "bootstrap_host" || f.key == hintEndpointsKey:
 		return rolePeer
-	case nameKeys[f.key] && !f.addrShaped:
+	case nameKeys[f.key]:
 		return roleName
 	}
 	return roleOther
-}
-
-// addressShaped reports whether s looks like an address: a URL (it holds
-// "://"), an IP address ([v6] too), or host:port with a numeric port.
-func addressShaped(s string) bool {
-	if strings.Contains(s, "://") {
-		return true
-	}
-	if _, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")); err == nil {
-		return true
-	}
-	h, p, err := net.SplitHostPort(s)
-	if err != nil || h == "" || p == "" {
-		return false
-	}
-	for _, c := range p {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // strictPeer: a peer connects to the field's host, and any host that is
@@ -1577,7 +1572,6 @@ func walkStrings(v any, at regField, f func(s string, at regField) string) any {
 		}
 		return t
 	case string:
-		at.addrShaped = addressShaped(t)
 		return f(t, at)
 	case json.Number:
 		// As an unstructured object holds numbers.

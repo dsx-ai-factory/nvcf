@@ -387,12 +387,13 @@ is a group record: a ConfigMap naming every member's checkpoint
    - A name (`display_name`, `name`, `model`, `model_name`,
      `served_model_name`, `slug`, `source_path`, `namespace`, `component`,
      `endpoint`, `topic`, `stable_routing_id`, and a transport's `kind`)
-     that is not address-shaped never moves and is never judged: the
-     restored process answers to it. An address-shaped value under a name
-     key (one holding `://`, an IP address, or `host:port` with a numeric
-     port; `addressShaped`) is judged as under any other key. So a
-     host-looking model name that names the pod (`worker-0:8080`) is
-     refused, and the function starts cold; it is never renamed.
+     never moves: the restored process answers to it. It is judged as
+     text is (`judgeName`, percent-decoded too): any address (loopback
+     aside) in any spelling, the pod's qualified names, or a whole value
+     that is its hostname with a port (`worker-0:8080`) refuses the
+     registration, and the function starts cold; a name is never renamed.
+     Its bare hostname and other names pass, so a model may share the
+     pod's name.
    - Under any other key a URL's host moves (read by `endpointHost` and
      confirmed by `net/url`, as a model card file's `path`); a whole value
      that is the pod's address or name in any other form is refused
