@@ -584,13 +584,25 @@ and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
   device list ordered by name is never matched by position, and neither is
   one longer than `NVSNAP_IBV_MAX_DEVS` (64).
 - Each device sits in the PCIe tree relative to the process's GPUs as the
-  device at its position did. For each device and GPU (`cuDeviceGetPCIBusId`),
-  the library counts the path components their sysfs paths share. The GPU
-  count and that matrix must be equal, and a path that cannot be read fails.
-- Each device has the port count it had. Each port NCCL used answers
-  `ibv_query_port`, is ACTIVE, and has its link layer (InfiniBand or
-  Ethernet). Any device whose recorded port fails `ibv_query_port` fails the
-  restore, by name or by position.
+  device at its position did. For each device and GPU, the library counts
+  the path components their sysfs paths share. The GPU count and that
+  matrix (every GPU's column) must be equal, and a path that cannot be read
+  fails. The GPUs' PCI bus IDs at `load` are the ones
+  `nvsnap-gpu-suspend` sends (`gpubus <uuid> <bus id>`, by each GPU's UUID
+  and, with `--gpu-map`, the UUID of the GPU it replaces; gpushare passes
+  them by device ordinal with `nvsnap_ibv_gpus`): inside a process restored
+  onto other GPUs the driver still reports the captured GPUs' bus IDs. A
+  restore that was sent none (an older tool), or not one for every device,
+  matches no device by position. At `release` the library uses the ones
+  last sent, or the driver's before any restore.
+- Each device has the port count it had (one whose count could not be read
+  at `release` fails). Each port a queue pair uses answers
+  `ibv_query_port`, is ACTIVE, and has the link layer (InfiniBand or
+  Ethernet) recorded when the queue pair moved to INIT or when NCCL first
+  queried it; a port that cannot be read at INIT makes its queue pair
+  refuse the capture. A device an earlier attempt opened by name is checked
+  the same way once a retry matches by position. Any device whose recorded
+  port fails `ibv_query_port` fails the restore, by name or by position.
 
 Production shapes that now restore cold rather than on other NICs:
 

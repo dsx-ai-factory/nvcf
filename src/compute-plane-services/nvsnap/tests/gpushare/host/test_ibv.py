@@ -58,11 +58,25 @@ CUDA_STUB = "\n".join(l for l in CUDA_STUB.splitlines()
 # for the PCIe topology): one by default; fake_gpus("a,b") changes them.
 GPU_STUB = r"""
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 static char gpu_list[256];
 void fake_gpus(const char *l) { snprintf(gpu_list, sizeof(gpu_list), "%s", l); }
-static const char *gpus(void) { return gpu_list[0] ? gpu_list : "0000:1B:00.0"; }
+static const char *gpus(void)
+{
+    const char *e = getenv("FAKE_GPUS");  /* this process's, from the start */
+    return gpu_list[0] ? gpu_list : e && *e ? e : "0000:1B:00.0";
+}
 int cuDeviceGetCount(int *n) { const char *s = gpus(); *n = 1; for (; *s; s++) *n += *s == ','; return 0; }
+/* A GPU's UUID: its ordinal, as the driver reports the captured GPUs' in a
+ * restored process (the bus IDs may say otherwise). */
+int cuDeviceGetUuid_v2(unsigned char *u, int d)
+{
+    const char *e = getenv("FAKE_UUID");  /* other GPUs than another process's */
+    memset(u, 0, 16);
+    u[0] = 0xa0, u[1] = (unsigned char)(e ? atoi(e) : 0), u[15] = (unsigned char)d;
+    return 0;
+}
 int cuDeviceGet(int *d, int o) { *d = o; return 0; }
 int cuDeviceGetPCIBusId(char *b, int len, int d)
 {
@@ -141,6 +155,8 @@ static int port_state_knob, port_count_knob = 1, port_fail;
 void fake_port_state(int st) { port_state_knob = st; }
 void fake_port_count(int k) { port_count_knob = k; }
 void fake_port_fail(int on) { port_fail = on; }
+static int qdev_fail;
+void fake_qdev_fail(int on) { qdev_fail = on; }  /* ibv_query_device fails */
 static int gid_queries;
 int fake_gid_queries(void) { return gid_queries; }  /* GID table reads, either call */
 /* After a move the two NICs number apart: a number looked up under the
@@ -330,7 +346,7 @@ void ibv_ack_async_event(struct ibv_async_event *e)
     if (e->event_type == IBV_EVENT_QP_FATAL) __atomic_sub_fetch(&((struct fqp *)e->element.qp)->unacked, 1, __ATOMIC_SEQ_CST);
 }
 int ibv_query_device(struct ibv_context *c, struct ibv_device_attr *a)
-{ (void)c; memset(a, 0, sizeof(*a)); a->phys_port_cnt = (uint8_t)port_count_knob; return 0; }
+{ (void)c; memset(a, 0, sizeof(*a)); a->phys_port_cnt = (uint8_t)port_count_knob; return qdev_fail ? EIO : 0; }
 int (ibv_query_port)(struct ibv_context *c, uint8_t p, struct _compat_ibv_port_attr *a)
 {
     (void)c; (void)p;
@@ -475,6 +491,33 @@ APP = r"""
 
 #define S(f) __typeof__(&f) p_##f = dlvsym(h, #f, "IBVERBS_1.1")
 
+/* gpushare's "load" passes the GPUs' PCI bus IDs now, as nvsnap-gpu-suspend
+ * sent them: by default the ones libcuda reports (the GPUs did not move);
+ * $APP_GPUBUS: "none" passes none (an older tool), else these (the driver
+ * still reports the captured GPUs'). */
+static void pass_gpus(void *h)
+{
+    void (*set)(int, const char (*)[32]) = dlsym(h, "nvsnap_ibv_gpus");
+    const char *e = getenv("APP_GPUBUS");
+    static char ids[8][32];
+    int n = 0;
+    if (!set || (e && !strcmp(e, "none"))) return;
+    if (e) {
+        for (const char *s = e; *s && n < 8; n++) {
+            size_t k = strcspn(s, ",");
+            snprintf(ids[n], sizeof(ids[n]), "%.*s", (int)k, s);
+            s += k + !!s[k];
+        }
+    } else {
+        void *cu = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        int (*count)(int *) = dlsym(cu, "cuDeviceGetCount");
+        int (*bus)(char *, int, int) = dlsym(cu, "cuDeviceGetPCIBusId");
+        if (count(&n) || n > 8) n = -1;
+        for (int j = 0; j < n; j++) if (bus(ids[j], 32, j)) n = -1;
+    }
+    set(n, (const char (*)[32])ids);
+}
+
 int main(int argc, char **argv)
 {
     dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);  /* as NCCL's process has it: the PCIe topology reads the GPUs */
@@ -509,6 +552,11 @@ int main(int argc, char **argv)
      * first position), where opening nicC fails once and the restore is
      * retried. */
     const char *pod = argc > 2 ? argv[2] : "";
+    /* $APP_GPUS: the process's GPUs from the start (fake_gpus). */
+    if (getenv("APP_GPUS")) {
+        void *cu = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+        ((void (*)(const char *))dlsym(cu, "fake_gpus"))(getenv("APP_GPUS"));
+    }
     /* The same objects on both devices: their numbers and keys collide. */
     enum { D = 2 };
     struct ibv_qp *a[D], *b[D];
@@ -525,13 +573,20 @@ int main(int argc, char **argv)
         a[d] = p_ibv_create_qp(pd, &ia), b[d] = p_ibv_create_qp(pd, &ia);
         union ibv_gid gid;
         p_ibv_query_gid(c, 1, 3, &gid);
-        qport(c, 1, &pa);
+        /* $APP_INIT: the queue pairs stay at INIT, and nothing queries
+         * their port ("only"; "fail": the port query fails at INIT). */
+        const char *init = getenv("APP_INIT");
+        void (*pfail)(int) = dlsym(fake, "fake_port_fail");
+        if (!init) qport(c, 1, &pa);
         /* What NCCL keeps and sends its peer: numbers, keys, GID and LID. */
         qa[d] = a[d]->qp_num, qb[d] = b[d]->qp_num, rkey[d] = md->rkey, lkey[d] = ms->lkey;
         struct ibv_qp *pair[2][2] = { { a[d], b[d] }, { b[d], a[d] } };
         for (int i = 0; i < 2; i++) {
             struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1 };
+            if (init && !strcmp(init, "fail")) pfail(1);
             p_ibv_modify_qp(pair[i][0], &x, IBV_QP_STATE | IBV_QP_PORT);
+            pfail(0);
+            if (init) continue;
             struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = pair[i][1]->qp_num,
                                      .ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
                                                   .grh = { .dgid = gid, .sgid_index = 3 } } };
@@ -566,7 +621,12 @@ int main(int argc, char **argv)
             ssize_t k = readlink(p, t, sizeof(t) - 1);
             dn += k > 0 && !strncmp(t, "/dev/null", 9);
         }
-        if (suspend(rep, sizeof(rep))) { printf("suspend: %s\n", rep); return 1; }
+        /* $APP_QDEV: the release cannot read the devices' port counts. */
+        void (*qdev)(int) = dlsym(fake, "fake_qdev_fail");
+        if (round == 0 && getenv("APP_QDEV")) qdev(1);
+        int sr = suspend(rep, sizeof(rep));
+        qdev(0);
+        if (sr) { printf("suspend: %s\n", rep); return 1; }
         printf("round=%d fds=%d fds_cut=%d fds_devnull=%d fds_after_suspend=%d\n", round, nf, cut, dn, fds(fv, 8));
         printf("round=%d suspended=%s open_after_suspend=%d\n", round, rep, open_ctxs());
         move();
@@ -591,7 +651,7 @@ int main(int argc, char **argv)
              * must the retry (fake0 closed again, its GIDs checked again). */
             void (*gid)(int, int) = dlsym(fake, "fake_gid");
             gid(3, 0);
-            int r = restore(rep, sizeof(rep));
+            int r = (pass_gpus(h), restore(rep, sizeof(rep)));
             printf("round=0 first: %d %s\n", r, rep);
         }
         if (round == 1 && !strcmp(pod, "renamedswap")) {
@@ -615,7 +675,7 @@ int main(int argc, char **argv)
              * (the release's order is not known: no match by position); it
              * is back for the retry, which must then match by name. */
             nics("fake1", "nicC", 2);
-            int r = restore(rep, sizeof(rep));
+            int r = (pass_gpus(h), restore(rep, sizeof(rep)));
             printf("round=0 first: %d %s\n", r, rep);
             nics("fake0", "fake1", 2);
         }
@@ -624,28 +684,42 @@ int main(int argc, char **argv)
              * retry finds both names, in the reverse PCI order. Nothing
              * opened, so nothing may be latched: the retry matches by name. */
             nics("fake0", "fake1", 0);
-            int r = restore(rep, sizeof(rep));
+            int r = (pass_gpus(h), restore(rep, sizeof(rep)));
             printf("round=0 first: %d %s\n", r, rep);
             nics("fake0", "fake1", 2);
             /* Their PCI addresses swapped: by position each would open the
              * other's rail. */
-            char l[2][512];
+            char l[2][512], t[2][512];
             const char *root = getenv("FAKE_NIC_ROOT");
             for (int i = 0; i < 2; i++) {
                 snprintf(l[i], sizeof(l[i]), "%s/fake%d/device", root, i);
-                unlink(l[i]);
-                if (symlink(i ? "../../../0000:1a:00.1" : "../../../0000:2a:00.1", l[i])) return 1;
+                ssize_t k = readlink(l[i], t[i], sizeof(t[i]) - 1);
+                if (k <= 0) return 1;
+                t[i][k] = 0;
             }
+            for (int i = 0; i < 2; i++) if (unlink(l[i]) || symlink(t[1 - i], l[i])) return 1;
+        }
+        if (round == 0 && !strcmp(pod, "nameretry")) {
+            /* Every name is here: the first attempt opens fake0 by name and
+             * fails on fake1. Before the retry fake1 is gone (nicC at its
+             * position) and the ports changed ($APP_EVID after the first
+             * attempt): the retry matches by position, fake0 too. */
+            fail_open("fake1");
+            int r = (pass_gpus(h), restore(rep, sizeof(rep)));
+            printf("round=0 first: %d %s\n", r, rep);
+            nics("fake0", "nicC", 2);
+            void (*st)(int) = dlsym(fake, "fake_port_state");
+            st(IBV_PORT_DOWN);
         }
         if (round == 0 && (!strcmp(pod, "kept") || !strcmp(pod, "returned"))) {
             nics("fake1", "nicC", 2);
             fail_open("nicC");
-            int r = restore(rep, sizeof(rep));
+            int r = (pass_gpus(h), restore(rep, sizeof(rep)));
             printf("round=0 first: %d %s\n", r, rep);
             /* "returned": before the retry fake0 is back and nicC gone. */
             if (!strcmp(pod, "returned")) nics("fake0", "fake1", 2);
         }
-        if (restore(rep, sizeof(rep))) { printf("restore: %s\n", rep); return 1; }
+        if ((pass_gpus(h), restore(rep, sizeof(rep)))) { printf("restore: %s\n", rep); return 1; }
         printf("round=%d restored: %s\n", round, rep);
         char path[] = "/tmp/ibvmapXXXXXX";
         int fd = mkstemp(path);
@@ -730,6 +804,25 @@ static void *probe_realloc(void *p, size_t n) { return __atomic_load_n(&fail_all
 #define malloc(n) probe_malloc(n)
 #define realloc(p, n) probe_realloc(p, n)
 #include "nvsnap_ibv.c"
+
+/* Before each restore, gpushare's "load" passes the GPUs' bus IDs as the
+ * tool sends them: here libcuda's (the GPUs did not move). */
+static void tool_gpus(void)
+{
+    static char ids[NVSNAP_IBV_MAX_GPUS][32];
+    int n = -1;
+    topo_syms();
+    if (topo_count && topo_get && topo_bus && topo_count(&n) == CUDA_SUCCESS && n > 0 && n <= NVSNAP_IBV_MAX_GPUS) {
+        for (int j = 0; j < n; j++) {
+            CUdevice d;
+            if (topo_get(&d, j) != CUDA_SUCCESS || topo_bus(ids[j], 32, d) != CUDA_SUCCESS) n = -1;
+        }
+    } else {
+        n = -1;
+    }
+    nvsnap_ibv_gpus(n, (const char (*)[32])ids);
+}
+#define nvsnap_ibv_restore(r, n) (tool_gpus(), nvsnap_ibv_restore(r, n))
 #undef malloc
 #undef realloc
 #undef poll
@@ -1120,6 +1213,24 @@ int main(int argc, char **argv)
         n = cq->context->ops.poll_cq(cq, 16, wc);
         for (int i = 0; i < n; i++) k += wc[i].wr_id == MARKER;
         printf("fence=%d fence_again=%d markers_to_nccl=%d\n", r, again, k);
+        return 0;
+    }
+    if (!strcmp(c, "toldnone")) {
+        /* An earlier "load" passed no bus IDs (an older tool), so the
+         * process may run on other GPUs than its driver reports: the next
+         * release cannot record the topology from the driver, and the
+         * restore after it matches no device by position. */
+        int nd;
+        struct ibv_device **l = ibv_get_device_list(&nd);
+        fakes();
+        if (nd != 2 || !ibv_open_device(l[0]) || !ibv_open_device(l[1])) return printf("setup\n"), 1;
+        nvsnap_ibv_gpus(0, NULL);
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        void (*nics)(const char *, const char *, int) = dlsym(real_lib, "fake_nics");
+        nics("nicB", "nicA", 2);
+        int r = nvsnap_ibv_restore(rep, sizeof(rep));
+        printf("restore=%d\nreply: %s\n", r, rep);
         return 0;
     }
     if (!strcmp(c, "partialrel") || !strcmp(c, "unsorted") || !strcmp(c, "nameorder")) {
@@ -2215,6 +2326,12 @@ int main(int argc, char **argv)
     int rounds = 0;
     /* Each line: NCCL writes from a to b with the numbers and keys it had. */
     while (fgets(line, sizeof(line), stdin)) {
+        if (!strcmp(line, "arm\n")) {  /* the next release fails again */
+            fail_destroy(1);
+            printf("armed\n");
+            fflush(stdout);
+            continue;
+        }
         rounds++;
         memset(dst, 0, sizeof(dst));
         snprintf(src, sizeof(src), "rolled");
@@ -2333,11 +2450,19 @@ class Ibv(unittest.TestCase):
         # and nicA on X.
         root = tempfile.mkdtemp(dir=self.tmp)
         sw = {"X": os.path.join(root, "devices", "pci0000:00", "0000:00:01.0", "0000:10:00.0"),
-              "Y": os.path.join(root, "devices", "pci0000:00", "0000:00:02.0", "0000:20:00.0")}
+              "Y": os.path.join(root, "devices", "pci0000:00", "0000:00:02.0", "0000:20:00.0"),
+              "Z": os.path.join(root, "devices", "pci0000:00", "0000:00:03.0", "0000:30:00.0")}
         place = dict.fromkeys(("fake0", "fake1", "nicB", "nicA", "nicC", "1b", "2b"), "X")
         if self.topo in ("split", "swapped"):
             place.update(fake1="Y", nicA="Y", nicC="Y", **{"2b": "Y"})
         if self.topo == "swapped":
+            place.update(nicB="Y", nicA="X")
+        # "zsame": the GPU 1b on Z, as far from every NIC; 2b on X with
+        # fake0 and nicB; fake1 and nicA on Y. "zswapped": nicB on Y and
+        # nicA on X, which only GPU 1 (2b) tells.
+        if self.topo in ("zsame", "zswapped"):
+            place.update(fake1="Y", nicA="Y", nicC="Y", **{"1b": "Z"})
+        if self.topo == "zswapped":
             place.update(nicB="Y", nicA="X")
         for name, pci in (("fake0", "1a"), ("fake1", "2a"), ("nicB", "3a"), ("nicA", "4a"), ("nicC", "5a"), *extra):
             d = os.path.join(sw[place.get(name, "X")], "0000:%s:00.1" % pci)
@@ -2416,6 +2541,16 @@ class Ibv(unittest.TestCase):
         done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
         self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
 
+    def test_retry_by_position_checks_a_device_an_earlier_attempt_opened_by_name(self):
+        # Review of #3935: fake0, opened by name by the first attempt, is
+        # matched by position at the retry: its ports are checked as those
+        # of a device opened by position.
+        p = self.app("nameretry")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device fake1 is not here\n", p.stdout)
+        self.assertIn("restore: err RDMA device fake0 port 1 in place of fake0: not ACTIVE: cannot match it by position",
+                      p.stdout)
+
     def test_retry_after_the_devices_changed_fails(self):
         # The first attempt opened fake0 on fake1 by position; fake0 is back
         # for the retry. By name, fake1 would open on fake1 as well (two
@@ -2462,6 +2597,15 @@ class Ibv(unittest.TestCase):
         self.probe("unsorted", FAKE_NIC_ROOT=self.nic_root())
         self.assertIn("fake0 on nicB, fake1 on nicA", self.probe_stdout)
 
+    def test_release_after_a_load_without_bus_ids_does_not_read_the_driver(self):
+        # Review of #3935 (P2-a): after a "load", the driver reports the
+        # captured GPUs' bus IDs; a release must not record the topology
+        # from them.
+        out = self.probe("toldnone", FAKE_NIC_ROOT=self.nic_root())
+        self.assertEqual(out["restore"], "-1", self.probe_stdout)
+        self.assertIn("reply: err RDMA device fake0 is not here, and the PCIe topology of the checkpoint's GPUs and RDMA "
+                      "devices could not be read: cannot match it by position", self.probe_stdout)
+
     def test_name_order_without_pci_is_refused(self):
         # Review of #3935 (P2): with no PCI address anywhere, positions
         # were by name (mlx5_10 before mlx5_9). A name order is never
@@ -2484,13 +2628,13 @@ class Ibv(unittest.TestCase):
         self.assertIn("reply: err RDMA device fake0 is not here, and this process has more than 1 RDMA devices: "
                       "cannot match it by position", p.stdout, p.stdout + p.stderr)
 
-    def evid(self, ev, pod="renamed", topo="flat"):
+    def evid(self, ev, pod="renamed", topo="flat", **env):
         self.topo = topo
         try:
             return subprocess.run([os.path.join(self.tmp, "app"), os.path.join(self.tmp, "libnvsnap_ibv.so"), pod],
                                   capture_output=True, text=True, timeout=60,
                                   env=dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake,
-                                           FAKE_NIC_ROOT=self.nic_root(), **({"APP_EVID": ev} if ev else {})))
+                                           FAKE_NIC_ROOT=self.nic_root(), **({"APP_EVID": ev} if ev else {}), **env))
         finally:
             self.topo = "flat"
 
@@ -2508,6 +2652,72 @@ class Ibv(unittest.TestCase):
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("restore: err RDMA device fake0 is not here, and nicB does not sit relative to the GPUs as fake0 "
                       "did (PCIe topology): cannot match it by position", p.stdout)
+
+    def test_nics_swapped_where_only_the_second_gpu_tells_are_refused(self):
+        # Review of #3935 (P2-b): GPU 0 sits as far from every NIC, so only
+        # GPU 1's column tells nicB (at fake0's position) is on the other
+        # switch. Every GPU's column is compared, not the first only.
+        p = self.evid(None, topo="zswapped", APP_GPUS="0000:1B:00.0,0000:2B:00.0")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device fake0 is not here, and nicB does not sit relative to the GPUs as fake0 "
+                      "did (PCIe topology): cannot match it by position", p.stdout)
+
+    def test_two_gpus_and_the_same_topology_match_by_position(self):
+        # The control: the same two GPUs, each NIC where its predecessor was.
+        p = self.evid(None, topo="zsame", APP_GPUS="0000:1B:00.0,0000:2B:00.0")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 restored: ok re-created 4 queue pair(s); fake0 on nicB, fake1 on nicA\n", p.stdout)
+
+    def test_restore_reads_the_gpus_bus_ids_the_tool_sent_not_the_drivers(self):
+        # Review of #3935 (P2-a): the process now runs on GPU 2b (switch Y),
+        # while the driver inside it still reports the captured GPU (1b, X).
+        # By the bus ID the tool sent, nicB (X) does not sit as fake0 did.
+        p = self.evid(None, topo="split", APP_GPUBUS="0000:2B:00.0")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device fake0 is not here, and nicB does not sit relative to the GPUs as fake0 "
+                      "did (PCIe topology): cannot match it by position", p.stdout)
+        # And where the NICs moved with the GPU, they match, although the
+        # driver's (stale) bus ID says otherwise.
+        p = self.evid(None, topo="swapped", APP_GPUBUS="0000:2B:00.0")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 restored: ok re-created 4 queue pair(s); fake0 on nicB, fake1 on nicA\n", p.stdout)
+
+    def test_restore_without_the_gpus_bus_ids_is_refused(self):
+        # Review of #3935 (P2-a): a tool that sent none (an older one): the
+        # driver's bus IDs are the captured GPUs', no proof of the topology.
+        p = self.evid(None, APP_GPUBUS="none")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device fake0 is not here, and this restore was not told the PCI bus IDs of "
+                      "this process's GPUs now", p.stdout)
+        # By name it needs none.
+        p = self.evid(None, pod="", APP_GPUBUS="none")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_unknown_port_count_at_the_release_is_refused(self):
+        # Review of #3935 (P3, M21): the release could not read the port
+        # count: a device in its place cannot be shown to have the same.
+        p = self.evid(None, APP_QDEV="1")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device nicB in place of fake0: not the same port count (-1 at the release): "
+                      "cannot match it by position", p.stdout)
+
+    def test_a_port_only_moved_to_init_is_checked_too(self):
+        # Pass 15: the queue pairs are captured at INIT and nothing queried
+        # their port: its link layer is recorded at INIT, and the port is
+        # checked as any used one.
+        p = self.evid("down", APP_INIT="only")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device nicB port 1 in place of fake0: not ACTIVE: cannot match it by position",
+                      p.stdout)
+        p = self.evid("ll", APP_INIT="only")
+        self.assertIn("restore: err RDMA device nicB port 1 in place of fake0: another link layer: cannot match it by "
+                      "position", p.stdout)
+
+    def test_a_port_unreadable_at_init_refuses_the_capture(self):
+        p = self.evid(None, APP_INIT="fail")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"suspend: err queue pair \d+: its port or port address could not be read when it "
+                                   r"was set up")
 
     def test_another_gpu_count_is_refused(self):
         p = self.evid("gpus")
@@ -2984,6 +3194,44 @@ class Ibv(unittest.TestCase):
         res, _ = w.communicate("go\n", timeout=60)
         self.assertIn("written=1 data=ok", res,
                       "after the tool's rollback, the queue pair whose destroy failed does not reach its peer:\n" + out + res)
+
+    def test_tool_load_passes_the_gpus_bus_ids_now(self):
+        # Review of #3935 (P2-a): the tool, started fresh, sends each GPU's
+        # bus ID by UUID ("gpubus"); gpushare passes them, by the device
+        # ordinal whose UUID the driver in the process reports, to
+        # libnvsnap_ibv before its restore. The process's driver still
+        # reports the captured GPU's (1B).
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake, NVSNAP_GPUSHARE_CTL_ON_CUDA_USE="1",
+                   LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"), FAKE_GPUS="0000:1B:00.0")
+        w = subprocess.Popen([os.path.join(self.tmp, "rollback")], env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(w.wait)
+        self.addCleanup(w.kill)
+        sel = selectors.DefaultSelector()
+        sel.register(w.stdout, selectors.EVENT_READ)
+        line = w.stdout.readline().strip() if sel.select(30) else "<nothing in 30 s>"
+        sel.close()
+        self.assertEqual(line, "ready", line)
+        s = subprocess.run([self.tool, "--timeout-ms", "10000", "suspend", str(w.pid)], capture_output=True, text=True,
+                           timeout=120, env=dict(os.environ, LD_LIBRARY_PATH=self.tmp, FAKE_GPUS="0000:2B:00.0"))
+        out = s.stdout + s.stderr
+        self.assertIn("suspend failed; rolled back, the workload runs as before", out)
+        # A second cycle whose tool sees other GPUs (other UUIDs): the
+        # first cycle's bus ID, under a UUID not sent again, must not
+        # stand for the process's GPU.
+        w.stdin.write("arm\n")
+        w.stdin.flush()
+        self.assertEqual(w.stdout.readline().strip(), "armed")
+        s = subprocess.run([self.tool, "--timeout-ms", "10000", "suspend", str(w.pid)], capture_output=True, text=True,
+                           timeout=120, env=dict(os.environ, LD_LIBRARY_PATH=self.tmp, FAKE_GPUS="0000:3B:00.0",
+                                                 FAKE_UUID="7"))
+        out += s.stdout + s.stderr
+        self.assertIn("suspend failed; rolled back, the workload runs as before", s.stdout + s.stderr)
+        res, err = w.communicate("go\n", timeout=60)
+        told = [l.split("] ", 1)[1] for l in err.splitlines() if "PCI bus IDs now" in l]
+        self.assertEqual(told, ["the GPUs' PCI bus IDs now, by device ordinal (from nvsnap-gpu-suspend): 0000:2B:00.0",
+                                "the GPUs' PCI bus IDs now are not known for every device: no RDMA device is matched "
+                                "by position"], out + res + err)
 
     def test_tool_remap_with_an_incomplete_exchange_fails(self):
         # The GPU tool's own path (resume --fabric-map: fabmap, then

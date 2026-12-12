@@ -385,6 +385,7 @@ static __typeof__(cuDeviceGetCount) *fn_dev_count;
 static __typeof__(cuDeviceGet) *fn_dev_get;
 static CUresult (*fn_dev_uuid)(CUuuid *, CUdevice);
 static __typeof__(cuDeviceGetAttribute) *fn_dev_attr;
+static __typeof__(cuDeviceGetPCIBusId) *fn_dev_bus;
 
 static void uuid_str(const CUuuid *u, char out[41])
 {
@@ -417,6 +418,7 @@ static int visible_gpus(CUuuid *out, int max)
     fn_dev_count = dlsym(h, "cuDeviceGetCount");
     fn_dev_get = dlsym(h, "cuDeviceGet");
     fn_dev_attr = dlsym(h, "cuDeviceGetAttribute");
+    fn_dev_bus = dlsym(h, "cuDeviceGetPCIBusId");
     fn_dev_uuid = dlsym(h, "cuDeviceGetUuid_v2");
     if (!fn_dev_uuid) fn_dev_uuid = dlsym(h, "cuDeviceGetUuid");
     int n = 0;
@@ -939,17 +941,18 @@ static int fabric_exchange(const int *pids, int n, char *remap, size_t len);
 static int local_exchange(const int *pids, int n, char *remap, size_t len);
 static char local_dir[32];  /* local_exchange's directory, removed after "remap" */
 
-/* Tell every process the host NUMA node of each GPU it now has, by the
- * GPU's UUID and, with --gpu-map, by the UUID of the GPU it replaces:
- * inside a process restored onto other GPUs the driver still describes
- * the GPUs captured (see "numa" in gpushare.c). Best effort: a library
- * without "numa" (an older capture) answers "err unknown command" and
- * loads as before. */
+/* Tell every process the host NUMA node and the PCI bus ID of each GPU it
+ * now has, by the GPU's UUID and, with --gpu-map, by the UUID of the GPU
+ * it replaces: inside a process restored onto other GPUs the driver still
+ * describes the GPUs captured (see "numa" and "gpubus" in gpushare.c).
+ * Best effort: a library without them (an older capture) answers "err
+ * unknown command" and loads as before; without "gpubus" its RDMA devices
+ * are not matched by position. */
 static void send_numa(const int *pids, int n)
 {
     CUuuid now[MAX_GPUS], old[MAX_GPUS];
     int n_now = visible_gpus(now, MAX_GPUS), n_old = 0;
-    if (n_now <= 0 || !fn_dev_attr) return;
+    if (n_now <= 0) return;
 #if CUDA_VERSION >= 13000
     FILE *fp = gpu_map_file ? fopen(gpu_map_file, "r") : NULL;
     char line[128];
@@ -960,16 +963,22 @@ static void send_numa(const int *pids, int n)
     for (int i = 0; i < n_now; i++) {
         CUdevice d;
         int node = -1;
-        if (fn_dev_get(&d, i) != CUDA_SUCCESS ||
-            fn_dev_attr(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, d) != CUDA_SUCCESS || node < 0)
-            continue;
+        char bus[32] = "";
+        if (fn_dev_get(&d, i) != CUDA_SUCCESS) continue;
+        if (!fn_dev_attr || fn_dev_attr(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, d) != CUDA_SUCCESS) node = -1;
+        if (!fn_dev_bus || fn_dev_bus(bus, sizeof(bus), d) != CUDA_SUCCESS) bus[0] = 0;
         for (int k = 0; k < (i < n_old ? 2 : 1); k++) {
             const unsigned char *b = (const unsigned char *)(k ? old[i] : now[i]).bytes;
-            char cmd[64];
-            int o = snprintf(cmd, sizeof(cmd), "numa ");
-            for (int j = 0; j < 16; j++) o += snprintf(cmd + o, sizeof(cmd) - o, "%02x", b[j]);
-            snprintf(cmd + o, sizeof(cmd) - o, " %d", node);
-            for (int p = 0; p < n; p++) ctl(pids[p], cmd);
+            char hex[33], cmd[96];
+            for (int j = 0; j < 16; j++) snprintf(hex + 2 * j, 3, "%02x", b[j]);
+            for (int p = 0; node >= 0 && p < n; p++) {
+                snprintf(cmd, sizeof(cmd), "numa %s %d", hex, node);
+                ctl(pids[p], cmd);
+            }
+            for (int p = 0; bus[0] && p < n; p++) {
+                snprintf(cmd, sizeof(cmd), "gpubus %s %.31s", hex, bus);
+                ctl(pids[p], cmd);
+            }
         }
     }
 }

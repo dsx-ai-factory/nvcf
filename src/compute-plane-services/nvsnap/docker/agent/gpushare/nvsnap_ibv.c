@@ -202,7 +202,7 @@ struct vqp {
     int markers;     /* fence writes posted and not completed yet (omu, or the gate closed) */
     int fence_wait;  /* the current fence waits for this one's markers */
     int failed;      /* a completion failed: which receives finished is unknown */
-    int no_addr;     /* at RTR, but its GID or LID could not be read: the exchange cannot name it */
+    int no_addr;     /* its port (at INIT), or at RTR its GID or LID, could not be read: not restorable */
     int slot;
     int fresh;  /* re-created by a restore: 1 needs RTR and RTS, 2 RTS */
     /* The peer "connect" moved it to RTR with in this restore, kept at RTS
@@ -546,11 +546,46 @@ enum { ORDER_NONE, ORDER_PCI, ORDER_NAME, ORDER_MANY };
 static CUresult (*topo_count)(int *), (*topo_get)(CUdevice *, int), (*topo_bus)(char *, int, CUdevice);
 static void topo_syms(void)
 {
+    /* Once found, kept: libcuda is never unloaded from a CUDA process. */
+    if (__atomic_load_n(&topo_bus, __ATOMIC_ACQUIRE)) return;
     void *cu = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
     if (!cu) return;
     *(void **)&topo_count = dlsym(cu, "cuDeviceGetCount");
     *(void **)&topo_get = dlsym(cu, "cuDeviceGet");
-    *(void **)&topo_bus = dlsym(cu, "cuDeviceGetPCIBusId");
+    void *b = dlsym(cu, "cuDeviceGetPCIBusId");
+    if (topo_count && topo_get) __atomic_store_n((void **)&topo_bus, b, __ATOMIC_RELEASE);
+    dlclose(cu);  /* the NOLOAD reference only: libcuda stays */
+}
+
+/* The PCI bus ID of each CUDA device (by ordinal) now, as gpushare's
+ * "load" passes them from nvsnap-gpu-suspend (nvsnap_ibv_gpus): inside a
+ * process restored onto other GPUs the driver still reports the bus IDs of
+ * the GPUs captured, so only a process started fresh can tell them.
+ * n_gpu_bus: their count; 0 when none was passed, -1 when gpushare could
+ * not tell every device's (then no device may be matched by position).
+ * gpus_told: a "load" passed them (or none) at least once: the process may
+ * run on other GPUs than its driver reports from then on. Under omu. */
+static char gpu_bus[NVSNAP_IBV_MAX_GPUS][32];
+static int n_gpu_bus, gpus_told;
+
+EXPORT void nvsnap_ibv_gpus(int n, const char (*ids)[32])
+{
+    char l[400] = "";
+    size_t o = 0;
+    pthread_mutex_lock(&omu);
+    gpus_told = 1;
+    n_gpu_bus = n < 0 || n > NVSNAP_IBV_MAX_GPUS || (n && !ids) ? -1 : n;
+    for (int j = 0; j < n_gpu_bus; j++) {
+        memcpy(gpu_bus[j], ids[j], sizeof(gpu_bus[j]));
+        gpu_bus[j][sizeof(gpu_bus[j]) - 1] = 0;
+        if (!gpu_bus[j][0] || strchr(gpu_bus[j], '/') || gpu_bus[j][0] == '.') n_gpu_bus = -1;
+        if (o < sizeof(l)) o += (size_t)snprintf(l + o, sizeof(l) - o, "%s%s", j ? " " : "", gpu_bus[j]);
+    }
+    int k = n_gpu_bus;
+    pthread_mutex_unlock(&omu);
+    if (k > 0) logf_("the GPUs' PCI bus IDs now, by device ordinal (from nvsnap-gpu-suspend): %s", l);
+    else logf_("the GPUs' PCI bus IDs now are %s: no RDMA device is matched by position",
+               k ? "not known for every device" : "not known (nvsnap-gpu-suspend sent none)");
 }
 
 static int shared_depth(const char *a, const char *b)
@@ -566,16 +601,24 @@ static int shared_depth(const char *a, const char *b)
 }
 
 /* The sysfs paths of the process's CUDA devices, in ordinal order; their
- * count, or -1 when any cannot be read (no libcuda, no device, too many). */
-static int gpu_paths(char (*g)[PATH_MAX])
+ * count, or -1 when any cannot be read (no libcuda, no device, too many),
+ * -2 when no bus IDs were passed where they are needed. The bus IDs are
+ * the ones the last "load" passed (nvsnap_ibv_gpus): after a restore the
+ * driver's are the captured GPUs'. Only before any "load" (the first
+ * release) are the driver's the GPUs'. Under omu. */
+static int gpu_paths(char (*g)[PATH_MAX], int restoring)
 {
     int n = 0;
-    if (!topo_count || !topo_get || !topo_bus || topo_count(&n) != CUDA_SUCCESS || n < 1 || n > NVSNAP_IBV_MAX_GPUS)
+    if (n_gpu_bus < 0) return -1;
+    if (n_gpu_bus > 0) n = n_gpu_bus;
+    else if (restoring || gpus_told) return -2;
+    else if (!topo_count || !topo_get || !topo_bus || topo_count(&n) != CUDA_SUCCESS || n < 1 || n > NVSNAP_IBV_MAX_GPUS)
         return -1;
     for (int j = 0; j < n; j++) {
         CUdevice d;
         char id[32], p[sizeof(NVSNAP_IBV_PCI_DEVICES) + 40];
-        if (topo_get(&d, j) != CUDA_SUCCESS || topo_bus(id, sizeof(id), d) != CUDA_SUCCESS) return -1;
+        if (n_gpu_bus > 0) snprintf(id, sizeof(id), "%s", gpu_bus[j]);
+        else if (topo_get(&d, j) != CUDA_SUCCESS || topo_bus(id, sizeof(id), d) != CUDA_SUCCESS) return -1;
         for (char *c = id; *c; c++) *c = (char)tolower((unsigned char)*c);
         snprintf(p, sizeof(p), NVSNAP_IBV_PCI_DEVICES "/%s", id);
         if (!realpath(p, g[j])) return -1;
@@ -585,10 +628,10 @@ static int gpu_paths(char (*g)[PATH_MAX])
 
 /* *gpus: the CUDA device count the rel fields cover, -1 when the
  * topology could not be read (then no device may be matched by position). */
-static int dev_order(struct ibv_device **l, int nd, struct devname *o, int *basis, int *gpus)
+static int dev_order(struct ibv_device **l, int nd, struct devname *o, int *basis, int *gpus, int restoring)
 {
     static char g[NVSNAP_IBV_MAX_GPUS][PATH_MAX];
-    int n = 0, with = 0, ng = gpu_paths(g);
+    int n = 0, with = 0, ng = gpu_paths(g, restoring);
     /* More devices than fit: a truncated order is not the NICs' order. */
     if (nd > NVSNAP_IBV_MAX_DEVS) {
         *basis = ORDER_MANY, *gpus = -1;
@@ -869,6 +912,17 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
     int r = R.modify_qp(q->real, a, mask);
     if (!r && k >= 0) q->attr[k] = *a, q->mask[k] = mask;
     if (!r && (mask & IBV_QP_STATE)) q->v.state = a->qp_state;
+    if (!r && k == 0 && (mask & IBV_QP_PORT)) {
+        /* The port's link layer as the queue pair starts to use it: a
+         * restore by position checks every used port against it, also one
+         * NCCL never queried (a queue pair captured at INIT). One that
+         * cannot be read makes the queue pair refuse the capture. */
+        struct ibv_port_attr pa;
+        int e = port_read(q->pd->c, a->port_num, (struct _compat_ibv_port_attr *)&pa);
+        if (e) logf_("queue pair %u: its port %d could not be read (%s): this process cannot be checkpointed while it "
+                     "lives", q->v.qp_num, a->port_num, strerror(e));
+        __atomic_store_n(&q->no_addr, e != 0, __ATOMIC_SEQ_CST);
+    }
     if (!r && k >= 1) {  /* NCCL connected it itself (it was not connected at the capture): not for "connect" */
         pthread_mutex_lock(&omu);
         q->fresh = 0, q->rtr.set = 0;
@@ -1523,7 +1577,7 @@ static int untracked(char *reply, size_t n)
             return -1;
         }
         if (__atomic_load_n(&qps[i]->no_addr, __ATOMIC_SEQ_CST)) {
-            snprintf(reply, n, "err queue pair %u: its port address could not be read when it was connected",
+            snprintf(reply, n, "err queue pair %u: its port or port address could not be read when it was set up",
                      qps[i]->v.qp_num);
             return -1;
         }
@@ -1588,7 +1642,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     int bad = 0, nd = 0;
     struct ibv_device **l = R.get_device_list(&nd);
     cap_gpus = -1;
-    n_cap_devs = l ? dev_order(l, nd, cap_devs, &cap_basis, &cap_gpus) : 0;
+    n_cap_devs = l ? dev_order(l, nd, cap_devs, &cap_basis, &cap_gpus, 0) : 0;
     by_pos_kept = 0;
     if (l) R.free_device_list(l);
     for (int i = 0; i < n_qps; i++) if (R.destroy_qp(qps[i]->real)) bad++; else qps[i]->real = NULL;
@@ -1718,6 +1772,12 @@ static const char *reopen_name(struct vctx *c, const struct devname *now, int n_
                  "match it by position", c->cap, cap_basis != ORDER_PCI ? "the checkpoint's" : "this process's");
         return NULL;
     }
+    if (gpus == -2) {
+        snprintf(reply, n, "err RDMA device %s is not here, and this restore was not told the PCI bus IDs of this "
+                 "process's GPUs now (nvsnap-gpu-suspend sends them with \"load\"; the driver here still reports the "
+                 "captured GPUs'): cannot match it by position", c->cap);
+        return NULL;
+    }
     if (gpus < 0 || cap_gpus < 0) {
         snprintf(reply, n, "err RDMA device %s is not here, and the PCIe topology of %s GPUs and RDMA devices could "
                  "not be read: cannot match it by position", c->cap, cap_gpus < 0 ? "the checkpoint's" : "this process's");
@@ -1746,6 +1806,37 @@ static int port_used(struct vctx *c, uint8_t port)
 {
     for (int i = 0; i < n_qps; i++)
         if (qps[i]->pd->c == c && (qps[i]->mask[0] & IBV_QP_PORT) && qps[i]->attr[0].port_num == port) return 1;
+    return 0;
+}
+
+/* A device matched by position must look as the captured one did: the
+ * same port count, and each port a queue pair uses ACTIVE with the link
+ * layer recorded when it was first used (at the queue pair's INIT, or when
+ * NCCL queried it). Every used port has that record: the INIT reads it, or
+ * its queue pair refuses the capture (no_addr). 0 when it does. */
+static int pos_ports_bad(struct vctx *c, char *reply, size_t n)
+{
+    struct ibv_device_attr da;
+    if (c->cap_nports < 0 || R.query_device(c->real, &da) || da.phys_port_cnt != c->cap_nports) {
+        snprintf(reply, n, "err RDMA device %s in place of %s: not the same port count (%d at the release): cannot "
+                 "match it by position", c->cur, c->cap, c->cap_nports);
+        return -1;
+    }
+    for (int k = 0; k < c->n_ports; k++) {
+        struct ibv_port_attr pa;
+        struct vport *pt = &c->ports[k];
+        if (!port_used(c, pt->port)) continue;
+        int qe = R.query_port(c->real, pt->port, (struct _compat_ibv_port_attr *)&pa);
+        if (qe) {
+            snprintf(reply, n, "err %s port %d: query_port: %s", c->cur, pt->port, strerror(qe > 0 ? qe : errno));
+            return -1;
+        }
+        if (pa.state != IBV_PORT_ACTIVE || pa.link_layer != pt->link_layer) {
+            snprintf(reply, n, "err RDMA device %s port %d in place of %s: %s: cannot match it by position", c->cur,
+                     pt->port, c->cap, pa.state != IBV_PORT_ACTIVE ? "not ACTIVE" : "another link layer");
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -1810,7 +1901,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
      * neither chooses the mapping nor is checked against it. */
     for (int i = 0; i < n_ctxs; i++) by_pos |= ctxs[i]->cap[0] && !(l && find_dev(l, nd, ctxs[i]->cap));
     by_pos |= by_pos_kept;  /* set once a device was opened by position (below) */
-    if (by_pos && l) n_now = dev_order(l, nd, now, &basis, &gpus);
+    if (by_pos && l) n_now = dev_order(l, nd, now, &basis, &gpus, 1);
     /* A device an earlier attempt opened must still be the one at its
      * position: the devices changed between the attempts otherwise. */
     for (int i = 0; i < n_ctxs && by_pos && !bad; i++) {
@@ -1822,6 +1913,8 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             snprintf(reply, n, "err RDMA device %s was opened on %s by an earlier attempt of this restore, and %s is at "
                      "its position now: the devices changed between attempts", c->cap, c->cur, name);
             bad = 1;
+        } else if (pos_ports_bad(c, reply, n)) {
+            bad = 1;  /* opened by name, by an attempt that did not match by position */
         }
     }
     for (int i = 0; i < n_ctxs && !bad; i++) {
@@ -1839,28 +1932,14 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
             logf_("RDMA device %s is not here: %s, at the same position among this process's devices, in its place", c->cap, name);
         __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
         /* Ports, before the GIDs. A port that cannot be queried fails the
-         * restore: its old LID must never be published as its new one. A
-         * device matched by position must look as the captured one did:
-         * the same port count, and each port a queue pair uses ACTIVE with
-         * the link layer NCCL read. */
-        struct ibv_device_attr da;
-        if (by_pos && (c->cap_nports < 0 || R.query_device(c->real, &da) || da.phys_port_cnt != c->cap_nports)) {
-            snprintf(reply, n, "err RDMA device %s in place of %s: not the same port count (%d at the release): cannot "
-                     "match it by position", c->cur, c->cap, c->cap_nports);
-            bad = 1;
-        }
+         * restore: its old LID must never be published as its new one. */
+        if (by_pos && pos_ports_bad(c, reply, n)) bad = 1;
         for (int k = 0; k < c->n_ports && !bad; k++) {
             struct ibv_port_attr pa;
             struct vport *pt = &c->ports[k];
             int qe = R.query_port(c->real, pt->port, (struct _compat_ibv_port_attr *)&pa);
             if (qe) {
                 snprintf(reply, n, "err %s port %d: query_port: %s", c->cur, pt->port, strerror(qe > 0 ? qe : errno));
-                bad = 1;
-            } else if (by_pos && port_used(c, pt->port) &&
-                       (!pt->queried || pa.state != IBV_PORT_ACTIVE || pa.link_layer != pt->link_layer)) {
-                snprintf(reply, n, "err RDMA device %s port %d in place of %s: %s: cannot match it by position", c->cur,
-                         pt->port, c->cap, !pt->queried ? "its link layer was never read" :
-                         pa.state != IBV_PORT_ACTIVE ? "not ACTIVE" : "another link layer");
                 bad = 1;
             } else {
                 pt->cur_lid = pa.lid;

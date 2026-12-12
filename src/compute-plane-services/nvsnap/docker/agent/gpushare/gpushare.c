@@ -928,6 +928,37 @@ static void do_numa(char *reply, size_t n, const char *arg)
     pthread_mutex_unlock(&mu);
 }
 
+/* PCI bus ID by GPU UUID, from nvsnap-gpu-suspend ("gpubus"), for the
+ * same reason as the NUMA node: libnvsnap_ibv matches RDMA devices by
+ * their PCIe place relative to the GPUs (see ibv_gpus). */
+struct gbus { CUuuid u; char bus[32]; };
+static struct gbus gbuses[4 * MAX_DEV];
+static int n_gbuses;
+
+/* "gpubus <uuid hex> <PCI bus id>". */
+static void do_gpubus(char *reply, size_t n, const char *arg)
+{
+    struct gbus g;
+    const char *b = arg + 2 * sizeof(g.u.bytes);
+    if (strlen(arg) < 2 * sizeof(g.u.bytes) + 2 || hex_decode(arg, (unsigned char *)g.u.bytes, sizeof(g.u.bytes)) ||
+        *b != ' ' || !b[1] || strlen(b + 1) >= sizeof(g.bus) || strspn(b + 1, "0123456789abcdefABCDEF:.") != strlen(b + 1)) {
+        snprintf(reply, n, "err usage: gpubus <uuid hex> <PCI bus id>");
+        return;
+    }
+    snprintf(g.bus, sizeof(g.bus), "%s", b + 1);
+    if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
+    int i = 0;
+    while (i < n_gbuses && memcmp(gbuses[i].u.bytes, g.u.bytes, sizeof(g.u.bytes))) i++;
+    if (i == n_gbuses && n_gbuses == (int)(sizeof(gbuses) / sizeof(gbuses[0]))) {
+        snprintf(reply, n, "err gpubus: table full");
+    } else {
+        gbuses[i] = g;
+        if (i == n_gbuses) n_gbuses++;
+        snprintf(reply, n, "ok");
+    }
+    pthread_mutex_unlock(&mu);
+}
+
 /* The host NUMA node of GPU ordinal dev, or -1 when unknown. */
 static int dev_numa(int dev)
 {
@@ -1394,6 +1425,7 @@ static struct {
     int (*connect)(const char *, char *, size_t), (*count)(void), (*fds)(int *, int);
     void (*open)(void);
     int (*doomed)(void), (*doom_if_fenced)(void);
+    void (*gpus)(int, const char (*)[32]);
 } ibv;
 
 /* NCCL's RDMA devices open through libnvsnap_ibv (0: none, or not loaded). */
@@ -1408,6 +1440,29 @@ static void ibv_unfence(void)
     if (ibv_doomed_here) return;
     ibv_fenced_here = 0;
     if (ibv_devices() > 0) ibv.open();
+}
+
+/* Pass libnvsnap_ibv each device's PCI bus ID now, by ordinal, from
+ * "gpubus" (by the UUID the driver reports, the captured GPU's after a
+ * restore onto other GPUs): none when the tool sent none, -1 when any
+ * device has none (an incomplete list must not stand for the GPUs). */
+static void ibv_gpus(void)
+{
+    static char ids[MAX_DEV][32];
+    int nd = 0;
+    if (!ibv.gpus) return;
+    if (!n_gbuses) { ibv.gpus(0, NULL); return; }
+    if (CU(cuDeviceGetCount, &nd) != CUDA_SUCCESS || nd < 1 || nd > MAX_DEV) { ibv.gpus(-1, NULL); return; }
+    for (int j = 0; j < nd; j++) {
+        CUdevice d;
+        CUuuid u;
+        int i = 0;
+        if (CU(cuDeviceGet, &d, j) != CUDA_SUCCESS || CU(cuDeviceGetUuid, &u, d) != CUDA_SUCCESS) { ibv.gpus(-1, NULL); return; }
+        while (i < n_gbuses && memcmp(gbuses[i].u.bytes, u.bytes, sizeof(u.bytes))) i++;
+        if (i == n_gbuses) { ibv.gpus(-1, NULL); return; }
+        snprintf(ids[j], sizeof(ids[j]), "%s", gbuses[i].bus);
+    }
+    ibv.gpus(nd, (const char (*)[32])ids);
 }
 
 static int ibv_devices(void)
@@ -1428,6 +1483,9 @@ static int ibv_devices(void)
          * come after the fence (an older library reopens NCCL's calls). */
         *(void **)&ibv.doomed = real_dlsym()(h, "nvsnap_ibv_doomed");
         *(void **)&ibv.doom_if_fenced = real_dlsym()(h, "nvsnap_ibv_doom_if_fenced");
+        /* Optional: without it, the library reads the GPUs' bus IDs from
+         * the driver (and an older one matches by position with them). */
+        *(void **)&ibv.gpus = real_dlsym()(h, "nvsnap_ibv_gpus");
         *(void **)&ibv.count = real_dlsym()(h, "nvsnap_ibv_count");
         if (!ibv.count) return 0;
     }
@@ -1792,6 +1850,10 @@ static void do_release(char *reply, size_t n, const char *args)
         pthread_mutex_unlock(&mu);
         return;
     }
+    /* The GPUs' bus IDs are sent again before every "load" (the tool's
+     * remap_all): one from an earlier cycle may name a GPU this process
+     * left since, under a UUID the tool no longer sends. */
+    n_gbuses = 0;
     /* A GIN or RMA plugin context or DEVX object: none is made while the
      * process is quiesced, and one under way refused the "quiesce"; checked
      * again before anything goes. */
@@ -2105,6 +2167,7 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
             if (!memcmp(fexps[j].fh.data, old.data, sizeof(old.data))) fexps[j].fh = nf;
     }
     char rq[512] = "";
+    if (r == CUDA_SUCCESS && ibv_devices() > 0) ibv_gpus();
     if (r == CUDA_SUCCESS && ibv_devices() > 0 && ibv.restore(rq, sizeof(rq)) < 0) {
         snprintf(reply, n, "%s", rq);  /* GPU memory is back: NCCL's registrations of it now */
         r = CUDA_ERROR_UNKNOWN;
@@ -3136,6 +3199,7 @@ static void serve(int s)
     else if (!strcmp(buf, "release")) { do_release(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "release ", 8)) { do_release(rep, sizeof(rep), buf + 8); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "numa ", 5)) { do_numa(rep, sizeof(rep), buf + 5); msg_send(s, rep, -1); }
+    else if (!strncmp(buf, "gpubus ", 7)) { do_gpubus(rep, sizeof(rep), buf + 7); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "load")) { do_load(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
     else if (!strncmp(buf, "load ", 5)) { do_load(rep, sizeof(rep), buf + 5); msg_send(s, rep, -1); }
     else if (!strcmp(buf, "remap")) { do_remap(rep, sizeof(rep), NULL); msg_send(s, rep, -1); }
