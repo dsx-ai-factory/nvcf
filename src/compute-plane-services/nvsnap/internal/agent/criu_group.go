@@ -2990,7 +2990,7 @@ func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader 
 	k := groupAttemptKey(leader)
 	held := false
 	var lerr error
-	var live map[string]bool // listed once, only for a full record
+	var live map[string]bool // listed on each record read, only for a full record
 	listLive := func() (map[string]bool, error) {
 		if live != nil {
 			return live, nil
@@ -3000,7 +3000,9 @@ func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader 
 		return live, err
 	}
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
-		held, lerr = false, nil
+		// A retry after a conflict reads the record anew: its entries'
+		// pods are listed anew too, after that read.
+		held, lerr, live = false, nil, nil
 		if v, ok := d[k]; ok {
 			ns, driver, _ := parseAttempt(v)
 			if driver == leader.UID {

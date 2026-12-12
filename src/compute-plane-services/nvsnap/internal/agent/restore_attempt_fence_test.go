@@ -594,3 +594,43 @@ func TestBeginAttempt_FullRecordKeepsLiveFences(t *testing.T) {
 		})
 	}
 }
+
+// A full record's room is judged on each read: a restore whose pod and
+// entry appear between beginAttempt's first read and its retry after a
+// conflict keeps its entry.
+func TestBeginAttempt_FullRecordRetryRelistsPods(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	fill := map[string]string{}
+	for i := 0; i < groupAttemptsMax; i++ {
+		fill[groupAttemptPrefix+strconv.Itoa(i)] = "fn/gone-" + strconv.Itoa(i) + "@2026-01-01T00:00:00Z"
+	}
+	setRecord(t, kc, fill)
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	fired := false
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if fired || a.(k8stesting.UpdateAction).GetObject().(metav1.Object).GetName() != criuGroupConfigMapName("k1") {
+			return false, nil, nil
+		}
+		fired = true
+		x := leader.DeepCopy()
+		x.Name, x.UID, x.ResourceVersion, x.OwnerReferences = "late-0", "late-uid", "", nil
+		_ = kc.Tracker().Add(x)
+		o, _ := kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
+		cm := o.(*corev1.ConfigMap).DeepCopy()
+		cm.Data[groupAttemptPrefix+"late"] = "fn/late-uid@2026-12-12T00:00:00Z"
+		_ = kc.Tracker().Update(gvr, cm, "nvsnap-system")
+		return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), criuGroupConfigMapName("k1"), errors.New("the object has been modified"))
+	})
+	ok, err := c.beginAttempt(ctx, "k1", leader)
+	if !fired {
+		t.Fatal("the record was never written")
+	}
+	d := groupData(t, kc)
+	if d[groupAttemptPrefix+"late"] == "" {
+		t.Error("the entry of a restore whose pod appeared after the first list was dropped")
+	}
+	if err != nil || !ok {
+		t.Errorf("beginAttempt = %v, %v; want registered", ok, err)
+	}
+}
