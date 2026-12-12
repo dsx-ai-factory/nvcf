@@ -430,14 +430,19 @@ is a group record: a ConfigMap naming every member's checkpoint
    its address (`10-0-0-5.<service>.<namespace>.svc…`), names another
    namespace than the placeholder's. A restore into another namespace
    never publishes a host that resolves differently there than at capture
-   (`namespaceLocalHost`): a namespace-local name (one or two labels, not
-   `localhost`: a Service name, `<name>.<namespace>`,
-   `<hostname>.<subdomain>`), with or without a port, moves only when it
-   is one of the pod's own names. Any other is refused, and the instance
-   falls back. This covers a peer field's host in any form (portless
-   included), any URL's host, and a whole value that is `name:port`. A
-   name with three labels or more, or a trailing dot, resolves alike in
-   every namespace and passes; a same-namespace restore is unaffected. A
+   (`namespaceLocalHost`). A pod's resolver searches its own namespace
+   first, so a namespace-local name is one label (a Service; `localhost`
+   and kubelet's other `/etc/hosts` names aside) or two whose second is the
+   pod's subdomain (a pod of its own headless Service). Such a name, with
+   or without a port, moves only when it is one of the pod's own names.
+   Any other is refused, and the instance falls back. This covers a peer
+   field's host in any form (portless included), any URL's host, and a
+   whole value that is `name:port` outside a name field (a model name such
+   as `llama3:70` is a name). `<service>.<another namespace>`, a public
+   name, a name of three labels or more, and one with a trailing dot
+   resolve alike in every namespace and pass; `<service>.<the capture
+   namespace>` is refused at capture. A same-namespace restore is
+   unaffected. A
    model name equal to the pod's hostname is a name field's and stays. A loopback address (`127.0.0.0/8`, `::1`) passes as it
    is. A registration that would still name a captured address, any other
    address, or another host where a peer connects is not written, and the

@@ -841,6 +841,8 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h // where a peer connects, name:anything is a host
 		}
+	case at.role() == roleName:
+		// A name's whole value is a name (llama3:70), never name:port.
 	default:
 		// Outside a peer field, beyond a URL, only a whole value that is
 		// name:port is a host: a dotted name (qwen.v1) is a name.
@@ -848,24 +850,28 @@ func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 			host = h
 		}
 	}
-	if !namespaceLocal(host) || own.ownName(host) {
+	if !namespaceLocal(host, place) || own.ownName(host) {
 		return ""
 	}
 	return host
 }
 
-// namespaceLocal reports whether host is a DNS name a pod resolves through
-// its own namespace (its resolver searches <namespace>.svc.<domain>
-// first): one label (a Service), or two (<name>.<namespace>,
-// <hostname>.<subdomain>), not localhost. A name with a trailing dot or
-// three labels or more (<name>.<namespace>.svc, a public name) resolves
-// alike in every namespace.
-func namespaceLocal(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return false
-	}
+// namespaceLocal reports whether host is a DNS name that place's pod
+// resolved through its own namespace, so that another namespace resolves
+// it differently. Its resolver searches <namespace>.svc.<domain> first,
+// so that is:
+//   - one label: a Service of the namespace. localhost and the other
+//     names kubelet writes into every pod's /etc/hosts are exempt.
+//   - two labels whose second is place's subdomain: a pod of its own
+//     headless Service (<hostname>.<subdomain>).
+//
+// Any other two-label name (<service>.<another namespace>, a public
+// name), a name of three labels or more, and one with a trailing dot
+// resolve the same in every namespace. <service>.<place's namespace> is
+// refused at capture already (placeName).
+func namespaceLocal(host string, place podIdentity) bool {
 	labels := strings.Split(host, ".")
-	if len(labels) > 2 {
+	if len(labels) > 2 || etcHostsNames[strings.ToLower(host)] {
 		return false
 	}
 	for _, l := range labels {
@@ -873,7 +879,17 @@ func namespaceLocal(host string) bool {
 			return false // empty (a trailing dot), all digits, or no DNS label
 		}
 	}
+	if len(labels) == 2 {
+		return strings.EqualFold(labels[1], place.Subdomain)
+	}
 	return true
+}
+
+// etcHostsNames are the names kubelet writes into every pod's /etc/hosts
+// besides the pod's own: they resolve alike in every namespace.
+var etcHostsNames = map[string]bool{
+	"localhost": true, "ip6-localhost": true, "ip6-loopback": true, "ip6-localnet": true,
+	"ip6-mcastprefix": true, "ip6-allnodes": true, "ip6-allrouters": true,
 }
 
 // dnsLabelChars are the characters of a DNS label.
