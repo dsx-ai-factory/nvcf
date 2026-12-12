@@ -860,6 +860,15 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 	ownIPs := parseAddrs(own.IPs)
 	crossNamespace := !strings.EqualFold(own.Namespace, place.Namespace)
 	other := ""
+	if crossNamespace {
+		// A map key is never moved: one that names a host that resolves
+		// through the captured namespace is refused like a value.
+		walkKeys(v, func(k string) {
+			if other == "" {
+				other = namespaceLocalAnywhere(k, own, place)
+			}
+		})
+	}
 	walkStrings(v, regField{}, func(s string, at regField) string {
 		if other != "" {
 			return s
@@ -987,6 +996,11 @@ func localName(host string, own, place podIdentity) string {
 // outside a host's place a lone word is not a host.
 func namespaceLocalAnywhere(s string, own, place podIdentity) string {
 	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) }) {
+		if b := bracketedNonAddress(part); b != "" {
+			// [name]: Go's resolver dials the name inside; only an IPv6
+			// literal is an address there. Refused (fail closed).
+			return b
+		}
 		host, clean := partHost(part)
 		if clean {
 			if strings.Contains(host, ".") {
@@ -1007,6 +1021,29 @@ func namespaceLocalAnywhere(s string, own, place podIdentity) string {
 		}
 	}
 	return ""
+}
+
+// bracketedNonAddress is the first text inside a pair of brackets of
+// part that is not an IPv6 literal (a zone allowed) but could be a host
+// name (DNS label characters, at least one letter), "" when there is
+// none: [etcd-0.etcd]:2379 is dialed by Go's resolver as that name.
+func bracketedNonAddress(part string) string {
+	for rest := part; ; {
+		i := strings.IndexByte(rest, '[')
+		if i < 0 {
+			return ""
+		}
+		j := strings.IndexByte(rest[i:], ']')
+		if j < 0 {
+			return ""
+		}
+		in := rest[i+1 : i+j]
+		rest = rest[i+j+1:]
+		// An address (IPv6, zone or not, or IPv4) has a ':' or no letter.
+		if in != "" && strings.Trim(in, dnsLabelChars+"._") == "" && strings.ContainsFunc(in, unicode.IsLetter) {
+			return in
+		}
+	}
 }
 
 // partHost takes a URL's structure off part (scheme://, user@, /path,
@@ -2029,6 +2066,21 @@ func walkStrings(v any, at regField, f func(s string, at regField) string) any {
 		return f
 	default:
 		return v
+	}
+}
+
+// walkKeys calls f on every map key of v, at any depth.
+func walkKeys(v any, f func(k string)) {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, e := range t {
+			f(k)
+			walkKeys(e, f)
+		}
+	case []any:
+		for _, e := range t {
+			walkKeys(e, f)
+		}
 	}
 }
 

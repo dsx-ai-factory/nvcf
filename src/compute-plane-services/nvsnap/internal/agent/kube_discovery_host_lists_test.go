@@ -74,6 +74,7 @@ func TestCrossNamespaceListsOfOtherNamesPass(t *testing.T) {
 		"another namespace's":  "nats.other:4222 nats.other:4223",
 		"flags":                "--endpoints=api.example.com:443",
 		"a Dynamo path":        "dyn://dynamo.backend.generate",
+		"an index":             "items[0]",
 	} {
 		t.Run(name, func(t *testing.T) {
 			rec := captureWithEtcd(t, func(s map[string]any) { s["data"].(map[string]any)["mirrors"] = v })
@@ -99,5 +100,24 @@ func TestNamespaceLocalAnywhereFailsClosedWithoutServices(t *testing.T) {
 	place.Subdomain = "grp" // a pod of the subdomain, its Service listed or not
 	if h := namespaceLocalAnywhere("--peer=w-1.grp:1", own, place); h != "w-1.grp" {
 		t.Errorf("a name of the subdomain in an unclean value gave %q, want w-1.grp", h)
+	}
+}
+
+// Bracketed text is a host unless it is an address; an index or an
+// empty pair is not a name.
+func TestBracketedNonAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"[etcd-0.etcd]:2379": "etcd-0.etcd",
+		"[fd00::1]:8000":     "",
+		"[fe80::1%eth0]:80":  "",
+		"[10.0.0.1]:80":      "",
+		"items[0]":           "",
+		"[]":                 "",
+		"[a":                 "",
+		"[fd00::1]/[web-0]":  "web-0",
+	} {
+		if got := bracketedNonAddress(in); got != want {
+			t.Errorf("bracketedNonAddress(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
