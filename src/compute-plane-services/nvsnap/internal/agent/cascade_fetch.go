@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // fetchSource is the metrics label of a cascade tier.
@@ -157,7 +159,37 @@ var peerHTTPClient = &http.Client{
 //
 // Idempotent: same-node check first means a no-op if the dump is
 // already local (e.g., this is the capture node itself).
-func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr error) {
+//
+// A cachedir capture (criu_fallback.go) is not fetched into its directory:
+// a writer on this node may own it. It is fetched into a staging
+// directory of its own and moved in under the capture's directory lock
+// (cachedir_fetch.go).
+func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) error {
+	if err := validPathSegment("checkpoint id", checkpointID); err != nil {
+		return err
+	}
+	if strings.HasPrefix(checkpointID, webhook.FallbackCapturePrefix) {
+		return a.ensureCachedirLocal(ctx, checkpointID)
+	}
+	// One fetch per checkpoint: the others wait for it and find it local.
+	defer lockLocalFetch(checkpointID)()
+	return a.ensureLocalIn(ctx, a.config.CheckpointDir, checkpointID, true)
+}
+
+// ensureLocalIn is EnsureLocal into root/<checkpointID>, with the fetch
+// marker under root; the caller holds lockLocalFetch(checkpointID).
+// inPlace is a fetch into the agent's checkpoint directory itself: only
+// it may use the rails tier, whose job writes there, and register this
+// node in the catalog as a source. A staged fetch registers once its
+// caller has published the capture (cachedir_fetch.go).
+func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, inPlace bool) (retErr error) {
+	rails := inPlace
+	registerAsPeer := func(ctx context.Context, id string) error {
+		if !inPlace {
+			return nil
+		}
+		return a.registerAsPeer(ctx, id)
+	}
 	ctx, span := tracing.Tracer().Start(ctx, "cascade.ensure_local")
 	defer span.End()
 	// Where the bytes came from, for the fetch metrics; "" until a tier
@@ -176,21 +208,26 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 		return err
 	}
 
-	localDir := filepath.Join(a.config.CheckpointDir, checkpointID)
-	// One fetch per checkpoint: the others wait for it and find it local.
-	defer lockLocalFetch(checkpointID)()
+	// A cachedir capture is never fetched into the agent's checkpoint
+	// directory: its writer owns it there (cachedir_fetch.go).
+	if root == a.config.CheckpointDir && strings.HasPrefix(checkpointID, webhook.FallbackCapturePrefix) {
+		err := fmt.Errorf("cachedir capture %s is fetched through its staging directory only", checkpointID)
+		span.SetStatus(codes.Error, err.Error())
+		return err
+	}
+	localDir := filepath.Join(root, checkpointID)
 	// Nor while a cancelled rails fetch of it may still write there.
-	if a.railsFetchStillRunning(ctx, checkpointID) {
+	if rails && a.railsFetchStillRunning(ctx, checkpointID) {
 		return fmt.Errorf("checkpoint %s: %w", checkpointID, errRailsFetchRunning)
 	}
 
 	// Tier 1: same-node short-circuit: the capture node, or a finished
 	// earlier fetch.
-	if localCheckpointComplete(a.config.CheckpointDir, checkpointID) {
+	if localCheckpointComplete(root, checkpointID) {
 		setTier("L1-local")
 		a.log.WithField("checkpoint_id", checkpointID).Info("EnsureLocal: same-node hit, skipping cascade")
 		// Still register as peer in case we somehow weren't tracked.
-		_ = a.registerAsPeer(ctx, checkpointID)
+		_ = registerAsPeer(ctx, checkpointID)
 		return nil
 	}
 	// From here on the checkpoint is fetched: its source and time are kept.
@@ -204,7 +241,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 	// the shared mount and skips the network cascade entirely. Probed
 	// before catalog lookup so DFS-equipped clusters don't even hit
 	// nvsnap-server for already-published checkpoints.
-	if err := beginLocalFetch(a.config.CheckpointDir, checkpointID); err != nil {
+	if err := beginLocalFetch(root, checkpointID); err != nil {
 		return fmt.Errorf("prepare %s for the fetch: %w", localDir, err)
 	}
 	fetched := false
@@ -215,7 +252,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 		if stillWriting {
 			return
 		}
-		switch err := endLocalFetch(a.config.CheckpointDir, checkpointID, fetched); {
+		switch err := endLocalFetch(root, checkpointID, fetched); {
 		case errors.Is(err, errSourceSpanKept):
 			a.log.WithError(err).WithField("checkpoint_id", checkpointID).Warn("EnsureLocal: fetched, but this node budgets its restore with the source node's span and records no learned span")
 		case err != nil:
@@ -228,9 +265,11 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 	var sources *catalogSources
 	// small: the rails tier found the checkpoint under its minimum. The
 	// HTTP peers then come before the L2 volume: they move it in about a
-	// second, where a volume takes its attach and mount first.
-	small := false
-	if a.railsEnabled() && a.config.CatalogURL != "" {
+	// second, where a volume takes its attach and mount first. A staged
+	// fetch (a cachedir capture: compile caches) skips the rails and is
+	// small from the start.
+	small := !inPlace
+	if rails && a.railsEnabled() && a.config.CatalogURL != "" {
 		railsStart := time.Now()
 		var err error
 		if sources, err = a.fetchCheckpointSources(ctx, checkpointID); err != nil {
@@ -240,7 +279,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 			setTier("rails")
 			a.log.WithFields(map[string]interface{}{"checkpoint_id": checkpointID, "elapsed": time.Since(railsStart).String()}).
 				Info("EnsureLocal: fetched over the rails")
-			if err := a.registerAsPeer(ctx, checkpointID); err != nil {
+			if err := registerAsPeer(ctx, checkpointID); err != nil {
 				a.log.WithError(err).Warn("peer-add to catalog failed (non-fatal)")
 			}
 			return nil
@@ -260,7 +299,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 		}
 	}
 	if small {
-		err := a.fetchFromPeers(ctx, checkpointID, localDir, sources)
+		err := a.fetchFromPeers(ctx, checkpointID, localDir, sources, inPlace)
 		if err == nil {
 			fetched = true
 			setTier("L2-peer")
@@ -289,7 +328,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 				"elapsed":       time.Since(fsStart).String(),
 			}).Info("EnsureLocal: FSStore copy complete")
 			fetched = true
-			if err := a.registerAsPeer(ctx, checkpointID); err != nil {
+			if err := registerAsPeer(ctx, checkpointID); err != nil {
 				a.log.WithError(err).Warn("peer-add to catalog failed (non-fatal)")
 			}
 			return nil
@@ -305,7 +344,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 		setTier("L2-volume")
 		a.log.WithFields(map[string]interface{}{"checkpoint_id": checkpointID, "elapsed": time.Since(l2Start).String()}).
 			Info("EnsureLocal: fetched from the L2 volume")
-		if err := a.registerAsPeer(ctx, checkpointID); err != nil {
+		if err := registerAsPeer(ctx, checkpointID); err != nil {
 			a.log.WithError(err).Warn("peer-add to catalog failed (non-fatal)")
 		}
 		return nil
@@ -327,7 +366,7 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 		span.SetStatus(codes.Error, "all tiers failed")
 		return err
 	}
-	if err := a.fetchFromPeers(ctx, checkpointID, localDir, sources); err != nil {
+	if err := a.fetchFromPeers(ctx, checkpointID, localDir, sources, inPlace); err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "all tiers failed")
 		return err
@@ -339,8 +378,8 @@ func (a *Agent) EnsureLocal(ctx context.Context, checkpointID string) (retErr er
 
 // fetchFromPeers copies checkpointID into localDir from the agents that
 // hold it (sources, from the catalog), and registers this node as a source
-// once it has it.
-func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir string, sources *catalogSources) error {
+// once it has it (register; a staged fetch's caller registers instead).
+func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir string, sources *catalogSources, register bool) error {
 	if sources == nil {
 		var err error
 		if sources, err = a.fetchCheckpointSources(ctx, checkpointID); err != nil {
@@ -420,6 +459,9 @@ func (a *Agent) fetchFromPeers(ctx context.Context, checkpointID, localDir strin
 		peerSpan.End()
 		log.WithField("elapsed", time.Since(start).String()).Info("EnsureLocal: peer fetch complete")
 		// Register self as a new peer so future fanouts can use us.
+		if !register {
+			return nil
+		}
 		if regErr := a.registerAsPeer(ctx, checkpointID); regErr != nil {
 			a.log.WithError(regErr).Warn("peer-add to catalog failed (non-fatal — restore proceeds)")
 		}

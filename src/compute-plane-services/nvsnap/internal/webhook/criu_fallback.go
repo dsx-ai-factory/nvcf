@@ -149,10 +149,14 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	}
 	patches = append(patches, mp.annotation(FallbackCaptureAnnotation, fb.Capture)...)
 	orCreate := corev1.HostPathDirectoryOrCreate
+	// Names no volume of the pod has: a second volume of one name makes
+	// the pod invalid.
+	captureVol := freeVolumeName(pod, fallbackCaptureVolume)
+	readyVol := freeVolumeName(pod, fallbackReadyVolume, captureVol)
 	vols := []corev1.Volume{
-		{Name: fallbackCaptureVolume, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+		{Name: captureVol, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
 			Path: path.Join(root, fb.Capture), Type: &orCreate}}},
-		{Name: fallbackReadyVolume, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
+		{Name: readyVol, VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{
 			Path: path.Join(root, FallbackReadySubdir, fb.Capture), Type: &orCreate}}},
 	}
 	for i := range vols {
@@ -161,10 +165,10 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	// Root reads the capture whatever owners the fetch left; the copy is
 	// the pod's scratch and is opened to the engine's user: readable by
 	// all, files writable only by their owner (openToAll).
-	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: fallbackCaptureVolume, Path: fallbackCaptureMount}, FallbackCaptureTree,
+	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: captureVol, Path: fallbackCaptureMount}, FallbackCaptureTree,
 		volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, "", "fallback cache "+fb.Capture, rootPosture, false)
 	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, FallbackReadyFile),
 		"--deadline", strconv.Itoa(fallbackSeedDeadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile))
-	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: fallbackReadyVolume, MountPath: fallbackReadyMount, ReadOnly: true})
+	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: readyVol, MountPath: fallbackReadyMount, ReadOnly: true})
 	return m.withHelperVolume(pod, appendInits(pod, patches, seed))
 }

@@ -917,7 +917,9 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	}
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
-	man, err := c.a.writeCachedirCapture(src, id, func() error {
+	// Written and marked ready as one actor (cachedir_fetch.go): a fetch
+	// of the same capture on this node never changes it meanwhile.
+	man, err := c.a.captureCachedir(src, id, func() error {
 		if denied, derr := c.a.cachedirDenials(ctx, pod); derr != nil {
 			return derr
 		} else if len(denied) > 0 {
@@ -925,9 +927,6 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		}
 		return nil
 	})
-	if err == nil {
-		err = c.a.markCachedirReady(id)
-	}
 	if err != nil {
 		c.observeCachedirCapture(ctx, pod, 0, err, time.Since(start), log)
 		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, false); endErr != nil {
@@ -992,7 +991,21 @@ func treeSignature(root string) (string, error) {
 // than one link (it may be a credential anywhere in the volume). safe is
 // asked again once the copy is done; an error from it, or a tree that
 // changed while it was copied, keeps nothing; nil asks nothing more.
+// It holds the capture's directory lock (cachedir_fetch.go) and marks
+// nothing ready: captureCachedir does both.
 func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
+	defer lockCachedirDir(id)()
+	return a.writeCachedirCaptureLocked(src, id, safe)
+}
+
+// writeCachedirCaptureLocked is writeCachedirCapture under the capture's
+// directory lock, which the caller holds.
+func (a *Agent) writeCachedirCaptureLocked(src, id string, safe func() error) (cachedirManifest, error) {
+	// The capture it replaces goes, its ready marker first: a marker that
+	// stays keeps the capture it names, and nothing is captured.
+	if err := a.withdrawCachedirReady(id); err != nil {
+		return cachedirManifest{}, fmt.Errorf("withdraw the ready marker: %w", err)
+	}
 	man, err := a.copyCachedirCapture(src, id, safe)
 	if err != nil {
 		// Nothing of a refused or failed capture stays on the node.
@@ -1003,8 +1016,9 @@ func (a *Agent) writeCachedirCapture(src, id string, safe func() error) (cachedi
 	return man, err
 }
 
-// copyCachedirCapture is writeCachedirCapture but for the removal of what
-// it copied when it fails.
+// copyCachedirCapture is writeCachedirCapture but for the withdrawal of
+// the ready marker before it and the removal of what it copied when it
+// fails.
 func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedirManifest, error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	tree := filepath.Join(dir, webhook.FallbackCaptureTree)
@@ -1021,7 +1035,7 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 	// was judged safe before it is what is copied.
 	before, err := treeState(src)
 	if err != nil {
-		return cachedirManifest{}, err
+		return cachedirManifest{}, vanishedIsChanged(err)
 	}
 	man := cachedirManifest{Format: cachedirFormat, Links: map[string]string{}, Node: a.config.NodeName, At: time.Now().UTC()}
 	beforeCachedirWalk()
@@ -1072,7 +1086,7 @@ func (a *Agent) copyCachedirCapture(src, id string, safe func() error) (cachedir
 		return nil
 	})
 	if err != nil {
-		return cachedirManifest{}, err
+		return cachedirManifest{}, vanishedIsChanged(err)
 	}
 	if after, serr := treeState(src); serr != nil || !maps.Equal(after, before) {
 		return cachedirManifest{}, errors.Join(errCachedirChanged, serr)
@@ -1111,6 +1125,7 @@ func treeState(root string) (map[string]entryState, error) {
 		if err != nil {
 			return err
 		}
+		onCachedirStateEntry(p)
 		info, err := d.Info()
 		if err != nil {
 			return err
@@ -1134,9 +1149,22 @@ func treeState(root string) (map[string]entryState, error) {
 // nothing is captured, and a later event tries again.
 var errCachedirChanged = errors.New("the cachedir changed while it was captured")
 
+// vanishedIsChanged makes err, when an entry it names no longer exists (the
+// engine deleted it while the tree was read), a tree that changed.
+func vanishedIsChanged(err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(errCachedirChanged, err)
+	}
+	return err
+}
+
 // beforeCachedirWalk runs between the resolution of the denied paths and
 // the walk; a test hook.
 var beforeCachedirWalk = func() {}
+
+// onCachedirStateEntry runs as treeState reaches each entry, before it
+// reads the entry; a test hook.
+var onCachedirStateEntry = func(string) {}
 
 // cachedirProcRoot lists the node's processes; "" is the host's /proc
 // (/host/proc when the agent mounts it there). A variable for tests.
@@ -1314,7 +1342,9 @@ func inodeOf(fi os.FileInfo) inode {
 
 // copyConfinedFile copies rel, opened through root without blocking on
 // anything but a regular file, to dst; it returns the bytes copied, -1
-// when what was opened is not a regular file of one link.
+// when what was opened is not a regular file of one link. The copy is
+// written beside dst and renamed onto it: a reader of dst sees the file
+// that was there or the whole copy, never a partial one.
 func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, error) {
 	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
@@ -1328,25 +1358,47 @@ func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, 
 	if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || !ok || sys.Nlink != 1 {
 		return -1, nil
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	// A short name of its own: dst's name may be as long as names go.
+	out, err := os.CreateTemp(filepath.Dir(dst), ".nvsnap-*")
 	if err != nil {
 		return 0, err
 	}
 	n, err := io.Copy(out, in)
+	midCachedirFileCopy(dst)
+	if err == nil {
+		err = out.Chmod(capturedPerm(info))
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(out.Name(), dst)
+	}
+	if err != nil {
+		_ = os.Remove(out.Name())
 	}
 	return n, err
 }
 
-// keepOwner gives dst the owner and mode src had; best effort, as the seed
-// opens the copy to the engine's user anyway.
+// midCachedirFileCopy runs in copyConfinedFile once a file's bytes are
+// written, before the copy takes dst's place; tests set it.
+var midCachedirFileCopy = func(string) {}
+
+// capturedPerm is the mode a capture gives a copy of info: its
+// permissions, never writable by group or others (a pod's cache may have
+// them; the capture on the node is not opened to every writer).
+func capturedPerm(info os.FileInfo) os.FileMode {
+	return info.Mode().Perm() &^ 0o022
+}
+
+// keepOwner gives dst the owner and mode src had, past capturedPerm; best
+// effort, as the seed opens the copy to the engine's user anyway.
 func keepOwner(dst string, info os.FileInfo) {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		_ = os.Lchown(dst, int(st.Uid), int(st.Gid))
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
-		_ = os.Chmod(dst, info.Mode().Perm())
+		_ = os.Chmod(dst, capturedPerm(info))
 	}
 }
 
@@ -1445,14 +1497,19 @@ func (a *Agent) cachedirReadyDir(id string) string {
 	return filepath.Join(a.config.CheckpointDir, webhook.FallbackReadySubdir, id)
 }
 
-// markCachedirReady tells the pods seeded from capture id on this node
-// that it is whole.
-func (a *Agent) markCachedirReady(id string) error {
-	dir := a.cachedirReadyDir(id)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+// withdrawCachedirReady removes capture id's ready marker on this node.
+func (a *Agent) withdrawCachedirReady(id string) error {
+	if err := os.Remove(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, webhook.FallbackReadyFile), nil, 0o644)
+	return nil
+}
+
+// markCachedirReady tells the pods seeded from capture id on this node
+// that it is whole, once it is checked to be (publishCachedirLocked).
+func (a *Agent) markCachedirReady(id string) error {
+	defer lockCachedirDir(id)()
+	return a.publishCachedirLocked(id)
 }
 
 // considerFallbackFetch brings the capture a pod is seeded from to this
@@ -1472,16 +1529,13 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 		return
 	}
 	if _, err := os.Stat(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
-		if completeCachedirCapture(filepath.Join(c.a.config.CheckpointDir, id)) == nil {
+		if _, err := validCachedirCapture(filepath.Join(c.a.config.CheckpointDir, id)); err == nil {
 			return
 		}
-		// Marked ready by an earlier agent, of a capture that may hold
-		// credentials: it goes, and the capture the record names now is
-		// fetched in its place.
-		log.Warn("CRIU fallback: withdrawing a capture this node holds from when the cachedir was HOME")
-		_ = os.Remove(filepath.Join(c.a.cachedirReadyDir(id), webhook.FallbackReadyFile))
-		_ = clearFiles(filepath.Join(c.a.config.CheckpointDir, id))
 	}
+	// A capture marked ready that is not whole (from when the cachedir was
+	// HOME, say) loses its marker in the fetch (publishHeldCachedir), which
+	// brings the capture the record names in its place.
 	go func() {
 		start := time.Now()
 		if err := c.a.fetchCachedirCapture(ctx, id); err != nil {
@@ -1492,18 +1546,10 @@ func (c *criuAutoRestorer) considerFallbackFetch(ctx context.Context, pod *corev
 	}()
 }
 
-// fetchCachedirCapture fetches capture id like a checkpoint, checks it
-// against its manifest and marks it ready.
+// fetchCachedirCapture brings capture id to this node, checked against
+// its manifest, and marks it ready (ensureCachedirLocal).
 func (a *Agent) fetchCachedirCapture(ctx context.Context, id string) error {
-	if err := a.EnsureLocal(ctx, id); err != nil {
-		return err
-	}
-	if err := completeCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
-		// Not kept: a kept manifest would stop every later fetch.
-		_ = clearFiles(filepath.Join(a.config.CheckpointDir, id))
-		return fmt.Errorf("the fetched capture is not whole: %w", err)
-	}
-	return a.markCachedirReady(id)
+	return a.ensureCachedirLocal(ctx, id)
 }
 
 // cachedirCaptureComplete reports a cachedir capture that is whole and
