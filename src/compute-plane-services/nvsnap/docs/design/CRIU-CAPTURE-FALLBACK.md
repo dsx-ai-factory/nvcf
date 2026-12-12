@@ -58,8 +58,15 @@ any bundle, until `criuGroupMaxCaptures` is spent; once it is, the record falls 
 bundle gets no further try). A preflight refusal is decided per namespace instead (2.5). A fallback pod is never taken for a CRIU capture, since its restore
 placeholder would lack its cachedir. A usable record, or none, changes nothing.
 
+An agent whose bundle is unknown (`""`: only the legacy `<root>/nvsnap` tree staged, or a `current-bundle` that names
+no staged version) decides the same way, with `""` as its bundle. It captures again exactly when `criuGroupRecaptures`
+says so for `""`, and otherwise the configuration falls back. A failure at the limit, a claim abandoned at the limit,
+or a failure recorded under `""` itself therefore falls back there too: every record that is not a claim within its
+time or a capture being verified has exactly one exit, a further capture (bounded by `criuGroupMaxCaptures`) or the
+fallback, under every bundle.
+
 A capture's claim (`state=capturing`) past its capture's time with `criuGroupMaxCaptures` spent falls back as a
-failed capture at the limit, so under every bundle (`claimAbandonedAtLimit` in `criu_fallback.go`). No agent takes such a claim over, and its capture may
+failed capture at the limit, so under every bundle, an unknown one included (`claimAbandonedAtLimit` in `criu_fallback.go`). No agent takes such a claim over, and its capture may
 have failed where nothing wrote the failure (its pods deleted, its agent restarted); read as `capturing`, it would
 leave the configuration starting cold for good. A stale claim with attempts left is taken over instead.
 

@@ -105,7 +105,11 @@ func cachedirRecordName(key string) string { return cachedirRecordPrefix + key }
 // that failed, or a workload that does not start under the library, falls
 // back once CRIU will not try it again under this bundle: a new bundle
 // gets one more try while attempts remain (criuGroupMaxCaptures); once
-// they are spent, it falls back under every bundle.
+// they are spent, it falls back under every bundle. It falls back exactly
+// when the agent will not capture it again (criuGroupRecaptures, as
+// groupRecaptures decides it), under an unknown bundle ("") as under a
+// known one: a record neither captured again nor falling back would leave
+// the configuration starting cold for good.
 //
 // A preflight refusal froze nothing, and what it found may be of one
 // deployment only (a companion admitted before a webhook fix): it falls
@@ -120,7 +124,7 @@ func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string
 	switch d["state"] {
 	case criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed:
 	case criuGroupStateCapturing:
-		if bundle != "" && claimAbandonedAtLimit(d, now) {
+		if claimAbandonedAtLimit(d, now) {
 			return criuGroupStateFailed
 		}
 		return ""
@@ -136,7 +140,12 @@ func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string
 		}
 		return d["state"]
 	}
-	if bundle == "" || criuGroupRecaptures(d, now, bundle) {
+	// Whatever the bundle, an unknown one ("": the legacy tree staged, or
+	// a current-bundle naming no staged version) included: the agent of
+	// that bundle captures again exactly when criuGroupRecaptures says so
+	// (groupRecaptures), so falling back on every other record leaves each
+	// one exactly one exit, never none.
+	if criuGroupRecaptures(d, now, bundle) {
 		return ""
 	}
 	return d["state"]
@@ -149,7 +158,8 @@ func criuFallbackReason(d map[string]string, now time.Time, bundle, nsUID string
 // failure (its pods deleted, its agent restarted): the claim expires as a
 // failed capture, so the configuration falls back rather than start cold
 // for good (invariant 7). As a failed capture with no attempt left, it
-// does so under every bundle: a new bundle has no attempt to try.
+// does so under every bundle, an unknown one included: no bundle has an
+// attempt to try.
 func claimAbandonedAtLimit(d map[string]string, now time.Time) bool {
 	n, _ := strconv.Atoi(d["captures"])
 	if n < criuGroupMaxCaptures {

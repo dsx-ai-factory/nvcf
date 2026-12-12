@@ -220,6 +220,7 @@ go_test(
         "criu_companion_slots_test.go",
         "criu_companion_test.go",
         "criu_fallback_test.go",
+        "criu_fallback_unknown_bundle_test.go",
         "criu_group_admit_test.go",
         "criu_group_delete_test.go",
         "criu_group_guard_test.go",
