@@ -15,13 +15,13 @@ go_library(
 
 go_test(
     name = "redact_test",
+    timeout = "long",
     srcs = [
         "redact_oracle_test.go",
         "redact_property_test.go",
         "redact_stages_test.go",
         "redact_test.go",
     ],
-    timeout = "long",
     data = glob(["testdata/**"]),
     embed = [":redact"],
     deps = [
