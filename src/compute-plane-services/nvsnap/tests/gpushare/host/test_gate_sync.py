@@ -157,7 +157,9 @@ CUresult cuMemGetAllocationGranularity(size_t *g, const void *p, int o) { (void)
 static unsigned long long next_va = 0x40000000ULL;
 CUresult cuMemAddressReserve(unsigned long long *va, size_t n, size_t al, unsigned long long a, unsigned long long f)
 { (void)al; (void)a; (void)f; *va = __atomic_fetch_add(&next_va, n + (2 << 20), __ATOMIC_SEQ_CST); return 0; }
-CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c) { (void)va; (void)n; (void)d; (void)c; return 0; }
+int stub_access;  /* cuMemSetAccess calls */
+CUresult cuMemSetAccess(unsigned long long va, size_t n, const void *d, size_t c)
+{ (void)va; (void)n; (void)d; (void)c; __atomic_add_fetch(&stub_access, 1, __ATOMIC_SEQ_CST); return 0; }
 /* Device memory: CUmemAllocationProp's location.type (the probe checks
  * the offset) is CU_MEM_LOCATION_TYPE_DEVICE. */
 unsigned long long stub_numa_h;  /* this handle is HOST_NUMA memory (location.type 3) */
@@ -264,7 +266,7 @@ static void *creator(void *arg)
     return arg;
 }
 
-extern int stub_maps, stub_map_ok, stub_refs[512], stub_over_released;
+extern int stub_maps, stub_map_ok, stub_refs[512], stub_over_released, stub_access;
 extern unsigned long long stub_over_h;
 /* "release" then "load" of the app's shared allocations, as do_release and
  * do_load run them (mu held; "release" turns on handle virtualization). */
@@ -328,6 +330,12 @@ static void *gated_mapper(void *arg)
     return arg;
 }
 static void *unmapper(void *arg) { (void)w_unmap(0x200000, 2 << 20); return arg; }
+static void *accessor(void *arg)
+{
+    CUmemAccessDesc d = { { CU_MEM_LOCATION_TYPE_DEVICE, 0 }, CU_MEM_ACCESS_FLAGS_PROT_NONE };
+    (void)w_set_access(0x200000, 2 << 20, &d, 1);
+    return arg;
+}
 static int released_done;
 /* cuMemRelease as an app gets it: through the lookup the shim answers. */
 static CUresult (*looked_up_release)(unsigned long long);
@@ -707,6 +715,21 @@ int main(int argc, char **argv)
         printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
         return 0;
     }
+    if (argc > 1 && !strcmp(argv[1], "accessgate")) {
+        /* An app's cuMemSetAccess after "plan" could take the owning GPU's
+         * access away before "release" copies through it: held. */
+        mgate.closed = 1;
+        int base = __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST);
+        pthread_t t;
+        pthread_create(&t, NULL, accessor, NULL);
+        wait_waiting(&mgate, 1);
+        printf("access_while_closed=%d\n", __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST) - base);
+        gate_open();
+        pthread_join(t, NULL);
+        printf("access_after_open=%d\n", __atomic_load_n(&stub_access, __ATOMIC_SEQ_CST) - base);
+        printf("inflight_after=%d\n", __atomic_load_n(&mgate.inflight, __ATOMIC_SEQ_CST));
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "mapquiesce")) {
         /* A cuMemMap enters the memory gate, then "quiesce" starts before
          * the map takes the state lock. Quiesce must let it finish (it
@@ -1047,20 +1070,20 @@ int main(int argc, char **argv)
             printf("setup_failed=1\n"); return 3;
         }
         pthread_mutex_lock(&mu);
-        xreg_id(a, 0);  /* exported through A */
+        unsigned long long id = xreg_id(a, 0);  /* exported through A */
         pthread_mutex_unlock(&mu);
         w_release(h);
         w_unmap(a, sz);
         int kept = 0;
         pthread_mutex_lock(&mu);
-        for (int x = 0; x < n_xregs; x++) kept += xregs[x].changed != 0;
+        for (int x = 0; x < n_xregs; x++) kept += xregs[x].id == id && xregs[x].changed != 0;
         char why[256] = "";
         shared_refusal(why, sizeof(why));
         pthread_mutex_unlock(&mu);
         w_unmap(b, sz);
-        int left = 0;
+        int left = 0;  /* the id's entry, changed or not (CodeRabbit): gone with the last mapping */
         pthread_mutex_lock(&mu);
-        for (int x = 0; x < n_xregs; x++) left += xregs[x].changed != 0;
+        for (int x = 0; x < n_xregs; x++) left += xregs[x].id == id;
         pthread_mutex_unlock(&mu);
         printf("kept=%d refused=%d any_refusal=%d left=%d\n", kept, !strncmp(why, "err shared allocation", 21), why[0] != 0,
                left);
@@ -1356,6 +1379,15 @@ class GateSync(unittest.TestCase):
                          "the memory plan no longer holds")
         self.assertEqual(out["mapped_after_open"], "3", out)
         self.assertEqual(out["inflight_after"], "0", "a mapping call left the memory gate held")
+
+    def test_access_changes_wait_at_the_memory_gate(self):
+        # CodeRabbit (#3996): an app's cuMemSetAccess ran outside the memory
+        # gate, so it could revoke the owning GPU's access after quiesce
+        # checked it, and "release" would copy from memory it cannot read.
+        out = self.probe("accessgate")
+        self.assertEqual(out["access_while_closed"], "0", "cuMemSetAccess passed the closed memory gate")
+        self.assertEqual(out["access_after_open"], "1", out)
+        self.assertEqual(out["inflight_after"], "0", "an access change left the memory gate held")
 
     def test_releases_wait_at_the_memory_gate(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "releasegate"], capture_output=True, text=True, timeout=60)

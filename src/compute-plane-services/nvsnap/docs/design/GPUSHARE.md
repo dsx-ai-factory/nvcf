@@ -721,9 +721,12 @@ rollback.
   of it may be mapped on another node`). With no importer, or every one
   answering `no`, `quiesce` passes. The workload of a refused one runs on
   untouched (cold start). The id retires when the app releases that
-  allocation; a retain of it whose release could not be paired (`struct
-  rtn`, unproven) keeps it until `cuMemCreate` (the app's, or one `load`
-  makes, `rtn_new`) hands out that handle value again. Each `quiesce`
+  allocation (`xreg_dead`), unless the app may hold a retain of it (`struct
+  rtn`: open, or a release that could not be paired). Such an id retires
+  only when the app's own `cuMemCreate` (`w_mem_create`) hands out that
+  handle value again. A handle `load` creates clears only the retain
+  record (`rtn_new`), not the id: after `load` the id can still refuse
+  `quiesce` (cold start). Each `quiesce`
   also refuses a shared mapping whose allocation the driver does not
   report at its address, and an allocation the app retained with
   `cuMemRetainAllocationHandle` and has not released (`struct rtn`; a

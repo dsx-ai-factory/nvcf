@@ -421,6 +421,9 @@ static void untouched(int k)
            stub_creates);
 }
 
+static CUresult ipc_close_r = (CUresult)-1;
+static void *ipc_closer(void *arg) { ipc_close_r = w_ipc_close(0x50000000); return arg; }
+
 static char quiesce_rep[512];
 static int quiesce_answered;
 static void *quiesce_thread(void *arg)
@@ -1279,6 +1282,17 @@ int main(int argc, char **argv)
             snprintf(out, sizeof(out), "importer_quiesce=%s", rep[0] ? rep : "ok");
             if (!strncmp(rep, "ok", 2)) {
                 int c0 = stub_creates;
+                pthread_t closer;
+                if (getenv("IPC_CLOSE_DURING")) {  /* the app closes it while the checkpoint holds the gate */
+                    pthread_create(&closer, NULL, ipc_closer, NULL);
+                    for (int w = 0; w < 5000; w++) {
+                        pthread_mutex_lock(&gate_mu);
+                        int waiting = mgate.waiting;
+                        pthread_mutex_unlock(&gate_mu);
+                        if (waiting) break;
+                        usleep(1000);
+                    }
+                }
                 do_release(rep, sizeof(rep), NULL);
                 snprintf(t, sizeof(t), " release_ok=%d", !strncmp(rep, "ok", 2));
                 strcat(out, t);
@@ -1301,6 +1315,27 @@ int main(int argc, char **argv)
                 snprintf(t, sizeof(t), " remap=%s granules=%d mapped5=%d dead5=%d mapped6=%d dead6=%d maps_down=%d "
                          "dead_created=%d", rep, (int)(SZ / g), mapped5, dead5, mapped6, dead6, down5, stub_creates - c0);
                 strcat(out, t);
+                if (getenv("IPC_CLOSE_DURING")) {
+                    gate_open();
+                    pthread_join(closer, NULL);
+                    int left = 0;
+                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
+                    snprintf(t, sizeof(t), " close_during=%d left_after_close_during=%d n_maps_after=%d",
+                             (int)ipc_close_r, left, n_maps);
+                    strcat(out, t);
+                    dh = 0;  /* closed: no second checkpoint of it */
+                }
+                if (getenv("IPC_RETRY_AND_CLOSE")) {  /* the remap failed part way: a retry, then the app's close */
+                    char rr[512];
+                    do_remap(rr, sizeof(rr), NULL);
+                    gate_open();
+                    CUresult cr = w_ipc_close(0x50000000);
+                    int left = 0;
+                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
+                    snprintf(t, sizeof(t), " remap_retry_ok=%d close=%d left_after_close=%d n_maps=%d",
+                             !strncmp(rr, "ok", 2), (int)cr, left, n_maps);
+                    strcat(out, t);
+                }
                 if (dh) {  /* each granule reads the dead allocation, with GPU 0's access */
                     stub_mem[dh][0] = 0x3c;
                     int reads = 0;
@@ -1467,13 +1502,20 @@ int main(int argc, char **argv)
         CUmemFabricHandle fh;
         memset(&fh, 0x7e, sizeof(fh));
         CUmemGenericAllocationHandle ih = 0;
-        if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) return 3;
-        printf("peer=%d unsure=%d\n", n_imps ? imps[0].peer : -1, n_imps ? imps[0].unsure : -1);
-        quiesce();
-        gate_open();
+        /* Both children are reaped on every path (CodeRabbit): a setup
+         * failure reports, instead of leaving the listener running. */
+        int rc = 0;
+        if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) {
+            printf("setup_failed=import\n");
+            rc = 3;
+        } else {
+            printf("peer=%d unsure=%d\n", n_imps ? imps[0].peer : -1, n_imps ? imps[0].unsure : -1);
+            quiesce();
+            gate_open();
+        }
         kill(k, SIGKILL); waitpid(k, NULL, 0);
         kill(sl, SIGKILL); waitpid(sl, NULL, 0);
-        return 0;
+        return rc;
     }
     if (!strcmp(c, "rev_dead_record")) {
         /* Review of #3996: this process frees its fabric export (id 1) first; a
@@ -1702,6 +1744,24 @@ int main(int argc, char **argv)
         xpeer_put(id, getppid(), real);
         printf("full=%d recorded=%d lost=%d\n", full, n_xpeers, xpeers_lost);
         pthread_mutex_unlock(&mu);
+        quiesce();
+        gate_open();
+        return 0;
+    }
+    if (!strcmp(c, "vallocretain") || !strcmp(c, "vallocretain_paired")) {
+        /* CodeRabbit (#3996): the app retains the handle of a cuMemAlloc
+         * the shim backs (a valloc) and exported by CUDA IPC. "release"
+         * drops the shim's reference and "load" gives the va new memory;
+         * the retained handle would still name the old. _paired: the app
+         * releases the retain again (NCCL's check), which changes nothing. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000), t = 0;
+        pthread_mutex_lock(&mu);
+        PUSH(vallocs, ((struct valloc){ 0x10000000, SZ, h, 0, 0, NULL, NULL }));
+        n_lmaps = 0;
+        (void)xreg_id(0x10000000, h);  /* cuIpcGetMemHandle's id */
+        pthread_mutex_unlock(&mu);
+        if (w_retain(&t, (void *)0x10000000)) exit(3);
+        if (!strcmp(c, "vallocretain_paired") && w_release(t)) exit(3);
         quiesce();
         gate_open();
         return 0;
@@ -2141,6 +2201,29 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["remap2_ok"] == "0", out)
         self.assertEqual((out["close2"], out["left_after_close2"], out["maps_after_close2"]), ("0", "0", "0"), out)
 
+    def test_granule_left_by_a_failed_dead_map_is_recorded(self):
+        # CodeRabbit (#3996): the third granule fails to map and the
+        # second will not unmap in the cleanup. Before, nothing recorded
+        # it: a retry mapped over it, and close took the whole-range unmap.
+        # Now remap refuses (cold start), and close unmaps only that one.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_MAP_FAIL_VA="0x50100000",
+                            STUB_MAP_FAIL_NTH="1", STUB_UNMAP_FAIL_ONCE="0x50080000", IPC_RETRY_AND_CLOSE="1")
+        self.assertTrue(out["remap"].startswith("err_remap_stale_CUDA_IPC_mapping_0x50000000+2097152:_map_the_dead_"
+                                                "allocation"), out)
+        self.assertEqual((out["mapped5"], out["maps_down"]), ("1", "1"), out)
+        self.assertEqual(out["remap_retry_ok"], "0", out)
+        self.assertEqual((out["close"], out["left_after_close"], out["n_maps"]), ("0", "0", "0"), out)
+
+    def test_close_waiting_through_a_checkpoint_unmaps_the_dead_granules(self):
+        # CodeRabbit (#3996): the app's close chose the whole-range unmap
+        # before waiting in the memory gate; the checkpoint then put the
+        # dead allocation over the range, one mapping per granule. The
+        # choice is now made in the gate.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), IPC_CLOSE_DURING="1")
+        self.assertTrue(out["remap"].startswith("ok"), out)
+        self.assertEqual((out["close_during"], out["left_after_close_during"], out["n_maps_after"]), ("0", "0", "0"),
+                         out)
+
     def test_closing_a_stale_range_unmaps_only_it(self):
         out = self.ipc_dead("free", "two", STUB_GRAN=str(512 << 10))
         self.assertTrue(out["remap"].startswith("ok"), out)
@@ -2350,6 +2433,20 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["quiesce"].startswith("err shared allocation (id 1) holds a reference the app retained "
                                                   "and has not released"), out)
         self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_retained_valloc_refuses(self):
+        # CodeRabbit (#3996, Major): a retain the app keeps on a cuMemAlloc
+        # the shim backs. Before, quiesce passed it: "load" would give the
+        # va new memory while the retained handle named the old.
+        out = self.probe("vallocretain")
+        self.assertTrue(out["quiesce"].startswith("err allocation at 0x10000000 holds a reference the app retained"),
+                        out)
+        self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_retained_and_released_valloc_quiesces(self):
+        # Control: a retain the app released again (NCCL's check).
+        out = self.probe("vallocretain_paired")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
 
     def test_retain_in_flight_is_seen_by_quiesce(self):
         # A retain is inside the driver, not recorded yet, when quiesce

@@ -1428,19 +1428,32 @@ static CUresult dead_map(struct map *m, char *reply, size_t n)
         }
         rtn_new(dead_h[dev]);  /* a new handle, as at w_import */
     }
+    int stuck = 0;  /* granule o was mapped, its access failed, and it did not unmap */
     while (r == CUDA_SUCCESS && o < m->size) {
         what = "map the dead allocation";
         if ((r = REAL(r_map, "cuMemMap")(m->va + o, g, 0, dead_h[dev], 0)) != CUDA_SUCCESS) break;
         what = "set access";
         if ((e = REAL(r_set_access, "cuMemSetAccess")(m->va + o, g, m->acc, m->nacc)) != CUDA_SUCCESS) {
-            REAL(r_unmap, "cuMemUnmap")(m->va + o, g);
+            stuck = REAL(r_unmap, "cuMemUnmap")(m->va + o, g) != CUDA_SUCCESS;
             r = e;
             break;
         }
         o += g;
     }
     if (r != CUDA_SUCCESS) {
-        for (size_t b = 0; b < o; b += g) REAL(r_unmap, "cuMemUnmap")(m->va + b, g);
+        /* A granule that will not unmap stays recorded (gone: the ones
+         * unmapped), as dead_unmap leaves one: "remap" refuses, and close
+         * or "release" unmaps only what is left. */
+        unsigned char *gone = NULL;
+        for (size_t b = 0; b <= o && b < m->size; b += g) {
+            if (b < o ? REAL(r_unmap, "cuMemUnmap")(m->va + b, g) == CUDA_SUCCESS : !stuck) continue;
+            if (!gone) {
+                if (!(gone = malloc(m->size / g))) { logf_("out of memory"); abort(); }  /* as PUSH */
+                memset(gone, 1, m->size / g);
+            }
+            gone[b / g] = 0;
+        }
+        if (gone) m->gone = gone, m->dead = g, m->dead_dev = dev, m->down = 1;
         goto fail;
     }
     m->down = 0;
@@ -1947,6 +1960,14 @@ static void shared_refusal(char *reply, size_t n)
                      "given back at load (cold start)", xregs[x].id, t->open ? "and has not released" : "while moving it");
         if (rh) REAL(r_release, "cuMemRelease")(rh);
     }
+    /* A cuMemAlloc the shim backs (valloc): "release" drops the shim's
+     * reference and "load" gives its va new memory, so a handle the app
+     * retained would still name the old. A retain released again (NCCL's
+     * check) is not held (rtn_held). */
+    for (int v = 0; !reply[0] && v < n_vallocs; v++)
+        if (!vallocs[v].dropped && rtn_held(vallocs[v].h))
+            snprintf(reply, n, "err allocation at %#llx holds a reference the app retained: it cannot be given back "
+                     "at load (cold start)", (unsigned long long)vallocs[v].va);
     /* Imports: of this process's own exports, by an id still mapped here;
      * of another node's memory (no exporter here), only on the fabric
      * path, whose session exchanges the new handles. Checked again at
@@ -4542,16 +4563,24 @@ static void acc_merge(struct map *m, const CUmemAccessDesc *d, size_t n)
     }
 }
 
+/* In the memory gate, driver call and bookkeeping: "quiesce" checks that
+ * the owning GPU has access to what "release" copies (owner_access), and
+ * an access the app takes away after that would leave the copy reading
+ * memory it cannot. The shim's own access changes (remap, load) call the
+ * driver directly and are not held. */
 static CUresult w_set_access(CUdeviceptr va, size_t size, const CUmemAccessDesc *d, size_t n)
 {
+    gate_enter(&mgate);
     CUresult r = REAL(r_set_access, "cuMemSetAccess")(va, size, d, n);
-    if (r != CUDA_SUCCESS) return r;
-    pthread_mutex_lock(&mu);
-    for (int i = 0; i < n_maps; i++)
-        if (maps[i].va >= va && maps[i].va < va + size) acc_merge(&maps[i], d, n);
-    for (int i = 0; i < n_mcmaps; i++)
-        if (mcmaps[i].va >= va && mcmaps[i].va < va + size) acc_merge(&mcmaps[i], d, n);
-    pthread_mutex_unlock(&mu);
+    if (r == CUDA_SUCCESS) {
+        pthread_mutex_lock(&mu);
+        for (int i = 0; i < n_maps; i++)
+            if (maps[i].va >= va && maps[i].va < va + size) acc_merge(&maps[i], d, n);
+        for (int i = 0; i < n_mcmaps; i++)
+            if (mcmaps[i].va >= va && mcmaps[i].va < va + size) acc_merge(&mcmaps[i], d, n);
+        pthread_mutex_unlock(&mu);
+    }
+    gate_exit(&mgate);
     return r;
 }
 
@@ -5527,40 +5556,40 @@ release:
 
 static CUresult w_ipc_close(CUdeviceptr va)
 {
-    size_t size = 0, dead = 0;
+    size_t size = 0;
     pthread_mutex_lock(&mu);
     for (int i = n_maps - 1; i >= 0; i--)
-        if (maps[i].ipc && maps[i].va == va) size = maps[i].size, dead = maps[i].dead;
+        if (maps[i].ipc && maps[i].va == va) size = maps[i].size;
     pthread_mutex_unlock(&mu);
-    if (dead) {
-        /* The dead allocation is mapped there, one mapping per granule
-         * (dead_map): unmap this range only. The dead allocation stays,
-         * for other ranges, until "release" or exit. In the memory gate,
-         * as w_unmap. */
-        CU(cuCtxSynchronize);
-        gate_enter(&mgate);
-        pthread_mutex_lock(&mu);
-        int i = n_maps - 1;
-        while (i >= 0 && !(maps[i].ipc && maps[i].va == va && maps[i].dead)) i--;
-        CUresult r = i < 0 ? CUDA_SUCCESS : dead_unmap(&maps[i]);
-        if (i >= 0 && r == CUDA_SUCCESS) {
-            DEL(maps, i);
-            imps_forget();
-            imps_trim();
-        }
-        pthread_mutex_unlock(&mu);
-        gate_exit(&mgate);
-        if (i >= 0) return r == CUDA_SUCCESS ? CU(cuMemAddressFree, va, size) : r;
-        /* A checkpoint ran while this waited in the gate: closed as any
-         * other CUDA IPC mapping below. */
-    }
     if (!size) {
         CUresult r = REAL(r_ipc_close, "cuIpcCloseMemHandle")(va);
         if (r == CUDA_SUCCESS) __atomic_sub_fetch(&n_legacy, 1, __ATOMIC_SEQ_CST);
         return r;
     }
+    /* In the memory gate, as w_unmap, and decided there: a checkpoint
+     * while this waited may have put the dead allocation over the range
+     * (dead_map), one mapping per granule, or taken it away. Dead: unmap
+     * this range only; the dead allocation stays, for other ranges, until
+     * "release" or exit. */
     CU(cuCtxSynchronize);
-    CUresult r = w_unmap(va, size);
+    gate_enter(&mgate);
+    pthread_mutex_lock(&mu);
+    int i = n_maps - 1;
+    while (i >= 0 && !(maps[i].ipc && maps[i].va == va)) i--;
+    CUresult r;
+    if (i >= 0 && maps[i].dead) {
+        size = maps[i].size;
+        if ((r = dead_unmap(&maps[i])) == CUDA_SUCCESS) {
+            DEL(maps, i);
+            imps_forget();
+            imps_trim();
+        }
+        pthread_mutex_unlock(&mu);
+    } else {
+        pthread_mutex_unlock(&mu);
+        r = mem_unmap(va, size);
+    }
+    gate_exit(&mgate);
     return r == CUDA_SUCCESS ? CU(cuMemAddressFree, va, size) : r;
 }
 
