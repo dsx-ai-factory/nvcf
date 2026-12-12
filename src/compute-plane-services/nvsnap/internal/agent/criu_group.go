@@ -2310,7 +2310,10 @@ func (c *criuAutoRestorer) considerGroupRestore(ctx context.Context, pod *corev1
 // several Grove instances, the restore ends as not run, so its ranks start
 // cold rather than hold their GPUs waiting. When their count cannot be
 // read yet, it is tried again on the leader's next event.
-func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.Pod, key string, log *logrus.Entry) bool {
+//
+// owned is the pods the restore has chosen (ownedUIDs), nil before it
+// chose any: its end deletes only those (failOwned).
+func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.Pod, key string, owned map[types.UID]bool, log *logrus.Entry) bool {
 	why, err := c.a.sharedCompanionsReason(ctx, leader, nil)
 	if err != nil {
 		log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")
@@ -2339,7 +2342,7 @@ func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.
 		}
 	}
 	if why != "" {
-		c.failGroup(ctx, leader, key, false, errors.New(why), log)
+		c.failOwned(ctx, leader, key, false, owned, errors.New(why), log)
 		return false
 	}
 	return true
@@ -2404,7 +2407,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		c.attempted.Delete("restore/" + string(leader.UID))
 		return
 	}
-	if !c.mayRestoreShared(ctx, leader, key, log) {
+	if !c.mayRestoreShared(ctx, leader, key, nil, log) {
 		return
 	}
 	t0 := time.Now()
@@ -2482,7 +2485,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// capture: the replacements are admitted under the drivers as they are
 	// now.
 	if why := c.groupDriverMismatch(ctx, key, ranks); why != "" {
-		c.failGroup(ctx, leader, key, false, fmt.Errorf("%w: %s", errCheckpointUnavailable, why), log)
+		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("%w: %s", errCheckpointUnavailable, why), log)
 		return
 	}
 	// failGroup deletes the pods after it has blocked their checkpoints. Were
@@ -2503,7 +2506,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// Placeholders an earlier agent admitted for a scaling group of
 	// several replicas start cold instead: each replica's restore would
 	// restore the companions they share (grove_replicas.go).
-	if !c.mayRestoreShared(ctx, leader, key, log) {
+	if !c.mayRestoreShared(ctx, leader, key, ownedUIDs(append([]*corev1.Pod{leader}, ranks...)), log) {
 		return
 	}
 	// A companion is restored by one group restore only. Losing it to
@@ -2513,7 +2516,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	if err := claimCompanions(ctx, a.kubeClient, ranks, leader); err != nil {
 		var claimed errCompanionClaimed
 		if errors.As(err, &claimed) {
-			c.failGroup(ctx, leader, key, false, err, log)
+			c.failRanks(ctx, leader, key, ranks, false, err, log)
 			return
 		}
 		log.WithError(err).Warn("CRIU group restore: cannot claim the companions yet; trying again on the leader's next event")
@@ -2527,7 +2530,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// registration only after the restore (kube_discovery.go).
 	later, err := c.writeGroupRegistrations(ctx, key, ranks)
 	if err != nil {
-		c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", err), log)
+		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("registrations: %w", err), log)
 		return
 	}
 	log.Info("CRIU group restore: every placeholder runs; restoring the instance")
@@ -2547,7 +2550,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	finished := time.Now() // the restored marks' time
 	keeper.restored(err)
 	if ac := new(addressCollision); errors.As(err, &ac) {
-		c.replaceColliding(ctx, leader, key, ac, log)
+		c.replaceColliding(ctx, leader, key, ranks, ac, log)
 		return
 	}
 	if err == nil {
@@ -2594,11 +2597,23 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// restore of the instance started, or cannot tell, publishes
 		// nothing more, and the routes this restore wrote are withdrawn.
 		current := func() error { return c.attemptStillCurrent(wctx, key, leader) }
+		// The marks this restore wrote, each with the resourceVersion its
+		// own write left: a superseded restore withdraws only those
+		// (unmarkRestored), never a mark written since.
+		type mark struct {
+			p  *corev1.Pod
+			rv string
+		}
+		var marks []mark
 		unpublish := func(err error, marked bool) {
 			a.unregisterRestoredPods(wctx, ranks)
 			if errors.Is(err, errAttemptSuperseded) {
-				// Its ranks are the rollout's to delete.
+				// Its ranks are the rollout's to delete; its marks are
+				// withdrawn, as its routes are.
 				log.WithError(err).Warn("CRIU group restore: another restore of the instance started while this one published; publishing nothing more")
+				for _, m := range marks {
+					a.unmarkRestored(wctx, m.p.Namespace, m.p.Name, m.p.UID, m.rv, log)
+				}
 				return
 			}
 			// Restored, with no route to it: its pods are deleted and
@@ -2623,7 +2638,8 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				unpublish(ferr, i > 0)
 				return
 			}
-			if merr := a.markRestored(wctx, p.Namespace, p.Name, p.UID, finished, log); merr != nil {
+			rv, merr := a.markRestoredAt(wctx, p.Namespace, p.Name, p.UID, finished, log)
+			if merr != nil {
 				// Restored, and never Ready unmarked: every rank of
 				// the attempt is deleted, the ones already marked too
 				// (a marked rank left running would serve beside cold
@@ -2633,7 +2649,15 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 				c.endGroup(ctx, leader, key, false, true, owned, merr, log)
 				return
 			}
+			marks = append(marks, mark{p, rv})
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
+		}
+		// Restored only if still the instance's attempt after the last
+		// mark: a restore superseded during it withdraws its routes and
+		// marks, and is not declared restored.
+		if ferr := current(); ferr != nil {
+			unpublish(ferr, true)
+			return
 		}
 		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
 		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
@@ -2656,7 +2680,9 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	if ctx.Err() != nil && !errors.As(err, new(*groupRestoreFailure)) {
 		return // the agent stops before the restore ran
 	}
-	c.failGroup(ctx, leader, key, errors.As(err, new(*groupRestoreFailure)), err, log)
+	// Only the pods this restore chose, by the UIDs it chose them under:
+	// a rollout may have replaced them while it ran (failRanks).
+	c.failRanks(ctx, leader, key, ranks, errors.As(err, new(*groupRestoreFailure)), err, log)
 }
 
 // placeholderWithoutAgent is why a placeholder of leader's instance (group
@@ -2694,7 +2720,11 @@ func (c *criuAutoRestorer) placeholderWithoutAgent(ctx context.Context, pods []c
 // their instance's leader drives the restore again (this one, unless it is
 // among them). The group record counts the replacements across leaders;
 // past criuGroupMaxReplacements the instance starts cold.
-func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *corev1.Pod, key string, ac *addressCollision, log *logrus.Entry) {
+//
+// Only the restore's own ranks are deleted, each bound to the UID the
+// restore chose it under: a pod of that name another rollout made since
+// is not this restore's to replace.
+func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *corev1.Pod, key string, ranks []*corev1.Pod, ac *addressCollision, log *logrus.Entry) {
 	ctx := context.WithoutCancel(agentCtx)
 	id := leader.Annotations[webhook.CRIURestoreAnnotation]
 	// A replaced companion's slot is its replacement's: its claim, held for
@@ -2740,13 +2770,22 @@ func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *co
 	}
 	log = log.WithFields(logrus.Fields{"replace": ac.Pods, "replacements": n})
 	if n > criuGroupMaxReplacements {
-		c.failGroup(ctx, leader, key, false, fmt.Errorf("%w; replaced target pods %d times", ac, n-1), log)
+		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("%w; replaced target pods %d times", ac, n-1), log)
 		return
+	}
+	chosen := make(map[string]types.UID, len(ranks))
+	for _, p := range ranks {
+		chosen[p.Namespace+"/"+p.Name] = p.UID
 	}
 	log.Warn("CRIU group restore: a target pod got an address another pod of the instance had at capture; replacing it before restoring")
 	for _, name := range ac.Pods {
 		ns, pod, _ := strings.Cut(name, "/")
-		if err := c.a.kubeClient.CoreV1().Pods(ns).Delete(ctx, pod, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		uid, ok := chosen[name]
+		if !ok || uid == "" {
+			log.WithField("placeholder", name).Warn("CRIU group restore: a colliding pod is not among the restore's ranks; not replacing it")
+			continue
+		}
+		if err := c.a.kubeClient.CoreV1().Pods(ns).Delete(ctx, pod, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 			log.WithError(err).WithField("placeholder", name).Error("CRIU group restore: could not replace the target pod")
 		}
 	}

@@ -101,7 +101,7 @@ func TestReplaceColliding_SupersededAfterTheRead(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	c.replaceColliding(ctx, leader, "k1", namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	if !fired {
 		t.Fatal("the record was never read")
 	}
@@ -211,7 +211,7 @@ func TestReplaceColliding_CurrentAttemptCounts(t *testing.T) {
 	uidDeleteKube(kc)
 	ctx := context.Background()
 	startAttempt(t, kc, leader)
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	c.replaceColliding(ctx, leader, "k1", namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	if d := groupData(t, kc); d["replacements"] != "1" {
 		t.Errorf("replacements=%q, want 1", d["replacements"])
 	}
@@ -235,7 +235,7 @@ func TestReplaceColliding_UnreadableRecordRetries(t *testing.T) {
 		return false, nil, nil
 	})
 	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	c.replaceColliding(ctx, leader, "k1", namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
 		t.Errorf("a rank was replaced with the record unread (%v)", err)
 	}
@@ -393,7 +393,7 @@ func TestReplaceColliding_SupersededBetweenReadAndWrite(t *testing.T) {
 		startAttempt(t, kc, b)
 		return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), criuGroupConfigMapName("k1"), errors.New("the object has been modified"))
 	})
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	c.replaceColliding(ctx, leader, "k1", namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
 	if !fired {
 		t.Fatal("the record was never written")
 	}
