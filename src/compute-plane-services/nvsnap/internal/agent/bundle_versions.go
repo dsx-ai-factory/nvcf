@@ -622,6 +622,14 @@ func (c *criuAutoRestorer) restoreWithoutBundle(ctx context.Context, pod *corev1
 	key := pod.Annotations[webhook.CRIUGroupAnnotation]
 	cause = fmt.Errorf("%s: %s: %w", metrics.BundleUnavailableText, id, cause)
 	log = log.WithField("checkpoint", ckpt)
+	// Only while the pod is still the one this event was about: one gone
+	// or replaced since is its replacement's, decided on its own events.
+	// Checked before the checkpoint is blocked, which its replacement
+	// restores from too.
+	if alive, aerr := leaderAlive(ctx, c.a.kubeClient, pod.Namespace, string(pod.UID)); aerr != nil || !alive {
+		log.WithError(aerr).WithField("live", alive).Warn("CRIU restore: the placeholder is gone, replaced or cannot be read; blocking nothing, ending nothing")
+		return
+	}
 	if block {
 		// Blocked first: a replacement admitted before the block would be
 		// a placeholder of the same checkpoint, on a node that may lack

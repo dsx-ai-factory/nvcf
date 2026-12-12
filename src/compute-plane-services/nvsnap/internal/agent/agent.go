@@ -808,6 +808,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	router.HandleFunc("/v1/restore/prep", a.startRestorePrepHandler).Methods("POST")
 	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.statusRestorePrepHandler).Methods("GET")
 	router.HandleFunc("/v1/restore/prep/{pod-uid}", a.cleanupRestorePrepHandler).Methods("DELETE")
+	// A group restore's leader asks each other rank's node whether the
+	// rank's earlier restore is unsettled (restore_unsettled_http.go).
+	router.HandleFunc("/v1/restore/unsettled/{pod-uid}", a.restoreUnsettledHandler).Methods("GET")
 
 	// Node-local model cache: its peer routes and its controller.
 	a.startNodeModelCache(ctx, router)

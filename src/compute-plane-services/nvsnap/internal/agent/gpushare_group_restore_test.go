@@ -24,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // groupRestoreHarness serves a stub agent for every target node: ensure-local
@@ -561,5 +562,61 @@ func TestGroupRestore_ForwardsPlaceholderUID(t *testing.T) {
 	}
 	if got["new-1"] != "uid-new-1" || got["new-0"] != "" {
 		t.Fatalf("restore requests bound to %v; want new-1 to its UID, new-0 to none", got)
+	}
+}
+
+// A member refused because its own earlier restore did not finish: the
+// error stays errRestoreUnsettled, and a caller that did not keep the
+// failed pods still has them deleted, so the peers' locks go with them.
+func TestGroupRestore_UnsettledMemberStillDeletesTheTargetPods(t *testing.T) {
+	h := newGroupRestoreHarness(t, groupCkpts())
+	h.failCkpt = "c1"
+	h.failText = fmt.Errorf("criu-v2: target pod is running a GPU workload (pid 7): %w", errRestoreUnsettled).Error()
+	kc := groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := h.a.groupRestore(ctx, groupRestoreReq(), quietFabricLog())
+	if !errors.Is(err, errRestoreUnsettled) {
+		t.Fatalf("err = %v, want errRestoreUnsettled", err)
+	}
+	pods, _ := kc.CoreV1().Pods("llm").List(ctx, metav1.ListOptions{})
+	if len(pods.Items) != 0 || res == nil || len(res.DeletedPods) != 2 {
+		t.Errorf("%d target pods left; an unsettled member's instance loses its pods as after any failure", len(pods.Items))
+	}
+}
+
+// The cleanup after a failed group restore deletes a member's target pod
+// only while it is still the placeholder the restore was set up for: the
+// delete names its UID.
+func TestGroupRestore_FailureDeletesOnlyThePlaceholder(t *testing.T) {
+	h := newGroupRestoreHarness(t, groupCkpts())
+	h.failCkpt = "c1"
+	kc := groupRestoreCluster(t, h, map[string]string{"new-0": "10.1.0.10", "new-1": "10.1.0.11"})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req := groupRestoreReq()
+	for i, m := range req.Members {
+		p, err := kc.CoreV1().Pods("llm").Get(ctx, m.PlaceholderPodName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.UID = types.UID("uid-" + p.Name) // the fake assigns none
+		if _, err := kc.CoreV1().Pods("llm").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		req.Members[i].PlaceholderUID = string(p.UID)
+	}
+	var preconds []string
+	kc.PrependReactor("delete", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if pc := a.(k8stesting.DeleteAction).GetDeleteOptions().Preconditions; pc != nil && pc.UID != nil {
+			preconds = append(preconds, string(*pc.UID))
+		}
+		return false, nil, nil
+	})
+	if _, err := h.a.groupRestore(ctx, req, quietFabricLog()); err == nil {
+		t.Fatal("group restore succeeded with a failed member")
+	}
+	if len(preconds) != 2 {
+		t.Errorf("deletes with a UID precondition: %v, want both members'", preconds)
 	}
 }

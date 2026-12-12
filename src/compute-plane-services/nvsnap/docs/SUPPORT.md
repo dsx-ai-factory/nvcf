@@ -50,6 +50,36 @@ frontend can still route to that rank. The agent acts when it sees the container
 Otherwise it acts when it has seen only the placeholder left, with no GPU process, on two looks at least a minute apart.
 It then removes the rank's registration, best effort, before it deletes the pod (`considerRestored`,
 `restoredEngineGone`, `internal/agent/restored_watch.go`). A readiness probe on the container closes that window.
+A group restore names its ranks in the group record (`watchedPods`, kept across replicas' restores and across a
+recapture's takeover of the record) before it writes their registrations and marks them restored; when it cannot, it
+removes their registrations and deletes them (`restoreGroup`, `internal/agent/criu_group.go`). `watchedPods` holds up
+to 1024 ranks: past that, the entries of pods that are gone make room, and a record full of running ranks takes no
+more: the room is checked before the GPU restore runs, and a full record starts the new instance cold, counted as a
+node refusal and not against the capture (`watchedRoom`, `errWatchedPodsFull`). Gone means missing from a pod list
+taken after the entry was read, so an entry another leader adds meanwhile stays. Record retirement (idle or disk,
+`internal/agent/record_retire.go`) keeps a record whose watched or restored ranks name a pod that still exists, and
+marks it in use (`liveAt`); each node's sweep lists the cluster's pods at most once, and only when it would retire
+such a record. After an agent restart, nothing of
+a lone restore runs into a pod whose earlier restore left its marker until recovery settles the marker; a marker that
+outlives recovery's 24 h replaces the pod (`errRestoreUnsettled`, `internal/agent/criu_auto_restore.go`). A group
+restore waits the same way, with no registration or identity claim written, while any rank's node holds such a marker:
+the leader reads its own node's markers and asks each other rank's node's agent (`GET /v1/restore/unsettled/{pod-uid}`,
+`internal/agent/restore_unsettled_http.go`; each answer is logged with `op=restore-unsettled`, the pod UID and the
+result, and the question is the client span `restore.unsettled_query`), and an agent that does not answer (unreachable, or an older
+agent without the endpoint) holds the restore for 3 minutes, about an agent restart; then the restore is refused and
+the instance starts again, counted as a node refusal (`peerAgentAnswerWindow`). During an agent rollout, peers still on the
+old agent answer 404, so each group restore spanning them holds 3 minutes and is then refused; after three refusals the
+configuration starts cold for 30 minutes at a time until every node runs the new agent. That is intended: a 404 is no
+proof that a rank's restore settled. A capture refused this way, or for a full watch list or an expired marker, is never
+retired by the stall limit; only the idle and disk rules (`internal/agent/record_retire.go`) remove it. A member's agent
+answers that its pod's restore did not finish rather than that it already runs, which fails the group restore without
+counting against the capture, after its target pods are deleted (`refuseRunningTarget`, `internal/agent/restore_v2.go`).
+
+A multi-node gang on Kubernetes discovery is captured when its followers own no registration, provided its leader
+registered and its Dynamo container is Ready through a readiness probe, and the followers' have none: the followers
+register nothing, and their restore writes none
+(`recordRegistrations`, `internal/agent/kube_discovery.go`). Without a probed, registered leader the gang is not
+captured.
 
 A pod that does not start under gpushare moves its configuration to cachedir only when the agent can name the
 configuration and knows its node bundle version, and the pod did not fail on a faulty GPU. Otherwise the pod is left

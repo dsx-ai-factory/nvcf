@@ -481,7 +481,8 @@ func TestReplaceColliding(t *testing.T) {
 		}
 		return cm.Data
 	}
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-1"}}, log)
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, log)
 	if got := remainingPods(t, kc); !slices.Contains(got, "kimi-0") || slices.Contains(got, "kimi-1") {
 		t.Fatalf("pods left = %v, want the leader without kimi-1", got)
 	}
@@ -489,7 +490,8 @@ func TestReplaceColliding(t *testing.T) {
 		t.Fatalf("record = %v, want one replacement and the capture still complete", d)
 	}
 	for i := 0; i < criuGroupMaxReplacements; i++ {
-		c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/kimi-0"}}, log)
+		readmit(t, kc, ranks...) // the replacements, under the same leader
+		c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-0"}}, log)
 	}
 	if got := remainingPods(t, kc); slices.Contains(got, "kimi-0") {
 		t.Errorf("pods left = %v after the bound, want the instance gone", got)
@@ -507,7 +509,7 @@ func TestReplaceColliding(t *testing.T) {
 func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
-	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", Annotations: map[string]string{
+	fe := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "frontend-a", Namespace: "fn", UID: "u-fe", Annotations: map[string]string{
 		webhook.CRIUGroupAnnotation: "k1", webhook.CRIUGroupCompanionAnnotation: "true", webhook.CRIUGroupOrdinalAnnotation: "4"}}}
 	if _, err := kc.CoreV1().Pods("fn").Create(ctx, fe, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
@@ -521,7 +523,7 @@ func TestReplaceCollidingReleasesTheCompanionsSlot(t *testing.T) {
 	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	c.replaceColliding(ctx, leader, "k1", &addressCollision{Pods: []string{"fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
+	c.replaceColliding(ctx, leader, "k1", []*corev1.Pod{leader, fe}, &addressCollision{Pods: []string{"fn/frontend-a"}}, logrus.NewEntry(logrus.New()))
 	cm, _ = kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if _, held := cm.Data[claimKey("fn", 4)]; held {
 		t.Error("the replaced companion's slot is still claimed")
@@ -836,11 +838,13 @@ func TestRestoreGroup_PlaceholderWithoutAgent(t *testing.T) {
 func TestFailGroup_NIXLNodeRefusalIsNotAStall(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
+	instance := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
 	cause := fmt.Errorf("%w: %w: no nixl-resume", errCheckpointUnavailable, errNIXLResumeUnavailable)
 	// Below the node refusals' own bound (criuGroupMaxNodeRefusals), and
 	// as many as would be stalls that start the configuration cold.
 	n := min(criuGroupMaxStalls, criuGroupMaxNodeRefusals-1)
 	for range n {
+		readmit(t, kc, instance...) // each refusal is a new instance's
 		c.failGroup(ctx, leader, "k1", false, cause, logrus.NewEntry(logrus.New()))
 	}
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
@@ -862,8 +866,10 @@ func TestFailGroup_NIXLNodeRefusalIsNotAStall(t *testing.T) {
 func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
+	instance := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
 	cause := fmt.Errorf("%w: %w: no nixl-resume", errCheckpointUnavailable, errNIXLResumeUnavailable)
 	for range criuGroupMaxNodeRefusals {
+		readmit(t, kc, instance...) // each refusal is a new instance's
 		c.failGroup(ctx, leader, "k1", false, cause, logrus.NewEntry(logrus.New()))
 	}
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
@@ -900,6 +906,7 @@ func unschedulable(p *corev1.Pod) {
 func TestFailGroup_UnschedulablePlaceholdersAreNotAStall(t *testing.T) {
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
+	instance := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
 	pending := stsRank("kimi-1", "1", "2", "sts-a", false)
 	pending.Annotations[webhook.CRIUGroupAnnotation] = "k1"
 	unschedulable(&pending)
@@ -908,6 +915,7 @@ func TestFailGroup_UnschedulablePlaceholdersAreNotAStall(t *testing.T) {
 		t.Fatalf("cause %v: want errPlaceholdersUnschedulable naming fn/kimi-1", cause)
 	}
 	for range 3 {
+		readmit(t, kc, instance...) // each refusal is a new instance's
 		c.failGroup(ctx, leader, "k1", false, cause, logrus.NewEntry(logrus.New()))
 	}
 	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
@@ -1156,5 +1164,35 @@ func TestLookupCRIUGroup_SaysWhyAStalledRecordIsNotUsed(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "stalled") {
 		t.Errorf("no reason:\n%s", logs.String())
+	}
+}
+
+// namedPods reads pods names of namespace ns, in that order.
+func namedPods(t *testing.T, kc *fake.Clientset, ns string, names ...string) []*corev1.Pod {
+	t.Helper()
+	out := make([]*corev1.Pod, 0, len(names))
+	for _, n := range names {
+		p, err := kc.CoreV1().Pods(ns).Get(context.Background(), n, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// readmit adds back any of pods that is gone, as its controller would:
+// the next instance, for tests that fail one instance after another.
+func readmit(t *testing.T, kc *fake.Clientset, pods ...*corev1.Pod) {
+	t.Helper()
+	for _, p := range pods {
+		if _, err := kc.CoreV1().Pods(p.Namespace).Get(context.Background(), p.Name, metav1.GetOptions{}); err == nil {
+			continue
+		}
+		q := p.DeepCopy()
+		q.ResourceVersion = ""
+		if _, err := kc.CoreV1().Pods(p.Namespace).Create(context.Background(), q, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -50,6 +50,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
@@ -59,6 +60,19 @@ import (
 // errNotPlaceholder marks a restore refused because the target already runs
 // a GPU workload: a pod restored before, or not a placeholder at all.
 var errNotPlaceholder = errors.New("refusing to restore into a non-placeholder")
+
+// refuseRunningTarget is why a restore refuses a target pod that runs a
+// GPU process (pid): a restore of it that did not finish, while this
+// node's marker for pod uid is unsettled (errRestoreUnsettled: it may be
+// half restored), else a pod restored before or no placeholder
+// (errNotPlaceholder). A group restore counts only the latter as already
+// restored (allRefusedAsRestored).
+func (a *Agent) refuseRunningTarget(uid string, pid int) error {
+	if uid != "" && a.restoreUnsettled(types.UID(uid)) {
+		return fmt.Errorf("criu-v2: target pod runs a GPU process (pid %d) from a restore that did not finish: %w", pid, errRestoreUnsettled)
+	}
+	return fmt.Errorf("criu-v2: target pod is running a GPU workload (pid %d): %w", pid, errNotPlaceholder)
+}
 
 func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, checkpointDir string, placeholderInfo *containerd.ContainerInfo, startTime time.Time, group restoreV2Group, log *logrus.Entry) (*RestoreResult, error) {
 	if placeholderInfo == nil {
@@ -87,7 +101,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		return nil, fmt.Errorf("criu-v2: cannot verify target is a placeholder (GPU-process check failed): %w", gerr)
 	}
 	if gpuPID != 0 {
-		return nil, fmt.Errorf("criu-v2: target pod is running a GPU workload (pid %d): %w", gpuPID, errNotPlaceholder)
+		return nil, a.refuseRunningTarget(placeholderInfo.Labels["io.kubernetes.pod.uid"], gpuPID)
 	}
 
 	// The agent's CRIU reads the images where the agent keeps them.

@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -41,6 +43,10 @@ type restoredRef struct {
 	container  string
 	checkpoint string // a lone restore
 	group      string // a rank of a group restore
+	// ranks: of a group restore, every pod the group record named as
+	// restored when group was read (restoredPods, watchedPods), from the
+	// same read: the ranks its end may delete.
+	ranks map[types.UID]bool
 	// failed: a lone restore whose failure is recorded already, its
 	// placeholder not yet disposed of (restoreRecord.Failed).
 	failed bool
@@ -56,11 +62,11 @@ func (c *criuAutoRestorer) restoredBy(ctx context.Context, pod *corev1.Pod) (res
 	if key == "" || !isGroupPlaceholder(pod) {
 		return restoredRef{}, false, nil
 	}
-	container, err := c.groupRestoredContainer(ctx, key, pod.UID)
+	container, ranks, err := c.groupRestoredRanks(ctx, key, pod.UID)
 	if err != nil || container == "" {
 		return restoredRef{}, false, err
 	}
-	return restoredRef{container: container, group: key}, true, nil
+	return restoredRef{container: container, group: key, ranks: ranks}, true, nil
 }
 
 // considerRestored checks a restored pod's engine.
@@ -168,6 +174,15 @@ func onlyPlaceholderLeft(procBase string, hostPID int) bool {
 // restore (ref), not from the pod.
 func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, ref restoredRef, cause error) {
 	ctx = context.WithoutCancel(ctx)
+	if ref.group != "" && ref.ranks == nil {
+		// The ranks of the restore are not known (no record read gave
+		// them): ending a part of them would leave the rest running with
+		// their routes. Nothing is ended; the pod's next event (the
+		// informer's resync) reads the record again (restoredBy).
+		c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}).
+			Warn("CRIU group restore: the restore's ranks are not known; ending nothing, trying again on the pod's next event")
+		return
+	}
 	// A container ready with no engine in it (no readiness probe, in
 	// container discovery mode) is routed to while its registration
 	// lasts: it is removed now, not when the pod is gone, ahead of the
@@ -180,7 +195,14 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 	}
 	cause = c.a.onPodGPUFault(ctx, pod, probedContainer(pod), cause, logrus.NewEntry(c.a.log))
 	if ref.group != "" {
-		c.endGroup(ctx, pod, ref.group, true, true, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
+		// Only the ranks the record named as restored when the watch read
+		// it (the same read that found this pod) end with it: a
+		// placeholder of the instance admitted since (a rollout replaced a
+		// rank) is its own restore's. The dead pod always ends.
+		log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group})
+		owned := maps.Clone(ref.ranks)
+		owned[pod.UID] = true
+		c.endGroup(ctx, pod, ref.group, true, true, owned, cause, log)
 		return
 	}
 	id := ref.checkpoint

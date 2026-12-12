@@ -233,6 +233,15 @@ func (c *criuAutoRestorer) admitted(ctx context.Context, pod *corev1.Pod) bool {
 	return true
 }
 
+// errRestoreUnsettled marks a pod named by the marker of a restore an
+// earlier run of the agent started into it and did not finish: it may be
+// half restored, even when it runs a GPU process.
+var errRestoreUnsettled = errors.New("an unfinished restore's marker names the pod")
+
+// unsettledKey is where restore notes when it first found pod uid's
+// marker unsettled.
+func unsettledKey(uid types.UID) string { return "unsettled/" + string(uid) }
+
 // errCheckpointUnavailable marks a restore that did not run: the
 // checkpoint could not be brought to the node. It says nothing about the
 // checkpoint itself.
@@ -282,6 +291,20 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	// When the restore returned: the restored mark's time.
 	var finished time.Time
 	err := func() error {
+		// A marker of a restore an earlier run of the agent did not finish
+		// (capture_marker.go): the placeholder may be half restored, and
+		// recovery decides its fate. Nothing of a restore runs meanwhile
+		// (no claim, identity or registration); past recovery's own
+		// budget the pod is replaced as a restore that did not run.
+		if a.restoreUnsettled(uid) {
+			first, _ := c.attempted.LoadOrStore(unsettledKey(uid), time.Now())
+			if time.Since(first.(time.Time)) > recoverRetry.total {
+				c.attempted.Delete(unsettledKey(uid))
+				return fmt.Errorf("%w: an unfinished restore's marker outlived recovery", errCheckpointUnavailable)
+			}
+			return errRestoreUnsettled
+		}
+		c.attempted.Delete(unsettledKey(uid))
 		if why := c.driverMismatch(rctx, groupKey); why != "" {
 			// Not run, and not held against the capture: the replacement is
 			// admitted under the cluster's drivers as they are now.
@@ -384,6 +407,11 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	}
 	if ctx.Err() != nil {
 		return // the agent stops; the next one restores the pod
+	}
+	if errors.Is(err, errRestoreUnsettled) {
+		log.WithError(err).Warn("CRIU auto-restore: an earlier run of the agent did not finish its restore into this pod; no route is published and it is not marked restored until that restore's marker is settled")
+		c.attempted.Delete(uid) // tried again on a later event
+		return
 	}
 	if errors.Is(err, errIdentityRefused) {
 		// Nothing restored, nothing held against the capture.

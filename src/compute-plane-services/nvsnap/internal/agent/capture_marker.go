@@ -319,6 +319,24 @@ func (a *Agent) recoverMarker(ctx context.Context, name string, paths []string, 
 	return removeAll()
 }
 
+// restoreUnsettled reports whether a marker names pod uid and does not
+// say done: a capture or restore of the pod may not have finished, and
+// recovery (recoverInterruptedSources) has not settled it. A copy that
+// cannot be read counts: it may say capturing.
+func (a *Agent) restoreUnsettled(uid types.UID) bool {
+	for _, p := range a.recordPaths(captureMarkers, string(uid)+".json") {
+		b, err := readMarkerFile(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		var m captureMarker
+		if err != nil || json.Unmarshal(b, &m) != nil || m.State != markerDone {
+			return true
+		}
+	}
+	return false
+}
+
 // removeRecordFile removes a record file; a hook for tests.
 var removeRecordFile = os.Remove
 

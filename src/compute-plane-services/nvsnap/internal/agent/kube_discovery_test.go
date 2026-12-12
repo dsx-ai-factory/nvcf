@@ -1345,13 +1345,17 @@ func restoredGroupRank(name, uid string) *corev1.Pod {
 func TestFailRestoredGroupRemovesRegistrationsOnce(t *testing.T) {
 	ctx := context.Background()
 	r0, r1 := restoredGroupRank("w0", "u0"), restoredGroupRank("w1", "u1")
-	kc := k8sfake.NewSimpleClientset(r0, r1)
+	// The group record names the ranks its restore made (restoredBy).
+	record := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "nvsnap-system", Name: criuGroupConfigMapName("k1")},
+		Data: map[string]string{groupRestoredPodsKey: "u0/main,u1/main"}}
+	kc := k8sfake.NewSimpleClientset(r0, r1, record)
 	dyn := fakeDyn(workerCR("sr-1", "w0", "w0", "u0", true, workerSpec("10.0.1.5")), workerCR("sr-1", "w1", "w1", "u1", true, workerSpec("10.0.1.6")))
 	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
 	a.config.CheckpointDir = t.TempDir()
 	dyn.ClearActions()
 
-	a.criuRestorer().failRestored(ctx, r0, restoredRef{checkpoint: "abc__20261008-101010", group: "k1"}, errors.New("the restored engine is gone"))
+	ref := restoredRef{checkpoint: "abc__20261008-101010", group: "k1", ranks: map[types.UID]bool{"u0": true, "u1": true}}
+	a.criuRestorer().failRestored(ctx, r0, ref, errors.New("the restored engine is gone"))
 
 	lists := 0
 	for _, act := range dyn.Actions() {
@@ -1377,6 +1381,7 @@ func TestEndGroupKeepsAClaimedCompanionsRegistration(t *testing.T) {
 	comp := containerModeRank("sr-1", "c0", "uc", "10.0.1.7")
 	comp.Annotations = map[string]string{webhook.CRIUGroupAnnotation: "k1", webhook.CRIUGroupCompanionAnnotation: "true",
 		webhook.CRIURestoreAnnotation: "abc__20261008-101010", webhook.CRIURestoredAnnotation: "2026-12-10T00:00:00Z"}
+	comp.ResourceVersion = "1" // the fake tracker keeps resourceVersions as written
 	other := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "sr-1", Name: "other-leader", UID: "u-other"}}
 	kc := k8sfake.NewSimpleClientset(r0, comp, other)
 	podsGVR := corev1.SchemeGroupVersion.WithResource("pods")
@@ -1395,22 +1400,44 @@ func TestEndGroupKeepsAClaimedCompanionsRegistration(t *testing.T) {
 		c, _ := kc.Tracker().Get(podsGVR, "sr-1", "c0")
 		cc := c.(*corev1.Pod).DeepCopy()
 		cc.Annotations[companionClaimAnnotation] = "u-other"
+		cc.ResourceVersion = "2" // as the API server bumps it on the claim
 		if err := kc.Tracker().Update(podsGVR, cc, "sr-1"); err != nil {
 			t.Fatal(err)
 		}
 		return true, snapshot, nil
 	})
+	// Deletes honour their preconditions, as the API server does: the
+	// claim changed the companion's resourceVersion.
+	kc.PrependReactor("delete", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		d := act.(k8stesting.DeleteAction)
+		pc := d.GetDeleteOptions().Preconditions
+		if pc == nil {
+			return false, nil, nil
+		}
+		o, err := kc.Tracker().Get(podsGVR, d.GetNamespace(), d.GetName())
+		if err != nil {
+			return false, nil, nil
+		}
+		cur := o.(*corev1.Pod)
+		if (pc.UID != nil && *pc.UID != cur.UID) || (pc.ResourceVersion != nil && *pc.ResourceVersion != cur.ResourceVersion) {
+			return true, nil, apierrors.NewConflict(corev1.Resource("pods"), d.GetName(), errors.New("Precondition failed"))
+		}
+		return false, nil, nil
+	})
 	dyn := fakeDyn(workerCR("sr-1", "w0", "w0", "u0", true, workerSpec("10.0.1.5")), workerCR("sr-1", "c0", "c0", "uc", true, workerSpec("10.0.1.7")))
 	a := &Agent{kubeClient: kc, dynClient: dyn, log: logrus.New()}
 	a.config.CheckpointDir = t.TempDir()
 
-	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
+	a.criuRestorer().endGroup(ctx, r0, "k1", true, true, map[types.UID]bool{"u0": true, "uc": true}, errors.New("the restored engine is gone"), logrus.NewEntry(logrus.New()))
 
 	if !claimed {
 		t.Fatal("endGroup never listed the pods")
 	}
 	if _, err := dyn.Resource(dynamoWorkerMetadata).Namespace("sr-1").Get(ctx, "c0", metav1.GetOptions{}); err != nil {
 		t.Errorf("the claimed companion lost its registration: %v", err)
+	}
+	if p, err := kc.CoreV1().Pods("sr-1").Get(ctx, "c0", metav1.GetOptions{}); err != nil || p.UID != "uc" {
+		t.Errorf("the claimed companion was deleted (%v)", err)
 	}
 }
 

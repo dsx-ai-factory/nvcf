@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // groupRestorePodWait bounds the wait for every target pod's IP.
@@ -374,7 +376,8 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if len(failed) == 0 {
 		return res, nil
 	}
-	if allRefusedAsRestored(res.Members) {
+	unsettled := membersUnsettled(res.Members)
+	if !unsettled && allRefusedAsRestored(res.Members) {
 		// Every member already runs its restored engine: an agent that
 		// restarted after the restore, before it marked the pods.
 		log.Warn("group restore: every member already runs a restored engine; nothing to do")
@@ -385,12 +388,25 @@ func (a *Agent) groupRestore(ctx context.Context, req GroupRestoreRequest, log *
 	if !req.KeepFailedPods {
 		for _, m := range req.Members {
 			name := m.PlaceholderNamespace + "/" + m.PlaceholderPodName
-			if derr := a.kubeClient.CoreV1().Pods(m.PlaceholderNamespace).Delete(context.WithoutCancel(ctx), m.PlaceholderPodName, metav1.DeleteOptions{}); derr != nil {
+			// Only the placeholder the restore was set up for: a replacement
+			// of the same name is not this restore's to delete.
+			opts := metav1.DeleteOptions{}
+			if m.PlaceholderUID != "" {
+				uid := types.UID(m.PlaceholderUID)
+				opts.Preconditions = &metav1.Preconditions{UID: &uid}
+			}
+			if derr := a.kubeClient.CoreV1().Pods(m.PlaceholderNamespace).Delete(context.WithoutCancel(ctx), m.PlaceholderPodName, opts); derr != nil {
 				log.WithError(derr).WithField("pod", name).Warn("group restore: delete target pod after the failure")
 				continue
 			}
 			res.DeletedPods = append(res.DeletedPods, name)
 		}
+	}
+	if unsettled {
+		// A member runs a GPU process from a restore of it that did not
+		// finish: half restored, maybe. Not counted as restored, nor
+		// against the capture: the instance starts again.
+		return res, fmt.Errorf("%w: %w", errRestoreUnsettled, membersFailed("group restore", res.Session, len(res.Members), failed))
 	}
 	if nixlResumeUnavailable(res.Members) {
 		// A member's node cannot bring its paused NIXL KV connector back:
@@ -475,6 +491,14 @@ func abortedByAPeer(e string) bool {
 	return strings.Contains(e, "aborted: another pod of the instance failed to restore") ||
 		strings.Contains(e, "the other pods did not finish restoring") ||
 		e == companionNotRestored
+}
+
+// membersUnsettled reports whether a member refused the restore because
+// its pod's earlier restore did not finish (refuseRunningTarget).
+func membersUnsettled(members []GroupRestoreMemberResult) bool {
+	return slices.ContainsFunc(members, func(m GroupRestoreMemberResult) bool {
+		return strings.Contains(m.Error, errRestoreUnsettled.Error())
+	})
 }
 
 // allRefusedAsRestored reports whether every member refused the restore

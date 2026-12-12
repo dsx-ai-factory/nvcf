@@ -35,6 +35,10 @@ package agent
 // A configuration's identity pool is one unit (recordUnits): idle only
 // when every slot is, retired whole.
 //
+// Neither rule retires a record whose watched or restored ranks name a pod
+// that still exists (recordNamesLivePod): the restored-pod watch finds a
+// group rank only through its record.
+//
 // A delete names the record's resourceVersion, so a record a restore or a
 // capture updated since it was read is kept. A restore already admitted
 // from a retired record still runs: its checkpoint is in use on its node,
@@ -49,9 +53,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -75,6 +81,11 @@ const (
 	// diskWantedTTL is how long a noted need is acted on.
 	diskWantedTTL = time.Hour
 )
+
+// groupLiveAtKey in a group record is when record retirement last kept it
+// because a rank it watches still ran (RFC 3339): a use, for
+// recordLastUse.
+const groupLiveAtKey = "liveAt"
 
 // Reasons a record is retired, for nvsnap_records_retired_total.
 const (
@@ -104,7 +115,7 @@ func recordLastUse(r *corev1.ConfigMap) time.Time {
 			last = t
 		}
 	}
-	for _, k := range []string{"startedAt", "verifiedAt", groupAbandonedKey} {
+	for _, k := range []string{"startedAt", "verifiedAt", groupAbandonedKey, groupLiveAtKey} {
 		later(r.Data[k])
 	}
 	for _, e := range strings.Fields(r.Data[groupRestoresKey]) {
@@ -114,8 +125,19 @@ func recordLastUse(r *corev1.ConfigMap) time.Time {
 	return last
 }
 
-// retireRecord deletes record r unless it changed since it was read.
+// retireRecord deletes record r unless it changed since it was read, or
+// it names a rank that still runs.
 func (a *Agent) retireRecord(ctx context.Context, r *corev1.ConfigMap, reason string, fields map[string]any) bool {
+	if live, err := a.recordNamesLivePod(ctx, r.Data); live || err != nil {
+		log := a.log.WithField("record", r.Name).WithField("reason", reason)
+		if err != nil {
+			log.WithError(err).Warn("record retirement: cannot list the pods to tell whether the record's ranks still run; keeping it")
+			return false
+		}
+		log.Info("record retirement: keeping the record; a rank it watches still runs")
+		a.markRecordInUse(ctx, r, log)
+		return false
+	}
 	rv := r.ResourceVersion
 	err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Delete(ctx, r.Name,
 		metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
@@ -134,6 +156,93 @@ func (a *Agent) retireRecord(ctx context.Context, r *corev1.ConfigMap, reason st
 	metrics.CountRecordRetired(reason)
 	log.Info("record retirement: retired the record; the reaper reclaims the checkpoints it named")
 	return true
+}
+
+// recordNamesLivePod reports whether group record data d watches or last
+// restored a pod that exists: the restored-pod watch finds a group rank
+// only through its record (restoredBy), so deleting the record would
+// leave a dead engine's route in place.
+//
+// The pods come from the pass's one snapshot (withLivePods), listed at
+// the first record that needs it: after the pass read its records, so
+// never older than a record's read. An entry written since the read
+// changes the record's resourceVersion, which the delete names. Ranks
+// may run in any namespace (a replica restores across namespaces), so
+// the list is cluster-wide; it is made only in a pass that would retire
+// a record naming ranks, and a record kept for a live rank is marked in
+// use (markRecordInUse), so it is not listed for again until idle again.
+func (a *Agent) recordNamesLivePod(ctx context.Context, d map[string]string) (bool, error) {
+	uids := map[string]bool{}
+	for _, k := range []string{groupWatchedPodsKey, groupRestoredPodsKey} {
+		for _, e := range strings.Split(d[k], ",") {
+			if u, _, _ := strings.Cut(e, "/"); u != "" {
+				uids[u] = true
+			}
+		}
+	}
+	if len(uids) == 0 {
+		return false, nil
+	}
+	snap, ok := ctx.Value(livePodsKey{}).(*livePods)
+	if !ok {
+		snap = &livePods{}
+	}
+	live, err := snap.get(ctx, a)
+	if err != nil {
+		return false, err
+	}
+	for u := range uids {
+		if live[u] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// livePods is one retirement pass's list of the cluster's pod UIDs, made
+// at most once and only when a record needs it.
+type livePods struct {
+	once sync.Once
+	uids map[string]bool
+	err  error
+}
+
+type livePodsKey struct{}
+
+// withLivePods gives a retirement pass its one pod snapshot.
+func withLivePods(ctx context.Context) context.Context {
+	return context.WithValue(ctx, livePodsKey{}, &livePods{})
+}
+
+func (l *livePods) get(ctx context.Context, a *Agent) (map[string]bool, error) {
+	l.once.Do(func() {
+		pods, err := a.kubeClient.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			l.err = err
+			return
+		}
+		l.uids = make(map[string]bool, len(pods.Items))
+		for i := range pods.Items {
+			l.uids[string(pods.Items[i].UID)] = true
+		}
+	})
+	return l.uids, l.err
+}
+
+// markRecordInUse notes on record r, kept because a rank it watches still
+// runs, that it is in use now (groupLiveAtKey, read by recordLastUse): it
+// is not a retirement candidate again until idle again. Written only if r
+// is unchanged since it was read; otherwise someone used it already.
+func (a *Agent) markRecordInUse(ctx context.Context, r *corev1.ConfigMap, log *logrus.Entry) {
+	u := r.DeepCopy()
+	if u.Data == nil {
+		u.Data = map[string]string{}
+	}
+	u.Data[groupLiveAtKey] = time.Now().UTC().Format(time.RFC3339)
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Update(ctx, u, metav1.UpdateOptions{}); err != nil &&
+		!apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
+		log.WithError(err).Warn("record retirement: cannot mark the kept record in use; it is checked again on the next sweep")
+	}
 }
 
 // recordUnit is the records retired together: a configuration's record,
