@@ -881,9 +881,13 @@ func namespaceLocal(host string, place podIdentity) bool {
 	if len(labels) > 2 || etcHostsNames[strings.ToLower(host)] {
 		return false
 	}
+	if strings.Trim(host, "0123456789.") == "" {
+		return false // all digits: an address form (10.5), not a name
+	}
 	for _, l := range labels {
-		if strings.Trim(l, "0123456789") == "" || strings.Trim(l, dnsLabelChars) != "" {
-			return false // empty (a trailing dot), all digits, or no DNS label
+		// A label may be all digits: spec.hostname "0" is 0.<service>.
+		if l == "" || strings.Trim(l, dnsLabelChars) != "" {
+			return false // empty (a trailing dot) or no DNS label
 		}
 	}
 	if len(labels) == 2 {
