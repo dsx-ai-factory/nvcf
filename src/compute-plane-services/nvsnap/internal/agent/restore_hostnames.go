@@ -421,6 +421,14 @@ func captureHostNames(procBase string, pid int, podIP string, req CheckpointRequ
 // name: without case, and without a trailing dot (Go drops it).
 func hostNameKey(n string) string { return strings.TrimSuffix(strings.ToLower(n), ".") }
 
+// family is "4 " or "6 ", a key prefix by ip's address family.
+func family(ip netip.Addr) string {
+	if ip.Is4() {
+		return "4 "
+	}
+	return "6 "
+}
+
 // hostAlias is one /etc/hosts line a restore writes.
 type hostAlias struct {
 	IP    string   `json:"ip"`
@@ -553,6 +561,11 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 	}
 	var block strings.Builder
 	var collide []string
+	// The address of each family the block gives each name: a name it
+	// gives two of one family (a pod alias and a Service alias that
+	// became one name) collides, since a resolver takes the first. An
+	// IPv4 and an IPv6 address (a dual-stack pod) do not.
+	mine := map[string]netip.Addr{}
 	for _, a := range aliases {
 		ip, err := netip.ParseAddr(a.IP)
 		if err != nil || ip.Zone() != "" {
@@ -565,7 +578,10 @@ func withHostAliases(hosts []byte, aliases []hostAlias) ([]byte, error) {
 			}
 			if slices.ContainsFunc(other[hostNameKey(n)], func(o netip.Addr) bool { return o != ip }) {
 				collide = append(collide, n)
+			} else if was, ok := mine[family(ip)+hostNameKey(n)]; ok && was != ip {
+				collide = append(collide, n)
 			}
+			mine[family(ip)+hostNameKey(n)] = ip
 		}
 		if len(a.Names) > 0 {
 			block.WriteString(a.IP + "\t" + strings.Join(a.Names, " ") + "\n")
