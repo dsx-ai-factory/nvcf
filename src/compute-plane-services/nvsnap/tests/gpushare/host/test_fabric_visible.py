@@ -1486,12 +1486,13 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&mu);
         start_ctl();
         int up[2], down[2];
+        pid_t parent = getpid();
         if (!ids || pipe(up) || pipe(down)) return 3;
         pid_t k = fork();
         if (k < 0) return 3;
         if (!k) {
             close(up[0]); close(down[1]);
-            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
             start_ctl();
             pthread_mutex_lock(&mu);
             n_imps = n_maps = n_lmaps = n_xregs = n_vallocs = 0;
@@ -1534,19 +1535,31 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "fold_peer")) {
         /* A folded process that answers "ids" with $IDS_REPLY and "maps"
-         * with "no". $FOLDS: how many such processes ($ASK_SECS: the
-         * bound on asking them all). $OOM: allocations that fail as the
-         * records are folded. $CLEAN: their records are of live ids. */
+         * with $MAPS_REPLY ("no"), and counts the "ids" it is asked.
+         * $FOLDS: how many such processes ($ASK_SECS: the bound on asking
+         * them all). $NREC: records of each (XPEER_MAX + 1: they fold).
+         * $OOM: allocations that fail as they are recorded. $CLEAN: they
+         * are of live ids; $UNMAP=before|after: the first (an fd export)
+         * changes (the app unmaps it) before or after they fold; $REFOLD:
+         * then XPEER_MAX + 1 dead ones fold again. $REUSED: folded with
+         * another start time (an importer that exited, its pid reused),
+         * then the new process records dead id 5000. */
         int nf = getenv("FOLDS") ? atoi(getenv("FOLDS")) : 1, clean = getenv("CLEAN") != NULL;
-        pid_t kids[8];
-        int die[2];
-        if (pipe(die)) return 3;
+        int nrec = getenv("NREC") ? atoi(getenv("NREC")) : XPEER_MAX + 1, reused = getenv("REUSED") != NULL;
+        const char *unmap = getenv("UNMAP") ? getenv("UNMAP") : "";
+        const char *maps_reply = getenv("MAPS_REPLY") ? getenv("MAPS_REPLY") : "no";
+        pid_t kids[8], parent = getpid();
+        int die[2], cnt[2];
+        if (pipe(die) || pipe(cnt)) return 3;
         static unsigned long long live_ids[XPEER_MAX + 1];
-        if (clean) {  /* ids of this process's exports, all live */
+        if (clean) {  /* ids of this process's exports, all live; the first an fd export */
+            alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
             pthread_mutex_lock(&mu);
-            for (int i = 0; i <= XPEER_MAX; i++) live_ids[i] = xreg_id(0x100000000ULL + (CUdeviceptr)i * SZ, 0);
+            live_ids[0] = xreg_id(0x10000000, 0);
+            for (int i = 1; i <= XPEER_MAX; i++) live_ids[i] = xreg_id(0x100000000ULL + (CUdeviceptr)i * SZ, 0);
             pthread_mutex_unlock(&mu);
         }
+        if (!strcmp(unmap, "before") && w_unmap(0x10000000, SZ)) return 3;  /* the app keeps the handle */
         for (int f = 0; f < nf && f < 8; f++) {
             int up[2];
             if (pipe(up)) return 3;
@@ -1555,7 +1568,9 @@ int main(int argc, char **argv)
             if (!k) {
                 close(up[0]);
                 close(die[1]);
-                prctl(PR_SET_PDEATHSIG, SIGKILL);
+                close(cnt[0]);
+                /* Never outlives the probe, even one killed before this. */
+                if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
                 struct sockaddr_un a;
                 socklen_t len = sock_addr(getpid(), &a);
                 int l = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
@@ -1569,8 +1584,11 @@ int main(int argc, char **argv)
                     int s = accept(l, NULL, NULL);
                     if (s < 0) continue;
                     char buf[256]; int fd;
-                    if (msg_recv(s, buf, sizeof(buf), &fd) == 0)
-                        msg_send(s, !strncmp(buf, "ids ", 4) ? getenv("IDS_REPLY") : "no", -1);
+                    if (msg_recv(s, buf, sizeof(buf), &fd) == 0) {
+                        int ids = !strncmp(buf, "ids ", 4);
+                        if (ids && write(cnt[1], "i", 1) != 1) _exit(1);
+                        msg_send(s, ids ? getenv("IDS_REPLY") : maps_reply, -1);
+                    }
                     close(s);
                 }
             }
@@ -1582,14 +1600,22 @@ int main(int argc, char **argv)
 #ifdef XANY_ASK_SECS
         if (getenv("ASK_SECS")) xany_ask_secs = atof(getenv("ASK_SECS"));
 #endif
+        close(cnt[1]);
         pthread_mutex_lock(&mu);
         probe_oom = getenv("OOM") ? atoi(getenv("OOM")) : 0;
         for (int f = 0; f < nf && f < 8; f++) {
             char st; unsigned long long ks = 0;
             proc_start(kids[f], &st, &ks);
-            for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(clean ? live_ids[i] : 1001 + (unsigned long long)i, kids[f], ks);
+            for (int i = 0; i < nrec && i <= XPEER_MAX; i++)
+                xpeer_put(clean ? live_ids[i] : 1001 + (unsigned long long)i, kids[f], reused ? ks + 1 : ks);
+            if (getenv("REFOLD"))
+                for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(20001 + (unsigned long long)i, kids[f], ks);
+            if (reused) xpeer_put(5000, kids[f], ks);
         }
         probe_oom = 0;
+        pthread_mutex_unlock(&mu);
+        if (!strcmp(unmap, "after") && w_unmap(0x10000000, SZ)) return 3;
+        pthread_mutex_lock(&mu);
         if (getenv("ZOMBIE")) {
             close(die[0]);
             close(die[1]);  /* each one exits */
@@ -1611,6 +1637,9 @@ int main(int argc, char **argv)
         printf("secs=%.0f\nquiesce=%s\n", secs() - t0, rep[0] ? rep : "ok");
         gate_open();
         for (int f = 0; f < nf && f < 8; f++) { kill(kids[f], SIGKILL); waitpid(kids[f], NULL, 0); }
+        int asked = 0;
+        for (char d; read(cnt[0], &d, 1) == 1;) asked++;  /* every writer is gone */
+        printf("ids_asked=%d\n", asked);
         return 0;
     }
     if (!strcmp(c, "ids_many")) {
@@ -1618,12 +1647,13 @@ int main(int argc, char **argv)
         int nimp = getenv("NIMP") ? atoi(getenv("NIMP")) : 2000;
         start_ctl();
         int up[2], down[2];
+        pid_t parent = getpid();
         if (pipe(up) || pipe(down)) return 3;
         pid_t k = fork();
         if (k < 0) return 3;
         if (!k) {
             close(up[0]); close(down[1]);
-            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(1);
             start_ctl();
             pthread_mutex_lock(&mu);
             n_imps = n_maps = n_lmaps = n_xregs = n_vallocs = 0;
@@ -1648,10 +1678,40 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&mu);
         char rep[512];
         do_quiesce(rep, sizeof(rep));
-        printf("quiesce=%s\n", rep[0] ? rep : "ok");
+        /* Which of its ids are recorded again (its reply, all of them). */
+        int again = 0;
+        for (int i = 0; i < nimp; i++) {
+            int has = 0;
+            for (int j = 0; !has && j < n_xpeers; j++)
+                has = xpeers[j].pid == k && xpeers[j].id == 10000000000000000000ULL + i;
+            again += has;
+        }
+        printf("quiesce=%s\nrecorded_again=%d\n", rep[0] ? rep : "ok", again);
         gate_open();
         if (write(down[1], "x", 1) != 1) return 5;
         waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "fold_reused")) {
+        /* An importer whose records were folded exited and was reaped; its
+         * pid is now another live process's (here the test runner's, which
+         * has no control socket). Its start time: the exited one's. */
+        char st;
+        unsigned long long was = 0;
+        pid_t gone = fork();
+        if (gone < 0) return 3;
+        if (!gone) { pause(); _exit(0); }
+        if (proc_start(gone, &st, &was) != 0 || !was) return 4;
+        kill(gone, SIGKILL);
+        waitpid(gone, NULL, 0);
+        pthread_mutex_lock(&mu);
+        for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(1000 + i, getppid(), was);
+        printf("folded=%d dirty=%d\n", n_xanys, n_xanys ? xanys[0].dirty : -1);
+        pthread_mutex_unlock(&mu);
+        char rep[512];
+        do_quiesce(rep, sizeof(rep));
+        printf("quiesce=%s\n", rep[0] ? rep : "ok");
+        gate_open();
         return 0;
     }
     if (!strcmp(c, "xpeer_churn")) {
@@ -2695,10 +2755,26 @@ class FabricVisible(unittest.TestCase):
         # start time differs; the prune must not drop it unasked.
         out = self.probe("xpeers_full_restored")
         self.assertEqual((out["full"], out["recorded"], out["folded"]), ("4096", "1", "1"), out)
-        # Review of f21746882: a folded process is never cleared by its
-        # start time (a restored importer's differs too): it is asked,
-        # and this one (the test runner) cannot answer.
-        self.assertTrue(out["quiesce"].startswith("err busy (pid %d, which may map exports" % os.getpid()), out)
+        # At quiesce a folded process is cleared by its start time, as a
+        # record is: after a restore "load" has made it unknown first.
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_folded_importer_whose_pid_is_reused_is_cleared_unasked(self):
+        # Review of 610a18b47: the importer exited and its pid is a live
+        # process's now, with no control socket: not busy forever.
+        out = self.probe("fold_reused")
+        self.assertEqual((out["folded"], out["dirty"]), ("1", "1"), out)
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_folded_importer_whose_pid_is_reused_keeps_the_new_identity(self):
+        # Review of 610a18b47 (CodeRabbit): the new process at the pid
+        # records a dead id of ours. Asking the folded one recorded the
+        # reply with the old start time, and the record was then cleared
+        # unasked by it. It is asked "maps" and still maps it: refused.
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids 5000", "MAPS_REPLY": "yes", "REUSED": "1"})
+        self.assertEqual(out["folded"], "1", out)
+        self.assertEqual(out["ids_asked"], "0", out)
+        self.assertTrue(out["quiesce"].startswith("err export id 5000 was freed by this process while pid "), out)
 
     def test_folded_importer_restored_is_still_asked(self):
         # Review of f21746882 (P2): "load" makes every recorded start time
@@ -2729,8 +2805,11 @@ class FabricVisible(unittest.TestCase):
 
     def test_folded_importer_with_most_ids_is_recorded_again(self):
         # 2000 large ids fit one reply (the old 32 KiB reply did not).
+        # Each is recorded again, and the shim peer still maps them: refused.
         out = self.probe("ids_many", stub_env={"NIMP": "2000"})
-        self.assertFalse(out["quiesce"].startswith(("err busy", "err pid ")), out)
+        self.assertEqual(out["recorded_again"], "2000", out)
+        self.assertTrue(out["quiesce"].startswith("err export id 1000000000000000"), out)
+        self.assertIn(" was freed by this process while pid ", out["quiesce"], out)
 
     def test_folded_again_while_asked_is_refused(self):
         # Review of f21746882 (M10): two processes each answer 4096 dead
@@ -2748,6 +2827,11 @@ class FabricVisible(unittest.TestCase):
         # and every quiesce refuses.
         out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids", "OOM": "1"})
         self.assertEqual(out["lost"], "0", out)
+        # Review of 610a18b47 (N7): the one folded for want of memory, of
+        # a dead id, is asked (its answer here: busy).
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "err busy", "OOM": "1", "NREC": "1"})
+        self.assertEqual((out["lost"], out["folded"], out["recorded"]), ("0", "1", "0"), out)
+        self.assertTrue(out["quiesce"].startswith("err busy (pid "), out)
         out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids", "OOM": "100000"})
         self.assertEqual(out["lost"], "1", out)
         self.assertTrue(out["quiesce"].startswith("err export importers were not all recorded (out of memory)"), out)
@@ -2758,6 +2842,18 @@ class FabricVisible(unittest.TestCase):
         out = self.probe("fold_peer", stub_env={"IDS_REPLY": "err busy", "CLEAN": "1"})
         self.assertEqual(out["folded"], "1", out)
         self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual(out["ids_asked"], "0", out)
+
+    def test_folded_importer_is_asked_once_an_id_of_it_changes(self):
+        # Review of 610a18b47: folded clean, it is asked when one of its
+        # ids changes (the app unmaps it) after the fold (N4), when it was
+        # changed at the fold (N6), or when it is folded again with dead
+        # records (N2). Its answer here: busy.
+        for env in ({"UNMAP": "after"}, {"UNMAP": "before"}, {"REFOLD": "1"}):
+            out = self.probe("fold_peer", stub_env=dict(env, IDS_REPLY="err busy", CLEAN="1"))
+            self.assertEqual(out["folded"], "1", (env, out))
+            self.assertEqual(out["ids_asked"], "1", (env, out))
+            self.assertTrue(out["quiesce"].startswith("err busy (pid "), (env, out))
 
     def test_folded_importer_that_exited_is_cleared_unasked(self):
         # A zombie maps nothing (and cannot answer): cleared, not busy.
@@ -2771,8 +2867,10 @@ class FabricVisible(unittest.TestCase):
         out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids", "FOLDS": "2", "ASK_SECS": "0"})
         self.assertTrue(out["quiesce"].startswith("err busy (processes that may map exports of this process did not "
                                                   "all answer which within 0 s)"), out)
+        self.assertEqual(out["ids_asked"], "1", out)  # the second is never asked
         out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids", "FOLDS": "2"})
         self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual(out["ids_asked"], "2", out)
 
     def test_live_request_logs_no_stale_reply(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "livelog"], capture_output=True, text=True, timeout=60)

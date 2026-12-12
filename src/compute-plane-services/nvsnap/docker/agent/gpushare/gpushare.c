@@ -2173,9 +2173,11 @@ static void do_quiesce(char *reply, size_t n)
      * answers at once. Refused before any rank releases. */
     /* Folded records (xanys) first: each process that may map an id of
      * ours that died or changed (dirty) says which of our ids it still
-     * maps, and those are recorded again (and asked below). Never cleared
-     * by start time: its ids are not known, and a restored importer's
-     * start time differs too. All asks together are bounded
+     * maps, and those are recorded again (and asked below), with the
+     * folded start time: the process's own (it was not gone by it), or
+     * unknown after a restore. Cleared unasked as a record is: gone,
+     * exited, or its pid another process's now (a restore made every
+     * start time unknown, see do_load). All asks together are bounded
      * (XANY_ASK_SECS): past that, busy. */
     if (!reply[0] && xanys_lost)
         snprintf(reply, n, "err export importers were not all recorded (out of memory): one may map an export this "
@@ -2185,7 +2187,7 @@ static void do_quiesce(char *reply, size_t n)
     for (int i = n_xanys - 1; !reply[0] && i >= 0; i--) {
         struct xany a = xanys[i];
         if (!a.dirty) continue;
-        if (pid_gone(a.pid, a.start, 0)) {
+        if (pid_gone(a.pid, a.start, 1)) {
             DEL(xanys, i);
             continue;
         }

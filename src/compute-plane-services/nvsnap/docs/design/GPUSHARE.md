@@ -762,9 +762,10 @@ rollback.
   records was of such an id), `quiesce` asks it `ids <pid>` (the ids of
   this process it still maps) and records those again, to be asked as
   below; a folded process none of whose ids died or changed is not
-  asked, as a record of a live id is not. A folded process is never
-  cleared by its start time (`load` makes it unknown, as every recorded
-  one): only when it is gone or exited, or answers. Nothing is dropped
+  asked, as a record of a live id is not. A folded process is cleared
+  unasked as a record is: gone, exited, or its pid another process's now
+  (start time known and different; `load` makes every recorded start
+  time unknown, folded ones too). Nothing is dropped
   and no refusal is latched: a long-lived importer that opens and closes
   many exports is asked once. A process that does not answer, or answers
   anything but `ids` and ids, refuses as `busy`, and so does a quiesce
