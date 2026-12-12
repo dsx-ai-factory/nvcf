@@ -156,6 +156,9 @@ type plantedLogs struct {
 	// failAfter, when set, is the error a read's stream returns once its
 	// body is read: a read cut midway.
 	failAfter func(opts *corev1.PodLogOptions) error
+	// get, when set, runs before each pod read, under the read's context;
+	// its error is the read's.
+	get func(ctx context.Context) error
 }
 
 // failingReader returns err on every read.
@@ -180,6 +183,15 @@ type plantedPods struct {
 	typedcorev1.PodInterface
 	ns string
 	p  plantedLogs
+}
+
+func (p plantedPods) Get(ctx context.Context, name string, opts metav1.GetOptions) (*corev1.Pod, error) {
+	if p.p.get != nil {
+		if err := p.p.get(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return p.PodInterface.Get(ctx, name, opts)
 }
 
 func (p plantedPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.Request {
@@ -857,6 +869,32 @@ func TestFirstFailedRunLogGivesUpOnceItsLogIsGone(t *testing.T) {
 	}
 	if n := strings.Count(out, "the first failed run's log is gone"); n != 1 {
 		t.Errorf("given up %d times, want 1:\n%s", n, out)
+	}
+}
+
+// Whether a pending first run's log is gone is read within the evidence
+// budget: a pod read that stalls does not hold the pod informer's handler,
+// and an unknown count is not gone.
+func TestFirstRunReadGoneIsBounded(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	withBudget(t, 200*time.Millisecond)
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	a.kubeClient = plantedLogs{Interface: cs, get: func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(30 * failureEvidenceBudget):
+			return errors.New("stalled read answered late")
+		}
+	}}
+	r := &firstRunRead{pod: pod, container: "engine"}
+	start := time.Now()
+	gone := r.gone(context.Background(), a)
+	if took := time.Since(start); gone || took > failureEvidenceBudget+2*time.Second {
+		t.Errorf("gone %v after %s; want false within %s", gone, took, failureEvidenceBudget)
 	}
 }
 

@@ -1664,8 +1664,12 @@ type firstRunRead struct {
 // gone is whether the run's log can no longer be read: the kubelet keeps
 // the current run's and the previous run's, so the run is gone once the
 // container restarted past the previous run (once since, for a previous
-// run; twice, for a current one). An unknown live count is not gone.
+// run; twice, for a current one). An unknown live count is not gone. The
+// read is bounded by the evidence budget, so a stalled API server cannot
+// hold the pod informer's handler.
 func (r *firstRunRead) gone(ctx context.Context, a *Agent) bool {
+	ctx, cancel := context.WithTimeout(ctx, failureEvidenceBudget)
+	defer cancel()
 	was, _ := containerRestartCount(r.pod, r.container)
 	now, ok := a.liveRestartCount(ctx, r.pod, r.container)
 	if !ok {
