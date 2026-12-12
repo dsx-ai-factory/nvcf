@@ -161,7 +161,16 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 	if err := a.ensureLocalIn(ctx, stage, id, false); err != nil {
 		return err
 	}
-	return a.installStagedCachedir(id, filepath.Join(stage, id))
+	if err := a.installStagedCachedir(id, filepath.Join(stage, id)); err != nil {
+		return err
+	}
+	// A source only once the capture is published here.
+	if a.config.CatalogURL != "" {
+		if err := a.registerAsPeer(ctx, id); err != nil {
+			a.log.WithError(err).WithField("capture", id).Warn("cachedir: cannot advertise this node as the capture's source")
+		}
+	}
+	return nil
 }
 
 // installStagedCachedir moves the capture staged at staged into capture

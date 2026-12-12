@@ -5,6 +5,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"path"
 	"testing"
 
@@ -238,11 +239,8 @@ func TestCachedirRestore_LeavesAPodWhoseCachePlaceIsTaken(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			patches, err := m.tryL2CacheDir(context.Background(), pod, "abc", checkpointstore.Manifest{Hash: "abc", CaptureMethod: "cachedir",
 				CacheEnv: map[string]string{"TORCHINDUCTOR_CACHE_DIR": "/opt/nvsnap/cache/torchinductor"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(patches) != 0 {
-				t.Errorf("decorated: %v", patches)
+			if !errors.Is(err, errCachedirNotDecorated) || len(patches) != 0 {
+				t.Errorf("not refused: %v, %v", err, patches)
 			}
 		})
 	}
@@ -263,5 +261,74 @@ func TestCachedirCapture_LeavesAPodWithAVolumeOfTheCachedirsName(t *testing.T) {
 	}
 	if p := m.cacheDirVolumeOnly(pod, &pod.Spec.Containers[0]); len(p) != 0 {
 		t.Errorf("cachedir volume injected: %v", p)
+	}
+}
+
+// A cachedir restore the restore refuses (the workload mounts its own
+// volume at <cachedir>/cache) stays refused through the whole admission:
+// it does not fall through to the L1 path, which would mount the capture
+// read-only at the cachedir.
+func TestMutate_RefusedCachedirRestoreDoesNotFallThroughToL1(t *testing.T) {
+	b := newBackend(t)
+	hash := "c1656e2e36d50f26b5dad10f151faef45ced9cc80f9ff6cdb4f8140eb03860da"
+	manifest := checkpointstore.Manifest{CaptureMethod: "cachedir",
+		SourcePodMeta: map[string]string{checkpointstore.SourceNamespaceMetaKey: "ns"},
+		Volumes:       []checkpointstore.VolumeMeta{{Name: cacheDirVolumeName, MountPath: "/opt/nvsnap", Type: "emptyDir", FileCount: 1, SizeBytes: 1}}}
+	if _, err := b.Put(context.Background(), hash, []checkpointstore.CaptureSource{{SrcPath: srcForManifest(t, manifest)}}, manifest); err != nil {
+		t.Fatal(err)
+	}
+	m := &Mutator{Backend: b, CacheDir: "/opt/nvsnap", L2Backend: &stubL2Backend{mountResult: checkpointstore.PodMount{
+		Volume: corev1.Volume{Name: "x", VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox-abc"}}},
+	}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: "ns", Annotations: map[string]string{RestoreFromAnnotation: hash}},
+		Spec: corev1.PodSpec{
+			Volumes:    []corev1.Volume{{Name: "own", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+			Containers: []corev1.Container{{Name: "vllm", VolumeMounts: []corev1.VolumeMount{{Name: "own", MountPath: "/opt/nvsnap/cache"}}}},
+		}}
+	patches, err := m.Mutate(context.Background(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := applyPatches(t, pod, patches)
+	assertPodSpecValid(t, got)
+	for _, vm := range got.Spec.Containers[0].VolumeMounts {
+		if path.Clean(vm.MountPath) == "/opt/nvsnap" {
+			t.Errorf("the refused restore mounted the capture at the cachedir: %+v", vm)
+		}
+	}
+}
+
+// A model-volume fallback pod whose workload declares its own
+// nvsnap-cachedir volume, mounted only by a sidecar, gets no cachedir env
+// in main (main has no cachedir mounted) and no seed into the sidecar's
+// volume; the model landing's own patches stay.
+func TestCRIUFallbackSidecarOwnsTheCachedirName(t *testing.T) {
+	id := FallbackCaptureID("k", 0)
+	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: cacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+	pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "sidecar", Image: "busybox",
+		VolumeMounts: []corev1.VolumeMount{{Name: cacheDirVolumeName, MountPath: "/side"}}})
+	patches, err := m.Mutate(context.Background(), pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := applyPatches(t, pod, patches)
+	assertPodSpecValid(t, got)
+	if initNamed(got, fallbackSeedInit) != nil {
+		t.Error("a seed copies the capture into the sidecar's volume")
+	}
+	env := fbEnv(got.Spec.Containers[0])
+	for _, name := range []string{"TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR", "HF_MODULES_CACHE"} {
+		if v, ok := env[name]; ok {
+			t.Errorf("main has %s=%s, under a cachedir it does not mount", name, v)
+		}
+	}
+	claim := false
+	for _, v := range got.Spec.Volumes {
+		claim = claim || v.PersistentVolumeClaim != nil
+	}
+	if !claim {
+		t.Errorf("the model landing's own patches were dropped too: %v", got.Spec.Volumes)
 	}
 }

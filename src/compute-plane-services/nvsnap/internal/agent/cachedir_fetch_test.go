@@ -7,9 +7,13 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +27,12 @@ import (
 // its own, as a peer agent does; it returns the peer's URL.
 func cachedirPeer(t *testing.T, id string) string {
 	t.Helper()
+	return cachedirPeerVia(t, id, nil)
+}
+
+// cachedirPeerVia is cachedirPeer with each request passed through mw.
+func cachedirPeerVia(t *testing.T, id string, mw func(http.Handler) http.Handler) string {
+	t.Helper()
 	src := newTestAgent(t, t.TempDir())
 	if _, err := src.captureCachedir(cacheTree(t), id, nil); err != nil {
 		t.Fatal(err)
@@ -30,7 +40,11 @@ func cachedirPeer(t *testing.T, id string) string {
 	router := mux.NewRouter()
 	router.HandleFunc("/v1/checkpoints/{id}/manifest", src.checkpointManifestHandler).Methods("GET")
 	router.HandleFunc("/v1/checkpoints/{id}/file", src.readCheckpointFileHandler).Methods("GET")
-	srv := httptest.NewServer(router)
+	var h http.Handler = router
+	if mw != nil {
+		h = mw(router)
+	}
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	return srv.URL
 }
@@ -191,7 +205,7 @@ func TestRetireCachedirCaptureUnderItsLock(t *testing.T) {
 // A fetch that succeeds while this node's writer makes its final check
 // of the same capture waits for the writer, and keeps what it published:
 // the fetched copy is not moved over the writer's files.
-func TestCachedirSuccessfulFetchDuringRecaptureWaitsForTheWriter(t *testing.T) {
+func TestConcurrentSafeCachedirSuccessfulFetchDuringRecaptureWaitsForTheWriter(t *testing.T) {
 	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
 	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
 	defer func(h func(string)) { onCachedirStateEntry = h }(onCachedirStateEntry)
@@ -271,5 +285,122 @@ func TestCachedirInstallKeepsAWholeCapture(t *testing.T) {
 	assertPublishedWhole(t, a, id)
 	if man, err := readCachedirManifest(filepath.Join(a.config.CheckpointDir, id)); err != nil || man.Node != "writer" {
 		t.Errorf("the whole capture was replaced: %+v, %v", man, err)
+	}
+}
+
+// A fetched capture that cannot be installed leaves this node
+// unregistered: the catalog lists a node as a source only once the
+// capture is published here.
+func TestCachedirFetchRegistersOnlyAfterInstall(t *testing.T) {
+	id := webhook.FallbackCaptureID("k", 0)
+	catalogURL, peerAdds := fakeCatalog(t, []map[string]string{{"node_name": "node-A", "agent_url": cachedirPeer(t, id)}})
+	a, dir := receiverAgent(t, catalogURL)
+	// The capture's directory cannot be made: the install fails.
+	plant(t, filepath.Join(dir, id), "not a directory")
+	if err := a.fetchCachedirCapture(context.Background(), id); err == nil {
+		t.Fatal("installed into a directory that cannot exist")
+	}
+	if n := atomic.LoadInt32(peerAdds); n != 0 {
+		t.Errorf("registered as a source %d times with nothing published", n)
+	}
+	if got := stagingEntries(t, a); len(got) != 0 {
+		t.Errorf("staging left behind: %v", got)
+	}
+}
+
+// A fetch whose download is under way when this node's writer publishes
+// the same capture keeps the writer's: the download completes into
+// staging, and the install finds the capture whole and drops its copy.
+func TestConcurrentSafeCachedirDownloadFinishingAfterTheWriterKeepsTheWritersCapture(t *testing.T) {
+	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
+	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
+	cachedirWarmup, cachedirSettle = 0, 0
+	pod := hostilePod(t, nil, func(string) {})
+	fakeProcs(t, pod, []string{"TORCHINDUCTOR_CACHE_DIR=/opt/nvsnap/cache/torchinductor"})
+	a, _ := fallbackAgent(t)
+	ctx := context.Background()
+	key := fnKey(t, a)
+	id := webhook.FallbackCaptureID(key, 1)
+	// The peer holds the first file request until the writer has published.
+	reached, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	peer := cachedirPeerVia(t, id, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/file") {
+				once.Do(func() { close(reached) })
+				<-release
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	catalogURL, peerAdds := fakeCatalog(t, []map[string]string{{"node_name": "node-A", "agent_url": peer}})
+	a.config.CatalogURL, a.config.NodeIP, a.config.ListenAddr = catalogURL, "10.0.0.99", ":8081"
+	a.peerURLCheck = func(context.Context, string, string) string { return "" }
+	r := record(criuGroupConfigMapName(key), map[string]string{"state": "failed", "captures": "1", groupAgentBundleKey: fbBundle})
+	if _, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).Create(ctx, &r, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	servePod(t, a, pod)
+	fetched := make(chan error, 1)
+	go func() { fetched <- a.fetchCachedirCapture(ctx, id) }()
+	select {
+	case <-reached:
+	case err := <-fetched:
+		t.Fatalf("the fetch ended before its download: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the download never started")
+	}
+	if again, err := (&criuAutoRestorer{a: a}).captureFallbackRank(ctx, pod); err != nil || again {
+		close(release)
+		t.Fatalf("capture: %v, again %v", err, again)
+	}
+	close(release)
+	select {
+	case err := <-fetched:
+		if err != nil {
+			t.Errorf("the fetch: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the fetch never ended")
+	}
+	assertPublishedWhole(t, a, id)
+	if man, err := readCachedirManifest(filepath.Join(a.config.CheckpointDir, id)); err != nil || man.Node != a.config.NodeName {
+		t.Errorf("the published capture is not the writer's: %+v, %v", man, err)
+	}
+	if n := atomic.LoadInt32(peerAdds); n == 0 {
+		t.Error("the node did not register as a source once the capture was published")
+	}
+	if got := stagingEntries(t, a); len(got) != 0 {
+		t.Errorf("staging left behind: %v", got)
+	}
+}
+
+// The shared tiers register a fetch only when it lands in place: a
+// cachedir capture copied from the FSStore into staging is not this
+// node's to serve until it is installed, and here the install fails.
+func TestCachedirFetchFromTheSharedStoreRegistersOnlyAfterInstall(t *testing.T) {
+	id := webhook.FallbackCaptureID("k", 0)
+	catalogURL, peerAdds := fakeCatalog(t, nil)
+	a, dir := receiverAgent(t, catalogURL)
+	src := newTestAgent(t, t.TempDir())
+	if _, err := src.captureCachedir(cacheTree(t), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	store := t.TempDir()
+	if err := parallelCopyTree(context.Background(), filepath.Join(src.config.CheckpointDir, id), filepath.Join(store, id), 1); err != nil {
+		t.Fatal(err)
+	}
+	// The FSStore lists a checkpoint by its inventory.
+	plant(t, filepath.Join(store, id, "inventory.img"), "x")
+	a.fsStore = newFSStore(store, a.log)
+	plant(t, filepath.Join(dir, id), "not a directory")
+	if err := a.fetchCachedirCapture(context.Background(), id); err == nil {
+		t.Fatal("installed into a directory that cannot exist")
+	}
+	if n := atomic.LoadInt32(peerAdds); n != 0 {
+		t.Errorf("registered as a source %d times with nothing published", n)
+	}
+	if got := stagingEntries(t, a); len(got) != 0 {
+		t.Errorf("staging left behind: %v", got)
 	}
 }

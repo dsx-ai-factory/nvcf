@@ -48,7 +48,7 @@ func assertPublishedWhole(t *testing.T, a *Agent, id string) {
 // capture) while the writer makes its final check of the tree. The
 // failed fetch removes nothing of the writer's, and the writer marks the
 // capture ready only with every file its manifest lists in place.
-func TestCachedirFailedFetchDuringRecaptureNeverPublishesAnEmptyCapture(t *testing.T) {
+func TestConcurrentSafeCachedirFailedFetchDuringRecaptureNeverPublishesAnEmptyCapture(t *testing.T) {
 	defer func(r, p string) { cachedirPodsRoot, cachedirProcRoot = r, p }(cachedirPodsRoot, cachedirProcRoot)
 	defer func(w, s time.Duration) { cachedirWarmup, cachedirSettle = w, s }(cachedirWarmup, cachedirSettle)
 	defer func(h func(string)) { onCachedirStateEntry = h }(onCachedirStateEntry)

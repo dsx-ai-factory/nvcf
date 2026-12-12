@@ -753,6 +753,12 @@ func (m *Mutator) modelCacheEnvPatches(ctx context.Context, pod *corev1.Pod, mai
 		return nil
 	}
 	root := path.Join(m.CacheDir, "cache")
+	// The local cachedir the capture reads. The cache env, the module
+	// cache and any seed need it mounted in main: a pod whose own volume
+	// carries the cachedir's name elsewhere (a sidecar's) gets none of
+	// them, only the model landing's own patches.
+	vol := m.cacheDirVolumeOnly(pod, main)
+	wired := patchesAddVolume(vol, cacheDirVolumeName) || mountsCachedir(main, m.CacheDir)
 	patches := make([]PatchOp, 0, 8)
 	if main.Env == nil {
 		patches = append(patches, PatchOp{Op: "add", Path: fmt.Sprintf("/spec/containers/%d/env", m.MainContainer), Value: []any{}})
@@ -760,8 +766,10 @@ func (m *Mutator) modelCacheEnvPatches(ctx context.Context, pod *corev1.Pod, mai
 	// Caches under this branch's root; the model stays with the landing
 	// volume, which the chart addresses itself; switches as written
 	// (reader_steps.go, one rule for both branches).
-	for _, e := range m.cacheEnvFor(root, "") {
-		patches = append(patches, appendEnv(m.MainContainer, e))
+	if wired {
+		for _, e := range m.cacheEnvFor(root, "") {
+			patches = append(patches, appendEnv(m.MainContainer, e))
+		}
 	}
 	// The cache env moves HOME, and an engine that relies on the Hugging
 	// Face default finds its cache through HOME: it would look under the
@@ -780,16 +788,16 @@ func (m *Mutator) modelCacheEnvPatches(ctx context.Context, pod *corev1.Pod, mai
 	// its own place in the cachedir volume, writable whatever the root
 	// filesystem, beside the captured subtree: never captured nor seeded
 	// (CachedirScratchDirs), unless the chart placed it itself.
-	if (pinned || hfHomeUnderLanding(main, land)) && !hasEnv(main, "HF_MODULES_CACHE") {
+	if wired && (pinned || hfHomeUnderLanding(main, land)) && !hasEnv(main, "HF_MODULES_CACHE") {
 		patches = append(patches, appendEnv(m.MainContainer, corev1.EnvVar{Name: "HF_MODULES_CACHE", Value: path.Join(m.CacheDir, CachedirScratchDirs["HF_MODULES_CACHE"])}))
 	}
-	// The local cachedir the capture reads, and the per-key cache set
-	// that shares the compile caches between pods of one configuration.
-	patches = append(patches, m.cacheDirVolumeOnly(pod, main)...)
+	// The per-key cache set that shares the compile caches between pods
+	// of one configuration, or the fallback's capture, seeds the cachedir.
+	patches = append(patches, vol...)
+	if !wired {
+		return patches // the pod brought its own volume there; nothing to seed into
+	}
 	if fallback {
-		if !podHasVolume(pod, cacheDirVolumeName) && !patchesAddVolume(patches, cacheDirVolumeName) {
-			return patches // the pod brought its own volume there; nothing to seed into
-		}
 		return append(patches, m.fallbackPatches(pod, main, fb)...)
 	}
 	return m.cacheVolumePatches(ctx, pod, main, m.logger().WithFields(logrus.Fields{"pod": election.PodIdentity(pod), "model": uri}), patches)
@@ -852,6 +860,16 @@ func hfHomeUnderLanding(main *corev1.Container, land modelid.Landing) bool {
 	hf = path.Clean(hf)
 	for _, base := range []string{landingMount(land), land.Path} {
 		if base != "" && (hf == base || strings.HasPrefix(hf, base+"/")) {
+			return true
+		}
+	}
+	return false
+}
+
+// mountsCachedir reports whether c mounts the cachedir volume at cacheDir.
+func mountsCachedir(c *corev1.Container, cacheDir string) bool {
+	for _, vm := range c.VolumeMounts {
+		if vm.Name == cacheDirVolumeName && path.Clean(vm.MountPath) == path.Clean(cacheDir) {
 			return true
 		}
 	}

@@ -51,6 +51,7 @@ package webhook
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -776,6 +777,12 @@ func cacheDirVolumeMeta(cacheDir, namespace string) checkpointstore.VolumeMeta {
 	}
 }
 
+// errCachedirNotDecorated: the pod's own cachedir wiring (or a volume or
+// mount where the restore puts its own) refuses the cachedir restore. The
+// pod is left without any cachedir restore, L1 included: a caller must not
+// fall through to another restore of the same capture.
+var errCachedirNotDecorated = errors.New("the pod is not decorated with a cachedir restore")
+
 // cacheDirRestorePatches builds the cachedir restore decoration around a
 // rox volume: the rox mounted read-only at m.CacheDir, a writable emptyDir
 // shadowing the cache subtree seeded from the rox, the page-cache prewarm,
@@ -795,18 +802,18 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	cacheSub := filepath.Join(m.CacheDir, "cache")
 	for _, vm := range main.VolumeMounts {
 		if vm.Name == cacheDirVolumeName || vm.MountPath == m.CacheDir {
-			return nil, nil // already wired
+			return nil, fmt.Errorf("%w: main already mounts the cachedir", errCachedirNotDecorated)
 		}
 		// The workload mounts its own volume where the restore puts the
 		// writable cache: a second mount there is rejected.
 		if path.Clean(vm.MountPath) == cacheSub {
-			return nil, nil
+			return nil, fmt.Errorf("%w: main mounts its own volume at %s", errCachedirNotDecorated, cacheSub)
 		}
 	}
 	// The rox keeps its name (the agent and the seed find the cachedir by
 	// it): a pod that declares a volume of that name is not decorated.
 	if podHasVolume(pod, cacheDirVolumeName) {
-		return nil, nil
+		return nil, fmt.Errorf("%w: the pod declares a volume named %s", errCachedirNotDecorated, cacheDirVolumeName)
 	}
 	// The restore's own emptyDirs take a name no volume of the pod has:
 	// a second volume of one name makes the pod invalid.

@@ -897,6 +897,13 @@ func (m *Mutator) mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 			m.logger().WithField("hash", checkpointstore.ShortHash(hash)).
 				Debug("CRIU capture: L2 rox PVC not injected; agent restores criu-v2 via placeholder")
 		}
+		if errors.Is(l2err, errCachedirNotDecorated) {
+			// Refused, not unavailable: no other restore of the capture,
+			// the L1 mount at the cachedir included.
+			m.logger().WithError(l2err).WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "pod": pod.Namespace + "/" + pod.Name}).
+				Info("cachedir restore refused; cold start")
+			return coldStart()
+		}
 		if l2err == nil && patches != nil {
 			patches = mergePatchPlan(append(injectPatches, patches...))
 			m.logger().WithFields(logrus.Fields{
