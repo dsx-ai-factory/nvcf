@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -482,7 +483,7 @@ func TestRestoreGroup_SupersededSuccessKeepsTheNewerAttempt(t *testing.T) {
 	defer cancel()
 	c.restoreGroup(rctx, leader, "k1", 2)
 	d := groupData(t, kc)
-	_, driver, _, ranks := parseAttempt(d[groupAttemptKey(leader)])
+	_, driver, ranks := parseAttempt(d[groupAttemptKey(leader)])
 	if driver != b.UID || ranks != nil {
 		t.Errorf("attempt driver=%s ranks=%v: the superseded restore took the instance back", driver, ranks)
 	}
@@ -542,5 +543,54 @@ func TestEndGroup_TerminatingRankIsLeftToItsDelete(t *testing.T) {
 	}
 	if groupData(t, kc)["stalls"] != "1" {
 		t.Error("the stall was not counted")
+	}
+}
+
+// A record full of attempt entries makes room only from entries none of
+// whose pods (driver or restored ranks) is there; an entry of a live
+// restore is never dropped, and with no room the new restore does not
+// start.
+func TestBeginAttempt_FullRecordKeepsLiveFences(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		t.Run(map[bool]string{false: "gone drivers make room", true: "live drivers refuse"}[live], func(t *testing.T) {
+			c, kc, leader := groupFixture(t)
+			ctx := context.Background()
+			fill := map[string]string{}
+			for i := 0; i < groupAttemptsMax; i++ {
+				driver := "gone-" + strconv.Itoa(i)
+				if live {
+					driver = "uid-other-0"
+				}
+				fill[groupAttemptPrefix+strconv.Itoa(i)] = "fn/" + driver + "@2026-01-01T00:00:00Z"
+			}
+			// An old takeover of a live instance: the oldest entry.
+			other, err := kc.CoreV1().Pods("fn").Get(ctx, "other-0", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fill[groupAttemptPrefix+"live"] = "fn/" + string(other.UID) + "@2000-01-01T00:00:00Z"
+			// A restored instance whose driver is gone but whose ranks run.
+			fill[groupAttemptPrefix+"ranks"] = "fn/gone-driver@2000-01-01T00:00:00Z;" + string(other.UID)
+			if live {
+				for k := range fill {
+					fill[k] = "fn/" + string(other.UID) + "@2000-01-01T00:00:00Z"
+				}
+			}
+			setRecord(t, kc, fill)
+			ok, err := c.beginAttempt(ctx, "k1", leader)
+			d := groupData(t, kc)
+			if d[groupAttemptPrefix+"live"] == "" || d[groupAttemptPrefix+"ranks"] == "" {
+				t.Error("the entry of a live restore was dropped")
+			}
+			if live {
+				if err == nil || ok || d[groupAttemptKey(leader)] != "" {
+					t.Errorf("beginAttempt = %v, %v on a record full of live restores; want an error and no entry", ok, err)
+				}
+				return
+			}
+			if err != nil || !ok || d[groupAttemptKey(leader)] == "" {
+				t.Errorf("beginAttempt = %v, %v; want registered after the gone entries made room", ok, err)
+			}
+		})
 	}
 }

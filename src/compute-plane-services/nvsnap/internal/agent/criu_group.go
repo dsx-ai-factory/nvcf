@@ -2886,10 +2886,15 @@ func podLive(pods []corev1.Pod, pod *corev1.Pod) bool {
 const groupAttemptPrefix = "attempt."
 
 // groupAttemptsMax bounds the attempt entries of a record (instances of
-// one configuration, some 60 bytes each plus their ranks): the oldest go
-// first. An instance whose entry went writes unfenced until its next
-// restore starts (attemptCurrent), as before attempts were recorded.
+// one configuration, some 60 bytes each plus their ranks). A new entry
+// makes room only from entries none of whose pods (driver or restored
+// ranks) is there; with no room, the restore does not start
+// (errAttemptsFull), so no live restore's fence is ever dropped.
 const groupAttemptsMax = 256
+
+// errAttemptsFull: the record holds groupAttemptsMax attempt entries of
+// restores whose pods are all still there.
+var errAttemptsFull = errors.New("the group record holds the attempts of too many running instances")
 
 // groupAttemptKey is the record key of pod's instance's restore attempt:
 // the same for every rank of the instance (instanceIdentity).
@@ -2899,12 +2904,12 @@ func groupAttemptKey(pod *corev1.Pod) string {
 }
 
 // parseAttempt splits an attempt entry into its driver's namespace and
-// UID, when it started, and the ranks it restored (nil before it did).
-func parseAttempt(v string) (ns string, driver types.UID, at time.Time, ranks map[types.UID]bool) {
+// UID and the ranks it restored (nil before it did). The start time after
+// "@" is for people reading the record.
+func parseAttempt(v string) (ns string, driver types.UID, ranks map[types.UID]bool) {
 	head, rest, hasRanks := strings.Cut(v, ";")
-	who, when, _ := strings.Cut(head, "@")
+	who, _, _ := strings.Cut(head, "@")
 	n, u, _ := strings.Cut(who, "/")
-	at, _ = time.Parse(time.RFC3339, when)
 	if hasRanks {
 		ranks = map[types.UID]bool{}
 		for _, r := range strings.Split(rest, ",") {
@@ -2913,7 +2918,7 @@ func parseAttempt(v string) (ns string, driver types.UID, at time.Time, ranks ma
 			}
 		}
 	}
-	return n, types.UID(u), at, ranks
+	return n, types.UID(u), ranks
 }
 
 // attemptCurrent reports whether the restore that actor ended is still its
@@ -2925,36 +2930,43 @@ func attemptCurrent(v string, actor types.UID, restored bool) bool {
 	if v == "" {
 		return true
 	}
-	_, driver, _, ranks := parseAttempt(v)
+	_, driver, ranks := parseAttempt(v)
 	if restored {
 		return ranks[actor]
 	}
 	return driver == actor
 }
 
-// pruneAttempts drops the oldest attempt entries of d beyond
-// groupAttemptsMax.
-func pruneAttempts(d map[string]string) {
+// attemptRoom reports whether record data d may take one more attempt
+// entry, first dropping, when it is full, the entries none of whose pods
+// (driver or restored ranks) is among live.
+func attemptRoom(d map[string]string, live func() (map[string]bool, error)) (bool, error) {
 	var keys []string
 	for k := range d {
 		if strings.HasPrefix(k, groupAttemptPrefix) {
 			keys = append(keys, k)
 		}
 	}
-	if len(keys) <= groupAttemptsMax {
-		return
+	if len(keys) < groupAttemptsMax {
+		return true, nil
 	}
-	slices.SortFunc(keys, func(a, b string) int {
-		_, _, ta, _ := parseAttempt(d[a])
-		_, _, tb, _ := parseAttempt(d[b])
-		if c := ta.Compare(tb); c != 0 {
-			return c
+	alive, err := live()
+	if err != nil {
+		return false, err
+	}
+	n := len(keys)
+	for _, k := range keys {
+		_, driver, ranks := parseAttempt(d[k])
+		used := alive[string(driver)]
+		for r := range ranks {
+			used = used || alive[string(r)]
 		}
-		return strings.Compare(a, b)
-	})
-	for _, k := range keys[:len(keys)-groupAttemptsMax] {
-		delete(d, k)
+		if !used {
+			delete(d, k)
+			n--
+		}
 	}
+	return n < groupAttemptsMax, nil
 }
 
 // beginAttempt records, on group record key, leader as the driver of its
@@ -2978,10 +2990,19 @@ func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader 
 	k := groupAttemptKey(leader)
 	held := false
 	var lerr error
+	var live map[string]bool // listed once, only for a full record
+	listLive := func() (map[string]bool, error) {
+		if live != nil {
+			return live, nil
+		}
+		var err error
+		live, err = c.livePodUIDs(ctx)
+		return live, err
+	}
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		held, lerr = false, nil
 		if v, ok := d[k]; ok {
-			ns, driver, _, _ := parseAttempt(v)
+			ns, driver, _ := parseAttempt(v)
 			if driver == leader.UID {
 				return false // its own, from an earlier pass
 			}
@@ -2997,8 +3018,17 @@ func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader 
 				return false
 			}
 		}
+		if _, ok := d[k]; !ok {
+			room, err := attemptRoom(d, listLive)
+			if err != nil || !room {
+				lerr = err
+				if lerr == nil {
+					lerr = errAttemptsFull
+				}
+				return false
+			}
+		}
 		d[k] = leader.Namespace + "/" + string(leader.UID) + "@" + time.Now().UTC().Format(time.RFC3339)
-		pruneAttempts(d)
 		return true
 	})
 	switch {
@@ -3018,23 +3048,23 @@ func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader 
 // instance starts. An entry of another driver is left as it is.
 func recordAttemptRanks(d map[string]string, leader *corev1.Pod, ranks []*corev1.Pod) bool {
 	k := groupAttemptKey(leader)
-	head := leader.Namespace + "/" + string(leader.UID) + "@" + time.Now().UTC().Format(time.RFC3339)
-	if v, ok := d[k]; ok {
-		if _, driver, _, _ := parseAttempt(v); driver != leader.UID {
-			return false
-		}
-		head, _, _ = strings.Cut(v, ";")
+	v, ok := d[k]
+	if !ok {
+		return false // a restore that recorded no attempt (beginAttempt)
 	}
+	if _, driver, _ := parseAttempt(v); driver != leader.UID {
+		return false
+	}
+	head, _, _ := strings.Cut(v, ";")
 	uids := make([]string, 0, len(ranks))
 	for _, p := range ranks {
 		uids = append(uids, string(p.UID))
 	}
-	v := head + ";" + strings.Join(uids, ",")
-	if d[k] == v {
+	nv := head + ";" + strings.Join(uids, ",")
+	if v == nv {
 		return false
 	}
-	d[k] = v
-	pruneAttempts(d)
+	d[k] = nv
 	return true
 }
 
