@@ -219,6 +219,7 @@ The shim never hides fabric support: the workload sees
 `CU_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED` as the driver reports it,
 and its fabric creates reach the driver. What cannot be checkpointed is
 refused at `quiesce` instead (cold start, the workload runs on):
+
 - memory imported from another node, unless the pod is on the fabric path
   (`NVSNAP_GPUSHARE_FABRIC=1`, set by the webhook);
 - a fabric export no path can restore;
