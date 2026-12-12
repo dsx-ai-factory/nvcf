@@ -628,6 +628,96 @@ func TestFirstFailedRunLogRetriedAfterAResetRead(t *testing.T) {
 	}
 }
 
+// A first failed run whose log read was cut short stays pending when the
+// container fails again before the next notification: that run is now the
+// previous one, and it is read there, not the second run's log.
+func TestFirstFailedRunLogRetriedAfterASecondFailure(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	current := 0
+	a.kubeClient = plantedLogs{Interface: cs,
+		read: func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+			if o.Previous {
+				return []byte("INFO starting engine\n" + oomLine + "\n"), nil
+			}
+			current++
+			if current == 1 {
+				return []byte("INFO starting engine\n"), nil
+			}
+			return []byte("Segmentation fault\n"), nil
+		},
+		failAfter: func(o *corev1.PodLogOptions) error {
+			if !o.Previous && current == 1 {
+				return errors.New("stream error: stream ID 3; INTERNAL_ERROR")
+			}
+			return nil
+		}}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	// The first run failed and is the current one.
+	pod := withLibrary(enginePod(0))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	c.considerFallback(ctx, pod)
+	// The second run failed too before the next notification.
+	second := pod.DeepCopy()
+	second.Status.ContainerStatuses[0].RestartCount = 1
+	second.Status.ContainerStatuses[0].LastTerminationState = second.Status.ContainerStatuses[0].State
+	second.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 139, Reason: "Error"}}
+	if _, err := cs.CoreV1().Pods("fn").UpdateStatus(ctx, second, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, second)
+	var first []string
+	for _, line := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(line, "first failed run's log under the library") {
+			first = append(first, line)
+		}
+	}
+	if len(first) != 1 || !strings.Contains(first[0], "cuda.oom") || !strings.Contains(first[0], "logRun=previous") ||
+		strings.Contains(first[0], "Unverified") {
+		t.Errorf("want the first run's OOM, read as the previous run, logged once; got %q in:\n%s", first, buf.String())
+	}
+}
+
+// A pending first failed run that was the previous run is gone once the
+// container restarts again: it is not read, and no other run's log is
+// logged as its.
+func TestFirstFailedRunLogGivesUpOnceItsLogIsGone(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	a.kubeClient = plantedLogs{Interface: cs, body: "INFO starting engine\n",
+		failAfter: func(*corev1.PodLogOptions) error { return errors.New("stream error: stream ID 3; INTERNAL_ERROR") }}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	c.considerFallback(ctx, pod)
+	later := pod.DeepCopy()
+	later.Status.ContainerStatuses[0].RestartCount = 2
+	if _, err := cs.CoreV1().Pods("fn").UpdateStatus(ctx, later, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, later)
+	c.considerFallback(ctx, later)
+	out := buf.String()
+	if strings.Contains(out, "first failed run's log under the library") || !strings.Contains(out, "the first failed run's log is gone") {
+		t.Errorf("want the first run given up, not another run's log logged as its:\n%s", out)
+	}
+	if n := strings.Count(out, "the first failed run's log is gone"); n != 1 {
+		t.Errorf("given up %d times, want 1:\n%s", n, out)
+	}
+}
+
 // A first failed run's log that every read cuts short is read at most
 // gpushareFirstLogTries times; the last read's part is logged, once,
 // with its error.

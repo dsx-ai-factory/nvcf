@@ -183,7 +183,9 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    `failedRunLog` and read by `scanFailedRun`, `gpushare_evidence.go`); and, at the first failure under the library,
    the same of that run (`logFirstFailedRun`, `criu_fallback.go`). A log is logged once it is read whole: a read
    that is cut short (a reset stream), empty or failed is read again, at most `gpushareFirstLogTries` (3) times, and
-   the last read's part is then logged with its error ("part of it: the read was cut short");
+   the last read's part is then logged with its error ("part of it: the read was cut short"). A first failed run
+   still to be read stays pending when the container fails again: it is read as the previous run while the kubelet
+   keeps it, and given up ("is gone") once a later restart drops it;
 3. deletes the pod (UID precondition), so its replacement is admitted again and gets 2.2. A pod no controller
    recreates is left as it is; its configuration's next pods still get 2.2.
 

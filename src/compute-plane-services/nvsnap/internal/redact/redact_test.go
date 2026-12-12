@@ -604,3 +604,26 @@ func TestValueCompoundSecretKeyedMap(t *testing.T) {
 		t.Errorf("Value(map) = %q, want the other values kept", got)
 	}
 }
+
+// Finding slashed userinfo is linear in its input: a long run of "//"
+// with no delimiter and no "@" between them is passed once, not once per
+// "//" (a 1.2 MB input took over 10 s when each "//" rescanned the rest;
+// it takes milliseconds now).
+func TestStringSlashedUserinfoIsLinear(t *testing.T) {
+	for _, in := range []string{
+		strings.Repeat(";//public.example/x", 65536),
+		strings.Repeat(";//x", 65536),
+		strings.Repeat(";//u:p/x", 65536) + "@host.example",
+	} {
+		done := make(chan string, 1)
+		go func() { done <- slashedUserinfos(in) }()
+		select {
+		case got := <-done:
+			if strings.Contains(got, "u:p/x;") {
+				t.Errorf("slashedUserinfos(%d bytes) keeps a userinfo", len(in))
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("slashedUserinfos(%d bytes of %q) took over 10 s", len(in), in[:12])
+		}
+	}
+}
