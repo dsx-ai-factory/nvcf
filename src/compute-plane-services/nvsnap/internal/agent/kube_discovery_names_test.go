@@ -23,7 +23,7 @@ func runtimeDataHost(t *testing.T, v map[string]any) string {
 	return strings.TrimSuffix(strings.TrimPrefix(s, "tcp://"), ":5600")
 }
 
-// A pod's own names follow it, in any string: its hostname, its name in
+// A pod's own names follow it where they are a host: its hostname, its name in
 // its headless service, and its pod DNS name become the new pod's,
 // namespace and all. Another name carrying the old namespace, or the old
 // node's name, refuses the capture; other names pass.

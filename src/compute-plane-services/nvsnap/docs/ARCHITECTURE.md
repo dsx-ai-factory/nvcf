@@ -376,39 +376,41 @@ is a group record: a ConfigMap naming every member's checkpoint
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
    gets its captured `DynamoWorkerMetadata` back, owned by its placeholder.
-   The captured pod's address becomes the placeholder's address of the same
-   family wherever it stands as a whole address, in any string: transports,
-   model card file URLs, and fields such as an SGLang prefill worker's
-   `bootstrap_host` (addresses compared parsed, so every form matches). A
-   pod's DNS name, which spells its address with dashes
-   (`10-0-0-5.<ns>.pod.<domain>`), moves the same way, and where a peer
-   connects it counts as the pod's address (`podDNSAddr`); any other name
-   there is still refused. The pod's names follow it the same way, in any
-   string (`podIdentity`, as the captured names follow the new pods in a
-   group restore's `/etc/hosts`): its hostname, its
-   `<hostname>.<subdomain>.<namespace>.svc.<domain>` name and its pod DNS
-   name become the placeholder's, namespace included. A record captured
-   before the pod's names were kept does not move or judge names: such a
-   registration keeps any name it held, and is refused when a pod DNS name
-   of the pod names another namespace than the placeholder's. A capture refuses a
-   registration that names another Kubernetes name in its pod's namespace
-   (`<service>.<namespace>`, `….<namespace>.svc…`, `….<namespace>.pod…`) or
-   its node's name, anywhere; other names pass. A pod DNS name of the
-   pod's address in another namespace than the pod's is refused, at
-   capture and at restore. A loopback address
-   (`127.0.0.0/8`, `::1`) never reaches the captured pod, and passes as it
-   is. Addresses that are
-   URL-encoded or in JSON keys are neither moved nor refused. A
-   registration that would still name a captured address, any other
-   address, or another host in a transport or a model card file URL, is
-   not written, and the instance starts again (`movePodAddresses`,
-   `foreignAddress`, `addressTokens`, `dashedTokens`, `podDNSAddr`, `endpointHost`). Anything before
-   a port, or in a URL's host, is a host whatever its spelling (a name
-   starting with a digit, a malformed name, an empty host): only the pod's
-   own address, or its own DNS name, passes, and one parser decides it for capture and restore.
+   The restore rewrites only what is the pod's host, found by the
+   string's structure (`hostPosition`): a URL's host (read by
+   `endpointHost` and confirmed by `net/url`), a transport's head
+   (`host:port` before its path), and a whole string that is an address,
+   a `host:port`, a `host:port/path` or a DNS name of more than one label
+   (an SGLang prefill worker's `bootstrap_host`). There the captured pod's
+   address becomes the placeholder's of the same family (compared parsed,
+   so every form matches), and its names become the placeholder's
+   (`podIdentity`, as in a group restore's `/etc/hosts`): its hostname,
+   its `<hostname>.<subdomain>.<namespace>.svc.<domain>` name and its pod
+   DNS name (`10-0-0-5.<ns>.pod.<domain>`), namespace included. Nothing
+   else moves: a URL's path, query and fragment, a transport's path, JSON
+   keys and other text keep the captured text, which the restored process
+   still serves and answers to; a path is judged as text, as a second
+   endpoint may hide in it. A pod, its Dynamo namespace and its model
+   may share one name: restored under a new hostname, the tokenizer URL's
+   path, the endpoint key and the namespace published under it still
+   agree. A bare hostname outside a host is a word no peer resolves, and
+   passes. Any other text that holds an address (loopback aside), the
+   pod's qualified names, another Kubernetes name in its namespace
+   (`<service>.<namespace>`, `….<namespace>.svc…`, `….<namespace>.pod…`)
+   or its node's name is refused at capture and at restore: which part is
+   a host would be a guess. So is a URL `net/url` rejects or reads
+   differently, where a peer connects or where its host names the pod. Where a peer connects (a transport,
+   a model card file URL) any host other than the pod's own address or
+   name is refused, whatever its spelling (`judgeHosts`). A record captured
+   before the pod's names were kept does not move or judge names, and is
+   refused when a pod DNS name of the pod names another namespace than the
+   placeholder's. A loopback address (`127.0.0.0/8`, `::1`) passes as it
+   is. A registration that would still name a captured address, any other
+   address, or another host where a peer connects is not written, and the
+   instance starts again (`movePod`, `moveHost`, `judgeHosts`).
    A capture
-   refuses a registration that names, in any string, an address other than
-   its pod's, or serves at a host other than its pod's address. Text that
+   refuses a registration that names an address other than its pod's, or
+   serves at a host other than its pod's address. Text that
    reads as an address, such as a four-part version (`1.2.3.4`), refuses
    the capture too: the pod starts cold. Every registration is written only once the restore succeeded
    (its instance IDs are claimed, and its name checked, before): a

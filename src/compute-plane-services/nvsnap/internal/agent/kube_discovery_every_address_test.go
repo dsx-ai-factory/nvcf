@@ -56,20 +56,13 @@ func TestMovePodAddressesMovesABootstrapHost(t *testing.T) {
 	if h := bootstrapHostOf(t, got); h != "10.0.1.5" {
 		t.Errorf("bootstrap_host = %q after the move, want 10.0.1.5: decode would bootstrap from the captured pod", h)
 	}
-	// IPv6 too, in its bracketed and mapped forms, in any string.
+	// IPv6 too, in its bracketed and mapped forms, as a whole host.
 	for _, tc := range []struct{ in, want string }{
 		{"fd00::5", "fd00::7"},
 		{"[fd00:0::5]:8998", "[fd00::7]:8998"},
-		{"host=10.0.0.5,port=8998", "host=10.0.1.5,port=8998"},
 		{"::ffff:10.0.0.5", "::ffff:10.0.1.5"},
-		{"see 10.0.0.5.", "see 10.0.1.5."},
-		{"10.0.0.5:", "10.0.1.5:"},
-		// After a word and a colon, as a key=value or scheme-less form.
-		{"host:10.0.0.5", "host:10.0.1.5"},
-		{"addr:10.0.0.5:8998", "addr:10.0.1.5:8998"},
-		{"bad:10.0.0.5", "bad:10.0.1.5"},
-		{"ip:fd00::5", "ip:fd00::7"},
-		{"10.0.0.5:10.0.0.5", "10.0.1.5:10.0.1.5"},
+		{"10.0.0.5:8998", "10.0.1.5:8998"},
+		{"10.0.0.5:8998/bootstrap", "10.0.1.5:8998/bootstrap"},
 		{"10.0.0.50", "10.0.0.50"},           // a longer address
 		{"worker10.0.0.5", "worker10.0.0.5"}, // part of a word
 		{"1.10.0.0.5", "1.10.0.0.5"},         // not an address
@@ -82,6 +75,20 @@ func TestMovePodAddressesMovesABootstrapHost(t *testing.T) {
 		}
 		if s := got["bootstrap_host"].(string); s != tc.want {
 			t.Errorf("moved %q = %q, want %q", tc.in, s, tc.want)
+		}
+	}
+	// Text that holds the address but is no host is neither moved nor
+	// published: which part is the host is a guess, so the restore refuses.
+	for _, in := range []string{
+		"host=10.0.0.5,port=8998", "see 10.0.0.5.", "10.0.0.5:", "host:10.0.0.5",
+		"addr:10.0.0.5:8998", "bad:10.0.0.5", "ip:fd00::5", "10.0.0.5:10.0.0.5",
+	} {
+		raw, _ := json.Marshal(map[string]any{"bootstrap_host": in})
+		if _, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7", "10.0.0.50"}); err == nil {
+			t.Errorf("%q: restored with the captured address in text that is no host", in)
+		}
+		if other := foreignAddress(raw, []string{"10.0.0.5", "fd00::5"}); other == "" {
+			t.Errorf("%q: captured with its address in text that is no host", in)
 		}
 	}
 }
@@ -425,15 +432,18 @@ func netJoin(host string) string {
 }
 
 // An address followed by a dot and a word (a file name) is still an
-// address: it moves.
+// address. In a URL's path it is not moved (the path is the server's) and
+// it is no host: the capture and the restore refuse it.
 func TestAddressBeforeAFileExtension(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"path": "http://10.0.0.5:8080/models/10.0.0.5.json"})
-	got, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"})
-	if err != nil {
-		t.Fatal(err)
+	if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err == nil {
+		t.Error("restored with the captured address in a path")
 	}
-	if s := got["path"]; s != "http://10.0.1.5:8080/models/10.0.1.5.json" {
-		t.Errorf("moved to %q", s)
+	if other := foreignAddress(raw, []string{"10.0.0.5"}); other != "10.0.0.5" {
+		t.Errorf("an address in a path: judged %q", other)
+	}
+	if other := foreignAddress([]byte(`{"k":"see 10.0.0.5.json"}`), []string{"10.0.0.5"}); other != "10.0.0.5" {
+		t.Errorf("an address before an extension in text: judged %q", other)
 	}
 	if got := addressTokens("10.0.0.5.9"); len(got) != 0 {
 		t.Errorf("10.0.0.5.9 read as %v", got)
@@ -441,19 +451,15 @@ func TestAddressBeforeAFileExtension(t *testing.T) {
 }
 
 // An extension that starts with hex letters (.bin, .csv, .dat) does not
-// hide the address before it, at the move or at the final judgment; an
+// hide the address before it from the judgment of text, in a path too; an
 // address inside a longer word, or a fifth number, is still not one.
 func TestAddressBeforeAHexLetterExtension(t *testing.T) {
 	for _, ext := range []string{"bin", "csv", "dat", "f"} {
 		raw, _ := json.Marshal(map[string]any{"path": "http://10.0.0.5:8080/models/10.0.0.5." + ext})
-		got, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"})
-		if err != nil {
-			t.Fatalf("%s: %v", ext, err)
+		if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err == nil {
+			t.Errorf("%s: restored with the captured address in a path", ext)
 		}
-		if want := "http://10.0.1.5:8080/models/10.0.1.5." + ext; got["path"] != want {
-			t.Errorf("%s: moved to %q, want %q", ext, got["path"], want)
-		}
-		if err := foreignAddress([]byte(`{"path":"/models/10.9.9.9.`+ext+`"}`), []string{"10.0.0.5"}); err == "" {
+		if err := foreignAddress([]byte(`{"k":"see 10.9.9.9.`+ext+`"}`), []string{"10.0.0.5"}); err == "" {
 			t.Errorf("%s: a foreign address before the extension passed", ext)
 		}
 	}

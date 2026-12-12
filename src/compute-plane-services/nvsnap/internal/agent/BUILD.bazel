@@ -270,6 +270,7 @@ go_test(
         "kube_discovery_every_address_test.go",
         "kube_discovery_host_test.go",
         "kube_discovery_names_test.go",
+        "kube_discovery_structural_test.go",
         "kube_discovery_test.go",
         "l2_fetch_test.go",
         "l2_integration_test.go",
