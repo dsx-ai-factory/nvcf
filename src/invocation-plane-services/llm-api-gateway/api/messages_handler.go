@@ -105,7 +105,7 @@ func (h *MessagesHandlers) ServeMessages(ec echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
-	inputTokens := estimatedTokenCountForText(string(request.Messages)) + estimatedTokenCountForText(string(request.System)) + estimatedTokenCountForText(string(request.Tools))
+	inputTokens := estimatedTokenCountForMessagesJSON(request.Messages) + estimatedTokenCountForText(string(request.System)) + estimatedTokenCountForText(string(request.Tools))
 	if request.MaxTokens > math.MaxInt-inputTokens {
 		return echo.NewHTTPError(http.StatusBadRequest, "max_tokens is too large")
 	}

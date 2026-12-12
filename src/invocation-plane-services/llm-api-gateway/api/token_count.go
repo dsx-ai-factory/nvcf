@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/dsx-ai-factory/nvcf/src/invocation-plane-services/llm-gateway/models"
 )
@@ -30,6 +31,15 @@ const (
 	tokensPerMessage = 3
 	tokensPerName    = 1
 	tokensPerRole    = 2
+)
+
+// inlineImageTokens is the most one inline base64 image adds to the estimate,
+// at 4 bytes per token. The backend resizes images to a bounded tile budget,
+// and the largest image cost observed is 3,313 tokens. Audio, video and
+// documents are not capped: their cost grows with duration or pages.
+const (
+	inlineImageTokens   = 4096
+	inlineImageMaxBytes = 4 * inlineImageTokens
 )
 
 var tokenExtraForModel = map[string]int{
@@ -69,7 +79,7 @@ func estimatedTokenCountForMessages(messages []models.ChatMessage) int {
 	totalTokens := 0
 	for _, message := range messages {
 		if message.Raw != nil {
-			totalTokens += estimatedTokenCountForRawJSON(message.Raw)
+			totalTokens += estimatedTokenCountForImageJSON(message.Raw, inlineImageExcessInMessage(message.Raw))
 			continue
 		}
 		totalTokens += tokensPerMessage
@@ -98,10 +108,10 @@ func estimatedTokenCountForMessageContent(content models.ChatMessageContent) int
 			totalTokens += len(typed.String()) / 4
 			continue
 		case models.ContentPartRaw:
-			totalTokens += estimatedTokenCountForRawJSON(typed)
+			totalTokens += estimatedTokenCountForImageJSON(typed, inlineImageExcessInPart(typed))
 			continue
 		}
-		totalTokens += estimatedTokenCountForValue(part)
+		totalTokens += estimatedTokenCountForTypedPart(part)
 	}
 
 	return totalTokens
@@ -196,11 +206,183 @@ func estimatedTokenCountForRawJSON(raw []byte) int {
 }
 
 func estimatedTokenCountForText(text string) int {
-	if text == "" {
+	return estimatedTokenCountForLength(len(text))
+}
+
+func estimatedTokenCountForLength(length int) int {
+	if length <= 0 {
 		return 0
 	}
 
-	return 5 + int(math.Ceil(float64(len(text))/4.0))
+	return 5 + int(math.Ceil(float64(length)/4.0))
+}
+
+// estimatedTokenCountForImageJSON is estimatedTokenCountForRawJSON with excess
+// bytes of inline image payload left out.
+func estimatedTokenCountForImageJSON(raw []byte, excess int) int {
+	if excess <= 0 {
+		return estimatedTokenCountForRawJSON(raw)
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err != nil {
+		return estimatedTokenCountForRawJSON(raw)
+	}
+	return estimatedTokenCountForLength(compact.Len() - excess)
+}
+
+// estimatedTokenCountForMessagesJSON estimates an Anthropic messages array.
+func estimatedTokenCountForMessagesJSON(raw []byte) int {
+	return estimatedTokenCountForLength(len(raw) - inlineImageExcessInMessages(raw))
+}
+
+// estimatedTokenCountForTypedPart is estimatedTokenCountForValue for a content
+// part the gateway decoded, with excess bytes of inline image payload left out.
+func estimatedTokenCountForTypedPart(part models.ContentPart) int {
+	excess := inlineImageExcessInTypedPart(part)
+	if excess <= 0 {
+		return estimatedTokenCountForValue(part)
+	}
+	raw, err := json.Marshal(part)
+	if err != nil {
+		return estimatedTokenCountForValue(part)
+	}
+	return estimatedTokenCountForLength(len(raw) - excess)
+}
+
+// An inline base64 image is charged at most inlineImageMaxBytes, and only
+// where a part's type says the bytes are an image: the part is an element of a
+// message's content array and the payload sits in the field that type defines.
+// A data: string anywhere else, such as text, tool arguments, metadata or an
+// unmodeled member, is plain text and counted in full. So is every other kind
+// of media.
+
+func inlineImageExcessInTypedPart(part models.ContentPart) int {
+	switch typed := part.(type) {
+	case models.ContentPartImageURL:
+		return imageDataURLExcess(typed.URL)
+	case *models.ContentPartImageURL:
+		if typed != nil {
+			return imageDataURLExcess(typed.URL)
+		}
+	}
+	return 0
+}
+
+// inlineImageExcessInMessage reads a raw chat or Anthropic message.
+func inlineImageExcessInMessage(raw []byte) int {
+	if len(raw) <= inlineImageMaxBytes {
+		return 0
+	}
+	message := exactKeyObject(raw)
+	return inlineImageExcessInContent(message["content"])
+}
+
+// inlineImageExcessInMessages reads an Anthropic messages array.
+func inlineImageExcessInMessages(raw []byte) int {
+	if len(raw) <= inlineImageMaxBytes {
+		return 0
+	}
+	var messages []json.RawMessage
+	if json.Unmarshal(raw, &messages) != nil {
+		return 0
+	}
+	excess := 0
+	for _, message := range messages {
+		excess += inlineImageExcessInMessage(message)
+	}
+	return excess
+}
+
+func inlineImageExcessInContent(raw json.RawMessage) int {
+	var parts []json.RawMessage
+	if json.Unmarshal(raw, &parts) != nil {
+		return 0
+	}
+	excess := 0
+	for _, part := range parts {
+		excess += inlineImageExcessInPart(part)
+	}
+	return excess
+}
+
+func inlineImageExcessInPart(raw []byte) int {
+	if len(raw) <= inlineImageMaxBytes {
+		return 0
+	}
+	part := exactKeyObject(raw)
+	switch exactKeyString(part["type"]) {
+	case "image_url":
+		return imageDataURLExcess(exactKeyString(exactKeyObject(part["image_url"])["url"]))
+	case "input_image":
+		return imageDataURLExcess(exactKeyString(part["image_url"]))
+	case "image":
+		return imageSourceExcess(part["source"])
+	}
+	return 0
+}
+
+// imageSourceExcess reads an Anthropic source of type base64 with an image
+// media type.
+func imageSourceExcess(raw json.RawMessage) int {
+	source := exactKeyObject(raw)
+	if exactKeyString(source["type"]) != "base64" || !strings.HasPrefix(exactKeyString(source["media_type"]), "image/") {
+		return 0
+	}
+	return base64Excess(exactKeyString(source["data"]))
+}
+
+// imageDataURLExcess returns how far the base64 payload of an image data URL
+// exceeds inlineImageMaxBytes.
+func imageDataURLExcess(url string) int {
+	rest, ok := strings.CutPrefix(url, "data:image/")
+	if !ok {
+		return 0
+	}
+	_, payload, ok := strings.Cut(rest, ";base64,")
+	if !ok {
+		return 0
+	}
+	return base64Excess(payload)
+}
+
+func base64Excess(payload string) int {
+	if len(payload) <= inlineImageMaxBytes || !isBase64Text(payload) {
+		return 0
+	}
+	return len(payload) - inlineImageMaxBytes
+}
+
+// isBase64Text reports whether text is a run of standard or URL-safe base64
+// characters, with padding.
+func isBase64Text(text string) bool {
+	for i := 0; i < len(text); i++ {
+		switch c := text[i]; {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		case c == '+', c == '/', c == '=', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// exactKeyObject reads a JSON object with exact-case keys, as the backend does. It
+// returns nil for anything else.
+func exactKeyObject(raw []byte) map[string]json.RawMessage {
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return nil
+	}
+	return object
+}
+
+// exactKeyString reads a JSON string and returns "" for anything else.
+func exactKeyString(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return ""
+	}
+	return text
 }
 
 func maxOutputTokensForRequest(request *models.ChatCompletionRequest) int {
