@@ -722,6 +722,7 @@ struct frozen {
     int *tids;
     int *sigs;  /* signal caught while stopping, re-injected on thaw */
     int n, cap;
+    int keep;   /* the CUDA restore thread, left running */
 };
 
 static int frozen_has(const struct frozen *f, int tid)
@@ -731,7 +732,8 @@ static int frozen_has(const struct frozen *f, int tid)
     return 0;
 }
 
-/* 1 if tid is libnvsnap_gpushare's control thread. */
+/* 1 if tid is libnvsnap_gpushare's control thread, or its keeper (whose
+ * references "void" drops; it must be gone before a checkpoint). */
 static int is_ctl_thread(int pid, int tid)
 {
     char path[64], comm[32] = "";
@@ -741,7 +743,28 @@ static int is_ctl_thread(int pid, int tid)
     if (!fgets(comm, sizeof(comm), fp)) comm[0] = 0;
     fclose(fp);
     comm[strcspn(comm, "\n")] = 0;
-    return !strcmp(comm, GPUSHARE_THREAD);
+    return !strcmp(comm, GPUSHARE_THREAD) || !strcmp(comm, GPUSHARE_KEEPER_THREAD);
+}
+
+/* 1 if pid still has libnvsnap_gpushare's keeper thread, or its threads
+ * cannot be listed. */
+static int has_keeper(int pid)
+{
+    char path[64], comm[32];
+    snprintf(path, sizeof(path), "/proc/%d/task", pid);
+    DIR *d = opendir(path);
+    if (!d) return 1;
+    int k = 0;
+    for (struct dirent *e; !k && (e = readdir(d));) {
+        int tid = atoi(e->d_name);
+        if (tid <= 0) continue;
+        snprintf(path, sizeof(path), "/proc/%d/task/%d/comm", pid, tid);
+        FILE *fp = fopen(path, "r");  /* none: the thread exited */
+        if (fp && fgets(comm, sizeof(comm), fp)) comm[strcspn(comm, "\n")] = 0, k = !strcmp(comm, GPUSHARE_KEEPER_THREAD);
+        if (fp) fclose(fp);
+    }
+    closedir(d);
+    return k;
 }
 
 /* Stop every thread of pid except the CUDA restore thread, which the
@@ -793,6 +816,7 @@ static int freeze_pid(int pid, struct frozen *f)
         }
         closedir(d);
     }
+    f->keep = keep;
     printf("pid=%d froze %d thread(s), restore thread %d left running\n",
            pid, f->n, keep);
     return 0;
@@ -1350,6 +1374,68 @@ out:
     free(fz);
     return rc;
 }
+
+/* "void <restore tid>" to pid, whose threads f froze: after a successful
+ * "release" the shim points the app's copies of its exported fds at
+ * /dev/null (they pinned the memory "release" freed, and CRIU cannot dump
+ * them), then its keeper thread drops its references and exits. The shim
+ * refuses unless the app's threads are frozen. 0 if done or if pid has no
+ * control socket; -1 otherwise (printed; void_probe has refused a library
+ * that does not know "void" before any release). */
+static int void_pid(int pid, const struct frozen *f)
+{
+    char cmd[32];
+    snprintf(cmd, sizeof(cmd), "void %d", f->keep);
+    int r = ctl_rep(pid, cmd, NULL, 0, 0);
+    return r == 0 || r == 1 ? 0 : -1;
+}
+
+/* Quiesced, before the vote and any "release": every pid's library must
+ * know "void", or the app's copies of its exported fds could not be made
+ * safe after the release. Unarmed (nothing released since the last
+ * "void"), the shim answers "ok not released" and changes nothing. -1 if
+ * a library answers "unknown command" (printed: refused). */
+static int void_probe(const int *pids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        char rep[GPUSHARE_REPLY_MAX] = "";
+        if (ctl_rep(pids[i], "void 0", rep, sizeof(rep), 1) == -3) {
+            printf("refused: pid=%d's libnvsnap_gpushare does not know \"void\", so the app's copies of its "
+                   "exported fds cannot be made safe for a checkpoint; resumed, not captured (replace the pod to "
+                   "load the current library)\n", pids[i]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* After a failed "release" or lock, before the rollback: freeze each pid,
+ * "void" it (a pid whose release failed answers "ok not released"),
+ * thaw. A pid that cannot be frozen is asked unfrozen: that does only for
+ * one whose release failed. -1 on the first failure (printed): its
+ * copies may be half voided, so the rollback must not run. */
+static int void_all(const int *pids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        struct frozen f = { 0 };
+        int fr = freeze_pid(pids[i], &f), r = fr < 0 ? -1 : void_pid(pids[i], &f);
+        thaw(&f);
+        if (fr < 0) {
+            /* Cannot freeze it: enough if its own release failed, which
+             * the shim says without touching anything ("ok not released";
+             * it refuses to void unfrozen). */
+            char rep[GPUSHARE_REPLY_MAX] = "";
+            int c = ctl_rep(pids[i], "void 0", rep, sizeof(rep), 0);
+            r = c == 1 || (c == 0 && !strcmp(rep, "ok not released")) ? 0 : -1;
+        }
+        if (r < 0) return -1;
+    }
+    return 0;
+}
+
+#define VOID_FAILED "suspend failed and so did the rollback: \"void\" failed (above), so the app's copies of " \
+                    "its exported fds may be half voided; not rolled back, the workload stays released (and " \
+                    "locked, if it was) (replace it)\n"
 
 /* Holder: runs in the background, owns the ptrace freeze. */
 /* A suspend failed: undo the driver lock or checkpoint (locked), then
@@ -2112,6 +2198,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
          * driver aborts the other nodes (a member that fails ends the
          * session). */
         int plan = r >= 0 ? plan_guard(pids, n) : 0;
+        if (r > 0 && plan == 0 && void_probe(pids, n) < 0) plan = -1;
         if (plan == -2) r = -2;  /* as a busy quiesce: resumed or held, voted "busy", tried again */
         if (plan == -1) {
             if (fabric_dir) {
@@ -2157,16 +2244,20 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
              * them (handle list and resumed marker), as on an abort. */
             printf("release failed (above): voting refuse, so that every node of the session rolls back\n");
             mvote_refuse(vote_attempt);
-            memory_rollback(pids, n, shared, 0, "suspend failed");
-        } else undo(pids, n, 0, shared);
+        }
+        if (void_all(pids, n) < 0) fprintf(stderr, VOID_FAILED);
+        else if (memory_vote_ms) memory_rollback(pids, n, shared, 0, "suspend failed");
+        else undo(pids, n, 0, shared);
         goto out;
     }
     if (lock_all(pids, n, timeout_ms) < 0) {
         if (memory_vote_ms) {  /* as a failed release: the others wait for this node's vote */
             printf("lock failed (above): voting refuse, so that every node of the session rolls back\n");
             mvote_refuse(vote_attempt);
-            memory_rollback(pids, n, shared, 1, "suspend failed");
-        } else undo(pids, n, 1, shared);
+        }
+        if (shared && void_all(pids, n) < 0) fprintf(stderr, VOID_FAILED);
+        else if (memory_vote_ms) memory_rollback(pids, n, shared, 1, "suspend failed");
+        else undo(pids, n, 1, shared);
         goto out;
     }
     /* The memory guard measures only now: locked, the processes make no
@@ -2214,6 +2305,29 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     }
     for (int i = 0; i < n; i++) {
         if (freeze_pid(pids[i], &fz[i]) < 0) {
+            thaw_all(fz, n);
+            undo(pids, n, 1, shared);
+            goto out;
+        }
+    }
+    for (int i = 0; shared && i < n; i++) {
+        if (void_pid(pids[i], &fz[i]) < 0) {
+            thaw_all(fz, n);
+            fprintf(stderr, VOID_FAILED);
+            goto out;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        /* Its references would pin the freed memory in the checkpoint, and
+         * CRIU cannot dump the keeper's private fd table. */
+        /* "void" joined it, but a joined thread is still listed until it
+         * has fully exited (its fd table goes after the join's wake-up):
+         * wait for that, at most 2 s. */
+        int k = has_keeper(pids[i]);
+        for (int t = 0; k && t < 200; t++) usleep(10000), k = has_keeper(pids[i]);
+        if (k) {
+            printf("pid=%d still has a " GPUSHARE_KEEPER_THREAD " thread after \"void\" (or its threads cannot be "
+                   "listed): not checkpointed\n", pids[i]);
             thaw_all(fz, n);
             undo(pids, n, 1, shared);
             goto out;

@@ -380,6 +380,24 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
 static int w_post_srq_recv(struct ibv_srq *s, struct ibv_recv_wr *wr, struct ibv_recv_wr **bad)
 { (void)s; (void)wr; *bad = wr; return EOPNOTSUPP; }
 
+/* libnvsnap_gpushare keeps a reference to each verbs file of a context
+ * NCCL opens, in a thread with its own fd table, so that quiesce can tell
+ * the number from another file put at it (invariant 9). open 1 after the
+ * context opens, 0 before it closes. Without the library: nothing. */
+static void keep_files(struct ibv_context *r, int open)
+{
+    static void (*hook)(int, int);
+    static int looked;
+    if (!r) return;
+    if (!__atomic_load_n(&looked, __ATOMIC_ACQUIRE)) {
+        *(void **)&hook = dlsym(RTLD_DEFAULT, "nvsnap_gpushare_rdma_fd");
+        __atomic_store_n(&looked, 1, __ATOMIC_RELEASE);
+    }
+    if (!hook) return;
+    hook(r->cmd_fd, open);
+    hook(r->async_fd, open);
+}
+
 EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
 {
     if (!real_ok()) { errno = ENOSYS; return NULL; }
@@ -399,6 +417,7 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
         return NULL;
     }
     c->real = r;
+    keep_files(r, 1);
     c->dev = *dev;
     c->v.device = &c->dev;
     c->v.cmd_fd = -1;
@@ -427,6 +446,7 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
     pthread_mutex_lock(&omu);
     drop((void **)ctxs, &n_ctxs, c);
     pthread_mutex_unlock(&omu);
+    keep_files(c->real, 0);
     int r = c->real ? R.close_device(c->real) : 0;
     leave();
     if (c->wake >= 0) close(c->wake);
@@ -1474,6 +1494,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; i < n_cqs; i++) if (R.destroy_cq(cqs[i]->real)) bad++; else cqs[i]->real = NULL;
     for (int i = 0; i < n_mrs; i++) if (R.dereg_mr(mrs[i]->real)) bad++; else mrs[i]->real = NULL;
     for (int i = 0; i < n_pds; i++) if (R.dealloc_pd(pds[i]->real)) bad++; else pds[i]->real = NULL;
+    for (int i = 0; i < n_ctxs; i++) keep_files(ctxs[i]->real, 0);
     for (int i = 0; i < n_ctxs; i++)
         if (R.close_device(ctxs[i]->real)) bad++;
         else ctxs[i]->real = NULL, __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
@@ -1613,7 +1634,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         struct vctx *c = ctxs[i];
         if (c->real) continue;
         struct ibv_device *d = l ? find_dev(l, nd, c->dev.name) : NULL;
-        if (!d || !(c->real = R.open_device(d))) {
+        if (!d || !(c->real = R.open_device(d)) || (keep_files(c->real, 1), 0)) {
             snprintf(reply, n, "err RDMA device %s is not here", c->dev.name);
             bad = 1;
             break;
@@ -1636,6 +1657,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 bad = 1;
             }
         if (bad) {
+            keep_files(c->real, 0);
             R.close_device(c->real);
             c->real = NULL;
             __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);

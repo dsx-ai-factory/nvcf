@@ -153,7 +153,7 @@ def serve():
         elif cmd == "open":
             rep = "ok opened" if held else "ok not held"
             held = False
-        elif verb in ("release", "load", "fabmap", "remap"):
+        elif verb in ("release", "load", "fabmap", "remap", "void"):
             if plan is not None and verb in ("release", "load"):  # what a GPU stub reports now (test_memory_guard)
                 with open(sys.argv[1] + ".freed", "w") as f:
                     f.write(plan if verb == "release" else "0")
