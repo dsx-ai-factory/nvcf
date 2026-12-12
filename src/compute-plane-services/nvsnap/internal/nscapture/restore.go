@@ -59,17 +59,23 @@ type RestoreEngine interface {
 	// admitted cold by the session.
 	Delete(ctx context.Context, p *corev1.Pod) error
 	// RecordRestored records on the capture's record the placeholders a
-	// restore that took took restored into (verification watches them),
-	// after Complete and before the session is completed
-	// (Sessions.MarkCompleted), so a completed session's pods are always
-	// on the record. Any driver may call it, more than once: the writes
-	// are the same. Every write checks owns (RestoredUncompleted) right
-	// before it, on each compare-and-swap try of the record; once owns
-	// says no, nothing is written and it returns nil (the completion that
-	// follows is refused too). An error is a write that failed: the
-	// session stays restored for the next driver, or its bound ends it
-	// cold.
-	RecordRestored(ctx context.Context, rec Record, placeholders []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error)) error
+	// restore restored into (verification watches them), after Complete
+	// and before the session is completed (Sessions.MarkCompleted), so a
+	// completed session's pods are always on the record. Any driver may
+	// call it, more than once: the writes are the same. Every write checks
+	// owns (RestoredUncompleted) right before it, on each compare-and-swap
+	// try of the record; once owns says no, nothing is written and it
+	// returns nil (the completion that follows is refused too). An error is
+	// a write that failed: the session stays restored for the next driver,
+	// or its bound ends it cold.
+	RecordRestored(ctx context.Context, rec Record, placeholders []*corev1.Pod, owns func(context.Context) (bool, error)) error
+	// RecordServed adds the restore, which took took, to the record's
+	// history once the session is completed (owns: RestoredCompleted),
+	// so a restore that never served is never in it. Once per restore,
+	// whichever driver calls it. A driver that stops before it leaves the
+	// restore out of the history: the record's last use (idle retirement)
+	// is then an earlier one, and the restore still serves.
+	RecordServed(ctx context.Context, rec Record, placeholders []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error)) error
 }
 
 // ReplacePlaceholders is a restore that did not start because some of its
@@ -462,7 +468,7 @@ func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, don
 		// The pods go on the record before the session is completed: a
 		// completed session is never driven again, so a driver that
 		// stops after its completion has already recorded them.
-		if err := d.Engine.RecordRestored(cctx, rec, ph, took, owns); err != nil {
+		if err := d.Engine.RecordRestored(cctx, rec, ph, owns); err != nil {
 			cancel()
 			return "", "", fmt.Errorf("restored, and its pods could not be recorded; the next driver completes it, or its bound ends it cold: %w", err)
 		}
@@ -475,6 +481,15 @@ func (d *RestoreDriver) complete(ctx context.Context, ns string, rec Record, don
 		}
 		if !completed {
 			return OutcomeElsewhere, "restored; the session moved on before its completion was recorded", nil
+		}
+		// The history only: bounded (SessionCallTimeout), and a failure
+		// leaves the restore serving.
+		var herr error
+		withCallDeadline(bg, func(hctx context.Context) {
+			herr = d.Engine.RecordServed(hctx, rec, ph, took, d.ownsRetrying(ns, done, RestoredCompleted))
+		})
+		if herr != nil {
+			d.warn("restored and serving; the restore is not in the record's history", herr)
 		}
 		return OutcomeRestored, "", nil
 	}

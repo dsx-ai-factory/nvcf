@@ -1169,7 +1169,7 @@ func TestNSRestoreReportsRestoredPodsItCannotRecord(t *testing.T) {
 				failed = true
 				return true, nil, errWriteRefused()
 			})
-			err := (&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", func(context.Context) (bool, error) { return true, nil })
+			err := (&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, func(context.Context) (bool, error) { return true, nil })
 			if d := b.get(t, key); err == nil || d["state"] != tc.want || d[groupRestoredPodsKey] != "" {
 				t.Fatalf("err %v, record %q after the restored pods could not be recorded, want an error and %q: %v", err, d["state"], tc.want, d)
 			}
@@ -1224,7 +1224,7 @@ func TestNSRestoreRecordsNothingOnceItLostTheNamespace(t *testing.T) {
 					return tc.owns(ctx)
 				}
 			}
-			err := (&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", owns)
+			err := (&nsRestoreEngine{n: b.n, log: quietEntry()}).recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, owns)
 			if (err != nil) != tc.err {
 				t.Fatalf("err %v, want an error: %v", err, tc.err)
 			}

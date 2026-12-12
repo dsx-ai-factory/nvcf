@@ -523,6 +523,38 @@ func (s *Sessions) ExpireStranded(ctx context.Context) (int, error) {
 	return ended, errors.Join(errs...)
 }
 
+// LiveRecords returns the keys of the records the sessions among cms
+// (any ConfigMaps; the sessions' are picked out by name and label) restore
+// from now, or are about to: a session pending, restoring, or restored and
+// not completed, within its bound (ExpiredWhy) at now. A completed or cold
+// session reads its record no more; one that cannot be parsed is driven
+// by no one (Get fails on it), and counts for none.
+func (s *Sessions) LiveRecords(cms []corev1.ConfigMap, now time.Time) map[string]bool {
+	at := *s
+	at.Now = func() time.Time { return now }
+	live := map[string]bool{}
+	for i := range cms {
+		cm := &cms[i]
+		if !strings.HasPrefix(cm.Name, SessionConfigMapPrefix) || cm.Labels["nvsnap.io/ns-session"] != "true" {
+			continue
+		}
+		sess, err := sessionFrom(cm)
+		if err != nil || sess.Record == "" {
+			continue
+		}
+		switch {
+		case sess.State == SessionPending, sess.State == SessionRestoring,
+			sess.State == SessionRestored && sess.CompletedAt.IsZero():
+		default:
+			continue
+		}
+		if at.ExpiredWhy(sess) == "" {
+			live[sess.Record] = true
+		}
+	}
+	return live
+}
+
 // sameSession reports whether cur is the session seen was read from: the
 // same record, claim and creation (not reset since).
 func sameSession(cur, seen *Session) bool {
@@ -537,6 +569,9 @@ func owned(cur, mine *Session, state string) bool {
 	if state == RestoredUncompleted {
 		return owned(cur, mine, SessionRestored) && cur.CompletedAt.IsZero()
 	}
+	if state == RestoredCompleted {
+		return owned(cur, mine, SessionRestored) && !cur.CompletedAt.IsZero()
+	}
 	return cur != nil && mine != nil && cur.State == state && sameSession(cur, mine) && cur.Restorer == mine.Restorer
 }
 
@@ -545,6 +580,11 @@ func owned(cur, mine *Session, state string) bool {
 // restore serve, or undoes it, is fenced on. A completed session serves,
 // and no such write touches it.
 const RestoredUncompleted = "restored, not completed"
+
+// RestoredCompleted is, for Owns and owned, a restored session that is
+// completed: it serves. A write that says the restore served (the
+// record's history) is fenced on it.
+const RestoredCompleted = "restored, completed"
 
 // Owns reports whether namespace ns's session, as it is now, is still the
 // attempt mine, in state (owned). What an attempt writes or deletes

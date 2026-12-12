@@ -1011,7 +1011,7 @@ func TestNSRestoreRecordsItsPodsOrReportsWhyNot(t *testing.T) {
 			}
 			// As the driver does after Complete, before it completes the
 			// session.
-			rerr := eng.RecordRestored(ctx, view, ph, time.Minute, ownsAlways)
+			rerr := eng.RecordRestored(ctx, view, ph, ownsAlways)
 			cm, err := b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(rec.Key), metav1.GetOptions{})
 			if err != nil {
 				t.Fatal(err)
