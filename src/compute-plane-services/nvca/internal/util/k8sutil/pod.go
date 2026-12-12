@@ -205,15 +205,71 @@ type ContainerDegraded struct {
 
 func IsPodDegraded(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (PodDegraded, bool) {
 	status := pod.Status
+	containersNotReadyReason, _, notReady := initializedPodNotReady(status)
+	if !notReady {
+		return PodDegraded{}, false
+	}
+	isNonRestartableContainerTerminated := pod.Spec.RestartPolicy == corev1.RestartPolicyNever &&
+		slices.ContainsFunc(status.ContainerStatuses, func(cs corev1.ContainerStatus) bool {
+			return cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0
+		})
+	deadline, timed := PodDegradationDeadline(pod, k8sTimeConfig)
+	isWDPPassed := timed && time.Since(deadline.At) > 0
+	if isNonRestartableContainerTerminated || isWDPPassed {
+		return PodDegraded{
+			Containers: notReadyContainers(status.ContainerStatuses),
+			Reason:     containersNotReadyReason,
+		}, true
+	}
+	return PodDegraded{}, false
+}
+
+// DegradationDeadlineKind is the allowance a DegradationDeadline is measured with.
+type DegradationDeadlineKind string
+
+const (
+	// DegradationDeadlineStartup uses WorkerStartupTimeout, for a pod that has not been ready since it started.
+	DegradationDeadlineStartup DegradationDeadlineKind = "startup"
+	// DegradationDeadlineDegradation uses WorkerDegradationTimeout, for a pod that was ready and then stopped being ready.
+	DegradationDeadlineDegradation DegradationDeadlineKind = "degradation"
+)
+
+// DegradationDeadline is the moment IsPodDegraded reports a pod that is not ready as degraded.
+type DegradationDeadline struct {
+	At   time.Time
+	Kind DegradationDeadlineKind
+}
+
+// PodDegradationDeadline returns when the timed check in IsPodDegraded starts reporting pod as degraded. It
+// reports false when that check does not apply: the pod is not initialized, the pod or its containers are not
+// reported as not ready, or the PodReady condition has no transition time. A pod in its initial startup gets
+// WorkerStartupTimeout, and any other pod gets WorkerDegradationTimeout, both measured from the PodReady
+// transition time.
+func PodDegradationDeadline(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (DegradationDeadline, bool) {
+	_, podNotReadyCond, notReady := initializedPodNotReady(pod.Status)
+	if !notReady || podNotReadyCond.LastTransitionTime.IsZero() {
+		return DegradationDeadline{}, false
+	}
+	notReadySince := podNotReadyCond.LastTransitionTime.Time
+	if IsPodInInitialStartup(pod.Status) {
+		return DegradationDeadline{
+			At:   notReadySince.Add(k8sTimeConfig.WorkerStartupTimeout),
+			Kind: DegradationDeadlineStartup,
+		}, true
+	}
+	return DegradationDeadline{
+		At:   notReadySince.Add(k8sTimeConfig.WorkerDegradationTimeout),
+		Kind: DegradationDeadlineDegradation,
+	}, true
+}
+
+// initializedPodNotReady reports whether the pod is initialized while both its ContainersReady and PodReady
+// conditions are False, which is when IsPodDegraded can report it as degraded. It also returns the
+// ContainersReady reason and the PodReady condition.
+func initializedPodNotReady(status corev1.PodStatus) (string, corev1.PodCondition, bool) {
 	containersNotReady := false
 	podNotReady := false
 	podInitialized := false
-	wdp := k8sTimeConfig.WorkerDegradationTimeout
-	// If the pod is in the initial startup period
-	// use the startup timeout instead of worker degradation timeout
-	if IsPodInInitialStartup(status) {
-		wdp = k8sTimeConfig.WorkerStartupTimeout
-	}
 	var containersNotReadyReason string
 	var podNotReadyCond corev1.PodCondition
 	for _, cond := range status.Conditions {
@@ -225,26 +281,11 @@ func IsPodDegraded(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (PodDegraded, boo
 			podNotReady = true
 			podNotReadyCond = cond
 		}
-
 		if cond.Type == corev1.PodInitialized && cond.Status == corev1.ConditionTrue {
 			podInitialized = true
 		}
 	}
-
-	if containersNotReady && podNotReady && podInitialized {
-		isNonRestartableContainerTerminated := pod.Spec.RestartPolicy == corev1.RestartPolicyNever &&
-			slices.ContainsFunc(status.ContainerStatuses, func(cs corev1.ContainerStatus) bool {
-				return cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0
-			})
-		isWDPPassed := !podNotReadyCond.LastTransitionTime.IsZero() && time.Since(podNotReadyCond.LastTransitionTime.Time) > wdp
-		if isNonRestartableContainerTerminated || isWDPPassed {
-			return PodDegraded{
-				Containers: notReadyContainers(status.ContainerStatuses),
-				Reason:     containersNotReadyReason,
-			}, true
-		}
-	}
-	return PodDegraded{}, false
+	return containersNotReadyReason, podNotReadyCond, containersNotReady && podNotReady && podInitialized
 }
 
 // notReadyContainers returns a ContainerDegraded entry for every container that is not
@@ -319,6 +360,15 @@ type ContainerStuckInitializing struct {
 // Ready is not counted: the app ended on purpose (for example a streaming app that quits when its session ends) and
 // the kubelet restarted it in place.
 func IsContainerInRestartLoop(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTimeConfig *TimeConfig) bool {
+	deadline, ok := ContainerRestartLoopDeadline(pod, cs, k8sTimeConfig)
+	return ok && !deadline.After(time.Now())
+}
+
+// ContainerRestartLoopDeadline returns when IsContainerInRestartLoop starts reporting cs as in a restart loop: the
+// Pod's launch time plus PodLaunchThresholdSecondsOnFailedRestarts. It returns false when cs does not qualify at any
+// Pod age: its restart count or score is below the threshold, its latest run exited cleanly after the Pod was Ready,
+// or the Pod has no launch time. The returned deadline can already have passed.
+func ContainerRestartLoopDeadline(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTimeConfig *TimeConfig) (time.Time, bool) {
 	threshold := RestartCountToFailInstance
 	restartScore := float64(cs.RestartCount)
 	if isWorkerContainer(pod, cs.Name) {
@@ -327,11 +377,44 @@ func IsContainerInRestartLoop(pod *corev1.Pod, cs corev1.ContainerStatus, k8sTim
 			restartScore = workerRestartScore(pod, cs.RestartCount, time.Now(), k8sTimeConfig.workerRestartScoreDecayPeriod())
 		}
 	}
-	if restartScore < float64(threshold) ||
-		!IsTimeSincePodLaunchedLaterThan(pod, k8sTimeConfig.PodLaunchThresholdSecondsOnFailedRestarts) {
-		return false
+	if restartScore < float64(threshold) || exitedCleanlyAfterPodReady(pod.Status, cs) {
+		return time.Time{}, false
 	}
-	return !exitedCleanlyAfterPodReady(pod.Status, cs)
+	launched, ok := PodLaunchTime(pod)
+	if !ok {
+		return time.Time{}, false
+	}
+	return launched.Add(k8sTimeConfig.PodLaunchThresholdSecondsOnFailedRestarts), true
+}
+
+// RestartLoopDeadline is the moment IsPodStuckInitializing reports the containers in Containers as in a restart loop.
+type RestartLoopDeadline struct {
+	At         time.Time
+	Containers []string
+}
+
+// PodRestartLoopDeadline returns when IsPodStuckInitializing starts reporting pod as stuck in a restart loop, and the
+// containers that qualify, from ContainerRestartLoopDeadline. It checks the containers IsPodStuckInitializing checks:
+// the app containers once the Pod is initialized, otherwise the init containers. It returns false when no container
+// qualifies. The returned deadline can already have passed.
+func PodRestartLoopDeadline(pod *corev1.Pod, k8sTimeConfig *TimeConfig) (RestartLoopDeadline, bool) {
+	statuses := pod.Status.InitContainerStatuses
+	if slices.ContainsFunc(pod.Status.Conditions, func(cond corev1.PodCondition) bool {
+		return cond.Type == corev1.PodInitialized && cond.Status == corev1.ConditionTrue
+	}) {
+		statuses = pod.Status.ContainerStatuses
+	}
+	var deadline RestartLoopDeadline
+	for _, cs := range statuses {
+		at, ok := ContainerRestartLoopDeadline(pod, cs, k8sTimeConfig)
+		if !ok {
+			continue
+		}
+		// The deadline depends only on the Pod's launch time, so it is the same for every qualifying container.
+		deadline.At = at
+		deadline.Containers = append(deadline.Containers, cs.Name)
+	}
+	return deadline, len(deadline.Containers) > 0
 }
 
 // WorkerRestartScoreToRecord returns the WorkerRestartScoreAnnotationKey value to record on the Pod, and false when
