@@ -1,0 +1,85 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"encoding/json"
+	"testing"
+)
+
+// A restore into another namespace never publishes a host that resolves
+// differently there than at capture. A namespace-local name (one or two
+// labels: a Service name, <name>.<namespace>, <hostname>.<subdomain>) in
+// a host position moves only when it is the pod's own; any other refuses
+// the restore (the function falls back), with or without a port. In the
+// same namespace such a name resolves as at capture and passes.
+func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker-0", Subdomain: "workers", Namespace: "ns1"}
+	sameNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns1"}
+	otherNS := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "worker-7", Subdomain: "workers", Namespace: "ns2"}
+	local := []string{
+		// The reviewer's row: a portless service endpoint.
+		`{"transport":{"tcp":"gateway/abc/generate"}}`,
+		`{"transport":{"tcp":"gateway"}}`,
+		`{"bootstrap_host":"gateway"}`,
+		`{"bootstrap_host":"gateway:8998"}`,
+		`{"bootstrap_host":"gateway:"}`,
+		`{"bootstrap_host":"gateway:http"}`,
+		`{"bootstrap_host":"prefill-0.prefill"}`,
+		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"gateway:1"}}}`,
+		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"tcp://gateway:1"}}}`,
+		`{"runtime_data":{"router_hint_source_control_endpoints":{"0":"gateway/x"}}}`,
+		`{"url":"http://gateway:8000/x"}`,
+		`{"url":"http://gateway/x"}`,
+		`{"url":"http://Gateway.Shared/x"}`,
+		`{"url":"http://gateway:9/%zz"}`,
+		`{"note":"gateway:3000"}`,
+		`{"note":" gateway:3000 "}`,
+		`{"endpoint":"gateway:3000"}`,
+		`{"model":"http://gateway:8000/v1"}`,
+	}
+	for _, in := range local {
+		if other := foreignHost(json.RawMessage(in), old); other != "" {
+			t.Errorf("%s: capture refused %q", in, other)
+			continue
+		}
+		if _, err := movePod(json.RawMessage(in), old, sameNS); err != nil {
+			t.Errorf("%s: same-namespace restore refused: %v", in, err)
+		}
+		if got, err := movePod(json.RawMessage(in), old, otherNS); err == nil {
+			b, _ := json.Marshal(got)
+			t.Errorf("%s: restored into another namespace as %s", in, b)
+		}
+	}
+	// Names that resolve alike in every namespace, and the pod's own names
+	// (moved), pass across namespaces.
+	for _, tc := range []struct{ in, want string }{
+		{`{"transport":{"tcp":"worker-0/abc/generate"}}`, `{"transport":{"tcp":"worker-7/abc/generate"}}`},
+		{`{"bootstrap_host":"worker-0:8998"}`, `{"bootstrap_host":"worker-7:8998"}`},
+		{`{"bootstrap_host":"worker-0.workers"}`, `{"bootstrap_host":"worker-7.workers"}`},
+		{`{"url":"http://gateway.shared.svc.cluster.local:8000/x"}`, `{"url":"http://gateway.shared.svc.cluster.local:8000/x"}`},
+		{`{"url":"http://gateway.shared.svc/x"}`, `{"url":"http://gateway.shared.svc/x"}`},
+		{`{"url":"https://api.ngc.example.com/x"}`, `{"url":"https://api.ngc.example.com/x"}`},
+		{`{"url":"http://localhost:8000/x"}`, `{"url":"http://localhost:8000/x"}`},
+		{`{"bootstrap_host":"gateway."}`, `{"bootstrap_host":"gateway."}`},
+		{`{"display_name":"gateway","note":"gateway"}`, `{"display_name":"gateway","note":"gateway"}`},
+		{`{"model":"llama:70b"}`, `{"model":"llama:70b"}`},
+		{`{"note":"12:30"}`, `{"note":"12:30"}`},
+		{`{"model":"meta/llama:3"}`, `{"model":"meta/llama:3"}`},
+		{`{"note":"llama_3:8"}`, `{"note":"llama_3:8"}`},
+	} {
+		if other := foreignHost(json.RawMessage(tc.in), old); other != "" {
+			t.Errorf("%s: capture refused %q", tc.in, other)
+			continue
+		}
+		got, err := movePod(json.RawMessage(tc.in), old, otherNS)
+		if err != nil {
+			t.Errorf("%s: restore into another namespace refused: %v", tc.in, err)
+			continue
+		}
+		if b, _ := json.Marshal(got); string(b) != tc.want {
+			t.Errorf("%s: restored %s, want %s", tc.in, b, tc.want)
+		}
+	}
+}

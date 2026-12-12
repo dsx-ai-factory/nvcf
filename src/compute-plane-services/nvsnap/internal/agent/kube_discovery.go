@@ -732,10 +732,19 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 		return "unparseable spec"
 	}
 	ownIPs := parseAddrs(own.IPs)
+	crossNamespace := !strings.EqualFold(own.Namespace, place.Namespace)
 	other := ""
 	walkStrings(v, regField{}, func(s string, at regField) string {
 		if other != "" {
 			return s
+		}
+		if crossNamespace {
+			// Restored into another namespace: a namespace-local host
+			// would resolve there to another service, or to none.
+			if h := namespaceLocalHost(s, at, own, place); h != "" {
+				other = h
+				return s
+			}
 		}
 		if at.role() == roleName {
 			other = judgeName(s, ownIPs, own, place)
@@ -772,6 +781,58 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 	})
 	return other
 }
+
+// namespaceLocalHost returns the host of s, standing at at, when it is a
+// namespace-local name (namespaceLocal) other than one of own's names: in
+// a peer field, its host in any form, a port or path after it or not; in
+// any field, a URL's host (an ambiguous URL's too), or a whole value that
+// is name:port. The fallbacks read only a value in which no host was
+// found: a URL's scheme is no host. A bare word
+// outside a peer field is a name, not a host, and is not returned.
+func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
+	host := ""
+	if hp := fieldHost(s, at, own, place); hp.ok || hp.ambiguous {
+		// A host found, an ambiguous URL's (which net/url reads
+		// differently) too; an address is never namespace-local.
+		host = s[hp.host.start:hp.host.end]
+	} else if at.role() == rolePeer {
+		host, _, _ = strings.Cut(strings.TrimSpace(s), "/")
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h // where a peer connects, name:anything is a host
+		}
+	} else if h, p, err := net.SplitHostPort(strings.TrimSpace(s)); err == nil && strings.Trim(p, "0123456789") == "" {
+		host = h
+	}
+	if !namespaceLocal(host) || own.ownName(host) {
+		return ""
+	}
+	return host
+}
+
+// namespaceLocal reports whether host is a DNS name a pod resolves through
+// its own namespace (its resolver searches <namespace>.svc.<domain>
+// first): one label (a Service), or two (<name>.<namespace>,
+// <hostname>.<subdomain>), not localhost. A name with a trailing dot or
+// three labels or more (<name>.<namespace>.svc, a public name) resolves
+// alike in every namespace.
+func namespaceLocal(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) > 2 {
+		return false
+	}
+	for _, l := range labels {
+		if strings.Trim(l, "0123456789") == "" || strings.Trim(l, dnsLabelChars) != "" {
+			return false // empty (a trailing dot), all digits, or no DNS label
+		}
+	}
+	return true
+}
+
+// dnsLabelChars are the characters of a DNS label.
+const dnsLabelChars = "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 // judgeHost is judgeHosts for hp's host in s; peer: a peer connects to
 // it.

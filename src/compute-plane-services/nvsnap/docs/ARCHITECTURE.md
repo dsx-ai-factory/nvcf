@@ -426,8 +426,17 @@ is a group record: a ConfigMap naming every member's checkpoint
    before the pod's names were kept does not move or judge names, and is
    refused when a pod DNS name of the pod, or a headless service's name of
    its address (`10-0-0-5.<service>.<namespace>.svc…`), names another
-   namespace than the placeholder's. A model name equal to the pod's
-   hostname is a name field's and stays. A loopback address (`127.0.0.0/8`, `::1`) passes as it
+   namespace than the placeholder's. A restore into another namespace
+   never publishes a host that resolves differently there than at capture
+   (`namespaceLocalHost`): a namespace-local name (one or two labels, not
+   `localhost`: a Service name, `<name>.<namespace>`,
+   `<hostname>.<subdomain>`), with or without a port, moves only when it
+   is one of the pod's own names. Any other is refused, and the instance
+   falls back. This covers a peer field's host in any form (portless
+   included), any URL's host, and a whole value that is `name:port`. A
+   name with three labels or more, or a trailing dot, resolves alike in
+   every namespace and passes; a same-namespace restore is unaffected. A
+   model name equal to the pod's hostname is a name field's and stays. A loopback address (`127.0.0.0/8`, `::1`) passes as it
    is. A registration that would still name a captured address, any other
    address, or another host where a peer connects is not written, and the
    instance starts again (`movePod`, `moveHost`, `judgeHosts`).
