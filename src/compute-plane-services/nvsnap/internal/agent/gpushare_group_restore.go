@@ -73,9 +73,10 @@ type GroupRestoreRequest struct {
 	// request.
 	group groupPart
 	// refusedIsFailure fails the restore when every member refused it as
-	// already running a GPU process. Namespace capture sets it: a GPU
-	// process in the placeholder's pid namespace (a CUDA sidecar) is no
-	// proof that the restored engine runs. Not part of the HTTP request.
+	// already running a GPU process. Both group restores (restoreGroup,
+	// namespace capture) set it: a GPU process in the placeholder's pid
+	// namespace (a CUDA sidecar) is no proof the restored engine runs.
+	// Not part of the HTTP request.
 	refusedIsFailure bool
 	// serviceMoves and serviceNames (headless Services' names only)
 	// map the captured namespace's Services to the new namespace's

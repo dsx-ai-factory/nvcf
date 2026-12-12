@@ -286,10 +286,6 @@ func TestNamespaceRestoreRefusalIsAFailure(t *testing.T) {
 	if refusalCountsAsRestored(req, all) {
 		t.Error("a namespace restore must fail when every placeholder refuses: a sidecar's GPU process is not the restored engine")
 	}
-	// The v1 path keeps its agent-restart recovery.
-	if !refusalCountsAsRestored(GroupRestoreRequest{Members: req.Members}, all) {
-		t.Error("v1 group restore: every member already restored reads as done")
-	}
 }
 
 // A restart of the restored container after the restore is read as the

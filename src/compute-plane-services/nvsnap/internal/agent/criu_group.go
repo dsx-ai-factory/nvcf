@@ -2672,7 +2672,11 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// the driver to delete them first, their replacements could be admitted
 	// as placeholders of the same checkpoints and wait for a restore that
 	// never comes.
-	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, size), KeepFailedPods: true, ServiceAddrs: c.groupServiceAddrs(ctx, key)}
+	// Every member refusing as already running a GPU process is a
+	// failure, as for a namespace restore: a GPU process in the
+	// placeholder is no proof the restored engine runs, and a restore an
+	// agent restart cut short is ended by its restoring claims (sweep).
+	req := GroupRestoreRequest{Members: make([]GroupRestoreMember, size), KeepFailedPods: true, ServiceAddrs: c.groupServiceAddrs(ctx, key), refusedIsFailure: true}
 	for i, p := range ranks {
 		req.Members[i] = GroupRestoreMember{
 			CheckpointID:             p.Annotations[webhook.CRIURestoreAnnotation],
