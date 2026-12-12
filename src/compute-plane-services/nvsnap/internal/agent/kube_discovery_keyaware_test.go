@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
-	"time"
 )
 
 var (
@@ -147,7 +146,7 @@ func TestTransportKindIsNotAHost(t *testing.T) {
 
 // Nested percent encoding costs a bounded number of decodes: a value
 // encoded deeper than judgeText decodes is refused (it cannot be judged),
-// in time that does not grow with the depth.
+// at a cost that does not grow with the depth.
 func TestNestedPercentEncodingIsBounded(t *testing.T) {
 	ownIPs := []netip.Addr{netip.MustParseAddr("10.0.0.5")}
 	// Up to three levels are decoded and judged.
@@ -159,15 +158,14 @@ func TestNestedPercentEncodingIsBounded(t *testing.T) {
 			t.Errorf("%q, no address: refused %q", s, o)
 		}
 	}
-	deep := "%" + strings.Repeat("25", 60000) + "41"
-	done := make(chan string, 1)
-	go func() { done <- judgeText(deep, ownIPs, keyOld, keyOld) }()
-	select {
-	case o := <-done:
-		if o == "" {
-			t.Errorf("deep nesting: accepted")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("deep nesting: judgeText still running after 5s")
+	// The work is counted in allocations, one or more per decoded level:
+	// 2000 levels would cost thousands, the bound a handful.
+	deep := "%" + strings.Repeat("25", 2000) + "41"
+	var o string
+	if n := testing.AllocsPerRun(1, func() { o = judgeText(deep, ownIPs, keyOld, keyOld) }); n > 100 {
+		t.Errorf("deep nesting: %v allocations, want a bounded number", n)
+	}
+	if o == "" {
+		t.Errorf("deep nesting: accepted")
 	}
 }
