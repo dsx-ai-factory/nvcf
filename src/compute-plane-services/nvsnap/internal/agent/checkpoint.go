@@ -41,6 +41,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/procfs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -1325,26 +1326,32 @@ func (a *Agent) getPodIP(pid int) string {
 		procBase = "/host/proc"
 	}
 
+	// The process's network tables, through a live thread once its
+	// leader has exited (the leader's net/ is ENOENT while it runs).
+	dir := procfs.LiveTaskDir(procBase, pid)
+
 	// Try IPv4 first (more common in most clusters)
-	if ip := a.getPodIPFromTable(procBase, pid, "tcp", false); ip != "" {
+	if ip := a.getPodIPFromTable(dir, "tcp", false); ip != "" {
 		return ip
 	}
 
 	// Try IPv6 if no IPv4 address found
-	if ip := a.getPodIPFromTable(procBase, pid, "tcp6", true); ip != "" {
+	if ip := a.getPodIPFromTable(dir, "tcp6", true); ip != "" {
 		return ip
 	}
 
 	// Fallback: parse fib_trie for local IPs even if no LISTEN sockets exist.
-	if ip := getPodIPFromFibTrie(procBase, pid); ip != "" {
+	if ip := getPodIPFromFibTrie(dir); ip != "" {
 		return ip
 	}
 
 	return ""
 }
 
-func getPodIPFromFibTrie(procBase string, pid int) string {
-	fibPath := fmt.Sprintf("%s/%d/net/fib_trie", procBase, pid)
+// getPodIPFromFibTrie reads the local addresses of the network namespace
+// of the process whose /proc directory is dir (procfs.LiveTaskDir).
+func getPodIPFromFibTrie(dir string) string {
+	fibPath := filepath.Join(dir, "net", "fib_trie")
 	data, err := os.ReadFile(fibPath)
 	if err != nil {
 		return ""
@@ -1383,9 +1390,10 @@ func extractIPv4Token(line string) string {
 	return ""
 }
 
-// getPodIPFromTable reads IPs from a specific TCP table (tcp or tcp6).
-func (a *Agent) getPodIPFromTable(procBase string, pid int, tableName string, isIPv6 bool) string {
-	tcpPath := fmt.Sprintf("%s/%d/net/%s", procBase, pid, tableName)
+// getPodIPFromTable reads IPs from a specific TCP table (tcp or tcp6) of
+// the process whose /proc directory is dir (procfs.LiveTaskDir).
+func (a *Agent) getPodIPFromTable(dir string, tableName string, isIPv6 bool) string {
+	tcpPath := filepath.Join(dir, "net", tableName)
 	tcpData, err := os.ReadFile(tcpPath)
 	if err != nil {
 		a.log.WithError(err).WithField("table", tableName).Debug("Could not read tcp table for pod IP")

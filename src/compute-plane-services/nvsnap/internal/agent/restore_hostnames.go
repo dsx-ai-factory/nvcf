@@ -173,20 +173,7 @@ func openPlaceholderEtc(procBase string, pid int, start uint64) (*confinedDir, u
 	if err != nil {
 		return nil, 0, err
 	}
-	rfd, err := unix.Openat(pfd, "root", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
-		// The leader's root, not the process's: its leader may have
-		// exited while other threads run.
-		rfd, err = openRootThroughLiveTask(pfd, procDir, pid, st.start)
-		if err != nil {
-			return nil, 0, err
-		}
-	} else if err != nil {
-		return nil, 0, procLookupErr(procDir+"/root", err)
-	}
-	defer func() { _ = unix.Close(rfd) }()
-	// os.Root takes a path: the agent's own fd of that root names it.
-	top, err := os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", rfd))
+	top, err := openProcessRoot(pfd, procDir, pid, st.start)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -196,6 +183,31 @@ func openPlaceholderEtc(procBase string, pid int, start uint64) (*confinedDir, u
 		return nil, 0, err
 	}
 	return &confinedDir{root: etc, host: procDir + "/root/etc"}, st.start, nil
+}
+
+// openProcessRoot opens the root of process pid, whose /proc directory is
+// pfd (procDir in messages), for the capture and the restore alike: every
+// access to a workload's files goes through it (openWorkloadDir,
+// openPlaceholderEtc). It is the leader's root while the leader runs, else
+// a live thread's (openRootThroughLiveTask): a process whose main thread
+// exited while other threads serve runs, and its root is theirs. start is
+// the process's start time when the caller proved it (0: any). Only a
+// process no thread of which can be read is refused.
+func openProcessRoot(pfd int, procDir string, pid int, start uint64) (*os.Root, error) {
+	rfd, err := unix.Openat(pfd, "root", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) {
+		// The leader's root, not the process's: its leader may have
+		// exited while other threads run.
+		rfd, err = openRootThroughLiveTask(pfd, procDir, pid, start)
+		if err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, procLookupErr(procDir+"/root", err)
+	}
+	defer func() { _ = unix.Close(rfd) }()
+	// os.Root takes a path: the agent's own fd of that root names it.
+	return os.OpenRoot(fmt.Sprintf("/proc/self/fd/%d", rfd))
 }
 
 // placeholderRuns reads the stat of the process whose /proc directory is

@@ -21,11 +21,12 @@ package mountinfo
 
 import (
 	"bufio"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/procfs"
 )
 
 // DefaultProcRoot returns the proc root the agent should read from.
@@ -44,11 +45,14 @@ func ProcMountinfoPath(pid int) string {
 	return MountinfoPathForRoot(DefaultProcRoot(), pid)
 }
 
-// MountinfoPathForRoot returns the path to <procRoot>/<pid>/mountinfo. Used
-// by callers that want to override the proc root (e.g. unit tests with a
-// fake /proc tree).
+// MountinfoPathForRoot returns the path to the mountinfo of process pid
+// under procRoot: <procRoot>/<pid>/mountinfo, or a live thread's
+// <procRoot>/<pid>/task/<tid>/mountinfo once its leader thread has exited
+// (the leader's reads EINVAL while the process runs; procfs.LiveTaskDir).
+// Used by callers that want to override the proc root (e.g. unit tests
+// with a fake /proc tree).
 func MountinfoPathForRoot(procRoot string, pid int) string { //nolint:revive // exported name kept for API stability
-	return filepath.Join(procRoot, fmt.Sprintf("%d/mountinfo", pid))
+	return filepath.Join(procfs.LiveTaskDir(procRoot, pid), "mountinfo")
 }
 
 // MountInfo represents the subset of mountinfo we need.

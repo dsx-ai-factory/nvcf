@@ -152,6 +152,15 @@ serve leaves `/proc/<pid>/root` ENOENT though the process runs; its root is open
 proven again after the open). When liveness is not proven either way, the keeper tries again at its next check, for as
 long as the placeholder runs.
 
+The capture reads a workload's root through the same lookup (`openProcessRoot`, under `openWorkloadDir`): its
+`/etc/hosts` for the pod's names, its replay mounts (`tarMount`, `emptyDirOver`), its tmpfs use and its backend. The
+capture's other reads of the process's own view go through a live thread the same way once the leader has exited
+(`procfs.LiveTaskDir`: `/proc/<pid>/task/<tid>`, the thread's `Tgid` checked, a zombie thread skipped): its mounts
+(`mountinfo`), its pod address (`net/tcp`, `net/fib_trie`) and its network namespace (`ns/net`). A process none of
+whose threads can be read is refused; a missing root is an error, never an empty or skipped mount. CRIU (upstream `criu/seize.c`) refuses
+to dump a zombie leader that still has threads (`Zombies with threads are not supported`), so the capture of such a
+workload still ends at the dump, with that error, and the configuration falls back as for any failed capture.
+
 The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
 is read back after the append to check the block. A kubelet rewrite around the append (its truncate before it, its
