@@ -1695,8 +1695,8 @@ func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
 
 // A group record write whose ConfigMap reads stall past their deadline is
 // tried again once the API server answers, so a slow API server does not
-// cost a restore its bookkeeping (restoredPods, which the restored-pod
-// watch reads). A record that is gone is not retried. The retries end on
+// cost a restore its bookkeeping (restoredPods, which verification
+// reads). A record that is gone is not retried. The retries end on
 // success, not on a time budget.
 func TestUpdateGroupRecordRetriesAStalledWrite(t *testing.T) {
 	oldT, oldR := groupRecordWriteTimeout, groupRecordRetry

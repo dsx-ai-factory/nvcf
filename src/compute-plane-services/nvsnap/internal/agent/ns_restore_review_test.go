@@ -126,7 +126,7 @@ func TestNSRestoreCompleteChecksTheSessionBeforeEachMark(t *testing.T) {
 	reads := 0
 	// Two reads before the registrations, one before each mark: the
 	// session is lost after the first mark.
-	err := e.Complete(ctx, nscapture.Record{Slots: make([]nscapture.Slot, 2)}, []*corev1.Pod{p0, p1}, time.Time{}, func(context.Context) (bool, error) {
+	err := e.Complete(ctx, nscapture.Record{Key: nscapture.RecordKeyPrefix + "t", Slots: make([]nscapture.Slot, 2)}, []*corev1.Pod{p0, p1}, time.Time{}, func(context.Context) (bool, error) {
 		reads++
 		return reads <= 3, nil
 	})

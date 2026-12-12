@@ -99,6 +99,11 @@ NvsnapWebhookErrors and the API server's `apiserver_admission_webhook_fail_open_
 Restores on GPUs the fault probe flagged do not count ([GPU-FAULT-PROBE.md](../design/GPU-FAULT-PROBE.md)). For
 `gpushare`, keep the agent's restore lines and the rank's container log for the library's owners.
 
+A group or namespace restore's pod is watched for a dead engine only while it has a watch entry:
+`kubectl -n nvsnap-system get cm -l app.kubernetes.io/component=nvsnap-restored-pod -o json | jq '.items[].data | select(.pod=="<pod>")'`.
+A restored pod with no entry is a bug: the restore writes it before the pod's route. Entries of pods gone are swept
+by the node's reaper every 10 min.
+
 ## NvsnapRestoreNotRunRepeatedly
 
 **Means:** 3 or more restores in 30 min could not run: the checkpoint could not be fetched (`fetch`), or the

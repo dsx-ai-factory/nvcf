@@ -36,12 +36,15 @@ import (
 var placeholderComms = map[string]bool{"nvsnap-idle": true, "sh": true, "sleep": true}
 
 // restoredRef is what the agent restored into a pod, from its own records
-// (restore_trust.go), never from the pod's annotations: a lone restore's
-// checkpoint, or a group restore's record key.
+// (restore_trust.go, restored_watch_entries.go), never from the pod's
+// annotations: a lone restore's checkpoint, or a group restore's record key.
 type restoredRef struct {
 	container  string
 	checkpoint string // a lone restore
 	group      string // a rank of a group restore
+	// instance: a rank's restore's pods, "UID/container" in slot order
+	// (restoredWatch.instance).
+	instance string
 	// failed: a lone restore whose failure is recorded already, its
 	// placeholder not yet disposed of (restoreRecord.Failed).
 	failed bool
@@ -53,15 +56,14 @@ func (c *criuAutoRestorer) restoredBy(ctx context.Context, pod *corev1.Pod) (res
 	if rec, ok := c.restoredRecordOf(pod.UID); ok {
 		return restoredRef{container: rec.Container, checkpoint: rec.Checkpoint, failed: rec.Failed}, true, nil
 	}
-	key := pod.Annotations[webhook.CRIUGroupAnnotation]
-	if key == "" || (!isGroupPlaceholder(pod) && pod.Annotations[nscapture.SessionAnnotation] != key) {
-		return restoredRef{}, false, nil
-	}
-	container, err := c.groupRestoredContainer(ctx, key, pod.UID)
-	if err != nil || container == "" {
+	// A rank of a group or namespace restore: its own watch entry
+	// (restored_watch_entries.go), never the capture's record, which names
+	// only the capture's last restore.
+	w, ok, err := c.restoredWatchOf(ctx, pod.UID)
+	if err != nil || !ok {
 		return restoredRef{}, false, err
 	}
-	return restoredRef{container: container, group: key}, true, nil
+	return restoredRef{container: w.container, group: w.record, instance: w.instance}, true, nil
 }
 
 // considerRestored checks a restored pod's engine.

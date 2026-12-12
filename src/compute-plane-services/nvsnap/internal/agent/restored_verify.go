@@ -19,6 +19,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -66,7 +67,15 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 	if !verifying && (cm.Data["state"] != criuGroupStateComplete || (cm.Data[groupRestoreFailuresKey] == "" && !nsRestore)) {
 		return
 	}
-	uids := restoredPodUIDs(cm.Data[groupRestoredPodsKey])
+	// The record names its last restore's pods; a namespace restore of a
+	// verified capture is held to its deadline by its own pods (its watch
+	// entry, ref.instance): a later restore of the capture into another
+	// namespace does not release it.
+	last := restoredPodUIDs(cm.Data[groupRestoredPodsKey])
+	uids := last
+	if nsRestore && !verifying {
+		uids = restoredPodUIDs(ref.instance)
+	}
 	if len(uids) == 0 || uids[0] != pod.UID {
 		return
 	}
@@ -77,7 +86,7 @@ func (c *criuAutoRestorer) considerVerify(ctx context.Context, pod *corev1.Pod, 
 	}
 	served, why := restoreServed(pods.Items, uids, time.Now())
 	switch {
-	case served && !verifying && cm.Data[groupRestoreFailuresKey] != "":
+	case served && !verifying && cm.Data[groupRestoreFailuresKey] != "" && slices.Equal(uids, last):
 		pinned := cm.Data[groupRestoredPodsKey]
 		if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 			if d["state"] != criuGroupStateComplete || d[groupRestoredPodsKey] != pinned || d[groupRestoreFailuresKey] == "" {

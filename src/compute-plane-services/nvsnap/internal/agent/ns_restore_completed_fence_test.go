@@ -61,7 +61,7 @@ func TestNSRestoreCompleteMarksWithTheSessionsRestoredTime(t *testing.T) {
 	kc := k8sfake.NewSimpleClientset(p0)
 	e := &nsRestoreEngine{n: &nsCapture{a: &Agent{kubeClient: kc, log: logrus.New()}}, log: quietEntry()}
 	at := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
-	if err := e.Complete(ctx, nscapture.Record{Slots: make([]nscapture.Slot, 1)}, []*corev1.Pod{p0}, at, func(context.Context) (bool, error) { return true, nil }); err != nil {
+	if err := e.Complete(ctx, nscapture.Record{Key: nscapture.RecordKeyPrefix + "t", Slots: make([]nscapture.Slot, 1)}, []*corev1.Pod{p0}, at, func(context.Context) (bool, error) { return true, nil }); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := kc.CoreV1().Pods("fn").Get(ctx, "p0", metav1.GetOptions{})

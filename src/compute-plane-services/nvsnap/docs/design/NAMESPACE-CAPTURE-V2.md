@@ -736,12 +736,22 @@ cannot serve again.
      of the pod holds a GPU (a CUDA sidecar). A restart of a restored
      container is read the same way. Either way the failure is recorded
      and every pod of the session is deleted, so its controllers recreate
-     them cold.
+     them cold. The watch acts on a pod only by its own watch entry, one
+     ConfigMap per restored pod (`nvsnap-restored-pod-*`,
+     `restored_watch_entries.go`), written before the pod's route and its
+     restored mark. It never reads the capture's record: one capture is
+     restored into many namespaces, and its `restoredPods` names only the
+     last restore (what verification reads). A restore only writes its
+     own pods' entries; an entry goes only once its pod is gone (the
+     node reaper's sweep, 10 min after the entry is written at the
+     earliest, or once the pod's node is gone).
   7. A restore whose pods are not Ready for 6 min within 20 min of the
      restore ends the session the same way: while the capture is being
      verified (the capture fails), and also for a later restore of a
      verified capture (it keeps its failure budget), so a namespace never
-     sits NotReady behind a hung restore (`considerVerify`).
+     sits NotReady behind a hung restore (`considerVerify`). A later
+     restore is held to this deadline by its own pods (its watch entry),
+     whichever restore of the capture came last.
 - **Namespace dependence, per member.** A redeploy of a function always
   gets a new namespace, so most restores are into a namespace other than
   the captured one. A restored process keeps what it read of its

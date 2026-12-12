@@ -132,7 +132,7 @@ func TestNamespaceRestoreOfAVerifiedCaptureNeverServedEndsTheSession(t *testing.
 	kc := fake.NewSimpleClientset(&r, rec)
 	a := &Agent{kubeClient: kc, log: logrus.New()}
 	a.config.CheckpointDir = t.TempDir()
-	a.criuRestorer().considerVerify(context.Background(), &r, restoredRef{container: "main", group: key})
+	a.criuRestorer().considerVerify(context.Background(), &r, restoredRef{container: "main", group: key, instance: "p0/main"})
 	if left := remainingPods(t, kc); len(left) != 0 {
 		t.Fatalf("pods left = %v; the hung session must end", left)
 	}
@@ -146,7 +146,7 @@ func TestNamespaceRestoreOfAVerifiedCaptureNeverServedEndsTheSession(t *testing.
 	kc2 := fake.NewSimpleClientset(&r2, rec2)
 	b := &Agent{kubeClient: kc2, log: logrus.New()}
 	b.config.CheckpointDir = t.TempDir()
-	b.criuRestorer().considerVerify(context.Background(), &r2, restoredRef{container: "main", group: key})
+	b.criuRestorer().considerVerify(context.Background(), &r2, restoredRef{container: "main", group: key, instance: "p1/main"})
 	if left := remainingPods(t, kc2); len(left) != 1 {
 		t.Fatalf("pods left = %v; a restore within its window is left alone", left)
 	}

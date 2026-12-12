@@ -1951,8 +1951,8 @@ var groupRecordWriteTimeout = 10 * time.Second
 
 // groupRecordRetry bounds the attempts of updateGroupRecord: an attempt that
 // timed out or met an API server error is tried again, so a slow API server
-// does not cost a restore its bookkeeping (restoredPods, which the
-// restored-pod watch and verification read). 60s rides out an API server's
+// does not cost a restore its bookkeeping (restoredPods, which
+// verification reads). 60s rides out an API server's
 // restart or failover, normally tens of seconds; the write then fails and
 // its caller logs it. Unmeasured.
 var groupRecordRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, time.Minute}
@@ -2496,6 +2496,16 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		return
 	}
 	if err == nil {
+		// Watched before it is routed to or declared restored: every
+		// restored instance with a route is watched (its own entries,
+		// never the capture's record, restored_watch_entries.go). Not
+		// written, the instance is ended as not run, as an unmarked one
+		// is below.
+		if werr := c.recordRestoredWatches(context.WithoutCancel(ctx), key, ranks); werr != nil {
+			c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreNotRun, werr, 0, log)
+			c.endGroup(ctx, leader, key, false, true, fmt.Errorf("record the restored pods' watch: %w", werr), log)
+			return
+		}
 		if werr := a.writeRestoredRegistrations(context.WithoutCancel(ctx), later); werr != nil {
 			// Restored, with no route to it: its pods are deleted and
 			// their replacements restore again; the capture is not at
@@ -2522,12 +2532,12 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		id := leader.Annotations[webhook.CRIURestoreAnnotation]
 		took, now := time.Since(t0), time.Now()
 		if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
-			// The pods this restore made: the restored-pod watch acts on a
-			// rank only when its group record names it.
+			// The pods this restore made, which verification reads; the
+			// watch has their own entries.
 			changed := recordRestored(d, id, strings.Join(uids, ","))
 			return recordRestoreHistory(d, id, now, took, ranks[0].UID) || changed
 		}); uerr != nil && !apierrors.IsNotFound(uerr) {
-			log.WithError(uerr).Warn("CRIU group restore: cannot record the restored pods; their engines are not watched")
+			log.WithError(uerr).Warn("CRIU group restore: cannot record the restored pods on the capture's record; its verification does not see this restore")
 		}
 		return
 	}
@@ -2625,27 +2635,11 @@ func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *co
 }
 
 // groupRestoredPodsKey in a group record lists the pods its last restore
-// made, as UID/container, comma-separated.
+// made, as UID/container, comma-separated: what verification reads
+// (restored_verify.go). Never what the restored-pod watch reads: a later
+// restore of the same capture replaces it, and each restore's pods are
+// watched from their own entries (restored_watch_entries.go).
 const groupRestoredPodsKey = "restoredPods"
-
-// groupRestoredContainer returns the container the agent restored into
-// pod uid as a rank of group record key, per the record, or "" when the
-// record names no such pod.
-func (c *criuAutoRestorer) groupRestoredContainer(ctx context.Context, key string, uid types.UID) (string, error) {
-	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return "", nil
-		}
-		return "", err
-	}
-	for _, e := range strings.Split(cm.Data[groupRestoredPodsKey], ",") {
-		if u, container, ok := strings.Cut(e, "/"); ok && u == string(uid) && container != "" {
-			return container, nil
-		}
-	}
-	return "", nil
-}
 
 // failGroup ends a group restore that did not succeed: it deletes every
 // pod of the instance admitted for it, so their replacements start again.

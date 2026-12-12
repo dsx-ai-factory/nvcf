@@ -1899,8 +1899,9 @@ func inSlotOrder(rec nscapture.Record, ph []*corev1.Pod) ([]*corev1.Pod, error) 
 // longer its attempt's.
 var errLostSession = errors.New("the session is no longer this restore's")
 
-// Complete is nscapture.RestoreEngine.Complete: the registrations the
-// restore left for after it, then each placeholder's restored mark, bound
+// Complete is nscapture.RestoreEngine.Complete: the restored pods' watch
+// entries, the registrations the restore left for after it, then each
+// placeholder's restored mark, bound
 // to its UID (patchPodUID), each write preceded by owns. The driver calls
 // it only once the session is this attempt's, restored, which nothing but
 // this attempt moves on from: no other driver, admission or the session's
@@ -1928,6 +1929,12 @@ func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph
 	ph, err := inSlotOrder(rec, ph)
 	if err != nil {
 		return err
+	}
+	// Watched before it is routed to: each restored pod's own entry
+	// (restored_watch_entries.go), never the capture's record, which a
+	// restore of the same capture into another namespace rewrites.
+	if err := a.criuRestorer().recordRestoredWatches(ctx, rec.Key, ph); err != nil {
+		return fmt.Errorf("record the restored pods' watch: %w", err)
 	}
 	// Prepared again from the record and the pods: Complete is the
 	// session's, run by whichever driver finds it restored, and writes the
