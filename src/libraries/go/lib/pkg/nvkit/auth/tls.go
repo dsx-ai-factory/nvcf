@@ -33,6 +33,13 @@ type TLSConfigOptions struct {
 	RootCAFile         string   `mapstructure:"root-ca-file,omitempty"`
 	InsecureSkipVerify bool     `mapstructure:"insecure-skip-verify"`
 
+	// InternalClientCertFile and InternalClientKeyFile name the client
+	// certificate a server presents when it calls its own gRPC listener (health
+	// checks and the HTTP gateway) while client certificates are required. When
+	// unset, the server certificate is used and must be valid for client auth.
+	InternalClientCertFile string `mapstructure:"internal-client-cert-file,omitempty"`
+	InternalClientKeyFile  string `mapstructure:"internal-client-key-file,omitempty"`
+
 	ClientCAPool *x509.CertPool   `json:"-"`
 	RootCAPool   *x509.CertPool   `json:"-"`
 	Cert         *tls.Certificate `json:"-"`
@@ -91,6 +98,45 @@ func (opts *TLSConfigOptions) LoadRootCAPool() (*x509.CertPool, error) {
 	return opts.RootCAPool, err
 }
 
+// RequiresClientCert reports whether servers built from these options must
+// require and verify client certificates. Configuring a client CA file opts in.
+func (opts *TLSConfigOptions) RequiresClientCert() bool {
+	return opts.Enabled && len(opts.ClientCACertFiles) > 0
+}
+
+// LoadClientCertVerificationPool returns a pool that contains only the configured
+// client CA certificates. Servers use it to verify client certificates, so
+// certificates issued by system roots are not accepted as client identities.
+func (opts *TLSConfigOptions) LoadClientCertVerificationPool() (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	for _, clientCAFile := range opts.ClientCACertFiles {
+		data, err := os.ReadFile(clientCAFile)
+		if err != nil {
+			return nil, err
+		}
+		if !pool.AppendCertsFromPEM(data) {
+			return nil, errors.ErrBadCerts
+		}
+	}
+	return pool, nil
+}
+
+// ApplyClientCertPolicy requires and verifies client certificates on a server
+// TLS config when client CA files are configured. Otherwise it leaves the
+// config unchanged.
+func (opts *TLSConfigOptions) ApplyClientCertPolicy(cfg *tls.Config) error {
+	if !opts.RequiresClientCert() {
+		return nil
+	}
+	pool, err := opts.LoadClientCertVerificationPool()
+	if err != nil {
+		return err
+	}
+	cfg.ClientCAs = pool
+	cfg.ClientAuth = tls.RequireAndVerifyClientCert
+	return nil
+}
+
 func (opts *TLSConfigOptions) ServerTLSConfig() (*tls.Config, error) {
 	if !opts.Enabled {
 		return nil, nil
@@ -107,11 +153,15 @@ func (opts *TLSConfigOptions) ServerTLSConfig() (*tls.Config, error) {
 		return nil, err
 	}
 
-	return &tls.Config{
+	cfg := &tls.Config{
 		Certificates: []tls.Certificate{*cert},
 		ClientCAs:    pool,
 		MinVersion:   tls.VersionTLS12,
-	}, nil
+	}
+	if err := opts.ApplyClientCertPolicy(cfg); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 func (opts *TLSConfigOptions) ClientTLSConfig() (*tls.Config, error) {

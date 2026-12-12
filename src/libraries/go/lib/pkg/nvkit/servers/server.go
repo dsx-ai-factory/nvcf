@@ -20,6 +20,7 @@ package servers
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"fmt"
 	"net/http"
 	_ "net/http/pprof" //nolint:gosec // G108: pprof endpoint is intentionally exposed for debugging
 	"os"
@@ -57,7 +58,12 @@ func (cfg *BaseServerConfig) AddServerFlags(cmd *cobra.Command) bool {
 	cmd.Flags().StringVarP(&cfg.TLS.CertFile, "tls.cert-file", "", "", "Path to the server TLS Cert file")
 	cmd.Flags().StringVarP(&cfg.TLS.KeyFile, "tls.key-file", "", "", "Path to the server TLS Key file")
 	cmd.Flags().StringArrayVarP(&cfg.TLS.ClientCACertFiles, "tls.client-ca-cert-file", "", []string{},
-		"(repeated) path to the client CA TLS cert file used by server to verify client certs; will be used in addition to the system cert pool")
+		"(repeated) path to a client CA TLS cert file. When set, TLS listeners require client certs issued by these CAs. "+
+			"Internal health and gateway calls then present tls.internal-client-cert-file, or the server cert when unset")
+	cmd.Flags().StringVarP(&cfg.TLS.InternalClientCertFile, "tls.internal-client-cert-file", "", "",
+		"Client cert for the server's own health and gateway calls when client certs are required. Must chain to a client CA")
+	cmd.Flags().StringVarP(&cfg.TLS.InternalClientKeyFile, "tls.internal-client-key-file", "", "",
+		"Private key for tls.internal-client-cert-file")
 	cmd.Flags().BoolVarP(&cfg.Tracing.Enabled, "tracing.enabled", "", false, "Enable Tracing")
 	cmd.Flags().StringVarP(&cfg.Tracing.Endpoint, "tracing.endpoint", "", "",
 		"Tracing OTEL endpoint.")
@@ -95,6 +101,81 @@ func (cfg *BaseServerConfig) SetupTLSConfig() (tls.Certificate, *x509.CertPool, 
 		return tls.Certificate{}, nil, errors.ErrBadCerts
 	}
 	return tlsCert, certPool, nil
+}
+
+// listenerTLSConfig returns the TLS config shared by the gRPC and HTTP
+// listeners. Configured client CA files make both listeners require and verify
+// client certificates.
+func (cfg *BaseServerConfig) listenerTLSConfig(cert tls.Certificate) (*tls.Config, error) {
+	tlsConfig := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}
+	if err := cfg.TLS.ApplyClientCertPolicy(tlsConfig); err != nil {
+		return nil, err
+	}
+	return tlsConfig, nil
+}
+
+// internalClientCertificate returns the client certificate the server presents
+// when it calls its own gRPC listener. It returns nil when client certificates
+// are not required. The certificate is verified against the configured client
+// CAs for client auth so a misconfiguration fails at startup instead of at the
+// first health check.
+func (cfg *BaseServerConfig) internalClientCertificate() (*tls.Certificate, error) {
+	if !cfg.TLS.RequiresClientCert() {
+		return nil, nil
+	}
+
+	certFile, keyFile, source := cfg.TLS.CertFile, cfg.TLS.KeyFile, "server certificate"
+	if cfg.TLS.InternalClientCertFile != "" || cfg.TLS.InternalClientKeyFile != "" {
+		certFile, keyFile, source = cfg.TLS.InternalClientCertFile, cfg.TLS.InternalClientKeyFile, "internal client certificate"
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, fmt.Errorf("client certificates are required, but the %s or key file is not set", source)
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load %s for internal calls: %w", source, err)
+	}
+
+	pool, err := cfg.TLS.LoadClientCertVerificationPool()
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return nil, fmt.Errorf("parse %s for internal calls: %w", source, err)
+	}
+	intermediates := x509.NewCertPool()
+	for _, der := range cert.Certificate[1:] {
+		if c, parseErr := x509.ParseCertificate(der); parseErr == nil {
+			intermediates.AddCert(c)
+		}
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         pool,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return nil, fmt.Errorf("the %s is not a valid client certificate for the configured client CAs; "+
+			"set tls.internal-client-cert-file and tls.internal-client-key-file to a client certificate issued by one of them: %w",
+			source, err)
+	}
+	return &cert, nil
+}
+
+// gatewayDialTLSConfig returns the TLS config the HTTP gateway uses to dial the
+// local gRPC listener. clientCert is presented when it is not nil.
+func gatewayDialTLSConfig(clientCert *tls.Certificate, serverCertPool *x509.CertPool) *tls.Config {
+	tlsConfig := &tls.Config{
+		RootCAs:    serverCertPool,
+		MinVersion: tls.VersionTLS12,
+	}
+	if clientCert != nil {
+		tlsConfig.Certificates = []tls.Certificate{*clientCert}
+	}
+	return tlsConfig
 }
 
 // StandardTracer - Setup standard OTEL based tracer

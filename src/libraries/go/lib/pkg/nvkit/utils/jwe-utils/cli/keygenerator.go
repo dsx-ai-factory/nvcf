@@ -24,6 +24,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"path/filepath"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
@@ -97,14 +98,8 @@ Usage:
 			}
 
 			if outFileName != "" {
-				// Write key to file
-				outFile, err := os.Create(outFileName)
-				if err != nil {
-					return fmt.Errorf("error opening output key-file: %+v", err)
-				}
-				defer outFile.Close()
-				if _, err := outFile.WriteString(string(keyBytes)); err != nil {
-					return fmt.Errorf("error writing to output key-file: %+v", err)
+				if err := writeKeyFile(outFileName, keyBytes); err != nil {
+					return err
 				}
 			}
 
@@ -122,6 +117,55 @@ Usage:
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "verbose mode")
 	cmd.Flags().IntVarP(&keyLen, "key-len", "", defaultKeyLen, "key length")
 	return cmd
+}
+
+// keyFileMode keeps key-set files readable and writable by their owner only.
+const keyFileMode os.FileMode = 0o600
+
+// writeKeyFile writes the key set to a new owner-only file in the target
+// directory and renames it over the target. Readers that hold the previous
+// file open never see the new key material, and a symlink at the target is
+// refused instead of followed.
+func writeKeyFile(name string, keyBytes []byte) (err error) {
+	if info, statErr := os.Lstat(name); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write output key-file %q: it is a symbolic link", name)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to write output key-file %q: it is not a regular file", name)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("error checking output key-file: %w", statErr)
+	}
+
+	tmp, err := os.CreateTemp(filepath.Dir(name), "."+filepath.Base(name)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("error creating output key-file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err = tmp.Chmod(keyFileMode); err != nil {
+		return fmt.Errorf("error setting output key-file permissions: %w", err)
+	}
+	if _, err = tmp.Write(keyBytes); err != nil {
+		return fmt.Errorf("error writing to output key-file: %w", err)
+	}
+	if err = tmp.Sync(); err != nil {
+		return fmt.Errorf("error syncing output key-file: %w", err)
+	}
+	if err = tmp.Close(); err != nil {
+		return fmt.Errorf("error closing output key-file: %w", err)
+	}
+	if err = os.Rename(tmpName, name); err != nil {
+		return fmt.Errorf("error replacing output key-file: %w", err)
+	}
+	return nil
 }
 
 // GenerateKey returns securely generated random key.

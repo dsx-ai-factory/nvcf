@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-load("@rules_go//go:def.bzl", "go_library")
+load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "cli",
@@ -27,5 +27,16 @@ go_library(
         "//src/libraries/go/lib/pkg/nvkit/encrypt",
         "@com_github_google_uuid//:uuid",
         "@com_github_spf13_cobra//:cobra",
+    ],
+)
+
+go_test(
+    name = "cli_test",
+    srcs = ["keygenerator_test.go"],
+    embed = [":cli"],
+    deps = [
+        "//src/libraries/go/lib/pkg/nvkit/encrypt",
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
     ],
 )
