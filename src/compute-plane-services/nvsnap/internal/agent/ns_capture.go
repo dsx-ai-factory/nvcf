@@ -1972,7 +1972,10 @@ func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph
 		if err := still(); err != nil {
 			return err
 		}
-		if err := a.markRestored(ctx, p.Namespace, p.Name, p.UID, finished, e.log); err != nil {
+		// Confirmed, as the group path: a rank replaced since it was
+		// restored is not marked (errRankNotMarked), and the session is
+		// rolled back rather than completed with an unmarked rank.
+		if err := a.markRestoredConfirmed(ctx, p.Namespace, p.Name, p.UID, finished, e.log); err != nil {
 			return err
 		}
 	}

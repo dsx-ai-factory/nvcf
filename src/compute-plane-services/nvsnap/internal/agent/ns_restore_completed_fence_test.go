@@ -70,6 +70,29 @@ func TestNSRestoreCompleteMarksWithTheSessionsRestoredTime(t *testing.T) {
 	}
 }
 
+// A rank replaced after the restore ran is not marked, and Complete fails
+// (the driver rolls the session back): it never completes with a rank
+// that has no restored mark.
+func TestNSRestoreCompleteFailsOnARankReplacedSinceTheRestore(t *testing.T) {
+	ctx := context.Background()
+	p0 := gatedPlaceholder("p0", false)
+	p0.Namespace = "fn"
+	p0.Annotations[nscapture.SlotAnnotation] = "0"
+	kc := k8sfake.NewSimpleClientset(p0)
+	uidPatchKube(kc)
+	restored := p0.DeepCopy()
+	restored.UID = "the-restored-pod"
+	e := &nsRestoreEngine{n: &nsCapture{a: &Agent{kubeClient: kc, log: logrus.New()}}, log: quietEntry()}
+	err := e.Complete(ctx, nscapture.Record{Key: nscapture.RecordKeyPrefix + "t", Slots: make([]nscapture.Slot, 1)}, []*corev1.Pod{restored}, time.Now(), func(context.Context) (bool, error) { return true, nil })
+	if !errors.Is(err, errRankNotMarked) {
+		t.Fatalf("Complete = %v, want errRankNotMarked for a replaced rank", err)
+	}
+	got, _ := kc.CoreV1().Pods("fn").Get(ctx, "p0", metav1.GetOptions{})
+	if v := got.Annotations[webhook.CRIURestoredAnnotation]; v != "" {
+		t.Errorf("the replacement was marked restored (%q)", v)
+	}
+}
+
 // Complete checks the session before its first registration write: lost
 // by then, no registration is written (writeRestoredRegistrationsWhile
 // gets Complete's own check).
