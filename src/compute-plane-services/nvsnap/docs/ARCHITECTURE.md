@@ -253,6 +253,21 @@ uncaptured. A mapping of a device NCCL also has open, left without a file
 of its own, cannot be told from NCCL's and is not refused: the dump fails
 on it, and the capture rolls back.
 
+At `load`, the library opens each RDMA device NCCL used again: by name
+when every one is there, otherwise by its position in PCI order, and only
+with proof that the position is the same NIC (`reopen_name` in
+`nvsnap_ibv.c`). Two of NCCL's devices never end on one NIC: a name another
+rail still holds is refused before it opens, and the devices opened are
+compared by name and node GUID (`nvsnap_ibv_restore`). A device the
+`release` could not close stays open. When the attempt creates objects on
+it again, it gets the same port and GID checks as a device the attempt
+opened, but not the positional port-count check, since it did not move.
+Each attempt is atomic: one that fails or refuses destroys what it created
+and closes what it opened (`undo_attempt`). If that cleanup itself fails,
+every later `load` of the process refuses, and the pod starts from the
+cache directory. See
+[design/GPUSHARE.md](design/GPUSHARE.md#nccl-over-infiniband-or-roce).
+
 The full description, limits and validation are in
 [design/GPUSHARE.md](design/GPUSHARE.md); the sources are under
 `docker/agent/gpushare/`.
