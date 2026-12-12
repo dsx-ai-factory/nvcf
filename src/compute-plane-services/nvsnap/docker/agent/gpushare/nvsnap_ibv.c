@@ -205,6 +205,7 @@ struct vctx {
      * pin_st: the file each was when made. */
     int pin[2];
     struct stat pin_st[2];
+    char pin_kind[2][64];  /* the anonymous-inode kind of each file ("anon_inode:[...]"), or "" */
     int wake;                       /* eventfd: wakes the async event wait */
     struct vgid *gids; int n_gids;
     struct vport *ports; int n_ports;
@@ -331,6 +332,31 @@ static int same_file(int fd, int pin)
     return -1;
 }
 
+/* The anonymous-inode kind of fd ("anon_inode:[eventpoll]", say) in
+ * k (n bytes), or "" when fd is not an anonymous inode; -1 when it cannot
+ * be read. */
+static int anon_kind(int fd, char *k, size_t n)
+{
+    char p[40], l[64];
+    snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+    ssize_t r = fd < 0 ? -1 : readlink(p, l, sizeof(l) - 1);
+    if (r < 0) return -1;
+    l[r] = 0;
+    snprintf(k, n, "%s", strncmp(l, "anon_inode:", 11) ? "" : l);
+    return 0;
+}
+
+/* 1 when fd is an anonymous inode of kind k, or k is "" (a device file:
+ * same_record's st_rdev tells it). Every epoll, eventfd, timerfd and
+ * verbs event file shares one inode (st_dev, st_ino): an app's epoll at
+ * both NCCL's event-file number and the library's copy (two dups of one
+ * file, so kcmp matches) passes every other check. Its kind does not. */
+static int same_kind(int fd, const char *k)
+{
+    char now[64];
+    return !k[0] || (!anon_kind(fd, now, sizeof(now)) && !strcmp(now, k));
+}
+
 /* 1 when fd is the file st was: the same st_dev, st_ino, type and, for a
  * device, st_rdev. The event file is an anonymous inode every epoll,
  * eventfd and timerfd shares, so this alone never proves a copy ours. */
@@ -360,7 +386,8 @@ static void pin_files(struct vctx *c)
         /* Never 0, 1 or 2: in a process that closed them, a copy there
          * would take the shim's log (stderr) and the app's dup2 onto them. */
         c->pin[j] = fd[j] < 0 ? -1 : fcntl(fd[j], F_DUPFD_CLOEXEC, 3);
-        if (c->pin[j] >= 0 && (fstat(c->pin[j], &st) || same_file(fd[j], c->pin[j]) != 1))
+        if (c->pin[j] >= 0 && (fstat(c->pin[j], &st) || same_file(fd[j], c->pin[j]) != 1 ||
+                               anon_kind(c->pin[j], c->pin_kind[j], sizeof(c->pin_kind[j]))))
             close(c->pin[j]), c->pin[j] = -1;  /* just made: ours */
         if (fd[j] >= 0 && c->pin[j] < 0)
             logf_("%s: no proven copy of file %d (fd table full, or kcmp denied): the capture checks will count it",
@@ -373,7 +400,7 @@ static void pin_files(struct vctx *c)
  * number or inode. */
 static int same_open(struct vctx *c, int j, int fd)
 {
-    return same_record(fd, &c->pin_st[j]) && same_file(fd, c->pin[j]) == 1;
+    return same_record(fd, &c->pin_st[j]) && same_kind(fd, c->pin_kind[j]) && same_file(fd, c->pin[j]) == 1;
 }
 
 /* 1 while c->pin[j] is still the copy pin_files made and NCCL's number is
@@ -387,7 +414,8 @@ static int pin_ours(struct vctx *c, int j)
 {
     int fd = c->real ? (j ? c->real->async_fd : c->real->cmd_fd) : -1;
     int fl = c->pin[j] < 0 ? -1 : (int)syscall(SYS_fcntl, c->pin[j], F_GETFD);
-    return fl >= 0 && (fl & FD_CLOEXEC) && same_record(c->pin[j], &c->pin_st[j]) && same_open(c, j, fd);
+    return fl >= 0 && (fl & FD_CLOEXEC) && same_record(c->pin[j], &c->pin_st[j]) &&
+           same_kind(c->pin[j], c->pin_kind[j]) && same_open(c, j, fd);
 }
 
 /* Before real's files are closed (pin_ours compares with them): the

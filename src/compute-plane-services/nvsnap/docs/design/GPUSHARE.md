@@ -834,6 +834,10 @@ timerfd on the host shares, and every open of a device has the same inode.
   clear the flag, so the app's own dup of NCCL's file at the copy's number
   is not the copy; a `dup3(O_CLOEXEC)` is not told apart), its `fstat`
   matches the record, and `kcmp` says NCCL's number is the same open file.
+  For an anonymous inode (the event file), the copy and NCCL's number must
+  also still be of the kind the copy was made of (`anon_inode:[...]` in
+  `/proc/self/fd`): two `dup3(O_CLOEXEC)` of one app epoll at both numbers
+  pass the flag, the record and `kcmp`, but are not the event file.
   Only then is it listed, or closed at `ibv_close_device`. Otherwise it is
   left open and forgotten, never closed.
 - **Taint.** A copy that cannot be proven at `ibv_close_device`, or one of
@@ -857,6 +861,9 @@ timerfd on the host shares, and every open of a device has the same inode.
   left (its own file or mapping) and dooms the process, which is replaced,
   instead of running on or being dumped with it. This is pinned by
   `test_rdma_fd_reuse.py` `test_known_limit_peer_files_received_cloexec`.
+  The same holds for any file of the event file's own kind at both
+  numbers: the kind check stops other kinds only. The fix is a reference
+  the app cannot reach (a keeper thread with its own fd table).
 
 `quiesce` (`nvsnap_ibv_fence`) and "release"
 (`nvsnap_ibv_suspend`) both refuse, before anything is fenced or

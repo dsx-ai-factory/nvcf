@@ -61,7 +61,10 @@ file (test_rdma_nccl.py's rdma_defines). The test checks that
     as it is: "release" closes it, then dooms the process on the RDMA
     left);
   * an epoll at the number of the library's copy of NCCL's event file (an
-    anonymous inode with the same st_dev/st_ino) is never closed;
+    anonymous inode with the same st_dev/st_ino) is never closed, nor are
+    close-on-exec dups of one app epoll at both NCCL's event-file number
+    and the copy's ("release" refuses: kcmp matches the two, but the
+    anonymous-inode kind is not the event file's);
   * NCCL's device file and the library's copy both replaced by sockets
     before quiesce: quiesce refuses (not the release after the fence),
     so NCCL's verbs calls are not held for good;
@@ -542,6 +545,30 @@ int main(int argc, char **argv)
         printf("epoll_live=%d epoll_delivers=%d\n", n > 0 && (lk[n] = 0, !strcmp(lk, "anon_inode:[eventpoll]")),
                delivered);
         return 0;
+    } else if (!strcmp(c, "epolltwin")) {
+        /* NCCL's event file and the library's copy of it both closed
+         * behind the library, each number reused for a close-on-exec dup
+         * of one app epoll (one open file: kcmp matches the two, and every
+         * anonymous inode has one st_dev/st_ino). "release" must not close
+         * them: the epoll still delivers an eventfd's wakeup. */
+        int v[MAX_FDS], k = fds(v, MAX_FDS);
+        if (k < 4) return 5;
+        int ev = v[2], evpin = v[3], ep = epoll_create1(0), efd = eventfd(0, EFD_CLOEXEC);
+        struct epoll_event e = { .events = EPOLLIN, .data.u64 = 0x5eed };
+        if (ep < 0 || efd < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, efd, &e)) return 6;
+        close(ev);
+        close(evpin);
+        if (dup3(ep, ev, O_CLOEXEC) != ev || dup3(ep, evpin, O_CLOEXEC) != evpin) return 6;
+        close(ep);
+        int (*suspend)(char *, size_t) = (int (*)(char *, size_t))dlsym(h, "nvsnap_ibv_suspend");
+        char r[256] = "";
+        int ok = suspend && suspend(r, sizeof(r)) == 0;
+        uint64_t one = 1;
+        struct epoll_event got = { 0 };
+        int delivered = write(efd, &one, sizeof(one)) == sizeof(one) && epoll_wait(evpin, &got, 1, 1000) == 1 &&
+                        got.data.u64 == 0x5eed;
+        printf("suspend_ok=%d epoll_delivers=%d\n", ok, delivered);
+        return 0;
     } else if (!strcmp(c, "bothsock")) {
         /* NCCL's device file and the library's copy of it both closed
          * behind the library, each number reused for the app's socket. */
@@ -795,6 +822,16 @@ class RdmaFdReuse(unittest.TestCase):
         out = self.probe("epollpin")
         self.assertEqual((out["epoll_live"], out["epoll_delivers"]), ("1", "1"),
                          "ibv_close_device closed the app's epoll: %s" % out)
+
+    def test_epoll_dups_at_the_event_file_and_its_copy_are_never_closed(self):
+        # Review of #4188 (pass 17): NCCL's event file and the library's
+        # copy of it both replaced by close-on-exec dups of one app epoll.
+        # kcmp matches the two (one open file) and the inode matches (every
+        # anonymous inode shares one): "release" closed both, and the
+        # app's epoll lost its eventfd's wakeups (invariants 8, 9).
+        out = self.probe("epolltwin")
+        self.assertEqual((out["suspend_ok"], out["epoll_delivers"]), ("0", "1"),
+                         "release closed the app's epoll: %s" % out)
 
     def test_sockets_at_both_numbers_refuse_at_quiesce_not_after_the_fence(self):
         # Hostile app: NCCL's device file and the library's copy of it are
