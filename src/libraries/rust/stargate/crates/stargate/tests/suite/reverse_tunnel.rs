@@ -921,7 +921,7 @@ fn registration_stream_connected(metrics: &PylonMetrics) -> Option<bool> {
 
 /// A stall on Pylon's registration connection that outlasts the router's idle
 /// timeout drops the registration. A stream already on the raw QUIC tunnel must
-/// still finish, and Pylon must register again once the stall ends.
+/// stay open while Pylon registers again, and then finish.
 #[tokio::test]
 async fn reverse_registration_stall_keeps_live_stream_and_reregisters() {
     const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -972,23 +972,30 @@ async fn reverse_registration_stall_keeps_live_stream_and_reregisters() {
     relay.set_stalled(true);
     tokio::time::sleep(2 * IDLE_TIMEOUT).await;
     relay.set_stalled(false);
-    // Hold the stream until Pylon has seen the router close the registration,
-    // so the stream is still open while Pylon replaces its tunnel.
-    wait_until(
-        "Pylon to see its registration closed",
-        ROUTING_TIMEOUT,
-        Duration::from_millis(20),
-        || {
-            let connected = registration_stream_connected(&metrics);
-            async move {
-                match connected {
-                    Some(false) => Ok(()),
-                    other => Err(other),
+    // Keep the stream open until Pylon has seen the registration close and has
+    // registered again with a new tunnel. Pylon first waits a bounded time for
+    // open streams, then leaves them on the old connection.
+    for (connected, waiting_for) in [
+        (false, "Pylon to see its registration closed"),
+        (true, "Pylon to register again"),
+    ] {
+        wait_until(
+            waiting_for,
+            ROUTING_TIMEOUT,
+            Duration::from_millis(20),
+            || {
+                let observed = registration_stream_connected(&metrics);
+                async move {
+                    if observed == Some(connected) {
+                        Ok(())
+                    } else {
+                        Err(observed)
+                    }
                 }
-            }
-        },
-    )
-    .await;
+            },
+        )
+        .await;
+    }
     backend.release.notify_one();
 
     body.push_str(&live.text().await.expect("live stream should finish"));
