@@ -120,6 +120,9 @@ type criuAutoRestorer struct {
 	mu        sync.Mutex
 	blocked   map[string]bool
 	blockedAt time.Time
+	// watchSweepCursor is the last watch entry the previous sweep read
+	// (sweepRestoredWatches), under mu.
+	watchSweepCursor string
 }
 
 func (a *Agent) startCRIUAutoRestore(ctx context.Context) error {
