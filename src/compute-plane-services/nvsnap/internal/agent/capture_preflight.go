@@ -196,7 +196,7 @@ func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([
 		return nil, fmt.Errorf("container %s of %s/%s not found", container, ns, pod)
 	}
 	procBase := hostProcBase()
-	cg, err := processCgroup(procBase, int(info.PID))
+	cg, err := containerCgroupOf(procBase, int(info.PID))
 	if err != nil {
 		return nil, err
 	}
@@ -853,7 +853,7 @@ func taskStateFlags(b []byte) (byte, uint64, bool) {
 // error, never the init alone: a check over an incomplete list would pass
 // a process it never read.
 func containerPIDs(procBase string, initPID int) ([]int, error) {
-	cg, err := processCgroup(procBase, initPID)
+	cg, err := containerCgroupOf(procBase, initPID)
 	if err != nil {
 		return nil, err
 	}

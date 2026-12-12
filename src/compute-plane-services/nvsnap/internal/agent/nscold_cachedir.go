@@ -349,7 +349,7 @@ func (a *Agent) nsColdEngine(ctx context.Context, pod *corev1.Pod) (webhook.NSCo
 		return webhook.NSColdEngine{}, fmt.Errorf("container %s not found", container)
 	}
 	procBase := hostProcBase()
-	cg, err := processCgroup(procBase, int(info.PID))
+	cg, err := containerCgroupOf(procBase, int(info.PID))
 	if err != nil {
 		return webhook.NSColdEngine{}, err
 	}

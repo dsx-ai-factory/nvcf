@@ -18,7 +18,7 @@ import (
 // configuration falls back to the cachedir. nil when no process of the
 // container runs on the GPU under the library.
 func gpushareOutsideSession(procBase string, initHostPID int) error {
-	cg, err := processCgroup(procBase, initHostPID)
+	cg, err := containerCgroupOf(procBase, initHostPID)
 	if err != nil {
 		return nil // nothing to tell; the dump goes on as before
 	}

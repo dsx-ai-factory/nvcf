@@ -228,6 +228,7 @@ go_test(
         "capture_preflight_test.go",
         "cascade_fetch_test.go",
         "catalog_test.go",
+        "cgroup_container_root_test.go",
         "cgroup_descendants_test.go",
         "checkpoint_reaper_test.go",
         "checkpoint_spread_test.go",
