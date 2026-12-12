@@ -240,6 +240,14 @@ class MemoryVote(unittest.TestCase):
         """The node's NVML_STUB_GROWN file (see Driver's grow)."""
         return os.path.join(os.path.dirname(node[2]), "grown")
 
+    def assert_result(self, r, err, outcome, source, cls):
+        """The tool's result line (the last line of stderr) and exit status."""
+        lines = [l for l in err.splitlines() if l]
+        self.assertTrue(lines, err)
+        self.assertEqual(lines[-1], 'nvsnap-result v1 {"verb":"suspend","outcome":"%s","source":"%s","class":"%s"}'
+                         % (outcome, source, cls), err)
+        self.assertEqual(r, {"ok": 0, "refused": 10}.get(outcome, 20 if source == "resumed" else 30), err)
+
     def finish(self, procs, timeout=90):
         outs = []
         for p in procs:
@@ -485,6 +493,7 @@ class MemoryVote(unittest.TestCase):
         self.assertIn("the vote cannot be taken back", out)
         self.assertEqual(self.vote_of(a, "m"), ["fit", "1024", "7168"])
         self.assert_undecided(a, r, out)
+        self.assert_result(r, err, "failed", "suspended", "rollback")  # review of #3985 (m10)
 
     def test_a_failed_rollback_asks_to_be_replaced(self):
         a = self.node()
@@ -493,6 +502,20 @@ class MemoryVote(unittest.TestCase):
         self.assertNotEqual(r, 0, out)
         self.assertIn("refused: the checkpoint would copy 10240 MiB", out)
         self.assertIn("suspend failed and so did the rollback", out)  # gpushare.go suspendRollbackFailed
+        self.assert_result(r, err, "failed", "suspended", "rollback")  # review of #3985 (m10)
+
+    def test_a_failed_release_whose_rollback_fails_is_suspended(self):
+        # Review of #3985 (m10b): the release fails, the node votes refuse,
+        # and its rollback's exchange fails: the source stays released.
+        # Broken before the suspend: this node votes refuse and rolls back at
+        # once, without waiting for the driver's verdict (break_exchange).
+        a = self.node(mode="releasefails")
+        os.mkdir(os.path.join(a[2], "out.tmp"))
+        self.drive([a])
+        (r, out, err), = self.finish([self.suspend(a, 1024)])
+        self.assertIn("release failed (above): voting refuse", out)
+        self.assertIn("suspend failed and so did the rollback", out)
+        self.assert_result(r, err, "failed", "suspended", "rollback")
 
     def test_a_failed_exchange_is_no_failed_rollback_where_nothing_was_released(self):
         """A node with no control socket released nothing: its workload

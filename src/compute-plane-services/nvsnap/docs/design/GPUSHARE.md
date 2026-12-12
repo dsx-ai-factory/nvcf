@@ -30,6 +30,7 @@ tests for amd64 and arm64 with warnings as errors.
 - [How it works](#how-it-works)
   - [Control socket access](#control-socket-access)
 - [Usage](#usage)
+  - [Result line](#result-line)
   - [Chunk store](#chunk-store)
 - [Use through nvsnap](#use-through-nvsnap)
   - [Workloads that span nodes](#workloads-that-span-nodes)
@@ -59,7 +60,8 @@ never allocates GPU memory itself, as vLLM's engine core at TP > 1 does not;
 
 If any step of `suspend` fails, the tool undoes the driver lock or checkpoint,
 then runs `load`, `remap` and `resume`, so the workload runs on as before, and
-reports whether the rollback worked.
+reports whether the rollback worked, both as text and in its
+[result line](#result-line).
 
 ![nvsnap-gpu-suspend: quiesce, release, driver lock and checkpoint, CRIU; after the restore, driver restore, load, remap, resume](../figures/nvsnap-gpushare-suspend-resume.svg)
 
@@ -114,6 +116,119 @@ nvsnap-gpu-suspend --gpu-map /ckpt/<id>/gpus --cache /cache resume <pids...>
 nvsnap-gpu-suspend cache-prefetch /ckpt/store /ckpt/<id> /cache
 nvsnap-gpu-suspend cache-gc /cache <max-GiB>
 ```
+
+### Result line
+
+Every run of `nvsnap-gpu-suspend` except `probe` ends with one line on
+stderr, the last line it prints, and exits with the status that line's
+outcome maps to:
+
+```text
+nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class":"lock"}
+```
+
+| Exit | `outcome` | `source` | Meaning |
+| --- | --- | --- | --- |
+| 0 | `ok` | the verb's end state | The step worked. |
+| 10 | `refused` | any | The tool declined and left the workload as it found it: a usage error, a pid already suspended, the memory guard. |
+| 20 | `failed` | `resumed` | The step failed and the workload runs, because the tool rolled back or never touched it. |
+| 30 | `failed` | `suspended`, `locked`, `exited` or `unknown` | The step failed and the workload does not run as before. |
+
+- `verb` is the action, or `""` when it is not one the tool knows.
+- `source` is the state the run left the workload in:
+  - `resumed`: it runs;
+  - `suspended`: CUDA-checkpointed, frozen or stopped for CRIU, so it serves nothing;
+  - `locked`: CUDA-locked;
+  - `exited`: a pid is gone;
+  - `unknown`: the tool cannot tell, for example when the state directory
+    fails its check (a holder record cannot be read), or when `state`
+    cannot query the pid.
+  After a success, `suspend`, `stop`, `full-save` and `checkpoint` report
+  `suspended`, and `lock` and `restore` report `locked`. `state` reports
+  what it saw across its pids: `suspended` if any pid is CUDA
+  CHECKPOINTED, or CUDA RUNNING but stopped (SIGSTOP, a holder's freeze)
+  or held (a holder marker); else `locked` if any is LOCKED; else
+  `resumed`. Every other verb reports `resumed` (`ok_source` in
+  `nvsnap-gpu-suspend.c`).
+- A usage refusal touches nothing. Its `source` is where its verb finds
+  the workload (`fail_source`): `suspended` for `resume`, `open`, `stop`,
+  `full-restore`, `mx-resume` and `nixl-resume`; `resumed` only for
+  verbs that never leave it elsewhere (`gpus`, `cache-*`, `mx-pause`,
+  `nixl-pause`, an unknown verb); `unknown` for the rest (`suspend` too:
+  its pid may already be suspended).
+- A `suspend` holder reads every pid's state before it asks anything.
+  A pid that is CUDA CHECKPOINTED (after `full-save`, with no marker),
+  LOCKED, or stopped (after `stop`) is refused as `suspended` (or
+  `locked`)/`already-suspended`; a state it cannot read is refused as
+  `unknown`. So no later failure of the suspend reports `resumed` for a
+  pid that was not running.
+- A `suspend` that fails before its holder has read the pids' CUDA state
+  (the CUDA API cannot load, or the holder cannot be started) reports
+  `unknown`: a pid can be CHECKPOINTED with no marker (after `full-save`)
+  or stopped (after `stop`), and neither shows in `/proc`.
+- A holder marker is removed only by its holder, after a completed resume
+  or stop. A marker still there means neither completed, whether or not
+  its holder is alive, so no run clears it. A `suspend` of a group in
+  which any pid has one is refused as `suspended`/`already-suspended`. A
+  `resume` whose holder is gone fails as `unknown`/`holder` and keeps the
+  marker. Either way the agent replaces the pod. A `resume` signals the
+  first pid's holder only, so every pid it names must carry a marker of
+  that holder (same holder pid and start time); otherwise it is refused
+  as `unknown`/`holder`.
+- The marker (`STATE_DIR/<pid>.holder`) records
+  `<holder pid> <holder start time> <pid's start time>`, start times
+  from `/proc/<pid>/stat`. Pid numbers are reused, and the state
+  directory (the container's `/tmp`) can outlive a container restart:
+  - a marker whose pid's start time differs is an earlier process's.
+    Nothing of this process is suspended: the marker is removed and does
+    not count;
+  - a holder whose start time differs (or that is gone) is never
+    signalled: `resume` and `stop` fail as `unknown`/`holder`.
+- One run at a time per pid: `suspend`, a `resume` with no holder, and
+  `lock`, `unlock`, `checkpoint`, `restore`, `full-save` and
+  `full-restore` take an exclusive `flock` on `STATE_DIR/<pid>.lock`
+  for each pid. A `suspend`'s holder inherits it and keeps it for the
+  whole suspend and hold; it goes when the last process holding it
+  exits, a killed one too. A run that finds it held is refused as
+  `unknown`/`busy`: another run is changing that pid. `state`, `stop`,
+  `open`, `mx-pause`, `mx-resume`, `nixl-pause`, `nixl-resume` and a
+  `resume` through its holder do not take it. The holder lets the lock go
+  before it writes the result of its last `resume` or `stop`, so a run
+  the caller starts on reading it is not refused as busy. A pid given
+  twice is refused as `usage`. (A marker is written only once a suspend
+  succeeded, so before this a second suspend started meanwhile found
+  none, and its rollback unlocked what the first had locked.)
+- `resume` and `stop` through a holder signal only the holder they
+  checked: every pid's marker names it (pid and start time), and it is
+  still the one `pids[0]`'s marker names when the signal goes, or the run
+  is refused as `unknown`/`holder`. Each request carries an id
+  (`sigqueue`), which the holder writes back with its result; a result
+  with another id (a late reply to an earlier request) is not taken.
+- Known gap: the holder waits for its resume or stop signal with no
+  deadline. A holder whose agent never comes back keeps the pids frozen
+  until the pod is deleted.
+- `class` names the step that decided the outcome, for example `memory`,
+  `quiesce`, `lock`, `rollback`, `restore` or `usage`. It is `none` on
+  success, or `unsynced` for a `--sync-open` resume that let launches through
+  before every node resumed.
+- Compatibility:
+  - Within v1, a newer tool may add fields and classes.
+  - A new `outcome` or `source` value needs v2.
+  - The agent reads a line of another version, a line it cannot parse, or a line whose exit status
+    does not match as "outcome unknown". It never takes such a line as a success. After a suspend, it
+    replaces the source instead of resuming it.
+- `probe` keeps its own contract: it prints the verdict on its first stdout
+  line, exits 2 for a GPU fault, and prints no result line.
+- A tool killed by a signal prints no line.
+
+The agent reads the outcome from this line (`internal/agent/gpushare_result.go`).
+It does not rely on the text, because the tool and the agent can differ in
+version: a restore mounts the bundle its checkpoint recorded
+([VERSIONED-NODE-BUNDLE.md](VERSIONED-NODE-BUNDLE.md)). With no line, from a
+tool that predates it, the agent falls back to the text as before; for example,
+"suspend failed and so did the rollback" still means the source is left
+suspended. The text lines and that fallback stay for as long as any
+checkpoint records a tool without the line.
 
 ### Chunk store
 

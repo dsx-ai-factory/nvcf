@@ -104,6 +104,8 @@ DOOMED = "err this process refused its RDMA release after its peers were fenced;
 # answers "err busy (state lock)". N:H: also H MiB of host allocations
 # release saves (plan's second number).
 plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
+# argv[3] "resumefails": every resume fails (the rank stays held).
+resume_fails = len(sys.argv) > 3 and sys.argv[3] == "resumefails"
 plan = plans[0] if plans else None
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
@@ -128,6 +130,8 @@ def serve():
             rep = DOOMED
         elif cmd == "hold":
             rep = "ok held"
+        elif resume_fails and verb == "resume":
+            rep = "err state lock held"
         elif cmd == "plan" and plan is not None:
             plan = plans.pop(0) if len(plans) > 1 else plans[0]
             dev, _, hst = plan.partition(":")
@@ -468,8 +472,13 @@ class SyncOpen(unittest.TestCase):
                            (["--fabric-map", self.fabric, "--sync-open", "0", "resume"],
                             "--sync-open needs a number of milliseconds above 0")):
             r = self.tool_run(*args, str(self.pid))
-            self.assertEqual(r.returncode, 1, "%s: %s" % (args, r.stdout + r.stderr))
+            # Refused (exit 10), with the source where the verb leaves the
+            # workload, not "resumed" (test_result_line): a resume's pid is
+            # suspended, a suspend's is not known.
+            self.assertEqual(r.returncode, 10, "%s: %s" % (args, r.stdout + r.stderr))
             self.assertIn(want, r.stderr, args)
+            src = "suspended" if args[-1] == "resume" else "unknown"
+            self.assertIn('"outcome":"refused","source":"%s","class":"usage"}' % src, r.stderr.splitlines()[-1], args)
 
 
 if __name__ == "__main__":
