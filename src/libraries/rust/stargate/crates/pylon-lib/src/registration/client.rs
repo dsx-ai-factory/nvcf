@@ -17,10 +17,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use stargate_runtime::{OwnedTask, TASK_SHUTDOWN_TIMEOUT};
+use stargate_runtime::OwnedTask;
 
 use crate::drain::{DrainRecorder, DrainSummary};
 use crate::stats::StartupReadiness;
@@ -73,6 +74,10 @@ async fn run_registration_supervisor(
     stop: CancellationToken,
 ) {
     let mut per_router_tasks: HashMap<StargateGrpcEndpoint, OwnedTask> = HashMap::new();
+    // A retired router's stream drains its reverse tunnel for up to the drain
+    // deadline. The drains run alongside the loop, so topology changes are
+    // still followed, and each one leaves the set when it finishes.
+    let mut retired_drains = FuturesUnordered::new();
 
     loop {
         if stop.is_cancelled() {
@@ -103,24 +108,30 @@ async fn run_registration_supervisor(
                 per_router_tasks.insert(router.clone(), task);
             }
         }
-        // Retired streams drain their reverse tunnels, so register with new
-        // routers first.
-        OwnedTask::shutdown_all(retired_tasks, TASK_SHUTDOWN_TIMEOUT).await;
+        // Streams to new routers start before the retired ones begin draining.
+        if !retired_tasks.is_empty() {
+            retired_drains.push(OwnedTask::shutdown_all(
+                retired_tasks,
+                config.shutdown_drain_timeout,
+            ));
+        }
 
         let finished = tokio::select! {
             _ = stop.cancelled() => true,
             changed = router_topology_rx.changed() => changed.is_err(),
+            Some(()) = retired_drains.next() => false,
         };
         if finished {
             break;
         }
     }
 
-    OwnedTask::shutdown_all(
+    // Shutdown also waits for retired routers that are still draining.
+    let current_drain = OwnedTask::shutdown_all(
         per_router_tasks.into_values().collect(),
         config.shutdown_drain_timeout,
-    )
-    .await;
+    );
+    tokio::join!(current_drain, retired_drains.collect::<()>());
 }
 
 #[derive(Default)]
