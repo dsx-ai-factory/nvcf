@@ -557,7 +557,8 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 			}
 		}
 		for _, t := range nameTokens(s) {
-			if n := s[t[0]:t[1]]; !own.ownName(n) && place.placeName(n) {
+			n := s[t[0]:t[1]]
+			if (!own.ownName(n) && place.placeName(n)) || own.otherNamespacePodName(n) {
 				other = n
 				return s
 			}
@@ -673,6 +674,19 @@ func (id podIdentity) placeName(name string) bool {
 		}
 	}
 	return false
+}
+
+// otherNamespacePodName reports whether name is a pod DNS name of the
+// pod's address in another namespace than the pod's: a restore into
+// another namespace that kept the source's (from a record without the
+// pod's names) would publish a name only a resolver that ignores the
+// namespace answers.
+func (id podIdentity) otherNamespacePodName(name string) bool {
+	a, pod := podDNSAddr(name)
+	if !pod || id.Namespace == "" || !slices.Contains(parseAddrs(id.IPs), a) {
+		return false
+	}
+	return !strings.EqualFold(strings.Split(name, ".")[1], id.Namespace)
 }
 
 // moveNames returns s with each of from's own names (ownName) standing

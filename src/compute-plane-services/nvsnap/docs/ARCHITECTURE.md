@@ -390,7 +390,9 @@ is a group record: a ConfigMap naming every member's checkpoint
    name become the placeholder's, namespace included. A capture refuses a
    registration that names another Kubernetes name in its pod's namespace
    (`<service>.<namespace>`, `….<namespace>.svc…`, `….<namespace>.pod…`) or
-   its node's name, anywhere; other names pass. A loopback address
+   its node's name, anywhere; other names pass. A pod DNS name of the
+   pod's address in another namespace than the pod's is refused, at
+   capture and at restore. A loopback address
    (`127.0.0.0/8`, `::1`) never reaches the captured pod, and passes as it
    is. Addresses that are
    URL-encoded or in JSON keys are neither moved nor refused. A

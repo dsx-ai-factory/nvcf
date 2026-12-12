@@ -93,3 +93,25 @@ func TestRegistrationNamesFollowThePod(t *testing.T) {
 		t.Errorf("a record without names: %v", err)
 	}
 }
+
+// A restore into another namespace never publishes a pod DNS name of the
+// source namespace: with the pod's names kept it moves the namespace too;
+// from a record without them, it refuses.
+func TestCrossNamespacePodDNSName(t *testing.T) {
+	raw := runtimeDataSpec("10-0-0-5.a.pod.cluster.local")
+	to := podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "w-9", Namespace: "b"}
+	got, err := movePod(raw, podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "w-0", Namespace: "a"}, to)
+	if err != nil {
+		t.Fatalf("with names: %v", err)
+	}
+	if h := runtimeDataHost(t, got); h != "10-0-1-5.b.pod.cluster.local" {
+		t.Errorf("moved to %q, want the placeholder's namespace", h)
+	}
+	if _, err := movePod(raw, podIdentity{IPs: []string{"10.0.0.5"}}, to); err == nil {
+		t.Error("a record without names published the source namespace in a pod DNS name")
+	}
+	b, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "tcp://10-0-0-5.a.pod.cluster.local:5600"}})
+	if _, err := movePod(b, podIdentity{IPs: []string{"10.0.0.5"}}, to); err == nil {
+		t.Error("a transport kept the source namespace in a pod DNS name")
+	}
+}
