@@ -564,8 +564,73 @@ workload: the pod alone, or every pod of the instance in a group capture.
 An older libnvsnap_ibv, without `nvsnap_ibv_doomed`, reopens NCCL's calls
 on any refusal, as before.
 
-Devices are matched by name (`mlx5_3`), so the restore node needs the
-same NIC names. A queue pair's source GID is matched by address family and
+Devices are matched by name (`mlx5_3`) when every device NCCL used is
+there. Otherwise, as in a replacement pod given another subset of the
+node's NICs (`rdma_vf_rail2` and `rail3` in place of `rail0` and `rail1`),
+each one opens on the device at the same position among the process's
+devices, in PCI address order, that it had at `release`; `load` replies,
+for example, `rdma_vf_rail0 on rdma_vf_rail2` (substitutions that do not
+fit the reply are counted: `..., and 3 more`). Restore attempts are
+atomic: an attempt that fails or refuses closes every device it opened and
+destroys every protection domain, registration, completion queue and queue
+pair it created before it replies (`undo_attempt`). A retry starts from
+what the `release` left and makes its own mapping, by name or by position,
+and runs every check below again. The rollback `load` of a release refused
+before it closed anything reopens nothing, and checks no device it did not
+reopen.
+A device opens by position only when every check below
+holds; otherwise the restore fails and the pod starts cold (`reopen_name`
+and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
+
+- The process has the same number of devices as at `release`, and every
+  device NCCL used is among those recorded then (`cap_devs`).
+- Every device has a PCI address in sysfs, at `release` and at `load`. A
+  device list ordered by name is never matched by position, and neither is
+  one longer than `NVSNAP_IBV_MAX_DEVS` (64).
+- Each device sits in the PCIe tree relative to the process's GPUs as the
+  device at its position did. For each device and GPU, the library counts
+  the path components their sysfs paths share. The GPU count and that
+  matrix (every GPU's column) must be equal, and a path that cannot be read
+  fails. The GPUs' PCI bus IDs at `load` are the ones
+  `nvsnap-gpu-suspend` sends (`gpubus <uuid> <bus id>`, by each GPU's UUID
+  and, with `--gpu-map`, the UUID of the GPU it replaces; gpushare passes
+  them by device ordinal with `nvsnap_ibv_gpus`): inside a process restored
+  onto other GPUs the driver still reports the captured GPUs' bus IDs. A
+  GPU now that is also a GPU replaced (a restore onto GPUs that overlap the
+  captured ones) is sent once, as the one it replaces, so no key is
+  written twice; the same holds for `numa`. A restore that was sent none
+  (an older tool), not one for every device, or the same one for two
+  devices matches no device by position. At `release` the library uses the ones
+  last sent, or the driver's before any restore.
+- Each device has the port count it had (one whose count could not be read
+  at `release` fails). Each port a queue pair uses answers
+  `ibv_query_port`, is ACTIVE, and has the link layer (InfiniBand or
+  Ethernet) recorded when the queue pair moved to INIT or when NCCL first
+  queried it; a port that cannot be read at INIT makes its queue pair
+  refuse the capture. Only the port set at INIT is tracked: an INIT to
+  INIT move without `IBV_QP_PORT` keeps it, and a queue pair with an
+  alternate path (`IBV_QP_ALT_PATH`) or whose port is set after INIT
+  refuses the capture. Address handles (`ibv_create_ah`, not wrapped)
+  serve only UD queue pairs, which refuse the capture already.
+- Every restore attempt, a retry too, makes one `ibv_query_port` per port
+  a queue pair uses, on every device it opens. Everything it publishes for
+  that port (ACTIVE, the link layer, the LID) comes from that answer, and
+  the GIDs it uses are picked again. This holds by name and by position. A
+  used port that fails the query fails the restore; ports no queue pair
+  uses are not queried.
+- No two captured devices may end up on one device (one node GUID): their
+  rails would share a NIC. A device whose node GUID cannot be read (or is
+  0, as some virtual functions report) is not compared; it is not refused.
+
+Production shapes that now restore cold rather than on other NICs:
+
+- a pod whose GPUs are hidden from CUDA (`CUDA_VISIBLE_DEVICES` names fewer
+  GPUs than at capture);
+- NICs without a PCI address in sysfs (soft RoCE);
+- a replacement pod whose NICs sit under other PCIe switches relative to its
+  GPUs.
+
+A queue pair's source GID is matched by address family and
 GID type (IB, RoCE v1 or RoCE v2), which the library records when NCCL
 reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,
