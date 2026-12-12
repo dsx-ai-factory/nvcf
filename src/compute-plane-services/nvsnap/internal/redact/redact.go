@@ -66,13 +66,15 @@ var secretEnvNameRE = regexp.MustCompile(`\b((?:[A-Z0-9]+_)*(?:SECRETS?|PASSWORD
 
 // secretEnvNameWhole is the same name with a value the pattern above would
 // cut short: quoted ("…" or '…', to its closing quote or the line's end)
-// or structured ({…} or […], to the line's end). It is replaced whole.
+// or structured ({…} or […], to the line's end). It is replaced whole. A
+// line's end may be CRLF: Go's $ is before the \n only, so the \r is
+// matched and put back (${2}), here and in the quoted patterns below.
 var secretEnvNameWhole = []struct {
 	re   *regexp.Regexp
 	with string
 }{
-	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)"(?:[^"\\\r\n]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\""},
-	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)'(?:[^'\\\r\n]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'"},
+	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + Mark + "\"" + "${2}"},
+	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + Mark + "'" + "${2}"},
 	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)[\[{][^\r\n]*`), "${1}" + Mark},
 }
 
@@ -141,9 +143,9 @@ var patterns = []struct {
 	// quotes (\\\") and backslashes (\\\\) do not close it.
 	// A value a cut left unclosed (its closing quote cut off) is redacted
 	// to its line's end, a lone backslash the cut left last included.
-	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:\\"|\\?$)`), "${1}\\\"" + Mark + "\\\""},
-	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)"(?:[^"\\\r\n]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\""},
-	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)'(?:[^'\\\r\n]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'"},
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:\\"|\\?(\r?)$)`), "${1}\\\"" + Mark + "\\\"" + "${2}"},
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + Mark + "\"" + "${2}"},
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + Mark + "'" + "${2}"},
 	// A key that names a secret, then its value: HF_TOKEN=…, "password": …,
 	// sig=…, AccountKey=…; not max_tokens=…, whose key does not end in one.
 	// The value ends at an escaped quote (\" closes a nested one); any other
@@ -155,8 +157,8 @@ var patterns = []struct {
 	// (a value may start with one dash); and docker login -p …. A quoted
 	// value a cut left unclosed is redacted to its line's end, a lone
 	// backslash the cut left last included.
-	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)"(?:[^"\\\r\n]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\""},
-	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)'(?:[^'\\\r\n]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'"},
+	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + Mark + "\"" + "${2}"},
+	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + Mark + "'" + "${2}"},
 	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + secretKeys + `\s+)(?:[^\s"'-]|-[^\s-])\S*`), "${1}" + Mark},
 	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))\S+`), "${1}" + Mark},
 	// Tokens by their shape: NGC, Hugging Face, GitHub, GitLab, Slack, AWS
@@ -178,6 +180,7 @@ func String(s string) string {
 	}
 	s = ansiRE.ReplaceAllString(s, "")
 	s = userinfoRE.ReplaceAllString(s, "${1}"+Mark+"@")
+	s = schemelessSlashedUserinfo(s)
 	for _, p := range secretEnvNameWhole {
 		s = p.re.ReplaceAllString(s, p.with)
 	}
@@ -431,6 +434,32 @@ func allowURL(u string) string {
 		tail = tail[:q] + "?" + Mark
 	}
 	return scheme + authority + tail
+}
+
+// schemelessURL is a URL with no scheme (//user:pa/ss@host/p): "//" not
+// after a scheme's ":" or a word character, then everything to a space,
+// a quote or an angle bracket.
+var schemelessURLRE = regexp.MustCompile(`(?:^|[^\w:/])//([^\s"'<>\x60\\]+)`)
+
+// schemelessSlashedUserinfo is s with the userinfo of each schemeless URL
+// whose password holds a "/" (slashedUserinfo) replaced; userinfoRE
+// covers a password without one.
+func schemelessSlashedUserinfo(s string) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range schemelessURLRE.FindAllStringSubmatchIndex(s, -1) {
+		rest := s[m[2]:m[3]]
+		if at := slashedUserinfo(rest); at >= 0 {
+			b.WriteString(s[last:m[2]])
+			b.WriteString(Mark)
+			last = m[2] + at
+		}
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // slashedUserinfo is where the "@" ends a userinfo with an unencoded "/"

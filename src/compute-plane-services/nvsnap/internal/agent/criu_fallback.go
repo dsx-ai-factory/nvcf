@@ -507,9 +507,9 @@ func (a *Agent) kubeletKill(ctx context.Context, pod *corev1.Pod, container stri
 	if killing == nil {
 		return ""
 	}
-	// Their messages are kept only as tenant_text.go keeps an event's: the
-	// Killing's when it is the kubelet's template, the probe failure's
-	// signatures (its message quotes the probe's output).
+	// Their messages are kept only as tenant_text.go keeps an event's: as
+	// signatures (a probe's Killing names the probe's kind; the probe
+	// failure's message quotes the probe's output).
 	why := "the kubelet: " + eventShapeOf(killing).String()
 	if unhealthy != nil && !eventTime(unhealthy).After(eventTime(killing)) {
 		why += ", after " + eventShapeOf(unhealthy).String()

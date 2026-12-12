@@ -219,11 +219,13 @@ only what it derives from them:
 The log is read (its last 2000 lines, a line scanned by its first 64 KiB; the scan stops at 64 MiB and says the
 read was cut: the server's `LimitBytes` would cut the end, where a failure says why) by `scanTenantLog` only, which
 checks the pod's UID before and after the read. An agent scans at most 2 logs at once (`tenantLogScans`); a scan
-that finds no slot by its deadline is skipped and logged as `scan skipped: busy`. The scan of an ended run, read
-through to lines with no restart during the read, is kept 10 minutes by the pod's UID, the container, its live restart count
-and the run, so the evidence and the agent's log of one failure read its log once. `redact_guard_test.go` fails the
-build on any other reader, on a derived type made outside its constructor, and on a termination's or event's
-message read outside `tenant_text.go`.
+that finds no slot by its deadline is skipped and logged as `scan skipped: busy`. The scan of a previous run, read
+through to lines with no restart during the read, is kept 10 minutes by the pod's UID, the container, its live
+restart count and the run, so the evidence and the agent's log of one failure read its log once. A current run's
+scan is not kept (its log grows, and the kubelet picks it by a status the API may not show yet), and a current run
+that ended with no container ID is marked unverified. `redact_guard_test.go` fails the build on any other reader,
+on a derived type made outside its constructor, and on a termination's or event's message read outside
+`tenant_text.go`.
 
 ### 2.7 The cachedir capture over the nvstor peer
 

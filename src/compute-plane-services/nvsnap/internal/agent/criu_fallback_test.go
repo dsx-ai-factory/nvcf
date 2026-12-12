@@ -770,13 +770,16 @@ func TestConsiderGPUShareFailure_RecordsTheKubeletsKill(t *testing.T) {
 	}
 	now := time.Now()
 	for name, tc := range map[string]struct {
-		reason   string
-		started  time.Time // the failed run's start; it ended at now
-		want     string
-		wantNone bool
+		reason      string
+		started     time.Time // the failed run's start; it ended at now
+		want        string
+		wantNone    bool
+		noUnhealthy bool // the probe failure's event is gone
 	}{
-		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Killing, after Unhealthy (probe.liveness_failed x1)"},
-		"oom kill":   {reason: "OOMKilled", started: now.Add(-time.Minute), wantNone: true},
+		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Killing (probe.liveness_failed x1), after Unhealthy (probe.liveness_failed x1)"},
+		// Without the probe failure's event, the Killing's still names it.
+		"probe kill, Killing only": {reason: "Error", started: now.Add(-time.Minute), noUnhealthy: true, want: "the kubelet: Killing (probe.liveness_failed x1)"},
+		"oom kill":                 {reason: "OOMKilled", started: now.Add(-time.Minute), wantNone: true},
 		// The probe killed an earlier run; this run, started after it,
 		// was killed by something else.
 		"an earlier run's kill": {reason: "Error", started: now.Add(30 * time.Second), wantNone: true},
@@ -798,6 +801,9 @@ func TestConsiderGPUShareFailure_RecordsTheKubeletsKill(t *testing.T) {
 				ev("b", "engine", "Killing", "Container engine failed liveness probe, will be restarted", now),
 				ev("c", "sidecar", "Killing", "Container sidecar failed liveness probe, will be restarted", now.Add(time.Second)),
 			} {
+				if tc.noUnhealthy && e.Reason == "Unhealthy" {
+					continue
+				}
 				if _, err := cs.CoreV1().Events("fn").Create(ctx, e, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}
