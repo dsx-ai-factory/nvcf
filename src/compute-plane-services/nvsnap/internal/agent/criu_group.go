@@ -107,8 +107,10 @@ const (
 	groupLastRestoreFailureKey = "lastRestoreFailure"
 	// groupNodeRefusalsKey counts the restores refused before CRIU because
 	// their node could not resume a paused NIXL KV connector
-	// (errNIXLResumeUnavailable): node-local, they count neither as a
-	// stall nor as a restore failure. groupLastNodeRefusalKey holds the
+	// (errNIXLResumeUnavailable), had no room (errPlaceholdersUnschedulable,
+	// errWatchedPodsFull), did not answer (errPeerAgentUnanswered) or held a
+	// rank's unfinished restore (errRestoreUnsettled): not the capture's
+	// fault, they count neither as a stall nor as a restore failure. groupLastNodeRefusalKey holds the
 	// last one's cause.
 	groupNodeRefusalsKey    = "nodeRefusals"
 	groupLastNodeRefusalKey = "lastNodeRefusal"
@@ -2350,7 +2352,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		first, _ := c.attempted.LoadOrStore(unsettledKey(p.UID), time.Now())
 		if time.Since(first.(time.Time)) > recoverRetry.total {
 			c.attempted.Delete(unsettledKey(p.UID))
-			c.failGroup(ctx, leader, key, false, fmt.Errorf("%w: rank %s: an unfinished restore's marker outlived recovery", errCheckpointUnavailable, p.Name), log)
+			c.failGroup(ctx, leader, key, false, fmt.Errorf("%w: %w: rank %s: an unfinished restore's marker outlived recovery", errCheckpointUnavailable, errRestoreUnsettled, p.Name), log)
 			return
 		}
 		log.WithField("placeholder", p.Name).Warn("CRIU group restore: a rank's earlier restore did not finish; leaving it to marker recovery and trying again on the leader's next event")
@@ -2928,7 +2930,8 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		d["state"], d["reason"] = criuGroupStateRestoreFailed, truncate(cause.Error(), groupReasonMax)
 		return true
 	}
-	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) || errors.Is(cause, errWatchedPodsFull) || errors.Is(cause, errPeerAgentUnanswered) {
+	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) || errors.Is(cause, errWatchedPodsFull) || errors.Is(cause, errPeerAgentUnanswered) ||
+		errors.Is(cause, errRestoreUnsettled) {
 		n, _ := strconv.Atoi(d[groupNodeRefusalsKey])
 		d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
 		d[groupLastNodeRefusalAtKey] = time.Now().UTC().Format(time.RFC3339)

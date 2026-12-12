@@ -715,3 +715,27 @@ func TestReaperPass_OnePodListForAllRecords(t *testing.T) {
 		t.Errorf("the next pass listed the pods %d times for records kept as in use", lists)
 	}
 }
+
+// A rank's unfinished-restore marker that outlives recovery ends the
+// instance without counting against the capture: a node refusal, never a
+// stall.
+func TestRestoreGroup_ExpiredUnsettledMarkerIsNotAStall(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	f, _ := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
+	writeRestoreMarker(t, c.a, "fn", "kimi-1", f.UID)
+	c.attempted.Store(unsettledKey(f.UID), time.Now().Add(-recoverRetry.total-time.Minute))
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		t.Error("restored with an expired unsettled marker")
+		return &GroupRestoreResult{}, nil
+	}
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if cm.Data["stalls"] != "" || cm.Data[groupNodeRefusalsKey] != "1" || !recordUsable(cm.Data) {
+		t.Errorf("stalls=%q nodeRefusals=%q usable=%v: want a node refusal, no stall", cm.Data["stalls"], cm.Data[groupNodeRefusalsKey], recordUsable(cm.Data))
+	}
+}
