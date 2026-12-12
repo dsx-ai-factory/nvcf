@@ -146,6 +146,42 @@ void nccl_init(void)
 }
 """
 
+# NCCL 2.30.7 (src/misc/ibvsymbols.cc, param.cc): NCCL_IBVERBS_LIB from
+# the env, else from NCCL_CONF_FILE (setenv without overwrite), loaded
+# first; then the two names.
+NCCL230 = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+int ncclGetVersion(int *v) { *v = 23007; return 0; }
+void nccl_init(void)
+{
+    const char *conf = getenv("NCCL_CONF_FILE");
+    FILE *f = conf ? fopen(conf, "r") : NULL;
+    char l[1024];
+    while (f && fgets(l, sizeof(l), f)) {
+        char *e = strchr(l, '=');
+        if (!e) continue;
+        *e++ = 0;
+        e[strcspn(e, "\n")] = 0;
+        setenv(l, e, 0);
+    }
+    if (f) fclose(f);
+    const char *libs[3] = { getenv("NCCL_IBVERBS_LIB"), "libibverbs.so", "libibverbs.so.1" };
+    void *h = NULL;
+    for (int i = 0; i < 3 && !h; i++)
+        if (libs[i]) h = dlopen(libs[i], RTLD_NOW);
+    if (!h) { printf("nccl=none\n"); return; }
+    void *(*open_dev)(void *) = (void *(*)(void *))dlvsym(h, "ibv_open_device", "IBVERBS_1.1");
+    const char *(*name)(void) = (const char *(*)(void))dlsym(h, "fake_name");
+    const char *(*real)(void) = (const char *(*)(void))dlsym(h, "shim_real");
+    int opened = open_dev && open_dev(NULL) != NULL;
+    printf("nccl=%s opened=%d real=%s\n", name ? name() : "unknown", opened, real ? real() : "-");
+}
+"""
+
 # Not NCCL: loads the verbs by name too (TensorPipe's ibv_lib.h).
 OTHER = r"""
 #define _GNU_SOURCE
@@ -297,6 +333,16 @@ class IbverbsDlopen(unittest.TestCase):
         os.mkdir(os.path.join(t, "privnccl"))
         cc(*so, "-Wl,--enable-new-dtags,-rpath," + os.path.join(t, "priv"), "-o",
            os.path.join(t, "privnccl", "libnccl.so.2"), os.path.join(t, "nccl.c"), "-ldl")
+        # NCCL 2.30.7: plain, and with the private copy in its RUNPATH; a
+        # vendor provider only a config file names.
+        cc(*so, "-o", os.path.join(t, "libnccl230.so.2"), write("nccl230.c", NCCL230), "-ldl")
+        cc(*so, "-Wl,--enable-new-dtags,-rpath," + os.path.join(t, "priv"), "-o",
+           os.path.join(t, "privnccl", "libnccl230.so.2"), os.path.join(t, "nccl230.c"), "-ldl")
+        os.mkdir(os.path.join(t, "vendor"))
+        cc(*so, "-DFAKE_NAME=\"vendor\"", "-Wl,-soname,libvendor_ibv.so", "-Wl,--version-script=" +
+           os.path.join(t, "system.map"), "-o", os.path.join(t, "vendor", "libvendor_ibv.so"),
+           os.path.join(t, "system.c"))
+        write("nccl.conf", "NCCL_IBVERBS_LIB=%s\n" % os.path.join(t, "vendor", "libvendor_ibv.so"))
         write("linked.c", LINKED)
         cc("-DWITH_NCCL", "-o", os.path.join(t, "linked_nccl"), os.path.join(t, "linked.c"),
            os.path.join(t, "libnccl.so.2"), os.path.join(t, "libother.so"))
@@ -316,6 +362,8 @@ class IbverbsDlopen(unittest.TestCase):
         cls.env = dict(os.environ, LD_LIBRARY_PATH="%s:%s" % (os.path.join(t, "sys"), t), IBDIR=cls.ib)
         cls.env.pop("NCCL_IBVERBS_LIB", None)
         cls.env.pop("NVSNAP_IBV_REAL_LIB", None)
+        cls.env.pop("NVSNAP_IBV_LIB", None)
+        cls.env.pop("NCCL_CONF_FILE", None)
         cls.ours = os.path.join(t, "lib", "libnvsnap_ibv.so")
 
     @classmethod
@@ -352,7 +400,7 @@ class IbverbsDlopen(unittest.TestCase):
         self.assertEqual((out["nccl"], out["opened"]), ("nvsnap", "1"),
                          "NCCL's dlopen of libibverbs did not get NCCL_IBVERBS_LIB: %s %s" % (out, err))
         self.assertEqual(out["real"], "system", "libnvsnap_ibv's own dlopen of the real verbs was redirected: %s" % out)
-        self.assertIn("loaded %s (NCCL_IBVERBS_LIB)" % self.ours, err)
+        self.assertIn("loaded %s" % self.ours, err)
 
     def test_quiesce_passes_with_nccls_devices(self):
         out = self.probe(self.ours)
@@ -430,6 +478,37 @@ class IbverbsDlopen(unittest.TestCase):
         out, err = self.run_prog(argv, self.ours, True, LD_LIBRARY_PATH=t)
         self.assertEqual((out["nccl"], out["opened"], out["real"]), ("nvsnap", "1", "private"),
                          "the redirect wrapped other verbs than NCCL would have loaded: %s %s" % (out, err))
+
+    def nccl230(self, nccl, preload, **env):
+        t = self.tmp
+        return self.run_prog([os.path.join(t, "app"), nccl, os.path.join(t, "libother.so"),
+                              os.path.join(t, "librunpath.so")], None, preload, NVSNAP_IBV_LIB=self.ours, **env)
+
+    def test_vendor_provider_only_in_ncclconf_is_kept(self):
+        # Eleventh pass: NCCL 2.30.7 reads NCCL_IBVERBS_LIB from the env,
+        # and from NCCL_CONF_FILE only when the env has none. The shim set
+        # it before main, so the provider the config file names was lost.
+        # The library NCCL loads must be the same with and without the
+        # preload (the shim never chooses it; capture then refuses).
+        nccl = os.path.join(self.tmp, "libnccl230.so.2")
+        conf = {"NCCL_CONF_FILE": os.path.join(self.tmp, "nccl.conf")}
+        base, _ = self.nccl230(nccl, False, **conf)
+        self.assertEqual((base["nccl"], base["opened"]), ("vendor", "1"), base)
+        out, err = self.nccl230(nccl, True, **conf)
+        self.assertEqual((out["nccl"], out["opened"]), (base["nccl"], base["opened"]),
+                         "the preload changed the verbs library NCCL loads: %s %s" % (out, err))
+
+    def test_nccl230_wraps_the_copy_only_its_runpath_finds(self):
+        # Eleventh pass: a private copy only NCCL 2.30.7's RUNPATH finds.
+        # The shim made NCCL load libnvsnap_ibv by path, which then loaded
+        # the verbs from its own search path: here none, so no device (two
+        # NICs went to zero). libnvsnap_ibv must wrap NCCL's copy.
+        nccl = os.path.join(self.tmp, "privnccl", "libnccl230.so.2")
+        base, _ = self.nccl230(nccl, False, LD_LIBRARY_PATH=self.tmp)
+        self.assertEqual((base["nccl"], base["opened"]), ("private", "1"), base)
+        out, err = self.nccl230(nccl, True, LD_LIBRARY_PATH=self.tmp)
+        self.assertEqual((out["nccl"], out["opened"], out["real"]), ("nvsnap", "1", "private"),
+                         "libnvsnap_ibv did not wrap the verbs NCCL loads: %s %s" % (out, err))
 
     def test_later_dlopen_interposers_still_see_every_call(self):
         # A preload after this library hooking dlopen sees the same calls
