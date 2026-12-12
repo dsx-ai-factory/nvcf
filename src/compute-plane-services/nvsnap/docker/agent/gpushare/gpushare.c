@@ -607,6 +607,40 @@ static int proc_start(int pid, char *state, unsigned long long *start)
     return 0;
 }
 
+/* At most this many records: one that cannot be kept (full, or out of
+ * memory) latches xpeers_lost, and every later "quiesce" refuses, since
+ * that importer could never be asked (invariant 12). */
+#define XPEER_MAX 4096
+static int xpeers_lost;
+
+/* Record (or refresh) that pid resolved id; start 0 = unknown (asked,
+ * never cleared unasked). An id already gone here (a fabric handle record
+ * outlives its allocation) is recorded dead, so that it is asked. */
+static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
+{
+    int live = 0;
+    for (int x = 0; !live && x < n_xregs; x++) live = xregs[x].id == id;
+    for (int m = 0; !live && m < n_mcs; m++) live = mcs[m].creator && mcs[m].key == id && !mcs[m].dead;
+    for (int i = 0; i < n_xpeers; i++)
+        if (xpeers[i].id == id && xpeers[i].pid == pid) {
+            xpeers[i].start = start;  /* after a restore, or the pid reused */
+            if (!live) xpeers[i].dead = 1;
+            return;
+        }
+    if (n_xpeers == cap_xpeers) {
+        void *p = n_xpeers < XPEER_MAX ? realloc(xpeers, (cap_xpeers ? 2 * cap_xpeers : 16) * sizeof(*xpeers)) : NULL;
+        if (!p) {
+            if (!xpeers_lost) logf_("export importers: record of pid %d for id %llu lost (table %s)", pid, id,
+                                    n_xpeers < XPEER_MAX ? "out of memory" : "full");
+            xpeers_lost = 1;
+            return;
+        }
+        xpeers = p;
+        cap_xpeers = cap_xpeers ? 2 * cap_xpeers : 16;
+    }
+    xpeers[n_xpeers++] = (struct xpeer){ id, pid, !live, start };
+}
+
 static void xpeer_add(unsigned long long id, int s)
 {
     struct ucred c;
@@ -614,9 +648,8 @@ static void xpeer_add(unsigned long long id, int s)
     char st;
     unsigned long long start = 0;
     if (!id || getsockopt(s, SOL_SOCKET, SO_PEERCRED, &c, &l) != 0 || c.pid <= 0 || c.pid == getpid()) return;
-    for (int i = 0; i < n_xpeers; i++) if (xpeers[i].id == id && xpeers[i].pid == c.pid) return;
     if (proc_start(c.pid, &st, &start) < 0) start = 0;  /* unknown: asked as before */
-    PUSH(xpeers, ((struct xpeer){ id, c.pid, 0, start }));
+    xpeer_put(id, c.pid, start);
 }
 
 /* xregs[x] dies: its id is never live here again. */
@@ -850,7 +883,9 @@ static int peer_ok(int s, int pid)
  * thread serves one request at a time, so every step is bounded:
  * SO_SNDTIMEO also bounds connect(), which otherwise waits forever once the
  * peer's accept queue is full. */
-static int request(int pid, const char *txt, int fd_in, char *reply, size_t n, int *fd_out)
+/* *owner (may be NULL): set when the socket's owner is pid (peer_ok), so a
+ * failure after that is the owner's silence, not a stranger's socket. */
+static int request_owned(int pid, const char *txt, int fd_in, char *reply, size_t n, int *fd_out, int *owner)
 {
     struct sockaddr_un a;
     socklen_t len = sock_addr(pid, &a);
@@ -858,10 +893,16 @@ static int request(int pid, const char *txt, int fd_in, char *reply, size_t n, i
     struct timeval tv = { 30, 0 };
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    int rc = (s >= 0 && connect(s, (struct sockaddr *)&a, len) == 0 && peer_ok(s, pid) &&
-              msg_send(s, txt, fd_in) == 0 && msg_recv(s, reply, n, fd_out) == 0) ? 0 : -1;
+    int ok = s >= 0 && connect(s, (struct sockaddr *)&a, len) == 0 && peer_ok(s, pid);
+    if (owner) *owner = ok;
+    int rc = (ok && msg_send(s, txt, fd_in) == 0 && msg_recv(s, reply, n, fd_out) == 0) ? 0 : -1;
     if (s >= 0) close(s);
     return rc;
+}
+
+static int request(int pid, const char *txt, int fd_in, char *reply, size_t n, int *fd_out)
+{
+    return request_owned(pid, txt, fd_in, reply, n, fd_out, NULL);
 }
 
 static CUresult export_id(unsigned long long id, int fab, int *fd, CUmemFabricHandle *fh);
@@ -1844,6 +1885,9 @@ static void do_quiesce(char *reply, size_t n)
      * here, where processes quiesce one at a time, so a peer that
      * quiesced earlier (the one whose release would drop the last copy)
      * answers at once. Refused before any rank releases. */
+    if (!reply[0] && xpeers_lost)
+        snprintf(reply, n, "err export importers were not all recorded (table full or out of memory): one may map "
+                 "an export this process frees, and cannot be asked (cold start)");
     for (int i = n_xpeers - 1; !reply[0] && i >= 0; i--) {
         char req[64], rep[32] = "", st = 0;
         unsigned long long start = 0;
@@ -2297,6 +2341,9 @@ static int routes_restored;
 static void do_load(char *reply, size_t n, const char *cache_dir)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
+    /* A restore keeps pids but changes what /proc says of their start
+     * time: every recorded one is unknown now (asked, never cleared). */
+    for (int i = 0; i < n_xpeers; i++) xpeers[i].start = 0;
     __atomic_store_n(&routes_restored, 1, __ATOMIC_SEQ_CST);  /* see kernel_routes */
     snprintf(cache, sizeof(cache), "%s", cache_dir ? cache_dir : "");
     imex_resubscribe();  /* before any fabric use (see "IMEX channel") */
@@ -3631,7 +3678,7 @@ static int find_exporter(const char *req, int fd, unsigned long long *key, int *
         if (strncmp(p + 1, name, strlen(name)) || (p[1 + strlen(name)] != '\n' && p[1 + strlen(name)] != 0))
             continue;
         rep[0] = 0;  /* a failed request leaves it as it was */
-        int rq = request(pid, req, fd, rep, sizeof(rep), NULL);
+        int owner = 0, rq = request_owned(pid, req, fd, rep, sizeof(rep), NULL, &owner);
         char st = 0;
         unsigned long long start;
         if (rq == 0 && !strncmp(rep, "ok ", 3)) {
@@ -3641,8 +3688,12 @@ static int find_exporter(const char *req, int fd, unsigned long long *key, int *
             found = pid;
         } else if (busy && rq == 0 && !strncmp(rep, "err busy", 8)) {
             *busy = 1;  /* not "not ours": it could not look */
-        } else if (busy && rq < 0 && proc_start(pid, &st, &start) != -1 && st != 'Z' && st != 'X') {
-            *busy = 1;  /* a live process that did not answer (or unreadable /proc): unsure, not "not ours" */
+        } else if (busy && rq < 0 && owner && proc_start(pid, &st, &start) != -1 && st != 'Z' && st != 'X') {
+            /* The socket's owner, alive, gave no reply: unsure, not "not
+             * ours". A socket another process holds under that pid's name
+             * (another pid namespace on this network namespace) is not
+             * ours, as before. */
+            *busy = 1;
         }
     }
     fclose(fp);
@@ -5072,7 +5123,20 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
     return r;
 }
 
+static CUresult mem_free(CUdeviceptr va);
+
+/* In the memory gate, as w_unmap: after "quiesce" a free of memory a
+ * peer imported (CUDA IPC) would lose the bytes the peer still maps, past
+ * the checks "quiesce" made; it waits until the checkpoint is over. */
 static CUresult w_free(CUdeviceptr va)
+{
+    gate_enter(&mgate);
+    CUresult r = mem_free(va);
+    gate_exit(&mgate);
+    return r;
+}
+
+static CUresult mem_free(CUdeviceptr va)
 {
     pthread_mutex_lock(&mu);
     int i = 0;

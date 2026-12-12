@@ -310,6 +310,9 @@ static void late(const char *what, CUmemGenericAllocationHandle h)
     printf("late_done=%d\n", done);
 }
 
+static CUdeviceptr free_va;
+static int free_done;
+static void *freer(void *a) { (void)a; w_free(free_va); __atomic_store_n(&free_done, 1, __ATOMIC_SEQ_CST); return NULL; }
 static void quiesce(void)
 {
     char rep[512];
@@ -1073,6 +1076,367 @@ int main(int argc, char **argv)
         waitpid(k, NULL, 0);
         return 0;
     }
+    if (!strcmp(c, "ipc_stale_cache")) {
+        /* UCX's cuda_ipc cache: an importer opened this process's
+         * allocation by CUDA IPC (a released import, mapped, ipc), and
+         * keeps the mapping cached after this process frees the
+         * allocation; it never touches it again. Both processes then
+         * quiesce. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(0x10000000, 0);
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        int up[2], down[2];
+        if (pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]); close(down[1]);
+            start_ctl();
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = 0;
+            PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = id, .app_released = 1 }));
+            PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .ipc = 1 }));
+            pthread_mutex_unlock(&mu);
+            char rq[64], r2[64] = "", b, rep[512];
+            snprintf(rq, sizeof(rq), "live %llu", id);
+            int ok = request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
+            if (write(up[1], ok ? "1" : "0", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
+            do_quiesce(rep, sizeof(rep));  /* after the exporter freed it */
+            if (strncmp(rep, "ok", 2)) gate_open();
+            char out[256] = "";
+            snprintf(out, sizeof(out), "%s", rep[0] ? rep : "ok");
+            if (write(up[1], out, sizeof(out)) != sizeof(out)) _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]); close(down[0]);
+        char b = 0, iq[256] = "";
+        if (read(up[0], &b, 1) != 1) return 4;
+        if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;  /* freed; the cache keeps its mapping */
+        char rep[512];
+        do_quiesce(rep, sizeof(rep));
+        for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+        printf("resolved=%c exporter_quiesce=%s\n", b, rep[0] ? rep : "ok");
+        gate_open();
+        if (write(down[1], "x", 1) != 1 || read(up[0], iq, sizeof(iq)) != sizeof(iq)) return 5;
+        for (char *q = iq; *q; q++) if (*q == ' ') *q = '_';
+        printf("importer_quiesce=%s\n", iq);
+        kill(k, SIGKILL); waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "rev_restart_start") || !strcmp(c, "rev_restart_ctl")) {
+        /* Review of #3996: an importer resolved our fd export (id 1) and still maps
+         * it. A CRIU restore keeps every pid but changes what
+         * /proc/PID/stat reports as the start time. rev_restart_start
+         * simulates that by shifting the recorded start; the importer then
+         * asks "live" again (as remap/quiesce do after a restore), which
+         * must refresh it. Then this process frees the export: quiesce
+         * must refuse (the peer maps it). rev_restart_ctl: no shift. */
+        int shift = !strcmp(c, "rev_restart_start");
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(0x10000000, 0);
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        int up[2], down[2];
+        if (pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]); close(down[1]);
+            start_ctl();
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = 0;
+            PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = id, .app_released = 1 }));
+            PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0 }));
+            pthread_mutex_unlock(&mu);
+            char rq[64], r2[64] = "", b;
+            snprintf(rq, sizeof(rq), "live %llu", id);
+            int ok = request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
+            if (write(up[1], ok ? "1" : "0", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
+            r2[0] = 0;  /* after the "restore": asked again */
+            ok = request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
+            if (write(up[1], ok ? "1" : "0", 1) != 1) _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]); close(down[0]);
+        char b = 0, b2 = 0;
+        if (read(up[0], &b, 1) != 1) return 4;
+        pthread_mutex_lock(&mu);
+        unsigned long long before = n_xpeers ? xpeers[0].start : 0;
+        if (shift && n_xpeers) xpeers[0].start += 4242;  /* what /proc reports after a restore */
+        pthread_mutex_unlock(&mu);
+        if (write(down[1], "x", 1) != 1 || read(up[0], &b2, 1) != 1) return 4;
+        pthread_mutex_lock(&mu);
+        int refreshed = n_xpeers && xpeers[0].start == before;
+        pthread_mutex_unlock(&mu);
+        printf("resolved=%c%c recorded=%d refreshed=%d\n", b, b2, n_xpeers, refreshed);
+        if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;  /* freed under the peer's import */
+        quiesce();
+        gate_open();
+        printf("xpeers_left=%d\n", n_xpeers);
+        kill(k, SIGKILL); waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "rev_foreign_listener")) {
+        /* Review of #3996: a control socket whose name carries the pid of a live
+         * process that is not the listener (what a shim in another pid
+         * namespace looks like on a shared network namespace: hostNetwork,
+         * or a second container in the pod). On the fabric path, a remote
+         * fabric import must still quiesce. */
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t sl = fork();
+        if (sl < 0) return 3;
+        if (!sl) { execlp("sleep", "sleep", "30", (char *)NULL); _exit(1); }
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]);
+            struct sockaddr_un a;
+            socklen_t len = sock_addr(sl, &a);
+            int l = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+            if (l < 0 || bind(l, (struct sockaddr *)&a, len) || listen(l, 16)) _exit(1);
+            if (write(up[1], "1", 1) != 1) _exit(1);
+            for (;;) { int s = accept(l, NULL, NULL); if (s >= 0) { char buf[256]; int fd; msg_recv(s, buf, sizeof(buf), &fd); msg_send(s, "err not ours", -1); close(s); } }
+        }
+        close(up[1]);
+        char b;
+        if (read(up[0], &b, 1) != 1) return 4;
+        CUmemFabricHandle fh;
+        memset(&fh, 0x7e, sizeof(fh));
+        CUmemGenericAllocationHandle ih = 0;
+        if (w_import(&ih, &fh, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, ih, 0)) return 3;
+        printf("peer=%d unsure=%d\n", n_imps ? imps[0].peer : -1, n_imps ? imps[0].unsure : -1);
+        quiesce();
+        gate_open();
+        kill(k, SIGKILL); waitpid(k, NULL, 0);
+        kill(sl, SIGKILL); waitpid(sl, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "rev_dead_record")) {
+        /* Review of #3996: this process frees its fabric export (id 1) first; a
+         * peer then resolves the handle ("whosefab": the fexps entry keeps
+         * the id) and maps it. The record is made with dead = 0 and is
+         * never asked. */
+        CUmemFabricHandle fh;
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_FABRIC, 0x10000000);
+        if (w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0)) return 3;
+        start_ctl();
+        if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]);
+            start_ctl();
+            char rq[16 + 2 * sizeof(fh.data)] = "whosefab ", r2[64] = "";
+            hex_encode(fh.data, sizeof(fh.data), rq + 9);
+            int ok = request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strncmp(r2, "ok ", 3);
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = 0;
+            PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = ok ? strtoull(r2 + 3, NULL, 10) : 0, .fab = 1 }));
+            PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0 }));
+            pthread_mutex_unlock(&mu);
+            if (write(up[1], ok ? "1" : "0", 1) != 1) _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]);
+        char b;
+        if (read(up[0], &b, 1) != 1) return 4;
+        printf("resolved=%c recorded=%d dead=%d\n", b, n_xpeers, n_xpeers ? xpeers[0].dead : -1);
+        quiesce();
+        gate_open();
+        kill(k, SIGKILL); waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "restart_load")) {
+        /* Review of #3996 (P1): a restore keeps pids but changes their
+         * start time. A peer recorded before it, which still maps the
+         * export, does not ask again; "load" (which every restore runs)
+         * must make the recorded start unknown, so quiesce asks it. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(0x10000000, 0);
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]);
+            start_ctl();
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = 0;
+            PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = id, .app_released = 1 }));
+            PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0 }));
+            pthread_mutex_unlock(&mu);
+            char rq[64], r2[64] = "";
+            snprintf(rq, sizeof(rq), "live %llu", id);
+            int ok = request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
+            if (write(up[1], ok ? "1" : "0", 1) != 1) _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]);
+        char b = 0, rep[512];
+        if (read(up[0], &b, 1) != 1) return 4;
+        pthread_mutex_lock(&mu);
+        if (n_xpeers) xpeers[0].start += 4242;  /* what /proc reports after a restore */
+        pthread_mutex_unlock(&mu);
+        do_load(rep, sizeof(rep), NULL);
+        printf("resolved=%c recorded=%d start_after_load=%llu\n", b, n_xpeers, n_xpeers ? xpeers[0].start : 1ULL);
+        if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;
+        quiesce();
+        gate_open();
+        kill(k, SIGKILL); waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "recycled_pid")) {
+        /* A recorded importer's pid now names another process (another
+         * start time): it maps nothing of ours, and is not asked. */
+        pid_t sl = fork();
+        if (sl < 0) return 3;
+        if (!sl) { execlp("sleep", "sleep", "30", (char *)NULL); _exit(1); }
+        usleep(100000);
+        pthread_mutex_lock(&mu);
+        PUSH(xpeers, ((struct xpeer){ 1, sl, 1, 12345 }));  /* recorded for a process that started at 12345 */
+        pthread_mutex_unlock(&mu);
+        quiesce();
+        gate_open();
+        printf("xpeers_left=%d\n", n_xpeers);
+        kill(sl, SIGKILL); waitpid(sl, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "leader_exited")) {
+        /* A recorded importer whose main thread exited while its other
+         * threads (the control thread among them) run on: /proc shows
+         * the leader as a zombie, but the process maps our export. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(0x10000000, 0);
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]);
+            start_ctl();
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = 0;
+            PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = id, .app_released = 1 }));
+            PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0 }));
+            pthread_mutex_unlock(&mu);
+            char rq[64], r2[64] = "";
+            snprintf(rq, sizeof(rq), "live %llu", id);
+            int ok = request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
+            if (write(up[1], ok ? "1" : "0", 1) != 1) _exit(1);
+            pthread_exit(NULL);  /* the control thread serves on */
+        }
+        close(up[1]);
+        char b = 0, st = 0;
+        if (read(up[0], &b, 1) != 1) return 4;
+        char path[64];
+        snprintf(path, sizeof(path), "/proc/%d/stat", (int)k);
+        for (int i = 0; i < 1000 && st != 'Z'; i++) {
+            FILE *f = fopen(path, "r");
+            char line[512] = "";
+            if (f) { if (!fgets(line, sizeof(line), f)) line[0] = 0; fclose(f); }
+            char *q = strrchr(line, ')');
+            st = q && q[1] ? q[2] : 0;
+            if (st != 'Z') usleep(10000);
+        }
+        printf("leader_zombie=%d\n", st == 'Z');
+        if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;
+        quiesce();
+        gate_open();
+        kill(k, SIGKILL); waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "xpeers_full")) {
+        /* More importers than the table holds: the ones not recorded can
+         * never be asked, so every quiesce refuses from then on. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        (void)h;
+#ifdef XPEER_MAX
+        pthread_mutex_lock(&mu);
+        for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(1, 100000 + i, 0);
+        pthread_mutex_unlock(&mu);
+#endif
+        printf("recorded=%d\n", n_xpeers);
+        quiesce();
+        gate_open();
+        return 0;
+    }
+    if (!strcmp(c, "free_after_quiesce")) {
+        /* Review of #3996 (P2): after quiesce, the app frees an allocation
+         * it exported by CUDA IPC while an importer still maps it. The
+         * free must wait in the memory gate, as an unmap does, until the
+         * checkpoint is over: the importer's bytes would be lost. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        PUSH(vallocs, ((struct valloc){ 0x10000000, SZ, h, 0, 0, NULL, NULL }));
+        n_lmaps = 0;
+        unsigned long long id = xreg_id(0x10000000, h);  /* cuIpcGetMemHandle's id */
+        pthread_mutex_unlock(&mu);
+        (void)id;
+        quiesce();
+        pthread_t t;
+        free_va = 0x10000000;
+        pthread_create(&t, NULL, freer, NULL);
+        usleep(300000);
+        int during = __atomic_load_n(&free_done, __ATOMIC_SEQ_CST);
+        pthread_mutex_lock(&mu);
+        int kept = n_xregs;
+        pthread_mutex_unlock(&mu);
+        gate_open();
+        pthread_join(t, NULL);
+        printf("freed_while_quiesced=%d id_kept=%d freed_after=%d\n", during, kept, __atomic_load_n(&free_done, __ATOMIC_SEQ_CST));
+        return 0;
+    }
+    if (!strcmp(c, "rev_silent_importer")) {
+        /* Review of #3996: a recorded importer that is alive and maps our freed
+         * export, but no longer answers (its control socket is gone).
+         * Quiesce must refuse (busy), never clear the record. */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(0x10000000, 0);
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]);
+            start_ctl();
+            char rq[64], r2[64] = "";
+            snprintf(rq, sizeof(rq), "live %llu", id);
+            int ok = request(getppid(), rq, -1, r2, sizeof(r2), NULL) == 0 && !strcmp(r2, "ok");
+            close(listen_fd);  /* silent from now on */
+            if (write(up[1], ok ? "1" : "0", 1) != 1) _exit(1);
+            sleep(60);
+            _exit(0);
+        }
+        close(up[1]);
+        char b;
+        if (read(up[0], &b, 1) != 1) return 4;
+        if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;
+        printf("resolved=%c recorded=%d\n", b, n_xpeers);
+        quiesce();
+        gate_open();
+        printf("xpeers_left=%d\n", n_xpeers);
+        kill(k, SIGKILL); waitpid(k, NULL, 0);
+        return 0;
+    }
     return 2;
 }
 """
@@ -1329,6 +1693,76 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["peer"], "0", out)
         self.assertTrue(out["quiesce"].startswith("err busy (a process on this node did not say whether it exported "
                                                   "import of handle"), out)
+        self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_ucx_ipc_cache_of_freed_memory(self):
+        # Evidence only (see the review): what quiesce does when UCX's
+        # cuda_ipc cache keeps a mapping of memory its exporter freed.
+        out = self.probe("ipc_stale_cache")
+        print("IPC_STALE", out.get("exporter_quiesce"), out.get("importer_quiesce"))
+
+    def test_restore_does_not_clear_a_peer_that_asks_again(self):
+        # Review (P1): a restore changes every start time. A peer that asks
+        # again refreshes its record; quiesce then asks it and refuses.
+        for case in ("rev_restart_start", "rev_restart_ctl"):
+            out = self.probe(case)
+            self.assertEqual((out["resolved"], out["recorded"]), ("11", "1"), out)
+            self.assertEqual(out["refreshed"], "1", "%s: the record kept the old start time: %s" % (case, out))
+            self.assertTrue(out["quiesce"].startswith("err export id 1 was freed by this process while pid "), out)
+
+    def test_load_makes_recorded_start_times_unknown(self):
+        # Review (P1): a peer recorded before a restore, which does not ask
+        # again, is asked (start unknown), never cleared unasked.
+        out = self.probe("restart_load")
+        self.assertEqual((out["resolved"], out["recorded"], out["start_after_load"]), ("1", "1", "0"), out)
+        self.assertTrue(out["quiesce"].startswith("err export id 1 was freed by this process while pid "), out)
+
+    def test_listener_that_fails_the_peer_check_is_not_an_unsure_exporter(self):
+        # Review (P2): a socket named for a live pid but owned by another
+        # process (another pid namespace on a shared network namespace)
+        # is not ours, as on main: a remote fabric import still quiesces.
+        out = self.probe("rev_foreign_listener", fabric="1")
+        self.assertEqual((out["peer"], out["unsure"]), ("0", "0"), out)
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_free_after_quiesce_waits_in_the_memory_gate(self):
+        # Review (P2): a cuMemFree of an exported allocation after quiesce
+        # lost an importer's bytes at release.
+        out = self.probe("free_after_quiesce")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual((out["freed_while_quiesced"], out["id_kept"]), ("0", "1"), out)
+        self.assertEqual(out["freed_after"], "1", out)
+
+    def test_record_of_an_id_already_freed_is_dead(self):
+        # Review (P3): a peer that resolves an id this process already
+        # freed (the fabric handle record keeps it) is asked at quiesce.
+        out = self.probe("rev_dead_record")
+        self.assertEqual((out["resolved"], out["recorded"], out["dead"]), ("1", "1", "1"), out)
+        self.assertTrue(out["quiesce"].startswith("err "), out)
+        self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_silent_live_importer_keeps_quiesce_busy(self):
+        # A recorded importer that is alive but gives no reply is not
+        # cleared: quiesce refuses as busy (fail closed).
+        out = self.probe("rev_silent_importer")
+        self.assertEqual((out["resolved"], out["recorded"]), ("1", "1"), out)
+        self.assertTrue(out["quiesce"].startswith("err busy (export id 1 was freed"), out)
+        self.assertEqual(out["xpeers_left"], "1", out)
+
+    def test_recycled_importer_pid_is_cleared_unasked(self):
+        out = self.probe("recycled_pid")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual(out["xpeers_left"], "0", out)
+
+    def test_importer_whose_leader_exited_is_still_asked(self):
+        # The leader is a zombie but the process runs: not cleared.
+        out = self.probe("leader_exited")
+        self.assertEqual(out["leader_zombie"], "1", out)
+        self.assertTrue(out["quiesce"].startswith("err export id 1 was freed by this process while pid "), out)
+
+    def test_importer_table_full_refuses_every_quiesce(self):
+        out = self.probe("xpeers_full")
+        self.assertTrue(out["quiesce"].startswith("err export importers were not all recorded"), out)
         self.assertEqual(out["gates_closed"], "0", out)
 
     def test_live_request_logs_no_stale_reply(self):
