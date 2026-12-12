@@ -740,6 +740,33 @@ int main(int argc, char **argv)
         if (lgate.closed | mgate.closed) gate_open();
         return 0;
     }
+    if (!strcmp(c, "stale_cur_h")) {
+        /* Review of #3996 (P2, 66b7137f1): an import the app released and
+         * unmapped is done. The driver may hand its handle value out again
+         * for a new allocation, which the app retains (UCX, NCCL): that
+         * retain must not bring the done import back. */
+        CUmemFabricHandle f1, f2;
+        memset(&f1, 0x7e, sizeof(f1)); memset(&f2, 0x45, sizeof(f2));
+        CUmemGenericAllocationHandle i1 = 0, i2 = 0;
+        if (w_import(&i1, &f1, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x50000000, SZ, 0, i1, 0)) return 3;
+        if (w_import(&i2, &f2, CU_MEM_HANDLE_TYPE_FABRIC) || w_map(0x60000000, SZ, 0, i2, 0)) return 3;
+        if (w_unmap(0x50000000, SZ) || w_release(i1)) return 3;  /* the first import is done */
+        CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        int carries = imps[0].cur_h != 0;
+        /* The value it still carries, if any, is the one handed out again
+         * (the stub cannot reuse an import's value: simulated). */
+        if (carries) imps[0].cur_h = h;
+        pthread_mutex_unlock(&mu);
+        CUmemGenericAllocationHandle t = 0;
+        if (w_retain(&t, (void *)0x10000000)) return 3;  /* UCX's registration retains it */
+        pthread_mutex_lock(&mu);
+        printf("n_imps=%d carries=%d live_after=%d\n", n_imps, carries, imp_live(0));
+        pthread_mutex_unlock(&mu);
+        quiesce();
+        gate_open();
+        return 0;
+    }
     if (!strncmp(c, "importretain", 12)) {
         /* The app imports its own fabric export, maps it, and retains a
          * handle at the import's address that it keeps. */
@@ -1104,6 +1131,23 @@ int main(int argc, char **argv)
         printf("xregs=%d\n", n_xregs);
         return 0;
     }
+    if (!strcmp(c, "deadipc_mixed")) {
+        /* Review of #3996 (P3): remap proves "CUDA IPC opens only" again
+         * for a dead_ipc import; one also mapped by cuMemMap (after the
+         * quiesce that proved it) fails the remap, never gets the dead
+         * allocation. */
+        pthread_mutex_lock(&mu);
+        PUSH(imps, ((struct imp){ .app_h = 300, .cur_h = 300, .peer = getpid(), .key = 77, .app_released = 1,
+                                  .released = 1, .dead_ipc = 1 }));
+        PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .ipc = 1, .down = 1, .nacc = 1, .acc = { rw_on(0) } }));
+        PUSH(maps, ((struct map){ .va = 0x60000000, .size = SZ, .imp = 0, .ipc = 0, .down = 1, .nacc = 1, .acc = { rw_on(0) } }));
+        pthread_mutex_unlock(&mu);
+        char rep[512];
+        do_remap(rep, sizeof(rep), NULL);
+        for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+        printf("remap=%s mapped=%d\n", rep, (stub_h_at(0x50000000, SZ) != 0) + (stub_h_at(0x60000000, SZ) != 0));
+        return 0;
+    }
     if (!strcmp(c, "ipc_gone") || !strcmp(c, "fab_gone")) {
         /* fab_gone (CodeRabbit): the same through a released fabric
          * import mapped by cuMemMap, not a CUDA IPC open. */
@@ -1181,6 +1225,7 @@ int main(int argc, char **argv)
         if (k < 0) return 3;
         if (!k) {
             close(up[0]); close(down[1]);
+            prctl(PR_SET_PDEATHSIG, SIGKILL);  /* never outlives a probe killed by a timeout */
             start_ctl();
             pthread_mutex_lock(&mu);
             n_imps = n_maps = n_lmaps = n_xregs = n_vallocs = 0;
@@ -1572,11 +1617,32 @@ int main(int argc, char **argv)
         CUmemGenericAllocationHandle h = alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
         (void)h;
 #ifdef XPEER_MAX
+        /* Records of a live process (the test runner) whose start time is
+         * unknown: none can be pruned. */
         pthread_mutex_lock(&mu);
-        for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(1, 100000 + i, 0);
+        for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(1000 + i, getppid(), 0);
         pthread_mutex_unlock(&mu);
 #endif
         printf("recorded=%d\n", n_xpeers);
+        quiesce();
+        gate_open();
+        return 0;
+    }
+    if (!strcmp(c, "xpeers_full_stale")) {
+        /* Review of #3996 (P3): a full table of records whose processes
+         * are gone (here: a live pid with another start time) is pruned
+         * before a new record is refused, so nothing latches. */
+        char st;
+        unsigned long long real = 0;
+        if (proc_start(getppid(), &st, &real) != 0 || !real) return 4;
+        alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
+        pthread_mutex_lock(&mu);
+        unsigned long long id = xreg_id(0x10000000, 0);
+        for (int i = 0; i < XPEER_MAX; i++) xpeer_put(1000 + i, getppid(), real + 1);
+        int full = n_xpeers;
+        xpeer_put(id, getppid(), real);
+        printf("full=%d recorded=%d lost=%d\n", full, n_xpeers, xpeers_lost);
+        pthread_mutex_unlock(&mu);
         quiesce();
         gate_open();
         return 0;
@@ -1895,6 +1961,12 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["quiesce"], "ok quiesced", out)
         self.assertEqual(out["xregs"], "0", out)
 
+    def test_remap_proves_ipc_only_again(self):
+        out = self.probe("deadipc_mixed")
+        self.assertTrue(out["remap"].startswith("err_import_of_id_77_from_pid_"), out)
+        self.assertIn("mapped_other_than_by_CUDA_IPC", out["remap"], out)
+        self.assertEqual(out["mapped"], "0", out)
+
     def test_ipc_open_whose_exporter_freed_it_fails_the_remap(self):
         # The backstop in do_remap, for a CUDA IPC open and for a fabric
         # import mapped by cuMemMap (CodeRabbit): the exporter answers
@@ -2076,8 +2148,14 @@ class FabricVisible(unittest.TestCase):
 
     def test_importer_table_full_refuses_every_quiesce(self):
         out = self.probe("xpeers_full")
+        self.assertEqual(out["recorded"], "4096", out)
         self.assertTrue(out["quiesce"].startswith("err export importers were not all recorded"), out)
         self.assertEqual(out["gates_closed"], "0", out)
+
+    def test_full_importer_table_prunes_gone_processes_first(self):
+        out = self.probe("xpeers_full_stale")
+        self.assertEqual((out["full"], out["recorded"], out["lost"]), ("4096", "1", "0"), out)
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
 
     def test_live_request_logs_no_stale_reply(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "livelog"], capture_output=True, text=True, timeout=60)
@@ -2203,6 +2281,14 @@ class FabricVisible(unittest.TestCase):
         self.assertIn("holds a reference the app retained", out["quiesce"])
         self.assertEqual(out["gates_closed"], "0", out)
         out = self.probe("importretain_rel")
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_done_import_is_not_brought_back_by_a_reused_handle_value(self):
+        # Review (P2): released and unmapped, the import forgets its handle
+        # value; a new allocation's retain does not make it live again.
+        # Fabric path: the second import is another node's memory.
+        out = self.probe("stale_cur_h", fabric="1")
+        self.assertEqual((out["n_imps"], out["carries"], out["live_after"]), ("2", "0", "0"), out)
         self.assertEqual(out["quiesce"], "ok quiesced", out)
 
     def test_import_kept_only_by_a_retained_handle_refuses(self):

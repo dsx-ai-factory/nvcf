@@ -731,7 +731,10 @@ rollback.
   the driver, never from a shim count). A handle retained at an import's
   mapping keeps that import in use even after the app unmaps it and has
   released its own handle (`imp_live`): `remap` would move the import,
-  not the retained handle, so it refuses too. An import of this process's own
+  not the retained handle, so it refuses too. An import the app released,
+  that is mapped nowhere and whose handle no retain may hold, is done: it
+  forgets its handle value (`imps_forget`, at every unmap, release and new
+  handle), so a value the driver hands out again never brings it back. An import of this process's own
   export that was freed or unmapped refuses (`err import of handle N:
   this process's export (id N) was freed or unmapped`), and an import of
   a peer's export asks that peer (`live <id>` on its control socket);
@@ -745,8 +748,10 @@ rollback.
   this process's `quiesce`: this import then keeps that memory alive, and
   the exporter has nothing to save for it. So the exporter remembers each
   process on this node that resolved one of its ids (`whose`,
-  `whosefab`, `export`, `live`), at most 4096 of them: one it cannot keep
-  (full, or out of memory) makes every later `quiesce` refuse (`err export
+  `whosefab`, `export`, `live`), at most 4096 of them. A full table first
+  drops the records of processes that are gone (the rule below); one it
+  still cannot keep (full, or out of memory) makes every later `quiesce`
+  refuse (`err export
   importers were not all recorded`). Its own frees after its `quiesce`
   (`cuMemFree`, as `cuMemUnmap`) wait in the memory gate until the gates
   open again. Once such an id dies, the exporter's own
@@ -805,7 +810,12 @@ rollback.
     granule that will not unmap maps back those already unmapped, and the
     `release` (or close) fails with the range whole; one that cannot be
     mapped back leaves the range down, and its `remap` fails (cold
-    start). `load` replaces only memory that a
+    start). Known limit: an importer believes a `maps <pid> <id> ipc`
+    request from any process its control socket accepts (root or the
+    same uid), as it believes every other control request; such a
+    process could name another pid and make it map the dead allocation
+    over memory that is still live. (`err freed ipc` is a reply, read
+    only from the socket owned by the exporter's pid.) `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
   After a `release` that refused or failed, the tool's rollback `load`
   re-creates only what that `release` saved and freed. When exporting

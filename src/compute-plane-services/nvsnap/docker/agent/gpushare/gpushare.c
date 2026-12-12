@@ -575,9 +575,25 @@ static void rtn_moved(CUmemGenericAllocationHandle h)
 
 /* cuMemCreate handed out h: a new allocation, whatever the value's old one
  * had (mu held). */
+/* An import the app released, that is mapped nowhere and whose handle the
+ * app may not hold through a retain, is done with: its handle value is
+ * forgotten (cur_h 0), so a handle the driver hands out again with that
+ * value never stands for it (imp_live, rtn_held). Run where any of the
+ * three can change: an unmap, a release, a new handle (mu held). */
+static void imps_forget(void)
+{
+    for (int i = 0; i < n_imps; i++) {
+        if (!imps[i].app_released || !imps[i].cur_h || rtn_held(imps[i].cur_h)) continue;
+        int mapped = 0;
+        for (int j = 0; j < n_maps && !mapped; j++) mapped = maps[j].imp == i;
+        if (!mapped) imps[i].cur_h = 0;
+    }
+}
+
 static void rtn_new(CUmemGenericAllocationHandle h)
 {
     for (int i = n_rtns - 1; i >= 0; i--) if (rtns[i].h == h) DEL(rtns, i);
+    imps_forget();  /* a value handed out again: any done import's use of it is gone (an unproven retain kept it) */
 }
 
 /* A process on this node that resolved one of our export ids over the
@@ -641,6 +657,17 @@ static int xpeers_lost;
 /* Record (or refresh) that pid resolved id; start 0 = unknown (asked,
  * never cleared unasked). An id already gone here (a fabric handle record
  * outlives its allocation) is recorded dead, so that it is asked. */
+/* Record i's process maps nothing of ours: gone, exited (a zombie maps
+ * nothing), or its pid names another process now (both start times
+ * known and different). Unreadable counts as there (asked). */
+static int xpeer_gone(int i)
+{
+    char st = 0;
+    unsigned long long start = 0;
+    int ps = proc_start(xpeers[i].pid, &st, &start);
+    return ps == -1 || (ps == 0 && (st == 'Z' || st == 'X' || (xpeers[i].start && start != xpeers[i].start)));
+}
+
 static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
 {
     int live = 0;
@@ -652,6 +679,9 @@ static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
             if (!live) xpeers[i].dead = 1;
             return;
         }
+    if (n_xpeers >= XPEER_MAX)  /* full: first drop the records of processes that are gone */
+        for (int i = n_xpeers - 1; i >= 0; i--)
+            if (xpeer_gone(i)) DEL(xpeers, i);
     if (n_xpeers == cap_xpeers) {
         void *p = n_xpeers < XPEER_MAX ? realloc(xpeers, (cap_xpeers ? 2 * cap_xpeers : 16) * sizeof(*xpeers)) : NULL;
         if (!p) {
@@ -2022,15 +2052,13 @@ static void do_quiesce(char *reply, size_t n)
         snprintf(reply, n, "err export importers were not all recorded (table full or out of memory): one may map "
                  "an export this process frees, and cannot be asked (cold start)");
     for (int i = n_xpeers - 1; !reply[0] && i >= 0; i--) {
-        char req[64], rep[32] = "", st = 0;
-        unsigned long long start = 0;
+        char req[64], rep[32] = "";
         int changed = 0;
         for (int x = 0; x < n_xregs; x++) changed |= xregs[x].id == xpeers[i].id && xregs[x].changed;
         if (!xpeers[i].dead && !changed) continue;
         /* Gone, exited (a zombie maps nothing), or the pid is another
          * process's now: it maps nothing of ours. */
-        int ps = proc_start(xpeers[i].pid, &st, &start);
-        if (ps == -1 || (ps == 0 && (st == 'Z' || st == 'X' || (xpeers[i].start && start != xpeers[i].start)))) {
+        if (xpeer_gone(i)) {
             DEL(xpeers, i);
             continue;
         }
@@ -4382,6 +4410,7 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
     for (int i = n_rets - 1; i >= 0; i--)
         if (rets[i].va >= va && rets[i].va < va + size) DEL(rets, i);
     xreg_kill(va, size);
+    imps_forget();
     imps_trim();
     pthread_mutex_unlock(&mu);
     return r;
@@ -4438,6 +4467,7 @@ static CUresult mem_release(CUmemGenericAllocationHandle h)
     for (int j = 0; !paired && i < 0 && m < 0 && j < n_lmaps; j++)
         if (lmaps[j].h == h) lmaps[j].app_rel = 1, lmaps[j].ours = 0;
     if (!paired && i < 0 && m < 0) xreg_dead(h);
+    imps_forget();  /* an import's own release, or of a retain of it */
     /* Exported, never mapped: forget it before the handle value is reused. */
     for (int j = n_exps - 1; !paired && i < 0 && m < 0 && j >= 0; j--)
         if (!exps[j].id && exps[j].h == h) { close(exps[j].fd); DEL(exps, j); }
@@ -5478,6 +5508,7 @@ static CUresult w_ipc_close(CUdeviceptr va)
         CUresult r = i < 0 ? CUDA_SUCCESS : dead_unmap(&maps[i]);
         if (i >= 0 && r == CUDA_SUCCESS) {
             DEL(maps, i);
+            imps_forget();
             imps_trim();
         }
         pthread_mutex_unlock(&mu);
