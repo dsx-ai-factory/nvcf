@@ -1182,6 +1182,47 @@ func TestFailureEvidence_KeepsTheEventsReadError(t *testing.T) {
 	}
 }
 
+// An events read error longer than the evidence's bound is cut: the
+// record keeps the failure's evidence beside it, not nothing.
+func TestFailureEvidence_BoundsTheEventsReadError(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	cs.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("events is forbidden: " + strings.Repeat("denied ", 4000))
+	})
+	withLogs(a, func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		return []byte(oomLine + "\n"), nil
+	})
+	pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
+	rec := a.failureEvidence(context.Background(), []*corev1.Pod{pod}, logrus.NewEntry(logrus.New()))
+	var e gpushareEvidence
+	if err := json.Unmarshal([]byte(rec.String()), &e); err != nil {
+		t.Fatalf("evidence %q: %v", rec.String(), err)
+	}
+	if e.LastState == nil || len(e.EventsError.String()) > evidenceErrorMax+len(" … ") ||
+		!strings.HasPrefix(e.EventsError.String(), "events is forbidden") {
+		t.Errorf("last state %+v, events error of %d bytes; want the evidence kept and the error cut", e.LastState, len(e.EventsError.String()))
+	}
+}
+
+// A previous run's scan that read lines and then failed keeps its
+// signatures and its error: the current run is read only when the previous
+// one gave no lines.
+func TestRecordLogScan_KeepsAPartlyReadPreviousRun(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
+	a.kubeClient = plantedLogs{Interface: a.kubeClient, body: "current run: fine\n", previous: oomLine + "\npartial",
+		failAfter: func(o *corev1.PodLogOptions) error {
+			if o.Previous {
+				return errors.New("synthetic stream reset")
+			}
+			return nil
+		}}
+	s := a.recordLogScan(context.Background(), pod, "engine")
+	if s.Pointer.Run != runPrevious || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom") || s.Err.Empty() {
+		t.Errorf("scan %+v, want the previous run's signatures and its read error", s)
+	}
+}
+
 // A container that restarts while its log is read may have had its run
 // replaced under the read: the scan says its run is unverified. One that
 // does not keeps its run plain.

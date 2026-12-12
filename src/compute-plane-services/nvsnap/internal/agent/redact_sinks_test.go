@@ -153,7 +153,15 @@ type plantedLogs struct {
 	// read, when set, answers each read in place of body and previous,
 	// under the read's context.
 	read func(ctx context.Context, ns, pod string, opts *corev1.PodLogOptions) ([]byte, error)
+	// failAfter, when set, is the error a read's stream returns once its
+	// body is read: a read cut midway.
+	failAfter func(opts *corev1.PodLogOptions) error
 }
+
+// failingReader returns err on every read.
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
 func (p plantedLogs) CoreV1() typedcorev1.CoreV1Interface {
 	return plantedCore{p.Interface.CoreV1(), p}
@@ -192,7 +200,13 @@ func (p plantedPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.Requ
 				}
 				body = string(b)
 			}
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			var r io.Reader = strings.NewReader(body)
+			if p.p.failAfter != nil {
+				if err := p.p.failAfter(opts); err != nil {
+					r = io.MultiReader(r, failingReader{err})
+				}
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(r)}, nil
 		}),
 		NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
 		GroupVersion:         corev1.SchemeGroupVersion,

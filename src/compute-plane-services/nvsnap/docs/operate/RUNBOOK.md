@@ -174,7 +174,8 @@ names where the log is (`pointer`: namespace, pod, UID, container, restart count
 failure signatures they show (`cuda.oom`, `xid.79`, `nccl.system_error`, `py.RuntimeError`, …). Its `run` says which
 run it is: `previous` (the run before the current one: the failed run when the container failed, but for a container
 that has not failed, such as the lead's GPU container, a run that may have ended well) or `current` (the running or
-terminated run, read when the previous run's log is empty or unreadable). A `current` scan of a container that is
+terminated run, read when the previous run's read gave no lines; a previous run read in part keeps its signatures
+and its `error`). A `current` scan of a container that is
 running again is its new run, not the failure; `unverified` marks a container that restarted during the read. A log
 that could not be read leaves its `error`. Read the log itself with kubectl while the pod exists. All of one failure's
 reads run in parallel within 5 s: the failed pods are replaced only after, so a log read that hangs costs a cold start

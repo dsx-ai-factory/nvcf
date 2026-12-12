@@ -34,6 +34,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -66,6 +67,10 @@ const (
 	// 1 MiB in all); the oldest events go first, then the probes, then
 	// the log scans.
 	gpushareEvidenceMax = 16 << 10
+	// evidenceErrorMax bounds an error the evidence keeps whole (the
+	// events read's), so that one long error cannot take the bound from
+	// the rest.
+	evidenceErrorMax = 512
 	// gpushareLogScanContainers is how many failed containers' logs it
 	// scans: the GPU container first.
 	gpushareLogScanContainers = 3
@@ -252,7 +257,7 @@ func (a *Agent) failureEvidence(ctx context.Context, pods []*corev1.Pod, log *lo
 	read := <-evs
 	e := newGPUShareEvidence(lead, name, t, read.items)
 	if read.err != nil {
-		e.EventsError = ourErr(read.err)
+		e.EventsError = ourErr(errors.New(truncateMiddle(read.err.Error(), evidenceErrorMax)))
 	}
 	e.LogScans = scans
 	return e.encode()
@@ -429,15 +434,16 @@ func (a *Agent) failedLogScans(ctx context.Context, targets []logTarget, log *lo
 }
 
 // recordLogScan scans container's failed run's log: the run failedRunLog
-// chooses, and when that is the previous run and its log is empty or
-// cannot be read, the current one. A read that fails leaves its error. A
+// chooses, and when that is the previous run and its scan read no lines
+// (an empty log, or a read that failed at once), the current one. A
+// previous run read in part keeps its signatures and its error. A read that fails leaves its error. A
 // container that restarted during the read has its run marked
 // unverified.
 func (a *Agent) recordLogScan(ctx context.Context, pod *corev1.Pod, container string) logScan {
 	before, known := containerRestartCount(pod, container)
 	run := failedRunLog(pod, container)
 	s := a.scanTenantLog(ctx, pod, container, run)
-	if run == runPrevious && (!s.Err.Empty() || s.Lines == 0) {
+	if run == runPrevious && s.Lines == 0 {
 		cur := a.scanTenantLog(ctx, pod, container, runCurrent)
 		switch {
 		case cur.Err.Empty() && cur.Lines > 0:

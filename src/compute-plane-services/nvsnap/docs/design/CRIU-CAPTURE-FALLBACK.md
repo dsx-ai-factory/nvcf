@@ -182,8 +182,8 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    `logScans`: of at most 3 containers (the lead's GPU container always, failed or not, then containers that failed,
    then other pods' GPU containers), where the failed run's log is (namespace, pod, UID, container, restart count,
    run) and the failure signatures it shows, never a line of it. The current run is read when it has terminated with
-   a failure, else the previous run, or the current one when that is empty or unreadable, and each scan's `run` says
-   which: a `previous` scan of a container that did not fail, or a `current` scan of one running again, is not the
+   a failure, else the previous run, or the current one when the previous run's read gave no lines, and each scan's
+   `run` says which: a `previous` scan of a container that did not fail, or a `current` scan of one running again, is not the
    failure. A container that restarted during the read has its scan marked `unverified`. A read that fails leaves its
    `error`, an events read that fails leaves `eventsError`, and the record is written anyway. All the reads (events
    and logs, in parallel, and the agent's own log scan in step 2) share one 5 s budget, so a hung read delays the

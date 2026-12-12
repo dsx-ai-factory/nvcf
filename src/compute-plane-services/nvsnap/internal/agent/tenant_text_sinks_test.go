@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -285,4 +286,55 @@ func spanText(spans []sdktrace.ReadOnlySpan) string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// A failed start whose failed run is the container's current one (the
+// kubelet has not restarted it): the evidence and the agent's log scan
+// the current run's log, not the previous one's, and neither keeps its
+// text.
+func TestTenantText_CurrentRunReachesNoSink(t *testing.T) {
+	secret := fakeSecret("hf_", "currentrunsecretcurrent0042")
+	a, cs := fallbackAgent(t)
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+		ExitCode: 1, Reason: "Error", ContainerID: "containerd://c2"}}
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	var (
+		mu                    sync.Mutex // the evidence reads in parallel
+		current, previousRead int
+	)
+	a.kubeClient = plantedLogs{Interface: cs, body: "HF_TOKEN=" + secret + "\n" + oomLine + "\n", previous: "previous run: Segmentation fault\n",
+		failAfter: func(o *corev1.PodLogOptions) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if o.Previous {
+				previousRead++
+			} else {
+				current++
+			}
+			return nil
+		}}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
+	e, raw := recordEvidence(t, a)
+	if len(e.LogScans) == 0 || e.LogScans[0].Pointer.Run != runCurrent || !strings.Contains(formatSignatures(e.LogScans[0].Signatures), "cuda.oom") ||
+		strings.Contains(formatSignatures(e.LogScans[0].Signatures), "proc.segfault") {
+		t.Errorf("evidence scans %+v, want the current run's", e.LogScans)
+	}
+	if !strings.Contains(buf.String(), "logRun=current") || strings.Contains(buf.String(), "proc.segfault") {
+		t.Errorf("the agent log does not name the current run's scan:\n%s", buf.String())
+	}
+	if previousRead != 0 || current == 0 {
+		t.Errorf("%d previous and %d current log reads, want the current run's only", previousRead, current)
+	}
+	for sink, text := range map[string]string{"group record": raw, "agent log": buf.String()} {
+		if strings.Contains(text, secret) || strings.Contains(text, "HF_TOKEN") {
+			t.Errorf("%s keeps the current run's log text", sink)
+		}
+	}
 }
