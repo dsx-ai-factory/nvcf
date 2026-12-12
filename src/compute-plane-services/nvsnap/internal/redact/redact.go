@@ -453,13 +453,22 @@ func allowURL(u string) string {
 // holds a "/" (slashedUserinfo) replaced; userinfoRE covers a password
 // without one. Each "//" not after a word character or a "/" starts a
 // URL, with a scheme or none (//user:pa/ss@host/p), even inside a span
-// that held no userinfo. Its span (userinfoSpan) runs to a space, a
-// quote, an angle bracket or an escaped line break; any other "\" is in
-// it, so a password holding a "/" and a "\" is found. Only the userinfo
-// is replaced: urlRE still ends a URL's query at a "\".
+// that held no userinfo. Its span runs to a space, a quote, an angle
+// bracket or an escaped line break (\n, \r: a key on the next line of
+// escaped text is not a password's); any other "\" is in it, so a
+// password holding a "/" and a "\" is found. Only the userinfo is
+// replaced: urlRE still ends a URL's query at a "\".
+//
+// It is one forward pass: each start's span end, last "@", and next ":",
+// "/", "?" or "#" and "@" are found by cursors that only move forward,
+// so a long run of "//" with no delimiter is not rescanned per "//".
 func slashedUserinfos(s string) string {
 	var b strings.Builder
 	last := 0
+	ends := cursor{s: s, find: spanEnd}
+	colons, slashes := byteCursor(s, ":"), byteCursor(s, "/")
+	queries, ats := byteCursor(s, "?#"), byteCursor(s, "@")
+	spanStop, spanAt := -1, -1
 	for i := 0; ; {
 		j := strings.Index(s[i:], "//")
 		if j < 0 {
@@ -470,11 +479,31 @@ func slashedUserinfos(s string) string {
 		if start-2 < last || (start > 2 && (s[start-3] == '/' || isWordByte(s[start-3]))) {
 			continue
 		}
-		if at := slashedUserinfo(userinfoSpan(s[start:])); at >= 0 {
-			b.WriteString(s[last:start])
-			b.WriteString(Mark)
-			last = start + at
+		if end := ends.at(start); end != spanStop {
+			spanStop, spanAt = end, strings.LastIndexByte(s[start:end], '@')
+			if spanAt >= 0 {
+				spanAt += start
+			}
 		}
+		at := spanAt
+		if at < start {
+			continue
+		}
+		colon, slash := colons.at(start), slashes.at(start)
+		if colon >= slash || slash >= at {
+			continue
+		}
+		if port := s[colon+1 : slash]; port != "" && strings.Trim(port, "0123456789") == "" {
+			continue
+		}
+		// What follows the last "@" could be a query value's rest, not a
+		// host (slashedUserinfo).
+		if q := queries.at(start); q < at && ats.at(start) < q {
+			at = spanStop
+		}
+		b.WriteString(s[last:start])
+		b.WriteString(Mark)
+		last = at
 	}
 	if last == 0 {
 		return s
@@ -483,21 +512,47 @@ func slashedUserinfos(s string) string {
 	return b.String()
 }
 
-// userinfoSpan is rest to its first space, quote, angle bracket or
-// escaped line break (\n, \r): a key on the next line of escaped text is
-// not a password's.
-func userinfoSpan(rest string) string {
-	for k := 0; k < len(rest); k++ {
-		switch c := rest[k]; c {
+// cursor finds, for a from that never decreases, the first index at or
+// after from that find reports (len(s) when none); a result still at or
+// after the next from is reused, so all its finds scan s once.
+type cursor struct {
+	s       string
+	find    func(s string, from int) int
+	from, r int
+	valid   bool
+}
+
+func (c *cursor) at(from int) int {
+	if !c.valid || from > c.r {
+		c.from, c.r, c.valid = from, c.find(c.s, from), true
+	}
+	return c.r
+}
+
+// byteCursor is a cursor to the next byte of set.
+func byteCursor(s, set string) cursor {
+	return cursor{s: s, find: func(s string, from int) int {
+		if k := strings.IndexAny(s[from:], set); k >= 0 {
+			return from + k
+		}
+		return len(s)
+	}}
+}
+
+// spanEnd is the end of the userinfo span from from: its first space,
+// quote, angle bracket, backquote or escaped line break (\n, \r).
+func spanEnd(s string, from int) int {
+	for k := from; k < len(s); k++ {
+		switch s[k] {
 		case ' ', '\t', '\n', '\f', '\r', '"', '\'', '<', '>', '`':
-			return rest[:k]
+			return k
 		case '\\':
-			if k+1 < len(rest) && (rest[k+1] == 'n' || rest[k+1] == 'r') {
-				return rest[:k]
+			if k+1 < len(s) && (s[k+1] == 'n' || s[k+1] == 'r') {
+				return k
 			}
 		}
 	}
-	return rest
+	return len(s)
 }
 
 // isWordByte is whether c is a regexp word character (\w).

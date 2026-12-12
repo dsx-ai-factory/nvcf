@@ -1610,22 +1610,71 @@ const gpushareFirstLogTries = 3
 // gpushareFailedStarts runs have failed and the pod is replaced, the
 // kubelet keeps only the last run's log; in a gang that run often fails
 // only because a peer restarted, and the first one says why.
+//
+// A read not done stays pending with the pod as that run left it
+// (firstRunRead): when the container fails again before the next
+// notification, the pod no longer shows a first failure, and that run is
+// read from the pod as it was, as the previous run (scanFailedRun). Once
+// the run's log is gone (a later restart), it is given up.
 func (c *criuAutoRestorer) logFirstFailedRun(ctx context.Context, pod *corev1.Pod) {
-	name, t, ok := firstFailedRun(pod)
-	if !ok || !c.a.gpushareEnabledFor(pod) {
+	if !c.a.gpushareEnabledFor(pod) {
 		return
+	}
+	pending := "gpushare-first-tries/" + string(pod.UID)
+	r, ok := c.attempted.Load(pending)
+	if !ok {
+		name, t, first := firstFailedRun(pod)
+		if !first {
+			return
+		}
+		r = &firstRunRead{pod: pod.DeepCopy(), container: name, term: t.DeepCopy()}
 	}
 	key := "gpushare-first/" + string(pod.UID)
 	if _, done := c.attempted.LoadOrStore(key, struct{}{}); done {
 		return
 	}
+	r, _ = c.attempted.LoadOrStore(pending, r)
+	run := r.(*firstRunRead)
+	t := run.term
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
 		"failure": fmt.Sprintf("%s, exit code %d, signal %d", t.Reason, t.ExitCode, t.Signal)})
-	tries, _ := c.attempted.LoadOrStore("gpushare-first-tries/"+string(pod.UID), new(atomic.Int32))
-	last := tries.(*atomic.Int32).Add(1) >= gpushareFirstLogTries
-	if !c.a.logFailedRunSignatures(ctx, pod, name, log, "gpushare: the first failed run's log under the library", last) {
-		c.attempted.Delete(key) // not read whole: the pod's next event reads it again
+	if run.gone(ctx, c.a) {
+		log.WithField("container", run.container).Info("gpushare: the first failed run's log is gone (the container restarted again); it is not read")
+		c.attempted.Delete(pending)
+		return
 	}
+	last := run.tries.Add(1) >= gpushareFirstLogTries
+	if !c.a.logFailedRunSignatures(ctx, run.pod, run.container, log, "gpushare: the first failed run's log under the library", last) {
+		c.attempted.Delete(key) // not read whole: the pod's next event reads it again
+		return
+	}
+	c.attempted.Delete(pending)
+}
+
+// firstRunRead is a first failed run whose log is still to be read: the
+// pod as that run left it, its GPU container and its termination, and the
+// reads so far.
+type firstRunRead struct {
+	pod       *corev1.Pod
+	container string
+	term      *corev1.ContainerStateTerminated
+	tries     atomic.Int32
+}
+
+// gone is whether the run's log can no longer be read: the kubelet keeps
+// the current run's and the previous run's, so the run is gone once the
+// container restarted past the previous run (once since, for a previous
+// run; twice, for a current one). An unknown live count is not gone.
+func (r *firstRunRead) gone(ctx context.Context, a *Agent) bool {
+	was, _ := containerRestartCount(r.pod, r.container)
+	now, ok := a.liveRestartCount(ctx, r.pod, r.container)
+	if !ok {
+		return false
+	}
+	if failedRunLog(r.pod, r.container) == runCurrent {
+		return now > was+1
+	}
+	return now > was
 }
 
 // firstFailedRun reports whether the failed run lastFailure chose is the
