@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -371,4 +372,61 @@ func TestPass17_RegistrationFailureSparesARankReplacedDuringIt(t *testing.T) {
 		t.Fatalf("replaced=%v ran=%v: want the registration write to fail before the restore", replaced, ran)
 	}
 	assertReplacementsSurvive(t, kc, dyn, false, "kimi-1")
+}
+
+// Finding 1, the same class on the exits between choosing the ranks and
+// the restore: the driver check, the shared-companions check and the
+// companion claim. The follower is replaced while each runs, and each
+// refuses: the restore's end deletes only the pods it chose.
+func TestPass17_ExitsBeforeTheRestoreSpareARankReplacedDuringThem(t *testing.T) {
+	for _, exit := range []string{"driver mismatch", "shared companions", "companion claimed"} {
+		t.Run(exit, func(t *testing.T) {
+			c, kc, leader, dyn := kubeGroupRestoreFixture(t)
+			uidDeleteKube(kc)
+			saved, savedShared, savedClaim, savedDriver := restoreInstance, restoreSharedReason, claimInstanceCompanions, groupDriverCheck
+			t.Cleanup(func() {
+				restoreInstance, restoreSharedReason, claimInstanceCompanions, groupDriverCheck = saved, savedShared, savedClaim, savedDriver
+			})
+			ran := false
+			restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+				ran = true
+				return &GroupRestoreResult{}, nil
+			}
+			replaced := false
+			replace := func() {
+				if !replaced {
+					replaced = true
+					replaceInTracker(t, kc, dyn, false, "kimi-1")
+				}
+			}
+			switch exit {
+			case "driver mismatch":
+				groupDriverCheck = func(*criuAutoRestorer, context.Context, string, []*corev1.Pod) string {
+					replace()
+					return "rank kimi-0 is on node node-kimi-0, which runs driver 580; the capture was taken under 570"
+				}
+			case "shared companions":
+				calls := 0
+				restoreSharedReason = func(*criuAutoRestorer, context.Context, *corev1.Pod, string) (string, error) {
+					if calls++; calls == 1 {
+						return "", nil // before the ranks are chosen
+					}
+					replace()
+					return "the namespace runs several instances that share companions", nil
+				}
+			case "companion claimed":
+				claimInstanceCompanions = func(context.Context, kubernetes.Interface, []*corev1.Pod, *corev1.Pod) error {
+					replace()
+					return errCompanionClaimed{pod: "etcd-0", by: "another-leader"}
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			c.restoreGroup(ctx, leader, "k1", 2)
+			if !replaced || ran {
+				t.Fatalf("replaced=%v ran=%v: want the %s exit before the restore", replaced, ran, exit)
+			}
+			assertReplacementsSurvive(t, kc, dyn, false, "kimi-1")
+		})
+	}
 }

@@ -2429,6 +2429,37 @@ func (c *criuAutoRestorer) considerGroupRestore(ctx context.Context, pod *corev1
 	go c.restoreGroup(ctx, pod, key, size)
 }
 
+// restoreSharedReason is why leader's instance (group record key) may not
+// be restored because its namespace's instances share companions, "" when
+// it may; an error when that cannot be read yet. A variable so a test can
+// make it refuse at one call (the one after the ranks are chosen).
+var restoreSharedReason = func(c *criuAutoRestorer, ctx context.Context, leader *corev1.Pod, key string) (string, error) {
+	why, err := c.a.sharedCompanionsReason(ctx, leader, nil)
+	if err != nil || why != "" {
+		return why, err
+	}
+	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("cannot read the record: %w", err)
+	}
+	if kubeDiscoveryRank(leader) {
+		if why, err = c.a.kubeSharedCompanions(ctx, leader, nil, recordHasCompanions(cm.Data)); err != nil || why != "" {
+			return why, err
+		}
+	}
+	// A placeholder carries the group's annotations, not the cache rank
+	// stamps: the record says how many GPU ranks it has.
+	return c.a.replicasShareCompanions(ctx, leader, nil, recordGPURanks(cm.Data) == 1, recordHasCompanions(cm.Data), true)
+}
+
+// groupDriverCheck is groupDriverMismatch; a variable so a test can make
+// a rank's node run another driver.
+var groupDriverCheck = (*criuAutoRestorer).groupDriverMismatch
+
+// claimInstanceCompanions is claimCompanions; a variable so a test can
+// make another leader hold a companion.
+var claimInstanceCompanions = claimCompanions
+
 // mayRestoreShared reports whether leader's group restore may go on as
 // far as shared companions go (grove_replicas.go). When the namespace runs
 // several Grove instances, the restore ends as not run, so its ranks start
@@ -2438,32 +2469,11 @@ func (c *criuAutoRestorer) considerGroupRestore(ctx context.Context, pod *corev1
 // owned is the pods the restore has chosen (ownedUIDs), nil before it
 // chose any: its end deletes only those (failOwned).
 func (c *criuAutoRestorer) mayRestoreShared(ctx context.Context, leader *corev1.Pod, key string, owned map[types.UID]bool, log *logrus.Entry) bool {
-	why, err := c.a.sharedCompanionsReason(ctx, leader, nil)
+	why, err := restoreSharedReason(c, ctx, leader, key)
 	if err != nil {
 		log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")
 		c.attempted.Delete("restore/" + string(leader.UID))
 		return false
-	}
-	if why == "" {
-		cm, gerr := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
-		if gerr != nil {
-			log.WithError(gerr).Warn("CRIU group restore: cannot read the record; trying again on the leader's next event")
-			c.attempted.Delete("restore/" + string(leader.UID))
-			return false
-		}
-		if kubeDiscoveryRank(leader) {
-			why, err = c.a.kubeSharedCompanions(ctx, leader, nil, recordHasCompanions(cm.Data))
-		}
-		if err == nil && why == "" {
-			// A placeholder carries the group's annotations, not the cache
-			// rank stamps: the record says how many GPU ranks it has.
-			why, err = c.a.replicasShareCompanions(ctx, leader, nil, recordGPURanks(cm.Data) == 1, recordHasCompanions(cm.Data), true)
-		}
-		if err != nil {
-			log.WithError(err).Warn("CRIU group restore: trying again on the leader's next event")
-			c.attempted.Delete("restore/" + string(leader.UID))
-			return false
-		}
 	}
 	if why != "" {
 		c.failOwned(ctx, leader, key, false, owned, errors.New(why), log)
@@ -2608,7 +2618,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// every rank's node (driver_gate.go). Not run, and not held against the
 	// capture: the replacements are admitted under the drivers as they are
 	// now.
-	if why := c.groupDriverMismatch(ctx, key, ranks); why != "" {
+	if why := groupDriverCheck(c, ctx, key, ranks); why != "" {
 		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("%w: %s", errCheckpointUnavailable, why), log)
 		return
 	}
@@ -2637,7 +2647,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// another live leader ends this leader's restore as not run: its ranks
 	// start again, and the claimed companions are spared
 	// (groupPlaceholders).
-	if err := claimCompanions(ctx, a.kubeClient, ranks, leader); err != nil {
+	if err := claimInstanceCompanions(ctx, a.kubeClient, ranks, leader); err != nil {
 		var claimed errCompanionClaimed
 		if errors.As(err, &claimed) {
 			c.failRanks(ctx, leader, key, ranks, false, err, log)
