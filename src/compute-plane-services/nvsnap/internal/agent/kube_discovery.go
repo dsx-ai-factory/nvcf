@@ -1445,12 +1445,19 @@ func isPort(s string) bool {
 var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
 
 // regField is where a string stands in a registration: under a "transport"
-// object or not, its key, and its parent's key (an array's elements stand
-// where the array does).
+// object or not, below a KV hint's source control endpoints or not, its key
+// (an array's elements stand where the array does), and whether the string
+// is address-shaped (addressShaped).
 type regField struct {
-	transport   bool
-	key, parent string
+	transport, peer bool
+	key             string
+	addrShaped      bool
 }
+
+// hintEndpointsKey holds a KV hint's source control endpoints
+// (runtime_data.router_hint_source_control_endpoints): every field below
+// it is a peer field.
+const hintEndpointsKey = "router_hint_source_control_endpoints"
 
 // fieldRole is what a registration's field holds, by its key.
 type fieldRole int
@@ -1463,13 +1470,17 @@ const (
 	// rolePeer: where a peer connects, Dynamo's transports
 	// (transport.tcp, transport.config.endpoint), an SGLang prefill
 	// worker's bootstrap_host, a KV hint's source control endpoints
-	// (runtime_data.router_hint_source_control_endpoints). The pod's host
-	// moves there in every form, its bare hostname too.
+	// (runtime_data.router_hint_source_control_endpoints, at any depth).
+	// The pod's host moves there in every form, its bare hostname too. A
+	// peer field wins over a name key.
 	rolePeer
 	// roleName: a name the restored process answers to or a model's name
 	// (Dynamo's namespace, component, endpoint and topic, a model card's
-	// display and served names, slug and source path, a routing ID).
-	// Nothing in it moves or is judged.
+	// display and served names, slug and source path, a routing ID), and
+	// not address-shaped. Nothing in it moves or is judged. A name key's
+	// address-shaped value (a URL, an address, a host:port) is roleOther:
+	// a host-looking model name that names the pod is refused, never
+	// renamed.
 	roleName
 )
 
@@ -1484,14 +1495,35 @@ var nameKeys = map[string]bool{
 // role is the role of the field.
 func (f regField) role() fieldRole {
 	switch {
-	case f.transport && f.key == "kind":
+	case f.transport && f.key == "kind" && !f.addrShaped:
 		return roleName // Dynamo's transport discriminator (Zmq), never a host
-	case f.transport || f.key == "bootstrap_host" || f.parent == "router_hint_source_control_endpoints":
+	case f.transport || f.peer || f.key == "bootstrap_host" || f.key == hintEndpointsKey:
 		return rolePeer
-	case nameKeys[f.key]:
+	case nameKeys[f.key] && !f.addrShaped:
 		return roleName
 	}
 	return roleOther
+}
+
+// addressShaped reports whether s looks like an address: a URL (it holds
+// "://"), an IP address ([v6] too), or host:port with a numeric port.
+func addressShaped(s string) bool {
+	if strings.Contains(s, "://") {
+		return true
+	}
+	if _, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")); err == nil {
+		return true
+	}
+	h, p, err := net.SplitHostPort(s)
+	if err != nil || h == "" || p == "" {
+		return false
+	}
+	for _, c := range p {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // strictPeer: a peer connects to the field's host, and any host that is
@@ -1504,7 +1536,7 @@ func walkStrings(v any, at regField, f func(s string, at regField) string) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, e := range t {
-			t[k] = walkStrings(e, regField{transport: at.transport || k == "transport", key: k, parent: at.key}, f)
+			t[k] = walkStrings(e, regField{transport: at.transport || k == "transport", peer: at.peer || at.key == hintEndpointsKey, key: k}, f)
 		}
 		return t
 	case []any:
@@ -1513,6 +1545,7 @@ func walkStrings(v any, at regField, f func(s string, at regField) string) any {
 		}
 		return t
 	case string:
+		at.addrShaped = addressShaped(t)
 		return f(t, at)
 	case json.Number:
 		// As an unstructured object holds numbers.

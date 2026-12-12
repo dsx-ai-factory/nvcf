@@ -49,12 +49,22 @@ func TestPeerPositionsMoveEveryForm(t *testing.T) {
 }
 
 // A name (a model's display or served name, a Dynamo namespace,
-// component or endpoint, a routing ID) never moves and is never judged,
-// whatever it looks like: the restored process answers to it.
+// component or endpoint, a routing ID) that is not address-shaped never
+// moves and is never judged: the restored process answers to it. One that
+// is address-shaped and names the pod is refused, never renamed.
 func TestNameKeysNeverMove(t *testing.T) {
 	for _, k := range []string{"display_name", "name", "model", "model_name", "served_model_name", "slug", "source_path",
 		"namespace", "component", "endpoint", "topic", "stable_routing_id"} {
-		for _, v := range []string{"worker-0", "worker-0.workers", "worker-0:8080", "10.0.0.5:80/model", "10.0.0.5", "worker-0.workers.ns1.svc"} {
+		for _, v := range []string{"worker-0:8080", "10.0.0.5"} {
+			in, _ := json.Marshal(map[string]any{"data": map[string]any{k: v}})
+			if other := foreignHost(in, keyOld); other == "" {
+				t.Errorf("%s=%q: captured", k, v)
+			}
+			if _, err := movePod(in, keyOld, keyNew); err == nil {
+				t.Errorf("%s=%q: restored", k, v)
+			}
+		}
+		for _, v := range []string{"worker-0", "worker-0.workers", "10.0.0.5:80/model", "worker-0.workers.ns1.svc", "worker-0:latest", "org/worker-0:8080", "worker 0:8080"} {
 			in, _ := json.Marshal(map[string]any{"data": map[string]any{k: v}})
 			if other := foreignHost(in, keyOld); other != "" {
 				t.Errorf("%s=%q: capture refused %q", k, v, other)
@@ -167,5 +177,85 @@ func TestNestedPercentEncodingIsBounded(t *testing.T) {
 	}
 	if o == "" {
 		t.Errorf("deep nesting: accepted")
+	}
+}
+
+// A name key skips only values that are not address-shaped. One that holds
+// a URL, an address or a host:port is judged as any other field: a URL's
+// host moves, a foreign address is refused, and a value that is the pod's
+// address in another form is refused, never left stale.
+func TestAddressShapedNameKeysAreJudged(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`{"x":{"endpoint":"tcp://10.0.0.5:3000"}}`, `{"x":{"endpoint":"tcp://10.0.0.9:3000"}}`},
+		{`{"kv_events":{"endpoint":"tcp://10.0.0.5:5557"}}`, `{"kv_events":{"endpoint":"tcp://10.0.0.9:5557"}}`},
+		{`{"model":"http://10.0.0.5:8000/v1"}`, `{"model":"http://10.0.0.9:8000/v1"}`},
+		{`{"topic":"tcp://10.0.0.5:5557"}`, `{"topic":"tcp://10.0.0.9:5557"}`},
+		{`{"source_path":"http://10.0.0.5:9090/v1/metadata/x/config.json"}`, `{"source_path":"http://10.0.0.9:9090/v1/metadata/x/config.json"}`},
+		{`{"transport":{"kind":"tcp://10.0.0.5:1"}}`, `{"transport":{"kind":"tcp://10.0.0.9:1"}}`},
+		// Names that are not address-shaped still never move.
+		{`{"display_name":"worker-0","namespace":"worker-0","model":"llama:70b"}`, `{"display_name":"worker-0","model":"llama:70b","namespace":"worker-0"}`},
+	} {
+		if other := foreignHost(json.RawMessage(tc.in), keyOld); other != "" {
+			t.Errorf("%s: capture refused %q", tc.in, other)
+			continue
+		}
+		got, err := movePod(json.RawMessage(tc.in), keyOld, keyNew)
+		if err != nil {
+			t.Errorf("%s: restore refused: %v", tc.in, err)
+			continue
+		}
+		if b, _ := json.Marshal(got); string(b) != tc.want {
+			t.Errorf("%s: restored %s, want %s", tc.in, b, tc.want)
+		}
+	}
+	// Refused at capture: the pod's address in a form that is no URL, a
+	// foreign address, and a host-looking model name naming the pod
+	// (refused, cold start, rather than renamed).
+	for _, in := range []string{
+		`{"name":"10.0.0.5:3000"}`,
+		`{"namespace":"10.0.0.5"}`,
+		`{"endpoint":"tcp://10.0.0.6:3000"}`,
+		`{"display_name":"worker-0:8080"}`,
+	} {
+		if other := foreignHost(json.RawMessage(in), keyOld); other == "" {
+			t.Errorf("%s: captured", in)
+		}
+		if _, err := movePod(json.RawMessage(in), keyOld, keyNew); err == nil {
+			t.Errorf("%s: restored", in)
+		}
+	}
+}
+
+// Every field below a KV hint's source control endpoints is a peer field,
+// however deep, and a peer field wins over a name key: the pod's host
+// moves there in every form, its bare hostname too.
+func TestPeerFieldsWinOverNameKeys(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`{"runtime_data":{"router_hint_source_control_endpoints":{"0":{"endpoint":"tcp://10.0.0.5:1"}}}}`, `{"runtime_data":{"router_hint_source_control_endpoints":{"0":{"endpoint":"tcp://10.0.0.9:1"}}}}`},
+		{`{"runtime_data":{"router_hint_source_control_endpoints":{"0":{"endpoint":"worker-0"}}}}`, `{"runtime_data":{"router_hint_source_control_endpoints":{"0":{"endpoint":"worker-7"}}}}`},
+		{`{"runtime_data":{"router_hint_source_control_endpoints":["worker-0:1"]}}`, `{"runtime_data":{"router_hint_source_control_endpoints":["worker-7:1"]}}`},
+		{`{"transport":{"endpoint":"worker-0"}}`, `{"transport":{"endpoint":"worker-7"}}`},
+		{`{"model":{"bootstrap_host":"worker-0"}}`, `{"model":{"bootstrap_host":"worker-7"}}`},
+	} {
+		if other := foreignHost(json.RawMessage(tc.in), keyOld); other != "" {
+			t.Errorf("%s: capture refused %q", tc.in, other)
+			continue
+		}
+		got, err := movePod(json.RawMessage(tc.in), keyOld, keyNew)
+		if err != nil {
+			t.Errorf("%s: restore refused: %v", tc.in, err)
+			continue
+		}
+		if b, _ := json.Marshal(got); string(b) != tc.want {
+			t.Errorf("%s: restored %s, want %s", tc.in, b, tc.want)
+		}
+	}
+	// A peer key is never a name key too: were bootstrap_host or a
+	// transport's tcp in both sets, which wins would hang on the order of
+	// role's cases.
+	for _, k := range []string{"bootstrap_host", "tcp", "transport", "router_hint_source_control_endpoints"} {
+		if nameKeys[k] {
+			t.Errorf("%q is a peer key and a name key", k)
+		}
 	}
 }

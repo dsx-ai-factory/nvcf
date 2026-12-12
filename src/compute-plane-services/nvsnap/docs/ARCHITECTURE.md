@@ -379,13 +379,20 @@ is a group record: a ConfigMap naming every member's checkpoint
    The restore rewrites only what is the pod's host, by the field it
    stands in (`regField.role`) and the value's structure (`hostPosition`):
    - Where a peer connects (`transport.tcp`, `transport.config.endpoint`,
-     `bootstrap_host`, `runtime_data.router_hint_source_control_endpoints`),
-     the pod's host moves in every form: an address, `host:port`,
-     `host:port/path`, a URL, a qualified name, or its bare hostname.
+     `bootstrap_host`, and every field at any depth below
+     `runtime_data.router_hint_source_control_endpoints`), the pod's host
+     moves in every form: an address, `host:port`, `host:port/path`, a URL,
+     a qualified name, or its bare hostname. A peer field wins over a name
+     key (`transport.endpoint` is a peer field).
    - A name (`display_name`, `name`, `model`, `model_name`,
      `served_model_name`, `slug`, `source_path`, `namespace`, `component`,
-     `endpoint`, `topic`, `stable_routing_id`) never moves and is never
-     judged, whatever it looks like: the restored process answers to it.
+     `endpoint`, `topic`, `stable_routing_id`, and a transport's `kind`)
+     that is not address-shaped never moves and is never judged: the
+     restored process answers to it. An address-shaped value under a name
+     key (one holding `://`, an IP address, or `host:port` with a numeric
+     port; `addressShaped`) is judged as under any other key. So a
+     host-looking model name that names the pod (`worker-0:8080`) is
+     refused, and the function starts cold; it is never renamed.
    - Under any other key a URL's host moves (read by `endpointHost` and
      confirmed by `net/url`, as a model card file's `path`); a whole value
      that is the pod's address or name in any other form is refused

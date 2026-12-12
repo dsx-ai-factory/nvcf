@@ -756,11 +756,11 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	}
 }
 
-// A model name is a name, whatever it looks like: a URL there neither
-// moves nor stops the restore, its captured address included. A URL
-// naming another host (a model hub's) does not stop the restore either:
-// only a transport or a file path names where a peer connects.
-func TestMovePodAddressesURLShapedNames(t *testing.T) {
+// A URL under a model name's key is judged as a URL: its host moves when
+// it is the pod's address. A URL naming another host (a model hub's) does
+// not stop the restore: only a transport or a file path names where a
+// peer connects.
+func TestMovePodAddressesURLShapedNamesAreURLs(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 	card["display_name"] = "http://[fd00::5]/model"
@@ -770,8 +770,8 @@ func TestMovePodAddressesURLShapedNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(got)
-	if !strings.Contains(string(b), `"display_name":"http://[fd00::5]/model"`) {
-		t.Errorf("the model name moved: it is a name, whatever it looks like: %s", b)
+	if !strings.Contains(string(b), `"display_name":"http://[fd00::7]/model"`) {
+		t.Errorf("a URL under a name key is a URL: its host moves: %s", b)
 	}
 	if !strings.Contains(string(b), `"path":"http://10.0.1.5:9090/`) {
 		t.Errorf("the model card's file did not move: %s", b)
