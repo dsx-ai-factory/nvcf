@@ -355,7 +355,8 @@ Limits of the group checkpoint:
   `lease_expired` in `gpushare.c`); if the state lock is busy then, it
   retries about every 3 s until it is free (`lease_recover`). A `release`
   that refused before changing anything (busy state lock, not quiesced)
-  keeps the lease too. A `resume` or
+  keeps the lease too. A `quiesce` that refuses leaves launches as it
+  found them: held when `hold` held them. A `resume` or
   `open` that fails keeps the lease, so the tool's exit still reopens the
   gates. After `release`, the gates stay closed until `resume`. The lease
   needs `pidfd_open` (Linux 5.3): where that fails, the process logs "no
@@ -939,7 +940,9 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   UCX stays held and the remap reports it) or `resume`. A
   `ucp_worker_signal` while UCX work is held answers `UCS_OK` and is kept:
   it is sent to the worker live when UCX work runs again, however the
-  capture ended (an aborted quiesce included). A worker's event fd
+  capture ended (an aborted quiesce included). A worker of a context
+  made outside this library is not held: its signal is sent at once.
+  A worker's event fd
   keeps its number; an app waiting on it is woken. An epoll entry belongs
   to the file, not the number, so the library reads the entries on a
   worker's event fd from `/proc/self/fdinfo` of every epoll set (checked
@@ -987,7 +990,9 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   only UCX is in use (`ucx` verb). Each `remap` with an exchange replaces
   the peers' table: a peer an earlier restore mapped but this exchange
   leaves out stays dead. An exchange that cannot be read whole (a read
-  error) fails the remap before anything is revived. Processes restored as
+  error) or has a UCX row that does not parse fails the remap before
+  anything is revived, and leaves the table empty: no row of it rebinds
+  an endpoint the app makes later. Processes restored as
   clones are not in their sources' exchange: their peers outside it keep
   the sources.
   A packed rkey is kept up to 4 KiB to match a peer's map against (its
@@ -1014,7 +1019,8 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   leave half a UCX); every number is proven before anything is destroyed,
   where a failure does refuse. Dups the callbacks made after that are
   listed again (with their epoll entries) once the endpoints are closed,
-  and move with the event fd; when they cannot be listed, the release
+  from UCX's own number of the file (a callback may have put a file of
+  its own at the app's number), and move with the event fd; when they cannot be listed, the release
   fails with UCX half released (`... the process must be replaced`), never
   `ok`. An app thread outside UCX that replaces a
   number between the `kcmp` and the `dup2` is not excluded (no process

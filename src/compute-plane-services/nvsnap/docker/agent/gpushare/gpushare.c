@@ -1865,7 +1865,10 @@ static void do_quiesce(char *reply, size_t n)
     char fq[200];
     if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
         snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
-    if (reply[0]) gate_open();
+    if (reply[0]) {
+        if (holding) hold_launches();  /* as found: launches "hold" held stay held */
+        else gate_open();
+    }
     else {
         verify_log("quiesce");
         snprintf(reply, n, "ok quiesced");
@@ -2391,8 +2394,15 @@ static int read_fabmap(const char *path, char *reply, size_t n)
     int rerr = ferror(fp) ? errno : 0;  /* getline stops on a read error as at the end: not a whole exchange */
     free(line);
     fclose(fp);
-    if (rerr) { snprintf(reply, n, "err read %.200s: %s", path, strerror(rerr)); return -1; }
-    if (bad) { snprintf(reply, n, "err %.200s: a malformed UCX line", path); return -1; }
+    if (rerr || bad) {
+        /* Half an exchange is none: no row of it may rebind a peer later
+         * (an endpoint the app makes after a resume). */
+        n_fmap = 0;
+        nvsnap_ucx_rebind_begin();
+        if (rerr) snprintf(reply, n, "err read %.200s: %s", path, strerror(rerr));
+        else snprintf(reply, n, "err %.200s: a malformed UCX line", path);
+        return -1;
+    }
     /* Peers' UCX addresses and keys are in: endpoints to them work again.
      * One that cannot fails the remap, with UCX work still held. UCX work
      * runs again only once every remap step has succeeded (do_remap). */

@@ -101,6 +101,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from test_rdma_nccl import CUDA_INC, SHIM, SRC, STUB  # noqa: E402
 
+# Where the worker's thread waits at the gate: the futex system call
+# (/proc/<pid>/syscall), not the read of its next command.
+FUTEX = {"x86_64": 202, "aarch64": 98}.get(os.uname().machine)
+
+
+def blocked_in_futex(pid):
+    with open("/proc/%d/syscall" % pid) as f:
+        return f.read().split()[0] == str(FUTEX)
+
 UCP = r"""
 #include <cuda.h>
 #include <fcntl.h>
@@ -385,6 +394,7 @@ PLUGIN = r"""
 #include <stddef.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -406,6 +416,8 @@ static ucp_ep_h ep, ep2;
 static ucp_rkey_h rkey, rkey2;
 static void *held_req;
 static int efd = -1;
+static ucp_worker_h untracked_w;  /* '[' */
+static int untracked_efd = -1;
 static char buf[4096];
 static int dupfd = -1;  /* the app's dup of the worker's event fd */
 static ucp_worker_h extra[8];
@@ -474,7 +486,7 @@ static void map_from_cb(void *req, ucs_status_t st, void *data)
  * the endpoint, and (as a careless one might) map new memory. */
 static char app_req[256];
 static int cbx_runs, cbx_status = 1, cbx_close = 1, cbx_map = 1;
-static int cbx_recycle, recycle_w = -1, cbx_newdup;  /* 'J': the callback also puts a pipe of its own at the dup's number */
+static int cbx_recycle, recycle_w = -1, cbx_newdup, cbx_swap_efd;  /* 'J': the callback also puts a pipe of its own at the dup's number */
 static void close_on_cancel(void *req, ucs_status_t st, void *data)
 {
     (void)req; (void)data;
@@ -486,6 +498,11 @@ static void close_on_cancel(void *req, ucs_status_t st, void *data)
         epfd = epoll_create1(EPOLL_CLOEXEC);
         dupfd = dup(efd);
         epoll_ctl(epfd, EPOLL_CTL_ADD, dupfd, &ev);
+    }
+    if (cbx_swap_efd && !pipe(p)) {  /* the app's own number of the event fd becomes a pipe of its own */
+        close(efd);
+        if (dup2(p[0], efd) == efd) close(p[0]);
+        close(p[1]);
     }
     if (cbx_recycle && !pipe(p)) {
         close(dupfd);
@@ -748,6 +765,33 @@ int plugin(char c, char *out, size_t n)
         ssize_t k = readlink(path, l, sizeof(l) - 1);
         s = k > 0 && (l[k] = 0, !strncmp(l, "pipe:", 5)) ? 0 : 1;
     }
+    else if (c == '[') {                                            /* a worker of a context this library never saw */
+        void *u = dlopen("libucp-x.so", RTLD_NOW | RTLD_NOLOAD);   /* (straight to UCX: untracked) */
+        ucs_status_t (*in)(unsigned, unsigned, const ucp_params_t *, const ucp_config_t *, ucp_context_h *) =
+            (ucs_status_t (*)(unsigned, unsigned, const ucp_params_t *, const ucp_config_t *, ucp_context_h *))dlsym(u, "ucp_init_version");
+        ucs_status_t (*wc)(ucp_context_h, const ucp_worker_params_t *, ucp_worker_h *) =
+            (ucs_status_t (*)(ucp_context_h, const ucp_worker_params_t *, ucp_worker_h *))dlsym(u, "ucp_worker_create");
+        ucs_status_t (*ge)(ucp_worker_h, int *) = (ucs_status_t (*)(ucp_worker_h, int *))dlsym(u, "ucp_worker_get_efd");
+        int *se = (int *)dlsym(u, "stub_efd"), keep = *se;
+        ucp_params_t up = { .field_mask = UCP_PARAM_FIELD_FEATURES, .features = UCP_FEATURE_WAKEUP };
+        ucp_worker_params_t uwp = { .field_mask = 0 };
+        ucp_context_h uc;
+        char dev[256];
+        snprintf(dev, sizeof(dev), "%s", getenv("STUB_IBDEV"));
+        setenv("STUB_IBDEV", "/dev/null", 1);                      /* no RDMA file: a context quiesce lets be */
+        s = in(UCP_API_MAJOR, UCP_API_MINOR, &up, NULL, &uc);
+        setenv("STUB_IBDEV", dev, 1);
+        if (!s) s = wc(uc, &uwp, &untracked_w);
+        if (!s) s = ge(untracked_w, &untracked_efd);
+        *se = keep;
+    } else if (c == ']') {                                          /* signal it: is its event fd readable? */
+        uint64_t v;
+        s = ucp_worker_signal(untracked_w);
+        if (!s) s = read(untracked_efd, &v, sizeof(v)) == sizeof(v) ? 0 : 100;
+    }
+    else if (c == '}') s = link_up(&ep, &rkey);                  /* the first endpoint made again */
+    else if (c == ':') { uint64_t v; while (read(dupfd, &v, sizeof(v)) == sizeof(v)) {} }  /* drain the dup (nonblocking) */
+    else if (c == '{') cbx_swap_efd = 1;                          /* the cancel callback puts a pipe at the event fd's number */
     else if (c == '<') cbx_newdup = 1;                            /* the cancel callback makes a new dup (after the release listed them) */
     else if (c == '>') { struct epoll_event ev = { 0 }; s = 100 + epoll_wait(epfd, &ev, 1, 2000); }  /* wait only */
     else if (c == '~') {                                            /* signal; does the dup's set wake? */
@@ -1292,6 +1336,28 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do("~"), "0 live=1,1,0,1,0,0 uaf=0", "restore ok, but the app's dup does not wake")
 
+    def test_a_dup_stays_with_the_event_fd_when_a_callback_replaces_the_apps_number(self):
+        # Review of #4188: after a rebuild the app's number is a dup of
+        # UCX's; a cancel callback that puts a file of its own there made
+        # the re-list after the forced closes list dups of that file, and
+        # the app's watched dup was left on the old worker's file.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.cycle(rebind=False)
+        self.assertEqual(self.do("}"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("P"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("{"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        rep = self.ctl("release", timeout=10)
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertEqual(self.do("q"), "1 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("remap").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do(":"), "0 live=1,1,0,1,0,0 uaf=0")  # no wakeup left from before
+        self.assertEqual(self.do("~"), "0 live=1,1,0,1,0,0 uaf=0", "the app's watched dup does not wake")
+
     def test_a_signal_while_ucx_is_held_is_sent_when_it_runs_again(self):
         # Review of #4188: ucp_worker_signal while UCX work is held answered
         # UCS_OK and signalled nothing; a capture that then aborts ("resume"
@@ -1303,6 +1369,41 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("W"), "100 live=1,1,1,1,1,0 uaf=0")  # UCS_OK, no wakeup while held
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do(">"), "101 live=1,1,1,1,1,0 uaf=0", "the signal answered UCS_OK was lost")
+
+    def test_a_signal_to_a_worker_this_library_never_saw_is_sent_while_held(self):
+        # Review of #4188: a worker of a context made outside this library
+        # is not ours to hold, and a signal to it while UCX work is held
+        # answered UCS_OK and was kept nowhere: it is sent at once.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("["), "0 live=2,2,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.do("]"), "0 live=2,2,1,1,1,0 uaf=0", "a signal to an untracked worker was lost")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("]"), "0 live=2,2,1,1,1,0 uaf=0")
+
+    def test_a_failed_exchange_leaves_no_peer_to_revive(self):
+        # Review of #4188: a valid row followed by a malformed one (or a
+        # read error) failed the remap but left the valid row in the table;
+        # a later resume revived an endpoint from that half exchange.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+        self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+        with open(m) as f:
+            rows = f.read().splitlines()
+        with open(m, "w") as f:
+            ucx = [r for r in rows if r.startswith("ucxa:")][0]
+            f.write("\n".join(rows + [ucx.split()[0] + " not-hex"]) + "\n")
+        rep = self.ctl("remap " + m)
+        self.assertTrue(rep.startswith("err"), rep)
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        rep = self.do("O")  # an endpoint made again to the peer's old address
+        self.assertFalse(rep.startswith("0 "), "a row of a failed exchange rebound the address: " + rep)
 
     def test_ucx_runs_again_only_after_every_remap_step(self):
         # Review of #4188: read_fabmap let UCX work run before the GPU
@@ -1318,13 +1419,21 @@ class UcxRelease(unittest.TestCase):
         m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
         self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
         self.assertEqual(self.ctl("remap " + m), "err connect refused")
-        # A put waits at the gate (no reply) until "resume" lets UCX run.
+        # A put waits at the gate (no reply) until "resume" lets UCX run:
+        # the worker's thread is seen waiting on the gate (a futex), not
+        # back reading its next command.
+        if FUTEX is None:
+            self.skipTest("no futex syscall number for " + os.uname().machine)
         self.w.stdin.write("Q\n")
         self.w.stdin.flush()
         box = []
         th = threading.Thread(target=lambda: box.append(self.w.stdout.readline()), daemon=True)
         th.start()
-        th.join(1.0)
+        deadline = time.monotonic() + 10
+        while not blocked_in_futex(self.w.pid) and th.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(th.is_alive() and blocked_in_futex(self.w.pid), "UCX ran after a failed remap: %r" % box)
+        th.join(0.5)
         self.assertTrue(th.is_alive(), "UCX ran after a failed remap: %r" % box)
         self.assertTrue(self.ctl("resume").startswith("ok"))
         th.join(30)
@@ -1355,7 +1464,14 @@ class UcxRelease(unittest.TestCase):
         # quiesce and release answered as if there was nothing to do: a
         # second capture of the process passed over half a UCX.
         self.assert_poisoned_load("7", "live=1,1,0,0,0,0 uaf=0")
+        # Launches "hold" held stay held through the refusal (it reopened
+        # them): a device-list create waiting at the launch gate stays there.
+        self.assertEqual(self.ctl("hold"), "ok held")
+        self.assertEqual(self.do("$"), "0 live=1,1,0,0,0,0 uaf=0")
         self.assertIn("the process must be replaced", self.ctl("quiesce"))
+        time.sleep(0.5)
+        self.assertTrue(self.ctl("poll").startswith("ok idle"), "the refused quiesce let held launches run")
+        self.assertEqual(self.do("&"), "0 live=1,1,0,0,0,0 uaf=0")
         rep = self.ctl("release")  # refused (not quiesced), never "ok"
         self.assertTrue(rep.startswith("err"), rep)
 

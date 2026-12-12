@@ -1193,7 +1193,9 @@ static void ux_deliver_signals(void)
 /* While UCX work is held: keep the signal for w. 1 when kept with the
  * gate still closed (ux_open_gate sends it), 0 when the gate opened
  * meanwhile (the caller signals at once; a kept one then is one extra
- * wakeup, which the app tolerates as any spurious one). */
+ * wakeup, which the app tolerates as any spurious one); -1 for a worker
+ * this library did not make (a context made outside it): nothing here
+ * holds or releases it, so the caller signals it at once. */
 static int ux_keep_signal(void *worker)
 {
     pthread_mutex_lock(&ux_mu);
@@ -1201,13 +1203,19 @@ static int ux_keep_signal(void *worker)
     if (o) o->u.w.sig_pending = 1;
     int closed = __atomic_load_n(&ux_closed, __ATOMIC_SEQ_CST) || __atomic_load_n(&ux_released, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&ux_mu);
-    return !o || closed;
+    return o ? closed : -1;
 }
 
 API ucs_status_t ucp_worker_signal(ucp_worker_h worker)
 {
-    while (ux_enter(0) < 0)
-        if (ux_keep_signal(worker)) return UCS_OK;
+    int k;
+    while (ux_enter(0) < 0) {
+        if ((k = ux_keep_signal(worker)) > 0) return UCS_OK;
+        if (k < 0) {
+            struct ux_ucpl *ul = ULIB((struct ux_obj *)NULL);  /* the caller's UCX copy */
+            return ul ? ul->worker_signal(worker) : UCS_ERR_NO_ELEM;
+        }
+    }
     struct ux_obj *o = ux_look(worker, K_WORKER);
     struct ux_ucpl *l = ULIB(o);
     ucs_status_t s = l ? l->worker_signal(UREAL(o, worker)) : UCS_ERR_NO_ELEM;
@@ -2314,7 +2322,11 @@ int nvsnap_ucx_release(char *reply, size_t n)
         if (o->kind != K_WORKER || !o->real || o->u.w.efd < 0) continue;
         int kcmp = 0, *alias = NULL, n_alias = 0, n_epr = 0;
         struct ux_epreg *epr = NULL;
-        int r = ux_fd_aliases(o->u.w.efd, o->u.w.real_efd, &alias, &n_alias, &kcmp);
+        /* From UCX's own number (its worker is not destroyed yet), never
+         * the app's: a callback may have put a file of its own at the
+         * app's number, whose dups are not the worker's. The app's number
+         * is left out here and proven again with the dups below. */
+        int r = ux_fd_aliases(o->u.w.real_efd, o->u.w.efd, &alias, &n_alias, &kcmp);
         int *nums = r < 0 ? NULL : ux_efd_numbers(o->u.w.efd, alias, n_alias);
         if (r == 0) r = nums ? ux_epoll_entries_of(nums, 1 + n_alias, &epr, &n_epr, &kcmp) : (errno = ENOMEM, -1);
         free(nums);
