@@ -359,14 +359,10 @@ func TestSeedKeepsWhatItReplacedWhenTheUndoFails(t *testing.T) {
 	beforeSeedRename = func(string, string) error { return nil }
 	beforeSeedUndo = func(string, string) error { return nil }
 	seedCmd([]string{"--to", dst, "--label", "t"}) // an ordinary seed: its cleanup runs
-	kept := false
-	for _, p := range entries(dst) {
-		if b, err := os.ReadFile(filepath.Join(dst, p)); err == nil && string(b) == "old module" {
-			kept = true
-		}
-	}
-	if !kept {
-		t.Errorf("the replaced file is gone: %v", entries(dst))
+	// The later seed undid the promotion from its journal: the
+	// replaced file is back under its own name.
+	if b, err := os.ReadFile(filepath.Join(dst, "a.py")); err != nil || string(b) != "old module" {
+		t.Errorf("a.py: %q, %v; the replaced file is not back (%v)", b, err, entries(dst))
 	}
 }
 
