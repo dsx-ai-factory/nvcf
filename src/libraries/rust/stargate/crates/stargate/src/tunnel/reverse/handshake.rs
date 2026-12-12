@@ -127,6 +127,14 @@ pub(super) async fn handle_reverse_handshake(
         .await?;
         bail!("duplicate reverse tunnel connection for: {inference_server_id}");
     }
+    // Watch the installed connection before the ACK write, which can fail.
+    spawn_reverse_connection_cleanup(
+        task_tracker,
+        registration,
+        connection,
+        ReverseConnectionCleanupKind::Tunnel,
+        metrics,
+    );
     let ack = stargate_protocol::HandshakeAck {
         accepted: true,
         reason: String::new(),
@@ -137,14 +145,6 @@ pub(super) async fn handle_reverse_handshake(
     quinn_send.finish().context("finish ACK stream")?;
 
     info!(inference_server_id = %inference_server_id, "reverse tunnel connection established");
-    spawn_reverse_connection_cleanup(
-        task_tracker,
-        registration,
-        connection,
-        ReverseConnectionCleanupKind::Tunnel,
-        metrics,
-    );
-
     Ok(())
 }
 
