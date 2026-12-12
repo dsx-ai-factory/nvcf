@@ -468,17 +468,31 @@ func TestReplaceColliding_SupersededBetweenReadAndWrite(t *testing.T) {
 // A restore that another one of the instance superseded while it restored
 // does not take the instance back: the newer attempt's entry stays.
 func TestRestoreGroup_SupersededSuccessKeepsTheNewerAttempt(t *testing.T) {
-	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	c, kc, leader, dyn := kubeGroupRestoreFixture(t)
 	ctx := context.Background()
 	b := leader.DeepCopy()
 	b.Name, b.UID, b.ResourceVersion = "kimi-0b", "b-kimi-0", ""
+	before := groupData(t, kc)
 	saved := restoreInstance
 	t.Cleanup(func() { restoreInstance = saved })
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
-		if _, err := kc.CoreV1().Pods("fn").Create(ctx, b, metav1.CreateOptions{}); err != nil {
-			t.Error(err)
+		// The takeover production allows: the leader is being deleted,
+		// and the new leader's beginAttempt takes the instance over.
+		a, err := kc.CoreV1().Pods("fn").Get(ctx, leader.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
 		}
-		startAttempt(t, kc, b)
+		now := metav1.Now()
+		a.DeletionTimestamp = &now
+		if _, err := kc.CoreV1().Pods("fn").Update(ctx, a, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := kc.CoreV1().Pods("fn").Create(ctx, b, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := c.beginAttempt(ctx, "k1", b); err != nil || !ok {
+			t.Fatalf("beginAttempt = %v, %v: no takeover from a leader being deleted", ok, err)
+		}
 		return &GroupRestoreResult{}, nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -489,8 +503,11 @@ func TestRestoreGroup_SupersededSuccessKeepsTheNewerAttempt(t *testing.T) {
 	if driver != b.UID || ranks != nil {
 		t.Errorf("attempt driver=%s ranks=%v: the superseded restore took the instance back", driver, ranks)
 	}
-	if d[groupRestoredPodsKey] != "" || d[groupWatchedPodsKey] != "" {
+	if d[groupRestoredPodsKey] != before[groupRestoredPodsKey] || d[groupWatchedPodsKey] != before[groupWatchedPodsKey] {
 		t.Errorf("restoredPods=%q watchedPods=%q: a superseded restore published its result", d[groupRestoredPodsKey], d[groupWatchedPodsKey])
+	}
+	if l, err := dyn.Resource(dynamoWorkerMetadata).Namespace("fn").List(ctx, metav1.ListOptions{}); err != nil || len(l.Items) != 0 {
+		t.Errorf("registrations left (%v): a superseded restore published a route", err)
 	}
 	for _, n := range []string{"kimi-0", "kimi-1"} {
 		if p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil || p.Annotations[webhook.CRIURestoredAnnotation] != "" {
@@ -683,17 +700,38 @@ func newPublishFixture(t *testing.T, onCreate, onMark func(n int)) *publishFixtu
 	return f
 }
 
-// supersede starts another restore of f's instance, driven by a new
-// leader: f's own leader is no longer its driver.
-func (f *publishFixture) supersede(t *testing.T) *corev1.Pod {
+// supersede starts another restore of f's instance the way production
+// can: f's leader is being deleted, so a new leader's beginAttempt takes
+// the instance over. Pod writes go through the tracker, as this runs inside
+// the client's reactors. viaBeginAttempt takes the instance over through
+// beginAttempt itself; inside a reactor of the pods' client (whose lock it
+// holds) that would deadlock, and the entry beginAttempt writes is written
+// straight to the record instead (startAttempt).
+func (f *publishFixture) supersede(t *testing.T, viaBeginAttempt bool) *corev1.Pod {
 	t.Helper()
+	gvr := corev1.SchemeGroupVersion.WithResource("pods")
+	o, err := f.kc.Tracker().Get(gvr, "fn", f.leader.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := o.(*corev1.Pod).DeepCopy()
+	now := metav1.Now()
+	a.DeletionTimestamp = &now
+	if err := f.kc.Tracker().Update(gvr, a, "fn"); err != nil {
+		t.Fatal(err)
+	}
 	b := f.leader.DeepCopy()
 	b.Name, b.UID, b.ResourceVersion = "kimi-0b", "b-kimi-0", ""
-	// Through the tracker: this runs inside the client's reactors.
 	if err := f.kc.Tracker().Add(b); err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
-	startAttempt(t, f.kc, b)
+	if !viaBeginAttempt {
+		startAttempt(t, f.kc, b)
+		return b
+	}
+	if ok, err := f.c.beginAttempt(context.Background(), "k1", b); err != nil || !ok {
+		t.Fatalf("beginAttempt = %v, %v: the new leader did not take over from a leader being deleted", ok, err)
+	}
 	return b
 }
 
@@ -739,7 +777,7 @@ func TestRestoreGroup_SupersededDuringTheFirstRouteCreatePublishesNothingMore(t 
 	var b *corev1.Pod
 	f = newPublishFixture(t, func(n int) {
 		if n == 1 {
-			b = f.supersede(t)
+			b = f.supersede(t, true)
 		}
 	}, nil)
 	f.run(t)
@@ -772,7 +810,7 @@ func TestRestoreGroup_SupersededDuringTheLastRouteCreateMarksNothing(t *testing.
 	var f *publishFixture
 	f = newPublishFixture(t, func(n int) {
 		if n == total {
-			f.supersede(t)
+			f.supersede(t, true)
 		}
 	}, nil)
 	f.run(t)
@@ -796,7 +834,7 @@ func TestRestoreGroup_SupersededDuringTheFirstMarkMarksNoFollower(t *testing.T) 
 	var f *publishFixture
 	f = newPublishFixture(t, nil, func(n int) {
 		if n == 1 {
-			f.supersede(t)
+			f.supersede(t, false)
 		}
 	})
 	f.run(t)
