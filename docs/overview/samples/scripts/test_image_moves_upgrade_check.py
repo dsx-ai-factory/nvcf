@@ -82,6 +82,87 @@ class ImageMoveChecks(unittest.TestCase):
         self.write_render("nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.2")
         self.assertEqual(self.run_script("compare", str(self.before), str(self.render)).returncode, 1)
 
+    def test_a_running_repository_the_render_does_not_pull_stops_the_check(self):
+        # b.example/foo:9 has no rendered counterpart while the render pulls
+        # foo from c.example as well: it may be moving there, so stop.
+        self.before.write_text("ns/a/c\ta.example/foo:1\nns/b/c\tb.example/foo:9\n")
+        self.write_render("a.example/foo:1", "c.example/foo:1")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("AMBIGUOUS foo", result.stdout)
+        self.assertIn("ns/a/c, ns/b/c", result.stdout)
+
+    def test_an_unrelated_workload_with_the_same_image_name_is_named(self):
+        # Another repository with the same image name stops the check with the
+        # workload named, rather than being compared or silently dropped.
+        self.before.write_text(
+            "nats-system/nats/c\tdocker.io/synadia/nats-server:2.14.6-alpine3.22\n"
+            "team-a/other/c\tregistry.example/other/nats-server:99.0.0\n")
+        self.write_render("docker.io/synadia/nats-server:2.14.6-alpine3.22")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("AMBIGUOUS nats-server", result.stdout)
+        self.assertIn("team-a/other/c", result.stdout)
+
+    def test_a_rendered_repository_the_cluster_does_not_run_stops_the_check(self):
+        # The render keeps nvcr.io/a/svc:1.2.0 but adds the mirror at 1.0.0.
+        # The running workload may be moving to the mirror, so stop.
+        self.write_before(("svc", "nvcr.io/a/svc:1.2.0"))
+        self.write_render("nvcr.io/a/svc:1.2.0", "mirror.example.com/a/svc:1.0.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertNotIn("No image moves to an older version", result.stdout)
+        self.assertIn("AMBIGUOUS svc", result.stdout)
+        self.assertIn("ns/svc/c", result.stdout)
+
+    def test_docker_hub_spellings_are_one_repository(self):
+        self.write_before(("alpine", "docker.io/alpine:3.20"),
+                          ("team", "registry.example/team/alpine:1.0"))
+        self.write_render("docker.io/library/alpine:3.21", "registry.example/team/alpine:1.1")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("(2 compared)", result.stdout)
+
+    def test_a_colliding_name_does_not_hide_a_backward_move(self):
+        # The newest tag across two repositories (b/api:99.0.0) must not mask
+        # a/api moving from 2.0.0 to 1.0.0.
+        self.write_before(("api", "registry.example/a/api:2.0.0"),
+                          ("other", "registry.example/b/api:99.0.0"))
+        self.write_render("registry.example/a/api:1.0.0", "registry.example/b/api:99.0.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("BACKWARD api: running 2.0.0, the render pulls 1.0.0 (running in ns/api/c)",
+                      result.stdout)
+
+    def test_names_that_cannot_be_paired_stop_the_check(self):
+        # Two running repositories and a rendered one matching neither: no
+        # safe pairing, so stop and name the workloads.
+        self.before.write_text(
+            "nvcf/api/c\tmirror.example/team/nvcf-service-oss:1.28.4\n"
+            "team-a/x/c\tregistry.example/x/nvcf-service-oss:99.0.0\n")
+        self.write_render("nvcr.io/nvidia/nvcf/nvcf-service-oss:1.28.6")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("AMBIGUOUS nvcf-service-oss", result.stdout)
+        self.assertIn("nvcf/api/c, team-a/x/c", result.stdout)
+
+    def test_empty_or_missing_inputs_stop_the_check(self):
+        self.before.write_text("")
+        self.write_render("nvcr.io/a/svc:1.0.0")
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("No image moves", result.stdout)
+
+        self.write_before(("svc", "nvcr.io/a/svc:1.0.0"))
+        (self.render / "all.yaml").unlink()
+        result = self.run_script("compare", str(self.before), str(self.render))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("No image moves", result.stdout)
+
+        result = self.run_script("compare", str(self.before), str(self.root / "missing"))
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("No image moves", result.stdout)
+
     def test_before_records_every_container_including_init(self):
         items = {"items": [deployment("nvcf", "api", "nvcr.io/x/api:1.0.0")]}
         items["items"][0]["spec"]["template"]["spec"]["initContainers"] = [

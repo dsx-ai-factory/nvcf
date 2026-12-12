@@ -37,6 +37,16 @@ export NAMESPACE=$(cat /var/run/secrets/kubernetes.io/serviceaccount/namespace)
 mkdir -p "$HOME/.ssh"
 env | grep -i -E '^NV|^LD_|^CUDA|^LIBRARY' > "$HOME/.ssh/environment"
 chmod 600 "$HOME/.ssh/environment"
+# Key-only SSH between the pods of one release. The chart mounts a private key
+# generated per release; every pod trusts its public key and uses it to log in.
+SSH_KEY_FILE="${SSH_KEY_FILE:-/etc/ssh-key/ssh-privatekey}"
+if [[ ! -s "$SSH_KEY_FILE" ]]; then
+    echo "Error: no SSH key at $SSH_KEY_FILE; the chart mounts one from its ssh-key Secret."
+    exit 1
+fi
+install -m 600 "$SSH_KEY_FILE" "$HOME/.ssh/id_ecdsa"
+ssh-keygen -y -f "$HOME/.ssh/id_ecdsa" > "$HOME/.ssh/authorized_keys"
+chmod 600 "$HOME/.ssh/authorized_keys"
 # Hard-code path environment variable
 sed -i '1iexport PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:$PATH' "$HOME/.bashrc"
 # Suppress the login message
