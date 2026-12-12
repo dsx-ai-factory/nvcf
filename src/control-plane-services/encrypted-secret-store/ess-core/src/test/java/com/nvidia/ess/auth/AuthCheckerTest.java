@@ -36,8 +36,11 @@ import com.nvidia.boot.exceptions.UpstreamException;
 import com.nvidia.ess.auth.jwt.JwtClaimValidator;
 import com.nvidia.ess.auth.jwt.JwtSignatureValidationService;
 import com.nvidia.ess.constants.AuthRoles;
+import com.nvidia.ess.constants.Constants;
 import com.nvidia.ess.controller.response.AuthorizationInfo;
 import com.nvidia.ess.facade.AuthorizationsFacade;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.text.ParseException;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
@@ -50,6 +53,7 @@ import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
+import org.mockito.Spy;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.aot.DisabledInAotMode;
@@ -61,6 +65,7 @@ import reactor.test.StepVerifier;
 import reactor.util.context.Context;
 
 @ContextConfiguration(classes = {AuthChecker.class, AuthProperties.class,
+        IssuerOriginPolicy.class,
         OperatorProperties.class,
         NotaryProperties.class})
 @ExtendWith(SpringExtension.class)
@@ -82,6 +87,17 @@ class AuthCheckerTest {
 
     @Mock
     private NotaryProperties notaryProperties;
+
+    @MockitoBean
+    private MeterRegistry meterRegistry;
+
+    private final AuthProperties originProperties = new AuthProperties();
+
+    private final SimpleMeterRegistry originMetrics = new SimpleMeterRegistry();
+
+    @Spy
+    private IssuerOriginPolicy issuerOriginPolicy =
+            new IssuerOriginPolicy(originProperties, originMetrics);
 
     @InjectMocks
     private AuthChecker authChecker;
@@ -793,6 +809,44 @@ class AuthCheckerTest {
         StepVerifier.create(authCheckerSpy.authenticateHelper(namespace, authHeader, isNotary, role))
                 .expectError(UpstreamException.class)
                 .verify();
+    }
+
+    @Test
+    void authenticateHelper_whenStoredIssuerOriginNotAllowed_shouldReturnNotAuthorized() {
+        String authHeader = "Bearer xx";
+        String clientID = "clientID";
+        String namespace = "ns";
+        originProperties.setAllowedIssuerOrigins(java.util.List.of("https://idp.example.com"));
+        AuthorizationInfo storedAuthInfo = AuthorizationInfo.builder()
+                .id(clientID)
+                .iss("https://old-idp.example.org")
+                .jwks("https://old-idp.example.org/.well-known/jwks.json")
+                .build();
+
+        SignedJWT mockedSignedJwt = mock(SignedJWT.class);
+        AuthChecker authCheckerSpy = Mockito.spy(authChecker);
+        ServerWebExchange mockExchange = mock(ServerWebExchange.class);
+
+        doReturn(Mono.just(mockedSignedJwt)).when(authCheckerSpy).getJwtWithoutSignatureValidation(authHeader);
+        doReturn(Mono.just(clientID)).when(authCheckerSpy).getClientID(mockedSignedJwt);
+        when(authorizationsFacade.getAuthorization(namespace, false, clientID))
+                .thenReturn(Mono.just(storedAuthInfo));
+
+        StepVerifier.create(authCheckerSpy.authenticateHelper(namespace, authHeader, false,
+                                AuthRoles.TENANT_SERVICE)
+                        .contextWrite(Context.of(ServerWebExchange.class, mockExchange)))
+                .expectErrorMatches(e -> e instanceof UnauthorizedException
+                        && e.getMessage().contains(Constants.MSG_ISSUER_ORIGIN_NOT_ALLOWED))
+                .verify();
+
+        Mockito.verify(authCheckerSpy, Mockito.never())
+                .validateJWT(Mockito.any(), Mockito.any(), Mockito.any());
+        org.assertj.core.api.Assertions.assertThat(originMetrics
+                        .get(IssuerOriginPolicy.BAD_ORIGIN_METRIC)
+                        .tag("iss_scheme", "https")
+                        .tag("iss_host", "old-idp.example.org:443")
+                        .counter().count())
+                .isEqualTo(1.0);
     }
 
     @Test

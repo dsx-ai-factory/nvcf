@@ -67,6 +67,8 @@ class JwkSetServiceTest {
 
     @BeforeEach
     void setup() {
+        when(webClientBuilder.clientConnector(any()))
+                .thenReturn(webClientBuilder);
         when(webClientBuilder.build())
                 .thenReturn(webClient);
         when(jwkCacheProperties.getMaxSize()).thenReturn(1000);
@@ -87,7 +89,8 @@ class JwkSetServiceTest {
         when(jwkCacheProperties.getExpireAfterWrite()).thenReturn(Duration.ofDays(1));
         when(jwkCacheProperties.getRefreshAfterWrite()).thenReturn(Duration.ofNanos(1));
 
-        JwkSetService jwkSetService = new JwkSetService(webClientBuilder, jwkCacheProperties, meterRegistry, telemetryComponents);
+        JwkSetService jwkSetService = new JwkSetService(webClientBuilder, jwkCacheProperties, meterRegistry, telemetryComponents,
+                new JwksUrlPolicy(false));
 
         var jwkSet1 = new JWKSet(new RSAKeyGenerator(2048)
                 .keyUse(KeyUse.SIGNATURE)
@@ -106,24 +109,24 @@ class JwkSetServiceTest {
                 .thenReturn(Mono.delay(Duration.ofMillis(100)).thenReturn(jwkSet2.toString()));
 
         // blocked: fetch jwkSet1 and return jwkSet1
-        StepVerifier.create(jwkSetService.getJwkSet("test"))
+        StepVerifier.create(jwkSetService.getJwkSet("https://idp.example/jwks"))
                 .expectNext(jwkSet1)
                 .verifyComplete();
 
         // not blocked: fetch jwkSet2 and return jwkSet1
         //  wait for the fetch of jwkSet2 to complete
-        StepVerifier.create(jwkSetService.getJwkSet("test")
+        StepVerifier.create(jwkSetService.getJwkSet("https://idp.example/jwks")
                         .delayElement(Duration.ofMillis(200)))
                 .expectNext(jwkSet1)
                 .verifyComplete();
 
         // not blocked: fetch jwkSet2 (again) and return jwkSet2
-        StepVerifier.create(jwkSetService.getJwkSet("test"))
+        StepVerifier.create(jwkSetService.getJwkSet("https://idp.example/jwks"))
                 .expectNext(jwkSet2)
                 .verifyComplete();
 
         verify(telemetryComponents, atLeast(3))
-                .setSpanAttribute(any(ContextView.class), eq(URL_FULL_KEY), eq("test"));
+                .setSpanAttribute(any(ContextView.class), eq(URL_FULL_KEY), eq("https://idp.example/jwks"));
     }
 
 
@@ -132,7 +135,8 @@ class JwkSetServiceTest {
         when(jwkCacheProperties.getExpireAfterWrite()).thenReturn(Duration.ofNanos(1));
         when(jwkCacheProperties.getRefreshAfterWrite()).thenReturn(Duration.ofNanos(1));
 
-        JwkSetService jwkSetService = new JwkSetService(webClientBuilder, jwkCacheProperties, meterRegistry, telemetryComponents);
+        JwkSetService jwkSetService = new JwkSetService(webClientBuilder, jwkCacheProperties, meterRegistry, telemetryComponents,
+                new JwksUrlPolicy(false));
 
         var jwkSet1 = new JWKSet(new RSAKeyGenerator(2048)
                 .keyUse(KeyUse.SIGNATURE)
@@ -151,18 +155,18 @@ class JwkSetServiceTest {
 
         // blocked: fetch jwkSet1 and return jwkSet1
         //  wait for scheduler to evict cache
-        StepVerifier.create(jwkSetService.getJwkSet("test")
+        StepVerifier.create(jwkSetService.getJwkSet("https://idp.example/jwks")
                         .delayElement(Duration.ofMillis(10)))
                 .expectNext(jwkSet1)
                 .verifyComplete();
 
         // evicted already
         // blocked: fetch jwkSet2 and return jwkSet2
-        StepVerifier.create(jwkSetService.getJwkSet("test"))
+        StepVerifier.create(jwkSetService.getJwkSet("https://idp.example/jwks"))
                 .expectNext(jwkSet2)
                 .verifyComplete();
 
         verify(telemetryComponents, atLeast(2))
-                .setSpanAttribute(any(ContextView.class), eq(URL_FULL_KEY), eq("test"));
+                .setSpanAttribute(any(ContextView.class), eq(URL_FULL_KEY), eq("https://idp.example/jwks"));
     }
 }
