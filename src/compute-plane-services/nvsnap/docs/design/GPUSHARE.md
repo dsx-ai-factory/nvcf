@@ -171,7 +171,10 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   its holder is alive, so no run clears it. A `suspend` of a group in
   which any pid has one is refused as `suspended`/`already-suspended`. A
   `resume` whose holder is gone fails as `unknown`/`holder` and keeps the
-  marker. Either way the agent replaces the pod.
+  marker. Either way the agent replaces the pod. A `resume` signals the
+  first pid's holder only, so every pid it names must carry a marker of
+  that holder (same holder pid and start time); otherwise it is refused
+  as `unknown`/`holder`.
 - The marker (`STATE_DIR/<pid>.holder`) records
   `<holder pid> <holder start time> <pid's start time>`, start times
   from `/proc/<pid>/stat`. Pid numbers are reused, and the state

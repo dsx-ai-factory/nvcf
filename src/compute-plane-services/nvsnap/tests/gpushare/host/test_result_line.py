@@ -174,6 +174,15 @@ class ResultLine(unittest.TestCase):
         self.addCleanup(p.kill)
         self.pid = p.pid
 
+    def good_rank(self):
+        """Another fake rank like setUp's (its log beside it)."""
+        p = subprocess.Popen([sys.executable, "-I", "-c", RANK, self.log + ".2"], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.stdout.readline().strip(), "ready")
+        return p.pid
+
     def other_rank(self, *argv):
         p = subprocess.Popen([sys.executable, "-I", "-c", RANK_NO_QUIESCE, *argv], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.stdout.close)
@@ -657,6 +666,27 @@ class ResultLine(unittest.TestCase):
         if os.path.exists(self.log):
             with open(self.log) as f:
                 self.assertEqual(f.read(), "", "the rank was asked something")
+
+    def test_resume_of_pids_of_two_holders_is_refused(self):
+        # CodeRabbit (#3985, DOSAV): only pids[0]'s holder is signalled, so
+        # a resume of pids two holders froze (or one never suspended)
+        # reported resumed while the other's stayed frozen.
+        tool, d = self.own_state_dir_tool()
+        other = self.good_rank()
+        for pid in (self.pid, other):
+            self.result(self.run_tool(tool, "suspend", str(pid)), "suspend", "ok", "suspended", "none")
+            self.addCleanup(self.run_tool, tool, "resume", str(pid))
+        p = self.run_tool(tool, "resume", str(self.pid), str(other))
+        self.result(p, "resume", "refused", "unknown", "holder")
+        self.assertIn("is not held by pid=%d's holder" % self.pid, p.stderr)
+        self.assertTrue(self.marker(d))
+        self.assertTrue(os.path.exists(os.path.join(d, "%d.holder" % other)))
+        # One suspended, one never: refused too.
+        third = self.other_rank("resumes")
+        p = self.run_tool(tool, "resume", str(self.pid), str(third))
+        self.result(p, "resume", "refused", "unknown", "holder")
+        self.result(self.run_tool(tool, "resume", str(other)), "resume", "ok", "resumed", "none")
+        self.result(self.run_tool(tool, "resume", str(self.pid)), "resume", "ok", "resumed", "none")
 
     def test_marker_names_the_holder_and_the_target_by_start_time(self):
         # Review of #3985 (N12, N13): written with a zero start time, the

@@ -2686,6 +2686,19 @@ static int resume(const int *pids, int n, unsigned timeout_s)
             return -1;
         }
     if (marker_get(pids[0], &h, &hs)) {
+        /* Only pids[0]'s holder is signalled: every pid must be one it
+         * holds (its marker, same holder pid and start time), or "resumed"
+         * would cover pids another holder, or none, still holds. */
+        for (int i = 1; i < n; i++) {
+            int hi;
+            unsigned long long hsi;
+            if (!marker_get(pids[i], &hi, &hsi) || hi != h || hsi != hs) {
+                fprintf(stderr, "pid=%d is not held by pid=%d's holder: not the group its holder froze\n", pids[i],
+                        pids[0]);
+                set_result("refused", "unknown", "holder");
+                return -1;
+            }
+        }
         if (hold_gate) printf("--hold-gate: not for an in-place resume; launches go through at once\n");
         if (clock_at >= 0) printf("--clock-at: not for an in-place resume; ignored\n");
         /* The stop failed after the suspend: the holder resumes and opens
