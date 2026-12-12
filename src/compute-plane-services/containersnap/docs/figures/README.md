@@ -40,7 +40,7 @@ requires.
 | Green | NVIDIA service | containersnapd; a green outline is a containersnap component |
 | Red | Third-party service | containerd, CRI-O, the image registry, discovery |
 | Orange | Data | Layers on disk, erofs images |
-| Purple | Resource | An erofs mount, the read-only store |
+| Purple | Resource | An erofs mount, injected layers |
 
 Sequences and decision flows are Mermaid in the documents themselves.
 

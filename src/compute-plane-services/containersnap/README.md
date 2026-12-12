@@ -9,8 +9,9 @@ mounts it, instead of downloading and unpacking the layer from the registry.
 - Works with images exactly as they were pushed, gzip included.
 - **containerd:** containersnapd injects layers into the running containerd
   through its API; install and revert do not restart or reconfigure it.
-- **CRI-O:** containersnapd keeps a read-only image store of erofs layers;
-  install and rollback do not restart CRI-O.
+- **CRI-O:** containersnapd injects layers into the running CRI-O's own
+  image store; install and rollback do not restart CRI-O or change
+  `storage.conf`.
 - Peers find each other through mesh gossip (no external service) or etcd.
 
 ![containersnap with containerd](docs/figures/containersnap-containerd.svg)

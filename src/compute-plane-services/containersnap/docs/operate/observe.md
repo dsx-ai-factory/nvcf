@@ -112,8 +112,8 @@ share is for a workload has not been established.
 
 | Metric | Meaning |
 |---|---|
-| `containersnap_crio_lookups_total{result="local\|peer\|miss\|error\|inactive"}` | One per pull the trigger saw. `miss` and `error`: every layer came from the registry. `inactive`: the running CRI-O has not loaded the store. |
-| `containersnap_crio_store_loaded` | 1 when the running CRI-O has loaded the store (checked every 30 s). |
+| `containersnap_crio_lookups_total{result="local\|peer\|miss\|error"}` | One per pull the trigger saw. `miss`: every layer came from the registry. `error`: the layers not injected came from the registry. |
+| `containersnap_crio_injected_layers` | Layers injected into CRI-O's store that are still there (checked every 30 s). |
 
 ## Logs
 

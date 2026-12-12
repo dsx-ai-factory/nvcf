@@ -16,7 +16,6 @@ request. Words are used as the [glossary](GLOSSARY.md) defines them.
   - [Pull trigger](#pull-trigger)
   - [Inject](#inject)
 - [3. CRI-O mode](#3-cri-o-mode)
-  - [When it takes effect](#when-it-takes-effect)
 - [4. erofs images](#4-erofs-images)
 - [5. Transfer](#5-transfer)
 - [6. Discovery](#6-discovery)
@@ -51,7 +50,7 @@ either runtime:
 | Runtime | How containersnapd plugs in | Install restarts the runtime |
 |---|---|---|
 | containerd | A containerd client: injects layers from peers as committed overlayfs snapshots, when a pull trigger listed first in the registry's `hosts.toml` is asked (§2) | No: takes effect at once |
-| CRI-O | A read-only containers/storage store plus a registry mirror used as a pull trigger (§3) | No: takes effect when CRI-O next starts |
+| CRI-O | Injects layers from peers into CRI-O's own containers/storage store, when a pull trigger listed as the registry's first mirror is asked (§3) | No: takes effect at once |
 
 ![containersnap with containerd](figures/containersnap-containerd.svg)
 
@@ -125,10 +124,9 @@ already on the node at install are left alone.
 
 ## 3. CRI-O mode
 
-CRI-O (through containers/image) looks every layer up by digest in all its
-containers/storage stores before downloading it, read-only stores included,
-and reuses a layer it finds. containersnapd keeps such a store, whose layers
-are erofs mounts, and fills it just before CRI-O needs it: CRI-O asks a
+CRI-O (through containers/image) looks every layer up by digest in its
+containers/storage store before downloading it, and reuses a layer it finds.
+containersnapd puts layers there just before CRI-O needs them: CRI-O asks a
 registry mirror on `127.0.0.1:19890`, listed first for each covered registry,
 for the manifest first, and containersnapd uses that request as the signal
 (`src/crio/`).
@@ -143,42 +141,61 @@ sequenceDiagram
     participant R as next mirror or registry
     C->>T: GET /v2/<registry>/<name>/manifests/<tag>
     alt erofs images on this node
-        T->>T: publish the image's layers in the read-only store
+        T->>T: inject the image's layers into CRI-O's store
     else a peer advertises the image
         T->>P: GET /imageinfo/<image key>.json
         T->>P: GET /erofs/<chain ID>.erofs, each missing layer
-        T->>T: check SHA-256, mount, publish
+        T->>T: check SHA-256, mount, inject
     else nobody has it, or anything fails
-        T->>T: publish nothing
+        T->>T: inject nothing
     end
     T-->>C: 404
     C->>R: manifest and config
-    C->>C: reuse every published layer, download the rest
+    C->>C: reuse every injected layer, download the rest
 ```
 
-Layers are published bottom up, as far as erofs images exist; the rest of
-the image comes from the registry as without containersnap. A pull waits at
-most `--crio-fetch-timeout-secs` (300 s) for peer downloads.
+To inject a layer, containersnapd (`src/crio/inject.rs`) takes
+containers/storage's write lock on `overlay-layers/layers.lock`, as any other
+writer (podman, for one) does, and:
 
-Every 30 s containersnapd builds an erofs image of each layer of the images
-pulled while it ran, once CRI-O has unpacked them, and advertises it under
-its chain ID, the same key and format as containerd mode (§2). Images already on
-the node at install are left alone. A published layer that no image or
-container uses is unpublished 10 minutes after the last pull that asked for
-it.
+1. mounts the layer's erofs image at `/run/containersnap/layers/<layer ID>`;
+2. creates the overlay driver's files for the layer, `overlay/<layer ID>/`
+   with `diff` a symlink to that mount, and its short link in `overlay/l/`;
+3. adds the layer's record to `overlay-layers/layers.json` (written to a
+   temporary file and renamed; CRI-O's own records are kept as they were);
+4. writes a new last-writer token to `layers.lock`, so CRI-O reloads
+   `layers.json` before its next use of the store.
 
-Which files install writes, and how rollback removes them without
-restarting CRI-O: [operate/crio.md](operate/crio.md).
+```text
+<graphroot>/overlay-layers/layers.json     + our records
+<graphroot>/overlay/<id>/diff -> /run/containersnap/layers/<id>   (erofs mount)
+<graphroot>/overlay/<id>/{link,lower|empty,work,merged}
+<graphroot>/overlay/l/<link> -> ../<id>/diff
+```
 
-### When it takes effect
+Layers are injected bottom up, as far as erofs images exist; the rest of the
+image comes from the registry as without containersnap. A pull waits at most
+`--crio-fetch-timeout-secs` (240 s) for peer downloads. `storage.conf` is not
+changed and CRI-O is not restarted, so install takes effect at once.
 
-CRI-O reads `additionalimagestores` only when it starts; its reload (SIGHUP)
-does not cover storage (CRI-O 1.34.0, `pkg/config/reload.go`). Installed in
-node bootstrap, before CRI-O's first start, containersnap is active from the
-start; installed on a running node, from CRI-O's next start. Until then
-containersnapd sees, through CRI-O's `GET /config`, that the store is not
-loaded, and the trigger answers 404 at once and publishes nothing
-(`containersnap_crio_lookups_total{result="inactive"}`).
+From then on the layers are CRI-O's: it deletes them with their images as
+usual, and containersnapd unmounts what CRI-O deleted (every 30 s). An
+injected layer nothing refers to (a pull failed after the trigger) is removed
+10 minutes after the last pull that asked for it. The mounts are under
+`/run`, so a reboot leaves each `diff` link dangling until containersnapd,
+ordered before CRI-O (`Type=notify`, `Before=crio.service`), mounts the
+layers again; a container on a layer whose erofs image is gone fails to start
+instead of starting on an empty layer. Rollback turns each injected layer
+into a plain directory with the same files, swapped in for the link
+(`renameat2(RENAME_EXCHANGE)`), so images and running containers stay.
+
+Every 30 s containersnapd also builds an erofs image of each layer of the
+images pulled while it ran, once CRI-O has unpacked them, and advertises it
+under its chain ID, the same key and format as containerd mode (§2). Images
+already on the node at install are left alone.
+
+Which files install writes, and how rollback works:
+[operate/crio.md](operate/crio.md).
 
 ## 4. erofs images
 
