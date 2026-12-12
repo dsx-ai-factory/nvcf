@@ -1,0 +1,145 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Kill the helper before every rename of a promotion (state captured with
+// cp -a, as the existing crash test does), restart with the capture
+// withdrawn, and require the destination identical to the original.
+func TestSeedKilledBeforeAnyRenameIsUndone(t *testing.T) {
+	defer func(f func(string, string) error) { beforeSeedRename = f }(beforeSeedRename)
+	files := map[string]string{"a.py": "new module", "kernels/k.so": "new kernel", "kernels/old.so": "new old", "z.bin": "new z", "n/new": "nn"}
+	for kill := 1; kill <= 9; kill++ {
+		tree, manifest, marker := seedContents(t, files)
+		dst := t.TempDir()
+		writeTree(t, dst, map[string]string{"a.py": "old module", "kernels/old.so": "old kernel", "own": "the engine's", "z.bin": "old z"})
+		_ = os.Chmod(filepath.Join(dst, "kernels"), 0o750)
+		was := snapshot(t, dst)
+		crash := filepath.Join(t.TempDir(), "crash")
+		n := 0
+		beforeSeedRename = func(string, string) error {
+			if n++; n == kill {
+				if out, err := exec.Command("cp", "-a", dst, crash).CombinedOutput(); err != nil {
+					t.Fatalf("snapshot: %v %s", err, out)
+				}
+			}
+			return nil
+		}
+		seed(t, tree, manifest, marker, dst)
+		beforeSeedRename = func(string, string) error { return nil }
+		if _, err := os.Stat(crash); err != nil {
+			continue // fewer renames than kill
+		}
+		_ = os.Remove(marker)
+		seed(t, tree, manifest, marker, crash)
+		sameSnapshot(t, snapshot(t, crash), was)
+	}
+}
+
+// An empty journal (a helper killed while writing it, as one written in
+// place could be left) means no step was made: steps start only after
+// the journal is synced. The next seed discards it and seeds.
+func TestSeedAfterAnIncompleteJournalSeeds(t *testing.T) {
+	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new module"})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"a.py": "old module"})
+	stage, err := makeSeedStaging(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree(t, stage, map[string]string{"a.py": "new module"}) // the staged copy
+	aside, err := makeSeedStaging(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Killed after OpenFile, before Write.
+	if err := os.WriteFile(filepath.Join(aside, seedJournalFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for restart := 0; restart < 2; restart++ {
+		seed(t, tree, manifest, marker, dst)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dst, "a.py")); string(b) != "new module" {
+		t.Errorf("a.py after two restarts: %q; want the seed made", b)
+	}
+	var left []string
+	for _, p := range entries(dst) {
+		if strings.HasPrefix(p, seedStagingPrefix) {
+			left = append(left, p)
+		}
+	}
+	if len(left) != 0 {
+		t.Errorf("staging kept forever: %v", left)
+	}
+}
+
+// Kill during the undo of a failed promotion, at every undo rename.
+func TestSeedKilledDuringTheUndoIsUndone(t *testing.T) {
+	defer func(f func(string, string) error) { beforeSeedRename = f }(beforeSeedRename)
+	defer func(f func(string, string) error) { beforeSeedUndo = f }(beforeSeedUndo)
+	files := map[string]string{"a.py": "new module", "kernels/k.so": "new kernel", "kernels/old.so": "new old", "z.bin": "new z", "n/new": "nn"}
+	for kill := 1; kill <= 8; kill++ {
+		tree, manifest, marker := seedContents(t, files)
+		dst := t.TempDir()
+		writeTree(t, dst, map[string]string{"a.py": "old module", "kernels/old.so": "old kernel", "own": "the engine's", "z.bin": "old z"})
+		_ = os.Chmod(filepath.Join(dst, "kernels"), 0o750)
+		was := snapshot(t, dst)
+		crash := filepath.Join(t.TempDir(), "crash")
+		n, m := 0, 0
+		beforeSeedRename = func(string, string) error {
+			if n++; n == 7 {
+				return os.ErrPermission
+			}
+			return nil
+		}
+		beforeSeedUndo = func(string, string) error {
+			if m++; m == kill {
+				if out, err := exec.Command("cp", "-a", dst, crash).CombinedOutput(); err != nil {
+					t.Fatalf("snapshot: %v %s", err, out)
+				}
+			}
+			return nil
+		}
+		seed(t, tree, manifest, marker, dst)
+		beforeSeedRename = func(string, string) error { return nil }
+		beforeSeedUndo = func(string, string) error { return nil }
+		sameSnapshot(t, snapshot(t, dst), was)
+		if _, err := os.Stat(crash); err != nil {
+			continue
+		}
+		_ = os.Remove(marker)
+		seed(t, tree, manifest, marker, crash)
+		sameSnapshot(t, snapshot(t, crash), was)
+	}
+}
+
+// A seed's staging, kept or left (owner file, journal, set-aside files),
+// is never listed in the index or moved into place by a promotion.
+func TestSeedStagingIsNeverListedOrPromoted(t *testing.T) {
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{
+		"a.py": "module",
+		seedStagingPrefix + "1/" + seedStagingOwner: seedStagingToken,
+		seedStagingPrefix + "1/" + seedJournalFile:  "{}",
+		seedStagingPrefix + "1/a.py":                "kept",
+	})
+	if got := listFiles(dst, ""); len(got) != 1 || got[0] != "a.py" {
+		t.Errorf("listed: %v", got)
+	}
+	stage := t.TempDir()
+	writeTree(t, stage, map[string]string{"b.py": "new", seedStagingPrefix + "2/" + seedJournalFile: "{}"})
+	var j seedJournal
+	if err := j.plan(dst, stage, filepath.Join(dst, "aside"), dst, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range j.Steps {
+		if strings.Contains(s.From+s.To, seedStagingPrefix+"2") {
+			t.Errorf("a step moves another seed's staging: %+v", s)
+		}
+	}
+}

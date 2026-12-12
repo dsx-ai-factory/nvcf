@@ -28,6 +28,7 @@ go_test(
         "modelcache_test.go",
         "pidfloor_test.go",
         "seed_crash_test.go",
+        "seed_kill_test.go",
         "seed_move_test.go",
         "seed_whole_test.go",
         "v1_netrc_repro_test.go",

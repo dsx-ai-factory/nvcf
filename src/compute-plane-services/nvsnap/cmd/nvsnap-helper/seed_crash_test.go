@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,5 +127,165 @@ func TestSeedJournalPathsStayInTheDestination(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(aside, seedJournalFile)); err != nil {
 		t.Errorf("the journal was removed: %v", err)
+	}
+}
+
+// plantJournal makes an owned aside directory under dst holding a
+// journal of steps.
+func plantJournal(t *testing.T, dst string, steps []seedStep) string {
+	t.Helper()
+	aside, err := makeSeedStaging(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSeedJournal(aside, seedJournal{Steps: steps}); err != nil {
+		t.Fatal(err)
+	}
+	return aside
+}
+
+// A destination whose name holds glob characters still has its
+// unfinished promotion found and undone.
+func TestSeedUndoesAPromotionInADestinationNamedLikeAPattern(t *testing.T) {
+	dst := filepath.Join(t.TempDir(), "cache[1]")
+	if err := os.Mkdir(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aside := plantJournal(t, dst, nil)
+	rel := filepath.Base(aside) + "/a.py"
+	writeTree(t, dst, map[string]string{rel: "old module"})
+	if err := writeSeedJournal2(aside, []seedStep{{From: "a.py", To: rel}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeSeedStaging(dst); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "a.py")); err != nil || string(b) != "old module" {
+		t.Errorf("a.py: %q, %v", b, err)
+	}
+	if left := entries(dst); len(left) != 1 {
+		t.Errorf("left: %v", left)
+	}
+}
+
+// writeSeedJournal2 replaces the journal in aside.
+func writeSeedJournal2(aside string, steps []seedStep) error {
+	if err := os.Remove(filepath.Join(aside, seedJournalFile)); err != nil {
+		return err
+	}
+	return writeSeedJournal(aside, seedJournal{Steps: steps})
+}
+
+// A staging directory whose owner file cannot be read stops the cleanup:
+// nothing is removed, and the seed is refused.
+func TestSeedStopsWhenAnOwnerFileCannotBeRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads any file")
+	}
+	dst := t.TempDir()
+	aside := plantJournal(t, dst, nil)
+	other, err := makeSeedStaging(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := filepath.Join(aside, seedStagingOwner)
+	if err := os.Chmod(owner, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(owner, 0o600) })
+	if err := removeSeedStaging(dst); err == nil {
+		t.Error("the cleanup went on past an owner file it could not read")
+	}
+	for _, d := range []string{aside, other} {
+		if _, err := os.Lstat(d); err != nil {
+			t.Errorf("%s was removed: %v", d, err)
+		}
+	}
+}
+
+// A journal that was never published (a crash before its rename leaves
+// only the temporary file) does not stop later seeds: no step was made.
+func TestSeedCleansAJournalThatWasNeverPublished(t *testing.T) {
+	dst := t.TempDir()
+	aside, err := makeSeedStaging(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aside, seedJournalFile+".tmp"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeSeedStaging(dst); err != nil {
+		t.Fatal(err)
+	}
+	if left := entries(dst); len(left) != 0 {
+		t.Errorf("left: %v", left)
+	}
+}
+
+// Undoing a journal never follows a link the destination holds out of
+// it: a step whose path runs through a symbolic link is refused, and
+// what the link points at is untouched.
+func TestSeedJournalUndoStaysUnderTheDestination(t *testing.T) {
+	dst := t.TempDir()
+	outside := t.TempDir()
+	writeTree(t, outside, map[string]string{"a.py": "outside"})
+	if err := os.Symlink(outside, filepath.Join(dst, "link")); err != nil {
+		t.Fatal(err)
+	}
+	aside := plantJournal(t, dst, []seedStep{{From: "a.py", To: "link/a.py"}})
+	if err := removeSeedStaging(dst); err == nil {
+		t.Error("an undo through a link out of the destination was made")
+	}
+	if b, err := os.ReadFile(filepath.Join(outside, "a.py")); err != nil || string(b) != "outside" {
+		t.Errorf("outside: %q, %v", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(aside, seedJournalFile)); err != nil {
+		t.Errorf("the journal was removed: %v", err)
+	}
+}
+
+// A promotion whose journal cannot be removed is not reported as seeded:
+// the next seed undoes it from the journal.
+func TestSeedWithAJournalItCannotRemoveIsNotReported(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes from any directory")
+	}
+	defer func(f func(string, string) error) { beforeSeedRename = f }(beforeSeedRename)
+	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new module"})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"a.py": "old module"})
+	var aside string
+	beforeSeedRename = func(_, to string) error {
+		if aside == "" {
+			// The first rename sets a.py aside, into the directory that
+			// holds the journal; from the second on, nothing can be
+			// removed from it.
+			aside = filepath.Dir(to)
+			t.Cleanup(func() { _ = os.Chmod(aside, 0o700) })
+			return nil
+		}
+		return os.Chmod(aside, 0o500)
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	seed(t, tree, manifest, marker, dst)
+	os.Stdout = stdout
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	// (The closing "seeded" count line is printed on refusals too:
+	// P3-2, a listed follow-up.)
+	if !strings.Contains(string(out), "is not seeded") {
+		t.Errorf("reported: %s", out)
+	}
+	_ = os.Chmod(aside, 0o700)
+	beforeSeedRename = func(string, string) error { return nil }
+	_ = os.Remove(marker)
+	seed(t, tree, manifest, marker, dst)
+	if b, err := os.ReadFile(filepath.Join(dst, "a.py")); err != nil || string(b) != "old module" {
+		t.Errorf("a.py after the next seed: %q, %v", b, err)
 	}
 }
