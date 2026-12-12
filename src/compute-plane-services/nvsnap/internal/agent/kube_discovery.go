@@ -1337,7 +1337,18 @@ func nameChar(c byte) bool {
 // is the whole run from a word boundary and starts with "::" (::abcd:1234
 // in a path); the unspecified address is none.
 func addressTokens(s string) []endpoint {
+	out, _ := scanAddresses(s)
+	return out
+}
+
+// scanCost is the work addressTokens did on a text: the bytes its pieces
+// walked and the pieces it parsed (TestAddressTokensLinear).
+type scanCost struct{ steps, parses int }
+
+// scanAddresses is addressTokens, with its cost.
+func scanAddresses(s string) ([]endpoint, scanCost) {
 	var out []endpoint
+	var cost scanCost
 	for i := 0; i < len(s); {
 		if !addrChar(s[i]) {
 			i++
@@ -1360,36 +1371,93 @@ func addressTokens(s string) []endpoint {
 		if end < len(s) && wordChar(s[end]) {
 			continue // part of a word; a dot and a word after it (a file name) is not
 		}
-		// Piece bounds: the run's ends and its single colons.
-		lefts, rights := []int{start}, []int{}
-		for k := start; k < end; k++ {
-			if s[k] == ':' {
-				lefts, rights = append(lefts, k+1), append(rights, k)
-			}
-		}
-		rights = append(rights, end) // in order
+		// A piece starts at the run's start or after a colon, and ends
+		// at a colon or the run's end.
 		afterWord := start > 0 && wordChar(s[start-1])
 		next := start // pieces before it are taken
-		for _, l := range lefts {
-			if l < next || (l == start && afterWord) {
+		for l := start; l < end; l++ {
+			if (l > start && s[l-1] != ':') || l < next || (l == start && afterWord) {
 				continue
 			}
-			best, ok := endpoint{}, false
-			for _, r := range rights[sort.SearchInts(rights, l+1):] {
-				if r-l > maxAddrText {
-					break // no longer piece is an address: the scan stays linear
-				}
-				if h, good := tokenAddr(l, s[l:r], l == start && !afterWord); good && (!ok || r > best.end) {
-					best, ok = h, true
-				}
-			}
-			if ok {
+			if best, ok := longestAddr(s, l, end, l == start && !afterWord, &cost); ok {
 				out = append(out, best)
 				next = best.end
 			}
 		}
 	}
-	return out
+	return out, cost
+}
+
+// longestAddr is the longest piece s[l:r] that is an address
+// (tokenAddr), r a colon of s[l:end] or end. It walks s from l once,
+// at most maxAddrText bytes, and stops where no longer piece can be an
+// address (addrShape): a run of colons costs a few steps per colon, and
+// only a piece shaped as an address is parsed.
+func longestAddr(s string, l, end int, boundary bool, cost *scanCost) (endpoint, bool) {
+	best, ok := endpoint{}, false
+	var sh addrShape
+	for k := l; ; k++ {
+		cost.steps++
+		if (k == end || s[k] == ':') && sh.whole() {
+			cost.parses++
+			if h, good := tokenAddr(l, s[l:k], boundary); good {
+				best, ok = h, true
+			}
+		}
+		if k == end || k-l >= maxAddrText || !sh.add(s[k]) {
+			return best, ok
+		}
+	}
+}
+
+// addrShape is the shape of a text read byte by byte: what every IPv4
+// or IPv6 address (netip.ParseAddr, no zone) has. add reports false once
+// no longer text can be an address for its groups, its "::" or a colon
+// after an IPv4 address; whole
+// whether the text may be one. longestAddr's maxAddrText bounds the rest.
+type addrShape struct {
+	colons, dots, doubles, group int
+	hex, dot                     bool
+	prev                         byte
+}
+
+func (a *addrShape) add(c byte) bool {
+	switch c {
+	case ':':
+		if a.dot {
+			return false // an IPv4 address ends an IPv6 one
+		}
+		if a.prev == ':' {
+			if a.doubles++; a.doubles > 1 {
+				return false // one "::" at most, no ":::"
+			}
+		}
+		a.colons++
+		a.group = 0
+	case '.':
+		a.dots++
+		a.dot, a.group = true, 0
+	default:
+		if a.group++; a.group > 4 {
+			return false // a group is 1-4 hex digits, an octet 1-3
+		}
+		a.hex = true
+	}
+	a.prev = c
+	return true
+}
+
+func (a *addrShape) whole() bool {
+	switch {
+	case !a.hex || (a.dots != 0 && a.dots != 3):
+		return false
+	case a.colons == 0:
+		return a.dots == 3 // IPv4
+	case a.doubles == 1:
+		return true
+	default: // eight groups, the last two an IPv4 address or not
+		return (a.dots == 0 && a.colons == 7) || (a.dots == 3 && a.colons == 6)
+	}
 }
 
 // hexLetters reports whether s is one or more of the letters a-f.
