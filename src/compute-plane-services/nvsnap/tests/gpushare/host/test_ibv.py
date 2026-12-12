@@ -184,6 +184,8 @@ void fake_modify_block(int on) { __atomic_store_n(&modify_block, on, __ATOMIC_SE
 int fake_modify_in(void) { return __atomic_load_n(&modify_in, __ATOMIC_SEQ_CST); }
 void fake_gid_fail(int n) { gid_fail = n; }             /* the next n ibv_query_gid calls fail */
 void fake_fail_init(int n) { fail_init = n; }           /* the next n moves to INIT fail */
+static int init_skip;
+void fake_fail_init_after(int k) { init_skip = k; fail_init = 1; }  /* the move to INIT after the next k fails */
 void fake_fail_destroy(int n) { fail_destroy = n; }     /* the next n queue pair destroys fail */
 void fake_fail_dereg(int n) { fail_dereg = n; }         /* the next n deregistrations fail */
 void fake_err_opcode(int on) { err_opcode = on; }       /* failed completions carry a receive's opcode */
@@ -191,6 +193,7 @@ void fake_next_lkey(uint32_t k) { next_lkey = k; }
 void fake_raise_qp_event(struct ibv_qp *q) { event_qp = (struct fqp *)q; }
 int fake_async_calls(void) { return async_calls; }
 int fake_live_pds(void) { return live_pds; }
+int fake_live_qps(void) { int k = 0; for (int i = 0; i < n_qps; i++) k += qps[i]->live; return k; }
 int fake_qp_state(struct ibv_qp *q) { return q->state; }
 int fake_qp_receives(struct ibv_qp *q) { return ((struct fqp *)q)->nr; }
 int fake_qp_sgid(struct ibv_qp *q) { return ((struct fqp *)q)->sgid; }
@@ -326,8 +329,11 @@ struct ibv_context *ibv_open_device(struct ibv_device *d)
 }
 /* As the kernel: what is left of the device's objects goes with it. The
  * context is not freed: a queue pair left over may still point at it. */
+static int fail_close;
+void fake_fail_close(int n) { fail_close = n; }  /* the next n closes fail (the device stays open) */
 int ibv_close_device(struct ibv_context *c)
 {
+    if (fail_close && fail_close--) return EIO;
     for (int i = 0; i < n_qps; i++) if (qps[i]->q.context == c) qps[i]->live = 0;
     for (int i = 0; i < n_mrs; i++) if (mrs[i]->m.context == c) mrs[i]->live = 0;
     close(c->cmd_fd); close(c->async_fd); open_ctxs--;
@@ -466,7 +472,10 @@ int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
         while (__atomic_load_n(&modify_block, __ATOMIC_SEQ_CST)) usleep(1000);
         __atomic_sub_fetch(&modify_in, 1, __ATOMIC_SEQ_CST);
     }
-    if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_INIT && fail_init) { fail_init--; return EINVAL; }
+    if ((mask & IBV_QP_STATE) && a->qp_state == IBV_QPS_INIT && fail_init) {
+        if (init_skip) init_skip--;
+        else { fail_init--; return EINVAL; }
+    }
     /* The state machine's order: RTR only from INIT, RTS only from RTR. */
     if ((mask & IBV_QP_STATE) && ((a->qp_state == IBV_QPS_RTR && q->q.state != IBV_QPS_INIT) ||
                                   (a->qp_state == IBV_QPS_RTS && q->q.state != IBV_QPS_RTR)))
@@ -739,13 +748,25 @@ int main(int argc, char **argv)
             void (*st)(int) = dlsym(fake, "fake_port_state");
             st(IBV_PORT_DOWN);
         }
-        if (round == 0 && (!strcmp(pod, "kept") || !strcmp(pod, "returned"))) {
+        if (round == 0 && !strcmp(pod, "namegidretry")) {
+            /* Review of #3935: by name, the first attempt opens fake0 and
+             * fails on fake1; then every GID and number changes (another
+             * epoch) before the retry, which must pick fake0's GIDs again. */
+            fail_open("fake1");
+            int r = (pass_gpus(h), restore(rep, sizeof(rep)));
+            printf("round=0 first: %d %s\n", r, rep);
+            move();
+        }
+        if (round == 0 && !strcmp(pod, "namegidcontrol")) move();  /* the same change, no failed attempt */
+        if (round == 0 && (!strcmp(pod, "kept") || !strcmp(pod, "returned") || !strcmp(pod, "keptmove"))) {
             nics("fake1", "nicC", 2);
             fail_open("nicC");
             int r = (pass_gpus(h), restore(rep, sizeof(rep)));
             printf("round=0 first: %d %s\n", r, rep);
-            /* "returned": before the retry fake0 is back and nicC gone. */
+            /* "returned": before the retry fake0 is back and nicC gone.
+             * "keptmove": every GID and number changes before the retry. */
             if (!strcmp(pod, "returned")) nics("fake0", "fake1", 2);
+            if (!strcmp(pod, "keptmove")) move();
         }
         if ((pass_gpus(h), restore(rep, sizeof(rep)))) { printf("restore: %s\n", rep); return 1; }
         printf("round=%d restored: %s\n", round, rep);
@@ -1307,7 +1328,13 @@ int main(int argc, char **argv)
          * or port 1 goes DOWN. zeroguid: the rename flow's first attempt,
          * then no device has a node GUID. oneguidretry: by position, both
          * NICs report one node GUID from the first attempt on, which
-         * opens both and is refused; the retry keeps both. */
+         * opens both and is refused, and so is the retry. nameoneguid: the
+         * same, by name. leftover: by name, the first attempt fails on the
+         * second queue pair's move to INIT. After a failed first attempt,
+         * left= and fake_left= count what it left open (none).
+         * closefail: the release cannot close fake0, which stays open; the
+         * rollback's first attempt fails on fake1, and must leave fake0 as
+         * it was (it did not open it). */
         const char *how = argc > 2 ? argv[2] : "";
         int nd;
         struct ibv_device **l = ibv_get_device_list(&nd);
@@ -1330,9 +1357,15 @@ int main(int argc, char **argv)
                 ibv_modify_qp(qx, &x, IBV_QP_STATE | IBV_QP_PORT))
                 return printf("setup\n"), 1;
         }
-        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        if (!strcmp(how, "closefail")) ((void (*)(int))dlsym(real_lib, "fake_fail_close"))(1);
+        if (nvsnap_ibv_suspend(rep, sizeof(rep)) && strcmp(how, "closefail")) return printf("suspend: %s\n", rep), 1;
         fake_move();
         int r1 = 0;
+        if (!strcmp(how, "closefail")) {
+            fopen_("fake1");
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+        }
         if (!strcmp(how, "rename") || !strcmp(how, "lid") || !strcmp(how, "zeroguid")) {
             nics("fake1", "nicC", 2);
             fopen_("nicC");
@@ -1353,6 +1386,29 @@ int main(int argc, char **argv)
             ((void (*)(int))dlsym(real_lib, "fake_one_guid"))(1);
             r1 = nvsnap_ibv_restore(rep, sizeof(rep));
             printf("first=%d\nfirst_reply: %s\n", r1, rep);
+        }
+        if (!strcmp(how, "nameoneguid")) {
+            ((void (*)(int))dlsym(real_lib, "fake_one_guid"))(1);
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+        }
+        if (!strcmp(how, "leftover")) {
+            ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(1);
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+        }
+        if (r1) {
+            /* What the failed attempt left: nothing, here or in the fake. */
+            int lc = 0, lp = 0, lq = 0, lk = 0, lm = 0;
+            for (int i = 0; i < n_ctxs; i++) lc += !!ctxs[i]->real;
+            for (int i = 0; i < n_pds; i++) lp += !!pds[i]->real;
+            for (int i = 0; i < n_qps; i++) lq += !!qps[i]->real;
+            for (int i = 0; i < n_cqs; i++) lk += !!cqs[i]->real;
+            for (int i = 0; i < n_mrs; i++) lm += !!mrs[i]->real;
+            printf("left=%d,%d,%d,%d,%d fake_left=%d,%d,%d\n", lc, lp, lq, lk, lm,
+                   ((int (*)(void))dlsym(real_lib, "fake_open_contexts"))(),
+                   ((int (*)(void))dlsym(real_lib, "fake_live_pds"))(),
+                   ((int (*)(void))dlsym(real_lib, "fake_live_qps"))());
         }
         if (!strcmp(how, "flap") || !strcmp(how, "oneguid") || !strcmp(how, "zeroopen")) nics("nicB", "nicA", 2);
         if (!strcmp(how, "zeroopen")) knob = dlsym(real_lib, "fake_zero_guid");
@@ -1389,7 +1445,10 @@ int main(int argc, char **argv)
          * release is refused before anything is closed (a UD queue pair);
          * the port count then changes. The tool's rollback "load" reopens
          * nothing, so it must not fail on checks of contexts it did not
-         * reopen. */
+         * reopen. argv[2] "oneguid": both NICs report one node GUID by then
+         * instead. The rollback also rebuilds nothing (rebuilt= counts the
+         * devices opened and protection domains allocated meanwhile). */
+        const char *how = argc > 2 ? argv[2] : "";
         int nd;
         struct ibv_device **l = ibv_get_device_list(&nd);
         fakes();
@@ -1409,10 +1468,12 @@ int main(int argc, char **argv)
                                        .cap = { .max_send_wr = 1, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1 } };
         if (!p2 || !q2 || !ibv_create_qp(p2, &ia)) return printf("setup2\n"), 1;
         int s2 = nvsnap_ibv_suspend(rep, sizeof(rep));
-        void (*count)(int) = dlsym(real_lib, "fake_port_count");
-        count(2);
+        if (!strcmp(how, "oneguid")) ((void (*)(int))dlsym(real_lib, "fake_one_guid"))(1);
+        else ((void (*)(int))dlsym(real_lib, "fake_port_count"))(2);
+        int (*opens)(void) = dlsym(real_lib, "fake_open_contexts"), (*pds_)(void) = dlsym(real_lib, "fake_live_pds");
+        int o0 = opens(), p0 = pds_();
         int r2 = nvsnap_ibv_restore(rep, sizeof(rep));
-        printf("suspend2=%d restore2=%d\nreply: %s\n", s2, r2, r2 ? rep : "");
+        printf("suspend2=%d restore2=%d rebuilt=%d,%d\nreply: %s\n", s2, r2, opens() - o0, pds_() - p0, r2 ? rep : "");
         return 0;
     }
     if (!strcmp(c, "onefewer")) {
@@ -2745,14 +2806,72 @@ class Ibv(unittest.TestCase):
         self.assertIn("restore: err RDMA device fake0 port 1 in place of fake0: not ACTIVE: cannot match it by position",
                       p.stdout)
 
-    def test_retry_after_the_devices_changed_fails(self):
-        # The first attempt opened fake0 on fake1 by position; fake0 is back
-        # for the retry. By name, fake1 would open on fake1 as well (two
-        # devices on one NIC); by the kept positions fake0 belongs on fake0.
+    def test_retry_after_the_devices_changed_matches_them_again(self):
+        # The first attempt opened fake0 on fake1 by position and failed: it
+        # closed what it opened. fake0 is back for the retry, which starts
+        # from the release and matches every device by name.
         p = self.app("returned")
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("restore: err RDMA device fake0 was opened on fake1 by an earlier attempt of this restore, and "
-                      "fake0 is at its position now: the devices changed between attempts", p.stdout)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device nicC is not here\n", p.stdout)
+        self.assertIn("round=0 restored: ok re-created 4 queue pair(s)\n", p.stdout)
+        done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
+        self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
+
+    # Review of #3935 (55bc6ab57): attempts are atomic. A failed one closes
+    # every device it opened and frees every object it created, so a retry
+    # runs the whole first-attempt path again (GIDs, ports, identity).
+
+    def test_retry_by_name_picks_the_gids_of_a_device_the_failed_attempt_opened_again(self):
+        p = self.app("namegidretry")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device fake1 is not here\n", p.stdout)
+        done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
+        self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
+
+    def test_same_change_without_a_failed_attempt(self):
+        # The control for the one above.
+        p = self.app("namegidcontrol")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
+        self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
+
+    def test_retry_by_position_picks_the_gids_of_a_device_the_failed_attempt_opened_again(self):
+        p = self.app("keptmove")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device nicC is not here\n", p.stdout)
+        self.assertIn("round=0 restored: ok re-created 4 queue pair(s); fake0 on fake1, fake1 on nicC\n", p.stdout)
+        done = [l for l in p.stdout.splitlines() if l.startswith("held=")]
+        self.assertEqual(done, ["held=1 wrote=1 recvd=1 bad=0 data=ok"] * 4, p.stdout + p.stderr)
+
+    def test_retry_by_name_still_refuses_two_rails_on_one(self):
+        out = self.probe("attempts", "nameoneguid")
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("first_reply: err RDMA devices fake0 and fake1 are both on ", self.probe_stdout)
+        self.assertIn("\nreply: err RDMA devices fake0 and fake1 are both on ", self.probe_stdout)
+
+    def test_failed_attempt_leaves_no_device_or_object_open(self):
+        # By name, the second queue pair fails its move to INIT: both
+        # devices were opened, and protection domains, registrations,
+        # queues and the first queue pair created. All are gone after.
+        out = self.probe("attempts", "leftover")
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertIn("first_reply: err queue pair ", self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0"), self.probe_stdout)
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+
+    def test_failed_attempt_leaves_a_device_it_did_not_open(self):
+        # The release could not close fake0: the rollback's failed attempt
+        # closes only fake1's side (nothing opened), never fake0.
+        out = self.probe("attempts", "closefail")
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("1,0,0,0,0", "1,0,0"), self.probe_stdout)
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+
+    def test_failed_open_by_position_leaves_no_device_open(self):
+        out = self.probe("attempts", "lid", FAKE_NIC_ROOT=self.nic_root())
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0"), self.probe_stdout)
 
     def test_restore_reply_counts_the_substitutions_it_cannot_list(self):
         # The long-named NICs sit where fake0 and fake1 did (switch X, PCI
@@ -2789,13 +2908,15 @@ class Ibv(unittest.TestCase):
     # CodeRabbit on #3935: one checked query per used port per attempt, on
     # the device the context holds.
 
-    def test_retry_refuses_a_kept_device_whose_name_now_names_another_nic(self):
+    def test_retry_after_a_rename_matches_by_position_from_the_start(self):
+        # The first attempt opened fake0 on fake1 (by position) and closed
+        # it again; the names swap. The retry holds nothing: it opens each
+        # device at its position (PCI order), whatever its name now.
         out = self.probe("attempts", "rename", FAKE_NIC_ROOT=self.nic_root())
         self.assertNotEqual(out["first"], "0", self.probe_stdout)
-        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
-        self.assertIn("reply: err RDMA device fake0 was opened on fake1 by an earlier attempt of this restore, and the "
-                      "device at its position (named fake1) is not the one it holds (node GUID): the devices changed "
-                      "between attempts", self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0"), self.probe_stdout)
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("\nreply: ok re-created 2 queue pair(s); fake0 on fake1, fake1 on nicC\n", self.probe_stdout)
 
     def test_retry_publishes_the_lid_a_kept_device_has_now(self):
         out = self.probe("attempts", "lid", FAKE_NIC_ROOT=self.nic_root())
@@ -2828,13 +2949,12 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["restore"], "0", self.probe_stdout)
         self.assertIn("reply: err fake0 port 1: not ACTIVE", self.probe_stdout)
 
-    def test_retry_refuses_a_kept_device_with_no_node_guid(self):
-        # A zero GUID held and a zero GUID listed are no identity.
+    def test_retry_by_position_on_devices_with_no_node_guid(self):
+        # Review of #3935 (P3): no device is kept across attempts, so a node
+        # GUID of 0 (some virtual functions) refuses nothing.
         out = self.probe("attempts", "zeroguid", FAKE_NIC_ROOT=self.nic_root())
         self.assertNotEqual(out["first"], "0", self.probe_stdout)
-        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
-        self.assertIn("reply: err RDMA device fake0 was opened on fake1 by an earlier attempt of this restore, and the "
-                      "device at its position (named fake1) is not the one it holds (node GUID)", self.probe_stdout)
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
 
     def test_retry_that_keeps_every_device_still_refuses_two_rails_on_one(self):
         out = self.probe("attempts", "oneguidretry", FAKE_NIC_ROOT=self.nic_root())
@@ -2842,11 +2962,12 @@ class Ibv(unittest.TestCase):
         self.assertNotEqual(out["restore"], "0", self.probe_stdout)
         self.assertIn("reply: err RDMA devices fake0 and fake1 are both on ", self.probe_stdout)
 
-    def test_device_with_no_node_guid_is_not_matched_by_position(self):
+    def test_device_with_no_node_guid_is_matched_by_position(self):
+        # Review of #3935 (P3): the first attempt by position on devices
+        # with a node GUID of 0 opens them (the cold fallback was refused).
         out = self.probe("attempts", "zeroopen", FAKE_NIC_ROOT=self.nic_root())
-        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
-        self.assertIn("reply: err RDMA device fake0 on nicB: its node GUID cannot be read: cannot match it by position",
-                      self.probe_stdout)
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("\nreply: ok re-created 2 queue pair(s); fake0 on nicB, fake1 on nicA\n", self.probe_stdout)
 
     def test_used_port_down_is_refused_by_name_too(self):
         out = self.probe("attempts", "down")
@@ -2869,7 +2990,15 @@ class Ibv(unittest.TestCase):
         # opened earlier (here: their port count changed since).
         out = self.probe("posrollback", FAKE_NIC_ROOT=self.nic_root())
         self.assertEqual(out["restore1"], "0", self.probe_stdout)
-        self.assertEqual((out["suspend2"], out["restore2"]), ("-1", "0"), self.probe_stdout)
+        self.assertEqual((out["suspend2"], out["restore2"], out["rebuilt"]), ("-1", "0", "0,0"), self.probe_stdout)
+
+    def test_rollback_load_compares_no_devices_it_did_not_reopen(self):
+        # Review of #3935 (55bc6ab57): the rollback load stays, and
+        # rebuilds nothing; the duplicate check runs only for an attempt
+        # that opened a device.
+        out = self.probe("posrollback", "oneguid", FAKE_NIC_ROOT=self.nic_root())
+        self.assertEqual(out["restore1"], "0", self.probe_stdout)
+        self.assertEqual((out["suspend2"], out["restore2"], out["rebuilt"]), ("-1", "0", "0,0"), self.probe_stdout)
 
     def test_positions_follow_pci_order_not_list_order(self):
         # Review of #3935 (P3): the replacement lists nicA (4a) before nicB.

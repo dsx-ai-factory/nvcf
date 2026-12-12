@@ -570,12 +570,14 @@ node's NICs (`rdma_vf_rail2` and `rail3` in place of `rail0` and `rail1`),
 each one opens on the device at the same position among the process's
 devices, in PCI address order, that it had at `release`; `load` replies,
 for example, `rdma_vf_rail0 on rdma_vf_rail2` (substitutions that do not
-fit the reply are counted: `..., and 3 more`). The mapping holds for the
-whole restore: once an attempt matches by position, every retry does
-until the next `release`, and a retry fails if a device an earlier
-attempt opened is no longer the one at its position (the devices changed
-between attempts). The rollback `load` of a release refused before it
-closed anything reopens nothing, and checks no device it did not reopen.
+fit the reply are counted: `..., and 3 more`). Restore attempts are
+atomic: an attempt that fails or refuses closes every device it opened and
+destroys every protection domain, registration, completion queue and queue
+pair it created before it replies (`undo_attempt`). A retry starts from
+what the `release` left and makes its own mapping, by name or by position,
+and runs every check below again. The rollback `load` of a release refused
+before it closed anything reopens nothing, and checks no device it did not
+reopen.
 A device opens by position only when every check below
 holds; otherwise the restore fails and the pod starts cold (`reopen_name`
 and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
@@ -611,19 +613,14 @@ and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
   refuses the capture. Address handles (`ibv_create_ah`, not wrapped)
   serve only UD queue pairs, which refuse the capture already.
 - Every restore attempt, a retry too, makes one `ibv_query_port` per port
-  a queue pair uses, on every context it holds, including one an earlier
-  attempt opened and kept. Everything it publishes for that port (ACTIVE,
-  the link layer, the LID) comes from that answer. This holds by name and
-  by position. A used port that fails the query
-  fails the restore; ports no queue pair uses are not queried.
-- A device an earlier attempt opened is checked again once a retry matches
-  by position. That includes one the earlier attempt opened by name. The
-  device the context holds must be the one at its position, compared by
-  node GUID rather than by name, because a rename between the attempts
-  could put another NIC under that name. No two captured devices may end
-  up on one device (one node GUID): their rails would share a NIC. When
-  matching by position, a device whose node GUID cannot be read (or is 0)
-  is refused.
+  a queue pair uses, on every device it opens. Everything it publishes for
+  that port (ACTIVE, the link layer, the LID) comes from that answer, and
+  the GIDs it uses are picked again. This holds by name and by position. A
+  used port that fails the query fails the restore; ports no queue pair
+  uses are not queried.
+- No two captured devices may end up on one device (one node GUID): their
+  rails would share a NIC. A device whose node GUID cannot be read (or is
+  0, as some virtual functions report) is not compared; it is not refused.
 
 Production shapes that now restore cold rather than on other NICs:
 
