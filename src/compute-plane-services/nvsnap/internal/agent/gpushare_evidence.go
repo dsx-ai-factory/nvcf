@@ -443,6 +443,16 @@ func (a *Agent) recordLogScan(ctx context.Context, pod *corev1.Pod, container st
 	before, known := containerRestartCount(pod, container)
 	run := failedRunLog(pod, container)
 	s := a.scanTenantLog(ctx, pod, container, run)
+	// A read cut short (a reset stream) or failed is read again, within
+	// ctx, up to gpushareFirstLogTries reads: the crash's line is often
+	// past the cut. Short of a whole read, the one with the most lines is
+	// kept, with its error.
+	for try := 1; try < gpushareFirstLogTries && !s.Err.Empty() && ctx.Err() == nil; try++ {
+		if again := a.scanTenantLog(ctx, pod, container, run); (again.Err.Empty() && again.Lines > 0) || again.Lines > s.Lines ||
+			(again.Lines == s.Lines && again.Err.Empty()) {
+			s = again
+		}
+	}
 	if run == runPrevious && s.Lines == 0 {
 		cur := a.scanTenantLog(ctx, pod, container, runCurrent)
 		switch {

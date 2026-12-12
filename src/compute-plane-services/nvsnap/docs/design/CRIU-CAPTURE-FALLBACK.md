@@ -184,7 +184,9 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
    run) and the failure signatures it shows, never a line of it. The current run is read when it has terminated with
    a failure, else the previous run, or the current one when the previous run's read gave no lines, and each scan's
    `run` says which: a `previous` scan of a container that did not fail, or a `current` scan of one running again, is not the
-   failure. A container that restarted during the read has its scan marked `unverified`. A read that fails leaves its
+   failure. A container that restarted during the read has its scan marked `unverified`. A read cut short (a reset
+   stream) or failed is read again, within the budget, up to 3 reads; short of a whole read, the one with the most
+   lines is kept. A read that fails leaves its
    `error`, an events read that fails leaves `eventsError`, and the record is written anyway. All the reads (events
    and logs, in parallel, and the agent's own log scan in step 2) share one 5 s budget, so a hung read delays the
    pod's replacement by 5 s at most. When the evidence is still too large, the oldest events go first, then the

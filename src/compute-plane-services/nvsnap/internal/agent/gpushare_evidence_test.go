@@ -1260,6 +1260,41 @@ func TestRecordLogScan_KeepsAPartlyReadPreviousRun(t *testing.T) {
 	}
 }
 
+// A previous run's log read that a stream reset cuts after the startup
+// banner is read again for the record: the OOM past the cut is kept, with
+// no error. One that every read cuts is read gpushareFirstLogTries times.
+func TestRecordLogScan_RereadsAReadCutShort(t *testing.T) {
+	for _, always := range []bool{false, true} {
+		a, cs := fallbackAgent(t)
+		pod := createdPod(t, cs, withLibrary(crashing(enginePod(0), 2, 137)))
+		prev := 0
+		a.kubeClient = plantedLogs{Interface: a.kubeClient, body: "current run: fine\n",
+			read: func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+				if !o.Previous {
+					return []byte("current run: fine\n"), nil
+				}
+				prev++
+				if prev == 1 || always {
+					return []byte("INFO starting engine\n"), nil
+				}
+				return []byte("INFO starting engine\n" + oomLine + "\n"), nil
+			},
+			failAfter: func(o *corev1.PodLogOptions) error {
+				if o.Previous && (prev == 1 || always) {
+					return errors.New("stream error: stream ID 3; INTERNAL_ERROR")
+				}
+				return nil
+			}}
+		s := a.recordLogScan(context.Background(), pod, "engine")
+		switch {
+		case !always && (prev != 2 || !s.Err.Empty() || !strings.HasPrefix(formatSignatures(s.Signatures), "cuda.oom")):
+			t.Errorf("%d previous reads, scan %+v; want the OOM from a second, whole read", prev, s)
+		case always && (prev != gpushareFirstLogTries || s.Err.Empty() || s.Pointer.Run != runPrevious):
+			t.Errorf("%d previous reads, scan %+v; want %d reads, the part read, and its error", prev, s, gpushareFirstLogTries)
+		}
+	}
+}
+
 // A container that restarts while its log is read may have had its run
 // replaced under the read: the scan says its run is unverified. One that
 // does not keeps its run plain.
