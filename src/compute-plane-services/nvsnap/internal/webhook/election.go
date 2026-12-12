@@ -74,6 +74,10 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 			return nil, nil
 		}
 		patches, err := m.tryL2CacheDir(ctx, pod, hash, manifest)
+		if errors.Is(err, errCachedirNotDecorated) {
+			log.WithError(err).Info("election: the pod refuses the cachedir restore; admitting unchanged")
+			return nil, nil
+		}
 		if err == nil && patches != nil {
 			log.Info("election: promoted capture exists; restoring")
 			return append(mp.stamp(hash, election.RoleRestore, cc), patches...), nil
@@ -116,12 +120,12 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 		patches := mp.stamp(hash, election.RoleFollower, cc)
 		patches = append(patches, mp.label(election.GatedLabel, "true")...)
 		restore, err := m.cacheDirRestorePatches(pod, pm.Volume, m.cacheEnvFor(m.CacheDir+"/cache", m.CacheDir+"/model"))
+		if errors.Is(err, errCachedirNotDecorated) || (err == nil && restore == nil) {
+			log.WithError(err).Info("election: follower refuses the cachedir restore (it carries the cache mount); admitting unchanged")
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
-		}
-		if restore == nil {
-			log.Info("election: follower already carries the cache mount; admitting unchanged")
-			return nil, nil
 		}
 		patches = append(patches, restore...)
 		patches = append(patches, gatePatch(pod))

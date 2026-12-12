@@ -15,6 +15,7 @@ package webhook
 
 import (
 	"path"
+	"slices"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
@@ -190,4 +191,20 @@ func hfDownloadArgs(id modelid.Identity) []string {
 // containerArgv is the command a container runs: its command and args.
 func containerArgv(c *corev1.Container) []string {
 	return append(append([]string{}, c.Command...), c.Args...)
+}
+
+// freeVolumeName returns base when pod declares no volume of that name and
+// it is not in also, else the first of base-2, base-3, … that is free: a
+// pod's own volume may carry a name the webhook uses, for a purpose of its
+// own, and two volumes of one name make the pod invalid.
+func freeVolumeName(pod *corev1.Pod, base string, also ...string) string {
+	taken := func(n string) bool { return podHasVolume(pod, n) || slices.Contains(also, n) }
+	if !taken(base) {
+		return base
+	}
+	for i := 2; ; i++ {
+		if n := base + "-" + strconv.Itoa(i); !taken(n) {
+			return n
+		}
+	}
 }

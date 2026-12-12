@@ -58,6 +58,7 @@ import (
 	_ "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/runtime/crio" // register CRI-O factory
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tenant"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
 // Config holds agent configuration
@@ -1059,7 +1060,14 @@ func (a *Agent) deleteCheckpointHandler(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "checkpoint kept: "+why, http.StatusConflict)
 		return
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	// A cachedir capture goes under its directory lock, its ready marker
+	// first (cachedir_fetch.go).
+	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		if _, err := a.retireCachedirCapture(id, nil); err != nil {
+			http.Error(w, fmt.Sprintf("failed to delete: %v", err), http.StatusInternalServerError)
+			return
+		}
+	} else if err := os.RemoveAll(dir); err != nil {
 		http.Error(w, fmt.Sprintf("failed to delete: %v", err), http.StatusInternalServerError)
 		return
 	}
@@ -1263,6 +1271,19 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
+	// A cachedir capture's listing names its generation: the fetch asks
+	// every file of that one (readCheckpointFileHandler). It is read
+	// before the manifest the serving rule comes from, so the check
+	// after the walk covers both.
+	cachedir := strings.HasPrefix(id, webhook.FallbackCapturePrefix)
+	var generation string
+	if cachedir {
+		var gerr error
+		if generation, gerr = cachedirGeneration(checkpointDir); gerr != nil {
+			http.Error(w, "checkpoint not found", http.StatusNotFound)
+			return
+		}
+	}
 	serves, ok := a.peerServes(w, r, id, true)
 	if !ok {
 		return
@@ -1303,14 +1324,27 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, fmt.Sprintf("walk: %v", err), http.StatusInternalServerError)
 		return
 	}
+	if cachedir {
+		afterCachedirListed(id)
+		// The listing is of one generation only if it is the same after
+		// the walk as before it.
+		if after, gerr := cachedirGeneration(checkpointDir); gerr != nil || after != generation {
+			http.Error(w, "the capture changed while it was listed", http.StatusConflict)
+			return
+		}
+	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+	out := map[string]interface{}{
 		"checkpoint_id": id,
 		"total_size":    totalSize,
 		"file_count":    len(files),
 		"files":         files,
-	})
+	}
+	if cachedir {
+		out["generation"] = generation
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 // peerCachedirRefusedSpan traces a peer request refused for a cachedir
@@ -1338,6 +1372,7 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return nil, false
 	}
+	afterCachedirServesRead(id)
 	return serves, true
 }
 
@@ -1402,6 +1437,18 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
+	// A file of a cachedir capture is served only of the generation the
+	// fetch asks for, checked before the manifest the serving rule
+	// comes from is read and after the file is opened
+	// (cachedirGeneration).
+	generation := ""
+	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		generation = r.URL.Query().Get(cachedirGenerationParam)
+		if g, gerr := cachedirGeneration(checkpointDir); generation == "" || gerr != nil || g != generation {
+			http.Error(w, "not the generation asked for", http.StatusConflict)
+			return
+		}
+	}
 	if serves, ok := a.peerServes(w, r, id, false); !ok {
 		return
 	} else if !serves(filepath.ToSlash(relPath), false) {
@@ -1442,6 +1489,18 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer func() { _ = f.Close() }()
+	if generation != "" {
+		afterCachedirFileOpened(id)
+		if g, gerr := cachedirGeneration(checkpointDir); gerr != nil || g != generation {
+			http.Error(w, "the capture changed while the file was opened", http.StatusConflict)
+			return
+		}
+		// What is served is what was opened.
+		if info, err = f.Stat(); err != nil {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return
+		}
+	}
 	// Content type based on extension. Most CRIU images are
 	// application/octet-stream; small textual files get text/plain so
 	// the UI viewer (CheckpointDetail.tsx isViewable() set) and any
