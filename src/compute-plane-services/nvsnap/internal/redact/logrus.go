@@ -101,14 +101,39 @@ func Value(v any) any {
 		return String(fmt.Sprint(v))
 	case k == reflect.Bool, k >= reflect.Int && k <= reflect.Complex128:
 		return v
-	case (k == reflect.Slice || k == reflect.Array) && scalarKind(reflect.TypeOf(v).Elem().Kind()),
-		k == reflect.Map && scalarKind(reflect.TypeOf(v).Key().Kind()) && scalarKind(reflect.TypeOf(v).Elem().Kind()):
+	case (k == reflect.Slice || k == reflect.Array) && scalarKind(reflect.TypeOf(v).Elem().Kind()):
 		return changed(v, fmt.Sprint(v))
+	case k == reflect.Map && scalarKind(reflect.TypeOf(v).Key().Kind()) && scalarKind(reflect.TypeOf(v).Elem().Kind()):
+		if out, hit := scalarMapOut(reflect.ValueOf(v)); hit {
+			return fmt.Sprint(out)
+		}
+		return v
 	}
 	if s, ok := v.(fmt.Stringer); ok && reflect.TypeOf(v).Kind() != reflect.Struct && reflect.TypeOf(v).Kind() != reflect.Pointer {
 		return String(s.String())
 	}
 	return fmt.Sprintf("[REDACTED: %T]", v)
+}
+
+// secretKeyRE is a map key that names a secret (secretKeys at its end).
+var secretKeyRE = regexp.MustCompile(`(?i)^[\w.-]*` + secretKeys + `$`)
+
+// scalarMapOut is scalar map m as a map of strings, each key and value
+// redacted, and the value of each key that names a secret replaced whole:
+// printed, a map's value has no quotes to end it, so a pattern would cut
+// it at its first space. hit: something was replaced.
+func scalarMapOut(m reflect.Value) (out map[string]string, hit bool) {
+	out = make(map[string]string, m.Len())
+	for it := m.MapRange(); it.Next(); {
+		k, v := fmt.Sprint(it.Key().Interface()), fmt.Sprint(it.Value().Interface())
+		rk, rv := String(k), String(v)
+		if secretKeyRE.MatchString(k) {
+			rv = Mark
+		}
+		hit = hit || rk != k || rv != v
+		out[rk] = rv
+	}
+	return out, hit
 }
 
 // scalarKind is whether a value of kind k prints as itself: a number, a

@@ -539,6 +539,38 @@ func TestFirstFailedRunLogRetriedAfterAFailedRead(t *testing.T) {
 	}
 }
 
+// A first failed run's log the kubelet answered empty (it does not have it
+// yet) is tried again on the pod's next event, like one it could not read.
+func TestFirstFailedRunLogRetriedAfterAnEmptyRead(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs, read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		reads++
+		if reads == 1 {
+			return nil, nil
+		}
+		return []byte(oomLine + "\n"), nil
+	}}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	c.considerFallback(ctx, pod)
+	if strings.Contains(buf.String(), "cuda.oom") {
+		t.Fatalf("logged signatures before the log had any:\n%s", buf.String())
+	}
+	c.considerFallback(ctx, pod)
+	c.considerFallback(ctx, pod)
+	if n := strings.Count(buf.String(), "cuda.oom"); n != 1 {
+		t.Errorf("the first failed run was logged %d times after an empty read, want 1:\n%s", n, buf.String())
+	}
+}
+
 // A blocked agent's 503 body stays a JSON verdict after redaction: its
 // fields are redacted before it is encoded, so the redactor finds no
 // block to run past the JSON's end.

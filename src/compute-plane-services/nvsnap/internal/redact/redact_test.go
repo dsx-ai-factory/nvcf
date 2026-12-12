@@ -476,3 +476,49 @@ func TestInstallFailsClosedOnCompositeFields(t *testing.T) {
 		}
 	}
 }
+
+// A scalar map's value under a key that names a secret is replaced whole,
+// spaces and delimiters included; other values stay.
+func TestValueSecretKeyedMap(t *testing.T) {
+	got := fmt.Sprint(Value(map[string]string{"password": fake("alpha ", "QzMapPw9 ,;&}"), "level": "info"}))
+	if n := fmt.Sprint(Value(map[string]int{"token": 7, "n": 1})); n != "map[n:1 token:[REDACTED]]" {
+		t.Errorf("Value(map[string]int) = %q, want the token replaced", n)
+	}
+	if v := Value(map[string]string{"level": "info"}); fmt.Sprintf("%T", v) != "map[string]string" {
+		t.Errorf("Value(a map without a secret) = %#v, want it as it was", v)
+	}
+	if strings.Contains(got, "QzMapPw9") || strings.Contains(got, "alpha") || !strings.Contains(got, "level:info") {
+		t.Errorf("Value(map) = %q, want the password replaced whole and level kept", got)
+	}
+}
+
+// A compound secret environment name's quoted or structured value is
+// replaced whole.
+func TestStringCompoundEnvValue(t *testing.T) {
+	for in, want := range map[string]string{
+		fake(`DB_PASSWORD_ENC="alpha `, `QzEnvPw9"`):        `DB_PASSWORD_ENC="[REDACTED]"`,
+		fake(`DB_PASSWORD_ENC='alpha `, `QzEnvPw9' next`):   `DB_PASSWORD_ENC='[REDACTED]' next`,
+		fake(`SECRET_KEY_BASE={"a": "alpha `, `QzEnvPw9"}`): `SECRET_KEY_BASE=[REDACTED]`,
+		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next"):           "DB_PASSWORD_ENC=[REDACTED] next",
+	} {
+		if got := String(in); got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// A URL whose password holds a "/" and a "?" or "#" loses all of it; a
+// numeric port and an "@" in the path or query stay as they were.
+func TestStringSlashedUserinfoWithQueryChars(t *testing.T) {
+	for in, want := range map[string]string{
+		fake("https://u:alpha/bravo?", "QzTail9@host.example/p"): "https://[REDACTED]@host.example/p",
+		fake("https://u:alpha/bravo#", "QzTail9@host.example/p"): "https://[REDACTED]@host.example/p",
+		"https://host.example:8443/a@b":                          "https://host.example:8443/a@b",
+		"https://registry.example/v2/@scope/pkg":                 "https://registry.example/v2/@scope/pkg",
+		"https://host.example/p?u=a@b":                           "https://host.example/p?[REDACTED]",
+	} {
+		if got := String(in); got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
