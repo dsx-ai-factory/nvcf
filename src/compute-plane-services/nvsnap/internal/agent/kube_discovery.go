@@ -17,13 +17,15 @@ package agent
 // another name, UID and IP. So a capture keeps each rank's registration
 // objects and the rank's address (registrationsOf); the restore writes
 // them again for the placeholder pod it restores into, named after it,
-// owned by it, with the captured address replaced by the placeholder's
-// where a peer connects (writeRegistrations, endpointHost): the host of
-// the endpoints' transports, and of the URLs of the model card's files on
-// the worker's system port, from which a frontend that has not loaded the
-// model yet fetches its tokenizer. Their paths keep the captured text. The worker's instance
-// IDs in the objects stay those it was captured with: the restored
-// process answers to them.
+// owned by it, with the captured address and names replaced by the
+// placeholder's where they are a host (writeRegistrations, movePod,
+// hostPosition): the endpoints' transports, the hosts of the URLs of the
+// model card's files on the worker's system port, from which a frontend
+// that has not loaded the model yet fetches its tokenizer, and a field
+// whose whole value is a host, such as an SGLang prefill worker's
+// bootstrap host. Paths, JSON keys and other text are the restored
+// process's own and keep the captured text. The worker's instance IDs in the objects stay those it
+// was captured with: the restored process answers to them.
 //
 // They are written only once the restore succeeded, whatever holds the
 // rank's readiness: a placeholder can look ready before its engine is
@@ -34,9 +36,11 @@ package agent
 // meanwhile: Dynamo writes it when it registers, which a restored process
 // has done already.
 //
-// Both ends fail closed. A rank whose registration cannot be read, or
-// whose transports or model card files name an address other than its
-// pod's, is not captured. A restore whose registrations cannot be written does not run:
+// Both ends fail closed. A rank whose registration cannot be read, names
+// an address other than its pod's (or a host other than its pod's where a
+// peer connects), or holds its address or qualified name in text that is
+// no host, is not captured; a restore that would leave a captured address
+// or name in place does not write it. A restore whose registrations cannot be written does not run:
 // its pods start cold, rather than run ready with no route to them.
 
 import (
@@ -48,6 +52,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"slices"
 	"sort"
@@ -132,8 +137,21 @@ type rankRegistrations struct {
 	PodIP string `json:"podIP"`
 	// PodIPs are every address of the pod, one per family (dual stack),
 	// that the registration may advertise.
-	PodIPs  []string             `json:"podIPs,omitempty"`
-	Objects []workerRegistration `json:"objects"`
+	PodIPs []string `json:"podIPs,omitempty"`
+	// The pod's names (podIdentity): a registration that names the pod
+	// by one of them names the restored pod by its own. Empty in a
+	// record from before they were kept: names are then neither moved
+	// nor judged by them.
+	Hostname  string               `json:"hostname,omitempty"`
+	Subdomain string               `json:"subdomain,omitempty"`
+	Namespace string               `json:"namespace,omitempty"`
+	Node      string               `json:"node,omitempty"`
+	Objects   []workerRegistration `json:"objects"`
+}
+
+// identity is the captured pod's podIdentity.
+func (r rankRegistrations) identity() podIdentity {
+	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node}
 }
 
 // registrationsOf reads the DynamoWorkerMetadata objects pod owns, to
@@ -152,6 +170,8 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 		return out, fmt.Errorf("list DynamoWorkerMetadata in %s: %w", pod.Namespace, err)
 	}
 	out.PodIP, out.PodIPs = ip, podIPsOf(pod)
+	id := podIdentityOf(pod)
+	out.Hostname, out.Subdomain, out.Namespace, out.Node = id.Hostname, id.Subdomain, id.Namespace, id.Node
 	for i := range list.Items {
 		o := &list.Items[i]
 		owner, controller := false, false
@@ -174,9 +194,9 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 		if err != nil {
 			return out, fmt.Errorf("DynamoWorkerMetadata %s: %w", o.GetName(), err)
 		}
-		if other := foreignAddress(raw, out.PodIPs); other != "" {
-			// An address the restore would not know to replace.
-			return out, fmt.Errorf("DynamoWorkerMetadata %s serves at %s, not at its pod's addresses %v", o.GetName(), other, out.PodIPs)
+		if other := foreignHost(raw, id); other != "" {
+			// A host the restore would not know to replace.
+			return out, fmt.Errorf("DynamoWorkerMetadata %s serves at %s, not at its pod's addresses %v or names", o.GetName(), other, out.PodIPs)
 		}
 		out.Objects = append(out.Objects, workerRegistration{Suffix: strings.TrimPrefix(o.GetName(), pod.Name), Controller: controller, Spec: raw})
 	}
@@ -255,7 +275,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		}
 		var rank []pendingRegistration
 		for _, o := range regs.Objects {
-			spec, err := movePodAddresses(o.Spec, append([]string{regs.PodIP}, regs.PodIPs...), podIPsOf(p))
+			spec, err := movePod(o.Spec, regs.identity(), podIdentityOf(p))
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
@@ -403,16 +423,30 @@ func podIPsOf(pod *corev1.Pod) []string {
 
 // movePodAddresses returns spec (JSON) with the captured pod's addresses
 // (old) replaced by the placeholder's address of the same family (new)
-// where a peer connects, and only there: the host of a URL, or the host
-// of a transport (endpointHost). A path, a query string or other text
-// keeps the captured text, even where it names the old address.
-// Addresses are compared parsed and unmapped, so every form matches; an
-// IPv4-mapped IPv6 host keeps its form. It fails when the result would
-// still name a host that is not the placeholder's address
-// (foreignAddress): one of a family the placeholder has no address of,
-// one the capture did not know to move, or a name. Such a registration is
-// not written: it would route to the captured pod's address.
+// where one is a host its field lets move (movePod, regField.role): in a
+// peer field (a transport, a bootstrap host) in any form, elsewhere a
+// URL's host. Nothing else in a string
+// moves: a URL's path, query or fragment, a transport's path, and any
+// other text keep the captured text, which the restored process still
+// serves and answers to. Addresses are compared parsed and unmapped, so
+// every form matches; an IPv4-mapped IPv6 address keeps its form. It
+// fails when the result would still name an address that is not the
+// placeholder's, or a captured host it could not move (judgeHosts): a
+// captured address of a family the placeholder has no address of, or one
+// outside a host. Such a registration is not written: it would route to
+// the captured pod.
 func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, error) {
+	return movePod(spec, podIdentity{IPs: old}, podIdentity{IPs: new})
+}
+
+// movePod is movePodAddresses for the pod's names too, by the field
+// each string stands in (regField.role): in a peer field the pod's host
+// moves in every form, its bare hostname too; in a name field (a Dynamo
+// namespace, a model's name) nothing moves; in any other field only a
+// URL's host moves. A URL path segment never moves. It fails when the
+// result would still name a host that is not the placeholder's, or the
+// pod in a form it does not move (judgeHosts).
+func movePod(spec json.RawMessage, oldID, newID podIdentity) (map[string]any, error) {
 	// Numbers decoded exactly: instance IDs are integers of up to 53 bits.
 	d := json.NewDecoder(bytes.NewReader(spec))
 	d.UseNumber()
@@ -420,45 +454,230 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 	if err := d.Decode(&v); err != nil {
 		return nil, fmt.Errorf("registration spec: %w", err)
 	}
-	var v4, v6 netip.Addr
-	for _, a := range parseAddrs(new) {
-		switch {
-		case a.Is4() && !v4.IsValid():
-			v4 = a
-		case a.Is6() && !v6.IsValid():
-			v6 = a
-		}
-	}
-	from := parseAddrs(old)
-	walkStrings(v, false, "", func(s string, transport, path bool) string {
-		if !transport && !path {
+	walkStrings(v, regField{}, func(s string, at regField) string {
+		role := at.role()
+		if role == roleName {
 			return s
 		}
-		h, ok := endpointHost(s, transport)
-		if !ok || h.kind != hostAddr || !slices.Contains(from, h.addr) {
+		hp := fieldHost(s, at, oldID)
+		if !hp.ok || hp.ambiguous || role == roleOther && !hp.url {
+			return s // no host to move; judgeHosts refuses what it must
+		}
+		to, ok := moveHost(s[hp.host.start:hp.host.end], hp.host, oldID, newID)
+		if !ok {
 			return s
 		}
-		to := v6
-		if h.addr.Is4() {
-			to = v4
-		}
-		if !to.IsValid() {
-			return s // left as it is: foreignAddress refuses it
-		}
-		text := to.String()
-		if h.mapped {
-			text = netip.AddrFrom16(to.As16()).String()
-		}
-		return s[:h.start] + text + s[h.end:]
+		return s[:hp.host.start] + to + s[hp.host.end:]
 	})
 	moved, err := json.Marshal(v)
 	if err != nil {
 		return nil, fmt.Errorf("registration spec: %w", err)
 	}
-	if other := foreignAddress(moved, new); other != "" {
-		return nil, fmt.Errorf("the registration would serve at %s, not at the placeholder's addresses %v", other, new)
+	if other := judgeHosts(moved, newID, oldID); other != "" {
+		return nil, fmt.Errorf("the registration would name %s, not the placeholder's addresses %v or names", other, newID.IPs)
 	}
 	return v, nil
+}
+
+// moveHost returns host, the text of h (a host hostPosition found), as
+// the placeholder's (to) when it is the captured pod's (from): one of its
+// addresses, as to's address of the same family in the same form; one of
+// its names (ownName), as to's matching name; a name whose first label
+// spells one of its addresses, with to's address. ok is false
+// when host is not the captured pod's, or to has no match for it (no
+// address of the family, no subdomain): judgeHosts then refuses what is
+// left.
+func moveHost(host string, h endpoint, from, to podIdentity) (string, bool) {
+	switch h.kind {
+	case hostAddr:
+		if !slices.Contains(parseAddrs(from.IPs), h.addr) {
+			return "", false
+		}
+		dst, ok := sameFamily(to, h.addr)
+		if !ok {
+			return "", false
+		}
+		if h.mapped {
+			return netip.AddrFrom16(dst.As16()).String(), true
+		}
+		return dst.String(), true
+	case hostName:
+		if n, ok := moveName(host, from, to); ok {
+			return n, true
+		}
+		// A name whose first label spells one of its addresses: a pod DNS
+		// name (a record without names), or a headless service's name of
+		// a pod without a hostname (10-0-0-5.<service>.<namespace>.svc...).
+		l := strings.Split(host, ".")
+		d := dashedTokens(l[0] + ".")
+		if len(l) < 2 || len(d) != 1 || d[0].start != 0 || d[0].end != len(l[0]) || !slices.Contains(parseAddrs(from.IPs), d[0].addr) {
+			return "", false
+		}
+		dst, ok := sameFamily(to, d[0].addr)
+		if !ok {
+			return "", false
+		}
+		l[0] = dashedAddr(dst)
+		return strings.Join(l, "."), true
+	}
+	return "", false
+}
+
+// sameFamily is id's first address of a's family.
+func sameFamily(id podIdentity, a netip.Addr) (netip.Addr, bool) {
+	for _, x := range parseAddrs(id.IPs) {
+		if x.Is4() == a.Is4() {
+			return x, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// dashedAddr is a as a pod DNS name's first label spells it.
+func dashedAddr(a netip.Addr) string {
+	return strings.NewReplacer(".", "-", ":", "-").Replace(a.String())
+}
+
+// hostPos is where a string names a host (hostPosition).
+type hostPos struct {
+	// ok: the string has a host, host.
+	ok   bool
+	host endpoint
+	// url: the host is a URL's.
+	url bool
+	// ambiguous: a URL whose host the two parsers (endpointHost,
+	// net/url) do not agree on, or that net/url rejects. Nothing in it
+	// moves; it is judged as free text, and refused where a peer
+	// connects or where its host names the pod.
+	ambiguous bool
+	// free is the text around the host (a URL's userinfo, and everything
+	// from the path on): judged, never moved. Without a host, the whole
+	// string is free text.
+	free [][2]int
+}
+
+// hostPosition finds the one place s names a host, by its structure: the
+// host of a URL (scheme://[userinfo@]host[:port][/path][?query][#frag]),
+// confirmed by net/url; in a transport, its head before any '/'
+// (endpointHost); elsewhere, a whole string that is an address
+// ([IPv6] too), a host:port, a host:port before a '/' path, or a DNS name
+// of more than one label. A single label alone is not read as a host
+// here; in a peer field fieldHost reads the pod's bare hostname too. Which
+// hosts move depends on the field (regField.role). A path (a URL's, or after a
+// host:port), its query and fragment are the server's: never moved, and
+// judged as free text, since a second endpoint may hide there.
+func hostPosition(s string, transport bool) hostPos {
+	if i := strings.Index(s, "://"); i > 0 && uriSchemeRe.MatchString(s[:i]) {
+		authEnd := len(s)
+		if j := strings.IndexAny(s[i+3:], "/?#"); j >= 0 {
+			authEnd = i + 3 + j
+		}
+		var free [][2]int
+		if at := strings.LastIndexByte(s[i+3:authEnd], '@'); at >= 0 {
+			free = append(free, [2]int{i + 3, i + 3 + at})
+		}
+		if authEnd < len(s) {
+			free = append(free, [2]int{authEnd, len(s)})
+		}
+		h, ok := endpointHost(s, false)
+		if !ok {
+			return hostPos{free: free} // an empty host: a file
+		}
+		u, err := url.Parse(s)
+		if err != nil || !strings.EqualFold(u.Hostname(), strings.TrimSuffix(strings.TrimPrefix(s[h.start:h.end], "["), "]")) {
+			return hostPos{ok: true, url: true, host: h, ambiguous: true, free: [][2]int{{0, len(s)}}}
+		}
+		return hostPos{ok: true, url: true, host: h, free: free}
+	}
+	whole := hostPos{free: [][2]int{{0, len(s)}}}
+	if transport {
+		if h, ok := endpointHost(s, true); ok {
+			return hostPos{ok: true, host: h, free: pathOf(s)}
+		}
+		return whole
+	}
+	lead, path := s, false
+	if j := strings.IndexByte(s, '/'); j >= 0 {
+		lead, path = s[:j], true
+	}
+	h, ok := hostIn(0, lead)
+	switch {
+	case !ok || h.kind == hostUnclear:
+	case path && !hasPort(lead):
+		// An address before a '/' with no port is no host (10.0.0.0/8).
+	default:
+		return hostPos{ok: true, host: h, free: pathOf(s)}
+	}
+	if !path && strings.Contains(s, ".") && dnsName(s) {
+		if _, err := netip.ParseAddr(s); err != nil {
+			return hostPos{ok: true, host: endpoint{start: 0, end: len(strings.TrimSuffix(s, ".")), kind: hostName}}
+		}
+	}
+	return whole
+}
+
+// fieldHost is hostPosition for s standing at at. A peer field is read as
+// a transport is (a leading host:port before any path); there, a host of
+// ids (podHostIn) without a port (worker-0, worker-0/abc/generate,
+// worker-0., 10-0-0-5.<ns>.pod...) is its host too.
+func fieldHost(s string, at regField, ids ...podIdentity) hostPos {
+	if at.role() != rolePeer {
+		return hostPosition(s, at.transport)
+	}
+	hp := hostPosition(s, true)
+	if hp.ok {
+		return hp
+	}
+	lead, _, _ := strings.Cut(s, "/")
+	for _, id := range ids {
+		if _, ok := podHostIn(lead, id); ok {
+			return hostPos{ok: true, host: endpoint{start: 0, end: len(lead), kind: hostName}, free: pathOf(s)}
+		}
+	}
+	return hp
+}
+
+// podHostIn returns the host of s, a whole value with no scheme, when it
+// is id's in any form: one of its addresses (bare, [IPv6], with a port or
+// a path), one of its names or its bare hostname, with or without a port,
+// a path or a trailing dot, or a name spelling one of its addresses.
+func podHostIn(s string, id podIdentity) (string, bool) {
+	lead, _, _ := strings.Cut(s, "/")
+	host := lead
+	if h, ok := hostIn(0, lead); ok && h.kind != hostUnclear {
+		host = lead[h.start:h.end]
+	}
+	host = strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), ".")
+	if host == "" {
+		return "", false
+	}
+	ips := parseAddrs(id.IPs)
+	if a, err := netip.ParseAddr(host); err == nil {
+		return host, slices.Contains(ips, a.Unmap())
+	}
+	if id.ownName(host) {
+		return host, true
+	}
+	first, _, _ := strings.Cut(host, ".")
+	if d := dashedTokens(first + "."); len(d) == 1 && d[0].start == 0 && d[0].end == len(first) && slices.Contains(ips, d[0].addr) {
+		return host, true
+	}
+	return "", false
+}
+
+// pathOf is the span of s from its first '/', a path after a host:port:
+// free text, judged and never moved.
+func pathOf(s string) [][2]int {
+	if j := strings.IndexByte(s, '/'); j >= 0 {
+		return [][2]int{{j, len(s)}}
+	}
+	return nil
+}
+
+// hasPort reports whether hp, a host and maybe its port, ends in a port.
+func hasPort(hp string) bool {
+	k := strings.LastIndexByte(hp, ':')
+	return k >= 0 && isPort(hp[k+1:]) && (!strings.Contains(hp[:k], ":") || strings.HasSuffix(hp[:k], "]"))
 }
 
 // parseAddrs returns the addresses of ips that parse, unmapped (an
@@ -473,32 +692,620 @@ func parseAddrs(ips []string) []netip.Addr {
 	return out
 }
 
-// foreignAddress returns the host, other than an address of ips, that
-// spec names where a peer connects (endpointHost): another address, a
-// name, or a host it cannot tell, such as an IPv6 address with its port
-// and no brackets. "" when there is none.
+// foreignAddress returns what spec names that the restore could not move
+// to another pod with addresses ips (judgeHosts): where a string names a
+// host (hostPosition), an address other than ips'; where a peer connects
+// (a transport, a model card file URL), any host that is not one of ips,
+// such as a name or an IPv6 address with its port and no brackets; and in
+// any other text (a path included), any address at all, which a restore does
+// not rewrite. A loopback address never reaches another pod: it passes.
+// "" when there is none.
 func foreignAddress(spec json.RawMessage, ips []string) string {
+	return foreignHost(spec, podIdentity{IPs: ips})
+}
+
+// foreignHost is foreignAddress for a pod with names (podIdentity): one of
+// its own names passes where it is a host, and its bare hostname in text;
+// its qualified names in text, and any other name that carries its
+// namespace or its node's name, are refused.
+func foreignHost(spec json.RawMessage, id podIdentity) string {
+	return judgeHosts(spec, id, id)
+}
+
+// judgeHosts returns what spec names that is not own's. Where a string
+// names a host (hostPosition): an address that is not own's (loopback
+// aside), a pod DNS name of such an address or of another namespace than
+// own's, a name of place's (its namespace, its node, its own names) that
+// is not own's, and, in a transport or a model card file URL, where a
+// peer connects, any host that is neither own's address nor own's name.
+// In the text around a host and in a string with none: any address
+// (loopback aside), and any name of place's but its bare hostname, which
+// no peer resolves; a restore moves neither, so a capture refuses them
+// too; a path, which is never moved, is such text. A URL whose host is
+// ambiguous is free text, refused where a peer connects or where its host
+// names the pod. An address spelled in a host name passes only as its
+// first label, which a restore moves. A capture judges its pod as both; a restore judges
+// the placeholder's own against the captured pod's place.
+func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 	var v any
 	if err := json.Unmarshal(spec, &v); err != nil {
 		return "unparseable spec"
 	}
-	own := parseAddrs(ips)
+	ownIPs := parseAddrs(own.IPs)
 	other := ""
-	walkStrings(v, false, "", func(s string, transport, path bool) string {
-		if other != "" || !transport && !path {
+	walkStrings(v, regField{}, func(s string, at regField) string {
+		if other != "" || at.role() == roleName {
 			return s
 		}
-		h, ok := endpointHost(s, transport)
-		switch {
-		case !ok:
-		case h.kind != hostAddr:
-			other = s
-		case !slices.Contains(own, h.addr):
-			other = s[h.start:h.end]
+		hp := fieldHost(s, at, own, place)
+		if hp.ambiguous {
+			// A host neither parser agrees on: refused where a peer
+			// connects, or where it names the pod, which is not moved.
+			h := s[hp.host.start:hp.host.end]
+			if at.strictPeer() || at.role() == rolePeer || place.ownName(h) || place.bareHostname(h) {
+				other = s
+				return s
+			}
+		}
+		if at.role() == roleOther && !hp.url {
+			// A whole value that is the pod's, in any form but a URL, under
+			// a key that does not say it is a host: never moved, refused.
+			if h, ok := podHostIn(s, place); ok {
+				other = h
+				return s
+			}
+		}
+		for _, f := range hp.free {
+			if o := judgeText(s[f[0]:f[1]], ownIPs, own, place); o != "" {
+				other = o
+				return s
+			}
+		}
+		if hp.ok && !hp.ambiguous {
+			other = judgeHost(s, hp, at.strictPeer(), ownIPs, own, place)
 		}
 		return s
 	})
 	return other
+}
+
+// judgeHost is judgeHosts for hp's host in s; peer: a peer connects to
+// it.
+func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place podIdentity) string {
+	h := hp.host
+	host := s[h.start:h.end]
+	if h.kind == hostName {
+		if own.otherNamespaceServiceName(host) {
+			return host
+		}
+		// An address a name spells is judged as the address, and passes
+		// only as the first label (10-0-0-5.<service>.<namespace>.svc...),
+		// which a restore moves; anywhere else (10.0.0.5.nip.io,
+		// app.10-0-0-5.example) it would not move.
+		first, _, _ := strings.Cut(host, ".")
+		spelled := false // the first label spells one of own's addresses
+		for _, a := range podAddresses(host + ".") {
+			if a.addr.IsLoopback() {
+				continue
+			}
+			if !slices.Contains(ownIPs, a.addr) || !a.dashed || a.start != 0 || a.end != len(first) {
+				return host
+			}
+			spelled = true
+		}
+		if a, pod := podDNSAddr(host); pod {
+			if own.otherNamespacePodName(host) {
+				return host
+			}
+			h.kind, h.addr = hostAddr, a // the pod's DNS name: judged as its address
+		} else if l := strings.Split(strings.TrimSuffix(host, "."), "."); spelled && len(l) >= 4 && strings.EqualFold(l[3], "svc") && strings.EqualFold(l[2], own.Namespace) {
+			return "" // a headless service's name of own's address, in own's namespace
+		}
+	}
+	switch h.kind {
+	case hostAddr:
+		if !h.addr.IsLoopback() && !slices.Contains(ownIPs, h.addr) {
+			return host
+		}
+	case hostName:
+		switch {
+		case own.ownName(host):
+		case place.placeName(host), peer:
+			return host
+		}
+	default:
+		if peer {
+			return s
+		}
+		// A host it cannot tell: the whole value is judged as text, so an
+		// address around it (ip:fd00::5) is not missed.
+		return judgeText(s, ownIPs, own, place)
+	}
+	return ""
+}
+
+// judgeText is judgeHosts for text that is no host: any address (loopback
+// aside) and any name of place's but its bare hostname is refused.
+func judgeText(s string, ownIPs []netip.Addr, own, place podIdentity) string {
+	// Percent-encoded text (a URL's path or query) is judged decoded too:
+	// a%2F10.0.0.5%2Fb names the address. Decoding stops after
+	// maxPercentDecodes levels, so the cost does not grow with the depth;
+	// text still encoded past them cannot be judged and is refused. A
+	// malformed escape (%zz) stays as it is and does not stop the decoding
+	// of the valid ones around it (percentDecode).
+	texts := []string{s}
+	for d := s; strings.Contains(d, "%"); {
+		u := percentDecode(d)
+		if u == d {
+			break
+		}
+		if len(texts) > maxPercentDecodes {
+			return s
+		}
+		texts = append(texts, u)
+		d = u
+	}
+	for _, t := range texts {
+		if o := judgePlainText(t, own, place); o != "" {
+			return o
+		}
+	}
+	return ""
+}
+
+// percentDecode decodes every valid %XX escape of s, as url.PathUnescape
+// does, and keeps a malformed one (%zz, a trailing %) as it is, where
+// url.PathUnescape fails on the whole text.
+func percentDecode(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]) {
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c >= 'a':
+		return c - 'a' + 10
+	case c >= 'A':
+		return c - 'A' + 10
+	}
+	return c - '0'
+}
+
+// maxPercentDecodes is how many levels of percent encoding judgeText
+// decodes. A URL carries one, an encoded URL inside one two.
+const maxPercentDecodes = 3
+
+// judgePlainText is judgeText for text as it stands, undecoded.
+func judgePlainText(s string, own, place podIdentity) string {
+	for _, h := range podAddresses(s) {
+		if !h.addr.IsLoopback() {
+			return s[h.start:h.end]
+		}
+	}
+	for _, t := range nameTokens(s) {
+		n := s[t[0]:t[1]]
+		if (place.placeName(n) && !place.bareHostname(n)) || own.otherNamespacePodName(n) {
+			return n
+		}
+	}
+	return ""
+}
+
+// podIdentity is what names a pod in a registration: its addresses, and
+// the names Kubernetes gives it (as kubelet writes them into its
+// /etc/hosts: <hostname>, and <hostname>.<subdomain>.<namespace>.svc.<domain>
+// under a headless service; and its pod DNS name,
+// <address with dashes>.<namespace>.pod.<domain>), with the node it runs
+// on. The names follow the pod across a restore, as its addresses do.
+type podIdentity struct {
+	IPs                                  []string
+	Hostname, Subdomain, Namespace, Node string
+}
+
+// podIdentityOf is pod's podIdentity.
+func podIdentityOf(pod *corev1.Pod) podIdentity {
+	h := pod.Spec.Hostname
+	if h == "" {
+		h = pod.Name
+	}
+	return podIdentity{IPs: podIPsOf(pod), Hostname: h, Subdomain: pod.Spec.Subdomain, Namespace: pod.Namespace, Node: pod.Spec.NodeName}
+}
+
+// ownName reports whether name is one of the pod's own names: its
+// hostname; <hostname>.<subdomain>, with its namespace and anything after
+// .svc; or its pod DNS name in its namespace. DNS names compare without
+// case. None without a hostname (a record from before names were kept).
+func (id podIdentity) ownName(name string) bool {
+	_, ok := id.nameKind(name)
+	return ok
+}
+
+// nameKind is ownName, with the kind of name it is: 'h' a hostname name,
+// 'p' a pod DNS name.
+func (id podIdentity) nameKind(name string) (byte, bool) {
+	if id.Hostname == "" {
+		return 0, false
+	}
+	l := strings.Split(strings.TrimSuffix(name, "."), ".")
+	// The hostname whole: a pod name used as its hostname may hold dots.
+	hl := strings.Split(id.Hostname, ".")
+	if len(l) >= len(hl) && slices.EqualFunc(l[:len(hl)], hl, strings.EqualFold) {
+		r := l[len(hl):]
+		switch {
+		case len(r) == 0:
+			return 'h', true
+		case id.Subdomain == "" || !strings.EqualFold(r[0], id.Subdomain):
+			return 0, false
+		case len(r) == 1:
+			return 'h', true
+		case !strings.EqualFold(r[1], id.Namespace):
+			return 0, false
+		case len(r) == 2 || strings.EqualFold(r[2], "svc"):
+			return 'h', true
+		}
+		return 0, false
+	}
+	if a, pod := podDNSAddr(name); pod && strings.EqualFold(l[1], id.Namespace) && slices.Contains(parseAddrs(id.IPs), a) {
+		return 'p', true
+	}
+	return 0, false
+}
+
+// placeName reports whether name, a DNS name, belongs to the pod's place
+// rather than to the pod: one of its own names, a Kubernetes name in its
+// namespace (<service>.<namespace>, <name>.<namespace>.svc...,
+// <address>.<namespace>.pod...), or its node's name (any label of a
+// name, or the node's full name and its first label). A restore that
+// published one would reach the captured pod's place, not the
+// placeholder's.
+func (id podIdentity) placeName(name string) bool {
+	if id.ownName(name) {
+		return true
+	}
+	name = strings.TrimSuffix(name, ".")
+	l := strings.Split(name, ".")
+	for i, x := range l {
+		// A Kubernetes name in the namespace: <service>.<namespace>,
+		// <name>.<namespace>.svc..., <address>.<namespace>.pod...; not a
+		// name that merely starts with it (a Dynamo endpoint path
+		// <namespace>.<component>.<endpoint>).
+		if i > 0 && id.Namespace != "" && strings.EqualFold(x, id.Namespace) &&
+			(i == len(l)-1 || strings.EqualFold(l[i+1], "svc") || strings.EqualFold(l[i+1], "pod")) {
+			return true
+		}
+	}
+	if n := strings.TrimSuffix(id.Node, "."); n != "" {
+		short, _, _ := strings.Cut(n, ".")
+		if strings.EqualFold(name, n) || strings.EqualFold(l[0], short) && (len(l) == 1 || strings.HasPrefix(strings.ToLower(name), strings.ToLower(n)+".")) ||
+			!strings.Contains(n, ".") && slices.ContainsFunc(l, func(x string) bool { return strings.EqualFold(x, n) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// otherNamespacePodName reports whether name is a pod DNS name of the
+// pod's address in another namespace than the pod's: a restore into
+// another namespace that kept the source's (from a record without the
+// pod's names) would publish a name only a resolver that ignores the
+// namespace answers.
+func (id podIdentity) otherNamespacePodName(name string) bool {
+	a, pod := podDNSAddr(name)
+	if !pod || id.Namespace == "" || !slices.Contains(parseAddrs(id.IPs), a) {
+		return false
+	}
+	return !strings.EqualFold(strings.Split(name, ".")[1], id.Namespace)
+}
+
+// bareHostname reports whether name is the pod's hostname alone: a word
+// no other pod resolves to it, and text such as a Dynamo namespace or a
+// model name may equal.
+func (id podIdentity) bareHostname(name string) bool {
+	return id.Hostname != "" && strings.EqualFold(strings.TrimSuffix(name, "."), id.Hostname)
+}
+
+// otherNamespaceServiceName reports whether name is a headless service's
+// name of one of the pod's addresses (<address with dashes>.<service>.
+// <namespace>.svc...) in another namespace than the pod's: a record
+// without the pod's names moves its address label and keeps its
+// namespace, which resolves in the source namespace.
+func (id podIdentity) otherNamespaceServiceName(name string) bool {
+	l := strings.Split(strings.TrimSuffix(name, "."), ".")
+	if id.Namespace == "" || len(l) < 4 || !strings.EqualFold(l[3], "svc") {
+		return false
+	}
+	d := dashedTokens(l[0] + ".")
+	if len(d) != 1 || d[0].start != 0 || d[0].end != len(l[0]) || !slices.Contains(parseAddrs(id.IPs), d[0].addr) {
+		return false
+	}
+	return !strings.EqualFold(l[2], id.Namespace)
+}
+
+// moveName returns n, one of from's own names (ownName), as to's matching
+// name: the hostname, its subdomain and namespace, or the pod DNS name's
+// address and namespace. ok is false when n is none of from's names, or
+// to has no match for it (no subdomain, no address of the family);
+// judgeHosts then refuses it.
+func moveName(n string, from, to podIdentity) (string, bool) {
+	if from.Hostname == "" || to.Hostname == "" {
+		return "", false
+	}
+	kind, ok := from.nameKind(n)
+	if !ok {
+		return "", false
+	}
+	l := strings.Split(n, ".")
+	switch kind {
+	case 'h':
+		r := l[len(strings.Split(from.Hostname, ".")):]
+		if len(r) > 0 && r[0] != "" {
+			if to.Subdomain == "" {
+				return "", false
+			}
+			r[0] = to.Subdomain
+		}
+		if len(r) > 1 && r[1] != "" {
+			r[1] = to.Namespace
+		}
+		l = append([]string{to.Hostname}, r...)
+	case 'p':
+		a, _ := podDNSAddr(n)
+		dst, ok := sameFamily(to, a)
+		if !ok {
+			return "", false
+		}
+		l[0], l[1] = dashedAddr(dst), to.Namespace
+	}
+	return strings.Join(l, "."), true
+}
+
+// nameTokens returns where DNS names stand whole in s ([start, end)): runs
+// of letters, digits, dashes, dots and underscores (an underscore makes
+// the run no name a pod has, but keeps a longer word whole), not ending
+// in a dot, that hold a letter and are no address, nor part of one (face
+// in fd00::face: addressTokens).
+func nameTokens(s string) [][2]int {
+	var out [][2]int
+	addrs, k := addressTokens(s), 0
+	for i := 0; i < len(s); {
+		if !nameChar(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && nameChar(s[j]) {
+			j++
+		}
+		start, end := i, j
+		i = j
+		for end > start && s[end-1] == '.' {
+			end--
+		}
+		t := s[start:end]
+		if t == "" || strings.Contains(t, "_") || !strings.ContainsFunc(t, func(r rune) bool { return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' }) {
+			continue
+		}
+		if _, err := netip.ParseAddr(t); err == nil {
+			continue
+		}
+		for k < len(addrs) && addrs[k].end <= start {
+			k++
+		}
+		if k < len(addrs) && addrs[k].start < end {
+			continue // inside an address, which the address pass moves whole
+		}
+		out = append(out, [2]int{start, end})
+	}
+	return out
+}
+
+// nameChar reports whether c can be part of a run nameTokens reads.
+func nameChar(c byte) bool {
+	return c == '-' || c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// addressTokens returns the addresses that stand whole in s. A run of hex
+// digits, dots and colons not part of a word (10.0.0.1 is not part of
+// 10.0.0.12, 1.10.0.0.1 or worker10.0.0.1; a sentence's final dot is not
+// the address's) holds them: the run itself when it is an address, else
+// its colon-separated pieces that are, longest first (10.0.0.1:80,
+// host:10.0.0.1, 10.0.0.1:10.0.0.2, an unbracketed fd00::5:44325 whose
+// last group cannot be an address's). A run that follows a word keeps
+// only the pieces after a colon (host:10.0.0.1). A piece starting with a
+// colon is an address only when IPv4-mapped (::ffff:10.0.0.1), or when it
+// is the whole run from a word boundary and starts with "::" (::abcd:1234
+// in a path); the unspecified address is none.
+func addressTokens(s string) []endpoint {
+	var out []endpoint
+	for i := 0; i < len(s); {
+		if !addrChar(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && addrChar(s[j]) {
+			j++
+		}
+		start, end := i, j
+		i = j
+		for end > start && s[end-1] == '.' {
+			end--
+		}
+		// Hex letters after the last dot start a word (a file extension
+		// such as .bin or .csv), not an address: the run ends at the dot.
+		if k := strings.LastIndexByte(s[start:end], '.'); k >= 0 && hexLetters(s[start+k+1:end]) {
+			end = start + k
+		}
+		if end < len(s) && wordChar(s[end]) {
+			continue // part of a word; a dot and a word after it (a file name) is not
+		}
+		// Piece bounds: the run's ends and its single colons.
+		lefts, rights := []int{start}, []int{}
+		for k := start; k < end; k++ {
+			if s[k] == ':' {
+				lefts, rights = append(lefts, k+1), append(rights, k)
+			}
+		}
+		rights = append(rights, end) // in order
+		afterWord := start > 0 && wordChar(s[start-1])
+		next := start // pieces before it are taken
+		for _, l := range lefts {
+			if l < next || (l == start && afterWord) {
+				continue
+			}
+			best, ok := endpoint{}, false
+			for _, r := range rights[sort.SearchInts(rights, l+1):] {
+				if r-l > maxAddrText {
+					break // no longer piece is an address: the scan stays linear
+				}
+				if h, good := tokenAddr(l, s[l:r], l == start && !afterWord); good && (!ok || r > best.end) {
+					best, ok = h, true
+				}
+			}
+			if ok {
+				out = append(out, best)
+				next = best.end
+			}
+		}
+	}
+	return out
+}
+
+// hexLetters reports whether s is one or more of the letters a-f.
+func hexLetters(s string) bool {
+	return s != "" && strings.Trim(strings.ToLower(s), "abcdef") == ""
+}
+
+// podAddresses returns the addresses s names, in order and not
+// overlapping: whole addresses (addressTokens) and pods' DNS names
+// (dashedTokens); where the two overlap, the whole address is taken.
+// Both lists are in order and each is free of overlaps, so one pass
+// merges them.
+func podAddresses(s string) []endpoint {
+	addrs, dashed := addressTokens(s), dashedTokens(s)
+	if len(dashed) == 0 {
+		return addrs
+	}
+	out := make([]endpoint, 0, len(addrs)+len(dashed))
+	i := 0
+	for _, d := range dashed {
+		for i < len(addrs) && addrs[i].end <= d.start {
+			out = append(out, addrs[i])
+			i++
+		}
+		if i < len(addrs) && addrs[i].start < d.end {
+			continue // overlaps a whole address, which is taken
+		}
+		out = append(out, d)
+	}
+	return append(out, addrs[i:]...)
+}
+
+// podDNSAddr is the address a pod's DNS name spells
+// (<address with dashes>.<namespace>.pod[.<domain>]), which resolves to
+// that pod. pod is false for any other name.
+func podDNSAddr(host string) (a netip.Addr, pod bool) {
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	if len(labels) < 3 || !strings.EqualFold(labels[2], "pod") {
+		return netip.Addr{}, false
+	}
+	d := dashedTokens(labels[0] + ".")
+	if len(d) != 1 || d[0].start != 0 || d[0].end != len(labels[0]) {
+		return netip.Addr{}, false
+	}
+	return d[0].addr, true
+}
+
+// dashedTokens returns the addresses s spells as a pod's DNS name does:
+// the first label of a name (10-0-0-5.ns.pod.cluster.local, or
+// fd00--5.ns.pod.cluster.local for fd00::5), which resolves to the pod
+// of that address. The label stands whole (not part of a longer label)
+// and is followed by a dot; it is an IPv4 address with its dots as
+// dashes, or an IPv6 address with its colons as dashes.
+func dashedTokens(s string) []endpoint {
+	var out []endpoint
+	for i := 0; i < len(s); {
+		if !dashChar(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && dashChar(s[j]) {
+			j++
+		}
+		start, end := i, j
+		i = j
+		if (start > 0 && (labelChar(s[start-1]))) || end >= len(s) || s[end] != '.' || !strings.Contains(s[start:end], "-") {
+			continue
+		}
+		label := s[start:end]
+		text := strings.ReplaceAll(label, "-", ":")
+		if strings.Count(label, "-") == 3 && !strings.ContainsAny(label, "abcdefABCDEF") {
+			text = strings.ReplaceAll(label, "-", ".")
+		}
+		a, err := netip.ParseAddr(text)
+		if err != nil || a.IsUnspecified() || a.Is4In6() {
+			continue
+		}
+		out = append(out, endpoint{start: start, end: end, kind: hostAddr, addr: a, dashed: true})
+	}
+	return out
+}
+
+// dashChar reports whether c can be part of a dashed address: a hex
+// digit or a dash.
+func dashChar(c byte) bool {
+	return c == '-' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// labelChar reports whether c, before a dashed address, makes it part of
+// a longer DNS label.
+func labelChar(c byte) bool {
+	return c == '_' || (c >= 'g' && c <= 'z') || (c >= 'G' && c <= 'Z')
+}
+
+// maxAddrText is the longest text of an address addressTokens takes: an
+// IPv6 address with an embedded IPv4 address, written in full.
+const maxAddrText = len("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255")
+
+// tokenAddr is the address t, at offset start, when addressTokens counts
+// it as one.
+func tokenAddr(start int, t string, boundary bool) (endpoint, bool) {
+	h, ok := addrAt(start, t)
+	if !ok || h.addr.IsUnspecified() {
+		return endpoint{}, false
+	}
+	// An address starting with "::" counts where the run starts at a word
+	// boundary (/::abcd:1234/): the whole address, not a piece of it.
+	lead := t[0] == ':' && !(boundary && strings.HasPrefix(t, "::"))
+	if strings.Contains(t, ":") && !h.mapped && (lead || (t[len(t)-1] == ':' && !strings.HasSuffix(t, "::"))) {
+		return endpoint{}, false
+	}
+	return h, true
+}
+
+// addrChar reports whether c can be part of an address: a hex digit, a
+// dot or a colon.
+func addrChar(c byte) bool {
+	return c == '.' || c == ':' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// wordChar reports whether c, next to a run of address characters, makes
+// it part of a word: a letter past f, or an underscore.
+func wordChar(c byte) bool {
+	return c == '_' || (c >= 'g' && c <= 'z') || (c >= 'G' && c <= 'Z')
 }
 
 // hostKind is what endpointHost found where a peer connects.
@@ -518,6 +1325,9 @@ type endpoint struct {
 	// IPv4 address, and mapped is set.
 	addr   netip.Addr
 	mapped bool
+	// dashed: the address as a pod's DNS name spells it, its dots and
+	// colons as dashes (dashedTokens).
+	dashed bool
 }
 
 // endpointHost returns the host s names where a peer connects: the host of
@@ -666,24 +1476,109 @@ func isPort(s string) bool {
 // uriSchemeRe matches a URI scheme (RFC 3986).
 var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
 
+// regField is where a string stands in a registration: under a "transport"
+// object or not, below a KV hint's source control endpoints or not, its key
+// (an array's elements stand where the array does), and whether the string
+// is address-shaped (addressShaped).
+type regField struct {
+	transport, peer bool
+	key             string
+	addrShaped      bool
+}
+
+// hintEndpointsKey holds a KV hint's source control endpoints
+// (runtime_data.router_hint_source_control_endpoints): every field below
+// it is a peer field.
+const hintEndpointsKey = "router_hint_source_control_endpoints"
+
+// fieldRole is what a registration's field holds, by its key.
+type fieldRole int
+
+const (
+	// roleOther: any other field. A URL's host moves there; a whole value
+	// that is the pod's address or name in any other form is refused, as
+	// which it is would be a guess.
+	roleOther fieldRole = iota
+	// rolePeer: where a peer connects, Dynamo's transports
+	// (transport.tcp, transport.config.endpoint), an SGLang prefill
+	// worker's bootstrap_host, a KV hint's source control endpoints
+	// (runtime_data.router_hint_source_control_endpoints, at any depth).
+	// The pod's host moves there in every form, its bare hostname too. A
+	// peer field wins over a name key.
+	rolePeer
+	// roleName: a name the restored process answers to or a model's name
+	// (Dynamo's namespace, component, endpoint and topic, a model card's
+	// display and served names, slug and source path, a routing ID), and
+	// not address-shaped. Nothing in it moves or is judged. A name key's
+	// address-shaped value (a URL, an address, a host:port) is roleOther:
+	// a host-looking model name that names the pod is refused, never
+	// renamed.
+	roleName
+)
+
+// nameKeys are the keys of roleName fields, outside a transport (inside
+// one, only its kind is a name).
+var nameKeys = map[string]bool{
+	"display_name": true, "name": true, "model": true, "model_name": true, "served_model_name": true,
+	"slug": true, "source_path": true, "namespace": true, "component": true, "endpoint": true,
+	"topic": true, "stable_routing_id": true,
+}
+
+// role is the role of the field.
+func (f regField) role() fieldRole {
+	switch {
+	case f.transport && f.key == "kind" && !f.addrShaped:
+		return roleName // Dynamo's transport discriminator (Zmq), never a host
+	case f.transport || f.peer || f.key == "bootstrap_host" || f.key == hintEndpointsKey:
+		return rolePeer
+	case nameKeys[f.key] && !f.addrShaped:
+		return roleName
+	}
+	return roleOther
+}
+
+// addressShaped reports whether s looks like an address: a URL (it holds
+// "://"), an IP address ([v6] too), or host:port with a numeric port.
+func addressShaped(s string) bool {
+	if strings.Contains(s, "://") {
+		return true
+	}
+	if _, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(s, "["), "]")); err == nil {
+		return true
+	}
+	h, p, err := net.SplitHostPort(s)
+	if err != nil || h == "" || p == "" {
+		return false
+	}
+	for _, c := range p {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// strictPeer: a peer connects to the field's host, and any host that is
+// not the pod's is refused there: a transport, a model card file URL.
+func (f regField) strictPeer() bool { return f.transport || f.key == "path" }
+
 // walkStrings replaces, in place, every string of v with f's result; f
-// learns whether the string is under a "transport" key, and whether its
-// key is "path" (a model card file, which a frontend fetches). Other
-// strings, such as names, are not where a peer connects.
-func walkStrings(v any, in bool, key string, f func(s string, transport, path bool) string) any {
+// learns where the string stands (regField).
+func walkStrings(v any, at regField, f func(s string, at regField) string) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, e := range t {
-			t[k] = walkStrings(e, in || k == "transport", k, f)
+			t[k] = walkStrings(e, regField{transport: at.transport || k == "transport", peer: at.peer || at.key == hintEndpointsKey, key: k}, f)
 		}
 		return t
 	case []any:
 		for i, e := range t {
-			t[i] = walkStrings(e, in, key, f)
+			t[i] = walkStrings(e, at, f)
 		}
 		return t
 	case string:
-		return f(t, in, key == "path")
+		at.addrShaped = addressShaped(t)
+		return f(t, at)
 	case json.Number:
 		// As an unstructured object holds numbers.
 		if i, err := t.Int64(); err == nil {

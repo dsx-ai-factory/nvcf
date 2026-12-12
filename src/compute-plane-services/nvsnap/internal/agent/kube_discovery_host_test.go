@@ -82,11 +82,16 @@ func TestEndpointHostClassifiesEveryHost(t *testing.T) {
 	}
 }
 
-// The captured pod's own address still moves when the URL's path is one
-// url.Parse rejects, and an empty-authority URL (a file) names no host.
+// A URL url.Parse rejects (a bad escape in its path) is not guessed at:
+// where a peer connects, the restore and the capture refuse it. An
+// empty-authority URL (a file) names no host.
 func TestEndpointHostOwnAddressAndFiles(t *testing.T) {
-	if got := moveIn(t, "http://10.0.0.1:9090/v1/%zz", []string{"10.0.0.1"}, []string{"10.0.0.2"}); got != "http://10.0.0.2:9090/v1/%zz" {
-		t.Errorf("moved = %q", got)
+	raw, _ := json.Marshal(map[string]any{"transport": map[string]any{"k": "http://10.0.0.1:9090/v1/%zz"}})
+	if _, err := movePodAddresses(raw, []string{"10.0.0.1"}, []string{"10.0.0.2"}); err == nil {
+		t.Error("restored a URL url.Parse rejects")
+	}
+	if foreignAddress(raw, []string{"10.0.0.1"}) == "" {
+		t.Error("captured a URL url.Parse rejects")
 	}
 	if _, ok := endpointHost("file:///models/qwen/tokenizer.json", false); ok {
 		t.Error("a file URL names a host")
