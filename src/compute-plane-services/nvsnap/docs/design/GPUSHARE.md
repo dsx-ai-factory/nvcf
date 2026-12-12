@@ -760,8 +760,9 @@ rollback.
   into one per process. That process may map any of its ids. Once one
   of this process's ids dies or changes after the fold (or one of its
   records was of such an id), `quiesce` asks it `ids <pid>` (the ids of
-  this process it still maps) and records those again, to be asked as
-  below; a folded process none of whose ids died or changed is not
+  this process it still maps) and records those again, with the start
+  time of the process that answered, read then (unknown if unreadable;
+  never the folded one), to be asked as below; a folded process none of whose ids died or changed is not
   asked, as a record of a live id is not. A folded process is cleared
   unasked as a record is: gone, exited, or its pid another process's now
   (start time known and different; `load` makes every recorded start
@@ -787,7 +788,10 @@ rollback.
   process (its start time in `/proc/<pid>/stat` differs from the one
   recorded). A restore changes every start time, so a `load` after one
   (this process's own start time changed, or cannot be read) makes every
-  recorded one unknown: asked, never cleared unasked. An in-place
+  recorded one unknown: asked, never cleared unasked. A `quiesce` before
+  that `load` (this process's start time differs from the one it
+  recorded) refuses. A record never takes another known start time: one
+  id resolved by two processes at one pid is two records. An in-place
   rollback's `load` keeps them. Looking an import's exporter up works the same way in
   reverse: a process on this node that answers `whose` or `whosefab` with
   `err busy`, or that is alive (not gone, not a zombie) and gives no

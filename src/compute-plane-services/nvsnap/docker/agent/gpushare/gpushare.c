@@ -734,14 +734,22 @@ static int pid_gone(int pid, unsigned long long was, int by_start)
 
 static int xpeer_gone(int i, int by_start) { return pid_gone(xpeers[i].pid, xpeers[i].start, by_start); }
 
+/* start: read live from the process at pid when it resolved or named id
+ * (never a start time recorded earlier), or 0 (unknown). A record of
+ * another start time is another process's: both are kept, so that
+ * neither identity is replaced by the other's (the one gone is cleared
+ * by its start time, the other asked). Unknown replaces a known one (it
+ * is only asked more), and a known one an unknown one (the process at
+ * pid now is the only one that can map anything through it). */
 static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
 {
     int live = 0;
     for (int x = 0; !live && x < n_xregs; x++) live = xregs[x].id == id;
     for (int m = 0; !live && m < n_mcs; m++) live = mcs[m].creator && mcs[m].key == id && !mcs[m].dead;
     for (int i = 0; i < n_xpeers; i++)
-        if (xpeers[i].id == id && xpeers[i].pid == pid) {
-            xpeers[i].start = start;  /* after a restore, or the pid reused */
+        if (xpeers[i].id == id && xpeers[i].pid == pid &&
+            (!xpeers[i].start || !start || xpeers[i].start == start)) {
+            xpeers[i].start = start;
             if (!live) xpeers[i].dead = 1;
             return;
         }
@@ -2094,6 +2102,16 @@ static void do_quiesce(char *reply, size_t n)
     rdma_owners(who, sizeof(who));
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
     if (refuse_doomed(reply, n)) return;
+    /* Restored and not loaded yet: every recorded start time is still the
+     * one before the checkpoint (do_load makes them unknown), so a
+     * restored importer would be cleared unasked. */
+    char sst;
+    unsigned long long snow = 0, swas = __atomic_load_n(&self_start, __ATOMIC_SEQ_CST);
+    if (swas && proc_start(getpid(), &sst, &snow) == 0 && snow != swas) {
+        snprintf(reply, n, "err this process was restored and has not been loaded yet (\"load\" first)");
+        pthread_mutex_unlock(&mu);
+        return;
+    }
     if (gin_refused || doorbells_refuse(gin, sizeof(gin))) {
         snprintf(reply, n, "%s", gin);
         pthread_mutex_unlock(&mu);
@@ -2174,8 +2192,7 @@ static void do_quiesce(char *reply, size_t n)
     /* Folded records (xanys) first: each process that may map an id of
      * ours that died or changed (dirty) says which of our ids it still
      * maps, and those are recorded again (and asked below), with the
-     * folded start time: the process's own (it was not gone by it), or
-     * unknown after a restore. Cleared unasked as a record is: gone,
+     * start time of the process that answered, read then. Cleared unasked as a record is: gone,
      * exited, or its pid another process's now (a restore made every
      * start time unknown, see do_load). All asks together are bounded
      * (XANY_ASK_SECS): past that, busy. */
@@ -2223,10 +2240,17 @@ static void do_quiesce(char *reply, size_t n)
             break;
         }
         DEL(xanys, i);
+        /* Recorded with the start time of the process that answered, read
+         * now (unknown if it cannot be read), never the folded one: the pid
+         * may be another process's than the one folded (its /proc entry
+         * unreadable at the check above). */
+        char st;
+        unsigned long long now = 0;
+        if (proc_start(a.pid, &st, &now) != 0) now = 0;
         for (q = rep + 3; ; q = e) {
             unsigned long long id = strtoull(q, &e, 10);
             if (e == q) break;
-            xpeer_put(id, a.pid, a.start);
+            xpeer_put(id, a.pid, now);
         }
     }
     /* Folded again while asked (a process still maps more ids than the

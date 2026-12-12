@@ -366,6 +366,22 @@ PROBE = r"""
 static int probe_oom;
 static void *probe_realloc(void *p, size_t n) { return probe_oom > 0 && probe_oom-- ? NULL : realloc(p, n); }
 #define XREALLOC probe_realloc
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
+/* /proc/PID/stat of probe_proc_fail cannot be read (EACCES) the next
+ * probe_proc_fail_n times: a transient /proc failure. */
+static int probe_proc_fail, probe_proc_fail_n;
+static FILE *probe_fopen(const char *p, const char *m)
+{
+    char want[40];
+    if (probe_proc_fail > 0 && probe_proc_fail_n > 0) {
+        snprintf(want, sizeof(want), "/proc/%d/stat", probe_proc_fail);
+        if (!strcmp(p, want)) { probe_proc_fail_n--; errno = EACCES; return NULL; }
+    }
+    return fopen(p, m);
+}
+#define fopen probe_fopen
 #include "gpushare.c"
 #include <sys/wait.h>
 
@@ -1543,7 +1559,8 @@ int main(int argc, char **argv)
          * changes (the app unmaps it) before or after they fold; $REFOLD:
          * then XPEER_MAX + 1 dead ones fold again. $REUSED: folded with
          * another start time (an importer that exited, its pid reused),
-         * then the new process records dead id 5000. */
+         * then (REUSED=1) the new process records dead id 5000.
+         * $PROC_FAIL: its /proc stat cannot be read that many times. */
         int nf = getenv("FOLDS") ? atoi(getenv("FOLDS")) : 1, clean = getenv("CLEAN") != NULL;
         int nrec = getenv("NREC") ? atoi(getenv("NREC")) : XPEER_MAX + 1, reused = getenv("REUSED") != NULL;
         const char *unmap = getenv("UNMAP") ? getenv("UNMAP") : "";
@@ -1610,7 +1627,7 @@ int main(int argc, char **argv)
                 xpeer_put(clean ? live_ids[i] : 1001 + (unsigned long long)i, kids[f], reused ? ks + 1 : ks);
             if (getenv("REFOLD"))
                 for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(20001 + (unsigned long long)i, kids[f], ks);
-            if (reused) xpeer_put(5000, kids[f], ks);
+            if (reused && strcmp(getenv("REUSED"), "2")) xpeer_put(5000, kids[f], ks);
         }
         probe_oom = 0;
         pthread_mutex_unlock(&mu);
@@ -1631,6 +1648,7 @@ int main(int argc, char **argv)
 #endif
         printf("folded=%d recorded=%d\n", n_xanys, n_xpeers);
         pthread_mutex_unlock(&mu);
+        if (getenv("PROC_FAIL")) { probe_proc_fail = kids[0]; probe_proc_fail_n = atoi(getenv("PROC_FAIL")); }
         char rep[512];
         double t0 = secs();
         do_quiesce(rep, sizeof(rep));
@@ -1690,6 +1708,21 @@ int main(int argc, char **argv)
         gate_open();
         if (write(down[1], "x", 1) != 1) return 5;
         waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "xpeer_starts")) {
+        /* One id recorded for one pid with two known start times (the
+         * second process at a reused pid), then unknown, then known. */
+        pthread_mutex_lock(&mu);
+        xpeer_put(7001, 4242, 100);
+        xpeer_put(7001, 4242, 200);
+        int two = n_xpeers;
+        xpeer_put(7001, 4242, 0);
+        int unk = n_xpeers;
+        printf("two_starts=%d", two);
+        for (int i = 0; i < n_xpeers; i++) printf(" start%d=%llu", i, xpeers[i].start);
+        printf(" after_unknown=%d\n", unk);
+        pthread_mutex_unlock(&mu);
         return 0;
     }
     if (!strcmp(c, "fold_reused")) {
@@ -1818,7 +1851,8 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&mu);
         if (write(down[1], "x", 1) != 1 || read(up[0], &b2, 1) != 1) return 4;
         pthread_mutex_lock(&mu);
-        int refreshed = n_xpeers && xpeers[0].start == before;
+        int refreshed = 0;  /* a record with the start time read when it asked again */
+        for (int i = 0; i < n_xpeers; i++) refreshed |= xpeers[i].start == before;
         pthread_mutex_unlock(&mu);
         printf("resolved=%c%c recorded=%d refreshed=%d\n", b, b2, n_xpeers, refreshed);
         if (w_unmap(0x10000000, SZ) || w_release(h)) return 3;  /* freed under the peer's import */
@@ -2105,6 +2139,11 @@ int main(int argc, char **argv)
         xpeer_put(id, getppid(), real);
         printf("full=%d recorded=%d folded=%d\n", full, n_xpeers, n_xanys);
         pthread_mutex_unlock(&mu);
+        if (restored) {  /* restored, and "load" has not run: this process's start time differs too */
+            unsigned long long me = 0;
+            if (proc_start(getpid(), &st, &me) != 0 || !me) return 4;
+            __atomic_store_n(&self_start, me + 1, __ATOMIC_SEQ_CST);
+        }
         quiesce();
         gate_open();
         return 0;
@@ -2670,9 +2709,11 @@ class FabricVisible(unittest.TestCase):
     def test_restore_does_not_clear_a_peer_that_asks_again(self):
         # Review (P1): a restore changes every start time. A peer that asks
         # again refreshes its record; quiesce then asks it and refuses.
-        for case in ("rev_restart_start", "rev_restart_ctl"):
+        # Review of 7a8ded97e: with no "load" between (the shift alone), the
+        # two start times are two records, never one overwritten.
+        for case, recorded in (("rev_restart_start", "2"), ("rev_restart_ctl", "1")):
             out = self.probe(case)
-            self.assertEqual((out["resolved"], out["recorded"]), ("11", "1"), out)
+            self.assertEqual((out["resolved"], out["recorded"]), ("11", recorded), out)
             self.assertEqual(out["refreshed"], "1", "%s: the record kept the old start time: %s" % (case, out))
             self.assertTrue(out["quiesce"].startswith("err export id 1 was freed by this process while pid "), out)
 
@@ -2750,14 +2791,15 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual((out["full"], out["recorded"], out["folded"]), ("4096", "1", "0"), out)
         self.assertEqual(out["quiesce"], "ok quiesced", out)
 
-    def test_full_importer_table_never_prunes_a_live_process_by_start_time(self):
+    def test_restored_importers_are_never_pruned_and_quiesce_before_load_refuses(self):
         # Re-review: after a restore and before "load", every live importer's
-        # start time differs; the prune must not drop it unasked.
+        # start time differs; the prune must not drop it unasked. Review of
+        # 7a8ded97e (P3): a quiesce before "load" would clear them by start
+        # time: refused.
         out = self.probe("xpeers_full_restored")
         self.assertEqual((out["full"], out["recorded"], out["folded"]), ("4096", "1", "1"), out)
-        # At quiesce a folded process is cleared by its start time, as a
-        # record is: after a restore "load" has made it unknown first.
-        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual(out["quiesce"], "err this process was restored and has not been loaded yet (\"load\" "
+                         "first)", out)
 
     def test_folded_importer_whose_pid_is_reused_is_cleared_unasked(self):
         # Review of 610a18b47: the importer exited and its pid is a live
@@ -2775,6 +2817,28 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["folded"], "1", out)
         self.assertEqual(out["ids_asked"], "0", out)
         self.assertTrue(out["quiesce"].startswith("err export id 5000 was freed by this process while pid "), out)
+
+    def test_folded_importer_reply_is_recorded_with_the_answering_process_start_time(self):
+        # Review of 7a8ded97e (P2): the folded importer's pid is another
+        # process's now and its /proc entry cannot be read once, at the
+        # check: it is asked, and the new process answers. Its answer is
+        # recorded with the start time read then (the new process's),
+        # never the folded one, which would clear it unasked: refused, as
+        # the new process maps the dead id. With its own earlier record
+        # (REUSED=1) too, which the reply must not overwrite.
+        for reused in ("1", "2"):
+            out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids 5000", "MAPS_REPLY": "yes", "REUSED": reused,
+                                                    "PROC_FAIL": "1"})
+            self.assertEqual(out["ids_asked"], "1", (reused, out))
+            self.assertTrue(out["quiesce"].startswith("err export id 5000 was freed by this process while pid "),
+                            (reused, out))
+
+    def test_a_record_never_takes_another_known_start_time(self):
+        # Review of 7a8ded97e: two known start times for one id and pid are
+        # two processes: both kept. Unknown replaces a known one.
+        out = self.probe("xpeer_starts")
+        self.assertEqual(out["two_starts"], "2", out)
+        self.assertEqual((out["start0"], out["after_unknown"]), ("0", "2"), out)
 
     def test_folded_importer_restored_is_still_asked(self):
         # Review of f21746882 (P2): "load" makes every recorded start time
