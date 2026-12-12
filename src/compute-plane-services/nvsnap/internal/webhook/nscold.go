@@ -130,7 +130,13 @@ type NSColdSpec struct {
 	CapAdd             []string `json:"capAdd,omitempty"`
 	CapDrop            []string `json:"capDrop,omitempty"`
 	HostUsers          *bool    `json:"hostUsers,omitempty"`
-	Image              string   `json:"image"`
+	// Privileged is the container's securityContext.privileged: a
+	// privileged container holds every capability whatever it drops.
+	Privileged *bool `json:"privileged,omitempty"`
+	// SupplementalGroupsPolicy is the pod's: Strict leaves out the
+	// groups the image's /etc/group gives, Merge (the default) keeps them.
+	SupplementalGroupsPolicy string `json:"supplementalGroupsPolicy,omitempty"`
+	Image                    string `json:"image"`
 }
 
 // NSColdSpecOf is the identity spec of container ci of pod: the
@@ -147,6 +153,9 @@ func NSColdSpecOf(pod *corev1.Pod, ci int) NSColdSpec {
 		s.RunAsUser, s.RunAsGroup, s.FSGroup = psc.RunAsUser, psc.RunAsGroup, psc.FSGroup
 		s.SupplementalGroups = slices.Clone(psc.SupplementalGroups)
 		slices.Sort(s.SupplementalGroups)
+		if psc.SupplementalGroupsPolicy != nil {
+			s.SupplementalGroupsPolicy = string(*psc.SupplementalGroupsPolicy)
+		}
 	}
 	if csc := c.SecurityContext; csc != nil {
 		if csc.RunAsUser != nil {
@@ -155,6 +164,7 @@ func NSColdSpecOf(pod *corev1.Pod, ci int) NSColdSpec {
 		if csc.RunAsGroup != nil {
 			s.RunAsGroup = csc.RunAsGroup
 		}
+		s.Privileged = csc.Privileged
 		if caps := csc.Capabilities; caps != nil {
 			for _, c := range caps.Add {
 				s.CapAdd = append(s.CapAdd, strings.ToUpper(string(c)))
