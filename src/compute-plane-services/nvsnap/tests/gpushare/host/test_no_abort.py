@@ -334,7 +334,8 @@ int main(int argc, char **argv)
         fail_realloc = 1;
         do_quiesce(rep, sizeof(rep));
         fail_realloc = 0;
-        printf("before=%d untracked=%d quiesce=%s closed=%d%d\n", before, untracked, word(rep), lgate.closed, mgate.closed);
+        printf("before=%d untracked=%d xregs=%d quiesce=%s closed=%d%d\n", before, untracked, n_xregs, word(rep),
+               lgate.closed, mgate.closed);
         return 0;
     }
     if (!strcmp(c, "xdrop")) {
@@ -395,7 +396,7 @@ int main(int argc, char **argv)
         if (w_mem_create(&h, 2 << 20, &prop, 0) || w_map(va, 2 << 20, 0, h, 0) ||
             w_export(&fh, h, CU_MEM_HANDLE_TYPE_FABRIC, 0) || n_fexps != 1 || !fexps[0].id || n_lmaps != 1)
             return 3;
-        lmaps[0].fresh = 0;  /* pre-checkpoint */
+        lmaps[0].ckpt = 1;  /* pre-checkpoint: taken by the checkpoint */
         CUmemGenericAllocationHandle before = lmaps[0].h;
         int creates = stub_creates;
         int freed = argv[2] && !strcmp(argv[2], "freed");  /* unmapped: its id is gone, nothing to export */
@@ -882,10 +883,13 @@ static char rep[256];""", 1)
 
     def test_quiesce_whose_verify_log_cannot_record_refuses(self):
         # Review: the verify log's record failed after the untracked check,
-        # and quiesce still answered ok.
+        # and quiesce still answered ok. Since #3996 the verify log records
+        # nothing (an id names an allocation, never an address), so no
+        # memory cannot lose a record there: nothing is registered, nothing
+        # is marked untracked, and quiesce goes on.
         kv, out = self.run_probe("gprobe", "verifyoom")
-        self.assertEqual((kv.get("before"), kv.get("untracked")), ("0", "1"), out)
-        self.assertEqual((kv.get("quiesce"), kv.get("closed")), ("shim_oom", "00"), out)
+        self.assertEqual((kv.get("before"), kv.get("untracked"), kv.get("xregs")), ("0", "0", "0"), out)
+        self.assertEqual((kv.get("quiesce"), kv.get("closed")), ("ok", "11"), out)
 
     def test_control_quiesces(self):
         kv, out = self.run_probe("gprobe", "control")

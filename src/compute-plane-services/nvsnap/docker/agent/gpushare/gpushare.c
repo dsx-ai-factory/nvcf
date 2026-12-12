@@ -3215,8 +3215,9 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
-    /* The verify log registers mappings (xreg_id): a record it has no
-     * memory for refuses now, before the verbs are fenced. */
+    /* The verify log registers nothing (scan_shared: an id names an
+     * allocation, never an address); anything else this quiesce could not
+     * record refuses now, before the verbs are fenced. */
     if (!reply[0]) {
         verify_log("quiesce");
         refuse_untracked(reply, n);
@@ -3340,15 +3341,10 @@ static void do_release(char *reply, size_t n, const char *args)
         pthread_mutex_unlock(&mu);
         return;
     }
-    /* Both gates: the memory gate keeps out the driver calls made without
-     * mu (see "Locking"); "hold" closes only the launch gate. */
-    if (!gated || !__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) {
-        snprintf(reply, n, "err not quiesced");
-        pthread_mutex_unlock(&mu);
-        return;
-    }
     /* As at "quiesce", on the layout this release would save: nothing is
-     * changed yet, and the tool's rollback runs "load" (see do_load). */
+     * changed yet, and the tool's rollback runs "load" (see do_load). It
+     * only reads, as "quiesce" does before any gate closes, so it goes
+     * before the gate check: its reason says more than "not quiesced". */
     reply[0] = 0;
     shared_refusal(reply, n);
     if (reply[0]) {
@@ -3361,7 +3357,14 @@ static void do_release(char *reply, size_t n, const char *args)
         pthread_mutex_unlock(&mu);
         return;
     }
-    release_untouched = 0;
+    /* Both gates: the memory gate keeps out the driver calls made without
+     * mu (see "Locking"); "hold" closes only the launch gate. */
+    if (!gated || !__atomic_load_n(&mgate.closed, __ATOMIC_SEQ_CST)) {
+        snprintf(reply, n, "err not quiesced");
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    release_untouched = 0;  /* past every refusal that changes nothing */
     /* Before any memory goes: NCCL's registrations of it come first. */
     if (ibv_devices() > 0 && ibv.suspend(reply, n) < 0) {
         if (ibv.doomed && ibv.doomed()) {
@@ -3698,10 +3701,10 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
          * One it cannot replace was refused at "quiesce" and "release"
          * (export_id replaces it if the driver says so). */
         int k = fexp_lmap(i);
-        /* Freed (no registry entry): export_id would skip it (NOT_FOUND),
-         * so it needs no slot. */
+        /* Freed (no registry entry) or unmapped (va and h 0): export_id
+         * would skip it (NOT_FOUND, ILLEGAL_STATE), so it needs no slot. */
         int live = fexps[i].mc;
-        for (int x = 0; !live && x < n_xregs; x++) live = xregs[x].id == fexps[i].id;
+        for (int x = 0; !live && x < n_xregs; x++) live = xregs[x].id == fexps[i].id && (xregs[x].va || xregs[x].h);
         if (!live) continue;
         /* Before the memory is replaced: an export it could not list would
          * never reach the importers. */
@@ -6557,6 +6560,11 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
     xd_left_host = xd_left_numa = 0;
     xd_left_host_b = xd_left_numa_b = 0;
     for (int k = 0; r == CUDA_SUCCESS && k < n_lmaps; k++) {
+        /* xd_probe returns at once for these. */
+        if (!xd_eligible(k)) continue;
+        /* Its record first, before any driver call: once saved and freed,
+         * "load" needs it. */
+        if (RESERVE(xdrops, 1)) { r = CUDA_ERROR_OUT_OF_MEMORY; break; }
         struct lmap *l = &lmaps[k];
         struct xdrop x;
         int save = 0, left = 0;
@@ -6564,8 +6572,6 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         if (left == 1) xd_left_host++, xd_left_host_b += l->size;
         if (left == 2) xd_left_numa++, xd_left_numa_b += l->size;
         if (!save) continue;
-        /* Its record first: once saved and freed, "load" needs it. */
-        if (RESERVE(xdrops, 1)) { r = CUDA_ERROR_OUT_OF_MEMORY; break; }
         if (x.prop.location.type == CU_MEM_LOCATION_TYPE_HOST_NUMA) {
             int dn = dev_numa(x.sv.dev);
             x.numa = dn == x.prop.location.id ? dn : -1;

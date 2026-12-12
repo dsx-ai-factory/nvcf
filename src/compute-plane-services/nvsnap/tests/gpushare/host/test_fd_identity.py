@@ -581,6 +581,11 @@ int main(int argc, char **argv)
          * one; the keeper's sockets do not fit), then room again before the
          * checkpoint. A "void" that succeeds leaves no copy open. */
         start_ctl();
+        /* One request served: the control thread has started, and its
+         * first act (the fault handler's unwinder load, a transient fd)
+         * is done before the free numbers are counted. */
+        char w[256] = "";
+        request(getpid(), "tids", -1, w, sizeof(w), NULL);
         struct rlimit fold, few;
         getrlimit(RLIMIT_NOFILE, &fold);
         few = fold;
