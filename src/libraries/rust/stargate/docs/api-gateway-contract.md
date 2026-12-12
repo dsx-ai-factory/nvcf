@@ -298,6 +298,12 @@ timeout from its inference stop pause. To check the timeout, read the
 of `timed_out` with `requests_cut_off` above 0 means requests were still
 running when the timeout expired, so the timeout is too short.
 
+A router that leaves Pylon's discovery topology, for example during a router
+rollout, gets the same drain: Pylon closes that registration, then drains the
+router's tunnel within the same timeout, counted from when the router left.
+Pylon keeps following topology changes meanwhile, and SIGTERM also waits for
+these drains.
+
 Gateway rules:
 
 - Set `x-stargate-max-wait-ms` from the remaining request deadline.
