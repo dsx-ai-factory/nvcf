@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -53,7 +54,7 @@ func (c *criuAutoRestorer) restoredBy(ctx context.Context, pod *corev1.Pod) (res
 		return restoredRef{container: rec.Container, checkpoint: rec.Checkpoint, failed: rec.Failed}, true, nil
 	}
 	key := pod.Annotations[webhook.CRIUGroupAnnotation]
-	if key == "" || !isGroupPlaceholder(pod) {
+	if key == "" || (!isGroupPlaceholder(pod) && pod.Annotations[nscapture.SessionAnnotation] != key) {
 		return restoredRef{}, false, nil
 	}
 	container, err := c.groupRestoredContainer(ctx, key, pod.UID)
@@ -128,11 +129,20 @@ func (c *criuAutoRestorer) restoredEngineGone(ctx context.Context, pod *corev1.P
 	if _, err := os.Stat("/host/proc"); err == nil {
 		procBase = "/host/proc"
 	}
+	if root, ok := c.restoredRootOf(info.ID); ok {
+		// The engine is the restored tree: its root ended, the engine is
+		// gone, whatever else of the pod holds a GPU.
+		if processEnded(procBase, root.PID, root.Start) {
+			return fmt.Sprintf("the restored process tree's root (pid %d) has ended", root.PID), true
+		}
+		return "", false
+	}
 	if !onlyPlaceholderLeft(procBase, int(info.PID)) {
 		return "", false
 	}
-	// A GPU process of the pod anywhere (the restored tree may hang off
-	// another parent) means the engine runs.
+	// No record of the restored root (a restore by an agent before this
+	// one): a GPU process of the pod anywhere (the restored tree may hang
+	// off another parent) means the engine runs.
 	if gpuPID, err := c.a.gpuProcessInSamePidNS(ctx, procBase, int(info.PID)); err != nil || gpuPID != 0 {
 		return "", false
 	}
@@ -179,6 +189,10 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 		return
 	}
 	cause = c.a.onPodGPUFault(ctx, pod, probedContainer(pod), cause, logrus.NewEntry(c.a.log))
+	if strings.HasPrefix(ref.group, nscapture.RecordKeyPrefix) {
+		c.endNamespaceRestore(ctx, pod, ref.group, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "record": ref.group}))
+		return
+	}
 	if ref.group != "" {
 		c.endGroup(ctx, pod, ref.group, true, true, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
 		return

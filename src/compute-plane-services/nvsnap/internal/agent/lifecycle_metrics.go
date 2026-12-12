@@ -50,6 +50,10 @@ const (
 	// eventTeardownDeadline: a restored rank's pod was killed before every
 	// rank of its restore had exited (teardown_barrier.go).
 	eventTeardownDeadline = "NvsnapTeardownDeadline"
+	// eventRuleRecaptureSpent: the recapture of an older-rule record was
+	// refused in the namespaces admission held for it, and spent: the
+	// configuration starts cold until its record is retired.
+	eventRuleRecaptureSpent = "NvsnapRuleRecaptureSpent"
 )
 
 // podEvent records an event on pod; nothing without a kube client.
@@ -302,10 +306,18 @@ func recordRestoreHistory(d map[string]string, id string, at time.Time, took tim
 		return false
 	}
 	stamp := at.UTC().Format(time.RFC3339) + "=" + strconv.FormatFloat(took.Seconds(), 'f', 1, 64)
+	entries := strings.Fields(d[groupRestoresKey])
 	if leader != "" {
 		stamp += "=" + string(leader)
+		// One entry per restore: a namespace restore is recorded by any
+		// driver, possibly more than once.
+		for _, e := range entries {
+			if strings.HasSuffix(e, "="+string(leader)) {
+				return false
+			}
+		}
 	}
-	entries := append(strings.Fields(d[groupRestoresKey]), stamp)
+	entries = append(entries, stamp)
 	if len(entries) > groupRestoresMax {
 		entries = entries[len(entries)-groupRestoresMax:]
 	}

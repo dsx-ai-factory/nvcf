@@ -86,10 +86,8 @@ const (
 // way for, that only a new capture changes.
 func recordFinal(d map[string]string) bool {
 	switch d["state"] {
-	case criuGroupStateComplete, criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed:
+	case criuGroupStateComplete, criuGroupStateFailed, criuGroupStateRestoreFailed, criuGroupStateGPUShareFailed, criuGroupStateAbandoned:
 		return true
-	case criuGroupStateVerifying:
-		return d[groupAbandonedKey] != ""
 	}
 	return false
 }

@@ -300,7 +300,7 @@ func TestReaperRetiresEarlyWhileTheDiskIsLow(t *testing.T) {
 	}
 }
 
-// Records left "verifying" after their namespaces went, marked abandoned,
+// Records left "verifying" after their namespaces went, now abandoned,
 // kept 2.5 TB of checkpoints per node for 11 days. An abandoned record
 // names nothing; one still being verified, or still capturing, does.
 func TestRetirableCheckpointsByRecordState(t *testing.T) {
@@ -310,7 +310,7 @@ func TestRetirableCheckpointsByRecordState(t *testing.T) {
 		writeCheckpoint(t, dir, id, now.Add(-5*time.Hour), true)
 	}
 	kc := fake.NewSimpleClientset(
-		diskTestRecord("a", map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "gone", groupAbandonedKey: now.Format(time.RFC3339), "size": "1", "checkpoint.0": "abandoned"}),
+		diskTestRecord("a", map[string]string{"state": criuGroupStateAbandoned, "sourceNamespace": "gone", groupAbandonedKey: now.Format(time.RFC3339), "size": "1", "checkpoint.0": "abandoned"}),
 		diskTestRecord("v", map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "live", "size": "1", "checkpoint.0": "verifying"}),
 		diskTestRecord("c", map[string]string{"state": criuGroupStateCapturing, "size": "1", "checkpoint.0": "capturing"}),
 	)

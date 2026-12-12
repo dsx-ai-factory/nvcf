@@ -44,6 +44,7 @@ var notRecoveryRecords = map[string]string{
 	".disk-wanted":     "the free space a capture on this directory's filesystem needs; meaningless for another filesystem",
 	".cachedir-ready":  "readiness of cachedir captures stored in this directory, data that moves with it",
 	"gpushare-pods":    "per-pod gpushare stores in this directory; the gpushare-store preflight refuses a pod whose store is elsewhere",
+	".restored-roots":  "the restored tree's root per container, read by the restored-pod watch; without it the watch reads the pod's GPU processes instead (restoredEngineGone)",
 }
 
 // rootChangeTests drive each kind of recovery record across a checkpoint

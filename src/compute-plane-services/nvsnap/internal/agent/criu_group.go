@@ -28,6 +28,7 @@ import (
 	"errors"
 	"fmt"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"maps"
 	"slices"
 	"strconv"
@@ -44,6 +45,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -199,37 +201,6 @@ func recordProcessConfig(data map[string]string, i int, pod *corev1.Pod, contain
 	data[fmt.Sprintf("processConfig.%d", i)] = pc
 }
 
-// groupUnusedVolumesKey holds, comma-separated, the emptyDir volumes every
-// placeholder of the group skips filling (webhook.GroupUnusedVolumes).
-const groupUnusedVolumesKey = "unusedVolumes"
-
-// recordUnusedVolumes decides, from the members' dumps, the volumes the
-// group's placeholders skip filling, and records them in data; it records
-// none, and logs why, when the group skips nothing. members holds the
-// ranks first, then the companions, in results' order.
-func recordUnusedVolumes(data map[string]string, members []*corev1.Pod, ranks int, companionContainers map[string]string, results []*CheckpointResult, log *logrus.Entry) {
-	uses := make([]webhook.MemberVolumeUse, len(results))
-	for i, r := range results {
-		ctr := companionContainers[members[i].Name]
-		if i < ranks {
-			ctr = gpuContainer(members[i])
-		}
-		u := webhook.MemberVolumeUse{Pod: members[i], Container: ctr,
-			Large: webhook.VolumesAt(members[i], ctr, r.LargeEmptyDirs)}
-		if r.UsedMounts != nil {
-			u.Used = webhook.VolumesAt(members[i], ctr, *r.UsedMounts)
-		}
-		uses[i] = u
-	}
-	unused, why := webhook.GroupUnusedVolumes(uses)
-	if len(unused) == 0 {
-		log.WithField("reason", why).Info("CRIU group capture: its restores run all their setup")
-		return
-	}
-	data[groupUnusedVolumesKey] = strings.Join(unused, ",")
-	log.WithField("volumes", unused).Info("CRIU group capture: no restored process uses these volumes, too large to copy; its restores skip filling them")
-}
-
 // processConfigRecordBudget bounds the room the members' process
 // configurations take in a group record, a ConfigMap of at most 1 MiB that
 // also holds the members' failures (groupReasonMax). A Dynamo worker's is
@@ -250,8 +221,10 @@ func nodeRefusalsHold(d map[string]string, now time.Time) bool {
 }
 
 // parseCRIUGroup reads a complete group record.
+// A record of any schema version is not one: v1 records carry none, and
+// namespace capture's (schemaVersion 2) are read by internal/nscapture.
 func parseCRIUGroup(key string, data map[string]string) (webhook.CRIUGroup, bool) {
-	if !recordUsable(data) {
+	if _, versioned := data[nscapture.SchemaVersionKey]; versioned || !recordUsable(data) {
 		return webhook.CRIUGroup{}, false
 	}
 	if n, _ := strconv.Atoi(data["stalls"]); n >= criuGroupMaxStalls {
@@ -281,9 +254,6 @@ func parseCRIUGroup(key string, data map[string]string) (webhook.CRIUGroup, bool
 	}
 	if at, err := time.Parse(time.RFC3339, data[groupLeavingAtKey]); err == nil && data[groupLeavingKey] != "" {
 		g.Leaving, g.LeavingAt = strings.Split(data[groupLeavingKey], ","), at
-	}
-	if v := data[groupUnusedVolumesKey]; v != "" {
-		g.UnusedVolumes = strings.Split(v, ",")
 	}
 	return g, true
 }
@@ -389,6 +359,9 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 		if !a.identityRecordVisible(target, cm.Data) {
 			return webhook.CRIUGroup{}, false
 		}
+		if a.verifyNotAdmitted(ctx, target, cm.Data) {
+			return webhook.CRIUGroup{}, false
+		}
 		g, ok := parseCRIUGroup(target, cm.Data)
 		if !ok {
 			a.recordNotUsed(target, cm.Data)
@@ -396,11 +369,27 @@ func (a *Agent) lookupCRIUGroup(ctx context.Context, key string) (webhook.CRIUGr
 		g.Slots = slots
 		return g, ok
 	}
+	if a.verifyNotAdmitted(ctx, key, cm.Data) {
+		return webhook.CRIUGroup{}, false
+	}
 	g, ok := parseCRIUGroup(key, cm.Data)
 	if !ok {
 		a.recordNotUsed(key, cm.Data)
 	}
 	return g, ok
+}
+
+// verifyNotAdmitted reports a capture being verified that admission does
+// not restore from: its verification ended with its namespace
+// (verify_abandoned.go), so a same-named namespace is another instance,
+// or its namespace cannot be read, so that is not known.
+func (a *Agent) verifyNotAdmitted(ctx context.Context, key string, d map[string]string) bool {
+	ended, err := a.criuRestorer().verifyEndedForAdmission(ctx, d)
+	if err != nil {
+		a.log.WithError(err).WithFields(logrus.Fields{"criuGroup": key, "namespace": d["sourceNamespace"]}).
+			Warn("CRIU group restore: cannot read the namespace of the capture being verified; cold start")
+	}
+	return ended || err != nil
 }
 
 // recordNotUsed logs, once per record and reason, why a complete group
@@ -1144,7 +1133,6 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 		if c.a.gpushareEnabledFor(ranks[0]) {
 			data["gpushare"] = "true"
 		}
-		recordUnusedVolumes(data, members, len(ranks), companionContainers, results, log)
 		if aliases != "" {
 			data["serviceAddrs"] = aliases
 		}
@@ -1457,35 +1445,78 @@ func (c *criuAutoRestorer) groupAliases(ctx context.Context, key, scope string, 
 // criuGroupRecaptures reports whether a group record lets its
 // configuration be captured again by an agent running node bundle
 // version bundle: its capture failed under another bundle version, or its
-// restore failed, and attempts remain; or its capture stopped without
-// finishing.
+// restore failed, or its verification was abandoned, and attempts remain
+// (captureBudgetLeft); or its capture stopped without finishing.
 func criuGroupRecaptures(data map[string]string, now time.Time, bundle string) bool {
-	n, _ := strconv.Atoi(data["captures"])
+	left := captureBudgetLeft(data, false)
 	switch data["state"] {
 	case criuGroupStateFailed, criuGroupStateGPUShareFailed:
-		return n < criuGroupMaxCaptures && data[groupAgentBundleKey] != bundle
-	case criuGroupStateRestoreFailed:
-		return n < criuGroupMaxCaptures
+		// A namespace capture failed as an ordered start under the
+		// earlier timing rule (pod creation times; a pod replaced late
+		// read as one) is captured again once, even with its attempts
+		// spent: the spec rule decides it now, before any freeze. The
+		// recapture replaces the record, which then carries no
+		// orderedStart key, so it is never recaptured on this ground
+		// again.
+		if captureBudgetLeft(data, true) && orderedStartUnderTimingRule(data) {
+			return true
+		}
+		// A quiesce refused for a count a scan took at one moment
+		// (nsRacyRefusalKey): tried again under the same bundle, within
+		// the attempts, so that the refusal is the configuration's only
+		// if it repeats.
+		if left && data[nsRacyRefusalKey] != "" {
+			return true
+		}
+		// A shim busy with NCCL's RDMA files changing through every scan
+		// (nsScanChurnKey): a moment's, tried again under the same
+		// bundle, within the attempts, and never a refusal.
+		if left && data[nsScanChurnKey] != "" {
+			return true
+		}
+		return left && data[groupAgentBundleKey] != bundle
+	case criuGroupStateRestoreFailed, criuGroupStateAbandoned:
+		return left
 	case criuGroupStateVerifying:
 		// Its own instance never got to restore from it.
 		stalls, _ := strconv.Atoi(data["stalls"])
-		return n < criuGroupMaxCaptures && stalls >= criuGroupMaxStalls
+		return left && stalls >= criuGroupMaxStalls
 	case criuGroupStateCapturing:
 		started, err := time.Parse(time.RFC3339, data["startedAt"])
-		return n < criuGroupMaxCaptures && (err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute)
+		return left && (err != nil || now.Sub(started) > criuGroupCaptureTimeout+10*time.Minute)
+	case criuGroupStateComplete:
+		// A namespace capture recorded under an older rule (without its
+		// members' namespace dependence, or with slot fingerprints no pod
+		// admitted now matches) restores nowhere: its configuration is
+		// captured again, or it would start cold for good. The rule
+		// change says nothing bad about the capture, so its spent
+		// attempts do not stop it: once per rule (RuleRecaptureDue; the
+		// claim records the rule), within the abandoned-capture limit,
+		// which stops a configuration whose captures never get to be
+		// verified from being frozen again and again.
+		abandonedN, _ := strconv.Atoi(data[groupAbandonedCapturesKey])
+		return nscapture.RuleRecaptureDue(data) && abandonedN < criuGroupMaxAbandoned
 	}
 	return false
+}
+
+// orderedStartUnderTimingRule reports v2 record data d that the timing
+// rule failed as an ordered start: committed failed with the record's
+// orderedStart key, which only that rule wrote. A refusal under the spec
+// rule (RecordRefusal) carries a refusal class and is not one.
+func orderedStartUnderTimingRule(d map[string]string) bool {
+	return d[nscapture.SchemaVersionKey] == nscapture.SchemaVersion && d["state"] == criuGroupStateFailed &&
+		d["orderedStart"] == "true" && d[nsRefusalClassKey] == ""
 }
 
 // groupRecaptures is criuGroupRecaptures for an instance of namespace ns
 // ("" when not known), with the facts the record cannot hold.
 //
-// Whether the namespace of a capture being verified still exists. Only
-// that namespace restores from such a capture, so once it is gone (the
-// function undeployed, or scaled to zero, before a restore of it had
-// served) the capture can never be verified or retried there, and the
-// configuration would start cold for good. The next Ready instance
-// captures it anew instead.
+// Whether the namespace of a capture being verified has ended
+// (verifyEnded). Only that namespace restores from such a capture, so
+// once it ends the capture is abandoned (verify_abandoned.go), and is
+// read so here before the record says it; likewise a complete capture
+// bound to an ended namespace (boundToEndedNamespace).
 //
 // Whether a preflight refusal is not of namespace ns under this bundle
 // (refusedIn): a namespace it did not refuse is preflighted again,
@@ -1509,20 +1540,56 @@ func (c *criuAutoRestorer) groupRecaptures(ctx context.Context, data map[string]
 		}
 		return !refusedIn(data, uid, bundle), nil
 	}
-	if data["state"] != criuGroupStateVerifying || data["sourceNamespace"] == "" {
-		return false, nil
+	if c.boundToEndedNamespace(ctx, data) {
+		return true, nil
 	}
-	if n, _ := strconv.Atoi(data["captures"]); n >= criuGroupMaxCaptures {
-		return false, nil
-	}
-	return c.namespaceGone(ctx, data["sourceNamespace"]), nil
+	return c.verifyEnded(ctx, data) && criuGroupRecaptures(abandoned(data), time.Now(), bundle), nil
 }
 
-// namespaceGone reports a namespace that no longer exists or is being
-// deleted. Any other error reads as present: a record is only given up on
-// what is known.
-func (c *criuAutoRestorer) namespaceGone(ctx context.Context, name string) bool {
-	ns, err := c.a.kubeClient.CoreV1().Namespaces().Get(ctx, name, metav1.GetOptions{})
+// boundToEndedNamespace reports a complete namespace capture bound to its
+// namespace (it restores only there) whose namespace has ended, recorded
+// by another agent build than this one. Nothing restores from it again:
+// every deployment runs in a new namespace. Under this build's rules the
+// configuration may no longer bind, so it is captured again, once per
+// agent build (the recapture records this build), within the older-rule
+// budget. A capture this build bound stays: capturing again would bind
+// again. Admission reads such a record as none (nsCapture.record), so the
+// new namespace is held for the capture like any namespace without one.
+func (c *criuAutoRestorer) boundToEndedNamespace(ctx context.Context, d map[string]string) bool {
+	bound := d["boundNamespace"]
+	// An unknown build on either side (a node whose bundle is not staged)
+	// is no other build: it would read every record as another's.
+	cur, rec := c.a.currentBundle(), d[groupAgentBundleKey]
+	if d[nscapture.SchemaVersionKey] != nscapture.SchemaVersion || d["state"] != criuGroupStateComplete || bound == "" ||
+		cur == "" || rec == "" || rec == cur || !captureBudgetLeft(d, true) || slices.Contains(boundRecaptureBundles(d), cur) {
+		return false
+	}
+	started, _ := time.Parse(time.RFC3339, d["startedAt"])
+	return c.namespaceEnded(ctx, bound, started)
+}
+
+// boundRecapturesKey, in record data, lists the builds (bundles) that
+// captured the configuration again as a bound capture of an ended
+// namespace (boundToEndedNamespace): each does so once, so an A/B rollout
+// does not take the record back and forth.
+const boundRecapturesKey = "boundRecaptures"
+
+// boundRecapturesMax bounds boundRecapturesKey: the oldest go first.
+const boundRecapturesMax = 16
+
+// boundRecaptureBundles are the builds record data d lists as having
+// captured it again as a bound capture (boundRecapturesKey).
+func boundRecaptureBundles(d map[string]string) []string {
+	if d[boundRecapturesKey] == "" {
+		return nil
+	}
+	return strings.Split(d[boundRecapturesKey], ",")
+}
+
+// goneOrDeleting reports a namespace read as ns, err that does not exist
+// or is being deleted. Any other error reads as present: a record is only
+// given up on what is known.
+func goneOrDeleting(ns *corev1.Namespace, err error) bool {
 	if apierrors.IsNotFound(err) {
 		return true
 	}
@@ -1552,7 +1619,7 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	data := map[string]string{"state": criuGroupStateCapturing, "size": strconv.Itoa(size), "captures": "1",
 		"source": leader.Namespace + "/" + leader.Name, "startedAt": time.Now().UTC().Format(time.RFC3339),
-		groupAgentBundleKey: c.a.currentBundle()}
+		groupAgentBundleKey: c.a.currentBundle(), nsClaimKey: string(uuid.NewUUID())}
 	if drv > 0 {
 		// The driver its key was made with (driver_gate.go).
 		data[recordDriverKey] = strconv.Itoa(drv)
@@ -1574,12 +1641,28 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 	if err != nil {
 		return nil, err
 	}
+	if c.verifyEnded(ctx, prev.Data) {
+		// Its verification ended with its namespace: abandoned first, so
+		// the outcome is counted and the attempt is not spent.
+		c.abandonVerify(ctx, key, prev.Data["sourceNamespace"], prev.Data["startedAt"], time.Now())
+		if prev, err = cms.Get(ctx, record.Name, metav1.GetOptions{}); err != nil {
+			return nil, err
+		}
+		if c.verifyEnded(ctx, prev.Data) {
+			// The abandonment was not written (abandonVerify logged why):
+			// taking the record over now would spend the attempt it gives
+			// back and leave it uncounted. The next attempt or sweep
+			// abandons it, then claims it.
+			return nil, nil
+		}
+	}
 	replace := false
+	boundRecapture := c.boundToEndedNamespace(ctx, prev.Data)
 	again, err := c.groupRecaptures(ctx, prev.Data, leader.Namespace)
 	if err != nil {
 		return nil, err
 	}
-	if !again {
+	if !again && !c.a.structuralRefusalLifted(key, prev.Data) {
 		for _, f := range replaceIf {
 			replace = replace || (replaceableRecord(prev.Data, time.Now()) && f(prev.Data))
 		}
@@ -1592,8 +1675,42 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 		n = 0 // a new configuration: its own attempts
 	}
 	data["captures"] = strconv.Itoa(n + 1)
+	if a := prev.Data[groupAbandonedCapturesKey]; a != "" && !replace {
+		data[groupAbandonedCapturesKey] = a
+	}
+	// The agent configurations a structural refusal was found under: each
+	// tries the configuration once (refusedStickies).
+	if !replace {
+		keepRefusedStickies(data, refusedStickies(prev.Data))
+	}
+	// The builds that captured it again as a bound capture, this one too
+	// when it does now: each once (boundToEndedNamespace).
+	if !replace {
+		bs := boundRecaptureBundles(prev.Data)
+		if boundRecapture {
+			bs = append(bs, c.a.currentBundle())
+		}
+		if len(bs) > boundRecapturesMax {
+			bs = bs[len(bs)-boundRecapturesMax:]
+		}
+		if len(bs) > 0 {
+			data[boundRecapturesKey] = strings.Join(bs, ",")
+		}
+	}
+	// A capture of an older rule's record is that rule's one recapture.
+	if r := prev.Data[nscapture.RuleRecaptureKey]; r != "" && !replace {
+		data[nscapture.RuleRecaptureKey] = r
+	}
+	if nscapture.RuleRecaptureDue(prev.Data) {
+		data[nscapture.RuleRecaptureKey] = nscapture.RecordRule
+	}
 	if prev.Data["reason"] != "" {
 		data["previousReason"] = truncate(prev.Data["reason"], groupReasonMax)
+	}
+	// The last attempt's racy quiesce refusal: this attempt's same refusal
+	// makes it the configuration's (nsEngine.Checkpoint).
+	if r := prev.Data[nsRacyRefusalKey]; r != "" && !replace {
+		data[nsRacyRefusalKey] = r
 	}
 	old := prev.Data
 	prev.Data = data
@@ -1991,15 +2108,12 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 	defer metrics.Active("checkpoint")()
 	capture := time.Now().UTC().Format("20060102T150405.000000000")
 	reqs := make([]CheckpointRequest, 0, len(ranks)+len(companions))
-	// Only an instance of several members restores as a group, whose
-	// placeholders may skip setup.
-	use := len(ranks)+len(companions) > 1
 	// The identity read before the freeze is checked again under it, by
 	// the agent that dumps the rank holding the lease (maybe on another
 	// node).
 	idc := identityCheckFrom(ctx)
 	for i, p := range ranks {
-		req := CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, ContainerName: gpuContainer(p), CaptureID: capture, VolumeUse: use,
+		req := CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, ContainerName: gpuContainer(p), CaptureID: capture,
 			ResetPeersOutside: peerResetFrom(ctx)}
 		if idc != nil && i == idc.Member {
 			req.IdentityCheck = idc
@@ -2008,7 +2122,7 @@ func (c *criuAutoRestorer) checkpointInstance(ctx context.Context, ranks, compan
 	}
 	for _, p := range companions {
 		reqs = append(reqs, CheckpointRequest{Namespace: p.Namespace, PodName: p.Name, ContainerName: companionContainers[p.Name],
-			CaptureID: capture, Companion: true, VolumeUse: use})
+			CaptureID: capture, Companion: true})
 	}
 	if len(reqs) == 1 {
 		// A failed dump puts the pod back as it was.
@@ -2389,13 +2503,22 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			c.failGroup(ctx, leader, key, false, fmt.Errorf("registrations: %w", werr), log)
 			return
 		}
-		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
-		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
-			a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log)
+			if merr := a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log); merr != nil {
+				// Restored, and never Ready unmarked: every rank of
+				// the attempt is deleted, the ones already marked too
+				// (a marked rank left running would serve beside cold
+				// replacements), and their replacements restore again;
+				// the capture is not at fault.
+				c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreNotRun, merr, 0, log)
+				c.endGroup(ctx, leader, key, false, true, merr, log)
+				return
+			}
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
+		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU group restore: restored")
+		c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreRestored, nil, time.Since(t0), log)
 		id := leader.Annotations[webhook.CRIURestoreAnnotation]
 		took, now := time.Since(t0), time.Now()
 		if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
@@ -2768,15 +2891,38 @@ func groupPlaceholders(pods []corev1.Pod, leader *corev1.Pod, key string, includ
 // filled the record's whole reason (2026-10-26).
 const (
 	groupMemberErrorMax = 768
+	groupMemberErrorMin = 96
 	groupReasonMax      = 16 << 10
 )
 
-// memberFailure is one member's part of a group's failure: the start of
-// its error (what failed) and its end (why: a tool's error comes last,
-// after its command line and progress). A failed gpushare resume's error
-// was cut after the progress, losing the cause (2026-11-06).
-func memberFailure(name, err string) string {
-	return name + ": " + truncateMiddle(err, groupMemberErrorMax)
+// memberFailure is one member's part of a group's failure of members
+// members: the start of its error (what failed) and its end (why: a
+// tool's error comes last, after its command line and progress). A failed
+// gpushare resume's error was cut after the progress, losing the cause
+// (2026-11-06). Each member's part is bounded (memberErrorBound) so that
+// every member's fits in a record's reason.
+func memberFailure(name, err string, members int) string {
+	return name + ": " + truncateMiddle(err, memberErrorBound(members))
+}
+
+// memberErrorBound is one member's share of a reason that names the
+// errors of members members: groupMemberErrorMax, less for so many
+// members that their shares would overflow groupReasonMax (with room for
+// the text around them: the failure's header, and the prefixes a cold
+// session and a failed verify add), never under groupMemberErrorMin.
+func memberErrorBound(members int) int {
+	const room = 1 << 10
+	n := groupMemberErrorMax
+	if members > 0 {
+		// Each part also carries its pod's name and a separator.
+		if share := (groupReasonMax-room)/members - 128; share < n {
+			n = share
+		}
+	}
+	if n < groupMemberErrorMin {
+		n = groupMemberErrorMin
+	}
+	return n
 }
 
 // truncateMiddle bounds s to n bytes, keeping its first third and its end,
@@ -2801,15 +2947,49 @@ func truncateMiddle(s string, n int) string {
 
 // membersFailed is the failure of a group operation (what, in session)
 // that failed members of total failed, each named with its own error.
+// The parts are listed whole while they fit in a record's reason
+// (groupReasonMax, less the room memberErrorBound leaves for the text
+// around them); the rest are counted, never cut off unannounced.
 func membersFailed(what, session string, total int, failed []string) error {
-	return fmt.Errorf("%s %s: %d of %d members failed: %s", what, session, len(failed), total, strings.Join(failed, "; "))
+	head := fmt.Sprintf("%s %s: %d of %d members failed: ", what, session, len(failed), total)
+	budget := groupReasonMax - 1<<10 - len(head)
+	var b strings.Builder
+	for i, f := range failed {
+		more := len(failed) - i - 1
+		tail := 0
+		if more > 0 {
+			tail = len(fmt.Sprintf("; and %d more members failed (not listed: the reason's bound)", more+1))
+		}
+		sep := 0
+		if i > 0 {
+			sep = 2
+		}
+		if b.Len()+sep+len(f)+tail > budget {
+			if i > 0 {
+				b.WriteString("; and ")
+			} else {
+				b.WriteString("and ")
+			}
+			fmt.Fprintf(&b, "%d more members failed (not listed: the reason's bound)", len(failed)-i)
+			break
+		}
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(f)
+	}
+	return errors.New(head + b.String())
 }
 
+// truncate bounds s to n bytes, cut at a rune boundary.
 func truncate(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
+	if len(s) <= n {
+		return s
 	}
-	return s
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // groupServiceAddrs returns the Service aliases group key's capture

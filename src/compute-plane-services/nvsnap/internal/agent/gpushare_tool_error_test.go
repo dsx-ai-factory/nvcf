@@ -52,7 +52,7 @@ func TestToolError_LeadsWithWhatFailed(t *testing.T) {
 	if !strings.HasPrefix(msg, want) {
 		t.Fatalf("error starts %q, want %q", msg[:min(len(msg), len(want)+40)], want)
 	}
-	if !strings.Contains(memberFailure("ns/rank-0", "500 Internal Server Error: checkpoint failed: CRIU dump failed (criu-v2): gpushare suspend: "+msg), "err busy (GPU work did not drain) (480 times)") {
+	if !strings.Contains(memberFailure("ns/rank-0", "500 Internal Server Error: checkpoint failed: CRIU dump failed (criu-v2): gpushare suspend: "+msg, 1), "err busy (GPU work did not drain) (480 times)") {
 		t.Error("a group record's cut of the member's error loses the busy pid")
 	}
 	if !strings.Contains(msg, "(command: nvsnap-gpu-suspend --timeout-ms 120000") || !strings.Contains(msg, "; output: pid=") {

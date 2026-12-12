@@ -615,9 +615,9 @@ func TestFailGroup_RecordsOnlyOnItsOwnRecord(t *testing.T) {
 func TestMembersFailedKeepsEveryMember(t *testing.T) {
 	abort := "checkpoint failed: CRIU dump failed (criu-v2): action.sh exited, status=1 " + strings.Repeat("Unseizing 4174664 into 1 | ", 400)
 	failed := []string{
-		memberFailure("fn/worker-0", abort),
-		memberFailure("fn/etcd-0", abort),
-		memberFailure("fn/nats-0", "checkpoint failed: first errors: inet: Unsupported proto 262 for socket 8808bc3 "+strings.Repeat("x", 5000)),
+		memberFailure("fn/worker-0", abort, 3),
+		memberFailure("fn/etcd-0", abort, 3),
+		memberFailure("fn/nats-0", "checkpoint failed: first errors: inet: Unsupported proto 262 for socket 8808bc3 "+strings.Repeat("x", 5000), 3),
 	}
 	reason := truncate(membersFailed("group checkpoint", "s1", 3, failed).Error(), groupReasonMax)
 	if !strings.HasPrefix(reason, "group checkpoint s1: 3 of 3 members failed: fn/worker-0: ") {
@@ -633,13 +633,40 @@ func TestMembersFailedKeepsEveryMember(t *testing.T) {
 	}
 }
 
+// Tens of members each keep their part, start and end, within the
+// record's bound: each member's share shrinks with their number (it was
+// a fixed 768 bytes, so past ~20 members the last ones were cut off).
+func TestMembersFailedFitsTensOfMembers(t *testing.T) {
+	const n = 40
+	var failed []string
+	for i := 0; i < n; i++ {
+		failed = append(failed, memberFailure(fmt.Sprintf("fn/decode-%02d", i), "restore failed: "+strings.Repeat("\u00e9", 2000)+" cause-"+fmt.Sprint(i), n))
+	}
+	reason := "its verify restore ended cold: the restore failed: " + membersFailed("group restore", "s1", n, failed).Error()
+	if len(reason) > groupReasonMax || !utf8.ValidString(reason) {
+		t.Fatalf("reason of %d bytes, valid UTF-8 %v", len(reason), utf8.ValidString(reason))
+	}
+	for i := 0; i < n; i++ {
+		if !strings.Contains(reason, fmt.Sprintf("fn/decode-%02d: restore failed", i)) || !strings.Contains(reason, fmt.Sprintf("cause-%d;", i)) && i < n-1 {
+			t.Fatalf("member %d lost", i)
+		}
+	}
+	if !strings.HasSuffix(reason, fmt.Sprintf("cause-%d", n-1)) {
+		t.Fatal("the last member lost its cause")
+	}
+	// Negative: a few members keep the full share.
+	if memberErrorBound(3) != groupMemberErrorMax || memberErrorBound(10000) != groupMemberErrorMin {
+		t.Fatalf("bounds %d %d", memberErrorBound(3), memberErrorBound(10000))
+	}
+}
+
 // A member's error keeps its end: a tool's own error comes after its
 // command line and its progress, which alone fill the bound.
 func TestMemberFailureKeepsTheEnd(t *testing.T) {
 	err := "500 Internal Server Error: restore failed: gpushare resume: nvsnap-gpu-suspend --hold-gate --fabric-map /w/.fabric-s1 resume " +
 		strings.Repeat("123 ", 60) + ": exit status 1 (output: " + strings.Repeat("pid=883 fabmap /w/out.883: ok 267 fabric handle(s) | ", 12) +
 		"fabric map: 267 handle(s) in /w/out; waiting for /w/in | no /w/in after 600 s)"
-	got := memberFailure("fn/worker-0", err)
+	got := memberFailure("fn/worker-0", err, 1)
 	if !strings.HasPrefix(got, "fn/worker-0: 500 Internal Server Error: restore failed: gpushare resume") {
 		t.Errorf("lost the start: %q", got[:80])
 	}
@@ -649,7 +676,7 @@ func TestMemberFailureKeepsTheEnd(t *testing.T) {
 	if n := len(got) - len("fn/worker-0: "); n != groupMemberErrorMax {
 		t.Errorf("member error of %d bytes, want %d", n, groupMemberErrorMax)
 	}
-	if short := memberFailure("p", "boom"); short != "p: boom" {
+	if short := memberFailure("p", "boom", 1); short != "p: boom" {
 		t.Errorf("a short error changed: %q", short)
 	}
 }
@@ -686,8 +713,9 @@ func TestTruncateMiddleRuneBoundaries(t *testing.T) {
 // A capture being verified restores only into its own namespace. Once that
 // namespace is gone (the function undeployed, or scaled to zero, before a
 // restore of it served), the configuration is captured again by the next
-// Ready instance instead of starting cold for good. While the namespace
-// exists, or the attempts are spent, the record stands.
+// Ready instance instead of starting cold for good, even at its last
+// attempt: an abandoned capture spends none. While the namespace exists,
+// or the abandoned captures are at their bound, the record stands.
 func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 	ctx := context.Background()
 	terminating := metav1.Now()
@@ -707,7 +735,9 @@ func TestGroupRecaptures_VerifyingWithoutItsNamespace(t *testing.T) {
 		{"its namespace exists", verifying("fn", "1"), false},
 		{"its namespace is gone", verifying("gone", "1"), true},
 		{"its namespace is being deleted", verifying("leaving", "1"), true},
-		{"its namespace is gone, attempts spent", verifying("gone", strconv.Itoa(criuGroupMaxCaptures)), false},
+		{"its namespace is gone, at the last attempt", verifying("gone", strconv.Itoa(criuGroupMaxCaptures)), true},
+		{"its namespace is gone, abandoned at the bound", map[string]string{"state": criuGroupStateVerifying, "captures": "3",
+			"sourceNamespace": "gone", groupAbandonedCapturesKey: strconv.Itoa(criuGroupMaxAbandoned - 1)}, false},
 		{"complete, whatever the namespace", map[string]string{"state": criuGroupStateComplete, "captures": "1", "sourceNamespace": "gone"}, false},
 		{"capturing, whatever the namespace", map[string]string{"state": criuGroupStateCapturing, "captures": "1", "startedAt": time.Now().UTC().Format(time.RFC3339), "sourceNamespace": "gone"}, false},
 	} {
@@ -882,6 +912,31 @@ func TestFailGroup_NIXLNodeRefusalsAreBounded(t *testing.T) {
 	}
 	if !recordRestored(cm.Data, "c0", "u/c") || cm.Data[groupNodeRefusalsKey] != "" || cm.Data[groupLastNodeRefusalAtKey] != "" {
 		t.Errorf("record = %v: a restore that ran left the node refusals", cm.Data)
+	}
+}
+
+// So many members that even their smallest shares overflow the record's
+// bound: the reason lists whole parts while they fit and then says how
+// many members it leaves out, rather than being cut off by storage with
+// no notice.
+func TestMembersFailedSaysHowManyMembersItOmits(t *testing.T) {
+	const n = 160
+	var failed []string
+	for i := 0; i < n; i++ {
+		failed = append(failed, memberFailure(fmt.Sprintf("fn/w-%07d", i), strings.Repeat("x", 500)+fmt.Sprintf(" cause-%d.", i), n))
+	}
+	reason := "its verify restore ended cold: the restore failed: " + membersFailed("group restore", "s1", n, failed).Error()
+	if len(reason) > groupReasonMax {
+		t.Fatalf("reason of %d bytes, over the record's bound %d", len(reason), groupReasonMax)
+	}
+	listed := 0
+	for i := 0; i < n; i++ {
+		if strings.Contains(reason, fmt.Sprintf("cause-%d.", i)) {
+			listed++
+		}
+	}
+	if listed == 0 || listed == n || !strings.Contains(reason, fmt.Sprintf("%d more members failed", n-listed)) {
+		t.Fatalf("%d of %d members listed whole; the reason does not say how many it leaves out: …%s", listed, n, reason[len(reason)-120:])
 	}
 }
 

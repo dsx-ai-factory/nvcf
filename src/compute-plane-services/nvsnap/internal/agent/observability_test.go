@@ -265,7 +265,7 @@ func TestTallyCaptureRecords(t *testing.T) {
 		// stuck verifying for a day; its age from startedAt
 		captureRecord(criuGroupConfigMapPrefix+"d", now, map[string]string{"state": "verifying", "agentBundle": "v1", "startedAt": ts(24 * time.Hour)}),
 		// its namespace went before it was verified
-		captureRecord(criuGroupConfigMapPrefix+"g", now, map[string]string{"state": "verifying", "agentBundle": "v1", "startedAt": ts(48 * time.Hour),
+		captureRecord(criuGroupConfigMapPrefix+"g", now, map[string]string{"state": criuGroupStateAbandoned, "agentBundle": "v1", "startedAt": ts(48 * time.Hour),
 			groupAbandonedKey: ts(47 * time.Hour)}),
 		// an alias: no bundle of its own; its age from its creation
 		captureRecord(criuGroupConfigMapPrefix+"e", now.Add(-3*time.Hour), map[string]string{"state": "alias", "alias": "a", "agentBundle": "v2"}),

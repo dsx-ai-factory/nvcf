@@ -393,7 +393,58 @@ is a group record: a ConfigMap naming every member's checkpoint
    still fails after 30 s fails the restore
    (`internal/agent/kube_discovery.go` `writeRegistrations`,
    `writeRestoredRegistrations`, `unregisterRestored`).
-4. A restored GPU rank of a group of more than one pod is held at teardown:
+4. A namespace capture restored into another namespace (namespace capture v2)
+   maps the captured namespace's Services to the new namespace's before
+   any member restores. A restored process keeps the names it built from
+   its namespace, and the captured instance still runs. The capture
+   records every Service of its namespace (`nscapture.RecordedServices`,
+   record key `namespaceServices`; a record without it restores only into
+   its own namespace). For each same-named Service of the new namespace:
+   - a Service with cluster addresses: no `/etc/hosts` line (pinned, it
+     would outlive a recreated Service and reach whatever gets its
+     address); its name goes to cluster DNS. Each captured address (both of a dual-stack Service) moves to the
+     counterpart's of its family in the inet address map, ahead of the
+     single-backend alias. CRIU applies it once, to the sockets the
+     capture had open; no NAT rule is installed for a Service's cluster
+     address (`instanceNATRules`), since what holds it can change after
+     the restore and a rule to one pod would pin a replicated Service;
+   - a headless Service: its names `<svc>.<captured ns>[.svc[.<domain>]]`
+     go into every restored pod's `/etc/hosts`, at the restore's own pods
+     that its counterpart selects, the way names follow pods.
+
+   The cluster domain is taken from the captured pod names or, failing
+   that, from the restored pod's resolver search list; it is never
+   guessed. The restore is refused, naming the reason, when:
+   - a captured Service has no counterpart in the new namespace;
+   - a headless counterpart selects a pod the restore does not restore
+     (its addresses change with a rollout, and `/etc/hosts` cannot follow
+     them);
+   - a captured address has no counterpart of its family;
+   - a captured address that moves is held by another Service anywhere in
+     the cluster (one in the new namespace got it, two there swapped
+     theirs, or a third namespace's got it once the captured Service was
+     gone). The one holder left out is a captured Service still in its
+     namespace at its own captured address. The check was made for a NAT
+     rule on the moved address, which is no longer installed, so it is
+     stricter than it must be: a cold start, never a wrong route;
+   - the namespace has an ExternalName Service (its name resolves only
+     through the captured namespace's DNS record).
+
+   Limits:
+   - a process that uses a captured-namespace-qualified ClusterIP Service
+     name (through cluster DNS) or a cached cluster address reaches the
+     source instance while it lives, or whatever holds that address;
+   - a Service created after the attempt's second read of the namespace,
+     while the members still run, is not recorded; the capture reads the
+     Services again after the dump, and a change (or a failed read) binds
+     it to its namespace;
+   - a headless Service's names are the restore's own pods it selects at
+     the restore; a pod it selects later (a scale-up, an endpoint added by
+     hand) is not among them.
+
+   Code: `internal/agent/restore_services.go`,
+   [design/NAMESPACE-CAPTURE-V2.md](design/NAMESPACE-CAPTURE-V2.md).
+5. A restored GPU rank of a group of more than one pod is held at teardown:
    its placeholder, once its own workload has exited, stays until every rank
    of the same restore has exited too, so no node's IMEX daemon leaves while a
    peer still holds fabric memory imported from it. The pod's grace period
@@ -522,7 +573,8 @@ policies, and enforces retention. An agent that restarts and finds an instance c
 with a rank on its node fails the capture and deletes the instance's pods, so
 their controllers replace them instead of leaving ranks suspended
 (`internal/agent/criu_group_recover.go` `recoverInterruptedCaptures`). A configuration is captured at most
-`criuGroupMaxCaptures` times (3), and gives up restoring after
+`criuGroupMaxCaptures` times (3) not counting captures abandoned with their namespace (at most 3,
+`criuGroupMaxAbandoned`), and gives up restoring after
 `criuGroupMaxStalls` restores that never ran or `criuGroupMaxReplacements`
 replacements (3 each), starting cold from then on (`criu_group.go`).
 
@@ -548,7 +600,7 @@ keys and request data.
 | The checkpoint could not be fetched | The placeholder is deleted so its replacement tries again; not blocked. A pod nothing recreates starts cold in place | `criu_auto_restore.go` (`errCheckpointUnavailable`) |
 | The node bundle version a placeholder mounts cannot be fetched | When no node has it (every peer says so, or has been down for ten minutes and does not serve it, confirmed two minutes later): the checkpoint is blocked, the restore recorded as not run, and the placeholder (an instance's placeholders) deleted; the replacement starts cold. When the fetch has no final answer for 30 minutes: the same, but the checkpoint is blocked only if no peer served the version and the capture record names it | `internal/agent/bundle_versions.go` `fetchBundle`, `bundleFetchFailed`, `restoreWithoutBundle` |
 | A group restore fails | The group's members are deleted. A restore that failed blocks the group's checkpoints and lets the next Ready instance capture anew, unless the capture is verified and has failures to spare (section 3); a restore that never ran keeps them | `criu_group.go` `failGroup`, `endGroup` (`TestFailGroup_RestoreFailureBlocksAndAllowsRecapture`, `TestFailGroup_StallKeepsCheckpointsAndDeletesEveryRank`) |
-| A capture's namespace is removed while it is being verified | Nothing can verify it. The agents' node sweep (every 10 minutes) finds a `verifying` record whose source namespace is gone or terminating and marks it `abandonedAt` with the reason; the record stays `verifying`, and the function status reports it `abandoned`. The one agent that marks it counts the `abandoned` capture outcome. Not done: the sweep runs only on an agent whose default method is CRIU (`criuIsDefault`), and is skipped in a round where the agent cannot list its node's pods; with no such agent, or until a round succeeds, the record stays `verifying` unmarked | `internal/agent/verify_abandoned.go` `resolveAbandonedVerifies`, `abandonVerify` (run by `gpushare_store_reaper.go` `reapNode`); `internal/fnstatus` `StateAbandoned` |
+| A capture's namespace is removed while it is being verified | Nothing can verify it. The agents' node sweep (every 10 minutes) finds a `verifying` record whose source namespace is gone, terminating or created again under the same name, and makes it `abandoned` with the reason. The configuration's next instance captures it again; the abandoned capture does not spend an attempt, and at most 3 are abandoned. The one agent that marks it counts the `abandoned` capture outcome. Not done: the sweep runs only on an agent whose default method is CRIU (`criuIsDefault`), and is skipped in a round where the agent cannot list its node's pods; until a round succeeds the record stays `verifying`, but admission and the next capture already read it as ended (`verifyEnded`), and a claim of it abandons it first | `internal/agent/verify_abandoned.go` `resolveAbandonedVerifies`, `abandonVerify` (run by `gpushare_store_reaper.go` `reapNode`); `internal/fnstatus` `StateAbandoned` |
 | A member ends before the freeze, or a release is not taken | Every member's capture is aborted. Before gpushare's quiesce vote has passed, the instance runs on; after it, the instance's pods are deleted and their replacements start cold | `group_freeze.go` `driveGroupFreeze`; `criu_group.go` `checkpointInstance` (`stopped`), `captureGroup` |
 | A liveness probe would restart a pod during a capture | The webhook widens probes too tight to survive the freeze, on pods a capture may freeze; an instance with a tighter probe is not captured | `internal/webhook/liveness.go` `livenessBudgetPatches`; `criu_group_guard.go` `freezeTolerated` |
 | The captured pod's model volume is missing at restore | The instance starts cold | `internal/webhook/model_volume.go` `placeholderModelPatches` |
