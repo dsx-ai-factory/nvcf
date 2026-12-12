@@ -308,7 +308,8 @@ func TestChatCompletionsStreamRelaysUpstreamChunksVerbatim(t *testing.T) {
 		t,
 		e,
 		"/v1/chat/completions",
-		`{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hi"}],"stream":true}`,
+		`{"model":"fn-alpha/company-name/model-name","messages":[{"role":"user","content":"hi"}],"stream":true,`+
+			`"stream_options":{"include_usage":true}}`,
 	)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	<-upstream.requests

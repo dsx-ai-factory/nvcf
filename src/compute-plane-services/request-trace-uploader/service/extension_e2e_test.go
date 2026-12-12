@@ -839,9 +839,10 @@ func TestARecordQueuedByACutOffHandlerIsFlushedAndSubmitted(t *testing.T) {
 	})
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	exporter := newCapture(t, fake)
 	health, base := listen(t)
@@ -892,9 +893,10 @@ func TestAFinalFlushKeepsItsTimeWhenAHandlerOverstays(t *testing.T) {
 	})
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	exporter := newCapture(t, fake)
 	health, base := listen(t)
@@ -1058,9 +1060,10 @@ func TestAStuckPeriodicFlushLeavesTheFinalFlushItsTime(t *testing.T) {
 	})
 	fake := backendtest.NewFake()
 	fake.SetCapabilities(backend.Capabilities{
-		AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-		Exports:         true,
-		MaxBatchFiles:   16,
+		ConcurrentDestinations: true,
+		AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+		Exports:                true,
+		MaxBatchFiles:          16,
 	})
 	exporter := newCapture(t, fake)
 	health, base := listen(t)
@@ -1129,9 +1132,10 @@ func TestAHijackedHandlerFinishesBeforeTheFinalFlush(t *testing.T) {
 		})
 		fake := backendtest.NewFake()
 		fake.SetCapabilities(backend.Capabilities{
-			AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-			Exports:         true,
-			MaxBatchFiles:   16,
+			ConcurrentDestinations: true,
+			AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+			Exports:                true,
+			MaxBatchFiles:          16,
 		})
 		exporter := newCapture(t, fake)
 		health, base := listen(t)
@@ -1262,9 +1266,10 @@ func TestTheExtensionStopsBesideTheDrainWait(t *testing.T) {
 			})
 			fake := backendtest.NewFake()
 			fake.SetCapabilities(backend.Capabilities{
-				AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-				Exports:         true,
-				MaxBatchFiles:   16,
+				ConcurrentDestinations: true,
+				AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+				Exports:                true,
+				MaxBatchFiles:          16,
 			})
 			exporter := newCapture(t, fake)
 			health, base := listen(t)
@@ -1399,9 +1404,10 @@ func TestTheFinalFlushHookAccountsForEveryQueuedRecord(t *testing.T) {
 			})
 			fake := backendtest.NewFake()
 			fake.SetCapabilities(backend.Capabilities{
-				AcceptedFormats: []backend.Format{backend.FormatGzipJSONL},
-				Exports:         true,
-				MaxBatchFiles:   16,
+				ConcurrentDestinations: true,
+				AcceptedFormats:        []backend.Format{backend.FormatGzipJSONL},
+				Exports:                true,
+				MaxBatchFiles:          16,
 			})
 			exporter := newCapture(t, fake)
 			health, base := listen(t)
