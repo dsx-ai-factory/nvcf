@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -314,6 +315,18 @@ func seedCmd(args []string) {
 			}
 		}
 	}
+	if verify && *from == "" {
+		// Refused: the destination is left exactly as it is (its root's
+		// mode, its index, what it holds) and the engine starts cold. One
+		// that is not there is made, empty and open, as an empty one is.
+		if _, err := os.Lstat(*to); errors.Is(err, os.ErrNotExist) {
+			if err := os.MkdirAll(*to, 0o777); err == nil {
+				_ = os.Chmod(*to, 0o777)
+			}
+		}
+		fmt.Printf("nvsnap: %s is not seeded; the destination is left as it was and the engine starts without it\n", *label)
+		return
+	}
 	_ = os.MkdirAll(*to, 0o777)
 	if *from != "" && *links != "" {
 		afterSeedCheck()
@@ -323,15 +336,7 @@ func seedCmd(args []string) {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed links:", err)
 		}
 	}
-	switch {
-	case *keepOwners:
-	case verify && *from == "":
-		// Nothing was seeded: what the destination holds is left as it
-		// is; only the destination itself is opened, as an empty one is.
-		if fi, err := os.Stat(*to); err == nil && fi.Mode().Perm() != 0o777 {
-			_ = os.Chmod(*to, 0o777)
-		}
-	default:
+	if !*keepOwners {
 		openToAll(*to)
 	}
 	files := listFiles(*to, *index)
@@ -584,7 +589,14 @@ func seedStaged(before seedSource, from, to, marker, manifest string, exact bool
 		done()
 		return "cannot write the journal: " + err.Error()
 	}
-	if err := j.run(to, exact); err != nil {
+	if made, err := j.run(to, exact); err != nil {
+		if made == 0 {
+			// No step was made: nothing to undo. The copy, the aside
+			// and the journal (in the aside) go; the destination is as
+			// it was.
+			done()
+			return "cannot move the copy into place: " + err.Error()
+		}
 		if uerr := j.undo(to); uerr != nil {
 			// The journal stays, and with it everything set aside: the
 			// next seed undoes the move before anything is removed.
@@ -698,78 +710,294 @@ func (j *seedJournal) meta(root, dir, src string) error {
 	return nil
 }
 
-// run makes the steps in order, every path resolved under root (os.Root:
-// no link the destination holds leads out of it).
-func (j *seedJournal) run(root string, exact bool) error {
-	r, err := os.OpenRoot(root)
+// beneath resolves paths under a root directory without following a
+// symbolic link in any component (openat2 RESOLVE_BENEATH |
+// RESOLVE_NO_SYMLINKS): no link the destination holds, planted by the
+// engine or by an earlier writer, leads a step out of it or onto
+// another file. Owner and mode changes are made on the opened file.
+type beneath struct{ fd int }
+
+const beneathResolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
+
+func openBeneath(root string) (*beneath, error) {
+	fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: root, Err: err}
+	}
+	return &beneath{fd: fd}, nil
+}
+
+func (b *beneath) close() { _ = unix.Close(b.fd) }
+
+// openat2 is unix.Openat2; tests make it fail as a kernel or seccomp
+// profile without it does.
+var openat2 = unix.Openat2
+
+// openat2Missing: openat2 failed with ENOSYS or EPERM once.
+var openat2Missing atomic.Bool
+
+// open opens rel under the root (flags as open(2)). Where openat2 is
+// missing (ENOSYS: a kernel before 5.6) or denied (ENOSYS or EPERM: a
+// seccomp profile), found once per process, rel is walked instead.
+func (b *beneath) open(rel string, flags int) (int, error) {
+	if !openat2Missing.Load() {
+		fd, err := openat2(b.fd, rel, &unix.OpenHow{Flags: uint64(flags | unix.O_CLOEXEC), Resolve: beneathResolve})
+		if err == nil {
+			return fd, nil
+		}
+		if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EPERM) {
+			return -1, &fs.PathError{Op: "openat2", Path: rel, Err: err}
+		}
+		openat2Missing.Store(true)
+	}
+	fd, err := b.walk(rel, flags)
+	if err != nil {
+		return -1, &fs.PathError{Op: "openat", Path: rel, Err: err}
+	}
+	return fd, nil
+}
+
+// walk opens rel one component at a time from the root, each directory
+// with openat O_NOFOLLOW, as openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS
+// resolves it: a link anywhere on the way, the last component included,
+// is refused with ELOOP, and ".." with EXDEV (journal paths are clean
+// and have none).
+func (b *beneath) walk(rel string, flags int) (int, error) {
+	if rel == "." {
+		// The root itself: a directory (openBeneath), never a link.
+		return unix.Openat(b.fd, ".", flags|unix.O_CLOEXEC, 0)
+	}
+	parts := strings.Split(rel, "/")
+	dir := b.fd
+	defer func() {
+		if dir != b.fd {
+			_ = unix.Close(dir)
+		}
+	}()
+	for i, c := range parts {
+		if c == "" || c == "." || c == ".." {
+			return -1, unix.EXDEV
+		}
+		if i == len(parts)-1 {
+			return noLinkAt(dir, c, flags)
+		}
+		next, err := noLinkAt(dir, c, unix.O_PATH|unix.O_DIRECTORY)
+		if err != nil {
+			return -1, err
+		}
+		if dir != b.fd {
+			_ = unix.Close(dir)
+		}
+		dir = next
+	}
+	return -1, unix.EINVAL // not reached: rel has a last component
+}
+
+// noLinkAt opens name in dir without following it: a link is ELOOP,
+// whatever the flags (O_PATH|O_NOFOLLOW would open the link itself,
+// O_DIRECTORY|O_NOFOLLOW would say ENOTDIR).
+func noLinkAt(dir int, name string, flags int) (int, error) {
+	isLink := func() bool {
+		var st unix.Stat_t
+		return unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK
+	}
+	fd, err := unix.Openat(dir, name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if (errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)) && isLink() {
+			return -1, unix.ELOOP
+		}
+		return -1, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		_ = unix.Close(fd)
+		return -1, unix.ELOOP
+	}
+	return fd, nil
+}
+
+// parent opens rel's directory (O_PATH) and returns it with rel's name.
+func (b *beneath) parent(rel string) (int, string, error) {
+	fd, err := b.open(filepath.Dir(rel), unix.O_PATH|unix.O_DIRECTORY)
+	return fd, filepath.Base(rel), err
+}
+
+// lstat is rel's own status, a link not followed.
+func (b *beneath) lstat(rel string) (unix.Stat_t, error) {
+	var st unix.Stat_t
+	if rel == "." {
+		return st, unix.Fstat(b.fd, &st)
+	}
+	dir, name, err := b.parent(rel)
+	if err != nil {
+		return st, err
+	}
+	defer func() { _ = unix.Close(dir) }()
+	if err := unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return st, &fs.PathError{Op: "lstat", Path: rel, Err: err}
+	}
+	return st, nil
+}
+
+// mkdirAll makes rel's directories one by one; an existing component
+// that is a link is refused by the next open.
+func (b *beneath) mkdirAll(rel string, perm uint32) error {
+	if rel == "." {
+		return nil
+	}
+	cur := "."
+	for _, c := range strings.Split(rel, "/") {
+		dir, err := b.open(cur, unix.O_PATH|unix.O_DIRECTORY)
+		if err != nil {
+			return err
+		}
+		err = unix.Mkdirat(dir, c, perm)
+		_ = unix.Close(dir)
+		if err != nil && !errors.Is(err, unix.EEXIST) {
+			return &fs.PathError{Op: "mkdirat", Path: filepath.Join(cur, c), Err: err}
+		}
+		cur = filepath.Join(cur, c)
+	}
+	// The whole path, as a directory reached without a link.
+	fd, err := b.open(rel, unix.O_PATH|unix.O_DIRECTORY)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = r.Close() }()
-	for _, s := range j.Steps {
-		if s.Meta != nil {
-			info, err := r.Lstat(s.Src)
-			if err != nil {
-				return err
-			}
-			st, ok := info.Sys().(*syscall.Stat_t)
-			if !ok {
-				continue
-			}
-			if os.Geteuid() == 0 {
-				if err := r.Lchown(s.To, int(st.Uid), int(st.Gid)); err != nil && exact {
-					return err
-				}
-			}
-			if exact {
-				// After the chown, which clears setuid and setgid.
-				if err := r.Chmod(s.To, fs.FileMode(st.Mode&0o777)|unixModeBits(st.Mode)); err != nil {
-					return err
-				}
-			}
-			continue
+	return unix.Close(fd)
+}
+
+// rename moves from to to, both under the root; the final names are
+// renamed as they are (a link is moved, never followed).
+func (b *beneath) rename(from, to string) error {
+	fd, fn, err := b.parent(from)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	td, tn, err := b.parent(to)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(td) }()
+	if err := unix.Renameat(fd, fn, td, tn); err != nil {
+		return &os.LinkError{Op: "renameat", Old: from, New: to, Err: err}
+	}
+	return nil
+}
+
+// setOwnerMode gives rel, a directory under the root reached without a
+// link, owner uid:gid (when root; reported when exact) and, when mode
+// is set, mode (permission and setuid, setgid and sticky bits), on the
+// opened directory.
+func (b *beneath) setOwnerMode(rel string, uid, gid int, mode uint32, setMode, exact bool) error {
+	fd, err := b.open(rel, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	if os.Geteuid() == 0 {
+		if err := unix.Fchown(fd, uid, gid); err != nil && exact {
+			return &fs.PathError{Op: "fchown", Path: rel, Err: err}
 		}
-		if err := beforeSeedRename(filepath.Join(root, s.From), filepath.Join(root, s.To)); err != nil {
-			return err
-		}
-		if err := r.MkdirAll(filepath.Dir(s.To), 0o700); err != nil {
-			return err
-		}
-		if err := r.Rename(s.From, s.To); err != nil {
-			return err
+	}
+	if setMode {
+		// After the chown, which clears setuid and setgid.
+		if err := unix.Fchmod(fd, mode&0o7777); err != nil {
+			return &fs.PathError{Op: "fchmod", Path: rel, Err: err}
 		}
 	}
 	return nil
 }
 
-// unixModeBits maps setuid, setgid and sticky of a stat mode to
-// fs.FileMode.
-func unixModeBits(m uint32) fs.FileMode {
-	var out fs.FileMode
-	if m&syscall.S_ISUID != 0 {
-		out |= fs.ModeSetuid
+// run makes the steps in order, every path resolved under root without
+// following a link (beneath), and returns how many it made: a change
+// counts once it is tried (it may be part made), a rename once it is
+// made.
+func (j *seedJournal) run(root string, exact bool) (made int, err error) {
+	b, err := openBeneath(root)
+	if err != nil {
+		return 0, err
 	}
-	if m&syscall.S_ISGID != 0 {
-		out |= fs.ModeSetgid
+	defer b.close()
+	for _, s := range j.Steps {
+		if s.Meta != nil {
+			st, err := b.lstat(s.Src)
+			if err != nil {
+				return made, err
+			}
+			made++
+			if err := b.setOwnerMode(s.To, int(st.Uid), int(st.Gid), st.Mode, exact, exact); err != nil && exact {
+				return made, err
+			}
+			continue
+		}
+		if err := beforeSeedRename(filepath.Join(root, s.From), filepath.Join(root, s.To)); err != nil {
+			return made, err
+		}
+		if err := b.mkdirAll(filepath.Dir(s.To), 0o700); err != nil {
+			return made, err
+		}
+		if err := b.rename(s.From, s.To); err != nil {
+			return made, err
+		}
+		made++
 	}
-	if m&syscall.S_ISVTX != 0 {
-		out |= fs.ModeSticky
+	return made, nil
+}
+
+// check refuses a journal any of whose steps would be resolved through a
+// link: a directory on the way to a rename's names, or a change's
+// directory itself. One such step refuses the whole replay.
+func (j *seedJournal) check(b *beneath) error {
+	for _, s := range j.Steps {
+		if s.Meta != nil {
+			if fd, err := b.open(s.To, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW); err != nil {
+				if !errors.Is(err, unix.ENOENT) {
+					return fmt.Errorf("journal step on %s: %w", s.To, err)
+				}
+			} else {
+				_ = unix.Close(fd)
+			}
+			continue
+		}
+		for _, q := range []string{s.From, s.To} {
+			// The deepest directory of q that is there is reached
+			// without a link.
+			for d := filepath.Dir(q); ; d = filepath.Dir(d) {
+				fd, err := b.open(d, unix.O_PATH|unix.O_DIRECTORY)
+				if err == nil {
+					_ = unix.Close(fd)
+					break
+				}
+				if !errors.Is(err, unix.ENOENT) || d == "." {
+					return fmt.Errorf("journal step %s -> %s: %w", s.From, s.To, err)
+				}
+			}
+		}
 	}
-	return out
+	return nil
 }
 
 // undo puts back, last first, whichever steps were made, every path
-// resolved under root. Undone last first, a rename's From is free again
-// exactly when the rename was made (a later step that took its place is
-// undone before it): one whose From is there was not made; one whose
-// From is gone is moved back from To. Run again after a crash, it does
-// nothing more.
+// resolved under root without following a link; a journal with a step
+// that would be is not replayed at all (check). Undone last first, a
+// rename's From is free again exactly when the rename was made (a later
+// step that took its place is undone before it): one whose From is
+// there was not made; one whose From is gone is moved back from To. Run
+// again after a crash, it does nothing more.
 func (j *seedJournal) undo(root string) error {
-	r, err := os.OpenRoot(root)
+	b, err := openBeneath(root)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = r.Close() }()
+	defer b.close()
+	if err := j.check(b); err != nil {
+		return err
+	}
 	var first error
 	keep := func(err error) {
 		if err != nil && first == nil {
@@ -778,13 +1006,13 @@ func (j *seedJournal) undo(root string) error {
 	}
 	for i := len(j.Steps) - 1; i >= 0; i-- {
 		s := j.Steps[i]
-		if s.Meta != nil {
-			keep(restoreOwnerMode(r, s.To, *s.Meta))
+		if m := s.Meta; m != nil {
+			keep(b.setOwnerMode(s.To, m.UID, m.GID, m.Mode, true, true))
 			continue
 		}
-		if _, err := r.Lstat(s.From); err == nil {
+		if _, err := b.lstat(s.From); err == nil {
 			continue // not made
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		} else if !errors.Is(err, unix.ENOENT) {
 			keep(err)
 			continue
 		}
@@ -792,24 +1020,13 @@ func (j *seedJournal) undo(root string) error {
 			keep(err)
 			continue
 		}
-		if err := r.MkdirAll(filepath.Dir(s.From), 0o700); err != nil {
+		if err := b.mkdirAll(filepath.Dir(s.From), 0o700); err != nil {
 			keep(err)
 			continue
 		}
-		keep(r.Rename(s.To, s.From)) // To gone too: lost, and reported
+		keep(b.rename(s.To, s.From)) // To gone too: lost, and reported
 	}
 	return first
-}
-
-// restoreOwnerMode gives name, under r, back the owner and mode m
-// recorded.
-func restoreOwnerMode(r *os.Root, name string, m seedMeta) error {
-	if os.Geteuid() == 0 {
-		if err := r.Lchown(name, m.UID, m.GID); err != nil {
-			return err
-		}
-	}
-	return r.Chmod(name, fs.FileMode(m.Mode&0o777)|unixModeBits(m.Mode))
 }
 
 // writeSeedJournal writes j into dir, synced, with dir and its parent
@@ -867,7 +1084,7 @@ func readSeedJournal(dir string) (seedJournal, error) {
 	}
 	for _, s := range j.Steps {
 		for _, q := range []string{s.From, s.To, s.Src} {
-			if q != "" && q != "." && !filepath.IsLocal(q) {
+			if q != "" && q != "." && (!filepath.IsLocal(q) || filepath.Clean(q) != q) {
 				return j, fmt.Errorf("journal path %q leaves the destination", q)
 			}
 		}
@@ -970,8 +1187,9 @@ func compileCachesOnly(manifest string) bool {
 }
 
 // makeLinks makes the symbolic links manifest lists under dir: each path,
-// confined to dir, pointing where it pointed in the capture. A link whose
-// path is taken is left as it is.
+// confined to dir, pointing where it pointed in the capture. A link there
+// of another target is replaced; a file or directory there is left as it
+// is.
 func makeLinks(manifest, dir string) error {
 	b, err := os.ReadFile(manifest)
 	if err != nil {
@@ -1032,9 +1250,33 @@ func makeLinksFrom(b []byte, dir string) error {
 		if err := mkdirNoLinks(dir, filepath.Dir(p)); err != nil {
 			return fmt.Errorf("link %q: %w", rel, err)
 		}
-		if err := os.Symlink(target, p); err != nil && !os.IsExist(err) {
+		fi, err := os.Lstat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if err := os.Symlink(target, p); err != nil && !os.IsExist(err) {
+				return err
+			}
+		case err != nil:
 			return err
+		case fi.Mode()&fs.ModeSymlink != 0:
+			// A link of another target (an older seed's, or one the
+			// engine left) is replaced, in one rename: the link points
+			// where the manifest says.
+			if cur, err := os.Readlink(p); err == nil && cur == target {
+				continue
+			}
+			tmp := filepath.Join(filepath.Dir(p), fmt.Sprintf(".%s.nvsnap-link-%d", filepath.Base(p), os.Getpid()))
+			_ = os.Remove(tmp)
+			if err := os.Symlink(target, tmp); err != nil {
+				return err
+			}
+			if err := os.Rename(tmp, p); err != nil {
+				_ = os.Remove(tmp)
+				return err
+			}
 		}
+		// Anything else at the path (a file or directory of the engine's)
+		// is left as it is.
 	}
 	return nil
 }
@@ -1089,6 +1331,9 @@ func copyTreeWith(src, dst string, o copyOpts) error {
 			return nil // best effort: skip what cannot be read
 		}
 		rel, _ := filepath.Rel(src, p)
+		if d.IsDir() && rel != "." && isSeedStaging(d.Name()) {
+			return fs.SkipDir // a seed's staging is never copied, at any depth
+		}
 		defer afterCopyEntry(rel)
 		out := filepath.Join(dst, rel)
 		info, err := d.Info()

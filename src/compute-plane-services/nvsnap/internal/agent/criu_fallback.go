@@ -1416,7 +1416,7 @@ func keepOwner(dst string, info os.FileInfo) {
 // readCachedirManifest returns the manifest of capture dir.
 func readCachedirManifest(dir string) (cachedirManifest, error) {
 	var man cachedirManifest
-	b, err := os.ReadFile(filepath.Join(dir, cachedirManifestFile))
+	b, err := readManifestFile(filepath.Join(dir, cachedirManifestFile))
 	if err != nil {
 		return man, err
 	}

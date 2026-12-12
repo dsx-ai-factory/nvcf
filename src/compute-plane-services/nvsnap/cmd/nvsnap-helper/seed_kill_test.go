@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -141,5 +142,109 @@ func TestSeedStagingIsNeverListedOrPromoted(t *testing.T) {
 		if strings.Contains(s.From+s.To, seedStagingPrefix+"2") {
 			t.Errorf("a step moves another seed's staging: %+v", s)
 		}
+	}
+}
+
+// A source holding a seed's staging below its root (a journal and its
+// set-aside files) is seeded without it, whether the directory above it
+// is new to the destination (moved whole) or merged into one it has.
+func TestSeedNeverInstallsNestedStaging(t *testing.T) {
+	for name, existing := range map[string]bool{"new ancestor": false, "existing ancestor": true} {
+		t.Run(name, func(t *testing.T) {
+			tree, _, marker := seedContents(t, map[string]string{"cache/x.py": "module"})
+			writeTree(t, tree, map[string]string{
+				"cache/" + seedStagingPrefix + "old/" + seedJournalFile: `{"steps":[]}`,
+				"cache/" + seedStagingPrefix + "old/a.py":               "set aside",
+			})
+			dst := t.TempDir()
+			if existing {
+				writeTree(t, dst, map[string]string{"cache/own": "the engine's"})
+			}
+			seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1"})
+			if b, err := os.ReadFile(filepath.Join(dst, "cache", "x.py")); err != nil || string(b) != "module" {
+				t.Fatalf("not seeded: %q, %v", b, err)
+			}
+			if _, err := os.Lstat(filepath.Join(dst, "cache", seedStagingPrefix+"old")); err == nil {
+				t.Errorf("nested staging installed: %v", entries(dst))
+			}
+		})
+	}
+}
+
+// A seed over a link of another target leaves the link pointing where
+// the manifest says.
+func TestSeedReplacesALinkOfAnotherTarget(t *testing.T) {
+	tree, manifest, marker := seedContents(t, map[string]string{"new.so": "new kernel"})
+	if err := os.WriteFile(manifest, []byte(`{"format":"compile-caches","files":[{"path":"new.so","size":10}],"links":{"current":"new.so"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"old.so": "old kernel"})
+	if err := os.Symlink("old.so", filepath.Join(dst, "current")); err != nil {
+		t.Fatal(err)
+	}
+	seed(t, tree, manifest, marker, dst)
+	if got, err := os.Readlink(filepath.Join(dst, "current")); err != nil || got != "new.so" {
+		t.Errorf("current -> %q, %v; want new.so", got, err)
+	}
+}
+
+// A helper killed right after it began the journal (only the temporary
+// file is there) leaves no step made: the retry seeds.
+func TestSeedRetryAfterAKillAtTheJournalSeeds(t *testing.T) {
+	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new module"})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"a.py": "old module"})
+	stage, err := makeSeedStaging(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree(t, stage, map[string]string{"a.py": "new module"})
+	aside, err := makeSeedStaging(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aside, seedJournalFile+".tmp"), []byte(`{"ste`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seed(t, tree, manifest, marker, dst)
+	if b, err := os.ReadFile(filepath.Join(dst, "a.py")); err != nil || string(b) != "new module" {
+		t.Errorf("a.py after the retry: %q, %v; want the seed made", b, err)
+	}
+	for _, p := range entries(dst) {
+		if strings.HasPrefix(p, seedStagingPrefix) {
+			t.Errorf("staging left: %s", p)
+		}
+	}
+}
+
+// A refused seed (its capture withdrawn) leaves the destination exactly
+// as it was (its root's mode, its index, what it holds), logs the
+// refusal and never "seeded": the engine starts cold.
+func TestSeedRefusedLeavesTheDestinationAndSaysSo(t *testing.T) {
+	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new"})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"a.py": "old", "idx": "an older index\n"})
+	if err := os.Chmod(dst, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	was := snapshot(t, dst)
+	_ = os.Remove(marker)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest, "--index", "idx"})
+	os.Stdout = stdout
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	if fi, err := os.Stat(dst); err != nil || fi.Mode().Perm() != 0o750 {
+		t.Errorf("the destination's mode: %v, %v; want 0750", fi.Mode().Perm(), err)
+	}
+	sameSnapshot(t, snapshot(t, dst), was)
+	if strings.Contains(string(out), "nvsnap: seeded") || !strings.Contains(string(out), "is not seeded") {
+		t.Errorf("reported: %s", out)
 	}
 }
