@@ -200,7 +200,7 @@ CUresult cuMemGetAccess(unsigned long long *f, const CUmemLocation *l, CUdevicep
 /* Every mapping: stub_h_at(va, s) is the handle mapped at exactly
  * [va, va + s) (0: none), for mappings made one granule at a time; an
  * unmap must name a mapping's exact range, as the driver requires. */
-static CUdeviceptr stub_mlog_va[1024];
+static CUdeviceptr stub_mlog_va[1024], stub_mlog_was[1024];  /* was: unmapped since */
 static size_t stub_mlog_s[1024];
 static CUmemGenericAllocationHandle stub_mlog_h[1024];
 static int stub_nmlog;
@@ -259,12 +259,17 @@ CUresult cuMemUnmap(CUdeviceptr va, size_t s)
         stub_unmap_failed = 1;
         return CUDA_ERROR_INVALID_VALUE;
     }
-    for (int i = 0; i < stub_nmlog; i++)  /* a logged mapping there: only its exact range */
+    int live = 0, was = 0;
+    for (int i = 0; i < stub_nmlog; i++) {  /* a logged mapping there: only its exact range */
         if (stub_mlog_va[i] == va && stub_mlog_s[i] != s) return CUDA_ERROR_INVALID_VALUE;
+        live |= stub_mlog_va[i] == va;
+        was |= stub_mlog_was[i] == va;
+    }
+    if (was && !live) return CUDA_ERROR_INVALID_VALUE;  /* already unmapped, as the driver refuses */
     for (int i = 0; i < stub_nimp; i++)
         if (stub_imp_va[i] == va) stub_imp_va[i] = 0;
     for (int i = 0; i < stub_nmlog; i++)
-        if (stub_mlog_va[i] == va) stub_mlog_va[i] = 0;
+        if (stub_mlog_va[i] == va) stub_mlog_was[i] = va, stub_mlog_va[i] = 0;
     for (int i = 0; i < stub_nalog; i++)
         if (stub_alog_va[i] == va) stub_alog_va[i] = 0;
     for (int i = 1; i <= NH; i++) {
@@ -1136,6 +1141,27 @@ int main(int argc, char **argv)
         printf("xregs=%d\n", n_xregs);
         return 0;
     }
+    if (!strcmp(c, "rtn_new_remote")) {
+        /* Re-review of #3996: a handle value the driver hands out at
+         * remap (here the fabric-map import, remote_fetch) is a new
+         * handle: an old retain record of that value (unproven) no
+         * longer stands for it, as at w_import. */
+        CUmemFabricHandle old, cur;
+        memset(&old, 0x7e, sizeof(old));
+        memset(&cur, 0x41, sizeof(cur));  /* the stub imports it as handle 201 */
+        pthread_mutex_lock(&mu);
+        PUSH(fmap, ((struct fabmap){ old, cur }));
+        PUSH(imps, ((struct imp){ .app_h = 300, .cur_h = 300, .peer = 0, .fab = 1, .fh = old, .released = 1 }));
+        PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .down = 1 }));
+        PUSH(rtns, ((struct rtn){ 201, 1, 1 }));  /* an earlier handle with that value, retained unproven */
+        int before = rtn_held(201);
+        pthread_mutex_unlock(&mu);
+        char rep[512];
+        do_remap(rep, sizeof(rep), NULL);
+        printf("remap_ok=%d cur=%llu held_before=%d held_after=%d\n", !strncmp(rep, "ok", 2),
+               (unsigned long long)imps[0].cur_h, before, rtn_held(201));
+        return 0;
+    }
     if (!strcmp(c, "deadipc_mixed")) {
         /* Review of #3996 (P3): remap proves "CUDA IPC opens only" again
          * for a dead_ipc import; one also mapped by cuMemMap (after the
@@ -1653,17 +1679,25 @@ int main(int argc, char **argv)
         gate_open();
         return 0;
     }
-    if (!strcmp(c, "xpeers_full_stale")) {
+    if (!strcmp(c, "xpeers_full_stale") || !strcmp(c, "xpeers_full_restored")) {
         /* Review of #3996 (P3): a full table of records whose processes
-         * are gone (here: a live pid with another start time) is pruned
-         * before a new record is refused, so nothing latches. */
+         * are gone ("stale": a pid that exited and was reaped) is pruned
+         * before a new record is refused, so nothing latches.
+         * "restored": a live process whose start time differs, as every
+         * one does after a restore before "load": never pruned (a start
+         * time is compared only at quiesce), so the table latches. */
+        int restored = !strcmp(c, "xpeers_full_restored");
         char st;
         unsigned long long real = 0;
         if (proc_start(getppid(), &st, &real) != 0 || !real) return 4;
+        pid_t gone = fork();
+        if (gone < 0) return 3;
+        if (!gone) _exit(0);
+        waitpid(gone, NULL, 0);
         alloc(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0x10000000);
         pthread_mutex_lock(&mu);
         unsigned long long id = xreg_id(0x10000000, 0);
-        for (int i = 0; i < XPEER_MAX; i++) xpeer_put(1000 + i, getppid(), real + 1);
+        for (int i = 0; i < XPEER_MAX; i++) xpeer_put(1000 + i, restored ? getppid() : gone, restored ? real + 1 : 0);
         int full = n_xpeers;
         xpeer_put(id, getppid(), real);
         printf("full=%d recorded=%d lost=%d\n", full, n_xpeers, xpeers_lost);
@@ -1986,6 +2020,11 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["quiesce"], "ok quiesced", out)
         self.assertEqual(out["xregs"], "0", out)
 
+    def test_handle_from_remap_import_starts_with_no_retain(self):
+        out = self.probe("rtn_new_remote")
+        self.assertEqual((out["remap_ok"], out["cur"], out["held_before"]), ("1", "201", "1"), out)
+        self.assertEqual(out["held_after"], "0", out)
+
     def test_remap_proves_ipc_only_again(self):
         out = self.probe("deadipc_mixed")
         self.assertTrue(out["remap"].startswith("err_import_of_id_77_from_pid_"), out)
@@ -2203,6 +2242,13 @@ class FabricVisible(unittest.TestCase):
         out = self.probe("xpeers_full_stale")
         self.assertEqual((out["full"], out["recorded"], out["lost"]), ("4096", "1", "0"), out)
         self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_full_importer_table_never_prunes_a_live_process_by_start_time(self):
+        # Re-review: after a restore and before "load", every live importer's
+        # start time differs; the prune must not drop it unasked.
+        out = self.probe("xpeers_full_restored")
+        self.assertEqual((out["full"], out["recorded"], out["lost"]), ("4096", "4096", "1"), out)
+        self.assertTrue(out["quiesce"].startswith("err export importers were not all recorded"), out)
 
     def test_live_request_logs_no_stale_reply(self):
         p = subprocess.run([os.path.join(self.tmp, "probe"), "livelog"], capture_output=True, text=True, timeout=60)

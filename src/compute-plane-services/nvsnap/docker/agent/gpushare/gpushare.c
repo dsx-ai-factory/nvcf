@@ -662,15 +662,19 @@ static int xpeers_lost;
 /* Record (or refresh) that pid resolved id; start 0 = unknown (asked,
  * never cleared unasked). An id already gone here (a fabric handle record
  * outlives its allocation) is recorded dead, so that it is asked. */
-/* Record i's process maps nothing of ours: gone, exited (a zombie maps
- * nothing), or its pid names another process now (both start times
- * known and different). Unreadable counts as there (asked). */
-static int xpeer_gone(int i)
+/* Record i's process maps nothing of ours: gone, or exited (a zombie
+ * whose threads are all gone maps nothing). by_start: also when its pid
+ * names another process now (both start times known and different);
+ * only at quiesce, never at the prune: before "load" a restored, live
+ * importer's start time differs too (see do_load). Unreadable counts
+ * as there (asked). */
+static int xpeer_gone(int i, int by_start)
 {
     char st = 0;
     unsigned long long start = 0;
     int ps = proc_start(xpeers[i].pid, &st, &start);
-    return ps == -1 || (ps == 0 && (st == 'Z' || st == 'X' || (xpeers[i].start && start != xpeers[i].start)));
+    return ps == -1 ||
+           (ps == 0 && (st == 'Z' || st == 'X' || (by_start && xpeers[i].start && start != xpeers[i].start)));
 }
 
 static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
@@ -686,7 +690,7 @@ static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
         }
     if (n_xpeers >= XPEER_MAX)  /* full: first drop the records of processes that are gone */
         for (int i = n_xpeers - 1; i >= 0; i--)
-            if (xpeer_gone(i)) DEL(xpeers, i);
+            if (xpeer_gone(i, 0)) DEL(xpeers, i);
     if (n_xpeers == cap_xpeers) {
         void *p = n_xpeers < XPEER_MAX ? realloc(xpeers, (cap_xpeers ? 2 * cap_xpeers : 16) * sizeof(*xpeers)) : NULL;
         if (!p) {
@@ -1022,6 +1026,7 @@ static CUresult fetch_import(int peer, unsigned long long key, int fab, CUmemGen
         snprintf(rep, n, "err no fd");
     }
     if (fd >= 0) close(fd);
+    if (r == CUDA_SUCCESS) rtn_new(*h);  /* a new handle (mu held), as at w_import */
     return r;
 }
 
@@ -1416,9 +1421,12 @@ static CUresult dead_map(struct map *m, char *reply, size_t n)
         return CUDA_ERROR_INVALID_VALUE;
     }
     what = "create the dead allocation";
-    if (!dead_h[dev] && (r = CU(cuMemCreate, &dead_h[dev], g, &p, 0)) != CUDA_SUCCESS) {
-        dead_h[dev] = 0;
-        goto fail;
+    if (!dead_h[dev]) {
+        if ((r = CU(cuMemCreate, &dead_h[dev], g, &p, 0)) != CUDA_SUCCESS) {
+            dead_h[dev] = 0;
+            goto fail;
+        }
+        rtn_new(dead_h[dev]);  /* a new handle, as at w_import */
     }
     while (r == CUDA_SUCCESS && o < m->size) {
         what = "map the dead allocation";
@@ -2081,7 +2089,7 @@ static void do_quiesce(char *reply, size_t n)
         if (!xpeers[i].dead && !changed) continue;
         /* Gone, exited (a zombie maps nothing), or the pid is another
          * process's now: it maps nothing of ours. */
-        if (xpeer_gone(i)) {
+        if (xpeer_gone(i, 1)) {
             DEL(xpeers, i);
             continue;
         }
@@ -2655,6 +2663,7 @@ static CUresult remote_fetch(CUmemFabricHandle *fh, CUmemGenericAllocationHandle
             snprintf(rep, n, "ok");
             CUresult r = REAL(r_import, "cuMemImportFromShareableHandle")(h, &fmap[i].cur, CU_MEM_HANDLE_TYPE_FABRIC);
             if (r == CUDA_SUCCESS) {
+                rtn_new(*h);  /* a new handle (mu held), as at w_import */
                 *fh = fmap[i].cur;
             } else {
                 char o[2 * sizeof(fh->data) + 1], c[sizeof(o)];
@@ -5499,6 +5508,7 @@ static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
         goto free_va;
     }
     pthread_mutex_lock(&mu);
+    rtn_new(h);  /* a new handle, as at w_import */
     /* The mapping holds the memory: track it as released by the app. */
     PUSH(imps, ((struct imp){ .app_h = h, .cur_h = h, .peer = w.pid, .key = w.key, .app_released = 1 }));
     struct map m = { .va = va, .size = w.size, .imp = n_imps - 1, .ipc = 1, .nacc = na };

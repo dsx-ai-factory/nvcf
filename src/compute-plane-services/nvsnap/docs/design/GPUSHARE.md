@@ -734,7 +734,9 @@ rollback.
   not the retained handle, so it refuses too. An import the app released,
   that is mapped nowhere and whose handle no retain may hold, is done: it
   forgets its handle value (`imps_forget`, at every unmap, release and new
-  handle), so a value the driver hands out again never brings it back. An import of this process's own
+  handle), so a value the driver hands out again never brings it back.
+  Every handle the driver hands out (an import, at `remap` too, or a
+  create) starts with no retain record (`rtn_new`). An import of this process's own
   export that was freed or unmapped refuses (`err import of handle N:
   this process's export (id N) was freed or unmapped`), and an import of
   a peer's export asks that peer (`live <id>` on its control socket);
@@ -749,8 +751,9 @@ rollback.
   the exporter has nothing to save for it. So the exporter remembers each
   process on this node that resolved one of its ids (`whose`,
   `whosefab`, `export`, `live`), at most 4096 of them. A full table first
-  drops the records of processes that are gone (the rule below); one it
-  still cannot keep (full, or out of memory) makes every later `quiesce`
+  drops the records of processes that are gone or exited (never by start
+  time: before `load`, a restored, live importer's start time differs
+  too); one it still cannot keep (full, or out of memory) makes every later `quiesce`
   refuse (`err export
   importers were not all recorded`). Its own frees after its `quiesce`
   (`cuMemFree`, as `cuMemUnmap`) wait in the memory gate until the gates
