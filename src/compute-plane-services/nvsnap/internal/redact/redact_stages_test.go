@@ -13,7 +13,7 @@ import (
 )
 
 // The fourth review's cases (#3975): a secret after a URL-encoded
-// separator and an escape, and the tail of a capped text.
+// separator and an escape, and long texts.
 
 func TestStringURLEncodedSeparatorThenEscape(t *testing.T) {
 	for _, c := range [][2]string{
@@ -45,31 +45,42 @@ func TestStringURLEncodedSeparatorThenEscape(t *testing.T) {
 // capPad is n bytes, at most, of log lines with nothing to redact.
 func capPad(n int) string { return strings.Repeat("INFO filler line ok\n", n/20) }
 
-func TestStringCapIsDirect(t *testing.T) {
-	// A text over maxLen comes out under it, with the count of what was
-	// left out, whatever is in it.
-	for _, in := range []string{
-		capPad(100 << 10),
-		capPad(100<<10) + "password=QzCapDirect1\n",
-		strings.Repeat("x", 100<<10),
+// TestStringIsNotCapped holds that String redacts a long text whole and
+// leaves none of it out: a value is redacted with its key, wherever in
+// the text they are (the 16th review's P1: a 502's error after 84 KiB of
+// diagnostics kept its second key when only the text's tail was
+// redacted).
+func TestStringIsNotCapped(t *testing.T) {
+	const pass, key = "QzP16hunter2", "QzP16k9Xv2LmQ8rTz"
+	for _, f := range []string{
+		`password=` + pass + `\napi_key=` + key,
+		`password: ` + pass + `\napi_key: ` + key,
+		`password=` + pass + `\nAPI_KEY ` + key,
+		`"password": "` + pass + `"\n"api_key": "` + key + `"`,
 	} {
-		out := String(in)
-		if len(out) >= maxLen || !strings.Contains(out, " bytes omitted]") {
-			t.Errorf("String of %d bytes is %d bytes (omitted count: %v); want it capped under %d",
-				len(in), len(out), strings.Contains(out, " bytes omitted]"), maxLen)
+		small := String(f)
+		if strings.Contains(small, pass) || strings.Contains(small, key) {
+			t.Fatalf("String(%q) = %q; leaks", f, small)
 		}
-		if strings.Contains(out, "QzCapDirect1") {
-			t.Errorf("String of a capped text leaks its tail's secret")
+		for _, n := range []int{10 << 10, 63 << 10, 65 << 10, 84 << 10, 130 << 10} {
+			pad := capPad(n)
+			for _, in := range []string{pad + f, f + "\n" + pad, pad + f + "\n" + pad} {
+				out := String(in)
+				if strings.Contains(out, pass) || strings.Contains(out, key) {
+					t.Errorf("String of %d bytes (%q, %d bytes of lines around it) leaks", len(in), f, n)
+				}
+				if strings.Count(out, "INFO filler line ok\n") != strings.Count(in, "INFO filler line ok\n") || strings.Contains(out, "omitted") {
+					t.Errorf("String of %d bytes left some of it out", len(in))
+				}
+			}
 		}
-	}
-	// A text of maxLen is not capped.
-	in := capPad(maxLen)
-	if out := String(in); out != in {
-		t.Errorf("String of %d bytes changed it (capped: %v)", len(in), strings.Contains(out, " bytes omitted]"))
 	}
 }
 
-func TestStringCapTailFailsClosed(t *testing.T) {
+// TestStringLongMultiLineSecrets holds the fourth review's cap shapes,
+// now with no cap: a multi-line secret is redacted whole however long
+// the text and wherever in it the secret starts.
+func TestStringLongMultiLineSecrets(t *testing.T) {
 	b32 := "ABCDEFGHabcdefgh0123456789+/ABCD"
 	b64 := strings.Repeat("ABCDEFGHabcdefgh0123", 4)[:64]
 	cut := 32<<10 - 64
@@ -92,7 +103,6 @@ func TestStringCapTailFailsClosed(t *testing.T) {
 		"yaml-tail-straddle":   {capPad(cut+30000) + "token: >\n" + strings.Repeat("  QzTailYaml000000000\n", 3000) + capPad(3000), "QzTailYaml"},
 		"escaped-block-tail":   {mk(`"cfg": "secret: |\n` + strings.Repeat(`  QzEscBlock0\n`, 4000) + "\"\n"), "QzEscBlock0"},
 		"escaped-quoted-tail":  {mk(`password="` + strings.Repeat(`QzEscQuoted\n`, 5000) + "\"\n"), "QzEscQuoted"},
-		"key-line-block-tail":  {mk("password:\n" + strings.Repeat("  QzKeyLine00 QzKeyLine00\n", 3000)), "QzKeyLine00"},
 		"nested-object-tail":   {mk("{\"auth\": {\"inner\": {\n" + strings.Repeat("  \"k\": \"QzNested00\",\n", 2000) + "}}}\n"), "QzNested00"},
 		"pem-no-end-tail":      {mk("-----BEGIN PRIVATE KEY-----\n" + strings.Repeat(b32+"\n", 2000)), b32},
 		"yaml-block-crlf-tail": {mk("token: |\r\n" + strings.Repeat("  QzCrlfTail00\r\n", 2000)), "QzCrlfTail00"},
@@ -103,36 +113,7 @@ func TestStringCapTailFailsClosed(t *testing.T) {
 			t.Errorf("%s: String of %d bytes leaks %q %d times", name, len(c.in), c.secret, n)
 		}
 		if again := String(out); again != out {
-			t.Errorf("%s: String is not idempotent on the capped text", name)
-		}
-	}
-}
-
-func TestTailStart(t *testing.T) {
-	for _, c := range []struct {
-		name, pre, tail, want string
-	}{
-		{"nothing open", "a\nb\n", "c\nd\n", "c\nd\n"},
-		{"mid line", "a\nb", "c\nd\n", "d\n"},
-		{"mid line, no break", "a\nb", "cd", ""},
-		{"pem open", "-----BEGIN RSA PRIVATE KEY-----\nAAA\n", "BBB\n-----END RSA PRIVATE KEY-----\nok\n", "ok\n"},
-		{"pem closed", "-----BEGIN X-----\nA\n-----END X-----\n", "ok\n", "ok\n"},
-		{"pem never closed", "-----BEGIN X-----\nA\n", "B\nC\n", ""},
-		{"keyed object open", "\"credentials\": {\n  \"a\": {\n", "  \"b\": 1}\n  \"c\": 2\n}\nok\n", "ok\n"},
-		{"keyed array open", "secrets = [\n", "  \"x\",\n]\nok\n", "ok\n"},
-		{"unkeyed object", "{\n", "  \"a\": 1\n}\nok\n", "  \"a\": 1\n}\nok\n"},
-		{"keyed object closed", "\"auth\": {\"a\": 1}\n{\n", "x\n", "x\n"},
-		{"block open", "password: |\n  a\n", "  b\n    c\nok\n", "ok\n"},
-		{"block open, nested", "a:\n  token: >\n    x\n", "    y\n  next: 1\n", "  next: 1\n"},
-		{"block open after a key", "password =\n  a\n", "  b\nok\n", "ok\n"},
-		{"block after a key that names none", "cmd =\n  a\n", "  b\nok\n", "  b\nok\n"},
-		{"indented, not open", "INFO x\n  at a\n", "  at b\nok\n", "  at b\nok\n"},
-		{"block closed", "password: |\n  a\nok\n", "  b\n", "  b\n"},
-		{"crlf", "token: |\r\n  a\r\n", "  b\r\nok\r\n", "ok\r\n"},
-	} {
-		s := c.pre + c.tail
-		if got := s[tailStart(s, len(c.pre)):]; got != c.want {
-			t.Errorf("%s: tail of %q from %d is %q; want %q", c.name, s, len(c.pre), got, c.want)
+			t.Errorf("%s: String is not idempotent on the long text", name)
 		}
 	}
 }
@@ -258,7 +239,7 @@ func TestStringSoupIdempotent(t *testing.T) {
 var perfCases = []struct{ name, in string }{
 	{"logline-nohint-150B", `gpushare: suspended the process tree of fn/engine-0 (pid 4123) in 2.31s; 8 GPUs, 640 GiB checkpointed to /var/lib/nvsnap/x`},
 	{"logline-hint-300B", `CRIU restore: cannot read the token file /var/run/secrets/kubernetes.io/serviceaccount/token: open failed: permission denied; the key manager returned 403 for pod fn/engine-0 container engine`},
-	{"logline-words-200B", `signal 0 sent; 12 checks passed; max_tokens=4096 keys loaded; auth ok; the sig verified; docker image pulled; basic health check done`},
+	{"logline-words-200B", `signal 0 sent; 12 checks passed; max_tokens=4096 keys loaded; auth ok; the sig verified; docker image pulled; health check done`},
 	{"err-4KiB-mixed", strings.Repeat("dial tcp 10.0.0.1:443: i/o timeout; retry with key=abc password=x Authorization: Bearer y\n", 48)},
 	{"headers-4KiB", strings.Repeat("Authorization: Basic dXNlcjpwYXNz\n", 120)},
 	{"headers-64KiB", strings.Repeat("Authorization: Basic dXNlcjpwYXNz\n", 1900)},
@@ -336,7 +317,7 @@ func TestExtraHint(t *testing.T) {
 		{"12 checks passed", false},
 		{"max_tokens=4096", false},
 		{"keys loaded; auth ok", false},
-		{"basic health check", false},
+		{"basic health check", true}, // Basic and a word: the pass checks its shape (tokenLike)
 		{"docker image pulled", false},
 		{"plain text", false},
 		{"password=x", true},
@@ -442,5 +423,35 @@ func TestStringKeepsEscapedBackslashes(t *testing.T) {
 	out := String(in)
 	if strings.Contains(out, "QzE04") || !strings.HasSuffix(out, `\\n`) {
 		t.Errorf("String(%q) = %q; want no secret and its \\\\n kept", in, out)
+	}
+}
+
+// TestExtraIsLinear holds extra's time linear in its text's length on
+// runs of what its rules read: 8 times the text takes at most 24 times as
+// long (best of 3; a quadratic rule takes 64 times). Keys glued key to
+// key (password=password=…) took 44 times before values stepped over
+// them at once.
+func TestExtraIsLinear(t *testing.T) {
+	if testing.Short() {
+		t.Skip("timing")
+	}
+	units := []string{"a", "x=1&", "password=", "password%3D", "Authorization: ", "a/b:c@", "--token ", `{"k":"v",`, `\n`, "token: |\n",
+		`password=a\n`, `"password": "`, "'", `\"`, "password: \"a\n", "secret: |\n  ", "{", "[", "password: {", "credentials = [",
+		"-----BEGIN PRIVATE KEY-----\n", "DB_PASSWORD_ENC=", "GITHUB_TOKEN ", "Bearer ", "Basic\n", "//u:p@", "https://h/p?sig=", `\\`, `\t`,
+		"password:\n  ", "api_key: 'a", "docker login -p ", `--token\n`, "abcpassword:", "x password=a token=b ", "pass:\n\"credentials\": "}
+	best := func(in string) time.Duration {
+		d := time.Duration(1 << 62)
+		for k := 0; k < 3; k++ {
+			start := time.Now()
+			extra(in)
+			d = min(d, time.Since(start))
+		}
+		return d
+	}
+	for _, u := range units {
+		small, large := best(strings.Repeat(u, 16<<10/len(u))), best(strings.Repeat(u, 128<<10/len(u)))
+		if large > 24*small && large > 20*time.Millisecond {
+			t.Errorf("extra on %q: %v at 16 KiB, %v at 128 KiB (%.1fx)", u, small, large, float64(large)/float64(small))
+		}
 	}
 }

@@ -322,6 +322,7 @@ go_test(
         "record_retire_test.go",
         "recovery_records_test.go",
         "redact_guard_test.go",
+        "redact_long_reply_test.go",
         "redact_sinks_logger_test.go",
         "redact_sinks_test.go",
         "replay_mounts_test.go",
