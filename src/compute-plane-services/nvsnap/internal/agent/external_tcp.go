@@ -345,3 +345,34 @@ func tcpPeersInNS(pidInNS int, both bool, log *logrus.Entry) ([]net.IP, error) {
 	})
 	return peers, err
 }
+
+// keepPeer reports whether a connection to remote stays across a
+// namespace capture: a member's address (keep) or loopback.
+func keepPeer(keep map[string]bool) func(net.IP) bool {
+	return func(remote net.IP) bool {
+		return remote.IsLoopback() || keep[remote.String()]
+	}
+}
+
+// closeNonMemberTCP destroys every established TCP connection of the
+// network namespace of pid whose peer is not one of members (namespace
+// capture's KeepPeers); nothing with no members given.
+func closeNonMemberTCP(pid int, members []string, log *logrus.Entry) {
+	if len(members) == 0 || pid <= 0 {
+		return
+	}
+	keep := map[string]bool{}
+	for _, m := range members {
+		if ip := net.ParseIP(m); ip != nil {
+			keep[ip.String()] = true
+		}
+	}
+	n, err := destroyTCPInNS(pid, keepPeer(keep), "namespace capture: closed a connection to a non-member before the dump", log)
+	if err != nil {
+		log.WithError(err).Warn("namespace capture: cannot close the connections to non-members; the restore resets them")
+		return
+	}
+	if n > 0 {
+		log.WithField("count", n).Info("namespace capture: closed the connections to non-members before the dump")
+	}
+}

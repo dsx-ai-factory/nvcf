@@ -4,6 +4,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -877,5 +878,38 @@ func TestModelCacheWritesTheSignalAgainUntilItLands(t *testing.T) {
 	case <-saw:
 	default:
 		t.Fatal("the agent never read the signal")
+	}
+}
+
+// A generation the agent did not mark complete (one written before the
+// completeness rule, which may hold a metadata-only replica's tree) is not
+// seeded: the pod downloads.
+func TestModelCacheDoesNotSeedAGenerationNotMarkedComplete(t *testing.T) {
+	cache, to := cachedModel(t), t.TempDir()
+	gen, _, ok := modelcache.LatestIn(cache)
+	if !ok {
+		t.Fatal("fixture: no generation")
+	}
+	p := filepath.Join(gen, modelcache.ManifestFile)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, "complete")
+	delete(m, "unjudged")
+	out, _ := json.Marshal(m)
+	if err := os.WriteFile(p, out, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, err := modelCacheCmd(append([]string{"--cache", cache, "--to", to, "--"}, download(to)...))
+	if code != 0 || err != nil {
+		t.Fatalf("code %d err %v", code, err)
+	}
+	if got := read(t, filepath.Join(to, "weights.bin")); got != "downloaded\n" {
+		t.Fatalf("weights.bin = %q, want the download's: the generation is not marked complete", got)
 	}
 }

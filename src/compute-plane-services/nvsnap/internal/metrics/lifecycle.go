@@ -289,12 +289,76 @@ var (
 		Help:      "Group records retired, by reason (idle, disk); the reaper then reclaims their checkpoints.",
 	}, []string{"reason"})
 
+	// RestoredWatchWrites counts the restored-pod watch entries written, by
+	// result (ok, failed): a failed write ends its restore unrouted.
+	RestoredWatchWrites = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_writes_total",
+		Help:      "Restored-pod watch entries written by restores, by result (ok, failed); a failed write ends its restore before its routes.",
+	}, []string{"result"})
+
+	// RestoredWatchRemovals counts the watch entries the sweeps removed,
+	// by result (removed, failed).
+	RestoredWatchRemovals = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_removals_total",
+		Help:      "Restored-pod watch entries of pods proven gone that the node sweeps removed, by result (removed, failed).",
+	}, []string{"result"})
+
+	// RestoredWatchEntries is the number of watch entries of this agent's
+	// node at its last sweep.
+	RestoredWatchEntries = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_entries",
+		Help:      "Restored-pod watch entries of this node's pods at the agent's last sweep.",
+	})
+
 	// ModelCacheBytes counts the bytes harvests and fetches wrote.
 	ModelCacheBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
 		Name:      "model_cache_bytes_total",
 		Help:      "Bytes the node model cache wrote, by operation (harvest, fetch).",
 	}, []string{"op"})
+
+	// ModelCacheSourceInits counts wrapped model download inits by model
+	// (its ShareKey) and where the bytes of its volume came from: ngc (the
+	// init's own download from the registry), peer (another node's copy,
+	// streamed in) or node (this node's cache). A model downloaded by more
+	// than one init (source="ngc") is a duplicate download. Labels are
+	// bounded by the models the cluster runs: no pod or node names.
+	ModelCacheSourceInits = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "model_cache_source_inits_total",
+		Help:      "Model download inits the node cache wraps, by model (ShareKey) and source of the volume's bytes: ngc, peer, node.",
+	}, []string{"model", "source"})
+	// ModelCacheSourceBytes is ModelCacheSourceInits in bytes, with the
+	// bytes the agent fetched from peers into its cache (source="peer").
+	ModelCacheSourceBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "model_cache_source_bytes_total",
+		Help:      "Model bytes by model (ShareKey) and source: ngc (an init's own download), peer (from another node), node (seeded from this node's cache).",
+	}, []string{"model", "source"})
+
+	// NamespaceCaptureHoldModes counts decided namespace capture attempts
+	// by how they kept invocations away: "worker" (every NVCF worker held)
+	// or "edge" (the edge hold fallback), and by outcome. Both labels are
+	// bounded enums.
+	NamespaceCaptureHoldModes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "namespace_capture_hold_mode_total",
+		Help:      "Decided namespace capture attempts by hold mode (worker, edge) and outcome.",
+	}, []string{"mode", "outcome"})
+
+	// NamespaceCaptureRuleRecaptureSpent counts the rule recaptures of
+	// older-rule namespace records spent by refusals of the namespaces
+	// admission held for them, by the refusal's class (structural,
+	// transient): each leaves its configuration cold until its record is
+	// retired.
+	NamespaceCaptureRuleRecaptureSpent = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "namespace_capture_rule_recapture_spent_total",
+		Help:      "Rule recaptures of older-rule namespace records spent by refusals, by class (structural, transient); the configuration is cold until its record is retired.",
+	}, []string{"class"})
 )
 
 var lifecycleCollectors = []prometheus.Collector{
@@ -303,7 +367,10 @@ var lifecycleCollectors = []prometheus.Collector{
 	PodReadySeconds, PodStartSeconds, TeardownOutcomes, TeardownSeconds,
 	CaptureRecords, CaptureRecordOldestSeconds, CaptureRecordsUnrestored, InventoryLeader, InventoryScanTimestamp,
 	Admissions, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
-	ModelCacheInits, ModelCacheOps, ModelCacheBytes, RecordsRetired,
+	ModelCacheInits, ModelCacheOps, ModelCacheBytes, ModelCacheSourceInits, ModelCacheSourceBytes,
+	RecordsRetired, NamespaceCaptureHoldModes,
+	RestoredWatchWrites, RestoredWatchRemovals, RestoredWatchEntries,
+	NamespaceCaptureRuleRecaptureSpent,
 }
 
 // Ranks buckets an instance size: the label stays bounded for instances of
@@ -554,6 +621,48 @@ func CountModelCacheOp(op, result string) {
 // first sight.
 func CountRecordRetired(reason string) {
 	count("records_retired", RecordsRetired, reason)
+}
+
+// CountRestoredWatchWrite counts a restored-pod watch entry write, held
+// on first sight.
+func CountRestoredWatchWrite(ok bool) {
+	count("restored_watch_writes", RestoredWatchWrites, map[bool]string{true: "ok", false: "failed"}[ok])
+}
+
+// CountRestoredWatchRemoval counts a sweep's removal of a watch entry,
+// held on first sight.
+func CountRestoredWatchRemoval(ok bool) {
+	count("restored_watch_removals", RestoredWatchRemovals, map[bool]string{true: "removed", false: "failed"}[ok])
+}
+
+// CountRuleRecaptureSpent counts a rule recapture spent by a refusal of
+// class, held on first sight.
+func CountRuleRecaptureSpent(class string) {
+	count("namespace_capture_rule_recapture_spent", NamespaceCaptureRuleRecaptureSpent, class)
+}
+
+// Sources of a model's bytes (ModelCacheSourceInits).
+const (
+	ModelSourceNGC  = "ngc"
+	ModelSourcePeer = "peer"
+	ModelSourceNode = "node"
+)
+
+// CountModelCacheSourceInit counts an init whose volume's n bytes of model
+// came from source, held on first sight.
+func CountModelCacheSourceInit(model, source string, n int64) {
+	count("model_cache_source_inits", ModelCacheSourceInits, model, source)
+	AddModelCacheSourceBytes(model, source, n)
+}
+
+// AddModelCacheSourceBytes adds n bytes of model from source, held on
+// first sight.
+func AddModelCacheSourceBytes(model, source string, n int64) {
+	if n <= 0 {
+		return
+	}
+	sight.observe("model_cache_source_bytes", []string{model, source}, func() { ModelCacheSourceBytes.WithLabelValues(model, source) },
+		func() { ModelCacheSourceBytes.WithLabelValues(model, source).Add(float64(n)) })
 }
 
 // AddModelCacheBytes adds the n bytes op wrote, held on first sight.

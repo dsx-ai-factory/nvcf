@@ -141,11 +141,11 @@ func TestModelCachePeerFetchIsTraced(t *testing.T) {
 	if err := a.c.register(context.Background(), key, filepath.Base(gen)); err != nil {
 		t.Fatal(err)
 	}
-	b.c.fill(context.Background(), key)
+	b.c.fill(context.Background(), key, modelcache.Limits{})
 	if !b.has(key) {
 		t.Fatal("the fill did not fetch the key")
 	}
-	if _, _, err := b.c.fillFrom(context.Background(), key, "gone"); err == nil {
+	if _, _, err := b.c.fillFrom(context.Background(), key, "gone", modelcache.Limits{}); err == nil {
 		t.Fatal("a fetch from a peer with no address succeeded")
 	}
 

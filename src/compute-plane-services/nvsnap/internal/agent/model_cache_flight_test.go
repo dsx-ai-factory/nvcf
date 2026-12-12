@@ -35,7 +35,14 @@ import (
 // flags, the pod-uid variable and the signal volume. Its init is running.
 func flightPod(t *testing.T, name, node string, uid types.UID) *corev1.Pod {
 	t.Helper()
-	pod := cachePod(t, name, node, uid)
+	return flightPodWith(t, name, node, uid, nil)
+}
+
+// flightPodWith is flightPod with the pod's spec changed by mutate before
+// admission resolves its key.
+func flightPodWith(t *testing.T, name, node string, uid types.UID, mutate func(*corev1.Pod)) *corev1.Pod {
+	t.Helper()
+	pod := cachePodWith(t, name, node, uid, mutate)
 	init := &pod.Spec.InitContainers[0]
 	var cmd []string
 	for _, a := range init.Command {

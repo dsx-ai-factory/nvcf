@@ -116,9 +116,9 @@ func TestSharedNamespaceLeavesOthers(t *testing.T) {
 
 // What names the instance: a DeepSeek-style prefill pod, as admitted, names
 // none (DYN_NAMESPACE shared, the other two exempt); as created it names
-// DYN_NAMESPACE; a pod of a multi-pod Grove gang still names
-// GROVE_HEADLESS_SERVICE (the leader it joins); an etcd component is judged
-// as before.
+// DYN_NAMESPACE; a pod of a multi-pod Grove gang names none either (the
+// group restore points the captured names at the new pods); an etcd
+// component is judged as before.
 func TestNamesOwnInstanceKubeDiscovery(t *testing.T) {
 	ctx := context.Background()
 	m := sharedMutator()
@@ -130,8 +130,8 @@ func TestNamesOwnInstanceKubeDiscovery(t *testing.T) {
 		t.Errorf("as admitted: %q, want none", got)
 	}
 	gang := deepseekPod("decode-0", "4", corev1.EnvVar{Name: "GROVE_PCSG_TEMPLATE_NUM_PODS", Value: "4"})
-	if got := NamesOwnInstance(m.asAdmitted(ctx, gang)); got != "GROVE_HEADLESS_SERVICE" {
-		t.Errorf("pod of a 4-pod gang: %q, want GROVE_HEADLESS_SERVICE", got)
+	if got := NamesOwnInstance(m.asAdmitted(ctx, gang)); got != "" {
+		t.Errorf("pod of a 4-pod gang: %q, want none", got)
 	}
 	etcd := deepseekPod("w", "1")
 	etcd.Spec.Containers[0].Env[0].Value = "etcd"

@@ -151,9 +151,20 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 	if err != nil {
 		return out, fmt.Errorf("list DynamoWorkerMetadata in %s: %w", pod.Namespace, err)
 	}
+	return registrationsIn(pod, list.Items)
+}
+
+// registrationsIn is registrationsOf over the DynamoWorkerMetadata objects
+// items of pod's namespace, as listed.
+func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRegistrations, error) {
+	var out rankRegistrations
+	ip := pod.Status.PodIP
+	if net.ParseIP(ip).To4() == nil {
+		return out, fmt.Errorf("pod %s has no IPv4 address (%q)", pod.Name, ip)
+	}
 	out.PodIP, out.PodIPs = ip, podIPsOf(pod)
-	for i := range list.Items {
-		o := &list.Items[i]
+	for i := range items {
+		o := &items[i]
 		owner, controller := false, false
 		for _, r := range o.GetOwnerReferences() {
 			if r.UID == pod.UID {
@@ -295,6 +306,19 @@ func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankR
 // registrationRetry.total, every attempt included; the removal has its own
 // (deleteRegistrationsOf).
 func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRegistration) error {
+	return a.writeRestoredRegistrationsWhile(ctx, regs, nil)
+}
+
+// writeRestoredRegistrationsWhile is writeRestoredRegistrations with
+// still, when set, checked right before each attempt of each
+// registration's write, retries included: once it fails, nothing more is
+// written or retried; its error is returned, and nothing is removed (as
+// below). With still
+// set, a failure never removes registrations: they may be another
+// driver's, of a completed, serving restore (a namespace restore's
+// Complete). Undoing them is the namespace restore's rollback: its
+// session ends cold first, then its pods, which own them, are deleted.
+func (a *Agent) writeRestoredRegistrationsWhile(ctx context.Context, regs []pendingRegistration, still func() error) error {
 	if len(regs) == 0 {
 		return nil
 	}
@@ -302,12 +326,21 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 	defer ocancel()
 	var last error
 	for _, r := range regs {
+		var lost error
 		err := retryUntil(octx, registrationRetry.first, registrationRetry.most, registrationRetry.total, func() (bool, error) {
+			if still != nil {
+				if lost = still(); lost != nil {
+					return true, nil // no attempt, and no retry
+				}
+			}
 			actx, cancel := context.WithTimeout(octx, registrationAttemptTimeout)
 			defer cancel()
 			err := a.applyRegistration(actx, r.pod, r.name, r.controller, r.spec)
 			return err == nil, err
 		})
+		if lost != nil {
+			return lost
+		}
 		if err != nil {
 			last = err
 			break
@@ -315,6 +348,9 @@ func (a *Agent) writeRestoredRegistrations(ctx context.Context, regs []pendingRe
 	}
 	if last == nil {
 		return nil
+	}
+	if still != nil {
+		return fmt.Errorf("write the restored ranks' registrations: %w", last)
 	}
 	pods := make([]*corev1.Pod, 0, len(regs))
 	for _, r := range regs {

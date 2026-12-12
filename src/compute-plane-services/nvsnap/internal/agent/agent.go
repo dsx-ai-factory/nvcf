@@ -93,6 +93,13 @@ type Config struct {
 	// on its loopback, translated at its edge, when no other pod uses it
 	// (restore_address.go).
 	RestoreCapturedAddress bool
+
+	// NamespaceCapture configures namespace capture v2: a function
+	// namespace's pods captured and restored as one unit, with no
+	// controller or engine branches (docs/design/NAMESPACE-CAPTURE-V2.md).
+	// It does not switch v2 on or off: a namespace whose labels carry a
+	// function scope (nscapture.Config.ScopeLabels) is v2's.
+	NamespaceCapture NamespaceCaptureConfig
 	// IdentityRestore captures a Dynamo worker that registers in a shared
 	// etcd alone, with its etcd identity, and restores it as that identity
 	// (identity_etcd.go; --identity-restore).
@@ -424,7 +431,9 @@ type Agent struct {
 	runtime    runtime.Runtime
 	containerd *containerd.Client // non-nil only when runtime is containerd (for containerd-specific calls)
 	cuda       *cuda.Manager
-	server     *http.Server
+	// findGPUProcesses replaces cuda.FindGPUProcesses in tests.
+	findGPUProcesses func(context.Context) ([]int, error)
+	server           *http.Server
 
 	// captureBackend is the rootfs-only auto-capture loop's backend
 	// (Local hostpath + ConfigMap manifest registry). Non-nil only
@@ -474,6 +483,11 @@ type Agent struct {
 	// dynClient reads custom resources (grove_replicas.go); nil without
 	// a kube client.
 	dynClient dynamic.Interface
+
+	// nsCapture is namespace capture v2 (ns_capture.go), made once on
+	// first use; nil when it is off.
+	nsCaptureOnce sync.Once
+	nsCapture     *nsCapture
 
 	// groveReplicas, when set, reads a namespace's Grove scaling groups'
 	// replicas in place of the API (grove_replicas.go); for tests.
@@ -717,6 +731,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Instance companions (criu_companion.go): a rank's connections, and
 	// the continue of a companion restored stopped.
 	router.HandleFunc("/v1/pods/{namespace}/{pod}/peers", a.peersHandler).Methods("GET")
+	// A namespace capture's edge check (ns_capture.go).
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/inbound", a.inboundHandler).Methods("GET")
+	router.HandleFunc("/v1/pods/{namespace}/{pod}/worker-state", a.workerStateHandler).Methods("GET")
 	// Capture preflight (capture_preflight.go): an instance's report, and
 	// the host checks of a pod on this node.
 	router.HandleFunc("/v1/capture-preflight/pod/{namespace}/{pod}", a.podPreflightHandler).Methods("GET")
@@ -735,6 +752,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	router.HandleFunc("/v1/checkpoints/{id}", a.deleteCheckpointHandler).Methods("DELETE")
 	router.HandleFunc("/v1/checkpoints/{id}/files", a.listCheckpointFilesHandler).Methods("GET")
 	router.HandleFunc("/v1/checkpoints/{id}/file", a.readCheckpointFileHandler).Methods("GET")
+	// A group restore's driver reads each GPU rank's clock budget input
+	// here (groupClockBudget).
+	router.HandleFunc("/v1/checkpoints/{id}/restore-clock", a.restoreClockInputHandler).Methods("GET")
 	// Phase 5d.1: peer-fanout manifest endpoint. Returns a flat,
 	// recursive list of every file in the checkpoint dir with size +
 	// modtime. Receivers iterate this list to drive parallel

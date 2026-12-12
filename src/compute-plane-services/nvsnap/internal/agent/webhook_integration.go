@@ -287,6 +287,11 @@ func (a *Agent) startWebhook(ctx context.Context, cfg WebhookConfig, backend che
 			a.specCacheURI = mut.SpecCacheURI
 		}
 	}
+	// Namespace capture v2 (agent.namespaceCapture): function namespaces
+	// are admitted by their restore sessions (ns_capture.go).
+	if criuIsDefault() {
+		mut.NamespaceCapture = a.namespaceCaptureAdmission()
+	}
 	handler := &webhook.Handler{
 		Mutator: mut,
 		Log:     a.log.WithField("subsys", "webhook.admission"),
