@@ -968,6 +968,13 @@ static void send_numa(const int *pids, int n)
         if (!fn_dev_attr || fn_dev_attr(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, d) != CUDA_SUCCESS) node = -1;
         if (!fn_dev_bus || fn_dev_bus(bus, sizeof(bus), d) != CUDA_SUCCESS) bus[0] = 0;
         for (int k = 0; k < (i < n_old ? 2 : 1); k++) {
+            /* A GPU now that is also a GPU replaced (another position in
+             * the map): its UUID is that old one's key, which the process
+             * restored from the map looks up. Sent once, as the old one:
+             * "numa" and "gpubus" keep the last write by UUID. */
+            int also_old = 0;
+            for (int j = 0; !k && j < n_old && !also_old; j++) also_old = !memcmp(now[i].bytes, old[j].bytes, 16);
+            if (also_old) continue;
             const unsigned char *b = (const unsigned char *)(k ? old[i] : now[i]).bytes;
             char hex[33], cmd[96];
             for (int j = 0; j < 16; j++) snprintf(hex + 2 * j, 3, "%02x", b[j]);

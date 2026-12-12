@@ -574,7 +574,9 @@ fit the reply are counted: `..., and 3 more`). The mapping holds for the
 whole restore: once an attempt matches by position, every retry does
 until the next `release`, and a retry fails if a device an earlier
 attempt opened is no longer the one at its position (the devices changed
-between attempts). A device opens by position only when every check below
+between attempts). The rollback `load` of a release refused before it
+closed anything reopens nothing, and checks no device it did not reopen.
+A device opens by position only when every check below
 holds; otherwise the restore fails and the pod starts cold (`reopen_name`
 and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
 
@@ -592,15 +594,22 @@ and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
   and, with `--gpu-map`, the UUID of the GPU it replaces; gpushare passes
   them by device ordinal with `nvsnap_ibv_gpus`): inside a process restored
   onto other GPUs the driver still reports the captured GPUs' bus IDs. A
-  restore that was sent none (an older tool), or not one for every device,
-  matches no device by position. At `release` the library uses the ones
+  GPU now that is also a GPU replaced (a restore onto GPUs that overlap the
+  captured ones) is sent once, as the one it replaces, so no key is
+  written twice; the same holds for `numa`. A restore that was sent none
+  (an older tool), not one for every device, or the same one for two
+  devices matches no device by position. At `release` the library uses the ones
   last sent, or the driver's before any restore.
 - Each device has the port count it had (one whose count could not be read
   at `release` fails). Each port a queue pair uses answers
   `ibv_query_port`, is ACTIVE, and has the link layer (InfiniBand or
   Ethernet) recorded when the queue pair moved to INIT or when NCCL first
   queried it; a port that cannot be read at INIT makes its queue pair
-  refuse the capture. A device an earlier attempt opened by name is checked
+  refuse the capture. Only the port set at INIT is tracked: an INIT to
+  INIT move without `IBV_QP_PORT` keeps it, and a queue pair with an
+  alternate path (`IBV_QP_ALT_PATH`) or whose port is set after INIT
+  refuses the capture. Address handles (`ibv_create_ah`, not wrapped)
+  serve only UD queue pairs, which refuse the capture already. A device an earlier attempt opened by name is checked
   the same way once a retry matches by position. Any device whose recorded
   port fails `ibv_query_port` fails the restore, by name or by position.
 

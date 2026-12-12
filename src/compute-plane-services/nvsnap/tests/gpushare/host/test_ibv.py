@@ -73,8 +73,9 @@ int cuDeviceGetCount(int *n) { const char *s = gpus(); *n = 1; for (; *s; s++) *
 int cuDeviceGetUuid_v2(unsigned char *u, int d)
 {
     const char *e = getenv("FAKE_UUID");  /* other GPUs than another process's */
+    const char *b = getenv("FAKE_UUID_BASE");  /* ordinal 0's last byte: GPUs shifted against another process's */
     memset(u, 0, 16);
-    u[0] = 0xa0, u[1] = (unsigned char)(e ? atoi(e) : 0), u[15] = (unsigned char)d;
+    u[0] = 0xa0, u[1] = (unsigned char)(e ? atoi(e) : 0), u[15] = (unsigned char)(d + (b ? atoi(b) : 0));
     return 0;
 }
 int cuDeviceGet(int *d, int o) { *d = o; return 0; }
@@ -1263,6 +1264,37 @@ int main(int argc, char **argv)
         printf("restore=%d\nreply: %s\n", r, rep);
         return 0;
     }
+    if (!strcmp(c, "posrollback")) {
+        /* CodeRabbit on #3935: both NICs restored by position; the next
+         * release is refused before anything is closed (a UD queue pair);
+         * the port count then changes. The tool's rollback "load" reopens
+         * nothing, so it must not fail on checks of contexts it did not
+         * reopen. */
+        int nd;
+        struct ibv_device **l = ibv_get_device_list(&nd);
+        fakes();
+        void (*nics)(const char *, const char *, int) = dlsym(real_lib, "fake_nics");
+        struct ibv_context *c0 = l[0] ? ibv_open_device(l[0]) : NULL, *c1 = l[1] ? ibv_open_device(l[1]) : NULL;
+        if (!c0 || !c1) return printf("setup\n"), 1;
+        if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
+        fake_move();
+        nics("nicB", "nicA", 2);
+        int r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+        printf("restore1=%d\n", r1);
+        if (r1) return printf("reply: %s\n", rep), 0;
+        nvsnap_ibv_open();
+        struct ibv_pd *p2 = ibv_alloc_pd(c0);
+        struct ibv_cq *q2 = ibv_create_cq(c0, 8, NULL, NULL, 0);
+        struct ibv_qp_init_attr ia = { .send_cq = q2, .recv_cq = q2, .qp_type = IBV_QPT_UD,
+                                       .cap = { .max_send_wr = 1, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1 } };
+        if (!p2 || !q2 || !ibv_create_qp(p2, &ia)) return printf("setup2\n"), 1;
+        int s2 = nvsnap_ibv_suspend(rep, sizeof(rep));
+        void (*count)(int) = dlsym(real_lib, "fake_port_count");
+        count(2);
+        int r2 = nvsnap_ibv_restore(rep, sizeof(rep));
+        printf("suspend2=%d restore2=%d\nreply: %s\n", s2, r2, r2 ? rep : "");
+        return 0;
+    }
     if (!strcmp(c, "onefewer")) {
         /* Review: the release saw two NICs (fake0, fake1) and the process
          * opened only fake0; the replacement has one NIC (nicB). fake0's
@@ -1704,6 +1736,48 @@ int main(int argc, char **argv)
         int noop = nvsnap_ibv_connect(NULL, rep, sizeof(rep));
         if (noop) printf("connect: %s\n", rep);
         printf("connect=%d fence=%d held=%d rtr_a=%d noop=%d\n", k, f, held, ((struct vqp *)qa)->rtr.set, noop);
+        return 0;
+    }
+    if (!strcmp(c, "paths")) {
+        /* Review of #3935 (P3): only the port set at INIT is tracked.
+         * argv[2]: "alt" sets an alternate path at RTR; "late" sets the
+         * port again at RTS; "initinit" moves INIT to INIT without the
+         * port; "ud" makes a UD queue pair (an address handle's only use). */
+        const char *how = argc > 2 ? argv[2] : "";
+        up(1);
+        struct ibv_qp_init_attr ia = { .send_cq = cq, .recv_cq = cq, .qp_type = strcmp(how, "ud") ? IBV_QPT_RC : IBV_QPT_UD,
+                                       .cap = { .max_send_wr = 16, .max_recv_wr = 16, .max_send_sge = 1, .max_recv_sge = 8 } };
+        struct ibv_qp *qc = ibv_create_qp(pd, &ia);
+        if (!qc) return printf("created=0\n"), 0;
+        union ibv_gid gid;
+        ibv_query_gid(ctx, 1, 3, &gid);
+        struct ibv_port_attr pa;
+        (ibv_query_port)(ctx, 1, (struct _compat_ibv_port_attr *)&pa);
+        struct ibv_qp_attr x = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = IBV_ACCESS_REMOTE_WRITE };
+        int e = ibv_modify_qp(qc, &x, IBV_QP_STATE | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS);
+        if (!strcmp(how, "initinit")) {
+            struct ibv_qp_attr x2 = { .qp_state = IBV_QPS_INIT, .qp_access_flags = IBV_ACCESS_REMOTE_READ };
+            e = e || ibv_modify_qp(qc, &x2, IBV_QP_STATE | IBV_QP_ACCESS_FLAGS);
+            struct vqp *v = (struct vqp *)qc;
+            printf("port_kept=%d access=%d\n", (v->mask[0] & IBV_QP_PORT) && v->attr[0].port_num == 1,
+                   v->attr[0].qp_access_flags);
+        }
+        if (strcmp(how, "ud") && strcmp(how, "initinit")) {
+            struct ibv_qp_attr y = { .qp_state = IBV_QPS_RTR, .dest_qp_num = qa->qp_num,
+                                     .ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
+                                                  .grh = { .dgid = gid, .sgid_index = 3 } },
+                                     .alt_port_num = 1, .alt_ah_attr = { .is_global = 1, .dlid = pa.lid, .port_num = 1,
+                                                                         .grh = { .dgid = gid, .sgid_index = 3 } } };
+            e = e || ibv_modify_qp(qc, &y, IBV_QP_STATE | IBV_QP_AV | IBV_QP_DEST_QPN |
+                                            (!strcmp(how, "alt") ? IBV_QP_ALT_PATH : 0));
+            struct ibv_qp_attr z = { .qp_state = IBV_QPS_RTS, .port_num = 1 };
+            e = e || ibv_modify_qp(qc, &z, IBV_QP_STATE);
+            /* As SQD to SQD would (the fake has no SQD): the port alone. */
+            if (!strcmp(how, "late")) e = e || ibv_modify_qp(qc, &z, IBV_QP_PORT);
+        }
+        int r = nvsnap_ibv_suspend(rep, sizeof(rep));
+        printf("modify=%d suspend=%d\n", e, r);
+        if (r) printf("suspend: %s\n", rep);
         return 0;
     }
     if (!strcmp(c, "midconnect")) {
@@ -2592,6 +2666,14 @@ class Ibv(unittest.TestCase):
         self.assertIn("reply: err RDMA device fake1 is not here, and this process has 2 RDMA device(s) where it had 1",
                       self.probe_stdout)
 
+    def test_rollback_load_after_a_positional_restore_checks_nothing_it_did_not_reopen(self):
+        # CodeRabbit on #3935: a refused release closes nothing; its
+        # rollback "load" must not fail on the devices a positional restore
+        # opened earlier (here: their port count changed since).
+        out = self.probe("posrollback", FAKE_NIC_ROOT=self.nic_root())
+        self.assertEqual(out["restore1"], "0", self.probe_stdout)
+        self.assertEqual((out["suspend2"], out["restore2"]), ("-1", "0"), self.probe_stdout)
+
     def test_positions_follow_pci_order_not_list_order(self):
         # Review of #3935 (P3): the replacement lists nicA (4a) before nicB.
         self.probe("unsorted", FAKE_NIC_ROOT=self.nic_root())
@@ -3232,6 +3314,80 @@ class Ibv(unittest.TestCase):
         self.assertEqual(told, ["the GPUs' PCI bus IDs now, by device ordinal (from nvsnap-gpu-suspend): 0000:2B:00.0",
                                 "the GPUs' PCI bus IDs now are not known for every device: no RDMA device is matched "
                                 "by position"], out + res + err)
+
+    def test_tool_load_passes_each_gpu_its_own_bus_id_when_old_and_new_gpus_overlap(self):
+        # Review of #3935 (P2): restored on the same node onto GPUs that
+        # overlap the captured ones. Captured on B,C (the process's driver
+        # still reports them); now A,B. The map pairs B->A and C->B, so B's
+        # UUID is both a GPU now (bus 2b) and a GPU replaced (A's bus, 1b).
+        # The process's B is A now: ordinals 0 and 1 are 1b and 2b, never
+        # 2b twice.
+        uuid = lambda o: "GPU-a0000000-0000-0000-0000-0000000000%02x" % o
+        gmap = os.path.join(tempfile.mkdtemp(dir=self.tmp), "gpu-map")
+        with open(gmap, "w") as f:
+            f.write(uuid(1) + "\n" + uuid(2) + "\n")  # B, C
+        gpus = "0000:1B:00.0,0000:2B:00.0"
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, NVSNAP_IBV_REAL_LIB=self.fake, NVSNAP_GPUSHARE_CTL_ON_CUDA_USE="1",
+                   LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"), FAKE_GPUS=gpus, FAKE_UUID_BASE="1")
+        w = subprocess.Popen([os.path.join(self.tmp, "rollback")], env=env, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(w.wait)
+        self.addCleanup(w.kill)
+        sel = selectors.DefaultSelector()
+        sel.register(w.stdout, selectors.EVENT_READ)
+        line = w.stdout.readline().strip() if sel.select(30) else "<nothing in 30 s>"
+        sel.close()
+        self.assertEqual(line, "ready", line)
+        s = subprocess.run([self.tool, "--timeout-ms", "10000", "--gpu-map", gmap, "suspend", str(w.pid)],
+                           capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, LD_LIBRARY_PATH=self.tmp, FAKE_GPUS=gpus))  # A, B
+        out = s.stdout + s.stderr
+        self.assertIn("suspend failed; rolled back, the workload runs as before", out)
+        res, err = w.communicate("go\n", timeout=60)
+        told = [l.split("] ", 1)[1] for l in err.splitlines() if "PCI bus IDs now" in l]
+        self.assertEqual(told, ["the GPUs' PCI bus IDs now, by device ordinal (from nvsnap-gpu-suspend): "
+                                "0000:1B:00.0 0000:2B:00.0"], out + res + err)
+
+    def test_two_gpus_told_the_same_bus_id_are_not_matched_by_position(self):
+        # Review of #3935 (P2): bus IDs by ordinal where two are the same
+        # cannot both be right: fail closed, as for an unknown one.
+        p = self.evid(None, topo="zsame", APP_GPUS="0000:1B:00.0,0000:2B:00.0",
+                      APP_GPUBUS="0000:2B:00.0,0000:2b:00.0")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("restore: err RDMA device fake0 is not here, and the PCIe topology of this process's GPUs and RDMA "
+                      "devices could not be read: cannot match it by position", p.stdout)
+        self.assertIn("not known (two devices were told the same one)", p.stderr)
+
+    def test_a_queue_pair_with_an_alternate_path_refuses_the_capture(self):
+        # Review of #3935 (P3): its alternate port is not tracked.
+        out = self.probe("paths", "alt")
+        self.assertEqual((out["modify"], out["suspend"]), ("0", "-1"), self.probe_stdout)
+        self.assertIn("it has an alternate path, or its port was set after INIT", self.probe_stdout)
+        # The control: the same queue pair without one is captured.
+        out = self.probe("paths", "plain")
+        self.assertEqual((out["modify"], out["suspend"]), ("0", "0"), self.probe_stdout)
+
+    def test_a_queue_pair_whose_port_is_set_after_init_refuses_the_capture(self):
+        # Review of #3935 (P3): only the port at INIT is tracked.
+        out = self.probe("paths", "late")
+        self.assertEqual((out["modify"], out["suspend"]), ("0", "-1"), self.probe_stdout)
+        self.assertIn("it has an alternate path, or its port was set after INIT", self.probe_stdout)
+
+    def test_init_to_init_without_the_port_keeps_the_recorded_port(self):
+        # Review of #3935 (P3): the port recorded at INIT is what a restore
+        # checks and re-creates the queue pair on.
+        out = self.probe("paths", "initinit")
+        self.assertEqual((out["port_kept"], out["access"], out["modify"]), ("1", "4", "0"), self.probe_stdout)
+
+    def test_a_ud_queue_pair_refuses_the_capture(self):
+        # Review of #3935 (P3): an address handle (ibv_create_ah, not
+        # wrapped) serves only UD queue pairs, which refuse the capture:
+        # no AH port is used by a process that can be captured.
+        out = self.probe("paths", "ud")
+        if out.get("created") == "0":
+            self.skipTest("the fake provider makes no UD queue pair")
+        self.assertEqual(out["suspend"], "-1", self.probe_stdout)
+        self.assertIn("NCCL uses a verbs object this library cannot re-create", self.probe_stdout)
 
     def test_tool_remap_with_an_incomplete_exchange_fails(self):
         # The GPU tool's own path (resume --fabric-map: fabmap, then

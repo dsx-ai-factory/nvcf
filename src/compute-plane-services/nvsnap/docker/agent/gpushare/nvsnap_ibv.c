@@ -47,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
@@ -203,6 +204,7 @@ struct vqp {
     int fence_wait;  /* the current fence waits for this one's markers */
     int failed;      /* a completion failed: which receives finished is unknown */
     int no_addr;     /* its port (at INIT), or at RTR its GID or LID, could not be read: not restorable */
+    int path_moved;  /* an alternate path, or a port set after INIT: its port is not tracked (never cleared) */
     int slot;
     int fresh;  /* re-created by a restore: 1 needs RTR and RTS, 2 RTS */
     /* The peer "connect" moved it to RTR with in this restore, kept at RTS
@@ -581,11 +583,17 @@ EXPORT void nvsnap_ibv_gpus(int n, const char (*ids)[32])
         if (!gpu_bus[j][0] || strchr(gpu_bus[j], '/') || gpu_bus[j][0] == '.') n_gpu_bus = -1;
         if (o < sizeof(l)) o += (size_t)snprintf(l + o, sizeof(l) - o, "%s%s", j ? " " : "", gpu_bus[j]);
     }
+    /* Two devices on one bus ID: one of them is wrong (fail closed). */
+    int dup = 0;
+    for (int j = 0; j < n_gpu_bus && !dup; j++)
+        for (int i = 0; i < j && !dup; i++) dup = !strcasecmp(gpu_bus[i], gpu_bus[j]);
+    if (dup) n_gpu_bus = -1;
     int k = n_gpu_bus;
     pthread_mutex_unlock(&omu);
     if (k > 0) logf_("the GPUs' PCI bus IDs now, by device ordinal (from nvsnap-gpu-suspend): %s", l);
     else logf_("the GPUs' PCI bus IDs now are %s: no RDMA device is matched by position",
-               k ? "not known for every device" : "not known (nvsnap-gpu-suspend sent none)");
+               dup ? "not known (two devices were told the same one)"
+               : k ? "not known for every device" : "not known (nvsnap-gpu-suspend sent none)");
 }
 
 static int shared_depth(const char *a, const char *b)
@@ -910,7 +918,26 @@ EXPORT int ibv_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *a, int mask)
             : a->qp_state == IBV_QPS_RTS ? 2 : -1;
     enter();
     int r = R.modify_qp(q->real, a, mask);
-    if (!r && k >= 0) q->attr[k] = *a, q->mask[k] = mask;
+    if (!r && k == 0 && q->mask[0]) {
+        /* INIT to INIT: what this call leaves out stays as it was (the
+         * port above all: every used port is checked by it). */
+        struct ibv_qp_attr m = *a;
+        int had = q->mask[0] & ~mask;
+        if (had & IBV_QP_PKEY_INDEX) m.pkey_index = q->attr[0].pkey_index;
+        if (had & IBV_QP_PORT) m.port_num = q->attr[0].port_num;
+        if (had & IBV_QP_ACCESS_FLAGS) m.qp_access_flags = q->attr[0].qp_access_flags;
+        if (had & IBV_QP_QKEY) m.qkey = q->attr[0].qkey;
+        q->attr[0] = m, q->mask[0] = mask | had;
+    } else if (!r && k >= 0) q->attr[k] = *a, q->mask[k] = mask;
+    if (!r && ((mask & IBV_QP_ALT_PATH) || (k != 0 && (mask & IBV_QP_PORT)))) {
+        /* Only the port set at INIT is tracked (checked at a restore by
+         * position, translated by the exchange): refuse rather than
+         * restore a queue pair on a port nobody checked. */
+        if (!__atomic_exchange_n(&q->path_moved, 1, __ATOMIC_SEQ_CST))
+            logf_("queue pair %u: %s: this process cannot be checkpointed while it lives", q->v.qp_num,
+                  mask & IBV_QP_ALT_PATH ? "an alternate path was set (its port is not tracked)"
+                  : "its port was set after INIT (only the port at INIT is tracked)");
+    }
     if (!r && (mask & IBV_QP_STATE)) q->v.state = a->qp_state;
     if (!r && k == 0 && (mask & IBV_QP_PORT)) {
         /* The port's link layer as the queue pair starts to use it: a
@@ -1581,6 +1608,11 @@ static int untracked(char *reply, size_t n)
                      qps[i]->v.qp_num);
             return -1;
         }
+        if (__atomic_load_n(&qps[i]->path_moved, __ATOMIC_SEQ_CST)) {
+            snprintf(reply, n, "err queue pair %u: it has an alternate path, or its port was set after INIT: only the "
+                     "port set at INIT is tracked", qps[i]->v.qp_num);
+            return -1;
+        }
     }
     return 0;
 }
@@ -1899,12 +1931,17 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
      * A context with no recorded name was opened after the last release
      * (or before the first) and never closed: nothing to restore, it
      * neither chooses the mapping nor is checked against it. */
+    /* again: a release closed devices that no restore has completed since,
+     * so an open one was opened by an earlier attempt of this restore. Not
+     * so for the rollback "load" of a release refused before it closed
+     * anything: it reopens nothing and checks nothing it did not reopen. */
+    int again = __atomic_load_n(&released, __ATOMIC_SEQ_CST);
     for (int i = 0; i < n_ctxs; i++) by_pos |= ctxs[i]->cap[0] && !(l && find_dev(l, nd, ctxs[i]->cap));
-    by_pos |= by_pos_kept;  /* set once a device was opened by position (below) */
+    by_pos |= again && by_pos_kept;  /* set once a device was opened by position (below) */
     if (by_pos && l) n_now = dev_order(l, nd, now, &basis, &gpus, 1);
     /* A device an earlier attempt opened must still be the one at its
      * position: the devices changed between the attempts otherwise. */
-    for (int i = 0; i < n_ctxs && by_pos && !bad; i++) {
+    for (int i = 0; i < n_ctxs && by_pos && again && !bad; i++) {
         struct vctx *c = ctxs[i];
         if (!c->real || !c->cap[0]) continue;
         const char *name = reopen_name(c, now, n_now, by_pos, basis, gpus, reply, n);
