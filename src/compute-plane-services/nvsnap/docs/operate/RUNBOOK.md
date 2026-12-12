@@ -101,8 +101,11 @@ Restores on GPUs the fault probe flagged do not count ([GPU-FAULT-PROBE.md](../d
 
 A group or namespace restore's pod is watched for a dead engine only while it has a watch entry:
 `kubectl -n nvsnap-system get cm -l app.kubernetes.io/component=nvsnap-restored-pod -o json | jq '.items[].data | select(.pod=="<pod>")'`.
-A restored pod with no entry is a bug: the restore writes it before the pod's route. Entries of pods gone are swept
-by the node's reaper every 10 min.
+A pod restored by this agent version with no entry is a bug: the restore writes it before the pod's route. Pods
+restored by an older agent have no entry, and are not watched, until they are replaced. Entries of pods proven gone
+(a pod read finds none, or another UID) are swept every 10 min, at most 32 per agent per sweep. Watch
+`nvsnap_restored_watch_writes_total{result="failed"}` (restores ended unrouted),
+`nvsnap_restored_watch_removals_total` and `nvsnap_restored_watch_entries` (per node).
 
 ## NvsnapRestoreNotRunRepeatedly
 

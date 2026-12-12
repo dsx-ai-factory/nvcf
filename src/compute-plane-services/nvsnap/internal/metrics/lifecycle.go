@@ -289,6 +289,30 @@ var (
 		Help:      "Group records retired, by reason (idle, disk); the reaper then reclaims their checkpoints.",
 	}, []string{"reason"})
 
+	// RestoredWatchWrites counts the restored-pod watch entries written, by
+	// result (ok, failed): a failed write ends its restore unrouted.
+	RestoredWatchWrites = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_writes_total",
+		Help:      "Restored-pod watch entries written by restores, by result (ok, failed); a failed write ends its restore before its routes.",
+	}, []string{"result"})
+
+	// RestoredWatchRemovals counts the watch entries the sweeps removed,
+	// by result (removed, failed).
+	RestoredWatchRemovals = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_removals_total",
+		Help:      "Restored-pod watch entries of pods proven gone that the node sweeps removed, by result (removed, failed).",
+	}, []string{"result"})
+
+	// RestoredWatchEntries is the number of watch entries of this agent's
+	// node at its last sweep.
+	RestoredWatchEntries = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: namespace,
+		Name:      "restored_watch_entries",
+		Help:      "Restored-pod watch entries of this node's pods at the agent's last sweep.",
+	})
+
 	// ModelCacheBytes counts the bytes harvests and fetches wrote.
 	ModelCacheBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: namespace,
@@ -345,6 +369,7 @@ var lifecycleCollectors = []prometheus.Collector{
 	Admissions, WebhookRequests, WebhookSeconds, GPUProbes, BuildInfo,
 	ModelCacheInits, ModelCacheOps, ModelCacheBytes, ModelCacheSourceInits, ModelCacheSourceBytes,
 	RecordsRetired, NamespaceCaptureHoldModes,
+	RestoredWatchWrites, RestoredWatchRemovals, RestoredWatchEntries,
 	NamespaceCaptureRuleRecaptureSpent,
 }
 
@@ -596,6 +621,18 @@ func CountModelCacheOp(op, result string) {
 // first sight.
 func CountRecordRetired(reason string) {
 	count("records_retired", RecordsRetired, reason)
+}
+
+// CountRestoredWatchWrite counts a restored-pod watch entry write, held
+// on first sight.
+func CountRestoredWatchWrite(ok bool) {
+	count("restored_watch_writes", RestoredWatchWrites, map[bool]string{true: "ok", false: "failed"}[ok])
+}
+
+// CountRestoredWatchRemoval counts a sweep's removal of a watch entry,
+// held on first sight.
+func CountRestoredWatchRemoval(ok bool) {
+	count("restored_watch_removals", RestoredWatchRemovals, map[bool]string{true: "removed", false: "failed"}[ok])
 }
 
 // CountRuleRecaptureSpent counts a rule recapture spent by a refusal of

@@ -375,6 +375,7 @@ go_test(
         "restored_tree_exited_test.go",
         "restored_verify_test.go",
         "restored_watch_instances_test.go",
+        "restored_watch_review_test.go",
         "restored_watch_test.go",
         "restoreoverlay_http_test.go",
         "restoreoverlay_integration_test.go",

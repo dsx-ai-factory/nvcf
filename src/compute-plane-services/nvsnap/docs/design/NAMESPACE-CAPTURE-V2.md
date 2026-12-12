@@ -742,9 +742,13 @@ cannot serve again.
      restored mark. It never reads the capture's record: one capture is
      restored into many namespaces, and its `restoredPods` names only the
      last restore (what verification reads). A restore only writes its
-     own pods' entries; an entry goes only once its pod is gone (the
-     node reaper's sweep, 10 min after the entry is written at the
-     earliest, or once the pod's node is gone).
+     own pods' entries, and refuses one whose name another pod's entry
+     holds. An entry goes only once its pod is proven gone (a read of the
+     pod finds none, or another UID), whatever its node's state: each
+     agent's reaper sweeps its node's entries whose pods it no longer
+     lists, and the entries of nodes absent from one list of the nodes,
+     never one younger than 10 min by its creation time, at most 32 pod
+     reads and deletes per sweep.
   7. A restore whose pods are not Ready for 6 min within 20 min of the
      restore ends the session the same way: while the capture is being
      verified (the capture fails), and also for a later restore of a

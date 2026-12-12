@@ -5,6 +5,8 @@ package agent
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -240,18 +242,24 @@ func TestNamespaceRestoreDeadlineIsPerInstance(t *testing.T) {
 }
 
 // v1GroupBed is groupFixture's two-rank instance with its restore stubbed
-// to succeed: ranks Running on their nodes, restoring container "engine".
+// to succeed: ranks Running on their nodes, restoring container "engine",
+// registering in container discovery mode (routed only once the restore
+// is done, from the record's registrations; c.a.dynClient holds them).
 func v1GroupBed(t *testing.T) (*criuAutoRestorer, *fake.Clientset, *corev1.Pod, []*corev1.Pod) {
 	t.Helper()
 	noServiceAccount(t)
 	c, kc, leader := groupFixture(t)
 	ctx := context.Background()
+	dynEnv := []corev1.EnvVar{{Name: "DYN_NAMESPACE", Value: "qwen"}, {Name: "DYN_DISCOVERY_BACKEND", Value: "kubernetes"}, {Name: "DYN_KUBE_DISCOVERY_MODE", Value: "container"}}
+	srcDyn := fakeDyn()
+	var sources []*corev1.Pod
 	var ranks []*corev1.Pod
 	for i, name := range []string{"kimi-0", "kimi-1"} {
 		p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
+		p.Spec.Containers[1].Env = dynEnv
 		p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
 		p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = strconv.Itoa(i)
 		p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
@@ -265,7 +273,20 @@ func v1GroupBed(t *testing.T) (*criuAutoRestorer, *fake.Clientset, *corev1.Pod, 
 			leader = p
 		}
 		ranks = append(ranks, p)
+		src := p.DeepCopy()
+		src.Namespace, src.UID, src.Status.PodIP = "src", types.UID("src-"+name), "10.0.0."+strconv.Itoa(i+5)
+		sources = append(sources, src)
+		if _, err := srcDyn.Resource(dynamoWorkerMetadata).Namespace("src").Create(ctx,
+			workerCR("src", name, name, string(src.UID), true, workerSpecID(src.Status.PodIP, int64(1000+i))), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
 	}
+	data, err := (&Agent{dynClient: srcDyn}).recordRegistrations(ctx, sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setRecord(t, kc, data)
+	c.a.dynClient = fakeDyn()
 	saved := restoreInstance
 	t.Cleanup(func() { restoreInstance = saved })
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
@@ -300,6 +321,9 @@ func TestRestoreGroup_WatchesItsRanksAcrossLaterRestores(t *testing.T) {
 	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	c.restoreGroup(rctx, leader, "k1", 2)
+	if l, _ := c.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("fn").List(ctx, metav1.ListOptions{}); len(l.Items) != 2 {
+		t.Errorf("%d routes after the restore, want both ranks'", len(l.Items))
+	}
 	for _, r := range ranks {
 		if at, marked := watchedAtMark[r.Name]; !marked || !at {
 			t.Errorf("%s: marked %v, every rank watched when marked %v", r.Name, marked, at)
@@ -349,6 +373,9 @@ func TestRestoreGroup_UnwatchedRestoreIsEnded(t *testing.T) {
 	if len(marked) != 0 {
 		t.Errorf("marked %v with no watch entries", marked)
 	}
+	if l, _ := c.a.dynClient.Resource(dynamoWorkerMetadata).Namespace("fn").List(ctx, metav1.ListOptions{}); len(l.Items) != 0 {
+		t.Errorf("%d routes published for a restore with no watch entries", len(l.Items))
+	}
 	left := remainingPods(t, kc)
 	for _, r := range ranks {
 		if slices.Contains(left, r.Name) {
@@ -357,13 +384,30 @@ func TestRestoreGroup_UnwatchedRestoreIsEnded(t *testing.T) {
 	}
 }
 
-// The sweep removes an entry only once its pod is gone: one of this
-// node's pods not listed, past the grace; or one of a node that no longer
-// exists. A listed pod's, a young one's and a live node's are kept, and
-// nothing but entries is touched.
+// createdAt sets the creationTimestamp of pod uid's watch entry, as the
+// API server would have (the fake leaves it zero).
+func createdAt(t *testing.T, kc *fake.Clientset, uid types.UID, at time.Time) {
+	t.Helper()
+	cms := kc.CoreV1().ConfigMaps("nvsnap-system")
+	cm, err := cms.Get(context.Background(), restoredWatchName(uid), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm.CreationTimestamp = metav1.NewTime(at)
+	if _, err := cms.Update(context.Background(), cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The sweep removes an entry only once its pod is proven gone (a Get
+// finds none, or another UID), whatever its node's state, and only past
+// the grace by the entry's creation time: of this node's pods not
+// listed, and of nodes that no longer exist (or no node). Another live
+// node's entries are that node's to sweep. Nothing but entries is
+// touched.
 func TestSweepRestoredWatches(t *testing.T) {
 	ctx := context.Background()
-	kc := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n2"}},
+	kc := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}}, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n2"}},
 		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system",
 			Labels: map[string]string{"app.kubernetes.io/component": restoredWatchComponent}}, Data: map[string]string{"state": "complete", "node": "n3"}})
 	a := &Agent{kubeClient: kc, log: quietLog()}
@@ -373,10 +417,10 @@ func TestSweepRestoredWatches(t *testing.T) {
 		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: name, UID: types.UID("u-" + name),
 			Annotations: map[string]string{webhook.CRIURestoreContainerAnnotation: "main"}}, Spec: corev1.PodSpec{NodeName: node}}
 	}
-	here, goneOld, goneYoung, other, deadNode := mk("here", "n1"), mk("gone-old", "n1"), mk("gone-young", "n1"), mk("other", "n2"), mk("dead", "n3")
-	// No node recorded: kept while its pod lives, by UID.
+	here, goneOld, goneYoung, unlisted := mk("here", "n1"), mk("gone-old", "n1"), mk("gone-young", "n1"), mk("unlisted", "n1")
+	other, deadNode, deadNodeLive := mk("other", "n2"), mk("dead", "n3"), mk("dead-node-live", "n3")
 	noNodeLive, noNodeGone, noNodeReplaced := mk("nn-live", ""), mk("nn-gone", ""), mk("nn-replaced", "")
-	for _, p := range []*corev1.Pod{noNodeLive, noNodeReplaced} {
+	for _, p := range []*corev1.Pod{here, unlisted, deadNodeLive, noNodeLive, noNodeReplaced} {
 		live := p.DeepCopy()
 		if p == noNodeReplaced {
 			live.UID = "a-newer-pod"
@@ -385,27 +429,80 @@ func TestSweepRestoredWatches(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, p := range []*corev1.Pod{here, goneOld, goneYoung, other, deadNode, noNodeLive, noNodeGone, noNodeReplaced} {
+	now := time.Now()
+	all := []*corev1.Pod{here, goneOld, goneYoung, unlisted, other, deadNode, deadNodeLive, noNodeLive, noNodeGone, noNodeReplaced}
+	for _, p := range all {
 		if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{p}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	now := time.Now().Add(restoredWatchGrace + time.Minute)
-	cms := kc.CoreV1().ConfigMaps("nvsnap-system")
-	young, _ := cms.Get(ctx, restoredWatchName(goneYoung.UID), metav1.GetOptions{})
-	young.Data["at"] = now.UTC().Format(time.RFC3339)
-	if _, err := cms.Update(ctx, young, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
+		at := now.Add(-restoredWatchGrace - time.Minute)
+		if p == goneYoung {
+			at = now.Add(-time.Minute)
+		}
+		createdAt(t, kc, p.UID, at)
 	}
 	c.sweepRestoredWatches(ctx, []corev1.Pod{*here}, now)
-	for p, keep := range map[*corev1.Pod]bool{here: true, goneOld: false, goneYoung: true, other: true, deadNode: false,
-		noNodeLive: true, noNodeGone: false, noNodeReplaced: false} {
+	want := map[*corev1.Pod]bool{here: true, goneOld: false, goneYoung: true, unlisted: true, other: true, deadNode: false,
+		deadNodeLive: true, noNodeLive: true, noNodeGone: false, noNodeReplaced: false}
+	for p, keep := range want {
 		if _, ok, _ := c.restoredWatchOf(ctx, p.UID); ok != keep {
 			t.Errorf("%s: entry kept %v, want %v", p.Name, ok, keep)
 		}
 	}
-	if _, err := cms.Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{}); err != nil {
+	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{}); err != nil {
 		t.Errorf("the sweep removed a record: %v", err)
+	}
+}
+
+// One sweep's API calls are bounded whatever the cluster's size: one list
+// of the entries and one of the nodes, no node reads, and at most
+// restoredWatchSweepGets pod reads and deletes; the rest goes next time.
+// Each delete is bound to the entry as listed (UID and resourceVersion).
+func TestSweepRestoredWatchesIsBounded(t *testing.T) {
+	ctx := context.Background()
+	kc := fake.NewSimpleClientset()
+	a := &Agent{kubeClient: kc, log: quietLog()}
+	a.config.NodeName = "n1"
+	c := a.criuRestorer()
+	const gone = restoredWatchSweepGets + 8
+	listed := map[string][2]string{}
+	for i := 0; i < gone; i++ {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "g" + strconv.Itoa(i), UID: types.UID("u-g" + strconv.Itoa(i)),
+			Annotations: map[string]string{webhook.CRIURestoreContainerAnnotation: "main"}}, Spec: corev1.PodSpec{NodeName: "dead-" + strconv.Itoa(i)}}
+		if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{p}); err != nil {
+			t.Fatal(err)
+		}
+		createdAt(t, kc, p.UID, time.Now().Add(-time.Hour))
+		cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, restoredWatchName(p.UID), metav1.GetOptions{})
+		listed[cm.Name] = [2]string{string(cm.UID), cm.ResourceVersion}
+	}
+	calls := map[string]int{}
+	var unbound []string
+	kc.PrependReactor("*", "*", func(act k8stesting.Action) (bool, kruntime.Object, error) {
+		calls[act.GetVerb()+" "+act.GetResource().Resource]++
+		if d, ok := act.(k8stesting.DeleteActionImpl); ok {
+			want := listed[d.GetName()]
+			pre := d.GetDeleteOptions().Preconditions
+			if pre == nil || pre.UID == nil || pre.ResourceVersion == nil || string(*pre.UID) != want[0] || *pre.ResourceVersion != want[1] {
+				unbound = append(unbound, d.GetName())
+			}
+		}
+		return false, nil, nil
+	})
+	c.sweepRestoredWatches(ctx, nil, time.Now())
+	if calls["get nodes"] != 0 || calls["list nodes"] != 1 || calls["list configmaps"] != 1 {
+		t.Errorf("calls %v: want one list of entries, one of nodes, no node reads", calls)
+	}
+	if calls["get pods"] != restoredWatchSweepGets || calls["delete configmaps"] != restoredWatchSweepGets {
+		t.Errorf("calls %v: want %d pod reads and deletes", calls, restoredWatchSweepGets)
+	}
+	if len(unbound) != 0 {
+		t.Errorf("deletes not bound to the entry listed: %v", unbound)
+	}
+	c.sweepRestoredWatches(ctx, nil, time.Now())
+	l, _ := kc.CoreV1().ConfigMaps("nvsnap-system").List(ctx, metav1.ListOptions{})
+	if len(l.Items) != 0 {
+		t.Errorf("%d entries left after a second sweep", len(l.Items))
 	}
 }
 
@@ -415,20 +512,56 @@ func TestReapNodeSweepsRestoredWatches(t *testing.T) {
 	ctx := context.Background()
 	gone := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "gone", UID: "u-gone",
 		Annotations: map[string]string{webhook.CRIURestoreContainerAnnotation: "main"}}, Spec: corev1.PodSpec{NodeName: "n1"}}
-	kc := fake.NewSimpleClientset()
+	kc := fake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}})
 	a := &Agent{kubeClient: kc, log: quietLog(), config: Config{NodeName: "n1", CheckpointDir: t.TempDir()}}
 	c := a.criuRestorer()
 	if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{gone}); err != nil {
 		t.Fatal(err)
 	}
-	cms := kc.CoreV1().ConfigMaps("nvsnap-system")
-	cm, _ := cms.Get(ctx, restoredWatchName(gone.UID), metav1.GetOptions{})
-	cm.Data["at"] = time.Now().Add(-restoredWatchGrace - time.Minute).UTC().Format(time.RFC3339)
-	if _, err := cms.Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
-		t.Fatal(err)
-	}
+	createdAt(t, kc, gone.UID, time.Now().Add(-restoredWatchGrace-time.Minute))
 	a.reapNode(ctx, time.Now())
 	if _, ok, _ := c.restoredWatchOf(ctx, gone.UID); ok {
 		t.Error("the reaper kept the watch entry of a pod gone from its node")
+	}
+}
+
+// A restore whose pod's entry name is held by another pod's entry is
+// refused, and that entry is left as it is.
+func TestRecordRestoredWatchesRefusesAnotherPodsEntry(t *testing.T) {
+	ctx := context.Background()
+	uid := types.UID("u-mine")
+	theirs := map[string]string{"uid": "u-theirs", "record": "k-theirs", "container": "main", "node": "n9"}
+	kc := fake.NewSimpleClientset(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: restoredWatchName(uid), Namespace: "nvsnap-system"}, Data: maps.Clone(theirs)})
+	c := (&Agent{kubeClient: kc, log: quietLog()}).criuRestorer()
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p", UID: uid,
+		Annotations: map[string]string{webhook.CRIURestoreContainerAnnotation: "main"}}}
+	if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{p}); !errors.Is(err, errWatchNameTaken) {
+		t.Errorf("err %v, want errWatchNameTaken", err)
+	}
+	got, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, restoredWatchName(uid), metav1.GetOptions{})
+	if !maps.Equal(got.Data, theirs) {
+		t.Errorf("another pod's entry was rewritten: %v", got.Data)
+	}
+}
+
+// An entry of a pod this node lists costs no pod read: only the pods the
+// node no longer lists are read.
+func TestSweepRestoredWatchesReadsOnlyUnlistedPods(t *testing.T) {
+	ctx := context.Background()
+	p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "here", UID: "u-here",
+		Annotations: map[string]string{webhook.CRIURestoreContainerAnnotation: "main"}}, Spec: corev1.PodSpec{NodeName: "n1"}}
+	kc := fake.NewSimpleClientset(p.DeepCopy())
+	a := &Agent{kubeClient: kc, log: quietLog()}
+	a.config.NodeName = "n1"
+	c := a.criuRestorer()
+	if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{p}); err != nil {
+		t.Fatal(err)
+	}
+	createdAt(t, kc, p.UID, time.Now().Add(-time.Hour))
+	reads := 0
+	kc.PrependReactor("get", "pods", func(k8stesting.Action) (bool, kruntime.Object, error) { reads++; return false, nil, nil })
+	c.sweepRestoredWatches(ctx, []corev1.Pod{*p}, time.Now())
+	if reads != 0 {
+		t.Errorf("%d pod reads for an entry of a listed pod", reads)
 	}
 }

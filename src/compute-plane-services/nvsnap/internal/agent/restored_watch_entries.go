@@ -24,17 +24,18 @@ package agent
 //     before their routes are written (or, a rank registered before its
 //     restore, before the restore is declared done) and before the pods
 //     are marked restored; never another pod's.
-//   - An entry is removed only once its pod is gone: by the sweep of the
-//     pod's node (sweepRestoredWatches), past restoredWatchGrace, or of
-//     any node once the pod's node is gone. A pod whose engine died has
-//     its route withdrawn and is deleted (failRestored), then its entry
-//     goes.
+//   - An entry is removed only once its pod is proven gone: a Get of the
+//     pod finds none, or another pod of its name (another UID), whatever
+//     its node's state (sweepRestoredWatches). A pod whose engine died
+//     has its route withdrawn and is deleted (failRestored), then its
+//     entry goes.
 
 import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -43,6 +44,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -53,11 +55,17 @@ const (
 	restoredWatchPrefix = "nvsnap-restored-pod-"
 	// restoredWatchComponent labels the entries, for the sweep's list.
 	restoredWatchComponent = "nvsnap-restored-pod"
-	// restoredWatchGrace spares an entry younger than this from its own
-	// node's sweep: its pod existed before its restore wrote it, so an
-	// entry this old has a pod that the sweep's earlier pod list shows,
-	// unless the pod is gone.
+	// restoredWatchGrace spares an entry younger than this, by its
+	// creationTimestamp (the API server's clock, no agent's), from the
+	// sweeps: its pod existed before its restore wrote it, so an entry
+	// this old has a pod that the sweep's earlier pod list shows, unless
+	// the pod is gone.
 	restoredWatchGrace = 10 * time.Minute
+	// restoredWatchSweepGets bounds the pod reads of one sweep, each
+	// followed by at most one delete: one sweep makes at most 3 lists
+	// (entries, nodes, and the caller's pods) and 2*restoredWatchSweepGets
+	// other calls. What it leaves is swept the next time.
+	restoredWatchSweepGets = 32
 )
 
 // restoredWatch is a restored pod's watch entry.
@@ -72,6 +80,7 @@ type restoredWatch struct {
 	// order, comma-separated; the first one's agent decides for all.
 	instance string
 	at       time.Time
+	created  time.Time // the entry's creationTimestamp
 }
 
 // restoredWatchName is the entry name of pod uid.
@@ -105,6 +114,7 @@ func (c *criuAutoRestorer) recordRestoredWatches(ctx context.Context, key string
 			"namespace": p.Namespace, "pod": p.Name, "node": p.Spec.NodeName, "instance": instance, "at": at,
 		}
 		name := restoredWatchName(p.UID)
+		taken := false
 		err := retryUntil(ctx, groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total, func() (bool, error) {
 			wctx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
 			defer cancel()
@@ -112,21 +122,35 @@ func (c *criuAutoRestorer) recordRestoredWatches(ctx context.Context, key string
 			_, err := cms.Create(wctx, cm, metav1.CreateOptions{})
 			if apierrors.IsAlreadyExists(err) {
 				// The entry of the same pod (its name hashes the UID): a
-				// retry, or another driver of the same restore.
+				// retry, or another driver of the same restore. One that
+				// names another pod is never rewritten: that pod would
+				// lose its watch; the restore is refused instead.
 				var cur *corev1.ConfigMap
 				if cur, err = cms.Get(wctx, name, metav1.GetOptions{}); err == nil {
+					if cur.Data["uid"] != string(p.UID) {
+						taken = true
+						return true, nil
+					}
 					cur.Data = data
 					_, err = cms.Update(wctx, cur, metav1.UpdateOptions{})
 				}
 			}
 			return err == nil, err
 		})
+		if err == nil && taken {
+			err = errWatchNameTaken
+		}
+		metrics.CountRestoredWatchWrite(err == nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("pod %s/%s: %w", p.Namespace, p.Name, err)
 		}
 	}
 	return nil
 }
+
+// errWatchNameTaken is a pod whose watch entry's name another pod's entry
+// holds.
+var errWatchNameTaken = errors.New("its watch entry's name is held by another pod's entry")
 
 // restoredWatchOf returns pod uid's watch entry, false when it has none.
 func (c *criuAutoRestorer) restoredWatchOf(ctx context.Context, uid types.UID) (restoredWatch, bool, error) {
@@ -152,14 +176,22 @@ func watchFrom(cm *corev1.ConfigMap) restoredWatch {
 	w := restoredWatch{uid: types.UID(d["uid"]), record: d["record"], container: d["container"], namespace: d["namespace"],
 		pod: d["pod"], node: d["node"], instance: d["instance"]}
 	w.at, _ = time.Parse(time.RFC3339, d["at"])
+	w.created = cm.CreationTimestamp.Time
 	return w
 }
 
-// sweepRestoredWatches removes the watch entries of pods gone: those of
-// this node's pods not among pods (this node's pods, listed before the
-// entries) once past restoredWatchGrace, and those of any node that no
-// longer exists. Each delete is bound to the entry read (UID and
-// resourceVersion).
+// sweepRestoredWatches removes the watch entries of pods proven gone (a
+// Get of the pod finds none, or another UID), whatever their node's
+// state; an entry younger than restoredWatchGrace by its creationTimestamp
+// is never a candidate. It reads only:
+//   - this node's entries whose pod is not among pods (this node's pods,
+//     listed before the entries), and
+//   - the entries of nodes absent from one list of the nodes (or of no
+//     node): no agent sweeps those against its pods.
+//
+// Every agent may take the second kind; a delete bound to the entry read
+// (UID and resourceVersion) lands once. One sweep makes at most
+// restoredWatchSweepGets pod reads, each followed by at most one delete.
 func (c *criuAutoRestorer) sweepRestoredWatches(ctx context.Context, pods []corev1.Pod, now time.Time) {
 	node := c.a.config.NodeName
 	onNode := make(map[types.UID]bool, len(pods))
@@ -172,39 +204,68 @@ func (c *criuAutoRestorer) sweepRestoredWatches(ctx context.Context, pods []core
 		c.a.log.WithError(err).Warn("restored-pod watch: cannot list the watch entries; sweeping none this time")
 		return
 	}
-	nodeGone := map[string]bool{}
+	var mine, foreign []*corev1.ConfigMap
 	for i := range list.Items {
 		cm := &list.Items[i]
 		if !strings.HasPrefix(cm.Name, restoredWatchPrefix) {
 			continue
 		}
 		w := watchFrom(cm)
-		gone := false
-		switch {
-		case w.node == node && node != "":
-			// Unparsable times count as old: an entry is never kept for
-			// good.
-			gone = !onNode[w.uid] && (w.at.IsZero() || now.Sub(w.at) >= restoredWatchGrace)
-		case w.node != "":
-			g, seen := nodeGone[w.node]
-			if !seen {
-				_, nerr := c.a.kubeClient.CoreV1().Nodes().Get(ctx, w.node, metav1.GetOptions{})
-				g = apierrors.IsNotFound(nerr)
-				nodeGone[w.node] = g
-			}
-			gone = g
-		default:
-			// No node recorded: gone once its pod is (not found, or
-			// another pod of the name).
-			p, perr := c.a.kubeClient.CoreV1().Pods(w.namespace).Get(ctx, w.pod, metav1.GetOptions{})
-			gone = apierrors.IsNotFound(perr) || (perr == nil && p.UID != w.uid)
+		if node != "" && w.node == node {
+			mine = append(mine, cm)
+		} else {
+			foreign = append(foreign, cm)
 		}
+	}
+	metrics.RestoredWatchEntries.Set(float64(len(mine)))
+	var candidates []*corev1.ConfigMap
+	for _, cm := range mine {
+		if w := watchFrom(cm); !onNode[w.uid] {
+			candidates = append(candidates, cm)
+		}
+	}
+	if len(foreign) > 0 {
+		nodes, err := c.a.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+		if err != nil {
+			c.a.log.WithError(err).Warn("restored-pod watch: cannot list the nodes; sweeping only this node's entries this time")
+		} else {
+			live := make(map[string]bool, len(nodes.Items))
+			for i := range nodes.Items {
+				live[nodes.Items[i].Name] = true
+			}
+			for _, cm := range foreign {
+				if w := watchFrom(cm); w.node == "" || !live[w.node] {
+					candidates = append(candidates, cm)
+				}
+			}
+		}
+	}
+	gets := 0
+	for _, cm := range candidates {
+		w := watchFrom(cm)
+		// Young by the API server's clock, or with no creation time (never
+		// one the API server returns): kept.
+		if w.created.IsZero() || now.Sub(w.created) < restoredWatchGrace {
+			continue
+		}
+		if gets == restoredWatchSweepGets {
+			break
+		}
+		gets++
+		p, perr := c.a.kubeClient.CoreV1().Pods(w.namespace).Get(ctx, w.pod, metav1.GetOptions{})
+		gone := apierrors.IsNotFound(perr) || (perr == nil && p.UID != w.uid)
 		if !gone {
 			continue
 		}
 		uid, rv := cm.UID, cm.ResourceVersion
-		if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}}); err != nil &&
-			!apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+		switch {
+		case err == nil:
+			metrics.CountRestoredWatchRemoval(true)
+		case apierrors.IsNotFound(err) || apierrors.IsConflict(err):
+			// Removed or rewritten since the list: left as it now is.
+		default:
+			metrics.CountRestoredWatchRemoval(false)
 			c.a.log.WithError(err).WithField("pod", w.namespace+"/"+w.pod).Warn("restored-pod watch: cannot remove the watch entry of a pod gone; trying on the next sweep")
 		}
 	}
