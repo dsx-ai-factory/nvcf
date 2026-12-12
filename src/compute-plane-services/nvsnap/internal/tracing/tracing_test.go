@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/sdk/resource"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // A span leaves the agent redacted: its status, its error events (an
@@ -49,5 +50,42 @@ func TestProviderRedactsSpans(t *testing.T) {
 	}
 	if !strings.Contains(spans[0].Status.Description, "https://h/b.tar?[REDACTED]") || len(spans[0].Events) != 1 {
 		t.Errorf("the span lost its status or its error: %s", out)
+	}
+}
+
+// Every text a span exports is redacted: its name, its events' names, its
+// links' attributes, an attribute keyed by a secret's name, besides its
+// status, attributes and errors.
+func TestProviderRedactsEverySpanText(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := newProvider(exp, resource.Empty())
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	tr := tp.Tracer("p")
+	_, other := tr.Start(context.Background(), "other")
+	_, s := tr.Start(context.Background(), "span hf_QzNameAAAAAAAAAAAAAAAAAAAA password=QzSpanName9",
+		trace.WithLinks(trace.Link{SpanContext: other.SpanContext(), Attributes: []attribute.KeyValue{attribute.String("u", "https://u:QzLinkPw9@h/")}}))
+	s.SetAttributes(attribute.String("hf_token", "QzKeyedVal9"), attribute.String("url", "https://u:QzAttrPw9@h/"))
+	s.AddEvent("event password=QzEventName9")
+	s.RecordError(errors.New("dial https://u:QzErrPw9@h/"))
+	s.SetStatus(codes.Error, "password=QzStatus9")
+	s.End()
+	other.End()
+	if err := tp.ForceFlush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for _, sp := range exp.GetSpans() {
+		fmt.Fprintf(&b, "%s %v %s\n", sp.Name, sp.Attributes, sp.Status.Description)
+		for _, e := range sp.Events {
+			fmt.Fprintf(&b, "%s %v\n", e.Name, e.Attributes)
+		}
+		for _, l := range sp.Links {
+			fmt.Fprintf(&b, "%v\n", l.Attributes)
+		}
+	}
+	for _, secret := range []string{"QzNameAAAA", "QzSpanName9", "QzLinkPw9", "QzKeyedVal9", "QzAttrPw9", "QzEventName9", "QzErrPw9", "QzStatus9"} {
+		if strings.Contains(b.String(), secret) {
+			t.Errorf("a span exports %s:\n%s", secret, b.String())
+		}
 	}
 }

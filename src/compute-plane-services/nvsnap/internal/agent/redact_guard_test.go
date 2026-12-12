@@ -17,8 +17,19 @@ package agent
 //     logger redact before it logs;
 //   - HTTP error replies: every server's Handler is redactErrors(...);
 //   - a ConfigMap patch carries metadata only (its data is a record's);
-//   - a pod's log is read by readPodLogs only, which checks the pod's UID
-//     before and after the read (a replacement's log is not the pod's).
+//   - a ConfigMap's data is written by its writers only (configMapWriters);
+//   - no output of the process but the agent's logger: no logrus.Logger
+//     literal, no standard library log, no fmt print to stdout or stderr
+//     unless through redact.Writer;
+//   - a span is named by a literal or a constant.
+//
+// And tenant text (tenant_text.go) reaches no sink: a pod's log is read by
+// scanTenantLog only, which checks the pod's UID before and after the read
+// and hands each line to countSignatures only; a termination's or an
+// event's Message is read in tenant_text.go only (or as scanText's
+// argument), save by the readers of nvsnap's own containers' and
+// services' messages (ownMessageReaders); and the derived types that hold
+// what is kept of it are made by their constructors only.
 
 import (
 	"go/ast"
@@ -37,7 +48,29 @@ import (
 // literals; recordTextConsts, those written by a constant's name.
 var (
 	recordTextKeys   = map[string]bool{"reason": true, "previousReason": true, "lastStall": true}
-	recordTextConsts = map[string]string{"groupGPUShareFailureKey": "gpushareFailure", "groupLastRestoreFailureKey": "lastRestoreFailure"}
+	recordTextConsts = map[string]string{"groupGPUShareFailureKey": "gpushareFailure", "groupLastRestoreFailureKey": "lastRestoreFailure",
+		"groupLastNodeRefusalKey": "lastNodeRefusal", "groupLastGPUFaultKey": "lastGPUFault"}
+	// configMapWriters write a ConfigMap's data (cm.Data[k] = v) directly:
+	// each writes a digest, a time, a count, nvsnap's own constants, or
+	// recordText. Group records are written through their data map (d).
+	configMapWriters = map[string]bool{"recordBundleDigest": true, "claimCompanionSlot": true, "markFailed": true,
+		"markReconfigured": true, "endCachedirRank": true, "recordLearnedSpan": true}
+	// ownMessageReaders read a Message that is nvsnap's own, or its
+	// services': the etcd gateway's errors, a Job's or pod's condition set
+	// by a controller, and the termination messages of nvsnap's own
+	// containers (the model volume populator, the model cache's init, the
+	// rails fetch).
+	ownMessageReaders = map[string]bool{
+		"identity_etcd_client.go:Error": true, "identity_etcd_client.go:postFrom": true, "identity_etcd_client.go:Grant": true,
+		"identity_etcd_client.go:KeepAlive": true, "identity_etcd_client.go:Revoke": true,
+		"modelvolume_controller.go:handleJob": true, "modelvolume_controller.go:failJob": true,
+		"modelvolume_controller.go:jobPodLastWords": true, "modelvolume_controller.go:recordJobBytes": true,
+		"node_model_cache.go:handlePod": true, "node_model_cache.go:countInit": true,
+		"rails_fetch.go:podUnschedulable": true, "rails_fetch.go:terminationSummary": true,
+	}
+	// derivedMakers are the only makers of the derived types of
+	// tenant_text.go from a value that is not a constant ("" for none).
+	derivedMakers = map[string]string{"kubeName": "kubeNameOf", "kubeReason": "kubeReasonOf", "templatedMessage": "eventMessage", "sigID": "", "word": ""}
 )
 
 // recordKey is a record key's name, when it is one of the free-text keys
@@ -70,13 +103,32 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 	bad := func(n ast.Node, what string) {
 		out = append(out, fset.Position(n.Pos()).String()+": "+what)
 	}
+	consts := map[string]bool{}
 	for _, f := range files {
+		for _, decl := range f.Decls {
+			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.CONST {
+				for _, sp := range gd.Specs {
+					for _, n := range sp.(*ast.ValueSpec).Names {
+						consts[n.Name] = true
+					}
+				}
+			}
+		}
+	}
+	for _, f := range files {
+		file := filepath.Base(fset.Position(f.Pos()).Filename)
+		for _, im := range f.Imports {
+			if im.Path.Value == `"log"` {
+				bad(im.Path, "the standard library's log package, whose output nothing redacts")
+			}
+		}
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Body == nil {
 				continue
 			}
 			name := fn.Name.Name
+			parents := parentsOf(fn.Body)
 			recordLiterals := recordMapLiterals(fn.Body)
 			configMapClients := assignedFrom(fn.Body, func(e ast.Expr) bool { return isSelectorCall(e, "ConfigMaps") })
 			ast.Inspect(fn.Body, func(n ast.Node) bool {
@@ -86,6 +138,9 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 						ix, ok := lhs.(*ast.IndexExpr)
 						if !ok {
 							continue
+						}
+						if sel, ok := ix.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Data" && !configMapWriters[name] {
+							bad(x, "ConfigMap data written outside its writers (configMapWriters)")
 						}
 						key, evidence := recordKey(ix.Index)
 						if evidence != "" && name != "putEvidence" {
@@ -105,6 +160,12 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 						}
 					}
 				case *ast.CompositeLit:
+					if sel, ok := x.Type.(*ast.SelectorExpr); ok && isIdent(sel.X, "logrus") && sel.Sel.Name == "Logger" {
+						bad(x, "logger built without redact: a logrus.Logger literal (use redact.NewLogger)")
+					}
+					if isIdent(x.Type, "ourError") && name != "ourErr" {
+						bad(x, "ourError made outside its constructor ourErr")
+					}
 					if sel, ok := x.Type.(*ast.SelectorExpr); ok && isIdent(sel.X, "http") && sel.Sel.Name == "Server" && !handlerRedacts(x) {
 						bad(x, "HTTP server whose error replies are not redacted (Handler: redactErrors(...))")
 					}
@@ -135,8 +196,39 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 					if isCallTo(x, "truncate") && len(x.Args) == 2 && !isIdent(x.Args[1], "groupReasonMax") && !redactingHeads[name] {
 						bad(x, "text cut before it is redacted: truncate outside "+strings.Join(slices.Sorted(maps.Keys(redactingHeads)), ", "))
 					}
-					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "GetLogs" && name != "readPodLogs" {
-						bad(x, "pod log read outside readPodLogs, which checks it is the pod's own")
+					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "GetLogs" && name != "scanTenantLog" {
+						bad(x, "pod log read outside scanTenantLog")
+					}
+					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "fmt") {
+						to := ""
+						if len(x.Args) > 0 {
+							if s, ok := x.Args[0].(*ast.SelectorExpr); ok && isIdent(s.X, "os") {
+								to = s.Sel.Name
+							}
+						}
+						if strings.HasPrefix(sel.Sel.Name, "Print") || (strings.HasPrefix(sel.Sel.Name, "Fprint") && (to == "Stderr" || to == "Stdout")) {
+							bad(x, "printed to the process's output without redact: fmt."+sel.Sel.Name)
+						}
+					}
+					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "Start" && isSelectorCall(sel.X, "Tracer") && len(x.Args) > 1 {
+						_, lit := x.Args[1].(*ast.BasicLit)
+						if id, isID := x.Args[1].(*ast.Ident); !lit && !(isID && consts[id.Name]) {
+							bad(x, "span named at run time (its name must be a literal or a constant)")
+						}
+					}
+					if id, ok := x.Fun.(*ast.Ident); ok && len(x.Args) == 1 {
+						maker, derived := derivedMakers[id.Name]
+						_, lit := x.Args[0].(*ast.BasicLit)
+						if derived && !lit && (maker == "" || name != maker) {
+							switch {
+							case id.Name == "sigID":
+								bad(x, "sigID made outside the catalogue")
+							case maker == "":
+								bad(x, id.Name+" made outside a constant")
+							default:
+								bad(x, id.Name+" made outside its constructor "+maker)
+							}
+						}
 					}
 					if sel, ok := x.Fun.(*ast.SelectorExpr); ok && isIdent(sel.X, "logrus") && sel.Sel.Name == "New" {
 						bad(x, "logger built without redact: logrus.New (use redact.NewLogger)")
@@ -153,23 +245,28 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 					if x.Sel.Name == "events" && name != "event" {
 						bad(x, "Kubernetes event recorder used outside Agent.event")
 					}
+					if x.Sel.Name == "Message" && file != "tenant_text.go" && !ownMessageReaders[file+":"+name] && !written(parents, x) && !isArgOf(parents, x, "scanText") {
+						bad(x, "tenant text (a termination's or an event's Message) read outside tenant_text.go")
+					}
 				}
 				return true
 			})
 			if name == "New" && fn.Recv == nil && !agentLogFromFactory(fn.Body) {
 				bad(fn, "New does not give the Agent (its log field) the logger newAgentLogger built")
 			}
-			if name == "readPodLogs" && !uidChecksBracketRead(fn.Body) {
-				bad(fn, "readPodLogs does not check the pod's UID before and after its read (samePod)")
+			if name == "scanTenantLog" && !uidChecksBracketRead(fn.Body) {
+				bad(fn, "scanTenantLog does not check the pod's UID before and after its read (samePod)")
+			}
+			if name == "scanTenantLog" {
+				for _, v := range tenantBytesEscape(fn.Body, parents) {
+					bad(v.n, v.what)
+				}
 			}
 			if name == "main" && fn.Recv == nil && !(callsSelector(fn.Body, "redact", "Install") && callsSelector(fn.Body, "logrus", "StandardLogger")) {
 				bad(fn, "main does not make the standard logger redact (redact.Install(logrus.StandardLogger()))")
 			}
 			if name == "main" && fn.Recv == nil && !(callsSelector(fn.Body, "redact", "Writer") && countCalls(fn.Body, "SetOutput") > 0) {
 				bad(fn, "main does not redact the flag parser's output (flag.CommandLine.SetOutput(redact.Writer(...)))")
-			}
-			if name == "lastBytes" && !callsSelector(fn.Body, "redact", "DropOrphanHead") {
-				bad(fn, "lastBytes keeps a head inside a value whose key the cut left out: it does not call redact.DropOrphanHead")
 			}
 			if name == "newAgentLogger" && !callsSelector(fn.Body, "redact", "NewLogger") {
 				bad(fn, "newAgentLogger does not use redact.NewLogger")
@@ -191,7 +288,7 @@ func redactGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 // tailCutters cut text that reaches a sink (a tool's or CRIU's output
 // tail, a record's middle. Each redacts before it cuts, since a cut (or the
 // join of the lines it keeps) can hide a secret from the redactor.
-var tailCutters = map[string]bool{"lastLines": true, "tailOfText": true, "toolFailures": true, "redactLines": true, "redactHead": true, "boundLogTail": true, "lastBytes": true, "truncateMiddle": true}
+var tailCutters = map[string]bool{"lastLines": true, "tailOfText": true, "toolFailures": true, "redactLines": true, "redactHead": true, "truncateMiddle": true}
 
 // redactingHeads may cut text with truncate: each redacts first, or cuts
 // text already redacted (recordText, truncateMiddle), or redacts a window
@@ -203,12 +300,12 @@ var redactingHeads = map[string]bool{"recordText": true, "redactHead": true, "tr
 // line can be the end of one whose start (a secret's key) they cut off:
 // each drops that line (fromLineStart), so that the redactor sees whole
 // lines only.
-var byteCutters = map[string]bool{"readTail": true, "boundOutput": true, "lastBytes": true}
+var byteCutters = map[string]bool{"readTail": true, "boundOutput": true}
 
 // callsRedactingHelper reports whether body (of function name) calls a
 // helper that redacts what it keeps, itself held to that by the guard.
 func callsRedactingHelper(body ast.Node, name string) bool {
-	for _, h := range []string{"redactLines", "redactHead", "lastBytes"} {
+	for _, h := range []string{"redactLines", "redactHead"} {
 		if h != name && calls(body, h) {
 			return true
 		}
@@ -493,6 +590,115 @@ func uidChecksBracketRead(body *ast.BlockStmt) bool {
 	return before && read && after
 }
 
+// parentsOf maps each node of body to its parent.
+func parentsOf(body ast.Node) map[ast.Node]ast.Node {
+	parents := map[ast.Node]ast.Node{}
+	var stack []ast.Node
+	ast.Inspect(body, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		if len(stack) > 0 {
+			parents[n] = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+		return true
+	})
+	return parents
+}
+
+// written is whether e is assigned to, not read.
+func written(parents map[ast.Node]ast.Node, e ast.Expr) bool {
+	switch p := parents[e].(type) {
+	case *ast.AssignStmt:
+		return slices.Contains(p.Lhs, e)
+	case *ast.ValueSpec: // declared: var x []byte
+		return slices.ContainsFunc(p.Names, func(n *ast.Ident) bool { return n == e })
+	}
+	return false
+}
+
+// isArgOf is whether e is an argument of a call to fn.
+func isArgOf(parents map[ast.Node]ast.Node, e ast.Expr, fn string) bool {
+	c, ok := parents[e].(*ast.CallExpr)
+	return ok && isIdent(c.Fun, fn) && slices.Contains(c.Args, e)
+}
+
+// tenantBytesEscape lists where scanTenantLog's body uses a log's bytes
+// (a line read from it) other than by counting its signatures, or its
+// stream or reader other than to read it.
+func tenantBytesEscape(body ast.Node, parents map[ast.Node]ast.Node) []struct {
+	n    ast.Node
+	what string
+} {
+	kinds := map[string]string{} // variable: "bytes", "stream" or "reader"
+	ast.Inspect(body, func(n ast.Node) bool {
+		as, ok := n.(*ast.AssignStmt)
+		if !ok || len(as.Rhs) != 1 {
+			return true
+		}
+		kind := ""
+		switch {
+		case isSelectorCall(as.Rhs[0], "ReadSlice"), isSelectorCall(as.Rhs[0], "ReadBytes"), isSelectorCall(as.Rhs[0], "ReadString"),
+			isSelectorCall(as.Rhs[0], "ReadLine"), isSelectorCall(as.Rhs[0], "ReadAll"), isSelectorCall(as.Rhs[0], "DoRaw"):
+			kind = "bytes"
+		case isSelectorCall(as.Rhs[0], "Stream"):
+			kind = "stream"
+		case isSelectorCall(as.Rhs[0], "NewReaderSize"), isSelectorCall(as.Rhs[0], "NewReader"), isSelectorCall(as.Rhs[0], "NewScanner"):
+			kind = "reader"
+		}
+		if kind != "" {
+			if id, ok := as.Lhs[0].(*ast.Ident); ok && id.Name != "_" {
+				kinds[id.Name] = kind
+			}
+		}
+		return true
+	})
+	var out []struct {
+		n    ast.Node
+		what string
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok || kinds[id.Name] == "" || written(parents, id) {
+			return true
+		}
+		p := parents[id]
+		switch kinds[id.Name] {
+		case "bytes":
+			if c, ok := p.(*ast.CallExpr); ok && (isIdent(c.Fun, "countSignatures") || isIdent(c.Fun, "len")) {
+				return true
+			}
+			out = append(out, struct {
+				n    ast.Node
+				what string
+			}{id, "a tenant log's bytes used other than by countSignatures"})
+		case "stream":
+			if c, ok := p.(*ast.CallExpr); ok && (isSelectorCall(c, "NewReaderSize") || isSelectorCall(c, "NewReader")) {
+				return true
+			}
+			if sel, ok := p.(*ast.SelectorExpr); ok && sel.Sel.Name == "Close" {
+				return true
+			}
+			out = append(out, struct {
+				n    ast.Node
+				what string
+			}{id, "a tenant log's stream used other than by bufio and Close"})
+		case "reader":
+			if sel, ok := p.(*ast.SelectorExpr); ok && strings.HasPrefix(sel.Sel.Name, "Read") {
+				return true
+			}
+			out = append(out, struct {
+				n    ast.Node
+				what string
+			}{id, "a tenant log's reader used other than to read it"})
+		}
+		return true
+	})
+	return out
+}
+
 // countCalls is how many calls body makes to name, as f(...) or x.f(...).
 func countCalls(body ast.Node, name string) int {
 	n := 0
@@ -667,11 +873,9 @@ func overwrite(kc kubernetes.Interface, s string) {
 		"bypass.go:35:7: HTTP server whose error replies are not redacted (Handler: redactErrors(...))",
 		"bypass.go:36:28: record text lastRestoreFailure initialized without recordText",
 		"main does not make the standard logger redact (redact.Install(logrus.StandardLogger()))",
-		"readPodLogs does not check the pod's UID before and after its read (samePod)",
-		"bypass.go:51:42: pod log read outside readPodLogs, which checks it is the pod's own",
+		"bypass.go:50:49: pod log read outside scanTenantLog",
+		"bypass.go:51:42: pod log read outside scanTenantLog",
 		"main does not redact the flag parser's output (flag.CommandLine.SetOutput(redact.Writer(...)))",
-		"lastBytes cuts text without redacting it first",
-		"lastBytes keeps a head inside a value whose key the cut left out: it does not call redact.DropOrphanHead",
 		"bypass.go:54:2: record text gpushareFailure written without recordText",
 		"bypass.go:55:28: record text lastRestoreFailure initialized without recordText",
 		"bypass.go:60:9: Kubernetes event created without redacting its message (redact.String)",
@@ -680,12 +884,12 @@ func overwrite(kc kubernetes.Interface, s string) {
 			t.Errorf("guard missed %q; got:\n%s", want, got)
 		}
 	}
-	if n := strings.Count(got, "\n") + 1; n != 33 {
-		t.Errorf("guard reported %d violations, want 33 (fields, literals, recordText and fineToo are allowed):\n%s", n, got)
+	if n := strings.Count(got, "\n") + 1; n != 31 {
+		t.Errorf("guard reported %d violations, want 31 (fields, literals, recordText and fineToo are allowed):\n%s", n, got)
 	}
 }
 
-// readPodLogs's UID checks bracket its read: two checks both before it,
+// scanTenantLog's UID checks bracket its read: two checks both before it,
 // or both after it, leave a replacement during the read unseen.
 func TestRedactGuard_UIDChecksBracketTheRead(t *testing.T) {
 	for name, body := range map[string]string{
@@ -695,7 +899,7 @@ func TestRedactGuard_UIDChecksBracketTheRead(t *testing.T) {
 		"closure":       `read := func() { _ = kc.CoreV1().Pods("n").GetLogs("p", nil) }; samePod(); read(); samePod()`,
 		"closure early": `read := func() { _ = kc.CoreV1().Pods("n").GetLogs("p", nil) }; samePod(); samePod(); read()`,
 	} {
-		src := "package agent\nfunc readPodLogs(kc kubernetes.Interface) { " + body + " }\n"
+		src := "package agent\nfunc scanTenantLog(kc kubernetes.Interface) { " + body + " }\n"
 		fset := token.NewFileSet()
 		f, err := parser.ParseFile(fset, "r.go", src, 0)
 		if err != nil {
@@ -703,8 +907,97 @@ func TestRedactGuard_UIDChecksBracketTheRead(t *testing.T) {
 		}
 		got := strings.Join(redactGuardViolations(fset, []*ast.File{f}), "\n")
 		want := name == "bracketed" || name == "closure"
-		if ok := !strings.Contains(got, "readPodLogs does not check"); ok != want {
+		if ok := !strings.Contains(got, "scanTenantLog does not check"); ok != want {
 			t.Errorf("%s: guard accepted %v, want %v: %s", name, ok, want, got)
 		}
+	}
+}
+
+// The guard catches each way tenant text, or a sink, gets around the
+// tenant-text design (#3975 round 17): another logger or print to the
+// process's output, a ConfigMap written outside its writers, a free-text
+// record key, a span named at run time, a derived type forged from text,
+// tenant text read outside tenant_text.go, and a log line kept.
+func TestRedactGuard_CatchesTenantBypasses(t *testing.T) {
+	src := `package agent
+import "log"
+func loggers(s string) {
+	_ = &logrus.Logger{Out: os.Stderr}
+	l := logrus.Logger{}
+	log.Printf("x %s", s)
+	fmt.Println(s)
+	fmt.Fprintln(os.Stderr, s)
+	fmt.Fprintf(os.Stdout, "%s", s)
+	fmt.Fprintln(redact.Writer(os.Stderr), s)
+}
+func writeData(cm *ConfigMap, s string) {
+	cm.Data["anything"] = s
+}
+func refusal(d map[string]string, s string) {
+	d[groupLastNodeRefusalKey] = s
+	d[groupLastGPUFaultKey] = s
+}
+func spans(ctx context.Context, s string) {
+	_, _ = tracing.Tracer().Start(ctx, s)
+	_, _ = tracing.Tracer().Start(ctx, "fine")
+	_, _ = tracing.Tracer().Start(ctx, fineSpan)
+}
+const fineSpan = "fine"
+func forge(s string, ev *corev1.Event) {
+	_ = kubeName(s)
+	_ = templatedMessage(s)
+	_ = sigID(s)
+	_ = word(s)
+	_ = ourError{}
+	_ = kubeName("literal-ok")
+	_ = ev.Message
+	_ = scanText(ev.Message)
+}
+func readLogs(kc kubernetes.Interface) { _, _ = kc.CoreV1().Pods("n").GetLogs("p", nil).Stream(ctx) }
+func scanTenantLog(a *Agent, pod *corev1.Pod) logScan {
+	var kept string
+	r, _ := a.kubeClient.CoreV1().Pods("n").GetLogs("p", nil).Stream(ctx)
+	br := bufio.NewReaderSize(r, 10)
+	line, _ := br.ReadSlice('\n')
+	countSignatures(line, nil)
+	kept = string(line)
+	_ = r
+	return logScan{}
+}
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "tenant.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(redactGuardViolations(fset, []*ast.File{f}), "\n")
+	for _, want := range []string{
+		"tenant.go:2:8: the standard library's log package, whose output nothing redacts",
+		"tenant.go:4:7: logger built without redact: a logrus.Logger literal (use redact.NewLogger)",
+		"tenant.go:5:7: logger built without redact: a logrus.Logger literal (use redact.NewLogger)",
+		"tenant.go:7:2: printed to the process's output without redact: fmt.Println",
+		"tenant.go:8:2: printed to the process's output without redact: fmt.Fprintln",
+		"tenant.go:9:2: printed to the process's output without redact: fmt.Fprintf",
+		"tenant.go:13:2: ConfigMap data written outside its writers (configMapWriters)",
+		"tenant.go:16:2: record text lastNodeRefusal written without recordText",
+		"tenant.go:17:2: record text lastGPUFault written without recordText",
+		"tenant.go:20:9: span named at run time (its name must be a literal or a constant)",
+		"tenant.go:26:6: kubeName made outside its constructor kubeNameOf",
+		"tenant.go:27:6: templatedMessage made outside its constructor eventMessage",
+		"tenant.go:28:6: sigID made outside the catalogue",
+		"tenant.go:29:6: word made outside a constant",
+		"tenant.go:30:6: ourError made outside its constructor ourErr",
+		"tenant.go:32:6: tenant text (a termination's or an event's Message) read outside tenant_text.go",
+		"tenant.go:35:49: pod log read outside scanTenantLog",
+		"tenant.go:42:16: a tenant log's bytes used other than by countSignatures",
+		"tenant.go:43:6: a tenant log's stream used other than by bufio and Close",
+		"scanTenantLog does not check the pod's UID before and after its read (samePod)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("guard missed %q; got:\n%s", want, got)
+		}
+	}
+	if n := strings.Count(got, "\n") + 1; n != 20 {
+		t.Errorf("guard reported %d violations, want 20 (redact.Writer, literals, constants and scanText are allowed):\n%s", n, got)
 	}
 }

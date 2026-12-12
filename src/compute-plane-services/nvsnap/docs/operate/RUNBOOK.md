@@ -134,10 +134,12 @@ until its record is retired, 7 days after its last use. Failures of the workload
 2. The node keeps the failed capture's logs (newest 20), including the GPU tool's whole output:
    `kubectl -n nvsnap-system exec <agent> -c agent -- ls /var/lib/nvsnap/checkpoints/.failed-logs`.
    The record keeps the instance's `captureEvidence` ([Failure evidence on the record](#failure-evidence-on-the-record)).
-3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence`. When the pods admitted
-   without the library fail too (`without the library too: …`, state `failed`), the record also keeps
-   `fallbackEvidence`. More of the GPU container's log (200 lines) is in the agent's log while it lasts: search "the
-   end of the failed run's log".
+3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probe shapes,
+   last 20 events, failure signatures). When the pods admitted without the library fail too (`without the library
+   too: …`, state `failed`), the record also keeps `fallbackEvidence`. nvsnap never copies the workload's log: the
+   agent's log says where it is and what it shows (search "the failed run's log"; fields `logPod`, `logUID`,
+   `logContainer`, `logRun`, `logSignatures`). Read it while the pod exists:
+   `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
 
 ### Failure evidence on the record
 
@@ -158,29 +160,29 @@ capture the preflight refused (`criu_group.go` `recordRefusal`) and one whose ca
 serves afterward leaves it in place. A one-pod restore whose pod is gone before its evidence is read
 (`criu_auto_restore.go`, `podEvidence`) records its failure with no evidence, and the earlier restore's
 `restoreEvidence` stays; a group restore, and a restored pod that fails later (`restored_watch.go`), keep the evidence
-of the pods as they last saw them (`currentPods`), so it replaces the earlier one. In either case, compare the evidence's `pod` and its events' times with the
-record's `lastRestoreFailure`, `lastStall` or `reason` before taking it for the last failure, never as the state of the
-capture now.
+of the pods as they last saw them (`currentPods`), so it replaces the earlier one. In either case, compare the
+evidence's `pod`, `uid` and its events' times with the record's `lastRestoreFailure`, `lastStall` or `reason` before
+taking it for the last failure, never as the state of the capture now.
 
-Each is JSON of at most 48 KiB: the lead pod's last failed termination, its probes and its last 20 events (Kyverno
-`PolicyViolation` events left out and counted in `policyEventsDropped`), and `logTails`: the last 50 lines (at most
-8 KiB) of up to 3 containers: the lead's GPU container always (failed or not), then containers that failed (other pods'
-GPU containers, then the lead's others), then other pods' GPU containers. Each tail's `run` says which run it is:
-`previous` (the run before the current one: the failed run when the container failed, but for a container that has not
-failed, such as the lead's GPU container, a run that may have ended well) or `current` (the running or terminated run, read when the
-previous run's log is empty or unreadable). A `current` tail of a container that is running again is its new run, not
-the failure. A log that could not be read leaves its `error`. Every field goes through one redactor (`internal/redact`), as do the
-agent's log and its Kubernetes events: a URL keeps only its scheme, host and path (its userinfo, query and fragment,
-where a signed URL's signature is, become `[REDACTED]`), a probe's path drops its query, and Authorization, Bearer and
-Basic credentials, keys naming a token, key, secret, password or signature, and JWT- and token-shaped strings are
-`[REDACTED]`; a credential of another shape is kept as the workload printed it. Anyone who can read ConfigMaps in `nvsnap-system` can read this workload text: look
-through it before sharing it outside. All of one failure's reads run
-in parallel within 5 s: the failed pods are replaced only after, so a log read that hangs costs a cold start at most
-that (`error: … context deadline exceeded`).
+Each is JSON of at most 16 KiB, and holds none of the workload's text (`tenant_text.go`): the lead pod's last failed
+termination (reason, exit code, signal, times, and the failure signatures of its message), its probes' shapes (kind,
+handler, port, timings), its last 20 events (reason, type, count, container; the message only for a kubelet reason
+whose message matches its fixed template; Kyverno `PolicyViolation` events left out and counted in
+`policyEventsDropped`), and `logScans` of up to 3 containers: the lead's GPU container always (failed or not), then
+containers that failed (other pods' GPU containers, then the lead's others), then other pods' GPU containers. Each scan
+names where the log is (`pointer`: namespace, pod, UID, container, restart count, run), how many lines it read, and the
+failure signatures they show (`cuda.oom`, `xid.79`, `nccl.system_error`, `py.RuntimeError`, …). Its `run` says which
+run it is: `previous` (the run before the current one: the failed run when the container failed, but for a container
+that has not failed, such as the lead's GPU container, a run that may have ended well) or `current` (the running or
+terminated run, read when the previous run's log is empty or unreadable). A `current` scan of a container that is
+running again is its new run, not the failure; `unverified` marks a container that restarted during the read. A log
+that could not be read leaves its `error`. Read the log itself with kubectl while the pod exists. All of one failure's
+reads run in parallel within 5 s: the failed pods are replaced only after, so a log read that hangs costs a cold start
+at most that (`error: … context deadline exceeded`).
 
 ```sh
 kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o json \
-  | jq -r '.data.restoreEvidence | fromjson | .logTails[] | "\(.pod // "lead")/\(.container) (\(.run)):\n\(.lines // .error)"'
+  | jq -r '.data.restoreEvidence | fromjson | .logScans[] | "\(.pointer.pod)/\(.pointer.container) (\(.pointer.run)): \(.signatures // [] | map("\(.id) x\(.count)") | join(", ")) \(.error // "")"'
 ```
 
 ### Leave-running capture failures

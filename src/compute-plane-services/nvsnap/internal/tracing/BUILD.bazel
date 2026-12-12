@@ -28,5 +28,6 @@ go_test(
         "@io_opentelemetry_go_otel//codes",
         "@io_opentelemetry_go_otel_sdk//resource",
         "@io_opentelemetry_go_otel_sdk//trace/tracetest",
+        "@io_opentelemetry_go_otel_trace//:trace",
     ],
 )

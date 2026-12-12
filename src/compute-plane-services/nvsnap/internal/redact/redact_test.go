@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	corev1 "k8s.io/api/core/v1"
 )
 
 // fake joins parts: a synthetic secret, built from parts so that secret
@@ -377,23 +378,6 @@ func TestStringUnclosedValuesStayLinear(t *testing.T) {
 	}
 }
 
-// DropOrphanHead drops a tail's head that lies inside a structured value
-// whose key the cut left out: its entries would be a secret's values
-// without the key that names them.
-func TestDropOrphanHead(t *testing.T) {
-	for in, want := range map[string]string{
-		fake("  \"", "swordfish\",\n  \"marlin\"\n]}\nfinal line\n"): "final line\n",
-		fake("  \"", "swordfish\"\n  }\n}\nnext\n"):                  "next\n",
-		"[INFO] ok {a} [b]\nfinal\n":                                 "[INFO] ok {a} [b]\nfinal\n",
-		"error: ']' unexpected\nfinal\n":                             "error: ']' unexpected\nfinal\n",
-		"":                                                           "",
-	} {
-		if got := DropOrphanHead(in); got != want {
-			t.Errorf("DropOrphanHead(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 // Writer redacts what is written through it (the flag parser's errors).
 func TestWriter(t *testing.T) {
 	var buf bytes.Buffer
@@ -401,5 +385,91 @@ func TestWriter(t *testing.T) {
 	n, err := fmt.Fprintf(w, "invalid value %q for flag -qps\n", fake("https://h/p?sig=", "FLAGSIG"))
 	if err != nil || n == 0 || strings.Contains(buf.String(), "FLAGSIG") || !strings.Contains(buf.String(), "invalid value") {
 		t.Errorf("Writer wrote %q (%d, %v)", buf.String(), n, err)
+	}
+}
+
+// Our own text (errors, probe paths) keeps none of the review's shapes
+// that redact claims (#3975 round 17): a password with #, ? or \ in a
+// URL's userinfo, with any scheme or none; a key colored by ANSI escapes;
+// an environment name with a secret word inside it; a multi-line value
+// whose close lies past the scan's bound, redacted to the text's end.
+func TestStringReviewShapes(t *testing.T) {
+	filler := strings.Repeat(`    "filler_entry_value_aaaaaaaaaaaaaaaaaaaaaaaa",`+"\n", 100) // ~5 KiB
+	for _, c := range []struct{ name, in, secret string }{
+		{"url # in password", "dial https://admin:QzHashPw#tail9@db.example/x", "QzHashPw"},
+		{"url ? in password", "dial https://admin:QzQmarkPw?9@db.example/x", "QzQmarkPw"},
+		{"url backslash in password", `dial https://admin:QzBslashPw\x9@db.example/x`, "QzBslashPw"},
+		{"uppercase scheme", "HTTPS://u:QzUpperPw9xyz@h/", "QzUpperPw9xyz"},
+		{"no-scheme //", "//u:QzNoSchemePw9@h/", "QzNoSchemePw9"},
+		{"long scheme", "git+ssh+custom+scheme://u:QzLongSchemePw9@h/", "QzLongSchemePw9"},
+		{"url-encoded userinfo", "s3://AKIDQZSYNTH:QzEnc%2FPW9@bucket/x", "QzEnc%2FPW9"},
+		{"ansi colored key", "\x1b[36mpassword\x1b[0m=\x1b[35mQzAnsiPw9xyz\x1b[0m", "QzAnsiPw9xyz"},
+		{"ansi structlog token", "event=start \x1b[36mhf_auth_token\x1b[0m=\x1b[35mQzAnsiTok9xyz\x1b[0m", "QzAnsiTok9xyz"},
+		{"SECRET_KEY_BASE", "SECRET_KEY_BASE=" + strings.Repeat("qz12", 16), "qz12qz12"},
+		{"MY_SECRET_VALUE", "MY_SECRET_VALUE=QzMySecret9xyz", "QzMySecret9xyz"},
+		{"DB_PASSWORD_ENC", "DB_PASSWORD_ENC=QzPwEnc9xyz", "QzPwEnc9xyz"},
+		{"multi-line secrets array > 4KiB", "\"secrets\": [\n" + filler + "    \"QzArrSecret0123\"\n]", "QzArrSecret0123"},
+		{"multi-line credentials object > 4KiB", "credentials: {\n" + filler + "    client: \"QzObjSecret0123\"\n}", "QzObjSecret0123"},
+	} {
+		if out := String(c.in); strings.Contains(out, c.secret) {
+			t.Errorf("%s: String(%q) = %q", c.name, c.in[:min(len(c.in), 80)], out[:min(len(out), 200)])
+		}
+	}
+	// Plain URLs and ports stay.
+	for _, keep := range []string{"https://h:8080/p/q", "//cdn.example/a.js", "HTTPS://H/x"} {
+		if out := String(keep); out != keep {
+			t.Errorf("String(%q) = %q, want it kept", keep, out)
+		}
+	}
+}
+
+// Authorization and Cookie headers stay linear: 8x the input takes about
+// 8x as long (a probe path or an error can be megabytes of them).
+func TestStringHeadersStayLinear(t *testing.T) {
+	for _, unit := range []string{`authorization:"x" `, `Cookie: a | `} {
+		timeOf := func(n int) time.Duration {
+			in := strings.Repeat(unit, n/len(unit))
+			best := time.Duration(1<<63 - 1)
+			for range 3 {
+				start := time.Now()
+				String(in)
+				best = min(best, time.Since(start))
+			}
+			return best
+		}
+		small, large := timeOf(32<<10), timeOf(256<<10)
+		if ratio := float64(large) / float64(small); ratio > 24 {
+			t.Errorf("%q: 8x the input took %.1fx as long (%v, %v): not linear", unit, ratio, small, large)
+		}
+	}
+}
+
+// A logger field whose value is a struct, a map or a slice of them is
+// replaced whole: its text (Go's %v of a struct) has no key a pattern can
+// find. A field named auth is a secret's. Scalars, errors, times,
+// durations and string slices are kept, redacted.
+func TestInstallFailsClosedOnCompositeFields(t *testing.T) {
+	type creds struct{ User, Password string }
+	var buf bytes.Buffer
+	l := NewLogger()
+	l.SetOutput(&buf)
+	l.SetFormatter(&logrus.JSONFormatter{})
+	l.WithField("cfg", creds{"admin", "QzStructPw9xyz"}).
+		WithField("cfgPtr", &creds{"admin", "QzPtrPw9xyz"}).
+		WithField("env", []corev1.EnvVar{{Name: "PASSWORD", Value: "QzEnvPw9"}, {Name: "HF_TOKEN", Value: "QzEnvHf9"}}).
+		WithField("m", map[string]any{"k": "QzMapVal9"}).
+		WithField("auth", "QzAuthField9").
+		WithField("n", 3).WithField("d", time.Second).WithField("ok", true).WithField("names", []string{"a", "b"}).
+		Info("x")
+	out := buf.String()
+	for _, secret := range []string{"QzStructPw9xyz", "QzPtrPw9xyz", "QzEnvPw9", "QzEnvHf9", "QzMapVal9", "QzAuthField9"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("the log holds %s: %s", secret, out)
+		}
+	}
+	for _, keep := range []string{`"n":3`, `"ok":true`, `"names":["a","b"]`, `"d":1000000000`} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("the log lost %s: %s", keep, out)
+		}
 	}
 }

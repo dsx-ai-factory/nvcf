@@ -173,27 +173,26 @@ The agent on each node watches its GPU pods that carry the library. When a pod's
 failure (non-zero exit or a signal) twice and the agent has not seen the pod Ready, it:
 
 1. records `state=gpushare-failed` on the configuration's group record, with the bundle version and the last
-   termination (reason, exit code, the container's termination message, and for a SIGKILL that was not an OOM
-   kill the kubelet's account from the pod's events, such as a failed liveness probe), creating the record if needed. A usable record (a complete CRIU capture) is left
-   alone. The mark keeps `gpushareEvidence` too, within 48 KiB (`gpushare_evidence.go`): the last termination with
-   its times, the container's probes and grace period, the pod's last 20 events (Kyverno `PolicyViolation` events are
-   left out first and only counted, in `policyEventsDropped`, so they cannot push out the kubelet's and the
-   scheduler's), and `logTails`: the last 50 lines (at most 8 KiB) of the logs of at most 3 containers: the lead's GPU
-   container always, failed or not, then containers that failed, then other pods' GPU containers. The current run is
-   read when it has terminated with a failure, else the previous run, or the current one when that is empty or
-   unreadable, and each tail's `run` says which: a `previous` tail of a container that did not fail, or a `current`
-   tail of one running again, is not the failure. A container that restarted during the read has its `run` marked
-   unverified. A read that fails leaves its `error`, an events read that fails leaves `eventsError`, and the record
-   is written anyway. All the reads (events and logs, in parallel, and
-   the agent's own log tail in step 2) share one 5 s budget, so a hung read delays the pod's replacement by 5 s at most. Anything that looks like a secret or a token
-   (`HF_TOKEN=…`, `password: …`, `Bearer …`, a URL's password, NGC/Hugging Face/GitHub/GitLab/AWS/JWT token shapes,
-   private keys), in the log lines, the termination message and the events, is replaced by `[REDACTED]` before the lines
-   are cut; a credential of another shape is kept, so the evidence is read as workload text. When the evidence is still too large, the
-   oldest events go first, then the longest log tail is halved (to 1 KiB), then the other tails go. Captures and
-   restores that fail keep the same evidence of their instance (`captureEvidence`, `restoreEvidence`; see the
-   runbook's "Failure evidence on the record");
-2. before it deletes the pod, logs the end of the failed run's log (200 lines, 16 KiB, redacted the same way) in its
-   own log;
+   termination (reason, exit code, the failure signatures of the container's termination message, and for a SIGKILL
+   that was not an OOM kill the kubelet's account from the pod's events, such as a failed liveness probe), creating
+   the record if needed. A usable record (a complete CRIU capture) is left alone. The mark keeps `gpushareEvidence`
+   too, within 16 KiB (`gpushare_evidence.go`): the last termination with its times, the shapes of the container's
+   probes and its grace period, the pod's last 20 events (Kyverno `PolicyViolation` events are left out first and
+   only counted, in `policyEventsDropped`, so they cannot push out the kubelet's and the scheduler's), and
+   `logScans`: of at most 3 containers (the lead's GPU container always, failed or not, then containers that failed,
+   then other pods' GPU containers), where the failed run's log is (namespace, pod, UID, container, restart count,
+   run) and the failure signatures it shows, never a line of it. The current run is read when it has terminated with
+   a failure, else the previous run, or the current one when that is empty or unreadable, and each scan's `run` says
+   which: a `previous` scan of a container that did not fail, or a `current` scan of one running again, is not the
+   failure. A container that restarted during the read has its scan marked `unverified`. A read that fails leaves its
+   `error`, an events read that fails leaves `eventsError`, and the record is written anyway. All the reads (events
+   and logs, in parallel, and the agent's own log scan in step 2) share one 5 s budget, so a hung read delays the
+   pod's replacement by 5 s at most. When the evidence is still too large, the oldest events go first, then the
+   probes, then the log scans, the GPU container's last. Captures and restores that fail keep the same evidence of
+   their instance (`captureEvidence`, `restoreEvidence`; see the runbook's "Failure evidence on the record");
+2. before it deletes the pod, logs in its own log where the failed run's log is (namespace, pod, UID, container,
+   restart count, run) and the failure signatures it shows; and, at the first failure under the library, the same of
+   that run;
 3. deletes the pod (UID precondition), so its replacement is admitted again and gets 2.2. A pod no controller
    recreates is left as it is; its configuration's next pods still get 2.2.
 
@@ -204,6 +203,24 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
   beside the mark's.
 - The mark is per bundle version: a new agent version gives the library one more try.
 - `criuGroupRecaptures` treats `gpushare-failed` like `failed`: no CRIU capture under the same bundle.
+
+No tenant text leaves the agent (`tenant_text.go`). A workload's log, its termination message, the output its probes
+quote into events, and its probes' paths, commands and headers can hold a credential of any shape, so the agent keeps
+only what it derives from them:
+
+- failure signatures: the IDs of a fixed catalogue in code (`failureCatalogue`: CUDA errors, Xids, NCCL errors,
+  Python exception classes, process and environment failures, probe failures), each with how many lines showed it;
+- a pointer to the log, so that it can be read with `kubectl logs` while the pod exists;
+- of an event, its reason, type, count, times and container, and its message only for `Scheduled`, `Pulling`,
+  `Pulled`, `Created`, `Started`, `Killing` and `BackOff`, and only when the message is that reason's kubelet
+  template; any other message (`Unhealthy` and `Failed` quote the workload) keeps its signatures only;
+- of a probe, its kind, handler, port and timings.
+
+The log is read (its last 2000 lines, a line scanned by its first 64 KiB; the scan stops at 64 MiB and says the
+read was cut: the server's `LimitBytes` would cut the end, where a failure says why) by `scanTenantLog` only, which
+checks the pod's UID before and after the read; `redact_guard_test.go` fails the build on any other reader, on a
+derived type made outside its constructor, and on a termination's or event's message read outside
+`tenant_text.go`.
 
 ### 2.7 The cachedir capture over the nvstor peer
 

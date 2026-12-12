@@ -38,7 +38,7 @@ nvsnap does record each failure, in four places, and each loses it:
 |---|---|---|
 | The agents' `/metrics` (`internal/metrics/lifecycle.go`) | Every capture, restore and admission outcome, with a failure reason | Scraped only where an operator turned the ServiceMonitor on by hand. An agent's counters reset when its pod restarts |
 | Pod events (`NvsnapCaptureFailed`, `NvsnapRestoreFailed`, `NvsnapCaptureRefused`) | One per failure, on the pod | The platform replaces the pod within minutes, and the event store keeps events for an hour |
-| `NvsnapFunction` (`internal/fnstatus`) | Per configuration: state, restore failures, GPU faults, stalls, a reason that names the record's failure evidence (log tails of the failed pods) | The counts, with no time; nothing alerts on it |
+| `NvsnapFunction` (`internal/fnstatus`) | Per configuration: state, restore failures, GPU faults, stalls, a reason that names the record's failure evidence (the failed pods' terminations, events and log scans: where each log is and the failures it shows) | The counts, with no time; nothing alerts on it |
 | The agents' summary log lines | One line per capture, restore and pod start | Only someone who already suspects nvsnap reads them |
 
 Some cold starts nvsnap chooses are counted nowhere. When the webhook

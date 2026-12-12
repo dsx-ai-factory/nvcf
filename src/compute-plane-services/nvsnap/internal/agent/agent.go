@@ -362,10 +362,6 @@ type Agent struct {
 	// peerURLCheck replaces peerURLMismatch (peer_verify.go) in tests
 	// whose peers are local test servers. Nil in production.
 	peerURLCheck func(ctx context.Context, nodeName, agentURL string) string
-	// podLogs replaces the kube client's read of a container's log
-	// (gpushare_evidence.go) in tests, whose fake client answers every read
-	// with the same text. Nil in production.
-	podLogs func(ctx context.Context, namespace, pod string, opts *corev1.PodLogOptions) ([]byte, error)
 	// peerKube verifies catalog peers when the agent has no kubeClient
 	// (--rootfs-capture off); built once, on first use (peer_verify.go).
 	peerKube     kubernetes.Interface

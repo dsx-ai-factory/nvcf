@@ -195,7 +195,7 @@ func TestReasonSummary_SaysWhatFailed(t *testing.T) {
 }
 
 // A failed configuration's reason says where its record keeps the
-// failure's evidence (the failed containers' log tails), within
+// failure's evidence (the failed containers' log scans), within
 // reasonMax however long the reason.
 func TestConfiguration_ReasonPointsAtTheEvidence(t *testing.T) {
 	d := map[string]string{"state": StateRestoreFailed, "reason": strings.Repeat("criu restore: exit status 1 ", 40),

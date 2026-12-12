@@ -738,13 +738,20 @@ func TestConsiderGPUShareFailure_KeepsAPodNothingRecreates(t *testing.T) {
 	}
 }
 
-// TestFailedStart_KeepsTheTerminationMessage: a container's own message
-// about its exit (its termination log) is part of its failure.
-func TestFailedStart_KeepsTheTerminationMessage(t *testing.T) {
+// TestFailedStart_KeepsTheTerminationMessagesSignatures: a container's
+// own message about its exit (its termination log) is part of its
+// failure: the failures it shows, never its text, which is the
+// workload's (tenant_text.go).
+func TestFailedStart_KeepsTheTerminationMessagesSignatures(t *testing.T) {
 	p := crashing(enginePod(0), 2, 1)
-	p.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = "CUDA error: invalid device context"
-	if got := failedStart(p); !strings.HasSuffix(got, "exit code 1, signal 0: CUDA error: invalid device context") {
-		t.Errorf("failure %q lacks the termination message", got)
+	secret := "Qz" + "TerminationSecret0042"
+	p.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = "RuntimeError: CUDA error: invalid device context\nsecret " + secret
+	got := failedStart(p)
+	if !strings.HasSuffix(got, "exit code 1, signal 0; its termination message shows py.RuntimeError x1") {
+		t.Errorf("failure %q lacks the termination message's signatures", got)
+	}
+	if strings.Contains(got, "invalid device context") || strings.Contains(got, secret) {
+		t.Errorf("failure %q keeps the termination message's text", got)
 	}
 }
 
@@ -768,7 +775,7 @@ func TestConsiderGPUShareFailure_RecordsTheKubeletsKill(t *testing.T) {
 		want     string
 		wantNone bool
 	}{
-		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Container engine failed liveness probe, will be restarted (Liveness probe failed: HTTP probe failed with statuscode: 503)"},
+		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Killing: Container engine failed liveness probe, will be restarted, after Unhealthy (probe.liveness_failed x1)"},
 		"oom kill":   {reason: "OOMKilled", started: now.Add(-time.Minute), wantNone: true},
 		// The probe killed an earlier run; this run, started after it,
 		// was killed by something else.

@@ -539,15 +539,16 @@ replacements (3 each), starting cold from then on (`criu_group.go`).
 A checkpoint holds the captured processes' memory, which may include tokens,
 keys and request data.
 
-A failure's evidence on a group record (section 10) holds the end of the
-workload's own log, its termination message and its pod's events, copied into
-`nvsnap-system`, readable by whoever reads ConfigMaps there. Secrets and tokens
-of known shapes are replaced by `[REDACTED]` first, and URLs keep only their
-scheme, host and path; one of another shape is kept. One redactor
-(`internal/redact`) serves every sink: the record (whose evidence fields are
-`redact.Text`), the agent's log and its Kubernetes events;
-`internal/agent/redact_guard_test.go` fails the build on a sink written
-around it.
+A failure's evidence on a group record (section 10) holds none of the
+workload's text: of its logs, termination messages, events and probes it keeps
+failure signatures from a fixed catalogue, where each log is (namespace, pod,
+UID, container, run), an event's message only when it is a kubelet reason's
+fixed template, and a probe's shape (`internal/agent/tenant_text.go`). nvsnap's
+own text (its errors, which can name a signed URL) goes through one redactor
+(`internal/redact`) in every sink: the record, the agent's log, its spans and
+its Kubernetes events. `internal/agent/redact_guard_test.go` fails the build on
+a sink written around it, a log read outside `scanTenantLog`, or a
+termination's or event's message read outside `tenant_text.go`.
 
 ## 10. Failure modes and recovery
 
@@ -569,10 +570,10 @@ Failure evidence: a failed capture (`criu_group.go` `captureFailed`), a
 not-run or faulty-GPU restore of a pod with a group record
 (`criu_auto_restore.go` `restore`, `restored_watch.go` `failRestored`) keep, under
 their own key (`captureEvidence`, `gpushareEvidence`, `fallbackEvidence`,
-`restoreEvidence`), JSON of at most 48 KiB that outlives the namespace and the
+`restoreEvidence`), JSON of at most 16 KiB that outlives the namespace and the
 agent: the lead pod's last failed termination (its status read again at the
-failure), probes, last 20 events, and the last 50 lines of up to 3 containers'
-logs, redacted (section 9). A preflight refusal (`recordRefusal`) and a
+failure), probe shapes, last 20 events, and scans of up to 3 containers' logs
+(where each is, and the failure signatures it shows; section 9). A preflight refusal (`recordRefusal`) and a
 capture whose agent restarted (`recoverInterruptedCaptures`) keep none. The reads run in parallel within one
 5 s budget before the failed pods are replaced. A restore of a pod without a
 group record keeps none. The NvsnapFunction's reason names the keys

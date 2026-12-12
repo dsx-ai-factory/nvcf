@@ -261,7 +261,7 @@ func configuration(key string, d, c map[string]string) Configuration {
 }
 
 // evidenceKeys are the group record's keys that keep a failure's evidence,
-// with the failed containers' log tails (the agent's
+// with the failed containers' log scans (the agent's
 // gpushare_evidence.go), in the order the reason names them.
 var evidenceKeys = []string{"captureEvidence", "fallbackEvidence", "gpushareEvidence", "restoreEvidence"}
 
