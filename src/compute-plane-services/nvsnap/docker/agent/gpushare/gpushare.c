@@ -407,12 +407,57 @@ struct xreg {
 };
 
 #define VEC(T, name) static T *name; static int n_##name, cap_##name
-/* Out of memory: losing track of an allocation would corrupt a restore. */
-#define PUSH(name, v) do { if (n_##name == cap_##name) { \
-    void *p_ = realloc(name, (cap_##name ? 2 * cap_##name : 16) * sizeof(*name)); \
-    if (!p_) { logf_("out of memory"); abort(); } \
-    name = p_; cap_##name = cap_##name ? 2 * cap_##name : 16; } \
-    name[n_##name++] = (v); } while (0)
+
+/* Out of memory for the shim's own records. The shim must never end the
+ * process it is preloaded into (do no harm): without a record a restore
+ * would be corrupt, but the app runs on as it would without the shim. So
+ * the app's call goes through, and the process is marked not capturable
+ * for good: "quiesce" and "release" refuse ("err not capturable:
+ * shim_oom"), and the tool rolls back as for any refusal. A control
+ * command that cannot record what it would change reserves first and
+ * fails instead (RESERVE). A call whose result is unusable without its
+ * record (a handle value of ours after a release, see app_value) is
+ * undone and fails with OUT_OF_MEMORY, as the driver's would. */
+static int untracked;  /* set once, never cleared */
+static char untracked_why[64];
+static pthread_mutex_t untracked_mu = PTHREAD_MUTEX_INITIALIZER;
+static void start_ctl(void);
+static void mark_untracked(const char *what)
+{
+    pthread_mutex_lock(&untracked_mu);
+    int first = !untracked_why[0];
+    if (first) snprintf(untracked_why, sizeof(untracked_why), "%s", what);
+    __atomic_store_n(&untracked, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&untracked_mu);
+    if (first) logf_("out of memory recording %s: the app goes on, but this process cannot be checkpointed", what);
+    /* The refusal needs the control socket: without one the tool takes the
+     * process for one that does not take part, and checkpoints it. If it
+     * cannot start, that stays so, as for any process (logged in start_ctl).
+     * (It takes only its own lock, so callers may hold mu.) */
+    start_ctl();
+}
+/* 1 (reply set) once mark_untracked ran. */
+static int refuse_untracked(char *reply, size_t n)
+{
+    if (!__atomic_load_n(&untracked, __ATOMIC_SEQ_CST)) return 0;
+    pthread_mutex_lock(&untracked_mu);
+    snprintf(reply, n, "err not capturable: shim_oom (out of memory recording %s)", untracked_why);
+    pthread_mutex_unlock(&untracked_mu);
+    return 1;
+}
+/* Room for k more entries: 0, or -1 (nothing changed) if out of memory. */
+#define RESERVE(name, k) ({ int e_ = 0; \
+    if (n_##name + (k) > cap_##name) { \
+        int c_ = cap_##name ? cap_##name : 16; \
+        while (c_ < n_##name + (k)) c_ *= 2; \
+        void *p_ = realloc(name, (size_t)c_ * sizeof(*name)); \
+        if (p_) name = p_, cap_##name = c_; else e_ = -1; } \
+    e_; })
+/* Append v: 0, or -1 (not recorded; the process marked) if out of memory. */
+#define TRY_PUSH(name, v) ({ int t_ = RESERVE(name, 1); \
+    if (t_) mark_untracked(#name); else name[n_##name++] = (v); \
+    t_; })
+#define PUSH(name, v) ((void)TRY_PUSH(name, v))
 #define DEL(name, i) (name[i] = name[--n_##name])
 
 VEC(struct imp, imps);
@@ -521,12 +566,13 @@ VEC(struct xdrop, xdrops);
 static unsigned long long next_id = 1;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 
-/* Registry id for the allocation mapped at va (mu held). */
+/* Registry id for the allocation mapped at va (mu held); 0 (no id: ids
+ * start at 1) if out of memory, and the process is marked. */
 static unsigned long long xreg_id(CUdeviceptr va, CUmemGenericAllocationHandle h)
 {
     for (int i = 0; i < n_xregs; i++)
         if (xregs[i].va == va) return xregs[i].id;
-    PUSH(xregs, ((struct xreg){ next_id, va, h }));
+    if (TRY_PUSH(xregs, ((struct xreg){ next_id, va, h }))) return 0;
     return next_id++;
 }
 
@@ -1585,6 +1631,8 @@ static void do_quiesce(char *reply, size_t n)
     rdma_owners(who, sizeof(who));
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
     if (refuse_doomed(reply, n)) return;
+    /* Before any gate closes: the workload runs on as if never asked. */
+    if (refuse_untracked(reply, n)) { pthread_mutex_unlock(&mu); return; }
     if (gin_refused || doorbells_refuse(gin, sizeof(gin))) {
         snprintf(reply, n, "%s", gin);
         pthread_mutex_unlock(&mu);
@@ -1656,6 +1704,12 @@ static void do_quiesce(char *reply, size_t n)
         if (b->memh && b->memh_released && !(b->ucva = lmap_va(b->memh)))
             snprintf(reply, n, "err memory bound to a multicast object is neither held nor mapped");
     }
+    /* The verify log registers mappings (xreg_id): a record it has no
+     * memory for refuses now, before the verbs are fenced. */
+    if (!reply[0]) {
+        verify_log("quiesce");
+        refuse_untracked(reply, n);
+    }
     /* RDMA left in the process but NCCL's (which "release" closes) fails
      * the dump after the workload has stopped: refuse here instead, while
      * it can still run on. The pauses (mx, nixl) have dropped theirs. */
@@ -1671,11 +1725,14 @@ static void do_quiesce(char *reply, size_t n)
     }
     /* NCCL's sends complete while every peer still has its queue pairs. */
     char fq[200];
-    if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0)
-        snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
+    if (!reply[0] && ibv_devices() > 0 && ibv.fence(fq, sizeof(fq)) < 0) {
+        if (!strncmp(fq, "err not capturable", 18))
+            snprintf(reply, n, "%s", fq);  /* for good (shim_oom): not busy, which the tool retries */
+        else
+            snprintf(reply, n, "err busy (NCCL verbs: %s)", fq + (strncmp(fq, "err ", 4) ? 0 : 4));
+    }
     if (reply[0]) gate_open();
     else {
-        verify_log("quiesce");
         snprintf(reply, n, "ok quiesced");
         ibv_fenced_here = ibv_devices() > 0;
     }
@@ -1717,7 +1774,7 @@ static int void_export_copies(void)
 }
 
 /* The last "release" refused before it changed anything, as "err not
- * quiesced" does: its lease stands. */
+ * quiesced" does: its lease stands (see serve). */
 static int release_untouched;
 
 /* args "<store> <ckpt-dir> [cache]": save the cuMemAlloc allocations to a
@@ -1806,6 +1863,16 @@ static void do_release(char *reply, size_t n, const char *args)
             ibv_doomed_here = 1;
             logf_("release: NCCL's verbs refused after the fence (%s): this process cannot run again", reply);
         }
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    /* A call of the app since "quiesce" (allocations are not gated) that
+     * could not be recorded: what this release drops would not be all
+     * there is. Refused after NCCL's verbs went, as its peers' did: the
+     * tool's rollback ("load", "remap", "resume") brings them back, as
+     * after any failed release; nothing else was dropped. */
+    if (refuse_untracked(reply, n)) {
+        release_untouched = ibv_devices() <= 0;  /* no verbs suspended: nothing changed */
         pthread_mutex_unlock(&mu);
         return;
     }
@@ -2090,6 +2157,18 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
             if (xregs[x].id == fexps[i].id && !xregs[x].h)
                 for (int l = 0; k < 0 && l < n_lmaps; l++)
                     if (lmaps[l].va == xregs[x].va) k = l;
+        /* Freed (no registry entry): export_id would skip it (NOT_FOUND),
+         * so it needs no slot. */
+        int live = fexps[i].mc;
+        for (int x = 0; !live && x < n_xregs; x++) live = xregs[x].id == fexps[i].id;
+        if (!live) continue;
+        /* Before the memory is replaced: an export it could not list would
+         * never reach the importers. */
+        if (RESERVE(pubs, 1)) {
+            r = CUDA_ERROR_OUT_OF_MEMORY;
+            snprintf(reply, n, "err export fabric id %llu again: out of memory", fexps[i].id);
+            break;
+        }
         if (k >= 0 && !lmaps[k].fresh && (r = replace_alloc(k)) != CUDA_SUCCESS) {
             snprintf(reply, n, "err replace fabric id %llu: %s", fexps[i].id, errstr(r));
             break;
@@ -2100,7 +2179,7 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
             snprintf(reply, n, "err export fabric id %llu again: %s", fexps[i].id, errstr(r));
             break;
         }
-        PUSH(pubs, ((struct fabmap){ old, nf }));
+        PUSH(pubs, ((struct fabmap){ old, nf }));  /* reserved above */
         for (int j = i; j < n_fexps; j++)
             if (!memcmp(fexps[j].fh.data, old.data, sizeof(old.data))) fexps[j].fh = nf;
     }
@@ -2142,8 +2221,14 @@ static int read_fabmap(const char *path, char *reply, size_t n)
     n_fmap = 0;
     while (fscanf(fp, "%128s %128s", a, b) == 2) {
         struct fabmap m;
-        if (hex_decode(a, m.old.data, sizeof(m.old.data)) == 0 && hex_decode(b, m.cur.data, sizeof(m.cur.data)) == 0)
-            PUSH(fmap, m);
+        if (hex_decode(a, m.old.data, sizeof(m.old.data)) || hex_decode(b, m.cur.data, sizeof(m.cur.data))) continue;
+        if (RESERVE(fmap, 1)) {  /* a handle left out would fail its import later, less clearly */
+            snprintf(reply, n, "err read %.200s: out of memory", path);
+            fclose(fp);
+            n_fmap = 0;
+            return -1;
+        }
+        fmap[n_fmap++] = m;
     }
     fclose(fp);
     return 0;
@@ -2414,6 +2499,11 @@ static CUresult replace_alloc(int k)
     CUmemAllocationProp p;
     for (int j = 0; j < n_lmaps; j++)
         if (j != k && lmaps[j].h == old) return CUDA_ERROR_NOT_SUPPORTED;
+    /* The app's handle for old must stand for nh (below): room first,
+     * unless a swap of the app's own value moves instead (held). */
+    int moves = 0;
+    for (int j = 0; j < n_swaps; j++) moves |= swaps[j].cur_h == old && !swaps[j].ret;
+    if (!moves && RESERVE(swaps, 1)) return CUDA_ERROR_OUT_OF_MEMORY;
     CUresult r = CU(cuMemGetAllocationPropertiesFromHandle, &p, old);
     if (r != CUDA_SUCCESS) return r;
     if (l->off || p.location.type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_NOT_SUPPORTED;
@@ -2467,7 +2557,7 @@ static CUresult replace_alloc(int k)
     int held = 0;
     for (int j = 0; j < n_swaps; j++)
         if (swaps[j].cur_h == old) { swaps[j].cur_h = nh; held |= !swaps[j].ret; }
-    if (!held) PUSH(swaps, ((struct swap){ old, nh, 0, 1 }));  /* nh is new: not translated again */
+    if (!held) PUSH(swaps, ((struct swap){ old, nh, 0, 1 }));  /* reserved above; nh is new: not translated again */
 out:
     pop_ctx(dev);
     return r;
@@ -3171,8 +3261,9 @@ static void serve(int s)
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
-     * (busy state lock, not quiesced, a GIN or RMA context): reopening the gates over memory that
-     * may be partly released could corrupt it. "resume" ends it once it
+     * (busy state lock, not quiesced, a GIN or RMA context, shim_oom with no
+     * verbs to suspend): reopening the gates over memory that may be partly
+     * released could corrupt it. "resume" ends it once it
      * reopened the gates, or ("resume hold") left them for "open"; "open"
      * only once it opened them ("ok not held" opened nothing). If one fails
      * (a busy state lock), the holder's exit still reopens them. "hold",
@@ -3235,9 +3326,15 @@ static void install_fault_handler(void)
 static int listen_fd = -1;
 static pid_t ctl_pid;  /* pid the control thread was started for */
 
+/* The fault handler is installed by the first control thread, never by the
+ * thread that starts it: start_ctl may run under mu (mark_untracked), and
+ * the handler's first backtrace() loads the unwinder (dlopen: the loader
+ * lock), which a constructor waiting for mu may hold. */
+static int fault_handler_due;
 static void *ctl_main(void *arg)
 {
     wc_thread_init();
+    if (__atomic_exchange_n(&fault_handler_due, 0, __ATOMIC_SEQ_CST)) install_fault_handler();
     ctl_thread = 1;
     for (;;) {
         struct pollfd p[2] = { { listen_fd, POLLIN, 0 }, { lease_fd, POLLIN, 0 } };
@@ -3264,10 +3361,11 @@ static void start_ctl(void)
         if (listen_fd >= 0) close(listen_fd);  /* inherited across fork */
         listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
         pthread_t t;
+        static int handled;  /* the fault handler: once per process image */
+        if (!handled) handled = 1, __atomic_store_n(&fault_handler_due, 1, __ATOMIC_SEQ_CST);
         if (listen_fd >= 0 && bind(listen_fd, (struct sockaddr *)&a, len) == 0 &&
             listen(listen_fd, 16) == 0 && pthread_create(&t, NULL, ctl_main, NULL) == 0) {
             pthread_detach(t);
-            if (!ctl_pid) install_fault_handler();
             ctl_pid = getpid();
         } else {
             logf_("control socket: %s", strerror(errno));
@@ -3628,8 +3726,8 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
         if (mc >= 0) {
             /* Ids are per creator: a re-export by an importer stays
              * unregistered, so its importers' checkpoint is refused. */
-            if (fd >= 0 && mcs[mc].creator) PUSH(exps, ((struct exp){ fd, mcs[mc].key, 1, 0 }));
-            else if (fd >= 0) close(fd);
+            if (fd >= 0 && (!mcs[mc].creator || TRY_PUSH(exps, ((struct exp){ fd, mcs[mc].key, 1, 0 }))))
+                close(fd);
             pthread_mutex_unlock(&mu);
             return r;
         }
@@ -3637,7 +3735,9 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
         for (int i = 0; !va && i < n_rets; i++) if (rets[i].h == h) va = rets[i].va;
         /* Not mapped yet: registered when it is (w_map). Until then importers
          * find no exporter, and checkpoint is refused. */
-        if (fd >= 0) PUSH(exps, ((struct exp){ fd, va ? xreg_id(va, 0) : 0, 0, va ? 0 : h }));
+        /* No id (out of memory): it keeps its handle, so w_release still finds it. */
+        unsigned long long id = va ? xreg_id(va, 0) : 0;
+        if (fd >= 0 && TRY_PUSH(exps, ((struct exp){ fd, id, 0, id ? 0 : h }))) close(fd);
         pthread_mutex_unlock(&mu);
     } else if (r == CUDA_SUCCESS && type == CU_MEM_HANDLE_TYPE_FABRIC) {
         start_ctl();
@@ -3657,7 +3757,7 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
             for (int i = 0; !va && i < n_lmaps; i++) if (lmaps[i].h == h) va = lmaps[i].va;
             for (int i = 0; !va && i < n_rets; i++) if (rets[i].h == h) va = rets[i].va;
             if (va) e.id = xreg_id(va, 0);
-            else e.h = h;  /* registered when mapped, as above */
+            if (!e.id) e.h = h;  /* registered when mapped, as above (or no id: out of memory) */
             PUSH(fexps, e);
         }
         pthread_mutex_unlock(&mu);
@@ -3719,9 +3819,20 @@ static CUresult w_import(CUmemGenericAllocationHandle *h, void *os, CUmemAllocat
     if (!peer && !fab) im.ufd = fcntl((int)(uintptr_t)os, F_DUPFD_CLOEXEC, 3);
     if (im.ufd < 0) im.ufd = 0;
     pthread_mutex_lock(&mu);
-    im.app_h = *h = app_value(*h);
-    if (mc) PUSH(mcs, ((struct mcobj){ .app_h = *h, .cur_h = im.cur_h, .peer = peer, .key = key, .fab = fab }));
-    else PUSH(imps, im);
+    CUmemGenericAllocationHandle v = app_value(*h);
+    im.app_h = v;
+    int lost = mc ? TRY_PUSH(mcs, ((struct mcobj){ .app_h = v, .cur_h = im.cur_h, .peer = peer, .key = key, .fab = fab }))
+                  : TRY_PUSH(imps, im);
+    if (lost && im.ufd) close(im.ufd);
+    if (lost && v != im.cur_h) {
+        /* A value of ours (after a release) means nothing to the driver
+         * without its record: undo the import, as an out-of-memory driver
+         * would have failed it. */
+        pthread_mutex_unlock(&mu);
+        REAL(r_release, "cuMemRelease")(im.cur_h);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    *h = v;  /* the driver's own handle when not recorded */
     pthread_mutex_unlock(&mu);
     return r;
 }
@@ -3754,8 +3865,11 @@ static CUresult w_map(CUdeviceptr va, size_t size, size_t off, CUmemGenericAlloc
             for (int j = 0; j < n_lmaps; j++) if (lmaps[j].h == h) rel |= lmaps[j].app_rel;
             PUSH(lmaps, ((struct lmap){ .va = va, .size = size, .h = h, .off = off, .app_rel = rel, .host = host_marked(h) }));
             rtn_moved(h);
-            for (int j = 0; j < n_exps; j++) if (exps[j].h == h && !exps[j].id) { exps[j].id = xreg_id(va, 0); exps[j].h = 0; }
-            for (int j = 0; j < n_fexps; j++) if (fexps[j].h == h && !fexps[j].id) { fexps[j].id = xreg_id(va, 0); fexps[j].h = 0; }
+            /* No id (out of memory): the entry keeps its handle, as before the map. */
+            for (int j = 0; j < n_exps; j++)
+                if (exps[j].h == h && !exps[j].id && (exps[j].id = xreg_id(va, 0))) exps[j].h = 0;
+            for (int j = 0; j < n_fexps; j++)
+                if (fexps[j].h == h && !fexps[j].id && (fexps[j].id = xreg_id(va, 0))) fexps[j].h = 0;
         }
     }
     pthread_mutex_unlock(&mu);
@@ -3911,6 +4025,12 @@ static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
         pthread_mutex_unlock(&mu);
         return r;
     }
+    CUmemGenericAllocationHandle v = app_value(*h);
+    if (v != *h && RESERVE(swaps, 1)) {  /* as in w_import */
+        pthread_mutex_unlock(&mu);
+        REAL(r_release, "cuMemRelease")(*h);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     CUdeviceptr a = (CUdeviceptr)addr, base = a;
     for (int i = 0; i < n_lmaps; i++)
         if (a >= lmaps[i].va && a < lmaps[i].va + lmaps[i].size) base = lmaps[i].va;
@@ -3921,10 +4041,9 @@ static CUresult mem_retain(CUmemGenericAllocationHandle *h, void *addr)
     struct rtn *t = rtn_of(*h);
     if (!t) PUSH(rtns, ((struct rtn){ *h, 1, 0 }));
     else t->unproven |= t->open, t->open = 1;
-    CUmemGenericAllocationHandle v = app_value(*h);
     /* Retained between a partial load and its retry: *h is already this
      * load's (see xdrop_load_all), not to be translated again. */
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, n_xdrops > 0 }));
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 1, n_xdrops > 0 }));  /* reserved above */
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
@@ -4027,7 +4146,7 @@ static CUresult alloc_sync(CUdeviceptr *dptr, size_t size, void *caller)
     if (size < VMM_MIN || ucx_code(caller) || CU(cuCtxGetDevice, &dev) != CUDA_SUCCESS)
         return REAL(r_alloc, "cuMemAlloc_v2")(dptr, size);
     CUmemAllocationProp p = valloc_prop(dev);
-    size_t gran = 0;
+    size_t gran = 0, want = size;
     CUresult r = CU(cuMemGetAllocationGranularity, &gran, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
     if (r != CUDA_SUCCESS) return r;
     if (!gran) return CUDA_ERROR_INVALID_VALUE;
@@ -4044,8 +4163,16 @@ static CUresult alloc_sync(CUdeviceptr *dptr, size_t size, void *caller)
     if ((r = REAL(r_set_access, "cuMemSetAccess")(va, size, a, na)) != CUDA_SUCCESS) goto unmap;
     pthread_mutex_lock(&mu);
     rtn_new(h);
-    PUSH(vallocs, ((struct valloc){ va, size, h, dev, 0, NULL, NULL }));
+    int lost = TRY_PUSH(vallocs, ((struct valloc){ va, size, h, dev, 0, NULL, NULL }));
     pthread_mutex_unlock(&mu);
+    if (lost) {
+        /* cuMemFree would not know it as ours: give the app the driver's
+         * own cuMemAlloc instead, as without the shim. */
+        REAL(r_unmap, "cuMemUnmap")(va, size);
+        CU(cuMemAddressFree, va, size);
+        REAL(r_release, "cuMemRelease")(h);
+        return REAL(r_alloc, "cuMemAlloc_v2")(dptr, want);
+    }
     start_ctl();  /* "release" must save it (valloc_drop) */
     *dptr = va;
     return CUDA_SUCCESS;
@@ -4495,6 +4622,8 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
     xd_left_host_b = xd_left_numa_b = 0;
     for (int k = 0; r == CUDA_SUCCESS && k < n_lmaps; k++) {
         if (!xd_eligible(k)) continue;
+        /* Its record first: once saved and freed, "load" needs it. */
+        if (RESERVE(xdrops, 1)) { r = CUDA_ERROR_OUT_OF_MEMORY; break; }
         struct lmap *l = &lmaps[k];
         struct xdrop x;
         memset(&x, 0, sizeof(x));
@@ -4553,7 +4682,7 @@ static CUresult xdrop_save_all(int *nx, size_t *nb)
         pop_ctx(dev);
         if (x.sv.dropped && x.sv.h) host_mark(x.sv.h, 0);  /* released: x.host keeps it */
         if (r != CUDA_SUCCESS && !x.sv.dropped) break;
-        PUSH(xdrops, x);  /* dropped, also when its handle's release failed: "load" maps it again */
+        PUSH(xdrops, x);  /* reserved above; dropped, also when its handle's release failed: "load" maps it again */
         (*nx)++;
         *nb += x.size;
         if (r != CUDA_SUCCESS) break;
@@ -4566,9 +4695,27 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
 {
     CUresult r = CUDA_SUCCESS;
     int i = 0;
+    /* Each one whose handle the app still holds, and that no swap already
+     * translates, needs a new swap (below): room for all, before any. */
+    int need = 0;
+    for (int j = 0; j < n_xdrops; j++) {
+        if (xdrops[j].app_rel) continue;
+        int s = 0;  /* the swap the loop below takes for it, if any */
+        while (s < n_swaps && (swaps[s].loaded || swaps[s].cur_h != xdrops[j].old)) s++;
+        need += s == n_swaps || swaps[s].ret;  /* else translated in place */
+    }
+    if (RESERVE(swaps, need)) {
+        snprintf(reply, n, "err load %d shared allocation(s): out of memory", n_xdrops);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     for (; r == CUDA_SUCCESS && i < n_xdrops; i++) {
         struct xdrop *x = &xdrops[i];
-        if (x->sv.chunks && stage_get() != CUDA_SUCCESS) { r = CUDA_ERROR_OUT_OF_MEMORY; break; }
+        if (x->sv.chunks && stage_get() != CUDA_SUCCESS) {
+            r = CUDA_ERROR_OUT_OF_MEMORY;
+            snprintf(reply, n, "err load shared allocation %#llx+%zu: no staging buffer (out of memory)",
+                     (unsigned long long)x->va, x->size);
+            break;
+        }
         int dev = push_dev_ctx(x->sv.dev);
         if (dev < 0) { r = CUDA_ERROR_INVALID_CONTEXT; break; }
         int numa = x->numa >= 0 ? dev_numa(x->sv.dev) : -1;
@@ -4691,7 +4838,7 @@ static CUresult xdrop_load_all(int *nx, size_t *nb, char *reply, size_t n)
                 break;
             }
     for (int k = 0; k < done; k++)  /* none yet: the app's handle is the old one */
-        if (!xdrops[k].app_rel) PUSH(swaps, ((struct swap){ xdrops[k].old, xdrops[k].nh, 0, 1 }));
+        if (!xdrops[k].app_rel) PUSH(swaps, ((struct swap){ xdrops[k].old, xdrops[k].nh, 0, 1 }));  /* reserved above */
     /* Keep what is not loaded yet, for a retry. */
     if (done > 0) {
         memmove(xdrops, xdrops + done, (n_xdrops - done) * sizeof(*xdrops));
@@ -4730,6 +4877,10 @@ static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)
             w.key = xreg_id(vallocs[i].va, vallocs[i].h);  /* same id for the same allocation */
         }
     pthread_mutex_unlock(&mu);
+    /* Its key could not be recorded: no importer would find it. The memory
+     * is the shim's (cuMemCreate), not the driver's legacy IPC kind, so the
+     * driver's call cannot take over: fail as the driver would. */
+    if (w.size && !w.key) return CUDA_ERROR_OUT_OF_MEMORY;
     if (!w.size) {
         int legacy = 0;
         CUdeviceptr base = 0;
@@ -4798,6 +4949,14 @@ static CUresult w_ipc_open(CUdeviceptr *out, CUipcMemHandle hd, unsigned flags)
         goto free_va;
     }
     pthread_mutex_lock(&mu);
+    /* Without its record, cuIpcCloseMemHandle would pass our VA to the
+     * driver's: undo it, as an out-of-memory driver would have failed. */
+    if (RESERVE(imps, 1) || RESERVE(maps, 1)) {
+        pthread_mutex_unlock(&mu);
+        REAL(r_unmap, "cuMemUnmap")(va, w.size);
+        r = CUDA_ERROR_OUT_OF_MEMORY;
+        goto free_va;
+    }
     /* The mapping holds the memory: track it as released by the app. */
     PUSH(imps, ((struct imp){ .app_h = h, .cur_h = h, .peer = w.pid, .key = w.key, .app_released = 1 }));
     struct map m = { .va = va, .size = w.size, .imp = n_imps - 1, .ipc = 1, .nacc = na };
@@ -4888,7 +5047,12 @@ static CUresult mem_create(CUmemGenericAllocationHandle *h, size_t size, const C
     rtn_new(*h);
     host_mark(*h, p->location.type == CU_MEM_LOCATION_TYPE_HOST);
     CUmemGenericAllocationHandle v = app_value(*h);
-    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));
+    if (v != *h && RESERVE(swaps, 1)) {  /* as in w_import */
+        pthread_mutex_unlock(&mu);
+        REAL(r_release, "cuMemRelease")(*h);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if (v != *h) PUSH(swaps, ((struct swap){ v, *h, 0, 0 }));  /* reserved above */
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
@@ -4916,7 +5080,14 @@ static CUresult w_mc_create(CUmemGenericAllocationHandle *h, const CUmulticastOb
     if (r != CUDA_SUCCESS) return r;
     pthread_mutex_lock(&mu);
     CUmemGenericAllocationHandle v = app_value(*h);
-    PUSH(mcs, ((struct mcobj){ .app_h = v, .cur_h = *h, .prop = q, .creator = 1, .key = next_id++ }));
+    int lost = RESERVE(mcs, 1);
+    if (lost && v != *h) {  /* as in w_import */
+        pthread_mutex_unlock(&mu);
+        REAL(r_release, "cuMemRelease")(*h);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if (lost) mark_untracked("mcs");  /* the app gets the driver's handle */
+    else PUSH(mcs, ((struct mcobj){ .app_h = v, .cur_h = *h, .prop = q, .creator = 1, .key = next_id++ }));
     *h = v;
     pthread_mutex_unlock(&mu);
     return r;
@@ -4932,8 +5103,10 @@ static int imp_to_mc(CUmemGenericAllocationHandle h)
     if (i < 0 || imps[i].peer) return -1;
     for (int j = 0; j < n_maps; j++)
         if (maps[j].imp == i) return -1;
-    PUSH(mcs, ((struct mcobj){ .app_h = imps[i].app_h, .cur_h = imps[i].cur_h, .fab = imps[i].fab,
-                               .fh = imps[i].fh, .ufd = imps[i].ufd }));
+    /* Not recorded: it stays an import (the caller passes its live handle). */
+    if (TRY_PUSH(mcs, ((struct mcobj){ .app_h = imps[i].app_h, .cur_h = imps[i].cur_h, .fab = imps[i].fab,
+                                       .fh = imps[i].fh, .ufd = imps[i].ufd })))
+        return -1;
     imps[i].ufd = 0;  /* the multicast object's now */
     imps[i].app_h = imps[i].cur_h = 0;  /* no longer an import */
     imps[i].app_released = 1;
@@ -4945,7 +5118,7 @@ static CUresult w_mc_add(CUmemGenericAllocationHandle h, CUdevice dev)
     pthread_mutex_lock(&mu);
     int m = find_mc(h);
     if (m < 0) m = imp_to_mc(h);
-    if (m >= 0) h = mcs[m].cur_h;
+    h = m >= 0 ? mcs[m].cur_h : real_h(h);  /* real_h: an import imp_to_mc could not record */
     CUresult r = REAL(r_mc_add, "cuMulticastAddDevice")(h, dev);
     if (r == CUDA_SUCCESS && m >= 0 && mcs[m].ndev < MAX_DEV) mcs[m].devs[mcs[m].ndev++] = dev;
     pthread_mutex_unlock(&mu);
@@ -4960,7 +5133,7 @@ static CUresult mc_bind(CUmemGenericAllocationHandle mch, size_t mcoff, CUmemGen
     pthread_mutex_lock(&mu);
     int m = find_mc(mch);
     if (m < 0) m = imp_to_mc(mch);
-    if (m >= 0) mch = mcs[m].cur_h;
+    mch = m >= 0 ? mcs[m].cur_h : real_h(mch);  /* as in w_mc_add */
     if (memh) memh = own_h(memh);
     pthread_mutex_unlock(&mu);
     CUresult r = memh ? REAL(r_mc_bind_mem, "cuMulticastBindMem")(mch, mcoff, memh, memoff, size, flags)
@@ -4996,7 +5169,7 @@ static CUresult w_mc_unbind(CUmemGenericAllocationHandle mch, CUdevice dev, size
 {
     pthread_mutex_lock(&mu);
     int m = find_mc(mch);
-    if (m >= 0) mch = mcs[m].cur_h;
+    mch = m >= 0 ? mcs[m].cur_h : real_h(mch);  /* an import imp_to_mc could not record: as in w_mc_add */
     CUresult r = REAL(r_mc_unbind, "cuMulticastUnbind")(mch, dev, mcoff, size);
     for (int i = n_mcbinds - 1; r == CUDA_SUCCESS && i >= 0; i--)
         if (mcbinds[i].mc == m && mcbinds[i].dev == dev && mcbinds[i].mcoff >= mcoff && mcbinds[i].mcoff < mcoff + size)
@@ -5025,9 +5198,13 @@ static CUresult w_host_alloc(void **pp, size_t size, unsigned flags)
                   (flags & CU_MEMHOSTALLOC_DEVICEMAP ? CU_MEMHOSTREGISTER_DEVICEMAP : 0);
     pthread_mutex_lock(&mu);
     CUresult r = REAL(r_host_reg, "cuMemHostRegister_v2")(p, len ? len : pg, rf);
-    if (r == CUDA_SUCCESS) PUSH(hregs, ((struct hreg){ p, len ? len : pg, rf, 1, 0, 0 }));
+    int lost = r == CUDA_SUCCESS && TRY_PUSH(hregs, ((struct hreg){ p, len ? len : pg, rf, 1, 0, 0 }));
+    if (lost) REAL(r_host_unreg, "cuMemHostUnregister")(p);
     pthread_mutex_unlock(&mu);
-    if (r != CUDA_SUCCESS) { munmap(p, len ? len : pg); return r; }
+    if (r != CUDA_SUCCESS || lost) munmap(p, len ? len : pg);
+    /* cuMemFreeHost would not know it as ours: the driver's own instead. */
+    if (lost) return REAL(r_host_alloc, "cuMemHostAlloc")(pp, size, flags);
+    if (r != CUDA_SUCCESS) return r;
     start_ctl();  /* "release" must reach every process with host memory */
     *pp = p;
     return CUDA_SUCCESS;

@@ -457,7 +457,25 @@ static void net_note(void *real)
 /* ── DEVX objects (mlx5dv_devx_obj_create / _destroy from dlsym) ─────── */
 
 static void *devx_create_real[NCCL_SLOTS], *devx_destroy_real[NCCL_SLOTS];
+/* Why a DEVX object may be live and not counted, for good (sticky: such an
+ * object is never told apart from one this library did not make, so its
+ * destroy cannot clear it). DEVX_NOMEM: no memory to record one;
+ * DEVX_SLOTS: more copies of libmlx5 than slots. */
+enum { DEVX_COUNTED, DEVX_NOMEM, DEVX_SLOTS, DEVX_NOCOPY /* this check's copy only */ };
 static int devx_uncounted;
+/* The refusal for a devx_uncounted reason: no memory is "busy" (the
+ * agent's classifier does not take it for a structural refusal), and
+ * says it lasts as long as the process. */
+static void devx_uncounted_reply(int why, char *reply, size_t n)
+{
+    if (why == DEVX_NOMEM)
+        snprintf(reply, n, "err busy (no memory to record a DEVX object made through dlsym): GIN use cannot be ruled "
+                 "out for the life of this process");
+    else if (why == DEVX_NOCOPY)
+        snprintf(reply, n, "err busy (no memory to read the DEVX objects made through dlsym)");
+    else
+        snprintf(reply, n, "err DEVX objects made through dlsym are not all counted: GIN use cannot be ruled out");
+}
 static struct devx_obj {
     const void *obj, *caller;
     int dying; /* its destroy is under way: still live until it succeeds */
@@ -490,7 +508,7 @@ static void *devx_create(int s, void *ctx, const void *in, size_t inlen, void *o
             if (q) devx_objs = q, cap_devx_objs = nc;
         }
         if (n_devx_objs < cap_devx_objs) devx_objs[n_devx_objs++] = (struct devx_obj){ o, caller, 0 };
-        else devx_uncounted = 1; /* no memory: refuse rather than miss one */
+        else if (!devx_uncounted) devx_uncounted = DEVX_NOMEM; /* no memory: refuse rather than miss one */
     }
     __atomic_sub_fetch(&devx_creating, 1, __ATOMIC_SEQ_CST); /* with the object counted, for gin_refuse */
     pthread_mutex_unlock(&nccl_mu);
@@ -551,7 +569,7 @@ static void *devx_sym(void **reals, void *const *ours, void *real)
         reals[i] = real;
         out = ours[i];
     } else
-        devx_uncounted = 1;
+        devx_uncounted = DEVX_SLOTS;
     pthread_mutex_unlock(&nccl_mu);
     return out;
 }
@@ -722,7 +740,7 @@ static int gin_refuse(char *reply, size_t n)
         snprintf(reply, n, "err %ld DEVX object(s) made through dlsym are live or being made (NCCL GIN's GDAKI, or "
                  "another user): " GIN_TAIL, dx);
     else if (dxu)
-        snprintf(reply, n, "err DEVX objects made through dlsym are not all counted: GIN use cannot be ruled out");
+        devx_uncounted_reply(dxu, reply, n);
     else return 0;
     return 1;
 }
@@ -742,7 +760,7 @@ static int nccl_refuse(char *reply, size_t n)
     uncounted = devx_uncounted;
     nd = n_devx_objs;
     if (nd && (dx = malloc(nd * sizeof(*dx)))) memcpy(dx, devx_objs, nd * sizeof(*dx));
-    else if (nd) uncounted = 1;
+    else if (nd && !uncounted) uncounted = DEVX_NOCOPY;
     pthread_mutex_unlock(&nccl_mu);
     /* DEVX objects by the object that made them: NCCL's are its GDAKI's. */
     int nccl_objs = 0, other = 0;
@@ -765,7 +783,7 @@ static int nccl_refuse(char *reply, size_t n)
     else if (gc.unc[0])
         gin_refuse_unc(&gc, reply, n);
     else if (uncounted)
-        snprintf(reply, n, "err DEVX objects made through dlsym are not all counted: GIN use cannot be ruled out");
+        devx_uncounted_reply(uncounted, reply, n);
     else {
         int ro = 0, rm = 0, rx = 0;
         if (nn && rdma_files(&ro, &rm, &rx, 1) == 0 && ro)
