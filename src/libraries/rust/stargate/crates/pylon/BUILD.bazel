@@ -3,6 +3,7 @@
 
 load("@aspect_bazel_lib//lib:expand_template.bzl", "expand_template")
 load("@rules_go//go:def.bzl", "go_test")
+load("@rules_python//python:defs.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("@stargate_crates//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//rust:defs.bzl", "rust_binary", "rust_test")
@@ -72,6 +73,21 @@ rust_test(
     name = "pylon_test",
     crate = ":pylon_test_crate",
     deps = _TEST_WORKSPACE_DEPS + all_crate_deps(normal_dev = True),
+)
+
+py_test(
+    name = "version_test",
+    size = "small",
+    srcs = ["version_test.py"],
+    args = [
+        "$(location :pylon)",
+        "$(location :version_env)",
+    ],
+    data = [
+        ":pylon",
+        ":version_env",
+    ],
+    python_version = "3.11",
 )
 
 # Multi-arch OCI image. distroless/cc base, binary at /usr/local/bin/pylon.

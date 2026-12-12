@@ -34,6 +34,11 @@ def main() -> int:
         raise AssertionError(
             f"unexpected version output: {completed.stdout!r}; expected {expected_stdout!r}"
         )
+    # The commit has no command-line output; a binary that reads the wrong
+    # variable name would not contain it.
+    commit = stamped["STARGATE_BUILD_COMMIT"].encode()
+    if commit not in binary_path.read_bytes():
+        raise AssertionError(f"binary does not contain the stamped commit {commit!r}")
     return 0
 
 
