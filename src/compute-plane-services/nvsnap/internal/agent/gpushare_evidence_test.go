@@ -395,6 +395,33 @@ func scanPod(t *testing.T, cs *fake.Clientset) *corev1.Pod {
 	return pod
 }
 
+// prevScanPod is a pod whose GPU container failed once and waits to
+// restart: its failed run is its previous one. Created in cs.
+func prevScanPod(t *testing.T, cs *fake.Clientset) *corev1.Pod {
+	t.Helper()
+	pod := enginePod(0)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", RestartCount: 1,
+		State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+		LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", ContainerID: "containerd://c0"}}}}
+	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return pod
+}
+
+// waitStarts waits for n reads to start, failing the test after 10 s: a
+// regression that runs fewer at once must not hang it.
+func (h *heldReads) waitStarts(t *testing.T, n int) {
+	t.Helper()
+	for range n {
+		select {
+		case <-h.started:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only some of %d reads started in 10 s", n)
+		}
+	}
+}
+
 // heldReads answers each log read only once release is closed, and counts
 // the reads in flight and their most.
 type heldReads struct {
@@ -441,6 +468,7 @@ func TestScanTenantLog_AtMostTwoAtOnce(t *testing.T) {
 	a.kubeClient = plantedLogs{Interface: cs, read: h.read}
 	const n = 5
 	var wg sync.WaitGroup
+	defer func() { h.done(); wg.Wait() }() // on every exit: no read left held
 	scans := make([]logScan, n)
 	for i := range n {
 		wg.Add(1)
@@ -449,9 +477,7 @@ func TestScanTenantLog_AtMostTwoAtOnce(t *testing.T) {
 			scans[i] = a.scanTenantLog(context.Background(), pod, "engine", runCurrent)
 		}()
 	}
-	for range tenantLogScans {
-		<-h.started
-	}
+	h.waitStarts(t, tenantLogScans)
 	select {
 	case <-h.started:
 		t.Fatalf("a read past the cap of %d started", tenantLogScans)
@@ -478,13 +504,12 @@ func TestScanTenantLog_SkippedWhenBusy(t *testing.T) {
 	defer h.done()
 	a.kubeClient = plantedLogs{Interface: cs, read: h.read}
 	var wg sync.WaitGroup
+	defer func() { h.done(); wg.Wait() }() // on every exit: no read left held
 	for range tenantLogScans {
 		wg.Add(1)
 		go func() { defer wg.Done(); a.scanTenantLog(context.Background(), pod, "engine", runCurrent) }()
 	}
-	for range tenantLogScans {
-		<-h.started
-	}
+	h.waitStarts(t, tenantLogScans)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	s := a.scanTenantLog(ctx, pod, "engine", runCurrent)
@@ -499,7 +524,7 @@ func TestScanTenantLog_SkippedWhenBusy(t *testing.T) {
 // scan of its log: the second asks for it and reads nothing.
 func TestLogFailedRunSignatures_OneScanPerRun(t *testing.T) {
 	a, cs := fallbackAgent(t)
-	pod := scanPod(t, cs)
+	pod := prevScanPod(t, cs)
 	reads := 0
 	a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n", onRead: func() { reads++ }}
 	var agentLog bytes.Buffer
@@ -514,7 +539,7 @@ func TestLogFailedRunSignatures_OneScanPerRun(t *testing.T) {
 		t.Errorf("%d reads, want 1; agent log:\n%s", reads, agentLog.String())
 	}
 	// A later run of the container is another run: it is read.
-	pod.Status.ContainerStatuses[0].RestartCount = 1
+	pod.Status.ContainerStatuses[0].RestartCount = 2
 	if _, err := cs.CoreV1().Pods("fn").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -524,24 +549,50 @@ func TestLogFailedRunSignatures_OneScanPerRun(t *testing.T) {
 	}
 }
 
-// A running run's log grows: its scan is not kept.
-func TestScanTenantLog_RunningRunNotKept(t *testing.T) {
-	a, cs := fallbackAgent(t)
-	pod := enginePod(0)
-	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
-		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
-	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
+// A current run's scan is not kept: a running run's log grows, and the
+// kubelet picks the current run's log by its own status, which a restart
+// can change before the API shows it.
+func TestScanTenantLog_CurrentRunNotKept(t *testing.T) {
+	for name, state := range map[string]corev1.ContainerState{
+		"running":    {Running: &corev1.ContainerStateRunning{}},
+		"terminated": {Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", ContainerID: "containerd://c1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, cs := fallbackAgent(t)
+			pod := enginePod(0)
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: state}}
+			if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			reads := 0
+			a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n", onRead: func() { reads++ }}
+			for range 2 {
+				if s := a.scanTenantLog(context.Background(), pod, "engine", runCurrent); !s.Err.Empty() || len(s.Signatures) == 0 {
+					t.Fatalf("scan %+v", s)
+				}
+			}
+			if reads != 2 {
+				t.Errorf("%d reads of a current run, want each read", reads)
+			}
+		})
 	}
-	reads := 0
-	a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n", onRead: func() { reads++ }}
-	for range 2 {
-		if s := a.scanTenantLog(context.Background(), pod, "engine", runCurrent); !s.Err.Empty() || len(s.Signatures) == 0 {
-			t.Fatalf("scan %+v", s)
+}
+
+// A current run that ended with no container ID: the kubelet can serve an
+// earlier run's log for it, so the scan says the run is unverified.
+func TestScanTenantLog_CurrentRunWithoutContainerIDUnverified(t *testing.T) {
+	for id, want := range map[string]bool{"": true, "containerd://c1": false} {
+		a, cs := fallbackAgent(t)
+		pod := enginePod(0)
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", ContainerID: id}}}}
+		if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if reads != 2 {
-		t.Errorf("%d reads of a running run, want each read", reads)
+		a.kubeClient = plantedLogs{Interface: cs, body: oomLine + "\n"}
+		if s := a.scanTenantLog(context.Background(), pod, "engine", runCurrent); s.Pointer.Unverified != want {
+			t.Errorf("container ID %q: unverified %v, want %v", id, s.Pointer.Unverified, want)
+		}
 	}
 }
 
@@ -549,7 +600,7 @@ func TestScanTenantLog_RunningRunNotKept(t *testing.T) {
 // reader reads it again.
 func TestScanTenantLog_EmptyLogNotKept(t *testing.T) {
 	a, cs := fallbackAgent(t)
-	pod := scanPod(t, cs)
+	pod := prevScanPod(t, cs)
 	reads := 0
 	a.kubeClient = plantedLogs{Interface: cs, read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
 		reads++
@@ -558,8 +609,8 @@ func TestScanTenantLog_EmptyLogNotKept(t *testing.T) {
 		}
 		return []byte(oomLine + "\n"), nil
 	}}
-	first := a.scanTenantLog(context.Background(), pod, "engine", runCurrent)
-	second := a.scanTenantLog(context.Background(), pod, "engine", runCurrent)
+	first := a.scanTenantLog(context.Background(), pod, "engine", runPrevious)
+	second := a.scanTenantLog(context.Background(), pod, "engine", runPrevious)
 	if first.Lines != 0 || second.Lines != 1 || reads != 2 {
 		t.Errorf("scans %d then %d lines after %d reads; want an empty log read again", first.Lines, second.Lines, reads)
 	}
@@ -568,7 +619,7 @@ func TestScanTenantLog_EmptyLogNotKept(t *testing.T) {
 // A scan that failed is not kept: the next one reads again.
 func TestLogFailedRunSignatures_FailedScanNotKept(t *testing.T) {
 	a, cs := fallbackAgent(t)
-	pod := scanPod(t, cs)
+	pod := prevScanPod(t, cs)
 	reads := 0
 	a.kubeClient = plantedLogs{Interface: cs, read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
 		reads++

@@ -91,6 +91,25 @@ func TestFailureCatalogue_EachRowRecognizesItsSample(t *testing.T) {
 	if got := scanText("mylib.errors.QuotaExceededError: quota sk-QzOther0123"); len(got) != 1 || got[0] != (signature{pyOther, 1}) {
 		t.Errorf("unknown exception: %v", got)
 	}
+	// A bare Exception is an unknown Python exception too; a named Hugging
+	// Face exception is known, so it is not also counted as unknown.
+	if got := scanText("Exception: operation failed"); len(got) != 1 || got[0] != (signature{pyOther, 1}) {
+		t.Errorf("bare Exception: %v", got)
+	}
+	for _, id := range []sigID{"hf.GatedRepoError", "hf.RepositoryNotFoundError"} {
+		if got := scanText(catalogueSamples[id]); len(got) != 1 || got[0] != (signature{id, 1}) {
+			t.Errorf("%s: %v, want it alone", id, got)
+		}
+	}
+	// The kubelet's Killing message for a probe names the probe's kind.
+	for msg, id := range map[string]sigID{
+		"Container engine failed liveness probe, will be restarted": "probe.liveness_failed",
+		"Container engine failed startup probe, will be restarted":  "probe.startup_failed",
+	} {
+		if got := scanText(msg); len(got) != 1 || got[0] != (signature{id, 1}) {
+			t.Errorf("%q: %v, want %s", msg, got, id)
+		}
+	}
 	// Counts are of lines.
 	if got := scanText(strings.Repeat(catalogueSamples["cuda.oom"]+"\n", 3)); len(got) == 0 || got[0] != (signature{"cuda.oom", 3}) {
 		t.Errorf("counts %v", got)

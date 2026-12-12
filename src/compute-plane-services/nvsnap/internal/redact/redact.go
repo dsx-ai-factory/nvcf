@@ -178,6 +178,7 @@ func String(s string) string {
 	}
 	s = ansiRE.ReplaceAllString(s, "")
 	s = userinfoRE.ReplaceAllString(s, "${1}"+Mark+"@")
+	s = schemelessSlashedUserinfo(s)
 	for _, p := range secretEnvNameWhole {
 		s = p.re.ReplaceAllString(s, p.with)
 	}
@@ -431,6 +432,32 @@ func allowURL(u string) string {
 		tail = tail[:q] + "?" + Mark
 	}
 	return scheme + authority + tail
+}
+
+// schemelessURL is a URL with no scheme (//user:pa/ss@host/p): "//" not
+// after a scheme's ":" or a word character, then everything to a space,
+// a quote or an angle bracket.
+var schemelessURLRE = regexp.MustCompile(`(?:^|[^\w:/])//([^\s"'<>\x60\\]+)`)
+
+// schemelessSlashedUserinfo is s with the userinfo of each schemeless URL
+// whose password holds a "/" (slashedUserinfo) replaced; userinfoRE
+// covers a password without one.
+func schemelessSlashedUserinfo(s string) string {
+	var b strings.Builder
+	last := 0
+	for _, m := range schemelessURLRE.FindAllStringSubmatchIndex(s, -1) {
+		rest := s[m[2]:m[3]]
+		if at := slashedUserinfo(rest); at >= 0 {
+			b.WriteString(s[last:m[2]])
+			b.WriteString(Mark)
+			last = m[2] + at
+		}
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // slashedUserinfo is where the "@" ends a userinfo with an unencoded "/"

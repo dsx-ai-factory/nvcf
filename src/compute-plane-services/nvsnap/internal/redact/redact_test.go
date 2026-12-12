@@ -516,6 +516,10 @@ func TestStringSlashedUserinfoWithQueryChars(t *testing.T) {
 		"https://host.example:8443/a@b":                          "https://host.example:8443/a@b",
 		"https://registry.example/v2/@scope/pkg":                 "https://registry.example/v2/@scope/pkg",
 		"https://host.example/p?u=a@b":                           "https://host.example/p?[REDACTED]",
+		fake("https://u:pa/ss#", "tail9@host.example/x"):         "https://[REDACTED]@host.example/x",
+		fake("dial //u:pa/", "QzSlash9@host.example/x"):          "dial //[REDACTED]@host.example/x",
+		"dial //host.example:8443/a@b":                           "dial //host.example:8443/a@b",
+		"see //host.example/p@x":                                 "see //host.example/p@x",
 	} {
 		if got := String(in); got != want {
 			t.Errorf("String(%q) = %q, want %q", in, got, want)

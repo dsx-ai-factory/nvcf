@@ -110,9 +110,9 @@ var failureCatalogue = []sigRule{
 	{"env.no_space", `No space left on device|ENOSPC`},
 	{"env.permission_denied", `Permission denied|EACCES`},
 	{"env.conn_refused", `Connection refused|ECONNREFUSED`},
-	{"probe.liveness_failed", `^Liveness probe failed`},
+	{"probe.liveness_failed", `^Liveness probe failed|failed liveness probe, will be restarted`},
 	{"probe.readiness_failed", `^Readiness probe failed`},
-	{"probe.startup_failed", `^Startup probe failed`},
+	{"probe.startup_failed", `^Startup probe failed|failed startup probe, will be restarted`},
 	{"probe.errored", `^(?:Liveness|Readiness|Startup) probe errored`},
 }
 
@@ -157,7 +157,7 @@ var (
 		}
 		return rows
 	}()
-	pyExceptionRE = regexp.MustCompile(`^(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?:Error|Exception):`)
+	pyExceptionRE = regexp.MustCompile(`^(?:(?:[A-Za-z_]\w*\.)*[A-Z]\w*(?:Error|Exception)|Exception):`)
 )
 
 // requiredLiterals is a set of literals one of which every match of re
@@ -235,7 +235,8 @@ func countSignatures(line []byte, counts map[sigID]int) {
 	for i := range catalogueRows {
 		if r := &catalogueRows[i]; r.mayMatch(line) && r.re.Match(line) {
 			counts[r.id]++
-			py = py || strings.HasPrefix(string(r.id), "py.")
+			// A named Python exception: a py. row, or a library's (hf.).
+			py = py || strings.HasPrefix(string(r.id), "py.") || strings.HasPrefix(string(r.id), "hf.")
 		}
 	}
 	if !py && pyExceptionRE.Match(line) {
@@ -495,9 +496,10 @@ func (t *tenantScanState) keep(k scanKey, s logScan, now time.Time) {
 // replacement's log is not pod's, so its UID is checked before the read
 // and after it, and a read of another pod keeps nothing. At most
 // tenantLogScans scans read at once; one that finds no slot free by its
-// deadline is skipped (errScanBusy). A run read through is kept
-// tenantScanKeep, by the pod's UID, the container, its restart count and
-// the run: the evidence and the agent's log of one failure read it once.
+// deadline is skipped (errScanBusy). A previous run read through to
+// lines is kept tenantScanKeep, by the pod's UID, the container, its
+// restart count and the run: the evidence and the agent's log of one
+// failure read it once.
 func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container string, run word) logScan {
 	restarts, _ := containerRestartCount(pod, container)
 	s := logScan{Pointer: logPointer{Namespace: kubeNameOf(pod.Namespace), Pod: kubeNameOf(pod.Name), UID: pod.UID,
@@ -557,24 +559,31 @@ func (a *Agent) scanTenantLog(ctx context.Context, pod *corev1.Pod, container st
 		return logScan{Pointer: s.Pointer, Err: ourErr(err)}
 	}
 	s.Signatures = signaturesOf(counts)
-	// Kept only when the container did not restart during the read (the
-	// run read is then the one key names) and the run had ended (a running
-	// one's log grows).
-	if now, ok := containerRestartCount(after, container); known && ok && now == liveRestarts &&
-		(run == runPrevious || runEnded(live, container) && runEnded(after, container)) {
+	// A current run that ended with no container ID: the kubelet can serve
+	// an earlier run's log for it.
+	if run == runCurrent && !currentRunNamed(live, container) {
+		s.Pointer.Unverified = true
+	}
+	// Kept only for a previous run (the kubelet's last terminated
+	// container, which a restart does not change; a current run's log
+	// grows, and the kubelet picks it by its own status, which can change
+	// before the API shows it) when the container did not restart during
+	// the read: the run read is then the one key names.
+	if now, ok := containerRestartCount(after, container); run == runPrevious && known && ok && now == liveRestarts {
 		a.tenantScans.keep(key, s, time.Now())
 	}
 	return s
 }
 
-// runEnded reports whether container's current run in pod has ended.
-func runEnded(pod *corev1.Pod, container string) bool {
+// currentRunNamed reports whether container's current run in pod is
+// named: running or waiting, or ended with a container ID.
+func currentRunNamed(pod *corev1.Pod, container string) bool {
 	for i := range pod.Status.ContainerStatuses {
 		if cs := &pod.Status.ContainerStatuses[i]; cs.Name == container {
-			return cs.State.Terminated != nil
+			return cs.State.Terminated == nil || cs.State.Terminated.ContainerID != ""
 		}
 	}
-	return false
+	return true
 }
 
 // eventShape is what nvsnap keeps of a pod's event.
