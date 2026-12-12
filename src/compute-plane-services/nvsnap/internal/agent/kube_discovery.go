@@ -791,17 +791,26 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 // outside a peer field is a name, not a host, and is not returned.
 func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
 	host := ""
-	if hp := fieldHost(s, at, own, place); hp.ok || hp.ambiguous {
+	hp := fieldHost(s, at, own, place)
+	peer := at.role() == rolePeer
+	switch found := hp.ok; { // an ambiguous URL is ok too
+	case found && (hp.url || peer):
 		// A host found, an ambiguous URL's (which net/url reads
 		// differently) too; an address is never namespace-local.
 		host = s[hp.host.start:hp.host.end]
-	} else if at.role() == rolePeer {
+	case peer:
+		// No host found where a peer connects: its head is one, a port
+		// or a path after it or not. A URL's scheme never gets here.
 		host, _, _ = strings.Cut(strings.TrimSpace(s), "/")
 		if h, _, err := net.SplitHostPort(host); err == nil {
 			host = h // where a peer connects, name:anything is a host
 		}
-	} else if h, p, err := net.SplitHostPort(strings.TrimSpace(s)); err == nil && strings.Trim(p, "0123456789") == "" {
-		host = h
+	default:
+		// Outside a peer field, beyond a URL, only a whole value that is
+		// name:port is a host: a dotted name (qwen.v1) is a name.
+		if h, p, err := net.SplitHostPort(strings.TrimSpace(s)); err == nil && strings.Trim(p, "0123456789") == "" {
+			host = h
+		}
 	}
 	if !namespaceLocal(host) || own.ownName(host) {
 		return ""
@@ -898,8 +907,17 @@ func judgeName(s string, ownIPs []netip.Addr, own, place podIdentity) string {
 	if o := judgeText(s, ownIPs, own, place); o != "" {
 		return o
 	}
-	if h, p, err := net.SplitHostPort(strings.TrimSpace(s)); err == nil && strings.Trim(p, "0123456789") == "" && place.bareHostname(h) {
-		return h
+	// Every level judgeText decoded (it refused one encoded deeper):
+	// worker-0%3A8080 is worker-0:8080.
+	for d, i := s, 0; i <= maxPercentDecodes; i++ {
+		if h, p, err := net.SplitHostPort(strings.TrimSpace(d)); err == nil && strings.Trim(p, "0123456789") == "" && place.bareHostname(h) {
+			return h
+		}
+		u := percentDecode(d)
+		if u == d {
+			break
+		}
+		d = u
 	}
 	return ""
 }

@@ -68,6 +68,9 @@ func TestCrossNamespaceRestoreRefusesLocalServiceNames(t *testing.T) {
 		{`{"note":"12:30"}`, `{"note":"12:30"}`},
 		{`{"model":"meta/llama:3"}`, `{"model":"meta/llama:3"}`},
 		{`{"note":"llama_3:8"}`, `{"note":"llama_3:8"}`},
+		// A dotted name outside a peer field is a name, not a host.
+		{`{"display_name":"qwen.v1"}`, `{"display_name":"qwen.v1"}`},
+		{`{"note":"qwen.v1","model":"org.model"}`, `{"model":"org.model","note":"qwen.v1"}`},
 	} {
 		if other := foreignHost(json.RawMessage(tc.in), old); other != "" {
 			t.Errorf("%s: capture refused %q", tc.in, other)
