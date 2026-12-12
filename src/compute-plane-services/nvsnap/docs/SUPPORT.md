@@ -57,7 +57,9 @@ to 1024 ranks: past that, the entries of pods that are gone make room, and a rec
 more: the room is checked before the GPU restore runs, and a full record starts the new instance cold, counted as a
 node refusal and not against the capture (`watchedRoom`, `errWatchedPodsFull`). Gone means missing from a pod list
 taken after the entry was read, so an entry another leader adds meanwhile stays. Record retirement (idle or disk,
-`internal/agent/record_retire.go`) keeps a record whose watched or restored ranks name a pod that still exists. After an agent restart, nothing of
+`internal/agent/record_retire.go`) keeps a record whose watched or restored ranks name a pod that still exists, and
+marks it in use (`liveAt`); each node's sweep lists the cluster's pods at most once, and only when it would retire
+such a record. After an agent restart, nothing of
 a lone restore runs into a pod whose earlier restore left its marker until recovery settles the marker; a marker that
 outlives recovery's 24 h replaces the pod (`errRestoreUnsettled`, `internal/agent/criu_auto_restore.go`). A group
 restore waits the same way, with no registration or identity claim written, while any rank's node holds such a marker:

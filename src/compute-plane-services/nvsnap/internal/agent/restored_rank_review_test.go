@@ -677,3 +677,41 @@ func TestRestoreGroup_UnansweredPeerRefusesAfterTheWindow(t *testing.T) {
 		})
 	}
 }
+
+// One reaper pass lists the pods once, however many records it tries to
+// retire; a record kept for a live rank is marked in use, so later passes
+// do not list for it again until it is idle again.
+func TestReaperPass_OnePodListForAllRecords(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-30 * 24 * time.Hour).Format(time.RFC3339)
+	var objs []runtime.Object
+	for i := 0; i < 6; i++ {
+		watched := fmt.Sprintf("gone-%d/engine", i)
+		if i%2 == 0 {
+			watched += ",live-1/engine"
+		}
+		objs = append(objs, diskTestRecord(fmt.Sprintf("k%d", i), map[string]string{"state": criuGroupStateComplete, "startedAt": old, groupWatchedPodsKey: watched}))
+	}
+	objs = append(objs, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "w", Namespace: "fn", UID: "live-1"}})
+	kc := k8sfake.NewSimpleClientset(objs...)
+	lists := 0
+	kc.PrependReactor("list", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if act.GetNamespace() == metav1.NamespaceAll && act.(k8stesting.ListAction).GetListRestrictions().Fields.Empty() {
+			lists++
+		}
+		return false, nil, nil
+	})
+	a := &Agent{kubeClient: kc, log: logrus.New(), config: Config{NodeName: "n1", CheckpointDir: t.TempDir()}}
+	a.reapCheckpoints(context.Background(), nil, now)
+	if lists != 1 {
+		t.Errorf("one pass listed the cluster's pods %d times, want once", lists)
+	}
+	if got := recordKeys(t, a); len(got) != 3 {
+		t.Errorf("kept %v, want the three records naming the live rank", got)
+	}
+	lists = 0
+	a.reapCheckpoints(context.Background(), nil, now.Add(time.Hour))
+	if lists != 0 {
+		t.Errorf("the next pass listed the pods %d times for records kept as in use", lists)
+	}
+}

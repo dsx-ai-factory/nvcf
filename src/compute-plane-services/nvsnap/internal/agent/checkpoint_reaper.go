@@ -209,6 +209,7 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 	// Records first (record_retire.go): what a retired record named is
 	// unnamed for the sweep below.
 	freeing := false
+	ctx = withLivePods(ctx) // one pod list for the pass's records, if any needs it
 	if records, err := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace()).List(ctx,
 		metav1.ListOptions{LabelSelector: "app.kubernetes.io/managed-by=nvsnap"}); err != nil {
 		a.log.WithError(err).Warn("record retirement: cannot list the records; retiring none this sweep")
