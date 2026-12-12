@@ -574,16 +574,33 @@ fit the reply are counted: `..., and 3 more`). The mapping holds for the
 whole restore: once an attempt matches by position, every retry does
 until the next `release`, and a retry fails if a device an earlier
 attempt opened is no longer the one at its position (the devices changed
-between attempts). A process with fewer devices than at `release` cannot restore
-one past the end. When sysfs gives some devices a PCI address and not
-others (at `release` or at `load`), their order is unknown, and a device
-that is not there by name fails the restore. With no address for any
-device, the order is by name. The basis (PCI address or name) is
-recorded at `release`, and positions are compared only on the same
-basis: a restore whose devices are ordered by the other one fails
-(`err RDMA device X is not here, and this process's devices are ordered
-by name where the checkpoint's were ordered by PCI address`; `cap_basis`
-and `reopen_name` in `nvsnap_ibv.c`), and the pod starts cold. A queue pair's source GID is matched by address family and
+between attempts). A device opens by position only when every check below
+holds; otherwise the restore fails and the pod starts cold (`reopen_name`
+and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
+
+- The process has the same number of devices as at `release`, and every
+  device NCCL used is among those recorded then (`cap_devs`).
+- Every device has a PCI address in sysfs, at `release` and at `load`. A
+  device list ordered by name is never matched by position, and neither is
+  one longer than `NVSNAP_IBV_MAX_DEVS` (64).
+- Each device sits in the PCIe tree relative to the process's GPUs as the
+  device at its position did. For each device and GPU (`cuDeviceGetPCIBusId`),
+  the library counts the path components their sysfs paths share. The GPU
+  count and that matrix must be equal, and a path that cannot be read fails.
+- Each device has the port count it had. Each port NCCL used answers
+  `ibv_query_port`, is ACTIVE, and has its link layer (InfiniBand or
+  Ethernet). Any device whose recorded port fails `ibv_query_port` fails the
+  restore, by name or by position.
+
+Production shapes that now restore cold rather than on other NICs:
+
+- a pod whose GPUs are hidden from CUDA (`CUDA_VISIBLE_DEVICES` names fewer
+  GPUs than at capture);
+- NICs without a PCI address in sysfs (soft RoCE);
+- a replacement pod whose NICs sit under other PCIe switches relative to its
+  GPUs.
+
+A queue pair's source GID is matched by address family and
 GID type (IB, RoCE v1 or RoCE v2), which the library records when NCCL
 reads the GID: IB on an InfiniBand port, otherwise from `ibv_query_gid_ex`,
 or, with a libibverbs older than rdma-core 32 or when that query fails,
