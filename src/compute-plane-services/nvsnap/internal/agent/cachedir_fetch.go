@@ -38,6 +38,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -68,14 +69,62 @@ const cachedirGenerationParam = "generation"
 // its manifest first, and replaces files by rename, never in place: a file
 // opened while the generation is the same before and after the open is of
 // that generation.
+//
+// The digest is kept per capture directory with the manifest file's
+// identity (device, inode, size, change and modification times): a
+// recapture replaces the manifest by rename, so a file served after it
+// is checked against the new one, and serving a file costs a stat, not a
+// read of the manifest.
 func cachedirGeneration(dir string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(dir, cachedirManifestFile))
+	p := filepath.Join(dir, cachedirManifestFile)
+	before, err := manifestIdentity(p)
+	if err != nil {
+		return "", err
+	}
+	if v, ok := cachedirGenerations.Load(dir); ok && v.(cachedirGen).id == before {
+		return v.(cachedirGen).gen, nil
+	}
+	b, err := readManifestFile(p)
 	if err != nil {
 		return "", err
 	}
 	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), nil
+	gen := hex.EncodeToString(sum[:])
+	// Kept only if what was read is the file the identity is of.
+	if after, err := manifestIdentity(p); err == nil && after == before {
+		cachedirGenerations.Store(dir, cachedirGen{id: before, gen: gen})
+	} else {
+		cachedirGenerations.Delete(dir)
+	}
+	return gen, nil
 }
+
+// cachedirGenerations holds, by capture directory, the generation of the
+// manifest file of an identity.
+var cachedirGenerations sync.Map // dir -> cachedirGen
+
+type cachedirGen struct {
+	id  manifestID
+	gen string
+}
+
+// manifestID is a file's identity and last change.
+type manifestID struct {
+	dev, ino     uint64
+	size         int64
+	ctime, mtime int64
+}
+
+func manifestIdentity(p string) (manifestID, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(p, &st); err != nil {
+		return manifestID{}, &fs.PathError{Op: "stat", Path: p, Err: err}
+	}
+	return manifestID{dev: uint64(st.Dev), ino: st.Ino, size: st.Size, ctime: st.Ctim.Nano(), mtime: st.Mtim.Nano()}, nil //nolint:unconvert // Dev's type differs by architecture
+}
+
+// readManifestFile reads a capture's manifest; tests count it.
+var readManifestFile = os.ReadFile
 
 // cachedirDirLocks holds, by capture id, the lock of the capture's
 // directory and ready marker.

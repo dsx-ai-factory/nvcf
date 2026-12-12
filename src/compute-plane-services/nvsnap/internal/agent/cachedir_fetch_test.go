@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -826,5 +828,54 @@ func TestCachedirCaptureSkipsSeedStaging(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache", "torchinductor", seedStagingPrefix+"1")); err == nil {
 		t.Error("the staging was copied into the capture")
+	}
+}
+
+// Serving the files of a capture reads its manifest a bounded number of
+// times, not once or twice per file: 1,024 one-byte files read at most a
+// few manifests' worth.
+func TestCachedirServingSmallFilesReadsTheManifestRarely(t *testing.T) {
+	a := newTestAgent(t, t.TempDir())
+	id := webhook.FallbackCaptureID("k", 0)
+	tree := genTree(t, "codeA", "kernelA")
+	var rels []string
+	for i := 0; i < 1024; i++ {
+		rel := fmt.Sprintf("cache/torchinductor/f%04d", i)
+		if err := os.WriteFile(filepath.Join(tree, rel), []byte{byte(i)}, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		rels = append(rels, rel)
+	}
+	if _, err := a.captureCachedir(tree, id, nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	gen, err := cachedirGeneration(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(filepath.Join(dir, cachedirManifestFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var read int64
+	saved := readManifestFile
+	readManifestFile = func(p string) ([]byte, error) {
+		b, err := saved(p)
+		atomic.AddInt64(&read, int64(len(b)))
+		return b, err
+	}
+	t.Cleanup(func() { readManifestFile = saved })
+	for _, rel := range rels {
+		target := "/v1/checkpoints/" + id + "?path=" + url.QueryEscape(path.Join(webhook.FallbackCaptureTree, rel)) + "&" + cachedirGenerationParam + "=" + gen
+		req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, http.NoBody), map[string]string{"id": id})
+		rec := httptest.NewRecorder()
+		a.readCheckpointFileHandler(rec, req)
+		if rec.Code != http.StatusOK || rec.Body.Len() != 1 {
+			t.Fatalf("%s: %d %q", rel, rec.Code, rec.Body.String())
+		}
+	}
+	if limit := 4 * fi.Size(); read > limit {
+		t.Errorf("serving 1,024 files read %d bytes of a %d-byte manifest (limit %d)", read, fi.Size(), limit)
 	}
 }
