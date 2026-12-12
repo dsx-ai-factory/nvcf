@@ -912,7 +912,10 @@ func groupRank(t *testing.T, c *criuAutoRestorer, kc *fake.Clientset, name strin
 }
 
 // Two ranks of one instance both lack the version: one agent ends the
-// instance (one stall recorded), the other only blocks its checkpoint.
+// instance (one stall recorded) and blocks its rank's checkpoint, which
+// keeps the webhook from admitting any rank of the instance to the
+// capture again. The other rank's event, seen after its pod is gone, is
+// no longer that pod's: it blocks and ends nothing.
 func TestEnsurePlaceholderBundles_GroupEndedOnce(t *testing.T) {
 	defer func(d time.Duration) { bundleMissConfirm = d }(bundleMissConfirm)
 	bundleMissConfirm = 0
@@ -925,8 +928,11 @@ func TestEnsurePlaceholderBundles_GroupEndedOnce(t *testing.T) {
 	settle(t, c, r1, "lost")
 	settle(t, c, r0, "lost") // the event of a rank already deleted, seen late
 	ctx := context.Background()
-	if !c.Blocked(ctx, "c0") || !c.Blocked(ctx, "c1") {
-		t.Error("each rank's checkpoint must be blocked")
+	if !c.Blocked(ctx, "c1") {
+		t.Error("the live rank's checkpoint must be blocked")
+	}
+	if c.Blocked(ctx, "c0") {
+		t.Error("the late event of a rank already gone blocked its checkpoint")
 	}
 	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
 	if err != nil || cm.Data["stalls"] != "1" {

@@ -250,6 +250,9 @@ func TestEnsurePlaceholderBundles_ReplacedRankEndsNothing(t *testing.T) {
 	if cm.Data["stalls"] != "" {
 		t.Errorf("stalls=%q: counted for a pod replaced since", cm.Data["stalls"])
 	}
+	if c.Blocked(ctx, "c0") || c.Blocked(ctx, "c1") {
+		t.Errorf("blocked c0=%v c1=%v: a pod replaced since blocked the capture its replacement restores from", c.Blocked(ctx, "c0"), c.Blocked(ctx, "c1"))
+	}
 }
 
 // A restore none of whose pods is left to end (every pod of the instance
