@@ -271,12 +271,14 @@ func (a *Agent) sweepCachedirStaging(now time.Time) {
 // withdrawal of the marker and the removal of the capture; tests set it.
 var beforeCachedirRetireRemove = func(string) {}
 
-// afterCachedirListed and afterCachedirFileOpened run in a peer's
-// handlers between a cachedir capture's listing walk, or a file's open,
-// and the generation check after it: tests recapture there.
+// afterCachedirListed, afterCachedirFileOpened and
+// afterCachedirServesRead run in a peer's handlers after a cachedir
+// capture's listing walk, a file's open, or the read of the manifest the
+// serving rule comes from: tests recapture there.
 var (
 	afterCachedirListed     = func(string) {}
 	afterCachedirFileOpened = func(string) {}
+	afterCachedirServesRead = func(string) {}
 )
 
 // retireCachedirCapture removes capture id from this node, under the

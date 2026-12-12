@@ -187,9 +187,14 @@ func TestSeedRaceWithARecaptureIntoStaging(t *testing.T) {
 		g1, g2 := 0, 0
 		files := 0
 		for _, p := range entries(dst) {
+			if fi, err := os.Lstat(filepath.Join(dst, p)); err != nil {
+				t.Fatalf("run %d: %s: %v", run, p, err)
+			} else if !fi.Mode().IsRegular() {
+				continue
+			}
 			b, err := os.ReadFile(filepath.Join(dst, p))
 			if err != nil {
-				continue
+				t.Fatalf("run %d: %s: %v", run, p, err)
 			}
 			files++
 			if bytes.HasPrefix(b, []byte("G1")) {
@@ -198,7 +203,7 @@ func TestSeedRaceWithARecaptureIntoStaging(t *testing.T) {
 				g2++
 			}
 		}
-		if files != 0 && !(g1 == n && g2 == 0) && !(g2 == n && g1 == 0) {
+		if files != 0 && (files != n || !(g1 == n && g2 == 0) && !(g2 == n && g1 == 0)) {
 			t.Errorf("run %d: a mix or a part: files=%d gen1=%d gen2=%d", run, files, g1, g2)
 		}
 	}
@@ -299,5 +304,108 @@ func TestSeedLateCollisionRefusesThePromotion(t *testing.T) {
 	}
 	was := snapshot(t, dst)
 	seed(t, tree, manifest, marker, dst)
+	sameSnapshot(t, snapshot(t, dst), was)
+}
+
+// writeTree writes files (path: content) under dir.
+func writeTree(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for p, c := range files {
+		full := filepath.Join(dir, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(c), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A verified seed whose source is gone by the time it is copied changes
+// nothing: no links are made and nothing is opened.
+func TestSeedOfAVanishedSourceLeavesTheDestination(t *testing.T) {
+	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new module"})
+	if err := os.RemoveAll(tree); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"own/a.py": "old module"})
+	if err := os.Chmod(filepath.Join(dst, "own"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	was := snapshot(t, dst)
+	seed(t, tree, manifest, marker, dst)
+	sameSnapshot(t, snapshot(t, dst), was)
+}
+
+// A promotion whose undo fails too keeps what it set aside: the working
+// cache's replaced file is not deleted, and a later seed's cleanup does
+// not take it.
+func TestSeedKeepsWhatItReplacedWhenTheUndoFails(t *testing.T) {
+	defer func(f func(string, string) error) { beforeSeedRename = f }(beforeSeedRename)
+	defer func(f func(string, string) error) { beforeSeedUndo = f }(beforeSeedUndo)
+	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new module", "z.bin": "new z"})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"a.py": "old module"})
+	renames := 0
+	beforeSeedRename = func(string, string) error {
+		if renames++; renames == 3 { // a.py set aside, replaced; z.bin fails
+			return fmt.Errorf("no space left (injected)")
+		}
+		return nil
+	}
+	beforeSeedUndo = func(string, string) error { return fmt.Errorf("undo refused (injected)") }
+	seed(t, tree, manifest, marker, dst)
+	beforeSeedRename = func(string, string) error { return nil }
+	beforeSeedUndo = func(string, string) error { return nil }
+	seedCmd([]string{"--to", dst, "--label", "t"}) // an ordinary seed: its cleanup runs
+	kept := false
+	for _, p := range entries(dst) {
+		if b, err := os.ReadFile(filepath.Join(dst, p)); err == nil && string(b) == "old module" {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Errorf("the replaced file is gone: %v", entries(dst))
+	}
+}
+
+// A file of the copy named as the staging directory's owner file, in a
+// directory the destination already has, is moved like any other.
+func TestSeedMovesANestedFileOfTheOwnerFilesName(t *testing.T) {
+	tree, manifest, marker := seedContents(t, map[string]string{"sub/" + seedStagingOwner: "the capture's"})
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"sub/own": "the engine's"})
+	seed(t, tree, manifest, marker, dst)
+	if b, err := os.ReadFile(filepath.Join(dst, "sub", seedStagingOwner)); err != nil || string(b) != "the capture's" {
+		t.Errorf("sub/%s: %q, %v", seedStagingOwner, b, err)
+	}
+}
+
+// A promotion with --keep-owners that fails after it merged a directory
+// gives the directory back its mode.
+func TestSeedPromotionThatFailsGivesMergedDirectoriesTheirMode(t *testing.T) {
+	defer func(f func(string, string) error) { beforeSeedRename = f }(beforeSeedRename)
+	tree, manifest, marker := seedContents(t, map[string]string{"d/x": "new x", "z.bin": "new z"})
+	if err := os.Chmod(filepath.Join(tree, "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	writeTree(t, dst, map[string]string{"d/own": "the engine's"})
+	if err := os.Chmod(filepath.Join(dst, "d"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	was := snapshot(t, dst)
+	renames := 0
+	beforeSeedRename = func(string, string) error {
+		if renames++; renames == 2 { // d/x moved, d merged; z.bin fails
+			return fmt.Errorf("no space left (injected)")
+		}
+		return nil
+	}
+	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest, "--keep-owners"})
+	if renames < 2 {
+		t.Fatalf("the promotion made only %d renames", renames)
+	}
 	sameSnapshot(t, snapshot(t, dst), was)
 }

@@ -286,14 +286,25 @@ func seedCmd(args []string) {
 			*from = ""
 		}
 	}
-	if fi, err := os.Stat(*from); *from != "" && err == nil && fi.IsDir() {
-		if verify {
+	if *from != "" {
+		fi, err := os.Stat(*from)
+		switch {
+		case err != nil || !fi.IsDir():
+			if verify {
+				// Nothing was checked or promoted: the destination is
+				// left as it is (no links, no opening).
+				fmt.Printf("nvsnap: %s is not a directory (%v); the engine starts without it\n", *label, err)
+				*from = ""
+			}
+		case verify:
 			if reason := seedStaged(before, *from, *to, *marker, *links, *keepOwners); reason != "" {
 				fmt.Printf("nvsnap: %s is not seeded (%s); the engine starts without it\n", *label, reason)
 				*from = ""
 			}
-		} else if err := copyTree(*from, *to, *keepOwners); err != nil {
-			fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
+		default:
+			if err := copyTree(*from, *to, *keepOwners); err != nil {
+				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
+			}
 		}
 	}
 	_ = os.MkdirAll(*to, 0o777)
@@ -481,11 +492,21 @@ func seedStaged(before seedSource, from, to, marker, manifest string, exact bool
 	if err != nil {
 		return "cannot make the staging directory: " + err.Error()
 	}
-	defer func() { _ = os.RemoveAll(replaced) }()
+	keepReplaced := false
+	defer func() {
+		if !keepReplaced {
+			_ = os.RemoveAll(replaced)
+		}
+	}()
 	var done []renamed
-	if err := moveInto(stage, to, replaced, exact, &done); err != nil {
+	if err := moveInto(stage, to, replaced, exact, true, &done); err != nil {
 		if uerr := undoRenames(done); uerr != nil {
-			fmt.Fprintln(os.Stderr, "nvsnap: seed: undoing a partial move:", uerr)
+			// What could not be put back may be held only by replaced:
+			// it is kept, without its owner file so no later cleanup
+			// takes it.
+			keepReplaced = true
+			_ = os.Remove(filepath.Join(replaced, seedStagingOwner))
+			fmt.Fprintf(os.Stderr, "nvsnap: seed: undoing a partial move: %v; the files it replaced are kept in %s\n", uerr, replaced)
 		}
 		return "cannot move the copy into place: " + err.Error()
 	}
@@ -499,18 +520,47 @@ func seedStaged(before seedSource, from, to, marker, manifest string, exact bool
 }
 
 // renamed is one rename moveInto made: from was moved to to.
-type renamed struct{ from, to string }
+// renamed is one step of a move: a rename of from to to, or (prior set)
+// a change of to's owner and mode from prior.
+type renamed struct {
+	from, to string
+	prior    fs.FileInfo
+}
 
 // undoRenames moves back, last first, what moveInto moved.
 func undoRenames(done []renamed) error {
 	var first error
 	for i := len(done) - 1; i >= 0; i-- {
-		if err := os.Rename(done[i].to, done[i].from); err != nil && first == nil {
+		var err error
+		if r := done[i]; r.prior != nil {
+			err = restoreOwnerMode(r.to, r.prior)
+		} else if err = beforeSeedUndo(r.to, r.from); err == nil {
+			err = os.Rename(r.to, r.from)
+		}
+		if err != nil && first == nil {
 			first = err
 		}
 	}
 	return first
 }
+
+// restoreOwnerMode gives p back the owner and mode prior recorded.
+func restoreOwnerMode(p string, prior fs.FileInfo) error {
+	st, ok := prior.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Lchown(p, int(st.Uid), int(st.Gid)); err != nil {
+			return err
+		}
+	}
+	return syscall.Chmod(p, st.Mode&0o7777)
+}
+
+// beforeSeedUndo runs before each rename undoRenames makes; tests set it
+// to make the undo fail.
+var beforeSeedUndo = func(from, to string) error { return nil }
 
 // beforeSeedRename runs before each rename moveInto makes; tests set it
 // to make one fail.
@@ -554,10 +604,12 @@ func moveProblem(src, dst string) error {
 
 // moveInto renames the entries of src into dst, merging into the
 // directories dst already has; a file dst has where src has one is first
-// moved into replaced. Every rename made is added to done, so a caller
-// can undo them (undoRenames). With exact a merged directory takes the
-// owner and mode of the one it is merged with.
-func moveInto(src, dst, replaced string, exact bool, done *[]renamed) error {
+// moved into replaced. Every rename made, and every merged directory's
+// owner and mode before they change, is added to done, so a caller can
+// undo them (undoRenames). With exact a merged directory takes the owner
+// and mode of the one it is merged with. top: src is the staging
+// directory, whose owner file (seedStagingOwner) is not moved.
+func moveInto(src, dst, replaced string, exact, top bool, done *[]renamed) error {
 	ents, err := os.ReadDir(src)
 	if err != nil {
 		return err
@@ -569,21 +621,28 @@ func moveInto(src, dst, replaced string, exact bool, done *[]renamed) error {
 		if err := os.Rename(from, to); err != nil {
 			return err
 		}
-		*done = append(*done, renamed{from, to})
+		*done = append(*done, renamed{from: from, to: to})
 		return nil
 	}
 	for _, e := range ents {
-		if e.Name() == seedStagingOwner {
-			continue
+		if top && e.Name() == seedStagingOwner {
+			continue // the staging directory's own, not the copy's
 		}
 		from, to := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
 		fi, err := os.Lstat(to)
 		switch {
 		case err == nil && e.IsDir() && fi.IsDir():
-			if err := moveInto(from, to, replaced, exact, done); err != nil {
+			if err := moveInto(from, to, replaced, exact, false, done); err != nil {
 				return err
 			}
 			if info, err := os.Lstat(from); err == nil {
+				// The directory's owner and mode are recorded first, so
+				// a failed move gives them back.
+				prior, perr := os.Lstat(to)
+				if perr != nil {
+					return perr
+				}
+				*done = append(*done, renamed{to: to, prior: prior})
 				if err := keepOwnerMode(to, info, exact); err != nil && exact {
 					return err
 				}

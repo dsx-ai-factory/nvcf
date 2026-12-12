@@ -638,6 +638,13 @@ func (a *Agent) fetchOneFile(ctx context.Context, peerURL string, alternateURLs 
 	urls := make([]string, 0, 1+len(alternateURLs))
 	urls = append(urls, fmt.Sprintf("%s/v1/checkpoints/%s/file?%s",
 		peerURL, url.PathEscape(checkpointID), query))
+	if generation != "" {
+		// Another peer may hold another generation: the file is
+		// fetched from the peer that listed it only. (With
+		// rangeFetchChunks 1 every chunk goes to urls[0] today; this
+		// keeps it so if the chunking changes.)
+		alternateURLs = nil
+	}
 	for _, alt := range alternateURLs {
 		if alt == "" || alt == peerURL {
 			continue

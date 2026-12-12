@@ -694,11 +694,11 @@ func TestCachedirPeerServesOnlyTheGenerationAskedFor(t *testing.T) {
 	}
 }
 
-// A peer whose capture changes while it is listed, or while a file is
-// opened, answers 409: neither the listing nor the file is of one
-// generation.
+// A peer whose capture changes while it is listed, after it read the
+// manifest its serving rule comes from, or while a file is opened,
+// answers 409: neither the listing nor the file is of one generation.
 func TestCachedirPeerRefusesWhatChangedUnderIt(t *testing.T) {
-	for _, step := range []string{"listing", "file"} {
+	for _, step := range []string{"listing", "file", "serving rule"} {
 		t.Run(step, func(t *testing.T) {
 			a := newTestAgent(t, t.TempDir())
 			id := webhook.FallbackCaptureID("k", 0)
@@ -716,15 +716,18 @@ func TestCachedirPeerRefusesWhatChangedUnderIt(t *testing.T) {
 				}
 			}
 			hook := &afterCachedirListed
-			if step == "file" {
+			switch step {
+			case "file":
 				hook = &afterCachedirFileOpened
+			case "serving rule":
+				hook = &afterCachedirServesRead
 			}
 			saved := *hook
 			*hook = recapture
 			t.Cleanup(func() { *hook = saved })
 			var code int
 			var body string
-			if step == "listing" {
+			if step != "file" {
 				code, body = peerGet(a.checkpointManifestHandler, id, "")
 			} else {
 				kernel := filepath.Join(webhook.FallbackCaptureTree, "cache", ".triton", "cache", "k.so")

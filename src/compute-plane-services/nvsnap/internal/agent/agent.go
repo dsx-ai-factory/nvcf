@@ -1271,12 +1271,10 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
-	serves, ok := a.peerServes(w, r, id, true)
-	if !ok {
-		return
-	}
 	// A cachedir capture's listing names its generation: the fetch asks
-	// every file of that one (readCheckpointFileHandler).
+	// every file of that one (readCheckpointFileHandler). It is read
+	// before the manifest the serving rule comes from, so the check
+	// after the walk covers both.
 	cachedir := strings.HasPrefix(id, webhook.FallbackCapturePrefix)
 	var generation string
 	if cachedir {
@@ -1285,6 +1283,10 @@ func (a *Agent) checkpointManifestHandler(w http.ResponseWriter, r *http.Request
 			http.Error(w, "checkpoint not found", http.StatusNotFound)
 			return
 		}
+	}
+	serves, ok := a.peerServes(w, r, id, true)
+	if !ok {
+		return
 	}
 
 	type manifestFile struct {
@@ -1370,6 +1372,7 @@ func (a *Agent) peerServes(w http.ResponseWriter, r *http.Request, id string, fr
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return nil, false
 	}
+	afterCachedirServesRead(id)
 	return serves, true
 }
 
@@ -1434,14 +1437,9 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 		http.Error(w, "checkpoint not found", http.StatusNotFound)
 		return
 	}
-	if serves, ok := a.peerServes(w, r, id, false); !ok {
-		return
-	} else if !serves(filepath.ToSlash(relPath), false) {
-		http.Error(w, "file not found", http.StatusNotFound)
-		return
-	}
 	// A file of a cachedir capture is served only of the generation the
-	// fetch asks for, checked before and after the file is opened
+	// fetch asks for, checked before the manifest the serving rule
+	// comes from is read and after the file is opened
 	// (cachedirGeneration).
 	generation := ""
 	if strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
@@ -1450,6 +1448,12 @@ func (a *Agent) readCheckpointFileHandler(w http.ResponseWriter, r *http.Request
 			http.Error(w, "not the generation asked for", http.StatusConflict)
 			return
 		}
+	}
+	if serves, ok := a.peerServes(w, r, id, false); !ok {
+		return
+	} else if !serves(filepath.ToSlash(relPath), false) {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
 	}
 
 	// Resolve + boundary-check the path, following symlinks so a link
