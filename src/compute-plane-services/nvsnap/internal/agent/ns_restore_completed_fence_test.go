@@ -215,8 +215,10 @@ func TestNSRestoreADriverThatStopsAfterCompletionLeavesThePodsRecorded(t *testin
 }
 
 // Any driver may record a restore, the pods in any order: the record
-// gets the pods in slot order and one history entry, its leader slot 0's
-// pod, however many times it is recorded.
+// gets the pods in slot order and, once it served (RecordServed), one
+// history entry, its leader slot 0's pod, however many times it is
+// recorded. Recording the pods alone writes no history: a restore that
+// never serves is not one the record was restored by.
 func TestNSRestoreRecordRestoredIsTheSameFromAnyDriver(t *testing.T) {
 	b := newCrossBed(t)
 	view, ph, _ := b.collisionBed(t, "10.1.0.6")
@@ -225,11 +227,23 @@ func TestNSRestoreRecordRestoredIsTheSameFromAnyDriver(t *testing.T) {
 	e := &nsRestoreEngine{n: n, log: quietEntry()}
 	yes := func(context.Context) (bool, error) { return true, nil }
 	for _, order := range [][]*corev1.Pod{{ph[2], ph[0], ph[1]}, ph, {ph[1], ph[2], ph[0]}} {
-		if err := e.RecordRestored(ctx, view, order, time.Minute, yes); err != nil {
+		if err := e.RecordRestored(ctx, view, order, yes); err != nil {
 			t.Fatal(err)
 		}
 	}
 	cm, err := b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(view.Key), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := cm.Data[groupRestoresKey]; h != "" {
+		t.Fatalf("history %q before the restore served", h)
+	}
+	for _, order := range [][]*corev1.Pod{{ph[2], ph[0], ph[1]}, ph, {ph[1], ph[2], ph[0]}} {
+		if err := e.RecordServed(ctx, view, order, time.Minute, yes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cm, err = b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(view.Key), metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,6 +256,36 @@ func TestNSRestoreRecordRestoredIsTheSameFromAnyDriver(t *testing.T) {
 	}
 	if h := strings.Fields(cm.Data[groupRestoresKey]); len(h) != 1 || !strings.HasSuffix(h[0], "="+string(ph[0].UID)) {
 		t.Fatalf("history %q: want one entry, led by slot 0's pod %s", cm.Data[groupRestoresKey], ph[0].UID)
+	}
+}
+
+// The history write is fenced on the session (owns): one no longer the
+// restore's to write for (lost), or unreadable, writes no history.
+func TestNSRestoreRecordServedWritesNothingOnceTheSessionIsLost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		owns func(context.Context) (bool, error)
+		err  bool
+	}{
+		{"lost", func(context.Context) (bool, error) { return false, nil }, false},
+		{"unreadable", func(context.Context) (bool, error) { return false, errors.New("timeout") }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newCrossBed(t)
+			view, ph, _ := b.collisionBed(t, "10.1.0.6")
+			ctx := context.Background()
+			e := &nsRestoreEngine{n: &nsCapture{a: b.a, c: b.c, cfg: nscapture.DefaultConfig()}, log: quietEntry()}
+			if err := e.RecordServed(ctx, view, ph, time.Minute, tc.owns); (err != nil) != tc.err {
+				t.Fatalf("err %v, want an error: %v", err, tc.err)
+			}
+			cm, err := b.kc.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, criuGroupConfigMapName(view.Key), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h := cm.Data[groupRestoresKey]; h != "" {
+				t.Fatalf("history %q written for a session that is not the restore's", h)
+			}
+		})
 	}
 }
 

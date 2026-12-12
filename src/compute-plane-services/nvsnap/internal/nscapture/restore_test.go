@@ -52,6 +52,10 @@ type fakeRestorer struct {
 	recordedUIDs []string
 	// recordErr, while set, fails RecordRestored's write.
 	recordErr error
+	// served counts RecordServed calls whose owns held; servedErr fails
+	// them.
+	served    int
+	servedErr error
 	// unregistered are the pod names Unregister removed registrations
 	// of, while owns held; events, when set, records "unregister" and
 	// "delete" in call order.
@@ -96,7 +100,24 @@ func (f *fakeRestorer) Restore(_ context.Context, _ Record, ph []*corev1.Pod) er
 	return f.err
 }
 
-func (f *fakeRestorer) RecordRestored(ctx context.Context, _ Record, ph []*corev1.Pod, _ time.Duration, owns func(context.Context) (bool, error)) error {
+func (f *fakeRestorer) RecordServed(ctx context.Context, _ Record, _ []*corev1.Pod, _ time.Duration, owns func(context.Context) (bool, error)) error {
+	ok, err := owns(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if f.servedErr != nil {
+		return f.servedErr
+	}
+	f.served++
+	return nil
+}
+
+func (f *fakeRestorer) RecordRestored(ctx context.Context, _ Record, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
 	ok, err := owns(ctx)
 	f.mu.Lock()
 	defer f.mu.Unlock()

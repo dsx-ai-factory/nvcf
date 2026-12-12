@@ -35,10 +35,16 @@ package agent
 // A configuration's identity pool is one unit (recordUnits): idle only
 // when every slot is, retired whole.
 //
+// A configuration a namespace restore session reads now, or is about to
+// (liveRestoreRecords: pending, restoring, or restored and not yet
+// serving, within its bound), is kept by both rules: its restore's own
+// record writes (the restored pods, the end of a verification) would find
+// the record gone, a failed write, and end the restore cold. The session's
+// bound ends it, completed or cold, within RestoreTimeout+RestoreWait, and
+// the next sweep may retire the configuration.
+//
 // A delete names the record's resourceVersion, so a record a restore or a
-// capture updated since it was read is kept. A restore already admitted
-// from a retired record still runs: its checkpoint is in use on its node,
-// which the reaper never removes.
+// capture updated since it was read is kept.
 
 import (
 	"context"
@@ -57,6 +63,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -209,10 +216,38 @@ func (a *Agent) retireUnit(ctx context.Context, u recordUnit, reason string, fie
 	return n
 }
 
+// liveRestoreRecords are the keys of the records a namespace restore
+// session among records reads now, or is about to
+// (nscapture.Sessions.LiveRecords): records holds the sessions too, which
+// carry the same managed-by label.
+func (a *Agent) liveRestoreRecords(records []corev1.ConfigMap, now time.Time) map[string]bool {
+	s := &nscapture.Sessions{Config: nscapture.DefaultConfig()}
+	if n := a.namespaceCapture(); n != nil {
+		s = n.sessions
+	}
+	return s.LiveRecords(records, now)
+}
+
+// restoring reports whether a restore session reads any record of u
+// (live: liveRestoreRecords).
+func (u recordUnit) restoring(live map[string]bool) bool {
+	for _, r := range u {
+		if live[strings.TrimPrefix(r.Name, criuGroupConfigMapPrefix)] {
+			return true
+		}
+	}
+	return false
+}
+
 // retireIdleRecords deletes the configurations whose records are all in a
-// final state and unused for idleRecordAge.
+// final state and unused for idleRecordAge, but none a restore session
+// reads.
 func (a *Agent) retireIdleRecords(ctx context.Context, records []corev1.ConfigMap, now time.Time) {
+	live := a.liveRestoreRecords(records, now)
 	for _, u := range recordUnits(records) {
+		if u.restoring(live) {
+			continue
+		}
 		final := true
 		for _, r := range u {
 			final = final && recordFinal(r.Data)
@@ -391,9 +426,10 @@ func (a *Agent) retireForDisk(ctx context.Context, records []corev1.ConfigMap, p
 		each []int64
 	}
 	var cands []candidate
+	live := a.liveRestoreRecords(records, now)
 	for _, u := range recordUnits(records) {
 		last := u.lastUse()
-		if last.IsZero() || now.Sub(last) < pressureRecordMinIdle {
+		if last.IsZero() || now.Sub(last) < pressureRecordMinIdle || u.restoring(live) {
 			continue
 		}
 		var bytes int64

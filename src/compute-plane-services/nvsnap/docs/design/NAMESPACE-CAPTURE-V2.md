@@ -645,10 +645,18 @@ cannot serve again.
      driver's own time, or for any other driver the session's `decidedAt`
      (when it became `restored`), never the time of the later write. It then
      records the pods on the capture's record (`RecordRestored`: slot
-     order, one history entry per restore, the same write from any
-     driver), and only then `completedAt` (`MarkCompleted`,
-     compare-and-swap on the session and its `restorer`, read back and
-     retried when its reply is lost). A completed session's pods are thus
+     order, the same write from any driver), and only then `completedAt`
+     (`MarkCompleted`, compare-and-swap on the session and its
+     `restorer`, read back and retried when its reply is lost). The
+     driver that completed the session then adds the restore to the
+     record's history (`RecordServed`: one entry per restore, led by slot
+     0's pod, fenced on the session `restored` and completed,
+     `RestoredCompleted`), so a restore that never served (ended cold, or
+     never completed) is never in the history, which idle retirement
+     reads as a use of the record. A driver that stops between its
+     completion and that write leaves the restore out of the history; it
+     still serves
+     (`TestTheHistoryIsWrittenOnlyOnceTheSessionIsCompleted`). A completed session's pods are thus
      always on the record, wherever a driver stopped; a record write that
      fails leaves the session uncompleted for the next driver, or its
      bound. A capture being verified whose session is `restored` and not
@@ -1191,6 +1199,14 @@ that add one label or annotation with different values are a bug:
   freeze of a serving instance, until the record retires. A claim and a
   commit keep both counts (`nsKeptKeys`); only retirement, or a record
   replaced for another process configuration, starts them over.
+- **Retirement.** Idle and disk retirement
+  (`internal/agent/record_retire.go`) keep a record a restore session
+  reads now, or is about to: one `pending`, `restoring`, or `restored`
+  and not completed, within its bound (`Sessions.LiveRecords`). That
+  restore's own record writes would otherwise find the record gone, a
+  failed write, and end it cold. The session's bound ends it, and the
+  next sweep may retire the record
+  (`TestRetirementKeepsARecordARestoreSessionReads`).
 - **Abandoned.** A `verifying` capture whose namespace ends before any
   outcome (deleted, being deleted, or created again under the same name
   after the capture's `startedAt`) is `abandoned`: neither a failure nor a

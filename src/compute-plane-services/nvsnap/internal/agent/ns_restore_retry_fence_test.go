@@ -62,7 +62,7 @@ func TestNSRestoreRecordGoneIsAFailedWrite(t *testing.T) {
 	key := b.key()
 	e := &nsRestoreEngine{n: b.n, log: quietEntry()}
 	yes := func(context.Context) (bool, error) { return true, nil }
-	if err := e.recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, time.Minute, "u0", yes); err == nil {
+	if err := e.recordRestoredPods(context.Background(), key, "ck-0", []string{"u0/main"}, yes); err == nil {
 		t.Fatal("no error for a record that does not exist")
 	}
 }

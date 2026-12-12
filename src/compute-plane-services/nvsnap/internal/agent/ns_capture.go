@@ -42,7 +42,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/capturehold"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
@@ -1980,12 +1979,12 @@ func (e *nsRestoreEngine) Unregister(ctx context.Context, ph []*corev1.Pod, owns
 
 // RecordRestored is nscapture.RestoreEngine.RecordRestored: any driver
 // calls it after Complete and before the session is completed.
-func (e *nsRestoreEngine) RecordRestored(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error)) error {
+func (e *nsRestoreEngine) RecordRestored(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
 	if len(ph) == 0 {
 		return nil
 	}
 	// In slot order, as Complete took them: whichever driver records the
-	// restore writes the same pods and the same leader (slot 0's pod).
+	// restore writes the same pods.
 	ph, err := inSlotOrder(rec, ph)
 	if err != nil {
 		return err
@@ -1994,23 +1993,45 @@ func (e *nsRestoreEngine) RecordRestored(ctx context.Context, rec nscapture.Reco
 	for _, p := range ph {
 		uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 	}
-	return e.recordRestoredPods(ctx, rec.Key, ph[0].Annotations[webhook.CRIURestoreAnnotation], uids, took, ph[0].UID, owns)
+	return e.recordRestoredPods(ctx, rec.Key, ph[0].Annotations[webhook.CRIURestoreAnnotation], uids, owns)
 }
 
-// recordRestoredPods records on the record of key the pods restore id
-// made (verification watches them, restored_verify.go) and the restore's
-// history, once per restore (by the leader's UID uid): any driver may
-// record the same restore again. Each write is made only while owns says
-// the session is still restored and not completed, checked on each
+// recordRestoredPods writes the restored pods (uids, "UID/container" in
+// slot order) of the restore from checkpoint id onto the record of key,
+// while owns.
+func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, owns func(context.Context) (bool, error)) error {
+	pods := strings.Join(uids, ",")
+	return e.updateRecordWhile(ctx, key, owns, "its pods are not recorded", func(d map[string]string) bool {
+		return recordRestored(d, id, pods)
+	})
+}
+
+// RecordServed is nscapture.RestoreEngine.RecordServed: the restore, led
+// by slot 0's pod, goes into the record's history once (by that pod's
+// UID), only once the session is completed.
+func (e *nsRestoreEngine) RecordServed(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, took time.Duration, owns func(context.Context) (bool, error)) error {
+	if len(ph) == 0 {
+		return nil
+	}
+	ph, err := inSlotOrder(rec, ph)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	return e.updateRecordWhile(ctx, rec.Key, owns, "the restore is not in its history", func(d map[string]string) bool {
+		return recordRestoreHistory(d, ph[0].Annotations[webhook.CRIURestoreAnnotation], now, took, ph[0].UID)
+	})
+}
+
+// updateRecordWhile applies change to the record of key, but only while
+// owns says the session is still the caller's to write for, checked on each
 // compare-and-swap try of the record (updateGroupRecord): a newer
 // attempt's record write conflicts with it, and the try that follows sees
 // the newer attempt. Lost (owns says no), it writes nothing and returns
-// nil; a session that cannot be read, or a write that fails, is an error,
-// on which the session is not completed: the next driver records it, or
-// the session's bound ends it cold, which fails a capture being verified
-// (resolveColdVerify).
-func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string, uids []string, took time.Duration, uid types.UID, owns func(context.Context) (bool, error)) error {
-	now, pods := time.Now(), strings.Join(uids, ",")
+// nil, logging what was not written (unwritten). A session that cannot be
+// read, or a write that fails, is an error; a record gone is a failed
+// write too.
+func (e *nsRestoreEngine) updateRecordWhile(ctx context.Context, key string, owns func(context.Context) (bool, error), unwritten string, change func(d map[string]string) bool) error {
 	var lost bool
 	var oerr error
 	err := e.n.c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
@@ -2019,21 +2040,18 @@ func (e *nsRestoreEngine) recordRestoredPods(ctx context.Context, key, id string
 		if !ok || err != nil {
 			return false
 		}
-		changed := recordRestored(d, id, pods)
-		return recordRestoreHistory(d, id, now, took, uid) || changed
+		return change(d)
 	})
 	switch {
 	case oerr != nil:
 		return fmt.Errorf("read the restore session: %w", oerr)
 	case lost:
-		e.log.WithField("record", key).Warn("namespace restore: the session is no longer this restore's to complete; its pods are not recorded")
+		e.log.WithField("record", key).Warn("namespace restore: the session is no longer this restore's to write for; " + unwritten)
 		return nil
-	case err == nil:
-		return nil
+	case err != nil:
+		return fmt.Errorf("write the record: %w", err)
 	}
-	// A record gone is a failed write too: the session is not completed
-	// without its pods on the record.
-	return fmt.Errorf("record the restored pods: %w", err)
+	return nil
 }
 
 // writeNamespaceRegistrations prepares, for each GPU member's placeholder

@@ -30,6 +30,8 @@ import (
 
 	"github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 )
 
 // groupRestorePodWait bounds the wait for every target pod's IP.
@@ -221,20 +223,32 @@ func planGroupRestoreMin(entries []groupRestoreEntry, min int, part groupPart) (
 // errs (nil when none failed). A fetch cancelled because another failed
 // (cancelFetches) says nothing of its own, so while ctx, the caller's,
 // lives, those cancellations are left out and the failures that caused
-// them decide: a throttled fetch stays one that may pass. Once ctx is
-// done, every error is kept, and the cancellation is never one that may
-// pass.
+// them decide. Of those, any that cannot pass (nscapture.TransientAPIError
+// false) decides: only those are wrapped, the rest named in the message,
+// so a throttled fetch beside a missing checkpoint is not tried again.
+// Once ctx is done, every error is kept, and the cancellation is never
+// one that may pass.
 func fetchFailure(ctx context.Context, errs []error) error {
-	if ctx.Err() == nil {
-		var own []error
-		for _, e := range errs {
-			if e != nil && !errors.Is(e, context.Canceled) {
-				own = append(own, e)
-			}
+	if ctx.Err() != nil {
+		return errors.Join(errs...)
+	}
+	var lasting, passing []error
+	for _, e := range errs {
+		switch {
+		case e == nil || errors.Is(e, context.Canceled):
+		case nscapture.TransientAPIError(e):
+			passing = append(passing, e)
+		default:
+			lasting = append(lasting, e)
 		}
-		if len(own) > 0 {
-			return errors.Join(own...)
-		}
+	}
+	switch {
+	case len(lasting) > 0 && len(passing) > 0:
+		return fmt.Errorf("%w (also, may pass: %v)", errors.Join(lasting...), errors.Join(passing...))
+	case len(lasting) > 0:
+		return errors.Join(lasting...)
+	case len(passing) > 0:
+		return errors.Join(passing...)
 	}
 	return errors.Join(errs...)
 }
