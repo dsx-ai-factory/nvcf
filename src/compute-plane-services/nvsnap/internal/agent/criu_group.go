@@ -2691,7 +2691,10 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	log = log.WithField("restoreRan", restoreFailed)
 	pods, err := c.a.kubeClient.CoreV1().Pods(leader.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		log.WithError(err).Error("CRIU group restore: cannot list the instance's pods")
+		// Nothing deleted: the leader's next event ends the instance
+		// again, rather than leave it with no route and no replacement.
+		log.WithError(err).Error("CRIU group restore: cannot list the instance's pods; trying again on the leader's next event")
+		c.attempted.Delete("restore/" + string(leader.UID))
 		return
 	}
 	members := groupPlaceholders(pods.Items, leader, key, includeRestored)

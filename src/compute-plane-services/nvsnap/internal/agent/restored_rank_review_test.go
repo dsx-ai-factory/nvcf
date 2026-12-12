@@ -285,3 +285,19 @@ func TestCommitCapture_KeepsWatchedRanks(t *testing.T) {
 		t.Errorf("watchedPods after the capture's commit = %q, want the earlier ranks kept", got)
 	}
 }
+
+// A group restore ended while the API server cannot list the instance's
+// pods is tried again on a later event: the leader's attempt is released,
+// so no instance is left with no route and no replacement.
+func TestEndGroup_ListFailureReleasesTheAttempt(t *testing.T) {
+	c, kc, leader, _ := kubeGroupRestoreFixture(t)
+	ctx := context.Background()
+	c.attempted.Store("restore/"+string(leader.UID), time.Now())
+	kc.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API server is unavailable")
+	})
+	c.failGroup(ctx, leader, "k1", false, errors.New("cannot record the restored pods"), c.a.log.WithField("t", 1))
+	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+		t.Error("the leader's attempt is still held after its cleanup could not list the pods: no later event retries it")
+	}
+}
