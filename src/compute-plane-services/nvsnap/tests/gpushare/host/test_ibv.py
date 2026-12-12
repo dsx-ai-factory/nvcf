@@ -187,6 +187,11 @@ void fake_fail_init(int n) { fail_init = n; }           /* the next n moves to I
 static int init_skip;
 void fake_fail_init_after(int k) { init_skip = k; fail_init = 1; }  /* the move to INIT after the next k fails */
 void fake_fail_destroy(int n) { fail_destroy = n; }     /* the next n queue pair destroys fail */
+static int destroy_skip, dereg_skip, fail_cq, fail_pd;
+void fake_fail_dereg_after(int k) { dereg_skip = k; fail_dereg = 1; }  /* the deregistration after the next k fails */
+void fake_fail_destroy_after(int k) { destroy_skip = k; fail_destroy = 1; }  /* the queue pair destroy after the next k fails */
+void fake_fail_destroy_cq(int n) { fail_cq = n; }      /* the next n completion queue destroys fail */
+void fake_fail_dealloc(int n) { fail_pd = n; }         /* the next n protection domain frees fail */
 void fake_fail_dereg(int n) { fail_dereg = n; }         /* the next n deregistrations fail */
 void fake_err_opcode(int on) { err_opcode = on; }       /* failed completions carry a receive's opcode */
 void fake_next_lkey(uint32_t k) { next_lkey = k; }
@@ -194,6 +199,9 @@ void fake_raise_qp_event(struct ibv_qp *q) { event_qp = (struct fqp *)q; }
 int fake_async_calls(void) { return async_calls; }
 int fake_live_pds(void) { return live_pds; }
 int fake_live_qps(void) { int k = 0; for (int i = 0; i < n_qps; i++) k += qps[i]->live; return k; }
+int fake_live_mrs(void) { int k = 0; for (int i = 0; i < n_mrs; i++) k += mrs[i]->live; return k; }
+static int live_cqs;
+int fake_live_cqs(void) { return live_cqs; }
 int fake_qp_state(struct ibv_qp *q) { return q->state; }
 int fake_qp_receives(struct ibv_qp *q) { return ((struct fqp *)q)->nr; }
 int fake_qp_sgid(struct ibv_qp *q) { return ((struct fqp *)q)->sgid; }
@@ -314,10 +322,13 @@ struct ibv_device **(ibv_get_device_list)(int *n)
 void ibv_free_device_list(struct ibv_device **l) { (void)l; }
 const char *ibv_get_device_name(struct ibv_device *d) { return d->name; }
 static char fail_open[64];  /* the next open of this device fails */
+static int opens;
+int fake_opens(void) { return opens; }  /* devices opened, ever */
 void fake_fail_open(const char *name) { snprintf(fail_open, sizeof(fail_open), "%s", name); }
 struct ibv_context *ibv_open_device(struct ibv_device *d)
 {
     if (fail_open[0] && !strcmp(fail_open, d->name)) { fail_open[0] = 0; errno = ENODEV; return NULL; }
+    opens++;
     struct ibv_context *c = calloc(1, sizeof(*c));
     /* A device file of its own, as rdma-core's (/dev/null here). */
     c->device = d; c->cmd_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -360,8 +371,11 @@ void fake_one_guid(int on) { one_guid = on; }
 void fake_zero_guid(int on) { zero_guid = on; }  /* no node GUID (0), in the list and the device's attributes */
 static __be64 guid_of(const struct ibv_device *d) { return zero_guid ? 0 : htobe64(0x1000 + (d == &dev1 && !one_guid)); }
 __be64 ibv_get_device_guid(struct ibv_device *d) { return guid_of(d); }
+static int qdev_calls;
+int fake_qdev_calls(void) { return qdev_calls; }  /* ibv_query_device calls */
 int ibv_query_device(struct ibv_context *c, struct ibv_device_attr *a)
 {
+    qdev_calls++;
     memset(a, 0, sizeof(*a));
     a->phys_port_cnt = (uint8_t)port_count_knob;
     a->node_guid = guid_of(c->device);
@@ -428,6 +442,7 @@ int ibv_dealloc_pd(struct ibv_pd *p)
 {
     for (int i = 0; i < n_qps; i++) if (qps[i]->live && qps[i]->q.pd == p) return EBUSY;
     for (int i = 0; i < n_mrs; i++) if (mrs[i]->live && mrs[i]->m.pd == p) return EBUSY;
+    if (fail_pd && fail_pd--) return EIO;
     free(p); live_pds--; return 0;
 }
 struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int access)
@@ -442,18 +457,26 @@ struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int acces
     mrs[n_mrs++] = m;
     return &m->m;
 }
-int ibv_dereg_mr(struct ibv_mr *m) { if (fail_dereg && fail_dereg--) return EBUSY; ((struct fmr *)m)->live = 0; return 0; }
+int ibv_dereg_mr(struct ibv_mr *m)
+{
+    if (fail_dereg && dereg_skip) dereg_skip--;
+    else if (fail_dereg && fail_dereg--) return EBUSY;
+    ((struct fmr *)m)->live = 0;
+    return 0;
+}
 struct ibv_cq *ibv_create_cq(struct ibv_context *c, int cqe, void *x, struct ibv_comp_channel *ch, int v)
 {
     (void)ch; (void)v;
     struct fcq *q = calloc(1, sizeof(*q));
     q->c.context = c; q->c.cqe = cqe; q->c.cq_context = x; q->live = 1;
+    live_cqs++;
     return &q->c;
 }
 int ibv_destroy_cq(struct ibv_cq *c)
 {
     for (int i = 0; i < n_qps; i++) if (qps[i]->live && (qps[i]->q.send_cq == c || qps[i]->q.recv_cq == c)) return EBUSY;
-    ((struct fcq *)c)->live = 0; return 0;
+    if (fail_cq && fail_cq--) return EIO;
+    ((struct fcq *)c)->live = 0; live_cqs--; return 0;
 }
 struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *a)
 {
@@ -492,7 +515,8 @@ int ibv_destroy_qp(struct ibv_qp *q)
     struct fqp *f = (struct fqp *)q;
     for (int i = 0; i < 3000 && __atomic_load_n(&f->unacked, __ATOMIC_SEQ_CST); i++) usleep(1000);
     if (__atomic_load_n(&f->unacked, __ATOMIC_SEQ_CST)) return EBUSY;
-    if (fail_destroy && fail_destroy--) return EIO;
+    if (fail_destroy && destroy_skip) destroy_skip--;
+    else if (fail_destroy && fail_destroy--) return EIO;
     f->live = 0;
     return 0;
 }
@@ -1346,7 +1370,32 @@ int main(int argc, char **argv)
          * closefail: the release cannot close fake0, which stays open; the
          * rollback's first attempt fails on fake1, and must leave fake0 as
          * it was (it did not open it). qdevfail: by name, the devices'
-         * attributes (node GUID) cannot be read at the restore. */
+         * attributes (node GUID) cannot be read at the restore.
+         * heldobjs: the release cannot close fake0 nor destroy its queue
+         * pair (so not its queue, registration and domain either); the
+         * rollback's first attempt fails on fake1, and must leave all of
+         * fake0's as they were. leakundo<k>: the release cannot close
+         * fake0; the first attempt creates objects on it and on fake1 and
+         * fails on the second queue pair's move to INIT, and k fails one
+         * destroy: q that queue pair's (the attempt's own), u the first
+         * of the undo's queue pairs, k a completion queue's, m a
+         * deregistration, p a protection domain's, c the close of fake1, 0
+         * none; then retry= is a second attempt. leakheld<k>: the release
+         * cannot close fake0 nor free its completion queue and domain, so
+         * no failure of the attempt's objects on fake0 cascades to them; k
+         * fails one destroy: q fake0's queue pair's (its move to INIT
+         * fails), u the undo's of that queue pair (fake1's fails its move
+         * to INIT), m the undo's deregistration on fake0. heldoneguid: the release
+         * cannot close fake0; both NICs report fake0's node GUID by the
+         * load. allhelddown,
+         * allheldlid: the release can close neither device; the load
+         * opens nothing and creates every object again on both, as port 1
+         * goes DOWN, or every LID changes. dupheld: the release cannot close
+         * fake0; fake1 is gone and the list is nicZ, fake0 (fake1's
+         * position is fake0's name), with no node GUIDs. In leftover,
+         * heldobjs and leakundo* each device also has a registration.
+         * qdev= and opens= count the last restore's ibv_query_device
+         * calls and device opens. */
         const char *how = argc > 2 ? argv[2] : "";
         int nd;
         struct ibv_device **l = ibv_get_device_list(&nd);
@@ -1355,9 +1404,14 @@ int main(int argc, char **argv)
         void (*fopen_)(const char *) = dlsym(real_lib, "fake_fail_open");
         void (*knob)(int) = NULL;
         struct ibv_context *cx[2];
+        int with_mr = !strcmp(how, "leftover") || !strcmp(how, "heldobjs") || !strncmp(how, "leakundo", 8) ||
+                      !strncmp(how, "leakheld", 8);
+        static char mrbuf[2][4096];
         for (int d = 0; d < 2; d++) {
             cx[d] = nd == 2 ? ibv_open_device(l[d]) : NULL;
             struct ibv_pd *p2 = cx[d] ? ibv_alloc_pd(cx[d]) : NULL;
+            if (with_mr && (!p2 || !ibv_reg_mr(p2, mrbuf[d], sizeof(mrbuf[d]), IBV_ACCESS_LOCAL_WRITE)))
+                return printf("setup\n"), 1;
             struct ibv_cq *q2 = cx[d] ? ibv_create_cq(cx[d], 8, NULL, NULL, 0) : NULL;
             struct ibv_qp_init_attr ia = { .send_cq = q2, .recv_cq = q2, .qp_type = IBV_QPT_RC,
                                            .cap = { .max_send_wr = 4, .max_recv_wr = 4, .max_send_sge = 1, .max_recv_sge = 1 } };
@@ -1369,10 +1423,57 @@ int main(int argc, char **argv)
                 ibv_modify_qp(qx, &x, IBV_QP_STATE | IBV_QP_PORT))
                 return printf("setup\n"), 1;
         }
-        if (!strcmp(how, "closefail")) ((void (*)(int))dlsym(real_lib, "fake_fail_close"))(1);
-        if (nvsnap_ibv_suspend(rep, sizeof(rep)) && strcmp(how, "closefail")) return printf("suspend: %s\n", rep), 1;
+        int held = !strcmp(how, "closefail") || !strcmp(how, "heldobjs") || !strncmp(how, "leakundo", 8) ||
+                   !strcmp(how, "dupheld") || !strncmp(how, "allheld", 7) || !strcmp(how, "heldoneguid") ||
+                   !strncmp(how, "leakheld", 8);
+        if (!strncmp(how, "leakheld", 8)) {
+            ((void (*)(int))dlsym(real_lib, "fake_fail_destroy_cq"))(1);
+            ((void (*)(int))dlsym(real_lib, "fake_fail_dealloc"))(1);
+        }
+        if (held) ((void (*)(int))dlsym(real_lib, "fake_fail_close"))(!strncmp(how, "allheld", 7) ? 2 : 1);
+        if (!strcmp(how, "heldobjs")) {
+            ((void (*)(int))dlsym(real_lib, "fake_fail_destroy"))(1);
+            ((void (*)(int))dlsym(real_lib, "fake_fail_dereg"))(1);
+        }
+        if (nvsnap_ibv_suspend(rep, sizeof(rep)) && !held) return printf("suspend: %s\n", rep), 1;
         fake_move();
         int r1 = 0;
+        if (!strcmp(how, "heldobjs")) {
+            fopen_("fake1");
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+        }
+        if (!strncmp(how, "leakheld", 8)) {
+            ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(how[8] == 'q' ? 0 : 1);
+            if (how[8] == 'q') ((void (*)(int))dlsym(real_lib, "fake_fail_destroy"))(1);
+            if (how[8] == 'u') ((void (*)(int))dlsym(real_lib, "fake_fail_destroy_after"))(1);
+            if (how[8] == 'm') ((void (*)(int))dlsym(real_lib, "fake_fail_dereg_after"))(1);  /* fake1's goes first */
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+            int r2 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("retry=%d\nretry_reply: %s\n", r2, rep);
+            return 0;
+        }
+        if (!strncmp(how, "leakundo", 8)) {
+            ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(1);
+            if (how[8] == 'q') ((void (*)(int))dlsym(real_lib, "fake_fail_destroy"))(1);
+            if (how[8] == 'u') ((void (*)(int))dlsym(real_lib, "fake_fail_destroy_after"))(1);
+            if (how[8] == 'k') ((void (*)(int))dlsym(real_lib, "fake_fail_destroy_cq"))(1);
+            if (how[8] == 'p') ((void (*)(int))dlsym(real_lib, "fake_fail_dealloc"))(1);
+            if (how[8] == 'm') ((void (*)(int))dlsym(real_lib, "fake_fail_dereg"))(1);
+            if (how[8] == 'c') ((void (*)(int))dlsym(real_lib, "fake_fail_close"))(1);
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+            int r2 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("retry=%d\nretry_reply: %s\n", r2, rep);
+            return 0;
+        }
+        if (!strcmp(how, "dupheld")) {
+            nics("nicZ", "fake0", 2);
+            ((void (*)(int))dlsym(real_lib, "fake_zero_guid"))(1);
+        }
+        if (!strcmp(how, "allheldlid")) ((void (*)(int))dlsym(real_lib, "fake_lid_add"))(7);
+        if (!strcmp(how, "heldoneguid")) ((void (*)(int))dlsym(real_lib, "fake_one_guid"))(1);
         if (!strcmp(how, "closefail")) {
             fopen_("fake1");
             r1 = nvsnap_ibv_restore(rep, sizeof(rep));
@@ -1417,15 +1518,17 @@ int main(int argc, char **argv)
             for (int i = 0; i < n_qps; i++) lq += !!qps[i]->real;
             for (int i = 0; i < n_cqs; i++) lk += !!cqs[i]->real;
             for (int i = 0; i < n_mrs; i++) lm += !!mrs[i]->real;
-            printf("left=%d,%d,%d,%d,%d fake_left=%d,%d,%d\n", lc, lp, lq, lk, lm,
+            printf("left=%d,%d,%d,%d,%d fake_left=%d,%d,%d,%d,%d\n", lc, lp, lq, lk, lm,
                    ((int (*)(void))dlsym(real_lib, "fake_open_contexts"))(),
                    ((int (*)(void))dlsym(real_lib, "fake_live_pds"))(),
-                   ((int (*)(void))dlsym(real_lib, "fake_live_qps"))());
+                   ((int (*)(void))dlsym(real_lib, "fake_live_qps"))(),
+                   ((int (*)(void))dlsym(real_lib, "fake_live_cqs"))(),
+                   ((int (*)(void))dlsym(real_lib, "fake_live_mrs"))());
         }
         if (!strcmp(how, "flap") || !strcmp(how, "oneguid") || !strcmp(how, "zeroopen")) nics("nicB", "nicA", 2);
         if (!strcmp(how, "zeroopen")) knob = dlsym(real_lib, "fake_zero_guid");
         if (!strcmp(how, "flap")) knob = dlsym(real_lib, "fake_port_flap");
-        if (!strcmp(how, "down") || !strcmp(how, "namedown")) knob = dlsym(real_lib, "fake_port_state");
+        if (!strcmp(how, "down") || !strcmp(how, "namedown") || !strcmp(how, "allhelddown")) knob = dlsym(real_lib, "fake_port_state");
         if (!strcmp(how, "unusedeio")) knob = dlsym(real_lib, "fake_port_fail_only");
         if (!strcmp(how, "oneguid")) knob = dlsym(real_lib, "fake_one_guid");
         if (!strcmp(how, "qdevfail")) knob = dlsym(real_lib, "fake_qdev_fail");
@@ -1435,11 +1538,15 @@ int main(int argc, char **argv)
         struct ibv_context *any = l2 && nd ? R.open_device(l2[0]) : NULL;
         if (!any || R.query_port(any, 1, (struct _compat_ibv_port_attr *)&now)) return printf("setup2\n"), 1;
         R.close_device(any);
-        if (knob) knob(!strcmp(how, "down") || !strcmp(how, "namedown") ? IBV_PORT_DOWN : !strcmp(how, "unusedeio") ? 2 : 1);
-        int (*queries)(void) = dlsym(real_lib, "fake_port_queries");
-        int q0 = queries();
+        if (knob)
+            knob(!strcmp(how, "down") || !strcmp(how, "namedown") || !strcmp(how, "allhelddown") ? IBV_PORT_DOWN
+                 : !strcmp(how, "unusedeio")                                                     ? 2
+                                                                                                 : 1);
+        int (*queries)(void) = dlsym(real_lib, "fake_port_queries"), (*qdevs)(void) = dlsym(real_lib, "fake_qdev_calls"),
+            (*opens)(void) = dlsym(real_lib, "fake_opens");
+        int q0 = queries(), d0 = qdevs(), o0 = opens();
         int r = nvsnap_ibv_restore(rep, sizeof(rep));
-        int used_queries = queries() - q0;
+        int used_queries = queries() - q0, used_qdevs = qdevs() - d0, used_opens = opens() - o0;
         /* What the map would publish for each context's port 1. */
         int stale = 0, first = 0, nports = 0;
         for (int i = 0; i < n_ctxs; i++)
@@ -1449,8 +1556,8 @@ int main(int argc, char **argv)
                     stale += ctxs[i]->ports[k].cur_lid != now.lid;
                     first += ctxs[i]->ports[k].cur_lid == now.lid + 100;
                 }
-        printf("restore=%d port_queries=%d ports=%d lid_stale=%d lid_first=%d\nreply: %s\n", r, used_queries, nports,
-               stale, first, rep);
+        printf("restore=%d port_queries=%d ports=%d lid_stale=%d lid_first=%d qdev=%d opens=%d\nreply: %s\n", r,
+               used_queries, nports, stale, first, used_qdevs, used_opens, rep);
         return 0;
     }
     if (!strcmp(c, "posrollback")) {
@@ -1459,7 +1566,7 @@ int main(int argc, char **argv)
          * the port count then changes. The tool's rollback "load" reopens
          * nothing, so it must not fail on checks of contexts it did not
          * reopen. argv[2] "oneguid": both NICs report one node GUID by then
-         * instead. The rollback also rebuilds nothing (rebuilt= counts the
+         * instead; "down": port 1 is DOWN by then instead. The rollback also rebuilds nothing (rebuilt= counts the
          * devices opened and protection domains allocated meanwhile). */
         const char *how = argc > 2 ? argv[2] : "";
         int nd;
@@ -1480,8 +1587,15 @@ int main(int argc, char **argv)
         struct ibv_qp_init_attr ia = { .send_cq = q2, .recv_cq = q2, .qp_type = IBV_QPT_UD,
                                        .cap = { .max_send_wr = 1, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1 } };
         if (!p2 || !q2 || !ibv_create_qp(p2, &ia)) return printf("setup2\n"), 1;
+        /* And an RC queue pair at INIT on port 1: a port in use. */
+        struct ibv_qp_init_attr ra = ia;
+        ra.qp_type = IBV_QPT_RC;
+        struct ibv_qp *rq = ibv_create_qp(p2, &ra);
+        struct ibv_qp_attr ix = { .qp_state = IBV_QPS_INIT, .port_num = 1 };
+        if (!rq || ibv_modify_qp(rq, &ix, IBV_QP_STATE | IBV_QP_PORT)) return printf("setup3\n"), 1;
         int s2 = nvsnap_ibv_suspend(rep, sizeof(rep));
         if (!strcmp(how, "oneguid")) ((void (*)(int))dlsym(real_lib, "fake_one_guid"))(1);
+        else if (!strcmp(how, "down")) ((void (*)(int))dlsym(real_lib, "fake_port_state"))(IBV_PORT_DOWN);
         else ((void (*)(int))dlsym(real_lib, "fake_port_count"))(2);
         int (*opens)(void) = dlsym(real_lib, "fake_open_contexts"), (*pds_)(void) = dlsym(real_lib, "fake_live_pds");
         int o0 = opens(), p0 = pds_();
@@ -2870,7 +2984,7 @@ class Ibv(unittest.TestCase):
         out = self.probe("attempts", "leftover")
         self.assertNotEqual(out["first"], "0", self.probe_stdout)
         self.assertIn("first_reply: err queue pair ", self.probe_stdout)
-        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0"), self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0,0,0"), self.probe_stdout)
         self.assertEqual(out["restore"], "0", self.probe_stdout)
 
     def test_device_whose_node_guid_cannot_be_read_is_refused(self):
@@ -2886,13 +3000,83 @@ class Ibv(unittest.TestCase):
         # closes only fake1's side (nothing opened), never fake0.
         out = self.probe("attempts", "closefail")
         self.assertNotEqual(out["first"], "0", self.probe_stdout)
-        self.assertEqual((out["left"], out["fake_left"]), ("1,0,0,0,0", "1,0,0"), self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("1,0,0,0,0", "1,0,0,0,0"), self.probe_stdout)
         self.assertEqual(out["restore"], "0", self.probe_stdout)
+
+    def test_failed_attempt_leaves_every_object_it_did_not_create(self):
+        # The release could not close fake0 nor destroy its queue pair, so
+        # its queue, registration and domain stay too. The failed attempt
+        # (fake1 cannot open) leaves each of them, here and in the fake.
+        out = self.probe("attempts", "heldobjs")
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertIn("first_reply: err RDMA device fake1 is not here\n", self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("1,1,1,1,1", "1,1,1,1,1"), self.probe_stdout)
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+
+    def test_undo_that_cannot_destroy_or_close_refuses_every_later_load(self):
+        # CodeRabbit on #3935 (DSLEZ): an object the undo cannot destroy on
+        # a device the attempt did not open is leaked, and a retry would
+        # create it again beside it. Any failed destroy, deregistration or
+        # close in the undo makes every later load refuse.
+        # leakheld: fake0's queue and domain stay from the release, so each
+        # failure is the only one (no destroy of what uses it fails after).
+        for how in ["leakundo" + k for k in "qukmpc"] + ["leakheld" + k for k in "qum"]:
+            out = self.probe("attempts", how)
+            self.assertNotEqual(out["first"], "0", self.probe_stdout)
+            self.assertIn("first_reply: err queue pair ", self.probe_stdout)
+            self.assertNotEqual(out["retry"], "0", how + "\n" + self.probe_stdout)
+            self.assertIn("retry_reply: err an earlier restore attempt could not destroy or close all it created (see "
+                          "the log): this process's RDMA objects are not known, so no restore is tried again\n",
+                          self.probe_stdout)
+
+    def test_undo_that_destroys_everything_lets_the_retry_load(self):
+        out = self.probe("attempts", "leakundo0")
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertEqual(out["retry"], "0", self.probe_stdout)
+
+    def test_load_that_opens_nothing_checks_the_ports_it_creates_objects_on(self):
+        # The release could close neither device: the load opens nothing,
+        # and creates every object again on both. Port 1 is DOWN now.
+        out = self.probe("attempts", "allhelddown")
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("\nreply: err fake0 port 1: not ACTIVE\n", self.probe_stdout)
+
+    def test_load_that_opens_nothing_publishes_the_lid_its_devices_have_now(self):
+        out = self.probe("attempts", "allheldlid")
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertEqual((out["ports"], out["lid_stale"]), ("2", "0"), self.probe_stdout)
+
+    def test_position_never_reopens_a_device_another_rail_holds(self):
+        # CodeRabbit on #3935 (DSLES): the release could not close fake0,
+        # which stays held; fake1 is gone, and the list is nicZ, fake0 (PCI
+        # order): fake1's position is fake0's name now. No device has a
+        # node GUID. fake0 is never opened a second time for fake1.
+        out = self.probe("attempts", "dupheld", FAKE_NIC_ROOT=self.nic_root(extra=(("nicZ", "0a"),)))
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("\nreply: err RDMA devices fake0 and fake1 are both on fake0 now (one device name): two rails "
+                      "on one NIC\n", self.probe_stdout)
+        self.assertEqual(out["opens"], "0", self.probe_stdout)
+
+    def test_device_the_release_could_not_close_is_compared_by_the_guid_read_at_its_open(self):
+        # fake0 stays open (its close failed); fake1 reopens by name, and
+        # now reports fake0's node GUID: one NIC.
+        out = self.probe("attempts", "heldoneguid")
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("\nreply: err RDMA devices fake0 and fake1 are both on fake0 now (one node GUID): two rails on "
+                      "one NIC\n", self.probe_stdout)
+
+    def test_restore_reads_a_node_guid_only_for_a_device_it_opens(self):
+        # CodeRabbit on #3935 (DSLEO): each GUID is read when its device is
+        # opened, not by the duplicate check under the registry lock. The
+        # retry opens fake1 alone (fake0 stayed open).
+        out = self.probe("attempts", "closefail")
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertEqual(out["qdev"], "1", self.probe_stdout)
 
     def test_failed_open_by_position_leaves_no_device_open(self):
         out = self.probe("attempts", "lid", FAKE_NIC_ROOT=self.nic_root())
         self.assertNotEqual(out["first"], "0", self.probe_stdout)
-        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0"), self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0,0,0"), self.probe_stdout)
 
     def test_restore_reply_counts_the_substitutions_it_cannot_list(self):
         # The long-named NICs sit where fake0 and fake1 did (switch X, PCI
@@ -2935,7 +3119,7 @@ class Ibv(unittest.TestCase):
         # device at its position (PCI order), whatever its name now.
         out = self.probe("attempts", "rename", FAKE_NIC_ROOT=self.nic_root())
         self.assertNotEqual(out["first"], "0", self.probe_stdout)
-        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0"), self.probe_stdout)
+        self.assertEqual((out["left"], out["fake_left"]), ("0,0,0,0,0", "0,0,0,0,0"), self.probe_stdout)
         self.assertEqual(out["restore"], "0", self.probe_stdout)
         self.assertIn("\nreply: ok re-created 2 queue pair(s); fake0 on fake1, fake1 on nicC\n", self.probe_stdout)
 
@@ -3011,6 +3195,12 @@ class Ibv(unittest.TestCase):
         # opened earlier (here: their port count changed since).
         out = self.probe("posrollback", FAKE_NIC_ROOT=self.nic_root())
         self.assertEqual(out["restore1"], "0", self.probe_stdout)
+        self.assertEqual((out["suspend2"], out["restore2"], out["rebuilt"]), ("-1", "0", "0,0"), self.probe_stdout)
+
+    def test_rollback_load_checks_no_port_of_a_device_it_creates_nothing_on(self):
+        # The rollback load of a refused release creates nothing: a port
+        # DOWN by then is NCCL's to see, not a reason to fail the rollback.
+        out = self.probe("posrollback", "down", FAKE_NIC_ROOT=self.nic_root())
         self.assertEqual((out["suspend2"], out["restore2"], out["rebuilt"]), ("-1", "0", "0,0"), self.probe_stdout)
 
     def test_rollback_load_compares_no_devices_it_did_not_reopen(self):

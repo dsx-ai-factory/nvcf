@@ -575,9 +575,18 @@ atomic: an attempt that fails or refuses closes every device it opened and
 destroys every protection domain, registration, completion queue and queue
 pair it created before it replies (`undo_attempt`). A retry starts from
 what the `release` left and makes its own mapping, by name or by position,
-and runs every check below again. The rollback `load` of a release refused
-before it closed anything reopens nothing, and checks no device it did not
-reopen.
+and runs every check below again. If the undo cannot destroy, deregister,
+free or close one of them, the library no longer tracks that object: on a
+device the attempt did not open, nothing frees it, and a retry would create
+it again beside it. Such a failure is logged and poisons the process:
+every later `load` refuses ("an earlier restore attempt could not destroy
+or close all it created"), and the pod starts from the cache directory.
+This lasts for the life of the process, since no `release` can follow a
+`load` that did not succeed. A device the `release` could not close stays
+open; an attempt that creates objects on it again checks its ports and
+picks its GIDs again, as on a device it opened. The rollback `load` of a
+release refused before it closed anything creates nothing, and checks no
+device it did not reopen.
 A device opens by position only when every check below
 holds; otherwise the restore fails and the pod starts cold (`reopen_name`
 and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
@@ -618,9 +627,18 @@ and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
   the GIDs it uses are picked again. This holds by name and by position. A
   used port that fails the query fails the restore; ports no queue pair
   uses are not queried.
-- No two captured devices may end up on one device (one node GUID): their
-  rails would share a NIC. A device whose node GUID cannot be read (or is
-  0, as some virtual functions report) is not compared; it is not refused.
+- No two captured devices may end up on one device: their rails would
+  share a NIC. Two devices are one when they have one name, or one node
+  GUID. A position never opens a device that another captured device
+  still holds (one the `release` could not close), and an attempt that
+  opened a device compares every pair. Each node GUID is read once, when
+  its device is opened, so the comparison makes no driver call:
+  - a GUID that cannot be read (`ibv_query_device` fails) is unknown, and
+    the restore refuses;
+  - a GUID of 0 (as some virtual functions report) is known, and is
+    compared by name only.
+- A device name that does not fit the library's buffer (64 bytes) refuses;
+  it is never cut.
 
 Production shapes that now restore cold rather than on other NICs:
 

@@ -169,7 +169,8 @@ struct vctx {
     char cur[IBV_SYSFS_NAME_MAX];   /* the device real is (or was last) open on */
     char cap[IBV_SYSFS_NAME_MAX];   /* cur at the last release (see cap_devs) */
     int cap_nports;                 /* its port count at the last release, -1 unknown */
-    __be64 guid;                    /* real's node GUID, read once by the restore attempt's duplicate check */
+    __be64 guid;                    /* real's node GUID, read once when real was opened (read_guid) */
+    int guid_err;                   /* 0, or the error of that read: the GUID is not known */
     struct ibv_context *real;
     unsigned gen;                   /* changes whenever real does */
     int wake;                       /* eventfd: wakes the async event wait */
@@ -245,8 +246,10 @@ static void drop(void **arr, int *n, void *x)
  * stays in (inflight) until its shadow is up to date, so a suspend that
  * has waited for inflight to reach 0 sees every object there is.
  * translated: the real keys and queue pair numbers differ from NCCL's.
- * released: the real objects are gone until a restore brings them back. */
-static int suspended, translated, inflight, released;
+ * released: the real objects are gone until a restore brings them back.
+ * poisoned: a failed restore attempt could not destroy or close all it
+ * created (undo_attempt); for good (see nvsnap_ibv_restore). */
+static int suspended, translated, inflight, released, poisoned;
 enum { G_HELD = 1, G_DOOM = 2 };
 static pthread_mutex_t gmu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gcv = PTHREAD_COND_INITIALIZER;
@@ -386,6 +389,18 @@ static int w_post_recv(struct ibv_qp *qp, struct ibv_recv_wr *wr, struct ibv_rec
 static int w_post_srq_recv(struct ibv_srq *s, struct ibv_recv_wr *wr, struct ibv_recv_wr **bad)
 { (void)s; (void)wr; *bad = wr; return EOPNOTSUPP; }
 
+/* The node GUID of the device c->real holds, read once when it is opened
+ * (by NCCL here, or by a restore attempt), so that the restore's duplicate
+ * check makes no driver call. A read that fails, or a library without
+ * ibv_query_device, leaves it unknown (guid_err), and that check refuses. */
+static void read_guid(struct vctx *c)
+{
+    struct ibv_device_attr da;
+    int e = R.query_device ? R.query_device(c->real, &da) : ENOSYS;
+    c->guid = e ? 0 : da.node_guid;
+    c->guid_err = e;
+}
+
 EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
 {
     if (!real_ok()) { errno = ENOSYS; return NULL; }
@@ -407,6 +422,7 @@ EXPORT struct ibv_context *ibv_open_device(struct ibv_device *dev)
     c->real = r;
     c->dev = *dev;
     snprintf(c->cur, sizeof(c->cur), "%s", dev->name);
+    read_guid(c);
     c->v.device = &c->dev;
     c->v.cmd_fd = -1;
     c->v.async_fd = -1;
@@ -1881,17 +1897,6 @@ static int ports_check(struct vctx *c, int by_pos, char *reply, size_t n)
     return 0;
 }
 
-/* The node GUID of the device context x holds, into *g. -1 (errno set)
- * when it cannot be read. */
-static int held_guid(struct ibv_context *x, __be64 *g)
-{
-    struct ibv_device_attr da;
-    int e = R.query_device(x, &da);
-    if (e) return errno = e, -1;
-    *g = da.node_guid;
-    return 0;
-}
-
 /* After the restore the same GID index may hold another kind of address,
  * or the same address with another RoCE version: use the index on the new
  * port that holds the same kind (IPv4, link-local, or other IPv6 / IB) with
@@ -1931,45 +1936,102 @@ static const char *gid_type_name(int t)
     return t == IBV_GID_TYPE_IB ? "IB" : t == IBV_GID_TYPE_ROCE_V1 ? "RoCE v1" : t == IBV_GID_TYPE_ROCE_V2 ? "RoCE v2" : "unknown";
 }
 
+/* What a restore attempt publishes for the device c holds comes from this
+ * attempt: its used ports (ports_check, before the GIDs: an old LID must
+ * never be published as the new one), then each GID a queue pair uses,
+ * picked again. NCCL reads many GID entries to choose one (some empty);
+ * only the ones a queue pair uses must exist again, and only those are
+ * looked for (map and connect read no other). 0 when it passes. */
+static int ctx_check(struct vctx *c, int by_pos, char *reply, size_t n)
+{
+    if (ports_check(c, by_pos, reply, n)) return -1;
+    for (int k = 0; k < c->n_gids; k++)
+        if (gid_used(c, &c->gids[k]) && pick_gid(c, &c->gids[k])) {
+            struct vgid *g = &c->gids[k];
+            if (g->type < 0)
+                snprintf(reply, n, "err %s port %d: GID index %d: the provider did not report its type (IB, RoCE v1 or v2) "
+                         "when NCCL read it (ibv_query_gid_ex, sysfs gid_attrs/types); cannot match it",
+                         c->cur, g->port, g->index);
+            else
+                snprintf(reply, n, "err %s port %d: no GID of the address family and type (%s) index %d had",
+                         c->cur, g->port, gid_type_name(g->type), g->index);
+            return -1;
+        }
+    return 0;
+}
+
+/* Two captured devices are never one device now: their rails would share
+ * a NIC. x and y (both holding a device, both captured, from two
+ * devices) are on one when they hold one name, or one node GUID that is
+ * not 0. */
+static int same_nic(const struct vctx *x, const struct vctx *y)
+{
+    return !strcmp(x->cur, y->cur) || (x->guid && x->guid == y->guid);
+}
+
+/* The context other than c, captured from another device, that holds the
+ * device named name now; NULL if none. */
+static struct vctx *name_holder(const struct vctx *c, const char *name)
+{
+    for (int i = 0; i < n_ctxs; i++) {
+        struct vctx *y = ctxs[i];
+        if (y != c && y->real && y->cap[0] && strcmp(y->cap, c->cap) && !strcmp(y->cur, name)) return y;
+    }
+    return NULL;
+}
+
+/* Does a restore attempt create an object (mine, as in undo_attempt) on
+ * c? */
+static int recreates_on(const unsigned char *mine, const struct vctx *c)
+{
+    const unsigned char *mp = mine + n_ctxs, *mm = mp + n_pds, *mq = mm + n_mrs, *mk = mq + n_cqs;
+    for (int i = 0; i < n_pds; i++) if (mp[i] && pds[i]->c == c) return 1;
+    for (int i = 0; i < n_mrs; i++) if (mm[i] && mrs[i]->pd->c == c) return 1;
+    for (int i = 0; i < n_cqs; i++) if (mq[i] && cqs[i]->c == c) return 1;
+    for (int i = 0; i < n_qps; i++) if (mk[i] && qps[i]->pd->c == c) return 1;
+    return 0;
+}
+
 /* Undo a restore attempt that failed or refused: destroy every object it
  * created (mine: one flag per context, then PD, MR, CQ and queue pair, in
  * that order) and close every device it opened, so that the next attempt
- * starts from what the release left. A destroy that fails is forgotten all the
- * same: on a device this attempt opened, the close takes it (the kernel
- * destroys what is left of a closed device); on one it did not, the object
- * is leaked rather than kept, as a retry must create it again with the
- * rest. The keys and queue pair numbers mapped are cleared. */
+ * starts from what the release left. A destroy or close that fails leaves
+ * an object this library no longer tracks: on a device the attempt did not
+ * open, nothing ever takes it (a leak a retry would add to), and a device
+ * whose close failed stays open. Either poisons the process (poisoned):
+ * every later "load" refuses, and the pod starts from the cache directory.
+ * The handle is forgotten all the same. The keys and queue pair numbers
+ * mapped are left: the next attempt maps them again before any is read. */
 static void undo_attempt(const unsigned char *mine)
 {
     const unsigned char *mc = mine, *mp = mc + n_ctxs, *mm = mp + n_pds, *mq = mm + n_mrs, *mk = mq + n_cqs;
     for (int i = n_qps - 1; i >= 0; i--)
         if (mk[i] && qps[i]->real) {
-            if (R.destroy_qp(qps[i]->real)) logf_("undo: queue pair %u could not be destroyed", qps[i]->v.qp_num);
+            if (R.destroy_qp(qps[i]->real)) poisoned = 1, logf_("undo: queue pair %u could not be destroyed", qps[i]->v.qp_num);
             qps[i]->real = NULL;
         }
     for (int i = n_cqs - 1; i >= 0; i--)
         if (mq[i] && cqs[i]->real) {
-            if (R.destroy_cq(cqs[i]->real)) logf_("undo: a completion queue could not be destroyed");
+            if (R.destroy_cq(cqs[i]->real)) poisoned = 1, logf_("undo: a completion queue could not be destroyed");
             cqs[i]->real = NULL;
         }
     for (int i = n_mrs - 1; i >= 0; i--)
         if (mm[i] && mrs[i]->real) {
-            if (R.dereg_mr(mrs[i]->real)) logf_("undo: %p+%zu could not be deregistered", mrs[i]->v.addr, mrs[i]->v.length);
+            if (R.dereg_mr(mrs[i]->real))
+                poisoned = 1, logf_("undo: %p+%zu could not be deregistered", mrs[i]->v.addr, mrs[i]->v.length);
             mrs[i]->real = NULL;
         }
     for (int i = n_pds - 1; i >= 0; i--)
         if (mp[i] && pds[i]->real) {
-            if (R.dealloc_pd(pds[i]->real)) logf_("undo: a protection domain could not be freed");
+            if (R.dealloc_pd(pds[i]->real)) poisoned = 1, logf_("undo: a protection domain could not be freed");
             pds[i]->real = NULL;
         }
-    for (int i = 0; i < n_ctxs; i++) {
-        map_clear(&ctxs[i]->lkeys), map_clear(&ctxs[i]->qpn_v), map_clear(&ctxs[i]->qpn_slot);
+    for (int i = 0; i < n_ctxs; i++)
         if (mc[i] && ctxs[i]->real) {
-            if (R.close_device(ctxs[i]->real)) logf_("undo: RDMA device %s could not be closed", ctxs[i]->cur);
+            if (R.close_device(ctxs[i]->real)) poisoned = 1, logf_("undo: RDMA device %s could not be closed", ctxs[i]->cur);
             ctxs[i]->real = NULL;
             __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
         }
-    }
 }
 
 /* Create every object again (gpushare "load", after GPU memory is back):
@@ -1982,6 +2044,15 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
 {
     topo_syms();  /* before omu: a lookup takes the loader lock */
     pthread_mutex_lock(&omu);
+    /* An earlier attempt left objects it could not destroy (undo_attempt).
+     * No release can follow (the objects stay released until a load
+     * succeeds), so this holds for the process's life. */
+    if (poisoned) {
+        snprintf(reply, n, "err an earlier restore attempt could not destroy or close all it created (see the log): "
+                 "this process's RDMA objects are not known, so no restore is tried again");
+        pthread_mutex_unlock(&omu);
+        return -1;
+    }
     int nd = 0, bad = 0, by_pos = 0, n_now = 0, opened = 0, moved = 0, omitted = 0, basis = ORDER_NONE, gpus = -1;
     char moves[256] = "";
     static struct devname now[NVSNAP_IBV_MAX_DEVS];
@@ -2019,49 +2090,59 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         struct vctx *c = ctxs[i];
         if (c->real) continue;
         const char *name = reopen_name(c, now, n_now, by_pos, basis, gpus, reply, n);
-        struct ibv_device *d = name && l ? find_dev(l, nd, name) : NULL;
-        if (!d || !(c->real = R.open_device(d))) {
-            if (name) snprintf(reply, n, "err RDMA device %s is not here", name);
+        if (!name) {
             bad = 1;
             break;
         }
-        snprintf(c->cur, sizeof(c->cur), "%s", name);
+        /* The name is copied whole or refused, never cut. */
+        size_t len = strnlen(name, sizeof(c->cur));
+        if (len == sizeof(c->cur)) {
+            snprintf(reply, n, "err RDMA device %.*s...: its name is longer than %zu bytes", 32, name, sizeof(c->cur) - 1);
+            bad = 1;
+            break;
+        }
+        /* Never a device another rail holds: a context the release could
+         * not close keeps its device (not reopened, so its name is still
+         * here), and a position can resolve to it. */
+        struct vctx *h = name_holder(c, name);
+        if (h) {
+            snprintf(reply, n, "err RDMA devices %s and %s are both on %s now (one device name): two rails on one NIC",
+                     h->cap, c->cap, name);
+            bad = 1;
+            break;
+        }
+        struct ibv_device *d = l ? find_dev(l, nd, name) : NULL;
+        if (!d || !(c->real = R.open_device(d))) {
+            snprintf(reply, n, "err RDMA device %s is not here", name);
+            bad = 1;
+            break;
+        }
+        memcpy(c->cur, name, len);
+        c->cur[len] = 0;
+        read_guid(c);
         if (strcmp(name, c->cap))
             logf_("RDMA device %s is not here: %s, at the same position among this process's devices, in its place", c->cap, name);
         __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
         opened++;
-        /* Ports, before the GIDs: its old LID must never be published as
-         * its new one (ports_check). */
-        if (ports_check(c, by_pos, reply, n)) bad = 1;
-        /* NCCL reads many GID entries to choose one (some empty); only the
-         * ones a queue pair uses must exist again, and only those are
-         * looked for (map and connect read no other). */
-        for (int k = 0; k < c->n_gids && !bad; k++)
-            if (gid_used(c, &c->gids[k]) && pick_gid(c, &c->gids[k])) {
-                struct vgid *g = &c->gids[k];
-                if (g->type < 0)
-                    snprintf(reply, n, "err %s port %d: GID index %d: the provider did not report its type (IB, RoCE v1 or v2) "
-                             "when NCCL read it (ibv_query_gid_ex, sysfs gid_attrs/types); cannot match it",
-                             c->cur, g->port, g->index);
-                else
-                    snprintf(reply, n, "err %s port %d: no GID of the address family and type (%s) index %d had",
-                             c->cur, g->port, gid_type_name(g->type), g->index);
-                bad = 1;
-            }
+        if (ctx_check(c, by_pos, reply, n)) bad = 1;
     }
-    /* Two captured devices are never one device now: their rails would
-     * share a NIC. By the device each context holds (node GUID), not its
-     * name; checked when this attempt opened one (a rollback "load" that
-     * reopened nothing checks nothing). Each device's GUID is read once, so
-     * every comparison uses one answer; one that cannot be read refuses
-     * (the pod starts cold). A GUID of 0 (as some virtual functions report)
-     * is not compared: this attempt opened it by name or by its position,
-     * checked above. */
+    /* A device the attempt did not open (the release could not close it)
+     * that gets objects again is checked as one it opened: what is
+     * published for it comes from this attempt. One that gets nothing (a
+     * rollback "load" after a refused release) is not. */
+    for (int i = 0; i < n_ctxs && !bad; i++)
+        if (!mine[i] && ctxs[i]->real && recreates_on(mine, ctxs[i]) && ctx_check(ctxs[i], 0, reply, n)) bad = 1;
+    /* Two captured devices are never one device now (same_nic): checked
+     * when this attempt opened one (a rollback "load" that reopened nothing
+     * checks nothing). Each GUID was read when its device was opened
+     * (read_guid), so the check makes no driver call; one that could not be
+     * read refuses (the pod starts cold). A GUID of 0 (as some virtual
+     * functions report) is known, and is compared by name only. */
     for (int i = 0; i < n_ctxs && !bad && opened; i++) {
         struct vctx *c = ctxs[i];
-        if (c->real && c->cap[0] && held_guid(c->real, &c->guid)) {
+        if (c->real && c->cap[0] && c->guid_err) {
             snprintf(reply, n, "err RDMA device %s on %s: its node GUID cannot be read (ibv_query_device: %s): cannot "
-                     "check that no other device NCCL used is on it", c->cap, c->cur, strerror(errno));
+                     "check that no other device NCCL used is on it", c->cap, c->cur, strerror(c->guid_err));
             bad = 1;
         }
     }
@@ -2069,10 +2150,9 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         for (int j = i + 1; j < n_ctxs && !bad; j++) {
             struct vctx *x = ctxs[i], *y = ctxs[j];
             if (!x->real || !y->real || !x->cap[0] || !y->cap[0] || !strcmp(x->cap, y->cap)) continue;
-            __be64 gx = x->guid;
-            if (gx && gx == y->guid) {
-                snprintf(reply, n, "err RDMA devices %s and %s are both on %s now (one node GUID): two rails on one NIC",
-                         x->cap, y->cap, x->cur);
+            if (same_nic(x, y)) {
+                snprintf(reply, n, "err RDMA devices %s and %s are both on %s now (%s): two rails on one NIC", x->cap,
+                         y->cap, x->cur, strcmp(x->cur, y->cur) ? "one node GUID" : "one device name");
                 bad = 1;
             }
         }
@@ -2141,7 +2221,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 }
             }
             if (bad) {
-                R.destroy_qp(q->real);
+                if (R.destroy_qp(q->real)) poisoned = 1, logf_("undo: queue pair %u could not be destroyed", q->v.qp_num);
                 q->real = NULL;
                 break;
             }
