@@ -168,6 +168,14 @@ global:
 observability:
   profile: compute
 
+# Security toggles shared with the self-managed control-plane stack. Set the same value in both stacks.
+security:
+  # Delegated worker tokens: NVCA gives each MiniService utils pod its own projected ServiceAccount token and registers
+  # it with ICMS (NVCA feature flag DelegatedWorkerTokens). Enable only together with the control-plane value of the
+  # same name, which turns on token acceptance in the NVCF and NVCT APIs.
+  delegatedWorkerTokens:
+    enabled: false
+
 # =============================================================================
 # Optional Add-on Operators
 # =============================================================================

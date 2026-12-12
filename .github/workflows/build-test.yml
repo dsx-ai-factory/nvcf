@@ -165,7 +165,7 @@ jobs:
           make -C deploy/helm/nvca-operator test-byoo-fluent-bit-image
           make -C deploy/helm/nvca-operator test-self-managed-nvca-image-reference
           make -C deploy/helm/nvca-operator test-render-values
-          make -C deploy/stacks/nvcf-compute-plane test-nvca-default-ownership test-collector-images test-nvca-callback-ca
+          make -C deploy/stacks/nvcf-compute-plane test-nvca-default-ownership test-delegated-worker-tokens test-collector-images test-nvca-callback-ca
 
       - name: Test invocation-service chart rendering
         run: |
