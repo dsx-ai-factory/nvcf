@@ -758,7 +758,10 @@ rollback.
   clears the record, and so does a process that is gone, exited but not
   yet reaped (a zombie maps nothing), or whose pid now names another
   process (its start time in `/proc/<pid>/stat` differs from the one
-  recorded). Looking an import's exporter up works the same way in
+  recorded). A restore changes every start time, so a `load` after one
+  (this process's own start time changed, or cannot be read) makes every
+  recorded one unknown: asked, never cleared unasked. An in-place
+  rollback's `load` keeps them. Looking an import's exporter up works the same way in
   reverse: a process on this node that answers `whose` or `whosefab` with
   `err busy`, or that is alive (not gone, not a zombie) and gives no
   reply, may be the exporter, so the import is not taken for another
@@ -783,7 +786,8 @@ rollback.
     mapping after the exporter frees the memory, and never touches it
     again; CUDA leaves such a range undefined. It does not refuse when
     both are proven: the exporter freed the allocation through
-    `cuMemFree` (it records the id, `ipc_freed`, and answers `live` with
+    `cuMemFree` (it records the id, `ipc_freed`, only once the driver
+    unmapped and released the allocation; then it answers `live` with
     `err freed ipc`, and asks `maps <pid> <id> ipc`), and every mapping
     of the import is a CUDA IPC open (the importer answers `ipc`, not
     `yes`). Anything else refuses as above: a cuMem mapping of the
@@ -797,7 +801,11 @@ rollback.
     ends in a cold start. The app's later `cuIpcCloseMemHandle` unmaps
     only that range; the dead allocation stays for other ranges until
     `release` (which unmaps and releases it, so no checkpoint holds it)
-    or exit. `load` replaces only memory that a
+    or exit. Both unmap a range granule by granule, all or nothing: a
+    granule that will not unmap maps back those already unmapped, and the
+    `release` (or close) fails with the range whole; one that cannot be
+    mapped back leaves the range down, and its `remap` fails (cold
+    start). `load` replaces only memory that a
   completed `release` left to the checkpoint (`ckpt` in `struct lmap`).
   After a `release` that refused or failed, the tool's rollback `load`
   re-creates only what that `release` saved and freed. When exporting

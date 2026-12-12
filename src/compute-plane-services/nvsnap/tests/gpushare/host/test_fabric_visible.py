@@ -197,16 +197,37 @@ CUresult cuMemGetAccess(unsigned long long *f, const CUmemLocation *l, CUdevicep
          ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE : CU_MEM_ACCESS_FLAGS_PROT_NONE;
     return 0;
 }
-/* Every mapping: stub_h_at(va) is the handle mapped at exactly va (0:
- * none), for mappings made one granule at a time. */
+/* Every mapping: stub_h_at(va, s) is the handle mapped at exactly
+ * [va, va + s) (0: none), for mappings made one granule at a time; an
+ * unmap must name a mapping's exact range, as the driver requires. */
 static CUdeviceptr stub_mlog_va[1024];
+static size_t stub_mlog_s[1024];
 static CUmemGenericAllocationHandle stub_mlog_h[1024];
 static int stub_nmlog;
-CUmemGenericAllocationHandle stub_h_at(CUdeviceptr va)
+CUmemGenericAllocationHandle stub_h_at(CUdeviceptr va, size_t s)
 {
     for (int i = stub_nmlog - 1; i >= 0; i--)
-        if (stub_mlog_va[i] == va) return stub_mlog_h[i];
+        if (stub_mlog_va[i] == va && stub_mlog_s[i] == s) return stub_mlog_h[i];
     return 0;
+}
+/* cuMemSetAccess calls, newest last: stub_rw_at(va, s) is 1 when GPU 0
+ * was given read-write access to exactly [va, va + s) since it was
+ * mapped there. */
+static CUdeviceptr stub_alog_va[1024];
+static size_t stub_alog_s[1024];
+static int stub_alog_rw[1024], stub_nalog;
+int stub_rw_at(CUdeviceptr va, size_t s)
+{
+    for (int i = stub_nalog - 1; i >= 0; i--)
+        if (stub_alog_va[i] == va && stub_alog_s[i] == s) return stub_alog_rw[i];
+    return 0;
+}
+/* The first byte read through [va, va + s): -1 when nothing is mapped
+ * there or GPU 0 has no access. */
+int stub_read(CUdeviceptr va, size_t s)
+{
+    CUmemGenericAllocationHandle h = stub_h_at(va, s);
+    return h >= 1 && h <= NH && stub_rw_at(va, s) ? stub_mem[h][0] : -1;
 }
 /* STUB_GRAN: the allocation granularity (default 2 MiB). */
 CUresult cuMemGetAllocationGranularity(size_t *g, const CUmemAllocationProp *p, CUmemAllocationGranularity_flags o)
@@ -218,19 +239,29 @@ CUresult cuMemGetAllocationGranularity(size_t *g, const CUmemAllocationProp *p, 
 CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
 {
     (void)s; (void)o; (void)f;
-    if (stub_nmlog < 1024) stub_mlog_va[stub_nmlog] = va, stub_mlog_h[stub_nmlog++] = h;
+    if (stub_nmlog < 1024) stub_mlog_va[stub_nmlog] = va, stub_mlog_s[stub_nmlog] = s, stub_mlog_h[stub_nmlog++] = h;
     if (h >= 200 && h <= 200 + NH && stub_nimp < 64) stub_imp_va[stub_nimp] = va, stub_imp_k[stub_nimp++] = h - 200;
     if (h >= 1 && h <= NH && !stub_va[h]) stub_va[h] = va;
     else if (h >= 1 && h <= NH && stub_va[h] != va && !stub_va2[h]) stub_va2[h] = va;
     return 0;
 }
+/* STUB_UNMAP_FAIL_ONCE: the first unmap at that address (hex) fails. */
+static int stub_unmap_failed;
 CUresult cuMemUnmap(CUdeviceptr va, size_t s)
 {
-    (void)s;
+    const char *bad = getenv("STUB_UNMAP_FAIL_ONCE");
+    if (bad && !stub_unmap_failed && strtoull(bad, NULL, 16) == va) {
+        stub_unmap_failed = 1;
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    for (int i = 0; i < stub_nmlog; i++)  /* a logged mapping there: only its exact range */
+        if (stub_mlog_va[i] == va && stub_mlog_s[i] != s) return CUDA_ERROR_INVALID_VALUE;
     for (int i = 0; i < stub_nimp; i++)
         if (stub_imp_va[i] == va) stub_imp_va[i] = 0;
     for (int i = 0; i < stub_nmlog; i++)
         if (stub_mlog_va[i] == va) stub_mlog_va[i] = 0;
+    for (int i = 0; i < stub_nalog; i++)
+        if (stub_alog_va[i] == va) stub_alog_va[i] = 0;
     for (int i = 1; i <= NH; i++) {
         if (stub_va[i] == va) stub_va[i] = 0;
         if (stub_va2[i] == va) stub_va2[i] = 0;
@@ -246,7 +277,11 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle h)
 }
 CUresult cuMemSetAccess(CUdeviceptr va, size_t s, const CUmemAccessDesc *d, size_t n)
 {
-    (void)va; (void)s; (void)d; (void)n;
+    int rw = 0;
+    for (size_t i = 0; i < n; i++)
+        rw |= d[i].location.type == CU_MEM_LOCATION_TYPE_DEVICE && d[i].location.id == 0 &&
+              d[i].flags == CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (stub_nalog < 1024) stub_alog_va[stub_nalog] = va, stub_alog_s[stub_nalog] = s, stub_alog_rw[stub_nalog++] = rw;
     return 0;
 }
 CUresult cuMemAddressReserve(CUdeviceptr *va, size_t s, size_t a, CUdeviceptr f, unsigned long long g)
@@ -289,7 +324,8 @@ PROBE = r"""
 
 extern unsigned char *stub_mem[];
 int stub_imp_read(CUdeviceptr va);
-CUmemGenericAllocationHandle stub_h_at(CUdeviceptr va);
+CUmemGenericAllocationHandle stub_h_at(CUdeviceptr va, size_t s);
+int stub_read(CUdeviceptr va, size_t s);
 extern int stub_creates, stub_unmaps, stub_releases, stub_retains;
 extern unsigned stub_last_types;
 
@@ -337,7 +373,8 @@ static void late(const char *what, CUmemGenericAllocationHandle h)
 
 static CUdeviceptr free_va;
 static int free_done;
-static void *freer(void *a) { (void)a; w_free(free_va); __atomic_store_n(&free_done, 1, __ATOMIC_SEQ_CST); return NULL; }
+static int free_r = -1;
+static void *freer(void *a) { (void)a; free_r = w_free(free_va); __atomic_store_n(&free_done, 1, __ATOMIC_SEQ_CST); return NULL; }
 static void quiesce(void)
 {
     char rep[512];
@@ -1176,10 +1213,10 @@ int main(int argc, char **argv)
                 size_t g = getenv("STUB_GRAN") ? strtoull(getenv("STUB_GRAN"), NULL, 0) : SZ;
                 int mapped5 = 0, dead5 = 0, mapped6 = 0, dead6 = 0;
                 /* The dead allocation: one this process created, at remap. */
-                CUmemGenericAllocationHandle dh = stub_h_at(0x50000000);
+                CUmemGenericAllocationHandle dh = stub_h_at(0x50000000, g);
                 if (dh < (CUmemGenericAllocationHandle)c0 + 1 || dh > 16) dh = 0;
                 for (size_t o = 0; o < SZ; o += g) {
-                    CUmemGenericAllocationHandle a = stub_h_at(0x50000000 + o), b6 = stub_h_at(0x60000000 + o);
+                    CUmemGenericAllocationHandle a = stub_h_at(0x50000000 + o, g), b6 = stub_h_at(0x60000000 + o, g);
                     mapped5 += a != 0, dead5 += a && a == dh;
                     mapped6 += b6 != 0, dead6 += b6 && b6 == dh;
                 }
@@ -1188,9 +1225,11 @@ int main(int argc, char **argv)
                 snprintf(t, sizeof(t), " remap=%s granules=%d mapped5=%d dead5=%d mapped6=%d dead6=%d maps_down=%d "
                          "dead_created=%d", rep, (int)(SZ / g), mapped5, dead5, mapped6, dead6, down5, stub_creates - c0);
                 strcat(out, t);
-                if (dh) {  /* the dead page reads what it holds */
+                if (dh) {  /* each granule reads the dead allocation, with GPU 0's access */
                     stub_mem[dh][0] = 0x3c;
-                    snprintf(t, sizeof(t), " dead_reads=%d", stub_mem[stub_h_at(0x50000000)][0] == 0x3c);
+                    int reads = 0;
+                    for (size_t o = 0; o < SZ; o += g) reads += stub_read(0x50000000 + o, g) == 0x3c;
+                    snprintf(t, sizeof(t), " dead_reads=%d", reads);
                     strcat(out, t);
                 }
                 if (!strcmp(maps_kind, "ipc") && dh) {
@@ -1199,13 +1238,13 @@ int main(int argc, char **argv)
                      * "remap" creates it again. */
                     int rel0 = stub_releases, c1 = stub_creates, left = 0;
                     do_release(rep, sizeof(rep), NULL);
-                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o) != 0;
+                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
                     snprintf(t, sizeof(t), " release2_ok=%d left_after_release2=%d released2=%d", !strncmp(rep, "ok", 2),
                              left, stub_releases - rel0);
                     strcat(out, t);
                     do_remap(rep, sizeof(rep), NULL);
                     left = 0;
-                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o) != 0;
+                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
                     snprintf(t, sizeof(t), " remap2_ok=%d mapped_after_remap2=%d created2=%d", !strncmp(rep, "ok", 2),
                              left, stub_creates - c1);
                     strcat(out, t);
@@ -1216,8 +1255,8 @@ int main(int argc, char **argv)
                     CUresult cr = w_ipc_close(0x50000000);
                     int left5 = 0, kept6 = 0;
                     for (size_t o = 0; o < SZ; o += g) {
-                        left5 += stub_h_at(0x50000000 + o) != 0;
-                        kept6 += stub_h_at(0x60000000 + o) == dh;
+                        left5 += stub_h_at(0x50000000 + o, g) != 0;
+                        kept6 += stub_h_at(0x60000000 + o, g) == dh;
                     }
                     snprintf(t, sizeof(t), " close=%d left5=%d kept6=%d dead_released=%d n_maps=%d", (int)cr, left5,
                              kept6, stub_releases - rel0, n_maps);
@@ -1308,9 +1347,9 @@ int main(int argc, char **argv)
         if (pipe(up)) return 3;
         pid_t sl = fork();
         if (sl < 0) return 3;
-        if (!sl) { execlp("sleep", "sleep", "30", (char *)NULL); _exit(1); }
+        if (!sl) { close(up[0]); close(up[1]); execlp("sleep", "sleep", "30", (char *)NULL); _exit(1); }
         pid_t k = fork();
-        if (k < 0) return 3;
+        if (k < 0) { kill(sl, SIGKILL); waitpid(sl, NULL, 0); return 3; }
         if (!k) {
             close(up[0]);
             struct sockaddr_un a;
@@ -1318,11 +1357,17 @@ int main(int argc, char **argv)
             int l = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
             if (l < 0 || bind(l, (struct sockaddr *)&a, len) || listen(l, 16)) _exit(1);
             if (write(up[1], "1", 1) != 1) _exit(1);
-            for (;;) { int s = accept(l, NULL, NULL); if (s >= 0) { char buf[256]; int fd; msg_recv(s, buf, sizeof(buf), &fd); msg_send(s, "err not ours", -1); close(s); } }
+            for (;;) { int s = accept(l, NULL, NULL); if (s >= 0) { char buf[256]; int fd; msg_recv(s, buf, sizeof(buf), &fd); msg_send(s, "err busy", -1); close(s); } }
         }
+        /* "err busy" (CodeRabbit): read, it would make the import unsure
+         * and refuse; the peer check must keep it from being read. */
         close(up[1]);
         char b;
-        if (read(up[0], &b, 1) != 1) return 4;
+        if (read(up[0], &b, 1) != 1) {
+            kill(k, SIGKILL); waitpid(k, NULL, 0);
+            kill(sl, SIGKILL); waitpid(sl, NULL, 0);
+            return 4;
+        }
         CUmemFabricHandle fh;
         memset(&fh, 0x7e, sizeof(fh));
         CUmemGenericAllocationHandle ih = 0;
@@ -1406,6 +1451,7 @@ int main(int argc, char **argv)
         if (read(up[0], &b, 1) != 1) return 4;
         pthread_mutex_lock(&mu);
         if (n_xpeers) xpeers[0].start += 4242;  /* what /proc reports after a restore */
+        self_start += 4242;  /* this process's own start time, before the restore */
         pthread_mutex_unlock(&mu);
         do_load(rep, sizeof(rep), NULL);
         printf("resolved=%c recorded=%d start_after_load=%llu\n", b, n_xpeers, n_xpeers ? xpeers[0].start : 1ULL);
@@ -1415,19 +1461,61 @@ int main(int argc, char **argv)
         kill(k, SIGKILL); waitpid(k, NULL, 0);
         return 0;
     }
+    if (!strcmp(c, "rollback_load")) {
+        /* CodeRabbit: an in-place rollback "load" (no restore: this
+         * process's start time is unchanged) keeps the recorded start
+         * times, so a recorded importer whose pid a live, unrelated
+         * process has taken since is still cleared unasked. */
+        start_ctl();
+        int up[2];
+        if (pipe(up)) return 3;
+        pid_t sl = fork();
+        if (sl < 0) return 3;
+        if (!sl) { close(up[0]); if (write(up[1], "1", 1) != 1) _exit(1); pause(); _exit(0); }
+        close(up[1]);
+        char b, st = 0, rep[512];
+        unsigned long long real = 0;
+        if (read(up[0], &b, 1) != 1 || proc_start(sl, &st, &real) != 0 || !real) {
+            kill(sl, SIGKILL); waitpid(sl, NULL, 0);
+            return 4;
+        }
+        pthread_mutex_lock(&mu);
+        PUSH(xpeers, ((struct xpeer){ 1, sl, 1, real + 1 }));
+        pthread_mutex_unlock(&mu);
+        do_load(rep, sizeof(rep), NULL);
+        printf("start_kept=%d\n", n_xpeers && xpeers[0].start == real + 1);
+        quiesce();
+        gate_open();
+        printf("xpeers_left=%d alive=%d\n", n_xpeers, kill(sl, 0) == 0);
+        kill(sl, SIGKILL); waitpid(sl, NULL, 0);
+        return 0;
+    }
     if (!strcmp(c, "recycled_pid")) {
         /* A recorded importer's pid now names another process (another
          * start time): it maps nothing of ours, and is not asked. */
+        int up[2];
+        if (pipe(up)) return 3;
         pid_t sl = fork();
         if (sl < 0) return 3;
-        if (!sl) { execlp("sleep", "sleep", "30", (char *)NULL); _exit(1); }
-        usleep(100000);
+        if (!sl) {  /* alive through quiesce (CodeRabbit): it says so, then waits */
+            close(up[0]);
+            if (write(up[1], "1", 1) != 1) _exit(1);
+            pause();
+            _exit(0);
+        }
+        close(up[1]);
+        char b, st = 0;
+        unsigned long long real = 0;
+        if (read(up[0], &b, 1) != 1 || proc_start(sl, &st, &real) != 0 || !real) {
+            kill(sl, SIGKILL); waitpid(sl, NULL, 0);
+            return 4;
+        }
         pthread_mutex_lock(&mu);
-        PUSH(xpeers, ((struct xpeer){ 1, sl, 1, 12345 }));  /* recorded for a process that started at 12345 */
+        PUSH(xpeers, ((struct xpeer){ 1, sl, 1, real + 1 }));  /* recorded for an earlier process with this pid */
         pthread_mutex_unlock(&mu);
         quiesce();
         gate_open();
-        printf("xpeers_left=%d\n", n_xpeers);
+        printf("xpeers_left=%d alive=%d state=%c\n", n_xpeers, kill(sl, 0) == 0, st);
         kill(sl, SIGKILL); waitpid(sl, NULL, 0);
         return 0;
     }
@@ -1509,14 +1597,23 @@ int main(int argc, char **argv)
         pthread_t t;
         free_va = 0x10000000;
         pthread_create(&t, NULL, freer, NULL);
-        usleep(300000);
-        int during = __atomic_load_n(&free_done, __ATOMIC_SEQ_CST);
+        /* Seen waiting in the memory gate, or returned (CodeRabbit): a
+         * slow thread is never taken for a gate. */
+        int during = 0, waited = 0;
+        for (int i = 0; i < 10000 && !during && !waited; i++) {
+            usleep(1000);
+            during = __atomic_load_n(&free_done, __ATOMIC_SEQ_CST);
+            pthread_mutex_lock(&gate_mu);
+            waited = mgate.waiting > 0;
+            pthread_mutex_unlock(&gate_mu);
+        }
         pthread_mutex_lock(&mu);
         int kept = n_xregs;
         pthread_mutex_unlock(&mu);
         gate_open();
         pthread_join(t, NULL);
-        printf("freed_while_quiesced=%d id_kept=%d freed_after=%d\n", during, kept, __atomic_load_n(&free_done, __ATOMIC_SEQ_CST));
+        printf("freed_while_quiesced=%d waited=%d id_kept=%d freed_after=%d free_r=%d\n", during, waited, kept,
+               __atomic_load_n(&free_done, __ATOMIC_SEQ_CST), free_r);
         return 0;
     }
     if (!strcmp(c, "rev_silent_importer")) {
@@ -1835,7 +1932,7 @@ class FabricVisible(unittest.TestCase):
         self.assertEqual(out["release_ok"], "1", out)
         self.assertTrue(out["remap"].startswith("ok"), out)
         self.assertEqual((out["granules"], out["mapped5"], out["dead5"]), ("4", "4", "4"), out)
-        self.assertEqual((out["maps_down"], out["dead_created"], out["dead_reads"]), ("0", "1", "1"), out)
+        self.assertEqual((out["maps_down"], out["dead_created"], out["dead_reads"]), ("0", "1", "4"), out)
         # The next checkpoint: release drops it (the one release), remap makes it again.
         self.assertEqual((out["release2_ok"], out["left_after_release2"], out["released2"]), ("1", "0", "1"), out)
         self.assertEqual((out["remap2_ok"], out["mapped_after_remap2"], out["created2"]), ("1", "4", "1"), out)
@@ -1866,6 +1963,25 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["exporter_quiesce"].startswith("err_export_id_"), out)
         self.assertIn("err_gone", out["importer_quiesce"], out)
         self.assertNotIn("remap", out)
+
+    def test_failed_free_is_not_proof_the_memory_is_gone(self):
+        # CodeRabbit (Major): the exporter's unmap fails, so its mapping
+        # (and the memory) survive the cuMemFree: no "err freed ipc", and
+        # both sides refuse as before.
+        out = self.ipc_dead("free", "ipc", STUB_UNMAP_FAIL_ONCE="0x10000000")
+        self.assertTrue(out["exporter_quiesce"].startswith("err_"), out)
+        self.assertIn("err_gone", out["importer_quiesce"], out)
+        self.assertNotIn("remap", out)
+
+    def test_failed_unmap_of_a_stale_range_at_release_leaves_it_whole(self):
+        # CodeRabbit (Major): the second granule of the dead allocation
+        # will not unmap at the next release. The release fails, and the
+        # range is mapped whole again (the first granule mapped back), so
+        # the rollback resumes with all of it; the dead allocation stays.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_UNMAP_FAIL_ONCE="0x50080000")
+        self.assertTrue(out["remap"].startswith("ok"), out)
+        self.assertEqual((out["release2_ok"], out["left_after_release2"], out["released2"]), ("0", "4", "0"), out)
+        self.assertEqual((out["remap2_ok"], out["mapped_after_remap2"], out["created2"]), ("1", "4", "0"), out)
 
     def test_closing_a_stale_range_unmaps_only_it(self):
         out = self.ipc_dead("free", "two", STUB_GRAN=str(512 << 10))
@@ -1918,8 +2034,8 @@ class FabricVisible(unittest.TestCase):
         # lost an importer's bytes at release.
         out = self.probe("free_after_quiesce")
         self.assertEqual(out["quiesce"], "ok quiesced", out)
-        self.assertEqual((out["freed_while_quiesced"], out["id_kept"]), ("0", "1"), out)
-        self.assertEqual(out["freed_after"], "1", out)
+        self.assertEqual((out["freed_while_quiesced"], out["waited"], out["id_kept"]), ("0", "1", "1"), out)
+        self.assertEqual((out["freed_after"], out["free_r"]), ("1", "0"), out)
 
     def test_record_of_an_id_already_freed_is_dead(self):
         # Review (P3): a peer that resolves an id this process already
@@ -1937,8 +2053,18 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["quiesce"].startswith("err busy (export id 1 was freed"), out)
         self.assertEqual(out["xpeers_left"], "1", out)
 
+    def test_in_place_rollback_load_keeps_recorded_start_times(self):
+        # CodeRabbit: only a restore makes start times unknown; an in-place
+        # rollback's "load" keeps them, so a reused pid is still cleared.
+        out = self.probe("rollback_load")
+        self.assertEqual((out["start_kept"], out["alive"]), ("1", "1"), out)
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+        self.assertEqual(out["xpeers_left"], "0", out)
+
     def test_recycled_importer_pid_is_cleared_unasked(self):
         out = self.probe("recycled_pid")
+        self.assertEqual(out["alive"], "1", out)
+        self.assertNotIn(out["state"], ("Z", "X"), out)
         self.assertEqual(out["quiesce"], "ok quiesced", out)
         self.assertEqual(out["xpeers_left"], "0", out)
 

@@ -619,6 +619,10 @@ static int proc_start(int pid, char *state, unsigned long long *start)
  * app freed through cuMemFree (mem_free): the proof an importer's CUDA IPC
  * mapping of one is a stale one, which CUDA leaves undefined (struct imp,
  * dead_ipc). Bounded: one not recorded is not proven, and refuses. */
+/* This process's start time when its control thread started, or at the
+ * last "load" (0: unknown): see do_load. */
+static unsigned long long self_start;
+
 #define IPC_FREED_MAX 4096
 static unsigned long long ipc_freed[IPC_FREED_MAX];
 static int n_ipc_freed;
@@ -1303,12 +1307,29 @@ static int imp_ipc_only(int i)
 static CUmemGenericAllocationHandle dead_h[MAX_DEV];
 static size_t dead_gran[MAX_DEV];
 
-/* Unmap the dead allocation's granules over [va, va + size). */
-static CUresult dead_unmap(CUdeviceptr va, size_t size, size_t gran)
+/* Unmap the dead allocation's granules over m (mu held). All or
+ * nothing: a granule that will not unmap stops it, and those unmapped
+ * before it are mapped back, so m is either all unmapped (CUDA_SUCCESS)
+ * or as it was. If one cannot be mapped back, m is marked down: its
+ * "remap" then maps the range again over a granule still mapped, which
+ * the driver refuses, and the restore or rollback fails (cold start). */
+static CUresult dead_unmap(struct map *m)
 {
-    CUresult r = CUDA_SUCCESS, e;
-    for (size_t o = 0; o < size; o += gran)
-        if ((e = REAL(r_unmap, "cuMemUnmap")(va + o, gran)) != CUDA_SUCCESS && r == CUDA_SUCCESS) r = e;
+    int dev = m->acc[0].location.id;
+    size_t g = m->dead, o = 0;
+    CUresult r = CUDA_SUCCESS;
+    for (; o < m->size; o += g)
+        if ((r = REAL(r_unmap, "cuMemUnmap")(m->va + o, g)) != CUDA_SUCCESS) break;
+    if (r == CUDA_SUCCESS) return r;
+    for (size_t b = 0; b < o; b += g)
+        if (REAL(r_map, "cuMemMap")(m->va + b, g, 0, dead_h[dev], 0) != CUDA_SUCCESS ||
+            REAL(r_set_access, "cuMemSetAccess")(m->va + b, g, m->acc, m->nacc) != CUDA_SUCCESS) {
+            logf_("stale CUDA IPC mapping %#llx+%zu: granule %#llx neither unmaps nor maps back", (unsigned long long)m->va,
+                  m->size, (unsigned long long)(m->va + b));
+            m->down = 1;
+            m->dead = 0;
+            break;
+        }
     return r;
 }
 
@@ -1359,7 +1380,7 @@ static CUresult dead_map(struct map *m, char *reply, size_t n)
         o += g;
     }
     if (r != CUDA_SUCCESS) {
-        dead_unmap(m->va, o, g);
+        for (size_t b = 0; b < o; b += g) REAL(r_unmap, "cuMemUnmap")(m->va + b, g);
         goto fail;
     }
     m->down = 0;
@@ -2244,8 +2265,7 @@ static void do_release(char *reply, size_t n, const char *args)
     for (int i = 0; r == CUDA_SUCCESS && i < n_maps; i++)
         if (!maps[i].down) {
             what = "unmap import";
-            r = maps[i].dead ? dead_unmap(maps[i].va, maps[i].size, maps[i].dead)
-                             : REAL(r_unmap, "cuMemUnmap")(maps[i].va, maps[i].size);
+            r = maps[i].dead ? dead_unmap(&maps[i]) : REAL(r_unmap, "cuMemUnmap")(maps[i].va, maps[i].size);
             if (r == CUDA_SUCCESS) maps[i].down = 1, maps[i].dead = 0;
             nm++;
         }
@@ -2468,8 +2488,15 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
 {
     if (lock_ctl()) { snprintf(reply, n, "err busy (state lock)"); return; }
     /* A restore keeps pids but changes what /proc says of their start
-     * time: every recorded one is unknown now (asked, never cleared). */
-    for (int i = 0; i < n_xpeers; i++) xpeers[i].start = 0;
+     * time: every recorded one is unknown now (asked, never cleared).
+     * This process's own start time tells a restore from an in-place
+     * rollback, whose records stay as they are (a pid reused since is
+     * still told by its start time). Unknown counts as a restore. */
+    char st;
+    unsigned long long now = 0;
+    if (!self_start || proc_start(getpid(), &st, &now) != 0 || now != self_start)
+        for (int i = 0; i < n_xpeers; i++) xpeers[i].start = 0;
+    if (now) self_start = now;
     __atomic_store_n(&routes_restored, 1, __ATOMIC_SEQ_CST);  /* see kernel_routes */
     snprintf(cache, sizeof(cache), "%s", cache_dir ? cache_dir : "");
     imex_resubscribe();  /* before any fabric use (see "IMEX channel") */
@@ -3803,6 +3830,8 @@ static void start_ctl(void)
             pthread_detach(t);
             if (!ctl_pid) install_fault_handler();
             ctl_pid = getpid();
+            char st;
+            if (proc_start(ctl_pid, &st, &self_start) != 0) self_start = 0;  /* see do_load */
         } else {
             logf_("control socket: %s", strerror(errno));
         }
@@ -5308,14 +5337,29 @@ static CUresult mem_free(CUdeviceptr va)
     }
     struct valloc v = vallocs[i];
     DEL(vallocs, i);
-    for (int x = 0; x < n_xregs; x++)  /* exported by CUDA IPC (w_ipc_get registers vallocs with h) */
-        if (xregs[x].va == v.va && xregs[x].h == v.h && n_ipc_freed < IPC_FREED_MAX && !ipc_freed_has(xregs[x].id))
-            ipc_freed[n_ipc_freed++] = xregs[x].id;
+    /* Exported by CUDA IPC (w_ipc_get registers vallocs with h): its id
+     * is recorded as freed (ipc_freed) only once the driver unmapped and
+     * released it here, the proof importers may rely on. Until then, and
+     * if either fails, "live" answers "err gone" (refused). */
+    unsigned long long ids[8];
+    int nid = 0, lost = 0;
+    for (int x = 0; x < n_xregs; x++)
+        if (xregs[x].va == v.va && xregs[x].h == v.h) {
+            if (nid < 8) ids[nid++] = xregs[x].id;
+            else lost = 1;
+        }
     xreg_kill(v.va, v.size);
     pthread_mutex_unlock(&mu);
     CU(cuCtxSynchronize);  /* cuMemFree waits for work using it; cuMemUnmap does not */
-    REAL(r_unmap, "cuMemUnmap")(v.va, v.size);
-    REAL(r_release, "cuMemRelease")(v.h);
+    CUresult ru = REAL(r_unmap, "cuMemUnmap")(v.va, v.size);
+    CUresult rr = ru == CUDA_SUCCESS ? REAL(r_release, "cuMemRelease")(v.h) : ru;
+    if (rr == CUDA_SUCCESS && nid) {
+        pthread_mutex_lock(&mu);
+        for (int k = 0; k < nid; k++)
+            if (n_ipc_freed < IPC_FREED_MAX && !ipc_freed_has(ids[k])) ipc_freed[n_ipc_freed++] = ids[k];
+        pthread_mutex_unlock(&mu);
+    }
+    if (lost) logf_("cuMemFree %#llx: more than 8 export ids; the rest are not recorded as freed", (unsigned long long)v.va);
     return CU(cuMemAddressFree, v.va, v.size);
 }
 
@@ -5431,7 +5475,7 @@ static CUresult w_ipc_close(CUdeviceptr va)
         pthread_mutex_lock(&mu);
         int i = n_maps - 1;
         while (i >= 0 && !(maps[i].ipc && maps[i].va == va && maps[i].dead)) i--;
-        CUresult r = i < 0 ? CUDA_SUCCESS : dead_unmap(va, maps[i].size, maps[i].dead);
+        CUresult r = i < 0 ? CUDA_SUCCESS : dead_unmap(&maps[i]);
         if (i >= 0 && r == CUDA_SUCCESS) {
             DEL(maps, i);
             imps_trim();
