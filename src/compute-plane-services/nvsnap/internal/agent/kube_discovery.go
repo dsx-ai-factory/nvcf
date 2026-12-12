@@ -622,17 +622,20 @@ func (id podIdentity) nameKind(name string) (byte, bool) {
 		return 0, false
 	}
 	l := strings.Split(strings.TrimSuffix(name, "."), ".")
-	if strings.EqualFold(l[0], id.Hostname) {
+	// The hostname whole: a pod name used as its hostname may hold dots.
+	hl := strings.Split(id.Hostname, ".")
+	if len(l) >= len(hl) && slices.EqualFunc(l[:len(hl)], hl, strings.EqualFold) {
+		r := l[len(hl):]
 		switch {
-		case len(l) == 1:
+		case len(r) == 0:
 			return 'h', true
-		case id.Subdomain == "" || !strings.EqualFold(l[1], id.Subdomain):
+		case id.Subdomain == "" || !strings.EqualFold(r[0], id.Subdomain):
 			return 0, false
-		case len(l) == 2:
+		case len(r) == 1:
 			return 'h', true
-		case !strings.EqualFold(l[2], id.Namespace):
+		case !strings.EqualFold(r[1], id.Namespace):
 			return 0, false
-		case len(l) == 3 || strings.EqualFold(l[3], "svc"):
+		case len(r) == 2 || strings.EqualFold(r[2], "svc"):
 			return 'h', true
 		}
 		return 0, false
@@ -708,16 +711,17 @@ func moveNames(s string, from, to podIdentity) string {
 		l := strings.Split(n, ".")
 		switch kind {
 		case 'h':
-			l[0] = to.Hostname
-			if len(l) > 1 {
+			r := l[len(strings.Split(from.Hostname, ".")):]
+			if len(r) > 0 {
 				if to.Subdomain == "" {
 					continue
 				}
-				l[1] = to.Subdomain
+				r[0] = to.Subdomain
 			}
-			if len(l) > 2 {
-				l[2] = to.Namespace
+			if len(r) > 1 {
+				r[1] = to.Namespace
 			}
+			l = append([]string{to.Hostname}, r...)
 		case 'p':
 			a, _ := podDNSAddr(n)
 			var dst netip.Addr
@@ -746,9 +750,11 @@ func moveNames(s string, from, to podIdentity) string {
 // nameTokens returns where DNS names stand whole in s ([start, end)): runs
 // of letters, digits, dashes, dots and underscores (an underscore makes
 // the run no name a pod has, but keeps a longer word whole), not ending
-// in a dot, that hold a letter and are no address.
+// in a dot, that hold a letter and are no address, nor part of one (face
+// in fd00::face: addressTokens).
 func nameTokens(s string) [][2]int {
 	var out [][2]int
+	addrs, k := addressTokens(s), 0
 	for i := 0; i < len(s); {
 		if !nameChar(s[i]) {
 			i++
@@ -769,6 +775,12 @@ func nameTokens(s string) [][2]int {
 		}
 		if _, err := netip.ParseAddr(t); err == nil {
 			continue
+		}
+		for k < len(addrs) && addrs[k].end <= start {
+			k++
+		}
+		if k < len(addrs) && addrs[k].start < end {
+			continue // inside an address, which the address pass moves whole
 		}
 		out = append(out, [2]int{start, end})
 	}
@@ -803,11 +815,11 @@ func addressTokens(s string) []endpoint {
 		}
 		start, end := i, j
 		i = j
-		if end < len(s) && wordChar(s[end]) {
-			continue
-		}
 		for end > start && s[end-1] == '.' {
 			end--
+		}
+		if end < len(s) && wordChar(s[end]) {
+			continue // part of a word; a dot and a word after it (a file name) is not
 		}
 		// Piece bounds: the run's ends and its single colons.
 		lefts, rights := []int{start}, []int{}

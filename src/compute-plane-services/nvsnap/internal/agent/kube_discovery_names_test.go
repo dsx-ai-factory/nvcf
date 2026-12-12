@@ -115,3 +115,45 @@ func TestCrossNamespacePodDNSName(t *testing.T) {
 		t.Error("a transport kept the source namespace in a pod DNS name")
 	}
 }
+
+// A name token inside an address is part of the address: a hostname that
+// reads as hex (face) leaves fd00::face whole, for the address pass.
+func TestNamesLeaveAddressesWhole(t *testing.T) {
+	old := podIdentity{IPs: []string{"10.0.0.5", "fd00::face"}, Hostname: "face", Subdomain: "grp", Namespace: "a"}
+	to := podIdentity{IPs: []string{"10.0.1.5", "fd00::7"}, Hostname: "worker", Subdomain: "grp", Namespace: "a"}
+	b, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "tcp://[fd00::face]:5600"}, "host": "face.grp.a.svc.cluster.local"})
+	if other := foreignHost(b, old); other != "" {
+		t.Fatalf("capture refused %q", other)
+	}
+	got, err := movePod(b, old, to)
+	if err != nil {
+		t.Fatalf("restore refused: %v", err)
+	}
+	if s := got["transport"].(map[string]any)["tcp"]; s != "tcp://[fd00::7]:5600" {
+		t.Errorf("transport moved to %q", s)
+	}
+	if s := got["host"]; s != "worker.grp.a.svc.cluster.local" {
+		t.Errorf("host moved to %q", s)
+	}
+}
+
+// A hostname with dots (a pod name used as its hostname) is matched whole,
+// and replaced whole.
+func TestDottedHostname(t *testing.T) {
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "worker.v1", Namespace: "a"}
+	to := podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "worker.v2", Namespace: "a"}
+	b, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "tcp://worker.v1:5600"}})
+	if other := foreignHost(b, old); other != "" {
+		t.Fatalf("capture refused the pod's own dotted hostname as %q", other)
+	}
+	got, err := movePod(b, old, to)
+	if err != nil {
+		t.Fatalf("restore refused: %v", err)
+	}
+	if s := got["transport"].(map[string]any)["tcp"]; s != "tcp://worker.v2:5600" {
+		t.Errorf("transport moved to %q", s)
+	}
+	if (podIdentity{Hostname: "worker.v1"}).ownName("worker") {
+		t.Error("worker matched the hostname worker.v1")
+	}
+}

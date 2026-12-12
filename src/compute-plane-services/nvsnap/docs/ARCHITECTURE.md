@@ -387,7 +387,10 @@ is a group record: a ConfigMap naming every member's checkpoint
    string (`podIdentity`, as the captured names follow the new pods in a
    group restore's `/etc/hosts`): its hostname, its
    `<hostname>.<subdomain>.<namespace>.svc.<domain>` name and its pod DNS
-   name become the placeholder's, namespace included. A capture refuses a
+   name become the placeholder's, namespace included. A record captured
+   before the pod's names were kept does not move or judge names: such a
+   registration keeps any name it held, and is refused when a pod DNS name
+   of the pod names another namespace than the placeholder's. A capture refuses a
    registration that names another Kubernetes name in its pod's namespace
    (`<service>.<namespace>`, `….<namespace>.svc…`, `….<namespace>.pod…`) or
    its node's name, anywhere; other names pass. A pod DNS name of the

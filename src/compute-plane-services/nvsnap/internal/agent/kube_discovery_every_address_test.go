@@ -423,3 +423,19 @@ func netJoin(host string) string {
 	}
 	return host
 }
+
+// An address followed by a dot and a word (a file name) is still an
+// address: it moves.
+func TestAddressBeforeAFileExtension(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{"path": "http://10.0.0.5:8080/models/10.0.0.5.json"})
+	got, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := got["path"]; s != "http://10.0.1.5:8080/models/10.0.1.5.json" {
+		t.Errorf("moved to %q", s)
+	}
+	if got := addressTokens("10.0.0.5.9"); len(got) != 0 {
+		t.Errorf("10.0.0.5.9 read as %v", got)
+	}
+}
