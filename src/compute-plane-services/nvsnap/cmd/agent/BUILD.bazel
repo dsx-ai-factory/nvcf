@@ -12,6 +12,7 @@ go_library(
     deps = [
         "//src/compute-plane-services/nvsnap/internal/agent",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",
+        "//src/compute-plane-services/nvsnap/internal/redact",
         "//src/compute-plane-services/nvsnap/internal/treecopy",
         "@com_github_sirupsen_logrus//:logrus",
         "@io_k8s_client_go//kubernetes",
@@ -41,4 +42,14 @@ go_test(
         "@com_github_sirupsen_logrus//:logrus",
         "@org_golang_x_sys//unix",
     ],
+)
+
+# Sources read by internal/agent's redaction guard (redact_guard_test.go).
+filegroup(
+    name = "go_srcs",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    visibility = ["//src/compute-plane-services/nvsnap/internal/agent:__pkg__"],
 )

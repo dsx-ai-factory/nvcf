@@ -44,6 +44,7 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -1122,7 +1123,7 @@ func (c *criuAutoRestorer) captureGroup(ctx context.Context, leader *corev1.Pod,
 	data := record.Data
 	if err != nil {
 		log.WithError(err).Error("CRIU group capture failed; this configuration starts fresh")
-		data["state"], data["reason"] = criuGroupStateFailed, truncate(err.Error(), groupReasonMax)
+		data["state"], data["reason"] = criuGroupStateFailed, recordText(err.Error())
 	} else {
 		// The dump stopped the instance for good. Its replacements restore
 		// from the capture, which verifies it: until then, only they may.
@@ -1593,7 +1594,7 @@ func (c *criuAutoRestorer) takeGroupRecord(ctx context.Context, key string, drv 
 	}
 	data["captures"] = strconv.Itoa(n + 1)
 	if prev.Data["reason"] != "" {
-		data["previousReason"] = truncate(prev.Data["reason"], groupReasonMax)
+		data["previousReason"] = recordText(prev.Data["reason"])
 	}
 	old := prev.Data
 	prev.Data = data
@@ -1760,7 +1761,7 @@ func (c *criuAutoRestorer) recordRefusal(ctx context.Context, key, scope string,
 			}
 		}
 		d[refusalKeyPrefix+nsUID] = token
-		d["state"], d["reason"] = criuGroupStateFailed, truncate(why, groupReasonMax)
+		d["state"], d["reason"] = criuGroupStateFailed, recordText(why)
 		if n, _ := strconv.Atoi(d["captures"]); n > 0 {
 			d["captures"] = strconv.Itoa(n - 1)
 		}
@@ -2686,23 +2687,23 @@ func recordFailure(d map[string]string, id string, restoreFailed bool, cause err
 		if d["state"] == criuGroupStateComplete {
 			n, _ := strconv.Atoi(d[groupRestoreFailuresKey])
 			if n+1 < criuGroupMaxRestoreFailures {
-				d[groupRestoreFailuresKey], d[groupLastRestoreFailureKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
+				d[groupRestoreFailuresKey], d[groupLastRestoreFailureKey] = strconv.Itoa(n+1), recordText(cause.Error())
 				return true
 			}
 		}
 		delete(d, groupRestoreFailuresKey)
 		delete(d, groupLastRestoreFailureKey)
-		d["state"], d["reason"] = criuGroupStateRestoreFailed, truncate(cause.Error(), groupReasonMax)
+		d["state"], d["reason"] = criuGroupStateRestoreFailed, recordText(cause.Error())
 		return true
 	}
 	if errors.Is(cause, errNIXLResumeUnavailable) || errors.Is(cause, errPlaceholdersUnschedulable) {
 		n, _ := strconv.Atoi(d[groupNodeRefusalsKey])
-		d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
+		d[groupNodeRefusalsKey], d[groupLastNodeRefusalKey] = strconv.Itoa(n+1), recordText(cause.Error())
 		d[groupLastNodeRefusalAtKey] = time.Now().UTC().Format(time.RFC3339)
 		return true
 	}
 	n, _ := strconv.Atoi(d["stalls"])
-	d["stalls"], d["lastStall"] = strconv.Itoa(n+1), truncate(cause.Error(), groupReasonMax)
+	d["stalls"], d["lastStall"] = strconv.Itoa(n+1), recordText(cause.Error())
 	return true
 }
 
@@ -2718,7 +2719,7 @@ func recordGPUFault(d map[string]string, id string, f *gpuFaultError) bool {
 		gpus[i] = g.String()
 	}
 	n, _ := strconv.Atoi(d[groupGPUFaultsKey])
-	d[groupGPUFaultsKey], d[groupLastGPUFaultKey] = strconv.Itoa(n+1), truncate(strings.Join(gpus, ", "), groupReasonMax)
+	d[groupGPUFaultsKey], d[groupLastGPUFaultKey] = strconv.Itoa(n+1), recordText(strings.Join(gpus, ", "))
 	return true
 }
 
@@ -2780,9 +2781,12 @@ func memberFailure(name, err string) string {
 }
 
 // truncateMiddle bounds s to n bytes, keeping its first third and its end,
-// with "…" between them.
+// with "…" between them. s is redacted first (internal/redact): a cut can
+// split a secret past recognition (its key cut off, its value kept), so
+// nothing cut here can be redacted after.
 func truncateMiddle(s string, n int) string {
 	const gap = " … "
+	s = redact.String(s)
 	if len(s) <= n || n <= 3*len(gap) {
 		return truncate(s, n)
 	}

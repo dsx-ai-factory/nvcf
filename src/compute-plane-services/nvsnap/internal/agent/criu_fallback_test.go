@@ -738,13 +738,20 @@ func TestConsiderGPUShareFailure_KeepsAPodNothingRecreates(t *testing.T) {
 	}
 }
 
-// TestFailedStart_KeepsTheTerminationMessage: a container's own message
-// about its exit (its termination log) is part of its failure.
-func TestFailedStart_KeepsTheTerminationMessage(t *testing.T) {
+// TestFailedStart_KeepsTheTerminationMessagesSignatures: a container's
+// own message about its exit (its termination log) is part of its
+// failure: the failures it shows, never its text, which is the
+// workload's (tenant_text.go).
+func TestFailedStart_KeepsTheTerminationMessagesSignatures(t *testing.T) {
 	p := crashing(enginePod(0), 2, 1)
-	p.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = "CUDA error: invalid device context"
-	if got := failedStart(p); !strings.HasSuffix(got, "exit code 1, signal 0: CUDA error: invalid device context") {
-		t.Errorf("failure %q lacks the termination message", got)
+	secret := "Qz" + "TerminationSecret0042"
+	p.Status.ContainerStatuses[0].LastTerminationState.Terminated.Message = "RuntimeError: CUDA error: invalid device context\nsecret " + secret
+	got := failedStart(p)
+	if !strings.HasSuffix(got, "exit code 1, signal 0; its termination message shows py.RuntimeError x1") {
+		t.Errorf("failure %q lacks the termination message's signatures", got)
+	}
+	if strings.Contains(got, "invalid device context") || strings.Contains(got, secret) {
+		t.Errorf("failure %q keeps the termination message's text", got)
 	}
 }
 
@@ -763,13 +770,16 @@ func TestConsiderGPUShareFailure_RecordsTheKubeletsKill(t *testing.T) {
 	}
 	now := time.Now()
 	for name, tc := range map[string]struct {
-		reason   string
-		started  time.Time // the failed run's start; it ended at now
-		want     string
-		wantNone bool
+		reason      string
+		started     time.Time // the failed run's start; it ended at now
+		want        string
+		wantNone    bool
+		noUnhealthy bool // the probe failure's event is gone
 	}{
-		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Container engine failed liveness probe, will be restarted (Liveness probe failed: HTTP probe failed with statuscode: 503)"},
-		"oom kill":   {reason: "OOMKilled", started: now.Add(-time.Minute), wantNone: true},
+		"probe kill": {reason: "Error", started: now.Add(-time.Minute), want: "the kubelet: Killing (probe.liveness_failed x1), after Unhealthy (probe.liveness_failed x1)"},
+		// Without the probe failure's event, the Killing's still names it.
+		"probe kill, Killing only": {reason: "Error", started: now.Add(-time.Minute), noUnhealthy: true, want: "the kubelet: Killing (probe.liveness_failed x1)"},
+		"oom kill":                 {reason: "OOMKilled", started: now.Add(-time.Minute), wantNone: true},
 		// The probe killed an earlier run; this run, started after it,
 		// was killed by something else.
 		"an earlier run's kill": {reason: "Error", started: now.Add(30 * time.Second), wantNone: true},
@@ -791,6 +801,9 @@ func TestConsiderGPUShareFailure_RecordsTheKubeletsKill(t *testing.T) {
 				ev("b", "engine", "Killing", "Container engine failed liveness probe, will be restarted", now),
 				ev("c", "sidecar", "Killing", "Container sidecar failed liveness probe, will be restarted", now.Add(time.Second)),
 			} {
+				if tc.noUnhealthy && e.Reason == "Unhealthy" {
+					continue
+				}
 				if _, err := cs.CoreV1().Events("fn").Create(ctx, e, metav1.CreateOptions{}); err != nil {
 					t.Fatal(err)
 				}

@@ -62,6 +62,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/redact"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -878,6 +879,10 @@ func tailOfFile(path string, n int) string {
 }
 
 // tailOfText is tailOfFile on a log's content.
+//
+// The lines kept are redacted (redactLines) before they are joined: the
+// join can hide a secret from the redactor. Only they are: content can be
+// a megabyte.
 func tailOfText(content string, n int) string {
 	lines := strings.Split(strings.TrimSpace(content), "\n")
 	// CRIU's first errors name the cause; the tail is how it gave up
@@ -897,8 +902,11 @@ func tailOfText(content string, n int) string {
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	tail := strings.Join(lines, " | ")
+	tail := strings.Join(redactLines(lines), " | ")
 	if len(first) > 0 {
+		for i := range first {
+			first[i] = redact.String(first[i])
+		}
 		return "first errors: " + strings.Join(first, " | ") + " ... " + tail
 	}
 	return tail

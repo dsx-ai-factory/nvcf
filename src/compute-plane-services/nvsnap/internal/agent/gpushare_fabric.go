@@ -438,7 +438,7 @@ func readFabricState(s *fabricSessionDir) (fabricState, error) {
 			st.Resumed = tok
 		} else {
 			if s.warnedMarker.CompareAndSwap(false, true) {
-				logrus.WithFields(logrus.Fields{"session": s.name, "marker": truncate(tok, 64)}).
+				logrus.WithFields(logrus.Fields{"session": s.name, "marker": redactHead(tok, 64)}).
 					Warn("gpushare fabric: malformed resumed marker; not counted as resumed")
 			}
 		}
