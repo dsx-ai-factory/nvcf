@@ -63,17 +63,24 @@ func (a *Agent) setRestoredConditionReason(ctx context.Context, ns, pod string, 
 // errPlaceholderReplaced; one gone is no error. An empty uid patches by
 // name alone.
 func (a *Agent) patchPodUID(ctx context.Context, ns, name string, uid types.UID, pt types.PatchType, patch map[string]any, subresource string) error {
+	_, err := a.patchPodUIDFound(ctx, ns, name, uid, pt, patch, subresource)
+	return err
+}
+
+// patchPodUIDFound is patchPodUID that also reports whether the pod was
+// there to patch: false, with no error, when it is gone.
+func (a *Agent) patchPodUIDFound(ctx context.Context, ns, name string, uid types.UID, pt types.PatchType, patch map[string]any, subresource string) (bool, error) {
 	pods := a.kubeClient.CoreV1().Pods(ns)
 	if uid != "" {
 		cur, err := pods.Get(ctx, name, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
-			return nil
+			return false, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if cur.UID != uid {
-			return errPlaceholderReplaced
+			return false, errPlaceholderReplaced
 		}
 		md, _ := patch["metadata"].(map[string]any)
 		if md == nil {
@@ -84,7 +91,7 @@ func (a *Agent) patchPodUID(ctx context.Context, ns, name string, uid types.UID,
 	}
 	b, err := json.Marshal(patch)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var subs []string
 	if subresource != "" {
@@ -92,9 +99,9 @@ func (a *Agent) patchPodUID(ctx context.Context, ns, name string, uid types.UID,
 	}
 	_, err = pods.Patch(ctx, name, pt, b, metav1.PatchOptions{}, subs...)
 	if apierrors.IsNotFound(err) {
-		return nil
+		return false, nil
 	}
-	return err
+	return err == nil, err
 }
 
 // restoredByCondition reports whether pod's webhook.CRIURestoredCondition

@@ -16,6 +16,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -200,8 +201,14 @@ func TestFailRestored_SupersededWritesNothing(t *testing.T) {
 		c.Blocked(ctx, after["checkpoint.0"]) || c.Blocked(ctx, after["checkpoint.1"]) {
 		t.Errorf("a superseded restore's end wrote: %v -> %v", before, after)
 	}
-	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
-		t.Errorf("a superseded restore's end deleted a rank (%v)", err)
+	// Its restored follower runs the superseded attempt's engine, which
+	// the current attempt does not hold: it ends with the attempt
+	// (endGroup's superseded exit), and its replacement restores again.
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the superseded attempt's restored follower is still there (%v)", err)
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0b", metav1.GetOptions{}); err != nil {
+		t.Errorf("the current attempt's leader was deleted (%v)", err)
 	}
 }
 
@@ -437,6 +444,10 @@ func TestRestoreGroup_SupersededSuccessKeepsTheNewerAttempt(t *testing.T) {
 	}
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	follower, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	c.restoreGroup(rctx, leader, "k1", 2)
 	d := groupData(t, kc)
 	_, driver, ranks := parseAttempt(d[groupAttemptKey(leader)])
@@ -448,22 +459,28 @@ func TestRestoreGroup_SupersededSuccessKeepsTheNewerAttempt(t *testing.T) {
 	}
 	// The one restored-pod watch is each pod's own entry
 	// (restored_watch_entries.go): a superseded restore writes none.
-	for _, n := range []string{"kimi-0", "kimi-1"} {
-		p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, ok, err := c.restoredWatchOf(ctx, p.UID); err != nil || ok {
-			t.Errorf("%s: watched (%v, %v): a superseded restore wrote a watch entry", n, ok, err)
+	for _, uid := range []types.UID{leader.UID, follower.UID} {
+		if _, ok, err := c.restoredWatchOf(ctx, uid); err != nil || ok {
+			t.Errorf("%s: watched (%v, %v): a superseded restore wrote a watch entry", uid, ok, err)
 		}
 	}
 	if l, err := dyn.Resource(dynamoWorkerMetadata).Namespace("fn").List(ctx, metav1.ListOptions{}); err != nil || len(l.Items) != 0 {
 		t.Errorf("registrations left (%v): a superseded restore published a route", err)
 	}
+	// Restored, unpublished and superseded: its ranks end with it, by
+	// UID (the leader was being deleted already), so none is left a
+	// running restored engine that looks like a placeholder.
 	for _, n := range []string{"kimi-0", "kimi-1"} {
-		if p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil || p.Annotations[webhook.CRIURestoredAnnotation] != "" {
-			t.Errorf("%s: marked restored by a superseded restore, or deleted (%v)", n, err)
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
+		if err == nil && p.DeletionTimestamp == nil {
+			t.Errorf("%s: left running by a superseded restore that restored it", n)
 		}
+		if err == nil && p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+			t.Errorf("%s: marked restored by a superseded restore", n)
+		}
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-0b", metav1.GetOptions{}); err != nil {
+		t.Errorf("the newer leader was deleted (%v)", err)
 	}
 }
 
@@ -741,9 +758,7 @@ func TestRestoreGroup_SupersededDuringTheFirstRouteCreatePublishesNothingMore(t 
 	if r := f.routesLeft(t); len(r) != 0 {
 		t.Errorf("routes=%v: the superseded restore's route was not withdrawn", r)
 	}
-	if len(f.deletes) != 0 {
-		t.Errorf("deletes=%v: a superseded restore deleted pods", f.deletes)
-	}
+	f.assertSupersededEnded(t)
 	if _, driver, _ := parseAttempt(groupData(t, f.kc)[groupAttemptKey(f.leader)]); b == nil || driver != b.UID {
 		t.Errorf("attempt driver=%s: the newer attempt lost the instance", driver)
 	}
@@ -774,15 +789,12 @@ func TestRestoreGroup_SupersededDuringTheLastRouteCreateMarksNothing(t *testing.
 	if r := f.routesLeft(t); len(r) != 0 {
 		t.Errorf("routes=%v: the superseded restore's routes were not withdrawn", r)
 	}
-	if len(f.deletes) != 0 {
-		t.Errorf("deletes=%v: a superseded restore deleted pods", f.deletes)
-	}
+	f.assertSupersededEnded(t)
 }
 
 // Superseded during the leader's restored mark: the follower is not
-// marked, and the routes are withdrawn. Only the rank it marked (the
-// leader) is deleted, by its UID: never the unmarked follower, which is
-// the rollout's, nor the newer leader.
+// marked, and the routes are withdrawn. The follower, restored though
+// unmarked, ends with the attempt (by UID); the newer leader stays.
 func TestRestoreGroup_SupersededDuringTheFirstMarkMarksNoFollower(t *testing.T) {
 	var f *publishFixture
 	f = newPublishFixture(t, nil, func(n int) {
@@ -797,8 +809,22 @@ func TestRestoreGroup_SupersededDuringTheFirstMarkMarksNoFollower(t *testing.T) 
 	if r := f.routesLeft(t); len(r) != 0 {
 		t.Errorf("routes=%v: the superseded restore's routes were not withdrawn", r)
 	}
-	if f.deletes["kimi-1"] != 0 || f.deletes["kimi-0b"] != 0 {
-		t.Errorf("deletes=%v: a superseded restore deleted a pod it did not mark", f.deletes)
+	f.assertSupersededEnded(t)
+}
+
+// assertSupersededEnded checks a superseded restore's end
+// (endGroup): every rank it restored is deleted or being deleted, so none
+// is left a running restored engine; the newer leader is never deleted.
+func (f *publishFixture) assertSupersededEnded(t *testing.T) {
+	t.Helper()
+	for _, n := range []string{"kimi-0", "kimi-1"} {
+		p, err := f.kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{})
+		if err == nil && p.DeletionTimestamp == nil && f.deletes[n] == 0 {
+			t.Errorf("%s: restored by the superseded restore and left running (deletes=%v)", n, f.deletes)
+		}
+	}
+	if f.deletes["kimi-0b"] != 0 {
+		t.Errorf("deletes=%v: the newer leader was deleted", f.deletes)
 	}
 }
 

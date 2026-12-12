@@ -208,7 +208,7 @@ func TestPass17_SupersededDuringTheFinalMarkDeletesItsMarkedRanks(t *testing.T) 
 		t.Errorf("routes=%v: a superseded restore left its routes published", r)
 	}
 	for _, n := range []string{"kimi-0", "kimi-1"} {
-		if f.deletes[n] == 0 {
+		if p, err := f.kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{}); err == nil && p.DeletionTimestamp == nil && f.deletes[n] == 0 {
 			t.Errorf("%s: a rank the superseded restore marked restored was left running with no route", n)
 		}
 		p, err := f.kc.CoreV1().Pods("fn").Get(context.Background(), n, metav1.GetOptions{})
@@ -265,7 +265,7 @@ func TestPass17_SupersededDeleteSparesARankReplacedSince(t *testing.T) {
 		t.Fatal("the follower was never replaced after its mark")
 	}
 	assertReplacementsSurvive(t, f.kc, dyn, true, "kimi-1")
-	if f.deletes["kimi-0"] == 0 {
+	if p, err := f.kc.CoreV1().Pods("fn").Get(context.Background(), "kimi-0", metav1.GetOptions{}); err == nil && p.DeletionTimestamp == nil && f.deletes["kimi-0"] == 0 {
 		t.Error("the leader the superseded restore marked was left running with no route")
 	}
 }

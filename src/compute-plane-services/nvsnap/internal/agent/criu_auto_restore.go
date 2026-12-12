@@ -680,11 +680,26 @@ var markRestoredRetry = struct{ first, most, total time.Duration }{time.Second, 
 // watch compares a container restart with (restoredEngineGone): a restart
 // while the restore's bookkeeping ran is after the restore.
 func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
+	if err := a.markRestoredConfirmed(ctx, ns, pod, uid, at, log); !errors.Is(err, errRankNotMarked) {
+		return err
+	}
+	return nil
+}
+
+// errRankNotMarked: the pod restored into was replaced or is gone, so it
+// was not marked restored (markRestoredConfirmed).
+var errRankNotMarked = errors.New("the pod restored into was replaced or is gone; it is not marked restored")
+
+// markRestoredConfirmed is markRestored that reports a pod replaced or
+// gone as errRankNotMarked: nil only when the pod of UID uid carries the
+// mark. A group restore is restored only when every rank is.
+func (a *Agent) markRestoredConfirmed(ctx context.Context, ns, pod string, uid types.UID, at time.Time, log *logrus.Entry) error {
 	stamp := at.UTC().Format(time.RFC3339)
 	var err error
+	found := false
 	rerr := retryUntil(ctx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
 		patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: stamp}}}
-		err = a.patchPodUID(ctx, ns, pod, uid, types.MergePatchType, patch, "")
+		found, err = a.patchPodUIDFound(ctx, ns, pod, uid, types.MergePatchType, patch, "")
 		if err != nil && retriableAPIError(err) && !errors.Is(err, errPlaceholderReplaced) && !apierrors.IsConflict(err) {
 			log.WithError(err).Info("CRIU restore: cannot mark the pod restored yet; trying again")
 			return false, err
@@ -699,10 +714,13 @@ func (a *Agent) markRestored(ctx context.Context, ns, pod string, uid types.UID,
 		// Replaced before the read, or between the read and the write
 		// (the API server refuses the patch's uid).
 		log.WithError(err).WithField("uid", uid).Info("CRIU restore: the pod restored into was replaced; its replacement is not marked restored")
-		return nil
+		return fmt.Errorf("pod %s/%s: %w", ns, pod, errRankNotMarked)
 	case err != nil:
 		log.WithError(err).Error("CRIU restore: could not mark the pod restored; its restored condition is not set")
 		return fmt.Errorf("mark pod %s/%s restored: %w", ns, pod, err)
+	case !found:
+		log.WithField("uid", uid).Info("CRIU restore: the pod restored into is gone; nothing is marked restored")
+		return fmt.Errorf("pod %s/%s: %w", ns, pod, errRankNotMarked)
 	}
 	if err := a.setRestoredCondition(ctx, ns, pod, uid); err != nil {
 		log.WithError(err).Warn("CRIU restore: could not set the pod's restored condition; the agent sets it on the pod's next event")
