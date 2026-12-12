@@ -86,7 +86,10 @@ PROBE = r"""
 #define GPUSHARE_KEEPER_DROP_HOOK() do { if (getenv("SLOW_DROP")) sleep(3); } while (0)
 /* A keeper that has its own table and its sockets checked, then is 3 s
  * late to tell its creator. */
-#define GPUSHARE_KEEPER_STARTED_HOOK() do { if (getenv("LATE_KEEPER")) sleep(3); } while (0)
+/* recycle: an app thread closes the keeper's sockets' numbers in the app's
+ * table and connects to another process there, while the keeper starts. */
+static void (*started_hook)(int kh);
+#define GPUSHARE_KEEPER_STARTED_HOOK() do { if (getenv("LATE_KEEPER")) sleep(3); if (started_hook) started_hook(kh); } while (0)
 #include "gpushare.c"
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -312,6 +315,87 @@ static void *hold_klmu(void *a)
 #ifdef GPUSHARE_FD_KEEPER
 static void *hold_kmu(void *a) { pthread_mutex_lock(&kmu); __atomic_store_n((int *)a, 1, __ATOMIC_SEQ_CST); pause(); return NULL; }
 #endif
+
+/* An independent Unix server (another process) on an abstract address:
+ * it echoes every message, and writes to *rp an "M" for each as it comes
+ * and an "F" for each fd that came with it (so a server that hangs, as
+ * one the library waits on would, has still told what it got). */
+static int srv_up(const char *name, int *rp)
+{
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    snprintf(sa.sun_path + 1, sizeof(sa.sun_path) - 1, "%s-%d", name, getpid());
+    int l = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0), p[2];
+    if (l < 0 || bind(l, (struct sockaddr *)&sa, sizeof(sa)) || listen(l, 1) || pipe2(p, O_CLOEXEC)) return -1;
+    pid_t k = fork();
+    if (k < 0) return -1;
+    if (!k) {
+        alarm(10);
+        int c = accept(l, NULL, NULL);
+        for (char b[256], cb[CMSG_SPACE(4 * sizeof(int))];;) {
+            struct iovec iov = { b, sizeof(b) };
+            struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb, .msg_controllen = sizeof(cb) };
+            ssize_t r = c < 0 ? -1 : recvmsg(c, &m, 0);
+            if (r <= 0) break;
+            if (write(p[1], "M", 1) < 0) _exit(4);
+            for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h))
+                if (h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS)
+                    for (size_t i = 0; i < (h->cmsg_len - CMSG_LEN(0)) / sizeof(int); i++)
+                        if (write(p[1], "F", 1) < 0) _exit(4);
+            if (send(c, b, (size_t)r, MSG_NOSIGNAL) < 0) break;
+        }
+        _exit(0);
+    }
+    close(p[1]);
+    *rp = p[0];
+    return l;
+}
+static int srv_connect(const char *name)
+{
+    struct sockaddr_un sa = { .sun_family = AF_UNIX };
+    snprintf(sa.sun_path + 1, sizeof(sa.sun_path) - 1, "%s-%d", name, getpid());
+    int s = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (s >= 0 && connect(s, (struct sockaddr *)&sa, sizeof(sa))) close(s), s = -1;
+    return s;
+}
+/* The app's own use of its socket s: "hi" comes back (any earlier echo is
+ * skipped). Then s is closed and the server's counts are read: "<fds>
+ * <messages>". */
+static int app_hi(int s, int rp, char *cnt, size_t n)
+{
+    struct timeval tv = { 3, 0 };
+    char b[256];
+    int ok = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (send(s, "hi", 3, MSG_NOSIGNAL) == 3)
+        for (int i = 0; !ok && i < 4; i++) {
+            ssize_t r = recv(s, b, sizeof(b), 0);
+            if (r <= 0) break;
+            ok = r == 3 && !strcmp(b, "hi");
+        }
+    close(s);
+    int fds = 0, msgs = 0;
+    for (char c; read(rp, &c, 1) == 1;) fds += c == 'F', msgs += c == 'M';
+    snprintf(cnt, n, "%d_%d", fds, msgs);
+    return ok;
+}
+static volatile int rc_go, rc_done, rc_fd = -1, rc_want = -1;
+/* The keeper's hook: an app thread recycles H's number; wait for it. */
+static void rc_hook(int kh)
+{
+    rc_want = kh - 1;  /* H's app end: the number just below the keeper's */
+    __atomic_store_n(&rc_go, 1, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < 5000 && !__atomic_load_n(&rc_done, __ATOMIC_SEQ_CST); i++) usleep(1000);
+}
+static void *rc_main(void *x)
+{
+    while (!__atomic_load_n(&rc_go, __ATOMIC_SEQ_CST)) usleep(1000);
+    /* H's and C's ends (four numbers from H's app end) closed, then a
+     * connection to the server takes the lowest: H's app end. */
+    syscall(SYS_close_range, (unsigned)rc_want, (unsigned)rc_want + 3, 0);
+    rc_fd = srv_connect("gs-recycle");
+    __atomic_store_n(&rc_done, 1, __ATOMIC_SEQ_CST);
+    return x;
+}
 
 int main(int argc, char **argv)
 {
@@ -562,6 +646,72 @@ int main(int argc, char **argv)
             return 3;
         void_now(rep, sizeof(rep)); sp(rep);
         printf("void=%s copy_voided=%d\n", rep, is(a, "/dev/null"));
+        return 0;
+    }
+    if (!strcmp(c, "recycle") || !strcmp(c, "recycleup")) {
+        /* Pass 17: the app closes H's number and connects to an independent
+         * Unix server there: at the keeper's start (recycle), or once it is
+         * up (recycleup). The next export goes to nobody but the keeper. */
+        int rp, l = srv_up("gs-recycle", &rp), s = -1;
+        if (l < 0) return 3;
+        pthread_t t;
+        if (!strcmp(c, "recycle")) {
+            if (pthread_create(&t, NULL, rc_main, NULL)) return 3;
+            started_hook = rc_hook;
+            int a = exp_fd(7);
+            pthread_join(t, NULL);
+            started_hook = NULL;
+            s = rc_fd;
+            if (a < 0 || s < 0 || s != rc_want) return 3;
+        } else {
+            int a = exp_fd(7);
+            if (a < 0 || kh_s < 0 || strcmp(kst(), "up")) return 3;
+            int n = kh_s;
+            close(n);
+            if ((s = srv_connect("gs-recycle")) < 0) return 3;
+            if (s != n && (dup2(s, n) != n || close(s))) return 3;
+            s = n;
+            if (exp_fd(7) < 0) return 3;
+        }
+        close(l);
+        char cnt[32];
+        int ok = app_hi(s, rp, cnt, sizeof(cnt));
+        printf("kstate=%s app_ok=%d server=%s\n", kst(), ok, cnt);
+        return 0;
+    }
+    if (!strcmp(c, "tidsfd")) {
+        /* Pass 17: one free fd when the tool asks "tids" (its connection
+         * takes it). The reply names the control thread, or is an error:
+         * never an "ok" that leaves it out (the tool would freeze it). The
+         * asker is a child, its limit set back first. */
+        request(getpid(), "tids", -1, rep, sizeof(rep), NULL);
+        int p[2];
+        if (pipe(p)) return 3;
+        struct rlimit fold, few;
+        getrlimit(RLIMIT_NOFILE, &fold);
+        few = fold;
+        int lim = 0;
+        while (lim < 4096 && fcntl(lim, F_GETFD) >= 0) lim++;
+        few.rlim_cur = (rlim_t)lim + 1;  /* the lowest free number, and no other */
+        if (lim == 4096 || setrlimit(RLIMIT_NOFILE, &few)) return 3;
+        pid_t parent = getpid(), k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            char r[512] = "";
+            setrlimit(RLIMIT_NOFILE, &fold);
+            request(parent, "tids", -1, r, sizeof(r), NULL);
+            if (write(p[1], r, strlen(r) + 1) < 0) _exit(4);
+            _exit(0);
+        }
+        int st;
+        waitpid(k, &st, 0);
+        setrlimit(RLIMIT_NOFILE, &fold);
+        close(p[1]);
+        ssize_t g = read(p[0], r2, sizeof(r2) - 1);
+        r2[g < 0 ? 0 : g] = 0;
+        close(p[0]);
+        sp(rep); sp(r2);
+        printf("roomy=%s tids=%s\n", rep, r2);
         return 0;
     }
     if (!strcmp(c, "sockreuse")) {
@@ -859,7 +1009,11 @@ def serve():
         cmd = c.recv(4096).rstrip(b"\0").decode()
         verb = cmd.split(" ")[0]
         extra = ""
-        if cmd == "tids":
+        if cmd == "tids" and "tidsnoc" in opts:  # as the library with no free fd before pass 17
+            rep = "ok tids" + "".join(" " + e for e in tids_reply(*[("k", t) for t in keeper_tid]).split()[2:])
+        elif cmd == "tids" and "tidsjunk" in opts:  # a list cut short
+            rep = tids_reply(("c", threading.get_native_id())) + " k:"
+        elif cmd == "tids":
             rep = tids_reply(("c", threading.get_native_id()), *[("k", t) for t in keeper_tid])
             if "stalestart" in opts and namesake_tid:
                 t = namesake_tid[0]
@@ -1092,6 +1246,30 @@ class FdIdentity(unittest.TestCase):
         else:
             self.assertTrue(out["void"].startswith("err_keeper"), out)
 
+    def test_handoff_socket_number_recycled_to_another_server_gets_no_export(self):
+        # Pass 17: H's number in the app's table is closed and a connection
+        # to an independent Unix server takes it, while the keeper starts
+        # (the first export) or once it is up. The server receives nothing
+        # from the library (no export, no message: its one message is the
+        # app's "hi"), the app's socket still works, and the keeper is
+        # broken (no export reference is made, by keeper or dup).
+        for case in ("recycle", "recycleup"):
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertEqual(out["server"], "0_1", out)
+                self.assertEqual(out["app_ok"], "1", out)
+                self.assertEqual(out["kstate"], "broken", out)
+
+    def test_one_free_fd_at_tids_never_leaves_the_control_thread_out(self):
+        # Pass 17: with one free fd (the tool's connection takes it) the
+        # library cannot read its threads' start times. Its reply is an
+        # error, never an "ok" that leaves the control thread out (the tool
+        # would freeze it, and every later request would hang).
+        out = self.probe("tidsfd")
+        self.assertRegex(out["roomy"], r"^ok_tids_c:[0-9]+:[0-9]+", out)
+        self.assertTrue(out["tids"].startswith("err") or "_c:" in out["tids"], out)
+        self.assertNotEqual(out["tids"], "ok_tids", out)
+
     def test_descriptor_pressure_at_the_first_export_refuses_rather_than_lose_it(self):
         out = self.probe("fdpressure")
         self.assertEqual(out["kstate"], "down", out)
@@ -1241,6 +1419,22 @@ class FdIdentity(unittest.TestCase):
         rel = [i for i, c in enumerate(cmds) if c.startswith("release")]
         self.assertTrue(rel, cmds)
         return [c for c in cmds[rel[0]:] if c.startswith("void")]
+
+    def test_tool_refuses_to_freeze_with_an_incomplete_thread_list(self):
+        # Pass 17: a "tids" reply that leaves the control thread out (as the
+        # library's did with no free fd) or is cut short: the tool freezes
+        # nothing and rolls back (every later request answered), rather
+        # than freeze the control thread and hang on its next request.
+        for opt in ("tidsnoc", "tidsjunk"):
+            with self.subTest(opt=opt):
+                pid, log = self.rank(opt)
+                p = self.suspend(pid)
+                out = p.stdout + p.stderr
+                self.assertNotEqual(p.returncode, 0, out)
+                self.assertIn("named its own threads incompletely", out)
+                self.assertNotRegex(out, r"froze [0-9]+ thread")
+                self.assertIn("rolled back, the workload runs as before", out)
+                self.assertIn("resume", self.cmds(log))
 
     def test_t9_tool_refuses_to_checkpoint_a_process_with_a_keeper(self):
         pid, log = self.rank("keeper")

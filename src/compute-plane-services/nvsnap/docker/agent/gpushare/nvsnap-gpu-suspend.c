@@ -919,18 +919,33 @@ static int own_threads(int pid, struct own *o)
         return -1;
     }
     char *t = rep + 7;
+    int ctl = 0;
     for (int k = 0; o->n < 4 && sscanf(t, " %c:%d:%llu%n", &o->role[o->n], &o->tid[o->n], &o->st[o->n], &k) == 3;
          t += k)
-        o->n++;
+        ctl |= o->role[o->n++] == 'c';
+    t += strspn(t, " ");
+    /* Incomplete (no control thread: it answered, so it is there; or
+     * anything left unread): the freeze would stop one of them. */
+    if (!ctl || *t) {
+        printf("pid=%d's libnvsnap_gpushare named its own threads incompletely (%s): not frozen\n", pid, rep);
+        memset(o, 0, sizeof(*o));
+        return -1;
+    }
     return 0;
 }
 
 /* 1 if tid is one of the library's own threads: the tid it named, at the
- * start time it named (a tid reused by an app thread has another). */
+ * start time it named (a tid reused by an app thread has another). -1 if
+ * it is a tid it named and its start time cannot be read (no free fd):
+ * cannot tell. */
 static int is_own(const struct own *o, int pid, int tid)
 {
     for (int i = 0; i < o->n; i++)
-        if (o->tid[i] == tid && tid_start(pid, tid) == (long long)o->st[i]) return 1;
+        if (o->tid[i] == tid) {
+            long long st = tid_start(pid, tid);
+            if (st < 0) return -1;
+            if (st == (long long)o->st[i]) return 1;
+        }
     return 0;
 }
 
@@ -988,10 +1003,17 @@ static int freeze_pid(int pid, struct frozen *f, int ask)
         DIR *d = opendir(path);
         if (!d) { fprintf(stderr, "pid=%d opendir %s: %s\n", pid, path, strerror(errno)); return -1; }
         struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
+        for (errno = 0; (e = readdir(d)) != NULL; errno = 0) {
             int tid = atoi(e->d_name);
             if (tid <= 0 || tid == keep || frozen_has(f, tid)) continue;
-            if (ask ? is_own(&f->own, pid, tid) : named_like_ours(pid, tid)) {
+            int own = ask ? is_own(&f->own, pid, tid) : named_like_ours(pid, tid);
+            if (own < 0) {
+                fprintf(stderr, "pid=%d tid=%d: cannot tell whether it is one of libnvsnap_gpushare's threads (its "
+                        "start time cannot be read): not frozen\n", pid, tid);
+                closedir(d);
+                return -1;
+            }
+            if (own) {
                 int seen = 0;
                 for (int i = 0; i < f->n_left; i++) seen |= f->left[i] == tid;
                 if (ask || seen) continue;
@@ -1003,17 +1025,23 @@ static int freeze_pid(int pid, struct frozen *f, int ask)
                 f->left[f->n_left++] = tid;
                 continue;
             }
+            if (f->n == f->cap) {  /* room first: a thread stopped is always recorded */
+                int cap = f->cap ? 2 * f->cap : 64, *t = realloc(f->tids, cap * sizeof(int));
+                if (t) f->tids = t;
+                int *g = t ? realloc(f->sigs, cap * sizeof(int)) : NULL;
+                if (g) f->sigs = g, f->cap = cap;
+                if (!g) {
+                    fprintf(stderr, "pid=%d: no memory to record its threads: not frozen\n", pid);
+                    closedir(d);
+                    return -1;
+                }
+            }
             if (ptrace(PTRACE_SEIZE, tid, 0, 0) != 0) {
                 if (errno == ESRCH) continue; /* thread exited */
                 fprintf(stderr, "pid=%d tid=%d ptrace seize: %s "
                                 "(need CAP_SYS_PTRACE)\n", pid, tid, strerror(errno));
                 closedir(d);
                 return -1;
-            }
-            if (f->n == f->cap) {
-                f->cap = f->cap ? 2 * f->cap : 64;
-                f->tids = realloc(f->tids, f->cap * sizeof(int));
-                f->sigs = realloc(f->sigs, f->cap * sizeof(int));
             }
             f->tids[f->n] = tid;
             f->sigs[f->n] = 0;
@@ -1026,8 +1054,13 @@ static int freeze_pid(int pid, struct frozen *f, int ask)
                 (st >> 16) != PTRACE_EVENT_STOP)
                 f->sigs[f->n - 1] = WSTOPSIG(st); /* signal-delivery-stop */
         }
+        /* A list not read through is not every thread: a partial freeze. */
+        int e2 = errno;
         closedir(d);
+        if (e2) { fprintf(stderr, "pid=%d readdir %s: %s: not frozen\n", pid, path, strerror(e2)); return -1; }
     }
+    /* None stopped: its threads were not seen (an app has at least one). */
+    if (!f->n) { fprintf(stderr, "pid=%d: no thread of its own was found to freeze: not frozen\n", pid); return -1; }
     f->keep = keep;
     printf("pid=%d froze %d thread(s), restore thread %d left running\n",
            pid, f->n, keep);
@@ -1042,7 +1075,7 @@ static int own_check(int pid, struct frozen *f)
     if (f->asked || !f->n_left) return 0;
     if (own_threads(pid, &f->own) < 0) return -1;
     for (int i = 0; i < f->n_left; i++)
-        if (!is_own(&f->own, pid, f->left[i])) {
+        if (is_own(&f->own, pid, f->left[i]) != 1) {
             fprintf(stderr, "pid=%d tid=%d carries libnvsnap_gpushare's name but is not one of its threads: it ran "
                     "unfrozen\n", pid, f->left[i]);
             return -1;

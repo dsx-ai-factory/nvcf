@@ -137,6 +137,9 @@ CUresult cuMemExportToShareableHandle(void *sh, H h, int t, unsigned long long f
 { (void)h; (void)t; (void)f; *(int *)sh = open("/dev/null", 0); return 0; }
 H stub_unbound;
 CUresult cuMulticastUnbind(H mc, int d, size_t o, size_t s) { (void)d; (void)o; (void)s; stub_unbound = mc; return 0; }
+int stub_binds;
+CUresult cuMulticastBindMem(H mc, size_t mo, H m, size_t o, size_t s, unsigned long long f)
+{ (void)mc; (void)mo; (void)m; (void)o; (void)s; (void)f; stub_binds++; return 0; }
 """
 
 # libnvsnap_gpushare's source, with realloc failing while fail_realloc is set.
@@ -150,7 +153,8 @@ static void *probe_realloc(void *p, size_t n) { return fail_realloc ? NULL : rea
 #undef realloc
 #include <sys/wait.h>
 
-extern int stub_creates, stub_releases, stub_unmaps, stub_allocs, stub_host_allocs, stub_host_unregs, stub_imports;
+extern int stub_creates, stub_releases, stub_unmaps, stub_allocs, stub_host_allocs, stub_host_unregs, stub_imports,
+    stub_binds;
 extern unsigned long long stub_unbound, stub_freed;
 extern void *stub_freed_host;
 static char rep[GPUSHARE_REPLY_MAX];
@@ -173,6 +177,28 @@ int main(int argc, char **argv)
         do_quiesce(rep, sizeof(rep));
         printf("reg=%d quiesce=%s\n", r, rep);
         gate_open();
+        return 0;
+    }
+    if (!strcmp(c, "pendmap") || !strcmp(c, "pendbind")) {
+        /* Pass 17 (P1): only the first pending-record allocation fails
+         * (every other table this call writes has room). The call goes
+         * through, nothing looks up the record it never made, and the
+         * process is not capturable. */
+        CUmemGenericAllocationHandle h = 0, mh = 0;
+        CUdeviceptr va = 0x7c0000000000ULL;
+        CUmulticastObjectProp q = { .numDevices = 1, .size = 2 << 20 };
+        if (w_mem_create(&h, 2 << 20, &prop, 0)) return 3;
+        if (!strcmp(c, "pendbind") && w_mc_create(&mh, &q)) return 3;
+        if (n_pends || RESERVE(vops, 4) || RESERVE(maps, 4) || RESERVE(lmaps, 4) || RESERVE(mcbinds, 4) ||
+            RESERVE(xregs, 4) || RESERVE(rtns, 4))
+            return 3;
+        fail_realloc = 1;
+        CUresult r = !strcmp(c, "pendmap") ? w_map(va, 2 << 20, 0, h, 0) : w_mc_bind_mem(mh, 0, h, 0, 2 << 20, 0);
+        fail_realloc = 0;
+        int u = untracked;
+        do_quiesce(rep, sizeof(rep));
+        printf("call=%d untracked=%d pends=%d lmaps=%d mcbinds=%d binds=%d quiesce=%s closed=%d%d\n", r, u, n_pends,
+               n_lmaps, n_mcbinds, stub_binds, word(rep), lgate.closed, mgate.closed);
         return 0;
     }
     if (!strcmp(c, "hostreg")) {
@@ -890,6 +916,20 @@ static char rep[256];""", 1)
         kv, out = self.run_probe("gprobe", "verifyoom")
         self.assertEqual((kv.get("before"), kv.get("untracked"), kv.get("xregs")), ("0", "0", "0"), out)
         self.assertEqual((kv.get("quiesce"), kv.get("closed")), ("ok", "11"), out)
+
+    def test_first_pending_record_lost_in_a_map_or_bind_passes_through(self):
+        # Pass 17 (P1): cuMemMap and cuMulticastBindMem segfaulted when the
+        # first pending-record allocation failed (a lookup of the record
+        # never inserted). Each one alone: the call succeeds and is
+        # recorded, and the process is not capturable.
+        kv, out = self.run_probe("gprobe", "pendmap")
+        self.assertEqual((kv.get("call"), kv.get("untracked"), kv.get("pends"), kv.get("lmaps")), ("0", "1", "0", "1"),
+                         out)
+        self.assertEqual((kv.get("quiesce"), kv.get("closed")), ("shim_oom", "00"), out)
+        kv, out = self.run_probe("gprobe", "pendbind")
+        self.assertEqual((kv.get("call"), kv.get("untracked"), kv.get("pends"), kv.get("mcbinds"), kv.get("binds")),
+                         ("0", "1", "0", "1", "1"), out)
+        self.assertEqual((kv.get("quiesce"), kv.get("closed")), ("shim_oom", "00"), out)
 
     def test_control_quiesces(self):
         kv, out = self.run_probe("gprobe", "control")
