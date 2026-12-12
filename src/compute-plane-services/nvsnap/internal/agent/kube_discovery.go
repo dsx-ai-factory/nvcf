@@ -818,6 +818,11 @@ func addressTokens(s string) []endpoint {
 		for end > start && s[end-1] == '.' {
 			end--
 		}
+		// Hex letters after the last dot start a word (a file extension
+		// such as .bin or .csv), not an address: the run ends at the dot.
+		if k := strings.LastIndexByte(s[start:end], '.'); k >= 0 && hexLetters(s[start+k+1:end]) {
+			end = start + k
+		}
 		if end < len(s) && wordChar(s[end]) {
 			continue // part of a word; a dot and a word after it (a file name) is not
 		}
@@ -851,6 +856,11 @@ func addressTokens(s string) []endpoint {
 		}
 	}
 	return out
+}
+
+// hexLetters reports whether s is one or more of the letters a-f.
+func hexLetters(s string) bool {
+	return s != "" && strings.Trim(strings.ToLower(s), "abcdef") == ""
 }
 
 // podAddresses returns the addresses s names, in order and not

@@ -439,3 +439,27 @@ func TestAddressBeforeAFileExtension(t *testing.T) {
 		t.Errorf("10.0.0.5.9 read as %v", got)
 	}
 }
+
+// An extension that starts with hex letters (.bin, .csv, .dat) does not
+// hide the address before it, at the move or at the final judgment; an
+// address inside a longer word, or a fifth number, is still not one.
+func TestAddressBeforeAHexLetterExtension(t *testing.T) {
+	for _, ext := range []string{"bin", "csv", "dat", "f"} {
+		raw, _ := json.Marshal(map[string]any{"path": "http://10.0.0.5:8080/models/10.0.0.5." + ext})
+		got, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"})
+		if err != nil {
+			t.Fatalf("%s: %v", ext, err)
+		}
+		if want := "http://10.0.1.5:8080/models/10.0.1.5." + ext; got["path"] != want {
+			t.Errorf("%s: moved to %q, want %q", ext, got["path"], want)
+		}
+		if err := foreignAddress([]byte(`{"path":"/models/10.9.9.9.`+ext+`"}`), []string{"10.0.0.5"}); err == "" {
+			t.Errorf("%s: a foreign address before the extension passed", ext)
+		}
+	}
+	for _, s := range []string{"10.0.0.5.9", "fd00::facex", "x10.0.0.5"} {
+		if got := addressTokens(s); len(got) != 0 {
+			t.Errorf("%s read as %v", s, got)
+		}
+	}
+}
