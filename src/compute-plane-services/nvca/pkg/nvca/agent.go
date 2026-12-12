@@ -1460,6 +1460,13 @@ func (a *Agent) Start(ctx context.Context) error {
 		queueClient = newQueueClient(a.AgentOptions.EndpointURL)
 	}
 
+	// A NATS connection that nats.go has closed for good never recovers, so
+	// fail liveness and let the kubelet restart the agent. Register before the
+	// metrics wrapper below replaces queueClient.
+	if checker, ok := queueClient.(health.LivenessProbeHealthChecker); ok {
+		a.livenessCheckGetter.AddChecker(checker)
+	}
+
 	// Instrument the queue client through the shared recorder. NewQueueClient
 	// returns the client unchanged when the recorder is nil, so this is a no-op
 	// with client metrics disabled.
