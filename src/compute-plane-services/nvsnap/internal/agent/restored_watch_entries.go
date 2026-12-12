@@ -36,6 +36,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -240,6 +241,16 @@ func (c *criuAutoRestorer) sweepRestoredWatches(ctx context.Context, pods []core
 			}
 		}
 	}
+	// By name, from just past the last entry the previous sweep read, so
+	// entries whose pods live cannot take every sweep's reads: each
+	// candidate is read within ceil(candidates/restoredWatchSweepGets)
+	// sweeps.
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Name < candidates[j].Name })
+	c.mu.Lock()
+	after := c.watchSweepCursor
+	c.mu.Unlock()
+	start := sort.Search(len(candidates), func(i int) bool { return candidates[i].Name > after })
+	candidates = append(candidates[start:len(candidates):len(candidates)], candidates[:start]...)
 	gets := 0
 	for _, cm := range candidates {
 		w := watchFrom(cm)
@@ -252,6 +263,9 @@ func (c *criuAutoRestorer) sweepRestoredWatches(ctx context.Context, pods []core
 			break
 		}
 		gets++
+		c.mu.Lock()
+		c.watchSweepCursor = cm.Name
+		c.mu.Unlock()
 		p, perr := c.a.kubeClient.CoreV1().Pods(w.namespace).Get(ctx, w.pod, metav1.GetOptions{})
 		gone := apierrors.IsNotFound(perr) || (perr == nil && p.UID != w.uid)
 		if !gone {

@@ -565,3 +565,46 @@ func TestSweepRestoredWatchesReadsOnlyUnlistedPods(t *testing.T) {
 		t.Errorf("%d pod reads for an entry of a listed pod", reads)
 	}
 }
+
+// Entries whose pods live do not take every sweep's reads: with more
+// such entries than one sweep reads, ahead of an entry of a pod gone (by
+// name), the gone pod's entry is removed by the next sweep. CodeRabbit,
+// da6685f21.
+func TestSweepRestoredWatchesRotates(t *testing.T) {
+	ctx := context.Background()
+	kc := fake.NewSimpleClientset()
+	a := &Agent{kubeClient: kc, log: quietLog()}
+	a.config.NodeName = "n1"
+	c := a.criuRestorer()
+	var gone *corev1.Pod
+	for i := 0; i <= restoredWatchSweepGets+1; i++ {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p" + strconv.Itoa(i), UID: types.UID("u" + strconv.Itoa(i)),
+			Annotations: map[string]string{webhook.CRIURestoreContainerAnnotation: "main"}}, Spec: corev1.PodSpec{NodeName: "dead"}}
+		if err := c.recordRestoredWatches(ctx, "k1", []*corev1.Pod{p}); err != nil {
+			t.Fatal(err)
+		}
+		createdAt(t, kc, p.UID, time.Now().Add(-time.Hour))
+		if gone == nil || restoredWatchName(p.UID) > restoredWatchName(gone.UID) {
+			gone = p
+		}
+	}
+	// Every pod lives but the one whose entry sorts last.
+	l, _ := kc.CoreV1().ConfigMaps("nvsnap-system").List(ctx, metav1.ListOptions{})
+	for _, cm := range l.Items {
+		if cm.Data["uid"] == string(gone.UID) {
+			continue
+		}
+		live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: cm.Data["pod"], UID: types.UID(cm.Data["uid"])}}
+		if _, err := kc.CoreV1().Pods("fn").Create(ctx, live, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.sweepRestoredWatches(ctx, nil, time.Now())
+	c.sweepRestoredWatches(ctx, nil, time.Now())
+	if _, ok, _ := c.restoredWatchOf(ctx, gone.UID); ok {
+		t.Error("the gone pod's entry outlived two sweeps behind entries of live pods")
+	}
+	if l, _ := kc.CoreV1().ConfigMaps("nvsnap-system").List(ctx, metav1.ListOptions{}); len(l.Items) != restoredWatchSweepGets+1 {
+		t.Errorf("%d entries left, want the %d of live pods", len(l.Items), restoredWatchSweepGets+1)
+	}
+}
