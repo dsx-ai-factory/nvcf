@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -94,10 +93,12 @@ func placeholderFiles(ctx context.Context, hostPID int, listeners []UnixListener
 		tools.path(pidNSRestoreHelperName), "placeholder-files")...)
 	cmd.ExtraFiles = append([]*os.File{theirs}, nsFiles...)
 	cmd.Env = []string{PIDNSUnixListenersEnv + "=" + encodeUnixListeners(listeners)}
-	out, err := cmd.CombinedOutput()
+	out := toolOutput()
+	cmd.Stdout, cmd.Stderr = out, out
+	err = cmd.Run()
 	_ = theirs.Close()
 	if err != nil {
-		return nil, fmt.Errorf("the placeholder's root and listening sockets: %w (%s)", err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("the placeholder's root and listening sockets: %w (%s)", err, out.quote())
 	}
 	want := 1 + len(listeners)
 	buf, oob := make([]byte, 1), make([]byte, unix.CmsgSpace(4*want))

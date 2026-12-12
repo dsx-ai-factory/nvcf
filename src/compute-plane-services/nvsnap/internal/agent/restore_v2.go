@@ -348,7 +348,9 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		cmd.SysProcAttr.UseCgroupFD = true
 		cmd.SysProcAttr.CgroupFD = cgFD
 	}
-	out, err := cmd.CombinedOutput()
+	out := toolOutput()
+	cmd.Stdout, cmd.Stderr = out, out
+	err = cmd.Run()
 	if err != nil {
 		criuSpan.RecordError(err)
 		criuSpan.SetStatus(codes.Error, "CRIU restore failed (criu-v2)")
@@ -357,7 +359,7 @@ func (a *Agent) restoreV2(ctx context.Context, metadata *CheckpointMetadata, che
 		if b, terr := criuWork.readTail("restore.log", restoreLogTail); terr == nil {
 			tail = tailOfText(string(b), 8)
 		}
-		return nil, fmt.Errorf("criu-v2 restore: %w (output: %s; restore.log tail: %s)", err, strings.TrimSpace(string(out)), tail)
+		return nil, fmt.Errorf("criu-v2 restore: %w (output: %s; restore.log tail: %s)", err, out.quote(), tail)
 	}
 	criuSpan.End()
 	times.add("criu", time.Since(criuStart))

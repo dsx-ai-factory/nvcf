@@ -775,6 +775,37 @@ func redactHead(s string, n int) string {
 	return truncate(redact.String(s), n)
 }
 
+// quotedOutputMax bounds a failed tool's output (tar's stderr, CRIU's)
+// that an error quotes: the error goes on to a record, the log, an event
+// and a peer's error reply, each redacted, and the redactor's time grows
+// with its text (seconds a MiB). The output is collected only to
+// quotedOutputMax + redactHeadMargin (headWriter), so that redactHead can
+// redact past its cut, and quoted as redactHead(out, quotedOutputMax).
+const quotedOutputMax = 16 << 10
+
+// headWriter keeps the first max bytes written to it and drops the rest,
+// reporting every write whole: a tool that writes megabytes of output is
+// neither held in memory nor slowed.
+type headWriter struct {
+	b   []byte
+	max int
+}
+
+// toolOutput is a headWriter for a tool's output that an error quotes.
+func toolOutput() *headWriter { return &headWriter{max: quotedOutputMax + redactHeadMargin} }
+
+func (w *headWriter) Write(p []byte) (int, error) {
+	if keep := min(len(p), w.max-len(w.b)); keep > 0 {
+		w.b = append(w.b, p[:keep]...)
+	}
+	return len(p), nil
+}
+
+// quote is what an error quotes of the output: its head, redacted.
+func (w *headWriter) quote() string {
+	return redactHead(strings.TrimSpace(string(w.b)), quotedOutputMax)
+}
+
 // fromLineStart is b from the first line that starts in it, "" when none
 // does. b is a log's end as cut from it, with the byte before the cut
 // (b[0]): a line starts in b only after a newline. What comes before one

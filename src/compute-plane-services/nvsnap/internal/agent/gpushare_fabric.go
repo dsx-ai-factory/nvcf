@@ -1332,7 +1332,7 @@ func postCheckpoint(ctx context.Context, client *http.Client, base string, req C
 		return nil, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, peerBodyLimit(resp)))
 	if err != nil {
 		return nil, err
 	}
@@ -1344,6 +1344,24 @@ func postCheckpoint(ctx context.Context, client *http.Client, base string, req C
 		return nil, fmt.Errorf("decode checkpoint result: %w", err)
 	}
 	return &r, nil
+}
+
+// peerBodyMax bounds a peer agent's reply that is decoded (a 200's JSON);
+// peerErrorBodyMax, one that is not (any other status), which an error
+// quotes whole: the error goes on to a record, the log, an event and this
+// agent's own error reply, each redacted, at seconds a MiB.
+const (
+	peerBodyMax      = 1 << 20
+	peerErrorBodyMax = 64 << 10
+)
+
+// peerBodyLimit is how much of resp's body is read: peerBodyMax of a 200,
+// which is decoded, peerErrorBodyMax of any other status.
+func peerBodyLimit(resp *http.Response) int64 {
+	if resp.StatusCode == http.StatusOK {
+		return peerBodyMax
+	}
+	return peerErrorBodyMax
 }
 
 func (a *Agent) groupCheckpointHandler(w http.ResponseWriter, r *http.Request) {

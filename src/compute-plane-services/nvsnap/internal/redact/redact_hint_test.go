@@ -56,6 +56,31 @@ func TestExtraHintGuardsItsPass(t *testing.T) {
 			skipped++
 		}
 	}
+	// The independent review's alphabet (pass 14): URL and token
+	// fragments, encoded separators, key-like words of no known key, and
+	// Unicode folds. It kills mutants of extraHint's early returns (its
+	// "/" with "?" or "#", and its token prefixes) that the alphabet above
+	// does not.
+	review := []string{
+		"AbCdEfGh01234567", "AbCdEfGh0123456", "Zz9", "abcdefABCDEF0123456789", "0123456789abcdef0123456789abcdef",
+		"/", "?", "#", ":", "//", ":/", "%3A%2F%2F", "%40", "%2F", "&", "=", "%3D", ";", ",", " ", "\t", "\n", "\r", "\f", "\v",
+		"\"", "'", "-", "--", "----", "_", ".", "+", "~", "|", ">", "{", "}", "[", "]",
+		"sk", "hf", "gh", "ghp", "p_", "AKI", "eyJ", "ey", "J", "xo", "x", "glpat", "npm", "SG", "hvs", "ya29", "AIz", "nvapi",
+		"Signature", "X-Amz-", "Credential", "Authorization", "Proxy-", "apikey", "api_key", "access_token", "client_secret",
+		"session", "sid", "jwt", "otp", "pin", "private", "BEGIN", "END", "RSA", "KEY", "cert", "connection_string",
+		"postgres", "mysql", "redis", "mongodb+srv", "user", "admin", "host", "PWD", "Pass", "TOKEN", "Bearer", "Basic",
+		"é", "K", "ſ", "\x1b[0m", " ", " ", "Ｋ",
+	}
+	rr := rand.New(rand.NewSource(14))
+	for i := 0; i < 600000 && !t.Failed(); i++ {
+		var b strings.Builder
+		for k, n := 0, 1+rr.Intn(14); k < n; k++ {
+			b.WriteString(review[rr.Intn(len(review))])
+		}
+		if hintGuards(t, b.String()) {
+			skipped++
+		}
+	}
 	for _, gen := range []func(*rand.Rand) oracleCase{oracleGen1, oracleGen2, oracleGen3, oracleGenQuoted, oracleGen4} {
 		for i := 0; i < 5000; i++ {
 			if hintGuards(t, gen(r).in) {

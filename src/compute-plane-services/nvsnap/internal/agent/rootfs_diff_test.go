@@ -20,13 +20,16 @@ package agent
 import (
 	"archive/tar"
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 var osExecCommand = exec.Command
@@ -478,5 +481,79 @@ func TestReplayDiffOpts_LeavesOutMountpointsAndAgentDirs(t *testing.T) {
 	}
 	if !o.skipXattr("trusted.overlay.opaque") || o.skipXattr("user.x") {
 		t.Error("xattr skips")
+	}
+}
+
+// A tar that fails with megabytes of stderr: the error quotes a bounded,
+// redacted head of it (headWriter, redactHead), not the whole, and the
+// rest is not held, so the
+// error's sinks (a record, the log, an event, a peer's error reply) do
+// not redact megabytes on the failing capture. A secret the cut splits
+// is not quoted either.
+func TestArchiveOverlayDirBoundsTarStderr(t *testing.T) {
+	bin := t.TempDir()
+	// The secret starts before the cut (quotedOutputMax) and ends after it.
+	pad := quotedOutputMax - 12
+	script := fmt.Sprintf("#!/bin/sh\nhead -c %d /dev/zero | tr '\\0' 'x' >&2\nprintf ' password=QzStraddle0123456789abcdef ' >&2\nhead -c %d /dev/zero | tr '\\0' 'y' >&2\nexit 2\n", pad, 32<<20)
+	if err := os.WriteFile(filepath.Join(bin, "tar"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	src := t.TempDir()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	err := archiveOverlayDir(src, filepath.Join(t.TempDir(), "out.tar"), nil, nil, nil)
+	runtime.ReadMemStats(&after)
+	// 32 MiB of stderr is not held: what is allocated is about the head.
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8<<20 {
+		t.Errorf("a failing tar with 32 MiB of stderr allocated %d bytes", alloc)
+	}
+	if err == nil {
+		t.Fatal("archiveOverlayDir: no error from a failing tar")
+	}
+	msg := err.Error()
+	if len(msg) > quotedOutputMax+1024 {
+		t.Errorf("error is %d bytes; want at most %d", len(msg), quotedOutputMax+1024)
+	}
+	if strings.Contains(msg, "QzStr") || strings.Contains(msg, "yyyy") {
+		t.Errorf("error quotes the secret or past the cut: …%q", msg[max(0, len(msg)-200):])
+	}
+	if !strings.Contains(msg, "xxxx") {
+		t.Errorf("error does not quote stderr's head: %.200q", msg)
+	}
+}
+
+// headWriter keeps its head, reports every write whole, and quote
+// redacts a secret its cut splits.
+func TestHeadWriter(t *testing.T) {
+	w := toolOutput()
+	for i := 0; i < 64; i++ {
+		n, err := w.Write(bytes.Repeat([]byte("z"), 64<<10))
+		if n != 64<<10 || err != nil {
+			t.Fatalf("Write = %d, %v", n, err)
+		}
+	}
+	if len(w.b) != quotedOutputMax+redactHeadMargin {
+		t.Errorf("kept %d bytes; want %d", len(w.b), quotedOutputMax+redactHeadMargin)
+	}
+	w = toolOutput()
+	_, _ = w.Write([]byte(strings.Repeat("a", quotedOutputMax-4) + " token=QzHeadCut0123456789 tail"))
+	if q := w.quote(); strings.Contains(q, "QzHead") || len(q) > quotedOutputMax {
+		t.Errorf("quote: %d bytes, ends %q", len(q), q[max(0, len(q)-40):])
+	}
+}
+
+// recordText bounds a long failure's text before it redacts it: a record
+// of a megabytes-long error is its redacted head.
+func TestRecordTextBoundsBeforeRedacting(t *testing.T) {
+	s := strings.Repeat("password=QzRecordLong0123 ", 80<<10)
+	start := time.Now()
+	got := recordText(s)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("recordText of %d bytes took %v", len(s), d)
+	}
+	if len(got) > groupReasonMax || strings.Contains(got, "QzRecord") {
+		t.Errorf("recordText: %d bytes, %.120q", len(got), got)
 	}
 }

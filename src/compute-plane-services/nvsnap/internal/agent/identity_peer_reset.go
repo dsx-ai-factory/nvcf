@@ -46,7 +46,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -214,9 +213,10 @@ var runNetUnlock = func(ctx context.Context, ns netns.NsHandle, criu, imagesDir 
 	defer cancel()
 	cmd := netUnlockCmd(cctx, criu, imagesDir)
 	cmd.ExtraFiles = []*os.File{f}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("criu net-unlock: %w (output: %s; log: %s)", err, strings.TrimSpace(string(out)),
+	out := toolOutput()
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("criu net-unlock: %w (output: %s; log: %s)", err, out.quote(),
 			tailOfFile(filepath.Join(imagesDir, "net-unlock-source.log"), 6))
 	}
 	return nil

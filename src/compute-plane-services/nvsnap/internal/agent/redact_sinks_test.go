@@ -1221,3 +1221,24 @@ func TestRedactSinks_FailedCheckpointList(t *testing.T) {
 		assertNoSecret(t, "failed-checkpoint list", cm.Data["c1"], markCaller)
 	})
 }
+
+// A short 502 whose body holds an unclosed quote, a line break, then two
+// credential fields separated by a literal \n (the two characters): the
+// second value is not on the wire. The unclosed quote made b608d2518's
+// redactor write a closing quote the text did not have, which turned
+// String's union of its two stages off for the whole text, and left the
+// second key to b608d2518, which took it into the first value
+// (adversarial review, pass 17, P1).
+func TestRedactSinks_HTTP502UnclosedQuoteThenEscapedFields(t *testing.T) {
+	body := `upstream: key="half` + "\n" + `password: ` + synth("QzP17first", "Opaque01") + `\napi_key: ` + synth("QzP17second", "Opaque02")
+	h := redactErrors(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, body)
+	}))
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	got := rr.Body.String()
+	if rr.Code != http.StatusBadGateway || strings.Contains(got, "QzP17") || !strings.Contains(got, "upstream") {
+		t.Errorf("502 reply %d: %q", rr.Code, got)
+	}
+}

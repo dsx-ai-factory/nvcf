@@ -649,9 +649,11 @@ func putEvidence(d map[string]string, key string, evidence redact.Record) {
 }
 
 // recordText is s as a group record keeps a failure's text (its reason, a
-// failure, a stall): redacted, then bounded to groupReasonMax. An error's
-// text can name a signed URL; a failure, a workload's termination message.
+// failure, a stall): its head, redacted (redactHead), to groupReasonMax.
+// An error's text can name a signed URL; a failure, a workload's
+// termination message. Only groupReasonMax and redactHead's margin of it
+// are redacted, so a long text costs no more than a short one.
 // (redact_guard_test.go fails on a record text bounded without it.)
 func recordText(s string) string {
-	return truncate(redact.String(s), groupReasonMax)
+	return redactHead(s, groupReasonMax)
 }

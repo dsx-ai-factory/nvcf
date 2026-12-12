@@ -320,6 +320,24 @@ func quotedValues(s string, re *regexp.Regexp, with string, keyed bool) string {
 			pos += m[3]
 			continue
 		}
+		if m[4] >= 0 && trailingKeyRE.MatchString(s[pos+m[3]:pos+m[4]]) {
+			// Its closing quote follows a key and its separator (token='a
+			// \nsecret='v'): it is that key's value's opening quote, past a
+			// record's end, not this value's close. This value is not
+			// closed: it is replaced to its line's end, as one not closed
+			// on its line is, so the next key's value goes with it.
+			eol := len(s)
+			if k := strings.IndexAny(s[pos+m[3]:], "\r\n"); k >= 0 {
+				eol = pos + m[3] + k
+			}
+			open := s[pos+m[3] : pos+m[3]+1]
+			if open == `\` {
+				open = `\"`
+			}
+			b.WriteString(s[pos:pos+m[3]] + open + Mark)
+			pos = eol
+			continue
+		}
 		b.WriteString(s[pos : pos+m[0]])
 		b.Write(re.ExpandString(nil, with, s[pos:], m))
 		pos += m[1]
@@ -627,13 +645,23 @@ const stagePasses = 16
 // output, so a secret b608String's output does not hold, String's does
 // not either.
 //
-// When b608String's output is not u with spans replaced (one of its
-// rules writes a character u does not have there), step is extra of b608String's output: what extra does only replaces,
-// so that holds too.
+// b608String writes two kinds of bytes u may not hold where it writes
+// them: a closing quote after a Mark, when the value it replaced was not
+// closed (key="half), and "?" before one, for a fragment's "#"
+// (b608Spans). Both are aligned as part of the Mark beside them, so one
+// of them anywhere in a text does not turn the union off for the whole
+// text. Before they were, an unclosed quote or a fragment anywhere made
+// step extra of b608String's output, and b608String takes a value on
+// through an escaped line break into the next key (password: a\napi_key:
+// v is one value to it, then v), which extra could no longer see.
+//
+// When b608String's output is still not u with spans replaced, step is
+// extra of b608String's output: what extra does only replaces, so that
+// holds too. TestB608SpansAlign holds that it is not reached.
 func step(s string) string {
 	b := b608String(s)
 	u := b608ansiRE.ReplaceAllString(s, "")
-	spans, ok := spansOf(u, b)
+	spans, ok := b608Spans(u, b)
 	if !ok {
 		return extra(b)
 	}
@@ -649,7 +677,12 @@ func step(s string) string {
 
 // span is the bytes [start, end) of a text, replaced by Mark: what one
 // Mark of an output stands for. It may be empty (start == end).
-type span struct{ start, end int }
+type span struct {
+	start, end int
+	// pre and post are what is written before and after its Mark:
+	// what b608String wrote beside it that u does not hold (b608Spans).
+	pre, post string
+}
 
 // spansOf is where out's Marks are in u: out split at its Marks into
 // pieces, the first starts u, the last ends it, and each other is found
@@ -671,10 +704,99 @@ func spansOf(u, out string) (spans []span, ok bool) {
 		if k < 0 {
 			return nil, false
 		}
-		spans = append(spans, span{pos, pos + k})
+		spans = append(spans, span{start: pos, end: pos + k})
 		pos += k + len(p)
 	}
-	return append(spans, span{pos, limit}), true
+	return append(spans, span{start: pos, end: limit}), true
+}
+
+// b608Spans is spansOf for b608String's output: a piece of it after a
+// Mark may start with a closing quote (", ' or \") that u does not have
+// there, and a piece before a Mark may end in a "?" that is a "#" in u.
+// Each piece is found as it is or without those bytes, whichever ends
+// first in u (the one that keeps more, on a tie); the bytes left out are
+// in the span beside it, and the span writes them back beside its Mark
+// (pre, post), as b608String wrote them. What is kept of u is still a
+// substring of a piece of out, so a secret out does not hold, the
+// spans' text does not either.
+func b608Spans(u, out string) (spans []span, ok bool) {
+	pieces := strings.Split(out, Mark)
+	if len(pieces) == 1 {
+		return nil, out == u
+	}
+	last := len(pieces) - 1
+	spans = make([]span, last)
+	var first, end piece
+	okFirst, okEnd := false, false
+	for _, v := range b608Variants(pieces[0], false, true) {
+		if strings.HasPrefix(u, v.s) {
+			first, okFirst = v, true
+			break
+		}
+	}
+	for _, v := range b608Variants(pieces[last], true, false) {
+		if strings.HasSuffix(u, v.s) && len(first.s)+len(v.s) <= len(u) {
+			end, okEnd = v, true
+			break
+		}
+	}
+	if !okFirst || !okEnd {
+		return nil, false
+	}
+	spans[0].pre = first.trail
+	spans[last-1].post = end.lead
+	pos, limit := len(first.s), len(u)-len(end.s)
+	for i := 1; i < last; i++ {
+		at, best := -1, piece{}
+		for _, v := range b608Variants(pieces[i], true, true) {
+			k := strings.Index(u[pos:limit], v.s)
+			if k >= 0 && (at < 0 || k+len(v.s) < at+len(best.s)) {
+				at, best = k, v
+			}
+		}
+		if at < 0 {
+			return nil, false
+		}
+		spans[i-1].start, spans[i-1].end = pos, pos+at
+		spans[i-1].post = best.lead
+		spans[i].pre = best.trail
+		pos += at + len(best.s)
+	}
+	spans[last-1].start, spans[last-1].end = pos, limit
+	return spans, true
+}
+
+// piece is a piece of b608String's output as it is found in u: s, after
+// lead (a closing quote b608String wrote after a Mark) and before trail
+// (a "?" it wrote before one), which u does not hold there.
+type piece struct{ s, lead, trail string }
+
+// b608Variants is p, then p without what b608String may have written at
+// its ends that u does not hold: a closing quote at its start (after a
+// Mark: lead), a "?" at its end (before one: trail). The longest is
+// first.
+func b608Variants(p string, lead, trail bool) []piece {
+	vs := []piece{{s: p}}
+	if (!lead || p == "" || p[0] != '"' && p[0] != '\'' && p[0] != '\\') && (!trail || !strings.HasSuffix(p, "?")) {
+		return vs // nothing written that u may not hold: the common case
+	}
+	if lead {
+		for _, q := range []string{`\"`, `"`, `'`} {
+			if strings.HasPrefix(p, q) {
+				vs = append(vs, piece{s: p[len(q):], lead: q})
+				break
+			}
+		}
+	}
+	if trail {
+		for _, v := range vs {
+			if strings.HasSuffix(v.s, "?") {
+				vs = append(vs, piece{s: v.s[:len(v.s)-1], lead: v.lead, trail: "?"})
+			}
+		}
+	}
+	sort.SliceStable(vs, func(i, j int) bool { return len(vs[i].s) > len(vs[j].s) })
+	return vs
 }
 
 // withSpans is u with spans replaced by Mark, those that overlap or touch
@@ -686,10 +808,18 @@ func withSpans(u string, spans []span) string {
 	for i := 0; i < len(spans); {
 		cur := spans[i]
 		for i++; i < len(spans) && spans[i].start <= cur.end; i++ {
-			cur.end = max(cur.end, spans[i].end)
+			if spans[i].start == cur.start && cur.pre == "" {
+				cur.pre = spans[i].pre
+			}
+			switch {
+			case spans[i].end > cur.end:
+				cur.end, cur.post = spans[i].end, spans[i].post
+			case spans[i].end == cur.end && cur.post == "":
+				cur.post = spans[i].post
+			}
 		}
 		b.WriteString(u[pos:cur.start])
-		b.WriteString(Mark)
+		b.WriteString(cur.pre + Mark + cur.post)
 		pos = cur.end
 	}
 	b.WriteString(u[pos:])
