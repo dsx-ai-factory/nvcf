@@ -72,6 +72,12 @@ func SessionID(s *Session) string {
 	return sessionID(s.Record, s.Claim, s.CreatedAt)
 }
 
+// OfSession reports whether pod p was admitted for record key under the
+// session whose SessionID is id.
+func OfSession(p *corev1.Pod, key, id string) bool {
+	return p.Annotations[SessionAnnotation] == key && p.Annotations[SessionIDAnnotation] == id
+}
+
 func sessionID(record, claim string, createdAt time.Time) string {
 	return record + "/" + claim + "@" + createdAt.UTC().Format(time.RFC3339Nano)
 }
@@ -528,8 +534,12 @@ func (s *Sessions) EndRestore(ctx context.Context, ns string, mine *Session, to,
 			return false, nil
 		}
 		d["state"], d["decidedAt"] = to, s.now().UTC().Format(time.RFC3339Nano)
-		if to == SessionCold {
+		switch to {
+		case SessionCold:
 			d["reason"] = truncate(why, SessionReasonMax)
+		case SessionPending:
+			// Its restore never ran: no attempt holds it.
+			delete(d, restorerKey)
 		}
 		moved = true
 		return true, nil
@@ -538,6 +548,47 @@ func (s *Sessions) EndRestore(ctx context.Context, ns string, mine *Session, to,
 		return false, nil
 	}
 	return moved, err
+}
+
+// EndRestored ends attempt done's restored session cold with why, only
+// while it is still done's (owned): its restore ran, and its pods cannot
+// serve. It reports whether this call moved it.
+func (s *Sessions) EndRestored(ctx context.Context, ns string, done *Session, why string) (bool, error) {
+	moved := false
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		moved = false
+		cur, err := sessionFrom(&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SessionName(ns)}, Data: d})
+		if err != nil || !owned(cur, done, SessionRestored) {
+			return false, nil
+		}
+		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)
+		moved = true
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return moved, err
+}
+
+// FlipColdIn ends namespace ns's pending session cold with why, only while
+// it is the session whose SessionID is id: a slot claimed in a session
+// that was reset since decides nothing of the newer one.
+func (s *Sessions) FlipColdIn(ctx context.Context, ns, id, why string) (bool, error) {
+	flipped := false
+	err := s.update(ctx, ns, func(d map[string]string) (bool, error) {
+		flipped = false
+		if id == "" || d["state"] != SessionPending || sessionIDOf(d) != id {
+			return false, nil
+		}
+		d["state"], d["reason"], d["decidedAt"] = SessionCold, truncate(why, SessionReasonMax), s.now().UTC().Format(time.RFC3339Nano)
+		flipped = true
+		return true, nil
+	})
+	if apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	return flipped, err
 }
 
 // Mark moves namespace ns's session from one state to another; false when
@@ -756,11 +807,12 @@ func (s *Sessions) Admit(ctx context.Context, pod *corev1.Pod, rec Record, live 
 		}
 		return flip(why)
 	}
-	held := heldSlots(live, rec.Key)
+	held := heldSlots(live, rec.Key, SessionID(sess))
 	claimed, claimedIn := -1, ""
 	err = s.update(ctx, ns, func(d map[string]string) (bool, error) {
 		claimed = -1
-		if d["state"] != SessionPending || d["record"] != rec.Key {
+		// Only in the session the slots held were read for.
+		if d["state"] != SessionPending || d["record"] != rec.Key || sessionIDOf(d) != SessionID(sess) {
 			return false, nil
 		}
 		claimedIn = sessionIDOf(d)
@@ -880,13 +932,13 @@ func (s *Sessions) scaleChanged(ctx context.Context, rec Record, ph []*corev1.Po
 	return "", nil
 }
 
-// heldSlots are the slots of record key that a live placeholder in the
-// namespace holds.
-func heldSlots(pods []corev1.Pod, key string) map[int]bool {
+// heldSlots are the slots of record key that a live placeholder admitted
+// under the session whose SessionID is id holds.
+func heldSlots(pods []corev1.Pod, key, id string) map[int]bool {
 	out := map[int]bool{}
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != key {
+		if p.DeletionTimestamp != nil || Terminal(p) || !OfSession(p, key, id) {
 			continue
 		}
 		if n, err := strconv.Atoi(p.Annotations[SlotAnnotation]); err == nil {

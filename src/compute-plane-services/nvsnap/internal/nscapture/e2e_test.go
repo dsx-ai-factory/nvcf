@@ -44,7 +44,7 @@ func redeploy(t *testing.T, s *Sessions, sh shape, ns, salt string, rec Record) 
 		if err != nil || !a.Restore {
 			t.Fatalf("admit member %d (%s): %+v %v", i, p.Name, a, err)
 		}
-		live = append(live, admitted(sub, rec.Key, a.Slot, p.Name))
+		live = append(live, admittedIn(sub, rec.Key, a, p.Name))
 	}
 	return live
 }

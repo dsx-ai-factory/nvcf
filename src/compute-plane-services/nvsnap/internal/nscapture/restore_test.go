@@ -46,6 +46,10 @@ type fakeRestorer struct {
 	onRestore func()
 	// recorded counts RecordRestored calls whose owns held.
 	recorded int
+	// completed counts Complete calls whose owns held; completeErr fails
+	// them.
+	completed   int
+	completeErr error
 }
 
 func (f *fakeRestorer) Running(p *corev1.Pod) bool {
@@ -86,6 +90,26 @@ func (f *fakeRestorer) RecordRestored(ctx context.Context, _ Record, _ []*corev1
 	if err == nil && ok {
 		f.recorded++
 	}
+}
+
+func (f *fakeRestorer) Complete(ctx context.Context, _ Record, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
+	ok, err := owns(ctx)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err != nil || !ok {
+		return errors.New("lost the session")
+	}
+	f.completed++
+	if f.completeErr != nil {
+		return f.completeErr
+	}
+	if f.done == nil {
+		f.done = map[string]bool{}
+	}
+	for _, p := range ph {
+		f.done[p.Name] = true
+	}
+	return nil
 }
 
 func (f *fakeRestorer) Delete(_ context.Context, p *corev1.Pod) error {
@@ -129,7 +153,7 @@ func admitAll(t *testing.T, b *sessionBed, ns string, pods *[]corev1.Pod) {
 		if err != nil || !a.Restore {
 			t.Fatalf("admit %d: %+v %v", i, a, err)
 		}
-		*pods = append(*pods, admitted(sub, b.rec.Key, a.Slot, p.Name))
+		*pods = append(*pods, admittedIn(sub, b.rec.Key, a, p.Name))
 	}
 }
 
@@ -236,7 +260,7 @@ func collisionBed(t *testing.T) (*sessionBed, *RestoreDriver, *fakeRestorer, *[]
 				return
 			}
 			gen++
-			q := admitted(sub, b.rec.Key, a.Slot, tmpl.Name)
+			q := admittedIn(sub, b.rec.Key, a, tmpl.Name)
 			q.UID = types.UID(fmt.Sprintf("uid-%s-%d", tmpl.Name, gen))
 			*pods = append(*pods, q)
 		}
@@ -852,7 +876,7 @@ func TestRestoreIntoANewNamespaceWhosePodsNameIt(t *testing.T) {
 		if err != nil || !a.Restore {
 			t.Fatalf("%s: %+v %v", p.Name, a, err)
 		}
-		live = append(live, admitted(sub, b.rec.Key, a.Slot, p.Name))
+		live = append(live, admittedIn(sub, b.rec.Key, a, p.Name))
 	}
 }
 
@@ -1221,7 +1245,7 @@ func TestDriveChecksTheScaleOfEveryOwner(t *testing.T) {
 			if err != nil || !a.Restore {
 				t.Fatalf("admit %d: %+v %v", i, a, err)
 			}
-			*pods = append(*pods, admitted(sub, b.rec.Key, a.Slot, p.Name))
+			*pods = append(*pods, admittedIn(sub, b.rec.Key, a, p.Name))
 		}
 	}
 	admitAll2()

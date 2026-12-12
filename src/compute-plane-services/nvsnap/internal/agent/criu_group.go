@@ -2506,10 +2506,13 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		uids := make([]string, 0, len(ranks))
 		for _, p := range ranks {
 			if merr := a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, log); merr != nil {
-				// Restored, and never Ready unmarked: its pods are
-				// deleted and their replacements restore again; the
-				// capture is not at fault.
-				c.failGroup(ctx, leader, key, false, merr, log)
+				// Restored, and never Ready unmarked: every rank of
+				// the attempt is deleted, the ones already marked too
+				// (a marked rank left running would serve beside cold
+				// replacements), and their replacements restore again;
+				// the capture is not at fault.
+				c.observeRestore(key, leader, a.podGPU(ctx, leader), gpuRanks(ranks), metrics.RestoreNotRun, merr, 0, log)
+				c.endGroup(ctx, leader, key, false, true, merr, log)
 				return
 			}
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])

@@ -672,7 +672,7 @@ func TestRestoreElsewhereStartsDependentMembersCold(t *testing.T) {
 		if !a.Restore {
 			t.Fatalf("%s: %+v", p.Name, a)
 		}
-		*pods = append(*pods, admitted(sub, b.rec.Key, a.Slot, p.Name))
+		*pods = append(*pods, admittedIn(sub, b.rec.Key, a, p.Name))
 	}
 	out, detail, err := d.Drive(context.Background(), "sr-new", view)
 	if err != nil || out != OutcomeRestored {

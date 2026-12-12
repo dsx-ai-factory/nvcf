@@ -205,6 +205,9 @@ go_library(
 
 go_test(
     name = "agent_test",
+    # The package's tests take about 5 minutes on one core (go test: 317 s
+    # locally), past the default 300 s "moderate" timeout under CI load.
+    timeout = "long",
     srcs = [
         "advertise_test.go",
         "alert_rules_test.go",
@@ -313,6 +316,7 @@ go_test(
         "ns_quiesce_refusal_test.go",
         "ns_registrations_test.go",
         "ns_restore_drive_test.go",
+        "ns_restore_review_test.go",
         "ns_worker_hold_test.go",
         "nsenter_fd_test.go",
         "nvidia_smi_test.go",

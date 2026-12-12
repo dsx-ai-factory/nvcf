@@ -1682,6 +1682,11 @@ func coldVerifyFailed(d map[string]string, key string, sess *nscapture.Session) 
 type nsRestoreEngine struct {
 	n   *nsCapture
 	log *logrus.Entry
+	// later and finished are the last Restore's, for Complete: the
+	// registrations left for after it, and when it finished (the restored
+	// marks' time).
+	later    []pendingRegistration
+	finished time.Time
 }
 
 func (e *nsRestoreEngine) Running(p *corev1.Pod) bool {
@@ -1712,47 +1717,49 @@ func nsRestoreRequest(rec nscapture.Record, ph []*corev1.Pod) GroupRestoreReques
 	return req
 }
 
-func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) error {
+// beforeRestore is what a namespace restore checks and prepares before it
+// runs: it only reads. moves and names are the Services a restore into
+// another namespace leads to the new one; later, the registrations
+// written once the restore succeeded (Complete).
+func (e *nsRestoreEngine) beforeRestore(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) (moves string, names []serviceName, later []pendingRegistration, err error) {
 	a, c := e.n.a, e.n.c
 	// Every placeholder's restore is its own to ask for (restore_trust.go).
 	for _, p := range ph {
 		why, err := c.restoreRefusal(ctx, p)
 		if err != nil {
-			return err
+			return "", nil, nil, err
 		}
 		if why != "" {
-			return fmt.Errorf("placeholder %s: %s", p.Name, why)
+			return "", nil, nil, fmt.Errorf("placeholder %s: %s", p.Name, why)
 		}
 	}
 	if why := c.groupDriverMismatch(ctx, rec.Key, ph); why != "" {
-		return fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
+		return "", nil, nil, fmt.Errorf("%w: %s", errCheckpointUnavailable, why)
 	}
 	// Into another namespace, the captured namespace's Services lead to
 	// the new namespace's (restore_services.go), or the restore is
 	// refused before anything is restored.
-	var moves string
-	var names []serviceName
 	if to := ph[0].Namespace; rec.Namespace != "" && rec.Namespace != to {
 		// Every namespace's: a moved address must be held by no other
 		// Service in the cluster (movesCrossTargets).
 		svcs, err := a.kubeClient.CoreV1().Services(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return fmt.Errorf("list the cluster's Services: %w", err)
+			return "", nil, nil, fmt.Errorf("list the cluster's Services: %w", err)
 		}
 		slices, err := a.kubeClient.DiscoveryV1().EndpointSlices(to).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return fmt.Errorf("list the EndpointSlices of %s: %w", to, err)
+			return "", nil, nil, fmt.Errorf("list the EndpointSlices of %s: %w", to, err)
 		}
 		pods, err := a.kubeClient.CoreV1().Pods(to).List(ctx, metav1.ListOptions{})
 		if err != nil {
-			return fmt.Errorf("list the pods of %s: %w", to, err)
+			return "", nil, nil, fmt.Errorf("list the pods of %s: %w", to, err)
 		}
 		own := map[string]bool{}
 		for _, p := range ph {
 			own[p.Name] = true
 		}
 		if moves, names, err = crossNamespaceServices(rec.Namespace, to, rec.Services, svcs.Items, slices.Items, pods.Items, own); err != nil {
-			return err
+			return "", nil, nil, err
 		}
 	}
 	// Checked before the restore, written after it, as a v1 group
@@ -1760,9 +1767,44 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 	// Kubernetes is routed to only once its registration names its
 	// placeholder and its engine is restored. One that cannot be, the
 	// namespace starts cold rather than restore unreachable.
-	later, err := a.writeNamespaceRegistrations(ctx, rec, ph)
+	later, err = a.writeNamespaceRegistrations(ctx, rec, ph)
 	if err != nil {
-		return fmt.Errorf("registrations: %w", err)
+		return "", nil, nil, fmt.Errorf("registrations: %w", err)
+	}
+	return moves, names, later, nil
+}
+
+// restoreCheckRetry bounds the retries of a namespace restore's checks
+// before it runs (beforeRestore) that fail for a reason that may pass.
+var restoreCheckRetry = struct{ first, most, total time.Duration }{time.Second, 4 * time.Second, time.Minute}
+
+// restoreRan is an error of a restore that ran: never one the driver
+// tries again (nscapture.TransientAPIError), whatever API error it holds.
+type restoreRan struct{ msg string }
+
+func (e *restoreRan) Error() string { return e.msg }
+
+func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod) error {
+	a := e.n.a
+	// The checks only read: one that fails for a reason that may pass (a
+	// 429, a 5xx, a timeout) is tried again here, then returned as it is,
+	// and the driver tries the restore again within the session's wait.
+	var moves string
+	var names []serviceName
+	var later []pendingRegistration
+	var err error
+	if rerr := retryUntil(ctx, restoreCheckRetry.first, restoreCheckRetry.most, restoreCheckRetry.total, func() (bool, error) {
+		moves, names, later, err = e.beforeRestore(ctx, rec, ph)
+		if nscapture.TransientAPIError(err) {
+			e.log.WithError(err).Info("namespace restore: a check before the restore failed; trying again")
+			return false, err
+		}
+		return true, nil
+	}); rerr != nil {
+		err = rerr
+	}
+	if err != nil {
+		return err
 	}
 	req := nsRestoreRequest(rec, ph)
 	req.serviceMoves, req.serviceNames = moves, names
@@ -1774,25 +1816,55 @@ func (e *nsRestoreEngine) Restore(ctx context.Context, rec nscapture.Record, ph 
 		// Placeholders that got addresses other members had at capture:
 		// nothing was restored; the driver replaces them, as a v1 group
 		// restore does (replaceColliding).
-		// No registration was written yet (writeRegistrations): nothing
-		// of this attempt's to remove for them.
 		if ac := new(addressCollision); errors.As(err, &ac) {
 			return &nscapture.ReplacePlaceholders{Pods: ac.Pods, Cause: err}
 		}
+		e.log.WithError(err).Warn("namespace restore: the restore failed")
+		return &restoreRan{msg: err.Error()}
+	}
+	e.later, e.finished = later, time.Now()
+	return nil
+}
+
+// errLostSession is a Complete that stopped because the session is no
+// longer its attempt's.
+var errLostSession = errors.New("the session is no longer this restore's")
+
+// Complete is nscapture.RestoreEngine.Complete: the registrations the
+// restore left for after it, then each placeholder's restored mark, bound
+// to its UID (patchPodUID), each write preceded by owns. The driver calls
+// it only once the session is this attempt's, restored, which nothing but
+// this attempt moves on from: no other driver, admission or the session's
+// bounds end a restored session. A mark that cannot be written leaves the
+// pod unable to serve: an error, on which the driver ends the session
+// cold and deletes the pods.
+func (e *nsRestoreEngine) Complete(ctx context.Context, rec nscapture.Record, ph []*corev1.Pod, owns func(context.Context) (bool, error)) error {
+	a := e.n.a
+	still := func() error {
+		ok, err := owns(ctx)
+		if err != nil {
+			return fmt.Errorf("read the session: %w", err)
+		}
+		if !ok {
+			return errLostSession
+		}
+		return nil
+	}
+	if err := still(); err != nil {
 		return err
 	}
-	finished := time.Now() // the restored marks' time
-	if err := a.writeRestoredRegistrations(context.WithoutCancel(ctx), later); err != nil {
-		// Restored, with no route to it: the restore fails, and is not
-		// marked restored.
+	if err := a.writeRestoredRegistrations(ctx, e.later); err != nil {
 		return fmt.Errorf("registrations: %w", err)
 	}
-	// Each mark is bound to the UID of a pod this restore restored into
-	// (patchPodUID): it says what those pods are, and touches no other.
-	// One that cannot be written fails the restore: the pod would never
-	// be Ready, and the driver ends the attempt cold (coldMine).
+	finished := e.finished
+	if finished.IsZero() {
+		finished = time.Now()
+	}
 	for _, p := range ph {
-		if err := a.markRestored(context.WithoutCancel(ctx), p.Namespace, p.Name, p.UID, finished, e.log); err != nil {
+		if err := still(); err != nil {
+			return err
+		}
+		if err := a.markRestored(ctx, p.Namespace, p.Name, p.UID, finished, e.log); err != nil {
 			return err
 		}
 	}

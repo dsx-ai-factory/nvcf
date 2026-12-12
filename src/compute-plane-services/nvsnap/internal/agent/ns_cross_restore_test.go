@@ -208,8 +208,18 @@ func TestNSDriveUsesTheView(t *testing.T) {
 	defer cancel()
 	view, _, _ := b.rec.For("b")
 	scale := viewScale{}
+	cfg := nscapture.DefaultConfig()
+	n := &nsCapture{a: b.a, c: b.c, cfg: cfg, sessions: &nscapture.Sessions{Client: b.kc, Namespace: b.a.criuFailedNamespace(), Config: cfg, Scale: scale}}
+	if err := n.sessions.Reset(ctx, "b", b.rec.Key, "claim-1"); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := n.sessions.Get(ctx, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i, id := range view.Checkpoints {
 		p := b.placeholder("b", "ph-"+id, strconv.Itoa(i), id, id == "ck-w")
+		p.Annotations[nscapture.SessionIDAnnotation] = nscapture.SessionID(sess)
 		// Its controller, as admission found it: the driver reads its
 		// /scale again before the restore.
 		s := view.Slots[i]
@@ -221,11 +231,6 @@ func TestNSDriveUsesTheView(t *testing.T) {
 		}
 	}
 	b.holdInstance(t, "b")
-	cfg := nscapture.DefaultConfig()
-	n := &nsCapture{a: b.a, c: b.c, cfg: cfg, sessions: &nscapture.Sessions{Client: b.kc, Namespace: b.a.criuFailedNamespace(), Config: cfg, Scale: scale}}
-	if err := n.sessions.Reset(ctx, "b", b.rec.Key, "claim-1"); err != nil {
-		t.Fatal(err)
-	}
 	n.drive(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "b", Name: "ph-ck-etcd"}}, b.rec.Key)
 	s, err := n.sessions.Get(context.Background(), "b")
 	if err != nil || s == nil || s.State != nscapture.SessionCold || !strings.Contains(s.Reason, "held by pod w-other") {

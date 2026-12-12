@@ -26,8 +26,18 @@ type RestoreEngine interface {
 	// one group; an error leaves none of them serving. A
 	// *ReplacePlaceholders error says the restore did not start because
 	// of where some placeholders are: they are replaced, and the restore
-	// tried again in their replacements.
+	// tried again in their replacements. An error that may pass
+	// (TransientAPIError) says nothing was restored: the session goes
+	// back to pending and the restore is tried again within its wait. An
+	// error from the restore itself, or after it, is never one.
 	Restore(ctx context.Context, rec Record, placeholders []*corev1.Pod) error
+	// Complete makes the placeholders a restore restored into serve (the
+	// agent writes their registrations, then marks them restored), once
+	// the session says the restore is this attempt's, restored
+	// (Sessions.EndRestore), which nothing but this attempt moves on from.
+	// owns is checked right before each write. An error leaves them
+	// unable to serve: the driver ends the session cold and deletes them.
+	Complete(ctx context.Context, rec Record, placeholders []*corev1.Pod, owns func(context.Context) (bool, error)) error
 	// Delete deletes a placeholder that will not be restored, bound to
 	// its UID; its controller replaces it, and the replacement is
 	// admitted cold by the session.
@@ -167,7 +177,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 			// A restore that finished but was never marked (its driver
 			// stopped between the two): every slot's placeholder carries
 			// its restore, so the session is restored.
-			pods, err := d.Pods(ctx, ns)
+			pods, err := d.sessionPods(ctx, ns, rec, bound)
 			if err != nil {
 				return "", "", err
 			}
@@ -201,7 +211,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		default:
 			return OutcomeElsewhere, "session " + sess.State, nil
 		}
-		pods, err := d.Pods(ctx, ns)
+		pods, err := d.sessionPods(ctx, ns, rec, bound)
 		if err != nil {
 			return "", "", err
 		}
@@ -260,7 +270,7 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 		// stopped before it deleted them, or a delete failed): deleted
 		// again, and nothing restores until they are gone.
 		if live := liveReplacing(pods, sess.Replacing); len(live) > 0 {
-			d.deleteOwned(context.WithoutCancel(ctx), ns, sess, live)
+			d.deleteOwned(context.WithoutCancel(ctx), ns, sess, live, false)
 			if err := d.sleep(ctx, wait); err != nil {
 				return "", "", err
 			}
@@ -332,28 +342,79 @@ func (d *RestoreDriver) Drive(ctx context.Context, ns string, rec Record) (outco
 				wait = poll
 				continue
 			}
+			if TransientAPIError(rerr) {
+				// Nothing was restored (RestoreEngine.Restore): back to
+				// pending, only while the session is still this
+				// attempt's, and tried again within the session's wait,
+				// as a /scale read that failed is.
+				d.warn("the restore's checks failed before it ran; trying again", rerr)
+				if _, err := d.Sessions.EndRestore(context.WithoutCancel(ctx), ns, &mine, SessionPending, ""); err != nil {
+					return "", "", err
+				}
+				if err := d.sleep(ctx, wait); err != nil {
+					return "", "", err
+				}
+				wait = min(2*wait, maxPoll)
+				continue
+			}
 			if out, detail, done, err := d.coldMine(ctx, ns, rec, &mine, ph, "the restore failed: "+rerr.Error()); done {
 				return out, detail, err
 			}
 			continue
 		}
-		moved, err = d.Sessions.EndRestore(context.WithoutCancel(ctx), ns, &mine, SessionRestored, "")
-		if err != nil {
-			return OutcomeRestored, "restored; the session could not be marked: " + err.Error(), nil
+		return d.finish(ctx, ns, rec, &mine, ph, time.Since(t0))
+	}
+}
+
+// finish ends attempt mine, whose restore into ph ran without error. The
+// session moves to restored only while it is still mine's
+// (Sessions.EndRestore); then, as the session is now:
+//
+//   - mine's, restored (this driver moved it, or another that found every
+//     placeholder restored): the pods are made to serve (Engine.Complete)
+//     and recorded (Engine.RecordRestored). Nothing but this attempt
+//     moves a restored session on, so the writes, each preceded by owns,
+//     land only on this attempt's pods while the session is this
+//     attempt's. A Complete that fails deletes the pods, restored ones
+//     too, then ends the session cold (Sessions.EndRestored).
+//   - mine's, ended cold meanwhile (past its bound, by another driver):
+//     its pods ran a restore of a session that starts cold, and nothing
+//     else ends them (deleteOwned skips restored pods otherwise), so
+//     they are deleted, each by UID, restored ones too.
+//   - a newer attempt's: nothing is written or deleted.
+func (d *RestoreDriver) finish(ctx context.Context, ns string, rec Record, mine *Session, ph []*corev1.Pod, took time.Duration) (outcome, detail string, err error) {
+	bg := context.WithoutCancel(ctx)
+	if _, err := d.Sessions.EndRestore(bg, ns, mine, SessionRestored, ""); err != nil {
+		return OutcomeRestored, "restored; the session could not be marked: " + err.Error(), nil
+	}
+	cur, err := d.Sessions.Get(bg, ns)
+	if err != nil {
+		return OutcomeRestored, "restored; the session could not be read again: " + err.Error(), nil
+	}
+	done, cold := *mine, *mine
+	done.State, cold.State = SessionRestored, SessionCold
+	switch {
+	case owned(cur, &done, SessionRestored):
+		owns := func(ctx context.Context) (bool, error) { return d.Sessions.Owns(ctx, ns, &done, SessionRestored) }
+		if cerr := d.Engine.Complete(bg, rec, ph, owns); cerr != nil {
+			// Its pods first, restored ones too, while the session is
+			// still this attempt's: a session write that fails then
+			// leaves no restored pod beside cold replacements (a
+			// restored session admits replacements cold).
+			why := "the restore ran, but its pods cannot serve: " + cerr.Error()
+			d.deleteOwned(bg, ns, &done, ph, true)
+			if _, err := d.Sessions.EndRestored(bg, ns, &done, why); err != nil {
+				return OutcomeCold, why + "; the session could not be marked cold: " + err.Error(), nil
+			}
+			return OutcomeCold, why, nil
 		}
-		// Recorded whether this driver marked the session or another one
-		// marked it for this attempt (every placeholder restored, above):
-		// each write is fenced on the session being this attempt's,
-		// restored (Owns), so a newer attempt's record is never written.
-		done := mine
-		done.State = SessionRestored
-		d.Engine.RecordRestored(context.WithoutCancel(ctx), rec, ph, time.Since(t0), func(ctx context.Context) (bool, error) {
-			return d.Sessions.Owns(ctx, ns, &done, SessionRestored)
-		})
-		if !moved {
-			return OutcomeRestored, "restored; the session was marked by another driver, or had moved on to a newer attempt", nil
-		}
+		d.Engine.RecordRestored(bg, rec, ph, took, owns)
 		return OutcomeRestored, "", nil
+	case owned(cur, &cold, SessionCold):
+		d.deleteOwned(bg, ns, &cold, ph, true)
+		return OutcomeCold, "the restore ran after its session ended cold: " + cur.Reason, nil
+	default:
+		return OutcomeRestored, "restored; the session had moved on to a newer attempt, left as it is", nil
 	}
 }
 
@@ -385,7 +446,7 @@ func (d *RestoreDriver) coldMine(ctx context.Context, ns string, rec Record, min
 	}
 	decided := *mine
 	decided.State = SessionCold
-	d.deleteOwned(bg, ns, &decided, ph)
+	d.deleteOwned(bg, ns, &decided, ph, false)
 	return OutcomeCold, why, true, nil
 }
 
@@ -450,7 +511,7 @@ func (d *RestoreDriver) replace(ctx context.Context, ns string, rec Record, mine
 	// (Session.Replacing).
 	replaced := *mine
 	replaced.State, replaced.Restorer = SessionPending, ""
-	d.deleteOwned(bg, ns, &replaced, victims)
+	d.deleteOwned(bg, ns, &replaced, victims, false)
 	return "", "", false, nil
 }
 
@@ -483,6 +544,26 @@ func newRestorer() string {
 	return hex.EncodeToString(b)
 }
 
+// sessionPods are namespace ns's pods, less those admitted for record rec
+// under another session than bound (OfSession): a placeholder an earlier
+// session of the record admitted holds no slot of this one, and is
+// neither waited for, restored into nor counted as restored.
+func (d *RestoreDriver) sessionPods(ctx context.Context, ns string, rec Record, bound *Session) ([]corev1.Pod, error) {
+	pods, err := d.Pods(ctx, ns)
+	if err != nil {
+		return nil, err
+	}
+	id := SessionID(bound)
+	out := pods[:0:0]
+	for _, p := range pods {
+		if p.Annotations[SessionAnnotation] == rec.Key && !OfSession(&p, rec.Key, id) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 // restoredBySlot returns, by slot of rec, a live placeholder among pods
 // whose restore was recorded (RestoreEngine.Restored); nil unless every
 // slot has one.
@@ -513,24 +594,25 @@ func (d *RestoreDriver) deletePlaceholders(ctx context.Context, ns string, rec R
 	var ph []*corev1.Pod
 	for i := range pods {
 		p := &pods[i]
-		if p.DeletionTimestamp != nil || Terminal(p) || p.Annotations[SessionAnnotation] != rec.Key {
+		if p.DeletionTimestamp != nil || Terminal(p) || !OfSession(p, rec.Key, SessionID(decided)) {
 			continue
 		}
 		ph = append(ph, p)
 	}
-	d.deleteOwned(context.WithoutCancel(ctx), ns, decided, ph)
+	d.deleteOwned(context.WithoutCancel(ctx), ns, decided, ph, false)
 }
 
 // deleteOwned deletes placeholders ph of the attempt mine, never one that
-// was restored. Each delete is bound to the pod's UID (Engine.Delete) and
+// was restored unless restoredToo (pods of mine's own restore, which no
+// one else ends). Each delete is bound to the pod's UID (Engine.Delete) and
 // made only while the session is still mine's, read right before it
 // (Sessions.Owns): once a newer attempt has the namespace, nothing more
 // is deleted. Before the first delete the session records it
 // (Sessions.MembersDeletedOwned: what replaces them is created after).
-func (d *RestoreDriver) deleteOwned(ctx context.Context, ns string, mine *Session, ph []*corev1.Pod) {
+func (d *RestoreDriver) deleteOwned(ctx context.Context, ns string, mine *Session, ph []*corev1.Pod, restoredToo bool) {
 	marked := false
 	for _, p := range ph {
-		if p == nil || d.Engine.Restored(p) {
+		if p == nil || (!restoredToo && d.Engine.Restored(p)) {
 			continue
 		}
 		if ok, err := d.Sessions.Owns(ctx, ns, mine, mine.State); err != nil || !ok {

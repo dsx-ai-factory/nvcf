@@ -171,6 +171,13 @@ func submitted(p corev1.Pod, ns string) *corev1.Pod {
 	return q
 }
 
+// admittedIn is the placeholder admission a made of pod.
+func admittedIn(p *corev1.Pod, key string, a Admission, name string) corev1.Pod {
+	q := admitted(p, key, a.Slot, name)
+	q.Annotations[SessionIDAnnotation] = a.Session
+	return q
+}
+
 // admitted is the placeholder an admission made of pod for slot.
 func admitted(p *corev1.Pod, key string, slot int, name string) corev1.Pod {
 	q := p.DeepCopy()
@@ -199,7 +206,7 @@ func TestSessionAdmitsEveryShapeOncePerSlot(t *testing.T) {
 					t.Fatalf("pod %d got slot %d (seen %v)", i, a.Slot, seen)
 				}
 				seen[a.Slot] = true
-				live = append(live, admitted(pod, b.rec.Key, a.Slot, fmt.Sprintf("p%d", i)))
+				live = append(live, admittedIn(pod, b.rec.Key, a, fmt.Sprintf("p%d", i)))
 			}
 			sess, _ := b.s.Get(ctx, "sr-new")
 			if sess.State != SessionPending || len(sess.Claims) != len(b.rec.Slots) {
@@ -351,7 +358,7 @@ func TestSessionLivePlaceholderHoldsItsSlot(t *testing.T) {
 	b := newSessionBed(t, shapes[2])
 	fe := shapes[2].pods("sr-new", "9")[0]
 	a1, _ := b.s.Admit(ctx, submitted(fe, "sr-new"), b.rec, nil)
-	live := []corev1.Pod{admitted(submitted(fe, "sr-new"), b.rec.Key, a1.Slot, "fe-1")}
+	live := []corev1.Pod{admittedIn(submitted(fe, "sr-new"), b.rec.Key, a1, "fe-1")}
 	// Past the claim's TTL the live pod still holds the slot.
 	b.advance(ClaimTTL + time.Second)
 	a2, _ := b.s.Admit(ctx, submitted(fe, "sr-new"), b.rec, live)
@@ -360,7 +367,7 @@ func TestSessionLivePlaceholderHoldsItsSlot(t *testing.T) {
 	}
 	// A placeholder deleted before the restore frees its slot for its
 	// replacement.
-	gone := admitted(submitted(fe, "sr-new"), b.rec.Key, a2.Slot, "fe-2")
+	gone := admittedIn(submitted(fe, "sr-new"), b.rec.Key, a2, "fe-2")
 	gone.DeletionTimestamp = &metav1.Time{Time: b.clock()}
 	b.advance(ClaimTTL + time.Second)
 	a3, _ := b.s.Admit(ctx, submitted(fe, "sr-new"), b.rec, append(live, gone))
@@ -652,7 +659,7 @@ func TestSessionReplacementTakesItsPredecessorsReservation(t *testing.T) {
 	if err != nil || !a1.Restore {
 		t.Fatalf("first: %+v %v", a1, err)
 	}
-	gone := admitted(submitted(w0, "sr-new"), b.rec.Key, a1.Slot, w0.Name)
+	gone := admittedIn(submitted(w0, "sr-new"), b.rec.Key, a1, w0.Name)
 	gone.DeletionTimestamp = &metav1.Time{Time: b.clock()}
 	b.advance(10 * time.Second)
 

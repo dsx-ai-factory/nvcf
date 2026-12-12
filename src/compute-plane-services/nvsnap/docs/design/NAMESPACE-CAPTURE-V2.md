@@ -582,10 +582,26 @@ cannot serve again.
      marks and registrations are bound to the UIDs of the pods the attempt
      restored into. A restore marks the placeholders it restored into by
      UID (`patchPodUID`), so a same-name replacement is never marked
-     restored. The restored condition, which lets the pod serve, is set
-     only once the annotation landed; a mark that may pass is tried again
-     for up to a minute, and one that never lands fails the restore,
-     which ends cold. The restored pods are recorded by whichever driver
+     restored. The registrations and restored marks are written only
+     after `EndRestore` made the session the attempt's `restored`
+     (`Engine.Complete`), each preceded by `Owns`: nothing but the
+     attempt moves a restored session on, so no stale attempt marks a pod
+     or writes a registration. The restored condition, which lets the pod
+     serve, is set only once the annotation landed; a mark that may pass
+     is tried again for up to a minute. A Complete that fails deletes the
+     attempt's pods, restored ones too, then ends the session cold
+     (`EndRestored`). An attempt whose session was ended cold while it
+     restored (past its bound) deletes its own pods, restored ones too,
+     by UID. The checks before the restore only read: one that fails for
+     a reason that may pass (429, 5xx, a timeout, a reset connection) is
+     tried again in place for up to a minute, then the session goes back
+     to `pending` and the restore is tried again within its wait; only a
+     definite refusal, or a failure of the restore itself, ends it cold.
+     Placeholders of an earlier session of the record (by
+     `nvsnap.io/ns-session-id`) hold no slot of the current one: the
+     driver and admission ignore them. A placeholder that cannot be
+     prepared at admission ends only the session its slot was claimed in
+     (`FlipColdIn`). The restored pods are recorded by whichever driver
      moves the session to `restored`: a driver that finds every
      placeholder restored may mark it before the restoring one does; the
      record write is idempotent and its history entry the restoring

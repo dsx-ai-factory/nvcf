@@ -8,6 +8,8 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,5 +154,59 @@ func TestRestoreHistoryHas(t *testing.T) {
 	recordRestoreHistory(d, "ck", time.Now(), time.Minute, "uid-a")
 	if !restoreHistoryHas(d, "uid-a") || restoreHistoryHas(d, "uid-b") || restoreHistoryHas(d, "") {
 		t.Fatalf("history %q", d[groupRestoresKey])
+	}
+}
+
+// A group restore whose second rank cannot be marked deletes every rank
+// of the attempt, the one already marked included: a marked rank left
+// running beside cold replacements would serve a restored engine with no
+// peers.
+func TestRestoreGroup_AFailedMarkDeletesTheMarkedRanksToo(t *testing.T) {
+	noServiceAccount(t)
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	for i, name := range []string{"kimi-0", "kimi-1"} {
+		p, err := kc.CoreV1().Pods("fn").Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Annotations[webhook.CRIURestoreContainerAnnotation] = "engine"
+		p.Annotations[webhook.CRIUGroupOrdinalAnnotation] = strconv.Itoa(i)
+		p.Annotations[webhook.CRIUGroupSizeAnnotation] = "2"
+		p.Spec.NodeName = "node-" + name
+		p.Status.Phase, p.Status.PodIP = corev1.PodRunning, "10.0.1."+strconv.Itoa(5+i)
+		p.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		if p, err = kc.CoreV1().Pods("fn").Update(ctx, p, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			leader = p
+		}
+	}
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		return &GroupRestoreResult{}, nil
+	}
+	var marked []string
+	kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		pa := act.(k8stesting.PatchAction)
+		if act.GetSubresource() != "" || !strings.Contains(string(pa.GetPatch()), webhook.CRIURestoredAnnotation) {
+			return false, nil, nil
+		}
+		if len(marked) > 0 {
+			return true, nil, errWriteRefused()
+		}
+		marked = append(marked, pa.GetName())
+		return false, nil, nil
+	})
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	if len(marked) != 1 {
+		t.Fatalf("marked %v; the fixture needs one rank marked before the refusal", marked)
+	}
+	if left := remainingPods(t, kc); slices.Contains(left, marked[0]) {
+		t.Fatalf("pods left %v: the rank marked restored (%s) keeps running", left, marked[0])
 	}
 }

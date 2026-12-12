@@ -232,7 +232,7 @@ func TestRestoreWithALeftOutMember(t *testing.T) {
 		if !a.Restore {
 			t.Fatalf("member %s cold: %s", p.Name, a.Reason)
 		}
-		live = append(live, admitted(sub, rec.Key, a.Slot, p.Name))
+		live = append(live, admittedIn(sub, rec.Key, a, p.Name))
 	}
 	if coldPods != 1 {
 		t.Fatalf("cold pods %d", coldPods)
