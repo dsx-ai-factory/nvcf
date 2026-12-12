@@ -79,6 +79,8 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/nvca/enforce/kaischeduler"
 	nvcastorage "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/storage"
 	nvcatypes "github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/types"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvca/pkg/miniservice"
 )
 
 type Reconciler struct {
@@ -627,6 +629,13 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+	// Workload charts must never assume or alter the worker identity. This check runs regardless
+	// of HelmRBACEnforcement and before any infrastructure is created; the admission webhook applies
+	// the same rule as defense in depth. The update path returns a non-terminal error instead.
+	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
+		return reconcile.Result{}, reconcile.TerminalError(
+			fmt.Errorf("workload objects violate worker identity restrictions: %w", err))
+	}
 	// Persist workload config decoded from the rendered workload config ConfigMap so later
 	// reconciles (e.g. status) can source it from the spec.
 	if err := r.saveWorkloadConfig(ctx, ms, workloadConfig); err != nil {
@@ -852,6 +861,16 @@ func (r *Reconciler) doInstall(ctx context.Context,
 		return reconcile.Result{}, reconcile.TerminalError(err)
 	}
 
+	if r.WorkerIdentityEnabled {
+		ready, err := r.ensureUtilsPodWorkerIdentity(ctx, ms, utilsPod)
+		if err != nil {
+			return reconcile.Result{}, err
+		}
+		if !ready {
+			return reconcile.Result{Requeue: true}, nil
+		}
+	}
+
 	infraObjs = append(infraObjs, utilsPod)
 
 	if r.FeatureFlagFetcher.IsAttributeEnabled(featureflag.AttrNVLinkOptimized) &&
@@ -1049,6 +1068,15 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 		return reconcile.Result{Requeue: true}, nil
 	default:
 		log.Error(err, "Non-transient error getting utils pod during workload update")
+		return reconcile.Result{}, err
+	}
+
+	// Same rule as install, but a running workload keeps running: return a non-terminal error, as for
+	// the terminal preparation and apply errors above and below.
+	if err := miniservice.ValidateWorkloadObjects(workloadObjs); err != nil {
+		err = fmt.Errorf("workload objects violate worker identity restrictions: %w", err)
+		log.Error(err, "Updated workload objects rejected. "+
+			"MiniService must be updated with new values to progress update")
 		return reconcile.Result{}, err
 	}
 
