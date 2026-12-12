@@ -1311,7 +1311,7 @@ func TestGroupRestore_Identity(t *testing.T) {
 			}
 			useFakeEtcd(t, f)
 			r0, r1, other := idGroupPlaceholders()
-			kc := fake.NewSimpleClientset(rec, r0, r1, other)
+			kc := fake.NewSimpleClientset(rec, r0, r1, other, sharedNamespace())
 			c := idAgent(kc, true).criuRestorer()
 			for _, p := range []*corev1.Pod{r0, r1} {
 				c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+idKey, "")
@@ -1820,7 +1820,7 @@ func TestGroupRestore_RefusalRetriedOnTheRank(t *testing.T) {
 	}()
 	useFakeEtcd(t, f)
 	r0, r1, other := idGroupPlaceholders()
-	kc := fake.NewSimpleClientset(rec, r0, r1, other)
+	kc := fake.NewSimpleClientset(rec, r0, r1, other, sharedNamespace())
 	c := idAgent(kc, true).criuRestorer()
 	c.a.config.NodeName = "n0"
 	if r1.Spec.NodeName != r0.Spec.NodeName || r0.Spec.NodeName != c.a.config.NodeName {
@@ -2947,7 +2947,7 @@ func groupRefusal(t *testing.T, before func(kc *fake.Clientset)) (kc *fake.Clien
 	var other *corev1.Pod
 	r0, r1, other = idGroupPlaceholders()
 	r1.Spec.NodeName = "n1"
-	kc = fake.NewSimpleClientset(rec, r0, r1, other)
+	kc = fake.NewSimpleClientset(rec, r0, r1, other, sharedNamespace())
 	once := false
 	f.onTimeToLive = func() {
 		if !once && before != nil {

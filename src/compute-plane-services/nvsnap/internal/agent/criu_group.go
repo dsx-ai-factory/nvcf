@@ -2469,13 +2469,19 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// A full record makes room only from entries it held before the
 		// pods were listed (seen) whose pods the list lacks: an entry
 		// another leader commits after the list is never taken for gone.
-		named, full := false, false
+		named, full, stale := false, false, false
+		attempt := groupAttemptKey(leader)
 		var seen []string
 		var gone map[string]bool // computed only once the watched ranks are full
 		var uerr error
 		for {
 			full = false
 			uerr = c.updateGroupRecord(context.WithoutCancel(ctx), key, func(d map[string]string) bool {
+				// A restore another one of the instance superseded
+				// publishes nothing: no record, route or mark.
+				if stale = !attemptCurrent(d[attempt], leader.UID, false); stale {
+					return false
+				}
 				changed := recordRestored(d, id, strings.Join(uids, ","))
 				named = recordOf(d, id)
 				if named {
@@ -2505,6 +2511,13 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 					gone[e] = true
 				}
 			}
+		}
+		if uerr == nil && stale {
+			// Its ranks are the rollout's to delete; only their routes,
+			// this restore's own, go.
+			log.Warn("CRIU group restore: another restore of the instance started while this one ran; publishing nothing")
+			a.unregisterRestoredPods(context.WithoutCancel(ctx), ranks)
+			return
 		}
 		if uerr == nil && full {
 			uerr = fmt.Errorf("%w: the record watches %d running ranks already", errWatchedPodsFull, groupWatchedPodsMax)
@@ -2950,12 +2963,15 @@ func pruneAttempts(d map[string]string) {
 // it (that restore decides; the leader's next event asks again). A driver
 // that is gone or being deleted has lost the instance: the leader takes it
 // over, and that restore's later writes are fenced off (attemptCurrent).
-// Without a record, or one the leader may not act under (or whose tenant
-// check fails: endGroup then records nothing either), there is nothing to
-// fence: the restore goes on, unrecorded. A record that cannot be read or
-// written is an error: the caller retries on the leader's next event.
+// Without a record, or one the leader may not act under (endGroup then
+// records nothing either), there is nothing to fence: the restore goes on,
+// unrecorded. A record or tenant scope that cannot be read, or a record
+// that cannot be written, is an error: the caller retries on the leader's
+// next event.
 func (c *criuAutoRestorer) beginAttempt(ctx context.Context, key string, leader *corev1.Pod) (bool, error) {
-	if why, err := c.groupRecordRefusal(ctx, leader, key); err != nil || why != "" {
+	if why, err := c.groupRecordRefusal(ctx, leader, key); err != nil {
+		return false, err
+	} else if why != "" {
 		// As endGroup, which then records nothing either.
 		return true, nil
 	}
@@ -3076,7 +3092,10 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 	// Without a record it may act under, a restore that ran and failed
 	// blocks the pods' own checkpoints, as when the record is gone.
 	blocked := restoreFailed && fault == nil
-	stale := false
+	// stale: another restore of the instance started since. unknown:
+	// whether one did cannot be told (the record or the pod's tenant
+	// scope could not be read or written).
+	stale, unknown := false, rerr != nil
 	if mayRecord {
 		k := groupAttemptKey(leader)
 		err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
@@ -3098,21 +3117,32 @@ func (c *criuAutoRestorer) endGroup(ctx context.Context, leader *corev1.Pod, key
 			}
 		})
 		if err != nil && !apierrors.IsNotFound(err) {
-			// Whether this restore is still the instance's current one
-			// is not known: nothing written, blocked or deleted; the
-			// next event of the pod ends it again.
-			log.WithError(err).Warn("CRIU group restore: cannot update the group record; trying again on the pod's next event")
-			c.attempted.Delete("restore/" + string(leader.UID))
-			return
+			rerr, unknown = err, true
 		}
-	} else {
-		log.WithError(rerr).WithField("reason", why).Warn("CRIU group restore: not recording the failure on a group record the pod may not act under")
+	} else if !unknown {
+		log.WithField("reason", why).Warn("CRIU group restore: not recording the failure on a group record the pod may not act under")
 	}
 	if stale {
 		log.WithError(cause).Warn("CRIU group restore: another restore of the instance started since; this one writes nothing, blocks nothing and deletes nothing")
 		return
 	}
+	if unknown {
+		// Whether this restore is still the instance's current one is
+		// not known: nothing is recorded and no checkpoint blocked, and
+		// the leader's next event ends it again. A restore that chose its
+		// ranks still ends them (each by its UID, so never a
+		// replacement), and their routes: a later event may never come
+		// (a leader being deleted is not driven again).
+		blocked = false
+		c.attempted.Delete("restore/" + string(leader.UID))
+		if owned == nil {
+			log.WithError(rerr).Warn("CRIU group restore: cannot read or update the group record; ending nothing, trying again on the leader's next event")
+			return
+		}
+		log.WithError(rerr).Warn("CRIU group restore: cannot read or update the group record; recording nothing, ending only the restore's own pods")
+	}
 	switch {
+	case unknown:
 	case restoreFailed && fault != nil:
 		log.WithError(cause).Warn("CRIU group restore failed on a faulty GPU; it is not counted against the capture, and its pods are deleted so their replacements restore again")
 	case !restoreFailed:

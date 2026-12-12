@@ -358,34 +358,107 @@ func TestRestoreGroup_UnreadableAttemptRetries(t *testing.T) {
 	}
 }
 
-// A restore's end whose record cannot be read or written does not know
-// whether it is still the instance's current attempt: it writes, blocks
-// and deletes nothing, and lets the leader's next event end it again.
-func TestEndGroup_UnreadableRecordRetries(t *testing.T) {
-	c, kc, leader := groupFixture(t)
-	ctx := context.Background()
-	saved := groupRecordRetry
-	t.Cleanup(func() { groupRecordRetry = saved })
-	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Millisecond, time.Millisecond, 50*time.Millisecond
-	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+// A restore's end whose record cannot be written, or whose tenant scope
+// cannot be read, does not know whether it is still the instance's
+// current attempt: it records and blocks nothing and releases the attempt.
+// A restore that chose its ranks still ends them, each by its UID; one
+// that did not ends nothing.
+func TestEndGroup_UnknownCurrencyRecordsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fail  func(kc *k8sfake.Clientset)
+		ranks bool
+	}{
+		{"record unwritable, ranks chosen", failRecordUpdate, true},
+		{"record unwritable, ranks not chosen", failRecordUpdate, false},
+		{"tenant scope unreadable, ranks chosen", failNamespaceRead, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, kc, leader := groupFixture(t)
+			ctx := context.Background()
+			saved := groupRecordRetry
+			t.Cleanup(func() { groupRecordRetry = saved })
+			groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Millisecond, time.Millisecond, 50*time.Millisecond
+			setRecord(t, kc, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn"})
+			ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+			tc.fail(kc)
+			c.attempted.Store("restore/"+string(leader.UID), struct{}{})
+			cause := &groupRestoreFailure{err: errors.New("criu restore: exit status 1")}
+			if tc.ranks {
+				c.failRanks(ctx, leader, "k1", ranks, true, cause, logrus.NewEntry(logrus.New()))
+			} else {
+				c.failGroup(ctx, leader, "k1", true, cause, logrus.NewEntry(logrus.New()))
+			}
+			if c.Blocked(ctx, "c0") || c.Blocked(ctx, "c1") {
+				t.Error("checkpoints blocked without knowing the attempt is current")
+			}
+			if d := groupData(t, kc); d["state"] != criuGroupStateVerifying {
+				t.Errorf("state=%q: recorded without knowing the attempt is current", d["state"])
+			}
+			for _, n := range []string{"kimi-0", "kimi-1"} {
+				_, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{})
+				if tc.ranks && !apierrors.IsNotFound(err) {
+					t.Errorf("%s: the restore's own rank was not ended (%v)", n, err)
+				}
+				if !tc.ranks && err != nil {
+					t.Errorf("%s: deleted by a restore that had not chosen its ranks (%v)", n, err)
+				}
+			}
+			if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+				t.Error("the attempt was not released for the leader's next event")
+			}
+		})
+	}
+}
+
+func failRecordUpdate(kc *k8sfake.Clientset) {
 	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		if a.(k8stesting.UpdateAction).GetObject().(metav1.Object).GetName() == criuGroupConfigMapName("k1") {
 			return true, nil, apierrors.NewServiceUnavailable("etcd leader change")
 		}
 		return false, nil, nil
 	})
-	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
-	c.failRanks(ctx, leader, "k1", ranks, true, &groupRestoreFailure{err: errors.New("criu restore: exit status 1")}, logrus.NewEntry(logrus.New()))
-	if c.Blocked(ctx, "c0") || c.Blocked(ctx, "c1") {
-		t.Error("checkpoints blocked with the record unwritten")
-	}
-	for _, n := range []string{"kimi-0", "kimi-1"} {
-		if _, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil {
-			t.Errorf("%s deleted with the record unwritten (%v)", n, err)
+}
+
+func failNamespaceRead(kc *k8sfake.Clientset) {
+	criuScopeCache.Delete("fn")
+	kc.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+	})
+}
+
+// The replacement's restore starts between the collision's record read and
+// its write: the write conflicts, and the retry reads the new attempt and
+// counts and replaces nothing.
+func TestReplaceColliding_SupersededBetweenReadAndWrite(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	uidDeleteKube(kc)
+	ctx := context.Background()
+	startAttempt(t, kc, leader)
+	ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
+	gvr := corev1.SchemeGroupVersion.WithResource("pods")
+	fired := false
+	kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if fired || a.(k8stesting.UpdateAction).GetObject().(metav1.Object).GetName() != criuGroupConfigMapName("k1") {
+			return false, nil, nil
 		}
+		fired = true
+		_ = kc.Tracker().Delete(gvr, "fn", "kimi-0")
+		b := leader.DeepCopy()
+		b.UID, b.ResourceVersion = "b-kimi-0", ""
+		_ = kc.Tracker().Add(b)
+		startAttempt(t, kc, b)
+		return true, nil, apierrors.NewConflict(corev1.Resource("configmaps"), criuGroupConfigMapName("k1"), errors.New("the object has been modified"))
+	})
+	c.replaceColliding(ctx, leader, "k1", ranks, &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	if !fired {
+		t.Fatal("the record was never written")
 	}
-	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
-		t.Error("the attempt was not released for the leader's next event")
+	if d := groupData(t, kc); d["replacements"] != "" {
+		t.Errorf("replacements=%q: the retry after the conflict counted a replacement", d["replacements"])
+	}
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+		t.Errorf("a superseded restore replaced a rank (%v)", err)
 	}
 }
 
@@ -408,9 +481,42 @@ func TestRestoreGroup_SupersededSuccessKeepsTheNewerAttempt(t *testing.T) {
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	c.restoreGroup(rctx, leader, "k1", 2)
-	_, driver, _, ranks := parseAttempt(groupData(t, kc)[groupAttemptKey(leader)])
+	d := groupData(t, kc)
+	_, driver, _, ranks := parseAttempt(d[groupAttemptKey(leader)])
 	if driver != b.UID || ranks != nil {
 		t.Errorf("attempt driver=%s ranks=%v: the superseded restore took the instance back", driver, ranks)
+	}
+	if d[groupRestoredPodsKey] != "" || d[groupWatchedPodsKey] != "" {
+		t.Errorf("restoredPods=%q watchedPods=%q: a superseded restore published its result", d[groupRestoredPodsKey], d[groupWatchedPodsKey])
+	}
+	for _, n := range []string{"kimi-0", "kimi-1"} {
+		if p, err := kc.CoreV1().Pods("fn").Get(ctx, n, metav1.GetOptions{}); err != nil || p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+			t.Errorf("%s: marked restored by a superseded restore, or deleted (%v)", n, err)
+		}
+	}
+}
+
+// A restore whose tenant scope cannot be read when it starts cannot tell
+// whether it may record its attempt: it does nothing and retries.
+func TestRestoreGroup_UnreadableTenantScopeRetries(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	criuScopeCache.Delete("fn")
+	kc.PrependReactor("get", "namespaces", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("apiserver unavailable")
+	})
+	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	c.restoreGroup(rctx, leader, "k1", 2)
+	if rctx.Err() != nil {
+		t.Error("the restore went on without knowing whether it may record its attempt")
+	}
+	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+		t.Error("the attempt was not released for the leader's next event")
+	}
+	if d := groupData(t, kc); d[groupAttemptKey(leader)] != "" {
+		t.Errorf("an attempt was recorded: %q", d[groupAttemptKey(leader)])
 	}
 }
 
