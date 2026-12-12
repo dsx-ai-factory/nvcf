@@ -511,8 +511,8 @@ func TestStringCompoundEnvValue(t *testing.T) {
 	}
 }
 
-// A URL whose password holds a "/" and a "?" or "#" loses all of it; a
-// numeric port and an "@" in the path or query stay as they were.
+// A URL whose password holds a "/" and a "?", "#" or "\\" loses all of
+// it; a numeric port and an "@" in the path or query stay as they were.
 func TestStringSlashedUserinfoWithQueryChars(t *testing.T) {
 	for in, want := range map[string]string{
 		fake("https://u:alpha/bravo?", "QzTail9@host.example/p"): "https://[REDACTED]@host.example/p",
@@ -524,9 +524,20 @@ func TestStringSlashedUserinfoWithQueryChars(t *testing.T) {
 		fake("dial //u:pa/", "QzSlash9@host.example/x"):          "dial //[REDACTED]@host.example/x",
 		"dial //host.example:8443/a@b":                           "dial //host.example:8443/a@b",
 		"see //host.example/p@x":                                 "see //host.example/p@x",
+		fake(`dial //u:pa/ss\`, "QzSlash9@host.example/x"):       "dial //[REDACTED]@host.example/x",
+		fake(`https://u:pa/ss\`, "QzSlash9@host.example/x"):      "https://[REDACTED]@host.example/x",
 	} {
 		if got := String(in); got != want {
 			t.Errorf("String(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// A URL's query ends at a "\\", so a key after an escaped line break
+// (\\n) is still a key: its value is redacted, not left after the query.
+func TestStringURLQueryEndsAtABackslash(t *testing.T) {
+	in := fake(`log https://host.example/p?x=1\npassword: `, "QzAfterUrl9 next")
+	if got := String(in); strings.Contains(got, "QzAfterUrl9") {
+		t.Errorf("String(%q) = %q, leaks the password", in, got)
 	}
 }
