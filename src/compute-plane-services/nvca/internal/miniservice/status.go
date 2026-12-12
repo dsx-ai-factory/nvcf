@@ -519,7 +519,22 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 			Status: metav1.ConditionTrue,
 			Reason: "WorkersReady",
 		})
+		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+			Type:   v1alpha1.MiniServiceConditionWorkerReadyOnce,
+			Status: metav1.ConditionTrue,
+			Reason: "WorkerReady",
+		})
 		return reconcile.Result{}, nil
+	}
+
+	retain := shouldRetainFailedInstance(ms)
+	if retain {
+		// Record the Running phase as ready once before it is replaced with Starting below.
+		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+			Type:   v1alpha1.MiniServiceConditionWorkerReadyOnce,
+			Status: metav1.ConditionTrue,
+			Reason: "WorkerReady",
+		})
 	}
 
 	// At this point the worker container is either progressing towards a ready state,
@@ -551,7 +566,18 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 	workersHealthyCond := meta.FindStatusCondition(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkersHealthy)
 	workerStatusMsg := writeObjectStatuses(ctx, r.Client.Scheme(), []ObjectStatus{utilsStatus}, nil)
 
-	if len(workerIssueReasons) > 0 {
+	if len(workerIssueReasons) > 0 && retain {
+		ms.Status.Phase = v1alpha1.MiniServiceStarting
+		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
+			Type:    v1alpha1.MiniServiceConditionWorkersHealthy,
+			Status:  metav1.ConditionFalse,
+			Reason:  v1alpha1.MiniServiceStatusReasonWorkerUnhealthyRetained,
+			Message: fmt.Sprintf("%s\n%s", strings.Join(workerIssueReasons, ", "), workerStatusMsg),
+		})
+		log.Info("Worker container is unhealthy, retaining instance since RetainFailedInstances is enabled",
+			"workerIssueReasons", workerIssueReasons,
+			"workerStatus", workerStatusMsg)
+	} else if len(workerIssueReasons) > 0 {
 		rerr = reconcile.TerminalError(fmt.Errorf("worker container is in a terminal bad state"))
 		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
 			Type:    v1alpha1.MiniServiceConditionWorkersHealthy,
@@ -562,7 +588,7 @@ func (r *Reconciler) doStatusByWorkerReadiness(
 		log.Error(rerr, "Worker container is in a terminal bad state",
 			"workerIssueReasons", workerIssueReasons,
 			"workerStatus", workerStatusMsg)
-	} else if workersHealthyCond != nil && workersHealthyCond.Status != metav1.ConditionTrue &&
+	} else if !retain && workersHealthyCond != nil && workersHealthyCond.Status != metav1.ConditionTrue &&
 		workersHealthyCond.LastTransitionTime.Add(r.K8sTimeConfig.MaxRunningTimeout).Before(r.now()) {
 		meta.SetStatusCondition(&ms.Status.Conditions, metav1.Condition{
 			Type:    v1alpha1.MiniServiceConditionWorkersHealthy,
@@ -718,6 +744,18 @@ func getFunctionWorkerContainerStatus(utilsPod *corev1.Pod) (corev1.ContainerSta
 		}
 	}
 	return corev1.ContainerStatus{}, false, reconcile.TerminalError(fmt.Errorf("worker container not found"))
+}
+
+// shouldRetainFailedInstance reports whether an unhealthy worker should leave the instance in place
+// rather than fail it: RetainFailedInstances is enabled and the worker has been ready at least once.
+// A Running phase also counts as ready once, for MiniServices that became ready before
+// WorkerReadyOnce existed.
+func shouldRetainFailedInstance(ms *v1alpha1.MiniService) bool {
+	if !ms.Spec.WorkloadConfig.IsFeatureFlagEnabled(featureflag.RetainFailedInstances) {
+		return false
+	}
+	return ms.Status.Phase == v1alpha1.MiniServiceRunning ||
+		meta.IsStatusConditionTrue(ms.Status.Conditions, v1alpha1.MiniServiceConditionWorkerReadyOnce)
 }
 
 func isWorkerContainerName(name string) bool {

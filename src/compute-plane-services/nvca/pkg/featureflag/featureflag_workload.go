@@ -49,6 +49,12 @@ const (
 	// accounting for the health of all workload objects.
 	StatusByWorkerReadiness = "StatusByWorkerReadiness"
 
+	// RetainFailedInstances keeps an instance whose worker container has been ready at least once
+	// instead of terminating it when the worker later degrades, restarts in a loop, or stays not
+	// ready past the pending timeout. The MiniService reports Starting until the worker is ready
+	// again. It only takes effect together with StatusByWorkerReadiness.
+	RetainFailedInstances = "RetainFailedInstances"
+
 	// DisableNVLinkComputeDomain lets a function opt out of ComputeDomain and IMEX channel
 	// resource claim allocation on an NVLinkOptimized cluster. Set this when the function does
 	// not need cross-node NVLink memory sharing, so its Pods are not forced into a one-Pod-per-node
@@ -60,6 +66,7 @@ const (
 // keys are ignored (with a warning) by DecodeWorkloadConfig.
 var workloadFeatureFlagKeys = map[string]struct{}{
 	StatusByWorkerReadiness:    {},
+	RetainFailedInstances:      {},
 	DisableNVLinkComputeDomain: {},
 }
 
