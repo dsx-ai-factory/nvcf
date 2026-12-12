@@ -53,6 +53,9 @@ type refusalBed struct {
 	onPreflight func(ns string)
 	leaders     map[string]*corev1.Pod
 	serial      int
+	// check and detail, when set, are the host preflight's block instead
+	// of the MPTCP socket.
+	check, detail string
 }
 
 func newRefusalBed(t *testing.T, namespaces ...string) *refusalBed {
@@ -72,12 +75,16 @@ func newRefusalBed(t *testing.T, namespaces ...string) *refusalBed {
 		b.mu.Lock()
 		b.preflights[ns]++
 		hook := b.onPreflight
+		check, detail := "socket", "process 7 (nats-server) holds MPTCP sockets"
+		if b.check != "" {
+			check, detail = b.check, b.detail
+		}
 		b.mu.Unlock()
 		if hook != nil {
 			hook(ns)
 		}
 		_ = json.NewEncoder(w).Encode([]PreflightFinding{{Pod: pod, Container: r.URL.Query().Get("container"), Severity: preflightBlock,
-			Check: "socket", Detail: "process 7 (nats-server) holds MPTCP sockets"}})
+			Check: check, Detail: detail}})
 	}))
 	t.Cleanup(srv.Close)
 	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
@@ -681,5 +688,43 @@ func TestCaptureGroup_SettledRefusalWithAnUnwrittenAliasIsRetried(t *testing.T) 
 		if retry != aliasFails {
 			t.Errorf("aliasFails=%v: captureGroup retry=%v, want %v\n%s", aliasFails, retry, aliasFails, logs.String())
 		}
+	}
+}
+
+// A main-thread block is a sample of a process's state (it may be a
+// process seen while it exits): it skips that capture and records no
+// refusal of the namespace (no refused.<UID>), so the configuration does
+// not fall back for good, and the next instance is preflighted again.
+func TestMainThreadBlockRecordsNoRefusal(t *testing.T) {
+	b := newRefusalBed(t, pfrOld)
+	b.mu.Lock()
+	b.check, b.detail = mainThreadCheck, "process 7: "+mainThreadExitedText
+	b.mu.Unlock()
+	ctx := context.Background()
+	scope, err := b.a.criuGroupScope(ctx, pfrOld)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader := b.newLeader(pfrOld)
+	name := criuGroupConfigMapName(criuGroupKeyDriver(criuURI(leader), scope, b.a.keyDriver(ctx)))
+	b.deliver(leader)
+	if n := b.preflighted(pfrOld); n != 1 {
+		t.Fatalf("preflighted %d times, want 1", n)
+	}
+	if cm, err := b.cs.CoreV1().ConfigMaps(b.a.criuFailedNamespace()).Get(ctx, name, metav1.GetOptions{}); err == nil {
+		for k, v := range cm.Data {
+			if strings.HasPrefix(k, refusalKeyPrefix) {
+				t.Errorf("a main-thread block recorded %s=%s", k, v)
+			}
+		}
+	} else if !apierrors.IsNotFound(err) {
+		t.Fatal(err)
+	}
+	if b.fallsBack(pfrOld) {
+		t.Error("the namespace falls back for good on a main-thread block")
+	}
+	b.deliver(b.newLeader(pfrOld))
+	if n := b.preflighted(pfrOld); n != 2 {
+		t.Errorf("the next instance was preflighted %d times in all, want 2 (preflighted again)", n)
 	}
 }

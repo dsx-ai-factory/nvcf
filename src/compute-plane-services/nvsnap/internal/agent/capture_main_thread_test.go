@@ -5,6 +5,7 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -38,8 +39,9 @@ func TestCheckpoint_MainThreadExitedIsRefusedBeforeTheTCPClose(t *testing.T) {
 }
 
 // The group capture's preflight blocks such a member with that reason,
-// not with what its other checks could not read (no node bundle), and the
-// block refuses the configuration: the instance falls back.
+// not with what its other checks could not read (no node bundle). The
+// block is of this capture only, never a refusal of the configuration: it
+// is a sample of the process's state.
 func TestContainerFindings_MainThreadExited(t *testing.T) {
 	pid := startLeaderExitedHelper(t)
 	a := &Agent{log: logrus.New()}
@@ -47,8 +49,8 @@ func TestContainerFindings_MainThreadExited(t *testing.T) {
 	if len(fs) != 1 || fs[0].Check != mainThreadCheck || fs[0].Severity != preflightBlock || !strings.Contains(fs[0].Detail, mainThreadExitedText) {
 		t.Fatalf("findings %+v, want one blocking %q finding", fs, mainThreadCheck)
 	}
-	if why := configurationRefusal(fs); !strings.Contains(why, mainThreadExitedText) {
-		t.Errorf("configuration refusal %q, want the main thread's reason", why)
+	if why := configurationRefusal(fs); why != "" {
+		t.Errorf("configuration refusal %q from a main-thread block, want none", why)
 	}
 }
 
@@ -160,5 +162,45 @@ func TestCheckpoint_MainThreadExitedRootfsIsRedirected(t *testing.T) {
 	var redirect *BackendRedirectError
 	if !errors.As(err, &redirect) {
 		t.Errorf("rootfs checkpoint of a process whose main thread exited: %v, want a redirect", err)
+	}
+}
+
+// A thread of a process in exit_group is first running with the SIGKILL
+// exit_group sent it pending, before it is in exit (PF_EXITING): seen so
+// on a real exiting process. Such a thread is not serving; one with no
+// SIGKILL pending and not in exit is.
+func TestMainThreadExited_FakeProcThreadStates(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		state          byte
+		flags          uint64
+		sigPnd, shdPnd string
+		want           bool
+	}{
+		{"serving", 'S', 0x400040, "0000000000000000", "0000000000000000", true},
+		{"running, SIGKILL pending to it", 'R', 0x400040, "0000000000000100", "0000000000000000", false},
+		{"running, SIGKILL pending to its process", 'R', 0x400040, "0000000000000000", "0000000000000100", false},
+		{"in exit", 'R', 0x40044c, "0000000000000000", "0000000000000000", false},
+		{"zombie", 'Z', 0x400040, "0000000000000000", "0000000000000000", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			base := t.TempDir()
+			fakeStat(t, filepath.Join(base, "20", "stat"), 20, 'Z', 2, 1)
+			task := filepath.Join(base, "20", "task", "21")
+			if err := os.MkdirAll(task, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stat := fmt.Sprintf("21 (w) %c 1 1 1 0 -1 %d%s 2 0 1\n", c.state, c.flags, strings.Repeat(" 1", 10))
+			status := fmt.Sprintf("Name:\tw\nState:\t%c\nSigQ:\t0/1\nSigPnd:\t%s\nShdPnd:\t%s\nSigBlk:\t0000000000000000\n", c.state, c.sigPnd, c.shdPnd)
+			if err := os.WriteFile(filepath.Join(task, "stat"), []byte(stat), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(task, "status"), []byte(status), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := mainThreadExited(base, []int{20}) == 20; got != c.want {
+				t.Errorf("counted %v, want %v", got, c.want)
+			}
+		})
 	}
 }

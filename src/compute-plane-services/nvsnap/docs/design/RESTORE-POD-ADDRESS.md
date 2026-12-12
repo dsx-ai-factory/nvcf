@@ -159,10 +159,13 @@ CRIU refuses to dump such a process (`Zombies with threads are not supported`, u
 the capture's other reads fail for it (the leader's `mountinfo`, `net/`, `ns/net` and `fd/` fail; its `maps` reads
 empty). Both captures
 refuse it first, before anything is frozen or any connection is closed (`mainThreadExited` in
-`internal/agent/capture_preflight.go`, over every process of the container): the group preflight blocks it as a
-refusal of the configuration (the instance falls back to the cachedir), and the direct capture (`Checkpoint`) returns
+`internal/agent/capture_preflight.go`, over every process of the container): the group preflight blocks that capture
+(the instance falls back to the cachedir; the block is not recorded as a refusal, so the next instance is
+preflighted again), and the direct capture (`Checkpoint`) returns
 `the process's main thread exited; CRIU cannot dump it` after its rootfs redirect (which runs no CRIU). A container
-whose processes cannot be listed is refused too, not checked through its init alone.
+whose processes cannot be listed is refused too, not checked through its init alone. A process in exit_group(2) is
+not counted: its leader is a zombie with threads left until its last thread has torn it down, but each of those
+threads is in exit (`PF_EXITING`) or has the exit's SIGKILL pending, and the check looks twice, 50 ms apart.
 
 The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file
