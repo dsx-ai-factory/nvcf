@@ -767,12 +767,33 @@ const redactHeadMargin = 4 << 10
 // split a secret past recognition (a shaped token cut below its pattern's
 // length, a quoted value cut before its close); only that window is
 // redacted, s can be megabytes. A quoted value still open at the window's
-// end is redacted to it (internal/redact).
+// end is redacted to it (internal/redact). A word the cut at n splits is
+// dropped whole (headWordCut): a token longer than the window (a JWT past
+// redactHeadMargin, cut before its last segment) is no shape the
+// redactor knows, so what the cut leaves of it is not kept either.
 func redactHead(s string, n int) string {
 	if len(s) > n+redactHeadMargin {
 		s = s[:n+redactHeadMargin]
 	}
-	return truncate(redact.String(s), n)
+	r := redact.String(s)
+	if len(r) <= n {
+		return r
+	}
+	return headWordCut(r, n)
+}
+
+// headWordSeps end a word for headWordCut: a space, a quote, a bracket
+// or what separates a key from its value or one field from the next.
+const headWordSeps = " \t\r\n\v\f\"'`,;&=:()[]{}<>|"
+
+// headWordCut is r cut to at most n bytes, without the word the cut
+// splits: r[:n] when r[n] starts a word or ends one, else r[:n] to its
+// last word separator (nothing when it has none).
+func headWordCut(r string, n int) string {
+	if strings.IndexByte(headWordSeps, r[n]) >= 0 || strings.IndexByte(headWordSeps, r[n-1]) >= 0 {
+		return r[:n]
+	}
+	return r[:strings.LastIndexAny(r[:n], headWordSeps)+1]
 }
 
 // quotedOutputMax bounds a failed tool's output (tar's stderr, CRIU's)

@@ -557,3 +557,28 @@ func TestRecordTextBoundsBeforeRedacting(t *testing.T) {
 		t.Errorf("recordText: %d bytes, %.120q", len(got), got)
 	}
 }
+
+// A keyless token longer than redactHead's window (a JWT cut before its
+// last segment, which no pattern then knows) leaves nothing of itself
+// in the head (review: redactHead and a long JWT).
+func TestRedactHeadDropsATokenItsCutSplits(t *testing.T) {
+	jwt := "eyJhbGciOiJIUzI1NiJ9." + strings.Repeat("QzJwtPayload", 1024) + ".QzJwtSignature0123"
+	for _, s := range []string{
+		"failed: " + jwt + " after",
+		jwt,
+		strings.Repeat("ok ", 300) + jwt,
+	} {
+		for _, n := range []int{64, 1024, toolFailureLineMax} {
+			got := redactHead(s, n)
+			if len(got) > n || strings.Contains(got, "eyJ") || strings.Contains(got, "QzJwt") {
+				t.Errorf("redactHead(%d-byte text, %d) = %d bytes, ends %q", len(s), n, len(got), got[max(0, len(got)-40):])
+			}
+		}
+	}
+	if got := redactHead("short text kept", 64); got != "short text kept" {
+		t.Errorf("redactHead of a short text = %q", got)
+	}
+	if got := redactHead("alpha bravo charlie", 11); got != "alpha bravo" {
+		t.Errorf("redactHead cut at a word's end = %q; want %q", got, "alpha bravo")
+	}
+}
