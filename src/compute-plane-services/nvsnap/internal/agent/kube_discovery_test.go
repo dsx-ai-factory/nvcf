@@ -756,30 +756,29 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	}
 }
 
-// A URL under a model name's key is judged as a URL: its host moves when
-// it is the pod's address. A URL naming another host (a model hub's) does
-// not stop the restore: only a transport or a file path names where a
-// peer connects.
-func TestMovePodAddressesURLShapedNamesAreURLs(t *testing.T) {
+// A URL under a model name's key is a name: it never moves, and when it
+// holds the pod's address it is refused rather than left stale. A URL
+// naming another host by name (a model hub's) does not stop the restore.
+func TestMovePodAddressesURLShapedNamesRefuse(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 	card["display_name"] = "http://[fd00::5]/model"
 	raw, _ := json.Marshal(spec)
-	got, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := json.Marshal(got)
-	if !strings.Contains(string(b), `"display_name":"http://[fd00::7]/model"`) {
-		t.Errorf("a URL under a name key is a URL: its host moves: %s", b)
-	}
-	if !strings.Contains(string(b), `"path":"http://10.0.1.5:9090/`) {
-		t.Errorf("the model card's file did not move: %s", b)
+	if _, err := movePodAddresses(raw, []string{"10.0.0.5", "fd00::5"}, []string{"10.0.1.5", "fd00::7"}); err == nil {
+		t.Error("restored with the captured address in a model name")
 	}
 	card["display_name"] = "http://worker-old/model"
 	raw, _ = json.Marshal(spec)
-	if _, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"}); err != nil {
-		t.Errorf("a URL-shaped model name stopped the restore: %v", err)
+	got, err := movePodAddresses(raw, []string{"10.0.0.5"}, []string{"10.0.1.5"})
+	if err != nil {
+		t.Fatalf("a URL-shaped model name stopped the restore: %v", err)
+	}
+	b, _ := json.Marshal(got)
+	if !strings.Contains(string(b), `"display_name":"http://worker-old/model"`) {
+		t.Errorf("the model name moved: %s", b)
+	}
+	if !strings.Contains(string(b), `"path":"http://10.0.1.5:9090/`) {
+		t.Errorf("the model card's file did not move: %s", b)
 	}
 }
 
