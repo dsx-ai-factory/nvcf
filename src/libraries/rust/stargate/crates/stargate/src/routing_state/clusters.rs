@@ -217,7 +217,15 @@ impl RoutingLifecycle {
             .insert_async(target.clone(), candidate.clone())
             .await
         {
-            Ok(()) => Some(candidate),
+            Ok(()) => {
+                if let Some(metrics) = &self.metrics {
+                    metrics.init_routing_target_series(
+                        target.routing_key.as_deref(),
+                        &target.model_id,
+                    );
+                }
+                Some(candidate)
+            }
             Err(_) => None,
         }
     }
