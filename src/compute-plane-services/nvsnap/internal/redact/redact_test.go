@@ -615,15 +615,13 @@ func TestStringSlashedUserinfoIsLinear(t *testing.T) {
 		strings.Repeat(";//x", 65536),
 		strings.Repeat(";//u:p/x", 65536) + "@host.example",
 	} {
-		done := make(chan string, 1)
-		go func() { done <- slashedUserinfos(in) }()
-		select {
-		case got := <-done:
-			if strings.Contains(got, "u:p/x;") {
-				t.Errorf("slashedUserinfos(%d bytes) keeps a userinfo", len(in))
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("slashedUserinfos(%d bytes of %q) took over 10 s", len(in), in[:12])
+		start := time.Now()
+		got := slashedUserinfos(in)
+		if took := time.Since(start); took > 10*time.Second {
+			t.Errorf("slashedUserinfos(%d bytes of %q) took %s, want well under 10 s", len(in), in[:12], took)
+		}
+		if strings.Contains(got, "u:p/x;") {
+			t.Errorf("slashedUserinfos(%d bytes) keeps a userinfo", len(in))
 		}
 	}
 }
