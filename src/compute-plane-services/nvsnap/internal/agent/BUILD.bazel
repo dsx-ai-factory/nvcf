@@ -200,6 +200,9 @@ go_library(
 
 go_test(
     name = "agent_test",
+    # The package's tests took 297.7 s in CI on 4425b2f98, and timed out
+    # locally, against the default (moderate) timeout of 300 s.
+    timeout = "long",
     srcs = [
         "advertise_test.go",
         "alert_rules_test.go",
