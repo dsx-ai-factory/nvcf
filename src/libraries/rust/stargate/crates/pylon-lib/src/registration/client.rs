@@ -42,6 +42,7 @@ async fn run_registration_session(
         watch::channel(RegistrationRouterTopology::default());
     let watch_seeds = config.watch_seeds.clone();
     let watch_config = WatchDiscoveryConfig {
+        cluster_id: config.cluster_id.clone(),
         grpc_tls_ca_cert_pem: config.grpc_tls_ca_cert_pem.clone(),
         idle_timeout: config.watch_idle_timeout,
         metrics: config.forwarding.metrics.clone(),

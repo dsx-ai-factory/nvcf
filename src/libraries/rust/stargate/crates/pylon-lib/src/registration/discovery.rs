@@ -60,6 +60,7 @@ pub(super) struct WatchedEndpoint {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct WatchDiscoveryConfig {
+    pub(super) cluster_id: String,
     pub(super) grpc_tls_ca_cert_pem: Option<Vec<u8>>,
     /// Longest wait to open a watch or to receive its next snapshot. `None`
     /// waits without a bound.
@@ -185,6 +186,7 @@ async fn watch_stargate_endpoint(
             transport = "grpc",
             operation = "watch_stargates",
             endpoint = %target,
+            cluster_id = %config.cluster_id,
             connect_mode = "lazy",
             "attempting Stargate gRPC connection"
         );
@@ -213,6 +215,7 @@ async fn watch_stargate_endpoint(
                                 transport = "grpc",
                                 operation = "watch_stargates",
                                 endpoint = %target,
+                                cluster_id = %config.cluster_id,
                                 error = %grpc_error_chain(&error),
                                 "Stargate gRPC operation failed"
                             );
@@ -237,6 +240,7 @@ async fn watch_stargate_endpoint(
                         transport = "grpc",
                         operation = "watch_stargates",
                         endpoint = %target,
+                        cluster_id = %config.cluster_id,
                         error = %grpc_error_chain(error.as_ref()),
                         "Stargate gRPC operation failed"
                     );
@@ -271,6 +275,7 @@ async fn watch_stargate_endpoint(
                             transport = "grpc",
                             operation = "watch_stargates_stream",
                             endpoint = %target,
+                            cluster_id = %config.cluster_id,
                             "Stargate discovery response stream ended"
                         );
                         break;
@@ -280,6 +285,7 @@ async fn watch_stargate_endpoint(
                             transport = "grpc",
                             operation = "watch_stargates_stream",
                             endpoint = %target,
+                            cluster_id = %config.cluster_id,
                             error = %grpc_error_chain(&error),
                             "Stargate gRPC operation failed"
                         );
@@ -331,6 +337,7 @@ fn record_watch_timeout(
         transport = "grpc",
         operation,
         endpoint = %target,
+        cluster_id = %config.cluster_id,
         idle_timeout_ms = config.idle_timeout.unwrap_or_default().as_millis(),
         "Stargate discovery watch sent nothing within the idle timeout; reconnecting"
     );

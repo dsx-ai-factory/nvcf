@@ -1799,9 +1799,9 @@ impl DiscoveryRun {
         let (topology_tx, topology) = watch::channel(RegistrationRouterTopology::default());
         let stop = CancellationToken::new();
         let config = WatchDiscoveryConfig {
-            grpc_tls_ca_cert_pem: None,
             idle_timeout,
             metrics,
+            ..WatchDiscoveryConfig::default()
         };
         let task = tokio::spawn(run_watch_stargate_discovery(
             vec![seed.to_string()],
@@ -1861,14 +1861,14 @@ fn watch_response(routers: &[&str], watch_urls: &[&str]) -> WatchStargatesRespon
 
 #[tokio::test]
 async fn silent_watch_reconnects_after_the_idle_timeout_and_keeps_its_routers() {
-    // Heartbeats every 100 ms for 600 ms keep a 300 ms idle timeout from
-    // firing. Then the watch goes silent without closing.
-    let heartbeats = (0..7)
+    // Heartbeats every 200 ms for 2 s keep a 1 s idle timeout from firing.
+    // Then the watch goes silent without closing.
+    let heartbeats = (0..11)
         .map(|beat| {
             let delay = if beat == 0 {
                 Duration::ZERO
             } else {
-                Duration::from_millis(100)
+                Duration::from_millis(200)
             };
             (delay, watch_response(&["router-1:50071"], &[]))
         })
@@ -1886,16 +1886,17 @@ async fn silent_watch_reconnects_after_the_idle_timeout_and_keeps_its_routers() 
     let metrics = PylonMetrics::new().expect("metrics should build");
     let mut discovery = DiscoveryRun::start(
         &server.url,
-        Some(Duration::from_millis(300)),
+        Some(Duration::from_secs(1)),
         Some(Arc::clone(&metrics)),
     );
 
     server.next_call().await;
     discovery.wait_for_routers(&["router-1:50071"]).await;
     // The reconnect waits for the heartbeats to stop, the idle timeout, and
-    // the 1 s retry delay: about 1.9 s after the first call.
+    // the 1 s retry delay: about 4 s after the first call. A deadline that
+    // snapshots never restart would reconnect at about 2 s.
     assert!(
-        tokio::time::timeout(Duration::from_millis(1500), server.calls.recv())
+        tokio::time::timeout(Duration::from_secs(3), server.calls.recv())
             .await
             .is_err(),
         "heartbeats should keep the watch open"
@@ -1930,7 +1931,7 @@ async fn watch_open_that_never_answers_times_out_and_reconnects() {
         ),
     ])
     .await;
-    let mut discovery = DiscoveryRun::start(&server.url, Some(Duration::from_millis(300)), None);
+    let mut discovery = DiscoveryRun::start(&server.url, Some(Duration::from_secs(1)), None);
 
     server.next_call().await;
     server.next_call().await;

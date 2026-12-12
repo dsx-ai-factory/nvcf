@@ -36,8 +36,8 @@ const REVERSE_TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // Bounds the TCP connect of registration and discovery gRPC channels.
 const GRPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default bound on the wait to open a Stargate discovery watch or to receive
-/// its next snapshot. Routers send a snapshot at least every 5 s by default,
-/// so this allows 3 missed heartbeats.
+/// its next snapshot. Routers send a snapshot every 5 to 6 s by default, so
+/// this tolerates about two missed heartbeats.
 pub const DEFAULT_WATCH_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 // Routers keep sending requests until they see the registration close, so a
 // stopping reverse tunnel keeps accepting streams this long after the close.

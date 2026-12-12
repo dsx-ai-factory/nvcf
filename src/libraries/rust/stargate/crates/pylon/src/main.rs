@@ -179,11 +179,12 @@ struct Args {
     #[arg(long, default_value_t = 10, value_name = "MS")]
     stats_update_coalesce_ms: u64,
     /// Longest wait to open a stargate discovery watch or to receive its next
-    /// snapshot before reconnecting it. Keep it above 3x the router's
+    /// snapshot before reconnecting it. Keep it at least 3x the router's
     /// --watch-heartbeat-ms; 0 disables the bound
     #[arg(
         long,
         default_value_t = pylon_lib::DEFAULT_WATCH_IDLE_TIMEOUT.as_millis() as u64,
+        env = "PYLON_WATCH_IDLE_TIMEOUT_MS",
         value_name = "MS"
     )]
     watch_idle_timeout_ms: u64,
@@ -584,6 +585,20 @@ mod tests {
         assert_eq!(
             argument.get_env(),
             Some(std::ffi::OsStr::new("STARGATE_GRPC_TLS_CA_CERT_PATH"))
+        );
+    }
+
+    #[test]
+    fn watch_idle_timeout_declares_environment_binding() {
+        let command = <Args as clap::CommandFactory>::command();
+        let argument = command
+            .get_arguments()
+            .find(|argument| argument.get_id() == "watch_idle_timeout_ms")
+            .expect("watch idle timeout argument should exist");
+
+        assert_eq!(
+            argument.get_env(),
+            Some(std::ffi::OsStr::new("PYLON_WATCH_IDLE_TIMEOUT_MS"))
         );
     }
 
