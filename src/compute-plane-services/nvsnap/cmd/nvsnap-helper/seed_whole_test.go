@@ -341,6 +341,9 @@ func TestSeedRemovesAStagingDirectoryLeftBehind(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(left, "half"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(left, seedStagingOwner), []byte(seedStagingToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest})
 	if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the staging directory left behind is still there: %v", err)
@@ -413,6 +416,44 @@ func TestSeedRefusesACopyMissingADirectoryOrALink(t *testing.T) {
 			seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest})
 			if _, err := os.Lstat(filepath.Join(dst, "ml")); !errors.Is(err, os.ErrNotExist) {
 				t.Errorf("a copy missing a %s was accepted (its links were made): %v", kind, err)
+			}
+		})
+	}
+}
+
+// A seed, ordinary or of a capture, removes only the staging directories
+// a seed made: an entry of the destination that only shares their prefix
+// (a file, or a directory without the owner's mark, or with a mark of
+// other content) stays as it was.
+func TestSeedKeepsEntriesThatOnlyShareTheStagingPrefix(t *testing.T) {
+	for name, args := range map[string]func(tree, manifest, marker, dst string) []string{
+		"ordinary": func(tree, _, _, dst string) []string { return []string{"--from", tree, "--to", dst, "--label", "t"} },
+		"of a capture": func(tree, manifest, marker, dst string) []string {
+			return []string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tree, manifest, marker := seedCapture(t, map[string]int{"a": 10}, map[string]int{"a": 10})
+			dst := t.TempDir()
+			keep := map[string]string{
+				seedStagingPrefix + "user-index":                 "the user's index",
+				seedStagingPrefix + "dir/data":                   "the user's data",
+				seedStagingPrefix + "marked/" + seedStagingOwner: "another tool's mark",
+			}
+			for p, c := range keep {
+				full := filepath.Join(dst, filepath.FromSlash(p))
+				if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(c), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seedCmd(args(tree, manifest, marker, dst))
+			for p, c := range keep {
+				if b, err := os.ReadFile(filepath.Join(dst, filepath.FromSlash(p))); err != nil || string(b) != c {
+					t.Errorf("%s: %q, %v; want %q", p, b, err, c)
+				}
 			}
 		})
 	}

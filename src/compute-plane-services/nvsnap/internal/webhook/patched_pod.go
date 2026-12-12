@@ -5,8 +5,9 @@ package webhook
 
 // The webhook's patch is checked as the pod it makes before it is
 // returned: a patch that would give the pod two volumes of one name, two
-// mounts at one path in a container, or a mount of a volume the pod does
-// not declare is not returned, and the pod is admitted as it came (the
+// containers of one name (init, regular and ephemeral containers share
+// one namespace of names), two mounts at one path in a container, or a
+// mount of a volume the pod does not declare is not returned, and the pod is admitted as it came (the
 // API server would reject the patched pod, and with it the pod's
 // creation). Each builder checks the names and paths it adds; this is the
 // guard behind all of them.
@@ -23,10 +24,28 @@ import (
 )
 
 // podVolumeProblems lists what pod breaks of the API server's rules on
-// volumes and mounts: volume names unique in the pod, mount paths unique
-// in each container, and each mount of a volume the pod declares.
+// names, volumes and mounts: container names unique across the pod's
+// init, regular and ephemeral containers, volume names unique in the pod,
+// mount paths unique in each container, and each mount of a volume the
+// pod declares.
 func podVolumeProblems(pod *corev1.Pod) []string {
 	var out []string
+	named := map[string]bool{}
+	name := func(n string) {
+		if named[n] {
+			out = append(out, "two containers named "+n)
+		}
+		named[n] = true
+	}
+	for _, c := range pod.Spec.InitContainers {
+		name(c.Name)
+	}
+	for _, c := range pod.Spec.Containers {
+		name(c.Name)
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		name(c.Name)
+	}
 	declared := map[string]bool{}
 	for _, v := range pod.Spec.Volumes {
 		if declared[v.Name] {

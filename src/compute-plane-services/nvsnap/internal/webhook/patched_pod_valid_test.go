@@ -18,11 +18,21 @@ import (
 )
 
 // assertPodSpecValid fails t when pod breaks the uniqueness rules the API
-// server applies to a pod's volumes and mounts: volume names are unique
-// in the pod, mount paths are unique in each container, and every mount
-// names a volume the pod declares.
+// server applies to a pod's containers, volumes and mounts: container
+// names are unique across init and regular containers, volume names are
+// unique in the pod, mount paths are unique in each container, and every
+// mount names a volume the pod declares.
 func assertPodSpecValid(t *testing.T, pod *corev1.Pod) {
 	t.Helper()
+	names := map[string]bool{}
+	for _, cs := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, c := range cs {
+			if names[c.Name] {
+				t.Errorf("duplicate container name %q", c.Name)
+			}
+			names[c.Name] = true
+		}
+	}
 	declared := map[string]bool{}
 	for _, v := range pod.Spec.Volumes {
 		if declared[v.Name] {
@@ -144,6 +154,28 @@ func TestCRIUFallbackSeedVolumeNamesTakenByTheWorkload(t *testing.T) {
 	}
 }
 
+// A fallback pod that already declares an init container under the
+// seed's name is not given a second one: the patched pod would carry two
+// containers of one name and the API server would refuse the pod. The
+// patch is dropped and counted, and the pod is admitted as it came.
+func TestCRIUFallbackSeedInitNameTakenByTheWorkload(t *testing.T) {
+	id := FallbackCaptureID("k", 0)
+	m, pod, _ := fallbackModelMutator(t, CRIUFallback{Reason: FallbackGPUShareFailed, Capture: id}, true)
+	if patches, err := m.Mutate(context.Background(), pod.DeepCopy()); err != nil || initNamed(applyPatches(t, pod, patches), fallbackSeedInit) == nil {
+		t.Fatalf("the path under test was not taken: %v, %v", err, patches)
+	}
+	pod.Spec.InitContainers = append(pod.Spec.InitContainers, corev1.Container{Name: fallbackSeedInit, Image: "workload/own"})
+	dropped := droppedPatches(t, metrics.PatchDroppedInvalidPod)
+	patches, err := m.Mutate(context.Background(), pod)
+	if err == nil || len(patches) != 0 {
+		t.Fatalf("a patch with a second %s was returned (err %v): %v", fallbackSeedInit, err, patches)
+	}
+	if got := droppedPatches(t, metrics.PatchDroppedInvalidPod) - dropped; got != 1 {
+		t.Errorf("the dropped patch was counted %v times", got)
+	}
+	assertPodSpecValid(t, applyPatches(t, pod, patches))
+}
+
 // The guard behind every builder: a patch that would give the pod a
 // second volume of one name, a second mount at one path in a container,
 // or a mount of an undeclared volume is refused; a problem the pod came
@@ -178,6 +210,18 @@ func TestPatchedPodProblems(t *testing.T) {
 		"an init container with two mounts at a path": {pod(), []PatchOp{
 			{Op: "add", Path: "/spec/initContainers", Value: []corev1.Container{{Name: "i", VolumeMounts: []corev1.VolumeMount{
 				{Name: "own", MountPath: "/x"}, {Name: "own", MountPath: "/x"}}}}},
+		}, true},
+		"an init container under a container's name": {pod(), []PatchOp{
+			{Op: "add", Path: "/spec/initContainers", Value: []corev1.Container{{Name: "c"}}},
+		}, true},
+		"a second init container of a name": {func() *corev1.Pod {
+			p := pod()
+			p.Spec.InitContainers = []corev1.Container{{Name: "i"}}
+			return p
+		}(), []PatchOp{{Op: "add", Path: "/spec/initContainers/-", Value: corev1.Container{Name: "i"}}}, true},
+		"an ephemeral container under a container's name": {pod(), []PatchOp{
+			{Op: "add", Path: "/spec/ephemeralContainers", Value: []corev1.EphemeralContainer{
+				{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "c"}}}},
 		}, true},
 		"a problem the pod came with": {func() *corev1.Pod {
 			p := pod()

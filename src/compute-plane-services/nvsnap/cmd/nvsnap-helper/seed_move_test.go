@@ -207,3 +207,97 @@ func TestSeedRaceWithARecaptureIntoStaging(t *testing.T) {
 	}
 	t.Logf("the recapture overlapped %d of 5 copies", overlapped)
 }
+
+// snapshot is every entry under dir with its kind, mode and content (a
+// link's target).
+func snapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || p == dir {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		fi, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		switch {
+		case fi.Mode()&os.ModeSymlink != 0:
+			target, _ := os.Readlink(p)
+			out[rel] = "link " + target
+		case fi.IsDir():
+			out[rel] = fmt.Sprintf("dir %v", fi.Mode())
+		default:
+			b, _ := os.ReadFile(p)
+			out[rel] = fmt.Sprintf("file %v %q", fi.Mode(), b)
+		}
+		return nil
+	})
+	return out
+}
+
+func sameSnapshot(t *testing.T, got, want map[string]string) {
+	t.Helper()
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: %s, was %s", k, got[k], v)
+		}
+	}
+	for k, v := range got {
+		if _, ok := want[k]; !ok {
+			t.Errorf("%s added: %s", k, v)
+		}
+	}
+}
+
+// A promotion that fails part way, after it has replaced a file of the
+// working cache, puts every entry back: the destination is byte for byte
+// what it was.
+func TestSeedPromotionThatFailsPartWayIsUndone(t *testing.T) {
+	defer func(f func(string, string) error) { beforeSeedRename = f }(beforeSeedRename)
+	tree, manifest, marker := seedContents(t, map[string]string{
+		"a.py": "new module", "kernels/k.so": "new kernel", "z.bin": "new z",
+	})
+	dst := t.TempDir()
+	for p, c := range map[string]string{"a.py": "old module", "kernels/old.so": "old kernel", "own": "the engine's"} {
+		full := filepath.Join(dst, filepath.FromSlash(p))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	was := snapshot(t, dst)
+	renames := 0
+	beforeSeedRename = func(from, to string) error {
+		// After a.py was set aside and replaced, and one more.
+		if renames++; renames == 4 {
+			return fmt.Errorf("no space left (injected)")
+		}
+		return nil
+	}
+	seed(t, tree, manifest, marker, dst)
+	if renames < 4 {
+		t.Fatalf("the promotion made only %d renames", renames)
+	}
+	sameSnapshot(t, snapshot(t, dst), was)
+}
+
+// A collision found late in the tree (a file of the engine where the copy
+// needs a directory, after a file the copy replaces) refuses the whole
+// promotion before its first rename.
+func TestSeedLateCollisionRefusesThePromotion(t *testing.T) {
+	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new module", "zz/k.so": "new kernel"})
+	dst := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dst, "a.py"), []byte("old module"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "zz"), []byte("the engine's file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	was := snapshot(t, dst)
+	seed(t, tree, manifest, marker, dst)
+	sameSnapshot(t, snapshot(t, dst), was)
+}

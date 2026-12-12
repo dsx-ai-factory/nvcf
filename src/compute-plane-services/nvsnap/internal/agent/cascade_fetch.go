@@ -266,8 +266,8 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 	// small: the rails tier found the checkpoint under its minimum. The
 	// HTTP peers then come before the L2 volume: they move it in about a
 	// second, where a volume takes its attach and mount first. A staged
-	// fetch (a cachedir capture: compile caches) skips the rails and is
-	// small from the start.
+	// fetch (a cachedir capture: compile caches) skips the rails, is small
+	// from the start, and is fetched from the peers only.
 	small := !inPlace
 	if rails && a.railsEnabled() && a.config.CatalogURL != "" {
 		railsStart := time.Now()
@@ -304,6 +304,14 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 			fetched = true
 			setTier("L2-peer")
 			return nil
+		}
+		if !inPlace {
+			// A cachedir capture is fetched of one generation, which only
+			// the peers can pin (fetchFromPeer); the shared tiers never
+			// hold one.
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "the peers failed")
+			return err
 		}
 		a.log.WithError(err).WithField("checkpoint_id", checkpointID).Warn("EnsureLocal: the peers could not deliver a small checkpoint; trying the shared tiers")
 	}
@@ -507,7 +515,10 @@ type peerManifest struct {
 	CheckpointID string `json:"checkpoint_id"`
 	TotalSize    int64  `json:"total_size"`
 	FileCount    int    `json:"file_count"`
-	Files        []struct {
+	// Generation: of a cachedir capture, the one listed
+	// (cachedirGeneration); every file is asked of it.
+	Generation string `json:"generation,omitempty"`
+	Files      []struct {
 		Path string `json:"path"`
 		Size int64  `json:"size"`
 	} `json:"files"`
@@ -526,6 +537,13 @@ func (a *Agent) fetchFromPeer(ctx context.Context, peerURL string, alternateURLs
 	m, err := getPeerManifest(ctx, peerURL, checkpointID)
 	if err != nil {
 		return err
+	}
+	// A cachedir capture is fetched of one generation: the manifest
+	// response names it, every file is asked of it, and the manifest
+	// fetched must be the one it names.
+	cachedir := strings.HasPrefix(checkpointID, webhook.FallbackCapturePrefix)
+	if cachedir && m.Generation == "" {
+		return fmt.Errorf("peer %s lists cachedir capture %s without its generation", peerURL, checkpointID)
 	}
 
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
@@ -555,7 +573,7 @@ func (a *Agent) fetchFromPeer(ctx context.Context, peerURL string, alternateURLs
 		go func() {
 			defer wg.Done()
 			for t := range tasks {
-				if err := a.fetchOneFile(ctx, peerURL, alternateURLs, checkpointID, t.path, t.size, destDir); err != nil {
+				if err := a.fetchOneFile(ctx, peerURL, alternateURLs, checkpointID, m.Generation, t.path, t.size, destDir); err != nil {
 					errCh <- fmt.Errorf("file %q: %w", t.path, err)
 					return
 				}
@@ -572,6 +590,11 @@ func (a *Agent) fetchFromPeer(ctx context.Context, peerURL string, alternateURLs
 	}
 	if firstErr != nil {
 		return firstErr
+	}
+	if cachedir {
+		if g, err := cachedirGeneration(destDir); err != nil || g != m.Generation {
+			return fmt.Errorf("the manifest fetched of cachedir capture %s is not of generation %s: %q, %v", checkpointID, m.Generation, g, err)
+		}
 	}
 	return nil
 }
@@ -599,22 +622,28 @@ func getPeerManifest(ctx context.Context, peerURL, checkpointID string) (*peerMa
 	return &m, nil
 }
 
-func (a *Agent) fetchOneFile(ctx context.Context, peerURL string, alternateURLs []string, checkpointID, relPath string, expectedSize int64, destDir string) error {
+func (a *Agent) fetchOneFile(ctx context.Context, peerURL string, alternateURLs []string, checkpointID, generation, relPath string, expectedSize int64, destDir string) error {
 	// Build the source-URL list: primary first, then any alternates.
 	// downloadToFile uses urls[0] for small files; large files chunk
 	// round-robin across all of them (Phase 3). If an alt peer doesn't
 	// actually have this file the chunk 404s and the file fails — the
 	// caller then wipes destDir and retries from the next primary, same
 	// as the Phase 2 path.
+	// A cachedir capture's file is asked of the fetch's generation,
+	// from every source.
+	query := "path=" + url.QueryEscape(relPath)
+	if generation != "" {
+		query += "&" + cachedirGenerationParam + "=" + url.QueryEscape(generation)
+	}
 	urls := make([]string, 0, 1+len(alternateURLs))
-	urls = append(urls, fmt.Sprintf("%s/v1/checkpoints/%s/file?path=%s",
-		peerURL, url.PathEscape(checkpointID), url.QueryEscape(relPath)))
+	urls = append(urls, fmt.Sprintf("%s/v1/checkpoints/%s/file?%s",
+		peerURL, url.PathEscape(checkpointID), query))
 	for _, alt := range alternateURLs {
 		if alt == "" || alt == peerURL {
 			continue
 		}
-		urls = append(urls, fmt.Sprintf("%s/v1/checkpoints/%s/file?path=%s",
-			alt, url.PathEscape(checkpointID), url.QueryEscape(relPath)))
+		urls = append(urls, fmt.Sprintf("%s/v1/checkpoints/%s/file?%s",
+			alt, url.PathEscape(checkpointID), query))
 	}
 	fileCtx, cancel := context.WithTimeout(ctx, peerFetchTimeout(expectedSize))
 	defer cancel()

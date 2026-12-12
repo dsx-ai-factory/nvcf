@@ -29,6 +29,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -52,6 +54,28 @@ const (
 // cachedirStagingStale is the age past which a staging directory that no
 // fetch of this agent owns is removed. A variable for tests.
 var cachedirStagingStale = time.Hour
+
+// cachedirGenerationParam names the file request's generation of a
+// cachedir capture (cachedirGeneration): the one the fetch's manifest
+// response named. A peer whose capture is another generation refuses the
+// request with 409, and the fetch is abandoned.
+const cachedirGenerationParam = "generation"
+
+// cachedirGeneration is the identity of the cachedir capture in dir: the
+// digest of its manifest's bytes. A manifest names its capture's time and
+// node, so two captures of one id are two generations even when their
+// files have the same sizes. Every change to a capture removes or replaces
+// its manifest first, and replaces files by rename, never in place: a file
+// opened while the generation is the same before and after the open is of
+// that generation.
+func cachedirGeneration(dir string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, cachedirManifestFile))
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
 
 // cachedirDirLocks holds, by capture id, the lock of the capture's
 // directory and ready marker.
@@ -246,6 +270,14 @@ func (a *Agent) sweepCachedirStaging(now time.Time) {
 // beforeCachedirRetireRemove runs in retireCachedirCapture between the
 // withdrawal of the marker and the removal of the capture; tests set it.
 var beforeCachedirRetireRemove = func(string) {}
+
+// afterCachedirListed and afterCachedirFileOpened run in a peer's
+// handlers between a cachedir capture's listing walk, or a file's open,
+// and the generation check after it: tests recapture there.
+var (
+	afterCachedirListed     = func(string) {}
+	afterCachedirFileOpened = func(string) {}
+)
 
 // retireCachedirCapture removes capture id from this node, under the
 // capture's directory lock: its ready marker first (a marker never names

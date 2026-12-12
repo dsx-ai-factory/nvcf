@@ -5,10 +5,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -386,10 +388,10 @@ func TestConcurrentSafeCachedirDownloadFinishingAfterTheWriterKeepsTheWritersCap
 	}
 }
 
-// The shared tiers register a fetch only when it lands in place: a
-// cachedir capture copied from the FSStore into staging is not this
-// node's to serve until it is installed, and here the install fails.
-func TestCachedirFetchFromTheSharedStoreRegistersOnlyAfterInstall(t *testing.T) {
+// A cachedir capture is fetched from the peers only: a copy in the shared
+// store cannot be pinned to one generation, so it is never used, even
+// when no peer has the capture.
+func TestCachedirFetchNeverCopiesFromTheSharedStore(t *testing.T) {
 	id := webhook.FallbackCaptureID("k", 0)
 	catalogURL, peerAdds := fakeCatalog(t, nil)
 	a, dir := receiverAgent(t, catalogURL)
@@ -404,9 +406,14 @@ func TestCachedirFetchFromTheSharedStoreRegistersOnlyAfterInstall(t *testing.T) 
 	// The FSStore lists a checkpoint by its inventory.
 	plant(t, filepath.Join(store, id, "inventory.img"), "x")
 	a.fsStore = newFSStore(store, a.log)
-	plant(t, filepath.Join(dir, id), "not a directory")
 	if err := a.fetchCachedirCapture(context.Background(), id); err == nil {
-		t.Fatal("installed into a directory that cannot exist")
+		t.Fatal("fetched a cachedir capture with no peer")
+	}
+	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
+		t.Error("marked ready a capture copied from the shared store")
+	}
+	if _, err := os.Stat(filepath.Join(dir, id, cachedirManifestFile)); err == nil {
+		t.Error("installed a capture copied from the shared store")
 	}
 	if n := atomic.LoadInt32(peerAdds); n != 0 {
 		t.Errorf("registered as a source %d times with nothing published", n)
@@ -562,4 +569,227 @@ func TestCachedirFetchAsksThePeersFirst(t *testing.T) {
 		t.Error("the fetch did not ask the peers first")
 	}
 	assertPublishedWhole(t, a, id)
+}
+
+// genTree is cacheTree with the module and the kernel given; a second
+// generation of the same sizes differs from the first in content only.
+func genTree(t *testing.T, module, kernel string) string {
+	t.Helper()
+	src := cacheTree(t)
+	for p, body := range map[string]string{"cache/torchinductor/a.py": module, "cache/.triton/cache/k.so": kernel} {
+		if err := os.WriteFile(filepath.Join(src, p), []byte(body), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return src
+}
+
+// A peer that recaptures between the files of a fetch never gives the
+// receiver a capture of two generations: the fetch is pinned to the
+// generation its manifest named, and a file of another one is refused.
+// Generation A's manifest and module are served, the peer recaptures,
+// and generation B's kernel (of A's size) is asked for.
+func TestCachedirFetchAcrossAPeerRecaptureIsOneGeneration(t *testing.T) {
+	id := webhook.FallbackCaptureID("k", 0)
+	src := newTestAgent(t, t.TempDir())
+	if _, err := src.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	genB := genTree(t, "codeB", "kernelB")
+	served := make(chan string, 16)
+	var once sync.Once
+	router := mux.NewRouter()
+	router.HandleFunc("/v1/checkpoints/{id}/manifest", src.checkpointManifestHandler).Methods("GET")
+	router.HandleFunc("/v1/checkpoints/{id}/file", src.readCheckpointFileHandler).Methods("GET")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Query().Get("path")
+		if strings.HasSuffix(r.URL.Path, "/file") && strings.HasSuffix(p, "k.so") {
+			// A's manifest and module go first; then the peer
+			// recaptures, and the kernel asked for is B's.
+			seen := map[string]bool{}
+			for timeout := time.After(10 * time.Second); !(seen["a.py"] && seen[cachedirManifestFile]); {
+				select {
+				case s := <-served:
+					seen[s] = true
+				case <-timeout:
+					t.Error("the module and the manifest were never asked for before the kernel")
+					seen["a.py"], seen[cachedirManifestFile] = true, true
+				}
+			}
+			once.Do(func() {
+				if _, err := src.captureCachedir(genB, id, nil); err != nil {
+					t.Errorf("recapture: %v", err)
+				}
+			})
+		}
+		router.ServeHTTP(w, r)
+		if strings.HasSuffix(r.URL.Path, "/file") && !strings.HasSuffix(p, "k.so") {
+			served <- filepath.Base(p)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	catalogURL, _ := fakeCatalog(t, []map[string]string{{"node_name": "node-A", "agent_url": srv.URL}})
+	a, dir := receiverAgent(t, catalogURL)
+	err := a.fetchCachedirCapture(context.Background(), id)
+	marker := filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)
+	if _, serr := os.Stat(marker); serr != nil {
+		if err == nil {
+			t.Error("the fetch reported success with no ready marker")
+		}
+		return // refused: nothing was published
+	}
+	// Published: it must be one generation, whole.
+	got := map[string]string{}
+	for _, f := range []string{"cache/torchinductor/a.py", "cache/.triton/cache/k.so"} {
+		b, rerr := os.ReadFile(filepath.Join(dir, id, webhook.FallbackCaptureTree, f))
+		if rerr != nil {
+			t.Fatalf("%s of a published capture: %v", f, rerr)
+		}
+		got[f] = string(b)
+	}
+	if a, k := got["cache/torchinductor/a.py"], got["cache/.triton/cache/k.so"]; a[len(a)-1] != k[len(k)-1] {
+		t.Errorf("a published capture mixes two generations: module %q, kernel %q", a, k)
+	}
+}
+
+// A peer serves a cachedir capture's file only of the generation asked
+// for: none, or another one, is refused with 409. Its listing names the
+// generation it lists.
+func TestCachedirPeerServesOnlyTheGenerationAskedFor(t *testing.T) {
+	a := newTestAgent(t, t.TempDir())
+	id := webhook.FallbackCaptureID("k", 0)
+	if _, err := a.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	genA, err := cachedirGeneration(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, body := peerGet(a.checkpointManifestHandler, id, ""); code != http.StatusOK || !strings.Contains(body, `"generation":"`+genA+`"`) {
+		t.Fatalf("the listing does not name its generation: %d %s", code, body)
+	}
+	kernel := filepath.Join(webhook.FallbackCaptureTree, "cache", ".triton", "cache", "k.so")
+	get := func(gen string) (int, string) {
+		target := "/v1/checkpoints/" + id + "?path=" + url.QueryEscape(kernel)
+		if gen != "" {
+			target += "&" + cachedirGenerationParam + "=" + gen
+		}
+		req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, http.NoBody), map[string]string{"id": id})
+		rec := httptest.NewRecorder()
+		a.readCheckpointFileHandler(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := get(genA); code != http.StatusOK || body != "kernelA" {
+		t.Errorf("the generation asked for: %d %q", code, body)
+	}
+	if code, _ := get(""); code != http.StatusConflict {
+		t.Errorf("no generation: %d, want 409", code)
+	}
+	if _, err := a.captureCachedir(genTree(t, "codeB", "kernelB"), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := get(genA); code != http.StatusConflict || strings.Contains(body, "kernel") {
+		t.Errorf("a file of the generation before the recapture: %d %q, want 409", code, body)
+	}
+}
+
+// A peer whose capture changes while it is listed, or while a file is
+// opened, answers 409: neither the listing nor the file is of one
+// generation.
+func TestCachedirPeerRefusesWhatChangedUnderIt(t *testing.T) {
+	for _, step := range []string{"listing", "file"} {
+		t.Run(step, func(t *testing.T) {
+			a := newTestAgent(t, t.TempDir())
+			id := webhook.FallbackCaptureID("k", 0)
+			if _, err := a.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+				t.Fatal(err)
+			}
+			genA, err := cachedirGeneration(filepath.Join(a.config.CheckpointDir, id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			genB := genTree(t, "codeB", "kernelB")
+			recapture := func(string) {
+				if _, err := a.captureCachedir(genB, id, nil); err != nil {
+					t.Errorf("recapture: %v", err)
+				}
+			}
+			hook := &afterCachedirListed
+			if step == "file" {
+				hook = &afterCachedirFileOpened
+			}
+			saved := *hook
+			*hook = recapture
+			t.Cleanup(func() { *hook = saved })
+			var code int
+			var body string
+			if step == "listing" {
+				code, body = peerGet(a.checkpointManifestHandler, id, "")
+			} else {
+				kernel := filepath.Join(webhook.FallbackCaptureTree, "cache", ".triton", "cache", "k.so")
+				target := "/v1/checkpoints/" + id + "?path=" + url.QueryEscape(kernel) + "&" + cachedirGenerationParam + "=" + genA
+				req := mux.SetURLVars(httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, http.NoBody), map[string]string{"id": id})
+				rec := httptest.NewRecorder()
+				a.readCheckpointFileHandler(rec, req)
+				code, body = rec.Code, rec.Body.String()
+			}
+			if code != http.StatusConflict || strings.Contains(body, "kernel") || strings.Contains(body, genA) {
+				t.Errorf("%s changed under the peer: %d %q, want 409", step, code, body)
+			}
+		})
+	}
+}
+
+// The receiver keeps a cachedir capture only of the generation the
+// listing named: a listing naming none, or one its manifest is not of,
+// is refused, though every file is served (the peer is lied for here,
+// so only the receiver's own checks stand).
+func TestCachedirFetchRefusesAListingNotOfItsManifest(t *testing.T) {
+	for name, listed := range map[string]string{"no generation": "", "another generation": "0123"} {
+		t.Run(name, func(t *testing.T) {
+			id := webhook.FallbackCaptureID("k", 0)
+			src := newTestAgent(t, t.TempDir())
+			if _, err := src.captureCachedir(genTree(t, "codeA", "kernelA"), id, nil); err != nil {
+				t.Fatal(err)
+			}
+			real, err := cachedirGeneration(filepath.Join(src.config.CheckpointDir, id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			router := mux.NewRouter()
+			router.HandleFunc("/v1/checkpoints/{id}/manifest", src.checkpointManifestHandler).Methods("GET")
+			router.HandleFunc("/v1/checkpoints/{id}/file", src.readCheckpointFileHandler).Methods("GET")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/file") {
+					q := r.URL.Query()
+					q.Set(cachedirGenerationParam, real)
+					r.URL.RawQuery = q.Encode()
+					router.ServeHTTP(w, r)
+					return
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, r)
+				var m map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &m); err != nil {
+					t.Errorf("listing: %v", err)
+				}
+				if listed == "" {
+					delete(m, "generation")
+				} else {
+					m["generation"] = listed
+				}
+				_ = json.NewEncoder(w).Encode(m)
+			}))
+			t.Cleanup(srv.Close)
+			catalogURL, _ := fakeCatalog(t, []map[string]string{{"node_name": "node-A", "agent_url": srv.URL}})
+			a, _ := receiverAgent(t, catalogURL)
+			if err := a.fetchCachedirCapture(context.Background(), id); err == nil {
+				t.Error("the fetch succeeded")
+			}
+			if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err == nil {
+				t.Error("a ready marker was written")
+			}
+		})
+	}
 }
