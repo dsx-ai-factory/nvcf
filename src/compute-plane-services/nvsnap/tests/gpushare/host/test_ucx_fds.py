@@ -188,7 +188,7 @@ int main(int argc, char **argv)
     int *sf = dlsym(u, "stub_fds"), *sn = dlsym(u, "stub_n");
     print_list("ucx_stub", sf, *sn);
     int o, m;
-    int scanned = rdma_files(&o, &m, 1) == 0;
+    int scanned = rdma_files(&o, &m, NULL, 1) == 0;
     printf("scanned=%d pause_open=%d ", scanned, o);
     char rep[GPUSHARE_REPLY_MAX];
     do_quiesce(rep, sizeof(rep));

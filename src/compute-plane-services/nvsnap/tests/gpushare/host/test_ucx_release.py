@@ -1408,6 +1408,8 @@ class UcxRelease(unittest.TestCase):
             "ucs_netlink_route_exists": "a kernel route query: no UCX object",
             "ucs_netlink_is_best_route": "a kernel route query: no UCX object",
             "ucs_netlink_get_local_route_ndev_index": "a kernel route query: no UCX object",
+            "ucs_netlink_route_matches": "a kernel route query: no UCX object",
+            "ucs_netlink_foreach_route": "a kernel route walk: no UCX object",
         }
         passed_through = {"ucp_rkey_buffer_release": "frees the app's packed-rkey bytes: no UCX object"}
         gates = ("ux_enter(", "ux_enter_nowait(", "ucx_dev_enter(")
