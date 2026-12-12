@@ -431,6 +431,18 @@ class MemoryGuard(unittest.TestCase):
         self.assertGreaterEqual(len(plans), 2, verbs)
         self.assertIn("quiesce", verbs[plans[0] + 1:plans[1]], verbs)
 
+    def test_plan_refusal_whose_resume_fails_is_unknown(self):
+        # Review of #3985 (m9): the plan refuses before anything is
+        # released, and the rank's resume fails: it stays held, so the
+        # source is unknown, never "resumed".
+        self.start_rank("plan=0", "resumefails")
+        self.limit(8 * GIB, 1 * GIB)
+        s = self.tool_run(10240, "suspend")
+        self.assertIn("refused: the checkpoint would copy 10240 MiB", s.stdout)
+        self.assertEqual(s.returncode, 30, s.stdout + s.stderr)
+        self.assertEqual(s.stderr.splitlines()[-1],
+                         'nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"unknown","class":"memory"}')
+
     def test_plan_is_checked_again_after_a_retried_vote(self):
         # Round 1: release would save 9 GiB of 10, so it fits; the driver
         # answers "retry". Before round 2 the process allocated memory

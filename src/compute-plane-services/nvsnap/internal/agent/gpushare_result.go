@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 )
 
@@ -22,7 +23,9 @@ import (
 // agent's version and the tool's: a restore runs the tool of the bundle
 // its checkpoint recorded, not the agent's own. A tool that prints no line
 // (one that predates it, v0) is read from its text as before; that
-// fallback stays for as long as a v0 checkpoint exists.
+// fallback stays for as long as a v0 checkpoint exists. A v0 tool never
+// exits 10, 20 or 30, so a run with one of those and no line lost its
+// line: its outcome is unknown.
 
 // toolResultPrefix starts the result line; the version follows.
 const toolResultPrefix = "nvsnap-result "
@@ -51,6 +54,17 @@ const (
 var (
 	toolOutcomes = map[string]bool{resultOK: true, resultRefused: true, resultFailed: true}
 	toolSources  = map[string]bool{sourceResumed: true, "suspended": true, "locked": true, "exited": true, "unknown": true}
+
+	// okSources is the source a success of each verb reports (GPUSHARE.md,
+	// "Result line"). state reports what it saw, and a verb not listed (a
+	// newer tool's) is not checked.
+	okSources = map[string]string{
+		"suspend": "suspended", "stop": "suspended", "full-save": "suspended", "checkpoint": "suspended",
+		"lock": "locked", "restore": "locked",
+		"unlock": sourceResumed, "full-restore": sourceResumed, "resume": sourceResumed, "open": sourceResumed,
+		"mx-pause": sourceResumed, "mx-resume": sourceResumed, "nixl-pause": sourceResumed, "nixl-resume": sourceResumed,
+		"gpus": sourceResumed, "cache-prefetch": sourceResumed, "cache-gc": sourceResumed,
+	}
 )
 
 // resultState is what a run's output says about its result line.
@@ -96,6 +110,9 @@ func parseToolResult(out string) (r toolResult, st resultState, why string) {
 	if !toolOutcomes[r.Outcome] || !toolSources[r.Source] {
 		return toolResult{}, resultMalformed, fmt.Sprintf("result line with outcome %q and source %q: %q", r.Outcome, r.Source, line)
 	}
+	if want, known := okSources[r.Verb]; known && r.Outcome == resultOK && r.Source != want {
+		return toolResult{}, resultMalformed, fmt.Sprintf("result line says %s succeeded with the source %s, not %s: %q", r.Verb, r.Source, want, line)
+	}
 	return r, resultValid, ""
 }
 
@@ -105,6 +122,14 @@ func parseToolResult(out string) (r toolResult, st resultState, why string) {
 // its line as printed; suspendFailure decides on the kill first.
 func checkToolResult(stderr string, runErr error) (toolResult, resultState, string) {
 	r, st, why := parseToolResult(stderr)
+	if st == resultAbsent {
+		// Only a tool that prints the line exits 10, 20 or 30: without the
+		// line, its outcome was lost, not left to the text.
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) && ee.Exited() && slices.Contains([]int{10, 20, 30}, ee.ExitCode()) {
+			return toolResult{}, resultMalformed, fmt.Sprintf("exit status %d without a result line", ee.ExitCode())
+		}
+	}
 	if st != resultValid {
 		return r, st, why
 	}

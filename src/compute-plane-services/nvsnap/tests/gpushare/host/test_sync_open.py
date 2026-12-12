@@ -104,6 +104,8 @@ DOOMED = "err this process refused its RDMA release after its peers were fenced;
 # answers "err busy (state lock)". N:H: also H MiB of host allocations
 # release saves (plan's second number).
 plans = sys.argv[2][5:].split(",") if len(sys.argv) > 2 and sys.argv[2].startswith("plan=") else None
+# argv[3] "resumefails": every resume fails (the rank stays held).
+resume_fails = len(sys.argv) > 3 and sys.argv[3] == "resumefails"
 plan = plans[0] if plans else None
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl(0x59616d61, ctypes.c_ulong(-1 & 0xffffffffffffffff), 0, 0, 0)  # PR_SET_PTRACER, any
@@ -128,6 +130,8 @@ def serve():
             rep = DOOMED
         elif cmd == "hold":
             rep = "ok held"
+        elif resume_fails and verb == "resume":
+            rep = "err state lock held"
         elif cmd == "plan" and plan is not None:
             plan = plans.pop(0) if len(plans) > 1 else plans[0]
             dev, _, hst = plan.partition(":")

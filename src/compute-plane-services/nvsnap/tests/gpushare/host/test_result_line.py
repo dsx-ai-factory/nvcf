@@ -38,6 +38,7 @@ Run: python3 -I tests/gpushare/host/test_result_line.py
 
 import json
 import os
+import resource
 import shutil
 import signal
 import subprocess
@@ -63,7 +64,10 @@ enum { RUNNING = 0, LOCKED = 1, CHECKPOINTED = 2, FAILED = 3 };  /* CUprocessSta
 static int state = RUNNING;
 __attribute__((constructor)) static void init(void) { const char *s = getenv("STUB_STATE"); if (s) state = atoi(s); }
 static int fails(const char *step) { const char *f = getenv("STUB_FAIL"); return f && strstr(f, step); }
-CUresult cuInit(unsigned f) { (void)f; return 0; }
+#include <unistd.h>
+/* STUB_FAIL "holderdies": the suspend holder (the only caller of cuInit
+ * in a suspend) dies before it reports. */
+CUresult cuInit(unsigned f) { (void)f; if (fails("holderdies")) _exit(9); return 0; }
 CUresult cuGetErrorName(CUresult r, const char **s) { *s = r ? "stub error" : "CUDA_SUCCESS"; return 0; }
 CUresult cuCheckpointProcessLock(int pid, void *a)
 { (void)pid; (void)a; if (fails("lockdead")) { state = FAILED; return 1; } state = LOCKED; return fails("lock") ? 1 : 0; }
@@ -297,6 +301,45 @@ class ResultLine(unittest.TestCase):
         self.assertIn("CUDA Checkpoint API not available", p.stderr)
         self.result(p, "state", "refused", "unknown", "cuda")
 
+    def no_checkpoint_api(self):
+        """A libcuda directory whose driver has no checkpoint API."""
+        old = tempfile.mkdtemp(dir=self.tmp)
+        with open(os.path.join(old, "stub.c"), "w") as f:
+            f.write("int cuInit(unsigned f) { (void)f; return 0; }\n")
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", os.path.join(old, "libcuda.so.1"),
+                        os.path.join(old, "stub.c")], check=True)
+        return old
+
+    def test_suspend_of_a_stopped_pid_whose_cuda_cannot_load_is_unknown(self):
+        # CodeRabbit (#3985, DLwZv): after "stop" the pid stays SIGSTOPped
+        # and its marker is gone; a suspend whose CUDA could not load said
+        # refused/resumed/cuda, so the agent kept a pod that serves nothing.
+        old = self.no_checkpoint_api()
+        os.kill(self.pid, signal.SIGSTOP)
+        try:
+            p = self.tool_run("suspend", str(self.pid), env={"LD_LIBRARY_PATH": old})
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.result(p, "suspend", "refused", "unknown", "cuda")
+        # A running pid is left as it was: resumed.
+        self.result(self.tool_run("suspend", str(self.pid), env={"LD_LIBRARY_PATH": old}), "suspend", "refused",
+                    "resumed", "cuda")
+
+    def test_suspend_of_a_stopped_pid_that_cannot_fork_its_holder_is_unknown(self):
+        # CodeRabbit (#3985, DLwZw): a suspend that failed before its holder
+        # (no pipe: the fd limit) said refused/resumed/internal whatever the
+        # pid's state.
+        def few_fds():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (4, 4))
+        os.kill(self.pid, signal.SIGSTOP)
+        try:
+            env = {**os.environ, "LD_LIBRARY_PATH": self.tmp, "STUB_FAIL": "", "STUB_STATE": "0"}
+            p = subprocess.run([self.tool, "suspend", str(self.pid)], env=env, capture_output=True, text=True,
+                               timeout=60, preexec_fn=few_fds)
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.result(p, "suspend", "refused", "unknown", "internal")
+
     def test_suspend_with_a_rejected_state_directory_is_unknown(self):
         # Review: a state directory that fails its check (mode 0755) hides
         # any holder record, so whether the pid is suspended is not known;
@@ -331,20 +374,23 @@ class ResultLine(unittest.TestCase):
         with open(os.path.join(d, "%d.holder" % self.pid), "w") as f:
             f.write("%d\n" % gone.pid)
 
-    def test_stale_holder_marker_of_a_running_pid_does_not_block_a_suspend(self):
-        # Pass 14: a resume thawed the pid but could not remove its holder
-        # marker; the next suspend reported refused/suspended, and the
-        # agent replaced a healthy source.
-        tool, d = self.own_state_dir_tool()
-        self.stale_holder(d)
-        p = self.run_tool(tool, "suspend", str(self.pid))
-        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
-        self.result(p, "suspend", "ok", "suspended", "none")
-        self.assertIn("stale holder marker", p.stdout + p.stderr)
+    def marker(self, d):
+        return os.path.exists(os.path.join(d, "%d.holder" % self.pid))
 
-    def test_stale_holder_marker_of_a_stopped_pid_stays_suspended(self):
-        # Control: the holder is gone but the pid is SIGSTOPped (after
-        # "stop"): it serves nothing, so the refusal keeps "suspended".
+    def test_holder_marker_whose_holder_is_gone_refuses_a_suspend(self):
+        # Review of #3985: a marker is removed only by its holder after a
+        # completed resume, so one still there means the resume did not
+        # complete (the holder may have died between full_restore and
+        # remap_all), even with the pid running and CUDA RUNNING. Never
+        # cleared: refused, and the marker kept.
+        for state in (0, 2):  # RUNNING; CHECKPOINTED (killed while holding)
+            tool, d = self.own_state_dir_tool()
+            self.stale_holder(d)
+            p = self.run_tool(tool, "suspend", str(self.pid), state=state)
+            self.result(p, "suspend", "refused", "suspended", "already-suspended")
+            self.assertTrue(self.marker(d), state)
+
+    def test_holder_marker_of_a_stopped_pid_stays_suspended(self):
         tool, d = self.own_state_dir_tool()
         self.stale_holder(d)
         os.kill(self.pid, signal.SIGSTOP)
@@ -353,17 +399,25 @@ class ResultLine(unittest.TestCase):
         finally:
             os.kill(self.pid, signal.SIGCONT)
         self.result(p, "suspend", "refused", "suspended", "already-suspended")
+        self.assertTrue(self.marker(d))
 
-    def test_stale_holder_marker_of_a_checkpointed_pid_stays_suspended(self):
-        # The holder was killed while holding: ptrace let go, so the pid
-        # runs, but its CUDA state is still CHECKPOINTED. A gone holder and
-        # a running pid do not prove a resume; the marker stays and the
-        # refusal keeps "suspended".
+    def test_resume_whose_holder_is_gone_is_unknown_and_keeps_the_marker(self):
+        # Review of #3985 (m11): the holder is gone, so what it left the
+        # pid in is not known. Before, the marker was removed, and the
+        # next suspend went on as if the pid had resumed.
         tool, d = self.own_state_dir_tool()
         self.stale_holder(d)
-        p = self.run_tool(tool, "suspend", str(self.pid), state=2)
+        p = self.run_tool(tool, "resume", str(self.pid))
+        self.result(p, "resume", "failed", "unknown", "holder")
+        self.assertTrue(self.marker(d))
+        p = self.run_tool(tool, "suspend", str(self.pid))
         self.result(p, "suspend", "refused", "suspended", "already-suspended")
-        self.assertTrue(os.path.exists(os.path.join(d, "%d.holder" % self.pid)))
+
+    def test_holder_that_dies_before_its_report_is_unknown(self):
+        # Review of #3985 (m2): no report from the holder leaves the pid in
+        # a state no one knows; never "resumed".
+        p = self.tool_run("suspend", str(self.pid), fail="holderdies")
+        self.result(p, "suspend", "failed", "unknown", "holder")
 
     def test_failed_lock_whose_rollback_fails(self):
         p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")

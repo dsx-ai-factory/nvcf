@@ -139,6 +139,85 @@ func TestToolResult_Malformed(t *testing.T) {
 	}
 }
 
+// An exit status only the result line's tool uses (10, 20, 30) with no
+// line is not a tool that predates the line: the line was lost, so the
+// source's state is unknown, whatever the text says.
+func TestToolResult_LineStatusWithoutALine(t *testing.T) {
+	for _, code := range []int{10, 20, 30} {
+		for _, text := range []string{"", "suspend failed; rolled back, the workload runs as before\n"} {
+			ok, replace, err := suspendLeftSource(t, text, code)
+			if ok || !replace {
+				t.Errorf("exit %d, text %q: ok=%v replace=%v (%v), want a failure that replaces the source", code, text, ok, replace, err)
+			}
+		}
+	}
+}
+
+// verbLine is a v1 result line of verb.
+func verbLine(verb, outcome, source string) string {
+	return `nvsnap-result v1 {"verb":"` + verb + `","outcome":"` + outcome + `","source":"` + source + `","class":"none"}` + "\n"
+}
+
+// A success reports its verb's end state: a suspend that says it left the
+// source running, or a resume that says it left it suspended, is a line the
+// agent cannot trust.
+func TestToolResult_OKSourceFollowsTheVerb(t *testing.T) {
+	bad := []string{
+		verbLine("suspend", "ok", "resumed"),
+		verbLine("suspend", "ok", "locked"),
+		verbLine("stop", "ok", "resumed"),
+		verbLine("full-save", "ok", "resumed"),
+		verbLine("checkpoint", "ok", "resumed"),
+		verbLine("lock", "ok", "resumed"),
+		verbLine("restore", "ok", "suspended"),
+		verbLine("resume", "ok", "suspended"),
+		verbLine("unlock", "ok", "locked"),
+		verbLine("full-restore", "ok", "unknown"),
+		verbLine("mx-resume", "ok", "exited"),
+	}
+	for _, line := range bad {
+		if _, st, why := checkToolResult(line, nil); st != resultMalformed {
+			t.Errorf("%q: state %v (%s), want malformed", line, st, why)
+		}
+	}
+	good := []string{
+		verbLine("suspend", "ok", "suspended"),
+		verbLine("stop", "ok", "suspended"),
+		verbLine("lock", "ok", "locked"),
+		verbLine("restore", "ok", "locked"),
+		verbLine("resume", "ok", "resumed"),
+		verbLine("unlock", "ok", "resumed"),
+		// state reports what it saw.
+		verbLine("state", "ok", "suspended"),
+		verbLine("state", "ok", "locked"),
+		// A verb this agent does not know (a newer tool's) is not checked.
+		verbLine("a-verb-added-later", "ok", "suspended"),
+	}
+	for _, line := range good {
+		if _, st, why := checkToolResult(line, nil); st != resultValid {
+			t.Errorf("%q: state %v (%s), want valid", line, st, why)
+		}
+	}
+	// A failure may leave any source: the check is on successes only.
+	if _, st, why := checkToolResult(verbLine("suspend", "failed", "resumed"), exitErr(t, 20)); st != resultValid {
+		t.Errorf("suspend failed/resumed: state %v (%s), want valid", st, why)
+	}
+	// And the agent never reads a suspend's ok/resumed as a success.
+	if ok, replace, err := suspendLeftSource(t, verbLine("suspend", "ok", "resumed"), 0); ok || !replace {
+		t.Errorf("suspend ok/resumed: ok=%v replace=%v (%v), want a failure that replaces the source", ok, replace, err)
+	}
+}
+
+// exitErr is the error of a run that exited with code.
+func exitErr(t *testing.T, code int) error {
+	t.Helper()
+	err := exec.CommandContext(t.Context(), "sh", "-c", "exit "+strconv.Itoa(code)).Run() //nolint:gosec // a fixed script of this test
+	if err == nil {
+		t.Fatalf("exit %d: no error", code)
+	}
+	return err
+}
+
 // The last result line is the tool's: an earlier one (e.g. a log the tool
 // copied) does not count.
 func TestToolResult_LastLineCounts(t *testing.T) {

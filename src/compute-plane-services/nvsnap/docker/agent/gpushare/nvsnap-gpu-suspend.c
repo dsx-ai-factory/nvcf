@@ -633,7 +633,6 @@ static int probe(void)
 static const char *gpu_map_file;
 static const char *store_dir, *ckpt_dir, *cache_dir, *fabric_dir;
 static int hold_gate;  /* --hold-gate */
-static int stale_marker;  /* suspend: a holder marker whose holder is gone, of a running pid (holder decides) */
 static unsigned sync_open_ms;  /* --sync-open */
 static unsigned memory_vote_ms;  /* --memory-vote: the rollback's sync-open wait */
 static int sync_gate;  /* resume_unheld, with --sync-open: hold, then open_synced */
@@ -2191,6 +2190,25 @@ static int mvote_refuse(int attempt)
     return r;
 }
 
+/* 1 if every pid runs (its /proc state is neither stopped nor dead): a
+ * step that failed before touching them may then report "resumed". A
+ * pid stopped after "stop", or one that cannot be read, is not known to
+ * serve: 0, and the step reports "unknown". */
+static int pids_running(const int *pids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        char p[64], st[512];
+        snprintf(p, sizeof(p), "/proc/%d/stat", pids[i]);
+        FILE *f = fopen(p, "re");
+        if (!f) return 0;
+        int ok = fgets(st, sizeof(st), f) != NULL;
+        fclose(f);
+        const char *e = ok ? strrchr(st, ')') : NULL;  /* the state follows the command's closing parenthesis */
+        if (!e || e[1] != ' ' || strchr("TtZXx", e[2])) return 0;
+    }
+    return 1;
+}
+
 static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
 {
     struct frozen *fz = calloc(n, sizeof(*fz));
@@ -2198,21 +2216,8 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
     int ok = 0;
 
     if (load_api(pids, n) < 0) {
-        if (stale_marker) set_result("refused", "suspended", "already-suspended");
-        else set_result("refused", "resumed", "cuda");
+        set_result("refused", pids_running(pids, n) ? "resumed" : "unknown", "cuda");
         goto out;
-    }
-    if (stale_marker) {
-        CUprocessState s0;
-        state_path(path, sizeof(path), pids[0], "holder");
-        if (get_state(pids[0], &s0) < 0 || s0 != CU_PROCESS_STATE_RUNNING) {
-            fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists; holder gone, CUDA not RUNNING)\n",
-                    pids[0], path);
-            set_result("refused", "suspended", "already-suspended");
-            goto out;
-        }
-        printf("pid=%d: stale holder marker (" STATE_DIR "/%s; holder gone, pid RUNNING): removed\n", pids[0], path);
-        state_unlink(path);
     }
     /* A quiesce that fails resumes every pid (resume_all); a pid whose
      * resume failed (unresumed, from the last resume_all) stays held. */
@@ -2478,28 +2483,6 @@ static void cat_file(const char *name, long from)
     fclose(fp);
 }
 
-/* A holder marker whose holder is gone, of a pid that is not stopped: 1.
- * Anything not proven stale (a live holder pid, a stopped or unreadable
- * pid, an unreadable marker) counts as suspended. This is half the proof:
- * the holder also requires CUDA state RUNNING (stale_marker). */
-static int holder_is_stale(const char *marker, int pid)
-{
-    int holder = 0;
-    FILE *fp = state_fopen(marker);
-    if (!fp) return 0;
-    if (fscanf(fp, "%d", &holder) != 1) holder = 0;
-    fclose(fp);
-    if (holder <= 0 || kill(holder, 0) == 0 || errno != ESRCH) return 0;
-    char p[64], st[512];
-    snprintf(p, sizeof(p), "/proc/%d/stat", pid);
-    FILE *f = fopen(p, "re");
-    if (!f) return 0;
-    int ok = fgets(st, sizeof(st), f) != NULL;
-    fclose(f);
-    const char *e = ok ? strrchr(st, ')') : NULL;  /* the state follows the command's closing parenthesis */
-    return e && e[1] == ' ' && e[2] != 'T' && e[2] != 't' && e[2] != 'Z' && e[2] != 'X';
-}
-
 static int suspend(const int *pids, int n, unsigned timeout_ms)
 {
     char log[256], path[256];
@@ -2509,19 +2492,17 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
      * the pid is already suspended is not known. */
     if (state_dir() < 0) { set_result("refused", "unknown", "state"); return -1; }
     state_path(path, sizeof(path), pids[0], "holder");
-    /* Its holder is gone and the pid runs: a resume may have thawed it but
-     * failed to remove the marker, or the holder was killed while holding
-     * (ptrace let go; CUDA still CHECKPOINTED). Only the holder may call
-     * CUDA (after the fork), so it decides: the marker goes only if the
-     * pid's CUDA state is RUNNING. */
-    stale_marker = state_exists(path) && holder_is_stale(path, pids[0]);
-    if (!stale_marker && state_exists(path)) {
+    /* Never cleared here: the holder removes the marker only after a
+     * completed resume or stop, so a marker still there means neither
+     * completed, whether or not its holder is alive. The pid cannot be
+     * proven resumed: refused, and the agent replaces the pod. */
+    if (state_exists(path)) {
         fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[0], path);
         set_result("refused", "suspended", "already-suspended");
         return -1;
     }
     state_path(log, sizeof(log), pids[0], "log");
-    set_result("refused", "resumed", "internal");
+    set_result("refused", pids_running(pids, n) ? "resumed" : "unknown", "internal");
     if (pipe(fds) != 0) return -1;
 
     /* Fork before any CUDA call: CUDA is not usable across fork(). */
@@ -2595,8 +2576,9 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s)
     if (fscanf(fp, "%d", &holder_pid) != 1) holder_pid = 0;
     fclose(fp);
     if (holder_pid <= 0 || kill(holder_pid, 0) != 0) {
-        fprintf(stderr, "holder for pid=%d is gone; pids are no longer frozen\n", pids[0]);
-        state_unlink(path);
+        /* The marker stays (see suspend): what the holder left the pids
+         * in is not known, and no later run may take them for resumed. */
+        fprintf(stderr, "holder for pid=%d is gone; pids are no longer frozen, state unknown (marker kept)\n", pids[0]);
         set_result("failed", "unknown", "holder");
         return -1;
     }

@@ -144,14 +144,20 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
     fails its check (a holder record cannot be read), or when `state`
     cannot query the pid.
   After a success, `suspend`, `stop`, `full-save` and `checkpoint` report
-  `suspended`, `lock` and `restore` report `locked`, and every other verb
-  reports `resumed`.
-- A `suspend` of a pid that has a holder marker is refused as
-  `suspended`/`already-suspended`. The one exception is a stale marker: its
-  holder is gone, the pid is not stopped, and the pid's CUDA state is
-  `RUNNING`. Such a marker is removed, and the suspend goes on. A holder
-  killed while holding leaves a running pid that is still CHECKPOINTED, so
-  that marker stays.
+  `suspended`, and `lock` and `restore` report `locked`. `state` reports
+  what it saw across its pids: `suspended` if any pid is CUDA
+  CHECKPOINTED, else `locked` if any is LOCKED, else `resumed`. Every
+  other verb reports `resumed` (`ok_source` in `nvsnap-gpu-suspend.c`).
+- A `suspend` that fails before it touches the pids (its CUDA API cannot
+  load, or its holder cannot be started) reports `resumed` only if every
+  pid runs (`pids_running`: `/proc/<pid>/stat` readable and not stopped or
+  dead). A pid stopped after `stop` gives `unknown`.
+- A holder marker is removed only by its holder, after a completed resume
+  or stop. A marker still there means neither completed, whether or not
+  its holder is alive, so no run clears it. A `suspend` of such a pid is
+  refused as `suspended`/`already-suspended`. A `resume` whose holder is
+  gone fails as `unknown`/`holder` and keeps the marker. Either way the
+  agent replaces the pod.
 - `class` names the step that decided the outcome, for example `memory`,
   `quiesce`, `lock`, `rollback`, `restore` or `usage`. It is `none` on
   success, or `unsynced` for a `--sync-open` resume that let launches through
