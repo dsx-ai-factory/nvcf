@@ -499,6 +499,10 @@ func TestStringCompoundEnvValue(t *testing.T) {
 		fake(`DB_PASSWORD_ENC="alpha `, `QzEnvPw9"`):        `DB_PASSWORD_ENC="[REDACTED]"`,
 		fake(`DB_PASSWORD_ENC='alpha `, `QzEnvPw9' next`):   `DB_PASSWORD_ENC='[REDACTED]' next`,
 		fake(`SECRET_KEY_BASE={"a": "alpha `, `QzEnvPw9"}`): `SECRET_KEY_BASE=[REDACTED]`,
+		fake(`password: "alpha `, "QzKeyPw9\r\nnext"):       "password: \"[REDACTED]\"\r\nnext",
+		fake(`run --password 'alpha `, "QzFlagPw9\r\nnext"): "run --password '[REDACTED]'\r\nnext",
+		fake(`DB_PASSWORD_ENC="alpha `, "QzEnvPw9\r\nnext"): "DB_PASSWORD_ENC=\"[REDACTED]\"\r\nnext",
+		fake(`DB_PASSWORD_ENC='alpha `, "QzEnvPw9\r\nnext"): "DB_PASSWORD_ENC='[REDACTED]'\r\nnext",
 		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next"):           "DB_PASSWORD_ENC=[REDACTED] next",
 	} {
 		if got := String(in); got != want {
