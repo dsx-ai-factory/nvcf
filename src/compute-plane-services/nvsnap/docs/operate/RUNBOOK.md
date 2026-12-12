@@ -138,8 +138,8 @@ until its record is retired, 7 days after its last use. Failures of the workload
    last 20 events, failure signatures). When the pods admitted without the library fail too (`without the library
    too: …`, state `failed`), the record also keeps `fallbackEvidence`. nvsnap never copies the workload's log: the
    agent's log says where it is and what it shows (search "the failed run's log"; fields `logPod`, `logUID`,
-   `logContainer`, `logRun`, `logSignatures`). Read it while the pod exists:
-   `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
+   `logContainer`, `logRun`, `logSignatures`; "part of it" when 3 reads were all cut short, so a signature can be
+   missing). Read it while the pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
 
 ### Failure evidence on the record
 

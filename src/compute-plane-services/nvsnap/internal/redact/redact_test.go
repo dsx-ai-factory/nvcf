@@ -541,3 +541,66 @@ func TestStringURLQueryEndsAtABackslash(t *testing.T) {
 		t.Errorf("String(%q) = %q, leaks the password", in, got)
 	}
 }
+
+// A slashed userinfo's span ends at an escaped line break (\n, \r): a
+// key on the next line keeps its value redacted, and a URL there, or
+// after a span that held no userinfo, is still a URL.
+func TestStringSlashedUserinfoSpanBoundaries(t *testing.T) {
+	for _, in := range []string{
+		fake(`log https://u:pa/ss@host.example/p?x=1\npassword:alpha@`, "QzAfter9"),
+		fake(`log https://u:pa/ss@host.example/p?x=1\rpassword:alpha@`, "QzAfter9"),
+		fake(`https://public.example/p\nhttps://u:pa/ss\`, "QzSlash9@host.example/x"),
+		fake(`see //public.example/x;https://u:pa/`, "QzSemi9@host.example/y"),
+		fake(`see //public.example/x;//u:pa/`, "QzSemi9@host.example/y"),
+		fake(`log https://u:pa/ss@host.example/p?x=1;password:alpha@`, "QzAfter9"),
+		fake(`log https://u:pa/ss@host.example/p?k=alpha@`, "QzAfter9 next"),
+		fake(`log //u:pa/ss@host.example/p#k=alpha@`, "QzAfter9 next"),
+	} {
+		got := String(in)
+		if strings.Contains(got, "Qz") || strings.Contains(got, "pa/ss") || strings.Contains(got, "pa/Qz") {
+			t.Errorf("String(%q) = %q, leaks a password", in, got)
+		}
+		if again := String(got); again != got {
+			t.Errorf("String is not idempotent on %q: %q", got, again)
+		}
+	}
+}
+
+// A compound name's value that is already the mark is not read as an
+// array again: what follows it stays.
+func TestStringIdempotentOnARedactedCompoundEnvValue(t *testing.T) {
+	for in, want := range map[string]string{
+		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next"):   "DB_PASSWORD_ENC=[REDACTED] next",
+		fake("SECRET_KEY_BASE: ", "QzEnvPw9\tnext"): "SECRET_KEY_BASE: [REDACTED]\tnext",
+		fake(`SECRET_KEY_BASE=["a`, `QzEnvPw9"] x`): "SECRET_KEY_BASE=[REDACTED]",
+	} {
+		got := String(in)
+		if got != want {
+			t.Errorf("String(%q) = %q, want %q", in, got, want)
+		}
+		if again := String(got); again != got {
+			t.Errorf("String is not idempotent on %q: %q", got, again)
+		}
+	}
+}
+
+// A scalar map's value under a compound name with a secret word inside
+// it (DB_PASSWORD_ENC, SECRET_KEY_BASE, db.password.file) is replaced
+// whole; a count of tokens stays.
+func TestValueCompoundSecretKeyedMap(t *testing.T) {
+	got := fmt.Sprint(Value(map[string]string{
+		"DB_PASSWORD_ENC":  fake("alpha ", "QzMapPw9"),
+		"SECRET_KEY_BASE":  fake("bravo ", "QzMapKb9"),
+		"db.password.file": fake("charlie ", "QzMapPf9"),
+		"max_tokens_per_s": "512",
+		"level":            "info",
+	}))
+	for _, leak := range []string{"QzMapPw9", "QzMapKb9", "QzMapPf9", "alpha", "bravo", "charlie"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("Value(map) = %q, leaks %q", got, leak)
+		}
+	}
+	if !strings.Contains(got, "max_tokens_per_s:512") || !strings.Contains(got, "level:info") {
+		t.Errorf("Value(map) = %q, want the other values kept", got)
+	}
+}

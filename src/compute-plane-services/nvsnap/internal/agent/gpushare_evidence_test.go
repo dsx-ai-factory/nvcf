@@ -98,6 +98,43 @@ func TestConsiderGPUShareFailure_KeepsTheEvidence(t *testing.T) {
 	}
 }
 
+// A replaced pod's failed run whose log read a stream reset cuts after
+// the startup banner is read again before the pod goes: the OOM past the
+// cut is logged, once.
+func TestConsiderGPUShareFailure_RereadsALogCutShort(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs,
+		read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+			reads++
+			if reads == 1 {
+				return []byte("INFO starting engine\n"), nil
+			}
+			return []byte("INFO starting engine\n" + oomLine + "\n"), nil
+		},
+		failAfter: func(*corev1.PodLogOptions) error {
+			if reads == 1 {
+				return errors.New("stream error: stream ID 3; INTERNAL_ERROR")
+			}
+			return nil
+		}}
+	var agentLog bytes.Buffer
+	l := logrus.New()
+	l.SetOutput(&agentLog)
+	a.log = l
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 2, 137))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
+	out := agentLog.String()
+	if n := strings.Count(out, "before the pod is replaced"); n != 1 || !strings.Contains(out, "cuda.oom") || strings.Contains(out, "part of it") {
+		t.Errorf("want the whole run's OOM logged once (%d logged, %d reads):\n%s", n, reads, out)
+	}
+}
+
 // A pod nothing would recreate is left as it is, its logs with it: the
 // agent does not copy them.
 func TestConsiderGPUShareFailure_NoLogTailForAPodItKeeps(t *testing.T) {
@@ -341,7 +378,7 @@ func TestLogFailedRunSignatures_RereadsAfterARestart(t *testing.T) {
 	reads := logReads(t, cs, 1)
 	// Each run's log is its own: the signatures logged must be the reread's.
 	a.kubeClient = plantedLogs{Interface: cs, body: "Segmentation fault\n", previous: oomLine + "\n"}
-	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", false)
 	if len(*reads) != 2 || (*reads)[0].Previous || !(*reads)[1].Previous {
 		t.Fatalf("reads %+v, want current then previous", *reads)
 	}
@@ -365,7 +402,7 @@ func TestLogFailedRunSignatures_FlagsALaterRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := logReads(t, cs, 2)
-	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", false)
 	if len(*reads) != 1 || !(*reads)[0].Previous {
 		t.Fatalf("reads %+v, want one of the previous run", *reads)
 	}
@@ -387,7 +424,7 @@ func TestLogFailedRunSignatures_NoRestartReadsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := logReads(t, cs, -1)
-	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail")
+	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", false)
 	if len(*reads) != 1 || strings.Contains(agentLog.String(), "Unverified") {
 		t.Errorf("reads %+v, agent log:\n%s", *reads, agentLog.String())
 	}
@@ -1425,7 +1462,7 @@ func TestLogFailedRunSignatures_OneScanPerRun(t *testing.T) {
 	l := logrus.New()
 	l.SetOutput(&agentLog)
 	for range 2 {
-		if !a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail") {
+		if !a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", false) {
 			t.Fatal("not logged")
 		}
 	}
@@ -1437,7 +1474,7 @@ func TestLogFailedRunSignatures_OneScanPerRun(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("fn").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail")
+	a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", false)
 	if reads < 2 {
 		t.Errorf("%d reads, want a later run read again", reads)
 	}
@@ -1524,8 +1561,8 @@ func TestLogFailedRunSignatures_FailedScanNotKept(t *testing.T) {
 	}}
 	l := logrus.New()
 	l.SetOutput(&bytes.Buffer{})
-	first := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail")
-	second := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail")
+	first := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", false)
+	second := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", false)
 	if first || !second || reads != 2 {
 		t.Errorf("logged %v then %v after %d reads; want a failed read retried", first, second, reads)
 	}
