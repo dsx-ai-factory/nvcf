@@ -355,6 +355,10 @@ type Agent struct {
 		seen map[string]time.Time
 	}
 
+	// tenantScans bounds the tenant log scans in flight and keeps a run's
+	// scan for the next reader of the same run (tenant_text.go).
+	tenantScans tenantScanState
+
 	// identityDisabledSeen holds the identity records admission found
 	// with identity restore off, each counted once (identityRecordVisible).
 	identityDisabledSeen sync.Map

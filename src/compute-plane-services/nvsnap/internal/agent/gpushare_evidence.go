@@ -189,16 +189,17 @@ func (a *Agent) scanFailedRun(ctx context.Context, pod *corev1.Pod, container st
 	return s
 }
 
-// samePod is nil when the pod named as pod is is still pod (its UID).
-func (a *Agent) samePod(ctx context.Context, pod *corev1.Pod) error {
+// samePod is the pod named as pod is, read back, when it is still pod
+// (its UID); an error otherwise.
+func (a *Agent) samePod(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
 	live, err := a.kubeClient.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("read the pod back: %w", err)
+		return nil, fmt.Errorf("read the pod back: %w", err)
 	}
 	if live.UID != pod.UID {
-		return fmt.Errorf("the pod was replaced under its name (UID %s, now %s): its log is not this run's", pod.UID, live.UID)
+		return nil, fmt.Errorf("the pod was replaced under its name (UID %s, now %s): its log is not this run's", pod.UID, live.UID)
 	}
-	return nil
+	return live, nil
 }
 
 // containerRestartCount is container's restart count in pod's status.

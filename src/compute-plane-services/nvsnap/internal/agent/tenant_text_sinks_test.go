@@ -128,10 +128,13 @@ func tenantChannels(now time.Time) []tenantChannel {
 		{"Failed event", func(_ *corev1.Pod, s string) (string, []corev1.Event) {
 			return "", []corev1.Event{ev("Failed", "Error: "+s+"\n"+oomLine)}
 		}, []string{"Failed", "cuda.oom"}},
-		{"Killing event (allowlisted)", func(_ *corev1.Pod, s string) (string, []corev1.Event) {
+		{"Killing event", func(_ *corev1.Pod, s string) (string, []corev1.Event) {
 			return "", []corev1.Event{ev("Killing", "Container engine failed liveness probe, will be restarted: "+s)}
 		}, []string{"Killing"}},
-		{"BackOff event (allowlisted)", func(_ *corev1.Pod, s string) (string, []corev1.Event) {
+		{"Pulling event (image tag)", func(_ *corev1.Pod, s string) (string, []corev1.Event) {
+			return "", []corev1.Event{ev("Pulling", `Pulling image "nvcr.io/org/img:`+s+`"`)}
+		}, []string{"Pulling"}},
+		{"BackOff event", func(_ *corev1.Pod, s string) (string, []corev1.Event) {
 			return "", []corev1.Event{ev("BackOff", "Back-off restarting failed container engine "+s)}
 		}, []string{"BackOff"}},
 		{"probe HTTP path", func(p *corev1.Pod, s string) (string, []corev1.Event) {
