@@ -611,16 +611,19 @@ and `nvsnap_ibv_restore` in `nvsnap_ibv.c`):
   refuses the capture. Address handles (`ibv_create_ah`, not wrapped)
   serve only UD queue pairs, which refuse the capture already.
 - Every restore attempt, a retry too, makes one `ibv_query_port` per port
-  a queue pair uses, on the context it holds, and everything it publishes
-  for that port (ACTIVE, the link layer, the LID) comes from that answer.
-  This holds by name and by position. A used port that fails the query
+  a queue pair uses, on every context it holds, including one an earlier
+  attempt opened and kept. Everything it publishes for that port (ACTIVE,
+  the link layer, the LID) comes from that answer. This holds by name and
+  by position. A used port that fails the query
   fails the restore; ports no queue pair uses are not queried.
 - A device an earlier attempt opened is checked again once a retry matches
   by position. That includes one the earlier attempt opened by name. The
   device the context holds must be the one at its position, compared by
   node GUID rather than by name, because a rename between the attempts
   could put another NIC under that name. No two captured devices may end
-  up on one device (one node GUID): their rails would share a NIC.
+  up on one device (one node GUID): their rails would share a NIC. When
+  matching by position, a device whose node GUID cannot be read (or is 0)
+  is refused.
 
 Production shapes that now restore cold rather than on other NICs:
 

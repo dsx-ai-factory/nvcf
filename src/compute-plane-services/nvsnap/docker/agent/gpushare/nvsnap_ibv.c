@@ -1958,11 +1958,17 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     for (int i = 0; i < n_ctxs; i++) by_pos |= ctxs[i]->cap[0] && !(l && find_dev(l, nd, ctxs[i]->cap));
     by_pos |= again && by_pos_kept;  /* set once a device was opened by position (below) */
     if (by_pos && l) n_now = dev_order(l, nd, now, &basis, &gpus, 1);
-    /* A device an earlier attempt opened must still be the one at its
-     * position: the devices changed between the attempts otherwise. */
-    for (int i = 0; i < n_ctxs && by_pos && again && !bad; i++) {
+    /* A device an earlier attempt of this restore opened and kept is
+     * checked again by this one, by name or by position: its ports (all
+     * that is published for them comes from this attempt's query), and,
+     * matched by position, that it is still the device at its position. */
+    for (int i = 0; i < n_ctxs && again && !bad; i++) {
         struct vctx *c = ctxs[i];
         if (!c->real || !c->cap[0]) continue;
+        if (!by_pos) {
+            if (ports_check(c, 0, reply, n)) bad = 1;
+            continue;
+        }
         const char *name = reopen_name(c, now, n_now, by_pos, basis, gpus, reply, n);
         if (!name) bad = 1;
         else if (strcmp(name, c->cur)) {
@@ -2031,8 +2037,14 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     /* Two captured devices are never one device now: their rails would
      * share a NIC. By the device each context holds (node GUID), not its
      * name; checked when this attempt opened or kept one (a rollback "load"
-     * that reopened nothing checks nothing). */
-    for (int i = 0; i < n_ctxs && !bad && (opened || (by_pos && again)); i++)
+     * that reopened nothing checks nothing). Matched by position, a device
+     * whose node GUID cannot be read (or is 0) has no identity: refused. */
+    for (int i = 0; i < n_ctxs && !bad && (opened || (by_pos && again)); i++) {
+        if (by_pos && ctxs[i]->real && ctxs[i]->cap[0] && !held_guid(ctxs[i]->real)) {
+            snprintf(reply, n, "err RDMA device %s on %s: its node GUID cannot be read: cannot match it by position",
+                     ctxs[i]->cap, ctxs[i]->cur);
+            bad = 1;
+        }
         for (int j = i + 1; j < n_ctxs && !bad; j++) {
             struct vctx *x = ctxs[i], *y = ctxs[j];
             if (!x->real || !y->real || !x->cap[0] || !y->cap[0] || !strcmp(x->cap, y->cap)) continue;
@@ -2043,6 +2055,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 bad = 1;
             }
         }
+    }
     if (l) R.free_device_list(l);
     for (int i = 0; i < n_pds && !bad; i++)
         if (!pds[i]->real && !(pds[i]->real = R.alloc_pd(pds[i]->c->real))) {

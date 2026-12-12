@@ -349,9 +349,10 @@ void ibv_ack_async_event(struct ibv_async_event *e)
 }
 /* Each NIC's node GUID goes with the device, not its name; one_guid: both
  * NICs report fake0's (as one device would). */
-static int one_guid;
+static int one_guid, zero_guid;
 void fake_one_guid(int on) { one_guid = on; }
-static __be64 guid_of(const struct ibv_device *d) { return htobe64(0x1000 + (d == &dev1 && !one_guid)); }
+void fake_zero_guid(int on) { zero_guid = on; }  /* no node GUID (0), in the list and the device's attributes */
+static __be64 guid_of(const struct ibv_device *d) { return zero_guid ? 0 : htobe64(0x1000 + (d == &dev1 && !one_guid)); }
 __be64 ibv_get_device_guid(struct ibv_device *d) { return guid_of(d); }
 int ibv_query_device(struct ibv_context *c, struct ibv_device_attr *a)
 {
@@ -1301,7 +1302,12 @@ int main(int argc, char **argv)
          * then every LID changes. flap: each port is ACTIVE at its first
          * query and DOWN after, with a LID per answer. down: port 1 is DOWN,
          * by name. unusedeio: port 2 fails its query. oneguid: both NICs
-         * report one node GUID. */
+         * report one node GUID. namelid, namedown: by name, the first
+         * attempt opens fake0 and fails on fake1; then every LID changes,
+         * or port 1 goes DOWN. zeroguid: the rename flow's first attempt,
+         * then no device has a node GUID. oneguidretry: by position, both
+         * NICs report one node GUID from the first attempt on, which
+         * opens both and is refused; the retry keeps both. */
         const char *how = argc > 2 ? argv[2] : "";
         int nd;
         struct ibv_device **l = ibv_get_device_list(&nd);
@@ -1327,17 +1333,31 @@ int main(int argc, char **argv)
         if (nvsnap_ibv_suspend(rep, sizeof(rep))) return printf("suspend: %s\n", rep), 1;
         fake_move();
         int r1 = 0;
-        if (!strcmp(how, "rename") || !strcmp(how, "lid")) {
+        if (!strcmp(how, "rename") || !strcmp(how, "lid") || !strcmp(how, "zeroguid")) {
             nics("fake1", "nicC", 2);
             fopen_("nicC");
             r1 = nvsnap_ibv_restore(rep, sizeof(rep));
             printf("first=%d\nfirst_reply: %s\n", r1, rep);
             if (!strcmp(how, "rename")) nics("nicC", "fake1", 2);
+            else if (!strcmp(how, "zeroguid")) ((void (*)(int))dlsym(real_lib, "fake_zero_guid"))(1);
             else ((void (*)(int))dlsym(real_lib, "fake_lid_add"))(7);
         }
-        if (!strcmp(how, "flap") || !strcmp(how, "oneguid")) nics("nicB", "nicA", 2);
+        if (!strcmp(how, "namelid") || !strcmp(how, "namedown")) {
+            fopen_("fake1");
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+            if (!strcmp(how, "namelid")) ((void (*)(int))dlsym(real_lib, "fake_lid_add"))(7);
+        }
+        if (!strcmp(how, "oneguidretry")) {
+            nics("nicB", "nicA", 2);
+            ((void (*)(int))dlsym(real_lib, "fake_one_guid"))(1);
+            r1 = nvsnap_ibv_restore(rep, sizeof(rep));
+            printf("first=%d\nfirst_reply: %s\n", r1, rep);
+        }
+        if (!strcmp(how, "flap") || !strcmp(how, "oneguid") || !strcmp(how, "zeroopen")) nics("nicB", "nicA", 2);
+        if (!strcmp(how, "zeroopen")) knob = dlsym(real_lib, "fake_zero_guid");
         if (!strcmp(how, "flap")) knob = dlsym(real_lib, "fake_port_flap");
-        if (!strcmp(how, "down")) knob = dlsym(real_lib, "fake_port_state");
+        if (!strcmp(how, "down") || !strcmp(how, "namedown")) knob = dlsym(real_lib, "fake_port_state");
         if (!strcmp(how, "unusedeio")) knob = dlsym(real_lib, "fake_port_fail_only");
         if (!strcmp(how, "oneguid")) knob = dlsym(real_lib, "fake_one_guid");
         /* The LID a port has now, before any knob (flap counts queries). */
@@ -1346,7 +1366,7 @@ int main(int argc, char **argv)
         struct ibv_context *any = l2 && nd ? R.open_device(l2[0]) : NULL;
         if (!any || R.query_port(any, 1, (struct _compat_ibv_port_attr *)&now)) return printf("setup2\n"), 1;
         R.close_device(any);
-        if (knob) knob(!strcmp(how, "down") ? IBV_PORT_DOWN : !strcmp(how, "unusedeio") ? 2 : 1);
+        if (knob) knob(!strcmp(how, "down") || !strcmp(how, "namedown") ? IBV_PORT_DOWN : !strcmp(how, "unusedeio") ? 2 : 1);
         int (*queries)(void) = dlsym(real_lib, "fake_port_queries");
         int q0 = queries();
         int r = nvsnap_ibv_restore(rep, sizeof(rep));
@@ -2792,6 +2812,41 @@ class Ibv(unittest.TestCase):
         self.assertEqual(out["ports"], "2", self.probe_stdout)
         self.assertEqual(out["lid_first"], "2", self.probe_stdout)
         self.assertEqual(out["port_queries"], "2", self.probe_stdout)
+
+    def test_retry_by_name_publishes_the_lid_a_kept_device_has_now(self):
+        # Re-review of 0c86980c9 (P1): by name, a device an earlier attempt
+        # opened was never queried again, and its old LID was published.
+        out = self.probe("attempts", "namelid")
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertEqual(out["restore"], "0", self.probe_stdout)
+        self.assertEqual(out["ports"], "2", self.probe_stdout)
+        self.assertEqual(out["lid_stale"], "0", self.probe_stdout)
+
+    def test_retry_by_name_checks_a_kept_devices_ports_again(self):
+        out = self.probe("attempts", "namedown")
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err fake0 port 1: not ACTIVE", self.probe_stdout)
+
+    def test_retry_refuses_a_kept_device_with_no_node_guid(self):
+        # A zero GUID held and a zero GUID listed are no identity.
+        out = self.probe("attempts", "zeroguid", FAKE_NIC_ROOT=self.nic_root())
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err RDMA device fake0 was opened on fake1 by an earlier attempt of this restore, and the "
+                      "device at its position (named fake1) is not the one it holds (node GUID)", self.probe_stdout)
+
+    def test_retry_that_keeps_every_device_still_refuses_two_rails_on_one(self):
+        out = self.probe("attempts", "oneguidretry", FAKE_NIC_ROOT=self.nic_root())
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err RDMA devices fake0 and fake1 are both on ", self.probe_stdout)
+
+    def test_device_with_no_node_guid_is_not_matched_by_position(self):
+        out = self.probe("attempts", "zeroopen", FAKE_NIC_ROOT=self.nic_root())
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("reply: err RDMA device fake0 on nicB: its node GUID cannot be read: cannot match it by position",
+                      self.probe_stdout)
 
     def test_used_port_down_is_refused_by_name_too(self):
         out = self.probe("attempts", "down")
