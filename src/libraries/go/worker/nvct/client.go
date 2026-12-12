@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -35,6 +36,7 @@ import (
 	nvauth "github.com/dsx-ai-factory/nvcf/src/libraries/go/lib/pkg/nvkit/auth"
 
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/auth"
+	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/ca"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/proto/nvct"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/token"
 	"github.com/dsx-ai-factory/nvcf/src/libraries/go/worker/utils"
@@ -56,18 +58,18 @@ type Client struct {
 	instanceType            string
 	clientTimeout           time.Duration
 	sharedConfigDir         string
+	// delegatedToken is true when the credential is a mounted projected ServiceAccount
+	// token. NVCT then issues no replacement token and the client persists none.
+	delegatedToken bool
 }
 
-func CreateClient(nvctFqdn string, nvctWorkerToken string, instanceId string, taskId string, instanceType string, nvctClientTimeout time.Duration, sharedConfigDir string) (*Client, error) {
-	workerClient, err := createWorkerClient(nvctFqdn, nvctClientTimeout)
-	if err != nil {
-		return nil, err
-	}
+// DelegatedToken reports whether the client authenticates with a mounted projected ServiceAccount token. Callers that
+// attach NvctTokenProvider to their own gRPC calls pass it on, so the token is only sent over TLS.
+func (c *Client) DelegatedToken() bool { return c.delegatedToken }
 
-	tokenExpiry, err := calculateAssertionTokenExpiry(nvctWorkerToken)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get token expiry: %w", err)
-	}
+func CreateClient(nvctFqdn string, nvctWorkerToken string, instanceId string, taskId string, instanceType string, nvctClientTimeout time.Duration, sharedConfigDir string) (*Client, error) {
+	// A bad bootstrap token only matters when no mounted token is selected below.
+	tokenExpiry, bootstrapErr := calculateAssertionTokenExpiry(nvctWorkerToken)
 
 	nvctToken := &oauth2.Token{
 		AccessToken: nvctWorkerToken,
@@ -75,7 +77,7 @@ func CreateClient(nvctFqdn string, nvctWorkerToken string, instanceId string, ta
 	}
 
 	// By design, NVCA and newt will always mount sharedConfigDir in the worker spec
-	_, err = os.Stat(sharedConfigDir)
+	_, err := os.Stat(sharedConfigDir)
 	if errors.Is(err, os.ErrNotExist) {
 		// Support local dev and Slurm cluster environments where the dirs might need to be created
 		zap.L().Warn("couldn't find directory, assuming it is not mounted via cluster agent. Attempting to create", zap.String("sharedConfigDir", sharedConfigDir))
@@ -100,12 +102,31 @@ func CreateClient(nvctFqdn string, nvctWorkerToken string, instanceId string, ta
 		zap.L().Info("no cached token found - using environment token")
 	}
 
+	nvctTokenProvider := auth.NewSettableTokenSource(oauth2.StaticTokenSource(nvctToken))
+
+	// Prefer a mounted projected ServiceAccount Token (PSAT) over the bootstrap token
+	// when running on a self-hosted cluster with worker identity enabled.
+	delegatedToken, err := token.SelectMountedToken(nvctTokenProvider, nvctFqdn, "NVCT")
+	if err != nil {
+		return nil, err
+	}
+	if !delegatedToken && bootstrapErr != nil {
+		return nil, fmt.Errorf("failed to get token expiry: %w", bootstrapErr)
+	}
+
+	// Create the connection only after every credential check, so a rejected start leaves none open.
+	workerClient, err := createWorkerClient(nvctFqdn, nvctClientTimeout)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Client{
-		Client: workerClient,
+		delegatedToken: delegatedToken,
+		Client:         workerClient,
 		regionalNvctClients: map[string]pb.WorkerClient{
 			nvctFqdn: workerClient,
 		},
-		NvctTokenProvider: auth.NewSettableTokenSource(oauth2.StaticTokenSource(nvctToken)),
+		NvctTokenProvider: nvctTokenProvider,
 		instanceId:        instanceId,
 		taskId:            taskId,
 		instanceType:      instanceType,
@@ -145,11 +166,13 @@ func createWorkerClient(nvctFqdn string, timeout time.Duration) (pb.WorkerClient
 		return nil, err
 	}
 
+	tlsOptions, err := workerTLSOptions(nvctUrl)
+	if err != nil {
+		return nil, err
+	}
 	grpcClientConfig := clients.GRPCClientConfig{BaseClientConfig: &clients.BaseClientConfig{
 		Addr: nvctUrl.Host,
-		TLS: nvauth.TLSConfigOptions{
-			Enabled: nvctUrl.Scheme == "https",
-		},
+		TLS:  tlsOptions,
 	}}
 	dialOptions, err := grpcClientConfig.DialOptions()
 	if err != nil {
@@ -197,4 +220,19 @@ func createWorkerClient(nvctFqdn string, timeout time.Duration) (pb.WorkerClient
 	}
 	workerClient := pb.NewWorkerClient(conn)
 	return workerClient, nil
+}
+
+// workerTLSOptions enables TLS for an https endpoint and trusts the worker CA pool: the system roots plus any CA
+// supplied through NVCF_PROXY_CA_FILE or NVCF_PROXY_CA_PEM (see package ca). A self-managed cluster with a private CA
+// sets one of those, so a worker that must use TLS (for example to present a mounted delegated token) can verify the
+// endpoint.
+func workerTLSOptions(u *url.URL) (nvauth.TLSConfigOptions, error) {
+	if u.Scheme != "https" {
+		return nvauth.TLSConfigOptions{}, nil
+	}
+	pool, err := ca.ProxyCAs()
+	if err != nil {
+		return nvauth.TLSConfigOptions{}, fmt.Errorf("load worker CA pool: %w", err)
+	}
+	return nvauth.TLSConfigOptions{Enabled: true, RootCAPool: pool}, nil
 }

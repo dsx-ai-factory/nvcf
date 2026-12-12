@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/oauth"
 )
 
@@ -36,7 +37,7 @@ type stubTokenSource struct {
 func (s stubTokenSource) Token() (*oauth2.Token, error) { return s.tok, s.err }
 
 func newSource(ts oauth2.TokenSource) allowInsecureOauthTokenSource {
-	return allowInsecureOauthTokenSource{oauth.TokenSource{TokenSource: ts}}
+	return allowInsecureOauthTokenSource{TokenSource: oauth.TokenSource{TokenSource: ts}}
 }
 
 func TestGetRequestMetadata(t *testing.T) {
@@ -54,10 +55,21 @@ func TestGetRequestMetadata(t *testing.T) {
 	})
 }
 
-func TestRequireTransportSecurityIsFalse(t *testing.T) {
-	// Deliberate posture: worker RPCs carry tokens over in-cluster plaintext.
-	// Pin it so it is not flipped accidentally.
-	require.False(t, newSource(stubTokenSource{}).RequireTransportSecurity())
+func TestRequireTransportSecurity(t *testing.T) {
+	t.Run("legacy NVCF-issued tokens may travel over in-cluster plaintext", func(t *testing.T) {
+		require.False(t, newSource(stubTokenSource{}).RequireTransportSecurity())
+	})
+	t.Run("mounted projected ServiceAccount tokens require TLS", func(t *testing.T) {
+		src := allowInsecureOauthTokenSource{TokenSource: oauth.TokenSource{TokenSource: stubTokenSource{}}, requireTLS: true}
+		require.True(t, src.RequireTransportSecurity())
+	})
+	t.Run("GrpcTokenFromSource propagates the flag", func(t *testing.T) {
+		for _, requireTLS := range []bool{true, false} {
+			opt, ok := GrpcTokenFromSource(stubTokenSource{}, requireTLS).(grpc.PerRPCCredsCallOption)
+			require.True(t, ok, "GrpcTokenFromSource must return per-RPC credentials")
+			require.Equal(t, requireTLS, opt.Creds.RequireTransportSecurity())
+		}
+	})
 }
 
 func TestSettableTokenSource(t *testing.T) {
