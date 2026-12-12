@@ -151,6 +151,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
@@ -208,7 +209,7 @@ static const char *const res_sources[] = {"resumed", "suspended", "locked", "exi
 static const char *const res_classes[] = {
     "none", "unsynced", "usage", "state", "already-suspended", "internal", "cuda", "quiesce", "release",
     "memory", "lock", "freeze", "checkpoint", "rollback", "holder", "restore", "remap", "open", "clock",
-    "ctl", "error", NULL};
+    "ctl", "busy", "error", NULL};
 static const char *const res_verbs[] = {
     "state", "lock", "checkpoint", "restore", "unlock", "full-save", "full-restore", "suspend", "stop",
     "resume", "open", "mx-pause", "mx-resume", "nixl-pause", "nixl-resume", "gpus", "cache-prefetch",
@@ -1415,6 +1416,46 @@ static int marker_get(int pid, int *holder, unsigned long long *hstart)
     return 1;
 }
 
+/* One run at a time may change a pid's CUDA state or freeze it: each pid's
+ * STATE_DIR/<pid>.lock, flock'ed. A marker is written only once a suspend
+ * succeeded, so without this a second suspend started meanwhile found
+ * none, and its failure path unlocked what the first one had locked. The
+ * lock is on the open file, which a suspend's holder inherits: it is held
+ * for the whole suspend and hold, and goes when the last process holding
+ * it exits, killed or not. The file is never removed (two runs would then
+ * lock two files). 0, or -1 with the result set: another run holds a pid
+ * ("busy"; that pid may be in any state), or the state directory fails
+ * its check. */
+static int pids_lock(const int *pids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        int dup = 0;
+        for (int j = 0; !dup && j < i; j++) dup = pids[j] == pids[i];
+        if (dup) continue;
+        char path[64];
+        state_path(path, sizeof(path), pids[i], "lock");
+        if (state_dir() < 0) { set_result("refused", "unknown", "state"); return -1; }
+        int fd = state_open(path, O_RDWR | O_CREAT);
+        if (fd < 0) {  /* the directory passed its check: out of fds, or of space */
+            fprintf(stderr, "pid=%d: " STATE_DIR "/%s: %s\n", pids[i], path, strerror(errno));
+            set_result("refused", "unknown", "internal");
+            return -1;
+        }
+        int r;
+        while ((r = flock(fd, LOCK_EX | LOCK_NB)) != 0 && errno == EINTR) {}
+        if (r != 0) {
+            int e = errno;
+            close(fd);
+            fprintf(stderr, "pid=%d: another run of this tool is suspending, holding or changing it (" STATE_DIR
+                    "/%s: %s): refused\n", pids[i], path, e == EWOULDBLOCK ? "locked" : strerror(e));
+            set_result("refused", "unknown", e == EWOULDBLOCK ? "busy" : "internal");
+            return -1;
+        }
+        /* Kept open until this run (or the holder it forks) exits. */
+    }
+    return 0;
+}
+
 static void write_file(const char *name, const char *text)
 {
     int fd = state_open(name, O_WRONLY | O_CREAT | O_TRUNC);
@@ -2553,9 +2594,25 @@ static void cat_file(const char *name, long from)
     fclose(fp);
 }
 
+/* 1 if any pid has a holder marker (printed, result set). */
+static int any_marker(const int *pids, int n)
+{
+    for (int i = 0; i < n; i++) {
+        int h;
+        unsigned long long hs;
+        char path[256];
+        if (!marker_get(pids[i], &h, &hs)) continue;
+        state_path(path, sizeof(path), pids[i], "holder");
+        fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[i], path);
+        set_result("refused", "suspended", "already-suspended");
+        return 1;
+    }
+    return 0;
+}
+
 static int suspend(const int *pids, int n, unsigned timeout_ms)
 {
-    char log[256], path[256];
+    char log[256];
     int fds[2];
 
     /* Without the state directory no holder record can be read: whether
@@ -2565,16 +2622,10 @@ static int suspend(const int *pids, int n, unsigned timeout_ms)
      * completed resume or stop, so a marker still there means neither
      * completed, whether or not its holder is alive. The pid cannot be
      * proven resumed: refused, and the agent replaces the pod. Any pid's
-     * marker, not only the first's. */
-    for (int i = 0; i < n; i++) {
-        int h;
-        unsigned long long hs;
-        if (!marker_get(pids[i], &h, &hs)) continue;
-        state_path(path, sizeof(path), pids[i], "holder");
-        fprintf(stderr, "pid=%d already suspended (" STATE_DIR "/%s exists)\n", pids[i], path);
-        set_result("refused", "suspended", "already-suspended");
-        return -1;
-    }
+     * marker, not only the first's. Checked before the run lock (a held
+     * pid's holder keeps it: "already-suspended" says more than "busy")
+     * and again under it (a holder may have written one meanwhile). */
+    if (any_marker(pids, n) || pids_lock(pids, n) < 0 || any_marker(pids, n)) return -1;
     state_path(log, sizeof(log), pids[0], "log");
     /* Until the holder has read the pids' state, it is not known: a pid
      * can be CHECKPOINTED with no marker (full-save) or stopped (stop). */
@@ -2642,6 +2693,8 @@ static int resume(const int *pids, int n, unsigned timeout_s)
         if (sync_open_ms) printf("sync-open: only after stop; " SYNC_OPEN_UNSYNCED "\n"), res_unsynced = 1;
         return signal_holder(pids, SIGUSR1, timeout_s);
     }
+    /* No holder: no other run may be suspending these pids meanwhile. */
+    if (pids_lock(pids, n) < 0) return -1;
     return resume_unheld(pids, n);
 }
 
@@ -3129,6 +3182,14 @@ static int run(int argc, char **argv)
         return failures;
     }
 
+    /* The verbs below that change the pids' CUDA state. */
+    static const char *const changes[] = {"full-save", "full-restore", "lock", "checkpoint", "restore", "unlock", NULL};
+    int change = 0;
+    for (int i = 0; changes[i]; i++) change |= !strcmp(action, changes[i]);
+    if (change && pids_lock(pids, n) < 0) {
+        free(pids);
+        return 1;
+    }
     if (load_api(pids, n) < 0) {
         free(pids);
         set_result("refused", fail_source(), "cuda");

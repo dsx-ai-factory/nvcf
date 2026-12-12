@@ -181,6 +181,17 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
     not count;
   - a holder whose start time differs (or that is gone) is never
     signalled: `resume` and `stop` fail as `unknown`/`holder`.
+- One run at a time per pid: `suspend`, a `resume` with no holder, and
+  `lock`, `unlock`, `checkpoint`, `restore`, `full-save` and
+  `full-restore` take an exclusive `flock` on `STATE_DIR/<pid>.lock`
+  for each pid. A `suspend`'s holder inherits it and keeps it for the
+  whole suspend and hold; it goes when the last process holding it
+  exits, a killed one too. A run that finds it held is refused as
+  `unknown`/`busy`: another run is changing that pid. `state`, `stop`,
+  `open` and a `resume` through its holder do not take it. (A marker is
+  written only once a suspend succeeded, so before this a second
+  suspend started meanwhile found none, and its rollback unlocked what
+  the first had locked.)
 - Known gap: the holder waits for its resume or stop signal with no
   deadline. A holder whose agent never comes back keeps the pids frozen
   until the pod is deleted.

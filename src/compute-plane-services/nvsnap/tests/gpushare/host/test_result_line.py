@@ -19,8 +19,8 @@ every outcome, the line and the exit status:
   * ok: a suspend (source suspended), a stop (suspended), a resume through
     the holder and a resume after stop (resumed);
   * refused: a usage error, an unknown action, a second suspend of a
-    suspended pid, a stop with no holder, a pid that does not exist
-    (source exited);
+    suspended pid, a run on a pid another run is suspending (busy), a
+    stop with no holder, a pid that does not exist (source exited);
   * ok for `state`: the state it saw (resumed, locked or suspended);
   * failed, source resumed: a lock that fails and is rolled back, a
     quiesce that fails and every rank resumed;
@@ -36,6 +36,7 @@ Run: python3 -I tests/gpushare/host/test_result_line.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
 """
 
+import fcntl
 import json
 import os
 import resource
@@ -44,6 +45,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -69,8 +71,23 @@ static int fails(const char *step) { const char *f = getenv("STUB_FAIL"); return
  * in a suspend) dies before it reports. */
 CUresult cuInit(unsigned f) { (void)f; if (fails("holderdies")) _exit(9); return 0; }
 CUresult cuGetErrorName(CUresult r, const char **s) { *s = r ? "stub error" : "CUDA_SUCCESS"; return 0; }
+/* STUB_LOCK_MARK: the lock creates this file, then waits until it is
+ * removed (at most 20 s): a run held in its lock. */
+#include <stdio.h>
+static void lock_wait(void)
+{
+    const char *m = getenv("STUB_LOCK_MARK");
+    FILE *f = m ? fopen(m, "w") : NULL;
+    if (!f) return;
+    fclose(f);
+    for (int i = 0; i < 2000 && access(m, F_OK) == 0; i++) usleep(10000);
+}
 CUresult cuCheckpointProcessLock(int pid, void *a)
-{ (void)pid; (void)a; if (fails("lockdead")) { state = FAILED; return 1; } state = LOCKED; return fails("lock") ? 1 : 0; }
+{
+    (void)pid; (void)a; lock_wait();
+    if (fails("lockdead")) { state = FAILED; return 1; }
+    state = LOCKED; return fails("lock") ? 1 : 0;
+}
 CUresult cuCheckpointProcessCheckpoint(int pid, void *a)
 { (void)pid; (void)a; if (fails("checkpoint")) return 1; state = CHECKPOINTED; return 0; }
 CUresult cuCheckpointProcessRestore(int pid, void *a)
@@ -531,6 +548,128 @@ class ResultLine(unittest.TestCase):
         self.assertTrue(self.marker(d))
         p = self.run_tool(tool, "suspend", str(self.pid))
         self.result(p, "suspend", "refused", "suspended", "already-suspended")
+
+    def wait_for(self, path, secs=10):
+        for _ in range(secs * 100):
+            if os.path.exists(path):
+                return
+            time.sleep(0.01)
+        self.fail("%s never appeared" % path)
+
+    def lock_free(self, d, pid):
+        """Whether pid's run lock in state directory d is free now."""
+        with open(os.path.join(d, "%d.lock" % pid), "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            fcntl.flock(f, fcntl.LOCK_UN)
+            return True
+
+    def test_second_suspend_while_the_first_runs_is_refused(self):
+        # Review of #3985 (P2): the marker is written only once a suspend
+        # succeeded, so a second suspend started while the first one's
+        # holder still worked found none; its failure path then unlocked
+        # what the first had locked. One run per pid now (STATE_DIR/<pid>.lock).
+        tool, d = self.own_state_dir_tool()
+        mark = os.path.join(d, "..", "in-lock")
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", STUB_LOCK_MARK=mark)
+        a = subprocess.Popen([tool, "suspend", str(self.pid)], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        try:
+            self.wait_for(mark)  # the first suspend's holder is in its CUDA lock
+            with open(self.log) as f:
+                asked = f.read()
+            for verb in ("suspend", "resume", "lock", "unlock"):
+                b = self.run_tool(tool, verb, str(self.pid))
+                self.result(b, verb, "refused", "unknown", "busy")
+            with open(self.log) as f:
+                self.assertEqual(f.read(), asked, "a refused run asked the rank something")
+            self.assertFalse(self.lock_free(d, self.pid))
+        finally:
+            if os.path.exists(mark):
+                os.unlink(mark)
+        out, err = a.communicate(timeout=60)
+        self.result(subprocess.CompletedProcess(a.args, a.returncode, out, err), "suspend", "ok", "suspended", "none")
+        # The holder keeps the lock while it holds; a resume goes through it.
+        self.assertFalse(self.lock_free(d, self.pid))
+        self.result(self.run_tool(tool, "resume", str(self.pid)), "resume", "ok", "resumed", "none")
+        self.assertTrue(self.lock_free(d, self.pid))
+
+    def test_run_lock_goes_with_a_holder_that_is_killed(self):
+        # flock: released when the last process holding it exits, however.
+        tool, d = self.own_state_dir_tool()
+        p = self.run_tool(tool, "suspend", str(self.pid))
+        self.result(p, "suspend", "ok", "suspended", "none")
+        holder = int(p.stdout.split("holder pid=")[1].split()[0])
+        self.assertFalse(self.lock_free(d, self.pid))
+        os.kill(holder, signal.SIGKILL)
+        for _ in range(500):
+            if self.lock_free(d, self.pid):
+                break
+            time.sleep(0.01)
+        self.assertTrue(self.lock_free(d, self.pid))
+        os.kill(self.pid, signal.SIGCONT)  # the freeze went with the holder; the marker stays
+        self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "refused", "suspended",
+                    "already-suspended")
+
+    def test_run_lock_goes_with_a_holder_that_dies_before_its_report(self):
+        tool, d = self.own_state_dir_tool()
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="holderdies", STUB_STATE="0")
+        p = subprocess.run([tool, "suspend", str(self.pid)], env=env, capture_output=True, text=True, timeout=60)
+        self.result(p, "suspend", "failed", "unknown", "holder")
+        self.assertTrue(self.lock_free(d, self.pid))
+
+    def test_marker_with_an_unknown_target_start_counts(self):
+        # Review of #3985 (N1): a start time that was not known (0) proves
+        # nothing, so the marker is not an earlier process's.
+        tool, d = self.own_state_dir_tool()
+        self.stale_holder(d, target_start=0)
+        p = self.run_tool(tool, "suspend", str(self.pid))
+        self.result(p, "suspend", "refused", "suspended", "already-suspended")
+        self.assertTrue(self.marker(d))
+
+    def test_marker_whose_target_start_cannot_be_read_stays(self):
+        # Review of #3985 (N2): the pid's start time cannot be read (it is
+        # gone): that does not prove the marker an earlier process's.
+        tool, d = self.own_state_dir_tool()
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        path = os.path.join(d, "%d.holder" % gone.pid)
+        with open(path, "w") as f:
+            f.write("%d 1 1\n" % gone.pid)
+        self.run_tool(tool, "state", str(gone.pid))
+        self.run_tool(tool, "suspend", str(gone.pid))
+        self.assertTrue(os.path.exists(path))
+
+    def test_resume_with_a_marker_on_another_pid_only_is_refused(self):
+        # Review of #3985 (N10): the holder is found through the first
+        # pid's marker; a marker on another pid alone is not a group this
+        # run may resume, nor one it may take for unheld.
+        tool, d = self.own_state_dir_tool()
+        other = self.other_rank("resumes")
+        self.stale_holder(d)  # self.pid, second in the list
+        p = self.run_tool(tool, "resume", str(other), str(self.pid), state=2)
+        self.result(p, "resume", "refused", "unknown", "holder")
+        self.assertIn("not the group its holder froze", p.stderr)
+        self.assertTrue(self.marker(d))
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                self.assertEqual(f.read(), "", "the rank was asked something")
+
+    def test_marker_names_the_holder_and_the_target_by_start_time(self):
+        # Review of #3985 (N12, N13): written with a zero start time, the
+        # marker proves nothing (target), or resume can never signal its
+        # holder (holder).
+        tool, d = self.own_state_dir_tool()
+        p = self.run_tool(tool, "suspend", str(self.pid))
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        self.result(p, "suspend", "ok", "suspended", "none")
+        holder = int(p.stdout.split("holder pid=")[1].split()[0])
+        with open(os.path.join(d, "%d.holder" % self.pid)) as f:
+            h, hs, ts = (int(x) for x in f.read().split())
+        self.assertEqual((h, hs, ts), (holder, start_time(holder), start_time(self.pid)))
 
     def test_holder_that_dies_before_its_report_is_unknown(self):
         # Review of #3985 (m2): no report from the holder leaves the pid in

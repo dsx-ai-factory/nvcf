@@ -238,6 +238,10 @@ func TestToolResult_LineOfAnotherVerbIsNotTrusted(t *testing.T) {
 		{[]string{"stop", "7"}, verbLine("stop", "failed", "suspended"), 30, true},
 		// An unknown option ends the options: the tool's verb is then "".
 		{[]string{"--frob", "x", "resume", "7"}, verbLine("", "refused", "resumed"), 10, true},
+		{[]string{"--frob", "x", "resume", "7"}, verbLine("resume", "refused", "suspended"), 10, false},
+		// state is a verb the agent knows, though no success source is fixed for it.
+		{[]string{"state", "7"}, verbLine("state", "ok", "suspended"), 0, true},
+		{[]string{"state", "7"}, verbLine("resume", "ok", "resumed"), 0, false},
 	} {
 		_, err := runFakeToolArgs(t, c.args, c.line, c.code)
 		var te *toolError
