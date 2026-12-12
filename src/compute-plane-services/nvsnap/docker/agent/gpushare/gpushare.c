@@ -661,17 +661,59 @@ static int ipc_freed_has(unsigned long long id)
  * and closes many exports is asked once, then has no records left
  * (invariant 12). */
 #define XPEER_MAX 4096
-struct xany { int pid; unsigned long long start; };
+/* dirty: an id it may map died or changed here since it was folded (or
+ * one of its records was dead then): only then is it asked, as only dead
+ * or changed records are (do_quiesce). */
+struct xany { int pid; int dirty; unsigned long long start; };
 VEC(struct xany, xanys);
-/* The largest "ids" reply: more ids than fit refuse ("err many"). */
-#define XANY_REPLY 32768
+/* The largest "ids" reply: XPEER_MAX ids of 20 digits, each after a
+ * space. More ids than XPEER_MAX are answered "err many" (a refusal). */
+#define XANY_REPLY (4 + 21 * XPEER_MAX + 1)
+/* The longest all asks of folded processes in one quiesce may take
+ * before it refuses as busy: below the tool's reply timeout (120 s),
+ * with one request (30 s at most) started just before it. */
+#define XANY_ASK_SECS 60
+static double xany_ask_secs = XANY_ASK_SECS;  /* a test sets its own */
+/* A folded record could not be kept (out of memory): a process that may
+ * map an id of ours is not known, so every "quiesce" refuses (cold
+ * start). Never cleared. */
+static int xanys_lost;
 
-static void xany_add(int pid, unsigned long long start)
+/* Every allocation of the importer records, out of memory included,
+ * fails closed (no abort): a test builds with its own XREALLOC. */
+#ifndef XREALLOC
+#define XREALLOC realloc
+#endif
+
+static void xany_add(int pid, unsigned long long start, int dirty)
 {
     for (int i = 0; i < n_xanys; i++)
-        if (xanys[i].pid == pid && xanys[i].start == start) return;
-    PUSH(xanys, ((struct xany){ pid, start }));
+        if (xanys[i].pid == pid && xanys[i].start == start) {
+            xanys[i].dirty |= dirty;
+            return;
+        }
+    if (n_xanys == cap_xanys) {
+        void *p = XREALLOC(xanys, (cap_xanys ? 2 * cap_xanys : 16) * sizeof(*xanys));
+        if (!p) {
+            if (!xanys_lost) logf_("export importers: out of memory: pid %d's records lost (every quiesce refuses)", pid);
+            xanys_lost = 1;
+            return;
+        }
+        xanys = p;
+        cap_xanys = cap_xanys ? 2 * cap_xanys : 16;
+    }
+    xanys[n_xanys++] = (struct xany){ pid, dirty, start };
 }
+
+/* An export id died or changed here: a folded process may map it. */
+static void xanys_dirty(void)
+{
+    for (int i = 0; i < n_xanys; i++) xanys[i].dirty = 1;
+}
+
+/* Is id one of ours that changed (held unmapped by the app)? */
+static int xid_changed(unsigned long long id);
+static double secs(void);
 
 /* Record (or refresh) that pid resolved id; start 0 = unknown (asked,
  * never cleared unasked). An id already gone here (a fabric handle record
@@ -708,13 +750,14 @@ static void xpeer_put(unsigned long long id, int pid, unsigned long long start)
             if (xpeer_gone(i, 0)) DEL(xpeers, i);
     if (n_xpeers >= XPEER_MAX) {  /* still full: one record per process (xanys) */
         logf_("export importers: %d records folded into one per process (asked at quiesce)", n_xpeers);
-        for (int i = 0; i < n_xpeers; i++) xany_add(xpeers[i].pid, xpeers[i].start);
+        for (int i = 0; i < n_xpeers; i++)
+            xany_add(xpeers[i].pid, xpeers[i].start, xpeers[i].dead || xid_changed(xpeers[i].id));
         n_xpeers = 0;
     }
     if (n_xpeers == cap_xpeers) {
-        void *p = realloc(xpeers, (cap_xpeers ? 2 * cap_xpeers : 16) * sizeof(*xpeers));
+        void *p = XREALLOC(xpeers, (cap_xpeers ? 2 * cap_xpeers : 16) * sizeof(*xpeers));
         if (!p) {  /* out of memory: this one as a folded record */
-            xany_add(pid, start);
+            xany_add(pid, start, !live || xid_changed(id));
             return;
         }
         xpeers = p;
@@ -738,7 +781,14 @@ static void xpeer_add(unsigned long long id, int s)
 static void xreg_del(int x)
 {
     for (int i = 0; i < n_xpeers; i++) if (xpeers[i].id == xregs[x].id) xpeers[i].dead = 1;
+    xanys_dirty();
     DEL(xregs, x);
+}
+
+static int xid_changed(unsigned long long id)
+{
+    for (int x = 0; x < n_xregs; x++) if (xregs[x].id == id && xregs[x].changed) return 1;
+    return 0;
 }
 
 /* The app let go of h, unmapped (mu held): unless it may hold a retain of
@@ -2121,13 +2171,28 @@ static void do_quiesce(char *reply, size_t n)
      * here, where processes quiesce one at a time, so a peer that
      * quiesced earlier (the one whose release would drop the last copy)
      * answers at once. Refused before any rank releases. */
-    /* Folded records (xanys) first: each process says which of our ids
-     * it still maps, and those are recorded again (and asked below). */
+    /* Folded records (xanys) first: each process that may map an id of
+     * ours that died or changed (dirty) says which of our ids it still
+     * maps, and those are recorded again (and asked below). Never cleared
+     * by start time: its ids are not known, and a restored importer's
+     * start time differs too. All asks together are bounded
+     * (XANY_ASK_SECS): past that, busy. */
+    if (!reply[0] && xanys_lost)
+        snprintf(reply, n, "err export importers were not all recorded (out of memory): one may map an export this "
+                 "process freed, and cannot be asked (cold start)");
+    double ask0 = secs();
+    int asked = 0;
     for (int i = n_xanys - 1; !reply[0] && i >= 0; i--) {
         struct xany a = xanys[i];
-        if (pid_gone(a.pid, a.start, 1)) {
+        if (!a.dirty) continue;
+        if (pid_gone(a.pid, a.start, 0)) {
             DEL(xanys, i);
             continue;
+        }
+        if (asked++ && secs() - ask0 > xany_ask_secs) {
+            snprintf(reply, n, "err busy (processes that may map exports of this process did not all answer which "
+                     "within %.0f s)", xany_ask_secs);
+            break;
         }
         char req[32];
         static char rep[XANY_REPLY];
@@ -2138,20 +2203,37 @@ static void do_quiesce(char *reply, size_t n)
             DEL(xanys, i);
             continue;
         }
-        if (r < 0 || strncmp(rep, "ids", 3) || (rep[3] && rep[3] != ' ')) {
+        if (r == 0 && !strcmp(rep, "err many")) {
+            snprintf(reply, n, "err pid %d maps more exports of this process than can be recorded (%d): cold start",
+                     a.pid, XPEER_MAX);
+            break;
+        }
+        /* "ids", then only ids: digits and spaces, none out of range. */
+        int bad = r < 0 || strncmp(rep, "ids", 3) || (rep[3] && rep[3] != ' ') ||
+                  strspn(rep + 3, " 0123456789") != strlen(rep + 3);
+        char *q = rep + 3, *e;
+        errno = 0;
+        for (unsigned long long id; !bad && ((id = strtoull(q, &e, 10)) || e != q); q = e)
+            if (errno == ERANGE) bad = 1;
+        if (bad) {
             snprintf(reply, n, "err busy (pid %d, which may map exports of this process, answers \"%.20s\" when "
                      "asked which)", a.pid, r < 0 ? "no reply" : rep);
             break;
         }
         DEL(xanys, i);
-        char *q = rep + 3, *e;
-        for (unsigned long long id; (id = strtoull(q, &e, 10)) || e != q; q = e) xpeer_put(id, a.pid, a.start);
+        for (q = rep + 3; ; q = e) {
+            unsigned long long id = strtoull(q, &e, 10);
+            if (e == q) break;
+            xpeer_put(id, a.pid, a.start);
+        }
     }
-    /* Folded again (a process still maps more ids than the table holds):
-     * not asked, so not proven. */
-    if (!reply[0] && n_xanys)
-        snprintf(reply, n, "err %d process(es) map more exports of this process than can be recorded (%d): "
-                 "cold start", n_xanys, XPEER_MAX);
+    /* Folded again while asked (a process still maps more ids than the
+     * table holds), or lost: not proven. */
+    int unasked = 0;
+    for (int i = 0; i < n_xanys; i++) unasked += xanys[i].dirty;
+    if (!reply[0] && (unasked || xanys_lost))
+        snprintf(reply, n, "err %d process(es) map more exports of this process than can be recorded (%d)%s: "
+                 "cold start", unasked, XPEER_MAX, xanys_lost ? ", or a record was lost (out of memory)" : "");
     for (int i = n_xpeers - 1; !reply[0] && i >= 0; i--) {
         char req[64], rep[32] = "";
         int changed = 0;
@@ -2631,7 +2713,11 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
     unsigned long long now = 0;
     unsigned long long was = __atomic_load_n(&self_start, __ATOMIC_SEQ_CST);
     if (!was || proc_start(getpid(), &st, &now) != 0 || now != was)
+    {
+        /* Every record that carries a peer's start time. */
         for (int i = 0; i < n_xpeers; i++) xpeers[i].start = 0;
+        for (int i = 0; i < n_xanys; i++) xanys[i].start = 0;
+    }
     if (now) __atomic_store_n(&self_start, now, __ATOMIC_SEQ_CST);
     __atomic_store_n(&routes_restored, 1, __ATOMIC_SEQ_CST);  /* see kernel_routes */
     snprintf(cache, sizeof(cache), "%s", cache_dir ? cache_dir : "");
@@ -3203,12 +3289,14 @@ static void do_ids(const char *args, int s)
     if (sscanf(args, "%d", &pid) != 1) { msg_send(s, "err usage", -1); return; }
     static char rep[XANY_REPLY];
     size_t at = (size_t)snprintf(rep, sizeof(rep), "ids");
+    int k = 0;
     if (lock_ctl()) { msg_send(s, "err busy", -1); return; }
-    for (int i = 0; at < sizeof(rep) && i < n_imps; i++)
-        if (imps[i].peer == pid && imps[i].key && !imps[i].released && imp_live(i))
+    for (int i = 0; k <= XPEER_MAX && i < n_imps; i++)
+        if (imps[i].peer == pid && imps[i].key && !imps[i].released && imp_live(i) && ++k <= XPEER_MAX)
             at += (size_t)snprintf(rep + at, sizeof(rep) - at, " %llu", imps[i].key);
     pthread_mutex_unlock(&mu);
-    msg_send(s, at < sizeof(rep) ? rep : "err many", -1);
+    /* XANY_REPLY holds XPEER_MAX ids: more could never be recorded. */
+    msg_send(s, k <= XPEER_MAX && at < sizeof(rep) ? rep : "err many", -1);
 }
 
 /* "maps PID ID": process PID freed its export ID; does this process
@@ -4529,7 +4617,7 @@ static CUresult mem_unmap(CUdeviceptr va, size_t size)
              * already, the allocation goes with its last mapping
              * (xreg_dead): another mapping of it keeps it, and its id. */
             for (int x = n_xregs - 1; x >= 0; x--)
-                if (xregs[x].va == lmaps[i].va && !xregs[x].h) xregs[x].va = 0, xregs[x].changed = lmaps[i].h;
+                if (xregs[x].va == lmaps[i].va && !xregs[x].h) xregs[x].va = 0, xregs[x].changed = lmaps[i].h, xanys_dirty();
             int other = 0;
             for (int j = 0; j < n_lmaps; j++) other |= j != i && lmaps[j].h == lmaps[i].h;
             if (lmaps[i].app_rel && !other) xreg_dead(lmaps[i].h);

@@ -361,6 +361,11 @@ CUresult cuMemcpyDtoD_v2(CUdeviceptr d, CUdeviceptr s, size_t n)
 
 PROBE = r"""
 #define _GNU_SOURCE
+#include <stdlib.h>
+/* The importer records' allocations: probe_oom of them fail next. */
+static int probe_oom;
+static void *probe_realloc(void *p, size_t n) { return probe_oom > 0 && probe_oom-- ? NULL : realloc(p, n); }
+#define XREALLOC probe_realloc
 #include "gpushare.c"
 #include <sys/wait.h>
 
@@ -1470,6 +1475,185 @@ int main(int argc, char **argv)
         kill(k, SIGKILL); waitpid(k, NULL, 0);
         return 0;
     }
+    if (!strcmp(c, "restore_fold")) {
+        /* Review of f21746882 (P2): records folded, then a restore: every
+         * recorded start time differs. The importer still maps one id,
+         * which this process frees after "load": quiesce must ask it. */
+        int nid = 4097, keep = 5;
+        unsigned long long *ids = calloc(nid, sizeof(*ids));
+        pthread_mutex_lock(&mu);
+        for (int i = 0; ids && i < nid; i++) ids[i] = xreg_id(0x100000000ULL + (CUdeviceptr)i * SZ, 0);
+        pthread_mutex_unlock(&mu);
+        start_ctl();
+        int up[2], down[2];
+        if (!ids || pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]); close(down[1]);
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            start_ctl();
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = n_vallocs = 0;
+            PUSH(imps, ((struct imp){ .app_h = 999, .cur_h = 999, .peer = getppid(), .key = ids[keep], .app_released = 1 }));
+            PUSH(maps, ((struct map){ .va = 0x50000000, .size = SZ, .imp = 0, .nacc = 1, .acc = { rw_on(0) } }));
+            pthread_mutex_unlock(&mu);
+            for (int i = 0; i < nid; i++) {
+                char rq[64], r2[64] = "";
+                snprintf(rq, sizeof(rq), "live %llu", ids[i]);
+                request(getppid(), rq, -1, r2, sizeof(r2), NULL);
+            }
+            char b;
+            if (write(up[1], "1", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
+            _exit(0);
+        }
+        close(up[1]); close(down[0]);
+        char b = 0;
+        if (read(up[0], &b, 1) != 1) return 4;
+        pthread_mutex_lock(&mu);
+        printf("folded=%d\n", n_xanys);
+        /* What /proc reports for the importer after a restore. */
+        for (int i = 0; i < n_xanys; i++) xanys[i].start += 4242;
+        for (int i = 0; i < n_xpeers; i++) xpeers[i].start += 4242;
+        pthread_mutex_unlock(&mu);
+        __atomic_store_n(&self_start, 1, __ATOMIC_SEQ_CST);  /* do_load sees a restore */
+        char rep[512];
+        do_load(rep, sizeof(rep), NULL);
+        unsigned long long left = 0;
+        for (int i = 0; i < n_xanys; i++) left |= xanys[i].start;
+        for (int i = 0; i < n_xpeers; i++) left |= xpeers[i].start;
+        pthread_mutex_lock(&mu);
+        while (n_xregs) xreg_del(n_xregs - 1);  /* freed after the restore */
+        pthread_mutex_unlock(&mu);
+        do_quiesce(rep, sizeof(rep));
+        printf("starts_after_load=%llu\nquiesce=%s\n", left, rep[0] ? rep : "ok");
+        gate_open();
+        if (write(down[1], "x", 1) != 1) return 5;
+        waitpid(k, NULL, 0);
+        return 0;
+    }
+    if (!strcmp(c, "fold_peer")) {
+        /* A folded process that answers "ids" with $IDS_REPLY and "maps"
+         * with "no". $FOLDS: how many such processes ($ASK_SECS: the
+         * bound on asking them all). $OOM: allocations that fail as the
+         * records are folded. $CLEAN: their records are of live ids. */
+        int nf = getenv("FOLDS") ? atoi(getenv("FOLDS")) : 1, clean = getenv("CLEAN") != NULL;
+        pid_t kids[8];
+        int die[2];
+        if (pipe(die)) return 3;
+        static unsigned long long live_ids[XPEER_MAX + 1];
+        if (clean) {  /* ids of this process's exports, all live */
+            pthread_mutex_lock(&mu);
+            for (int i = 0; i <= XPEER_MAX; i++) live_ids[i] = xreg_id(0x100000000ULL + (CUdeviceptr)i * SZ, 0);
+            pthread_mutex_unlock(&mu);
+        }
+        for (int f = 0; f < nf && f < 8; f++) {
+            int up[2];
+            if (pipe(up)) return 3;
+            pid_t k = fork();
+            if (k < 0) return 3;
+            if (!k) {
+                close(up[0]);
+                close(die[1]);
+                prctl(PR_SET_PDEATHSIG, SIGKILL);
+                struct sockaddr_un a;
+                socklen_t len = sock_addr(getpid(), &a);
+                int l = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+                if (l < 0 || bind(l, (struct sockaddr *)&a, len) || listen(l, 16)) _exit(1);
+                if (write(up[1], "1", 1) != 1) _exit(1);
+                if (getenv("ZOMBIE")) {  /* exits after the fold, not reaped */
+                    char d;
+                    _exit(read(die[0], &d, 1) < 0);
+                }
+                for (;;) {
+                    int s = accept(l, NULL, NULL);
+                    if (s < 0) continue;
+                    char buf[256]; int fd;
+                    if (msg_recv(s, buf, sizeof(buf), &fd) == 0)
+                        msg_send(s, !strncmp(buf, "ids ", 4) ? getenv("IDS_REPLY") : "no", -1);
+                    close(s);
+                }
+            }
+            close(up[1]);
+            char b;
+            if (read(up[0], &b, 1) != 1) return 4;
+            kids[f] = k;
+        }
+#ifdef XANY_ASK_SECS
+        if (getenv("ASK_SECS")) xany_ask_secs = atof(getenv("ASK_SECS"));
+#endif
+        pthread_mutex_lock(&mu);
+        probe_oom = getenv("OOM") ? atoi(getenv("OOM")) : 0;
+        for (int f = 0; f < nf && f < 8; f++) {
+            char st; unsigned long long ks = 0;
+            proc_start(kids[f], &st, &ks);
+            for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(clean ? live_ids[i] : 1001 + (unsigned long long)i, kids[f], ks);
+        }
+        probe_oom = 0;
+        if (getenv("ZOMBIE")) {
+            close(die[0]);
+            close(die[1]);  /* each one exits */
+            for (int f = 0; f < nf && f < 8; f++)
+                for (int t = 0; t < 500; t++) {
+                    char st = 0; unsigned long long ks;
+                    if (proc_start(kids[f], &st, &ks) == 0 && st == 'Z') break;
+                    usleep(10000);
+                }
+        }
+#ifdef XANY_ASK_SECS
+        printf("lost=%d\n", xanys_lost);
+#endif
+        printf("folded=%d recorded=%d\n", n_xanys, n_xpeers);
+        pthread_mutex_unlock(&mu);
+        char rep[512];
+        double t0 = secs();
+        do_quiesce(rep, sizeof(rep));
+        printf("secs=%.0f\nquiesce=%s\n", secs() - t0, rep[0] ? rep : "ok");
+        gate_open();
+        for (int f = 0; f < nf && f < 8; f++) { kill(kids[f], SIGKILL); waitpid(kids[f], NULL, 0); }
+        return 0;
+    }
+    if (!strcmp(c, "ids_many")) {
+        /* The importer (a real shim) still maps NIMP of our ids. */
+        int nimp = getenv("NIMP") ? atoi(getenv("NIMP")) : 2000;
+        start_ctl();
+        int up[2], down[2];
+        if (pipe(up) || pipe(down)) return 3;
+        pid_t k = fork();
+        if (k < 0) return 3;
+        if (!k) {
+            close(up[0]); close(down[1]);
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            start_ctl();
+            pthread_mutex_lock(&mu);
+            n_imps = n_maps = n_lmaps = n_xregs = n_vallocs = 0;
+            for (int i = 0; i < nimp; i++) {
+                PUSH(imps, ((struct imp){ .app_h = 999 + i, .cur_h = 999 + i, .peer = getppid(),
+                                          .key = 10000000000000000000ULL + i }));
+                PUSH(maps, ((struct map){ .va = 0x50000000 + (CUdeviceptr)i * SZ, .size = SZ, .imp = i, .nacc = 1,
+                                          .acc = { rw_on(0) } }));
+            }
+            pthread_mutex_unlock(&mu);
+            char b;
+            if (write(up[1], "1", 1) != 1 || read(down[0], &b, 1) != 1) _exit(1);
+            _exit(0);
+        }
+        close(up[1]); close(down[0]);
+        char b;
+        if (read(up[0], &b, 1) != 1) return 4;
+        char st; unsigned long long ks = 0;
+        proc_start(k, &st, &ks);
+        pthread_mutex_lock(&mu);
+        for (int i = 0; i <= XPEER_MAX; i++) xpeer_put(1001 + i, k, ks);
+        pthread_mutex_unlock(&mu);
+        char rep[512];
+        do_quiesce(rep, sizeof(rep));
+        printf("quiesce=%s\n", rep[0] ? rep : "ok");
+        gate_open();
+        if (write(down[1], "x", 1) != 1) return 5;
+        waitpid(k, NULL, 0);
+        return 0;
+    }
     if (!strcmp(c, "xpeer_churn")) {
         /* Pass 15 (P2): one long-lived importer opens and closes 4,097
          * of this process's exports, which this process then frees. The
@@ -2511,8 +2695,83 @@ class FabricVisible(unittest.TestCase):
         # start time differs; the prune must not drop it unasked.
         out = self.probe("xpeers_full_restored")
         self.assertEqual((out["full"], out["recorded"], out["folded"]), ("4096", "1", "1"), out)
-        # At quiesce (as for every record) a start time that differs is
-        # another process: the folded record is dropped there, not before.
+        # Review of f21746882: a folded process is never cleared by its
+        # start time (a restored importer's differs too): it is asked,
+        # and this one (the test runner) cannot answer.
+        self.assertTrue(out["quiesce"].startswith("err busy (pid %d, which may map exports" % os.getpid()), out)
+
+    def test_folded_importer_restored_is_still_asked(self):
+        # Review of f21746882 (P2): "load" makes every recorded start time
+        # unknown, folded records too, and quiesce asks the restored
+        # importer, which still maps an id this process freed.
+        out = self.probe("restore_fold")
+        self.assertEqual(out["folded"], "1", out)
+        self.assertEqual(out["starts_after_load"], "0", out)
+        self.assertTrue(out["quiesce"].startswith("err export id "), out)
+        self.assertIn(" was freed by this process while pid ", out["quiesce"], out)
+
+    def test_folded_importer_answer_other_than_ids_is_busy(self):
+        # Review of f21746882 (P3, M9): only "ids" and then ids only.
+        for bad in ("err busy", "ids 5x", "ids 1 -2", "ids 99999999999999999999999", "idsx 1"):
+            out = self.probe("fold_peer", stub_env={"IDS_REPLY": bad})
+            self.assertTrue(out["quiesce"].startswith("err busy (pid "), (bad, out))
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids"})  # it maps none: cleared
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_folded_importer_that_maps_too_many_ids_is_refused_not_busy(self):
+        # Review of f21746882 (P3, M11): a reply holds XPEER_MAX ids; past
+        # that, "err many" is a refusal (cold start), never busy.
+        out = self.probe("ids_many", stub_env={"NIMP": "4097"})
+        self.assertTrue(out["quiesce"].startswith("err pid "), out)
+        self.assertIn("maps more exports of this process than can be recorded", out["quiesce"], out)
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "err many"})
+        self.assertTrue(out["quiesce"].startswith("err pid "), out)
+
+    def test_folded_importer_with_most_ids_is_recorded_again(self):
+        # 2000 large ids fit one reply (the old 32 KiB reply did not).
+        out = self.probe("ids_many", stub_env={"NIMP": "2000"})
+        self.assertFalse(out["quiesce"].startswith(("err busy", "err pid ")), out)
+
+    def test_folded_again_while_asked_is_refused(self):
+        # Review of f21746882 (M10): two processes each answer 4096 dead
+        # ids: recorded again, the table overflows and folds again: not
+        # proven, refused.
+        ids = "ids " + " ".join(str(2001 + i) for i in range(4096))
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": ids, "FOLDS": "2"})
+        self.assertEqual(out["folded"], "2", out)
+        self.assertTrue(out["quiesce"].startswith("err "), out)
+        self.assertIn("map more exports of this process than can be recorded", out["quiesce"], out)
+
+    def test_folding_out_of_memory_fails_closed(self):
+        # Review of f21746882 (P3, M5): no abort. A record that cannot grow
+        # the table is folded; one that cannot be folded either is lost,
+        # and every quiesce refuses.
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids", "OOM": "1"})
+        self.assertEqual(out["lost"], "0", out)
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids", "OOM": "100000"})
+        self.assertEqual(out["lost"], "1", out)
+        self.assertTrue(out["quiesce"].startswith("err export importers were not all recorded (out of memory)"), out)
+
+    def test_folded_importer_of_live_ids_only_is_not_asked(self):
+        # Review of f21746882 (P3): as a record of a live id is not asked,
+        # neither is a folded process none of whose ids died or changed.
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "err busy", "CLEAN": "1"})
+        self.assertEqual(out["folded"], "1", out)
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_folded_importer_that_exited_is_cleared_unasked(self):
+        # A zombie maps nothing (and cannot answer): cleared, not busy.
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "err busy", "ZOMBIE": "1"})
+        self.assertEqual(out["folded"], "1", out)
+        self.assertEqual(out["quiesce"], "ok quiesced", out)
+
+    def test_asking_folded_importers_is_bounded(self):
+        # Review of f21746882 (P3): all asks together are bounded; past the
+        # bound, busy (here 0 s: the second ask is past it).
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids", "FOLDS": "2", "ASK_SECS": "0"})
+        self.assertTrue(out["quiesce"].startswith("err busy (processes that may map exports of this process did not "
+                                                  "all answer which within 0 s)"), out)
+        out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids", "FOLDS": "2"})
         self.assertEqual(out["quiesce"], "ok quiesced", out)
 
     def test_live_request_logs_no_stale_reply(self):

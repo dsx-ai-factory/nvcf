@@ -757,12 +757,22 @@ rollback.
   drops the records of processes that are gone or exited (never by start
   time: before `load`, a restored, live importer's start time differs
   too). If it is still full, or out of memory, its records are folded
-  into one per process. That process may map any of its ids, so
-  `quiesce` asks it `ids <pid>` (the ids of this process it still maps)
-  and records those again, to be asked as below. Nothing is dropped and
-  no refusal is latched: a long-lived importer that opens and closes
-  many exports is asked once. A process that does not answer refuses as
-  `busy`; one that still maps more ids than the table holds refuses.
+  into one per process. That process may map any of its ids. Once one
+  of this process's ids dies or changes after the fold (or one of its
+  records was of such an id), `quiesce` asks it `ids <pid>` (the ids of
+  this process it still maps) and records those again, to be asked as
+  below; a folded process none of whose ids died or changed is not
+  asked, as a record of a live id is not. A folded process is never
+  cleared by its start time (`load` makes it unknown, as every recorded
+  one): only when it is gone or exited, or answers. Nothing is dropped
+  and no refusal is latched: a long-lived importer that opens and closes
+  many exports is asked once. A process that does not answer, or answers
+  anything but `ids` and ids, refuses as `busy`, and so does a quiesce
+  whose asks take more than 60 s together. One that maps more ids than
+  the table holds (4096, `err many`), or that folds again as its ids are
+  recorded, refuses (cold start). A record that cannot be kept even
+  folded (out of memory) makes every later `quiesce` refuse; nothing
+  aborts.
   Its own frees after its `quiesce`
   (`cuMemFree`, as `cuMemUnmap`) wait in the memory gate until the gates
   open again. Once such an id dies, the exporter's own
