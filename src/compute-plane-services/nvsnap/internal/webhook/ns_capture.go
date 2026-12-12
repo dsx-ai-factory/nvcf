@@ -56,6 +56,10 @@ type nsAdmission struct {
 	// placeholder: the fingerprint stamp, and the readiness gate on an
 	// edge pod.
 	patches []PatchOp
+	// cold: a record of the pod's function version was found, and the pod
+	// is not its slot's placeholder; it starts cold, and a GPU pod gets
+	// the cachedir (FallbackNSCold).
+	cold bool
 }
 
 // nsCaptureAdmission decides pod, as submitted, under namespace capture.
@@ -99,7 +103,8 @@ func (m *Mutator) nsCaptureAdmission(ctx context.Context, pod *corev1.Pod) nsAdm
 			return nsAdmission{owned: true, placeholder: append(ph, stamp...)}
 		}
 		// A capture exists: it is not captured again, so nothing is held.
-		return nsAdmission{owned: true, patches: stamp}
+		// The pod starts cold; a GPU pod gets the cachedir (criuFallback).
+		return nsAdmission{owned: true, patches: stamp, cold: true}
 	}
 	holds := append(m.nsEdgeGate(ctx, pod, log), m.nsWorkerHold(pod, mp)...)
 	return nsAdmission{owned: true, patches: append(stamp, nsHeldFor(mp, rec, holds)...)}

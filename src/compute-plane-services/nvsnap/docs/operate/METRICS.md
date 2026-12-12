@@ -82,6 +82,9 @@ percentiles there.
 | `nvsnap_restored_watch_entries` | | Watch entries of this node's pods at the agent's last sweep |
 | `nvsnap_records_retired_total` | `reason` | Records retired: `idle` (7 days unused), `disk` (a node short of checkpoint space) |
 | `nvsnap_namespace_capture_hold_mode_total` | `mode`, `outcome` | Decided namespace capture attempts (v2) by how invocations were kept away: `worker` (every NVCF worker held) or `edge` (the edge hold fallback); see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md#worker-hold) |
+| `nvsnap_nscold_capture_skips_total` | `reason` | Cold namespace captures that published nothing: `engine-unknown` (the engine's identity could not be read), `still-changing`, `source-changed` (changed while copied), `oversize`, `empty` (no compile cache yet). Alerting on it is an open question for SRE |
+| `nvsnap_nscold_seed_skips_total` | `reason` | Cold namespace pods given no seed although their rank has a capture: `target-unknown` (the pod's identity is not known from its spec). Alerting on it is an open question for SRE |
+| `nvsnap_nscold_rank_releases_total` | `reason` | Complete cold namespace ranks released so the next pod captures them again: `files-lost`, `node-gone`, `disk` |
 | `nvsnap_namespace_capture_rule_recapture_spent_total` | `class` | Rule recaptures of older-rule namespace records spent by refusals of the namespaces admission held for them (`structural`: one refusal; `transient`: 3 held namespaces, `agents-unsettled` and `record-busy` refusals not counted); each leaves its configuration cold until its record is retired; see [NAMESPACE-CAPTURE-V2.md](../design/NAMESPACE-CAPTURE-V2.md) |
 | `nvsnap_agent_data_fs_check` | `result` | 1 on the agent's startup check result: `ok`, `shared_fs` (image and kubelet on one filesystem), `on_image_fs` or `unknown` (the agent is not running), `on_image_fs_allowed`, `unknown_allowed` ([Node data paths](INSTALL.md#node-data-paths)) |
 | `nvsnap_agent_data_fs_bytes` | `fs`, `kind` | Size and available bytes of the `data`, `image` and `kubelet` filesystems at agent start |
@@ -116,7 +119,9 @@ Older `nvsnap_checkpoint_*`, `nvsnap_restore_total` and API series are kept as b
 | `gpu_xid`, `resume_stalled` | nvsnap | a leave-running capture broke its workload (in the error and log only, not in the capture outcomes) |
 
 `fallback` and `cold` admissions carry their reason: the configuration's state (`failed`, `restore-failed`,
-`gpushare-failed`), `driver`, `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
+`gpushare-failed`), `driver`, `ns-cold` (a GPU pod of a namespace-captured function admitted cold
+although its function version has a record; the label says the pod got the cold namespace cachedir, not that it was
+seeded), `size-mismatch`, `not-restorable-as-group`, `checkpoint-blocked`, `own-instance`,
 `config-changed`, `prepare-failed`, `model-unavailable`.
 
 **Health series start at zero.** `nvsnap_harm_events_total`, `nvsnap_not_capturable_total` and

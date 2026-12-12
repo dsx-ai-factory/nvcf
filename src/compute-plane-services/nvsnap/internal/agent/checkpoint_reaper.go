@@ -185,7 +185,7 @@ func (a *Agent) retirableCachedirCaptures(ctx context.Context, pods []corev1.Pod
 	var out []string
 	for _, e := range ents {
 		id := e.Name()
-		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) {
+		if !e.IsDir() || !strings.HasPrefix(id, webhook.FallbackCapturePrefix) || strings.HasPrefix(id, webhook.NSColdCapturePrefix) {
 			continue
 		}
 		// From when the cachedir was HOME: it may hold credentials, and is
@@ -218,6 +218,7 @@ func (a *Agent) reapCheckpoints(ctx context.Context, pods []corev1.Pod, now time
 		// counts it among what the reaper is about to free.
 		freeing = a.retireForDisk(ctx, records.Items, pods, now)
 	}
+	a.reapNSCold(ctx, pods, now) // nscold_cachedir.go
 	age := checkpointRetireAge
 	if freeing || a.checkpointDiskLow() {
 		age = pressureRetireAge

@@ -469,6 +469,9 @@ func (m *Mutator) cacheDirCapturePatchesFor(pod *corev1.Pod, elected bool) []Pat
 // does. Only the model is left out of the cachedir then; its other caches
 // still go there.
 func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []PatchOp {
+	if fb.Reason == FallbackNSCold {
+		return m.nsColdPatches(pod, fb)
+	}
 	if m.CacheDir == "" || m.MainContainer < 0 || m.MainContainer >= len(pod.Spec.Containers) {
 		return nil
 	}

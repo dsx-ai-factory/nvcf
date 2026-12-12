@@ -68,6 +68,11 @@ const (
 	AdmitMissed   = "missed"
 )
 
+// FallbackNSCold is the reason of a fallback admission (AdmitFallback) of
+// a GPU pod that namespace capture admitted cold although its function
+// version has a record: it gets the cachedir.
+const FallbackNSCold = "ns-cold"
+
 var (
 	secondsBuckets = []float64{1, 2, 5, 10, 20, 30, 45, 60, 90, 120, 180, 240, 300, 450, 600, 900, 1200, 1800, 2700, 3600}
 	bytesBuckets   = []float64{1e6, 1e7, 1e8, 1e9, 5e9, 1e10, 2.5e10, 5e10, 1e11, 2.5e11, 5e11, 1e12, 2e12}
@@ -361,6 +366,35 @@ var (
 	}, []string{"class"})
 )
 
+// Cold namespace cachedir (docs/ARCHITECTURE.md): what was left cold, and
+// why. Every label is a bounded enum.
+var (
+	// NSColdCaptureSkips counts cold namespace captures that published
+	// nothing: engine-unknown (its identity could not be read),
+	// still-changing (never quiet), source-changed (changed while copied),
+	// oversize, empty (no compile cache yet).
+	NSColdCaptureSkips = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_capture_skips_total",
+		Help:      "Cold namespace captures that published nothing, by reason (engine-unknown, still-changing, source-changed, oversize, empty).",
+	}, []string{"reason"})
+	// NSColdSeedSkips counts cold namespace pods admitted without a seed
+	// although their rank has a capture: target-unknown (the identity the
+	// pod runs as cannot be known from its spec).
+	NSColdSeedSkips = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_seed_skips_total",
+		Help:      "Cold namespace pods given no seed although their rank has a capture, by reason (target-unknown).",
+	}, []string{"reason"})
+	// NSColdRankReleases counts complete ranks released so the next pod
+	// captures them again: files-lost, node-gone, disk.
+	NSColdRankReleases = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: namespace,
+		Name:      "nscold_rank_releases_total",
+		Help:      "Complete cold namespace ranks released for a new capture, by reason (files-lost, node-gone, disk).",
+	}, []string{"reason"})
+)
+
 var lifecycleCollectors = []prometheus.Collector{
 	CaptureOutcomes, CapturePhaseSeconds, CaptureBytes,
 	RestoreOutcomes, RestorePhaseSeconds, RestoreFetches, RestoreFetchSeconds,
@@ -371,6 +405,7 @@ var lifecycleCollectors = []prometheus.Collector{
 	RecordsRetired, NamespaceCaptureHoldModes,
 	RestoredWatchWrites, RestoredWatchRemovals, RestoredWatchEntries,
 	NamespaceCaptureRuleRecaptureSpent,
+	NSColdCaptureSkips, NSColdSeedSkips, NSColdRankReleases,
 }
 
 // Ranks buckets an instance size: the label stays bounded for instances of
@@ -633,6 +668,24 @@ func CountRestoredWatchWrite(ok bool) {
 // held on first sight.
 func CountRestoredWatchRemoval(ok bool) {
 	count("restored_watch_removals", RestoredWatchRemovals, map[bool]string{true: "removed", false: "failed"}[ok])
+}
+
+// CountNSColdCaptureSkip counts a cold namespace capture that published
+// nothing, held on first sight.
+func CountNSColdCaptureSkip(reason string) {
+	count("nscold_capture_skips", NSColdCaptureSkips, reason)
+}
+
+// CountNSColdSeedSkip counts a cold namespace pod given no seed, held on
+// first sight.
+func CountNSColdSeedSkip(reason string) {
+	count("nscold_seed_skips", NSColdSeedSkips, reason)
+}
+
+// CountNSColdRankRelease counts a released cold namespace rank, held on
+// first sight.
+func CountNSColdRankRelease(reason string) {
+	count("nscold_rank_releases", NSColdRankReleases, reason)
 }
 
 // CountRuleRecaptureSpent counts a rule recapture spent by a refusal of

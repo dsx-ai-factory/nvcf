@@ -107,6 +107,37 @@ value `agent.captureMethod`; the chart passes it to the agent as
   cachedir capture watcher and no election (`internal/webhook/model_volume.go`
   `criuModelEnvPatches`; `internal/agent/criu_auto_restore.go` `criuIsDefault`
   gates the rest). The model volume, when enabled, still shares the model.
+  The exception is a pod that falls back (`nvsnap.io/fallback-reason`): a
+  configuration CRIU gave up on (v1 reasons, `internal/webhook/cachedir.go`
+  `fallbackCacheDirPatches`), and a GPU pod that namespace capture admits
+  cold although its function version has a record (`ns-cold`,
+  `internal/webhook/nscold.go`, `internal/agent/nscold_cachedir.go`). An
+  `ns-cold` pod gets an emptyDir at `/nvsnap-compile-cache`, a path only
+  nvsnap uses, and only the four compile-cache variables
+  (`TORCHINDUCTOR_CACHE_DIR`, `TRITON_CACHE_DIR`, `VLLM_CACHE_ROOT`,
+  `CUDA_CACHE_PATH`) that its pod does not set itself. A pod with anything
+  mounted at, above or under that path, or a volume of that name, is
+  admitted plain. Whatever nvsnap cannot do safely leaves the pod cold:
+  - The agent captures a rank once its cachedir has been quiet, listing it
+    before and after the copy; a source that changed is not published. It
+    copies only what the engine's identity (read from `/proc`) could read,
+    under a 16 GiB cap per rank (a placeholder until measured), and names
+    the capture by its content (`cachedir-ns-<key>-<rank>-<gen>`, gen the
+    manifest's sha256): a name is one content forever.
+  - The seed runs only when the identity the new pod runs as is known from
+    its spec: both pods state `runAsUser`, or the specs are equal and the
+    image is pinned by digest. It places each compile-cache subtree whole or
+    not at all, every file checked against its sha256, and gives each file
+    only to an identity that could read it in the source pod: owned by the
+    target, group or other read only where everyone in that class could
+    read it, directories `0733`, never a special bit. A file an ACL kept
+    from the target is left out. The step always exits 0.
+  - A fetched copy must match its manifest; a source whose copy does not
+    is skipped, and the node advertises itself only once its copy verifies
+    (`internal/agent/cascade_fetch.go` `withFetchCheck`).
+  - The reaper releases a rank whose files its node lost or whose node is
+    gone, so the next pod captures it again, and removes captures no record
+    names.
 
 | Condition | What runs | Enforcing code |
 |---|---|---|
