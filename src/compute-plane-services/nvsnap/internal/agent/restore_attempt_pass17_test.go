@@ -49,6 +49,7 @@ func replaceInTracker(t *testing.T, kc *k8sfake.Clientset, dyn *dynamicfake.Fake
 		}
 		b.UID, b.ResourceVersion = types.UID("b-"+n), ""
 		delete(b.Annotations, webhook.CRIURestoredAnnotation)
+		delete(b.Annotations, restoreClaimAnnotation) // a new pod, from the template
 		if restored {
 			b.Annotations[webhook.CRIURestoredAnnotation] = "by-the-newer-restore"
 		}

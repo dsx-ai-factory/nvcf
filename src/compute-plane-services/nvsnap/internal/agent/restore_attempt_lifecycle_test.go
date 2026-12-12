@@ -69,43 +69,32 @@ func TestRestoreAttempt_SupersededDuringTheRoutesEndsEveryRank(t *testing.T) {
 	}
 }
 
-// The newer attempt took the follower as one of its own ranks and
-// recorded it on its attempt entry: the superseded restore's end leaves
-// it to that attempt (a UID alone does not make it the superseded
-// restore's).
-func TestRestoreAttempt_SupersededSparesARankTheCurrentAttemptHolds(t *testing.T) {
+// Superseded during the follower's mark, after which the current attempt
+// records the follower as its rank (it listed the pods meanwhile). The
+// follower runs this attempt's engine: useless to the current attempt,
+// and never its restore target. It is deleted by UID, with its route,
+// whoever lists it (pass 19, P1-1).
+func TestRestoreAttempt_SupersededEndsItsRestoredRankTheCurrentAttemptListed(t *testing.T) {
 	var f *publishFixture
 	f = newPublishFixture(t, nil, func(n int) {
 		if n == 2 {
 			b := f.supersede(t, false)
-			gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
-			o, err := f.kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			cm := o.(*corev1.ConfigMap).DeepCopy()
-			k := groupAttemptKey(b)
-			p1, err := f.kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("pods"), "fn", "kimi-1")
-			if err != nil {
-				t.Fatal(err)
-			}
-			cm.Data[k] = cm.Data[k] + ";" + string(b.UID) + "," + string(p1.(*corev1.Pod).UID)
-			if err := f.kc.Tracker().Update(gvr, cm, "nvsnap-system"); err != nil {
-				t.Fatal(err)
-			}
+			recordNewerAttempt(t, f.kc, f.leader, b.UID, b.UID, trackedPod(t, f.kc, "kimi-1").UID)
 		}
 	})
 	uidDeleteKube(f.kc)
 	f.run(t)
-	_, _, ranks := parseAttempt(groupData(t, f.kc)[groupAttemptKey(f.leader)])
-	if len(ranks) == 0 {
+	if _, _, ranks := parseAttempt(groupData(t, f.kc)[groupAttemptKey(f.leader)]); len(ranks) == 0 {
 		t.Fatalf("the current attempt holds no ranks: %v", ranks)
 	}
-	if f.deletes["kimi-1"] != 0 {
-		t.Errorf("the superseded restore deleted kimi-1, a rank the current attempt records as its own")
+	if f.deletes["kimi-1"] == 0 {
+		t.Errorf("deletes=%v: the superseded restore left kimi-1, which runs its engine", f.deletes)
 	}
-	if !slices.Contains(f.routesLeft(t), "kimi-1") {
-		t.Errorf("routes=%v: the superseded restore removed the route of a rank the current attempt holds", f.routesLeft(t))
+	if slices.Contains(f.routesLeft(t), "kimi-1") {
+		t.Errorf("routes=%v: the route of the superseded restore's rank was left", f.routesLeft(t))
+	}
+	if f.deletes["kimi-0b"] != 0 {
+		t.Errorf("deletes=%v: the newer leader was deleted", f.deletes)
 	}
 }
 

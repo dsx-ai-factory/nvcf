@@ -65,6 +65,7 @@ func replaceRanks(t *testing.T, kc *k8sfake.Clientset, names ...string) map[stri
 		b := p.DeepCopy()
 		b.UID, b.ResourceVersion = types.UID("b-"+n), ""
 		delete(b.Annotations, webhook.CRIURestoredAnnotation)
+		delete(b.Annotations, restoreClaimAnnotation)
 		if _, err := kc.CoreV1().Pods("fn").Create(ctx, b, metav1.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}

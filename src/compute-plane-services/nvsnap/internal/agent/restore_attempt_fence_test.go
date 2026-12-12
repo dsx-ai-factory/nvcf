@@ -331,6 +331,12 @@ func TestEndGroup_UnknownCurrencyRecordsNothing(t *testing.T) {
 			t.Cleanup(func() { groupRecordRetry = saved })
 			groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Millisecond, time.Millisecond, 50*time.Millisecond
 			setRecord(t, kc, map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "fn"})
+			if tc.ranks {
+				// A restore that ran wrote its restoring claim first.
+				for _, n := range []string{"kimi-0", "kimi-1"} {
+					setClaim(t, kc, n, claimRestoring+" fn/"+string(leader.UID)+"@2026-12-12T00:00:00Z#a")
+				}
+			}
 			ranks := namedPods(t, kc, "fn", "kimi-0", "kimi-1")
 			tc.fail(kc)
 			c.attempted.Store("restore/"+string(leader.UID), struct{}{})

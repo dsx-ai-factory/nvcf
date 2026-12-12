@@ -56,6 +56,12 @@ func criuIsDefault() bool { return !RootfsIsDefault() }
 func criuRestoreTarget(pod *corev1.Pod) (checkpointID, container string, ready bool) {
 	checkpointID = pod.Annotations[webhook.CRIURestoreAnnotation]
 	container = pod.Annotations[webhook.CRIURestoreContainerAnnotation]
+	// A pod a restore runs or ran into (a restoring claim) is never a
+	// target, whoever's the claim: it may hold that restore's engine
+	// (restore_claim.go).
+	if phase, _ := podClaim(pod); phase == claimRestoring {
+		return checkpointID, container, false
+	}
 	if checkpointID == "" || container == "" || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning ||
 		pod.Annotations[webhook.CRIURestoredAnnotation] != "" || coldStarted(pod) {
 		return checkpointID, container, false
@@ -102,9 +108,14 @@ type criuAutoRestorer struct {
 	// own (tests stub it).
 	fetchBundle func(ctx context.Context, id string) error
 	attempted   sync.Map // pod UID -> struct{}
-	goneSince   sync.Map // restored pod UID -> when its engine was first seen gone
-	verdicts    sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
-	seenReady   sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
+	// runningTokens: attempt token -> struct{}, for each group restore
+	// attempt this agent drives now (restoreGroup); claimSweptAt: pod UID
+	// -> when its restoring claim was last checked (restore_claim.go).
+	runningTokens sync.Map
+	claimSweptAt  sync.Map
+	goneSince     sync.Map // restored pod UID -> when its engine was first seen gone
+	verdicts      sync.Map // pod UID, checkpoint, group key -> why its restore is refused ("" admitted); restore_trust.go
+	seenReady     sync.Map // pod UID -> struct{}: seen Ready, so its failures are not a failed start (criu_fallback.go)
 	// pendingRefusals: group key -> a structural refusal whose commit
 	// failed, written again by the recovery sweep (retryRefusals).
 	pendingRefusals sync.Map
@@ -205,6 +216,7 @@ func (c *criuAutoRestorer) consider(ctx context.Context, pod *corev1.Pod) {
 		c.considerCaptureHold(ctx, pod, c.considerGroupCapture(ctx, pod))
 		c.considerCompanionPlaceholder(ctx, pod)
 	}
+	c.considerRestoringClaim(ctx, pod)
 	c.considerRestored(ctx, pod)
 	c.considerRestoredCondition(ctx, pod)
 	c.considerColdStart(ctx, pod)
@@ -709,7 +721,8 @@ func (a *Agent) markRestoredConfirmed(ctx context.Context, ns, pod string, uid t
 	var err error
 	found := false
 	rerr := retryUntil(ctx, markRestoredRetry.first, markRestoredRetry.most, markRestoredRetry.total, func() (bool, error) {
-		patch := map[string]any{"metadata": map[string]any{"annotations": map[string]string{webhook.CRIURestoredAnnotation: stamp}}}
+		// The mark replaces the restore claim (restore_claim.go).
+		patch := map[string]any{"metadata": map[string]any{"annotations": map[string]any{webhook.CRIURestoredAnnotation: stamp, restoreClaimAnnotation: nil}}}
 		found, err = a.patchPodUIDFound(ctx, ns, pod, uid, types.MergePatchType, patch, "")
 		if err != nil && retriableAPIError(err) && !errors.Is(err, errPlaceholderReplaced) && !apierrors.IsConflict(err) {
 			log.WithError(err).Info("CRIU restore: cannot mark the pod restored yet; trying again")

@@ -42,6 +42,7 @@ assume the chart's default namespace, `nvsnap-system`.
 | Question | Command |
 |---|---|
 | Which capture is this pod's, and was it restored? | `kubectl -n <ns> get pod <pod> -o jsonpath='{.metadata.annotations.nvsnap\.io/criu-group}{"\n"}{.metadata.annotations.nvsnap\.io/criu-restored}{"\n"}'` (neither: it started cold, and `nvsnap.io/fallback-reason` says why) |
+| Is a group restore running into this pod? | `kubectl -n <ns> get pod <pod> -o jsonpath='{.metadata.annotations.nvsnap\.io/criu-restore-claim}{"\n"}'`: `claimed <attempt>` (chosen; released if that attempt ends), `restoring <attempt>` (never restored into again; once that attempt is not current, the agent of its node deletes it on one of its next events, checking each pod at most every 30 s), empty (free, or restored: see the line above) |
 | What happened, in order? | `kubectl -n <ns> get events --sort-by=.lastTimestamp \| grep Nvsnap` |
 | The capture record: state, members, last 10 restores, failure reason | `kubectl -n nvsnap-system get cm nvsnap-criu-group-<key> -o yaml` |
 | Every function version's state | `kubectl get nvsnapfunctions -o wide` |

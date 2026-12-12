@@ -379,6 +379,7 @@ func (c *criuAutoRestorer) forgetPod(pod *corev1.Pod) {
 	c.bundleWaitSince.Delete(pod.UID)
 	c.agentWaitSince.Delete(pod.UID)
 	c.attemptsFullSince.Delete(pod.UID)
+	c.claimSweptAt.Delete(pod.UID)
 	c.forgetBundleWaits(pod.UID)
 	c.attempted.Delete("capture/" + string(pod.UID))
 	c.attempted.Delete("teardown-hold/" + string(pod.UID))
