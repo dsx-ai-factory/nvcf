@@ -325,6 +325,9 @@ nvcf:
       maximum-target-latency: PT10S
   event-ledger:
     enabled: true
+  worker:
+    delegated-token:
+      enabled: false
   notary:
     jwt:
       issuer-uri: ${nvcf.notary.base-url}
