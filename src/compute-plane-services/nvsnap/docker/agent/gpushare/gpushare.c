@@ -643,6 +643,9 @@ static int proc_start(int pid, char *state, unsigned long long *start)
 /* This process's start time when its control thread started, or at the
  * last "load" (0: unknown): see do_load. */
 static unsigned long long self_start;
+/* The control thread's read of it failed: whether this process was
+ * restored cannot be told (quiesce refuses). */
+static int self_start_unread;
 
 #define IPC_FREED_MAX 4096
 static unsigned long long ipc_freed[IPC_FREED_MAX];
@@ -2104,10 +2107,18 @@ static void do_quiesce(char *reply, size_t n)
     if (refuse_doomed(reply, n)) return;
     /* Restored and not loaded yet: every recorded start time is still the
      * one before the checkpoint (do_load makes them unknown), so a
-     * restored importer would be cleared unasked. */
+     * restored importer would be cleared unasked. Cannot tell (this
+     * process's start time unreadable, now or when it was recorded):
+     * refused too. */
     char sst;
     unsigned long long snow = 0, swas = __atomic_load_n(&self_start, __ATOMIC_SEQ_CST);
-    if (swas && proc_start(getpid(), &sst, &snow) == 0 && snow != swas) {
+    if (__atomic_load_n(&self_start_unread, __ATOMIC_SEQ_CST) || proc_start(getpid(), &sst, &snow) != 0) {
+        snprintf(reply, n, "err this process's start time cannot be read: cannot tell whether it was restored and "
+                 "not loaded yet");
+        pthread_mutex_unlock(&mu);
+        return;
+    }
+    if (swas && snow != swas) {
         snprintf(reply, n, "err this process was restored and has not been loaded yet (\"load\" first)");
         pthread_mutex_unlock(&mu);
         return;
@@ -2744,7 +2755,10 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
         for (int i = 0; i < n_xpeers; i++) xpeers[i].start = 0;
         for (int i = 0; i < n_xanys; i++) xanys[i].start = 0;
     }
-    if (now) __atomic_store_n(&self_start, now, __ATOMIC_SEQ_CST);
+    if (now) {
+        __atomic_store_n(&self_start, now, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&self_start_unread, 0, __ATOMIC_SEQ_CST);
+    }
     __atomic_store_n(&routes_restored, 1, __ATOMIC_SEQ_CST);  /* see kernel_routes */
     snprintf(cache, sizeof(cache), "%s", cache_dir ? cache_dir : "");
     imex_resubscribe();  /* before any fabric use (see "IMEX channel") */
@@ -4096,7 +4110,8 @@ static void start_ctl(void)
         char st;
         unsigned long long me = 0;
         if (proc_start(getpid(), &st, &me) != 0) me = 0;
-        __atomic_store_n(&self_start, me, __ATOMIC_SEQ_CST);  /* before the control thread can serve a "load" */
+        __atomic_store_n(&self_start, me, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&self_start_unread, !me, __ATOMIC_SEQ_CST);  /* before the control thread can serve a "load" */
         if (listen_fd >= 0 && bind(listen_fd, (struct sockaddr *)&a, len) == 0 &&
             listen(listen_fd, 16) == 0 && pthread_create(&t, NULL, ctl_main, NULL) == 0) {
             pthread_detach(t);

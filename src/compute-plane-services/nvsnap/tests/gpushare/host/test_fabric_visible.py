@@ -1710,6 +1710,20 @@ int main(int argc, char **argv)
         waitpid(k, NULL, 0);
         return 0;
     }
+    if (!strcmp(c, "load_guard")) {
+        /* Review of c594ca055: whether this process was restored and not
+         * loaded cannot be told: its start time was unreadable when the
+         * control thread recorded it (0), or is now. */
+        start_ctl();
+        if (!strcmp(getenv("WHY"), "recorded")) __atomic_store_n(&self_start_unread, 1, __ATOMIC_SEQ_CST);
+        else probe_proc_fail = getpid(), probe_proc_fail_n = 1;
+        char rep[512];
+        do_quiesce(rep, sizeof(rep));
+        for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+        printf("quiesce=%s\n", rep[0] ? rep : "ok");
+        gate_open();
+        return 0;
+    }
     if (!strcmp(c, "xpeer_starts")) {
         /* One id recorded for one pid with two known start times (the
          * second process at a reused pid), then unknown, then known. */
@@ -2826,12 +2840,20 @@ class FabricVisible(unittest.TestCase):
         # never the folded one, which would clear it unasked: refused, as
         # the new process maps the dead id. With its own earlier record
         # (REUSED=1) too, which the reply must not overwrite.
-        for reused in ("1", "2"):
+        # Review of c594ca055 (n5): PROC_FAIL=2 fails the read after the
+        # reply too: recorded unknown (asked), never with the folded start.
+        for reused, fails in (("1", "1"), ("2", "1"), ("2", "2")):
             out = self.probe("fold_peer", stub_env={"IDS_REPLY": "ids 5000", "MAPS_REPLY": "yes", "REUSED": reused,
-                                                    "PROC_FAIL": "1"})
+                                                    "PROC_FAIL": fails})
             self.assertEqual(out["ids_asked"], "1", (reused, out))
             self.assertTrue(out["quiesce"].startswith("err export id 5000 was freed by this process while pid "),
                             (reused, out))
+
+    def test_quiesce_refuses_when_its_own_start_time_cannot_be_read(self):
+        # Review of c594ca055: the load guard fails closed.
+        for why in ("recorded", "now"):
+            out = self.probe("load_guard", stub_env={"WHY": why})
+            self.assertTrue(out["quiesce"].startswith("err_this_process's_start_time_cannot_be_read"), (why, out))
 
     def test_a_record_never_takes_another_known_start_time(self):
         # Review of 7a8ded97e: two known start times for one id and pid are

@@ -792,8 +792,11 @@ rollback.
   (this process's own start time changed, or cannot be read) makes every
   recorded one unknown: asked, never cleared unasked. A `quiesce` before
   that `load` (this process's start time differs from the one it
-  recorded) refuses. A record never takes another known start time: one
-  id resolved by two processes at one pid is two records. An in-place
+  recorded, or either cannot be read) refuses. A record never takes
+  another known start time: one id resolved by two processes at one pid
+  is two records. A record with an unknown start time whose pid passes
+  to a process without a control socket keeps `quiesce` busy until that
+  process exits: safe by design (asked, never cleared unasked). An in-place
   rollback's `load` keeps them. Looking an import's exporter up works the same way in
   reverse: a process on this node that answers `whose` or `whosefab` with
   `err busy`, or that is alive (not gone, not a zombie) and gives no
