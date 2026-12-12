@@ -1358,7 +1358,8 @@ func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, 
 	if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || !ok || sys.Nlink != 1 {
 		return -1, nil
 	}
-	out, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".nvsnap-*")
+	// A short name of its own: dst's name may be as long as names go.
+	out, err := os.CreateTemp(filepath.Dir(dst), ".nvsnap-*")
 	if err != nil {
 		return 0, err
 	}

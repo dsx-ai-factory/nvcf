@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -221,5 +222,30 @@ func TestCachedirWriterReplacesAFileWhole(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(dstDir); len(ents) != 1 {
 		t.Errorf("left beside the copy: %v", ents)
+	}
+}
+
+// The writer's temporary file takes a short name of its own: a file whose
+// name is as long as the filesystem allows is copied too.
+func TestCachedirWriterCopiesAFileOfTheLongestName(t *testing.T) {
+	src, dstDir := t.TempDir(), t.TempDir()
+	name := strings.Repeat("n", 255)
+	if err := os.WriteFile(filepath.Join(src, name), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := copyConfinedFile(root, name, filepath.Join(dstDir, name), info); err != nil || n != 1 {
+		t.Fatalf("copy of a 255-byte name: %d, %v", n, err)
+	}
+	if ents, _ := os.ReadDir(dstDir); len(ents) != 1 || ents[0].Name() != name {
+		t.Errorf("the directory holds %v", ents)
 	}
 }

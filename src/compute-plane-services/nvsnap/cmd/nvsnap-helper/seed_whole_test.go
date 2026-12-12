@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -131,29 +130,25 @@ func TestSeedRemovesACopyOfACaptureRewrittenDuringIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := t.TempDir()
-	var interleaved atomic.Bool
-	seeded, done := make(chan struct{}), make(chan struct{})
-	go func() { // the writer: once the seed is copying, recapture in place
-		defer close(done)
-		for {
-			select {
-			case <-seeded:
-				return
-			default:
-			}
-			if es, _ := os.ReadDir(filepath.Join(dst, "d00")); len(es) > 5 {
-				break
-			}
-			time.Sleep(50 * time.Microsecond)
+	// The recapture runs once the seed has copied a few files: the marker
+	// withdrawn, the tree removed and written again in place.
+	defer func(f func(string)) { afterCopyEntry = f }(afterCopyEntry)
+	copied, interleaved := 0, false
+	afterCopyEntry = func(rel string) {
+		if interleaved || filepath.Dir(rel) != "d00" {
+			return
 		}
-		interleaved.Store(true)
-		_ = os.Remove(marker)
-		_ = os.RemoveAll(tree)
-		write("G2")
-	}()
+		if copied++; copied > 5 {
+			interleaved = true
+			_ = os.Remove(marker)
+			_ = os.RemoveAll(tree)
+			write("G2")
+		}
+	}
 	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest})
-	close(seeded)
-	<-done
+	if !interleaved {
+		t.Fatal("the recapture did not run during the copy")
+	}
 	g1, g2, missing := 0, 0, 0
 	for i := 0; i < n; i++ {
 		b, err := os.ReadFile(filepath.Join(dst, fmt.Sprintf("d%02d", i%30), fmt.Sprintf("f%05d", i)))
@@ -166,9 +161,8 @@ func TestSeedRemovesACopyOfACaptureRewrittenDuringIt(t *testing.T) {
 			g2++
 		}
 	}
-	t.Logf("writer interleaved=%v; seeded gen1=%d gen2=%d missing=%d of %d", interleaved.Load(), g1, g2, missing, n)
-	if whole, none := g1 == n, missing == n; !whole && !none {
-		t.Errorf("the seeded cache is partial or mixes two captures of one id: gen1=%d gen2=%d missing=%d", g1, g2, missing)
+	if missing != n {
+		t.Errorf("a copy of a capture rewritten during it was kept: gen1=%d gen2=%d missing=%d of %d", g1, g2, missing, n)
 	}
 }
 

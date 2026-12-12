@@ -478,6 +478,10 @@ type copyOpts struct {
 	created       *[]string
 }
 
+// afterCopyEntry runs after copyTreeWith has handled each entry; tests set
+// it to change the source while a copy is under way.
+var afterCopyEntry = func(rel string) {}
+
 func copyTreeWith(src, dst string, o copyOpts) error {
 	var first error
 	fail := func(err error, report bool) {
@@ -505,6 +509,7 @@ func copyTreeWith(src, dst string, o copyOpts) error {
 			return nil // best effort: skip what cannot be read
 		}
 		rel, _ := filepath.Rel(src, p)
+		defer afterCopyEntry(rel)
 		out := filepath.Join(dst, rel)
 		info, err := d.Info()
 		if err != nil {
