@@ -757,6 +757,17 @@ int main(int argc, char **argv)
             printf("round=0 first: %d %s\n", r, rep);
             move();
         }
+        if (round == 0 && (!strcmp(pod, "gidgone") || !strcmp(pod, "gidgonepos"))) {
+            /* Pass 16: rail B (fake1, or nicC by position) fails to open;
+             * then rail A's used GID (index 3) is gone, its node GUID and
+             * port unchanged. The retry must refuse as a fresh restore
+             * does ("gidretry"), not publish A's old GID. */
+            if (!strcmp(pod, "gidgonepos")) nics("fake1", "nicC", 2);
+            fail_open(!strcmp(pod, "gidgone") ? "fake1" : "nicC");
+            int r = (pass_gpus(h), restore(rep, sizeof(rep)));
+            printf("round=0 first: %d %s\n", r, rep);
+            ((void (*)(int, int))dlsym(fake, "fake_gid"))(3, 0);
+        }
         if (round == 0 && !strcmp(pod, "namegidcontrol")) move();  /* the same change, no failed attempt */
         if (round == 0 && (!strcmp(pod, "kept") || !strcmp(pod, "returned") || !strcmp(pod, "keptmove"))) {
             nics("fake1", "nicC", 2);
@@ -3173,6 +3184,21 @@ class Ibv(unittest.TestCase):
         p = self.evid("qfail", pod="")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("restore: err fake0 port 1: query_port:", p.stdout)
+
+    def test_retry_after_a_rail_failed_refuses_the_gid_the_other_lost(self):
+        # Pass 16 (#3935): the same refusal as a fresh restore gives
+        # (test_retry_checks_the_gids_again's first attempt).
+        fresh = "err fake0 port 1: no GID of the address family and type (RoCE v2) index 3 had"
+        p = self.app("gidgone")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device fake1 is not here\n", p.stdout)
+        self.assertIn("restore: " + fresh + "\n", p.stdout)
+        p = self.app("gidgonepos")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("round=0 first: -1 err RDMA device nicC is not here\n", p.stdout)
+        self.assertIn("restore: err fake1 port 1: no GID of the address family and type (RoCE v2) index 3 had\n",
+                      p.stdout)
+        self.assertNotIn("restored: ok", p.stdout)
 
     def test_retry_checks_the_gids_again(self):
         # Review of #3935 (P3): a device whose GID check failed is closed
