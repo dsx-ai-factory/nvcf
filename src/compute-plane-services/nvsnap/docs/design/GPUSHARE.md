@@ -892,6 +892,13 @@ rollback.
   checkpoint's directory and the chunks no remaining `gpu-*.chunks` list
   names. Temporary files a crash leaves in a store are not removed.
   `cache-gc` covers the node cache only.
+- UCX's GPU-device API (`ucp_device_local_mem_list_create`,
+  `ucp_device_remote_mem_list_create`; vLLM's `--all2all-backend nixl_ep`):
+  GPU kernels hold NIC handles that no release can take back. While any
+  device memory list is live, `quiesce` refuses with `err UCX's GPU-device
+  API is in use (N device memory list(s)) ...`, before anything stops. The
+  library counts the lists and passes each call on to the caller's own UCX
+  (NIXL's bundled copy, loaded `RTLD_LOCAL`).
 - RDMA and MPTCP: a workload holding RDMA devices (`/dev/infiniband/uverbs*`,
   `rdma_cm`) or an MPTCP socket at capture cannot be captured; CRIU cannot
   dump them (checkpoint-restore/criu#267), and RDMA state (memory
