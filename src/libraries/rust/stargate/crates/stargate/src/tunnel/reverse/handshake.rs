@@ -127,7 +127,7 @@ pub(super) async fn handle_reverse_handshake(
         .await?;
         bail!("duplicate reverse tunnel connection for: {inference_server_id}");
     }
-    // Watch the installed connection before the ACK write, which can fail.
+    // Start the cleanup task before the ACK write, which can fail.
     spawn_reverse_connection_cleanup(
         task_tracker,
         registration,

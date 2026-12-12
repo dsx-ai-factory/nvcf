@@ -485,7 +485,7 @@ impl RegistrationSession {
 
     /// Waits, with no update pending, for the next update or a lost tunnel.
     /// A tunnel loss is not checked while an update is being applied, so the
-    /// wait for its tunnel, probe or acknowledgement is not dropped.
+    /// wait for its tunnel, probe or acknowledgement is not cancelled.
     async fn next_event<S>(
         &mut self,
         updates: &mut UpdateStream<'_, S>,
@@ -494,9 +494,8 @@ impl RegistrationSession {
         S: Stream<Item = Result<InferenceServerRegistration, Status>> + Unpin,
     {
         let stop = updates.stop;
-        // Shutdown wins, then a lost tunnel, so a ready update cannot keep a
-        // dead instance routable. The idle timeout counts from `idle_since`,
-        // which tunnel events do not move.
+        // Shutdown wins, then a lost tunnel. The idle timeout counts from
+        // `idle_since`, which tunnel events do not move.
         tokio::select! {
             biased;
             _ = stop.cancelled() => Ok(SessionEvent::Stop),
@@ -510,7 +509,7 @@ impl RegistrationSession {
         }
     }
 
-    /// Removes a reverse instance whose tunnel is gone; a reconnect and the
+    /// Removes a reverse instance whose tunnel closed; a reconnect and the
     /// next update restore it.
     async fn remove_routes_after_tunnel_loss(&mut self, received: &ReceivedRegistrationUpdate) {
         if !self.reverse_routed || self.tunnel.has_healthy_connection() {
@@ -551,8 +550,8 @@ impl RegistrationSession {
             update,
             received_at,
         } = received;
-        // A pending update reaches this point without the tunnel-loss check, so
-        // remove before the wait for a reconnect, which can take the connect timeout.
+        // A pending update skips `next_event`, so remove before the wait for a
+        // reconnect, which can take the connect timeout.
         self.remove_routes_after_tunnel_loss(received).await;
         let connection = match updates
             .during(self.tunnel.ensure_connected(), |_| false)

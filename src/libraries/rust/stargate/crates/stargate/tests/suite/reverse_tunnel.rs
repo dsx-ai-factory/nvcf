@@ -813,7 +813,7 @@ async fn reverse_tunnel_close_keeps_registration_idle_deadline() {
         model,
     )
     .await;
-    // The last update was acknowledged just now, so the idle deadline runs from here.
+    // The idle deadline runs from the receipt of the last update, just before its ack.
     let last_ack = tokio::time::Instant::now();
     tokio::time::sleep(Duration::from_secs(2)).await;
     instance.close_tunnel().await;
