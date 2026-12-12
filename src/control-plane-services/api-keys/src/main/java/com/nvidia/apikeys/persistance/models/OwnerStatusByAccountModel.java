@@ -59,7 +59,6 @@ public class OwnerStatusByAccountModel {
     @PrimaryKeyColumn(name = COLUMN_OWNER_ID, ordinal = 2, type = PrimaryKeyType.PARTITIONED)
     private String ownerId;
 
-    @NonNull
     @Column(COLUMN_OWNER_STATUS)
     private KeyOwnerStatus ownerStatus;
 

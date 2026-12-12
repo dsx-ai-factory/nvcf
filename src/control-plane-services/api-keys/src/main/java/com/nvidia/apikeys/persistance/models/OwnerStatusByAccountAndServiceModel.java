@@ -65,7 +65,6 @@ public class OwnerStatusByAccountAndServiceModel {
             type = PrimaryKeyType.PARTITIONED)
     private String issuerServiceId;
 
-    @NonNull
     @Column(COLUMN_OWNER_STATUS)
     private KeyOwnerStatus ownerStatus;
 
