@@ -380,6 +380,11 @@ struct map {
     /* ipc, of a dead_ipc import: the granule of the dead allocation
      * (dead_map) mapped over it, one mapping per granule; 0: none. */
     size_t dead;
+    int dead_dev;         /* the device whose dead allocation is mapped there */
+    /* Granules unmapped (1) when a failed unmap could not map them all
+     * back (dead_unmap): the range is broken, "remap" refuses it, and
+     * the app's close unmaps only what is left. NULL: none. */
+    unsigned char *gone;
     CUmemAccessDesc acc[MAX_ACC];
     int nacc;
 };
@@ -1345,19 +1350,31 @@ static size_t dead_gran[MAX_DEV];
  * the driver refuses, and the restore or rollback fails (cold start). */
 static CUresult dead_unmap(struct map *m)
 {
-    int dev = m->acc[0].location.id;
-    size_t g = m->dead, o = 0;
+    size_t g = m->dead, ng = m->size / g, o = 0;
     CUresult r = CUDA_SUCCESS;
+    if (m->gone) {  /* broken by an earlier failure: unmap only what is left */
+        for (size_t k = 0; k < ng; k++) {
+            if (m->gone[k]) continue;
+            if ((r = REAL(r_unmap, "cuMemUnmap")(m->va + k * g, g)) != CUDA_SUCCESS) return r;
+            m->gone[k] = 1;
+        }
+        free(m->gone);
+        m->gone = NULL;
+        return CUDA_SUCCESS;
+    }
     for (; o < m->size; o += g)
         if ((r = REAL(r_unmap, "cuMemUnmap")(m->va + o, g)) != CUDA_SUCCESS) break;
     if (r == CUDA_SUCCESS) return r;
     for (size_t b = 0; b < o; b += g)
-        if (REAL(r_map, "cuMemMap")(m->va + b, g, 0, dead_h[dev], 0) != CUDA_SUCCESS ||
+        if (REAL(r_map, "cuMemMap")(m->va + b, g, 0, dead_h[m->dead_dev], 0) != CUDA_SUCCESS ||
             REAL(r_set_access, "cuMemSetAccess")(m->va + b, g, m->acc, m->nacc) != CUDA_SUCCESS) {
             logf_("stale CUDA IPC mapping %#llx+%zu: granule %#llx neither unmaps nor maps back", (unsigned long long)m->va,
                   m->size, (unsigned long long)(m->va + b));
+            /* [b, o) is unmapped now (a granule whose access failed is unmapped first). */
+            if (b < o) REAL(r_unmap, "cuMemUnmap")(m->va + b, g);
+            if (!(m->gone = calloc(ng, 1))) { logf_("out of memory"); abort(); }  /* as PUSH */
+            for (size_t k = b / g; k < o / g; k++) m->gone[k] = 1;
             m->down = 1;
-            m->dead = 0;
             break;
         }
     return r;
@@ -1370,6 +1387,11 @@ static CUresult dead_unmap(struct map *m)
 static CUresult dead_map(struct map *m, char *reply, size_t n)
 {
     int dev = m->nacc > 0 && m->acc[0].location.type == CU_MEM_LOCATION_TYPE_DEVICE ? m->acc[0].location.id : -1;
+    if (m->gone) {
+        snprintf(reply, n, "err remap stale CUDA IPC mapping %#llx+%zu: a granule of it could neither be unmapped "
+                 "nor mapped back", (unsigned long long)m->va, m->size);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     if (dev < 0 || dev >= MAX_DEV) {
         snprintf(reply, n, "err remap stale CUDA IPC mapping %#llx+%zu: no device to map the dead allocation on",
                  (unsigned long long)m->va, m->size);
@@ -1415,6 +1437,7 @@ static CUresult dead_map(struct map *m, char *reply, size_t n)
     }
     m->down = 0;
     m->dead = g;
+    m->dead_dev = dev;
     return CUDA_SUCCESS;
 fail:
     snprintf(reply, n, "err remap stale CUDA IPC mapping %#llx+%zu: %s: %s", (unsigned long long)m->va, m->size,
@@ -2522,9 +2545,10 @@ static void do_load(char *reply, size_t n, const char *cache_dir)
      * still told by its start time). Unknown counts as a restore. */
     char st;
     unsigned long long now = 0;
-    if (!self_start || proc_start(getpid(), &st, &now) != 0 || now != self_start)
+    unsigned long long was = __atomic_load_n(&self_start, __ATOMIC_SEQ_CST);
+    if (!was || proc_start(getpid(), &st, &now) != 0 || now != was)
         for (int i = 0; i < n_xpeers; i++) xpeers[i].start = 0;
-    if (now) self_start = now;
+    if (now) __atomic_store_n(&self_start, now, __ATOMIC_SEQ_CST);
     __atomic_store_n(&routes_restored, 1, __ATOMIC_SEQ_CST);  /* see kernel_routes */
     snprintf(cache, sizeof(cache), "%s", cache_dir ? cache_dir : "");
     imex_resubscribe();  /* before any fabric use (see "IMEX channel") */
@@ -3853,13 +3877,15 @@ static void start_ctl(void)
         if (listen_fd >= 0) close(listen_fd);  /* inherited across fork */
         listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
         pthread_t t;
+        char st;
+        unsigned long long me = 0;
+        if (proc_start(getpid(), &st, &me) != 0) me = 0;
+        __atomic_store_n(&self_start, me, __ATOMIC_SEQ_CST);  /* before the control thread can serve a "load" */
         if (listen_fd >= 0 && bind(listen_fd, (struct sockaddr *)&a, len) == 0 &&
             listen(listen_fd, 16) == 0 && pthread_create(&t, NULL, ctl_main, NULL) == 0) {
             pthread_detach(t);
             if (!ctl_pid) install_fault_handler();
             ctl_pid = getpid();
-            char st;
-            if (proc_start(ctl_pid, &st, &self_start) != 0) self_start = 0;  /* see do_load */
         } else {
             logf_("control socket: %s", strerror(errno));
         }
@@ -5390,7 +5416,8 @@ static CUresult mem_free(CUdeviceptr va)
         pthread_mutex_unlock(&mu);
     }
     if (lost) logf_("cuMemFree %#llx: more than 8 export ids; the rest are not recorded as freed", (unsigned long long)v.va);
-    return CU(cuMemAddressFree, v.va, v.size);
+    CUresult rf = CU(cuMemAddressFree, v.va, v.size);
+    return rr != CUDA_SUCCESS ? rr : rf;  /* the first that failed */
 }
 
 static CUresult w_ipc_get(CUipcMemHandle *out, CUdeviceptr p)

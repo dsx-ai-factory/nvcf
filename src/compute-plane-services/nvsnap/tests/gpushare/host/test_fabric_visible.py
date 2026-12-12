@@ -236,9 +236,14 @@ CUresult cuMemGetAllocationGranularity(size_t *g, const CUmemAllocationProp *p, 
     *g = getenv("STUB_GRAN") ? strtoull(getenv("STUB_GRAN"), NULL, 0) : (2u << 20);
     return 0;
 }
+/* STUB_MAP_FAIL_VA, STUB_MAP_FAIL_NTH: the nth map at that address
+ * (hex) fails. */
+static int stub_maps_there;
 CUresult cuMemMap(CUdeviceptr va, size_t s, size_t o, CUmemGenericAllocationHandle h, unsigned long long f)
 {
     (void)s; (void)o; (void)f;
+    const char *fv = getenv("STUB_MAP_FAIL_VA"), *fn = getenv("STUB_MAP_FAIL_NTH");
+    if (fv && fn && strtoull(fv, NULL, 16) == va && ++stub_maps_there == atoi(fn)) return CUDA_ERROR_OUT_OF_MEMORY;
     if (stub_nmlog < 1024) stub_mlog_va[stub_nmlog] = va, stub_mlog_s[stub_nmlog] = s, stub_mlog_h[stub_nmlog++] = h;
     if (h >= 200 && h <= 200 + NH && stub_nimp < 64) stub_imp_va[stub_nimp] = va, stub_imp_k[stub_nimp++] = h - 200;
     if (h >= 1 && h <= NH && !stub_va[h]) stub_va[h] = va;
@@ -1281,18 +1286,38 @@ int main(int argc, char **argv)
                     /* A second checkpoint: "release" unmaps the dead
                      * allocation and releases it (ours, not the app's);
                      * "remap" creates it again. */
-                    int rel0 = stub_releases, c1 = stub_creates, left = 0;
+                    int rel0 = stub_releases, c1 = stub_creates, left = 0, deadleft = 0, reads = 0;
+                    if (getenv("IPC_ACC_SWAP")) {  /* the app's access change moved another device to acc[0] */
+                        pthread_mutex_lock(&mu);
+                        maps[0].acc[0].location.id = 1;
+                        pthread_mutex_unlock(&mu);
+                    }
                     do_release(rep, sizeof(rep), NULL);
-                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
-                    snprintf(t, sizeof(t), " release2_ok=%d left_after_release2=%d released2=%d", !strncmp(rep, "ok", 2),
-                             left, stub_releases - rel0);
+                    for (size_t o = 0; o < SZ; o += g) {
+                        left += stub_h_at(0x50000000 + o, g) != 0;
+                        deadleft += stub_h_at(0x50000000 + o, g) == dh;
+                    }
+                    snprintf(t, sizeof(t), " release2_ok=%d left_after_release2=%d dead_after_release2=%d released2=%d",
+                             !strncmp(rep, "ok", 2), left, deadleft, stub_releases - rel0);
                     strcat(out, t);
                     do_remap(rep, sizeof(rep), NULL);
                     left = 0;
-                    for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
-                    snprintf(t, sizeof(t), " remap2_ok=%d mapped_after_remap2=%d created2=%d", !strncmp(rep, "ok", 2),
-                             left, stub_creates - c1);
+                    for (size_t o = 0; o < SZ; o += g) {
+                        left += stub_h_at(0x50000000 + o, g) != 0;
+                        reads += stub_read(0x50000000 + o, g) == 0x3c;
+                    }
+                    snprintf(t, sizeof(t), " remap2_ok=%d mapped_after_remap2=%d reads_after_remap2=%d created2=%d",
+                             !strncmp(rep, "ok", 2), left, reads, stub_creates - c1);
                     strcat(out, t);
+                    if (getenv("IPC_CLOSE_AFTER")) {  /* "resume" (or a rollback), then the app closes it */
+                        gate_open();
+                        CUresult cr = w_ipc_close(0x50000000);
+                        left = 0;
+                        for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
+                        snprintf(t, sizeof(t), " close2=%d left_after_close2=%d maps_after_close2=%d", (int)cr, left,
+                                 n_maps);
+                        strcat(out, t);
+                    }
                 }
                 if (!strcmp(maps_kind, "two") && !strncmp(rep, "ok", 2)) {
                     gate_open();  /* "resume": the app's close waits in the memory gate until then */
@@ -1315,12 +1340,12 @@ int main(int argc, char **argv)
         close(up[1]); close(down[0]);
         char b = 0, iq[1024] = "";
         if (read(up[0], &b, 1) != 1) return 4;
-        if (!strcmp(how, "free") && w_free(0x10000000)) return 3;
+        int free_r = !strcmp(how, "free") ? (int)w_free(0x10000000) : 0;  /* a failed free returns its error */
         if (!strcmp(how, "unmap") && (w_unmap(0x10000000, SZ) || w_release(h))) return 3;
         char rep[512];
         do_quiesce(rep, sizeof(rep));
         for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
-        printf("resolved=%c exporter_quiesce=%s\n", b, rep[0] ? rep : "ok");
+        printf("resolved=%c exporter_quiesce=%s free_r=%d\n", b, rep[0] ? rep : "ok", free_r);
         gate_open();  /* the peer's refetch of a live one needs this process's control thread, not its gates */
         if (write(down[1], "x", 1) != 1 || read(up[0], iq, sizeof(iq)) != sizeof(iq)) return 5;
         printf("%s\n", iq);
@@ -1999,6 +2024,7 @@ class FabricVisible(unittest.TestCase):
         # importer's remap maps the dead allocation over every granule,
         # and the range reads it.
         out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10))
+        self.assertEqual(out["free_r"], "0", out)
         self.assertTrue(out["exporter_quiesce"].startswith("ok"), out)
         self.assertTrue(out["importer_quiesce"].startswith("ok"), out)
         self.assertEqual(out["release_ok"], "1", out)
@@ -2041,6 +2067,7 @@ class FabricVisible(unittest.TestCase):
         # (and the memory) survive the cuMemFree: no "err freed ipc", and
         # both sides refuse as before.
         out = self.ipc_dead("free", "ipc", STUB_UNMAP_FAIL_ONCE="0x10000000")
+        self.assertNotEqual(out["free_r"], "0", out)  # cuMemFree reports the failure (CodeRabbit)
         self.assertTrue(out["exporter_quiesce"].startswith("err_"), out)
         self.assertIn("err_gone", out["importer_quiesce"], out)
         self.assertNotIn("remap", out)
@@ -2054,6 +2081,26 @@ class FabricVisible(unittest.TestCase):
         self.assertTrue(out["remap"].startswith("ok"), out)
         self.assertEqual((out["release2_ok"], out["left_after_release2"], out["released2"]), ("0", "4", "0"), out)
         self.assertEqual((out["remap2_ok"], out["mapped_after_remap2"], out["created2"]), ("1", "4", "0"), out)
+        # CodeRabbit: mapped back with its access, read through each granule.
+        self.assertEqual(out["reads_after_remap2"], "4", out)
+
+    def test_failed_unmap_maps_back_with_the_device_that_backs_it(self):
+        # CodeRabbit: the app's access change moved another device to
+        # acc[0] since the remap; the map-back uses the dead allocation
+        # of the device it was mapped from.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_UNMAP_FAIL_ONCE="0x50080000",
+                            STUB_NDEV="2", IPC_ACC_SWAP="1")
+        self.assertEqual((out["release2_ok"], out["dead_after_release2"]), ("0", "4"), out)
+
+    def test_broken_stale_range_refuses_remap_and_closes_what_is_left(self):
+        # CodeRabbit: a granule neither unmaps (the third) nor maps back
+        # (the first). The range is broken: remap refuses it (cold
+        # start), and the app's close unmaps only the granules left.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_UNMAP_FAIL_ONCE="0x50100000",
+                            STUB_MAP_FAIL_VA="0x50000000", STUB_MAP_FAIL_NTH="2", IPC_CLOSE_AFTER="1")
+        self.assertEqual((out["release2_ok"], out["left_after_release2"]), ("0", "2"), out)
+        self.assertTrue(out["remap2_ok"] == "0", out)
+        self.assertEqual((out["close2"], out["left_after_close2"], out["maps_after_close2"]), ("0", "0", "0"), out)
 
     def test_closing_a_stale_range_unmaps_only_it(self):
         out = self.ipc_dead("free", "two", STUB_GRAN=str(512 << 10))

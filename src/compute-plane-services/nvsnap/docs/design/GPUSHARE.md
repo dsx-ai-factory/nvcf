@@ -809,8 +809,12 @@ rollback.
     or exit. Both unmap a range granule by granule, all or nothing: a
     granule that will not unmap maps back those already unmapped, and the
     `release` (or close) fails with the range whole; one that cannot be
-    mapped back leaves the range down, and its `remap` fails (cold
-    start). Known limit: an importer believes a `maps <pid> <id> ipc`
+    mapped back leaves the range broken: it records which granules are
+    gone, its `remap` refuses it (cold start), and the app's close
+    unmaps only the granules left. Map-back uses the dead allocation of
+    the device the range was mapped from, whatever access the app
+    changed since. A `cuMemFree` whose unmap or release fails returns
+    that error. Known limit: an importer believes a `maps <pid> <id> ipc`
     request from any process its control socket accepts (root or the
     same uid), as it believes every other control request; such a
     process could name another pid and make it map the dead allocation
