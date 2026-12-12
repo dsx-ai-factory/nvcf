@@ -765,8 +765,10 @@ rollback.
   never the folded one), to be asked as below; a folded process none of whose ids died or changed is not
   asked, as a record of a live id is not. A folded process is cleared
   unasked as a record is: gone, exited, or its pid another process's now
-  (start time known and different; `load` makes every recorded start
-  time unknown, folded ones too). Nothing is dropped
+  (start time known and different; a `load` after a restore, when this
+  process's own start time changed or cannot be read, makes every
+  recorded start time unknown, folded ones too; an in-place rollback
+  keeps them). Nothing is dropped
   and no refusal is latched: a long-lived importer that opens and closes
   many exports is asked once. A process that does not answer, or answers
   anything but `ids` and ids, refuses as `busy`, and so does a quiesce
