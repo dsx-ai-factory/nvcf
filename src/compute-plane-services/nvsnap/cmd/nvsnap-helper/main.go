@@ -459,17 +459,41 @@ func makeSeedStaging(dst string) (string, error) {
 // removed only once its promotion is undone; if any cannot be, nothing
 // is removed and the error is returned.
 func removeSeedStaging(dst string) error {
-	old, _ := filepath.Glob(filepath.Join(dst, seedStagingPrefix+"*"))
+	ents, err := os.ReadDir(dst)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot list %s for an unfinished promotion: %w", dst, err)
+	}
 	var ours []string
-	for _, p := range old {
-		if fi, err := os.Lstat(p); err != nil || !fi.IsDir() {
+	for _, e := range ents {
+		if !strings.HasPrefix(e.Name(), seedStagingPrefix) {
 			continue
 		}
+		p := filepath.Join(dst, e.Name())
+		if fi, err := os.Lstat(p); err != nil {
+			return fmt.Errorf("cannot inspect %s: %w", p, err)
+		} else if !fi.IsDir() {
+			continue
+		}
+		// Missing or another's: not ours. Anything else that keeps the
+		// owner file from being read stops the cleanup: a journal may
+		// be behind it.
 		owner := filepath.Join(p, seedStagingOwner)
-		if fi, err := os.Lstat(owner); err != nil || !fi.Mode().IsRegular() {
+		fi, err := os.Lstat(owner)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("cannot inspect %s: %w", owner, err)
+		} else if !fi.Mode().IsRegular() {
 			continue
 		}
-		if b, err := os.ReadFile(owner); err != nil || string(b) != seedStagingToken {
+		b, err := os.ReadFile(owner)
+		if err != nil {
+			return fmt.Errorf("cannot read %s: %w", owner, err)
+		}
+		if string(b) != seedStagingToken {
 			continue
 		}
 		ours = append(ours, p)
@@ -483,6 +507,9 @@ func removeSeedStaging(dst string) error {
 		j, err := readSeedJournal(p)
 		if err == nil {
 			err = j.undo(dst)
+		}
+		if err == nil {
+			err = syncFS(dst) // the undo is durable before its journal goes
 		}
 		if err == nil {
 			err = removeSeedJournal(p)
@@ -554,6 +581,12 @@ func seedStaged(before seedSource, from, to, marker, manifest string, exact bool
 			fmt.Fprintf(os.Stderr, "nvsnap: seed: undoing a partial move: %v; it is kept, with its journal, in %s\n", uerr, aside)
 			return "cannot move the copy into place: " + err.Error()
 		}
+		// The undo is durable before the journal that could redo it
+		// goes.
+		if serr := syncFS(to); serr != nil {
+			fmt.Fprintf(os.Stderr, "nvsnap: seed: %v; %s is kept with its journal\n", serr, aside)
+			return "cannot move the copy into place: " + err.Error()
+		}
 		if rerr := removeSeedJournal(aside); rerr != nil {
 			fmt.Fprintf(os.Stderr, "nvsnap: seed: %v; %s is kept\n", rerr, aside)
 			return "cannot move the copy into place: " + err.Error()
@@ -562,11 +595,13 @@ func seedStaged(before seedSource, from, to, marker, manifest string, exact bool
 		return "cannot move the copy into place: " + err.Error()
 	}
 	// Whole: the steps are made durable before the journal that could
-	// undo them goes.
-	syncFS(to)
+	// undo them goes. Until it is gone the promotion is not reported:
+	// the next seed undoes it.
+	if err := syncFS(to); err != nil {
+		return "the moved copy is not durable (" + err.Error() + "); the next seed undoes it from the journal"
+	}
 	if err := removeSeedJournal(aside); err != nil {
-		fmt.Fprintf(os.Stderr, "nvsnap: seed: %v; %s is kept\n", err, aside)
-		return ""
+		return "the journal cannot be removed (" + err.Error() + "); the next seed undoes the move"
 	}
 	done()
 	return ""
@@ -650,40 +685,78 @@ func (j *seedJournal) meta(root, dir, src string) error {
 	return nil
 }
 
-// run makes the steps in order.
+// run makes the steps in order, every path resolved under root (os.Root:
+// no link the destination holds leads out of it).
 func (j *seedJournal) run(root string, exact bool) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
 	for _, s := range j.Steps {
-		to := filepath.Join(root, s.To)
 		if s.Meta != nil {
-			info, err := os.Lstat(filepath.Join(root, s.Src))
+			info, err := r.Lstat(s.Src)
 			if err != nil {
 				return err
 			}
-			if err := keepOwnerMode(to, info, exact); err != nil && exact {
-				return err
+			st, ok := info.Sys().(*syscall.Stat_t)
+			if !ok {
+				continue
+			}
+			if os.Geteuid() == 0 {
+				if err := r.Lchown(s.To, int(st.Uid), int(st.Gid)); err != nil && exact {
+					return err
+				}
+			}
+			if exact {
+				// After the chown, which clears setuid and setgid.
+				if err := r.Chmod(s.To, fs.FileMode(st.Mode&0o777)|unixModeBits(st.Mode)); err != nil {
+					return err
+				}
 			}
 			continue
 		}
-		from := filepath.Join(root, s.From)
-		if err := beforeSeedRename(from, to); err != nil {
+		if err := beforeSeedRename(filepath.Join(root, s.From), filepath.Join(root, s.To)); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+		if err := r.MkdirAll(filepath.Dir(s.To), 0o700); err != nil {
 			return err
 		}
-		if err := os.Rename(from, to); err != nil {
+		if err := r.Rename(s.From, s.To); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// undo puts back, last first, whichever steps were made. Undone last
-// first, a rename's From is free again exactly when the rename was made
-// (a later step that took its place is undone before it): one whose
-// From is there was not made; one whose From is gone is moved back from
-// To. Run again after a crash, it does nothing more.
+// unixModeBits maps setuid, setgid and sticky of a stat mode to
+// fs.FileMode.
+func unixModeBits(m uint32) fs.FileMode {
+	var out fs.FileMode
+	if m&syscall.S_ISUID != 0 {
+		out |= fs.ModeSetuid
+	}
+	if m&syscall.S_ISGID != 0 {
+		out |= fs.ModeSetgid
+	}
+	if m&syscall.S_ISVTX != 0 {
+		out |= fs.ModeSticky
+	}
+	return out
+}
+
+// undo puts back, last first, whichever steps were made, every path
+// resolved under root. Undone last first, a rename's From is free again
+// exactly when the rename was made (a later step that took its place is
+// undone before it): one whose From is there was not made; one whose
+// From is gone is moved back from To. Run again after a crash, it does
+// nothing more.
 func (j *seedJournal) undo(root string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
 	var first error
 	keep := func(err error) {
 		if err != nil && first == nil {
@@ -692,39 +765,38 @@ func (j *seedJournal) undo(root string) error {
 	}
 	for i := len(j.Steps) - 1; i >= 0; i-- {
 		s := j.Steps[i]
-		to := filepath.Join(root, s.To)
 		if s.Meta != nil {
-			keep(restoreOwnerMode(to, *s.Meta))
+			keep(restoreOwnerMode(r, s.To, *s.Meta))
 			continue
 		}
-		from := filepath.Join(root, s.From)
-		if _, err := os.Lstat(from); err == nil {
+		if _, err := r.Lstat(s.From); err == nil {
 			continue // not made
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			keep(err)
 			continue
 		}
-		if err := beforeSeedUndo(to, from); err != nil {
+		if err := beforeSeedUndo(filepath.Join(root, s.To), filepath.Join(root, s.From)); err != nil {
 			keep(err)
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(from), 0o700); err != nil {
+		if err := r.MkdirAll(filepath.Dir(s.From), 0o700); err != nil {
 			keep(err)
 			continue
 		}
-		keep(os.Rename(to, from)) // To gone too: lost, and reported
+		keep(r.Rename(s.To, s.From)) // To gone too: lost, and reported
 	}
 	return first
 }
 
-// restoreOwnerMode gives p back the owner and mode m recorded.
-func restoreOwnerMode(p string, m seedMeta) error {
+// restoreOwnerMode gives name, under r, back the owner and mode m
+// recorded.
+func restoreOwnerMode(r *os.Root, name string, m seedMeta) error {
 	if os.Geteuid() == 0 {
-		if err := os.Lchown(p, m.UID, m.GID); err != nil {
+		if err := r.Lchown(name, m.UID, m.GID); err != nil {
 			return err
 		}
 	}
-	return syscall.Chmod(p, m.Mode)
+	return r.Chmod(name, fs.FileMode(m.Mode&0o777)|unixModeBits(m.Mode))
 }
 
 // writeSeedJournal writes j into dir, synced, with dir and its parent
@@ -734,7 +806,10 @@ func writeSeedJournal(dir string, j seedJournal) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, seedJournalFile), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	// Written whole under another name and renamed: a journal is there
+	// complete or not at all.
+	tmp := filepath.Join(dir, seedJournalFile+".tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -747,6 +822,9 @@ func writeSeedJournal(dir string, j seedJournal) error {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, seedJournalFile)); err != nil {
 		return err
 	}
 	if err := syncDir(dir); err != nil {
@@ -808,13 +886,13 @@ func syncDir(dir string) error {
 
 // syncFS syncs the filesystem dir is on (syncfs(2)): the renames of a
 // promotion, in whichever directories they were made.
-func syncFS(dir string) {
+func syncFS(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
-		return
+		return err
 	}
 	defer func() { _ = d.Close() }()
-	_ = unix.Syncfs(int(d.Fd()))
+	return unix.Syncfs(int(d.Fd()))
 }
 
 // beforeSeedUndo runs before each rename an undo makes; tests set it to
