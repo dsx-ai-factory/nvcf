@@ -297,6 +297,9 @@ struct Args {
     /// gRPC endpoint for worker authentication (e.g. http://llm-gateway:50051)
     #[arg(long, value_name = "URL")]
     worker_auth_endpoint: Option<String>,
+    /// Permit explicit plaintext HTTP worker-auth endpoints for development only.
+    #[arg(long, default_value_t = false, env = "STARGATE_ALLOW_INSECURE_WORKER_AUTH")]
+    allow_insecure_worker_auth: bool,
     /// JSON secrets file path for worker-auth bearer tokens.
     #[arg(long, env = "SECRETS_PATH", value_name = "PATH")]
     secrets_path: Option<String>,
@@ -782,7 +785,7 @@ mod tests {
         oauth2_provider_host: Option<&str>,
     ) -> WorkerAuthStartup {
         worker_auth_startup_from_args(
-            Some("http://auth.example.test".to_owned()),
+            Some("https://auth.example.test".to_owned()),
             Some("/var/run/secrets/auth.json".to_owned()),
             secrets_json_path.map(str::to_owned),
             oauth2_provider_host.map(str::to_owned),
@@ -1202,7 +1205,7 @@ mod tests {
     #[test]
     fn worker_auth_json_token_provider_uses_configured_key_path() {
         let (endpoint, token_provider) = worker_auth_startup(Some("nested.authToken"), None);
-        assert_eq!(endpoint, "http://auth.example.test");
+        assert_eq!(endpoint, "https://auth.example.test");
         let Some(stargate_auth::AuthTokenProvider::JsonFile { path, key }) = token_provider else {
             panic!("secrets path should create a JSON-file token provider");
         };
@@ -1231,17 +1234,18 @@ mod tests {
     #[test]
     fn worker_auth_errors_when_oauth_host_set_without_secrets() {
         let result = worker_auth_startup_from_args(
-            Some("http://auth.example.test".to_string()),
+            Some("https://auth.example.test".to_string()),
             None,
             None,
             Some("https://oauth.example.test".to_string()),
+            false,
         );
         assert!(result.is_err());
     }
 
     #[test]
     fn worker_auth_absent_without_endpoint() {
-        let startup = worker_auth_startup_from_args(None, None, None, None)
+        let startup = worker_auth_startup_from_args(None, None, None, None, false)
             .expect("worker auth args should be valid");
         assert!(startup.is_none());
     }
