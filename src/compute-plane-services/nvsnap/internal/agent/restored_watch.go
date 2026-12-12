@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -196,7 +197,18 @@ func (c *criuAutoRestorer) failRestored(ctx context.Context, pod *corev1.Pod, re
 		return
 	}
 	if ref.group != "" {
-		c.endGroup(ctx, pod, ref.group, true, true, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
+		// Only the pods of the restore that made this one, from its own
+		// watch entry (ref.instance): never a pod a later restore of the
+		// instance chose. An entry that names none (written before entries
+		// named their instance) ends the instance as listed.
+		var owned map[types.UID]bool
+		if uids := restoredPodUIDs(ref.instance); len(uids) > 0 {
+			owned = map[types.UID]bool{pod.UID: true}
+			for _, u := range uids {
+				owned[u] = true
+			}
+		}
+		c.endGroup(ctx, pod, ref.group, true, true, owned, cause, c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": ref.group}))
 		return
 	}
 	id := ref.checkpoint

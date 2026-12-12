@@ -87,6 +87,9 @@ type criuAutoRestorer struct {
 	// agentWaitSince: leader pod UID -> when its capture first found a
 	// node of the instance whose agent is not running yet.
 	agentWaitSince sync.Map
+	// attemptsFullSince: leader pod UID -> when its group restore first
+	// found the record's attempts full (errAttemptsFull).
+	attemptsFullSince sync.Map
 	// bundleMissSince: placeholder pod UID/version -> when a fetch first
 	// found that version on no peer, unbroken since; bundleFailingSince:
 	// -> when its fetch first failed, for any reason (bundle_versions.go).
