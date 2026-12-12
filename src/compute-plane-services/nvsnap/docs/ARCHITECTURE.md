@@ -403,14 +403,15 @@ is a group record: a ConfigMap naming every member's checkpoint
    a model card file URL) any host other than the pod's own address or
    name is refused, whatever its spelling (`judgeHosts`). A record captured
    before the pod's names were kept does not move or judge names, and is
-   refused when a pod DNS name of the pod names another namespace than the
-   placeholder's. A loopback address (`127.0.0.0/8`, `::1`) passes as it
+   refused when a pod DNS name of the pod, or a headless service's name of
+   its address (`10-0-0-5.<service>.<namespace>.svc…`), names another
+   namespace than the placeholder's. The pod's hostname alone as a whole
+   value (a model name may equal it) is a word: it neither moves nor is
+   refused. A loopback address (`127.0.0.0/8`, `::1`) passes as it
    is. A registration that would still name a captured address, any other
    address, or another host where a peer connects is not written, and the
    instance starts again (`movePod`, `moveHost`, `judgeHosts`).
-   A capture
-   refuses a registration that names an address other than its pod's, or
-   serves at a host other than its pod's address. Text that
+   Text that
    reads as an address, such as a four-part version (`1.2.3.4`), refuses
    the capture too: the pod starts cold. Every registration is written only once the restore succeeded
    (its instance IDs are claimed, and its name checked, before): a

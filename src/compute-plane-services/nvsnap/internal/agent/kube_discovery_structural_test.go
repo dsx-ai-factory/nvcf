@@ -239,3 +239,58 @@ func TestJudgeHostsByPosition(t *testing.T) {
 		}
 	}
 }
+
+// A record captured before the pod's names were kept may name the pod by
+// a headless service's address name, <address>.<service>.<namespace>.svc.
+// Restored into another namespace, its address label would move and its
+// namespace stay: the name would resolve in the source namespace. It is
+// refused; into the same namespace it moves.
+func TestLegacyServiceAddressNameKeepsItsNamespace(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{"bootstrap_host": "10-0-0-5.grp.a.svc.cluster.local"})
+	old := podIdentity{IPs: []string{"10.0.0.5"}}
+	if _, err := movePod(raw, old, podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "w-9", Namespace: "b"}); err == nil {
+		t.Error("restored into namespace b with a service name of namespace a")
+	}
+	got, err := movePod(raw, old, podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "w-9", Namespace: "a"})
+	if err != nil {
+		t.Fatalf("same namespace: %v", err)
+	}
+	if s := got["bootstrap_host"]; s != "10-0-1-5.grp.a.svc.cluster.local" {
+		t.Errorf("moved to %q", s)
+	}
+}
+
+// A dotted hostname (a pod name used as its hostname) that a model card's
+// display name equals is a name, not a host: it stays. Where a peer
+// connects it moves.
+func TestDottedHostnameAsAModelName(t *testing.T) {
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "qwen.v1", Namespace: "a"}
+	to := podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "qwen.v2", Namespace: "a"}
+	raw, _ := json.Marshal(map[string]any{"display_name": "qwen.v1", "transport": map[string]any{"tcp": "tcp://qwen.v1:5600"}})
+	if other := foreignHost(raw, old); other != "" {
+		t.Fatalf("capture refused %q", other)
+	}
+	got, err := movePod(raw, old, to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := got["display_name"]; s != "qwen.v1" {
+		t.Errorf("display_name moved to %q", s)
+	}
+	if s := got["transport"].(map[string]any)["tcp"]; s != "tcp://qwen.v2:5600" {
+		t.Errorf("transport moved to %q", s)
+	}
+}
+
+// An IPv6 address that starts with "::" is still an address in text (a
+// path), and is judged: the captured one is never left in a path the
+// restore does not move.
+func TestCompressedIPv6InAPath(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{"path": "http://10.0.0.5:9/::abcd:1234/tokenizer.json"})
+	if other := foreignAddress(raw, []string{"10.0.0.5", "::abcd:1234"}); other == "" {
+		t.Error("captured with an address in a path")
+	}
+	if other := foreignAddress([]byte(`{"k":"see ::1 and std::cout"}`), []string{"10.0.0.5"}); other != "" {
+		t.Errorf("loopback or a word refused as %q", other)
+	}
+}

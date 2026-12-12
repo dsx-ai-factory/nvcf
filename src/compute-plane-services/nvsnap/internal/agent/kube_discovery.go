@@ -456,7 +456,7 @@ func movePod(spec json.RawMessage, oldID, newID podIdentity) (map[string]any, er
 	}
 	walkStrings(v, false, "", func(s string, transport, _ bool) string {
 		hp := hostPosition(s, transport)
-		if !hp.ok || hp.ambiguous {
+		if !hp.ok || hp.ambiguous || hp.word && oldID.bareHostname(s[hp.host.start:hp.host.end]) {
 			return s // no host to move; judgeHosts refuses what it must
 		}
 		to, ok := moveHost(s[hp.host.start:hp.host.end], hp.host, oldID, newID)
@@ -539,6 +539,11 @@ type hostPos struct {
 	// ok: the string has a host, host.
 	ok   bool
 	host endpoint
+	// word: the host is a whole value with no port, path or scheme (a
+	// DNS name of more than one label). The pod's hostname alone there is
+	// a word a model name may equal, not a host: it neither moves nor is
+	// refused.
+	word bool
 	// ambiguous: a URL whose host the two parsers (endpointHost,
 	// net/url) do not agree on, or that net/url rejects. Nothing in it
 	// moves; it is judged as free text, and refused where a peer
@@ -603,7 +608,7 @@ func hostPosition(s string, transport bool) hostPos {
 	}
 	if !path && strings.Contains(s, ".") && dnsName(s) {
 		if _, err := netip.ParseAddr(s); err != nil {
-			return hostPos{ok: true, host: endpoint{start: 0, end: len(strings.TrimSuffix(s, ".")), kind: hostName}}
+			return hostPos{ok: true, word: true, host: endpoint{start: 0, end: len(strings.TrimSuffix(s, ".")), kind: hostName}}
 		}
 	}
 	return whole
@@ -698,18 +703,25 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 			}
 		}
 		if hp.ok && !hp.ambiguous {
-			other = judgeHost(s, hp.host, transport || path, ownIPs, own, place)
+			other = judgeHost(s, hp, transport || path, ownIPs, own, place)
 		}
 		return s
 	})
 	return other
 }
 
-// judgeHost is judgeHosts for h, the host s names; peer: a peer connects
-// to it.
-func judgeHost(s string, h endpoint, peer bool, ownIPs []netip.Addr, own, place podIdentity) string {
+// judgeHost is judgeHosts for hp's host in s; peer: a peer connects to
+// it.
+func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place podIdentity) string {
+	h := hp.host
 	host := s[h.start:h.end]
+	if h.kind == hostName && hp.word && place.bareHostname(host) {
+		return "" // the pod's hostname alone, as a whole value: a word
+	}
 	if h.kind == hostName {
+		if own.otherNamespaceServiceName(host) {
+			return host
+		}
 		// An address a name spells is judged as the address, and passes
 		// only as the first label (10-0-0-5.<service>.<namespace>.svc...),
 		// which a restore moves; anywhere else (10.0.0.5.nip.io,
@@ -760,7 +772,7 @@ func judgeText(s string, ownIPs []netip.Addr, own, place podIdentity) string {
 	}
 	for _, t := range nameTokens(s) {
 		n := s[t[0]:t[1]]
-		if (place.placeName(n) && !place.bareHostname(n)) || own.otherNamespacePodName(n) {
+		if (place.placeName(n) && !place.bareHostname(n)) || own.otherNamespacePodName(n) || own.otherNamespaceServiceName(n) {
 			return n
 		}
 	}
@@ -880,6 +892,23 @@ func (id podIdentity) bareHostname(name string) bool {
 	return id.Hostname != "" && strings.EqualFold(strings.TrimSuffix(name, "."), id.Hostname)
 }
 
+// otherNamespaceServiceName reports whether name is a headless service's
+// name of one of the pod's addresses (<address with dashes>.<service>.
+// <namespace>.svc...) in another namespace than the pod's: a record
+// without the pod's names moves its address label and keeps its
+// namespace, which resolves in the source namespace.
+func (id podIdentity) otherNamespaceServiceName(name string) bool {
+	l := strings.Split(strings.TrimSuffix(name, "."), ".")
+	if id.Namespace == "" || len(l) < 4 || !strings.EqualFold(l[3], "svc") {
+		return false
+	}
+	d := dashedTokens(l[0] + ".")
+	if len(d) != 1 || d[0].start != 0 || d[0].end != len(l[0]) || !slices.Contains(parseAddrs(id.IPs), d[0].addr) {
+		return false
+	}
+	return !strings.EqualFold(l[2], id.Namespace)
+}
+
 // moveName returns n, one of from's own names (ownName), as to's matching
 // name: the hostname, its subdomain and namespace, or the pod DNS name's
 // address and namespace. ok is false when n is none of from's names, or
@@ -970,9 +999,10 @@ func nameChar(c byte) bool {
 // its colon-separated pieces that are, longest first (10.0.0.1:80,
 // host:10.0.0.1, 10.0.0.1:10.0.0.2, an unbracketed fd00::5:44325 whose
 // last group cannot be an address's). A run that follows a word keeps
-// only the pieces after a colon (host:10.0.0.1). An IPv6 address does not
-// start with a colon unless it is IPv4-mapped (::ffff:10.0.0.1), so text
-// such as ::1 is no address; the unspecified address is none.
+// only the pieces after a colon (host:10.0.0.1). A piece starting with a
+// colon is an address only when IPv4-mapped (::ffff:10.0.0.1), or when it
+// is the whole run from a word boundary and starts with "::" (::abcd:1234
+// in a path); the unspecified address is none.
 func addressTokens(s string) []endpoint {
 	var out []endpoint
 	for i := 0; i < len(s); {
@@ -1016,7 +1046,7 @@ func addressTokens(s string) []endpoint {
 				if r-l > maxAddrText {
 					break // no longer piece is an address: the scan stays linear
 				}
-				if h, good := tokenAddr(l, s[l:r]); good && (!ok || r > best.end) {
+				if h, good := tokenAddr(l, s[l:r], l == start && !afterWord); good && (!ok || r > best.end) {
 					best, ok = h, true
 				}
 			}
@@ -1128,12 +1158,15 @@ const maxAddrText = len("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255")
 
 // tokenAddr is the address t, at offset start, when addressTokens counts
 // it as one.
-func tokenAddr(start int, t string) (endpoint, bool) {
+func tokenAddr(start int, t string, boundary bool) (endpoint, bool) {
 	h, ok := addrAt(start, t)
 	if !ok || h.addr.IsUnspecified() {
 		return endpoint{}, false
 	}
-	if strings.Contains(t, ":") && !h.mapped && (t[0] == ':' || (t[len(t)-1] == ':' && !strings.HasSuffix(t, "::"))) {
+	// An address starting with "::" counts where the run starts at a word
+	// boundary (/::abcd:1234/): the whole address, not a piece of it.
+	lead := t[0] == ':' && !(boundary && strings.HasPrefix(t, "::"))
+	if strings.Contains(t, ":") && !h.mapped && (lead || (t[len(t)-1] == ':' && !strings.HasSuffix(t, "::"))) {
 		return endpoint{}, false
 	}
 	return h, true
