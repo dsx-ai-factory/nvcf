@@ -800,7 +800,7 @@ rollback.
   `release` leaves them held), synchronous `cuMemAlloc` and
   `cuMemCreate`, and `cuMemMap`, `cuMemUnmap`,
   `cuMemRetainAllocationHandle`, `cuMemRelease` and
-  `cuMemExportToShareableHandle` (each
+  `cuMemExportToShareableHandle`, and multicast joins, binds and unbinds (each
   can change which allocations `release` may drop) are held too, so the
   memory plan stays true while the nodes vote. The shim's control thread
   is never held. Not held: copies to or from CUDA arrays, `cuMemPrefetchBatchAsync`,
@@ -809,6 +809,9 @@ rollback.
   the preload (a `dlopen` of `libcuda` with `RTLD_DEEPBIND`, or a driver
   entry point the shim does not export). A program linked directly against
   `libcuda` is held: the preload's exports come first.
+  `cuMemMap` and multicast joins, binds and unbinds run without the shim's
+  state lock, which a multicast map would otherwise hold while it waits
+  for peers that need it (see "Locking" in `gpushare.c`).
 - State files: the tool keeps state in `/tmp/nvsnap-gpu-suspend` and refuses
   to run if it exists and is not owned by its user with mode 0700.
 - Host memory: without `--store`, saved GPU memory is kept in host RAM; size
