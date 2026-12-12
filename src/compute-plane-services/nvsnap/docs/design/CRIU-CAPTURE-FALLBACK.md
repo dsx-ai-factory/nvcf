@@ -181,7 +181,9 @@ failure (non-zero exit or a signal) twice and the agent has not seen the pod Rea
 2. before it deletes the pod, logs in its own log where the failed run's log is (namespace, pod, UID, container,
    restart count, run) and the failure signatures it shows (`logFailedRunSignatures`; the run is chosen by
    `failedRunLog` and read by `scanFailedRun`, `gpushare_evidence.go`); and, at the first failure under the library,
-   the same of that run (`logFirstFailedRun`, `criu_fallback.go`);
+   the same of that run (`logFirstFailedRun`, `criu_fallback.go`). A log is logged once it is read whole: a read
+   that is cut short (a reset stream), empty or failed is read again, at most `gpushareFirstLogTries` (3) times, and
+   the last read's part is then logged with its error ("part of it: the read was cut short");
 3. deletes the pod (UID precondition), so its replacement is admitted again and gets 2.2. A pod no controller
    recreates is left as it is; its configuration's next pods still get 2.2.
 

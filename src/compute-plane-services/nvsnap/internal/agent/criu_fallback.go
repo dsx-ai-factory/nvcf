@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -386,7 +387,7 @@ func (c *criuAutoRestorer) considerFallback(ctx context.Context, pod *corev1.Pod
 
 // fallbackAttempts are the attempted-map prefixes of the fallback's work
 // on a pod.
-var fallbackAttempts = []string{"gpushare-start/", "gpushare-first/", "cachedir-capture/", "cachedir-fetch/"}
+var fallbackAttempts = []string{"gpushare-start/", "gpushare-first/", "gpushare-first-tries/", "cachedir-capture/", "cachedir-fetch/"}
 
 // forgetFallback drops what the fallback kept about a deleted pod.
 func (c *criuAutoRestorer) forgetFallback(uid types.UID) {
@@ -615,7 +616,13 @@ func (c *criuAutoRestorer) considerGPUShareFailure(ctx context.Context, pod *cor
 	log.Warn("gpushare: the pod never started under the library; its configuration falls back to the cachedir without it, and the pod is replaced")
 	// Its logs go with it: where the failed run's was and what it showed,
 	// into the agent's.
-	c.a.logFailedRunSignatures(ctx, pod, gpuContainer(pod), log, "gpushare: the failed run's log, before the pod is replaced")
+	// Read whole, or as much as gpushareFirstLogTries reads get: the pod,
+	// and its log, are gone next.
+	for try := 1; ; try++ {
+		if c.a.logFailedRunSignatures(ctx, pod, gpuContainer(pod), log, "gpushare: the failed run's log, before the pod is replaced", try >= gpushareFirstLogTries) {
+			break
+		}
+	}
 	if err := c.a.deletePodRetrying(ctx, pod.Namespace, pod.Name, pod.UID); err != nil {
 		log.WithError(err).Warn("gpushare: cannot delete the pod; its replacement will be admitted without the library")
 	}
@@ -1583,9 +1590,15 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 	}, true
 }
 
+// gpushareFirstLogTries is how many times logFirstFailedRun reads a
+// first failed run's log that it cannot read whole (a reset stream, an
+// empty or unreadable log) before it logs what it has.
+const gpushareFirstLogTries = 3
+
 // logFirstFailedRun logs, once per pod, where the log of the first run of
 // its GPU container that failed under the library is, and the failures it
-// shows (logFailedRunSignatures). By the time
+// shows (logFailedRunSignatures). It is done only once that log is read
+// whole, or after gpushareFirstLogTries reads. By the time
 // gpushareFailedStarts runs have failed and the pod is replaced, the
 // kubelet keeps only the last run's log; in a gang that run often fails
 // only because a peer restarted, and the first one says why.
@@ -1600,8 +1613,10 @@ func (c *criuAutoRestorer) logFirstFailedRun(ctx context.Context, pod *corev1.Po
 	}
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name,
 		"failure": fmt.Sprintf("%s, exit code %d, signal %d", t.Reason, t.ExitCode, t.Signal)})
-	if !c.a.logFailedRunSignatures(ctx, pod, name, log, "gpushare: the first failed run's log under the library") {
-		c.attempted.Delete(key) // not read: the pod's next event tries again
+	tries, _ := c.attempted.LoadOrStore("gpushare-first-tries/"+string(pod.UID), new(atomic.Int32))
+	last := tries.(*atomic.Int32).Add(1) >= gpushareFirstLogTries
+	if !c.a.logFailedRunSignatures(ctx, pod, name, log, "gpushare: the first failed run's log under the library", last) {
+		c.attempted.Delete(key) // not read whole: the pod's next event reads it again
 	}
 }
 

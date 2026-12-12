@@ -129,7 +129,15 @@ type plantedLogs struct {
 	// read, when set, answers each read in place of body and previous,
 	// under the read's context.
 	read func(ctx context.Context, ns, pod string, opts *corev1.PodLogOptions) ([]byte, error)
+	// failAfter, when set, is the error a read's stream returns once its
+	// body is read: a read cut midway.
+	failAfter func(opts *corev1.PodLogOptions) error
 }
+
+// failingReader returns err on every read.
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
 func (p plantedLogs) CoreV1() typedcorev1.CoreV1Interface {
 	return plantedCore{p.Interface.CoreV1(), p}
@@ -168,7 +176,13 @@ func (p plantedPods) GetLogs(name string, opts *corev1.PodLogOptions) *rest.Requ
 				}
 				body = string(b)
 			}
-			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			var r io.Reader = strings.NewReader(body)
+			if p.p.failAfter != nil {
+				if err := p.p.failAfter(opts); err != nil {
+					r = io.MultiReader(r, failingReader{err})
+				}
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(r)}, nil
 		}),
 		NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
 		GroupVersion:         corev1.SchemeGroupVersion,
@@ -568,6 +582,78 @@ func TestFirstFailedRunLogRetriedAfterAnEmptyRead(t *testing.T) {
 	c.considerFallback(ctx, pod)
 	if n := strings.Count(buf.String(), "cuda.oom"); n != 1 {
 		t.Errorf("the first failed run was logged %d times after an empty read, want 1:\n%s", n, buf.String())
+	}
+}
+
+// A first failed run's log read that a stream reset cuts after the
+// startup banner is not done: the pod's next notification reads it again,
+// whole, and logs the OOM it shows, once.
+func TestFirstFailedRunLogRetriedAfterAResetRead(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs,
+		read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+			reads++
+			if reads == 1 {
+				return []byte("INFO starting engine\n"), nil
+			}
+			return []byte("INFO starting engine\n" + oomLine + "\n"), nil
+		},
+		failAfter: func(*corev1.PodLogOptions) error {
+			if reads == 1 {
+				return errors.New("stream error: stream ID 3; INTERNAL_ERROR")
+			}
+			return nil
+		}}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	c.considerFallback(ctx, pod)
+	if strings.Contains(buf.String(), "first failed run's log under the library") {
+		t.Fatalf("logged the first failed run after a reset read:\n%s", buf.String())
+	}
+	c.considerFallback(ctx, pod)
+	c.considerFallback(ctx, pod)
+	if n := strings.Count(buf.String(), "cuda.oom"); n != 1 {
+		t.Errorf("the OOM was logged %d times, want 1:\n%s", n, buf.String())
+	}
+	if n := strings.Count(buf.String(), "first failed run's log under the library"); n != 1 {
+		t.Errorf("the first failed run was logged %d times, want 1:\n%s", n, buf.String())
+	}
+}
+
+// A first failed run's log that every read cuts short is read at most
+// gpushareFirstLogTries times; the last read's part is logged, once,
+// with its error.
+func TestFirstFailedRunLogTriesAreBounded(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs, body: "INFO starting engine\n",
+		onRead:    func() { reads++ },
+		failAfter: func(*corev1.PodLogOptions) error { return errors.New("stream error: stream ID 3; INTERNAL_ERROR") }}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	for i := 0; i < gpushareFirstLogTries+3; i++ {
+		c.considerFallback(ctx, pod)
+	}
+	if reads != gpushareFirstLogTries {
+		t.Errorf("read the log %d times, want %d", reads, gpushareFirstLogTries)
+	}
+	if n := strings.Count(buf.String(), "first failed run's log under the library"); n != 1 {
+		t.Errorf("the first failed run was logged %d times, want 1:\n%s", n, buf.String())
 	}
 }
 

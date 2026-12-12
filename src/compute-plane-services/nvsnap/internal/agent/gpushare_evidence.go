@@ -144,26 +144,37 @@ func (a *Agent) gpushareFailureEvidence(ctx context.Context, pod *corev1.Pod, lo
 // logFailedRunSignatures logs, as msg, where container's failed run's log
 // is and the failures it shows (scanTenantLog): never a line of it.
 //
-// It reports whether it logged: false when the log could not be read or
-// was empty (the kubelet may not have it yet), so a caller can try again.
-func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string) bool {
+// It reports whether it is done: the log was read whole, to its end, and
+// logged. A read cut short (a reset stream, the budget), empty (the
+// kubelet may not have it yet) or failed is not: a caller can read again,
+// and nothing is logged as the run's until then, because the crash's
+// line is often past the cut. On the last try (last), what was read is
+// logged, with its error, and it is done.
+func (a *Agent) logFailedRunSignatures(ctx context.Context, pod *corev1.Pod, container string, log *logrus.Entry, msg string, last bool) bool {
 	lctx, cancel := context.WithTimeout(ctx, gpushareEvidenceTimeout)
 	defer cancel()
 	lctx, span := tracing.Tracer().Start(lctx, "gpushare.evidence.log_scan", trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
 	s := a.scanFailedRun(lctx, pod, container)
-	l := log.WithField("container", container)
-	if !s.Err.Empty() && s.Lines == 0 {
+	l := log.WithField("container", container).WithFields(s.fields())
+	if !s.Err.Empty() {
 		span.SetStatus(codes.Error, "read the failed run's log")
-		l.WithFields(s.fields()).Info("gpushare: cannot read the failed run's log")
-		return false
 	}
-	if s.Lines == 0 {
-		l.WithFields(s.fields()).Info("gpushare: the failed run's log is empty")
-		return false
+	switch {
+	case s.Err.Empty() && s.Lines > 0:
+		l.Warn(msg)
+		return true
+	case last && s.Lines > 0:
+		l.Warn(msg + " (part of it: the read was cut short)")
+		return true
+	case !s.Err.Empty() && s.Lines > 0:
+		l.Info("gpushare: the failed run's log was cut short; it is read again later")
+	case !s.Err.Empty():
+		l.Info("gpushare: cannot read the failed run's log")
+	default:
+		l.Info("gpushare: the failed run's log is empty")
 	}
-	l.WithFields(s.fields()).Warn(msg)
-	return true
+	return last
 }
 
 // scanFailedRun scans the log of container's failed run: the run

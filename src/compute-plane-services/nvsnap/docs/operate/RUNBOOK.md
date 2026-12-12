@@ -133,7 +133,8 @@ until its record is retired, 7 days after its last use. Failures of the workload
 3. `gpushare-failed`: the record's `gpushareFailure` (last termination) and `gpushareEvidence` (times, probe shapes,
    last 20 events, failure signatures). nvsnap never copies the workload's log: the agent's log says where it is and
    what it shows (search "the failed run's log"; fields `logPod`, `logUID`, `logContainer`, `logRun`,
-   `logSignatures`). Read it while the pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
+   `logSignatures`; "part of it" when 3 reads were all cut short, so a signature can be missing). Read it while the
+   pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
 
 ### Leave-running capture failures
 
