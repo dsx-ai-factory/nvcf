@@ -119,11 +119,9 @@ func idPlaceholder(name, ip string) *corev1.Pod {
 	return p
 }
 
-func idAgent(kc *fake.Clientset, on bool) *Agent {
-	dir, err := os.MkdirTemp("", "nvsnap-identity-test")
-	if err != nil {
-		panic(err)
-	}
+func idAgent(t testing.TB, kc *fake.Clientset, on bool) *Agent {
+	t.Helper()
+	dir := t.TempDir()
 	return &Agent{kubeClient: kc, log: idLog().Logger, config: Config{IdentityRestore: on, CheckpointDir: dir}}
 }
 
@@ -520,7 +518,7 @@ func TestClaimIdentity(t *testing.T) {
 					return true, nil, errors.New("api down")
 				})
 			}
-			c := idAgent(kc, true).criuRestorer()
+			c := idAgent(t, kc, true).criuRestorer()
 			err := c.claimIdentity(ctx, idKey, me)
 			if identityDecision(err) != tc.want {
 				t.Fatalf("claim: %v, want %q", err, tc.want)
@@ -578,7 +576,7 @@ func TestClaimIdentity_Concurrent(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { identityClaimReadHook = nil })
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	errs := make([]error, 2)
 	var wg sync.WaitGroup
 	for i, p := range []*corev1.Pod{a1, a2} {
@@ -776,7 +774,7 @@ func TestLoneRestore_RegrantsBeforeRestoring(t *testing.T) {
 	opened, closed := useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
-	a := idAgent(kc, true)
+	a := idAgent(t, kc, true)
 	a.config.CheckpointDir = t.TempDir()
 	c := a.criuRestorer()
 
@@ -873,7 +871,7 @@ func TestLoneRestore_AgentRestartAdoptsIdentity(t *testing.T) {
 	}()
 	useFakeEtcd(t, f)
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
@@ -908,7 +906,7 @@ func TestLoneRestore_FlagOffRefusesIdentityRecord(t *testing.T) {
 	opened, _ := useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, false).criuRestorer()
+	c := idAgent(t, kc, false).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
 	restored := false
@@ -951,7 +949,7 @@ func TestLoneRestore_LiveLeaseRefused(t *testing.T) {
 	useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
-	a := idAgent(kc, true)
+	a := idAgent(t, kc, true)
 	c := a.criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
@@ -1000,7 +998,7 @@ func TestLoneRestore_FailedRestoreRevokes(t *testing.T) {
 	useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
@@ -1034,7 +1032,7 @@ func TestIdentityRestore_FlagOff(t *testing.T) {
 	opened, _ := useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
-	a := idAgent(kc, false)
+	a := idAgent(t, kc, false)
 	c := a.criuRestorer()
 	// A record without an identity: nothing happens, the registry is
 	// never opened.
@@ -1092,7 +1090,7 @@ func TestSharedCompanionsReason_IdentityPlaceholder(t *testing.T) {
 			}
 			pod := idPlaceholder("w-new", idNewIP)
 			kc := fake.NewSimpleClientset(rec, pod, other)
-			why, err := idAgent(kc, tc.on).sharedCompanionsReason(ctx, pod, nil)
+			why, err := idAgent(t, kc, tc.on).sharedCompanionsReason(ctx, pod, nil)
 			if err != nil || (why != "") != tc.shared {
 				t.Fatalf("reason %q err %v, want shared %v", why, err, tc.shared)
 			}
@@ -1104,7 +1102,7 @@ func TestSharedCompanionsReason_IdentityPlaceholder(t *testing.T) {
 	kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("api down")
 	})
-	if _, err := idAgent(kc, true).sharedCompanionsReason(ctx, pod, nil); err == nil {
+	if _, err := idAgent(t, kc, true).sharedCompanionsReason(ctx, pod, nil); err == nil {
 		t.Error("an unreadable record let the placeholder through")
 	}
 }
@@ -1126,7 +1124,7 @@ func TestCaptureGroup_SharedNamespaceReachesIdentity(t *testing.T) {
 			other := idWorker("w-b", "10.0.0.9")
 			other.OwnerReferences[0].UID = "rs2"
 			kc := fake.NewSimpleClientset(leader, other)
-			a := idAgent(kc, on)
+			a := idAgent(t, kc, on)
 			a.seedDrivers()
 			c := a.criuRestorer()
 			before := decisions(t, identityCaptureRefused)
@@ -1154,7 +1152,7 @@ func TestCheckpointInstance_PeerResetRequest(t *testing.T) {
 		got = req.ResetPeersOutside
 		return &CheckpointResult{CheckpointID: "ck", PeersReset: len(req.ResetPeersOutside) > 0}, nil
 	}
-	c := idAgent(fake.NewSimpleClientset(), true).criuRestorer()
+	c := idAgent(t, fake.NewSimpleClientset(), true).criuRestorer()
 	w := idWorker("w", idOldIP)
 	if _, _, err := c.checkpointInstance(context.Background(), []*corev1.Pod{w}, nil, nil, idLog()); err != nil || got != nil {
 		t.Fatalf("plain capture: reset %v (%v)", got, err)
@@ -1187,7 +1185,7 @@ func TestCaptureGroup_IdentityRecorded(t *testing.T) {
 	agentPod := ready(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-x", Namespace: "nvsnap-system",
 		Labels: map[string]string{"app": "nvsnap-agent"}}, Spec: corev1.PodSpec{NodeName: "n0"}})
 	kc := fake.NewSimpleClientset(leader, other, agentPod, sharedNamespace())
-	a := idAgent(kc, true)
+	a := idAgent(t, kc, true)
 	a.seedDrivers()
 	var reqs []CheckpointRequest
 	checkpointMember = func(_ *Agent, _ context.Context, req CheckpointRequest) (*CheckpointResult, error) {
@@ -1312,7 +1310,7 @@ func TestGroupRestore_Identity(t *testing.T) {
 			useFakeEtcd(t, f)
 			r0, r1, other := idGroupPlaceholders()
 			kc := fake.NewSimpleClientset(rec, r0, r1, other, sharedNamespace())
-			c := idAgent(kc, true).criuRestorer()
+			c := idAgent(t, kc, true).criuRestorer()
 			for _, p := range []*corev1.Pod{r0, r1} {
 				c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+idKey, "")
 			}
@@ -1393,7 +1391,7 @@ func TestCRIUGroupAdmits_IdentityRecord(t *testing.T) {
 			other := idWorker("w-other", "10.0.0.9")
 			other.OwnerReferences[0].UID = "rs2"
 			kc := fake.NewSimpleClientset(rec, other)
-			ok, why := idAgent(kc, tc.on).criuGroupAdmits(ctx, pod, webhook.CRIUGroup{Key: idKey})
+			ok, why := idAgent(t, kc, tc.on).criuGroupAdmits(ctx, pod, webhook.CRIUGroup{Key: idKey})
 			if ok != tc.want {
 				t.Fatalf("admitted %v (%s), want %v", ok, why, tc.want)
 			}
@@ -1409,14 +1407,14 @@ func TestSharedRecheck(t *testing.T) {
 	leader := idWorker("w-a", idOldIP)
 	other := idWorker("w-b", "10.0.0.9")
 	other.OwnerReferences[0].UID = "rs2"
-	c := idAgent(fake.NewSimpleClientset(leader, other), true).criuRestorer()
+	c := idAgent(t, fake.NewSimpleClientset(leader, other), true).criuRestorer()
 	if _, skip := c.sharedRecheck(ctx, leader, false, idLog()); !skip {
 		t.Error("a capture with companions went on after another worker came to share them")
 	}
 	if _, skip := c.sharedRecheck(ctx, leader, true, idLog()); skip {
 		t.Error("a capture alone was skipped")
 	}
-	c = idAgent(fake.NewSimpleClientset(leader), true).criuRestorer()
+	c = idAgent(t, fake.NewSimpleClientset(leader), true).criuRestorer()
 	if _, skip := c.sharedRecheck(ctx, leader, false, idLog()); skip {
 		t.Error("a capture in an unshared namespace was skipped")
 	}
@@ -1448,7 +1446,7 @@ func TestLoneRestore_ClaimAloneIsNotAdopted(t *testing.T) {
 	}()
 	useFakeEtcd(t, f)
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
 	restored := false
@@ -1561,7 +1559,7 @@ func TestLoneRestore_ReplacedPodLeftAlone(t *testing.T) {
 	opened, _ := useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP) // the replacement, UID w-new-uid
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
 	restored := false
@@ -1679,7 +1677,7 @@ func TestIdentityRefused_StallBeforeDelete(t *testing.T) {
 			return false, nil, nil
 		})
 		again := false
-		idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
+		idAgent(t, kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
 		if stallAtDelete != "1" || again {
 			t.Fatalf("stall at delete %q, again %v", stallAtDelete, again)
 		}
@@ -1708,7 +1706,7 @@ func TestIdentityRefused_StallBeforeDelete(t *testing.T) {
 			return false, nil, nil
 		})
 		again := false
-		idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
+		idAgent(t, kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
 		if intents == 0 || stallWrites == 0 {
 			t.Fatalf("intent writes %d, stall writes %d; want the intent recorded and the stall update tried", intents, stallWrites)
 		}
@@ -1730,7 +1728,7 @@ func TestIdentityRefused_StallBeforeDelete(t *testing.T) {
 			return false, nil, nil
 		})
 		again := false
-		c := idAgent(kc, true).criuRestorer()
+		c := idAgent(t, kc, true).criuRestorer()
 		c.identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() { again = true }, idLog())
 		// r0 was deleted: the restore cannot run again, so this agent
 		// finishes the unreadable rank's refusal itself.
@@ -1821,7 +1819,7 @@ func TestGroupRestore_RefusalRetriedOnTheRank(t *testing.T) {
 	useFakeEtcd(t, f)
 	r0, r1, other := idGroupPlaceholders()
 	kc := fake.NewSimpleClientset(rec, r0, r1, other, sharedNamespace())
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	c.a.config.NodeName = "n0"
 	if r1.Spec.NodeName != r0.Spec.NodeName || r0.Spec.NodeName != c.a.config.NodeName {
 		t.Fatal("the rank is not on the leader's node, the agent's")
@@ -1869,7 +1867,7 @@ func TestLoneRestore_AdoptUnreadableLeaseRefused(t *testing.T) {
 	f.setFail("/v3/lease/timetolive", true)
 	useFakeEtcd(t, f)
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	k, _, err := c.loneIdentityBeforeRestore(ctx, ctx, idKey, "shared", "w-new", pod.UID, "ck", idLog())
 	if k != nil || identityDecision(err) != identityRefusedError {
 		t.Fatalf("adopted an unreadable lease: keeper %v, %v", k, err)
@@ -1961,7 +1959,7 @@ func TestLoneRestore_PlaceholderReplacedDuringIdentitySetup(t *testing.T) {
 	useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	replaced := false
 	f.onTimeToLive = func() { // the wait for the captured lease
 		if replaced {
@@ -2023,7 +2021,7 @@ func TestLoneRestore_CheckpointChangedLeftAlone(t *testing.T) {
 	pod := idPlaceholder("w-new", idNewIP)
 	pod.Annotations[webhook.CRIURestoreAnnotation] = "ck2"
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
@@ -2055,7 +2053,7 @@ func TestIdentityRefused_RunningWorkloadKept(t *testing.T) {
 	kc := fake.NewSimpleClientset(rec, pod)
 	again := false
 	refusal := refuseIdentity(identityRefusedError, errors.New("read the adopted lease: unreachable"))
-	idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
+	idAgent(t, kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
 	if _, err := kc.CoreV1().Pods("shared").Get(ctx, "w-new", metav1.GetOptions{}); err != nil {
 		t.Fatalf("a running worker was deleted: %v", err)
 	}
@@ -2071,7 +2069,7 @@ func TestIdentityRefused_RunningWorkloadKept(t *testing.T) {
 		return false, true, errors.New("nvml down")
 	}
 	again = false
-	idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
+	idAgent(t, kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, refusal, func() { again = true }, idLog())
 	if _, err := kc.CoreV1().Pods("shared").Get(ctx, "w-new", metav1.GetOptions{}); err != nil || !again {
 		t.Fatalf("a pod that may run a workload: kept %v, tried again %v", err, again)
 	}
@@ -2082,7 +2080,7 @@ func TestIdentityRefused_RunningWorkloadKept(t *testing.T) {
 	}
 	r0, r1, _ := idGroupPlaceholders()
 	gkc := fake.NewSimpleClientset(idRecord(t, keys, f), r0, r1)
-	idAgent(gkc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, nil, idLog())
+	idAgent(t, gkc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, nil, idLog())
 	for _, p := range []*corev1.Pod{r0, r1} {
 		if _, err := gkc.CoreV1().Pods("shared").Get(ctx, p.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("a rank of a running instance was deleted: %v", err)
@@ -2099,7 +2097,7 @@ func TestIdentityRefused_RunningWorkloadKept(t *testing.T) {
 	r0, r1, _ = idGroupPlaceholders()
 	ukc := fake.NewSimpleClientset(idRecord(t, keys, f), r0, r1)
 	setFinishRetry(t)
-	idAgent(ukc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() {}, idLog())
+	idAgent(t, ukc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() {}, idLog())
 	for _, p := range []*corev1.Pod{r0, r1} {
 		if _, err := ukc.CoreV1().Pods("shared").Get(ctx, p.Name, metav1.GetOptions{}); err != nil {
 			t.Fatalf("a rank that could not be inspected was deleted: %v", err)
@@ -2110,7 +2108,7 @@ func TestIdentityRefused_RunningWorkloadKept(t *testing.T) {
 	// is not tried again.
 	again = false
 	disabled := refuseIdentity(identityRefusedDisabled, errors.New("off"))
-	idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, disabled, func() { again = true }, idLog())
+	idAgent(t, kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{pod}, disabled, func() { again = true }, idLog())
 	if _, err := kc.CoreV1().Pods("shared").Get(ctx, "w-new", metav1.GetOptions{}); err != nil || again {
 		t.Fatalf("kept: %v, tried again %v", err, again)
 	}
@@ -2129,7 +2127,7 @@ func TestIdentityRefused_StallOncePerPod(t *testing.T) {
 	kc.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("api down")
 	})
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	refusal := refuseIdentity(identityRefusedLiveLease, errors.New("live"))
 	for i := range 3 {
 		again := false
@@ -2150,7 +2148,7 @@ func TestIdentityRefused_StallOncePerPod(t *testing.T) {
 	two.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("api down")
 	})
-	tc := idAgent(two, true).criuRestorer()
+	tc := idAgent(t, two, true).criuRestorer()
 	for range 3 {
 		for _, inst := range [][]*corev1.Pod{{r0, r1}, {s0, s1}} {
 			tc.identityRefused(ctx, idKey, "ck", inst, refusal, func() {}, idLog())
@@ -2299,7 +2297,7 @@ func TestLoneRestore_ReplacedAfterTheCheck(t *testing.T) {
 	useFakeEtcd(t, f)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
 	var asked string
@@ -2359,7 +2357,7 @@ func (r uidRuntime) FindContainerByPod(context.Context, string, string, string) 
 // placeholder (the pid reservation would run first otherwise, and fail on
 // this fake's pid 0).
 func TestRestore_PlaceholderOfAnotherPodRefused(t *testing.T) {
-	a := idAgent(fake.NewSimpleClientset(), true)
+	a := idAgent(t, fake.NewSimpleClientset(), true)
 	if err := os.MkdirAll(a.config.CheckpointDir+"/ck", 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -2418,7 +2416,7 @@ func TestConsider_RestartAdoptsRestoredIdentity(t *testing.T) {
 			}
 			useFakeEtcd(t, f)
 			kc := fake.NewSimpleClientset(rec, pod)
-			c := idAgent(kc, true).criuRestorer() // a restarted agent: no keeper
+			c := idAgent(t, kc, true).criuRestorer() // a restarted agent: no keeper
 			c.consider(ctx, pod)
 			deadline := time.Now().Add(6 * time.Second)
 			for time.Now().Before(deadline) {
@@ -2476,7 +2474,7 @@ func TestLoneRestore_RecordNotOfTheCheckpointRefused(t *testing.T) {
 				objs = append(objs, r)
 			}
 			kc := fake.NewSimpleClientset(objs...)
-			c := idAgent(kc, true).criuRestorer()
+			c := idAgent(t, kc, true).criuRestorer()
 			saved := restoreForRequest
 			t.Cleanup(func() { restoreForRequest = saved })
 			restored := false
@@ -2511,7 +2509,7 @@ func TestClaimIdentity_TerminatingHolderHolds(t *testing.T) {
 	rec.Data[identityHolderKey] = holderOf(old)
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, old, pod)
-	err := idAgent(kc, true).criuRestorer().claimIdentity(ctx, idKey, pod)
+	err := idAgent(t, kc, true).criuRestorer().claimIdentity(ctx, idKey, pod)
 	if identityDecision(err) != identityRefusedHeld {
 		t.Fatalf("claim beside a terminating holder: %v; want refused_held", err)
 	}
@@ -2528,7 +2526,7 @@ func TestIdentityRefused_ColdStartReleasesClaim(t *testing.T) {
 	pod := idPlaceholder("w-new", idNewIP)
 	rec.Data[identityHolderKey], rec.Data[identityGrantedKey] = holderOf(pod), holderOf(pod)
 	kc := fake.NewSimpleClientset(rec, pod)
-	a := idAgent(kc, true)
+	a := idAgent(t, kc, true)
 	a.runtime = pidRuntime{pid: procPID(cmd)}
 	saved := podRunsWorkload
 	t.Cleanup(func() { podRunsWorkload = saved })
@@ -2569,12 +2567,12 @@ func TestConsider_UnfinishedRefusalSurvivesARestart(t *testing.T) {
 		return false, nil, nil
 	})
 	refusal := refuseIdentity(identityRefusedLiveLease, errors.New("live"))
-	idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() {}, idLog())
+	idAgent(t, kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() {}, idLog())
 	if _, err := kc.CoreV1().Pods("shared").Get(ctx, r0.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("r0 kept: %v", err)
 	}
 	fail.Store(false)
-	other := idAgent(kc, true) // r1's agent, which never saw the refusal
+	other := idAgent(t, kc, true) // r1's agent, which never saw the refusal
 	other.config.NodeName = "n1"
 	other.criuRestorer().consider(ctx, r1)
 	if !idPodGone(t, kc, r1.Name, 5*time.Second) {
@@ -2598,7 +2596,7 @@ func TestConsider_UnfinishedRefusalSurvivesARestart(t *testing.T) {
 func TestIdentityRecordVisible_CountedOnce(t *testing.T) {
 	f := newFakeEtcd(t)
 	rec := idRecord(t, f.dynamoWorkerKeys(idLease, idOldIP), f)
-	a := idAgent(fake.NewSimpleClientset(), false)
+	a := idAgent(t, fake.NewSimpleClientset(), false)
 	before := decisions(t, identityRefusedDisabled)
 	for range 3 {
 		if a.identityRecordVisible(idKey, rec.Data) {
@@ -2632,7 +2630,7 @@ func TestLoneRestore_LeaseKeptWhileTheGrantIsRecorded(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	saved := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = saved })
 	liveAtRestore := false
@@ -2655,7 +2653,7 @@ func TestCheckpointInstance_PeerResetNotDoneFails(t *testing.T) {
 	checkpointMember = func(*Agent, context.Context, CheckpointRequest) (*CheckpointResult, error) {
 		return &CheckpointResult{CheckpointID: "ck"}, nil // an older agent: no peersReset
 	}
-	c := idAgent(fake.NewSimpleClientset(), true).criuRestorer()
+	c := idAgent(t, fake.NewSimpleClientset(), true).criuRestorer()
 	w := idWorker("w", idOldIP)
 	ctx := withPeerReset(context.Background(), memberAddresses([]*corev1.Pod{w}))
 	if _, stopped, err := c.checkpointInstance(ctx, []*corev1.Pod{w}, nil, nil, idLog()); err == nil || !stopped {
@@ -2714,7 +2712,7 @@ func TestIdentityRefused_RemoteRankNotDeletedOnRetry(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	a := idAgent(kc, true)
+	a := idAgent(t, kc, true)
 	a.config.NodeName = "n0"
 	a.runtime = podPIDRuntime{name: r0.Name, pid: procPID(cmd)}
 	saved := podRunsWorkload
@@ -2775,7 +2773,7 @@ func TestIdentityRefused_RemoteRankLeftToItsAgent(t *testing.T) {
 		return false, p.Name == r0.Name, nil // the leader seen idle; the rank not inspectable
 	}
 	refusal := refuseIdentity(identityRefusedLiveLease, errors.New("live"))
-	idAgent(kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() {}, idLog())
+	idAgent(t, kc, true).criuRestorer().identityRefused(ctx, idKey, "ck", []*corev1.Pod{r0, r1}, refusal, func() {}, idLog())
 	if _, err := kc.CoreV1().Pods("shared").Get(ctx, r0.Name, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the idle leader that cannot start cold was kept: %v", err)
 	}
@@ -2796,7 +2794,7 @@ func TestGroupRestore_RecordGoneRankFinishedWithTheFlagOff(t *testing.T) {
 		_ = kc.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", criuGroupConfigMapName(idKey))
 	})
 	fail.Store(false)
-	other := idAgent(kc, false)
+	other := idAgent(t, kc, false)
 	other.config.NodeName = "n1"
 	other.criuRestorer().consider(context.Background(), r1)
 	if !idPodGone(t, kc, r1.Name, 5*time.Second) {
@@ -2805,7 +2803,7 @@ func TestGroupRestore_RecordGoneRankFinishedWithTheFlagOff(t *testing.T) {
 	// A rank whose leader is a placeholder still: left to the leader.
 	r0, r1b, other2 := idGroupPlaceholders()
 	kc2 := fake.NewSimpleClientset(r0, r1b, other2)
-	c := idAgent(kc2, false).criuRestorer()
+	c := idAgent(t, kc2, false).criuRestorer()
 	if c.orphanedRank(context.Background(), r1b) {
 		t.Fatal("a rank whose leader may restore it counted as orphaned")
 	}
@@ -2841,7 +2839,7 @@ func TestChargeRefusal_NeverEvicts(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	refusal := refuseIdentity(identityRefusedLiveLease, errors.New("live"))
 	c.identityRefused(ctx, idKey, "ck", []*corev1.Pod{newer}, refusal, func() {}, idLog())
 	if _, err := kc.CoreV1().Pods("shared").Get(ctx, newer.Name, metav1.GetOptions{}); err != nil {
@@ -2955,7 +2953,7 @@ func groupRefusal(t *testing.T, before func(kc *fake.Clientset)) (kc *fake.Clien
 			before(kc)
 		}
 	}
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	for _, p := range []*corev1.Pod{r0, r1} {
 		c.verdicts.Store(string(p.UID)+"\x00"+p.Annotations[webhook.CRIURestoreAnnotation]+"\x00"+idKey, "")
 	}
@@ -2987,7 +2985,7 @@ func groupRefusal(t *testing.T, before func(kc *fake.Clientset)) (kc *fake.Clien
 func TestGroupRestore_UnfinishedRankFinishedWithTheFlagOff(t *testing.T) {
 	kc, _, r1, fail := groupRefusal(t, nil)
 	fail.Store(false)
-	other := idAgent(kc, false)
+	other := idAgent(t, kc, false)
 	other.config.NodeName = "n1"
 	other.criuRestorer().consider(context.Background(), r1)
 	if !idPodGone(t, kc, r1.Name, 5*time.Second) {
@@ -3003,7 +3001,7 @@ func TestGroupRestore_RecordGoneRankFinished(t *testing.T) {
 		_ = kc.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", criuGroupConfigMapName(idKey))
 	})
 	fail.Store(false)
-	other := idAgent(kc, true)
+	other := idAgent(t, kc, true)
 	other.config.NodeName = "n1"
 	other.criuRestorer().consider(context.Background(), r1)
 	if !idPodGone(t, kc, r1.Name, 5*time.Second) {
@@ -3028,13 +3026,13 @@ func TestIdentityRefused_RanksChargeBeforeTheLeader(t *testing.T) {
 	kc.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, errors.New("api down")
 	})
-	leader := idAgent(kc, true).criuRestorer()
+	leader := idAgent(t, kc, true).criuRestorer()
 	pods := []*corev1.Pod{r0, r1, r2}
 	if err := leader.markRefusing(ctx, idKey, refusalID(pods), pods); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range []*corev1.Pod{r1, r2} { // the ranks' own agents, first
-		c := idAgent(kc, true).criuRestorer()
+		c := idAgent(t, kc, true).criuRestorer()
 		c.consider(ctx, p)
 		deadline := time.Now().Add(3 * time.Second)
 		for {
@@ -3067,7 +3065,7 @@ func TestMarkRefusing_FullListRefuses(t *testing.T) {
 	rec.Data[identityRefusingKey] = strings.Join(l, ",")
 	pod := idPlaceholder("w-new", idNewIP)
 	kc := fake.NewSimpleClientset(rec, pod)
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	if err := c.markRefusing(ctx, idKey, "w-new-uid", []*corev1.Pod{pod}); !errors.Is(err, errRefusalListFull) {
 		t.Fatalf("a full list: %v", err)
 	}
@@ -3116,7 +3114,7 @@ func TestCaptureGroup_WorkerNamingItsNamespace(t *testing.T) {
 			agentPod := ready(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "nvsnap-agent-x", Namespace: "nvsnap-system",
 				Labels: map[string]string{"app": "nvsnap-agent"}}, Spec: corev1.PodSpec{NodeName: "n0"}})
 			kc := fake.NewSimpleClientset(leader, other, agentPod, sharedNamespace())
-			a := idAgent(kc, on)
+			a := idAgent(t, kc, on)
 			a.seedDrivers()
 			var reqs []CheckpointRequest
 			checkpointMember = func(_ *Agent, _ context.Context, req CheckpointRequest) (*CheckpointResult, error) {
@@ -3185,7 +3183,7 @@ func TestLoneRestore_OwnNamespaceIdentityOnlyThere(t *testing.T) {
 				}
 			}
 			kc := fake.NewSimpleClientset(rec, pod)
-			c := idAgent(kc, true).criuRestorer()
+			c := idAgent(t, kc, true).criuRestorer()
 			saved := restoreForRequest
 			t.Cleanup(func() { restoreForRequest = saved })
 			restored := false
@@ -3210,14 +3208,14 @@ func TestIdentityBlocksCapture_IdentityCandidate(t *testing.T) {
 			w.Spec.Containers[0].Env[i].Value = "http://etcd.shared.svc.cluster.local:2379"
 		}
 	}
-	if got := idAgent(fake.NewSimpleClientset(), false).identityBlocksCapture(w); got != "ETCD_ENDPOINTS" {
+	if got := idAgent(t, fake.NewSimpleClientset(), false).identityBlocksCapture(w); got != "ETCD_ENDPOINTS" {
 		t.Fatalf("flag off: %q; want the pod refused", got)
 	}
-	if got := idAgent(fake.NewSimpleClientset(), true).identityBlocksCapture(w); got != "" {
+	if got := idAgent(t, fake.NewSimpleClientset(), true).identityBlocksCapture(w); got != "" {
 		t.Fatalf("flag on: %q; want the identity candidate let through", got)
 	}
 	w.Spec.HostNetwork = true // not a candidate
-	if got := idAgent(fake.NewSimpleClientset(), true).identityBlocksCapture(w); got == "" {
+	if got := idAgent(t, fake.NewSimpleClientset(), true).identityBlocksCapture(w); got == "" {
 		t.Fatal("flag on: a pod the identity restore cannot take was let through")
 	}
 }
@@ -3227,14 +3225,14 @@ func TestIdentityBlocksCapture_IdentityCandidate(t *testing.T) {
 // admission that decision.
 func TestKeepsDynamoIdentity(t *testing.T) {
 	w := idWorker("w", idOldIP)
-	if !idAgent(fake.NewSimpleClientset(), true).keepsDynamoIdentity(w) {
+	if !idAgent(t, fake.NewSimpleClientset(), true).keepsDynamoIdentity(w) {
 		t.Fatal("flag on: an identity candidate's Dynamo namespace is rewritten")
 	}
-	if idAgent(fake.NewSimpleClientset(), false).keepsDynamoIdentity(w) {
+	if idAgent(t, fake.NewSimpleClientset(), false).keepsDynamoIdentity(w) {
 		t.Fatal("flag off: the Dynamo namespace is no longer fixed")
 	}
 	w.Spec.HostNetwork = true
-	if idAgent(fake.NewSimpleClientset(), true).keepsDynamoIdentity(w) {
+	if idAgent(t, fake.NewSimpleClientset(), true).keepsDynamoIdentity(w) {
 		t.Fatal("flag on: a worker the identity restore cannot take keeps its own namespace")
 	}
 }
@@ -3273,7 +3271,7 @@ func TestLoneRestore_WaitsForATerminatingHolder(t *testing.T) {
 					_ = kc.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), "shared", "w-old")
 				}()
 			}
-			c := idAgent(kc, true).criuRestorer()
+			c := idAgent(t, kc, true).criuRestorer()
 			savedR := restoreForRequest
 			t.Cleanup(func() { restoreForRequest = savedR })
 			restored := false
@@ -3336,7 +3334,7 @@ func TestCaptureIdentity_RecordBudget(t *testing.T) {
 			f.put("v1/kv_cache/idpool/blob", strings.Repeat("x", size), idLease)
 			useFakeEtcd(t, f)
 			w := idWorker("w-a", idOldIP)
-			c := idAgent(fake.NewSimpleClientset(w), true).criuRestorer()
+			c := idAgent(t, fake.NewSimpleClientset(w), true).criuRestorer()
 			id, why := c.captureIdentity(ctx, w, []*corev1.Pod{w})
 			if big {
 				if id != nil || !strings.Contains(why, "budget") {
@@ -3384,7 +3382,7 @@ func TestConsider_AdoptionSeesALateHandoff(t *testing.T) {
 		})
 		return false, nil, nil
 	})
-	c := idAgent(kc, true).criuRestorer()
+	c := idAgent(t, kc, true).criuRestorer()
 	c.considerRestoredIdentity(ctx, pod)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -3429,7 +3427,7 @@ func TestMarkRefusing_GonePodsMakeRoom(t *testing.T) {
 			rec.Data[identityRefusingKey] = strings.Join(l, ",")
 			pod := idPlaceholder("w-new", idNewIP)
 			kc := fake.NewSimpleClientset(append(objs, pod)...)
-			c := idAgent(kc, true).criuRestorer()
+			c := idAgent(t, kc, true).criuRestorer()
 			err := c.markRefusing(ctx, idKey, holderOf(pod), []*corev1.Pod{pod})
 			cm, _ := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, rec.Name, metav1.GetOptions{})
 			if alive {
@@ -3477,7 +3475,7 @@ func TestLoneRestore_FlagOffUnreadableRecordFailsClosed(t *testing.T) {
 				}
 				return false, nil, nil
 			})
-			c := idAgent(kc, false).criuRestorer()
+			c := idAgent(t, kc, false).criuRestorer()
 			k, _, err := c.loneIdentityBeforeRestore(ctx, ctx, idKey, "shared", "w-new", "w-new-uid", "ck", idLog())
 			if k != nil || !errors.Is(err, errIdentityRefused) {
 				t.Fatalf("keeper %v err %v: the restore went ahead without reading the record", k, err)
@@ -3502,7 +3500,7 @@ func TestLoneRestore_FlagOffUnreadableRecordFailsClosed(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	k, _, err := idAgent(kc, false).criuRestorer().loneIdentityBeforeRestore(ctx, ctx, "k0", "shared", "w-new", "w-new-uid", "c0", idLog())
+	k, _, err := idAgent(t, kc, false).criuRestorer().loneIdentityBeforeRestore(ctx, ctx, "k0", "shared", "w-new", "w-new-uid", "c0", idLog())
 	if k != nil || err != nil {
 		t.Fatalf("a record without an identity: keeper %v err %v", k, err)
 	}
@@ -3527,7 +3525,7 @@ func TestLoneRestore_FlagOffRecordReplacedByRecaptureRefused(t *testing.T) {
 			opened, _ := useFakeEtcd(t, f)
 			rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(idKey), Namespace: "nvsnap-system"}, Data: tc.data}
 			kc := fake.NewSimpleClientset(rec)
-			c := idAgent(kc, false).criuRestorer()
+			c := idAgent(t, kc, false).criuRestorer()
 			// "ck" is the checkpoint admitted, captured with an identity.
 			k, _, err := c.loneIdentityBeforeRestore(ctx, ctx, idKey, "shared", "w-new", "w-new-uid", "ck", idLog())
 			if k != nil || !errors.Is(err, errIdentityRefused) {
@@ -3542,7 +3540,7 @@ func TestLoneRestore_FlagOffRecordReplacedByRecaptureRefused(t *testing.T) {
 	// restored as it always was.
 	plain := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName(idKey), Namespace: "nvsnap-system"},
 		Data: map[string]string{"state": criuGroupStateComplete, "size": "1", "checkpoint.0": "ck", "node.0": "n0"}}
-	k, _, err := idAgent(fake.NewSimpleClientset(plain), false).criuRestorer().loneIdentityBeforeRestore(ctx, ctx, idKey, "shared", "w-new", "w-new-uid", "ck", idLog())
+	k, _, err := idAgent(t, fake.NewSimpleClientset(plain), false).criuRestorer().loneIdentityBeforeRestore(ctx, ctx, idKey, "shared", "w-new", "w-new-uid", "ck", idLog())
 	if k != nil || err != nil {
 		t.Fatalf("the record of this checkpoint, without an identity: keeper %v err %v", k, err)
 	}
