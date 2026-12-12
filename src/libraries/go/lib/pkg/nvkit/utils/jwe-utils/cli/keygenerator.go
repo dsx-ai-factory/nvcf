@@ -98,7 +98,7 @@ Usage:
 
 			if outFileName != "" {
 				// Write key to file
-				outFile, err := os.Create(outFileName)
+				outFile, err := os.OpenFile(outFileName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 				if err != nil {
 					return fmt.Errorf("error opening output key-file: %+v", err)
 				}
