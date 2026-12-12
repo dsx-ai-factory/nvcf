@@ -311,6 +311,9 @@ the capture before anything is frozen, each finding naming the process:
   `multipathtcp` itself (`internal/webhook/mptcp.go`); a program that opens MPTCP explicitly is still refused, and
   its instance falls back to the cachedir. Support is tracked in
   [#2926](https://github.com/dsx-ai-factory/nvcf/issues/2926) (`socketScan`).
+- A process whose main thread exited while its other threads run: CRIU refuses it ("Zombies with threads are not
+  supported"), so the capture refuses it first, before any other check reads the process (`mainThreadExited`); its
+  instance falls back to the cachedir.
 
 A refused instance keeps running. A refusal is of a namespace, by its UID, and of the agent bundle that refused
 it: while the record holds that pair, later instances in that namespace fall back to the cachedir

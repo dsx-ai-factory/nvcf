@@ -116,7 +116,8 @@ socket (it reads every socket's protocol through `pidfd_getfd`, on a duplicate i
 the instance is not frozen for a capture these would fail. Not guaranteed: when no socket's protocol can be read, the
 preflight only warns (`socketScan.findings`), and an undetected MPTCP socket still fails the dump after the freeze. Capturing such processes is tracked in #2926.
 
-A block every pod of the configuration would hit (today only an MPTCP socket) is recorded as a failed capture of
+A block every pod of the configuration would hit (an MPTCP socket, or a process whose main thread exited while its
+other threads run: `the process's main thread exited; CRIU cannot dump it`) is recorded as a failed capture of
 the current bundle (`configurationRefusal` in `internal/agent/capture_preflight.go`, `recordRefusal` in
 `criu_group.go`), with `reason` starting with `preflight:` and `source` naming the refused leader. As nothing was
 frozen, the refusal spends no capture attempt (the claim's count is given back). Blocks that can clear (a pod

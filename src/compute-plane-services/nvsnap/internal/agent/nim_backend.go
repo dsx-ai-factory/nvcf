@@ -20,6 +20,7 @@ package agent
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -126,36 +127,16 @@ func resolveCheckpointRedirect(requested string, backend BackendKind, rootfsDefa
 // meta/*) and customers mirror to private registries. The filesystem layout
 // is set by the NIM base image and is stable across re-namings.
 func DetectBackend(pid int, rootfsOverride string) BackendKind {
-	return detectBackendIn("/proc", pid, rootfsOverride)
-}
-
-// detectBackendIn is DetectBackend with the /proc it reads the container
-// through (procBase; a fake tree in tests).
-func detectBackendIn(procBase string, pid int, rootfsOverride string) BackendKind {
-	var root *os.Root
-	if rootfsOverride != "" {
-		r, err := os.OpenRoot(rootfsOverride)
-		if err != nil {
-			return BackendUnknown
-		}
-		root = r
-	} else {
+	root := rootfsOverride
+	if root == "" {
 		if pid <= 0 {
 			return BackendUnknown
 		}
-		// The container's root as the capture and the restore open it
-		// (openProcessRoot): through a live thread once the leader has
-		// exited, and no path resolves outside it.
-		d, err := openWorkloadDir(procBase, pid, "/")
-		if err != nil {
-			return BackendUnknown
-		}
-		root = d.root
+		root = fmt.Sprintf("/proc/%d/root", pid)
 	}
-	defer func() { _ = root.Close() }()
 
 	// Riva ASR/TTS NIMs ship the riva tree at /opt/riva/.
-	if st, err := root.Stat("opt/riva"); err == nil && st.IsDir() {
+	if st, err := os.Stat(filepath.Join(root, "opt", "riva")); err == nil && st.IsDir() {
 		return BackendRiva
 	}
 
@@ -163,7 +144,7 @@ func detectBackendIn(procBase string, pid int, rootfsOverride string) BackendKin
 	// nvcr.io/nim/* base images put it at /opt/nim/start_server.sh. We
 	// search for a tritonserver invocation first because some NIM images
 	// import vllm transitively even when Triton is the actual server.
-	if data, err := root.ReadFile("opt/nim/start_server.sh"); err == nil {
+	if data, err := os.ReadFile(filepath.Join(root, "opt", "nim", "start_server.sh")); err == nil {
 		s := string(data)
 		if strings.Contains(s, "tritonserver") {
 			return BackendTriton

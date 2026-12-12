@@ -41,7 +41,6 @@ import (
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/containerd"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/procfs"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
 
@@ -688,6 +687,13 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 		"image":       containerInfo.Image,
 	})
 
+	// Refused before anything is frozen or closed (the external TCP close
+	// below destroys the workload's connections): CRIU cannot dump a
+	// process whose main thread exited while its other threads run.
+	if pid := mainThreadExited(hostProcBase(), containerPIDs(hostProcBase(), int(containerInfo.PID))); pid != 0 {
+		return nil, fmt.Errorf("process %d: %s", pid, mainThreadExitedText)
+	}
+
 	// Resolve the source container's overlay upperdir AND its mount
 	// table BEFORE the dump, while /proc/<pid>/mountinfo is still
 	// readable. The upperdir directory persists on the host after the
@@ -922,7 +928,7 @@ func (a *Agent) Checkpoint(ctx context.Context, req CheckpointRequest) (_ *Check
 	// TCPStore at the dump-time pod IP) stays captured and restores
 	// fine via the loopback alias. The workload reconnects after
 	// restore exactly as it would after any pod restart.
-	if destroyed, err := closeExternalTCPInNS(int(containerInfo.PID), log); err != nil {
+	if destroyed, err := closeExternalTCP(int(containerInfo.PID), log); err != nil {
 		log.WithError(err).Warn("Pre-checkpoint external-TCP close failed; continuing — restore may abort with EADDRNOTAVAIL if external peers were captured")
 	} else if destroyed > 0 {
 		log.WithField("count", destroyed).Info("Dropped external TCP_ESTABLISHED pre-checkpoint (nvsnap#187)")
@@ -1326,32 +1332,26 @@ func (a *Agent) getPodIP(pid int) string {
 		procBase = "/host/proc"
 	}
 
-	// The process's network tables, through a live thread once its
-	// leader has exited (the leader's net/ is ENOENT while it runs).
-	dir := procfs.LiveTaskDir(procBase, pid)
-
 	// Try IPv4 first (more common in most clusters)
-	if ip := a.getPodIPFromTable(dir, "tcp", false); ip != "" {
+	if ip := a.getPodIPFromTable(procBase, pid, "tcp", false); ip != "" {
 		return ip
 	}
 
 	// Try IPv6 if no IPv4 address found
-	if ip := a.getPodIPFromTable(dir, "tcp6", true); ip != "" {
+	if ip := a.getPodIPFromTable(procBase, pid, "tcp6", true); ip != "" {
 		return ip
 	}
 
 	// Fallback: parse fib_trie for local IPs even if no LISTEN sockets exist.
-	if ip := getPodIPFromFibTrie(dir); ip != "" {
+	if ip := getPodIPFromFibTrie(procBase, pid); ip != "" {
 		return ip
 	}
 
 	return ""
 }
 
-// getPodIPFromFibTrie reads the local addresses of the network namespace
-// of the process whose /proc directory is dir (procfs.LiveTaskDir).
-func getPodIPFromFibTrie(dir string) string {
-	fibPath := filepath.Join(dir, "net", "fib_trie")
+func getPodIPFromFibTrie(procBase string, pid int) string {
+	fibPath := fmt.Sprintf("%s/%d/net/fib_trie", procBase, pid)
 	data, err := os.ReadFile(fibPath)
 	if err != nil {
 		return ""
@@ -1390,10 +1390,9 @@ func extractIPv4Token(line string) string {
 	return ""
 }
 
-// getPodIPFromTable reads IPs from a specific TCP table (tcp or tcp6) of
-// the process whose /proc directory is dir (procfs.LiveTaskDir).
-func (a *Agent) getPodIPFromTable(dir string, tableName string, isIPv6 bool) string {
-	tcpPath := filepath.Join(dir, "net", tableName)
+// getPodIPFromTable reads IPs from a specific TCP table (tcp or tcp6).
+func (a *Agent) getPodIPFromTable(procBase string, pid int, tableName string, isIPv6 bool) string {
+	tcpPath := fmt.Sprintf("%s/%d/net/%s", procBase, pid, tableName)
 	tcpData, err := os.ReadFile(tcpPath)
 	if err != nil {
 		a.log.WithError(err).WithField("table", tableName).Debug("Could not read tcp table for pod IP")

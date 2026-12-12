@@ -107,11 +107,12 @@ const preflightRefusalPrefix = "preflight: "
 // program itself, so every pod of the configuration holds one. The other
 // blocks can clear: a pod restarted after an agent upgrade (bundle, a
 // read-only ghost file), RDMA devices released, an operator opting a
-// companion in (liveness).
+// companion in (liveness). A program whose main thread exits while its
+// other threads serve (mainThreadExited) does so in every pod too.
 func configurationRefusal(fs []PreflightFinding) string {
 	var why []string
 	for _, f := range fs {
-		if f.Severity == preflightBlock && f.Check == "socket" {
+		if f.Severity == preflightBlock && (f.Check == "socket" || f.Check == mainThreadCheck) {
 			why = append(why, f.Pod+": "+f.Detail)
 		}
 	}
@@ -205,6 +206,13 @@ func (a *Agent) hostPreflight(ctx context.Context, ns, pod, container string) ([
 // bundle, and what the capture releases before its suspend
 // (releaseFindings).
 func (a *Agent) containerFindings(ctx context.Context, procBase string, initPID int, pids []int, ns, pod, container string) []PreflightFinding {
+	// The other checks read the process's own /proc entries, which a
+	// process whose main thread exited no longer has: they would report
+	// what they could not read (no node bundle) instead of why.
+	if pid := mainThreadExited(procBase, pids); pid != 0 {
+		return []PreflightFinding{{Pod: pod, Container: container, Severity: preflightBlock, Check: mainThreadCheck, PID: pid,
+			Detail: fmt.Sprintf("process %d: %s", pid, mainThreadExitedText)}}
+	}
 	fs := processFindings(procBase, pids, pod, container, a.ghostLimit())
 	fs = append(fs, a.diskFindings(procBase, initPID, pids, pod, container)...)
 	// The capture runs its tools from the node bundle mounted in the
@@ -498,6 +506,45 @@ func ghostFindings(pod, container string, ghosts map[string]ghostFile, anon, lim
 }
 
 func gib(n int64) string { return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30)) }
+
+// mainThreadCheck is the check of a process whose main thread exited
+// while its other threads run.
+const mainThreadCheck = "main-thread"
+
+// mainThreadExitedText is why such a process is not captured. CRIU
+// refuses it in its seize ("Zombies with threads are not supported"),
+// after the capture has frozen the instance and dropped its external
+// connections.
+const mainThreadExitedText = "the process's main thread exited; CRIU cannot dump it"
+
+// mainThreadExited returns the first of pids whose main thread exited
+// while other threads of it run: Linux shows its thread-group leader a
+// zombie (or dead) counting more than one thread. 0 when there is none. A
+// process whose stat cannot be read is left to the other checks.
+func mainThreadExited(procBase string, pids []int) int {
+	for _, pid := range pids {
+		st, err := readProcStat(procBase, pid)
+		if err == nil && (st.state == 'Z' || st.state == 'X') && st.threads > 1 {
+			return pid
+		}
+	}
+	return 0
+}
+
+// containerPIDs returns the processes of the container whose init is host
+// pid initPID: those of its cgroup, or initPID alone when the cgroup
+// cannot be read.
+func containerPIDs(procBase string, initPID int) []int {
+	cg, err := processCgroup(procBase, initPID)
+	if err != nil {
+		return []int{initPID}
+	}
+	pids, err := cgroupPIDs(filepath.Join(cgroupRoot(), cg))
+	if err != nil || len(pids) == 0 {
+		return []int{initPID}
+	}
+	return pids
+}
 
 // cgroupPIDs lists the processes of cgroup dir.
 func cgroupPIDs(dir string) ([]int, error) {

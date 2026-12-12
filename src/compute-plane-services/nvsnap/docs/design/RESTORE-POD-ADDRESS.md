@@ -152,14 +152,16 @@ serve leaves `/proc/<pid>/root` ENOENT though the process runs; its root is open
 proven again after the open). When liveness is not proven either way, the keeper tries again at its next check, for as
 long as the placeholder runs.
 
-The capture reads a workload's root through the same lookup (`openProcessRoot`, under `openWorkloadDir`): its
-`/etc/hosts` for the pod's names, its replay mounts (`tarMount`, `emptyDirOver`), its tmpfs use and its backend. The
-capture's other reads of the process's own view go through a live thread the same way once the leader has exited
-(`procfs.LiveTaskDir`: `/proc/<pid>/task/<tid>`, the thread's `Tgid` checked, a zombie thread skipped): its mounts
-(`mountinfo`), its pod address (`net/tcp`, `net/fib_trie`) and its network namespace (`ns/net`). A process none of
-whose threads can be read is refused; a missing root is an error, never an empty or skipped mount. CRIU (upstream `criu/seize.c`) refuses
-to dump a zombie leader that still has threads (`Zombies with threads are not supported`), so the capture of such a
-workload still ends at the dump, with that error, and the configuration falls back as for any failed capture.
+The capture opens a workload's root through the same lookup (`openProcessRoot`, under `openWorkloadDir`): its
+`/etc/hosts` for the pod's names and its replay mounts (`tarMount`, `emptyDirOver`). A missing root is an error, never
+an empty or skipped mount. The capture does not take a workload whose main thread exited while other threads serve:
+CRIU refuses to dump such a process (`Zombies with threads are not supported`, upstream `criu/seize.c`), and many of
+the capture's other reads fail for it (the leader's `mountinfo`, `net/`, `ns/net` and `fd/` fail; its `maps` reads
+empty). Both captures
+refuse it first, before anything is frozen or any connection is closed (`mainThreadExited` in
+`internal/agent/capture_preflight.go`, over every process of the container): the group preflight blocks it as a
+refusal of the configuration (the instance falls back to the cachedir), and the direct capture (`Checkpoint`) returns
+`the process's main thread exited; CRIU cannot dump it`.
 
 The block is only ever appended, never written over the file (`appendHostsFile`): a write over the file could drop a line
 a sidecar added after the agent read it. A block that is there but not as wanted is refused, not rewritten, and the file

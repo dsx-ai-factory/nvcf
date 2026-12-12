@@ -17,15 +17,12 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
-	"github.com/vishvananda/netns"
-
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/criu/mountinfo"
 )
 
 // startLeaderExitedHelper runs this test binary as a process whose main
 // thread has exited while a worker thread serves (leaderExitsHelperEnv):
-// Linux shows its leader a zombie, and the leader's root, mountinfo, net/
-// and ns/net are gone while the process runs. It returns the pid once the
+// Linux shows its leader a zombie, and the leader's root is gone while the
+// process runs. It returns the pid once the
 // leader is a zombie with a thread left.
 func startLeaderExitedHelper(t *testing.T) int {
 	t.Helper()
@@ -118,29 +115,12 @@ func TestCapturedHostNames_LeaderExitedFakeProcSameRootAsRestore(t *testing.T) {
 	}
 }
 
-// The capture's other reads of the process's own view go through a live
-// thread too: its mounts, its replay-mount archive and sizes, its tmpfs
-// use and its pod address are the same as a running leader's (this
-// test's, which shares the helper's mount and network namespaces).
+// The capture's reads through the process's root (openWorkloadDir) open it
+// as the restore does (openProcessRoot): its replay-mount archive and sizes
+// and its files are the same as a running leader's (this test's, which
+// shares the helper's mount namespace).
 func TestCaptureReads_LeaderExitedWorkerLives(t *testing.T) {
 	pid := startLeaderExitedHelper(t)
-
-	t.Run("mountinfo", func(t *testing.T) {
-		want, err := mountinfo.NonRootMountPoints(os.Getpid())
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := mountinfo.NonRootMountPoints(pid)
-		if err != nil {
-			t.Fatalf("mount points of a live thread group whose leader exited: %v", err)
-		}
-		if !slices.Equal(got, want) {
-			t.Errorf("%d mount points, want %d", len(got), len(want))
-		}
-		if _, err := mountinfo.ParseMountinfo(mountinfo.ProcMountinfoPath(pid)); err != nil {
-			t.Errorf("ProcMountinfoPath: %v", err)
-		}
-	})
 
 	t.Run("tarMount", func(t *testing.T) {
 		src := t.TempDir()
@@ -184,50 +164,6 @@ func TestCaptureReads_LeaderExitedWorkerLives(t *testing.T) {
 		}
 	})
 
-	t.Run("tmpfsUsed", func(t *testing.T) {
-		if _, err := tmpfsUsed(pid, "/dev/shm"); err != nil {
-			t.Errorf("tmpfsUsed: %v", err)
-		}
-	})
-
-	t.Run("tmpfsUsedFileMount", func(t *testing.T) {
-		// A mount point that is a file (a Secret key mounted with subPath).
-		f := filepath.Join(t.TempDir(), "key")
-		if err := os.WriteFile(f, []byte("k"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tmpfsUsed(pid, f); err != nil {
-			t.Errorf("tmpfsUsed of a file mount point: %v", err)
-		}
-	})
-
-	t.Run("podIP", func(t *testing.T) {
-		a := &Agent{log: logrus.New()}
-		want := a.getPodIP(os.Getpid())
-		if want == "" {
-			t.Skip("this host's network namespace has no address getPodIP reports")
-		}
-		if got := a.getPodIP(pid); got != want {
-			t.Errorf("pod IP %q, want %q", got, want)
-		}
-	})
-
-	t.Run("netns", func(t *testing.T) {
-		h, err := netnsOf(pid)
-		if err != nil {
-			t.Fatalf("netnsOf: %v", err)
-		}
-		defer func() { _ = h.Close() }()
-		own, err := netns.Get()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = own.Close() }()
-		if !h.Equal(own) {
-			t.Error("not the process's network namespace")
-		}
-	})
-
 	t.Run("root", func(t *testing.T) {
 		d, err := openWorkloadDir("/proc", pid, "/etc")
 		if err != nil {
@@ -262,20 +198,5 @@ func TestTarMount_ProcessGoneIsAnError(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "m.tar")
 	if err := tarMount(pid, t.TempDir(), out, nil, nil); err == nil {
 		t.Error("tarMount of a gone process: skipped as a missing mount, want an error")
-	}
-}
-
-// The backend is read from the container's root as the capture and the
-// restore open it: through the live thread once the leader has exited.
-func TestDetectBackend_LeaderExitedFakeProc(t *testing.T) {
-	base := t.TempDir()
-	const pid, tid = 6262, 6264
-	hosts := fakeZombieLeaderProc(t, base, pid, tid, pid, kubeletHosts, 777)
-	root := filepath.Dir(filepath.Dir(hosts))
-	if err := os.MkdirAll(filepath.Join(root, "opt", "riva"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if got := detectBackendIn(base, pid, ""); got != BackendRiva {
-		t.Errorf("backend %q through the live thread, want %q", got, BackendRiva)
 	}
 }

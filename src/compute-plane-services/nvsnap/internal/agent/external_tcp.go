@@ -33,8 +33,6 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
-
-	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/procfs"
 )
 
 // tcpStateEstablished is the kernel TCP_ESTABLISHED state constant.
@@ -112,6 +110,9 @@ func mustCIDR(s string) *net.IPNet {
 	return n
 }
 
+// closeExternalTCP is closeExternalTCPInNS; a variable for tests.
+var closeExternalTCP = closeExternalTCPInNS
+
 // closeExternalTCPInNS destroys the TCP_ESTABLISHED sockets of the
 // network namespace of pidInNS whose peer satisfies isExternalPeer.
 // Returns the number destroyed and an error only when the namespace
@@ -120,13 +121,6 @@ func mustCIDR(s string) *net.IPNet {
 func closeExternalTCPInNS(pidInNS int, log *logrus.Entry) (int, error) {
 	return destroyTCPInNS(pidInNS, func(remote net.IP) bool { return !isExternalPeer(remote) },
 		"Destroyed external TCP socket pre-checkpoint (nvsnap#187)", log)
-}
-
-// netnsOf opens the network namespace of process pid: through a live
-// thread once its leader has exited (the leader's ns/net is ENOENT while
-// the process runs; procfs.LiveTaskDir).
-func netnsOf(pid int) (netns.NsHandle, error) {
-	return netns.GetFromPath(filepath.Join(procfs.LiveTaskDir("/proc", pid), "ns", "net"))
 }
 
 // inNetNS runs f on a thread in the network namespace of pid.
@@ -138,7 +132,7 @@ func inNetNS(pid int, f func() error) error {
 		return fmt.Errorf("get current netns: %w", err)
 	}
 	defer func() { _ = origNs.Close() }()
-	targetNs, err := netnsOf(pid)
+	targetNs, err := netns.GetFromPid(pid)
 	if err != nil {
 		return fmt.Errorf("get netns for pid %d: %w", pid, err)
 	}

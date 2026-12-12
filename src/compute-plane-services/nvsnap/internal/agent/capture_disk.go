@@ -68,26 +68,8 @@ var (
 	// tmpfsUsed returns the bytes in use on the tmpfs mounted at mp in the
 	// container whose init is pid.
 	tmpfsUsed = func(pid int, mp string) (int64, error) {
-		// Under the container's root as the capture opens it
-		// (openWorkloadDir): through a live thread once the leader has
-		// exited. The mount point may be a directory or a file (a Secret
-		// key mounted with subPath), opened without blocking on it.
-		d, err := openWorkloadDir("/proc", pid, "/")
-		if err != nil {
-			return 0, err
-		}
-		defer func() { _ = d.Close() }()
-		rel := strings.TrimPrefix(filepath.Clean("/"+mp), "/")
-		if rel == "" {
-			rel = "."
-		}
-		f, err := d.root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
-		if err != nil {
-			return 0, err
-		}
-		defer func() { _ = f.Close() }()
 		var st syscall.Statfs_t
-		if err := syscall.Fstatfs(int(f.Fd()), &st); err != nil { //nolint:gosec // an fd fits an int
+		if err := syscall.Statfs(filepath.Join("/proc", strconv.Itoa(pid), "root", mp), &st); err != nil {
 			return 0, err
 		}
 		return int64(st.Blocks-st.Bfree) * st.Bsize, nil //nolint:gosec // block counts and size are small and positive
