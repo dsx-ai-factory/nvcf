@@ -815,7 +815,8 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	//   - roxVol: rox PVC (RO) — the captured cache+model tree.
 	cacheRWVol := corev1.Volume{Name: cacheRWVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}
 	vols := []corev1.Volume{roxVol, cacheRWVol}
-	if len(m.cacheScratchMounts(envs)) > 0 {
+	scratch := m.cacheScratchMounts(&main, envs)
+	if len(scratch) > 0 {
 		vols = append(vols, corev1.Volume{Name: cacheScratchVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 	}
 	for i := range vols {
@@ -829,7 +830,7 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 	mounts := append([]corev1.VolumeMount{
 		{Name: cacheDirVolumeName, MountPath: m.CacheDir, ReadOnly: true},
 		{Name: cacheRWVolumeName, MountPath: cacheSub},
-	}, m.cacheScratchMounts(envs)...)
+	}, scratch...)
 	for _, vm := range mounts {
 		patches = append(patches, PatchOp{
 			Op:    "add",
@@ -884,11 +885,15 @@ func (m *Mutator) cacheDirRestorePatches(pod *corev1.Pod, roxVol corev1.Volume, 
 // rox holds it empty or not at all, and the engine writes there. Only a
 // place the env names is mounted: a capture taken before the place was
 // made at capture (cachedirSubdirs) has no mount point for it in the
-// read-only rox.
-func (m *Mutator) cacheScratchMounts(envs []corev1.EnvVar) []corev1.VolumeMount {
+// read-only rox. A place main mounts itself keeps the pod's mount, as at
+// capture (cacheDirSubdirMounts): a second mount there is rejected.
+func (m *Mutator) cacheScratchMounts(main *corev1.Container, envs []corev1.EnvVar) []corev1.VolumeMount {
 	var out []corev1.VolumeMount
 	for _, d := range slices.Sorted(maps.Values(CachedirScratchDirs)) {
 		at := path.Join(path.Clean(m.CacheDir), d)
+		if slices.ContainsFunc(main.VolumeMounts, func(vm corev1.VolumeMount) bool { return path.Clean(vm.MountPath) == at }) {
+			continue // the pod mounts its own volume there
+		}
 		for _, e := range envs {
 			if e.ValueFrom == nil && pathUnder(path.Clean(e.Value), at) {
 				out = append(out, corev1.VolumeMount{Name: cacheScratchVolumeName, MountPath: at, SubPath: d})

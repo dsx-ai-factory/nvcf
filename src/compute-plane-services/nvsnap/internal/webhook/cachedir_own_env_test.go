@@ -187,7 +187,48 @@ func TestCachedirRestore_ScratchDirsWritable(t *testing.T) {
 // may have no mount point for it.
 func TestCachedirRestore_NoScratchMountUnlessNamed(t *testing.T) {
 	m := &Mutator{CacheDir: "/opt/nvsnap"}
-	for _, vm := range m.cacheScratchMounts([]corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"}}) {
+	for _, vm := range m.cacheScratchMounts(&corev1.Container{}, []corev1.EnvVar{{Name: "TORCHINDUCTOR_CACHE_DIR", Value: "/opt/nvsnap/cache/torchinductor"}}) {
 		t.Errorf("scratch mount without a stamped name: %v", vm)
+	}
+}
+
+// A workload that mounts its own volume at a scratch place keeps it: the
+// restore adds no second mount there (a duplicate mountPath is rejected by
+// the API server) and no scratch volume nothing mounts.
+func TestCachedirRestore_ScratchKeepsTheWorkloadsMount(t *testing.T) {
+	m := &Mutator{
+		CacheDir: "/opt/nvsnap",
+		L2Backend: &stubL2Backend{mountResult: checkpointstore.PodMount{
+			Volume: corev1.Volume{Name: "x", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox-abc"}}},
+		}},
+	}
+	stamped := map[string]string{"TORCHINDUCTOR_CACHE_DIR": "/opt/nvsnap/cache/torchinductor"}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: "ns"},
+		Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "own", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}}}
+	c := corev1.Container{Name: "vllm"}
+	for name, d := range CachedirScratchDirs {
+		stamped[name] = path.Join(m.CacheDir, d)
+		c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: "own", MountPath: path.Join(m.CacheDir, d) + "/", SubPath: d})
+	}
+	pod.Spec.Containers = []corev1.Container{c}
+	patches, err := m.tryL2CacheDir(context.Background(), pod, "abc", checkpointstore.Manifest{Hash: "abc", CaptureMethod: "cachedir", CacheEnv: stamped})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := applyPatches(t, pod, patches)
+	seen := map[string]bool{}
+	for _, vm := range got.Spec.Containers[0].VolumeMounts {
+		mp := path.Clean(vm.MountPath)
+		if seen[mp] {
+			t.Errorf("duplicate mountPath %s: %v", mp, got.Spec.Containers[0].VolumeMounts)
+		}
+		seen[mp] = true
+		if vm.Name == cacheScratchVolumeName {
+			t.Errorf("a scratch mount over the workload's own: %v", vm)
+		}
+	}
+	if volumeNamed(got, cacheScratchVolumeName) != nil {
+		t.Errorf("a scratch volume nothing mounts: %v", got.Spec.Volumes)
 	}
 }
