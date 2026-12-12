@@ -477,6 +477,8 @@ func failedResponseHTTPError(body json.RawMessage) error {
 type nativeResponsesTerminal struct {
 	body  json.RawMessage
 	usage *openairesponses.ResponseUsage
+	// failed is true when the terminal event is response.failed.
+	failed bool
 }
 
 // nativeResponsesStream is what the gateway keeps from a relayed Responses
@@ -588,7 +590,12 @@ func consumeNativeResponsesSSE(
 		if stream.captureUpstreamError(eventType, eventBlock.Bytes()) {
 			return stream, nil
 		}
+		firstOutput := stream.firstOutput
 		stream.observe(eventBlock.Bytes())
+		if stream.terminal == nil {
+			// The cut-off block is dropped, so it is not the client's first output.
+			stream.firstOutput = firstOutput
+		}
 		if stream.terminal != nil {
 			if !bytes.HasSuffix(eventBlock.Bytes(), []byte("\n")) {
 				eventBlock.WriteByte('\n')
@@ -679,7 +686,10 @@ func nativeResponsesTerminalFromEvent(eventType string, event nativeResponsesEve
 	var response struct {
 		Usage *openairesponses.ResponseUsage `json:"usage"`
 	}
-	terminal := &nativeResponsesTerminal{body: event.Response}
+	terminal := &nativeResponsesTerminal{
+		body:   event.Response,
+		failed: eventType == openairesponses.EventTypeResponseFailed,
+	}
 	if err := json.Unmarshal(event.Response, &response); err == nil {
 		terminal.usage = response.Usage
 	}
@@ -737,7 +747,7 @@ func (h *ResponsesHandlers) recordNativeResponsesStreamTimes(
 	ctx := c.UserContext()
 	functionID := telemetry.FunctionIDAttribute(requestFunctionID(c))
 	status := "success"
-	if readErr != nil || stream.terminal == nil {
+	if readErr != nil || stream.terminal == nil || stream.terminal.failed {
 		status = "error"
 	}
 	telemetry.RecordWithContext(

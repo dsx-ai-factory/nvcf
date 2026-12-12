@@ -34,34 +34,42 @@ import (
 func TestCreateResponseStream_FirstOutputEvent_RecordsStreamHistograms(t *testing.T) {
 	const created = "event: response.created\n" +
 		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_1","object":"response","status":"in_progress","created_at":1,"model":"company-name/model-name","output":[]}}` + "\n\n"
+	const textDelta = "event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hi"}` + "\n\n"
 	const completed = "event: response.completed\n" +
 		`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","status":"completed","created_at":1,"model":"company-name/model-name","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}` + "\n\n"
+	const failed = "event: response.failed\n" +
+		`data: {"type":"response.failed","sequence_number":2,"response":{"id":"resp_1","object":"response","status":"failed","created_at":1,"model":"company-name/model-name","output":[],"error":{"code":"server_error","message":"boom"}}}` + "\n\n"
 
 	tests := []struct {
 		name           string
-		firstEvent     string
+		body           string
+		wantStatus     string
 		wantFirstToken bool
 	}{
-		{
-			name: "text first",
-			firstEvent: "event: response.output_text.delta\n" +
-				`data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg_1","output_index":0,"content_index":0,"delta":"hi"}` + "\n\n",
-			wantFirstToken: true,
-		},
+		{name: "text first", body: created + textDelta + completed, wantStatus: "success", wantFirstToken: true},
 		{
 			name: "reasoning first",
-			firstEvent: "event: response.reasoning_summary_text.delta\n" +
-				`data: {"type":"response.reasoning_summary_text.delta","sequence_number":1,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"think"}` + "\n\n",
+			body: created + "event: response.reasoning_summary_text.delta\n" +
+				`data: {"type":"response.reasoning_summary_text.delta","sequence_number":1,"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"think"}` + "\n\n" +
+				completed,
+			wantStatus:     "success",
 			wantFirstToken: true,
 		},
 		{
 			name: "function call first",
-			firstEvent: "event: response.function_call_arguments.delta\n" +
-				`data: {"type":"response.function_call_arguments.delta","sequence_number":1,"item_id":"fc_1","output_index":0,"delta":"{\"a\""}` + "\n\n",
+			body: created + "event: response.function_call_arguments.delta\n" +
+				`data: {"type":"response.function_call_arguments.delta","sequence_number":1,"item_id":"fc_1","output_index":0,"delta":"{\"a\""}` + "\n\n" +
+				completed,
+			wantStatus:     "success",
 			wantFirstToken: true,
 		},
 		// A stream with no output event has no first token.
-		{name: "no output", firstEvent: "", wantFirstToken: false},
+		{name: "no output", body: created + completed, wantStatus: "success", wantFirstToken: false},
+		{name: "response failed", body: created + textDelta + failed, wantStatus: "error", wantFirstToken: true},
+		{name: "no terminal event", body: created + textDelta, wantStatus: "error", wantFirstToken: true},
+		// The client never receives a delta cut off at the end of the stream.
+		{name: "cut-off first delta", body: created + strings.TrimSuffix(textDelta, "\n\n"), wantStatus: "error", wantFirstToken: false},
 	}
 
 	for _, tt := range tests {
@@ -77,7 +85,7 @@ func TestCreateResponseStream_FirstOutputEvent_RecordsStreamHistograms(t *testin
 
 			handlers := NewHandlers(config.Default(), &stubResponsesProvider{
 				proxyHeader: http.Header{echo.HeaderContentType: []string{"text/event-stream"}},
-				proxyBody:   created + tt.firstEvent + completed,
+				proxyBody:   tt.body,
 			}, nil)
 			e := echo.New()
 			e.Use(NewContextMiddleware(config.Default()))
@@ -93,7 +101,7 @@ func TestCreateResponseStream_FirstOutputEvent_RecordsStreamHistograms(t *testin
 
 			metrics := collectMetrics(t, reader)
 			assertMetricHasAttributes(t, metrics, "llm_api_gateway_stream_duration_seconds",
-				map[string]string{"endpoint": "/v1/responses", "status": "success", "function_id": "fn-chat"})
+				map[string]string{"endpoint": "/v1/responses", "status": tt.wantStatus, "function_id": "fn-chat"})
 			firstToken := map[string]string{"endpoint": "/v1/responses", "function_id": "fn-chat"}
 			if tt.wantFirstToken {
 				assertMetricHasAttributes(t, metrics, "llm_api_gateway_stream_first_token_seconds", firstToken)
@@ -102,7 +110,7 @@ func TestCreateResponseStream_FirstOutputEvent_RecordsStreamHistograms(t *testin
 			for _, metric := range metrics {
 				if metric.Name == "llm_api_gateway_stream_first_token_seconds" &&
 					metricDataHasAttributes(metric.Data, firstToken) {
-					t.Fatalf("first token recorded for a stream with no output event: %#v", metric.Data)
+					t.Fatalf("first token recorded for a stream with no relayed output event: %#v", metric.Data)
 				}
 			}
 		})
