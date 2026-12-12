@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/fsaccess"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/modelvolume"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
@@ -1597,6 +1598,47 @@ type cachedirServeSet struct {
 	files, dirs map[string]bool
 }
 
+// servedCaptureFiles lists the files, relative to the capture tree, that
+// a cachedir capture's manifest names, or an error for a capture the
+// receiving side would refuse. A namespace cold capture (NSColdCapturePrefix)
+// has its own manifest: every entry must lie in the compile caches
+// (nsColdAllows); the receiver checks each file's sha256
+// (verifyNSColdCapture). Any other is a v1 capture (validCachedirCapture).
+func servedCaptureFiles(id, dir string) ([]string, error) {
+	if !strings.HasPrefix(id, webhook.NSColdCapturePrefix) {
+		man, err := validCachedirCapture(dir)
+		if err != nil {
+			return nil, err
+		}
+		files := make([]string, 0, len(man.Files))
+		for _, f := range man.Files {
+			files = append(files, f.Path)
+		}
+		return files, nil
+	}
+	b, err := os.ReadFile(filepath.Join(dir, cachedirManifestFile)) //nolint:gosec // a capture directory
+	if err != nil {
+		return nil, err
+	}
+	var man nsColdManifest
+	if err := json.Unmarshal(b, &man); err != nil {
+		return nil, err
+	}
+	if man.Version != nsColdManifestVersion {
+		return nil, fmt.Errorf("namespace cold capture manifest version %d", man.Version)
+	}
+	var files []string
+	for _, e := range man.Entries {
+		if !nsColdAllows(e.Path, e.Type == fsaccess.TypeDir) {
+			return nil, fmt.Errorf("%s is outside the compile caches", e.Path)
+		}
+		if e.Type == fsaccess.TypeFile {
+			files = append(files, path.Clean(e.Path))
+		}
+	}
+	return files, nil
+}
+
 // cachedirServed returns what of checkpoint id the peer API may serve,
 // by slash-separated path under the checkpoint and whether it is a
 // directory; nil for a cachedir capture the receiving side would refuse
@@ -1616,14 +1658,14 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 	}
 	set, ok := cachedirServeSets.Load(dir)
 	if s, _ := set.(cachedirServeSet); fresh || !ok || s.manifest != inodeOf(fi) || !s.mtime.Equal(fi.ModTime()) {
-		man, err := validCachedirCapture(dir)
+		listed, err := servedCaptureFiles(id, dir)
 		if err != nil {
 			cachedirServeSets.Delete(dir)
 			return nil, true
 		}
 		s = cachedirServeSet{manifest: inodeOf(fi), mtime: fi.ModTime(), files: map[string]bool{cachedirManifestFile: true}, dirs: map[string]bool{".": true}}
-		for _, f := range man.Files {
-			p := path.Join(webhook.FallbackCaptureTree, f.Path)
+		for _, f := range listed {
+			p := path.Join(webhook.FallbackCaptureTree, f)
 			s.files[p] = true
 			for d := path.Dir(p); !s.dirs[d]; d = path.Dir(d) {
 				s.dirs[d] = true
