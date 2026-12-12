@@ -503,7 +503,8 @@ func TestStringCompoundEnvValue(t *testing.T) {
 		fake(`run --password 'alpha `, "QzFlagPw9\r\nnext"): "run --password '[REDACTED]'\r\nnext",
 		fake(`DB_PASSWORD_ENC="alpha `, "QzEnvPw9\r\nnext"): "DB_PASSWORD_ENC=\"[REDACTED]\"\r\nnext",
 		fake(`DB_PASSWORD_ENC='alpha `, "QzEnvPw9\r\nnext"): "DB_PASSWORD_ENC='[REDACTED]'\r\nnext",
-		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next"):           "DB_PASSWORD_ENC=[REDACTED] next",
+		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next"):           "DB_PASSWORD_ENC=[REDACTED]",
+		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next\nNEXT=1"):   "DB_PASSWORD_ENC=[REDACTED]\nNEXT=1",
 	} {
 		if got := String(in); got != want {
 			t.Errorf("String(%q) = %q, want %q", in, got, want)
@@ -566,13 +567,17 @@ func TestStringSlashedUserinfoSpanBoundaries(t *testing.T) {
 	}
 }
 
-// A compound name's value that is already the mark is not read as an
-// array again: what follows it stays.
+// A compound name's unquoted value is replaced to its segment's end, so
+// String is idempotent on it, and a value that already holds the mark
+// does not keep what follows it (API_TOKEN_V2=[REDACTED] v).
 func TestStringIdempotentOnARedactedCompoundEnvValue(t *testing.T) {
 	for in, want := range map[string]string{
-		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next"):   "DB_PASSWORD_ENC=[REDACTED] next",
-		fake("SECRET_KEY_BASE: ", "QzEnvPw9\tnext"): "SECRET_KEY_BASE: [REDACTED]\tnext",
-		fake(`SECRET_KEY_BASE=["a`, `QzEnvPw9"] x`): "SECRET_KEY_BASE=[REDACTED]",
+		fake("DB_PASSWORD_ENC=", "QzEnvPw9 next"):               "DB_PASSWORD_ENC=[REDACTED]",
+		fake("SECRET_KEY_BASE: ", "QzEnvPw9\tnext"):             "SECRET_KEY_BASE: [REDACTED]",
+		fake("API_TOKEN_V2=[REDACTED] ", "QzEnvPw9"):            "API_TOKEN_V2=[REDACTED]",
+		fake("DB_PASSWORD_ENC=[REDACTED],", "QzEnvPw9"):         "DB_PASSWORD_ENC=[REDACTED]",
+		fake(`DB_PASSWORD_ENC=x\nSECRET_KEY_BASE=`, "QzEnvPw9"): `DB_PASSWORD_ENC=[REDACTED]\nSECRET_KEY_BASE=[REDACTED]`,
+		fake(`SECRET_KEY_BASE=["a`, `QzEnvPw9"] x`):             "SECRET_KEY_BASE=[REDACTED]",
 	} {
 		got := String(in)
 		if got != want {
@@ -623,5 +628,23 @@ func TestStringSlashedUserinfoIsLinear(t *testing.T) {
 		if strings.Contains(got, "u:p/x;") {
 			t.Errorf("slashedUserinfos(%d bytes) keeps a userinfo", len(in))
 		}
+	}
+}
+
+// A YAML block scalar whose last line ends in "\r" does not hide the next
+// one: its key starts after that "\r".
+func TestStringBlockScalarAfterACRLFBlock(t *testing.T) {
+	in := "secret: |\n  QzBlockA1\n  more(\r\nsecret: |\n  QzBlockB2\n  more"
+	if out := String(in); strings.Contains(out, "QzBlock") {
+		t.Errorf("String(%q) = %q, leaks a block's value", in, out)
+	}
+}
+
+// A YAML block scalar's key is on its own line: one line's text does not
+// make the next line's key part of it, so a block after a block is found.
+func TestStringBlockScalarKeyStaysOnItsLine(t *testing.T) {
+	in := "next: 1\"\nsecret: |\n  QzBlockA1\n  more\n\"secret: |\n  QzBlockB2\n  more,"
+	if out := String(in); strings.Contains(out, "QzBlock") {
+		t.Errorf("String(%q) = %q, leaks a block's value", in, out)
 	}
 }

@@ -30,11 +30,23 @@
 // body lines, and tokens by their shape. Terminal escapes are removed
 // first.
 //
+// A value never runs past a line, real or escaped (\n, \r, \r\n, \t):
+// the text is redacted a segment at a time. A key starts a segment or
+// follows a boundary: a space, a bracket, a parenthesis, a brace, a comma,
+// a semicolon, a quote or an "=". A value that ran on into the next key
+// stops there, and that key's value is found too. TestStringProperties
+// holds String to this over generated texts: no planted secret is left,
+// String is idempotent, and its time is linear.
+//
 // Known limits: a key ending in "key" names a secret, so a cache key's
 // value (cache_key=…) is replaced too; a bare line of 60 to 76 base64
 // characters is taken for a key's body, so a 64-hex digest alone on its
-// line is replaced; and a credential of no known shape (a bare password, a
-// DSN's, curl -u's) is kept.
+// line is replaced; a credential of no known shape (a bare password, a
+// DSN's, curl -u's) is kept; a key glued to the text before it by no
+// boundary (a value's letters run into it: abcAPI_TOKEN: v) is part of
+// that value, so its own value may be kept; an unquoted compound
+// variable's value (DB_PASSWORD_ENC=…) is replaced to its segment's end;
+// and a quoted value holding an escaped line break is cut there.
 package redact
 
 import (
@@ -60,35 +72,20 @@ var userinfoRE = regexp.MustCompile(`(?i)((?:\b[a-z][a-z0-9+.-]*:)?//[^\s/?#@:"'
 // key is still a key.
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
-// secretEnvName is an environment name with a secret word inside it, not
-// only at its end (SECRET_KEY_BASE, DB_PASSWORD_ENC), and its value.
-var secretEnvNameRE = regexp.MustCompile(`\b((?:[A-Z0-9]+_)*(?:SECRETS?|PASSWORDS?|PASSWD|TOKENS?|API_?KEYS?|PRIVATE_KEYS?|CREDENTIALS?)(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*["']?)[^\s"']+`)
-
-// secretEnvNameWhole is the same name with a value the pattern above would
-// cut short: quoted ("…" or '…', to its closing quote or the line's end)
-// or structured ({…} or […], to the line's end). It is replaced whole. A
-// line's end may be CRLF: Go's $ is before the \n only, so the \r is
-// matched and put back (${2}), here and in the quoted patterns below.
+// secretEnvNameWhole is an environment name with a secret word inside it,
+// not only at its end (SECRET_KEY_BASE, DB_PASSWORD_ENC), and its whole
+// value: quoted ("…" or '…', to its closing quote or the segment's end),
+// or else to the segment's end (a value, an array or an object, and what
+// follows it on its line). Unquoted, its end cannot be told, and taking
+// the rest keeps String idempotent: its own output (NAME=[REDACTED]) is
+// the same shape as text that holds more after the mark.
 var secretEnvNameWhole = []struct {
 	re   *regexp.Regexp
 	with string
 }{
-	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + Mark + "\"" + "${2}"},
-	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + Mark + "'" + "${2}"},
-	{regexp.MustCompile(`(?m)\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)[\[{][^\r\n]*`), "${1}" + Mark},
-}
-
-// replaceWhole is s with each secretEnvNameWhole match replaced, except a
-// value that is already Mark (to its end or a space): it is not read as
-// an array again, so what follows it stays and String is idempotent.
-func replaceWhole(re *regexp.Regexp, with, s string) string {
-	return re.ReplaceAllStringFunc(s, func(m string) string {
-		sub := re.FindStringSubmatchIndex(m)
-		if v := m[sub[3]:]; strings.HasPrefix(v, Mark) && (len(v) == len(Mark) || v[len(Mark)] == ' ' || v[len(Mark)] == '\t') {
-			return m
-		}
-		return re.ReplaceAllString(m, with)
-	})
+	{regexp.MustCompile(`\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)"(?:[^"\\]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\""},
+	{regexp.MustCompile(`\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)'(?:[^'\\]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'"},
+	{regexp.MustCompile(`\b((?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:][ \t]*)[^"'\s].*`), "${1}" + Mark},
 }
 
 // secretEnvWords are the secret words secretEnvName finds inside a name.
@@ -127,7 +124,7 @@ var base64RunRE = regexp.MustCompile(`(?m)^(?:[A-Za-z0-9+/]{40,}={0,2}\r?\n)+[A-
 
 // blockScalar is a YAML block scalar (|, >-, ...) under a key that names
 // a secret: its value is the more indented lines that follow.
-var blockScalarRE = regexp.MustCompile(`(?im)^([ \t]*(?:-[ \t]+)?["']?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*\r?$`)
+var blockScalarRE = regexp.MustCompile(`(?im)(?:^|\r)([ \t]*(?:[^\r\n]*?(?:[ \t\[\](){},;"'=]|\\[nrt]))?(?:-[ \t]+)?["']?[\w.-]*` + secretKeys + `\\?["']?[ \t]*:[ \t]*)[|>][-+0-9]*[ \t]*\r?$`)
 
 // structured is a key that names a secret, then an array or an object:
 // its whole value is replaced, however it nests or wraps.
@@ -146,9 +143,12 @@ var basicRE = regexp.MustCompile(`(?i)\b(basic[ \t]+)([A-Za-z0-9._~+/=-]+)`)
 var patterns = []struct {
 	re   *regexp.Regexp
 	with string
+	// cut: the value (after group 1) is unquoted; it is redacted by
+	// redactValue, so the keys it ran into stay keys.
+	cut bool
 }{
 	// An HTTP bearer credential, however short.
-	{regexp.MustCompile(`(?i)\b(bearer[ \t]+)[A-Za-z0-9._~+/=-]+`), "${1}" + Mark},
+	{regexp.MustCompile(`(?i)\b(bearer[ \t]+)[A-Za-z0-9._~+/=-]+`), "${1}" + Mark, false},
 	// A key that names a secret, then its quoted value, whole: "…" or '…',
 	// escaped characters (\" in JSON) included; and, in JSON nested in a
 	// JSON string, \"…\" after a key quoted \"…\".
@@ -156,28 +156,23 @@ var patterns = []struct {
 	// quotes (\\\") and backslashes (\\\\) do not close it.
 	// A value a cut left unclosed (its closing quote cut off) is redacted
 	// to its line's end, a lone backslash the cut left last included.
-	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:\\"|\\?(\r?)$)`), "${1}\\\"" + Mark + "\\\"" + "${2}"},
-	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + Mark + "\"" + "${2}"},
-	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + Mark + "'" + "${2}"},
-	// A key that names a secret, then its value: HF_TOKEN=…, "password": …,
-	// sig=…, AccountKey=…; not max_tokens=…, whose key does not end in one.
-	// The value ends at an escaped quote (\" closes a nested one); any other
-	// backslash is part of it.
-	{regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?` + sep + `\\?["']?)(?:[^\s"',;&}\\]|\\[^\s"'])+`), "${1}" + Mark},
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:\\"|\\?(\r?)$)`), "${1}\\\"" + Mark + "\\\"" + "${2}", false},
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + Mark + "\"" + "${2}", false},
+	{regexp.MustCompile(`(?im)([\w.-]*` + secretKeys + `\\?["']?` + sep + `)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + Mark + "'" + "${2}", false},
 	// The same, URL-encoded: password%3D…, %22api_key%22%3A%22…%22.
-	{regexp.MustCompile(`(?i)([\w.%-]*` + secretKeys + `(?:%22|%27)?%3[ad](?:%22|%27|%20)*)(?:[^\s&"'%]|%(?:[013-9a-f][0-9a-f]|2[013-57-9a-f]))+`), "${1}" + Mark},
+	{regexp.MustCompile(`(?i)([\w.%-]*` + secretKeys + `(?:%22|%27)?%3[ad](?:%22|%27|%20)*)(?:[^\s&"'%]|%(?:[013-9a-f][0-9a-f]|2[013-57-9a-f]))+`), "${1}" + Mark, true},
 	// A command-line flag that names a secret, then its value: --token …
 	// (a value may start with one dash); and docker login -p …. A quoted
 	// value a cut left unclosed is redacted to its line's end, a lone
 	// backslash the cut left last included.
-	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)"(?:[^"\\\r\n]|\\.)*(?:"|\\?(\r?)$)`), "${1}\"" + Mark + "\"" + "${2}"},
-	{regexp.MustCompile(`(?im)(\s--?[\w-]*` + secretKeys + `\s+)'(?:[^'\\\r\n]|\\.)*(?:'|\\?(\r?)$)`), "${1}'" + Mark + "'" + "${2}"},
-	{regexp.MustCompile(`(?i)(\s--?[\w-]*` + secretKeys + `\s+)(?:[^\s"'-]|-[^\s-])\S*`), "${1}" + Mark},
-	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))\S+`), "${1}" + Mark},
+	{regexp.MustCompile(`(?i)((?:^|[\s\[\](){},;"'=])--?[\w-]*` + secretKeys + `\s+)"(?:[^"\\]|\\.)*(?:"|\\?$)`), "${1}\"" + Mark + "\"", false},
+	{regexp.MustCompile(`(?i)((?:^|[\s\[\](){},;"'=])--?[\w-]*` + secretKeys + `\s+)'(?:[^'\\]|\\.)*(?:'|\\?$)`), "${1}'" + Mark + "'", false},
+	{regexp.MustCompile(`(?i)((?:^|[\s\[\](){},;"'=])--?[\w-]*` + secretKeys + `\s+)(?:[^\s"'-]|-[^\s-])\S*`), "${1}" + Mark, true},
+	{regexp.MustCompile(`(?i)(\bdocker[ \t]+login\b[^\r\n]*?[ \t](?:-p|--password)(?:[ \t]+|=))\S+`), "${1}" + Mark, true},
 	// Tokens by their shape: NGC, Hugging Face, GitHub, GitLab, Slack, AWS
 	// access key IDs, OpenAI-style, Stripe, Google API keys and OAuth
 	// tokens, npm, PyPI, SendGrid, Vault, DigitalOcean, JWTs.
-	{regexp.MustCompile(`\b(?:nvapi-[\w-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xoxe\.xox\w-[\w-]{10,}|xox[abposre]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[\w-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|AIza[\w-]{35}|ya29\.[\w-]{20,}|npm_[A-Za-z0-9]{36,}|pypi-[\w-]{40,}|SG\.[\w-]{16,}\.[\w-]{16,}|hvs\.[\w-]{20,}|dop_v1_[a-f0-9]{64}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})`), Mark},
+	{regexp.MustCompile(`\b(?:nvapi-[\w-]{20,}|hf_[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|xoxe\.xox\w-[\w-]{10,}|xox[abposre]-[\w-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|sk-[\w-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|AIza[\w-]{35}|ya29\.[\w-]{20,}|npm_[A-Za-z0-9]{36,}|pypi-[\w-]{40,}|SG\.[\w-]{16,}\.[\w-]{16,}|hvs\.[\w-]{20,}|dop_v1_[a-f0-9]{64}|eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,})`), Mark, false},
 }
 
 // envSecret is a NAME_THAT_NAMES_A_SECRET and its value, separated by
@@ -185,21 +180,139 @@ var patterns = []struct {
 // a credential's shape (tokenLike), so prose naming the variable stays.
 var envSecretRE = regexp.MustCompile(`\b([A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)[ \t]+)([^\s=:]\S*)`)
 
+// keyValue is a key that names a secret, then its value: HF_TOKEN=…,
+// "password": …, sig=…, AccountKey=…; not max_tokens=…, whose key does
+// not end in one. The value ends at an escaped quote (\" closes a nested
+// one); any other backslash is part of it (values).
+var keyValueRE = regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\?["']?` + sep + `\\?["']?)(?:[^\s"',;&}\\]|\\[^\s"'])+`)
+
+// trailingKeyRE is what ends a text when a value, a header's value, a
+// URL's query or a userinfo span ran on into the next key (abc/token: v,
+// ?y=1;Proxy-Authorization: v): a key that names a secret and its
+// separator, a flag that names one, a NAME_THAT_NAMES_A_SECRET, Bearer,
+// Basic or docker (of docker login), then any spaces.
+var trailingKeyRE = regexp.MustCompile(`(?i:(?:[\w.-]*` + secretKeys + `\\?["']?\s*(?:=>|[:=])|--?[\w-]*` + secretKeys + `|\b(?:bearer|basic|docker))\s*$)` +
+	`|\b(?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:]\s*$` +
+	`|\b[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)\s*$`)
+
+// innerKey is one of the same keys within a value, after a boundary (a
+// space, a bracket, a parenthesis, a brace, a comma, a semicolon, a quote
+// or an "="), its value after it: a value that ran on into the next key
+// and its value (--password=v{[docker login -p v, password%3Dv{,--api-key
+// 'v'). Group 1 is the key.
+// innerKey is the alternation of innerKeyRE's keys.
+var innerKey = `(?i:[\w.-]*` + secretKeys + `\\?["']?\s*(?:=>|[:=]|%3[ad])|--?[\w-]*` + secretKeys + `[\s=]|(?:bearer|basic)\s|docker[ \t]+login\b)|\b(?:[A-Z0-9]+_)*` + secretEnvWords + `(?:_[A-Z0-9]+)+[ \t]*[=:]|\b[A-Z0-9]+(?:_[A-Z0-9]+)*_(?:TOKEN|SECRETS?|PASSW(?:OR)?DS?|PASSPHRASE|PWD|KEYS?|CREDENTIALS?|AUTH|SIG|SIGNATURE|SAS|PASS)[ \t]`
+
+var innerKeyRE = regexp.MustCompile(`[\s\[\](){},;"'=](` + innerKey + `)`)
+
+// boundaries are the bytes innerKeyRE takes before a key.
+const boundaries = " \t[](){},;\"'="
+
+// cutTrailing is where v's trailing key starts (trailingKeyRE), if one
+// does after v's start; len(v) otherwise.
+func cutTrailing(v string) int {
+	end := len(v)
+	if k := trailingKeyRE.FindStringIndex(v); k != nil && k[0] > 0 {
+		end = k[0]
+	}
+	return backOff(v, end)
+}
+
+// backOff moves end back over the boundaries before it, so the key at end
+// keeps the boundary its own pattern needs; not into a Mark (its "]").
+func backOff(v string, end int) int {
+	for end > 0 && end < len(v) && strings.IndexByte(boundaries, v[end-1]) >= 0 && !strings.HasSuffix(v[:end], Mark) {
+		end--
+	}
+	return end
+}
+
+// cutAtKey is how much of v is a value: all of it, or up to the first key
+// it ran into, after its start (innerKeyRE), or at its end
+// (trailingKeyRE). What follows is left for its own pattern; segment runs
+// until nothing changes, so it is found whichever pass finds it.
+func cutAtKey(v string) int {
+	if k := innerKeyRE.FindStringSubmatchIndex(v); k != nil {
+		v = v[:backOff(v, k[2])]
+	}
+	return cutTrailing(v)
+}
+
+// redactValue is value v redacted: Mark, and when v ran on into other
+// keys (innerKeyRE), each of them, its boundary kept, followed by Mark
+// for its own value; a key it ends in (trailingKeyRE) is kept. One pass:
+// the keys are found together, so a long value is not scanned again per
+// key.
+func redactValue(v string) string {
+	end := cutTrailing(v)
+	head := v[:end]
+	var b strings.Builder
+	prev := 0
+	for _, k := range innerKeyRE.FindAllStringSubmatchIndex(head, -1) {
+		at := backOff(head, k[2])
+		if at > prev {
+			b.WriteString(Mark)
+		}
+		if at < prev {
+			at = prev
+		}
+		b.WriteString(head[at:k[3]])
+		prev = k[3]
+	}
+	if prev < len(head) {
+		b.WriteString(Mark)
+	}
+	return b.String() + v[end:]
+}
+
+// values replaces the value in each match of re (from group 1's end to
+// the match's end) by redactValue, unless keep says to keep it: a value
+// that ran on into the next keys (password=abc/token: v, the value cut at
+// a space) leaves those keys as keys of their own. A key the value ends
+// in is searched again, as its value follows it; a value is not scanned
+// again per key.
+func values(s string, re *regexp.Regexp, keep func(v string) bool) string {
+	var b strings.Builder
+	for pos := 0; ; {
+		m := re.FindStringSubmatchIndex(s[pos:])
+		if m == nil {
+			b.WriteString(s[pos:])
+			return b.String()
+		}
+		valStart, end := pos+m[3], pos+m[1]
+		if keep != nil && keep(s[valStart:end]) {
+			b.WriteString(s[pos:end])
+			pos = end
+			continue
+		}
+		end = valStart + cutTrailing(s[valStart:end])
+		b.WriteString(s[pos:valStart])
+		b.WriteString(redactValue(s[valStart:end]))
+		pos = end
+	}
+}
+
 // String is s with its URLs cut to scheme, host and path, and anything
 // else that looks like a credential replaced by Mark. It is idempotent.
+//
+// A value never runs past a line: what spans lines (a private key, a run
+// of base64 lines, a YAML block scalar, an array or an object under a
+// secret key) is replaced first (multiLine); then the text is cut into
+// segments at its line breaks, real (\n, \r\n, \r) or escaped (the two
+// characters \n, \r, \r\n, \t), each segment is redacted alone
+// (segment), and the separators are put back as they were.
 func String(s string) string {
 	if s == "" {
 		return s
 	}
 	s = ansiRE.ReplaceAllString(s, "")
-	s = userinfoRE.ReplaceAllString(s, "${1}"+Mark+"@")
-	s = slashedUserinfos(s)
-	for _, p := range secretEnvNameWhole {
-		s = replaceWhole(p.re, p.with, s)
-	}
-	s = secretEnvNameRE.ReplaceAllString(s, "${1}"+Mark)
-	s = urlRE.ReplaceAllStringFunc(s, allowURL)
-	s = barePathRE.ReplaceAllString(s, "${1}${2}?"+Mark)
+	return bySegment(multiLine(s), segment)
+}
+
+// multiLine replaces what spans lines: private keys and their bodies, runs
+// of base64 lines, YAML block scalars and arrays or objects under a key
+// that names a secret.
+func multiLine(s string) string {
 	for _, p := range keyPatterns {
 		s = p.re.ReplaceAllString(s, p.with)
 	}
@@ -211,7 +324,93 @@ func String(s string) string {
 		return strings.Join(lines, "\n")
 	})
 	s = blockScalars(s)
-	s = structuredValues(s)
+	return structuredValues(s)
+}
+
+// bySegment is s with f applied to each of its segments: the text between
+// its separators (sepLen), which are kept byte for byte.
+func bySegment(s string, f func(string) string) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(s); {
+		n := sepLen(s, i)
+		if n == 0 {
+			i++
+			continue
+		}
+		b.WriteString(f(s[start:i]))
+		b.WriteString(s[i : i+n])
+		i += n
+		start = i
+	}
+	if start == 0 {
+		return f(s)
+	}
+	b.WriteString(f(s[start:]))
+	return b.String()
+}
+
+// sepLen is the length of the separator at s[i], or 0: a real line break
+// (\n, \r\n, \r) or an escaped one, or an escaped tab (the characters
+// \n, \r\n, \r, \t).
+func sepLen(s string, i int) int {
+	switch s[i] {
+	case '\n':
+		return 1
+	case '\r':
+		if i+1 < len(s) && s[i+1] == '\n' {
+			return 2
+		}
+		return 1
+	case '\\':
+		if i+1 >= len(s) {
+			return 0
+		}
+		switch s[i+1] {
+		case 'n', 't':
+			return 2
+		case 'r':
+			if strings.HasPrefix(s[i+2:], `\n`) {
+				return 4
+			}
+			return 2
+		}
+	}
+	return 0
+}
+
+// segment redacts one segment: a line, with no separator in it.
+func segment(s string) string {
+	// A value cut at the next key leaves that key to a pass that may have
+	// run already: run again until nothing changes (at most
+	// segmentPasses). A segment with nothing to redact takes one pass.
+	for i := 0; i < segmentPasses; i++ {
+		out := segmentOnce(s)
+		if out == s {
+			return out
+		}
+		s = out
+	}
+	return s
+}
+
+// segmentPasses bounds segment's passes: each pass cuts off at least one
+// key's value, and a text with more keys than that glued value to value
+// is redacted from where the last pass stopped.
+const segmentPasses = 4
+
+// segmentOnce is one pass of segment.
+func segmentOnce(s string) string {
+	if s == "" {
+		return s
+	}
+	s = userinfoRE.ReplaceAllString(s, "${1}"+Mark+"@")
+	s = slashedUserinfos(s)
+	for _, p := range secretEnvNameWhole {
+		s = p.re.ReplaceAllString(s, p.with)
+	}
+	s = urlRE.ReplaceAllStringFunc(s, allowURL)
+	s = barePaths(s)
 	s = headerValues(s)
 	s = basicRE.ReplaceAllStringFunc(s, func(m string) string {
 		sm := basicRE.FindStringSubmatch(m)
@@ -220,17 +419,32 @@ func String(s string) string {
 		}
 		return sm[1] + Mark
 	})
-	for _, p := range patterns {
-		s = p.re.ReplaceAllString(s, p.with)
-	}
-	return envSecretRE.ReplaceAllStringFunc(s, func(m string) string {
-		sm := envSecretRE.FindStringSubmatch(m)
-		if !tokenLike(sm[2]) {
-			return m
+	for i, p := range patterns {
+		if i == keyValueAt {
+			s = values(s, keyValueRE, nil)
 		}
-		return sm[1] + Mark
+		if !p.cut {
+			s = p.re.ReplaceAllString(s, p.with)
+			continue
+		}
+		s = values(s, p.re, nil)
+	}
+	return values(s, envSecretRE, func(v string) bool { return !tokenLike(v) })
+}
+
+// barePaths replaces the query and fragment of each barePath, to the
+// next key it ran into (cutAtKey).
+func barePaths(s string) string {
+	return barePathRE.ReplaceAllStringFunc(s, func(m string) string {
+		sm := barePathRE.FindStringSubmatchIndex(m)
+		query := m[sm[5]:]
+		return m[:sm[5]] + "?" + Mark + query[cutAtKey(query):]
 	})
 }
+
+// keyValueAt is where in patterns the keyValues run (values): after the
+// quoted values, before the URL-encoded ones.
+const keyValueAt = 4
 
 // tokenLike is whether v has a credential's shape: long, or with a digit
 // or a symbol, or mixed case; not a word ("health", "requires").
@@ -263,13 +477,13 @@ func blockScalars(s string) string {
 	var b strings.Builder
 	last := 0
 	for _, m := range ms {
-		if m[0] < last {
+		if m[2] < last { // its key is in the last value (a "\r" may start a match)
 			continue
 		}
 		key := s[m[2]:m[3]]
 		indent := len(key) - len(strings.TrimLeft(key, " \t"))
-		b.WriteString(s[last:m[0]] + key + Mark)
-		end := m[1]
+		b.WriteString(s[last:m[2]] + key + Mark)
+		end, body := m[1], false
 		for pos := m[1]; pos < len(s) && s[pos] == '\n'; {
 			next := pos + 1
 			lineEnd := len(s)
@@ -278,7 +492,12 @@ func blockScalars(s string) string {
 			}
 			line := s[next:lineEnd]
 			if strings.TrimSpace(line) != "" {
-				if len(line)-len(strings.TrimLeft(line, " \t")) <= indent {
+				in := len(line) - len(strings.TrimLeft(line, " \t"))
+				// The first line is the value's, however deep; a key
+				// within a line has no indent of its own to compare.
+				if !body {
+					body, indent = true, min(indent, in-1)
+				} else if in <= indent {
 					break
 				}
 				end = lineEnd
@@ -409,8 +628,13 @@ func headerValue(line string) (int, string) {
 		}
 		return len(line), q + Mark + q
 	}
+	// The next key bounds the value, and so every search below: a line of
+	// many headers is not searched to its end once per header.
 	end := len(line)
-	if k := strings.Index(line, " | "); k >= 0 {
+	if k := innerKeyRE.FindStringSubmatchIndex(line); k != nil {
+		end = backOff(line, k[2])
+	}
+	if k := strings.Index(line[:end], " | "); k >= 0 {
 		end = k
 	}
 	if !(len(line) >= 7 && strings.EqualFold(line[:7], "digest ")) {
@@ -421,6 +645,7 @@ func headerValue(line string) (int, string) {
 			}
 		}
 	}
+	end = cutTrailing(line[:end])
 	if end == 0 {
 		return 0, ""
 	}
@@ -444,20 +669,20 @@ func allowURL(u string) string {
 		authority = Mark + "@" + authority[at+1:]
 	}
 	if q := strings.IndexAny(tail, "?#"); q >= 0 {
-		tail = tail[:q] + "?" + Mark
+		query := tail[q:]
+		tail = tail[:q] + "?" + Mark + query[cutAtKey(query):]
 	}
 	return scheme + authority + tail
 }
 
 // slashedUserinfos is s with the userinfo of each URL whose password
 // holds a "/" (slashedUserinfo) replaced; userinfoRE covers a password
-// without one. Each "//" not after a word character or a "/" starts a
-// URL, with a scheme or none (//user:pa/ss@host/p), even inside a span
-// that held no userinfo. Its span runs to a space, a quote, an angle
-// bracket or an escaped line break (\n, \r: a key on the next line of
-// escaped text is not a password's); any other "\" is in it, so a
-// password holding a "/" and a "\" is found. Only the userinfo is
-// replaced: urlRE still ends a URL's query at a "\".
+// without one. Each "//" starts a URL, with a scheme or none
+// (//user:pa/ss@host/p), even inside a span that held no userinfo. Its
+// span runs to a space, a quote, an angle bracket or the segment's end;
+// a "\" is in it, so a password holding a "/" and a "\" is found. A span
+// that ends in the next key (cutTrailing) leaves that key. Only the
+// userinfo is replaced: urlRE still ends a URL's query at a "\".
 //
 // It is one forward pass: each start's span end, last "@", and next ":",
 // "/", "?" or "#" and "@" are found by cursors that only move forward,
@@ -476,7 +701,7 @@ func slashedUserinfos(s string) string {
 		}
 		start := i + j + 2
 		i = i + j + 1
-		if start-2 < last || (start > 2 && (s[start-3] == '/' || isWordByte(s[start-3]))) {
+		if start-2 < last {
 			continue
 		}
 		if end := ends.at(start); end != spanStop {
@@ -499,7 +724,7 @@ func slashedUserinfos(s string) string {
 		// What follows the last "@" could be a query value's rest, not a
 		// host (slashedUserinfo).
 		if q := queries.at(start); q < at && ats.at(start) < q {
-			at = spanStop
+			at = start + cutTrailing(s[start:spanStop])
 		}
 		b.WriteString(s[last:start])
 		b.WriteString(Mark)
@@ -553,11 +778,6 @@ func spanEnd(s string, from int) int {
 		}
 	}
 	return len(s)
-}
-
-// isWordByte is whether c is a regexp word character (\w).
-func isWordByte(c byte) bool {
-	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // slashedUserinfo is where a userinfo with an unencoded "/" in its

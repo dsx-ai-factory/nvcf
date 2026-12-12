@@ -840,8 +840,8 @@ func TestFirstFailedRunLogRetriedAfterASecondFailure(t *testing.T) {
 }
 
 // A pending first failed run that was the previous run is gone once the
-// container restarts again: it is not read, and no other run's log is
-// logged as its.
+// container restarts again: it is not read again, and no other run's log
+// is logged as its; only the part read of it is.
 func TestFirstFailedRunLogGivesUpOnceItsLogIsGone(t *testing.T) {
 	a, cs := fallbackAgent(t)
 	a.kubeClient = plantedLogs{Interface: cs, body: "INFO starting engine\n",
@@ -864,8 +864,13 @@ func TestFirstFailedRunLogGivesUpOnceItsLogIsGone(t *testing.T) {
 	c.considerFallback(ctx, later)
 	c.considerFallback(ctx, later)
 	out := buf.String()
-	if strings.Contains(out, "first failed run's log under the library") || !strings.Contains(out, "the first failed run's log is gone") {
+	if fl := firstRunLines(out); len(fl) > 1 || !strings.Contains(out, "the first failed run's log is gone") {
 		t.Errorf("want the first run given up, not another run's log logged as its:\n%s", out)
+	}
+	for _, l := range firstRunLines(out) {
+		if !strings.Contains(l, "part of it") || strings.Contains(l, "logRestartCount=2") {
+			t.Errorf("want only the part read of the first run logged: %s", l)
+		}
 	}
 	if n := strings.Count(out, "the first failed run's log is gone"); n != 1 {
 		t.Errorf("given up %d times, want 1:\n%s", n, out)
@@ -924,6 +929,260 @@ func TestFirstFailedRunLogTriesAreBounded(t *testing.T) {
 	}
 	if n := strings.Count(buf.String(), "first failed run's log under the library"); n != 1 {
 		t.Errorf("the first failed run was logged %d times, want 1:\n%s", n, buf.String())
+	}
+}
+
+// firstRunLines are the agent's lines that log a first failed run's log.
+func firstRunLines(out string) []string {
+	var lines []string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "first failed run's log under the library") {
+			lines = append(lines, l)
+		}
+	}
+	return lines
+}
+
+// A pending first failed run whose container has since restarted and runs
+// again is the previous run: a read that cannot tell it from the running
+// one (its reread failed, so it is unverified) is not done, and the
+// running one's log is never logged as the first failed run's.
+func TestFirstFailedRunLogNotTakenFromALaterRun(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	event := 0
+	a.kubeClient = plantedLogs{Interface: cs,
+		read: func(_ context.Context, _, _ string, o *corev1.PodLogOptions) ([]byte, error) {
+			if event == 1 || o.Previous {
+				return []byte("INFO starting engine\n"), nil
+			}
+			return []byte("Segmentation fault\n"), nil // the running second run's
+		},
+		failAfter: func(o *corev1.PodLogOptions) error {
+			if event == 1 || o.Previous {
+				return errors.New("stream error: stream ID 3; INTERNAL_ERROR")
+			}
+			return nil
+		}}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(enginePod(0))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	event = 1
+	c.considerFallback(ctx, pod)
+	running := pod.DeepCopy()
+	running.Status.ContainerStatuses[0].RestartCount = 1
+	running.Status.ContainerStatuses[0].LastTerminationState = pod.Status.ContainerStatuses[0].State
+	running.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	if _, err := cs.CoreV1().Pods("fn").UpdateStatus(ctx, running, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for event = 2; event <= 1+gpushareFirstLogTries; event++ {
+		c.considerFallback(ctx, running)
+	}
+	for _, l := range firstRunLines(buf.String()) {
+		if strings.Contains(l, "sigsegv") || strings.Contains(l, "Unverified") {
+			t.Errorf("logged another run's log as the first failed run's: %s", l)
+		}
+	}
+	if _, pending := c.attempted.Load("gpushare-first-tries/" + string(pod.UID)); pending {
+		t.Errorf("the read is still pending after %d tries", gpushareFirstLogTries)
+	}
+}
+
+// When no read of a first failed run's log is whole, the last try logs the
+// best part read, the one with the most lines, at Warn: its OOM is not
+// lost to a last read that failed or got less.
+func TestFirstFailedRunLogKeepsTheBestPart(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs,
+		read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+			reads++
+			switch reads {
+			case 1:
+				return []byte("INFO starting engine\n" + oomLine + "\n"), nil
+			case 2:
+				return []byte("INFO starting engine\n"), nil
+			}
+			return nil, errors.New("connection refused")
+		},
+		failAfter: func(*corev1.PodLogOptions) error { return errors.New("stream error: INTERNAL_ERROR") }}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	for i := 0; i < gpushareFirstLogTries+2; i++ {
+		c.considerFallback(ctx, pod)
+	}
+	fl := firstRunLines(buf.String())
+	if len(fl) != 1 || !strings.Contains(fl[0], "level=warning") || !strings.Contains(fl[0], "cuda.oom") ||
+		!strings.Contains(fl[0], "part of it") {
+		t.Errorf("want the part with the OOM logged once at Warn; got %q in:\n%s", fl, buf.String())
+	}
+}
+
+// A pending first failed run's log that is gone before any read was whole
+// is given up, and the best part read is logged at Warn.
+func TestFirstFailedRunLogKeepsItsPartOnceGone(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	a.kubeClient = plantedLogs{Interface: cs, body: "INFO starting engine\n" + oomLine + "\n",
+		failAfter: func(*corev1.PodLogOptions) error { return errors.New("stream error: INTERNAL_ERROR") }}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 1, 1))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c := &criuAutoRestorer{a: a}
+	c.considerFallback(ctx, pod)
+	later := pod.DeepCopy()
+	later.Status.ContainerStatuses[0].RestartCount = 2
+	if _, err := cs.CoreV1().Pods("fn").UpdateStatus(ctx, later, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.considerFallback(ctx, later)
+	fl := firstRunLines(buf.String())
+	if len(fl) != 1 || !strings.Contains(fl[0], "level=warning") || !strings.Contains(fl[0], "cuda.oom") {
+		t.Errorf("want the part read with the OOM logged once at Warn; got %q in:\n%s", fl, buf.String())
+	}
+}
+
+// A first failed run's pending read is forgotten once it is done: read
+// whole, on its last try, once its log is gone, and with its pod.
+func TestFirstFailedRunPendingReadIsForgotten(t *testing.T) {
+	for _, end := range []string{"whole", "last try", "gone", "pod deleted"} {
+		t.Run(end, func(t *testing.T) {
+			a, cs := fallbackAgent(t)
+			a.kubeClient = plantedLogs{Interface: cs, body: "INFO starting engine\n",
+				failAfter: func(*corev1.PodLogOptions) error {
+					if end == "whole" {
+						return nil
+					}
+					return errors.New("stream error")
+				}}
+			a.log = sinkLogger(&bytes.Buffer{})
+			ctx := context.Background()
+			pod := withLibrary(crashing(enginePod(0), 1, 1))
+			pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+			if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			c := &criuAutoRestorer{a: a}
+			pending := "gpushare-first-tries/" + string(pod.UID)
+			c.considerFallback(ctx, pod)
+			if _, ok := c.attempted.Load(pending); ok == (end == "whole") {
+				t.Fatalf("after one read: pending %v", ok)
+			}
+			switch end {
+			case "last try":
+				for i := 1; i < gpushareFirstLogTries; i++ {
+					c.considerFallback(ctx, pod)
+				}
+			case "gone":
+				later := pod.DeepCopy()
+				later.Status.ContainerStatuses[0].RestartCount = 2
+				if _, err := cs.CoreV1().Pods("fn").UpdateStatus(ctx, later, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				c.considerFallback(ctx, later)
+			case "pod deleted":
+				c.forgetPod(pod)
+			}
+			if _, ok := c.attempted.Load(pending); ok {
+				t.Errorf("the pending read is left")
+			}
+		})
+	}
+}
+
+// A failed run's log read before its pod is replaced is tried
+// gpushareFirstLogTries times, waiting gpushareFirstLogDelay between
+// tries (an empty log may be the kubelet's lag), and the part read is
+// logged at Warn.
+func TestFailedRunLogBeforeReplaceTriesAreBounded(t *testing.T) {
+	defer func(d time.Duration) { gpushareFirstLogDelay = d }(gpushareFirstLogDelay)
+	gpushareFirstLogDelay = 200 * time.Millisecond
+	a, cs := fallbackAgent(t)
+	var at []time.Time
+	a.kubeClient = plantedLogs{Interface: cs, body: "INFO starting engine\n" + oomLine + "\n",
+		onRead:    func() { at = append(at, time.Now()) },
+		failAfter: func(*corev1.PodLogOptions) error { return errors.New("stream error: INTERNAL_ERROR") }}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 2, 137))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
+	// The record's evidence reads it first (recordLogScan, its own tries),
+	// then the agent's own scan.
+	if len(at) != 2*gpushareFirstLogTries {
+		t.Fatalf("read the log %d times, want %d:\n%s", len(at), 2*gpushareFirstLogTries, buf.String())
+	}
+	for i := gpushareFirstLogTries + 1; i < len(at); i++ {
+		if d := at[i].Sub(at[i-1]); d < gpushareFirstLogDelay {
+			t.Errorf("read %d came %s after the one before; want at least %s", i+1, d, gpushareFirstLogDelay)
+		}
+	}
+	var warned int
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, "before the pod is replaced") && strings.Contains(l, "level=warning") && strings.Contains(l, "cuda.oom") {
+			warned++
+		}
+	}
+	if warned != 1 {
+		t.Errorf("the part read was logged at Warn %d times, want 1:\n%s", warned, buf.String())
+	}
+}
+
+// All the reads of a failed run's log before its pod is replaced share one
+// evidence budget: a stalled log endpoint holds the pod informer's handler
+// for failureEvidenceBudget, not that once per try, and the agent's own
+// reads are not tried once the record's evidence spent it.
+func TestFailedRunLogBeforeReplaceSharesOneBudget(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs,
+		read: func(ctx context.Context, _, _ string, _ *corev1.PodLogOptions) ([]byte, error) {
+			reads++
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+	var buf bytes.Buffer
+	a.log = sinkLogger(&buf)
+	ctx := context.Background()
+	pod := withLibrary(crashing(enginePod(0), 2, 137))
+	pod.OwnerReferences = []metav1.OwnerReference{ownedBy("ReplicaSet", true)}
+	if _, err := cs.CoreV1().Pods("fn").Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	(&criuAutoRestorer{a: a}).considerFallback(ctx, pod)
+	if took := time.Since(start); took > failureEvidenceBudget+2*time.Second {
+		t.Errorf("considerFallback held the handler %s; want at most about %s", took, failureEvidenceBudget)
+	}
+	if n := strings.Count(buf.String(), "the failed run's log, before the pod is replaced") +
+		strings.Count(buf.String(), "cannot read the failed run's log"); reads != 1 || n != 0 {
+		t.Errorf("read the log %d times, the agent's own scan logged %d times; want 1 and 0:\n%s", reads, n, buf.String())
+	}
+	if _, err := cs.CoreV1().Pods("fn").Get(ctx, pod.Name, metav1.GetOptions{}); err == nil {
+		t.Errorf("the pod was not replaced after its log reads ran out of budget")
 	}
 }
 

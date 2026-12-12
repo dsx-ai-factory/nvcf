@@ -378,7 +378,7 @@ func TestLogFailedRunSignatures_RereadsAfterARestart(t *testing.T) {
 	reads := logReads(t, cs, 1)
 	// Each run's log is its own: the signatures logged must be the reread's.
 	a.kubeClient = plantedLogs{Interface: cs, body: "Segmentation fault\n", previous: oomLine + "\n"}
-	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", false)
+	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", &runLogReads{}, false)
 	if len(*reads) != 2 || (*reads)[0].Previous || !(*reads)[1].Previous {
 		t.Fatalf("reads %+v, want current then previous", *reads)
 	}
@@ -402,7 +402,7 @@ func TestLogFailedRunSignatures_FlagsALaterRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := logReads(t, cs, 2)
-	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", false)
+	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", &runLogReads{}, false)
 	if len(*reads) != 1 || !(*reads)[0].Previous {
 		t.Fatalf("reads %+v, want one of the previous run", *reads)
 	}
@@ -424,7 +424,7 @@ func TestLogFailedRunSignatures_NoRestartReadsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := logReads(t, cs, -1)
-	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", false)
+	a.logFailedRunSignatures(ctx, pod, "engine", logrus.NewEntry(l), "tail", &runLogReads{}, false)
 	if len(*reads) != 1 || strings.Contains(agentLog.String(), "Unverified") {
 		t.Errorf("reads %+v, agent log:\n%s", *reads, agentLog.String())
 	}
@@ -1497,7 +1497,7 @@ func TestLogFailedRunSignatures_OneScanPerRun(t *testing.T) {
 	l := logrus.New()
 	l.SetOutput(&agentLog)
 	for range 2 {
-		if !a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", false) {
+		if !a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", &runLogReads{}, false) {
 			t.Fatal("not logged")
 		}
 	}
@@ -1509,7 +1509,7 @@ func TestLogFailedRunSignatures_OneScanPerRun(t *testing.T) {
 	if _, err := cs.CoreV1().Pods("fn").Update(context.Background(), pod, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", false)
+	a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", &runLogReads{}, false)
 	if reads < 2 {
 		t.Errorf("%d reads, want a later run read again", reads)
 	}
@@ -1596,8 +1596,8 @@ func TestLogFailedRunSignatures_FailedScanNotKept(t *testing.T) {
 	}}
 	l := logrus.New()
 	l.SetOutput(&bytes.Buffer{})
-	first := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", false)
-	second := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", false)
+	first := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", &runLogReads{}, false)
+	second := a.logFailedRunSignatures(context.Background(), pod, "engine", logrus.NewEntry(l), "tail", &runLogReads{}, false)
 	if first || !second || reads != 2 {
 		t.Errorf("logged %v then %v after %d reads; want a failed read retried", first, second, reads)
 	}
@@ -1631,5 +1631,91 @@ func TestConsiderGPUShareFailure_ScansTheFailedRunOnce(t *testing.T) {
 	}
 	if reads["engine previous=true"] != 1 || len(reads) != 1 {
 		t.Errorf("reads %v, want the failed run's log read once", reads)
+	}
+}
+
+// recordLogTestPod is a pod whose GPU container's current run failed.
+func recordLogTestPod(t *testing.T, cs *fake.Clientset) *corev1.Pod {
+	t.Helper()
+	pod := enginePod(0)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "engine",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}
+	if _, err := cs.CoreV1().Pods("fn").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return pod
+}
+
+// Short of a whole read, a record keeps the read with the most lines: a
+// later read that got less, or failed, does not replace it.
+func TestRecordLogScanKeepsTheMostLines(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := recordLogTestPod(t, cs)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs,
+		read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+			reads++
+			switch reads {
+			case 1:
+				return []byte("INFO starting engine\n"), nil
+			case 2:
+				return []byte("INFO starting engine\n" + oomLine + "\n"), nil
+			}
+			return nil, errors.New("connection refused")
+		},
+		failAfter: func(*corev1.PodLogOptions) error { return errors.New("stream error: INTERNAL_ERROR") }}
+	s := a.recordLogScan(context.Background(), pod, "engine")
+	if reads != gpushareFirstLogTries || s.Lines != 2 || !strings.Contains(fmt.Sprint(s.Signatures), "cuda.oom") || s.Err.Empty() {
+		t.Errorf("reads %d, scan %+v; want %d reads and the 2-line read with the OOM and its error", reads, s, gpushareFirstLogTries)
+	}
+}
+
+// A record's rereads stop once its budget is spent. A reread tried after
+// it fails at the scan slot or at the pod read, which one at random (a
+// select): 20 rounds make a reread's pod read all but certain to show.
+func TestRecordLogScanStopsWithItsBudget(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		a, cs := fallbackAgent(t)
+		pod := recordLogTestPod(t, cs)
+		ctx, cancel := context.WithCancel(context.Background())
+		reads, late := 0, 0
+		a.kubeClient = plantedLogs{Interface: cs,
+			read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+				reads++
+				cancel()
+				return []byte("INFO starting engine\n"), nil
+			},
+			failAfter: func(*corev1.PodLogOptions) error { return errors.New("stream error: INTERNAL_ERROR") },
+			get: func(ctx context.Context) error {
+				if ctx.Err() != nil {
+					late++
+				}
+				return ctx.Err()
+			}}
+		a.recordLogScan(ctx, pod, "engine")
+		// After the budget: only the first read's own UID check after it
+		// and the live restart count's read (both fail); no reread.
+		if reads != 1 || late > 2 {
+			t.Fatalf("round %d: read the log %d times, the pod %d times after the budget was spent; want 1 and at most 2", round, reads, late)
+		}
+	}
+}
+
+// A whole read replaces a failed one that read as many lines (none): an
+// empty log, read whole, carries no error.
+func TestRecordLogScanTakesAWholeReadOfAsManyLines(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := recordLogTestPod(t, cs)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs,
+		read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+			reads++
+			if reads == 1 {
+				return nil, errors.New("connection refused")
+			}
+			return nil, nil
+		}}
+	if s := a.recordLogScan(context.Background(), pod, "engine"); !s.Err.Empty() || reads != 2 {
+		t.Errorf("reads %d, error %q; want the second, whole read, with no error", reads, s.Err)
 	}
 }

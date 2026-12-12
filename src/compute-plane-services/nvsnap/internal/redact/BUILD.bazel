@@ -14,7 +14,10 @@ go_library(
 
 go_test(
     name = "redact_test",
-    srcs = ["redact_test.go"],
+    srcs = [
+        "redact_property_test.go",
+        "redact_test.go",
+    ],
     embed = [":redact"],
     deps = [
         "@com_github_sirupsen_logrus//:logrus",
