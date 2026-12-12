@@ -249,3 +249,87 @@ func TestCachedirWriterCopiesAFileOfTheLongestName(t *testing.T) {
 		t.Errorf("the directory holds %v", ents)
 	}
 }
+
+// A reader that opens a file while the writer is copying over it reads
+// the old file whole: the copy is not at the path until it is complete.
+func TestCachedirReaderDuringTheCopyReadsTheOldFile(t *testing.T) {
+	defer func(f func(string)) { midCachedirFileCopy = f }(midCachedirFileCopy)
+	src, dstDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "f"), bytes.Repeat([]byte("n"), 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dstDir, "f")
+	old := bytes.Repeat([]byte("o"), 8192)
+	if err := os.WriteFile(dst, old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read := false
+	midCachedirFileCopy = func(p string) {
+		read = true
+		if got, err := os.ReadFile(p); err != nil || !bytes.Equal(got, old) {
+			t.Errorf("a reader during the copy read %d bytes, not the old file (%v)", len(got), err)
+		}
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copyConfinedFile(root, "f", dst, info); err != nil {
+		t.Fatal(err)
+	}
+	if !read {
+		t.Fatal("the reader never ran during the copy")
+	}
+}
+
+// A capture never makes a file or directory writable by group or others,
+// whatever the pod's cache had.
+func TestCachedirCaptureIsNotOpenToEveryWriter(t *testing.T) {
+	src, dstDir := t.TempDir(), t.TempDir()
+	p := filepath.Join(src, "f")
+	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(p, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dstDir, "f")
+	if _, err := copyConfinedFile(root, "f", dst, info); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(dst); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Errorf("the copy's mode after the write: %v, %v", fi.Mode(), err)
+	}
+	keepOwner(dst, info)
+	dir := filepath.Join(dstDir, "d")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(src, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	dinfo, err := os.Lstat(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepOwner(dir, dinfo)
+	for _, q := range []string{dst, dir} {
+		if fi, err := os.Stat(q); err != nil || fi.Mode().Perm()&0o022 != 0 {
+			t.Errorf("%s is writable by group or others: %v, %v", q, fi.Mode(), err)
+		}
+	}
+}

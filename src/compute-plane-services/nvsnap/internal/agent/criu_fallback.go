@@ -1364,8 +1364,9 @@ func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, 
 		return 0, err
 	}
 	n, err := io.Copy(out, in)
+	midCachedirFileCopy(dst)
 	if err == nil {
-		err = out.Chmod(info.Mode().Perm())
+		err = out.Chmod(capturedPerm(info))
 	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
@@ -1379,14 +1380,25 @@ func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, 
 	return n, err
 }
 
-// keepOwner gives dst the owner and mode src had; best effort, as the seed
-// opens the copy to the engine's user anyway.
+// midCachedirFileCopy runs in copyConfinedFile once a file's bytes are
+// written, before the copy takes dst's place; tests set it.
+var midCachedirFileCopy = func(string) {}
+
+// capturedPerm is the mode a capture gives a copy of info: its
+// permissions, never writable by group or others (a pod's cache may have
+// them; the capture on the node is not opened to every writer).
+func capturedPerm(info os.FileInfo) os.FileMode {
+	return info.Mode().Perm() &^ 0o022
+}
+
+// keepOwner gives dst the owner and mode src had, past capturedPerm; best
+// effort, as the seed opens the copy to the engine's user anyway.
 func keepOwner(dst string, info os.FileInfo) {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		_ = os.Lchown(dst, int(st.Uid), int(st.Gid))
 	}
 	if info.Mode()&os.ModeSymlink == 0 {
-		_ = os.Chmod(dst, info.Mode().Perm())
+		_ = os.Chmod(dst, capturedPerm(info))
 	}
 }
 

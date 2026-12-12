@@ -263,3 +263,89 @@ func TestSeedProblem(t *testing.T) {
 		}
 	})
 }
+
+// A refused seed leaves the destination byte for byte as it was: a file
+// the capture also holds keeps its old content, and a link of the capture
+// does not replace a file of the same name (probe C).
+func TestSeedRefusedLeavesTheDestinationAsItWas(t *testing.T) {
+	tree, manifest, marker := seedCapture(t,
+		map[string]int{"triton/a.bin": 1000},
+		map[string]int{"triton/a.bin": 1000, "triton/b.bin": 1000}) // b.bin missing: refused
+	if err := os.Symlink("elsewhere", filepath.Join(tree, "triton", "l")); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	old := bytes.Repeat([]byte("O"), 1000)
+	if err := os.MkdirAll(filepath.Join(dst, "triton"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"a.bin", "l"} {
+		if err := os.WriteFile(filepath.Join(dst, "triton", f), old, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest})
+	for _, f := range []string{"a.bin", "l"} {
+		p := filepath.Join(dst, "triton", f)
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.Mode().IsRegular() {
+			t.Errorf("%s is no longer the file it was: %v, %v", f, fi, err)
+			continue
+		}
+		if b, err := os.ReadFile(p); err != nil || !bytes.Equal(b, old) {
+			t.Errorf("%s was overwritten by a refused seed: %q..., %v", f, b[:min(len(b), 4)], err)
+		}
+	}
+	if got := seededFiles(t, dst); len(got) != 2 {
+		t.Errorf("the destination holds %v", got)
+	}
+}
+
+// An accepted seed lands whole, over what the destination held, and
+// leaves no staging directory.
+func TestSeedAcceptedReplacesWhatItCopies(t *testing.T) {
+	tree, manifest, marker := seedCapture(t,
+		map[string]int{"triton/a.bin": 1000},
+		map[string]int{"triton/a.bin": 1000})
+	dst := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dst, "triton"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "triton", "a.bin"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dst, "triton", "own"), []byte("own"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest})
+	if fi, err := os.Stat(filepath.Join(dst, "triton", "a.bin")); err != nil || fi.Size() != 1000 {
+		t.Errorf("a.bin is not the capture's: %v, %v", fi, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dst, "triton", "own")); err != nil || string(b) != "own" {
+		t.Errorf("a file the capture does not hold changed: %q, %v", b, err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dst, seedStagingPrefix+"*")); len(left) != 0 {
+		t.Errorf("staging left: %v", left)
+	}
+}
+
+// A staging directory a crashed seed left is removed, and none of it is
+// seeded.
+func TestSeedRemovesAStagingDirectoryLeftBehind(t *testing.T) {
+	tree, manifest, marker := seedCapture(t, map[string]int{"a": 10}, map[string]int{"a": 10})
+	dst := t.TempDir()
+	left := filepath.Join(dst, seedStagingPrefix+"123")
+	if err := os.MkdirAll(left, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(left, "half"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest})
+	if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the staging directory left behind is still there: %v", err)
+	}
+	if got := seededFiles(t, dst); len(got) != 1 || got[0] != "a" {
+		t.Errorf("the destination holds %v", got)
+	}
+}
