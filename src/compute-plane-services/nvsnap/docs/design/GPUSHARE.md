@@ -693,15 +693,28 @@ rollback.
 - The keeper's state, logged at each change: `none` (none yet, or `void`
   dropped it), `up`, `down` or `broken`. Any failure to start it (no
   thread, no `close_range` or `unshare`, or no answer within 2 s) is
-  `down`: exports are kept as dups in the app's table, as before the
-  keeper. A keeper that started late finds its start given up, or sockets
-  that are not the ones made (checked by inode), and exits writing
-  nothing. `broken`: the keeper died, lost a socket, failed a handoff or a
-  `drop`, its thread id has another start time, it does not answer a
-  ping within 500 ms, or a `down` dup failed. `quiesce` and `void` check
-  the keeper first and refuse while it is `broken` (`err keeper ...`), so
-  nothing is released; it stays `broken` until the process restarts (a
-  fork child starts at `none`).
+  `down`: exports are kept as dups in the app's table. A dup there proves
+  nothing (the app can close and reuse its number), so once one export is
+  kept that way, `quiesce`, the `void 0` probe and `void` refuse
+  (`err keeper down ...`) and the capture falls back. A keeper that
+  started late finds its start given up, or sockets that are not the ones
+  made (checked by inode), and exits writing nothing. `broken`: the keeper
+  died, lost a socket, failed a handoff or a `drop`, its thread id has
+  another start time, it does not answer a ping within 500 ms, or a `down`
+  dup failed. `quiesce` and `void` check the keeper first and refuse while
+  it is `broken` (`err keeper ...`), so nothing is released; it stays
+  `broken` until the process restarts (a fork child starts at `none`).
+  `void` skips the shim's own sockets by inode, never by number.
+- The library's own threads are told by thread id, never by name (an app
+  thread may carry the same name). `tids` lists them as
+  `role:tid:start time`: the control thread, the keeper and a running
+  sync. The tool's freeze leaves only those running, at the start time
+  named, and the shim's frozen check skips only those. A thread whose
+  state cannot be read is unproven (`state ?`) and `void` refuses; only
+  ENOENT or ESRCH mean that it exited. A `resume` of SIGSTOPped pids
+  cannot ask `tids` before it lets them run, so it checks each thread it
+  left running for its name against `tids` once the control thread
+  answers, and fails, leaving them stopped, on a mismatch.
 - IMEX and fabric handles. Fabric handles need the process's driver clients
   subscribed to an IMEX channel; a driver restore drops the subscription and
   libcuda does not renew it, so fabric create, import and multicast fail with
