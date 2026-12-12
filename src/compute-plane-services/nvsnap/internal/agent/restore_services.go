@@ -226,7 +226,7 @@ func ownEndpoints(svc corev1.Service, slices []discoveryv1.EndpointSlice, pods [
 		if !own[p.Name] {
 			return nil, fmt.Errorf("selects pod %s, which the restore does not restore", p.Name)
 		}
-		ips := podAddresses(p)
+		ips := servicePodAddresses(p)
 		if len(ips) == 0 {
 			return nil, fmt.Errorf("selects pod %s of the restore, which has no address", p.Name)
 		}
@@ -262,9 +262,9 @@ func ownEndpoints(svc corev1.Service, slices []discoveryv1.EndpointSlice, pods [
 	return out, nil
 }
 
-// podAddresses are pod p's addresses, its primary first: every family of
+// servicePodAddresses are pod p's addresses, its primary first: every family of
 // a dual-stack pod (Status.PodIPs), or Status.PodIP alone.
-func podAddresses(p corev1.Pod) []string {
+func servicePodAddresses(p corev1.Pod) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(ip string) {
