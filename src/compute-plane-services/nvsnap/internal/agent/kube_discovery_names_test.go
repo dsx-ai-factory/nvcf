@@ -1,0 +1,95 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// runtimeDataSpec is a registration whose vLLM KV hint names its host in
+// runtime_data, outside any transport or path.
+func runtimeDataSpec(host string) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{"data": map[string]any{"runtime_config": map[string]any{
+		"runtime_data": map[string]any{"kv_hint": "tcp://" + host + ":5600"}}}})
+	return b
+}
+
+func runtimeDataHost(t *testing.T, v map[string]any) string {
+	t.Helper()
+	s := v["data"].(map[string]any)["runtime_config"].(map[string]any)["runtime_data"].(map[string]any)["kv_hint"].(string)
+	return strings.TrimSuffix(strings.TrimPrefix(s, "tcp://"), ":5600")
+}
+
+// A pod's own names follow it, in any string: its hostname, its name in
+// its headless service, and its pod DNS name become the new pod's,
+// namespace and all. Another name carrying the old namespace, or the old
+// node's name, refuses the capture; other names pass.
+func TestRegistrationNamesFollowThePod(t *testing.T) {
+	old := podIdentity{IPs: []string{"10.0.0.5"}, Hostname: "w-0", Subdomain: "grp", Namespace: "ns1", Node: "node-a"}
+	for _, tc := range []struct {
+		name string
+		to   podIdentity
+	}{
+		{"same namespace", podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "w-9", Subdomain: "grp", Namespace: "ns1", Node: "node-b"}},
+		{"another namespace", podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "w-9", Subdomain: "grp", Namespace: "ns2", Node: "node-b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := tc.to.Namespace
+			for _, m := range []struct{ in, want string }{
+				{"w-0.grp.ns1.svc.cluster.local", "w-9.grp." + ns + ".svc.cluster.local"},
+				{"w-0.grp.ns1.svc", "w-9.grp." + ns + ".svc"},
+				{"w-0.grp", "w-9.grp"},
+				{"w-0", "w-9"},
+				{"10-0-0-5.ns1.pod.cluster.local", "10-0-1-5." + ns + ".pod.cluster.local"},
+				{"frontend.dynamo.svc.cluster.local", "frontend.dynamo.svc.cluster.local"}, // another name passes
+				{"dyn://ns1.backend.generate", "dyn://ns1.backend.generate"},               // a Dynamo path, not a Kubernetes name
+			} {
+				raw := runtimeDataSpec(m.in)
+				if other := foreignHost(raw, old); other != "" {
+					t.Errorf("capture refused %q as %q", m.in, other)
+					continue
+				}
+				got, err := movePod(raw, old, tc.to)
+				if err != nil {
+					t.Errorf("restore refused %q: %v", m.in, err)
+					continue
+				}
+				if h := runtimeDataHost(t, got); h != m.want {
+					t.Errorf("%q moved to %q, want %q", m.in, h, m.want)
+				}
+			}
+		})
+	}
+	for _, host := range []string{
+		"other-0.grp.ns1.svc.cluster.local", // another pod of the old namespace
+		"nats.ns1.svc.cluster.local",        // a service of the old namespace
+		"nats.ns1",                          // its short form
+		"10-0-0-9.ns1.pod.cluster.local",    // another pod of the old namespace
+		"node-a",                            // the old node
+		"node-a.ec2.internal",               // the old node, qualified
+	} {
+		if other := foreignHost(runtimeDataSpec(host), old); other == "" {
+			t.Errorf("capture kept %q", host)
+		}
+	}
+	// A pod's own name where a peer connects passes and moves too.
+	b, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "tcp://w-0.grp.ns1.svc.cluster.local:5600"}})
+	if other := foreignHost(b, old); other != "" {
+		t.Errorf("capture refused the pod's own name in a transport as %q", other)
+	}
+	got, err := movePod(b, old, podIdentity{IPs: []string{"10.0.1.5"}, Hostname: "w-9", Subdomain: "grp", Namespace: "ns2"})
+	if err != nil {
+		t.Fatalf("restore refused the pod's own name in a transport: %v", err)
+	}
+	if s := got["transport"].(map[string]any)["tcp"]; s != "tcp://w-9.grp.ns2.svc.cluster.local:5600" {
+		t.Errorf("transport moved to %q", s)
+	}
+	// A record from before names were kept: names stay, an old
+	// namespace's name is not moved.
+	if _, err := movePod(runtimeDataSpec("frontend.dynamo.svc"), podIdentity{IPs: []string{"10.0.0.5"}}, podIdentity{IPs: []string{"10.0.1.5"}}); err != nil {
+		t.Errorf("a record without names: %v", err)
+	}
+}

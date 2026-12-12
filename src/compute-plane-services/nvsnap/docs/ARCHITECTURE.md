@@ -383,7 +383,16 @@ is a group record: a ConfigMap naming every member's checkpoint
    pod's DNS name, which spells its address with dashes
    (`10-0-0-5.<ns>.pod.<domain>`), moves the same way, and where a peer
    connects it counts as the pod's address (`podDNSAddr`); any other name
-   there is still refused. Addresses that are
+   there is still refused. The pod's names follow it the same way, in any
+   string (`podIdentity`, as the captured names follow the new pods in a
+   group restore's `/etc/hosts`): its hostname, its
+   `<hostname>.<subdomain>.<namespace>.svc.<domain>` name and its pod DNS
+   name become the placeholder's, namespace included. A capture refuses a
+   registration that names another Kubernetes name in its pod's namespace
+   (`<service>.<namespace>`, `….<namespace>.svc…`, `….<namespace>.pod…`) or
+   its node's name, anywhere; other names pass. A loopback address
+   (`127.0.0.0/8`, `::1`) never reaches the captured pod, and passes as it
+   is. Addresses that are
    URL-encoded or in JSON keys are neither moved nor refused. A
    registration that would still name a captured address, any other
    address, or another host in a transport or a model card file URL, is

@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
@@ -355,4 +356,70 @@ func TestPodAddressesOverlapKeepsTheAddress(t *testing.T) {
 			t.Errorf("podAddresses(%q) = %v, want %v", tc.in, got, tc.want)
 		}
 	}
+}
+
+// The capture records the pod's names, and a cross-namespace restore
+// moves them to the placeholder's.
+func TestWriteRegistrationsMovesThePodsNames(t *testing.T) {
+	ctx := context.Background()
+	spec := workerSpec("10.0.0.5")
+	spec["data"].(map[string]any)["runtime_config"] = map[string]any{"runtime_data": map[string]any{"kv_hint": "tcp://wkr-old.grp.a.svc.cluster.local:5600"}}
+	srcPod := kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")
+	srcPod.Spec.Subdomain, srcPod.Spec.NodeName = "grp", "node-a"
+	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	record, err := src.recordRegistrations(ctx, []*corev1.Pod{srcPod})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dyn := fakeDyn()
+	dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+	ph := kubeRank("b", "wkr-new", "u-W", "10.0.1.5", "kubernetes")
+	ph.Spec.Subdomain, ph.Spec.NodeName = "grp", "node-b"
+	later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{ph})
+	if err == nil {
+		err = dst.writeRestoredRegistrations(ctx, later)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "wkr-new", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hint, _, _ := unstructured.NestedString(got.Object, "spec", "data", "runtime_config", "runtime_data", "kv_hint")
+	if want := "tcp://wkr-new.grp.b.svc.cluster.local:5600"; hint != want {
+		t.Errorf("kv_hint %q, want %q", hint, want)
+	}
+	// The old node's name in a registration refuses the capture.
+	spec["data"].(map[string]any)["runtime_config"] = map[string]any{"runtime_data": map[string]any{"kv_hint": "tcp://node-a:5600"}}
+	src = &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	if _, err := src.recordRegistrations(ctx, []*corev1.Pod{srcPod}); err == nil {
+		t.Error("a registration naming its node was captured")
+	}
+}
+
+// A loopback address never reaches the captured pod: it passes, as it is.
+func TestLoopbackAddressesPass(t *testing.T) {
+	own := []string{"10.0.0.5"}
+	for _, s := range []string{"127.0.0.1", "127.0.0.53", "::1"} {
+		b, _ := json.Marshal(map[string]any{"bootstrap_host": s, "transport": map[string]any{"tcp": "tcp://" + netJoin(s) + ":8998"}})
+		if other := foreignAddress(b, own); other != "" {
+			t.Errorf("capture refused loopback %q as %q", s, other)
+		}
+		got, err := movePodAddresses(b, own, []string{"10.0.1.5"})
+		if err != nil {
+			t.Errorf("restore refused loopback %q: %v", s, err)
+			continue
+		}
+		if got["bootstrap_host"] != s {
+			t.Errorf("loopback %q moved to %q", s, got["bootstrap_host"])
+		}
+	}
+}
+
+func netJoin(host string) string {
+	if strings.Contains(host, ":") {
+		return "[" + host + "]"
+	}
+	return host
 }

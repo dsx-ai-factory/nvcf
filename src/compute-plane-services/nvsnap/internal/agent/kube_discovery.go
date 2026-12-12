@@ -134,8 +134,21 @@ type rankRegistrations struct {
 	PodIP string `json:"podIP"`
 	// PodIPs are every address of the pod, one per family (dual stack),
 	// that the registration may advertise.
-	PodIPs  []string             `json:"podIPs,omitempty"`
-	Objects []workerRegistration `json:"objects"`
+	PodIPs []string `json:"podIPs,omitempty"`
+	// The pod's names (podIdentity): a registration that names the pod
+	// by one of them names the restored pod by its own. Empty in a
+	// record from before they were kept: names are then neither moved
+	// nor judged by them.
+	Hostname  string               `json:"hostname,omitempty"`
+	Subdomain string               `json:"subdomain,omitempty"`
+	Namespace string               `json:"namespace,omitempty"`
+	Node      string               `json:"node,omitempty"`
+	Objects   []workerRegistration `json:"objects"`
+}
+
+// identity is the captured pod's podIdentity.
+func (r rankRegistrations) identity() podIdentity {
+	return podIdentity{IPs: append([]string{r.PodIP}, r.PodIPs...), Hostname: r.Hostname, Subdomain: r.Subdomain, Namespace: r.Namespace, Node: r.Node}
 }
 
 // registrationsOf reads the DynamoWorkerMetadata objects pod owns, to
@@ -154,6 +167,8 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 		return out, fmt.Errorf("list DynamoWorkerMetadata in %s: %w", pod.Namespace, err)
 	}
 	out.PodIP, out.PodIPs = ip, podIPsOf(pod)
+	id := podIdentityOf(pod)
+	out.Hostname, out.Subdomain, out.Namespace, out.Node = id.Hostname, id.Subdomain, id.Namespace, id.Node
 	for i := range list.Items {
 		o := &list.Items[i]
 		owner, controller := false, false
@@ -176,9 +191,9 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod) (rankRegis
 		if err != nil {
 			return out, fmt.Errorf("DynamoWorkerMetadata %s: %w", o.GetName(), err)
 		}
-		if other := foreignAddress(raw, out.PodIPs); other != "" {
-			// An address the restore would not know to replace.
-			return out, fmt.Errorf("DynamoWorkerMetadata %s serves at %s, not at its pod's addresses %v", o.GetName(), other, out.PodIPs)
+		if other := foreignHost(raw, id); other != "" {
+			// A host the restore would not know to replace.
+			return out, fmt.Errorf("DynamoWorkerMetadata %s serves at %s, not at its pod's addresses %v or names", o.GetName(), other, out.PodIPs)
 		}
 		out.Objects = append(out.Objects, workerRegistration{Suffix: strings.TrimPrefix(o.GetName(), pod.Name), Controller: controller, Spec: raw})
 	}
@@ -257,7 +272,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 		}
 		var rank []pendingRegistration
 		for _, o := range regs.Objects {
-			spec, err := movePodAddresses(o.Spec, append([]string{regs.PodIP}, regs.PodIPs...), podIPsOf(p))
+			spec, err := movePod(o.Spec, regs.identity(), podIdentityOf(p))
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
@@ -416,6 +431,18 @@ func podIPsOf(pod *corev1.Pod) []string {
 // or a name where a peer connects. Such a registration is not written: it
 // would route to the captured pod.
 func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, error) {
+	return movePod(spec, podIdentity{IPs: old}, podIdentity{IPs: new})
+}
+
+// movePod is movePodAddresses for the pod's names too: one of the captured
+// pod's names (podIdentity.ownName) becomes the placeholder's matching
+// name, in any string, before its addresses move. It fails when the
+// result would still name a host that is not the placeholder's
+// (judgeHosts): besides movePodAddresses' cases, a captured pod's name
+// it could not move, or a name in the captured pod's namespace or of its
+// node.
+func movePod(spec json.RawMessage, oldID, newID podIdentity) (map[string]any, error) {
+	oldIPs, newIPs := oldID.IPs, newID.IPs
 	// Numbers decoded exactly: instance IDs are integers of up to 53 bits.
 	d := json.NewDecoder(bytes.NewReader(spec))
 	d.UseNumber()
@@ -424,7 +451,7 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 		return nil, fmt.Errorf("registration spec: %w", err)
 	}
 	var v4, v6 netip.Addr
-	for _, a := range parseAddrs(new) {
+	for _, a := range parseAddrs(newIPs) {
 		switch {
 		case a.Is4() && !v4.IsValid():
 			v4 = a
@@ -432,8 +459,9 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 			v6 = a
 		}
 	}
-	from := parseAddrs(old)
+	from := parseAddrs(oldIPs)
 	walkStrings(v, false, "", func(s string, _, _ bool) string {
+		s = moveNames(s, oldID, newID)
 		var b strings.Builder
 		last, moved := 0, false
 		for _, h := range podAddresses(s) {
@@ -468,8 +496,8 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 	if err != nil {
 		return nil, fmt.Errorf("registration spec: %w", err)
 	}
-	if other := foreignAddress(moved, new); other != "" {
-		return nil, fmt.Errorf("the registration would name %s, not the placeholder's addresses %v", other, new)
+	if other := judgeHosts(moved, newID, oldID); other != "" {
+		return nil, fmt.Errorf("the registration would name %s, not the placeholder's addresses %v or names", other, newIPs)
 	}
 	return v, nil
 }
@@ -490,45 +518,252 @@ func parseAddrs(ips []string) []netip.Addr {
 // in any string, an address standing as a whole address (addressTokens);
 // in a transport or a model card file path, a host where a peer connects
 // (endpointHost) that is another address, a name, or a host it cannot
-// tell, such as an IPv6 address with its port and no brackets. "" when there is none. Every string is judged: a restore moves
-// only the pod's addresses, and a worker may publish its address under
-// any key.
+// tell, such as an IPv6 address with its port and no brackets. A loopback
+// address never reaches another pod: it passes. "" when there is none.
+// Every string is judged: a restore moves only the pod's addresses, and a
+// worker may publish its address under any key.
 func foreignAddress(spec json.RawMessage, ips []string) string {
+	return foreignHost(spec, podIdentity{IPs: ips})
+}
+
+// foreignHost is foreignAddress for a pod with names (podIdentity): one of
+// its own names passes, where a peer connects too; any other name that
+// carries its namespace or its node's name is refused, in any string.
+func foreignHost(spec json.RawMessage, id podIdentity) string {
+	return judgeHosts(spec, id, id)
+}
+
+// judgeHosts returns what spec names that is not own's: an address that
+// is not own's (loopback aside), in any string; a name of place's (its
+// namespace, its node, its own names) that is not own's, in any string;
+// and where a peer connects, any host that is neither own's address nor
+// own's name. A capture judges its pod as both; a restore judges the
+// placeholder's own against the captured pod's place.
+func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 	var v any
 	if err := json.Unmarshal(spec, &v); err != nil {
 		return "unparseable spec"
 	}
-	own := parseAddrs(ips)
+	ownIPs := parseAddrs(own.IPs)
 	other := ""
 	walkStrings(v, false, "", func(s string, transport, path bool) string {
 		if other != "" {
 			return s
 		}
 		for _, h := range podAddresses(s) {
-			if !slices.Contains(own, h.addr) {
+			if !h.addr.IsLoopback() && !slices.Contains(ownIPs, h.addr) {
 				other = s[h.start:h.end]
 				return s
 			}
 		}
+		for _, t := range nameTokens(s) {
+			if n := s[t[0]:t[1]]; !own.ownName(n) && place.placeName(n) {
+				other = n
+				return s
+			}
+		}
 		if !transport && !path {
-			return s // a name elsewhere is not where a peer connects
+			return s // another name elsewhere is not where a peer connects
 		}
 		h, ok := endpointHost(s, transport)
 		if ok && h.kind == hostName {
 			if a, pod := podDNSAddr(s[h.start:h.end]); pod {
 				h.kind, h.addr = hostAddr, a // the pod's DNS name: judged as its address
+			} else if own.ownName(s[h.start:h.end]) {
+				return s
 			}
 		}
 		switch {
 		case !ok:
 		case h.kind != hostAddr:
 			other = s
-		case !slices.Contains(own, h.addr):
+		case !h.addr.IsLoopback() && !slices.Contains(ownIPs, h.addr):
 			other = s[h.start:h.end]
 		}
 		return s
 	})
 	return other
+}
+
+// podIdentity is what names a pod in a registration: its addresses, and
+// the names Kubernetes gives it (as kubelet writes them into its
+// /etc/hosts: <hostname>, and <hostname>.<subdomain>.<namespace>.svc.<domain>
+// under a headless service; and its pod DNS name,
+// <address with dashes>.<namespace>.pod.<domain>), with the node it runs
+// on. The names follow the pod across a restore, as its addresses do.
+type podIdentity struct {
+	IPs                                  []string
+	Hostname, Subdomain, Namespace, Node string
+}
+
+// podIdentityOf is pod's podIdentity.
+func podIdentityOf(pod *corev1.Pod) podIdentity {
+	h := pod.Spec.Hostname
+	if h == "" {
+		h = pod.Name
+	}
+	return podIdentity{IPs: podIPsOf(pod), Hostname: h, Subdomain: pod.Spec.Subdomain, Namespace: pod.Namespace, Node: pod.Spec.NodeName}
+}
+
+// ownName reports whether name is one of the pod's own names: its
+// hostname; <hostname>.<subdomain>, with its namespace and anything after
+// .svc; or its pod DNS name in its namespace. DNS names compare without
+// case. None without a hostname (a record from before names were kept).
+func (id podIdentity) ownName(name string) bool {
+	_, ok := id.nameKind(name)
+	return ok
+}
+
+// nameKind is ownName, with the kind of name it is: 'h' a hostname name,
+// 'p' a pod DNS name.
+func (id podIdentity) nameKind(name string) (byte, bool) {
+	if id.Hostname == "" {
+		return 0, false
+	}
+	l := strings.Split(strings.TrimSuffix(name, "."), ".")
+	if strings.EqualFold(l[0], id.Hostname) {
+		switch {
+		case len(l) == 1:
+			return 'h', true
+		case id.Subdomain == "" || !strings.EqualFold(l[1], id.Subdomain):
+			return 0, false
+		case len(l) == 2:
+			return 'h', true
+		case !strings.EqualFold(l[2], id.Namespace):
+			return 0, false
+		case len(l) == 3 || strings.EqualFold(l[3], "svc"):
+			return 'h', true
+		}
+		return 0, false
+	}
+	if a, pod := podDNSAddr(name); pod && strings.EqualFold(l[1], id.Namespace) && slices.Contains(parseAddrs(id.IPs), a) {
+		return 'p', true
+	}
+	return 0, false
+}
+
+// placeName reports whether name, a DNS name, belongs to the pod's place
+// rather than to the pod: one of its own names, a Kubernetes name in its
+// namespace (<service>.<namespace>, <name>.<namespace>.svc...,
+// <address>.<namespace>.pod...), or its node's name (any label of a
+// name, or the node's full name and its first label). A restore that
+// published one would reach the captured pod's place, not the
+// placeholder's.
+func (id podIdentity) placeName(name string) bool {
+	if id.ownName(name) {
+		return true
+	}
+	name = strings.TrimSuffix(name, ".")
+	l := strings.Split(name, ".")
+	for i, x := range l {
+		// A Kubernetes name in the namespace: <service>.<namespace>,
+		// <name>.<namespace>.svc..., <address>.<namespace>.pod...; not a
+		// name that merely starts with it (a Dynamo endpoint path
+		// <namespace>.<component>.<endpoint>).
+		if i > 0 && id.Namespace != "" && strings.EqualFold(x, id.Namespace) &&
+			(i == len(l)-1 || strings.EqualFold(l[i+1], "svc") || strings.EqualFold(l[i+1], "pod")) {
+			return true
+		}
+	}
+	if n := strings.TrimSuffix(id.Node, "."); n != "" {
+		short, _, _ := strings.Cut(n, ".")
+		if strings.EqualFold(name, n) || strings.EqualFold(l[0], short) && (len(l) == 1 || strings.HasPrefix(strings.ToLower(name), strings.ToLower(n)+".")) ||
+			!strings.Contains(n, ".") && slices.ContainsFunc(l, func(x string) bool { return strings.EqualFold(x, n) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// moveNames returns s with each of from's own names (ownName) standing
+// whole in it (nameTokens) as to's matching name. A name to has no match
+// for (no subdomain, no address of the family) is left; judgeHosts then
+// refuses it.
+func moveNames(s string, from, to podIdentity) string {
+	if from.Hostname == "" || to.Hostname == "" {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, t := range nameTokens(s) {
+		n := s[t[0]:t[1]]
+		kind, ok := from.nameKind(n)
+		if !ok {
+			continue
+		}
+		l := strings.Split(n, ".")
+		switch kind {
+		case 'h':
+			l[0] = to.Hostname
+			if len(l) > 1 {
+				if to.Subdomain == "" {
+					continue
+				}
+				l[1] = to.Subdomain
+			}
+			if len(l) > 2 {
+				l[2] = to.Namespace
+			}
+		case 'p':
+			a, _ := podDNSAddr(n)
+			var dst netip.Addr
+			for _, x := range parseAddrs(to.IPs) {
+				if x.Is4() == a.Is4() {
+					dst = x
+					break
+				}
+			}
+			if !dst.IsValid() {
+				continue
+			}
+			l[0], l[1] = strings.NewReplacer(".", "-", ":", "-").Replace(dst.String()), to.Namespace
+		}
+		b.WriteString(s[last:t[0]])
+		b.WriteString(strings.Join(l, "."))
+		last = t[1]
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// nameTokens returns where DNS names stand whole in s ([start, end)): runs
+// of letters, digits, dashes, dots and underscores (an underscore makes
+// the run no name a pod has, but keeps a longer word whole), not ending
+// in a dot, that hold a letter and are no address.
+func nameTokens(s string) [][2]int {
+	var out [][2]int
+	for i := 0; i < len(s); {
+		if !nameChar(s[i]) {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && nameChar(s[j]) {
+			j++
+		}
+		start, end := i, j
+		i = j
+		for end > start && s[end-1] == '.' {
+			end--
+		}
+		t := s[start:end]
+		if t == "" || strings.Contains(t, "_") || !strings.ContainsFunc(t, func(r rune) bool { return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' }) {
+			continue
+		}
+		if _, err := netip.ParseAddr(t); err == nil {
+			continue
+		}
+		out = append(out, [2]int{start, end})
+	}
+	return out
+}
+
+// nameChar reports whether c can be part of a run nameTokens reads.
+func nameChar(c byte) bool {
+	return c == '-' || c == '.' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // addressTokens returns the addresses that stand whole in s. A run of hex
