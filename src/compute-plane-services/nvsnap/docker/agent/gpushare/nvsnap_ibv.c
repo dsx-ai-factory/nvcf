@@ -223,6 +223,47 @@ struct vqp {
     } while (0)
 
 static pthread_mutex_t omu = PTHREAD_MUTEX_INITIALIZER;  /* object lists */
+
+/* Log lines of the restore and its undo, which run holding omu: queued
+ * here (logq, under omu) and written once omu is released (omu_unlock_log),
+ * so a stalled stderr reader never stalls a call holding omu (invariant
+ * 12). A line that does not fit is dropped and counted. */
+static char logq_buf[4096];
+static size_t logq_n;
+static int logq_dropped;
+
+static void logq(const char *fmt, ...)
+{
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = snprintf(b, sizeof(b), "[nvsnap-ibv %d] ", getpid());
+    vsnprintf(b + n, sizeof(b) - n - 1, fmt, ap);
+    va_end(ap);
+    strcat(b, "\n");
+    size_t k = strlen(b);
+    if (logq_n + k > sizeof(logq_buf)) {
+        logq_dropped++;
+        return;
+    }
+    memcpy(logq_buf + logq_n, b, k);
+    logq_n += k;
+}
+
+/* Release omu, then write what logq queued (copied first: another
+ * holder of omu may queue more meanwhile). */
+static void omu_unlock_log(void)
+{
+    char out[sizeof(logq_buf)];
+    size_t k = logq_n;
+    int dropped = logq_dropped;
+    memcpy(out, logq_buf, k);
+    logq_n = 0;
+    logq_dropped = 0;
+    pthread_mutex_unlock(&omu);
+    if (k) log_write(out, k);
+    if (dropped) logf_("%d log line(s) of the restore dropped (no room)", dropped);
+}
 static struct vctx **ctxs; static int n_ctxs;
 static struct vpd **pds; static int n_pds;
 static struct vmr **mrs; static int n_mrs;
@@ -1759,7 +1800,7 @@ static int dmabuf_fd(uint64_t base, size_t size)
         CUdeviceptr b = 0;
         size_t sz = 0;
         CUresult rr = range ? range(&b, &sz, base) : (CUresult)-1;
-        logf_("dma-buf of %#llx+%zu: CUDA error %d (device %d; allocation %d: %#llx+%zu)",
+        logq("dma-buf of %#llx+%zu: CUDA error %d (device %d; allocation %d: %#llx+%zu)",
               (unsigned long long)base, size, r, ord, rr, (unsigned long long)b, sz);
     }
     return fd;
@@ -2007,28 +2048,28 @@ static void undo_attempt(const unsigned char *mine)
     const unsigned char *mc = mine, *mp = mc + n_ctxs, *mm = mp + n_pds, *mq = mm + n_mrs, *mk = mq + n_cqs;
     for (int i = n_qps - 1; i >= 0; i--)
         if (mk[i] && qps[i]->real) {
-            if (R.destroy_qp(qps[i]->real)) poisoned = 1, logf_("undo: queue pair %u could not be destroyed", qps[i]->v.qp_num);
+            if (R.destroy_qp(qps[i]->real)) poisoned = 1, logq("undo: queue pair %u could not be destroyed", qps[i]->v.qp_num);
             qps[i]->real = NULL;
         }
     for (int i = n_cqs - 1; i >= 0; i--)
         if (mq[i] && cqs[i]->real) {
-            if (R.destroy_cq(cqs[i]->real)) poisoned = 1, logf_("undo: a completion queue could not be destroyed");
+            if (R.destroy_cq(cqs[i]->real)) poisoned = 1, logq("undo: a completion queue could not be destroyed");
             cqs[i]->real = NULL;
         }
     for (int i = n_mrs - 1; i >= 0; i--)
         if (mm[i] && mrs[i]->real) {
             if (R.dereg_mr(mrs[i]->real))
-                poisoned = 1, logf_("undo: %p+%zu could not be deregistered", mrs[i]->v.addr, mrs[i]->v.length);
+                poisoned = 1, logq("undo: %p+%zu could not be deregistered", mrs[i]->v.addr, mrs[i]->v.length);
             mrs[i]->real = NULL;
         }
     for (int i = n_pds - 1; i >= 0; i--)
         if (mp[i] && pds[i]->real) {
-            if (R.dealloc_pd(pds[i]->real)) poisoned = 1, logf_("undo: a protection domain could not be freed");
+            if (R.dealloc_pd(pds[i]->real)) poisoned = 1, logq("undo: a protection domain could not be freed");
             pds[i]->real = NULL;
         }
     for (int i = 0; i < n_ctxs; i++)
         if (mc[i] && ctxs[i]->real) {
-            if (R.close_device(ctxs[i]->real)) poisoned = 1, logf_("undo: RDMA device %s could not be closed", ctxs[i]->cur);
+            if (R.close_device(ctxs[i]->real)) poisoned = 1, logq("undo: RDMA device %s could not be closed", ctxs[i]->cur);
             ctxs[i]->real = NULL;
             __atomic_add_fetch(&ctxs[i]->gen, 1, __ATOMIC_SEQ_CST);
         }
@@ -2050,7 +2091,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     if (poisoned) {
         snprintf(reply, n, "err an earlier restore attempt could not destroy or close all it created (see the log): "
                  "this process's RDMA objects are not known, so no restore is tried again");
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
         return -1;
     }
     int nd = 0, bad = 0, by_pos = 0, n_now = 0, opened = 0, moved = 0, omitted = 0, basis = ORDER_NONE, gpus = -1;
@@ -2069,7 +2110,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
     if (!mine) {
         snprintf(reply, n, "err restore: out of memory");
         if (l) R.free_device_list(l);
-        pthread_mutex_unlock(&omu);
+        omu_unlock_log();
         return -1;
     }
     {
@@ -2121,7 +2162,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         c->cur[len] = 0;
         read_guid(c);
         if (strcmp(name, c->cap))
-            logf_("RDMA device %s is not here: %s, at the same position among this process's devices, in its place", c->cap, name);
+            logq("RDMA device %s is not here: %s, at the same position among this process's devices, in its place", c->cap, name);
         __atomic_add_fetch(&c->gen, 1, __ATOMIC_SEQ_CST);
         opened++;
         if (ctx_check(c, by_pos, reply, n)) bad = 1;
@@ -2176,7 +2217,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 m->real = R.reg_mr(m->pd->real, m->v.addr, m->v.length, m->access);
             }
             if (!m->real) {
-                logf_("register %p+%zu again (kind %d, dma-buf offset %llu of %zu): %s", m->v.addr, m->v.length, m->kind,
+                logq("register %p+%zu again (kind %d, dma-buf offset %llu of %zu): %s", m->v.addr, m->v.length, m->kind,
                       (unsigned long long)m->dmabuf_off, m->dmabuf_size, strerror(errno));
                 snprintf(reply, n, "err register %p+%zu again: %s", m->v.addr, m->v.length, strerror(errno));
                 bad = 1;
@@ -2221,7 +2262,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
                 }
             }
             if (bad) {
-                if (R.destroy_qp(q->real)) poisoned = 1, logf_("undo: queue pair %u could not be destroyed", q->v.qp_num);
+                if (R.destroy_qp(q->real)) poisoned = 1, logq("undo: queue pair %u could not be destroyed", q->v.qp_num);
                 q->real = NULL;
                 break;
             }
@@ -2248,7 +2289,7 @@ EXPORT int nvsnap_ibv_restore(char *reply, size_t n)
         snprintf(moves + o, sizeof(moves) - o, "%s%d more", moved ? ", and " : "", omitted);
         moved++;
     }
-    pthread_mutex_unlock(&omu);
+    omu_unlock_log();
     if (bad) return -1;
     snprintf(reply, n, "ok re-created %d queue pair(s)%s%s", nq, moved ? "; " : "", moves);
     return 0;

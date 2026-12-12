@@ -46,6 +46,20 @@ SRC = os.path.normpath(os.path.join(HERE, "../../../docker/agent/gpushare"))
 IBV_INC = os.environ.get("IBV_INC", "/usr/include")
 CUDA_INC = os.environ.get("CUDA_INC", "/usr/local/cuda/include")
 sys.path.insert(0, HERE)
+
+
+def cuda_version():
+    """CUDA_VERSION of the cuda.h the tool is built with (0 if unknown)."""
+    try:
+        with open(os.path.join(CUDA_INC, "cuda.h")) as f:
+            for line in f:
+                if line.startswith("#define CUDA_VERSION "):
+                    return int(line.split()[2])
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
 from test_rdma_nccl import STUB as CUDA_STUB  # noqa: E402  (libcuda for gpushare's quiesce)
 from test_sync_open import STUB as CKPT_STUB  # noqa: E402  (checkpoint states)
 
@@ -843,6 +857,7 @@ int main(int argc, char **argv)
 # verbs; each prints key=value words (see the test_ methods below).
 PROBE = r"""
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <malloc.h>
 #include <poll.h>
 #include <pthread.h>
@@ -888,6 +903,17 @@ static void *probe_realloc(void *p, size_t n) { return __atomic_load_n(&fail_all
 #define malloc(n) probe_malloc(n)
 #define realloc(p, n) probe_realloc(p, n)
 #include "nvsnap_ibv.c"
+
+/* logstall: a restore on its own thread. */
+static char stall_rep[512];
+static int stall_r, stall_done;
+static void *stall_restore(void *x)
+{
+    (void)x;
+    stall_r = nvsnap_ibv_restore(stall_rep, sizeof(stall_rep));
+    __atomic_store_n(&stall_done, 1, __ATOMIC_SEQ_CST);
+    return NULL;
+}
 
 /* Before each restore, gpushare's "load" passes the GPUs' bus IDs as the
  * tool sends them: here libcuda's (the GPUs did not move). */
@@ -1380,7 +1406,8 @@ int main(int argc, char **argv)
          * destroy: q that queue pair's (the attempt's own), u the first
          * of the undo's queue pairs, k a completion queue's, m a
          * deregistration, p a protection domain's, c the close of fake1, 0
-         * none; then retry= is a second attempt. leakheld<k>: the release
+         * none; then retry= is a second attempt. logstall: leakundoq's
+         * attempt on a thread, with stderr a full pipe. leakheld<k>: the release
          * cannot close fake0 nor free its completion queue and domain, so
          * no failure of the attempt's objects on fake0 cascades to them; k
          * fails one destroy: q fake0's queue pair's (its move to INIT
@@ -1405,6 +1432,7 @@ int main(int argc, char **argv)
         void (*knob)(int) = NULL;
         struct ibv_context *cx[2];
         int with_mr = !strcmp(how, "leftover") || !strcmp(how, "heldobjs") || !strncmp(how, "leakundo", 8) ||
+                      !strcmp(how, "logstall") ||
                       !strncmp(how, "leakheld", 8);
         static char mrbuf[2][4096];
         for (int d = 0; d < 2; d++) {
@@ -1424,6 +1452,7 @@ int main(int argc, char **argv)
                 return printf("setup\n"), 1;
         }
         int held = !strcmp(how, "closefail") || !strcmp(how, "heldobjs") || !strncmp(how, "leakundo", 8) ||
+                   !strcmp(how, "logstall") ||
                    !strcmp(how, "dupheld") || !strncmp(how, "allheld", 7) || !strcmp(how, "heldoneguid") ||
                    !strncmp(how, "leakheld", 8);
         if (!strncmp(how, "leakheld", 8)) {
@@ -1442,6 +1471,37 @@ int main(int argc, char **argv)
             fopen_("fake1");
             r1 = nvsnap_ibv_restore(rep, sizeof(rep));
             printf("first=%d\nfirst_reply: %s\n", r1, rep);
+        }
+        if (!strcmp(how, "logstall")) {
+            /* leakundoq's attempt, on a thread, with stderr a full pipe
+             * nobody reads: its undo logs a failed destroy. omu must be
+             * free while that log write waits; the attempt replies once
+             * the pipe is read. */
+            ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(1);
+            ((void (*)(int))dlsym(real_lib, "fake_fail_destroy"))(1);
+            static char junk[65536];
+            int pf[2], saved = dup(2);
+            if (saved < 0 || pipe2(pf, O_CLOEXEC)) return printf("setup3\n"), 1;
+            fcntl(pf[1], F_SETFL, O_NONBLOCK);
+            while (write(pf[1], junk, sizeof(junk)) > 0) {}
+            fcntl(pf[1], F_SETFL, 0);
+            dup2(pf[1], 2);
+            pthread_t t;
+            if (pthread_create(&t, NULL, stall_restore, NULL)) return printf("setup4\n"), 1;
+            usleep(300000);
+            struct timespec dl;
+            clock_gettime(CLOCK_REALTIME, &dl);
+            dl.tv_sec += 2;
+            int omu_free = pthread_mutex_timedlock(&omu, &dl) == 0;
+            if (omu_free) pthread_mutex_unlock(&omu);
+            int stalled = !__atomic_load_n(&stall_done, __ATOMIC_SEQ_CST);
+            fcntl(pf[0], F_SETFL, O_NONBLOCK);
+            while (!__atomic_load_n(&stall_done, __ATOMIC_SEQ_CST))
+                if (read(pf[0], junk, sizeof(junk)) <= 0) usleep(1000);
+            pthread_join(t, NULL);
+            dup2(saved, 2);
+            printf("omu_free=%d stalled=%d first=%d\nfirst_reply: %s\n", omu_free, stalled, stall_r, stall_rep);
+            return 0;
         }
         if (!strncmp(how, "leakheld", 8)) {
             ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(how[8] == 'q' ? 0 : 1);
@@ -3029,6 +3089,16 @@ class Ibv(unittest.TestCase):
                           "the log): this process's RDMA objects are not known, so no restore is tried again\n",
                           self.probe_stdout)
 
+    def test_restore_never_writes_its_log_while_holding_the_object_lock(self):
+        # CodeRabbit on #3935 (DS8Tw): stderr is a full pipe nobody reads,
+        # and the attempt's undo logs a failed destroy. The registry lock
+        # is free while that write waits; the attempt replies once the
+        # pipe is read.
+        out = self.probe("attempts", "logstall")
+        self.assertEqual((out["stalled"], out["omu_free"]), ("1", "1"), self.probe_stdout)
+        self.assertNotEqual(out["first"], "0", self.probe_stdout)
+        self.assertIn("first_reply: err queue pair ", self.probe_stdout)
+
     def test_undo_that_destroys_everything_lets_the_retry_load(self):
         out = self.probe("attempts", "leakundo0")
         self.assertNotEqual(out["first"], "0", self.probe_stdout)
@@ -3867,6 +3937,10 @@ class Ibv(unittest.TestCase):
                                 "the GPUs' PCI bus IDs now are not known for every device: no RDMA device is matched "
                                 "by position"], out + res + err)
 
+    # nvsnap-gpu-suspend reads --gpu-map only when built with CUDA 13
+    # headers (CUDA_VERSION >= 13000); without it the tool sends the GPUs
+    # now, not the ones they replace.
+    @unittest.skipIf(cuda_version() < 13000, "the tool is built without --gpu-map (CUDA headers older than 13)")
     def test_tool_load_passes_each_gpu_its_own_bus_id_when_old_and_new_gpus_overlap(self):
         # Review of #3935 (P2): restored on the same node onto GPUs that
         # overlap the captured ones. Captured on B,C (the process's driver
