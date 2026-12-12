@@ -195,7 +195,7 @@ func TestJudgeHostsByPosition(t *testing.T) {
 		{"path", "http://10.0.0.5:9/v1/metadata/qwen/tokenizer.json", false}, // the model's name in a path
 		{"path", "http://10.0.0.5:9/v1/qwen.grp.qwen.svc/x", true},           // a path is judged as text
 		{"kv", "10.0.0.5.nip.io", true},                                      // the pod's address, not as a first label
-		{"kv", "10-0-0-5.mysvc", false},                                      // as a first label: it moves
+		{"kv", "10-0-0-5.mysvc", true},                                       // the pod, under a key that says no host
 		{"note", "served by qwen.grp.qwen.svc", true},
 		{"note", "served by 10.0.0.5", true},
 		{"note", "served by 10-0-0-5.qwen.pod", true},
@@ -219,22 +219,22 @@ func TestJudgeHostsByPosition(t *testing.T) {
 			t.Errorf("restore of %s=%q: refused %v (%v), want %v", tc.k, tc.v, got, err, tc.refuse)
 		}
 	}
-	// What moves: the pod's own names and addresses where they are a host;
+	// What moves in a peer field: the pod's own names and addresses;
 	// a trailing dot and a mapped address too.
 	for _, m := range []struct{ in, want string }{
 		{"qwen.grp.qwen.svc.cluster.local.", "qwen-new.grp.qwen.svc.cluster.local."},
 		{"tcp://qwen:5600", "tcp://qwen-new:5600"},
 		{"[::ffff:10.0.0.5]:1", "[::ffff:10.0.1.5]:1"},
-		{"qwen", "qwen"},
+		{"qwen", "qwen-new"}, // a peer field: the bare hostname moves
 		{"tcp://qwen.:5600", "tcp://qwen-new.:5600"},
 		{"tcp://qwen.grp.:5600", "tcp://qwen-new.grp.:5600"},
 	} {
-		got, err := movePod(spec("v", m.in), old, to)
+		got, err := movePod(spec("bootstrap_host", m.in), old, to)
 		if err != nil {
 			t.Errorf("%q: %v", m.in, err)
 			continue
 		}
-		if s := got["data"].(map[string]any)["v"]; s != m.want {
+		if s := got["data"].(map[string]any)["bootstrap_host"]; s != m.want {
 			t.Errorf("%q moved to %q, want %q", m.in, s, m.want)
 		}
 	}

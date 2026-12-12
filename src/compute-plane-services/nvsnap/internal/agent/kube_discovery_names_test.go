@@ -121,7 +121,7 @@ func TestCrossNamespacePodDNSName(t *testing.T) {
 func TestNamesLeaveAddressesWhole(t *testing.T) {
 	old := podIdentity{IPs: []string{"10.0.0.5", "fd00::face"}, Hostname: "face", Subdomain: "grp", Namespace: "a"}
 	to := podIdentity{IPs: []string{"10.0.1.5", "fd00::7"}, Hostname: "worker", Subdomain: "grp", Namespace: "a"}
-	b, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "tcp://[fd00::face]:5600"}, "host": "face.grp.a.svc.cluster.local"})
+	b, _ := json.Marshal(map[string]any{"transport": map[string]any{"tcp": "tcp://[fd00::face]:5600"}, "bootstrap_host": "face.grp.a.svc.cluster.local"})
 	if other := foreignHost(b, old); other != "" {
 		t.Fatalf("capture refused %q", other)
 	}
@@ -132,7 +132,7 @@ func TestNamesLeaveAddressesWhole(t *testing.T) {
 	if s := got["transport"].(map[string]any)["tcp"]; s != "tcp://[fd00::7]:5600" {
 		t.Errorf("transport moved to %q", s)
 	}
-	if s := got["host"]; s != "worker.grp.a.svc.cluster.local" {
+	if s := got["bootstrap_host"]; s != "worker.grp.a.svc.cluster.local" {
 		t.Errorf("host moved to %q", s)
 	}
 }

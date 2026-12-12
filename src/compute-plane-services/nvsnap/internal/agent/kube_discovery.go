@@ -423,9 +423,9 @@ func podIPsOf(pod *corev1.Pod) []string {
 
 // movePodAddresses returns spec (JSON) with the captured pod's addresses
 // (old) replaced by the placeholder's address of the same family (new)
-// where one is a host (hostPosition): a URL's host, the head of a
-// transport (host:port/path), a whole string that is an address, a
-// host:port, or a host:port before a path. Nothing else in a string
+// where one is a host its field lets move (movePod, regField.role): in a
+// peer field (a transport, a bootstrap host) in any form, elsewhere a
+// URL's host. Nothing else in a string
 // moves: a URL's path, query or fragment, a transport's path, and any
 // other text keep the captured text, which the restored process still
 // serves and answers to. Addresses are compared parsed and unmapped, so
@@ -439,13 +439,13 @@ func movePodAddresses(spec json.RawMessage, old, new []string) (map[string]any, 
 	return movePod(spec, podIdentity{IPs: old}, podIdentity{IPs: new})
 }
 
-// movePod is movePodAddresses for the pod's names too: where one of the
-// captured pod's names (podIdentity.ownName) is a host, it becomes the
-// placeholder's matching name. A name that only reads as one elsewhere,
-// such as a Dynamo namespace or a model name equal to the pod's hostname,
-// or a URL path segment, is not the pod's host and stays. It fails when
-// the result would still name a host that is not the placeholder's
-// (judgeHosts).
+// movePod is movePodAddresses for the pod's names too, by the field
+// each string stands in (regField.role): in a peer field the pod's host
+// moves in every form, its bare hostname too; in a name field (a Dynamo
+// namespace, a model's name) nothing moves; in any other field only a
+// URL's host moves. A URL path segment never moves. It fails when the
+// result would still name a host that is not the placeholder's, or the
+// pod in a form it does not move (judgeHosts).
 func movePod(spec json.RawMessage, oldID, newID podIdentity) (map[string]any, error) {
 	// Numbers decoded exactly: instance IDs are integers of up to 53 bits.
 	d := json.NewDecoder(bytes.NewReader(spec))
@@ -454,9 +454,13 @@ func movePod(spec json.RawMessage, oldID, newID podIdentity) (map[string]any, er
 	if err := d.Decode(&v); err != nil {
 		return nil, fmt.Errorf("registration spec: %w", err)
 	}
-	walkStrings(v, false, "", func(s string, transport, _ bool) string {
-		hp := hostPosition(s, transport)
-		if !hp.ok || hp.ambiguous || hp.word && oldID.bareHostname(s[hp.host.start:hp.host.end]) {
+	walkStrings(v, regField{}, func(s string, at regField) string {
+		role := at.role()
+		if role == roleName {
+			return s
+		}
+		hp := fieldHost(s, at, oldID)
+		if !hp.ok || hp.ambiguous || role == roleOther && !hp.url {
 			return s // no host to move; judgeHosts refuses what it must
 		}
 		to, ok := moveHost(s[hp.host.start:hp.host.end], hp.host, oldID, newID)
@@ -539,11 +543,8 @@ type hostPos struct {
 	// ok: the string has a host, host.
 	ok   bool
 	host endpoint
-	// word: the host is a whole value with no port, path or scheme (a
-	// DNS name of more than one label). The pod's hostname alone there is
-	// a word a model name may equal, not a host: it neither moves nor is
-	// refused.
-	word bool
+	// url: the host is a URL's.
+	url bool
 	// ambiguous: a URL whose host the two parsers (endpointHost,
 	// net/url) do not agree on, or that net/url rejects. Nothing in it
 	// moves; it is judged as free text, and refused where a peer
@@ -560,8 +561,9 @@ type hostPos struct {
 // confirmed by net/url; in a transport, its head before any '/'
 // (endpointHost); elsewhere, a whole string that is an address
 // ([IPv6] too), a host:port, a host:port before a '/' path, or a DNS name
-// of more than one label. A single label alone is a word, not a host: a
-// peer cannot resolve a pod's bare hostname. A path (a URL's, or after a
+// of more than one label. A single label alone is not read as a host
+// here; in a peer field fieldHost reads the pod's bare hostname too. Which
+// hosts move depends on the field (regField.role). A path (a URL's, or after a
 // host:port), its query and fragment are the server's: never moved, and
 // judged as free text, since a second endpoint may hide there.
 func hostPosition(s string, transport bool) hostPos {
@@ -583,9 +585,9 @@ func hostPosition(s string, transport bool) hostPos {
 		}
 		u, err := url.Parse(s)
 		if err != nil || !strings.EqualFold(u.Hostname(), strings.TrimSuffix(strings.TrimPrefix(s[h.start:h.end], "["), "]")) {
-			return hostPos{ok: true, host: h, ambiguous: true, free: [][2]int{{0, len(s)}}}
+			return hostPos{ok: true, url: true, host: h, ambiguous: true, free: [][2]int{{0, len(s)}}}
 		}
-		return hostPos{ok: true, host: h, free: free}
+		return hostPos{ok: true, url: true, host: h, free: free}
 	}
 	whole := hostPos{free: [][2]int{{0, len(s)}}}
 	if transport {
@@ -608,10 +610,59 @@ func hostPosition(s string, transport bool) hostPos {
 	}
 	if !path && strings.Contains(s, ".") && dnsName(s) {
 		if _, err := netip.ParseAddr(s); err != nil {
-			return hostPos{ok: true, word: true, host: endpoint{start: 0, end: len(strings.TrimSuffix(s, ".")), kind: hostName}}
+			return hostPos{ok: true, host: endpoint{start: 0, end: len(strings.TrimSuffix(s, ".")), kind: hostName}}
 		}
 	}
 	return whole
+}
+
+// fieldHost is hostPosition for s standing at at. A peer field is read as
+// a transport is (a leading host:port before any path); there, a host of
+// ids (podHostIn) without a port (worker-0, worker-0/abc/generate,
+// worker-0., 10-0-0-5.<ns>.pod...) is its host too.
+func fieldHost(s string, at regField, ids ...podIdentity) hostPos {
+	if at.role() != rolePeer {
+		return hostPosition(s, at.transport)
+	}
+	hp := hostPosition(s, true)
+	if hp.ok {
+		return hp
+	}
+	lead, _, _ := strings.Cut(s, "/")
+	for _, id := range ids {
+		if _, ok := podHostIn(lead, id); ok {
+			return hostPos{ok: true, host: endpoint{start: 0, end: len(lead), kind: hostName}, free: pathOf(s)}
+		}
+	}
+	return hp
+}
+
+// podHostIn returns the host of s, a whole value with no scheme, when it
+// is id's in any form: one of its addresses (bare, [IPv6], with a port or
+// a path), one of its names or its bare hostname, with or without a port,
+// a path or a trailing dot, or a name spelling one of its addresses.
+func podHostIn(s string, id podIdentity) (string, bool) {
+	lead, _, _ := strings.Cut(s, "/")
+	host := lead
+	if h, ok := hostIn(0, lead); ok && h.kind != hostUnclear {
+		host = lead[h.start:h.end]
+	}
+	host = strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"), ".")
+	if host == "" {
+		return "", false
+	}
+	ips := parseAddrs(id.IPs)
+	if a, err := netip.ParseAddr(host); err == nil {
+		return host, slices.Contains(ips, a.Unmap())
+	}
+	if id.ownName(host) {
+		return host, true
+	}
+	first, _, _ := strings.Cut(host, ".")
+	if d := dashedTokens(first + "."); len(d) == 1 && d[0].start == 0 && d[0].end == len(first) && slices.Contains(ips, d[0].addr) {
+		return host, true
+	}
+	return "", false
 }
 
 // pathOf is the span of s from its first '/', a path after a host:port:
@@ -682,17 +733,25 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 	}
 	ownIPs := parseAddrs(own.IPs)
 	other := ""
-	walkStrings(v, false, "", func(s string, transport, path bool) string {
-		if other != "" {
+	walkStrings(v, regField{}, func(s string, at regField) string {
+		if other != "" || at.role() == roleName {
 			return s
 		}
-		hp := hostPosition(s, transport)
+		hp := fieldHost(s, at, own, place)
 		if hp.ambiguous {
 			// A host neither parser agrees on: refused where a peer
 			// connects, or where it names the pod, which is not moved.
 			h := s[hp.host.start:hp.host.end]
-			if transport || path || place.ownName(h) || place.bareHostname(h) {
+			if at.strictPeer() || at.role() == rolePeer || place.ownName(h) || place.bareHostname(h) {
 				other = s
+				return s
+			}
+		}
+		if at.role() == roleOther && !hp.url {
+			// A whole value that is the pod's, in any form but a URL, under
+			// a key that does not say it is a host: never moved, refused.
+			if h, ok := podHostIn(s, place); ok {
+				other = h
 				return s
 			}
 		}
@@ -703,7 +762,7 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 			}
 		}
 		if hp.ok && !hp.ambiguous {
-			other = judgeHost(s, hp, transport || path, ownIPs, own, place)
+			other = judgeHost(s, hp, at.strictPeer(), ownIPs, own, place)
 		}
 		return s
 	})
@@ -715,9 +774,6 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place podIdentity) string {
 	h := hp.host
 	host := s[h.start:h.end]
-	if h.kind == hostName && hp.word && place.bareHostname(host) {
-		return "" // the pod's hostname alone, as a whole value: a word
-	}
 	if h.kind == hostName {
 		if own.otherNamespaceServiceName(host) {
 			return host
@@ -727,6 +783,7 @@ func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place 
 		// which a restore moves; anywhere else (10.0.0.5.nip.io,
 		// app.10-0-0-5.example) it would not move.
 		first, _, _ := strings.Cut(host, ".")
+		spelled := false // the first label spells one of own's addresses
 		for _, a := range podAddresses(host + ".") {
 			if a.addr.IsLoopback() {
 				continue
@@ -734,12 +791,15 @@ func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place 
 			if !slices.Contains(ownIPs, a.addr) || !a.dashed || a.start != 0 || a.end != len(first) {
 				return host
 			}
+			spelled = true
 		}
 		if a, pod := podDNSAddr(host); pod {
 			if own.otherNamespacePodName(host) {
 				return host
 			}
 			h.kind, h.addr = hostAddr, a // the pod's DNS name: judged as its address
+		} else if l := strings.Split(strings.TrimSuffix(host, "."), "."); spelled && len(l) >= 4 && strings.EqualFold(l[3], "svc") && strings.EqualFold(l[2], own.Namespace) {
+			return "" // a headless service's name of own's address, in own's namespace
 		}
 	}
 	switch h.kind {
@@ -757,7 +817,9 @@ func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place 
 		if peer {
 			return s
 		}
-		return judgeText(host, ownIPs, own, place)
+		// A host it cannot tell: the whole value is judged as text, so an
+		// address around it (ip:fd00::5) is not missed.
+		return judgeText(s, ownIPs, own, place)
 	}
 	return ""
 }
@@ -765,6 +827,15 @@ func judgeHost(s string, hp hostPos, peer bool, ownIPs []netip.Addr, own, place 
 // judgeText is judgeHosts for text that is no host: any address (loopback
 // aside) and any name of place's but its bare hostname is refused.
 func judgeText(s string, ownIPs []netip.Addr, own, place podIdentity) string {
+	// Percent-encoded text (a URL's path or query) is judged decoded too:
+	// a%2F10.0.0.5%2Fb names the address.
+	if strings.Contains(s, "%") {
+		if u, err := url.PathUnescape(s); err == nil && u != s {
+			if o := judgeText(u, ownIPs, own, place); o != "" {
+				return o
+			}
+		}
+	}
 	for _, h := range podAddresses(s) {
 		if !h.addr.IsLoopback() {
 			return s[h.start:h.end]
@@ -772,7 +843,7 @@ func judgeText(s string, ownIPs []netip.Addr, own, place podIdentity) string {
 	}
 	for _, t := range nameTokens(s) {
 		n := s[t[0]:t[1]]
-		if (place.placeName(n) && !place.bareHostname(n)) || own.otherNamespacePodName(n) || own.otherNamespaceServiceName(n) {
+		if (place.placeName(n) && !place.bareHostname(n)) || own.otherNamespacePodName(n) {
 			return n
 		}
 	}
@@ -1352,23 +1423,73 @@ func isPort(s string) bool {
 // uriSchemeRe matches a URI scheme (RFC 3986).
 var uriSchemeRe = regexp.MustCompile(`^[A-Za-z][-+.A-Za-z0-9]*$`)
 
+// regField is where a string stands in a registration: under a "transport"
+// object or not, its key, and its parent's key (an array's elements stand
+// where the array does).
+type regField struct {
+	transport   bool
+	key, parent string
+}
+
+// fieldRole is what a registration's field holds, by its key.
+type fieldRole int
+
+const (
+	// roleOther: any other field. A URL's host moves there; a whole value
+	// that is the pod's address or name in any other form is refused, as
+	// which it is would be a guess.
+	roleOther fieldRole = iota
+	// rolePeer: where a peer connects, Dynamo's transports
+	// (transport.tcp, transport.config.endpoint), an SGLang prefill
+	// worker's bootstrap_host, a KV hint's source control endpoints
+	// (runtime_data.router_hint_source_control_endpoints). The pod's host
+	// moves there in every form, its bare hostname too.
+	rolePeer
+	// roleName: a name the restored process answers to or a model's name
+	// (Dynamo's namespace, component, endpoint and topic, a model card's
+	// display and served names, slug and source path, a routing ID).
+	// Nothing in it moves or is judged.
+	roleName
+)
+
+// nameKeys are the keys of roleName fields, outside a transport.
+var nameKeys = map[string]bool{
+	"display_name": true, "name": true, "model": true, "model_name": true, "served_model_name": true,
+	"slug": true, "source_path": true, "namespace": true, "component": true, "endpoint": true,
+	"topic": true, "stable_routing_id": true,
+}
+
+// role is the role of the field.
+func (f regField) role() fieldRole {
+	switch {
+	case f.transport || f.key == "bootstrap_host" || f.parent == "router_hint_source_control_endpoints":
+		return rolePeer
+	case nameKeys[f.key]:
+		return roleName
+	}
+	return roleOther
+}
+
+// strictPeer: a peer connects to the field's host, and any host that is
+// not the pod's is refused there: a transport, a model card file URL.
+func (f regField) strictPeer() bool { return f.transport || f.key == "path" }
+
 // walkStrings replaces, in place, every string of v with f's result; f
-// learns whether the string is under a "transport" key, and whether its
-// key is "path" (a model card file, which a frontend fetches).
-func walkStrings(v any, in bool, key string, f func(s string, transport, path bool) string) any {
+// learns where the string stands (regField).
+func walkStrings(v any, at regField, f func(s string, at regField) string) any {
 	switch t := v.(type) {
 	case map[string]any:
 		for k, e := range t {
-			t[k] = walkStrings(e, in || k == "transport", k, f)
+			t[k] = walkStrings(e, regField{transport: at.transport || k == "transport", key: k, parent: at.key}, f)
 		}
 		return t
 	case []any:
 		for i, e := range t {
-			t[i] = walkStrings(e, in, key, f)
+			t[i] = walkStrings(e, at, f)
 		}
 		return t
 	case string:
-		return f(t, in, key == "path")
+		return f(t, at)
 	case json.Number:
 		// As an unstructured object holds numbers.
 		if i, err := t.Int64(); err == nil {

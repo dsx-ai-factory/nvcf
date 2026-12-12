@@ -376,12 +376,21 @@ is a group record: a ConfigMap naming every member's checkpoint
    (`criu_group.go` `replaceColliding`).
    A Dynamo rank on Kubernetes discovery (`DYN_DISCOVERY_BACKEND=kubernetes`)
    gets its captured `DynamoWorkerMetadata` back, owned by its placeholder.
-   The restore rewrites only what is the pod's host, found by the
-   string's structure (`hostPosition`): a URL's host (read by
-   `endpointHost` and confirmed by `net/url`), a transport's head
-   (`host:port` before its path), and a whole string that is an address,
-   a `host:port`, a `host:port/path` or a DNS name of more than one label
-   (an SGLang prefill worker's `bootstrap_host`). There the captured pod's
+   The restore rewrites only what is the pod's host, by the field it
+   stands in (`regField.role`) and the value's structure (`hostPosition`):
+   - Where a peer connects (`transport.tcp`, `transport.config.endpoint`,
+     `bootstrap_host`, `runtime_data.router_hint_source_control_endpoints`),
+     the pod's host moves in every form: an address, `host:port`,
+     `host:port/path`, a URL, a qualified name, or its bare hostname.
+   - A name (`display_name`, `name`, `model`, `model_name`,
+     `served_model_name`, `slug`, `source_path`, `namespace`, `component`,
+     `endpoint`, `topic`, `stable_routing_id`) never moves and is never
+     judged, whatever it looks like: the restored process answers to it.
+   - Under any other key a URL's host moves (read by `endpointHost` and
+     confirmed by `net/url`, as a model card file's `path`); a whole value
+     that is the pod's address or name in any other form is refused
+     (`podHostIn`), since whether it is a host would be a guess.
+   There the captured pod's
    address becomes the placeholder's of the same family (compared parsed,
    so every form matches), and its names become the placeholder's
    (`podIdentity`, as in a group restore's `/etc/hosts`): its hostname,
@@ -389,8 +398,8 @@ is a group record: a ConfigMap naming every member's checkpoint
    DNS name (`10-0-0-5.<ns>.pod.<domain>`), namespace included. Nothing
    else moves: a URL's path, query and fragment, a transport's path, JSON
    keys and other text keep the captured text, which the restored process
-   still serves and answers to; a path is judged as text, as a second
-   endpoint may hide in it. A pod, its Dynamo namespace and its model
+   still serves and answers to; a path is judged as text, percent-decoded
+   too, as a second endpoint may hide in it. A pod, its Dynamo namespace and its model
    may share one name: restored under a new hostname, the tokenizer URL's
    path, the endpoint key and the namespace published under it still
    agree. A bare hostname outside a host is a word no peer resolves, and
@@ -405,9 +414,8 @@ is a group record: a ConfigMap naming every member's checkpoint
    before the pod's names were kept does not move or judge names, and is
    refused when a pod DNS name of the pod, or a headless service's name of
    its address (`10-0-0-5.<service>.<namespace>.svc…`), names another
-   namespace than the placeholder's. The pod's hostname alone as a whole
-   value (a model name may equal it) is a word: it neither moves nor is
-   refused. A loopback address (`127.0.0.0/8`, `::1`) passes as it
+   namespace than the placeholder's. A model name equal to the pod's
+   hostname is a name field's and stays. A loopback address (`127.0.0.0/8`, `::1`) passes as it
    is. A registration that would still name a captured address, any other
    address, or another host where a peer connects is not written, and the
    instance starts again (`movePod`, `moveHost`, `judgeHosts`).
