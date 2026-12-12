@@ -23,7 +23,8 @@ import (
 // member's names at the new pods (agent restore_hostnames.go), so those
 // names follow the pods. A name under it that the container uses is judged
 // by NamespaceDependence (Dependence.Follows) and DecideNamespace. A
-// scaling-group size read from a reference (valueFrom) cannot be told:
+// scaling-group size read from a reference (valueFrom), or possibly set by
+// envFrom with no literal entry, cannot be told:
 // the headless service then counts. The v1 webhook judges the same env
 // with this function (webhook kubeDiscoveryExempt).
 func RestoreNeutral(c *corev1.Container, name string) bool {
@@ -32,11 +33,12 @@ func RestoreNeutral(c *corev1.Container, name string) bool {
 		return true
 	case "GROVE_HEADLESS_SERVICE":
 		for _, e := range c.Env {
-			if e.Name == GroveScalingGroupSizeEnv && e.ValueFrom != nil {
-				return false
+			if e.Name == GroveScalingGroupSizeEnv {
+				return e.ValueFrom == nil // a literal wins over envFrom
 			}
 		}
-		return true
+		// Not set literally: envFrom may set it, to a size not known.
+		return len(c.EnvFrom) == 0
 	}
 	return false
 }

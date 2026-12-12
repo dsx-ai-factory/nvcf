@@ -305,3 +305,28 @@ func TestRealPodsDecidedPerMemberForAnotherNamespace(t *testing.T) {
 		}
 	})
 }
+
+// A host-network pod whose scaling-group size envFrom may set (no literal
+// entry) is not taken as one pod: its headless service is not exempt.
+func TestV1EnvFromGroupSizeIsNotExempt(t *testing.T) {
+	p := realPod(t, "prefill", "sr-a")
+	p.Namespace, p.Spec.HostNetwork = "sr-a", true
+	var main *corev1.Container
+	for i := range p.Spec.Containers {
+		if p.Spec.Containers[i].Name == "main" {
+			main = &p.Spec.Containers[i]
+		}
+	}
+	main.Env = append(main.Env, corev1.EnvVar{Name: dynNamespaceEnv, Value: "nvcf-nvsnap"})
+	if !kubeDiscoveryExempt(p, main, "GROVE_HEADLESS_SERVICE") {
+		t.Fatal("precondition: a host-network pod with no size is one pod, exempt")
+	}
+	main.EnvFrom = append(main.EnvFrom, corev1.EnvFromSource{ConfigMapRef: &corev1.ConfigMapEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: "grove"}}})
+	if kubeDiscoveryExempt(p, main, "GROVE_HEADLESS_SERVICE") {
+		t.Error("a host-network pod whose group size envFrom may set is exempt")
+	}
+	main.Env = append(main.Env, corev1.EnvVar{Name: nscapture.GroveScalingGroupSizeEnv, Value: "1"})
+	if !kubeDiscoveryExempt(p, main, "GROVE_HEADLESS_SERVICE") {
+		t.Error("a literal size of one, over envFrom, is not exempt")
+	}
+}

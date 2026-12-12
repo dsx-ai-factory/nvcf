@@ -57,6 +57,7 @@ go_test(
         "record_services_test.go",
         "release_test.go",
         "restore_completed_fence_test.go",
+        "restore_neutral_envfrom_test.go",
         "restore_recorded_test.go",
         "restore_review_test.go",
         "restore_served_test.go",
