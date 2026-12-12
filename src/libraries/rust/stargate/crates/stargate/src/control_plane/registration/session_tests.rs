@@ -457,8 +457,7 @@ async fn stream_error_during_reverse_tunnel_wait_removes_routes_at_once() {
 }
 
 /// A pending update skips `next_event`, so a reverse instance whose tunnel
-/// closed must leave routing before that
-/// update's wait for a reconnect.
+/// closed must leave routing before that update's wait for a reconnect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_update_after_tunnel_loss_removes_routes_before_reconnect_wait() {
     let state = Arc::new(StargateState::default());
