@@ -468,9 +468,10 @@ func (t *tenantScanState) get(k scanKey, now time.Time) (logScan, bool) {
 	return e.s, true
 }
 
-// keep keeps s for k: only a scan that read its log through.
+// keep keeps s for k: only a scan that read a log through, and found
+// lines in it (an empty log may be one the kubelet does not have yet).
 func (t *tenantScanState) keep(k scanKey, s logScan, now time.Time) {
-	if !s.Err.Empty() {
+	if !s.Err.Empty() || s.Lines == 0 {
 		return
 	}
 	t.init()

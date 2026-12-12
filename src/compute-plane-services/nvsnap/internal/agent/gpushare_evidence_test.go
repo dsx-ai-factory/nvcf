@@ -545,6 +545,26 @@ func TestScanTenantLog_RunningRunNotKept(t *testing.T) {
 	}
 }
 
+// An empty log is not kept: the kubelet may not have it yet, and the next
+// reader reads it again.
+func TestScanTenantLog_EmptyLogNotKept(t *testing.T) {
+	a, cs := fallbackAgent(t)
+	pod := scanPod(t, cs)
+	reads := 0
+	a.kubeClient = plantedLogs{Interface: cs, read: func(context.Context, string, string, *corev1.PodLogOptions) ([]byte, error) {
+		reads++
+		if reads == 1 {
+			return nil, nil
+		}
+		return []byte(oomLine + "\n"), nil
+	}}
+	first := a.scanTenantLog(context.Background(), pod, "engine", runCurrent)
+	second := a.scanTenantLog(context.Background(), pod, "engine", runCurrent)
+	if first.Lines != 0 || second.Lines != 1 || reads != 2 {
+		t.Errorf("scans %d then %d lines after %d reads; want an empty log read again", first.Lines, second.Lines, reads)
+	}
+}
+
 // A scan that failed is not kept: the next one reads again.
 func TestLogFailedRunSignatures_FailedScanNotKept(t *testing.T) {
 	a, cs := fallbackAgent(t)
