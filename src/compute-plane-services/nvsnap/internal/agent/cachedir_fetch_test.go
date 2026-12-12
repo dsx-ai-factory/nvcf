@@ -415,3 +415,151 @@ func TestCachedirFetchFromTheSharedStoreRegistersOnlyAfterInstall(t *testing.T) 
 		t.Errorf("staging left behind: %v", got)
 	}
 }
+
+// A capture published again keeps its marker as it is: a seeding pod
+// takes a marker written again for another capture and starts cold.
+func TestCachedirPublishKeepsAMarkerThatIsThere(t *testing.T) {
+	a := newTestAgent(t, t.TempDir())
+	id := webhook.FallbackCaptureID("k", 0)
+	if _, err := a.captureCachedir(cacheTree(t), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)
+	old := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(marker)
+	if done, err := a.publishHeldCachedir(id); !done || err != nil {
+		t.Fatalf("publish again: %v, %v", done, err)
+	}
+	after, err := os.Stat(marker)
+	if err != nil || !os.SameFile(before, after) || !after.ModTime().Equal(old) {
+		t.Errorf("the marker was written again: %v -> %v (%v)", before.ModTime(), after, err)
+	}
+}
+
+// A capture the writer cannot publish is removed: it is the writer's own,
+// and nothing else names it.
+func TestCachedirCaptureThatCannotBePublishedIsRemoved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	a := newTestAgent(t, t.TempDir())
+	id := webhook.FallbackCaptureID("k", 0)
+	// The ready directory takes no marker: the write succeeds, the
+	// publish fails.
+	ready := a.cachedirReadyDir(id)
+	if err := os.MkdirAll(ready, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ready, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ready, 0o755) })
+	if _, err := a.captureCachedir(cacheTree(t), id, nil); err == nil {
+		t.Fatal("published a capture with no ready marker")
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	for _, p := range []string{cachedirManifestFile, webhook.FallbackCaptureTree} {
+		if _, err := os.Lstat(filepath.Join(dir, p)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s kept after a failed publish: %v", p, err)
+		}
+	}
+}
+
+// An install waits for the capture's directory lock: no writer or retirer
+// holding it sees the directory change under it.
+func TestConcurrentSafeCachedirInstallWaitsForTheDirectoryLock(t *testing.T) {
+	id := webhook.FallbackCaptureID("k", 0)
+	src := newTestAgent(t, t.TempDir())
+	if _, err := src.captureCachedir(cacheTree(t), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	a := newTestAgent(t, t.TempDir())
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	unlock := lockCachedirDir(id)
+	installed := make(chan error, 1)
+	go func() { installed <- a.installStagedCachedir(id, filepath.Join(src.config.CheckpointDir, id)) }()
+	select {
+	case err := <-installed:
+		unlock()
+		t.Fatalf("installed while the directory lock was held: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if _, err := os.Lstat(filepath.Join(dir, cachedirManifestFile)); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the directory changed under the lock: %v", err)
+	}
+	unlock()
+	select {
+	case err := <-installed:
+		if err != nil {
+			t.Fatalf("install: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the install never ended")
+	}
+	assertPublishedWhole(t, a, id)
+}
+
+// Retirement withdraws the marker before it touches the capture: a pod
+// never sees a marker naming a capture that is being removed.
+func TestCachedirRetireWithdrawsTheMarkerFirst(t *testing.T) {
+	defer func(f func(string)) { beforeCachedirRetireRemove = f }(beforeCachedirRetireRemove)
+	a := newTestAgent(t, t.TempDir())
+	id := webhook.FallbackCaptureID("k", 0)
+	if _, err := a.captureCachedir(cacheTree(t), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	beforeCachedirRetireRemove = func(got string) {
+		called = got == id
+		if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the marker is there while the capture is removed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, id, cachedirManifestFile)); err != nil {
+			t.Errorf("the capture was touched before the marker was withdrawn: %v", err)
+		}
+	}
+	if ok, err := a.retireCachedirCapture(id, nil); !ok || err != nil {
+		t.Fatalf("retire: %v, %v", ok, err)
+	}
+	if !called {
+		t.Error("retirement did not reach the removal")
+	}
+}
+
+// A cachedir capture is small: its fetch asks the peers before the shared
+// store and the L2 volume.
+func TestCachedirFetchAsksThePeersFirst(t *testing.T) {
+	id := webhook.FallbackCaptureID("k", 0)
+	var files int32
+	peer := cachedirPeerVia(t, id, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/file") {
+				atomic.AddInt32(&files, 1)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
+	catalogURL, _ := fakeCatalog(t, []map[string]string{{"node_name": "node-A", "agent_url": peer}})
+	a, _ := receiverAgent(t, catalogURL)
+	// The shared store holds the capture too.
+	src := newTestAgent(t, t.TempDir())
+	if _, err := src.captureCachedir(cacheTree(t), id, nil); err != nil {
+		t.Fatal(err)
+	}
+	store := t.TempDir()
+	if err := parallelCopyTree(context.Background(), filepath.Join(src.config.CheckpointDir, id), filepath.Join(store, id), 1); err != nil {
+		t.Fatal(err)
+	}
+	plant(t, filepath.Join(store, id, "inventory.img"), "x")
+	a.fsStore = newFSStore(store, a.log)
+	if err := a.fetchCachedirCapture(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	if n := atomic.LoadInt32(&files); n == 0 {
+		t.Error("the fetch did not ask the peers first")
+	}
+	assertPublishedWhole(t, a, id)
+}

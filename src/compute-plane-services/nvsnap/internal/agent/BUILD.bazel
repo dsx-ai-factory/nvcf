@@ -197,6 +197,9 @@ go_library(
 
 go_test(
     name = "agent_test",
+    # The package's tests took 300.9 s under go test and 296-298 s in
+    # bazel, against the default (moderate) timeout of 300 s.
+    timeout = "long",
     srcs = [
         "advertise_test.go",
         "alert_rules_test.go",

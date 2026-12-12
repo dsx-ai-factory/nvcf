@@ -1342,7 +1342,9 @@ func inodeOf(fi os.FileInfo) inode {
 
 // copyConfinedFile copies rel, opened through root without blocking on
 // anything but a regular file, to dst; it returns the bytes copied, -1
-// when what was opened is not a regular file of one link.
+// when what was opened is not a regular file of one link. The copy is
+// written beside dst and renamed onto it: a reader of dst sees the file
+// that was there or the whole copy, never a partial one.
 func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, error) {
 	in, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
 	if err != nil {
@@ -1356,13 +1358,22 @@ func copyConfinedFile(root *os.Root, rel, dst string, info os.FileInfo) (int64, 
 	if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || !ok || sys.Nlink != 1 {
 		return -1, nil
 	}
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	out, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".nvsnap-*")
 	if err != nil {
 		return 0, err
 	}
 	n, err := io.Copy(out, in)
+	if err == nil {
+		err = out.Chmod(info.Mode().Perm())
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(out.Name(), dst)
+	}
+	if err != nil {
+		_ = os.Remove(out.Name())
 	}
 	return n, err
 }

@@ -265,8 +265,10 @@ func (a *Agent) ensureLocalIn(ctx context.Context, root, checkpointID string, in
 	var sources *catalogSources
 	// small: the rails tier found the checkpoint under its minimum. The
 	// HTTP peers then come before the L2 volume: they move it in about a
-	// second, where a volume takes its attach and mount first.
-	small := false
+	// second, where a volume takes its attach and mount first. A staged
+	// fetch (a cachedir capture: compile caches) skips the rails and is
+	// small from the start.
+	small := !inPlace
 	if rails && a.railsEnabled() && a.config.CatalogURL != "" {
 		railsStart := time.Now()
 		var err error

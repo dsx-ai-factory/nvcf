@@ -80,10 +80,17 @@ func (a *Agent) publishCachedirLocked(id string) error {
 		return fmt.Errorf("capture %s is not whole; not marking it ready: %w", id, err)
 	}
 	dir := a.cachedirReadyDir(id)
+	marker := filepath.Join(dir, webhook.FallbackReadyFile)
+	// A marker already there names this capture (every change withdraws
+	// it first) and stays as it is: a seeding pod takes a marker written
+	// again for another capture (nvsnap-helper seed).
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, webhook.FallbackReadyFile), nil, 0o644)
+	return os.WriteFile(marker, nil, 0o644)
 }
 
 // captureCachedir writes the cachedir at src as capture id
@@ -236,6 +243,10 @@ func (a *Agent) sweepCachedirStaging(now time.Time) {
 	}
 }
 
+// beforeCachedirRetireRemove runs in retireCachedirCapture between the
+// withdrawal of the marker and the removal of the capture; tests set it.
+var beforeCachedirRetireRemove = func(string) {}
+
 // retireCachedirCapture removes capture id from this node, under the
 // capture's directory lock: its ready marker first (a marker never names
 // a capture that is gone), then its directory and its ready directory.
@@ -253,6 +264,7 @@ func (a *Agent) retireCachedirCapture(id string, still func() bool) (bool, error
 	if err := a.withdrawCachedirReady(id); err != nil {
 		return false, err
 	}
+	beforeCachedirRetireRemove(id)
 	if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
 		return false, err
 	}

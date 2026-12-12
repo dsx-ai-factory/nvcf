@@ -59,13 +59,16 @@ func podVolumeProblems(pod *corev1.Pod) []string {
 	return out
 }
 
+// errPatchUnappliable: the webhook's patch does not apply to the pod.
+var errPatchUnappliable = errors.New("the patch cannot be applied")
+
 // patchedPodProblems applies patches to pod (unchanged) and returns an
 // error naming what the patched pod breaks of podVolumeProblems that pod
 // did not break already, or why the patch cannot be applied.
 func patchedPodProblems(pod *corev1.Pod, patches []PatchOp) error {
 	patched, err := applyPatchOps(pod, patches)
 	if err != nil {
-		return fmt.Errorf("the patch cannot be applied: %w", err)
+		return fmt.Errorf("%w: %w", errPatchUnappliable, err)
 	}
 	had := map[string]bool{}
 	for _, p := range podVolumeProblems(pod) {

@@ -4,8 +4,10 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -175,5 +177,49 @@ func TestCachedirFailedFetchKeepsFilesItDidNotWrite(t *testing.T) {
 	}
 	if ents, err := os.ReadDir(filepath.Join(a.config.CheckpointDir, ".cachedir-staging")); err == nil && len(ents) > 0 {
 		t.Errorf("the failed fetches left their staging: %v", ents)
+	}
+}
+
+// The writer never truncates a file in place: a reader that opened the
+// file before the copy reads the old file whole, the path then holds the
+// whole copy, and no temporary file is left beside it.
+func TestCachedirWriterReplacesAFileWhole(t *testing.T) {
+	src, dstDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "f"), bytes.Repeat([]byte("n"), 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(dstDir, "f")
+	if err := os.WriteFile(dst, bytes.Repeat([]byte("o"), 8192), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := os.Open(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reader.Close() }()
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat("f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := copyConfinedFile(root, "f", dst, info); err != nil || n != 4096 {
+		t.Fatalf("copy: %d, %v", n, err)
+	}
+	old, err := io.ReadAll(reader)
+	if err != nil || !bytes.Equal(old, bytes.Repeat([]byte("o"), 8192)) {
+		t.Errorf("a reader of the old file read %d bytes of it (%v): the file was rewritten in place", len(old), err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || !bytes.Equal(got, bytes.Repeat([]byte("n"), 4096)) {
+		t.Errorf("the path does not hold the whole copy: %d bytes, %v", len(got), err)
+	}
+	if fi, err := os.Stat(dst); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("the copy's mode: %v, %v", fi, err)
+	}
+	if ents, _ := os.ReadDir(dstDir); len(ents) != 1 {
+		t.Errorf("left beside the copy: %v", ents)
 	}
 }

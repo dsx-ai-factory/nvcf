@@ -9,10 +9,12 @@ import (
 	"path"
 	"testing"
 
+	dto "github.com/prometheus/client_model/go"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/metrics"
 )
 
 // assertPodSpecValid fails t when pod breaks the uniqueness rules the API
@@ -206,10 +208,24 @@ func TestMutateRefusesAPatchThatMakesThePodInvalid(t *testing.T) {
 	}
 	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: scratchVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: scratchVolumeName, MountPath: "/engine/tmp"})
+	dropped := droppedPatches(t, metrics.PatchDroppedInvalidPod)
 	patches, err := m.Mutate(context.Background(), pod)
 	if err == nil || len(patches) != 0 {
 		t.Fatalf("an invalid patch was returned (err %v): %v", err, patches)
 	}
+	if got := droppedPatches(t, metrics.PatchDroppedInvalidPod) - dropped; got != 1 {
+		t.Errorf("the dropped patch was counted %v times", got)
+	}
+}
+
+// droppedPatches is the count of webhook patches dropped for reason.
+func droppedPatches(t *testing.T, reason string) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := metrics.PatchesDropped.WithLabelValues(reason).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
 }
 
 // A workload that mounts its own volume where a cachedir restore puts the

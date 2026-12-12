@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -244,6 +245,13 @@ func treeBytes(dir string) int64 {
 // brought to the node, and past --deadline copies nothing. It never fails
 // the pod: a missing or broken source leaves the cache empty and the
 // engine compiles as it would have anyway.
+//
+// A cachedir capture (--marker or --links) is seeded only whole and
+// current: the marker and the manifest are the same after the copy as
+// before it (every change to a capture withdraws its marker first), the
+// copy read every entry, and every file the manifest lists is in the copy,
+// regular and at its size. Otherwise what the seed copied is removed and
+// the engine starts cold.
 func seedCmd(args []string) {
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)
 	from := fs.String("from", "", "source directory")
@@ -265,9 +273,27 @@ func seedCmd(args []string) {
 		fmt.Printf("nvsnap: %s is not of the compile caches only; the engine starts without it\n", *label)
 		*from = ""
 	}
+	verify := *marker != "" || *links != ""
+	var before seedSource
+	if *from != "" && verify {
+		var err error
+		if before, err = readSeedSource(*marker, *links); err != nil {
+			fmt.Printf("nvsnap: %s cannot be read (%v); the engine starts without it\n", *label, err)
+			*from = ""
+		}
+	}
 	if fi, err := os.Stat(*from); *from != "" && err == nil && fi.IsDir() {
-		if err := copyTree(*from, *to, *keepOwners); err != nil {
-			fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
+		var created []string
+		cerr := copyTreeWith(*from, *to, copyOpts{exact: *keepOwners, strict: verify, created: &created})
+		if cerr != nil {
+			fmt.Fprintln(os.Stderr, "nvsnap: seed:", cerr)
+		}
+		if verify {
+			if reason := seedProblem(before, *marker, *links, *to, cerr); reason != "" {
+				fmt.Printf("nvsnap: %s is not whole or not current (%s); removing the copy, the engine starts without it\n", *label, reason)
+				removeCreated(created)
+				*from = ""
+			}
 		}
 	}
 	_ = os.MkdirAll(*to, 0o777)
@@ -284,6 +310,100 @@ func seedCmd(args []string) {
 		_ = os.WriteFile(filepath.Join(*to, *index), []byte(strings.Join(files, "\n")+"\n"), 0o666)
 	}
 	fmt.Printf("nvsnap: seeded %s, %d files\n", *label, len(files))
+}
+
+// seedSource is what identifies the capture a seed copies: its ready
+// marker's identity and its manifest's bytes.
+type seedSource struct {
+	marker   markerID
+	manifest []byte
+}
+
+// markerID is a file's identity and last change: a marker withdrawn and
+// written again is another file, or the same one changed later.
+type markerID struct {
+	dev, ino uint64
+	mtime    int64
+}
+
+func readMarkerID(p string) (markerID, error) {
+	fi, err := os.Stat(p)
+	if err != nil {
+		return markerID{}, err
+	}
+	id := markerID{mtime: fi.ModTime().UnixNano()}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		id.dev, id.ino = uint64(st.Dev), st.Ino //nolint:unconvert // Dev is not uint64 on every platform
+	}
+	return id, nil
+}
+
+// readSeedSource reads the identity of the capture behind marker and
+// manifest; either may be unset.
+func readSeedSource(marker, manifest string) (seedSource, error) {
+	var s seedSource
+	var err error
+	if marker != "" {
+		if s.marker, err = readMarkerID(marker); err != nil {
+			return s, err
+		}
+	}
+	if manifest != "" {
+		if s.manifest, err = os.ReadFile(manifest); err != nil { //nolint:gosec // the init container's own read-only mount
+			return s, err
+		}
+	}
+	return s, nil
+}
+
+// seedProblem is why the copy at dst is not the whole, current capture
+// read as before; "" when it is.
+func seedProblem(before seedSource, marker, manifest, dst string, copyErr error) string {
+	if copyErr != nil {
+		return "the copy did not read every entry: " + copyErr.Error()
+	}
+	after, err := readSeedSource(marker, manifest)
+	if err != nil {
+		return "the capture was withdrawn during the copy: " + err.Error()
+	}
+	if after.marker != before.marker || !bytes.Equal(after.manifest, before.manifest) {
+		return "the capture changed during the copy"
+	}
+	if manifest == "" {
+		return ""
+	}
+	var m struct {
+		Files []struct {
+			Path string `json:"path"`
+			Size int64  `json:"size"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(after.manifest, &m); err != nil {
+		return "the manifest cannot be read: " + err.Error()
+	}
+	for _, f := range m.Files {
+		if !filepath.IsLocal(filepath.FromSlash(f.Path)) {
+			return fmt.Sprintf("%q is outside the cache", f.Path)
+		}
+		fi, err := os.Lstat(filepath.Join(dst, filepath.FromSlash(f.Path)))
+		switch {
+		case err != nil:
+			return fmt.Sprintf("%s is missing", f.Path)
+		case !fi.Mode().IsRegular():
+			return fmt.Sprintf("%s is not a regular file", f.Path)
+		case fi.Size() != f.Size:
+			return fmt.Sprintf("%s is %d bytes, the manifest lists %d", f.Path, fi.Size(), f.Size)
+		}
+	}
+	return ""
+}
+
+// removeCreated removes what a copy created, and nothing that was there
+// before it.
+func removeCreated(created []string) {
+	for _, p := range created {
+		_ = os.RemoveAll(p)
+	}
 }
 
 // compileCachesOnly reports a cachedir capture manifest written once
@@ -347,41 +467,74 @@ func awaitMarker(marker string, deadline, poll time.Duration) bool {
 // every entry get their source's owner and full mode, past the umask, and
 // a failure to give them is reported.
 func copyTree(src, dst string, exact bool) error {
+	return copyTreeWith(src, dst, copyOpts{exact: exact})
+}
+
+// copyOpts: exact as copyTree's; strict reports any entry that could not
+// be read or copied, which is otherwise skipped; created, when set,
+// collects the paths the copy made that were not there before.
+type copyOpts struct {
+	exact, strict bool
+	created       *[]string
+}
+
+func copyTreeWith(src, dst string, o copyOpts) error {
 	var first error
-	keep := func(out string, info fs.FileInfo) {
-		if err := keepOwnerMode(out, info, exact); err != nil && first == nil {
+	fail := func(err error, report bool) {
+		if report && first == nil {
 			first = err
 		}
 	}
+	keep := func(out string, info fs.FileInfo) {
+		if err := keepOwnerMode(out, info, o.exact); err != nil {
+			fail(err, true)
+		}
+	}
+	made := func(out string) func() {
+		if o.created == nil {
+			return func() {}
+		}
+		if _, err := os.Lstat(out); err == nil {
+			return func() {}
+		}
+		return func() { *o.created = append(*o.created, out) }
+	}
 	_ = filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if exact && first == nil {
-				first = err
-			}
+			fail(err, o.exact || o.strict)
 			return nil // best effort: skip what cannot be read
 		}
 		rel, _ := filepath.Rel(src, p)
 		out := filepath.Join(dst, rel)
 		info, err := d.Info()
 		if err != nil {
+			fail(err, o.strict)
 			return nil
 		}
 		switch {
 		case d.IsDir():
+			note := made(out)
 			_ = os.MkdirAll(out, info.Mode().Perm()|0o700)
+			note()
 			keep(out, info)
 		case info.Mode()&fs.ModeSymlink != 0:
-			if t, err := os.Readlink(p); err == nil {
-				_ = os.Remove(out)
-				_ = os.Symlink(t, out)
-				keep(out, info)
+			t, err := os.Readlink(p)
+			if err != nil {
+				fail(err, o.strict)
+				return nil
 			}
+			note := made(out)
+			_ = os.Remove(out)
+			_ = os.Symlink(t, out)
+			note()
+			keep(out, info)
 		case info.Mode().IsRegular():
-			if err := copyFile(p, out, info); err != nil {
+			note := made(out)
+			err := copyFile(p, out, info)
+			note()
+			if err != nil {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
-				if exact && first == nil {
-					first = err
-				}
+				fail(err, o.exact || o.strict)
 				return nil
 			}
 			keep(out, info)

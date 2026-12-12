@@ -117,6 +117,7 @@ go_test(
         "//src/compute-plane-services/nvsnap/internal/modelvolume",
         "//src/compute-plane-services/nvsnap/internal/rootfsonly",
         "@com_github_prometheus_client_golang//prometheus",
+        "@com_github_prometheus_client_model//go",
         "@com_github_sirupsen_logrus//:logrus",
         "@io_k8s_api//admission/v1:admission",
         "@io_k8s_api//apps/v1:apps",

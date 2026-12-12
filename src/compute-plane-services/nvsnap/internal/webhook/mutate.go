@@ -642,6 +642,11 @@ func (m *Mutator) Mutate(ctx context.Context, pod *corev1.Pod) ([]PatchOp, error
 		return patches, err
 	}
 	if err := patchedPodProblems(admitted, patches); err != nil {
+		reason := metrics.PatchDroppedInvalidPod
+		if errors.Is(err, errPatchUnappliable) {
+			reason = metrics.PatchDroppedUnappliable
+		}
+		metrics.CountDroppedPatch(reason)
 		return nil, fmt.Errorf("webhook: the patch would make pod %s/%s invalid; not patching it: %w", pod.Namespace, pod.Name, err)
 	}
 	return patches, nil
