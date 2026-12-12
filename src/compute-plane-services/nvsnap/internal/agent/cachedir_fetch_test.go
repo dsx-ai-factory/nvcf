@@ -796,3 +796,35 @@ func TestCachedirFetchRefusesAListingNotOfItsManifest(t *testing.T) {
 		})
 	}
 }
+
+// A seed's staging inside a compile cache (another pod's journal and
+// set-aside files) is never captured.
+func TestCachedirCaptureSkipsSeedStaging(t *testing.T) {
+	a := newTestAgent(t, t.TempDir())
+	id := webhook.FallbackCaptureID("k", 0)
+	tree := genTree(t, "codeA", "kernelA")
+	staging := filepath.Join(tree, "cache", "torchinductor", seedStagingPrefix+"1")
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staging, ".nvsnap-seed-journal"), []byte(`{"steps":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	man, err := a.captureCachedir(tree, id, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range man.Files {
+		if strings.Contains(f.Path, seedStagingPrefix) {
+			t.Errorf("captured %s", f.Path)
+		}
+	}
+	for _, d := range man.Dirs {
+		if strings.Contains(d, seedStagingPrefix) {
+			t.Errorf("captured directory %s", d)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(a.config.CheckpointDir, id, webhook.FallbackCaptureTree, "cache", "torchinductor", seedStagingPrefix+"1")); err == nil {
+		t.Error("the staging was copied into the capture")
+	}
+}

@@ -438,6 +438,10 @@ const (
 	seedStagingToken  = "nvsnap-helper seed staging\n"
 )
 
+// isSeedStaging reports a directory name of a seed's staging
+// (makeSeedStaging): listed, captured and promoted never.
+func isSeedStaging(name string) bool { return strings.HasPrefix(name, seedStagingPrefix) }
+
 // makeSeedStaging makes a staging directory under dst, marked as this
 // helper's.
 func makeSeedStaging(dst string) (string, error) {
@@ -505,6 +509,12 @@ func removeSeedStaging(dst string) error {
 			continue
 		}
 		j, err := readSeedJournal(p)
+		if errors.Is(err, errJournalIncomplete) {
+			// Steps start only after the journal is written whole and
+			// synced: one that does not parse was never acted on.
+			fmt.Fprintf(os.Stderr, "nvsnap: seed: %v; no step of it was made\n", err)
+			j, err = seedJournal{}, nil
+		}
 		if err == nil {
 			err = j.undo(dst)
 		}
@@ -646,6 +656,9 @@ func (j *seedJournal) plan(root, src, aside, dst string, top bool) error {
 	for _, e := range ents {
 		if top && e.Name() == seedStagingOwner {
 			continue // the staging directory's own, not the copy's
+		}
+		if e.IsDir() && isSeedStaging(e.Name()) {
+			continue // another seed's staging: never moved into place
 		}
 		from, to := filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())
 		fi, err := os.Lstat(to)
@@ -850,7 +863,7 @@ func readSeedJournal(dir string) (seedJournal, error) {
 		return j, err
 	}
 	if err := json.Unmarshal(b, &j); err != nil {
-		return j, err
+		return seedJournal{}, fmt.Errorf("%w: %s: %v", errJournalIncomplete, p, err)
 	}
 	for _, s := range j.Steps {
 		for _, q := range []string{s.From, s.To, s.Src} {
@@ -864,6 +877,10 @@ func readSeedJournal(dir string) (seedJournal, error) {
 	}
 	return j, nil
 }
+
+// errJournalIncomplete: a journal that does not parse, which a helper
+// killed while writing it leaves (before the first step).
+var errJournalIncomplete = errors.New("an incomplete journal")
 
 // removeSeedJournal removes the journal in dir, durably: the promotion
 // it describes is whole or undone.
@@ -1182,6 +1199,9 @@ func openToAll(root string) {
 func listFiles(root, skip string) []string {
 	var out []string
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() && p != root && isSeedStaging(d.Name()) {
+			return fs.SkipDir // a seed's staging, kept or left: not seeded
+		}
 		if err != nil || !d.Type().IsRegular() {
 			return nil
 		}

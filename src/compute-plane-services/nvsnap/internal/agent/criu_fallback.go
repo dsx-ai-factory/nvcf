@@ -727,6 +727,13 @@ func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle,
 // cachedir) is in a compile cache (webhook.CachedirCompileDirs, the only
 // subtrees a capture holds) or, for a directory, on the way to one.
 func cachedirAllows(rel string, dir bool) bool {
+	// A seed's staging (nvsnap-helper's seedStagingPrefix), which may
+	// hold another pod's journal, is never captured or served.
+	for _, c := range strings.Split(rel, "/") {
+		if strings.HasPrefix(c, seedStagingPrefix) {
+			return false
+		}
+	}
 	for _, a := range webhook.CachedirCompileDirs {
 		if rel == a || strings.HasPrefix(rel, a+"/") || (dir && (rel == "." || strings.HasPrefix(a, rel+"/"))) {
 			return true
@@ -734,6 +741,10 @@ func cachedirAllows(rel string, dir bool) bool {
 	}
 	return false
 }
+
+// seedStagingPrefix names nvsnap-helper's seed staging directories (its
+// constant of that name).
+const seedStagingPrefix = ".nvsnap-seed-"
 
 // cachedirManifest is what a cachedir capture holds, under its tree: the
 // regular files with their sizes, the directories (empty ones included)
