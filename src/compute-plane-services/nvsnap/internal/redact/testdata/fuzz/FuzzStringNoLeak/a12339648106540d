@@ -1,0 +1,7 @@
+go test fuzz v1
+uint16(121)
+byte('\x02')
+byte('Ø')
+byte('\u0084')
+string("pAss:>")
+string("0")
