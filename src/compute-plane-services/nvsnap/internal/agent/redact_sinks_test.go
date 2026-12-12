@@ -1056,8 +1056,9 @@ func TestFirstFailedRunLogKeepsItsPartOnceGone(t *testing.T) {
 	}
 	c.considerFallback(ctx, later)
 	fl := firstRunLines(buf.String())
-	if len(fl) != 1 || !strings.Contains(fl[0], "level=warning") || !strings.Contains(fl[0], "cuda.oom") {
-		t.Errorf("want the part read with the OOM logged once at Warn; got %q in:\n%s", fl, buf.String())
+	if len(fl) != 1 || !strings.Contains(fl[0], "level=warning") || !strings.Contains(fl[0], "cuda.oom") ||
+		!strings.Contains(fl[0], "logReadEarlier=true") {
+		t.Errorf("want the part read with the OOM logged once at Warn, marked read earlier; got %q in:\n%s", fl, buf.String())
 	}
 }
 

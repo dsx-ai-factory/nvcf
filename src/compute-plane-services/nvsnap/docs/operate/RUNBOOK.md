@@ -139,7 +139,8 @@ until its record is retired, 7 days after its last use. Failures of the workload
    too: …`, state `failed`), the record also keeps `fallbackEvidence`. nvsnap never copies the workload's log: the
    agent's log says where it is and what it shows (search "the failed run's log"; fields `logPod`, `logUID`,
    `logContainer`, `logRun`, `logSignatures`; "part of it" when no read of 3 was whole: the best part read is
-   logged, so a signature can be missing). Read it while the pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
+   logged, so a signature can be missing; `logReadEarlier=true` then: the run is the one at `logRestartCount`, which
+   may have moved since). Read it while the pod exists: `kubectl logs -n <ns> <pod> -c <container> [--previous]`.
 
 ### Failure evidence on the record
 

@@ -489,7 +489,9 @@ func (r *runLogReads) keep(s logScan) {
 }
 
 // logBest logs the best part read, as msg, at Warn, and reports whether
-// there was one.
+// there was one. It was read earlier (logReadEarlier): its pointer names
+// the run at its logRestartCount, which may have moved since (a current
+// run is then the previous one, or gone).
 func (r *runLogReads) logBest(log *logrus.Entry, container, msg string) bool {
 	r.mu.Lock()
 	best := r.best
@@ -497,7 +499,8 @@ func (r *runLogReads) logBest(log *logrus.Entry, container, msg string) bool {
 	if best.Lines == 0 {
 		return false
 	}
-	log.WithField("container", container).WithFields(best.fields()).Warn(msg + " (part of it: no read was whole)")
+	log.WithField("container", container).WithFields(best.fields()).WithField("logReadEarlier", true).
+		Warn(msg + " (part of it: no read was whole; the run is the one at logRestartCount, which may have moved since)")
 	return true
 }
 
