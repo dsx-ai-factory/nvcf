@@ -29,7 +29,7 @@ func TestErrorSentinels(t *testing.T) {
 		msg  string
 	}{
 		{"ErrInvalidLength", ErrInvalidLength, "the name key length must be between 1 and 190 characters"},
-		{"ErrInvalidPrefix", ErrInvalidPrefix, "the name key must not start with './' or '../'"},
+		{"ErrInvalidPrefix", ErrInvalidPrefix, "the name key must not be '.' or '..' or start with './' or '../'"},
 		{"ErrInvalidCharacters", ErrInvalidCharacters, "invalid characters found in the name key. Only alphanumeric and !-_.*'() are allowed"},
 		{"ErrDuplicateResultName", ErrDuplicateResultName, "duplicate name key between consecutive progress updates"},
 		{"ErrInvalidTaskId", ErrInvalidTaskId, "task ID in progress file does not match task ID returned by NVCT"},

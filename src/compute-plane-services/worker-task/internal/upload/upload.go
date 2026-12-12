@@ -26,8 +26,10 @@ import (
 	"io/fs"
 	"math"
 	"os"
-	"path/filepath"
+	"path"
+	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/samber/lo"
 	"github.com/valyala/bytebufferpool"
@@ -105,6 +107,14 @@ func (u *NgcUploader) UploadResult(ctx context.Context, resultPath, version stri
 
 	logger.Info("Uploading result to NGC")
 
+	// The result folder is writable by task code, so every read below goes
+	// through an os.Root that cannot escape the folder.
+	root, err := openResultRoot(resultPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
 	if err := u.ngcClient.CreateModel(ctx, u.secrets.NgcApiKey(), u.model); err != nil {
 		return err
 	}
@@ -116,36 +126,33 @@ func (u *NgcUploader) UploadResult(ctx context.Context, resultPath, version stri
 	eg, egCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(maxFileUploadConcurrency)
 
-	// Walk through the result folder and upload each file to NGC while maintaining the dir structure
-	if err := filepath.Walk(resultPath, func(path string, info fs.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
+	// Walk through the result folder and upload each regular file to NGC while maintaining the dir structure
+	walkErr := walkResultTree(root, ".", func(relPath string, d fs.DirEntry) error {
 		if egCtx.Err() != nil {
 			return egCtx.Err()
 		}
 
-		if info.IsDir() {
+		if !d.Type().IsRegular() {
+			logger.Warn("Skipping result entry that is not a regular file",
+				zap.String("model file path", relPath),
+				zap.String("file mode", d.Type().String()),
+			)
 			return nil
 		}
 
-		relPath, err := filepath.Rel(resultPath, path)
-		if err != nil {
-			return err
-		}
-
 		eg.Go(func() error {
-			return u.uploadResultFile(egCtx, version, path, relPath, info.Size())
+			return u.uploadResultFile(egCtx, version, root, relPath)
 		})
 
 		return nil
-	}); err != nil {
-		return err
-	}
+	})
 
 	if err := eg.Wait(); err != nil {
 		return err
+	}
+
+	if walkErr != nil {
+		return walkErr
 	}
 
 	// Update model status to complete
@@ -178,7 +185,7 @@ func (u *NgcUploader) Wait() error {
 }
 
 // Upload a single result file to NGC model registry
-func (u *NgcUploader) uploadResultFile(ctx context.Context, modelVersion, localPath, remotePath string, size int64) error {
+func (u *NgcUploader) uploadResultFile(ctx context.Context, modelVersion string, root *os.Root, remotePath string) error {
 	logger := zap.L().With(
 		zap.String("model name", u.model),
 		zap.String("model version", modelVersion),
@@ -186,6 +193,12 @@ func (u *NgcUploader) uploadResultFile(ctx context.Context, modelVersion, localP
 	)
 
 	logger.Info("Uploading file")
+
+	f, size, err := openRegularFile(root, remotePath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
 
 	chunkSize, chunkCount := getChunk(size)
 	logger.Debug("Requesting multi-part upload", zap.Int64("customPartSize", chunkSize))
@@ -243,13 +256,6 @@ func (u *NgcUploader) uploadResultFile(ctx context.Context, modelVersion, localP
 		return eg.Wait()
 	})
 
-	f, err := os.Open(localPath)
-	if err != nil {
-		abortUpload = true
-		return err
-	}
-	defer f.Close()
-
 	// Read chunks from file for uploads
 	h := sha256.New()
 	content := io.TeeReader(f, h)
@@ -280,6 +286,120 @@ func (u *NgcUploader) uploadResultFile(ctx context.Context, modelVersion, localP
 	metrics.ResultUploadBytesCounter.Add(float64(size))
 
 	return nil
+}
+
+// openResultRoot opens resultPath as an os.Root. resultPath itself must be a
+// real directory, not a symlink to one.
+func openResultRoot(resultPath string) (*os.Root, error) {
+	before, err := os.Lstat(resultPath)
+	if err != nil {
+		return nil, err
+	}
+	if !before.IsDir() {
+		return nil, fmt.Errorf("result path %q is not a directory", resultPath)
+	}
+
+	root, err := openDirectoryRoot(resultPath)
+	if err != nil {
+		return nil, err
+	}
+
+	// Reject a directory swapped for a symlink between Lstat and OpenRoot.
+	opened, err := root.Stat(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	if !os.SameFile(before, opened) {
+		_ = root.Close()
+		return nil, fmt.Errorf("result path %q changed while opening", resultPath)
+	}
+
+	return root, nil
+}
+
+// openDirectoryRoot opens dir as an os.Root. Opening "<dir>/." fails with
+// ENOTDIR if dir was swapped for a FIFO or other file, where opening dir
+// itself would block until a writer appeared.
+func openDirectoryRoot(dir string) (*os.Root, error) {
+	return os.OpenRoot(dir + string(os.PathSeparator) + ".")
+}
+
+// walkResultTree calls fn for every entry below dir that is not a
+// directory, in lexical order. Each directory is opened inside root with
+// O_DIRECTORY and O_NONBLOCK, so an entry swapped for a FIFO after it was
+// listed fails instead of blocking, and it must be the same directory that
+// was listed, not a symlink swapped in for it.
+func walkResultTree(root *os.Root, dir string, fn func(relPath string, d fs.DirEntry) error) error {
+	entries, err := readResultDir(root, dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		relPath := path.Join(dir, entry.Name())
+		if entry.IsDir() {
+			if err := walkResultTree(root, relPath, fn); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fn(relPath, entry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// readResultDir lists dir inside root, sorted by name.
+func readResultDir(root *os.Root, dir string) ([]fs.DirEntry, error) {
+	f, err := root.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if dir != "." {
+		listed, err := root.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !listed.IsDir() || !os.SameFile(listed, opened) {
+			return nil, fmt.Errorf("result directory %q changed while opening", dir)
+		}
+	}
+
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, nil
+}
+
+// openRegularFile opens name inside root and returns it with its size. The
+// open is non-blocking so a FIFO cannot stall the uploader, and the opened
+// descriptor must be a regular file.
+func openRegularFile(root *os.Root, name string) (*os.File, int64, error) {
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, 0, fmt.Errorf("result entry %q is not a regular file", name)
+	}
+
+	return f, info.Size(), nil
 }
 
 // Decide on upload chunk size and count based on input file size.

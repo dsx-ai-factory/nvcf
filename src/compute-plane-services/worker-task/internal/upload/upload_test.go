@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -69,6 +70,17 @@ func writeFileOfSize(t *testing.T, size int64) string {
 		require.NoError(t, err)
 	}
 	return path
+}
+
+// openTestRoot opens the directory holding path as an os.Root for
+// uploadResultFile.
+func openTestRoot(t *testing.T, path string) *os.Root {
+	t.Helper()
+
+	root, err := os.OpenRoot(filepath.Dir(path))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+	return root
 }
 
 // ----------------------------------------------------------------------------
@@ -298,7 +310,7 @@ func TestUploadResultFileHappyPath(t *testing.T) {
 
 	localPath := writeFileOfSize(t, size)
 
-	err := uploader.uploadResultFile(context.Background(), "v1", localPath, "result.bin", size)
+	err := uploader.uploadResultFile(context.Background(), "v1", openTestRoot(t, localPath), "result.bin")
 	require.NoError(t, err)
 
 	assert.Equal(t, int32(1), atomic.LoadInt32(&counters.startCalls))
@@ -319,7 +331,7 @@ func TestUploadResultFileSingleChunk(t *testing.T) {
 
 	localPath := writeFileOfSize(t, size)
 
-	err := uploader.uploadResultFile(context.Background(), "v1", localPath, "small.bin", size)
+	err := uploader.uploadResultFile(context.Background(), "v1", openTestRoot(t, localPath), "result.bin")
 	require.NoError(t, err)
 
 	assert.Equal(t, int32(1), atomic.LoadInt32(&counters.putCalls))
@@ -337,7 +349,7 @@ func TestUploadResultFilePresignedCountMismatch(t *testing.T) {
 
 	localPath := writeFileOfSize(t, size)
 
-	err := uploader.uploadResultFile(context.Background(), "v1", localPath, "result.bin", size)
+	err := uploader.uploadResultFile(context.Background(), "v1", openTestRoot(t, localPath), "result.bin")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "presigned urls")
 
@@ -363,7 +375,7 @@ func TestUploadResultFileChunkPutFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	err := uploader.uploadResultFile(ctx, "v1", localPath, "result.bin", size)
+	err := uploader.uploadResultFile(ctx, "v1", openTestRoot(t, localPath), "result.bin")
 	require.Error(t, err)
 
 	assert.GreaterOrEqual(t, atomic.LoadInt32(&counters.putCalls), int32(1), "at least one PUT attempted")
@@ -388,7 +400,7 @@ func TestUploadResultFileStartUploadFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	err := uploader.uploadResultFile(ctx, "v1", localPath, "result.bin", 1024)
+	err := uploader.uploadResultFile(ctx, "v1", openTestRoot(t, localPath), "result.bin")
 	require.Error(t, err)
 	// StartModelUpload returns before abortUpload is armed, so no abort recorded.
 	assert.False(t, uploader.abortedUploads)
@@ -401,13 +413,18 @@ func TestUploadResultFileMissingLocalFile(t *testing.T) {
 	srv, counters := startNgcStub(t, chunkCount, http.StatusOK)
 	uploader := newUploaderForServer(t, srv.URL)
 
-	missing := filepath.Join(t.TempDir(), "does-not-exist.bin")
+	root, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
 
-	err := uploader.uploadResultFile(context.Background(), "v1", missing, "result.bin", size)
+	err = uploader.uploadResultFile(context.Background(), "v1", root, "does-not-exist.bin")
 	require.Error(t, err)
-	assert.True(t, os.IsNotExist(err) || err != nil)
-	assert.Equal(t, int32(1), atomic.LoadInt32(&counters.abortCalls), "open failure must abort the upload")
-	assert.True(t, uploader.abortedUploads)
+	assert.True(t, os.IsNotExist(err))
+	// The file is opened before the multipart upload starts, so nothing is
+	// started on NGC and nothing needs to be aborted.
+	assert.Equal(t, int32(0), atomic.LoadInt32(&counters.startCalls))
+	assert.Equal(t, int32(0), atomic.LoadInt32(&counters.abortCalls))
+	assert.False(t, uploader.abortedUploads)
 }
 
 // ----------------------------------------------------------------------------
@@ -453,6 +470,95 @@ func TestUploadResultWalkMissingPath(t *testing.T) {
 
 	err := uploader.UploadResult(context.Background(), missing, "v1")
 	require.Error(t, err)
+}
+
+func TestUploadResultSkipsSymlinks(t *testing.T) {
+	srv, counters := startFullNgcStub(t, http.StatusOK)
+	uploader := newUploaderForServer(t, srv.URL)
+
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.json")
+	require.NoError(t, os.WriteFile(secretFile, []byte(`{"key":"value"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "other.bin"), []byte("other"), 0o600))
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.bin"), []byte("hello world"), 0o600))
+	require.NoError(t, os.Symlink(secretFile, filepath.Join(root, "file-link")))
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "dir-link")))
+
+	err := uploader.UploadResult(context.Background(), root, "v1")
+	require.NoError(t, err)
+
+	assert.Equal(t, int32(1), atomic.LoadInt32(&counters.startCalls), "only the regular file is uploaded")
+	assert.Equal(t, int32(1), atomic.LoadInt32(&counters.completeCalls))
+	assert.Equal(t, int32(1), atomic.LoadInt32(&counters.updateModel))
+}
+
+func TestUploadResultSkipsFifo(t *testing.T) {
+	srv, counters := startFullNgcStub(t, http.StatusOK)
+	uploader := newUploaderForServer(t, srv.URL)
+
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "a.bin"), []byte("hello world"), 0o600))
+	require.NoError(t, syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err := uploader.UploadResult(ctx, root, "v1")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), atomic.LoadInt32(&counters.startCalls), "only the regular file is uploaded")
+}
+
+func TestUploadResultRejectsSymlinkedResultFolder(t *testing.T) {
+	srv, counters := startFullNgcStub(t, http.StatusOK)
+	uploader := newUploaderForServer(t, srv.URL)
+
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "secret.json"), []byte(`{"key":"value"}`), 0o600))
+
+	resultsDir := t.TempDir()
+	linked := filepath.Join(resultsDir, "checkpoint")
+	require.NoError(t, os.Symlink(outside, linked))
+
+	err := uploader.UploadResult(context.Background(), linked, "v1")
+	require.Error(t, err)
+
+	assert.Equal(t, int32(0), atomic.LoadInt32(&counters.createModel), "nothing is created for a rejected folder")
+	assert.Equal(t, int32(0), atomic.LoadInt32(&counters.startCalls))
+}
+
+func TestOpenRegularFileRejectsNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "sub"), 0o755))
+	require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o600))
+
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+
+	for _, name := range []string{"sub", "pipe"} {
+		f, _, err := openRegularFile(root, name)
+		require.Error(t, err, name)
+		assert.Nil(t, f)
+	}
+}
+
+func TestOpenRegularFileStaysInsideRoot(t *testing.T) {
+	outside := t.TempDir()
+	secretFile := filepath.Join(outside, "secret.json")
+	require.NoError(t, os.WriteFile(secretFile, []byte(`{"key":"value"}`), 0o600))
+
+	dir := t.TempDir()
+	require.NoError(t, os.Symlink(secretFile, filepath.Join(dir, "leak")))
+
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+
+	f, _, err := openRegularFile(root, "leak")
+	require.Error(t, err)
+	assert.Nil(t, f)
 }
 
 func TestSubmitAndWaitSuccess(t *testing.T) {
@@ -530,4 +636,63 @@ func TestNewUploader(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid results upload location")
 	})
+}
+
+// A directory entry can be replaced after it is listed. Opening a FIFO with
+// ordinary read flags blocks until a writer appears, which would hang the
+// uploader, so the walk must fail fast instead.
+func TestReadResultDirDoesNotBlockOnFifoSwappedForDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, syscall.Mkfifo(filepath.Join(dir, "sub"), 0o600))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := readResultDir(root, "sub")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		// Unblock the stuck open so the test process can exit.
+		if w, err := os.OpenFile(filepath.Join(dir, "sub"), os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+			_ = w.Close()
+		}
+		t.Fatal("listing a FIFO in place of a directory blocked")
+	}
+}
+
+func TestReadResultDirRejectsSymlinkSwappedForDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "real"), 0o755))
+	require.NoError(t, os.Symlink("real", filepath.Join(dir, "link")))
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = root.Close() })
+
+	_, err = readResultDir(root, "link")
+	require.Error(t, err)
+}
+
+func TestOpenResultRootDoesNotBlockOnFifo(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "result")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+
+	done := make(chan error, 1)
+	go func() {
+		root, err := openDirectoryRoot(fifo)
+		if root != nil {
+			_ = root.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("opening a FIFO as the result root blocked")
+	}
 }
