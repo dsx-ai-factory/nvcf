@@ -34,6 +34,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -216,12 +217,26 @@ class UcxReleaseReal(unittest.TestCase):
         self.addCleanup(self.w.kill)
         self.addCleanup(self.w.stdin.close)
         self.addCleanup(self.w.stdout.close)
-        self.assertEqual(self.w.stdout.readline().strip(), "ready")
+        self.assertEqual(self.reply("start"), "ready")
+
+    def reply(self, what, timeout=60):
+        # One line from the worker, or the test fails (and the worker is
+        # killed) after timeout s: a call that hangs is reported, not waited
+        # on for good.
+        box = []
+        t = threading.Thread(target=lambda: box.append(self.w.stdout.readline()), daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            self.w.kill()
+            t.join(5)
+            self.fail("no reply from the worker to %r in %d s" % (what, timeout))
+        return box[0].strip()
 
     def do(self, c):
         self.w.stdin.write(c + "\n")
         self.w.stdin.flush()
-        return self.w.stdout.readline().strip()
+        return self.reply(c)
 
     def ctl(self, cmd):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)

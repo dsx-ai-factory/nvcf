@@ -175,6 +175,13 @@ static int real_ok(void)
     return real_lib && R.open_device;
 }
 
+/* ibv_query_device, or ENOSYS where the library lacks it (real_ok checks
+ * only ibv_open_device). */
+static int query_dev(struct ibv_context *c, struct ibv_device_attr *a)
+{
+    return R.query_device ? R.query_device(c, a) : ENOSYS;
+}
+
 /* ── shadow objects ───────────────────────────────────────────────────── */
 
 /* Each shadow starts with the struct NCCL sees. */
@@ -631,7 +638,7 @@ static void dev_scan(struct vctx *c)
     int nl = 0, ok = 0;
     struct ibv_device_attr da;
     memset(&da, 0, sizeof(da));
-    if (c->real && !R.query_device(c->real, &da) && da.phys_port_cnt) {
+    if (c->real && !query_dev(c->real, &da) && da.phys_port_cnt) {
         ok = 1;
         for (int pt = 1; ok && pt <= da.phys_port_cnt; pt++) {
             struct ibv_port_attr pa;
@@ -745,7 +752,7 @@ static int w_post_srq_recv(struct ibv_srq *s, struct ibv_recv_wr *wr, struct ibv
 static void read_guid(struct vctx *c)
 {
     struct ibv_device_attr da;
-    int e = R.query_device ? R.query_device(c->real, &da) : ENOSYS;
+    int e = query_dev(c->real, &da);
     c->guid = e ? 0 : da.node_guid;
     c->guid_err = e;
 }
@@ -810,7 +817,7 @@ EXPORT int ibv_close_device(struct ibv_context *ctx)
 
 EXPORT int ibv_query_device(struct ibv_context *ctx, struct ibv_device_attr *a)
 {
-    enter(); int r = R.query_device(((struct vctx *)ctx)->real, a); leave(); return r;
+    enter(); int r = query_dev(((struct vctx *)ctx)->real, a); leave(); return r;
 }
 
 static struct vport *port_of(struct vctx *c, uint8_t port)
@@ -2217,7 +2224,7 @@ EXPORT int nvsnap_ibv_suspend(char *reply, size_t n)
     for (int i = 0; i < n_ctxs; i++) {
         struct ibv_device_attr da;
         memcpy(ctxs[i]->cap, ctxs[i]->cur, sizeof(ctxs[i]->cap));
-        ctxs[i]->cap_nports = R.query_device(ctxs[i]->real, &da) ? -1 : da.phys_port_cnt;
+        ctxs[i]->cap_nports = query_dev(ctxs[i]->real, &da) ? -1 : da.phys_port_cnt;
     }
     for (int i = 0; i < n_ctxs; i++)
         if (unpin_files(ctxs[i]), R.close_device(ctxs[i]->real)) bad++, unclosed++;
@@ -2395,7 +2402,7 @@ static int port_used(struct vctx *c, uint8_t port)
 static int ports_check(struct vctx *c, int by_pos, char *reply, size_t n)
 {
     struct ibv_device_attr da;
-    if (by_pos && (c->cap_nports < 0 || R.query_device(c->real, &da) || da.phys_port_cnt != c->cap_nports)) {
+    if (by_pos && (c->cap_nports < 0 || query_dev(c->real, &da) || da.phys_port_cnt != c->cap_nports)) {
         snprintf(reply, n, "err RDMA device %s in place of %s: not the same port count (%d at the release): cannot "
                  "match it by position", c->cur, c->cap, c->cap_nports);
         return -1;

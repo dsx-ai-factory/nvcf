@@ -445,6 +445,16 @@ func ownIBVerbsLib(procBase string, pid int) string {
 	if err != nil {
 		return ""
 	}
+	// A read that stopped at the limit may end inside an entry: only
+	// NUL-terminated entries are whole (a cut value would name a library
+	// that is not the one the process uses).
+	if len(b) == maxEnvironBytes {
+		if i := strings.LastIndexByte(string(b), 0); i >= 0 {
+			b = b[:i+1]
+		} else {
+			b = nil
+		}
+	}
 	const key = "NCCL_IBVERBS_LIB="
 	for _, kv := range strings.Split(string(b), "\x00") {
 		if v, ok := strings.CutPrefix(kv, key); ok {
@@ -455,6 +465,20 @@ func ownIBVerbsLib(procBase string, pid int) string {
 		}
 	}
 	return ""
+}
+
+// maxDetailLibBytes bounds a library path quoted in a finding's detail:
+// the host's response for a container is read with a limit, and an exec
+// string may be 128 KiB.
+const maxDetailLibBytes = 256
+
+// detailLib is lib as a finding quotes it: whole up to maxDetailLibBytes,
+// else its first bytes and how long it is.
+func detailLib(lib string) string {
+	if len(lib) <= maxDetailLibBytes {
+		return lib
+	}
+	return fmt.Sprintf("%s... (%d bytes)", strings.ToValidUTF8(lib[:maxDetailLibBytes], ""), len(lib))
 }
 
 // rdmaFindings blocks the capture of a container whose processes hold
@@ -491,7 +515,7 @@ func rdmaFindings(procBase, pod, container string, rdma map[int][]string) []Pref
 		detail := fmt.Sprintf("process %d (%s) holds RDMA devices %s: a checkpoint cannot save RDMA state (checkpoint-restore/criu#267); the workload has to release them before it is captured",
 			pid, strings.TrimSpace(string(comm)), strings.Join(rdma[pid], ", "))
 		if lib := ownIBVerbsLib(procBase, pid); lib != "" {
-			detail += fmt.Sprintf("; its NCCL_IBVERBS_LIB names %s, the workload's own verbs library, which nvsnap does not replace with %s", lib, ibvLibName)
+			detail += fmt.Sprintf("; its NCCL_IBVERBS_LIB names %s, the workload's own verbs library, which nvsnap does not replace with %s", detailLib(lib), ibvLibName)
 		}
 		fs = append(fs, PreflightFinding{Pod: pod, Container: container, Severity: preflightBlock, Check: "rdma", PID: pid,
 			Detail: detail})

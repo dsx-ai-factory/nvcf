@@ -1009,11 +1009,29 @@ static int stall_run(void *(*fn)(void *))
     if (omu_free) pthread_mutex_unlock(&omu);
     int stalled = !__atomic_load_n(&stall_done, __ATOMIC_SEQ_CST);
     fcntl(pf[0], F_SETFL, O_NONBLOCK);
-    while (!__atomic_load_n(&stall_done, __ATOMIC_SEQ_CST))
-        if (read(pf[0], junk, sizeof(junk)) <= 0) usleep(1000);
+    /* What was logged (after the junk), searched for the pin diagnostic;
+     * the last bytes of each read are kept, for a line split across two. */
+    static char seen[65536 + 128];
+    size_t kept = 0;
+    int saw_pin = 0;
+    for (int done = 0; !done;) {
+        done = __atomic_load_n(&stall_done, __ATOMIC_SEQ_CST);
+        ssize_t r;
+        while ((r = read(pf[0], seen + kept, sizeof(seen) - kept - 1)) > 0) {
+            kept += r;
+            seen[kept] = 0;
+            for (size_t i = 0; i + 1 < kept; i++) if (!seen[i]) seen[i] = ' ';  /* the junk is NULs */
+            saw_pin |= strstr(seen, "no proven copy of file") != NULL;
+            size_t tail = kept < 64 ? kept : 64;
+            memmove(seen, seen + kept - tail, tail);
+            kept = tail;
+        }
+        if (!done) usleep(1000);
+    }
     pthread_join(t, NULL);
     dup2(saved, 2);
-    printf("omu_free=%d stalled=%d first=%d\nfirst_reply: %s\n", omu_free, stalled, stall_r, stall_rep);
+    printf("omu_free=%d stalled=%d saw_pin=%d first=%d\nfirst_reply: %s\n", omu_free, stalled, saw_pin, stall_r,
+           stall_rep);
     return 0;
 }
 
@@ -1609,13 +1627,17 @@ int main(int argc, char **argv)
             printf("first=%d\nfirst_reply: %s\n", r1, rep);
         }
         if (!strncmp(how, "logstall", 8)) {
-            if (!strcmp(how, "logstallkcmp")) deny_kcmp();
+            if (!strcmp(how, "logstallkcmp") || !strcmp(how, "logstallpin")) deny_kcmp();
             /* leakundoq's attempt, on a thread, with stderr a full pipe
              * nobody reads: its undo logs a failed destroy. omu must be
              * free while that log write waits; the attempt replies once
-             * the pipe is read. */
-            ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(1);
-            ((void (*)(int))dlsym(real_lib, "fake_fail_destroy"))(1);
+             * the pipe is read. logstallpin: no failure injected, so the
+             * only diagnostic under the restore is pin_files' (kcmp
+             * denied). */
+            if (strcmp(how, "logstallpin")) {
+                ((void (*)(int))dlsym(real_lib, "fake_fail_init_after"))(1);
+                ((void (*)(int))dlsym(real_lib, "fake_fail_destroy"))(1);
+            }
             return stall_run(stall_restore);
         }
         if (!strncmp(how, "leakheld", 8)) {
@@ -3541,6 +3563,14 @@ class Ibv(unittest.TestCase):
         subprocess.run(["gcc", "-shared", "-fPIC", "-DNO_GID_EX", *inc,
                         "-Wl,--version-script=" + os.path.join(t, "old", "fake.map"),
                         "-o", cls.fake_old, os.path.join(t, "fake.c")], check=True)
+        # The same verbs without ibv_query_device (a provider library that
+        # opens devices but lacks the IBVERBS_1.1 symbol).
+        os.mkdir(os.path.join(t, "noqdev"))
+        with open(os.path.join(t, "noqdev", "fake.map"), "w") as f:
+            f.write(FAKE_MAP.replace(" ibv_query_device;", ""))
+        cls.fake_noqdev = os.path.join(t, "noqdev", "libibverbs.so.1")
+        subprocess.run(["gcc", "-shared", "-fPIC", *inc, "-Wl,--version-script=" + os.path.join(t, "noqdev", "fake.map"),
+                        "-o", cls.fake_noqdev, os.path.join(t, "fake.c")], check=True)
         subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared", "-fvisibility=hidden", *inc,
                         "-I", CUDA_INC, cls.pci_define(), "-Wl,--version-script=" + os.path.join(SRC, "nvsnap_ibv.map"),
                         "-o", os.path.join(t, "libnvsnap_ibv.so"), os.path.join(SRC, "nvsnap_ibv.c"),
@@ -3776,6 +3806,15 @@ class Ibv(unittest.TestCase):
         self.assertIn("reply: err RDMA device fake0 on fake0: its node GUID cannot be read (ibv_query_device: "
                       "Input/output error): cannot check that no other device NCCL used is on it", self.probe_stdout)
 
+    def test_a_library_without_ibv_query_device_refuses_instead_of_crashing(self):
+        # CodeRabbit on #4188: the release called ibv_query_device through a
+        # NULL pointer (only ibv_open_device is checked at load), after the
+        # queue pairs were gone. Now the call reports ENOSYS: the release
+        # completes and the restore refuses.
+        out = self.probe("attempts", NVSNAP_IBV_REAL_LIB=self.fake_noqdev)
+        self.assertNotEqual(out["restore"], "0", self.probe_stdout)
+        self.assertIn("(ibv_query_device: Function not implemented)", self.probe_stdout)
+
     def test_failed_attempt_leaves_a_device_it_did_not_open(self):
         # The release could not close fake0: the rollback's failed attempt
         # closes only fake1's side (nothing opened), never fake0.
@@ -3826,6 +3865,11 @@ class Ibv(unittest.TestCase):
         # makes every reopened device log "no proven copy".
         out = self.probe("attempts", "logstallkcmp")
         self.assertEqual((out["stalled"], out["omu_free"]), ("1", "1"), self.probe_stdout)
+        # CodeRabbit on #4188: the case above also fails a destroy, whose
+        # undo diagnostic could stall the write alone. Here pin_files'
+        # diagnostic is the only one injected, and it is seen.
+        out = self.probe("attempts", "logstallpin")
+        self.assertEqual((out["stalled"], out["omu_free"], out["saw_pin"]), ("1", "1", "1"), self.probe_stdout)
 
     def test_release_never_logs_under_omu_when_kcmp_is_denied(self):
         # Review of #4188: the release's file check (foreign_files, under

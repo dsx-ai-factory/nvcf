@@ -39,15 +39,15 @@ const (
 	// that memory as fabric handles, which a multi-node suspend can
 	// re-establish (see the agent's group checkpoint).
 	GPUShareFabricAnnotation = "nvsnap.io/gpushare-fabric"
-	// GPUShareIBVAnnotation ("false") opts a pod out of NCCL_IBVERBS_LIB
-	// set to libnvsnap_ibv.so, which every GPU container that gets the
+	// GPUShareIBVAnnotation ("false") opts a pod out of NVSNAP_IBV_LIB set
+	// to libnvsnap_ibv.so, which every GPU container that gets the
 	// gpushare library (nvsnap.io/gpushare, gpusharePatches) and does not
-	// set that variable in its env otherwise gets, with no cluster switch,
-	// so that a pod whose NCCL uses RDMA (IB or RoCE) can be captured: the
-	// library destroys NCCL's RDMA state before the checkpoint and creates
-	// it again after the restore (docs/design/GPUSHARE.md). Unset, the
-	// path goes in NVSNAP_IBV_LIB, which the preloaded library hands NCCL
-	// for its dlopen of the default verbs names; it never sets
+	// set NCCL_IBVERBS_LIB in its env otherwise gets, with no cluster
+	// switch, so that a pod whose NCCL uses RDMA (IB
+	// or RoCE) can be captured: the library destroys NCCL's RDMA state
+	// before the checkpoint and creates it again after the restore
+	// (docs/design/GPUSHARE.md). The preloaded library hands that path to
+	// NCCL for its dlopen of the default verbs names; it never sets
 	// NCCL_IBVERBS_LIB, so an image's or NCCL_CONF_FILE's value wins; a container
 	// whose envFrom may set the variable (admission does not read
 	// ConfigMaps or Secrets) is skipped. "true" sets NCCL_IBVERBS_LIB itself,

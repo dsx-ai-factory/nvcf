@@ -33,7 +33,9 @@ loads its verbs as NCCL 2.29 does and opens a device. The test checks that
     hands the call on as a tail call);
   * callers ld.so loaded at startup (DT_NEEDED), NCCL or not, run on;
   * libnvsnap_ibv wraps the verbs NCCL would have loaded (a private copy
-    in NCCL's RUNPATH over the distro's);
+    in NCCL's RUNPATH over the distro's), and the preload never changes
+    the provider NCCL or a later caller gets (an earlier directory with
+    only a private libibverbs.so.1, NCCL asking for libibverbs.so);
   * a preload after this library that hooks dlopen still sees every call.
 
 Run: python3 -I tests/gpushare/host/test_ibverbs_dlopen.py
@@ -333,6 +335,11 @@ class IbverbsDlopen(unittest.TestCase):
         os.mkdir(os.path.join(t, "privnccl"))
         cc(*so, "-Wl,--enable-new-dtags,-rpath," + os.path.join(t, "priv"), "-o",
            os.path.join(t, "privnccl", "libnccl.so.2"), os.path.join(t, "nccl.c"), "-ldl")
+        # A directory earlier in the search with only a private
+        # libibverbs.so.1 (no unversioned name).
+        os.mkdir(os.path.join(t, "early"))
+        cc(*so, "-DFAKE_NAME=\"early\"", "-Wl,-soname,libibverbs.so.1", "-Wl,--version-script=" +
+           os.path.join(t, "system.map"), "-o", os.path.join(t, "early", "libibverbs.so.1"), os.path.join(t, "system.c"))
         # NCCL 2.30.7: plain, and with the private copy in its RUNPATH; a
         # vendor provider only a config file names.
         cc(*so, "-o", os.path.join(t, "libnccl230.so.2"), write("nccl230.c", NCCL230), "-ldl")
@@ -478,6 +485,21 @@ class IbverbsDlopen(unittest.TestCase):
         out, err = self.run_prog(argv, self.ours, True, LD_LIBRARY_PATH=t)
         self.assertEqual((out["nccl"], out["opened"], out["real"]), ("nvsnap", "1", "private"),
                          "the redirect wrapped other verbs than NCCL would have loaded: %s %s" % (out, err))
+
+    def test_preload_never_changes_the_provider_callers_get(self):
+        # Review of #4188 (pass 17): an earlier search directory has only a
+        # private libibverbs.so.1, a later one the distro's libibverbs.so
+        # and libibverbs.so.1. NCCL asks for libibverbs.so: the distro's.
+        # The shim loaded libibverbs.so.1 instead (the private one), and so
+        # NCCL's verbs and every later caller of that soname changed with
+        # the preload. The provider each gets must be the same either way.
+        path = "%s:%s:%s" % (os.path.join(self.tmp, "early"), os.path.join(self.tmp, "sys"), self.tmp)
+        base, _ = self.app(None, preload=False, LD_LIBRARY_PATH=path)
+        self.assertEqual((base["nccl"], base["other"]), ("system", "system"), base)
+        out, err = self.app(self.ours, LD_LIBRARY_PATH=path)
+        self.assertEqual((out["nccl"], out["opened"]), ("nvsnap", "1"), "%s %s" % (out, err))
+        self.assertEqual((out["real"], out["other"]), (base["nccl"], base["other"]),
+                         "the preload changed the verbs provider: %s %s" % (out, err))
 
     def nccl230(self, nccl, preload, **env):
         t = self.tmp

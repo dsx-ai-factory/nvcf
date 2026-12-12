@@ -93,6 +93,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -138,6 +139,10 @@ int stub_fail_ep_create;  /* the next n ucp_ep_create calls fail (UCS_ERR_UNREAC
 int stub_signals;  /* ucp_worker_signal calls that reached UCX */
 int stub_fail_mem_map;  /* the next n ucp_mem_map calls fail (UCS_ERR_NO_MEMORY) */
 int stub_fail_rkey_pack;  /* the next n ucp_rkey_pack calls fail (UCS_ERR_NO_MEMORY) */
+/* UCX's GPU-device memory lists (ucs_status_t is a one-byte enum). */
+int stub_dev_creates;  /* creates that reached UCX */
+int8_t ucp_device_local_mem_list_create(const void *params, void **h) { (void)params; stub_dev_creates++; *h = malloc(1); return 0; }
+void ucp_device_mem_list_release(void *h) { free(h); }
 int stub_huge_address;  /* ucp_worker_query reports an address no malloc can hold */
 int stub_cancels;  /* ucp_request_cancel calls that reached UCX on a live worker */
 
@@ -281,8 +286,10 @@ ucs_status_t ucp_worker_set_am_recv_handler(ucp_worker_h w, const ucp_am_handler
     return UCS_OK;
 }
 ucs_status_ptr_t ucp_worker_flush_nbx(ucp_worker_h w, const ucp_request_param_t *p) { (void)p; ok(w, 2); return NULL; }
+int stub_ep_creates;  /* ucp_ep_create calls that reached UCX, failed ones included */
 ucs_status_t ucp_ep_create(ucp_worker_h w, const ucp_ep_params_t *p, ucp_ep_h *e)
 {
+    stub_ep_creates++;
     if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
     if (stub_fail_ep_create > 0) { stub_fail_ep_create--; return UCS_ERR_UNREACHABLE; }
     if ((p->field_mask & UCP_EP_PARAM_FIELD_REMOTE_ADDRESS) && !stamp_live(p->address, 2)) return UCS_ERR_UNREACHABLE;
@@ -386,6 +393,8 @@ PLUGIN = r"""
 #include <linux/seccomp.h>
 #include <sys/epoll.h>
 #include <sys/prctl.h>
+#include <dirent.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <ucp/api/ucp.h>
@@ -399,6 +408,8 @@ static void *held_req;
 static int efd = -1;
 static char buf[4096];
 static int dupfd = -1;  /* the app's dup of the worker's event fd */
+static ucp_worker_h extra[8];
+static int n_extra, extra_efd[8];
 static char cached_addr[64], cached_rkey[1024];  /* as NIXL keeps them in its agent metadata */
 
 /* A seccomp filter on every thread of the process (as a container runtime's
@@ -463,10 +474,17 @@ static void map_from_cb(void *req, ucs_status_t st, void *data)
  * the endpoint, and (as a careless one might) map new memory. */
 static char app_req[256];
 static int cbx_runs, cbx_status = 1, cbx_close = 1, cbx_map = 1;
+static int cbx_recycle, recycle_w = -1;  /* 'J': the callback also puts a pipe of its own at the dup's number */
 static void close_on_cancel(void *req, ucs_status_t st, void *data)
 {
     (void)req; (void)data;
     cbx_runs++;
+    int p[2];
+    if (cbx_recycle && !pipe(p)) {
+        close(dupfd);
+        if (dup2(p[0], dupfd) == dupfd) close(p[0]);
+        recycle_w = p[1];
+    }
     cbx_status = st;
     ucs_status_ptr_t r = ucp_ep_close_nbx(ep, NULL);
     cbx_close = UCS_PTR_IS_ERR(r) ? UCS_PTR_STATUS(r) : 0;
@@ -479,6 +497,19 @@ static void close_on_cancel(void *req, ucs_status_t st, void *data)
 /* A request cancel on its own thread (it may wait for the gate). */
 static pthread_t cancel_th;
 static int cancel_started;
+
+/* A device-list create on its own thread (it waits at the launch gate). */
+int8_t ucp_device_local_mem_list_create(const void *params, void **h);
+static pthread_t dev_th;
+static int dev_started, dev_status = 99;
+static void *dev_main(void *a)
+{
+    void *h = NULL;
+    (void)a;
+    __atomic_store_n(&dev_started, 1, __ATOMIC_SEQ_CST);
+    dev_status = ucp_device_local_mem_list_create(NULL, &h);
+    return NULL;
+}
 static void *cancel_main(void *a)
 {
     (void)a;
@@ -643,6 +674,13 @@ int plugin(char c, char *out, size_t n)
     }
     else if (c == 'y') { extern int stub_cancels; pthread_join(cancel_th, NULL); s = stub_cancels; }
     else if (c == 'z') { extern int stub_cancels; s = stub_cancels; }
+    else if (c == '$') {                                            /* a device-list create, left waiting at the gate */
+        s = pthread_create(&dev_th, NULL, dev_main, NULL);
+        while (!s && !__atomic_load_n(&dev_started, __ATOMIC_SEQ_CST)) sched_yield();
+        usleep(200000);
+    }
+    else if (c == '^') { pthread_join(dev_th, NULL); s = dev_status; }  /* its status */
+    else if (c == '&') { extern int stub_dev_creates; s = stub_dev_creates; }  /* creates that reached UCX */
     else if (c == 'T') s = ucp_request_check_status(app_req);       /* a request in the app's storage: its status */
     else if (c == 'G') ucp_request_free(app_req);                  /* (misused) freed */
     else if (c == 'm') s = cb_map_status;                         /* the callback's ucp_mem_map status */
@@ -703,6 +741,26 @@ int plugin(char c, char *out, size_t n)
         ssize_t k = readlink(path, l, sizeof(l) - 1);
         s = k > 0 && (l[k] = 0, !strncmp(l, "pipe:", 5)) ? 0 : 1;
     }
+    else if (c == 'J') cbx_recycle = 1;                           /* the cancel callback recycles the dup's number */
+    else if (c == 'N') {                                            /* does the pipe at the dup's number carry data? */
+        char x = 'p', y = 0;
+        s = recycle_w < 0 || write(recycle_w, &x, 1) != 1 || read(dupfd, &y, 1) != 1 || y != 'p';
+    } else if (c == 'w') {                                          /* another worker, its event fd read */
+        ucp_worker_params_t wp = { .field_mask = UCP_WORKER_PARAM_FIELD_THREAD_MODE, .thread_mode = UCS_THREAD_MODE_MULTI };
+        s = n_extra == 8 ? -1 : ucp_worker_create(ctx, &wp, &extra[n_extra]);
+        if (!s) s = ucp_worker_get_efd(extra[n_extra], &extra_efd[n_extra]);
+        if (!s) n_extra++;
+    } else if (c == 'H' || c == 'I') {                              /* two fds free (H), or as before (I) */
+        static struct rlimit was;
+        struct rlimit r;
+        int k = 0;
+        DIR *d = opendir("/proc/self/fd");
+        for (struct dirent *e; d && (e = readdir(d));) k += e->d_name[0] != '.';
+        if (d) closedir(d);
+        if (c == 'H') getrlimit(RLIMIT_NOFILE, &was), r = was, r.rlim_cur = k - 1 + 2;  /* k counted the dir's own fd */
+        else r = was;
+        s = setrlimit(RLIMIT_NOFILE, &r);
+    }
     else if (c == '5') { extern int stub_rkey_len; stub_rkey_len = 320; }  /* rkeys pack to 320 bytes from now */
     else if (c == '6') s = (int)progress_once(w);                  /* progress through the plugin's own wrapper */
     else if (c == 'd') s = ep2 == ep;                             /* the new endpoint got the old one's value */
@@ -712,6 +770,7 @@ int plugin(char c, char *out, size_t n)
         if (s) fprintf(stderr, "first init:  %s\nlatest init: %s\n", first_init, stub_init);
     }
     else if (c == '#') { extern int stub_inits; s = stub_inits; }  /* inits that reached UCX */
+    else if (c == '@') { extern int stub_ep_creates; s = stub_ep_creates; }  /* endpoint creates that reached UCX */
     else if (c == '7') { extern int stub_fail_mem_map; stub_fail_mem_map = 1; }  /* the next memory map fails */
     else if (c == '8') { extern int stub_fail_rkey_pack; stub_fail_rkey_pack = 1; }  /* the next rkey pack fails */
     else if (c == '9') { extern int stub_huge_address; stub_huge_address = 1; }  /* worker addresses no malloc holds */
@@ -989,23 +1048,37 @@ class UcxRelease(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def start(self, plugin="plugin.so", worker="worker", extra=None):
+    def start(self, plugin="plugin.so", worker="worker", extra=None, stderr=None):
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_IBDEV=self.dev,
                    LD_PRELOAD=os.path.join(self.tmp, "libnvsnap_gpushare.so"))
         self.w = subprocess.Popen([os.path.join(self.tmp, worker), os.path.join(self.tmp, plugin),
                                    os.path.join(self.tmp, "libucp-x.so")] +
                                   ([os.path.join(self.tmp, extra)] if extra else []), env=env,
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, text=True)
         self.addCleanup(self.w.wait)
         self.addCleanup(self.w.kill)
         self.addCleanup(self.w.stdin.close)
         self.addCleanup(self.w.stdout.close)
-        self.assertEqual(self.w.stdout.readline().strip(), "ready")
+        self.assertEqual(self.reply("start"), "ready")
+
+    def reply(self, what, timeout=60):
+        # One line from the worker, or the test fails (and the worker is
+        # killed) after timeout s: a call that hangs is reported, not waited
+        # on for good.
+        box = []
+        t = threading.Thread(target=lambda: box.append(self.w.stdout.readline()), daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            self.w.kill()
+            t.join(5)
+            self.fail("no reply from the worker to %r in %d s" % (what, timeout))
+        return box[0].strip()
 
     def do(self, c):
         self.w.stdin.write(c + "\n")
         self.w.stdin.flush()
-        return self.w.stdout.readline().strip()
+        return self.reply(c)
 
     def ctl(self, cmd, timeout=30):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -1173,6 +1246,30 @@ class UcxRelease(unittest.TestCase):
         rep = self.ctl("remap " + m)
         self.assertIn("the process must be replaced", rep)
         self.assertEqual(self.do("#"), "2 " + after_first, "remap made UCX objects on half a UCX")
+
+    def test_a_remap_on_half_a_ucx_never_tries_to_revive_an_endpoint(self):
+        # CodeRabbit on #4188: the poisoned-load tests' only endpoint has no
+        # peer address, so revival skipped it either way. Here one made to a
+        # peer's address is in the map: the remap refuses before any
+        # ucp_ep_create reaches UCX, failed attempts included.
+        # The map: this process's own, from a first cycle that revived the
+        # endpoint (half a UCX writes none).
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("O"), "0 live=1,1,2,1,2,0 uaf=0")
+        self.cycle(rebind=True)
+        m = os.path.join(self.tmp, "fab-%d" % self.w.pid)
+        shutil.copy(m, m + ".first")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("7"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("load").endswith("the process must be replaced"))
+        made = self.do("@")
+        m += ".first"
+        self.assertTrue(self.ctl("fabmap " + m).endswith(", 2 UCX line(s)"))
+        rep = self.ctl("remap " + m)
+        self.assertIn("the process must be replaced", rep)
+        self.assertEqual(self.do("@"), made, "remap tried to make an endpoint on half a UCX")
 
     def test_a_rebuild_whose_memory_map_fails_refuses_every_retry(self):
         # Review of #4188: a retry ran ucp_init into the live context again
@@ -1402,6 +1499,124 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do("s"), "0 live=1,1,0,1,0,0 uaf=0")
 
+    def recycle_release(self):
+        """A release whose forced close cancels a send; the cancel callback
+        closes the app's dup of the worker's event fd and a pipe of the
+        app's takes its number. The release must leave the pipe alone."""
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")  # the dup, watched by the app's epoll set
+        self.assertEqual(self.do("P"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("J"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        rep = self.ctl("release", timeout=10)
+        self.assertTrue(rep.startswith("ok"), rep)
+        self.assertEqual(self.do("q"), "1 live=0,0,0,0,0,0 uaf=0")  # the callback ran
+        self.assertEqual(self.do("N"), "0 live=0,0,0,0,0,0 uaf=0", "the release put its stand-in over the app's pipe")
+
+    def test_a_dup_recycled_by_a_cancel_callback_is_never_overwritten(self):
+        # Review of #4188: the callback's pipe took the dup's number after
+        # the release had listed the dup; the release dup2'd its stand-in
+        # over the pipe and reported success.
+        self.recycle_release()
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertEqual(self.do("N"), "0 live=1,1,0,1,0,0 uaf=0", "the rebuild put the worker's file over the pipe")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # the event fd is the new worker's
+
+    def test_a_failed_load_after_a_recycled_dup_retries_without_leaks(self):
+        self.recycle_release()
+        self.assertEqual(self.do("7"), "0 live=0,0,0,0,0,0 uaf=0")  # the rebuild's memory map fails
+        for i in range(3):
+            self.assertTrue(self.ctl("load").startswith("err"), i)
+            self.assertEqual(self.do("#"), "2 live=1,1,0,0,0,0 uaf=0", "load %d made UCX objects again" % i)
+            self.assertEqual(self.do("N"), "0 live=1,1,0,0,0,0 uaf=0", "the pipe")
+
+    def test_a_release_without_fds_for_every_stand_in_changes_nothing(self):
+        # Review of #4188: four workers, two fd slots free. The release
+        # ignored eventfd's failure and destroyed every worker; no load
+        # could make them again, even once fds were freed.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        for n in (2, 3, 4):
+            self.assertEqual(self.do("w"), "0 live=1,%d,1,1,1,0 uaf=0" % n)
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.do("H"), "0 live=1,4,1,1,1,0 uaf=0")
+        rep = self.ctl("release")
+        self.assertEqual(self.do("s"), "0 live=1,4,1,1,1,0 uaf=0", "the refused release destroyed UCX objects: " + rep)
+        self.assertTrue(rep.startswith("err UCX cannot be released: no stand-in eventfd"), rep)
+        self.assertEqual(self.do("I"), "0 live=1,4,1,1,1,0 uaf=0")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("s"), "0 live=0,0,0,0,0,0 uaf=0")
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("s"), "0 live=1,4,0,1,0,0 uaf=0")
+
+    def test_a_device_list_create_waiting_across_a_rebuild_is_refused(self):
+        # Review of #4188: a create that read generation 0, waited at the
+        # gate through a release and a rebuild, then passed its original
+        # parameters (old handles) to the new UCX.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertEqual(self.do("$"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertTrue(self.ctl("load").startswith("ok"))
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(self.do("^"), "-22 live=1,1,0,1,0,0 uaf=0", "a create from before the rebuild ran on it")
+        self.assertEqual(self.do("&"), "0 live=1,1,0,1,0,0 uaf=0", "a create from before the rebuild reached UCX")
+
+    def test_a_release_ucx_refused_untouched_keeps_the_lease(self):
+        # Review of #4188: a UCX refusal before anything is destroyed ended
+        # the lease, so a tool that exited before "resume" left launches
+        # held for good. The lease stands, and the tool's exit opens them.
+        log = open(os.path.join(self.tmp, "lease.log"), "w+")
+        self.addCleanup(log.close)
+        self.start(stderr=log)
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        for n in (2, 3, 4):
+            self.assertEqual(self.do("w"), "0 live=1,%d,1,1,1,0 uaf=0" % n)
+        tool = (
+            "import socket, sys\n"
+            "def ctl(c):\n"
+            "    s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
+            "    s.settimeout(30)\n"
+            "    s.connect('\\0nvsnap-gpushare.%d' % int(sys.argv[1]))\n"
+            "    s.send(c.encode() + b'\\0')\n"
+            "    r = s.recv(4096).rstrip(b'\\0').decode()\n"
+            "    s.close()\n"
+            "    return r\n"
+            "for line in sys.stdin:\n"
+            "    print(ctl(line.strip()), flush=True)\n")
+        p = subprocess.Popen([sys.executable, "-I", "-c", tool, str(self.w.pid)], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, text=True)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+
+        def send(c):
+            p.stdin.write(c + "\n")
+            p.stdin.flush()
+            return p.stdout.readline().strip()
+
+        self.assertEqual(send("hold"), "ok held")
+        self.assertEqual(send("quiesce"), "ok quiesced")
+        self.assertEqual(self.do("H"), "0 live=1,4,1,1,1,0 uaf=0")
+        rep = send("release")
+        p.stdin.close()
+        p.wait(timeout=30)
+        p.stdout.close()
+        self.assertTrue(rep.startswith("err UCX cannot be released: no stand-in eventfd"), rep)
+        reopened = False
+        for _ in range(300):
+            log.seek(0)
+            if "launches run again" in log.read():
+                reopened = True
+                break
+            time.sleep(0.01)
+        self.assertTrue(reopened, "a UCX release refused before it changed anything ended the lease")
+        self.assertEqual(self.do("I"), "0 live=1,4,1,1,1,0 uaf=0")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
     def test_a_request_cancel_across_a_release_does_not_reach_ucx(self):
         # A cancel while released names a request destroyed with its
         # worker: it waits for the gate like other calls, and then does
@@ -1465,7 +1680,10 @@ class UcxRelease(unittest.TestCase):
             "ucs_netlink_foreach_route": "a kernel route walk: no UCX object",
         }
         passed_through = {"ucp_rkey_buffer_release": "frees the app's packed-rkey bytes: no UCX object"}
-        gates = ("ux_enter(", "ux_enter_nowait(", "ucx_dev_enter(")
+        # ucx_dev_create: the device-list creates' common body (the export
+        # and each copy's dlsym slot), which enters ucx_dev_enter; checked
+        # below.
+        gates = ("ux_enter(", "ux_enter_nowait(", "ucx_dev_enter(", "ucx_dev_create(")
         lib = os.path.join(self.tmp, "libnvsnap_gpushare.so")
         out = subprocess.run(["nm", "-D", "--defined-only", lib], check=True, capture_output=True, text=True).stdout
         exported = sorted({ln.split()[-1] for ln in out.splitlines()
@@ -1494,6 +1712,10 @@ class UcxRelease(unittest.TestCase):
             self.fail("unbalanced braces after " + name)
 
         bad = []
+        m = re.search(r"^static int8_t ucx_dev_create\(", src, re.M)
+        self.assertIsNotNone(m, "ucx_dev_create is gone: list its replacement's gate")
+        create = src[m.start():src.index("\n}\n", m.start())]
+        self.assertIn("ucx_dev_enter(", create, "ucx_dev_create does not enter the gate")
         for name in exported:
             gated = any(g in body(name) for g in gates)
             if name in ungated:

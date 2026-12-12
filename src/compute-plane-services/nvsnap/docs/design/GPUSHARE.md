@@ -447,7 +447,10 @@ Without `NCCL_IBVERBS_LIB` (and before 2.30.7 always), NCCL dlopens
 that dlopen to the library `NVSNAP_IBV_LIB` names (or `NCCL_IBVERBS_LIB`,
 the annotation `"true"`), when it is a path to `libnvsnap_ibv.so`
 (`gpushare.c`, `ibv_redirect`), wrapping the copy NCCL's own search path
-finds. A library NCCL loads by any other name or path is left alone. A bare
+finds by the name NCCL asked for (never `libibverbs.so.1` in place of
+`libibverbs.so`: an earlier directory may hold only one of them, and the
+other would hand NCCL, and every later caller of that name, another
+provider than without the library). A library NCCL loads by any other name or path is left alone. A bare
 name is left alone: it would be searched from the preload library's `RUNPATH`, not
 NCCL's.
 
@@ -945,10 +948,12 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   what it did not, and a worker's stand-in event fd may be closed, so no
   rebuild is tried again. `load` fails with `err UCX could not be made
   again (...): ... the process must be replaced`; from then on every
-  `load`, `resume` and `remap` refuses at once and makes nothing (no
-  second `ucp_init` into a live context, no map over a live handle). UCX
-  work stays held. The tool's resume then says to replace the workload,
-  not to re-run resume.
+  `load`, `resume` and `remap <file>` refuses at once and makes nothing
+  (no second `ucp_init` into a live context, no map over a live handle,
+  no endpoint revived). A bare `remap` (no exchange file) does not read
+  UCX's state: its GPU and host steps run, and the `resume` after it
+  refuses. UCX work stays held. The tool's resume then says to replace
+  the workload, not to re-run resume.
 - **Clone semantics:** endpoints and rkeys from before are not made again
   unless a rebind revives them (below).
   Every call on one fails with `UCS_ERR_CONNECTION_RESET` (closing or
@@ -984,6 +989,23 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   with the app's epoll entries on it. Dups are found with
   `kcmp(KCMP_FILE)`; where a seccomp profile refuses `kcmp`, dups are not
   found (logged once) and keep the old file, which nothing signals again.
+- **Release reserves, then destroys:** the stand-in eventfd for every
+  worker is made before anything is destroyed. With too few fds free,
+  `release` refuses (`err UCX cannot be released: no stand-in eventfd for
+  a worker's event fd (...): nothing released`), changes nothing, and the
+  tool's lease stands (as for `err not quiesced`): a worker destroyed
+  without its stand-in could never be made again at the app's number.
+- **Each number proven again at its `dup2`:** the forced endpoint closes
+  run the app's callbacks, which may close a dup and get its number back
+  for a file of their own. Just before the stand-in goes in at a number,
+  `kcmp` proves the number is still the worker's file; one that is not is
+  never touched, and is forgotten with its epoll entries (logged). By
+  then endpoints are closed, so the release goes on (a refusal would
+  leave half a UCX); every number is proven before anything is destroyed,
+  where a failure does refuse. An app thread outside UCX that replaces a
+  number between the `kcmp` and the `dup2` is not excluded (no process
+  can lock its own fd table against its threads); the keeper-thread
+  design (invariant 9) closes that window.
 - **Handle values:** the app keeps the values it holds. After a rebuild an
   old value maps to the new object; a new object at an address the app
   still holds for an old one is given a stand-in value.
@@ -1036,7 +1058,9 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
     request the app was given and has not freed counts. The tool retries.
 - **GPU-device API:** a device memory list made after a rebuild fails with
   `UCS_ERR_UNSUPPORTED`; its parameters would carry handles the library
-  does not map.
+  does not map. The generation is read again after the create passes the
+  launch gate: one that waited there through a release and a rebuild
+  fails the same way.
 
 ## Requirements and limits
 
@@ -1285,7 +1309,15 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   device memory list is live, `quiesce` refuses with `err UCX's GPU-device
   API is in use (N device memory list(s)) ...`, before anything stops. The
   library counts the lists and passes each call on to the caller's own UCX
-  (NIXL's bundled copy, loaded `RTLD_LOCAL`).
+  (NIXL's bundled copy, loaded `RTLD_LOCAL`). Each list is recorded with
+  the release of the copy that made it, so its release reaches that copy
+  even when the caller's tail call hides it, or another copy later gets
+  the same address. A list already recorded at an address a create
+  returns was released where the library could not see it: it is dropped
+  and stops counting. A `dlsym` on a UCX copy's own handle for
+  `ucp_device_*` returns a wrapper bound to that copy (up to 8 copies; a
+  create through a ninth fails with `UCS_ERR_NO_ELEM`), so those creates
+  and releases are counted too.
 - RDMA and MPTCP: a workload holding RDMA devices (`/dev/infiniband/uverbs*`,
   `rdma_cm`) or an MPTCP socket at capture cannot be captured; CRIU cannot
   dump them (checkpoint-restore/criu#267), and RDMA state (memory

@@ -1245,12 +1245,20 @@ static void state_unlink(const char *name)
     if (d >= 0) unlinkat(d, name, 0);
 }
 
+/* name holds text whole, or is left as it was: written to name.tmp and
+ * renamed over it, so a reader polling for name (signal_holder) never
+ * sees it empty or half written. */
 static void write_file(const char *name, const char *text)
 {
-    int fd = state_open(name, O_WRONLY | O_CREAT | O_TRUNC);
+    char tmp[256];
+    int d = state_dir();
+    if (d < 0 || snprintf(tmp, sizeof(tmp), "%s.tmp", name) >= (int)sizeof(tmp)) return;
+    int fd = state_open(tmp, O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) return;
-    ssize_t __attribute__((unused)) w = write(fd, text, strlen(text));
-    close(fd);
+    size_t len = strlen(text);
+    int ok = write(fd, text, len) == (ssize_t)len;
+    ok &= close(fd) == 0;
+    if (!ok || renameat(d, tmp, d, name) != 0) unlinkat(d, tmp, 0);
 }
 
 /* Wait until every thread of pid is in stopped state ('T'). */
@@ -2415,8 +2423,11 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s)
     cat_file(log, log_off);
     state_unlink(result);
     if (strncmp(buf, "ok", 2) != 0) {
-        fprintf(stderr, "holder reported failure; pids stay frozen + CHECKPOINTED%s\n",
-                !strncmp(buf, "fail replace", 12) ? REPLACE_NOTE : " (retry)");
+        /* "fail replace": the CUDA restore may have run (a UCX load
+         * failed after it): no CUDA state is claimed. */
+        int replace = !strncmp(buf, "fail replace", 12);
+        fprintf(stderr, "holder reported failure; pids stay frozen%s%s\n", replace ? "" : " + CHECKPOINTED",
+                replace ? REPLACE_NOTE : " (retry)");
         return -1;
     }
     return 0;

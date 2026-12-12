@@ -25,7 +25,10 @@ socket. It checks that
   * a create already inside UCX counts before its list exists, so a
     "quiesce" meanwhile refuses;
   * a call from outside any copy's scope with two copies loaded is not
-    guessed: it fails, and nothing is counted.
+    guessed: it fails, and nothing is counted;
+  * a list made or released through a copy's own handle (dlsym) is
+    counted and dropped like any other, so "quiesce" sees it, and an
+    address another copy hands out again reaches that copy's release.
 
 Run: python3 -I tests/gpushare/host/test_ucx_device.py
 (CUDA_INC names the directory with cuda.h; default /usr/local/cuda/include.)
@@ -65,7 +68,12 @@ int8_t ucp_device_local_mem_list_create(const void *params, void **h)
     return 0;
 }
 int8_t ucp_device_remote_mem_list_create(const void *params, void **h) { (void)params; *h = malloc(1); stub_live++; return 0; }
-void ucp_device_mem_list_release(void *h) { free(h); stub_live--; }
+static void release(void *h) { free(h); stub_live--; }
+void ucp_device_mem_list_release(void *h) { release(h); }
+/* The same release by another name, and not through the export: one this
+ * library never sees (as a copy's internal table or a versioned lookup
+ * would reach it). */
+void stub_release(void *h) { release(h); }
 """
 
 PLUGIN = r"""
@@ -74,16 +82,38 @@ int8_t ucp_device_local_mem_list_create(const void *params, void **h);
 int8_t ucp_device_remote_mem_list_create(const void *params, void **h);
 void ucp_device_mem_list_release(void *h);
 static void *lists[2];
-int plugin_create(void) { return ucp_device_local_mem_list_create(0, &lists[0]) | ucp_device_remote_mem_list_create(0, &lists[1]); }
+int plugin_create(void)
+{
+    int r = ucp_device_local_mem_list_create(0, &lists[0]);  /* first: a test blocks in it */
+    return r | ucp_device_remote_mem_list_create(0, &lists[1]);
+}
 void *plugin_list(int i) { return lists[i]; }
 /* A tail call: the library sees the plugin's caller. */
 void plugin_release_one(void *h) { ucp_device_mem_list_release(h); }
+/* Through its own UCX copy's handle (dlsym), as a plugin may. */
+#include <dlfcn.h>
+static void *copy(const char *lib) { return dlopen(lib, RTLD_NOW | RTLD_NOLOAD); }
+void plugin_release_by_handle(const char *lib, const char *name)
+{
+    void (*rel)(void *) = (void (*)(void *))dlsym(copy(lib), name);
+    rel(lists[0]);
+    rel(lists[1]);
+}
+int plugin_create_by_handle(const char *lib)
+{
+    int8_t (*mk)(const void *, void **) = (int8_t (*)(const void *, void **))dlsym(copy(lib), "ucp_device_local_mem_list_create");
+    return mk(0, &lists[0]);
+}
 """
 
 # Loads plugin B, then plugin A, RTLD_LOCAL, as NIXL loads its UCX plugin:
 #   c  A creates two lists          r  A releases them
 #   x  B passes A's lists on to its release
 #   d  a create called from here, outside both copies' scope
+#   h  A releases its lists through its copy's handle (dlsym)
+#   H  the same, by a name this library never sees
+#   b  B creates two lists       y  B releases them
+#   k  A creates one list through its copy's handle
 # Each answers with the status and both copies' live counts.
 WORKER = r"""
 #include <dlfcn.h>
@@ -100,6 +130,11 @@ int main(int argc, char **argv)
     void (*rel_b)(void *) = (void (*)(void *))dlsym(pb, "plugin_release_one");
     int8_t (*direct)(const void *, void **) =
         (int8_t (*)(const void *, void **))dlsym(RTLD_DEFAULT, "ucp_device_local_mem_list_create");
+    int (*create_b)(void) = (int (*)(void))dlsym(pb, "plugin_create");
+    void *(*list_b)(int) = (void *(*)(int))dlsym(pb, "plugin_list");
+    void (*by_handle)(const char *, const char *) =
+        (void (*)(const char *, const char *))dlsym(pa, "plugin_release_by_handle");
+    int (*mk_handle)(const char *) = (int (*)(const char *))dlsym(pa, "plugin_create_by_handle");
     void *ua = dlopen("libucp-a.so", RTLD_NOW | RTLD_NOLOAD), *ub = dlopen("libucp-b.so", RTLD_NOW | RTLD_NOLOAD);
     int *la = (int *)dlsym(ua, "stub_live"), *lb = (int *)dlsym(ub, "stub_live");
     printf("ready\n");
@@ -112,6 +147,11 @@ int main(int argc, char **argv)
         else if (c == 'r') rel_a(list(0)), rel_a(list(1));
         else if (c == 'x') rel_b(list(0)), rel_b(list(1));
         else if (c == 'd') r = direct ? direct(0, &h) : 99;
+        else if (c == 'h') by_handle("libucp-a.so", "ucp_device_mem_list_release");
+        else if (c == 'H') by_handle("libucp-a.so", "stub_release");
+        else if (c == 'b') r = create_b();
+        else if (c == 'y') rel_b(list_b(0)), rel_b(list_b(1));
+        else if (c == 'k') r = mk_handle("libucp-a.so");
         printf("r=%d a=%d b=%d\n", r, *la, *lb);
         fflush(stdout);
     }
@@ -252,6 +292,35 @@ class UcxDevice(unittest.TestCase):
         self.assertEqual(self.reply(), "r=0 a=2 b=0")
         self.assertEqual(self.worker("r"), "r=0 a=0 b=0")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_list_address_reused_by_another_copy_reaches_its_own_copy(self):
+        # Review of #4188: A releases its lists through its own copy's
+        # handle (never seen), B's copy gets the same addresses for its
+        # lists, and B's release went to A: A's count -2, B's +2.
+        self.assertEqual(self.worker("c"), "r=0 a=2 b=0")
+        self.assertEqual(self.worker("h"), "r=0 a=0 b=0")
+        self.assertEqual(self.worker("b"), "r=0 a=0 b=2")
+        self.assertEqual(self.worker("y"), "r=0 a=0 b=0", "a release reached another copy")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_list_released_unseen_and_its_address_reused_is_dropped(self):
+        # A release this library cannot see: the stale entry is dropped
+        # when another copy hands the address out again, and B's release
+        # reaches B.
+        self.assertEqual(self.worker("c"), "r=0 a=2 b=0")
+        self.assertEqual(self.worker("H"), "r=0 a=0 b=0")
+        self.assertEqual(self.worker("b"), "r=0 a=0 b=2")
+        self.assertEqual(self.worker("y"), "r=0 a=0 b=0", "a release reached another copy")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+
+    def test_a_list_made_through_a_copys_handle_refuses_quiesce(self):
+        # A list made through a dlsym'ed create never reached the exports:
+        # "quiesce" did not see it.
+        self.assertEqual(self.worker("k"), "r=0 a=1 b=0")
+        self.assertEqual(self.ctl("quiesce"), REFUSED.replace("(2 ", "(1 "))
         self.assertTrue(self.ctl("resume").startswith("ok"))
 
     def test_a_call_outside_any_copy_is_not_guessed(self):

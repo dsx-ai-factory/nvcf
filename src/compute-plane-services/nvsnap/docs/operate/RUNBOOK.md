@@ -135,7 +135,10 @@ until its record is retired, 7 days after its last use. Failures of the workload
 4. `fd_identity` (`err fd-identity-unavailable (kcmp denied: …)`): the workload's pod runs under a seccomp profile
    that denies `kcmp` (RuntimeDefault without `CAP_SYS_PTRACE`, or kubelet `seccompDefault: true`). The tool refused
    before anything was released; the workload runs on, uncaptured. Check the pod's `securityContext.seccompProfile`
-   and the node's kubelet `seccompDefault`. A profile that allows `kcmp` lets the next capture through.
+   and the node's kubelet `seccompDefault`. A seccomp filter cannot be loosened in a running process: after changing
+   the profile, recreate the workload's pods before the next capture. If `kcmp` is allowed and the error still names
+   `fd-identity-unavailable`, the process is tainted (the app replaced or closed one of NCCL's RDMA files; see
+   GPUSHARE.md "Taint"): only a new process clears it, so recreate the workload.
 
 ### Leave-running capture failures
 

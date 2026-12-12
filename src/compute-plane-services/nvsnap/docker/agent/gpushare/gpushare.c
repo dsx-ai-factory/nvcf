@@ -1992,6 +1992,9 @@ static void do_release(char *reply, size_t n, const char *args)
      * "quiesce": its release cannot be refused. */
     char uq[320] = "";
     if (nvsnap_ucx_release(uq, sizeof(uq)) < 0) {
+        /* Every refusal there comes before UCX destroys anything (its
+         * stand-in eventfds are made first): the lease stands. */
+        release_untouched = 1;
         snprintf(reply, n, "%s", uq);
         pthread_mutex_unlock(&mu);
         return;
@@ -3434,7 +3437,7 @@ static void serve(int s)
     else if (!strncmp(buf, "ipcget ", 7)) do_ipcget(strtoull(buf + 7, NULL, 10), s);
     else { snprintf(rep, sizeof(rep), "err unknown command"); msg_send(s, rep, -1); }
     /* "release" ends the lease unless it refused before changing anything
-     * (busy state lock, not quiesced, a GIN or RMA context): reopening the gates over memory that
+     * (busy state lock, not quiesced, a GIN or RMA context, UCX): reopening the gates over memory that
      * may be partly released could corrupt it. "resume" ends it once it
      * reopened the gates, or ("resume hold") left them for "open"; "open"
      * only once it opened them ("ok not held" opened nothing). If one fails
@@ -3857,26 +3860,49 @@ static void ucx_dev_enter(void)
     }
 }
 
+/* A list made at h by the copy whose release is rel. An entry already at
+ * h is stale: two live lists never share an address, so that list was
+ * released where this library did not see it (its copy's release reached
+ * another way) and h was handed out again, by any copy. It is dropped and
+ * stops counting; kept, a release of the new list would reach the old
+ * list's copy, and both copies' counts go wrong. */
+static void ucx_dev_record(void *h, void (*rel)(void *))
+{
+    int stale = 0;
+    pthread_mutex_lock(&ucx_dev_mu);
+    for (int i = 0; i < n_ucx_dev_tab; i++)
+        if (ucx_dev_tab[i].h == h) DEL(ucx_dev_tab, i), i--, stale++;
+    PUSH(ucx_dev_tab, ((struct ucx_dev_list){ h, rel }));
+    pthread_mutex_unlock(&ucx_dev_mu);
+    if (stale) {
+        __atomic_sub_fetch(&ucx_dev_live, stale, __ATOMIC_SEQ_CST);
+        logf_("UCX device memory list %p made again: %d earlier list(s) there were released unseen", h, stale);
+    }
+}
+
 /* ucs_status_t is a packed enum: one byte, UCS_OK 0, UCS_ERR_NO_ELEM -12. */
+static int8_t ucx_dev_create(int8_t (*real)(const void *, void *), const void *params, void *mem_list_h)
+{
+    if (!real) return -12;
+    if (nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */
+    start_ctl(); /* "quiesce" must reach it to refuse */
+    ucx_dev_enter();
+    if (nvsnap_ucx_generation()) { /* a rebuild ran while it waited at the gate */
+        __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+        return -22;
+    }
+    int8_t r = real(params, mem_list_h);
+    if (r == 0 && mem_list_h) ucx_dev_record(*(void **)mem_list_h, (void (*)(void *))ucx_dev_owner_release((void *)real));
+    else __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST); /* no list: not live */
+    return r;
+}
+
 #define UCX_DEV_CREATE(fn)                                                                        \
     int8_t fn(const void *params, void *mem_list_h) __attribute__((visibility("default")));       \
     int8_t fn(const void *params, void *mem_list_h)                                               \
     {                                                                                             \
-        int8_t (*real)(const void *, void *) =                                                    \
-            (int8_t (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, (void *)fn); \
-        if (!real) return -12;                                                                    \
-        if (nvsnap_ucx_generation()) return -22; /* UNSUPPORTED: its params hold unmapped handles */\
-        start_ctl(); /* "quiesce" must reach it to refuse */                                      \
-        ucx_dev_enter();                                                                          \
-        int8_t r = real(params, mem_list_h);                                                      \
-        if (r == 0 && mem_list_h) {                                                               \
-            pthread_mutex_lock(&ucx_dev_mu);                                                      \
-            PUSH(ucx_dev_tab, ((struct ucx_dev_list){ *(void **)mem_list_h,                       \
-                 (void (*)(void *))ucx_dev_owner_release((void *)real) }));                       \
-            pthread_mutex_unlock(&ucx_dev_mu);                                                    \
-        } else                                                                                    \
-            __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST); /* no list: not live */      \
-        return r;                                                                                 \
+        return ucx_dev_create((int8_t (*)(const void *, void *))ucx_dev_real(__builtin_return_address(0), #fn, \
+                                                                             (void *)fn), params, mem_list_h); \
     }
 UCX_DEV_CREATE(ucp_device_local_mem_list_create)
 UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
@@ -3884,10 +3910,9 @@ UCX_DEV_CREATE(ucp_device_remote_mem_list_create)
 /* A counted list goes to the copy that made it, and stops counting only
  * once that release has returned (a "quiesce" meanwhile refuses). One whose
  * copy is unknown is not passed anywhere: it stays counted, and the capture
- * keeps being refused. Any other goes to the caller's copy, as without
- * this library. */
-void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("default")));
-void ucp_device_mem_list_release(void *mem_list_h)
+ * keeps being refused. Any other goes to dflt (the caller's copy), as
+ * without this library. */
+static void ucx_dev_release(void (*dflt)(void *), void *mem_list_h)
 {
     void (*owner)(void *) = NULL;
     int counted = 0;
@@ -3902,11 +3927,69 @@ void ucp_device_mem_list_release(void *mem_list_h)
         logf_("ucp_device_mem_list_release(%p): the UCX copy that made it is unknown: not released", mem_list_h);
         return;
     }
-    if (!counted) owner = (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
-                                                          (void *)ucp_device_mem_list_release);
+    if (!counted) owner = dflt;
     if (owner) owner(mem_list_h);
     if (!counted) return;
     __atomic_sub_fetch(&ucx_dev_live, 1, __ATOMIC_SEQ_CST);
+}
+
+void ucp_device_mem_list_release(void *mem_list_h) __attribute__((visibility("default")));
+void ucp_device_mem_list_release(void *mem_list_h)
+{
+    pthread_mutex_lock(&ucx_dev_mu);
+    int known = 0;
+    for (int i = 0; mem_list_h && !known && i < n_ucx_dev_tab; i++) known = ucx_dev_tab[i].h == mem_list_h;
+    pthread_mutex_unlock(&ucx_dev_mu);
+    /* The caller's copy is looked up only for a list this library does not count. */
+    ucx_dev_release(known ? NULL : (void (*)(void *))ucx_dev_real(__builtin_return_address(0), "ucp_device_mem_list_release",
+                                                                   (void *)ucp_device_mem_list_release), mem_list_h);
+}
+
+/* The device API looked up by a plugin in its own UCX copy (dlsym on a
+ * handle: NIXL's plugin may, and the call then never reaches the exports
+ * above): the calls of one copy, bound to it, so that its lists are
+ * counted and its releases drop them. A copy per slot, up to UCX_DEV_SLOTS. */
+#define UCX_DEV_SLOTS 8
+static struct { void *base; int8_t (*lc)(const void *, void *), (*rc)(const void *, void *); void (*rel)(void *); }
+    ucx_dev_slot[UCX_DEV_SLOTS];
+#define UCX_DEV_SLOT(n)                                                                                         \
+    static int8_t ucx_dev_lc_##n(const void *p, void *h) { return ucx_dev_create(ucx_dev_slot[n].lc, p, h); }    \
+    static int8_t ucx_dev_rc_##n(const void *p, void *h) { return ucx_dev_create(ucx_dev_slot[n].rc, p, h); }    \
+    static void ucx_dev_rel_##n(void *h) { ucx_dev_release(ucx_dev_slot[n].rel, h); }
+UCX_DEV_SLOT(0) UCX_DEV_SLOT(1) UCX_DEV_SLOT(2) UCX_DEV_SLOT(3)
+UCX_DEV_SLOT(4) UCX_DEV_SLOT(5) UCX_DEV_SLOT(6) UCX_DEV_SLOT(7)
+#define UCX_DEV_FNS(n) { (void *)ucx_dev_lc_##n, (void *)ucx_dev_rc_##n, (void *)ucx_dev_rel_##n }
+static void *const ucx_dev_fns[UCX_DEV_SLOTS][3] = { UCX_DEV_FNS(0), UCX_DEV_FNS(1), UCX_DEV_FNS(2), UCX_DEV_FNS(3),
+                                                    UCX_DEV_FNS(4), UCX_DEV_FNS(5), UCX_DEV_FNS(6), UCX_DEV_FNS(7) };
+static int8_t ucx_dev_no_slot(const void *p, void *h) { (void)p; (void)h; return -12; }
+
+/* What dlsym hands out for name (one of the three) found at real. A
+ * create with no slot left fails (UCS_ERR_NO_ELEM) rather than make a list
+ * no "quiesce" sees; a release then goes to the copy as it is. */
+static void *ucx_dev_sym(const char *name, void *real)
+{
+    int k = !strcmp(name, "ucp_device_local_mem_list_create") ? 0 :
+            !strcmp(name, "ucp_device_remote_mem_list_create") ? 1 :
+            !strcmp(name, "ucp_device_mem_list_release") ? 2 : -1;
+    Dl_info di;
+    if (k < 0 || real == (void *)ucp_device_local_mem_list_create || real == (void *)ucp_device_remote_mem_list_create ||
+        real == (void *)ucp_device_mem_list_release)
+        return real;
+    void *base = dladdr(real, &di) ? di.dli_fbase : real;
+    static pthread_mutex_t slot_mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&slot_mu);
+    int n = 0;
+    while (n < UCX_DEV_SLOTS && ucx_dev_slot[n].base && ucx_dev_slot[n].base != base) n++;
+    if (n < UCX_DEV_SLOTS) {
+        ucx_dev_slot[n].base = base;
+        if (k == 0) ucx_dev_slot[n].lc = (int8_t (*)(const void *, void *))real;
+        else if (k == 1) ucx_dev_slot[n].rc = (int8_t (*)(const void *, void *))real;
+        else ucx_dev_slot[n].rel = (void (*)(void *))real;
+    }
+    pthread_mutex_unlock(&slot_mu);
+    if (n < UCX_DEV_SLOTS) return ucx_dev_fns[n][k];
+    logf_("%s: more than %d UCX copies: %s", name, UCX_DEV_SLOTS, k < 2 ? "its lists are refused" : "not counted");
+    return k < 2 ? (void *)ucx_dev_no_slot : real;
 }
 
 int ucs_netlink_route_exists(int if_index, const struct sockaddr *sa_remote, int *netmask_len_p)
@@ -5812,6 +5895,11 @@ void *dlsym(void *handle, const char *name)
     /* NCCL's plugin tables, and the DEVX functions its DOCA layer looks up
      * in libmlx5 (nvsnap_rdma_users.c). Only from a handle: the default
      * scope is the caller's. */
+    /* UCX's GPU-device API from a plugin's own UCX copy (see ucx_dev_sym). */
+    if (handle != RTLD_NEXT && handle != RTLD_DEFAULT && !strncmp(name, "ucp_device_", 11)) {
+        void *real = next(handle, name);
+        return real ? ucx_dev_sym(name, real) : NULL;
+    }
     if (handle != RTLD_NEXT && handle != RTLD_DEFAULT &&
         (!strncmp(name, "nccl", 4) || !strncmp(name, "mlx5dv_devx_obj_", 16))) {
         void *real = next(handle, name);
@@ -5959,10 +6047,14 @@ static __attribute__((noinline)) void *ibv_redirect(const char *file, int mode, 
      * loaded first: a loaded soname is matched before any path is searched,
      * so libnvsnap_ibv gets it; kept for libnvsnap_ibv when it loads,
      * released when it does not, so NCCL's own call then finds what it
-     * would have. */
+     * would have. By the name NCCL asked for (file), never another: an
+     * earlier directory may hold only libibverbs.so.1, and loading that
+     * name would hand NCCL, and every later caller of the soname, another
+     * provider than without this library. */
     const char *real = getenv("NVSNAP_IBV_REAL_LIB");
-    if (!real || !*real) real = "libibverbs.so.1";
-    void *backend = load_as(nccl, real);
+    int named = real && *real;
+    if (!named) real = "libibverbs.so.1";
+    void *backend = load_as(nccl, named ? real : file);
     const char *err = backend ? NULL : dlerror();
     if (!backend) {
         logf_("NCCL's dlopen of %s: %s cannot load the real verbs (%s); NCCL keeps the system's verbs", file, lib,

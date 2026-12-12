@@ -210,7 +210,9 @@ static int count_fds(void)
 }
 
 /* Fill the fd table (a limit just above the highest open number) and
- * return how many were opened into fill[]; unfill closes them. */
+ * return how many were opened into fill[]; unfill closes them. Exits 7
+ * when the table is not full (one more open does not fail with EMFILE):
+ * the caller would test nothing. */
 static int fill_fds(int *fill, int max)
 {
     struct rlimit rl;
@@ -220,6 +222,12 @@ static int fill_fds(int *fill, int max)
     rl.rlim_cur = top + 5;
     if (setrlimit(RLIMIT_NOFILE, &rl)) exit(6);
     for (int f; nf < max && (f = open("/dev/null", O_RDONLY)) >= 0;) fill[nf++] = f;
+    int more = open("/dev/null", O_RDONLY);
+    if (more >= 0 || errno != EMFILE) {
+        fprintf(stderr, "fill_fds: the fd table is not full after %d opens (%s)\n", nf,
+                more >= 0 ? "one more open succeeded" : strerror(errno));
+        exit(7);
+    }
     return nf;
 }
 
@@ -567,7 +575,14 @@ int main(int argc, char **argv)
         struct epoll_event got = { 0 };
         int delivered = write(efd, &one, sizeof(one)) == sizeof(one) && epoll_wait(evpin, &got, 1, 1000) == 1 &&
                         got.data.u64 == 0x5eed;
-        printf("suspend_ok=%d epoll_delivers=%d\n", ok, delivered);
+        /* Both numbers still the app's one epoll (kcmp: the same file). */
+        pid_t me = getpid();
+        char pth[64], lk[512];
+        snprintf(pth, sizeof(pth), "/proc/self/fd/%d", ev);
+        ssize_t ln = readlink(pth, lk, sizeof(lk) - 1);
+        int both = ln > 0 && (lk[ln] = 0, !strcmp(lk, "anon_inode:[eventpoll]")) &&
+                   syscall(SYS_kcmp, me, me, KCMP_FILE, ev, evpin) == 0;
+        printf("suspend_ok=%d epoll_delivers=%d both_epoll=%d\n", ok, delivered, both);
         return 0;
     } else if (!strcmp(c, "bothsock")) {
         /* NCCL's device file and the library's copy of it both closed
@@ -830,7 +845,7 @@ class RdmaFdReuse(unittest.TestCase):
         # anonymous inode shares one): "release" closed both, and the
         # app's epoll lost its eventfd's wakeups (invariants 8, 9).
         out = self.probe("epolltwin")
-        self.assertEqual((out["suspend_ok"], out["epoll_delivers"]), ("0", "1"),
+        self.assertEqual((out["suspend_ok"], out["epoll_delivers"], out["both_epoll"]), ("0", "1", "1"),
                          "release closed the app's epoll: %s" % out)
 
     def test_sockets_at_both_numbers_refuse_at_quiesce_not_after_the_fence(self):

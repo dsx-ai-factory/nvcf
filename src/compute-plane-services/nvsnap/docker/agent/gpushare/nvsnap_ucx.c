@@ -1329,8 +1329,11 @@ static const void *ux_rebound_rkey(const void *buf)
     if (!__atomic_load_n(&ux_n_rb, __ATOMIC_RELAXED)) return buf;
     pthread_mutex_lock(&ux_mu);
     const struct ux_blob *b = ux_rebound('R', buf);
+    /* Read under the lock: b is in ux_rb, which a rebind may realloc once
+     * it is free. What cur points at is never freed (see rebind_line). */
+    const void *cur = b ? b->cur : buf;
     pthread_mutex_unlock(&ux_mu);
-    return b ? b->cur : buf;  /* entries are never freed */
+    return cur;
 }
 
 API ucs_status_t ucp_ep_rkey_unpack(ucp_ep_h ep, const void *rkey_buffer, ucp_rkey_h *rkey_p)
@@ -2004,6 +2007,16 @@ static int ux_dup2_keep_flags(int from, int to)
     return fcntl(to, F_SETFD, fl);
 }
 
+/* Forget the app's epoll entries on number tfd (o's): the app closed it,
+ * and what is at tfd now is not the worker's. */
+static void ux_epreg_drop(struct ux_obj *o, int tfd)
+{
+    int k = 0;
+    for (int i = 0; i < o->u.w.n_epr; i++)
+        if (o->u.w.epr[i].tfd != tfd) o->u.w.epr[k++] = o->u.w.epr[i];
+    o->u.w.n_epr = k;
+}
+
 /* Add the entries again on the files now at their numbers. One whose set
  * the app closed meanwhile (EBADF, or a number now not an epoll set:
  * EINVAL) is dropped; one already there (EEXIST: the file did not change)
@@ -2214,6 +2227,23 @@ int nvsnap_ucx_release(char *reply, size_t n)
         pthread_mutex_unlock(&ux_mu);
         return 0;
     }
+    /* Every stand-in eventfd the rebuild needs, made before anything is
+     * destroyed: a worker destroyed without one could not be made again
+     * (its event fd number would be lost), so with too few fds free the
+     * release refuses and nothing changes. */
+    for (int k = 0; k < ux_n_objs; k++) {
+        struct ux_obj *o = ux_objs[k];
+        if (o->kind != K_WORKER || !o->real || o->u.w.efd < 0 || o->u.w.placeholder >= 0) continue;
+        if ((o->u.w.placeholder = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) >= 0) continue;
+        int e = errno;
+        for (int j = 0; j < ux_n_objs; j++)
+            if (ux_objs[j]->kind == K_WORKER && ux_objs[j]->u.w.placeholder >= 0)
+                close(ux_objs[j]->u.w.placeholder), ux_objs[j]->u.w.placeholder = -1;
+        snprintf(reply, n, "err UCX cannot be released: no stand-in eventfd for a worker's event fd (%s): nothing "
+                 "released", strerror(e));
+        pthread_mutex_unlock(&ux_mu);
+        return -1;
+    }
     /* Destroy, children first. */
     ux_quiesced = 0;
     ux_n_own = 0;  /* its RDMA files go with it */
@@ -2239,10 +2269,32 @@ int nvsnap_ucx_release(char *reply, size_t n)
         /* The app's number gets a stand-in eventfd: at once when it is a
          * dup of UCX's (after a rebuild), else when UCX closes it. */
         if (o->u.w.efd >= 0) {
-            o->u.w.placeholder = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-            for (int i = 0; i < o->u.w.n_alias; i++) ux_dup2_keep_flags(o->u.w.placeholder, o->u.w.alias[i]);  /* the app's dups */
-            if (o->u.w.real_efd != o->u.w.efd) ux_dup2_keep_flags(o->u.w.placeholder, o->u.w.efd);
-            else ux_keep_fd = o->u.w.efd, ux_keep_with = o->u.w.placeholder;
+            /* Each number proven again just before its dup2, after every
+             * callback the forced closes ran (and earlier workers'
+             * destroys): the app may have closed a dup there and got the
+             * number back for a file of its own. One not proven the
+             * worker's file is never touched, and forgotten with its
+             * epoll entries. */
+            int na = 0;
+            for (int i = 0; i < o->u.w.n_alias; i++) {
+                int a = o->u.w.alias[i];
+                if (ux_same_file(a, o->u.w.real_efd) == 1 && ux_dup2_keep_flags(o->u.w.placeholder, a) == 0)
+                    o->u.w.alias[na++] = a;
+                else
+                    ux_epreg_drop(o, a), ux_ulog("worker event fd dup %d: not the worker's file any more: left alone", a);
+            }
+            o->u.w.n_alias = na;
+            if (o->u.w.real_efd != o->u.w.efd) {
+                int a = o->u.w.efd;
+                if (ux_same_file(a, o->u.w.real_efd) != 1 || ux_dup2_keep_flags(o->u.w.placeholder, a) < 0) {
+                    ux_epreg_drop(o, a);
+                    ux_ulog("worker event fd %d: not the worker's file any more: left alone", a);
+                    /* A dup of it left stands for it; with none, the app holds no number of it. */
+                    o->u.w.efd = na ? o->u.w.alias[--o->u.w.n_alias] : -1;
+                    if (o->u.w.efd < 0) close(o->u.w.placeholder), o->u.w.placeholder = -1;
+                }
+            } else
+                ux_keep_fd = o->u.w.efd, ux_keep_with = o->u.w.placeholder;
         }
         o->lib->worker_destroy(o->real);
         ux_keep_fd = ux_keep_with = -1;

@@ -390,6 +390,39 @@ func TestRDMAFindingsNamesTheWorkloadsVerbsLib(t *testing.T) {
 	}
 }
 
+// CodeRabbit on #4188: an environment read cut at the limit inside
+// NCCL_IBVERBS_LIB gave the cut value as the library; one whose last whole
+// entry names it still reports it. A very long value is quoted short.
+func TestOwnIBVerbsLibAtTheReadLimit(t *testing.T) {
+	proc := t.TempDir()
+	write := func(pid int, env string) {
+		dir := filepath.Join(proc, fmt.Sprint(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "environ"), []byte(env), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const lib = "/opt/vendor/lib/libibverbs.so.1"
+	pad := "PAD=" + strings.Repeat("x", maxEnvironBytes-len("PAD=")-1-len("NCCL_IBVERBS_LIB=/opt/v")) + "\x00"
+	write(51, pad+"NCCL_IBVERBS_LIB="+lib+"\x00")                                                                  // cut at "/opt/v"
+	write(52, pad[len("NCCL_IBVERBS_LIB="+lib+"\x00"):]+"NCCL_IBVERBS_LIB="+lib+"\x00X="+strings.Repeat("y", 100)) // whole, then cut
+	if got := ownIBVerbsLib(proc, 51); got != "" {
+		t.Errorf("a value cut at the read limit was reported: %q", got)
+	}
+	if got := ownIBVerbsLib(proc, 52); got != lib {
+		t.Errorf("a whole entry before the limit: got %q, want %q", got, lib)
+	}
+	long := "/" + strings.Repeat("d", 4096) + "/libibverbs.so.1"
+	if got := detailLib(long); len(got) > maxDetailLibBytes+32 || !strings.HasSuffix(got, fmt.Sprintf("(%d bytes)", len(long))) {
+		t.Errorf("long library quoted as %d bytes: %.80q", len(got), got)
+	}
+	if got := detailLib(lib); got != lib {
+		t.Errorf("short library quoted as %q", got)
+	}
+}
+
 // The host checks of a container block its capture when one of its
 // processes holds an RDMA device, and only then; the other checks still
 // report.

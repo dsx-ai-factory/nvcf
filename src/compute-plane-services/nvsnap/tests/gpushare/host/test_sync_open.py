@@ -478,7 +478,7 @@ class SyncOpen(unittest.TestCase):
         r = self.tool_run("resume", str(self.pid), timeout=120)
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, out)
-        self.assertIn("holder reported failure; pids stay frozen + CHECKPOINTED: the restore failed for good (a "
+        self.assertIn("holder reported failure; pids stay frozen: the restore failed for good (a "
                       "process must be replaced, above): replace the workload, do not re-run resume", out)
         self.assertNotIn("(retry)", out)
         # And by itself, after the holder hands the process over stopped.
