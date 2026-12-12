@@ -68,7 +68,7 @@ type podHolds struct {
 func holdKey(session, ns, pod string) string { return freezeKey(session, ns, pod) }
 
 // cgroupRoot is the host's cgroup v2 hierarchy as the agent sees it.
-func cgroupRoot() string {
+var cgroupRoot = func() string {
 	if _, err := os.Stat("/host/sys/fs/cgroup/cgroup.controllers"); err == nil {
 		return "/host/sys/fs/cgroup"
 	}

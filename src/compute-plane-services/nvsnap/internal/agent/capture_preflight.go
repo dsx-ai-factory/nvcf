@@ -867,17 +867,40 @@ func containerPIDs(procBase string, initPID int) ([]int, error) {
 	return pids, nil
 }
 
-// cgroupPIDs lists the processes of cgroup dir.
+// cgroupPIDs lists the processes of cgroup dir and of every cgroup below
+// it. CRIU dumps a container's whole process tree, and a workload may move
+// its processes into child cgroups (a delegated layout): checks over
+// dir's own cgroup.procs alone would pass a worker they never read. A
+// child cgroup removed while it is read has no processes; any other read
+// that fails is an error, never a shorter list.
 func cgroupPIDs(dir string) ([]int, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "cgroup.procs"))
+	var pids []int
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path != dir && errors.Is(err, fs.ErrNotExist) {
+				return nil // removed since its parent was read
+			}
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		b, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
+		if err != nil {
+			if path != dir && errors.Is(err, fs.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		for _, f := range strings.Fields(string(b)) {
+			if n, err := strconv.Atoi(f); err == nil {
+				pids = append(pids, n)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	var pids []int
-	for _, f := range strings.Fields(string(b)) {
-		if n, err := strconv.Atoi(f); err == nil {
-			pids = append(pids, n)
-		}
 	}
 	return pids, nil
 }
