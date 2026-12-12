@@ -91,8 +91,9 @@ func New(params TelemetryParams) (*Telemetry, error) {
 
 	meter := meterProvider.Meter(otelScopeName)
 	instruments, err := newInstruments(instrumentsParams{
-		meter: meter,
-		tags:  params.Tags,
+		meter:            meter,
+		tags:             params.Tags,
+		labelSecretPaths: config.BoolVal(params.C.LabelSecretPaths),
 	})
 	if err != nil {
 		return nil, err

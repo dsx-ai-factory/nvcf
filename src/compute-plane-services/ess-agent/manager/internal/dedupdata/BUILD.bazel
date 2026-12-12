@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "dedupdata",
+    srcs = ["dedupdata.go"],
+    importpath = "github.com/hashicorp/consul-template/manager/internal/dedupdata",
+    visibility = ["//src/compute-plane-services/ess-agent/manager:__subpackages__"],
+)
+
+go_test(
+    name = "dedupdata_test",
+    srcs = ["dedupdata_test.go"],
+    embed = [":dedupdata"],
+)
