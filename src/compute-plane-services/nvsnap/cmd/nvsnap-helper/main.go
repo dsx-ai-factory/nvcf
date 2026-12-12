@@ -298,7 +298,10 @@ func seedCmd(args []string) {
 	}
 	_ = os.MkdirAll(*to, 0o777)
 	if *from != "" && *links != "" {
-		if err := makeLinks(*links, *to); err != nil {
+		afterSeedCheck()
+		// The links of the manifest the copy was checked against, not
+		// of one a recapture wrote since.
+		if err := makeLinksFrom(before.manifest, *to); err != nil {
 			fmt.Fprintln(os.Stderr, "nvsnap: seed links:", err)
 		}
 	}
@@ -489,6 +492,15 @@ func makeLinks(manifest, dir string) error {
 	if err != nil {
 		return err
 	}
+	return makeLinksFrom(b, dir)
+}
+
+// afterSeedCheck runs in seedCmd once the copy is checked and in place,
+// before the links are made; tests set it.
+var afterSeedCheck = func() {}
+
+// makeLinksFrom is makeLinks of the manifest b.
+func makeLinksFrom(b []byte, dir string) error {
 	var m struct {
 		Links map[string]string `json:"links"`
 	}
@@ -569,7 +581,10 @@ func copyTreeWith(src, dst string, o copyOpts) error {
 		}
 		switch {
 		case d.IsDir():
-			_ = os.MkdirAll(out, info.Mode().Perm()|0o700)
+			if err := os.MkdirAll(out, info.Mode().Perm()|0o700); err != nil {
+				fail(err, o.strict)
+				return nil
+			}
 			keep(out, info)
 		case info.Mode()&fs.ModeSymlink != 0:
 			t, err := os.Readlink(p)
@@ -578,7 +593,10 @@ func copyTreeWith(src, dst string, o copyOpts) error {
 				return nil
 			}
 			_ = os.Remove(out)
-			_ = os.Symlink(t, out)
+			if err := os.Symlink(t, out); err != nil {
+				fail(err, o.strict)
+				return nil
+			}
 			keep(out, info)
 		case info.Mode().IsRegular():
 			err := copyFile(p, out, info)

@@ -349,3 +349,71 @@ func TestSeedRemovesAStagingDirectoryLeftBehind(t *testing.T) {
 		t.Errorf("the destination holds %v", got)
 	}
 }
+
+// The links made are those of the manifest the copy was checked against:
+// a recapture that writes a new manifest after the check does not change
+// them.
+func TestSeedLinksComeFromTheCheckedManifest(t *testing.T) {
+	defer func(f func()) { afterSeedCheck = f }(afterSeedCheck)
+	tree, manifest, marker := seedCapture(t, map[string]int{"a": 10}, map[string]int{"a": 10})
+	checked := `{"format":"compile-caches","files":[{"path":"a","size":10}],"links":{"old":"a"}}`
+	if err := os.WriteFile(manifest, []byte(checked), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	afterSeedCheck = func() {
+		_ = os.WriteFile(manifest, []byte(`{"format":"compile-caches","files":[],"links":{"new":"b"}}`), 0o644)
+	}
+	dst := t.TempDir()
+	seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest})
+	if target, err := os.Readlink(filepath.Join(dst, "old")); err != nil || target != "a" {
+		t.Errorf("the checked manifest's link is missing: %q, %v", target, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "new")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a link of a newer manifest was made: %v", err)
+	}
+}
+
+// A strict copy that cannot make a directory or a link is refused, even
+// when every listed file is in place.
+func TestSeedRefusesACopyMissingADirectoryOrALink(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into a read-only directory")
+	}
+	for _, kind := range []string{"directory", "link"} {
+		t.Run(kind, func(t *testing.T) {
+			defer func(f func(string)) { afterCopyEntry = f }(afterCopyEntry)
+			tree, manifest, marker := seedCapture(t, nil, nil)
+			if err := os.WriteFile(manifest, []byte(`{"format":"compile-caches","files":[],"links":{"ml":"t"}}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(tree, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "directory" {
+				err := os.Mkdir(filepath.Join(tree, "e"), 0o755)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Symlink("elsewhere", filepath.Join(tree, "l")); err != nil {
+				t.Fatal(err)
+			}
+			dst := t.TempDir()
+			// Once the root is copied, the staging directory takes no
+			// new entry.
+			afterCopyEntry = func(rel string) {
+				if rel != "." {
+					return
+				}
+				stages, _ := filepath.Glob(filepath.Join(dst, seedStagingPrefix+"*"))
+				for _, s := range stages {
+					_ = os.Chmod(s, 0o555)
+					t.Cleanup(func() { _ = os.Chmod(s, 0o755) })
+				}
+			}
+			seedCmd([]string{"--from", tree, "--to", dst, "--label", "t", "--marker", marker, "--deadline", "1", "--links", manifest})
+			if _, err := os.Lstat(filepath.Join(dst, "ml")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a copy missing a %s was accepted (its links were made): %v", kind, err)
+			}
+		})
+	}
+}
