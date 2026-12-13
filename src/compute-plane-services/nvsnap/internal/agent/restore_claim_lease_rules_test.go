@@ -1024,3 +1024,28 @@ func calledFrom(fn string) bool {
 		}
 	}
 }
+
+// Retiring an attempt record forgets only its own leases' sightings: an
+// expired lease on a group record of the same key stays expired.
+func TestRetireAttemptRecords_KeepsTheGroupRecordsSightings(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: attemptRecordName("k1"), Namespace: "nvsnap-system",
+		Labels: map[string]string{attemptRecordLabel: "true"}}, Data: map[string]string{leaseKey("t-attempt"): "v1"}}
+	if _, err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * claimLeaseTTL)
+	f.c.leaseSeen.Store("k1\x00"+leaseKey("t-attempt"), leaseSighting{v: "v1", at: old})
+	f.c.leaseSeen.Store("k1\x00"+leaseKey("t-group"), leaseSighting{v: "g1", at: old})
+	f.c.retireAttemptRecords(ctx)
+	if _, err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, attemptRecordName("k1"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("the attempt record with only an expired lease was kept: %v", err)
+	}
+	if _, kept := f.c.leaseSeen.Load("k1\x00" + leaseKey("t-attempt")); kept {
+		t.Error("the retired record's sighting was kept")
+	}
+	if f.c.leaseLive("k1", leaseKey("t-group"), "g1") {
+		t.Error("an expired lease on the group record of the same key is live again after the attempt record was retired")
+	}
+}

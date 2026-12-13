@@ -472,7 +472,13 @@ func (c *criuAutoRestorer) retireAttemptRecords(ctx context.Context) {
 		}
 		rv := cm.ResourceVersion
 		if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}}); err == nil {
-			c.forgetLeases(key)
+			// Only this record's leases: a group record of the same key
+			// may still be there, with expired leases to keep judging.
+			for k := range cm.Data {
+				if strings.HasPrefix(k, claimLeasePrefix) {
+					c.leaseSeen.Delete(key + "\x00" + k)
+				}
+			}
 		}
 	}
 }
