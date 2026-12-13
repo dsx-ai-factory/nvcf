@@ -745,6 +745,7 @@ func (a *Agent) sweepRailsPods(ctx context.Context) {
 	// Their fetches went with them; their job files are stale.
 	if a.config.CheckpointDir != "" {
 		_ = os.RemoveAll(filepath.Join(a.config.CheckpointDir, railsJobsDir))
+		_ = os.RemoveAll(filepath.Join(a.config.CheckpointDir, legacyRailsJobsDir))
 	}
 }
 

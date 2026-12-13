@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -32,6 +34,8 @@ fetch)
   shift
   printf '%s\n' "$@" > "$FAKE_ARGS"
   case "$*" in *hang*) exec sleep 600 ;; esac
+  case "$*" in *fail*) echo "stderr RAILSCANARY9" >&2; echo "stdout RAILSCANARY9"
+    echo '{"ok":false,"exit_code":4,"error":"RAILSCANARY9 busy","error_kind":"unavailable"}'; exit 4 ;; esac
   echo "progress line"
   echo '{"ok":true,"exit_code":0,"files":2,"bytes":2048,"seconds":0.1,"version":"fake"}'
   ;;
@@ -186,4 +190,84 @@ func TestStopRailsJob(t *testing.T) {
 	if _, err := os.Stat(j.path(".cancel")); err == nil {
 		t.Error("the ended fetch's files were kept")
 	}
+}
+
+// A fetch's output never sits where the node's rails serve can reach it:
+// the jobs directory is under nvstor-peer's reserved prefix, which its
+// export never lists or serves (nvstor-peer export.rs, RESERVED_PREFIX),
+// and the agent takes a job's stdout and stderr out of it as it reads
+// them, keeping a failed one's in the tool log.
+func TestRailsJob_OutputLeavesTheServedRoot(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no shell")
+	}
+	if !strings.HasPrefix(railsJobsDir, ".nvstor-peer-") || strings.Contains(railsJobsDir, "/") {
+		t.Errorf("jobs directory %q is not under nvstor-peer's reserved prefix: the serve exports it", railsJobsDir)
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "nvstor-peer"), []byte(fakeNvstorPeer), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ckpt := filepath.Join(dir, "ckpt")
+	logs := t.TempDir()
+	t.Cleanup(toollog.Configure(logs, "n0"))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", railsPodScript(filepath.Join(ckpt, railsJobsDir)), "nvstor-peer", "serve", "--root", ckpt)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"))
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); _ = cmd.Wait() }()
+	kc := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rails", Namespace: "nvsnap-system"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}})
+	a := &Agent{log: logrus.New(), kubeClient: kc}
+	a.config.CheckpointDir = ckpt
+	a.config.Rails.Namespace = "nvsnap-system"
+	defer func(d time.Duration) { railsJobPoll = d }(railsJobPoll)
+	railsJobPoll = 20 * time.Millisecond
+	for _, src := range []string{"ok", "fail"} {
+		j, err := a.submitRailsJob("ck-"+src, []string{"fetch", "--source", src, "--json"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, werr := a.waitRailsJob(t.Context(), "rails", j, 20*time.Second)
+		if (werr != nil) != (src == "fail") {
+			t.Fatalf("%s: %v", src, werr)
+		}
+		for _, ext := range []string{".out", ".log"} {
+			if _, err := os.Stat(j.path(ext)); !os.IsNotExist(err) {
+				t.Errorf("%s: %s left in the jobs directory (%v)", src, ext, err)
+			}
+		}
+		if werr != nil && strings.Contains(werr.Error(), "RAILSCANARY9") {
+			t.Errorf("the error carries the fetch's output: %v", werr)
+		}
+	}
+	if canaryUnder(t, ckpt, "RAILSCANARY9") {
+		t.Error("a file under the served checkpoint directory holds a fetch's output")
+	}
+	if !canaryUnder(t, logs, "stderr RAILSCANARY9") {
+		t.Error("the failed fetch's stderr is not in the tool log")
+	}
+}
+
+// canaryUnder reports whether a regular file under dir holds s.
+func canaryUnder(t *testing.T, dir, s string) bool {
+	t.Helper()
+	found := false
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return nil
+		}
+		if b, rerr := os.ReadFile(p); rerr == nil && strings.Contains(string(b), s) { //nolint:gosec // the test's own temp dir
+			found = true
+		}
+		return nil
+	})
+	return found
 }

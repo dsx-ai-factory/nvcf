@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -119,7 +120,7 @@ func TestRailsServePod(t *testing.T) {
 	if c.VolumeMounts[0].ReadOnly {
 		t.Error("the rails pod mounts the checkpoints read-only; its fetches could not land")
 	}
-	if c.Command[0] != "/bin/sh" || !strings.Contains(c.Command[2], "/data/.rails-jobs") || c.Command[3] != "nvstor-peer" {
+	if c.Command[0] != "/bin/sh" || !strings.Contains(c.Command[2], "/data/"+railsJobsDir) || c.Command[3] != "nvstor-peer" {
 		t.Errorf("command %q, want the jobs loop around nvstor-peer", c.Command)
 	}
 	if c.ReadinessProbe == nil {
@@ -221,7 +222,7 @@ func TestParseFetchOutput(t *testing.T) {
 	_, err = parseFetchOutput(t.Context(), 4, `{"ok":false,"exit_code":4,"error":"all sources busy","error_kind":"unavailable","files":0,"bytes":0}`, "")
 	// The kind is the tool's word, the message its text: only the first
 	// is said, the second goes to the tool log.
-	if err == nil || !strings.Contains(err.Error(), "kind=unavailable") || strings.Contains(err.Error(), "all sources busy") ||
+	if err == nil || !strings.Contains(err.Error(), "kind=RAILS_KIND_UNAVAILABLE") || strings.Contains(err.Error(), "all sources busy") ||
 		!report.HasCode(err, codeRailsFetchFailed) {
 		t.Errorf("exit 4: %v", err)
 	}
@@ -823,5 +824,19 @@ func TestRailsHostNICMode(t *testing.T) {
 func TestRailsKeepFreeDefaultAboveEvictionLine(t *testing.T) {
 	if got := (RailsConfig{}).keepFreePercent(); got < 20 {
 		t.Fatalf("default keep-free %d%%, want at least 20%% (kubelet nodefs eviction at 10%%)", got)
+	}
+}
+
+// nvstor-peer's error_kind is tool output: a known kind becomes its code,
+// any other value the fixed RAILS_KIND_UNRECOGNIZED, and its text reaches
+// neither the error nor its Failure.
+func TestParseFetchOutput_KindIsACode(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	for kind, want := range map[string]string{"unavailable": "kind=RAILS_KIND_UNAVAILABLE", "zqkindcanary": "kind=RAILS_KIND_UNRECOGNIZED"} {
+		_, err := parseFetchOutput(t.Context(), 3, `{"ok":false,"exit_code":3,"error":"x","error_kind":"`+kind+`"}`, "")
+		b, _ := report.FailureOf(err, report.Unknown).MarshalJSON()
+		if !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "zqkindcanary") || strings.Contains(string(b), "zqkindcanary") {
+			t.Errorf("kind %q: error %q, failure %s; want %s and no tool text", kind, err, b, want)
+		}
 	}
 }

@@ -680,9 +680,11 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errRailsUnavailable, err)
 	}
-	var out, stderr bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
+	// The fetch's output is tool output: collected in a Capture, bounded,
+	// and kept in the tool log when the fetch fails.
+	c := toollog.NewCapture(64 << 10)
+	cmd.Stdout = c.Out()
+	cmd.Stderr = c.Err()
 	a.log.WithFields(map[string]interface{}{"checkpoint_id": checkpointID, "pod": pod.Namespace + "/" + pod.Name,
 		"devices": nicNames(nics), "sources": sources}).Info("rails: fetch started in the restoring pod's network namespace")
 	done, err := startPinned(cmd)
@@ -701,11 +703,15 @@ func (a *Agent) fetchInPodNetns(ctx context.Context, pod *corev1.Pod, checkpoint
 	} else if werr != nil {
 		exit = -1
 	}
-	reason := strings.TrimSpace(lastLine(stderr.String()))
+	reason := ""
 	if fctx.Err() != nil {
 		reason = "timed out after " + timeout.String()
 	}
-	return parseFetchOutput(ctx, exit, out.String(), reason)
+	res, perr := parseFetchOutput(ctx, exit, c.Stdout(), reason)
+	if perr != nil {
+		perr = &logFileError{err: perr, ref: toollog.Write(ctx, "nvstor-peer-fetch", c)}
+	}
+	return res, perr
 }
 
 func lastLine(s string) string {
