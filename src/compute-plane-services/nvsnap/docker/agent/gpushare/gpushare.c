@@ -2483,6 +2483,9 @@ static void ufd_id(int ufd, struct ufid *u)
     u->dev = 0, u->ino = 0;  /* unreadable: nothing matches, never closed or sent */
     if (!fstat(ufd, &st)) u->dev = st.st_dev, u->ino = st.st_ino;
     u->slot = keep_fd(ufd, 'u', &u->gen);
+    /* No reference although kcmp works (the copy was closed before the
+     * keeper took it, or the handoff was refused): never trusted. */
+    if (u->slot < 0 && kget() == KS_UP && __atomic_load_n(&kcmp_state, __ATOMIC_SEQ_CST) == 1) u->dev = 0, u->ino = 0;
 }
 
 /* The keeper drops its reference u, if that keeper is still there.
