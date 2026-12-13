@@ -528,7 +528,7 @@ func TestCRIUAutoRestore_AnUnmarkedRestoreIsNotObservedRestored(t *testing.T) {
 	var logs strings.Builder
 	lg := logrus.New()
 	lg.SetOutput(&logs)
-	a := &Agent{kubeClient: kc, log: lg, runtime: pidRuntime{pid: procPID(cmd)}}
+	a := &Agent{kubeClient: kc, log: lg, runtime: pidRuntime{pid: procPID(cmd)}, config: Config{CheckpointDir: t.TempDir()}}
 	prev := restoreForRequest
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) { return &RestoreResult{}, nil }
 	t.Cleanup(func() { restoreForRequest = prev })
