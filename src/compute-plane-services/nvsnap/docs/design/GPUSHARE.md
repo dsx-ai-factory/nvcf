@@ -890,12 +890,28 @@ rollback.
   and put its own file there. The keeper then copies that file, and `kcmp`
   compares it with itself: it is kept as the export's, undetected (`kcmp`
   catches only a replacement between the copy and the check). Where
-  `pidfd_getfd` is missing or denied (RuntimeDefault), a short-lived thread
-  whose fd table is its own and holds only that fd
-  (`close_range(CLOSE_RANGE_UNSHARE)`, else `unshare(CLONE_FILES)`, the
-  calls the keeper needs too) makes a socket there and sends the fd to the
-  keeper's listening socket: no socket of the handoff is ever in the app's
-  table. The keeper checks each queued connection's peer (`SO_PEERCRED`)
+  `pidfd_getfd` is missing or denied (RuntimeDefault), a short-lived,
+  detached sender thread with an fd table of its own, a copy of the app's
+  in which nothing is closed (`close_range(CLOSE_RANGE_UNSHARE)` over a
+  range above every number, else `unshare(CLONE_FILES)`, the calls the
+  keeper needs too), makes a socket there and sends the fd to the keeper's
+  listening socket: no socket of the handoff is ever in the app's table.
+  Its asker waits at most 2 s for the send (nothing before it blocks), then
+  for the keeper's answer; the sender then closes its copy of the table
+  with no lock held and no one waiting, as closing a copy of a file can
+  block in its flush (FUSE, NFS). Its request is on the heap, never on the
+  asker's stack, and the handoff cannot be cancelled while it holds the
+  handoff lock or the memory gate (an app thread cancelled there is
+  cancelled after). While 4 senders are still closing, a handoff is
+  refused at once instead of waited for: the export has no reference, the
+  process is not checkpointed from then on (`quiesce` and `void` answer
+  `err keeper handoff refused (...)`), the keeper stays `up`, and later
+  handoffs work again once the senders finish. While any sender is still
+  closing, its table holds copies of the app's files (exports included)
+  that a checkpoint would miss: `quiesce` and `void` answer `err keeper
+  busy (...)` until it is done. Until a sender has closed
+  its copy, a file the app closed meanwhile stays open there (a pipe's
+  reader sees no end of file until then). The keeper checks each queued connection's peer (`SO_PEERCRED`)
   before it reads it, closes other processes' connections unread, and
   takes every queued connection, waiting on none; a backlog full of other
   processes' connections is cleared and the send tried once more. A thread's close sweep

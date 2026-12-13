@@ -1411,12 +1411,14 @@ int main(int argc, char **argv)
                     fv_oom("close1", 1);
                     CUresult c1 = w_ipc_close(0x50000000);
                     fv_oom("close1", 0);
-                    int kept = n_maps;
+                    int kept = n_maps, left1 = 0;
+                    for (size_t o = 0; o < SZ; o += g) left1 += stub_h_at(0x50000000 + o, g) != 0;
                     CUresult c2 = w_ipc_close(0x50000000);
                     int left = 0;
                     for (size_t o = 0; o < SZ; o += g) left += stub_h_at(0x50000000 + o, g) != 0;
-                    snprintf(t, sizeof(t), " close1=%d maps_after_close1=%d close2=%d afrees=%d left_after_closes=%d "
-                             "maps_after_closes=%d", (int)c1, kept, (int)c2, stub_afrees, left, n_maps);
+                    snprintf(t, sizeof(t), " close1=%d maps_after_close1=%d mapped_after_close1=%d close2=%d afrees=%d "
+                             "left_after_closes=%d maps_after_closes=%d", (int)c1, kept, left1, (int)c2, stub_afrees, left,
+                             n_maps);
                     strcat(out, t);
                     dh = 0;
                 }
@@ -2736,6 +2738,20 @@ class FabricVisible(unittest.TestCase):
         out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), STUB_AFREE_FAIL_ONCE="0x50000000",
                             IPC_CLOSE_TWICE="1", IPC_OOM_AT="close1")
         self.assertEqual((out["close1"], out["maps_after_close1"]), ("2", "1"), out)  # CUDA_ERROR_OUT_OF_MEMORY
+        # CodeRabbit (pass 21, N7): and every granule is still mapped right
+        # after it (a close that unmapped one and then failed would leave
+        # the record in place too).
+        self.assertEqual(out["mapped_after_close1"], "4", out)
+
+    def test_out_of_memory_at_the_first_remap_creates_no_dead_allocation(self):
+        # CodeRabbit (pass 21, N2): the first remap on a device created the
+        # dead allocation, then failed for want of its granule map, leaving
+        # a GPU allocation resident. The map is now reserved first: out of
+        # memory, nothing is created and nothing is mapped.
+        out = self.ipc_dead("free", "ipc", STUB_GRAN=str(512 << 10), IPC_OOM_AT="remap")
+        self.assertTrue(out["remap"].startswith("err_remap_stale_CUDA_IPC_mapping"), out)
+        self.assertIn("out_of_memory", out["remap"], out)
+        self.assertEqual((out["dead_created"], out["mapped5"]), ("0", "0"), out)
 
     def test_failed_address_free_of_a_dead_range_is_retried(self):
         # CodeRabbit (#3996, DMGDr): the close dropped the record before the

@@ -97,8 +97,9 @@ CUresult cuPointerGetAttribute(void *v, CUpointer_attribute a, CUdeviceptr p) { 
 CUresult cuMemGetAllocationPropertiesFromHandle(CUmemAllocationProp *p, CUmemGenericAllocationHandle h)
 { (void)h; memset(p, 0, sizeof(*p)); p->type = CU_MEM_ALLOCATION_TYPE_PINNED;
   p->location.type = CU_MEM_LOCATION_TYPE_DEVICE; return 0; }
+int stub_accesses;  /* cuMemSetAccess calls */
 CUresult cuMemSetAccess(CUdeviceptr va, size_t s, const CUmemAccessDesc *d, size_t n)
-{ (void)va; (void)s; (void)d; (void)n; return 0; }
+{ (void)va; (void)s; (void)d; (void)n; __atomic_add_fetch(&stub_accesses, 1, __ATOMIC_SEQ_CST); return 0; }
 
 CUresult cuMulticastCreate(CUmemGenericAllocationHandle *h, const CUmulticastObjectProp *p)
 {
@@ -174,7 +175,20 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle h) { (void)h; INC(stub_releas
 """
 
 PROBE = r"""
+#define _GNU_SOURCE
+#include <pthread.h>
+/* accmap: the condition variable the accessor thread (acc_thread) waits
+ * on, once it does (acc_cv). */
+static __thread int acc_thread;
+static pthread_cond_t *volatile acc_cv;
+static int probe_cond_wait(pthread_cond_t *c, pthread_mutex_t *m)
+{
+    if (acc_thread) __atomic_store_n(&acc_cv, c, __ATOMIC_SEQ_CST);
+    return pthread_cond_wait(c, m);
+}
+#define pthread_cond_wait probe_cond_wait
 #include "gpushare.c"
+#undef pthread_cond_wait
 #include <signal.h>
 
 extern int stub_hold_map, stub_map_go, stub_fail_map, stub_wait_export, stub_hold_bind, stub_hold_unbind;
@@ -182,7 +196,7 @@ extern CUmemGenericAllocationHandle stub_add_h, stub_reuse_h;
 extern void (*stub_after_map)(void);
 extern int stub_unmaps;
 extern int stub_in_map, stub_in_add, stub_in_unbind, stub_in_bind;
-extern int stub_maps, stub_adds, stub_unbinds, stub_binds, stub_exports, stub_releases;
+extern int stub_maps, stub_adds, stub_unbinds, stub_binds, stub_exports, stub_releases, stub_accesses;
 #define LD(x) __atomic_load_n(&(x), __ATOMIC_SEQ_CST)
 #define ST(x, v) __atomic_store_n(&(x), v, __ATOMIC_SEQ_CST)
 #define SZ (2UL << 20)
@@ -272,6 +286,7 @@ static CUresult th_ra = 99;
 static void *accessor(void *a)
 {
     (void)a;
+    acc_thread = 1;
     CUmemAccessDesc d = { { CU_MEM_LOCATION_TYPE_DEVICE, 0 }, CU_MEM_ACCESS_FLAGS_PROT_READWRITE };
     th_ra = w_set_access(VA, SZ, &d, 1);
     return NULL;
@@ -482,13 +497,22 @@ int main(int argc, char **argv)
         ST(stub_hold_map, 1);
         pthread_create(&t, NULL, mapper, NULL);
         until(&stub_in_map, 1);
+        /* The map stays in the driver until the accessor waits for it
+         * (on vop_cv) or reaches the driver first (early: the order is
+         * lost); 5 s at most. */
         pthread_t s;
         pthread_create(&s, NULL, accessor, NULL);
-        usleep(200000);
+        int waited = 0, early = 0;
+        for (int i = 0; i < 5000 && !waited && !early; i++) {
+            waited = __atomic_load_n(&acc_cv, __ATOMIC_SEQ_CST) == &vop_cv;
+            early = LD(stub_accesses) > 0;
+            if (!waited && !early) usleep(1000);
+        }
         ST(stub_hold_map, 0);
         pthread_join(t, NULL);
         pthread_join(s, NULL);
-        printf("map=%d access=%d maps=%d nacc=%d\n", th_r, th_ra, n_maps, n_maps ? (int)maps[0].nacc : -1);
+        printf("waited=%d early=%d map=%d access=%d maps=%d nacc=%d\n", waited, early, th_r, th_ra, n_maps,
+               n_maps ? (int)maps[0].nacc : -1);
         return 0;
     }
     if (!strcmp(c, "imptrim")) {
@@ -811,6 +835,9 @@ class DriverWaitLock(unittest.TestCase):
 
     def test_access_set_during_a_map_reaches_the_mapping(self):
         out = self.probe("accmap")
+        # CodeRabbit (pass 21, N6): the accessor waited for the map, and
+        # did not reach the driver while the map was in it.
+        self.assertEqual((out["waited"], out["early"]), ("1", "0"), "the access did not wait for the map: %s" % out)
         self.assertEqual((out["map"], out["access"], out["maps"]), ("0", "0", "1"), out)
         self.assertEqual(out["nacc"], "1", "the access set while the map was in the driver was lost: %s" % out)
 

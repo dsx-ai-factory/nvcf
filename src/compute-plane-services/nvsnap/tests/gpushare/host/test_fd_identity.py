@@ -112,20 +112,26 @@ static volatile int slow_take, slow_fired, slow_done;
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-static volatile int race_armed, made_armed, race_with = -1, rq_at = -1, rq_go, rq_done;
+/* rq_done: the racer ran (rq_put: its dup2 worked); rq_in_time: it had,
+ * within race_now's wait, i.e. inside the window the hook holds open. */
+static volatile int race_armed, made_armed, race_with = -1, rq_at = -1, rq_go, rq_done, rq_put, rq_in_time;
 static void *racer_main(void *a)
 {
     (void)a;
     for (int i = 0; i < 20000 && !__atomic_load_n(&rq_go, __ATOMIC_SEQ_CST); i++) usleep(500);
-    if (__atomic_load_n(&rq_go, __ATOMIC_SEQ_CST)) dup2(race_with, rq_at);  /* in the app's table */
+    if (__atomic_load_n(&rq_go, __ATOMIC_SEQ_CST) && rq_at >= 0)
+        __atomic_store_n(&rq_put, dup2(race_with, rq_at) == rq_at, __ATOMIC_SEQ_CST);  /* in the app's table */
     __atomic_store_n(&rq_done, 1, __ATOMIC_SEQ_CST);
     return NULL;
 }
-static void race_now(int at)
+static int race_now(int at)
 {
     rq_at = at;
     __atomic_store_n(&rq_go, 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < 2000 && !__atomic_load_n(&rq_done, __ATOMIC_SEQ_CST); i++) usleep(500);
+    int in = __atomic_load_n(&rq_done, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&rq_in_time, in, __ATOMIC_SEQ_CST);
+    return in;
 }
 static int keeper_peer(int fd)
 {
@@ -140,8 +146,16 @@ static ssize_t race_sendmsg(int fd, const struct msghdr *m, int fl)
     if (race_armed && keeper_peer(fd)) { race_armed = 0; race_now(fd); }
     return sendmsg(fd, m, fl);
 }
+/* cancelexp: the handoff's socket is made 300 ms late (sock_slow), so its
+ * asker is waiting for it when it is cancelled; sock_slow_in: it is. */
+static volatile int sock_slow, sock_slow_in;
 static int race_socket(int d, int t, int p)
 {
+    if (sock_slow && d == AF_UNIX && (t & SOCK_NONBLOCK) && (t & 0xf) == SOCK_SEQPACKET &&
+        __atomic_exchange_n(&sock_slow, 0, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&sock_slow_in, 1, __ATOMIC_SEQ_CST);
+        usleep(300000);
+    }
     int s = socket(d, t, p);
     if (made_armed && s >= 0 && d == AF_UNIX && (t & SOCK_NONBLOCK) && (t & 0xf) == SOCK_SEQPACKET) {
         made_armed = 0;
@@ -149,11 +163,47 @@ static int race_socket(int d, int t, int p)
     }
     return s;
 }
+/* Review of #4189 (pass 21, N1): a file whose flush blocks when a copy of
+ * it is closed (FUSE, NFS). slow_fd is that file in the app's table; a
+ * close_range that closes a copy of it waits while slow_hold (3 s at
+ * most). A close_range with CLOSE_RANGE_UNSHARE whose range runs to the
+ * top copies nothing at or above its first number, so it closes no copy
+ * there (the kernel's rule). */
+#include <fcntl.h>
+#include <stdarg.h>
+#include <sys/syscall.h>
+#ifndef CLOSE_RANGE_UNSHARE
+#define CLOSE_RANGE_UNSHARE (1U << 1)
+#endif
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+static volatile int slow_fd = -1, slow_hold, slow_blocked;
+static long probe_syscall(long nr, ...)
+{
+    va_list ap;
+    long a[6];
+    va_start(ap, nr);
+    for (int i = 0; i < 6; i++) a[i] = va_arg(ap, long);
+    va_end(ap);
+    if (nr == SYS_close_range && slow_fd >= 0) {
+        unsigned lo = (unsigned)a[0], hi = (unsigned)a[1], fl = (unsigned)a[2], s = (unsigned)slow_fd;
+        int closes = s >= lo && s <= hi && !((fl & CLOSE_RANGE_UNSHARE) && hi == ~0U);
+        if (closes && fcntl(slow_fd, F_GETFD) >= 0) {
+            __atomic_add_fetch(&slow_blocked, 1, __ATOMIC_SEQ_CST);
+            for (int i = 0; i < 3000 && __atomic_load_n(&slow_hold, __ATOMIC_SEQ_CST); i++) usleep(1000);
+            __atomic_sub_fetch(&slow_blocked, 1, __ATOMIC_SEQ_CST);
+        }
+    }
+    return syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+}
+#define syscall(...) probe_syscall(__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)
 #define sendmsg race_sendmsg
 #define socket race_socket
 #include "gpushare.c"
 #undef sendmsg
 #undef socket
+#undef syscall
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/ptrace.h>
@@ -559,6 +609,19 @@ static void *rc_main(void *x)
     rc_fd = swept ? srv_connect("gs-recycle") : -1;
     __atomic_store_n(&rc_done, 1, __ATOMIC_SEQ_CST);
     return x;
+}
+
+/* cancelexp: an app thread that exports, then waits to be cancelled
+ * (cancel_exported: its export returned). */
+static volatile int cancel_exported;
+static void *cancel_main(void *a)
+{
+    if (a) {  /* cancelrdma: a verbs file handed over (libnvsnap_ibv's call) */
+        int fd = memfd_create("verbs", MFD_CLOEXEC);
+        if (fd >= 0) nvsnap_gpushare_rdma_fd(fd, 1), __atomic_store_n(&cancel_exported, 1, __ATOMIC_SEQ_CST);
+    } else if (exp_fd(8) >= 0) __atomic_store_n(&cancel_exported, 1, __ATOMIC_SEQ_CST);
+    for (;;) pause();
+    return NULL;
 }
 
 int main(int argc, char **argv)
@@ -1389,8 +1452,8 @@ int main(int argc, char **argv)
         close(s);
         int fds = 0, msgs = 0;
         for (char ch; read(rp, &ch, 1) == 1;) fds += ch == 'F', msgs += ch == 'M';
-        printf("fired=%d second_export=%d kept=%d app_number_still_its_socket=%d server=%d_%d kstate=%s\n", fired,
-               b >= 0, kept, still, fds, msgs, ks);
+        printf("fired=%d in_time=%d put=%d second_export=%d kept=%d app_number_still_its_socket=%d server=%d_%d "
+               "kstate=%s\n", fired, fired && rq_in_time, fired && rq_put, b >= 0, kept, still, fds, msgs, ks);
         return 0;
     }
     if (!strncmp(c, "dos", 3)) {
@@ -1409,34 +1472,193 @@ int main(int argc, char **argv)
         }
         if (f) fclose(f);
         if (!name[0]) return 4;
-        int n = atoi(c + 3), sy[2];
-        if (n < 1 || pipe(sy)) return 3;
+        /* life: the child reads it until EOF, when this probe closes it or
+         * dies (a stalled export the test's timeout kills): never left
+         * holding its connections. */
+        int n = atoi(c + 3), sy[2], life[2];
+        if (n < 1 || pipe(sy) || pipe(life)) return 3;
         pid_t ch = fork();
         if (ch < 0) return 3;
         if (!ch) {
+            close(life[1]);
             struct sockaddr_un sa = { .sun_family = AF_UNIX };
             snprintf(sa.sun_path + 1, sizeof(sa.sun_path) - 1, "%s", name);
             socklen_t sl = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + strlen(name));
-            int ok = 0;
+            /* ok: connected; full: refused with EAGAIN (the backlog is full);
+             * other: no socket, or another error */
+            int ok = 0, full = 0, other = 0;
             for (int i = 0; i < n; i++) {
                 int t = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
-                ok += t >= 0 && connect(t, (struct sockaddr *)&sa, sl) == 0;
+                if (t < 0) { other++; continue; }
+                if (connect(t, (struct sockaddr *)&sa, sl) == 0) ok++;
+                else if (errno == EAGAIN) full++, close(t);
+                else other++, close(t);
             }
-            char b = (char)(ok > 99 ? 99 : ok);
-            if (write(sy[1], &b, 1) != 1) _exit(1);
-            pause();
+            char b[3] = { (char)(ok > 99 ? 99 : ok), (char)(full > 99 ? 99 : full), (char)(other > 99 ? 99 : other) };
+            if (write(sy[1], b, 3) != 3) _exit(1);
+            char x;
+            while (read(life[0], &x, 1) > 0) {}
             _exit(0);
         }
-        char b = 0;
-        if (read(sy[0], &b, 1) != 1) return 3;
+        close(life[0]);
+        char b[3] = { 0, 0, 0 };
+        if (read(sy[0], b, 3) != 3) return 3;
+        pthread_mutex_lock(&klmu);
+        int before = n_krefs;
+        pthread_mutex_unlock(&klmu);
         double t0 = secs();
         int e = exp_fd(8), e2 = exp_fd(9);
         double t1 = secs();
+        pthread_mutex_lock(&klmu);
+        int kept = n_krefs - before;
+        pthread_mutex_unlock(&klmu);
         const char *ks = kst();
         char r2x[512] = "";
         request(getpid(), "quiesce", -1, r2x, sizeof(r2x), NULL); sp(r2x);
-        kill(ch, SIGKILL); waitpid(ch, NULL, 0);
-        printf("connected=%d export=%d secs=%.2f kstate=%s quiesce=%s\n", b, e >= 0 && e2 >= 0, t1 - t0, ks, r2x);
+        close(life[1]);
+        waitpid(ch, NULL, 0);
+        printf("connected=%d full=%d other=%d export=%d kept=%d secs=%.2f kstate=%s quiesce=%s\n", b[0], b[1], b[2],
+               e >= 0 && e2 >= 0, kept, t1 - t0, ks, r2x);
+        return 0;
+    }
+    if (!strcmp(c, "slowflush")) {
+        /* Review of #4189 (pass 21, N1): under RuntimeDefault, the app holds
+         * a file whose flush blocks when a copy of it is closed (slow_fd,
+         * held 3 s at most). Six exports, one after the other; then the
+         * flush is let go and one more export. */
+        static const int nrs[] = { SYS_kcmp, SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 2, nrs) || exp_fd(7) < 0 || strcmp(kst(), "up")) return 3;
+        int pp[2];
+        if (pipe(pp) || dup2(pp[0], 900) != 900) return 3;
+        slow_fd = 900;
+        __atomic_store_n(&slow_hold, 1, __ATOMIC_SEQ_CST);
+        double worst = 0;
+        char kept[8] = "";
+        for (int i = 0; i < 6; i++) {
+            pthread_mutex_lock(&klmu);
+            int before = n_krefs;
+            pthread_mutex_unlock(&klmu);
+            double t0 = secs();
+            int e = exp_fd(10 + i);
+            double d = secs() - t0;
+            pthread_mutex_lock(&klmu);
+            kept[i] = e < 0 ? 'x' : (char)('0' + n_krefs - before);
+            pthread_mutex_unlock(&klmu);
+            if (d > worst) worst = d;
+        }
+        int blocked = __atomic_load_n(&slow_blocked, __ATOMIC_SEQ_CST);
+        const char *ks = kst();
+        char q[512] = "";
+        request(getpid(), "quiesce", -1, q, sizeof(q), NULL); sp(q);
+        __atomic_store_n(&slow_hold, 0, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 4000 && __atomic_load_n(&slow_blocked, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        usleep(200000);  /* the senders count themselves out after their close */
+        pthread_mutex_lock(&klmu);
+        int before = n_krefs;
+        pthread_mutex_unlock(&klmu);
+        double t0 = secs();
+        int e = exp_fd(30);
+        double d2 = secs() - t0;
+        pthread_mutex_lock(&klmu);
+        int after = e < 0 ? -1 : n_krefs - before;
+        pthread_mutex_unlock(&klmu);
+        printf("worst=%.2f kept=%s blocked=%d kstate=%s quiesce=%s after=%d after_secs=%.2f kstate2=%s\n", worst, kept,
+               blocked, ks, q, after, d2, kst());
+        return 0;
+    }
+    if (!strcmp(c, "cancelgate")) {
+        /* Review of #4189 (pass 21, N0): an app thread is cancelled while
+         * its export waits at the closed memory gate. After the gate opens:
+         * the export went through, nothing of the gate or the handoff lock
+         * is held, the thread was cancelled after. */
+        static const int nrs[] = { SYS_kcmp, SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 2, nrs) || exp_fd(7) < 0 || strcmp(kst(), "up")) return 3;
+        alarm(20);
+        pthread_mutex_lock(&klmu);
+        int before = n_krefs;
+        pthread_mutex_unlock(&klmu);
+        if (gate_close(&mgate, 1000)) return 3;
+        pthread_t t;
+        if (pthread_create(&t, NULL, cancel_main, NULL)) return 3;
+        int in = 0;
+        for (int i = 0; i < 2000 && !in; i++) {
+            pthread_mutex_lock(&gate_mu);
+            in = mgate.waiting > 0;
+            pthread_mutex_unlock(&gate_mu);
+            if (!in) usleep(1000);
+        }
+        pthread_cancel(t);
+        usleep(200000);
+        gate_open();  /* a thread cancelled in the gate's wait would hold gate_mu: alarm */
+        void *rv = NULL;
+        pthread_join(t, &rv);
+        int kfree = pthread_mutex_trylock(&kmu) == 0;
+        if (kfree) pthread_mutex_unlock(&kmu);
+        pthread_mutex_lock(&gate_mu);
+        int inflight = mgate.inflight, waiting = mgate.waiting;
+        pthread_mutex_unlock(&gate_mu);
+        pthread_mutex_lock(&klmu);
+        int kept = n_krefs - before;
+        pthread_mutex_unlock(&klmu);
+        printf("in=%d cancelled=%d exported=%d kmu_free=%d gate_inflight=%d gate_waiting=%d kept=%d kstate=%s\n", in,
+               rv == PTHREAD_CANCELED, __atomic_load_n(&cancel_exported, __ATOMIC_SEQ_CST), kfree, inflight, waiting,
+               kept, kst());
+        return 0;
+    }
+    if (!strcmp(c, "slowq")) {
+        /* Review of #4189 (pass 21): two senders are left closing their
+         * copies of the table (slow_fd): quiesce is refused while they
+         * are, and answers once they are done. */
+        static const int nrs[] = { SYS_kcmp, SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 2, nrs) || exp_fd(7) < 0 || strcmp(kst(), "up")) return 3;
+        int pp[2];
+        if (pipe(pp) || dup2(pp[0], 900) != 900) return 3;
+        slow_fd = 900;
+        __atomic_store_n(&slow_hold, 1, __ATOMIC_SEQ_CST);
+        int e1 = exp_fd(10), e2 = exp_fd(11);
+        for (int i = 0; i < 2000 && __atomic_load_n(&slow_blocked, __ATOMIC_SEQ_CST) < 2; i++) usleep(1000);
+        int blocked = __atomic_load_n(&slow_blocked, __ATOMIC_SEQ_CST);
+        char q1[512] = "", q2[512] = "";
+        request(getpid(), "quiesce", -1, q1, sizeof(q1), NULL); sp(q1);
+        __atomic_store_n(&slow_hold, 0, __ATOMIC_SEQ_CST);
+        for (int i = 0; i < 4000 && __atomic_load_n(&slow_blocked, __ATOMIC_SEQ_CST); i++) usleep(1000);
+        usleep(200000);  /* the senders count themselves out after their close */
+        request(getpid(), "quiesce", -1, q2, sizeof(q2), NULL); sp(q2);
+        printf("exports=%d blocked=%d quiesce1=%s quiesce2=%s kstate=%s\n", e1 >= 0 && e2 >= 0, blocked, q1, q2, kst());
+        return 0;
+    }
+    if (!strcmp(c, "cancelexp") || !strcmp(c, "cancelrdma")) {
+        /* Review of #4189 (pass 21, N0): an app thread is cancelled while it
+         * waits in a socket handoff (its sender makes the socket 300 ms
+         * late). After: the handoff lock and the memory gate are free, the
+         * export kept, the keeper up. */
+        static const int nrs[] = { SYS_kcmp, SYS_pidfd_getfd };
+        if (deny_errno(EPERM, 2, nrs) || exp_fd(7) < 0 || strcmp(kst(), "up")) return 3;
+        alarm(20);
+        pthread_mutex_lock(&klmu);
+        int before = n_krefs;
+        pthread_mutex_unlock(&klmu);
+        __atomic_store_n(&sock_slow, 1, __ATOMIC_SEQ_CST);
+        pthread_t t;
+        if (pthread_create(&t, NULL, cancel_main, strcmp(c, "cancelrdma") ? NULL : (void *)1)) return 3;
+        for (int i = 0; i < 2000 && !__atomic_load_n(&sock_slow_in, __ATOMIC_SEQ_CST); i++) usleep(500);
+        int in = __atomic_load_n(&sock_slow_in, __ATOMIC_SEQ_CST);
+        usleep(50000);
+        pthread_cancel(t);
+        void *rv = NULL;
+        pthread_join(t, &rv);
+        usleep(500000);  /* a sender still running would write now */
+        int kfree = pthread_mutex_trylock(&kmu) == 0;
+        if (kfree) pthread_mutex_unlock(&kmu);
+        pthread_mutex_lock(&gate_mu);
+        int inflight = mgate.inflight;
+        pthread_mutex_unlock(&gate_mu);
+        pthread_mutex_lock(&klmu);
+        int kept = n_krefs - before;
+        pthread_mutex_unlock(&klmu);
+        printf("in=%d cancelled=%d exported=%d kmu_free=%d gate_inflight=%d kept=%d kstate=%s\n", in,
+               rv == PTHREAD_CANCELED, __atomic_load_n(&cancel_exported, __ATOMIC_SEQ_CST), kfree, inflight, kept,
+               kst());
         return 0;
     }
     if (!strcmp(c, "midhandoff")) {
@@ -1766,7 +1988,9 @@ class FdIdentity(unittest.TestCase):
         # the app's server gets nothing; the export is kept.
         out = self.probe("ckrace")
         self.assertEqual(out["fired"], "1", "the handoff socket was never sent on: %s" % out)
+        self.assertEqual((out["in_time"], out["put"]), ("1", "1"), "the racer missed the window: %s" % out)
         self.assertEqual(out["server"], "0_0", "the export reached the app's socket: %s" % out)
+        self.assertEqual(out["app_number_still_its_socket"], "1", "the library closed the app's number: %s" % out)
         self.assertEqual((out["second_export"], out["kept"], out["kstate"]), ("1", "1", "up"), out)
 
     def test_socket_put_on_a_number_as_it_is_made_gets_nothing_and_stays_open(self):
@@ -1775,6 +1999,7 @@ class FdIdentity(unittest.TestCase):
         # socket and the library does not close its number.
         out = self.probe("ckmade")
         self.assertEqual(out["fired"], "1", "no handoff socket was made: %s" % out)
+        self.assertEqual((out["in_time"], out["put"]), ("1", "1"), "the racer missed the window: %s" % out)
         self.assertEqual(out["server"], "0_0", "the export reached the app's socket: %s" % out)
         self.assertEqual(out["app_number_still_its_socket"], "1", "the library closed the app's number: %s" % out)
         self.assertEqual((out["second_export"], out["kept"], out["kstate"]), ("1", "1", "up"), out)
@@ -1783,13 +2008,65 @@ class FdIdentity(unittest.TestCase):
         # Review of #4189 (pass 20, P2-2): another process holds 1, 2 or 32
         # idle connections to the keeper's address (32: past the backlog).
         # The next exports are kept at once; the keeper stays up.
+        # 1 and 2 all connect; 32 fills the backlog (EAGAIN past it). Both
+        # exports gain a keeper reference.
         for n in (1, 2, 32):
             with self.subTest(n=n):
                 out = self.probe("dos%d" % n)
-                self.assertNotEqual(out["connected"], "0", out)
-                self.assertEqual((out["export"], out["kstate"]), ("1", "up"), out)
+                self.assertEqual(out["other"], "0", "socket or connect failed for another reason: %s" % out)
+                if n < 32:
+                    self.assertEqual(out["connected"], str(n), out)
+                else:
+                    self.assertNotEqual(out["full"], "0", "the backlog never filled: %s" % out)
+                self.assertEqual((out["export"], out["kept"], out["kstate"]), ("1", "2", "up"), out)
                 self.assertLess(float(out["secs"]), 0.5, "the export waited on another process: %s" % out)
                 self.assertTrue(out["quiesce"].startswith("ok"), out)
+
+    def test_handoff_never_waits_on_closing_a_copy_of_the_apps_files(self):
+        # Review of #4189 (pass 21, N1): the socket handoff's sender has a
+        # copy of the app's fd table; closing a copy of a file whose flush
+        # blocks (FUSE, NFS) never holds the export. Four senders may be
+        # left closing; the next handoffs are refused at once (capture
+        # refused, the keeper up); once they finish, handoffs work again.
+        out = self.probe("slowflush")
+        self.assertLess(float(out["worst"]), 0.5, "an export waited on a sender's close: %s" % out)
+        self.assertEqual(out["kept"], "111100", "four kept, then refused: %s" % out)
+        self.assertEqual((out["blocked"], out["kstate"]), ("4", "up"), out)
+        self.assertTrue(out["quiesce"].startswith("err_keeper_handoff_refused"), out)
+        self.assertEqual((out["after"], out["kstate2"]), ("1", "up"), "handoffs did not recover: %s" % out)
+        self.assertLess(float(out["after_secs"]), 0.5, out)
+
+    def test_cancelled_app_thread_at_the_closed_memory_gate_leaves_nothing_held(self):
+        # Review of #4189 (pass 21, N0): cancelled while its export waits
+        # at the closed memory gate, the thread goes through once it opens
+        # and is cancelled after; the gate's lock and counts are whole.
+        out = self.probe("cancelgate")
+        self.assertEqual(out["in"], "1", "the export never waited at the gate: %s" % out)
+        self.assertEqual((out["kmu_free"], out["gate_inflight"], out["gate_waiting"]), ("1", "0", "0"), out)
+        self.assertEqual((out["exported"], out["kept"], out["kstate"], out["cancelled"]), ("1", "1", "up", "1"), out)
+
+    def test_senders_still_closing_hold_off_the_checkpoint_until_done(self):
+        # Review of #4189 (pass 21): a sender still closing its copy of the
+        # app's table holds the app's files in a table a checkpoint would
+        # miss: quiesce is refused (busy) while it is, and answers after.
+        out = self.probe("slowq")
+        self.assertEqual((out["exports"], out["blocked"], out["kstate"]), ("1", "2", "up"), out)
+        self.assertTrue(out["quiesce1"].startswith("err_keeper_busy_(2_handoff_senders"), out)
+        self.assertTrue(out["quiesce2"].startswith("ok"), out)
+
+    def test_cancelled_app_thread_in_a_handoff_leaves_nothing_held(self):
+        # Review of #4189 (pass 21, N0): an app thread cancelled while it
+        # waits for its handoff's sender finishes the handoff first: the
+        # handoff lock and the memory gate are free, the export is kept,
+        # the keeper is up; the thread is cancelled after.
+        # The same for a verbs file libnvsnap_ibv hands over.
+        for case in ("cancelexp", "cancelrdma"):
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertEqual(out["in"], "1", "the sender never reached its socket: %s" % out)
+                self.assertEqual((out["kmu_free"], out["gate_inflight"]), ("1", "0"), "left held: %s" % out)
+                self.assertEqual((out["exported"], out["kept"], out["kstate"]), ("1", "1", "up"), out)
+                self.assertEqual(out["cancelled"], "1", out)
 
     def test_no_pidfd_getfd_keeps_over_the_socket_and_no_own_table_never_starts_a_keeper(self):
         # Without pidfd_getfd (or pidfd_open) the keeper takes each fd over

@@ -43,6 +43,7 @@ SPDX-License-Identifier: Apache-2.0
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <link.h>
 #include <linux/kcmp.h>
 #include <linux/netlink.h>
@@ -1565,9 +1566,10 @@ static __thread int ctl_thread;
  *   keep_fd). The keeper takes its own copy of the app's fd with
  *   pidfd_getfd, by a number the asker holds and has not handed to the app
  *   yet (see keep_take), and answers with its number in its own table (the
- *   slot). Where pidfd_getfd is missing or denied, a short-lived thread
- *   with a table of its own holding only that fd sends it over a socket
- *   made there (keep_sock): no socket is ever in the app's table either.
+ *   slot). Where pidfd_getfd is missing or denied, a short-lived detached
+ *   thread with a copy of the app's table of its own sends it over a
+ *   socket made there (keep_sock): no socket is ever in the app's table
+ *   either.
  * - Any thread compares with kcmp(its tid, the keeper's tid, KCMP_FILE,
  *   fd, slot). Only the keeper closes a reference.
  * - "void" (frozen, after a release) points the app's copies at /dev/null
@@ -1671,15 +1673,11 @@ static int keeper_is_it(void)
     return kt && keep_st && task_start(kt) == keep_st;
 }
 
-/* In the keeper (keep -1): an fd table of its own, empty. In a handoff's
- * sender (keep_sock): one with only keep. */
-static int keep_unshare(int keep)
+/* Close every number in this thread's own table (one it unshared): 0, or
+ * -1. */
+static int own_table_close(void)
 {
-    long u = keep < 0 ? syscall(SYS_close_range, 0U, ~0U, CLOSE_RANGE_UNSHARE)
-             : keep == 0 ? syscall(SYS_close_range, 1U, ~0U, CLOSE_RANGE_UNSHARE)
-             : syscall(SYS_close_range, 0U, (unsigned)keep - 1, CLOSE_RANGE_UNSHARE);
-    if (u == 0 && (keep <= 0 || syscall(SYS_close_range, (unsigned)keep + 1, ~0U, 0U) == 0)) return 0;
-    if (u != 0 && unshare(CLONE_FILES)) return -1;  /* before 5.9: needs CAP_SYS_ADMIN under RuntimeDefault */
+    if (syscall(SYS_close_range, 0U, ~0U, 0U) == 0) return 0;
     for (int closed = 1; closed;) {  /* closing while listing may skip entries: until a pass closes none */
         closed = 0;
         int d = open("/proc/thread-self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1691,12 +1689,32 @@ static int keep_unshare(int keep)
                 struct ld64 *e = (struct ld64 *)(buf + o);
                 o += e->reclen;
                 int fd = atoi(e->name);
-                if (e->name[0] != '.' && fd != d && fd != keep) close(fd), closed = 1;
+                if (e->name[0] != '.' && fd != d) close(fd), closed = 1;
             }
         close(d);
         if (n < 0) return -1;
     }
     return 0;
+}
+
+/* In the keeper: an fd table of its own, empty. close_range(0, ~0,
+ * UNSHARE) copies none of the app's numbers (none below 0), so it closes
+ * no copy of an app's file (whose flush could block: FUSE, NFS). */
+static int keep_unshare(void)
+{
+    if (syscall(SYS_close_range, 0U, ~0U, CLOSE_RANGE_UNSHARE) == 0) return 0;
+    if (unshare(CLONE_FILES)) return -1;  /* before 5.9: needs CAP_SYS_ADMIN under RuntimeDefault */
+    return own_table_close();
+}
+
+/* In a handoff's sender: a copy of the app's table, nothing closed (a
+ * close_range with UNSHARE over a range above every number copies the
+ * numbers below it and closes none). The copy is closed later
+ * (own_table_close), with nothing of the app's waiting on it. */
+static int ksend_unshare(void)
+{
+    if (syscall(SYS_close_range, (unsigned)INT_MAX, ~0U, CLOSE_RANGE_UNSHARE) == 0) return 0;
+    return unshare(CLONE_FILES) ? -1 : 0;
 }
 
 static void kref_close_all(void)
@@ -1963,7 +1981,7 @@ static void *keeper_main(void *arg)
     int pfd = -1, ls = -1, kc = 1, ke = 0;
     struct sockaddr_un sa = { .sun_family = AF_UNIX };
     socklen_t sl = 0;
-    if (keep_unshare(-1)) snprintf(why, sizeof(why), "close_range and unshare(CLONE_FILES) refused: %s", strerror(errno));
+    if (keep_unshare()) snprintf(why, sizeof(why), "close_range and unshare(CLONE_FILES) refused: %s", strerror(errno));
     else {
         /* pidfd_getfd: the narrowest handoff (nothing in the app's table at
          * all). Where it is missing or denied, the socket. */
@@ -2148,94 +2166,211 @@ static int kmu_lock(void)
     return lock_within(&kmu, 2000);
 }
 
-/* The socket handoff's sender: a thread of its own with an fd table of
- * its own holding only fd (keep_unshare), so the socket it makes, connects
- * and sends over is never a number in the app's table, where an app thread
- * could put its own file (closing a number it does not own) and get the
- * export, or have its file closed. The keeper needs the same calls for its
- * own table: there is no keeper, and no handoff, without them. */
-struct ksend { int fd, res; char m[32]; };
+/* The socket handoff's sender: a detached thread with an fd table of its
+ * own, a copy of the app's (ksend_unshare), so the socket it makes,
+ * connects and sends over is never a number in the app's table, where an
+ * app thread could put its own file (closing a number it does not own) and
+ * get the export, or have its file closed. The keeper needs the same calls
+ * for its own table: there is no keeper, and no handoff, without them.
+ * Nothing before its answer blocks (no file is closed, the socket is
+ * non-blocking). After it, it closes its copy of the app's table: a
+ * file's flush may block there (FUSE, NFS), with no lock held and no one
+ * waiting. Its request (struct ksend) is on the heap, shared with its
+ * asker (refs), never on the asker's stack. ksenders counts the senders
+ * not done closing; at KSEND_MAX a handoff is refused instead (none is
+ * waited for), and handoffs work again once they finish. */
+#define KSEND_MAX 4
+static int ksenders;
+struct ksend {
+    int fd, res, done, refs;
+    char m[32];
+    pthread_mutex_t mu;
+    pthread_cond_t cv;  /* CLOCK_MONOTONIC */
+};
+static void ksend_unref(struct ksend *k)
+{
+    if (__atomic_sub_fetch(&k->refs, 1, __ATOMIC_SEQ_CST)) return;
+    pthread_mutex_destroy(&k->mu);
+    pthread_cond_destroy(&k->cv);
+    free(k);
+}
+/* Test hook (the host tests define it before including this file):
+ * nothing in a build of the library. In a sender, after its answer,
+ * before it closes its copy of the app's table. */
+#ifndef GPUSHARE_KSEND_CLOSE_HOOK
+#define GPUSHARE_KSEND_CLOSE_HOOK() do {} while (0)
+#endif
 static void *ksend_main(void *arg)
 {
     struct ksend *k = arg;
-    k->res = -1;
-    if (keep_unshare(k->fd)) return NULL;  /* its table goes with the thread */
-    if (fcntl(k->fd, F_GETFD) < 0) {  /* the app closed fd: nothing to keep */
-        k->res = -4;
-        return NULL;
+    int res = -1, own = ksend_unshare() == 0;
+    if (own && fcntl(k->fd, F_GETFD) < 0) {
+        res = -4;  /* the app closed fd: nothing to keep */
+    } else if (own) {
+        /* non-blocking: a full backlog (connections nobody else should
+         * make) fails the send at once */
+        int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (s >= 0 && connect(s, (struct sockaddr *)&kaddr, kaddr_len) == 0)
+            res = msg_send(s, k->m, k->fd) == 0 ? 0 : -1;
+        else if (s >= 0 && errno == EAGAIN)
+            res = -3;  /* the backlog is full: connections of others, which the keeper closes */
+        if (s >= 0) close(s);  /* what it sent stays queued for the keeper */
     }
-    /* non-blocking: a full backlog (connections nobody else should make)
-     * fails the handoff at once instead of holding kmu */
-    int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (s >= 0 && connect(s, (struct sockaddr *)&kaddr, kaddr_len) == 0)
-        k->res = msg_send(s, k->m, k->fd) == 0 ? 0 : -1;
-    else if (s >= 0 && errno == EAGAIN)
-        k->res = -3;  /* the backlog is full: connections of others, which the keeper closes */
-    if (s >= 0) close(s);  /* what it sent stays queued for the keeper */
+    pthread_mutex_lock(&k->mu);
+    k->res = res, k->done = 1;
+    pthread_cond_signal(&k->cv);
+    pthread_mutex_unlock(&k->mu);
+    ksend_unref(k);
+    GPUSHARE_KSEND_CLOSE_HOOK();
+    if (own) (void)own_table_close();  /* else it is the app's table: nothing of it is closed */
+    __atomic_sub_fetch(&ksenders, 1, __ATOMIC_SEQ_CST);
     return NULL;
+}
+
+/* One sender for fd with message m: its answer within 2 s (the steps
+ * before it do not block), or -5 (refused: KSEND_MAX senders still
+ * closing, no memory or thread for one, or no answer in time; why says
+ * which). */
+static int ksend_run(int fd, const char *m, char *why, size_t wn)
+{
+    if (__atomic_add_fetch(&ksenders, 1, __ATOMIC_SEQ_CST) > KSEND_MAX) {
+        __atomic_sub_fetch(&ksenders, 1, __ATOMIC_SEQ_CST);
+        snprintf(why, wn, "%d earlier handoffs' senders are still closing their copies of the fd table", KSEND_MAX);
+        return -5;
+    }
+    struct ksend *k = calloc(1, sizeof(*k));
+    if (!k) {
+        __atomic_sub_fetch(&ksenders, 1, __ATOMIC_SEQ_CST);
+        snprintf(why, wn, "no memory for a sender");
+        return -5;
+    }
+    k->fd = fd, k->refs = 2;
+    snprintf(k->m, sizeof(k->m), "%s", m);
+    pthread_mutex_init(&k->mu, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&k->cv, &ca);
+    pthread_condattr_destroy(&ca);
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);  /* inherited: no signal meant for the app lands on it */
+    pthread_t t;
+    int c = pthread_create(&t, &at, ksend_main, k);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    pthread_attr_destroy(&at);
+    if (c) {
+        __atomic_sub_fetch(&ksenders, 1, __ATOMIC_SEQ_CST);
+        k->refs = 1;
+        ksend_unref(k);
+        snprintf(why, wn, "no thread for a sender: %s", strerror(c));
+        return -5;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += 2;
+    pthread_mutex_lock(&k->mu);
+    while (!k->done && pthread_cond_timedwait(&k->cv, &k->mu, &ts) != ETIMEDOUT) {}
+    int res = k->done ? k->res : -5;
+    pthread_mutex_unlock(&k->mu);
+    ksend_unref(k);  /* a late sender's send is closed by the keeper (keep_drain) */
+    if (res == -5) snprintf(why, wn, "its sender did not answer within 2 s");
+    return res;
 }
 
 /* The socket handoff (kmu held): fd to the keeper's listening socket, sent
  * by a ksend thread. When other processes' connections fill the keeper's
  * backlog, the request is made anyway (the keeper closes them all, finds
  * nothing of ours) and the send is tried once more. The slot; -1; -2 (no
- * answer in 2 s); or -4: fd is not open (the app closed it: nothing to
- * keep). */
-static int keep_sock(int fd, char kind)
+ * answer in 2 s); -4: fd is not open (the app closed it: nothing to keep);
+ * or -5: refused (why; see ksend_run). */
+static int keep_sock(int fd, char kind, char *why, size_t wn)
 {
     if (!kaddr_len) return -1;
     for (int tries = 0;; tries++) {
         /* the seq kreq gives this request: only kreq under kmu (held) sets it */
         unsigned seq = __atomic_load_n(&kqs[KQ_H].seq, __ATOMIC_SEQ_CST) + 1;
-        struct ksend k = { .fd = fd, .res = -1 };
-        snprintf(k.m, sizeof(k.m), "k %u", seq);
-        sigset_t all, old;
-        sigfillset(&all);
-        pthread_sigmask(SIG_SETMASK, &all, &old);  /* inherited: no signal meant for the app lands on it */
-        pthread_t t;
-        int c = pthread_create(&t, NULL, ksend_main, &k);
-        pthread_sigmask(SIG_SETMASK, &old, NULL);
-        if (c) return -1;
-        pthread_join(t, NULL);  /* bounded: every call it makes is non-blocking */
-        if (k.res == 0) return kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000);
-        if (k.res != -3 || tries) return k.res == -3 ? -1 : k.res;
+        char m[32];
+        snprintf(m, sizeof(m), "k %u", seq);
+        int res = ksend_run(fd, m, why, wn);
+        if (res == 0) return kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000);
+        if (res != -3 || tries) return res == -3 ? -1 : res;
         if (kreq(KQ_H, KQ_KEEP_S, fd, kind, 2000) == -2) return -2;  /* clears the backlog */
     }
 }
 
+/* A handoff refused (keep_sock -5): its export has no reference the keeper
+ * holds, so the app's copies of it cannot be told, and this process is
+ * not checkpointed from then on (keeper_health refuses "quiesce" and
+ * "void"). The keeper stays up and later handoffs go on. */
+static int khand_refused;
+static char khand_why[160];
+static pthread_mutex_t khand_mu = PTHREAD_MUTEX_INITIALIZER;
+static void mark_handoff_refused(const char *why)
+{
+    pthread_mutex_lock(&khand_mu);
+    int first = !khand_refused;
+    if (first) snprintf(khand_why, sizeof(khand_why), "%s", why);
+    __atomic_store_n(&khand_refused, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&khand_mu);
+    logf_("fd identity: a handoff was refused (%s): the export has no reference, this process cannot be "
+          "checkpointed; the keeper stays up", why);
+}
+
 /* Hand fd to the keeper: its slot there (gen: the keeper's), or -1 (no
- * reference: KS_BROKEN after, and nothing is kept in the app's table
- * instead; except for an fd the app has closed, which has nothing to
- * keep). Waits at most 2 s for the keeper with pidfd_getfd, 4 s with the
- * socket (2 s for kqmu, 2 s for the answer): about 6 s in the worst case,
- * a socket handoff after a pidfd_getfd that failed; after kmu, which the
- * control thread waits at most 2 s for. */
+ * reference: KS_BROKEN after, or a refused handoff marked
+ * (mark_handoff_refused); nothing is kept in the app's table instead;
+ * except for an fd the app has closed, which has nothing to keep). Each
+ * request to the keeper waits at most 2 s, kqmu included (kreq), and each
+ * sender's answer 2 s: 12 s in the worst case, a pidfd_getfd that failed
+ * then a socket handoff that met a full backlog and sent again; after kmu,
+ * which the control thread waits at most 2 s for. Not cancellable while
+ * it holds kmu (an app thread cancelled meanwhile is cancelled after). */
 static int keep_fd(int fd, char kind, unsigned *gen)
 {
-    int slot = -1;
+    int slot = -1, cs;
     *gen = 0;
-    if (fd < 0 || kmu_lock()) return -1;
+    if (fd < 0) return -1;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    if (kmu_lock()) {
+        pthread_setcancelstate(cs, NULL);
+        return -1;
+    }
+    char why[160] = "";
     if (keeper_start(fd) == KS_UP) {
         slot = kmode_p ? kreq(KQ_H, KQ_KEEP, fd, kind, 2000) : KR_SOCKET;
-        if (slot == KR_SOCKET) slot = keep_sock(fd, kind);
+        if (slot == KR_SOCKET) slot = keep_sock(fd, kind, why, sizeof(why));
         *gen = __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST);
-        if (slot < 0 && slot != -4)
+        if (slot == -5) mark_handoff_refused(why);
+        else if (slot < 0 && slot != -4)
             kset(KS_BROKEN, slot == -2 ? "the keeper did not take a reference within 2 s"
                                        : "the keeper could not take a reference");
         if (slot < 0) slot = -1;
     }
     pthread_mutex_unlock(&kmu);
+    pthread_setcancelstate(cs, NULL);
     return slot;
 }
 
-/* The keeper closes slot (of keeper gen), if that keeper is still there. */
+/* The keeper closes slot (of keeper gen), if that keeper is still there.
+ * Not cancellable while it holds kmu, as keep_fd. */
 static void keep_drop(int slot, unsigned gen)
 {
-    if (slot < 0 || kmu_lock()) return;
+    int cs;
+    if (slot < 0) return;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
+    if (kmu_lock()) {
+        pthread_setcancelstate(cs, NULL);
+        return;
+    }
     if (__atomic_load_n(&keep_tid, __ATOMIC_SEQ_CST) && gen == __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST) &&
         kreq(KQ_H, KQ_DROP, slot, 0, 2000) == -2)
         kset(KS_BROKEN, "the keeper did not drop a reference within 2 s");
     pthread_mutex_unlock(&kmu);
+    pthread_setcancelstate(cs, NULL);
 }
 
 /* Is fd (in this process's table) the file at slot (keeper gen)? 1 yes,
@@ -2298,6 +2433,21 @@ static int exp_same(int i, int fd)
  * after). */
 static int keeper_health(char *why, size_t n)
 {
+    if (__atomic_load_n(&khand_refused, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&khand_mu);
+        snprintf(why, n, "handoff refused (%.70s)", khand_why);
+        pthread_mutex_unlock(&khand_mu);
+        return -1;
+    }
+    /* A sender still closing its copy of the app's table holds the app's
+     * files there, exports included, in a table of its own that a
+     * checkpoint would miss: refused until it is done (none is waited
+     * for). */
+    int ns = __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST);
+    if (ns > 0) {
+        snprintf(why, n, "busy (%d handoff senders still closing their copies of the fd table)", ns);
+        return -1;
+    }
     int k = kget();
     if (k == KS_BROKEN) { snprintf(why, n, "broken (see the log)"); return -1; }
     if (k != KS_UP) return 0;
@@ -2323,6 +2473,8 @@ static void keep_atfork_child(void)
     kq_init();
     memset(kqs, 0, sizeof(kqs));
     kaddr_len = 0, kmode_p = 0;
+    ksenders = 0;  /* the parent's senders are not threads here */
+    pthread_mutex_init(&khand_mu, NULL);
     pthread_mutex_init(&kdmu, NULL);
     kdrops = NULL, n_kdrops = cap_kdrops = 0;
     kstate = KS_NONE;
@@ -2692,21 +2844,22 @@ static CUresult dead_map(struct map *m, char *reply, size_t n)
                  (unsigned long long)m->va, m->size, g);
         return CUDA_ERROR_INVALID_VALUE;
     }
-    what = "create the dead allocation";
-    if (!dead_h[dev]) {
-        if ((r = CU(cuMemCreate, &dead_h[dev], g, &p, 0)) != CUDA_SUCCESS) {
-            dead_h[dev] = 0;
-            goto fail;
-        }
-        rtn_new(dead_h[dev]);  /* a new handle, as at w_import */
-    }
-    /* The granule map a failure below needs, reserved before any granule
-     * is mapped: out of memory, nothing is mapped (never abort()). */
+    /* The granule map a failure below needs, reserved before anything is
+     * created or mapped: out of memory, nothing changes (never abort()). */
     unsigned char *gone = malloc(m->size / g);
     if (!gone) {
         r = CUDA_ERROR_OUT_OF_MEMORY;
         what = "out of memory for its granule map";
         goto fail;
+    }
+    what = "create the dead allocation";
+    if (!dead_h[dev]) {
+        if ((r = CU(cuMemCreate, &dead_h[dev], g, &p, 0)) != CUDA_SUCCESS) {
+            dead_h[dev] = 0;
+            free(gone);
+            goto fail;
+        }
+        rtn_new(dead_h[dev]);  /* a new handle, as at w_import */
     }
     int stuck = 0;  /* granule o was mapped, its access failed, and it did not unmap */
     while (r == CUDA_SUCCESS && o < m->size) {
@@ -5852,9 +6005,14 @@ static CUresult mem_export(void *sh, CUmemGenericAllocationHandle h, CUmemAlloca
 static CUresult w_export(void *sh, CUmemGenericAllocationHandle h, CUmemAllocationHandleType type,
                          unsigned long long flags)
 {
+    /* Not cancellable in the gate: an app thread cancelled there would
+     * leave it entered (and kmu held, keep_fd); it is cancelled after. */
+    int cs;
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cs);
     gate_enter(&mgate);
     CUresult r = mem_export(sh, h, type, flags);
     gate_exit(&mgate);
+    pthread_setcancelstate(cs, NULL);
     return r;
 }
 
