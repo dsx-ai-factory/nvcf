@@ -188,3 +188,21 @@ func TestKeepFailed_Bounds(t *testing.T) {
 		t.Errorf("a kept file holds %d bytes", largest)
 	}
 }
+
+// A tool log directory that does not exist yet is made, 0700: 7c43fb2bd
+// made only the directories below it, so a missing root kept no log.
+func TestToolLog_MakesAMissingRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "a", "tool-logs")
+	t.Cleanup(Configure(root, "n0"))
+	ref := WriteBytes(t.Context(), "step", []byte("out"))
+	if ref.IsZero() {
+		t.Fatal("no log kept under a missing root")
+	}
+	fi, err := os.Stat(root)
+	if err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("root %v, %v: want a 0700 directory", fi, err)
+	}
+	if b, err := os.ReadFile(Path(ref)); err != nil || string(b) != "out" {
+		t.Fatalf("log %q, %v", b, err)
+	}
+}

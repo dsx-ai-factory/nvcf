@@ -94,8 +94,13 @@ func KeepFailed(run, src string, match func(name string) bool) (kept []string) {
 	return kept
 }
 
-// privateDir makes root/parts..., each directory below root 0700.
+// privateDir makes root/parts..., each directory below root 0700, and
+// root too (0700) when it does not exist yet; an existing root keeps its
+// mode (the operator's mount).
 func privateDir(root string, parts ...string) (string, error) {
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
 	dir := root
 	for _, p := range parts {
 		dir = filepath.Join(dir, p)
