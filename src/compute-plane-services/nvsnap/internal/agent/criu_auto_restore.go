@@ -415,8 +415,6 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		}
 	}
 	if err == nil {
-		log.WithField("duration", time.Since(t0).Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
-		c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, time.Since(t0), log)
 		c.recordLoneRestore(ctx, ns, pod, id, container, log)
 		// The group record before the mark, which ends every retry: an
 		// agent that stops between them retries and names the pod there.
@@ -430,9 +428,14 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		})
 		if merr := a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, finished, log); merr != nil {
 			// Restored, and never Ready unmarked: disposed of as a
-			// restore that failed, so its replacement restores again.
+			// restore that did not run, so its replacement restores again.
+			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreNotRun, merr, 0, log)
 			a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+			return
 		}
+		// Observed restored only once marked: an unmarked pod is disposed of.
+		log.WithField("duration", took.Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
+		c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, took, log)
 		return
 	}
 	if ctx.Err() != nil {
@@ -459,7 +462,6 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// duration is not known: none is observed.
 		rec, recorded := c.restoredRecordOf(uid)
 		if !recorded {
-			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, 0, log)
 			if rerr := c.recordRestore(uid, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}); rerr != nil {
 				log.WithError(rerr).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
 			}
@@ -478,7 +480,16 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			at = rec.At
 		}
 		if merr := a.markRestored(context.WithoutCancel(ctx), ns, pod, uid, at, log); merr != nil {
+			if !recorded {
+				c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreNotRun, merr, 0, log)
+			}
 			a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+			return
+		}
+		if !recorded {
+			// Observed once, by the agent that first records the restore,
+			// and only once marked.
+			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, 0, log)
 		}
 		return
 	}

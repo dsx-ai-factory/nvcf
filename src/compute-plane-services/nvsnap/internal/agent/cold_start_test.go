@@ -510,3 +510,35 @@ func TestConsiderRestored_DisposesAFailedRestoreWithoutTheProbe(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// A lone restore whose pod cannot be marked restored is disposed of, and
+// is observed as one that did not run, never as restored.
+func TestCRIUAutoRestore_AnUnmarkedRestoreIsNotObservedRestored(t *testing.T) {
+	defer func(r struct{ first, most, total time.Duration }) { markRestoredRetry = r }(markRestoredRetry)
+	markRestoredRetry = struct{ first, most, total time.Duration }{time.Millisecond, time.Millisecond, 50 * time.Millisecond}
+	cmd, _ := startPlaceholder(t, "/bin/sh", "-c", "exec sleep 30")
+	pod := placeholderPod(ownedBy("ReplicaSet", true))
+	kc := fake.NewSimpleClientset(pod)
+	kc.PrependReactor("patch", "pods", func(act k8stesting.Action) (bool, kruntime.Object, error) {
+		if strings.Contains(string(act.(k8stesting.PatchAction).GetPatch()), webhook.CRIURestoredAnnotation) {
+			return true, nil, errors.New("apiserver unavailable")
+		}
+		return false, nil, nil
+	})
+	var logs strings.Builder
+	lg := logrus.New()
+	lg.SetOutput(&logs)
+	a := &Agent{kubeClient: kc, log: lg, runtime: pidRuntime{pid: procPID(cmd)}}
+	prev := restoreForRequest
+	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) { return &RestoreResult{}, nil }
+	t.Cleanup(func() { restoreForRequest = prev })
+
+	a.criuRestorer().restore(context.Background(), pod.Namespace, pod.Name, pod.UID, "abc__20261008-101010", "inference", "", false)
+
+	if strings.Contains(logs.String(), "outcome=restored") {
+		t.Errorf("observed restored although the pod was never marked:\n%s", logs.String())
+	}
+	if !strings.Contains(logs.String(), "outcome=not-run") {
+		t.Errorf("the unmarked restore was not observed as not run:\n%s", logs.String())
+	}
+}
