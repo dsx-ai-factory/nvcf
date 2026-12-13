@@ -94,6 +94,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Mark replaces what String removes.
@@ -809,7 +810,25 @@ func values(s string, re *regexp.Regexp, keep func(v string) bool) string {
 // and what either replaces is replaced (unionOf): a decoded escape can
 // end a value early ("&" ends an unquoted one), so decoding only adds to
 // what is replaced, never takes from it.
-func String(s string) string { return stringWith(s, true) }
+func String(s string) string {
+	if identity.Load() {
+		return s
+	}
+	return stringWith(s, true)
+}
+
+// identity, when set, makes String return its input: tests that prove
+// a sink is kept clean without the redactor (SetIdentityForTesting).
+var identity atomic.Bool
+
+// SetIdentityForTesting turns the redactor off (String returns its input,
+// so the logrus hook, Writer and the span exporter pass text as it is)
+// until the returned func is called. Only for tests that prove what keeps
+// a sink clean is not the redactor.
+func SetIdentityForTesting() (restore func()) {
+	prev := identity.Swap(true)
+	return func() { identity.Store(prev) }
+}
 
 // stringWith is String; without decode, it reads no text decoded (its
 // tests compare the two).
