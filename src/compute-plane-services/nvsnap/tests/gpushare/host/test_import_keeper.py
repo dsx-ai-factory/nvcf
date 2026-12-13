@@ -751,7 +751,14 @@ int main(int argc, char **argv)
          * Then: the keeper's state; "void 0" and "quiesce" while the
          * object lives; and both again once it is released and the app
          * has freed its fds. */
+        /* "mapped": the export is of an allocation mapped first, so it has
+         * an id (its record outlives the allocation; the refusal must
+         * not). */
         int imp = argc > 3 && !strcmp(argv[3], "import"), burst = !strcmp(c, "burst");
+        int mapped = argc > 3 && !strcmp(argv[3], "mapped");
+        const CUdeviceptr va0 = 0x7f0000000000ULL;
+        extern int stub_map_ok;  /* the stub driver maps only when told to */
+        if (mapped) stub_map_ok = 1;
         limit96();
         start_ctl();
         CUmemAllocationProp pr = { .type = CU_MEM_ALLOCATION_TYPE_PINNED,
@@ -779,6 +786,7 @@ int main(int argc, char **argv)
                 ri = w_import(&hs[i], (void *)(uintptr_t)xs[i], CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR);
             } else {
                 if (w_mem_create(&hs[i], 2 << 20, &pr, 0)) return 3;
+                if (mapped && w_map(va0 + i * (4UL << 20), 2 << 20, 0, hs[i], 0)) return 3;
                 ri = w_export(&fds[i], hs[i], CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0);
             }
             if (ri) r = ri;
@@ -795,8 +803,13 @@ int main(int argc, char **argv)
         ctl("void 0", v1, sizeof(v1));
         ctl("hold", r3, sizeof(r3)), ctl("quiesce", q1, sizeof(q1)), ctl("resume", r3, sizeof(r3));
         /* the app is done with them, and frees its fds */
+        int ids = 0;
+        pthread_mutex_lock(&mu);
+        for (int i = 0; i < n_exps; i++) ids += exps[i].id != 0 && exps[i].slot < 0;
+        pthread_mutex_unlock(&mu);
         for (int i = 0; i < nobj; i++) {
             if (fds[i] >= 0) close(fds[i]);
+            if (mapped) w_unmap(va0 + i * (4UL << 20), 2 << 20);
             if (hs[i]) w_release(hs[i]);
             if (xs[i] >= 0) close(xs[i]);
         }
@@ -804,6 +817,7 @@ int main(int argc, char **argv)
         ctl("void 0", v2, sizeof(v2));
         ctl("hold", r3, sizeof(r3)), ctl("quiesce", q2, sizeof(q2)), ctl("resume", r3, sizeof(r3));
         sp(v1), sp(q1), sp(v2), sp(q2);
+        printf("unkept_with_id=%d ", ids);
         printf("call=%d kept=%d kstate=%s kstate_after=%s refused_all=%d void1=%.150s quiesce1=%.150s void2=%.60s "
                "quiesce2=%.60s\n", r, kept, ks, kstate_name[kget()], __atomic_load_n(&khand_refused, __ATOMIC_SEQ_CST),
                v1, q1, v2, q2);
@@ -1165,6 +1179,15 @@ class ImportKeeper(unittest.TestCase):
             for what in ("import", "export"):
                 with self.subTest(env=env, what=what):
                     self.check_unkept("fulltable", env, what, "Too_many_open_files")
+        # an export of a mapped allocation: its record has an id, and
+        # stays after the release; the refusal goes with the allocation
+        for env in ("nogetfd", "rtd"):
+            with self.subTest(env=env, what="mapped"):
+                out = self.probe("fulltable", env, "mapped")
+                self.assertEqual(out["unkept_with_id"], "1", out)
+                self.assertTrue(out["quiesce1"].startswith("err_unkept_export_(id_"), out)
+                self.assertEqual((out["void2"], out["quiesce2"], out["kstate"]), ("ok_not_released", "ok_quiesced", "up"),
+                                 "the refusal outlived the allocation: %s" % out)
 
     def test_a_handoff_refused_for_busy_senders_leaves_only_that_object_unkept(self):
         for env in ("nogetfd", "rtd"):
