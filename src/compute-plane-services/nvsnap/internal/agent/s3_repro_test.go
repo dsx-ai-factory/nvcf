@@ -119,3 +119,45 @@ func TestS3PeerListsOnlyTheGenerationAskedFor(t *testing.T) {
 		t.Errorf("another generation: %d, want 409", code)
 	}
 }
+
+// A peer that serves whatever generation it holds, the generation asked
+// for ignored (an agent of an older build, or a faulty one): the fetched
+// capture is checked to be of the recorded generation before it is
+// installed, so a superseded one is never installed, marked or served on.
+func TestS3FetchRefusesAPeerThatIgnoresTheGeneration(t *testing.T) {
+	id := webhook.FallbackCaptureID("k", 0)
+	holderA := newTestAgent(t, t.TempDir())
+	if _, err := holderA.captureCachedir(genTree(t, "codeA", "kernelA"), "/opt/nvsnap", id, nil); err != nil {
+		t.Fatal(err)
+	}
+	genA, err := cachedirGeneration(filepath.Join(holderA.config.CheckpointDir, id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := mux.NewRouter()
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			q.Del(cachedirGenerationParam)
+			r.URL.RawQuery = q.Encode()
+			next.ServeHTTP(w, r)
+		})
+	})
+	router.HandleFunc("/v1/checkpoints/{id}/manifest", holderA.checkpointManifestHandler).Methods("GET")
+	router.HandleFunc("/v1/checkpoints/{id}/file", holderA.readCheckpointFileHandler).Methods("GET")
+	srv := httptest.NewServer(router)
+	t.Cleanup(srv.Close)
+	catalogURL, _ := fakeCatalog(t, []map[string]string{{"node_name": "node-A", "agent_url": srv.URL}})
+
+	genB := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	a := recordedReceiver(t, catalogURL, genB)
+	if err := a.fetchCachedirCapture(context.Background(), id); err == nil {
+		t.Error("a fetch of another generation than the record names succeeded")
+	}
+	if got, _ := readCachedirMarker(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); got != "" {
+		t.Errorf("marked %q though the record names B (A is %q)", got, genA)
+	}
+	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, id, cachedirManifestFile)); err == nil {
+		t.Error("the superseded generation was installed")
+	}
+}
