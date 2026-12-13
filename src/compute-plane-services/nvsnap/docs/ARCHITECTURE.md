@@ -465,7 +465,7 @@ is a group record: a ConfigMap naming every member's checkpoint
    its address (`10-0-0-5.<service>.<namespace>.svc…`), names another
    namespace than the placeholder's. A restore into another namespace
    never publishes a host that resolves differently there than at capture
-   (`namespaceLocalHost`). A pod's resolver searches its own namespace
+   (`namespaceLeak`). A pod's resolver searches its own namespace
    first, so a namespace-local name is one label (a Service; `localhost`
    and kubelet's other `/etc/hosts` names aside), two whose second is the
    pod's subdomain, or two to four whose last is a Service of its
@@ -486,28 +486,28 @@ is a group record: a ConfigMap naming every member's checkpoint
    namespace has a headless Service named after the subdomain (the only
    kind Kubernetes guarantees the name through); without one, or when
    its Services are not known, they are refused too. Its bare hostname,
-   dotted or not, needs no Service. This covers a
-   peer field's host in any form (portless included), each host of a
-   list in a peer field (`etcd-0.etcd:2379,etcd-1.etcd:2379`, split at
-   commas and white space; a part whose host cannot be told is refused),
-   any URL's host, and a whole value that is `name:port` outside a name
-   field (a model name such as `llama3:70` is a name). Beyond those,
-   every value of any field is scanned whole (`namespaceLocalAnywhere`):
-   split at commas, semicolons, `|` and white space, each part's hosts
-   read by one rule shared with the peer-field and map-key checks
-   (`partTargets`, RFC 3986 first: scheme, `//authority`, userinfo,
-   bracketed IPv6, a port by number or name or anything after a `:`; an
-   empty authority or a gRPC scheme puts the host in the path, as in
-   `dns:///etcd-0.etcd:2379` and `dns://8.8.8.8/etcd:2379`, and
-   `dns:etcd:2379` too). A clean host of two to four labels, or of one
-   where a scheme puts it in a host's place, is judged as above; a part
-   whose host is not clean (`--endpoints=etcd-0.etcd:2379`) is refused
-   when one of its dotted names holds a known Service or the subdomain as
-   a label after its first, or when the Services are not known. A map
-   key in a host's place (a scheme or a port) whose host is qualified by
-   the capture namespace in its short form (`etcd.a:2379`,
-   `dns:///etcd.a:2379`, `etcd.a:2379:rw`) is refused too, as is an
-   unclean key with such a name.
+   dotted or not, needs no Service. The rule does not parse a value, so
+   no wrapper hides a name from it: every key and value is
+   percent-decoded (up to eight levels), lower-cased and cut at every
+   character a DNS name cannot hold, and each token is judged where it
+   stands. A name qualified by the capture namespace
+   (`….<namespace>.svc…`, `….<namespace>.pod…`, an SRV name such as
+   `_client._tcp.etcd.<namespace>.svc`) is refused anywhere, as is a
+   dotted namespace-local name (with the Services not known, only in a
+   host's place) and, in a value, the short form `<service>.<namespace>`
+   (in a key or a name, in a host's place). A host's place is before a
+   port by number or name, after `//`, `@`, `=` or `:`, a whole element
+   of a `,`, `;` or `|` list, and, in a peer field, its head or any
+   element of a list split at white space too; quotes, brackets and angle
+   brackets are looked through, and a URL's userinfo is not a host. A
+   one-label token there is refused when it is a Service of either
+   namespace or the subdomain; any other label is refused behind `//`,
+   before a numeric port in a value (a model name such as `llama3:70` is
+   a name's, and a key's `cuda:0` passes), and in a peer field anywhere
+   but after `:` or `=`. Numbers, addresses (an IPv6 address's groups and
+   zone too), an absolute `gateway.`, a label with `_`, a path's segment
+   (`unix:/tmp/worker.etcd`) and a scheme (`tcp:`, `unix:`, `file:`)
+   pass, unless they name a Service.
    `<service>.<another namespace>`, a public name whose last label is no
    Service, a name of five labels or more, and one with a trailing dot
    resolve alike in every namespace and pass; `<service>.<the capture
