@@ -451,10 +451,8 @@ func (c *Capturer) buildSources(pid int, req CaptureRequest) (
 	// No rootfs upperdir, no other volumes — restore mounts the rox
 	// read-only at c.CacheDir directly (no overlayfs).
 	if c.CacheDir != "" {
-		for _, cls := range classified {
-			if cls.Kind != VolumeUserData || cls.MountPath != c.CacheDir {
-				continue
-			}
+		// The one rule the webhook's election uses too (CachedirVolume).
+		if cls, ok := CachedirVolume(req.Spec, req.MainContainer, c.CacheDir); ok {
 			src, err := c.resolveUserDataSrc(req.PodUID, cls)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("resolve cache dir %s: %w", c.CacheDir, err)

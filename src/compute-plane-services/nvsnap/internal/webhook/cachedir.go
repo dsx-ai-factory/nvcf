@@ -65,6 +65,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/checkpointstore"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/tracing"
 )
@@ -144,10 +145,7 @@ func defaultCacheEnvTemplate() []cacheEnvEntry {
 // points there: an engine or its user keeps credentials there (.netrc,
 // .ssh, .aws, .config, the Hugging Face token), and the cache is captured
 // and seeded into pods of other namespaces.
-var CachedirCompileDirs = map[string]string{
-	"TORCHINDUCTOR_CACHE_DIR": "cache/torchinductor", "TRITON_CACHE_DIR": "cache/.triton/cache",
-	"VLLM_CACHE_ROOT": "cache/.cache/vllm", "CUDA_CACHE_PATH": "cache/.nv/ComputeCache",
-}
+var CachedirCompileDirs = cachedirlayout.CompileDirs
 
 // CachedirScratchDirs are places in the cachedir beside its cache
 // subtree, by the env name nvsnap points there: writable whatever the
@@ -495,7 +493,7 @@ func (m *Mutator) fallbackCacheDirPatches(pod *corev1.Pod, fb CRIUFallback) []Pa
 	if patches == nil {
 		return nil
 	}
-	return append(patches, m.fallbackPatches(pod, &main, fb)...)
+	return append(patches, m.fallbackPatches(pod, &main, fb, patches)...)
 }
 
 // ownModelEnv names the model-path variables of the cachedir env (HF_HOME,

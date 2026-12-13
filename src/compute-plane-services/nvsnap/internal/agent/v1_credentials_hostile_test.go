@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -244,6 +246,35 @@ func secretsIn(t *testing.T, root string) []string {
 	return found
 }
 
+// seededSecretsIn is secretsIn of a seeded cachedir, whose only links
+// are the seed's own: the current pointer to a generation, and each
+// compile cache path to itself in the current generation. Any other link,
+// and any credential in a generation, is found.
+func seededSecretsIn(t *testing.T, root string) []string {
+	t.Helper()
+	var found []string
+	for _, f := range secretsIn(t, root) {
+		p, isLink := strings.CutSuffix(f, " (not a regular file)")
+		rel, err := filepath.Rel(root, p)
+		if !isLink || err != nil {
+			found = append(found, f)
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		target, err := os.Readlink(p)
+		switch {
+		case err != nil:
+			found = append(found, f)
+		case rel == cachedirlayout.GenerationRoot+"/current" && strings.HasPrefix(target, "gen-") && !strings.Contains(target, "/"):
+		case slices.Contains(cachedirlayout.Consumers(), rel) &&
+			target == strings.Repeat("../", strings.Count(rel, "/"))+cachedirlayout.GenerationRoot+"/current/tree/"+rel:
+		default:
+			found = append(found, f+" -> "+target)
+		}
+	}
+	return found
+}
+
 func plant(t *testing.T, p, body string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -399,7 +430,7 @@ func TestHostile_SeedHelperInstallsNoCredential(t *testing.T) {
 			if err != nil {
 				t.Fatalf("seed: %v\n%s", err, out)
 			}
-			if found := secretsIn(t, to); len(found) > 0 {
+			if found := seededSecretsIn(t, to); len(found) > 0 {
 				t.Errorf("the seed installed a credential: %v\n%s", found, out)
 			}
 			if b, err := os.ReadFile(filepath.Join(to, filepath.FromSlash("cache/torchinductor/k.py"))); !tc.refused && (err != nil || string(b) != "kernel") { //nolint:gosec // test temp

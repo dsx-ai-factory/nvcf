@@ -198,11 +198,27 @@ func dropCachedirContent(dir string) {
 // it holds it whole; done reports that it does. A ready marker of a
 // capture that is not whole is withdrawn, and nothing else is changed:
 // what is in the directory is left for the installer or the reaper.
+//
+// A capture this node holds whole by its manifest's account but that
+// fails the check (a file the manifest lists is not as listed, or the
+// manifest names what a capture may not hold) is unusable here and
+// everywhere it is served from: its rank is released for a recapture
+// (invalidateCachedirCapture), once the lock is let go.
 func (a *Agent) publishHeldCachedir(id string) (done bool, err error) {
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	var invalid error
+	defer func() {
+		if invalid != nil {
+			a.invalidateCachedirCapture(id, dir, invalid)
+		}
+	}()
 	defer lockCachedirDir(id)()
-	if _, err := validCachedirCapture(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+	if _, err := validCachedirCapture(dir); err != nil {
 		if _, serr := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); serr == nil {
 			a.log.WithError(err).WithField("capture", id).Warn("cachedir: withdrawing the ready marker of a capture this node holds that is not whole; fetching it again")
+		}
+		if _, merr := os.Stat(filepath.Join(dir, cachedirManifestFile)); merr == nil {
+			invalid = err
 		}
 		return false, a.withdrawCachedirReady(id)
 	}
@@ -236,6 +252,7 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 	cachedirStagingOwned.Store(stage, struct{}{})
 	defer func() {
 		_ = os.RemoveAll(stage)
+		forgetCachedirDir(stage)
 		cachedirStagingOwned.Delete(stage)
 	}()
 	if err := a.ensureLocalIn(ctx, stage, id, false); err != nil {
@@ -260,12 +277,23 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 // checked before anything in the directory changes, and the directory
 // again before it is marked (publishCachedirLocked).
 func (a *Agent) installStagedCachedir(id, staged string) error {
+	var invalid error
+	defer func() {
+		if invalid != nil {
+			a.invalidateCachedirCapture(id, staged, invalid)
+		}
+	}()
 	defer lockCachedirDir(id)()
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	if _, err := validCachedirCapture(dir); err == nil {
 		return a.publishCachedirLocked(id)
 	}
 	if err := completeCachedirCapture(staged); err != nil {
+		if _, merr := os.Stat(filepath.Join(staged, cachedirManifestFile)); merr == nil {
+			// Fetched whole by its manifest's account and still not
+			// usable: released for a recapture, once the lock is let go.
+			invalid = err
+		}
 		return fmt.Errorf("the fetched capture is not whole: %w", err)
 	}
 	// What the directory holds is not whole and not marked; under the
@@ -313,6 +341,7 @@ func (a *Agent) sweepCachedirStaging(now time.Time) {
 		if err := os.RemoveAll(p); err != nil {
 			a.log.WithError(err).WithField("staging", p).Warn("cachedir: cannot remove an abandoned fetch's staging directory")
 		}
+		forgetCachedirDir(p)
 	}
 }
 
@@ -348,8 +377,25 @@ func (a *Agent) retireCachedirCapture(id string, still func() bool) (bool, error
 		return false, err
 	}
 	beforeCachedirRetireRemove(id)
-	if err := os.RemoveAll(filepath.Join(a.config.CheckpointDir, id)); err != nil {
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	if err := os.RemoveAll(dir); err != nil {
 		return false, err
 	}
+	forgetCachedirDir(dir)
 	return true, os.RemoveAll(a.cachedirReadyDir(id))
+}
+
+// forgetCachedirDir drops what the process keeps by directory
+// (cachedirGenerations, cachedirServeSets) of dir and of every directory
+// under it, once dir is removed: a staging directory's name is never used
+// again, so an entry kept for it would only grow the maps.
+func forgetCachedirDir(dir string) {
+	for _, m := range []*sync.Map{&cachedirGenerations, &cachedirServeSets} {
+		m.Range(func(k, _ any) bool {
+			if p, ok := k.(string); ok && (p == dir || strings.HasPrefix(p, dir+string(filepath.Separator))) {
+				m.Delete(k)
+			}
+			return true
+		})
+	}
 }

@@ -94,6 +94,20 @@ func (m *Mutator) electionPatches(ctx context.Context, pod *corev1.Pod) ([]Patch
 		return nil, fmt.Errorf("backend stat: %w", statErr)
 	}
 
+	// Only a pod the capture can read is elected (or gated behind one):
+	// with the leader's decoration, its main container mounts the cachedir
+	// volume the capturer reads (rootfsonly.CachedirVolume, the capturer's
+	// own rule). One whose cachedir volume is a sidecar's, or that mounts
+	// one of its own elsewhere, would hold the lease and never capture.
+	probe, err := applyPatchOps(pod, m.cacheDirCapturePatchesFor(pod, true))
+	if err != nil {
+		return nil, fmt.Errorf("judge the capture decoration: %w", err)
+	}
+	if _, ok := rootfsonly.CachedirVolume(&probe.Spec, m.MainContainer, m.CacheDir); !ok {
+		log.Info("election: the main container would not mount the cachedir the capture reads; not elected, admitting unchanged")
+		return nil, nil
+	}
+
 	role, id, err := m.Elector.Elect(ctx, hash, pod)
 	if err != nil {
 		return nil, err

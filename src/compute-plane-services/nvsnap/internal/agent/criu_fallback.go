@@ -726,14 +726,12 @@ func (c *criuAutoRestorer) clearGPUShareFailed(ctx context.Context, key, bundle,
 // cachedirAllows reports whether rel (slash-separated, under the
 // cachedir) is in a compile cache (webhook.CachedirCompileDirs, the only
 // subtrees a capture holds) or, for a directory, on the way to one.
+//
+// A seed (nvsnap-helper seed) keeps its generations at the top of the
+// cachedir (cachedirlayout.GenerationRoot), outside every compile cache:
+// nothing of a seed is ever inside one, and a name in a compile cache is
+// the engine's, whatever its prefix.
 func cachedirAllows(rel string, dir bool) bool {
-	// A seed's staging (nvsnap-helper's seedStagingPrefix), which may
-	// hold another pod's journal, is never captured or served.
-	for _, c := range strings.Split(rel, "/") {
-		if strings.HasPrefix(c, seedStagingPrefix) {
-			return false
-		}
-	}
 	for _, a := range webhook.CachedirCompileDirs {
 		if rel == a || strings.HasPrefix(rel, a+"/") || (dir && (rel == "." || strings.HasPrefix(a, rel+"/"))) {
 			return true
@@ -741,10 +739,6 @@ func cachedirAllows(rel string, dir bool) bool {
 	}
 	return false
 }
-
-// seedStagingPrefix names nvsnap-helper's seed staging directories (its
-// constant of that name).
-const seedStagingPrefix = ".nvsnap-seed-"
 
 // cachedirManifest is what a cachedir capture holds, under its tree: the
 // regular files with their sizes, the directories (empty ones included)
@@ -775,6 +769,7 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
 		delete(d, "bytes."+n)
 		delete(d, "format."+n)
+		delete(d, "gen."+n)
 	}
 	d := map[string]string{}
 	claim(d)
@@ -818,8 +813,9 @@ func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, or
 }
 
 // endCachedirRank records the end of this node's capture of rank ordinal:
-// complete with its bytes, or released for another pod to capture.
-func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, ok bool) error {
+// complete with its bytes and generation (the digest of its manifest,
+// cachedirGeneration), or released for another pod to capture.
+func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, gen string, ok bool) error {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -833,10 +829,16 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 		if ok {
 			rec.Data["rank."+n], rec.Data["bytes."+n] = cachedirComplete, strconv.FormatInt(bytes, 10)
 			rec.Data["format."+n] = cachedirFormat
+			if gen != "" {
+				rec.Data["gen."+n] = gen
+			} else {
+				delete(rec.Data, "gen."+n)
+			}
 		} else {
 			delete(rec.Data, "rank."+n)
 			delete(rec.Data, "node."+n)
 			delete(rec.Data, "startedAt."+n)
+			delete(rec.Data, "gen."+n)
 		}
 		_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
 		return err
@@ -844,7 +846,9 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 }
 
 // cachedirSource is the host path, in the agent's view, of a pod's
-// cachedir emptyDir.
+// cachedir emptyDir: its root, which a container of the pod mounts whole.
+// A volume the pod mounts only at subPaths is not the cachedir the seed
+// and the env point at (they follow the app's mount), and is not read.
 func cachedirSource(pod *corev1.Pod) (string, error) {
 	for i := range pod.Spec.Volumes {
 		v := &pod.Spec.Volumes[i]
@@ -853,6 +857,16 @@ func cachedirSource(pod *corev1.Pod) (string, error) {
 		}
 		if v.EmptyDir == nil {
 			return "", fmt.Errorf("volume %s is not an emptyDir", v.Name)
+		}
+		mounted, whole := false, false
+		for _, c := range pod.Spec.Containers {
+			for _, vm := range c.VolumeMounts {
+				mounted = mounted || vm.Name == v.Name
+				whole = whole || vm.Name == v.Name && vm.SubPath == "" && vm.SubPathExpr == ""
+			}
+		}
+		if mounted && !whole {
+			return "", fmt.Errorf("volume %s is mounted only at subPaths", v.Name)
 		}
 		return filepath.Join(cachedirPodsRoot, string(pod.UID), "volumes", "kubernetes.io~empty-dir", v.Name), nil
 	}
@@ -892,7 +906,10 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	log := c.a.log.WithFields(logrus.Fields{"pod": pod.Namespace + "/" + pod.Name, "criuGroup": key, "rank": ordinal})
 	rec, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
 	if n := strconv.Itoa(ordinal); err == nil && rec.Data["rank."+n] == cachedirComplete && rec.Data["format."+n] == cachedirFormat {
-		return false, nil // another pod of the rank was captured
+		// Another pod of the rank was captured. Asked again on the pod's
+		// next event: a capture found unusable on read is released
+		// (invalidateCachedirCapture), and this pod may then capture it.
+		return true, nil
 	}
 	src, err := cachedirSource(pod)
 	if err != nil {
@@ -940,7 +957,7 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	})
 	if err != nil {
 		c.observeCachedirCapture(ctx, pod, 0, err, time.Since(start), log)
-		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, false); endErr != nil {
+		if endErr := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "", false); endErr != nil {
 			log.WithError(endErr).Warn("CRIU fallback: cannot release the rank")
 		}
 		return errors.Is(err, errCachedirChanged) || errors.Is(err, errCachedirRetry), err
@@ -954,7 +971,8 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		}
 		cancel()
 	}
-	if err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, true); err != nil {
+	gen, _ := cachedirGeneration(filepath.Join(c.a.config.CheckpointDir, id))
+	if err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true); err != nil {
 		return false, fmt.Errorf("record the rank complete: %w", err)
 	}
 	log.WithFields(logrus.Fields{"capture": id, "bytes": man.Bytes, "files": len(man.Files), "elapsed": time.Since(start).Round(time.Millisecond)}).
@@ -1608,6 +1626,7 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 		man, err := validCachedirCapture(dir)
 		if err != nil {
 			cachedirServeSets.Delete(dir)
+			a.invalidateCachedirCapture(id, dir, err)
 			return nil, true
 		}
 		s = cachedirServeSet{manifest: inodeOf(fi), mtime: fi.ModTime(), files: map[string]bool{cachedirManifestFile: true}, dirs: map[string]bool{".": true}}
@@ -1629,4 +1648,87 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 		}
 		return files[rel]
 	}, true
+}
+
+// cachedirInvalidated holds the captures (id@generation) this agent has
+// released as unusable, so a capture is released once, not per request.
+var cachedirInvalidated sync.Map
+
+// invalidateCachedirCapture releases the rank of capture id when its
+// capture in dir fails the check on read (validCachedirCapture): a rank
+// recorded complete whose capture nobody can use is captured again,
+// never kept complete-but-unusable. Only the generation found unusable is
+// released (the record's gen, when it has one, must be the digest of
+// dir's manifest): a recapture recorded since is kept. A capture with no
+// manifest to identify it releases nothing.
+func (a *Agent) invalidateCachedirCapture(id, dir string, why error) {
+	gen, err := cachedirGeneration(dir)
+	if err != nil || a.kubeClient == nil {
+		return
+	}
+	k := id + "@" + gen
+	if _, done := cachedirInvalidated.LoadOrStore(k, struct{}{}); done {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	released, err := a.releaseCachedirRank(ctx, id, gen)
+	log := a.log.WithFields(logrus.Fields{"capture": id, "generation": gen})
+	switch {
+	case err != nil:
+		cachedirInvalidated.Delete(k) // asked again on the next read
+		log.WithError(err).Warn("cachedir: cannot release the rank of a capture that is not usable")
+	case released:
+		log.WithError(why).Warn("cachedir: the capture is not usable; its rank is released for a recapture")
+	}
+}
+
+// releaseCachedirRank clears the complete state of the rank capture id
+// names, if it is recorded complete of generation gen (or of none);
+// whether it did.
+func (a *Agent) releaseCachedirRank(ctx context.Context, id, gen string) (bool, error) {
+	key, ordinal, ok := parseFallbackCaptureID(id)
+	if !ok {
+		return false, fmt.Errorf("%s is not a cachedir capture id", id)
+	}
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	n := strconv.Itoa(ordinal)
+	released := false
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		released = false
+		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if rec.Data["rank."+n] != cachedirComplete || rec.Data["gen."+n] != "" && rec.Data["gen."+n] != gen {
+			return nil
+		}
+		for _, f := range []string{"rank.", "node.", "startedAt.", "bytes.", "format.", "gen."} {
+			delete(rec.Data, f+n)
+		}
+		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+			return err
+		}
+		released = true
+		return nil
+	})
+	return released, err
+}
+
+// parseFallbackCaptureID is the group record key and rank of a capture id
+// (webhook.FallbackCaptureID).
+func parseFallbackCaptureID(id string) (key string, ordinal int, ok bool) {
+	rest, found := strings.CutPrefix(id, webhook.FallbackCapturePrefix)
+	i := strings.LastIndexByte(rest, '-')
+	if !found || i <= 0 {
+		return "", 0, false
+	}
+	ordinal, err := strconv.Atoi(rest[i+1:])
+	if err != nil || ordinal < 0 || webhook.FallbackCaptureID(rest[:i], ordinal) != id {
+		return "", 0, false
+	}
+	return rest[:i], ordinal, true
 }

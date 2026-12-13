@@ -213,6 +213,13 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		if m.ViewMinter == nil {
 			return patches
 		}
+		// The seed writes the cachedir as the app mounts it, never the
+		// volume's root; a mount it cannot match is not seeded.
+		dst, ok := cachedirWriteMount(main, m.CacheDir, patchesAddVolume(patches, cacheDirVolumeName))
+		if !ok {
+			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr or more than one); pod compiles locally")
+			return patches
+		}
 		// The view is the served generation's own, so the pod seeds from
 		// the generation it is stamped with below.
 		claim := m.CacheVolume.Cfg.GenerationReadOnlyClaimName(uri, st.Generation)
@@ -247,7 +254,7 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 			posture = rootPosture
 		}
 		seed := seedStep(cacheSeedInitName, main, volumeAt{Volume: cacheSeedVolumeName, Path: cacheSeedMount}, strconv.Itoa(ordinal),
-			volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, cacheSubdir, fmt.Sprintf("rank %d", ordinal), posture, st.OwnersKept)
+			dst, cacheSubdir, fmt.Sprintf("rank %d", ordinal), posture, st.OwnersKept)
 		patches = m.withHelperVolume(pod, appendInits(pod, patches, seed))
 		log.WithField("claim", claim).Info("cache volume: complete; seeding the cachedir from the read-only claim")
 		return patches

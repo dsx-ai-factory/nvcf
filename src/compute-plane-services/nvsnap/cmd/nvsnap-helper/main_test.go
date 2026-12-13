@@ -164,12 +164,15 @@ func TestSkip(t *testing.T) {
 // and still leaves a writable cache.
 func TestSeed_Marker(t *testing.T) {
 	src := t.TempDir()
-	_ = os.WriteFile(filepath.Join(src, "k.bin"), []byte("kernel"), 0o600)
+	_ = os.MkdirAll(filepath.Join(src, "cache", "torchinductor"), 0o755)
+	_ = os.WriteFile(filepath.Join(src, "cache", "torchinductor", "k.bin"), []byte("kernel"), 0o600)
+	man := filepath.Join(t.TempDir(), "nvsnap-cachedir.json")
+	_ = os.WriteFile(man, []byte(`{"format":"compile-caches","files":[{"path":"cache/torchinductor/k.bin","size":6}]}`), 0o644)
 	marker := filepath.Join(t.TempDir(), "ready")
 
 	late := filepath.Join(t.TempDir(), "late")
-	seedCmd([]string{"--from", src, "--to", late, "--marker", marker, "--deadline", "0"})
-	if _, err := os.Stat(filepath.Join(late, "k.bin")); err == nil {
+	seedCmd([]string{"--from", src, "--to", late, "--marker", marker, "--deadline", "0", "--links", man})
+	if _, err := os.Stat(filepath.Join(late, "cache", "torchinductor", "k.bin")); err == nil {
 		t.Error("copied a source that was not ready")
 	}
 	if fi, err := os.Stat(late); err != nil || !fi.IsDir() {
@@ -178,9 +181,15 @@ func TestSeed_Marker(t *testing.T) {
 
 	_ = os.WriteFile(marker, nil, 0o644)
 	ready := filepath.Join(t.TempDir(), "ready")
-	seedCmd([]string{"--from", src, "--to", ready, "--marker", marker, "--deadline", "0"})
-	if b, err := os.ReadFile(filepath.Join(ready, "k.bin")); err != nil || string(b) != "kernel" {
+	seedCmd([]string{"--from", src, "--to", ready, "--marker", marker, "--deadline", "0", "--links", man})
+	if b, err := os.ReadFile(filepath.Join(ready, "cache", "torchinductor", "k.bin")); err != nil || string(b) != "kernel" {
 		t.Errorf("ready source not copied: %q %v", b, err)
+	}
+	// Without its manifest a capture is not seeded.
+	bare := filepath.Join(t.TempDir(), "bare")
+	seedCmd([]string{"--from", src, "--to", bare, "--marker", marker, "--deadline", "0"})
+	if _, err := os.Stat(filepath.Join(bare, "cache", "torchinductor", "k.bin")); err == nil {
+		t.Error("a capture without its manifest was seeded")
 	}
 }
 
@@ -198,20 +207,25 @@ func TestAwaitMarker(t *testing.T) {
 	}
 }
 
-// --links makes the links a capture recorded, under --to only.
+// --links makes the links a capture recorded, inside the compile caches
+// only: a manifest with a link anywhere else is refused whole.
 func TestSeed_Links(t *testing.T) {
 	src, dir := t.TempDir(), t.TempDir()
-	_ = os.MkdirAll(filepath.Join(src, "model", "blobs"), 0o755)
-	_ = os.WriteFile(filepath.Join(src, "model", "blobs", "b1"), []byte("weights"), 0o644)
+	_ = os.MkdirAll(filepath.Join(src, "cache", "torchinductor", "blobs"), 0o755)
+	_ = os.WriteFile(filepath.Join(src, "cache", "torchinductor", "blobs", "b1"), []byte("weights"), 0o644)
 	man := filepath.Join(dir, "nvsnap-cachedir.json")
-	_ = os.WriteFile(man, []byte(`{"format":"compile-caches","links":{"model/snapshots/w":"../blobs/b1"}}`), 0o644)
+	_ = os.WriteFile(man, []byte(`{"format":"compile-caches","files":[{"path":"cache/torchinductor/blobs/b1","size":7}],"links":{"cache/torchinductor/snapshots/w":"../blobs/b1"}}`), 0o644)
 	to := filepath.Join(t.TempDir(), "c")
 	seedCmd([]string{"--from", src, "--to", to, "--links", man})
-	if b, err := os.ReadFile(filepath.Join(to, "model", "snapshots", "w")); err != nil || string(b) != "weights" {
+	if b, err := os.ReadFile(filepath.Join(to, "cache", "torchinductor", "snapshots", "w")); err != nil || string(b) != "weights" {
 		t.Errorf("link: %q %v", b, err)
 	}
-	_ = os.WriteFile(man, []byte(`{"links":{"../../out":"/etc"}}`), 0o644)
-	if err := makeLinks(man, to); err == nil {
-		t.Error("a link outside the cachedir was made")
+	for _, links := range []string{`{"../../out":"/etc"}`, `{"model/w":"x"}`, `{"cache/torchinductor":"/etc"}`} {
+		_ = os.WriteFile(man, []byte(`{"format":"compile-caches","files":[],"links":`+links+`}`), 0o644)
+		other := filepath.Join(t.TempDir(), "c")
+		seedCmd([]string{"--from", src, "--to", other, "--links", man})
+		if _, err := os.Lstat(filepath.Join(other, ".nvsnap-seed", "current")); err == nil {
+			t.Errorf("a capture with links %s was seeded", links)
+		}
 	}
 }

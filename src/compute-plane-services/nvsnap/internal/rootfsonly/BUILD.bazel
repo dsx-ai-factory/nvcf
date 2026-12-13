@@ -32,6 +32,7 @@ go_library(
 go_test(
     name = "rootfsonly_test",
     srcs = [
+        "cachedir_volume_test.go",
         "capture_method_test.go",
         "classify_test.go",
         "composer_test.go",

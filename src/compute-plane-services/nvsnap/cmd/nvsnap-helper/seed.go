@@ -1,0 +1,1041 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+// The seed copies a cache into a pod's cachedir.
+//
+// A cache set or a restore's cache (no --marker, no --links) is merged
+// into the destination as before: copied over what is there, then listed.
+//
+// A cachedir capture (--marker or --links: the CRIU fallback's seed) is
+// seeded as one generation, under one invariant: everything a generation
+// needs lives inside a fresh, private directory the helper makes itself,
+// written and synced before anything points at it, and the only change
+// to shared state is one rename(2) of the `current` pointer. With D the
+// destination (--to, the app's own cachedir mount):
+//
+//	D/.nvsnap-seed/                       the generation root: the helper's (owner, not writable by others)
+//	D/.nvsnap-seed/gen-<16 hex>/          a generation, mkdirat 0700 until it is whole
+//	    tree/<consumer>/...               the capture's files, its links, every consumer directory
+//	    .nvsnap-seeded                    the index of tree's files (--index)
+//	    source                            the capture it was made of (marker identity, manifest digest)
+//	D/.nvsnap-seed/current -> gen-<hex>   replaced by symlinkat + renameat, never written in place
+//	D/<consumer> -> ../.nvsnap-seed/current/tree/<consumer>
+//
+// A consumer is a compile cache's fixed path (cachedirlayout.Consumers:
+// cache/torchinductor, cache/.triton/cache, ...), where the webhook points
+// the engine's env. Its link is made once, after a `current` exists, and
+// never rewritten: a later seed changes only `current`. A consumer path
+// that is anything else (the engine's own directory from a cold start, a
+// link of another target) is left as it is, and that cache starts cold.
+//
+// No journal, no replay, no temporary name in a shared directory. Every
+// file of a generation is written through the generation's descriptor
+// (/proc/self/fd/N), which no rename of a parent can redirect; the index
+// and the source are created O_EXCL beneath it, no link followed. A crash
+// at any step leaves the old `current`, whole; a generation that never
+// became current is removed by name by the next seed and never read.
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/cachedirlayout"
+)
+
+// seedCmd copies a cache set into the pod's cachedir, then lists what it
+// placed. With --keep-owners every entry gets the owner and full mode it
+// has in the set, as the engine left it: a restored engine reopens these
+// files, and CRIU refuses any whose mode differs from the dump. Without,
+// the copy is opened to any user (it is the pod's scratch, not the shared
+// volume). With --marker it first waits for the source to be brought to
+// the node, and past --deadline copies nothing. It never fails the pod: a
+// missing or broken source leaves the cache as it was and the engine
+// compiles as it would have anyway.
+//
+// A cachedir capture (--marker or --links) is seeded only whole and
+// current, as a generation (seedGeneration).
+func seedCmd(args []string) {
+	fs := flag.NewFlagSet("seed", flag.ExitOnError)
+	from := fs.String("from", "", "source directory")
+	to := fs.String("to", "", "destination directory")
+	label := fs.String("label", "", "what is seeded, for the log")
+	index := fs.String("index", "", "file listing the seeded paths: under --to, or in the generation")
+	keepOwners := fs.Bool("keep-owners", false, "give every entry its owner and full mode in --from instead of opening the copy to any user")
+	marker := fs.String("marker", "", "wait for this file before copying: --from is being brought to the node")
+	links := fs.String("links", "", "JSON manifest of the capture: its files, directories and links")
+	deadline := fs.Int("deadline", 900, "seconds to wait for --marker; past them nothing is copied")
+	_ = fs.Parse(args)
+	if *marker != "" && !awaitMarker(*marker, time.Duration(*deadline)*time.Second, 2*time.Second) {
+		fmt.Printf("nvsnap: %s not ready after %ds; the engine starts without it\n", *label, *deadline)
+		*from = ""
+	}
+	if *marker == "" && *links == "" {
+		seedMerge(*from, *to, *label, *index, *keepOwners)
+		return
+	}
+	n, reason := seedGeneration(genOpts{from: *from, to: *to, marker: *marker, manifest: *links, index: *index,
+		exact: *keepOwners, consumers: cachedirlayout.Consumers()})
+	if reason == alreadySeeded {
+		fmt.Printf("nvsnap: %s: %s; nothing to do\n", *label, reason)
+		return
+	}
+	if reason != "" {
+		fmt.Printf("nvsnap: %s is not seeded (%s); the cachedir keeps its current generation, if any, and the engine starts without this one\n", *label, reason)
+		return
+	}
+	fmt.Printf("nvsnap: seeded %s, %d files\n", *label, n)
+}
+
+// seedMerge copies from into to over what is there, opens it to every
+// user unless exact, and lists the files under to into index.
+func seedMerge(from, to, label, index string, exact bool) {
+	if from != "" {
+		if fi, err := os.Stat(from); err == nil && fi.IsDir() {
+			if err := copyTree(from, to, exact); err != nil {
+				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
+			}
+		}
+	}
+	_ = os.MkdirAll(to, 0o777)
+	if !exact {
+		openToAll(to)
+	}
+	files := listFiles(to, index)
+	if index != "" {
+		if err := writeNewBeneath(to, index, []byte(strings.Join(files, "\n")+"\n")); err != nil {
+			fmt.Fprintln(os.Stderr, "nvsnap: seed index:", err)
+		}
+	}
+	fmt.Printf("nvsnap: seeded %s, %d files\n", label, len(files))
+}
+
+// writeNewBeneath writes data to name, a path under root reached without
+// a link, as a new file: what was at the name (a file, or a link a
+// previous writer planted) is unlinked, never opened, and the file is
+// created O_EXCL, so nothing outside root is ever written.
+func writeNewBeneath(root, name string, data []byte) error {
+	if !filepath.IsLocal(name) || filepath.Clean(name) != name {
+		return fmt.Errorf("%q is not a path under %s", name, root)
+	}
+	b, err := openBeneath(root)
+	if err != nil {
+		return err
+	}
+	defer b.close()
+	dir, base, err := b.parent(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(dir) }()
+	if err := unix.Unlinkat(dir, base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
+		return &fs.PathError{Op: "unlinkat", Path: name, Err: err}
+	}
+	return createAt(dir, base, data)
+}
+
+// createAt creates name in dir (O_EXCL, no link followed) holding data.
+func createAt(dir int, name string, data []byte) error {
+	fd, err := unix.Openat(dir, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
+	if err != nil {
+		return &fs.PathError{Op: "openat", Path: name, Err: err}
+	}
+	f := os.NewFile(uintptr(fd), name)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+const (
+	genRootName    = cachedirlayout.GenerationRoot
+	genPrefix      = "gen-"
+	currentName    = "current"
+	currentTmpName = ".current-"
+	genTree        = "tree"
+	genSource      = "source"
+
+	// maxManifestBytes caps a capture's manifest, maxSourceBytes a
+	// generation's source record: read with the cap, a larger or sparse
+	// file is refused, never allocated.
+	maxManifestBytes = 64 << 20
+	maxSourceBytes   = 4 << 10
+	// nameMax is NAME_MAX; pathMax keeps tree/<path> under PATH_MAX.
+	nameMax = 255
+	pathMax = 3800
+)
+
+var (
+	genNameRE    = regexp.MustCompile(`^gen-[0-9a-f]{16}$`)
+	currentTmpRE = regexp.MustCompile(`^\.current-[0-9a-f]{16}$`)
+)
+
+// atSeedStep runs at each step of a generation seed; crash tests kill the
+// helper there. Steps in order: locked, collected, made, copied, checked,
+// linked, written, synced, pointed, renamed, consumers, done.
+var atSeedStep = func(step string) {}
+
+// afterSeedCheck runs once the new generation is current, before the
+// consumer paths are made; tests set it.
+var afterSeedCheck = func() {}
+
+// genOpts is a generation seed's input.
+type genOpts struct {
+	from, to, marker, manifest, index string
+	exact                             bool
+	consumers                         []string
+}
+
+// seedGeneration seeds the capture at o.from as a new generation of the
+// cachedir o.to, made current, and returns how many files it holds; or
+// why it did not, with o.to's `current` left as it was.
+func seedGeneration(o genOpts) (files int, reason string) {
+	if _, err := os.Lstat(o.to); errors.Is(err, fs.ErrNotExist) {
+		// Not there: made empty and open, as an emptyDir is.
+		if err := os.MkdirAll(o.to, 0o777); err == nil {
+			_ = os.Chmod(o.to, 0o777)
+		}
+	}
+	dfd, err := unix.Open(o.to, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, fmt.Sprintf("cannot open the cachedir %s: %v", o.to, err)
+	}
+	defer func() { _ = unix.Close(dfd) }()
+	gfd, err := openGenRoot(dfd)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer func() { _ = unix.Close(gfd) }()
+	// One seed of a cachedir at a time.
+	if err := unix.Flock(gfd, unix.LOCK_EX); err != nil {
+		return 0, fmt.Sprintf("cannot lock the generation root: %v", err)
+	}
+	atSeedStep("locked")
+	cur := currentGen(gfd)
+	collectGens(gfd, cur)
+	atSeedStep("collected")
+	// Whatever happens below, a current generation (this seed's or an
+	// earlier one's) has its consumer links, and the others go.
+	defer func() {
+		if cur != "" {
+			linkConsumers(dfd, o.consumers)
+		}
+		atSeedStep("consumers")
+		collectGens(gfd, cur)
+		atSeedStep("done")
+	}()
+	if o.from == "" {
+		return 0, "no capture to seed"
+	}
+	if o.manifest == "" {
+		return 0, "a capture is seeded only with its manifest (--links)"
+	}
+	before, err := readSeedSource(o.marker, o.manifest)
+	if err != nil {
+		return 0, "the capture cannot be read: " + err.Error()
+	}
+	m, err := parseSeedManifest(before.manifest, o.consumers)
+	if err != nil {
+		return 0, err.Error()
+	}
+	if !slices.ContainsFunc(o.consumers, func(c string) bool { return consumerFree(dfd, c) }) {
+		return 0, "every compile cache path of the cachedir is the engine's own"
+	}
+	id := before.identity()
+	if cur != "" && bytes.Equal(readGenSource(gfd, cur), id) {
+		return 0, alreadySeeded
+	}
+	if fi, err := os.Stat(o.from); err != nil || !fi.IsDir() {
+		return 0, fmt.Sprintf("%s is not a directory (%v)", o.from, err)
+	}
+	name, n, why := buildGen(gfd, o, before, m, id)
+	if why != "" {
+		return 0, why
+	}
+	// The flip: one rename of `current`, to a generation that is whole
+	// and synced.
+	tmp := currentTmpName + randomHex()
+	if err := unix.Symlinkat(name, gfd, tmp); err != nil {
+		return 0, fmt.Sprintf("cannot make the new pointer: %v", err)
+	}
+	atSeedStep("pointed")
+	if err := unix.Renameat(gfd, tmp, gfd, currentName); err != nil {
+		_ = unix.Unlinkat(gfd, tmp, 0)
+		return 0, fmt.Sprintf("cannot make the generation current: %v", err)
+	}
+	cur = name
+	if err := unix.Fsync(gfd); err != nil {
+		fmt.Fprintf(os.Stderr, "nvsnap: seed: the generation root is not synced (%v); after a power loss the previous generation, whole, may be current\n", err)
+	}
+	afterSeedCheck()
+	atSeedStep("renamed")
+	return n, ""
+}
+
+// syncGeneration makes a whole generation durable before anything names
+// it (syncfs of its filesystem); a test makes it fail.
+var syncGeneration = unix.Syncfs
+
+// alreadySeeded is the reason of a seed whose capture is the current
+// generation's: nothing to do. Its message says so.
+const alreadySeeded = "the current generation is of this capture already"
+
+// buildGen makes a generation of the capture: copied, checked, linked,
+// indexed, opened to the engine and synced, under a fresh name in the
+// generation root; its name and file count, or why not. A generation it
+// does not finish is removed.
+func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) (name string, files int, reason string) {
+	name = genPrefix + randomHex()
+	if err := unix.Mkdirat(gfd, name, 0o700); err != nil {
+		return "", 0, fmt.Sprintf("cannot make a generation: %v", err)
+	}
+	done := false
+	defer func() {
+		if !done {
+			_ = removeAllAt(gfd, name)
+		}
+	}()
+	atSeedStep("made")
+	gen, err := unix.Openat(gfd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", 0, fmt.Sprintf("cannot open the generation: %v", err)
+	}
+	defer func() { _ = unix.Close(gen) }()
+	// Its files are written through its descriptor: no rename of a
+	// parent redirects them.
+	root, err := fdPath(gen)
+	if err != nil {
+		return "", 0, err.Error()
+	}
+	tree := filepath.Join(root, genTree)
+	cerr := copyTreeWith(o.from, tree, copyOpts{exact: o.exact, strict: true})
+	atSeedStep("copied")
+	if cerr == nil {
+		// An empty capture copies no root.
+		if err := os.Mkdir(tree, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+			cerr = err
+		}
+	}
+	if why := seedProblem(before, o.marker, o.manifest, tree, cerr); why != "" {
+		return "", 0, why
+	}
+	atSeedStep("checked")
+	tb, err := openBeneath(tree)
+	if err != nil {
+		return "", 0, err.Error()
+	}
+	defer tb.close()
+	for _, l := range sortedKeys(m.Links) {
+		if err := mkdirsOpen(tb, path.Dir(l)); err != nil {
+			return "", 0, fmt.Sprintf("link %s: %v", l, err)
+		}
+		dir, base, err := tb.parent(l)
+		if err != nil {
+			return "", 0, fmt.Sprintf("link %s: %v", l, err)
+		}
+		err = unix.Symlinkat(m.Links[l], dir, base)
+		_ = unix.Close(dir)
+		if err != nil {
+			return "", 0, fmt.Sprintf("link %s: %v", l, err)
+		}
+	}
+	for _, c := range o.consumers {
+		if err := mkdirsOpen(tb, c); err != nil {
+			return "", 0, fmt.Sprintf("compile cache %s: %v", c, err)
+		}
+	}
+	atSeedStep("linked")
+	if !o.exact {
+		openToAll(tree)
+	}
+	list := listFiles(tree, "")
+	gb := &beneath{fd: gen}
+	if o.index != "" && validGenFile(o.index) {
+		if err := gb.create(o.index, []byte(strings.Join(list, "\n")+"\n")); err != nil {
+			return "", 0, "cannot write the index: " + err.Error()
+		}
+	}
+	if err := gb.create(genSource, id); err != nil {
+		return "", 0, "cannot record the source: " + err.Error()
+	}
+	atSeedStep("written")
+	// Open to the engine only now, whole; then durable.
+	if err := unix.Fchmod(gen, 0o755); err != nil {
+		return "", 0, err.Error()
+	}
+	if err := syncGeneration(gen); err != nil {
+		return "", 0, "cannot sync the generation: " + err.Error()
+	}
+	atSeedStep("synced")
+	done = true
+	return name, len(list), ""
+}
+
+// validGenFile reports a name the index may have in a generation: one
+// component, none of the generation's own.
+func validGenFile(name string) bool {
+	return name != "" && !strings.ContainsAny(name, "/\x00") && name != "." && name != ".." &&
+		name != genTree && name != genSource && len(name) <= nameMax
+}
+
+// create makes rel under the root (O_EXCL, no link anywhere on the way)
+// holding data.
+func (b *beneath) create(rel string, data []byte) error {
+	fd, err := b.open(rel, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), rel)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// fdPath is the path of the directory open at fd that resolves through
+// the descriptor (/proc/self/fd/N), checked to be that directory.
+func fdPath(fd int) (string, error) {
+	p := fmt.Sprintf("/proc/self/fd/%d", fd)
+	var a, b unix.Stat_t
+	if err := unix.Fstat(fd, &a); err != nil {
+		return "", err
+	}
+	if err := unix.Stat(p, &b); err != nil || a.Dev != b.Dev || a.Ino != b.Ino {
+		return "", fmt.Errorf("the generation cannot be reached through %s (%v)", p, err)
+	}
+	return p, nil
+}
+
+// mkdirsOpen makes rel's directories under the root one by one, no link
+// followed; one it makes is opened to every user (the engine adds to it).
+func mkdirsOpen(b *beneath, rel string) error {
+	if rel == "." || rel == "" {
+		return nil
+	}
+	cur := "."
+	for _, c := range strings.Split(rel, "/") {
+		dir, err := b.open(cur, unix.O_PATH|unix.O_DIRECTORY)
+		if err != nil {
+			return err
+		}
+		err = unix.Mkdirat(dir, c, 0o777)
+		if err == nil {
+			if fd, oerr := noLinkAt(dir, c, unix.O_RDONLY|unix.O_DIRECTORY); oerr == nil {
+				_ = unix.Fchmod(fd, 0o777)
+				_ = unix.Close(fd)
+			}
+		}
+		_ = unix.Close(dir)
+		if err != nil && !errors.Is(err, unix.EEXIST) {
+			return &fs.PathError{Op: "mkdirat", Path: path.Join(cur, c), Err: err}
+		}
+		cur = path.Join(cur, c)
+	}
+	fd, err := b.open(rel, unix.O_PATH|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	return unix.Close(fd)
+}
+
+// openGenRoot makes or opens the generation root under the cachedir: a
+// directory, no link, the helper's, writable by no other user. Anything
+// else is refused.
+func openGenRoot(dfd int) (int, error) {
+	if err := unix.Mkdirat(dfd, genRootName, 0o755); err == nil {
+		if fd, oerr := noLinkAt(dfd, genRootName, unix.O_RDONLY|unix.O_DIRECTORY); oerr == nil {
+			_ = unix.Fchmod(fd, 0o755)
+			_ = unix.Close(fd)
+		}
+	} else if !errors.Is(err, unix.EEXIST) {
+		return -1, fmt.Errorf("cannot make the generation root: %v", err)
+	}
+	fd, err := noLinkAt(dfd, genRootName, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return -1, fmt.Errorf("the generation root is not a directory of the helper's: %v", err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	if st.Uid != uint32(os.Geteuid()) || st.Mode&0o022 != 0 { //nolint:gosec // a uid fits
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("the generation root is owned by %d with mode %o: not the helper's", st.Uid, st.Mode&0o7777)
+	}
+	return fd, nil
+}
+
+// currentGen is the generation `current` names, a generation directory
+// that is there; "" when there is none.
+func currentGen(gfd int) string {
+	name, err := readlinkAt(gfd, currentName)
+	if err != nil || !genNameRE.MatchString(name) {
+		return ""
+	}
+	fd, err := noLinkAt(gfd, name, unix.O_PATH|unix.O_DIRECTORY)
+	if err != nil {
+		return ""
+	}
+	_ = unix.Close(fd)
+	return name
+}
+
+// readGenSource is the source record of generation name, read with its
+// cap; nil when it cannot be read whole.
+func readGenSource(gfd int, name string) []byte {
+	gen, err := noLinkAt(gfd, name, unix.O_PATH|unix.O_DIRECTORY)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = unix.Close(gen) }()
+	fd, err := noLinkAt(gen, genSource, unix.O_RDONLY)
+	if err != nil {
+		return nil
+	}
+	f := os.NewFile(uintptr(fd), genSource)
+	defer func() { _ = f.Close() }()
+	b, err := readCappedFile(f, maxSourceBytes)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// collectGens removes, by name, the generations other than keep and the
+// pointers a seed left unrenamed. Nothing in them is read.
+func collectGens(gfd int, keep string) {
+	names, err := dirNames(gfd)
+	if err != nil {
+		return
+	}
+	for _, n := range names {
+		switch {
+		case genNameRE.MatchString(n) && n != keep:
+			if err := removeAllAt(gfd, n); err != nil {
+				fmt.Fprintf(os.Stderr, "nvsnap: seed: cannot remove an old generation %s: %v\n", n, err)
+			}
+		case currentTmpRE.MatchString(n):
+			_ = unix.Unlinkat(gfd, n, 0)
+		}
+	}
+}
+
+// consumerTarget is the link a consumer path holds: the consumer in the
+// current generation, relative to the consumer's directory.
+func consumerTarget(c string) string {
+	return strings.Repeat("../", strings.Count(c, "/")) + path.Join(genRootName, currentName, genTree, c)
+}
+
+// consumerFree reports whether consumer c of the cachedir may hold the
+// seed's link: it is not there, or is that link, and no directory on the
+// way is a link or a file. Nothing is changed.
+func consumerFree(dfd int, c string) bool {
+	parts := strings.Split(c, "/")
+	cur := dfd
+	defer func() {
+		if cur != dfd {
+			_ = unix.Close(cur)
+		}
+	}()
+	for _, p := range parts[:len(parts)-1] {
+		next, err := noLinkAt(cur, p, unix.O_PATH|unix.O_DIRECTORY)
+		if errors.Is(err, unix.ENOENT) {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+		if cur != dfd {
+			_ = unix.Close(cur)
+		}
+		cur = next
+	}
+	got, err := readlinkAt(cur, parts[len(parts)-1])
+	return errors.Is(err, unix.ENOENT) || err == nil && got == consumerTarget(c)
+}
+
+// linkConsumers makes each consumer path that is not there the link to
+// it in the current generation, with the directories on the way (open to
+// every user). A path that is something else is left as it is, and said.
+func linkConsumers(dfd int, consumers []string) {
+	for _, c := range consumers {
+		if err := linkConsumer(dfd, c); err != nil {
+			fmt.Printf("nvsnap: %s is not the seed's link (%v); that cache is the engine's own and starts cold\n", c, err)
+		}
+	}
+}
+
+func linkConsumer(dfd int, c string) error {
+	parts := strings.Split(c, "/")
+	cur := dfd
+	defer func() {
+		if cur != dfd {
+			_ = unix.Close(cur)
+		}
+	}()
+	for _, p := range parts[:len(parts)-1] {
+		made := unix.Mkdirat(cur, p, 0o777) == nil
+		next, err := noLinkAt(cur, p, unix.O_RDONLY|unix.O_DIRECTORY)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if made {
+			_ = unix.Fchmod(next, 0o777)
+		}
+		if cur != dfd {
+			_ = unix.Close(cur)
+		}
+		cur = next
+	}
+	base, want := parts[len(parts)-1], consumerTarget(c)
+	got, err := readlinkAt(cur, base)
+	switch {
+	case err == nil && got == want:
+		return nil
+	case err == nil:
+		return fmt.Errorf("a link to %q", got)
+	case errors.Is(err, unix.ENOENT):
+		if err := unix.Symlinkat(want, cur, base); err != nil {
+			return err
+		}
+		return unix.Fsync(cur)
+	default:
+		return errors.New("not a link")
+	}
+}
+
+// readlinkAt is readlinkat(2) of name in dir.
+func readlinkAt(dir int, name string) (string, error) {
+	buf := make([]byte, 4096)
+	n, err := unix.Readlinkat(dir, name, buf)
+	if err != nil {
+		return "", err
+	}
+	if n == len(buf) {
+		return "", unix.ENAMETOOLONG
+	}
+	return string(buf[:n]), nil
+}
+
+// dirNames lists the directory open at fd.
+func dirNames(fd int) ([]string, error) {
+	dup, err := unix.Openat(fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(dup), ".")
+	defer func() { _ = f.Close() }()
+	return f.Readdirnames(-1)
+}
+
+// removeAllAt removes name from dir, and everything under it, by
+// descriptor: no link is followed, a link is removed itself.
+func removeAllAt(dir int, name string) error {
+	err := unix.Unlinkat(dir, name, 0)
+	if err == nil || errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	if !errors.Is(err, unix.EISDIR) && !errors.Is(err, unix.EPERM) {
+		return err
+	}
+	fd, err := noLinkAt(dir, name, unix.O_RDONLY|unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	_ = unix.Fchmod(fd, 0o700) // its entries can be removed
+	names, err := dirNames(fd)
+	var first error
+	if err != nil {
+		first = err
+	}
+	for _, n := range names {
+		if err := removeAllAt(fd, n); err != nil && first == nil {
+			first = err
+		}
+	}
+	_ = unix.Close(fd)
+	if err := unix.Unlinkat(dir, name, unix.AT_REMOVEDIR); err != nil && !errors.Is(err, unix.ENOENT) && first == nil {
+		first = err
+	}
+	return first
+}
+
+func randomHex() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err) // crypto/rand does not fail on Linux
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func sortedKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// seedSource is what identifies the capture a seed copies: its ready
+// marker's identity and its manifest's bytes.
+type seedSource struct {
+	marker   markerID
+	manifest []byte
+}
+
+// identity is the source record a generation of s holds.
+func (s seedSource) identity() []byte {
+	sum := sha256.Sum256(s.manifest)
+	return fmt.Appendf(nil, "marker %d %d %d\nmanifest %x\n", s.marker.dev, s.marker.ino, s.marker.mtime, sum)
+}
+
+// markerID is a file's identity and last change: a marker withdrawn and
+// written again is another file, or the same one changed later.
+type markerID struct {
+	dev, ino uint64
+	mtime    int64
+}
+
+func readMarkerID(p string) (markerID, error) {
+	fi, err := os.Stat(p)
+	if err != nil {
+		return markerID{}, err
+	}
+	id := markerID{mtime: fi.ModTime().UnixNano()}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		id.dev, id.ino = uint64(st.Dev), st.Ino //nolint:unconvert // Dev is not uint64 on every platform
+	}
+	return id, nil
+}
+
+// readSeedSource reads the identity of the capture behind marker and
+// manifest; either may be unset. The manifest is read with its cap.
+func readSeedSource(marker, manifest string) (seedSource, error) {
+	var s seedSource
+	var err error
+	if marker != "" {
+		if s.marker, err = readMarkerID(marker); err != nil {
+			return s, err
+		}
+	}
+	if manifest != "" {
+		if s.manifest, err = readCapped(manifest, maxManifestBytes); err != nil {
+			return s, err
+		}
+	}
+	return s, nil
+}
+
+// readCapped reads the regular file p whole, if it is at most max bytes:
+// its size is checked before anything is read, and no more than max+1
+// bytes are, so a large or sparse file is refused, not allocated.
+func readCapped(p string, max int64) ([]byte, error) {
+	f, err := os.Open(p) //nolint:gosec // the init container's own read-only mount
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return readCappedFile(f, max)
+}
+
+func readCappedFile(f *os.File, max int64) ([]byte, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", f.Name())
+	}
+	if fi.Size() > max {
+		return nil, fmt.Errorf("%s is %d bytes, more than %d", f.Name(), fi.Size(), max)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, fmt.Errorf("%s is more than %d bytes", f.Name(), max)
+	}
+	return b, nil
+}
+
+// seedManifest is what a seed reads of a capture's manifest.
+type seedManifest struct {
+	Format string `json:"format"`
+	Files  []struct {
+		Path string `json:"path"`
+		Size int64  `json:"size"`
+	} `json:"files"`
+	Dirs  []string          `json:"dirs"`
+	Links map[string]string `json:"links"`
+}
+
+// parseSeedManifest reads a capture's manifest and refuses one a
+// generation cannot hold as it is: of another format (a capture from when
+// the cachedir was HOME may hold credentials), a path that is not clean
+// and under the cachedir, a name longer than NAME_MAX, a file or link
+// outside the compile caches (consumers), a link at or above a compile
+// cache's own path, two entries of one path, or an entry under a link.
+func parseSeedManifest(b []byte, consumers []string) (seedManifest, error) {
+	var m seedManifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		return m, fmt.Errorf("the manifest cannot be read: %v", err)
+	}
+	if m.Format != "compile-caches" {
+		return m, errors.New("the capture is not of the compile caches only")
+	}
+	under := func(p string, strict bool) bool {
+		for _, c := range consumers {
+			if strings.HasPrefix(p, c+"/") || !strict && p == c {
+				return true
+			}
+		}
+		return false
+	}
+	above := func(p string) bool {
+		for _, c := range consumers {
+			if strings.HasPrefix(c, p+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	seen := map[string]string{}
+	add := func(p, kind string) error {
+		if err := validSeedPath(p); err != nil {
+			return err
+		}
+		if k, dup := seen[p]; dup {
+			return fmt.Errorf("%s is both a %s and a %s in the manifest", p, k, kind)
+		}
+		seen[p] = kind
+		return nil
+	}
+	for _, f := range m.Files {
+		if err := add(f.Path, "file"); err != nil {
+			return m, err
+		}
+		if !under(f.Path, true) || f.Size < 0 {
+			return m, fmt.Errorf("file %s is outside the compile caches", f.Path)
+		}
+	}
+	for _, d := range m.Dirs {
+		if err := add(d, "directory"); err != nil {
+			return m, err
+		}
+		if !under(d, false) && !above(d) {
+			return m, fmt.Errorf("directory %s is outside the compile caches", d)
+		}
+	}
+	for l, target := range m.Links {
+		if err := add(l, "link"); err != nil {
+			return m, err
+		}
+		if !under(l, true) {
+			return m, fmt.Errorf("link %s is not inside a compile cache", l)
+		}
+		if target == "" || len(target) > pathMax || strings.ContainsRune(target, 0) {
+			return m, fmt.Errorf("link %s has no usable target", l)
+		}
+	}
+	for p := range seen {
+		for d := path.Dir(p); d != "."; d = path.Dir(d) {
+			if seen[d] == "link" || seen[d] == "file" {
+				return m, fmt.Errorf("%s is under the %s %s", p, seen[d], d)
+			}
+		}
+	}
+	return m, nil
+}
+
+// validSeedPath refuses a manifest path that is not clean, slash-separated
+// and under the cachedir, or with a name past NAME_MAX.
+func validSeedPath(p string) error {
+	if p == "" || len(p) > pathMax || strings.ContainsRune(p, 0) || !filepath.IsLocal(p) || path.Clean(p) != p || strings.Contains(p, "\\") {
+		return fmt.Errorf("%q is not a path in the cachedir", p)
+	}
+	for _, c := range strings.Split(p, "/") {
+		if len(c) > nameMax {
+			return fmt.Errorf("%q has a name longer than %d bytes", p, nameMax)
+		}
+	}
+	return nil
+}
+
+// seedProblem is why the copy at dst is not the whole, current capture
+// read as before; "" when it is.
+func seedProblem(before seedSource, marker, manifest, dst string, copyErr error) string {
+	if copyErr != nil {
+		return "the copy did not read every entry: " + copyErr.Error()
+	}
+	after, err := readSeedSource(marker, manifest)
+	if err != nil {
+		return "the capture was withdrawn during the copy: " + err.Error()
+	}
+	if after.marker != before.marker || !bytes.Equal(after.manifest, before.manifest) {
+		return "the capture changed during the copy"
+	}
+	if manifest == "" {
+		return ""
+	}
+	var m seedManifest
+	if err := json.Unmarshal(after.manifest, &m); err != nil {
+		return "the manifest cannot be read: " + err.Error()
+	}
+	for _, f := range m.Files {
+		if !filepath.IsLocal(filepath.FromSlash(f.Path)) {
+			return fmt.Sprintf("%q is outside the cache", f.Path)
+		}
+		fi, err := os.Lstat(filepath.Join(dst, filepath.FromSlash(f.Path)))
+		switch {
+		case err != nil:
+			return fmt.Sprintf("%s is missing", f.Path)
+		case !fi.Mode().IsRegular():
+			return fmt.Sprintf("%s is not a regular file", f.Path)
+		case fi.Size() != f.Size:
+			return fmt.Sprintf("%s is %d bytes, the manifest lists %d", f.Path, fi.Size(), f.Size)
+		}
+	}
+	return ""
+}
+
+// beneath resolves paths under a root directory without following a
+// symbolic link in any component (openat2 RESOLVE_BENEATH |
+// RESOLVE_NO_SYMLINKS).
+type beneath struct{ fd int }
+
+const beneathResolve = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS
+
+func openBeneath(root string) (*beneath, error) {
+	fd, err := unix.Open(root, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: root, Err: err}
+	}
+	return &beneath{fd: fd}, nil
+}
+
+func (b *beneath) close() { _ = unix.Close(b.fd) }
+
+// openat2 is unix.Openat2; tests make it fail as a kernel or seccomp
+// profile without it does.
+var openat2 = unix.Openat2
+
+// openat2Missing: openat2 failed with ENOSYS or EPERM once.
+var openat2Missing atomic.Bool
+
+// open opens rel under the root (flags as open(2)). Where openat2 is
+// missing (ENOSYS: a kernel before 5.6) or denied (ENOSYS or EPERM: a
+// seccomp profile), found once per process, rel is walked instead.
+func (b *beneath) open(rel string, flags int) (int, error) {
+	if !openat2Missing.Load() {
+		how := &unix.OpenHow{Flags: uint64(flags | unix.O_CLOEXEC), Resolve: beneathResolve} //nolint:gosec // flags are non-negative
+		if flags&unix.O_CREAT != 0 {
+			how.Mode = 0o644
+		}
+		fd, err := openat2(b.fd, rel, how)
+		if err == nil {
+			return fd, nil
+		}
+		if !errors.Is(err, unix.ENOSYS) && !errors.Is(err, unix.EPERM) {
+			return -1, &fs.PathError{Op: "openat2", Path: rel, Err: err}
+		}
+		openat2Missing.Store(true)
+	}
+	fd, err := b.walk(rel, flags)
+	if err != nil {
+		return -1, &fs.PathError{Op: "openat", Path: rel, Err: err}
+	}
+	return fd, nil
+}
+
+// walk opens rel one component at a time from the root, each directory
+// with openat O_NOFOLLOW, as openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS
+// resolves it: a link anywhere on the way, the last component included,
+// is refused with ELOOP, and ".." with EXDEV.
+func (b *beneath) walk(rel string, flags int) (int, error) {
+	if rel == "." {
+		return unix.Openat(b.fd, ".", flags|unix.O_CLOEXEC, 0)
+	}
+	parts := strings.Split(rel, "/")
+	dir := b.fd
+	defer func() {
+		if dir != b.fd {
+			_ = unix.Close(dir)
+		}
+	}()
+	for i, c := range parts {
+		if c == "" || c == "." || c == ".." {
+			return -1, unix.EXDEV
+		}
+		if i == len(parts)-1 {
+			return noLinkAt(dir, c, flags)
+		}
+		next, err := noLinkAt(dir, c, unix.O_PATH|unix.O_DIRECTORY)
+		if err != nil {
+			return -1, err
+		}
+		if dir != b.fd {
+			_ = unix.Close(dir)
+		}
+		dir = next
+	}
+	return -1, unix.EINVAL // not reached: rel has a last component
+}
+
+// noLinkAt opens name in dir without following it: a link is ELOOP,
+// whatever the flags (O_PATH|O_NOFOLLOW would open the link itself,
+// O_DIRECTORY|O_NOFOLLOW would say ENOTDIR). O_CREAT creates with 0644.
+func noLinkAt(dir int, name string, flags int) (int, error) {
+	isLink := func() bool {
+		var st unix.Stat_t
+		return unix.Fstatat(dir, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && st.Mode&unix.S_IFMT == unix.S_IFLNK
+	}
+	fd, err := unix.Openat(dir, name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o644)
+	if err != nil {
+		if (errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP)) && isLink() {
+			return -1, unix.ELOOP
+		}
+		return -1, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		_ = unix.Close(fd)
+		return -1, err
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		_ = unix.Close(fd)
+		return -1, unix.ELOOP
+	}
+	return fd, nil
+}
+
+// parent opens rel's directory (O_PATH) and returns it with rel's name.
+func (b *beneath) parent(rel string) (int, string, error) {
+	fd, err := b.open(filepath.Dir(rel), unix.O_PATH|unix.O_DIRECTORY)
+	return fd, filepath.Base(rel), err
+}

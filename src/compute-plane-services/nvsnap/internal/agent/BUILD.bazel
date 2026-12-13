@@ -210,6 +210,7 @@ go_test(
         "cachedir_capture_followups_test.go",
         "cachedir_fetch_test.go",
         "cachedir_ownership_test.go",
+        "cachedir_release_test.go",
         "capture_candidate_test.go",
         "capture_disk_test.go",
         "capture_hold_test.go",
@@ -344,6 +345,7 @@ go_test(
         "restoreoverlay_integration_test.go",
         "restoreoverlay_test.go",
         "resume_guard_test.go",
+        "review_cachedir_capture_test.go",
         "rootfs_diff_test.go",
         "rootfs_wholerootfs_guard_test.go",
         "rootfsonly_integration_test.go",
@@ -379,6 +381,7 @@ go_test(
     embed = [":agent"],
     env = {"NVSNAP_HELPER_RLOCATION": "$(rlocationpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [
+        "//src/compute-plane-services/nvsnap/internal/cachedirlayout",
         "//src/compute-plane-services/nvsnap/internal/capturehold",
         "//src/compute-plane-services/nvsnap/internal/checkpointstore",
         "//src/compute-plane-services/nvsnap/internal/containerd",

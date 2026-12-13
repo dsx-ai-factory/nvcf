@@ -32,20 +32,16 @@ func withOpenat2(t *testing.T, errno unix.Errno) *atomic.Int64 {
 	return calls
 }
 
-// Without openat2 a seed still promotes, undoes a killed promotion and
-// refuses a journal through a link: paths are walked one component at a
-// time from the root, no link followed. openat2 is tried once.
+// Without openat2 a generation seed still copies, links and flips: paths
+// are walked one component at a time from the root, no link followed.
+// openat2 is tried once.
 func TestSeedWithoutOpenat2(t *testing.T) {
 	for _, errno := range []unix.Errno{unix.ENOSYS, unix.EPERM} {
 		t.Run(errno.Error(), func(t *testing.T) {
 			calls := withOpenat2(t, errno)
-			t.Run("promotion", TestSeedAcceptedReplacesWhatItCopies)
-			t.Run("promotion over directories", TestSeedPromotionThatFailsGivesMergedDirectoriesTheirMode)
-			t.Run("failed part way is undone", TestSeedPromotionThatFailsPartWayIsUndone)
-			t.Run("killed then undone", TestSeedKilledMidPromotionIsUndoneByTheNextSeed)
-			t.Run("killed during the undo", TestSeedKilledDuringTheUndoIsUndone)
-			t.Run("replay through a link", TestSeedJournalReplayNeverFollowsLinks)
-			t.Run("move through a link", TestSeedDoesNotMoveThroughALink)
+			t.Run("whole", TestGenSeedKeepsAWholeCapture)
+			t.Run("links", TestGenSeedLinksAndFilesFlipTogether)
+			t.Run("planted links", TestGenSeedNeverWritesThroughAPlantedLink)
 			if n := calls.Load(); n != 1 {
 				t.Errorf("openat2 was tried %d times; want once", n)
 			}
@@ -111,38 +107,5 @@ func TestBeneathWalkRefusesLinks(t *testing.T) {
 		if tc.want == nil && err != nil || tc.want != nil && !errors.Is(err, tc.want) {
 			t.Errorf("open %s (%#x): %v; want %v", tc.rel, tc.flags, err, tc.want)
 		}
-	}
-}
-
-// A move that makes no step (its first open fails) leaves nothing behind:
-// no staging copy, no aside and no journal; the destination is as it was
-// and the next seed seeds.
-func TestSeedWhoseMoveMakesNothingKeepsNothing(t *testing.T) {
-	tree, manifest, marker := seedContents(t, map[string]string{"a.py": "new module"})
-	dst := t.TempDir()
-	writeTree(t, dst, map[string]string{"a.py": "old module"})
-	was := snapshot(t, dst)
-	withOpenat2(t, unix.EIO) // neither ENOSYS nor EPERM: no walk, every open fails
-	seed(t, tree, manifest, marker, dst)
-	if left, _ := filepath.Glob(filepath.Join(dst, seedStagingPrefix+"*")); len(left) != 0 {
-		t.Errorf("kept after a move that made nothing: %v", left)
-	}
-	sameSnapshot(t, snapshot(t, dst), was)
-	openat2 = unix.Openat2
-	seed(t, tree, manifest, marker, dst)
-	if b, err := os.ReadFile(filepath.Join(dst, "a.py")); err != nil || string(b) != "new module" {
-		t.Errorf("the next seed: a.py %q, %v", b, err)
-	}
-}
-
-// A change counts as made once it is tried, even when it fails (it may
-// be part made: an owner set, a mode not): a run whose first step is a
-// failed change is undone, never treated as one that made nothing.
-func TestSeedRunCountsAFailedChangeAsMade(t *testing.T) {
-	root := t.TempDir()
-	j := seedJournal{Steps: []seedStep{{To: "missing", Src: ".", Meta: &seedMeta{Mode: 0o755}}}}
-	made, err := j.run(root, true)
-	if err == nil || made != 1 {
-		t.Errorf("run: made %d, %v; want 1 and an error", made, err)
 	}
 }

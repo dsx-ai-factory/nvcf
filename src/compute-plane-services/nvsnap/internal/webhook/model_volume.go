@@ -798,7 +798,7 @@ func (m *Mutator) modelCacheEnvPatches(ctx context.Context, pod *corev1.Pod, mai
 		return patches // the pod brought its own volume there; nothing to seed into
 	}
 	if fallback {
-		return append(patches, m.fallbackPatches(pod, main, fb)...)
+		return append(patches, m.fallbackPatches(pod, main, fb, patches)...)
 	}
 	return m.cacheVolumePatches(ctx, pod, main, m.logger().WithFields(logrus.Fields{"pod": election.PodIdentity(pod), "model": uri}), patches)
 }

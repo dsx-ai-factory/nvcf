@@ -208,14 +208,41 @@ takes CRIU's `inventory.img`.
 Restore, for a rank whose capture is complete:
 
 - the webhook mounts `<checkpoint dir>/cachedir-<key>-<n>` read-only, plus a per-capture ready directory, and adds an
-  init container that waits for the ready marker, copies the tree into the pod's cachedir (and the model, when
-  present) and makes the manifest's links;
+  init container that waits for the ready marker and seeds the capture into the pod's cachedir as a generation (below).
+  The init container mounts the cachedir exactly as the app mounts it (the same volume and `subPath`); an app mount
+  it cannot match (read-only, `subPathExpr`, or more than one) gets no seed, and the pod starts cold
+  (`cachedirWriteMount`);
 - the agent on the pod's node fetches the capture (`EnsureLocal`) and writes the marker; the capturing node writes it
   when the capture completes;
 - past 15 minutes without the marker, the init container copies nothing and the engine starts and compiles as usual.
 
 The pod mounts only its capture and marker directory, never the checkpoint directory. No new process, port or pod.
 The checkpoint reaper retires captures no record names.
+
+The seed (`cmd/nvsnap-helper/seed.go`) never changes what the engine reads file by file. It builds a new generation
+in a private directory and switches to it with one rename:
+
+```text
+<cachedir>/.nvsnap-seed/                      the helper's; refused if a link, another owner's, or writable by others
+<cachedir>/.nvsnap-seed/gen-<16 hex>/         made with mkdirat 0700; opened 0755 only when whole
+    tree/<compile cache>/...                  the copy, the manifest's links, every compile cache directory
+    .nvsnap-seeded                            the index of the tree's files
+    source                                    the capture it is of (marker identity, manifest digest)
+<cachedir>/.nvsnap-seed/current -> gen-<hex>  symlinkat under a random name, then renameat over current
+<cachedir>/<compile cache> -> ../.nvsnap-seed/current/tree/<compile cache>   made once, never rewritten
+```
+
+A compile cache is a path of `cachedirlayout.CompileDirs` (`cache/torchinductor`, `cache/.triton/cache`,
+`cache/.cache/vllm`, `cache/.nv/ComputeCache`): the env points there, and the helper makes each the link above once
+a `current` exists. A compile cache path that is already something else (the engine's own directory after a cold
+start, a link elsewhere) is left alone and that cache starts cold; if all of them are, nothing is seeded. The seed of
+the capture `current` is already of does nothing, so a restarted init container keeps what the engine added.
+
+Every step's crash leaves a consistent `current`: before the rename the old one (or none), after it the new one, both
+whole and synced; a generation that never became current, and a pointer left unrenamed, are removed by name by the
+next seed and never read. A manifest the generation cannot hold as it is (another format, an unclean path, a name
+past NAME_MAX, an entry outside the compile caches, a link at or above a compile cache, an entry under a link) is
+refused, and so is a manifest over 64 MiB, read with a cap. A seed the helper refuses leaves `current` as it was.
 
 ### 2.8 GPU drivers CRIU cannot serve on
 
@@ -269,6 +296,11 @@ a cluster each configuration would spend up to three captures, each with a faile
 Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2, 2.6, 2.7, 2.8. Not done: 2.4.
 
 ## 4. Tests
+
+- Seed (`cmd/nvsnap-helper`): the helper killed (SIGKILL) at each of its twelve steps, from an empty cachedir and over
+  an earlier generation, then restarted with the capture withdrawn and with it ready, leaves one whole generation
+  current (`seed_kill_test.go`); planted links on every shared path are never followed, oversized and sparse files
+  are refused unread, and bad manifests are refused whole (`seed_gen_test.go`, `seed_review_test.go`).
 
 - Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its
   namespace, is retried by another namespace and not by its own, and spends no attempt

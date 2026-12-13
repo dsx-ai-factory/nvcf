@@ -26,6 +26,7 @@ limitations under the License.
 package rootfsonly
 
 import (
+	"path"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -223,4 +224,43 @@ func ClassifyVolumes(pod *corev1.PodSpec, mainContainer int) []Classified {
 	}
 
 	return out
+}
+
+// CachedirVolume is the volume a cachedir capture reads (Orchestrator,
+// cachedir mode): the emptyDir (not in memory) or hostPath volume the
+// main container mounts at cacheDir itself, whole (no subPath: the capture
+// reads the volume's root). Other mounts of the same volume (the subPath
+// mounts the webhook adds under cacheDir) do not change it. The webhook
+// elects a capturer by this same rule, so a pod it elects is one the
+// capture can read.
+func CachedirVolume(spec *corev1.PodSpec, mainContainer int, cacheDir string) (Classified, bool) {
+	if spec == nil || mainContainer < 0 || mainContainer >= len(spec.Containers) || cacheDir == "" || !classifyMountPath(cacheDir) {
+		return Classified{}, false
+	}
+	var at []corev1.VolumeMount
+	for _, vm := range spec.Containers[mainContainer].VolumeMounts {
+		if path.Clean(vm.MountPath) == path.Clean(cacheDir) {
+			at = append(at, vm)
+		}
+	}
+	if len(at) != 1 || at[0].SubPath != "" || at[0].SubPathExpr != "" {
+		return Classified{}, false
+	}
+	for i := range spec.Volumes {
+		v := &spec.Volumes[i]
+		if v.Name != at[0].Name {
+			continue
+		}
+		cls := Classified{Name: v.Name, MountPath: cacheDir, Kind: VolumeUserData}
+		switch {
+		case v.HostPath != nil:
+			cls.VolumeType, cls.HostPath = "hostPath", v.HostPath.Path
+		case v.EmptyDir != nil && v.EmptyDir.Medium != corev1.StorageMediumMemory:
+			cls.VolumeType = "emptyDir"
+		default:
+			return Classified{}, false
+		}
+		return cls, true
+	}
+	return Classified{}, false
 }

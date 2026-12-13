@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -345,7 +346,7 @@ func TestClaimCachedirRank(t *testing.T) {
 	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(cachedirCaptureStale+time.Minute)); !ok {
 		t.Fatal("a stale capture was not taken over")
 	}
-	if err := c.endCachedirRank(ctx, "k", 0, 42, true); err != nil {
+	if err := c.endCachedirRank(ctx, "k", 0, 42, "g1", true); err != nil {
 		t.Fatal(err)
 	}
 	d := getRecord(t, a, cachedirRecordName("k"))
@@ -355,7 +356,7 @@ func TestClaimCachedirRank(t *testing.T) {
 	if ok, _ := c.claimCachedirRank(ctx, "k", 0, now.Add(time.Hour)); ok {
 		t.Fatal("a complete rank was claimed")
 	}
-	if err := c.endCachedirRank(ctx, "k", 1, 0, false); err != nil {
+	if err := c.endCachedirRank(ctx, "k", 1, 0, "", false); err != nil {
 		t.Fatal(err)
 	}
 	if d := getRecord(t, a, cachedirRecordName("k")); d["rank.1"] != "" {
@@ -515,11 +516,16 @@ func TestCaptureFallbackRank(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); err != nil {
 		t.Fatal("not marked ready on its node")
 	}
-	// A second pod of the rank is not captured again.
+	// A second pod of the rank is not captured again; it is asked again
+	// on a later event, in case the capture is released as unusable.
 	other := pod.DeepCopy()
 	other.UID = "uid-other"
-	if retry, err := c.captureFallbackRank(ctx, other); err != nil || retry {
+	before := getRecord(t, a, cachedirRecordName(key))
+	if retry, err := c.captureFallbackRank(ctx, other); err != nil || !retry {
 		t.Fatalf("second: %v %v", err, retry)
+	}
+	if d := getRecord(t, a, cachedirRecordName(key)); !maps.Equal(d, before) {
+		t.Fatalf("a second pod changed the record: %v -> %v", before, d)
 	}
 }
 

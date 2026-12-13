@@ -18,6 +18,7 @@ limitations under the License.
 package webhook
 
 import (
+	"path"
 	"strconv"
 	"strings"
 
@@ -59,6 +60,38 @@ const SeedIndexFile = ".nvsnap-seeded"
 type volumeAt struct {
 	Volume string
 	Path   string
+	// SubPath is the subtree of the volume mounted at Path: a step that
+	// writes the app's volume mounts exactly what the app mounts
+	// (cachedirWriteMount), never the volume's root.
+	SubPath string
+}
+
+// cachedirWriteMount is where a step that writes the pod's cachedir
+// mounts it: the same volume and subPath as the app's own mount of the
+// cachedir volume at cacheDir, writable. A mount the admission adds
+// itself (added) is the volume's root. ok is false when the app's mount
+// cannot be matched safely: none, more than one, read-only (the app reads
+// a shared volume the step must not write), or a subPathExpr (expanded
+// from the app container's env, which the step does not have). Then
+// nothing is seeded into it and the engine starts cold.
+func cachedirWriteMount(main *corev1.Container, cacheDir string, added bool) (volumeAt, bool) {
+	if added {
+		return volumeAt{Volume: cacheDirVolumeName, Path: cacheDir}, true
+	}
+	var found []corev1.VolumeMount
+	for _, vm := range main.VolumeMounts {
+		if vm.Name == cacheDirVolumeName && path.Clean(vm.MountPath) == path.Clean(cacheDir) {
+			found = append(found, vm)
+		}
+	}
+	if len(found) != 1 {
+		return volumeAt{}, false
+	}
+	vm := found[0]
+	if vm.ReadOnly || vm.SubPathExpr != "" {
+		return volumeAt{}, false
+	}
+	return volumeAt{Volume: vm.Name, Path: cacheDir, SubPath: vm.SubPath}, true
 }
 
 // sweepResources give the sweep real cores and no memory ceiling. Page
@@ -156,7 +189,7 @@ func seedStep(name string, main *corev1.Container, src volumeAt, srcSubdir strin
 		Command: []string{HelperBin, "seed", "--from", from, "--to", to, "--label", label, "--index", SeedIndexFile},
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: src.Volume, MountPath: src.Path, ReadOnly: true},
-			{Name: dst.Volume, MountPath: dst.Path},
+			{Name: dst.Volume, MountPath: dst.Path, SubPath: dst.SubPath},
 			helperMount(),
 		},
 	}

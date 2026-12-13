@@ -135,8 +135,11 @@ func criuFallbackOf(ctx context.Context) (CRIUFallback, bool) {
 // and its ready directory are mounted into an init container that waits
 // for the agent to have the capture whole on the node, then copies it into
 // the cachedir. The pod's containers never see the checkpoint directory.
-// The cachedir volume and its mount are the caller's.
-func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CRIUFallback) []PatchOp {
+// The cachedir volume and its mount are the caller's: prior are the
+// admission's patches so far, which may add them. The seed writes the
+// cachedir as the app mounts it (cachedirWriteMount); a mount it cannot
+// match keeps the capture from being seeded, and the pod starts cold.
+func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CRIUFallback, prior []PatchOp) []PatchOp {
 	mp := newMetaPatcher(pod)
 	patches := mp.annotation(CaptureMethodAnnotation, "cachedir")
 	patches = append(patches, mp.annotation(FallbackReasonAnnotation, fb.Reason)...)
@@ -145,6 +148,12 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	}
 	root := m.CheckpointHostRoot
 	if root == "" {
+		return patches
+	}
+	dst, ok := cachedirWriteMount(main, m.CacheDir, patchesAddVolume(prior, cacheDirVolumeName))
+	if !ok {
+		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
+			Warn("CRIU fallback: the app's cachedir mount cannot be matched (read-only, subPathExpr or more than one); not seeding the capture")
 		return patches
 	}
 	patches = append(patches, mp.annotation(FallbackCaptureAnnotation, fb.Capture)...)
@@ -166,7 +175,7 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	// the pod's scratch and is opened to the engine's user: readable by
 	// all, files writable only by their owner (openToAll).
 	seed := seedStep(fallbackSeedInit, main, volumeAt{Volume: captureVol, Path: fallbackCaptureMount}, FallbackCaptureTree,
-		volumeAt{Volume: cacheDirVolumeName, Path: m.CacheDir}, "", "fallback cache "+fb.Capture, rootPosture, false)
+		dst, "", "fallback cache "+fb.Capture, rootPosture, false)
 	seed.Command = append(seed.Command, "--marker", path.Join(fallbackReadyMount, FallbackReadyFile),
 		"--deadline", strconv.Itoa(fallbackSeedDeadline), "--links", path.Join(fallbackCaptureMount, FallbackManifestFile))
 	seed.VolumeMounts = append(seed.VolumeMounts, corev1.VolumeMount{Name: readyVol, MountPath: fallbackReadyMount, ReadOnly: true})
