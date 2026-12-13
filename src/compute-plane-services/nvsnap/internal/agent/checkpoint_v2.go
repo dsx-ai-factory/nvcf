@@ -925,9 +925,9 @@ func tailOfFile(path string, n int) string {
 	if !ok {
 		return "(no " + filepath.Base(path) + ")"
 	}
-	if k := bytes.LastIndexByte(head, '\n'); k >= 0 {
-		head = head[:k+1]
-	}
+	// A head with no whole line is dropped: joined to the tail, its part
+	// of a line would read as a line the log never had.
+	head = head[:bytes.LastIndexByte(head, '\n')+1]
 	tail, ok := read(st.Size()-tailOfFileWindow-1, tailOfFileWindow+1)
 	if !ok {
 		return "(no " + filepath.Base(path) + ")"
@@ -935,13 +935,16 @@ func tailOfFile(path string, n int) string {
 	return tailOfText(string(head)+string(fromLineStart(tail)), n)
 }
 
-// tailOfText is tailOfFile on a log's content.
+// tailOfText is tailOfFile on a log's content, which its callers bound
+// (tailOfFile's windows, restoreLogTail).
 //
-// The lines kept are redacted (redactLines) before they are joined: the
-// join can hide a secret from the redactor. Only they are: content can be
-// a megabyte.
+// The content is redacted whole before its lines are chosen: a secret
+// may be recognised only with the lines before it (a YAML block scalar's
+// value, under its key and "|"), which a chosen line alone does not have.
+// The lines kept are redacted again (redactLines) before they are joined:
+// the join can hide a secret from the redactor.
 func tailOfText(content string, n int) string {
-	lines := strings.Split(strings.TrimSpace(content), "\n")
+	lines := strings.Split(strings.TrimSpace(redact.String(content)), "\n")
 	// CRIU's first errors name the cause; the tail is how it gave up
 	// ("Unfreezing tasks", "Dumping FAILED"). Report both.
 	var first []string

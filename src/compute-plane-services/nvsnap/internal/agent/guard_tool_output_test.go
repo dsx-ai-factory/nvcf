@@ -67,8 +67,8 @@ func TestGuardToolOutputIsBounded(t *testing.T) {
 	}
 }
 
-// tailOfFile reads only the end of a log: a 32 MiB log costs about its
-// window, not its size.
+// tailOfFile reads only the start and the end of a log: a 32 MiB log
+// costs about its windows, not its size.
 func TestTailOfFileReadsOnlyItsWindow(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "dump.log")
 	body := "(00.0) Error (criu/cr-dump.c:9): the first error\n" + strings.Repeat("(00.000001) filler line of a long CRIU log\n", (32<<20)/43) + "(00.1) Error (criu/cr-dump.c:1): the last error\n(00.2) Dumping FAILED.\n"
@@ -80,7 +80,9 @@ func TestTailOfFileReadsOnlyItsWindow(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	got := tailOfFile(p, 6)
 	runtime.ReadMemStats(&after)
-	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 4<<20 {
+	// Its windows (128 KiB) are redacted whole, which allocates a few MiB
+	// whatever the log's size; a whole read is at least the log's 32 MiB.
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 16<<20 {
 		t.Errorf("tailOfFile of a 32 MiB log allocated %d bytes", alloc)
 	}
 	if !strings.Contains(got, "Dumping FAILED") || !strings.Contains(got, "the last error") || !strings.Contains(got, "first errors: (00.0) Error (criu/cr-dump.c:9): the first error") {
@@ -95,5 +97,28 @@ func TestTailOfFileReadsOnlyItsWindow(t *testing.T) {
 	}
 	if got := tailOfFile(small, 6); !strings.Contains(got, "one") || !strings.Contains(got, "two") {
 		t.Errorf("tailOfFile of a short log = %q", got)
+	}
+}
+
+// A first error that is a YAML block scalar's value line is redacted with
+// its key: the content is redacted whole before its lines are chosen.
+func TestTailOfTextRedactsWithContext(t *testing.T) {
+	log := "(00.0) config:\npassword: |\n  (00.1) Error (criu/x.c:1): QzBlockSecret\n" +
+		strings.Repeat("(00.2) filler\n", 20) + "(00.3) Dumping FAILED.\n"
+	if got := tailOfText(log, 6); strings.Contains(got, "QzBlockSecret") || !strings.Contains(got, "Dumping FAILED") {
+		t.Errorf("tailOfText = %q", got)
+	}
+}
+
+// A log whose first window holds no whole line drops it: no part of a
+// line is joined to the tail.
+func TestTailOfFileDropsAHeadWithNoWholeLine(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "dump.log")
+	body := "(00.0) Error (criu/x.c:1): " + strings.Repeat("x", 3*tailOfFileWindow) + "QzHeadEnd\n" + strings.Repeat("(00.1) filler\n", 10000) + "(00.2) Dumping FAILED.\n"
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := tailOfFile(p, 6); strings.Contains(got, "xxx") || !strings.Contains(got, "Dumping FAILED") {
+		t.Errorf("tailOfFile = %q", got[:min(len(got), 200)])
 	}
 }

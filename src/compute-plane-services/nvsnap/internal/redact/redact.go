@@ -81,7 +81,9 @@ import (
 	"io"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 )
 
 // Mark replaces what String removes.
@@ -247,37 +249,109 @@ const (
 	ndValue = `\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:(\\")|\\?(\r?)$)`
 )
 
-// mdValue is a value quoted by q whose quotes are escaped more than once
-// (\\\"…\\\": JSON in a JSON string in a JSON string, or %q of an error
-// that quotes JSON): its opening run of backslashes and q is in its
-// rule's group 1; it is closed only by a run of them before q (group 2),
-// so the other quote is part of it (horse's); unclosed, it runs to its
-// line's end. ndValue reads one level of escape; this one, any.
-func mdValue(q string) string {
-	return `(?:[^` + q + `\\\r\n]|\\+[^` + q + `\\\r\n])*(?:(\\+` + q + `)|\\*(\r?)$)`
+// mdValue is a value quoted by q whose quotes are escaped (\\\"…\\\": JSON
+// in a JSON string in a JSON string, or %q of an error that quotes JSON),
+// opened by a run of k backslashes and q (its rule's group 1). A quote
+// escaped deeper than its own is part of it, as is the other quote
+// (horse's); one escaped as deep or less closes it (group 2: its own
+// string's end, or the end of one around it). A quote not escaped at all
+// (none, or only escaped backslashes before it) is no quote of its string
+// or of one around it: the value is unclosed, and an unclosed value runs
+// to its line's end (group 4 is its \r), so a record a broken quote ran
+// into goes with it. The close is group 3, named close (quotedValues).
+//
+// Deeper is read as JSON decodes a run of r backslashes before q: when k
+// is 2^d-1 (JSON nested d deep), r = m(2k+2)+2k+1 (m escaped backslashes,
+// then a quote one level deeper), and not escaped is r even; any other k,
+// deeper is r > k and not escaped is r = 0. A run of backslashes is read whole: the value's other parts do
+// not end in one. k < 0 is any depth: closed by any run before q.
+//
+// A value that is Mark already is closed by the quote after it, however
+// it is escaped (group 2): String's next pass reads its own output, where
+// another rule may have written the close as it reads it.
+func mdValue(q string, k int) string {
+	inner, close := `\\{`+strconv.Itoa(k+1)+`,}`+q, `\\{1,`+strconv.Itoa(k)+`}`+q
+	switch {
+	case k < 0:
+		inner, close = `\\+[^`+q+`\\\r\n]`, `\\+`+q
+	case k&(k+1) == 0:
+		inner, close = `(?:\\{`+strconv.Itoa(2*k+2)+`})*\\{`+strconv.Itoa(2*k+1)+`}`+q, `\\(?:\\\\)*`+q
+	}
+	return `(?:` + regexp.QuoteMeta(Mark) + `(\\*` + q + `)|(?:[^` + q + `\\\r\n]|\\+[^` + q + `\\\r\n]|` + inner +
+		`)*(?:(?P<close>` + close + `)|[^\r\n]*?(\r?)$))`
 }
 
-// escapedQuotedRule is a rule of escapedQuotedRules: keyed is whether its
+// escapedQuotedRule is a rule of escapedQuotedRulesAt: keyed is whether its
 // key is keySepGap's (quotedValues).
 type escapedQuotedRule struct {
 	re    *regexp.Regexp
 	keyed bool
 }
 
-// escapedQuotedRules replace, before quotedRules, a value whose opening
-// quote has a run of backslashes before it (\\\"password\\\":\\\"v w\\\"),
+// maxEscapeDepth is the deepest escape escapedQuotedRulesAt reads a value's
+// depth at (JSON nested 5 times is 31 backslashes); a value opened deeper
+// is closed by any escaped quote (mdValue's k < 0).
+const maxEscapeDepth = 32
+
+// escapedQuotedRulesAt are the rules that replace, before quotedRules, a
+// value opened by a run of k backslashes and a quote (k < 0: any run),
 // after each key of quotedRules, for each quote. The key's own closing
-// quote may be escaped any number of times too (keySepGap's \\*).
-var escapedQuotedRules = func() []escapedQuotedRule {
-	var rules []escapedQuotedRule
-	for i, key := range []string{envWholeKey, `(?i:` + keySepGap + `)`, `(?i:` + flagKey + `(?:(?:\s|\\[nrt])+|=` + gap + `))`,
-		`(?i:` + dockerPassKy + `(?:(?:[ \t]|\\t)+|=))`} {
-		for _, q := range []string{`"`, `'`} {
-			rules = append(rules, escapedQuotedRule{regexp.MustCompile(`(?m)(` + key + `\\+` + q + `)` + mdValue(q)), i == 1})
+// quote may be escaped any number of times (keySepGap's \\*). Go's
+// regexp has no backreference, so each depth has its rules, compiled
+// the first time a text holds it (escapeDepths).
+func escapedQuotedRulesAt(k int) []escapedQuotedRule {
+	c := &escapedRuleCache[k+1]
+	c.once.Do(func() {
+		run := `\\+`
+		if k >= 0 {
+			run = `\\{` + strconv.Itoa(k) + `}`
+		}
+		for i, key := range []string{envWholeKey, `(?i:` + keySepGap + `)`, `(?i:` + flagKey + `(?:(?:\s|\\[nrt])+|=` + gap + `))`,
+			`(?i:` + dockerPassKy + `(?:(?:[ \t]|\\t)+|=))`} {
+			for _, q := range []string{`"`, `'`} {
+				c.rules = append(c.rules, escapedQuotedRule{regexp.MustCompile(`(?m)(` + key + run + q + `)` + mdValue(q, k)), i == 1})
+			}
+		}
+	})
+	return c.rules
+}
+
+// escapedRuleCache holds escapedQuotedRulesAt(k) at k+1.
+var escapedRuleCache [maxEscapeDepth + 2]struct {
+	once  sync.Once
+	rules []escapedQuotedRule
+}
+
+// escapeDepths are the lengths of the runs of backslashes before a quote
+// in s, ascending, those up to maxEscapeDepth; deeper is whether s holds
+// a longer one.
+func escapeDepths(s string) (depths []int, deeper bool) {
+	var seen [maxEscapeDepth + 1]bool
+	for i := 0; i < len(s); {
+		if s[i] != '\\' {
+			i++
+			continue
+		}
+		j := i
+		for j < len(s) && s[j] == '\\' {
+			j++
+		}
+		if j < len(s) && (s[j] == '"' || s[j] == '\'') {
+			if n := j - i; n <= maxEscapeDepth {
+				seen[n] = true
+			} else {
+				deeper = true
+			}
+		}
+		i = j
+	}
+	for n, ok := range seen {
+		if ok {
+			depths = append(depths, n)
 		}
 	}
-	return rules
-}()
+	return depths, deeper
+}
 
 // quotedRules replace a quoted value after a key that names a secret,
 // whole, before the text is cut into segments: a quoted value may hold
@@ -341,7 +415,13 @@ const keyedQuotedRules = 3
 // a quoted "value" on the line after its key's that is a key itself (a
 // ":", "=" or "=>" follows it: pass:\n"credentials": "…") is kept, and
 // searched again from its quote.
+//
+// The value's close is re's group 2, or its group named close.
 func quotedValues(s string, re *regexp.Regexp, with string, keyed bool) string {
+	cl := 2
+	if i := re.SubexpIndex("close"); i > 0 {
+		cl = i
+	}
 	var b strings.Builder
 	for pos := 0; ; {
 		m := re.FindStringSubmatchIndex(s[pos:])
@@ -358,7 +438,7 @@ func quotedValues(s string, re *regexp.Regexp, with string, keyed bool) string {
 			pos += m[3]
 			continue
 		}
-		if m[4] >= 0 && trailingKeyRE.MatchString(s[pos+m[3]:pos+m[4]]) {
+		if m[2*cl] >= 0 && trailingKeyRE.MatchString(s[pos+m[3]:pos+m[2*cl]]) {
 			// Its closing quote follows a key and its separator (token='a
 			// \nsecret='v'): it is that key's value's opening quote, past a
 			// record's end, not this value's close. This value is not
@@ -447,8 +527,14 @@ func beforeSegments(s string) string {
 	// One escape before a quote is quotedRules' (ndValue); these read
 	// two or more, so they run only on text that holds a doubled one.
 	if strings.Contains(s, `\\"`) || strings.Contains(s, `\\'`) {
-		for _, r := range escapedQuotedRules {
-			s = quotedValues(s, r.re, "${1}"+Mark+"${2}${3}", r.keyed)
+		depths, deeper := escapeDepths(s)
+		if deeper {
+			depths = append(depths, -1)
+		}
+		for _, k := range depths {
+			for _, r := range escapedQuotedRulesAt(k) {
+				s = quotedValues(s, r.re, "${1}"+Mark+"${2}${3}${4}", r.keyed)
+			}
 		}
 	}
 	for i, r := range quotedRules {

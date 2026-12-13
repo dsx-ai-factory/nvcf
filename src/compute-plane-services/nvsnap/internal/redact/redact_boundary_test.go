@@ -40,7 +40,7 @@ var boundaryFields = []string{"password: %s", "password=%s", "api_key: %s", "tok
 	`secret: | # escaped\n  %s\n`,
 	// JSON escaped twice or more, and a key after an escaped break or tab;
 	// each value after a space, so a value cut at one is caught.
-	`{\\\"password\\\":\\\"w %s\\\"}`, `\\\"client_secret\\\": %s`, `\\\\\\\"token\\\\\\\": \\\\\\\"w %s\\\\\\\"`, `{\\\"password\\\":\\\"horse's %s\\\"}`, `{\\'password\\':\\'say "hi" %s\\'}`,
+	`{\\\"password\\\":\\\"w %s\\\"}`, `\\\"client_secret\\\": %s`, `\\\\\\\"token\\\\\\\": \\\\\\\"w %s\\\\\\\"`, `{\\\"password\\\":\\\"horse's %s\\\"}`, `{\\'password\\':\\'say "hi" %s\\'}`, `{\\\"password\\\":\\\"a \\\\\\\"q\\\\\\\" %s\\\"}`,
 	`\npass: 'w %s'`, `\tpass: "w %s"`, `\rpass => "w;%s"`}
 
 // boundaryRecord is a record of two credential fields, separated by
@@ -396,9 +396,48 @@ func TestStringEscapedValueClosesOnItsOwnQuote(t *testing.T) {
 		`{\\\"password\\\":\\\"QzFirst correct horse's QzTail\\\"}`,
 		`{\\'password\\':\\'QzFirst say "hi" QzTail\\'}`,
 		`x --password \\\"QzFirst it's QzTail\\\" y`,
+		// A quote escaped deeper than the value's own is part of it.
+		`{\\\"password\\\":\\\"QzFirst \\\\\\\"quoted\\\\\\\" QzTail\\\"}`,
+		`{\\'password\\':\\'QzFirst \\\\\\'in\\\\\\' QzTail\\'}`,
+		// A quote escaped less than its own does not close it: to its
+		// line's end.
+		`{\\\"password\\\":\\\"QzFirst QzTail"} rest`,
+		// Opened deeper than maxEscapeDepth: closed by any escaped quote.
+		`{` + strings.Repeat(`\`, 40) + `"password` + strings.Repeat(`\`, 40) + `":` + strings.Repeat(`\`, 40) + `"QzFirst QzTail` + strings.Repeat(`\`, 40) + `"}`,
 	} {
 		if got := String(s); strings.Contains(got, "Qz") {
 			t.Errorf("String(%s) = %s", s, got)
 		}
+	}
+}
+
+// escapeDepths reads each run of backslashes before a quote whole.
+func TestEscapeDepths(t *testing.T) {
+	d, deeper := escapeDepths(`a\"b\\\'c\\\\x\\\\\\\"` + strings.Repeat(`\`, maxEscapeDepth+1) + `"`)
+	if fmt.Sprint(d) != "[1 3 7]" || !deeper {
+		t.Errorf("escapeDepths = %v, %v; want [1 3 7], true", d, deeper)
+	}
+}
+
+// A value is closed at its own depth: what follows it is kept.
+func TestStringEscapedValueKeepsTheNextField(t *testing.T) {
+	for _, s := range []string{
+		`{\\\"password\\\":\\\"QzA \\\\\\\"in\\\\\\\" w\\\",\\\"user\\\":\\\"bob\\\"}`,
+		`{\"msg\":\"{\\\"password\\\":\\\"QzA w\\\"}\",\"user\":\"bob\"}`,
+		`{\"msg\":\"{\\\"password\\\":\\\"QzA w\\\",\\\"user\\\":\\\"bob\\\"}\"}`,
+	} {
+		if got := String(s); strings.Contains(got, "QzA") || strings.Contains(got, " w") || !strings.Contains(got, "bob") {
+			t.Errorf("String(%s) = %s", s, got)
+		}
+	}
+}
+
+// A value opened at an escape depth JSON does not make (two backslashes)
+// closes on a quote escaped as deep or less, and the field after it is
+// kept; one escaped deeper is part of it.
+func TestStringEscapedValueOddDepth(t *testing.T) {
+	s := `{\\'password\\':\\'QzA \\\\'in\\\\' w\\',\\'user\\':\\'bob\\'}`
+	if got := String(s); strings.Contains(got, "QzA") || strings.Contains(got, "in") || !strings.Contains(got, "bob") {
+		t.Errorf("String(%s) = %s", s, got)
 	}
 }
