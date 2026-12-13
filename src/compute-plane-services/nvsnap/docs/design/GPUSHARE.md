@@ -765,6 +765,15 @@ bundles its own), and each user must reach its own. DEVX (mlx5dv) channel
 files are counted in that message, but alone they refuse nothing (UCX's IB
 transport keeps one).
 
+Which RDMA files are NCCL's or UCX's (the lists `quiesce`, the `mx` and
+`nixl` pauses and the net-plugin check leave out) is advisory only. A
+wrong list can only make one of those steps refuse, or let it pass to a
+later check. It never decides that `release` succeeded, and it never picks
+a file to close. `release` counts RDMA with nothing left out (after NCCL's
+verbs close). A host test (`test_attribution_advisory.py`) reads the
+sources and fails when anything `release` can reach uses the lists, or
+when a value from them is closed.
+
 NCCL GIN, RMA and net plugins (`docker/agent/gpushare/nvsnap_rdma_users.c`)
 are refused at the start of `quiesce`, before any gate closes, so the
 workload runs on unchanged and the capture rolls back cold. gpushare sees

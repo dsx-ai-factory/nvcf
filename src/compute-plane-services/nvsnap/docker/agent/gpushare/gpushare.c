@@ -1738,6 +1738,12 @@ static int rdma_files(int *open, int *mapped, int *devx, int nccl)
     return r;
 }
 
+/* Every RDMA device file open and every mapping of a device, with nothing
+ * left out: the only scan whose result may let a step go on (design
+ * 4188-4189 R3). NCCL's and UCX's lists (rdma_files with nccl set) are
+ * advisory: they may only refuse early. -1 (errno set) as rdma_scan. */
+static int rdma_all(int *open, int *mapped, int *devx) { return rdma_scan(open, mapped, devx, NULL, 0); }
+
 /* nvsnap_rdma_users.c: the objects that link libibverbs; NCCL GIN or RMA
  * in use, or a net plugin holding RDMA (outside the state lock: they
  * resolve addresses); NIC doorbells registered for GPU access (the state
@@ -2035,7 +2041,7 @@ static void do_release(char *reply, size_t n, const char *args)
      * number and the library's copy, received close-on-exec) was closed in
      * its place. NCCL's verbs are gone and cannot run again: fail closed,
      * for good, before any memory goes (invariant 5; see ibv_doomed_here). */
-    if (nccl && (rdma_files(&lo, &lm, NULL, 0) < 0 || lo || lm)) {
+    if (nccl && (rdma_all(&lo, &lm, NULL) < 0 || lo || lm)) {
         ibv_doomed_here = 1;
         snprintf(reply, n, "err %d RDMA file(s) open, %d mapped after NCCL's verbs closed: a file taken for "
                  "NCCL's was not; this process cannot run again (replace it)", lo, lm);
