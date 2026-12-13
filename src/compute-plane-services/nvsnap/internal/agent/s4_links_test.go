@@ -103,3 +103,45 @@ func TestCachedirMountRootIsTheEnginesWholeMount(t *testing.T) {
 		}
 	}
 }
+
+// A relative link out of the compile caches into the rest of the
+// volume, through the real capture and the real helper: the capture
+// records where the kernel resolved it, so after the seed it reads the
+// same file. Copied as written it would climb inside the generation's
+// private tree instead, where the volume's other files are not.
+func TestS4RealCaptureRealHelperLinkOutOfTheCaches(t *testing.T) {
+	helper := seedHelper(t)
+	src := cacheTree(t)
+	ti := filepath.Join(src, "cache", "torchinductor")
+	if err := os.Symlink("../../model/blobs/b1", filepath.Join(ti, "weights")); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(ti, "weights"))
+	if err != nil || string(before) != "weights" {
+		t.Fatalf("the capture pod reads %q (%v)", before, err)
+	}
+	a := newTestAgent(t, t.TempDir())
+	id := webhook.FallbackCaptureID("k", 0)
+	if _, err := a.captureCachedir(src, src, id, nil); err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	dir := filepath.Join(a.config.CheckpointDir, id)
+	gen, err := cachedirGeneration(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(src, "cache")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.CommandContext(t.Context(), helper, "seed", "--from", filepath.Join(dir, webhook.FallbackCaptureTree), "--to", src, //nolint:gosec // the test's own helper
+		"--label", "fb", "--index", ".nvsnap-seeded", "--marker", filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile),
+		"--deadline", "1", "--links", filepath.Join(dir, cachedirManifestFile), "--generation", gen).CombinedOutput()
+	if err != nil {
+		t.Fatalf("seed: %v\n%s", err, out)
+	}
+	after, err := os.ReadFile(filepath.Join(ti, "weights"))
+	tgt, _ := os.Readlink(filepath.Join(ti, "weights"))
+	if string(after) != string(before) {
+		t.Errorf("link weights read %q in the capture pod, %q (%v) after the seed (target written %q)\n%s", before, after, err, tgt, out)
+	}
+}
