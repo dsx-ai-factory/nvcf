@@ -80,8 +80,8 @@ type writeFaults struct {
 	// whether the restore was committed then (atFault).
 	before  func() bool
 	atFault bool
-	kc     *k8sfake.Clientset
-	dyn    *dynamicfake.FakeDynamicClient
+	kc      *k8sfake.Clientset
+	dyn     *dynamicfake.FakeDynamicClient
 	// gone: the objects the fault itself deleted (resource/ns/name).
 	gone map[string]bool
 	// failAlso, when set, fails every write it matches after the fault
