@@ -319,8 +319,8 @@ not.
    it does for the model, and the pod mounts two claims: the model
    volume and the cache set. A seed init on the engine image copies
    `/<ordinal>/` into the writable cachedir and exits 0. Only a cachedir
-   that is the pod's own (`emptyDir` or a generic ephemeral volume) is
-   seeded; one on a volume other pods can share starts cold. Each file
+   on an `emptyDir` of the pod is seeded or collected, as the agent reads
+   only those; any other volume starts cold. Each file
    is written under a temporary name and renamed into place, never
    rewritten under a reader. Two attaches per
    pod, the model's and the set's. An overlay of the read-only mount

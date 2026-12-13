@@ -150,10 +150,10 @@ func (m *Mutator) fallbackPatches(pod *corev1.Pod, main *corev1.Container, fb CR
 	if root == "" {
 		return patches
 	}
-	dst, ok := cachedirWriteMount(pod, main, m.CacheDir, patchesAddVolume(prior, cacheDirVolumeName))
+	dst, ok := cachedirWriteMount(pod, main, m.CacheDir, prior)
 	if !ok {
 		m.logger().WithField("pod", pod.Namespace+"/"+pod.Name).
-			Warn("CRIU fallback: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or a volume other pods share); not seeding the capture")
+			Warn("CRIU fallback: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); not seeding the capture")
 		return patches
 	}
 	patches = append(patches, mp.annotation(FallbackCaptureAnnotation, fb.Capture)...)

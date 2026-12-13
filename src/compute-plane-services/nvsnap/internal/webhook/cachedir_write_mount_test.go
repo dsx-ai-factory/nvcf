@@ -38,14 +38,21 @@ func TestCachedirWriteMount(t *testing.T) {
 		{"two", at(vm(cacheDirVolumeName, "/opt/nvsnap", "a", "", false), vm(cacheDirVolumeName, "/opt/nvsnap", "b", "", false)), false, volumeAt{}, false},
 	} {
 		pod := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: cacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}}}
-		got, ok := cachedirWriteMount(pod, tc.main, "/opt/nvsnap", tc.added)
+		var patches []PatchOp
+		if tc.added {
+			pod.Spec.Volumes = nil
+			patches = []PatchOp{{Op: "add", Path: "/spec/volumes/-", Value: corev1.Volume{Name: cacheDirVolumeName,
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}}
+		}
+		got, ok := cachedirWriteMount(pod, tc.main, "/opt/nvsnap", patches)
 		if ok != tc.ok || got != tc.want {
 			t.Errorf("%s: %+v %v; want %+v %v", tc.name, got, ok, tc.want, tc.ok)
 		}
 	}
-	// Only a volume of the pod's own is written: an emptyDir or a generic
-	// ephemeral volume. A claim, or any source other pods can mount, is
-	// not, whatever the mount.
+	// Only an emptyDir of the pod is written, as the agent reads only
+	// those (emptyDirTree). A claim, a generic ephemeral volume (its class
+	// may share one directory among replicas), or any other source is not,
+	// whatever the mount.
 	main := at(vm(cacheDirVolumeName, "/opt/nvsnap", "p/a", "", false))
 	for _, tc := range []struct {
 		name string
@@ -53,7 +60,7 @@ func TestCachedirWriteMount(t *testing.T) {
 		ok   bool
 	}{
 		{"emptyDir", &corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}, true},
-		{"generic ephemeral", &corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{}}, true},
+		{"generic ephemeral", &corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{}}, false},
 		{"a claim", &corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "shared"}}, false},
 		{"a hostPath", &corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/cache"}}, false},
 		{"an NFS share", &corev1.VolumeSource{NFS: &corev1.NFSVolumeSource{Server: "s", Path: "/x"}}, false},
@@ -63,8 +70,24 @@ func TestCachedirWriteMount(t *testing.T) {
 		if tc.src != nil {
 			pod.Spec.Volumes = []corev1.Volume{{Name: cacheDirVolumeName, VolumeSource: *tc.src}}
 		}
-		if _, ok := cachedirWriteMount(pod, main, "/opt/nvsnap", false); ok != tc.ok {
+		if _, ok := cachedirWriteMount(pod, main, "/opt/nvsnap", nil); ok != tc.ok {
 			t.Errorf("%s: seeded %v; want %v", tc.name, ok, tc.ok)
+		}
+	}
+	// The volume the admission adds is judged by its source, not its name:
+	// the cachedir restore's read-only claim is not written.
+	for _, tc := range []struct {
+		name string
+		src  corev1.VolumeSource
+		ok   bool
+	}{
+		{"an added emptyDir", corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}, true},
+		{"an added claim", corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "rox", ReadOnly: true}}, false},
+		{"an added ephemeral volume", corev1.VolumeSource{Ephemeral: &corev1.EphemeralVolumeSource{}}, false},
+	} {
+		patches := []PatchOp{{Op: "add", Path: "/spec/volumes", Value: []corev1.Volume{{Name: cacheDirVolumeName, VolumeSource: tc.src}}}}
+		if _, ok := cachedirWriteMount(&corev1.Pod{}, at(), "/opt/nvsnap", patches); ok != tc.ok {
+			t.Errorf("%s: written %v; want %v", tc.name, ok, tc.ok)
 		}
 	}
 	seed := seedStep("s", &corev1.Container{}, volumeAt{Volume: "src", Path: "/src"}, "", volumeAt{Volume: cacheDirVolumeName, Path: "/opt/nvsnap", SubPath: "p/a"}, "", "x", rootPosture, false)
@@ -132,26 +155,56 @@ func TestCacheVolumeSeedFollowsTheAppsCachedirMount(t *testing.T) {
 }
 
 // A rank collected before any set exists is read where the app writes
-// its compile caches: under its subPath. An app mount that cannot be
-// matched is not collected.
+// its compile caches: under its subPath, on an emptyDir of the pod. An
+// app mount that cannot be matched, and a volume the agent does not read
+// (a claim), are not collected.
 func TestCacheVolumeCollectsTheAppsCachedirSubtree(t *testing.T) {
-	for _, ro := range []bool{false, true} {
+	for _, tc := range []struct {
+		name      string
+		claim, ro bool
+		collected bool
+	}{
+		{"a read-only claim", true, true, false},
+		{"a writable claim", true, false, false},
+		{"the pod's emptyDir at a subPath", false, false, true},
+	} {
 		kc := fake.NewSimpleClientset()
 		completeModelPV(t, kc, scoped("sr-fn", ngcFunctionKey))
 		m := cacheMutator(t, kc)
 		pod := ngcFunctionPod()
 		pod.Name = "mini-service-kimi-k3-0"
-		withCachedirClaim(pod, ro, "project/a", "")
+		if tc.claim {
+			withCachedirClaim(pod, tc.ro, "project/a", "")
+		} else {
+			withCachedirEmptyDir(pod, "project/a")
+		}
 		got := admit(t, m, pod)
 		sub, marked := got.Annotations[CacheSubpathAnnotation], got.Labels[CacheCaptureLabel] == "true"
-		if ro {
+		if !tc.collected {
 			if marked || sub != "" {
-				t.Errorf("a read-only cachedir mount is collected at %q", sub)
+				t.Errorf("%s is collected at %q", tc.name, sub)
 			}
 			continue
 		}
 		if !marked || sub != "project/a/cache" {
-			t.Errorf("collected %v at %q; want project/a/cache", marked, sub)
+			t.Errorf("%s: collected %v at %q; want project/a/cache", tc.name, marked, sub)
 		}
+	}
+}
+
+// A generic ephemeral volume is the pod's own claim, not its own storage:
+// a ReadWriteMany template on a shared-filesystem class (an NFS driver
+// with a per-namespace subdirectory) puts every replica's claim in one
+// directory, and the agent reads only an emptyDir. It is not seeded.
+func TestSharedBackedEphemeralCachedirIsNotSeeded(t *testing.T) {
+	sc := "nfs-shared"
+	pod := &corev1.Pod{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: cacheDirVolumeName, VolumeSource: corev1.VolumeSource{
+		Ephemeral: &corev1.EphemeralVolumeSource{VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{
+			Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteMany}, StorageClassName: &sc},
+		}},
+	}}}}}
+	main := &corev1.Container{VolumeMounts: []corev1.VolumeMount{{Name: cacheDirVolumeName, MountPath: "/opt/nvsnap", SubPath: "p/a"}}}
+	if at, ok := cachedirWriteMount(pod, main, "/opt/nvsnap", nil); ok {
+		t.Errorf("a ReadWriteMany ephemeral claim on class %q is seeded at %+v", sc, at)
 	}
 }

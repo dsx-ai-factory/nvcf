@@ -118,6 +118,12 @@ func podHasVolume(pod *corev1.Pod, name string) bool {
 }
 
 func patchesAddVolume(patches []PatchOp, name string) bool {
+	_, ok := patchesAddedVolume(patches, name)
+	return ok
+}
+
+// patchesAddedVolume is the volume named name that patches add, if any.
+func patchesAddedVolume(patches []PatchOp, name string) (corev1.Volume, bool) {
 	for _, p := range patches {
 		if p.Op != "add" {
 			continue
@@ -125,23 +131,23 @@ func patchesAddVolume(patches []PatchOp, name string) bool {
 		switch v := p.Value.(type) {
 		case corev1.Volume:
 			if v.Name == name {
-				return true
+				return v, true
 			}
 		case []corev1.Volume:
 			for _, e := range v {
 				if e.Name == name {
-					return true
+					return e, true
 				}
 			}
 		case []any:
 			for _, e := range v {
 				if vv, ok := e.(corev1.Volume); ok && vv.Name == name {
-					return true
+					return vv, true
 				}
 			}
 		}
 	}
-	return false
+	return corev1.Volume{}, false
 }
 
 // helperWrite is the argv that runs a download into dir and records its

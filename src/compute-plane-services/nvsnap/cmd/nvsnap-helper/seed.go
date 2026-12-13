@@ -111,16 +111,21 @@ func seedCmd(args []string) {
 // seedMerge copies from into to over what is there, opens it to every
 // user unless exact, and lists the files under to into index.
 func seedMerge(from, to, label, index string, exact bool) (copied int) {
-	// Copies a killed seed left are removed first: the cachedir is the
-	// pod's own volume and its seed init runs alone before the engine, so
-	// no copy is in flight here.
+	// Copies a killed seed left are removed first. The cachedir is an
+	// emptyDir of this pod, but the seed may not run alone: a native
+	// sidecar (an init container with restartPolicy Always) declared
+	// before it is already running. The sweep is still safe: it removes
+	// only names copyFile makes (the prefix and exactly 16 lower-case hex
+	// digits) that no copy of this seed is writing yet, and no other
+	// container makes such a name.
 	sweepCopyTemps(to)
 	if from != "" {
 		if fi, err := os.Stat(from); err == nil && fi.IsDir() {
-			if err := copyTree(from, to, exact); err != nil {
+			// Only the files copied into place: a copy that fails (the
+			// app's directory where the set has a file) is not seeded.
+			if err := copyTreeWith(from, to, copyOpts{exact: exact, copied: &copied}); err != nil {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 			}
-			copied = len(listFiles(from, ""))
 		}
 	}
 	_ = os.MkdirAll(to, 0o777)

@@ -249,24 +249,21 @@ func awaitMarker(marker string, deadline, poll time.Duration) bool {
 	}
 }
 
-// copyTree copies src's contents into dst, keeping modes, times and
-// symlinks; existing directories are merged into. With exact, dst and
-// every entry get their source's owner and full mode, past the umask, and
-// a failure to give them is reported.
-func copyTree(src, dst string, exact bool) error {
-	return copyTreeWith(src, dst, copyOpts{exact: exact})
-}
-
-// copyOpts: exact as copyTree's; strict reports any entry that could not
-// be read or copied, which is otherwise skipped.
+// copyOpts: exact gives dst and every entry their source's owner and
+// full mode, past the umask, and reports a failure to give them; strict reports any entry that could not
+// be read or copied, which is otherwise skipped. copied, if set, counts
+// the regular files copied into place.
 type copyOpts struct {
 	exact, strict bool
+	copied        *int
 }
 
 // afterCopyEntry runs after copyTreeWith has handled each entry; tests set
 // it to change the source while a copy is under way.
 var afterCopyEntry = func(rel string) {}
 
+// copyTreeWith copies src's contents into dst, keeping modes, times and
+// symlinks; existing directories are merged into.
 func copyTreeWith(src, dst string, o copyOpts) error {
 	var first error
 	fail := func(err error, report bool) {
@@ -317,6 +314,9 @@ func copyTreeWith(src, dst string, o copyOpts) error {
 				fmt.Fprintln(os.Stderr, "nvsnap: seed:", err)
 				fail(err, o.exact || o.strict)
 				return nil
+			}
+			if o.copied != nil {
+				*o.copied++
 			}
 			keep(out, info)
 		}

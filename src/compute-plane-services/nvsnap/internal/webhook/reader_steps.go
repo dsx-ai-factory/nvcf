@@ -92,27 +92,34 @@ func cachedirMount(main *corev1.Container, cacheDir string, added bool) (volumeA
 	return volumeAt{Volume: vm.Name, Path: cacheDir, SubPath: vm.SubPath}, true
 }
 
-// cachedirWriteMount is where a step that writes the pod's cachedir (a
-// seed) mounts it: the app's own mount (cachedirMount), and only when the
-// volume is the pod's own, an emptyDir or a generic ephemeral volume. A
-// volume other pods can mount (a claim, or any other shared source) is
-// never seeded: a seed there would switch the generation, or rewrite the
-// files, another pod's running engine reads. Then nothing is seeded and
-// the engine starts cold.
-func cachedirWriteMount(pod *corev1.Pod, main *corev1.Container, cacheDir string, added bool) (volumeAt, bool) {
+// cachedirWriteMount is the app's own mount of the cachedir
+// (cachedirMount), and only when its volume is an emptyDir of this pod:
+// the one patches add, or the pod's own. It is where a seed writes the
+// cachedir and the tree a rank is collected from, the agent's trust rule
+// (emptyDirTree) on the webhook's side. Any other volume is neither seeded
+// nor collected: a claim, a generic ephemeral volume (its storage class can
+// put every replica's claim in one shared directory), a host path or NFS.
+// A seed there could switch the generation, or rewrite the files, another
+// pod's running engine reads; the engine starts cold instead.
+func cachedirWriteMount(pod *corev1.Pod, main *corev1.Container, cacheDir string, patches []PatchOp) (volumeAt, bool) {
+	v, added := patchesAddedVolume(patches, cacheDirVolumeName)
 	at, ok := cachedirMount(main, cacheDir, added)
-	if !ok || added {
-		return at, ok
+	if !ok {
+		return volumeAt{}, false
 	}
-	for i := range pod.Spec.Volumes {
-		if v := &pod.Spec.Volumes[i]; v.Name == at.Volume {
-			if v.EmptyDir != nil || v.Ephemeral != nil {
-				return at, true
+	if !added {
+		// A volume the pod does not declare stays the zero Volume: refused.
+		for i := range pod.Spec.Volumes {
+			if pod.Spec.Volumes[i].Name == at.Volume {
+				v = pod.Spec.Volumes[i]
+				break
 			}
-			return volumeAt{}, false
 		}
 	}
-	return volumeAt{}, false
+	if v.EmptyDir == nil {
+		return volumeAt{}, false
+	}
+	return at, true
 }
 
 // sweepResources give the sweep real cores and no memory ceiling. Page

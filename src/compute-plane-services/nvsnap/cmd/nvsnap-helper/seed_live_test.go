@@ -252,3 +252,44 @@ func TestSeedMergeRemovesCopiesAKilledSeedLeft(t *testing.T) {
 		t.Error("isCopyTemp matches the wrong names")
 	}
 }
+
+// A copy that fails is not counted as seeded.
+func TestSeedMergeCountsOnlyTheFilesItCopied(t *testing.T) {
+	set := t.TempDir()
+	writeTree(t, set, map[string]string{"a/1": "1", "a/2": "2"})
+	dst := t.TempDir()
+	// The app left a directory where the set has a file: that copy fails.
+	if err := os.MkdirAll(filepath.Join(dst, "a", "2", "inner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	n := seedMerge(set, dst, "rank 0", ".nvsnap-seeded", false)
+	if _, err := os.Stat(filepath.Join(dst, "a", "2", "inner")); err != nil {
+		t.Fatalf("the app's directory was replaced: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("seedMerge reports %d files seeded; only 1 was copied", n)
+	}
+}
+
+// A link at the target is replaced, never written through.
+func TestSeedCopyFileReplacesALinkAtTheTarget(t *testing.T) {
+	src, dst, outside := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTree(t, src, map[string]string{"f": "new"})
+	writeTree(t, outside, map[string]string{"victim": "keep"})
+	if err := os.Symlink(filepath.Join(outside, "victim"), filepath.Join(dst, "f")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(filepath.Join(src, "f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := copyFile(filepath.Join(src, "f"), filepath.Join(dst, "f"), info); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(outside, "victim")); string(b) != "keep" {
+		t.Errorf("written through the link: %q", b)
+	}
+	if fi, err := os.Lstat(filepath.Join(dst, "f")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Errorf("the link is still at the target: %v", err)
+	}
+}

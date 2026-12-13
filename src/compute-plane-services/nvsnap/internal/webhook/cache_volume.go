@@ -216,9 +216,9 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		}
 		// The seed writes the cachedir as the app mounts it, never the
 		// volume's root; a mount it cannot match is not seeded.
-		dst, ok := cachedirWriteMount(pod, main, m.CacheDir, patchesAddVolume(patches, cacheDirVolumeName))
+		dst, ok := cachedirWriteMount(pod, main, m.CacheDir, patches)
 		if !ok {
-			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or a volume other pods share); pod compiles locally")
+			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); pod compiles locally")
 			return patches
 		}
 		// The view is the served generation's own, so the pod seeds from
@@ -266,10 +266,11 @@ func (m *Mutator) cacheVolumePatches(ctx context.Context, pod *corev1.Pod, main 
 		return patches
 	default:
 		// Collected from the tree the app writes: under its own subPath.
-		// An app mount that cannot be matched is not collected.
-		at, ok := cachedirMount(main, m.CacheDir, patchesAddVolume(patches, cacheDirVolumeName))
+		// An app mount that cannot be matched, or a volume that is not an
+		// emptyDir of the pod (the agent reads only those), is not collected.
+		at, ok := cachedirWriteMount(pod, main, m.CacheDir, patches)
 		if !ok {
-			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr or more than one); not collecting it")
+			log.Warn("cache volume: the app's cachedir mount cannot be matched (read-only, subPathExpr, more than one, or not an emptyDir of the pod); not collecting it")
 			return patches
 		}
 		size := m.groupSize(ctx, pod)
