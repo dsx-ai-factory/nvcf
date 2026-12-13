@@ -766,6 +766,7 @@ int main(int argc, char **argv)
     if (!strcmp(c, "forkrefused")) {
         /* A refused handoff marks the parent (its export has no
          * reference); a fork child has none of the parent's references. */
+        if (exp_fd(7) < 0) return 3;  /* the keeper is up (its fork handler registered) */
         mark_handoff_refused("test");
         int p[2];
         if (pipe(p)) return 3;
