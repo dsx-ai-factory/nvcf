@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
@@ -146,17 +148,36 @@ func TestWriteRegistrationsRefusesADigitLeadingNameAcrossNamespaces(t *testing.T
 				t.Errorf("captured a registration naming %q", h)
 			}
 
-			// A record kept by an earlier build: the restore refuses it.
-			b, _ := json.Marshal(rankRegistrations{PodIP: "10.0.0.1", PodIPs: []string{"10.0.0.1"},
-				Objects: []workerRegistration{{Suffix: "", Controller: true, Spec: raw}}})
-			record := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): string(b)}
-			dyn := fakeDyn()
-			dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
-			placeholder := kubeRank("b", "0w-new", "u-new", "10.0.1.2", "kubernetes")
-			later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{placeholder})
-			if err == nil {
-				err = dst.writeRestoredRegistrations(ctx, later)
-				t.Errorf("restored a registration naming %q into namespace b (write: %v)", h, err)
+			// A record kept by an earlier build, with no namespace and no
+			// Service list: the restore refuses it as a whole.
+			legacy := func(raw []byte, ns string, services bool) map[string]string {
+				b, _ := json.Marshal(rankRegistrations{PodIP: "10.0.0.1", PodIPs: []string{"10.0.0.1"}, Namespace: ns,
+					Objects: []workerRegistration{{Suffix: "", Controller: true, Spec: raw}}})
+				r := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): string(b)}
+				if services {
+					r[fmt.Sprintf(kubeServicesKey, ns)] = "[]"
+				}
+				return r
+			}
+			restore := func(record map[string]string) (*dynamicfake.FakeDynamicClient, error) {
+				dyn := fakeDyn()
+				dst := &Agent{dynClient: dyn, kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+				later, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank("b", "0w-new", "u-new", "10.0.1.2", "kubernetes")})
+				if err == nil {
+					err = dst.writeRestoredRegistrations(ctx, later)
+				}
+				return dyn, err
+			}
+			if _, err := restore(legacy(raw, "", false)); !errors.Is(err, errServicesUnknown) {
+				t.Errorf("a record with no Service list naming %q: restore = %v, want errServicesUnknown", h, err)
+			}
+
+			// With both Service lists known the restore reaches the host
+			// check, which refuses the name; the same record naming the
+			// pod's own address is restored (the control).
+			dyn, err := restore(legacy(raw, "a", true))
+			if err == nil || errors.Is(err, errServicesUnknown) {
+				t.Errorf("restored a registration naming %q into namespace b (err %v)", h, err)
 			}
 			got, gerr := dyn.Resource(dynamoWorkerMetadata).Namespace("b").Get(ctx, "0w-new", metav1.GetOptions{})
 			if !apierrors.IsNotFound(gerr) {
@@ -164,6 +185,13 @@ func TestWriteRegistrationsRefusesADigitLeadingNameAcrossNamespaces(t *testing.T
 				if strings.Contains(string(s), h) {
 					t.Errorf("published the source's address %q in namespace b: %s", h, s)
 				}
+			}
+			own := workerSpec("10.0.0.1")
+			own["data"].(map[string]any)["endpoints"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["transport"] =
+				map[string]any{"tcp": "10.0.0.1:44325/1c4c47d2f1de51/generate"}
+			ownRaw, _ := json.Marshal(own)
+			if _, err := restore(legacy(ownRaw, "a", true)); err != nil {
+				t.Errorf("control: the own address in the same record shape was refused: %v", err)
 			}
 		})
 	}
