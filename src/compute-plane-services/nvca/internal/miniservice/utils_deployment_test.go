@@ -1046,11 +1046,12 @@ func TestHAUtilsInitState(t *testing.T) {
 	slowWrites := func(t *testing.T, step time.Duration, d *appsv1.Deployment, objs ...client.Object) (reconcile.Result, bool) {
 		t.Helper()
 		var copies []client.Object
-		for _, o := range append(objs, d) {
+		for _, o := range append(objs, d, ms) {
 			copies = append(copies, o.DeepCopyObject().(client.Object))
 		}
 		clock, wrote := now, false
-		c := interceptor.NewClient(clientfake.NewClientBuilder().WithScheme(haScheme(t)).WithObjects(copies...).Build(),
+		c := interceptor.NewClient(clientfake.NewClientBuilder().WithScheme(haScheme(t)).WithObjects(copies...).
+			WithStatusSubresource(&v1alpha1.MiniService{}).Build(),
 			interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch,
 				opts ...client.PatchOption) error {
 				if !wrote {
@@ -1062,7 +1063,9 @@ func TestHAUtilsInitState(t *testing.T) {
 		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(d), stored))
 		r := &Reconciler{Client: c, ControllerOptions: ControllerOptions{K8sTimeConfig: (&k8sutil.TimeConfig{}).Complete()},
 			now: func() time.Time { return clock }}
-		proceed, res, err := r.haUtilsInitState(context.Background(), ms, &nvcav2beta1.ICMSRequest{}, stored)
+		// The gate records the metering grant on the stored MiniService before it copies it to the pod.
+		proceed, res, err := r.haUtilsInitState(context.Background(), storedMS(t, c, ms), &nvcav2beta1.ICMSRequest{},
+			stored)
 		require.NoError(t, err)
 		assert.False(t, proceed)
 		return res, wrote
@@ -1075,7 +1078,7 @@ func TestHAUtilsInitState(t *testing.T) {
 				Reason: corev1.PodReasonUnschedulable}}
 		}
 		res, wrote := slowWrites(t, 10*time.Second, dep, rs, newPod("a", unscheduled), newPod("b", initRunning))
-		require.True(t, wrote, "the gate writes the leader mark")
+		require.True(t, wrote, "the gate copies the metering grant to the pod")
 		assert.Equal(t, timeout-time.Minute+podSchedulingRequeueSlack-10*time.Second, res.RequeueAfter)
 	})
 	t.Run("time spent writing the replacement deadline is taken off its requeue", func(t *testing.T) {

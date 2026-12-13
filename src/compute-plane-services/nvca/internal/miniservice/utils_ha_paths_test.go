@@ -338,6 +338,7 @@ func TestCleanupFindsReplicasAfterTheDeploymentIsGone(t *testing.T) {
 func TestUtilsHARecordFormat(t *testing.T) {
 	dep := ownedUtilsDeployment()[0].(*appsv1.Deployment)
 	dep.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To(int64(75))
+	dep.Spec.Replicas = ptr.To(int32(3))
 	rec := newUtilsHARecord(3, dep)
 	assert.Equal(t, utilsHARecord{Replicas: 3, DeploymentUID: "status-dep-uid", TerminationGracePeriodSeconds: ptr.To(int64(75))}, rec)
 

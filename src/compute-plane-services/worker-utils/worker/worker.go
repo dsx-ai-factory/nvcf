@@ -257,6 +257,8 @@ func NewNVCFWorker(ctx context.Context, zapLogger *logs.ZapLogger, config Config
 		GpuCount:               config.GpuCount,
 		GpuType:                config.GpuType,
 		FunctionTags:           config.FunctionTags,
+		// Shared with worker-init and kept across restarts: the metering marker of an HA replica.
+		StateDir: config.SharedConfigDir,
 	}
 	if meteringConfig.Backend == "NGN" {
 		meteringConfig.Backend = "GFN"

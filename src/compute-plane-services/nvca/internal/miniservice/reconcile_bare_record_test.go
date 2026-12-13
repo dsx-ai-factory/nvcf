@@ -364,14 +364,14 @@ func TestReconcile_Function_RecordsTheBareUtilsPodForm(t *testing.T) {
 	})
 	t.Run("an apply fails before the bare utils pod is created", func(t *testing.T) {
 		ms := testReconcileBareUtilsRecord(t, false, computeDomain)
-		assert.Nil(t, meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsHA), "no record without the bare pod")
+		assertUtilsFormPending(t, ms, "no record without the bare pod")
 	})
 	t.Run("the bare utils pod create fails", func(t *testing.T) {
 		ms := testReconcileBareUtilsRecord(t, false, func(obj client.Object) bool {
 			p, ok := obj.(*corev1.Pod)
 			return ok && p.Name == common.UtilsPodName
 		})
-		assert.Nil(t, meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsHA), "no record without the bare pod")
+		assertUtilsFormPending(t, ms, "no record without the bare pod")
 	})
 }
 
@@ -408,4 +408,15 @@ func fakeRegistryAuth(host string, wrapped bool) string {
 		panic(err)
 	}
 	return base64.StdEncoding.EncodeToString(b)
+}
+
+// assertUtilsFormPending checks that no utils form is recorded and that the first-pass marker is still set, so a later
+// pass of this build is not taken for an install an older build started.
+func assertUtilsFormPending(t *testing.T, ms *v1alpha1.MiniService, msg string) {
+	t.Helper()
+	c := meta.FindStatusCondition(ms.Status.Conditions, ConditionUtilsHA)
+	require.NotNil(t, c, msg)
+	assert.Equal(t, metav1.ConditionUnknown, c.Status, msg)
+	assert.Equal(t, utilsFormPendingReason, c.Reason, msg)
+	assert.False(t, installStartedByOlderBuild(ms), msg)
 }

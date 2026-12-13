@@ -36,6 +36,7 @@ go_test(
     name = "metering_test",
     srcs = [
         "infra_test.go",
+        "leader_grant_tracked_test.go",
         "leader_test.go",
         "metering_test.go",
     ],

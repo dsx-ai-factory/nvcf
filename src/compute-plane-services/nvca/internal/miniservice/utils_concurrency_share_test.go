@@ -34,7 +34,7 @@ import (
 )
 
 func sharePod(name string, age time.Duration, share string) *corev1.Pod {
-	p := leaderTestPod(name, age, true, false)
+	p := leaderTestPod(name, age, true)
 	if share != "" {
 		p.Annotations = map[string]string{UtilsConcurrencyShareAnnotation: share}
 	}

@@ -69,11 +69,12 @@ func (r *Reconciler) emitConditionEvents(ms *v1alpha1.MiniService, oldConditions
 }
 
 // conditionPolarity returns the abnormal and the healthy status of a condition type. Most conditions are healthy when
-// True. UtilsReplicasDegraded is abnormal when True. UtilsHA records the form of the utils object, not health, so it
-// emits no events (ok is false).
+// True. UtilsReplicasDegraded is abnormal when True. UtilsHA records the form of the utils object,
+// UtilsReplicasServed that a replica has served and UtilsMeteringGrant the metering grant, not health, so they emit no
+// events (ok is false).
 func conditionPolarity(condType string) (abnormal, healthy metav1.ConditionStatus, ok bool) {
 	switch condType {
-	case ConditionUtilsHA:
+	case ConditionUtilsHA, ConditionUtilsReplicasServed, ConditionUtilsMeteringGrant:
 		return "", "", false
 	case ConditionUtilsReplicasDegraded:
 		return metav1.ConditionTrue, metav1.ConditionFalse, true

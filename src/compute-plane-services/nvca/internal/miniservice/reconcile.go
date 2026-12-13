@@ -128,6 +128,9 @@ type Reconciler struct {
 	// replicaEventLog is the agent logger for the utils replica events, which need the warn level that
 	// logr does not have. Nil falls back to the logr logger of the reconcile context.
 	replicaEventLog *logrus.Entry
+	// leaseRenewals queues the metering lease renewal passes of HA instances. Nil queues none (tests without a
+	// controller).
+	leaseRenewals *leaseRenewalQueue
 }
 
 // permissionCheckerFunc checks if c can perform a minimal set of actions on an object
@@ -195,6 +198,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 	)
 
 	msCopy := ms.DeepCopy()
+	ctx = withMeteringStatusBase(ctx, ms)
 
 	icmsReq := &nvcav2beta1.ICMSRequest{}
 	icmsReqKey := client.ObjectKey{Namespace: r.ICMSRequestNamespace, Name: ms.Spec.ICMSRequestName}
@@ -235,6 +239,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req reconcile.Request) (reco
 				res, rerr = r.doUpdateWorkload(ctx, msCopy, icmsReq)
 			} else {
 				log.Info("Performing install action")
+				markUtilsFormPending(msCopy)
 				res, rerr = r.doInstall(ctx, msCopy, icmsReq)
 			}
 			if isTerminal(rerr) {
@@ -435,7 +440,11 @@ func (r *Reconciler) emitMiniServicePhaseSpan(
 func (r *Reconciler) patchMiniService(ctx context.Context, oldObj, newObj *v1alpha1.MiniService) error {
 	// Patch updates the new object so need to copy and send that in to keep a copy of the original
 	newObjWithStatus := newObj.DeepCopy()
-	if err := r.Client.Status().Patch(ctx, newObjWithStatus, client.MergeFrom(oldObj)); err != nil {
+	patch, err := r.statusPatchKeepingConditions(ctx, oldObj, newObj)
+	if err != nil {
+		return fmt.Errorf("patch miniservice %s status: %w", oldObj.Name, err)
+	}
+	if err := r.Client.Status().Patch(ctx, newObjWithStatus, patch); err != nil {
 		return fmt.Errorf("patch miniservice %s status: %w", oldObj.Name, err)
 	}
 
@@ -629,15 +638,28 @@ func (r *Reconciler) doInstall(ctx context.Context,
 		if objsData, err = r.render(ctx, ms, icmsReq); err != nil {
 			return reconcile.Result{}, err
 		}
-
-		if err := r.saveRenderedData(ctx, ms, objsData); err != nil {
-			return reconcile.Result{}, err
-		}
 	}
 
 	workloadObjs, resources, workloadConfig, err := decodeObjects(ctx, r.Decoder, objsData)
 	if err != nil {
 		return reconcile.Result{}, err
+	}
+	if !isRendered {
+		// A render that collides with the utils Deployment of an HA instance is never stored: cleanup deletes the
+		// stored render's objects, and the colliding object would be the utils Deployment.
+		switch collides, requeue, err := r.updateCollidesWithUtilsDeployment(ctx, ms, workloadObjs); {
+		case err != nil:
+			return reconcile.Result{}, err
+		case requeue:
+			return reconcile.Result{Requeue: true}, nil
+		case collides:
+			err := errInstallUtilsDeploymentCollision()
+			log.Error(err, "Chart object collides with the utils Deployment")
+			return reconcile.Result{}, err
+		}
+		if err := r.saveRenderedData(ctx, ms, objsData); err != nil {
+			return reconcile.Result{}, err
+		}
 	}
 	// Workload charts must never assume or alter the worker identity. This check runs regardless
 	// of HelmRBACEnforcement and before any infrastructure is created; the admission webhook applies
@@ -900,10 +922,7 @@ func (r *Reconciler) doInstall(ctx context.Context,
 	if hautils.Requeue {
 		return reconcile.Result{Requeue: true}, nil
 	}
-	if hautils.Deployment != nil && chartObjectHoldsUtilsDeploymentKey(ctx, r.Client.Scheme(), workloadObjs) != nil {
-		err := reconcile.TerminalError(fmt.Errorf("the chart renders a Deployment named %q, which utils HA reserves for the "+
-			"utils replicas; rename the chart Deployment or turn utils HA off", UtilsDeploymentName))
-		log.Error(err, "Chart object collides with the utils Deployment")
+	if err := r.rejectInstallUtilsDeploymentCollision(ctx, ms, hautils, workloadObjs); err != nil {
 		return reconcile.Result{}, err
 	}
 	if hautils.Unrecoverable != "" {
@@ -1007,11 +1026,12 @@ func (r *Reconciler) prepareUpdateWorkload(ctx context.Context,
 	}
 
 	if !isRendered {
-		// To avoid unnecessary re-renders, cache failed render attempts by helm values hash.
-		// (which is not prone to races like revision is).
-		helmValuesHash := sha256.Sum256(ms.Spec.HelmChartConfig.Values)
-		helmValuesHashShort := hex.EncodeToString(helmValuesHash[:])[:8]
-		failedWorkloadUpdateRevisionCacheKey := fmt.Sprintf("%s-%s", ms.Name, helmValuesHashShort)
+		// To avoid unnecessary re-renders, cache failed render attempts by a hash of the chart URL and the helm values
+		// (which is not prone to races like revision is). A zero byte separates the URL from the values.
+		renderInputHash := sha256.Sum256(append(append([]byte(ms.Spec.HelmChartConfig.URL), 0),
+			ms.Spec.HelmChartConfig.Values...))
+		renderInputHashShort := hex.EncodeToString(renderInputHash[:])[:8]
+		failedWorkloadUpdateRevisionCacheKey := fmt.Sprintf("%s-%s", ms.Name, renderInputHashShort)
 
 		r.failedWorkloadUpdateRevisionCacheLock.RLock()
 		failed := r.failedWorkloadUpdateRevisionCache[failedWorkloadUpdateRevisionCacheKey]
@@ -1035,17 +1055,84 @@ func (r *Reconciler) prepareUpdateWorkload(ctx context.Context,
 		})
 		r.failedWorkloadUpdateRevisionCacheLock.Unlock()
 
+		workloadObjs, resources, workloadConfig, err := decodeObjects(ctx, r.Decoder, objsData)
+		if err != nil {
+			return nil, nil, nil, "", "", err
+		}
+		// Checked before the render is stored: cleanup deletes the stored render's objects, and a colliding object
+		// would be the utils Deployment. A rejected render is remembered like a failed one, so retries do not render it
+		// again; the instance stays HA, so it is rejected until the values or the chart URL change.
+		if err := r.checkUpdateUtilsDeploymentCollision(ctx, ms, workloadObjs); err != nil {
+			if errors.Is(err, errUtilsDeploymentKeyReserved) {
+				r.failedWorkloadUpdateRevisionCacheLock.Lock()
+				r.failedWorkloadUpdateRevisionCache[failedWorkloadUpdateRevisionCacheKey] = err
+				r.failedWorkloadUpdateRevisionCacheLock.Unlock()
+			}
+			return nil, nil, nil, "", "", err
+		}
 		if err := r.saveRenderedData(ctx, ms, objsData); err != nil {
 			return nil, nil, nil, "", "", err
 		}
+		return workloadObjs, resources, workloadConfig, functionName, taskName, nil
 	}
 
 	workloadObjs, resources, workloadConfig, err := decodeObjects(ctx, r.Decoder, objsData)
 	if err != nil {
 		return nil, nil, nil, "", "", err
 	}
+	if err := r.checkUpdateUtilsDeploymentCollision(ctx, ms, workloadObjs); err != nil {
+		return nil, nil, nil, "", "", err
+	}
 
 	return workloadObjs, resources, workloadConfig, functionName, taskName, nil
+}
+
+// errUtilsDeploymentCheckRetry reports a transient read in the update collision check: the update retries silently.
+var errUtilsDeploymentCheckRetry = errors.New("the utils Deployment could not be read for the collision check")
+
+// checkUpdateUtilsDeploymentCollision returns errUtilsDeploymentKeyReserved when the rendered workload objects of an
+// update collide with the utils Deployment, and errUtilsDeploymentCheckRetry when that could not be read transiently.
+// It runs before anything is applied, so a rejected update leaves the running workload unchanged.
+func (r *Reconciler) checkUpdateUtilsDeploymentCollision(ctx context.Context, ms *v1alpha1.MiniService,
+	workloadObjs []client.Object) error {
+	switch collides, requeue, err := r.updateCollidesWithUtilsDeployment(ctx, ms, workloadObjs); {
+	case err != nil:
+		return err
+	case requeue:
+		return errUtilsDeploymentCheckRetry
+	case collides:
+		return errUtilsDeploymentKeyReserved
+	}
+	return nil
+}
+
+// errInstallUtilsDeploymentCollision is the install error for a chart that renders the HA utils Deployment's key.
+func errInstallUtilsDeploymentCollision() error {
+	return reconcile.TerminalError(fmt.Errorf("the chart renders a Deployment named %q, which utils HA reserves for "+
+		"the utils replicas; rename the chart Deployment or turn utils HA off", UtilsDeploymentName))
+}
+
+// rejectInstallUtilsDeploymentCollision returns the terminal install error when a rendered chart object has the key of
+// the HA utils Deployment the install pass decided on (hautils). The render was stored before that Deployment was known
+// (a new Deployment, or one the cache had not delivered when the render was checked), so it is dropped: cleanup must
+// not take the utils Deployment for a chart object.
+func (r *Reconciler) rejectInstallUtilsDeploymentCollision(ctx context.Context, ms *v1alpha1.MiniService,
+	hautils utilsInfra, workloadObjs []client.Object) error {
+	if hautils.Deployment == nil || chartObjectHoldsUtilsDeploymentKey(ctx, r.Client.Scheme(), workloadObjs) == nil {
+		return nil
+	}
+	r.forgetRenderedData(ctx, ms)
+	err := errInstallUtilsDeploymentCollision()
+	logf.FromContext(ctx).Error(err, "Chart object collides with the utils Deployment")
+	return err
+}
+
+// forgetRenderedData drops the stored render of ms, so cleanup lists the namespace instead of decoding it.
+func (r *Reconciler) forgetRenderedData(ctx context.Context, ms *v1alpha1.MiniService) {
+	if err := r.chartCache.Delete(getCacheKey(ms)); err != nil {
+		logf.FromContext(ctx).V(1).Info("Failed to delete the rendered chart cache entry", "error", err.Error())
+	}
+	ms.Status.RenderDetails = nil
 }
 
 // doUpdateWorkload performs a workload update for a MiniService, doing almost the same operations as doInstall,
@@ -1057,8 +1144,44 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 ) (reconcile.Result, error) {
 	log := logf.FromContext(ctx)
 
+	// A failed, rejected or waiting update keeps the instance in Installing, where the status path does not run, while
+	// the running workload and its utils keep serving: keep the replica health (degraded condition and gauge) and the
+	// metering grant current, in both status modes, on every exit that does not complete the update.
+	updated := false
+	defer func() {
+		if updated {
+			return
+		}
+		if _, err := r.haUtilsView(ctx, ms, icmsReq, true); err != nil {
+			logUtilsAnnotationError(ctx, err, "Cannot refresh the utils replica health")
+		}
+	}()
+	// The preparation below may render the chart (ReVal), which can take long, and the grant renewal pass needs this
+	// instance's work queue key, so it cannot run meanwhile. Refresh the metering grant first: a grant that is due for
+	// renewal is renewed, so the render starts with a full lease. A transient failure retries before the render. Any
+	// other failure recurs on every retry, and holding the update for it would block the update for good: the render
+	// then runs on the grant left. A leader that reaches its to pauses and catches up when the grant is renewed.
+	if recordedUtilsHAReplicas(ms) > 0 {
+		if _, err := r.haUtilsView(ctx, ms, icmsReq, false); err != nil && k8sutil.IsTransientK8sError(err) {
+			log.V(1).Info("Transient error refreshing the metering leader before the workload update, will retry",
+				"error", err.Error())
+			return reconcile.Result{Requeue: true}, nil
+		} else if err != nil {
+			logUtilsAnnotationError(ctx, err, "Cannot refresh the metering leader before the workload update")
+		}
+	}
+
 	workloadObjs, resources, workloadConfig, functionName, taskName, err := r.prepareUpdateWorkload(ctx, ms, icmsReq)
-	if err != nil {
+	switch {
+	case errors.Is(err, errUtilsDeploymentCheckRetry):
+		log.V(1).Info("Transient error reading the utils Deployment for the collision check, will retry")
+		return reconcile.Result{Requeue: true}, nil
+	case errors.Is(err, errUtilsDeploymentKeyReserved):
+		// Not terminal: the instance keeps running and the update proceeds once the values change.
+		log.Error(err, "Workload update collides with the utils Deployment. MiniService must be "+
+			"updated with new values to progress update")
+		return reconcile.Result{}, err
+	case err != nil:
 		// Workload preparation may result in terminal errors that would cause workload cleanup.
 		// To let the un-updated workload continue running, warn the user with a non-terminal error.
 		if isTerminal(err) {
@@ -1066,24 +1189,6 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 			log.Error(err, "Failed to prepare update workload with terminal error. MiniService must be updated with new values to progress update")
 		}
 		return reconcile.Result{}, err
-	}
-
-	// Checked before anything is applied, so a rejected update leaves the running workload unchanged. The error is not
-	// terminal: the instance keeps running and the update proceeds once the values change.
-	switch collides, requeue, err := r.updateCollidesWithUtilsDeployment(ctx, ms, workloadObjs); {
-	case err != nil:
-		return reconcile.Result{}, err
-	case requeue:
-		return reconcile.Result{Requeue: true}, nil
-	case collides:
-		log.Error(errUtilsDeploymentKeyReserved, "Workload update collides with the utils Deployment. MiniService must be "+
-			"updated with new values to progress update")
-		// The instance stays in Installing until the values change, so the status path does not run: keep the replica
-		// health (degraded condition and gauge) current here.
-		if _, err := r.haUtilsView(ctx, ms, icmsReq, true); err != nil {
-			logUtilsAnnotationError(ctx, err, "Cannot refresh the utils replica health")
-		}
-		return reconcile.Result{}, errUtilsDeploymentKeyReserved
 	}
 
 	log.Info("Updating MiniService workload", "revision", ms.Status.Revision)
@@ -1139,6 +1244,7 @@ func (r *Reconciler) doUpdateWorkload(ctx context.Context,
 		Message: fmt.Sprintf("Workload update to revision %d completed successfully", ms.Status.Revision),
 	})
 
+	updated = true
 	return reconcile.Result{}, nil
 }
 
