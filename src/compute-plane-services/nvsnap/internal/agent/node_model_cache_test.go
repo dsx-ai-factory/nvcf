@@ -96,7 +96,9 @@ type mcNode struct {
 // Every node shares kube; peers resolve through urls.
 func newMCNode(t *testing.T, kube *fake.Clientset, node string, urls map[string]string) *mcNode {
 	t.Helper()
-	cfg := NodeModelCacheConfig{Enabled: true, Root: t.TempDir(), MaxPercent: 50, FetchTimeout: 10 * time.Second}
+	// The cache root outlives the test a little: the cache's goroutines may
+	// still write in it as the test ends (cacheRootOutlivingTheTest).
+	cfg := NodeModelCacheConfig{Enabled: true, Root: cacheRootOutlivingTheTest(t), MaxPercent: 50, FetchTimeout: 10 * time.Second}
 	peer := func(_ context.Context, n string) (string, error) { return urls[n], nil }
 	c := newNodeModelCache(cfg, kube, node, mcNS, nil, 0, peer, logrus.New())
 	c.podsRoot = t.TempDir()
