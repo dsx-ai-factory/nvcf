@@ -2795,6 +2795,15 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		c.failRanks(ctx, leader, key, ranks, false, fmt.Errorf("registrations: %w", err), log)
 		return
 	}
+	// The instance claims taken for later are released unless the
+	// publication took them over (restorePublish.claims): a restore that
+	// ends before it leaves no claim behind.
+	routed := false
+	defer func() {
+		if !routed {
+			c.a.releaseClaimsOf(context.WithoutCancel(ctx), later)
+		}
+	}()
 	log.Info("CRIU group restore: every placeholder runs; restoring the instance")
 	rctx, cancel := context.WithTimeout(ctx, criuAutoRestoreTimeout)
 	defer cancel()
@@ -2863,6 +2872,8 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			},
 		}, log)
 		defer pub.undoUnlessCommitted()
+		pub.claims(later)
+		routed = true // the publication's undo releases the claims
 		// Watched before it is routed to or declared restored: every
 		// restored instance with a route is watched (its own entries,
 		// never the capture's record, restored_watch_entries.go).

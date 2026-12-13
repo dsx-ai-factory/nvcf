@@ -110,6 +110,16 @@ func (p *restorePublish) watches(c *criuAutoRestorer, key string, pods []*corev1
 	return p.step(func() error { return c.recordRestoredWatches(p.ctx, key, pods) }, nil)
 }
 
+// claims hands the publication the instance claims taken for regs before
+// the restore (writeRegistrations): its undo, run last, releases them
+// (releaseClaimsOf). It writes nothing, so no fence is checked: a
+// publication that fails at its first step still releases them.
+func (p *restorePublish) claims(regs []pendingRegistration) {
+	if len(regs) > 0 {
+		p.undo = append(p.undo, func() { p.a.releaseClaimsOf(p.ctx, regs) })
+	}
+}
+
 // routes writes the restored pods' registrations (regs); its undo removes
 // every registration those pods own.
 func (p *restorePublish) routes(regs []pendingRegistration) error {

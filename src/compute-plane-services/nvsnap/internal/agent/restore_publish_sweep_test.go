@@ -431,6 +431,9 @@ func judgeGroup(t *testing.T, r groupSweepRun, kind faultKind) {
 		if len(r.routes) < 2 {
 			t.Errorf("restored with routes %v; want every rank's route", r.routes)
 		}
+		if c := claimsLeft(t, r.f.kc); len(c) != 2 {
+			t.Errorf("restored with instance claims %v; want every rank's", c)
+		}
 		for n, uid := range r.ranks {
 			if r.gone["pods/fn/"+n] {
 				continue // deleted by the fault itself
@@ -444,6 +447,9 @@ func judgeGroup(t *testing.T, r groupSweepRun, kind faultKind) {
 	}
 	if len(r.routes) != 0 {
 		t.Errorf("not restored, yet routes %v are left (fault at %v)", r.routes, r.hit)
+	}
+	if c := claimsLeft(t, r.f.kc); len(c) != 0 {
+		t.Errorf("not restored, yet its instance claims %v are left (fault at %v)", c, r.hit)
 	}
 	if d := recordChanged(r.before, r.after); len(d) != 0 && !r.gone["configmaps/nvsnap-system/"+criuGroupConfigMapName("k1")] {
 		t.Errorf("an undone restore changed its record beyond the undo's own fields: %v (fault at %v)", d, r.hit)
@@ -516,6 +522,8 @@ type loneFaults struct {
 	// recordWrite and recordDrop fail the agent's record of the restore:
 	// its write, and its undo.
 	recordWrite, recordDrop error
+	// restore, when set, is the restore's own error: nothing published.
+	restore error
 }
 
 func runLoneSweep(t *testing.T, at int, kind faultKind) loneSweepRun {
@@ -593,6 +601,9 @@ func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneS
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
 		run.before = recordData(kc, criuGroupConfigMapName("k1"))
 		w.arm()
+		if lf.restore != nil {
+			return nil, lf.restore
+		}
 		return &RestoreResult{}, nil
 	}
 	a.criuRestorer().restore(ctx, "sr-1", "fn-0", loneUID, "abc__20261008-101010", "main", "k1", true)
@@ -625,6 +636,9 @@ func judgeLone(t *testing.T, r loneSweepRun, kind faultKind) {
 		if len(r.routes) == 0 {
 			t.Errorf("restored with no route (fault at %v)", r.hit)
 		}
+		if c := claimsLeft(t, r.kc); len(c) != 1 {
+			t.Errorf("restored with instance claims %v; want its own (fault at %v)", c, r.hit)
+		}
 		if !there || !marked || deleting || r.deletes[loneUID] != 0 {
 			t.Errorf("restored, but the pod is there=%v marked=%v deleting=%v deletes=%d", there, marked, deleting, r.deletes[loneUID])
 		}
@@ -632,6 +646,9 @@ func judgeLone(t *testing.T, r loneSweepRun, kind faultKind) {
 	}
 	if len(r.routes) != 0 {
 		t.Errorf("not restored, yet routes %v are left (fault at %v)", r.routes, r.hit)
+	}
+	if c := claimsLeft(t, r.kc); len(c) != 0 {
+		t.Errorf("not restored, yet its instance claims %v are left (fault at %v)", c, r.hit)
 	}
 	if got := r.group[groupRestoredPodsKey]; got == string(loneUID)+"/main" && !r.undoFaulted {
 		t.Errorf("not restored, yet the group record still names the pod (%q; fault at %v)", got, r.hit)
@@ -929,4 +946,48 @@ func recordChanged(before, after map[string]string) []string {
 		}
 	}
 	return out
+}
+
+// claimsLeft is the instance claims (claimInstanceID) in kc, of any
+// namespace.
+func claimsLeft(t *testing.T, kc *k8sfake.Clientset) []string {
+	t.Helper()
+	cms, err := kc.CoreV1().ConfigMaps("").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, cm := range cms.Items {
+		if strings.HasPrefix(cm.Name, instanceClaimPrefix) {
+			out = append(out, cm.Namespace+"/"+cm.Name)
+		}
+	}
+	return out
+}
+
+// A restore that fails before it publishes, a group's or a lone rank's,
+// leaves none of the instance claims taken for its registrations
+// (writeRegistrations): a later restore of the capture is not refused
+// for them while the pod lives on cold (#4187 review D2).
+func TestRestorePublish_AFailedRestoreLeavesNoClaim(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		if len(claimsLeft(t, f.kc)) == 0 {
+			t.Error("the group restore ran with no instance claim taken")
+		}
+		return nil, errors.New("restore failed")
+	}
+	f.run(t)
+	if c := claimsLeft(t, f.kc); len(c) != 0 {
+		t.Errorf("a failed group restore left claims %v", c)
+	}
+	r := runLoneSweepWith(t, 0, faultError, loneFaults{restore: errors.New("restore failed")})
+	if r.committed || len(r.routes) != 0 {
+		t.Fatalf("a failed lone restore was published: committed=%v routes=%v", r.committed, r.routes)
+	}
+	if c := claimsLeft(t, r.kc); len(c) != 0 {
+		t.Errorf("a failed lone restore left claims %v", c)
+	}
 }

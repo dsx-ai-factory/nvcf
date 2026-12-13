@@ -13,8 +13,12 @@ import (
 
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // moveSpec moves workerSpec("10.0.0.1"), changed by mut, from pod w-old
@@ -480,5 +484,112 @@ func TestCheckPlacement_TheSingleLabelShape(t *testing.T) {
 	}
 	if err := checkPlacement(spec, nil); err != nil {
 		t.Errorf("a capture's check: %v", err)
+	}
+}
+
+// A group restore takes no instance claim before every rank's checks
+// passed, and a claim that fails takes back those before it: a rank
+// that refuses leaves no claim of another rank behind, and a later
+// restore of the same capture is not refused for it (#4187 review D2).
+func TestWriteRegistrations_ARefusedRankLeavesNoClaim(t *testing.T) {
+	ctx := context.Background()
+	s0, s1 := workerSpecID("10.0.0.1", 111), workerSpecID("10.0.0.2", 222)
+	for _, s := range []map[string]any{s0, s1} {
+		runtimeConfig(s)["topology_domains"] = map[string]any{"zone": "z0"}
+	}
+	labels := map[string]string{"zone": "z0"}
+	mk := func(name, uid, ip string, l map[string]string) *corev1.Pod {
+		return topologyPod(kubeRank("a", name, uid, ip, "kubernetes"), l, "zone")
+	}
+	record, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-0", "w-0", "u0", true, s0), workerCR("a", "w-1", "w-1", "u1", true, s1))}).
+		recordRegistrations(ctx, []*corev1.Pod{mk("w-0", "u0", "10.0.0.1", labels), mk("w-1", "u1", "10.0.0.2", labels)})
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	claims := func(kc *k8sfake.Clientset) []string {
+		cms, _ := kc.CoreV1().ConfigMaps("a").List(ctx, metav1.ListOptions{})
+		var out []string
+		for _, cm := range cms.Items {
+			if strings.HasPrefix(cm.Name, instanceClaimPrefix) {
+				out = append(out, cm.Name+"@"+cm.OwnerReferences[0].Name)
+			}
+		}
+		return out
+	}
+	live := func(kc *k8sfake.Clientset, pods ...*corev1.Pod) {
+		for _, p := range pods {
+			if _, err := kc.CoreV1().Pods("a").Create(ctx, p, metav1.CreateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Rank 1's check refuses (its placement changed) after rank 0's passed.
+	kc := k8sfake.NewSimpleClientset()
+	a := &Agent{dynClient: fakeDyn(), kubeClient: kc, log: logrus.New()}
+	p0, p1 := mk("p-0", "n0", "10.0.9.1", labels), mk("p-1", "n1", "10.0.9.2", map[string]string{"zone": "z9"})
+	live(kc, p0, p1)
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{p0, p1}); !errors.Is(err, errRegistrationPlacementChanged) {
+		t.Fatalf("rank 1 moved: %v", err)
+	}
+	if c := claims(kc); len(c) != 0 {
+		t.Errorf("a refused restore left claims %v", c)
+	}
+	// p-0 lives on, cold. The same capture restores onto q-0/q-1.
+	q0, q1 := mk("q-0", "m0", "10.0.8.1", labels), mk("q-1", "m1", "10.0.8.2", labels)
+	live(kc, q0, q1)
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{q0, q1}); err != nil {
+		t.Errorf("a later restore of the capture: %v", err)
+	}
+	if c := claims(kc); fmt.Sprint(c) != "[nvsnap-dynamo-instance-111@q-0 nvsnap-dynamo-instance-222@q-1]" {
+		t.Errorf("claims %v, want q-0's and q-1's", c)
+	}
+	// Rank 1's claim fails after rank 0 claimed: rank 0's claim is taken
+	// back, and a later restore is not refused for it.
+	kc = k8sfake.NewSimpleClientset()
+	kc.PrependReactor("create", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if cm := act.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap); cm.Name == instanceClaimPrefix+"222" && cm.OwnerReferences[0].Name == "p-1" {
+			return true, nil, apierrors.NewInternalError(errors.New("claim refused"))
+		}
+		return false, nil, nil
+	})
+	a = &Agent{dynClient: fakeDyn(), kubeClient: kc, log: logrus.New()}
+	p1 = mk("p-1", "n1", "10.0.9.2", labels)
+	live(kc, p0, p1)
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{p0, p1}); err == nil {
+		t.Fatal("rank 1's claim failed and the restore went on")
+	}
+	if c := claims(kc); len(c) != 0 {
+		t.Errorf("a restore whose claim failed left claims %v", c)
+	}
+	live(kc, q0, q1)
+	if _, err := a.writeRegistrations(ctx, record, []*corev1.Pod{q0, q1}); err != nil {
+		t.Errorf("a later restore of the capture: %v", err)
+	}
+}
+
+// The instance claims of a restore that is not published are released
+// (releaseClaimsOf), and only while their pod still holds them.
+func TestReleaseClaimsOf(t *testing.T) {
+	ctx := context.Background()
+	kc := k8sfake.NewSimpleClientset()
+	a := &Agent{kubeClient: kc, log: logrus.New()}
+	p, o := kubeRank("a", "p-0", "n0", "10.0.9.1", "kubernetes"), kubeRank("a", "o-0", "o0", "10.0.9.7", "kubernetes")
+	for _, x := range []*corev1.Pod{p, o} {
+		if _, err := kc.CoreV1().Pods("a").Create(ctx, x, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.claimInstanceID(ctx, p, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.claimInstanceID(ctx, o, "2"); err != nil {
+		t.Fatal(err)
+	}
+	a.releaseClaimsOf(ctx, []pendingRegistration{{pod: p, claims: []string{"1", "2"}}, {pod: p, claims: []string{"1"}}})
+	if _, err := kc.CoreV1().ConfigMaps("a").Get(ctx, instanceClaimPrefix+"1", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Errorf("p's claim kept: %v", err)
+	}
+	if _, err := kc.CoreV1().ConfigMaps("a").Get(ctx, instanceClaimPrefix+"2", metav1.GetOptions{}); err != nil {
+		t.Errorf("another pod's claim released: %v", err)
 	}
 }

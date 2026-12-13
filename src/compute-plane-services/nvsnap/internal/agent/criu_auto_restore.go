@@ -327,6 +327,14 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 	ref := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: pod, UID: uid}}
 	// Registrations left for after the restore (kube_discovery.go).
 	var laterRegs []pendingRegistration
+	// Their instance claims are released unless the publication took them
+	// over (restorePublish.claims).
+	routed := false
+	defer func() {
+		if !routed {
+			a.releaseClaimsOf(context.WithoutCancel(ctx), laterRegs)
+		}
+	}()
 	var refusedPod *corev1.Pod
 	// When the restore returned: the restored mark's time.
 	var finished time.Time
@@ -446,6 +454,8 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			},
 		}, log)
 		defer pub.undoUnlessCommitted()
+		pub.claims(laterRegs)
+		routed = true // the publication's undo releases the claims
 		if werr := pub.routes(laterRegs); werr != nil {
 			return
 		}

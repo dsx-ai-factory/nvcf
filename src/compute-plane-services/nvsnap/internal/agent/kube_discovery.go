@@ -283,6 +283,10 @@ type pendingRegistration struct {
 	name       string
 	controller bool
 	spec       map[string]any
+	// claims are the instance IDs the restore claimed for pod
+	// (claimRank), released if the restore is not published
+	// (releaseClaimsOf).
+	claims []string
 }
 
 // writeRegistrations prepares, for every rank of a group restore, the
@@ -336,39 +340,119 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 	// a rank's registration may name another rank (an SGLang non-leader
 	// names its leader's address).
 	olds := groupMoves(froms, tos)
-	var later []pendingRegistration
+	// Every rank's checks before any claim: a rank that refuses leaves
+	// no other rank's claim behind (#4187 review D2). First the moves,
+	// then the checks against the cluster, then the claims, all or none.
+	ranksRegs := make([][]pendingRegistration, len(at))
 	for j, i := range at {
 		p, regs := ranks[i], kept[i]
-		var rank []pendingRegistration
 		for _, o := range regs.Objects {
 			spec, err := moveRegistration(o.Spec, olds[j], tos[j])
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
-			rank = append(rank, pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
+			ranksRegs[j] = append(ranksRegs[j], pendingRegistration{pod: p, name: p.Name + o.Suffix, controller: o.Controller, spec: spec})
 		}
-		if err := a.registrationsFree(ctx, p, *regs, rank); err != nil {
+	}
+	for j, i := range at {
+		if err := a.registrationsFree(ctx, ranks[i], *kept[i], ranksRegs[j]); err != nil {
 			return nil, fmt.Errorf("rank %d: %w", i, err)
 		}
-		later = append(later, rank...)
+	}
+	var later []pendingRegistration
+	for j, i := range at {
+		ids, err := a.claimRank(ctx, ranks[i], *kept[i])
+		for k := range ranksRegs[j] {
+			ranksRegs[j][k].claims = ids
+		}
+		later = append(later, ranksRegs[j]...)
+		if err != nil {
+			// Each claim's undo: every claim taken so far goes.
+			a.releaseClaimsOf(context.WithoutCancel(ctx), later)
+			return nil, fmt.Errorf("rank %d: %w", i, err)
+		}
 	}
 	return later, nil
 }
 
-// registrationsFree claims a rank's instance IDs and checks the names its
-// registrations take, within registrationAttemptTimeout: the caller's
-// context has no deadline, and a call to an API server that does not
-// answer must fail the restore before it runs, not hold it.
+// registrationsFree checks, without changing anything, that no other
+// live pod holds a rank's instance IDs (by its claim or its own
+// registration) and that the names its registrations take are free,
+// within registrationAttemptTimeout: the caller's context has no
+// deadline, and a call to an API server that does not answer must fail
+// the restore before it runs, not hold it.
 func (a *Agent) registrationsFree(ctx context.Context, p *corev1.Pod, regs rankRegistrations, rank []pendingRegistration) error {
 	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
 	defer cancel()
-	if err := a.instanceIDsFree(ctx, p, regs); err != nil {
+	ids, err := rankInstanceIDs(regs)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := a.instanceIDUnclaimed(ctx, p, id); err != nil {
+			return err
+		}
+	}
+	if err := a.instanceIDsUnregistered(ctx, p, ids); err != nil {
 		return err
 	}
 	for _, r := range rank {
 		if err := a.registrationNameFree(ctx, p, r.name); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// claimRank claims a rank's instance IDs (instanceIDsFree), within
+// registrationAttemptTimeout, and returns the IDs it claimed, those
+// before a failure included, for the caller to release
+// (releaseClaimsOf).
+func (a *Agent) claimRank(ctx context.Context, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+	defer cancel()
+	return a.instanceIDsFree(ctx, p, regs)
+}
+
+// releaseClaimsOf takes back the instance claims of regs (claimRank),
+// each only while its pod still holds it: the undo of a restore that is
+// not published. A claim that cannot be removed is logged; it goes with
+// its pod.
+func (a *Agent) releaseClaimsOf(ctx context.Context, regs []pendingRegistration) {
+	done := map[string]bool{}
+	for _, r := range regs {
+		for _, id := range r.claims {
+			if k := string(r.pod.UID) + "/" + id; !done[k] {
+				done[k] = true
+				if err := a.releaseInstanceID(ctx, r.pod, id); err != nil && a.log != nil {
+					a.log.WithError(err).WithField("pod", r.pod.Namespace+"/"+r.pod.Name).Warn("Kubernetes discovery: cannot release an instance claim of a restore that was not published; it goes with its pod")
+				}
+			}
+		}
+	}
+}
+
+// releaseInstanceID removes p's claim of instance id, if p still holds
+// it: deleted with the UID and version read, so a claim another pod took
+// since is kept.
+func (a *Agent) releaseInstanceID(ctx context.Context, p *corev1.Pod, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, registrationAttemptTimeout)
+	defer cancel()
+	api := a.kubeClient.CoreV1().ConfigMaps(p.Namespace)
+	cur, err := api.Get(ctx, instanceClaimPrefix+id, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("release instance %s: %w", id, err)
+	}
+	if !slices.ContainsFunc(cur.OwnerReferences, func(r metav1.OwnerReference) bool { return r.UID == p.UID }) {
+		return nil
+	}
+	uid, rv := cur.UID, cur.ResourceVersion
+	err = api.Delete(ctx, cur.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv}})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		return fmt.Errorf("release instance %s: %w", id, err)
 	}
 	return nil
 }
@@ -540,8 +624,25 @@ func (c *criuAutoRestorer) writeGroupRegistrations(ctx context.Context, key stri
 // the ID itself (the captured pod, before its capture stopped it). A pod
 // gone or terminating holds nothing: the captured pod is deleted as its
 // replacement is admitted, and its objects outlive it until the garbage
-// collector removes them.
-func (a *Agent) instanceIDsFree(ctx context.Context, p *corev1.Pod, regs rankRegistrations) error {
+// collector removes them. It returns the IDs it claimed, those before a
+// failure included.
+func (a *Agent) instanceIDsFree(ctx context.Context, p *corev1.Pod, regs rankRegistrations) ([]string, error) {
+	ids, err := rankInstanceIDs(regs)
+	if err != nil {
+		return nil, err
+	}
+	var claimed []string
+	for _, id := range ids {
+		if err := a.claimInstanceID(ctx, p, id); err != nil {
+			return claimed, err
+		}
+		claimed = append(claimed, id)
+	}
+	return claimed, a.instanceIDsUnregistered(ctx, p, ids)
+}
+
+// rankInstanceIDs is the instance IDs regs answers to, sorted, each once.
+func rankInstanceIDs(regs rankRegistrations) ([]string, error) {
 	mine := map[string]bool{}
 	var ids []string
 	for _, o := range regs.Objects {
@@ -553,13 +654,41 @@ func (a *Agent) instanceIDsFree(ctx context.Context, p *corev1.Pod, regs rankReg
 		}
 	}
 	if len(ids) == 0 {
-		return fmt.Errorf("the captured registration names no instance ID")
+		return nil, fmt.Errorf("the captured registration names no instance ID")
 	}
 	sort.Strings(ids)
+	return ids, nil
+}
+
+// instanceIDUnclaimed fails when another live pod holds the claim of
+// instance id in p's namespace (claimInstanceID); it changes nothing.
+func (a *Agent) instanceIDUnclaimed(ctx context.Context, p *corev1.Pod, id string) error {
+	if a.kubeClient == nil {
+		return fmt.Errorf("no Kubernetes client")
+	}
+	cur, err := a.kubeClient.CoreV1().ConfigMaps(p.Namespace).Get(ctx, instanceClaimPrefix+id, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read the claim of instance %s: %w", id, err)
+	}
+	live, err := a.ownerLive(ctx, p, p.Namespace, cur.OwnerReferences)
+	if err != nil {
+		return err
+	}
+	if live {
+		return fmt.Errorf("instance %s of the capture is held by pod %s (another replica restored from the same capture)", id, cur.Data["pod"])
+	}
+	return nil
+}
+
+// instanceIDsUnregistered fails when a registration of a live pod other
+// than p answers to one of ids.
+func (a *Agent) instanceIDsUnregistered(ctx context.Context, p *corev1.Pod, ids []string) error {
+	mine := map[string]bool{}
 	for _, id := range ids {
-		if err := a.claimInstanceID(ctx, p, id); err != nil {
-			return err
-		}
+		mine[id] = true
 	}
 	list, err := a.dynClient.Resource(dynamoWorkerMetadata).Namespace(p.Namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {

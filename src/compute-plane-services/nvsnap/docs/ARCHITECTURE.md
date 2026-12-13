@@ -512,7 +512,12 @@ is a group record: a ConfigMap naming every member's checkpoint
    restores start cold until the field is listed. Every registration is
    written only once the restore succeeded (its instance IDs are claimed,
    and its name checked, before): a placeholder can look ready before its
-   engine is restored. A write that still fails after 30 s fails the
+   engine is restored. Every rank is moved and checked before any rank's
+   instance IDs are claimed, and the claims are all or none: a claim that
+   fails takes back those before it, and a restore that is not published
+   (refused, failed, or undone) releases them, the publication's undo
+   among them (`releaseClaimsOf`, `restorePublish.claims`). So a refused
+   restore never leaves a claim that refuses a later one. A write that still fails after 30 s fails the
    restore (`internal/agent/kube_discovery.go` `writeRegistrations`,
    `writeRestoredRegistrations`, `unregisterRestored`).
    A restore is restored only once its commit lands
