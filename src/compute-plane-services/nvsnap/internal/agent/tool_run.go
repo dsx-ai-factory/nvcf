@@ -354,22 +354,28 @@ func (c Config) toolLogDir() string {
 	return DefaultToolLogDir
 }
 
-// servedDirs are the directories whose contents leave the node or reach a
-// pod: the checkpoints the node rails serve exports (checkpointHostDir)
+// servedDirs are the agent container's directories whose contents leave
+// the node or reach a pod, by their path in the agent container (the path
+// the tool log directory has there): the checkpoints the node rails serve
 // and L2 copies, earlier checkpoint directories, the rootfs cache peers
-// fetch, the pods' overlays, cache directory and volumes, the shared
-// filesystem, the model volumes and node model cache peers read, and the
-// bundle and rails tools mounted into pods. The tool logs must be under
-// none of them (CheckToolLogDir). Every directory field of Config is
-// either here or in toollog_root_test.go's notServed, with its reason.
+// fetch, the pods' overlays, the shared filesystem, the model volumes
+// (when on) and node model cache peers read, the kubelet pods directory,
+// and the bundle and rails tools mounted into pods. The tool logs must be
+// under none of them (CheckToolLogDir). Host paths (CheckpointHostDir) are
+// not compared with an in-container path: the chart compares the host
+// directories (nvsnap.agent.servedHostPaths). Every path field of Config
+// is classified in toollog_root_test.go: container-served (here),
+// host-served or not served, with its reason.
 func (c Config) servedDirs() []string {
-	modelRoot := c.ModelVolume.HostRoot
-	if modelRoot == "" {
-		modelRoot = defaultModelVolumeHostRoot
-	}
-	dirs := []string{c.CheckpointDir, c.CheckpointHostDir, c.RootfsCapture.CacheDir,
-		c.RootfsCapture.PodCacheDir, c.OverlayRoot, c.FSStorePath, modelRoot,
+	dirs := []string{c.CheckpointDir, c.RootfsCapture.CacheDir, c.OverlayRoot, c.FSStorePath,
 		c.NodeModelCache.Root, c.NodeModelCache.PodsRoot, c.Webhook.HostBundleRoot, c.Rails.ToolsDir}
+	if c.ModelVolume.Enabled {
+		modelRoot := c.ModelVolume.HostRoot
+		if modelRoot == "" {
+			modelRoot = defaultModelVolumeHostRoot
+		}
+		dirs = append(dirs, modelRoot)
+	}
 	return append(dirs, c.PreviousCheckpointDirs...)
 }
 

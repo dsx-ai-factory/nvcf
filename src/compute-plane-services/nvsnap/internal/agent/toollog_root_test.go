@@ -37,17 +37,32 @@ import (
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 )
 
-// servedFields are the Config fields servedDirs returns.
+// servedFields are the Config fields servedDirs returns: served
+// directories, by their path in the agent container, the one the tool log
+// directory is compared with there. ModelVolume.HostRoot and
+// Webhook.HostBundleRoot are host directories the chart mounts into the
+// agent at the same path, so they are container paths too.
 var servedFields = []string{
-	"CheckpointDir", "CheckpointHostDir", "PreviousCheckpointDirs",
-	"RootfsCapture.CacheDir", "RootfsCapture.PodCacheDir", "OverlayRoot", "FSStorePath",
+	"CheckpointDir", "PreviousCheckpointDirs",
+	"RootfsCapture.CacheDir", "OverlayRoot", "FSStorePath",
 	"ModelVolume.HostRoot", "NodeModelCache.Root", "NodeModelCache.PodsRoot",
 	"Webhook.HostBundleRoot", "Rails.ToolsDir",
+}
+
+// hostServed are served directories the agent knows only by their host
+// path. The agent cannot compare them with its in-container tool log
+// directory; the chart compares the host tool log directory with them,
+// each under the key named here (nvsnap.agent.servedHostPaths in
+// deploy/helm/nvsnap/templates/_helpers.tpl, checked in
+// scripts/test-helm-chart.sh).
+var hostServed = map[string]string{
+	"CheckpointHostDir": "agent.hostPaths.checkpoints",
 }
 
 // notServed are the other path fields of Config, each with why the tool
 // logs may sit beside it.
 var notServed = map[string]string{
+	"RootfsCapture.PodCacheDir":     "a path inside the workload pod, not a directory of the agent container",
 	"ToolLogDir":                    "the tool log directory itself",
 	"RecordDir":                     "recovery records: the agent's own, mounted by no other pod",
 	"ContainerdSocket":              "a socket, not a directory",
@@ -109,23 +124,42 @@ func setField(t *testing.T, c *Config, name, v string) {
 	f.SetString(v)
 }
 
-// A new path field of Config is classified: served (servedDirs, which the
-// tool logs must stay out of) or not, with a reason. Each served field is
-// what servedDirs returns, and no other.
+// A new path field of Config is classified, exactly once: container-served
+// (servedDirs, which the tool logs must stay out of), host-served (the
+// chart's check, under the key cited) or not served, with a reason. Each
+// container-served field is what servedDirs returns, and no other.
 func TestConfigPathFields_Classified(t *testing.T) {
+	helpers, err := os.ReadFile("../../deploy/helm/nvsnap/templates/_helpers.tpl")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range configPathFields() {
+		_, host := hostServed[name]
 		_, quiet := notServed[name]
-		if served := slices.Contains(servedFields, name); served == quiet {
-			t.Errorf("Config.%s: add it to servedFields (and servedDirs) if what is under it is served, copied off the node or mounted into a pod; else to notServed, with the reason", name)
+		n := 0
+		for _, in := range []bool{slices.Contains(servedFields, name), host, quiet} {
+			if in {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("Config.%s is in %d classes: put it in servedFields (and servedDirs) if it is a served directory by its path in the agent container; in hostServed, naming the chart key that checks it, if only by its host path; else in notServed, with the reason", name, n)
 		}
 	}
-	for _, name := range append(slices.Clone(servedFields), slices.Collect(maps.Keys(notServed))...) {
+	listed := slices.Concat(servedFields, slices.Collect(maps.Keys(hostServed)), slices.Collect(maps.Keys(notServed)))
+	for _, name := range listed {
 		if !slices.Contains(configPathFields(), name) {
 			t.Errorf("%s is listed but is no path field of Config", name)
 		}
 	}
+	for name, key := range hostServed {
+		if !bytes.Contains(helpers, []byte(`"`+strings.TrimPrefix(key, "agent.hostPaths.")+`"`)) || !bytes.Contains(helpers, []byte(`define "nvsnap.agent.servedHostPaths"`)) {
+			t.Errorf("Config.%s: the chart's nvsnap.agent.servedHostPaths does not check %s", name, key)
+		}
+	}
 	for _, name := range configPathFields() {
 		var c Config
+		c.ModelVolume.Enabled = true
 		setField(t, &c, name, "/probe/"+name)
 		if got := slices.Contains(c.servedDirs(), "/probe/"+name); got != slices.Contains(servedFields, name) {
 			t.Errorf("servedDirs() includes Config.%s = %v; servedFields says %v", name, got, !got)
@@ -140,7 +174,7 @@ func TestToolLogRoot_OutsideServedDirs(t *testing.T) {
 	chart := Config{
 		CheckpointDir:          "/var/lib/nvsnap/checkpoints",
 		CheckpointHostDir:      "/var/lib/kubelet/nvsnap/checkpoints",
-		PreviousCheckpointDirs: []string{"/var/lib/nvsnap/previous-checkpoints-0"},
+		PreviousCheckpointDirs: []string{"/var/lib/nvsnap/previous-checkpoints/0"},
 		OverlayRoot:            "/var/lib/kubelet/nvsnap/overlays",
 		NodeName:               "n0",
 	}
@@ -172,16 +206,33 @@ func TestToolLogRoot_OutsideServedDirs(t *testing.T) {
 }
 
 // CheckToolLogDir refuses a tool log directory under, equal to or above
-// any served directory, and a relative one.
+// any container-served directory, and a relative one. A host path is not
+// compared with it: the reviewer's case, checkpoints on the host at
+// /var/lib/nvsnap, is the chart's to judge (it accepts it: the host tool
+// logs are elsewhere), and the agent accepts it too. A model volume root
+// counts only when model volumes are on (the chart mounts it only then).
 func TestCheckToolLogDir_Refuses(t *testing.T) {
 	for _, name := range servedFields {
 		for _, tl := range []string{"/srv/x/.logs", "/srv/x", "/srv"} {
 			c := Config{ToolLogDir: tl}
+			c.ModelVolume.Enabled = true
 			setField(t, &c, name, "/srv/x")
 			if err := c.CheckToolLogDir(); err == nil {
 				t.Errorf("Config.%s=/srv/x, ToolLogDir=%s accepted", name, tl)
 			}
 		}
+	}
+	for name := range hostServed {
+		c := Config{ToolLogDir: "/var/lib/nvsnap/tool-logs"}
+		setField(t, &c, name, "/var/lib/nvsnap")
+		if err := c.CheckToolLogDir(); err != nil {
+			t.Errorf("host path Config.%s=/var/lib/nvsnap compared with the in-container tool log directory: %v", name, err)
+		}
+	}
+	off := Config{ToolLogDir: "/var/lib/nvsnap/tool-logs"}
+	off.ModelVolume.HostRoot = "/var/lib/nvsnap"
+	if err := off.CheckToolLogDir(); err != nil {
+		t.Errorf("model volumes off, their root still compared: %v", err)
 	}
 	if err := (Config{ToolLogDir: "tool-logs"}).CheckToolLogDir(); err == nil {
 		t.Error("a relative tool log directory was accepted")
@@ -255,7 +306,7 @@ func TestRailsServe_ExportsNoToolLog(t *testing.T) {
 func TestToolLogDir_OnlyToollogWrites(t *testing.T) {
 	allowed := map[string]bool{
 		"ConfigureToolLog": true, "toolLogDir": true, "CheckToolLogDir": true, "DataDirs": true,
-		"main": true, // the --tool-log-dir flag
+		"registerPathFlags": true, // the --tool-log-dir flag
 	}
 	var files []string
 	for _, dir := range []string{".", "../../cmd/agent"} {

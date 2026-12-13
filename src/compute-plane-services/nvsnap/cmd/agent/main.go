@@ -118,21 +118,14 @@ func main() {
 		"Comma-separated peer bucket names probed (in order) on a pull miss against the home bucket. A capture pulled from a peer is cached into the home bucket.")
 	flag.DurationVar(&config.Replication.PollInterval, "replication-poll-interval", parseDurationEnv("NVSNAP_REPLICATION_POLL_INTERVAL"),
 		"Interval for the cross-cluster auto-pull poller: an elected agent lists the home bucket every interval and pulls every GPU/driver-compatible capture it finds (no manual POST /v1/replicate needed). 0 (default) disables it; a sane value is 60s. Requires --replication-home-bucket.")
-	// Phase 2c of the 16-node distribution plan: shared-filesystem
-	// backend for clusters with a DFS mounted on every node. When set,
-	// captures are published into <FSStorePath>/<id>/ async, and
-	// EnsureLocal copies from there before trying peers.
-	flag.StringVar(&config.FSStorePath, "fsstore-path", os.Getenv("NVSNAP_FSSTORE_PATH"),
-		"Path to a shared filesystem mounted on every node (Lustre/Weka/EFS/Filestore/NFS). When set, captures are published here and the restore cascade copies from this path before peer fanout. Empty disables.")
 	flag.StringVar(&config.ListenAddr, "listen", ":8081", "Listen address")
 	// The token itself is env-only, never a flag: flag values show up in the
 	// pod spec and in `ps`, and this is a credential.
 	var authMode string
 	flag.StringVar(&authMode, "auth-mode", os.Getenv("NVSNAP_AGENT_AUTH_MODE"),
 		"Agent API authentication: disabled (default), permissive (check, log failures, still serve), or required (401). Token comes from NVSNAP_AGENT_TOKEN. See GH #486.")
-	flag.StringVar(&config.CheckpointDir, "checkpoint-dir", "/var/lib/nvsnap/checkpoints", "Checkpoint storage directory (in-agent-container path)")
-	flag.StringVar(&config.ToolLogDir, "tool-log-dir", agent.DefaultToolLogDir, "Directory of the tool logs (what a failed tool printed, kept on the node): a directory of its own, under no directory the agent serves or copies off the node")
-	flag.StringVar(&config.CheckpointHostDir, "checkpoint-host-dir", "/var/lib/containerd/nvsnap-checkpoints", "Host path that backs --checkpoint-dir (must match the DaemonSet hostPath mount; used to translate paths for the capture-write writer Job)")
+	// The data and tool log paths (registerPathFlags).
+	registerPathFlags(flag.CommandLine, &config, os.Getenv)
 	flag.StringVar(&config.CRIUPath, "criu-path", "/usr/local/sbin/criu", "Path to CRIU binary (on host filesystem)")
 	flag.StringVar(&config.CudaCheckpointPath, "cuda-checkpoint-path", "/usr/local/bin/cuda-checkpoint", "Path to cuda-checkpoint binary (on host filesystem)")
 	flag.StringVar(&config.ContainerdSocket, "containerd-socket", "/run/containerd/containerd.sock", "containerd socket path")
@@ -146,16 +139,10 @@ func main() {
 	// post-5d (gpdrox/PVC-fanout was removed; see PHASE5D-PEER-FANOUT-BLOB-STORE.md).
 	flag.BoolVar(&config.RootfsCapture.Enabled, "rootfs-capture", false,
 		"Enable rootfs-only multi-GPU capture loop (watches pods labeled nvsnap.io/capture=true)")
-	flag.StringVar(&config.RootfsCapture.CacheDir, "rootfs-cache-dir", "/var/lib/nvsnap/cache",
-		"Directory the Local backend writes captures into")
-	flag.StringVar(&config.RootfsCapture.PodCacheDir, "pod-cache-dir", os.Getenv("NVSNAP_POD_CACHE_DIR"),
-		"In-pod cache mount path (e.g. /opt/nvsnap) for cachedir mode: capture ONLY this dir as the PVC root, restore RO-mounts the rox here (no overlayfs). Empty = standard whole-rootfs capture. Must match the webhook's cacheDir.")
 	flag.BoolVar(&config.RootfsCapture.AllowWholeRootfs, "allow-whole-rootfs", os.Getenv("NVSNAP_ALLOW_WHOLE_ROOTFS") == "1",
 		"Permit capture without --pod-cache-dir, i.e. capture the whole container rootfs. Off by default: whole-rootfs capture succeeds silently and only diverges later, at restore, from the cachedir behaviour every workload and benchmark assumes. Set only to run that path deliberately.")
 	flag.StringVar(&config.RootfsCapture.PodCacheEnvFile, "cachedir-env-file", os.Getenv("NVSNAP_CACHEDIR_ENV_FILE"),
 		"Path to a mounted ConfigMap file with the cachedir env template (NAME=value lines; {root}/{cache}/{model} placeholders). Read on capture inject only — edit the ConfigMap to add/remove cache env vars without an agent rebuild. Empty/unreadable = built-in default. Restore replays the env stamped in the manifest.")
-	flag.StringVar(&config.OverlayRoot, "overlay-root", "/var/lib/nvsnap/overlays",
-		"Per-pod OverlayFS scratch root (nvsnap#194). MUST be identical in the agent container AND on the host — kubelet binds the merged path via the host namespace.")
 	flag.StringVar(&config.RootfsCapture.CMNamespace, "rootfs-cm-namespace", "nvsnap-system",
 		"K8s namespace ConfigMaps are written to so any node's webhook can resolve a hash")
 	flag.IntVar(&config.RootfsCapture.CUDADriverMajor, "cuda-driver-major", 580,
@@ -196,11 +183,8 @@ func main() {
 		"Bound on a leader's cold start plus capture; past it nvsnap-server evicts the gated followers for re-election (default 60m)")
 
 	// Write-once model volume for Helm functions
-	// (docs/design/helm-shared-model-volume.md). Needs L2.
-	flag.BoolVar(&config.ModelVolume.Enabled, "model-volume", false,
-		"Download each model once per cluster into a shared volume and attach it to every other pod that names it (needs L2)")
-	flag.StringVar(&config.ModelVolume.HostRoot, "model-volume-host-root", "",
-		"Host directory (mounted Bidirectional into the agent at the same path) where completed model volumes are bound for readers on block storage (default /var/lib/containerd/nvsnap-models)")
+	// (docs/design/helm-shared-model-volume.md): --model-volume is in
+	// registerPathFlags. Needs L2.
 	flag.DurationVar(&config.ModelVolume.ReapInterval, "model-volume-reap-interval", 0,
 		"How often the model volume reaper removes read-only PVs without a claim and abandoned primaries (0 = 10m)")
 	flag.DurationVar(&config.ModelVolume.Retention, "model-volume-retention", 0,
@@ -210,8 +194,6 @@ func main() {
 	// Node-local model cache (docs/design/node-model-cache.md).
 	flag.BoolVar(&config.NodeModelCache.Enabled, "node-model-cache", false,
 		"Keep downloaded models on the node's disk and seed later cold pods from it or from a peer node (needs --auth-mode=required; not with --model-volume)")
-	flag.StringVar(&config.NodeModelCache.Root, "node-model-cache-root", "",
-		"Host directory of the node model cache, mounted into the agent at the same path")
 	flag.IntVar(&config.NodeModelCache.MaxPercent, "node-model-cache-max-percent", 30,
 		"Most of the cache filesystem the node model cache may use, in percent")
 	flag.IntVar(&config.NodeModelCache.Wait, "node-model-cache-wait", 600,
@@ -220,8 +202,6 @@ func main() {
 		"Most time one fetch of a model from one peer may take")
 	flag.BoolVar(&config.NodeModelCache.SingleFlight, "node-model-cache-single-flight", false,
 		"One pod per model downloads; the others stream its download from its node (docs/design/model-cache-single-flight.md)")
-	flag.StringVar(&config.NodeModelCache.PodsRoot, "node-model-cache-pods-root", "/var/lib/nvsnap/kubelet-pods",
-		"The kubelet pods directory, mounted read-write: single flight writes waiting pods' volumes there")
 	flag.StringVar(&config.ModelVolume.TenantLabel, "model-volume-tenant-label", "",
 		"Namespace label naming the tenant a namespace belongs to; model volumes are shared only between namespaces of one tenant (empty = --tenant-label)")
 	flag.BoolVar(&config.ModelVolume.RefreshDisabled, "cache-set-refresh-disabled", false,
@@ -277,9 +257,6 @@ func main() {
 
 	flag.BoolVar(&config.Webhook.GPUShareIBV, "webhook-gpushare-ibv", false,
 		"Point NCCL in every pod under the gpushare library at the bundled verbs library (libnvsnap_ibv.so), so that a workload whose NCCL uses RDMA (IB or RoCE) can be captured; a pod annotated nvsnap.io/gpushare-ibv: \"false\" keeps NCCL's own.")
-
-	flag.StringVar(&config.Webhook.HostBundleRoot, "webhook-host-bundle-root", "",
-		"On-host path the nvsnap-agent DaemonSet stages the restore bundle into (default /var/lib/nvsnap/bundle). Function pods mount {root}/nvsnap + {root}/nvsnap-lib via hostPath.")
 
 	// nvsnap#202: restore-prep strategy. "inline" (default) keeps the
 	// pre-#202 behavior — Mutate() does the OverlayFS mount syscalls
@@ -349,8 +326,6 @@ func main() {
 		"File holding the rails secret, for the nvstor-peer processes started in pods' namespaces (with --rails-tools-dir).")
 	flag.IntVar(&config.Rails.PodServeMax, "rails-pod-serve-max", 0, "Most checkpoints one node serves from pods' NICs at once (0: 2).")
 	flag.IntVar(&config.Rails.PodFetchMax, "rails-pod-fetch-max", 0, "Most copies one node runs over pods' NICs at once (0: 2).")
-	flag.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
-		"Directory shared with the agent pod's rails-tools container (nvstor-peer image). With --rails-nic-mode=resource, copies run over the NICs pods already hold (the restoring pod's, and a source pod's of the checkpoint's tenant scope) whenever it is set; without it, over the rails pods.")
 	// The agent's own pod, for copies over pods' NICs (downward API).
 	config.Rails.AgentPod = os.Getenv("POD_NAME")
 	config.Rails.AgentPodNamespace = os.Getenv("POD_NAMESPACE")
@@ -385,9 +360,6 @@ func main() {
 	}
 	if err := config.Rails.Validate(); err != nil {
 		logrus.WithError(err).Fatal("invalid rails configuration")
-	}
-	if err := config.CheckToolLogDir(); err != nil {
-		logrus.WithError(err).Fatal("invalid tool log directory")
 	}
 	agent.KubeClientQPS = float32(*kubeQPS)
 	if raw := os.Getenv("NVSNAP_CRIU_CAPTURE_OPT_IN"); raw != "" {
@@ -433,6 +405,11 @@ func main() {
 	// recovered from earlier checkpoint directories too (env only, so an
 	// older image ignores them).
 	configurePodHolds(&config, os.Getenv, log.WithField("subsys", "pod-hold"))
+	// The tool log directory, against every served one the agent sees
+	// (the earlier checkpoint directories included), before any tool runs.
+	if err := config.CheckToolLogDir(); err != nil {
+		logrus.WithError(err).Fatal("invalid tool log directory")
+	}
 
 	// Before anything writes data: refuse to run with the data on the
 	// runtime's image filesystem. A blocked agent stays alive and not
@@ -558,4 +535,40 @@ func parseDurationEnv(key string) time.Duration {
 func configurePodHolds(cfg *agent.Config, getenv func(string) string, log *logrus.Entry) {
 	cfg.RecordDir, cfg.PreviousCheckpointDirs = agent.RecordDirs(
 		getenv("NVSNAP_RECORD_DIR"), getenv("NVSNAP_PREVIOUS_CHECKPOINT_DIRS"), log)
+}
+
+// registerPathFlags registers the flags naming the agent's data and tool
+// log directories on fs, into config, and --model-volume, which decides
+// whether the model volume root is served; getenv supplies the defaults
+// some take from the environment. The tool log check reads them
+// (Config.CheckToolLogDir), and the chart's renders are parsed through it
+// in tests (chart_tool_log_test.go).
+func registerPathFlags(fs *flag.FlagSet, config *agent.Config, getenv func(string) string) {
+	// Phase 2c of the 16-node distribution plan: shared-filesystem
+	// backend for clusters with a DFS mounted on every node. When set,
+	// captures are published into <FSStorePath>/<id>/ async, and
+	// EnsureLocal copies from there before trying peers.
+	fs.StringVar(&config.FSStorePath, "fsstore-path", getenv("NVSNAP_FSSTORE_PATH"),
+		"Path to a shared filesystem mounted on every node (Lustre/Weka/EFS/Filestore/NFS). When set, captures are published here and the restore cascade copies from this path before peer fanout. Empty disables.")
+	fs.StringVar(&config.CheckpointDir, "checkpoint-dir", "/var/lib/nvsnap/checkpoints", "Checkpoint storage directory (in-agent-container path)")
+	fs.StringVar(&config.ToolLogDir, "tool-log-dir", agent.DefaultToolLogDir, "Directory of the tool logs (what a failed tool printed, kept on the node): a directory of its own, under no directory the agent serves or copies off the node")
+	fs.StringVar(&config.CheckpointHostDir, "checkpoint-host-dir", "/var/lib/containerd/nvsnap-checkpoints", "Host path that backs --checkpoint-dir (must match the DaemonSet hostPath mount; used to translate paths for the capture-write writer Job)")
+	fs.StringVar(&config.RootfsCapture.CacheDir, "rootfs-cache-dir", "/var/lib/nvsnap/cache",
+		"Directory the Local backend writes captures into")
+	fs.StringVar(&config.RootfsCapture.PodCacheDir, "pod-cache-dir", getenv("NVSNAP_POD_CACHE_DIR"),
+		"In-pod cache mount path (e.g. /opt/nvsnap) for cachedir mode: capture ONLY this dir as the PVC root, restore RO-mounts the rox here (no overlayfs). Empty = standard whole-rootfs capture. Must match the webhook's cacheDir.")
+	fs.StringVar(&config.OverlayRoot, "overlay-root", "/var/lib/nvsnap/overlays",
+		"Per-pod OverlayFS scratch root (nvsnap#194). MUST be identical in the agent container AND on the host — kubelet binds the merged path via the host namespace.")
+	fs.BoolVar(&config.ModelVolume.Enabled, "model-volume", false,
+		"Download each model once per cluster into a shared volume and attach it to every other pod that names it (needs L2)")
+	fs.StringVar(&config.ModelVolume.HostRoot, "model-volume-host-root", "",
+		"Host directory (mounted Bidirectional into the agent at the same path) where completed model volumes are bound for readers on block storage (default /var/lib/containerd/nvsnap-models)")
+	fs.StringVar(&config.NodeModelCache.Root, "node-model-cache-root", "",
+		"Host directory of the node model cache, mounted into the agent at the same path")
+	fs.StringVar(&config.NodeModelCache.PodsRoot, "node-model-cache-pods-root", "/var/lib/nvsnap/kubelet-pods",
+		"The kubelet pods directory, mounted read-write: single flight writes waiting pods' volumes there")
+	fs.StringVar(&config.Webhook.HostBundleRoot, "webhook-host-bundle-root", "",
+		"On-host path the nvsnap-agent DaemonSet stages the restore bundle into (default /var/lib/nvsnap/bundle). Function pods mount {root}/nvsnap + {root}/nvsnap-lib via hostPath.")
+	fs.StringVar(&config.Rails.ToolsDir, "rails-tools-dir", "",
+		"Directory shared with the agent pod's rails-tools container (nvstor-peer image). With --rails-nic-mode=resource, copies run over the NICs pods already hold (the restoring pod's, and a source pod's of the checkpoint's tenant scope) whenever it is set; without it, over the rails pods.")
 }

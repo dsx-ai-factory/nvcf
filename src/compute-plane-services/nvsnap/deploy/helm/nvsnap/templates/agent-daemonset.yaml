@@ -22,9 +22,19 @@
 {{- with index $hp $k }}{{ include "nvsnap.agent.validateDataPath" (dict "key" (printf "agent.hostPaths.%s" $k) "path" . "Values" $.Values) }}{{ end }}
 {{- end }}
 {{- with (.Values.agent.nodeModelCache | default dict).root }}{{ include "nvsnap.agent.validateDataPath" (dict "key" "agent.nodeModelCache.root" "path" . "Values" $.Values) }}{{ end }}
-{{- /* The tool logs stay on the node: never inside, nor around, a host
-       directory that is served off the node, copied by L2 or mounted into
-       pods (nvsnap.agent.servedHostPaths). */ -}}
+{{- /* tool-log-nesting-begin. The tool logs stay on the node: in the
+       agent container, never inside, nor around, a directory the agent
+       serves (nvsnap.agent.servedContainerPaths: what the agent itself
+       refuses), and on the host, never inside, nor around, a directory
+       that is served off the node, copied by L2 or mounted into pods
+       (nvsnap.agent.servedHostPaths). */ -}}
+{{- range splitList "\n" (include "nvsnap.agent.servedContainerPaths" .) }}
+{{- $kv := splitn "=" 2 . }}
+{{- $d := printf "%s/" (trimSuffix "/" (clean $kv._1)) }}
+{{- if or (hasPrefix $d "/var/lib/nvsnap/tool-logs/") (hasPrefix "/var/lib/nvsnap/tool-logs/" $d) }}
+{{- fail (printf "the agent's --tool-log-dir (/var/lib/nvsnap/tool-logs) and its %s (%s) must not contain one another in the agent container: the agent refuses that, that directory is served, the tool logs never are" $kv._0 $d) }}
+{{- end }}
+{{- end }}
 {{- if or .Values.agent.hostPaths.toolLogs .Values.agent.dataRoot }}
 {{- $tl := printf "%s/" (trimSuffix "/" (clean (include "nvsnap.agent.toolLogsPath" .))) }}
 {{- range splitList "\n" (include "nvsnap.agent.servedHostPaths" .) }}
@@ -35,6 +45,7 @@
 {{- end }}
 {{- end }}
 {{- end }}
+{{- /* tool-log-nesting-end */ -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:

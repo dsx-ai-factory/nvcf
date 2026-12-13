@@ -265,6 +265,29 @@ imagePullSecrets:
 {{- join "\n" $out }}
 {{- end }}
 
+{{/*
+The agent container's served directories that a value can move, one
+"--flag=path" per line, for the flags the chart renders with these values:
+the agent compares its --tool-log-dir (/var/lib/nvsnap/tool-logs) against
+them (Config.CheckToolLogDir in internal/agent/tool_run.go), so the chart
+refuses what the agent would. The others are fixed paths beside the tool
+logs (/var/lib/nvsnap/checkpoints, previous-checkpoints/<i>, kubelet-pods,
+/run/nvsnap-rails). The host side is nvsnap.agent.servedHostPaths.
+*/}}
+{{- define "nvsnap.agent.servedContainerPaths" -}}
+{{- $out := list (printf "--rootfs-cache-dir=%s" (include "nvsnap.agent.cachePath" .)) (printf "--overlay-root=%s" (include "nvsnap.agent.overlaysPath" .)) }}
+{{- if and .Values.agent.modelVolume .Values.agent.modelVolume.enabled }}
+{{- $out = append $out (printf "--model-volume-host-root=%s" (include "nvsnap.agent.modelsPath" .)) }}
+{{- end }}
+{{- if and .Values.agent.nodeModelCache .Values.agent.nodeModelCache.enabled }}
+{{- $out = append $out (printf "--node-model-cache-root=%s" (include "nvsnap.agent.modelCachePath" .)) }}
+{{- end }}
+{{- with .Values.agent.l2.hostBundleRoot }}
+{{- $out = append $out (printf "--webhook-host-bundle-root=%s" .) }}
+{{- end }}
+{{- join "\n" $out }}
+{{- end }}
+
 {{- define "nvsnap.agent.modelsPath" -}}
 {{- include "nvsnap.agent.dataPath" (dict "path" .Values.agent.hostPaths.nvsnapModels "sub" "models" "key" "agent.hostPaths.nvsnapModels" "ctx" .) -}}
 {{- end }}
