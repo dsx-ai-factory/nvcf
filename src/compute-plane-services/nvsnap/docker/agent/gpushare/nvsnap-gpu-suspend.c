@@ -522,21 +522,27 @@ static int thread_stopped(int pid, int tid)
     return p && p[1] == ' ' && (p[2] == 'T' || p[2] == 't');
 }
 
-/* 1 if pid's CUDA restore thread is stopped. CUDA state queries are served
- * by that thread and block forever while it is stopped (SIGSTOP / CRIU). */
+/* 1 if pid's CUDA restore thread is stopped, 0 if not (or it cannot be
+ * told), -1 if pid is lost (pid_is_target): not an answer, and nothing
+ * may be asked of it. CUDA state queries are served by that thread and
+ * block forever while it is stopped (SIGSTOP / CRIU). */
 static int is_stopped(int pid)
 {
     int tid = -1;
-    if (!pid_is_target(pid) || !fn_restore_tid || fn_restore_tid(pid, &tid) != CUDA_SUCCESS || tid <= 0)
-        return 0;
+    if (!pid_is_target(pid)) return -1;
+    if (!fn_restore_tid || fn_restore_tid(pid, &tid) != CUDA_SUCCESS || tid <= 0) return 0;
     return thread_stopped(pid, tid);
 }
 
-/* 0, or -1 when the query failed, or -2 when pid is SIGSTOPped. */
+/* 0, or -1 when the query failed or pid is lost (pid_is_target, here or
+ * in is_stopped: never queried), or -2 when pid is SIGSTOPped. */
 static int get_state(int pid, CUprocessState *s)
 {
     if (!pid_is_target(pid)) return -1;
-    if (is_stopped(pid)) {
+    TOOL_HOOK("state", pid);
+    int st = is_stopped(pid);
+    if (st < 0) return -1;
+    if (st > 0) {
         fprintf(stderr, "pid=%d is SIGSTOPped (after stop / CRIU restore); "
                         "CUDA state unavailable until resume\n", pid);
         return -2;
@@ -1207,6 +1213,15 @@ static int ctl_rep_ms(int pid, const char *cmd, char *out, size_t outlen, int qu
                pid, cmd, pid, pid, cl == sizeof(cr) ? cr.pid : -1);
         return -1;
     }
+    TOOL_HOOK("peer", pid);
+    /* The identity again, now that the peer is pid: the rank checked
+     * above may have exited before connect(), and a process given its
+     * number bound the name. One that fails is sent nothing. */
+    if (!pid_is_target(pid)) {
+        close(s);
+        printf("pid=%d %s: err not sent: its identity cannot be verified after connect\n", pid, cmd);
+        return -1;
+    }
     if (seen) __atomic_store_n(seen, 1, __ATOMIC_RELAXED);
     char rep[GPUSHARE_REPLY_MAX] = "err no reply (timeout)";
     int timed_out = 0;
@@ -1833,7 +1848,7 @@ static int resume_unheld(const int *pids, int n)
         if (freeze_pid(pids[i], &fz[i], 0) < 0) goto out;
     for (int i = 0; i < n; i++) kill(pids[i], SIGCONT);
     for (int i = 0; i < n; i++)  /* wait for SIGCONT to reach the restore thread */
-        for (int t = 0; t < 500 && is_stopped(pids[i]); t++) usleep(10000);
+        for (int t = 0; t < 500 && is_stopped(pids[i]) > 0; t++) usleep(10000);
     for (int i = 0; i < n; i++)
         if (own_check(pids[i], &fz[i]) < 0) goto out;
     set_result("failed", "suspended", "restore");
@@ -3105,12 +3120,17 @@ out:;
         rid = sig > 0 && si.si_code == SI_QUEUE ? (uintptr_t)si.si_value.sival_ptr : 0;
         if (sig == SIGUSR2) {
             /* SIGSTOP first: the traced threads stop again as soon as they
-             * are detached, and the untraced restore thread stops now. */
+             * are detached, and the untraced restore thread stops now. A
+             * pid that fails its identity check (pid_is_target) is not
+             * signalled, and is a failed stop: whatever has its number now
+             * was not stopped by this holder. The wait looks at the pid
+             * number only: the identity is checked after it (a pid lost
+             * earlier stays lost), so a pid lost before or during it fails. */
             for (int i = 0; i < n; i++)
                 if (pid_is_target(pids[i])) kill(pids[i], SIGSTOP);
             thaw_all(fz, n);
             int ok_stop = 1;
-            for (int i = 0; i < n; i++) ok_stop &= wait_all_stopped(pids[i]) == 0;
+            for (int i = 0; i < n; i++) ok_stop &= wait_all_stopped(pids[i]) == 0 && pid_is_target(pids[i]);
             printf("stop: all pids SIGSTOPped, holder exiting (%s)\n", ok_stop ? "ok" : "FAILED");
             /* A marker that stays would make the pids look held, and names
              * this holder, which is gone: the state is not known, never
