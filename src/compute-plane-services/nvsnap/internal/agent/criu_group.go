@@ -2675,8 +2675,8 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// says nothing yet: the leader's next event tries again.
 	attempt := groupAttemptKey(leader)
 	superseded := false
-	if uerr := c.updateLeaseRecord(ctx, key, func(d map[string]string) bool {
-		if superseded = !attemptCurrent(d[attempt], leader.UID, false); superseded {
+	if uerr := c.updateLeaseRecord(ctx, key, token, func(d map[string]string, _ string) bool {
+		if superseded = !attemptHeld(d[attempt], leader.UID); superseded {
 			return false
 		}
 		return recordAttemptRanks(d, leader, ranks)
@@ -2707,7 +2707,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	}
 	// Still the instance's attempt once it holds its ranks: one that lost
 	// the instance meanwhile takes nothing over.
-	if serr := c.attemptStillCurrent(ctx, key, leader); serr != nil {
+	if serr := c.attemptStillCurrent(ctx, key, leader, token); serr != nil {
 		c.failRanks(ctx, leader, key, ranks, false, serr, log)
 		return
 	}
@@ -2786,7 +2786,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 	// instance's attempt, each bound to the pod as this attempt last wrote
 	// it. A rank whose claim is restoring is never a restore target, and
 	// is deleted once its attempt is not live (restore_claim.go).
-	if serr := c.attemptStillCurrent(ctx, key, leader); serr != nil {
+	if serr := c.attemptStillCurrent(ctx, key, leader, token); serr != nil {
 		keeper.restored(serr)
 		c.failRanks(ctx, leader, key, ranks, false, serr, log)
 		return
@@ -2815,7 +2815,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		// publishes nothing (no watch, route, mark or record) and ends
 		// through endGroup, which deletes its restored ranks the current
 		// attempt does not hold.
-		current := func() error { return c.attemptStillCurrent(wctx, key, leader) }
+		current := func() error { return c.attemptStillCurrent(wctx, key, leader, token) }
 		if ferr := current(); ferr != nil {
 			if errors.Is(ferr, errAttemptSuperseded) {
 				log.WithError(ferr).Warn("CRIU group restore: another restore of the instance started while this one ran; publishing nothing")
@@ -2902,7 +2902,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			// The pods this restore made, which verification reads; the
 			// watch has their own entries. Not for a restore another one
 			// of the instance has superseded since.
-			if superseded = !attemptCurrent(d[attempt], leader.UID, false); superseded {
+			if superseded = !attemptHeld(d[attempt], leader.UID); superseded {
 				return false
 			}
 			changed := recordRestored(d, id, strings.Join(uids, ","))
@@ -3155,13 +3155,14 @@ var errAttemptsFull = errors.New("the group record holds the attempts of too man
 // one did (attemptCurrent).
 var errAttemptSuperseded = errors.New("another restore of the instance started since")
 
-// attemptStillCurrent reads group record key and reports whether leader's
+// attemptStillCurrent reads the record that holds leader's attempt token
+// of key (leaseRecordOf) and reports whether leader's
 // restore is still its instance's current attempt: nil when it is,
 // errAttemptSuperseded when another restore started since, errLeaseLapsed
 // when its lease was not renewed in time (leaseLapsed), and any other
 // error when it cannot be told (the record cannot be read, or is gone).
 // Called just before each write the restore publishes.
-func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, leader *corev1.Pod) error {
+func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, leader *corev1.Pod, token string) error {
 	if c.leaseLapsed(leader.UID) {
 		// Not renewed in time: another agent may take the attempt as not
 		// live and end its pods. It publishes nothing more.
@@ -3169,8 +3170,8 @@ func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, 
 	}
 	k := groupAttemptKey(leader)
 	stale := false
-	if err := c.updateLeaseRecord(ctx, key, func(d map[string]string) bool {
-		stale = !attemptCurrent(d[k], leader.UID, false)
+	if err := c.updateLeaseRecord(ctx, key, token, func(d map[string]string, _ string) bool {
+		stale = !attemptHeld(d[k], leader.UID)
 		return false // read only
 	}); err != nil {
 		return fmt.Errorf("cannot tell whether this restore is still the instance's: %w", err)
@@ -3221,7 +3222,8 @@ func parseAttempt(v string) (ns string, driver types.UID, ranks map[types.UID]bo
 // instance's current attempt, by the entry v the record holds for the
 // instance: one driven by actor (a restore ending before or while it
 // restores), or, for a restored rank (restored), one that made actor. No
-// entry (a record of an older agent, or one evicted) fences nothing.
+// entry (one evicted, or an attempt that never wrote one: a full record)
+// fences nothing here; a running attempt checks attemptHeld instead.
 func attemptCurrent(v string, actor types.UID, restored bool) bool {
 	if v == "" {
 		return true
@@ -3231,6 +3233,15 @@ func attemptCurrent(v string, actor types.UID, restored bool) bool {
 		return ranks[actor]
 	}
 	return driver == actor
+}
+
+// attemptHeld reports whether a running attempt driven by actor, which
+// wrote its entry when it began (beginAttemptToken), still holds entry v:
+// an entry gone (a capture took the record over and wiped it, or it was
+// evicted) is not current, and the attempt ends rather than publish onto
+// a record that no longer names it.
+func attemptHeld(v string, actor types.UID) bool {
+	return v != "" && attemptCurrent(v, actor, false)
 }
 
 // attemptRoom reports whether record data d may take one more attempt
@@ -3305,6 +3316,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		live, err = c.livePodUIDs(ctx)
 		return live, err
 	}
+	rec := criuGroupConfigMapName(key) // the record change writes
 	change := func(d map[string]string) bool {
 		// A retry after a conflict reads the record anew: its entries'
 		// pods are listed anew too, after that read.
@@ -3315,7 +3327,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 				// Its own, from an earlier pass: a fresh token, and no
 				// ranks until this attempt chooses them.
 				delete(d, leaseKey(attemptToken(v)))
-				c.pruneLeases(key, d)
+				c.pruneLeases(rec, d)
 				d[k], d[leaseKey(head)] = head, leaseValue()
 				leased = true
 				return true
@@ -3346,7 +3358,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		if v, ok := d[k]; ok {
 			delete(d, leaseKey(attemptToken(v)))
 		}
-		c.pruneLeases(key, d)
+		c.pruneLeases(rec, d)
 		d[k], d[leaseKey(head)] = head, leaseValue()
 		leased = true
 		return true
@@ -3359,6 +3371,7 @@ func (c *criuAutoRestorer) beginAttemptToken(ctx context.Context, key string, le
 		err = c.updateGroupRecord(ctx, key, change)
 	}
 	if why != "" || apierrors.IsNotFound(err) {
+		rec = attemptRecordName(key)
 		err = c.createAttemptRecord(ctx, key, change)
 	}
 	switch {

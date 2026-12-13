@@ -135,7 +135,7 @@ func seenUnchanged(t *testing.T, f *publishFixture, token string, ago time.Durat
 	if v == "" {
 		t.Fatal("no lease to have seen")
 	}
-	f.c.leaseSeen.Store("k1\x00"+leaseKey(token), leaseSighting{v: v, at: time.Now().Add(-ago)})
+	f.c.leaseSeen.Store(criuGroupConfigMapName("k1")+"\x00"+leaseKey(token), leaseSighting{v: v, at: time.Now().Add(-ago)})
 }
 
 // sweep runs the claim sweep on pod name past its throttle.

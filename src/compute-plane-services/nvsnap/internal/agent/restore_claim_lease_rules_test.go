@@ -302,7 +302,7 @@ func TestRestoreClaim_NoRecordRestartBetweenTheMarksIsEndedByTheFollowersAgent(t
 	if f.deletes["kimi-1"] != 0 {
 		t.Fatal("deleted on the lease's first sighting")
 	}
-	b.leaseSeen.Store("k1\x00"+leaseKey(tok), leaseSighting{v: rec.Data[leaseKey(tok)], at: time.Now().Add(-2 * claimLeaseTTL)})
+	b.leaseSeen.Store(attemptRecordName("k1")+"\x00"+leaseKey(tok), leaseSighting{v: rec.Data[leaseKey(tok)], at: time.Now().Add(-2 * claimLeaseTTL)})
 	sweepAs(t, b, f, "kimi-1")
 	if f.deletes["kimi-1"] == 0 {
 		t.Error("the follower of an attempt a restart cut short, with no group record, was kept")
@@ -377,7 +377,7 @@ func TestRetireAttemptRecords_RetiresOnlyRecordsWithoutALiveLease(t *testing.T) 
 	}
 	mk("dead", "v1")
 	mk("live", "v2")
-	f.c.leaseSeen.Store("dead\x00"+leaseKey("t-dead"), leaseSighting{v: "v1", at: time.Now().Add(-2 * claimLeaseTTL)})
+	f.c.leaseSeen.Store(attemptRecordName("dead")+"\x00"+leaseKey("t-dead"), leaseSighting{v: "v1", at: time.Now().Add(-2 * claimLeaseTTL)})
 	f.c.retireAttemptRecords(ctx)
 	if _, err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, attemptRecordName("dead"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("an attempt record with only an expired lease was kept: %v", err)
@@ -766,14 +766,15 @@ func TestRestoreClaim_AttemptStillCurrentChecksTheLapseAfterItsRead(t *testing.T
 	shortLease(t, time.Hour, 200*time.Millisecond) // lapse bound 150 ms
 	f := newPublishFixture(t, nil, nil)
 	ctx := context.Background()
-	if ok, err := f.c.beginAttempt(ctx, "k1", f.leader); err != nil || !ok {
-		t.Fatalf("beginAttempt = %v, %v", ok, err)
+	ok, token, err := f.c.beginAttemptToken(ctx, "k1", f.leader)
+	if err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
 	}
 	f.kc.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
 		time.Sleep(300 * time.Millisecond) // a slow (or retried) record read
 		return false, nil, nil
 	})
-	err := f.c.attemptStillCurrent(ctx, "k1", f.leader)
+	err = f.c.attemptStillCurrent(ctx, "k1", f.leader, token)
 	if !f.c.leaseLapsed(f.leader.UID) {
 		t.Fatal("not lapsed after the read: the case proves nothing")
 	}
@@ -789,8 +790,9 @@ func TestRestoreClaim_AnEndingAttemptKeepsTheNextAttemptsRenewal(t *testing.T) {
 	shortLease(t, time.Hour, 100*time.Millisecond)
 	f := newPublishFixture(t, nil, nil)
 	ctx := context.Background()
-	if ok, err := f.c.beginAttempt(ctx, "k1", f.leader); err != nil || !ok { // attempt #2 begins
-		t.Fatalf("beginAttempt = %v, %v", ok, err)
+	ok, token, err := f.c.beginAttemptToken(ctx, "k1", f.leader) // attempt #2 begins
+	if err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
 	}
 	// Attempt #1's deferred end, same leader, after #2 began.
 	f.c.forgetRenewal(f.leader.UID, "fn/kimi-0@2026-12-12T00:00:00Z#attempt1")
@@ -799,7 +801,7 @@ func TestRestoreClaim_AnEndingAttemptKeepsTheNextAttemptsRenewal(t *testing.T) {
 		return true, nil, apierrors.NewServiceUnavailable("down")
 	})
 	time.Sleep(2 * claimLeaseTTL) // any reader has expired #2's lease by now
-	if err := f.c.attemptStillCurrent(ctx, "k1", f.leader); !errors.Is(err, errLeaseLapsed) {
+	if err := f.c.attemptStillCurrent(ctx, "k1", f.leader, token); !errors.Is(err, errLeaseLapsed) {
 		t.Errorf("attemptStillCurrent = %v two TTLs after #2's only lease write: #2's own-lapse check is off", err)
 	}
 }
@@ -901,7 +903,7 @@ func TestRetireAttemptRecord_KeepsARecordAnotherAttemptHoldsALiveLeaseIn(t *test
 	if _, err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, attemptRecordName("k2"), metav1.GetOptions{}); err != nil {
 		t.Fatalf("an attempt record holding another attempt's live lease was retired: %v", err)
 	}
-	f.c.leaseSeen.Store("k2\x00"+leaseKey("t-other"), leaseSighting{v: "v1", at: time.Now().Add(-2 * claimLeaseTTL)})
+	f.c.leaseSeen.Store(attemptRecordName("k2")+"\x00"+leaseKey("t-other"), leaseSighting{v: "v1", at: time.Now().Add(-2 * claimLeaseTTL)})
 	f.c.retireAttemptRecord(ctx, "k2", log)
 	if _, err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, attemptRecordName("k2"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Errorf("an attempt record with only an expired lease was kept: %v", err)
@@ -914,18 +916,21 @@ func TestRestoreClaim_NoRecordForgetsTheKeysSightings(t *testing.T) {
 	f := newPublishFixture(t, nil, nil)
 	ctx := context.Background()
 	tok := newAttemptHead(f.leader)
-	f.c.leaseSeen.Store("k1\x00"+leaseKey(tok), leaseSighting{v: "v1", at: time.Now()})
-	f.c.leaseSeen.Store("k9\x00"+leaseKey(tok), leaseSighting{v: "v1", at: time.Now()})
+	f.c.leaseSeen.Store(criuGroupConfigMapName("k1")+"\x00"+leaseKey(tok), leaseSighting{v: "v1", at: time.Now()})
+	f.c.leaseSeen.Store(attemptRecordName("k1")+"\x00"+leaseKey(tok), leaseSighting{v: "v1", at: time.Now()})
+	f.c.leaseSeen.Store(criuGroupConfigMapName("k9")+"\x00"+leaseKey(tok), leaseSighting{v: "v1", at: time.Now()})
 	if err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Delete(ctx, criuGroupConfigMapName("k1"), metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if live, err := f.c.claimLive(ctx, trackedPod(t, f.kc, "kimi-1"), tok); live || err != nil {
 		t.Fatalf("claimLive = %v, %v with no record", live, err)
 	}
-	if _, kept := f.c.leaseSeen.Load("k1\x00" + leaseKey(tok)); kept {
-		t.Error("a sighting of a lease whose record is gone was kept")
+	for _, rec := range []string{criuGroupConfigMapName("k1"), attemptRecordName("k1")} {
+		if _, kept := f.c.leaseSeen.Load(rec + "\x00" + leaseKey(tok)); kept {
+			t.Errorf("a sighting of a lease on %s, gone, was kept", rec)
+		}
 	}
-	if _, kept := f.c.leaseSeen.Load("k9\x00" + leaseKey(tok)); !kept {
+	if _, kept := f.c.leaseSeen.Load(criuGroupConfigMapName("k9") + "\x00" + leaseKey(tok)); !kept {
 		t.Error("a sighting of another key's lease was dropped")
 	}
 }
@@ -1036,16 +1041,238 @@ func TestRetireAttemptRecords_KeepsTheGroupRecordsSightings(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := time.Now().Add(-2 * claimLeaseTTL)
-	f.c.leaseSeen.Store("k1\x00"+leaseKey("t-attempt"), leaseSighting{v: "v1", at: old})
-	f.c.leaseSeen.Store("k1\x00"+leaseKey("t-group"), leaseSighting{v: "g1", at: old})
+	f.c.leaseSeen.Store(attemptRecordName("k1")+"\x00"+leaseKey("t-attempt"), leaseSighting{v: "v1", at: old})
+	f.c.leaseSeen.Store(criuGroupConfigMapName("k1")+"\x00"+leaseKey("t-group"), leaseSighting{v: "g1", at: old})
 	f.c.retireAttemptRecords(ctx)
 	if _, err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, attemptRecordName("k1"), metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("the attempt record with only an expired lease was kept: %v", err)
 	}
-	if _, kept := f.c.leaseSeen.Load("k1\x00" + leaseKey("t-attempt")); kept {
+	if _, kept := f.c.leaseSeen.Load(attemptRecordName("k1") + "\x00" + leaseKey("t-attempt")); kept {
 		t.Error("the retired record's sighting was kept")
 	}
-	if f.c.leaseLive("k1", leaseKey("t-group"), "g1") {
+	if f.c.leaseLive(criuGroupConfigMapName("k1"), leaseKey("t-group"), "g1") {
 		t.Error("an expired lease on the group record of the same key is live again after the attempt record was retired")
 	}
+}
+
+// rev4187r P3-2. An attempt refused the group record that is there
+// writes its entry and lease on the attempt record (beginAttemptToken);
+// every reader and writer after it (claimLive, renewLease,
+// attemptStillCurrent, dropLease) finds them there (leaseRecordOf): the
+// lease is seen live, and the attempt's end drops it.
+func TestRestoreClaim_ARefusedAttemptsLeaseIsSeenWhereItWasWritten(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	leader := f.leader.DeepCopy()
+	delete(leader.Annotations, cacheURIAnnotation)
+	leader.Annotations[webhook.CRIURestoreAnnotation] = "a-checkpoint-the-record-does-not-list"
+	ok, token, err := f.c.beginAttemptToken(ctx, "k1", leader)
+	if err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+	}
+	p := trackedPod(t, f.kc, "kimi-1")
+	p.Annotations[restoreClaimAnnotation] = claimRestoring + " " + token
+	if live, err := otherAgent(f).claimLive(ctx, p, token); !live || err != nil {
+		t.Errorf("claimLive = %v, %v for an attempt whose lease was just written (on its attempt record)", live, err)
+	}
+	log := logrus.NewEntry(logrus.New())
+	f.c.dropLease(ctx, "k1", token, log)
+	rec, err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, attemptRecordName("k1"), metav1.GetOptions{})
+	if err == nil && rec.Data[leaseKey(token)] != "" {
+		t.Errorf("dropLease left the ended attempt's lease on its attempt record (it updated the group record)")
+	}
+}
+
+// rev4187r P3-4. The sighting of a lease pruned or dropped from a record
+// that stays goes with it.
+func TestRestoreClaim_SightingsOfPrunedLeasesGo(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	lk := leaseKey("t-gone")
+	f.c.leaseLive("k1", lk, "v1")
+	d := map[string]string{} // the lease was dropped by its attempt
+	f.c.pruneLeases("k1", d)
+	n := 0
+	f.c.leaseSeen.Range(func(_, _ any) bool { n++; return true })
+	if n != 0 {
+		t.Errorf("%d sightings kept for leases no record holds any more", n)
+	}
+}
+
+// rev4187r P3-3. A running attempt whose entry and lease are gone from
+// its record (taken over by a new capture, takeGroupRecord replacing its
+// data) is not current to itself either (attemptHeld), as it is not live
+// to every other agent.
+func TestRestoreClaim_AnAttemptWhoseEntryIsGoneIsNotCurrent(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	ok, token, err := f.c.beginAttemptToken(ctx, "k1", f.leader)
+	if err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+	}
+	cms := f.kc.CoreV1().ConfigMaps("nvsnap-system")
+	rec, err := cms.Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(rec.Data, groupAttemptKey(f.leader))
+	delete(rec.Data, leaseKey(token))
+	if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	p := trackedPod(t, f.kc, "kimi-1")
+	if live, _ := otherAgent(f).claimLive(ctx, p, token); live {
+		t.Fatal("precondition: another agent should see the attempt as not live")
+	}
+	if err := f.c.attemptStillCurrent(ctx, "k1", f.leader, token); err == nil {
+		t.Error("attemptStillCurrent = nil for an attempt whose entry and lease are gone, which every other agent takes as not live")
+	}
+}
+
+// An attempt whose entry its record still holds, but whose lease was
+// pruned, is found on that record (leaseRecordOf by entry too): it is not
+// taken as superseded by the group record that never held it.
+func TestRestoreClaim_AnAttemptIsFoundByItsEntryToo(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	leader := f.leader.DeepCopy()
+	delete(leader.Annotations, cacheURIAnnotation)
+	leader.Annotations[webhook.CRIURestoreAnnotation] = "a-checkpoint-the-record-does-not-list"
+	ok, token, err := f.c.beginAttemptToken(ctx, "k1", leader)
+	if err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+	}
+	cms := f.kc.CoreV1().ConfigMaps("nvsnap-system")
+	rec, err := cms.Get(ctx, attemptRecordName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(rec.Data, leaseKey(token))
+	if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.attemptStillCurrent(ctx, "k1", leader, token); err != nil {
+		t.Errorf("attemptStillCurrent = %v for an attempt its attempt record still names", err)
+	}
+}
+
+// dropLease drops the sighting of the lease it removes.
+func TestRestoreClaim_DropLeaseForgetsItsSighting(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	ok, token, err := f.c.beginAttemptToken(ctx, "k1", f.leader)
+	if err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+	}
+	id := criuGroupConfigMapName("k1") + "\x00" + leaseKey(token)
+	f.c.leaseSeen.Store(id, leaseSighting{v: "v", at: time.Now()})
+	f.c.dropLease(ctx, "k1", token, logrus.NewEntry(logrus.New()))
+	if _, kept := f.c.leaseSeen.Load(id); kept {
+		t.Error("the sighting of a dropped lease was kept")
+	}
+}
+
+// An attempt's begin on the attempt record prunes that record's dead
+// leases, judged by their sightings on that record.
+func TestRestoreClaim_BeginOnTheAttemptRecordPrunesItsDeadLeases(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	cms := f.kc.CoreV1().ConfigMaps("nvsnap-system")
+	if err := cms.Delete(ctx, criuGroupConfigMapName("k1"), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	dead := leaseKey("t-dead")
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: attemptRecordName("k1"), Namespace: "nvsnap-system",
+		Labels: map[string]string{attemptRecordLabel: "true"}}, Data: map[string]string{dead: "v1"}}
+	if _, err := cms.Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	f.c.leaseSeen.Store(attemptRecordName("k1")+"\x00"+dead, leaseSighting{v: "v1", at: time.Now().Add(-2 * claimLeaseTTL)})
+	if ok, _, err := f.c.beginAttemptToken(ctx, "k1", f.leader); err != nil || !ok {
+		t.Fatalf("beginAttemptToken = %v, %v", ok, err)
+	}
+	rec, err := cms.Get(ctx, attemptRecordName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, kept := rec.Data[dead]; kept {
+		t.Error("a dead lease on the attempt record was kept by the begin that wrote there")
+	}
+}
+
+// An entry wiped (a new capture took the record over) before the attempt
+// records its ranks ends it there: nothing chosen, nothing deleted.
+func TestRestoreClaim_AnEntryWipedBeforeTheRanksEndsTheAttempt(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	uidDeleteKube(f.kc)
+	ran := false
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		ran = true
+		return &GroupRestoreResult{}, nil
+	}
+	saved := restoreSharedReason
+	t.Cleanup(func() { restoreSharedReason = saved })
+	calls, wiped := 0, false
+	restoreSharedReason = func(*criuAutoRestorer, context.Context, *corev1.Pod, string) (string, error) {
+		if calls++; calls == 1 {
+			wiped = wipeEntry(t, f)
+		}
+		return "", nil
+	}
+	f.run(t)
+	if !wiped {
+		t.Fatal("the entry was never wiped: the case proves nothing")
+	}
+	if ran || len(f.deletes) != 0 || len(f.marks) != 0 {
+		t.Errorf("ran=%v deletes=%v marks=%v: an attempt whose entry was wiped before its ranks went on", ran, f.deletes, f.marks)
+	}
+}
+
+// An entry wiped after the last mark's check, at the restored write, is
+// not declared restored.
+func TestRestoreClaim_AnEntryWipedAtTheRestoredWriteIsNotRestored(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	uidDeleteKube(f.kc)
+	logs := captureLogs(f)
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	wiped := false
+	f.kc.PrependReactor("get", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
+		if wiped || act.(k8stesting.GetAction).GetName() != criuGroupConfigMapName("k1") || len(f.marks) < 2 ||
+			calledFrom("attemptStillCurrent") || calledFrom("renewLease") || !calledFrom("updateRecordOnce") {
+			return false, nil, nil
+		}
+		o, err := f.kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
+		if err != nil {
+			t.Error(err)
+			return false, nil, nil
+		}
+		cm := o.(*corev1.ConfigMap).DeepCopy()
+		delete(cm.Data, groupAttemptKey(f.leader))
+		wiped = f.kc.Tracker().Update(gvr, cm, "nvsnap-system") == nil
+		return false, nil, nil
+	})
+	f.run(t)
+	if !wiped {
+		t.Fatal("the entry was never wiped at the restored write: the case proves nothing")
+	}
+	if strings.Contains(logs.String(), "outcome=restored") {
+		t.Error("observed restored onto a record whose entry was wiped")
+	}
+}
+
+// wipeEntry removes the fixture leader's attempt entry from group record
+// k1 through the tracker (safe inside a hook), reporting whether it did.
+func wipeEntry(t *testing.T, f *publishFixture) bool {
+	t.Helper()
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	o, err := f.kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
+	if err != nil {
+		t.Error(err)
+		return false
+	}
+	cm := o.(*corev1.ConfigMap).DeepCopy()
+	if _, ok := cm.Data[groupAttemptKey(f.leader)]; !ok {
+		return false
+	}
+	delete(cm.Data, groupAttemptKey(f.leader))
+	return f.kc.Tracker().Update(gvr, cm, "nvsnap-system") == nil
 }

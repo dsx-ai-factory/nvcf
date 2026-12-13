@@ -119,12 +119,13 @@ func leaseValue() string {
 	return time.Now().UTC().Format(time.RFC3339Nano) + "#" + hex.EncodeToString(b[:])
 }
 
-// leaseLive reports whether lease lk on group record key, read as v, is
-// live as this agent sees it: v is not empty and this agent first read v
+// leaseLive reports whether lease lk on record rec (the ConfigMap that
+// holds it: a group record or an attempt record), read as v, is live as
+// this agent sees it: v is not empty and this agent first read v
 // less than claimLeaseTTL ago (a value read for the first time is live).
 // Only this agent's monotonic clock is used.
-func (c *criuAutoRestorer) leaseLive(key, lk, v string) bool {
-	id := key + "\x00" + lk
+func (c *criuAutoRestorer) leaseLive(rec, lk, v string) bool {
+	id := rec + "\x00" + lk
 	if v == "" {
 		c.leaseSeen.Delete(id)
 		return false
@@ -134,17 +135,18 @@ func (c *criuAutoRestorer) leaseLive(key, lk, v string) bool {
 		return now.Sub(o.(leaseSighting).at) < claimLeaseTTL
 	}
 	c.leaseSeen.Store(id, leaseSighting{v: v, at: now})
-	// A sighting goes only once its lease is seen gone (above) or its
-	// record is (forgetLeases): one dropped while its value is still
-	// current would make a dead lease live again for a TTL.
+	// A sighting goes only once its lease is seen gone (above), pruned or
+	// dropped from its record (pruneLeases, dropLease), or its record is
+	// (forgetLeases): one dropped while its value is still current would
+	// make a dead lease live again for a TTL.
 	return true
 }
 
-// forgetLeases drops this agent's sightings of the leases of the record
-// of key: the record is gone.
-func (c *criuAutoRestorer) forgetLeases(key string) {
+// forgetLeases drops this agent's sightings of the leases of record rec:
+// the record is gone.
+func (c *criuAutoRestorer) forgetLeases(rec string) {
 	c.leaseSeen.Range(func(k, _ any) bool {
-		if strings.HasPrefix(k.(string), key+"\x00") {
+		if strings.HasPrefix(k.(string), rec+"\x00") {
 			c.leaseSeen.Delete(k)
 		}
 		return true
@@ -351,15 +353,16 @@ func (c *criuAutoRestorer) claimLive(ctx context.Context, p *corev1.Pod, token s
 	if key == "" || strings.Contains(token, endedTokenTag) {
 		return false, nil
 	}
-	d, err := c.readLeaseRecord(ctx, key)
+	rec, d, err := c.leaseRecordOf(ctx, key, token)
 	if apierrors.IsNotFound(err) {
-		c.forgetLeases(key)
+		c.forgetLeases(criuGroupConfigMapName(key))
+		c.forgetLeases(attemptRecordName(key))
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return c.leaseLive(key, leaseKey(token), d[leaseKey(token)]), nil
+	return c.leaseLive(rec, leaseKey(token), d[leaseKey(token)]), nil
 }
 
 // attemptRecordName is the ConfigMap of key's attempt record: the attempt
@@ -378,30 +381,63 @@ const (
 	attemptRecordLabel = "nvsnap.io/attempt-record"
 )
 
-// readLeaseRecord reads the data of the record that holds key's attempt
-// entries and leases: the group record, or the attempt record when there
-// is no group record. NotFound when there is neither.
-func (c *criuAutoRestorer) readLeaseRecord(ctx context.Context, key string) (map[string]string, error) {
+// leaseRecordOf is the record that holds token's attempt of key, and its
+// data: the group record when it holds the attempt's entry or lease
+// (holdsAttempt), else the attempt record when that does, else whichever
+// of them is there (group first), which then holds neither: its reader
+// sees no lease and no entry. NotFound when there is neither. Every
+// reader and writer of an attempt's entry and lease finds it here, the
+// record it was written to (beginAttemptToken) included.
+func (c *criuAutoRestorer) leaseRecordOf(ctx context.Context, key, token string) (string, map[string]string, error) {
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	cm, err := cms.Get(ctx, criuGroupConfigMapName(key), metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		cm, err = cms.Get(ctx, attemptRecordName(key), metav1.GetOptions{})
+	var first map[string]string
+	firstName := ""
+	var nf error
+	for _, name := range []string{criuGroupConfigMapName(key), attemptRecordName(key)} {
+		cm, err := cms.Get(ctx, name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			nf = err
+			continue
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		if holdsAttempt(cm.Data, token) {
+			return name, cm.Data, nil
+		}
+		if firstName == "" {
+			firstName, first = name, cm.Data
+		}
 	}
-	if err != nil {
-		return nil, err
+	if firstName == "" {
+		return "", nil, nf
 	}
-	return cm.Data, nil
+	return firstName, first, nil
 }
 
-// updateLeaseRecord is updateGroupRecord on the group record of key or,
-// when there is none, on its attempt record. NotFound when there is
-// neither.
-func (c *criuAutoRestorer) updateLeaseRecord(ctx context.Context, key string, change func(map[string]string) bool) error {
-	err := c.updateGroupRecord(ctx, key, change)
-	if apierrors.IsNotFound(err) {
-		err = c.updateRecord(ctx, attemptRecordName(key), change)
+// holdsAttempt reports whether record data d holds token's attempt: its
+// lease, or an attempt entry whose head is token.
+func holdsAttempt(d map[string]string, token string) bool {
+	if d[leaseKey(token)] != "" {
+		return true
 	}
-	return err
+	for k, v := range d {
+		if strings.HasPrefix(k, groupAttemptPrefix) && attemptToken(v) == token {
+			return true
+		}
+	}
+	return false
+}
+
+// updateLeaseRecord is updateGroupRecord on the record that holds token's
+// attempt of key (leaseRecordOf); change gets the record's name with its
+// data. NotFound when there is no record.
+func (c *criuAutoRestorer) updateLeaseRecord(ctx context.Context, key, token string, change func(d map[string]string, rec string) bool) error {
+	rec, _, err := c.leaseRecordOf(ctx, key, token)
+	if err != nil {
+		return err
+	}
+	return c.updateRecord(ctx, rec, func(d map[string]string) bool { return change(d, rec) })
 }
 
 // createAttemptRecord creates key's attempt record with the data change
@@ -437,7 +473,7 @@ func (c *criuAutoRestorer) retireAttemptRecord(ctx context.Context, key string, 
 		return // none, or read later by retireAttemptRecords
 	}
 	for k, v := range cm.Data {
-		if strings.HasPrefix(k, claimLeasePrefix) && c.leaseLive(key, k, v) {
+		if strings.HasPrefix(k, claimLeasePrefix) && c.leaseLive(cm.Name, k, v) {
 			return // another attempt's lease
 		}
 	}
@@ -460,10 +496,9 @@ func (c *criuAutoRestorer) retireAttemptRecords(ctx context.Context) {
 	}
 	for i := range l.Items {
 		cm := &l.Items[i]
-		key := strings.TrimPrefix(cm.Name, attemptRecordPrefix)
 		live := false
 		for k, v := range cm.Data {
-			if strings.HasPrefix(k, claimLeasePrefix) && c.leaseLive(key, k, v) {
+			if strings.HasPrefix(k, claimLeasePrefix) && c.leaseLive(cm.Name, k, v) {
 				live = true
 			}
 		}
@@ -472,13 +507,7 @@ func (c *criuAutoRestorer) retireAttemptRecords(ctx context.Context) {
 		}
 		rv := cm.ResourceVersion
 		if err := cms.Delete(ctx, cm.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}}); err == nil {
-			// Only this record's leases: a group record of the same key
-			// may still be there, with expired leases to keep judging.
-			for k := range cm.Data {
-				if strings.HasPrefix(k, claimLeasePrefix) {
-					c.leaseSeen.Delete(key + "\x00" + k)
-				}
-			}
+			c.forgetLeases(cm.Name) // only this record's: sightings are per record
 		}
 	}
 }
@@ -503,12 +532,13 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 		// Each write within the margin: one that lands later could renew
 		// a lease a reader has taken as expired.
 		wctx, cancel := context.WithTimeout(ctx, claimLeaseMargin())
-		err := c.updateLeaseRecord(wctx, key, func(d map[string]string) bool {
+		err := c.updateLeaseRecord(wctx, key, token, func(d map[string]string, rec string) bool {
 			at = time.Now() // before the write is sent
 			stop = attemptToken(d[k]) != token
 			if stop {
 				_, had := d[lk]
 				delete(d, lk)
+				c.leaseSeen.Delete(rec + "\x00" + lk)
 				return had
 			}
 			if lapsed = c.leaseLapsed(leader.UID); lapsed {
@@ -517,7 +547,7 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 				// attempt stops at its next check (attemptStillCurrent).
 				return false
 			}
-			c.pruneLeases(key, d)
+			c.pruneLeases(rec, d)
 			d[lk] = leaseValue()
 			return true
 		})
@@ -536,24 +566,34 @@ func (c *criuAutoRestorer) renewLease(ctx context.Context, key string, leader *c
 	}
 }
 
-// pruneLeases drops, from data d of group record key, every lease this
-// agent has seen unchanged for claimLeaseTTL (leaseLive): its attempt is
-// not live.
-func (c *criuAutoRestorer) pruneLeases(key string, d map[string]string) {
+// pruneLeases drops, from data d of record rec, every lease this agent
+// has seen unchanged for claimLeaseTTL (leaseLive): its attempt is not
+// live. The sightings of rec's leases d no longer holds go with them.
+func (c *criuAutoRestorer) pruneLeases(rec string, d map[string]string) {
 	for k, v := range d {
-		if strings.HasPrefix(k, claimLeasePrefix) && !c.leaseLive(key, k, v) {
+		if strings.HasPrefix(k, claimLeasePrefix) && !c.leaseLive(rec, k, v) {
 			delete(d, k)
 		}
 	}
+	c.leaseSeen.Range(func(id, _ any) bool {
+		if lk, ok := strings.CutPrefix(id.(string), rec+"\x00"); ok {
+			if _, held := d[lk]; !held {
+				c.leaseSeen.Delete(id)
+			}
+		}
+		return true
+	})
 }
 
-// dropLease removes the lease of token's attempt from group record key:
+// dropLease removes the lease of token's attempt from the record that
+// holds it (leaseRecordOf), with this agent's sighting of it:
 // the attempt has ended, and its claims are not live from now on.
 func (c *criuAutoRestorer) dropLease(ctx context.Context, key, token string, log *logrus.Entry) {
 	lk := leaseKey(token)
-	err := c.updateLeaseRecord(ctx, key, func(d map[string]string) bool {
+	err := c.updateLeaseRecord(ctx, key, token, func(d map[string]string, rec string) bool {
 		_, had := d[lk]
 		delete(d, lk)
+		c.leaseSeen.Delete(rec + "\x00" + lk)
 		return had
 	})
 	if err != nil && !apierrors.IsNotFound(err) {
