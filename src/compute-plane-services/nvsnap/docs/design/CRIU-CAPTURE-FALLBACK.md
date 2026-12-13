@@ -236,7 +236,7 @@ A compile cache is a path of `cachedirlayout.CompileDirs` (`cache/torchinductor`
 `cache/.cache/vllm`, `cache/.nv/ComputeCache`): the env points there, and the helper makes each the link above once
 a `current` exists. A compile cache path that is already something else (the engine's own directory after a cold
 start, a link elsewhere) is left alone and that cache starts cold; if all of them are, nothing is seeded. The seed of
-the capture `current` is already of (same marker and manifest) does nothing, so a restarted init container keeps what the engine added; a seed without a marker always builds.
+the capture `current` is already of (same marker and manifest) does nothing, so a restarted init container keeps what the engine added. A capture is seeded only with its manifest and its ready marker, which tells two captures of one listing apart.
 
 Every step's crash leaves a consistent `current`: before the rename the old one (or none), after it the new one, both
 whole and synced; a generation that never became current, and a pointer left unrenamed, are removed by name by the

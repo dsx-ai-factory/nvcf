@@ -215,15 +215,17 @@ func TestSeed_Links(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(src, "cache", "torchinductor", "blobs", "b1"), []byte("weights"), 0o644)
 	man := filepath.Join(dir, "nvsnap-cachedir.json")
 	_ = os.WriteFile(man, []byte(`{"format":"compile-caches","files":[{"path":"cache/torchinductor/blobs/b1","size":7}],"links":{"cache/torchinductor/snapshots/w":"../blobs/b1"}}`), 0o644)
+	marker := filepath.Join(dir, "ready")
+	_ = os.WriteFile(marker, nil, 0o644)
 	to := filepath.Join(t.TempDir(), "c")
-	seedCmd([]string{"--from", src, "--to", to, "--links", man})
+	seedCmd([]string{"--from", src, "--to", to, "--links", man, "--marker", marker, "--deadline", "1"})
 	if b, err := os.ReadFile(filepath.Join(to, "cache", "torchinductor", "snapshots", "w")); err != nil || string(b) != "weights" {
 		t.Errorf("link: %q %v", b, err)
 	}
 	for _, links := range []string{`{"../../out":"/etc"}`, `{"model/w":"x"}`, `{"cache/torchinductor":"/etc"}`} {
 		_ = os.WriteFile(man, []byte(`{"format":"compile-caches","files":[],"links":`+links+`}`), 0o644)
 		other := filepath.Join(t.TempDir(), "c")
-		seedCmd([]string{"--from", src, "--to", other, "--links", man})
+		seedCmd([]string{"--from", src, "--to", other, "--links", man, "--marker", marker, "--deadline", "1"})
 		if _, err := os.Lstat(filepath.Join(other, ".nvsnap-seed", "current")); err == nil {
 			t.Errorf("a capture with links %s was seeded", links)
 		}

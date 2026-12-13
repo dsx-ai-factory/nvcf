@@ -260,6 +260,12 @@ func seedGeneration(o genOpts) (files int, reason string) {
 	if o.manifest == "" {
 		return 0, "a capture is seeded only with its manifest (--links)"
 	}
+	// The marker tells two captures of one listing apart: without it a
+	// retry could not keep what the engine added, nor a new capture be
+	// told from an old one.
+	if o.marker == "" {
+		return 0, "a capture is seeded only with its ready marker (--marker)"
+	}
 	before, err := readSeedSource(o.marker, o.manifest)
 	if err != nil {
 		return 0, "the capture cannot be read: " + err.Error()
@@ -272,9 +278,7 @@ func seedGeneration(o genOpts) (files int, reason string) {
 		return 0, "every compile cache path of the cachedir is the engine's own"
 	}
 	id := before.identity()
-	// Skipped only for a capture with a marker: a manifest alone does not
-	// tell two captures of the same listing apart.
-	if cur != "" && o.marker != "" && bytes.Equal(readGenSource(gfd, cur), id) {
+	if cur != "" && bytes.Equal(readGenSource(gfd, cur), id) {
 		return 0, alreadySeeded
 	}
 	if fi, err := os.Stat(o.from); err != nil || !fi.IsDir() {

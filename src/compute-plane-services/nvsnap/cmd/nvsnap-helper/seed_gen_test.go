@@ -431,21 +431,18 @@ func TestGenSeedCollectsNothingWhileTheRootIsNotSynced(t *testing.T) {
 	}
 }
 
-// A seed with a manifest and no marker always builds: two captures with
-// the same listing and other bytes are told apart only by a marker.
-func TestGenSeedWithoutAMarkerIsNeverSkipped(t *testing.T) {
+// A capture is seeded only with its ready marker: a manifest alone tells
+// neither a retry (whose engine additions stay) nor a new capture of the
+// same listing (whose bytes differ) apart.
+func TestGenSeedNeedsAMarker(t *testing.T) {
 	c := newCapture(t, map[string]string{ti + "/a.bin": "one"}, nil)
 	dst := t.TempDir()
-	args := func() []string {
-		return []string{"--from", c.tree, "--to", dst, "--label", "no marker", "--index", ".nvsnap-seeded", "--links", c.manifest}
+	o := genOpts{from: c.tree, to: dst, manifest: c.manifest, index: ".nvsnap-seeded", consumers: cachedirlayout.Consumers()}
+	if _, why := seedGeneration(o); !strings.Contains(why, "ready marker") {
+		t.Errorf("a capture without its marker: %q", why)
 	}
-	seedCmd(args())
-	if err := os.WriteFile(filepath.Join(c.tree, ti, "a.bin"), []byte("two"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	seedCmd(args())
-	if got := readOr(filepath.Join(dst, ti, "a.bin")); got != "two" {
-		t.Errorf("a markerless seed of a same-listed capture kept %q", got)
+	if cur := current(t, dst); cur != "" {
+		t.Errorf("seeded without a marker: %s", cur)
 	}
 }
 
