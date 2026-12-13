@@ -2855,8 +2855,12 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 			uids = append(uids, string(p.UID)+"/"+p.Annotations[webhook.CRIURestoreContainerAnnotation])
 		}
 		took = time.Since(t0)
+		pods, now := strings.Join(uids, ","), time.Now()
 		_ = pub.commit(func() error {
-			return c.commitGroupRestore(wctx, key, leader, token, id, strings.Join(uids, ","), ranks[0].UID, took)
+			return c.commitGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now)
+		}, func() {
+			// Bookkeeping: nothing here can undo the restore.
+			c.recordGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now, log)
 		})
 		return
 	}
@@ -2872,49 +2876,67 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 // on its attempt's home record (beginAttemptToken), refused when the
 // attempt no longer owns that record (attemptOwns). nil only when it
 // landed: any error, the home record gone (NotFound) among them, or a
-// takeover seen in it (errAttemptSuperseded), fails the restore. The
-// group record, when it is not the home, is written first with the pods
-// the restore made, which verification reads: it may be gone (an attempt
-// homed on its attempt record may have none), but a takeover there or any
-// other error fails the restore too. On the group record the same write
-// records the restored pods and the restore's history.
-func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token, id, pods string, first types.UID, took time.Duration) error {
+// takeover seen in it (errAttemptSuperseded), fails the restore. When the
+// home is the group record, the same write records the pods the restore
+// made, which verification reads, and the restore's history; otherwise
+// recordGroupRestore does, after the commit.
+func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token, id, pods string, first types.UID, took time.Duration, now time.Time) error {
 	group := criuGroupConfigMapName(key)
-	home := group
-	if b, ok := c.begun.Load(token); ok {
-		home = b.(attemptBegun).home
-	}
-	now := time.Now()
+	home := c.attemptHome(key, token)
 	superseded := false
-	restored := func(rec string) func(d map[string]string) bool {
-		return func(d map[string]string) bool {
-			if superseded = !c.attemptOwns(d, rec, leader, token); superseded {
-				return false
-			}
-			if rec == group {
-				recordRestored(d, id, pods)
-				recordRestoreHistory(d, id, now, took, first)
-			}
-			// Written even when nothing else changed: the write itself,
-			// at the version read, is the fence.
-			return true
+	if err := c.updateRecord(ctx, home, func(d map[string]string) bool {
+		if superseded = !c.attemptOwns(d, home, leader, token); superseded {
+			return false
 		}
-	}
-	if home != group {
-		if err := c.updateGroupRecord(ctx, key, restored(group)); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("record the restore: %w", err)
+		if home == group {
+			recordRestored(d, id, pods)
+			recordRestoreHistory(d, id, now, took, first)
 		}
-		if superseded {
-			return errAttemptSuperseded
-		}
-	}
-	if err := c.updateRecord(ctx, home, restored(home)); err != nil {
+		// Written even when nothing else changed: the write itself, at
+		// the version read, is the fence.
+		return true
+	}); err != nil {
 		return fmt.Errorf("commit the restore: %w", err)
 	}
 	if superseded {
 		return errAttemptSuperseded
 	}
 	return nil
+}
+
+// attemptHome is the home record of attempt token of group key: the
+// group record, or the attempt's own record (beginAttemptToken).
+func (c *criuAutoRestorer) attemptHome(key, token string) string {
+	if b, ok := c.begun.Load(token); ok {
+		return b.(attemptBegun).home
+	}
+	return criuGroupConfigMapName(key)
+}
+
+// recordGroupRestore is a committed group restore's bookkeeping when its
+// home is not the group record: the group record names the pods it made
+// and gets its history, its counters cleared. The commit proved the
+// attempt's ownership; a group record that is gone, taken over since, or
+// not written is logged, and the restore stands.
+func (c *criuAutoRestorer) recordGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token, id, pods string, first types.UID, took time.Duration, now time.Time, log *logrus.Entry) {
+	group := criuGroupConfigMapName(key)
+	if c.attemptHome(key, token) == group {
+		return // written with the commit
+	}
+	taken := false
+	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
+		if taken = !c.attemptOwns(d, group, leader, token); taken {
+			return false
+		}
+		changed := recordRestored(d, id, pods)
+		return recordRestoreHistory(d, id, now, took, first) || changed
+	})
+	switch {
+	case err != nil && !apierrors.IsNotFound(err):
+		log.WithError(err).Warn("CRIU group restore: restored, but the capture's record does not name the restored pods")
+	case taken:
+		log.Warn("CRIU group restore: restored, but another restore of the instance holds the capture's record now; not naming the pods there")
+	}
 }
 
 // placeholderWithoutAgent is why a placeholder of leader's instance (group
@@ -3838,13 +3860,28 @@ func recordGPUFault(d map[string]string, id string, f *gpuFaultError) bool {
 // stalls and node refusals are cleared as its restores run. A capture being verified stays
 // so until those pods serve (restored_verify.go).
 func recordRestored(d map[string]string, id, pods string) bool {
+	changed := recordRestoredPods(d, id, pods)
+	return clearRestoreCounters(d, id) || changed
+}
+
+// recordRestoredPods is recordRestored's naming of the pods alone: what a
+// lone restore writes before its commit, and its undo takes back.
+func recordRestoredPods(d map[string]string, id, pods string) bool {
+	if !recordOf(d, id) || d[groupRestoredPodsKey] == pods {
+		return false
+	}
+	d[groupRestoredPodsKey] = pods
+	return true
+}
+
+// clearRestoreCounters is recordRestored's clearing of the stalls,
+// replacements and node refusals: only once a restore committed, as no
+// undo puts them back.
+func clearRestoreCounters(d map[string]string, id string) bool {
 	if !recordOf(d, id) {
 		return false
 	}
 	changed := false
-	if d[groupRestoredPodsKey] != pods {
-		d[groupRestoredPodsKey], changed = pods, true
-	}
 	if d["stalls"] != "" || d["replacements"] != "" || d[groupNodeRefusalsKey] != "" {
 		delete(d, "stalls")
 		delete(d, "replacements")

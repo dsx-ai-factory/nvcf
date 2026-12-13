@@ -466,26 +466,36 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				return
 			}
 		}
+		// Before the commit, only what its undo puts back exactly: the
+		// group record's naming of the pod. The history and the cleared
+		// counters, which nothing puts back, come after it.
+		entry, now := string(uid)+"/"+container, time.Now()
 		if groupKey != "" && !rec.Failed {
-			entry, now := string(uid)+"/"+container, time.Now()
+			var prev string
+			var had, wrote bool
 			if pub.step(func() error {
 				err := c.updateGroupRecord(context.WithoutCancel(ctx), groupKey, func(d map[string]string) bool {
-					changed := recordRestored(d, id, entry)
-					if found {
-						return changed
-					}
-					return recordRestoreHistory(d, id, now, took, uid) || changed
+					prev, had = d[groupRestoredPodsKey]
+					wrote = recordRestoredPods(d, id, entry)
+					return wrote
 				})
 				if apierrors.IsNotFound(err) {
 					return nil // no group record to name the pod in
 				}
 				return err
 			}, func() {
+				if !wrote {
+					return
+				}
 				if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), groupKey, func(d map[string]string) bool {
 					if d[groupRestoredPodsKey] != entry {
-						return false
+						return false // written over since: not ours to take back
 					}
-					delete(d, groupRestoredPodsKey)
+					if had {
+						d[groupRestoredPodsKey] = prev
+					} else {
+						delete(d, groupRestoredPodsKey)
+					}
 					return true
 				}); uerr != nil && !apierrors.IsNotFound(uerr) {
 					log.WithError(uerr).Warn("CRIU auto-restore: cannot take the undone restore's pod off the group record")
@@ -494,7 +504,20 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				return
 			}
 		}
-		_ = pub.commit(func() error { return a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log) })
+		_ = pub.commit(func() error { return a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log) }, func() {
+			// Bookkeeping, after the commit: the restore's history and the
+			// capture's counters cleared. A failure is logged.
+			if groupKey == "" || rec.Failed {
+				return
+			}
+			record(func(d map[string]string) bool {
+				changed := clearRestoreCounters(d, id)
+				if found {
+					return changed
+				}
+				return recordRestoreHistory(d, id, now, took, uid) || changed
+			})
+		})
 		return
 	}
 	if ctx.Err() != nil {

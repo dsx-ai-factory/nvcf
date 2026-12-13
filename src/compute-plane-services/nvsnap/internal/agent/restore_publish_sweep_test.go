@@ -337,6 +337,9 @@ type groupSweepRun struct {
 	newerEntry string
 	gone       map[string]bool
 	f          *publishFixture
+	// before and after are the group record (the attempt's home) at the
+	// fence and at the end.
+	before, after map[string]string
 }
 
 func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
@@ -384,10 +387,12 @@ func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
 	saved := restoreInstance
 	t.Cleanup(func() { restoreInstance = saved })
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		run.before = recordData(f.kc, criuGroupConfigMapName("k1"))
 		w.arm()
 		return &GroupRestoreResult{}, nil
 	}
 	f.run(t)
+	run.after = recordData(f.kc, criuGroupConfigMapName("k1"))
 	run.writes, run.logs = w.writes(), logs.String()
 	run.hit, run.atFault, run.gone = w.result()
 	run.committed = run.atFault || restoredNow()
@@ -422,6 +427,9 @@ func judgeGroup(t *testing.T, r groupSweepRun, kind faultKind) {
 	}
 	if len(r.routes) != 0 {
 		t.Errorf("not restored, yet routes %v are left (fault at %v)", r.routes, r.hit)
+	}
+	if d := recordChanged(r.before, r.after); len(d) != 0 && !r.gone["configmaps/nvsnap-system/"+criuGroupConfigMapName("k1")] {
+		t.Errorf("an undone restore changed its record beyond the undo's own fields: %v (fault at %v)", d, r.hit)
 	}
 	for n, uid := range r.ranks {
 		there, _, deleting := podState(r.f.kc, "fn", n, uid)
@@ -476,6 +484,10 @@ type loneSweepRun struct {
 	// localRecorded: the agent's record of the restore is left;
 	// dropFaulted: its undo was failed.
 	localRecorded, dropFaulted bool
+	// before is the group record at the fence; groupGone: the fault
+	// deleted it.
+	before    map[string]string
+	groupGone bool
 }
 
 const loneUID types.UID = "u1"
@@ -559,12 +571,15 @@ func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneS
 	prev := restoreForRequest
 	t.Cleanup(func() { restoreForRequest = prev })
 	restoreForRequest = func(*Agent, context.Context, RestoreRequest) (*RestoreResult, error) {
+		run.before = recordData(kc, criuGroupConfigMapName("k1"))
 		w.arm()
 		return &RestoreResult{}, nil
 	}
 	a.criuRestorer().restore(ctx, "sr-1", "fn-0", loneUID, "abc__20261008-101010", "main", "k1", true)
 	run.writes, run.logs = w.writes(), logs.String()
-	run.hit, run.atFault, _ = w.result()
+	var gone map[string]bool
+	run.hit, run.atFault, gone = w.result()
+	run.groupGone = gone["configmaps/nvsnap-system/"+criuGroupConfigMapName("k1")]
 	run.committed = run.atFault || markedNow()
 	run.routes = routesOwnedBy(t, dyn, "sr-1", loneUID)
 	_, run.localRecorded = a.criuRestorer().restoredRecordOf(loneUID)
@@ -600,6 +615,9 @@ func judgeLone(t *testing.T, r loneSweepRun, kind faultKind) {
 	}
 	if got := r.group[groupRestoredPodsKey]; got == string(loneUID)+"/main" && !r.undoFaulted {
 		t.Errorf("not restored, yet the group record still names the pod (%q; fault at %v)", got, r.hit)
+	}
+	if d := recordChanged(r.before, r.group); len(d) != 0 && !r.undoFaulted && !r.groupGone {
+		t.Errorf("an undone restore changed the group record beyond the undo's own fields: %v (fault at %v)", d, r.hit)
 	}
 	if r.localRecorded && !r.dropFaulted {
 		t.Errorf("not restored, yet the agent's record of the restore is left (fault at %v)", r.hit)
@@ -815,4 +833,50 @@ func TestRestorePublishSweep_CountsOnlyThePublicationsWrites(t *testing.T) {
 	if got := w.writes(); len(got) != 1 || got[0].resource != "configmaps" {
 		t.Errorf("counted %v; want only the ConfigMap", got)
 	}
+}
+
+// recordData is the data of ConfigMap name in nvsnap-system, nil when it
+// is gone.
+func recordData(kc *k8sfake.Clientset, name string) map[string]string {
+	o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", name)
+	if err != nil {
+		return nil
+	}
+	out := map[string]string{}
+	for k, v := range o.(*corev1.ConfigMap).Data {
+		out[k] = v
+	}
+	return out
+}
+
+// undoField reports a record field an undone restore may change: the
+// failure the undo records (recordFailure: a stall, a restore failure, a
+// node refusal), the write tokens of its writes (groupWritePrefix) and
+// its attempt's own entry and lease, which ending it removes. Everything
+// else (restoredPods, the history, the counters a commit clears) must be
+// as it was at the fence.
+func undoField(k string) bool {
+	switch k {
+	case "stalls", "lastStall", groupRestoreFailuresKey, groupLastRestoreFailureKey, "state", "reason",
+		groupNodeRefusalsKey, groupLastNodeRefusalKey, groupLastNodeRefusalAtKey:
+		return true
+	}
+	return strings.HasPrefix(k, groupWritePrefix) || strings.HasPrefix(k, claimLeasePrefix) || strings.HasPrefix(k, groupAttemptPrefix)
+}
+
+// recordChanged lists the fields of a record that differ between before
+// and after, the undo's own fields aside.
+func recordChanged(before, after map[string]string) []string {
+	var out []string
+	for k, v := range after {
+		if before[k] != v && !undoField(k) {
+			out = append(out, fmt.Sprintf("%s: %q -> %q", k, before[k], v))
+		}
+	}
+	for k, v := range before {
+		if _, ok := after[k]; !ok && !undoField(k) {
+			out = append(out, fmt.Sprintf("%s: %q -> (gone)", k, v))
+		}
+	}
+	return out
 }

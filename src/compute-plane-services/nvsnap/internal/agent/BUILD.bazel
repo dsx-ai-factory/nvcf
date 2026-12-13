@@ -402,6 +402,7 @@ go_test(
         "restore_prep_http_test.go",
         "restore_prep_test.go",
         "restore_publish_guard_test.go",
+        "restore_publish_records_test.go",
         "restore_publish_sweep_test.go",
         "restore_rank_gone_test.go",
         "restore_refused_members_test.go",
