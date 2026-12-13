@@ -1188,11 +1188,16 @@ func targetsOf(s string) []hostTarget {
 //     xds:///svc) or a gRPC scheme, the first path segment too, which
 //     gRPC dials (dns://8.8.8.8/etcd:2379).
 //   - a gRPC scheme without "//" (dns:etcd:2379): the opaque part.
+//   - unix: and unix-abstract: (with "//" or not): a socket path, no
+//     host.
 //   - anything else (etcd.a:2379, etcd.a:2379/v3, etcd.a:2379:rw,
 //     user@etcd.a:client): the head up to '/', '?' or '#'. A scheme
 //     followed by a port (etcd.a:2379 reads as scheme "etcd.a") is not
 //     a URI here.
 func partTargets(part string) []hostTarget {
+	if sc, _ := uriScheme(part); sc == "unix" || sc == "unix-abstract" {
+		return nil // a socket path (unix:/p, unix:///p), not a host
+	}
 	if scheme, rest, ok := strings.Cut(part, "://"); ok {
 		if sc, _ := uriScheme(scheme + ":"); sc != "" {
 			auth, path := rest, ""
@@ -1231,10 +1236,22 @@ func cutAny(s, chars string) string {
 // authorityTarget reads [userinfo@]host[:port...] (host bracketed or
 // not): the userinfo up to the last '@' goes; an IP literal, bracketed
 // or whole, is an address; else the host ends at the first ':', and
-// whatever follows is a port (2379, client, 2379:rw).
+// whatever follows is a port (2379, client, 2379:rw). Percent-escapes are
+// decoded first, as a resolver does. A ':' with nothing after it reads as
+// no authority: the target is not clean, and its caller scans the part
+// instead (fail closed).
 func authorityTarget(a string, uri bool) hostTarget {
 	if i := strings.LastIndexByte(a, '@'); i >= 0 {
 		a = a[i+1:]
+	}
+	// A resolver decodes percent-escapes (dns:///et%63d:2379 dials
+	// etcd): judged as decoded, every level.
+	for i := 0; i < 4 && strings.Contains(a, "%"); i++ {
+		d := percentDecode(a)
+		if d == a {
+			break
+		}
+		a = d
 	}
 	t := hostTarget{uri: uri}
 	switch {

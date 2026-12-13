@@ -120,19 +120,14 @@ func TestCrossNamespaceBracketedServiceNamesAreRefused(t *testing.T) {
 // into another namespace, as a value in a peer field, in free text and as
 // a map key.
 func TestCrossNamespaceGRPCTargetsOfANamespaceLocalNameAreRefused(t *testing.T) {
-	for _, v := range []string{"dns:///etcd-0.etcd:2379", "dns:///etcd:2379"} {
-		for _, field := range []string{"peer", "endpoint", "note"} {
-			t.Run(field+"="+v, func(t *testing.T) {
-				if err := publishedAcross(t, func(s map[string]any) { s["data"].(map[string]any)[field] = v }); err == nil {
-					t.Errorf("%s %q (resolves through namespace a) published into namespace b", field, v)
+	for _, v := range []string{"dns:///etcd-0.etcd:2379", "dns:///etcd:2379", "dns:///et%63d:2379", "dns:///etcd-0.et%2563d:2379"} {
+		for _, where := range []string{"peer", "note", "key"} {
+			t.Run(where+"="+v, func(t *testing.T) {
+				if err := restoredAcross(t, func(s map[string]any) { put(s, where, v) }); err == nil {
+					t.Errorf("%s %q (resolves through namespace a) published into namespace b", where, v)
 				}
 			})
 		}
-		t.Run("key="+v, func(t *testing.T) {
-			if err := publishedAcross(t, func(s map[string]any) { s["data"].(map[string]any)["peers"] = map[string]any{v: "x"} }); err == nil {
-				t.Errorf("map key %q (resolves through namespace a) published into namespace b", v)
-			}
-		})
 	}
 }
 
@@ -172,6 +167,10 @@ func TestPartTargets(t *testing.T) {
 		{"passthrough:///etcd:2379", []string{"etcd"}},
 		{"file:///models/x", nil},
 		{"unix:///tmp/sock", nil},
+		{"unix:/tmp/worker.etcd", nil},
+		{"unix-abstract:worker.etcd", nil},
+		{"dns:///et%63d:2379", []string{"etcd"}},
+		{"dns:///et%2563d:2379", []string{"etcd"}},
 		{"[etcd-0.etcd]:2379", []string{"etcd-0.etcd"}},
 		{"[fd00::1]:2379", []string{"fd00::1"}},
 		{"fd00::1", []string{"fd00::1"}},
@@ -202,7 +201,8 @@ func TestCrossNamespaceEveryTargetShape(t *testing.T) {
 	refused := []string{
 		"etcd-0.etcd:2379", "etcd-0.etcd:client", "http://etcd-0.etcd:2379", "https://u:p@etcd-0.etcd:2379/v3?x=1",
 		"etcd-0.etcd:2379,etcd-1.etcd:2379", "etcd-0.etcd:2379;etcd-1.etcd:2379", "etcd-0.etcd:2379|etcd-1.etcd:2379",
-		"dns:///etcd-0.etcd:2379", "dns:///etcd:2379", "dns:etcd:2379", "xds:///etcd", "dns://8.8.8.8/etcd:2379",
+		"dns:///etcd-0.etcd:2379", "dns:///etcd:2379", "dns:etcd:2379", "xds:///etcd", "dns://10.0.0.1/etcd:2379",
+		"dns:///et%63d:2379",
 		"[etcd-0.etcd]:2379", "[v0.4.1][etcd-0.etcd]",
 	}
 	keysOnly := []string{
@@ -210,11 +210,12 @@ func TestCrossNamespaceEveryTargetShape(t *testing.T) {
 		"etcd.a:2379|etcd-1.a:2379", "dns:///etcd.a:2379", "http://etcd.a/v3", "nats://user:pw@nats.a:4222",
 		"(etcd.a):2379", "<etcd.a>:2379", // not clean: scanned, fail closed
 	}
-	passes := []string{"[v0.4.1]", "file:///models/x", "127.0.0.1:80", "http://example.com:8080", "localhost:8080", "unix:///tmp/sock"}
+	passes := []string{"[v0.4.1]", "file:///models/x", "127.0.0.1:80", "http://example.com:8080", "localhost:8080", "unix:///tmp/sock",
+		"unix:/tmp/worker.etcd", "unix:///tmp/worker.etcd"}
 	for _, v := range refused {
 		for _, where := range []string{"key", "note", "peer"} {
 			t.Run(where+"="+v, func(t *testing.T) {
-				if err := publishedAcross(t, func(s map[string]any) { put(s, where, v) }); err == nil {
+				if err := restoredAcross(t, func(s map[string]any) { put(s, where, v) }); err == nil {
 					t.Errorf("%s %q (resolves through namespace a) published into namespace b", where, v)
 				}
 			})
@@ -222,7 +223,7 @@ func TestCrossNamespaceEveryTargetShape(t *testing.T) {
 	}
 	for _, v := range keysOnly {
 		t.Run("key="+v, func(t *testing.T) {
-			if err := publishedAcross(t, func(s map[string]any) { put(s, "key", v) }); err == nil {
+			if err := restoredAcross(t, func(s map[string]any) { put(s, "key", v) }); err == nil {
 				t.Errorf("map key %q (resolves through namespace a) published into namespace b", v)
 			}
 		})
@@ -238,6 +239,24 @@ func TestCrossNamespaceEveryTargetShape(t *testing.T) {
 	}
 }
 
+// A lone word is a host where a peer connects and text elsewhere: the
+// peer rows above go through the peer branch.
+func TestCrossNamespacePeerFieldIsAPeer(t *testing.T) {
+	if err := restoredAcross(t, func(s map[string]any) { put(s, "peer", "etcd") }); err == nil {
+		t.Error("bootstrap_host \"etcd\" (a Service of namespace a) published into namespace b")
+	}
+	if err := restoredAcross(t, func(s map[string]any) { put(s, "note", "etcd") }); err != nil {
+		t.Errorf("the word \"etcd\" in free text refused across namespaces: %v", err)
+	}
+}
+
+// restoredAcross is publishedAcross for a value capture must take: a
+// capture refusal fails the test, so the case reaches the restore.
+func restoredAcross(t *testing.T, mut func(map[string]any)) error {
+	t.Helper()
+	return restoreInto(context.Background(), captureWithEtcd(t, mut), "b")
+}
+
 // put sets v in worker spec s as where says: a map key, or the value of
 // a free-text or peer field.
 func put(s map[string]any, where, v string) {
@@ -246,7 +265,8 @@ func put(s map[string]any, where, v string) {
 	case "key":
 		data["peers"] = map[string]any{v: "x"}
 	case "peer":
-		data["peer"] = v
+		// A peer field (role() rolePeer): bootstrap.bootstrap_host.
+		data["bootstrap"] = map[string]any{"bootstrap_host": v}
 	default:
 		data["note"] = v
 	}
