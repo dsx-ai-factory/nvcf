@@ -197,10 +197,14 @@ compared where they live:
 At startup the agent also makes each private directory private whatever
 made it (the kubelet makes a missing hostPath directory 0755): owned by the
 agent's user (root in the chart) and mode 0700, set through a descriptor
-opened with `O_DIRECTORY|O_NOFOLLOW` (a trailing `/` is cleaned first).
+opened with `O_DIRECTORY|O_NOFOLLOW` (a trailing `/` is cleaned first),
+and proves each takes a directory and a file (`toollog.Probe`: a read-only
+mount already 0700 passes the mode and fails here; restores and net-unlock
+need a work directory in the tool log).
 If it cannot (`Config.SecurePrivateDirs`), the agent does not run: it
 stays up and not ready, as for its data on the image filesystem, with the
-result `private_dir_unsafe`, and writes nothing to the tool log. The rails
+result `private_dir_unsafe` (event reason `NvsnapPrivateDirUnsafe`), and
+writes nothing to the tool log. The rails
 pod's script makes each job's own files 0600 (in a `umask 077` subshell)
 before the fetch writes them; the fetch and the data it fetches keep the
 pod's umask. The chart also keeps the private directories apart from the
@@ -239,8 +243,11 @@ runs get it as `-W`, with `-o` a plain name in it: CRIU changes to its
 work directory before it opens its log (`criu/crtools.c`), so its log,
 stats and lists land there. The work directory is removed when the run
 ends; a failed run's log is kept in the tool log first, within `MaxBytes`.
-The bounds pass does not count or touch a running tool's work directory,
-and the 7-day sweep removes one a crash left. An earlier agent's
+Work directories count toward the directory's caps. A live run's (from
+`NewWork` to `Remove`, in this process) is never pruned; one a crash left
+is pruned oldest first with the rest, and the 7-day sweep removes it. A
+work directory that cannot be made fails its restore or net-unlock with
+`TOOL_LOG_UNWRITABLE`. An earlier agent's
 `<checkpoint dir>/.restore-work` is removed at startup. The one CRIU log
 beside its images is a successful dump's `dump.log`: the checkpoint is the
 tenant's data, which the serve exports by design for restores within the
@@ -251,12 +258,15 @@ capture's kernel GPU fault lines are `kernel-gpu-faults.log` under
 `.failed-logs/<capture>` (`toollog.KeepBytes`, within the capture's
 bound); neither is written under a checkpoint directory. `tool_workdir_test.go` checks the builders' argv,
 their source (an argv with `-D` names `-W` as the `Dir()` of a
-`*toollog.Work` parameter) and, with a fake CRIU, that no served
+`*toollog.Work` parameter; CRIU's long flags count as the short ones, and a
+joined `--work-dir=<dir>` is refused) and, with a fake CRIU, that no served
 directory holds the log while CRIU runs. Each file holds the tool's stdout and stderr as written, up to
 8 MiB in all: past that, the first and last parts, with a line saying how
 much was left out (`toollog.MaxBytes`). The directory as a whole holds at
-most 256 MiB and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`):
-a write past either removes the oldest files first. A checkpoint's logs
+most 256 MiB and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`),
+work directories included: a write past either removes the oldest files
+first. A running tool's files are counted and not removed, so while one
+runs the directory holds more by what it wrote past the caps. A checkpoint's logs
 are removed with the checkpoint. Other logs (a failed capture's, a pod's,
 unattributed ones) are removed 7 days after their last write
 (`toolLogRetain`).

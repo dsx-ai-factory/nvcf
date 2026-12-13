@@ -166,10 +166,11 @@ nodes; an agent whose `--tool-log-dir` nests with a directory it serves (by its 
 startup with `invalid tool log directory`. With rails on, the same holds for `--rails-jobs-dir` (host
 `agent.hostPaths.railsJobs`), where the rails pod writes what each fetch prints; the agent moves a failed fetch's
 output into the tool log and removes the job files as each fetch ends. At startup the agent makes both directories
-owned by its user and mode 0700; if it cannot, it stays up and not ready with `nvsnap_agent_data_fs_check{result=
+owned by its user and mode 0700, and writes and removes a probe in each; if it cannot, it stays up and not ready with `nvsnap_agent_data_fs_check{result=
 "private_dir_unsafe"}` (see [Agent not ready](#agent-not-ready-data-on-the-image-filesystem); the reason is in the
 agent's log, not the tool log). CRIU's restore and net-unlock logs are in work directories under
-`/var/lib/nvsnap/tool-logs/.work` while CRIU runs, removed when it ends; a failed run's log is kept as a tool log.
+`/var/lib/nvsnap/tool-logs/.work` while CRIU runs, removed when it ends; a failed run's log is kept as a tool log. They
+count toward the caps; one a crash left is removed oldest first with the rest.
 
 ### Failure evidence on the record
 
@@ -373,8 +374,9 @@ thaws pods held for a capture and deletes a pod, for its controller to replace, 
   (`kubectl get events -n default --field-selector reason=NvsnapDataOnImageFS`, or `kubectl describe node <node>`).
   `on_image_fs_allowed` and `unknown_allowed` mean the agent runs only because of `agent.allowDataOnImageFs`.
   `private_dir_unsafe` is another cause with the same blocked state: the tool log or rails jobs directory could not be
-  made the agent's own and 0700 (a symlink, another owner it cannot change, a mode it cannot set). The event is the
-  same; `kubectl -n nvsnap-system logs <agent> | grep "private directory"` names the directory and the error. Fix the
+  made the agent's own and 0700 (a symlink, another owner it cannot change, a mode it cannot set), or takes no file (a
+  read-only mount: restores and net-unlock need a work directory there). Its event reason is `NvsnapPrivateDirUnsafe`;
+  `kubectl -n nvsnap-system logs <agent> | grep "private directory"` names the directory and the error. Fix the
   host directory (or `agent.hostPaths.toolLogs`, `railsJobs`) and restart the agent.
 - **Why:** `kubectl -n nvsnap-system logs <agent> | grep data-fs` gives the data directories, the image storage and the
   kubelet root; `kubectl -n nvsnap-system port-forward <agent> 8081`, then `curl -s localhost:8081/health`, gives the
