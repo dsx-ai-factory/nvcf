@@ -5844,9 +5844,11 @@ static void *ctl_main(void *arg)
  * yet. A close at the child's first use of the shim instead could close
  * a file the child had put there meanwhile. The child starts its own
  * control thread on first use (start_ctl). A child made without the
- * atfork handlers (a raw clone) keeps the inherited fds open: they are
- * forgotten, never closed later. Only close() and plain stores here: the
- * child has one thread and may be in a signal-handler-like state. */
+ * atfork handlers (_Fork, a raw clone) keeps the inherited fds open:
+ * start_ctl sees the pid change and forgets them (-1, never closed: the
+ * child may have put its own files at those numbers by then). Only
+ * close() and plain stores here: the child has one thread and may be in a
+ * signal-handler-like state. */
 static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
 static void ctl_atfork_child(void)
 {
@@ -5865,7 +5867,14 @@ static void start_ctl(void)
     if (ctl_pid != getpid()) {
         struct sockaddr_un a;
         socklen_t len = sock_addr(getpid(), &a);
-        /* An inherited one is closed in ctl_atfork_child, or forgotten. */
+        /* Another process image's (no atfork handler ran: _Fork, a raw
+         * clone): forgotten, never closed. No control thread runs here yet,
+         * so nothing else reads them. Else ctl_atfork_child closed them. */
+        if (ctl_pid) {
+            __atomic_store_n(&listen_fd, -1, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&lease_fd, -1, __ATOMIC_SEQ_CST);
+            lease_pid = expiry_pid = 0;
+        }
         __atomic_store_n(&listen_fd, socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0), __ATOMIC_SEQ_CST);
         pthread_t t;
         static int handled;  /* the fault handler: once per process image */

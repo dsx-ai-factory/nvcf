@@ -800,6 +800,52 @@ int main(int argc, char **argv)
                v1, q1, v2, q2);
         return 0;
     }
+    if (!strcmp(c, "rawfork")) {
+        /* _Fork: no atfork handler runs in the child. The parent holds a
+         * lease. The child closes everything it inherited (close_range,
+         * no exec), puts its own pipe at the lease's old number, then
+         * uses the shim: a "hold" and "resume" on itself. Its pipe must
+         * stay, and its control plane answer. (The review's probe.) */
+        start_ctl();
+        settled_count();
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        int lnum = lease_fd, res[2];
+        if (lnum < 0 || pipe(res)) return 3;
+        extern pid_t _Fork(void);
+        pid_t k = _Fork();
+        if (k < 0) return 3;
+        if (!k) {
+            int inherited = fcntl(lnum, F_GETFD) >= 0;
+            int w = dup2(res[1], 200);
+            syscall(SYS_close_range, 3U, 199U, 0U);
+            int p[2];
+            if (w < 0 || pipe2(p, O_CLOEXEC)) _exit(3);
+            int mine = p[0] == lnum ? p[0] : p[1] == lnum ? p[1] : -1;
+            for (int x = 0; mine < 0 && x >= 0;) { x = dup(p[0]); if (x == lnum) mine = x; else if (x > lnum) break; }
+            struct stat s0;
+            if (mine < 0 || fstat(mine, &s0)) _exit(3);
+            start_ctl();
+            char r1[128] = "", r2[128] = "";
+            ctl("hold", r1, sizeof(r1));
+            ctl("resume", r2, sizeof(r2));
+            struct stat s1;
+            int kept = fstat(mine, &s1) == 0 && s1.st_ino == s0.st_ino && s1.st_dev == s0.st_dev;
+            sp(r1);
+            char o[256];
+            snprintf(o, sizeof(o), "child_inherited_lease_open=%d app_file_at=%d child_app_file_kept=%d child_hold=%.20s "
+                     "child_resume_ok=%d", inherited, mine, kept, r1, !strncmp(r2, "ok", 2));
+            if (write(w, o, strlen(o) + 1) < 0) _exit(4);
+            _exit(0);
+        }
+        close(res[1]);
+        char o[256] = "";
+        int st = 0;
+        if (read(res[0], o, sizeof(o) - 1) < 0) return 4;
+        waitpid(k, &st, 0);
+        ctl("resume", rep, sizeof(rep));
+        printf("lease_num=%d %s child_status=%d\n", lnum, o, st);
+        return 0;
+    }
     if (!strcmp(c, "leasefork")) {
         /* An ordinary app: the control thread ends a lease ("resume" after
          * "hold"); between its close of the lease pidfd and anything after
@@ -1106,6 +1152,17 @@ class ImportKeeper(unittest.TestCase):
                     bad.append("%s:%d: close(%s)" % (name, src.count("\n", 0, m.start()) + 1, m.group(1)))
         self.assertTrue({"lease_fd", "listen_fd", "evs"} <= seen, "the guard no longer finds the shim's fd globals: %s" % seen)
         self.assertEqual(bad, [], "close of a shim fd global outside shim_fd_close: %s" % bad)
+
+    def test_child_without_atfork_handlers_forgets_the_inherited_lease(self):
+        """_Fork runs no atfork handler: the child's first start_ctl sees the
+        pid change and forgets the inherited lease and control socket
+        (never closes them), so its own file at the lease's old number
+        survives its first hold (review of 35c526d73, F4)."""
+        out = self.probe("rawfork")
+        self.assertEqual(out["child_status"], "0", out)
+        self.assertEqual((out["child_inherited_lease_open"], out["app_file_at"]), ("1", out["lease_num"]), out)
+        self.assertEqual(out["child_app_file_kept"], "1", "the child closed its own file at the inherited lease's number: %s" % out)
+        self.assertEqual((out["child_hold"], out["child_resume_ok"]), ("ok_held", "1"), out)
 
     def test_fork_child_frees_the_inherited_control_fds_before_app_code(self):
         out = self.probe("forkchild")

@@ -918,7 +918,10 @@ rollback.
   lease pidfd it inherited in the shim's `pthread_atfork` child handler,
   which runs before any app code in the child, so no app file can be at
   those numbers yet; the child starts its own control socket on first use
-  (fork-started CUDA workers need it). A shim fd kept in a global (the
+  (fork-started CUDA workers need it). A child made without the atfork
+  handlers (`_Fork`, a raw clone) is told by its pid at that first use: it
+  forgets the inherited numbers (sets them to -1, never closes them, as
+  the child may have put its own files there). A shim fd kept in a global (the
   control socket, the lease pidfd, the IMEX OS events) is released only
   through `shim_fd_close`, which sets the variable to -1 before it closes
   the number: a fork at any instant sees the open fd or -1, never a number
