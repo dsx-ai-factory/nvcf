@@ -4,8 +4,10 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -162,5 +164,117 @@ func TestRestorePublish_EachUndoRunsUnderItsOwnRecover(t *testing.T) {
 	}
 	if failedWith == nil || failedWith.Error() != "third refused" {
 		t.Errorf("the restore ended with %v, want the step's error", failedWith)
+	}
+}
+
+// rehomeOnTheAttemptRecord moves the running attempt of f's leader, begun
+// on the group record, to its key's attempt record, as beginAttemptToken
+// homes an attempt whose leader may not act under the group record: its
+// entry and lease leave the group record for the attempt record.
+func rehomeOnTheAttemptRecord(t *testing.T, f *publishFixture) {
+	t.Helper()
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	var token string
+	f.c.begun.Range(func(k, _ any) bool { token = k.(string); return false })
+	if token == "" {
+		t.Fatal("no attempt begun")
+	}
+	o, err := f.kc.Tracker().Get(gvr, "nvsnap-system", criuGroupConfigMapName("k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grp := o.(*corev1.ConfigMap).DeepCopy()
+	k := groupAttemptKey(f.leader)
+	rec := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: attemptRecordName("k1"), Namespace: "nvsnap-system",
+		Labels: map[string]string{attemptRecordLabel: "true"}},
+		Data: map[string]string{k: grp.Data[k], leaseKey(token): grp.Data[leaseKey(token)]}}
+	if err := f.kc.Tracker().Add(rec); err != nil {
+		t.Fatal(err)
+	}
+	delete(grp.Data, k)
+	delete(grp.Data, leaseKey(token))
+	if err := f.kc.Tracker().Update(gvr, grp, "nvsnap-system"); err != nil {
+		t.Fatal(err)
+	}
+	f.c.begun.Store(token, attemptBegun{home: attemptRecordName("k1")})
+}
+
+// homedGroupRun is one group restore homed on its attempt record whose
+// commit is taken over when takeover is set: the update of the attempt
+// record commitGroupRestore sends finds another leader's entry there.
+type homedGroupRun struct {
+	logs          string
+	before, after map[string]string
+	homeUpdates   int
+}
+
+func runHomedGroupRestore(t *testing.T, takeover bool) homedGroupRun {
+	t.Helper()
+	shortPublishRetries(t)
+	f := newPublishFixture(t, nil, nil)
+	uidDeleteKube(f.kc)
+	logs := loggedTo(f.c.a)
+	gvr := corev1.SchemeGroupVersion.WithResource("configmaps")
+	var run homedGroupRun
+	var mu sync.Mutex
+	armed := false
+	apiPreconditions(f.kc)
+	f.kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap).Name != attemptRecordName("k1") {
+			return false, nil, nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !armed {
+			return false, nil, nil
+		}
+		run.homeUpdates++
+		stack := make([]byte, 1<<16)
+		stack = stack[:goruntime.Stack(stack, false)]
+		if takeover && bytes.Contains(stack, []byte("commitGroupRestore")) {
+			takeover = false
+			o, _ := f.kc.Tracker().Get(gvr, "nvsnap-system", attemptRecordName("k1"))
+			x := o.(*corev1.ConfigMap).DeepCopy()
+			x.Data[groupAttemptKey(f.leader)] = "fn/uid-newer@" + time.Now().UTC().Format(time.RFC3339) + "#9"
+			x.ResourceVersion = "takeover"
+			_ = f.kc.Tracker().Update(gvr, x, "nvsnap-system")
+		}
+		return false, nil, nil
+	})
+	apiPreconditions(f.kc)
+	saved := restoreInstance
+	t.Cleanup(func() { restoreInstance = saved })
+	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		rehomeOnTheAttemptRecord(t, f)
+		run.before = recordData(f.kc, criuGroupConfigMapName("k1"))
+		mu.Lock()
+		armed = true
+		mu.Unlock()
+		return &GroupRestoreResult{}, nil
+	}
+	f.run(t)
+	run.after = recordData(f.kc, criuGroupConfigMapName("k1"))
+	run.logs = logs.String()
+	return run
+}
+
+// rev4187 review F1, end to end: a group restore homed on its attempt
+// record commits there, and names its pods on the group record only
+// after. Its commit taken over leaves the group record as it was before
+// the publication: nothing of it is written ahead of the compare-and-swap.
+func TestRestorePublish_AGroupRestoreHomedOnItsAttemptRecordWritesTheGroupRecordOnlyAfterItsCommit(t *testing.T) {
+	base := runHomedGroupRestore(t, false)
+	if !observedRestored(base.logs) || base.homeUpdates == 0 {
+		t.Fatalf("the unfaulted run: restored=%v after %d updates of its home record; want restored", observedRestored(base.logs), base.homeUpdates)
+	}
+	if base.after[groupRestoredPodsKey] == "" || base.after[groupRestoresKey] == "" {
+		t.Fatalf("the committed restore did not name its pods and history on the group record: %v", base.after)
+	}
+	run := runHomedGroupRestore(t, true)
+	if observedRestored(run.logs) {
+		t.Fatalf("its commit taken over, the restore was observed restored")
+	}
+	if d := recordChanged(run.before, run.after); len(d) != 0 {
+		t.Errorf("a restore whose commit was taken over changed the group record: %v", d)
 	}
 }
