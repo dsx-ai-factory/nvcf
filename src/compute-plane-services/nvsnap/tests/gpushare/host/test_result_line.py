@@ -170,7 +170,8 @@ int main(int argc, char **argv)
 # /proc/<$PF_GONE>/stat ("self": the reader's own) cannot be opened, as for
 # a process that is gone, and every thread of $PF_RUNNING
 # (/proc/<pid>/task/<tid>/stat) reads as running (state R), as a thread
-# that does not stop.
+# that does not stop, and /proc/<$PF_SHIFT>/stat reads with a start time
+# one tick later, as another process given the same pid number.
 PROCFAKE = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -189,6 +190,21 @@ FILE *fopen(const char *path, const char *mode)
     if (gone) {
         snprintf(want, sizeof(want), "/proc/%d/stat", strcmp(gone, "self") ? atoi(gone) : (int)getpid());
         if (!strcmp(path, want)) { errno = ENOENT; return NULL; }
+    }
+    const char *shift = getenv("PF_SHIFT");
+    if (shift && snprintf(want, sizeof(want), "/proc/%d/stat", atoi(shift)) > 0 && !strcmp(path, want)) {
+        FILE *f = real(path, mode);
+        char *buf = f ? calloc(1, 1100) : NULL, *out = buf ? calloc(1, 1200) : NULL;  /* the FILE's for good */
+        if (!out || !fgets(buf, 1024, f)) { if (f) fclose(f); free(buf); free(out); errno = ENOENT; return NULL; }
+        fclose(f);
+        char *t = strrchr(buf, ')'), *end;
+        for (int field = 2; t && *t && field < 22; t++)  /* field 22: starttime */
+            if (*t == ' ') field++;
+        if (!t || !*t) { free(buf); free(out); errno = EIO; return NULL; }
+        unsigned long long v = strtoull(t, &end, 10);
+        snprintf(out, 1200, "%.*s%llu%s", (int)(t - buf), buf, v + 1, end);
+        free(buf);
+        return fmemopen(out, strlen(out), "r");
     }
     size_t pl = strlen(path);
     if (run && snprintf(want, sizeof(want), "/proc/%d/task/", atoi(run)) > 0 && !strncmp(path, want, strlen(want)) &&
@@ -1345,14 +1361,19 @@ class ResultLine(unittest.TestCase):
                 if p.returncode == 0:  # published anyway: let the next case start clean
                     self.run_tool(tool, "resume", str(self.pid), str(other))
                 self.assertTrue(os.path.exists(arm), out)
-                self.result(p, "suspend", "failed", "resumed", "state")
+                # A rank that cannot be verified is never touched again,
+                # so the group cannot be told rolled back (CodeRabbit
+                # #4189, P4): unknown, and only the holder's own check
+                # failing leaves every rank to roll back.
+                self.result(p, "suspend", "failed", "unknown" if gone != "self" else "resumed", "state")
                 self.assertIn("start time cannot be verified", out)
                 self.assertEqual([n for n in os.listdir(d) if n.endswith(".holder")], [], "a marker was left")
                 for log in (self.log, self.log + ".2"):
                     with open(log) as f:
                         cmds = [l.rstrip("\n").split(" ", 1)[1] for l in f]
                     rel = max(i for i, c in enumerate(cmds) if c.startswith("release"))
-                    self.assertIn("resume", [c.split(" ")[0] for c in cmds[rel:]], cmds)
+                    rolled = "resume" in [c.split(" ")[0] for c in cmds[rel:]]
+                    self.assertEqual(rolled, gone == "self" or log == self.log, (log, cmds))
                 for _ in range(500):
                     if self.lock_free(d, self.pid) and self.lock_free(d, other):
                         break
@@ -1368,6 +1389,77 @@ class ResultLine(unittest.TestCase):
             with open(os.path.join(d, "%d.holder" % pid)) as f:
                 self.assertEqual(int(f.read().split()[2]), start_time(pid))
         self.result(self.run_tool(tool, "resume", str(self.pid), str(other)), "resume", "ok", "resumed", "none")
+
+    def test_rank_whose_start_time_changed_is_never_rolled_back(self):
+        # CodeRabbit (#4189, P4): the publication check found that a rank's
+        # pid now names another process (its start time changed), and the
+        # rollback then sent that process the undo (remap, resume; the
+        # CUDA restore and unlock). A pid that failed the check is never
+        # signalled or asked anything again; the other ranks roll back,
+        # and the result is unknown, never "resumed".
+        other = self.good_rank()  # first: its cleanup runs after kill_holders
+        tool, d = self.own_state_dir_tool(hook=True)
+        base = os.path.join(d, "..")
+        arm, at, go = (os.path.join(base, n) for n in ("arm", "at", "go"))
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", LD_PRELOAD=self.procfake(),
+                   PF_ARM=arm, PF_SHIFT=str(other), HOOK_TOUCH_AT="marker", HOOK_TOUCH_FILE=at,
+                   HOOK_WAIT_AT="marker", HOOK_WAIT_FILE=go)
+        with tempfile.TemporaryFile("w+") as o, tempfile.TemporaryFile("w+") as e:
+            sp = subprocess.Popen([tool, "suspend", str(self.pid), str(other)], env=env, stdout=o, stderr=e,
+                                  text=True)
+            self.addCleanup(sp.wait)
+            self.addCleanup(sp.kill)
+            try:
+                for _ in range(1000):  # the holder is at its first marker
+                    if os.path.exists(at):
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(os.path.exists(at), "the holder never reached its markers")
+                with open(self.log + ".2") as f:
+                    before = f.read()
+                open(arm, "w").close()  # other's pid names "another process" from now on
+            finally:
+                open(go, "w").close()
+            sp.wait(timeout=30)
+            o.seek(0)
+            e.seek(0)
+            p = subprocess.CompletedProcess(sp.args, sp.returncode, o.read(), e.read())
+        out = p.stdout + p.stderr
+        self.result(p, "suspend", "failed", "unknown", "state")
+        self.assertIn("pid=%d: its start time cannot be verified" % other, out)
+        with open(self.log + ".2") as f:
+            self.assertEqual(f.read(), before, "the process that failed the check was asked something")
+        with open(self.log) as f:
+            cmds = [l.rstrip("\n").split(" ", 1)[1] for l in f]
+        rel = max(i for i, c in enumerate(cmds) if c.startswith("release"))
+        self.assertIn("resume", [c.split(" ")[0] for c in cmds[rel:]], cmds)  # the verified rank rolled back
+        self.assertEqual([n for n in os.listdir(d) if n.endswith(".holder")], [], "a marker was left")
+        for _ in range(500):
+            if self.lock_free(d, self.pid) and self.lock_free(d, other):
+                break
+            time.sleep(0.01)
+        self.assertTrue(self.lock_free(d, self.pid) and self.lock_free(d, other))
+
+    def test_preflight_start_time_changed_during_the_state_read_is_refused(self):
+        # CodeRabbit (#4189, P3): the holder read the pid's CUDA state,
+        # then its start time; a pid reused between the two recorded the
+        # new process's identity, unchecked. The start time is read before
+        # and after the state read: if they differ the suspend is refused
+        # (unknown/state), and nothing is asked of the pid.
+        tool, d = self.own_state_dir_tool(hook=True)
+        arm = os.path.join(d, "..", "arm")
+        p = self.env_run(tool, "suspend", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(self.pid), HOOK_TOUCH_AT="preflight", HOOK_TOUCH_FILE=arm)
+        out = p.stdout + p.stderr
+        if p.returncode == 0:
+            self.run_tool(tool, "resume", str(self.pid))
+        self.assertTrue(os.path.exists(arm), out)
+        self.result(p, "suspend", "refused", "unknown", "state")
+        self.assertIn("pid=%d: its start time changed while its state was read" % self.pid, out)
+        self.assertFalse(self.marker(d))
+        if os.path.exists(self.log):
+            with open(self.log) as f:
+                self.assertEqual(f.read(), "", "the rank was asked something")
 
     def test_replies_no_caller_can_wait_for_are_removed(self):
         # CodeRabbit (#4189, N4): a reply published after its caller gave
