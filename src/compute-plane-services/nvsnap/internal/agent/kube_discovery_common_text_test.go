@@ -23,8 +23,10 @@ func TestBracketedAddressesPassAcrossNamespaces(t *testing.T) {
 		"[10.0.0.9]:2379",
 	} {
 		t.Run(v, func(t *testing.T) {
-			if b := firstBracketed(v); b != "" {
-				t.Errorf("bracketedNonAddresses(%q) = %q", v, b)
+			for _, at := range []leakPos{leakKey, leakName, leakValue, leakPeer} {
+				if h := namespaceLeak(v, at, podIdentity{Namespace: "b"}, leakPlaceA); h != "" {
+					t.Errorf("namespaceLeak(%q, %d) = %q", v, at, h)
+				}
 			}
 			// End to end, a capture refuses any foreign address in a
 			// registration (pre-existing, unrelated): only the bracket
@@ -34,8 +36,7 @@ func TestBracketedAddressesPassAcrossNamespaces(t *testing.T) {
 }
 
 // Non-host bracketed text in a value or a map key: a lone word in
-// brackets is not a two-to-four-label name (the doc of
-// namespaceLocalAnywhere leaves one-label names alone), yet it is refused.
+// brackets is not in a host's place, and passes.
 func TestBracketedWordsAreNotHostsAcrossNamespaces(t *testing.T) {
 	for _, v := range []string{
 		"[default]",
@@ -147,7 +148,7 @@ func TestCrossNamespaceDottedKeysPass(t *testing.T) {
 
 // An address is never a short-form host, even when its last label is the
 // namespace's name (a namespace may be named "1").
-func TestNamespaceShortHost(t *testing.T) {
+func TestNamespaceLeakShortForm(t *testing.T) {
 	for _, tc := range []struct{ s, ns, want string }{
 		{"127.0.0.1:2379", "1", ""},
 		{"http://10.0.0.1:2379", "1", ""},
@@ -158,16 +159,13 @@ func TestNamespaceShortHost(t *testing.T) {
 		{"etcd.a", "a", ""},
 		{"etcd.b:2379", "a", ""},
 	} {
-		if got := namespaceShortHost(tc.s, tc.ns); got != tc.want {
-			t.Errorf("namespaceShortHost(%q, %q) = %q, want %q", tc.s, tc.ns, got, tc.want)
+		// In a key: the short form only in a host's place.
+		if got := namespaceLeak(tc.s, leakKey, podIdentity{Namespace: "b"}, podIdentity{Namespace: tc.ns, ServicesListed: true}); got != tc.want {
+			t.Errorf("namespaceLeak(%q) across from %q = %q, want %q", tc.s, tc.ns, got, tc.want)
 		}
 	}
 }
 
-// firstBracketed is the first of bracketedNonAddresses(part), "" when none.
-func firstBracketed(part string) string {
-	if b := bracketedNonAddresses(part); len(b) > 0 {
-		return b[0]
-	}
-	return ""
-}
+// leakPlaceA is the captured pod's namespace a, whose Services (etcd)
+// are known.
+var leakPlaceA = podIdentity{Namespace: "a", Services: []string{"etcd"}, ServicesListed: true}

@@ -865,17 +865,7 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 		// through the captured namespace is refused like a value.
 		walkKeys(v, func(k string) {
 			if other == "" {
-				other = namespaceLocalAnywhere(k, own, place)
-			}
-			if other == "" {
-				other = namespaceQualifiedName(k, place.Namespace)
-			}
-			if other == "" {
-				// name:port or a URL's host qualified by the captured
-				// namespace in its short form (etcd.a:2379,
-				// http://etcd.a:2379); a namespace-local one
-				// (etcd-0.etcd:2379) is namespaceLocalAnywhere's.
-				other = namespaceShortHost(k, place.Namespace)
+				other = namespaceLeak(k, leakKey, own, place)
 			}
 		})
 	}
@@ -886,15 +876,14 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 		if crossNamespace {
 			// Restored into another namespace: a namespace-local host
 			// would resolve there to another service, or to none.
-			if h := namespaceLocalHost(s, at, own, place); h != "" {
-				other = h
-				return s
+			pos := leakValue
+			switch at.role() {
+			case rolePeer:
+				pos = leakPeer
+			case roleName:
+				pos = leakName
 			}
-			if h := namespaceLocalInList(s, at, own, place); h != "" {
-				other = h
-				return s
-			}
-			if h := namespaceLocalAnywhere(s, own, place); h != "" {
+			if h := namespaceLeak(s, pos, own, place); h != "" {
 				other = h
 				return s
 			}
@@ -935,46 +924,6 @@ func judgeHosts(spec json.RawMessage, own, place podIdentity) string {
 	return other
 }
 
-// namespaceLocalHost returns the host of s, standing at at, when it is a
-// namespace-local name (namespaceLocal), or one of own's
-// <hostname>.<subdomain> names where the target namespace has no headless
-// Service named after the subdomain (or its Services are not known): in
-// a peer field, its host in any form, a port or path after it or not; in
-// any field, a URL's host (an ambiguous URL's too), or a whole value that
-// is name:port. The fallbacks read only a value in which no host was
-// found: a URL's scheme is no host. A bare word
-// outside a peer field is a name, not a host, and is not returned.
-func namespaceLocalHost(s string, at regField, own, place podIdentity) string {
-	host := ""
-	hp := fieldHost(s, at, own, place)
-	peer := at.role() == rolePeer
-	switch found := hp.ok; { // an ambiguous URL is ok too
-	case found && (hp.url || peer):
-		// A host found, an ambiguous URL's (which net/url reads
-		// differently) too; an address is never namespace-local.
-		host = s[hp.host.start:hp.host.end]
-	case peer:
-		// No host found where a peer connects: its head is one, a port
-		// or a path after it or not. A URL's scheme never gets here.
-		// where a peer connects, name:anything is a host, a gRPC
-		// target's too (dns:///etcd:2379): every one partTargets reads.
-		for _, t := range partTargets(strings.TrimSpace(s)) {
-			if h := localName(t.host, own, place); h != "" {
-				return h
-			}
-		}
-	case at.role() == roleName:
-		// A name's whole value is a name (llama3:70), never name:port.
-	default:
-		// Outside a peer field, beyond a URL, only a whole value that is
-		// name:port is a host: a dotted name (qwen.v1) is a name.
-		if h, p, err := net.SplitHostPort(strings.TrimSpace(s)); err == nil && strings.Trim(p, "0123456789") == "" {
-			host = h
-		}
-	}
-	return localName(host, own, place)
-}
-
 // localName is host when it resolves through place's namespace (own's
 // names by the target namespace's headless Services, any other by
 // namespaceLocal), else "".
@@ -997,307 +946,253 @@ func localName(host string, own, place podIdentity) string {
 	return host
 }
 
-// namespaceLocalAnywhere scans a whole value of any field for a name
-// that resolves through place's namespace, wherever it sits: the value
-// is split at ',', ';', '|' and white space, and each part's hosts read
-// by partTargets (RFC 3986, gRPC targets). A clean host of two to four
-// labels, or of one where a scheme puts it in a host's place, is judged
-// by localName. A part whose host is not clean (other characters around its host)
-// is refused when one of its dotted names holds a known Service, or the
-// subdomain, as a label after its first, or when the Services are not
-// known (fail closed). Other one-label names are left to
-// namespaceLocalHost: outside a host's place a lone word is not a host.
-func namespaceLocalAnywhere(s string, own, place podIdentity) string {
-	for _, part := range strings.FieldsFunc(s, targetSeparator) {
-		for _, b := range bracketedNonAddresses(part) {
-			// [name]: Go's resolver dials the name inside; only an IPv6
-			// literal is an address there. Each is judged as a clean name
-			// is: refused when it resolves through place's namespace, or
-			// when that cannot be told (localName fails closed).
-			if h := localName(b, own, place); h != "" {
-				return h
-			}
-		}
-		clean := true
-		for _, t := range partTargets(part) {
-			if !t.clean {
-				clean = false
-				continue
-			}
-			// A dotted name anywhere; a lone word only where a scheme
-			// puts it in a host's place (dns:///etcd:2379).
-			if !t.addr && (strings.Contains(t.host, ".") || t.uri) {
-				if h := localName(t.host, own, place); h != "" {
-					return h
-				}
-			}
-		}
-		if clean {
-			continue
-		}
-		for _, chunk := range strings.FieldsFunc(part, func(r rune) bool { return r != '.' && r != '_' && !isDNSLabelRune(r) }) {
-			labels := strings.Split(strings.Trim(chunk, "."), ".")
-			for _, l := range labels[1:] {
-				if !place.ServicesListed || strings.EqualFold(l, place.Subdomain) ||
-					slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(l, svc) }) {
-					return chunk
-				}
-			}
-		}
-	}
-	return ""
-}
-
-// namespaceQualifiedName is the first name in s qualified by namespace
-// ns (<name>.<ns>.svc..., <name>.<ns>.pod...), "" when there is none: in
-// a map key, which a restore never moves, it resolves through the
-// captured namespace wherever the pod runs. Other keys (model names,
-// paths, dotted identifiers) pass.
-func namespaceQualifiedName(s, ns string) string {
-	if ns == "" {
-		return ""
-	}
-	// '_' stays in a chunk: metrics.a.svc_count has no label "svc".
-	for _, chunk := range strings.FieldsFunc(s, func(r rune) bool { return !strings.ContainsRune(dnsLabelChars+"._", r) }) {
-		labels := strings.Split(strings.Trim(chunk, "."), ".")
-		for i := 1; i+1 < len(labels); i++ {
-			if strings.EqualFold(labels[i], ns) && (strings.EqualFold(labels[i+1], "svc") || strings.EqualFold(labels[i+1], "pod")) {
-				return chunk
-			}
-		}
-	}
-	return ""
-}
-
-// namespaceShortHost is the first host in s (targetsOf: a list split at
-// ',', ';', '|' and white space, each part read RFC 3986 first, gRPC
-// targets included) that stands in a host's place (a scheme, or a port
-// after it by number, name or anything else) and is qualified by
-// namespace ns in its short form (<service>.<ns>, <pod>.<service>.<ns>):
-// it resolves through ns from any namespace. A part whose host is not
-// clean is refused when a dotted name in it ends in ns (fail closed).
-// "" when there is none: a dotted key not in a host's place (foo.a,
-// x.a.podman) is a name, and an address is never one.
-func namespaceShortHost(s, ns string) string {
-	if ns == "" {
-		return ""
-	}
-	short := func(host string) bool {
-		labels := strings.Split(strings.TrimSuffix(host, "."), ".")
-		return len(labels) >= 2 && len(labels) <= 1+maxServiceNameLabels && strings.EqualFold(labels[len(labels)-1], ns)
-	}
-	for _, part := range strings.FieldsFunc(s, targetSeparator) {
-		for _, t := range partTargets(part) {
-			switch {
-			case !t.clean:
-				for _, chunk := range strings.FieldsFunc(part, func(r rune) bool { return r != '.' && r != '_' && !isDNSLabelRune(r) }) {
-					if short(strings.Trim(chunk, ".")) && (t.uri || t.port || strings.ContainsAny(part, ":/")) {
-						return chunk
-					}
-				}
-			case t.addr || !(t.uri || t.port):
-				// An address resolves nowhere (127.0.0.1 with namespace
-				// "1"); no scheme and no port: not in a host's place.
-			case short(t.host):
-				return t.host
-			}
-		}
-	}
-	return ""
-}
-
-// bracketedNonAddresses is every text inside a pair of brackets of part
-// that is not an IPv6 literal (a zone allowed) but could be a host name
-// (DNS label characters, at least one letter) and reads as one: it has a
-// dot, or a port follows the brackets ([etcd-0.etcd]:2379 is dialed by
-// Go's resolver as that name). A lone word in brackets ([default],
-// [INFO], [INST]) is text, as a lone word is for the 2-4-label rule.
-func bracketedNonAddresses(part string) []string {
-	var out []string
-	for rest := part; ; {
-		i := strings.IndexByte(rest, '[')
-		if i < 0 {
-			return out
-		}
-		j := strings.IndexByte(rest[i:], ']')
-		if j < 0 {
-			return out
-		}
-		in := rest[i+1 : i+j]
-		rest = rest[i+j+1:]
-		port := len(rest) > 1 && rest[0] == ':' && rest[1] >= '0' && rest[1] <= '9'
-		// An address (IPv6, zone or not, or IPv4) has a ':' or no letter.
-		if in != "" && strings.Trim(in, dnsLabelChars+"._") == "" && strings.ContainsFunc(in, unicode.IsLetter) &&
-			(strings.Contains(in, ".") || port) {
-			out = append(out, in)
-		}
-	}
-}
-
-// hostTarget is one host a part of a value names, as partTargets reads
-// it: host as written (no userinfo, brackets or port); clean when it is
-// DNS label characters and dots only, an IPv6 literal (bracketed or not)
-// included; uri when the part has an explicit scheme, so that it stands
-// in a host's place; port when a port (by number or name, or anything
-// after a ':') follows it.
-type hostTarget struct {
-	host             string
-	clean, uri, port bool
-	addr             bool // an IP literal: resolves nowhere
-}
-
-// targetSeparators split a value into parts that each name at most one
-// target: lists are written with ',', ';' or '|', or white space.
-func targetSeparator(r rune) bool { return r == ',' || r == ';' || r == '|' || unicode.IsSpace(r) }
-
-// grpcSchemes are the gRPC name-resolver schemes whose target is the host
-// in the path when the authority is empty (dns:///host:port), or the
-// whole opaque part (dns:host:port). unix: names a file, not a host.
-var grpcSchemes = map[string]bool{"dns": true, "xds": true, "passthrough": true, "ipv4": true, "ipv6": true}
-
-// uriScheme is the scheme part starts with (RFC 3986: a letter, then
-// letters, digits, '+', '-', '.'), lower-cased, and the rest after its
-// ':'; "" when part has none.
-func uriScheme(part string) (string, string) {
-	i := strings.IndexByte(part, ':')
-	if i <= 0 {
-		return "", part
-	}
-	for k, r := range part[:i] {
-		if !(r < 0x80 && (unicode.IsLetter(r) || k > 0 && (unicode.IsDigit(r) || r == '+' || r == '-' || r == '.'))) {
-			return "", part
-		}
-	}
-	return strings.ToLower(part[:i]), part[i+1:]
-}
-
-// targetsOf is every host target of s, split at targetSeparator: the one
-// host-extraction rule of every cross-namespace check (namespaceLocalHost,
-// namespaceLocalAnywhere, namespaceShortHost).
-func targetsOf(s string) []hostTarget {
-	var out []hostTarget
-	for _, part := range strings.FieldsFunc(s, targetSeparator) {
-		out = append(out, partTargets(part)...)
-	}
-	return out
-}
-
-// partTargets reads the hosts of one part, RFC 3986 first:
-//   - scheme://authority/path: the authority's host (userinfo, brackets
-//     and port taken off); with an empty authority (dns:///etcd:2379,
-//     xds:///svc) or a gRPC scheme, the first path segment too, which
-//     gRPC dials (dns://8.8.8.8/etcd:2379).
-//   - a gRPC scheme without "//" (dns:etcd:2379): the opaque part.
-//   - unix: and unix-abstract: (with "//" or not): a socket path, no
-//     host.
-//   - anything else (etcd.a:2379, etcd.a:2379/v3, etcd.a:2379:rw,
-//     user@etcd.a:client): the head up to '/', '?' or '#'. A scheme
-//     followed by a port (etcd.a:2379 reads as scheme "etcd.a") is not
-//     a URI here.
-func partTargets(part string) []hostTarget {
-	if sc, _ := uriScheme(part); sc == "unix" || sc == "unix-abstract" {
-		return nil // a socket path (unix:/p, unix:///p), not a host
-	}
-	if scheme, rest, ok := strings.Cut(part, "://"); ok {
-		if sc, _ := uriScheme(scheme + ":"); sc != "" {
-			auth, path := rest, ""
-			if i := strings.IndexAny(rest, "/?#"); i >= 0 {
-				auth, path = rest[:i], rest[i:]
-			}
-			var out []hostTarget
-			if auth != "" {
-				out = append(out, authorityTarget(auth, true))
-			}
-			if (auth == "" || grpcSchemes[sc]) && strings.HasPrefix(path, "/") {
-				if seg := cutAny(path[1:], "/?#"); seg != "" && grpcSchemes[sc] {
-					out = append(out, authorityTarget(seg, true))
-				}
-			}
-			return out
-		}
-	}
-	if sc, rest := uriScheme(part); grpcSchemes[sc] && strings.Trim(cutAny(rest, "/?#"), "0123456789") != "" {
-		return []hostTarget{authorityTarget(cutAny(rest, "/?#"), true)}
-	}
-	if head := cutAny(part, "/?#"); head != "" {
-		return []hostTarget{authorityTarget(head, false)}
-	}
-	return nil
-}
-
-// cutAny is s up to the first of chars.
-func cutAny(s, chars string) string {
-	if i := strings.IndexAny(s, chars); i >= 0 {
-		return s[:i]
-	}
-	return s
-}
-
-// authorityTarget reads [userinfo@]host[:port...] (host bracketed or
-// not): the userinfo up to the last '@' goes; an IP literal, bracketed
-// or whole, is an address; else the host ends at the first ':', and
-// whatever follows is a port (2379, client, 2379:rw). Percent-escapes are
-// decoded first, as a resolver does. A ':' with nothing after it reads as
-// no authority: the target is not clean, and its caller scans the part
-// instead (fail closed).
-func authorityTarget(a string, uri bool) hostTarget {
-	if i := strings.LastIndexByte(a, '@'); i >= 0 {
-		a = a[i+1:]
-	}
-	// A resolver decodes percent-escapes (dns:///et%63d:2379 dials
-	// etcd): judged as decoded, every level.
-	for i := 0; i < 4 && strings.Contains(a, "%"); i++ {
-		d := percentDecode(a)
-		if d == a {
+// namespaceLeak is the one cross-namespace safety rule (invariant 5):
+// the first name in s, at position at, that would resolve differently in
+// the restore's namespace than in the captured pod's (place), "" when
+// there is none. It does not parse s: s is percent-decoded
+// (maxPercentLevels levels), lower-cased and cut at every character a DNS
+// name cannot hold (anything but a-z, 0-9, '.', '-' and the '_' of an SRV
+// label), and every token is judged where it stands (hostPlace), whatever
+// wraps it: quotes, brackets, JSON, flags, environment assignments, any
+// scheme or none. A token is refused when it is
+//   - qualified by place's namespace (<x>.<ns>.svc[...], <x>.<ns>.pod[...],
+//     the SRV form _p._tcp.<svc>.<ns>.svc included), anywhere;
+//   - the short form <x>.<ns> anywhere in a value, and in a key or a
+//     name in a host's place;
+//   - a dotted name that resolves through place's namespace (localName:
+//     its last label a Service or the subdomain) anywhere but in a path,
+//     or, when the Services are not known, in a host's place;
+//   - one label in a host's place (oneLabelLeak).
+//
+// The placeholder's own names are localName's; addresses pass. The URI
+// reading (fieldHost, moveHost) serves the rewrite and the address
+// checks; it never decides this.
+func namespaceLeak(s string, at leakPos, own, place podIdentity) string {
+	d := s
+	for i := 0; i < maxPercentLevels && strings.Contains(d, "%"); i++ {
+		u := percentDecode(d)
+		if u == d {
 			break
 		}
-		a = d
+		d = u
 	}
-	t := hostTarget{uri: uri}
-	switch {
-	case strings.HasPrefix(a, "["):
-		in, after, closed := strings.Cut(a[1:], "]")
-		t.host, t.port = in, closed && strings.HasPrefix(after, ":")
-	case net.ParseIP(a) != nil:
-		t.host = a
-	default:
-		var p string
-		t.host, p, t.port = strings.Cut(a, ":")
-		if t.port && p == "" {
-			return t // host: with no port is no authority: not clean
+	d = strings.ToLower(d)
+	for i := 0; i < len(d); {
+		if !dnsNameByte(d[i]) {
+			i++
+			continue
 		}
-	}
-	t.addr = net.ParseIP(strings.SplitN(t.host, "%", 2)[0]) != nil
-	t.clean = t.host != "" && (t.addr || strings.Trim(t.host, dnsLabelChars+"._") == "")
-	return t
-}
-
-func isDNSLabelRune(r rune) bool {
-	return r < 0x80 && strings.ContainsRune(dnsLabelChars, r)
-}
-
-// namespaceLocalInList is namespaceLocalHost for each part of a peer
-// field that holds a list of hosts (split at commas and white space,
-// etcd-0.etcd:2379,etcd-1.etcd:2379): the first namespace-local part, or
-// a part whose host cannot be told, which is refused too (fail closed).
-// "" for a value of one part, which namespaceLocalHost judged whole.
-func namespaceLocalInList(s string, at regField, own, place podIdentity) string {
-	if at.role() != rolePeer {
-		return ""
-	}
-	parts := strings.FieldsFunc(s, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
-	if len(parts) < 2 {
-		return ""
-	}
-	for _, part := range parts {
-		if h := namespaceLocalHost(part, at, own, place); h != "" {
+		j := i
+		for j < len(d) && dnsNameByte(d[j]) {
+			j++
+		}
+		if h := tokenLeak(d, i, j, at, own, place); h != "" {
 			return h
 		}
-		if hp := fieldHost(part, at, own, place); !hp.ok || hp.host.kind == hostUnclear {
-			return part
-		}
+		i = j
 	}
 	return ""
+}
+
+// leakPos is where namespaceLeak's string stands in a registration.
+type leakPos int
+
+const (
+	leakKey   leakPos = iota // a map key
+	leakName                 // a name's value (roleName)
+	leakValue                // any other value
+	leakPeer                 // a peer field's value (rolePeer)
+)
+
+// tokenLeak is namespaceLeak's judgement of the token d[i:j].
+func tokenLeak(d string, i, j int, at leakPos, own, place podIdentity) string {
+	tok := strings.Trim(d[i:j], ".-_")
+	if tok == "" {
+		return ""
+	}
+	where := hostPlace(d, i, j, at == leakPeer)
+	if _, ok := own.nameKind(tok); ok {
+		return localName(tok, own, place)
+	}
+	if strings.Trim(tok, "0123456789.") == "" {
+		return "" // an address (127.0.0.1), whatever its last label
+	}
+	if !strings.Contains(tok, ".") {
+		return oneLabelLeak(tok, d[i:j], d, j, where, at, place)
+	}
+	if qualifiedBy(tok, place.Namespace, true) {
+		return tok
+	}
+	if qualifiedBy(tok, place.Namespace, false) && (at == leakValue || at == leakPeer || where != notHost) {
+		return tok
+	}
+	if h := localName(tok, own, place); h != "" && (place.ServicesListed && !inPath(d, i) || where != notHost) {
+		return h
+	}
+	return ""
+}
+
+// oneLabelLeak is tokenLeak for a token of one label (raw as it stands
+// in d, ending at j). Only in a host's place: a Service of place's (or
+// the restore's) namespace, or its subdomain; any other label behind a
+// scheme's "//" (a name's or a key's too), before a numeric port in a
+// value, and in a peer field any label before a port, behind "//", at
+// its head or as a whole element of its list, as no Service there may be
+// told from one that is not. A label that cannot be a host's (one with '_',
+// or an absolute "gateway."), localhost and kubelet's other /etc/hosts
+// names, numbers, an IPv6 address's groups and zone, and a scheme
+// (unless a Service's) pass.
+func oneLabelLeak(tok, raw, d string, j int, where leakPlace, at leakPos, place podIdentity) string {
+	if where == notHost || etcHostsNames[tok] || strings.Trim(tok, "0123456789") == "" ||
+		strings.Contains(tok, "_") || strings.HasSuffix(raw, ".") {
+		return ""
+	}
+	if place.ServicesListed && (strings.EqualFold(tok, place.Subdomain) ||
+		slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(tok, svc) })) {
+		return tok
+	}
+	if start := j - len(raw); start > 0 && d[start-1] == '%' {
+		return "" // an IPv6 address's zone (fe80::1%eth0)
+	}
+	if len(tok) <= 4 && strings.Trim(tok, "0123456789abcdef") == "" &&
+		(j < len(d) && d[j] == ':' || j-len(raw) > 0 && d[j-len(raw)-1] == ':') {
+		return "" // an IPv6 address's group (fd00:1::5, ::ffff:10.0.0.5)
+	}
+	if strings.HasPrefix(d[j:], "://") || socketSchemes[tok] && strings.HasPrefix(d[j:], ":") {
+		return "" // a scheme (tcp://dyn://...: dyn; unix:), not a Service's
+	}
+	if at == leakPeer && where&^hostAssigned != 0 || where&hostAuthority != 0 || at == leakValue && where&hostNumericPort != 0 {
+		return tok
+	}
+	return ""
+}
+
+// inPath reports whether the token at d[i:] is a path's segment:
+// after one '/' (/tmp/worker.etcd), not a scheme's "//".
+func inPath(d string, i int) bool {
+	return i > 0 && d[i-1] == '/' && (i < 2 || d[i-2] != '/')
+}
+
+// userinfo reports whether the token ending at d[j] is a URL's userinfo
+// (an '@' follows it before the authority ends).
+func userinfo(d string, j int) bool {
+	for p := j; p < len(d); p++ {
+		switch d[p] {
+		case '@':
+			return true
+		case '/', '?', '#', ',', ';', '|', '"', '\'', '[', ']', '<', '>', '(', ')', ' ', '\t', '\n':
+			return false
+		}
+	}
+	return false
+}
+
+// isAlnum reports whether c is a lower-case letter or a digit.
+func isAlnum(c byte) bool { return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' }
+
+// socketSchemes are the schemes of a path, not a host (unix:/tmp/sock,
+// unix-abstract:name, file:///models).
+var socketSchemes = map[string]bool{"unix": true, "unix-abstract": true, "file": true}
+
+// maxPercentLevels bounds how many levels of percent-encoding
+// namespaceLeak decodes.
+const maxPercentLevels = 8
+
+// dnsNameByte reports whether c may stand in a (lower-cased) DNS name or
+// an SRV label.
+func dnsNameByte(c byte) bool {
+	return 'a' <= c && c <= 'z' || '0' <= c && c <= '9' || c == '.' || c == '-' || c == '_'
+}
+
+// qualifiedBy reports whether name has namespace ns as a label after its
+// first followed by svc or pod (<x>.<ns>.svc...), or, short, ending it
+// (<x>.<ns>).
+func qualifiedBy(name, ns string, long bool) bool {
+	if ns == "" {
+		return false
+	}
+	l := strings.Split(name, ".")
+	if !long {
+		return len(l) >= 2 && len(l) <= 1+maxServiceNameLabels && l[len(l)-1] == strings.ToLower(ns)
+	}
+	for k := 1; k+1 < len(l); k++ {
+		if l[k] == strings.ToLower(ns) && (l[k+1] == "svc" || l[k+1] == "pod") {
+			return true
+		}
+	}
+	return false
+}
+
+// serviceLabel reports whether one label resolves through place's
+// namespace: a Service of it (or of the restore's namespace), its
+// subdomain, or any label when the Services are not known (fail closed).
+func serviceLabel(l string, place podIdentity) bool {
+	return !place.ServicesListed || strings.EqualFold(l, place.Subdomain) ||
+		slices.ContainsFunc(place.Services, func(svc string) bool { return strings.EqualFold(l, svc) })
+}
+
+// leakPlace is where a token stands (hostPlace): a set of these, none
+// (notHost) when it is not where a host is.
+type leakPlace int
+
+const (
+	notHost         leakPlace = 0
+	hostPort        leakPlace = 1 << iota // before ':' and a named port (etcd:client)
+	hostNumericPort                       // before ':' and a numeric port (etcd:2379)
+	hostAuthority                         // after "//" or '@' (scheme://etcd, user@etcd)
+	hostAssigned                          // after '=', ':' or an empty authority (HOST=etcd, dns:etcd, kubernetes:///etcd)
+	hostListed                            // a whole element of a list (',', ';', '|'; white space too in a peer field), or a peer field's head
+)
+
+// hostPlace reports where the token d[i:j] stands: quotes, brackets and
+// angle brackets around it are looked through. A URL's userinfo
+// (user:pw@) is not a host.
+func hostPlace(d string, i, j int, peer bool) leakPlace {
+	if userinfo(d, j) {
+		return notHost
+	}
+	where := notHost
+	k := j
+	for k < len(d) && strings.IndexByte(`]"'>)`, d[k]) >= 0 {
+		k++
+	}
+	if k+1 < len(d) && d[k] == ':' && isAlnum(d[k+1]) {
+		p := k + 1
+		for p < len(d) && '0' <= d[p] && d[p] <= '9' {
+			p++
+		}
+		if p > k+1 && (p == len(d) || !dnsNameByte(d[p])) {
+			where |= hostNumericPort
+		} else {
+			where |= hostPort
+		}
+	}
+	b := i
+	for b > 0 && strings.IndexByte(`["'<(`, d[b-1]) >= 0 {
+		b--
+	}
+	switch {
+	case b > 2 && d[b-3:b] == "///":
+		// An empty authority: a path (file:///models) or a resolver's
+		// target (kubernetes:///etcd:2379), judged as after ':'.
+		where |= hostAssigned
+	case b > 1 && d[b-2:b] == "//" || b > 0 && d[b-1] == '@':
+		where |= hostAuthority
+	case b > 0 && (d[b-1] == '=' || d[b-1] == ':'):
+		where |= hostAssigned
+	case b > 0 && d[b-1] == '/':
+		// A path's segment; a port after it still makes it a host.
+	case peer && b == 0 && (k == len(d) || d[k] == '/' || d[k] == ':' && k+1 == len(d)):
+		// A peer field's head is its host, a path or an empty port
+		// after it or not (gateway/abc/generate, gateway:).
+		where |= hostListed
+	}
+	sep := func(c byte) bool { return c == ',' || c == ';' || c == '|' || peer && unicode.IsSpace(rune(c)) }
+	if (b == 0 || sep(d[b-1])) && (k == len(d) || sep(d[k])) &&
+		(peer || strings.ContainsFunc(d, func(r rune) bool { return r < 0x80 && sep(byte(r)) })) {
+		where |= hostListed
+	}
+	return where
 }
 
 // namespaceLocal reports whether host is a DNS name that place's pod
@@ -1542,7 +1437,7 @@ type podIdentity struct {
 	// writes into, when it is another (writeRegistrations); nil when they
 	// are not known. The placeholder's own <hostname>.<subdomain> is sure
 	// to resolve there only through a headless Service named after its
-	// subdomain (namespaceLocalHost).
+	// subdomain (localName).
 	TargetHeadless []string
 }
 

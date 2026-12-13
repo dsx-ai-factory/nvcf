@@ -85,26 +85,26 @@ func TestCrossNamespaceListsOfOtherNamesPass(t *testing.T) {
 	}
 }
 
-// With the Services of the namespace not known, a dotted name in a value
-// that does not split cleanly is refused (fail closed).
-func TestNamespaceLocalAnywhereFailsClosedWithoutServices(t *testing.T) {
+// With the Services of the namespace not known, a dotted name in a host's
+// place is refused (fail closed), whatever wraps it.
+func TestNamespaceLeakFailsClosedWithoutServices(t *testing.T) {
 	own := podIdentity{Namespace: "b"}
 	place := podIdentity{Namespace: "a"}
-	if h := namespaceLocalAnywhere("--endpoints=api.example.com:443", own, place); h == "" {
+	if h := namespaceLeak("--endpoints=api.example.com:443", leakValue, own, place); h == "" {
 		t.Errorf("a dotted name in an unclean value passed with the Services not known")
 	}
 	place.ServicesListed = true
-	if h := namespaceLocalAnywhere("--endpoints=api.example.com:443", own, place); h != "" {
+	if h := namespaceLeak("--endpoints=api.example.com:443", leakValue, own, place); h != "" {
 		t.Errorf("refused %q with the Services known and none of them named", h)
 	}
 	place.Subdomain = "grp" // a pod of the subdomain, its Service listed or not
-	if h := namespaceLocalAnywhere("--peer=w-1.grp:1", own, place); h != "w-1.grp" {
+	if h := namespaceLeak("--peer=w-1.grp:1", leakValue, own, place); h != "w-1.grp" {
 		t.Errorf("a name of the subdomain in an unclean value gave %q, want w-1.grp", h)
 	}
 }
 
-// Bracketed text is a host unless it is an address; an index or an
-// empty pair is not a name.
+// Bracketed text is looked through: a name in it is a host unless it is
+// an address; an index, an empty pair or a log level is not a name.
 func TestBracketedNonAddress(t *testing.T) {
 	for in, want := range map[string]string{
 		"[etcd-0.etcd]:2379":         "etcd-0.etcd",
@@ -123,8 +123,8 @@ func TestBracketedNonAddress(t *testing.T) {
 		"[web-0]:x":                  "",
 		"[INFO]: ready":              "",
 	} {
-		if got := firstBracketed(in); got != want {
-			t.Errorf("firstBracketed(%q) = %q, want %q", in, got, want)
+		if got := namespaceLeak(in, leakValue, podIdentity{Namespace: "b"}, leakPlaceA); got != want {
+			t.Errorf("namespaceLeak(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

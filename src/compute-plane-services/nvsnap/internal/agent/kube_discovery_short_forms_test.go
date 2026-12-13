@@ -8,7 +8,6 @@ package agent
 
 import (
 	"context"
-	"slices"
 	"testing"
 
 	"github.com/sirupsen/logrus"
@@ -131,7 +130,7 @@ func TestCrossNamespaceGRPCTargetsOfANamespaceLocalNameAreRefused(t *testing.T) 
 	}
 }
 
-// rev4187r P3-1. Short-form keys of namespace a in shapes namespaceShortHost skips.
+// Short-form keys of namespace a in every shape are refused.
 func TestCrossNamespaceShortFormKeysInOtherShapesAreRefused(t *testing.T) {
 	for _, k := range []string{"dns:///etcd.a:2379", "etcd.a:2379|etcd-1.a:2379", "etcd.a:2379:rw"} {
 		t.Run(k, func(t *testing.T) {
@@ -142,55 +141,43 @@ func TestCrossNamespaceShortFormKeysInOtherShapesAreRefused(t *testing.T) {
 	}
 }
 
-// Every target shape of passes 20 to 23, read by the one host-extraction
-// rule (partTargets): the hosts each part names.
-func TestPartTargets(t *testing.T) {
-	for _, tc := range []struct {
-		in    string
-		hosts []string
-	}{
-		{"etcd-0.etcd:2379", []string{"etcd-0.etcd"}},
-		{"etcd.a:2379/v3", []string{"etcd.a"}},
-		{"etcd.a:client", []string{"etcd.a"}},
-		{"etcd.a:2379:rw", []string{"etcd.a"}},
-		{"ETCD.A.:2379", []string{"ETCD.A."}},
-		{"http://etcd.a:2379", []string{"etcd.a"}},
-		{"http://etcd.a/v3", []string{"etcd.a"}},
-		{"grpc://etcd.a", []string{"etcd.a"}},
-		{"nats://user:pw@nats.a:4222", []string{"nats.a"}},
-		{"https://u:p@etcd-0.etcd:2379/v3?x=1", []string{"etcd-0.etcd"}},
-		{"dns:///etcd-0.etcd:2379", []string{"etcd-0.etcd"}},
-		{"dns:///etcd:2379", []string{"etcd"}},
-		{"dns://8.8.8.8/etcd.a:2379", []string{"8.8.8.8", "etcd.a"}},
-		{"dns:etcd:2379", []string{"etcd"}},
-		{"xds:///svc.a", []string{"svc.a"}},
-		{"passthrough:///etcd:2379", []string{"etcd"}},
-		{"file:///models/x", nil},
-		{"unix:///tmp/sock", nil},
-		{"unix:/tmp/worker.etcd", nil},
-		{"unix-abstract:worker.etcd", nil},
-		{"dns:///et%63d:2379", []string{"etcd"}},
-		{"dns:///et%2563d:2379", []string{"etcd"}},
-		{"[etcd-0.etcd]:2379", []string{"etcd-0.etcd"}},
-		{"[fd00::1]:2379", []string{"fd00::1"}},
-		{"fd00::1", []string{"fd00::1"}},
-		{"10.0.0.1:80", []string{"10.0.0.1"}},
-		{"model.safetensors", []string{"model.safetensors"}},
+// Every target shape of passes 20 to 23, judged in a peer field by the
+// one rule (namespaceLeak): the name refused, "" when it passes.
+func TestNamespaceLeakTargetShapes(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"etcd-0.etcd:2379", "etcd-0.etcd"},
+		{"etcd.a:2379/v3", "etcd.a"},
+		{"etcd.a:client", "etcd.a"},
+		{"etcd.a:2379:rw", "etcd.a"},
+		{"ETCD.A.:2379", "etcd.a"},
+		{"http://etcd.a:2379", "etcd.a"},
+		{"http://etcd.a/v3", "etcd.a"},
+		{"grpc://etcd.a", "etcd.a"},
+		{"nats://user:pw@nats.a:4222", "nats.a"},
+		{"https://u:p@etcd-0.etcd:2379/v3?x=1", "etcd-0.etcd"},
+		{"dns:///etcd-0.etcd:2379", "etcd-0.etcd"},
+		{"dns:///etcd:2379", "etcd"},
+		{"dns://8.8.8.8/etcd.a:2379", "etcd.a"},
+		{"dns:etcd:2379", "dns"}, // a peer field's name:anything is a host
+		{"xds:///svc.a", "svc.a"},
+		{"passthrough:///etcd:2379", "etcd"},
+		{"file:///models/x", ""},
+		{"unix:///tmp/sock", ""},
+		{"unix:/tmp/worker.etcd", ""},
+		{"unix-abstract:worker.etcd", "worker.etcd"}, // after ':' as dns:'s target is: fail safe
+		{"dns:///et%63d:2379", "etcd"},
+		{"dns:///et%2563d:2379", "etcd"},
+		{"[etcd-0.etcd]:2379", "etcd-0.etcd"},
+		{"[fd00::1]:2379", ""},
+		{"fd00::1", ""},
+		{"10.0.0.1:80", ""},
+		{"model.safetensors", ""},
+		{"etcd.a:2379,etcd-1.a:2379;etcd-2.a:2379|etcd-3.a:2379 etcd-4.a:2379", "etcd.a"},
+		{"10.0.0.1:2379 etcd-4.a:2379", "etcd-4.a"},
 	} {
-		var got []string
-		for _, h := range partTargets(tc.in) {
-			got = append(got, h.host)
+		if got := namespaceLeak(tc.in, leakPeer, podIdentity{Namespace: "b"}, leakPlaceA); got != tc.want {
+			t.Errorf("namespaceLeak(%q) = %q, want %q", tc.in, got, tc.want)
 		}
-		if !slices.Equal(got, tc.hosts) {
-			t.Errorf("partTargets(%q) hosts = %q, want %q", tc.in, got, tc.hosts)
-		}
-	}
-	var lists []string
-	for _, h := range targetsOf("etcd.a:2379,etcd-1.a:2379;etcd-2.a:2379|etcd-3.a:2379 etcd-4.a:2379") {
-		lists = append(lists, h.host)
-	}
-	if want := []string{"etcd.a", "etcd-1.a", "etcd-2.a", "etcd-3.a", "etcd-4.a"}; !slices.Equal(lists, want) {
-		t.Errorf("targetsOf(list) = %q, want %q", lists, want)
 	}
 }
 

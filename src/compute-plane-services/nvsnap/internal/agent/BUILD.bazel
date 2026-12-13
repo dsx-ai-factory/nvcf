@@ -313,6 +313,7 @@ go_test(
         "kube_discovery_short_forms_test.go",
         "kube_discovery_structural_test.go",
         "kube_discovery_test.go",
+        "kube_discovery_tokenizer_test.go",
         "l2_fetch_test.go",
         "l2_integration_test.go",
         "l2_integration_unqualified_test.go",
