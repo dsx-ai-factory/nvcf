@@ -491,24 +491,31 @@ func TestMarkRestoredConfirmed_APodDeletedDuringTheMarkIsNotMarked(t *testing.T)
 }
 
 // slowRecordWrites makes every write of group record k1 land, then answer
-// after delay while on() holds; it returns the times the writes landed.
-func slowRecordWrites(t *testing.T, f *publishFixture, delay time.Duration, on func() bool) *[]time.Time {
+// after delay; it returns a snapshot of the times the writes landed.
+func slowRecordWrites(t *testing.T, f *publishFixture, delay time.Duration) func() []time.Time {
 	t.Helper()
+	var mu sync.Mutex
 	var landed []time.Time
 	cms := corev1.SchemeGroupVersion.WithResource("configmaps")
 	f.kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
 		u := act.(k8stesting.UpdateAction)
-		if !on() || u.GetObject().(metav1.Object).GetName() != criuGroupConfigMapName("k1") {
+		if u.GetObject().(metav1.Object).GetName() != criuGroupConfigMapName("k1") {
 			return false, nil, nil
 		}
 		if err := f.kc.Tracker().Update(cms, u.GetObject(), u.GetNamespace()); err != nil {
 			return true, nil, err
 		}
+		mu.Lock()
 		landed = append(landed, time.Now())
+		mu.Unlock()
 		time.Sleep(delay)
 		return true, u.GetObject(), nil
 	})
-	return &landed
+	return func() []time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(landed)
+	}
 }
 
 // A renewal, and the first lease write, are timed from before the write
@@ -517,29 +524,29 @@ func slowRecordWrites(t *testing.T, f *publishFixture, delay time.Duration, on f
 func TestRestoreClaim_ALeaseWriteIsTimedFromBeforeItIsSent(t *testing.T) {
 	shortLease(t, 5*time.Millisecond, time.Hour)
 	f := newPublishFixture(t, nil, nil)
-	landed := slowRecordWrites(t, f, 40*time.Millisecond, func() bool { return true })
+	landed := slowRecordWrites(t, f, 40*time.Millisecond)
 	ok, token, err := f.c.beginAttemptToken(context.Background(), "k1", f.leader)
-	if err != nil || !ok || len(*landed) != 1 {
-		t.Fatalf("beginAttemptToken = %v, %v; writes %d", ok, err, len(*landed))
+	if err != nil || !ok || len(landed()) != 1 {
+		t.Fatalf("beginAttemptToken = %v, %v; writes %d", ok, err, len(landed()))
 	}
 	at := func() time.Time {
 		o, _ := f.c.leaseRenewed.Load(f.leader.UID)
 		return o.(leaseRenewal).at
 	}
-	if at().After((*landed)[0]) {
-		t.Errorf("first lease timed %v after it landed", at().Sub((*landed)[0]))
+	if first := landed()[0]; at().After(first) {
+		t.Errorf("first lease timed %v after it landed", at().Sub(first))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); f.c.renewLease(ctx, "k1", f.leader, token, logrus.NewEntry(logrus.New())) }()
 	deadline := time.Now().Add(5 * time.Second)
-	for len(*landed) < 3 && time.Now().Before(deadline) {
+	for len(landed()) < 3 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	cancel()
 	<-done
-	if n := len(*landed); n < 2 || at().After((*landed)[n-1]) {
-		t.Errorf("renewal timed after the write landed (writes %d)", n)
+	if w := landed(); len(w) < 2 || at().After(w[len(w)-1]) {
+		t.Errorf("renewal timed after the write landed (writes %d)", len(w))
 	}
 }
 
@@ -570,35 +577,65 @@ func TestRestoreClaim_ALapsedLeaseIsNeverRenewedAgain(t *testing.T) {
 }
 
 // The attempt's end waits for a renewal in flight: no lease is written
-// after the attempt drops it, and no renewal is recorded after it.
+// after the attempt drops it, and no renewal is recorded after it. The
+// renewal is held at its write until after the restore returned.
 func TestRestoreClaim_NoRenewalLandsAfterTheAttemptEnds(t *testing.T) {
 	shortLease(t, 2*time.Millisecond, time.Hour)
 	f := newPublishFixture(t, nil, nil)
-	var slow atomicBool
+	var hold atomicBool
+	entered, release, landed := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
 	cms := corev1.SchemeGroupVersion.WithResource("configmaps")
 	f.kc.PrependReactor("update", "configmaps", func(act k8stesting.Action) (bool, runtime.Object, error) {
 		u := act.(k8stesting.UpdateAction)
-		if slow.get() && u.GetObject().(metav1.Object).GetName() == criuGroupConfigMapName("k1") {
-			if d := u.GetObject().(*corev1.ConfigMap).Data; slices.ContainsFunc(mapKeys(d), func(k string) bool { return strings.HasPrefix(k, claimLeasePrefix) }) {
-				time.Sleep(30 * time.Millisecond) // then it lands
-				if err := f.kc.Tracker().Update(cms, u.GetObject(), u.GetNamespace()); err != nil {
-					return true, nil, err
-				}
-				return true, u.GetObject(), nil
-			}
+		if !hold.get() || u.GetObject().(metav1.Object).GetName() != criuGroupConfigMapName("k1") ||
+			!slices.ContainsFunc(mapKeys(u.GetObject().(*corev1.ConfigMap).Data), func(k string) bool { return strings.HasPrefix(k, claimLeasePrefix) }) {
+			return false, nil, nil
 		}
-		return false, nil, nil
+		first := false
+		once.Do(func() { first = true })
+		if !first {
+			return false, nil, nil
+		}
+		close(entered)
+		<-release
+		err := f.kc.Tracker().Update(cms, u.GetObject(), u.GetNamespace())
+		close(landed)
+		if err != nil {
+			return true, nil, err
+		}
+		return true, u.GetObject(), nil
 	})
 	var token string
+	ran := false
 	restoreInstance = func(*Agent, context.Context, GroupRestoreRequest, *logrus.Entry) (*GroupRestoreResult, error) {
+		ran = true
 		token = attemptToken(groupData(t, f.kc)[groupAttemptKey(f.leader)])
-		slow.set(true)
-		time.Sleep(10 * time.Millisecond) // a renewal is in flight
+		hold.set(true)
+		select {
+		case <-entered: // a renewal is at its write
+		case <-time.After(5 * time.Second):
+			t.Error("no renewal reached its write")
+			close(release)
+		}
 		return &GroupRestoreResult{}, nil
 	}
+	go func() {
+		<-entered
+		// After the restore returned: its end either waits for this
+		// write (joined) or has already dropped the lease.
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+	}()
 	f.run(t)
-	slow.set(false)
-	time.Sleep(60 * time.Millisecond) // anything still in flight lands
+	if !ran {
+		t.Fatal("the restore never ran: the case proves nothing")
+	}
+	select {
+	case <-landed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the held renewal never landed")
+	}
 	if v, ok := groupData(t, f.kc)[leaseKey(token)]; ok {
 		t.Errorf("lease %q written after the attempt ended", v)
 	}
