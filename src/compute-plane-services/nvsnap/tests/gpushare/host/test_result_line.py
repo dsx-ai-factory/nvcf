@@ -67,6 +67,17 @@ static int state = RUNNING;
 __attribute__((constructor)) static void init(void) { const char *s = getenv("STUB_STATE"); if (s) state = atoi(s); }
 static int fails(const char *step) { const char *f = getenv("STUB_FAIL"); return f && strstr(f, step); }
 #include <unistd.h>
+#include <stdio.h>
+/* STUB_LOG: every call that names a pid appends "<verb> <pid> <armed>",
+ * armed 1 while $PF_ARM exists (the PROCFAKE switch). */
+static void logc(const char *verb, int pid)
+{
+    const char *l = getenv("STUB_LOG"), *arm = getenv("PF_ARM");
+    FILE *f = l ? fopen(l, "a") : NULL;
+    if (!f) return;
+    fprintf(f, "%s %d %d\n", verb, pid, arm && access(arm, F_OK) == 0);
+    fclose(f);
+}
 /* STUB_FAIL "holderdies": the suspend holder (the only caller of cuInit
  * in a suspend) dies before it reports. */
 CUresult cuInit(unsigned f) { (void)f; if (fails("holderdies")) _exit(9); return 0; }
@@ -84,17 +95,17 @@ static void lock_wait(void)
 }
 CUresult cuCheckpointProcessLock(int pid, void *a)
 {
-    (void)pid; (void)a; lock_wait();
+    (void)a; logc("lock", pid); lock_wait();
     if (fails("lockdead")) { state = FAILED; return 1; }
     state = LOCKED; return fails("lock") ? 1 : 0;
 }
 CUresult cuCheckpointProcessCheckpoint(int pid, void *a)
-{ (void)pid; (void)a; if (fails("checkpoint")) return 1; state = CHECKPOINTED; return 0; }
+{ (void)a; logc("checkpoint", pid); if (fails("checkpoint")) return 1; state = CHECKPOINTED; return 0; }
 CUresult cuCheckpointProcessRestore(int pid, void *a)
-{ (void)pid; (void)a; if (fails("restore")) return 1; state = LOCKED; return 0; }
+{ (void)a; logc("restore", pid); if (fails("restore")) return 1; state = LOCKED; return 0; }
 CUresult cuCheckpointProcessUnlock(int pid, void *a)
-{ (void)pid; (void)a; if (fails("unlock")) return 1; state = RUNNING; return 0; }
-CUresult cuCheckpointProcessGetState(int pid, int *s) { (void)pid; if (fails("getstate")) return 1; *s = state; return 0; }
+{ (void)a; logc("unlock", pid); if (fails("unlock")) return 1; state = RUNNING; return 0; }
+CUresult cuCheckpointProcessGetState(int pid, int *s) { logc("getstate", pid); if (fails("getstate")) return 1; *s = state; return 0; }
 /* STUB_TID_SELF: the restore thread is the main thread, so a SIGSTOPped
  * process reads as stopped. */
 CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { *tid = getenv("STUB_TID_SELF") ? pid : 0; return 0; }
@@ -170,8 +181,9 @@ int main(int argc, char **argv)
 # /proc/<$PF_GONE>/stat ("self": the reader's own) cannot be opened, as for
 # a process that is gone, and every thread of $PF_RUNNING
 # (/proc/<pid>/task/<tid>/stat) reads as running (state R), as a thread
-# that does not stop, and /proc/<$PF_SHIFT>/stat reads with a start time
-# one tick later, as another process given the same pid number.
+# that does not stop (every thread of $PF_STOPPED reads as stopped, state
+# T), and /proc/<$PF_SHIFT>/stat reads with a start time one tick later, as
+# another process given the same pid number.
 PROCFAKE = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -185,6 +197,8 @@ FILE *fopen(const char *path, const char *mode)
     static FILE *(*real)(const char *, const char *);
     if (!real) real = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen");
     const char *arm = getenv("PF_ARM"), *gone = getenv("PF_GONE"), *run = getenv("PF_RUNNING");
+    char st = 'R';
+    if (!run && (run = getenv("PF_STOPPED"))) st = 'T';
     if (!arm || access(arm, F_OK) != 0) return real(path, mode);
     char want[64];
     if (gone) {
@@ -214,7 +228,7 @@ FILE *fopen(const char *path, const char *mode)
         if (!buf || !fgets(buf, 1024, f)) { if (f) fclose(f); free(buf); errno = ENOENT; return NULL; }
         fclose(f);
         char *p = strrchr(buf, ')');
-        if (p && p[1] == ' ' && p[2]) p[2] = 'R';
+        if (p && p[1] == ' ' && p[2]) p[2] = st;
         return fmemopen(buf, strlen(buf), "r");
     }
     return real(path, mode);
@@ -281,12 +295,15 @@ static void test_hook_at(const char *at, int pid)
 }
 
 /* Rendezvous, independent of $HOOK_AT: at $HOOK_TOUCH_AT create
- * $HOOK_TOUCH_FILE; at $HOOK_WAIT_AT wait (at most 10 s) until
- * $HOOK_WAIT_FILE exists. */
+ * $HOOK_TOUCH_FILE (only for pid $HOOK_TOUCH_PID, if set, and only at its
+ * $HOOK_TOUCH_NTH time there, if set); at $HOOK_WAIT_AT wait (at most
+ * 10 s) until $HOOK_WAIT_FILE exists. */
 static void test_hook(const char *at, int pid)
 {
     const char *ta = getenv("HOOK_TOUCH_AT"), *tf = getenv("HOOK_TOUCH_FILE");
-    if (ta && tf && !strcmp(ta, at)) {
+    const char *tp = getenv("HOOK_TOUCH_PID"), *tn = getenv("HOOK_TOUCH_NTH");
+    static int seen;  /* counted for $HOOK_TOUCH_PID only: one pid's calls do not overlap */
+    if (ta && tf && !strcmp(ta, at) && (!tp || atoi(tp) == pid) && (!tn || ++seen == atoi(tn))) {
         FILE *o = fopen(tf, "w");
         if (o) fclose(o);
     }
@@ -1401,9 +1418,10 @@ class ResultLine(unittest.TestCase):
         tool, d = self.own_state_dir_tool(hook=True)
         base = os.path.join(d, "..")
         arm, at, go = (os.path.join(base, n) for n in ("arm", "at", "go"))
+        cuda = os.path.join(base, "cuda.log")
         env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", LD_PRELOAD=self.procfake(),
                    PF_ARM=arm, PF_SHIFT=str(other), HOOK_TOUCH_AT="marker", HOOK_TOUCH_FILE=at,
-                   HOOK_WAIT_AT="marker", HOOK_WAIT_FILE=go)
+                   HOOK_WAIT_AT="marker", HOOK_WAIT_FILE=go, STUB_LOG=cuda)
         with tempfile.TemporaryFile("w+") as o, tempfile.TemporaryFile("w+") as e:
             sp = subprocess.Popen([tool, "suspend", str(self.pid), str(other)], env=env, stdout=o, stderr=e,
                                   text=True)
@@ -1425,6 +1443,14 @@ class ResultLine(unittest.TestCase):
             e.seek(0)
             p = subprocess.CompletedProcess(sp.args, sp.returncode, o.read(), e.read())
         out = p.stdout + p.stderr
+        # CodeRabbit (#4189, Q11): the CUDA rollback too. The verified rank
+        # is restored and unlocked; no CUDA call (state query, restore,
+        # unlock) names the lost rank once its pid names another process.
+        calls = self.cuda_calls(cuda)
+        after = [(v, pid) for v, pid, armed in calls if armed]
+        self.assertIn(("restore", self.pid), after, calls)
+        self.assertIn(("unlock", self.pid), after, calls)
+        self.assertEqual([c for c in after if c[1] == other], [], "a CUDA call named the lost rank")
         self.result(p, "suspend", "failed", "unknown", "state")
         self.assertIn("pid=%d: its start time cannot be verified" % other, out)
         with open(self.log + ".2") as f:
@@ -1439,6 +1465,78 @@ class ResultLine(unittest.TestCase):
                 break
             time.sleep(0.01)
         self.assertTrue(self.lock_free(d, self.pid) and self.lock_free(d, other))
+
+    def cuda_calls(self, path):
+        """The stub's STUB_LOG: (verb, pid, armed) per call."""
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [(v, int(p), a == "1") for v, p, a in (l.split() for l in f if l.strip())]
+
+    def lost_rank_run(self, at, nth=None):
+        """A suspend of self.pid and another rank whose pid names another
+        process (PF_SHIFT) from its nth (default first) pass through the
+        hook point at on: (result, the other rank, the CUDA calls)."""
+        other = self.good_rank()  # first: its cleanup runs after kill_holders
+        tool, d = self.own_state_dir_tool(hook=True)
+        base = os.path.join(d, "..")
+        arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+        extra = dict(HOOK_TOUCH_NTH=str(nth)) if nth else {}
+        p = self.env_run(tool, "suspend", str(self.pid), str(other), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(other), HOOK_TOUCH_AT=at, HOOK_TOUCH_PID=str(other), HOOK_TOUCH_FILE=arm,
+                         STUB_LOG=cuda, **extra)
+        if p.returncode == 0:
+            self.run_tool(tool, "resume", str(self.pid), str(other))
+        self.assertTrue(os.path.exists(arm), "the hook never armed:\n" + p.stdout + p.stderr)
+        return p, other, self.cuda_calls(cuda)
+
+    def test_rank_lost_during_its_stop_check_is_never_queried(self):
+        # CodeRabbit (#4189, Q7): get_state checked the rank, then
+        # is_stopped checked it again; a rank lost at that second check
+        # read as "not stopped", and get_state asked the driver for the
+        # state of the process that now has its pid. A rank lost there is
+        # a failed query: no CUDA call names it again, and the suspend
+        # fails, never "resumed". Its second state query is the lock's
+        # (the first is the preflight's, before its identity is recorded).
+        p, other, calls = self.lost_rank_run("state", nth=2)
+        out = p.stdout + p.stderr
+        self.assertIn("pid=%d: its start time cannot be verified" % other, out)
+        self.assertEqual([c for c in calls if c[1] == other and c[2]], [], "a CUDA call named the lost rank")
+        self.result(p, "suspend", "failed", "unknown")
+
+    def test_command_never_reaches_a_rank_lost_after_its_peer_check(self):
+        # CodeRabbit (#4189, Q8): ctl_rep_ms checked the rank's identity
+        # before connect() and compared only the peer's pid number after
+        # it; a process given that number in between got the command
+        # ("hold", "release"). The identity is checked again after the
+        # peer check, before send(): the lost rank is asked nothing.
+        p, other, _ = self.lost_rank_run("peer")
+        out = p.stdout + p.stderr
+        self.assertIn("pid=%d: its start time cannot be verified" % other, out)
+        with open(self.log + ".2") as f:  # a connection that sends nothing logs an empty command
+            cmds = [l.rstrip("\n").split(" ", 1)[1] for l in f]
+        self.assertEqual([c for c in cmds if c.strip()], [], "the lost rank was sent a command")
+        self.result(p, "suspend", "failed", "unknown")
+
+    def test_stop_never_reports_a_lost_rank_stopped(self):
+        # CodeRabbit (#4189, Q10): the holder did not SIGSTOP a rank whose
+        # identity it could not verify, then waited on the pid number
+        # alone: a process with that number that was stopped made the stop
+        # "ok" for a rank never stopped. A rank lost before or during the
+        # wait is a failed stop.
+        tool, d = self.own_state_dir_tool()
+        arm = os.path.join(d, "..", "arm")
+        s = self.env_run(tool, "suspend", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(self.pid), PF_STOPPED=str(self.pid))
+        self.result(s, "suspend", "ok", "suspended", "none")
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        open(arm, "w").close()  # another process, stopped, has the rank's pid now
+        try:
+            p = self.run_tool(tool, "stop", str(self.pid))
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.result(p, "stop", "failed", "unknown", "holder")
+        self.assertFalse(self.marker(d))
 
     def test_preflight_start_time_changed_during_the_state_read_is_refused(self):
         # CodeRabbit (#4189, P3): the holder read the pid's CUDA state,
