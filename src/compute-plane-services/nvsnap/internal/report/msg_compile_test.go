@@ -57,7 +57,7 @@ func TestMsg_RefusesAnythingButAConstant(t *testing.T) {
 		{"error text", `return report.Msg(errors.New("x").Error())`, "cannot use"},
 		{"string typed constant", `const s string = "x"
 	return report.Msg(s)`, "cannot use s"},
-		{"struct literal", `return report.Safe{s: "x"}`, "unknown field s"},
+		{"struct literal", `return report.Safe{s: "x"}`, "unexported field s"},
 		{"conversion", `return report.Safe(struct{ s string }{"x"})`, "cannot convert"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
