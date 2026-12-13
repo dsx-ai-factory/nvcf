@@ -7,6 +7,7 @@ package redact
 
 import (
 	"math/rand"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"testing"
@@ -148,13 +149,59 @@ func TestStringCost(t *testing.T) {
 			budget = 2.0
 		}
 		n := max(1, 200<<10/len(c.in))
-		ours, ref := perCall(String, c.in, n), perCall(b608String, c.in, n)
+		ours, ref := perCallPair(String, b608String, c.in, n)
 		ratio := float64(ours) / float64(ref)
 		t.Logf("%s: String %v, b608d2518 %v (%.2fx)", c.name, ours, ref, ratio)
 		if ratio > budget {
 			t.Errorf("%s: String takes %v, %.1f times b608d2518's %v; budget %.1f", c.name, ours, ratio, ref, budget)
 		}
 	}
+}
+
+// costRounds is how many timed rounds perCallPair and bestPair take the
+// best of. A test that shares its host with others (bazel runs targets
+// side by side) loses whole rounds to them; the best of several,
+// interleaved so that both sides of a ratio see the same load, is what the
+// code costs.
+const costRounds = 9
+
+// perCallPair is perCall of f and of g on s, their rounds interleaved: the
+// best time a call of each takes.
+func perCallPair(f, g func(string) string, s string, n int) (time.Duration, time.Duration) {
+	bf, bg := time.Duration(1<<62), time.Duration(1<<62)
+	for run := 0; run < costRounds; run++ {
+		for i, fn := range []func(string) string{f, g} {
+			runtime.GC()
+			start := time.Now()
+			for k := 0; k < n; k++ {
+				fn(s)
+			}
+			d := time.Since(start) / time.Duration(n)
+			if i == 0 {
+				bf = min(bf, d)
+			} else {
+				bg = min(bg, d)
+			}
+		}
+	}
+	return bf, bg
+}
+
+// bestPair is the best time f takes on a and on b, their rounds
+// interleaved.
+func bestPair(f func(string) string, a, b string) (time.Duration, time.Duration) {
+	ba, bb := time.Duration(1<<62), time.Duration(1<<62)
+	for run := 0; run < costRounds; run++ {
+		runtime.GC()
+		start := time.Now()
+		f(a)
+		ba = min(ba, time.Since(start))
+		runtime.GC()
+		start = time.Now()
+		f(b)
+		bb = min(bb, time.Since(start))
+	}
+	return ba, bb
 }
 
 // TestStringIsNotCapped holds that String redacts a long text whole and
@@ -191,9 +238,9 @@ func TestStringIsNotCapped(t *testing.T) {
 
 // TestExtraIsLinear holds extra's time linear in its text's length on
 // runs of what its rules read: 8 times the text takes at most 24 times as
-// long (best of 3; a quadratic rule takes 64 times). Keys glued key to
-// key (password=password=…) took 44 times before values stepped over
-// them at once.
+// long (best of costRounds, interleaved; a quadratic rule takes 64
+// times). Keys glued key to key (password=password=…) took 44 times
+// before values stepped over them at once.
 func TestExtraIsLinear(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing")
@@ -202,17 +249,8 @@ func TestExtraIsLinear(t *testing.T) {
 		`password=a\n`, `"password": "`, "'", `\"`, "password: \"a\n", "secret: |\n  ", "{", "[", "password: {", "credentials = [",
 		"-----BEGIN PRIVATE KEY-----\n", "DB_PASSWORD_ENC=", "GITHUB_TOKEN ", "Bearer ", "Basic\n", "//u:p@", "https://h/p?sig=", `\\`, `\t`,
 		"password:\n  ", "api_key: 'a", "docker login -p ", `--token\n`, "abcpassword:", "x password=a token=b ", "pass:\n\"credentials\": "}
-	best := func(in string) time.Duration {
-		d := time.Duration(1 << 62)
-		for k := 0; k < 3; k++ {
-			start := time.Now()
-			extra(in)
-			d = min(d, time.Since(start))
-		}
-		return d
-	}
 	for _, u := range units {
-		small, large := best(strings.Repeat(u, 16<<10/len(u))), best(strings.Repeat(u, 128<<10/len(u)))
+		small, large := bestPair(extra, strings.Repeat(u, 16<<10/len(u)), strings.Repeat(u, 128<<10/len(u)))
 		if large > 24*small && large > 20*time.Millisecond {
 			t.Errorf("extra on %q: %v at 16 KiB, %v at 128 KiB (%.1fx)", u, small, large, float64(large)/float64(small))
 		}

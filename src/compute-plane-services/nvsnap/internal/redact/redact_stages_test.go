@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // The fourth review's cases (#3975): a secret after a URL-encoded
@@ -232,21 +231,6 @@ func BenchmarkString(b *testing.B) {
 			}
 		})
 	}
-}
-
-// perCall is the least time of 5 runs of n calls of f on s, per call.
-func perCall(f func(string) string, s string, n int) time.Duration {
-	best := time.Duration(1 << 62)
-	for run := 0; run < 5; run++ {
-		start := time.Now()
-		for i := 0; i < n; i++ {
-			f(s)
-		}
-		if d := time.Since(start) / time.Duration(n); d < best {
-			best = d
-		}
-	}
-	return best
 }
 
 func TestExtraHint(t *testing.T) {

@@ -54,6 +54,9 @@ go_test(
     embed = [":redact"],  # keep
     gotags = ["redact_cost"],  # keep
     shard_count = 4,  # keep
+    # Its tests time String against b608d2518 and against itself: run
+    # alone, not beside other tests that load the host.
+    tags = ["exclusive"],  # keep
     deps = [
         # keep
         "@com_github_sirupsen_logrus//:logrus",
