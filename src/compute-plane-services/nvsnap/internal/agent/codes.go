@@ -94,6 +94,9 @@ var (
 	eventTeardownDeadline = report.NewCode("NvsnapTeardownDeadline")
 	eventNotAdmitted      = report.NewCode("NvsnapNotAdmitted")
 	eventDataFSBlocked    = report.NewCode("NvsnapDataOnImageFS")
+	// eventPrivateDirUnsafe: blocked because a private directory (the
+	// tool log, the rails jobs dir) could not be made private and writable.
+	eventPrivateDirUnsafe = report.NewCode("NvsnapPrivateDirUnsafe")
 )
 
 // The rails tier's tool (nvstor-peer).

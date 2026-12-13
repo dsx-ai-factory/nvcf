@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,6 +115,32 @@ func TestRecoverWhileBlockedThawsHoldsAfterTheRootMoved(t *testing.T) {
 	for _, c := range held {
 		if frozenState(t, c) != "0" {
 			t.Errorf("%s still frozen after the agent restarted with a new data root", c)
+		}
+	}
+}
+
+// The blocked agent's event reason names its cause: a private directory
+// that could not be made private is not data on the image filesystem.
+func TestRecordDataFSBlockedEvent_ReasonMatchesResult(t *testing.T) {
+	t.Cleanup(toollog.Configure(t.TempDir(), "n0"))
+	for _, c := range []struct {
+		v    DataFSVerdict
+		want string
+	}{
+		{DataFSVerdict{Result: DataFSOnImage, Reason: "on the image fs"}, "NvsnapDataOnImageFS"},
+		{PrivateDirsVerdict(errors.New("not 0700")), "NvsnapPrivateDirUnsafe"},
+	} {
+		v, want := c.v, c.want
+		kc := fake.NewSimpleClientset()
+		if err := RecordDataFSBlockedEvent(context.Background(), kc, "node-a", v); err != nil {
+			t.Fatal(err)
+		}
+		evs, err := kc.CoreV1().Events(metav1.NamespaceDefault).List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(evs.Items) != 1 {
+			t.Fatalf("%s: %v %v", v.Result, evs, err)
+		}
+		if got := evs.Items[0].Reason; got != want {
+			t.Errorf("%s: event reason %s, want %s", v.Result, got, want)
 		}
 	}
 }
