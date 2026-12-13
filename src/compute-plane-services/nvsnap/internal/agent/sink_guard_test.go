@@ -19,8 +19,9 @@ package agent
 //
 // I3: a tool's raw output reaches only the tool log and the catalogue.
 // Every external command's output is collected in a toollog.Capture, and
-// a Capture variable may only be written to, handed to toollog.Write or the
-// catalogue, or read for its stdout (which callers parse). The helpers
+// a Capture, a variable or a parameter, may only be written to, handed to
+// toollog.Write or the catalogue, or read for its stdout (which callers
+// parse); only the catalogue (captureCodes) reads its lines. The helpers
 // that quoted output into errors are gone, and so is any CombinedOutput or
 // Output outside the parse-only allowlist.
 
@@ -233,7 +234,7 @@ func sinkGuardViolations(fset *token.FileSet, files []*ast.File) []string {
 				continue
 			}
 			fn := fd.Name.Name
-			captures := captureVars(fd.Body)
+			captures := captureVars(fd)
 			parents := parentMap(fd.Body)
 			ast.Inspect(fd.Body, func(n ast.Node) bool {
 				switch x := n.(type) {
@@ -352,10 +353,23 @@ func safeString(e ast.Expr) bool {
 	return n == "msg" || n == "safe"
 }
 
-// captureVars are the variables of body assigned a toollog.NewCapture.
-func captureVars(body ast.Node) map[string]bool {
+// captureReaders read a Capture's lines: the catalogue only.
+var captureReaders = map[string]bool{"captureCodes": true}
+
+// captureVars are fd's variables assigned a toollog.NewCapture, and its
+// parameters of type *toollog.Capture (none in a captureReader).
+func captureVars(fd *ast.FuncDecl) map[string]bool {
 	out := map[string]bool{}
-	ast.Inspect(body, func(n ast.Node) bool {
+	if !captureReaders[fd.Name.Name] {
+		for _, fl := range fd.Type.Params.List {
+			if exprString(fl.Type) == "*toollog.Capture" {
+				for _, n := range fl.Names {
+					out[n.Name] = true
+				}
+			}
+		}
+	}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
 		if as, ok := n.(*ast.AssignStmt); ok {
 			for i, r := range as.Rhs {
 				if c, ok := r.(*ast.CallExpr); ok && exprString(c.Fun) == "toollog.NewCapture" && i < len(as.Lhs) {
@@ -440,6 +454,12 @@ func bypass(a *Agent, w http.ResponseWriter, d map[string]string, err error, spa
 	writeJSONStatus(w, 502, err)
 }
 
+func readsLines(c *toollog.Capture) string {
+	var out []byte
+	c.Lines(func(l []byte) { out = append(out, l...) })
+	return string(out)
+}
+
 func fine(w http.ResponseWriter, d map[string]string, fields logrus.Fields, c *exec.Cmd) {
 	w.WriteHeader(http.StatusOK)
 	fields["reason"] = "x"
@@ -450,6 +470,17 @@ func fine(w http.ResponseWriter, d map[string]string, fields logrus.Fields, c *e
 	_ = captureCodes(cap)
 	_ = tw.WriteHeader(hdr)
 	_ = corev1.Event{Message: report.Msg("x").String()}
+}
+
+func captureCodes(c *toollog.Capture) []report.Code {
+	c.Lines(func(l []byte) {})
+	return nil
+}
+
+func failedWith(c *toollog.Capture) {
+	_ = c.Len()
+	_ = captureCodes(c)
+	_ = toollog.Write(ref, c)
 }
 `
 	fset := token.NewFileSet()
@@ -464,12 +495,14 @@ func fine(w http.ResponseWriter, d map[string]string, fields logrus.Fields, c *e
 		"bypass sets a span's status or error itself", "bypass writes record field \"reason\"", "bypass writes record field groupLastRestoreFailureKey",
 		"reads a command's output with CombinedOutput", "hands report.Name an error's text", "hands report.Reason an error's text",
 		"sets an Event's message from err.Error", "uses toollog.Capture c", "bypass writes a JSON status reply itself",
+		"readsLines uses toollog.Capture c",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the guard missed %q; it reported:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "fine ") || strings.Contains(got, "fine writes") || strings.Contains(got, "fine uses") {
+	if strings.Contains(got, "fine ") || strings.Contains(got, "fine writes") || strings.Contains(got, "fine uses") ||
+		strings.Contains(got, "captureCodes uses") || strings.Contains(got, "failedWith uses") {
 		t.Errorf("the guard reported an allowed use:\n%s", got)
 	}
 	if strings.Contains(got, "bypass uses toollog.Capture c other") && strings.Count(got, "uses toollog.Capture c") < 2 {
