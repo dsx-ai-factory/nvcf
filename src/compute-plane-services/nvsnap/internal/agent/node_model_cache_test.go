@@ -96,9 +96,7 @@ type mcNode struct {
 // Every node shares kube; peers resolve through urls.
 func newMCNode(t *testing.T, kube *fake.Clientset, node string, urls map[string]string) *mcNode {
 	t.Helper()
-	// The cache root outlives the test a little: the cache's goroutines may
-	// still write in it as the test ends (cacheRootOutlivingTheTest).
-	cfg := NodeModelCacheConfig{Enabled: true, Root: cacheRootOutlivingTheTest(t), MaxPercent: 50, FetchTimeout: 10 * time.Second}
+	cfg := NodeModelCacheConfig{Enabled: true, Root: t.TempDir(), MaxPercent: 50, FetchTimeout: 10 * time.Second}
 	peer := func(_ context.Context, n string) (string, error) { return urls[n], nil }
 	c := newNodeModelCache(cfg, kube, node, mcNS, nil, 0, peer, logrus.New())
 	c.podsRoot = t.TempDir()
@@ -110,8 +108,29 @@ func newMCNode(t *testing.T, kube *fake.Clientset, node string, urls map[string]
 	r.HandleFunc("/v1/model-cache/{key}/{gen}/file", c.fileHandler).Methods("GET")
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
+	// Before the roots go (cleanups run last first): the cache's workers
+	// (fills, harvests) end, so none writes in a root being removed.
+	t.Cleanup(func() { waitModelCacheIdle(t, c) })
 	urls[node] = srv.URL
 	return &mcNode{c: c, kube: kube, srv: srv, router: r}
+}
+
+// waitModelCacheIdle waits until cache c runs no worker (every begin has
+// its end), within 10 s.
+func waitModelCacheIdle(t *testing.T, c *nodeModelCache) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		c.mu.Lock()
+		n := len(c.busy)
+		c.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("model cache workers still running on %d keys at the test's end", n)
+			return
+		}
+	}
 }
 
 // downloaded writes what the pod's init downloaded into its emptyDir.

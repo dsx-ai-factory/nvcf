@@ -616,17 +616,23 @@ func TestRestoreClaim_NoRenewalLandsAfterTheAttemptEnds(t *testing.T) {
 		case <-entered: // a renewal is at its write
 		case <-time.After(5 * time.Second):
 			t.Error("no renewal reached its write")
-			close(release)
 		}
 		return &GroupRestoreResult{}, nil
 	}
+	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
-		<-entered
+		defer close(stopped)
+		select {
+		case <-entered:
+		case <-stop: // the test ended without a renewal at its write
+			return
+		}
 		// After the restore returned: its end either waits for this
 		// write (joined) or has already dropped the lease.
 		time.Sleep(50 * time.Millisecond)
 		close(release)
 	}()
+	t.Cleanup(func() { close(stop); <-stopped })
 	f.run(t)
 	if !ran {
 		t.Fatal("the restore never ran: the case proves nothing")
