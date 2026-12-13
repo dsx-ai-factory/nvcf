@@ -386,6 +386,9 @@ func main() {
 	if err := config.Rails.Validate(); err != nil {
 		logrus.WithError(err).Fatal("invalid rails configuration")
 	}
+	if err := config.CheckToolLogDir(); err != nil {
+		logrus.WithError(err).Fatal("invalid tool log directory")
+	}
 	agent.KubeClientQPS = float32(*kubeQPS)
 	if raw := os.Getenv("NVSNAP_CRIU_CAPTURE_OPT_IN"); raw != "" {
 		if err := json.Unmarshal([]byte(raw), &config.CaptureOptIn); err != nil {

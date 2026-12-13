@@ -354,6 +354,45 @@ func (c Config) toolLogDir() string {
 	return DefaultToolLogDir
 }
 
+// servedDirs are the directories whose contents leave the node or reach a
+// pod: the checkpoints the node rails serve exports (checkpointHostDir)
+// and L2 copies, earlier checkpoint directories, the rootfs cache peers
+// fetch, the pods' overlays, cache directory and volumes, the shared
+// filesystem, the model volumes and node model cache peers read, and the
+// bundle and rails tools mounted into pods. The tool logs must be under
+// none of them (CheckToolLogDir). Every directory field of Config is
+// either here or in toollog_root_test.go's notServed, with its reason.
+func (c Config) servedDirs() []string {
+	modelRoot := c.ModelVolume.HostRoot
+	if modelRoot == "" {
+		modelRoot = defaultModelVolumeHostRoot
+	}
+	dirs := []string{c.CheckpointDir, c.CheckpointHostDir, c.RootfsCapture.CacheDir,
+		c.RootfsCapture.PodCacheDir, c.OverlayRoot, c.FSStorePath, modelRoot,
+		c.NodeModelCache.Root, c.NodeModelCache.PodsRoot, c.Webhook.HostBundleRoot, c.Rails.ToolsDir}
+	return append(dirs, c.PreviousCheckpointDirs...)
+}
+
+// CheckToolLogDir refuses a tool log directory that is relative, or that
+// contains or lies under a served directory (servedDirs): the logs hold
+// bytes the agent did not write, which stay on the node.
+func (c Config) CheckToolLogDir() error {
+	tl := filepath.Clean(c.toolLogDir())
+	if !filepath.IsAbs(tl) {
+		return fmt.Errorf("--tool-log-dir %q is not an absolute path", c.toolLogDir())
+	}
+	for _, d := range c.servedDirs() {
+		if d == "" {
+			continue
+		}
+		d = filepath.Clean(d)
+		if pathWithin(tl, d) || pathWithin(d, tl) {
+			return fmt.Errorf("--tool-log-dir %s and %s must not contain one another: %s is served or copied off the node, the tool logs never are", tl, d, d)
+		}
+	}
+	return nil
+}
+
 // criuDumpFailed is the failure err of a pid-namespace dump into dir, with
 // CRIU's dump.log there in the tool log.
 func criuDumpFailed(ctx context.Context, err error, dir string) error {

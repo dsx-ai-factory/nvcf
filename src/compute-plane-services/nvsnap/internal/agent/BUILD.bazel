@@ -371,6 +371,7 @@ go_test(
         "tenant_guard_test.go",
         "tenant_text_sinks_test.go",
         "tenant_text_test.go",
+        "toollog_root_test.go",
         "toollog_state_test.go",
         "v1_credentials_hostile_test.go",
         "v1_netrc_repro_test.go",
