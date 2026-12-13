@@ -224,6 +224,18 @@ there between the write and the record, and then the capturer marks nothing and 
 Every marker the agent writes is of a generation carried from the act that put it there (the write, or the install of
 a fetch checked against the record), and a directory that holds another is not marked.
 
+An error from a write of the rank record is not a "no": the API server may have committed a write whose reply was lost.
+Every write of the record (the claim, the record complete, the release of a claim, and the release of a capture judged
+unusable) goes through `writeCachedirRecord`, which settles such a write by reading the record back, with bounded
+retries and a backoff (six attempts, 0.5 s doubling to 8 s; unmeasured). A conflict, another rank's write to the
+shared record, is not an error: it is read and written again on its own budget (64, each after up to 20 ms). The write landed when the record holds what
+it wrote (a release: the rank no longer names this node), is written again when the rank is still this writer's, and
+was taken over otherwise. A capturer whose record write is still unknown after the bound keeps its capture unmarked
+and asks again every minute until the write settles: landed, it is marked; taken over, it is dropped. Meanwhile a pod
+on its node admitted with the generation has it marked through the held path (`publishHeldCachedir`), which marks only
+the generation the record names. A claim whose write stays unknown captures nothing; a claim that did land goes stale
+(30 min) and is claimed again.
+
 Restore, for a rank whose capture is complete:
 
 - the webhook mounts `<checkpoint dir>/cachedir-<key>-<n>` read-only, plus a per-capture ready directory, and adds an
@@ -364,7 +376,10 @@ Done (unit tested): 2.1, 2.3, 2.5. Done (unit tested, not yet on a cluster): 2.2
   (`internal/agent/s3_repro_test.go`). The seed's gate is the generation of admission: a superseded marker during a
   recapture, a takeover between the capture's write and its record, a fetch installed between them, and an API
   timeout at admission each end with the pod cold or seeded from its admitted generation only, checked on disk and
-  through the real helper (`internal/agent/s3_gate_test.go`). A marker of another generation that stays ends the
+  through the real helper (`internal/agent/s3_gate_test.go`). A record write committed with its reply lost, one
+  failed and not committed, one committed and then taken over, and one whose read-back fails past the bound are
+  settled by reading the record back, at each write of the record (`internal/agent/s3_record_write_test.go`). A marker
+  of another generation that stays ends the
   seed's wait after the grace, not the deadline (`cmd/nvsnap-helper/main_test.go`).
 
 - Unit: one attempt per bundle version; a preflight refusal, legacy records included, falls back only in its

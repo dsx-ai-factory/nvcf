@@ -24,6 +24,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path"
 	"path/filepath"
@@ -792,98 +793,207 @@ func checkCachedirManifest(man cachedirManifest) error {
 	return nil
 }
 
+// cachedirWrite is what a write of a cachedir rank record came to, once
+// settled (writeCachedirRecord).
+type cachedirWrite int
+
+const (
+	// cachedirLanded: the record holds what this writer wrote.
+	cachedirLanded cachedirWrite = iota
+	// cachedirOther: the record holds another writer's state (a takeover),
+	// or nothing of this writer's to write; nothing of this write is there.
+	cachedirOther
+	// cachedirUnknown: whether the write landed is not known within the
+	// bound (the write and every read-back failed). Never a "no".
+	cachedirUnknown
+)
+
+func (w cachedirWrite) String() string {
+	return [...]string{"landed", "other", "unknown"}[w]
+}
+
+// cachedirJudgement is a writer's reading of the record as it is now.
+type cachedirJudgement int
+
+const (
+	judgeLanded cachedirJudgement = iota // what the writer wrote is there
+	judgeWrite                           // the writer's to write: not there yet
+	judgeOther                           // another writer's, or nothing to write
+)
+
+// cachedirWriteAttempts bounds the reads and writes of one record write,
+// and cachedirWriteBackoff, doubled to cachedirWriteBackoffMax, is the wait
+// after a failed one (0.5+1+2+4+8 s: about 15 s of API trouble before an
+// outcome is unknown). cachedirSettleEvery is how often a capturer whose
+// record write is unknown asks again. Not measured: chosen to outlast an
+// API server restart or a dropped connection, not a long outage.
+// A conflict is not an error: another rank's writer changed the record,
+// which tens of ranks of one configuration share. Conflicts have their own
+// budget, cachedirConflictAttempts, each after a jittered wait of up to
+// cachedirConflictWait, as retry.DefaultRetry waited before (10 ms).
+// Variables for tests.
+var (
+	cachedirWriteAttempts    = 6
+	cachedirWriteBackoff     = 500 * time.Millisecond
+	cachedirWriteBackoffMax  = 8 * time.Second
+	cachedirSettleEvery      = time.Minute
+	cachedirConflictAttempts = 64
+	cachedirConflictWait     = 20 * time.Millisecond
+)
+
+// writeCachedirRecord writes key's cachedir rank record by compare-and-swap
+// and settles every write whose outcome is not known by reading the record
+// back: an error from a write is not a "no". The API server may have
+// committed a write whose response was lost (a timeout, a dropped
+// connection, a proxy's 5xx).
+//
+// judge reads the record as it is now (an absent record as empty), told
+// whether a write of this writer may have landed since it was last read
+// (wrote): judgeLanded ends with cachedirLanded, judgeOther with
+// cachedirOther, and judgeWrite has change applied and the record written
+// (created when absent). A conflict reads the record again at once; any
+// other error reads it again after a backoff. After cachedirWriteAttempts
+// reads or writes, the outcome is cachedirUnknown with the last error.
+func (a *Agent) writeCachedirRecord(ctx context.Context, key string, judge func(d map[string]string, wrote bool) cachedirJudgement, change func(d map[string]string)) (cachedirWrite, error) {
+	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
+	name := cachedirRecordName(key)
+	var last error
+	wrote, conflicts := false, 0
+	wait := cachedirWriteBackoff
+	for i := 0; i < cachedirWriteAttempts; i++ {
+		if last != nil {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return cachedirUnknown, errors.Join(last, ctx.Err())
+			}
+			wait = min(2*wait, cachedirWriteBackoffMax)
+		}
+		rec, err := cms.Get(ctx, name, metav1.GetOptions{})
+		exists := err == nil
+		if apierrors.IsNotFound(err) {
+			rec = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}}}
+		} else if err != nil {
+			last = err
+			continue
+		}
+		if rec.Data == nil {
+			rec.Data = map[string]string{}
+		}
+		switch judge(rec.Data, wrote) {
+		case judgeLanded:
+			return cachedirLanded, nil
+		case judgeOther:
+			return cachedirOther, nil
+		}
+		change(rec.Data)
+		if exists {
+			_, err = cms.Update(ctx, rec, metav1.UpdateOptions{})
+		} else {
+			_, err = cms.Create(ctx, rec, metav1.CreateOptions{})
+		}
+		switch {
+		case err == nil:
+			return cachedirLanded, nil
+		case apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err):
+			// Not written: read again soon, on the conflicts' own budget.
+			last = nil
+			if conflicts++; conflicts >= cachedirConflictAttempts {
+				i = cachedirWriteAttempts // out of the loop: unknown
+				continue
+			}
+			i--
+			if cachedirConflictWait > 0 {
+				time.Sleep(time.Duration(rand.Int64N(int64(cachedirConflictWait))))
+			}
+		default:
+			wrote, last = true, err // may have landed: the next read settles it
+		}
+	}
+	if last == nil {
+		last = fmt.Errorf("the record changed at every write (%d conflicts)", conflicts)
+	}
+	return cachedirUnknown, fmt.Errorf("the write of record %s is not settled after %d attempts: %w", name, cachedirWriteAttempts, last)
+}
+
 // claimCachedirRank makes this node the capturer of rank ordinal of key's
 // cachedir: it creates the record or takes the rank over when nobody
 // captured it or its capture went stale. False when another node holds or
-// completed it.
+// completed it. A claim whose write is not settled (writeCachedirRecord)
+// is an error: nothing is captured, and a claim that did land goes stale.
 func (c *criuAutoRestorer) claimCachedirRank(ctx context.Context, key string, ordinal int, now time.Time) (bool, error) {
-	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
-	claim := func(d map[string]string) {
-		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, c.a.config.NodeName, now.UTC().Format(time.RFC3339)
+	node, stamp := c.a.config.NodeName, now.UTC().Format(time.RFC3339)
+	out, err := c.a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
+		// Only a write of this claim may have put this claim there: an
+		// equal claim read before any write is another pod's of this node.
+		if wrote && d["rank."+n] == cachedirCapturing && d["node."+n] == node && d["startedAt."+n] == stamp {
+			return judgeLanded
+		}
+		switch d["rank."+n] {
+		case cachedirComplete:
+			if d["format."+n] == cachedirFormat {
+				return judgeOther
+			} // else captured when the cachedir was HOME: captured again
+		case cachedirCapturing:
+			started, err := time.Parse(time.RFC3339, d["startedAt."+n])
+			if err == nil && now.Sub(started) < cachedirCaptureStale {
+				return judgeOther
+			}
+		}
+		return judgeWrite
+	}, func(d map[string]string) {
+		d["rank."+n], d["node."+n], d["startedAt."+n] = cachedirCapturing, node, stamp
 		delete(d, "bytes."+n)
 		delete(d, "format."+n)
 		delete(d, "gen."+n)
+	})
+	if out == cachedirUnknown {
+		return false, fmt.Errorf("claim rank %d: %w", ordinal, err)
 	}
-	d := map[string]string{}
-	claim(d)
-	_, err := cms.Create(ctx, &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: cachedirRecordName(key), Labels: map[string]string{"app.kubernetes.io/managed-by": "nvsnap"}},
-		Data:       d,
-	}, metav1.CreateOptions{})
-	if err == nil {
-		return true, nil
-	}
-	if !apierrors.IsAlreadyExists(err) {
-		return false, err
-	}
-	rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-	if err != nil {
-		return false, err
-	}
-	if rec.Data == nil {
-		rec.Data = map[string]string{}
-	}
-	switch rec.Data["rank."+n] {
-	case cachedirComplete:
-		if rec.Data["format."+n] == cachedirFormat {
-			return false, nil
-		} // else captured when the cachedir was HOME: captured again
-	case cachedirCapturing:
-		started, err := time.Parse(time.RFC3339, rec.Data["startedAt."+n])
-		if err == nil && now.Sub(started) < cachedirCaptureStale {
-			return false, nil
-		}
-	}
-	claim(rec.Data)
-	// The resource version makes the claim a compare-and-swap.
-	if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
-		if apierrors.IsConflict(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	return true, nil
+	return out == cachedirLanded, nil
 }
 
 // endCachedirRank records the end of this node's capture of rank ordinal:
 // complete with its bytes and generation (the digest of its manifest,
-// cachedirGeneration), or released for another pod to capture. ended is
-// false when the rank was taken over: nothing is recorded, and the
-// capture is not the rank's.
-func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, gen string, ok bool) (ended bool, err error) {
-	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
+// cachedirGeneration), or released for another pod to capture. The write
+// is settled by reading the record back (writeCachedirRecord):
+//   - cachedirLanded: complete, the record names this node and gen; a
+//     release, the rank no longer names this node;
+//   - cachedirOther: the rank was taken over; nothing is recorded, and the
+//     capture is not the rank's;
+//   - cachedirUnknown (with err): not known. Asked again, it settles: a
+//     record that already says what this end writes is cachedirLanded.
+func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordinal int, bytes int64, gen string, ok bool) (cachedirWrite, error) {
 	n := strconv.Itoa(ordinal)
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		ended = false
-		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-		if err != nil {
-			return err
+	node := c.a.config.NodeName
+	return c.a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
+		mine := d["node."+n] == node
+		switch {
+		case ok && mine && d["rank."+n] == cachedirComplete && d["format."+n] == cachedirFormat && d["gen."+n] == gen:
+			return judgeLanded
+		case mine && d["rank."+n] == cachedirCapturing:
+			return judgeWrite
+		case !ok && wrote && !mine:
+			return judgeLanded
 		}
-		if rec.Data["rank."+n] != cachedirCapturing || rec.Data["node."+n] != c.a.config.NodeName {
-			return nil // taken over
-		}
+		return judgeOther
+	}, func(d map[string]string) {
 		if ok {
-			rec.Data["rank."+n], rec.Data["bytes."+n] = cachedirComplete, strconv.FormatInt(bytes, 10)
-			rec.Data["format."+n] = cachedirFormat
+			d["rank."+n], d["bytes."+n] = cachedirComplete, strconv.FormatInt(bytes, 10)
+			d["format."+n] = cachedirFormat
 			if gen != "" {
-				rec.Data["gen."+n] = gen
+				d["gen."+n] = gen
 			} else {
-				delete(rec.Data, "gen."+n)
+				delete(d, "gen."+n)
 			}
-		} else {
-			delete(rec.Data, "rank."+n)
-			delete(rec.Data, "node."+n)
-			delete(rec.Data, "startedAt."+n)
-			delete(rec.Data, "gen."+n)
+			return
 		}
-		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
-			return err
-		}
-		ended = true
-		return nil
+		delete(d, "rank."+n)
+		delete(d, "node."+n)
+		delete(d, "startedAt."+n)
+		delete(d, "gen."+n)
 	})
-	return ended, err
 }
 
 // cachedirSource is the host path, in the agent's view, of a pod's
@@ -1035,7 +1145,9 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 	id := webhook.FallbackCaptureID(key, ordinal)
 	start := time.Now()
 	release := func(why string) {
-		if _, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "", false); err != nil {
+		// Unknown: a release that did not land leaves the rank capturing
+		// until it goes stale (cachedirCaptureStale) and is claimed again.
+		if out, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, 0, "", false); out == cachedirUnknown {
 			log.WithError(err).Warn("CRIU fallback: cannot release the rank " + why)
 		}
 	}
@@ -1064,13 +1176,26 @@ func (c *criuAutoRestorer) captureFallbackRank(ctx context.Context, pod *corev1.
 		release("claim")
 		return true, fmt.Errorf("the capture's generation is not known (%q): %w", gen, err)
 	}
-	ended, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true)
-	if err != nil || !ended {
+	// An error from the record write is not a "no" (writeCachedirRecord):
+	// a write whose outcome stays unknown keeps the capture, unmarked, and
+	// is asked again until it settles. Only a takeover drops it. Meanwhile
+	// a pod of this node admitted with gen has it marked by the held path
+	// (publishHeldCachedir), which marks only the generation the record
+	// names.
+	end, err := c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true)
+	for end == cachedirUnknown {
+		log.WithError(err).WithField("capture", id).Warn("CRIU fallback: not known whether the rank is recorded complete; the capture is kept unmarked and the record asked again")
+		cachedirRecordUnsettled(id, gen)
+		select {
+		case <-time.After(cachedirSettleEvery):
+		case <-ctx.Done():
+			return false, fmt.Errorf("record the rank complete: %w", errors.Join(err, ctx.Err()))
+		}
+		end, err = c.endCachedirRank(context.WithoutCancel(ctx), key, ordinal, man.Bytes, gen, true)
+	}
+	if end == cachedirOther {
 		// Not the rank's: never marked, and gone from the node.
 		c.a.dropUnmarkedCachedir(id, gen)
-		if err != nil {
-			return false, fmt.Errorf("record the rank complete: %w", err)
-		}
 		log.WithField("capture", id).Info("CRIU fallback: the rank was taken over while it was captured; the capture is dropped")
 		return false, nil
 	}
@@ -1122,6 +1247,11 @@ func (a *Agent) dropUnmarkedCachedir(id, gen string) {
 // beforeCachedirRecord runs between a capture's write and its record; a
 // test makes it fail, takes the rank over, or installs a fetch there.
 var beforeCachedirRecord = func(string) error { return nil }
+
+// cachedirRecordUnsettled runs each time a capturer's record write of
+// generation gen of capture id is unknown, before it asks again; a test
+// looks at the node then.
+var cachedirRecordUnsettled = func(id, gen string) {}
 
 // treeSignature summarizes a tree for the settle check: its entries,
 // bytes and latest modification or status change.
@@ -1872,31 +2002,26 @@ func (a *Agent) releaseCachedirRank(ctx context.Context, id, gen string) (bool, 
 	if !ok {
 		return false, fmt.Errorf("%s is not a cachedir capture id", id)
 	}
-	cms := a.kubeClient.CoreV1().ConfigMaps(a.criuFailedNamespace())
 	n := strconv.Itoa(ordinal)
-	released := false
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		released = false
-		rec, err := cms.Get(ctx, cachedirRecordName(key), metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			return nil
+	// Settled by reading back (writeCachedirRecord): a release whose
+	// response was lost but landed is released, not tried again.
+	out, err := a.writeCachedirRecord(ctx, key, func(d map[string]string, wrote bool) cachedirJudgement {
+		switch {
+		case d["rank."+n] == cachedirComplete && gen != "" && d["gen."+n] == gen:
+			return judgeWrite
+		case wrote && d["rank."+n] == "":
+			return judgeLanded
 		}
-		if err != nil {
-			return err
-		}
-		if rec.Data["rank."+n] != cachedirComplete || gen == "" || rec.Data["gen."+n] != gen {
-			return nil
-		}
+		return judgeOther
+	}, func(d map[string]string) {
 		for _, f := range []string{"rank.", "node.", "startedAt.", "bytes.", "format.", "gen."} {
-			delete(rec.Data, f+n)
+			delete(d, f+n)
 		}
-		if _, err := cms.Update(ctx, rec, metav1.UpdateOptions{}); err != nil {
-			return err
-		}
-		released = true
-		return nil
 	})
-	return released, err
+	if out == cachedirUnknown {
+		return false, err
+	}
+	return out == cachedirLanded, nil
 }
 
 // parseFallbackCaptureID is the group record key and rank of a capture id

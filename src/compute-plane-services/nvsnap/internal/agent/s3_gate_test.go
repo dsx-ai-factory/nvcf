@@ -173,7 +173,7 @@ func TestS3CaptureRecordsBeforeItMarks(t *testing.T) {
 // capture's generation anyway is not seeded.
 func TestS3TakeoverBetweenWriteAndRecordIsNeverMarked(t *testing.T) {
 	helper := seedHelper(t)
-	a, _ := fallbackAgent(t)
+	a, cs := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
 	pod := fallbackCapturePod(t)
 	servePod(t, a, pod)
@@ -212,8 +212,9 @@ func TestS3TakeoverBetweenWriteAndRecordIsNeverMarked(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(a.config.CheckpointDir, id, cachedirManifestFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the capture's manifest stays on the node: %v", err)
 	}
-	if fb, ok := a.criuFallbackFor(context.Background(), "fn", "cache://cfg", 1, ""); ok && (fb.Capture != "" || fb.Generation != "") {
-		t.Errorf("a pod admitted now is given %+v", fb)
+	admitGroup(t, a, cs, key, "2")
+	if fb, ok := a.criuFallbackFor(context.Background(), "fn", "cache://cfg", 1, ""); !ok || fb.Capture != "" || fb.Generation != "" {
+		t.Errorf("a pod admitted now is given %+v %v; want the fallback, with no capture", fb, ok)
 	}
 	if got := seedOutcome(t, helper, a, id, written); got != "" {
 		t.Errorf("a pod given the dropped capture's generation reads %q", got)
@@ -303,7 +304,7 @@ func TestS3WithdrawalKeepsAMarkerWrittenSinceTheRead(t *testing.T) {
 // recorded, and a pod admitted now is not seeded from it.
 func TestS3WriterRecordsOnlyTheGenerationItWrote(t *testing.T) {
 	helper := seedHelper(t)
-	a, _ := fallbackAgent(t)
+	a, cs := fallbackAgent(t)
 	c := &criuAutoRestorer{a: a}
 	pod := fallbackCapturePod(t)
 	servePod(t, a, pod)
@@ -343,8 +344,9 @@ func TestS3WriterRecordsOnlyTheGenerationItWrote(t *testing.T) {
 	if got := markedGen(t, a, id); got == written {
 		t.Errorf("marked the generation it wrote, %.12s, which the directory no longer holds", got)
 	}
-	if fb, ok := a.criuFallbackFor(context.Background(), "fn", "cache://cfg", 1, ""); ok && fb.Generation != "" {
-		t.Errorf("a pod admitted now is given generation %.12s (wrote %.12s, G0 %.12s)", fb.Generation, written, g0)
+	admitGroup(t, a, cs, key, "2")
+	if fb, ok := a.criuFallbackFor(context.Background(), "fn", "cache://cfg", 1, ""); !ok || fb.Generation != "" {
+		t.Errorf("a pod admitted now is given %+v %v (wrote %.12s, G0 %.12s); want the fallback, with no generation", fb, ok, written, g0)
 	}
 	// A pod admitted while the record named G0 is seeded G0, its own; one
 	// given what the writer wrote gets nothing: it is not on the node.
