@@ -440,7 +440,9 @@ is a group record: a ConfigMap naming every member's checkpoint
      same family or kind; the path is the server's and is kept. Any other
      host refuses the capture, and the restore of a record that holds one.
    - `file`, a model card file's `path`: an `http(s)://` URL (the worker
-     serving the file itself) is an `addr`; an absolute path on the
+     serving the file itself) is an `addr`, its port the scheme's default
+     when it has none (Dynamo's URLs drop port 80 and 443), and keeps its
+     shape; an absolute path on the
      worker's disk or an `hf://` URL is copied; anything else refuses.
    - `host`, an SGLang prefill worker's bootstrap host
      (`runtime_config/disaggregated_endpoint/bootstrap_host`): as `addr`,

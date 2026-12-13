@@ -6,6 +6,7 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -149,5 +150,44 @@ func TestRegistrationSchema_ASourceNamespaceServiceIsRenamedOrRefused(t *testing
 		if _, err := moveSpec(t, mut, "b"); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
+	}
+}
+
+// rev4187 review (round 4): a self-hosted card file on the scheme's
+// default port, as the url crate writes it (no port), moves its host and
+// keeps its shape.
+func TestRegistrationSchema_ACardURLOnTheDefaultPortMoves(t *testing.T) {
+	for in, want := range map[string]string{
+		"http://10.0.0.1/v1/metadata/x/config.json":      "http://10.0.0.9/v1/metadata/x/config.json",
+		"https://10.0.0.1/v1/metadata/x/config.json":     "https://10.0.0.9/v1/metadata/x/config.json",
+		"http://10.0.0.1:8080/v1/metadata/x/config.json": "http://10.0.0.9:8080/v1/metadata/x/config.json",
+		"http://10.0.0.1:80/v1/metadata/x/config.json":   "http://10.0.0.9:80/v1/metadata/x/config.json",
+		"http://w-old/v1/metadata/x/config.json":         "http://w-new/v1/metadata/x/config.json",
+		"http://10.0.0.1":                                "http://10.0.0.9",
+	} {
+		spec := withCardPath("10.0.0.1", in)
+		raw, _ := json.Marshal(spec)
+		out, err := moveRegistration(raw, podIdentity{IPs: []string{"10.0.0.1"}, Hostname: "w-old", Namespace: "a"},
+			podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Namespace: "a"})
+		if err != nil {
+			t.Errorf("%s: %v", in, err)
+			continue
+		}
+		if got := cardPath(t, out); got != want {
+			t.Errorf("%s = %s, want %s", in, got, want)
+		}
+	}
+	for _, in := range []string{"http://10.0.0.7/v1/x", "http://u@10.0.0.1/v1/x", "http:///v1/x", "http://10.0.0.1:/v1/x"} {
+		raw, _ := json.Marshal(withCardPath("10.0.0.1", in))
+		if out, err := moveRegistration(raw, podIdentity{IPs: []string{"10.0.0.1"}, Hostname: "w-old", Namespace: "a"},
+			podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Namespace: "a"}); err == nil {
+			t.Errorf("%s moved: %s", in, strings.TrimSpace(cardPath(t, out)))
+		}
+	}
+	// IPv6, bracketed.
+	v6 := podIdentity{IPs: []string{"fd00::1"}, Hostname: "w-old", Namespace: "a"}
+	to := podIdentity{IPs: []string{"fd00::9"}, Hostname: "w-new", Namespace: "a"}
+	if got, err := moveFile("http://[fd00::1]/v1/x", v6, to); err != nil || got != "http://[fd00::9]/v1/x" {
+		t.Errorf("IPv6 on the default port = %q, %v", got, err)
 	}
 }

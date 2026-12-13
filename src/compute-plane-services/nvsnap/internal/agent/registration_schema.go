@@ -714,6 +714,27 @@ func moveAddr(s string, from, to podIdentity) (string, error) {
 func moveFile(f string, from, to podIdentity) (string, error) {
 	switch {
 	case strings.HasPrefix(f, "http://") || strings.HasPrefix(f, "https://"):
+		// The URL as Dynamo writes it (the url crate) drops the scheme's
+		// default port: http://<address>/v1/... for system port 80.
+		scheme := f[:strings.Index(f, "://")+3]
+		rest := f[len(scheme):]
+		auth := rest
+		if j := strings.IndexByte(rest, '/'); j >= 0 {
+			auth = rest[:j]
+		}
+		if _, _, err := net.SplitHostPort(auth); err != nil && auth != "" && !strings.ContainsAny(auth, "@?#") {
+			def := map[string]string{"http://": "80", "https://": "443"}[scheme]
+			moved, err := moveAddr(scheme+net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(auth, "["), "]"), def)+rest[len(auth):], from, to)
+			if err != nil {
+				return "", err
+			}
+			mrest := moved[len(scheme):]
+			mauth := mrest
+			if j := strings.IndexByte(mrest, '/'); j >= 0 {
+				mauth = mrest[:j]
+			}
+			return scheme + strings.TrimSuffix(mauth, ":"+def) + mrest[len(mauth):], nil
+		}
 		return moveAddr(f, from, to)
 	case strings.HasPrefix(f, "hf://"), strings.HasPrefix(f, "/"):
 		return f, nil
