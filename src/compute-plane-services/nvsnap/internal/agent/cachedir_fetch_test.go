@@ -174,7 +174,7 @@ func TestCachedirStagingSweep(t *testing.T) {
 	cachedirStagingOwned.Store(owned, struct{}{})
 	defer cachedirStagingOwned.Delete(owned)
 	// What the process keeps of a swept directory goes with it.
-	cachedirGenerations.Store(filepath.Join(abandoned, "cachedir-k-0"), "g")
+	cachedirGenerations.Store(filepath.Join(abandoned, "cachedir-k-0"), cachedirGen{})
 	cachedirServeSets.Store(filepath.Join(abandoned, "cachedir-k-0"), cachedirServeSet{})
 	a.sweepCachedirStaging(time.Now())
 	for _, m := range []*sync.Map{&cachedirGenerations, &cachedirServeSets} {

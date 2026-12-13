@@ -86,5 +86,33 @@ func TestCacheVolumeSeedFollowsTheAppsCachedirMount(t *testing.T) {
 				t.Errorf("the seed mounts %+v; the app mounts project/a", vm)
 			}
 		}
+		if sub := got.Annotations[CacheSubpathAnnotation]; sub != "project/a/cache" {
+			t.Errorf("the agent reads the rank at %q; the seed writes project/a/cache", sub)
+		}
+	}
+}
+
+// A rank collected before any set exists is read where the app writes
+// its compile caches: under its subPath. An app mount that cannot be
+// matched is not collected.
+func TestCacheVolumeCollectsTheAppsCachedirSubtree(t *testing.T) {
+	for _, ro := range []bool{false, true} {
+		kc := fake.NewSimpleClientset()
+		completeModelPV(t, kc, scoped("sr-fn", ngcFunctionKey))
+		m := cacheMutator(t, kc)
+		pod := ngcFunctionPod()
+		pod.Name = "mini-service-kimi-k3-0"
+		withCachedirClaim(pod, ro, "project/a", "")
+		got := admit(t, m, pod)
+		sub, marked := got.Annotations[CacheSubpathAnnotation], got.Labels[CacheCaptureLabel] == "true"
+		if ro {
+			if marked || sub != "" {
+				t.Errorf("a read-only cachedir mount is collected at %q", sub)
+			}
+			continue
+		}
+		if !marked || sub != "project/a/cache" {
+			t.Errorf("collected %v at %q; want project/a/cache", marked, sub)
+		}
 	}
 }

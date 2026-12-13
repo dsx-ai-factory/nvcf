@@ -9,6 +9,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -80,7 +81,8 @@ func seedChild(t *testing.T, args []string, env ...string) (int, string) {
 	c := exec.Command(os.Args[0], "-test.run=^$")
 	c.Env = append(append(os.Environ(), seedChildEnv+"="+string(raw)), env...)
 	out, err := c.CombinedOutput()
-	if ee, ok := err.(*exec.ExitError); ok {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
 		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			return -1, string(out)
 		}

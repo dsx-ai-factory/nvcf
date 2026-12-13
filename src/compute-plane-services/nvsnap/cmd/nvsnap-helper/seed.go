@@ -229,12 +229,18 @@ func seedGeneration(o genOpts) (files int, reason string) {
 	}
 	defer func() { _ = unix.Close(gfd) }()
 	// One seed of a cachedir at a time.
-	if err := unix.Flock(gfd, unix.LOCK_EX); err != nil {
-		return 0, fmt.Sprintf("cannot lock the generation root: %v", err)
+	if lerr := unix.Flock(gfd, unix.LOCK_EX); lerr != nil {
+		return 0, fmt.Sprintf("cannot lock the generation root: %v", lerr)
 	}
 	atSeedStep("locked")
 	cur := currentGen(gfd)
-	collectGens(gfd, cur)
+	// Other generations go only once what `current` names is durable
+	// (an earlier seed's sync of its rename may have failed): while it is
+	// not, the one a power loss may bring back is kept, with every other.
+	durable := syncGenRoot(gfd) == nil
+	if durable {
+		collectGens(gfd, cur)
+	}
 	atSeedStep("collected")
 	// Whatever happens below, a current generation (this seed's or an
 	// earlier one's) has its consumer links, and the others go.
@@ -243,7 +249,9 @@ func seedGeneration(o genOpts) (files int, reason string) {
 			linkConsumers(dfd, o.consumers)
 		}
 		atSeedStep("consumers")
-		collectGens(gfd, cur)
+		if durable {
+			collectGens(gfd, cur)
+		}
 		atSeedStep("done")
 	}()
 	if o.from == "" {
@@ -264,7 +272,9 @@ func seedGeneration(o genOpts) (files int, reason string) {
 		return 0, "every compile cache path of the cachedir is the engine's own"
 	}
 	id := before.identity()
-	if cur != "" && bytes.Equal(readGenSource(gfd, cur), id) {
+	// Skipped only for a capture with a marker: a manifest alone does not
+	// tell two captures of the same listing apart.
+	if cur != "" && o.marker != "" && bytes.Equal(readGenSource(gfd, cur), id) {
 		return 0, alreadySeeded
 	}
 	if fi, err := os.Stat(o.from); err != nil || !fi.IsDir() {
@@ -285,14 +295,24 @@ func seedGeneration(o genOpts) (files int, reason string) {
 		_ = unix.Unlinkat(gfd, tmp, 0)
 		return 0, fmt.Sprintf("cannot make the generation current: %v", err)
 	}
+	prev := cur
 	cur = name
-	if err := unix.Fsync(gfd); err != nil {
-		fmt.Fprintf(os.Stderr, "nvsnap: seed: the generation root is not synced (%v); after a power loss the previous generation, whole, may be current\n", err)
+	if err := syncGenRoot(gfd); err != nil {
+		// The rename may not survive a power loss: the previous
+		// generation stays, whole, until a sync of the root succeeds.
+		durable = false
+		fmt.Fprintf(os.Stderr, "nvsnap: seed: the generation root is not synced (%v); the previous generation %q is kept, and after a power loss it may be current again\n", err, prev)
+	} else {
+		durable = true
 	}
 	afterSeedCheck()
 	atSeedStep("renamed")
 	return n, ""
 }
+
+// syncGenRoot makes the rename of `current` durable; a test makes it
+// fail.
+var syncGenRoot = unix.Fsync
 
 // syncGeneration makes a whole generation durable before anything names
 // it (syncfs of its filesystem); a test makes it fail.
@@ -334,19 +354,23 @@ func buildGen(gfd int, o genOpts, before seedSource, m seedManifest, id []byte) 
 	atSeedStep("copied")
 	if cerr == nil {
 		// An empty capture copies no root.
-		if err := os.Mkdir(tree, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-			cerr = err
+		if merr := unix.Mkdirat(gen, genTree, 0o755); merr != nil && !errors.Is(merr, unix.EEXIST) {
+			cerr = merr
 		}
 	}
+	// The tree is a directory of the generation's own, never a link (a
+	// capture root that is a link copies as one): opened without
+	// following, before it is checked or anything is made in it.
+	tfd, terr := noLinkAt(gen, genTree, unix.O_PATH|unix.O_DIRECTORY)
+	if terr != nil {
+		return "", 0, fmt.Sprintf("the copied tree is not a directory of the generation: %v", terr)
+	}
+	tb := &beneath{fd: tfd}
+	defer tb.close()
 	if why := seedProblem(before, o.marker, o.manifest, tree, cerr); why != "" {
 		return "", 0, why
 	}
 	atSeedStep("checked")
-	tb, err := openBeneath(tree)
-	if err != nil {
-		return "", 0, err.Error()
-	}
-	defer tb.close()
 	for _, l := range sortedKeys(m.Links) {
 		if err := mkdirsOpen(tb, path.Dir(l)); err != nil {
 			return "", 0, fmt.Sprintf("link %s: %v", l, err)
@@ -424,7 +448,7 @@ func fdPath(fd int) (string, error) {
 		return "", err
 	}
 	if err := unix.Stat(p, &b); err != nil || a.Dev != b.Dev || a.Ino != b.Ino {
-		return "", fmt.Errorf("the generation cannot be reached through %s (%v)", p, err)
+		return "", fmt.Errorf("the generation cannot be reached through %s (%w)", p, err)
 	}
 	return p, nil
 }
@@ -471,11 +495,11 @@ func openGenRoot(dfd int) (int, error) {
 			_ = unix.Close(fd)
 		}
 	} else if !errors.Is(err, unix.EEXIST) {
-		return -1, fmt.Errorf("cannot make the generation root: %v", err)
+		return -1, fmt.Errorf("cannot make the generation root: %w", err)
 	}
 	fd, err := noLinkAt(dfd, genRootName, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
-		return -1, fmt.Errorf("the generation root is not a directory of the helper's: %v", err)
+		return -1, fmt.Errorf("the generation root is not a directory of the helper's: %w", err)
 	}
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
@@ -804,7 +828,7 @@ type seedManifest struct {
 func parseSeedManifest(b []byte, consumers []string) (seedManifest, error) {
 	var m seedManifest
 	if err := json.Unmarshal(b, &m); err != nil {
-		return m, fmt.Errorf("the manifest cannot be read: %v", err)
+		return m, fmt.Errorf("the manifest cannot be read: %w", err)
 	}
 	if m.Format != "compile-caches" {
 		return m, errors.New("the capture is not of the compile caches only")

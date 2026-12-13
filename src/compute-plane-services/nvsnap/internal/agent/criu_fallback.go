@@ -847,8 +847,11 @@ func (c *criuAutoRestorer) endCachedirRank(ctx context.Context, key string, ordi
 
 // cachedirSource is the host path, in the agent's view, of a pod's
 // cachedir emptyDir: its root, which a container of the pod mounts whole.
-// A volume the pod mounts only at subPaths is not the cachedir the seed
-// and the env point at (they follow the app's mount), and is not read.
+// Every subPath mount of the volume must be a view of a whole mount in its
+// own container (the webhook's cachedir/<sub> mounts, cacheDirSubdirMounts):
+// one that is not (an engine mounting a subtree of the volume as its
+// cachedir, whatever a sidecar mounts) is not the tree the seed and the env
+// follow, and the volume is not read.
 func cachedirSource(pod *corev1.Pod) (string, error) {
 	for i := range pod.Spec.Volumes {
 		v := &pod.Spec.Volumes[i]
@@ -860,9 +863,23 @@ func cachedirSource(pod *corev1.Pod) (string, error) {
 		}
 		mounted, whole := false, false
 		for _, c := range pod.Spec.Containers {
+			var wholes []string
 			for _, vm := range c.VolumeMounts {
-				mounted = mounted || vm.Name == v.Name
-				whole = whole || vm.Name == v.Name && vm.SubPath == "" && vm.SubPathExpr == ""
+				if vm.Name == v.Name && vm.SubPath == "" && vm.SubPathExpr == "" {
+					wholes = append(wholes, path.Clean(vm.MountPath))
+				}
+			}
+			for _, vm := range c.VolumeMounts {
+				if vm.Name != v.Name {
+					continue
+				}
+				mounted, whole = true, whole || vm.SubPath == "" && vm.SubPathExpr == ""
+				if vm.SubPath == "" && vm.SubPathExpr == "" {
+					continue
+				}
+				if vm.SubPathExpr != "" || !slices.ContainsFunc(wholes, func(w string) bool { return path.Join(w, vm.SubPath) == path.Clean(vm.MountPath) }) {
+					return "", fmt.Errorf("volume %s is mounted at %s in %s as a subtree, not as a view of the whole volume", v.Name, vm.MountPath, c.Name)
+				}
 			}
 		}
 		if mounted && !whole {
@@ -1623,10 +1640,15 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 	}
 	set, ok := cachedirServeSets.Load(dir)
 	if s, _ := set.(cachedirServeSet); fresh || !ok || s.manifest != inodeOf(fi) || !s.mtime.Equal(fi.ModTime()) {
+		judged, gerr := cachedirGeneration(dir)
 		man, err := validCachedirCapture(dir)
 		if err != nil {
 			cachedirServeSets.Delete(dir)
-			a.invalidateCachedirCapture(id, dir, err)
+			// Released only when the generation is the one judged, before
+			// and after the check: never one installed meanwhile.
+			if now, nerr := cachedirGeneration(dir); gerr == nil && nerr == nil && now == judged {
+				a.invalidateCachedirCapture(id, judged, err)
+			}
 			return nil, true
 		}
 		s = cachedirServeSet{manifest: inodeOf(fi), mtime: fi.ModTime(), files: map[string]bool{cachedirManifestFile: true}, dirs: map[string]bool{".": true}}
@@ -1655,15 +1677,15 @@ func (a *Agent) cachedirServed(id string, fresh bool) (serves func(rel string, d
 var cachedirInvalidated sync.Map
 
 // invalidateCachedirCapture releases the rank of capture id when its
-// capture in dir fails the check on read (validCachedirCapture): a rank
-// recorded complete whose capture nobody can use is captured again,
-// never kept complete-but-unusable. Only the generation found unusable is
-// released (the record's gen, when it has one, must be the digest of
-// dir's manifest): a recapture recorded since is kept. A capture with no
-// manifest to identify it releases nothing.
-func (a *Agent) invalidateCachedirCapture(id, dir string, why error) {
-	gen, err := cachedirGeneration(dir)
-	if err != nil || a.kubeClient == nil {
+// capture of generation gen (the digest of its manifest, read by the
+// caller with the check) fails the check on read (validCachedirCapture): a
+// rank recorded complete whose capture nobody can use is captured again,
+// never kept complete-but-unusable. Only that generation is released (the
+// record's gen, when it has one, must be gen): a recapture recorded since
+// is kept. A release that does not happen (an error, or a rank not
+// recorded complete yet) is tried again on the next read.
+func (a *Agent) invalidateCachedirCapture(id, gen string, why error) {
+	if gen == "" || a.kubeClient == nil {
 		return
 	}
 	k := id + "@" + gen
@@ -1680,6 +1702,8 @@ func (a *Agent) invalidateCachedirCapture(id, dir string, why error) {
 		log.WithError(err).Warn("cachedir: cannot release the rank of a capture that is not usable")
 	case released:
 		log.WithError(why).Warn("cachedir: the capture is not usable; its rank is released for a recapture")
+	default:
+		cachedirInvalidated.Delete(k) // not recorded complete of gen yet; asked again on the next read
 	}
 }
 

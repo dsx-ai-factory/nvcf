@@ -106,6 +106,14 @@ func TestSeedKilledAtEveryStepLeavesAConsistentCurrent(t *testing.T) {
 				if code, out := seedChild(t, c.args(dst)); code != 0 {
 					t.Fatalf("restart: %d %s", code, out)
 				}
+				linked := func(when string) {
+					if got, err := os.Readlink(filepath.Join(dst, ti)); err != nil || got != consumerTarget(ti) {
+						t.Errorf("%s: the consumer path is %q (%v), not the link to current", when, got, err)
+					}
+				}
+				if current(t, dst) != "" {
+					linked("after a refused restart")
+				}
 				if got := check("after a refused restart"); got != at {
 					t.Errorf("a refused restart changed the generation from %q to %q", at, got)
 				}
@@ -118,6 +126,7 @@ func TestSeedKilledAtEveryStepLeavesAConsistentCurrent(t *testing.T) {
 					t.Fatalf("restart: %d %s", code, out)
 				}
 				newest := map[bool]string{false: "v1", true: "v2"}[over]
+				linked("after a ready restart")
 				if lo, k := generation(t, dst); lo != newest || k != newest {
 					t.Errorf("after a ready restart: loader %q, kernel %q; want %s", lo, k, newest)
 				}

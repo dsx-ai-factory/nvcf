@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -73,6 +74,59 @@ func TestCachedirUnusableCaptureReleasesItsRank(t *testing.T) {
 	}
 }
 
+// An unusable capture read before its rank is recorded complete (a peer
+// read between publication and endCachedirRank) releases nothing then,
+// and is released on a read once the rank is complete.
+func TestCachedirUnusableCaptureReadEarlyIsReleasedLater(t *testing.T) {
+	a, _ := fallbackAgent(t, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cachedirRecordName("e")}})
+	ctx := context.Background()
+	id := webhook.FallbackCaptureID("e", 0)
+	gen := brokenCapture(t, a, id)
+	c := &criuAutoRestorer{a: a}
+	if ok, err := c.claimCachedirRank(ctx, "e", 0, time.Now()); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if serves, _ := a.cachedirServed(id, true); serves != nil {
+		t.Fatal("an unusable capture is served")
+	}
+	if d := getRecord(t, a, cachedirRecordName("e")); d["rank.0"] != cachedirCapturing {
+		t.Fatalf("a rank still capturing changed: %v", d)
+	}
+	if err := c.endCachedirRank(ctx, "e", 0, 5, gen, true); err != nil {
+		t.Fatal(err)
+	}
+	if serves, _ := a.cachedirServed(id, true); serves != nil {
+		t.Fatal("an unusable capture is served")
+	}
+	if d := getRecord(t, a, cachedirRecordName("e")); d["rank.0"] != "" {
+		t.Errorf("the rank of an unusable capture read early is still recorded: %v", d)
+	}
+}
+
+// A release names the generation the check judged: a capture of another
+// generation recorded complete is kept.
+func TestCachedirInvalidateReleasesOnlyTheJudgedGeneration(t *testing.T) {
+	a, _ := fallbackAgent(t, corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cachedirRecordName("j")}})
+	ctx := context.Background()
+	id := webhook.FallbackCaptureID("j", 0)
+	c := &criuAutoRestorer{a: a}
+	if ok, err := c.claimCachedirRank(ctx, "j", 0, time.Now()); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if err := c.endCachedirRank(ctx, "j", 0, 5, "g2", true); err != nil {
+		t.Fatal(err)
+	}
+	a.invalidateCachedirCapture(id, "g1", fmt.Errorf("judged unusable"))
+	a.invalidateCachedirCapture(id, "", fmt.Errorf("no generation"))
+	if d := getRecord(t, a, cachedirRecordName("j")); d["rank.0"] != cachedirComplete || d["gen.0"] != "g2" {
+		t.Errorf("another generation's rank was released: %v", d)
+	}
+	a.invalidateCachedirCapture(id, "g2", fmt.Errorf("judged unusable"))
+	if d := getRecord(t, a, cachedirRecordName("j")); d["rank.0"] != "" {
+		t.Errorf("the judged generation's rank is kept: %v", d)
+	}
+}
+
 func TestParseFallbackCaptureID(t *testing.T) {
 	for _, tc := range []struct {
 		id  string
@@ -121,14 +175,31 @@ func TestCachedirFetchedUnusableCaptureReleasesItsRank(t *testing.T) {
 // The capture reads the cachedir's root only when a container mounts it
 // whole: one the pod mounts only at subPaths is not read.
 func TestCachedirSourceNeedsAWholeMount(t *testing.T) {
-	pod := enginePod(0)
-	pod.Spec.Volumes = []corev1.Volume{{Name: webhook.CacheDirVolumeName, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
-	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: webhook.CacheDirVolumeName, MountPath: "/opt/nvsnap", SubPath: "project/a"}}
-	if _, err := cachedirSource(pod); err == nil {
-		t.Error("a cachedir mounted only at a subPath is read at its root")
-	}
-	pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: webhook.CacheDirVolumeName, MountPath: "/c"})
-	if _, err := cachedirSource(pod); err != nil {
-		t.Errorf("a cachedir mounted whole: %v", err)
+	vol := webhook.CacheDirVolumeName
+	for _, tc := range []struct {
+		name   string
+		mounts [][]corev1.VolumeMount // by container
+		ok     bool
+	}{
+		{"whole, with the webhook's subdir views", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}, {Name: vol, MountPath: "/opt/nvsnap/cache", SubPath: "cache"}}}, true},
+		{"only a subtree", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap", SubPath: "project/a"}}}, false},
+		{"a subtree beside a whole mount elsewhere", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap", SubPath: "project/a"}, {Name: vol, MountPath: "/c"}}}, false},
+		{"the engine's subtree and a sidecar's whole mount", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap", SubPath: "project/a"}}, {{Name: vol, MountPath: "/scratch"}}}, false},
+		{"a subPathExpr", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}, {Name: vol, MountPath: "/opt/nvsnap/x", SubPathExpr: "$(X)"}}}, false},
+		{"a subPathExpr over a whole mount", [][]corev1.VolumeMount{{{Name: vol, MountPath: "/opt/nvsnap"}, {Name: vol, MountPath: "/opt/nvsnap", SubPathExpr: "$(X)"}}}, false},
+	} {
+		pod := enginePod(0)
+		pod.Spec.Volumes = []corev1.Volume{{Name: vol, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+		base := pod.Spec.Containers[0]
+		pod.Spec.Containers = nil
+		for i, ms := range tc.mounts {
+			c := base
+			c.Name = fmt.Sprintf("c%d", i)
+			c.VolumeMounts = ms
+			pod.Spec.Containers = append(pod.Spec.Containers, c)
+		}
+		if _, err := cachedirSource(pod); (err == nil) != tc.ok {
+			t.Errorf("%s: %v, want ok %v", tc.name, err, tc.ok)
+		}
 	}
 }

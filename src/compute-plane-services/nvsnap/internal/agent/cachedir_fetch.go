@@ -207,9 +207,10 @@ func dropCachedirContent(dir string) {
 func (a *Agent) publishHeldCachedir(id string) (done bool, err error) {
 	dir := filepath.Join(a.config.CheckpointDir, id)
 	var invalid error
+	var invalidGen string
 	defer func() {
 		if invalid != nil {
-			a.invalidateCachedirCapture(id, dir, invalid)
+			a.invalidateCachedirCapture(id, invalidGen, invalid)
 		}
 	}()
 	defer lockCachedirDir(id)()
@@ -217,8 +218,10 @@ func (a *Agent) publishHeldCachedir(id string) (done bool, err error) {
 		if _, serr := os.Stat(filepath.Join(a.cachedirReadyDir(id), webhook.FallbackReadyFile)); serr == nil {
 			a.log.WithError(err).WithField("capture", id).Warn("cachedir: withdrawing the ready marker of a capture this node holds that is not whole; fetching it again")
 		}
-		if _, merr := os.Stat(filepath.Join(dir, cachedirManifestFile)); merr == nil {
-			invalid = err
+		// The generation judged, read under the lock: a capture installed
+		// once the lock is let go is not released for this one.
+		if gen, gerr := cachedirGeneration(dir); gerr == nil {
+			invalid, invalidGen = err, gen
 		}
 		return false, a.withdrawCachedirReady(id)
 	}
@@ -278,9 +281,10 @@ func (a *Agent) ensureCachedirLocal(ctx context.Context, id string) error {
 // again before it is marked (publishCachedirLocked).
 func (a *Agent) installStagedCachedir(id, staged string) error {
 	var invalid error
+	var invalidGen string
 	defer func() {
 		if invalid != nil {
-			a.invalidateCachedirCapture(id, staged, invalid)
+			a.invalidateCachedirCapture(id, invalidGen, invalid)
 		}
 	}()
 	defer lockCachedirDir(id)()
@@ -289,10 +293,10 @@ func (a *Agent) installStagedCachedir(id, staged string) error {
 		return a.publishCachedirLocked(id)
 	}
 	if err := completeCachedirCapture(staged); err != nil {
-		if _, merr := os.Stat(filepath.Join(staged, cachedirManifestFile)); merr == nil {
+		if gen, gerr := cachedirGeneration(staged); gerr == nil {
 			// Fetched whole by its manifest's account and still not
 			// usable: released for a recapture, once the lock is let go.
-			invalid = err
+			invalid, invalidGen = err, gen
 		}
 		return fmt.Errorf("the fetched capture is not whole: %w", err)
 	}

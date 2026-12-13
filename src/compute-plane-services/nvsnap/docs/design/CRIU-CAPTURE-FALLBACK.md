@@ -236,11 +236,13 @@ A compile cache is a path of `cachedirlayout.CompileDirs` (`cache/torchinductor`
 `cache/.cache/vllm`, `cache/.nv/ComputeCache`): the env points there, and the helper makes each the link above once
 a `current` exists. A compile cache path that is already something else (the engine's own directory after a cold
 start, a link elsewhere) is left alone and that cache starts cold; if all of them are, nothing is seeded. The seed of
-the capture `current` is already of does nothing, so a restarted init container keeps what the engine added.
+the capture `current` is already of (same marker and manifest) does nothing, so a restarted init container keeps what the engine added; a seed without a marker always builds.
 
 Every step's crash leaves a consistent `current`: before the rename the old one (or none), after it the new one, both
 whole and synced; a generation that never became current, and a pointer left unrenamed, are removed by name by the
-next seed and never read. A manifest the generation cannot hold as it is (another format, an unclean path, a name
+next seed and never read. Other generations are removed only after a sync of the generation root succeeds, so
+the one a power loss could bring back as `current` is never removed first. The copied `tree` must be a directory of
+the generation, never a link. A manifest the generation cannot hold as it is (another format, an unclean path, a name
 past NAME_MAX, an entry outside the compile caches, a link at or above a compile cache, an entry under a link) is
 refused, and so is a manifest over 64 MiB, read with a cap. A seed the helper refuses leaves `current` as it was.
 

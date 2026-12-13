@@ -379,6 +379,97 @@ func TestGenSeedRefusesACachedirThatIsALink(t *testing.T) {
 	}
 }
 
+// While the rename of `current` is not known durable (the root's sync
+// failed), the previous generation, which a power loss may bring back, is
+// kept; the next seed whose sync succeeds collects it.
+func TestGenSeedKeepsThePreviousGenerationUntilTheRenameIsSynced(t *testing.T) {
+	c := newCapture(t, map[string]string{ti + "/a.bin": "one"}, nil)
+	dst := t.TempDir()
+	seedCmd(c.args(dst))
+	first := current(t, dst)
+	c.write(t, map[string]string{ti + "/a.bin": "two"}, nil)
+	orig := syncGenRoot
+	syncGenRoot = func(int) error { return errors.New("injected EIO") }
+	seedCmd(c.args(dst))
+	syncGenRoot = orig
+	second := current(t, dst)
+	if second == first || second == "" {
+		t.Fatalf("not seeded: current %q", second)
+	}
+	if _, err := os.Stat(filepath.Join(dst, genRootName, first, genSource)); err != nil {
+		t.Errorf("the previous generation went before the rename was synced: %v", err)
+	}
+	seedCmd(c.args(dst)) // the same capture: nothing to build; the sync succeeds
+	if g := gens(t, dst); len(g) != 1 || filepath.Base(g[0]) != second {
+		t.Errorf("generations after a synced seed: %v; want %s", g, second)
+	}
+}
+
+// Nothing is collected while the generation root cannot be synced, even
+// by a seed that is refused: a leftover may be what a power loss brings
+// back as current.
+func TestGenSeedCollectsNothingWhileTheRootIsNotSynced(t *testing.T) {
+	c := newCapture(t, map[string]string{ti + "/a.bin": "x"}, nil)
+	dst := t.TempDir()
+	seedCmd(c.args(dst))
+	leftover := filepath.Join(dst, genRootName, genPrefix+"00000000000000aa")
+	writeTree(t, leftover, map[string]string{"tree/x": "y"})
+	saved := c.marker + ".saved"
+	if err := os.Rename(c.marker, saved); err != nil {
+		t.Fatal(err)
+	}
+	orig := syncGenRoot
+	syncGenRoot = func(int) error { return errors.New("injected EIO") }
+	seedCmd(c.args(dst)) // refused: the capture is withdrawn
+	syncGenRoot = orig
+	if _, err := os.Stat(leftover); err != nil {
+		t.Errorf("a generation was collected while the root could not be synced: %v", err)
+	}
+	seedCmd(c.args(dst))
+	if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the leftover was not collected once the root synced: %v", err)
+	}
+}
+
+// A seed with a manifest and no marker always builds: two captures with
+// the same listing and other bytes are told apart only by a marker.
+func TestGenSeedWithoutAMarkerIsNeverSkipped(t *testing.T) {
+	c := newCapture(t, map[string]string{ti + "/a.bin": "one"}, nil)
+	dst := t.TempDir()
+	args := func() []string {
+		return []string{"--from", c.tree, "--to", dst, "--label", "no marker", "--index", ".nvsnap-seeded", "--links", c.manifest}
+	}
+	seedCmd(args())
+	if err := os.WriteFile(filepath.Join(c.tree, ti, "a.bin"), []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	seedCmd(args())
+	if got := readOr(filepath.Join(dst, ti, "a.bin")); got != "two" {
+		t.Errorf("a markerless seed of a same-listed capture kept %q", got)
+	}
+}
+
+// A capture root that is a link is refused: the generation's tree would
+// be that link, and the seed would make its links in the capture.
+func TestGenSeedRefusesACaptureRootThatIsALink(t *testing.T) {
+	c := newCapture(t, map[string]string{ti + "/a.bin": "x"}, map[string]string{ti + "/l": "a.bin"})
+	link := filepath.Join(t.TempDir(), "tree")
+	if err := os.Symlink(c.tree, link); err != nil {
+		t.Fatal(err)
+	}
+	before := listFiles(c.tree, "")
+	dst := t.TempDir()
+	args := c.args(dst)
+	args[1] = link
+	seedCmd(args)
+	if cur := current(t, dst); cur != "" {
+		t.Errorf("seeded through a capture root link: %s", cur)
+	}
+	if after := listFiles(c.tree, ""); strings.Join(after, ",") != strings.Join(before, ",") {
+		t.Errorf("the capture changed: %v -> %v", before, after)
+	}
+}
+
 // Leftovers of killed seeds (generations, unrenamed pointers) are removed
 // by name; anything else in the generation root is left.
 func TestGenSeedCollectsLeftovers(t *testing.T) {
