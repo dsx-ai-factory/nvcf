@@ -1004,34 +1004,45 @@ and passes the call on to the caller's UCX copy. No engine code is involved.
   A packed rkey is kept up to 4 KiB to match a peer's map against (its
   length is not given at the unpack; UCX packs a key per memory domain, 320
   bytes and more with several NICs); a longer one stays dead.
-- **Worker event fd dups:** a dup the app made of a worker's event fd (by
-  any call) is the same file: at the release each dup moves to the
-  stand-in with the event fd, and at the rebuild to the new worker's file,
-  with the app's epoll entries on it. Dups are found with
-  `kcmp(KCMP_FILE)`; where a seccomp profile refuses `kcmp`, dups are not
-  found (logged once) and keep the old file, which nothing signals again.
+- **Worker event fd dups:** the app's own dups of a worker's event fd
+  (made by any call) are numbers the app owns, and the library never
+  writes over them. A worker whose event fd has a dup cannot be moved to a
+  rebuilt worker, so `release` refuses before anything is destroyed:
+  `err ucx-efd-aliases: UCX cannot be released (nothing released): the app
+  holds dup(s) <n,...> of UCX worker event fd <efd>, ...`. The capture
+  falls back, which is a false refusal and the safe direction. NIXL's UCX
+  backend, with its progress thread on, polls the number
+  `ucp_worker_get_efd` returns; the files read (ai-dynamo/nixl
+  `src/plugins/ucx`, 2026-12-13) make no dup of it. Dups are
+  found with `kcmp(KCMP_FILE)`. Where a seccomp profile refuses `kcmp`,
+  `release` refuses too.
 - **Release reserves, then destroys:** the stand-in eventfd for every
   worker is made before anything is destroyed. With too few fds free,
   `release` refuses (`err UCX cannot be released: no stand-in eventfd for
   a worker's event fd (...): nothing released`), changes nothing, and the
   tool's lease stands (as for `err not quiesced`): a worker destroyed
   without its stand-in could never be made again at the app's number.
-- **Each number proven again at its `dup2`:** the forced endpoint closes
-  run the app's callbacks, which may close a dup and get its number back
-  for a file of their own. Just before the stand-in goes in at a number,
-  `kcmp` proves the number is still the worker's file; one that is not is
-  never touched, and is forgotten with its epoll entries (logged). By
-  then endpoints are closed, so the release goes on (a refusal would
-  leave half a UCX); every number is proven before anything is destroyed,
-  where a failure does refuse. Dups the callbacks made after that are
-  listed again (with their epoll entries) once the endpoints are closed,
-  from UCX's own number of the file (a callback may have put a file of
-  its own at the app's number), and move with the event fd; when they cannot be listed, the release
-  fails with UCX half released (`... the process must be replaced`), never
-  `ok`. An app thread outside UCX that replaces a
-  number between the `kcmp` and the `dup2` is not excluded (no process
-  can lock its own fd table against its threads); the keeper-thread
-  design (invariant 9) closes that window.
+- **What the library writes over:**
+  - Only two numbers. One is the event fd's number inside UCX's own close
+    of it, while the worker is destroyed (the library's `close` puts the
+    stand-in there). The other is the stand-in, which the library owns
+    and which the rebuild replaces with the new worker's file.
+  - After a rebuild, the app's number is the library's dup of UCX's file.
+    The next `release` proves it with `kcmp` just before the stand-in goes
+    in. A number that is not the worker's file is never touched; it is
+    forgotten with its epoll entries (logged).
+  - The forced endpoint closes run the app's callbacks. A dup a callback
+    makes then is found once the endpoints are closed (listed from UCX's
+    own number of the file). It is not written over: the release fails
+    with UCX half released (`err ucx-efd-aliases: UCX release, after its
+    endpoints closed: ... the process must be replaced`), never `ok`.
+  - A dup the app makes of the stand-in while released fails the
+    rebuild (`load` refuses, logged as `ucx-efd-aliases`), and is left
+    alone.
+  - An app thread outside UCX that closes the event fd's number between
+    the `kcmp` and the `dup2` is not excluded. That close is of a number
+    the app does not own (the worker's), which is the documented limit of
+    design 4188-4189 R1'.
 - **Handle values:** the app keeps the values it holds. After a rebuild an
   old value maps to the new object; a new object at an address the app
   still holds for an old one is given a stand-in value.

@@ -68,8 +68,11 @@ worker's control socket. It checks that
     address is its caller's, in the worker program), and a tail call inside
     the plugin's own code names the plugin alone (the importer beside it
     does not refuse);
-  * an epoll set watching a dup of a worker's event fd wakes after a
-    rebuild, and the dup is the new worker's file;
+  * the app's own dups of a worker's event fd are never written over: a
+    dup refuses "release" (ucx-efd-aliases) with nothing destroyed, one
+    made while released fails the rebuild, and the app's numbers are the
+    same open files through release, rollback and rebuild (checked from
+    outside the worker, also inside UCX's worker destroy);
   * a 320-byte packed rkey (UCX packs a key per memory domain) is unpacked
     again at the remap, and a put and a get on it work;
   * a context made as NIXL 1.4.0's UCX backend makes it (a config read and
@@ -96,6 +99,7 @@ import tempfile
 import threading
 import time
 import unittest
+import ctypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -243,7 +247,26 @@ ucs_status_t ucp_worker_create(ucp_context_h x, const ucp_worker_params_t *p, uc
     *w = (ucp_worker_h)o;
     return UCS_OK;
 }
-void ucp_worker_destroy(ucp_worker_h w) { if (ok(w, 2)) { close(((struct o *)w)->fd); stub_efd = -1; rm(w); } }
+/* DESTROY_HOOK=<dir>: each destroy, once UCX's close of its event fd has
+ * returned, says so on <dir>/at and waits for a byte on <dir>/go (FIFOs):
+ * the test looks at the app's numbers at that moment. */
+static void destroy_hook(void)
+{
+    const char *d = getenv("DESTROY_HOOK");
+    char p[512], c = 'x';
+    if (!d) return;
+    snprintf(p, sizeof(p), "%s/at", d);
+    int fd = open(p, O_WRONLY | O_CLOEXEC);
+    if (fd < 0 || write(fd, &c, 1) != 1) abort();
+    close(fd);
+    snprintf(p, sizeof(p), "%s/go", d);
+    if ((fd = open(p, O_RDONLY | O_CLOEXEC)) < 0 || read(fd, &c, 1) != 1) abort();
+    close(fd);
+}
+void ucp_worker_destroy(ucp_worker_h w)
+{
+    if (ok(w, 2)) { close(((struct o *)w)->fd); destroy_hook(); stub_efd = -1; rm(w); }
+}
 ucs_status_t ucp_worker_query(ucp_worker_h w, ucp_worker_attr_t *a)
 {
     if (!ok(w, 2)) return UCS_ERR_INVALID_PARAM;
@@ -750,11 +773,11 @@ int plugin(char c, char *out, size_t n)
     else if (c == '!') s = deny_kcmp(0);                          /* kcmp denied from now on */
     else if (c == '%') s = deny_kcmp(1);                          /* kcmp(KCMP_EPOLL_TFD) denied from now on */
     else if (c == 'o')                                              /* close-on-exec on the event fd, not on the dup */
-        s = fcntl(efd, F_SETFD, FD_CLOEXEC) || fcntl(dupfd, F_SETFD, 0);
+        s = fcntl(efd, F_SETFD, FD_CLOEXEC) || (dupfd >= 0 && fcntl(dupfd, F_SETFD, 0));
     else if (c == '?')                                              /* and the other way round */
-        s = fcntl(efd, F_SETFD, 0) || fcntl(dupfd, F_SETFD, FD_CLOEXEC);
+        s = fcntl(efd, F_SETFD, 0) || (dupfd >= 0 && fcntl(dupfd, F_SETFD, FD_CLOEXEC));
     else if (c == 'l')                                              /* close-on-exec: 1 on the event fd, 2 on the dup */
-        s = (fcntl(efd, F_GETFD) & FD_CLOEXEC ? 1 : 0) | (fcntl(dupfd, F_GETFD) & FD_CLOEXEC ? 2 : 0);
+        s = (fcntl(efd, F_GETFD) & FD_CLOEXEC ? 1 : 0) | (dupfd >= 0 && fcntl(dupfd, F_GETFD) & FD_CLOEXEC ? 2 : 0);
     else if (c == 'r' || c == 'b') {                                /* the app closes its dup (r) or event fd (b); */
         int p[2], fd = c == 'r' ? dupfd : efd;                      /* a pipe of its own takes the number */
         s = pipe(p) || close(fd) || dup2(p[0], fd) != fd;
@@ -850,6 +873,9 @@ int plugin(char c, char *out, size_t n)
         s = strcmp(first_init, stub_init) != 0;
         if (s) fprintf(stderr, "first init:  %s\nlatest init: %s\n", first_init, stub_init);
     }
+    else if (c == '0') s = efd;                                    /* the app's numbers: the worker's event fd, */
+    else if (c == '-') s = dupfd;                                  /* its dup ('Y'), */
+    else if (c == '/') s = epfd;                                   /* and its epoll set ('E', 'Y') */
     else if (c == '#') { extern int stub_inits; s = stub_inits; }  /* inits that reached UCX */
     else if (c == '@') { extern int stub_ep_creates; s = stub_ep_creates; }  /* endpoint creates that reached UCX */
     else if (c == '7') { extern int stub_fail_mem_map; stub_fail_mem_map = 1; }  /* the next memory map fails */
@@ -1085,6 +1111,51 @@ int tag_send(ucp_ep_h e) { return (int)(intptr_t)ucp_tag_send_nbx(e, buf, 1, 0, 
 """
 
 
+# Which open file each of the app's numbers is, held from outside the
+# worker: pidfd_getfd copies the file into this process (the parent, so
+# Yama's ptrace_scope 1 allows it), and kcmp(KCMP_FILE) across the two
+# processes later says whether the number is still that file. A number the
+# shim dup2'd over, closed, or reopened fails, whatever the file there is.
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_KCMP = {"x86_64": 312, "aarch64": 272}.get(os.uname().machine)
+_PIDFD_GETFD = 438  # one number on every architecture
+_KCMP_FILE = 0
+
+
+class AppFds:
+    def __init__(self, pid, fds):
+        self.pid, self.pidfd, self.held = pid, os.pidfd_open(pid), {}
+        for fd in fds:
+            mine = _LIBC.syscall(_PIDFD_GETFD, self.pidfd, fd, 0)
+            if mine < 0:
+                raise OSError(ctypes.get_errno(), "pidfd_getfd %d of pid %d" % (fd, pid))
+            self.held[fd] = (mine, self.cloexec(fd))
+
+    def cloexec(self, fd):
+        with open("/proc/%d/fdinfo/%d" % (self.pid, fd)) as f:
+            for line in f:
+                if line.startswith("flags:"):
+                    return int(line.split()[1], 8) & 0o2000000 != 0
+        return None
+
+    def changed(self):
+        """The numbers that are not the file they were (or lost or gained
+        close-on-exec), each with why."""
+        bad = {}
+        for fd, (mine, cx) in self.held.items():
+            r = _LIBC.syscall(_KCMP, os.getpid(), self.pid, _KCMP_FILE, mine, fd)
+            if r != 0:
+                bad[fd] = "another file" if r > 0 else "kcmp: %s" % os.strerror(ctypes.get_errno())
+            elif self.cloexec(fd) != cx:
+                bad[fd] = "close-on-exec changed"
+        return bad
+
+    def close(self):
+        for mine, _ in self.held.values():
+            os.close(mine)
+        os.close(self.pidfd)
+
+
 class UcxRelease(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1244,21 +1315,84 @@ class UcxRelease(unittest.TestCase):
         self.cycle()
         self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")
 
-    def test_an_epoll_set_watching_a_dup_of_the_event_fd_wakes_after_a_rebuild(self):
-        # The app dup'ed the worker's event fd and put the dup in its epoll
-        # set. The dup is the app's number for the same file: after the
-        # rebuild it must be the new worker's file, and the set must wake.
+    def number(self, c):
+        n = int(self.do(c).split()[0])
+        self.assertGreaterEqual(n, 0, c)
+        return n
+
+    def hold(self, *fds):
+        ids = AppFds(self.w.pid, fds)
+        self.addCleanup(ids.close)
+        return ids
+
+    def test_a_dup_of_the_event_fd_refuses_the_release_and_no_app_number_is_touched(self):
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")  # wakes before the release
-        self.cycle()
-        self.assertEqual(self.do("j"), "0 live=1,1,0,1,0,0 uaf=0", "the dup is not the rebuilt worker's event fd")
-        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "the epoll set on the dup missed the rebuilt worker's signal")
-        self.cycle()
-        self.assertEqual(self.do("j"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
-        self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
-        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")
+        efd, dup, ep = self.number("0"), self.number("-"), self.number("/")
+        ids = self.hold(efd, dup, ep, 0, 1, 2)
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        rep = self.ctl("release")
+        self.assertTrue(rep.startswith("err ucx-efd-aliases:"), rep)
+        self.assertIn("event fd %d" % efd, rep)
+        self.assertIn("dup(s) %d" % dup, rep)
+        self.assertEqual(ids.changed(), {}, "release")
+        self.assertEqual(self.rdma_open(), 1)  # nothing was destroyed
+        self.assertEqual(self.do("s"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertTrue(self.ctl("resume").startswith("ok"))
+        self.assertEqual(ids.changed(), {}, "resume")
+        self.assertEqual(self.do("j"), "0 live=1,1,1,1,1,0 uaf=0", "the dup is not the worker's event fd")
+        self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0", "the dup's epoll set no longer wakes")
+        self.assertEqual(self.do("p"), "0 live=1,1,1,1,1,0 uaf=0")
+
+    def test_a_dup_made_while_released_fails_the_rebuild_and_is_left_alone(self):
+        # The app dups the stand-in while released (it holds the event fd's
+        # number): the rebuild must not dup2 the new worker's file over it.
+        self.start()
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
+        self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("Y"), "0 live=0,0,0,0,0,0 uaf=0")
+        efd, dup, ep = self.number("0"), self.number("-"), self.number("/")
+        ids = self.hold(efd, dup, ep)
+        rep = self.ctl("load")
+        self.assertTrue(rep.startswith("err"), rep)
+        self.assertEqual(ids.changed(), {}, "load")
+
+    def test_without_dups_release_rollback_and_rebuild_leave_the_apps_numbers_alone(self):
+        # The app's epoll set and its stdio stay the files they were at
+        # every step, the moment UCX's close of its event fd returns
+        # (DESTROY_HOOK) included, over three cycles; the set wakes after
+        # each rebuild.
+        hook = os.path.join(self.tmp, "hook-%d" % threading.get_ident())
+        os.mkdir(hook)
+        self.addCleanup(shutil.rmtree, hook, True)
+        for f in ("at", "go"):
+            os.mkfifo(os.path.join(hook, f))
+        self.start(DESTROY_HOOK=hook)
+        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("E"), "0 live=1,1,1,1,1,0 uaf=0")
+        ids = self.hold(self.number("/"), 0, 1, 2)
+        for k in range(3):
+            self.assertEqual(self.ctl("quiesce"), "ok quiesced", k)
+            box = []
+            t = threading.Thread(target=lambda: box.append(self.ctl("release")), daemon=True)
+            t.start()
+            with open(os.path.join(hook, "at"), "rb") as f:
+                self.assertEqual(f.read(1), b"x")
+            self.assertEqual(ids.changed(), {}, "inside the worker destroy, cycle %d" % k)
+            with open(os.path.join(hook, "go"), "wb") as f:
+                f.write(b"g")
+            t.join(30)
+            self.assertTrue(box and box[0].startswith("ok"), box)
+            self.assertEqual(ids.changed(), {}, "release, cycle %d" % k)
+            self.assertTrue(self.ctl("load").startswith("ok"))
+            self.assertEqual(ids.changed(), {}, "load, cycle %d" % k)
+            self.assertTrue(self.ctl("remap").startswith("ok"))
+            self.assertTrue(self.ctl("resume").startswith("ok"))
+            self.assertEqual(ids.changed(), {}, "resume, cycle %d" % k)
+            self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0", "cycle %d" % k)
+            self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0", "cycle %d" % k)
 
     def test_with_kcmp_denied_the_release_refuses_and_the_dup_still_wakes(self):
         # A runtime profile without kcmp: the app's dup of the worker's event
@@ -1292,16 +1426,16 @@ class UcxRelease(unittest.TestCase):
         self.assertEqual(self.do("W"), "0 live=1,1,1,1,1,0 uaf=0")
 
     def test_with_kcmp_denied_at_the_rebuild_a_number_the_app_reused_is_left_alone(self):
-        # kcmp works at the release (the dup is found) and is refused by the
-        # rebuild. Meanwhile the app closed its dup and a pipe of its own took
-        # the number. The rebuild cannot prove the number is still the dup:
-        # it must fail, not dup2 the new worker's event fd over the pipe and
-        # report success.
+        # kcmp works at the release and is refused by the rebuild. While
+        # released the app dup'ed the stand-in, closed the dup and a pipe of
+        # its own took the number. The rebuild cannot prove which numbers are
+        # the stand-in's: it must fail, not dup2 the new worker's event fd
+        # over the pipe and report success.
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         self.assertTrue(self.ctl("release").startswith("ok"))
+        self.assertEqual(self.do("Y"), "0 live=0,0,0,0,0,0 uaf=0")
         self.assertEqual(self.do("r"), "0 live=0,0,0,0,0,0 uaf=0")
         self.assertEqual(self.do("!"), "0 live=0,0,0,0,0,0 uaf=0")
         rep = self.ctl("load")
@@ -1339,34 +1473,30 @@ class UcxRelease(unittest.TestCase):
         self.assertIn("the process must be replaced", rep)
         self.assertEqual(self.do("#"), "2 " + after_first, "remap made UCX objects on half a UCX")
 
-    def test_a_dup_made_in_a_cancel_callback_moves_with_the_event_fd(self):
+    def test_a_dup_made_in_a_cancel_callback_fails_the_release_and_is_left_alone(self):
         # Review of #4188: a dup of the worker's event fd made after the
         # release listed the dups (in the forced close's cancel callback),
-        # watched by a new epoll set. Release, load and resume answered ok,
-        # and the app's watch on that dup never woke again.
+        # watched by a new epoll set. The dup is the app's: it is never
+        # written over, and UCX, half released by then, is never "ok".
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("P"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("<"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
         rep = self.ctl("release", timeout=10)
-        self.assertTrue(rep.startswith("ok"), rep)
-        self.assertEqual(self.do("q"), "1 live=0,0,0,0,0,0 uaf=0")
-        self.assertTrue(self.ctl("load").startswith("ok"))
-        self.assertTrue(self.ctl("remap").startswith("ok"))
-        self.assertTrue(self.ctl("resume").startswith("ok"))
-        self.assertEqual(self.do("~"), "0 live=1,1,0,1,0,0 uaf=0", "restore ok, but the app's dup does not wake")
+        self.assertTrue(rep.startswith("err ucx-efd-aliases:") and "the process must be replaced" in rep, rep)
+        self.assertEqual(self.do("q").split()[0], "1")  # the callback ran
+        self.assertEqual(self.do("j").split()[0], "0", "the dup is not the worker's event fd any more")
+        self.assertIn("the process must be replaced", self.ctl("load"))
 
-    def test_a_dup_stays_with_the_event_fd_when_a_callback_replaces_the_apps_number(self):
+    def test_a_pipe_a_callback_puts_at_the_apps_number_is_left_alone(self):
         # Review of #4188: after a rebuild the app's number is a dup of
-        # UCX's; a cancel callback that puts a file of its own there made
-        # the re-list after the forced closes list dups of that file, and
-        # the app's watched dup was left on the old worker's file.
+        # UCX's; a cancel callback puts a pipe of its own there during the
+        # release. The pipe is never written over, through the rebuild.
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
         self.cycle(rebind=False)
         self.assertEqual(self.do("}"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("P"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("{"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
@@ -1376,8 +1506,7 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(self.ctl("load").startswith("ok"))
         self.assertTrue(self.ctl("remap").startswith("ok"))
         self.assertTrue(self.ctl("resume").startswith("ok"))
-        self.assertEqual(self.do(":"), "0 live=1,1,0,1,0,0 uaf=0")  # no wakeup left from before
-        self.assertEqual(self.do("~"), "0 live=1,1,0,1,0,0 uaf=0", "the app's watched dup does not wake")
+        self.assertEqual(self.do("a"), "0 live=1,1,0,1,0,0 uaf=0", "the app's pipe was replaced")
 
     def test_an_exchange_that_cannot_be_opened_leaves_no_peer_rows(self):
         # Review of #4188: a remap whose exchange file could not be opened
@@ -1714,13 +1843,13 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(rep.startswith("err"), rep)
         self.assertEqual(self.do("a"), "0 live=1,1,0,0,0,0 uaf=0", "the app's pipe was replaced")
 
-    def test_close_on_exec_on_the_event_fd_and_its_dup_survives_a_rebuild(self):
+    def test_close_on_exec_on_the_event_fd_survives_a_rebuild(self):
         # dup2 clears FD_CLOEXEC on the number it writes: a stand-in or the
         # new worker's file at the app's number must keep the flag the app's
         # number had, either way, through the release and the rebuild.
         self.start()
         self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")
+        self.assertEqual(self.do("E"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("o"), "0 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.do("l"), "1 live=1,1,1,1,1,0 uaf=0")
         self.assertEqual(self.ctl("quiesce"), "ok quiesced")
@@ -1736,9 +1865,9 @@ class UcxRelease(unittest.TestCase):
         # The other way round, through a second cycle (the event fd is now a
         # dup of UCX's: the stand-in goes in at once).
         self.assertEqual(self.do("?"), "0 live=1,1,0,1,0,0 uaf=0")
-        self.assertEqual(self.do("l"), "2 live=1,1,0,1,0,0 uaf=0")
+        self.assertEqual(self.do("l"), "0 live=1,1,0,1,0,0 uaf=0")
         self.cycle()
-        self.assertEqual(self.do("l"), "2 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
+        self.assertEqual(self.do("l"), "0 live=1,1,0,1,0,0 uaf=0", "after a second rebuild")
         self.assertEqual(self.do("W"), "0 live=1,1,0,1,0,0 uaf=0")
 
     def test_a_quiesce_that_goes_no_further_leaves_ucx_as_it_was(self):
@@ -1899,39 +2028,6 @@ class UcxRelease(unittest.TestCase):
         self.assertTrue(self.ctl("remap").startswith("ok"))
         self.assertTrue(self.ctl("resume").startswith("ok"))
         self.assertEqual(self.do("s"), "0 live=1,1,0,1,0,0 uaf=0")
-
-    def recycle_release(self):
-        """A release whose forced close cancels a send; the cancel callback
-        closes the app's dup of the worker's event fd and a pipe of the
-        app's takes its number. The release must leave the pipe alone."""
-        self.start()
-        self.assertEqual(self.do("i"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.do("Y"), "0 live=1,1,1,1,1,0 uaf=0")  # the dup, watched by the app's epoll set
-        self.assertEqual(self.do("P"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.do("J"), "0 live=1,1,1,1,1,0 uaf=0")
-        self.assertEqual(self.ctl("quiesce"), "ok quiesced")
-        rep = self.ctl("release", timeout=10)
-        self.assertTrue(rep.startswith("ok"), rep)
-        self.assertEqual(self.do("q"), "1 live=0,0,0,0,0,0 uaf=0")  # the callback ran
-        self.assertEqual(self.do("N"), "0 live=0,0,0,0,0,0 uaf=0", "the release put its stand-in over the app's pipe")
-
-    def test_a_dup_recycled_by_a_cancel_callback_is_never_overwritten(self):
-        # Review of #4188: the callback's pipe took the dup's number after
-        # the release had listed the dup; the release dup2'd its stand-in
-        # over the pipe and reported success.
-        self.recycle_release()
-        self.assertTrue(self.ctl("load").startswith("ok"))
-        self.assertEqual(self.do("N"), "0 live=1,1,0,1,0,0 uaf=0", "the rebuild put the worker's file over the pipe")
-        self.assertTrue(self.ctl("resume").startswith("ok"))
-        self.assertEqual(self.do("e"), "0 live=1,1,0,1,0,0 uaf=0")  # the event fd is the new worker's
-
-    def test_a_failed_load_after_a_recycled_dup_retries_without_leaks(self):
-        self.recycle_release()
-        self.assertEqual(self.do("7"), "0 live=0,0,0,0,0,0 uaf=0")  # the rebuild's memory map fails
-        for i in range(3):
-            self.assertTrue(self.ctl("load").startswith("err"), i)
-            self.assertEqual(self.do("#"), "2 live=1,1,0,0,0,0 uaf=0", "load %d made UCX objects again" % i)
-            self.assertEqual(self.do("N"), "0 live=1,1,0,0,0,0 uaf=0", "the pipe")
 
     def test_a_release_without_fds_for_every_stand_in_changes_nothing(self):
         # Review of #4188: four workers, two fd slots free. The release

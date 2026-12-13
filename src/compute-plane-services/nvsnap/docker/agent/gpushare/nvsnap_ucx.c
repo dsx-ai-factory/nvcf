@@ -2221,6 +2221,22 @@ static void ux_release_eps(void)
     }
 }
 
+/* The app's own dups of a worker's event fd (o's aliases) are numbers the
+ * app owns: the shim never dup2s over them (design 4188-4189 R1'), so a
+ * worker's event fd with any cannot be moved to a rebuilt worker, and the
+ * step that finds them refuses, naming them (code UX_ALIASES_CODE). A
+ * false refusal: the capture falls back. */
+#define UX_ALIASES_CODE "ucx-efd-aliases"
+static void ux_aliases_refusal(char *reply, size_t n, const char *what, int efd, const int *alias, int n_alias)
+{
+    int k = snprintf(reply, n, "err " UX_ALIASES_CODE ": %s: the app holds dup(s)", what);
+    for (int i = 0; i < n_alias && k > 0 && (size_t)k < n; i++)
+        k += snprintf(reply + k, n - k, "%s%d", i ? "," : " ", alias[i]);
+    if (k > 0 && (size_t)k < n)
+        snprintf(reply + k, n - k, " of UCX worker event fd %d, which this library does not write over (the app "
+                 "owns those numbers)", efd);
+}
+
 int nvsnap_ucx_release(char *reply, size_t n)
 {
     if (__atomic_load_n(&ux_poisoned, __ATOMIC_SEQ_CST)) {  /* as in nvsnap_ucx_quiesce: broken for good */
@@ -2265,6 +2281,15 @@ int nvsnap_ucx_release(char *reply, size_t n)
             snprintf(reply, n, "err UCX cannot be released: %s%s: the app's dups of a UCX worker's event fd cannot "
                      "be found, and would stop waking after a rebuild", kcmp ? "kcmp(KCMP_FILE): " : "/proc/self/fd: ",
                      strerror(errno));
+            pthread_mutex_unlock(&ux_mu);
+            return -1;
+        }
+        if (o->u.w.n_alias) {  /* nothing destroyed yet: refused untouched */
+            ux_aliases_refusal(reply, n, "UCX cannot be released (nothing released)", o->u.w.efd, o->u.w.alias,
+                               o->u.w.n_alias);
+            free(o->u.w.alias);
+            o->u.w.alias = NULL;
+            o->u.w.n_alias = 0;
             pthread_mutex_unlock(&ux_mu);
             return -1;
         }
@@ -2351,9 +2376,22 @@ int nvsnap_ucx_release(char *reply, size_t n)
                      strerror(e));
             return -2;
         }
+        if (n_alias) {
+            /* A dup a callback of the forced closes made: never written
+             * over, and UCX is half released already (its endpoints and
+             * rkeys are gone): broken for good, never an "ok" with the
+             * app's dup on a file nothing signals again. */
+            ux_aliases_refusal(reply, n, "UCX release, after its endpoints closed: UCX is half released and never "
+                               "rebuilt; the process must be replaced", o->u.w.efd, alias, n_alias);
+            free(alias);
+            free(epr);
+            __atomic_store_n(&ux_poisoned, 1, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&ux_mu);
+            return -2;
+        }
         free(o->u.w.alias);
         free(o->u.w.epr);
-        o->u.w.alias = alias, o->u.w.n_alias = n_alias;
+        o->u.w.alias = NULL, o->u.w.n_alias = 0;
         o->u.w.epr = epr, o->u.w.n_epr = n_epr;
     }
     for (int k = 0; k < ux_n_objs; k++)
@@ -2367,29 +2405,19 @@ int nvsnap_ucx_release(char *reply, size_t n)
         /* The app's number gets a stand-in eventfd: at once when it is a
          * dup of UCX's (after a rebuild), else when UCX closes it. */
         if (o->u.w.efd >= 0) {
-            /* Each number proven again just before its dup2, after every
-             * callback the forced closes ran (and earlier workers'
-             * destroys): the app may have closed a dup there and got the
-             * number back for a file of its own. One not proven the
-             * worker's file is never touched, and forgotten with its
-             * epoll entries. */
-            int na = 0;
-            for (int i = 0; i < o->u.w.n_alias; i++) {
-                int a = o->u.w.alias[i];
-                if (ux_same_file(a, o->u.w.real_efd) == 1 && ux_dup2_keep_flags(o->u.w.placeholder, a) == 0)
-                    o->u.w.alias[na++] = a;
-                else
-                    ux_epreg_drop(o, a), ux_ulog("worker event fd dup %d: not the worker's file any more: left alone", a);
-            }
-            o->u.w.n_alias = na;
+            /* No app dup is left (refused above). After a rebuild the
+             * app's number is the shim's dup of UCX's file, proven again
+             * just before its dup2 (a callback of the forced closes may
+             * have put a file of its own there: then it is left alone and
+             * forgotten with its epoll entries). Else UCX's own close of
+             * its number puts the stand-in there (close, below). */
             if (o->u.w.real_efd != o->u.w.efd) {
                 int a = o->u.w.efd;
                 if (ux_same_file(a, o->u.w.real_efd) != 1 || ux_dup2_keep_flags(o->u.w.placeholder, a) < 0) {
                     ux_epreg_drop(o, a);
                     ux_ulog("worker event fd %d: not the worker's file any more: left alone", a);
-                    /* A dup of it left stands for it; with none, the app holds no number of it. */
-                    o->u.w.efd = na ? o->u.w.alias[--o->u.w.n_alias] : -1;
-                    if (o->u.w.efd < 0) close(o->u.w.placeholder), o->u.w.placeholder = -1;
+                    o->u.w.efd = -1;  /* the app holds no number of it */
+                    close(o->u.w.placeholder), o->u.w.placeholder = -1;
                 }
             } else
                 ux_keep_fd = o->u.w.efd, ux_keep_with = o->u.w.placeholder;
@@ -2472,9 +2500,18 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
                 return UCS_ERR_IO_ERROR;  /* as any failed step here: UCX work keeps waiting */
             }
             free(nums);
+            if (nal) {  /* the app's dups of the stand-in, made while released: never written over */
+                char why[256];
+                ux_aliases_refusal(why, sizeof(why), "UCX cannot be made again", o->u.w.efd, al, nal);
+                ux_ulog("%s", why + 4);
+                free(al);
+                free(now);
+                return UCS_ERR_IO_ERROR;  /* as any failed step here: UCX work keeps waiting */
+            }
+            free(al);
             free(o->u.w.alias);
-            o->u.w.alias = al;
-            o->u.w.n_alias = nal;
+            o->u.w.alias = NULL;
+            o->u.w.n_alias = 0;
             free(o->u.w.epr);
             o->u.w.epr = now;
             o->u.w.n_epr = nn;
@@ -2482,8 +2519,6 @@ static ucs_status_t ux_rebuild_worker(struct ux_obj *o)
             if (o->u.w.placeholder >= 0 && write(o->u.w.placeholder, &wake, sizeof(wake)) < 0) {}  /* wake a poll */
             o->u.w.real_efd = fd;
             if (fd != o->u.w.efd && ux_dup2_keep_flags(fd, o->u.w.efd) < 0) s = UCS_ERR_IO_ERROR;
-            for (int i = 0; s == UCS_OK && i < o->u.w.n_alias; i++)
-                if (o->u.w.alias[i] != fd && ux_dup2_keep_flags(fd, o->u.w.alias[i]) < 0) s = UCS_ERR_IO_ERROR;
             if (o->u.w.placeholder >= 0) close(o->u.w.placeholder);
             o->u.w.placeholder = -1;
             /* UCX keeps polling fd; the app polls efd and its dups: the same
