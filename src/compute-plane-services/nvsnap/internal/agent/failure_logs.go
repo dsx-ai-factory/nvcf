@@ -41,13 +41,14 @@ func keepFailedCapture(dir string, err error, log *logrus.Entry) error {
 
 func isLogFile(name string) bool { return strings.HasSuffix(name, ".log") }
 
-// moveLegacyToolOutput moves the failed captures' logs an earlier agent
-// kept under a checkpoint directory, this one or an earlier one (all
-// served), into the tool log, and removes the restore work directories it
-// left there.
+// moveLegacyToolOutput moves the tool output an earlier agent kept under a
+// checkpoint directory, this one or an earlier one (all served), into the
+// tool log: failed captures' logs and restored pods' stacks. It removes
+// the restore work directories it left there.
 func (a *Agent) moveLegacyToolOutput() {
 	for _, d := range append([]string{a.config.CheckpointDir}, a.config.PreviousCheckpointDirs...) {
 		migrateLegacyFailedLogs(d, logrus.NewEntry(a.log))
+		migrateLegacyDir(d, legacyDiagnosticsDir, "legacy-diagnostics", logrus.NewEntry(a.log))
 		removeLegacyRestoreWork(d)
 	}
 }
@@ -77,7 +78,17 @@ var legacyMoveStep = func() {}
 // ends with the directory gone. Nothing moves while no tool log is
 // configured. It returns how many files it kept.
 func migrateLegacyFailedLogs(checkpointDir string, log *logrus.Entry) int {
-	root := filepath.Join(checkpointDir, legacyFailedLogsDir)
+	return migrateLegacyDir(checkpointDir, legacyFailedLogsDir, "legacy", log)
+}
+
+// legacyDiagnosticsDir is where agents before the tool log kept restored
+// pods' stacks (py-spy's output), under the served checkpoint directory.
+const legacyDiagnosticsDir = ".diagnostics"
+
+// migrateLegacyDir is migrateLegacyFailedLogs of <checkpointDir>/<dirName>,
+// a file at its top kept under run topRun.
+func migrateLegacyDir(checkpointDir, dirName, topRun string, log *logrus.Entry) int {
+	root := filepath.Join(checkpointDir, dirName)
 	fi, err := os.Lstat(root)
 	if err != nil {
 		return 0
@@ -100,7 +111,7 @@ func migrateLegacyFailedLogs(checkpointDir string, log *logrus.Entry) int {
 		}
 		if d.Type().IsRegular() {
 			rel, _ := filepath.Rel(root, p)
-			run, name := "legacy", rel
+			run, name := topRun, rel
 			if r, rest, ok := strings.Cut(rel, string(filepath.Separator)); ok {
 				run, name = r, strings.ReplaceAll(rest, string(filepath.Separator), "_")
 			}
@@ -130,7 +141,7 @@ func migrateLegacyFailedLogs(checkpointDir string, log *logrus.Entry) int {
 		}
 	}
 	if moved > 0 || dropped > 0 {
-		log.WithFields(logrus.Fields{"files": moved, "notKept": dropped}).Info("moved earlier failed captures' logs from the checkpoint directory into the tool log")
+		log.WithFields(logrus.Fields{"dir": dirName, "files": moved, "notKept": dropped}).Info("moved an earlier agent's tool output from the checkpoint directory into the tool log")
 	}
 	return moved
 }

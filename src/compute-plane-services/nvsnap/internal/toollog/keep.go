@@ -144,6 +144,40 @@ func KeepFile(run, name, src string) (string, error) {
 	return out, nil
 }
 
+// KeepBytes keeps b, a failed run's log the agent read rather than a file
+// (the kernel's fault lines), as name in FailedDir/<run>, within MaxBytes
+// and the run's bound, and returns where; as KeepFile, a same-content copy
+// already there is taken as this one.
+func KeepBytes(run, name string, b []byte) (string, error) {
+	cfg := cur.Load()
+	if cfg == nil {
+		return "", ErrNotConfigured
+	}
+	if _, ok := report.NewLogRef("n", run, "s"); !ok || name == "" || strings.ContainsAny(name, "/\x00") || name == "." || name == ".." {
+		return "", fmt.Errorf("toollog: run %q or name %q is not a plain name", run, name)
+	}
+	parts := [][]byte{b}
+	if len(b) > MaxBytes {
+		parts = bounded(b[:MaxBytes/2], b[len(b)-MaxBytes/2:], int64(len(b)))
+	}
+	capMu.Lock()
+	defer capMu.Unlock()
+	dst, err := privateDir(cfg.dir, FailedDir, run)
+	if err != nil {
+		return "", err
+	}
+	out, _, err := place(dst, name, parts, countRegular(dst) < keptFiles)
+	if err != nil {
+		removeIfEmpty(dst)
+		return "", err
+	}
+	now := time.Now()
+	_ = os.Chtimes(dst, now, now)
+	pruneRuns(filepath.Join(cfg.dir, FailedDir), keptRuns)
+	enforceBounds(cfg.dir, out)
+	return out, nil
+}
+
 func removeIfEmpty(dir string) {
 	if ents, err := os.ReadDir(dir); err == nil && len(ents) == 0 {
 		_ = os.Remove(dir)

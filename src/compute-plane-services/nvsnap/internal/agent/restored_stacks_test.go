@@ -5,6 +5,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -172,5 +174,29 @@ func TestRestoredProcesses(t *testing.T) {
 	}
 	if engineRuns(root, []int{100, 101}) {
 		t.Error("the placeholder alone was taken for a running engine")
+	}
+}
+
+// A restored pod's stacks (py-spy's output, the workload's own words) go
+// to the tool log, under the pod's record, never under the served
+// checkpoint directory.
+func TestSaveRestoredStacks_InTheToolLogOnly(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(toollog.Configure(root, "n0"))
+	ckpt := t.TempDir()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "fn", Name: "p", UID: "uid-1"}}
+	proc := t.TempDir()
+	fakeTasks(t, proc, 7, "python")
+	fakeTasks(t, proc, 8, "python")
+	ref, n := saveRestoredStacks(context.Background(), pod, proc, []int{7, 8},
+		func(int) ([]byte, error) { return []byte("Thread 7: STACKCANARY in train()\n"), nil })
+	if ref.IsZero() || n != 2 || ref.Record() != "uid-1" {
+		t.Fatalf("ref %v, %d processes", ref, n)
+	}
+	if b, err := os.ReadFile(toollog.Path(ref)); err != nil || !strings.Contains(string(b), "STACKCANARY") {
+		t.Errorf("the stacks are not in the tool log: %q %v", b, err)
+	}
+	if canaryUnder(t, ckpt, "STACKCANARY") {
+		t.Error("a file under the checkpoint directory holds the stacks")
 	}
 }

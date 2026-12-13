@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/sirupsen/logrus"
 
 	corev1 "k8s.io/api/core/v1"
@@ -53,7 +54,12 @@ func TestGPUFaultWatch_FailsOnXid(t *testing.T) {
 	w := startGPUFaultWatchAt(path, guardLog())
 	defer w.close()
 	appendFile(t, path, kmsgRecord(7, "eth0: link up")+kmsgRecord(8, xid137))
-	dir := t.TempDir()
+	root := t.TempDir()
+	t.Cleanup(toollog.Configure(root, "n0"))
+	dir := filepath.Join(t.TempDir(), "ck1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	err := w.check(drv, "GPU-aaa\n", dir)
 	if !errors.Is(err, errXidFault) {
 		t.Fatalf("check = %v, want a GPU fault", err)
@@ -61,9 +67,12 @@ func TestGPUFaultWatch_FailsOnXid(t *testing.T) {
 	if got := metricReason(err, codeInternal); got != "gpu_xid" {
 		t.Errorf("reason %q", got)
 	}
-	b, rerr := os.ReadFile(filepath.Join(dir, kernelGPUFaultsLog))
+	b, rerr := os.ReadFile(filepath.Join(root, toollog.FailedDir, "ck1", kernelGPUFaultsLog))
 	if rerr != nil || !strings.Contains(string(b), xid137) {
-		t.Errorf("the kernel's lines are not kept with the logs: %q %v", b, rerr)
+		t.Errorf("the kernel's lines are not kept in the tool log with the capture's logs: %q %v", b, rerr)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Errorf("the capture's served directory holds %v: the kernel's lines go to the tool log only", ents)
 	}
 	// Nothing new since: the next check passes.
 	if err := w.check(drv, "GPU-aaa\n", t.TempDir()); err != nil {

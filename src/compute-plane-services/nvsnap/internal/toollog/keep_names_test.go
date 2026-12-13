@@ -227,3 +227,31 @@ func TestKeepFailed_RunBoundAcrossCalls(t *testing.T) {
 		t.Errorf("the run holds %d files, want %d", n, keptFiles)
 	}
 }
+
+// KeepBytes keeps bytes the agent read as a failed run's file: 0600, in
+// the run's directory, bounded, a rerun finding its copy.
+func TestKeepBytes(t *testing.T) {
+	if _, err := KeepBytes("run", "k.log", []byte("x")); err != ErrNotConfigured {
+		t.Fatalf("no tool log: %v", err)
+	}
+	root := t.TempDir()
+	t.Cleanup(Configure(root, "n0"))
+	p, err := KeepBytes("run", "kernel.log", []byte("xid 79"))
+	if err != nil || p != filepath.Join(root, FailedDir, "run", "kernel.log") {
+		t.Fatalf("%q %v", p, err)
+	}
+	if fi, err := os.Lstat(p); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode %v %v", fi.Mode(), err)
+	}
+	if q, err := KeepBytes("run", "kernel.log", []byte("xid 79")); err != nil || q != p {
+		t.Errorf("a rerun: %q %v, want %q", q, err, p)
+	}
+	big := make([]byte, MaxBytes+100)
+	q, err := KeepBytes("run", "big.log", big)
+	if fi, serr := os.Stat(q); err != nil || serr != nil || fi.Size() > MaxBytes {
+		t.Errorf("a big log kept as %v (%v %v): want at most MaxBytes", fi, err, serr)
+	}
+	if _, err := KeepBytes("../x", "a", nil); err == nil {
+		t.Error("a run that is not a plain name was taken")
+	}
+}

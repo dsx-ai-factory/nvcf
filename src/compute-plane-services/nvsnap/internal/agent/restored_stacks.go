@@ -13,6 +13,7 @@ package agent
 // stopping it, so the dump never changes what it records.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -25,7 +26,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/report"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/rootfsonly"
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/toollog"
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
 )
 
@@ -37,9 +40,6 @@ const (
 	restoredStacksAfter = 90 * time.Second
 	// restoredStacksMax bounds the processes one dump covers.
 	restoredStacksMax = 128
-	// diagnosticsDir, under the checkpoint root, holds the dumps. The
-	// root's walkers skip dot-directories.
-	diagnosticsDir = ".diagnostics"
 )
 
 // pySpyPath is py-spy in the agent image (docker/agent/Dockerfile); a variable for
@@ -75,25 +75,24 @@ func (c *criuAutoRestorer) considerRestoredStacks(ctx context.Context, pod *core
 			log.Warn("CRIU restore: restored pod not Ready after the restore; its engine is already gone, so no stacks are saved")
 			return
 		}
-		dir := filepath.Join(c.a.config.CheckpointDir, diagnosticsDir)
-		if err = os.MkdirAll(dir, 0o700); err != nil {
-			log.WithError(err).Warn("CRIU restore: cannot save the stacks of a restored pod that is not Ready")
+		logRef, n := saveRestoredStacks(ctx, pod, procBase, pids, func(pid int) ([]byte, error) { return pySpyDump(ctx, pid) })
+		if logRef.IsZero() {
+			log.Warn("CRIU restore: cannot save the stacks of a restored pod that is not Ready (no tool log)")
 			return
 		}
-		path := filepath.Join(dir, fmt.Sprintf("%s_%s_%s.txt", pod.Namespace, pod.Name, time.Now().UTC().Format("20060102-150405")))
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) //nolint:gosec // agent-owned directory; names from the pod's namespace and name
-		if err != nil {
-			log.WithError(err).Warn("CRIU restore: cannot save the stacks of a restored pod that is not Ready")
-			return
-		}
-		n := writeRestoredStacks(f, procBase, pids, func(pid int) ([]byte, error) { return pySpyDump(ctx, pid) })
-		if err := f.Close(); err != nil {
-			log.WithError(err).Warn("CRIU restore: cannot save the stacks of a restored pod that is not Ready")
-			return
-		}
-		log.WithFields(map[string]interface{}{"file": path, "processes": n, "restoredAt": restoredAt(pod).UTC().Format(time.RFC3339)}).
+		log.WithFields(map[string]interface{}{"log": logRef.Safe().String(), "processes": n, "restoredAt": restoredAt(pod).UTC().Format(time.RFC3339)}).
 			Warn("CRIU restore: restored pod not Ready after the restore; saved its processes' stacks")
 	}()
+}
+
+// saveRestoredStacks keeps the stacks of pids (py-spy's output: the
+// workload's own words) in the tool log, as the restored-stacks log of
+// the pod's record, never under a served directory, and returns its ref
+// and how many processes it covers.
+func saveRestoredStacks(ctx context.Context, pod *corev1.Pod, procBase string, pids []int, pySpy func(pid int) ([]byte, error)) (report.LogRef, int) {
+	var buf bytes.Buffer
+	n := writeRestoredStacks(&buf, procBase, pids, pySpy)
+	return toollog.WriteBytes(toollog.WithRecord(ctx, string(pod.UID)), "restored-stacks", buf.Bytes()), n
 }
 
 // restoredProcesses returns the processes of the restored container whose

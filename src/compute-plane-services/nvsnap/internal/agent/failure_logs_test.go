@@ -278,12 +278,19 @@ func TestMoveLegacyToolOutput_EveryCheckpointDir(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(work, "restore.log"), []byte("LEGACYCANARY restore"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		diag := filepath.Join(ckpt, legacyDiagnosticsDir)
+		if err := os.MkdirAll(diag, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(diag, "fn_p_20261201-000000.txt"), []byte("LEGACYCANARY stacks"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		ckpts = append(ckpts, ckpt)
 	}
 	a.config.CheckpointDir, a.config.PreviousCheckpointDirs = ckpts[0], ckpts[1:]
 	a.moveLegacyToolOutput()
 	for _, ckpt := range ckpts {
-		for _, d := range []string{legacyFailedLogsDir, legacyRestoreWorkDir} {
+		for _, d := range []string{legacyFailedLogsDir, legacyRestoreWorkDir, legacyDiagnosticsDir} {
 			if _, err := os.Lstat(filepath.Join(ckpt, d)); !os.IsNotExist(err) {
 				t.Errorf("%s is still in the served checkpoint directory %s (%v)", d, ckpt, err)
 			}
@@ -291,6 +298,9 @@ func TestMoveLegacyToolOutput_EveryCheckpointDir(t *testing.T) {
 		if canaryUnder(t, ckpt, "LEGACYCANARY") {
 			t.Errorf("a file under %s holds the canary", ckpt)
 		}
+	}
+	if !canaryUnder(t, filepath.Join(root, toollog.FailedDir, "legacy-diagnostics"), "LEGACYCANARY stacks") {
+		t.Error("the earlier stacks are not in the tool log")
 	}
 }
 
