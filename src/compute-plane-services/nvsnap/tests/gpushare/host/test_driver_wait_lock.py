@@ -260,6 +260,19 @@ static CUmemGenericAllocationHandle imp_new(void)
     close(fd);
     return h;
 }
+/* Does the keeper hold reference slot (an import's fd)? settle: wait up
+ * to 1 s for it to go (a drop is the keeper's, done without a request). */
+static int kheld(int slot, int settle)
+{
+    for (int i = 0;; i++) {
+        int k = 0;
+        pthread_mutex_lock(&klmu);
+        for (int j = 0; j < n_krefs; j++) k |= krefs[j].slot == slot && krefs[j].kind == 'u';
+        pthread_mutex_unlock(&klmu);
+        if (!k || !settle || i == 100) return k;
+        usleep(10000);
+    }
+}
 static int mc_index(CUmemGenericAllocationHandle h)
 {
     for (int i = 0; i < n_mcs; i++) if (mcs[i].app_h == h) return i;
@@ -546,7 +559,7 @@ int main(int argc, char **argv)
         /* While an import's map is in the driver: the app releases it and
          * unmaps something else (which trims released imports). */
         th_h = imp_new();
-        int ufd = imps[0].ufd;
+        int slot = imps[0].uc.kept ? imps[0].uc.slot : -1;
         ST(stub_hold_map, 1);
         pthread_create(&t, NULL, mapper, NULL);
         until(&stub_in_map, 1);
@@ -558,7 +571,7 @@ int main(int argc, char **argv)
         printf("map=%d add=%d release=%d unmap=%d imps=%d mcs=%d maps=%d imp_ok=%d ufd_kept=%d\n", th_r, ra, rr, ru,
                n_imps, n_mcs, n_maps,
                n_maps == 1 && maps[0].imp < n_imps && imps[maps[0].imp].app_h == th_h,
-               n_imps ? imps[0].ufd == ufd && fcntl(ufd, F_GETFD) >= 0 : 0);
+               n_imps ? imps[0].uc.kept && imps[0].uc.slot == slot && kheld(slot, 0) : 0);
         return 0;
     }
     if (!strcmp(c, "quiescemap")) {
@@ -746,17 +759,17 @@ int main(int argc, char **argv)
         /* The app releases an import while its map is in the driver; the
          * map fails. Nothing uses the import then: its fd is closed. */
         th_h = imp_new();
-        int ufd = imps[0].ufd;
+        int slot = imps[0].uc.kept ? imps[0].uc.slot : -1;
         ST(stub_hold_map, 1);
         ST(stub_fail_map, 1);
         pthread_create(&t, NULL, mapper, NULL);
         until(&stub_in_map, 1);
         CUresult rr = w_release(th_h);
-        int kept = fcntl(ufd, F_GETFD) >= 0;
+        int kept = slot >= 0 && kheld(slot, 0);
         ST(stub_hold_map, 0);
         pthread_join(t, NULL);
         printf("map=%d release=%d kept_during=%d closed_after=%d ufd=%d\n", th_r, rr, kept,
-               fcntl(ufd, F_GETFD) < 0, n_imps ? imps[0].ufd : 0);
+               slot >= 0 && !kheld(slot, 1), n_imps ? imps[0].uc.kept : 0);
         return 0;
     }
     if (!strcmp(c, "unbindbind")) {
@@ -947,7 +960,7 @@ class DriverWaitLock(unittest.TestCase):
         out = self.probe("imptrim")
         self.assertEqual((out["map"], out["add"], out["release"], out["unmap"]), ("0", "0", "0", "0"), out)
         self.assertEqual((out["maps"], out["imp_ok"]), ("1", "1"), "the mapping lost its import: %s" % out)
-        self.assertEqual(out["ufd_kept"], "1", "the fd that finds the exporter was closed: %s" % out)
+        self.assertEqual(out["ufd_kept"], "1", "the keeper's fd that finds the exporter was dropped: %s" % out)
 
     def test_quiesce_waits_for_a_map_that_needs_the_state_lock(self):
         out = self.probe("quiescemap")
@@ -1001,13 +1014,13 @@ class DriverWaitLock(unittest.TestCase):
         self.assertEqual((out["mcs"], out["ndev"]), ("1", "1"), "the join was not recorded: %s" % out)
         self.assertEqual((out["mcmaps"], out["maps"], out["untracked"]), ("0", "0", "0"), out)
 
-    def test_failed_map_closes_the_fd_of_an_import_released_meanwhile(self):
+    def test_failed_map_drops_the_keepers_fd_of_an_import_released_meanwhile(self):
         out = self.probe("impfailfd")
         self.assertNotEqual(out["map"], "0", out)
         self.assertEqual((out["release"], out["kept_during"]), ("0", "1"),
-                         "the release closed the fd of an import being mapped: %s" % out)
+                         "the release dropped the keeper's fd of an import being mapped: %s" % out)
         self.assertEqual((out["closed_after"], out["ufd"]), ("1", "0"),
-                         "the fd of a released, never mapped import stayed open: %s" % out)
+                         "the keeper's fd of a released, never mapped import stayed: %s" % out)
 
     def test_unbind_does_not_drop_a_bind_made_after_it(self):
         out = self.probe("unbindbind")

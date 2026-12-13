@@ -947,21 +947,21 @@ rollback.
   the copies cannot be made safe: the tool refuses (a library that answers
   "unknown command": `refused: ... does not know "void"`) and resumes the
   workload, so the capture fails and falls back. An import whose exporter
-  is not found when it is made keeps a copy of its fd (looked up again at
-  `quiesce`), a number in the app's table. Its identity is recorded with
-  the copy: `st_dev` and `st_ino`, and a keeper reference compared with
-  `kcmp` (every driver export is an open of `/dev/nvidiactl`, so the inode
-  alone cannot tell two exports apart). Before the shim closes that number
-  or sends it in a `whose`, it compares. A copy the app closed and reused
-  is neither closed nor sent: the number is left to the app, the loss is
-  logged and counted, and `quiesce` and `release` refuse from then on
-  (`err fd-identity: ...`; the process restarts to be capturable again).
-  With `kcmp` denied (or no keeper reference), a copy whose `st_dev` and
-  `st_ino` still match is unproven, so not ours: it is neither closed nor
-  sent, it stays open until the process exits (pinning the exporter's
-  memory), and `quiesce` and `release` refuse (`err
-  fd-identity-unproven: ...`). A copy replaced between the check and its use is not caught (closing that
-  needs a copy outside the app's table: a follow-up). Accepted limits, all needing an app
+  is not found when it is made keeps no fd in the app's table: the keeper
+  takes the app's fd during the import call into its own table (kind `u`,
+  with the same handoffs as an export). A number in the app's table could
+  be closed and reused by the app between any check and the shim's close,
+  so nothing is ever closed by number there. At `quiesce` the lookup
+  (`whose`) runs in a detached thread the keeper starts, which shares the
+  keeper's table, with a copy the keeper makes there; its sockets and
+  `/proc` reads are numbers there too, and it writes no log (fd 2 there is
+  not the app's stderr). It is waited for 2 min at most; `quiesce` and
+  `void` answer busy while one still holds its copy. Releasing the import drops the
+  keeper's reference. With no keeper (broken, a refused handoff, a fork
+  child), nothing is kept: the import has no known exporter and `quiesce`
+  refuses it (`err import of handle ... has no known exporter (the keeper
+  holds no copy of its fd to ask with)`). `kcmp` being denied changes
+  none of this, and the app's fd count is the same with or without it. Accepted limits, all needing an app
   thread that closes a number it does not own: between the number's
   creation in the shim and the keeper's copy, such a thread could close it
   and put its own file there. The keeper then copies that file, and `kcmp`

@@ -69,6 +69,7 @@ OWN = {
         "ctl_main": "the control thread (its own)",
         "keeper_main": "the keeper thread (its own)",
         "ksend_main": "a handoff's sender thread (its own, detached)",
+        "kwhose_main": "an import lookup thread of the keeper's (its own, detached)",
         "sync_main": "the sync thread (its own)",
         "prefault_main": "a prefault thread (its own, joined)",
         "keep_atfork_child": "atfork child handler: one thread, no cancel",
