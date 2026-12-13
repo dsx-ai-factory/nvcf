@@ -56,7 +56,7 @@ func newCrossBed(t *testing.T) *crossBed {
 	kc := fake.NewSimpleClientset(
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "a", Labels: fv}},
 		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "b", Labels: fv}})
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	regs, err := src.registrationsOf(ctx, kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes"))
 	if err != nil {
 		t.Fatal(err)
@@ -342,7 +342,7 @@ func TestNamespaceMemberRegistrations(t *testing.T) {
 		other := kubeRank("a", "plain", "u-plain", "10.0.0.3", "etcd")
 		return &nscapture.Plan{Namespace: "a", Members: []nscapture.Member{{Pod: etcd}, {Pod: other, GPU: true}, {Pod: p, GPU: true}}}
 	}
-	a := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	a := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	regs, r := a.memberRegistrations(ctx, plan(worker()))
 	if r != nil || len(regs) != 3 || regs[0] != "" || regs[1] != "" || !strings.Contains(regs[2], "10.0.0.1") {
 		t.Fatalf("%q %+v", regs, r)

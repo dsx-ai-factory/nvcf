@@ -141,7 +141,7 @@ func TestWriteRegistrationsRefusesADigitLeadingNameAcrossNamespaces(t *testing.T
 			raw, _ := json.Marshal(spec)
 
 			// The capture refuses it.
-			src := &Agent{dynClient: fakeDyn(workerCR("a", "0w-old", "0w-old", "u-old", true, spec))}
+			src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "0w-old", "0w-old", "u-old", true, spec))}
 			if _, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "0w-old", "u-old", "10.0.0.1", "kubernetes")}); err == nil {
 				t.Errorf("captured a registration naming %q", h)
 			}

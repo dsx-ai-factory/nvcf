@@ -298,3 +298,67 @@ func TestRestoreRefusesANameTheTargetNamespaceShadows(t *testing.T) {
 		t.Errorf("listed b's Services %d times for two ranks, want once", lists)
 	}
 }
+
+// noServices is a client of a cluster with no Services: a capture keeps
+// an empty list, and a restore into another namespace lists one, so a
+// test's cross-namespace restore does not fail closed for unknown
+// Services (errServicesUnknown).
+func noServices() *k8sfake.Clientset { return k8sfake.NewSimpleClientset() }
+
+// A restore into another namespace needs both namespaces' Services:
+// without the capture's list, or when the target's cannot be listed, the
+// whole restore is refused (errServicesUnknown) and the pod cold starts,
+// whatever its registrations name. A restore into the capture's own
+// namespace needs neither.
+func TestCrossNamespaceRestoreWithoutServicesIsRefused(t *testing.T) {
+	ctx := context.Background()
+	capture := func(t *testing.T, kube *k8sfake.Clientset) map[string]string {
+		t.Helper()
+		src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1"))), log: logrus.New()}
+		if kube != nil {
+			src.kubeClient = kube
+		}
+		record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
+		if err != nil {
+			t.Fatalf("capture: %v", err)
+		}
+		return record
+	}
+	restore := func(record map[string]string, ns string, kube *k8sfake.Clientset) error {
+		dst := &Agent{dynClient: fakeDyn(), log: logrus.New()}
+		if kube != nil {
+			dst.kubeClient = kube
+		}
+		_, err := dst.writeRegistrations(ctx, record, []*corev1.Pod{kubeRank(ns, "w-new", "u-new", "10.0.0.2", "kubernetes")})
+		return err
+	}
+	failing := k8sfake.NewSimpleClientset()
+	failing.PrependReactor("list", "services", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("forbidden")
+	})
+
+	unlisted := capture(t, nil)
+	if _, ok := unlisted["kubeServices.a"]; ok {
+		t.Fatalf("a capture without a client kept a Service list: %v", unlisted)
+	}
+	listed := capture(t, noServices())
+	for _, c := range []struct {
+		name   string
+		record map[string]string
+		kube   *k8sfake.Clientset
+	}{
+		{"the capture kept no Service list", unlisted, noServices()},
+		{"the target's Services cannot be listed", listed, failing},
+		{"no client to list the target's Services", listed, nil},
+	} {
+		if err := restore(c.record, "b", c.kube); !errors.Is(err, errServicesUnknown) {
+			t.Errorf("%s: restore into b = %v, want errServicesUnknown", c.name, err)
+		}
+	}
+	if err := restore(listed, "b", noServices()); err != nil {
+		t.Errorf("both lists known: restore into b = %v", err)
+	}
+	if err := restore(unlisted, "a", failing); err != nil {
+		t.Errorf("same namespace, no lists: restore into a = %v", err)
+	}
+}

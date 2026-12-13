@@ -54,7 +54,7 @@ func TestRestoreMovesOnlyThePodsHost(t *testing.T) {
 
 			srcPod := kubeRank("qwen", "qwen", "u-q", "10.0.0.5", "kubernetes")
 			srcPod.Spec.Subdomain = "grp"
-			src := &Agent{dynClient: fakeDyn(workerCR("qwen", "qwen", "qwen", "u-q", true, spec))}
+			src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("qwen", "qwen", "qwen", "u-q", true, spec))}
 			record, err := src.recordRegistrations(ctx, []*corev1.Pod{srcPod})
 			if err != nil {
 				t.Fatal(err)

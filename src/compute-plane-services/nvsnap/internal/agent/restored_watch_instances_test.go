@@ -281,7 +281,7 @@ func v1GroupBed(t *testing.T) (*criuAutoRestorer, *fake.Clientset, *corev1.Pod, 
 			t.Fatal(err)
 		}
 	}
-	data, err := (&Agent{dynClient: srcDyn}).recordRegistrations(ctx, sources)
+	data, err := (&Agent{kubeClient: noServices(), dynClient: srcDyn}).recordRegistrations(ctx, sources)
 	if err != nil {
 		t.Fatal(err)
 	}

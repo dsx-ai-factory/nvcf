@@ -33,7 +33,7 @@ func TestNamespaceRecordKeepsRegistrationsUnderTheV1Key(t *testing.T) {
 // did not keep is not written for.
 func TestNamespaceRestoreWritesRegistrationsInTheNewNamespace(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	regs, err := src.registrationsOf(ctx, kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes"))
 	if err != nil {
 		t.Fatal(err)

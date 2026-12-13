@@ -140,7 +140,7 @@ func kubeGroupRestoreFixture(t *testing.T) (*criuAutoRestorer, *k8sfake.Clientse
 			t.Fatal(err)
 		}
 	}
-	data, err := (&Agent{dynClient: srcDyn}).recordRegistrations(ctx, sources)
+	data, err := (&Agent{kubeClient: noServices(), dynClient: srcDyn}).recordRegistrations(ctx, sources)
 	if err != nil {
 		t.Fatal(err)
 	}

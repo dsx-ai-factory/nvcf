@@ -218,7 +218,7 @@ func TestMovePodAddressesMixedNotationIPv6(t *testing.T) {
 func TestRegistrationsOf(t *testing.T) {
 	ctx := context.Background()
 	pod := kubeRank("a", "worker-x", "u1", "10.0.0.1", "kubernetes")
-	a := &Agent{dynClient: fakeDyn(
+	a := &Agent{kubeClient: noServices(), dynClient: fakeDyn(
 		workerCR("a", "worker-x", "worker-x", "u1", true, workerSpec("10.0.0.1")),
 		workerCR("a", "worker-x-sidecar", "worker-x", "u1", false, workerSpec("10.0.0.1")),
 		workerCR("a", "worker-y", "worker-y", "u2", true, workerSpec("10.0.0.2")), // another pod's
@@ -251,17 +251,17 @@ func TestRegistrationsOfFailsClosed(t *testing.T) {
 		want string
 	}{
 		{"no client", &Agent{}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "no client"},
-		{"not registered", &Agent{dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "has not registered"},
-		{"no address", &Agent{dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "", "kubernetes"), "no IPv4"},
-		{"another address", &Agent{dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, workerSpec("10.0.0.7")))},
+		{"not registered", &Agent{kubeClient: noServices(), dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "has not registered"},
+		{"no address", &Agent{kubeClient: noServices(), dynClient: fakeDyn()}, kubeRank("a", "w", "u1", "", "kubernetes"), "no IPv4"},
+		{"another address", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, workerSpec("10.0.0.7")))},
 			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "serves at 10.0.0.7"},
-		{"a URL at another address", &Agent{dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, func() map[string]any {
+		{"a URL at another address", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u1", true, func() map[string]any {
 			s := workerSpec("10.0.0.1")
 			card := s["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 			card["extra_files"] = []any{map[string]any{"path": "http://10.0.0.8:9090/x"}}
 			return s
 		}()))}, kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "serves at 10.0.0.8"},
-		{"misnamed", &Agent{dynClient: fakeDyn(workerCR("a", "other", "w", "u1", true, workerSpec("10.0.0.1")))},
+		{"misnamed", &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "other", "w", "u1", true, workerSpec("10.0.0.1")))},
 			kubeRank("a", "w", "u1", "10.0.0.1", "kubernetes"), "not named after it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -288,7 +288,7 @@ func TestRecordRegistrationsSkipsOtherRanks(t *testing.T) {
 
 func TestWriteRegistrations(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -326,7 +326,7 @@ func TestWriteRegistrations(t *testing.T) {
 
 func TestWriteRegistrationsFailsClosed(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -338,7 +338,7 @@ func TestWriteRegistrationsFailsClosed(t *testing.T) {
 		t.Error("overwrote another pod's registration")
 	}
 	// A Kubernetes rank whose capture kept nothing.
-	if _, err := (&Agent{dynClient: fakeDyn()}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{placeholder}); err == nil {
+	if _, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn()}).writeRegistrations(ctx, map[string]string{}, []*corev1.Pod{placeholder}); err == nil {
 		t.Error("restored a Kubernetes rank without its registration")
 	}
 	// An etcd rank needs nothing.
@@ -354,7 +354,7 @@ func TestWriteRegistrationsFailsClosed(t *testing.T) {
 
 func TestWriteRegistrationsRefusesASecondReplica(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -415,7 +415,7 @@ func TestWriteRegistrationsIgnoresTheTerminatingSource(t *testing.T) {
 	now := metav1.Now()
 	srcPod.DeletionTimestamp = &now
 	cr := workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.1"))
-	record, err := (&Agent{dynClient: fakeDyn(cr)}).recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
+	record, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn(cr)}).recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "w-old", "u-old", "10.0.0.1", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +537,7 @@ func containerModeRank(ns, name, uid, ip string) *corev1.Pod {
 // still read, for its instance IDs too (identity pool).
 func TestRecordRegistrationsOneKey(t *testing.T) {
 	ctx := context.Background()
-	a := &Agent{dynClient: fakeDyn(
+	a := &Agent{kubeClient: noServices(), dynClient: fakeDyn(
 		workerCR("a", "w0", "w0", "u0", true, workerSpec("10.0.0.1")),
 		workerCR("a", "w1", "w1", "u1", true, workerSpec("10.0.0.2")),
 		workerCR("a", "w2", "w2", "u2", true, workerSpec("10.0.0.3")),
@@ -567,7 +567,7 @@ func TestRecordRegistrationsOneKey(t *testing.T) {
 // the restore, and written once the restore succeeded.
 func TestWriteRegistrationsClaimsBeforeWritesAfter(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(
 		workerCR("a", "lead-old", "lead-old", "u-l", true, workerSpec("10.0.0.1")),
 		workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")),
 	)}
@@ -654,7 +654,7 @@ func TestWriteRegistrationsDeferredDualStackFollower(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpecV6("10.0.0.5", "fd00:0::5")))}
+			src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpecV6("10.0.0.5", "fd00:0::5")))}
 			record, err := src.recordRegistrations(ctx, []*corev1.Pod{dualStack(containerModeRank("a", "wkr-old", "u-w", "10.0.0.5"), "fd00::5")})
 			if err != nil {
 				t.Fatal(err)
@@ -732,7 +732,7 @@ func TestWriteRegistrationsDecidesFromTheDestination(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+			src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
 			record, err := src.recordRegistrations(ctx, []*corev1.Pod{tc.src()})
 			if err != nil {
 				t.Fatal(err)
@@ -807,7 +807,7 @@ func TestWriteRegistrationsAlwaysWaitsForTheRestore(t *testing.T) {
 	ctx := context.Background()
 	srcPod := containerModeRank("a", "wkr-old", "u-w", "10.0.0.5")
 	srcPod.Spec.Containers[0].ReadinessProbe = &corev1.Probe{}
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{srcPod})
 	if err != nil {
 		t.Fatal(err)
@@ -853,7 +853,7 @@ func TestWriteRegistrationsMovesTheURLHostOnly(t *testing.T) {
 	spec := workerSpec("10.0.0.5")
 	card := spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["card_json"].(map[string]any)
 	card["extra_files"] = []any{map[string]any{"path": fmt.Sprintf("http://10.0.0.5:%d%s", port, path)}}
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -906,7 +906,7 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 	for _, e := range spec["data"].(map[string]any)["endpoints"].(map[string]any) {
 		e.(map[string]any)["transport"].(map[string]any)["tcp6"] = "[::ffff:a00:5]:44325/1c4c47d2f1de51/generate"
 	}
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -937,7 +937,7 @@ func TestWriteRegistrationsMovesAnIPv4MappedAddress(t *testing.T) {
 // not its pod's: the restore could not move it.
 func TestRegistrationsOfRefusesAForeignIPv6Address(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w", "w", "u", true, workerSpecV6("10.0.0.5", "fd00::99")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w", "w", "u", true, workerSpecV6("10.0.0.5", "fd00::99")))}
 	if _, err := src.registrationsOf(ctx, dualStack(containerModeRank("a", "w", "u", "10.0.0.5"), "fd00::5")); err == nil {
 		t.Error("a registration serving at another pod's IPv6 address was captured")
 	}
@@ -1101,7 +1101,7 @@ func TestWriteRegistrationsBoundsThePreflight(t *testing.T) {
 	registrationAttemptTimeout = 20 * time.Millisecond
 	defer func() { registrationAttemptTimeout = old }()
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, workerSpec("10.0.0.5")))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")})
 	if err != nil {
 		t.Fatal(err)
@@ -1285,7 +1285,7 @@ func TestRestoreGroup_PublishesRegistrationsAfterTheRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	data, err := (&Agent{dynClient: srcDyn}).recordRegistrations(ctx, sources)
+	data, err := (&Agent{kubeClient: noServices(), dynClient: srcDyn}).recordRegistrations(ctx, sources)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1460,7 +1460,7 @@ func TestCRIUAutoRestore_UnprobedContainerModeRegistersAfterRestore(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
+			src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
 			data, err := src.recordRegistrations(ctx, []*corev1.Pod{containerModeRank("a", "w-old", "u-old", "10.0.0.5")})
 			if err != nil {
 				t.Fatal(err)
@@ -2013,7 +2013,7 @@ func TestUpdateGroupRecordEndsWithinItsBudget(t *testing.T) {
 // a restore that did not run, and its registrations are removed.
 func TestCRIUAutoRestore_RestoredBeforeRestartRouteFailsClosed(t *testing.T) {
 	ctx := context.Background()
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "w-old", "w-old", "u-old", true, workerSpec("10.0.0.5")))}
 	data, err := src.recordRegistrations(ctx, []*corev1.Pod{containerModeRank("a", "w-old", "u-old", "10.0.0.5")})
 	if err != nil {
 		t.Fatal(err)

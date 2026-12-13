@@ -172,7 +172,7 @@ func TestRestoreGroup_MovesAnSGLangPrefillBootstrapHost(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	data, err := (&Agent{dynClient: srcDyn}).recordRegistrations(ctx, sources)
+	data, err := (&Agent{kubeClient: noServices(), dynClient: srcDyn}).recordRegistrations(ctx, sources)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -379,7 +379,7 @@ func TestWriteRegistrationsMovesThePodsNames(t *testing.T) {
 	spec["data"].(map[string]any)["runtime_config"] = map[string]any{"runtime_data": map[string]any{"kv_hint": "tcp://wkr-old.grp.a.svc.cluster.local:5600"}}
 	srcPod := kubeRank("a", "wkr-old", "u-w", "10.0.0.5", "kubernetes")
 	srcPod.Spec.Subdomain, srcPod.Spec.NodeName = "grp", "node-a"
-	src := &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	src := &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
 	record, err := src.recordRegistrations(ctx, []*corev1.Pod{srcPod})
 	if err != nil {
 		t.Fatal(err)
@@ -405,7 +405,7 @@ func TestWriteRegistrationsMovesThePodsNames(t *testing.T) {
 	}
 	// The old node's name in a registration refuses the capture.
 	spec["data"].(map[string]any)["runtime_config"] = map[string]any{"runtime_data": map[string]any{"kv_hint": "tcp://node-a:5600"}}
-	src = &Agent{dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
+	src = &Agent{kubeClient: noServices(), dynClient: fakeDyn(workerCR("a", "wkr-old", "wkr-old", "u-w", true, spec))}
 	if _, err := src.recordRegistrations(ctx, []*corev1.Pod{srcPod}); err == nil {
 		t.Error("a registration naming its node was captured")
 	}

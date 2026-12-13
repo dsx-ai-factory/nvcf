@@ -48,6 +48,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/sirupsen/logrus"
 	"net"
@@ -175,7 +176,7 @@ func (a *Agent) namespaceServices(ctx context.Context, ns string) (names, headle
 	list, err := a.kubeClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		if a.log != nil {
-			a.log.WithError(err).WithField("namespace", ns).Warn("Kubernetes discovery: the namespace's Services could not be listed; a restore into another namespace refuses every host of two to four labels")
+			a.log.WithError(err).WithField("namespace", ns).Warn("Kubernetes discovery: the namespace's Services could not be listed; a restore into another namespace is refused (errServicesUnknown)")
 		}
 		return nil, nil, false
 	}
@@ -261,7 +262,7 @@ func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRe
 // Services of their namespaces, once per namespace (kubeServicesKey).
 // The registrations must fit kubeRegistrationBudget; a namespace's
 // Services that do not fit what is left are not kept, and its restore
-// into another namespace then refuses every host of two to four labels.
+// into another namespace is then refused (errServicesUnknown).
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
@@ -297,7 +298,7 @@ func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (m
 		}
 		if total+len(b) > kubeRegistrationBudget {
 			if a.log != nil {
-				a.log.WithField("namespace", ns).WithField("services", len(names)).Warn("Kubernetes discovery: the namespace's Services do not fit the record; a restore into another namespace refuses every host of two to four labels")
+				a.log.WithField("namespace", ns).WithField("services", len(names)).Warn("Kubernetes discovery: the namespace's Services do not fit the record; a restore into another namespace is refused (errServicesUnknown)")
 			}
 			continue
 		}
@@ -373,6 +374,13 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			old.Services = append(slices.Clip(old.Services), t.names...)
 			old.ServicesListed = old.ServicesListed && t.ok
 			old.TargetHeadless = t.headless
+			if !old.ServicesListed {
+				// Without both namespaces' Services no name can be told
+				// namespace-local or not: the whole restore fails closed
+				// (the pod cold starts), not each name.
+				return nil, fmt.Errorf("rank %d: %w: the Services of namespace %q (captured) or %q (listed now) are not known",
+					i, errServicesUnknown, old.Namespace, to)
+			}
 		}
 		var rank []pendingRegistration
 		for _, o := range regs.Objects {
@@ -1486,6 +1494,11 @@ func judgePlainText(s string, own, place podIdentity) string {
 	}
 	return ""
 }
+
+// errServicesUnknown refuses a restore into another namespace whose
+// capture kept no Service list, or whose target namespace's Services
+// cannot be listed (writeRegistrations).
+var errServicesUnknown = errors.New("a restore into another namespace needs both namespaces' Services")
 
 // podIdentity is what names a pod in a registration: its addresses, and
 // the names Kubernetes gives it (as kubelet writes them into its

@@ -479,9 +479,11 @@ is a group record: a ConfigMap naming every member's checkpoint
    of them resolves there through that Service (`nats.dynamo-system`
    where that namespace has a Service `dynamo-system`), and is refused
    too. When either list failed, the capture's does not fit the
-   registration budget, or it is missing, every name of two to four
-   labels counts as namespace-local. Such a name, with or without a port,
-   is refused, and the instance falls back. The pod's own
+   registration budget, or it is missing, the whole restore into another
+   namespace is refused (`errServicesUnknown`) and the pod cold starts:
+   no name is judged without both lists. A restore into the capture's
+   own namespace needs neither. A namespace-local name, with or without
+   a port, is refused, and the instance falls back. The pod's own
    `<hostname>.<subdomain>` names move, and only when the placeholder's
    namespace has a headless Service named after the subdomain (the only
    kind Kubernetes guarantees the name through); without one, or when
