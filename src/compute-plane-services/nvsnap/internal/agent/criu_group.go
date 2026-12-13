@@ -3894,10 +3894,135 @@ func recordRestored(d map[string]string, id, pods string) bool {
 // recordRestoredPods is recordRestored's naming of the pods alone: what a
 // lone restore writes before its commit, and its undo takes back.
 func recordRestoredPods(d map[string]string, id, pods string) bool {
-	if !recordOf(d, id) || d[groupRestoredPodsKey] == pods {
+	if !recordOf(d, id) || (d[groupRestoredPodsKey] == pods && d[groupRestoredPodsByKey] == "") {
 		return false
 	}
 	d[groupRestoredPodsKey] = pods
+	delete(d, groupRestoredPodsByKey) // committed: no undo takes it back
+	return true
+}
+
+// groupRestoredPodsByKey names the provisional write (its token) that put
+// the current groupRestoredPodsKey value there, until that write's restore
+// commits (commitProvisionalRestoredPods) or is undone
+// (undoProvisionalRestoredPods). Absent, the value is a committed
+// restore's. groupRestoredPodsPrevPrefix+token holds what that write
+// replaced (provisionalPrev), so an undo puts back exactly that, by token,
+// never by comparing values: two provisional writes undone in any order
+// leave the value the last committed restore wrote.
+const (
+	groupRestoredPodsByKey      = "restoredPodsBy"
+	groupRestoredPodsPrevPrefix = "restoredPodsPrev."
+	// provisionalPrevTTL drops the replaced value of a provisional write
+	// whose restore neither committed nor was undone (its agent stopped):
+	// far past any restore's publication.
+	provisionalPrevTTL = 6 * time.Hour
+)
+
+// provisionalPrev is what a provisional write of groupRestoredPodsKey
+// replaced: the value (Had: there was one) and the provisional write that
+// had put it there (By, "" when committed).
+type provisionalPrev struct {
+	Pods string    `json:"pods,omitempty"`
+	Had  bool      `json:"had,omitempty"`
+	By   string    `json:"by,omitempty"`
+	At   time.Time `json:"at"`
+}
+
+func readProvisionalPrev(d map[string]string, w string) (provisionalPrev, bool) {
+	var p provisionalPrev
+	raw, ok := d[groupRestoredPodsPrevPrefix+w]
+	if !ok || json.Unmarshal([]byte(raw), &p) != nil {
+		return p, false
+	}
+	return p, true
+}
+
+func writeProvisionalPrev(d map[string]string, w string, p provisionalPrev) {
+	b, _ := json.Marshal(p)
+	d[groupRestoredPodsPrevPrefix+w] = string(b)
+}
+
+// provisionalRestoredPods is a lone restore's naming of its pods before
+// its commit, as write w: recordRestoredPods, with what it replaced kept
+// under w. false when nothing was written (the pods named already, or the
+// record not of id's capture): then there is nothing to undo.
+func provisionalRestoredPods(d map[string]string, id, pods, w string, now time.Time) bool {
+	if !recordOf(d, id) || d[groupRestoredPodsKey] == pods {
+		return false
+	}
+	for k := range d {
+		if strings.HasPrefix(k, groupRestoredPodsPrevPrefix) {
+			if p, ok := readProvisionalPrev(d, strings.TrimPrefix(k, groupRestoredPodsPrevPrefix)); !ok || now.Sub(p.At) > provisionalPrevTTL {
+				delete(d, k)
+			}
+		}
+	}
+	prev, had := d[groupRestoredPodsKey]
+	writeProvisionalPrev(d, w, provisionalPrev{Pods: prev, Had: had, By: d[groupRestoredPodsByKey], At: now.UTC()})
+	d[groupRestoredPodsKey] = pods
+	d[groupRestoredPodsByKey] = w
+	return true
+}
+
+// undoProvisionalRestoredPods takes back provisional write w: the value w
+// replaced goes back when w's value is still current; when a later
+// provisional write replaced w's value, that write's own replaced value
+// becomes w's, so its undo puts back what w found. A committed value
+// written since stays. false when w left nothing on the record.
+func undoProvisionalRestoredPods(d map[string]string, w string) bool {
+	mine, ok := readProvisionalPrev(d, w)
+	if !ok {
+		return false
+	}
+	delete(d, groupRestoredPodsPrevPrefix+w)
+	if d[groupRestoredPodsByKey] == w {
+		if mine.Had {
+			d[groupRestoredPodsKey] = mine.Pods
+		} else {
+			delete(d, groupRestoredPodsKey)
+		}
+		if mine.By != "" {
+			d[groupRestoredPodsByKey] = mine.By
+		} else {
+			delete(d, groupRestoredPodsByKey)
+		}
+		return true
+	}
+	for k := range d {
+		if !strings.HasPrefix(k, groupRestoredPodsPrevPrefix) {
+			continue
+		}
+		v := strings.TrimPrefix(k, groupRestoredPodsPrevPrefix)
+		if later, ok := readProvisionalPrev(d, v); ok && later.By == w {
+			mine.At = later.At
+			writeProvisionalPrev(d, v, mine)
+		}
+	}
+	return true
+}
+
+// commitProvisionalRestoredPods makes provisional write w committed: its
+// value, current or replaced by a later provisional write, is no longer
+// taken back by anything.
+func commitProvisionalRestoredPods(d map[string]string, w string) bool {
+	if _, ok := d[groupRestoredPodsPrevPrefix+w]; !ok {
+		return false
+	}
+	delete(d, groupRestoredPodsPrevPrefix+w)
+	if d[groupRestoredPodsByKey] == w {
+		delete(d, groupRestoredPodsByKey)
+	}
+	for k := range d {
+		if !strings.HasPrefix(k, groupRestoredPodsPrevPrefix) {
+			continue
+		}
+		v := strings.TrimPrefix(k, groupRestoredPodsPrevPrefix)
+		if later, ok := readProvisionalPrev(d, v); ok && later.By == w {
+			later.By = ""
+			writeProvisionalPrev(d, v, later)
+		}
+	}
 	return true
 }
 

@@ -469,7 +469,12 @@ is a group record: a ConfigMap naming every member's checkpoint
    bookkeeping after it, on either home, and never on a group record the
    leader may not act under. A commit whose reply is lost is decided by
    reading its write token back: there, the restore is committed; not
-   there, or not readable, it is undone.
+   there, or not readable, it is undone. A lone restore names its pod
+   on the group record before its mark, as a provisional write keyed by
+   its own write token (`restoredPodsBy`, with what it replaced under
+   `restoredPodsPrev.<token>`): its undo takes back that write, never
+   whatever value it then sees, so restores undone in any order leave
+   the pods the last committed restore named.
    Every write before it (watches, registrations, marks) first checks the
    attempt still owns the restore and registers its undo; any exit
    without the commit (an error, a NotFound, a takeover) runs the one

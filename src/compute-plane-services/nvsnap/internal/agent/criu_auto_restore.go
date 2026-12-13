@@ -470,13 +470,15 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// group record's naming of the pod. The history and the cleared
 		// counters, which nothing puts back, come after it.
 		entry, now := string(uid)+"/"+container, time.Now()
+		provisional := func(map[string]string) bool { return false }
 		if groupKey != "" && !rec.Failed {
-			var prev string
-			var had, wrote bool
+			// The write's token keys what it replaced: the undo takes back
+			// this write, not whatever value the record holds then.
+			w := newGroupWriteToken()
+			wrote := false
 			if pub.step(func() error {
 				err := c.updateGroupRecord(context.WithoutCancel(ctx), groupKey, func(d map[string]string) bool {
-					prev, had = d[groupRestoredPodsKey]
-					wrote = recordRestoredPods(d, id, entry)
+					wrote = provisionalRestoredPods(d, id, entry, w, now)
 					return wrote
 				})
 				if apierrors.IsNotFound(err) {
@@ -488,20 +490,18 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 					return
 				}
 				if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), groupKey, func(d map[string]string) bool {
-					if d[groupRestoredPodsKey] != entry {
-						return false // written over since: not ours to take back
-					}
-					if had {
-						d[groupRestoredPodsKey] = prev
-					} else {
-						delete(d, groupRestoredPodsKey)
-					}
-					return true
+					return undoProvisionalRestoredPods(d, w)
 				}); uerr != nil && !apierrors.IsNotFound(uerr) {
 					log.WithError(uerr).Warn("CRIU auto-restore: cannot take the undone restore's pod off the group record")
 				}
 			}) != nil {
 				return
+			}
+			provisional = func(d map[string]string) bool {
+				if !wrote {
+					return false
+				}
+				return commitProvisionalRestoredPods(d, w)
 			}
 		}
 		_ = pub.commit(func() error { return a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log) }, func() {
@@ -511,7 +511,8 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 				return
 			}
 			record(func(d map[string]string) bool {
-				changed := clearRestoreCounters(d, id)
+				changed := provisional(d)
+				changed = clearRestoreCounters(d, id) || changed
 				if found {
 					return changed
 				}
