@@ -197,11 +197,15 @@ compared where they live:
 At startup the agent also makes each private directory private whatever
 made it (the kubelet makes a missing hostPath directory 0755): owned by the
 agent's user (root in the chart) and mode 0700, set through a descriptor
-opened with `O_DIRECTORY|O_NOFOLLOW`; it refuses to start if it cannot
-(`Config.SecurePrivateDirs`). The rails pod's script runs with `umask 077`,
-so a fetch's files are 0600 while it runs. The chart also keeps the private
-directories apart from the host directories the agent mounts at their host
-path without a flag (staging, the runtime storage)
+opened with `O_DIRECTORY|O_NOFOLLOW` (a trailing `/` is cleaned first).
+If it cannot (`Config.SecurePrivateDirs`), the agent does not run: it
+stays up and not ready, as for its data on the image filesystem, with the
+result `private_dir_unsafe`, and writes nothing to the tool log. The rails
+pod's script makes each job's own files 0600 (in a `umask 077` subshell)
+before the fetch writes them; the fetch and the data it fetches keep the
+pod's umask. The chart also keeps the private directories apart from the
+host directories the agent mounts at their host path without a flag
+(staging, the runtime storage, the runtime socket's directory)
 (`nvsnap.agent.mountedContainerPaths`).
 
 `cmd/agent/chart_tool_log_test.go` feeds the chart's renders to the
@@ -211,9 +215,12 @@ agent's flag parsing and check: the agent accepts what the chart accepts.
 0700, files 0600, created without following a link. A failed capture's own
 logs (CRIU's `dump.log`) are copied there by it too, under
 `.failed-logs/<capture>`: regular files only, opened without following a
-link, the newest 32 per capture and 20 captures; a name already taken by
-other content gets a numbered suffix, never dropped. Logs an older agent
-kept under `<checkpoint dir>/.failed-logs` are moved there at startup:
+link, at most 32 in a capture's directory across calls, and 20 captures;
+a name already taken by other content gets a numbered suffix. What it
+could not keep (past the bound, an unreadable entry, no usable tool log)
+is counted, and the agent logs how many. Logs an older agent kept under
+`.failed-logs` in a checkpoint directory, the current one or an earlier
+one, are moved there at startup:
 every regular file (top-level ones under `legacy`), each removed once kept;
 links and other entries are removed without being followed, then the
 directory. A move stopped part way finishes on the next start: a file
@@ -221,7 +228,26 @@ already kept with the same content is not kept twice. A
 failed rails fetch's output is kept there the same way; the job files the
 rails pod writes in the rails jobs directory are read and removed at once.
 Job files an older agent left under `<checkpoint dir>/.rails-jobs` are
-removed at startup. Each file holds the tool's stdout and stderr as written, up to
+removed at startup.
+
+A tool that writes files of its own is given a work directory in the tool
+log, never one under a served directory: `toollog.NewWork` makes
+`<tool log dir>/.work/<record>.<step>.<n>` (0700), and the argv builders
+take it as a `*toollog.Work`. CRIU's restore and both `criu net-unlock`
+runs get it as `-W`, with `-o` a plain name in it: CRIU changes to its
+work directory before it opens its log (`criu/crtools.c`), so its log,
+stats and lists land there. The work directory is removed when the run
+ends; a failed run's log is kept in the tool log first, within `MaxBytes`.
+The bounds pass does not count or touch a running tool's work directory,
+and the 7-day sweep removes one a crash left. An earlier agent's
+`<checkpoint dir>/.restore-work` is removed at startup. The one CRIU log
+beside its images is a successful dump's `dump.log`: the checkpoint is the
+tenant's data, which the serve exports by design for restores within the
+tenant, and `ValidateCheckpoint` reads its `stats-dump` there. A failed
+dump's is kept in the tool log and its checkpoint removed. `tool_workdir_test.go` checks the builders' argv,
+their source (an argv with `-D` names `-W` as the `Dir()` of a
+`*toollog.Work` parameter) and, with a fake CRIU, that no served
+directory holds the log while CRIU runs. Each file holds the tool's stdout and stderr as written, up to
 8 MiB in all: past that, the first and last parts, with a line saying how
 much was left out (`toollog.MaxBytes`). The directory as a whole holds at
 most 256 MiB and 1024 files (`toollog.MaxTotalBytes`, `toollog.MaxFiles`):

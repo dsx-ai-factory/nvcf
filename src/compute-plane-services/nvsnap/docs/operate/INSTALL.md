@@ -145,7 +145,8 @@ into pods: the checkpoints and earlier checkpoint directories, the cache,
 staging, overlays, model volumes (when on), node model cache (when on),
 kubelet pods directory and bundle root. It also refuses a cache, staging,
 overlays, model volume (when on), node model cache (when on), runtime
-storage or bundle root path that contains, or lies under,
+storage, runtime socket directory or bundle root path that contains, or
+lies under,
 `/var/lib/nvsnap/tool-logs`: the agent mounts those at their host path,
 beside its tool logs there. With
 `agent.rails.enabled`, the same holds for the rails jobs
