@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -134,5 +135,32 @@ func TestRestorePublish_AnUndoneLoneRestoreLeavesNoHistory(t *testing.T) {
 	}
 	if d := recordChanged(r.before, r.group); len(d) != 0 {
 		t.Errorf("an undone lone restore changed the group record: %v", d)
+	}
+}
+
+// An undo that panics does not stop the others nor the restore's end:
+// each undo runs under its own recover, and the panic does not escape the
+// publication's failure path.
+func TestRestorePublish_EachUndoRunsUnderItsOwnRecover(t *testing.T) {
+	c := &criuAutoRestorer{a: &Agent{}}
+	var ran []string
+	var failedWith error
+	pub := c.beginPublish(context.Background(), publishEnd{failed: func(cause error) { failedWith = cause }}, logrus.NewEntry(logrus.New()))
+	_ = pub.step(func() error { return nil }, func() { ran = append(ran, "first") })
+	_ = pub.step(func() error { return nil }, func() { ran = append(ran, "second"); panic("undo fault") })
+	_ = pub.step(func() error { return errors.New("third refused") }, func() { ran = append(ran, "third") })
+	escaped := func() (v any) {
+		defer func() { v = recover() }()
+		pub.undoUnlessCommitted()
+		return nil
+	}()
+	if escaped != nil {
+		t.Fatalf("an undo's panic escaped the failure path: %v", escaped)
+	}
+	if want := []string{"third", "second", "first"}; !slices.Equal(ran, want) {
+		t.Errorf("undos ran %v, want %v", ran, want)
+	}
+	if failedWith == nil || failedWith.Error() != "third refused" {
+		t.Errorf("the restore ended with %v, want the step's error", failedWith)
 	}
 }

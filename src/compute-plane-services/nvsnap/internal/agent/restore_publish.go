@@ -159,7 +159,8 @@ func (p *restorePublish) commit(write func() error, after ...func()) error {
 
 // undoUnlessCommitted is the publication's only failure path: unless the
 // commit landed, every step's undo runs, last added first, then the
-// restore's end.
+// restore's end. Each undo runs under its own recover (runUndo): one that
+// panics does not keep the others or the end from running.
 func (p *restorePublish) undoUnlessCommitted() {
 	if p.committed {
 		return
@@ -169,9 +170,19 @@ func (p *restorePublish) undoUnlessCommitted() {
 		cause = errNotCommitted
 	}
 	for i := len(p.undo) - 1; i >= 0; i-- {
-		p.undo[i]()
+		p.runUndo(p.undo[i])
 	}
 	if p.end.failed != nil {
 		p.end.failed(cause)
 	}
+}
+
+// runUndo runs undo; a panic in it is logged and goes no further.
+func (p *restorePublish) runUndo(undo func()) {
+	defer func() {
+		if v := recover(); v != nil {
+			p.log.WithField("panic", v).Error("CRIU restore: an undo of a restore that was not committed panicked; the other undos still run")
+		}
+	}()
+	undo()
 }
