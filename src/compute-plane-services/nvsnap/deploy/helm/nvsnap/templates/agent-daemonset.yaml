@@ -40,6 +40,13 @@
 {{- fail (printf "the agent's %s (%s) and its %s (%s) must not contain one another in the agent container: the agent refuses that, that directory is served, %s never is" $pv._0 $pd $kv._0 $d $pv._0) }}
 {{- end }}
 {{- end }}
+{{- range splitList "\n" (include "nvsnap.agent.mountedContainerPaths" $) }}
+{{- $kv := splitn "=" 2 . }}
+{{- $d := printf "%s/" (trimSuffix "/" (clean $kv._1)) }}
+{{- if or (hasPrefix $d $pd) (hasPrefix $pd $d) }}
+{{- fail (printf "the agent's %s (%s) and %s (%s) must not contain one another: both are mounted in the agent container, and %s is the agent's alone" $pv._0 $pd $kv._0 $d $pv._0) }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- $hosts := splitList "\n" (include "nvsnap.agent.privateHostPaths" .) }}
 {{- range $p := $hosts }}

@@ -242,19 +242,23 @@ imagePullSecrets:
        copied by L2 or mounted into pods (the chart side of the agent's
        Config.servedDirs), one "<key>=<path>" per line: the checkpoints,
        the earlier checkpoint directories, the cache, staging, overlays,
-       model volumes, node model cache, kubelet pods directory and bundle
-       root. A data path left to derive is listed only with a dataRoot to
-       derive it from, so a render without one fails where it did before. */ -}}
+       model volumes (with agent.modelVolume on), node model cache (with
+       agent.nodeModelCache on: the agent counts them only then), kubelet
+       pods directory and bundle root. A data path left to derive is listed
+       only with a dataRoot to derive it from, so a render without one
+       fails where it did before. */ -}}
 {{- define "nvsnap.agent.servedHostPaths" -}}
 {{- $hp := .Values.agent.hostPaths }}
 {{- $mc := .Values.agent.nodeModelCache | default dict }}
 {{- $out := list }}
-{{- range $k := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" "nvsnapModels" }}
+{{- $keys := list "checkpoints" "nvsnapCache" "nvsnapStaging" "nvsnapOverlays" }}
+{{- if (.Values.agent.modelVolume).enabled }}{{ $keys = append $keys "nvsnapModels" }}{{ end }}
+{{- range $k := $keys }}
 {{- if or (index $hp $k) $.Values.agent.dataRoot }}
 {{- $out = append $out (printf "agent.hostPaths.%s=%s" $k (include (printf "nvsnap.agent.%sPath" (get (dict "checkpoints" "checkpoints" "nvsnapCache" "cache" "nvsnapStaging" "staging" "nvsnapOverlays" "overlays" "nvsnapModels" "models") $k)) $)) }}
 {{- end }}
 {{- end }}
-{{- if or $mc.root .Values.agent.dataRoot }}
+{{- if and $mc.enabled (or $mc.root .Values.agent.dataRoot) }}
 {{- $out = append $out (printf "agent.nodeModelCache.root=%s" (include "nvsnap.agent.modelCachePath" .)) }}
 {{- end }}
 {{- range splitList "," (include "nvsnap.agent.previousCheckpointDirs" .) }}
@@ -284,6 +288,20 @@ logs (/var/lib/nvsnap/checkpoints, previous-checkpoints/<i>, kubelet-pods,
 {{- end }}
 {{- with .Values.agent.l2.hostBundleRoot }}
 {{- $out = append $out (printf "--webhook-host-bundle-root=%s" .) }}
+{{- end }}
+{{- join "\n" $out }}
+{{- end }}
+
+{{/*
+Other host directories the agent container mounts at their host path,
+which the agent does not compare (it has no flag for them), one
+"<key>=<path>" per line: two mounts must not nest with the agent's
+private directories there either.
+*/}}
+{{- define "nvsnap.agent.mountedContainerPaths" -}}
+{{- $out := list (printf "agent.hostPaths.nvsnapStaging=%s" (include "nvsnap.agent.stagingPath" .)) }}
+{{- with .Values.agent.hostPaths.containerdStorage }}
+{{- $out = append $out (printf "agent.hostPaths.containerdStorage=%s" .) }}
 {{- end }}
 {{- join "\n" $out }}
 {{- end }}

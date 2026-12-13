@@ -475,7 +475,7 @@ TL_HOST_CASES=("agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/checkpoints/.lo
                "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/overlays/logs"
                "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/staging/logs"
                "agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs"
-               "agent.hostPaths.nvsnapModels=/var/lib/kubelet/nvsnap/tool-logs/models"
+               "agent.hostPaths.nvsnapModels=/var/lib/kubelet/nvsnap/tool-logs/models --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false"
                "agent.hostPaths.toolLogs=/var/lib/kubelet/pods/x/logs"
                "agent.hostPaths.toolLogs=/mnt/old-ckpt/logs --set agent.previousCheckpointDirs={/mnt/old-ckpt}"
                "agent.hostPaths.toolLogs=/mnt/bundle/logs --set agent.l2.hostBundleRoot=/mnt/bundle")
@@ -531,7 +531,13 @@ TL_CASES=("reviewer-checkpoints-host|--set agent.dataRoot=/d --set agent.hostPat
           "rails-jobs-host-under-tool-logs|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/tool-logs/jobs"
           "rails-jobs-host-under-cache|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/cache/jobs"
           "rails-jobs-container-cache|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.nvsnapCache=/var/lib/nvsnap/rails-jobs/c"
-          "rails-off-jobs-under-checkpoints|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/checkpoints/jobs")
+          "rails-off-jobs-under-checkpoints|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.railsJobs=/var/lib/kubelet/nvsnap/checkpoints/jobs"
+          "mount-staging-equal|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap/tool-logs"
+          "mount-staging-under|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap/tool-logs/s"
+          "mount-staging-around-rails-jobs|-f $EXAMPLES/values-crio.yaml --set agent.rails.enabled=true --set agent.hostPaths.nvsnapStaging=/var/lib/nvsnap"
+          "tl-in-models-off|-f $EXAMPLES/values-crio.yaml --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/models/logs"
+          "tl-in-models-on|-f $EXAMPLES/values-crio.yaml --set agent.modelVolume.enabled=true --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/models/logs"
+          "tl-in-modelcache-off|-f $EXAMPLES/values-crio.yaml --set agent.nodeModelCache.enabled=false --set agent.hostPaths.toolLogs=/var/lib/kubelet/nvsnap/model-cache/logs")
 i=0
 for kv in "${TL_HOST_CASES[@]}"; do
   TL_CASES+=("host-$i|-f $EXAMPLES/values-crio.yaml --set $kv")
@@ -548,6 +554,8 @@ for c in "${TL_CASES[@]}"; do
   # shellcheck disable=SC2086 # $sets is a list of flags
   if OUT=$(helm template "$RELEASE" "$CHART" --namespace "$NS" $sets 2>&1); then
     verdict=ok
+  elif grep -qF "both are mounted in the agent container" <<<"$OUT"; then
+    verdict=mount
   elif grep -qF "in the agent container" <<<"$OUT"; then
     verdict=container
   elif grep -qF "must not contain one another" <<<"$OUT"; then
@@ -574,7 +582,8 @@ for want in "reviewer-checkpoints-host ok" "reviewer-model-volume-on container" 
             "container-bundle container" "defaults ok" "prefix-sibling ok" "host-0 host" "host-10 host" \
             "rails-jobs-default ok" "rails-jobs-host-under-checkpoints host" "rails-jobs-host-around-checkpoints host" \
             "rails-jobs-host-under-tool-logs host" "rails-jobs-host-under-cache host" "rails-jobs-container-cache container" \
-            "rails-off-jobs-under-checkpoints ok"; do
+            "rails-off-jobs-under-checkpoints ok" "mount-staging-equal mount" "mount-staging-under mount" \
+            "mount-staging-around-rails-jobs mount" "tl-in-models-off ok" "tl-in-models-on host" "tl-in-modelcache-off ok"; do
   python3 -c 'import json, sys; c = {x["name"]: x["chart"] for x in json.load(open(sys.argv[1]))}; n, v = sys.argv[2].split(); sys.exit(0 if c.get(n) == v else "%s: chart says %s, want %s" % (n, c.get(n), v))' "$TL_FIXTURE" "$want" \
     || fail "tool log case verdict"
 done

@@ -18,9 +18,10 @@ import (
 
 // chartToolLogCase is one helm render of scripts/test-helm-chart.sh: the
 // chart's verdict on the tool log directory (ok; container: it nests with
-// a directory the agent serves, in the agent container; host: on the
-// host only) and the agent args and env a chart without that check
-// renders.
+// a directory the agent serves, in the agent container; mount: with a
+// directory the agent mounts but has no flag for (staging), in the agent
+// container; host: on the host only) and the agent args and env a chart
+// without that check renders.
 type chartToolLogCase struct {
 	Name  string            `json:"name"`
 	Helm  string            `json:"helm"`
@@ -32,8 +33,9 @@ type chartToolLogCase struct {
 // The chart accepts a tool log directory exactly when the agent does, as
 // far as the agent can see: the agent, given what the chart renders,
 // refuses exactly the cases the chart refuses for the agent container,
-// and accepts those it accepts and those it refuses on the host only
-// (host directories the agent knows by no path of its own). The
+// and accepts those it accepts, those it refuses on the host only (host
+// directories the agent knows by no path of its own) and those it
+// refuses for a mount the agent has no flag for (staging). The
 // reviewer's cases: checkpoints on the host at /var/lib/nvsnap (both
 // accept) and model volumes at /var/lib/nvsnap (both refuse).
 func TestChartAndAgentAgreeOnToolLogDir(t *testing.T) {
@@ -75,7 +77,7 @@ func TestChartAndAgentAgreeOnToolLogDir(t *testing.T) {
 		log.SetOutput(io.Discard)
 		configurePodHolds(&cfg, func(k string) string { return c.Env[k] }, logrus.NewEntry(log))
 		agentErr := cfg.CheckToolLogDir()
-		chartAccepts := c.Chart == "ok" || c.Chart == "host"
+		chartAccepts := c.Chart == "ok" || c.Chart == "host" || c.Chart == "mount"
 		if (agentErr == nil) != chartAccepts {
 			t.Errorf("%s (%s): the chart says %s, the agent: %v", c.Name, c.Helm, c.Chart, agentErr)
 		}
