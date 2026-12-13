@@ -46,6 +46,7 @@ Run: python3 -I tests/gpushare/host/test_import_keeper.py
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -84,7 +85,15 @@ static void touch(int fd, const char *how)
         snprintf(touched_how, sizeof(touched_how), "%s", how);
     }
 }
-static int hk_close(int fd) { touch(fd, "close"); return close(fd); }
+/* Race hook: after each close of the shim's (see "leasefork"). */
+static void (*after_close)(int fd);
+static int hk_close(int fd)
+{
+    touch(fd, "close");
+    int r = close(fd);
+    if (after_close) after_close(fd);
+    return r;
+}
 static int hk_dup2(int a, int b) { touch(b, "dup2"); return dup2(a, b); }
 static int hk_dup3(int a, int b, int f) { touch(b, "dup3"); return dup3(a, b, f); }
 static ssize_t hk_write(int fd, const void *b, size_t n) { touch(fd, "write"); return write(fd, b, n); }
@@ -284,6 +293,71 @@ static pid_t fake_peer(int *accepted_r, int *go_w)
     *accepted_r = acc[0], *go_w = go[1];
     return k;
 }
+/* A fork race at a shim close (after_close): the closing thread pauses
+ * right after it closes number fd (gate 1) until the app has opened a file
+ * there and forked (gate 2). Only on the thread named by fr_on. */
+static volatile int fr_armed, fr_state, fr_num = -1;
+static __thread int fr_me;
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void fr_after_close(int fd)
+{
+    if (!fr_armed || !(fr_me || ctl_thread) || (fr_num >= 0 && fd != fr_num)) return;
+    fr_armed = 0;
+    __atomic_store_n(&fr_num, fd, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&fr_state, 1, __ATOMIC_SEQ_CST);
+    double t0 = now_s();
+    while (__atomic_load_n(&fr_state, __ATOMIC_SEQ_CST) != 2 && now_s() - t0 < 5) usleep(1000);
+}
+/* The app, while the shim's thread waits at gate 1: opens pipes until one
+ * lands at the freed number (ordinary opens: the lowest free number),
+ * forks, and the child says whether that pipe is still its file. Prints
+ * "<what>_num=N app_pipe_num=M child_app_pipe_kept=K parent_pipe_ok=P". */
+static int fr_fork_check(const char *what)
+{
+    double t0 = now_s();
+    while (__atomic_load_n(&fr_state, __ATOMIC_SEQ_CST) != 1 && now_s() - t0 < 5) usleep(1000);
+    if (fr_state != 1) { printf("hook_ran=0\n"); return 3; }
+    int n = fr_num, p[2] = { -1, -1 };
+    for (int tries = 0; tries < 64; tries++) {
+        if (pipe2(p, O_CLOEXEC)) return 3;
+        if (p[0] == n || p[1] == n) break;
+    }
+    int mine = p[0] == n ? p[0] : p[1];
+    struct stat s0;
+    if (mine != n || fstat(mine, &s0)) { printf("app_pipe_at_num=0\n"); return 3; }
+    int res[2];
+    if (pipe(res)) return 3;
+    pid_t k = fork();
+    if (!k) {
+        struct stat s1;
+        char o[8];
+        snprintf(o, sizeof(o), "%d", fstat(mine, &s1) == 0 && s1.st_ino == s0.st_ino && s1.st_dev == s0.st_dev);
+        if (write(res[1], o, strlen(o) + 1) < 0) _exit(4);
+        _exit(0);
+    }
+    __atomic_store_n(&fr_state, 2, __ATOMIC_SEQ_CST);
+    close(res[1]);
+    char o[8] = "";
+    if (read(res[0], o, sizeof(o) - 1) < 0) return 4;
+    int st = 0;
+    waitpid(k, &st, 0);
+    printf("%s_num=%d app_pipe_num=%d child_app_pipe_kept=%s parent_pipe_ok=%d child_status=%d\n", what, n, mine, o,
+           is_pipe(mine), st);
+    return 0;
+}
+static void *send_cmd(void *a)
+{
+    char r[256];
+    fr_me = 1;
+    ctl((const char *)a, r, sizeof(r));
+    return NULL;
+}
+static void *start_ctl_thread(void *a)
+{
+    fr_me = 1;
+    start_ctl();
+    return a;
+}
 static void *importer(void *arg)
 {
     CUmemGenericAllocationHandle h = 0;
@@ -351,7 +425,7 @@ int main(int argc, char **argv)
     if (!strcmp(c, "nokeeper")) {
         start_ctl();
         kset(KS_BROKEN, "test: no keeper");
-        int n0 = fdlist(NULL);
+        int n0 = settled_count();  /* no number of a starting thread of the shim in it */
         CUmemGenericAllocationHandle h = 0;
         if (imp_one(&h)) return 3;
         int n1 = fdlist(NULL);
@@ -629,6 +703,42 @@ int main(int argc, char **argv)
                touched_fd, touched_how[0] ? touched_how : "none", changed, cst, all);
         return 0;
     }
+    if (!strcmp(c, "leasefork")) {
+        /* An ordinary app: the control thread ends a lease ("resume" after
+         * "hold"); between its close of the lease pidfd and anything after
+         * it, an app thread opens a pipe (it lands at the freed number) and
+         * another forks. The child's atfork handler must not close the
+         * app's pipe. (The review's probe of 35c526d73.) */
+        start_ctl();
+        settled_count();
+        if (ctl("hold", rep, sizeof(rep)) || strcmp(rep, "ok held")) { printf("hold=%s\n", rep); return 3; }
+        fr_num = lease_fd;
+        after_close = fr_after_close;
+        fr_armed = 1;  /* only that number, only on the control thread */
+        pthread_t t;
+        pthread_create(&t, NULL, send_cmd, "resume");  /* the control thread closes it (ctl_thread) */
+        int r = fr_fork_check("lease");
+        pthread_join(t, NULL);
+        return r;
+    }
+    if (!strcmp(c, "listenfork")) {
+        /* start_ctl fails (its name is taken: bind EADDRINUSE) and closes
+         * the control socket it made; between that close and anything
+         * after it, the app opens a pipe there and forks. */
+        struct sockaddr_un a;
+        socklen_t len = sock_addr(getpid(), &a);
+        int squat = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (squat < 0 || bind(squat, (struct sockaddr *)&a, len)) return 3;
+        settled_count();
+        after_close = fr_after_close;
+        fr_armed = 1;
+        pthread_t t;
+        pthread_create(&t, NULL, start_ctl_thread, NULL);
+        int r = fr_fork_check("listen");
+        pthread_join(t, NULL);
+        printf("listen_fd_after=%d\n", listen_fd);
+        return r;
+    }
     if (!strcmp(c, "forkchild")) {
         /* The parent holds its control socket and a lease. In the fork
          * child, both numbers are free as fork returns (closed in the
@@ -822,6 +932,49 @@ class ImportKeeper(unittest.TestCase):
         closed when the request ends. See docs/design/GPUSHARE.md, Known
         limits, "fd ownership (R1')"."""
         print("peer:", self.probe("peerreuse"))
+
+    # A shim fd held in a global is swapped to -1 before it is closed
+    # (shim_fd_close): a fork at any instant sees the open fd or -1.
+
+    def check_fork_at_close(self, case, what):
+        out = self.probe(case)
+        self.assertEqual(out["%s_num" % what], out["app_pipe_num"], "the app's pipe is not at the freed number: %s" % out)
+        self.assertEqual(out["child_status"], "0", out)
+        self.assertEqual(out["parent_pipe_ok"], "1", out)
+        self.assertEqual(out["child_app_pipe_kept"], "1",
+                         "the fork child's atfork handler closed the app's file at the %s's old number: %s" % (what, out))
+        return out
+
+    def test_fork_while_a_lease_ends_keeps_the_childs_app_file(self):
+        self.check_fork_at_close("leasefork", "lease")
+
+    def test_fork_while_a_failed_start_closes_its_socket_keeps_the_childs_app_file(self):
+        out = self.check_fork_at_close("listenfork", "listen")
+        self.assertEqual(out["listen_fd_after"], "-1", out)
+
+    def test_shim_fds_in_globals_are_closed_only_through_shim_fd_close(self):
+        """Source guard: a close() of a file-scope fd variable (static int
+        x = -1, a static struct array with an fd field, a __thread copy)
+        anywhere but in shim_fd_close fails, in every C file of the
+        libraries."""
+        bad, seen = [], set()
+        for name in ("gpushare.c", "nvsnap_ibv.c", "nvsnap_rdma_users.c"):
+            with open(os.path.join(F.SRC, name)) as f:
+                src = f.read()
+            src = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), src, flags=re.S)
+            src = re.sub(r"//[^\n]*", "", src)
+            names = set(re.findall(r"^static (?:__thread |volatile )*int (\w+) = -1;", src, re.M))
+            names |= set(re.findall(r"^static struct \{[^}]*\bint fd;[^}]*\} (\w+)\[", src, re.M))
+            seen |= names
+            helper = re.search(r"^static void shim_fd_close\(int \*v\)\n\{.*?^\}", src, re.M | re.S)
+            if helper:
+                src = src[:helper.start()] + "\n" * helper.group(0).count("\n") + src[helper.end():]
+            for m in re.finditer(r"\bclose\s*\(([^;]*?)\)\s*[;,)]", src):
+                base = re.match(r"\s*\(?\s*(\w+)", m.group(1))
+                if base and base.group(1) in names:
+                    bad.append("%s:%d: close(%s)" % (name, src.count("\n", 0, m.start()) + 1, m.group(1)))
+        self.assertTrue({"lease_fd", "listen_fd", "evs"} <= seen, "the guard no longer finds the shim's fd globals: %s" % seen)
+        self.assertEqual(bad, [], "close of a shim fd global outside shim_fd_close: %s" % bad)
 
     def test_fork_child_frees_the_inherited_control_fds_before_app_code(self):
         out = self.probe("forkchild")

@@ -186,6 +186,20 @@ static unsigned n_roots;
 static char imex_path[64];                      /* channel libcuda subscribed to */
 static pthread_mutex_t imex_mu = PTHREAD_MUTEX_INITIALIZER;
 static int (*real_ioctl)(int, unsigned long, ...);
+/* A shim-owned fd kept in a global or static variable (lease_fd,
+ * listen_fd, evs[].fd) is released only here: the variable is swapped to
+ * -1 before the number is closed. A fork at any instant then sees the
+ * open fd (shim-owned; the child's atfork handler closes its copy) or -1,
+ * never a number already freed, which another thread may have reused for
+ * a file of the app's. Such a variable is set only with the fd already
+ * open. tests/gpushare/host/test_import_keeper.py checks that no other
+ * close() of one is in the source. */
+static void shim_fd_close(int *v)
+{
+    int f = __atomic_exchange_n(v, -1, __ATOMIC_SEQ_CST);
+    if (f >= 0) close(f);
+}
+
 /* OS events the shim registered for imports after a restore, by client
  * (see ioctl); closed at "release". */
 static struct { uint32_t h; int fd; } evs[16];
@@ -4194,7 +4208,7 @@ static void do_release(char *reply, size_t n, const char *args)
     for (int i = 0; r == CUDA_SUCCESS && i < n_lmaps; i++) lmaps[i].ckpt = 1;
     if (r == CUDA_SUCCESS) {  /* our import events (see ioctl): CRIU cannot dump them */
         pthread_mutex_lock(&imex_mu);
-        for (int i = 0; i < n_evs; i++) close(evs[i].fd);
+        for (int i = 0; i < n_evs; i++) shim_fd_close(&evs[i].fd);
         n_evs = 0;
         pthread_mutex_unlock(&imex_mu);
     }
@@ -5080,8 +5094,7 @@ static pid_t expiry_pid;
 
 static void lease_end(void)
 {
-    if (lease_fd >= 0) close(lease_fd);
-    lease_fd = -1;
+    shim_fd_close(&lease_fd);
     lease_pid = 0;
 }
 
@@ -5109,7 +5122,7 @@ static int lease_take(int s, char *why, size_t n)
         if (fd < 0 && !gone) snprintf(why, n, "pidfd_open: %s", strerror(errno));
     }
     if (fd >= 0) {
-        lease_fd = fd;
+        __atomic_store_n(&lease_fd, fd, __ATOMIC_SEQ_CST);
         lease_pid = c.pid;
         return 0;
     }
@@ -5742,9 +5755,8 @@ static void *ctl_main(void *arg)
 static pthread_mutex_t smu = PTHREAD_MUTEX_INITIALIZER;
 static void ctl_atfork_child(void)
 {
-    if (listen_fd >= 0) close(listen_fd);
-    if (lease_fd >= 0) close(lease_fd);
-    listen_fd = lease_fd = -1;
+    shim_fd_close(&listen_fd);
+    shim_fd_close(&lease_fd);
     lease_pid = expiry_pid = 0;
     pthread_mutex_init(&smu, NULL);  /* another thread may have held it */
 }
@@ -5759,7 +5771,7 @@ static void start_ctl(void)
         struct sockaddr_un a;
         socklen_t len = sock_addr(getpid(), &a);
         /* An inherited one is closed in ctl_atfork_child, or forgotten. */
-        listen_fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        __atomic_store_n(&listen_fd, socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0), __ATOMIC_SEQ_CST);
         pthread_t t;
         static int handled;  /* the fault handler: once per process image */
         if (!handled) handled = 1, __atomic_store_n(&fault_handler_due, 1, __ATOMIC_SEQ_CST);
@@ -5774,8 +5786,7 @@ static void start_ctl(void)
             ctl_pid = getpid();
         } else {
             int e = errno;
-            if (listen_fd >= 0) close(listen_fd);  /* its own, made above: the next use tries again */
-            listen_fd = -1;
+            shim_fd_close(&listen_fd);  /* its own, made above: the next use tries again */
             logf_("control socket: %s", strerror(e));
         }
     }

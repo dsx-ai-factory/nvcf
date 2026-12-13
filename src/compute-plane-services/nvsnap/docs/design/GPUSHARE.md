@@ -918,7 +918,13 @@ rollback.
   lease pidfd it inherited in the shim's `pthread_atfork` child handler,
   which runs before any app code in the child, so no app file can be at
   those numbers yet; the child starts its own control socket on first use
-  (fork-started CUDA workers need it). Limits:
+  (fork-started CUDA workers need it). A shim fd kept in a global (the
+  control socket, the lease pidfd, the IMEX OS events) is released only
+  through `shim_fd_close`, which sets the variable to -1 before it closes
+  the number: a fork at any instant sees the open fd or -1, never a number
+  already freed that an app thread may have just opened a file at
+  (`test_import_keeper.py`: `leasefork`, `listenfork`, and a source check
+  that no other `close` of such a variable exists). Limits:
   - An app that closes a number it does not own (a double close, or a
     `close_range` without an `exec`) can take a shim-owned slot, and the
     shim may then act on the app's file there: close it when a lease
