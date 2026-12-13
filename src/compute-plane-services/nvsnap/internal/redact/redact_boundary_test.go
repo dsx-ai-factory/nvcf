@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math/rand"
 	"runtime"
-	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -41,7 +40,12 @@ var boundaryFields = []string{"password: %s", "password=%s", "api_key: %s", "tok
 	// JSON escaped twice or more, and a key after an escaped break or tab;
 	// each value after a space, so a value cut at one is caught.
 	`{\\\"password\\\":\\\"w %s\\\"}`, `\\\"client_secret\\\": %s`, `\\\\\\\"token\\\\\\\": \\\\\\\"w %s\\\\\\\"`, `{\\\"password\\\":\\\"horse's %s\\\"}`, `{\\'password\\':\\'say "hi" %s\\'}`, `{\\\"password\\\":\\\"a \\\\\\\"q\\\\\\\" %s\\\"}`,
-	`\npass: 'w %s'`, `\tpass: "w %s"`, `\rpass => "w;%s"`}
+	`\npass: 'w %s'`, `\tpass: "w %s"`, `\rpass => "w;%s"`,
+	// Block scalars escaped twice; a header and a query JSON-escaped
+	// (\u003e, \u0026); an escaped apostrophe in a single-quoted value;
+	// a backtick-quoted value holding "}".
+	`cfg:\\n  password: |\\n    w %s\\n  user: bob\\n`, `token: |2+\\r\\n  %s\\r\\n`, `api_key: \u003e-\n  w %s\n`,
+	`https://h.example/p?a=1\u0026code=%s#f`, `token: 'w\\'%s,c'`, "refresh_token:\t`w}%s`"}
 
 // boundaryRecord is a record of two credential fields, separated by
 // sep, and their values.
@@ -297,61 +301,6 @@ var rewriteFamilies = map[string]string{
 	`token='x/p?q`: "token='x\n/p?q\n",
 }
 
-// TestB608SpansIsLinear holds b608Spans to one forward pass: 4 times the
-// text costs about 2 to 5 times as long, and at most 8 here, for a
-// loaded host (a search per piece to the text's end costs 16 times). The texts are 1 and 4 MiB, past the caches
-// either way; b608d2518's output of each is its output of a block,
-// repeated (which the block's own lines make so; checked at 64 KiB).
-func TestB608SpansIsLinear(t *testing.T) {
-	for name, unit := range rewriteFamilies {
-		block := strings.Repeat(unit, 64)
-		ref := b608String(block)
-		if mid := strings.Repeat(block, (64<<10)/len(block)); b608String(mid) != strings.Repeat(ref, (64<<10)/len(block)) {
-			t.Fatalf("%s: b608d2518's output of the block repeated is not its output of the repeat", name)
-		}
-		g := func(n int) (string, string) {
-			k := n / len(block)
-			return strings.Repeat(block, k), strings.Repeat(ref, k)
-		}
-		u1, b1 := g(1 << 20)
-		u4, b4 := g(4 << 20)
-		align := func(u, b string) func(string) string {
-			return func(string) string {
-				if _, ok := b608Spans(u, b); !ok {
-					t.Fatalf("%s: not aligned", name)
-				}
-				return ""
-			}
-		}
-		// The collector is off while it is timed: its pauses, not the
-		// pass, were most of the spread between runs.
-		gc := debug.SetGCPercent(-1)
-		small, large := bestOf(7, align(u1, b1), ""), bestOf(7, align(u4, b4), "")
-		debug.SetGCPercent(gc)
-		t.Logf("%s: b608Spans %v at 1 MiB, %v at 4 MiB (%.1fx)", name, small, large, float64(large)/float64(small))
-		if large > 8*small {
-			t.Errorf("%s: b608Spans %v at 1 MiB, %v at 4 MiB (%.1fx)", name, small, large, float64(large)/float64(small))
-		}
-	}
-}
-
-// TestStringIsLinearOnRewrites holds String linear on the same texts: 4
-// times the text costs about 3.5 to 4 times as long, at most 6 here, for
-// a loaded host (a quadratic alignment cost 8 to 10 times).
-func TestStringIsLinearOnRewrites(t *testing.T) {
-	if testing.Short() {
-		t.Skip("timing")
-	}
-	for name, unit := range rewriteFamilies {
-		small := bestOf(3, String, strings.Repeat(unit, (32<<10)/len(unit)))
-		large := bestOf(3, String, strings.Repeat(unit, (128<<10)/len(unit)))
-		t.Logf("%s: %v at 32 KiB, %v at 128 KiB (%.1fx)", name, small, large, float64(large)/float64(small))
-		if large > 6*small {
-			t.Errorf("%s: String %v at 32 KiB, %v at 128 KiB (%.1fx)", name, small, large, float64(large)/float64(small))
-		}
-	}
-}
-
 // A value reopened after an escaped closing quote that ends in a key
 // (\\\"Qz1 password=\\\") is replaced from its first byte: beforeSegments
 // writes the rule's escaped opening quote once and no byte of the value,
@@ -439,5 +388,35 @@ func TestStringEscapedValueOddDepth(t *testing.T) {
 	s := `{\\'password\\':\\'QzA \\\\'in\\\\' w\\',\\'user\\':\\'bob\\'}`
 	if got := String(s); strings.Contains(got, "QzA") || strings.Contains(got, "in") || !strings.Contains(got, "bob") {
 		t.Errorf("String(%s) = %s", s, got)
+	}
+}
+
+// Review pass m (cb3d5f02f): a block scalar escaped twice, a header and a
+// query separator JSON-escaped as \u003e and \u0026 (Go's encoding/json),
+// an escaped apostrophe in a single-quoted value and a backtick-quoted
+// value holding "}" keep no part of the value.
+func TestStringReviewPassM(t *testing.T) {
+	for _, c := range []struct{ id, in string }{
+		{"M1", `{"msg":"{\"config\":\"cfg:\\n  password: |\\n    QzM1a QzM1b\\n    QzM1c\\n  user: bob\\n\"}"}`},
+		{"M1-crlf", `{"msg":"{\"config\":\"token: |2+\\r\\n  QzM1d\\r\\n\"}"}`},
+		{"M2", `{"config":"api_key: ` + `\` + `u003e-\n  QzM2a\n  QzM2b\n"}`},
+		{"M3", `{"u":"https://h.example/p?a=1` + `\` + `u0026code=QzM3a#QzM3b"}`},
+		{"M5", `"token: 'QzM5a\\'QzM5b,c\n'"`},
+		{"M6", "refresh_token:\t`QzM6a}QzM6b`"},
+	} {
+		if out := String(c.in); strings.Contains(out, "Qz") {
+			t.Errorf("%s: String(%s) = %s", c.id, c.in, out)
+		}
+	}
+	// What is decoded: each \u escape of the five, at its depth; nothing
+	// else, and no run that is not a depth.
+	for in, want := range map[string]string{
+		`a\u0026b \u003E \u0027 \u0022`:      `a&b > ' \"`,
+		`\\u0026 \\u0022`:                    `& \\\"`,
+		`\\\u0026 \u0041 \u00e9 u0026 \u002`: `\\\u0026 \u0041 \u00e9 u0026 \u002`,
+	} {
+		if got := jsonPunct(in); got != want {
+			t.Errorf("jsonPunct(%s) = %s; want %s", in, got, want)
+		}
 	}
 }

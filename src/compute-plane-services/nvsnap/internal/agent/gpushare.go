@@ -28,7 +28,6 @@ package agent
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -267,9 +266,12 @@ func runTool(cmd *exec.Cmd, args []string) (string, error) {
 	killGroupOnCancel(cmd)
 	// Stdout only is returned (the GPU map is read from it); stderr joins
 	// it in the error so a failure carries the tool's own explanation.
-	var out, errOut bytes.Buffer
+	// Both are bounded where they are collected: what an error quotes is
+	// their end (boundOutput), and a stdout past toolOutputMax is no GPU
+	// map.
+	out, errOut := &tailWriter{max: toolOutputMax}, &tailWriter{max: toolOutputMax}
 	p := &progress{last: time.Now()}
-	cmd.Stdout, cmd.Stderr = &progressWriter{&out, p}, &progressWriter{&errOut, p}
+	cmd.Stdout, cmd.Stderr = &progressWriter{out, p}, &progressWriter{errOut, p}
 	if err := cmd.Start(); err != nil {
 		return "", &toolError{args: args, err: err}
 	}
@@ -289,6 +291,9 @@ func runTool(cmd *exec.Cmd, args []string) (string, error) {
 					err = fmt.Errorf("printed nothing for %s: stalled, stopped: %w", gpushareNoProgress, err)
 				default:
 				}
+			}
+			if err == nil && out.dropped() {
+				err = fmt.Errorf("stdout is longer than %d bytes", toolOutputMax)
 			}
 			if err != nil {
 				return out.String(), &toolError{args: args, err: err, out: boundOutput(out.String() + errOut.String())}
@@ -853,20 +858,58 @@ func (w *headWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// tailWriter keeps the last max bytes written to it (a tool's stdout or
+// stderr, whose end says how it failed); cut is whether it dropped any.
+// It holds at most 2*max: the kept bytes are moved down only when that
+// fills, so writing n bytes costs O(n).
+type tailWriter struct {
+	b   []byte
+	max int
+	cut bool
+}
+
+func (w *tailWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if len(p) > w.max {
+		p, w.cut = p[len(p)-w.max:], true
+	}
+	if len(w.b)+len(p) > 2*w.max {
+		keep := w.max - len(p)
+		w.b, w.cut = append(w.b[:0], w.b[len(w.b)-keep:]...), true
+	}
+	w.b = append(w.b, p...)
+	return n, nil
+}
+
+// dropped is whether more than max bytes were written.
+func (w *tailWriter) dropped() bool { return w.cut || len(w.b) > w.max }
+
+// String is the last max bytes written, from a line's start when bytes
+// were dropped (fromLineStart: what reads it redacts whole lines).
+func (w *tailWriter) String() string {
+	b := w.b[max(0, len(w.b)-w.max):]
+	if w.dropped() {
+		return "…\n" + string(fromLineStart(b))
+	}
+	return string(b)
+}
+
 // quote is what an error quotes of the output: its head, redacted.
 func (w *headWriter) quote() string { return quoteOutput(w.b) }
 
 // quoteOutput is what an error or a log quotes of a tool's output or a
 // peer's error body b (bounded where it was collected, toolOutput,
 // peerBodyLimit): its head, redacted. A decision read from the quote
-// survives the cut: when b says its source must be replaced
-// (sourceMustBeReplacedText) and the head no longer does, the signals
-// are appended (replacementSignals).
+// survives it: when b says its source must be replaced
+// (sourceMustBeReplacedText), the signals (replacementSignals) lead the
+// quote. In front of it, neither the cut nor a later sink's redaction
+// can take them: what b left open before them (a quoted value, a key)
+// would take them as its value.
 func quoteOutput(b []byte) string {
 	s := strings.TrimSpace(string(b))
 	q := redactHead(s, quotedOutputMax)
-	if len(q) < len(s) && sourceMustBeReplacedText(s) && !sourceMustBeReplacedText(q) {
-		q += " ... " + strings.Join(replacementSignals(s), "; ")
+	if sourceMustBeReplacedText(s) {
+		q = strings.Join(replacementSignals(s), "; ") + ": " + q
 	}
 	return q
 }

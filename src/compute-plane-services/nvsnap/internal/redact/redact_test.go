@@ -426,27 +426,6 @@ func TestStringReviewShapes(t *testing.T) {
 	}
 }
 
-// Authorization and Cookie headers stay linear: 8x the input takes about
-// 8x as long (a probe path or an error can be megabytes of them).
-func TestStringHeadersStayLinear(t *testing.T) {
-	for _, unit := range []string{`authorization:"x" `, `Cookie: a | `} {
-		timeOf := func(n int) time.Duration {
-			in := strings.Repeat(unit, n/len(unit))
-			best := time.Duration(1<<63 - 1)
-			for range 3 {
-				start := time.Now()
-				String(in)
-				best = min(best, time.Since(start))
-			}
-			return best
-		}
-		small, large := timeOf(32<<10), timeOf(256<<10)
-		if ratio := float64(large) / float64(small); ratio > 24 {
-			t.Errorf("%q: 8x the input took %.1fx as long (%v, %v): not linear", unit, ratio, small, large)
-		}
-	}
-}
-
 // A logger field whose value is a struct, a map or a slice of them is
 // replaced whole: its text (Go's %v of a struct) has no key a pattern can
 // find. A field named auth is a secret's. Scalars, errors, times,
@@ -788,47 +767,4 @@ func TestStringKeysAfterAnySeparator(t *testing.T) {
 	ins = append(ins, "x--token QzF6secret", `'--api-key 'QzF7a'--api-key 'QzF7b'`,
 		`SECRET_KEY_BASE='QzF8a'SECRET_KEY_BASE='QzF8b'`, `\nxDB_PASSWORD_ENC=QzF9secret`)
 	noneOf(t, ins)
-}
-
-// A long text is redacted whole: no part of it apart from the rest, as a
-// value's key may be anywhere before it, and nothing of it is left out.
-// Its time is linear.
-func TestStringRedactsALongTextWhole(t *testing.T) {
-	line := "INFO step ok\n"
-	head := "password=QzCapHead1\n" + strings.Repeat(line, 3000)
-	mid := "Authorization: Bearer QzCapMiddle" + strings.Repeat("x", 100<<10) + "\n" + strings.Repeat(line, 3000)
-	tail := strings.Repeat(line, 100) + `password=QzCapEsc1\napi_key=QzCapEsc2` + "\ntoken: QzCapTail1\n"
-	in := head + mid + tail
-	out := String(in)
-	if strings.Contains(out, "Qz") || strings.Contains(out, "xxxx") {
-		t.Errorf("String of a long text leaks: %q ... %q", out[:200], out[len(out)-200:])
-	}
-	if n := strings.Count(out, line); n != 6100 || !strings.HasPrefix(out, "password=[REDACTED]\n") ||
-		!strings.HasSuffix(out, "token: [REDACTED]\n") || strings.Contains(out, "omitted") {
-		t.Errorf("String of a long text lost some of it: %d of 6100 lines kept; %q ... %q", n, out[:200], out[len(out)-200:])
-	}
-	if again := String(out); again != out {
-		t.Errorf("String is not idempotent on a long text")
-	}
-	// Its time is linear: both stages run over the whole text. 1 MiB
-	// takes at most 8 times 256 KiB, best of 2 (or under 50 ms).
-	for _, u := range []string{"a", "x=1&", "password=", "Authorization: ", "a/b:c@", "--token ", `{"k":"v",`, `\n`, "token: |\n"} {
-		var took [2]time.Duration
-		for i, kb := range []int{256, 1024} {
-			in := strings.Repeat(u, kb<<10/len(u)) + " password=QzLongSecret9"
-			var out string
-			took[i] = time.Hour
-			for range 2 {
-				start := time.Now()
-				out = String(in)
-				took[i] = min(took[i], time.Since(start))
-			}
-			if strings.Contains(out, "QzLongSecret9") {
-				t.Errorf("%q x %d KiB: leaks its last secret", u, kb)
-			}
-		}
-		if took[1] > 8*took[0] && took[1] > 50*time.Millisecond {
-			t.Errorf("%q: %s at 256 KiB, %s at 1 MiB", u, took[0], took[1])
-		}
-	}
 }

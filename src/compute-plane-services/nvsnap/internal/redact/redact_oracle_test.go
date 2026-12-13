@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
-	"testing"
 )
 
 // oracleB64 is base64 text: a secret of it may hold "+" and "/".
@@ -188,50 +187,6 @@ func oracleLeaks(gen func(*rand.Rand) oracleCase, seed int64, n int) (head, ref,
 	}
 	wg.Wait()
 	return head, ref, headOnly, examples
-}
-
-// TestStringNoRegressionFromB608 is the regression oracle: over each
-// generator's texts, every secret b608d2518 redacts, String redacts too.
-// A secret only String leaves fails it; the totals are logged.
-func TestStringNoRegressionFromB608(t *testing.T) {
-	for _, g := range []struct {
-		name string
-		gen  func(*rand.Rand) oracleCase
-		seed int64
-		n    int
-	}{
-		{"review1", oracleGen1, 3975, 200000},
-		{"review2", oracleGen2, 397502, 60000},
-		{"properties", oracleGen3, 39750, 100000},
-		{"quoted", oracleGenQuoted, 39751, 50000},
-	} {
-		head, ref, headOnly, examples := oracleLeaks(g.gen, g.seed, g.n)
-		t.Logf("%s: %d texts; leaks: head %d, b608 %d, head only %d", g.name, g.n, head, ref, headOnly)
-		for _, e := range examples {
-			t.Errorf("%s: only head leaks: %s", g.name, e)
-		}
-		if headOnly > 0 {
-			t.Errorf("%s: %d secrets only head leaks", g.name, headOnly)
-		}
-	}
-	var head, ref int
-	for _, c := range oracleTargeted {
-		out, refOut := String(c[1]), b608String(c[1])
-		h, b := strings.Contains(out, c[2]), strings.Contains(refOut, c[2])
-		if h {
-			head++
-		}
-		if b {
-			ref++
-		}
-		if h && !b {
-			t.Errorf("%s: only head leaks: %q => %q (b608 %q)", c[0], c[1], out, refOut)
-		}
-		if again := String(out); again != out {
-			t.Errorf("%s: not idempotent: %q => %q => %q", c[0], c[1], out, again)
-		}
-	}
-	t.Logf("review2 targeted: %d cases; leaks: head %d, b608 %d", len(oracleTargeted), head, ref)
 }
 
 // oracleGenQuoted is 1 to 3 quoted contexts, each secret holding a

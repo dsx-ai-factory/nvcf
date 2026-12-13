@@ -386,6 +386,7 @@ go_test(
         "//src/compute-plane-services/nvsnap/internal/webhook:go_srcs",
     ],  # keep
     embed = [":agent"],
+    embedsrcs = ["testdata/guard_mutants.go.txt"],
     env = {"NVSNAP_HELPER_RLOCATION": "$(rlocationpath //src/compute-plane-services/nvsnap/cmd/nvsnap-helper)"},  # keep
     deps = [
         "//src/compute-plane-services/nvsnap/internal/capturehold",

@@ -1,0 +1,52 @@
+package agent
+
+import (
+	"bytes"
+	"fmt"
+	"os/exec"
+	"strings"
+)
+
+func zzM1() error {
+	out, err := exec.Command("x").CombinedOutput() // M1
+	return fmt.Errorf("%w %s", err, out)
+}
+
+func zzM2() error {
+	out, err := exec.Command("x").Output() // M2: stdout unbounded, quoted
+	if err != nil {
+		return fmt.Errorf("x: %w (%s)", err, out)
+	}
+	return nil
+}
+
+func zzM3(b []byte) error {
+	out, err := exec.Command("x").Output()
+	return fmt.Errorf("%s %s %w", quoteOutput(b), strings.TrimSpace(string(out)), err) // M3: shares a line with quoteOutput
+}
+
+func zzM4() error {
+	var buf bytes.Buffer // M4: unbounded buffer, quoted via .String()
+	cmd := exec.Command("x")
+	cmd.Stdout, cmd.Stderr = &buf, &buf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("x: %w: %s", err, buf.String())
+	}
+	return nil
+}
+
+func zzM5() error {
+	cmd := exec.Command("x")
+	run := cmd.CombinedOutput // M5: method value
+	output, err := run()
+	return fmt.Errorf("x: %w (%s)", err,
+		string(output)) // M5b: variable named output, wrapped line
+}
+
+func zzM6() error {
+	cmd := exec.Command("x")
+	var errOut bytes.Buffer
+	cmd.Stderr = &errOut
+	err := cmd.Run()
+	return fmt.Errorf("x: %w: %s", err, lastLines(errOut.String(), 4)) // M6: as gpu_probe.go
+}

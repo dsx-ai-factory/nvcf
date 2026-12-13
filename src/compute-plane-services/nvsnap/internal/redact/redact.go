@@ -184,10 +184,20 @@ var blockScalarRE = regexp.MustCompile(`(?im)(?:^|\r)(([ \t]*)((?:[^\r\n]*?(?:[^
 const yamlHeaderComment = `(?:[ \t]*#[^\r\n]*)?`
 
 // escBlockScalar is a YAML block scalar under a key that names a secret,
-// in text whose line breaks are escaped (secret: |\n  v\n  more): its
-// value is the indented lines that follow, each after an escaped line
-// break.
-var escBlockScalarRE = regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\*["']?[ \t]*:[ \t]*[|>][-+0-9]*[ \t]*)(?:(?:\\r\\n|\\n|\\r)[ \t]+(?:[^\\\r\n]|\\[^nr\r\n])*)+`)
+// in text whose line breaks are escaped at any depth (secret: |\n  v\n
+// more, secret: |\\n  v): its value is the indented lines that follow,
+// each after an escaped line break (escLineBreak).
+var escBlockScalarRE = regexp.MustCompile(`(?i)([\w.-]*` + secretKeys + `\\*["']?[ \t]*:[ \t]*[|>][-+0-9]*` + escYAMLHeaderComment + `[ \t]*)` +
+	`(?:` + escLineBreak + `[ \t]+(?:[^\\\r\n]|\\+[^nr\\\r\n])*)+`)
+
+// escLineBreak is a line break escaped once or more (\n, \\n, \\r\\n:
+// YAML in a JSON string, in a JSON string, …): a run of backslashes
+// before n or r is one at any depth.
+const escLineBreak = `(?:\\+r\\+n|\\+n|\\+r)`
+
+// escYAMLHeaderComment is yamlHeaderComment in text whose line breaks are
+// escaped: to the next escaped line break.
+const escYAMLHeaderComment = `(?:[ \t]*#(?:[^\\\r\n]|\\+[^nr\\\r\n])*)?`
 
 // structured is a key that names a secret, then an array or an object:
 // its whole value is replaced, however it nests or wraps.
@@ -245,7 +255,7 @@ const (
 // one: only the value is replaced, nothing written that was not there.
 const (
 	dqValue = `"(?:[^"\\\r\n]|\\.)*(?:(")|\\?(\r?)$)`
-	sqValue = `'(?:[^'\\\r\n]|\\.)*(?:(')|\\?(\r?)$)`
+	sqValue = `'(?:[^'\\\r\n]|\\+[^'\\\r\n]|\\+')*(?:(')|\\*(\r?)$)`
 	ndValue = `\\"(?:\\\\\\\\|\\\\\\"|\\\\[^\\"\r\n]|\\[^\\"\r\n]|[^\\"\r\n])*(?:(\\")|\\?(\r?)$)`
 )
 
@@ -382,6 +392,19 @@ var quotedRules = func() []struct {
 				re   *regexp.Regexp
 				with string
 			}{regexp.MustCompile(`(?m)` + key + sqValue), "${1}'" + Mark + "${2}${3}"})
+	}
+	return rules
+}()
+
+// backtickRules replace a value quoted with backticks (Go's raw strings,
+// shell substitutions, Markdown) after a key that names a secret, to its
+// closing backtick: what it holds ("}", ",", spaces) does not end it.
+// Unclosed, it runs to its line's end. keyed is as in escapedQuotedRule.
+var backtickRules = func() []escapedQuotedRule {
+	var rules []escapedQuotedRule
+	for i, key := range []string{`(` + envWholeKey + `)`, `(?i)(` + keySepGap + `)`,
+		`(?i)(` + flagKey + `(?:(?:\s|\\[nrt])+|=` + gap + `))`, `(?i)(` + dockerPassKy + `(?:(?:[ \t]|\\t)+|=))`} {
+		rules = append(rules, escapedQuotedRule{regexp.MustCompile("(?m)" + key + "`[^`\r\n]*(?:(`)|(\r?)$)"), i == 1})
 	}
 	return rules
 }()
@@ -535,6 +558,11 @@ func beforeSegments(s string) string {
 			for _, r := range escapedQuotedRulesAt(k) {
 				s = quotedValues(s, r.re, "${1}"+Mark+"${2}${3}${4}", r.keyed)
 			}
+		}
+	}
+	if strings.Contains(s, "`") {
+		for _, r := range backtickRules {
+			s = quotedValues(s, r.re, "${1}`"+Mark+"${2}${3}", r.keyed)
 		}
 	}
 	for i, r := range quotedRules {
@@ -748,10 +776,15 @@ func values(s string, re *regexp.Regexp, keep func(v string) bool) string {
 // (step). Whatever the first redacts stays redacted, by construction.
 // Steps run until the text no longer changes (at most stagePasses), so
 // String is idempotent.
+//
+// A JSON \u escape of the punctuation the rules read (\u0026 for "&",
+// \u003e for ">", which Go's encoding/json writes) is decoded first, at
+// any depth (jsonPunct), so that no rule has to read both forms.
 func String(s string) string {
 	if s == "" {
 		return s
 	}
+	s = jsonPunct(s)
 	for i := 0; i < stagePasses; i++ {
 		out := step(s)
 		if out == s {
@@ -760,6 +793,54 @@ func String(s string) string {
 		s = out
 	}
 	return s
+}
+
+// jsonPunctOf is the character of each \u escape jsonPunct decodes.
+var jsonPunctOf = map[string]byte{"0022": '"', "0026": '&', "0027": '\'', "003c": '<', "003e": '>'}
+
+// jsonPunct is s with each JSON \u escape of ", &, ', < or > (any case of
+// hex) decoded, at the depth it is written at. After a run of k
+// backslashes (k = 2^(d-1) at JSON depth d: \u0026, \\u0026, …), "&",
+// "'", "<" and ">" need no escape there and are written bare; '"' is
+// written as that depth escapes it (2k-1 backslashes). A run that is no
+// such depth (a literal backslash before an escape) is left as it is.
+func jsonPunct(s string) string {
+	if !strings.Contains(s, "u00") && !strings.Contains(s, "U00") {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i+5 < len(s); i++ {
+		if s[i] != '\\' || i > 0 && s[i-1] == '\\' {
+			continue
+		}
+		j := i
+		for j < len(s) && s[j] == '\\' {
+			j++
+		}
+		k := j - i
+		if k&(k-1) != 0 || j+5 > len(s) || s[j] != 'u' && s[j] != 'U' {
+			i = j - 1
+			continue
+		}
+		c, ok := jsonPunctOf[strings.ToLower(s[j+1:j+5])]
+		if !ok {
+			i = j - 1
+			continue
+		}
+		b.WriteString(s[last:i])
+		if c == '"' {
+			b.WriteString(strings.Repeat(`\`, 2*k-1))
+		}
+		b.WriteByte(c)
+		last = j + 5
+		i = j + 4
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // stagePasses bounds String's steps. TestStringProperties,

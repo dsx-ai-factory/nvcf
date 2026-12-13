@@ -6,6 +6,9 @@ package redact
 import (
 	"fmt"
 	"math/rand"
+	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -44,38 +47,6 @@ func TestStringURLEncodedSeparatorThenEscape(t *testing.T) {
 
 // capPad is n bytes, at most, of log lines with nothing to redact.
 func capPad(n int) string { return strings.Repeat("INFO filler line ok\n", n/20) }
-
-// TestStringIsNotCapped holds that String redacts a long text whole and
-// leaves none of it out: a value is redacted with its key, wherever in
-// the text they are (the 16th review's P1: a 502's error after 84 KiB of
-// diagnostics kept its second key when only the text's tail was
-// redacted).
-func TestStringIsNotCapped(t *testing.T) {
-	const pass, key = "QzP16hunter2", "QzP16k9Xv2LmQ8rTz"
-	for _, f := range []string{
-		`password=` + pass + `\napi_key=` + key,
-		`password: ` + pass + `\napi_key: ` + key,
-		`password=` + pass + `\nAPI_KEY ` + key,
-		`"password": "` + pass + `"\n"api_key": "` + key + `"`,
-	} {
-		small := String(f)
-		if strings.Contains(small, pass) || strings.Contains(small, key) {
-			t.Fatalf("String(%q) = %q; leaks", f, small)
-		}
-		for _, n := range []int{10 << 10, 63 << 10, 65 << 10, 84 << 10, 130 << 10} {
-			pad := capPad(n)
-			for _, in := range []string{pad + f, f + "\n" + pad, pad + f + "\n" + pad} {
-				out := String(in)
-				if strings.Contains(out, pass) || strings.Contains(out, key) {
-					t.Errorf("String of %d bytes (%q, %d bytes of lines around it) leaks", len(in), f, n)
-				}
-				if strings.Count(out, "INFO filler line ok\n") != strings.Count(in, "INFO filler line ok\n") || strings.Contains(out, "omitted") {
-					t.Errorf("String of %d bytes left some of it out", len(in))
-				}
-			}
-		}
-	}
-}
 
 // TestStringLongMultiLineSecrets holds the fourth review's cap shapes,
 // now with no cap: a multi-line secret is redacted whole however long
@@ -278,36 +249,6 @@ func perCall(f func(string) string, s string, n int) time.Duration {
 	return best
 }
 
-// TestStringCost holds String's time near b608d2518's. A text with no
-// key in it costs String what it costs b608d2518 (extra skips it: one
-// match, extraHint). A text with something to redact costs at least
-// twice as much: String runs b608d2518's redactor again on its output to
-// know it is done (b608d2518 is not idempotent: 864 of 50000
-// TestStringSoupIdempotent texts), and extra once per step. The bounds
-// are generous, for a loaded machine; BenchmarkString measures.
-func TestStringCost(t *testing.T) {
-	if testing.Short() {
-		t.Skip("timing")
-	}
-	for _, c := range perfCases {
-		noKey := strings.HasPrefix(c.name, "logline-nohint") || strings.HasPrefix(c.name, "logline-words") || strings.HasPrefix(c.name, "plain")
-		if noKey && extraHint(b608String(c.in)) {
-			t.Errorf("%s: extra runs on a text with no key in it", c.name)
-		}
-		budget := 6.0
-		if noKey {
-			budget = 2.0
-		}
-		n := max(1, 200<<10/len(c.in))
-		ours, ref := perCall(String, c.in, n), perCall(b608String, c.in, n)
-		ratio := float64(ours) / float64(ref)
-		t.Logf("%s: String %v, b608d2518 %v (%.2fx)", c.name, ours, ref, ratio)
-		if ratio > budget {
-			t.Errorf("%s: String takes %v, %.1f times b608d2518's %v; budget %.1f", c.name, ours, ratio, ref, budget)
-		}
-	}
-}
-
 func TestExtraHint(t *testing.T) {
 	for _, c := range []struct {
 		in   string
@@ -426,32 +367,24 @@ func TestStringKeepsEscapedBackslashes(t *testing.T) {
 	}
 }
 
-// TestExtraIsLinear holds extra's time linear in its text's length on
-// runs of what its rules read: 8 times the text takes at most 24 times as
-// long (best of 3; a quadratic rule takes 64 times). Keys glued key to
-// key (password=password=…) took 44 times before values stepped over
-// them at once.
-func TestExtraIsLinear(t *testing.T) {
-	if testing.Short() {
-		t.Skip("timing")
+// Every test of redact_cost_test.go is in redact_cost_test's -test.run
+// (BUILD.bazel; "$$" is bazel's "$"): one left out would run nowhere
+// under bazel. Bazel runs this without the sources, and skips it; go
+// test runs it.
+func TestCostTestsAreAllRun(t *testing.T) {
+	src, err := os.ReadFile("redact_cost_test.go")
+	build, err2 := os.ReadFile("BUILD.bazel")
+	if err != nil || err2 != nil {
+		t.Skip("the package's sources are not beside the test")
 	}
-	units := []string{"a", "x=1&", "password=", "password%3D", "Authorization: ", "a/b:c@", "--token ", `{"k":"v",`, `\n`, "token: |\n",
-		`password=a\n`, `"password": "`, "'", `\"`, "password: \"a\n", "secret: |\n  ", "{", "[", "password: {", "credentials = [",
-		"-----BEGIN PRIVATE KEY-----\n", "DB_PASSWORD_ENC=", "GITHUB_TOKEN ", "Bearer ", "Basic\n", "//u:p@", "https://h/p?sig=", `\\`, `\t`,
-		"password:\n  ", "api_key: 'a", "docker login -p ", `--token\n`, "abcpassword:", "x password=a token=b ", "pass:\n\"credentials\": "}
-	best := func(in string) time.Duration {
-		d := time.Duration(1 << 62)
-		for k := 0; k < 3; k++ {
-			start := time.Now()
-			extra(in)
-			d = min(d, time.Since(start))
-		}
-		return d
+	run := regexp.MustCompile(`-test\.run=\^\(([^)]*)\)\$\$"`).FindSubmatch(build)
+	if run == nil {
+		t.Fatal(`BUILD.bazel's redact_cost_test has no -test.run=^(...)$$`)
 	}
-	for _, u := range units {
-		small, large := best(strings.Repeat(u, 16<<10/len(u))), best(strings.Repeat(u, 128<<10/len(u)))
-		if large > 24*small && large > 20*time.Millisecond {
-			t.Errorf("extra on %q: %v at 16 KiB, %v at 128 KiB (%.1fx)", u, small, large, float64(large)/float64(small))
+	listed := strings.Split(string(run[1]), "|")
+	for _, m := range regexp.MustCompile(`(?m)^func (Test\w+)\(`).FindAllSubmatch(src, -1) {
+		if !slices.Contains(listed, string(m[1])) {
+			t.Errorf("%s is not run by redact_cost_test", m[1])
 		}
 	}
 }

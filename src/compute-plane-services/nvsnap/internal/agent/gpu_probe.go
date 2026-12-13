@@ -18,7 +18,6 @@ package agent
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -237,6 +236,10 @@ func isCharDevice(path string) bool {
 	return unix.Stat(path, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFCHR
 }
 
+// gpuProbeOutputMax bounds what runGPUProbe keeps of the probe's stdout
+// and of its stderr: their ends.
+const gpuProbeOutputMax = 64 << 10
+
 // runGPUProbe runs tool's probe of GPU uuid with driver library lib, for
 // at most gpuProbeTimeout, and returns its output and its error (with its
 // stderr).
@@ -246,10 +249,15 @@ func runGPUProbe(ctx context.Context, tool, lib, uuid string) (string, error) {
 	cmd := exec.CommandContext(ctx, tool, "--libcuda", lib, "probe") //nolint:gosec // the agent's own tool and the host's driver library
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "CUDA_VISIBLE_DEVICES=" + uuid}
 	killGroupOnCancel(cmd)
-	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
+	// Bounded where they are collected: the error quotes stderr's last
+	// lines, and a probe's report is a few lines.
+	out, errOut := &tailWriter{max: gpuProbeOutputMax}, &tailWriter{max: gpuProbeOutputMax}
+	cmd.Stdout, cmd.Stderr = out, errOut
 	err := cmd.Run()
-	if err != nil && errOut.Len() > 0 {
+	if err == nil && out.dropped() {
+		err = fmt.Errorf("its report is longer than %d bytes", gpuProbeOutputMax)
+	}
+	if err != nil && len(errOut.b) > 0 {
 		err = fmt.Errorf("%w: %s", err, lastLines(errOut.String(), 4))
 	}
 	return out.String(), err

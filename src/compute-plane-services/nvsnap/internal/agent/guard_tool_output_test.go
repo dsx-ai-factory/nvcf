@@ -4,10 +4,17 @@
 package agent
 
 import (
+	"context"
+	_ "embed"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 )
@@ -29,9 +36,9 @@ func TestGuardToolOutputIsBounded(t *testing.T) {
 		re   *regexp.Regexp
 	}{
 		{"CombinedOutput", regexp.MustCompile(`\.CombinedOutput\(\)`)},
-		{"an unbounded quote of a tool's output", regexp.MustCompile(`\b(Errorf|WithField|WithFields|Warn|Info|Error)\(.*(TrimSpace\(string\((out|b|log|stderr)\)\)|stderr\.String\(\)|string\(out\)\))`)},
+		{"an unbounded quote of a tool's output", regexp.MustCompile(`\b(Errorf|WithField|WithFields|Warn|Info|Error)\(.*(TrimSpace\(string\((out|output|b|log|stderr)\)\)|stderr\.String\(\)|string\((out|output)\)\))`)},
 		// An error's arguments can wrap onto the next lines.
-		{"a tool's whole output", regexp.MustCompile(`TrimSpace\(string\((out|stderr)\)\)`)},
+		{"a tool's whole output", regexp.MustCompile(`TrimSpace\(string\((out|output|stderr)\)\)`)},
 		{"a whole file read into a log's tail", regexp.MustCompile(`tailOfText\(string\(\w+\)`)},
 	}
 	files, err := filepath.Glob("*.go")
@@ -46,10 +53,15 @@ func TestGuardToolOutputIsBounded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for i, line := range strings.Split(string(b), "\n") {
-			if strings.Contains(line, "redactHead(") || strings.Contains(line, "quoteOutput(") {
-				continue // bounded and redacted where it is quoted
+		for _, v := range guardToolOutput(f, b) {
+			if _, ok := allowed[f+":"+v.what]; !ok {
+				t.Errorf("%s: %s", v.at, v.what)
 			}
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			// What is quoted through quoteOutput or redactHead is bounded
+			// and redacted there; the rest of the line is not.
+			line = withoutCalls(line, "quoteOutput(", "redactHead(")
 			for _, r := range bad {
 				if !r.re.MatchString(line) {
 					continue
@@ -64,6 +76,273 @@ func TestGuardToolOutputIsBounded(t *testing.T) {
 				t.Errorf("%s:%d: %s: %s", f, i+1, r.name, strings.TrimSpace(line))
 			}
 		}
+	}
+}
+
+// guardFinding is a use of a tool's output guardToolOutput reports: at
+// is its file:line, what its kind.
+type guardFinding struct{ at, what string }
+
+// guardSinks are the calls that put their arguments into an error or a
+// log; guardBounds, those that bound and redact what they quote.
+var (
+	guardSinks = map[string]bool{"Errorf": true, "Sprintf": true, "New": true, "WithField": true, "WithFields": true,
+		"Warn": true, "Warnf": true, "Warning": true, "Warningf": true, "Info": true, "Infof": true, "Error": true,
+		"Debug": true, "Debugf": true, "Print": true, "Printf": true, "Println": true, "Wrap": true, "Wrapf": true}
+	guardBounds = map[string]bool{"quoteOutput": true, "redactHead": true, "quote": true, "len": true, "cap": true}
+)
+
+// guardToolOutput reads a source file of the package as Go and reports,
+// in each function:
+//   - CombinedOutput, called or taken as a method value (run :=
+//     cmd.CombinedOutput), and Output taken as one;
+//   - a tool's whole output used in an error or a log (guardSinks) other
+//     than through quoteOutput or redactHead: what Output or
+//     CombinedOutput returned, a bytes.Buffer or strings.Builder set as
+//     a command's Stdout or Stderr (also inside a writer that wraps it),
+//     and string(x), TrimSpace(x), x.String() and x.Bytes() of one, under
+//     any name.
+func guardToolOutput(name string, src []byte) []guardFinding {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, name, src, 0)
+	if err != nil {
+		return []guardFinding{{name, "unparsable: " + err.Error()}}
+	}
+	var found []guardFinding
+	at := func(n ast.Node) string { p := fset.Position(n.Pos()); return p.Filename + ":" + itoa(p.Line) }
+	selName := func(e ast.Expr) string {
+		if s, ok := e.(*ast.SelectorExpr); ok {
+			return s.Sel.Name
+		}
+		if id, ok := e.(*ast.Ident); ok {
+			return id.Name
+		}
+		return ""
+	}
+	isBufType := func(e ast.Expr) bool {
+		s, ok := e.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		x, ok := s.X.(*ast.Ident)
+		return ok && (x.Name == "bytes" && s.Sel.Name == "Buffer" || x.Name == "strings" && s.Sel.Name == "Builder")
+	}
+	newBuf := func(e ast.Expr) bool {
+		if u, ok := e.(*ast.UnaryExpr); ok {
+			e = u.X
+		}
+		switch v := e.(type) {
+		case *ast.CompositeLit:
+			return isBufType(v.Type)
+		case *ast.CallExpr:
+			return selName(v.Fun) == "new" && len(v.Args) == 1 && isBufType(v.Args[0])
+		}
+		return false
+	}
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		bufs, tainted, called := map[string]bool{}, map[string]bool{}, map[ast.Expr]bool{}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch v := n.(type) {
+			case *ast.CallExpr:
+				called[v.Fun] = true
+			case *ast.ValueSpec:
+				if v.Type != nil && isBufType(v.Type) {
+					for _, id := range v.Names {
+						bufs[id.Name] = true
+					}
+				}
+			case *ast.AssignStmt:
+				for i, r := range v.Rhs {
+					if i < len(v.Lhs) && newBuf(r) {
+						bufs[selName(v.Lhs[i])] = true
+					}
+				}
+			}
+			return true
+		})
+		// refs reports whether e names a tainted value outside a bounding
+		// call.
+		var refs func(e ast.Node) bool
+		refs = func(e ast.Node) bool {
+			hit := false
+			ast.Inspect(e, func(n ast.Node) bool {
+				if hit {
+					return false
+				}
+				if c, ok := n.(*ast.CallExpr); ok && guardBounds[selName(c.Fun)] {
+					return false
+				}
+				if id, ok := n.(*ast.Ident); ok && tainted[id.Name] {
+					hit = true
+				}
+				return true
+			})
+			return hit
+		}
+		// direct is whether e is a tainted value as it is, converted, or
+		// trimmed.
+		var direct func(e ast.Expr) bool
+		direct = func(e ast.Expr) bool {
+			switch v := e.(type) {
+			case *ast.Ident:
+				return tainted[v.Name]
+			case *ast.ParenExpr:
+				return direct(v.X)
+			case *ast.CallExpr:
+				switch selName(v.Fun) {
+				case "string", "TrimSpace", "TrimRight", "TrimLeft", "Trim":
+					return len(v.Args) > 0 && direct(v.Args[0])
+				case "String", "Bytes":
+					if s, ok := v.Fun.(*ast.SelectorExpr); ok {
+						return direct(s.X)
+					}
+				}
+			}
+			return false
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch v := n.(type) {
+			case *ast.SelectorExpr:
+				switch v.Sel.Name {
+				case "CombinedOutput":
+					found = append(found, guardFinding{at(v), "CombinedOutput"})
+				case "Output":
+					if !called[ast.Expr(v)] {
+						found = append(found, guardFinding{at(v), "Output as a method value"})
+					}
+				}
+			case *ast.AssignStmt:
+				for i, l := range v.Lhs {
+					if s, ok := l.(*ast.SelectorExpr); ok && (s.Sel.Name == "Stdout" || s.Sel.Name == "Stderr") {
+						r := v.Rhs[min(i, len(v.Rhs)-1)]
+						ast.Inspect(r, func(n ast.Node) bool {
+							if id, ok := n.(*ast.Ident); ok && bufs[id.Name] {
+								tainted[id.Name] = true
+							}
+							return true
+						})
+					}
+				}
+				if len(v.Rhs) == 1 {
+					if c, ok := v.Rhs[0].(*ast.CallExpr); ok && (selName(c.Fun) == "Output" || selName(c.Fun) == "CombinedOutput") && len(v.Lhs) > 0 {
+						tainted[selName(v.Lhs[0])] = true
+					}
+				}
+			}
+			return true
+		})
+		for range 4 { // what is derived from a tainted value, directly
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if a, ok := n.(*ast.AssignStmt); ok {
+					for i, r := range a.Rhs {
+						if i < len(a.Lhs) && direct(r) {
+							tainted[selName(a.Lhs[i])] = true
+						}
+					}
+				}
+				return true
+			})
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			c, ok := n.(*ast.CallExpr)
+			if !ok || !guardSinks[selName(c.Fun)] {
+				return true
+			}
+			for _, a := range c.Args {
+				if refs(a) {
+					found = append(found, guardFinding{at(a), "a tool's whole output quoted"})
+				}
+			}
+			return true
+		})
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i].at < found[j].at })
+	return found
+}
+
+// withoutCalls is line without the calls to the functions named (with
+// their opening parenthesis), arguments and all, as far as the line holds
+// them.
+func withoutCalls(line string, names ...string) string {
+	for _, n := range names {
+		for {
+			i := strings.Index(line, n)
+			if i < 0 {
+				break
+			}
+			depth, j := 1, i+len(n)
+			for ; j < len(line) && depth > 0; j++ {
+				switch line[j] {
+				case '(':
+					depth++
+				case ')':
+					depth--
+				}
+			}
+			line = line[:i] + line[j:]
+		}
+	}
+	return line
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b []byte
+	for ; n > 0; n /= 10 {
+		b = append([]byte{byte('0' + n%10)}, b...)
+	}
+	return string(b)
+}
+
+//go:embed testdata/guard_mutants.go.txt
+var guardMutants []byte
+
+// Every unbounded shape in testdata/guard_mutants.go.txt (one function
+// each, from review) is caught: by guardToolOutput or by the line rules.
+func TestGuardCatchesItsMutants(t *testing.T) {
+	hit := map[string]bool{}
+	lines := strings.Split(string(guardMutants), "\n")
+	fn := func(line int) string {
+		for i := line - 1; i >= 0; i-- {
+			if strings.HasPrefix(lines[i], "func ") {
+				return strings.Fields(lines[i])[1]
+			}
+		}
+		return ""
+	}
+	for _, v := range guardToolOutput("guard_mutants.go", guardMutants) {
+		var n int
+		for _, c := range v.at[strings.LastIndex(v.at, ":")+1:] {
+			n = n*10 + int(c-'0')
+		}
+		hit[fn(n)[:4]] = true
+	}
+	for i := 1; i <= 6; i++ {
+		if name := "zzM" + itoa(i); !hit[name] {
+			t.Errorf("%s is not caught", name)
+		}
+	}
+	if got := guardToolOutput("ok.go", []byte(`package agent
+func ok(cmd *exec.Cmd) error {
+	out := toolOutput()
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("x: %w (%s)", err, out.quote())
+	}
+	b, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("x: %w", err)
+	}
+	return parse(b, len(b), quoteOutput(b))
+}
+`)); len(got) != 0 {
+		t.Errorf("guardToolOutput reports a bounded use: %v", got)
 	}
 }
 
@@ -120,5 +399,49 @@ func TestTailOfFileDropsAHeadWithNoWholeLine(t *testing.T) {
 	}
 	if got := tailOfFile(p, 6); strings.Contains(got, "xxx") || !strings.Contains(got, "Dumping FAILED") {
 		t.Errorf("tailOfFile = %q", got[:min(len(got), 200)])
+	}
+}
+
+// A tool that writes 32 MiB to stderr and fails costs its bound, not its
+// output: the GPU probe and the gpushare tool's runner collect a bounded
+// tail, and the error still ends with the tool's last line.
+func TestToolRunnersBoundTheirOutput(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "tool")
+	script := "#!/bin/sh\nhead -c 33554432 /dev/zero | tr '\\0' 'x' | fold -w 100 >&2\necho 'last: QzLastLine' >&2\nexit 3\n"
+	if err := os.WriteFile(tool, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// runTool keeps toolOutputMax (4 MiB) of each stream, which its
+	// failure summary reads: about 50 MiB, whatever the output's size.
+	measure := func(name string, bound uint64, run func() error) {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		err := run()
+		runtime.ReadMemStats(&after)
+		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > bound {
+			t.Errorf("%s: a 32 MiB stderr allocated %d bytes", name, alloc)
+		}
+		if err == nil || !strings.Contains(err.Error(), "QzLastLine") {
+			t.Errorf("%s: error = %v", name, err)
+		}
+	}
+	measure("runGPUProbe", 8<<20, func() error { _, err := runGPUProbe(context.Background(), tool, "lib", "GPU-0"); return err })
+	measure("runTool", 80<<20, func() error {
+		_, err := runTool(exec.CommandContext(context.Background(), tool), []string{"x"})
+		return err
+	})
+
+	w := &tailWriter{max: 8}
+	for _, p := range []string{"ab\n", "cdefgh\n", "ijklmnopq\n", "rs"} {
+		if n, err := w.Write([]byte(p)); n != len(p) || err != nil {
+			t.Fatalf("Write = %d, %v", n, err)
+		}
+	}
+	if got := w.String(); got != "…\nrs" || !w.dropped() {
+		t.Errorf("tailWriter = %q, dropped %v", got, w.dropped())
+	}
+	if w := (&tailWriter{max: 8}); func() bool { _, _ = w.Write([]byte("short\n")); return w.dropped() || w.String() != "short\n" }() {
+		t.Errorf("tailWriter of a short output = %q", w.String())
 	}
 }
