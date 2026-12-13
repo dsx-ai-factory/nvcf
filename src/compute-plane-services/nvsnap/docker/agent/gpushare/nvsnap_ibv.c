@@ -551,6 +551,7 @@ static int port_read(struct vctx *c, uint8_t port, struct _compat_ibv_port_attr 
 
 EXPORT int (ibv_query_port)(struct ibv_context *ctx, uint8_t port, struct _compat_ibv_port_attr *attr)
 {
+    NOCANCEL;
     enter();
     int r = port_read((struct vctx *)ctx, port, attr);
     leave();
@@ -723,6 +724,7 @@ static struct ibv_mr *new_mr(struct vpd *p, struct ibv_mr *r, int kind, int acce
 
 EXPORT struct ibv_mr *(ibv_reg_mr)(struct ibv_pd *pd, void *addr, size_t len, int access)
 {
+    NOCANCEL;
     struct vpd *p = (struct vpd *)pd;
     enter();
     struct ibv_mr *r = new_mr(p, R.reg_mr(p->real, addr, len, access), MR_PLAIN, access, (uintptr_t)addr, 0, 0, addr, len);

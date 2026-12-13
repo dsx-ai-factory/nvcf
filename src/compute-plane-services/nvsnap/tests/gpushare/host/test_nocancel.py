@@ -115,7 +115,8 @@ def functions(text):
         if c == "{":
             if depth == 0:
                 head = text[last:i]
-                m = re.search(r"(\w+)\s*\(((?:[^()]|\([^()]*(?:\([^()]*\)[^()]*)*\))*)\)\s*"
+                # name(params), or (name)(params): a parenthesized declarator
+                m = re.search(r"\(?\s*(\w+)\s*\)?\s*\(((?:[^()]|\([^()]*(?:\([^()]*\)[^()]*)*\))*)\)\s*"
                               r"(?:__attribute__\s*\(\(.*\)\)\s*)?$", head, re.S)
                 is_fn = m and "=" not in head[head.rfind(";") + 1:] and m.group(1) not in (
                     "if", "for", "while", "switch", "sizeof", "__attribute__", "__typeof__", "typeof")
@@ -194,6 +195,8 @@ CUTS = (
     # a forwarder is guarded only by what it forwards to
     ("gpushare.c", r"(static CUresult w_export\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "cuMemExportToShareableHandle_export"),
     ("nvsnap_ibv.c", r"(static int w_poll_cq\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "w_poll_cq"),
+    # a parenthesized declarator: int (ibv_query_port)(...)
+    ("nvsnap_ibv.c", r"(EXPORT int \(ibv_query_port\)\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "ibv_query_port"),
     # a SHELL is fine only while every locker it calls is guarded
     ("nvsnap_ibv.c", r"(static int async_take\([^)]*\)\s*\{\s*)NOCANCEL;\s*", "ibv_get_async_event"),
 )

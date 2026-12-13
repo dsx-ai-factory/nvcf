@@ -187,7 +187,7 @@ static int race_socket(int d, int t, int p)
 static volatile int slow_fd = -1, slow_hold, slow_blocked;
 /* closefail: a thread cannot close its own table (close_range(0, ~0, 0)
  * and the /proc/thread-self/fd listing fail). */
-static volatile int close_fail;
+static volatile int close_fail, close_failed;  /* close_failed: own-table closes refused */
 static long probe_syscall(long nr, ...)
 {
     va_list ap;
@@ -196,6 +196,7 @@ static long probe_syscall(long nr, ...)
     for (int i = 0; i < 6; i++) a[i] = va_arg(ap, long);
     va_end(ap);
     if (close_fail && ((nr == SYS_close_range && a[0] == 0 && a[2] == 0) || nr == SYS_getdents64)) {
+        if (nr == SYS_getdents64) __atomic_add_fetch(&close_failed, 1, __ATOMIC_SEQ_CST);  /* its last try */
         errno = EPERM;
         return -1;
     }
@@ -1691,11 +1692,16 @@ int main(int argc, char **argv)
         pthread_mutex_unlock(&klmu);
         __atomic_store_n(&close_fail, 1, __ATOMIC_SEQ_CST);
         int a = exp_fd(9);
-        usleep(300000);  /* its sender tries to close its table */
+        /* its sender has tried both ways to close its table and marked the
+         * process (3 s at most) */
+        for (int i = 0; i < 3000 && !(__atomic_load_n(&close_failed, __ATOMIC_SEQ_CST) &&
+                                      __atomic_load_n(&khand_refused, __ATOMIC_SEQ_CST)); i++)
+            usleep(1000);
         __atomic_store_n(&close_fail, 0, __ATOMIC_SEQ_CST);
         int held = __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST);
         int b = exp_fd(10);
-        usleep(300000);
+        /* the next sender closes its table and frees its own count (3 s at most) */
+        for (int i = 0; i < 3000 && __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST) > held; i++) usleep(1000);
         pthread_mutex_lock(&klmu);
         int kept = n_krefs - before;
         pthread_mutex_unlock(&klmu);
@@ -1714,10 +1720,12 @@ int main(int argc, char **argv)
         static const int nrs[] = { SYS_kcmp, SYS_pidfd_getfd };
         if (deny_errno(EPERM, 2, nrs) || exp_fd(7) < 0 || strcmp(kst(), "up")) return 3;
         alarm(20);
+        /* before the export: its sender cannot have sent yet, whenever the
+         * hook lets it go */
+        int sent = __atomic_load_n(&keeper_sends, __ATOMIC_SEQ_CST);
         __atomic_store_n(&sock_go, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&sock_slow, 1, __ATOMIC_SEQ_CST);
         int a = exp_fd(9);  /* its sender is held past the asker's 2 s */
-        int sent = __atomic_load_n(&keeper_sends, __ATOMIC_SEQ_CST);
         __atomic_store_n(&sock_go, 1, __ATOMIC_SEQ_CST);
         for (int i = 0; i < 3000 && __atomic_load_n(&keeper_sends, __ATOMIC_SEQ_CST) == sent; i++) usleep(1000);
         int late = __atomic_load_n(&keeper_sends, __ATOMIC_SEQ_CST) > sent;
