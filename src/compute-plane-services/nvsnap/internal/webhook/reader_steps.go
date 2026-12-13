@@ -70,29 +70,39 @@ type volumeAt struct {
 // cacheDir: its volume and subPath, writable. A mount the admission adds
 // itself (added) is the volume's root. ok is false when it cannot be
 // matched safely: none, more than one, read-only (the app reads a shared
-// volume no step may write), or a subPathExpr (expanded from the app
-// container's env, which a step does not have).
+// volume no step may write), a subPathExpr (expanded from the app
+// container's env, which a step does not have), or a mount under it that
+// is not a view of the same subtree (unshadowed).
 func cachedirMount(main *corev1.Container, cacheDir string, added bool) (volumeAt, bool) {
-	if added {
-		return volumeAt{Volume: cacheDirVolumeName, Path: cacheDir}, true
-	}
-	var found []corev1.VolumeMount
-	for _, vm := range main.VolumeMounts {
-		if vm.Name == cacheDirVolumeName && path.Clean(vm.MountPath) == path.Clean(cacheDir) {
-			found = append(found, vm)
+	at := volumeAt{Volume: cacheDirVolumeName, Path: cacheDir}
+	if !added {
+		var found []corev1.VolumeMount
+		for _, vm := range main.VolumeMounts {
+			if vm.Name == cacheDirVolumeName && path.Clean(vm.MountPath) == path.Clean(cacheDir) {
+				found = append(found, vm)
+			}
 		}
+		if len(found) != 1 {
+			return volumeAt{}, false
+		}
+		vm := found[0]
+		if vm.ReadOnly || vm.SubPathExpr != "" {
+			return volumeAt{}, false
+		}
+		at.SubPath = vm.SubPath
 	}
-	if len(found) != 1 {
+	if !unshadowed(main, at) {
 		return volumeAt{}, false
 	}
-	vm := found[0]
-	if vm.ReadOnly || vm.SubPathExpr != "" {
-		return volumeAt{}, false
-	}
-	// A mount under the cachedir that is not a view of the same subtree
-	// (the same volume at the matching subPath) shadows part of what the
-	// engine reads: a seed or a collection of the subtree would miss it.
-	root := path.Clean(cacheDir)
+	return at, true
+}
+
+// unshadowed reports whether every mount of main under at.Path is a view
+// of at's own subtree (the same volume at the matching subPath). Any other
+// shadows part of what the engine reads there, so a seed or a collection
+// of at's subtree would miss it.
+func unshadowed(main *corev1.Container, at volumeAt) bool {
+	root := path.Clean(at.Path)
 	for _, o := range main.VolumeMounts {
 		p := path.Clean(o.MountPath)
 		if p == root || !pathUnder(p, root) {
@@ -100,11 +110,11 @@ func cachedirMount(main *corev1.Container, cacheDir string, added bool) (volumeA
 		}
 		rel := strings.TrimPrefix(p, root+"/")
 		// (A subPathExpr view has no subPath, so it never matches.)
-		if o.Name != vm.Name || path.Clean(o.SubPath) != path.Join(vm.SubPath, rel) {
-			return volumeAt{}, false
+		if o.Name != at.Volume || path.Clean(o.SubPath) != path.Join(at.SubPath, rel) {
+			return false
 		}
 	}
-	return volumeAt{Volume: vm.Name, Path: cacheDir, SubPath: vm.SubPath}, true
+	return true
 }
 
 // cachedirWriteMount is the app's own mount of the cachedir

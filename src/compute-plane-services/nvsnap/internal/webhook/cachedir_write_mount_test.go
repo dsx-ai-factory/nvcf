@@ -29,6 +29,9 @@ func TestCachedirWriteMount(t *testing.T) {
 		ok    bool
 	}{
 		{"added by the admission", at(), true, volumeAt{Volume: cacheDirVolumeName, Path: "/opt/nvsnap"}, true},
+		{"added, with its own view under it", at(vm(cacheDirVolumeName, "/opt/nvsnap/cache", "cache", "", false)), true, volumeAt{Volume: cacheDirVolumeName, Path: "/opt/nvsnap"}, true},
+		{"added, with another volume under it", at(vm("models", "/opt/nvsnap/cache/hf", "cache/hf", "", false)), true, volumeAt{}, false},
+		{"added, with a view of another subtree under it", at(vm(cacheDirVolumeName, "/opt/nvsnap/cache", "other", "", false)), true, volumeAt{}, false},
 		{"the app's root mount", at(vm(cacheDirVolumeName, "/opt/nvsnap/", "", "", false)), false, volumeAt{Volume: cacheDirVolumeName, Path: "/opt/nvsnap"}, true},
 		{"the app's subPath", at(vm(cacheDirVolumeName, "/opt/nvsnap", "p/a", "", false), vm(cacheDirVolumeName, "/opt/nvsnap/cache", "p/a/cache", "", false)), false,
 			volumeAt{Volume: cacheDirVolumeName, Path: "/opt/nvsnap", SubPath: "p/a"}, true},
