@@ -2075,8 +2075,8 @@ class FdIdentity(unittest.TestCase):
     def test_tool_refuses_to_freeze_with_an_incomplete_thread_list(self):
         # Pass 17: a "tids" reply that leaves the control thread out (as the
         # library's did with no free fd) or is cut short: the tool freezes
-        # nothing and rolls back (every later request answered), rather
-        # than freeze the control thread and hang on its next request.
+        # nothing (every later request answered), rather than freeze the
+        # control thread and hang on its next request.
         for opt in ("tidsnoc", "tidsjunk"):
             with self.subTest(opt=opt):
                 pid, log = self.rank(opt)
@@ -2085,8 +2085,14 @@ class FdIdentity(unittest.TestCase):
                 self.assertNotEqual(p.returncode, 0, out)
                 self.assertIn("named its own threads incompletely", out)
                 self.assertNotRegex(out, r"froze [0-9]+ thread")
-                self.assertIn("rolled back, the workload runs as before", out)
-                self.assertIn("resume", self.cmds(log))
+                # Released before the freeze: the rollback needs "void"
+                # first (CodeRabbit #4189, T19), which cannot freeze either
+                # and the shim refuses unfrozen after a release, so the
+                # rollback is a failed one, never "resumed"; every request
+                # is still answered.
+                self.assertIn("suspend failed and so did the rollback", out)
+                self.assertIn('"source":"unknown","class":"rollback"', out)
+                self.assertIn("void 0", self.cmds(log)[-1])
 
     def test_t9_tool_refuses_to_checkpoint_a_process_with_a_keeper(self):
         pid, log = self.rank("keeper")
@@ -2173,6 +2179,34 @@ class FdIdentity(unittest.TestCase):
         # A pid whose own release failed answers "ok not released" unfrozen:
         # that, and only that, lets the rollback run.
         self.assertFalse([c for c in self.cmds(log) if c.startswith("void") and not c.endswith("frozen=0")], out)
+
+    def test_freeze_failure_after_release_and_lock_voids_before_the_undo(self):
+        # CodeRabbit (#4189, T19): the freeze after a successful release and
+        # lock failed, and the undo reloaded, remapped and resumed with the
+        # app's copies of its exported fds never resolved. "void" runs
+        # first, as after a failed release or lock: a pid that cannot be
+        # frozen answers unfrozen only if its own release failed; any other
+        # answer is a failed rollback, never "resumed".
+        pid, log = self.rank("noptrace")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 30, out)
+        self.assertIn("suspend failed and so did the rollback", out)
+        self.assertIn('"source":"unknown","class":"rollback"', out)
+        cmds = self.cmds(log)
+        after = cmds[[i for i, c in enumerate(cmds) if c.startswith("release")][0]:]
+        self.assertIn("void 0 frozen=0", after, cmds)
+        self.assertFalse([c for c in after if c.split(" ")[0] in ("load", "remap", "resume")], cmds)
+        # Released nothing (its release failed, as the shim says): rolled back.
+        pid, log = self.rank("noptrace", "notreleased")
+        p = self.suspend(pid)
+        out = p.stdout + p.stderr
+        self.assertIn("rolled back, the workload runs as before", out)
+        self.assertNotIn("suspend failed and so did the rollback", out)
+        cmds = self.cmds(log)
+        voids = [i for i, c in enumerate(cmds) if c == "void 0 frozen=0"]
+        undo = [i for i, c in enumerate(cmds) if c.split(" ")[0] in ("load", "remap", "resume")]
+        self.assertTrue(len(voids) >= 2 and undo and voids[-1] < undo[0], cmds)
 
 
 if __name__ == "__main__":

@@ -238,8 +238,9 @@ class MemoryGuard(unittest.TestCase):
                          'nvsnap-result v1 {"verb":"suspend","outcome":"refused","source":"resumed","class":"memory"}')
         # Rolled back: the rank runs as before.
         cmds = [c.split(" ")[0] for c in self.commands()]
-        after = [c for c in cmds[cmds.index("release") + 1:] if c in ("load", "remap", "resume")]
-        self.assertEqual(after, ["load", "remap", "resume"], cmds)
+        after = [c for c in cmds[cmds.index("release") + 1:] if c in ("load", "remap", "resume", "void")]
+        # CodeRabbit (#4189, T19): released, so "void" before the undo.
+        self.assertEqual(after, ["void", "load", "remap", "resume"], cmds)
 
     def test_the_margin_counts(self):
         self.limit(8 * GIB, 1 * GIB)
