@@ -729,3 +729,42 @@ func TestRestorePublish_LoneBookkeepingFailuresUndoTheRestore(t *testing.T) {
 		})
 	}
 }
+
+// The commit's own rule, apart from any caller: a commit write that
+// returns NotFound (its record or pod gone) is not a commit. The lone
+// path's write never returns one (markRestoredConfirmed reports a gone pod
+// as errRankNotMarked), so its sweep cannot tell; this does. Each failing
+// commit runs every undo once, and reports the failure, never restored.
+func TestRestorePublish_ACommitThatFailsIsNotCommitted(t *testing.T) {
+	gr := corev1.Resource("pods")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"not found", apierrors.NewNotFound(gr, "fn-0")},
+		{"conflict", apierrors.NewConflict(gr, "fn-0", errors.New("taken over"))},
+		{"other", errors.New("the write fails")},
+		{"not marked", errRankNotMarked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &Agent{kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+			var restored, failed, undone int
+			func() {
+				pub := a.criuRestorer().beginPublish(context.Background(), publishEnd{
+					failed:   func(error) { failed++ },
+					restored: func() { restored++ },
+				}, logrus.NewEntry(a.log))
+				defer pub.undoUnlessCommitted()
+				if err := pub.step(func() error { return nil }, func() { undone++ }); err != nil {
+					t.Fatal(err)
+				}
+				if err := pub.commit(func() error { return tc.err }); err == nil {
+					t.Error("a failed commit returned nil")
+				}
+			}()
+			if restored != 0 || failed != 1 || undone != 1 {
+				t.Errorf("restored %d, failed %d, undone %d; want 0, 1, 1", restored, failed, undone)
+			}
+		})
+	}
+}
