@@ -121,10 +121,15 @@ while True:
         rep = "ok resumed" if resumes else "err state lock held"
     else:
         rep = "err unknown command"
+    # "vanishes": the listening socket is gone before the tool has the
+    # quiesce error, so its "resume" can only find no socket (CodeRabbit,
+    # #4189, N16).
+    vanish = cmd == "quiesce" and sys.argv[1] == "vanishes"
+    if vanish:
+        s.close()
     c.send(rep.encode() + b"\0")
     c.close()
-    if cmd == "quiesce" and sys.argv[1] == "vanishes":
-        s.close()
+    if vanish:
         while True:
             time.sleep(1)
 """
@@ -157,6 +162,46 @@ int main(int argc, char **argv)
     execv(argv[2], argv + 2);
     perror("execv");
     return 2;
+}
+"""
+
+
+# LD_PRELOAD for the tool (and its holder): while $PF_ARM exists,
+# /proc/<$PF_GONE>/stat ("self": the reader's own) cannot be opened, as for
+# a process that is gone, and every thread of $PF_RUNNING
+# (/proc/<pid>/task/<tid>/stat) reads as running (state R), as a thread
+# that does not stop.
+PROCFAKE = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+FILE *fopen(const char *path, const char *mode)
+{
+    static FILE *(*real)(const char *, const char *);
+    if (!real) real = (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, "fopen");
+    const char *arm = getenv("PF_ARM"), *gone = getenv("PF_GONE"), *run = getenv("PF_RUNNING");
+    if (!arm || access(arm, F_OK) != 0) return real(path, mode);
+    char want[64];
+    if (gone) {
+        snprintf(want, sizeof(want), "/proc/%d/stat", strcmp(gone, "self") ? atoi(gone) : (int)getpid());
+        if (!strcmp(path, want)) { errno = ENOENT; return NULL; }
+    }
+    size_t pl = strlen(path);
+    if (run && snprintf(want, sizeof(want), "/proc/%d/task/", atoi(run)) > 0 && !strncmp(path, want, strlen(want)) &&
+        pl > 5 && !strcmp(path + pl - 5, "/stat")) {
+        FILE *f = real(path, mode);
+        char *buf = f ? calloc(1, 1024) : NULL;  /* the FILE's for good: a test */
+        if (!buf || !fgets(buf, 1024, f)) { if (f) fclose(f); free(buf); errno = ENOENT; return NULL; }
+        fclose(f);
+        char *p = strrchr(buf, ')');
+        if (p && p[1] == ' ' && p[2]) p[2] = 'R';
+        return fmemopen(buf, strlen(buf), "r");
+    }
+    return real(path, mode);
 }
 """
 
@@ -463,6 +508,9 @@ class ResultLine(unittest.TestCase):
         p = self.tool_run("suspend", str(pid))
         self.result(p, "suspend", "failed", "unknown", "quiesce")
         self.assertIn("did not resume", p.stdout + p.stderr)
+        # Its "resume" found the socket gone, not a closed connection or a
+        # timeout (CodeRabbit, #4189, N16).
+        self.assertIn("pid=%d resume: err control socket gone after it answered" % pid, p.stdout + p.stderr)
 
     def test_lock_that_leaves_cuda_failed_is_never_resumed(self):
         # 13th review: the lock left the process's CUDA state FAILED (an
@@ -829,7 +877,9 @@ class ResultLine(unittest.TestCase):
         other = subprocess.Popen(["sleep", "60"])
         self.addCleanup(other.wait)
         self.addCleanup(other.kill)
-        text = "%d %d %d\n" % (other.pid, start_time(other.pid), start_time(self.pid))
+        # A valid record (four fields, CodeRabbit #4189, N17): the holder
+        # changed, not an unreadable marker.
+        text = "%d %d %d 1\n" % (other.pid, start_time(other.pid), start_time(self.pid))
         for verb in ("resume", "stop"):
             try:
                 p = self.hook_run(tool, "checked", path, text, verb, str(self.pid))
@@ -1258,6 +1308,107 @@ class ResultLine(unittest.TestCase):
         p = self.tool_run("suspend", str(self.pid), fail="lock,unlock")
         self.result(p, "suspend", "failed", "suspended", "rollback")
         self.assertIn("suspend failed and so did the rollback", p.stdout + p.stderr)
+
+    def procfake(self):
+        """The PROCFAKE preload (built once)."""
+        path = os.path.join(self.tmp, "libprocfake.so")
+        if not os.path.exists(path):
+            with open(path + ".c", "w") as f:
+                f.write(PROCFAKE)
+            subprocess.run(["gcc", "-shared", "-fPIC", "-O2", "-Wall", "-Werror", "-o", path, path + ".c", "-ldl"],
+                           check=True)
+        return path
+
+    def test_marker_whose_identity_cannot_be_verified_rolls_back(self):
+        # CodeRabbit (#4189, N3): a rank (or the holder) whose start time
+        # could not be read at publication got a marker with start time 0
+        # and the suspend reported success; such a marker cannot tell its
+        # process from a later one with the same pid. The holder records
+        # every rank's start time before it asks anything and checks it
+        # again at publication: one that cannot be verified takes the
+        # publication-failure path (no marker, rolled back under the run
+        # locks), as a marker that cannot be written does.
+        other = self.good_rank()  # first: its cleanup runs after kill_holders
+        tool, d = self.own_state_dir_tool(hook=True)
+        pf = self.procfake()
+        arm = os.path.join(d, "..", "arm")
+        # The rank: hidden once the first marker is written (the second
+        # pid's check is after it). The holder: hidden from the start (it
+        # reads its own start time only to publish).
+        for gone, at in ((str(other), "marker"), ("self", "locked")):
+            with self.subTest(gone=gone):
+                if os.path.exists(arm):
+                    os.unlink(arm)
+                p = self.env_run(tool, "suspend", str(self.pid), str(other), LD_PRELOAD=pf, PF_ARM=arm, PF_GONE=gone,
+                                 HOOK_TOUCH_AT=at, HOOK_TOUCH_FILE=arm)
+                out = p.stdout + p.stderr
+                if p.returncode == 0:  # published anyway: let the next case start clean
+                    self.run_tool(tool, "resume", str(self.pid), str(other))
+                self.assertTrue(os.path.exists(arm), out)
+                self.result(p, "suspend", "failed", "resumed", "state")
+                self.assertIn("start time cannot be verified", out)
+                self.assertEqual([n for n in os.listdir(d) if n.endswith(".holder")], [], "a marker was left")
+                for log in (self.log, self.log + ".2"):
+                    with open(log) as f:
+                        cmds = [l.rstrip("\n").split(" ", 1)[1] for l in f]
+                    rel = max(i for i, c in enumerate(cmds) if c.startswith("release"))
+                    self.assertIn("resume", [c.split(" ")[0] for c in cmds[rel:]], cmds)
+                for _ in range(500):
+                    if self.lock_free(d, self.pid) and self.lock_free(d, other):
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(self.lock_free(d, self.pid) and self.lock_free(d, other))
+        # Verified (nothing hidden): published, each with its start time.
+        if os.path.exists(arm):
+            os.unlink(arm)
+        p = self.env_run(tool, "suspend", str(self.pid), str(other), LD_PRELOAD=pf, PF_ARM=arm, PF_GONE=str(other))
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid), str(other))
+        self.result(p, "suspend", "ok", "suspended", "none")
+        for pid in (self.pid, other):
+            with open(os.path.join(d, "%d.holder" % pid)) as f:
+                self.assertEqual(int(f.read().split()[2]), start_time(pid))
+        self.result(self.run_tool(tool, "resume", str(self.pid), str(other)), "resume", "ok", "resumed", "none")
+
+    def test_replies_no_caller_can_wait_for_are_removed(self):
+        # CodeRabbit (#4189, N4): a reply published after its caller gave
+        # up stayed for good (later requests have other ids). Each request
+        # removes the replies (and reply temp files) older than an hour: a
+        # caller waits at most 600 s (resume) for its reply, which is
+        # written after its request. Newer ones, and other files, stay.
+        tool, d = self.own_state_dir_tool()
+        self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "ok", "suspended", "none")
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        now = time.time()
+        files = {"req-00000000000000a1.reply": (now - 7200, False), "req-00000000000000a3.reply.tmp": (now - 7200, False),
+                 "req-00000000000000a5.reply": (now - 1800, True), "req-00000000000000a7.reply": (now - 60, True),
+                 "notes.reply": (now - 7200, True), "req-00000000000000a9.reply.old": (now - 7200, True)}
+        for name, (t, _) in files.items():
+            path = os.path.join(d, name)
+            with open(path, "w") as f:
+                f.write("ok resume %s\n" % name[4:20])
+            os.utime(path, (t, t))
+        self.result(self.run_tool(tool, "resume", str(self.pid)), "resume", "ok", "resumed", "none")
+        for name, (_, kept) in files.items():
+            self.assertEqual(os.path.exists(os.path.join(d, name)), kept, name)
+
+    def test_stop_that_cannot_confirm_every_rank_stopped_is_unknown(self):
+        # CodeRabbit (#4189, N5): the holder could not confirm that every
+        # rank stopped; it removed the markers, replied "fail" and exited,
+        # and the stop reported "suspended". No holder holds them: unknown.
+        tool, d = self.own_state_dir_tool()
+        arm = os.path.join(d, "..", "arm")
+        s = self.env_run(tool, "suspend", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_RUNNING=str(self.pid))
+        self.result(s, "suspend", "ok", "suspended", "none")
+        self.addCleanup(self.run_tool, tool, "resume", str(self.pid))
+        open(arm, "w").close()  # the holder now sees the rank's threads running
+        try:
+            p = self.run_tool(tool, "stop", str(self.pid))
+        finally:
+            os.kill(self.pid, signal.SIGCONT)
+        self.result(p, "stop", "failed", "unknown", "holder")
+        self.assertIn("holder could not tell that every pid stopped; it has exited", p.stderr)
+        self.assertFalse(self.marker(d))
 
     def test_resume_after_stop_whose_restore_fails(self):
         self.result(self.suspend(), "suspend", "ok", "suspended")

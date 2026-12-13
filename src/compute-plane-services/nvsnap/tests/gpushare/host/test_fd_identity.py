@@ -1541,6 +1541,10 @@ def serve():
             rep = "ok quiesced"
         elif cmd == "poll":
             rep = "ok idle 0"
+        elif verb == "release" and "notreleased" in opts:
+            # Its own release failed (CodeRabbit #4189, N15): the shim
+            # then answers an unfrozen "void" with "ok not released".
+            rep = "err release failed (test: notreleased)"
         elif verb in ("release", "load", "fabmap", "remap", "resume", "open", "hold"):
             rep = "ok"
             released = released or verb == "release"
@@ -1581,6 +1585,14 @@ int prctl(int op, ...)
 LOCK_OK = "    state = LOCKED;\n    return 0;\n}"
 assert TOOL_STUB.count(LOCK_OK) == 1
 LOCK_STUB = TOOL_STUB.replace(LOCK_OK, "    if (getenv(\"STUB_LOCK_FAIL\")) return 1;\n" + LOCK_OK)
+# STUB_FREEZE_FAIL: the restore thread cannot be named, so every freeze
+# fails before it attaches to anything, whatever the host's ptrace policy
+# (Yama scope 0 lets a same-uid attach through without PR_SET_PTRACER).
+# The tool asks for it only to freeze, and to tell whether a pid is
+# SIGSTOPped (a failure reads as not stopped). CodeRabbit #4189, N14.
+RTID_OK = "CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { (void)pid; *tid = 0; return 0; }"
+assert LOCK_STUB.count(RTID_OK) == 1
+LOCK_STUB = LOCK_STUB.replace(RTID_OK, RTID_OK.replace("return 0;", "return getenv(\"STUB_FREEZE_FAIL\") ? 1 : 0;"))
 
 
 class FdIdentity(unittest.TestCase):
@@ -2092,7 +2104,14 @@ class FdIdentity(unittest.TestCase):
                 # is still answered.
                 self.assertIn("suspend failed and so did the rollback", out)
                 self.assertIn('"source":"unknown","class":"rollback"', out)
-                self.assertIn("void 0", self.cmds(log)[-1])
+                # The refused rollback "void 0" came after the release, and
+                # nothing was undone before it (CodeRabbit #4189, N13).
+                cmds = self.cmds(log)
+                after = cmds[[i for i, c in enumerate(cmds) if c.startswith("release")][0] + 1:]
+                voids = [i for i, c in enumerate(after) if c.split(" ")[:2] == ["void", "0"]]
+                self.assertTrue(voids, cmds)
+                self.assertFalse([c for c in after[:voids[0]] if c.split(" ")[0] in ("load", "remap", "resume")], cmds)
+                self.assertIn("void 0", cmds[-1])
 
     def test_t9_tool_refuses_to_checkpoint_a_process_with_a_keeper(self):
         pid, log = self.rank("keeper")
@@ -2186,21 +2205,30 @@ class FdIdentity(unittest.TestCase):
         # app's copies of its exported fds never resolved. "void" runs
         # first, as after a failed release or lock: a pid that cannot be
         # frozen answers unfrozen only if its own release failed; any other
-        # answer is a failed rollback, never "resumed".
-        pid, log = self.rank("noptrace")
-        p = self.suspend(pid)
+        # answer is a failed rollback, never "resumed". The freeze fails
+        # by injection (STUB_FREEZE_FAIL), after the lock succeeded,
+        # whatever the host's ptrace policy (CodeRabbit #4189, N14).
+        pid, log = self.rank()
+        p = self.suspend(pid, STUB_FREEZE_FAIL="1")
         out = p.stdout + p.stderr
         self.assertEqual(p.returncode, 30, out)
+        self.assertIn("pid=%d lock=CUDA_SUCCESS" % pid, out)
+        self.assertIn("pid=%d get restore thread failed" % pid, out)
         self.assertIn("suspend failed and so did the rollback", out)
         self.assertIn('"source":"unknown","class":"rollback"', out)
         cmds = self.cmds(log)
         after = cmds[[i for i, c in enumerate(cmds) if c.startswith("release")][0]:]
         self.assertIn("void 0 frozen=0", after, cmds)
         self.assertFalse([c for c in after if c.split(" ")[0] in ("load", "remap", "resume")], cmds)
-        # Released nothing (its release failed, as the shim says): rolled back.
-        pid, log = self.rank("noptrace", "notreleased")
-        p = self.suspend(pid)
+        # Released nothing (its release failed, as the shim says, and its
+        # "release" answered an error: CodeRabbit #4189, N15): the void
+        # before the undo cannot freeze it either, and "ok not released"
+        # unfrozen lets the rollback run.
+        pid, log = self.rank("notreleased")
+        p = self.suspend(pid, STUB_FREEZE_FAIL="1")
         out = p.stdout + p.stderr
+        self.assertIn("pid=%d release: err release failed (test: notreleased)" % pid, out)
+        self.assertIn('"outcome":"failed","source":"resumed","class":"release"', out)
         self.assertIn("rolled back, the workload runs as before", out)
         self.assertNotIn("suspend failed and so did the rollback", out)
         cmds = self.cmds(log)

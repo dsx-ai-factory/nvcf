@@ -2604,17 +2604,30 @@ static int mvote_refuse(int attempt)
 }
 
 /* Every pid's marker (marker_get): 0, or -1 (printed) if one was not
- * written whole. */
-static int publish_markers(const int *pids, int n)
+ * written whole, or if an identity in it cannot be verified: this
+ * holder's start time, or a pid's (start[i], read before anything was
+ * asked of it) that cannot be read now or differs. A marker with an
+ * unknown start time could not tell its process from a later one with
+ * the same pid number: none is written with one. */
+static int publish_markers(const int *pids, int n, const unsigned long long *start)
 {
     char path[256], buf[96];
     unsigned long long me = 0, ts = 0;
-    if (pid_start(getpid(), &me) < 0) me = 0;
+    if (pid_start(getpid(), &me) < 0 || !me) {
+        fprintf(stderr, "the holder's own start time cannot be verified (/proc/%d/stat): no marker, rolling back\n",
+                (int)getpid());
+        return -1;
+    }
     for (int i = 0; i < n; i++) {
-        if (pid_start(pids[i], &ts) < 0) ts = 0;
-        snprintf(buf, sizeof(buf), "%d %llu %llu %d\n", (int)getpid(), me, ts, n);
         state_path(path, sizeof(path), pids[i], "holder");
         TOOL_HOOK("marker", pids[i]);
+        int rd = pid_start(pids[i], &ts);
+        if (rd < 0 || ts != start[i]) {
+            fprintf(stderr, "pid=%d: its start time cannot be verified (%s): no marker, rolling back\n", pids[i],
+                    rd < 0 ? "/proc unreadable: gone?" : "another process now");
+            return -1;
+        }
+        snprintf(buf, sizeof(buf), "%d %llu %llu %d\n", (int)getpid(), me, start[i], n);
         if (write_file(path, buf) < 0) {
             fprintf(stderr, "pid=%d: cannot publish the holder marker " STATE_DIR "/%s: %s: rolling back\n", pids[i],
                     path, strerror(errno));
@@ -2630,6 +2643,44 @@ static int publish_markers(const int *pids, int n)
 static void reply_name(char *buf, size_t len, uintptr_t rid)
 {
     snprintf(buf, len, "req-%016llx.reply", (unsigned long long)rid);
+}
+
+/* A reply the holder published after its caller gave up (the caller
+ * removes only what it read, or a reply not there yet) is never read:
+ * each request removes the replies, and reply temp files, older than
+ * REPLY_MAX_AGE_S. A caller waits at most 600 s (resume; stop 60 s) after
+ * its signal, and the holder writes the reply after that signal, so a
+ * reply older than an hour has no caller waiting, whichever request or
+ * pid it answers. Wall-clock times (file mtimes): a clock stepped forward
+ * by more than the margin could remove a reply still awaited; its caller
+ * then times out (failed/unknown), as with no reply. */
+#define REPLY_MAX_AGE_S 3600
+
+static void expire_replies(void)
+{
+    int d = state_dir(), dd = d < 0 ? -1 : dup(d);
+    DIR *dir = dd < 0 ? NULL : fdopendir(dd);
+    if (!dir) {
+        if (dd >= 0) close(dd);
+        return;
+    }
+    rewinddir(dir);  /* the dup shares the offset of every earlier listing */
+    time_t now = time(NULL);
+    struct dirent *e;
+    while ((e = readdir(dir)) != NULL) {
+        const char *nm = e->d_name;  /* req-<16 hex digits>.reply[.tmp] */
+        struct stat st;
+        if (strncmp(nm, "req-", 4) != 0 || strspn(nm + 4, "0123456789abcdef") != 16 ||
+            (strcmp(nm + 20, ".reply") != 0 && strcmp(nm + 20, ".reply.tmp") != 0))
+            continue;
+        if (fstatat(d, nm, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) ||
+            now - st.st_mtime <= REPLY_MAX_AGE_S)
+            continue;
+        if (unlinkat(d, nm, 0) == 0)
+            fprintf(stderr, "removed %s/%s: a reply no caller waits for (older than %d s)\n", STATE_DIR, nm,
+                    REPLY_MAX_AGE_S);
+    }
+    closedir(dir);
 }
 
 /* "<word> <op> <id>", published whole (rename): the caller of request rid
@@ -2654,6 +2705,7 @@ static void publish_reply(uintptr_t rid, const char *op, const char *word, int p
 static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
 {
     struct frozen *fz = calloc(n, sizeof(*fz));
+    unsigned long long *start = calloc(n, sizeof(*start));  /* each pid's, for its marker */
     char path[256];
     int ok = 0;
     sigset_t ctl_set;  /* resume (SIGUSR1/SIGTERM/SIGINT) and stop (SIGUSR2) */
@@ -2685,6 +2737,13 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
                     r == 0 ? state_name(s) : "unknown", r == -2 || fr ? ", stopped" : "");
             set_result("refused", r == 0 && !fr && s == CU_PROCESS_STATE_LOCKED ? "locked" : "suspended",
                        "already-suspended");
+            goto out;
+        }
+        /* Its identity for the marker, before anything is asked of it:
+         * publish_markers checks it again. */
+        if (!start || pid_start(pids[i], &start[i]) < 0 || !start[i]) {
+            fprintf(stderr, "pid=%d: its start time cannot be read: not suspended\n", pids[i]);
+            set_result("refused", "unknown", "state");
             goto out;
         }
     }
@@ -2913,7 +2972,7 @@ static int holder(const int *pids, int n, unsigned timeout_ms, int report_fd)
      * there before success is reported: resume and stop find the holder,
      * and its whole group, only through them. */
     sigprocmask(SIG_BLOCK, &ctl_set, NULL);
-    if (publish_markers(pids, n) < 0) {
+    if (publish_markers(pids, n, start) < 0) {
         /* Rolled back as a failed checkpoint, still under the run locks,
          * then the markers go: "resumed" only if both worked. */
         undo(pids, n, 1, shared, "failed", "state");
@@ -2951,6 +3010,7 @@ out:;
                            res_source ? res_source : "unknown", res_class ? res_class : "error");
     if (write(report_fd, report, rl) != rl) { /* parent gone */ }
     close(report_fd);
+    free(start);
     if (!ok) { free(fz); return 1; }
 
     /* Hold the freeze until resume (SIGUSR1/SIGTERM/SIGINT) or stop (SIGUSR2). */
@@ -3275,6 +3335,7 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, u
         return -1;
     }
 
+    expire_replies();
     struct stat st;
     long log_off = state_dir() >= 0 && fstatat(state_dir(), log, &st, AT_SYMLINK_NOFOLLOW) == 0 ? (long)st.st_size : 0;
     set_result("failed", "unknown", "holder");
@@ -3329,11 +3390,14 @@ static int signal_holder(const int *pids, int sig, unsigned timeout_s, int vh, u
         return -1;
     }
     if (strcmp(word, "ok") != 0) {
+        /* A stop not confirmed: the holder has detached and exited, and a
+         * pid may run; no holder keeps the freeze. A failed resume: the
+         * live holder keeps the pids frozen and CHECKPOINTED. */
         if (sig == SIGUSR2)
-            fprintf(stderr, "holder could not tell that every pid stopped; it has exited\n");
+            fprintf(stderr, "holder could not tell that every pid stopped; it has exited: state unknown\n");
         else
             fprintf(stderr, "holder reported failure; pids stay frozen + CHECKPOINTED (retry)\n");
-        set_result("failed", "suspended", sig == SIGUSR2 ? "holder" : "restore");
+        set_result("failed", sig == SIGUSR2 ? "unknown" : "suspended", sig == SIGUSR2 ? "holder" : "restore");
         return -1;
     }
     return 0;
