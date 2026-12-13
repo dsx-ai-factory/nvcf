@@ -83,6 +83,9 @@ type writeFaults struct {
 	dyn    *dynamicfake.FakeDynamicClient
 	// gone: the objects the fault itself deleted (resource/ns/name).
 	gone map[string]bool
+	// failAlso, when set, fails every write it matches after the fault
+	// hit: an undo that fails too.
+	failAlso func(writeKey) bool
 }
 
 // apiPreconditions makes the fake API server refuse, as the real one
@@ -171,6 +174,11 @@ func (w *writeFaults) react(a k8stesting.Action) (bool, runtime.Object, error) {
 	if w.hit != nil && w.kind == faultError && *w.hit == k {
 		w.mu.Unlock()
 		return true, nil, apierrors.NewInternalError(errors.New("injected: the write keeps failing"))
+	}
+	if w.hit != nil && w.failAlso != nil && w.failAlso(k) {
+		w.seen = append(w.seen, k)
+		w.mu.Unlock()
+		return true, nil, apierrors.NewInternalError(errors.New("injected: the undo fails too"))
 	}
 	w.seen = append(w.seen, k)
 	n := len(w.seen)
@@ -436,12 +444,39 @@ type loneSweepRun struct {
 	dyn       *dynamicfake.FakeDynamicClient
 	deletes   map[types.UID]int
 	group     map[string]string
+	// undoFaulted: the undo of the group record was failed too.
+	undoFaulted bool
+	// localRecorded: the agent's record of the restore is left;
+	// dropFaulted: its undo was failed.
+	localRecorded, dropFaulted bool
 }
 
 const loneUID types.UID = "u1"
 
+// loneFaults are the lone sweep's faults besides the at-th write's.
+type loneFaults struct {
+	// failAlso fails every matching write after the fault hit.
+	failAlso func(writeKey) bool
+	// recordWrite and recordDrop fail the agent's record of the restore:
+	// its write, and its undo.
+	recordWrite, recordDrop error
+}
+
 func runLoneSweep(t *testing.T, at int, kind faultKind) loneSweepRun {
 	t.Helper()
+	return runLoneSweepWith(t, at, kind, loneFaults{})
+}
+
+func runLoneSweepWith(t *testing.T, at int, kind faultKind, lf loneFaults) loneSweepRun {
+	t.Helper()
+	prevW, prevD := writeLoneRestoreRecord, dropLoneRestoreRecord
+	t.Cleanup(func() { writeLoneRestoreRecord, dropLoneRestoreRecord = prevW, prevD })
+	if lf.recordWrite != nil {
+		writeLoneRestoreRecord = func(*criuAutoRestorer, types.UID, restoreRecord) error { return lf.recordWrite }
+	}
+	if lf.recordDrop != nil {
+		dropLoneRestoreRecord = func(*criuAutoRestorer, types.UID) error { return lf.recordDrop }
+	}
 	shortPublishRetries(t)
 	noServiceAccount(t)
 	ctx := context.Background()
@@ -475,6 +510,8 @@ func runLoneSweep(t *testing.T, at int, kind faultKind) loneSweepRun {
 		return marked
 	}
 	w := newWriteFaults(kc, dyn, at, kind)
+	w.failAlso = lf.failAlso
+	run.undoFaulted, run.dropFaulted = lf.failAlso != nil, lf.recordDrop != nil
 	w.before = func() { run.atFault = markedNow() }
 	w.takeover = func() {
 		// The pod replaced under its name: a rollout's new pod, not
@@ -502,6 +539,7 @@ func runLoneSweep(t *testing.T, at int, kind faultKind) loneSweepRun {
 	run.writes, run.hit, run.logs = w.writes(), w.hit, logs.String()
 	run.committed = run.atFault || markedNow()
 	run.routes = routesOwnedBy(t, dyn, "sr-1", loneUID)
+	_, run.localRecorded = a.criuRestorer().restoredRecordOf(loneUID)
 	if o, err := kc.Tracker().Get(corev1.SchemeGroupVersion.WithResource("configmaps"), "nvsnap-system", criuGroupConfigMapName("k1")); err == nil {
 		run.group = o.(*corev1.ConfigMap).Data
 	}
@@ -531,6 +569,12 @@ func judgeLone(t *testing.T, r loneSweepRun, kind faultKind) {
 	}
 	if len(r.routes) != 0 {
 		t.Errorf("not restored, yet routes %v are left (fault at %v)", r.routes, r.hit)
+	}
+	if got := r.group[groupRestoredPodsKey]; got == string(loneUID)+"/main" && !r.undoFaulted {
+		t.Errorf("not restored, yet the group record still names the pod (%q; fault at %v)", got, r.hit)
+	}
+	if r.localRecorded && !r.dropFaulted {
+		t.Errorf("not restored, yet the agent's record of the restore is left (fault at %v)", r.hit)
 	}
 	if there, _, deleting := podState(r.kc, "sr-1", "fn-0", loneUID); there && !deleting {
 		t.Errorf("not restored, yet the pod restored into (UID %s) is left running (fault at %v)", loneUID, r.hit)
@@ -599,22 +643,21 @@ func TestRestorePublish_LoneCommitFailuresUndoTheRestore(t *testing.T) {
 	}
 }
 
-// A failure of a bookkeeping write after the commit (the group record's
-// restored pods on the lone path, the lease drop on the group path)
+// A failure of a bookkeeping write after the commit (the restored
+// condition on the lone path, the lease drop on the group path)
 // leaves the restore restored and its routes in place.
 func TestRestorePublish_BookkeepingFailureAfterTheCommitKeepsTheRestore(t *testing.T) {
 	t.Run("lone", func(t *testing.T) {
 		base := runLoneSweep(t, 0, faultError)
 		mark := nthWrite(base.writes, isMark)
+		// The only write after the mark: the restored condition, which
+		// the condition reconciler sets again from the mark.
 		after := 0
-		for i := mark; i < len(base.writes); i++ {
-			if w := base.writes[i]; w.resource == "configmaps" {
-				after = i + 1
-				break
-			}
+		if mark != 0 && mark < len(base.writes) {
+			after = mark + 1
 		}
-		if mark == 0 || after == 0 {
-			t.Fatalf("the unfaulted run has no group-record write after its mark: %v", base.writes)
+		if after == 0 || base.writes[after-1].sub != "status" {
+			t.Fatalf("the unfaulted run has no condition write after its mark: %v", base.writes)
 		}
 		r := runLoneSweep(t, after, faultError)
 		if !observedRestored(r.logs) {
@@ -636,4 +679,53 @@ func TestRestorePublish_BookkeepingFailureAfterTheCommitKeepsTheRestore(t *testi
 		}
 		judgeGroup(t, r, faultError)
 	})
+}
+
+func isGroupRecordWrite(w writeKey) bool {
+	return w.resource == "configmaps" && w.name == criuGroupConfigMapName("k1")
+}
+
+// The lone path's bookkeeping before its commit, failed: the agent's
+// record of the restore, or the group record naming the pod, fails; or
+// either is written and the mark fails, and the undo of that write fails
+// too. Each ends with no route and the pod disposed of by its UID; an undo
+// that fails does not stop the others.
+func TestRestorePublish_LoneBookkeepingFailuresUndoTheRestore(t *testing.T) {
+	base := runLoneSweep(t, 0, faultError)
+	mark, rec := nthWrite(base.writes, isMark), nthWrite(base.writes, isGroupRecordWrite)
+	if mark == 0 || rec == 0 || rec > mark {
+		t.Fatalf("the unfaulted run does not name the pod in the group record before its mark: %v", base.writes)
+	}
+	injected := errors.New("injected: the node's record fails")
+	for _, tc := range []struct {
+		name string
+		at   int
+		kind faultKind
+		lf   loneFaults
+	}{
+		{"the node record fails", 0, faultError, loneFaults{recordWrite: injected}},
+		{"the group record fails", rec, faultError, loneFaults{}},
+		{"the group record is gone", rec, faultNotFound, loneFaults{}},
+		{"the pod is replaced at the group record", rec, faultTakeover, loneFaults{}},
+		{"the mark fails and the node record's undo fails", mark, faultError, loneFaults{recordDrop: injected}},
+		{"the mark fails and the group record's undo fails", mark, faultError, loneFaults{failAlso: isGroupRecordWrite}},
+		{"the pod is gone at the mark and both undos fail", mark, faultNotFound, loneFaults{failAlso: isGroupRecordWrite, recordDrop: injected}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := runLoneSweepWith(t, tc.at, tc.kind, tc.lf)
+			if tc.kind == faultNotFound && tc.at == rec {
+				// No group record: nothing to name the pod in; the restore
+				// goes on to its mark.
+				judgeLone(t, r, tc.kind)
+				return
+			}
+			if observedRestored(r.logs) {
+				t.Errorf("observed restored although a step before its commit failed (%v)", r.hit)
+			}
+			judgeLone(t, r, tc.kind)
+			if there, _, deleting := podState(r.kc, "sr-1", "fn-0", loneUID); there && !deleting && r.replaced == "" {
+				t.Errorf("the pod restored into is not disposed of (fault at %v)", r.hit)
+			}
+		})
+	}
 }

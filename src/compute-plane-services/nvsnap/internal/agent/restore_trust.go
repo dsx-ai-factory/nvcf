@@ -94,12 +94,21 @@ func (c *criuAutoRestorer) restoredRecordOf(uid types.UID) (restoreRecord, bool)
 	return restoreRecord{}, false
 }
 
-func (c *criuAutoRestorer) dropRestoreRecord(uid types.UID) {
-	if uid != "" && !strings.ContainsAny(string(uid), "/.") {
-		for _, p := range c.restoreRecordPaths(uid) {
-			_ = os.Remove(p)
+func (c *criuAutoRestorer) dropRestoreRecord(uid types.UID) { _ = c.dropRestoreRecordErr(uid) }
+
+// dropRestoreRecordErr is dropRestoreRecord that returns the first copy
+// it could not remove.
+func (c *criuAutoRestorer) dropRestoreRecordErr(uid types.UID) error {
+	if uid == "" || strings.ContainsAny(string(uid), "/.") {
+		return nil
+	}
+	var first error
+	for _, p := range c.restoreRecordPaths(uid) {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) && first == nil {
+			first = err
 		}
 	}
+	return first
 }
 
 // sweepRestoreRecords drops the records of pods no longer on this node.

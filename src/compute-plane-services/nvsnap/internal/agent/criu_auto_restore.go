@@ -449,31 +449,52 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		if werr := pub.routes(laterRegs); werr != nil {
 			return
 		}
-		now := time.Now()
-		_ = pub.commit(func() error { return a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log) },
-			// Bookkeeping, after the commit: the agent's record of the
-			// restore, which the restored-pod watch acts on, and the group
-			// record naming the pod, which verification reads. A failure
-			// is logged; the pod stays restored and routed. A record that
-			// exists is the earlier agent's, kept as it is; a restore
-			// recorded failed does not verify the capture.
-			func() {
-				if !recorded {
-					c.recordLoneRestore(ctx, ns, pod, id, container, log)
+		// Before the commit, each a step with its undo: the agent's record
+		// of the restore, which the restored-pod watch acts on, and the
+		// group record naming the pod, which verification reads. Written
+		// first, an agent that stops after the mark leaves both behind
+		// for its successor; the commit is the mark alone. A record that
+		// exists is the earlier agent's, kept as it is (and not undone);
+		// a restore recorded failed does not verify the capture.
+		if !recorded {
+			lrec := restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()}
+			if pub.step(func() error { return writeLoneRestoreRecord(c, uid, lrec) }, func() {
+				if derr := dropLoneRestoreRecord(c, uid); derr != nil {
+					log.WithError(derr).Warn("CRIU auto-restore: cannot drop the record of a restore that was undone")
 				}
-			},
-			func() {
-				if rec.Failed {
-					return
-				}
-				record(func(d map[string]string) bool {
-					changed := recordRestored(d, id, string(uid)+"/"+container)
+			}) != nil {
+				return
+			}
+		}
+		if groupKey != "" && !rec.Failed {
+			entry, now := string(uid)+"/"+container, time.Now()
+			if pub.step(func() error {
+				err := c.updateGroupRecord(context.WithoutCancel(ctx), groupKey, func(d map[string]string) bool {
+					changed := recordRestored(d, id, entry)
 					if found {
 						return changed
 					}
 					return recordRestoreHistory(d, id, now, took, uid) || changed
 				})
-			})
+				if apierrors.IsNotFound(err) {
+					return nil // no group record to name the pod in
+				}
+				return err
+			}, func() {
+				if uerr := c.updateGroupRecord(context.WithoutCancel(ctx), groupKey, func(d map[string]string) bool {
+					if d[groupRestoredPodsKey] != entry {
+						return false
+					}
+					delete(d, groupRestoredPodsKey)
+					return true
+				}); uerr != nil && !apierrors.IsNotFound(uerr) {
+					log.WithError(uerr).Warn("CRIU auto-restore: cannot take the undone restore's pod off the group record")
+				}
+			}) != nil {
+				return
+			}
+		}
+		_ = pub.commit(func() error { return a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log) })
 		return
 	}
 	if ctx.Err() != nil {
@@ -718,17 +739,13 @@ func (a *Agent) recordCRIUCapture(ctx context.Context, hash, checkpointID string
 	log.WithFields(logrus.Fields{"hash": checkpointstore.ShortHash(hash), "checkpoint": checkpointID}).Info("CRIU capture recorded for restore")
 }
 
-// recordLoneRestore keeps the agent's record of a lone restore into pod,
-// which the restored-pod watch acts on (restore_trust.go).
-func (c *criuAutoRestorer) recordLoneRestore(ctx context.Context, ns, pod, id, container string, log *logrus.Entry) {
-	p, err := c.a.kubeClient.CoreV1().Pods(ns).Get(context.WithoutCancel(ctx), pod, metav1.GetOptions{})
-	if err == nil {
-		err = c.recordRestore(p.UID, restoreRecord{Checkpoint: id, Container: container, Namespace: ns, Pod: pod, At: time.Now().UTC()})
-	}
-	if err != nil {
-		log.WithError(err).Warn("CRIU auto-restore: cannot record the restore; its engine is not watched")
-	}
-}
+// writeLoneRestoreRecord and dropLoneRestoreRecord write and drop the
+// agent's record of a lone restore into pod uid (restore_trust.go); tests
+// fail them.
+var (
+	writeLoneRestoreRecord = func(c *criuAutoRestorer, uid types.UID, rec restoreRecord) error { return c.recordRestore(uid, rec) }
+	dropLoneRestoreRecord  = func(c *criuAutoRestorer, uid types.UID) error { return c.dropRestoreRecordErr(uid) }
+)
 
 // markRestoredRetry bounds the retries of markRestored's annotation write:
 // as long as a group record write (groupRecordRetry).

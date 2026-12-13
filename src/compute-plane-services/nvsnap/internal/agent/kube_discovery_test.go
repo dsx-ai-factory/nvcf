@@ -1490,13 +1490,13 @@ func TestCRIUAutoRestore_RetryKeepsAnExistingRestoreRecord(t *testing.T) {
 	}
 }
 
-// The group record, which restored-pod verification reads
-// (restored_verify.go), names a restored pod once its mark (the lone
-// restore's commit) landed, never before: a write after the commit is
-// bookkeeping (restore_publish.go). A retry that finds the pod restored
-// with its node record present names it too, and keeps that record as it
-// is.
-func TestCRIUAutoRestore_GroupRecordAfterTheMark(t *testing.T) {
+// An agent that restarted after it wrote a restore's node record and before
+// it wrote the group record: the retry finds the pod restored and its
+// record present, and still names the pod in the group record, which
+// restored-pod verification reads (restored_verify.go); the node record is
+// kept as it is. On either try the group record names the pod before the
+// pod is marked restored, which ends every retry.
+func TestCRIUAutoRestore_GroupRecordBeforeMark(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		restore error
@@ -1513,7 +1513,7 @@ func TestCRIUAutoRestore_GroupRecordAfterTheMark(t *testing.T) {
 				Status: corev1.PodStatus{Phase: corev1.PodRunning}}
 			data := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-1", "size": "1", "checkpoint.0": "abc__20261008-101010"}
 			kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
-			namedAtMark := "never marked"
+			namedAtMark := "unmarked"
 			kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 				// The tracker, not the client: a reactor runs under the
 				// client's lock.
@@ -1544,8 +1544,8 @@ func TestCRIUAutoRestore_GroupRecordAfterTheMark(t *testing.T) {
 			if got := cm.Data[groupRestoredPodsKey]; got != "u1/main" {
 				t.Errorf("group record names restored pods %q, want u1/main: the capture is never verified", got)
 			}
-			if namedAtMark != "" {
-				t.Errorf("group record named %q when the pod was marked restored, want nothing before the commit", namedAtMark)
+			if namedAtMark != "u1/main" {
+				t.Errorf("group record named %q when the pod was marked restored, want u1/main", namedAtMark)
 			}
 			if tc.local {
 				if got, ok := c.restoredRecordOf("u1"); !ok || !got.At.Equal(want.At) {
@@ -1613,10 +1613,11 @@ func (c stallingConfigMaps) Get(ctx context.Context, name string, o metav1.GetOp
 	return nil, ctx.Err()
 }
 
-// A group record write that stalls does not hold the restored pod's mark:
-// the write has a deadline though its caller's context has none, and the
-// pod is marked restored when it passes.
-func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
+// A group record write that stalls does not hold the restore forever: the
+// write has a deadline though its caller's context has none. Naming the
+// pod there is a step before the commit (the mark), so a write that never
+// lands undoes the restore: the pod is not marked, and is disposed of.
+func TestCRIUAutoRestore_StalledGroupRecordUndoesTheRestore(t *testing.T) {
 	old, oldR := groupRecordWriteTimeout, groupRecordRetry
 	groupRecordWriteTimeout = time.Millisecond
 	groupRecordRetry.first, groupRecordRetry.most, groupRecordRetry.total = time.Nanosecond, time.Nanosecond, 0 // one attempt
@@ -1645,8 +1646,8 @@ func TestCRIUAutoRestore_StalledGroupRecordStillMarks(t *testing.T) {
 		t.Errorf("%d group record reads with no deadline", kc.unbounded)
 	}
 	p, _ := kc.CoreV1().Pods("sr-1").Get(ctx, "fn-0", metav1.GetOptions{})
-	if p.Annotations[webhook.CRIURestoredAnnotation] == "" {
-		t.Error("the restored pod is not marked restored after the group record write stalled")
+	if p != nil && p.Annotations[webhook.CRIURestoredAnnotation] != "" {
+		t.Error("the pod was marked restored although the group record never named it")
 	}
 }
 
