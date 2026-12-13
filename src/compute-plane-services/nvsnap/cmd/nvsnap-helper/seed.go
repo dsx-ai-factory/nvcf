@@ -111,6 +111,10 @@ func seedCmd(args []string) {
 // seedMerge copies from into to over what is there, opens it to every
 // user unless exact, and lists the files under to into index.
 func seedMerge(from, to, label, index string, exact bool) (copied int) {
+	// Copies a killed seed left are removed first: the cachedir is the
+	// pod's own volume and its seed init runs alone before the engine, so
+	// no copy is in flight here.
+	sweepCopyTemps(to)
 	if from != "" {
 		if fi, err := os.Stat(from); err == nil && fi.IsDir() {
 			if err := copyTree(from, to, exact); err != nil {
@@ -123,6 +127,8 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 	if !exact {
 		openToAll(to)
 	}
+	// No copy of a killed seed is listed: the sweep above removed them, and
+	// a copy that fails removes its own.
 	files := listFiles(to, index)
 	if index != "" {
 		if err := writeNewBeneath(to, index, []byte(strings.Join(files, "\n")+"\n")); err != nil {
@@ -132,6 +138,32 @@ func seedMerge(from, to, label, index string, exact bool) (copied int) {
 	// The files of the seed, not what the cachedir held before it.
 	fmt.Printf("nvsnap: seeded %s, %d files (%d in the cachedir)\n", label, copied, len(files))
 	return copied
+}
+
+// isCopyTemp reports whether name is one copyFile writes before its
+// rename: the prefix and 16 hex digits.
+func isCopyTemp(name string) bool {
+	h, ok := strings.CutPrefix(name, copyTmpPrefix)
+	if !ok || len(h) != 16 {
+		return false
+	}
+	_, err := hex.DecodeString(h)
+	return err == nil && strings.ToLower(h) == h
+}
+
+// sweepCopyTemps removes the copies a killed merge seed left under root
+// (never under the generation root, and never through a link: WalkDir
+// does not follow one).
+func sweepCopyTemps(root string) {
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() && p == filepath.Join(root, genRootName) {
+			return fs.SkipDir
+		}
+		if err == nil && d.Type().IsRegular() && isCopyTemp(d.Name()) {
+			_ = os.Remove(p)
+		}
+		return nil
+	})
 }
 
 // writeNewBeneath writes data to name, a path under root reached without

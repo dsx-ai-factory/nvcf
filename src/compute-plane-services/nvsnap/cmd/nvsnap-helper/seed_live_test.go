@@ -204,3 +204,51 @@ func TestSeedReadCappedRefusesAFIFOAndALink(t *testing.T) {
 		t.Errorf("a link was read through: %q", b)
 	}
 }
+
+// A copy a killed merge seed left before its rename is removed by the
+// next seed and never listed in the index; a file that only looks a bit
+// like one is kept.
+func TestSeedMergeRemovesCopiesAKilledSeedLeft(t *testing.T) {
+	set := t.TempDir()
+	writeTree(t, set, map[string]string{"triton/k.bin": "k"})
+	dst := t.TempDir()
+	left := copyTmpPrefix + "0123456789abcdef"
+	writeTree(t, dst, map[string]string{
+		"triton/" + left:         "partial",
+		left:                     "partial",
+		copyTmpPrefix + "engine": "the engine's",
+		"triton/" + copyTmpPrefix + "0123456789ABCDEF": "upper case",
+	})
+	// Not the merge seed's: a generation's file, and a link, named alike.
+	inGen := filepath.Join(genRootName, "gen-0123456789abcdef", "tree", left)
+	writeTree(t, dst, map[string]string{inGen: "a generation's"})
+	if err := os.Symlink("k.bin", filepath.Join(dst, "triton", copyTmpPrefix+"fedcba9876543210")); err != nil {
+		t.Fatal(err)
+	}
+	seedMerge(set, dst, "rank 0", ".nvsnap-seeded", false)
+	for _, p := range []string{inGen, "triton/" + copyTmpPrefix + "fedcba9876543210"} {
+		if _, err := os.Lstat(filepath.Join(dst, p)); err != nil {
+			t.Errorf("%s is not the merge seed's and was removed: %v", p, err)
+		}
+	}
+	for _, p := range []string{"triton/" + left, left} {
+		if _, err := os.Lstat(filepath.Join(dst, p)); err == nil {
+			t.Errorf("a killed seed's copy %s was left", p)
+		}
+	}
+	for _, p := range []string{copyTmpPrefix + "engine", "triton/" + copyTmpPrefix + "0123456789ABCDEF"} {
+		if _, err := os.Lstat(filepath.Join(dst, p)); err != nil {
+			t.Errorf("%s was removed: %v", p, err)
+		}
+	}
+	idx := readOr(filepath.Join(dst, ".nvsnap-seeded"))
+	if strings.Contains(idx, "0123456789abcdef") {
+		t.Errorf("the index lists a killed seed's copy:\n%s", idx)
+	}
+	if !strings.Contains(idx, "triton/k.bin") {
+		t.Errorf("the index lacks the seed's file:\n%s", idx)
+	}
+	if isCopyTemp(copyTmpPrefix+"0123456789abcde") || isCopyTemp(copyTmpPrefix+"0123456789abcdef01") || isCopyTemp(copyTmpPrefix+"0123456789abcdeg") || !isCopyTemp(left) {
+		t.Error("isCopyTemp matches the wrong names")
+	}
+}
