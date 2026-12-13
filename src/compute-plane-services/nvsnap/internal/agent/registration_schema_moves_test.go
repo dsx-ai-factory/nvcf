@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/nscapture"
 	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -591,5 +592,83 @@ func TestReleaseClaimsOf(t *testing.T) {
 	}
 	if _, err := kc.CoreV1().ConfigMaps("a").Get(ctx, instanceClaimPrefix+"2", metav1.GetOptions{}); err != nil {
 		t.Errorf("another pod's claim released: %v", err)
+	}
+}
+
+// The group map is built from every rank of the group, registered or
+// not: a service leaf naming a member that registers no worker of its
+// own (here a ZMQ broker endpoint naming rank 1's FQDN) names its
+// restored pod, in place and across namespaces, through a group record
+// and through a namespace capture alike (#4187 review D3).
+func TestWriteRegistrations_AMemberWithoutARegistrationMoves(t *testing.T) {
+	ctx := context.Background()
+	spec := workerSpec("10.0.0.1")
+	cfg := spec["data"].(map[string]any)["event_channels"].(map[string]any)["kv"].(map[string]any)["transport"].(map[string]any)["config"].(map[string]any)
+	cfg["xsub_endpoints"] = []any{"tcp://w-1.hl.a.svc.cluster.local:5555"}
+	named := func(p *corev1.Pod, host string) *corev1.Pod {
+		p.Spec.Hostname, p.Spec.Subdomain = host, "hl"
+		return p
+	}
+	r0, r1 := named(kubeRank("a", "w-0", "u0", "10.0.0.1", "kubernetes"), "w-0"), named(kubeRank("a", "w-1", "u1", "10.0.0.2", ""), "w-1")
+	cr := workerCR("a", "w-0", "w-0", "u0", true, spec)
+	record, err := (&Agent{kubeClient: noServices(), dynClient: fakeDyn(cr)}).recordRegistrations(ctx, []*corev1.Pod{r0, r1})
+	if err != nil {
+		t.Fatalf("capture: %v", err)
+	}
+	ns, refusal := (&Agent{kubeClient: noServices(), dynClient: fakeDyn(cr)}).memberRegistrations(ctx, &nscapture.Plan{Namespace: "a",
+		Members: []nscapture.Member{{Pod: r0, GPU: true}, {Pod: r1, GPU: true}}})
+	if refusal != nil {
+		t.Fatalf("namespace capture: %v", refusal)
+	}
+	xsub := func(later []pendingRegistration) any {
+		return later[0].spec["data"].(map[string]any)["event_channels"].(map[string]any)["kv"].(map[string]any)["transport"].(map[string]any)["config"].(map[string]any)["xsub_endpoints"]
+	}
+	for _, to := range []string{"a", "b"} {
+		ph := []*corev1.Pod{named(kubeRank(to, "w-0x", "n0", "10.0.9.1", "kubernetes"), "w-0x"), named(kubeRank(to, "w-1x", "n1", "10.0.9.2", ""), "w-1x")}
+		want := "[tcp://w-1x.hl." + to + ".svc.cluster.local:5555]"
+		dst := &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+		later, err := dst.writeRegistrations(ctx, record, ph)
+		if err != nil {
+			t.Fatalf("group record into %s: %v", to, err)
+		}
+		if got := fmt.Sprint(xsub(later)); got != want {
+			t.Errorf("group record into %s: xsub_endpoints %s, want %s", to, got, want)
+		}
+		dst = &Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}
+		later, err = dst.writeNamespaceRegistrations(ctx, nscapture.Record{Namespace: "a", GPU: []bool{true, true}, Registrations: ns}, ph)
+		if err != nil {
+			t.Fatalf("namespace record into %s: %v", to, err)
+		}
+		if got := fmt.Sprint(xsub(later)); got != want {
+			t.Errorf("namespace record into %s: xsub_endpoints %s, want %s", to, got, want)
+		}
+	}
+	// The group map is kept once, in the first registered rank's record.
+	var regs rankRegistrations
+	if err := json.Unmarshal([]byte(record[fmt.Sprintf(kubeRegistrationKey, 0)]), &regs); err != nil || len(regs.Group) != 2 {
+		t.Errorf("rank 0's record keeps group %+v (%v), want both ranks", regs.Group, err)
+	}
+	// A group whose member is not the pod that registered refuses.
+	for name, change := range map[string]func(m *capturedMember){
+		"another address":  func(m *capturedMember) { m.PodIPs = []string{"10.0.0.7"} },
+		"an extra address": func(m *capturedMember) { m.PodIPs = append(m.PodIPs, "fd00::7") },
+		"another name":     func(m *capturedMember) { m.Hostname = "w-9" },
+		"no address":       func(m *capturedMember) { m.PodIPs = nil },
+	} {
+		var r rankRegistrations
+		if err := json.Unmarshal([]byte(record[fmt.Sprintf(kubeRegistrationKey, 0)]), &r); err != nil {
+			t.Fatal(err)
+		}
+		change(&r.Group[0])
+		b, _ := json.Marshal(r)
+		ph := []*corev1.Pod{named(kubeRank("a", "w-0x", "n0", "10.0.9.1", "kubernetes"), "w-0x"), named(kubeRank("a", "w-1x", "n1", "10.0.9.2", ""), "w-1x")}
+		if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): string(b)}, ph); err == nil {
+			t.Errorf("a group member with %s restored", name)
+		}
+	}
+	// A record whose group does not match its ranks refuses.
+	bad := map[string]string{fmt.Sprintf(kubeRegistrationKey, 0): record[fmt.Sprintf(kubeRegistrationKey, 0)]}
+	if _, err := (&Agent{dynClient: fakeDyn(), kubeClient: k8sfake.NewSimpleClientset(), log: logrus.New()}).writeRegistrations(ctx, bad, []*corev1.Pod{named(kubeRank("a", "w-0x", "n0", "10.0.9.1", "kubernetes"), "w-0x")}); err == nil {
+		t.Error("a group of two restored onto one rank")
 	}
 }

@@ -510,7 +510,8 @@ func TestRegistrationSchema_NamespaceRestoreUsesTheSchema(t *testing.T) {
 	spec["data"].(map[string]any)["model_cards"].(map[string]any)["qwen/backend/generate/1c4c"].(map[string]any)["nvsnap_probe_field"] = "x"
 	raw, _ := json.Marshal(spec)
 	regs, err := json.Marshal(rankRegistrations{PodIP: "10.0.0.1", PodIPs: []string{"10.0.0.1"}, Hostname: "w-old", Namespace: "a",
-		Objects: []workerRegistration{{Suffix: "", Controller: true, Spec: raw}}})
+		Objects: []workerRegistration{{Suffix: "", Controller: true, Spec: raw}},
+		Group:   []capturedMember{{PodIPs: []string{"10.0.0.1"}, Hostname: "w-old", Namespace: "a"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

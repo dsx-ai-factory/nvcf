@@ -148,6 +148,37 @@ type rankRegistrations struct {
 	// the restore refuses with errRegistrationSchemaUnknown. The capture is kept; its
 	// restore refuses before it runs, and the pod starts cold.
 	Unrestorable string `json:"unrestorable,omitempty"`
+	// Group is every member of the group captured with the pod, in rank
+	// order, registered or not (groupOf): the restore's map of the group
+	// (writeRegistrations), so a registration naming any member, one with
+	// no registration of its own included, names its restored pod. Kept
+	// once per capture, in its first registered rank's record, so the
+	// record grows with the group, not with its square.
+	Group []capturedMember `json:"group,omitempty"`
+}
+
+// capturedMember is a captured member's podIdentity, without its group.
+type capturedMember struct {
+	PodIPs    []string `json:"podIPs,omitempty"`
+	Hostname  string   `json:"hostname,omitempty"`
+	Subdomain string   `json:"subdomain,omitempty"`
+	Namespace string   `json:"namespace,omitempty"`
+	Node      string   `json:"node,omitempty"`
+}
+
+// groupOf is pods' groupMembers, in order.
+func groupOf(pods []*corev1.Pod) []capturedMember {
+	out := make([]capturedMember, len(pods))
+	for i, p := range pods {
+		id := podIdentityOf(p)
+		out[i] = capturedMember{PodIPs: id.IPs, Hostname: id.Hostname, Subdomain: id.Subdomain, Namespace: id.Namespace, Node: id.Node}
+	}
+	return out
+}
+
+// identity is m's podIdentity.
+func (m capturedMember) identity() podIdentity {
+	return podIdentity{IPs: m.PodIPs, Hostname: m.Hostname, Subdomain: m.Subdomain, Namespace: m.Namespace, Node: m.Node}
 }
 
 // identity is the captured pod's podIdentity.
@@ -173,9 +204,11 @@ func (a *Agent) registrationsOf(ctx context.Context, pod *corev1.Pod, group []*c
 	return registrationsInGroup(pod, list.Items, group)
 }
 
-// registrationsIn is registrationsInGroup of pod alone.
+// registrationsIn is registrationsInGroup of pod alone: a group of one.
 func registrationsIn(pod *corev1.Pod, items []unstructured.Unstructured) (rankRegistrations, error) {
-	return registrationsInGroup(pod, items, nil)
+	out, err := registrationsInGroup(pod, items, nil)
+	out.Group = groupOf([]*corev1.Pod{pod})
+	return out, err
 }
 
 // registrationsInGroup is registrationsOf over the DynamoWorkerMetadata
@@ -247,19 +280,19 @@ func registrationsInGroup(pod *corev1.Pod, items []unstructured.Unstructured, gr
 func (a *Agent) recordRegistrations(ctx context.Context, ranks []*corev1.Pod) (map[string]string, error) {
 	data := map[string]string{}
 	total := 0
-	var group []*corev1.Pod
-	for _, r := range ranks {
-		if kubeDiscoveryRank(r) {
-			group = append(group, r)
-		}
-	}
+	// Every rank is a member of the group, registered or not: a
+	// registration may name any of them (#4187 review D3).
+	first := true
 	for i, r := range ranks {
 		if !kubeDiscoveryRank(r) {
 			continue
 		}
-		regs, err := a.registrationsOf(ctx, r, group)
+		regs, err := a.registrationsOf(ctx, r, ranks)
 		if err != nil {
 			return nil, err
+		}
+		if first {
+			regs.Group, first = groupOf(ranks), false
 		}
 		if regs.Unrestorable != "" && a.log != nil {
 			a.log.WithField("pod", r.Namespace+"/"+r.Name).WithField("reason", regs.Unrestorable).Warn("Kubernetes discovery: the registration has a field the restore does not know; its restore will start cold")
@@ -297,7 +330,8 @@ type pendingRegistration struct {
 // before: a placeholder can look ready while its engine is not restored.
 func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string, ranks []*corev1.Pod) ([]pendingRegistration, error) {
 	kept := make([]*rankRegistrations, len(ranks))
-	var froms, tos []podIdentity
+	tos := make([]podIdentity, len(ranks))
+	var group []capturedMember
 	var at []int
 	for i, p := range ranks {
 		v := record[fmt.Sprintf(kubeRegistrationKey, i)]
@@ -332,13 +366,29 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 			return nil, fmt.Errorf("placeholder %s has no IPv4 address (%q)", p.Name, ip)
 		}
 		kept[i] = &regs
-		to := podIdentityOf(p)
-		to.Placement = podLabelsOf(p)
-		froms, tos, at = append(froms, regs.identity()), append(tos, to), append(at, i)
+		if group == nil {
+			group = regs.Group
+		}
+		at = append(at, i)
 	}
-	// One map of the group, captured to restored, for every rank's move:
-	// a rank's registration may name another rank (an SGLang non-leader
-	// names its leader's address).
+	if len(at) == 0 {
+		return nil, nil
+	}
+	// One map of the group, captured to restored, for every rank's move,
+	// built from every rank, registered or not: a rank's registration may
+	// name another rank (an SGLang non-leader names its leader's address,
+	// a ZMQ endpoint a member's FQDN).
+	if len(group) != len(ranks) {
+		return nil, fmt.Errorf("the capture kept a group of %d members for %d ranks", len(group), len(ranks))
+	}
+	froms := make([]podIdentity, len(ranks))
+	for i, p := range ranks {
+		froms[i], tos[i] = group[i].identity(), podIdentityOf(p)
+		tos[i].Placement = podLabelsOf(p)
+		if kept[i] != nil && !sameMember(froms[i], kept[i].identity()) {
+			return nil, fmt.Errorf("rank %d: the capture's group names %v, its registration %v", i, froms[i].IPs, kept[i].identity().IPs)
+		}
+	}
 	olds := groupMoves(froms, tos)
 	// Every rank's checks before any claim: a rank that refuses leaves
 	// no other rank's claim behind (#4187 review D2). First the moves,
@@ -347,7 +397,7 @@ func (a *Agent) writeRegistrations(ctx context.Context, record map[string]string
 	for j, i := range at {
 		p, regs := ranks[i], kept[i]
 		for _, o := range regs.Objects {
-			spec, err := moveRegistration(o.Spec, olds[j], tos[j])
+			spec, err := moveRegistration(o.Spec, olds[i], tos[i])
 			if err != nil {
 				return nil, fmt.Errorf("rank %d: %w", i, err)
 			}
@@ -935,4 +985,11 @@ func (a *Agent) coldInPlaceAllowed(ctx context.Context, ns string, uid types.UID
 		return false
 	}
 	return true
+}
+
+// sameMember reports whether a and b are one captured pod: the same
+// addresses and names.
+func sameMember(a, b podIdentity) bool {
+	set := func(ips []string) []string { return slices.Compact(slices.Sorted(slices.Values(ips))) }
+	return slices.Equal(set(a.IPs), set(b.IPs)) && a.Hostname == b.Hostname && a.Subdomain == b.Subdomain && a.Namespace == b.Namespace
 }

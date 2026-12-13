@@ -1449,16 +1449,24 @@ func (a *Agent) memberRegistrations(ctx context.Context, plan *nscapture.Plan) (
 	if err != nil {
 		return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: fmt.Sprintf("the members' Kubernetes registrations cannot be read now: list DynamoWorkerMetadata in %s: %v", plan.Namespace, err)}
 	}
-	group := make([]*corev1.Pod, len(ranks))
-	for j, i := range ranks {
-		group[j] = plan.Members[i].Pod
+	// Every GPU member is a member of the group, registered or not, in
+	// the order a restore lists their placeholders
+	// (writeNamespaceRegistrations): a registration may name any of them.
+	var group []*corev1.Pod
+	for _, m := range plan.Members {
+		if m.GPU {
+			group = append(group, m.Pod)
+		}
 	}
 	total := 0
-	for _, i := range ranks {
+	for j, i := range ranks {
 		m := plan.Members[i]
 		r, err := registrationsInGroup(m.Pod, list.Items, group)
 		if err != nil {
 			return nil, &nscapture.Refusal{Reason: nscapture.ReasonMemberChanged, Detail: fmt.Sprintf("pod %s: its Kubernetes registration cannot be read now: %v", m.Pod.Name, err)}
+		}
+		if j == 0 {
+			r.Group = groupOf(group)
 		}
 		b, err := json.Marshal(r)
 		if err != nil {

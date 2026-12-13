@@ -441,7 +441,10 @@ is a group record: a ConfigMap naming every member's checkpoint
      another member of the pod's group (the ranks restored as one, such
      as an SGLang multi-node instance whose every rank names its leader)
      becomes that member's placeholder's, through one map of the group
-     built once per restore (a lone restore's group is the pod alone).
+     built once per restore from every rank, registered or not (a lone
+     restore's group is the pod alone). The capture keeps the map once,
+     in its first registered rank's record (`rankRegistrations.Group`);
+     a record whose map does not match its ranks refuses.
      Any other host refuses the capture, and the restore of a record that
      holds one.
    - `file`, a model card file's `path`: an `http(s)://` URL (the worker
