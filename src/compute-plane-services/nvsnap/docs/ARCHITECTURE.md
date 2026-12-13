@@ -464,6 +464,12 @@ is a group record: a ConfigMap naming every member's checkpoint
    (`internal/agent/restore_publish.go`): for a group restore the
    compare-and-swap on the attempt's home record that its attempt still
    owns, for a lone restore the restored mark bound to the pod's UID.
+   The group commit writes only that fence (its write token): the pods
+   it names for verification, its history and its cleared counters are
+   bookkeeping after it, on either home, and never on a group record the
+   leader may not act under. A commit whose reply is lost is decided by
+   reading its write token back: there, the restore is committed; not
+   there, or not readable, it is undone.
    Every write before it (watches, registrations, marks) first checks the
    attempt still owns the restore and registers its undo; any exit
    without the commit (an error, a NotFound, a takeover) runs the one

@@ -302,8 +302,11 @@ attempt's home record that the attempt still owns, or, for a lone
 restore, the restored mark bound to the pod's UID. A commit that fails,
 finds the record gone, or finds the attempt taken over runs the restore's
 one undo path: its registrations are deleted, its pods disposed of and
-the failure recorded; it is never observed restored. Writes after the
-commit (the lone restore's node and group records) do not undo it.
+the failure recorded; it is never observed restored. A group commit
+writes its fence alone; a commit whose reply is lost is decided by
+reading its write token back. Writes after the commit (the pods named
+for verification, the history, the cleared counters, the lone
+restore's node record) do not undo it.
 
 A Kubernetes-discovery worker's registration is moved by the same schema
 as any restore's (`registration_schema.go`). An identity capture keeps a

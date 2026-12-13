@@ -2200,6 +2200,13 @@ func (c *criuAutoRestorer) updateGroupRecord(ctx context.Context, key string, ch
 
 // updateRecord is updateGroupRecord on the ConfigMap named name.
 func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change func(map[string]string) bool) error {
+	_, err := c.updateRecordToken(ctx, name, change)
+	return err
+}
+
+// updateRecordToken is updateRecord that also returns its write's token,
+// which a write that landed leaves on the record (writeLanded).
+func (c *criuAutoRestorer) updateRecordToken(ctx context.Context, name string, change func(map[string]string) bool) (string, error) {
 	token := newGroupWriteToken()
 	once := func(d map[string]string) bool {
 		if _, written := d[groupWritePrefix+token]; written {
@@ -2228,9 +2235,9 @@ func (c *criuAutoRestorer) updateRecord(ctx context.Context, name string, change
 		return false, err
 	})
 	if err != nil {
-		return err
+		return token, err
 	}
-	return final
+	return token, final
 }
 
 // updateRecordOnce is one attempt of updateRecord.
@@ -2857,7 +2864,7 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 		took = time.Since(t0)
 		pods, now := strings.Join(uids, ","), time.Now()
 		_ = pub.commit(func() error {
-			return c.commitGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now)
+			return c.commitGroupRestore(wctx, key, leader, token)
 		}, func() {
 			// Bookkeeping: nothing here can undo the restore.
 			c.recordGroupRestore(wctx, key, leader, token, id, pods, ranks[0].UID, took, now, log)
@@ -2874,34 +2881,51 @@ func (c *criuAutoRestorer) restoreGroup(ctx context.Context, leader *corev1.Pod,
 
 // commitGroupRestore is a group restore's commit: one compare-and-swap,
 // on its attempt's home record (beginAttemptToken), refused when the
-// attempt no longer owns that record (attemptOwns). nil only when it
-// landed: any error, the home record gone (NotFound) among them, or a
-// takeover seen in it (errAttemptSuperseded), fails the restore. When the
-// home is the group record, the same write records the pods the restore
-// made, which verification reads, and the restore's history; otherwise
-// recordGroupRestore does, after the commit.
-func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token, id, pods string, first types.UID, took time.Duration, now time.Time) error {
-	group := criuGroupConfigMapName(key)
+// attempt no longer owns that record (attemptOwns). It writes the fence
+// alone (its write token, updateRecord): the pods the restore made, its
+// history and its cleared counters are bookkeeping after it
+// (recordGroupRestore), on either home. nil only when it landed: any
+// error, the home record gone (NotFound) among them, or a takeover seen in
+// it (errAttemptSuperseded), fails the restore. A write whose outcome is
+// not known (its reply lost, and the API server not answering for the
+// rest of the write's retries) is decided by reading its token back
+// (writeLanded): there, the restore is committed; not there, or not
+// readable, it fails, and the undo finds nothing of it on the record.
+func (c *criuAutoRestorer) commitGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token string) error {
 	home := c.attemptHome(key, token)
 	superseded := false
-	if err := c.updateRecord(ctx, home, func(d map[string]string) bool {
+	wtoken, err := c.updateRecordToken(ctx, home, func(d map[string]string) bool {
 		if superseded = !c.attemptOwns(d, home, leader, token); superseded {
 			return false
-		}
-		if home == group {
-			recordRestored(d, id, pods)
-			recordRestoreHistory(d, id, now, took, first)
 		}
 		// Written even when nothing else changed: the write itself, at
 		// the version read, is the fence.
 		return true
-	}); err != nil {
+	})
+	if err != nil {
+		if retriableAPIError(err) && c.writeLanded(context.WithoutCancel(ctx), home, wtoken) {
+			return nil
+		}
 		return fmt.Errorf("commit the restore: %w", err)
 	}
 	if superseded {
 		return errAttemptSuperseded
 	}
 	return nil
+}
+
+// writeLanded reports whether record name holds write token (updateRecord):
+// one read, bounded by groupRecordWriteTimeout. A read that fails is not
+// landed.
+func (c *criuAutoRestorer) writeLanded(ctx context.Context, name, token string) bool {
+	rctx, cancel := context.WithTimeout(ctx, groupRecordWriteTimeout)
+	defer cancel()
+	cm, err := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace()).Get(rctx, name, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	_, landed := cm.Data[groupWritePrefix+token]
+	return landed
 }
 
 // attemptHome is the home record of attempt token of group key: the
@@ -2913,15 +2937,18 @@ func (c *criuAutoRestorer) attemptHome(key, token string) string {
 	return criuGroupConfigMapName(key)
 }
 
-// recordGroupRestore is a committed group restore's bookkeeping when its
-// home is not the group record: the group record names the pods it made
-// and gets its history, its counters cleared. The commit proved the
-// attempt's ownership; a group record that is gone, taken over since, or
-// not written is logged, and the restore stands.
+// recordGroupRestore is a committed group restore's bookkeeping, on
+// either home: the group record names the pods it made (which
+// verification reads; it acts on them once named, on a later event of the
+// pods), gets its history, and its counters cleared. The commit proved
+// the attempt's ownership; a group record the leader may not act under
+// (groupRecordRefusal: another configuration's), gone, taken over since,
+// or not written is logged, and the restore stands.
 func (c *criuAutoRestorer) recordGroupRestore(ctx context.Context, key string, leader *corev1.Pod, token, id, pods string, first types.UID, took time.Duration, now time.Time, log *logrus.Entry) {
 	group := criuGroupConfigMapName(key)
-	if c.attemptHome(key, token) == group {
-		return // written with the commit
+	if why, err := c.groupRecordRefusal(ctx, leader, key); err != nil || why != "" {
+		log.WithError(err).WithField("reason", why).Warn("CRIU group restore: restored, but the leader may not act under the capture's record; not naming the pods there")
+		return
 	}
 	taken := false
 	err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {

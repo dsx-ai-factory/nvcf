@@ -357,11 +357,25 @@ func runGroupSweep(t *testing.T, at int, kind faultKind) groupSweepRun {
 		}
 		ranks[n] = p.UID
 	}
-	want := string(ranks["kimi-0"]) + "/engine," + string(ranks["kimi-1"]) + "/engine"
 	cmGVR := corev1.SchemeGroupVersion.WithResource("configmaps")
+	// The commit is the home record's compare-and-swap alone
+	// (commitGroupRestore); the pods are named after it. Committed: that
+	// update landed. Prepended ahead of the faults and the API server's
+	// checks, this observer runs after them, only for a write that lands.
+	var landedMu sync.Mutex
+	commitLanded := false
+	f.kc.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if onStack("commitGroupRestore") && !onStack("writeLanded") {
+			landedMu.Lock()
+			commitLanded = true
+			landedMu.Unlock()
+		}
+		return false, nil, nil
+	})
 	restoredNow := func() bool {
-		o, err := f.kc.Tracker().Get(cmGVR, "nvsnap-system", criuGroupConfigMapName("k1"))
-		return err == nil && o.(*corev1.ConfigMap).Data[groupRestoredPodsKey] == want
+		landedMu.Lock()
+		defer landedMu.Unlock()
+		return commitLanded
 	}
 	w := newWriteFaults(f.kc, dyn, at, kind)
 	run := groupSweepRun{f: f, ranks: ranks}
