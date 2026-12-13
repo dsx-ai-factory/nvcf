@@ -989,9 +989,11 @@ int main(int argc, char **argv)
         up(0);
         int cmd = ((struct vctx *)ctx)->real->cmd_fd, as = ((struct vctx *)ctx)->real->async_fd;
         ((void (*)(int))dlsym(real_lib, "fake_close_fail"))(1);
+        int d0 = rv_drops;
         int r = nvsnap_ibv_suspend(rep, sizeof(rep));
-        printf("suspend=%d kept_after=%d still_open=%d\n", r, kept_fd[cmd] && kept_fd[as],
-               fcntl(cmd, F_GETFD) >= 0 && fcntl(as, F_GETFD) >= 0);
+        for (char *q = rep; *q; q++) if (*q == ' ') *q = '_';
+        printf("suspend=%d kept_after=%d still_open=%d drops=%d reply=%s\n", r, kept_fd[cmd] && kept_fd[as],
+               fcntl(cmd, F_GETFD) >= 0 && fcntl(as, F_GETFD) >= 0, rv_drops - d0, rep);
         return 0;
     }
     if (!strcmp(c, "closefail")) {
@@ -2203,6 +2205,8 @@ class Ibv(unittest.TestCase):
     def test_release_whose_close_fails_keeps_the_references(self):
         out = self.probe("suspclosefail")
         self.assertNotEqual(out["suspend"], "0", self.probe_stdout)
+        self.assertIn("could_not_be_destroyed", out["reply"], self.probe_stdout)  # the provider's close failed
+        self.assertEqual(out["drops"], "0", self.probe_stdout)
         self.assertEqual(out["still_open"], "1", self.probe_stdout)
         self.assertEqual(out["kept_after"], "1", self.probe_stdout)
 

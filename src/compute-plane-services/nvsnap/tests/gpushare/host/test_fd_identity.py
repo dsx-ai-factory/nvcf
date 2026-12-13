@@ -96,12 +96,13 @@ static void (*started_hook)(void);
 static volatile int take_armed, take_num = -1, take_done;
 /* abandon: the keeper takes 3 s over one copy (its asker gives up at 2 s);
  * slow_fired: it had its copy when it began. */
-static volatile int slow_take, slow_fired;
+static volatile int slow_take, slow_fired, slow_done;
 #define GPUSHARE_KEEPER_TAKE_HOOK(num) do { if (__atomic_exchange_n(&take_armed, 0, __ATOMIC_SEQ_CST)) { \
         __atomic_store_n(&take_num, (num), __ATOMIC_SEQ_CST); \
         for (int i_ = 0; i_ < 1000 && !__atomic_load_n(&take_done, __ATOMIC_SEQ_CST); i_++) usleep(1000); } \
         int st_ = __atomic_exchange_n(&slow_take, 0, __ATOMIC_SEQ_CST); \
-        if (st_) { __atomic_store_n(&slow_fired, 1, __ATOMIC_SEQ_CST); sleep(st_ > 1 ? st_ : 3); } } while (0)
+        if (st_) { __atomic_store_n(&slow_fired, 1, __ATOMIC_SEQ_CST); sleep(st_ > 1 ? st_ : 3); \
+                   __atomic_store_n(&slow_done, 1, __ATOMIC_SEQ_CST); } } while (0)
 /* Review of #4189 (pass 18): an app thread acts at the instant the library
  * reads a socket cookie (SO_COOKIE, 57) of a number in the app's table:
  * ckrace puts its own socket on that number (between a check and a send);
@@ -466,6 +467,14 @@ static int above_all(void)
 }
 /* The keeper's hook: an app thread recycles every number above the
  * export's; wait for it. */
+/* After a slow take: the keeper has finished that request, and served a
+ * ping after it (its loop runs one request at a time). */
+static int slow_settled(void)
+{
+    for (int i = 0; i < 1000 && !__atomic_load_n(&slow_done, __ATOMIC_SEQ_CST); i++) usleep(10000);
+    return __atomic_load_n(&slow_done, __ATOMIC_SEQ_CST) && kreq(KQ_C, KQ_PING, 0, 0, 2000) == 0;
+}
+
 /* kqmuheld: a thread holding the keeper's request lock 3 s, as a keeper
  * stopped inside it would. */
 static int kh_in;
@@ -1229,14 +1238,18 @@ int main(int argc, char **argv)
         slow_take = 5;
         int b = exp_fd(8);
         keep_drop(sa, g);
-        sleep(3);
+        pthread_mutex_lock(&kdmu);
+        int queued = n_kdrops == 1 && kdrops[0] == sa && !slow_done;  /* given up while the keeper was busy */
+        pthread_mutex_unlock(&kdmu);
+        int settled = slow_settled();
         pthread_mutex_lock(&klmu);
         int left = n_krefs;
         pthread_mutex_unlock(&klmu);
-        printf("second=%d fired=%d kstate=%s left=%d\n", b >= 0, slow_fired, kst(), left);
+        printf("second=%d fired=%d queued=%d settled=%d kstate=%s left=%d\n", b >= 0, slow_fired, queued, settled,
+               kst(), left);
         return 0;
     }
-    if (!strcmp(c, "stalefds")) {
+    if (!strcmp(c, "stalefds") || !strcmp(c, "stalefds0")) {
         /* Socket handoff. A connection left on the keeper's socket with a
          * stale request number carries two fds (the write end of a pipe,
          * twice). The next drop clears it, closing both: the pipe reads
@@ -1250,13 +1263,13 @@ int main(int argc, char **argv)
         union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int) * 2)]; } cb;
         memset(&cb, 0, sizeof(cb));
         char txt[] = "k 999999";
-        struct iovec iov = { txt, sizeof(txt) };
+        struct iovec iov = { txt, !strcmp(c, "stalefds0") ? 0 : sizeof(txt) };  /* stalefds0: an empty message */
         struct msghdr m = { .msg_iov = &iov, .msg_iovlen = 1, .msg_control = cb.b, .msg_controllen = sizeof(cb.b) };
         struct cmsghdr *h = CMSG_FIRSTHDR(&m);
         h->cmsg_level = SOL_SOCKET, h->cmsg_type = SCM_RIGHTS, h->cmsg_len = CMSG_LEN(sizeof(int) * 2);
         int two[2] = { p[1], p[1] };
         memcpy(CMSG_DATA(h), two, sizeof(two));
-        if (sendmsg(t, &m, 0) <= 0) return 3;
+        if (sendmsg(t, &m, 0) < 0) return 3;
         close(t);
         close(p[1]);
         keep_drop(99999, __atomic_load_n(&keep_gen, __ATOMIC_SEQ_CST));  /* a drop of nothing, under kmu */
@@ -1269,7 +1282,7 @@ int main(int argc, char **argv)
     }
     if (!strcmp(c, "kqmuheld")) {
         /* The health ping waits at most its 500 ms for the request lock too. */
-        if (exp_fd(7) < 0) return 3;
+        if (exp_fd(7) < 0 || strcmp(kst(), "up")) return 3;
         pthread_t t;
         if (pthread_create(&t, NULL, kqmu_holder, NULL)) return 3;
         while (!__atomic_load_n(&kh_in, __ATOMIC_SEQ_CST)) usleep(1000);
@@ -1278,7 +1291,8 @@ int main(int argc, char **argv)
         int h = keeper_health(why, sizeof(why));
         double t1 = secs();
         pthread_join(t, NULL);
-        printf("health=%d secs=%.2f\n", h != 0, t1 - t0);
+        sp(why);
+        printf("health=%d secs=%.2f why=%s\n", h != 0, t1 - t0, why);
         return 0;
     }
     if (!strcmp(c, "abandon")) {
@@ -1289,12 +1303,12 @@ int main(int argc, char **argv)
         int before = n_krefs;
         slow_take = 1;
         int b = exp_fd(8);
-        int fired = __atomic_load_n(&slow_fired, __ATOMIC_SEQ_CST);  /* taken and copied before the asker gave up */
-        sleep(2);
+        int fired = __atomic_load_n(&slow_fired, __ATOMIC_SEQ_CST) && !slow_done;  /* taken, copied, not done */
+        int settled = slow_settled();
         pthread_mutex_lock(&klmu);
         int after = n_krefs;
         pthread_mutex_unlock(&klmu);
-        printf("second=%d kstate=%s left=%d fired=%d\n", b >= 0, kst(), after - before, fired);
+        printf("second=%d kstate=%s left=%d fired=%d settled=%d\n", b >= 0, kst(), after - before, fired, settled);
         return 0;
     }
     if (!strcmp(c, "nofds")) {
@@ -1895,23 +1909,29 @@ class FdIdentity(unittest.TestCase):
     def test_drop_given_up_before_the_keeper_took_it_is_done_later(self):
         out = self.probe("dropgiveup")
         self.assertEqual(out["fired"], "1", out)
+        self.assertEqual(out["queued"], "1", out)
+        self.assertEqual(out["settled"], "1", out)
         self.assertEqual(out["kstate"], "broken", out)
         self.assertEqual(out["left"], "0", out)
 
     def test_stale_connection_on_the_keepers_socket_is_cleared_with_every_fd(self):
-        out = self.probe("stalefds")
-        self.assertEqual(out["eof"], "1", out)
-        self.assertEqual(out["kstate"], "up", out)
+        for case in ("stalefds", "stalefds0"):  # stalefds0: the fds come with an empty message
+            with self.subTest(case=case):
+                out = self.probe(case)
+                self.assertEqual(out["eof"], "1", out)
+                self.assertEqual(out["kstate"], "up", out)
 
     def test_health_ping_is_bounded_while_the_request_lock_is_held(self):
         out = self.probe("kqmuheld")
         self.assertEqual(out["health"], "1", out)
+        self.assertIn("no_pong", out["why"], out)
         self.assertLess(float(out["secs"]), 1.5, out)
 
     def test_reference_taken_for_a_handoff_given_up_is_dropped(self):
         out = self.probe("abandon")
         self.assertEqual(out["kstate"], "broken", out)
         self.assertEqual(out["fired"], "1", out)
+        self.assertEqual(out["settled"], "1", out)
         self.assertEqual(out["left"], "0", out)
 
     def test_handoff_stopped_half_way_does_not_hold_void(self):
