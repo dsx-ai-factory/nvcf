@@ -444,9 +444,17 @@ is a group record: a ConfigMap naming every member's checkpoint
      namespace, where the restored process would answer under the old
      one; in the capture's own namespace (the identity restore's only
      target) it holds and is copied.
-   - `data`, everything else (names, numbers, checksums, flags, another
-     service's address such as a ZMQ broker's or the Mooncake master's, a
-     card's `user_data` as a whole): copied unchanged, never read.
+   - `service`, another service's address (the Mooncake master's KV
+     events endpoint, a ZMQ broker's endpoints): a service of the
+     captured pod's namespace (`<service>.<namespace>.svc[.<domain>]`)
+     is named in the restored pod's namespace, one of the captured pod's
+     own addresses or names moves as an `addr`, anything else is copied.
+   - `data`, everything else (names, numbers, checksums, flags, a card's
+     `user_data` as a whole): copied unchanged. In a restore into another
+     namespace, a `data` value naming a service of the captured pod's
+     namespace (`.<namespace>.svc`, alone or in a URL) refuses with
+     `REGISTRATION_SOURCE_NAMESPACE_SERVICE`: copied, it would point the
+     target namespace's workers at the source's service.
    A `null` may stand at any listed object or map position, as Kubernetes
    server-side apply writes an empty map back.
    A field the schema does not list refuses the restore with

@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package agent
+
+import (
+	"encoding/json"
+	"errors"
+	"testing"
+)
+
+// moveSpec moves workerSpec("10.0.0.1"), changed by mut, from pod w-old
+// (10.0.0.1) in namespace a to pod w-new (10.0.0.9) in namespace ns.
+func moveSpec(t *testing.T, mut func(m map[string]any), ns string) (map[string]any, error) {
+	t.Helper()
+	spec := workerSpec("10.0.0.1")
+	mut(spec)
+	raw, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := podIdentity{IPs: []string{"10.0.0.1"}, Hostname: "w-old", Namespace: "a"}
+	to := podIdentity{IPs: []string{"10.0.0.9"}, Hostname: "w-new", Namespace: ns}
+	return moveRegistration(raw, from, to)
+}
+
+// rev4187 review R4 (TestReview4187b_DataAddrNamingSourceNamespace): a
+// leaf naming a service in the captured pod's namespace. A service kind
+// (the Mooncake KV events endpoint) names it in the restored pod's
+// namespace; any leaf without a rewriting kind refuses with
+// REGISTRATION_SOURCE_NAMESPACE_SERVICE in a cross-namespace restore, and
+// is copied in the same namespace.
+func TestRegistrationSchema_ASourceNamespaceServiceIsRenamedOrRefused(t *testing.T) {
+	mooncake := func(ep string) func(m map[string]any) {
+		return func(m map[string]any) {
+			runtimeData(m)["sglang_hicache_mooncake"] = map[string]any{"backend": "mooncake", "kv_events_endpoint": ep}
+		}
+	}
+	for ep, want := range map[string]string{
+		"tcp://mooncake-master.a.svc.cluster.local:5557":   "tcp://mooncake-master.b.svc.cluster.local:5557",
+		"tcp://mooncake-master.a.svc:5557":                 "tcp://mooncake-master.b.svc:5557",
+		"tcp://MOONCAKE.A.SVC:5557":                        "tcp://MOONCAKE.b.SVC:5557",
+		"tcp://mooncake-master:5557":                       "tcp://mooncake-master:5557",    // per namespace already
+		"tcp://mooncake.other.svc:5557":                    "tcp://mooncake.other.svc:5557", // another namespace's, named so
+		"tcp://10.0.0.1:5557":                              "tcp://10.0.0.9:5557",           // the pod's own
+		"tcp://mooncake.ab.svc:5557":                       "tcp://mooncake.ab.svc:5557",    // not "a"
+		"tcp://mooncake.a.svcx:5557":                       "tcp://mooncake.a.svcx:5557",    // not .svc
+		"tcp://10.0.0.7:5557":                              "tcp://10.0.0.7:5557",           // another host's
+		"tcp://mooncake-master.a.svc.cluster.local:5557/x": "tcp://mooncake-master.b.svc.cluster.local:5557/x",
+	} {
+		out, err := moveSpec(t, mooncake(ep), "b")
+		if err != nil {
+			t.Errorf("%s: %v", ep, err)
+			continue
+		}
+		if got := runtimeData(out)["sglang_hicache_mooncake"].(map[string]any)["kv_events_endpoint"]; got != want {
+			t.Errorf("%s into b = %v, want %s", ep, got, want)
+		}
+	}
+	// Same namespace: the service is the same one.
+	if out, err := moveSpec(t, mooncake("tcp://mooncake-master.a.svc:5557"), "a"); err != nil ||
+		runtimeData(out)["sglang_hicache_mooncake"].(map[string]any)["kv_events_endpoint"] != "tcp://mooncake-master.a.svc:5557" {
+		t.Errorf("same namespace: %v, %v", out, err)
+	}
+	// A data leaf (a tree's included) naming the source namespace's
+	// service, no kind rewriting it.
+	for name, mut := range map[string]func(m map[string]any){
+		"user_data tree": func(m map[string]any) {
+			firstCard(m)["user_data"] = map[string]any{"store": "http://kv.a.svc.cluster.local:80/x"}
+		},
+		"a data leaf":    func(m map[string]any) { runtimeData(m)["grpc_service"] = "router.a.svc:9000" },
+		"bare name":      func(m map[string]any) { runtimeData(m)["grpc_service"] = "router.a.svc" },
+		"a list element": func(m map[string]any) { runtimeConfig(m)["taints"] = []any{"x", "db.a.svc.cluster.local"} },
+	} {
+		_, err := moveSpec(t, mut, "b")
+		if !errors.Is(err, errRegistrationSourceNamespace) {
+			t.Errorf("%s into b: %v, want %v", name, err, errRegistrationSourceNamespace)
+		}
+		if _, err := moveSpec(t, mut, "a"); err != nil {
+			t.Errorf("%s in its own namespace: %v", name, err)
+		}
+	}
+	// Two services of the source namespace in one service address.
+	if _, err := moveSpec(t, mooncake("tcp://m.a.svc:5557/x.a.svc"), "b"); !errors.Is(err, errRegistrationSourceNamespace) {
+		t.Errorf("two source services: %v", err)
+	}
+	// Not a service of the source namespace.
+	for name, mut := range map[string]func(m map[string]any){
+		"another namespace": func(m map[string]any) { runtimeData(m)["grpc_service"] = "router.ab.svc:9000" },
+		"a word":            func(m map[string]any) { runtimeData(m)["grpc_service"] = "the.a.svc-like name" },
+	} {
+		if _, err := moveSpec(t, mut, "b"); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

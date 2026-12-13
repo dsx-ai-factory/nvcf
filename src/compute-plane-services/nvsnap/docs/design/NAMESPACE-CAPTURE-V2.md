@@ -889,7 +889,10 @@ cannot serve again.
   ARCHITECTURE.md): an `addr` field's host must be the captured pod's own
   address or name and becomes the placeholder's; a Dynamo namespace is
   copied, and refuses a restore into another namespace when it holds the
-  captured Kubernetes namespace; everything else is copied unread. A
+  captured Kubernetes namespace; a `service` field names a service of
+  the captured namespace in the new one; everything else is copied, and
+  a value naming a service of the captured namespace refuses a restore
+  into another with `REGISTRATION_SOURCE_NAMESPACE_SERVICE`. A
   field the schema does not list refuses the restore with
   `REGISTRATION_SCHEMA_UNKNOWN`, and the namespace starts cold. The
   record's Services (`Record.Services`) are not read for this: they

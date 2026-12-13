@@ -74,7 +74,19 @@ const (
 	// an http(s) URL is an addr; an absolute filesystem path or an hf://
 	// URL is data; anything else refuses.
 	leafFile
+	// leafService is an address of another service: one that names a
+	// service in the captured pod's namespace
+	// (<service>.<namespace>.svc[.<domain>]) names it in the restored
+	// pod's; one of the captured pod's own is moved as an addr; any other
+	// is copied.
+	leafService
 )
+
+// errRegistrationSourceNamespace refuses a restore into another namespace
+// whose registration holds, in a leaf that no kind rewrites, a service
+// name in the captured pod's namespace: the restored record would point
+// the target namespace's workers at the source's service.
+var errRegistrationSourceNamespace = errors.New("REGISTRATION_SOURCE_NAMESPACE_SERVICE")
 
 // errRegistrationSchemaUnknown refuses a restore whose registration has a
 // leaf registrationSchema does not list.
@@ -185,8 +197,9 @@ var registrationSchema = func() map[string]leafKind {
 	// publishes, an addr; Nats's subject prefix names the Dynamo namespace;
 	// ZmqBroker's endpoints are a broker's, another service's, data.
 	add(eventScope("data/event_channels/*/scope"))
-	data("data/event_channels/*/", "topic", "instance_id", "transport/kind",
-		"transport/config/xsub_endpoints[]", "transport/config/xpub_endpoints[]")
+	data("data/event_channels/*/", "topic", "instance_id", "transport/kind")
+	s["data/event_channels/*/transport/config/xsub_endpoints[]"] = leafService
+	s["data/event_channels/*/transport/config/xpub_endpoints[]"] = leafService
 	s["data/event_channels/*/transport/config/endpoint"] = leafAddr
 	s["data/event_channels/*/transport/config/subject_prefix"] = leafDynns
 	// Not in EventChannel at that commit: the Dynamo builds of the corpus
@@ -278,11 +291,13 @@ var registrationSchema = func() map[string]leafKind {
 	// runtime_data: what the workers' engines set (set_engine_specific,
 	// runtime_config.rs:767), key by key. Only the KV routing hint's
 	// source control endpoints are the worker's addresses
-	// (components/src/dynamo/vllm/kv_hints.py:126-161); the Mooncake KV
-	// events endpoint is the Mooncake master's, and the SGLang group and
-	// gateway names are identities, never dialed.
+	// (components/src/dynamo/vllm/kv_hints.py:126-161); the SGLang group
+	// and gateway names are identities, never dialed. The Mooncake KV
+	// events endpoint (DYN_MOONCAKE_KV_EVENTS_ENDPOINT,
+	// sglang/register.py:464) is the Mooncake master's, a service.
 	rd := rc + "runtime_data/"
 	s[rd+"router_hint_source_control_endpoints/*"] = leafAddr
+	s[rd+"sglang_hicache_mooncake/kv_events_endpoint"] = leafService
 	data(rd, "spec_decode/nextn", "spec_decode/source", "spec_decode/method",
 		"tool_call_structural_tag_excludes_reasoning", "tool_call_structural_tag_reasoning_gate", "default_thinking_mode",
 		"stream_interval", "vllm_inference_v1_generate", "vllm_enable_tower_connector_lora", "sglang_generate",
@@ -302,7 +317,7 @@ var registrationSchema = func() map[string]leafKind {
 		s[rd+"sglang_qwen_video_processor_contract/sglang_preprocess/"+k] = leafData
 	}
 	for _, k := range []string{"backend", "tenant_id", "page_size", "tp_size", "pp_size", "is_mla_model", "is_eagle", "tp_lcm_size",
-		"should_split_heads", "extra_backend_tag", "key_prefix", "kv_events_endpoint"} {
+		"should_split_heads", "extra_backend_tag", "key_prefix"} {
 		s[rd+"sglang_hicache_mooncake/"+k] = leafData
 	}
 	return s
@@ -474,11 +489,24 @@ func moveLeaves(v any, path []string, from, to podIdentity) (any, error) {
 			return nil, fmt.Errorf("%s: %w", at, err)
 		}
 		return moved, nil
+	case leafService:
+		if a, isString := v.(string); isString {
+			moved, err := moveService(a, from, to)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", at, err)
+			}
+			return moved, nil
+		}
 	case leafDynns:
 		if s, isString := v.(string); isString {
 			if err := checkDynns(s, at, from, to); err != nil {
 				return nil, err
 			}
+		}
+	}
+	if s, isString := v.(string); isString && kind != leafDynns {
+		if err := checkSourceService(s, at, from, to); err != nil {
+			return nil, err
 		}
 	}
 	if n, isNumber := v.(json.Number); isNumber {
@@ -503,6 +531,68 @@ func checkDynns(s, at string, from, to podIdentity) error {
 		return fmt.Errorf("%s: the Dynamo namespace %q names the captured pod's namespace %q", at, s, from.Namespace)
 	}
 	return nil
+}
+
+// checkSourceService refuses s, a leaf no kind rewrote (data), when the
+// restore moves the pod to another namespace and s names a service in the
+// captured pod's namespace (<name>.<namespace>.svc, alone or in a URL): copied, the
+// restored record would point at the source namespace's service.
+func checkSourceService(s, at string, from, to podIdentity) error {
+	if strings.EqualFold(from.Namespace, to.Namespace) || from.Namespace == "" {
+		return nil
+	}
+	if _, ok := sourceServiceAt(s, from.Namespace); ok {
+		return fmt.Errorf("%w: %s: %q names a service in the captured pod's namespace %q", errRegistrationSourceNamespace, at, s, from.Namespace)
+	}
+	return nil
+}
+
+// sourceServiceAt returns the index in s of ".<ns>.svc" that ends a DNS
+// label (followed by the end, ".", ":", "/" or "]") and follows one, ok
+// false when s has none. Without case.
+func sourceServiceAt(s, ns string) (int, bool) {
+	l, needle := strings.ToLower(s), "."+strings.ToLower(ns)+".svc"
+	for off := 0; ; {
+		i := strings.Index(l[off:], needle)
+		if i < 0 {
+			return 0, false
+		}
+		i += off
+		end := i + len(needle)
+		if i > 0 && (end == len(l) || strings.ContainsRune(".:/]", rune(l[end]))) && isLabelByte(l[i-1]) {
+			return i, true
+		}
+		off = i + 1
+	}
+}
+
+func isLabelByte(b byte) bool {
+	return b == '-' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
+}
+
+// moveService returns a, a leafService value, as the restored pod's: a
+// service of the captured pod's namespace named in the restored pod's
+// namespace (only the namespace label changes); one of the captured pod's
+// own addresses or names moved (moveAddr, or moveOwnHost for a bare
+// host); anything else copied. A cross-namespace value that still names
+// a service of the source namespace after (it named two) refuses, as
+// checkSourceService does.
+func moveService(a string, from, to podIdentity) (string, error) {
+	if from.Namespace != "" && !strings.EqualFold(from.Namespace, to.Namespace) {
+		if i, ok := sourceServiceAt(a, from.Namespace); ok {
+			a = a[:i+1] + to.Namespace + a[i+1+len(from.Namespace):]
+		}
+		if _, ok := sourceServiceAt(a, from.Namespace); ok {
+			return "", fmt.Errorf("%w: %q names more than one service in the captured pod's namespace %q", errRegistrationSourceNamespace, a, from.Namespace)
+		}
+	}
+	if moved, err := moveAddr(a, from, to); err == nil {
+		return moved, nil
+	}
+	if moved, err := moveOwnHost(a, from, to); err == nil {
+		return moved, nil
+	}
+	return a, nil
 }
 
 // moveAddr returns s, an addr leaf, with its host, one of from's own

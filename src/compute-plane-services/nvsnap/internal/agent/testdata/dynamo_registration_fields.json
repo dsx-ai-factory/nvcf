@@ -8,7 +8,8 @@
   "dynns": "a Dynamo namespace, or a name that holds one",
   "data": "copied unchanged",
   "tree": "a JSON value copied whole as data",
-  "map": "an object whose keys are names (\"*\")"
+  "map": "an object whose keys are names (\"*\")",
+  "service": "another service's address: one in the source namespace is named in the target's"
  },
  "fields": [
   {
@@ -179,13 +180,13 @@
   },
   {
    "path": "data/event_channels/*/transport/config/xsub_endpoints[]",
-   "kind": "data",
+   "kind": "service",
    "source": "lib/runtime/src/discovery/mod.rs:162",
    "note": "a ZMQ broker's endpoints: another service's, not the worker's"
   },
   {
    "path": "data/event_channels/*/transport/config/xpub_endpoints[]",
-   "kind": "data",
+   "kind": "service",
    "source": "lib/runtime/src/discovery/mod.rs:164",
    "note": "a ZMQ broker's endpoints: another service's, not the worker's"
   },
@@ -1491,7 +1492,7 @@
   },
   {
    "path": "data/model_cards/*/card_json/runtime_config/runtime_data/sglang_hicache_mooncake/kv_events_endpoint",
-   "kind": "data",
+   "kind": "service",
    "source": "lib/llm/src/kv_router/shared_cache.rs:64",
    "note": "the Mooncake master's PUB endpoint (DYN_MOONCAKE_KV_EVENTS_ENDPOINT): another service's, not the worker's"
   },

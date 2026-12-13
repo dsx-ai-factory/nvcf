@@ -613,7 +613,8 @@ func TestRegistrationSchema_CoversEveryDynamoField(t *testing.T) {
 	if fx.Commit != dynamoFieldsCommit {
 		t.Fatalf("fixture of Dynamo %s, want %s", fx.Commit, dynamoFieldsCommit)
 	}
-	kinds := map[string]leafKind{"data": leafData, "addr": leafAddr, "dynns": leafDynns, "host": leafHost, "file": leafFile}
+	kinds := map[string]leafKind{"data": leafData, "addr": leafAddr, "dynns": leafDynns, "host": leafHost, "file": leafFile,
+		"service": leafService}
 	leaves, maps, trees := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, f := range fx.Fields {
 		if f.Source == "" {
