@@ -205,6 +205,12 @@ func TestCachedirRestore_ScratchFollowsTheAppsOwnEnv(t *testing.T) {
 	if got := m.cacheScratchMounts(main, over); len(got) != 0 {
 		t.Errorf("an env set here did not bind last: %v", got)
 	}
+	// A value referring to an earlier binding is judged expanded, as the
+	// kubelet hands it to the engine.
+	ref := &corev1.Container{Env: []corev1.EnvVar{{Name: "BASE", Value: "/opt/nvsnap"}, {Name: "HF_MODULES_CACHE", Value: "$(BASE)/hf_modules"}}}
+	if got := m.cacheScratchMounts(ref, defaults); len(got) != 1 || got[0].MountPath != "/opt/nvsnap/hf_modules" {
+		t.Errorf("HF_MODULES_CACHE=$(BASE)/hf_modules got %v", got)
+	}
 }
 
 // A workload that mounts its own volume at a scratch place keeps it: the
