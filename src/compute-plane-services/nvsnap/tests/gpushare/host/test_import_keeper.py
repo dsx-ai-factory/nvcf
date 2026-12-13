@@ -1092,6 +1092,11 @@ int main(int argc, char **argv)
             CUmemGenericAllocationHandle h = 0;
             if (imp_one(&h)) { bad = i + 1; break; }
             w_release(h);
+            /* A socket handoff's sender closes its copy of the fd table after
+             * its answer; until it is done "quiesce" answers busy, by
+             * design. Wait for it, 3 s at most: one that never ends still
+             * fails. */
+            for (int k = 0; k < 3000 && __atomic_load_n(&ksenders, __ATOMIC_SEQ_CST); k++) usleep(1000);
             if (ctl("hold", rep, sizeof(rep)) || ctl("quiesce", rep, sizeof(rep)) || strncmp(rep, "ok", 2))
                 bad = i + 1, snprintf(why, sizeof(why), "%s", rep);
             ctl("resume", rep, sizeof(rep));
