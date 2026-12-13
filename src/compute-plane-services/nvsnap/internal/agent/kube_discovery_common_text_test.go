@@ -23,8 +23,8 @@ func TestBracketedAddressesPassAcrossNamespaces(t *testing.T) {
 		"[10.0.0.9]:2379",
 	} {
 		t.Run(v, func(t *testing.T) {
-			if b := bracketedNonAddress(v); b != "" {
-				t.Errorf("bracketedNonAddress(%q) = %q", v, b)
+			if b := firstBracketed(v); b != "" {
+				t.Errorf("bracketedNonAddresses(%q) = %q", v, b)
 			}
 			// End to end, a capture refuses any foreign address in a
 			// registration (pre-existing, unrelated): only the bracket
@@ -162,4 +162,12 @@ func TestNamespaceShortHost(t *testing.T) {
 			t.Errorf("namespaceShortHost(%q, %q) = %q, want %q", tc.s, tc.ns, got, tc.want)
 		}
 	}
+}
+
+// firstBracketed is the first of bracketedNonAddresses(part), "" when none.
+func firstBracketed(part string) string {
+	if b := bracketedNonAddresses(part); len(b) > 0 {
+		return b[0]
+	}
+	return ""
 }

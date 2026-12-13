@@ -123,8 +123,8 @@ func TestBracketedNonAddress(t *testing.T) {
 		"[web-0]:x":                  "",
 		"[INFO]: ready":              "",
 	} {
-		if got := bracketedNonAddress(in); got != want {
-			t.Errorf("bracketedNonAddress(%q) = %q, want %q", in, got, want)
+		if got := firstBracketed(in); got != want {
+			t.Errorf("firstBracketed(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

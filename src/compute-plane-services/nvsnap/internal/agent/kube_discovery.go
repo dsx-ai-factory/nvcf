@@ -1006,10 +1006,10 @@ func localName(host string, own, place podIdentity) string {
 // outside a host's place a lone word is not a host.
 func namespaceLocalAnywhere(s string, own, place podIdentity) string {
 	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) }) {
-		if b := bracketedNonAddress(part); b != "" {
+		for _, b := range bracketedNonAddresses(part) {
 			// [name]: Go's resolver dials the name inside; only an IPv6
-			// literal is an address there. Judged as a clean name is:
-			// refused when it resolves through place's namespace, or
+			// literal is an address there. Each is judged as a clean name
+			// is: refused when it resolves through place's namespace, or
 			// when that cannot be told (localName fails closed).
 			if h := localName(b, own, place); h != "" {
 				return h
@@ -1058,48 +1058,69 @@ func namespaceQualifiedName(s, ns string) string {
 	return ""
 }
 
-// namespaceShortHost is the host of s when s is name:port (a numeric
-// port) or a URL with a host, and that host is qualified by namespace ns
-// in its short form (<service>.<ns>, <pod>.<service>.<ns>): it resolves
-// through ns from any namespace. "" otherwise: a dotted key that is not
-// in a host's place (foo.a, x.a.podman) is a name.
+// namespaceShortHost is the first host in s, a list split at ',', ';'
+// and white space, whose part is in a host's place (scheme://host, or
+// host:port, a port by number or by name, a path after it or not) and
+// that is qualified by namespace ns in its short form (<service>.<ns>,
+// <pod>.<service>.<ns>): it resolves through ns from any namespace. ""
+// when there is none: a dotted key not in a host's place (foo.a,
+// x.a.podman) is a name, and an address is never one. The host is read
+// first, before any URL parsing, so a path or a list does not hide it.
 func namespaceShortHost(s, ns string) string {
 	if ns == "" {
 		return ""
 	}
-	s = strings.TrimSpace(s)
-	host := ""
-	if u, err := url.Parse(s); err == nil && u.Scheme != "" && u.Host != "" {
-		host = u.Hostname()
-	} else if h, p, err := net.SplitHostPort(s); err == nil && p != "" && strings.Trim(p, "0123456789") == "" {
-		host = h
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) }) {
+		hp := part
+		_, after, scheme := strings.Cut(hp, "://")
+		if scheme {
+			hp = after
+		}
+		if i := strings.IndexAny(hp, "/?#"); i >= 0 {
+			hp = hp[:i]
+		}
+		if i := strings.LastIndexByte(hp, '@'); i >= 0 {
+			hp = hp[i+1:] // user@ of an authority
+		}
+		if !scheme && !strings.Contains(hp, ":") {
+			continue // no port, no scheme: not in a host's place
+		}
+		host := hp
+		if h, p, err := net.SplitHostPort(hp); err == nil {
+			if p == "" {
+				continue
+			}
+			host = h
+		} else if strings.Contains(hp, ":") {
+			continue // not host:port
+		}
+		if net.ParseIP(host) != nil {
+			continue // an address resolves nowhere (127.0.0.1 with namespace "1")
+		}
+		labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+		if len(labels) >= 2 && len(labels) <= 1+maxServiceNameLabels && strings.EqualFold(labels[len(labels)-1], ns) {
+			return host
+		}
 	}
-	if net.ParseIP(host) != nil {
-		return "" // an address resolves nowhere (127.0.0.1 with namespace "1")
-	}
-	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
-	if len(labels) < 2 || len(labels) > 1+maxServiceNameLabels || !strings.EqualFold(labels[len(labels)-1], ns) {
-		return ""
-	}
-	return host
+	return ""
 }
 
-// bracketedNonAddress is the first text inside a pair of brackets of
-// part that is not an IPv6 literal (a zone allowed) but could be a host
-// name (DNS label characters, at least one letter) and reads as one: it
-// has a dot, or a port follows the brackets ([etcd-0.etcd]:2379 is dialed
-// by Go's resolver as that name). "" when there is none: a lone word in
-// brackets ([default], [INFO], [INST]) is text, as a lone word is for the
-// 2-4-label rule.
-func bracketedNonAddress(part string) string {
+// bracketedNonAddresses is every text inside a pair of brackets of part
+// that is not an IPv6 literal (a zone allowed) but could be a host name
+// (DNS label characters, at least one letter) and reads as one: it has a
+// dot, or a port follows the brackets ([etcd-0.etcd]:2379 is dialed by
+// Go's resolver as that name). A lone word in brackets ([default],
+// [INFO], [INST]) is text, as a lone word is for the 2-4-label rule.
+func bracketedNonAddresses(part string) []string {
+	var out []string
 	for rest := part; ; {
 		i := strings.IndexByte(rest, '[')
 		if i < 0 {
-			return ""
+			return out
 		}
 		j := strings.IndexByte(rest[i:], ']')
 		if j < 0 {
-			return ""
+			return out
 		}
 		in := rest[i+1 : i+j]
 		rest = rest[i+j+1:]
@@ -1107,7 +1128,7 @@ func bracketedNonAddress(part string) string {
 		// An address (IPv6, zone or not, or IPv4) has a ':' or no letter.
 		if in != "" && strings.Trim(in, dnsLabelChars+"._") == "" && strings.ContainsFunc(in, unicode.IsLetter) &&
 			(strings.Contains(in, ".") || port) {
-			return in
+			out = append(out, in)
 		}
 	}
 }
