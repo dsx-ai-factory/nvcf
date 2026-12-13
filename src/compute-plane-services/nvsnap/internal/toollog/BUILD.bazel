@@ -15,6 +15,7 @@ go_test(
     name = "toollog_test",
     srcs = [
         "bounds_test.go",
+        "keep_names_test.go",
         "toollog_test.go",
     ],
     embed = [":toollog"],

@@ -303,3 +303,79 @@ func canaryUnder(t *testing.T, dir, s string) bool {
 	})
 	return found
 }
+
+// The rails jobs directory and every file a fetch writes there are
+// private while the fetch runs: 0700 and 0600, though the kubelet made the
+// directory 0755 and the process umask is 022. The agent makes the
+// directory private at startup (SecurePrivateDirs) and the rails pod's
+// script sets umask 077.
+func TestRailsJob_PrivateWhileRunning(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no shell")
+	}
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "nvstor-peer"), []byte(fakeNvstorPeer), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	jobs := filepath.Join(dir, "rails-jobs")
+	if err := os.Mkdir(jobs, 0o755); err != nil { // as the kubelet makes a DirectoryOrCreate hostPath
+		t.Fatal(err)
+	}
+	kc := fake.NewClientset(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "rails", Namespace: "nvsnap-system"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning}})
+	a := &Agent{log: logrus.New(), kubeClient: kc}
+	a.config.CheckpointDir = filepath.Join(dir, "ckpt")
+	a.config.ToolLogDir = filepath.Join(dir, "tool-logs")
+	a.config.Rails = testRailsConfig()
+	a.config.Rails.JobsDir, a.config.Rails.JobsHostDir = jobs, jobs
+	if err := a.config.SecurePrivateDirs(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ConfigureToolLog(a.config))
+	release := filepath.Join(dir, "release")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", railsPodScript(jobs), "nvstor-peer", "serve", "--root", a.config.CheckpointDir)
+	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_ARGS="+filepath.Join(dir, "fetch-args"), "FAKE_RELEASE="+release)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cancel(); _ = cmd.Wait() }()
+	defer func(d time.Duration) { railsJobPoll = d }(railsJobPoll)
+	railsJobPoll = 20 * time.Millisecond
+	j, err := a.submitRailsJob("ck", []string{"fetch", "--source", "hold", "--json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for !canaryUnder(t, jobs, "RAILSCANARY9") {
+		if time.Now().After(deadline) {
+			t.Fatal("the held fetch never printed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if fi, err := os.Stat(jobs); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("jobs directory %v, %v: want 0700", fi.Mode(), err)
+	}
+	ents, _ := os.ReadDir(jobs)
+	if len(ents) < 3 {
+		t.Fatalf("jobs directory holds %d entries while the fetch runs", len(ents))
+	}
+	for _, e := range ents {
+		if fi, err := e.Info(); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			t.Errorf("%s is %v while the fetch runs: want no access but the owner's", e.Name(), fi.Mode())
+		}
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.waitRailsJob(t.Context(), "rails", j, 20*time.Second); err == nil {
+		t.Fatal("the held fetch reported success")
+	}
+}

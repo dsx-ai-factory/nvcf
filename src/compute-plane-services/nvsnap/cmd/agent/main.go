@@ -409,6 +409,9 @@ func main() {
 	if err := config.CheckToolLogDir(); err != nil {
 		logrus.WithError(err).Fatal("invalid tool log directory")
 	}
+	if err := config.SecurePrivateDirs(); err != nil {
+		logrus.WithError(err).Fatal("cannot make the tool log and rails jobs directories private")
+	}
 
 	// Before anything writes data: refuse to run with the data on the
 	// runtime's image filesystem. A blocked agent stays alive and not

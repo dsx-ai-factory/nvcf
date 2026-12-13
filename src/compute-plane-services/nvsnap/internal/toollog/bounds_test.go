@@ -134,7 +134,7 @@ func TestKeepFailed_ModesAndRegularFilesOnly(t *testing.T) {
 		}
 		restore := Configure(root, "n")
 		src, _ := keepTree(t)
-		kept := KeepFailed("ckpt-1", src, isLog)
+		kept, _ := KeepFailed("ckpt-1", src, isLog)
 		restore()
 		syscall.Umask(old)
 		if len(kept) != 2 {
@@ -174,11 +174,11 @@ func TestKeepFailed_Bounds(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "0-huge.log"), bytes.Repeat([]byte("h"), MaxBytes+100), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(KeepFailed("run-0", src, isLog)); n != keptFiles {
-		t.Errorf("kept %d files of one run, want %d", n, keptFiles)
+	if kept, _ := KeepFailed("run-0", src, isLog); len(kept) != keptFiles {
+		t.Errorf("kept %d files of one run, want %d", len(kept), keptFiles)
 	}
 	for i := 1; i <= keptRuns+3; i++ {
-		KeepFailed("run-"+string(rune('a'+i)), src, isLog)
+		_, _ = KeepFailed("run-"+string(rune('a'+i)), src, isLog)
 	}
 	ents, _ := os.ReadDir(filepath.Join(root, FailedDir))
 	if len(ents) != keptRuns {

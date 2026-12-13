@@ -61,8 +61,10 @@ var (
 // background ("$0" "$@"), and the loop that runs the jobs in jobsDir (the
 // pod's path) until it exits.
 func railsPodScript(jobsDir string) string {
-	return `J=` + jobsDir + `
+	return `umask 077
+J=` + jobsDir + `
 mkdir -p "$J" || exit 1
+chmod 700 "$J" || exit 1
 ulimit -l unlimited 2>/dev/null
 "$0" "$@" &
 S=$!

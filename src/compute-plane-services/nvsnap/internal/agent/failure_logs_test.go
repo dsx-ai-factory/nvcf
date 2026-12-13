@@ -99,12 +99,13 @@ func TestKeepFailedCapture_Unconfigured(t *testing.T) {
 	}
 }
 
-// Failed captures' logs an earlier agent kept under the checkpoint
-// directory move into the tool log: each moved file leaves the served
-// directory, which keeps nothing else of them; other files stay.
-func TestMigrateLegacyFailedLogs(t *testing.T) {
-	root, ckpt := t.TempDir(), t.TempDir()
-	t.Cleanup(toollog.Configure(root, "n0"))
+// legacyFixture lays out <ckpt>/.failed-logs as an earlier agent could
+// leave it, every file holding the canary: a run with a log, a nested log,
+// an image and a symlink out of it, a FIFO, and a file at the top. It
+// returns the checkpoint directory and the symlink's target.
+func legacyFixture(t *testing.T) (ckpt, outside string) {
+	t.Helper()
+	ckpt = t.TempDir()
 	legacy := filepath.Join(ckpt, legacyFailedLogsDir)
 	run, outside := failedCaptureDir(t, "abc__20261122-233816")
 	if err := os.MkdirAll(legacy, 0o755); err != nil {
@@ -113,26 +114,112 @@ func TestMigrateLegacyFailedLogs(t *testing.T) {
 	if err := os.Rename(run, filepath.Join(legacy, "abc__20261122-233816")); err != nil {
 		t.Fatal(err)
 	}
-	if n := migrateLegacyFailedLogs(ckpt, logrus.NewEntry(logrus.New())); n != 2 {
-		t.Errorf("moved %d files, want 2", n)
+	for f, body := range map[string]string{"stray.log": "LEGACYCANARY top", "abc__20261122-233816/criu-extra.log": "LEGACYCANARY extra"} {
+		if err := os.WriteFile(filepath.Join(legacy, f), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := syscall.Mkfifo(filepath.Join(legacy, "abc__20261122-233816", "pipe.log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return ckpt, outside
+}
+
+// legacyLeft fails unless the legacy directory is gone, every kept file
+// is in the tool log and nothing under the checkpoint directory holds the
+// canary.
+func legacyLeft(t *testing.T, ckpt, root, outside, at string) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(ckpt, legacyFailedLogsDir)); !os.IsNotExist(err) {
+		t.Errorf("%s: the legacy directory is still in the served checkpoint directory (%v)", at, err)
+	}
+	if canaryUnder(t, ckpt, "LEGACYCANARY") {
+		t.Errorf("%s: a file under the checkpoint directory holds the canary", at)
+	}
+	for _, want := range []string{"LEGACYCANARY top", "LEGACYCANARY extra"} {
+		if !canaryUnder(t, root, want) {
+			t.Errorf("%s: %q is not in the tool log", at, want)
+		}
+	}
+	if b, _ := os.ReadFile(outside); string(b) != "HOSTSECRET" {
+		t.Errorf("%s: the symlink's target was touched", at)
+	}
+}
+
+// Failed captures' logs an earlier agent kept under the checkpoint
+// directory move into the tool log, the top-level ones and the images
+// too; symlinks and FIFOs are removed without being followed or opened;
+// the legacy directory is gone after.
+func TestMigrateLegacyFailedLogs(t *testing.T) {
+	root := t.TempDir()
+	t.Cleanup(toollog.Configure(root, "n0"))
+	ckpt, outside := legacyFixture(t)
+	if n := migrateLegacyFailedLogs(ckpt, logrus.NewEntry(logrus.New())); n != 5 {
+		t.Errorf("moved %d files, want 5 (dump.log, restore.log, criu-extra.log, pages-1.img, stray.log)", n)
 	}
 	if b, err := os.ReadFile(filepath.Join(root, toollog.FailedDir, "abc__20261122-233816", "dump.log")); err != nil || len(b) == 0 {
 		t.Errorf("dump.log not in the tool log: %v", err)
 	}
-	var left []string
-	_ = filepath.WalkDir(legacy, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
-			left = append(left, filepath.Base(p))
-		}
-		return nil
-	})
-	if fmt.Sprint(left) != "[evil.log pages-1.img]" {
-		t.Errorf("left under the checkpoint directory: %v, want only the image and the symlink", left)
-	}
-	if b, _ := os.ReadFile(outside); string(b) != "HOSTSECRET" {
-		t.Error("the symlink's target was touched")
-	}
+	legacyLeft(t, ckpt, root, outside, "one run")
 	if n := migrateLegacyFailedLogs(t.TempDir(), logrus.NewEntry(logrus.New())); n != 0 {
 		t.Errorf("moved %d from a directory without legacy logs", n)
+	}
+}
+
+// The move stopped after any one of its steps, as by a crash, and run
+// again at the next start, ends the same: the legacy directory gone, the
+// canary in the tool log only, each file kept once.
+func TestMigrateLegacyFailedLogs_StoppedAtEveryStep(t *testing.T) {
+	steps := 0
+	func() {
+		root := t.TempDir()
+		t.Cleanup(toollog.Configure(root, "n0"))
+		ckpt, _ := legacyFixture(t)
+		prev := legacyMoveStep
+		defer func() { legacyMoveStep = prev }()
+		legacyMoveStep = func() { steps++ }
+		migrateLegacyFailedLogs(ckpt, logrus.NewEntry(logrus.New()))
+	}()
+	if steps < 10 {
+		t.Fatalf("only %d steps counted", steps)
+	}
+	type stop struct{}
+	for k := 1; k <= steps; k++ {
+		root := t.TempDir()
+		restore := toollog.Configure(root, "n0")
+		ckpt, outside := legacyFixture(t)
+		prev := legacyMoveStep
+		n := 0
+		legacyMoveStep = func() {
+			if n++; n == k {
+				panic(stop{})
+			}
+		}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					if _, ok := r.(stop); !ok {
+						panic(r)
+					}
+				}
+			}()
+			migrateLegacyFailedLogs(ckpt, logrus.NewEntry(logrus.New()))
+		}()
+		legacyMoveStep = prev
+		migrateLegacyFailedLogs(ckpt, logrus.NewEntry(logrus.New()))
+		at := fmt.Sprintf("stopped after step %d of %d", k, steps)
+		legacyLeft(t, ckpt, root, outside, at)
+		// Each file once: the rerun found its earlier copies.
+		var names []string
+		_ = filepath.WalkDir(filepath.Join(root, toollog.FailedDir), func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				names = append(names, filepath.Base(p))
+			}
+			return nil
+		})
+		if len(names) != 5 {
+			t.Errorf("%s: tool log holds %v, want the 5 files once each", at, names)
+		}
+		restore()
 	}
 }
