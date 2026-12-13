@@ -6,6 +6,7 @@ package report
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 type textKind int
@@ -20,9 +21,10 @@ type ptrJSON struct{ N int }
 
 func (*ptrJSON) MarshalJSON() ([]byte, error) { return []byte(`"zqcanary7x"`), nil }
 
-// JSON refuses what would carry bytes it cannot see: a byte slice or
-// array (tool output, base64 or as numbers), and a type that marshals
-// itself (MarshalJSON, MarshalText), at any depth.
+// JSON takes only what its allowlist names, so what would carry text it
+// cannot see is refused: a sequence of bare numbers of any width (runes,
+// bytes: text as numbers), and a type that marshals itself (MarshalJSON,
+// MarshalText), at any depth.
 func TestJSON_RefusesBytesAndSelfMarshalers(t *testing.T) {
 	for name, v := range map[string]any{
 		"byte slice":           struct{ Raw []byte }{[]byte("tool zqcanary7x")},
@@ -32,6 +34,13 @@ func TestJSON_RefusesBytesAndSelfMarshalers(t *testing.T) {
 		"MarshalJSON":          struct{ K jsonKind }{1},
 		"pointer MarshalJSON":  struct{ P *ptrJSON }{&ptrJSON{}},
 		"value of pointer one": struct{ P ptrJSON }{},
+		"rune slice":           struct{ R []rune }{[]rune("tool zqcanary7x")},
+		"int8 slice":           struct{ R []int8 }{},
+		"uint16 slice":         struct{ R []uint16 }{},
+		"int64 slice":          struct{ R []int64 }{},
+		"int array":            struct{ R [4]int }{},
+		"pointer int slice":    struct{ R []*int }{},
+		"byte scalar":          struct{ B uint8 }{},
 	} {
 		s, err := JSON(v)
 		if err == nil || strings.Contains(s.String(), "zqcanary7x") {
@@ -41,8 +50,10 @@ func TestJSON_RefusesBytesAndSelfMarshalers(t *testing.T) {
 	// What evidence holds still encodes.
 	if _, err := JSON(struct {
 		C    Code
-		N    []int64
+		N    int64
+		P    *int32
 		Refs []LogRef
+		S    []struct{ At time.Time }
 		F    Failure
 	}{}); err != nil {
 		t.Errorf("report values refused: %v", err)

@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -551,10 +552,12 @@ func (f *Failure) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// JSON is v encoded as JSON, when everything v holds is a report value,
-// a number, a bool or a time: no string, no map and no interface, no
-// byte slice or array, and no type of its own that marshals itself
-// (MarshalJSON, MarshalText), at any depth. It is how a record keeps a structure (the evidence of a failure)
+// JSON is v encoded as JSON, when what v holds is on an allowlist, at
+// any depth (onlyReport): report values and times; bools and single
+// numbers; structs and pointers of those; and slices or arrays of report
+// values or structs only. Nothing else: no string, map or interface, no
+// sequence of bare numbers (text as runes, bytes or any width), and no
+// type of its own that marshals itself (MarshalJSON, MarshalText). It is how a record keeps a structure (the evidence of a failure)
 // as Safe text.
 func JSON(v any) (Safe, error) {
 	if err := onlyReport(reflect.TypeOf(v), nil); err != nil {
@@ -570,38 +573,41 @@ func JSON(v any) (Safe, error) {
 var reportTypes = []reflect.Type{reflect.TypeFor[Safe](), reflect.TypeFor[Code](), reflect.TypeFor[LogRef](),
 	reflect.TypeFor[time.Time](), reflect.TypeFor[Failure]()}
 
+// scalarKinds are the kinds JSON takes as single values.
+var scalarKinds = []reflect.Kind{reflect.Bool, reflect.Int, reflect.Int32, reflect.Int64,
+	reflect.Uint, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64}
+
 func onlyReport(t reflect.Type, seen []reflect.Type) error {
 	if t == nil {
 		return errors.New("report: JSON of nil")
 	}
-	for _, r := range reportTypes {
-		if t == r {
-			return nil
-		}
+	if slices.Contains(reportTypes, t) || slices.Contains(seen, t) {
+		return nil
 	}
-	for _, s := range seen {
-		if s == t {
-			return nil
-		}
-	}
-	// A type that marshals itself writes what it likes; bytes would be
-	// tool output, as base64 or numbers.
+	// A type that marshals itself writes what it likes.
 	pt := reflect.PointerTo(t)
 	for _, m := range []reflect.Type{reflect.TypeFor[json.Marshaler](), reflect.TypeFor[encoding.TextMarshaler]()} {
 		if t.Implements(m) || pt.Implements(m) {
 			return fmt.Errorf("report: %s marshals itself", t)
 		}
 	}
-	if (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) && t.Elem().Kind() == reflect.Uint8 {
-		return fmt.Errorf("report: %s holds bytes", t)
-	}
-	switch t.Kind() {
-	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
+	switch k := t.Kind(); {
+	case slices.Contains(scalarKinds, k):
 		return nil
-	case reflect.Pointer, reflect.Slice, reflect.Array:
+	case k == reflect.Pointer:
 		return onlyReport(t.Elem(), append(seen, t))
-	case reflect.Struct:
+	case k == reflect.Slice || k == reflect.Array:
+		// A sequence carries report values or structs, never bare
+		// numbers: those would be text (runes, bytes) as numbers.
+		e := t.Elem()
+		for e.Kind() == reflect.Pointer {
+			e = e.Elem()
+		}
+		if !slices.Contains(reportTypes, e) && e.Kind() != reflect.Struct {
+			return fmt.Errorf("report: %s is a sequence of %s, not of report values or structs", t, e)
+		}
+		return onlyReport(t.Elem(), append(seen, t))
+	case k == reflect.Struct:
 		for i := 0; i < t.NumField(); i++ {
 			f := t.Field(i)
 			if err := onlyReport(f.Type, append(seen, t)); err != nil {
