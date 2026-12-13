@@ -108,7 +108,8 @@ CUresult cuCheckpointProcessUnlock(int pid, void *a)
 CUresult cuCheckpointProcessGetState(int pid, int *s) { logc("getstate", pid); if (fails("getstate")) return 1; *s = state; return 0; }
 /* STUB_TID_SELF: the restore thread is the main thread, so a SIGSTOPped
  * process reads as stopped. */
-CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid) { *tid = getenv("STUB_TID_SELF") ? pid : 0; return 0; }
+CUresult cuCheckpointProcessGetRestoreThreadId(int pid, int *tid)
+{ logc("restoretid", pid); *tid = getenv("STUB_TID_SELF") ? pid : 0; return 0; }
 """
 
 # A rank whose library cannot quiesce ("err ..."), and whose "resume"
@@ -990,7 +991,7 @@ class ResultLine(unittest.TestCase):
 
     def env_run(self, tool, *args, timeout=30, **extra):
         """tool run with extra environment (the hook's), its output in files."""
-        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0", **extra)
+        env = {**os.environ, "LD_LIBRARY_PATH": self.tmp, "STUB_FAIL": "", "STUB_STATE": "0", **extra}
         with tempfile.TemporaryFile("w+") as o, tempfile.TemporaryFile("w+") as e:
             r = subprocess.run([tool, *args], env=env, stdout=o, stderr=e, text=True, timeout=timeout)
             o.seek(0)
@@ -1607,6 +1608,236 @@ class ResultLine(unittest.TestCase):
         self.result(p, "resume", "failed", "suspended", "restore")
         self.assertIn("pids left SIGSTOPped", p.stderr)
 
+
+    # A rank lost while held (review of #4189, r5): the holder's resume and
+    # whatever path a resume takes report unknown, never resumed or
+    # suspended.
+
+    def test_resume_of_a_group_with_a_rank_lost_while_held_is_unknown(self):
+        # A rank dies while held and its pid names another process. The
+        # holder's resume can never restore it (nothing is done to a lost
+        # pid), so the group is neither resumed nor still suspended as a
+        # whole: unknown, and no CUDA call names the lost rank.
+        other = self.good_rank()  # first: its cleanup runs after kill_holders
+        tool, d = self.own_state_dir_tool()
+        base = os.path.join(d, "..")
+        arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+        s = self.env_run(tool, "suspend", str(self.pid), str(other), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(other), STUB_LOG=cuda)
+        self.result(s, "suspend", "ok", "suspended", "none")
+        open(arm, "w").close()  # from now on the holder sees other's pid name another process
+        p = self.run_tool(tool, "resume", str(self.pid), str(other))
+        self.result(p, "resume", "failed", "unknown", "state")
+        self.assertIn("failed its identity check", p.stderr)
+        self.assertEqual([c for c in self.cuda_calls(cuda) if c[1] == other and c[2]], [],
+                         "a CUDA call named the lost rank")
+        # The rest stay frozen as they were: no partial restore.
+        self.assertEqual([c for c in self.cuda_calls(cuda) if c[2] and c[0] in ("restore", "unlock")], [],
+                         "a held rank was restored though its group cannot resume")
+        # A retry finds the same: a lost pid stays lost.
+        self.result(self.run_tool(tool, "resume", str(self.pid), str(other)), "resume", "failed", "unknown", "state")
+
+    def test_marker_of_the_old_three_field_form_fails_closed(self):
+        # A marker without the member count (an older holder's) cannot say
+        # which group it froze: no verb takes it for resumed, and only
+        # `state` may report ok (suspended); the marker stays.
+        tool, d = self.own_state_dir_tool()
+        with open(os.path.join(d, "%d.holder" % self.pid), "w") as f:
+            f.write("%d %d %d\n" % (os.getpid(), start_time(os.getpid()), start_time(self.pid)))
+        for verb in ("resume", "state", "suspend", "stop"):
+            with self.subTest(verb=verb):
+                p = self.run_tool(tool, verb, str(self.pid))
+                line = [l for l in p.stderr.splitlines() if l.startswith(PREFIX)][-1]
+                self.assertNotIn('"outcome":"ok","source":"resumed"', line)
+                if verb != "state":
+                    self.assertNotIn('"outcome":"ok"', line)
+        self.assertTrue(self.marker(d))
+
+    # The targets are signalled only through a pidfd checked against the
+    # identity recorded for them, and every CUDA call that names a pid is
+    # preceded by that check (review of #4189, r5).
+
+    def proc_state(self, pid):
+        """pid's real state letter (field 3 of /proc/PID/stat)."""
+        with open("/proc/%d/stat" % pid) as f:
+            return f.read().rsplit(")", 1)[1].split()[0]
+
+    def stopped_rank(self, tool):
+        """self.pid suspended and stopped through tool: SIGSTOPped, no holder."""
+        self.result(self.run_tool(tool, "suspend", str(self.pid)), "suspend", "ok", "suspended", "none")
+        self.addCleanup(os.kill, self.pid, signal.SIGCONT)
+        self.result(self.run_tool(tool, "stop", str(self.pid)), "stop", "ok", "suspended", "none")
+        self.assertEqual(self.proc_state(self.pid), "T")
+
+    def test_stop_never_sends_sigstop_to_a_rank_whose_start_time_changed(self):
+        # The holder checked the rank's identity, then sent SIGSTOP by pid
+        # number: a process given that number in between was stopped. The
+        # signal goes through a pidfd, checked against the recorded start
+        # time just before the send; a rank that fails is not signalled and
+        # the stop fails as unknown.
+        tool, d = self.own_state_dir_tool(hook=True)
+        arm = os.path.join(d, "..", "arm")
+        s = self.env_run(tool, "suspend", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(self.pid), HOOK_TOUCH_AT="signal", HOOK_TOUCH_FILE=arm)
+        self.result(s, "suspend", "ok", "suspended", "none")
+        self.addCleanup(os.kill, self.pid, signal.SIGCONT)
+        p = self.run_tool(tool, "stop", str(self.pid))
+        self.assertNotEqual(self.proc_state(self.pid), "T", "the rank was SIGSTOPped after it failed its check")
+        self.assertTrue(os.path.exists(arm), "the holder never reached the signal:\n" + p.stdout + p.stderr)
+        self.result(p, "stop", "failed", "unknown", "holder")
+        self.assertFalse(self.marker(d))
+
+    def test_resume_after_stop_never_sends_sigcont_to_a_rank_whose_start_time_changed(self):
+        # resume with no holder sent SIGCONT (and, on failure, SIGSTOP) by
+        # pid number, with no identity at all. It records each pid's start
+        # time and a pidfd when it starts; a pid that fails the check just
+        # before a signal is not signalled, and the resume is unknown.
+        tool, d = self.own_state_dir_tool(hook=True)
+        self.stopped_rank(tool)
+        base = os.path.join(d, "..")
+        arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+        p = self.env_run(tool, "resume", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(self.pid), HOOK_TOUCH_AT="signal", HOOK_TOUCH_FILE=arm, STUB_STATE="2",
+                         STUB_LOG=cuda)
+        self.assertEqual(self.proc_state(self.pid), "T", "the rank was sent SIGCONT after it failed its check")
+        self.assertTrue(os.path.exists(arm), "the resume never reached the signal:\n" + p.stdout + p.stderr)
+        self.assertEqual([c for c in self.cuda_calls(cuda) if c[2]], [], "a CUDA call named the lost rank")
+        self.result(p, "resume", "failed", "unknown")
+
+    def test_resume_after_stop_never_names_a_lost_rank_to_cuda(self):
+        # resume with no holder recorded no identity, so its CUDA calls
+        # (state, restore, unlock) named whatever had the pid number. A pid
+        # whose start time changes after the resume started is never named
+        # to the driver again, and the resume is unknown.
+        tool, d = self.own_state_dir_tool(hook=True)
+        self.stopped_rank(tool)
+        base = os.path.join(d, "..")
+        arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+        p = self.env_run(tool, "resume", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(self.pid), HOOK_TOUCH_AT="state", HOOK_TOUCH_FILE=arm, STUB_STATE="2",
+                         STUB_LOG=cuda)
+        self.assertTrue(os.path.exists(arm), "the resume never queried the state:\n" + p.stdout + p.stderr)
+        self.assertEqual([c for c in self.cuda_calls(cuda) if c[2]], [], "a CUDA call named the lost rank")
+        self.result(p, "resume", "failed", "unknown")
+
+    def test_cuda_verbs_never_name_a_lost_pid_to_cuda(self):
+        # The verbs that change CUDA state directly recorded no identity
+        # either. Each records the pids' start times when it starts; a pid
+        # whose start time changes is never named to the driver again.
+        for verb, state in (("full-restore", "2"), ("full-save", "0")):
+            with self.subTest(verb=verb):
+                tool, d = self.own_state_dir_tool(hook=True)
+                base = os.path.join(d, "..")
+                arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+                p = self.env_run(tool, verb, str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                                 PF_SHIFT=str(self.pid), HOOK_TOUCH_AT="state", HOOK_TOUCH_FILE=arm,
+                                 STUB_STATE=state, STUB_LOG=cuda)
+                self.assertTrue(os.path.exists(arm), "never queried the state:\n" + p.stdout + p.stderr)
+                self.assertEqual([c for c in self.cuda_calls(cuda) if c[2]], [], "a CUDA call named the lost pid")
+                self.result(p, verb, "failed", "unknown")
+
+    def test_resume_after_stop_without_a_pidfd_never_signals_by_pid_number(self):
+        # With no pidfd (pidfd_open or pidfd_send_signal missing) the
+        # stopped pids are never sent SIGCONT by number: refused before
+        # anything is done, and they stay stopped.
+        tool, d = self.own_state_dir_tool()
+        self.stopped_rank(tool)
+        nosys = self.seccomp_launcher()
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="2")
+        for nr in (434, 424):  # pidfd_open, pidfd_send_signal
+            with self.subTest(nr=nr):
+                p = subprocess.run([nosys, str(nr), tool, "resume", str(self.pid)], env=env, capture_output=True,
+                                   text=True, timeout=60)
+                if p.returncode == 99:
+                    self.skipTest("no seccomp here: " + p.stderr)
+                self.assertEqual(self.proc_state(self.pid), "T", "the rank was sent SIGCONT by pid number")
+                self.result(p, "resume", "refused", "suspended", "internal")
+                self.assertIn("pidfd", p.stderr)
+        self.result(self.run_tool(tool, "resume", str(self.pid), state=2), "resume", "ok", "resumed", "none")
+
+    def test_suspend_without_a_pidfd_for_its_ranks_is_refused(self):
+        # A holder that cannot signal its ranks through a pidfd could only
+        # stop them by pid number: the suspend is refused before anything
+        # is asked of them.
+        tool, d = self.own_state_dir_tool()
+        nosys = self.seccomp_launcher()
+        env = dict(os.environ, LD_LIBRARY_PATH=self.tmp, STUB_FAIL="", STUB_STATE="0")
+        for nr in (434, 424):
+            with self.subTest(nr=nr):
+                p = subprocess.run([nosys, str(nr), tool, "suspend", str(self.pid)], env=env, capture_output=True,
+                                   text=True, timeout=60)
+                if p.returncode == 99:
+                    self.skipTest("no seccomp here: " + p.stderr)
+                if p.returncode == 0:
+                    self.run_tool(tool, "resume", str(self.pid))
+                self.result(p, "suspend", "refused", "resumed", "internal")
+                self.assertIn("pidfd", p.stdout + p.stderr)  # the holder's log
+                self.assertFalse(self.marker(d))
+                if os.path.exists(self.log):
+                    with open(self.log) as f:
+                        self.assertEqual(f.read(), "", "the rank was asked something")
+
+    def test_every_driver_call_checks_the_identity_just_before(self):
+        # Every CUDA driver call that names a pid (state, restore thread,
+        # lock, checkpoint, restore, unlock) is preceded by the identity
+        # check (pid_is_target) with nothing between: a pid whose start
+        # time changes at that point (the hook just before the check) is
+        # never named to the driver, and the run is unknown.
+        cases = (("state", "0", "cuda-tid"), ("state", "0", "cuda-state"), ("lock", "0", "cuda-lock"),
+                 ("checkpoint", "1", "cuda-checkpoint"), ("restore", "2", "cuda-restore"),
+                 ("unlock", "1", "cuda-unlock"))
+        for verb, state, at in cases:
+            with self.subTest(verb=verb, at=at):
+                tool, d = self.own_state_dir_tool(hook=True)
+                base = os.path.join(d, "..")
+                arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+                p = self.env_run(tool, verb, str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                                 PF_SHIFT=str(self.pid), HOOK_TOUCH_AT=at, HOOK_TOUCH_FILE=arm, STUB_STATE=state,
+                                 STUB_LOG=cuda)
+                self.assertEqual([c for c in self.cuda_calls(cuda) if c[2]], [], "a CUDA call named the lost pid")
+                self.assertTrue(os.path.exists(arm), "never reached %s:\n%s" % (at, p.stdout + p.stderr))
+                self.assertEqual(self.result(p, verb, "failed", "unknown")["outcome"], "failed")
+        # The freeze's restore-thread query (resume with no holder).
+        tool, d = self.own_state_dir_tool(hook=True)
+        self.stopped_rank(tool)
+        base = os.path.join(d, "..")
+        arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+        p = self.env_run(tool, "resume", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm, PF_SHIFT=str(self.pid),
+                         HOOK_TOUCH_AT="cuda-freeze-tid", HOOK_TOUCH_FILE=arm, STUB_STATE="2", STUB_LOG=cuda)
+        self.assertEqual([c for c in self.cuda_calls(cuda) if c[2]], [], "a CUDA call named the lost pid")
+        self.assertTrue(os.path.exists(arm), "never reached the freeze:\n" + p.stdout + p.stderr)
+        self.assertEqual(self.proc_state(self.pid), "T", "the lost pid was sent SIGCONT")
+        self.result(p, "resume", "failed", "unknown")
+
+    def test_resume_whose_rank_is_lost_after_its_restore_is_unknown(self):
+        # The holder restored, remapped and thawed the group, then found a
+        # rank lost before it reported: the rest run, that one is not
+        # known. Never "ok".
+        other = self.good_rank()  # first: its cleanup runs after kill_holders
+        tool, d = self.own_state_dir_tool(hook=True)
+        arm = os.path.join(d, "..", "arm")
+        s = self.env_run(tool, "suspend", str(self.pid), str(other), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(other), HOOK_TOUCH_AT="unlink", HOOK_TOUCH_FILE=arm)
+        self.result(s, "suspend", "ok", "suspended", "none")
+        p = self.run_tool(tool, "resume", str(self.pid), str(other))
+        self.assertTrue(os.path.exists(arm), "the holder never reached its unlink:\n" + p.stdout + p.stderr)
+        self.result(p, "resume", "failed", "unknown", "state")
+        self.assertFalse(self.marker(d))
+
+    def test_resume_after_stop_refuses_a_pid_whose_start_time_changed_at_its_pidfd_open(self):
+        # The pidfd is checked against the recorded start time once open:
+        # one opened on a reused number is never kept, and nothing is done.
+        tool, d = self.own_state_dir_tool(hook=True)
+        self.stopped_rank(tool)
+        base = os.path.join(d, "..")
+        arm, cuda = os.path.join(base, "arm"), os.path.join(base, "cuda.log")
+        p = self.env_run(tool, "resume", str(self.pid), LD_PRELOAD=self.procfake(), PF_ARM=arm,
+                         PF_SHIFT=str(self.pid), HOOK_TOUCH_AT="pidfd", HOOK_TOUCH_FILE=arm, STUB_STATE="2",
+                         STUB_LOG=cuda)
+        self.assertEqual(self.proc_state(self.pid), "T", "the rank was sent SIGCONT")
+        self.assertEqual(self.cuda_calls(cuda), [], "a CUDA call was made")
+        self.assertTrue(os.path.exists(arm), "never reached the pidfd:\n" + p.stdout + p.stderr)
+        self.result(p, "resume", "refused", "unknown", "state")
 
 if __name__ == "__main__":
     unittest.main()

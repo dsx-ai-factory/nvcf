@@ -191,6 +191,42 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   (`failed`/`unknown`/`state` when this happens at publication). A `stop`
   whose holder finds a pid lost, before or after it waits for the pid to
   stop, is a failed stop (`failed`/`unknown`/`holder`), never `ok`.
+- A `resume` of a group with a pid lost while held fails as
+  `failed`/`unknown`/`state`, never `resumed` or `suspended`: that pid
+  cannot be resumed and nothing is done to it. The holder checks every
+  pid before it restores any, so with one lost it restores none and
+  replies `lost`; the rest stay frozen as they were, and every later
+  `resume` gets the same answer (a lost pid stays lost). A pid found lost
+  after the restore, remap and thaw leaves the rest running and still
+  fails as `unknown`/`state`. The agent replaces the pod.
+- Every run that acts on pids by number holds them to an identity:
+  the holder from its preflight, and a `resume` with no holder and the
+  CUDA verbs (`state`, `lock`, `checkpoint`, `restore`, `unlock`,
+  `full-save`, `full-restore`) from their start, where each pid's start
+  time is recorded (one that cannot be read refuses the run as `state`).
+  The identity is checked immediately before every CUDA driver call that
+  names the pid (state, restore thread, lock, checkpoint, restore,
+  unlock), and a pid that fails it is never named to the driver again.
+  Any run that loses a pid fails with `source` `unknown`, never `ok`,
+  `resumed` or `suspended`.
+- The targets are signalled (SIGSTOP at `stop`; SIGCONT, and SIGSTOP
+  again on failure, in a `resume` with no holder) only through a pidfd
+  opened after the pid's start time was recorded and checked against it
+  once open, and the identity is checked again just before each send: a
+  pid number reused at any point never gets the signal, and a pid that
+  fails is not signalled. There is no fallback to signalling by pid
+  number. The pidfd is opened, and `pidfd_send_signal` tried with signal
+  0, before anything is done: without them a `suspend` is refused as
+  `resumed`/`internal`, and a `resume` with no holder as
+  `suspended`/`internal`. A `resume` with no holder that cannot stop a
+  pid again after a failure fails as `unknown`.
+- Known gap: the CUDA driver API (`cuCheckpointProcess*`) takes a pid
+  number, not a pidfd. The identity check runs immediately before each
+  call, but a pid that exits and whose number is reused between that
+  check and the driver's own lookup of the number still gets the call.
+  The window runs from the check to that lookup inside the driver;
+  closing it needs a driver API that takes a pidfd. The freeze's
+  `ptrace(PTRACE_SEIZE)` by thread id has a window of the same kind.
 - A holder marker is removed only by its holder, after a completed resume
   or stop. A marker still there means neither completed, whether or not
   its holder is alive, so no run clears it. A `suspend` of a group in
@@ -245,7 +281,7 @@ nvsnap-result v1 {"verb":"suspend","outcome":"failed","source":"resumed","class"
   There is no fallback to signalling by pid number: without pidfds the run
   is refused as `suspended`/`holder` and the holder keeps the pids.
 - Each request carries a random 64-bit id (the signal's value). The holder
-  answers in `STATE_DIR/req-<id>.reply`, `<ok|fail|unknown> <resume|stop> <id>`,
+  answers in `STATE_DIR/req-<id>.reply`, `<ok|fail|unknown|lost> <resume|stop> <id>`,
   published whole (`rename`). The caller takes only a reply with its own
   operation and id, and removes only its own reply file, so concurrent or
   later requests on the same pids never read or delete each other's. A
