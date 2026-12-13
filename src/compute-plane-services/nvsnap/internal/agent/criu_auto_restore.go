@@ -392,19 +392,9 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 		// agent that restarted after the restore resumed the worker and
 		// before it wrote the registration and marked the pod (a pod
 		// named for a restore and not cold-started runs the placeholder
-		// until restored: criuRestoreTarget). Its registration is written
-		// now, as for a restore that just ran (applyRegistration updates
-		// one written already), before the pod is marked restored, which
-		// ends every retry.
-		if err != nil && !errors.Is(err, errNotPlaceholder) {
-			return err
-		}
-		// Restored, with no route to it when this fails: the pod is
-		// deleted and its replacement restores again; the capture is not
-		// at fault.
-		if werr := a.writeRestoredRegistrations(context.WithoutCancel(rctx), laterRegs); werr != nil {
-			return fmt.Errorf("%w: registrations: %w", errCheckpointUnavailable, werr)
-		}
+		// until restored: criuRestoreTarget). It is published now, as a
+		// restore that just ran is (applyRegistration updates a
+		// registration written already).
 		return err
 	}()
 	record := func(change func(map[string]string) bool) {
@@ -414,32 +404,76 @@ func (c *criuAutoRestorer) restore(ctx context.Context, ns, pod string, uid type
 			}
 		}
 	}
-	if err == nil {
-		c.recordLoneRestore(ctx, ns, pod, id, container, log)
-		// The group record before the mark, which ends every retry: an
-		// agent that stops between them retries and names the pod there.
-		// A write that fails or times out (groupRecordWriteTimeout) is
-		// logged and the pod marked all the same: it runs its restored
-		// engine, and only its capture's verification waits on the record.
-		took, now := time.Since(t0), time.Now()
-		record(func(d map[string]string) bool {
-			changed := recordRestored(d, id, string(uid)+"/"+container)
-			return recordRestoreHistory(d, id, now, took, uid) || changed
-		})
-		if merr := a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, finished, log); merr != nil {
-			// Not marked: observed as a restore that did not run. Restored,
-			// and never Ready unmarked, the pod is disposed of so its
-			// replacement restores again; one replaced or gone already
-			// (errRankNotMarked) is left be.
-			c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreNotRun, merr, 0, log)
-			if !errors.Is(merr, errRankNotMarked) {
-				a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+	if err == nil || errors.Is(err, errNotPlaceholder) {
+		// Restored, or found restored by an earlier agent (errNotPlaceholder),
+		// whose record, when it wrote one, says when.
+		found := err != nil
+		if found {
+			log.WithError(err).Warn("CRIU auto-restore: the pod already runs its workload; publishing it, not restoring it again")
+		}
+		var rec restoreRecord
+		recorded := false
+		at, took := finished, time.Since(t0)
+		if found {
+			rec, recorded = c.restoredRecordOf(uid)
+			took = 0 // not known
+			if recorded {
+				at = rec.At
 			}
+		}
+		// Observed once: by the agent that first records the restore.
+		observe := !found || !recorded
+		// Restored only once its commit lands: the pod's restored mark,
+		// bound to its UID (restore_publish.go). Any failure before it
+		// (a route not written, the mark refused, the pod replaced or
+		// gone) undoes it all in one place: its routes are withdrawn, and
+		// the pod, the one this restore ran in only, is disposed of so its
+		// replacement restores again; the capture is not at fault.
+		pub := c.beginPublish(ctx, publishEnd{
+			failed: func(cause error) {
+				if observe {
+					c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreNotRun, cause, 0, log)
+				}
+				log.WithError(cause).Warn("CRIU auto-restore: restored, not published; disposing of the pod so its replacement restores again")
+				record(func(d map[string]string) bool { return recordFailure(d, id, false, cause) })
+				a.disposeFailedPlaceholder(context.WithoutCancel(ctx), ns, pod, uid, container, log)
+			},
+			restored: func() {
+				if observe {
+					log.WithField("duration", took.Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
+					c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, took, log)
+				}
+			},
+		}, log)
+		defer pub.undoUnlessCommitted()
+		if werr := pub.routes(laterRegs); werr != nil {
 			return
 		}
-		// Observed restored only once marked: an unmarked pod is disposed of.
-		log.WithField("duration", took.Round(time.Millisecond).String()).Info("CRIU auto-restore: restored")
-		c.observeRestore(groupKey, ref, a.nodeGPU(ctx, a.config.NodeName), 1, metrics.RestoreRestored, nil, took, log)
+		now := time.Now()
+		_ = pub.commit(func() error { return a.markRestoredConfirmed(context.WithoutCancel(ctx), ns, pod, uid, at, log) },
+			// Bookkeeping, after the commit: the agent's record of the
+			// restore, which the restored-pod watch acts on, and the group
+			// record naming the pod, which verification reads. A failure
+			// is logged; the pod stays restored and routed. A record that
+			// exists is the earlier agent's, kept as it is; a restore
+			// recorded failed does not verify the capture.
+			func() {
+				if !recorded {
+					c.recordLoneRestore(ctx, ns, pod, id, container, log)
+				}
+			},
+			func() {
+				if rec.Failed {
+					return
+				}
+				record(func(d map[string]string) bool {
+					changed := recordRestored(d, id, string(uid)+"/"+container)
+					if found {
+						return changed
+					}
+					return recordRestoreHistory(d, id, now, took, uid) || changed
+				})
+			})
 		return
 	}
 	if ctx.Err() != nil {

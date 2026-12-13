@@ -1544,13 +1544,13 @@ func TestCRIUAutoRestore_RetryKeepsAnExistingRestoreRecord(t *testing.T) {
 	}
 }
 
-// An agent that restarted after it wrote a restore's node record and before
-// it wrote the group record: the retry finds the pod restored and its
-// record present, and still names the pod in the group record, which
-// restored-pod verification reads (restored_verify.go); the node record is
-// kept as it is. On either try the group record names the pod before the
-// pod is marked restored, which ends every retry.
-func TestCRIUAutoRestore_GroupRecordBeforeMark(t *testing.T) {
+// The group record, which restored-pod verification reads
+// (restored_verify.go), names a restored pod once its mark (the lone
+// restore's commit) landed, never before: a write after the commit is
+// bookkeeping (restore_publish.go). A retry that finds the pod restored
+// with its node record present names it too, and keeps that record as it
+// is.
+func TestCRIUAutoRestore_GroupRecordAfterTheMark(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		restore error
@@ -1567,7 +1567,7 @@ func TestCRIUAutoRestore_GroupRecordBeforeMark(t *testing.T) {
 				Status: corev1.PodStatus{Phase: corev1.PodRunning}}
 			data := map[string]string{"state": criuGroupStateVerifying, "sourceNamespace": "sr-1", "size": "1", "checkpoint.0": "abc__20261008-101010"}
 			kc := k8sfake.NewSimpleClientset(pod, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: criuGroupConfigMapName("k1"), Namespace: "nvsnap-system"}, Data: data})
-			namedAtMark := "unmarked"
+			namedAtMark := "never marked"
 			kc.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
 				// The tracker, not the client: a reactor runs under the
 				// client's lock.
@@ -1598,8 +1598,8 @@ func TestCRIUAutoRestore_GroupRecordBeforeMark(t *testing.T) {
 			if got := cm.Data[groupRestoredPodsKey]; got != "u1/main" {
 				t.Errorf("group record names restored pods %q, want u1/main: the capture is never verified", got)
 			}
-			if namedAtMark != "u1/main" {
-				t.Errorf("group record named %q when the pod was marked restored, want u1/main", namedAtMark)
+			if namedAtMark != "" {
+				t.Errorf("group record named %q when the pod was marked restored, want nothing before the commit", namedAtMark)
 			}
 			if tc.local {
 				if got, ok := c.restoredRecordOf("u1"); !ok || !got.At.Equal(want.At) {
