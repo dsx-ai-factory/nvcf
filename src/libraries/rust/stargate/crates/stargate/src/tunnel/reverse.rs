@@ -182,7 +182,6 @@ impl QuicHttpProxy {
             .context("build relay endpoints")?,
         );
 
-        let mut reload_stopped = None;
         if let Some(reloader) = self.config.server_identity_reloader.clone() {
             let status = metrics.tls_identity();
             status.set_validity(reloader.current_validity());
@@ -199,11 +198,7 @@ impl QuicHttpProxy {
                 poll_interval: self.config.tls_reload_interval,
                 status,
             };
-            let reload_done = CancellationToken::new();
-            let reload_done_guard = reload_done.clone().drop_guard();
-            reload_stopped = Some(reload_done);
             tasks.spawn_critical("reverse tunnel TLS reload", move |stop| async move {
-                let _reload_done = reload_done_guard;
                 reload
                     .run(stop, move |outcome| {
                         metrics.tls_reloads_total(outcome).inc();
@@ -220,6 +215,7 @@ impl QuicHttpProxy {
             relay_endpoints,
             listen_port: bound_addr.port(),
             task_tracker: tasks.task_tracker(),
+            stop: tasks.shutdown_signal(),
         };
         let listener_tasks = dispatch.task_tracker.clone();
         let listener_span = info_span!("reverse_tunnel_listener", addr = %bound_addr);
@@ -242,21 +238,24 @@ impl QuicHttpProxy {
                     }
                 };
                 if stopped_by_shutdown && !close_tunnels.is_cancelled() {
-                    endpoint.set_server_config(None);
+                    // Keep the endpoint's server config installed while draining:
+                    // quinn-proto 0.11.15 panics if a previously spawned dispatch task
+                    // accepts a pending Incoming after set_server_config(None). Refuse
+                    // every new Incoming explicitly until tunnels can close.
                     info!(
                         active_connections = endpoint.open_connections(),
                         "reverse tunnel listener stopped accepting new connections; draining active tunnels"
                     );
-                    if let Some(reload_done) = reload_stopped {
+                    loop {
                         tokio::select! {
                             biased;
-                            _ = close_tunnels.cancelled() => {}
-                            _ = reload_done.cancelled() => {
-                                endpoint.set_server_config(None);
+                            _ = close_tunnels.cancelled() => break,
+                            incoming = endpoint.accept() => {
+                                let Some(incoming) = incoming else { break };
+                                incoming.refuse();
                             }
                         }
                     }
-                    close_tunnels.cancelled().await;
                 }
                 endpoint.close(0u32.into(), b"shutdown");
                 Ok(())
@@ -277,12 +276,17 @@ struct ReverseDispatchContext {
     relay_endpoints: Arc<forwarding::RelayEndpoints>,
     listen_port: u16,
     task_tracker: TaskTracker,
+    stop: CancellationToken,
 }
 
 async fn dispatch_incoming(
     incoming: quinn::Incoming,
     dispatch: ReverseDispatchContext,
 ) -> Result<()> {
+    if dispatch.stop.is_cancelled() {
+        incoming.refuse();
+        return Ok(());
+    }
     let connection = incoming.await.context("accept reverse connection")?;
 
     if let Some(fwd) = dispatch.forwarding.as_deref()

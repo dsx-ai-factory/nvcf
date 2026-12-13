@@ -2390,7 +2390,7 @@ async fn assert_reverse_listener_drains_established_tunnel(
     tasks.begin_shutdown();
     drop(_tunnel);
 
-    // Wait briefly so the listener enters draining mode and stops accepting new handshakes.
+    // Wait briefly so the listener enters draining mode and refuses new handshakes.
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut new_client = Endpoint::client("127.0.0.1:0".parse().expect("client bind address"))
         .expect("client endpoint should start");
@@ -2398,18 +2398,23 @@ async fn assert_reverse_listener_drains_established_tunnel(
         build_client_config(None, true, tunnel_protocol).expect("client config"),
     );
     let new_connect = tokio::time::timeout(
-        Duration::from_millis(300),
+        Duration::from_secs(2),
         new_client.connect(addr, "stargate").expect("connect"),
     )
-    .await;
+    .await
+    .expect("draining listener should refuse new connections promptly without timing out");
     assert!(
-        !matches!(new_connect, Ok(Ok(_))),
-        "draining reverse listener must reject new connections for {tunnel_protocol}"
+        matches!(
+            new_connect,
+            Err(quinn::ConnectionError::ConnectionClosed(ref close))
+                if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
+        ),
+        "draining reverse listener must actively refuse new connections for {tunnel_protocol}, got: {new_connect:?}"
     );
     new_client.close(0u32.into(), b"test complete");
 
     // The in-flight stream must still finish cleanly while draining.
-    release_body.notify_waiters();
+    release_body.notify_one();
     let mut body = first_chunk.to_vec();
     while let Some(chunk) =
         tokio::time::timeout(Duration::from_secs(2), response.body_stream.recv_body())
@@ -2479,22 +2484,165 @@ async fn reverse_listener_drain_with_tls_reloader_keeps_rejecting_new_connection
         .await
         .expect("initial identity should serve");
 
-    tasks.begin_shutdown();
+    // Rotate the projected TLS identity right before shutdown so a reload can
+    // overlap shutdown while the listener drains.
     install_projected_identity(root.path(), "..2026_02", &second_cert, &second_key);
+    tasks.begin_shutdown();
     tokio::time::sleep(Duration::from_millis(80)).await;
 
-    let attempt = tokio::time::timeout(
-        Duration::from_millis(300),
-        reverse_handshake_trusting(addr, &second_cert),
-    )
-    .await;
-    assert!(
-        !matches!(attempt, Ok(Ok(()))),
-        "draining reverse listener must not re-enable handshakes after TLS rotation"
+    let mut client = Endpoint::client("127.0.0.1:0".parse().expect("client bind address"))
+        .expect("client endpoint should start");
+    client.set_default_client_config(
+        build_client_config(Some(&second_cert), false, TunnelTransportProtocol::RawQuic)
+            .expect("client config"),
     );
+    let attempt = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.connect(addr, "localhost").expect("connect"),
+    )
+    .await
+    .expect("draining listener should refuse fresh Initial promptly");
+    assert!(
+        matches!(
+            attempt,
+            Err(quinn::ConnectionError::ConnectionClosed(ref close))
+                if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
+        ),
+        "draining reverse listener must actively refuse fresh Initials even with TLS rotation, got: {attempt:?}"
+    );
+    client.close(0u32.into(), b"test complete");
 
     close_tunnels.cancel();
     tokio::time::timeout(Duration::from_secs(2), tasks.wait())
         .await
         .expect("reverse listener should exit once close_tunnels cancels");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_listener_shutdown_with_concurrent_incoming_does_not_panic_or_drop_active_tunnel() {
+    install_crypto_provider();
+    let release_body = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new().route(
+        "/v1/stream",
+        post({
+            let release_body = release_body.clone();
+            move |_req: Request| {
+                let release_body = release_body.clone();
+                async move {
+                    let body_stream =
+                        futures::stream::once(future::ready(Ok::<_, std::convert::Infallible>(
+                            bytes::Bytes::from_static(b"first-"),
+                        )))
+                        .chain(futures::stream::once(async move {
+                            release_body.notified().await;
+                            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"second"))
+                        }));
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Body::from_stream(body_stream))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let backend_url = spawn_mock_backend(app).await;
+
+    let state = Arc::new(StargateState::new());
+    let registration = register_backend(&state, INFERENCE_SERVER_ID, true);
+    let generation = registration.generation();
+    let proxy = test_quic_proxy(TunnelTransportProtocol::RawQuic);
+    let (tasks, failures) = CriticalTaskGroup::new("stargate test");
+    let close_tunnels = tokio_util::sync::CancellationToken::new();
+    let addr = proxy
+        .start_reverse_listener(
+            state.clone(),
+            tasks.clone(),
+            close_tunnels.clone(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
+            crate::metrics::StargateMetrics::new().expect("metrics should initialize"),
+        )
+        .await
+        .expect("reverse listener should start");
+    let _tunnel = own_reverse_registration(proxy.clone(), &registration);
+
+    let mut config = reverse_tunnel_config(addr, INFERENCE_SERVER_ID, backend_url);
+    config.quic_insecure = true;
+    let handle = start_reverse_quic_tunnel(config)
+        .await
+        .expect("reverse tunnel should connect");
+    assert!(
+        proxy
+            .await_reverse_connection(generation.clone(), Duration::from_secs(2))
+            .await
+    );
+
+    let mut headers = test_request_headers("req-concurrent-incoming", "model-drain", "7");
+    headers.insert("content-type", "application/json".parse().unwrap());
+    let mut response = proxy
+        .proxy_request_streaming(
+            &generation,
+            Method::POST,
+            "/v1/stream",
+            headers,
+            Body::from(r#"{"stream":true}"#),
+        )
+        .await
+        .expect("streaming request should start");
+    let first_chunk =
+        tokio::time::timeout(Duration::from_secs(2), response.body_stream.recv_body())
+            .await
+            .expect("first chunk should arrive")
+            .expect("first chunk should succeed")
+            .expect("first chunk should be present");
+    assert_eq!(first_chunk.as_ref(), b"first-");
+
+    // Fire a burst of concurrent client handshakes racing with begin_shutdown().
+    // Previously set_server_config(None) could panic a pending quinn-proto 0.11.15
+    // Incoming::accept() and bring down the shared Endpoint and active tunnel.
+    let mut dialers = Vec::new();
+    for _ in 0..16 {
+        let mut client = Endpoint::client("127.0.0.1:0".parse().expect("client bind address"))
+            .expect("client endpoint should start");
+        client.set_default_client_config(
+            build_client_config(None, true, TunnelTransportProtocol::RawQuic)
+                .expect("client config"),
+        );
+        dialers.push(tokio::spawn(async move {
+            if let Ok(connecting) = client.connect(addr, "stargate") {
+                let _ = tokio::time::timeout(Duration::from_millis(500), connecting).await;
+            }
+            client.close(0u32.into(), b"test complete");
+        }));
+    }
+    tasks.begin_shutdown();
+    drop(_tunnel);
+    for dialer in dialers {
+        let _ = dialer.await;
+    }
+
+    release_body.notify_one();
+    let mut body = first_chunk.to_vec();
+    while let Some(chunk) =
+        tokio::time::timeout(Duration::from_secs(2), response.body_stream.recv_body())
+            .await
+            .expect("remaining response body should arrive after shutdown race")
+            .expect("remaining response body should succeed")
+    {
+        body.extend_from_slice(&chunk);
+    }
+    assert_eq!(body, b"first-second");
+    drop(response);
+
+    assert!(
+        failures.try_recv().is_err(),
+        "no critical task should fail or panic during concurrent shutdown"
+    );
+    close_tunnels.cancel();
+    tokio::time::timeout(Duration::from_secs(2), tasks.wait())
+        .await
+        .expect("reverse listener should finish after close_tunnels cancels");
+    tokio::time::timeout(Duration::from_secs(2), handle.closed())
+        .await
+        .expect("reverse tunnel client should observe shutdown");
 }

@@ -1363,7 +1363,7 @@ async fn reverse_router_shutdown_drains_in_flight_stream_until_drain_timeout() {
             let started = tokio::time::Instant::now();
             handle.begin_shutdown();
             let completed = handle.wait_for_shutdown(case.drain_timeout).await;
-            (started.elapsed(), completed)
+            (started.elapsed(), completed, handle)
         });
 
         // Give shutdown a moment to enter draining mode, then verify new reverse
@@ -1376,13 +1376,14 @@ async fn reverse_router_shutdown_drains_in_flight_stream_until_drain_timeout() {
         );
         new_tunnel_cfg.quic_insecure = true;
         let connect_res = tokio::time::timeout(
-            Duration::from_millis(400),
+            Duration::from_secs(2),
             start_reverse_quic_tunnel(new_tunnel_cfg),
         )
-        .await;
+        .await
+        .expect("draining router should refuse new reverse tunnel connections promptly");
         assert!(
-            !matches!(connect_res, Ok(Ok(_))),
-            "{name}: draining router must not accept new reverse tunnel connections"
+            connect_res.is_err(),
+            "{name}: draining router must refuse new reverse tunnel connections"
         );
 
         let release = backend.release.clone();
@@ -1392,7 +1393,9 @@ async fn reverse_router_shutdown_drains_in_flight_stream_until_drain_timeout() {
             release.notify_one();
         });
 
-        let (shutdown_took, completed) = shutdown.await.unwrap();
+        // Keep `_handle` alive until after checking stream closure so the
+        // timeout case exercises `wait_for_shutdown` rather than `StargateHandle::drop`.
+        let (shutdown_took, completed, _handle) = shutdown.await.unwrap();
         if case.completes_within_timeout {
             assert!(
                 completed,
