@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/dsx-ai-factory/nvcf/src/compute-plane-services/nvsnap/internal/webhook"
@@ -162,5 +163,54 @@ func TestAnEndedAttemptIsForgotten(t *testing.T) {
 	f.c.begun.Range(func(any, any) bool { n++; return true })
 	if n != 0 {
 		t.Errorf("%d attempts still known as begun after the restore returned", n)
+	}
+}
+
+// An attempt whose home record is gone is not current, though the key's
+// other record is there and holds no entry for the instance.
+func TestAnAttemptWhoseHomeRecordIsGoneIsNotCurrent(t *testing.T) {
+	f := newPublishFixture(t, nil, nil)
+	ctx := context.Background()
+	l1, t1, ok := refusedAttempt(t, f) // home: the attempt record
+	if !ok {
+		t.Fatal("the attempt did not begin")
+	}
+	if err := f.kc.CoreV1().ConfigMaps("nvsnap-system").Delete(ctx, attemptRecordName("k1"), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.attemptStillCurrent(ctx, "k1", l1, t1); err == nil {
+		t.Error("attemptStillCurrent = nil with the attempt's home record gone and only the group record there")
+	}
+}
+
+// A collision whose record no longer names the restore's checkpoint
+// counts nothing and replaces nothing: no record authorizes or bounds
+// the replacement.
+func TestReplaceColliding_ARecordWithoutTheCheckpointReplacesNothing(t *testing.T) {
+	c, kc, leader := groupFixture(t)
+	ctx := context.Background()
+	token := begunAttempt(t, c, kc, leader)
+	cm, err := kc.CoreV1().ConfigMaps("nvsnap-system").Get(ctx, criuGroupConfigMapName("k1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k := range cm.Data {
+		if strings.HasPrefix(k, "checkpoint.") {
+			cm.Data[k] = "another-capture__20261213-000000"
+		}
+	}
+	if _, err := kc.CoreV1().ConfigMaps("nvsnap-system").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	c.attempted.Store("restore/"+string(leader.UID), struct{}{})
+	c.replaceColliding(ctx, leader, "k1", token, namedPods(t, kc, "fn", "kimi-0", "kimi-1"), &addressCollision{Pods: []string{"fn/kimi-1"}}, logrus.NewEntry(logrus.New()))
+	if _, err := kc.CoreV1().Pods("fn").Get(ctx, "kimi-1", metav1.GetOptions{}); err != nil {
+		t.Errorf("a rank was replaced although the record no longer names the checkpoint (%v)", err)
+	}
+	if d := groupData(t, kc); d["replacements"] != "" {
+		t.Errorf("replacements=%q", d["replacements"])
+	}
+	if _, held := c.attempted.Load("restore/" + string(leader.UID)); held {
+		t.Error("the leader's next event is not let decide again")
 	}
 }

@@ -2992,10 +2992,11 @@ func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *co
 	// replacement, releases no claim and replaces nothing: checked at the
 	// write (attemptOwns).
 	n := 0
-	stale := false
+	stale, counted := false, false
 	if err := c.updateGroupRecord(ctx, key, func(d map[string]string) bool {
 		stale = !c.attemptOwns(d, criuGroupConfigMapName(key), leader, token)
-		if stale || !recordOf(d, id) {
+		counted = !stale && recordOf(d, id)
+		if !counted {
 			return false
 		}
 		n, _ = strconv.Atoi(d["replacements"])
@@ -3012,6 +3013,14 @@ func (c *criuAutoRestorer) replaceColliding(agentCtx context.Context, leader *co
 	}
 	if stale {
 		log.Warn("CRIU group restore: another restore of the instance started since; replacing nothing")
+		return
+	}
+	if !counted {
+		// No record names the checkpoint any more (gone, or another
+		// capture's): nothing authorizes a replacement or bounds it. The
+		// leader's next event decides again.
+		log.Warn("CRIU group restore: the group record no longer names the checkpoint; replacing nothing")
+		c.attempted.Delete("restore/" + string(leader.UID))
 		return
 	}
 	log = log.WithFields(logrus.Fields{"replace": ac.Pods, "replacements": n})
@@ -3167,25 +3176,25 @@ func (c *criuAutoRestorer) attemptStillCurrent(ctx context.Context, key string, 
 		// live and end its pods. It publishes nothing more.
 		return errLeaseLapsed
 	}
-	// Both records of key: a takeover on either supersedes it.
+	// Both records of key: a takeover on either supersedes it. Its home
+	// record must be there and hold it; the other may be gone.
+	b, ok := c.begun.Load(token)
+	if !ok {
+		return errAttemptSuperseded // not an attempt this agent runs
+	}
+	home := b.(attemptBegun).home
 	cms := c.a.kubeClient.CoreV1().ConfigMaps(c.a.criuFailedNamespace())
-	found := false
 	for _, rec := range []string{criuGroupConfigMapName(key), attemptRecordName(key)} {
 		cm, err := cms.Get(ctx, rec, metav1.GetOptions{})
-		if apierrors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) && rec != home {
 			continue
 		}
 		if err != nil {
 			return fmt.Errorf("cannot tell whether this restore is still the instance's: %w", err)
 		}
-		found = true
 		if !c.attemptOwns(cm.Data, rec, leader, token) {
 			return errAttemptSuperseded
 		}
-	}
-	if !found {
-		return fmt.Errorf("cannot tell whether this restore is still the instance's: %w",
-			apierrors.NewNotFound(corev1.Resource("configmaps"), attemptRecordName(key)))
 	}
 	if c.leaseLapsed(leader.UID) {
 		// Lapsed during the read (it may take groupRecordRetry.total).
